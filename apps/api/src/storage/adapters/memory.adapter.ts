@@ -140,6 +140,8 @@ import {
   type ClientStatsGroup,
 } from './client-analytics-stats';
 import { WebhookMemoryRepository } from './repositories/webhook.memory.repository';
+import { MaintenanceWindowMemoryRepository } from './repositories/maintenance-window.memory.repository';
+import type { MaintenanceWindowRepository } from '../../common/interfaces/maintenance-window-repository.interface';
 import {
   SlowLogMemoryRepository,
   isSameLogEntry,
@@ -264,6 +266,7 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
   private settings: AppSettings | null = null;
   private readonly MAX_DELIVERIES_PER_WEBHOOK = 1000;
   private readonly webhookRepo = new WebhookMemoryRepository(this.MAX_DELIVERIES_PER_WEBHOOK);
+  private readonly maintenanceWindowRepo = new MaintenanceWindowMemoryRepository();
   private readonly slowlogRepo = new SlowLogMemoryRepository();
   private readonly invitationRepo = new InvitationMemoryRepository();
   private readonly activityRepo = new ActivityMemoryRepository();
@@ -3818,6 +3821,10 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       }
     }
     return pruned;
+  }
+
+  getMaintenanceWindowRepository(): MaintenanceWindowRepository {
+    return this.maintenanceWindowRepo;
   }
 
   getInvitationRepository(): InvitationRepository {
