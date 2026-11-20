@@ -32,6 +32,7 @@ import {
   ClusterDisagreementsLoading,
   ClusterDisagreementsLocked,
 } from '../components/cluster/ClusterDisagreements';
+import { TopologyDivergenceBanner } from '../components/anomalies/TopologyDivergenceBanner';
 import { buildSlotNodeMap } from '../types/cluster';
 import { formatBytes, formatDurationUs } from '../lib/utils';
 
@@ -43,8 +44,10 @@ export function ClusterDashboard() {
     error,
     info,
     nodes,
-    masters,
-    replicas,
+    masters = [],
+    primaries = masters,
+    emptyPrimaries = [],
+    replicas = [],
     slotStats,
     slotStatsFailedNodes,
     hasSlotStats,
@@ -93,6 +96,15 @@ export function ClusterDashboard() {
     refetchKey: currentConnection?.id,
   });
   const raftOutageActive = (raftHealthEvents ?? []).some((e) => e.severity === 'critical');
+
+  const { data: topologyDivergenceEvents } = usePolling<
+    Array<{ id: string; timestamp: number; metricType: string; severity: string; message: string; resolved?: boolean }>
+  >({
+    fetcher: () => metricsApi.getAnomalyEvents({ metricType: 'topology_divergence', activeOnly: true }),
+    interval: 5000,
+    enabled: isClusterMode,
+    refetchKey: currentConnection?.id,
+  });
 
   const [tab, setTab] = useClusterTab();
   const disagreements = useClusterDisagreements(currentConnection?.id, shouldPoll);
@@ -226,8 +238,22 @@ export function ClusterDashboard() {
         <div>
           <h1 className="text-3xl font-bold">Cluster Overview</h1>
           <p className="text-muted-foreground">
-            Monitoring {masters.length} master nodes and {replicas.length} replicas
+            Monitoring {primaries.length} {primaries.length === 1 ? 'primary' : 'primaries'} and{' '}
+            {replicas.length} {replicas.length === 1 ? 'replica' : 'replicas'}
           </p>
+          {emptyPrimaries.length > 0 && (
+            <p
+              className="text-xs text-muted-foreground mt-0.5"
+              title="Normal for under a minute while a node joins; if it persists, check the topology divergence finding."
+            >
+              {emptyPrimaries.length}{' '}
+              {emptyPrimaries.length === 1 ? 'slotless primary' : 'slotless primaries'} (
+              {emptyPrimaries
+                .map((n) => `${n.address.split('@')[0]}, ${n.id.slice(0, 7)}…`)
+                .join('; ')}
+              )
+            </p>
+          )}
         </div>
         <div className="flex items-center gap-2">
           {currentConnection && currentConnection.connectionType !== 'agent' && (
@@ -292,6 +318,8 @@ export function ClusterDashboard() {
 
         {/* Overview Tab */}
         <TabsContent value="overview" className="space-y-4">
+          <TopologyDivergenceBanner events={topologyDivergenceEvents ?? undefined} />
+
           {/* Raft (Cluster V2) health — self-hides in legacy gossip mode */}
           <RaftHealthPanel clusterInfo={info} outageActive={raftOutageActive} />
 
@@ -300,7 +328,8 @@ export function ClusterDashboard() {
             <div className="md:col-span-1">
               <ClusterHealthCard
                 health={health}
-                masterCount={masters.length}
+                masterCount={primaries.length}
+                emptyMasterCount={emptyPrimaries.length}
                 replicaCount={replicas.length}
               />
             </div>
