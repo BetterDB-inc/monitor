@@ -1066,6 +1066,7 @@ export class AnomalyService
   private topologyDivergenceEventOwners = new Map<string, string>();
   private topologyDivergenceEventSeverity = new Map<string, AnomalySeverity>();
   private topologyDivergenceEventAt = new Map<string, number>();
+  private topologyDivergenceEventKinds = new Map<string, Set<string>>();
   private topologyDivergenceOpen = new Map<string, Map<string, OpenDivergence>>();
   private partialMembershipOpen = new Map<string, Map<string, OpenDivergence<PartialMembership>>>();
   private partialMembershipRounds = new Map<string, PartialMembershipRound>();
@@ -8632,6 +8633,7 @@ export class AnomalyService
       this.topologyDivergenceEventOwners.delete(eventId);
       this.topologyDivergenceEventSeverity.delete(eventId);
       this.topologyDivergenceEventAt.delete(eventId);
+      this.topologyDivergenceEventKinds.delete(eventId);
     }
   }
 
@@ -8935,6 +8937,7 @@ export class AnomalyService
     this.topologyDivergenceEventOwners.set(id, ctx.connectionId);
     this.topologyDivergenceEventSeverity.set(id, severity);
     this.topologyDivergenceEventAt.set(id, timestamp);
+    this.topologyDivergenceEventKinds.set(id, new Set(group.disagreements.map((d) => d.kind)));
     return {
       id,
       timestamp,
@@ -9029,6 +9032,7 @@ export class AnomalyService
       this.topologyDivergenceEventOwners.delete(eventId);
       this.topologyDivergenceEventSeverity.delete(eventId);
       this.topologyDivergenceEventAt.delete(eventId);
+      this.topologyDivergenceEventKinds.delete(eventId);
     }
     const watched = new Set(this.connectionClusterKeys.values());
     for (const [clusterKey, anchor] of [...this.topologyDivergenceAnchors]) {
