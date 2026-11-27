@@ -30,7 +30,7 @@ export const SimConfig = z
       usersSecret: z.string(),
       pollSec: z.number().positive(),
     }),
-    operator: z.object({ namespace: z.string() }),
+    operator: z.object({ namespace: z.string(), imageTag: z.string().optional(), crdRef: z.string().optional() }),
     chaos: z.object({ namespace: z.string() }),
     harness: z.object({ namespace: z.string(), imageRepo: z.string(), startTimeoutSec: durationSec, jobTimeoutSec: durationSec }),
     clients: z.object({ requestTimeoutMs: z.number().int().positive(), injectRequestTimeoutMs: z.number().int().positive(), smokeConcurrency: z.number().int().positive() }),

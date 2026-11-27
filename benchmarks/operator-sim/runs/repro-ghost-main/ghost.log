@@ -1,0 +1,90 @@
+2026-11-27T10:32:06Z start: context=kind-bz-sim cluster=valkey/bz operator=ghcr.io/valkey-io/valkey-operator:main
+2026-11-27T10:32:22Z baseline check (no roll yet)
+2026-11-27T10:32:54Z round summary: 0 slotless-master observations
+2026-11-27T10:32:54Z round 1: patch spec.image=valkey/valkey:9.1.2
+2026-11-27T10:43:12Z round 1: Ready; observing 300s
+2026-11-27T10:48:19Z round summary: 0 slotless-master observations
+2026-11-27T10:48:19Z round 2: patch spec.image=valkey/valkey:9.1.3
+2026-11-27T10:58:53Z round 2: Ready; observing 300s
+2026-11-27T10:59:07Z slotless-master id=8b988f3cefd31b059b34aabbe9957082a34382e8 ip=10.244.7.26 pod=valkey-bz-4-1-0 self-role=slave listed-by=13/36
+2026-11-27T10:59:31Z slotless-master id=8b988f3cefd31b059b34aabbe9957082a34382e8 ip=10.244.7.26 pod=valkey-bz-4-1-0 self-role=slave listed-by=13/36
+2026-11-27T10:59:53Z slotless-master id=8b988f3cefd31b059b34aabbe9957082a34382e8 ip=10.244.7.26 pod=valkey-bz-4-1-0 self-role=slave listed-by=13/36
+2026-11-27T11:00:18Z slotless-master id=8b988f3cefd31b059b34aabbe9957082a34382e8 ip=10.244.7.26 pod=valkey-bz-4-1-0 self-role=slave listed-by=13/36
+2026-11-27T11:00:42Z slotless-master id=8b988f3cefd31b059b34aabbe9957082a34382e8 ip=10.244.7.26 pod=valkey-bz-4-1-0 self-role=slave listed-by=13/36
+2026-11-27T11:01:08Z slotless-master id=8b988f3cefd31b059b34aabbe9957082a34382e8 ip=10.244.7.26 pod=valkey-bz-4-1-0 self-role=slave listed-by=13/36
+2026-11-27T11:01:31Z slotless-master id=8b988f3cefd31b059b34aabbe9957082a34382e8 ip=10.244.7.26 pod=valkey-bz-4-1-0 self-role=slave listed-by=13/36
+2026-11-27T11:01:56Z slotless-master id=8b988f3cefd31b059b34aabbe9957082a34382e8 ip=10.244.7.26 pod=valkey-bz-4-1-0 self-role=slave listed-by=13/36
+2026-11-27T11:02:20Z slotless-master id=8b988f3cefd31b059b34aabbe9957082a34382e8 ip=10.244.7.26 pod=valkey-bz-4-1-0 self-role=slave listed-by=13/36
+2026-11-27T11:02:48Z slotless-master id=8b988f3cefd31b059b34aabbe9957082a34382e8 ip=10.244.7.26 pod=valkey-bz-4-1-0 self-role=slave listed-by=13/36
+2026-11-27T11:03:14Z slotless-master id=8b988f3cefd31b059b34aabbe9957082a34382e8 ip=10.244.7.26 pod=valkey-bz-4-1-0 self-role=slave listed-by=13/36
+2026-11-27T11:03:41Z slotless-master id=8b988f3cefd31b059b34aabbe9957082a34382e8 ip=10.244.7.26 pod=valkey-bz-4-1-0 self-role=slave listed-by=13/36
+2026-11-27T11:04:08Z slotless-master id=8b988f3cefd31b059b34aabbe9957082a34382e8 ip=10.244.7.26 pod=valkey-bz-4-1-0 self-role=slave listed-by=13/36
+2026-11-27T11:04:18Z round summary: 13 slotless-master observations
+2026-11-27T11:04:18Z round 3: patch spec.image=valkey/valkey:9.1.2
+2026-11-27T11:14:22Z round 3: Ready; observing 300s
+2026-11-27T11:14:33Z slotless-master id=556c1f9ec9ba8ce2f7b2f345f810497ec5f85bc9 ip=10.244.2.31 pod=valkey-bz-2-0-0 self-role=slave listed-by=7/36
+2026-11-27T11:14:52Z slotless-master id=556c1f9ec9ba8ce2f7b2f345f810497ec5f85bc9 ip=10.244.2.31 pod=valkey-bz-2-0-0 self-role=slave listed-by=7/36
+2026-11-27T11:15:11Z slotless-master id=556c1f9ec9ba8ce2f7b2f345f810497ec5f85bc9 ip=10.244.2.31 pod=valkey-bz-2-0-0 self-role=slave listed-by=7/36
+2026-11-27T11:15:31Z slotless-master id=556c1f9ec9ba8ce2f7b2f345f810497ec5f85bc9 ip=10.244.2.31 pod=valkey-bz-2-0-0 self-role=slave listed-by=7/36
+2026-11-27T11:15:49Z slotless-master id=556c1f9ec9ba8ce2f7b2f345f810497ec5f85bc9 ip=10.244.2.31 pod=valkey-bz-2-0-0 self-role=slave listed-by=7/36
+2026-11-27T11:16:10Z slotless-master id=556c1f9ec9ba8ce2f7b2f345f810497ec5f85bc9 ip=10.244.2.31 pod=valkey-bz-2-0-0 self-role=slave listed-by=7/36
+2026-11-27T11:16:30Z slotless-master id=556c1f9ec9ba8ce2f7b2f345f810497ec5f85bc9 ip=10.244.2.31 pod=valkey-bz-2-0-0 self-role=slave listed-by=7/36
+2026-11-27T11:16:49Z slotless-master id=556c1f9ec9ba8ce2f7b2f345f810497ec5f85bc9 ip=10.244.2.31 pod=valkey-bz-2-0-0 self-role=slave listed-by=7/36
+2026-11-27T11:17:09Z slotless-master id=556c1f9ec9ba8ce2f7b2f345f810497ec5f85bc9 ip=10.244.2.31 pod=valkey-bz-2-0-0 self-role=slave listed-by=7/36
+2026-11-27T11:17:30Z slotless-master id=556c1f9ec9ba8ce2f7b2f345f810497ec5f85bc9 ip=10.244.2.31 pod=valkey-bz-2-0-0 self-role=slave listed-by=7/36
+2026-11-27T11:17:51Z slotless-master id=556c1f9ec9ba8ce2f7b2f345f810497ec5f85bc9 ip=10.244.2.31 pod=valkey-bz-2-0-0 self-role=slave listed-by=7/36
+2026-11-27T11:18:11Z slotless-master id=556c1f9ec9ba8ce2f7b2f345f810497ec5f85bc9 ip=10.244.2.31 pod=valkey-bz-2-0-0 self-role=slave listed-by=7/36
+2026-11-27T11:18:31Z slotless-master id=556c1f9ec9ba8ce2f7b2f345f810497ec5f85bc9 ip=10.244.2.31 pod=valkey-bz-2-0-0 self-role=slave listed-by=7/36
+2026-11-27T11:18:50Z slotless-master id=556c1f9ec9ba8ce2f7b2f345f810497ec5f85bc9 ip=10.244.2.31 pod=valkey-bz-2-0-0 self-role=slave listed-by=7/36
+2026-11-27T11:19:09Z slotless-master id=556c1f9ec9ba8ce2f7b2f345f810497ec5f85bc9 ip=10.244.2.31 pod=valkey-bz-2-0-0 self-role=slave listed-by=7/36
+2026-11-27T11:19:26Z slotless-master id=556c1f9ec9ba8ce2f7b2f345f810497ec5f85bc9 ip=10.244.2.31 pod=valkey-bz-2-0-0 self-role=slave listed-by=7/36
+2026-11-27T11:19:36Z round summary: 16 slotless-master observations
+2026-11-27T11:19:36Z round 4: patch spec.image=valkey/valkey:9.1.3
+2026-11-27T11:29:03Z round 4: Ready; observing 300s
+2026-11-27T11:29:10Z slotless-master id=c3cdf6302ea7017c1e2175f43579d1da70643a67 ip=10.244.1.38 pod=valkey-bz-4-0-0 self-role=slave listed-by=13/36
+2026-11-27T11:29:27Z slotless-master id=c3cdf6302ea7017c1e2175f43579d1da70643a67 ip=10.244.1.38 pod=valkey-bz-4-0-0 self-role=slave listed-by=13/36
+2026-11-27T11:29:44Z slotless-master id=c3cdf6302ea7017c1e2175f43579d1da70643a67 ip=10.244.1.38 pod=valkey-bz-4-0-0 self-role=slave listed-by=13/36
+2026-11-27T11:30:02Z slotless-master id=c3cdf6302ea7017c1e2175f43579d1da70643a67 ip=10.244.1.38 pod=valkey-bz-4-0-0 self-role=slave listed-by=13/36
+2026-11-27T11:30:21Z slotless-master id=c3cdf6302ea7017c1e2175f43579d1da70643a67 ip=10.244.1.38 pod=valkey-bz-4-0-0 self-role=slave listed-by=13/36
+2026-11-27T11:30:36Z slotless-master id=c3cdf6302ea7017c1e2175f43579d1da70643a67 ip=10.244.1.38 pod=valkey-bz-4-0-0 self-role=slave listed-by=13/36
+2026-11-27T11:30:52Z slotless-master id=c3cdf6302ea7017c1e2175f43579d1da70643a67 ip=10.244.1.38 pod=valkey-bz-4-0-0 self-role=slave listed-by=13/36
+2026-11-27T11:31:08Z slotless-master id=c3cdf6302ea7017c1e2175f43579d1da70643a67 ip=10.244.1.38 pod=valkey-bz-4-0-0 self-role=slave listed-by=13/36
+2026-11-27T11:31:23Z slotless-master id=c3cdf6302ea7017c1e2175f43579d1da70643a67 ip=10.244.1.38 pod=valkey-bz-4-0-0 self-role=slave listed-by=13/36
+2026-11-27T11:31:39Z slotless-master id=c3cdf6302ea7017c1e2175f43579d1da70643a67 ip=10.244.1.38 pod=valkey-bz-4-0-0 self-role=slave listed-by=13/36
+2026-11-27T11:31:55Z slotless-master id=c3cdf6302ea7017c1e2175f43579d1da70643a67 ip=10.244.1.38 pod=valkey-bz-4-0-0 self-role=slave listed-by=13/36
+2026-11-27T11:32:11Z slotless-master id=c3cdf6302ea7017c1e2175f43579d1da70643a67 ip=10.244.1.38 pod=valkey-bz-4-0-0 self-role=slave listed-by=13/36
+2026-11-27T11:32:27Z slotless-master id=c3cdf6302ea7017c1e2175f43579d1da70643a67 ip=10.244.1.38 pod=valkey-bz-4-0-0 self-role=slave listed-by=13/36
+2026-11-27T11:32:43Z slotless-master id=c3cdf6302ea7017c1e2175f43579d1da70643a67 ip=10.244.1.38 pod=valkey-bz-4-0-0 self-role=slave listed-by=13/36
+2026-11-27T11:32:58Z slotless-master id=c3cdf6302ea7017c1e2175f43579d1da70643a67 ip=10.244.1.38 pod=valkey-bz-4-0-0 self-role=slave listed-by=13/36
+2026-11-27T11:33:14Z slotless-master id=c3cdf6302ea7017c1e2175f43579d1da70643a67 ip=10.244.1.38 pod=valkey-bz-4-0-0 self-role=slave listed-by=13/36
+2026-11-27T11:33:29Z slotless-master id=c3cdf6302ea7017c1e2175f43579d1da70643a67 ip=10.244.1.38 pod=valkey-bz-4-0-0 self-role=slave listed-by=13/36
+2026-11-27T11:33:46Z slotless-master id=c3cdf6302ea7017c1e2175f43579d1da70643a67 ip=10.244.1.38 pod=valkey-bz-4-0-0 self-role=slave listed-by=13/36
+2026-11-27T11:34:03Z slotless-master id=c3cdf6302ea7017c1e2175f43579d1da70643a67 ip=10.244.1.38 pod=valkey-bz-4-0-0 self-role=slave listed-by=13/36
+2026-11-27T11:34:13Z round summary: 19 slotless-master observations
+2026-11-27T11:34:13Z round 5: patch spec.image=valkey/valkey:9.1.2
+2026-11-27T11:43:27Z round 5: Ready; observing 300s
+2026-11-27T11:48:33Z round summary: 0 slotless-master observations
+2026-11-27T11:48:33Z round 6: patch spec.image=valkey/valkey:9.1.3
+2026-11-27T11:58:12Z round 6: Ready; observing 300s
+2026-11-27T11:58:18Z slotless-master id=0700632b8998508dd2e4dad4eb3ac8a7729ad4c8 ip=10.244.2.51 pod=valkey-bz-7-0-0 self-role=slave listed-by=22/36
+2026-11-27T11:58:33Z slotless-master id=0700632b8998508dd2e4dad4eb3ac8a7729ad4c8 ip=10.244.2.51 pod=valkey-bz-7-0-0 self-role=slave listed-by=22/36
+2026-11-27T11:58:48Z slotless-master id=0700632b8998508dd2e4dad4eb3ac8a7729ad4c8 ip=10.244.2.51 pod=valkey-bz-7-0-0 self-role=slave listed-by=22/36
+2026-11-27T11:59:04Z slotless-master id=0700632b8998508dd2e4dad4eb3ac8a7729ad4c8 ip=10.244.2.51 pod=valkey-bz-7-0-0 self-role=slave listed-by=22/36
+2026-11-27T11:59:19Z slotless-master id=0700632b8998508dd2e4dad4eb3ac8a7729ad4c8 ip=10.244.2.51 pod=valkey-bz-7-0-0 self-role=slave listed-by=22/36
+2026-11-27T11:59:34Z slotless-master id=0700632b8998508dd2e4dad4eb3ac8a7729ad4c8 ip=10.244.2.51 pod=valkey-bz-7-0-0 self-role=slave listed-by=22/36
+2026-11-27T11:59:50Z slotless-master id=0700632b8998508dd2e4dad4eb3ac8a7729ad4c8 ip=10.244.2.51 pod=valkey-bz-7-0-0 self-role=slave listed-by=22/36
+2026-11-27T12:00:05Z slotless-master id=0700632b8998508dd2e4dad4eb3ac8a7729ad4c8 ip=10.244.2.51 pod=valkey-bz-7-0-0 self-role=slave listed-by=22/36
+2026-11-27T12:00:20Z slotless-master id=0700632b8998508dd2e4dad4eb3ac8a7729ad4c8 ip=10.244.2.51 pod=valkey-bz-7-0-0 self-role=slave listed-by=22/36
+2026-11-27T12:00:35Z slotless-master id=0700632b8998508dd2e4dad4eb3ac8a7729ad4c8 ip=10.244.2.51 pod=valkey-bz-7-0-0 self-role=slave listed-by=22/36
+2026-11-27T12:00:51Z slotless-master id=0700632b8998508dd2e4dad4eb3ac8a7729ad4c8 ip=10.244.2.51 pod=valkey-bz-7-0-0 self-role=slave listed-by=22/36
+2026-11-27T12:01:06Z slotless-master id=0700632b8998508dd2e4dad4eb3ac8a7729ad4c8 ip=10.244.2.51 pod=valkey-bz-7-0-0 self-role=slave listed-by=22/36
+2026-11-27T12:01:21Z slotless-master id=0700632b8998508dd2e4dad4eb3ac8a7729ad4c8 ip=10.244.2.51 pod=valkey-bz-7-0-0 self-role=slave listed-by=22/36
+2026-11-27T12:01:37Z slotless-master id=0700632b8998508dd2e4dad4eb3ac8a7729ad4c8 ip=10.244.2.51 pod=valkey-bz-7-0-0 self-role=slave listed-by=22/36
+2026-11-27T12:01:52Z slotless-master id=0700632b8998508dd2e4dad4eb3ac8a7729ad4c8 ip=10.244.2.51 pod=valkey-bz-7-0-0 self-role=slave listed-by=22/36
+2026-11-27T12:02:07Z slotless-master id=0700632b8998508dd2e4dad4eb3ac8a7729ad4c8 ip=10.244.2.51 pod=valkey-bz-7-0-0 self-role=slave listed-by=22/36
+2026-11-27T12:02:23Z slotless-master id=0700632b8998508dd2e4dad4eb3ac8a7729ad4c8 ip=10.244.2.51 pod=valkey-bz-7-0-0 self-role=slave listed-by=22/36
+2026-11-27T12:02:38Z slotless-master id=0700632b8998508dd2e4dad4eb3ac8a7729ad4c8 ip=10.244.2.51 pod=valkey-bz-7-0-0 self-role=slave listed-by=22/36
+2026-11-27T12:02:53Z slotless-master id=0700632b8998508dd2e4dad4eb3ac8a7729ad4c8 ip=10.244.2.51 pod=valkey-bz-7-0-0 self-role=slave listed-by=22/36
+2026-11-27T12:03:09Z slotless-master id=0700632b8998508dd2e4dad4eb3ac8a7729ad4c8 ip=10.244.2.51 pod=valkey-bz-7-0-0 self-role=slave listed-by=22/36
+2026-11-27T12:03:19Z round summary: 20 slotless-master observations
+EXIT 0

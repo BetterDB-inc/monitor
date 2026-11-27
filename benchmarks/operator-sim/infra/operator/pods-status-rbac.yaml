@@ -1,0 +1,16 @@
+# Applied with operator.imageTag (an unreleased build) on chart 0.9.0: #637's readiness gate
+# (valkey.io/initial-sync-complete) needs get/patch on pods/status, which the 0.9.0 chart's
+# ClusterRole lacks (added by valkey-helm#339, unreleased). Without it the operator holds the
+# node walk with InitialSyncGateFailed.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: valkey-operator-pods-status }
+rules:
+  - { apiGroups: [""], resources: [pods/status], verbs: [get, patch] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: valkey-operator-pods-status }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: valkey-operator-pods-status }
+subjects:
+  - { kind: ServiceAccount, name: valkey-operator, namespace: valkey-operator-system }

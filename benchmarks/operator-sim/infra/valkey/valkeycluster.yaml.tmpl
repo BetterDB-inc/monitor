@@ -1,5 +1,5 @@
 # Rendered by src/infra/valkey.ts from config/sim.yaml (double-brace placeholders).
-# Operator v0.8.0 CRD: spec.replicas = replicas per shard (not replicasPerShard, PR #590 unmerged).
+# Operator v0.9.0+ CRD (spec.acl.users, replicasPerShard).
 apiVersion: valkey.io/v1alpha1
 kind: ValkeyCluster
 metadata:
@@ -7,7 +7,7 @@ metadata:
   namespace: {{namespace}}
 spec:
   shards: {{shards}}
-  replicas: {{replicas}}
+  replicasPerShard: {{replicas}}
   image: {{image}}
   workloadType: StatefulSet
   resources:
@@ -25,10 +25,16 @@ spec:
     zone:
       spread:
         shard: { mode: Preferred }
-  users:
-    - name: {{monitorUser}}             # BetterDB, docs/minimum-acl.md
-      passwordSecret: { name: {{usersSecret}}, keys: [{{monitorUser}}] }
-      permissions: "{{monitorAcl}}"
+  acl:
+    users:
+      # v0.9.0 turns `default` off unless declared. The harness (ground truth, load, repro
+      # script) connects without credentials, as it did on v0.8.0, so keep it open.
+      - name: default
+        password: { type: Any }
+        permissions: "~* &* +@all"
+      - name: {{monitorUser}}           # BetterDB, docs/minimum-acl.md
+        password: { secret: { name: {{usersSecret}}, keys: [{{monitorUser}}] } }
+        permissions: "{{monitorAcl}}"
   config:
     maxmemory: "{{maxmemory}}"
     maxmemory-policy: "{{maxmemoryPolicy}}"

@@ -20,7 +20,9 @@ cluster:
   usersSecret: bz-users
   pollSec: 5
   enableDebugCommand: local   # yes | no | local
-operator: { namespace: valkey-operator-system }
+# imageTag/crdRef unset → the chart's own image and CRDs. Set (e.g. main) → ghcr.io image with that
+# tag, pulled Always, and both CRDs applied from that git ref of valkey-io/valkey-operator.
+operator: { namespace: valkey-operator-system, imageTag: main, crdRef: main }
 chaos: { namespace: chaos-mesh }
 harness: { namespace: operator-sim, imageRepo: operator-sim, startTimeoutSec: 180, jobTimeoutSec: 1800 }
 clients: { requestTimeoutMs: 1000, injectRequestTimeoutMs: 30000, smokeConcurrency: 256 }
@@ -164,14 +166,14 @@ betterdb:
   valkeyAcl: "-@all +ping +info +select +client|setname +client|getname +client|list +client|no-touch +config|get +slowlog|get +slowlog|len +commandlog|get +commandlog|len +latency|latest +latency|histogram +latency|history +latency|doctor +memory|stats +memory|doctor +acl|whoami +acl|log +role +cluster|info +cluster|nodes +cluster|shards +cluster|slot-stats +cluster|getslotmigrations +cluster|myid +command|info +dbsize +lastsave +time +module|list"
   # v0.55.0 (2026-11-10) is the first release with #651 (headless seed), #654 (nodeAddr), #673 (coverage).
   # Chart 0.51.1 lags the app, so the tag is overridden.
-  imageTag: 0.55.0-no-ai
-  # Set → build this git ref of the monitor repo instead (local, never pushed). Recording
-  # runs use the cumulative-counter fix (docs/DECISIONS.md D17); unset to run stock v0.55.0.
-  buildRef: fix/anomaly-cumulative-counter-deltas
+  imageTag: 0.56.0-no-ai
+  # Set → build this git ref of the monitor repo instead (local, never pushed). The 2026-11
+  # recording runs used fix/anomaly-cumulative-counter-deltas (docs/DECISIONS.md D17), released in 0.56.0 (#723).
+  # buildRef: <git ref>
   pollSec: 5
   matchWindowSec: 180
 charts:   # pinned; verified in docs/VERSIONS.md
   metricsServer: { repo: "https://kubernetes-sigs.github.io/metrics-server/", chart: metrics-server, version: 3.14.0 }
-  valkeyOperator: { repo: "https://valkey.io/valkey-helm/", chart: valkey-operator, version: 0.8.0 }
+  valkeyOperator: { repo: "https://valkey.io/valkey-helm/", chart: valkey-operator, version: 0.9.0 }
   betterdbMonitor: { repo: "https://docs.betterdb.com/charts", chart: betterdb-monitor, version: 0.51.1 }
   chaosMesh: { repo: "https://charts.chaos-mesh.org", chart: chaos-mesh, version: 2.8.8 }

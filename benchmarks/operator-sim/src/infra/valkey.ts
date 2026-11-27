@@ -53,13 +53,23 @@ async function pulledChartDir(cfg: SimConfig, key: string) {
 
 export async function operatorUp(cfg: SimConfig) {
   const chartDir = await pulledChartDir(cfg, 'valkeyOperator');
+  const { imageTag, crdRef } = cfg.operator;
+  const crds = crdRef
+    ? ['valkeyclusters', 'valkeynodes'].map((c) => `https://raw.githubusercontent.com/valkey-io/valkey-operator/${crdRef}/config/crd/bases/valkey.io_${c}.yaml`)
+    : [join(chartDir, 'crds')];
   // Server-side apply so CRD upgrades don't hit the client-side annotation size limit.
-  await kubectl(cfg, ['apply', '--server-side', '--force-conflicts', '-f', join(chartDir, 'crds')], { stdio: 'inherit' });
+  for (const f of crds) await kubectl(cfg, ['apply', '--server-side', '--force-conflicts', '-f', f], { stdio: 'inherit' });
   await helm(cfg, [
     'upgrade', '--install', 'valkey-operator', chartDir,
     '--namespace', cfg.operator.namespace, '--create-namespace', '--skip-crds',
-    '-f', join(ROOT, 'infra/operator/values.yaml'), '--wait', '--timeout', '5m',
+    '-f', join(ROOT, 'infra/operator/values.yaml'),
+    ...(imageTag ? ['--set', `image.tag=${imageTag}`, '--set', 'image.pullPolicy=Always'] : []),
+    '--wait', '--timeout', '5m',
   ], { stdio: 'inherit' });
+  if (imageTag) await kubectlApply(cfg, readFileSync(join(ROOT, 'infra/operator/pods-status-rbac.yaml'), 'utf8'));
+  // A mutable tag (main) says nothing about the build: log the digest that is running.
+  const pods = await kubectlJson(cfg, ['-n', cfg.operator.namespace, 'get', 'pods', '-l', 'app.kubernetes.io/name=valkey-operator']);
+  for (const p of pods.items) for (const s of p.status?.containerStatuses ?? []) console.log(`operator ${s.image} ${s.imageID}`);
 }
 
 export async function clusterUp(cfg: SimConfig) {

@@ -225,3 +225,51 @@ BetterDB during the roll: first node_failover (cluster-wide group, "with correla
 - **Correction (2026-11-11):** operator #563 is closed as a duplicate of **#552** (open); fix PR **#562** (open) closes #552 and describes the same mechanism (replacement pod Ready on PING before it has joined and synced). Prospect PDF now references #552/#562.
 - **Correction (2026-11-11):** slow-commands latency is NOT the 3-consecutive-samples rule (slowlog_last_id uses consecutiveRequired: 1, `apps/api/src/anomaly/anomaly.types.ts`); BetterDB reads SLOWLOG every 30 s (`slowlog-analytics.service.ts` DEFAULT_POLL_INTERVAL_MS = 30000). Final run's slowlog findings after injection landed at 12.0, 42.2, 72.1, 102.2, 131.8, 161.5 s — a 30 s grid. 10.8 s / 22.7 s = random wait for the next read. Prospect PDF corrected.
 - **Pre-send validation (2026-11-11), final run:** removed "failovers always landed on a synced replica" — 7 of 13 promoted replicas' last sample (~5 s before promotion) showed link down / sync in progress; 5 s sampling can't settle it either way. **Open question worth investigating:** some promoted pods (e.g. valkey-bz-5-0-0) never showed an in-sync sample in their new incarnation before promotion. 31/36 restarted pods were marked Ready before their new incarnation's first in-sync sample (up to ~34 s) — matches operator PR #562. Warm-up slowlog alerts: 76 on replicas, 12 primaries, 5 cluster-wide; "own polling" evidence covers primaries only.
+
+<!-- run:2026-11-27T10-05-46-212-s42 -->
+## Run 2026-11-27T10-05-46-212-s42 (2026-11-27T10:05:46.212Z)
+
+> Tested on a 12-shard × 2-replica Valkey cluster on a single host (kind); synthetic workload; **not prod numbers**. Times are detection latencies on this rig, not SLAs.
+
+**Setup.** 12 shards × (1 + 2) = 36 pods, cluster mode, valkey-operator `main` @ 41647ff (image sha256:981cd31b…; chart 0.9.0 + pods/status RBAC), `valkey/valkey:9.1.2`, maxmemory 256mb/node, no persistence. kind v1.37.0 on 16 vCPU / 63 GiB, linux 6.6.144-3-MANJARO. BetterDB `betterdb/monitor:0.56.0-no-ai`, headless-Service seed, 36 auto-registered node connections, 1 s anomaly poll. Load: app-gen 3000 rps (GLIDE, messaging mix) + memtier 128 req/s; 1,000,000 keys preloaded.
+
+**Result: 1/1 injections detected on target; 332 unmatched detections (false positives) — slowlog_last_id ×242, connections ×74, group:slow_queries ×11, group:connection_leak ×3.**
+
+| phase | target | detected | inject→detect | onset→detect | what BetterDB said | ground truth |
+|---|---|---|---|---|---|---|
+| rollingUpdate | cluster | yes (exact) | 124.5 s | -2.1 s | critical replication_role @valkey-bz-0-0-0: CRITICAL: Node role changed from master to replica — possible failover or split-brain dete; group node_failover: Node failover detected — this instance transitioned role | 12/12 shards promoted; 12 shards had a primary with 0 attached replicas |
+
+"onset→detect" measures from the first ground-truth signal (e.g. first eviction, first slowlog entry, replica promotion), which is the fairer number; negative = BetterDB flagged before our 1 s/5 s truth sampling saw it.
+
+**Misses and false positives.** No misses. Unmatched detections by metric: connections 74, group:connection_leak 3, group:slow_queries 11, keyspace_misses 2, slowlog_last_id 242.
+
+**Operator lifecycle observations.**
+- Primary kill not run.
+- Rolling update took 888.2 s; first/last shard promotion at 126.6 s / 830.4 s.
+- Primary with zero attached replicas during the roll (1 s sampling of connected_slaves; cf. operator #563) in 12/12 shards — longest per shard: shard 0 54 s, shard 1 41 s, shard 2 13 s, shard 3 12 s, shard 4 32 s, shard 5 11 s, shard 6 12 s, shard 7 12 s, shard 8 12 s, shard 9 13 s, shard 10 13 s, shard 11 12 s.
+- Spans with no replica reporting master_link_status:up (5 s sampling): shard 0: 50–115 s, 705–710 s; shard 1: 185–245 s; shard 2: 295–320 s; shard 3: 350–370 s; shard 4: 400–440 s; shard 5: 480–505 s; shard 6: 525–530 s, 535–555 s; shard 7: 525–530 s, 585–605 s; shard 8: 525–530 s, 635–655 s; shard 9: 525–530 s, 690–710 s; shard 10: 525–530 s, 740–765 s; shard 11: 525–530 s, 795–820 s.
+
+**Next steps.** Repeat on dedicated hardware to remove host-contention noise; run the hard-kill variant; compare stock v0.55.0 against the counter-rate fix branch on the same timeline.
+
+<!-- /run:2026-11-27T10-05-46-212-s42 -->
+
+## Retest on operator `main` (with #637) — 2026-11-27
+
+Operator `ghcr.io/valkey-io/valkey-operator:main` @ 41647ff (digest `sha256:981cd31b54b29ee637facd9d0e9419cb2fae88ca8fc9d0fa965022351eb9c575`), CRDs from `main`, chart 0.9.0 plus `infra/operator/pods-status-rbac.yaml` (#637 patches `pods/status`; the chart RBAC for it is valkey-helm#339, unreleased). BetterDB 0.56.0. Same rig: 12 shards × 2 replicas on kind.
+
+**Ready vs. sync (roll 1, under load, 1 s sampling).** #637's gate works: every restarted pod's Ready time equals its `valkey.io/initial-sync-complete` gate time, and lands within ±3 s of its first `master_link_status:up` sample (v0.8.0: up to ~34 s early). Script: `scripts/readiness-vs-sync.py`.
+
+**Zero-replica windows remain.** Roll 1: 12/12 shards had a data-holding primary with 0 attached replicas; longest per shard 8–41 s. Cause, from `scripts/watch-pod-readiness.sh` output: in every shard the operator deletes the second replica pod while the first restarted replica is still not Ready (gate false). The primary's deletion always waited for a Ready replica. 6 more rolls without load (`runs/repro-ghost-main/`, `scripts/deletion-vs-peer-ready.py`): 36 deletions per roll, and in every roll exactly 12 (one per shard) happened while a shard peer was not Ready — 72/72 shard-rolls. #637 gates the PDB/Service, not the walk.
+
+**Ghost master is still there.** `scripts/repro-ghost-master.sh`, 6 alternating rolls 9.1.2 ↔ 9.1.3, 300 s observation each, no load:
+
+| round | ghost | listed as master by | first seen after Ready | lasted |
+|---|---|---|---|---|
+| 1 | — | | | |
+| 2 | valkey-bz-4-1-0 | 13/36 | 14 s | whole 300 s window (until next roll) |
+| 3 | valkey-bz-2-0-0 | 7/36 | 11 s | whole 300 s window (until next roll) |
+| 4 | valkey-bz-4-0-0 | 13/36 | 7 s | whole 300 s window (until next roll) |
+| 5 | — | | | |
+| 6 | valkey-bz-7-0-0 | 22/36 | 6 s | still present at the last check (see evidence.txt) |
+
+Each time the node itself says `myself,slave` and is replicating (round 6: its primary 0bcc3f14 / valkey-bz-7-1-0 reports it `state=online`), while other nodes — including that same primary — list it as a slotless `master` at config epoch 367 vs. the node's own 366. Snapshot: `runs/repro-ghost-main/evidence.txt`. Not filed upstream yet.
