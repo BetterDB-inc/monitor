@@ -155,11 +155,16 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   private readonly epochs = new PlacementEpochs();
   private readonly gateCache = new Map<
     string,
-    { at: number; key: string; shardIds: string[]; gate: PlacementGateResult }
+    { at: number; key: string; shardIds: string[]; version: number; gate: PlacementGateResult }
   >();
   private readonly gateReads = new Map<
     string,
-    { key: string; shardIds: string[]; read: Promise<PlacementGateResult> }
+    {
+      key: string;
+      shardIds: string[];
+      version: number | null;
+      read: Promise<PlacementGateResult>;
+    }
   >();
   private stopListening: (() => void) | null = null;
 
@@ -239,9 +244,11 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   ): Promise<PlacementStatus> {
     const [policy, support] = await Promise.all([policyRead, this.support(seedId)]);
     const mode = this.modeOf(policy, seedId);
-    const { settings, version, invalid } = settingsReadOf(policy);
+    const snapshot = settingsReadOf(policy);
+    const { settings, version, invalid } = snapshot;
     const selectableModes = PLACEMENT_SETTABLE_MODES.filter((each) => support.modes[each].available);
-    const recommendations = mode === 'observe' ? [] : await this.recommendationsOf(seedId);
+    const recommendations =
+      mode === 'observe' ? [] : await this.recommendationsOf(seedId, snapshot);
     return {
       connectionId: seedId,
       mode,
@@ -258,9 +265,12 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
-  private async recommendationsOf(seedId: string): Promise<PlacementRecommendation[]> {
+  private async recommendationsOf(
+    seedId: string,
+    policy: PlacementSettingsRead,
+  ): Promise<PlacementRecommendation[]> {
     const plans = this.anomaly.placementPlans(seedId);
-    const gates = await this.cachedGates(seedId, plans);
+    const gates = await this.cachedGates(seedId, plans, policy);
     return plans.map((plan, index) => ({
       sourceShardId: plan.sourceShardId,
       targetShardIds: targetsOf(plan.moves),
@@ -541,17 +551,25 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   private cachedGates(
     connectionId: string,
     plans: readonly RebalancePlan[],
+    policy?: PlacementSettingsRead,
   ): Promise<PlacementGateResult[]> {
     const now = Date.now();
+    const sameVersion = (version: number | null) =>
+      policy === undefined || version === policy.version;
     const known = (plan: RebalancePlan): Promise<PlacementGateResult> | null => {
       const key = this.gateKeyFor(connectionId, plan);
       const cacheKey = `${connectionId}\u0000${plan.sourceShardId}`;
       const cached = this.gateCache.get(cacheKey);
-      if (cached && cached.key === key && now - cached.at < GATE_CACHE_MS) {
+      if (
+        cached &&
+        cached.key === key &&
+        sameVersion(cached.version) &&
+        now - cached.at < GATE_CACHE_MS
+      ) {
         return Promise.resolve(cached.gate);
       }
       const reading = this.gateReads.get(cacheKey);
-      return reading && reading.key === key ? reading.read : null;
+      return reading && reading.key === key && sameVersion(reading.version) ? reading.read : null;
     };
     const gates = plans.map(known);
     const missing = plans.filter((_, index) => gates[index] === null);
@@ -564,7 +582,9 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       this.warnReadOf(clusterId),
     );
     return Promise.all(
-      plans.map((plan, index) => gates[index] ?? this.gateFromCluster(connectionId, plan, cluster)),
+      plans.map(
+        (plan, index) => gates[index] ?? this.gateFromCluster(connectionId, plan, cluster, policy),
+      ),
     );
   }
 
@@ -572,6 +592,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     connectionId: string,
     plan: RebalancePlan,
     cluster: Promise<PlacementClusterRead>,
+    policy?: PlacementSettingsRead,
   ): Promise<PlacementGateResult> {
     const key = this.gateKeyFor(connectionId, plan);
     const cacheKey = `${connectionId}\u0000${plan.sourceShardId}`;
@@ -582,10 +603,20 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     };
     const shardIds = [subject.sourceShardId, ...subject.targetShardIds];
     const owns = () => this.gateReads.get(cacheKey)?.read === read;
-    const read = cluster
-      .then((shared) => this.judgeGate(connectionId, subject, 'approve', shared))
-      .then((gate) => {
-        if (owns()) this.gateCache.set(cacheKey, { at: Date.now(), key, shardIds, gate });
+    const read = Promise.all([cluster, policy ?? this.settingsOf(this.seedOf(connectionId))])
+      .then(async ([shared, used]) => {
+        const gate = await this.judgeGate(connectionId, subject, 'approve', shared, {
+          policy: used,
+        });
+        if (owns()) {
+          this.gateCache.set(cacheKey, {
+            at: Date.now(),
+            key,
+            shardIds,
+            version: used.version,
+            gate,
+          });
+        }
         return gate;
       })
       .catch((err: unknown): PlacementGateResult => {
@@ -595,7 +626,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       .finally(() => {
         if (this.gateReads.get(cacheKey)?.read === read) this.gateReads.delete(cacheKey);
       });
-    this.gateReads.set(cacheKey, { key, shardIds, read });
+    this.gateReads.set(cacheKey, { key, shardIds, version: policy?.version ?? null, read });
     return read;
   }
 
