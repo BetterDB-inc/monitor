@@ -1067,6 +1067,7 @@ export class AnomalyService
   private topologyDivergenceEventSeverity = new Map<string, AnomalySeverity>();
   private topologyDivergenceEventAt = new Map<string, number>();
   private topologyDivergenceEventKinds = new Map<string, Set<string>>();
+  private topologyDivergenceSeverityFloor = new Map<string, AnomalySeverity>();
   private topologyDivergenceOpen = new Map<string, Map<string, OpenDivergence>>();
   private partialMembershipOpen = new Map<string, Map<string, OpenDivergence<PartialMembership>>>();
   private partialMembershipRounds = new Map<string, PartialMembershipRound>();
@@ -8933,7 +8934,10 @@ export class AnomalyService
   ): AnomalyEvent {
     const nodeAddr = this.topologyDivergenceNodeAddr(round, group);
     const id = randomUUID();
-    const severity = divergenceSeverity(group);
+    const computedSeverity = divergenceSeverity(group);
+    const floor = this.topologyDivergenceSeverityFloor.get(group.signature);
+    this.topologyDivergenceSeverityFloor.delete(group.signature);
+    const severity = floor && outranksSeverity(floor, computedSeverity) ? floor : computedSeverity;
     this.topologyDivergenceEventOwners.set(id, ctx.connectionId);
     this.topologyDivergenceEventSeverity.set(id, severity);
     this.topologyDivergenceEventAt.set(id, timestamp);
