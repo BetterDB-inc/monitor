@@ -1331,6 +1331,52 @@ describe('PlacementService', () => {
         });
       });
 
+      it('reads the status gates again once another instance saves the policy', async () => {
+        const { service, storage, anomaly } = await setup();
+        await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+        anomaly.placementJobsSince.mockReturnValue(1);
+        anomaly.placementPlans.mockReturnValue([
+          { kind: 'plan', sourceShardId: 'a', moves } as unknown as RebalancePlan,
+        ]);
+        expect((await service.getStatus('seed')).recommendations[0].gate.allowed).toBe(true);
+        await storage.savePlacementSettings(
+          {
+            connectionId: 'seed',
+            settings: { ...DEFAULT_PLACEMENT_SETTINGS, maxMigrationsPerHour: 1 },
+            updatedAt: 2,
+            modeIfNew: 'recommend',
+          },
+          0,
+        );
+
+        const status = await service.getStatus('seed');
+
+        expect(status.policyVersion).toBe(1);
+        expect(status.recommendations[0].gate).toMatchObject({
+          allowed: false,
+          blockers: [expect.objectContaining({ kind: 'budget' })],
+        });
+      });
+
+      it('judges the status gates under the policy the status reports', async () => {
+        const { service, storage, anomaly } = await setup();
+        await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+        anomaly.placementJobsSince.mockReturnValue(1);
+        anomaly.placementPlans.mockReturnValue([
+          { kind: 'plan', sourceShardId: 'a', moves } as unknown as RebalancePlan,
+        ]);
+        jest.spyOn(service, 'settingsOf').mockResolvedValue({
+          settings: { ...DEFAULT_PLACEMENT_SETTINGS, maxMigrationsPerHour: 1 },
+          version: 2,
+          invalid: null,
+        });
+
+        const status = await service.getStatus('seed');
+
+        expect(status.policyVersion).toBe(0);
+        expect(status.recommendations[0].gate.allowed).toBe(true);
+      });
+
       it('takes the trigger time of a stored action over the live trigger', async () => {
         const { service, anomaly } = await setup();
         const now = Date.now();

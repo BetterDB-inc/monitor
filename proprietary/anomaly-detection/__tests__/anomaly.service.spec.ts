@@ -5157,6 +5157,39 @@ describe('AnomalyService', () => {
             ]);
           });
 
+          it('drops an unsaved event resolved while the stored read is pending, keeping one saved meanwhile', async () => {
+            let answer: (rows: unknown[]) => void = () => undefined;
+            storage.getAnomalyEvents.mockImplementation(
+              () =>
+                new Promise((resolve) => {
+                  answer = resolve;
+                }),
+            );
+            const event = (id: string, timestamp: number) => ({
+              id,
+              connectionId: 'conn-a',
+              metricType: 'topology_divergence',
+              timestamp,
+              resolved: false,
+              persisted: false,
+            });
+            const closing = event('closing', 6);
+            const saved = event('saved', 7);
+            (service as any).recentAnomalies = [closing, saved];
+
+            const read = service.placementOpenEvents('conn-a');
+            for (let i = 0; i < 50 && storage.getAnomalyEvents.mock.calls.length === 0; i++) {
+              await Promise.resolve();
+            }
+            closing.resolved = true;
+            saved.persisted = true;
+            answer([]);
+
+            await expect(read).resolves.toEqual([
+              { metricType: 'topology_divergence', nodeId: null, openedAt: 7 },
+            ]);
+          });
+
           it('takes no open cluster state event as a failure once a later one recovered', async () => {
             const state = (value: number, timestamp: number) => ({
               metricType: 'cluster_state',
@@ -5256,6 +5289,53 @@ describe('AnomalyService', () => {
               clock - 3 * hour,
               clock - 3 * hour,
               clock - hour,
+            ]);
+          });
+
+          it('rescues a cut incident with only the signals still unresolved', async () => {
+            const hour = 60 * 60_000;
+            const read = jest.spyOn(service as any, 'readIncidentTimelines');
+            const entry = (anomalyId: string, nodeId: string, timestamp: number) => ({
+              anomalyId,
+              connectionId: 'conn-a',
+              metricType: 'memory_used',
+              timestamp,
+              recoveryState: 'open',
+              node: { nodeId },
+            });
+            read.mockResolvedValueOnce([
+              {
+                recovery: { status: 'degraded', openSignals: ['memory_used'] },
+                startedAt: clock - 3 * hour,
+                lastEventAt: clock - 3 * hour + 60_000,
+                matchedPatterns: [],
+                sequenceMatches: [],
+                entries: [
+                  entry('target', 'c0000000', clock - 3 * hour),
+                  entry('other', 'd0000000', clock - 3 * hour + 60_000),
+                ],
+              },
+            ]);
+            await service.placementIncidents('conn-a');
+            storage.getAnomalyEvents.mockResolvedValue([
+              { id: 'other', connectionId: 'conn-a', metricType: 'memory_used', resolved: false },
+            ]);
+            read.mockImplementationOnce(cutTimelines(clock - 2 * hour));
+
+            const cut = await service.placementIncidents('conn-a');
+
+            expect(cut.incidents).toEqual([
+              {
+                recovery: 'degraded',
+                patterns: [],
+                signals: [
+                  {
+                    metricType: 'memory_used',
+                    nodeId: 'd0000000',
+                    openedAt: clock - 3 * hour + 60_000,
+                  },
+                ],
+              },
             ]);
           });
 
@@ -22226,6 +22306,59 @@ describe('AnomalyService', () => {
       expect(storage.getAnomalyEvents).toHaveBeenCalledTimes(10);
       expect(events).toHaveLength(50_000);
       expect(warn).toHaveBeenCalledWith('Incident history for conn-1 stopped at 50000 events');
+    });
+
+    it('warns of the scan cap once a minute for each scope', async () => {
+      const t = Date.now() - 3 * 60 * MIN;
+      const warn = jest.spyOn((service as any).logger, 'warn').mockImplementation();
+      const pageStart = (after?: { id: string }) =>
+        after ? Number(after.id.split('-').pop()) + 1 : 0;
+      storage.getAnomalyEvents.mockImplementation(async ({ after }: any) =>
+        Array.from({ length: 5000 }, (_, i) => ({
+          ...anomaly({ id: `event-${pageStart(after) + i}`, timestamp: t }),
+          anomalyType: 'spike',
+        })),
+      );
+      let at = Date.now();
+      jest.spyOn(Date, 'now').mockImplementation(() => at);
+      const load = (id: string) => (service as any).loadIncidentEvents(id, t, undefined);
+
+      await load('conn-1');
+      at += 59_999;
+      await load('conn-1');
+      await load('conn-2');
+      at += 1;
+      await load('conn-1');
+
+      expect(
+        warn.mock.calls.map(([message]) => message).filter((m) => /stopped at/.test(String(m))),
+      ).toEqual([
+        'Incident history for conn-1 stopped at 50000 events',
+        'Incident history for conn-2 stopped at 50000 events',
+        'Incident history for conn-1 stopped at 50000 events',
+      ]);
+    });
+
+    it('reads a pending save that left memory into the incident events, storage winning', async () => {
+      const t = Date.now() - 3 * 60 * MIN;
+      const outbox = (service as any).persistenceOutbox;
+      outbox.enqueueSave(anomaly({ id: 'pending', timestamp: t }), undefined, 0);
+      outbox.enqueueSave(anomaly({ id: 'both', timestamp: t, value: 1 }), undefined, 0);
+      outbox.enqueueSave(anomaly({ id: 'early', timestamp: t - MIN }), undefined, 0);
+      outbox.enqueueSave(
+        anomaly({ id: 'elsewhere', timestamp: t, connectionId: 'conn-z' }),
+        undefined,
+        0,
+      );
+      (service as any).recentAnomalies = [];
+      pagedStorage([{ ...anomaly({ id: 'both', timestamp: t, value: 2 }), anomalyType: 'spike' }]);
+
+      const events = await (service as any).loadIncidentEvents('conn-1', t, undefined);
+
+      expect(events.map((e: AnomalyEvent) => [e.id, e.value]).sort()).toEqual([
+        ['both', 2],
+        ['pending', 1],
+      ]);
     });
 
     it('binds the next firing to the earliest of many later events', async () => {

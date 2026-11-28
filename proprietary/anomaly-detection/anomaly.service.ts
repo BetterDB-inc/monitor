@@ -814,6 +814,7 @@ interface LastHourGroup extends Pick<CorrelatedAnomalyGroup, 'timestamp' | 'patt
 
 const INCIDENT_HISTORY_PAGE_SIZE = 5_000;
 const MAX_SCANNED_CALLER_EVENTS = 50_000;
+const HISTORY_CAP_WARN_EVERY_MS = 60_000;
 const NEXT_FIRING_CONCURRENCY = 5;
 const NEXT_FIRING_TTL_MS = 5 * 60_000;
 const NEXT_FIRING_CACHE_SIZE = 2_000;
@@ -832,6 +833,7 @@ interface CountedPlacementIncident {
   lastEventAt: number;
   anomalyIds: string[];
   openIds: string[];
+  signalIds: string[];
   incident: PlacementGateIncident;
 }
 
@@ -1070,6 +1072,7 @@ export class AnomalyService
   >();
   private rebalancePolicyResolver: ((seedId: string) => Promise<RebalancePolicy>) | null = null;
   private rebalancePolicyWarned = new Map<string, string>();
+  private historyCapWarnedAt = new Map<string, number>();
   private rebalanceRuns = new Map<string, Map<string, RebalanceRun>>();
   private replacedRebalanceRuns = new Map<string, RebalanceRun[]>();
   private placementIncidentReads = new Map<string, PlacementIncidentMemory>();
@@ -1798,6 +1801,7 @@ export class AnomalyService
     this.hotShardKeys.delete(connectionId);
     this.hotShardRebalance.delete(connectionId);
     this.rebalancePolicyWarned.delete(connectionId);
+    this.historyCapWarnedAt.delete(connectionId);
     this.rebalanceRuns.delete(connectionId);
     this.replacedRebalanceRuns.delete(connectionId);
     this.placementIncidentReads.delete(connectionId);
@@ -7626,7 +7630,7 @@ export class AnomalyService
           connectionId: source,
         }));
         for (const event of [...unsavedBefore, ...this.unsavedUnresolvedEvents(source)]) {
-          if (held.has(event.id)) continue;
+          if (held.has(event.id) || event.resolved) continue;
           held.add(event.id);
           events.push({ ...event, connectionId: source });
         }
@@ -7789,6 +7793,9 @@ export class AnomalyService
       openIds: incident.entries
         .filter((entry) => entry.recoveryState === 'open' && entry.anomalyId)
         .map((entry) => entry.anomalyId),
+      signalIds: incident.entries
+        .filter((entry) => entry.recoveryState !== 'recovered')
+        .map((entry) => entry.anomalyId),
       incident: this.placementIncidentOf(incident),
     };
   }
@@ -7802,13 +7809,26 @@ export class AnomalyService
   ): CountedPlacementIncident[] {
     const seen = new Set(visible.flatMap((each) => each.anomalyIds));
     const open = new Set(unresolved.flat().map((event) => event.id));
-    return earlier.filter(
-      (each) =>
-        each.startedAt < cutAt &&
-        (each.openIds.length > 0
-          ? each.openIds.some((id) => !seen.has(id) && open.has(id))
-          : !each.anomalyIds.some((id) => seen.has(id)) && each.lastEventAt >= hourAgo),
-    );
+    return earlier
+      .filter(
+        (each) =>
+          each.startedAt < cutAt &&
+          (each.openIds.length > 0
+            ? each.openIds.some((id) => !seen.has(id) && open.has(id))
+            : !each.anomalyIds.some((id) => seen.has(id)) && each.lastEventAt >= hourAgo),
+      )
+      .map((each) => {
+        if (each.openIds.length === 0) return each;
+        const kept = each.signalIds.map((id) => !id || open.has(id));
+        return {
+          ...each,
+          signalIds: each.signalIds.filter((_, index) => kept[index]),
+          incident: {
+            ...each.incident,
+            signals: each.incident.signals.filter((_, index) => kept[index]),
+          },
+        };
+      });
   }
 
   private placementLooseIncidents(
@@ -12353,7 +12373,7 @@ export class AnomalyService
     const scope = connectionId ? this.scopeFilter(connectionId) : undefined;
     const stored = await this.storedAnomaliesInRange(scope, loadFrom, endTime, strict);
     const members = new Set(scope?.connectionIds);
-    const cached = this.recentAnomalies.filter(
+    const cached = [...this.recentAnomalies, ...this.persistenceOutbox.unsavedAnomalies()].filter(
       (e) =>
         e.timestamp >= loadFrom &&
         (!endTime || e.timestamp <= endTime) &&
@@ -12419,9 +12439,13 @@ export class AnomalyService
         events[events.length - 1].timestamp,
       );
     }
-    this.logger.warn(
-      `Incident history for ${scope?.id ?? 'all connections'} stopped at ${events.length} events`,
-    );
+    const warnedFor = scope?.id ?? 'all connections';
+    const now = Date.now();
+    const warnedAt = this.historyCapWarnedAt.get(warnedFor);
+    if (warnedAt === undefined || now - warnedAt >= HISTORY_CAP_WARN_EVERY_MS) {
+      this.historyCapWarnedAt.set(warnedFor, now);
+      this.logger.warn(`Incident history for ${warnedFor} stopped at ${events.length} events`);
+    }
     return events;
   }
 
