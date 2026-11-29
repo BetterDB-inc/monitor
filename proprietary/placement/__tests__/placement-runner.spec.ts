@@ -105,6 +105,9 @@ class FakePort implements SlotMovePort {
     return { status: 'sent' as const };
   }
   refusePlan() {}
+  cancelBlocker() {
+    return null;
+  }
   slotMoveStarted(connectionId: string) {
     this.started.push(connectionId);
   }

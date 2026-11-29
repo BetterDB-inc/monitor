@@ -10,6 +10,7 @@ import { AnomalyController } from '../anomaly.controller';
 import { AnomalyService } from '../anomaly.service';
 import { McpAnomalyController } from '../mcp-anomaly.controller';
 import { PlacementService } from '../../placement/placement.service';
+import { PlacementRunnerService } from '../../placement/placement-runner.service';
 import { summarizeDisagreements } from '../topology-disagreements';
 
 const AT = 1_000_000;
@@ -112,6 +113,7 @@ describe('topology disagreement routes', () => {
         { provide: ConnectionRegistry, useValue: registry },
         { provide: LicenseService, useValue: license },
         { provide: PlacementService, useValue: {} },
+        { provide: PlacementRunnerService, useValue: {} },
       ],
     })
       .overrideGuard(AgentTokenGuard)

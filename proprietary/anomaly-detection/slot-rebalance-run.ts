@@ -49,6 +49,14 @@ export const runNodesOf = (nodes: readonly ClusterNode[]): RunNode[] =>
     ];
   });
 
+export const jobNamesOf = (report: RunReport) => [
+  ...new Set([
+    ...report.finishedJobs,
+    ...report.failed.map((entry) => entry.jobName),
+    ...report.jobViews.flatMap((view) => (view.jobName ? [view.jobName] : [])),
+  ]),
+];
+
 export interface RunReport {
   jobViews: Array<{
     jobName?: string;

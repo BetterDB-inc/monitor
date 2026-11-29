@@ -40,6 +40,8 @@ import { isManagedProviderBuild } from '@app/monitor/provider-detector';
 import { withTimeout } from '@app/common/utils/with-timeout';
 import type { ClusterNode } from '@app/common/types/metrics.types';
 import { AnomalyService } from '../anomaly-detection/anomaly.service';
+import { PlacementRunnerService } from './placement-runner.service';
+import type { ActivityActor } from '@app/activity/activity.service';
 import type { ServedHotShardDetail } from '../anomaly-detection/hot-shard-detector';
 import {
   DEFAULT_REBALANCE_POLICY,
@@ -75,7 +77,6 @@ const POLICY_CACHE_MS = 30_000;
 const SHARD_NODES_TIMEOUT_MS = 2_000;
 const GATE_CACHE_MS = 10_000;
 const WARN_EVERY_MS = 60_000;
-const BUDGET_WINDOW_MS = 60 * 60_000;
 
 export class PlacementModeError extends Error {
   constructor(
@@ -104,6 +105,7 @@ export interface PlacementGateSubject {
   sourceShardId: string;
   targetShardIds: readonly string[];
   moveCount: number;
+  slots?: readonly number[];
 }
 
 export interface PlacementGateOptions {
@@ -172,6 +174,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     @Inject('STORAGE_CLIENT') private readonly storage: StoragePort,
     private readonly registry: ConnectionRegistry,
     private readonly anomaly: AnomalyService,
+    private readonly runner: PlacementRunnerService,
     private readonly config: ConfigService,
     private readonly prometheus: PrometheusService,
     @Optional() @Inject(WORKSPACE_CONFIG) private readonly workspace?: WorkspaceConfig,
@@ -181,6 +184,20 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
 
   onModuleInit(): void {
     this.anomaly.setRebalancePolicyResolver((seedId) => this.rebalancePolicyFor(seedId));
+    this.runner.setGate((action, step) =>
+      this.gateFor(
+        action.connectionId,
+        {
+          sourceShardId: step.sourceNodeId,
+          targetShardIds: [step.targetNodeId],
+          moveCount: 1,
+          slots: step.ranges.flatMap(([start, end]) =>
+            Array.from({ length: end - start + 1 }, (_, offset) => start + offset),
+          ),
+        },
+        action.modeAtCreation === 'auto' ? 'auto' : 'approve',
+      ),
+    );
     this.anomaly.setClusterNodesObserver((connectionId, nodes, at) =>
       this.observeEpochs(connectionId, nodes, at),
     );
@@ -214,7 +231,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       connectionId,
       reads,
       at,
-      this.anomaly.placementMovedShardsSince(connectionId, at - PLACEMENT_EPOCH_WINDOW_MS),
+      this.runner.movedShardsSince(connectionId, at - PLACEMENT_EPOCH_WINDOW_MS),
     );
   }
 
@@ -345,10 +362,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     const { settings, invalid } = await this.settingsOf(seedId);
     if (invalid && !invalid.exclusionsReadable)
       throw new PlacementPolicyUnreadableError(invalid.problems);
-    return rebalancePolicyOf(
-      settings,
-      this.anomaly.placementJobsSince(seedId, Date.now() - BUDGET_WINDOW_MS),
-    );
+    return rebalancePolicyOf(settings, (await this.runner.budgetOf(seedId)).jobsUsed);
   }
 
   private async readPolicy(seedId: string): Promise<PlacementPolicy | null> {
@@ -426,11 +440,12 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     connectionId: string,
     shardId: string,
     confirmed: readonly ConfirmedMove[],
-    startedBy: RebalanceRunActor,
+    actor: ActivityActor,
   ): Promise<RebalanceRunResult> {
     const seedId = this.seedOf(connectionId);
     const policy = await this.readPolicy(seedId);
-    if ((await this.runningMode(seedId, policy)) === 'observe') {
+    const mode = await this.runningMode(seedId, policy);
+    if (mode === 'observe') {
       return { status: 'blocked', blockedBy: 'observe_mode' };
     }
     const gate = await this.gateFor(
@@ -443,7 +458,12 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       this.forgetGates(connectionId, [shardId, ...targetsOf(confirmed)]);
       return { status: 'blocked', blockedBy: 'gate', blockers: gate.blockers };
     }
-    const result = await this.anomaly.runRebalance(connectionId, shardId, confirmed, startedBy);
+    const { settings } = settingsReadOf(policy);
+    const result = await this.runner.run(connectionId, shardId, confirmed, actor, {
+      mode,
+      settings,
+      version: policy?.version ?? 0,
+    });
     if (result.status === 'refused' && result.serverReply && isAclRefusal(result.message)) {
       this.aclDenied.set(seedId, null);
       this.supportCache.delete(seedId);
@@ -517,15 +537,16 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       policy ?? this.settingsOf(seedId),
       this.readOnlySupport(seedId),
     ]);
+    const cooldownLeftSlots =
+      subject.slots && purpose !== 'rollback'
+        ? await this.cooldownLeftSlots(seedId, subject, settings, now)
+        : null;
     const facts = placementGateFactsOf(
       read,
       this.epochs,
       seedId,
       {
-        budget: {
-          jobsUsed: this.anomaly.placementJobsSince(seedId, now - BUDGET_WINDOW_MS),
-          bytesUsed: 0,
-        },
+        budget: await this.runner.budgetOf(seedId, now),
         paused: false,
         supported: support.modes[purpose === 'auto' ? 'auto' : 'recommend'].available,
         sourceShardId: subject.sourceShardId,
@@ -536,16 +557,27 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
             ? options.sourceTriggerFiredAt
             : (this.triggerOf(seedId, subject.sourceShardId, now)?.firedAt ?? null),
         quarantinedShardIds: [],
-        cooldownLeftSlots: null,
-        movedShardIds: this.anomaly.placementMovedShardsSince(
-          seedId,
-          now - PLACEMENT_EPOCH_WINDOW_MS,
-        ),
+        cooldownLeftSlots,
+        movedShardIds: this.runner.movedShardsSince(seedId, now - PLACEMENT_EPOCH_WINDOW_MS),
       },
       now,
     );
     const unreadable = invalid ? [...facts.unreadable, 'the placement policy'] : facts.unreadable;
     return placementGate({ ...facts, unreadable }, settings, now, purpose);
+  }
+
+  private async cooldownLeftSlots(
+    seedId: string,
+    subject: PlacementGateSubject,
+    settings: PlacementSettings,
+    now: number,
+  ): Promise<number> {
+    const { cooldown, noReturn } = await this.runner.cooldownOf(seedId, settings, now);
+    return (subject.slots ?? []).filter(
+      (slot) =>
+        !cooldown.has(slot) &&
+        !subject.targetShardIds.some((target) => noReturn.get(slot)?.has(target)),
+    ).length;
   }
 
   private cachedGates(
