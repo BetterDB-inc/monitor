@@ -1,10 +1,13 @@
+import type { PlacementSettings } from '@betterdb/shared';
 import {
+  DEFAULT_REBALANCE_POLICY,
   HOT_KEY_SLOTS,
   type HashTagAdvice,
   type HashTagRead,
   type HotKeyRead,
   type HotKeyReader,
   type PlacementSupportFacts,
+  type RebalancePolicy,
   type RebalanceShard,
   type ShardLoadSample,
   type ShardLoadTracker,
@@ -113,4 +116,18 @@ export function hotShardAdvice(
   read: HotShardRead,
 ): HashTagAdvice {
   return hashTagAdvice(read.hashTags, tracker.slotsOf(shardId), tracker.medianKeyCount());
+}
+
+export function rebalancePolicyOf(settings: PlacementSettings, jobsUsed = 0): RebalancePolicy {
+  return {
+    ...DEFAULT_REBALANCE_POLICY,
+    nodeCpuLimitUsecPerSecond: settings.nodeCpuLimitUsecPerSecond,
+    resolveRatio: settings.resolveRatio,
+    excludedShardIds: settings.excludedShardIds,
+    excludedSlots: settings.excludedSlots,
+    maxTargets: Math.max(
+      1,
+      Math.min(DEFAULT_REBALANCE_POLICY.maxTargets, settings.maxMigrationsPerHour - jobsUsed),
+    ),
+  };
 }

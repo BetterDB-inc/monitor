@@ -1,0 +1,424 @@
+import type {
+  PlacementAction,
+  PlacementGateResult,
+  PlacementSettings,
+  PlacementStep,
+} from '@betterdb/shared';
+import { rebalancePolicyOf, rebalanceShards } from './glue';
+import { type LoadModel, TOTAL_SLOTS, slotKeys } from './model';
+import {
+  type ConfirmedMove,
+  type PlacementFactsPort,
+  type PlacementNodeRead,
+  type PlacementRunner,
+  type RebalancePlan,
+  type RunReport,
+  type SlotMoveCall,
+  type SlotMoveNode,
+  type SlotMovePort,
+  type SlotMovePrepared,
+  type RebalanceRunResult,
+  PLACEMENT_EPOCH_WINDOW_MS,
+  PlacementEpochs,
+  jobNamesOf,
+  placementGate,
+  planRebalances,
+  readPlacementGateFacts,
+  sameMoves,
+} from './product';
+import type { Simulation } from './simulate';
+
+export const BYTES_PER_KEY = 8 * 1024;
+export const BYTES_PER_SECOND = 1024 ** 2;
+
+export interface EmulatedJob {
+  jobName: string;
+  sourceNodeId: string;
+  targetNodeId: string;
+  ranges: Array<[number, number]>;
+  bytes: number;
+  startedAt: number;
+  finishAt: number;
+  state: 'running' | 'finished' | 'cancelled';
+  foreign: boolean;
+}
+
+export interface Clock {
+  now: number;
+}
+
+interface EmulatedNode {
+  id: string;
+  address: string;
+  configEpoch: number;
+}
+
+const rangeText = (ranges: ReadonlyArray<readonly [number, number]>) =>
+  ranges.map(([start, end]) => (start === end ? `${start}` : `${start}-${end}`)).join(' ');
+
+export class EmulatedCluster {
+  readonly jobs: EmulatedJob[] = [];
+  private readonly owner: string[];
+  private readonly nodes: EmulatedNode[];
+  private count = 0;
+
+  constructor(
+    private readonly model: LoadModel,
+    readonly clock: Clock,
+  ) {
+    this.nodes = model.shards.map((shard) => ({
+      id: shard.nodeId,
+      address: shard.address,
+      configEpoch: 1,
+    }));
+    this.owner = Array.from<string>({ length: TOTAL_SLOTS });
+    for (const shard of model.shards) {
+      for (let slot = shard.slots[0]; slot <= shard.slots[1]; slot++)
+        this.owner[slot] = shard.nodeId;
+    }
+  }
+
+  bytesOf(ranges: ReadonlyArray<readonly [number, number]>): number {
+    let keys = 0;
+    for (const [start, end] of ranges) {
+      for (let slot = start; slot <= end; slot++) keys += slotKeys(this.model, slot);
+    }
+    return keys * BYTES_PER_KEY;
+  }
+
+  owns(nodeId: string, ranges: ReadonlyArray<readonly [number, number]>): boolean {
+    return ranges.every(([start, end]) => {
+      for (let slot = start; slot <= end; slot++) if (this.owner[slot] !== nodeId) return false;
+      return true;
+    });
+  }
+
+  advance(): void {
+    for (const job of this.jobs) {
+      if (job.state !== 'running' || job.finishAt > this.clock.now) continue;
+      for (const [start, end] of job.ranges) {
+        for (let slot = start; slot <= end; slot++) this.owner[slot] = job.targetNodeId;
+      }
+      job.state = 'finished';
+      const target = this.nodes.find((node) => node.id === job.targetNodeId);
+      if (target) target.configEpoch += 1;
+    }
+  }
+
+  migrateSlots(
+    sourceNodeId: string,
+    targetNodeId: string,
+    ranges: Array<[number, number]>,
+    foreign = false,
+  ): { ok: true; job: EmulatedJob } | { ok: false; message: string } {
+    if (!this.nodes.some((node) => node.id === targetNodeId)) {
+      return { ok: false, message: `ERR Unknown node ${targetNodeId}` };
+    }
+    if (!this.owns(sourceNodeId, ranges)) {
+      return { ok: false, message: 'ERR the node does not own every slot of the range' };
+    }
+    const moving = this.jobs.some(
+      (job) =>
+        job.state === 'running' &&
+        job.ranges.some(([start, end]) => ranges.some(([from, to]) => start <= to && from <= end)),
+    );
+    if (moving) return { ok: false, message: 'ERR a slot of the range is already migrating' };
+    const bytes = this.bytesOf(ranges);
+    const job: EmulatedJob = {
+      jobName: `${foreign ? 'ops' : 'job'}-${++this.count}`,
+      sourceNodeId,
+      targetNodeId,
+      ranges: ranges.map(([start, end]) => [start, end]),
+      bytes,
+      startedAt: this.clock.now,
+      finishAt: this.clock.now + Math.max(1_000, Math.ceil((bytes / BYTES_PER_SECOND) * 1000)),
+      state: 'running',
+      foreign,
+    };
+    this.jobs.push(job);
+    return { ok: true, job };
+  }
+
+  cancelSlotMigrations(sourceNodeId: string): string[] {
+    const cancelled = this.jobs.filter(
+      (job) =>
+        job.state === 'running' &&
+        (job.sourceNodeId === sourceNodeId || job.targetNodeId === sourceNodeId),
+    );
+    for (const job of cancelled) job.state = 'cancelled';
+    return cancelled.map((job) => job.jobName);
+  }
+
+  report(): RunReport {
+    return {
+      jobViews: this.jobs
+        .filter((job) => job.state === 'running')
+        .map((job) => ({
+          jobName: job.jobName,
+          sourceNodeId: job.sourceNodeId,
+          targetNodeId: job.targetNodeId,
+          slotRange: rangeText(job.ranges),
+          phase: 'snapshotting',
+        })),
+      finishedJobs: this.jobs.filter((job) => job.state === 'finished').map((job) => job.jobName),
+      cancelledJobs: this.jobs.filter((job) => job.state === 'cancelled').map((job) => job.jobName),
+      failed: [],
+    };
+  }
+
+  migrating(): boolean {
+    return this.jobs.some((job) => job.state === 'running');
+  }
+
+  runNodes(): SlotMoveNode[] {
+    return this.nodes.map((node) => {
+      const slots: number[][] = [];
+      for (let slot = 0; slot < TOTAL_SLOTS; slot++) {
+        if (this.owner[slot] !== node.id) continue;
+        const last = slots.at(-1);
+        if (last && last[1] === slot - 1) last[1] = slot;
+        else slots.push([slot, slot]);
+      }
+      return { id: node.id, address: node.address, role: 'master', state: 'healthy', slots };
+    });
+  }
+
+  nodeReads(): PlacementNodeRead[] {
+    return this.nodes.map((node) => ({
+      id: node.id,
+      address: node.address,
+      role: 'master',
+      state: 'healthy',
+      shardId: node.id,
+      collected: true,
+      configEpoch: node.configEpoch,
+    }));
+  }
+}
+
+export interface SentCommand {
+  at: number;
+  by: string;
+  command: 'MIGRATESLOTS' | 'CANCELSLOTMIGRATIONS';
+  sourceNodeId: string;
+  targetNodeId?: string;
+  bytes?: number;
+  jobName?: string;
+}
+
+export class PlacementWorld {
+  readonly epochs = new PlacementEpochs();
+  readonly sent: SentCommand[] = [];
+  readonly runners: PlacementRunner[] = [];
+
+  constructor(
+    readonly cluster: EmulatedCluster,
+    readonly simulation: Simulation,
+    readonly settings: PlacementSettings,
+  ) {}
+
+  get now(): number {
+    return this.cluster.clock.now;
+  }
+
+  observeEpochs(): void {
+    const moved = [
+      ...new Set(
+        this.runners.flatMap((runner) =>
+          runner.movedShardsSince('seed', this.now - PLACEMENT_EPOCH_WINDOW_MS),
+        ),
+      ),
+    ];
+    this.epochs.observe('seed', this.cluster.nodeReads(), this.now, moved);
+  }
+
+  factsPort(): PlacementFactsPort {
+    return {
+      placementOpenEvents: async () => [],
+      placementIncidents: async () => ({ incidents: [], historyFrom: null }),
+      readPlacementNodeFacts: async () => {
+        const nodes = this.cluster.nodeReads();
+        const each = <T>(value: T) => Object.fromEntries(nodes.map((node) => [node.id, value]));
+        return {
+          nodes,
+          clusterStateOk: true,
+          migrations: this.cluster.migrating() ? 'running' : 'none',
+          persistence: each({ forkRunning: false }),
+          replication: each({ replicasInSync: true }),
+          pingP50Ms: each(1),
+        };
+      },
+    };
+  }
+
+  async gate(
+    runner: PlacementRunner,
+    sourceShardId: string,
+    targetShardIds: string[],
+    moveCount: number,
+  ): Promise<PlacementGateResult> {
+    const facts = await readPlacementGateFacts(
+      this.factsPort(),
+      this.epochs,
+      'seed',
+      {
+        budget: await runner.budgetOf('seed', this.now),
+        paused: false,
+        supported: true,
+        sourceShardId,
+        targetShardIds,
+        moveCount,
+        sourceTriggerFiredAt: this.now - 10 * 60_000,
+        quarantinedShardIds: [],
+        cooldownLeftSlots: null,
+        movedShardIds: runner.movedShardsSince('seed', this.now - PLACEMENT_EPOCH_WINDOW_MS),
+      },
+      this.now,
+    );
+    return placementGate(facts, this.settings, this.now, 'approve');
+  }
+
+  async planFor(runner: PlacementRunner, sourceShardId: string): Promise<RebalancePlan | null> {
+    const { jobsUsed } = await runner.budgetOf('seed', this.now);
+    const { sample, tracker, hotShardIds } = this.simulation;
+    const [verdict] = planRebalances(
+      [{ hotShardId: sourceShardId, slots: tracker.slotsOf(sourceShardId) }],
+      rebalanceShards(sample, new Set(hotShardIds)),
+      [],
+      rebalancePolicyOf(this.settings, jobsUsed),
+    );
+    return verdict?.kind === 'plan' ? verdict : null;
+  }
+}
+
+export interface PortOptions {
+  name: string;
+  connections: Record<string, string>;
+  killAfterSend?: () => boolean;
+}
+
+export class EmulatedPort implements SlotMovePort {
+  runner: PlacementRunner | null = null;
+  dead = false;
+  readonly events: Array<{ actionId: string; step: number }> = [];
+  readonly resolved: string[] = [];
+
+  constructor(
+    private readonly world: PlacementWorld,
+    private readonly options: PortOptions,
+  ) {}
+
+  private get cluster() {
+    return this.world.cluster;
+  }
+
+  private hang<T>(): Promise<T> {
+    return new Promise<T>(() => undefined);
+  }
+
+  seedOf(connectionId: string): string {
+    return this.options.connections[connectionId] ?? connectionId;
+  }
+
+  knows(): boolean {
+    return !this.dead;
+  }
+
+  async prepareSlotMove(
+    connectionId: string,
+    shardId: string,
+    confirmed: readonly ConfirmedMove[],
+  ): Promise<SlotMovePrepared | RebalanceRunResult> {
+    if (this.dead || !this.runner) return this.hang();
+    if (this.runner.actionOpen(connectionId, false)) {
+      return { status: 'blocked', blockedBy: 'migration_running' };
+    }
+    const plan = await this.world.planFor(this.runner, shardId);
+    if (!plan) return { status: 'changed', reason: 'no_plan' };
+    if (!sameMoves(plan, confirmed)) return { status: 'changed', reason: 'plan_changed' };
+    if (!plan.moves.every((move) => this.cluster.owns(plan.sourceShardId, move.ranges))) {
+      return { status: 'changed', reason: 'slots_moved' };
+    }
+    if (this.cluster.migrating()) return { status: 'blocked', blockedBy: 'migration_running' };
+    const gate = await this.world.gate(
+      this.runner,
+      plan.sourceShardId,
+      plan.moves.map((move) => move.targetShardId),
+      plan.moves.length,
+    );
+    if (!gate.allowed) return { status: 'blocked', blockedBy: 'gate', blockers: gate.blockers };
+    return {
+      status: 'ready',
+      plan,
+      nodes: this.cluster.runNodes(),
+      jobsBefore: jobNamesOf(this.cluster.report()),
+      bytesPerKey: BYTES_PER_KEY,
+    };
+  }
+
+  async readSlotMoves() {
+    if (this.dead) return this.hang<{ report: RunReport; nodes: SlotMoveNode[] }>();
+    return { report: this.cluster.report(), nodes: this.cluster.runNodes() };
+  }
+
+  async sendMigrateSlots(
+    _connectionId: string,
+    source: SlotMoveNode,
+    move: { targetNodeId: string; ranges: Array<[number, number]> },
+  ): Promise<SlotMoveCall> {
+    if (this.dead) return this.hang();
+    const sent = this.cluster.migrateSlots(source.id, move.targetNodeId, move.ranges);
+    this.world.sent.push({
+      at: this.world.now,
+      by: this.options.name,
+      command: 'MIGRATESLOTS',
+      sourceNodeId: source.id,
+      targetNodeId: move.targetNodeId,
+      ...(sent.ok ? { bytes: sent.job.bytes, jobName: sent.job.jobName } : {}),
+    });
+    if (this.options.killAfterSend?.()) {
+      this.dead = true;
+      return this.hang();
+    }
+    return sent.ok ? { status: 'sent' } : { status: 'reply_error', message: sent.message };
+  }
+
+  async cancelSlotMigrations(_connectionId: string, source: SlotMoveNode): Promise<SlotMoveCall> {
+    if (this.dead) return this.hang();
+    this.cluster.cancelSlotMigrations(source.id);
+    this.world.sent.push({
+      at: this.world.now,
+      by: this.options.name,
+      command: 'CANCELSLOTMIGRATIONS',
+      sourceNodeId: source.id,
+    });
+    return { status: 'sent' };
+  }
+
+  refusePlan(): void {}
+
+  cancelBlocker() {
+    return null;
+  }
+
+  slotMoveStarted(): void {}
+
+  slotMoveEnded(): void {}
+
+  sampleOf() {
+    return null;
+  }
+
+  async placementActionStarted(
+    _connectionId: string,
+    action: PlacementAction,
+    step: PlacementStep,
+  ): Promise<string | null> {
+    this.events.push({ actionId: action.id, step: step.index });
+    return `${this.options.name}-event-${this.events.length}`;
+  }
+
+  async placementActionEnded(action: PlacementAction): Promise<void> {
+    this.resolved.push(action.id);
+  }
+}
