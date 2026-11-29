@@ -1,6 +1,6 @@
 import { Command } from 'commander';
 import { existsSync } from 'fs';
-import { configExists, loadConfig, getConfigPath } from './config';
+import { configExists, loadConfig, getConfigPath, ensureDirectories } from './config';
 import { printBanner, printStartupInfo, printError, printInfo, printGitHubInfo } from './banner';
 import { runSetupWizard } from './setup';
 import { startServer, setupSignalHandlers, getServerPath } from './runner';
@@ -68,6 +68,9 @@ async function runCli(options: CLIOptions): Promise<void> {
     // environment variables override, so non-interactive starts (e.g. MCP autostart) work
     printInfo(`No configuration found at ${getConfigPath()}, using defaults.`);
     printInfo(`Run 'betterdb --setup' to save one.`);
+    // Create ~/.betterdb and its data dir as 0700 before the server writes the
+    // SQLite audit database there, as the setup wizard does
+    ensureDirectories();
     config = DEFAULT_CONFIG;
   } else {
     try {

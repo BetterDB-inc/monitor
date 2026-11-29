@@ -49,7 +49,14 @@ server = spawn(
   {
     cwd: workDir,
     // An empty HOME means no saved config, so this also covers --no-setup defaults
-    env: { ...process.env, HOME: workDir, USERPROFILE: workDir },
+    // PORT and STORAGE_TYPE take precedence over the CLI flags, so pin them too
+    env: {
+      ...process.env,
+      HOME: workDir,
+      USERPROFILE: workDir,
+      PORT: String(port),
+      STORAGE_TYPE: storageType,
+    },
     stdio: ['ignore', 'pipe', 'pipe'],
   },
 );
@@ -60,13 +67,15 @@ server.on('exit', (code) => finish(1, `Smoke test failed: server exited with cod
 const deadline = Date.now() + timeoutMs;
 while (Date.now() < deadline) {
   try {
-    const res = await fetch(`http://127.0.0.1:${port}/api/health/live`);
+    const res = await fetch(`http://127.0.0.1:${port}/api/health/live`, {
+      signal: AbortSignal.timeout(Math.max(1, Math.min(5_000, deadline - Date.now()))),
+    });
     if (res.ok) {
       server.removeAllListeners('exit');
       finish(0, `Smoke test passed: server answered on port ${port} (storage ${storageType})`);
     }
   } catch {
-    // not listening yet
+    // not listening yet, or the request timed out
   }
   await new Promise((r) => setTimeout(r, 1000));
 }
