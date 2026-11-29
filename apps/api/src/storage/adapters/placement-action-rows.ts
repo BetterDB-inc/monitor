@@ -197,6 +197,10 @@ export function placementActionToCreate(action: PlacementAction, now: number): P
   return endStamp === null ? { ...action } : { ...action, endedAt: endStamp };
 }
 
+export function holdsPlacementLocks(state: unknown): boolean {
+  return PLACEMENT_LOCKING_STATES.some((each) => each === state);
+}
+
 export function assertPlacementMove(
   id: string,
   from: readonly PlacementActionState[],

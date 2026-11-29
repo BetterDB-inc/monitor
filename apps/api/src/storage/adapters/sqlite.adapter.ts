@@ -41,6 +41,7 @@ import {
   placementNodesToLock,
   placementPatchColumns,
   assertPlacementMove,
+  holdsPlacementLocks,
   PlacementLockTaken,
 } from './placement-action-rows';
 import type {
@@ -5096,7 +5097,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
               : (db
                   .prepare('SELECT * FROM placement_actions WHERE id = ?')
                   .get(action.rollbackOf) as Record<string, unknown> | undefined);
-          if (original?.state === 'rolling_back') {
+          if (original && holdsPlacementLocks(original.state)) {
             const { clusterNodes } = placementFromRow<PlacementAction>(
               PLACEMENT_ACTION_COLUMNS,
               original,

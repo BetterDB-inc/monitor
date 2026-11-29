@@ -106,6 +106,7 @@ import {
   placementActionToCreate,
   placementEndStamp,
   assertPlacementMove,
+  holdsPlacementLocks,
 } from './placement-action-rows';
 import {
   defaultPlacementSettings,
@@ -1646,7 +1647,8 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
         next.kind !== 'rollback' || next.rollbackOf === null
           ? undefined
           : this.placementActions.get(next.rollbackOf);
-      const handBack = original?.state === 'rolling_back' ? new Set(original.clusterNodes) : null;
+      const handBack =
+        original && holdsPlacementLocks(original.state) ? new Set(original.clusterNodes) : null;
       for (const [nodeId, lock] of this.placementLocks) {
         if (lock.actionId !== id) continue;
         if (original && handBack?.has(nodeId)) lock.actionId = original.id;

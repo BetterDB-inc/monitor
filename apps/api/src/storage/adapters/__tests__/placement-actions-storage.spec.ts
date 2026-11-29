@@ -515,6 +515,23 @@ describe.each([
     expect(await start('onX')).toMatchObject({ state: 'running' });
   });
 
+  it('hands the locks back to the action being rolled back when it waits on an abort as its rollback ends', async () => {
+    await rollingBack('x', ['n1', 'n2']);
+    await rollback('r', 'x', ['n1', 'n2']);
+    await start('r');
+    await storage.transitionPlacementAction('x', ['rolling_back'], { state: 'aborted_pending' });
+    await approved('other', ['n1']);
+
+    await storage.transitionPlacementAction('r', ['running'], { state: 'succeeded', endedAt: 9 });
+
+    expect(await start('other')).toBeNull();
+    await storage.transitionPlacementAction('x', ['aborted_pending'], {
+      state: 'aborted',
+      endedAt: 10,
+    });
+    expect(await start('other')).toMatchObject({ state: 'running' });
+  });
+
   it('hands the locks of an action being rolled back to its rollback only', async () => {
     await rollingBack('x', ['n1']);
     await storage.createPlacementAction(

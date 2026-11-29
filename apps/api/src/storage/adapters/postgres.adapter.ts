@@ -41,6 +41,7 @@ import {
   placementNodesToLock,
   placementPatchColumns,
   assertPlacementMove,
+  holdsPlacementLocks,
   PlacementLockTaken,
 } from './placement-action-rows';
 import type {
@@ -5059,7 +5060,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
               : await client.query('SELECT * FROM placement_actions WHERE id = $1 FOR UPDATE', [
                   action.rollbackOf,
                 ]);
-          if (original?.rows[0]?.state === 'rolling_back') {
+          if (original && holdsPlacementLocks(original.rows[0]?.state)) {
             const { clusterNodes } = placementFromRow<PlacementAction>(
               PLACEMENT_ACTION_COLUMNS,
               original.rows[0],
