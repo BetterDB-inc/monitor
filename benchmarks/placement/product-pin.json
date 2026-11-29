@@ -1,5 +1,5 @@
 {
-  "commit": "3d0b772c",
+  "commit": "17a399eb",
   "files": {
     "apps/api/src/cluster/shard-load.ts": "d984d27ee33c32feec820cc29e11092fa65abc3bdb21407582fd5bd54b96d2e6",
     "apps/api/src/monitor/provider-detector.ts": "3aaed64f0e2351d973cb864b3e058a834d130358fbcb3ad8eb7b93782d34a935",
@@ -12,13 +12,13 @@
     "proprietary/anomaly-detection/slot-rebalance-run.ts": "ef372fb8bdb59cd9b2963caad0acec0266c4975cbe36f433d63e8693c015d653",
     "proprietary/placement/placement-actor.ts": "9c67d861b26de42955932316eeacc104e589335c855215b9decdfc51642ffd5d",
     "proprietary/placement/placement-balance.ts": "36a5947e51ea5840b7b0ce44806d92e4258618ea18e8b967f0e54543fcc94a12",
-    "proprietary/placement/placement-facts.ts": "1e3d0e25a0e2a524aa43a0d2d10e862d6adf1da04382b40b313df8efb2066269",
-    "proprietary/placement/placement-gate.ts": "c31cae73ddcca7ae336d96d06dcd0d3f0edb1d1ea081a07a57fd294a9d908a64",
+    "proprietary/placement/placement-facts.ts": "b9ba39f6882e8c9da8aa8c4e18ad83c5cfa0fd84819e32608a2314cea35ac445",
+    "proprietary/placement/placement-gate.ts": "5373be28a062d5a459c007a7d0feaaa8658f8c71442d989208f6932d59469df9",
     "proprietary/placement/placement-primaries.ts": "af1e4c2fe5a86d29a4acb9b7a374a296520f70fe8a4774af678a309af4785c25",
-    "proprietary/placement/placement-runner.ts": "516e468ca73c205de8c9f13bf9f9785ad9643f6439213073a9090535eecc29f7",
+    "proprietary/placement/placement-runner.ts": "4a5c3782b370d55db74e427e654355b52a0f53adc4f9d9efad29167bb2688843",
     "proprietary/placement/placement-steps.ts": "383447320ede88ad29e24f47ec9d8ceba42db0754658d8d829a4f56b2e04c011",
     "proprietary/placement/placement-support.ts": "7807d67fcc17f44858ce8d5429850f0dec1d55b41c465b9995025f62bca72c77",
     "proprietary/placement/placement-trigger.ts": "7984faae0391e1acee410ed35d091856efca2d6b2805d51e227fb73bbcf0ebcb",
-    "proprietary/placement/placement.service.ts": "0afc547725e6356d5aaa04f35ede7d65a0514410da0f011f5b27ad1dba733b91"
+    "proprietary/placement/placement.service.ts": "007a6a8dbd76faee0df4cb7fd6cfecf2c71f9306f30c67b62151109a4e9782a5"
   }
 }
