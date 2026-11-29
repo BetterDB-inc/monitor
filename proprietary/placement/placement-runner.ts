@@ -595,12 +595,27 @@ export class PlacementRunner implements SlotMoveFollower {
   }
 
   private async dropStep(entry: Entry, step: PlacementStep, message: string): Promise<Entry> {
+    return (await this.tryDrop(entry, step, message)).entry;
+  }
+
+  private async tryDrop(
+    entry: Entry,
+    step: PlacementStep,
+    message: string,
+  ): Promise<{ entry: Entry; dropped: boolean }> {
     const dropped = await this.store.updatePlacementStep(entry.action.id, step.index, ['planned'], {
       state: 'cancelled',
       job: { state: 'cancelled', message },
       endedAt: this.now(),
     });
-    return dropped ? this.withStep(entry, dropped) : entry;
+    return dropped
+      ? { entry: this.withStep(entry, dropped), dropped: true }
+      : { entry, dropped: false };
+  }
+
+  private async reread(entry: Entry): Promise<Entry> {
+    const read = await this.store.getPlacementAction(entry.action.id);
+    return read ? this.remember(read) : entry;
   }
 
   private async end(
@@ -609,17 +624,16 @@ export class PlacementRunner implements SlotMoveFollower {
     message: string | null,
     patch: Partial<PlacementAction> = {},
   ): Promise<Entry> {
+    const left = await this.cancelPlanned(entry, NOT_SENT[state]);
+    if (!left.complete) return this.reread(left.entry);
     const ended = await this.store.transitionPlacementAction(
       entry.action.id,
       [entry.action.state],
       { ...patch, state, ...(message === null ? {} : { message }) },
     );
-    if (ended) {
-      await this.closeEvents(ended);
-      return this.cancelPlanned(this.withAction(entry, ended), NOT_SENT[state]);
-    }
-    const read = await this.store.getPlacementAction(entry.action.id);
-    return read ? this.remember(read) : entry;
+    if (!ended) return this.reread(left.entry);
+    await this.closeEvents(ended);
+    return this.withAction(left.entry, ended);
   }
 
   private async patchStep(
@@ -635,9 +649,7 @@ export class PlacementRunner implements SlotMoveFollower {
     if (next.startedAt !== step.startedAt) patch.startedAt = next.startedAt;
     if (Object.keys(patch).length === 0) return entry;
     const written = await this.store.updatePlacementStep(entry.action.id, step.index, from, patch);
-    if (written) return this.withStep(entry, written);
-    const read = await this.store.getPlacementAction(entry.action.id);
-    return read ? this.remember(read) : entry;
+    return written ? this.withStep(entry, written) : this.reread(entry);
   }
 
   async followOnPoll(
@@ -722,8 +734,7 @@ export class PlacementRunner implements SlotMoveFollower {
       (step) => step.cancelAcceptedAt !== null || step.cancelRequestedAt !== null,
     );
     if (cancelled && !steps.every((step) => step.state === 'done')) {
-      const left = await this.cancelPlanned(entry, 'Cancelled before this step was sent.');
-      return this.end(left, 'aborted', 'Cancelled.');
+      return this.end(entry, 'aborted', 'Cancelled.');
     }
     const move = nextMove(action, steps, { gate: ALLOWED, nodes: [], now });
     if (move.kind === 'fail') return this.end(entry, 'failed', move.message);
@@ -731,21 +742,29 @@ export class PlacementRunner implements SlotMoveFollower {
     return entry;
   }
 
-  private async cancelPlanned(entry: Entry, message: string): Promise<Entry> {
+  private async cancelPlanned(
+    entry: Entry,
+    message: string,
+  ): Promise<{ entry: Entry; complete: boolean }> {
     let current = entry;
+    let complete = true;
     for (const step of entry.steps) {
-      if (step.state === 'planned') current = await this.dropStep(current, step, message);
+      if (step.state !== 'planned') continue;
+      const drop = await this.tryDrop(current, step, message);
+      current = drop.entry;
+      complete &&= drop.dropped;
     }
-    return current;
+    return { entry: current, complete };
   }
 
   private async toVerify(entry: Entry): Promise<Entry> {
+    const left = await this.cancelPlanned(entry, NOT_SENT.verifying);
+    if (!left.complete) return this.reread(left.entry);
     const verifying = await this.store.transitionPlacementAction(entry.action.id, ['running'], {
       state: 'verifying',
     });
-    if (!verifying) return entry;
-    const left = await this.cancelPlanned(this.withAction(entry, verifying), NOT_SENT.verifying);
-    return this.verify(left, this.now());
+    if (!verifying) return this.reread(left.entry);
+    return this.verify(this.withAction(left.entry, verifying), this.now());
   }
 
   private async verify(entry: Entry, now: number): Promise<Entry> {
@@ -821,6 +840,7 @@ export class PlacementRunner implements SlotMoveFollower {
     connectionId: string,
     sourceShardId: string,
     found: { entry?: Entry; step?: PlacementStep },
+    retry = true,
   ): Promise<PlacementCancelResult> {
     const blockedBy = this.port.cancelBlocker(connectionId);
     if (blockedBy) return { status: 'blocked', blockedBy };
@@ -834,8 +854,10 @@ export class PlacementRunner implements SlotMoveFollower {
     const step = entry.steps.find((each) => LIVE_STEP.includes(each.state));
     found.step = step;
     if (!step) {
-      const left = await this.cancelPlanned(entry, 'Cancelled before this step was sent.');
-      const ended = await this.end(left, 'aborted', 'Cancelled.');
+      const ended = await this.end(entry, 'aborted', 'Cancelled.');
+      if (retry && ended.action.state === 'running') {
+        return this.cancelRunning(connectionId, sourceShardId, found, false);
+      }
       return { status: 'cancelling', run: actionRunView(ended.action, ended.steps) };
     }
     const key = entry.action.id;
@@ -902,7 +924,7 @@ export class PlacementRunner implements SlotMoveFollower {
         });
         if (accepted) current = this.withStep(current, accepted);
       }
-      await this.cancelPlanned(current, 'Cancelled before this step was sent.');
+      await this.cancelPlanned(current, NOT_SENT.aborted);
       return { status: 'refused', message: call.message };
     }
     if (call.status !== 'sent') {
@@ -920,7 +942,7 @@ export class PlacementRunner implements SlotMoveFollower {
       });
       if (accepted) current = this.withStep(current, accepted);
     }
-    current = await this.cancelPlanned(current, 'Cancelled before this step was sent.');
+    current = (await this.cancelPlanned(current, NOT_SENT.aborted)).entry;
     return { status: 'cancelling', run: actionRunView(current.action, current.steps) };
   }
 

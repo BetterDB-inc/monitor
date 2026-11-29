@@ -576,6 +576,87 @@ describe('PlacementRunner', () => {
       });
     });
 
+    const heldRead = (on: FakePort) => {
+      const held: { release?: () => void } = {};
+      let calls = 0;
+      on.readSlotMoves = () => {
+        calls += 1;
+        const read = { report: on.report, nodes: on.nodes };
+        if (calls > 1) return Promise.resolve(read);
+        return new Promise((resolve) => {
+          held.release = () => resolve(read);
+        });
+      };
+      return held;
+    };
+
+    const flush = async () => {
+      for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    };
+
+    it('cancels the step another runner sent while the cancel read the cluster, and keeps the action open', async () => {
+      finishStep('t1', [[0, 9]]);
+      now += 10_000;
+      await one.followRuns('seed-a');
+      now += PLACEMENT_STEP_PAUSE_MS;
+      const other = new FakePort();
+      other.nodes = port.nodes;
+      const held: { release?: () => void } = {};
+      const read = store.getPlacementAction.bind(store);
+      const spy = jest.spyOn(store, 'getPlacementAction').mockImplementationOnce(async (id) => {
+        const snapshot = await read(id);
+        await new Promise<void>((resolve) => {
+          held.release = resolve;
+        });
+        return snapshot;
+      });
+
+      const cancelling = runner(other).cancelSource('seed-a', 'src', ACTOR);
+      await flush();
+      expect(held.release).toBeDefined();
+      await one.tick();
+      spy.mockRestore();
+      expect(port.sends).toHaveLength(2);
+      held.release?.();
+      const result = await cancelling;
+
+      const stored = await store.getPlacementAction('action-1');
+      expect(stored?.action.state).toBe('running');
+      expect(stored?.steps[1].state).toBe('running');
+      expect(stored?.steps[1].cancelAcceptedAt).not.toBeNull();
+      expect(other.cancels).toEqual(['src']);
+      expect(result.status).toBe('cancelling');
+    });
+
+    it('does not move to verifying while another runner sends the step the gate held', async () => {
+      const closed: PlacementGateResult = {
+        allowed: false,
+        blockers: [{ kind: 'budget', scope: 'cluster', message: 'Budget used.' } as never],
+        warnings: [],
+      };
+      one.setGate(async () => closed);
+      finishStep('t1', [[0, 9]]);
+      now += 10_000;
+      await one.followRuns('seed-a');
+      now += PLACEMENT_STEP_PAUSE_MS;
+      await one.tick();
+      now += PLACEMENT_STEP_BLOCKED_MS;
+      const held = heldRead(port);
+      const other = new FakePort();
+      other.nodes = port.nodes;
+
+      const verifying = one.tick();
+      await flush();
+      await runner(other).tick();
+      expect(other.sends).toHaveLength(1);
+      held.release?.();
+      await verifying;
+
+      const stored = await store.getPlacementAction('action-1');
+      expect(stored?.action.state).toBe('running');
+      expect(stored?.steps.map((step) => step.state)).toEqual(['done', 'running']);
+    });
+
     it('answers not_running for a source with no running action', async () => {
       expect(await one.cancelSource('seed-a', 't2', ACTOR)).toEqual({ status: 'not_running' });
       expect(audits.map((each) => each.action)).toEqual(['placement.action.start']);
