@@ -110,6 +110,7 @@ export interface PlacementGateSubject {
 
 export interface PlacementGateOptions {
   now?: number;
+  actionId?: string;
   sourceTriggerFiredAt?: number | null;
   policy?: PlacementSettingsRead;
 }
@@ -197,6 +198,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
             ),
           },
           action.modeAtCreation === 'auto' ? 'auto' : 'approve',
+          { actionId: action.id },
         ),
       async (seedId) => (await this.settingsOf(seedId)).settings,
     );
@@ -561,7 +563,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
         quarantinedShardIds: [],
         cooldownLeftSlots,
         movedShardIds: this.runner.movedShardsSince(seedId, now - PLACEMENT_EPOCH_WINDOW_MS),
-        runningMoves: this.runner.runningMovesOf(seedId),
+        actionMoves: options.actionId ? this.runner.movesOf(seedId, options.actionId) : [],
       },
       now,
     );

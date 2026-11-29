@@ -142,7 +142,7 @@ async function setup(options: Setup = {}) {
       noReturn: new Map<number, Set<string>>(),
     })),
     movedShardsSince: jest.fn((): string[] => []),
-    runningMovesOf: jest.fn((): Array<{ nodeIds: string[]; sentAt: number }> => []),
+    movesOf: jest.fn((): Array<{ nodeId: string; sentAt: number }> => []),
   };
   const env = { BETTERDB_SLOT_MIGRATION: 'true', STORAGE_TYPE: 'sqlite', ...options.env };
   const config = { get: jest.fn((key: string) => env[key as keyof typeof env]) };
@@ -1074,9 +1074,13 @@ describe('PlacementService', () => {
       });
 
       it('lets a later step through the traffic its own running action caused', async () => {
-        const { anomaly, runner } = await setup();
+        const { service, anomaly, runner } = await setup();
         const [gate] = runner.setGate.mock.calls[0] as unknown as [PlacementStepGate];
-        const action = { connectionId: 'seed', modeAtCreation: 'approve' } as PlacementAction;
+        const action = {
+          id: 'action-1',
+          connectionId: 'seed',
+          modeAtCreation: 'approve',
+        } as PlacementAction;
         const step = { sourceNodeId: 'a', targetNodeId: 'b', ranges: [[0, 2]] } as PlacementStep;
         const sentAt = Date.now() - 60_000;
         anomaly.placementIncidents.mockResolvedValue({
@@ -1094,9 +1098,24 @@ describe('PlacementService', () => {
           allowed: false,
           blockers: [expect.objectContaining({ kind: 'incident', nodeId: 'b' })],
         });
-        runner.runningMovesOf.mockReturnValue([{ nodeIds: ['a', 'b'], sentAt }]);
+        runner.movesOf.mockReturnValue([
+          { nodeId: 'a', sentAt },
+          { nodeId: 'b', sentAt },
+        ]);
         await expect(gate(action, step)).resolves.toMatchObject({ allowed: true });
-        expect(runner.runningMovesOf).toHaveBeenCalledWith('seed');
+        expect(runner.movesOf).toHaveBeenCalledWith('seed', 'action-1');
+        runner.movesOf.mockClear();
+        await expect(
+          service.gateFor(
+            'seed',
+            { sourceShardId: 'a', targetShardIds: ['b'], moveCount: 1 },
+            'approve',
+          ),
+        ).resolves.toMatchObject({
+          allowed: false,
+          blockers: [expect.objectContaining({ kind: 'incident', nodeId: 'b' })],
+        });
+        expect(runner.movesOf).not.toHaveBeenCalled();
       });
 
       const listing = (sourceShardId: string, targetShardId: string) => [

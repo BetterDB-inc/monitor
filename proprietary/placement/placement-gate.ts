@@ -40,7 +40,7 @@ export interface PlacementGateIncident {
 }
 
 export interface PlacementGateMove {
-  nodeIds: readonly string[];
+  nodeId: string;
   sentAt: number;
 }
 
@@ -63,7 +63,7 @@ export interface PlacementGateFacts {
   sourceTriggerFiredAt: number | null;
   quarantinedShardIds: string[];
   cooldownLeftSlots: number | null;
-  runningMoves: PlacementGateMove[];
+  actionMoves: PlacementGateMove[];
   unreadable: string[];
 }
 
@@ -219,11 +219,8 @@ export function placementGate(
 
   const moveCaused = (signal: PlacementGateSignal) =>
     MOVE_TRAFFIC.has(signal.metricType) &&
-    facts.runningMoves.some(
-      (move) =>
-        signal.nodeId !== null &&
-        move.nodeIds.includes(signal.nodeId) &&
-        signal.openedAt >= move.sentAt,
+    facts.actionMoves.some(
+      (move) => move.nodeId === signal.nodeId && signal.openedAt >= move.sentAt,
     );
 
   for (const event of openEvents) {

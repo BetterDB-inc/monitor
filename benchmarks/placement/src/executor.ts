@@ -256,6 +256,7 @@ export class PlacementWorld {
     sourceShardId: string,
     targetShardIds: string[],
     moveCount: number,
+    actionId?: string,
   ): Promise<PlacementGateResult> {
     const facts = await readPlacementGateFacts(
       this.factsPort(),
@@ -272,7 +273,7 @@ export class PlacementWorld {
         quarantinedShardIds: [],
         cooldownLeftSlots: null,
         movedShardIds: runner.movedShardsSince('seed', this.now - PLACEMENT_EPOCH_WINDOW_MS),
-        runningMoves: runner.runningMovesOf('seed'),
+        actionMoves: actionId ? runner.movesOf('seed', actionId) : [],
       },
       this.now,
     );

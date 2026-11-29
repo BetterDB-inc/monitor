@@ -72,7 +72,7 @@ function facts(change: (facts: PlacementGateFacts) => void = () => {}): Placemen
     sourceTriggerFiredAt: FIRED_AT,
     quarantinedShardIds: [],
     cooldownLeftSlots: null,
-    runningMoves: [],
+    actionMoves: [],
     unreadable: [],
   };
   change(built);
@@ -463,7 +463,10 @@ describe('placementGate', () => {
     const moving =
       (...changes: Array<(f: PlacementGateFacts) => void>) =>
       (f: PlacementGateFacts) => {
-        f.runningMoves = [{ nodeIds: ['s1', 't1'], sentAt: SENT_AT }];
+        f.actionMoves = [
+          { nodeId: 's1', sentAt: SENT_AT },
+          { nodeId: 't1', sentAt: SENT_AT },
+        ];
         for (const change of changes) change(f);
       };
 
@@ -508,6 +511,19 @@ describe('placementGate', () => {
         'traffic on a failover of a moved node',
         moving(incident('active', [['ops_per_sec', 't1', NOW]], ['node_failover'])),
         ['failover:target:t1', 'incident:target:t1'],
+      ],
+      [
+        'traffic on a target before its own step was sent',
+        moving(
+          (f) => {
+            f.actionMoves = [
+              { nodeId: 's1', sentAt: SENT_AT },
+              { nodeId: 't1', sentAt: NOW },
+            ];
+          },
+          incident('active', [['input_kbps', 't1', SENT_AT]]),
+        ),
+        ['incident:target:t1'],
       ],
       [
         'traffic on a node with no running move',

@@ -474,16 +474,55 @@ describe('PlacementRunner', () => {
       await one.followRuns('seed-a');
     });
 
-    it('names the nodes of a running action and its first send, until it stops running', async () => {
-      expect(one.runningMovesOf('seed')).toEqual([{ nodeIds: ['src', 't1', 't2'], sentAt: START }]);
+    it('names the source and each sent target of a running action from its own send', async () => {
+      expect(one.movesOf('seed', 'action-1')).toEqual([
+        { nodeId: 'src', sentAt: START },
+        { nodeId: 't1', sentAt: START },
+      ]);
+      expect(one.movesOf('seed', 'action-2')).toEqual([]);
+
+      finishStep('t1', [[0, 9]]);
+      now += 10_000;
+      await one.followRuns('seed-a');
+      now += PLACEMENT_STEP_PAUSE_MS;
+      const second = now;
+      await one.tick();
+
+      expect(one.movesOf('seed', 'action-1')).toEqual([
+        { nodeId: 'src', sentAt: START },
+        { nodeId: 't1', sentAt: START },
+        { nodeId: 't2', sentAt: second },
+      ]);
+
+      await one.cancelSource('seed-a', 'src', ACTOR);
+      finishStep('t2', []);
+      now += 10_000;
+      await one.followRuns('seed-a');
+
+      expect((await store.getPlacementAction('action-1'))?.action.state).not.toBe('running');
+      expect(one.movesOf('seed', 'action-1')).toEqual([]);
+    });
+
+    it('drops the cached action another runner ended on its next tick', async () => {
+      const other = new FakePort();
+      other.nodes = port.nodes;
+      other.report = port.report;
+      const two = runner(other);
+      await two.followRuns('seed-a');
+      expect(two.actionOpen('seed-a')).toBe(true);
+      expect(two.stepRunning('seed-a')).toBe(true);
 
       await one.cancelSource('seed-a', 'src', ACTOR);
       finishStep('t1', []);
       now += 10_000;
       await one.followRuns('seed-a');
+      expect((await store.getPlacementAction('action-1'))?.action.endedAt).not.toBeNull();
 
-      expect((await store.getPlacementAction('action-1'))?.action.state).not.toBe('running');
-      expect(one.runningMovesOf('seed')).toEqual([]);
+      await two.tick();
+
+      expect(two.movesOf('seed', 'action-1')).toEqual([]);
+      expect(two.actionOpen('seed-a')).toBe(false);
+      expect(two.stepRunning('seed-a')).toBe(false);
     });
 
     it('marks the step done once the target owns its slots, then waits out the pause', async () => {

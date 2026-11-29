@@ -64,7 +64,7 @@ type PlacementGateContext = Pick<
   | 'sourceTriggerFiredAt'
   | 'quarantinedShardIds'
   | 'cooldownLeftSlots'
-  | 'runningMoves'
+  | 'actionMoves'
 >;
 
 interface EpochSeen {

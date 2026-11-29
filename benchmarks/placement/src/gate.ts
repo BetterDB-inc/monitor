@@ -149,7 +149,7 @@ export async function judgeGate(
       sourceTriggerFiredAt: world.firedAt,
       quarantinedShardIds: [],
       cooldownLeftSlots: null,
-      runningMoves: [],
+      actionMoves: [],
     },
     GATE_NOW,
   );

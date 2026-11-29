@@ -430,12 +430,18 @@ export class PlacementRunner implements SlotMoveFollower {
     ];
   }
 
-  runningMovesOf(seedId: string): PlacementGateMove[] {
-    return this.entriesOf(seedId).flatMap(({ action, steps }) => {
-      if (action.state !== 'running') return [];
-      const sent = steps.flatMap((step) => (step.sendingAt === null ? [] : [step.sendingAt]));
-      return sent.length === 0 ? [] : [{ nodeIds: action.clusterNodes, sentAt: Math.min(...sent) }];
-    });
+  movesOf(seedId: string, actionId: string): PlacementGateMove[] {
+    const entry = this.cache.get(seedId)?.get(actionId);
+    if (entry?.action.state !== 'running') return [];
+    const first = new Map<string, number>();
+    const sent = (nodeId: string, at: number) =>
+      first.set(nodeId, Math.min(first.get(nodeId) ?? at, at));
+    for (const step of entry.steps) {
+      if (step.sendingAt === null) continue;
+      sent(step.sourceNodeId, step.sendingAt);
+      sent(step.targetNodeId, step.sendingAt);
+    }
+    return [...first].map(([nodeId, sentAt]) => ({ nodeId, sentAt }));
   }
 
   async budgetOf(
@@ -1063,6 +1069,12 @@ export class PlacementRunner implements SlotMoveFollower {
       const seeds = [...new Set(open.map((action) => action.connectionId))].filter((seedId) =>
         this.port.knows(seedId),
       );
+      const ended = [...this.cache.keys()].filter(
+        (seedId) =>
+          !seeds.includes(seedId) &&
+          this.entriesOf(seedId).some((entry) => entry.action.endedAt === null),
+      );
+      for (const seedId of ended) await this.load(seedId);
       for (const seedId of seeds) {
         if (this.starting.has(seedId)) continue;
         await this.follow(seedId, { fallback: true });
