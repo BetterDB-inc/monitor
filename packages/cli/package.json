@@ -14,7 +14,7 @@
     "assets/"
   ],
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.0.0"
   },
   "scripts": {
     "build": "node scripts/build.mjs",
@@ -22,7 +22,9 @@
   },
   "dependencies": {
     "@inquirer/prompts": "^7.10.1",
+    "better-auth": "1.7.14",
     "commander": "^14.0.3",
+    "kysely": "0.29.5",
     "picocolors": "^1.1.1"
   },
   "devDependencies": {

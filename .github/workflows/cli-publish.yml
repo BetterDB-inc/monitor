@@ -124,6 +124,11 @@ jobs:
 
           echo "tarball=packages/cli/betterdb-monitor-$VERSION.tgz" >> $GITHUB_OUTPUT
 
+      - name: Smoke test the packed tarball
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: node packages/cli/scripts/smoke-test.mjs packages/cli/betterdb-monitor-$VERSION.tgz
+
       - name: Upload tarball artifact
         uses: actions/upload-artifact@v4
         with:
