@@ -226,6 +226,7 @@ const postgresReachable = adapters.some(([name]) => name === 'PostgresAdapter');
   it('replaces an old check whose name needs quoting, and validates one left unvalidated', async () => {
     const first = await open();
     await first.close();
+    await pool.query(`DELETE FROM ${schema}.activity_events`);
     await pool.query(
       `ALTER TABLE ${schema}.activity_events DROP CONSTRAINT activity_events_actor_via_check`,
     );
