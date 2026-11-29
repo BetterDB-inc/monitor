@@ -1,6 +1,6 @@
 import type { WorkspaceConfig } from '@app/auth/workspace-config';
 import type { RequestWithActor } from '@app/auth/guards/actor.guard';
-import { toActivityActor, type ActivityActor } from '@app/activity/activity.service';
+import type { ActivityActor } from '@app/activity/activity.service';
 
 export const SYSTEM_PLACEMENT_ACTOR: ActivityActor = {
   userId: 'system:placement',
@@ -21,5 +21,6 @@ export function placementActor(
   workspace: Pick<WorkspaceConfig, 'enabled'> | undefined,
 ): ActivityActor {
   if (workspace?.enabled === false || !request.actor) return ANONYMOUS_PLACEMENT_ACTOR;
-  return toActivityActor(request.actor);
+  const { userId, email, via, tokenId } = request.actor;
+  return { userId, email, via, tokenId };
 }
