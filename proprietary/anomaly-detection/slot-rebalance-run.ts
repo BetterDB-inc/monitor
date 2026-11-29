@@ -71,6 +71,7 @@ export interface RunReport {
 }
 
 export type RebalanceJobState =
+  | 'planned'
   | 'starting'
   | 'running'
   | 'succeeded'
@@ -266,14 +267,14 @@ function inside(text: string | undefined, ranges: ReadonlyArray<readonly [number
 const failedOnItsOwn = (run: RebalanceRun, jobName: string) =>
   run.cancelAcceptedAt === undefined || (run.failedBeforeCancel ?? []).includes(jobName);
 
-interface JobEntry {
+export interface JobEntry {
   jobName?: string;
   sourceNodeId?: string;
   targetNodeId?: string;
   slotRange?: string;
 }
 
-function matchesJob(run: RebalanceRun, job: RebalanceRunJob, entry: JobEntry): boolean {
+export function matchesJob(run: RebalanceRun, job: RebalanceRunJob, entry: JobEntry): boolean {
   return (
     entry.jobName !== undefined &&
     !run.jobsBefore.includes(entry.jobName) &&

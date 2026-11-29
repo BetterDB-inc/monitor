@@ -317,6 +317,8 @@ export interface PlacementStepJob {
   state: string;
   phase?: string;
   message?: string;
+  finishedSeenAt?: number;
+  unreadSince?: number;
 }
 
 export interface PlacementStep {
