@@ -154,6 +154,7 @@ const OPEN_RUN_STATES = new Set(['approved', 'running', 'verifying']);
 const FALLBACK_FOLLOW_MS = 2 * REBALANCE_FOLLOW_MS;
 const TERMINAL_ACTION = new Set(['succeeded', 'failed', 'aborted', 'expired']);
 const EVENT_STORE_ATTEMPTS = 3;
+const BUDGET_TAKEN = 'Another placement action used the hourly migration budget first.';
 const NOT_SENT = {
   failed: 'Not sent: the action failed.',
   aborted: 'Cancelled before this step was sent.',
@@ -487,11 +488,15 @@ export class PlacementRunner implements SlotMoveFollower {
       });
       const started = await this.start(created);
       if (!started) return { status: 'blocked', blockedBy: 'migration_running' };
-      return await this.send(started, started.steps[0], actor, {
+      const result = await this.send(started, started.steps[0], actor, {
         connectionId,
         nodes: prepared.nodes,
         jobsBefore: prepared.jobsBefore,
       });
+      if (result.status === 'blocked' && result.blockedBy === 'gate') {
+        await this.end(this.entryOf(seedId, id), 'expired', BUDGET_TAKEN);
+      }
+      return result;
     } finally {
       this.starting.delete(seedId);
     }
@@ -539,6 +544,15 @@ export class PlacementRunner implements SlotMoveFollower {
     });
     if (!claimed) return { status: 'blocked', blockedBy: 'migration_running' };
     let current = this.withStep(entry, claimed);
+    if (await this.overBudget(action, claimed)) {
+      const back = await this.store.updatePlacementStep(action.id, step.index, ['sending'], {
+        state: 'planned',
+        sendingAt: null,
+        jobsBefore: null,
+      });
+      if (back) this.withStep(current, back);
+      return { status: 'blocked', blockedBy: 'gate' };
+    }
     const call = await this.port.sendMigrateSlots(read.connectionId, source, {
       targetNodeId: step.targetNodeId,
       ranges: step.ranges,
@@ -595,6 +609,20 @@ export class PlacementRunner implements SlotMoveFollower {
       return { status: 'refused', message: call.message };
     }
     return { status: 'started', run: view() };
+  }
+
+  private async overBudget(action: PlacementAction, claimed: PlacementStep): Promise<boolean> {
+    const now = this.now();
+    const steps = await this.store.placementStepsSince(
+      action.connectionId,
+      now - PLACEMENT_BUDGET_WINDOW_MS,
+    );
+    const others = steps.filter(
+      (each) => each.actionId !== action.id || each.index !== claimed.index,
+    );
+    const used = budgetUse(others, now);
+    const { maxMigrationsPerHour, maxBytesPerHour } = action.settingsSnapshot;
+    return used.jobsUsed >= maxMigrationsPerHour || used.bytesUsed >= maxBytesPerHour;
   }
 
   private entryOf(seedId: string, actionId: string): Entry {

@@ -288,6 +288,45 @@ describe('PlacementRunner', () => {
     expect(blocked).toEqual({ status: 'blocked', blockedBy: 'migration_running' });
   });
 
+  describe('with one migration left in the hour', () => {
+    const tight = {
+      ...POLICY,
+      settings: { ...defaultPlacementSettings(), maxMigrationsPerHour: 1 },
+    };
+
+    beforeEach(() => {
+      port.plans.set('src', plan('src', ['t1']));
+      port.plans.set('t2', plan('t2', ['t3']));
+    });
+
+    it('gives back the claim of a step sent after the budget ran out and expires its action', async () => {
+      expect((await runner().run('seed-a', 'src', confirmed(), ACTOR, tight)).status).toBe(
+        'started',
+      );
+
+      const second = await runner().run('seed-a', 't2', confirmed('t2'), ACTOR, tight);
+
+      expect(second).toEqual({ status: 'blocked', blockedBy: 'gate' });
+      expect(port.sends).toHaveLength(1);
+      const stored = await store.getPlacementAction('action-2');
+      expect(stored?.action.state).toBe('expired');
+      expect(stored?.steps[0]).toMatchObject({ state: 'cancelled', sendingAt: null });
+      expect(await runner().budgetOf('seed')).toEqual({ jobsUsed: 1, bytesUsed: 5000 });
+    });
+
+    it('sends at most one step when two runners spend the last migration together', async () => {
+      const other = new FakePort();
+      other.plans = port.plans;
+      await Promise.all([
+        runner().run('seed-a', 'src', confirmed(), ACTOR, tight),
+        runner(other).run('seed-a', 't2', confirmed('t2'), ACTOR, tight),
+      ]);
+
+      expect(port.sends.length + other.sends.length).toBeLessThanOrEqual(1);
+      expect((await runner().budgetOf('seed')).jobsUsed).toBeLessThanOrEqual(1);
+    });
+  });
+
   it('blocks a second click on the same seed while the first run is starting', async () => {
     const one = runner();
     const results = await Promise.all([
