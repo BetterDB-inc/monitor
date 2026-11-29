@@ -359,7 +359,9 @@ export type PlacementActionPatch = Partial<Omit<PlacementAction, 'id' | 'connect
   state: PlacementActionState;
 };
 
-export type PlacementStepPatch = Partial<Omit<PlacementStep, 'actionId' | 'index'>>;
+export type PlacementStepPatch = Partial<
+  Omit<PlacementStep, 'actionId' | 'index' | 'sourceNodeId' | 'targetNodeId'>
+>;
 
 export interface PlacementStepRead extends PlacementStep {
   sourceShardId: string;

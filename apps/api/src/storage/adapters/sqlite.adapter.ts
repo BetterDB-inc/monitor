@@ -4971,18 +4971,21 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
   async getPlacementAction(
     id: string,
   ): Promise<{ action: PlacementAction; steps: PlacementStep[] } | null> {
-    if (!this.db) throw new Error('Database not initialized');
-    const row = this.db.prepare('SELECT * FROM placement_actions WHERE id = ?').get(id) as
-      | Record<string, unknown>
-      | undefined;
-    if (!row) return null;
-    const steps = this.db
-      .prepare('SELECT * FROM placement_steps WHERE action_id = ? ORDER BY step_index ASC')
-      .all(id) as Record<string, unknown>[];
-    return {
-      action: placementFromRow(PLACEMENT_ACTION_COLUMNS, row),
-      steps: steps.map((step) => placementFromRow(PLACEMENT_STEP_COLUMNS, step)),
-    };
+    const db = this.db;
+    if (!db) throw new Error('Database not initialized');
+    return db.transaction(() => {
+      const row = db.prepare('SELECT * FROM placement_actions WHERE id = ?').get(id) as
+        | Record<string, unknown>
+        | undefined;
+      if (!row) return null;
+      const steps = db
+        .prepare('SELECT * FROM placement_steps WHERE action_id = ? ORDER BY step_index ASC')
+        .all(id) as Record<string, unknown>[];
+      return {
+        action: placementFromRow<PlacementAction>(PLACEMENT_ACTION_COLUMNS, row),
+        steps: steps.map((step) => placementFromRow<PlacementStep>(PLACEMENT_STEP_COLUMNS, step)),
+      };
+    })();
   }
 
   async listPlacementActions(
@@ -5067,7 +5070,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         if (action.state === 'running') {
           const nodeIds = placementNodesToLock(action);
           const rolledBack =
-            action.rollbackOf === null
+            action.kind !== 'rollback' || action.rollbackOf === null
               ? undefined
               : (db
                   .prepare('SELECT state FROM placement_actions WHERE id = ?')
@@ -5088,7 +5091,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         }
         if (PLACEMENT_TERMINAL_STATES.includes(action.state)) {
           const original =
-            action.rollbackOf === null
+            action.kind !== 'rollback' || action.rollbackOf === null
               ? undefined
               : (db
                   .prepare('SELECT * FROM placement_actions WHERE id = ?')
@@ -5125,6 +5128,8 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     const set = placementColumns<PlacementStep>(PLACEMENT_STEP_COLUMNS, patch, [
       'actionId',
       'index',
+      'sourceNodeId',
+      'targetNodeId',
     ]);
     const assignments = set.columns.length
       ? set.columns.map((column) => `${column} = ?`).join(', ')

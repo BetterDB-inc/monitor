@@ -1684,24 +1684,30 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
 
   private async ensureActivityActorVia(): Promise<void> {
     if (!this.pool) return;
-    await this.inTransaction(async (client) => {
+    const unvalidated = await this.inTransaction(async (client) => {
       const checks = await client.query(
-        `SELECT c.conname, pg_get_constraintdef(c.oid) AS def
+        `SELECT quote_ident(c.conname) AS name, c.convalidated AS validated,
+           pg_get_constraintdef(c.oid) AS def
          FROM pg_constraint c
          JOIN pg_class t ON c.conrelid = t.oid
          JOIN pg_namespace n ON n.oid = t.relnamespace
          WHERE t.relname = 'activity_events' AND n.nspname = current_schema() AND c.contype = 'c'`,
       );
       const viaChecks = checks.rows.filter((row) => String(row.def).includes('actor_via'));
-      if (viaChecks.some((row) => String(row.def).includes("'anonymous'"))) return;
+      const current = viaChecks.find((row) => String(row.def).includes("'anonymous'"));
+      if (current) return current.validated ? null : String(current.name);
       for (const row of viaChecks) {
-        await client.query(`ALTER TABLE activity_events DROP CONSTRAINT "${row.conname}"`);
+        await client.query(`ALTER TABLE activity_events DROP CONSTRAINT ${row.name}`);
       }
       await client.query(
         `ALTER TABLE activity_events ADD CONSTRAINT activity_events_actor_via_check
-         CHECK (actor_via IN ('session', 'token', 'cli', 'system', 'anonymous'))`,
+         CHECK (actor_via IN ('session', 'token', 'cli', 'system', 'anonymous')) NOT VALID`,
       );
+      return 'activity_events_actor_via_check';
     });
+    if (unvalidated !== null) {
+      await this.pool.query(`ALTER TABLE activity_events VALIDATE CONSTRAINT ${unvalidated}`);
+    }
   }
 
   private async inTransaction<T>(work: (client: PoolClient) => Promise<T>): Promise<T> {
@@ -4934,17 +4940,21 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
   async getPlacementAction(
     id: string,
   ): Promise<{ action: PlacementAction; steps: PlacementStep[] } | null> {
-    if (!this.pool) throw new Error('Database not initialized');
-    const action = await this.pool.query('SELECT * FROM placement_actions WHERE id = $1', [id]);
-    if (action.rowCount === 0) return null;
-    const steps = await this.pool.query(
-      'SELECT * FROM placement_steps WHERE action_id = $1 ORDER BY step_index ASC',
-      [id],
-    );
-    return {
-      action: placementFromRow(PLACEMENT_ACTION_COLUMNS, action.rows[0]),
-      steps: steps.rows.map((row) => placementFromRow(PLACEMENT_STEP_COLUMNS, row)),
-    };
+    return this.inTransaction(async (client) => {
+      await client.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      const action = await client.query('SELECT * FROM placement_actions WHERE id = $1', [id]);
+      if (action.rowCount === 0) return null;
+      const steps = await client.query(
+        'SELECT * FROM placement_steps WHERE action_id = $1 ORDER BY step_index ASC',
+        [id],
+      );
+      return {
+        action: placementFromRow<PlacementAction>(PLACEMENT_ACTION_COLUMNS, action.rows[0]),
+        steps: steps.rows.map((row) =>
+          placementFromRow<PlacementStep>(PLACEMENT_STEP_COLUMNS, row),
+        ),
+      };
+    });
   }
 
   async listPlacementActions(
@@ -5022,7 +5032,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         if (action.state === 'running') {
           const nodeIds = placementNodesToLock(action);
           const rolledBack =
-            action.rollbackOf === null
+            action.kind !== 'rollback' || action.rollbackOf === null
               ? null
               : await client.query('SELECT state FROM placement_actions WHERE id = $1 FOR UPDATE', [
                   action.rollbackOf,
@@ -5044,7 +5054,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         }
         if (PLACEMENT_TERMINAL_STATES.includes(action.state)) {
           const original =
-            action.rollbackOf === null
+            action.kind !== 'rollback' || action.rollbackOf === null
               ? null
               : await client.query('SELECT * FROM placement_actions WHERE id = $1 FOR UPDATE', [
                   action.rollbackOf,
@@ -5095,6 +5105,8 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     const set = placementColumns<PlacementStep>(PLACEMENT_STEP_COLUMNS, patch, [
       'actionId',
       'index',
+      'sourceNodeId',
+      'targetNodeId',
     ]);
     const args: unknown[] = [...set.params, actionId, index];
     const assignments = set.columns.length

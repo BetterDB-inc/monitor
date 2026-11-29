@@ -32,7 +32,12 @@ const inProcess =
   (make: () => StoragePort): AdapterFactory =>
   async () => {
     const storage = make();
-    await storage.initialize();
+    try {
+      await storage.initialize();
+    } catch (error) {
+      await storage.close().catch(() => undefined);
+      throw error;
+    }
     return { storage, cleanup: () => storage.close() };
   };
 
@@ -108,7 +113,7 @@ function action(id: string, overrides: Partial<PlacementAction> = {}): Placement
   return {
     id,
     connectionId: 'conn-a',
-    clusterNodes: ['n1', 'n2', 'n3'],
+    clusterNodes: ['n1', 'n2', 'n3', 'n4', 'n5', 'n6', 'n7', 'n8'],
     kind: 'spread',
     state: 'proposed',
     modeAtCreation: 'approve',
@@ -180,14 +185,17 @@ describe.each([
   ...adapters.filter(([name]) => name === 'PostgresAdapter'),
 ])('%s placement actions storage', (_name, make) => {
   let storage: StoragePort;
-  let cleanup: () => Promise<void>;
+  let cleanup: (() => Promise<void>) | undefined;
 
   beforeEach(async () => {
+    cleanup = undefined;
     ({ storage, cleanup } = await make());
   });
   afterEach(async () => {
     jest.restoreAllMocks();
-    await cleanup();
+    const current = cleanup;
+    cleanup = undefined;
+    await current?.();
   });
 
   it('stores an action with its steps and reads them back in step order', async () => {
@@ -507,6 +515,19 @@ describe.each([
     expect(await start('onX')).toMatchObject({ state: 'running' });
   });
 
+  it('hands the locks of an action being rolled back to its rollback only', async () => {
+    await rollingBack('x', ['n1']);
+    await storage.createPlacementAction(
+      action('spread', { state: 'approved', rollbackOf: 'x', clusterNodes: ['n1'] }),
+      [],
+    );
+
+    expect(await start('spread')).toBeNull();
+    expect(await stateOf('spread')).toBe('approved');
+    await rollback('r', 'x', ['n1']);
+    expect(await start('r')).toMatchObject({ state: 'running' });
+  });
+
   it('takes no locks of another action for a rollback of a different one', async () => {
     await rollingBack('x', ['n1']);
     await approved('y', ['n2']);
@@ -531,6 +552,22 @@ describe.each([
 
     expect(await storage.getPlacementAction('a1')).toBeNull();
     expect(await storage.getPlacementAction('a2')).toBeNull();
+  });
+
+  it.each([
+    ['from', { sourceNodeId: 'n9' }],
+    ['to', { targetNodeId: 'n9' }],
+  ])('refuses a step %s a node the action does not lock, storing nothing', async (_label, ends) => {
+    await expect(
+      storage.createPlacementAction(action('a1', { clusterNodes: ['n1', 'n2', 'n3'] }), [
+        step('a1', 0),
+        step('a1', 1, ends),
+      ]),
+    ).rejects.toThrow(
+      'Placement step 1 of action a1 moves through n9, which the action does not lock',
+    );
+
+    expect(await storage.getPlacementAction('a1')).toBeNull();
   });
 
   it('refuses two steps with one index, storing nothing', async () => {

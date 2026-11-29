@@ -1620,6 +1620,7 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (next.state === 'running') {
       const nodeIds = [...new Set(next.clusterNodes)];
       const handedFrom =
+        next.kind === 'rollback' &&
         next.rollbackOf !== null &&
         this.placementActions.get(next.rollbackOf)?.state === 'rolling_back'
           ? next.rollbackOf
@@ -1642,7 +1643,9 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     this.placementActions.set(id, next);
     if (PLACEMENT_TERMINAL_STATES.includes(next.state)) {
       const original =
-        next.rollbackOf === null ? undefined : this.placementActions.get(next.rollbackOf);
+        next.kind !== 'rollback' || next.rollbackOf === null
+          ? undefined
+          : this.placementActions.get(next.rollbackOf);
       const handBack = original?.state === 'rolling_back' ? new Set(original.clusterNodes) : null;
       for (const [nodeId, lock] of this.placementLocks) {
         if (lock.actionId !== id) continue;
@@ -1664,7 +1667,14 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (!steps || position < 0) return null;
     const current = steps[position];
     if (from && !from.includes(current.state)) return null;
-    const next = { ...current, ...definedOf(patch), actionId, index };
+    const next = {
+      ...current,
+      ...definedOf(patch),
+      actionId,
+      index,
+      sourceNodeId: current.sourceNodeId,
+      targetNodeId: current.targetNodeId,
+    };
     steps[position] = next;
     return structuredClone(next);
   }

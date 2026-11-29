@@ -120,14 +120,21 @@ export function placementStepReadOf(row: Record<string, unknown>): PlacementStep
 }
 
 export function assertPlacementSteps(
-  action: Pick<PlacementAction, 'id'>,
-  steps: readonly Pick<PlacementStep, 'actionId' | 'index'>[],
+  action: Pick<PlacementAction, 'id' | 'clusterNodes'>,
+  steps: readonly Pick<PlacementStep, 'actionId' | 'index' | 'sourceNodeId' | 'targetNodeId'>[],
 ): void {
   const seen = new Set<number>();
+  const locked = new Set(action.clusterNodes);
   for (const step of steps) {
     if (step.actionId !== action.id) {
       throw new Error(
         `Placement step ${step.index} belongs to action ${step.actionId}, not ${action.id}`,
+      );
+    }
+    const unlocked = [step.sourceNodeId, step.targetNodeId].find((nodeId) => !locked.has(nodeId));
+    if (unlocked !== undefined) {
+      throw new Error(
+        `Placement step ${step.index} of action ${action.id} moves through ${unlocked}, which the action does not lock`,
       );
     }
     if (seen.has(step.index)) {

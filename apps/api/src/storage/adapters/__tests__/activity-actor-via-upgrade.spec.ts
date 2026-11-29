@@ -212,12 +212,49 @@ const postgresReachable = adapters.some(([name]) => name === 'PostgresAdapter');
 
     const again = await open();
     const checks = await pool.query(
-      `SELECT conname FROM pg_constraint c JOIN pg_class t ON c.conrelid = t.oid
+      `SELECT conname, convalidated FROM pg_constraint c JOIN pg_class t ON c.conrelid = t.oid
        JOIN pg_namespace n ON n.oid = t.relnamespace
        WHERE t.relname = 'activity_events' AND n.nspname = $1 AND c.contype = 'c'`,
       [schema],
     );
-    expect(checks.rows).toEqual([{ conname: 'activity_events_actor_via_check' }]);
+    expect(checks.rows).toEqual([
+      { conname: 'activity_events_actor_via_check', convalidated: true },
+    ]);
+    await again.close();
+  });
+
+  it('replaces an old check whose name needs quoting, and validates one left unvalidated', async () => {
+    const first = await open();
+    await first.close();
+    await pool.query(
+      `ALTER TABLE ${schema}.activity_events DROP CONSTRAINT activity_events_actor_via_check`,
+    );
+    await pool.query(
+      `ALTER TABLE ${schema}.activity_events ADD CONSTRAINT "old ""via"" check"
+       CHECK (actor_via IN ('session', 'token', 'cli'))`,
+    );
+
+    const upgraded = await open();
+    await upgraded.getActivityRepository().insert(anonymous);
+    await upgraded.close();
+    await pool.query(
+      `ALTER TABLE ${schema}.activity_events DROP CONSTRAINT activity_events_actor_via_check`,
+    );
+    await pool.query(
+      `ALTER TABLE ${schema}.activity_events ADD CONSTRAINT activity_events_actor_via_check
+       CHECK (actor_via IN ('session', 'token', 'cli', 'system', 'anonymous')) NOT VALID`,
+    );
+
+    const again = await open();
+    const checks = await pool.query(
+      `SELECT conname, convalidated FROM pg_constraint c JOIN pg_class t ON c.conrelid = t.oid
+       JOIN pg_namespace n ON n.oid = t.relnamespace
+       WHERE t.relname = 'activity_events' AND n.nspname = $1 AND c.contype = 'c'`,
+      [schema],
+    );
+    expect(checks.rows).toEqual([
+      { conname: 'activity_events_actor_via_check', convalidated: true },
+    ]);
     await again.close();
   });
 });
