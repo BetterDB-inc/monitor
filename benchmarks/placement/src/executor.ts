@@ -272,6 +272,7 @@ export class PlacementWorld {
         quarantinedShardIds: [],
         cooldownLeftSlots: null,
         movedShardIds: runner.movedShardsSince('seed', this.now - PLACEMENT_EPOCH_WINDOW_MS),
+        runningMoves: runner.runningMovesOf('seed'),
       },
       this.now,
     );

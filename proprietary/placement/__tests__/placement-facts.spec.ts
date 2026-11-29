@@ -49,6 +49,7 @@ const context: PlacementFactsContext = {
   sourceTriggerFiredAt: null,
   quarantinedShardIds: [],
   cooldownLeftSlots: null,
+  runningMoves: [],
 };
 
 function port(

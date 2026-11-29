@@ -39,6 +39,11 @@ export interface PlacementGateIncident {
   signals: PlacementGateSignal[];
 }
 
+export interface PlacementGateMove {
+  nodeIds: readonly string[];
+  sentAt: number;
+}
+
 export interface PlacementGateFacts {
   nodes: PlacementGateNode[];
   clusterStateOk: boolean | null;
@@ -58,6 +63,7 @@ export interface PlacementGateFacts {
   sourceTriggerFiredAt: number | null;
   quarantinedShardIds: string[];
   cooldownLeftSlots: number | null;
+  runningMoves: PlacementGateMove[];
   unreadable: string[];
 }
 
@@ -84,6 +90,7 @@ const REPLICA_EVENTS: Record<string, PlacementBlockerKind> = {
 
 const SOURCE_SYMPTOMS = new Set(['command_p99', 'load_saturation', 'cpu_utilization']);
 
+const MOVE_TRAFFIC = new Set(['ops_per_sec', 'input_kbps', 'output_kbps']);
 const INCIDENT_IGNORED = new Set([
   'cluster_state',
   'hot_shard',
@@ -210,6 +217,15 @@ export function placementGate(
     facts.sourceTriggerFiredAt !== null &&
     signal.openedAt >= facts.sourceTriggerFiredAt;
 
+  const moveCaused = (signal: PlacementGateSignal) =>
+    MOVE_TRAFFIC.has(signal.metricType) &&
+    facts.runningMoves.some(
+      (move) =>
+        signal.nodeId !== null &&
+        move.nodeIds.includes(signal.nodeId) &&
+        signal.openedAt >= move.sentAt,
+    );
+
   for (const event of openEvents) {
     const kind = NODE_EVENTS[event.metricType] ?? REPLICA_EVENTS[event.metricType];
     if (kind && event.nodeId === null) {
@@ -289,7 +305,8 @@ export function placementGate(
           (signal) =>
             signal.nodeId === node.id &&
             !INCIDENT_IGNORED.has(signal.metricType) &&
-            !exempt(scope, signal),
+            !exempt(scope, signal) &&
+            (incident.patterns.includes('node_failover') || !moveCaused(signal)),
         );
         if (signals.length === 0) continue;
         if (incident.patterns.includes('node_failover')) {

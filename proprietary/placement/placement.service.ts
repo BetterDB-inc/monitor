@@ -561,6 +561,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
         quarantinedShardIds: [],
         cooldownLeftSlots,
         movedShardIds: this.runner.movedShardsSince(seedId, now - PLACEMENT_EPOCH_WINDOW_MS),
+        runningMoves: this.runner.runningMovesOf(seedId),
       },
       now,
     );

@@ -142,6 +142,7 @@ async function setup(options: Setup = {}) {
       noReturn: new Map<number, Set<string>>(),
     })),
     movedShardsSince: jest.fn((): string[] => []),
+    runningMovesOf: jest.fn((): Array<{ nodeIds: string[]; sentAt: number }> => []),
   };
   const env = { BETTERDB_SLOT_MIGRATION: 'true', STORAGE_TYPE: 'sqlite', ...options.env };
   const config = { get: jest.fn((key: string) => env[key as keyof typeof env]) };
@@ -1070,6 +1071,32 @@ describe('PlacementService', () => {
           maxMigrationsPerHour: 7,
           maxBytesPerHour: 9,
         });
+      });
+
+      it('lets a later step through the traffic its own running action caused', async () => {
+        const { anomaly, runner } = await setup();
+        const [gate] = runner.setGate.mock.calls[0] as unknown as [PlacementStepGate];
+        const action = { connectionId: 'seed', modeAtCreation: 'approve' } as PlacementAction;
+        const step = { sourceNodeId: 'a', targetNodeId: 'b', ranges: [[0, 2]] } as PlacementStep;
+        const sentAt = Date.now() - 60_000;
+        anomaly.placementIncidents.mockResolvedValue({
+          incidents: [
+            {
+              recovery: 'active',
+              patterns: [],
+              signals: [{ metricType: 'ops_per_sec', nodeId: 'b', openedAt: sentAt + 1 }],
+            },
+          ],
+          historyFrom: null,
+        } as never);
+
+        await expect(gate(action, step)).resolves.toMatchObject({
+          allowed: false,
+          blockers: [expect.objectContaining({ kind: 'incident', nodeId: 'b' })],
+        });
+        runner.runningMovesOf.mockReturnValue([{ nodeIds: ['a', 'b'], sentAt }]);
+        await expect(gate(action, step)).resolves.toMatchObject({ allowed: true });
+        expect(runner.runningMovesOf).toHaveBeenCalledWith('seed');
       });
 
       const listing = (sourceShardId: string, targetShardId: string) => [

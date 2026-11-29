@@ -8,6 +8,7 @@ import {
 
 const NOW = Date.UTC(2026, 10, 25, 12, 0);
 const FIRED_AT = NOW - 10 * 60_000;
+const SENT_AT = NOW - 5 * 60_000;
 
 type Place =
   | 'source primary'
@@ -71,6 +72,7 @@ function facts(change: (facts: PlacementGateFacts) => void = () => {}): Placemen
     sourceTriggerFiredAt: FIRED_AT,
     quarantinedShardIds: [],
     cooldownLeftSlots: null,
+    runningMoves: [],
     unreadable: [],
   };
   change(built);
@@ -458,6 +460,63 @@ describe('placementGate', () => {
       expect(kindsOf(gate(facts(change)))).toEqual(expected);
     });
 
+    const moving =
+      (...changes: Array<(f: PlacementGateFacts) => void>) =>
+      (f: PlacementGateFacts) => {
+        f.runningMoves = [{ nodeIds: ['s1', 't1'], sentAt: SENT_AT }];
+        for (const change of changes) change(f);
+      };
+
+    it.each([
+      [
+        'traffic on the nodes of a running move since its first send',
+        moving(
+          incident('active', [
+            ['ops_per_sec', 's1', SENT_AT],
+            ['input_kbps', 't1', NOW],
+            ['output_kbps', 't1', NOW],
+          ]),
+        ),
+        [],
+      ],
+      [
+        'traffic that opened before the move first sent',
+        moving(incident('active', [['ops_per_sec', 't1', SENT_AT - 1]])),
+        ['incident:target:t1'],
+      ],
+      [
+        'traffic on a replica of a moved shard',
+        moving(incident('active', [['input_kbps', 't2', NOW]])),
+        ['incident:target:t2'],
+      ],
+      [
+        'traffic and another signal on a moved node',
+        moving(
+          incident('active', [
+            ['ops_per_sec', 't1', NOW],
+            ['memory_used', 't1', NOW],
+          ]),
+        ),
+        ['incident:target:t1'],
+      ],
+      [
+        'CPU on the target of a running move',
+        moving(incident('active', [['cpu_utilization', 't1', NOW]])),
+        ['incident:target:t1'],
+      ],
+      [
+        'traffic on a failover of a moved node',
+        moving(incident('active', [['ops_per_sec', 't1', NOW]], ['node_failover'])),
+        ['failover:target:t1', 'incident:target:t1'],
+      ],
+      [
+        'traffic on a node with no running move',
+        incident('active', [['ops_per_sec', 't1', NOW]]),
+        ['incident:target:t1'],
+      ],
+    ])('reads move-caused traffic: %s', (_, change, expected) => {
+      expect(kindsOf(gate(facts(change)))).toEqual(expected);
+    });
   });
 
   describe('per-shard and per-purpose rules', () => {

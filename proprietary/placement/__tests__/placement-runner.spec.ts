@@ -474,6 +474,18 @@ describe('PlacementRunner', () => {
       await one.followRuns('seed-a');
     });
 
+    it('names the nodes of a running action and its first send, until it stops running', async () => {
+      expect(one.runningMovesOf('seed')).toEqual([{ nodeIds: ['src', 't1', 't2'], sentAt: START }]);
+
+      await one.cancelSource('seed-a', 'src', ACTOR);
+      finishStep('t1', []);
+      now += 10_000;
+      await one.followRuns('seed-a');
+
+      expect((await store.getPlacementAction('action-1'))?.action.state).not.toBe('running');
+      expect(one.runningMovesOf('seed')).toEqual([]);
+    });
+
     it('marks the step done once the target owns its slots, then waits out the pause', async () => {
       finishStep('t1', [[0, 9]]);
       now += 10_000;

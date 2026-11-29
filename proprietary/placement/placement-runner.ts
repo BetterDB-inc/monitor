@@ -42,7 +42,7 @@ import {
   type PlacementVerdict,
 } from './placement-steps';
 import { SYSTEM_PLACEMENT_ACTOR } from './placement-actor';
-import { PLACEMENT_BUDGET_USED } from './placement-gate';
+import { PLACEMENT_BUDGET_USED, type PlacementGateMove } from './placement-gate';
 
 export type PlacementRunnerStore = Pick<
   StoragePort,
@@ -428,6 +428,14 @@ export class PlacementRunner implements SlotMoveFollower {
           .flatMap((step) => [step.sourceNodeId, step.targetNodeId]),
       ),
     ];
+  }
+
+  runningMovesOf(seedId: string): PlacementGateMove[] {
+    return this.entriesOf(seedId).flatMap(({ action, steps }) => {
+      if (action.state !== 'running') return [];
+      const sent = steps.flatMap((step) => (step.sendingAt === null ? [] : [step.sendingAt]));
+      return sent.length === 0 ? [] : [{ nodeIds: action.clusterNodes, sentAt: Math.min(...sent) }];
+    });
   }
 
   async budgetOf(
