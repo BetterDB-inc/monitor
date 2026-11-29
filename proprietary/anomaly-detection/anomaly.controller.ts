@@ -258,12 +258,17 @@ export class AnomalyController {
   async cancelRebalance(
     @ConnectionId({ required: true }) connectionId: string,
     @Body() body: unknown,
+    @Req() request: RequestWithActor,
   ): Promise<RebalanceRunView> {
     const sourceShardId = (body as { sourceShardId?: unknown } | null)?.sourceShardId;
     if (typeof sourceShardId !== 'string' || sourceShardId === '') {
       throw new BadRequestException('sourceShardId is required');
     }
-    const result = await this.runner.cancelSource(connectionId, sourceShardId);
+    const result = await this.runner.cancelSource(
+      connectionId,
+      sourceShardId,
+      placementActor(request, this.workspace),
+    );
     switch (result.status) {
       case 'cancelling':
         return result.run;

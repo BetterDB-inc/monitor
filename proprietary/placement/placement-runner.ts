@@ -10,7 +10,7 @@ import type {
 } from '@betterdb/shared';
 import type { StoragePort } from '@app/common/interfaces/storage-port.interface';
 import type { ShardLoadSample } from '@app/cluster/shard-load';
-import type { ActivityActor } from '@app/activity/activity.service';
+import type { ActivityActor, ActivityInput } from '@app/activity/activity.service';
 import type { RebalanceMove, RebalancePlan } from '../anomaly-detection/rebalance-planner';
 import type { RebalanceExecutionBlocker } from '../anomaly-detection/rebalance-planner';
 import {
@@ -41,6 +41,7 @@ import {
   stepsOf,
   type PlacementVerdict,
 } from './placement-steps';
+import { SYSTEM_PLACEMENT_ACTOR } from './placement-actor';
 
 export type PlacementRunnerStore = Pick<
   StoragePort,
@@ -98,6 +99,12 @@ export interface SlotMovePort {
   slotMoveStarted(connectionId: string): void;
   slotMoveEnded(connectionId: string): void;
   sampleOf(connectionId: string): ShardLoadSample | null;
+  placementActionStarted(
+    connectionId: string,
+    action: PlacementAction,
+    step: PlacementStep,
+  ): Promise<string | null>;
+  placementActionEnded(action: PlacementAction): Promise<void>;
 }
 
 export interface SlotMoveFollower {
@@ -129,6 +136,7 @@ export interface PlacementRunnerDeps {
   now?: () => number;
   newId?: () => string;
   warn?: (message: string) => void;
+  audit?: (input: ActivityInput) => void;
 }
 
 export type PlacementCancelResult =
@@ -144,6 +152,20 @@ const ALLOWED: PlacementGateResult = { allowed: true, blockers: [], warnings: []
 const LIVE_STEP: readonly PlacementStepState[] = ['sending', 'running'];
 const OPEN_RUN_STATES = new Set(['approved', 'running', 'verifying']);
 const FALLBACK_FOLLOW_MS = 2 * REBALANCE_FOLLOW_MS;
+const TERMINAL_ACTION = new Set(['succeeded', 'failed', 'aborted', 'expired']);
+const START_STATUS: Record<SlotMoveCall['status'], number> = {
+  sent: 200,
+  maybe_sent: 202,
+  reply_error: 502,
+  not_sent: 503,
+};
+const ABORT_STATUS: Record<PlacementCancelResult['status'], number> = {
+  cancelling: 200,
+  foreign_job: 409,
+  not_running: 409,
+  blocked: 403,
+  refused: 502,
+};
 
 const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
@@ -172,6 +194,7 @@ export class PlacementRunner implements SlotMoveFollower {
   private readonly now: () => number;
   private readonly newId: () => string;
   private readonly warn: (message: string) => void;
+  private readonly audit: (input: ActivityInput) => void;
   private gate: PlacementStepGate | null = null;
   private readonly cache = new Map<string, Map<string, Entry>>();
   private readonly followedAt = new Map<string, number>();
@@ -189,6 +212,68 @@ export class PlacementRunner implements SlotMoveFollower {
     this.now = deps.now ?? (() => Date.now());
     this.newId = deps.newId ?? (() => crypto.randomUUID());
     this.warn = deps.warn ?? (() => {});
+    this.audit = deps.audit ?? (() => {});
+  }
+
+  private record(
+    actor: ActivityActor,
+    action: 'placement.action.start' | 'placement.action.abort',
+    statusCode: number,
+    connectionId: string,
+    placement: PlacementAction,
+    details: Record<string, unknown>,
+  ): void {
+    this.audit({
+      actor,
+      action,
+      statusCode,
+      ip: '',
+      connectionId,
+      targetType: 'placement_action',
+      targetId: placement.id,
+      details: {
+        ...details,
+        loadBefore: placement.loadBefore,
+        loadProjected: placement.loadProjected,
+        loadMeasured: placement.loadMeasured,
+      },
+    });
+  }
+
+  private async raiseEvent(
+    entry: Entry,
+    connectionId: string,
+    step: PlacementStep,
+  ): Promise<Entry> {
+    if (entry.action.anomalyEventIds.length > 0) return entry;
+    const eventId = await this.port
+      .placementActionStarted(connectionId, entry.action, step)
+      .catch((err: unknown) => {
+        this.warn(
+          `Could not raise the event of placement action ${entry.action.id}: ${errorText(err)}`,
+        );
+        return null;
+      });
+    if (eventId === null) return entry;
+    const anomalyEventIds = [...entry.action.anomalyEventIds, eventId];
+    const written = await this.store.transitionPlacementAction(
+      entry.action.id,
+      [entry.action.state],
+      { state: entry.action.state, anomalyEventIds },
+    );
+    if (written) return this.withAction(entry, written);
+    const read = await this.store.getPlacementAction(entry.action.id);
+    if (read && TERMINAL_ACTION.has(read.action.state)) {
+      await this.closeEvents({ ...read.action, anomalyEventIds });
+    }
+    return read ? this.remember(read) : entry;
+  }
+
+  private async closeEvents(action: PlacementAction): Promise<void> {
+    if (action.anomalyEventIds.length === 0) return;
+    await this.port.placementActionEnded(action).catch((err: unknown) => {
+      this.warn(`Could not close the event of placement action ${action.id}: ${errorText(err)}`);
+    });
   }
 
   setGate(gate: PlacementStepGate | null): void {
@@ -386,7 +471,7 @@ export class PlacementRunner implements SlotMoveFollower {
       });
       const started = await this.start(created);
       if (!started) return { status: 'blocked', blockedBy: 'migration_running' };
-      return await this.send(started, started.steps[0], {
+      return await this.send(started, started.steps[0], actor, {
         connectionId,
         nodes: prepared.nodes,
         jobsBefore: prepared.jobsBefore,
@@ -419,6 +504,7 @@ export class PlacementRunner implements SlotMoveFollower {
   private async send(
     entry: Entry,
     step: PlacementStep,
+    actor: ActivityActor,
     read: { connectionId: string; nodes: readonly SlotMoveNode[]; jobsBefore: string[] },
   ): Promise<RebalanceRunResult> {
     const { action } = entry;
@@ -442,6 +528,21 @@ export class PlacementRunner implements SlotMoveFollower {
       ranges: step.ranges,
     });
     const now = this.now();
+    this.record(
+      actor,
+      'placement.action.start',
+      START_STATUS[call.status],
+      read.connectionId,
+      action,
+      {
+        step: step.index,
+        sourceShardId: action.sourceShardId,
+        targetShardId: step.targetShardId,
+        slots: step.ranges.reduce((total, [start, end]) => total + end - start + 1, 0),
+        outcome: call.status,
+        ...(call.status === 'sent' ? {} : { message: call.message }),
+      },
+    );
     if (call.status === 'not_sent') {
       const reset = await this.store.updatePlacementStep(action.id, step.index, ['sending'], {
         state: 'cancelled',
@@ -472,6 +573,7 @@ export class PlacementRunner implements SlotMoveFollower {
       job: { state: 'starting' },
     });
     if (running) current = this.withStep(current, running);
+    current = await this.raiseEvent(current, read.connectionId, running ?? claimed);
     if (call.status === 'maybe_sent') {
       this.port.refusePlan(read.connectionId, step.sourceNodeId);
       return { status: 'refused', message: call.message };
@@ -505,7 +607,10 @@ export class PlacementRunner implements SlotMoveFollower {
       [entry.action.state],
       { ...patch, state, ...(message === null ? {} : { message }) },
     );
-    if (ended) return this.withAction(entry, ended);
+    if (ended) {
+      await this.closeEvents(ended);
+      return this.withAction(entry, ended);
+    }
     const read = await this.store.getPlacementAction(entry.action.id);
     return read ? this.remember(read) : entry;
   }
@@ -652,7 +757,9 @@ export class PlacementRunner implements SlotMoveFollower {
       verifiedAt: now,
       ...(run.outcome ? { loadMeasured: { actualRatio: run.outcome.actualRatio } } : {}),
     });
-    return done ? this.withAction(entry, done) : entry;
+    if (!done) return entry;
+    await this.closeEvents(done);
+    return this.withAction(entry, done);
   }
 
   async followRuns(connectionId: string): Promise<RebalanceRunView[]> {
@@ -676,7 +783,37 @@ export class PlacementRunner implements SlotMoveFollower {
     return views.sort((a, b) => b.startedAt - a.startedAt);
   }
 
-  async cancelSource(connectionId: string, sourceShardId: string): Promise<PlacementCancelResult> {
+  async cancelSource(
+    connectionId: string,
+    sourceShardId: string,
+    actor: ActivityActor,
+  ): Promise<PlacementCancelResult> {
+    const found: { entry?: Entry; step?: PlacementStep } = {};
+    const result = await this.cancelRunning(connectionId, sourceShardId, found);
+    if (found.entry) {
+      this.record(
+        actor,
+        'placement.action.abort',
+        ABORT_STATUS[result.status],
+        connectionId,
+        found.entry.action,
+        {
+          step: found.step?.index ?? null,
+          sourceShardId,
+          outcome: result.status,
+          ...(result.status === 'refused' ? { message: result.message } : {}),
+          ...(result.status === 'foreign_job' ? { jobName: result.jobName } : {}),
+        },
+      );
+    }
+    return result;
+  }
+
+  private async cancelRunning(
+    connectionId: string,
+    sourceShardId: string,
+    found: { entry?: Entry; step?: PlacementStep },
+  ): Promise<PlacementCancelResult> {
     const blockedBy = this.port.cancelBlocker(connectionId);
     if (blockedBy) return { status: 'blocked', blockedBy };
     const seedId = this.port.seedOf(connectionId);
@@ -685,7 +822,9 @@ export class PlacementRunner implements SlotMoveFollower {
       (each) => each.action.state === 'running' && each.action.sourceShardId === sourceShardId,
     );
     if (!entry) return { status: 'not_running' };
+    found.entry = entry;
     const step = entry.steps.find((each) => LIVE_STEP.includes(each.state));
+    found.step = step;
     if (!step) {
       const left = await this.cancelPlanned(entry, 'Cancelled before this step was sent.');
       const ended = await this.end(left, 'aborted', 'Cancelled.');
@@ -851,7 +990,7 @@ export class PlacementRunner implements SlotMoveFollower {
       case 'send': {
         const ready = decided.action.state === 'approved' ? await this.start(decided) : decided;
         if (!ready) return;
-        await this.send(ready, move.step, {
+        await this.send(ready, move.step, SYSTEM_PLACEMENT_ACTOR, {
           connectionId: seedId,
           nodes: read.nodes,
           jobsBefore: jobNamesOf(read.report),

@@ -139,6 +139,8 @@ export const METRIC_LABELS: Record<string, string> = {
   hot_shard: 'Hot Shard',
   slot_migration: 'Slot Migration',
   slot_migration_stuck: 'Slot Migration Stuck or Failed',
+  placement_action: 'Placement Action',
+  placement_rollback: 'Placement Rollback',
   topology_divergence: 'Topology Divergence',
   partial_membership: 'Partially Known Node',
   backlog_coverage_risk: 'Backlog Coverage Risk',

@@ -10,7 +10,8 @@ describe('PlacementRunnerService', () => {
     const storage = new MemoryAdapter();
     await storage.initialize();
     const anomaly = { setSlotMoveFollower: jest.fn() };
-    const runner = new PlacementRunnerService(storage, anomaly as never);
+    const activity = { record: jest.fn().mockResolvedValue(undefined) };
+    const runner = new PlacementRunnerService(storage, anomaly as never, activity as never);
     const recover = jest.spyOn(runner, 'recover');
     const tick = jest.spyOn(runner, 'tick').mockResolvedValue(undefined);
 
@@ -28,5 +29,22 @@ describe('PlacementRunnerService', () => {
     expect(anomaly.setSlotMoveFollower).toHaveBeenLastCalledWith(null);
     jest.advanceTimersByTime(REBALANCE_FOLLOW_MS * 3);
     expect(tick).toHaveBeenCalledTimes(1);
+  });
+
+  it('writes the audit rows of the runner to the activity log', async () => {
+    const storage = new MemoryAdapter();
+    await storage.initialize();
+    const activity = { record: jest.fn().mockResolvedValue(undefined) };
+    const runner = new PlacementRunnerService(storage, {} as never, activity as never);
+    const input = {
+      actor: { userId: 'u1', email: 'a@example.com', via: 'session' as const, tokenId: null },
+      action: 'placement.action.start',
+      statusCode: 200,
+      ip: '',
+    };
+
+    (runner as unknown as { audit: (each: typeof input) => void }).audit(input);
+
+    expect(activity.record).toHaveBeenCalledWith(input);
   });
 });

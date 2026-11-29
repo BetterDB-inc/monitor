@@ -84,6 +84,8 @@ export enum MetricType {
   RESYNC_ESCALATION = 'resync_escalation',
   SLOT_MIGRATION = 'slot_migration',
   SLOT_MIGRATION_STUCK = 'slot_migration_stuck',
+  PLACEMENT_ACTION = 'placement_action',
+  PLACEMENT_ROLLBACK = 'placement_rollback',
 }
 
 /**
@@ -137,6 +139,8 @@ export const METRICS_HANDLED_OUTSIDE_EXTRACTOR: ReadonlySet<MetricType> = new Se
   MetricType.RESYNC_ESCALATION,
   MetricType.SLOT_MIGRATION,
   MetricType.SLOT_MIGRATION_STUCK,
+  MetricType.PLACEMENT_ACTION,
+  MetricType.PLACEMENT_ROLLBACK,
 ]);
 
 /**

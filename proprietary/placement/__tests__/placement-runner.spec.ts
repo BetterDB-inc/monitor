@@ -1,4 +1,10 @@
-import { defaultPlacementSettings, type PlacementGateResult } from '@betterdb/shared';
+import {
+  defaultPlacementSettings,
+  type PlacementAction,
+  type PlacementGateResult,
+  type PlacementStep,
+} from '@betterdb/shared';
+import type { ActivityInput } from '@app/activity/activity.service';
 import { MemoryAdapter } from '@app/storage/adapters/memory.adapter';
 import type { RebalancePlan } from '../../anomaly-detection/rebalance-planner';
 import type { RunReport } from '../../anomaly-detection/slot-rebalance-run';
@@ -9,6 +15,7 @@ import {
   type SlotMovePort,
 } from '../placement-runner';
 import { PLACEMENT_STEP_PAUSE_MS } from '../placement-steps';
+import { SYSTEM_PLACEMENT_ACTOR } from '../placement-actor';
 
 const START = Date.UTC(2026, 10, 29, 12, 0);
 const MINUTE = 60_000;
@@ -72,6 +79,8 @@ class FakePort implements SlotMovePort {
   reply: () => Promise<SlotMoveCall> = async () => ({ status: 'sent' });
   started: string[] = [];
   ended: string[] = [];
+  raised: Array<{ connectionId: string; actionId: string; step: number }> = [];
+  resolved: string[][] = [];
 
   seedOf(connectionId: string) {
     return connectionId.startsWith('seed') ? 'seed' : connectionId;
@@ -117,6 +126,13 @@ class FakePort implements SlotMovePort {
   sampleOf() {
     return null;
   }
+  async placementActionStarted(connectionId: string, action: PlacementAction, step: PlacementStep) {
+    this.raised.push({ connectionId, actionId: action.id, step: step.index });
+    return `event-${this.raised.length}`;
+  }
+  async placementActionEnded(action: PlacementAction) {
+    this.resolved.push(action.anomalyEventIds);
+  }
 }
 
 describe('PlacementRunner', () => {
@@ -124,6 +140,7 @@ describe('PlacementRunner', () => {
   let port: FakePort;
   let now: number;
   let ids: number;
+  let audits: ActivityInput[];
 
   const runner = (on = port) =>
     new PlacementRunner({
@@ -131,6 +148,7 @@ describe('PlacementRunner', () => {
       port: on,
       now: () => now,
       newId: () => `action-${++ids}`,
+      audit: (input) => audits.push(input),
     });
 
   const confirmed = (source = 'src') =>
@@ -145,6 +163,53 @@ describe('PlacementRunner', () => {
     port = new FakePort();
     now = START;
     ids = 0;
+    audits = [];
+  });
+
+  it('raises a placement_action event for the first step and records its start for the person', async () => {
+    await runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+
+    expect(port.raised).toEqual([{ connectionId: 'seed-a', actionId: 'action-1', step: 0 }]);
+    expect((await store.getPlacementAction('action-1'))?.action.anomalyEventIds).toEqual([
+      'event-1',
+    ]);
+    expect(audits).toEqual([
+      {
+        actor: ACTOR,
+        action: 'placement.action.start',
+        statusCode: 200,
+        ip: '',
+        connectionId: 'seed-a',
+        targetType: 'placement_action',
+        targetId: 'action-1',
+        details: {
+          step: 0,
+          sourceShardId: 'src',
+          targetShardId: 't1',
+          slots: 10,
+          outcome: 'sent',
+          loadBefore: null,
+          loadProjected: { projectedRatio: 1.2 },
+          loadMeasured: null,
+        },
+      },
+    ]);
+  });
+
+  it('records a refused start with the reply and raises no event', async () => {
+    port.reply = async () => ({ status: 'reply_error', message: 'ERR busy' });
+
+    await runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+
+    expect(port.raised).toEqual([]);
+    expect(port.resolved).toEqual([]);
+    expect(audits).toEqual([
+      expect.objectContaining({
+        action: 'placement.action.start',
+        statusCode: 502,
+        details: expect.objectContaining({ outcome: 'reply_error', message: 'ERR busy' }),
+      }),
+    ]);
   });
 
   it('stores an approved action, locks its nodes and sends only the first step', async () => {
@@ -311,6 +376,13 @@ describe('PlacementRunner', () => {
       await one.tick();
       expect(port.sends).toHaveLength(2);
       expect(port.sends[1]).toEqual({ source: 'src', targetNodeId: 't2', ranges: [[10, 19]] });
+      expect(port.raised).toHaveLength(1);
+      expect(audits[1]).toMatchObject({
+        actor: SYSTEM_PLACEMENT_ACTOR,
+        action: 'placement.action.start',
+        connectionId: 'seed',
+        details: { step: 1, targetShardId: 't2', outcome: 'sent' },
+      });
       stored = await store.getPlacementAction('action-1');
       expect(stored?.steps.map((step) => step.state)).toEqual(['done', 'running']);
       expect(await one.budgetOf('seed')).toEqual({ jobsUsed: 2, bytesUsed: 10_000 });
@@ -366,6 +438,7 @@ describe('PlacementRunner', () => {
 
       expect((await store.getPlacementAction('action-1'))?.action.state).toBe('verifying');
       expect(one.actionOpen('seed-a')).toBe(true);
+      expect(port.resolved).toEqual([]);
       port.plans.set('t3', plan('t3', ['t1']));
       expect(await one.run('seed-a', 't3', confirmed('t3'), ACTOR, POLICY)).toEqual({
         status: 'blocked',
@@ -380,6 +453,7 @@ describe('PlacementRunner', () => {
         state: 'succeeded',
         verdict: { outcomeUnavailable: true },
       });
+      expect(port.resolved).toEqual([['event-1']]);
       const next = await one.run('seed-a', 't3', confirmed('t3'), ACTOR, POLICY);
       expect(next.status).toBe('started');
     });
@@ -404,16 +478,27 @@ describe('PlacementRunner', () => {
       const stored = await store.getPlacementAction('action-1');
       expect(stored?.action).toMatchObject({ state: 'failed', message: 'target refused' });
       expect(runs[0].state).toBe('failed');
+      expect(port.resolved).toEqual([['event-1']]);
       now += PLACEMENT_STEP_PAUSE_MS;
       await one.tick();
       expect(port.sends).toHaveLength(1);
     });
 
     it('cancels the running step and drops the steps not yet sent', async () => {
-      const result = await one.cancelSource('seed-a', 'src');
+      const result = await one.cancelSource('seed-a', 'src', ACTOR);
 
       expect(result.status).toBe('cancelling');
       expect(port.cancels).toEqual(['src']);
+      expect(audits.at(-1)).toEqual({
+        actor: ACTOR,
+        action: 'placement.action.abort',
+        statusCode: 200,
+        ip: '',
+        connectionId: 'seed-a',
+        targetType: 'placement_action',
+        targetId: 'action-1',
+        details: expect.objectContaining({ step: 0, sourceShardId: 'src', outcome: 'cancelling' }),
+      });
       const stored = await store.getPlacementAction('action-1');
       expect(stored?.steps[0].cancelAcceptedAt).not.toBeNull();
       expect(stored?.steps[1].state).toBe('cancelled');
@@ -429,14 +514,38 @@ describe('PlacementRunner', () => {
         failed: [],
       };
 
-      const result = await one.cancelSource('seed-a', 'src');
+      const result = await one.cancelSource('seed-a', 'src', ACTOR);
 
       expect(result).toEqual({ status: 'foreign_job', jobName: 'theirs' });
       expect(port.cancels).toEqual([]);
+      expect(audits.at(-1)).toMatchObject({
+        action: 'placement.action.abort',
+        statusCode: 409,
+        details: { outcome: 'foreign_job', jobName: 'theirs' },
+      });
+    });
+
+    it('ends an action cancelled between steps and closes its event', async () => {
+      finishStep('t1', [[0, 9]]);
+      now += 10_000;
+      await one.followRuns('seed-a');
+
+      const result = await one.cancelSource('seed-a', 'src', ACTOR);
+
+      expect(result.status).toBe('cancelling');
+      expect(port.cancels).toEqual([]);
+      expect((await store.getPlacementAction('action-1'))?.action.state).toBe('aborted');
+      expect(port.resolved).toEqual([['event-1']]);
+      expect(audits.at(-1)).toMatchObject({
+        action: 'placement.action.abort',
+        statusCode: 200,
+        details: { step: null, outcome: 'cancelling' },
+      });
     });
 
     it('answers not_running for a source with no running action', async () => {
-      expect(await one.cancelSource('seed-a', 't2')).toEqual({ status: 'not_running' });
+      expect(await one.cancelSource('seed-a', 't2', ACTOR)).toEqual({ status: 'not_running' });
+      expect(audits.map((each) => each.action)).toEqual(['placement.action.start']);
     });
 
     it('lists the action as one run view with a job per step', async () => {

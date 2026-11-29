@@ -65,9 +65,10 @@ import { OtelEventDispatcherService } from '@app/otel-telemetry/otel-event-dispa
 import { MemoryAdapter } from '@app/storage/adapters/memory.adapter';
 import { defaultPlacementSettings } from '@betterdb/shared';
 import { PlacementRunner } from '../../placement/placement-runner';
+import { SYSTEM_PLACEMENT_ACTOR } from '../../placement/placement-actor';
 import { actionRunView, stepAsRun } from '../../placement/placement-steps';
 import type { ConfirmedMove } from '../slot-rebalance-run';
-import type { PlacementStep } from '@betterdb/shared';
+import type { PlacementAction, PlacementStep } from '@betterdb/shared';
 import { summarizeClientCaptures } from '@app/storage/adapters/client-analytics-stats';
 import { ExternalMetricsStore } from '@app/external-metrics/external-metrics-store';
 import { ExternalMetricsAdapter } from '@app/external-metrics/external-metrics.adapter';
@@ -164,6 +165,7 @@ describe('AnomalyService', () => {
       dispatchMetricForecastLimit: jest.fn().mockResolvedValue(undefined),
       dispatchDataLossDetected: jest.fn().mockResolvedValue(undefined),
       dispatchRetryAmplificationDetected: jest.fn().mockResolvedValue(undefined),
+      dispatchPlacementActionStarted: jest.fn().mockResolvedValue(undefined),
     };
 
     otelEvents = { dispatch: jest.fn() };
@@ -4871,7 +4873,7 @@ describe('AnomalyService', () => {
             );
           const followRebalanceRuns = (connectionId: string) => runner.followRuns(connectionId);
           const cancelRebalance = (connectionId: string, sourceShardId: string) =>
-            runner.cancelSource(connectionId, sourceShardId);
+            runner.cancelSource(connectionId, sourceShardId, SYSTEM_PLACEMENT_ACTOR);
           const storedRun = async () => {
             const [action] = (await store.listPlacementActions('conn-a', { limit: 1 })).items;
             const read = (await store.getPlacementAction(action.id))!;
@@ -37189,6 +37191,110 @@ describe('AnomalyService', () => {
           expect(slotEvents()).toHaveLength(0);
         });
       });
+    });
+  });
+
+  describe('placement action events', () => {
+    const action = (over: Partial<PlacementAction> = {}): PlacementAction =>
+      ({
+        id: 'action-1',
+        connectionId: 'conn-1',
+        clusterNodes: ['a0000000', 'b0000000', 'c0000000'],
+        kind: 'spread',
+        state: 'running',
+        modeAtCreation: 'approve',
+        plan: {
+          sourceShardId: 'a0000000',
+          moves: [
+            {
+              targetShardId: 'b0000000',
+              targetAddr: '10.0.0.2:6379',
+              slotCount: 10,
+              ranges: [[0, 9]],
+            },
+            {
+              targetShardId: 'c0000000',
+              targetAddr: '10.0.0.3:6379',
+              slotCount: 12,
+              ranges: [[10, 21]],
+            },
+          ],
+          projection: [{ shardId: 'a0000000', nodeAddr: '10.0.0.1:6379', role: 'source' }],
+        },
+        approvedBy: {
+          source: 'ui',
+          userId: 'u1',
+          email: 'ops@example.com',
+          via: 'session',
+          tokenId: null,
+        },
+        sourceShardId: 'a0000000',
+        anomalyEventIds: [],
+        ...over,
+      }) as PlacementAction;
+    const step = { index: 0, targetShardId: 'b0000000', ranges: [[0, 9]] } as PlacementStep;
+
+    beforeEach(() => {
+      const registry = (service as any).connectionRegistry;
+      registry.list.mockReturnValue([{ id: 'conn-1', name: 'Prod', host: '10.0.0.1', port: 6379 }]);
+      registry.get.mockReturnValue(dbClient);
+    });
+
+    it('raises an INFO placement_action event naming the moves and sends placement.action.started instead of anomaly.detected', async () => {
+      const id = await service.placementActionStarted('conn-1', action(), step);
+
+      const message =
+        'Moving 22 slots off 10.0.0.1:6379 in 2 steps: 10 to 10.0.0.2:6379, 12 to 10.0.0.3:6379.';
+      expect(id).toEqual(expect.any(String));
+      expect(storage.saveAnomalyEvent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          id,
+          metricType: 'placement_action',
+          severity: 'info',
+          resolved: false,
+          value: 22,
+          message,
+          dedupeKey: 'placement:action-1',
+        }),
+        'conn-1',
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(webhookEventsProService.dispatchPlacementActionStarted).toHaveBeenCalledWith(
+        expect.objectContaining({
+          actionId: 'action-1',
+          kind: 'spread',
+          mode: 'approve',
+          approvedBy: 'ui',
+          sourceShardId: 'a0000000',
+          moves: [
+            { targetShardId: 'b0000000', targetAddr: '10.0.0.2:6379', slots: 10 },
+            { targetShardId: 'c0000000', targetAddr: '10.0.0.3:6379', slots: 12 },
+          ],
+          slots: 22,
+          message,
+          instance: { host: '10.0.0.1', port: 6379 },
+          connectionId: 'conn-1',
+        }),
+      );
+      expect(anomalyWebhookSink.dispatchAnomalyWebhook).not.toHaveBeenCalled();
+    });
+
+    it('resolves the events of an action that ended', async () => {
+      const id = await service.placementActionStarted('conn-1', action(), step);
+
+      await service.placementActionEnded(action({ state: 'succeeded', anomalyEventIds: [id!] }));
+
+      expect(storage.resolveAnomaly).toHaveBeenCalledWith(id, expect.any(Number));
+      expect(service.getRecentEvents(100, MetricType.PLACEMENT_ACTION)).toEqual([
+        expect.objectContaining({ id, resolved: true }),
+      ]);
+    });
+
+    it('raises nothing for a connection that is no longer registered', async () => {
+      (service as any).connectionRegistry.list.mockReturnValue([]);
+
+      expect(await service.placementActionStarted('conn-1', action(), step)).toBeNull();
+      expect(storage.saveAnomalyEvent).not.toHaveBeenCalled();
     });
   });
 });

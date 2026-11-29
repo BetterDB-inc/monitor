@@ -528,16 +528,27 @@ describe('AnomalyController rebalance and the placement mode', () => {
 });
 
 describe('AnomalyController slot rebalance cancel', () => {
+  const admin = {
+    actor: { userId: 'u1', email: 'a@example.com', role: 'admin', via: 'session', tokenId: null },
+  } as never;
   const cancelWith = (result: unknown) => {
     const runner = { cancelSource: jest.fn().mockResolvedValue(result) };
     const controller = new AnomalyController({} as AnomalyService, passThrough, runner as never);
-    return { runner, cancel: () => controller.cancelRebalance('c1', { sourceShardId: 'src' }) };
+    return {
+      runner,
+      cancel: () => controller.cancelRebalance('c1', { sourceShardId: 'src' }, admin),
+    };
   };
 
   it('returns the run the runner is cancelling', async () => {
     const { runner, cancel } = cancelWith({ status: 'cancelling', run: { sourceShardId: 'src' } });
     await expect(cancel()).resolves.toEqual({ sourceShardId: 'src' });
-    expect(runner.cancelSource).toHaveBeenCalledWith('c1', 'src');
+    expect(runner.cancelSource).toHaveBeenCalledWith('c1', 'src', {
+      userId: 'u1',
+      email: 'a@example.com',
+      via: 'session',
+      tokenId: null,
+    });
   });
 
   it.each([
@@ -556,7 +567,9 @@ describe('AnomalyController slot rebalance cancel', () => {
   it('asks for the source shard before it reaches the runner', async () => {
     const { runner } = cancelWith({ status: 'not_running' });
     const controller = new AnomalyController({} as AnomalyService, passThrough, runner as never);
-    await expect(controller.cancelRebalance('c1', {})).rejects.toBeInstanceOf(BadRequestException);
+    await expect(controller.cancelRebalance('c1', {}, admin)).rejects.toBeInstanceOf(
+      BadRequestException,
+    );
     expect(runner.cancelSource).not.toHaveBeenCalled();
   });
 });

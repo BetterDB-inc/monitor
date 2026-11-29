@@ -6,6 +6,7 @@ import {
   type OnModuleInit,
 } from '@nestjs/common';
 import type { StoragePort } from '@app/common/interfaces/storage-port.interface';
+import { ActivityService } from '@app/activity/activity.service';
 import { AnomalyService } from '../anomaly-detection/anomaly.service';
 import { REBALANCE_FOLLOW_MS } from '../anomaly-detection/slot-rebalance-run';
 import { PlacementRunner } from './placement-runner';
@@ -21,11 +22,13 @@ export class PlacementRunnerService
   constructor(
     @Inject('STORAGE_CLIENT') storage: StoragePort,
     private readonly anomaly: AnomalyService,
+    activity: ActivityService,
   ) {
     super({
       store: storage,
       port: anomaly,
       warn: (message) => this.logger.warn(message),
+      audit: (input) => void activity.record(input),
     });
   }
 

@@ -40,6 +40,8 @@ import {
   excludedPrimaryIds,
   INCIDENT_LOOKBACK_MS,
   type ClusterNodeRef,
+  type PlacementAction,
+  type PlacementStep,
   type ServedClusterNodeRef,
 } from '@betterdb/shared';
 import { AnomalySavedBus, SavedAnomaly } from '@app/common/services/anomaly-saved-bus';
@@ -12730,6 +12732,75 @@ export class AnomalyService
 
   sampleOf(connectionId: string): ShardLoadSample | null {
     return this.shardLoad?.getLatest(connectionId) ?? null;
+  }
+
+  async placementActionStarted(
+    connectionId: string,
+    action: PlacementAction,
+    _step: PlacementStep,
+  ): Promise<string | null> {
+    const base = this.buildConnectionContext(connectionId);
+    if (!base) return null;
+    const ctx = this.clusterEventContext(base);
+    const plan = action.plan as RebalancePlan;
+    const moves = plan.moves.map((move) => ({
+      targetShardId: move.targetShardId,
+      targetAddr: move.targetAddr,
+      slots: move.slotCount,
+    }));
+    const slots = moves.reduce((total, move) => total + move.slots, 0);
+    const sourceAddr = plan.projection.find((row) => row.role === 'source')?.nodeAddr;
+    const steps = `${moves.length} ${moves.length === 1 ? 'step' : 'steps'}`;
+    const message = `Moving ${slots} slots off ${sourceAddr ?? action.sourceShardId} in ${steps}: ${moves
+      .map((move) => `${move.slots} to ${move.targetAddr}`)
+      .join(', ')}.`;
+    const event: AnomalyEvent = {
+      id: randomUUID(),
+      timestamp: Date.now(),
+      metricType: MetricType.PLACEMENT_ACTION,
+      anomalyType: AnomalyType.SPIKE,
+      severity: AnomalySeverity.INFO,
+      value: slots,
+      baseline: 0,
+      zScore: 0,
+      stdDev: 0,
+      threshold: 0,
+      message,
+      dedupeKey: `placement:${action.id}`,
+      resolved: false,
+      connectionId: ctx.connectionId,
+      nodeSubject: {
+        nodeId: action.sourceShardId,
+        ...(sourceAddr ? { address: sourceAddr } : {}),
+      },
+    };
+    this.anomalySaveHooks.set(event, () => {
+      if (event.resolved) return;
+      this.webhookEventsProService
+        ?.dispatchPlacementActionStarted({
+          actionId: action.id,
+          kind: action.kind,
+          mode: action.modeAtCreation,
+          approvedBy: action.approvedBy?.source ?? null,
+          sourceShardId: action.sourceShardId,
+          moves,
+          slots,
+          message,
+          timestamp: event.timestamp,
+          instance: { host: ctx.host, port: ctx.port },
+          connectionId: ctx.connectionId,
+          ...this.webhookNodeOf(event),
+        })
+        .catch((err) => {
+          this.logger.error('Failed to dispatch placement.action.started webhook', err);
+        });
+    });
+    await this.addAnomaly(event, ctx);
+    return event.id;
+  }
+
+  async placementActionEnded(action: PlacementAction): Promise<void> {
+    for (const id of action.anomalyEventIds) await this.resolveAnomalyOutcome(id);
   }
 
   private async followRebalanceRunsOnPoll(

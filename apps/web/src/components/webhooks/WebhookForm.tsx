@@ -77,6 +77,7 @@ const EVENT_LABELS: Record<WebhookEventType, string> = {
   'data.loss.detected': 'Data Loss Detected',
   'latency.regression.detected': 'Latency Regression Detected',
   'retry_amplification.detected': 'Retry Amplification Detected',
+  'placement.action.started': 'Placement Action Started',
   'latency.spike': 'Latency Spike',
   'connection.spike': 'Connection Spike',
   'audit.policy.violation': 'Audit Policy Violation',
