@@ -195,7 +195,17 @@ export function assertPlacementMove(
   from: readonly PlacementActionState[],
   state: PlacementActionState,
 ): void {
-  if (state === 'running' || !PLACEMENT_LOCKING_STATES.includes(state)) return;
+  if (PLACEMENT_TERMINAL_STATES.includes(state)) return;
+  if (!PLACEMENT_LOCKING_STATES.includes(state)) {
+    const locking = from.find((each) => PLACEMENT_LOCKING_STATES.includes(each));
+    if (locking !== undefined) {
+      throw new Error(
+        `Placement action ${id} cannot move from ${locking} to ${state}: it would keep its node locks open`,
+      );
+    }
+    return;
+  }
+  if (state === 'running') return;
   const unlocked = from.find((each) => !PLACEMENT_LOCKING_STATES.includes(each));
   if (unlocked !== undefined) {
     throw new Error(

@@ -310,6 +310,21 @@ describe.each([
     },
   );
 
+  it.each(['proposed', 'approved'] as const)(
+    'refuses to move a started action back to %s, keeping it running with its lock',
+    async (state) => {
+      await approved('a1', ['n1']);
+      await approved('a2', ['n1']);
+      await start('a1');
+
+      await expect(
+        storage.transitionPlacementAction('a1', ['approved', 'running'], { state }),
+      ).rejects.toThrow(`Placement action a1 cannot move from running to ${state}`);
+      expect(await stateOf('a1')).toBe('running');
+      expect(await start('a2')).toBeNull();
+    },
+  );
+
   it('keeps the lock when a transition is refused', async () => {
     await approved('a1', ['n1']);
     await approved('a2', ['n1']);

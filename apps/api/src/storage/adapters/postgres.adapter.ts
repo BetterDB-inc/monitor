@@ -5055,6 +5055,10 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
               original.rows[0],
             );
             await client.query(
+              'SELECT node_id FROM placement_locks WHERE action_id = $1 ORDER BY node_id FOR UPDATE',
+              [id],
+            );
+            await client.query(
               `UPDATE placement_locks SET action_id = $2
                WHERE node_id IN (
                  SELECT node_id FROM placement_locks
