@@ -22,7 +22,7 @@ import type { ServedHotShardDetail } from '../../anomaly-detection/hot-shard-det
 import type { RebalanceNoPlan, RebalancePlan } from '../../anomaly-detection/rebalance-planner';
 import type { PlacementNodeFacts } from '../placement-facts';
 import type { PlacementGateSignal } from '../placement-gate';
-import type { PlacementStepGate } from '../placement-runner';
+import type { PlacementLimitsOf, PlacementStepGate } from '../placement-runner';
 import type { PlacementAction, PlacementStep } from '@betterdb/shared';
 
 const valkey9 = { dbType: 'valkey' as const, version: '9.0.0' };
@@ -1044,6 +1044,32 @@ describe('PlacementService', () => {
           expect.any(Object),
           expect.any(Number),
         );
+      });
+
+      it('recounts a claimed step against the hourly limits the gate reads', async () => {
+        const { storage, runner } = await setup();
+        await storage.savePlacementSettings(
+          {
+            connectionId: 'seed',
+            settings: {
+              ...DEFAULT_PLACEMENT_SETTINGS,
+              maxMigrationsPerHour: 7,
+              maxBytesPerHour: 9,
+            },
+            updatedAt: 2,
+            modeIfNew: 'recommend',
+          },
+          0,
+        );
+        const [, limitsOf] = runner.setGate.mock.calls[0] as unknown as [
+          PlacementStepGate,
+          PlacementLimitsOf,
+        ];
+
+        await expect(limitsOf('seed')).resolves.toMatchObject({
+          maxMigrationsPerHour: 7,
+          maxBytesPerHour: 9,
+        });
       });
 
       const listing = (sourceShardId: string, targetShardId: string) => [

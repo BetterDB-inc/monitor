@@ -85,8 +85,9 @@ function addRunner(
     port,
     now: () => created.clock.now,
   });
-  runner.setGate((action, step) =>
-    created.world.gate(runner, action.sourceShardId, [step.targetShardId], 1),
+  runner.setGate(
+    (action, step) => created.world.gate(runner, action.sourceShardId, [step.targetShardId], 1),
+    async () => created.world.settings,
   );
   port.runner = runner;
   created.world.runners.push(runner);

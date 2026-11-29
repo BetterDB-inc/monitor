@@ -10,6 +10,11 @@ import type {
 
 export const PLACEMENT_LATENCY_FLOOR_MS = 50;
 export const PLACEMENT_EPOCH_WINDOW_MS = 5 * 60_000;
+export const PLACEMENT_BUDGET_USED: PlacementBlocker = {
+  kind: 'budget',
+  scope: 'cluster',
+  detail: 'The hourly migration budget is used up.',
+};
 
 export interface PlacementGateNode {
   id: string;
@@ -187,7 +192,7 @@ export function placementGate(
     facts.budget.jobsUsed >= settings.maxMigrationsPerHour ||
     facts.budget.bytesUsed >= settings.maxBytesPerHour
   ) {
-    raise('budget', 'cluster', 'The hourly migration budget is used up.');
+    raise('budget', 'cluster', PLACEMENT_BUDGET_USED.detail);
   } else if (facts.budget.jobsUsed + facts.moveCount > settings.maxMigrationsPerHour) {
     raise(
       'budget',

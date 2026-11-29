@@ -184,19 +184,21 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
 
   onModuleInit(): void {
     this.anomaly.setRebalancePolicyResolver((seedId) => this.rebalancePolicyFor(seedId));
-    this.runner.setGate((action, step) =>
-      this.gateFor(
-        action.connectionId,
-        {
-          sourceShardId: step.sourceNodeId,
-          targetShardIds: [step.targetNodeId],
-          moveCount: 1,
-          slots: step.ranges.flatMap(([start, end]) =>
-            Array.from({ length: end - start + 1 }, (_, offset) => start + offset),
-          ),
-        },
-        action.modeAtCreation === 'auto' ? 'auto' : 'approve',
-      ),
+    this.runner.setGate(
+      (action, step) =>
+        this.gateFor(
+          action.connectionId,
+          {
+            sourceShardId: step.sourceNodeId,
+            targetShardIds: [step.targetNodeId],
+            moveCount: 1,
+            slots: step.ranges.flatMap(([start, end]) =>
+              Array.from({ length: end - start + 1 }, (_, offset) => start + offset),
+            ),
+          },
+          action.modeAtCreation === 'auto' ? 'auto' : 'approve',
+        ),
+      async (seedId) => (await this.settingsOf(seedId)).settings,
     );
     this.anomaly.setClusterNodesObserver((connectionId, nodes, at) =>
       this.observeEpochs(connectionId, nodes, at),
