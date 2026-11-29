@@ -98,8 +98,42 @@ tests:
           path: rules[2]
           value:
             apiGroups: [""]
+            resources: [secrets]
+            resourceNames: [RELEASE-NAME-betterdb-openeverest-fingerprint]
+            verbs: [get]
+      - equal:
+          path: rules[3]
+          value:
+            apiGroups: [""]
             resources: [configmaps]
             verbs: [create]
+      - lengthEqual:
+          path: rules
+          count: 4
+
+  # create on secrets plus the secret read would let the ServiceAccount mint
+  # a token for any ServiceAccount in the namespace.
+  - it: never grants create on secrets in the plugin namespace
+    documentIndex: 2
+    asserts:
+      - notContains:
+          path: rules[1].verbs
+          content: create
+      - notContains:
+          path: rules[2].verbs
+          content: create
+      - notContains:
+          path: rules[3].resources
+          content: secrets
+
+  - it: reads a user-provided fingerprint Secret by its name
+    documentIndex: 2
+    set:
+      betterdb.existingFingerprintSecret: my-fingerprint
+    asserts:
+      - equal:
+          path: rules[2].resourceNames
+          value: [my-fingerprint]
 
   - it: narrows reads to Roles in watchNamespaces and strips them from the ClusterRole
     set:
