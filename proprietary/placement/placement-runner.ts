@@ -153,6 +153,7 @@ const LIVE_STEP: readonly PlacementStepState[] = ['sending', 'running'];
 const OPEN_RUN_STATES = new Set(['approved', 'running', 'verifying']);
 const FALLBACK_FOLLOW_MS = 2 * REBALANCE_FOLLOW_MS;
 const TERMINAL_ACTION = new Set(['succeeded', 'failed', 'aborted', 'expired']);
+const EVENT_STORE_ATTEMPTS = 3;
 const NOT_SENT = {
   failed: 'Not sent: the action failed.',
   aborted: 'Cancelled before this step was sent.',
@@ -262,18 +263,26 @@ export class PlacementRunner implements SlotMoveFollower {
         return null;
       });
     if (eventId === null) return entry;
-    const anomalyEventIds = [...entry.action.anomalyEventIds, eventId];
-    const written = await this.store.transitionPlacementAction(
-      entry.action.id,
-      [entry.action.state],
-      { state: entry.action.state, anomalyEventIds },
-    );
-    if (written) return this.withAction(entry, written);
-    const read = await this.store.getPlacementAction(entry.action.id);
-    if (read && TERMINAL_ACTION.has(read.action.state)) {
-      await this.closeEvents({ ...read.action, anomalyEventIds });
+    let current = entry;
+    for (let attempt = 0; attempt < EVENT_STORE_ATTEMPTS; attempt += 1) {
+      const { state } = current.action;
+      const written = await this.store.transitionPlacementAction(current.action.id, [state], {
+        state,
+        anomalyEventIds: [...current.action.anomalyEventIds, eventId],
+      });
+      if (written) {
+        if (TERMINAL_ACTION.has(written.state)) await this.closeEvents(written);
+        return this.withAction(current, written);
+      }
+      const read = await this.store.getPlacementAction(current.action.id);
+      if (!read) return current;
+      current = this.remember(read);
     }
-    return read ? this.remember(read) : entry;
+    this.warn(`Could not store the event of placement action ${entry.action.id}`);
+    if (TERMINAL_ACTION.has(current.action.state)) {
+      await this.closeEvents({ ...current.action, anomalyEventIds: [eventId] });
+    }
+    return current;
   }
 
   private async closeEvents(action: PlacementAction): Promise<void> {

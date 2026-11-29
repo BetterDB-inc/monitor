@@ -196,6 +196,41 @@ describe('PlacementRunner', () => {
     ]);
   });
 
+  it('keeps the event of an action that moved to verifying while the event was raised', async () => {
+    port.plans.set('src', plan('src', ['t1']));
+    const held: { release?: () => void } = {};
+    const raise = port.placementActionStarted.bind(port);
+    port.placementActionStarted = async (...args) => {
+      await new Promise<void>((resolve) => {
+        held.release = resolve;
+      });
+      return raise(...args);
+    };
+    const running = runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+    for (let i = 0; i < 20 && !held.release; i += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    const other = new FakePort();
+    other.nodes = port.nodes.map((each) =>
+      each.id === 't1' ? { ...each, slots: [...each.slots, [0, 9]] } : each,
+    );
+    now += 10_000;
+    const follower = runner(other);
+    await follower.followRuns('seed-a');
+    expect((await store.getPlacementAction('action-1'))?.action.state).toBe('verifying');
+
+    held.release?.();
+    await running;
+
+    expect((await store.getPlacementAction('action-1'))?.action.anomalyEventIds).toEqual([
+      'event-1',
+    ]);
+    now += 10 * MINUTE;
+    await follower.tick();
+    expect((await store.getPlacementAction('action-1'))?.action.state).toBe('succeeded');
+    expect(other.resolved).toEqual([['event-1']]);
+  });
+
   it('records a refused start with the reply and raises no event', async () => {
     port.reply = async () => ({ status: 'reply_error', message: 'ERR busy' });
 
