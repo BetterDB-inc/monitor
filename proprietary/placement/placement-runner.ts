@@ -153,6 +153,13 @@ const LIVE_STEP: readonly PlacementStepState[] = ['sending', 'running'];
 const OPEN_RUN_STATES = new Set(['approved', 'running', 'verifying']);
 const FALLBACK_FOLLOW_MS = 2 * REBALANCE_FOLLOW_MS;
 const TERMINAL_ACTION = new Set(['succeeded', 'failed', 'aborted', 'expired']);
+const NOT_SENT = {
+  failed: 'Not sent: the action failed.',
+  aborted: 'Cancelled before this step was sent.',
+  expired: 'Not sent: the action expired.',
+  succeeded: 'Not sent: the action ended.',
+  verifying: 'Not sent: the gate stayed closed for 30 minutes.',
+} as const;
 const START_STATUS: Record<SlotMoveCall['status'], number> = {
   sent: 200,
   maybe_sent: 202,
@@ -494,7 +501,7 @@ export class PlacementRunner implements SlotMoveFollower {
         state: 'expired',
         message: 'Another placement action holds a node of this plan.',
       });
-      if (expired) this.withAction(entry, expired);
+      if (expired) await this.cancelPlanned(this.withAction(entry, expired), NOT_SENT.expired);
     } else if (current) {
       this.remember(current);
     }
@@ -609,7 +616,7 @@ export class PlacementRunner implements SlotMoveFollower {
     );
     if (ended) {
       await this.closeEvents(ended);
-      return this.withAction(entry, ended);
+      return this.cancelPlanned(this.withAction(entry, ended), NOT_SENT[state]);
     }
     const read = await this.store.getPlacementAction(entry.action.id);
     return read ? this.remember(read) : entry;
@@ -737,7 +744,8 @@ export class PlacementRunner implements SlotMoveFollower {
       state: 'verifying',
     });
     if (!verifying) return entry;
-    return this.verify(this.withAction(entry, verifying), this.now());
+    const left = await this.cancelPlanned(this.withAction(entry, verifying), NOT_SENT.verifying);
+    return this.verify(left, this.now());
   }
 
   private async verify(entry: Entry, now: number): Promise<Entry> {

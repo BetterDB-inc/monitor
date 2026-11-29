@@ -14,7 +14,7 @@ import {
   type SlotMoveNode,
   type SlotMovePort,
 } from '../placement-runner';
-import { PLACEMENT_STEP_PAUSE_MS } from '../placement-steps';
+import { PLACEMENT_STEP_BLOCKED_MS, PLACEMENT_STEP_PAUSE_MS } from '../placement-steps';
 import { SYSTEM_PLACEMENT_ACTOR } from '../placement-actor';
 
 const START = Date.UTC(2026, 10, 29, 12, 0);
@@ -272,7 +272,11 @@ describe('PlacementRunner', () => {
 
     expect(result).toEqual({ status: 'blocked', blockedBy: 'migration_running' });
     expect(port.sends).toHaveLength(1);
-    expect((await store.getPlacementAction('action-2'))?.action.state).toBe('expired');
+    const stored = await store.getPlacementAction('action-2');
+    expect(stored?.action.state).toBe('expired');
+    expect(stored?.steps.map((step) => step.job)).toEqual([
+      { state: 'cancelled', message: 'Not sent: the action expired.' },
+    ]);
   });
 
   it('frees the nodes of an action that ended, so the next run can lock them', async () => {
@@ -296,7 +300,11 @@ describe('PlacementRunner', () => {
     expect(result).toEqual({ status: 'refused', message: 'ERR slots busy', serverReply: true });
     const stored = await store.getPlacementAction('action-1');
     expect(stored?.action).toMatchObject({ state: 'failed', message: 'ERR slots busy' });
-    expect(stored?.steps.map((step) => step.state)).toEqual(['failed', 'planned']);
+    expect(stored?.steps.map((step) => step.state)).toEqual(['failed', 'cancelled']);
+    expect(stored?.steps[1].job).toEqual({
+      state: 'cancelled',
+      message: 'Not sent: the action failed.',
+    });
   });
 
   it('adopts the job of a step killed between sending and the reply, and still counts it', async () => {
@@ -424,6 +432,31 @@ describe('PlacementRunner', () => {
       const stored = await store.getPlacementAction('action-1');
       expect(stored?.action.gateDecisions).toHaveLength(1);
       expect(stored?.action.gateDecisions[0]).toMatchObject({ stepIndex: 1, result: blocked });
+    });
+
+    it('cancels the steps left when the gate stays closed for 30 minutes', async () => {
+      one.setGate(async () => ({
+        allowed: false,
+        blockers: [{ kind: 'budget', scope: 'cluster', message: 'Budget used.' } as never],
+        warnings: [],
+      }));
+      finishStep('t1', [[0, 9]]);
+      now += 10_000;
+      await one.followRuns('seed-a');
+
+      now += PLACEMENT_STEP_PAUSE_MS;
+      await one.tick();
+      now += PLACEMENT_STEP_BLOCKED_MS;
+      await one.tick();
+
+      const stored = await store.getPlacementAction('action-1');
+      expect(stored?.action.state).toBe('verifying');
+      expect(stored?.steps.map((step) => step.state)).toEqual(['done', 'cancelled']);
+      expect(stored?.steps[1].job).toEqual({
+        state: 'cancelled',
+        message: 'Not sent: the gate stayed closed for 30 minutes.',
+      });
+      expect(port.sends).toHaveLength(1);
     });
 
     it('moves the action to verifying after the last step and frees its nodes', async () => {
