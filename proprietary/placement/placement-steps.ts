@@ -180,7 +180,7 @@ const STEP_OF_JOB: Record<RebalanceJobState, PlacementStepState> = {
   unknown: 'failed',
 };
 
-function stepAsRun(step: PlacementStep): RebalanceRun {
+export function stepAsRun(step: PlacementStep): RebalanceRun {
   const job = step.job;
   const state: RebalanceJobState = job?.state === 'running' ? 'running' : 'starting';
   const runJob: RunJob = defined({

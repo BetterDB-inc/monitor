@@ -1,0 +1,454 @@
+import { defaultPlacementSettings, type PlacementGateResult } from '@betterdb/shared';
+import { MemoryAdapter } from '@app/storage/adapters/memory.adapter';
+import type { RebalancePlan } from '../../anomaly-detection/rebalance-planner';
+import type { RunReport } from '../../anomaly-detection/slot-rebalance-run';
+import {
+  PlacementRunner,
+  type SlotMoveCall,
+  type SlotMoveNode,
+  type SlotMovePort,
+} from '../placement-runner';
+import { PLACEMENT_STEP_PAUSE_MS } from '../placement-steps';
+
+const START = Date.UTC(2026, 10, 29, 12, 0);
+const MINUTE = 60_000;
+const ACTOR = { userId: 'u1', email: 'ops@example.com', via: 'session' as const, tokenId: null };
+const POLICY = { mode: 'approve' as const, settings: defaultPlacementSettings(), version: 1 };
+
+const move = (targetShardId: string, ranges: Array<[number, number]>) => ({
+  targetShardId,
+  targetAddr: `${targetShardId}:6379`,
+  ranges,
+  slotCount: ranges.reduce((total, [start, end]) => total + end - start + 1, 0),
+  keyCount: 100,
+  cpuUsecPerSecond: 1000,
+  shareOfShard: 0.1,
+});
+
+const plan = (sourceShardId = 'src', targets = ['t1', 't2']): RebalancePlan => ({
+  kind: 'plan',
+  action: 'spread',
+  effect: 'resolves',
+  sourceShardId,
+  moves: targets.map((target, index) => move(target, [[index * 10, index * 10 + 9]])),
+  pinnedSlots: [],
+  projection: [
+    {
+      shardId: sourceShardId,
+      nodeAddr: `${sourceShardId}:6379`,
+      role: 'source',
+      before: { cpuUsecPerSecond: 5000, share: 0.5, ratio: 2.5 },
+      after: { cpuUsecPerSecond: 3000, share: 0.3, ratio: 1.2 },
+    },
+  ],
+  medianBefore: 2000,
+  medianAfter: 2400,
+  warnings: [],
+  plannedAfter: [],
+  support: 'valkey_atomic',
+});
+
+const node = (id: string, slots: number[][]): SlotMoveNode => ({
+  id,
+  address: `${id}:6379`,
+  role: 'master',
+  state: 'healthy',
+  slots,
+});
+
+const empty = (): RunReport => ({ jobViews: [], finishedJobs: [], failed: [] });
+
+class FakePort implements SlotMovePort {
+  plans = new Map<string, RebalancePlan>();
+  nodes: SlotMoveNode[] = [
+    node('src', [[0, 100]]),
+    node('t1', [[200, 300]]),
+    node('t2', [[400, 500]]),
+    node('t3', [[600, 700]]),
+  ];
+  report: RunReport = empty();
+  sends: Array<{ source: string; targetNodeId: string; ranges: Array<[number, number]> }> = [];
+  cancels: string[] = [];
+  reply: () => Promise<SlotMoveCall> = async () => ({ status: 'sent' });
+  started: string[] = [];
+  ended: string[] = [];
+
+  seedOf(connectionId: string) {
+    return connectionId.startsWith('seed') ? 'seed' : connectionId;
+  }
+  knows() {
+    return true;
+  }
+  async prepareSlotMove(connectionId: string, shardId: string) {
+    const ready = this.plans.get(shardId) ?? plan(shardId);
+    return {
+      status: 'ready' as const,
+      plan: ready,
+      nodes: this.nodes,
+      jobsBefore: [],
+      bytesPerKey: 50,
+    };
+  }
+  async readSlotMoves() {
+    return { report: this.report, nodes: this.nodes };
+  }
+  async sendMigrateSlots(
+    _connectionId: string,
+    source: SlotMoveNode,
+    sent: { targetNodeId: string; ranges: Array<[number, number]> },
+  ) {
+    this.sends.push({ source: source.id, ...sent });
+    return this.reply();
+  }
+  async cancelSlotMigrations(_connectionId: string, source: SlotMoveNode) {
+    this.cancels.push(source.id);
+    return { status: 'sent' as const };
+  }
+  refusePlan() {}
+  slotMoveStarted(connectionId: string) {
+    this.started.push(connectionId);
+  }
+  slotMoveEnded(connectionId: string) {
+    this.ended.push(connectionId);
+  }
+  sampleOf() {
+    return null;
+  }
+}
+
+describe('PlacementRunner', () => {
+  let store: MemoryAdapter;
+  let port: FakePort;
+  let now: number;
+  let ids: number;
+
+  const runner = (on = port) =>
+    new PlacementRunner({
+      store,
+      port: on,
+      now: () => now,
+      newId: () => `action-${++ids}`,
+    });
+
+  const confirmed = (source = 'src') =>
+    (port.plans.get(source) ?? plan(source)).moves.map(({ targetShardId, ranges }) => ({
+      targetShardId,
+      ranges,
+    }));
+
+  beforeEach(async () => {
+    store = new MemoryAdapter();
+    await store.initialize();
+    port = new FakePort();
+    now = START;
+    ids = 0;
+  });
+
+  it('stores an approved action, locks its nodes and sends only the first step', async () => {
+    const result = await runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+
+    expect(result.status).toBe('started');
+    expect(port.sends).toEqual([{ source: 'src', targetNodeId: 't1', ranges: [[0, 9]] }]);
+    const stored = await store.getPlacementAction('action-1');
+    expect(stored?.action).toMatchObject({
+      connectionId: 'seed',
+      state: 'running',
+      clusterNodes: ['src', 't1', 't2'],
+      approvedBy: { source: 'ui', userId: 'u1', via: 'session' },
+      modeAtCreation: 'approve',
+      policyVersion: 1,
+      loadProjected: { projectedRatio: 1.2 },
+    });
+    expect(stored?.steps.map((step) => step.state)).toEqual(['running', 'planned']);
+    expect(stored?.steps[0]).toMatchObject({ bytesEstimated: 5000, keysMoved: 100 });
+  });
+
+  it('counts a step sent from one connection in the budget of every connection on its seed', async () => {
+    const one = runner();
+    await one.run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+
+    expect(await one.budgetOf(port.seedOf('seed-b'))).toEqual({ jobsUsed: 1, bytesUsed: 5000 });
+    expect(one.stepRunning('seed-b')).toBe(true);
+    expect(one.actionOpen('seed-b')).toBe(true);
+  });
+
+  it('sends once when two runners on one store start the same move together', async () => {
+    const other = new FakePort();
+    const results = await Promise.all([
+      runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY),
+      runner(other).run('seed-a', 'src', confirmed(), ACTOR, POLICY),
+    ]);
+
+    expect(results.map((each) => each.status).sort()).toEqual(['blocked', 'started']);
+    expect(port.sends.length + other.sends.length).toBe(1);
+    const blocked = results.find((each) => each.status === 'blocked');
+    expect(blocked).toEqual({ status: 'blocked', blockedBy: 'migration_running' });
+  });
+
+  it('blocks a second click on the same seed while the first run is starting', async () => {
+    const one = runner();
+    const results = await Promise.all([
+      one.run('seed-a', 'src', confirmed(), ACTOR, POLICY),
+      one.run('seed-b', 'src', confirmed(), ACTOR, POLICY),
+    ]);
+
+    expect(results[1]).toEqual({ status: 'blocked', blockedBy: 'migration_running' });
+    expect(await store.getPlacementAction('action-2')).toBeNull();
+  });
+
+  it('refuses a plan that shares a node with a running action and stores it expired', async () => {
+    port.plans.set('src2', plan('src2', ['t1']));
+    await runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+
+    const result = await runner().run('seed-a', 'src2', confirmed('src2'), ACTOR, POLICY);
+
+    expect(result).toEqual({ status: 'blocked', blockedBy: 'migration_running' });
+    expect(port.sends).toHaveLength(1);
+    expect((await store.getPlacementAction('action-2'))?.action.state).toBe('expired');
+  });
+
+  it('frees the nodes of an action that ended, so the next run can lock them', async () => {
+    port.reply = async () => ({ status: 'not_sent', message: 'Could not reach the hot shard' });
+    const first = await runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+    port.reply = async () => ({ status: 'sent' });
+
+    const second = await runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+
+    expect(first).toEqual({ status: 'refused', message: 'Could not reach the hot shard' });
+    expect((await store.getPlacementAction('action-1'))?.action.state).toBe('failed');
+    expect(second.status).toBe('started');
+    expect(await runner().budgetOf('seed')).toEqual({ jobsUsed: 1, bytesUsed: 5000 });
+  });
+
+  it('records a reply error as a failed action with the server reply', async () => {
+    port.reply = async () => ({ status: 'reply_error', message: 'ERR slots busy' });
+
+    const result = await runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+
+    expect(result).toEqual({ status: 'refused', message: 'ERR slots busy', serverReply: true });
+    const stored = await store.getPlacementAction('action-1');
+    expect(stored?.action).toMatchObject({ state: 'failed', message: 'ERR slots busy' });
+    expect(stored?.steps.map((step) => step.state)).toEqual(['failed', 'planned']);
+  });
+
+  it('adopts the job of a step killed between sending and the reply, and still counts it', async () => {
+    port.reply = () => new Promise(() => {});
+    void runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect((await store.getPlacementAction('action-1'))?.steps[0].state).toBe('sending');
+
+    now += 2 * MINUTE;
+    const restarted = new FakePort();
+    restarted.report = {
+      jobViews: [{ jobName: 'job-9', sourceNodeId: 'src', targetNodeId: 't1', slotRange: '0-9' }],
+      finishedJobs: [],
+      failed: [],
+    };
+    const after = runner(restarted);
+    await after.recover();
+
+    const stored = await store.getPlacementAction('action-1');
+    expect(stored?.steps[0]).toMatchObject({
+      state: 'running',
+      job: { jobName: 'job-9', state: 'running' },
+    });
+    expect(stored?.action.state).toBe('running');
+    expect(await after.budgetOf('seed')).toEqual({ jobsUsed: 1, bytesUsed: 5000 });
+    expect(restarted.sends).toHaveLength(0);
+  });
+
+  it('leaves a sending step alone while it is inside the listing grace', async () => {
+    port.reply = () => new Promise(() => {});
+    void runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    now += 10_000;
+    await runner(new FakePort()).recover();
+
+    expect((await store.getPlacementAction('action-1'))?.steps[0].state).toBe('sending');
+  });
+
+  describe('after the first step', () => {
+    let one: PlacementRunner;
+
+    const finishStep = (target: string, ranges: number[][]) => {
+      port.report = empty();
+      port.nodes = port.nodes.map((each) =>
+        each.id === target ? { ...each, slots: [...each.slots, ...ranges] } : each,
+      );
+    };
+
+    beforeEach(async () => {
+      one = runner();
+      await one.run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+      port.report = {
+        jobViews: [{ jobName: 'job-1', sourceNodeId: 'src', targetNodeId: 't1', slotRange: '0-9' }],
+        finishedJobs: [],
+        failed: [],
+      };
+      now += 1_000;
+      await one.followRuns('seed-a');
+    });
+
+    it('marks the step done once the target owns its slots, then waits out the pause', async () => {
+      finishStep('t1', [[0, 9]]);
+      now += 10_000;
+      await one.followRuns('seed-a');
+
+      let stored = await store.getPlacementAction('action-1');
+      expect(stored?.steps.map((step) => step.state)).toEqual(['done', 'planned']);
+      expect(one.stepRunning('seed-a')).toBe(false);
+      expect(one.actionOpen('seed-a')).toBe(true);
+
+      now += PLACEMENT_STEP_PAUSE_MS - 1;
+      await one.tick();
+      expect(port.sends).toHaveLength(1);
+
+      now += 1;
+      await one.tick();
+      expect(port.sends).toHaveLength(2);
+      expect(port.sends[1]).toEqual({ source: 'src', targetNodeId: 't2', ranges: [[10, 19]] });
+      stored = await store.getPlacementAction('action-1');
+      expect(stored?.steps.map((step) => step.state)).toEqual(['done', 'running']);
+      expect(await one.budgetOf('seed')).toEqual({ jobsUsed: 2, bytesUsed: 10_000 });
+    });
+
+    it('sends a later step once when two runners advance the same action', async () => {
+      finishStep('t1', [[0, 9]]);
+      now += 10_000;
+      await one.followRuns('seed-a');
+      const other = new FakePort();
+      other.nodes = port.nodes;
+      const two = runner(other);
+      now += PLACEMENT_STEP_PAUSE_MS;
+
+      await Promise.all([one.tick(), two.tick()]);
+
+      expect(port.sends.length + other.sends.length).toBe(2);
+    });
+
+    it('gates each later step and records a blocked gate once while it stays blocked', async () => {
+      const blocked: PlacementGateResult = {
+        allowed: false,
+        blockers: [{ kind: 'budget', scope: 'cluster', message: 'Budget used.' } as never],
+        warnings: [],
+      };
+      const gate = jest.fn(async () => blocked);
+      one.setGate(gate);
+      finishStep('t1', [[0, 9]]);
+      now += 10_000;
+      await one.followRuns('seed-a');
+
+      now += PLACEMENT_STEP_PAUSE_MS;
+      await one.tick();
+      now += MINUTE;
+      await one.tick();
+
+      expect(port.sends).toHaveLength(1);
+      expect(gate).toHaveBeenCalledTimes(2);
+      const stored = await store.getPlacementAction('action-1');
+      expect(stored?.action.gateDecisions).toHaveLength(1);
+      expect(stored?.action.gateDecisions[0]).toMatchObject({ stepIndex: 1, result: blocked });
+    });
+
+    it('moves the action to verifying after the last step and frees its nodes', async () => {
+      finishStep('t1', [[0, 9]]);
+      now += 10_000;
+      await one.followRuns('seed-a');
+      now += PLACEMENT_STEP_PAUSE_MS;
+      await one.tick();
+      finishStep('t2', [[10, 19]]);
+      now += 10_000;
+      await one.followRuns('seed-a');
+
+      expect((await store.getPlacementAction('action-1'))?.action.state).toBe('verifying');
+      expect(one.actionOpen('seed-a')).toBe(true);
+      port.plans.set('t3', plan('t3', ['t1']));
+      expect(await one.run('seed-a', 't3', confirmed('t3'), ACTOR, POLICY)).toEqual({
+        status: 'blocked',
+        blockedBy: 'migration_running',
+      });
+
+      now += 10 * MINUTE;
+      await one.tick();
+
+      const stored = await store.getPlacementAction('action-1');
+      expect(stored?.action).toMatchObject({
+        state: 'succeeded',
+        verdict: { outcomeUnavailable: true },
+      });
+      const next = await one.run('seed-a', 't3', confirmed('t3'), ACTOR, POLICY);
+      expect(next.status).toBe('started');
+    });
+
+    it('fails the action when its step fails and does not send the rest', async () => {
+      port.report = {
+        jobViews: [],
+        finishedJobs: [],
+        failed: [
+          {
+            jobName: 'job-1',
+            message: 'target refused',
+            sourceNodeId: 'src',
+            targetNodeId: 't1',
+            slotRange: '0-9',
+          },
+        ],
+      };
+      now += 10_000;
+      const runs = await one.followRuns('seed-a');
+
+      const stored = await store.getPlacementAction('action-1');
+      expect(stored?.action).toMatchObject({ state: 'failed', message: 'target refused' });
+      expect(runs[0].state).toBe('failed');
+      now += PLACEMENT_STEP_PAUSE_MS;
+      await one.tick();
+      expect(port.sends).toHaveLength(1);
+    });
+
+    it('cancels the running step and drops the steps not yet sent', async () => {
+      const result = await one.cancelSource('seed-a', 'src');
+
+      expect(result.status).toBe('cancelling');
+      expect(port.cancels).toEqual(['src']);
+      const stored = await store.getPlacementAction('action-1');
+      expect(stored?.steps[0].cancelAcceptedAt).not.toBeNull();
+      expect(stored?.steps[1].state).toBe('cancelled');
+    });
+
+    it('answers foreign_job and sends no cancel when another job touches the source', async () => {
+      port.report = {
+        jobViews: [
+          { jobName: 'job-1', sourceNodeId: 'src', targetNodeId: 't1', slotRange: '0-9' },
+          { jobName: 'theirs', sourceNodeId: 't3', targetNodeId: 'src', slotRange: '650-660' },
+        ],
+        finishedJobs: [],
+        failed: [],
+      };
+
+      const result = await one.cancelSource('seed-a', 'src');
+
+      expect(result).toEqual({ status: 'foreign_job', jobName: 'theirs' });
+      expect(port.cancels).toEqual([]);
+    });
+
+    it('answers not_running for a source with no running action', async () => {
+      expect(await one.cancelSource('seed-a', 't2')).toEqual({ status: 'not_running' });
+    });
+
+    it('lists the action as one run view with a job per step', async () => {
+      const runs = await one.followRuns('seed-b');
+
+      expect(runs).toHaveLength(1);
+      expect(runs[0]).toMatchObject({
+        sourceShardId: 'src',
+        state: 'running',
+        startedBy: { userId: 'u1', email: 'ops@example.com' },
+        jobs: [
+          { targetShardId: 't1', state: 'running', jobName: 'job-1' },
+          { targetShardId: 't2', state: 'planned' },
+        ],
+      });
+    });
+  });
+});
