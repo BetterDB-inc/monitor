@@ -104,7 +104,8 @@ import {
   placementCursor,
   placementPageLimit,
   placementActionToCreate,
-  placementPatchEnding,
+  placementEndStamp,
+  assertPlacementMove,
 } from './placement-action-rows';
 import {
   defaultPlacementSettings,
@@ -1605,11 +1606,14 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     from: readonly PlacementActionState[],
     patch: PlacementActionPatch,
   ): Promise<PlacementAction | null> {
+    assertPlacementMove(id, from, patch.state);
     const current = this.placementActions.get(id);
     if (!current || !from.includes(current.state)) return null;
+    const endStamp = placementEndStamp(patch, Date.now());
     const next = {
       ...current,
-      ...definedOf(placementPatchEnding(patch, Date.now())),
+      ...definedOf(patch),
+      ...(endStamp === null ? {} : { endedAt: current.endedAt ?? endStamp }),
       id,
       connectionId: current.connectionId,
     };
@@ -1637,8 +1641,13 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     }
     this.placementActions.set(id, next);
     if (PLACEMENT_TERMINAL_STATES.includes(next.state)) {
+      const original =
+        next.rollbackOf === null ? undefined : this.placementActions.get(next.rollbackOf);
+      const handBack = original?.state === 'rolling_back' ? new Set(original.clusterNodes) : null;
       for (const [nodeId, lock] of this.placementLocks) {
-        if (lock.actionId === id) this.placementLocks.delete(nodeId);
+        if (lock.actionId !== id) continue;
+        if (original && handBack?.has(nodeId)) lock.actionId = original.id;
+        else this.placementLocks.delete(nodeId);
       }
     }
     return structuredClone(next);

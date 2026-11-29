@@ -7,13 +7,13 @@ import {
   type PlacementActionState,
   type PlacementStep,
 } from '@betterdb/shared';
-import { BadRequestException } from '@nestjs/common';
 import { Client } from 'pg';
 import { SqliteAdapter } from '../sqlite.adapter';
 import { MemoryAdapter } from '../memory.adapter';
 import { PostgresAdapter } from '../postgres.adapter';
 import { adapters, type AdapterFactory } from './anomaly-storage-adapters';
 import type { StoragePort } from '../../../common/interfaces/storage-port.interface';
+import { PlacementCursorInvalid } from '../placement-action-rows';
 import { encodeKeysetCursor, INVALID_CURSOR_MESSAGE } from '../../../common/utils/keyset-cursor';
 
 const tempDirs: string[] = [];
@@ -296,6 +296,20 @@ describe.each([
     expect(await start('a2')).toMatchObject({ state: 'running' });
   });
 
+  it.each(['verifying', 'rolling_back', 'aborted_pending'] as const)(
+    'refuses to move an action that holds no lock into %s, writing nothing',
+    async (state) => {
+      await approved('a1', ['n1']);
+      await approved('a2', ['n1']);
+
+      await expect(
+        storage.transitionPlacementAction('a1', ['approved', 'running'], { state }),
+      ).rejects.toThrow(`Placement action a1 cannot move from approved to ${state}`);
+      expect(await stateOf('a1')).toBe('approved');
+      expect(await start('a2')).toMatchObject({ state: 'running' });
+    },
+  );
+
   it('keeps the lock when a transition is refused', async () => {
     await approved('a1', ['n1']);
     await approved('a2', ['n1']);
@@ -459,6 +473,25 @@ describe.each([
     expect(await start('other')).toMatchObject({ state: 'running' });
   });
 
+  it('hands the locks back to the action being rolled back when its rollback ends first', async () => {
+    await rollingBack('x', ['n1', 'n2']);
+    await rollback('r', 'x', ['n2', 'n1', 'n3']);
+    await start('r');
+    await approved('onX', ['n1']);
+    await approved('onR', ['n3']);
+
+    await storage.transitionPlacementAction('r', ['running'], { state: 'succeeded', endedAt: 9 });
+
+    expect(await start('onX')).toBeNull();
+    expect(await start('onR')).toMatchObject({ state: 'running' });
+    expect(await storage.freeOrphanedPlacementLocks()).toBe(0);
+    await storage.transitionPlacementAction('x', ['rolling_back'], {
+      state: 'rolled_back',
+      endedAt: 10,
+    });
+    expect(await start('onX')).toMatchObject({ state: 'running' });
+  });
+
   it('takes no locks of another action for a rollback of a different one', async () => {
     await rollingBack('x', ['n1']);
     await approved('y', ['n2']);
@@ -593,10 +626,10 @@ describe.each([
     ['not base64url', 'zzz!'],
     ['without an id', Buffer.from('100:').toString('base64url')],
     ['with a time that is not a whole number', Buffer.from('x:a1').toString('base64url')],
-  ])('answers a cursor %s as a bad request', async (_label, cursor) => {
+  ])('refuses a cursor %s', async (_label, cursor) => {
     const listing = storage.listPlacementActions('conn-a', { cursor });
 
-    await expect(listing).rejects.toBeInstanceOf(BadRequestException);
+    await expect(listing).rejects.toBeInstanceOf(PlacementCursorInvalid);
     await expect(listing).rejects.toThrow(INVALID_CURSOR_MESSAGE);
   });
 
@@ -785,6 +818,31 @@ describe.each([
     expect(
       await storage.transitionPlacementAction('a1', ['approved'], { state: 'expired', endedAt: 7 }),
     ).toMatchObject({ endedAt: 7 });
+  });
+
+  it('keeps the first end of an ended action written again', async () => {
+    await storage.createPlacementAction(action('a1', { state: 'approved' }), []);
+    await storage.createPlacementAction(action('a2', { state: 'succeeded', endedAt: 7 }), []);
+    await storage.transitionPlacementAction('a1', ['approved'], { state: 'failed' });
+    const firstEnd = (await storage.getPlacementAction('a1'))?.action.endedAt;
+    jest.spyOn(Date, 'now').mockReturnValue(firstEnd! + 60_000);
+
+    expect(
+      await storage.transitionPlacementAction('a1', ['failed'], { state: 'failed', message: 'x' }),
+    ).toMatchObject({ endedAt: firstEnd, message: 'x' });
+    expect(
+      await storage.transitionPlacementAction('a2', ['succeeded'], {
+        state: 'succeeded',
+        rolledBackBy: 'r',
+      }),
+    ).toMatchObject({ endedAt: 7, rolledBackBy: 'r' });
+    expect((await storage.getPlacementAction('a2'))?.action.endedAt).toBe(7);
+    expect(
+      await storage.transitionPlacementAction('a2', ['succeeded'], {
+        state: 'succeeded',
+        endedAt: 8,
+      }),
+    ).toMatchObject({ endedAt: 8 });
   });
 
   it('prunes ended actions with their steps, keeping open and recent ones', async () => {

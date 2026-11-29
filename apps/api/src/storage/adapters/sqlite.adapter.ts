@@ -39,7 +39,8 @@ import {
   lostPlacementStart,
   placementActionToCreate,
   placementNodesToLock,
-  placementPatchEnding,
+  placementPatchColumns,
+  assertPlacementMove,
   PlacementLockTaken,
 } from './placement-action-rows';
 import type {
@@ -5043,21 +5044,24 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
   ): Promise<PlacementAction | null> {
     const db = this.db;
     if (!db) throw new Error('Database not initialized');
+    assertPlacementMove(id, from, patch.state);
     if (from.length === 0) return null;
-    const set = placementColumns<PlacementAction>(
-      PLACEMENT_ACTION_COLUMNS,
-      placementPatchEnding(patch, Date.now()),
-      ['id', 'connectionId'],
-    );
+    const set = placementPatchColumns(patch, Date.now());
+    const params = [...set.params];
+    const assignments = set.columns.map((column) => `${column} = ?`);
+    if (set.endStamp !== null) {
+      params.push(set.endStamp);
+      assignments.push('ended_at = COALESCE(ended_at, ?)');
+    }
     try {
       return db.transaction(() => {
         const row = db
           .prepare(
-            `UPDATE placement_actions SET ${set.columns.map((column) => `${column} = ?`).join(', ')}
+            `UPDATE placement_actions SET ${assignments.join(', ')}
              WHERE id = ? AND state IN (${from.map(() => '?').join(', ')})
              RETURNING *`,
           )
-          .get(...set.params, id, ...from) as Record<string, unknown> | undefined;
+          .get(...params, id, ...from) as Record<string, unknown> | undefined;
         if (!row) return null;
         const action = placementFromRow<PlacementAction>(PLACEMENT_ACTION_COLUMNS, row);
         if (action.state === 'running') {
@@ -5070,19 +5074,35 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
                   .get(action.rollbackOf) as { state: string } | undefined);
           const handedFrom = rolledBack?.state === 'rolling_back' ? action.rollbackOf : null;
           const acquiredAt = action.startedAt ?? Date.now();
+          const take = db.prepare(
+            `INSERT INTO placement_locks (node_id, action_id, acquired_at) VALUES (?, ?, ?)
+             ON CONFLICT(node_id) DO UPDATE SET action_id = excluded.action_id
+             WHERE placement_locks.action_id = ?`,
+          );
+          const holderOf = db.prepare('SELECT action_id FROM placement_locks WHERE node_id = ?');
           for (const nodeId of nodeIds) {
-            db.prepare(
-              `INSERT INTO placement_locks (node_id, action_id, acquired_at) VALUES (?, ?, ?)
-               ON CONFLICT(node_id) DO UPDATE SET action_id = excluded.action_id
-               WHERE placement_locks.action_id = ?`,
-            ).run(nodeId, id, acquiredAt, handedFrom);
-            const holder = db
-              .prepare('SELECT action_id FROM placement_locks WHERE node_id = ?')
-              .get(nodeId) as { action_id: string };
+            take.run(nodeId, id, acquiredAt, handedFrom);
+            const holder = holderOf.get(nodeId) as { action_id: string };
             if (holder.action_id !== id) throw new PlacementLockTaken();
           }
         }
         if (PLACEMENT_TERMINAL_STATES.includes(action.state)) {
+          const original =
+            action.rollbackOf === null
+              ? undefined
+              : (db
+                  .prepare('SELECT * FROM placement_actions WHERE id = ?')
+                  .get(action.rollbackOf) as Record<string, unknown> | undefined);
+          if (original?.state === 'rolling_back') {
+            const { clusterNodes } = placementFromRow<PlacementAction>(
+              PLACEMENT_ACTION_COLUMNS,
+              original,
+            );
+            const handBack = db.prepare(
+              'UPDATE placement_locks SET action_id = ? WHERE action_id = ? AND node_id = ?',
+            );
+            for (const nodeId of new Set(clusterNodes)) handBack.run(action.rollbackOf, id, nodeId);
+          }
           db.prepare('DELETE FROM placement_locks WHERE action_id = ?').run(id);
         }
         return action;

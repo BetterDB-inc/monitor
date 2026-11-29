@@ -1,4 +1,3 @@
-import { BadRequestException } from '@nestjs/common';
 import {
   PLACEMENT_TERMINAL_STATES,
   type PlacementAction,
@@ -138,13 +137,21 @@ export function assertPlacementSteps(
   }
 }
 
-export function placementPatchEnding(
+export function placementEndStamp(
+  patch: Pick<PlacementActionPatch, 'state' | 'endedAt'>,
+  now: number,
+): number | null {
+  return PLACEMENT_TERMINAL_STATES.includes(patch.state) && patch.endedAt == null ? now : null;
+}
+
+export function placementPatchColumns(
   patch: PlacementActionPatch,
   now: number,
-): PlacementActionPatch {
-  return PLACEMENT_TERMINAL_STATES.includes(patch.state) && patch.endedAt == null
-    ? { ...patch, endedAt: now }
-    : patch;
+): { columns: string[]; params: unknown[]; endStamp: number | null } {
+  const endStamp = placementEndStamp(patch, now);
+  const skip: (keyof PlacementAction)[] = ['id', 'connectionId'];
+  if (endStamp !== null) skip.push('endedAt');
+  return { ...placementColumns(PLACEMENT_ACTION_COLUMNS, patch, skip), endStamp };
 }
 
 export function placementPageLimit(limit: number | undefined): number {
@@ -156,9 +163,11 @@ export function placementCursor(action: Pick<PlacementAction, 'createdAt' | 'id'
   return encodeKeysetCursor(action.createdAt, action.id);
 }
 
+export class PlacementCursorInvalid extends Error {}
+
 export function parsePlacementCursor(cursor: string): { createdAt: number; id: string } {
   const decoded = decodeKeysetCursor(cursor);
-  if (!decoded) throw new BadRequestException(INVALID_CURSOR_MESSAGE);
+  if (!decoded) throw new PlacementCursorInvalid(INVALID_CURSOR_MESSAGE);
   return { createdAt: decoded.at, id: decoded.id };
 }
 
@@ -177,7 +186,22 @@ export function placementActionToCreate(action: PlacementAction, now: number): P
       `Placement action ${action.id} cannot be created ${action.state}: only starting it takes its node locks`,
     );
   }
-  return { ...action, ...placementPatchEnding(action, now) };
+  const endStamp = placementEndStamp(action, now);
+  return endStamp === null ? { ...action } : { ...action, endedAt: endStamp };
+}
+
+export function assertPlacementMove(
+  id: string,
+  from: readonly PlacementActionState[],
+  state: PlacementActionState,
+): void {
+  if (state === 'running' || !PLACEMENT_LOCKING_STATES.includes(state)) return;
+  const unlocked = from.find((each) => !PLACEMENT_LOCKING_STATES.includes(each));
+  if (unlocked !== undefined) {
+    throw new Error(
+      `Placement action ${id} cannot move from ${unlocked} to ${state}: only starting it takes its node locks`,
+    );
+  }
 }
 
 export function placementNodesToLock(action: Pick<PlacementAction, 'clusterNodes'>): string[] {

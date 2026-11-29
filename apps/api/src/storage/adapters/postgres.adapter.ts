@@ -39,7 +39,8 @@ import {
   lostPlacementStart,
   placementActionToCreate,
   placementNodesToLock,
-  placementPatchEnding,
+  placementPatchColumns,
+  assertPlacementMove,
   PlacementLockTaken,
 } from './placement-action-rows';
 import type {
@@ -4999,20 +5000,22 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     from: readonly PlacementActionState[],
     patch: PlacementActionPatch,
   ): Promise<PlacementAction | null> {
+    assertPlacementMove(id, from, patch.state);
     if (from.length === 0) return null;
-    const set = placementColumns<PlacementAction>(
-      PLACEMENT_ACTION_COLUMNS,
-      placementPatchEnding(patch, Date.now()),
-      ['id', 'connectionId'],
-    );
+    const set = placementPatchColumns(patch, Date.now());
+    const params = [...set.params];
+    const assignments = set.columns.map((column, index) => `${column} = $${index + 1}`);
+    if (set.endStamp !== null) {
+      params.push(set.endStamp);
+      assignments.push(`ended_at = COALESCE(ended_at, $${params.length})`);
+    }
     try {
       return await this.inTransaction(async (client) => {
-        const assignments = set.columns.map((column, index) => `${column} = $${index + 1}`);
         const result = await client.query(
           `UPDATE placement_actions SET ${assignments.join(', ')}
-           WHERE id = $${set.params.length + 1} AND state = ANY($${set.params.length + 2}::text[])
+           WHERE id = $${params.length + 1} AND state = ANY($${params.length + 2}::text[])
            RETURNING *`,
-          [...set.params, id, from],
+          [...params, id, from],
         );
         if (result.rowCount === 0) return null;
         const action = placementFromRow<PlacementAction>(PLACEMENT_ACTION_COLUMNS, result.rows[0]);
@@ -5040,6 +5043,27 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
           if ((taken.rowCount ?? 0) > 0) throw new PlacementLockTaken();
         }
         if (PLACEMENT_TERMINAL_STATES.includes(action.state)) {
+          const original =
+            action.rollbackOf === null
+              ? null
+              : await client.query('SELECT * FROM placement_actions WHERE id = $1 FOR UPDATE', [
+                  action.rollbackOf,
+                ]);
+          if (original?.rows[0]?.state === 'rolling_back') {
+            const { clusterNodes } = placementFromRow<PlacementAction>(
+              PLACEMENT_ACTION_COLUMNS,
+              original.rows[0],
+            );
+            await client.query(
+              `UPDATE placement_locks SET action_id = $2
+               WHERE node_id IN (
+                 SELECT node_id FROM placement_locks
+                 WHERE action_id = $1 AND node_id = ANY($3::text[])
+                 ORDER BY node_id FOR UPDATE
+               )`,
+              [id, action.rollbackOf, clusterNodes],
+            );
+          }
           await client.query(
             `DELETE FROM placement_locks
              WHERE node_id IN (
