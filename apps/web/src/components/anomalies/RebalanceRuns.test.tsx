@@ -130,6 +130,24 @@ describe('RebalanceRuns', () => {
     expect(within(await panel()).getByRole('button', { name: /cancel/i })).toBeInTheDocument();
   });
 
+  it('lists the steps still waiting their turn', async () => {
+    const later = {
+      targetShardId: 'b7d1e0f2a4c6e8a0b2d4f6a8c0e2a4b6d8f0a2c4',
+      targetAddr: '10.0.0.4:6379',
+      ranges: [[3000, 3100]] as Array<[number, number]>,
+      state: 'planned' as const,
+    };
+    await show([run({ jobs: [run().jobs[0], later] })]);
+
+    const region = await panel();
+    expect(region).toHaveTextContent(
+      'Slots 2000-2410, 2500 to 10.0.0.3:6379: running (snapshotting).',
+    );
+    expect(region).toHaveTextContent(
+      'Slots 3000-3100 to 10.0.0.4:6379: waiting for the step before it to finish.',
+    );
+  });
+
   it('shows the server message of a failed job', async () => {
     await show([
       run({
@@ -166,6 +184,23 @@ describe('RebalanceRuns', () => {
     expect(await within(dialog).findByRole('alert')).toHaveTextContent(
       'The migration is no longer running.',
     );
+  });
+
+  it('names the migration BetterDB did not start when it refuses to cancel', async () => {
+    cancelRebalance.mockRejectedValue(
+      new ApiError('Conflict', 409, { reason: 'foreign_job', jobName: 'ops-job-7' }),
+    );
+    await show([run()]);
+    fireEvent.click(within(await panel()).getByRole('button', { name: 'Cancel' }));
+    const dialog = await screen.findByRole('dialog');
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel the migration' }));
+
+    const alert = await within(dialog).findByRole('alert');
+    expect(alert).toHaveTextContent(
+      'Migration ops-job-7 on this shard was not started by BetterDB, so BetterDB did not cancel anything.',
+    );
+    expect(alert).not.toHaveTextContent('no longer running');
   });
 
   it('says why a cancel is blocked', async () => {

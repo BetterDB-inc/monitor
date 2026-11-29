@@ -227,6 +227,7 @@ export type RebalanceRecheckFailure =
   | 'policy_excludes';
 
 export type RebalanceJobState =
+  | 'planned'
   | 'starting'
   | 'running'
   | 'succeeded'
