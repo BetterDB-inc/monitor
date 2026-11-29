@@ -51,6 +51,7 @@ from .utils import ContentBlock, encode_float32, decode_float32, escape_glob_pat
 
 INVALIDATE_BATCH_SIZE = 1000
 CLUSTER_USAGE_CONCURRENCY = 32
+MAX_PENDING_USAGE_WRITES = 1000
 ENTRY_ANALYTICS_LIMIT = 10000
 ENTRY_ANALYTICS_TOP_N_MAX = 10000
 
@@ -1587,6 +1588,15 @@ class SemanticCache:
 
     # -- Entry Usage Tracking & Analytics --
 
+    def _log_warning(self, msg: str) -> None:
+        try:
+            if hasattr(self._logger, "warning"):
+                self._logger.warning(msg)
+            elif hasattr(self._logger, "warn"):
+                self._logger.warn(msg)
+        except Exception:
+            pass
+
     async def _record_entry_usage(self, matched_key: str) -> None:
         await self._record_entry_usage_batch([matched_key])
 
@@ -1600,6 +1610,13 @@ class SemanticCache:
                 await self._client.expire(key, self._default_ttl)
             return
 
+        if len(self._pending_usage_writes) >= MAX_PENDING_USAGE_WRITES:
+            self._log_warning(
+                f"@betterdb/semantic-cache '{self._name}': pending usage writes reached "
+                f"{MAX_PENDING_USAGE_WRITES}; skipping usage write for {len(matched_keys)} key(s)"
+            )
+            return
+
         async def _run() -> None:
             try:
                 await self._track_entry_usage(matched_keys)
@@ -1610,15 +1627,19 @@ class SemanticCache:
         self._pending_usage_writes.add(task)
         task.add_done_callback(self._pending_usage_writes.discard)
 
-    async def _drain_usage_writes(self) -> None:
+    async def _drain_usage_writes(self, timeout_s: float = 5.0) -> None:
         """Wait for every in-flight usage write started by a hit.
 
         Called by shutdown(); tests use it to observe fire-and-forget writes
         deterministically.
         """
-        while self._pending_usage_writes:
-            pending = list(self._pending_usage_writes)
-            await asyncio.gather(*pending, return_exceptions=True)
+        pending = list(self._pending_usage_writes)
+        if not pending:
+            return
+        _, still_pending = await asyncio.wait(pending, timeout=timeout_s)
+        for task in still_pending:
+            task.cancel()
+            self._pending_usage_writes.discard(task)
 
     async def _track_entry_usage(self, matched_keys: list[str]) -> None:
         now = str(int(time.time() * 1000))
@@ -1746,9 +1767,14 @@ class SemanticCache:
             raise ValueError(
                 f"entry_analytics: cold_after_days must be a non-negative number, got {cold_after_days}"
             )
+        cold_cutoff_raw = (time.time() - cold_after_days * 86400) * 1000
+        if not math.isfinite(cold_cutoff_raw):
+            raise ValueError(
+                f"entry_analytics: cold_after_days is too large, got {cold_after_days}"
+            )
+        cold_cutoff = int(cold_cutoff_raw)
 
         async def _run(span: Any) -> EntryAnalyticsResult:
-            cold_cutoff = int((time.time() - cold_after_days * 86400) * 1000)
             sampled = False
 
             if self._has_usage_fields:
@@ -1836,7 +1862,7 @@ class SemanticCache:
         total_entries, hit_at_least_once_count, warm_count = await asyncio.gather(
             _count_of(ALL_ENTRIES_QUERY),
             _count_of(HIT_AT_LEAST_ONCE_QUERY),
-            _count_of(f"@last_accessed_at:[{cold_cutoff} +inf]"),
+            _count_of(f"@last_accessed_at:[{max(cold_cutoff, 1)} +inf]"),
         )
 
         never_hit_count = max(0, total_entries - hit_at_least_once_count)
@@ -1881,16 +1907,19 @@ class SemanticCache:
     ) -> tuple[int, int, int, list[EntrySummary], bool]:
         needed_fields = ("hit_count", "last_accessed_at", "inserted_at", "category", "model")
         summaries: list[EntrySummary] = []
-        pattern = f"{self._entry_prefix}*"
+        pattern = f"{escape_glob_pattern(self._name)}:entry:*"
         limit_reached = False
+        keys_examined = 0
+        failed_reads = 0
 
         async def _on_keys(keys: list[str], node_client: Any) -> bool | None:
-            nonlocal limit_reached
+            nonlocal limit_reached, keys_examined, failed_reads
             if limit_reached:
                 return False
 
-            remaining = ENTRY_ANALYTICS_LIMIT - len(summaries)
+            remaining = ENTRY_ANALYTICS_LIMIT - keys_examined
             batch = keys if len(keys) <= remaining else keys[:remaining]
+            keys_examined += len(batch)
             if len(batch) < len(keys):
                 limit_reached = True
 
@@ -1902,6 +1931,7 @@ class SemanticCache:
             for i, key in enumerate(batch):
                 values = results[i] if results and i < len(results) else None
                 if isinstance(values, Exception) or not values:
+                    failed_reads += 1
                     continue
                 fields: dict[str, str] = {}
                 for j, f in enumerate(needed_fields):
@@ -1910,12 +1940,18 @@ class SemanticCache:
                         fields[f] = val.decode() if isinstance(val, bytes) else str(val)
                 summaries.append(self._row_to_entry_summary(key, fields))
 
-            if limit_reached or len(summaries) >= ENTRY_ANALYTICS_LIMIT:
+            if limit_reached or keys_examined >= ENTRY_ANALYTICS_LIMIT:
                 limit_reached = True
                 return False
             return None
 
         await cluster_scan(self._client, pattern, _on_keys)
+
+        if failed_reads > 0:
+            self._log_warning(
+                f"@betterdb/semantic-cache '{self._name}': entry_analytics SCAN fallback "
+                f"skipped {failed_reads} key(s) due to HMGET errors"
+            )
 
         total_entries = len(summaries)
         never_hit_count = sum(1 for e in summaries if e.hit_count == 0)

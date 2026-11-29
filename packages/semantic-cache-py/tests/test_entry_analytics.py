@@ -1,6 +1,7 @@
 """Unit tests for per-entry hit tracking and entry_analytics()."""
 from __future__ import annotations
 
+import asyncio
 import os
 import time
 import uuid
@@ -20,7 +21,9 @@ from betterdb_semantic_cache import (
 )
 from betterdb_semantic_cache.semantic_cache import (
     ALL_ENTRIES_QUERY,
+    ENTRY_ANALYTICS_LIMIT,
     HIT_AT_LEAST_ONCE_QUERY,
+    MAX_PENDING_USAGE_WRITES,
     RECORD_USAGE_SHA,
 )
 
@@ -507,3 +510,109 @@ async def test_live_valkey_reloads_usage_script_and_refreshes_ttl():
     finally:
         await client.delete(key)
         await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_drain_usage_writes_cancels_stalled_tasks_on_timeout():
+    cache, _ = _make_analytics_cache()
+    await cache.initialize()
+
+    never_finishes = asyncio.create_task(asyncio.sleep(60))
+    cache._pending_usage_writes.add(never_finishes)
+
+    await cache._drain_usage_writes(timeout_s=0.01)
+
+    assert len(cache._pending_usage_writes) == 0
+    await asyncio.sleep(0)
+    assert never_finishes.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_record_entry_usage_batch_drops_when_backlog_at_cap():
+    cache, client = _make_analytics_cache()
+    await cache.initialize()
+    cache._logger = MagicMock()
+
+    stalled = asyncio.create_task(asyncio.sleep(60))
+    try:
+        cache._pending_usage_writes = {stalled}
+        # Fill remaining slots up to MAX_PENDING_USAGE_WRITES with dummy tasks.
+        dummies = [asyncio.create_task(asyncio.sleep(60)) for _ in range(MAX_PENDING_USAGE_WRITES - 1)]
+        cache._pending_usage_writes.update(dummies)
+
+        await cache._record_entry_usage_batch(["test_analytics:entry:k1"])
+
+        assert len(cache._pending_usage_writes) == MAX_PENDING_USAGE_WRITES
+        assert cache._logger.warning.call_count == 1
+        assert "skipping usage write" in cache._logger.warning.call_args.args[0]
+    finally:
+        for t in list(cache._pending_usage_writes):
+            t.cancel()
+        cache._pending_usage_writes.clear()
+
+
+@pytest.mark.asyncio
+async def test_entry_analytics_rejects_cold_after_days_overflow():
+    cache, _ = _make_analytics_cache(has_usage_fields=True)
+    await cache.initialize()
+
+    with pytest.raises(ValueError, match="cold_after_days is too large"):
+        await cache.entry_analytics(EntryAnalyticsOptions(cold_after_days=1e308))
+
+
+@pytest.mark.asyncio
+async def test_entry_analytics_indexed_clamps_warm_lower_bound_to_one():
+    cache, client = _make_analytics_cache(has_usage_fields=True)
+    await cache.initialize()
+
+    queries: list[str] = []
+
+    def _execute_command(*args):
+        cmd = args[0] if args else ""
+        if cmd == "FT.INFO":
+            return _ft_info_response(5, has_usage_fields=True)
+        if cmd == "FT.SEARCH":
+            queries.append(args[2])
+            return [5]
+        return None
+
+    client.execute_command = AsyncMock(side_effect=_execute_command)
+
+    # Large enough that time.time() - cold_after_days * 86400 is negative.
+    await cache.entry_analytics(EntryAnalyticsOptions(top_n=0, cold_after_days=30_000))
+
+    warm_queries = [q for q in queries if "@last_accessed_at:" in q]
+    assert warm_queries == ["@last_accessed_at:[1 +inf]"]
+
+
+@pytest.mark.asyncio
+async def test_scan_fallback_escapes_name_bounds_failed_reads_and_warns():
+    cache, client = _make_analytics_cache(has_usage_fields=False)
+    cache._name = "app?"
+    cache._entry_prefix = "app?:entry:"
+    await cache.initialize()
+    cache._logger = MagicMock()
+
+    patterns: list[str] = []
+
+    async def _scan(cursor, match=None, count=None, **_kw):
+        patterns.append(match)
+        # Return ENTRY_ANALYTICS_LIMIT + 5 keys in two batches to verify cap by examined keys.
+        return 0, [f"app?:entry:{i}".encode() for i in range(ENTRY_ANALYTICS_LIMIT + 5)]
+
+    client.scan = AsyncMock(side_effect=_scan)
+
+    pipe = client.pipeline()
+    pipe.execute = AsyncMock(
+        return_value=[Exception("WRONGTYPE") for _ in range(ENTRY_ANALYTICS_LIMIT)]
+    )
+
+    result = await cache.entry_analytics(EntryAnalyticsOptions(top_n=5))
+
+    assert patterns == ["app\\?:entry:*"]
+    assert result.sampled is True
+    assert result.total_entries == 0
+    assert cache._logger.warning.call_count == 1
+    assert f"skipped {ENTRY_ANALYTICS_LIMIT} key(s) due to HMGET errors" in (
+        cache._logger.warning.call_args.args[0]
+    )

@@ -143,6 +143,8 @@ cache = SemanticCache(SemanticCacheOptions(
     # usage_tracking=UsageTrackingOptions(enabled=False),
 ))
 
+await cache.initialize()
+
 report = await cache.entry_analytics(EntryAnalyticsOptions(top_n=10, cold_after_days=7))
 ```
 
