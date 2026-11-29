@@ -695,12 +695,18 @@ importers:
       '@inquirer/prompts':
         specifier: ^7.10.1
         version: 7.10.1(@types/node@22.19.15)
+      better-auth:
+        specifier: 1.7.14
+        version: 1.7.14(@opentelemetry/api@1.9.0)(@prisma/client@7.5.0(prisma@7.5.0(@types/node@22.19.15)(@types/react@19.2.14)(better-sqlite3@12.8.0)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)(typescript@5.9.3))(typescript@5.9.3))(mysql2@3.23.3(@types/node@22.19.15))(pg@8.20.0)(prisma@7.5.0(@types/node@22.19.15)(@types/react@19.2.14)(better-sqlite3@12.8.0)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)(typescript@5.9.3))(react-dom@19.2.4(react@19.2.4))(react@19.2.4)(solid-js@1.9.11)(vitest@4.1.12(@opentelemetry/api@1.9.0)(@types/node@22.19.15)(happy-dom@21.0.4)(msw@2.12.14(@types/node@22.19.15)(typescript@5.9.3))(vite@8.1.6(@types/node@22.19.15)(esbuild@0.28.1)(jiti@2.6.1)(terser@5.44.1)(tsx@4.21.0)(yaml@2.9.0)))
       better-sqlite3:
         specifier: '>=11.0.0'
         version: 12.8.0
       commander:
         specifier: ^14.0.3
         version: 14.0.3
+      kysely:
+        specifier: 0.29.5
+        version: 0.29.5
       picocolors:
         specifier: ^1.1.1
         version: 1.1.1
@@ -16300,7 +16306,7 @@ snapshots:
       isstream: 0.1.2
       jsonwebtoken: 9.0.3
       mime-types: 2.1.35
-      retry-axios: 2.6.0(axios@1.20.0(debug@4.4.3))
+      retry-axios: 2.6.0(axios@1.20.0)
       tough-cookie: 4.1.4
     transitivePeerDependencies:
       - supports-color
@@ -18503,7 +18509,7 @@ snapshots:
 
   ret@0.5.0: {}
 
-  retry-axios@2.6.0(axios@1.20.0(debug@4.4.3)):
+  retry-axios@2.6.0(axios@1.20.0):
     dependencies:
       axios: 1.20.0(debug@4.4.3)
 

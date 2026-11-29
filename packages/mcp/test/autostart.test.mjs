@@ -70,6 +70,21 @@ test('JSON from /api/mcp/instances or /mcp/instances identifies a monitor', asyn
   }
 });
 
+test('identifyProcess recognises the npm exec title of a -p launch', { skip: process.platform !== 'linux' }, async () => {
+  // npm retitles npx as `npm exec betterdb ...`; the padding leaves room for the new title
+  const monitor = spawn(process.execPath, [
+    '-e',
+    "process.title = 'npm exec betterdb --no-setup --port 3001'; setTimeout(() => {}, 30000)",
+    'x'.repeat(64),
+  ]);
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(identifyProcess(monitor.pid), 'monitor');
+  } finally {
+    monitor.kill();
+  }
+});
+
 test('a closed port is not a BetterDB monitor', async () => {
   const server = await listen(() => {});
   const { port } = server.address();

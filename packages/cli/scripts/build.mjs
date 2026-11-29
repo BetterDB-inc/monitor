@@ -58,6 +58,9 @@ async function build() {
   const tempNodeModulesDir = setupProprietaryNodePath();
 
   // Step 4: Bundle API with ncc
+  // ncc cannot follow the API's runtime ESM import() of these packages, so they are
+  // left out of the bundle and must ship as CLI dependencies at the API's versions.
+  checkRuntimeDependencies(['better-auth', 'kysely']);
   log('Bundling API with ncc...');
   const apiEntry = join(monorepoRoot, 'apps', 'api', 'dist', 'apps', 'api', 'src', 'main.js');
 
@@ -113,6 +116,19 @@ async function build() {
   log(`Assets directory: ${assetsDir}`);
   log(`Server bundle: ${join(serverDir, 'index.js')}`);
   log(`Web assets: ${webDir}`);
+}
+
+function checkRuntimeDependencies(names) {
+  const apiDeps = JSON.parse(readFileSync(join(monorepoRoot, 'apps', 'api', 'package.json'), 'utf-8')).dependencies;
+  const cliDeps = JSON.parse(readFileSync(join(cliRoot, 'package.json'), 'utf-8')).dependencies;
+  const mismatched = names.filter((name) => !apiDeps[name] || cliDeps[name] !== apiDeps[name]);
+  if (mismatched.length > 0) {
+    for (const name of mismatched) {
+      error(`${name}: packages/cli has ${cliDeps[name] ?? 'nothing'}, apps/api has ${apiDeps[name] ?? 'nothing'}`);
+    }
+    error('Declare these in packages/cli dependencies at the same version as apps/api');
+    process.exit(1);
+  }
 }
 
 function setupProprietaryNodePath() {

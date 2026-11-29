@@ -4,7 +4,7 @@ import { configExists, loadConfig, getConfigPath } from './config';
 import { printBanner, printStartupInfo, printError, printInfo, printGitHubInfo } from './banner';
 import { runSetupWizard } from './setup';
 import { startServer, setupSignalHandlers, getServerPath } from './runner';
-import { BetterDBConfig, CLIOptions } from './types';
+import { BetterDBConfig, CLIOptions, DEFAULT_CONFIG } from './types';
 
 // Version is injected at build time by esbuild
 declare const __CLI_VERSION__: string;
@@ -64,9 +64,11 @@ async function runCli(options: CLIOptions): Promise<void> {
       process.exit(1);
     }
   } else if (!configExists()) {
-    printError('No configuration found.');
-    printInfo(`Run 'betterdb --setup' or create config at ${getConfigPath()}`);
-    process.exit(1);
+    // --no-setup without a saved config: start on defaults, which CLI flags and
+    // environment variables override, so non-interactive starts (e.g. MCP autostart) work
+    printInfo(`No configuration found at ${getConfigPath()}, using defaults.`);
+    printInfo(`Run 'betterdb --setup' to save one.`);
+    config = DEFAULT_CONFIG;
   } else {
     try {
       config = loadConfig();

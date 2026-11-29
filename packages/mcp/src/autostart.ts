@@ -5,6 +5,14 @@ import os from 'node:os';
 
 const isWindows = process.platform === 'win32';
 const MONITOR_PACKAGE = '@betterdb/monitor';
+// SQLite storage needs better-sqlite3, an optional peer of the monitor package that
+// npx does not install on its own. Keep the range in step with apps/api.
+const SQLITE_PACKAGE = 'better-sqlite3@^12.8.0';
+// A first start downloads the monitor package (~100MB) through npx, which takes
+// well over the default health-check wait.
+const MONITOR_START_TIMEOUT_MS = 90_000;
+const MONITOR_BIN = 'betterdb';
+const MONITOR_EXEC_TITLE = `npm exec ${MONITOR_BIN} --no-setup`;
 const COMMAND_LINE_TIMEOUT_MS = 3_000;
 const npxCmd = isWindows ? 'npx.cmd' : 'npx';
 
@@ -29,7 +37,19 @@ function terminate(pid: number | undefined): void {
   }
 }
 
+function procCommandLineOf(pid: number): string | null {
+  try {
+    return fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').join(' ').trim() || null;
+  } catch {
+    return null;
+  }
+}
+
 function commandLineOf(pid: number): string | null {
+  // BusyBox ps (Alpine, including the MCP Docker image) rejects -ww and -p, so read
+  // /proc on Linux and keep ps for macOS
+  const fromProc = process.platform === 'linux' ? procCommandLineOf(pid) : null;
+  if (fromProc) return fromProc;
   const result = isWindows
     ? spawnSync(
         path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
@@ -55,7 +75,9 @@ export function identifyProcess(pid: number): ProcessIdentity {
   }
   const commandLine = commandLineOf(pid);
   if (commandLine === null) return 'unknown';
-  return commandLine.includes(MONITOR_PACKAGE) ? 'monitor' : 'other';
+  // npm retitles npx as `npm exec <command> ...`, which drops `-p` packages, so the
+  // SQLite launch (`-p @betterdb/monitor -p better-sqlite3 betterdb`) shows only the bin
+  return commandLine.includes(MONITOR_PACKAGE) || commandLine.includes(MONITOR_EXEC_TITLE) ? 'monitor' : 'other';
 }
 
 export type PortState = 'monitor' | 'free' | 'other' | 'unknown';
@@ -294,7 +316,17 @@ export async function startMonitor(opts: {
   }
 
   const env = monitorEnv(process.env, defaults);
-  const args = ['--yes', MONITOR_PACKAGE, '--no-setup', '--port', String(opts.port), '--storage-type', opts.storage];
+  const packages = opts.storage === 'sqlite' ? [MONITOR_PACKAGE, SQLITE_PACKAGE] : [MONITOR_PACKAGE];
+  const args = [
+    '--yes',
+    ...packages.flatMap((pkg) => ['-p', pkg]),
+    MONITOR_BIN,
+    '--no-setup',
+    '--port',
+    String(opts.port),
+    '--storage-type',
+    opts.storage,
+  ];
 
   let child: ChildProcess;
 
@@ -314,7 +346,7 @@ export async function startMonitor(opts: {
     fs.writeFileSync(PID_FILE, `${child.pid}:${opts.port}`);
 
     try {
-      await waitForMonitor(opts.port, child);
+      await waitForMonitor(opts.port, child, MONITOR_START_TIMEOUT_MS);
     } catch (err) {
       // Health check failed — kill the orphaned child and clean up PID file
       if (!hasExited(child)) terminate(child.pid);
@@ -344,7 +376,7 @@ export async function startMonitor(opts: {
     registerEphemeralHandlers();
 
     try {
-      await waitForMonitor(opts.port, child);
+      await waitForMonitor(opts.port, child, MONITOR_START_TIMEOUT_MS);
     } catch (err) {
       if (!hasExited(child)) terminate(child.pid);
       throw err;
