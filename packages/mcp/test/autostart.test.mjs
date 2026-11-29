@@ -2,7 +2,14 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
-import { identifyProcess, isBetterDbMonitor, monitorEnv, probePort, waitForMonitor } from '../dist/autostart.js';
+import {
+  identifyProcess,
+  isBetterDbMonitor,
+  monitorEnv,
+  probePort,
+  spawnMonitorProcess,
+  waitForMonitor,
+} from '../dist/autostart.js';
 
 test('monitorEnv drops MCP variables in any case and applies overrides last', () => {
   const env = monitorEnv(
@@ -109,6 +116,19 @@ test('waitForMonitor does not accept a monitor answer when the spawned child is 
   await new Promise((resolve) => child.once('exit', resolve));
   try {
     await assert.rejects(waitForMonitor(server.address().port, child, 5000), /exited before it started/);
+  } finally {
+    server.close();
+  }
+});
+
+test('waitForMonitor rejects instead of crashing when the launcher binary is missing', async () => {
+  const server = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('[]');
+  });
+  const child = spawnMonitorProcess('/nonexistent/npx', ['--yes', '@betterdb/monitor'], { stdio: 'ignore' });
+  try {
+    await assert.rejects(waitForMonitor(server.address().port, child, 5000), /Could not launch the BetterDB monitor: .*ENOENT/);
   } finally {
     server.close();
   }

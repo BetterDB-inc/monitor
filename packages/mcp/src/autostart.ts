@@ -1,4 +1,4 @@
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -175,8 +175,27 @@ async function waitWhileRunning(
   return 'timeout';
 }
 
+const spawnErrors = new WeakMap<ChildProcess, Error>();
+
+// A spawn failure (e.g. npx missing from PATH) arrives as an 'error' event, which
+// crashes the MCP process when nothing listens for it. Record it instead so
+// waitForMonitor can report it as a failed start.
+export function spawnMonitorProcess(command: string, args: string[], options: SpawnOptions): ChildProcess {
+  const child = spawn(command, args, options);
+  child.once('error', (err) => spawnErrors.set(child, err));
+  return child;
+}
+
+async function spawnFailure(child: ChildProcess): Promise<Error> {
+  const err = spawnErrors.get(child) ?? (await new Promise<Error>((resolve) => child.once('error', resolve)));
+  return new Error(`Could not launch the BetterDB monitor: ${err.message}`);
+}
+
 export async function waitForMonitor(port: number, child: ChildProcess, timeoutMs = 15_000): Promise<void> {
-  const outcome = await waitWhileRunning(port, () => !hasExited(child), timeoutMs);
+  const outcome = await waitWhileRunning(port, () => !hasExited(child) && !spawnErrors.has(child), timeoutMs);
+  if (spawnErrors.has(child)) {
+    throw await spawnFailure(child);
+  }
   if (outcome === 'exited') {
     throw new Error(`BetterDB monitor exited before it started on port ${port}`);
   }
@@ -275,13 +294,14 @@ export async function startMonitor(opts: {
   }
 
   const env = monitorEnv(process.env, defaults);
+  const args = ['--yes', MONITOR_PACKAGE, '--no-setup', '--port', String(opts.port), '--storage-type', opts.storage];
 
   let child: ChildProcess;
 
   if (opts.persist) {
     // Persistent mode: detached, PID file written
     fs.mkdirSync(BETTERDB_DIR, { recursive: true });
-    child = spawn(npxCmd, ['--yes', MONITOR_PACKAGE, '--no-setup', '--port', String(opts.port), '--storage-type', opts.storage], {
+    child = spawnMonitorProcess(npxCmd, args, {
       env,
       stdio: 'ignore',
       detached: true,
@@ -289,7 +309,7 @@ export async function startMonitor(opts: {
     });
     child.unref();
     if (!child.pid) {
-      throw new Error('Failed to spawn monitor process');
+      throw await spawnFailure(child);
     }
     fs.writeFileSync(PID_FILE, `${child.pid}:${opts.port}`);
 
@@ -303,7 +323,7 @@ export async function startMonitor(opts: {
     }
   } else {
     // Ephemeral mode: attached, cleaned up on exit
-    child = spawn(npxCmd, ['--yes', MONITOR_PACKAGE, '--no-setup', '--port', String(opts.port), '--storage-type', opts.storage], {
+    child = spawnMonitorProcess(npxCmd, args, {
       env,
       stdio: ['ignore', 'ignore', 'pipe'],
       shell: isWindows,
