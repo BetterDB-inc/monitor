@@ -10,6 +10,7 @@ import type { RebalanceMove, RebalancePlan } from '../anomaly-detection/rebalanc
 import {
   followRun,
   matchesJob,
+  REBALANCE_JOB_LISTING_GRACE_MS,
   type RebalanceJobState,
   type RebalanceRun,
   type RebalanceRunJob,
@@ -281,6 +282,12 @@ export function recoverStep(
       endedAt: now,
     };
   }
+  const read =
+    report.complete !== false ||
+    [step.sourceNodeId, step.targetNodeId].every((id) => report.jobsReadNodeIds?.includes(id));
+  if (!read) return step;
+  const sentAt = step.sendingAt ?? step.startedAt ?? now;
+  if (now - sentAt < REBALANCE_JOB_LISTING_GRACE_MS) return step;
   return {
     ...step,
     state: 'failed',

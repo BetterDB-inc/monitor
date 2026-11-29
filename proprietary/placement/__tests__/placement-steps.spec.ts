@@ -474,6 +474,39 @@ describe('recoverStep', () => {
       endedAt: NOW,
     });
   });
+
+  it('leaves the step for later when the migrations on its source could not be read', () => {
+    const unread = report({ complete: false, jobsReadNodeIds: ['t1'] });
+
+    expect(recoverStep(sending, unread, before(), NOW)).toBe(sending);
+  });
+
+  it('leaves the step for later when the migrations on its target could not be read', () => {
+    const unread = report({ complete: false, jobsReadNodeIds: ['src'] });
+
+    expect(recoverStep(sending, unread, before(), NOW)).toBe(sending);
+  });
+
+  it('still fails a step whose source and target were both read on a partial report', () => {
+    const partial = report({ complete: false, jobsReadNodeIds: ['src', 't1'] });
+
+    expect(recoverStep(sending, partial, before(), NOW)).toMatchObject({ state: 'failed' });
+  });
+
+  it('leaves a running step with no job name alone while it is inside the listing grace', () => {
+    const running = step({
+      state: 'running',
+      sendingAt: NOW - 10_000,
+      startedAt: NOW - 9_000,
+      job: { state: 'starting' },
+    });
+
+    expect(recoverStep(running, report(), before(), NOW)).toBe(running);
+    expect(recoverStep(running, report(), before(), NOW + 50_000)).toMatchObject({
+      state: 'failed',
+      job: { message: 'No job found after a restart.' },
+    });
+  });
 });
 
 describe('actionRunView', () => {
