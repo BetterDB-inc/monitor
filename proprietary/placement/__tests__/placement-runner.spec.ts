@@ -320,7 +320,7 @@ describe('PlacementRunner', () => {
       expect(await runner().budgetOf('seed')).toEqual({ jobsUsed: 1, bytesUsed: 5000 });
     });
 
-    it('sends one step when two runners spend the last migration together', async () => {
+    it('never sends two steps when two runners spend the last migration together', async () => {
       const other = new FakePort();
       other.plans = port.plans;
       await Promise.all([
@@ -328,8 +328,38 @@ describe('PlacementRunner', () => {
         runner(other).run('seed-a', 't2', confirmed('t2'), ACTOR, tight),
       ]);
 
+      expect(port.sends.length + other.sends.length).toBeLessThanOrEqual(1);
+      expect((await runner().budgetOf('seed')).jobsUsed).toBe(
+        port.sends.length + other.sends.length,
+      );
+    });
+
+    it('counts a step another runner claimed later in the same millisecond', async () => {
+      const other = new FakePort();
+      other.plans = port.plans;
+      const held: { release?: () => void } = {};
+      const update = store.updatePlacementStep.bind(store);
+      const spy = jest
+        .spyOn(store, 'updatePlacementStep')
+        .mockImplementationOnce(async (...args) => {
+          await new Promise<void>((resolve) => {
+            held.release = resolve;
+          });
+          return update(...args);
+        });
+      const first = runner().run('seed-a', 'src', confirmed(), ACTOR, tight);
+      for (let i = 0; i < 20 && !held.release; i += 1) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      spy.mockRestore();
+
+      expect((await runner(other).run('seed-a', 't2', confirmed('t2'), ACTOR, tight)).status).toBe(
+        'started',
+      );
+      held.release?.();
+
+      expect((await first).status).toBe('blocked');
       expect(port.sends.length + other.sends.length).toBe(1);
-      expect((await runner().budgetOf('seed')).jobsUsed).toBe(1);
     });
 
     it('sends a later step under the budget the policy has now, not the one the action started with', async () => {
@@ -359,6 +389,26 @@ describe('PlacementRunner', () => {
 
       expect(port.sends).toHaveLength(2);
     });
+  });
+
+  it('counts the bytes of the claimed step against the hourly byte limit', async () => {
+    port.plans.set('src', plan('src', ['t1']));
+    port.plans.set('t2', plan('t2', ['t3']));
+    const capped = (maxBytesPerHour: number) => ({
+      ...POLICY,
+      settings: { ...defaultPlacementSettings(), maxBytesPerHour },
+    });
+    await runner().run('seed-a', 'src', confirmed(), ACTOR, capped(9_000));
+
+    expect((await runner().run('seed-a', 't2', confirmed('t2'), ACTOR, capped(9_999))).status).toBe(
+      'blocked',
+    );
+    expect(port.sends).toHaveLength(1);
+    port.plans.set('t3', plan('t3', ['t2']));
+    expect(
+      (await runner().run('seed-a', 't3', confirmed('t3'), ACTOR, capped(10_000))).status,
+    ).toBe('started');
+    expect(port.sends).toHaveLength(2);
   });
 
   it('blocks a second click on the same seed while the first run is starting', async () => {

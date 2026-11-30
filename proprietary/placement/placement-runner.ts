@@ -191,20 +191,6 @@ const sameBlockers = (a: PlacementGateResult, b: PlacementGateResult) =>
   JSON.stringify(a.blockers.map((each) => [each.kind, each.scope, each.nodeId ?? null])) ===
     JSON.stringify(b.blockers.map((each) => [each.kind, each.scope, each.nodeId ?? null]));
 
-const claimOrder = (step: PlacementStep): [number, string, number] => [
-  step.sendingAt ?? Infinity,
-  step.actionId,
-  step.index,
-];
-
-function claimedBefore(step: PlacementStep, claimed: PlacementStep): boolean {
-  const [at, actionId, index] = claimOrder(step);
-  const [claimedAt, claimedActionId, claimedIndex] = claimOrder(claimed);
-  if (at !== claimedAt) return at < claimedAt;
-  if (actionId !== claimedActionId) return actionId < claimedActionId;
-  return index < claimedIndex;
-}
-
 function slotCpuOf(plan: RebalancePlan): (slot: number) => number {
   return (slot) => {
     const move = plan.moves.find((each) =>
@@ -712,10 +698,13 @@ export class PlacementRunner implements SlotMoveFollower {
       now - PLACEMENT_BUDGET_WINDOW_MS,
     );
     const used = budgetUse(
-      steps.filter((each) => claimedBefore(each, claimed)),
+      steps.filter((each) => each.actionId !== claimed.actionId || each.index !== claimed.index),
       now,
     );
-    return used.jobsUsed >= limits.maxMigrationsPerHour || used.bytesUsed >= limits.maxBytesPerHour;
+    return (
+      used.jobsUsed + 1 > limits.maxMigrationsPerHour ||
+      used.bytesUsed + claimed.bytesEstimated > limits.maxBytesPerHour
+    );
   }
 
   private entryOf(seedId: string, actionId: string): Entry {
