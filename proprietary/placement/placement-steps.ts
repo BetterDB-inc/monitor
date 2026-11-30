@@ -10,6 +10,7 @@ import type { RebalanceMove, RebalancePlan } from '../anomaly-detection/rebalanc
 import {
   followRun,
   matchesJob,
+  owns,
   REBALANCE_JOB_LISTING_GRACE_MS,
   type RebalanceJobState,
   type RebalanceRun,
@@ -44,19 +45,12 @@ export interface PlacementVerdict {
 export const slotsOf = (ranges: ReadonlyArray<readonly [number, number]>) =>
   ranges.flatMap(([start, end]) => Array.from({ length: end - start + 1 }, (_, i) => start + i));
 
-const owns = (node: RunNode | undefined, ranges: ReadonlyArray<readonly [number, number]>) =>
-  node !== undefined &&
-  ranges.every(([start, end]) =>
-    node.slots.some(([from, to]) => start >= from && end <= (to ?? from)),
-  );
-
 const rangeText = (ranges: ReadonlyArray<readonly [number, number]>) =>
   ranges.map(([start, end]) => (start === end ? `${start}` : `${start}-${end}`)).join(', ');
 
 export function stepsOf(
   actionId: string,
   plan: RebalancePlan,
-  slotCpu: (slot: number) => number,
   bytes: (move: RebalanceMove) => number,
 ): PlacementStep[] {
   return plan.moves.map((move, index) => ({
@@ -76,7 +70,7 @@ export function stepsOf(
     bytesEstimated: bytes(move),
     keysMoved: move.keyCount,
     slotsMoved: move.slotCount,
-    slotCpuBefore: slotsOf(move.ranges).reduce((total, slot) => total + slotCpu(slot), 0),
+    slotCpuBefore: move.cpuUsecPerSecond,
     sendingAt: null,
     startedAt: null,
     endedAt: null,

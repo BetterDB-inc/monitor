@@ -97,13 +97,7 @@ const action = (overrides: Partial<PlacementAction> = {}): PlacementAction => ({
   ...overrides,
 });
 
-const steps = () =>
-  stepsOf(
-    'a1',
-    plan(),
-    (slot) => slot + 1,
-    (each) => each.keyCount * 10,
-  );
+const steps = () => stepsOf('a1', plan(), (each) => each.keyCount * 10);
 
 const step = (overrides: Partial<PlacementStep> = {}): PlacementStep => ({
   ...steps()[0],
@@ -156,7 +150,7 @@ describe('stepsOf', () => {
       slotsMoved: 10,
       keysMoved: 200,
       bytesEstimated: 2000,
-      slotCpuBefore: 55,
+      slotCpuBefore: 1000,
       jobsBefore: null,
       job: null,
       sendingAt: null,

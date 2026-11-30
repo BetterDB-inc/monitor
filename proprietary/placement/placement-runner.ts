@@ -28,6 +28,7 @@ import {
   type RunNode,
   type RunReport,
 } from '../anomaly-detection/slot-rebalance-run';
+import { countSlots } from '../anomaly-detection/topology-divergence';
 import {
   actionRunView,
   budgetUse,
@@ -198,15 +199,6 @@ const sameBlockers = (a: PlacementGateResult, b: PlacementGateResult) =>
   a.allowed === b.allowed &&
   JSON.stringify(a.blockers.map((each) => [each.kind, each.scope, each.nodeId ?? null])) ===
     JSON.stringify(b.blockers.map((each) => [each.kind, each.scope, each.nodeId ?? null]));
-
-function slotCpuOf(plan: RebalancePlan): (slot: number) => number {
-  return (slot) => {
-    const move = plan.moves.find((each) =>
-      each.ranges.some(([start, end]) => slot >= start && slot <= end),
-    );
-    return move && move.slotCount > 0 ? move.cpuUsecPerSecond / move.slotCount : 0;
-  };
-}
 
 function startFailure(result: RebalanceRunResult): string {
   switch (result.status) {
@@ -504,7 +496,7 @@ export class PlacementRunner implements SlotMoveFollower {
       const id = this.newId();
       const plan = planOf(prepared.plan);
       const bytesPerKey = prepared.bytesPerKey ?? 0;
-      const steps = stepsOf(id, plan, slotCpuOf(plan), (move: RebalanceMove) =>
+      const steps = stepsOf(id, plan, (move: RebalanceMove) =>
         Math.round(move.keyCount * bytesPerKey),
       );
       const source = plan.projection.find((row) => row.role === 'source');
@@ -726,7 +718,7 @@ export class PlacementRunner implements SlotMoveFollower {
         step: step.index,
         sourceShardId: action.sourceShardId,
         targetShardId: step.targetShardId,
-        slots: step.ranges.reduce((total, [start, end]) => total + end - start + 1, 0),
+        slots: countSlots(step.ranges),
         outcome: call.status,
         ...(call.status === 'sent' ? {} : { message: call.message }),
       },
@@ -1400,7 +1392,7 @@ export class PlacementRunner implements SlotMoveFollower {
         this.port.knows(seedId),
       );
       for (const seedId of seeds) {
-        const entries = await this.load(seedId);
+        const entries = await this.load(seedId, open);
         const live = entries.flatMap((entry) =>
           entry.steps
             .filter((step) => LIVE_STEP.includes(step.state))

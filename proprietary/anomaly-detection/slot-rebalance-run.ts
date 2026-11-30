@@ -130,12 +130,6 @@ export interface RebalanceRun extends RebalanceRunView {
   cancelAcceptedAt?: number;
 }
 
-export function runView(run: RebalanceRun): RebalanceRunView {
-  const { jobsBefore, failedBeforeCancel, cancelRequestedAt, cancelAcceptedAt, jobs, ...view } =
-    run;
-  return { ...view, jobs: jobs.map(({ finishedSeenAt, unreadSince, ...job }) => job) };
-}
-
 export const isCancelPending = (run: RebalanceRun, now: number) =>
   run.cancelRequestedAt !== undefined &&
   run.cancelAcceptedAt === undefined &&
@@ -207,19 +201,7 @@ export function parseConfirmedMoves(body: unknown): ConfirmedMove[] | null {
   return parsed;
 }
 
-export function migrateSlotsArgs(plan: RebalancePlan): string[] {
-  return [
-    'MIGRATESLOTS',
-    ...plan.moves.flatMap((move) => [
-      'SLOTSRANGE',
-      ...move.ranges.flatMap(([start, end]) => [String(start), String(end)]),
-      'NODE',
-      move.targetShardId,
-    ]),
-  ];
-}
-
-const owns = (node: RunNode | undefined, ranges: ReadonlyArray<readonly [number, number]>) =>
+export const owns = (node: RunNode | undefined, ranges: ReadonlyArray<readonly [number, number]>) =>
   node !== undefined &&
   ranges.every(([start, end]) =>
     node.slots.some(([from, to]) => start >= from && end <= (to ?? from)),
@@ -240,30 +222,6 @@ export function recheckFailure(
     return 'target_unhealthy';
   }
   return undefined;
-}
-
-export function startRun(
-  plan: RebalancePlan,
-  startedBy: RebalanceRunActor,
-  now: number,
-  jobsBefore: readonly string[] = [],
-): RebalanceRun {
-  const source = plan.projection.find((row) => row.role === 'source');
-  return {
-    sourceShardId: plan.sourceShardId,
-    sourceAddr: source?.nodeAddr ?? '',
-    startedBy,
-    startedAt: now,
-    projectedRatio: source?.after.ratio ?? 0,
-    jobsBefore: [...jobsBefore],
-    jobs: plan.moves.map((move) => ({
-      targetShardId: move.targetShardId,
-      targetAddr: move.targetAddr,
-      ranges: move.ranges,
-      state: 'starting',
-    })),
-    state: 'running',
-  };
 }
 
 function inside(text: string | undefined, ranges: ReadonlyArray<readonly [number, number]>) {
@@ -465,8 +423,3 @@ export function cancelledFailure(
   if (!own) return undefined;
   return run.cancelAcceptedAt === undefined ? 'cancel_pending' : 'cancelled';
 }
-
-export function isRunKept(run: RebalanceRun, now: number): boolean {
-  return run.endedAt === undefined || now - run.endedAt < REBALANCE_RUN_KEPT_MS;
-}
-
