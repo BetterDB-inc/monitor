@@ -5,19 +5,10 @@ All notable changes to `@betterdb/mcp` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.6.0] - Unreleased
+## [1.7.0] - 2026-11-30
 
 ### Added
 
-- `--no-monitor-tools` flag: don't register `start_monitor` and
-  `stop_monitor`.
-- `BETTERDB_LOCAL_TOKEN`: token for a monitor started with `--autostart` or
-  `start_monitor` when `BETTERDB_URL` is set to a different monitor.
-- `BETTERDB_MCP_TELEMETRY`: turns off the MCP server's usage events without
-  affecting a monitor it starts. Usage events are off if it or
-  `BETTERDB_TELEMETRY` is off.
-- `BETTERDB_MONITOR_<NAME>` variables are passed to the started monitor as
-  `<NAME>`.
 - `get_cluster_nodes` returns `availabilityZone` and `shardId` for each node
   on Valkey 9.1 and later. On older versions `availabilityZone` is returned
   for nodes listed in the connection's zone map.
@@ -60,6 +51,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The `healthy` boolean on `get_cluster_nodes` nodes: use `state`. It is
   still returned and is now `true` only when `state` is `healthy`.
+
+### Fixed
+
+- `start_monitor` and `--autostart` with SQLite storage install
+  `better-sqlite3` next to the monitor, which npx did not install on its own,
+  and wait up to 90 seconds for a first start that downloads the monitor.
+- `stop_monitor` recognises a monitor started this way, also in the MCP
+  Docker image, where BusyBox `ps` could not read its command line.
+- A monitor that can't be launched (for example `npx` missing from `PATH`)
+  is reported as a failed start instead of crashing the MCP server.
+- The Docker image moves to `node:26-alpine` with current Alpine patches and
+  keeps `npx`, which `start_monitor` needs.
+
+## [1.6.0] - 2026-11-10
+
+### Added
+
+- `--no-monitor-tools` flag: don't register `start_monitor` and
+  `stop_monitor`.
+- `BETTERDB_LOCAL_TOKEN`: token for a monitor started with `--autostart` or
+  `start_monitor` when `BETTERDB_URL` is set to a different monitor.
+- `BETTERDB_MCP_TELEMETRY`: turns off the MCP server's usage events without
+  affecting a monitor it starts. Usage events are off if it or
+  `BETTERDB_TELEMETRY` is off.
+- `BETTERDB_MONITOR_<NAME>` variables are passed to the started monitor as
+  `<NAME>`.
 
 ### Fixed
 
