@@ -599,6 +599,11 @@ export function toSlowLogEntry(entry: StoredLogEntryBase): {
   };
 }
 
+export interface PlacementActionExpect {
+  gateDecisions?: number;
+  anomalyEventIds?: number;
+}
+
 export interface StoragePort {
   initialize(): Promise<void>;
   close(): Promise<void>;
@@ -889,6 +894,7 @@ export interface StoragePort {
     id: string,
     from: readonly PlacementActionState[],
     patch: PlacementActionPatch,
+    expect?: PlacementActionExpect,
   ): Promise<PlacementAction | null>;
   updatePlacementStep(
     actionId: string,

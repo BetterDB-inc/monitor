@@ -240,6 +240,41 @@ describe.each([
     ).toBeNull();
   });
 
+  it('writes an action only while its gate decisions and event ids are as long as expected', async () => {
+    await storage.createPlacementAction(action('a1'), []);
+    const decision = {
+      at: 1,
+      stepIndex: 0,
+      result: { allowed: true, blockers: [], warnings: [] },
+    };
+
+    expect(
+      await storage.transitionPlacementAction(
+        'a1',
+        ['proposed'],
+        { state: 'proposed', gateDecisions: [decision, decision] },
+        { gateDecisions: 0 },
+      ),
+    ).toBeNull();
+    expect(
+      await storage.transitionPlacementAction(
+        'a1',
+        ['proposed'],
+        { state: 'proposed', anomalyEventIds: ['e1', 'e2'] },
+        { anomalyEventIds: 1 },
+      ),
+    ).toBeNull();
+    expect((await storage.getPlacementAction('a1'))?.action).toEqual(action('a1'));
+
+    const written = await storage.transitionPlacementAction(
+      'a1',
+      ['proposed'],
+      { state: 'proposed', gateDecisions: [decision], anomalyEventIds: ['e1'] },
+      { gateDecisions: 1, anomalyEventIds: 0 },
+    );
+    expect(written).toMatchObject({ gateDecisions: [decision], anomalyEventIds: ['e1'] });
+  });
+
   const approved = (id: string, clusterNodes: string[]) =>
     storage.createPlacementAction(action(id, { state: 'approved', clusterNodes }), []);
   const start = (id: string) =>

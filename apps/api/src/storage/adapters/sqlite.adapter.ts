@@ -134,6 +134,7 @@ import {
   CaptureTriggerQueryOptions,
   CaptureTriggerPatch,
   CaptureTriggerStatus,
+  PlacementActionExpect,
 } from '../../common/interfaces/storage-port.interface';
 import type {
   VectorIndexSnapshot,
@@ -5045,6 +5046,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     id: string,
     from: readonly PlacementActionState[],
     patch: PlacementActionPatch,
+    expect: PlacementActionExpect = {},
   ): Promise<PlacementAction | null> {
     const db = this.db;
     if (!db) throw new Error('Database not initialized');
@@ -5057,15 +5059,25 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       params.push(set.endStamp);
       assignments.push('ended_at = COALESCE(ended_at, ?)');
     }
+    const where = ['id = ?', `state IN (${from.map(() => '?').join(', ')})`];
+    const whereParams: unknown[] = [id, ...from];
+    for (const [column, length] of [
+      ['gate_decisions', expect.gateDecisions],
+      ['anomaly_event_ids', expect.anomalyEventIds],
+    ] as const) {
+      if (length === undefined) continue;
+      where.push(`json_array_length(${column}) = ?`);
+      whereParams.push(length);
+    }
     try {
       return db.transaction(() => {
         const row = db
           .prepare(
             `UPDATE placement_actions SET ${assignments.join(', ')}
-             WHERE id = ? AND state IN (${from.map(() => '?').join(', ')})
+             WHERE ${where.join(' AND ')}
              RETURNING *`,
           )
-          .get(...params, id, ...from) as Record<string, unknown> | undefined;
+          .get(...params, ...whereParams) as Record<string, unknown> | undefined;
         if (!row) return null;
         const action = placementFromRow<PlacementAction>(PLACEMENT_ACTION_COLUMNS, row);
         if (action.state === 'running') {

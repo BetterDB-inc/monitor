@@ -142,6 +142,7 @@ import type {
   KvCacheFootprintQuery,
   KvCacheSampleQuery,
   KvCacheSampleTotals,
+  PlacementActionExpect,
 } from '../../common/interfaces/storage-port.interface';
 import type {
   ReadinessBand,
@@ -1606,10 +1607,19 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     id: string,
     from: readonly PlacementActionState[],
     patch: PlacementActionPatch,
+    expect: PlacementActionExpect = {},
   ): Promise<PlacementAction | null> {
     assertPlacementMove(id, from, patch.state);
     const current = this.placementActions.get(id);
     if (!current || !from.includes(current.state)) return null;
+    if (
+      (expect.gateDecisions !== undefined &&
+        current.gateDecisions.length !== expect.gateDecisions) ||
+      (expect.anomalyEventIds !== undefined &&
+        current.anomalyEventIds.length !== expect.anomalyEventIds)
+    ) {
+      return null;
+    }
     const endStamp = placementEndStamp(patch, Date.now());
     const next = {
       ...current,

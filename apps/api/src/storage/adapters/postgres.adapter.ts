@@ -130,6 +130,7 @@ import {
   StoredScheduledCapture,
   ScheduledCaptureQueryOptions,
   ScheduledCapturePatch,
+  PlacementActionExpect,
 } from '../../common/interfaces/storage-port.interface';
 import type {
   ActorSource,
@@ -5010,6 +5011,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     id: string,
     from: readonly PlacementActionState[],
     patch: PlacementActionPatch,
+    expect: PlacementActionExpect = {},
   ): Promise<PlacementAction | null> {
     assertPlacementMove(id, from, patch.state);
     if (from.length === 0) return null;
@@ -5020,13 +5022,23 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       params.push(set.endStamp);
       assignments.push(`ended_at = COALESCE(ended_at, $${params.length})`);
     }
+    const where = [`id = $${params.length + 1}`, `state = ANY($${params.length + 2}::text[])`];
+    const whereParams: unknown[] = [id, from];
+    for (const [column, length] of [
+      ['gate_decisions', expect.gateDecisions],
+      ['anomaly_event_ids', expect.anomalyEventIds],
+    ] as const) {
+      if (length === undefined) continue;
+      whereParams.push(length);
+      where.push(`json_array_length(${column}::json) = $${params.length + whereParams.length}`);
+    }
     try {
       return await this.inTransaction(async (client) => {
         const result = await client.query(
           `UPDATE placement_actions SET ${assignments.join(', ')}
-           WHERE id = $${params.length + 1} AND state = ANY($${params.length + 2}::text[])
+           WHERE ${where.join(' AND ')}
            RETURNING *`,
-          [...params, id, from],
+          [...params, ...whereParams],
         );
         if (result.rowCount === 0) return null;
         const action = placementFromRow<PlacementAction>(PLACEMENT_ACTION_COLUMNS, result.rows[0]);
