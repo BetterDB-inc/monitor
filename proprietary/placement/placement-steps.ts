@@ -32,7 +32,7 @@ export type PlacementNextMove =
   | { kind: 'send'; step: PlacementStep }
   | { kind: 'wait'; reason: 'pause' | 'gate' | 'running' }
   | { kind: 'drop'; step: PlacementStep; message: string }
-  | { kind: 'verify' }
+  | { kind: 'verify'; notSent?: string }
   | { kind: 'expire'; message: string }
   | { kind: 'fail'; message: string };
 
@@ -154,6 +154,12 @@ export function nextMove(
       message: `Slots ${rangeText(next.ranges)} left the source before this step was sent.`,
     };
   }
+  const unreached = next.job?.unreadSince;
+  if (unreached !== undefined && facts.now - unreached >= PLACEMENT_STEP_BLOCKED_MS) {
+    return done.length > 0
+      ? { kind: 'verify', notSent: 'Not sent: the source could not be reached for 30 minutes.' }
+      : { kind: 'expire', message: 'The source could not be reached for 30 minutes.' };
+  }
   if (!facts.gate.allowed) {
     const blocked = facts.now - blockedSince(action, next.index, facts.now);
     if (action.state === 'approved') {
@@ -185,9 +191,23 @@ const STEP_OF_JOB: Record<RebalanceJobState, PlacementStepState> = {
   unknown: 'failed',
 };
 
+const RUN_OF_JOB: Record<RebalanceJobState, RebalanceRunState> = {
+  planned: 'running',
+  starting: 'running',
+  running: 'running',
+  succeeded: 'succeeded',
+  failed: 'failed',
+  cancelled: 'cancelled',
+  unknown: 'unknown',
+};
+
 export function stepAsRun(step: PlacementStep): RebalanceRun {
   const job = step.job;
-  const state: RebalanceJobState = job?.state === 'running' ? 'running' : 'starting';
+  const live = step.state === 'sending' || step.state === 'running';
+  const ended = viewJobState(step);
+  const heldForCancel =
+    ended === 'failed' && step.cancelRequestedAt != null && step.cancelAcceptedAt == null;
+  const state: RebalanceJobState = heldForCancel ? 'running' : ended;
   const runJob: RunJob = defined({
     targetShardId: step.targetNodeId,
     targetAddr: step.targetAddr,
@@ -207,7 +227,8 @@ export function stepAsRun(step: PlacementStep): RebalanceRun {
     projectedRatio: 0,
     jobs: [runJob],
     jobsBefore: step.jobsBefore ?? [],
-    state: 'running' as const,
+    state: RUN_OF_JOB[state],
+    endedAt: live ? undefined : (step.endedAt ?? undefined),
     failedBeforeCancel: step.failedBeforeCancel ?? undefined,
     cancelRequestedAt: step.cancelRequestedAt ?? undefined,
     cancelAcceptedAt: step.cancelAcceptedAt ?? undefined,

@@ -98,7 +98,7 @@ class FakePort implements SlotMovePort {
       bytesPerKey: 50,
     };
   }
-  async readSlotMoves() {
+  async readSlotMoves(_connectionId?: string) {
     return { report: this.report, nodes: this.nodes };
   }
   async sendMigrateSlots(
@@ -141,15 +141,20 @@ describe('PlacementRunner', () => {
   let now: number;
   let ids: number;
   let audits: ActivityInput[];
+  let warnings: string[];
 
-  const runner = (on = port) =>
-    new PlacementRunner({
+  const runner = (on = port) => {
+    const made = new PlacementRunner({
       store,
       port: on,
       now: () => now,
       newId: () => `action-${++ids}`,
       audit: (input) => audits.push(input),
+      warn: (message) => warnings.push(message),
     });
+    made.setGate(async () => ({ allowed: true, blockers: [], warnings: [] }));
+    return made;
+  };
 
   const confirmed = (source = 'src') =>
     (port.plans.get(source) ?? plan(source)).moves.map(({ targetShardId, ranges }) => ({
@@ -164,6 +169,7 @@ describe('PlacementRunner', () => {
     now = START;
     ids = 0;
     audits = [];
+    warnings = [];
   });
 
   it('raises a placement_action event for the first step and records its start for the person', async () => {
@@ -571,6 +577,147 @@ describe('PlacementRunner', () => {
     expect(port.sends).toHaveLength(1);
   });
 
+  describe('when a start does not reach the send', () => {
+    it('ends the stored action when moving it to running throws', async () => {
+      jest
+        .spyOn(store, 'transitionPlacementAction')
+        .mockImplementationOnce(async () => Promise.reject(new Error('disk full')));
+
+      await expect(runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY)).rejects.toThrow(
+        'disk full',
+      );
+
+      const stored = await store.getPlacementAction('action-1');
+      expect(stored?.action).toMatchObject({
+        state: 'failed',
+        message: 'Could not start: disk full',
+      });
+      expect(stored?.steps.map((step) => step.state)).toEqual(['cancelled', 'cancelled']);
+      await runner().tick();
+      expect(port.sends).toHaveLength(0);
+    });
+
+    it('gives back the claim and ends the action when the budget read throws', async () => {
+      jest
+        .spyOn(store, 'placementStepsSince')
+        .mockImplementationOnce(async () => Promise.reject(new Error('timed out')));
+
+      await expect(runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY)).rejects.toThrow(
+        'timed out',
+      );
+
+      const stored = await store.getPlacementAction('action-1');
+      expect(stored?.action).toMatchObject({
+        state: 'failed',
+        message: 'Could not start: timed out',
+      });
+      expect(stored?.steps.map((step) => [step.state, step.sendingAt])).toEqual([
+        ['cancelled', null],
+        ['cancelled', null],
+      ]);
+      expect(port.sends).toHaveLength(0);
+    });
+
+    it('ends the action when the source is no longer listed', async () => {
+      port.nodes = port.nodes.filter((each) => each.id !== 'src');
+
+      const result = await runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+
+      expect(result).toEqual({ status: 'changed', reason: 'source_unhealthy' });
+      expect((await store.getPlacementAction('action-1'))?.action).toMatchObject({
+        state: 'failed',
+        message: 'The source node is no longer listed.',
+      });
+      expect(port.sends).toHaveLength(0);
+    });
+  });
+
+  describe('when storage fails after MIGRATESLOTS', () => {
+    it('answers started and raises the event while the step update fails', async () => {
+      const update = store.updatePlacementStep.bind(store);
+      jest
+        .spyOn(store, 'updatePlacementStep')
+        .mockImplementation(async (id, index, from, patch) => {
+          if (patch.state === 'running') throw new Error('disk full');
+          return update(id, index, from, patch);
+        });
+
+      const result = await runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+
+      expect(result.status).toBe('started');
+      expect(port.sends).toHaveLength(1);
+      expect(port.raised).toHaveLength(1);
+      expect((await store.getPlacementAction('action-1'))?.steps[0].state).toBe('sending');
+      expect(warnings.join('\n')).toContain('Could not store the send of step 0');
+    });
+
+    it('keeps the event id it could not store and closes it when the action ends', async () => {
+      const transition = store.transitionPlacementAction.bind(store);
+      const spy = jest
+        .spyOn(store, 'transitionPlacementAction')
+        .mockImplementation(async (id, from, patch, expect) => {
+          if (patch.anomalyEventIds) throw new Error('disk full');
+          return transition(id, from, patch, expect);
+        });
+      const one = runner();
+
+      expect((await one.run('seed-a', 'src', confirmed(), ACTOR, POLICY)).status).toBe('started');
+      spy.mockRestore();
+      expect((await store.getPlacementAction('action-1'))?.action.anomalyEventIds).toEqual([]);
+
+      port.report = {
+        jobViews: [],
+        finishedJobs: [],
+        failed: [
+          {
+            jobName: 'job-1',
+            message: 'target refused',
+            sourceNodeId: 'src',
+            targetNodeId: 't1',
+            slotRange: '0-9',
+          },
+        ],
+      };
+      now += 2 * MINUTE;
+      await one.followRuns('seed-a');
+
+      expect((await store.getPlacementAction('action-1'))?.action.state).toBe('failed');
+      expect(port.raised).toHaveLength(1);
+      expect(port.resolved).toEqual([['event-1']]);
+    });
+  });
+
+  it('keeps ticking the other seeds when one seed fails', async () => {
+    port.plans.set('t3', plan('t3', ['t4']));
+    await runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+    await runner().run('other', 't3', confirmed('t3'), ACTOR, POLICY);
+    const read = store.getPlacementAction.bind(store);
+    jest.spyOn(store, 'getPlacementAction').mockImplementation(async (id) => {
+      if (id === 'action-1') throw new Error('row is unreadable');
+      return read(id);
+    });
+    const reads = jest.spyOn(port, 'readSlotMoves');
+
+    await runner().tick();
+
+    expect(reads.mock.calls.map(([via]) => via)).toContain('other');
+    expect(warnings.join('\n')).toContain('The placement runner tick failed on seed');
+  });
+
+  it('ends the open actions of a removed connection', async () => {
+    const one = runner();
+    await one.run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+
+    await one.connectionRemoved('seed');
+
+    expect((await store.getPlacementAction('action-1'))?.action).toMatchObject({
+      state: 'failed',
+      message: 'The connection was removed while this action was open.',
+    });
+    expect(one.actionOpen('seed-a')).toBe(false);
+    expect(port.resolved).toEqual([['event-1']]);
+  });
+
   describe('after the first step', () => {
     let one: PlacementRunner;
 
@@ -591,6 +738,171 @@ describe('PlacementRunner', () => {
       };
       now += 1_000;
       await one.followRuns('seed-a');
+    });
+
+    const passPause = async () => {
+      finishStep('t1', [[0, 9]]);
+      now += 10_000;
+      await one.followRuns('seed-a');
+      now += PLACEMENT_STEP_PAUSE_MS;
+    };
+
+    it('records an unreadable gate as a blocker, logs it, and verifies after 30 minutes', async () => {
+      one.setGate(async () => Promise.reject(new Error('policy read timed out')));
+      await passPause();
+
+      await one.tick();
+      let stored = await store.getPlacementAction('action-1');
+      expect(stored?.action.gateDecisions.at(-1)).toMatchObject({
+        stepIndex: 1,
+        result: {
+          allowed: false,
+          blockers: [
+            { kind: 'unknown', scope: 'cluster', detail: 'Could not run the safety checks.' },
+          ],
+        },
+      });
+      expect(warnings.join('\n')).toContain('policy read timed out');
+
+      now += PLACEMENT_STEP_BLOCKED_MS;
+      await one.tick();
+      stored = await store.getPlacementAction('action-1');
+      expect(stored?.action.state).toBe('verifying');
+      expect(port.sends).toHaveLength(1);
+    });
+
+    it('records an unreadable budget limit the same way and sends nothing', async () => {
+      one.setGate(
+        async () => ({ allowed: true, blockers: [], warnings: [] }),
+        async () => Promise.reject(new Error('settings read failed')),
+      );
+      await passPause();
+
+      await one.tick();
+
+      const stored = await store.getPlacementAction('action-1');
+      expect(stored?.action.gateDecisions.at(-1)?.result.blockers).toEqual([
+        { kind: 'unknown', scope: 'cluster', detail: 'Could not run the safety checks.' },
+      ]);
+      expect(port.sends).toHaveLength(1);
+    });
+
+    it('sends no later step while it has no safety checks', async () => {
+      one.setGate(null);
+      await passPause();
+
+      await one.tick();
+
+      const stored = await store.getPlacementAction('action-1');
+      expect(stored?.action.gateDecisions.at(-1)?.result.blockers).toEqual([
+        { kind: 'unknown', scope: 'cluster', detail: 'The safety checks are not ready yet.' },
+      ]);
+      expect(port.sends).toHaveLength(1);
+    });
+
+    it('puts a later step that did not reach the server back to planned, for 30 minutes', async () => {
+      await passPause();
+      port.reply = async () => ({ status: 'not_sent', message: 'connection refused' });
+      const first = now;
+
+      await one.tick();
+      let stored = await store.getPlacementAction('action-1');
+      expect(stored?.action.state).toBe('running');
+      expect(stored?.steps[1]).toMatchObject({
+        state: 'planned',
+        sendingAt: null,
+        job: { state: 'planned', message: 'connection refused', unreadSince: first },
+      });
+
+      now += MINUTE;
+      await one.tick();
+      expect(port.sends).toHaveLength(3);
+      expect((await store.getPlacementAction('action-1'))?.steps[1].job?.unreadSince).toBe(first);
+
+      now = first + PLACEMENT_STEP_BLOCKED_MS;
+      await one.tick();
+      stored = await store.getPlacementAction('action-1');
+      expect(stored?.action.state).toBe('verifying');
+      expect(stored?.steps[1].job).toEqual({
+        state: 'cancelled',
+        message: 'Not sent: the source could not be reached for 30 minutes.',
+      });
+      expect(port.sends).toHaveLength(3);
+    });
+
+    it('keeps the gate decision another runner recorded meanwhile', async () => {
+      const other = new FakePort();
+      other.nodes = port.nodes;
+      other.report = port.report;
+      const two = runner(other);
+      await two.followRuns('seed-a');
+      const closed = (kind: 'budget' | 'latency'): PlacementGateResult => ({
+        allowed: false,
+        blockers: [{ kind, scope: 'cluster', detail: kind }],
+        warnings: [],
+      });
+      two.setGate(async () => closed('latency'));
+      one.setGate(async () => {
+        await two.tick();
+        return closed('budget');
+      });
+      await passPause();
+      other.report = port.report;
+
+      await one.tick();
+
+      const stored = await store.getPlacementAction('action-1');
+      expect(stored?.action.gateDecisions.map((each) => each.result.blockers[0].kind)).toEqual([
+        'latency',
+        'budget',
+      ]);
+    });
+
+    it('sends no cancel when the step ended before the cancel was marked', async () => {
+      const update = store.updatePlacementStep.bind(store);
+      let raced = false;
+      jest
+        .spyOn(store, 'updatePlacementStep')
+        .mockImplementation(async (id, index, from, patch) => {
+          if (patch.cancelRequestedAt !== undefined && !raced) {
+            raced = true;
+            await update(id, index, ['running'], {
+              state: 'done',
+              job: { jobName: 'job-1', state: 'succeeded' },
+              endedAt: now,
+            });
+            return null;
+          }
+          return update(id, index, from, patch);
+        });
+
+      const result = await one.cancelSource('seed-a', 'src', ACTOR);
+
+      expect(result.status).toBe('cancelling');
+      expect(port.cancels).toHaveLength(0);
+      expect((await store.getPlacementAction('action-1'))?.action.state).toBe('aborted');
+    });
+
+    it('lets a tick that is running finish but sends nothing once stopped', async () => {
+      let release: () => void = () => {};
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      one.setGate(async () => {
+        await held;
+        return { allowed: true, blockers: [], warnings: [] };
+      });
+      await passPause();
+
+      const ticking = one.tick();
+      await new Promise((resolve) => setImmediate(resolve));
+      const stopping = one.stop();
+      release();
+      await Promise.all([ticking, stopping]);
+      await one.tick();
+
+      expect(port.sends).toHaveLength(1);
+      expect((await store.getPlacementAction('action-1'))?.steps[1].state).toBe('planned');
     });
 
     it('names the source and each sent target of a running action from its own send', async () => {

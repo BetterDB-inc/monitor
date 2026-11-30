@@ -6,6 +6,7 @@ import {
 } from '@betterdb/shared';
 import type { RebalancePlan } from '../../anomaly-detection/rebalance-planner';
 import {
+  cancelledFailure,
   REBALANCE_JOB_LISTING_GRACE_MS,
   type RunNode,
   type RunReport,
@@ -20,6 +21,7 @@ import {
   PLACEMENT_STEP_BLOCKED_MS,
   PLACEMENT_STEP_PAUSE_MS,
   recoverStep,
+  stepAsRun,
   stepsOf,
 } from '../placement-steps';
 
@@ -466,6 +468,60 @@ describe('followStep', () => {
       job: { jobName: 'j1', state: 'failed', message: 'target is full' },
       endedAt: NOW,
     });
+  });
+});
+
+describe('stepAsRun', () => {
+  it('reports an ended step with its end time and outcome', () => {
+    const failed = step({
+      state: 'failed',
+      sendingAt: NOW - 2 * DAY,
+      endedAt: NOW - DAY,
+      job: { state: 'failed', message: 'target refused' },
+    });
+
+    expect(stepAsRun(failed)).toMatchObject({
+      state: 'failed',
+      endedAt: NOW - DAY,
+      jobs: [{ state: 'failed' }],
+    });
+  });
+
+  it('holds the failure of a step whose cancel has not answered yet', () => {
+    const failed = step({
+      state: 'failed',
+      sendingAt: NOW - 2 * MINUTE,
+      endedAt: NOW - MINUTE,
+      cancelRequestedAt: NOW - 2 * MINUTE,
+      job: { jobName: 'job-1', state: 'failed', message: 'target refused' },
+    });
+
+    expect(
+      cancelledFailure(
+        stepAsRun(failed),
+        { jobName: 'job-1', sourceNodeId: 'src', targetNodeId: 't1', slots: '0-9' },
+        NOW,
+      ),
+    ).toBe('cancel_pending');
+  });
+
+  it('lets a later failure of the same move through once the cancelled step ended', () => {
+    const cancelled = step({
+      state: 'cancelled',
+      sendingAt: NOW - 2 * DAY,
+      endedAt: NOW - DAY,
+      cancelRequestedAt: NOW - 2 * DAY,
+      cancelAcceptedAt: NOW - 2 * DAY,
+      job: { state: 'cancelled' },
+    });
+
+    expect(
+      cancelledFailure(
+        stepAsRun(cancelled),
+        { sourceNodeId: 'src', targetNodeId: 't1', slots: '0-9' },
+        NOW,
+      ),
+    ).toBeUndefined();
   });
 });
 

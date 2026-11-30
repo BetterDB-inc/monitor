@@ -39,9 +39,10 @@ export class PlacementRunnerService
     this.timer.unref?.();
   }
 
-  onModuleDestroy(): void {
+  async onModuleDestroy(): Promise<void> {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
     this.anomaly.setSlotMoveFollower(null);
+    await this.stop();
   }
 }
