@@ -706,6 +706,24 @@ describe('PlacementService', () => {
       }
     });
 
+    it('gives the runner a policy saved on another instance at once', async () => {
+      const { service, anomaly, runner, storage } = await setup();
+      service.onModuleInit();
+      const resolve = anomaly.setRebalancePolicyResolver.mock.calls[0][0] as (
+        seedId: string,
+      ) => Promise<unknown>;
+      const limitsOf = runner.setGate.mock.calls.at(-1)?.[1] as (
+        seedId: string,
+      ) => Promise<{ excludedSlots: readonly number[] }>;
+      await resolve('seed');
+      await storage.savePlacementSettings(
+        { connectionId: 'seed', settings: tighter, updatedAt: 2, modeIfNew: 'observe' },
+        0,
+      );
+
+      expect((await limitsOf('seed')).excludedSlots).toEqual([7]);
+    });
+
     it('holds the planner when the cached policy is old and the storage cannot be read', async () => {
       jest.useFakeTimers({ now: 1_000_000 });
       try {
