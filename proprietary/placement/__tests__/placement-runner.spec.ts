@@ -371,6 +371,39 @@ describe('PlacementRunner', () => {
       expect(stored?.steps.map((step) => step.state)).toEqual(['cancelled', 'cancelled']);
     });
 
+    it('leaves every step of an action another monitor started while it was being expired', async () => {
+      await settled();
+      jest.restoreAllMocks();
+      const transition = store.transitionPlacementAction.bind(store);
+      const update = store.updatePlacementStep.bind(store);
+      const claim = store.claimPlacementStep.bind(store);
+      let startedElsewhere = false;
+      const startElsewhere = async () => {
+        if (startedElsewhere) return;
+        startedElsewhere = true;
+        await transition('action-1', ['approved'], { state: 'running', startedAt: now });
+        await claim('action-1', 0, { jobsBefore: [], sendingAt: now });
+      };
+      jest.spyOn(store, 'transitionPlacementAction').mockImplementation(async (...args) => {
+        if (args[2].state === 'expired') await startElsewhere();
+        return transition(...args);
+      });
+      jest.spyOn(store, 'updatePlacementStep').mockImplementation(async (...args) => {
+        if (args[3].state === 'cancelled') await startElsewhere();
+        return update(...args);
+      });
+      const other = new FakePort();
+      now += PLACEMENT_APPROVED_START_MS;
+
+      await runner(other).tick();
+
+      expect(startedElsewhere).toBe(true);
+      const stored = await store.getPlacementAction('action-1');
+      expect(stored?.action.state).toBe('running');
+      expect(stored?.steps.map((step) => step.state)).toEqual(['sending', 'planned']);
+      expect(other.sends).toEqual([]);
+    });
+
     it('still starts an action the autopilot approved', async () => {
       await settled();
       jest.restoreAllMocks();

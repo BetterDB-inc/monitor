@@ -608,7 +608,10 @@ export class PlacementRunner implements SlotMoveFollower {
         message: null,
       };
       const created = this.remember({
-        action: await this.store.createPlacementAction(action, steps),
+        action: await this.store.createPlacementAction(
+          { ...action, approvedAt: this.now() },
+          steps,
+        ),
         steps,
       });
       try {
@@ -1118,6 +1121,19 @@ export class PlacementRunner implements SlotMoveFollower {
     return entry;
   }
 
+  private async expireUnstarted(entry: Entry): Promise<void> {
+    const expired = await this.store.transitionPlacementAction(entry.action.id, ['approved'], {
+      state: 'expired',
+      message: NOT_STARTED,
+    });
+    if (!expired) {
+      await this.reread(entry);
+      return;
+    }
+    await this.cancelPlanned(this.withAction(entry, expired), NOT_SENT.expired);
+    await this.closeEvents(expired);
+  }
+
   private async cancelPlanned(
     entry: Entry,
     message: string,
@@ -1427,9 +1443,7 @@ export class PlacementRunner implements SlotMoveFollower {
     const now = this.now();
     if (entry.action.state === 'approved' && entry.action.approvedBy?.source !== 'system') {
       const approvedAt = entry.action.approvedAt ?? entry.action.createdAt;
-      if (now - approvedAt >= PLACEMENT_APPROVED_START_MS) {
-        await this.end(entry, 'expired', NOT_STARTED);
-      }
+      if (now - approvedAt >= PLACEMENT_APPROVED_START_MS) await this.expireUnstarted(entry);
       return;
     }
     const plain = nextMove(entry.action, entry.steps, { gate: ALLOWED, nodes: [], now });
