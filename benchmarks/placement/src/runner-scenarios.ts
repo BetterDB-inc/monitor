@@ -201,7 +201,7 @@ export const B7_CASES: B7Case[] = [
       maxMigrationsPerHour: 10,
       maxBytesPerHour: 250 * MIB,
     },
-    hours: 4,
+    hours: 6,
     everyStepSent: false,
   },
 ];
@@ -234,7 +234,8 @@ export async function runB7Case(entry: B7Case): Promise<ScenarioResult> {
       (each) => each.at < last.at && each.at >= last.at - PLACEMENT_BUDGET_WINDOW_MS,
     );
     return (
-      before.reduce((total, each) => total + (each.bytes ?? 0), 0) >= entry.settings.maxBytesPerHour
+      before.reduce((total, each) => total + (each.bytes ?? 0), last.bytes ?? 0) >
+      entry.settings.maxBytesPerHour
     );
   });
   const actions = await actionsOf(created.store);
@@ -247,7 +248,7 @@ export async function runB7Case(entry: B7Case): Promise<ScenarioResult> {
       `peak ${peakJobs} moves in an hour; ${sent.length} sent over ${entry.hours} h`,
     ),
     check(
-      'no slot move starts once the estimated bytes of the hour reach maxBytesPerHour',
+      'no slot move takes the estimated bytes of the hour over maxBytesPerHour',
       overCap.length === 0,
       `peak ${(peakBytes / MIB).toFixed(0)} MiB in an hour against ${(entry.settings.maxBytesPerHour / MIB).toFixed(0)} MiB; ${overCap.length} sent over it`,
     ),
