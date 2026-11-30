@@ -94,7 +94,7 @@ export interface SlotMovePort {
     move: { targetNodeId: string; ranges: Array<[number, number]> },
   ): Promise<SlotMoveCall>;
   cancelSlotMigrations(connectionId: string, source: SlotMoveNode): Promise<SlotMoveCall>;
-  refusePlan(connectionId: string, sourceShardId: string): void;
+  refusePlan(connectionId: string, sourceShardId: string, moves: readonly ConfirmedMove[]): void;
   cancelBlocker(connectionId: string): RebalanceExecutionBlocker | null;
   slotMoveStarted(connectionId: string): void;
   slotMoveEnded(connectionId: string): void;
@@ -218,6 +218,9 @@ function startFailure(result: RebalanceRunResult): string {
       return 'Another placement runner holds the first step of this action.';
   }
 }
+
+const plannedMoves = (action: PlacementAction): readonly ConfirmedMove[] =>
+  (action.plan as Partial<RebalancePlan> | null)?.moves ?? [];
 
 function planOf(plan: RebalancePlan): RebalancePlan {
   const { execution, gate, ...rest } = plan;
@@ -750,7 +753,7 @@ export class PlacementRunner implements SlotMoveFollower {
       return { status: 'refused', message: call.message };
     }
     if (call.status === 'reply_error') {
-      this.port.refusePlan(read.connectionId, step.sourceNodeId);
+      this.port.refusePlan(read.connectionId, step.sourceNodeId, plannedMoves(action));
       const failed = await this.store.updatePlacementStep(action.id, step.index, ['sending'], {
         state: 'failed',
         job: { state: 'failed', message: call.message },
@@ -780,7 +783,7 @@ export class PlacementRunner implements SlotMoveFollower {
     }
     current = await this.raiseEvent(current, read.connectionId, running ?? step);
     if (call.status === 'maybe_sent') {
-      this.port.refusePlan(read.connectionId, step.sourceNodeId);
+      this.port.refusePlan(read.connectionId, step.sourceNodeId, plannedMoves(action));
       return { status: 'refused', message: call.message };
     }
     return { status: 'started', run: view() };

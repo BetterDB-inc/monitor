@@ -6,7 +6,11 @@ import { RESHARD_MARKER_STALL_MS, RESHARD_PERSIST_POLLS } from '../reshard-press
 import { RESYNC_ESCALATION_WINDOW_MS } from '../recovery-amplification-detector';
 import { judgeSlotMigrations, type SlotMigrationWatch } from '../slot-migration-detector';
 import { AnomalyService } from '../anomaly.service';
-import { DEFAULT_REBALANCE_POLICY, PlacementPolicyUnreadableError } from '../rebalance-planner';
+import {
+  DEFAULT_REBALANCE_POLICY,
+  PlacementPolicyUnreadableError,
+  type RebalancePlan,
+} from '../rebalance-planner';
 import { IncidentTimelineBuilder, incidentIdFor, incidentStartOf, signalKey } from '../incident-timeline';
 import { ReplicaSlotAnomaly, replicaSlotSignature } from '../replica-slot-state-detector';
 import { MetricBuffer } from '../metric-buffer';
@@ -6217,6 +6221,19 @@ describe('AnomalyService', () => {
               status: 'blocked',
               blockedBy: 'server_refused',
             });
+          });
+
+          it('marks only the cached plan whose moves the server refused', async () => {
+            enable();
+            await planned();
+            const cached = rebalance() as RebalancePlan;
+            service.refusePlan('conn-a', 'a0000000', [
+              { ...cached.moves[0], ranges: [[100, 103]] },
+            ]);
+            expect(execution()).not.toMatchObject({ blockedBy: 'server_refused' });
+
+            service.refusePlan('conn-a', 'a0000000', MOVES);
+            expect(execution()).toEqual({ available: false, blockedBy: 'server_refused' });
           });
 
           it('records a failed run that sent nothing when the hot shard does not connect in time', async () => {

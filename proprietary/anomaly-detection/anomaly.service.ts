@@ -12701,11 +12701,13 @@ export class AnomalyService
     }
   }
 
-  refusePlan(connectionId: string, sourceShardId: string): void {
+  refusePlan(connectionId: string, sourceShardId: string, moves: readonly ConfirmedMove[]): void {
     const verdict = this.hotShardRebalance
       .get(connectionId)
       ?.get(hotShardSignature(sourceShardId))?.verdict;
-    if (verdict?.kind === 'plan') this.refusedRebalancePlans.set(verdict, 'server_refused');
+    if (verdict?.kind === 'plan' && sameMoves(verdict, moves)) {
+      this.refusedRebalancePlans.set(verdict, 'server_refused');
+    }
   }
 
   private slotMovePeersOf(connectionId: string): string[] {
