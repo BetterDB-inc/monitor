@@ -137,7 +137,9 @@ jobs:
           name: cli-tarball
           path: packages/cli/${{ steps.pack.outputs.tarball }}
           if-no-files-found: error
-          retention-days: 7
+          # Match GitHub's 30-day re-run window, so "Re-run failed jobs" on
+          # release can still download the tarball
+          retention-days: 30
 
   # Publishes the tarball built above. No checkout and no install, so only
   # npm itself runs with the token and the OIDC permission.
