@@ -114,7 +114,8 @@ jobs:
           # Use npm pack (not pnpm) to avoid workspace protocol issues
           # --ignore-scripts skips prepublishOnly since we already built
           # Take the filename from npm itself instead of rebuilding it by hand
-          TARBALL=$(npm pack --ignore-scripts --json | jq -r '.[0].filename')
+          # npm 10/11 print an array; npm 12+ print an object keyed by package name
+          TARBALL=$(npm pack --ignore-scripts --json | jq -r 'if type=="array" then .[0].filename else .[].filename end')
           if [ -z "$TARBALL" ] || [ ! -f "$TARBALL" ]; then
             echo "npm pack did not produce a tarball (got: '$TARBALL')" >&2
             exit 1
@@ -122,27 +123,13 @@ jobs:
           echo "Packed $TARBALL"
           echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
 
-      # npm versions can't be republished, so check the tarball before it ships.
-      - name: Smoke-test packed CLI
+      # npm versions can't be republished, so check the tarball before it ships:
+      # --version must match the packed version and the server must start.
+      - name: Smoke test the packed tarball
         working-directory: packages/cli
         env:
           TARBALL: ${{ steps.pack.outputs.tarball }}
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          # Install the way users do and check the reported version
-          PREFIX="$RUNNER_TEMP/cli-smoke"
-          npm install --global --prefix "$PREFIX" --no-audit --no-fund "./$TARBALL"
-          ACTUAL=$("$PREFIX/bin/betterdb" --version)
-          if [ "$ACTUAL" != "$VERSION" ]; then
-            echo "betterdb --version printed '$ACTUAL', expected '$VERSION'" >&2
-            exit 1
-          fi
-          echo "Smoke test passed: betterdb $ACTUAL"
-
-      - name: Smoke test the packed tarball
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: node packages/cli/scripts/smoke-test.mjs packages/cli/betterdb-monitor-$VERSION.tgz
+        run: node scripts/smoke-test.mjs "$TARBALL"
 
       - name: Upload tarball artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -183,6 +170,9 @@ jobs:
 
   # Runs after npm as before. Also runs when npm publishing was turned off,
   # but not when it failed.
+  # If this job fails after npm has published, use "Re-run failed jobs", NOT
+  # "Re-run all jobs": a full re-run gets a 409 from npm in publish-npm, and
+  # this job is then skipped.
   release:
     needs: [build, publish-npm]
     if: >-
