@@ -62,7 +62,7 @@ export interface PlacementGateFacts {
   moveCount: number;
   sourceTriggerFiredAt: number | null;
   quarantinedShardIds: string[];
-  cooldownLeftSlots: number | null;
+  churnSlots: { cooldown: number; noReturn: number } | null;
   actionMoves: PlacementGateMove[];
   unreadable: string[];
 }
@@ -116,6 +116,8 @@ const AUTO_ONLY = new Set<PlacementBlockerKind>(['coverage', 'outside_window', '
 const WARNING_ONLY = new Set<PlacementBlockerKind>(['incident_history']);
 
 const DAY_MS = 24 * 60 * 60_000;
+
+const slotCount = (count: number) => `${count} slot${count === 1 ? '' : 's'}`;
 
 export function insideMaintenanceWindow(
   windows: readonly PlacementMaintenanceWindow[],
@@ -343,8 +345,19 @@ export function placementGate(
   if (settings.excludedShardIds.includes(facts.sourceShardId)) {
     raise('excluded', 'source', 'The placement policy excludes this shard.');
   }
-  if (facts.cooldownLeftSlots === 0) {
-    raise('cooldown', 'source', 'Every slot of the plan moved too recently.');
+  if (facts.churnSlots && facts.churnSlots.cooldown > 0) {
+    raise(
+      'cooldown',
+      'source',
+      `${slotCount(facts.churnSlots.cooldown)} of this move moved in the last ${settings.slotCooldownDays} days.`,
+    );
+  }
+  if (facts.churnSlots && facts.churnSlots.noReturn > 0) {
+    raise(
+      'no_return',
+      'target',
+      `${slotCount(facts.churnSlots.noReturn)} of this move would go back to a shard they left in the last ${settings.noReturnDays} days.`,
+    );
   }
   if (facts.quarantinedShardIds.includes(facts.sourceShardId)) {
     raise('quarantined', 'source', 'A move off this shard was rolled back in the last 24 hours.');

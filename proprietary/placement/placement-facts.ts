@@ -63,7 +63,7 @@ type PlacementGateContext = Pick<
   | 'moveCount'
   | 'sourceTriggerFiredAt'
   | 'quarantinedShardIds'
-  | 'cooldownLeftSlots'
+  | 'churnSlots'
   | 'actionMoves'
 >;
 

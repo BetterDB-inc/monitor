@@ -41,7 +41,7 @@ export interface PlacementVerdict {
   outcomeUnavailable?: boolean;
 }
 
-const slotsOf = (ranges: ReadonlyArray<readonly [number, number]>) =>
+export const slotsOf = (ranges: ReadonlyArray<readonly [number, number]>) =>
   ranges.flatMap(([start, end]) => Array.from({ length: end - start + 1 }, (_, i) => start + i));
 
 const owns = (node: RunNode | undefined, ranges: ReadonlyArray<readonly [number, number]>) =>

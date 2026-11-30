@@ -71,7 +71,7 @@ function facts(change: (facts: PlacementGateFacts) => void = () => {}): Placemen
     moveCount: 1,
     sourceTriggerFiredAt: FIRED_AT,
     quarantinedShardIds: [],
-    cooldownLeftSlots: null,
+    churnSlots: null,
     actionMoves: [],
     unreadable: [],
   };
@@ -542,9 +542,16 @@ describe('placementGate', () => {
       ]);
     });
 
-    it('blocks a plan whose slots all cooled down, not one with slots left', () => {
-      expect(kindsOf(gate(facts((f) => (f.cooldownLeftSlots = 0))))).toEqual(['cooldown:source:']);
-      expect(gate(facts((f) => (f.cooldownLeftSlots = 3))).allowed).toBe(true);
+    it('blocks a move with any slot in cooldown or barred from its target', () => {
+      const churn = (cooldown: number, noReturn: number) =>
+        gate(facts((f) => (f.churnSlots = { cooldown, noReturn })));
+      expect(kindsOf(churn(1, 0))).toEqual(['cooldown:source:']);
+      expect(churn(1, 0).blockers[0].detail).toBe('1 slot of this move moved in the last 7 days.');
+      expect(kindsOf(churn(0, 2))).toEqual(['no_return:target:']);
+      expect(churn(0, 2).blockers[0].detail).toBe(
+        '2 slots of this move would go back to a shard they left in the last 7 days.',
+      );
+      expect(churn(0, 0).allowed).toBe(true);
     });
 
     const outsideWindow = settings({
@@ -622,7 +629,7 @@ describe('placementGate', () => {
         f.budget.jobsUsed = 99;
         f.paused = true;
         f.quarantinedShardIds = ['s1'];
-        f.cooldownLeftSlots = 0;
+        f.churnSlots = { cooldown: 3, noReturn: 3 };
         f.openEvents.push(
           { metricType: 'ghost_membership', nodeId: null, openedAt: NOW },
           { metricType: 'topology_divergence', nodeId: null, openedAt: NOW },

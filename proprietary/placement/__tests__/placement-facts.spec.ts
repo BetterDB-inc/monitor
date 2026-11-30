@@ -48,7 +48,7 @@ const context: PlacementFactsContext = {
   moveCount: 1,
   sourceTriggerFiredAt: null,
   quarantinedShardIds: [],
-  cooldownLeftSlots: null,
+  churnSlots: null,
   actionMoves: [],
 };
 

@@ -271,7 +271,7 @@ export class PlacementWorld {
         moveCount,
         sourceTriggerFiredAt: this.now - 10 * 60_000,
         quarantinedShardIds: [],
-        cooldownLeftSlots: null,
+        churnSlots: null,
         movedShardIds: runner.movedShardsSince('seed', this.now - PLACEMENT_EPOCH_WINDOW_MS),
         actionMoves: actionId ? runner.movesOf('seed', actionId) : [],
       },

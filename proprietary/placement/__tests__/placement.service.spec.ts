@@ -1015,6 +1015,22 @@ describe('PlacementService', () => {
         );
       });
 
+      it('blocks the first step of a run when one of its slots cannot move to its target', async () => {
+        const { service, storage, runner } = await setup();
+        await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+        runner.cooldownOf.mockResolvedValue({
+          cooldown: new Set<number>(),
+          noReturn: new Map([[4, new Set(['b'])]]),
+        });
+
+        await expect(service.runRebalance('seed', 'a', moves, actor)).resolves.toEqual({
+          status: 'blocked',
+          blockedBy: 'gate',
+          blockers: [expect.objectContaining({ kind: 'no_return', scope: 'target' })],
+        });
+        expect(runner.run).not.toHaveBeenCalled();
+      });
+
       it('gates each later step of an action as one move over the slots of that step', async () => {
         const { storage, runner } = await setup();
         await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
@@ -1027,19 +1043,18 @@ describe('PlacementService', () => {
             noReturn: new Map(noReturn.map(([slot, target]) => [slot, new Set([target])])),
           });
 
-        cooled([0, 1, 2]);
+        cooled([1]);
         await expect(gate(action, step)).resolves.toMatchObject({
           allowed: false,
           blockers: [expect.objectContaining({ kind: 'cooldown', scope: 'source' })],
         });
-        cooled([0, 1], [[2, 'b']]);
-        await expect(gate(action, { ...step, ranges: [[0, 2]] })).resolves.toMatchObject({
+        cooled([], [[2, 'b']]);
+        await expect(gate(action, step)).resolves.toMatchObject({
           allowed: false,
+          blockers: [expect.objectContaining({ kind: 'no_return', scope: 'target' })],
         });
-        cooled([0, 1]);
-        await expect(gate(action, { ...step, ranges: [[0, 2]] })).resolves.toMatchObject({
-          allowed: true,
-        });
+        cooled([5], [[2, 'c']]);
+        await expect(gate(action, step)).resolves.toMatchObject({ allowed: true });
         expect(runner.cooldownOf).toHaveBeenCalledWith(
           'seed',
           expect.any(Object),

@@ -65,6 +65,7 @@ import {
 import { placementBalance } from './placement-balance';
 import { PlacementTriggers } from './placement-trigger';
 import { PLACEMENT_EPOCH_WINDOW_MS, placementGate } from './placement-gate';
+import { slotsOf } from './placement-steps';
 import {
   PlacementEpochs,
   placementGateFactsOf,
@@ -105,7 +106,7 @@ export interface PlacementGateSubject {
   sourceShardId: string;
   targetShardIds: readonly string[];
   moveCount: number;
-  slots?: readonly number[];
+  moves?: readonly ConfirmedMove[];
 }
 
 export interface PlacementGateOptions {
@@ -193,9 +194,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
             sourceShardId: step.sourceNodeId,
             targetShardIds: [step.targetNodeId],
             moveCount: 1,
-            slots: step.ranges.flatMap(([start, end]) =>
-              Array.from({ length: end - start + 1 }, (_, offset) => start + offset),
-            ),
+            moves: [{ targetShardId: step.targetNodeId, ranges: step.ranges }],
           },
           action.modeAtCreation === 'auto' ? 'auto' : 'approve',
           { actionId: action.id },
@@ -454,7 +453,12 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     }
     const gate = await this.gateFor(
       connectionId,
-      { sourceShardId: shardId, targetShardIds: targetsOf(confirmed), moveCount: confirmed.length },
+      {
+        sourceShardId: shardId,
+        targetShardIds: targetsOf(confirmed),
+        moveCount: confirmed.length,
+        moves: confirmed,
+      },
       'approve',
       { policy: settingsReadOf(policy) },
     ).catch((err: unknown) => this.unreadableGate(connectionId, err));
@@ -541,9 +545,9 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       policy ?? this.settingsOf(seedId),
       this.readOnlySupport(seedId),
     ]);
-    const cooldownLeftSlots =
-      subject.slots && purpose !== 'rollback'
-        ? await this.cooldownLeftSlots(seedId, subject, settings, now)
+    const churnSlots =
+      subject.moves && purpose !== 'rollback'
+        ? await this.churnSlots(seedId, subject.moves, settings, now)
         : null;
     const facts = placementGateFactsOf(
       read,
@@ -561,7 +565,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
             ? options.sourceTriggerFiredAt
             : (this.triggerOf(seedId, subject.sourceShardId, now)?.firedAt ?? null),
         quarantinedShardIds: [],
-        cooldownLeftSlots,
+        churnSlots,
         movedShardIds: this.runner.movedShardsSince(seedId, now - PLACEMENT_EPOCH_WINDOW_MS),
         actionMoves: options.actionId ? this.runner.movesOf(seedId, options.actionId) : [],
       },
@@ -571,18 +575,21 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     return placementGate({ ...facts, unreadable }, settings, now, purpose);
   }
 
-  private async cooldownLeftSlots(
+  private async churnSlots(
     seedId: string,
-    subject: PlacementGateSubject,
+    moves: readonly ConfirmedMove[],
     settings: PlacementSettings,
     now: number,
-  ): Promise<number> {
+  ): Promise<{ cooldown: number; noReturn: number }> {
     const { cooldown, noReturn } = await this.runner.cooldownOf(seedId, settings, now);
-    return (subject.slots ?? []).filter(
-      (slot) =>
-        !cooldown.has(slot) &&
-        !subject.targetShardIds.some((target) => noReturn.get(slot)?.has(target)),
-    ).length;
+    const counted = { cooldown: 0, noReturn: 0 };
+    for (const move of moves) {
+      for (const slot of slotsOf(move.ranges)) {
+        if (cooldown.has(slot)) counted.cooldown += 1;
+        else if (noReturn.get(slot)?.has(move.targetShardId)) counted.noReturn += 1;
+      }
+    }
+    return counted;
   }
 
   private cachedGates(
