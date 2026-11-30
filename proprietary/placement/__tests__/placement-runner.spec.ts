@@ -306,9 +306,14 @@ describe('PlacementRunner', () => {
     });
 
     it('gives back the claim of a step sent after the budget ran out and expires its action', async () => {
-      expect((await runner().run('seed-a', 'src', confirmed(), ACTOR, tight)).status).toBe(
-        'started',
-      );
+      const other = new FakePort();
+      other.plans = port.plans;
+      const create = store.createPlacementAction.bind(store);
+      jest.spyOn(store, 'createPlacementAction').mockImplementationOnce(async (action, steps) => {
+        const first = await runner(other).run('seed-a', 'src', confirmed(), ACTOR, tight);
+        expect(first.status).toBe('started');
+        return create(action, steps);
+      });
 
       const second = await runner().run('seed-a', 't2', confirmed('t2'), ACTOR, tight);
 
@@ -319,8 +324,9 @@ describe('PlacementRunner', () => {
           { kind: 'budget', scope: 'cluster', detail: 'The hourly migration budget is used up.' },
         ],
       });
-      expect(port.sends).toHaveLength(1);
-      const stored = await store.getPlacementAction('action-2');
+      expect(port.sends).toHaveLength(0);
+      expect(other.sends).toHaveLength(1);
+      const stored = await store.getPlacementAction('action-1');
       expect(stored?.action).toMatchObject({
         state: 'expired',
         message: 'The hourly migration budget is used up.',
@@ -329,19 +335,42 @@ describe('PlacementRunner', () => {
       expect(await runner().budgetOf('seed')).toEqual({ jobsUsed: 1, bytesUsed: 5000 });
     });
 
+    it('blocks a first step before storing it when its bytes take the hour over the byte cap', async () => {
+      const atCap = {
+        ...POLICY,
+        settings: { ...defaultPlacementSettings(), maxBytesPerHour: 5_000 },
+      };
+      expect((await runner().run('seed-a', 'src', confirmed(), ACTOR, atCap)).status).toBe(
+        'started',
+      );
+      expect(await runner().budgetOf('seed')).toEqual({ jobsUsed: 1, bytesUsed: 5000 });
+
+      const second = await runner().run('seed-a', 't2', confirmed('t2'), ACTOR, atCap);
+
+      expect(second).toEqual({
+        status: 'blocked',
+        blockedBy: 'gate',
+        blockers: [
+          { kind: 'budget', scope: 'cluster', detail: 'The hourly migration budget is used up.' },
+        ],
+      });
+      expect(port.sends).toHaveLength(1);
+      expect(await store.getPlacementAction('action-2')).toBeNull();
+    });
+
     it('sends the claim the store ordered first when two runners claim at the same moment', async () => {
       const other = new FakePort();
       other.plans = port.plans;
-      const read = store.placementStepsSince.bind(store);
+      const claim = store.claimPlacementStep.bind(store);
       const waiting: Array<() => void> = [];
-      jest.spyOn(store, 'placementStepsSince').mockImplementation(async (...args) => {
+      jest.spyOn(store, 'claimPlacementStep').mockImplementation(async (...args) => {
         if (waiting.length < 2) {
           await new Promise<void>((resolve) => {
             waiting.push(resolve);
             if (waiting.length === 2) waiting.forEach((each) => each());
           });
         }
-        return read(...args);
+        return claim(...args);
       });
 
       const results = await Promise.all([
@@ -683,8 +712,10 @@ describe('PlacementRunner', () => {
     });
 
     it('gives back the claim and ends the action when the budget read throws', async () => {
+      const read = store.placementStepsSince.bind(store);
       jest
         .spyOn(store, 'placementStepsSince')
+        .mockImplementationOnce(read)
         .mockImplementationOnce(async () => Promise.reject(new Error('timed out')));
 
       await expect(runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY)).rejects.toThrow(

@@ -33,6 +33,17 @@ export function placementMoveTooBig(
   };
 }
 
+export function placementBudgetSpent(
+  budget: { jobsUsed: number; bytesUsed: number },
+  moveBytes: number,
+  settings: Pick<PlacementSettings, 'maxMigrationsPerHour' | 'maxBytesPerHour'>,
+): boolean {
+  return (
+    budget.jobsUsed >= settings.maxMigrationsPerHour ||
+    budget.bytesUsed + moveBytes > settings.maxBytesPerHour
+  );
+}
+
 export interface PlacementGateNode {
   id: string;
   address: string;
@@ -218,10 +229,7 @@ export function placementGate(
   const tooBig = placementMoveTooBig(facts.moveBytes, settings);
   if (tooBig) {
     raise('budget', 'cluster', tooBig.detail);
-  } else if (
-    facts.budget.jobsUsed >= settings.maxMigrationsPerHour ||
-    facts.budget.bytesUsed + facts.moveBytes > settings.maxBytesPerHour
-  ) {
+  } else if (placementBudgetSpent(facts.budget, facts.moveBytes, settings)) {
     raise('budget', 'cluster', PLACEMENT_BUDGET_USED.detail);
   } else if (facts.budget.jobsUsed + facts.moveCount > settings.maxMigrationsPerHour) {
     raise(

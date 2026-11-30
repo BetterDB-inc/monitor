@@ -45,6 +45,7 @@ import {
 import { SYSTEM_PLACEMENT_ACTOR } from './placement-actor';
 import {
   PLACEMENT_BUDGET_USED,
+  placementBudgetSpent,
   placementMoveTooBig,
   type PlacementGateMove,
 } from './placement-gate';
@@ -513,6 +514,17 @@ export class PlacementRunner implements SlotMoveFollower {
         .map((step) => placementMoveTooBig(step.bytesEstimated, policy.settings))
         .find((blocker) => blocker !== null);
       if (tooBig) return { status: 'blocked', blockedBy: 'gate', blockers: [tooBig] };
+      const first = steps[0];
+      if (
+        first &&
+        placementBudgetSpent(
+          await this.budgetOf(seedId, now),
+          first.bytesEstimated,
+          policy.settings,
+        )
+      ) {
+        return { status: 'blocked', blockedBy: 'gate', blockers: [PLACEMENT_BUDGET_USED] };
+      }
       const source = plan.projection.find((row) => row.role === 'source');
       const action: PlacementAction = {
         id,
