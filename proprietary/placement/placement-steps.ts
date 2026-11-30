@@ -306,7 +306,8 @@ export function recoverStep(
     report.complete !== false ||
     [step.sourceNodeId, step.targetNodeId].every((id) => report.jobsReadNodeIds?.includes(id));
   if (!read) {
-    const since = step.job?.unreadSince ?? now;
+    const prior = step.job?.unreadSince;
+    const since = prior !== undefined && prior >= (step.sendingAt ?? -Infinity) ? prior : now;
     if (now - since < REBALANCE_JOB_LISTING_GRACE_MS) {
       return since === step.job?.unreadSince
         ? step

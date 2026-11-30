@@ -580,6 +580,19 @@ describe('recoverStep', () => {
     });
   });
 
+  it('starts the unread grace at this send, not at a try that never reached the server', () => {
+    const unread = report({ complete: false, jobsReadNodeIds: ['t1'] });
+    const retried = {
+      ...sending,
+      job: { state: 'planned', message: 'Could not connect.', unreadSince: NOW - 10 * 60_000 },
+    } as PlacementStep;
+
+    expect(recoverStep(retried, unread, before(), NOW)).toMatchObject({
+      state: 'sending',
+      job: { unreadSince: NOW },
+    });
+  });
+
   it('leaves the step for later when the migrations on its target could not be read', () => {
     const unread = report({ complete: false, jobsReadNodeIds: ['src'] });
 
