@@ -233,12 +233,13 @@ function instanceNotFoundResult(instanceId: string): {
 async function unavailableOrNotFoundResult(
   instanceId: string,
   feature: string,
+  requiresPro = true,
 ): Promise<ReturnType<typeof unavailableResult> | ReturnType<typeof instanceNotFoundResult>> {
   const { instances } = (await apiFetch('/mcp/instances')) as {
     instances: Array<{ id: string }>;
   };
   return instances.some((inst) => inst.id === instanceId)
-    ? unavailableResult(feature)
+    ? unavailableResult(feature, requiresPro)
     : instanceNotFoundResult(instanceId);
 }
 
@@ -1006,7 +1007,7 @@ server.tool(
         data = await apiFetch(`/mcp/instance/${id}/cluster/slot-migrations`);
       } catch (err) {
         if (err instanceof ApiHttpError && err.status === 404) {
-          return { content: [{ type: 'text' as const, text: `Instance '${id}' not found.` }] };
+          return unavailableOrNotFoundResult(id, 'Slot migration listing', false);
         }
         throw err;
       }
