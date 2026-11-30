@@ -14,10 +14,7 @@ metadata:
   name: betterdb
   type: plugin
   displayName: "BetterDB"
-  description: |
-    Monitoring for Valkey instances in BetterDB Cloud or a self-hosted BetterDB: metrics history,
-    slow commands and COMMANDLOG, clients, ACL log, cluster topology and keyspace analytics.
-    Adds a BetterDB tab to Valkey instances; an in-cluster agent streams every node, read-only.
+  description: "Monitoring for Valkey instances in BetterDB Cloud or a self-hosted BetterDB: metrics history, slow commands and COMMANDLOG, clients, ACL log, cluster topology and keyspace analytics. Adds a BetterDB tab to Valkey instances; an in-cluster agent streams every node, read-only."
   categories:
     - monitoring
   keywords:
@@ -34,7 +31,7 @@ metadata:
     - name: "BetterDB"
       email: "hello@betterdb.com"
       github: "BetterDB-inc"
-  icon: ./icon.svg
+  icon: ./icon.png
 
 spec:
   plugin:
@@ -53,7 +50,7 @@ spec:
       channels:
         stable:
           ref: oci://ghcr.io/betterdb-inc/charts/betterdb-openeverest
-          version: "0.1.0"
+          version: "0.1.1"
 
   install:
     helm:
