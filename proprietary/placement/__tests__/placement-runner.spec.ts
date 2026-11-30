@@ -400,6 +400,25 @@ describe('PlacementRunner', () => {
     expect(await runner().budgetOf('seed')).toEqual({ jobsUsed: 1, bytesUsed: 5000 });
   });
 
+  it('cancels the node when a cancel lands while MIGRATESLOTS is on its way', async () => {
+    const other = new FakePort();
+    const answers: string[] = [];
+    port.reply = async () => {
+      answers.push((await runner(other).cancelSource('seed-a', 'src', ACTOR)).status);
+      return { status: 'sent' };
+    };
+
+    await runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+
+    expect(answers).toEqual(['cancelling']);
+    expect(other.cancels).toEqual(['src']);
+    expect(port.cancels).toEqual(['src']);
+    const stored = await store.getPlacementAction('action-1');
+    expect(stored?.steps[0]).toMatchObject({ state: 'running' });
+    expect(stored?.steps[0].cancelAcceptedAt).not.toBeNull();
+    expect(stored?.steps[1].state).toBe('cancelled');
+  });
+
   it('records a reply error as a failed action with the server reply', async () => {
     port.reply = async () => ({ status: 'reply_error', message: 'ERR slots busy' });
 

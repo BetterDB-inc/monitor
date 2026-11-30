@@ -662,12 +662,43 @@ export class PlacementRunner implements SlotMoveFollower {
       job: { state: 'starting' },
     });
     if (running) current = this.withStep(current, running);
+    if (running && running.cancelRequestedAt !== null) {
+      current = await this.cancelAfterSend(current, running, read.connectionId, source);
+    }
     current = await this.raiseEvent(current, read.connectionId, running ?? claimed);
     if (call.status === 'maybe_sent') {
       this.port.refusePlan(read.connectionId, step.sourceNodeId);
       return { status: 'refused', message: call.message };
     }
     return { status: 'started', run: view() };
+  }
+
+  private async cancelAfterSend(
+    entry: Entry,
+    step: PlacementStep,
+    connectionId: string,
+    source: SlotMoveNode,
+  ): Promise<Entry> {
+    const call = await this.port.cancelSlotMigrations(connectionId, source);
+    this.port.slotMoveEnded(connectionId);
+    this.followedAt.delete(entry.action.connectionId);
+    let current = entry;
+    if (call.status === 'sent' || call.status === 'maybe_sent') {
+      if (step.cancelAcceptedAt === null) {
+        const accepted = await this.store.updatePlacementStep(
+          entry.action.id,
+          step.index,
+          LIVE_STEP,
+          { cancelAcceptedAt: this.now() },
+        );
+        if (accepted) current = this.withStep(current, accepted);
+      }
+    } else {
+      this.warn(
+        `Could not cancel step ${step.index} of placement action ${entry.action.id} after its send: ${call.message}`,
+      );
+    }
+    return (await this.cancelPlanned(current, NOT_SENT.aborted)).entry;
   }
 
   private async overBudget(
