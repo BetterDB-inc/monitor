@@ -188,7 +188,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   onModuleInit(): void {
     this.anomaly.setRebalancePolicyResolver((seedId) => this.rebalancePolicyFor(seedId));
     this.runner.setGate(
-      async (action, step) =>
+      async (action, step, policy) =>
         this.gateFor(
           action.connectionId,
           {
@@ -199,9 +199,12 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
             moves: [{ targetShardId: step.targetNodeId, ranges: step.ranges }],
           },
           action.modeAtCreation === 'auto' ? 'auto' : 'approve',
-          { actionId: action.id, policy: await this.storedSettingsOf(action.connectionId) },
+          {
+            actionId: action.id,
+            policy: policy ?? (await this.storedSettingsOf(action.connectionId)),
+          },
         ),
-      async (seedId) => (await this.storedSettingsOf(seedId)).settings,
+      (seedId) => this.storedSettingsOf(seedId),
     );
     this.anomaly.setClusterNodesObserver((connectionId, nodes, at) =>
       this.observeEpochs(connectionId, nodes, at),

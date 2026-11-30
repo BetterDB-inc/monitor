@@ -2,6 +2,7 @@ import {
   defaultPlacementSettings,
   type PlacementAction,
   type PlacementGateResult,
+  type PlacementSettings,
   type PlacementStep,
 } from '@betterdb/shared';
 import type { ActivityInput } from '@app/activity/activity.service';
@@ -65,6 +66,12 @@ const node = (id: string, slots: number[][]): SlotMoveNode => ({
 
 const empty = (): RunReport => ({ jobViews: [], finishedJobs: [], failed: [] });
 
+const storedPolicy = (settings: Partial<PlacementSettings> = {}) => ({
+  settings: { ...defaultPlacementSettings(), ...settings },
+  version: 1,
+  invalid: null,
+});
+
 class FakePort implements SlotMovePort {
   plans = new Map<string, RebalancePlan>();
   nodes: SlotMoveNode[] = [
@@ -81,6 +88,7 @@ class FakePort implements SlotMovePort {
   ended: string[] = [];
   raised: Array<{ connectionId: string; actionId: string; step: number }> = [];
   resolved: string[][] = [];
+  endedActions: string[] = [];
 
   seedOf(connectionId: string) {
     return connectionId.startsWith('seed') ? 'seed' : connectionId;
@@ -131,7 +139,8 @@ class FakePort implements SlotMovePort {
     return `event-${this.raised.length}`;
   }
   async placementActionEnded(action: PlacementAction) {
-    this.resolved.push(action.anomalyEventIds);
+    this.endedActions.push(action.id);
+    if (action.anomalyEventIds.length > 0) this.resolved.push(action.anomalyEventIds);
   }
 }
 
@@ -430,7 +439,7 @@ describe('PlacementRunner', () => {
       const one = runner();
       one.setGate(
         async () => ({ allowed: true, blockers: [], warnings: [] }),
-        async () => defaultPlacementSettings(),
+        async () => storedPolicy(),
       );
       await one.run('seed-a', 'src', confirmed(), ACTOR, tight);
       port.report = {
@@ -454,24 +463,154 @@ describe('PlacementRunner', () => {
     });
   });
 
-  it('counts the bytes of the claimed step against the hourly byte limit', async () => {
-    port.plans.set('src', plan('src', ['t1']));
-    port.plans.set('t2', plan('t2', ['t3']));
+  describe('when another runner sends after the first step was stored', () => {
     const capped = (maxBytesPerHour: number) => ({
       ...POLICY,
       settings: { ...defaultPlacementSettings(), maxBytesPerHour },
     });
-    await runner().run('seed-a', 'src', confirmed(), ACTOR, capped(9_000));
+    let other: FakePort;
 
-    expect((await runner().run('seed-a', 't2', confirmed('t2'), ACTOR, capped(9_999))).status).toBe(
-      'blocked',
-    );
+    beforeEach(() => {
+      port.plans.set('src', plan('src', ['t1']));
+      port.plans.set('t2', plan('t2', ['t3']));
+      other = new FakePort();
+      other.plans = port.plans;
+      const create = store.createPlacementAction.bind(store);
+      jest.spyOn(store, 'createPlacementAction').mockImplementationOnce(async (action, steps) => {
+        const first = await runner(other).run(
+          'seed-a',
+          'src',
+          confirmed(),
+          ACTOR,
+          capped(action.settingsSnapshot.maxBytesPerHour),
+        );
+        expect(first.status).toBe('started');
+        return create(action, steps);
+      });
+    });
+
+    it('claims a step whose bytes take the hour over the byte cap and gives it back unsent', async () => {
+      const claims = jest.spyOn(store, 'claimPlacementStep');
+
+      const second = await runner().run('seed-a', 't2', confirmed('t2'), ACTOR, capped(9_999));
+
+      expect(second.status).toBe('blocked');
+      expect(claims.mock.calls.map(([id]) => id)).toEqual(['action-2', 'action-1']);
+      expect(port.sends).toHaveLength(0);
+      expect(other.sends).toHaveLength(1);
+      expect((await store.getPlacementAction('action-1'))?.action.state).toBe('expired');
+    });
+
+    it('sends a step whose bytes fill the byte cap exactly', async () => {
+      const second = await runner().run('seed-a', 't2', confirmed('t2'), ACTOR, capped(10_000));
+
+      expect(second.status).toBe('started');
+      expect(port.sends).toHaveLength(1);
+      expect(other.sends).toHaveLength(1);
+    });
+  });
+
+  it('answers started when the reply to MIGRATESLOTS is lost and storing what follows throws', async () => {
+    port.reply = async () => ({
+      status: 'maybe_sent',
+      message: 'The connection closed; the migration may still have started',
+    });
+    port.slotMoveStarted = () => {
+      throw new Error('boom');
+    };
+
+    const result = await runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+
+    expect(result.status).toBe('started');
     expect(port.sends).toHaveLength(1);
-    port.plans.set('t3', plan('t3', ['t2']));
-    expect(
-      (await runner().run('seed-a', 't3', confirmed('t3'), ACTOR, capped(10_000))).status,
-    ).toBe('started');
-    expect(port.sends).toHaveLength(2);
+  });
+
+  it('checks a later step again when another runner dropped the step this runner checked', async () => {
+    port.plans.set('src', plan('src', ['t1', 't2', 't3']));
+    const one = runner();
+    await one.run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+    port.report = empty();
+    port.nodes = port.nodes.map((each) =>
+      each.id === 't1' ? { ...each, slots: [...each.slots, [0, 9]] } : each,
+    );
+    now += 10_000;
+    await one.followRuns('seed-a');
+    now += PLACEMENT_STEP_PAUSE_MS;
+    const checked: number[] = [];
+    const allowed = { allowed: true, blockers: [], warnings: [] };
+    one.setGate(async (action, step) => {
+      checked.push(step.index);
+      if (step.index === 1) {
+        await store.updatePlacementStep(action.id, 1, ['planned'], {
+          state: 'cancelled',
+          job: { state: 'cancelled', message: 'Dropped by another runner.' },
+          endedAt: now,
+        });
+        const decisions = (await store.getPlacementAction(action.id))!.action.gateDecisions;
+        await store.transitionPlacementAction(
+          action.id,
+          ['running'],
+          {
+            state: 'running',
+            gateDecisions: [...decisions, { at: now, stepIndex: 1, result: allowed }],
+          },
+          { gateDecisions: decisions.length },
+        );
+      }
+      return allowed;
+    });
+
+    await one.tick();
+    expect(port.sends.map((sent) => sent.targetNodeId)).toEqual(['t1']);
+
+    now += MINUTE;
+    await one.tick();
+    expect(checked).toEqual([1, 2]);
+    expect(port.sends.map((sent) => sent.targetNodeId)).toEqual(['t1', 't3']);
+  });
+
+  it('keeps the poll going when following a live step cannot read storage', async () => {
+    const one = runner();
+    await one.run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+    jest.spyOn(store, 'listOpenPlacementActions').mockRejectedValueOnce(new Error('storage down'));
+
+    await expect(one.followOnPoll('seed-a', {})).resolves.toBeUndefined();
+    expect(warnings.join('\n')).toContain('storage down');
+  });
+
+  it('ends the open actions of a removed connection on a later tick when storage failed at removal', async () => {
+    const one = runner();
+    await one.run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+    jest.spyOn(store, 'listOpenPlacementActions').mockRejectedValueOnce(new Error('storage down'));
+
+    await one.connectionRemoved('seed');
+    expect((await store.getPlacementAction('action-1'))?.action.state).toBe('running');
+
+    port.knows = () => false;
+    await one.tick();
+
+    expect((await store.getPlacementAction('action-1'))?.action).toMatchObject({
+      state: 'failed',
+      message: 'The connection was removed while this action was open.',
+    });
+    expect(port.sends).toHaveLength(1);
+  });
+
+  it('closes the event of an action whose stored link was lost in a restart', async () => {
+    const transition = store.transitionPlacementAction.bind(store);
+    const spy = jest
+      .spyOn(store, 'transitionPlacementAction')
+      .mockImplementation(async (id, from, patch, expect) => {
+        if (patch.anomalyEventIds) throw new Error('disk full');
+        return transition(id, from, patch, expect);
+      });
+    await runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+    spy.mockRestore();
+    const restarted = new FakePort();
+
+    await runner(restarted).connectionRemoved('seed');
+
+    expect(restarted.endedActions).toEqual(['action-1']);
   });
 
   it('refuses up front a move whose bytes alone are more than an hour allows', async () => {
@@ -662,6 +801,32 @@ describe('PlacementRunner', () => {
     expect(failedOver.sends).toHaveLength(0);
   });
 
+  it('leaves a step another runner claimed again while recovery read the cluster', async () => {
+    port.reply = () => new Promise(() => {});
+    void runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+    await new Promise((resolve) => setImmediate(resolve));
+    now += 2 * MINUTE;
+    const restarted = new FakePort();
+    restarted.readSlotMoves = async () => {
+      await store.updatePlacementStep('action-1', 0, ['sending'], {
+        state: 'planned',
+        sendingAt: null,
+        jobsBefore: null,
+        claimOrder: null,
+      });
+      await store.claimPlacementStep('action-1', 0, { jobsBefore: [], sendingAt: now });
+      return { report: empty(), nodes: restarted.nodes };
+    };
+
+    await runner(restarted).recover();
+
+    expect((await store.getPlacementAction('action-1'))?.steps[0]).toMatchObject({
+      state: 'sending',
+      sendingAt: now,
+      claimOrder: 2,
+    });
+  });
+
   it('expires a running action whose gate stays closed 30 minutes before any step moved', async () => {
     await runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY);
     await store.updatePlacementStep('action-1', 0, null, {
@@ -711,22 +876,27 @@ describe('PlacementRunner', () => {
       expect(port.sends).toHaveLength(0);
     });
 
-    it('gives back the claim and ends the action when the budget read throws', async () => {
+    it('gives back the claim and expires the action when the budget recount cannot be read', async () => {
       const read = store.placementStepsSince.bind(store);
       jest
         .spyOn(store, 'placementStepsSince')
         .mockImplementationOnce(read)
         .mockImplementationOnce(async () => Promise.reject(new Error('timed out')));
 
-      await expect(runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY)).rejects.toThrow(
-        'timed out',
-      );
+      await expect(runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY)).resolves.toEqual({
+        status: 'blocked',
+        blockedBy: 'gate',
+        blockers: [
+          { kind: 'unknown', scope: 'cluster', detail: 'Could not read the hourly budget.' },
+        ],
+      });
 
       const stored = await store.getPlacementAction('action-1');
       expect(stored?.action).toMatchObject({
-        state: 'failed',
-        message: 'Could not start: timed out',
+        state: 'expired',
+        message: 'Could not read the hourly budget.',
       });
+      expect(warnings.join('\n')).toContain('timed out');
       expect(stored?.steps.map((step) => [step.state, step.sendingAt])).toEqual([
         ['cancelled', null],
         ['cancelled', null],
@@ -1151,7 +1321,7 @@ describe('PlacementRunner', () => {
       let calls = 0;
       one.setGate(
         async () => (calls++ === 0 ? { allowed: true, blockers: [], warnings: [] } : closed),
-        async () => ({ ...defaultPlacementSettings(), maxMigrationsPerHour: 1 }),
+        async () => storedPolicy({ maxMigrationsPerHour: 1 }),
       );
       finishStep('t1', [[0, 9]]);
       now += 10_000;
@@ -1178,7 +1348,7 @@ describe('PlacementRunner', () => {
     it('times out a later step whose claim is given back on every tick while the gate allows it', async () => {
       one.setGate(
         async () => ({ allowed: true, blockers: [], warnings: [] }),
-        async () => ({ ...defaultPlacementSettings(), maxBytesPerHour: 9_999 }),
+        async () => storedPolicy({ maxBytesPerHour: 9_999 }),
       );
       await passPause();
 
@@ -1201,6 +1371,56 @@ describe('PlacementRunner', () => {
       expect(stored?.action.state).toBe('verifying');
       expect(stored?.steps.map((step) => step.state)).toEqual(['done', 'cancelled']);
       expect(port.sends).toHaveLength(1);
+    });
+
+    it('records an unreadable budget recount as a blocker, so the step times out', async () => {
+      await passPause();
+      jest
+        .spyOn(store, 'placementStepsSince')
+        .mockRejectedValue(new Error('budget read timed out'));
+
+      await one.tick();
+
+      let stored = await store.getPlacementAction('action-1');
+      expect(port.sends).toHaveLength(1);
+      expect(stored?.steps[1]).toMatchObject({ state: 'planned', sendingAt: null });
+      expect(stored?.action.gateDecisions.at(-1)).toMatchObject({
+        stepIndex: 1,
+        givenBack: true,
+        result: {
+          allowed: false,
+          blockers: [
+            { kind: 'unknown', scope: 'cluster', detail: 'Could not read the hourly budget.' },
+          ],
+        },
+      });
+      expect(warnings.join('\n')).toContain('budget read timed out');
+
+      now += PLACEMENT_STEP_BLOCKED_MS;
+      await one.tick();
+
+      stored = await store.getPlacementAction('action-1');
+      expect(stored?.action.state).toBe('verifying');
+      expect(stored?.steps.map((step) => step.state)).toEqual(['done', 'cancelled']);
+    });
+
+    it('runs the gate and the budget recount on one read of the policy', async () => {
+      const policies = [
+        storedPolicy({ maxBytesPerHour: 10_000 }),
+        storedPolicy({ maxBytesPerHour: 5_000 }),
+      ];
+      const gate = jest.fn(async () => ({ allowed: true, blockers: [], warnings: [] }));
+      one.setGate(gate, async () => policies.shift() ?? storedPolicy());
+      await passPause();
+
+      await one.tick();
+
+      expect(gate).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 'action-1' }),
+        expect.objectContaining({ index: 1 }),
+        expect.objectContaining({ settings: expect.objectContaining({ maxBytesPerHour: 10_000 }) }),
+      );
+      expect(port.sends).toHaveLength(2);
     });
 
     it('cancels the steps left when the gate stays closed for 30 minutes', async () => {

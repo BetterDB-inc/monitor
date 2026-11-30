@@ -22,7 +22,7 @@ import type { ServedHotShardDetail } from '../../anomaly-detection/hot-shard-det
 import type { RebalanceNoPlan, RebalancePlan } from '../../anomaly-detection/rebalance-planner';
 import type { PlacementNodeFacts } from '../placement-facts';
 import type { PlacementGateSignal } from '../placement-gate';
-import type { PlacementLimitsOf, PlacementStepGate } from '../placement-runner';
+import type { PlacementPolicyOf, PlacementStepGate } from '../placement-runner';
 import type { PlacementAction, PlacementStep } from '@betterdb/shared';
 
 const valkey9 = { dbType: 'valkey' as const, version: '9.0.0' };
@@ -714,14 +714,14 @@ describe('PlacementService', () => {
       ) => Promise<unknown>;
       const limitsOf = runner.setGate.mock.calls.at(-1)?.[1] as (
         seedId: string,
-      ) => Promise<{ excludedSlots: readonly number[] }>;
+      ) => Promise<{ settings: { excludedSlots: readonly number[] } }>;
       await resolve('seed');
       await storage.savePlacementSettings(
         { connectionId: 'seed', settings: tighter, updatedAt: 2, modeIfNew: 'observe' },
         0,
       );
 
-      expect((await limitsOf('seed')).excludedSlots).toEqual([7]);
+      expect((await limitsOf('seed')).settings.excludedSlots).toEqual([7]);
     });
 
     it('holds the planner when the cached policy is old and the storage cannot be read', async () => {
@@ -1117,14 +1117,13 @@ describe('PlacementService', () => {
           },
           0,
         );
-        const [, limitsOf] = runner.setGate.mock.calls[0] as unknown as [
+        const [, policyOf] = runner.setGate.mock.calls[0] as unknown as [
           PlacementStepGate,
-          PlacementLimitsOf,
+          PlacementPolicyOf,
         ];
 
-        await expect(limitsOf('seed')).resolves.toMatchObject({
-          maxMigrationsPerHour: 7,
-          maxBytesPerHour: 9,
+        await expect(policyOf('seed')).resolves.toMatchObject({
+          settings: { maxMigrationsPerHour: 7, maxBytesPerHour: 9 },
         });
       });
 
