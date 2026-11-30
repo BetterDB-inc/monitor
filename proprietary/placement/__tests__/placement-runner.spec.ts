@@ -122,9 +122,9 @@ class FakePort implements SlotMovePort {
     this.sends.push({ source: source.id, ...sent });
     return this.reply();
   }
-  async cancelSlotMigrations(_connectionId: string, source: SlotMoveNode) {
+  async cancelSlotMigrations(_connectionId: string, source: SlotMoveNode): Promise<SlotMoveCall> {
     this.cancels.push(source.id);
-    return { status: 'sent' as const };
+    return { status: 'sent' };
   }
   refusePlan() {}
   cancelBlocker() {
@@ -907,6 +907,42 @@ describe('PlacementRunner', () => {
     expect((await store.getPlacementAction('action-1'))?.action.state).toBe('failed');
     expect(second.status).toBe('started');
     expect(await runner().budgetOf('seed')).toEqual({ jobsUsed: 1, bytesUsed: 5000 });
+  });
+
+  it('holds a step whose cancel is unanswered, so a refused cancel leaves the action running', async () => {
+    const one = runner();
+    await one.run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+    const held: { reply?: (call: SlotMoveCall) => void } = {};
+    port.cancelSlotMigrations = async (_connectionId, source) => {
+      port.cancels.push(source.id);
+      return new Promise<SlotMoveCall>((resolve) => {
+        held.reply = resolve;
+      });
+    };
+    const cancelling = one.cancelSource('seed-a', 'src', ACTOR);
+    for (let i = 0; i < 20 && !held.reply; i += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    const other = new FakePort();
+    other.nodes = port.nodes.map((each) =>
+      each.id === 't1' ? { ...each, slots: [...each.slots, [0, 9]] } : each,
+    );
+    now += 5_000;
+    await runner(other).followRuns('seed-a');
+    expect((await store.getPlacementAction('action-1'))?.steps[0].state).toBe('running');
+
+    held.reply?.({ status: 'reply_error', message: 'ERR refused' });
+    await expect(cancelling).resolves.toMatchObject({ status: 'refused' });
+
+    const stored = await store.getPlacementAction('action-1');
+    expect(stored?.action.state).toBe('running');
+    expect(stored?.steps.map((step) => step.state)).toEqual(['running', 'planned']);
+    expect(stored?.steps[0].cancelRequestedAt).toBeNull();
+
+    now += 5_000;
+    await runner(other).followRuns('seed-a');
+    expect((await store.getPlacementAction('action-1'))?.steps[0].state).toBe('done');
+    expect((await store.getPlacementAction('action-1'))?.action.state).toBe('running');
   });
 
   it('cancels the node when a cancel lands while MIGRATESLOTS is on its way', async () => {
