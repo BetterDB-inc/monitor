@@ -253,6 +253,7 @@ export class PlacementRunner implements SlotMoveFollower {
   private gate: PlacementStepGate | null = null;
   private policyOf: PlacementPolicyOf | null = null;
   private readonly removed = new Set<string>();
+  private readonly closing = new Map<string, string | undefined>();
   private readonly cache = new Map<string, Map<string, Entry>>();
   private readonly followedAt = new Map<string, number>();
   private readonly recentSteps = new Map<string, PlacementStep[]>();
@@ -338,21 +339,40 @@ export class PlacementRunner implements SlotMoveFollower {
       this.warn(`Could not store the event of placement action ${id}`);
     } catch (err) {
       this.warn(`Could not store the event of placement action ${id}: ${errorText(err)}`);
+      this.closing.set(id, eventId);
+      await this.closeIfEnded(id);
+      return current;
     }
     if (TERMINAL_ACTION.has(current.action.state)) await this.closeEvents(current.action);
     return current;
   }
 
   private async closeEvents(action: PlacementAction): Promise<void> {
-    const unsaved = this.unsavedEvents.get(action.id);
+    const unsaved = this.unsavedEvents.get(action.id) ?? this.closing.get(action.id);
     this.unsavedEvents.delete(action.id);
     const anomalyEventIds =
       unsaved === undefined || action.anomalyEventIds.includes(unsaved)
         ? action.anomalyEventIds
         : [...action.anomalyEventIds, unsaved];
-    await this.port.placementActionEnded({ ...action, anomalyEventIds }).catch((err: unknown) => {
+    try {
+      await this.port.placementActionEnded({ ...action, anomalyEventIds });
+      this.closing.delete(action.id);
+    } catch (err) {
+      this.closing.set(action.id, unsaved);
       this.warn(`Could not close the event of placement action ${action.id}: ${errorText(err)}`);
-    });
+    }
+  }
+
+  private async closeIfEnded(actionId: string): Promise<void> {
+    let read: { action: PlacementAction } | null;
+    try {
+      read = await this.store.getPlacementAction(actionId);
+    } catch (err) {
+      this.warn(`Could not read placement action ${actionId}: ${errorText(err)}`);
+      return;
+    }
+    if (read && TERMINAL_ACTION.has(read.action.state)) await this.closeEvents(read.action);
+    else this.closing.delete(actionId);
   }
 
   setGate(gate: PlacementStepGate | null, policyOf: PlacementPolicyOf | null = null): void {
@@ -528,15 +548,17 @@ export class PlacementRunner implements SlotMoveFollower {
         .find((blocker) => blocker !== null);
       if (tooBig) return { status: 'blocked', blockedBy: 'gate', blockers: [tooBig] };
       const first = steps[0];
-      if (
-        first &&
-        placementBudgetSpent(
-          await this.budgetOf(seedId, now),
-          first.bytesEstimated,
-          policy.settings,
-        )
-      ) {
-        return { status: 'blocked', blockedBy: 'gate', blockers: [PLACEMENT_BUDGET_USED] };
+      if (first) {
+        let budget: { jobsUsed: number; bytesUsed: number };
+        try {
+          budget = await this.budgetOf(seedId, now);
+        } catch (err) {
+          this.warn(`Could not read the hourly budget of ${seedId}: ${errorText(err)}`);
+          return { status: 'blocked', blockedBy: 'gate', blockers: [BUDGET_UNREADABLE] };
+        }
+        if (placementBudgetSpent(budget, first.bytesEstimated, policy.settings)) {
+          return { status: 'blocked', blockedBy: 'gate', blockers: [PLACEMENT_BUDGET_USED] };
+        }
       }
       const source = plan.projection.find((row) => row.role === 'source');
       const action: PlacementAction = {
@@ -683,7 +705,6 @@ export class PlacementRunner implements SlotMoveFollower {
         state: 'planned',
         sendingAt: null,
         jobsBefore: null,
-        claimOrder: null,
       });
       if (back) current = this.withStep(current, back);
     };
@@ -972,6 +993,17 @@ export class PlacementRunner implements SlotMoveFollower {
     return written ? this.withStep(entry, written) : this.reread(entry);
   }
 
+  private async reportRecoveredStart(
+    entry: Entry,
+    before: PlacementStep,
+    connectionId: string,
+  ): Promise<void> {
+    if (before.state !== 'sending') return;
+    const after = entry.steps.find((each) => each.index === before.index);
+    if (!after || (after.state !== 'running' && after.state !== 'done')) return;
+    await this.raiseEvent(entry, connectionId, after);
+  }
+
   async followOnPoll(
     connectionId: string,
     read: { report?: RunReport; nodes?: readonly RunNode[] },
@@ -1036,6 +1068,7 @@ export class PlacementRunner implements SlotMoveFollower {
                 : latest
               : followStep(latest, read.report, nodes, this.now());
           const written = await this.patchStep(current, latest, next, [latest.state]);
+          await this.reportRecoveredStart(written, latest, options.connectionId ?? seedId);
           const after = written.steps.find((each) => each.index === step.index);
           if (after && !LIVE_STEP.includes(after.state)) {
             this.port.slotMoveEnded(options.connectionId ?? seedId);
@@ -1317,6 +1350,7 @@ export class PlacementRunner implements SlotMoveFollower {
       this.warn(`The placement runner could not list the open actions: ${errorText(err)}`);
       return;
     }
+    for (const actionId of [...this.closing.keys()]) await this.closeIfEnded(actionId);
     for (const connectionId of [...this.removed]) {
       if (this.port.knows(connectionId)) this.removed.delete(connectionId);
       else await this.endRemoved(connectionId);
@@ -1534,9 +1568,13 @@ export class PlacementRunner implements SlotMoveFollower {
         const read = await this.port.readSlotMoves(seedId);
         for (const { entry, step } of pending) {
           const current = this.entryOf(seedId, entry.action.id);
-          await this.patchStep(current, step, recoverStep(step, read.report, read.nodes, now), [
-            step.state,
-          ]);
+          const written = await this.patchStep(
+            current,
+            step,
+            recoverStep(step, read.report, read.nodes, now),
+            [step.state],
+          );
+          await this.reportRecoveredStart(written, step, seedId);
         }
       }
     } catch (err) {

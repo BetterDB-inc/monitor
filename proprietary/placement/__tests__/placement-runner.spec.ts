@@ -613,6 +613,59 @@ describe('PlacementRunner', () => {
     expect(restarted.endedActions).toEqual(['action-1']);
   });
 
+  it('closes the saved event when the link write throws after another runner ended the action', async () => {
+    const transition = store.transitionPlacementAction.bind(store);
+    jest
+      .spyOn(store, 'transitionPlacementAction')
+      .mockImplementation(async (id, from, patch, expect) => {
+        if (patch.anomalyEventIds) {
+          await transition(id, ['running'], { state: 'failed', message: 'Ended elsewhere.' });
+          throw new Error('disk full');
+        }
+        return transition(id, from, patch, expect);
+      });
+
+    await runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+
+    expect((await store.getPlacementAction('action-1'))?.action.state).toBe('failed');
+    expect(port.resolved).toEqual([['event-1']]);
+  });
+
+  it('asks again on a later tick to close the events of an action when closing them failed', async () => {
+    port.plans.set('src', plan('src', ['t1']));
+    const one = runner();
+    await one.run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+    const close = port.placementActionEnded.bind(port);
+    port.placementActionEnded = jest
+      .fn()
+      .mockRejectedValueOnce(new Error('storage down'))
+      .mockImplementation(close);
+    await one.connectionRemoved('seed');
+    expect(port.resolved).toEqual([]);
+
+    await one.tick();
+
+    expect(port.resolved).toEqual([['event-1']]);
+    expect(warnings.join('\n')).toContain('storage down');
+  });
+
+  it('blocks a run with an unknown blocker when the budget cannot be read before storing it', async () => {
+    jest
+      .spyOn(store, 'placementStepsSince')
+      .mockRejectedValueOnce(new Error('budget read timed out'));
+
+    await expect(runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY)).resolves.toEqual({
+      status: 'blocked',
+      blockedBy: 'gate',
+      blockers: [
+        { kind: 'unknown', scope: 'cluster', detail: 'Could not read the hourly budget.' },
+      ],
+    });
+    expect(await store.getPlacementAction('action-1')).toBeNull();
+    expect(port.sends).toHaveLength(0);
+    expect(warnings.join('\n')).toContain('budget read timed out');
+  });
+
   it('refuses up front a move whose bytes alone are more than an hour allows', async () => {
     const result = await runner().run('seed-a', 'src', confirmed(), ACTOR, {
       ...POLICY,
@@ -767,6 +820,8 @@ describe('PlacementRunner', () => {
     expect(stored?.action.state).toBe('running');
     expect(await after.budgetOf('seed')).toEqual({ jobsUsed: 1, bytesUsed: 5000 });
     expect(restarted.sends).toHaveLength(0);
+    expect(restarted.raised).toEqual([{ connectionId: 'seed', actionId: 'action-1', step: 0 }]);
+    expect(stored?.action.anomalyEventIds).toEqual(['event-1']);
   });
 
   it('leaves a sending step alone while it is inside the listing grace', async () => {
@@ -799,6 +854,7 @@ describe('PlacementRunner', () => {
     expect(stored?.steps[0]).toMatchObject({ state: 'failed', job: { state: 'unknown' } });
     expect(stored?.action.state).toBe('failed');
     expect(failedOver.sends).toHaveLength(0);
+    expect(failedOver.raised).toEqual([]);
   });
 
   it('leaves a step another runner claimed again while recovery read the cluster', async () => {
@@ -1402,6 +1458,25 @@ describe('PlacementRunner', () => {
       stored = await store.getPlacementAction('action-1');
       expect(stored?.action.state).toBe('verifying');
       expect(stored?.steps.map((step) => step.state)).toEqual(['done', 'cancelled']);
+    });
+
+    it('keeps the claim order of a step it gives back, so the next claim gets a new one', async () => {
+      await passPause();
+      jest
+        .spyOn(store, 'placementStepsSince')
+        .mockRejectedValueOnce(new Error('budget read timed out'));
+
+      await one.tick();
+      const given = (await store.getPlacementAction('action-1'))?.steps[1];
+      expect(given).toMatchObject({ state: 'planned', sendingAt: null });
+      expect(given?.claimOrder).toEqual(expect.any(Number));
+
+      now += MINUTE;
+      await one.tick();
+
+      const claimed = (await store.getPlacementAction('action-1'))?.steps[1];
+      expect(claimed?.state).toBe('running');
+      expect(claimed?.claimOrder).toBeGreaterThan(given?.claimOrder ?? Infinity);
     });
 
     it('runs the gate and the budget recount on one read of the policy', async () => {

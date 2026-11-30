@@ -689,12 +689,9 @@ describe.each([
   it('updates a claimed step only while it holds the claim it was read with', async () => {
     await storage.createPlacementAction(action('a1'), [step('a1', 0)]);
     const first = await storage.claimPlacementStep('a1', 0, { jobsBefore: null, sendingAt: 10 });
-    await storage.updatePlacementStep('a1', 0, ['sending'], {
-      state: 'planned',
-      sendingAt: null,
-      claimOrder: null,
-    });
+    await storage.updatePlacementStep('a1', 0, ['sending'], { state: 'planned', sendingAt: null });
     const again = await storage.claimPlacementStep('a1', 0, { jobsBefore: null, sendingAt: 20 });
+    expect(again?.claimOrder).toBeGreaterThan(first?.claimOrder ?? Infinity);
 
     expect(
       await storage.updatePlacementStep(
