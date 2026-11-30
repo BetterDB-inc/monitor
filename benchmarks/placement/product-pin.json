@@ -1,5 +1,5 @@
 {
-  "commit": "12d627ff",
+  "commit": "dfe5888d",
   "files": {
     "apps/api/src/cluster/shard-load.ts": "d984d27ee33c32feec820cc29e11092fa65abc3bdb21407582fd5bd54b96d2e6",
     "apps/api/src/monitor/provider-detector.ts": "3aaed64f0e2351d973cb864b3e058a834d130358fbcb3ad8eb7b93782d34a935",
@@ -13,9 +13,9 @@
     "proprietary/placement/placement-actor.ts": "9c67d861b26de42955932316eeacc104e589335c855215b9decdfc51642ffd5d",
     "proprietary/placement/placement-balance.ts": "36a5947e51ea5840b7b0ce44806d92e4258618ea18e8b967f0e54543fcc94a12",
     "proprietary/placement/placement-facts.ts": "4226d6aab5ce593c407ae6f96ccc06b4aa6b3a2d7b8855d03b5f3e743ffb94d5",
-    "proprietary/placement/placement-gate.ts": "ad78d7277ce674405f30947de6f2bfd419a37ce40bbac5530b5410fedd18b9a4",
+    "proprietary/placement/placement-gate.ts": "f3ff03ba1c6b9de514948c2860631561ead9fe6c8b29a3df6da0c02c721d1920",
     "proprietary/placement/placement-primaries.ts": "af1e4c2fe5a86d29a4acb9b7a374a296520f70fe8a4774af678a309af4785c25",
-    "proprietary/placement/placement-runner.ts": "ba2ceb8cdf22603f4667817689d32d9c7177ff8e85b0fb8631d1fe66d4616d89",
+    "proprietary/placement/placement-runner.ts": "7dfbc7ca59433487ebdc2c11e6f6268a0322972c986f3b0640f420df012acdeb",
     "proprietary/placement/placement-steps.ts": "2e4ce0a408a52c82e1f8d694634ddefa7d762e40cd21012bf0f655d0080f121c",
     "proprietary/placement/placement-support.ts": "7807d67fcc17f44858ce8d5429850f0dec1d55b41c465b9995025f62bca72c77",
     "proprietary/placement/placement-trigger.ts": "7984faae0391e1acee410ed35d091856efca2d6b2805d51e227fb73bbcf0ebcb",
