@@ -154,6 +154,7 @@ describe('stepsOf', () => {
       jobsBefore: null,
       job: null,
       sendingAt: null,
+      claimOrder: null,
     });
   });
 });

@@ -159,6 +159,7 @@ import type {
   PlacementActionState,
   PlacementStep,
   PlacementStepPatch,
+  PlacementStepClaim,
   PlacementStepState,
   PlacementStepRead,
   KvCacheEngineSample,
@@ -1540,6 +1541,7 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
 
   private placementActions = new Map<string, PlacementAction>();
   private placementSteps = new Map<string, PlacementStep[]>();
+  private placementClaims = 0;
   private placementLocks = new Map<string, { actionId: string; acquiredAt: number }>();
 
   async createPlacementAction(
@@ -1686,6 +1688,25 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       index,
       sourceNodeId: current.sourceNodeId,
       targetNodeId: current.targetNodeId,
+    };
+    steps[position] = next;
+    return structuredClone(next);
+  }
+
+  async claimPlacementStep(
+    actionId: string,
+    index: number,
+    claim: PlacementStepClaim,
+  ): Promise<PlacementStep | null> {
+    const steps = this.placementSteps.get(actionId);
+    const position = steps?.findIndex((each) => each.index === index) ?? -1;
+    if (!steps || position < 0 || steps[position].state !== 'planned') return null;
+    this.placementClaims += 1;
+    const next: PlacementStep = {
+      ...steps[position],
+      ...claim,
+      state: 'sending',
+      claimOrder: this.placementClaims,
     };
     steps[position] = next;
     return structuredClone(next);

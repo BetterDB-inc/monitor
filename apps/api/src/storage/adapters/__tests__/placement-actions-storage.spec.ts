@@ -166,6 +166,7 @@ function step(
     slotsMoved: 0,
     slotCpuBefore: 12.5,
     sendingAt: null,
+    claimOrder: null,
     startedAt: null,
     endedAt: null,
     ...overrides,
@@ -659,6 +660,45 @@ describe.each([
     });
     expect((await storage.getPlacementAction('a1'))?.steps).toEqual([cancelled, step('a1', 1)]);
     expect(await storage.updatePlacementStep('a1', 5, null, { keysMoved: 1 })).toBeNull();
+  });
+
+  it('claims a planned step once, ordering each claim after the claims written before it', async () => {
+    await storage.createPlacementAction(action('a1'), [step('a1', 0), step('a1', 1)]);
+    await storage.createPlacementAction(action('b1'), [step('b1', 0)]);
+
+    const first = await storage.claimPlacementStep('a1', 0, { jobsBefore: ['old'], sendingAt: 10 });
+    expect(first).toEqual({
+      ...step('a1', 0),
+      state: 'sending',
+      sendingAt: 10,
+      jobsBefore: ['old'],
+      claimOrder: expect.any(Number),
+    });
+    expect(
+      await storage.claimPlacementStep('a1', 0, { jobsBefore: null, sendingAt: 11 }),
+    ).toBeNull();
+    const second = await storage.claimPlacementStep('b1', 0, { jobsBefore: null, sendingAt: 5 });
+    const third = await storage.claimPlacementStep('a1', 1, { jobsBefore: null, sendingAt: 5 });
+
+    expect(second?.claimOrder).toBeGreaterThan(first?.claimOrder ?? Infinity);
+    expect(third?.claimOrder).toBeGreaterThan(second?.claimOrder ?? Infinity);
+    const since = await storage.placementStepsSince('conn-a', 0);
+    expect(since.find((each) => each.actionId === 'b1')?.claimOrder).toBe(second?.claimOrder);
+  });
+
+  it('gives claims made together distinct orders', async () => {
+    await storage.createPlacementAction(
+      action('a1'),
+      [0, 1, 2, 3, 4].map((index) => step('a1', index)),
+    );
+
+    const claims = await Promise.all(
+      [0, 1, 2, 3, 4].map((index) =>
+        storage.claimPlacementStep('a1', index, { jobsBefore: null, sendingAt: 10 }),
+      ),
+    );
+
+    expect(new Set(claims.map((each) => each?.claimOrder)).size).toBe(5);
   });
 
   it('lists the open actions of every connection', async () => {

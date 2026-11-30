@@ -282,6 +282,7 @@ export interface PlacementGateDecision {
   at: number;
   stepIndex: number | null;
   result: PlacementGateResult;
+  givenBack?: true;
 }
 
 export interface PlacementAction {
@@ -340,6 +341,7 @@ export interface PlacementStep {
   slotsMoved: number;
   slotCpuBefore: number;
   sendingAt: number | null;
+  claimOrder: number | null;
   startedAt: number | null;
   endedAt: number | null;
 }
@@ -364,6 +366,8 @@ export type PlacementActionPatch = Partial<Omit<PlacementAction, 'id' | 'connect
 export type PlacementStepPatch = Partial<
   Omit<PlacementStep, 'actionId' | 'index' | 'sourceNodeId' | 'targetNodeId'>
 >;
+
+export type PlacementStepClaim = Pick<PlacementStep, 'jobsBefore' | 'sendingAt'>;
 
 export interface PlacementStepRead extends PlacementStep {
   sourceShardId: string;

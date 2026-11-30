@@ -1,5 +1,6 @@
 import type {
   PlacementAction,
+  PlacementBlocker,
   PlacementGateDecision,
   PlacementGateResult,
   PlacementMode,
@@ -42,7 +43,11 @@ import {
   type PlacementVerdict,
 } from './placement-steps';
 import { SYSTEM_PLACEMENT_ACTOR } from './placement-actor';
-import { PLACEMENT_BUDGET_USED, type PlacementGateMove } from './placement-gate';
+import {
+  PLACEMENT_BUDGET_USED,
+  placementMoveTooBig,
+  type PlacementGateMove,
+} from './placement-gate';
 
 export type PlacementRunnerStore = Pick<
   StoragePort,
@@ -52,6 +57,7 @@ export type PlacementRunnerStore = Pick<
   | 'listOpenPlacementActions'
   | 'transitionPlacementAction'
   | 'updatePlacementStep'
+  | 'claimPlacementStep'
   | 'freeOrphanedPlacementLocks'
   | 'placementStepsSince'
 >;
@@ -163,7 +169,11 @@ const OPEN_RUN_STATES = new Set(['approved', 'running', 'verifying']);
 const FALLBACK_FOLLOW_MS = 2 * REBALANCE_FOLLOW_MS;
 const TERMINAL_ACTION = new Set(['succeeded', 'failed', 'aborted', 'expired']);
 const STORE_ATTEMPTS = 3;
-const BUDGET_TAKEN = 'Another placement action used the hourly migration budget first.';
+const BUDGET_TAKEN: PlacementBlocker = {
+  kind: 'budget',
+  scope: 'cluster',
+  detail: 'Another placement action used the hourly migration budget first.',
+};
 const NOT_SENT = {
   failed: 'Not sent: the action failed.',
   aborted: 'Cancelled before this step was sent.',
@@ -499,6 +509,10 @@ export class PlacementRunner implements SlotMoveFollower {
       const steps = stepsOf(id, plan, (move: RebalanceMove) =>
         Math.round(move.keyCount * bytesPerKey),
       );
+      const tooBig = steps
+        .map((step) => placementMoveTooBig(step.bytesEstimated, policy.settings))
+        .find((blocker) => blocker !== null);
+      if (tooBig) return { status: 'blocked', blockedBy: 'gate', blockers: [tooBig] };
       const source = plan.projection.find((row) => row.role === 'source');
       const action: PlacementAction = {
         id,
@@ -573,7 +587,7 @@ export class PlacementRunner implements SlotMoveFollower {
     }
     if (!OPEN_RUN_STATES.has(current.action.state)) return result;
     if (result.status === 'blocked' && result.blockedBy === 'gate') {
-      await this.end(current, 'expired', BUDGET_TAKEN);
+      await this.end(current, 'expired', result.blockers?.[0]?.detail ?? BUDGET_TAKEN.detail);
     } else {
       await this.end(current, 'failed', startFailure(result));
     }
@@ -633,8 +647,7 @@ export class PlacementRunner implements SlotMoveFollower {
       await this.dropStep(entry, step, 'The source node is no longer listed.');
       return { status: 'changed', reason: 'source_unhealthy' };
     }
-    const claimed = await this.store.updatePlacementStep(action.id, step.index, ['planned'], {
-      state: 'sending',
+    const claimed = await this.store.claimPlacementStep(action.id, step.index, {
       jobsBefore: read.jobsBefore,
       sendingAt: this.now(),
     });
@@ -645,15 +658,17 @@ export class PlacementRunner implements SlotMoveFollower {
         state: 'planned',
         sendingAt: null,
         jobsBefore: null,
+        claimOrder: null,
       });
       if (back) current = this.withStep(current, back);
     };
     try {
-      if (await this.overBudget(action, claimed, read.limits)) {
+      const overBudget = await this.overBudget(action, claimed, read.limits);
+      if (overBudget) {
         await giveBack();
-        const blocked = { allowed: false, blockers: [PLACEMENT_BUDGET_USED], warnings: [] };
-        await this.recordGate(current, step.index, blocked, this.now());
-        return { status: 'blocked', blockedBy: 'gate', blockers: [PLACEMENT_BUDGET_USED] };
+        const blocked = { allowed: false, blockers: [overBudget], warnings: [] };
+        await this.recordGate(current, step.index, blocked, this.now(), true);
+        return { status: 'blocked', blockedBy: 'gate', blockers: [overBudget] };
       }
       const fresh = await this.store.getPlacementAction(action.id);
       const asked = fresh?.steps.find((each) => each.index === step.index);
@@ -761,7 +776,10 @@ export class PlacementRunner implements SlotMoveFollower {
       .updatePlacementStep(action.id, step.index, ['sending'], {
         state: 'running',
         startedAt: now,
-        job: { state: 'starting' },
+        job:
+          call.status === 'maybe_sent'
+            ? { state: 'starting', message: call.message }
+            : { state: 'starting' },
       })
       .catch((err: unknown) => {
         this.warn(
@@ -770,15 +788,23 @@ export class PlacementRunner implements SlotMoveFollower {
         return null;
       });
     if (running) current = this.withStep(current, running);
-    if (running && running.cancelRequestedAt !== null) {
-      current = await this.cancelAfterSend(current, running, read.connectionId, source);
+    const marked = running ?? (await this.markedStep(current, step.index));
+    if (marked && marked.cancelRequestedAt !== null) {
+      current = await this.cancelAfterSend(current, marked, read.connectionId, source);
     }
     current = await this.raiseEvent(current, read.connectionId, running ?? step);
     if (call.status === 'maybe_sent') {
       this.port.refusePlan(read.connectionId, step.sourceNodeId, plannedMoves(action));
-      return { status: 'refused', message: call.message };
     }
     return { status: 'started', run: view() };
+  }
+
+  private async markedStep(entry: Entry, index: number): Promise<PlacementStep | undefined> {
+    const fresh = await this.store.getPlacementAction(entry.action.id).catch(() => null);
+    const steps = fresh
+      ? this.remember(fresh).steps
+      : this.entryOf(entry.action.connectionId, entry.action.id).steps;
+    return steps.find((each) => each.index === index);
   }
 
   private async cancelAfterSend(
@@ -813,20 +839,30 @@ export class PlacementRunner implements SlotMoveFollower {
     action: PlacementAction,
     claimed: PlacementStep,
     limits: PlacementBudgetLimits,
-  ): Promise<boolean> {
+  ): Promise<PlacementBlocker | null> {
     const now = this.now();
     const steps = await this.store.placementStepsSince(
       action.connectionId,
       now - PLACEMENT_BUDGET_WINDOW_MS,
     );
-    const used = budgetUse(
-      steps.filter((each) => each.actionId !== claimed.actionId || each.index !== claimed.index),
-      now,
+    const before = steps.filter(
+      (each) =>
+        (each.actionId !== claimed.actionId || each.index !== claimed.index) &&
+        (each.claimOrder === null ||
+          claimed.claimOrder === null ||
+          each.claimOrder < claimed.claimOrder),
     );
-    return (
-      used.jobsUsed + 1 > limits.maxMigrationsPerHour ||
-      used.bytesUsed + claimed.bytesEstimated > limits.maxBytesPerHour
-    );
+    const over = (counted: readonly PlacementStep[]) => {
+      const used = budgetUse(counted, now);
+      return (
+        used.jobsUsed + 1 > limits.maxMigrationsPerHour ||
+        used.bytesUsed + claimed.bytesEstimated > limits.maxBytesPerHour
+      );
+    };
+    if (!over(before)) return null;
+    return over(before.filter((each) => each.state !== 'sending'))
+      ? PLACEMENT_BUDGET_USED
+      : BUDGET_TAKEN;
   }
 
   private entryOf(seedId: string, actionId: string): Entry {
@@ -1315,13 +1351,16 @@ export class PlacementRunner implements SlotMoveFollower {
         if (!checked.limits) return;
         const ready = decided.action.state === 'approved' ? await this.start(decided) : decided;
         if (!ready) return;
-        await this.send(ready, move.step, SYSTEM_PLACEMENT_ACTOR, {
+        const sent = await this.send(ready, move.step, SYSTEM_PLACEMENT_ACTOR, {
           connectionId: seedId,
           nodes: read.nodes,
           jobsBefore: jobNamesOf(read.report),
           limits: checked.limits,
           retry: true,
         });
+        if (sent.status === 'blocked' && sent.blockedBy === 'gate') {
+          await this.afterGiveBack(seedId, entry.action.id, sent.blockers ?? [], read.nodes, now);
+        }
         return;
       }
       case 'drop':
@@ -1341,19 +1380,46 @@ export class PlacementRunner implements SlotMoveFollower {
     }
   }
 
+  private async afterGiveBack(
+    seedId: string,
+    actionId: string,
+    blockers: PlacementBlocker[],
+    nodes: readonly SlotMoveNode[],
+    now: number,
+  ): Promise<void> {
+    const current = this.cache.get(seedId)?.get(actionId);
+    if (!current) return;
+    const gate = { allowed: false, blockers, warnings: [] };
+    const move = nextMove(current.action, current.steps, { gate, nodes, now });
+    if (move.kind === 'verify') await this.toVerify(current, move.notSent);
+    if (move.kind === 'expire') await this.end(current, 'expired', move.message);
+  }
+
   private async recordGate(
     entry: Entry,
     stepIndex: number | null,
     gate: PlacementGateResult,
     now: number,
+    givenBack = false,
   ): Promise<Entry> {
-    const decision: PlacementGateDecision = { at: now, stepIndex, result: gate };
+    const decision: PlacementGateDecision = {
+      at: now,
+      stepIndex,
+      result: gate,
+      ...(givenBack ? { givenBack: true as const } : {}),
+    };
     let current = entry;
     for (let attempt = 0; attempt < STORE_ATTEMPTS; attempt += 1) {
       const { state, gateDecisions } = current.action;
       if (state !== 'approved' && state !== 'running') return current;
       const last = gateDecisions.at(-1);
-      if (last && last.stepIndex === stepIndex && sameBlockers(last.result, gate)) return current;
+      if (
+        last &&
+        last.stepIndex === stepIndex &&
+        (sameBlockers(last.result, gate) || (gate.allowed && last.givenBack))
+      ) {
+        return current;
+      }
       const written = await this.store.transitionPlacementAction(
         current.action.id,
         [state],

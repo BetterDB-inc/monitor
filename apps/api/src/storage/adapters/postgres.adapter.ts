@@ -23,6 +23,7 @@ import type {
   PlacementActionState,
   PlacementStep,
   PlacementStepPatch,
+  PlacementStepClaim,
   PlacementStepState,
   PlacementStepRead,
 } from '@betterdb/shared';
@@ -2910,10 +2911,13 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         slots_moved INTEGER NOT NULL,
         slot_cpu_before DOUBLE PRECISION NOT NULL,
         sending_at BIGINT,
+        claim_order BIGINT,
         started_at BIGINT,
         ended_at BIGINT,
         PRIMARY KEY (action_id, step_index)
       );
+
+      ALTER TABLE placement_steps ADD COLUMN IF NOT EXISTS claim_order BIGINT;
 
       CREATE TABLE IF NOT EXISTS placement_locks (
         node_id TEXT PRIMARY KEY,
@@ -5137,6 +5141,34 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       args,
     );
     return result.rowCount === 0 ? null : placementFromRow(PLACEMENT_STEP_COLUMNS, result.rows[0]);
+  }
+
+  async claimPlacementStep(
+    actionId: string,
+    index: number,
+    claim: PlacementStepClaim,
+  ): Promise<PlacementStep | null> {
+    return this.inTransaction(async (client) => {
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext('betterdb.placement-claim:' || current_schema()))`,
+      );
+      const result = await client.query(
+        `UPDATE placement_steps
+         SET state = 'sending', jobs_before = $1, sending_at = $2,
+           claim_order = (SELECT COALESCE(MAX(claim_order), 0) + 1 FROM placement_steps)
+         WHERE action_id = $3 AND step_index = $4 AND state = 'planned'
+         RETURNING *`,
+        [
+          claim.jobsBefore === null ? null : JSON.stringify(claim.jobsBefore),
+          claim.sendingAt,
+          actionId,
+          index,
+        ],
+      );
+      return result.rowCount === 0
+        ? null
+        : placementFromRow(PLACEMENT_STEP_COLUMNS, result.rows[0]);
+    });
   }
 
   async freeOrphanedPlacementLocks(): Promise<number> {

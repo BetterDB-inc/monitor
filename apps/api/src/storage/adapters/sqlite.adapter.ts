@@ -23,6 +23,7 @@ import type {
   PlacementActionState,
   PlacementStep,
   PlacementStepPatch,
+  PlacementStepClaim,
   PlacementStepState,
   PlacementStepRead,
 } from '@betterdb/shared';
@@ -570,6 +571,7 @@ const PLACEMENT_ACTIONS_DDL = `
     slots_moved INTEGER NOT NULL,
     slot_cpu_before REAL NOT NULL,
     sending_at INTEGER,
+    claim_order INTEGER,
     started_at INTEGER,
     ended_at INTEGER,
     PRIMARY KEY (action_id, step_index)
@@ -2894,6 +2896,13 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       ${PLACEMENT_ACTIONS_DDL}
     `);
 
+    const placementStepCols = this.db.prepare('PRAGMA table_info(placement_steps)').all() as {
+      name: string;
+    }[];
+    if (!placementStepCols.some((c) => c.name === 'claim_order')) {
+      this.db.exec('ALTER TABLE placement_steps ADD COLUMN claim_order INTEGER');
+    }
+
     // Idempotent migration for deployments that ran the PR 19 schema before
     // cron support landed.
     const scheduledCols = this.db.prepare('PRAGMA table_info(scheduled_captures)').all() as {
@@ -5155,6 +5164,29 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
          RETURNING *`,
       )
       .get(...set.params, actionId, index, ...(from ?? [])) as Record<string, unknown> | undefined;
+    return row ? placementFromRow(PLACEMENT_STEP_COLUMNS, row) : null;
+  }
+
+  async claimPlacementStep(
+    actionId: string,
+    index: number,
+    claim: PlacementStepClaim,
+  ): Promise<PlacementStep | null> {
+    if (!this.db) throw new Error('Database not initialized');
+    const row = this.db
+      .prepare(
+        `UPDATE placement_steps
+         SET state = 'sending', jobs_before = ?, sending_at = ?,
+           claim_order = (SELECT COALESCE(MAX(claim_order), 0) + 1 FROM placement_steps)
+         WHERE action_id = ? AND step_index = ? AND state = 'planned'
+         RETURNING *`,
+      )
+      .get(
+        claim.jobsBefore === null ? null : JSON.stringify(claim.jobsBefore),
+        claim.sendingAt,
+        actionId,
+        index,
+      ) as Record<string, unknown> | undefined;
     return row ? placementFromRow(PLACEMENT_STEP_COLUMNS, row) : null;
   }
 

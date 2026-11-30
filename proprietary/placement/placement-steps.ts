@@ -72,6 +72,7 @@ export function stepsOf(
     slotsMoved: move.slotCount,
     slotCpuBefore: move.cpuUsecPerSecond,
     sendingAt: null,
+    claimOrder: null,
     startedAt: null,
     endedAt: null,
   }));

@@ -5910,6 +5910,7 @@ describe('AnomalyService', () => {
                   slotsMoved: 2,
                   slotCpuBefore: 0,
                   sendingAt: clock - 20 * 60_000,
+                  claimOrder: null,
                   startedAt: clock - 20 * 60_000,
                   endedAt: clock - 10 * 60_000,
                 },
@@ -6355,9 +6356,18 @@ describe('AnomalyService', () => {
             const budget = (AnomalyService as any).FANOUT_COMMAND_TIMEOUT_MS;
             (AnomalyService as any).FANOUT_COMMAND_TIMEOUT_MS = 20;
             try {
-              expect(await runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toEqual({
-                status: 'refused',
-                message: 'CLUSTER MIGRATESLOTS did not answer within 20ms; the migration may still have started',
+              expect(await runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toMatchObject({
+                status: 'started',
+                run: {
+                  state: 'running',
+                  jobs: [
+                    {
+                      state: 'starting',
+                      message:
+                        'CLUSTER MIGRATESLOTS did not answer within 20ms; the migration may still have started',
+                    },
+                  ],
+                },
               });
             } finally {
               (AnomalyService as any).FANOUT_COMMAND_TIMEOUT_MS = budget;
@@ -6377,10 +6387,18 @@ describe('AnomalyService', () => {
             const { source } = await planned();
             source.call.mockRejectedValueOnce(new Error('Connection is closed.'));
 
-            expect(await runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toEqual({
-              status: 'refused',
-              message:
-                'The connection to the hot shard closed after CLUSTER MIGRATESLOTS was sent (Connection is closed.); the migration may still have started',
+            expect(await runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toMatchObject({
+              status: 'started',
+              run: {
+                state: 'running',
+                jobs: [
+                  {
+                    state: 'starting',
+                    message:
+                      'The connection to the hot shard closed after CLUSTER MIGRATESLOTS was sent (Connection is closed.); the migration may still have started',
+                  },
+                ],
+              },
             });
             expect((await followRebalanceRuns('conn-a'))[0]).toMatchObject({
               state: 'running',
@@ -35020,6 +35038,7 @@ describe('AnomalyService', () => {
             slotsMoved: 10,
             slotCpuBefore: 0,
             sendingAt: now,
+            claimOrder: null,
             startedAt: now,
             endedAt: null,
             ...step,
