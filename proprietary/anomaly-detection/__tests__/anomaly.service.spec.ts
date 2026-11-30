@@ -37363,6 +37363,15 @@ describe('AnomalyService', () => {
       expect(storage.resolveAnomaly).not.toHaveBeenCalledWith('event-8', expect.any(Number));
     });
 
+    it('resolves the linked events and still rejects when the open events cannot be read, so the close is asked again', async () => {
+      storage.getAnomalyEvents.mockRejectedValueOnce(new Error('storage down'));
+
+      await expect(
+        service.placementActionEnded(action({ state: 'failed', anomalyEventIds: ['event-7'] })),
+      ).rejects.toThrow('storage down');
+      expect(storage.resolveAnomaly).toHaveBeenCalledWith('event-7', expect.any(Number));
+    });
+
     it('raises nothing for a connection that is no longer registered', async () => {
       (service as any).connectionRegistry.list.mockReturnValue([]);
 

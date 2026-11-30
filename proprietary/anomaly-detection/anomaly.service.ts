@@ -12808,20 +12808,19 @@ export class AnomalyService
     for (const event of this.recentAnomalies) {
       if (event.dedupeKey === key && !event.resolved) ids.add(event.id);
     }
-    const stored = await this.storage
-      .getAnomalyEvents({
+    let stored: StoredAnomalyEvent[];
+    try {
+      stored = await this.storage.getAnomalyEvents({
         connectionId:
           this.clusterIdentity?.eventConnectionOf(action.connectionId) ?? action.connectionId,
         metricType: MetricType.PLACEMENT_ACTION,
         resolved: false,
         startTime: action.createdAt,
-      })
-      .catch((err: unknown) => {
-        this.logger.warn(
-          `Could not read the open events of placement action ${action.id}: ${err instanceof Error ? err.message : String(err)}`,
-        );
-        return [];
       });
+    } catch (err) {
+      for (const id of ids) await this.resolveAnomalyOutcome(id);
+      throw err;
+    }
     for (const event of stored) if (event.dedupeKey === key) ids.add(event.id);
     for (const id of ids) await this.resolveAnomalyOutcome(id);
   }
