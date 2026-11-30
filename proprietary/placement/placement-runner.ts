@@ -1164,7 +1164,7 @@ export class PlacementRunner implements SlotMoveFollower {
         await this.toVerify(decided);
         return;
       case 'expire':
-        await this.end(decided, 'expired', 'The gate stayed closed for 15 minutes after approval.');
+        await this.end(decided, 'expired', move.message);
         return;
       case 'fail':
         await this.end(decided, 'failed', move.message);

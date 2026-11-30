@@ -33,7 +33,7 @@ export type PlacementNextMove =
   | { kind: 'wait'; reason: 'pause' | 'gate' | 'running' }
   | { kind: 'drop'; step: PlacementStep; message: string }
   | { kind: 'verify' }
-  | { kind: 'expire' }
+  | { kind: 'expire'; message: string }
   | { kind: 'fail'; message: string };
 
 export interface PlacementVerdict {
@@ -116,11 +116,11 @@ export function cooldownSlots(
   return { cooldown, noReturn };
 }
 
-function blockedSince(action: PlacementAction, now: number): number {
+function blockedSince(action: PlacementAction, stepIndex: number, now: number): number {
   let since = now;
   for (let i = action.gateDecisions.length - 1; i >= 0; i--) {
     const decision = action.gateDecisions[i];
-    if (decision.result.allowed) break;
+    if (decision.result.allowed || decision.stepIndex !== stepIndex) break;
     since = decision.at;
   }
   return since;
@@ -144,6 +144,8 @@ export function nextMove(
       ? { kind: 'verify' }
       : { kind: 'fail', message: 'No step moved any slots.' };
   }
+  const lastEnd = Math.max(...done.map((step) => step.endedAt ?? 0), -Infinity);
+  if (facts.now - lastEnd < PLACEMENT_STEP_PAUSE_MS) return { kind: 'wait', reason: 'pause' };
   const source = facts.nodes.find((node) => node.id === next.sourceNodeId);
   if (!owns(source, next.ranges)) {
     return {
@@ -152,18 +154,20 @@ export function nextMove(
       message: `Slots ${rangeText(next.ranges)} left the source before this step was sent.`,
     };
   }
-  const lastEnd = Math.max(...done.map((step) => step.endedAt ?? 0), -Infinity);
-  if (facts.now - lastEnd < PLACEMENT_STEP_PAUSE_MS) return { kind: 'wait', reason: 'pause' };
   if (!facts.gate.allowed) {
-    const blocked = facts.now - blockedSince(action, facts.now);
+    const blocked = facts.now - blockedSince(action, next.index, facts.now);
     if (action.state === 'approved') {
       return blocked >= PLACEMENT_APPROVED_BLOCKED_MS
-        ? { kind: 'expire' }
+        ? { kind: 'expire', message: 'The gate stayed closed for 15 minutes after approval.' }
         : { kind: 'wait', reason: 'gate' };
     }
-    return blocked >= PLACEMENT_STEP_BLOCKED_MS
+    if (blocked < PLACEMENT_STEP_BLOCKED_MS) return { kind: 'wait', reason: 'gate' };
+    return done.length > 0
       ? { kind: 'verify' }
-      : { kind: 'wait', reason: 'gate' };
+      : {
+          kind: 'expire',
+          message: 'The gate stayed closed for 30 minutes before any step moved slots.',
+        };
   }
   return { kind: 'send', step: next };
 }
@@ -285,7 +289,24 @@ export function recoverStep(
   const read =
     report.complete !== false ||
     [step.sourceNodeId, step.targetNodeId].every((id) => report.jobsReadNodeIds?.includes(id));
-  if (!read) return step;
+  if (!read) {
+    const since = step.job?.unreadSince ?? now;
+    if (now - since < REBALANCE_JOB_LISTING_GRACE_MS) {
+      return since === step.job?.unreadSince
+        ? step
+        : { ...step, job: { ...(step.job ?? { state: 'starting' }), unreadSince: since } };
+    }
+    return {
+      ...step,
+      state: 'failed',
+      job: {
+        ...(step.job ?? {}),
+        state: 'unknown',
+        message: "The cluster could not be read to find this step's job.",
+      },
+      endedAt: now,
+    };
+  }
   const sentAt = step.sendingAt ?? step.startedAt ?? now;
   if (now - sentAt < REBALANCE_JOB_LISTING_GRACE_MS) return step;
   return {

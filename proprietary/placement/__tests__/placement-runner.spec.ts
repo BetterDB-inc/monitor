@@ -521,6 +521,56 @@ describe('PlacementRunner', () => {
     expect((await store.getPlacementAction('action-1'))?.steps[0].state).toBe('sending');
   });
 
+  it('fails a sending step once its source stays unread past the listing grace', async () => {
+    port.reply = () => new Promise(() => {});
+    void runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    const failedOver = new FakePort();
+    failedOver.report = { ...empty(), complete: false, jobsReadNodeIds: ['t1', 't2'] };
+    const after = runner(failedOver);
+    now += 2 * MINUTE;
+    await after.recover();
+    expect((await store.getPlacementAction('action-1'))?.steps[0].state).toBe('sending');
+
+    now += MINUTE;
+    await after.tick();
+
+    const stored = await store.getPlacementAction('action-1');
+    expect(stored?.steps[0]).toMatchObject({ state: 'failed', job: { state: 'unknown' } });
+    expect(stored?.action.state).toBe('failed');
+    expect(failedOver.sends).toHaveLength(0);
+  });
+
+  it('expires a running action whose gate stays closed 30 minutes before any step moved', async () => {
+    await runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+    await store.updatePlacementStep('action-1', 0, null, {
+      state: 'planned',
+      sendingAt: null,
+      startedAt: null,
+      jobsBefore: null,
+      job: null,
+    });
+    const later = runner();
+    later.setGate(async () => ({
+      allowed: false,
+      blockers: [{ kind: 'budget', scope: 'cluster', detail: 'Budget used.' }],
+      warnings: [],
+    }));
+
+    await later.tick();
+    now += PLACEMENT_STEP_BLOCKED_MS;
+    await later.tick();
+
+    const stored = await store.getPlacementAction('action-1');
+    expect(stored?.action).toMatchObject({
+      state: 'expired',
+      message: 'The gate stayed closed for 30 minutes before any step moved slots.',
+    });
+    expect(stored?.steps.map((step) => step.state)).toEqual(['cancelled', 'cancelled']);
+    expect(port.sends).toHaveLength(1);
+  });
+
   describe('after the first step', () => {
     let one: PlacementRunner;
 

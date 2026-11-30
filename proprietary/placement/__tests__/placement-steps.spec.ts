@@ -5,7 +5,11 @@ import {
   type PlacementStep,
 } from '@betterdb/shared';
 import type { RebalancePlan } from '../../anomaly-detection/rebalance-planner';
-import type { RunNode, RunReport } from '../../anomaly-detection/slot-rebalance-run';
+import {
+  REBALANCE_JOB_LISTING_GRACE_MS,
+  type RunNode,
+  type RunReport,
+} from '../../anomaly-detection/slot-rebalance-run';
 import {
   actionRunView,
   budgetUse,
@@ -305,7 +309,48 @@ describe('nextMove', () => {
         nodes,
         now: NOW,
       }),
-    ).toEqual({ kind: 'expire' });
+    ).toEqual({
+      kind: 'expire',
+      message: 'The gate stayed closed for 15 minutes after approval.',
+    });
+  });
+
+  it('expires a running action blocked for 30 minutes before any step moved slots', () => {
+    const blockedSince = action({
+      gateDecisions: [{ at: NOW - PLACEMENT_STEP_BLOCKED_MS, stepIndex: 0, result: blocked }],
+    });
+
+    expect(nextMove(blockedSince, steps(), { gate: blocked, nodes, now: NOW })).toEqual({
+      kind: 'expire',
+      message: 'The gate stayed closed for 30 minutes before any step moved slots.',
+    });
+  });
+
+  it('counts the blocked time only from decisions on the step it is about to send', () => {
+    const [first, ...rest] = steps();
+    const done = { ...first, state: 'done' as const, endedAt: NOW - 10 * MINUTE };
+    const decisions = [
+      { at: NOW - 50 * MINUTE, stepIndex: 0, result: blocked },
+      { at: NOW - 5 * MINUTE, stepIndex: 1, result: blocked },
+    ];
+
+    expect(
+      nextMove(action({ gateDecisions: decisions }), [done, ...rest], {
+        gate: blocked,
+        nodes,
+        now: NOW,
+      }),
+    ).toEqual({ kind: 'wait', reason: 'gate' });
+  });
+
+  it('waits out the pause before it reads where the slots are', () => {
+    const [first, ...rest] = steps();
+    const done = { ...first, state: 'done' as const, endedAt: NOW - MINUTE };
+
+    expect(nextMove(action(), [done, ...rest], { gate: allowed, nodes: [], now: NOW })).toEqual({
+      kind: 'wait',
+      reason: 'pause',
+    });
   });
 
   it('drops a planned step whose slots left the source', () => {
@@ -478,13 +523,36 @@ describe('recoverStep', () => {
   it('leaves the step for later when the migrations on its source could not be read', () => {
     const unread = report({ complete: false, jobsReadNodeIds: ['t1'] });
 
-    expect(recoverStep(sending, unread, before(), NOW)).toBe(sending);
+    expect(recoverStep(sending, unread, before(), NOW)).toEqual({
+      ...sending,
+      job: { state: 'starting', unreadSince: NOW },
+    });
   });
 
   it('leaves the step for later when the migrations on its target could not be read', () => {
     const unread = report({ complete: false, jobsReadNodeIds: ['src'] });
 
-    expect(recoverStep(sending, unread, before(), NOW)).toBe(sending);
+    expect(recoverStep(sending, unread, before(), NOW)).toMatchObject({
+      state: 'sending',
+      job: { unreadSince: NOW },
+    });
+  });
+
+  it('gives up on a step whose source stayed unread past the listing grace', () => {
+    const unread = report({ complete: false, jobsReadNodeIds: ['t1'] });
+    const waiting = (since: number) =>
+      ({ ...sending, job: { state: 'starting', unreadSince: since } }) as PlacementStep;
+
+    expect(
+      recoverStep(waiting(NOW - REBALANCE_JOB_LISTING_GRACE_MS + 1), unread, before(), NOW),
+    ).toMatchObject({ state: 'sending' });
+    expect(
+      recoverStep(waiting(NOW - REBALANCE_JOB_LISTING_GRACE_MS), unread, before(), NOW),
+    ).toMatchObject({
+      state: 'failed',
+      job: { state: 'unknown', message: "The cluster could not be read to find this step's job." },
+      endedAt: NOW,
+    });
   });
 
   it('still fails a step whose source and target were both read on a partial report', () => {
