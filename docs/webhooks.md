@@ -725,7 +725,7 @@ On a cluster or Sentinel connection the finding can come from another primary th
 
 #### placement.action.started (Pro)
 
-Fires when the first step of a slot move started from this monitor is sent. A move that the server refuses at its first step sends nothing. It is sent when its [`placement_action`](./anomaly-detection.md#placement_action) event is first saved, and replaces `anomaly.detected` for that event. Later steps of the same action send nothing.
+Fires when the first step of a slot move started from this monitor is sent. A move that the server refuses at its first step sends nothing. It is sent when its [`placement_action`](./anomaly-detection.md#placement_action) event is first saved, and replaces `anomaly.detected` for that event. When that first save fails and the action ends before a later save succeeds, the event is saved already resolved and neither webhook is sent; the move is still listed and in the activity log. Later steps of the same action send nothing.
 
 `kind` is `spread`. `mode` is the placement mode when the action was created, and `approvedBy` says where it was approved (`ui`, `mcp` or `system`). `moves` lists each target with the number of slots it gets, and `slots` is their sum, which is also `value`.
 

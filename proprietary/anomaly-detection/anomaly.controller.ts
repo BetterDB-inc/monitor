@@ -238,7 +238,7 @@ export class AnomalyController {
   @Get('slot-rebalance')
   @UseGuards(LicenseGuard)
   @RequiresFeature(Feature.ANOMALY_DETECTION)
-  @ApiOperation({ summary: 'Slot rebalances started from this monitor in the last hour' })
+  @ApiOperation({ summary: 'Slot rebalances of the cluster that are open or ended in the last hour' })
   @ApiHeader({ name: CONNECTION_ID_HEADER, required: true, description: 'Connection ID of the cluster' })
   async getRebalanceRuns(
     @ConnectionId({ required: true }) connectionId: string,
