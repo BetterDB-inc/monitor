@@ -141,7 +141,7 @@ We copy plugin-user-management's pattern for credentials. Unlike it, we never wr
 
 ### 4. Publishing and the hub listing
 
-- **OCI:** add `helm push` to `oci://ghcr.io/betterdb/charts` in `.github/workflows/helm-publish.yml`. Today it publishes only a classic `helm repo index` to `docs.betterdb.com/charts`. Do it for `betterdb-openeverest`, and for `betterdb-monitor` too, since it costs little.
+- **OCI:** add `helm push` to `oci://ghcr.io/betterdb-inc/charts` in `.github/workflows/helm-publish.yml`. Today it publishes only a classic `helm repo index` to `docs.betterdb.com/charts`. Do it for `betterdb-openeverest`, and for `betterdb-monitor` too, since it costs little.
 - **Hub formula PR** at `extensions/plugins/betterdb/`, containing `formula.yaml`, `README.md` and an icon:
   - `metadata.license: Apache-2.0`, `access: public`, `maturity: alpha`, `maintainers[].github`.
   - `spec.plugin.contributes{ui: true, backend: true}` plus `extensionPoints` (`clusterDetailTab`, `settingsPanel`).
@@ -229,7 +229,7 @@ Branch `feat/openeverest-plugin`, in this monorepo rather than a separate plugin
 | Monitor server | Connection id derived from identity labels (`agent-openeverest-<hash>`), read-only enforced in `AgentDatabaseAdapter` on every command, `readOnly` on the connection status | `proprietary/agent/`, `packages/shared/src/types/{agent-protocol,command-safety}.ts` |
 | Frontend | ESM bundle, `clusterDetailTab` (valkey only) and `settingsPanel`, built into the `betterdb/agent` image | `packages/openeverest-plugin/` |
 | Chart | Plugin CR, Deployment, Service, ServiceAccount, ClusterRole or per-namespace Roles, state Role, settings Secret; helm-unittest suites | `charts/betterdb-openeverest/` |
-| Publishing | `helm-publish-oci.yml` pushes to `oci://ghcr.io/betterdb/charts` (both charts) | `.github/workflows/` |
+| Publishing | `helm-publish-oci.yml` pushes to `oci://ghcr.io/betterdb-inc/charts` (both charts) | `.github/workflows/` |
 | Docs and hub | Install guide, draft formula + README validated against `formula-v1.json` | `docs/install/openeverest.md`, `charts/betterdb-openeverest/hub/` |
 
 Facts learned while implementing that correct the plan above:

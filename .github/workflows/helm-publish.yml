@@ -29,7 +29,7 @@
 # (its .tgz exists in docs/charts on master) is a no-op.
 #
 # After the classic publish, the `oci` job pushes the same chart version to
-# oci://ghcr.io/betterdb/charts through helm-publish-oci.yml, which is also
+# oci://ghcr.io/betterdb-inc/charts through helm-publish-oci.yml, which is also
 # what publishes charts/betterdb-openeverest (on its own tags).
 name: Publish Helm Chart
 
