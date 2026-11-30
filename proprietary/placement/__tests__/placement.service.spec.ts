@@ -1080,6 +1080,28 @@ describe('PlacementService', () => {
         );
       });
 
+      it('blocks a later step whose own bytes do not fit in the bytes left this hour', async () => {
+        const { storage, runner } = await setup();
+        await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+        const [gate] = runner.setGate.mock.calls[0] as unknown as [PlacementStepGate];
+        const action = { connectionId: 'seed', modeAtCreation: 'approve' } as PlacementAction;
+        const step = {
+          sourceNodeId: 'a',
+          targetNodeId: 'b',
+          ranges: [[0, 2]],
+          bytesEstimated: 100,
+        } as PlacementStep;
+        const max = DEFAULT_PLACEMENT_SETTINGS.maxBytesPerHour;
+
+        runner.budgetOf.mockResolvedValue({ jobsUsed: 0, bytesUsed: max - 99 });
+        await expect(gate(action, step)).resolves.toMatchObject({
+          allowed: false,
+          blockers: [expect.objectContaining({ kind: 'budget' })],
+        });
+        runner.budgetOf.mockResolvedValue({ jobsUsed: 0, bytesUsed: max - 100 });
+        await expect(gate(action, step)).resolves.toMatchObject({ allowed: true });
+      });
+
       it('recounts a claimed step against the hourly limits the gate reads', async () => {
         const { storage, runner } = await setup();
         await storage.savePlacementSettings(

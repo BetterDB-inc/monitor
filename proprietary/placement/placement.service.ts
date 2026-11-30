@@ -106,6 +106,7 @@ export interface PlacementGateSubject {
   sourceShardId: string;
   targetShardIds: readonly string[];
   moveCount: number;
+  moveBytes?: number;
   moves?: readonly ConfirmedMove[];
 }
 
@@ -194,6 +195,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
             sourceShardId: step.sourceNodeId,
             targetShardIds: [step.targetNodeId],
             moveCount: 1,
+            moveBytes: step.bytesEstimated,
             moves: [{ targetShardId: step.targetNodeId, ranges: step.ranges }],
           },
           action.modeAtCreation === 'auto' ? 'auto' : 'approve',
@@ -564,6 +566,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
         sourceShardId: subject.sourceShardId,
         targetShardIds: [...subject.targetShardIds],
         moveCount: subject.moveCount,
+        moveBytes: subject.moveBytes ?? 0,
         sourceTriggerFiredAt:
           options.sourceTriggerFiredAt !== undefined
             ? options.sourceTriggerFiredAt

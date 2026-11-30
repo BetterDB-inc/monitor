@@ -257,6 +257,7 @@ export class PlacementWorld {
     targetShardIds: string[],
     moveCount: number,
     actionId?: string,
+    moveBytes = 0,
   ): Promise<PlacementGateResult> {
     const facts = await readPlacementGateFacts(
       this.factsPort(),
@@ -269,6 +270,7 @@ export class PlacementWorld {
         sourceShardId,
         targetShardIds,
         moveCount,
+        moveBytes,
         sourceTriggerFiredAt: this.now - 10 * 60_000,
         quarantinedShardIds: [],
         churnSlots: null,

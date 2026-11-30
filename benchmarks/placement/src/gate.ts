@@ -146,6 +146,7 @@ export async function judgeGate(
       sourceShardId: 's1',
       targetShardIds: ['t1'],
       moveCount: 1,
+      moveBytes: 0,
       sourceTriggerFiredAt: world.firedAt,
       quarantinedShardIds: [],
       churnSlots: null,

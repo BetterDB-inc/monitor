@@ -69,6 +69,7 @@ function facts(change: (facts: PlacementGateFacts) => void = () => {}): Placemen
     sourceShardId: 's1',
     targetShardIds: ['t1'],
     moveCount: 1,
+    moveBytes: 0,
     sourceTriggerFiredAt: FIRED_AT,
     quarantinedShardIds: [],
     churnSlots: null,
@@ -289,7 +290,18 @@ describe('placementGate', () => {
       ],
       [
         'a budget with no bytes left',
-        (f: PlacementGateFacts) => (f.budget.bytesUsed = 2 * 1024 ** 3),
+        (f: PlacementGateFacts) => {
+          f.budget.bytesUsed = 2 * 1024 ** 3;
+          f.moveBytes = 1;
+        },
+        'budget:cluster:',
+      ],
+      [
+        'a move whose own bytes do not fit in the bytes left',
+        (f: PlacementGateFacts) => {
+          f.budget.bytesUsed = 2 * 1024 ** 3 - 100;
+          f.moveBytes = 101;
+        },
         'budget:cluster:',
       ],
       ['a pause', (f: PlacementGateFacts) => (f.paused = true), 'paused:cluster:'],
@@ -307,6 +319,28 @@ describe('placementGate', () => {
 
     it('lets a plan through that fits in the budget left', () => {
       expect(gate(facts((f) => (f.budget.jobsUsed = 3))).allowed).toBe(true);
+    });
+
+    it('lets a move through whose bytes fill the bytes left exactly', () => {
+      const result = gate(
+        facts((f) => {
+          f.budget.bytesUsed = 2 * 1024 ** 3 - 100;
+          f.moveBytes = 100;
+        }),
+      );
+      expect(result.allowed).toBe(true);
+    });
+
+    it('names a move whose bytes alone are more than an hour allows', () => {
+      const result = gate(facts((f) => (f.moveBytes = 3 * 1024 ** 3)));
+      expect(result.blockers).toEqual([
+        {
+          kind: 'budget',
+          scope: 'cluster',
+          detail:
+            'This move would copy about 3072 MiB, more than the 2048 MiB maxBytesPerHour allows in an hour.',
+        },
+      ]);
     });
 
     it('keeps each cause of the same kind of blocker', () => {

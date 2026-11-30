@@ -16,6 +16,23 @@ export const PLACEMENT_BUDGET_USED: PlacementBlocker = {
   detail: 'The hourly migration budget is used up.',
 };
 
+const MIB = 1024 ** 2;
+
+const sizeText = (bytes: number) =>
+  bytes >= MIB ? `${Math.round(bytes / MIB)} MiB` : `${Math.round(bytes)} bytes`;
+
+export function placementMoveTooBig(
+  bytes: number,
+  settings: Pick<PlacementSettings, 'maxBytesPerHour'>,
+): PlacementBlocker | null {
+  if (bytes <= settings.maxBytesPerHour) return null;
+  return {
+    kind: 'budget',
+    scope: 'cluster',
+    detail: `This move would copy about ${sizeText(bytes)}, more than the ${sizeText(settings.maxBytesPerHour)} maxBytesPerHour allows in an hour.`,
+  };
+}
+
 export interface PlacementGateNode {
   id: string;
   address: string;
@@ -60,6 +77,7 @@ export interface PlacementGateFacts {
   sourceShardId: string;
   targetShardIds: string[];
   moveCount: number;
+  moveBytes: number;
   sourceTriggerFiredAt: number | null;
   quarantinedShardIds: string[];
   churnSlots: { cooldown: number; noReturn: number } | null;
@@ -197,9 +215,12 @@ export function placementGate(
     const kind = CLUSTER_EVENTS[event.metricType];
     if (kind) raise(kind, 'cluster', `An open ${event.metricType} event.`);
   }
-  if (
+  const tooBig = placementMoveTooBig(facts.moveBytes, settings);
+  if (tooBig) {
+    raise('budget', 'cluster', tooBig.detail);
+  } else if (
     facts.budget.jobsUsed >= settings.maxMigrationsPerHour ||
-    facts.budget.bytesUsed >= settings.maxBytesPerHour
+    facts.budget.bytesUsed + facts.moveBytes > settings.maxBytesPerHour
   ) {
     raise('budget', 'cluster', PLACEMENT_BUDGET_USED.detail);
   } else if (facts.budget.jobsUsed + facts.moveCount > settings.maxMigrationsPerHour) {
