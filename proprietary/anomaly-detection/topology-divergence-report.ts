@@ -336,13 +336,19 @@ export function closingPartialMembershipDetail(
   };
 }
 
-function capList<K extends string, T>(
-  key: K,
-  list: T[],
+type CappedList<K extends string, T> = Record<K, T[]> & { [P in `${K}Count`]?: number };
+
+/** Cuts the list before `view` runs, so only the entries that are kept are built. */
+function capList<K extends string, T>(key: K, list: T[], max: number): CappedList<K, T>;
+function capList<K extends string, T, R>(key: K, list: T[], max: number, view: (entry: T) => R): CappedList<K, R>;
+function capList(
+  key: string,
+  list: unknown[],
   max: number,
-): Record<K, T[]> & { [P in `${K}Count`]?: number } {
-  const capped = list.length > max ? { [key]: list.slice(0, max), [`${key}Count`]: list.length } : { [key]: list };
-  return capped as Record<K, T[]> & { [P in `${K}Count`]?: number };
+  view: (entry: unknown) => unknown = (entry) => entry,
+): object {
+  const shown = list.slice(0, max).map((entry) => view(entry));
+  return list.length > max ? { [key]: shown, [`${key}Count`]: list.length } : { [key]: shown };
 }
 
 /**
@@ -359,17 +365,13 @@ export function capDivergenceReport(
     ...disagreement,
     ...capList('subject', disagreement.subject, maxNodes),
     ...(disagreement.slots ? capList('slots', disagreement.slots, maxEntries) : {}),
-    ...capList(
-      'positions',
-      disagreement.positions.map((position) => ({
-        ...position,
-        ...capList('observers', position.observers, maxNodes),
-      })),
-      maxEntries,
-    ),
+    ...capList('positions', disagreement.positions, maxEntries, (position) => ({
+      ...position,
+      ...capList('observers', position.observers, maxNodes),
+    })),
   });
   const capDisagreements = (list: DivergenceDetailDisagreement[]) =>
-    capList('disagreements', list.map(capDisagreement), maxEntries);
+    capList('disagreements', list, maxEntries, capDisagreement);
 
   return {
     ...report,

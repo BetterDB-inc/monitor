@@ -614,4 +614,22 @@ describe('capDivergenceReport', () => {
     expect(capped.divergences[0].disagreements[0]).not.toHaveProperty('slots');
     expect(report).toEqual(before);
   });
+
+  it('does not read the disagreements and positions it cuts', () => {
+    const unread = <T extends object>(entry: T, field: keyof T): T =>
+      Object.defineProperty(entry, field, {
+        get: () => {
+          throw new Error(`read ${String(field)} of a cut entry`);
+        },
+      });
+    const report = reportOf(1, 3);
+    const [{ disagreements }] = report.divergences;
+    unread(disagreements[2], 'subject');
+    unread(disagreements[0].positions[2], 'observers');
+
+    const [divergence] = capDivergenceReport(report, 1, 2).divergences;
+
+    expect(divergence.disagreementsCount).toBe(3);
+    expect(divergence.disagreements[0].positionsCount).toBe(3);
+  });
 });
