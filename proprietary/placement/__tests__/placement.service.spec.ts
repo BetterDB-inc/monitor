@@ -1080,6 +1080,35 @@ describe('PlacementService', () => {
         );
       });
 
+      it.each(['approve', 'auto'] as const)(
+        'blocks a later step of an %s action while running slot moves is off',
+        async (modeAtCreation) => {
+          const { storage, runner } = await setup({ env: { BETTERDB_SLOT_MIGRATION: 'false' } });
+          await storage.savePlacementMode({
+            connectionId: 'seed',
+            mode: 'recommend',
+            updatedAt: 1,
+          });
+          const [gate] = runner.setGate.mock.calls[0] as unknown as [PlacementStepGate];
+          const action = {
+            id: 'action-1',
+            connectionId: 'seed',
+            modeAtCreation,
+          } as PlacementAction;
+          const step = { sourceNodeId: 'a', targetNodeId: 'b', ranges: [[0, 2]] } as PlacementStep;
+
+          await expect(gate(action, step)).resolves.toMatchObject({
+            allowed: false,
+            blockers: [
+              expect.objectContaining({
+                kind: 'unsupported',
+                detail: 'Running slot moves is off on this install (BETTERDB_SLOT_MIGRATION).',
+              }),
+            ],
+          });
+        },
+      );
+
       it('blocks a later step whose own bytes do not fit in the bytes left this hour', async () => {
         const { storage, runner } = await setup();
         await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });

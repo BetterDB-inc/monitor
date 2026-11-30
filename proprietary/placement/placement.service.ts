@@ -88,6 +88,18 @@ export class PlacementModeError extends Error {
   }
 }
 
+const SLOT_MIGRATION_OFF: PlacementGateResult = {
+  allowed: false,
+  blockers: [
+    {
+      kind: 'unsupported',
+      scope: 'cluster',
+      detail: 'Running slot moves is off on this install (BETTERDB_SLOT_MIGRATION).',
+    },
+  ],
+  warnings: [],
+};
+
 export class PlacementPolicyError extends Error {
   constructor(readonly errors: string[]) {
     super(`The placement policy is not valid: ${errors.join('; ')}`);
@@ -189,21 +201,23 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     this.anomaly.setRebalancePolicyResolver((seedId) => this.rebalancePolicyFor(seedId));
     this.runner.setGate(
       async (action, step, policy) =>
-        this.gateFor(
-          action.connectionId,
-          {
-            sourceShardId: step.sourceNodeId,
-            targetShardIds: [step.targetNodeId],
-            moveCount: 1,
-            moveBytes: step.bytesEstimated,
-            moves: [{ targetShardId: step.targetNodeId, ranges: step.ranges }],
-          },
-          action.modeAtCreation === 'auto' ? 'auto' : 'approve',
-          {
-            actionId: action.id,
-            policy: policy ?? (await this.storedSettingsOf(action.connectionId)),
-          },
-        ),
+        this.slotMigrationOn()
+          ? this.gateFor(
+              action.connectionId,
+              {
+                sourceShardId: step.sourceNodeId,
+                targetShardIds: [step.targetNodeId],
+                moveCount: 1,
+                moveBytes: step.bytesEstimated,
+                moves: [{ targetShardId: step.targetNodeId, ranges: step.ranges }],
+              },
+              action.modeAtCreation === 'auto' ? 'auto' : 'approve',
+              {
+                actionId: action.id,
+                policy: policy ?? (await this.storedSettingsOf(action.connectionId)),
+              },
+            )
+          : SLOT_MIGRATION_OFF,
       (seedId) => this.storedSettingsOf(seedId),
     );
     this.anomaly.setClusterNodesObserver((connectionId, nodes, at) =>
@@ -758,6 +772,10 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     return effectiveModeOf(mode, support);
   }
 
+  private slotMigrationOn(): boolean {
+    return String(this.config.get('BETTERDB_SLOT_MIGRATION')) === 'true';
+  }
+
   private async readOnlySupport(seedId: string): Promise<PlacementSupport> {
     const cached = this.supportCache.get(seedId);
     if (cached && Date.now() - cached.at < SUPPORT_CACHE_MS) return cached.support;
@@ -871,7 +889,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       dialsDataNodes: dialed,
       primaries,
       aclDenied: readPrimaries ? this.noteTopology(seedId, primaries) : this.aclDenied.has(seedId),
-      slotMigrationFlag: String(this.config.get('BETTERDB_SLOT_MIGRATION')) === 'true',
+      slotMigrationFlag: this.slotMigrationOn(),
       memoryStorage: this.memoryStorage(),
       signIn: this.workspace?.enabled === true,
     });
