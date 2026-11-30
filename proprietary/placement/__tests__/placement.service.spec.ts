@@ -988,7 +988,7 @@ describe('PlacementService', () => {
         'a',
         moves,
         actor,
-        expect.objectContaining({ mode: expect.any(String) }),
+        expect.objectContaining({ mode: 'recommend' }),
       );
     });
 
@@ -1029,7 +1029,7 @@ describe('PlacementService', () => {
           'a',
           moves,
           actor,
-          expect.objectContaining({ mode: expect.any(String) }),
+          expect.objectContaining({ mode: 'recommend' }),
         );
       });
 

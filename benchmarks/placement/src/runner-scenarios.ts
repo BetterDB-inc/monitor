@@ -178,6 +178,7 @@ async function clickRun(
 }
 
 const TERMINAL = new Set(['succeeded', 'failed', 'aborted', 'expired']);
+const ENDED_STEP = new Set(['done', 'failed', 'cancelled']);
 
 export interface B7Case {
   variant: string;
@@ -265,7 +266,11 @@ export async function runB7Case(entry: B7Case): Promise<ScenarioResult> {
     check(
       'every action ends, and a step it did not send is cancelled',
       open.length === 0 &&
-        actions.every(({ steps }) => steps.every((step) => step.state !== 'planned')),
+        actions.every(({ steps }) =>
+          steps.every((step) =>
+            step.sendingAt === null ? step.state === 'cancelled' : ENDED_STEP.has(step.state),
+          ),
+        ),
       open.length === 0
         ? `${actions.length} actions: ${actions.map(({ action, steps }) => `${action.state} ${steps.map((step) => step.state).join('/')}`).join(', ')}`
         : `${open.length} still ${open.map(({ action }) => action.state).join(', ')}`,

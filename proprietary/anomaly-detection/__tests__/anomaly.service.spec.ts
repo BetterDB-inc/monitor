@@ -6459,13 +6459,23 @@ describe('AnomalyService', () => {
             await runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
             report.jobViews = [listed()];
             await followRebalanceRuns('conn-a');
-            let answerFirst: ((value: unknown) => void) | undefined;
-            source.call.mockImplementationOnce(
-              () => new Promise((resolve) => (answerFirst = resolve)),
+            let answerFirst: (value: unknown) => void = () => undefined;
+            const entered = new Promise<void>((enter) =>
+              source.call.mockImplementationOnce(() => {
+                enter();
+                return new Promise((resolve) => (answerFirst = resolve));
+              }),
             );
 
             const first = cancelRebalance('conn-a', 'a0000000');
-            while (!answerFirst) await new Promise((resolve) => setTimeout(resolve, 0));
+            await Promise.race([
+              entered,
+              first.then((answer) => {
+                throw new Error(
+                  `The first cancel ended before its command: ${JSON.stringify(answer)}`,
+                );
+              }),
+            ]);
             report.failed = [
               {
                 jobName: 'job-1',
@@ -6476,7 +6486,7 @@ describe('AnomalyService', () => {
               },
             ];
             const second = cancelRebalance('conn-a', 'a0000000');
-            answerFirst?.('OK');
+            answerFirst('OK');
             expect(await first).toMatchObject({ status: 'cancelling' });
             await second;
 
