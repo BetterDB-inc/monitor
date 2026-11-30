@@ -12520,7 +12520,6 @@ export class AnomalyService
   }
 
   cancelBlocker(connectionId: string): RebalanceExecutionBlocker | null {
-    if (!this.slotMigrationEnabled()) return 'flag_off';
     if (!this.clusterDiscovery || !this.dialsDataNodes(connectionId)) return 'not_dialed';
     return null;
   }

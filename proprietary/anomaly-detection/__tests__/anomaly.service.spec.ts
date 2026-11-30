@@ -4984,6 +4984,12 @@ describe('AnomalyService', () => {
             expect(execution()).toEqual({ available: true });
           });
 
+          it('keeps cancel open while the switch is off', async () => {
+            await planned();
+
+            expect(service.cancelBlocker('conn-a')).toBeNull();
+          });
+
           it('reads the placement facts of the shards it is asked about', async () => {
             const section = (bgsave: number) =>
               `# Persistence\r\nrdb_bgsave_in_progress:${bgsave}\r\naof_rewrite_in_progress:0\r\n` +
