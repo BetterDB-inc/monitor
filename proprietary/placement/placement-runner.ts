@@ -37,6 +37,7 @@ import {
   cooldownSlots,
   followStep,
   nextMove,
+  PLACEMENT_APPROVED_START_MS,
   PLACEMENT_BUDGET_WINDOW_MS,
   recoverStep,
   stepAsRun,
@@ -139,6 +140,7 @@ export interface PlacementPolicyRead {
   settings: PlacementSettings;
   version: number;
   invalid: PlacementPolicyInvalid | null;
+  mode: PlacementMode;
 }
 
 export type PlacementStepGate = (
@@ -188,6 +190,12 @@ const BUDGET_UNREADABLE: PlacementBlocker = {
   scope: 'cluster',
   detail: 'Could not read the hourly budget.',
 };
+const KEY_SIZES_UNREADABLE: PlacementBlocker = {
+  kind: 'unknown',
+  scope: 'cluster',
+  detail: 'Could not read the key sizes of the hot shard, so the bytes of each move are unknown.',
+};
+const NOT_STARTED = 'The run did not start within a minute of its approval.';
 const NOT_SENT = {
   failed: 'Not sent: the action failed.',
   aborted: 'Cancelled before this step was sent.',
@@ -539,7 +547,10 @@ export class PlacementRunner implements SlotMoveFollower {
       const now = this.now();
       const id = this.newId();
       const plan = planOf(prepared.plan);
-      const bytesPerKey = prepared.bytesPerKey ?? 0;
+      const { bytesPerKey } = prepared;
+      if (bytesPerKey === null) {
+        return { status: 'blocked', blockedBy: 'gate', blockers: [KEY_SIZES_UNREADABLE] };
+      }
       const steps = stepsOf(id, plan, (move: RebalanceMove) =>
         Math.round(move.keyCount * bytesPerKey),
       );
@@ -602,7 +613,12 @@ export class PlacementRunner implements SlotMoveFollower {
       });
       try {
         const started = await this.start(created);
-        if (!started) return { status: 'blocked', blockedBy: 'migration_running' };
+        if (!started) {
+          const current = this.entryOf(seedId, id);
+          return current.action.state === 'running'
+            ? { status: 'started', run: actionRunView(current.action, current.steps) }
+            : { status: 'blocked', blockedBy: 'migration_running' };
+        }
         const result = await this.send(started, started.steps[0], actor, {
           connectionId,
           nodes: prepared.nodes,
@@ -701,11 +717,13 @@ export class PlacementRunner implements SlotMoveFollower {
     if (!claimed) return { status: 'blocked', blockedBy: 'migration_running' };
     let current = this.withStep(entry, claimed);
     const giveBack = async () => {
-      const back = await this.store.updatePlacementStep(action.id, step.index, ['sending'], {
-        state: 'planned',
-        sendingAt: null,
-        jobsBefore: null,
-      });
+      const back = await this.store.updatePlacementStep(
+        action.id,
+        step.index,
+        ['sending'],
+        { state: 'planned', sendingAt: null, jobsBefore: null },
+        { claimOrder: claimed.claimOrder, sendingAt: claimed.sendingAt },
+      );
       if (back) current = this.withStep(current, back);
     };
     try {
@@ -1407,6 +1425,13 @@ export class PlacementRunner implements SlotMoveFollower {
   private async advance(entry: Entry): Promise<void> {
     const seedId = entry.action.connectionId;
     const now = this.now();
+    if (entry.action.state === 'approved' && entry.action.approvedBy?.source !== 'system') {
+      const approvedAt = entry.action.approvedAt ?? entry.action.createdAt;
+      if (now - approvedAt >= PLACEMENT_APPROVED_START_MS) {
+        await this.end(entry, 'expired', NOT_STARTED);
+      }
+      return;
+    }
     const plain = nextMove(entry.action, entry.steps, { gate: ALLOWED, nodes: [], now });
     if (plain.kind === 'wait' || plain.kind === 'fail' || plain.kind === 'verify') {
       if (entry.action.state === 'approved' && plain.kind !== 'wait') {

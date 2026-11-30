@@ -95,7 +95,12 @@ function addRunner(
         action.id,
         step.bytesEstimated,
       ),
-    async () => ({ settings: created.world.settings, version: 0, invalid: null }),
+    async () => ({
+      settings: created.world.settings,
+      version: 0,
+      invalid: null,
+      mode: 'approve' as const,
+    }),
   );
   port.runner = runner;
   created.world.runners.push(runner);

@@ -15,7 +15,11 @@ import {
   type SlotMoveNode,
   type SlotMovePort,
 } from '../placement-runner';
-import { PLACEMENT_STEP_BLOCKED_MS, PLACEMENT_STEP_PAUSE_MS } from '../placement-steps';
+import {
+  PLACEMENT_APPROVED_START_MS,
+  PLACEMENT_STEP_BLOCKED_MS,
+  PLACEMENT_STEP_PAUSE_MS,
+} from '../placement-steps';
 import { SYSTEM_PLACEMENT_ACTOR } from '../placement-actor';
 
 const START = Date.UTC(2026, 10, 29, 12, 0);
@@ -70,6 +74,7 @@ const storedPolicy = (settings: Partial<PlacementSettings> = {}) => ({
   settings: { ...defaultPlacementSettings(), ...settings },
   version: 1,
   invalid: null,
+  mode: 'approve' as const,
 });
 
 class FakePort implements SlotMovePort {
@@ -103,7 +108,7 @@ class FakePort implements SlotMovePort {
       plan: ready,
       nodes: this.nodes,
       jobsBefore: [],
-      bytesPerKey: 50,
+      bytesPerKey: 50 as number | null,
     };
   }
   async readSlotMoves(_connectionId?: string) {
@@ -279,6 +284,115 @@ describe('PlacementRunner', () => {
     });
     expect(stored?.steps.map((step) => step.state)).toEqual(['running', 'planned']);
     expect(stored?.steps[0]).toMatchObject({ bytesEstimated: 5000, keysMoved: 100 });
+  });
+
+  it('blocks a run whose key sizes cannot be read and stores nothing', async () => {
+    const prepare = port.prepareSlotMove.bind(port);
+    port.prepareSlotMove = async (...args) => ({ ...(await prepare(...args)), bytesPerKey: null });
+
+    const result = await runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+
+    expect(result).toEqual({
+      status: 'blocked',
+      blockedBy: 'gate',
+      blockers: [expect.objectContaining({ kind: 'unknown', scope: 'cluster' })],
+    });
+    expect(port.sends).toEqual([]);
+    expect(await store.listOpenPlacementActions()).toEqual([]);
+  });
+
+  it('answers started when another monitor starts the action first', async () => {
+    const transition = store.transitionPlacementAction.bind(store);
+    jest.spyOn(store, 'transitionPlacementAction').mockImplementationOnce(async (...args) => {
+      await transition(...args);
+      return null;
+    });
+
+    const result = await runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+
+    expect(result).toEqual({ status: 'started', run: expect.any(Object) });
+    expect(port.sends).toEqual([]);
+    expect((await store.getPlacementAction('action-1'))?.action.state).toBe('running');
+  });
+
+  it('leaves a step another runner claimed again alone when its own give-back comes late', async () => {
+    port.plans.set('src', plan('src', ['t1']));
+    const since = store.placementStepsSince.bind(store);
+    let stolen = false;
+    jest.spyOn(store, 'placementStepsSince').mockImplementation(async (...args) => {
+      const read = await store.getPlacementAction('action-1');
+      if (stolen || read?.steps[0].state !== 'sending') return since(...args);
+      stolen = true;
+      await store.updatePlacementStep('action-1', 0, ['sending'], {
+        state: 'planned',
+        sendingAt: null,
+        jobsBefore: null,
+      });
+      await store.claimPlacementStep('action-1', 0, { jobsBefore: [], sendingAt: now + 5 });
+      throw new Error('storage down');
+    });
+
+    await runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+
+    expect(port.sends).toEqual([]);
+    const stored = await store.getPlacementAction('action-1');
+    expect(stored?.steps[0]).toMatchObject({ state: 'sending', sendingAt: now + 5 });
+  });
+
+  describe('with an action left approved by a monitor that stopped before starting it', () => {
+    beforeEach(() => {
+      jest
+        .spyOn(store, 'transitionPlacementAction')
+        .mockImplementationOnce(() => new Promise(() => undefined));
+      void runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+    });
+
+    const settled = async () => {
+      for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    };
+
+    it('never sends a person-approved action from a tick and expires it once it is late', async () => {
+      await settled();
+      const other = new FakePort();
+      const follower = runner(other);
+
+      await follower.tick();
+      now += PLACEMENT_APPROVED_START_MS - 1;
+      await follower.tick();
+      expect(other.sends).toEqual([]);
+      expect((await store.getPlacementAction('action-1'))?.action.state).toBe('approved');
+
+      now += 1;
+      await follower.tick();
+
+      expect(other.sends).toEqual([]);
+      const stored = await store.getPlacementAction('action-1');
+      expect(stored?.action).toMatchObject({ state: 'expired' });
+      expect(stored?.steps.map((step) => step.state)).toEqual(['cancelled', 'cancelled']);
+    });
+
+    it('still starts an action the autopilot approved', async () => {
+      await settled();
+      jest.restoreAllMocks();
+      const held = (store as unknown as { placementActions: Map<string, PlacementAction> })
+        .placementActions;
+      const stored = held.get('action-1') as PlacementAction;
+      held.set('action-1', {
+        ...stored,
+        approvedBy: {
+          source: 'system',
+          userId: 'system:placement',
+          email: 'placement-autopilot',
+          via: 'system',
+          tokenId: null,
+        },
+      });
+      const other = new FakePort();
+
+      await runner(other).tick();
+
+      expect(other.sends).toEqual([{ source: 'src', targetNodeId: 't1', ranges: [[0, 9]] }]);
+    });
   });
 
   it('counts a step sent from one connection in the budget of every connection on its seed', async () => {

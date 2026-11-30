@@ -1109,6 +1109,36 @@ describe('PlacementService', () => {
         },
       );
 
+      it.each(['approve', 'auto'] as const)(
+        'stops a later step of an %s action once the cluster is set to Observe',
+        async (modeAtCreation) => {
+          const { storage, runner } = await setup();
+          await storage.savePlacementMode({ connectionId: 'seed', mode: 'observe', updatedAt: 1 });
+          const [gate, policyOf] = runner.setGate.mock.calls[0] as unknown as [
+            PlacementStepGate,
+            PlacementPolicyOf,
+          ];
+          const action = {
+            id: 'action-1',
+            connectionId: 'seed',
+            modeAtCreation,
+          } as PlacementAction;
+          const step = { sourceNodeId: 'a', targetNodeId: 'b', ranges: [[0, 2]] } as PlacementStep;
+          const stopped = {
+            allowed: false,
+            blockers: [
+              expect.objectContaining({
+                kind: 'paused',
+                detail: 'Slot moves are off while the cluster is in Observe mode.',
+              }),
+            ],
+          };
+
+          await expect(gate(action, step)).resolves.toMatchObject(stopped);
+          await expect(gate(action, step, await policyOf('seed'))).resolves.toMatchObject(stopped);
+        },
+      );
+
       it('blocks a later step whose own bytes do not fit in the bytes left this hour', async () => {
         const { storage, runner } = await setup();
         await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
@@ -1157,7 +1187,8 @@ describe('PlacementService', () => {
       });
 
       it('lets a later step through the traffic its own running action caused', async () => {
-        const { service, anomaly, runner } = await setup();
+        const { service, storage, anomaly, runner } = await setup();
+        await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
         const [gate] = runner.setGate.mock.calls[0] as unknown as [PlacementStepGate];
         const action = {
           id: 'action-1',

@@ -88,6 +88,18 @@ export class PlacementModeError extends Error {
   }
 }
 
+const OBSERVE_MODE: PlacementGateResult = {
+  allowed: false,
+  blockers: [
+    {
+      kind: 'paused',
+      scope: 'cluster',
+      detail: 'Slot moves are off while the cluster is in Observe mode.',
+    },
+  ],
+  warnings: [],
+};
+
 const SLOT_MIGRATION_OFF: PlacementGateResult = {
   allowed: false,
   blockers: [
@@ -200,25 +212,24 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   onModuleInit(): void {
     this.anomaly.setRebalancePolicyResolver((seedId) => this.rebalancePolicyFor(seedId));
     this.runner.setGate(
-      async (action, step, policy) =>
-        this.slotMigrationOn()
-          ? this.gateFor(
-              action.connectionId,
-              {
-                sourceShardId: step.sourceNodeId,
-                targetShardIds: [step.targetNodeId],
-                moveCount: 1,
-                moveBytes: step.bytesEstimated,
-                moves: [{ targetShardId: step.targetNodeId, ranges: step.ranges }],
-              },
-              action.modeAtCreation === 'auto' ? 'auto' : 'approve',
-              {
-                actionId: action.id,
-                policy: policy ?? (await this.storedSettingsOf(action.connectionId)),
-              },
-            )
-          : SLOT_MIGRATION_OFF,
-      (seedId) => this.storedSettingsOf(seedId),
+      async (action, step, read) => {
+        if (!this.slotMigrationOn()) return SLOT_MIGRATION_OFF;
+        const policy = read ?? (await this.storedPolicyOf(action.connectionId));
+        if (policy.mode === 'observe') return OBSERVE_MODE;
+        return this.gateFor(
+          action.connectionId,
+          {
+            sourceShardId: step.sourceNodeId,
+            targetShardIds: [step.targetNodeId],
+            moveCount: 1,
+            moveBytes: step.bytesEstimated,
+            moves: [{ targetShardId: step.targetNodeId, ranges: step.ranges }],
+          },
+          action.modeAtCreation === 'auto' ? 'auto' : 'approve',
+          { actionId: action.id, policy },
+        );
+      },
+      (seedId) => this.storedPolicyOf(seedId),
     );
     this.anomaly.setClusterNodesObserver((connectionId, nodes, at) =>
       this.observeEpochs(connectionId, nodes, at),
@@ -380,8 +391,11 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     return settingsReadOf(await this.cachedPolicy(seedId));
   }
 
-  private async storedSettingsOf(seedId: string): Promise<PlacementSettingsRead> {
-    return settingsReadOf(await this.readPolicy(seedId));
+  private async storedPolicyOf(
+    seedId: string,
+  ): Promise<PlacementSettingsRead & { mode: PlacementMode }> {
+    const policy = await this.readPolicy(seedId);
+    return { ...settingsReadOf(policy), mode: this.modeOf(policy, seedId) };
   }
 
   async rebalancePolicyFor(seedId: string): Promise<RebalancePolicy> {
