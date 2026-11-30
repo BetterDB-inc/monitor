@@ -53,6 +53,7 @@ import type {
   PlacementStep,
   PlacementStepPatch,
   PlacementStepClaim,
+  PlacementStepClaimHeld,
   PlacementStepState,
   PlacementStepRead,
   SessionNamespace,
@@ -902,6 +903,7 @@ export interface StoragePort {
     index: number,
     from: readonly PlacementStepState[] | null,
     patch: PlacementStepPatch,
+    claim?: PlacementStepClaimHeld,
   ): Promise<PlacementStep | null>;
   claimPlacementStep(
     actionId: string,

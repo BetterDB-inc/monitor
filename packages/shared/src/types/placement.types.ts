@@ -369,6 +369,8 @@ export type PlacementStepPatch = Partial<
 
 export type PlacementStepClaim = Pick<PlacementStep, 'jobsBefore' | 'sendingAt'>;
 
+export type PlacementStepClaimHeld = Pick<PlacementStep, 'claimOrder' | 'sendingAt'>;
+
 export interface PlacementStepRead extends PlacementStep {
   sourceShardId: string;
 }

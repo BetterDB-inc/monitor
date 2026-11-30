@@ -24,6 +24,7 @@ import type {
   PlacementStep,
   PlacementStepPatch,
   PlacementStepClaim,
+  PlacementStepClaimHeld,
   PlacementStepState,
   PlacementStepRead,
 } from '@betterdb/shared';
@@ -5143,6 +5144,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     index: number,
     from: readonly PlacementStepState[] | null,
     patch: PlacementStepPatch,
+    claim?: PlacementStepClaimHeld,
   ): Promise<PlacementStep | null> {
     const db = this.db;
     if (!db) throw new Error('Database not initialized');
@@ -5157,13 +5159,20 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       ? set.columns.map((column) => `${column} = ?`).join(', ')
       : 'state = state';
     const stateCheck = from ? ` AND state IN (${from.map(() => '?').join(', ')})` : '';
+    const claimCheck = claim ? ' AND claim_order IS ? AND sending_at IS ?' : '';
     const row = db
       .prepare(
         `UPDATE placement_steps SET ${assignments}
-         WHERE action_id = ? AND step_index = ?${stateCheck}
+         WHERE action_id = ? AND step_index = ?${stateCheck}${claimCheck}
          RETURNING *`,
       )
-      .get(...set.params, actionId, index, ...(from ?? [])) as Record<string, unknown> | undefined;
+      .get(
+        ...set.params,
+        actionId,
+        index,
+        ...(from ?? []),
+        ...(claim ? [claim.claimOrder, claim.sendingAt] : []),
+      ) as Record<string, unknown> | undefined;
     return row ? placementFromRow(PLACEMENT_STEP_COLUMNS, row) : null;
   }
 

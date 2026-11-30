@@ -24,6 +24,7 @@ import type {
   PlacementStep,
   PlacementStepPatch,
   PlacementStepClaim,
+  PlacementStepClaimHeld,
   PlacementStepState,
   PlacementStepRead,
 } from '@betterdb/shared';
@@ -5116,6 +5117,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     index: number,
     from: readonly PlacementStepState[] | null,
     patch: PlacementStepPatch,
+    claim?: PlacementStepClaimHeld,
   ): Promise<PlacementStep | null> {
     if (!this.pool) throw new Error('Database not initialized');
     if (from && from.length === 0) return null;
@@ -5134,9 +5136,14 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       args.push(from);
       stateCheck = ` AND state = ANY($${args.length}::text[])`;
     }
+    let claimCheck = '';
+    if (claim) {
+      args.push(claim.claimOrder, claim.sendingAt);
+      claimCheck = ` AND claim_order IS NOT DISTINCT FROM $${args.length - 1}::bigint AND sending_at IS NOT DISTINCT FROM $${args.length}::bigint`;
+    }
     const result = await this.pool.query(
       `UPDATE placement_steps SET ${assignments}
-       WHERE action_id = $${set.params.length + 1} AND step_index = $${set.params.length + 2}${stateCheck}
+       WHERE action_id = $${set.params.length + 1} AND step_index = $${set.params.length + 2}${stateCheck}${claimCheck}
        RETURNING *`,
       args,
     );

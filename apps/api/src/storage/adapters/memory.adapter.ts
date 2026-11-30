@@ -160,6 +160,7 @@ import type {
   PlacementStep,
   PlacementStepPatch,
   PlacementStepClaim,
+  PlacementStepClaimHeld,
   PlacementStepState,
   PlacementStepRead,
   KvCacheEngineSample,
@@ -1675,12 +1676,19 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     index: number,
     from: readonly PlacementStepState[] | null,
     patch: PlacementStepPatch,
+    claim?: PlacementStepClaimHeld,
   ): Promise<PlacementStep | null> {
     const steps = this.placementSteps.get(actionId);
     const position = steps?.findIndex((each) => each.index === index) ?? -1;
     if (!steps || position < 0) return null;
     const current = steps[position];
     if (from && !from.includes(current.state)) return null;
+    if (
+      claim &&
+      (current.claimOrder !== claim.claimOrder || current.sendingAt !== claim.sendingAt)
+    ) {
+      return null;
+    }
     const next = {
       ...current,
       ...definedOf(patch),

@@ -686,6 +686,45 @@ describe.each([
     expect(since.find((each) => each.actionId === 'b1')?.claimOrder).toBe(second?.claimOrder);
   });
 
+  it('updates a claimed step only while it holds the claim it was read with', async () => {
+    await storage.createPlacementAction(action('a1'), [step('a1', 0)]);
+    const first = await storage.claimPlacementStep('a1', 0, { jobsBefore: null, sendingAt: 10 });
+    await storage.updatePlacementStep('a1', 0, ['sending'], {
+      state: 'planned',
+      sendingAt: null,
+      claimOrder: null,
+    });
+    const again = await storage.claimPlacementStep('a1', 0, { jobsBefore: null, sendingAt: 20 });
+
+    expect(
+      await storage.updatePlacementStep(
+        'a1',
+        0,
+        ['sending'],
+        { state: 'failed' },
+        { claimOrder: first?.claimOrder ?? null, sendingAt: 10 },
+      ),
+    ).toBeNull();
+    expect(
+      await storage.updatePlacementStep(
+        'a1',
+        0,
+        ['sending'],
+        { state: 'running' },
+        { claimOrder: again?.claimOrder ?? null, sendingAt: 20 },
+      ),
+    ).toMatchObject({ state: 'running', claimOrder: again?.claimOrder });
+    expect(
+      await storage.updatePlacementStep(
+        'a1',
+        0,
+        ['running'],
+        { state: 'done' },
+        { claimOrder: null, sendingAt: 20 },
+      ),
+    ).toBeNull();
+  });
+
   it('gives claims made together distinct orders', async () => {
     await storage.createPlacementAction(
       action('a1'),
