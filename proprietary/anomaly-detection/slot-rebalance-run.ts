@@ -195,10 +195,13 @@ export function parseConfirmedMoves(body: unknown): ConfirmedMove[] | null {
   const moves = (body as { moves?: unknown } | null)?.moves;
   if (!Array.isArray(moves) || moves.length === 0) return null;
   const parsed: ConfirmedMove[] = [];
+  let slots = 0;
   for (const move of moves) {
     const { targetShardId, ranges } = (move ?? {}) as { targetShardId?: unknown; ranges?: unknown };
     if (typeof targetShardId !== 'string' || targetShardId === '') return null;
     if (!Array.isArray(ranges) || ranges.length === 0 || !ranges.every(isSlotRange)) return null;
+    for (const [start, end] of ranges) slots += end - start + 1;
+    if (slots > MAX_SLOT + 1) return null;
     parsed.push({ targetShardId, ranges: ranges.map(([start, end]) => [start, end]) });
   }
   return parsed;

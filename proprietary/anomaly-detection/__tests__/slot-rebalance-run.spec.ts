@@ -179,6 +179,21 @@ describe('slot rebalance run', () => {
       expect(parseConfirmedMoves({ moves: [{ targetShardId: 't', ranges: [[0, 16384]] }] })).toBeNull();
       expect(parseConfirmedMoves({ moves: [{ targetShardId: 't', ranges: [[0.5, 1]] }] })).toBeNull();
     });
+
+    it('refuses moves that name more slots than a cluster has', () => {
+      const all: [number, number] = [0, 16383];
+      expect(
+        parseConfirmedMoves({ moves: [{ targetShardId: 't', ranges: [all] }] }),
+      ).not.toBeNull();
+      expect(
+        parseConfirmedMoves({
+          moves: [
+            { targetShardId: 't', ranges: [all] },
+            { targetShardId: 'u', ranges: [[0, 0]] },
+          ],
+        }),
+      ).toBeNull();
+    });
   });
 
   describe('migrateSlotsArgs', () => {
