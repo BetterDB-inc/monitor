@@ -12803,7 +12803,27 @@ export class AnomalyService
   }
 
   async placementActionEnded(action: PlacementAction): Promise<void> {
-    for (const id of action.anomalyEventIds) await this.resolveAnomalyOutcome(id);
+    const key = `placement:${action.id}`;
+    const ids = new Set(action.anomalyEventIds);
+    for (const event of this.recentAnomalies) {
+      if (event.dedupeKey === key && !event.resolved) ids.add(event.id);
+    }
+    const stored = await this.storage
+      .getAnomalyEvents({
+        connectionId:
+          this.clusterIdentity?.eventConnectionOf(action.connectionId) ?? action.connectionId,
+        metricType: MetricType.PLACEMENT_ACTION,
+        resolved: false,
+        startTime: action.createdAt,
+      })
+      .catch((err: unknown) => {
+        this.logger.warn(
+          `Could not read the open events of placement action ${action.id}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        return [];
+      });
+    for (const event of stored) if (event.dedupeKey === key) ids.add(event.id);
+    for (const id of ids) await this.resolveAnomalyOutcome(id);
   }
 
   private async followRebalanceRunsOnPoll(

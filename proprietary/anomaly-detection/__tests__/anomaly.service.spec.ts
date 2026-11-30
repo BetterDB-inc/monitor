@@ -37336,6 +37336,33 @@ describe('AnomalyService', () => {
       ]);
     });
 
+    it('resolves the event of an action that ended without the link to it', async () => {
+      const id = await service.placementActionStarted('conn-1', action(), step);
+
+      await service.placementActionEnded(action({ state: 'failed' }));
+
+      expect(storage.resolveAnomaly).toHaveBeenCalledWith(id, expect.any(Number));
+    });
+
+    it('resolves the stored open event of an action that ended after a restart, and only that one', async () => {
+      storage.getAnomalyEvents.mockResolvedValue([
+        { id: 'event-9', dedupeKey: 'placement:action-1', resolved: false },
+        { id: 'event-8', dedupeKey: 'placement:action-2', resolved: false },
+      ]);
+
+      await service.placementActionEnded(action({ state: 'failed', createdAt: 1_000 }));
+
+      expect(storage.getAnomalyEvents).toHaveBeenCalledWith(
+        expect.objectContaining({
+          connectionId: 'conn-1',
+          metricType: MetricType.PLACEMENT_ACTION,
+          resolved: false,
+        }),
+      );
+      expect(storage.resolveAnomaly).toHaveBeenCalledWith('event-9', expect.any(Number));
+      expect(storage.resolveAnomaly).not.toHaveBeenCalledWith('event-8', expect.any(Number));
+    });
+
     it('raises nothing for a connection that is no longer registered', async () => {
       (service as any).connectionRegistry.list.mockReturnValue([]);
 
