@@ -40,7 +40,7 @@ The hub installs the chart into `everest-system`. Set the BetterDB URL and agent
 values (the Settings → BetterDB panel in OpenEverest shows them but cannot change them):
 
 ```bash
-helm install betterdb-openeverest oci://ghcr.io/betterdb/charts/betterdb-openeverest \
+helm install betterdb-openeverest oci://ghcr.io/betterdb-inc/charts/betterdb-openeverest \
   --namespace everest-system \
   --set betterdb.url=wss://<workspace>.app.betterdb.com/agent/ws \
   --set betterdb.token=<agent token>
@@ -49,7 +49,7 @@ helm install betterdb-openeverest oci://ghcr.io/betterdb/charts/betterdb-openeve
 Or afterwards, on the installed release:
 
 ```bash
-helm upgrade betterdb-openeverest oci://ghcr.io/betterdb/charts/betterdb-openeverest \
+helm upgrade betterdb-openeverest oci://ghcr.io/betterdb-inc/charts/betterdb-openeverest \
   --namespace everest-system --reuse-values \
   --set betterdb.url=wss://<workspace>.app.betterdb.com/agent/ws \
   --set betterdb.token=<agent token>

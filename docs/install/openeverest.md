@@ -31,7 +31,7 @@ The plugin ships as one Helm chart, `betterdb-openeverest`, installed next to Op
 ## Install
 
 ```bash
-helm install betterdb-openeverest oci://ghcr.io/betterdb/charts/betterdb-openeverest \
+helm install betterdb-openeverest oci://ghcr.io/betterdb-inc/charts/betterdb-openeverest \
   --namespace everest-system \
   --set betterdb.url=wss://<workspace>.app.betterdb.com/agent/ws \
   --set betterdb.token=<agent token>
@@ -62,7 +62,7 @@ own connection, named `<namespace>/<instance>/<pod>`.
 If your Monitor's certificate is signed by a private CA, give the agent the CA bundle:
 
 ```bash
-helm install betterdb-openeverest oci://ghcr.io/betterdb/charts/betterdb-openeverest \
+helm install betterdb-openeverest oci://ghcr.io/betterdb-inc/charts/betterdb-openeverest \
   --namespace everest-system \
   --set betterdb.url=wss://monitor.internal.example/api/agent/ws \
   --set betterdb.token=<agent token> \

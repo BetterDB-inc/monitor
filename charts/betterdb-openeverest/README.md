@@ -19,7 +19,7 @@ Needs BetterDB Cloud or a self-hosted Monitor 0.57.0 or later. Full guide:
 ## Install
 
 ```bash
-helm install betterdb-openeverest oci://ghcr.io/betterdb/charts/betterdb-openeverest \
+helm install betterdb-openeverest oci://ghcr.io/betterdb-inc/charts/betterdb-openeverest \
   --namespace everest-system \
   --set betterdb.url=wss://<workspace>.app.betterdb.com/agent/ws \
   --set betterdb.token=<agent token>

@@ -3,9 +3,9 @@
 # BetterDB plugin for OpenEverest: Valkey monitoring, slow commands and keyspace
 # analytics in BetterDB Cloud or a self-hosted BetterDB.
 #
-# Draft of the hub listing. Goes to openeverest/hub as
-# extensions/plugins/betterdb/{formula.yaml,README.md,icon.svg} once the chart is
-# published to oci://ghcr.io/betterdb/charts and tested on alpha.1. Not opened yet.
+# Hub listing. Goes to openeverest/hub as
+# extensions/plugins/betterdb/{formula.yaml,README.md,icon.svg}. Keep the chart
+# version below in step with charts/betterdb-openeverest/Chart.yaml.
 
 apiVersion: hub.openeverest.io/v1
 kind: Extension
@@ -46,15 +46,13 @@ spec:
       - clusterDetailTab
       - settingsPanel
 
-  compatibility:
-    openeverest: ">=2.0.0-alpha.1"
 
   artifacts:
     chart:
       defaultChannel: stable
       channels:
         stable:
-          ref: oci://ghcr.io/betterdb/charts/betterdb-openeverest
+          ref: oci://ghcr.io/betterdb-inc/charts/betterdb-openeverest
           version: "0.1.0"
 
   install:

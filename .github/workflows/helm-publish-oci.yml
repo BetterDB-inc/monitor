@@ -1,4 +1,4 @@
-# Pushes a chart to the OCI registry at oci://ghcr.io/betterdb/charts, next to
+# Pushes a chart to the OCI registry at oci://ghcr.io/betterdb-inc/charts, next to
 # the classic repo helm-publish.yml maintains at https://docs.betterdb.com/charts.
 # The OpenEverest hub only resolves OCI references (its verify-charts.sh runs
 # `helm show chart oci://... --version`), so the betterdb-openeverest chart must
@@ -50,7 +50,7 @@ permissions:
   contents: read
 
 env:
-  OCI_REPO: oci://ghcr.io/betterdb/charts
+  OCI_REPO: oci://ghcr.io/betterdb-inc/charts
 
 jobs:
   push:
