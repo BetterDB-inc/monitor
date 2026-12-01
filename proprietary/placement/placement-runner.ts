@@ -1526,6 +1526,19 @@ export class PlacementRunner implements SlotMoveFollower {
     }
   }
 
+  private async liveAt(entry: Entry, sampled: PlacementStep): Promise<Entry | null> {
+    const read = await this.store.getPlacementAction(entry.action.id);
+    if (!read) return null;
+    const current = this.remember(read);
+    const live = current.steps.find((each) => LIVE_STEP.includes(each.state));
+    return current.action.state === 'running' &&
+      live?.index === sampled.index &&
+      live.sendingAt === sampled.sendingAt &&
+      live.claimOrder === sampled.claimOrder
+      ? current
+      : null;
+  }
+
   private async trip(
     entry: Entry,
     step: PlacementStep,
@@ -1536,14 +1549,16 @@ export class PlacementRunner implements SlotMoveFollower {
   ): Promise<void> {
     const seedId = entry.action.connectionId;
     const id = entry.action.id;
+    const live = await this.liveAt(entry, step);
+    if (!live) return;
     const detail = guardTripMessage(node.nodeId, thresholdMs);
     const gate: PlacementGateResult = {
       allowed: false,
       blockers: [{ kind: 'latency', scope: node.scope, nodeId: node.nodeId, detail }],
       warnings: [],
     };
-    const before = entry.action.gateDecisions.length;
-    const decided = await this.recordGate(entry, step.index, gate, now, { tripped: true });
+    const before = live.action.gateDecisions.length;
+    const decided = await this.recordGate(live, step.index, gate, now, { tripped: true });
     const written = decided.action.gateDecisions.at(-1);
     if (decided.action.gateDecisions.length > before && written?.tripped && written.at === now) {
       await this.port.placementGuardTripped(seedId, decided.action, detail).catch((err) => {
@@ -1551,7 +1566,7 @@ export class PlacementRunner implements SlotMoveFollower {
       });
       await this.closeIfEnded(id);
     }
-    const sourceShardId = entry.action.sourceShardId;
+    const sourceShardId = live.action.sourceShardId;
     const found: { entry?: Entry; step?: PlacementStep } = {};
     const result = await this.cancelRunning(seedId, sourceShardId, found, {
       actionId: id,
