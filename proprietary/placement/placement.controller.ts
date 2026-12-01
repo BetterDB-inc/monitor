@@ -7,6 +7,7 @@ import {
   ForbiddenException,
   Get,
   HttpCode,
+  HttpException,
   HttpStatus,
   Inject,
   Logger,
@@ -40,7 +41,7 @@ import { ConnectionRegistry } from '@app/connections/connection-registry.service
 import { ValidateInstanceIdPipe, mapMcpError } from '@app/mcp/mcp-helpers';
 import { WORKSPACE_CONFIG, type WorkspaceConfig } from '@app/auth/workspace-config';
 import type { RequestWithActor } from '@app/auth/guards/actor.guard';
-import { markActivityRecorded } from '@app/activity/activity-actions';
+import { activityRecorded, markActivityRecorded } from '@app/activity/activity-actions';
 import { PlacementCursorInvalid } from '@app/storage/adapters/placement-action-rows';
 import {
   parseConfirmedMoves,
@@ -57,6 +58,7 @@ import {
   PlacementPolicyConflictError,
   PlacementPolicyError,
   PlacementService,
+  type PlacementFailure,
   type PlacementRequest,
 } from './placement.service';
 
@@ -140,6 +142,47 @@ function movesOf(body: unknown) {
   }
   return confirmed;
 }
+
+async function recordingFailure<T>(
+  placement: PlacementService,
+  request: ActionRequest,
+  placementRequest: PlacementRequest,
+  failure: Omit<PlacementFailure, 'statusCode'>,
+  run: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await run();
+  } catch (error) {
+    if (!activityRecorded(request)) {
+      placement.recordFailure(placementRequest, {
+        ...failure,
+        statusCode: error instanceof HttpException ? error.getStatus() : 500,
+      });
+    }
+    throw error;
+  }
+}
+
+const actionFailure = (
+  action: 'placement.action.approve' | 'placement.action.reject' | 'placement.action.cancel',
+  connectionId: string,
+  actionId: string,
+): Omit<PlacementFailure, 'statusCode'> => ({
+  action,
+  connectionId,
+  targetType: 'placement_action',
+  targetId: actionId,
+});
+
+const connectionFailure = (
+  action: 'placement.paused' | 'placement.resumed',
+  connectionId: string,
+): Omit<PlacementFailure, 'statusCode'> => ({
+  action,
+  connectionId,
+  targetType: 'connection',
+  targetId: connectionId,
+});
 
 function missing(actionId: string): NotFoundException {
   return new NotFoundException(`No placement action ${actionId} on this cluster`);
@@ -359,15 +402,22 @@ export class PlacementController {
     @Body() body: unknown,
     @Req() request: ActionRequest,
   ): Promise<RebalanceRunView> {
-    const confirmed = movesOf(body);
-    return approved(
-      actionId,
-      await this.placement.approveAction(
-        connectionId,
-        actionId,
-        confirmed,
-        requestOf(request, this.workspace, 'ui'),
-      ),
+    const placementRequest = requestOf(request, this.workspace, 'ui');
+    return recordingFailure(
+      this.placement,
+      request,
+      placementRequest,
+      actionFailure('placement.action.approve', connectionId, actionId),
+      async () =>
+        approved(
+          actionId,
+          await this.placement.approveAction(
+            connectionId,
+            actionId,
+            movesOf(body),
+            placementRequest,
+          ),
+        ),
     );
   }
 
@@ -386,13 +436,17 @@ export class PlacementController {
     @Param('id') actionId: string,
     @Req() request: ActionRequest,
   ): Promise<PlacementAction> {
-    return rejected(
-      actionId,
-      await this.placement.rejectAction(
-        connectionId,
-        actionId,
-        requestOf(request, this.workspace, 'ui'),
-      ),
+    const placementRequest = requestOf(request, this.workspace, 'ui');
+    return recordingFailure(
+      this.placement,
+      request,
+      placementRequest,
+      actionFailure('placement.action.reject', connectionId, actionId),
+      async () =>
+        rejected(
+          actionId,
+          await this.placement.rejectAction(connectionId, actionId, placementRequest),
+        ),
     );
   }
 
@@ -411,13 +465,17 @@ export class PlacementController {
     @Param('id') actionId: string,
     @Req() request: ActionRequest,
   ): Promise<RebalanceRunView> {
-    return cancelled(
-      actionId,
-      await this.placement.cancelAction(
-        connectionId,
-        actionId,
-        requestOf(request, this.workspace, 'ui'),
-      ),
+    const placementRequest = requestOf(request, this.workspace, 'ui');
+    return recordingFailure(
+      this.placement,
+      request,
+      placementRequest,
+      actionFailure('placement.action.cancel', connectionId, actionId),
+      async () =>
+        cancelled(
+          actionId,
+          await this.placement.cancelAction(connectionId, actionId, placementRequest),
+        ),
     );
   }
 
@@ -435,7 +493,14 @@ export class PlacementController {
     @ConnectionId({ required: true }) connectionId: string,
     @Req() request: ActionRequest,
   ): Promise<PlacementStatus> {
-    return this.placement.pause(connectionId, requestOf(request, this.workspace, 'ui'));
+    const placementRequest = requestOf(request, this.workspace, 'ui');
+    return recordingFailure(
+      this.placement,
+      request,
+      placementRequest,
+      connectionFailure('placement.paused', connectionId),
+      () => this.placement.pause(connectionId, placementRequest),
+    );
   }
 
   @Post('placement/resume')
@@ -452,7 +517,14 @@ export class PlacementController {
     @ConnectionId({ required: true }) connectionId: string,
     @Req() request: ActionRequest,
   ): Promise<PlacementStatus> {
-    return this.placement.resume(connectionId, requestOf(request, this.workspace, 'ui'));
+    const placementRequest = requestOf(request, this.workspace, 'ui');
+    return recordingFailure(
+      this.placement,
+      request,
+      placementRequest,
+      connectionFailure('placement.resumed', connectionId),
+      () => this.placement.resume(connectionId, placementRequest),
+    );
   }
 }
 
@@ -517,21 +589,25 @@ export class McpPlacementController {
     @Body() body: unknown,
     @Req() request: ActionRequest,
   ): Promise<RebalanceRunView> {
-    const confirmed = movesOf(body);
-    try {
-      this.registry.get(id);
-      return approved(
-        actionId,
-        await this.placement.approveAction(
-          id,
-          actionId,
-          confirmed,
-          requestOf(request, this.workspace, 'mcp'),
-        ),
-      );
-    } catch (error) {
-      throw mapMcpError(this.logger, error, 'Failed to approve the placement action');
-    }
+    const placementRequest = requestOf(request, this.workspace, 'mcp');
+    return recordingFailure(
+      this.placement,
+      request,
+      placementRequest,
+      actionFailure('placement.action.approve', id, actionId),
+      async () => {
+        const confirmed = movesOf(body);
+        try {
+          this.registry.get(id);
+          return approved(
+            actionId,
+            await this.placement.approveAction(id, actionId, confirmed, placementRequest),
+          );
+        } catch (error) {
+          throw mapMcpError(this.logger, error, 'Failed to approve the placement action');
+        }
+      },
+    );
   }
 
   @Post('instance/:id/placement/actions/:actionId/reject')
@@ -541,15 +617,24 @@ export class McpPlacementController {
     @Param('actionId') actionId: string,
     @Req() request: ActionRequest,
   ): Promise<PlacementAction> {
-    try {
-      this.registry.get(id);
-      return rejected(
-        actionId,
-        await this.placement.rejectAction(id, actionId, requestOf(request, this.workspace, 'mcp')),
-      );
-    } catch (error) {
-      throw mapMcpError(this.logger, error, 'Failed to reject the placement action');
-    }
+    const placementRequest = requestOf(request, this.workspace, 'mcp');
+    return recordingFailure(
+      this.placement,
+      request,
+      placementRequest,
+      actionFailure('placement.action.reject', id, actionId),
+      async () => {
+        try {
+          this.registry.get(id);
+          return rejected(
+            actionId,
+            await this.placement.rejectAction(id, actionId, placementRequest),
+          );
+        } catch (error) {
+          throw mapMcpError(this.logger, error, 'Failed to reject the placement action');
+        }
+      },
+    );
   }
 
   @Post('instance/:id/placement/actions/:actionId/cancel')
@@ -559,14 +644,23 @@ export class McpPlacementController {
     @Param('actionId') actionId: string,
     @Req() request: ActionRequest,
   ): Promise<RebalanceRunView> {
-    try {
-      this.registry.get(id);
-      return cancelled(
-        actionId,
-        await this.placement.cancelAction(id, actionId, requestOf(request, this.workspace, 'mcp')),
-      );
-    } catch (error) {
-      throw mapMcpError(this.logger, error, 'Failed to cancel the placement action');
-    }
+    const placementRequest = requestOf(request, this.workspace, 'mcp');
+    return recordingFailure(
+      this.placement,
+      request,
+      placementRequest,
+      actionFailure('placement.action.cancel', id, actionId),
+      async () => {
+        try {
+          this.registry.get(id);
+          return cancelled(
+            actionId,
+            await this.placement.cancelAction(id, actionId, placementRequest),
+          );
+        } catch (error) {
+          throw mapMcpError(this.logger, error, 'Failed to cancel the placement action');
+        }
+      },
+    );
   }
 }

@@ -1,5 +1,5 @@
 import { activityRecorded } from '@app/activity/activity-actions';
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { Test } from '@nestjs/testing';
@@ -259,6 +259,7 @@ describe('PlacementController actions', () => {
       cancelAction: jest.fn().mockResolvedValue({ status: 'cancelling', run: { id: 'p1' } }),
       pause: jest.fn().mockResolvedValue(status),
       resume: jest.fn().mockResolvedValue(status),
+      recordFailure: jest.fn(),
     };
   }
 
@@ -404,6 +405,77 @@ describe('PlacementController actions', () => {
     expect(own.action.approvedBy).toMatchObject({ email: 'ops@example.com' });
   });
 
+  it('records an approval with a bad moves body when sign-in is off', async () => {
+    const service = actions();
+    const request = { actor: null, ip: '10.1.1.1' };
+    await expect(
+      controllerOf(service, false).approve('c1', 'p1', { moves: 'x' }, request as never),
+    ).rejects.toMatchObject({ status: 400 });
+    expect(service.recordFailure).toHaveBeenCalledWith(
+      expect.objectContaining({ actor: ANONYMOUS_PLACEMENT_ACTOR, ip: '10.1.1.1', source: 'ui' }),
+      {
+        action: 'placement.action.approve',
+        statusCode: 400,
+        connectionId: 'c1',
+        targetType: 'placement_action',
+        targetId: 'p1',
+      },
+    );
+  });
+
+  it('records an action it does not hold and a request that threw', async () => {
+    const service = actions();
+    service.approveAction.mockResolvedValue({ status: 'not_found' });
+    service.rejectAction.mockRejectedValue(new Error('storage down'));
+    await expect(
+      controllerOf(service, false).approve('c1', 'p9', { moves }, req(null)),
+    ).rejects.toMatchObject({ status: 404 });
+    await expect(controllerOf(service, false).reject('c1', 'p1', req(null))).rejects.toThrow(
+      'storage down',
+    );
+    expect(service.recordFailure.mock.calls.map(([, input]) => input)).toEqual([
+      {
+        action: 'placement.action.approve',
+        statusCode: 404,
+        connectionId: 'c1',
+        targetType: 'placement_action',
+        targetId: 'p9',
+      },
+      {
+        action: 'placement.action.reject',
+        statusCode: 500,
+        connectionId: 'c1',
+        targetType: 'placement_action',
+        targetId: 'p1',
+      },
+    ]);
+  });
+
+  it('records a pause that failed against the connection', async () => {
+    const service = actions();
+    service.pause.mockRejectedValue(new Error('storage down'));
+    await expect(controllerOf(service, false).pause('c1', req(null))).rejects.toThrow();
+    expect(service.recordFailure.mock.calls[0][1]).toEqual({
+      action: 'placement.paused',
+      statusCode: 500,
+      connectionId: 'c1',
+      targetType: 'connection',
+      targetId: 'c1',
+    });
+  });
+
+  it('records no second row for a refusal the service already recorded', async () => {
+    const service = actions();
+    service.approveAction.mockImplementation(async (_c, _a, _m, request) => {
+      request.recorded();
+      return { status: 'changed', reason: 'plan_changed' };
+    });
+    await expect(
+      controllerOf(service, false).approve('c1', 'p1', { moves }, req(null)),
+    ).rejects.toMatchObject({ status: 409 });
+    expect(service.recordFailure).not.toHaveBeenCalled();
+  });
+
   it('answers 404 for an action it does not hold', async () => {
     const service = actions();
     service.getAction.mockResolvedValue(null);
@@ -446,9 +518,40 @@ describe('McpPlacementController actions', () => {
     });
   });
 
+  it('records a failed agent request when sign-in is off', async () => {
+    const service = {
+      cancelAction: jest.fn(),
+      recordFailure: jest.fn(),
+    };
+    const registry = {
+      get: jest.fn(() => {
+        throw new NotFoundException('Connection c9 not found');
+      }),
+    };
+    const controller = new McpPlacementController(
+      service as unknown as PlacementService,
+      registry as never,
+      { enabled: false } as WorkspaceConfig,
+    );
+    await expect(
+      controller.cancel('c9', 'p1', { actor: null, ip: '10.2.2.2' } as never),
+    ).rejects.toMatchObject({ status: 404 });
+    expect(service.recordFailure).toHaveBeenCalledWith(
+      expect.objectContaining({ ip: '10.2.2.2', source: 'mcp' }),
+      {
+        action: 'placement.action.cancel',
+        statusCode: 404,
+        connectionId: 'c9',
+        targetType: 'placement_action',
+        targetId: 'p1',
+      },
+    );
+  });
+
   it('answers 409 plan_changed to an agent with stale moves', async () => {
     const service = {
       approveAction: jest.fn().mockResolvedValue({ status: 'changed', reason: 'plan_changed' }),
+      recordFailure: jest.fn(),
     };
     const controller = new McpPlacementController(
       service as unknown as PlacementService,

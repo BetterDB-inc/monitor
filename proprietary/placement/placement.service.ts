@@ -100,6 +100,19 @@ export interface PlacementRequest {
   recorded?: () => void;
 }
 
+export interface PlacementFailure {
+  action:
+    | 'placement.action.approve'
+    | 'placement.action.reject'
+    | 'placement.action.cancel'
+    | 'placement.paused'
+    | 'placement.resumed';
+  statusCode: number;
+  connectionId: string;
+  targetType: 'placement_action' | 'connection';
+  targetId: string;
+}
+
 const APPROVE_STATUS: Record<PlacementApproveResult['status'], number> = {
   started: 200,
   blocked: 403,
@@ -745,7 +758,6 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       const config = this.registry.getConfig(key.split('\u0000')[0]);
       if ((config?.membership?.seedId ?? config?.id) === seedId) this.gateCache.delete(key);
     }
-    const status = await this.statusOf(seedId, saved);
     this.record(request, {
       actor: request.actor,
       action: paused ? 'placement.paused' : 'placement.resumed',
@@ -756,7 +768,21 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       targetId: seedId,
       details: { pausedAt: saved.pausedAt ?? null },
     });
-    return status;
+    return this.statusOf(seedId, saved);
+  }
+
+  recordFailure(request: PlacementRequest, failure: PlacementFailure): void {
+    const config = this.registry.getConfig(failure.connectionId);
+    const seedId = config?.membership?.seedId ?? failure.connectionId;
+    this.record(request, {
+      actor: request.actor,
+      action: failure.action,
+      statusCode: failure.statusCode,
+      ip: request.ip,
+      connectionId: seedId,
+      targetType: failure.targetType,
+      targetId: failure.targetType === 'connection' ? seedId : failure.targetId,
+    });
   }
 
   private recordAction(

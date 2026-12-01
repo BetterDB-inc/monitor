@@ -2555,7 +2555,34 @@ describe('PlacementService in Approve mode', () => {
     );
   });
 
-  it('records no pause when the status after it cannot be read', async () => {
+  it('records a failed request against the seed of the cluster', async () => {
+    const { service, activity } = await approving({ configs: withMember });
+    const recorded = jest.fn();
+
+    service.recordFailure(
+      { ...request, recorded },
+      {
+        action: 'placement.action.approve',
+        statusCode: 404,
+        connectionId: 'member',
+        targetType: 'placement_action',
+        targetId: 'p9',
+      },
+    );
+
+    expect(activity.record).toHaveBeenCalledWith({
+      actor,
+      action: 'placement.action.approve',
+      statusCode: 404,
+      ip: '10.9.9.9',
+      connectionId: 'seed',
+      targetType: 'placement_action',
+      targetId: 'p9',
+    });
+    expect(recorded).toHaveBeenCalled();
+  });
+
+  it('records a saved pause even when the status after it cannot be read', async () => {
     const { service, activity } = await approving();
     jest
       .spyOn(service as unknown as { statusOf: () => Promise<never> }, 'statusOf')
@@ -2566,10 +2593,10 @@ describe('PlacementService in Approve mode', () => {
       'support unreadable',
     );
 
-    expect(activity.record).not.toHaveBeenCalledWith(
-      expect.objectContaining({ action: 'placement.paused' }),
+    expect(activity.record).toHaveBeenCalledWith(
+      expect.objectContaining({ action: 'placement.paused', statusCode: 200 }),
     );
-    expect(recorded).not.toHaveBeenCalled();
+    expect(recorded).toHaveBeenCalled();
   });
 
   it('proposes the plan of a shard that stayed over the trigger and sends the proposal webhook', async () => {
