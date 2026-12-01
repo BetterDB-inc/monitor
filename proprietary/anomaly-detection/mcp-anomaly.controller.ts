@@ -13,6 +13,8 @@ import { ConnectionRegistry } from '@app/connections/connection-registry.service
 import { ValidateInstanceIdPipe, mapMcpError, safeLimit, safeParseInt } from '@app/mcp/mcp-helpers';
 import { AnomalyService } from './anomaly.service';
 import { PlacementService } from '../placement/placement.service';
+import { PlacementRunnerService } from '../placement/placement-runner.service';
+import { type RebalanceRunView } from './slot-rebalance-run';
 import { DISAGREEMENT_LIST_LIMIT, withDisputedShardsOnly } from './topology-disagreements';
 import { capDivergenceReport } from './topology-divergence-report';
 import { MetricType } from './types';
@@ -33,6 +35,7 @@ export class McpAnomalyController {
     private readonly anomalyService: AnomalyService,
     private readonly registry: ConnectionRegistry,
     private readonly placement: PlacementService,
+    private readonly runner: PlacementRunnerService,
   ) {}
 
   @Get('instance/:id/history/anomalies')
@@ -100,13 +103,14 @@ export class McpAnomalyController {
   }
 
   @Get('instance/:id/anomalies/slot-rebalance')
-  getRebalanceRuns(@Param('id', ValidateInstanceIdPipe) id: string) {
+  async getRebalanceRuns(
+    @Param('id', ValidateInstanceIdPipe) id: string,
+  ): Promise<RebalanceRunView[]> {
     try {
       this.registry.get(id);
+      const runs = await this.runner.runsSnapshot(id);
       // An agent token is not an admin session, so the email is never shared here.
-      return this.anomalyService
-        .getRebalanceRunsSnapshot(id)
-        .map((run) => ({ ...run, startedBy: { ...run.startedBy, email: null } }));
+      return runs.map((run) => ({ ...run, startedBy: { ...run.startedBy, email: null } }));
     } catch (error) {
       throw mapMcpError(this.logger, error, 'Failed to get slot rebalance runs');
     }

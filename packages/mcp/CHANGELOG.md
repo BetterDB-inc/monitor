@@ -15,10 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   entries, with the full counts.
 - `get_slot_migrations`: the slot migrations in progress on a cluster, asked
   of every primary. `complete` is false when some of them could not be read.
-- `get_rebalance_runs`: the slot rebalances started from the monitor that
-  are running or ended in the last hour, with the state of each move and the
-  projected and measured load. Read-only; the email of the person who
-  started a run is not shared.
+- `get_rebalance_runs`: the slot rebalances of a cluster that are running or
+  ended in the last hour, also after a monitor restart, with the state of
+  each move and the projected and measured load. Read-only; it reads nothing
+  from the cluster and the email of the person who started a run is not
+  shared.
 
 ## [1.7.0] - 2026-11-30
 

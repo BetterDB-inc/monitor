@@ -6,6 +6,7 @@ import { AgentTokenGuard } from '@app/common/guards/agent-token.guard';
 import { ConnectionRegistry } from '@app/connections/connection-registry.service';
 import { LicenseGuard } from '@proprietary/licenses';
 import { PlacementService } from '../../placement/placement.service';
+import { PlacementRunnerService } from '../../placement/placement-runner.service';
 
 describe('McpAnomalyController', () => {
   let controller: McpAnomalyController;
@@ -16,11 +17,11 @@ describe('McpAnomalyController', () => {
     getHotShards: jest.fn(),
     getTopologyDisagreements: jest.fn(),
     getReplicationDivergenceHistory: jest.fn(),
-    getRebalanceRunsSnapshot: jest.fn(),
     getTopologyDivergence: jest.fn(),
   };
   const registry = { get: jest.fn() };
   const placement = { withPlacementBlocker: jest.fn() };
+  const runner = { runsSnapshot: jest.fn(), followRuns: jest.fn() };
 
   beforeEach(async () => {
     jest.clearAllMocks();
@@ -32,6 +33,7 @@ describe('McpAnomalyController', () => {
         { provide: AnomalyService, useValue: svc },
         { provide: ConnectionRegistry, useValue: registry },
         { provide: PlacementService, useValue: placement },
+        { provide: PlacementRunnerService, useValue: runner },
       ],
     })
       .overrideGuard(AgentTokenGuard)
@@ -244,7 +246,7 @@ describe('McpAnomalyController', () => {
     );
   });
 
-  it('rebalance runs keep the user id, drop the email and keep the order', () => {
+  it('rebalance runs keep the user id, drop the email and keep the order', async () => {
     const run = (sourceShardId: string, startedAt: number) => ({
       sourceShardId,
       startedAt,
@@ -253,29 +255,30 @@ describe('McpAnomalyController', () => {
       jobs: [],
     });
     const runs = [run('b', 2000), run('a', 1000)];
-    svc.getRebalanceRunsSnapshot.mockReturnValue(runs);
+    runner.runsSnapshot.mockResolvedValue(runs);
 
-    expect(controller.getRebalanceRuns('inst1')).toEqual(
+    await expect(controller.getRebalanceRuns('inst1')).resolves.toEqual(
       runs.map((entry) => ({ ...entry, startedBy: { userId: 'u1', email: null } })),
     );
-    expect(svc.getRebalanceRunsSnapshot).toHaveBeenCalledWith('inst1');
+    expect(runner.runsSnapshot).toHaveBeenCalledWith('inst1');
+    expect(runner.followRuns).not.toHaveBeenCalled();
     expect(runs[0].startedBy.email).toBe('admin@example.com');
   });
 
-  it('rebalance runs return 404 for an unregistered instance', () => {
+  it('rebalance runs with no named person who started them come back unchanged', async () => {
+    const runs = [{ sourceShardId: 'a', startedBy: { userId: null, email: null } }];
+    runner.runsSnapshot.mockResolvedValue(runs);
+
+    await expect(controller.getRebalanceRuns('inst1')).resolves.toEqual(runs);
+  });
+
+  it('rebalance runs return 404 for an unregistered instance', async () => {
     registry.get.mockImplementationOnce(() => {
       throw new NotFoundException('nope');
     });
 
-    let caught: unknown;
-    try {
-      controller.getRebalanceRuns('ghost');
-    } catch (error) {
-      caught = error;
-    }
-
-    expect((caught as HttpException).getStatus()).toBe(404);
-    expect(svc.getRebalanceRunsSnapshot).not.toHaveBeenCalled();
+    await expect(controller.getRebalanceRuns('ghost')).rejects.toMatchObject({ status: 404 });
+    expect(runner.runsSnapshot).not.toHaveBeenCalled();
   });
 
   it('topology divergence caps the node and entry lists and reports the totals', () => {
