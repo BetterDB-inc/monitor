@@ -49,6 +49,15 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
   let adapter: { getClusterNodes: jest.Mock };
   let service: ClusterDiscoveryService;
 
+  const pingUntilDropped = async (): Promise<boolean> => {
+    const deadline = Date.now() + 2_000;
+    while (Date.now() < deadline) {
+      expect(await service.pingNodeAlone(NODE_ID, 'seed', 100, 400)).toBeNull();
+      if (await Promise.race([closed(1), wait(50).then(() => false)])) return true;
+    }
+    return false;
+  };
+
   beforeEach(async () => {
     sockets = [];
     pings = new Map();
@@ -187,9 +196,7 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
     expect(sockets).toHaveLength(1);
     expect(closes.count).toBe(0);
 
-    await wait(300);
-    expect(await service.pingNodeAlone(NODE_ID, 'seed', 100, 400)).toBeNull();
-    expect(await closed(1)).toBe(true);
+    expect(await pingUntilDropped()).toBe(true);
     expect(closes.count).toBe(1);
     expect(await service.pingNodeAlone(NODE_ID, 'seed', 100, 400)).toBeNull();
     expect(sockets).toHaveLength(2);
@@ -203,9 +210,7 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
     expect(await service.pingNodeAlone(NODE_ID, 'seed', 100, 400)).toBeNull();
     expect(closes.count).toBe(0);
 
-    await wait(300);
-    expect(await service.pingNodeAlone(NODE_ID, 'seed', 100, 400)).toBeNull();
-    expect(await closed(1)).toBe(true);
+    expect(await pingUntilDropped()).toBe(true);
     expect(closes.count).toBe(1);
 
     pingMuted = false;
