@@ -4,8 +4,11 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import {
   DEFAULT_PLACEMENT_SETTINGS,
   PLACEMENT_OPEN_STATES,
+  type PlacementAction,
+  type PlacementActionListParams,
   type PlacementActionView,
   type PlacementSettings,
+  type PlacementVerdict,
   type PlacementStatus,
 } from '@betterdb/shared';
 import type { RebalancePlan } from '../../types/anomaly';
@@ -17,6 +20,7 @@ const { api, canMutate } = vi.hoisted(() => ({
     approveAction: vi.fn(),
     rejectAction: vi.fn(),
     cancelAction: vi.fn(),
+    rollbackAction: vi.fn(),
     pause: vi.fn(),
     resume: vi.fn(),
     clusterNodes: vi.fn(),
@@ -173,9 +177,13 @@ async function show(
   items: PlacementActionView[],
   pausedAt: number | null = null,
   discovered: DiscoveredNode[] = nodes,
+  finished: PlacementAction[] = [],
   settings: PlacementSettings = action().settingsSnapshot,
 ) {
-  api.listActions.mockResolvedValue({ items, nextCursor: null });
+  api.listActions.mockImplementation(async (_id: string, params: PlacementActionListParams) => ({
+    items: params.states?.includes('proposed') ? items : finished,
+    nextCursor: null,
+  }));
   api.clusterNodes.mockResolvedValue(discovered);
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
@@ -244,7 +252,7 @@ describe('PlacementActions', () => {
   });
 
   it('shows the policy an approval runs with, not the one the proposal was made under', async () => {
-    await show([action()], null, nodes, {
+    await show([action()], null, nodes, [], {
       ...action().settingsSnapshot,
       maxMigrationsPerHour: 5,
       maintenanceWindows: [],
@@ -567,7 +575,247 @@ describe('PlacementActions', () => {
       expect(screen.queryByRole('button', { name })).not.toBeInTheDocument();
     }
     expect(
-      screen.getByText('Only an admin can approve, reject, cancel or pause slot moves.'),
+      screen.getByText('Only an admin can approve, reject, cancel, roll back or pause slot moves.'),
     ).toBeInTheDocument();
+  });
+
+  describe('finished slot moves', () => {
+    const NOW = new Date(2026, 10, 26, 14, 5).getTime();
+    const ENDED = new Date(2026, 10, 26, 14, 2).getTime();
+
+    const verdict = (overrides: Partial<PlacementVerdict> = {}): PlacementVerdict => ({
+      verdict: 'pass',
+      projectedDrop: 1.8,
+      actualDrop: 1.7,
+      nodeRatioBefore: 3,
+      projectedNodeRatio: 1.2,
+      measuredNodeRatio: 1.3,
+      worse: [],
+      carried: [],
+      ...overrides,
+    });
+
+    const finished = (overrides: Partial<PlacementAction> = {}) =>
+      action({
+        id: 'act-3',
+        state: 'succeeded',
+        approvedAt: CREATED,
+        startedAt: CREATED,
+        endedAt: ENDED,
+        verifiedAt: ENDED,
+        approvedBy: { source: 'ui', userId: 'u1', email: null, via: 'session', tokenId: null },
+        verdict: verdict(),
+        ...overrides,
+      });
+
+    const finishedList = () => screen.findByRole('list', { name: 'Finished slot moves' });
+    const finishedItem = async () => (await finishedList()).children[0] as HTMLElement;
+
+    it('reads the slot moves that ended in the last two days', async () => {
+      await show([]);
+
+      await waitFor(() =>
+        expect(api.listActions).toHaveBeenCalledWith(
+          'conn-1',
+          {
+            states: [
+              'succeeded',
+              'ineffective',
+              'inconclusive',
+              'rolled_back',
+              'rollback_blocked',
+              'rollback_failed',
+            ],
+            from: NOW - 48 * 60 * 60_000,
+          },
+          expect.anything(),
+        ),
+      );
+    });
+
+    it('says a move helped as projected', async () => {
+      await show([], null, nodes, [finished()]);
+
+      const item = within(await finishedList()).getByRole('listitem');
+      expect(item).toHaveTextContent('Move slots from 10.0.0.1:6379 to 10.0.0.2:6379.');
+      expect(item).toHaveTextContent(
+        'Helped as projected: from 3x to 1.3x the median (projected 1.2x).',
+      );
+    });
+
+    it('says a move did not help and offers an admin to roll it back', async () => {
+      api.rollbackAction.mockResolvedValue({});
+      await show([], null, nodes, [
+        finished({
+          state: 'ineffective',
+          verdict: verdict({ verdict: 'ineffective', actualDrop: 0.2, measuredNodeRatio: 2.8 }),
+        }),
+      ]);
+
+      const item = within(await finishedList()).getByRole('listitem');
+      expect(item).toHaveTextContent(
+        "Didn't help as projected: not rolled back. From 3x to 2.8x the median (projected 1.2x).",
+      );
+      fireEvent.click(within(item).getByRole('button', { name: 'Roll back' }));
+      const dialog = screen.getByRole('dialog');
+      expect(dialog).toHaveTextContent('Roll back this slot move?');
+      expect(dialog).toHaveTextContent(
+        'BetterDB moves these slots back to 10.0.0.1:6379. The rollback skips the hourly budget and the cooldown; the other safety checks still apply.',
+      );
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Roll back' }));
+
+      await waitFor(() => expect(api.rollbackAction).toHaveBeenCalledWith('conn-1', 'act-3'));
+    });
+
+    it.each([
+      [
+        'ranges_moved',
+        'Some of its slots moved again since, so moving them back would undo later moves.',
+      ],
+      ['too_old', 'It ended more than 24 hours ago.'],
+      ['state', 'It was rolled back already, or it is not a move that can be rolled back.'],
+    ])('explains a rollback the server refuses as %s', async (reason, text) => {
+      api.rollbackAction.mockRejectedValue(new ApiError('Conflict', 409, { reason }));
+      await show([], null, nodes, [finished()]);
+
+      fireEvent.click(
+        within(within(await finishedList()).getByRole('listitem')).getByRole('button', {
+          name: 'Roll back',
+        }),
+      );
+      const dialog = screen.getByRole('dialog');
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Roll back' }));
+
+      expect(await within(dialog).findByRole('alert')).toHaveTextContent(text);
+    });
+
+    it('shows what the safety checks wait for when a rollback is held back', async () => {
+      api.rollbackAction.mockRejectedValue(
+        new ApiError('Forbidden', 403, {
+          blockedBy: 'gate',
+          blockers: [{ kind: 'paused', scope: 'cluster', detail: 'Slot moves are paused.' }],
+        }),
+      );
+      await show([], null, nodes, [finished()]);
+
+      fireEvent.click(
+        within(within(await finishedList()).getByRole('listitem')).getByRole('button', {
+          name: 'Roll back',
+        }),
+      );
+      const dialog = screen.getByRole('dialog');
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Roll back' }));
+
+      expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+        'Waits for: Slot moves are paused.',
+      );
+    });
+
+    it('lists what got worse on a move that was kept', async () => {
+      await show([], null, nodes, [
+        finished({
+          verdict: verdict({
+            verdict: 'worse',
+            worse: [
+              { nodeId: TARGET, rule: 'node_cpu_limit', value: 950_000, limit: 800_000 },
+              { nodeId: TARGET, rule: 'trigger_ratio', value: 2.5, limit: 2 },
+              { nodeId: SOURCE, rule: 'ping', value: 80, limit: 50 },
+            ],
+          }),
+        }),
+      ]);
+
+      const item = await finishedItem();
+      expect(item).toHaveTextContent('Made things worse: not rolled back.');
+      const worse = within(item).getByRole('list', { name: 'What got worse' });
+      expect(
+        within(worse)
+          .getAllByRole('listitem')
+          .map((row) => row.textContent),
+      ).toEqual([
+        '10.0.0.2:6379: 0.95 of a core, over the 0.8 limit.',
+        '10.0.0.2:6379: 2.5x the median, over the 2x trigger.',
+        '10.0.0.1:6379: PING 80 ms, over 50 ms.',
+      ]);
+      expect(within(item).getByRole('button', { name: 'Roll back' })).toBeEnabled();
+    });
+
+    it.each([
+      ['rolled_back', 'Made things worse: rolled back.'],
+      ['rollback_failed', 'Made things worse: the rollback failed. Not sent: the rollback failed.'],
+      [
+        'rollback_blocked',
+        'Made things worse: the rollback was blocked. Not sent: the rollback failed.',
+      ],
+    ] as const)('says how the rollback of a worse move ended as %s', async (state, text) => {
+      await show([], null, nodes, [
+        finished({
+          state,
+          rolledBackBy: 'act-4',
+          message: state === 'rolled_back' ? null : 'Not sent: the rollback failed.',
+          verdict: verdict({
+            verdict: 'worse',
+            worse: [{ nodeId: TARGET, rule: 'ping', value: 80, limit: 50 }],
+          }),
+        }),
+      ]);
+
+      const item = await finishedItem();
+      expect(item).toHaveTextContent(text);
+      expect(within(item).getByRole('list', { name: 'What got worse' })).toHaveTextContent(
+        '10.0.0.2:6379: PING 80 ms, over 50 ms.',
+      );
+      expect(within(item).queryByRole('button', { name: 'Roll back' })).not.toBeInTheDocument();
+    });
+
+    it.each([
+      ['no_samples', 'Could not be judged: there were no node CPU reads.'],
+      ['cluster_moved', 'Could not be judged: the load of the whole cluster changed.'],
+    ] as const)('says why a move could not be judged (%s)', async (reason, text) => {
+      await show([], null, nodes, [
+        finished({ state: 'inconclusive', verdict: verdict({ verdict: 'inconclusive', reason }) }),
+      ]);
+
+      const item = within(await finishedList()).getByRole('listitem');
+      expect(item).toHaveTextContent(text);
+      expect(within(item).queryByRole('button', { name: 'Roll back' })).not.toBeInTheDocument();
+    });
+
+    it('describes a rollback by its own action and how it ended', async () => {
+      await show([], null, nodes, [
+        finished({
+          id: 'act-4',
+          kind: 'rollback',
+          rollbackOf: 'act-3',
+          state: 'rolled_back',
+          verdict: null,
+        }),
+        finished({ rolledBackBy: 'act-4' }),
+      ]);
+
+      const items = within(await finishedList()).getAllByRole('listitem');
+      expect(items[0]).toHaveTextContent('Move slots back to 10.0.0.1:6379 from 10.0.0.2:6379.');
+      expect(items[0]).toHaveTextContent('Every slot is back on its source.');
+      expect(items[1]).toHaveTextContent('Rolled back on request.');
+      for (const item of items) {
+        expect(within(item).queryByRole('button', { name: 'Roll back' })).not.toBeInTheDocument();
+      }
+    });
+
+    it('offers no rollback for a move that ended more than 24 hours ago', async () => {
+      await show([], null, nodes, [finished({ endedAt: NOW - 24 * 60 * 60_000 - 1 })]);
+
+      const item = within(await finishedList()).getByRole('listitem');
+      expect(within(item).queryByRole('button', { name: 'Roll back' })).not.toBeInTheDocument();
+    });
+
+    it('lets a member see the finished moves without rolling them back', async () => {
+      canMutate.mockReturnValue(false);
+      await show([], null, nodes, [finished()]);
+
+      const item = within(await finishedList()).getByRole('listitem');
+      expect(item).toHaveTextContent('Helped as projected');
+      expect(within(item).queryByRole('button', { name: 'Roll back' })).not.toBeInTheDocument();
+    });
   });
 });

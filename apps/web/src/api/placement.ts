@@ -77,6 +77,11 @@ export const placementApi = {
       method: 'POST',
       headers: { 'x-connection-id': connectionId },
     }),
+  rollbackAction: (connectionId: string, actionId: string) =>
+    fetchApi<RebalanceRun>(`${actionPath(actionId)}/rollback`, {
+      method: 'POST',
+      headers: { 'x-connection-id': connectionId },
+    }),
   pause: (connectionId: string) =>
     fetchApi<PlacementStatus>('/anomaly/placement/pause', {
       method: 'POST',

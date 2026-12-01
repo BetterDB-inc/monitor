@@ -6,6 +6,8 @@ import {
   type PlacementAction,
   type PlacementActionView,
   type PlacementActionViewPage,
+  type PlacementActionState,
+  type PlacementActionPage,
   type PlacementMode,
   type PlacementPolicySaved,
   type PlacementSettings,
@@ -26,6 +28,22 @@ export const placementActionsQueryKey = (connectionId: string | undefined) => [
   'placement-actions',
   connectionId,
 ];
+
+export const placementFinishedQueryKey = (connectionId: string | undefined) => [
+  'placement-finished-actions',
+  connectionId,
+];
+
+export const PLACEMENT_FINISHED_STATES: readonly PlacementActionState[] = [
+  'succeeded',
+  'ineffective',
+  'inconclusive',
+  'rolled_back',
+  'rollback_blocked',
+  'rollback_failed',
+];
+
+const FINISHED_SPAN_MS = 48 * 60 * 60_000;
 
 export const placementNodesQueryKey = (connectionId: string | undefined) => [
   'placement-nodes',
@@ -133,10 +151,22 @@ export function usePlacementActions(connectionId: string | undefined, enabled = 
     enabled: active,
     queryKey: placementActionsQueryKey(connectionId),
   });
+  const { data: finished } = usePolling<PlacementActionPage>({
+    fetcher: (signal) =>
+      placementApi.listActions(
+        connectionId as string,
+        { states: [...PLACEMENT_FINISHED_STATES], from: Date.now() - FINISHED_SPAN_MS },
+        signal,
+      ),
+    interval: POLL_INTERVAL_MS,
+    enabled: active,
+    queryKey: placementFinishedQueryKey(connectionId),
+  });
 
   const settled = async () => {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: placementActionsQueryKey(connectionId) }),
+      queryClient.invalidateQueries({ queryKey: placementFinishedQueryKey(connectionId) }),
       queryClient.invalidateQueries({ queryKey: placementQueryKey(connectionId) }),
       queryClient.invalidateQueries({ queryKey: ['slot-rebalance-runs', connectionId] }),
     ]);
@@ -145,7 +175,10 @@ export function usePlacementActions(connectionId: string | undefined, enabled = 
     (statuses: readonly number[]) =>
     async (err: Error): Promise<void> => {
       if (err instanceof ApiError && statuses.includes(err.status)) {
-        await queryClient.invalidateQueries({ queryKey: placementActionsQueryKey(connectionId) });
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: placementActionsQueryKey(connectionId) }),
+          queryClient.invalidateQueries({ queryKey: placementFinishedQueryKey(connectionId) }),
+        ]);
       }
     };
   const outdated = refreshOn([409, 404]);
@@ -167,12 +200,20 @@ export function usePlacementActions(connectionId: string | undefined, enabled = 
     onError: outdated,
   });
 
+  const { mutateAsync: rollBack } = useMutation<RebalanceRun, Error, PlacementAction>({
+    mutationFn: (action) => placementApi.rollbackAction(connectionId as string, action.id),
+    onSuccess: settled,
+    onError: outdated,
+  });
+
   return {
     actions: active ? (data?.items ?? null) : null,
+    finished: active ? (finished?.items ?? null) : null,
     error,
     approve,
     reject,
     cancel,
+    rollBack,
   };
 }
 
