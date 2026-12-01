@@ -37616,12 +37616,31 @@ describe('AnomalyService', () => {
       expect(service.getRecentEvents(100, MetricType.PLACEMENT_ROLLBACK)).toEqual([]);
     });
 
-    it('still raises the guard event when the conditional save fails', async () => {
-      storage.saveAnomalyEventIfNoneOpen.mockRejectedValue(new Error('storage down'));
+    it('retries the conditional save when it throws, and raises the event once it saves', async () => {
+      storage.saveAnomalyEventIfNoneOpen
+        .mockRejectedValueOnce(new Error('storage down'))
+        .mockResolvedValueOnce(true);
 
       await service.placementGuardTripped('conn-1', action(), TRIP);
 
-      expect(storage.saveAnomalyEvent).toHaveBeenCalledTimes(1);
+      expect(storage.saveAnomalyEventIfNoneOpen).toHaveBeenCalledTimes(2);
+      expect(service.getRecentEvents(100, MetricType.PLACEMENT_ROLLBACK)).toEqual([
+        expect.objectContaining({ dedupeKey: 'placement-guard:action-1', resolved: false }),
+      ]);
+    });
+
+    it('never saves the guard event unconditionally, and logs once the conditional save keeps throwing', async () => {
+      const errors = jest.spyOn((service as any).logger, 'error').mockImplementation();
+      storage.saveAnomalyEventIfNoneOpen.mockRejectedValue(new Error('storage down'));
+
+      await expect(
+        service.placementGuardTripped('conn-1', action(), TRIP),
+      ).resolves.toBeUndefined();
+
+      expect(storage.saveAnomalyEventIfNoneOpen).toHaveBeenCalledTimes(3);
+      expect(storage.saveAnomalyEvent).not.toHaveBeenCalled();
+      expect(service.getRecentEvents(100, MetricType.PLACEMENT_ROLLBACK)).toEqual([]);
+      expect(errors).toHaveBeenCalledWith(expect.stringContaining('action-1'), expect.any(Error));
     });
 
     it('resolves the guard event of an action that ended, the stored one included', async () => {
