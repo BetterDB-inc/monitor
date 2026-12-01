@@ -11,6 +11,7 @@ export type {
 export { ShardLoadTracker } from '../../../apps/api/src/cluster/shard-load';
 export { resolveStalenessMs } from '../../../apps/api/src/prometheus/staleness';
 export { isManagedProviderBuild } from '../../../apps/api/src/monitor/provider-detector';
+export { isCloudModeValue } from '../../../apps/api/src/common/utils/cloud-mode';
 export {
   type HashTagAdvice,
   type HashTagRead,
@@ -93,6 +94,7 @@ const pinFile = join(__dirname, '..', 'product-pin.json');
 
 export const PINNED_FILES = [
   'apps/api/src/cluster/shard-load.ts',
+  'apps/api/src/common/utils/cloud-mode.ts',
   'apps/api/src/monitor/provider-detector.ts',
   'apps/api/src/prometheus/staleness.ts',
   'apps/api/src/storage/adapters/memory.adapter.ts',
