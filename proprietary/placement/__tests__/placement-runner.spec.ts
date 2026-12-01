@@ -3425,6 +3425,42 @@ describe('PlacementRunner', () => {
       expect(port.sends).toEqual([]);
     });
 
+    it('reuses the baseline of an approved action after a restart of the monitor that started it', async () => {
+      const id = await propose();
+      const baseline = [
+        { nodeId: 'src', shardId: 'src', p50Ms: 1 },
+        { nodeId: 't1', shardId: 't1', p50Ms: 30 },
+        { nodeId: 't2', shardId: 't2', p50Ms: 2 },
+      ];
+      let one = runner(port, 'instance-1:host-a');
+      await one.approve(id, confirmed(), ACTOR, 'ui', { ...POLICY, pingBaseline: baseline });
+      expect((await store.getPlacementAction(id))?.action.loadBefore).toEqual({
+        pings: baseline,
+        monitorId: 'instance-1:host-a',
+      });
+      port.report = {
+        jobViews: [{ jobName: 'job-1', sourceNodeId: 'src', targetNodeId: 't1', slotRange: '0-9' }],
+        finishedJobs: [],
+        failed: [],
+      };
+      now += 1_000;
+      await one.followRuns('seed');
+      await one.stop();
+      one = runner(port, 'instance-1:host-a');
+      await one.followRuns('seed');
+      port.pings.set('t1', 100);
+
+      for (let second = 0; second < 6; second += 1) {
+        await one.guard();
+        now += 1_000;
+      }
+
+      expect(port.cancels).toEqual(['src']);
+      expect(port.tripped.map((each) => each.message)).toEqual([
+        'PING to node t1 took over 90 ms for 5 seconds.',
+      ]);
+    });
+
     it('approves a proposal just inside its 30 minutes', async () => {
       const id = await propose();
       now = START + 30 * MINUTE - 1;

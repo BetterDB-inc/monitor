@@ -842,7 +842,9 @@ export class PlacementRunner implements SlotMoveFollower {
         approvedAt: now,
         settingsSnapshot: policy.settings,
         policyVersion: policy.version,
-        loadBefore: policy.pingBaseline ? { pings: policy.pingBaseline } : null,
+        loadBefore: policy.pingBaseline
+          ? { pings: policy.pingBaseline, monitorId: this.monitorId }
+          : null,
       });
       if (!approved) {
         const current = await this.store.getPlacementAction(actionId);
