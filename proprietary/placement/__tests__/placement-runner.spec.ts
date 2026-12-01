@@ -2018,4 +2018,145 @@ describe('PlacementRunner', () => {
       });
     });
   });
+
+  describe('history', () => {
+    // One step per run, each on nodes of its own, so no run waits for another.
+    const startOn = async (
+      on: PlacementRunner,
+      source: string,
+      target: string,
+      connectionId = 'seed-a',
+    ) => {
+      port.plans.set(source, plan(source, [target]));
+      const result = await on.run(connectionId, source, confirmed(source), ACTOR, POLICY);
+      expect(result.status).toBe('started');
+    };
+    const sources = async (on: PlacementRunner, since: number, limit?: number) =>
+      (await on.historyRuns('seed-a', { since, limit })).map((view) => view.sourceShardId);
+
+    beforeEach(() => {
+      port.nodes = [...port.nodes, node('src2', [[800, 900]]), node('src3', [[1000, 1100]])];
+    });
+
+    afterEach(() => jest.restoreAllMocks());
+
+    it('lists a run with its outcome after the live list dropped it', async () => {
+      // The store stamps the end of an action with the wall clock.
+      jest.spyOn(Date, 'now').mockImplementation(() => now);
+      const one = runner();
+      await startOn(one, 'src', 't1');
+      port.nodes = port.nodes.map((each) =>
+        each.id === 't1' ? { ...each, slots: [...each.slots, [0, 9]] } : each,
+      );
+      now += 10_000;
+      await one.followRuns('seed-a');
+      now += 10 * MINUTE;
+      await one.tick();
+      now += 120 * MINUTE;
+
+      expect(await one.followRuns('seed-a')).toEqual([]);
+      for (const each of [one, runner()]) {
+        expect(await each.historyRuns('seed-b', { since: START - MINUTE })).toEqual([
+          expect.objectContaining({
+            sourceShardId: 'src',
+            state: 'succeeded',
+            startedBy: expect.objectContaining({ email: 'ops@example.com' }),
+            outcomeUnavailable: true,
+          }),
+        ]);
+      }
+    });
+
+    it('leaves out runs started before since', async () => {
+      const one = runner();
+      await startOn(one, 'src', 't1');
+      now += 60 * MINUTE;
+      await startOn(one, 'src2', 't2');
+
+      expect(await sources(one, START + MINUTE)).toEqual(['src2']);
+      expect(await sources(one, now)).toEqual(['src2']);
+      expect(await sources(one, now + 1)).toEqual([]);
+    });
+
+    it('keeps a run that was approved before since and started after it', async () => {
+      const create = store.createPlacementAction.bind(store);
+      jest.spyOn(store, 'createPlacementAction').mockImplementationOnce(async (...args) => {
+        const created = await create(...args);
+        now += 30_000;
+        return created;
+      });
+      const one = runner();
+      await startOn(one, 'src', 't1');
+
+      expect(await sources(one, START + 1_000)).toEqual(['src']);
+    });
+
+    it('lists the newest runs first, at most the limit', async () => {
+      const one = runner();
+      await startOn(one, 'src', 't1');
+      now += MINUTE;
+      await startOn(one, 'src2', 't2');
+      now += MINUTE;
+      await startOn(one, 'src3', 't3');
+
+      expect(await sources(one, START)).toEqual(['src3', 'src2', 'src']);
+      expect(await sources(one, START, 2)).toEqual(['src3', 'src2']);
+      expect(await sources(one, START, 0)).toEqual(['src3']);
+    });
+
+    it('returns 50 runs by default and never more than 200', async () => {
+      const one = runner();
+      await startOn(one, 'src', 't1');
+      const stored = (await store.getPlacementAction('action-1'))!;
+      jest.spyOn(store, 'listPlacementActions').mockResolvedValue({
+        items: Array.from({ length: 250 }, (_, index) => ({
+          ...stored.action,
+          id: `listed-${index}`,
+        })),
+        nextCursor: null,
+      });
+      jest.spyOn(store, 'getPlacementAction').mockResolvedValue(stored);
+
+      expect(await sources(one, START)).toHaveLength(50);
+      expect(await sources(one, START, 10_000)).toHaveLength(200);
+    });
+
+    it('reads further pages past actions it leaves out', async () => {
+      const one = runner();
+      await startOn(one, 'src', 't1');
+      const stored = (await store.getPlacementAction('action-1'))!;
+      const list = jest
+        .spyOn(store, 'listPlacementActions')
+        .mockResolvedValueOnce({
+          items: [{ ...stored.action, id: 'never-started', startedAt: null }],
+          nextCursor: 'next',
+        })
+        .mockResolvedValueOnce({ items: [stored.action], nextCursor: null });
+
+      expect(await sources(one, START)).toEqual(['src']);
+      expect(list).toHaveBeenLastCalledWith('seed', expect.objectContaining({ cursor: 'next' }));
+    });
+
+    it('leaves out an action that never started', async () => {
+      jest
+        .spyOn(store, 'transitionPlacementAction')
+        .mockImplementationOnce(() => new Promise(() => undefined));
+      void runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+      for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve));
+      now += PLACEMENT_APPROVED_START_MS;
+      const other = runner(new FakePort());
+      await other.tick();
+
+      expect((await store.getPlacementAction('action-1'))?.action.state).toBe('expired');
+      expect(await sources(other, START - MINUTE)).toEqual([]);
+    });
+
+    it('lists only the runs of the asked cluster', async () => {
+      const one = runner();
+      await startOn(one, 'src', 't1', 'other-conn');
+
+      expect(await sources(one, START)).toEqual([]);
+      expect(await one.historyRuns('other-conn', { since: START })).toHaveLength(1);
+    });
+  });
 });

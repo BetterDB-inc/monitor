@@ -435,10 +435,58 @@ describe('AnomalyController.startTopologyFullCheck', () => {
 
 describe('AnomalyController slot rebalance runs', () => {
   const run = { sourceShardId: 'src', startedBy: { userId: 'u1', email: 'admin@example.com' } };
-  const runner = { followRuns: jest.fn().mockResolvedValue([run]) };
+  const runner = {
+    followRuns: jest.fn().mockResolvedValue([run]),
+    historyRuns: jest.fn().mockResolvedValue([run]),
+  };
   const controller = new AnomalyController({} as AnomalyService, passThrough, runner as never);
   const asRole = (role: 'admin' | 'member' | null) =>
     ({ actor: role ? { userId: 'u2', role } : null }) as never;
+  const list = (history?: string, since?: string, limit?: string) =>
+    controller.getRebalanceRuns('c1', asRole('admin'), history, since, limit);
+
+  beforeEach(() => jest.clearAllMocks());
+  afterEach(() => jest.restoreAllMocks());
+
+  it.each([undefined, 'false', '1'])('lists the live runs for history=%s', async (history) => {
+    await expect(list(history)).resolves.toEqual([run]);
+    expect(runner.followRuns).toHaveBeenCalledWith('c1');
+    expect(runner.historyRuns).not.toHaveBeenCalled();
+  });
+
+  it('reads the last 7 days of history by default, without following the runs', async () => {
+    const now = 10 * 24 * 3_600_000;
+    jest.spyOn(Date, 'now').mockReturnValue(now);
+
+    await expect(list('true')).resolves.toEqual([run]);
+
+    expect(runner.historyRuns).toHaveBeenCalledWith('c1', {
+      since: now - 7 * 24 * 3_600_000,
+      limit: undefined,
+    });
+    expect(runner.followRuns).not.toHaveBeenCalled();
+  });
+
+  it('passes the asked since and limit on to the history', async () => {
+    await list('true', '123', '5');
+    expect(runner.historyRuns).toHaveBeenCalledWith('c1', { since: 123, limit: 5 });
+  });
+
+  it.each([
+    ['abc', undefined],
+    ['-1', undefined],
+    [undefined, 'abc'],
+  ])('refuses history with since=%s and limit=%s', async (since, limit) => {
+    await expect(list('true', since, limit)).rejects.toThrow(BadRequestException);
+    expect(runner.historyRuns).not.toHaveBeenCalled();
+  });
+
+  it('hides the email of the admin from members in the history too', async () => {
+    for (const role of ['member', null] as const) {
+      const [listed] = await controller.getRebalanceRuns('c1', asRole(role), 'true');
+      expect(listed.startedBy).toEqual({ userId: 'u1', email: null });
+    }
+  });
 
   it('shows an admin who started each run', async () => {
     const [listed] = await controller.getRebalanceRuns('c1', asRole('admin'));
