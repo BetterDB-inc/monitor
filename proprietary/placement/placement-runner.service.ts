@@ -41,7 +41,8 @@ export class PlacementRunnerService
     });
   }
 
-  private readLoopDelay(): number {
+  private async readLoopDelay(): Promise<number> {
+    await new Promise((resolve) => setTimeout(resolve, 1));
     const maxMs = this.loopDelay.max / 1e6;
     this.loopDelay.reset();
     return maxMs;

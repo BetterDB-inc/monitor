@@ -192,7 +192,7 @@ export interface PlacementRunnerDeps {
   newId?: () => string;
   warn?: (message: string) => void;
   audit?: (input: ActivityInput) => void;
-  loopDelayMs?: () => number;
+  loopDelayMs?: () => number | Promise<number>;
   monitorId?: string;
   clock?: () => number;
 }
@@ -317,7 +317,7 @@ export class PlacementRunner implements SlotMoveFollower {
   private readonly newId: () => string;
   private readonly warn: (message: string) => void;
   private readonly audit: (input: ActivityInput) => void;
-  private readonly loopDelayMs: () => number;
+  private readonly loopDelayMs: () => number | Promise<number>;
   private readonly monitorId: string;
   private readonly clock: () => number;
   private gate: PlacementStepGate | null = null;
@@ -1515,7 +1515,7 @@ export class PlacementRunner implements SlotMoveFollower {
   private async guardOnce(): Promise<Promise<void>[]> {
     const now = this.now();
     const tick = this.clock();
-    const late = this.loopDelayMs() > PLACEMENT_GUARD_LOOP_DELAY_MS;
+    const late = (await this.loopDelayMs()) > PLACEMENT_GUARD_LOOP_DELAY_MS;
     const watched = [...this.cache].flatMap(([seedId, entries]) =>
       this.removed.has(seedId)
         ? []
@@ -1545,7 +1545,7 @@ export class PlacementRunner implements SlotMoveFollower {
     const replies = await Promise.all(
       watched.map(({ entry, nodes }) => this.pingAll(entry.action.connectionId, nodes)),
     );
-    const lagged = this.loopDelayMs() > PLACEMENT_GUARD_LOOP_DELAY_MS;
+    const lagged = (await this.loopDelayMs()) > PLACEMENT_GUARD_LOOP_DELAY_MS;
     if (this.stopped) return [];
     if (watched.length === 0) {
       this.skipping = null;
