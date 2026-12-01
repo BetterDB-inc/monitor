@@ -2387,6 +2387,23 @@ describe('PlacementRunner', () => {
         ]);
       });
 
+      it('records the first try of a trip whose cancel is blocked', async () => {
+        port.cancelBlocker = () => 'no_sign_in' as never;
+        port.pings.set('t1', 200);
+
+        await guardFor(6);
+
+        expect(port.cancels).toEqual([]);
+        expect(audits.filter((each) => each.action === 'placement.action.abort')).toEqual([
+          expect.objectContaining({
+            actor: SYSTEM_PLACEMENT_ACTOR,
+            statusCode: 403,
+            targetId: 'action-1',
+            details: expect.objectContaining({ step: 0, outcome: 'blocked' }),
+          }),
+        ]);
+      });
+
       it('sends no cancel when a job it did not start touches the source and leaves the action aborted_pending', async () => {
         port.report = THEIRS;
         port.pings.set('t1', 200);
