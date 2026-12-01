@@ -89,6 +89,27 @@ class AnomalyStubController {
   cancel(): { state: string } {
     return { state: 'running' };
   }
+
+  @Post('placement/actions/:id/approve')
+  @HttpCode(200)
+  approve(): { id: string } {
+    return { id: 'p1' };
+  }
+
+  @Post('placement/pause')
+  @HttpCode(200)
+  pause(): { connectionId: string } {
+    return { connectionId: 'seed' };
+  }
+}
+
+@Controller('mcp')
+class McpStubController {
+  @Post('instance/:id/placement/actions/:actionId/reject')
+  @HttpCode(200)
+  reject(): { id: string } {
+    return { id: 'p1' };
+  }
 }
 
 @Controller('auth')
@@ -106,7 +127,12 @@ describe('ActivityInterceptor', () => {
   beforeAll(async () => {
     record = jest.fn().mockResolvedValue(undefined);
     const moduleRef = await Test.createTestingModule({
-      controllers: [ConnectionsStubController, AnomalyStubController, AuthStubController],
+      controllers: [
+        ConnectionsStubController,
+        AnomalyStubController,
+        AuthStubController,
+        McpStubController,
+      ],
       providers: [
         { provide: ActivityService, useValue: { record } },
         { provide: APP_GUARD, useClass: HeaderActorGuard },
@@ -244,6 +270,24 @@ describe('ActivityInterceptor', () => {
     expect(record).toHaveBeenCalledWith(
       expect.objectContaining({ action: 'POST /connections/raw', statusCode: 202 }),
     );
+  });
+
+  it('leaves the placement routes that write their own rows to the service', async () => {
+    for (const url of [
+      '/api/anomaly/placement/actions/p1/approve',
+      '/api/anomaly/placement/pause',
+      '/api/mcp/instance/seed/placement/actions/p1/reject',
+    ]) {
+      const response = await app.inject({
+        method: 'POST',
+        url,
+        headers: { 'x-test-actor': 'admin' },
+        payload: { moves: [] },
+      });
+      expect(response.statusCode).toBe(200);
+    }
+    await settle();
+    expect(record).not.toHaveBeenCalled();
   });
 
   it('skips reads, anonymous requests and public paths', async () => {

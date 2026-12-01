@@ -23,6 +23,21 @@ export const ACTION_MAP: Readonly<Record<string, string>> = {
   'POST /workspace/ownership/transfer': 'ownership.transfer',
 };
 
+const SELF_RECORDED: ReadonlySet<string> = new Set([
+  'POST /anomaly/placement/actions/:id/approve',
+  'POST /anomaly/placement/actions/:id/reject',
+  'POST /anomaly/placement/actions/:id/cancel',
+  'POST /anomaly/placement/pause',
+  'POST /anomaly/placement/resume',
+  'POST /mcp/instance/:id/placement/actions/:actionId/approve',
+  'POST /mcp/instance/:id/placement/actions/:actionId/reject',
+  'POST /mcp/instance/:id/placement/actions/:actionId/cancel',
+]);
+
+export function recordsItself(method: string, pattern: string): boolean {
+  return SELF_RECORDED.has(`${method.toUpperCase()} ${stripApiPrefix(pattern)}`);
+}
+
 type TargetSource = 'response' | 'param' | 'body';
 
 interface TargetRule {

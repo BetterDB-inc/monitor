@@ -286,7 +286,7 @@ export type PlacementStepState =
 export interface PlacementApprover {
   source: 'ui' | 'mcp' | 'system';
   userId: string;
-  email: string;
+  email: string | null;
   via: ActorVia;
   tokenId: string | null;
 }

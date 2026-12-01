@@ -13,6 +13,7 @@ import {
   PlacementPolicyError,
   PlacementService,
 } from '../placement.service';
+import { ANONYMOUS_PLACEMENT_ACTOR } from '../placement-actor';
 
 jest.mock('@proprietary/licenses', () => ({
   LicenseGuard: class {
@@ -194,5 +195,264 @@ describe('PlacementController roles', () => {
     signedIn = actor('admin');
     expect((await putMode()).statusCode).toBe(200);
     expect(service.setMode).toHaveBeenCalledWith('c1', 'observe');
+  });
+
+  it('refuses a member approving or pausing and lets an admin', async () => {
+    const approveAction = jest.fn().mockResolvedValue({ status: 'started', run: { id: 'p1' } });
+    const pauseAction = jest.fn().mockResolvedValue(status);
+    Object.assign(service, { approveAction, pause: pauseAction });
+    const approve = () =>
+      app.inject({
+        method: 'POST',
+        url: '/anomaly/placement/actions/p1/approve',
+        headers: { 'x-connection-id': 'c1' },
+        payload: { moves: [{ targetShardId: 'b', ranges: [[0, 10]] }] },
+      });
+    const pause = () =>
+      app.inject({
+        method: 'POST',
+        url: '/anomaly/placement/pause',
+        headers: { 'x-connection-id': 'c1' },
+      });
+    signedIn = actor('member');
+    expect((await approve()).statusCode).toBe(403);
+    expect((await pause()).statusCode).toBe(403);
+    expect(approveAction).not.toHaveBeenCalled();
+    expect(pauseAction).not.toHaveBeenCalled();
+    signedIn = actor('admin');
+    expect((await approve()).statusCode).toBe(200);
+    expect((await pause()).statusCode).toBe(200);
+  });
+});
+
+describe('PlacementController actions', () => {
+  const moves = [{ targetShardId: 'b', ranges: [[0, 10]] }];
+  const admin: Actor = {
+    userId: 'u1',
+    email: 'ops@example.com',
+    role: 'admin',
+    isOwner: false,
+    via: 'session',
+    tokenId: null,
+  };
+  const proposal = {
+    id: 'p1',
+    connectionId: 'seed',
+    state: 'approved',
+    approvedBy: {
+      source: 'ui',
+      userId: 'u1',
+      email: 'ops@example.com',
+      via: 'session',
+      tokenId: null,
+    },
+  };
+
+  function actions() {
+    return {
+      ...placement(),
+      listActions: jest.fn().mockResolvedValue({ items: [proposal], nextCursor: null }),
+      getAction: jest.fn().mockResolvedValue({ action: proposal, steps: [] }),
+      approveAction: jest.fn().mockResolvedValue({ status: 'started', run: { id: 'p1' } }),
+      rejectAction: jest.fn().mockResolvedValue({ status: 'rejected', action: proposal }),
+      cancelAction: jest.fn().mockResolvedValue({ status: 'cancelling', run: { id: 'p1' } }),
+      pause: jest.fn().mockResolvedValue(status),
+      resume: jest.fn().mockResolvedValue(status),
+    };
+  }
+
+  const controllerOf = (service: ReturnType<typeof actions>, enabled = true) =>
+    new PlacementController(service as unknown as PlacementService, { enabled } as WorkspaceConfig);
+  const req = (actor: Actor | null = admin) => ({ actor, ip: '10.1.1.1' }) as never;
+
+  it('approves with the moves shown, as the signed-in admin from the UI', async () => {
+    const service = actions();
+    await expect(controllerOf(service).approve('c1', 'p1', { moves }, req())).resolves.toEqual({
+      id: 'p1',
+    });
+    expect(service.approveAction).toHaveBeenCalledWith('c1', 'p1', moves, {
+      actor: { userId: 'u1', email: 'ops@example.com', via: 'session', tokenId: null },
+      ip: '10.1.1.1',
+      source: 'ui',
+    });
+  });
+
+  it('approves as anonymous with the address it came from when sign-in is off', async () => {
+    const service = actions();
+    await controllerOf(service, false).approve('c1', 'p1', { moves }, req(null));
+    expect(service.approveAction).toHaveBeenCalledWith('c1', 'p1', moves, {
+      actor: ANONYMOUS_PLACEMENT_ACTOR,
+      ip: '10.1.1.1',
+      source: 'ui',
+    });
+  });
+
+  it.each([
+    [{ status: 'changed', reason: 'plan_changed' }, 409, { reason: 'plan_changed' }],
+    [
+      { status: 'not_proposed', state: 'expired' },
+      409,
+      { reason: 'not_proposed', state: 'expired' },
+    ],
+    [{ status: 'not_found' }, 404, {}],
+    [
+      { status: 'blocked', blockedBy: 'gate', blockers: [{ kind: 'paused' }] },
+      403,
+      { blockedBy: 'gate', blockers: [{ kind: 'paused' }] },
+    ],
+    [{ status: 'refused', message: 'ERR busy' }, 502, { message: 'ERR busy' }],
+  ])('answers an approval that ended %j with %i', async (result, code, response) => {
+    const service = actions();
+    service.approveAction.mockResolvedValue(result);
+    await expect(controllerOf(service).approve('c1', 'p1', { moves }, req())).rejects.toMatchObject(
+      {
+        status: code,
+        response: expect.objectContaining(response),
+      },
+    );
+  });
+
+  it.each([[{}], [{ moves: 'all' }], [null]])('refuses to approve the body %j', async (body) => {
+    const service = actions();
+    await expect(controllerOf(service).approve('c1', 'p1', body, req())).rejects.toThrow(
+      BadRequestException,
+    );
+    expect(service.approveAction).not.toHaveBeenCalled();
+  });
+
+  it('rejects a proposal and answers 409 once it is no longer proposed', async () => {
+    const service = actions();
+    await expect(controllerOf(service).reject('c1', 'p1', req())).resolves.toBe(proposal);
+    service.rejectAction.mockResolvedValue({ status: 'not_proposed', state: 'approved' });
+    await expect(controllerOf(service).reject('c1', 'p1', req())).rejects.toMatchObject({
+      status: 409,
+    });
+  });
+
+  it('cancels a running action and answers 409 when nothing runs', async () => {
+    const service = actions();
+    await expect(controllerOf(service).cancel('c1', 'p1', req())).resolves.toEqual({ id: 'p1' });
+    service.cancelAction.mockResolvedValue({ status: 'not_running' });
+    await expect(controllerOf(service).cancel('c1', 'p1', req())).rejects.toMatchObject({
+      status: 409,
+      response: { reason: 'not_running' },
+    });
+  });
+
+  it('pauses and resumes slot moves for the signed-in admin', async () => {
+    const service = actions();
+    await controllerOf(service).pause('c1', req());
+    await controllerOf(service).resume('c1', req());
+    const request = expect.objectContaining({ ip: '10.1.1.1', source: 'ui' });
+    expect(service.pause).toHaveBeenCalledWith('c1', request);
+    expect(service.resume).toHaveBeenCalledWith('c1', request);
+  });
+
+  it('lists the actions by the query it was given', async () => {
+    const service = actions();
+    await controllerOf(service).listActions(
+      'c1',
+      { state: 'proposed,approved', from: '10', to: '20', cursor: 'abc', limit: '5' },
+      req(),
+    );
+    expect(service.listActions).toHaveBeenCalledWith('c1', {
+      states: ['proposed', 'approved'],
+      from: 10,
+      to: 20,
+      cursor: 'abc',
+      limit: 5,
+    });
+  });
+
+  it.each([[{ state: 'done' }], [{ from: 'yesterday' }], [{ limit: '0' }], [{ to: '-1' }]])(
+    'refuses the list query %j',
+    async (query) => {
+      const service = actions();
+      await expect(controllerOf(service).listActions('c1', query, req())).rejects.toThrow(
+        BadRequestException,
+      );
+    },
+  );
+
+  it('hides who approved from members', async () => {
+    const service = actions();
+    const member = { ...admin, role: 'member' as const };
+    const page = await controllerOf(service).listActions('c1', {}, req(member));
+    expect(page.items[0].approvedBy).toMatchObject({ userId: 'u1', email: null });
+    const read = await controllerOf(service).getAction('c1', 'p1', req(member));
+    expect(read.action.approvedBy).toMatchObject({ email: null });
+    const own = await controllerOf(service).getAction('c1', 'p1', req());
+    expect(own.action.approvedBy).toMatchObject({ email: 'ops@example.com' });
+  });
+
+  it('answers 404 for an action it does not hold', async () => {
+    const service = actions();
+    service.getAction.mockResolvedValue(null);
+    await expect(controllerOf(service).getAction('c1', 'p9', req())).rejects.toMatchObject({
+      status: 404,
+    });
+  });
+});
+
+describe('McpPlacementController actions', () => {
+  const tokenUser: Actor = {
+    userId: 'u2',
+    email: 'agent@example.com',
+    role: 'admin',
+    isOwner: false,
+    via: 'token',
+    tokenId: 't1',
+  };
+
+  it('approves for the token user with the MCP source', async () => {
+    const service = {
+      approveAction: jest.fn().mockResolvedValue({ status: 'started', run: { id: 'p1' } }),
+    };
+    const registry = { get: jest.fn() };
+    const controller = new McpPlacementController(
+      service as unknown as PlacementService,
+      registry as never,
+      { enabled: true } as WorkspaceConfig,
+    );
+    const moves = [{ targetShardId: 'b', ranges: [[0, 10]] }];
+    await expect(
+      controller.approve('c1', 'p1', { moves }, { actor: tokenUser, ip: '10.2.2.2' } as never),
+    ).resolves.toEqual({ id: 'p1' });
+    expect(registry.get).toHaveBeenCalledWith('c1');
+    expect(service.approveAction).toHaveBeenCalledWith('c1', 'p1', moves, {
+      actor: { userId: 'u2', email: 'agent@example.com', via: 'token', tokenId: 't1' },
+      ip: '10.2.2.2',
+      source: 'mcp',
+    });
+  });
+
+  it('answers 409 plan_changed to an agent with stale moves', async () => {
+    const service = {
+      approveAction: jest.fn().mockResolvedValue({ status: 'changed', reason: 'plan_changed' }),
+    };
+    const controller = new McpPlacementController(
+      service as unknown as PlacementService,
+      { get: jest.fn() } as never,
+    );
+    await expect(
+      controller.approve('c1', 'p1', { moves: [{ targetShardId: 'c', ranges: [[0, 1]] }] }, {
+        actor: null,
+        ip: '',
+      } as never),
+    ).rejects.toMatchObject({ status: 409, response: { reason: 'plan_changed' } });
+  });
+
+  it('lists the actions of an instance', async () => {
+    const service = {
+      listActions: jest.fn().mockResolvedValue({ items: [], nextCursor: null }),
+    };
+    const controller = new McpPlacementController(
+      service as unknown as PlacementService,
+      { get: jest.fn() } as never,
+    );
+    await expect(
+      controller.listActions('c1', { state: 'proposed' }, { actor: null } as never),
+    ).resolves.toEqual({ items: [], nextCursor: null });
+    expect(service.listActions).toHaveBeenCalledWith('c1', { states: ['proposed'] });
   });
 });

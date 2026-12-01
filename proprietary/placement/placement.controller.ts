@@ -1,27 +1,198 @@
 import {
+  BadGatewayException,
   BadRequestException,
   Body,
   ConflictException,
   Controller,
+  ForbiddenException,
   Get,
+  HttpCode,
+  HttpStatus,
+  Inject,
   Logger,
+  NotFoundException,
+  Optional,
   Param,
+  Post,
   Put,
+  Query,
+  Req,
   UseGuards,
 } from '@nestjs/common';
 import { ApiHeader, ApiOperation } from '@nestjs/swagger';
-import { PLACEMENT_MODES, type PlacementMode, type PlacementPolicySaved, type PlacementStatus } from '@betterdb/shared';
+import {
+  PLACEMENT_MODES,
+  PLACEMENT_OPEN_STATES,
+  PLACEMENT_TERMINAL_STATES,
+  type PlacementAction,
+  type PlacementActionListParams,
+  type PlacementActionPage,
+  type PlacementActionState,
+  type PlacementMode,
+  type PlacementPolicySaved,
+  type PlacementStatus,
+  type PlacementStep,
+} from '@betterdb/shared';
 import { LicenseGuard, RequiresFeature, Feature } from '@proprietary/licenses';
 import { AgentTokenGuard } from '@app/common/guards/agent-token.guard';
 import { ConnectionId, CONNECTION_ID_HEADER } from '@app/common/decorators';
 import { ConnectionRegistry } from '@app/connections/connection-registry.service';
 import { ValidateInstanceIdPipe, mapMcpError } from '@app/mcp/mcp-helpers';
+import { WORKSPACE_CONFIG, type WorkspaceConfig } from '@app/auth/workspace-config';
+import type { RequestWithActor } from '@app/auth/guards/actor.guard';
+import { PlacementCursorInvalid } from '@app/storage/adapters/placement-action-rows';
+import {
+  parseConfirmedMoves,
+  type RebalanceRunView,
+} from '../anomaly-detection/slot-rebalance-run';
+import type {
+  PlacementActionCancelResult,
+  PlacementApproveResult,
+  PlacementRejectResult,
+} from './placement-runner';
+import { placementActor } from './placement-actor';
 import {
   PlacementModeError,
   PlacementPolicyConflictError,
   PlacementPolicyError,
   PlacementService,
+  type PlacementRequest,
 } from './placement.service';
+
+const ACTION_STATES: readonly PlacementActionState[] = [
+  ...PLACEMENT_OPEN_STATES,
+  ...PLACEMENT_TERMINAL_STATES,
+];
+
+type ActionRequest = Pick<RequestWithActor, 'actor' | 'ip'>;
+
+type PlacementActionRead = { action: PlacementAction; steps: PlacementStep[] };
+
+function wholeNumber(value: unknown, name: string, min: number): number | undefined {
+  if (value === undefined || value === '') return undefined;
+  const parsed = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : NaN;
+  if (!Number.isSafeInteger(parsed) || parsed < min) {
+    throw new BadRequestException(`${name} must be a whole number from ${min}`);
+  }
+  return parsed;
+}
+
+function parseActionQuery(query: Record<string, unknown> | undefined): PlacementActionListParams {
+  const { state, from, to, cursor, limit } = query ?? {};
+  const params: PlacementActionListParams = {};
+  if (typeof state === 'string' && state !== '') {
+    const states = state.split(',');
+    const unknown = states.find((each) => !ACTION_STATES.includes(each as PlacementActionState));
+    if (unknown !== undefined) {
+      throw new BadRequestException(`state must be among: ${ACTION_STATES.join(', ')}`);
+    }
+    params.states = states as PlacementActionState[];
+  }
+  const fromMs = wholeNumber(from, 'from', 0);
+  const toMs = wholeNumber(to, 'to', 0);
+  const pageSize = wholeNumber(limit, 'limit', 1);
+  if (fromMs !== undefined) params.from = fromMs;
+  if (toMs !== undefined) params.to = toMs;
+  if (typeof cursor === 'string' && cursor !== '') params.cursor = cursor;
+  if (pageSize !== undefined) params.limit = pageSize;
+  return params;
+}
+
+function withoutEmail(action: PlacementAction): PlacementAction {
+  return action.approvedBy
+    ? { ...action, approvedBy: { ...action.approvedBy, email: null } }
+    : action;
+}
+
+function shownTo<T extends PlacementAction | PlacementActionRead>(
+  request: Pick<RequestWithActor, 'actor'>,
+  value: T,
+): T {
+  if (request.actor?.role === 'admin') return value;
+  if ('steps' in value) return { ...value, action: withoutEmail(value.action) };
+  return withoutEmail(value) as T;
+}
+
+function requestOf(
+  request: ActionRequest,
+  workspace: Pick<WorkspaceConfig, 'enabled'> | undefined,
+  source: PlacementRequest['source'],
+): PlacementRequest {
+  return { actor: placementActor(request, workspace), ip: request.ip ?? '', source };
+}
+
+function movesOf(body: unknown) {
+  const confirmed = parseConfirmedMoves(body);
+  if (!confirmed) {
+    throw new BadRequestException('moves must list each target shard with its slot ranges');
+  }
+  return confirmed;
+}
+
+function missing(actionId: string): NotFoundException {
+  return new NotFoundException(`No placement action ${actionId} on this cluster`);
+}
+
+function approved(actionId: string, result: PlacementApproveResult): RebalanceRunView {
+  switch (result.status) {
+    case 'started':
+      return result.run;
+    case 'blocked':
+      throw new ForbiddenException({
+        blockedBy: result.blockedBy,
+        ...(result.blockers ? { blockers: result.blockers } : {}),
+      });
+    case 'changed':
+      throw new ConflictException({ reason: result.reason, rebalance: result.rebalance });
+    case 'refused':
+      throw new BadGatewayException({ message: result.message });
+    case 'not_found':
+      throw missing(actionId);
+    case 'not_proposed':
+      throw new ConflictException({ reason: 'not_proposed', state: result.state });
+  }
+}
+
+function rejected(actionId: string, result: PlacementRejectResult): PlacementAction {
+  switch (result.status) {
+    case 'rejected':
+      return result.action;
+    case 'not_found':
+      throw missing(actionId);
+    case 'not_proposed':
+      throw new ConflictException({ reason: 'not_proposed', state: result.state });
+  }
+}
+
+function cancelled(actionId: string, result: PlacementActionCancelResult): RebalanceRunView {
+  switch (result.status) {
+    case 'cancelling':
+      return result.run;
+    case 'blocked':
+      throw new ForbiddenException({ blockedBy: result.blockedBy });
+    case 'not_running':
+      throw new ConflictException({ reason: 'not_running' });
+    case 'foreign_job':
+      throw new ConflictException({ reason: 'foreign_job', jobName: result.jobName });
+    case 'refused':
+      throw new BadGatewayException({ message: result.message });
+    case 'not_found':
+      throw missing(actionId);
+  }
+}
+
+async function listed(
+  read: () => Promise<PlacementActionPage>,
+  request: Pick<RequestWithActor, 'actor'>,
+): Promise<PlacementActionPage> {
+  try {
+    const page = await read();
+    return { ...page, items: page.items.map((action) => shownTo(request, action)) };
+  } catch (err) {
+    if (err instanceof PlacementCursorInvalid) throw new BadRequestException(err.message);
+    throw err;
+  }
+}
 
 function parseMode(body: unknown): PlacementMode | null {
   if (typeof body !== 'object' || body === null) return null;
@@ -48,7 +219,10 @@ function parsePolicyBody(body: unknown): { policy: unknown; version: number } | 
 
 @Controller('anomaly')
 export class PlacementController {
-  constructor(private readonly placement: PlacementService) {}
+  constructor(
+    private readonly placement: PlacementService,
+    @Optional() @Inject(WORKSPACE_CONFIG) private readonly workspace?: WorkspaceConfig,
+  ) {}
 
   @Get('placement')
   @UseGuards(LicenseGuard)
@@ -113,6 +287,155 @@ export class PlacementController {
       throw err;
     }
   }
+
+  @Get('placement/actions')
+  @UseGuards(LicenseGuard)
+  @RequiresFeature(Feature.ANOMALY_DETECTION)
+  @ApiOperation({ summary: 'Placement actions of a cluster, newest first' })
+  @ApiHeader({
+    name: CONNECTION_ID_HEADER,
+    required: true,
+    description: 'Connection ID of the cluster',
+  })
+  async listActions(
+    @ConnectionId({ required: true }) connectionId: string,
+    @Query() query: Record<string, unknown>,
+    @Req() request: ActionRequest,
+  ): Promise<PlacementActionPage> {
+    const params = parseActionQuery(query);
+    return listed(() => this.placement.listActions(connectionId, params), request);
+  }
+
+  @Get('placement/actions/:id')
+  @UseGuards(LicenseGuard)
+  @RequiresFeature(Feature.ANOMALY_DETECTION)
+  @ApiOperation({ summary: 'One placement action of a cluster with its steps' })
+  @ApiHeader({
+    name: CONNECTION_ID_HEADER,
+    required: true,
+    description: 'Connection ID of the cluster',
+  })
+  async getAction(
+    @ConnectionId({ required: true }) connectionId: string,
+    @Param('id') actionId: string,
+    @Req() request: ActionRequest,
+  ): Promise<PlacementActionRead> {
+    const read = await this.placement.getAction(connectionId, actionId);
+    if (!read) throw missing(actionId);
+    return shownTo(request, read);
+  }
+
+  @Post('placement/actions/:id/approve')
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(LicenseGuard)
+  @RequiresFeature(Feature.ANOMALY_DETECTION)
+  @ApiOperation({ summary: 'Approve a proposed slot move with the moves it showed, and start it' })
+  @ApiHeader({
+    name: CONNECTION_ID_HEADER,
+    required: true,
+    description: 'Connection ID of the cluster',
+  })
+  async approve(
+    @ConnectionId({ required: true }) connectionId: string,
+    @Param('id') actionId: string,
+    @Body() body: unknown,
+    @Req() request: ActionRequest,
+  ): Promise<RebalanceRunView> {
+    const confirmed = movesOf(body);
+    return approved(
+      actionId,
+      await this.placement.approveAction(
+        connectionId,
+        actionId,
+        confirmed,
+        requestOf(request, this.workspace, 'ui'),
+      ),
+    );
+  }
+
+  @Post('placement/actions/:id/reject')
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(LicenseGuard)
+  @RequiresFeature(Feature.ANOMALY_DETECTION)
+  @ApiOperation({ summary: 'Reject a proposed slot move' })
+  @ApiHeader({
+    name: CONNECTION_ID_HEADER,
+    required: true,
+    description: 'Connection ID of the cluster',
+  })
+  async reject(
+    @ConnectionId({ required: true }) connectionId: string,
+    @Param('id') actionId: string,
+    @Req() request: ActionRequest,
+  ): Promise<PlacementAction> {
+    return rejected(
+      actionId,
+      await this.placement.rejectAction(
+        connectionId,
+        actionId,
+        requestOf(request, this.workspace, 'ui'),
+      ),
+    );
+  }
+
+  @Post('placement/actions/:id/cancel')
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(LicenseGuard)
+  @RequiresFeature(Feature.ANOMALY_DETECTION)
+  @ApiOperation({ summary: 'Cancel the slot migrations of a running placement action' })
+  @ApiHeader({
+    name: CONNECTION_ID_HEADER,
+    required: true,
+    description: 'Connection ID of the cluster',
+  })
+  async cancel(
+    @ConnectionId({ required: true }) connectionId: string,
+    @Param('id') actionId: string,
+    @Req() request: ActionRequest,
+  ): Promise<RebalanceRunView> {
+    return cancelled(
+      actionId,
+      await this.placement.cancelAction(
+        connectionId,
+        actionId,
+        requestOf(request, this.workspace, 'ui'),
+      ),
+    );
+  }
+
+  @Post('placement/pause')
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(LicenseGuard)
+  @RequiresFeature(Feature.ANOMALY_DETECTION)
+  @ApiOperation({ summary: 'Pause slot moves on a cluster until they are resumed' })
+  @ApiHeader({
+    name: CONNECTION_ID_HEADER,
+    required: true,
+    description: 'Connection ID of the cluster',
+  })
+  pause(
+    @ConnectionId({ required: true }) connectionId: string,
+    @Req() request: ActionRequest,
+  ): Promise<PlacementStatus> {
+    return this.placement.pause(connectionId, requestOf(request, this.workspace, 'ui'));
+  }
+
+  @Post('placement/resume')
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(LicenseGuard)
+  @RequiresFeature(Feature.ANOMALY_DETECTION)
+  @ApiOperation({ summary: 'Resume slot moves on a paused cluster' })
+  @ApiHeader({
+    name: CONNECTION_ID_HEADER,
+    required: true,
+    description: 'Connection ID of the cluster',
+  })
+  resume(
+    @ConnectionId({ required: true }) connectionId: string,
+    @Req() request: ActionRequest,
+  ): Promise<PlacementStatus> {
+    return this.placement.resume(connectionId, requestOf(request, this.workspace, 'ui'));
+  }
 }
 
 @Controller('mcp')
@@ -124,6 +447,7 @@ export class McpPlacementController {
   constructor(
     private readonly placement: PlacementService,
     private readonly registry: ConnectionRegistry,
+    @Optional() @Inject(WORKSPACE_CONFIG) private readonly workspace?: WorkspaceConfig,
   ) {}
 
   @Get('instance/:id/placement')
@@ -133,6 +457,98 @@ export class McpPlacementController {
       return await this.placement.getStatus(id);
     } catch (error) {
       throw mapMcpError(this.logger, error, 'Failed to get placement status');
+    }
+  }
+
+  @Get('instance/:id/placement/actions')
+  async listActions(
+    @Param('id', ValidateInstanceIdPipe) id: string,
+    @Query() query: Record<string, unknown>,
+    @Req() request: ActionRequest,
+  ): Promise<PlacementActionPage> {
+    const params = parseActionQuery(query);
+    try {
+      this.registry.get(id);
+      return await listed(() => this.placement.listActions(id, params), request);
+    } catch (error) {
+      throw mapMcpError(this.logger, error, 'Failed to list placement actions');
+    }
+  }
+
+  @Get('instance/:id/placement/actions/:actionId')
+  async getAction(
+    @Param('id', ValidateInstanceIdPipe) id: string,
+    @Param('actionId') actionId: string,
+    @Req() request: ActionRequest,
+  ): Promise<PlacementActionRead> {
+    try {
+      this.registry.get(id);
+      const read = await this.placement.getAction(id, actionId);
+      if (!read) throw missing(actionId);
+      return shownTo(request, read);
+    } catch (error) {
+      throw mapMcpError(this.logger, error, 'Failed to read the placement action');
+    }
+  }
+
+  @Post('instance/:id/placement/actions/:actionId/approve')
+  @HttpCode(HttpStatus.OK)
+  async approve(
+    @Param('id', ValidateInstanceIdPipe) id: string,
+    @Param('actionId') actionId: string,
+    @Body() body: unknown,
+    @Req() request: ActionRequest,
+  ): Promise<RebalanceRunView> {
+    const confirmed = movesOf(body);
+    try {
+      this.registry.get(id);
+      return approved(
+        actionId,
+        await this.placement.approveAction(
+          id,
+          actionId,
+          confirmed,
+          requestOf(request, this.workspace, 'mcp'),
+        ),
+      );
+    } catch (error) {
+      throw mapMcpError(this.logger, error, 'Failed to approve the placement action');
+    }
+  }
+
+  @Post('instance/:id/placement/actions/:actionId/reject')
+  @HttpCode(HttpStatus.OK)
+  async reject(
+    @Param('id', ValidateInstanceIdPipe) id: string,
+    @Param('actionId') actionId: string,
+    @Req() request: ActionRequest,
+  ): Promise<PlacementAction> {
+    try {
+      this.registry.get(id);
+      return rejected(
+        actionId,
+        await this.placement.rejectAction(id, actionId, requestOf(request, this.workspace, 'mcp')),
+      );
+    } catch (error) {
+      throw mapMcpError(this.logger, error, 'Failed to reject the placement action');
+    }
+  }
+
+  @Post('instance/:id/placement/actions/:actionId/cancel')
+  @HttpCode(HttpStatus.OK)
+  async cancel(
+    @Param('id', ValidateInstanceIdPipe) id: string,
+    @Param('actionId') actionId: string,
+    @Req() request: ActionRequest,
+  ): Promise<RebalanceRunView> {
+    try {
+      this.registry.get(id);
+      return cancelled(
+        actionId,
+        await this.placement.cancelAction(id, actionId, requestOf(request, this.workspace, 'mcp')),
+      );
+    } catch (error) {
+      throw mapMcpError(this.logger, error, 'Failed to cancel the placement action');
     }
   }
 }
