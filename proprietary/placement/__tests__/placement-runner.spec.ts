@@ -168,6 +168,7 @@ describe('PlacementRunner', () => {
   let store: MemoryAdapter;
   let port: FakePort;
   let now: number;
+  let wallShift: number;
   let ids: number;
   let audits: ActivityInput[];
   let warnings: string[];
@@ -179,7 +180,8 @@ describe('PlacementRunner', () => {
       store,
       port: on,
       monitorId,
-      now: () => now,
+      now: () => now + wallShift,
+      clock: () => now,
       newId: () => `action-${++ids}`,
       audit: (input) => audits.push(input),
       warn: (message) => warnings.push(message),
@@ -200,6 +202,7 @@ describe('PlacementRunner', () => {
     await store.initialize();
     port = new FakePort();
     now = START;
+    wallShift = 0;
     ids = 0;
     audits = [];
     warnings = [];
@@ -2100,6 +2103,16 @@ describe('PlacementRunner', () => {
         expect(stored?.action).toMatchObject({ state: 'aborted', message: SLOW_T1 });
         expect(stored?.steps.map((step) => step.state)).toEqual(['cancelled', 'cancelled']);
         expect(port.sends).toHaveLength(1);
+      });
+
+      it('trips on time when the wall clock steps back during the slow replies', async () => {
+        port.pings.set('t1', 200);
+
+        await guardFor(3);
+        wallShift = -60 * 60_000;
+        await guardFor(3);
+
+        expect(port.cancels).toEqual(['src']);
       });
 
       it('does not count a round with event-loop lag over 100 ms as slow', async () => {
