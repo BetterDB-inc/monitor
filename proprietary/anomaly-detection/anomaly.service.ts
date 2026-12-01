@@ -716,6 +716,7 @@ function outputBufferValues(
 const SEED_RETRY_BASE_MS = 30_000;
 const SEED_RETRY_MAX_MS = 5 * 60_000;
 const OPEN_EVENTS_MAX_RETRY_MS = 60_000;
+const GUARD_EVENT_SAVE_ATTEMPTS = 3;
 
 const ADOPTED_METRICS: MetricType[] = [
   MetricType.CLIENT_SATURATION,
@@ -12858,12 +12859,31 @@ export class AnomalyService
     this.stamp(claim, ctx.connectionId, this.eventReaders.get(ctx) ?? ctx.connectionId);
     event.scopeId = claim.scopeId;
     event.eventSequence = claim.eventSequence;
-    const saved = await this.storage
-      .saveAnomalyEventIfNoneOpen(this.toStoredAnomalyEvent(claim, ctx), ctx.connectionId)
-      .catch(() => true);
+    const saved = await this.saveGuardEvent(claim, ctx, action.id);
     if (!saved) return;
     this.anomalySaveHooks.set(event, () => {});
     await this.addAnomaly(event, ctx);
+  }
+
+  private async saveGuardEvent(
+    claim: AnomalyEvent,
+    ctx: ConnectionContext,
+    actionId: string,
+  ): Promise<boolean> {
+    const stored = this.toStoredAnomalyEvent(claim, ctx);
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        return await this.storage.saveAnomalyEventIfNoneOpen(stored, ctx.connectionId);
+      } catch (err) {
+        if (attempt >= GUARD_EVENT_SAVE_ATTEMPTS) {
+          this.logger.error(
+            `Could not save the guard event of placement action ${actionId}; raising none`,
+            err,
+          );
+          return false;
+        }
+      }
+    }
   }
 
   async placementActionEnded(action: PlacementAction): Promise<void> {

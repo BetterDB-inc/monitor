@@ -1093,7 +1093,7 @@ INFO: Moving 22 slots off 10.0.0.1:6379 in 2 steps: 10 to 10.0.0.2:6379, 12 to 1
 **What it measures**: A slot move the monitor stops because a node of it stopped answering `PING` in time
 **Why it matters**: It puts on the timeline why a move ended early, next to the latency that stopped it
 **Source**: The [latency guard](#safety-checks) of a running placement action
-**Detection method**: Not a detector. A WARNING event opens when the latency guard trips, once per action: storage saves it only while no event of that action is open, so two monitors cannot both raise one. It resolves when the action ends, whatever it ends as. It sends no webhook. Open incidents with this entry do not hold back a slot move.
+**Detection method**: Not a detector. A WARNING event opens when the latency guard trips, once per action: storage saves it only while no event of that action is open, so two monitors cannot both raise one. If that save fails 3 times in a row, the monitor logs an error and raises no event; the trip is still recorded on the action, which ends with it as its message. It resolves when the action ends, whatever it ends as. It sends no webhook. Open incidents with this entry do not hold back a slot move.
 
 ```
 WARNING: Stopping the slot move off 10.0.0.1:6379: PING to node 07c37dfeb235213a872192d90877d0cd55635b91 took over 50 ms for 5 seconds.
