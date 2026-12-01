@@ -1,10 +1,16 @@
+import { hostname } from 'os';
 import { MemoryAdapter } from '@app/storage/adapters/memory.adapter';
 import { REBALANCE_FOLLOW_MS } from '../../anomaly-detection/slot-rebalance-run';
 import { PlacementRunnerService } from '../placement-runner.service';
 import { PLACEMENT_GUARD_PING_MS } from '../placement-guard';
 
+jest.mock('os', () => ({ ...jest.requireActual('os'), hostname: jest.fn(() => 'host-a') }));
+
 describe('PlacementRunnerService', () => {
-  afterEach(() => jest.useRealTimers());
+  afterEach(() => {
+    jest.useRealTimers();
+    jest.restoreAllMocks();
+  });
 
   it('follows the slot moves for the anomaly service and ticks until the module stops', async () => {
     jest.useFakeTimers();
@@ -116,12 +122,23 @@ describe('PlacementRunnerService', () => {
     inside.loopDelay.disable();
   });
 
-  it('stores PING baselines under the instance id, which survives a restart', async () => {
+  it('stores PING baselines under the instance id and host, which survive a restart', async () => {
     const storage = new MemoryAdapter();
     await storage.initialize();
     const license = { getInstanceId: () => 'instance-1' };
-    const runner = new PlacementRunnerService(storage, {} as never, {} as never, license as never);
+    const monitorIdOn = (host: string) => {
+      jest.mocked(hostname).mockReturnValue(host);
+      const runner = new PlacementRunnerService(
+        storage,
+        {} as never,
+        {} as never,
+        license as never,
+      );
+      return (runner as unknown as { monitorId: string }).monitorId;
+    };
 
-    expect((runner as unknown as { monitorId: string }).monitorId).toBe('instance-1');
+    expect(monitorIdOn('host-a')).toBe(monitorIdOn('host-a'));
+    expect(monitorIdOn('host-a')).not.toBe(monitorIdOn('host-b'));
+    expect(monitorIdOn('host-a')).toContain('instance-1');
   });
 });
