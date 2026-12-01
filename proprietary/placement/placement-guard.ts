@@ -75,6 +75,11 @@ export function pingBaselineOf(loadBefore: unknown): PlacementPingBaseline[] {
   return Array.isArray(pings) ? pings.filter(isBaseline) : [];
 }
 
+export function pingBaselineMonitorOf(loadBefore: unknown): string | null {
+  const monitorId = (loadBefore as { monitorId?: unknown } | null)?.monitorId;
+  return typeof monitorId === 'string' ? monitorId : null;
+}
+
 export function pingBaselineFrom(
   facts: {
     nodes: ReadonlyArray<Pick<PlacementNodeFacts['nodes'][number], 'id' | 'shardId'>>;

@@ -63,6 +63,7 @@ import {
   guardTripMessage,
   guardUnlistedMessage,
   measuredBaselineMs,
+  pingBaselineMonitorOf,
   PLACEMENT_GUARD_BASELINE_ROUNDS,
   PingWindow,
   PLACEMENT_GUARD_LOOP_DELAY_MS,
@@ -198,7 +199,9 @@ export interface PlacementRunnerDeps {
   newId?: () => string;
   warn?: (message: string) => void;
   audit?: (input: ActivityInput) => void;
-  loopDelayMs?: () => number;
+  loopDelayMs?: () => number | Promise<number>;
+  monitorId?: string;
+  clock?: () => number;
 }
 
 export type PlacementCancelResult =
@@ -349,7 +352,9 @@ export class PlacementRunner implements SlotMoveFollower {
   private readonly newId: () => string;
   private readonly warn: (message: string) => void;
   private readonly audit: (input: ActivityInput) => void;
-  private readonly loopDelayMs: () => number;
+  private readonly loopDelayMs: () => number | Promise<number>;
+  private readonly monitorId: string;
+  private readonly clock: () => number;
   private gate: PlacementStepGate | null = null;
   private policyOf: PlacementPolicyOf | null = null;
   private readonly removed = new Set<string>();
@@ -388,6 +393,8 @@ export class PlacementRunner implements SlotMoveFollower {
     this.warn = deps.warn ?? (() => {});
     this.audit = deps.audit ?? (() => {});
     this.loopDelayMs = deps.loopDelayMs ?? (() => 0);
+    this.monitorId = deps.monitorId ?? crypto.randomUUID();
+    this.clock = deps.clock ?? (() => performance.now());
   }
 
   private record(
@@ -699,7 +706,9 @@ export class PlacementRunner implements SlotMoveFollower {
           via: actor.via,
           tokenId: actor.tokenId,
         },
-        loadBefore: policy.pingBaseline ? { pings: policy.pingBaseline } : null,
+        loadBefore: policy.pingBaseline
+          ? { pings: policy.pingBaseline, monitorId: this.monitorId }
+          : null,
         loadProjected: source ? { projectedRatio: source.after.ratio } : null,
         loadMeasured: null,
         verdict: null,
@@ -1713,7 +1722,8 @@ export class PlacementRunner implements SlotMoveFollower {
 
   private async guardOnce(): Promise<Promise<void>[]> {
     const now = this.now();
-    const late = this.loopDelayMs() > PLACEMENT_GUARD_LOOP_DELAY_MS;
+    const tick = this.clock();
+    const late = (await this.loopDelayMs()) > PLACEMENT_GUARD_LOOP_DELAY_MS;
     const watched = [...this.cache].flatMap(([seedId, entries]) =>
       this.removed.has(seedId)
         ? []
@@ -1739,31 +1749,32 @@ export class PlacementRunner implements SlotMoveFollower {
     for (const actionId of [...this.guardedSince.keys()]) {
       if (unwatched(actionId)) this.guardedSince.delete(actionId);
     }
+    if (late && watched.length > 0) return this.skipRound(tick);
     const replies = await Promise.all(
       watched.map(({ entry, nodes }) => this.pingAll(entry.action.connectionId, nodes)),
     );
-    const lagged = this.loopDelayMs() > PLACEMENT_GUARD_LOOP_DELAY_MS;
+    const lagged = (await this.loopDelayMs()) > PLACEMENT_GUARD_LOOP_DELAY_MS;
     if (this.stopped) return [];
     if (watched.length === 0) {
       this.skipping = null;
       this.countedAt = null;
-    } else if (late || lagged) {
-      return this.skipRound(now);
+    } else if (lagged) {
+      return this.skipRound(tick);
     } else {
-      if (this.countedAt !== null && now - this.countedAt <= PLACEMENT_GUARD_MAX_GAP_MS) {
+      if (this.countedAt !== null && tick - this.countedAt <= PLACEMENT_GUARD_MAX_GAP_MS) {
         this.skipping = null;
       }
-      this.countedAt = now;
+      this.countedAt = tick;
     }
     return watched.flatMap(({ entry, step, nodes }, index) => {
-      const started = this.guardStep(entry, step, nodes, replies[index], now);
+      const started = this.guardStep(entry, step, nodes, replies[index], now, tick);
       return started ? [started] : [];
     });
   }
 
-  private skipRound(now: number): [] {
-    if (!this.skipping) this.skipping = { since: now, warned: false };
-    if (!this.skipping.warned && now - this.skipping.since >= PLACEMENT_GUARD_TRIP_MS) {
+  private skipRound(tick: number): [] {
+    if (!this.skipping) this.skipping = { since: tick, warned: false };
+    if (!this.skipping.warned && tick - this.skipping.since >= PLACEMENT_GUARD_TRIP_MS) {
       this.skipping.warned = true;
       this.warn(
         `The placement guard skipped its PING rounds for ${PLACEMENT_GUARD_TRIP_MS / 1_000} seconds: the event loop was held up by more than ${PLACEMENT_GUARD_LOOP_DELAY_MS} ms.`,
@@ -1777,8 +1788,7 @@ export class PlacementRunner implements SlotMoveFollower {
       nodes.map((node) =>
         this.port
           .pingNode(seedId, node.nodeId, PLACEMENT_GUARD_PING_TIMEOUT_MS)
-          .catch((): null => null)
-          .then((rtt) => ({ rtt, at: this.now() })),
+          .then((rtt) => ({ rtt, at: this.clock() })),
       ),
     );
   }
@@ -1789,6 +1799,7 @@ export class PlacementRunner implements SlotMoveFollower {
     nodes: readonly GuardedNode[],
     replies: readonly PingReply[],
     now: number,
+    tick: number,
   ): Promise<void> | null {
     const seedId = entry.action.connectionId;
     const id = entry.action.id;
@@ -1797,11 +1808,13 @@ export class PlacementRunner implements SlotMoveFollower {
     const since =
       kept?.step === stepKey
         ? kept
-        : { step: stepKey, at: now, measured: new Map<string, number[]>() };
+        : { step: stepKey, at: tick, measured: new Map<string, number[]>() };
     this.guardedSince.set(id, since);
     let slow: { node: GuardedNode; detail: string } | undefined;
     let allFast = true;
     const primaries = [step.sourceNodeId, step.targetNodeId];
+    const ownBaseline =
+      this.started.has(id) || pingBaselineMonitorOf(entry.action.loadBefore) === this.monitorId;
     const measured = (nodeId: string, read: number | null) => {
       const samples = since.measured.get(nodeId) ?? [];
       if (read !== null && samples.length < PLACEMENT_GUARD_BASELINE_ROUNDS) samples.push(read);
@@ -1815,7 +1828,7 @@ export class PlacementRunner implements SlotMoveFollower {
       if (unlisted && !primaries.includes(node.nodeId)) return;
       const read = unlisted ? null : rtt;
       this.pings.add(key, at, read);
-      const p50Ms = this.started.has(id) ? node.p50Ms : measured(node.nodeId, read);
+      const p50Ms = ownBaseline ? node.p50Ms : measured(node.nodeId, read);
       const thresholdMs =
         p50Ms === undefined
           ? PLACEMENT_GUARD_PING_TIMEOUT_MS
@@ -1834,19 +1847,12 @@ export class PlacementRunner implements SlotMoveFollower {
     if (!slow) return null;
     const last = this.trips.get(id);
     if (this.tripHandlers.has(id)) return null;
-    if (last && now - last.at < guardRetryMs(last.attempts)) return null;
+    if (last && tick - last.at < guardRetryMs(last.attempts)) return null;
     const attempts = (last?.attempts ?? 0) + 1;
-    this.trips.set(id, { at: now, attempts });
-    const handler = this.trip(
-      this.entryOf(seedId, id),
-      step,
-      slow.node,
-      slow.detail,
-      now,
-      attempts === 1,
-    )
+    this.trips.set(id, { at: tick, attempts });
+    const handler = this.trip(entry, step, slow.node, slow.detail, now, attempts === 1)
       .then((stored) => {
-        if (stored || this.trips.get(id)?.at !== now) return;
+        if (stored || this.trips.get(id)?.at !== tick) return;
         if (last) this.trips.set(id, last);
         else this.trips.delete(id);
       })
@@ -1898,11 +1904,14 @@ export class PlacementRunner implements SlotMoveFollower {
       actionId: id,
       stepIndex: step.index,
     });
-    const accepted = this.entryOf(seedId, id).steps.some(
+    const accepted = (this.cache.get(seedId)?.get(id) ?? decided).steps.some(
       (each) => each.index === step.index && each.cancelAcceptedAt !== null,
     );
     if (first || accepted || result.status === 'cancelling') {
-      this.recordAbort(SYSTEM_PLACEMENT_ACTOR, seedId, sourceShardId, result, found);
+      this.recordAbort(SYSTEM_PLACEMENT_ACTOR, seedId, sourceShardId, result, {
+        entry: found.entry ?? decided,
+        step: found.step ?? step,
+      });
     }
     if (result.status !== 'foreign_job') return true;
     const current = await this.liveAt(live, step);

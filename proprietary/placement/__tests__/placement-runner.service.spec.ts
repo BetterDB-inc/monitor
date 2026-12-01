@@ -95,4 +95,33 @@ describe('PlacementRunnerService', () => {
 
     expect(activity.record).toHaveBeenCalledWith(input);
   });
+
+  it('reads a stall that ends just before the event-loop lag is read', async () => {
+    const storage = new MemoryAdapter();
+    await storage.initialize();
+    const runner = new PlacementRunnerService(storage, {} as never, {} as never);
+    const inside = runner as unknown as {
+      loopDelay: { enable: () => void; disable: () => void };
+      loopDelayMs: () => number | Promise<number>;
+    };
+    inside.loopDelay.enable();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await inside.loopDelayMs();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    const until = performance.now() + 150;
+    while (performance.now() < until);
+
+    expect(await inside.loopDelayMs()).toBeGreaterThan(100);
+    inside.loopDelay.disable();
+  });
+
+  it('stores PING baselines under the instance id, which survives a restart', async () => {
+    const storage = new MemoryAdapter();
+    await storage.initialize();
+    const license = { getInstanceId: () => 'instance-1' };
+    const runner = new PlacementRunnerService(storage, {} as never, {} as never, license as never);
+
+    expect((runner as unknown as { monitorId: string }).monitorId).toBe('instance-1');
+  });
 });

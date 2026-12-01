@@ -170,17 +170,20 @@ describe('PlacementRunner', () => {
   let store: MemoryAdapter;
   let port: FakePort;
   let now: number;
+  let wallShift: number;
   let ids: number;
   let audits: ActivityInput[];
   let warnings: string[];
   let lagged: Set<number>;
   let delays: number[];
 
-  const runner = (on = port) => {
+  const runner = (on = port, monitorId?: string) => {
     const made = new PlacementRunner({
       store,
       port: on,
-      now: () => now,
+      monitorId,
+      now: () => now + wallShift,
+      clock: () => now,
       newId: () => `action-${++ids}`,
       audit: (input) => audits.push(input),
       warn: (message) => warnings.push(message),
@@ -201,6 +204,7 @@ describe('PlacementRunner', () => {
     await store.initialize();
     port = new FakePort();
     now = START;
+    wallShift = 0;
     ids = 0;
     audits = [];
     warnings = [];
@@ -1344,7 +1348,7 @@ describe('PlacementRunner', () => {
     };
 
     beforeEach(async () => {
-      one = runner();
+      one = runner(port, 'monitor-1');
       await one.run('seed-a', 'src', confirmed(), ACTOR, { ...POLICY, pingBaseline: BASELINE });
       port.report = {
         jobViews: [{ jobName: 'job-1', sourceNodeId: 'src', targetNodeId: 't1', slotRange: '0-9' }],
@@ -1355,10 +1359,25 @@ describe('PlacementRunner', () => {
       await one.followRuns('seed-a');
     });
 
-    it('stores the baseline as the load before the move', async () => {
+    it('stores the baseline as the load before the move, with the monitor that measured it', async () => {
       expect((await store.getPlacementAction('action-1'))?.action.loadBefore).toEqual({
         pings: BASELINE,
+        monitorId: 'monitor-1',
       });
+    });
+
+    it('reuses its stored baseline after a restart of the monitor that started the action', async () => {
+      await one.stop();
+      one = runner(port, 'monitor-1');
+      await one.followRuns('seed-a');
+      port.pings.set('t1', 100);
+
+      await guardFor(6);
+
+      expect(port.cancels).toEqual(['src']);
+      expect(port.tripped.map((each) => each.message)).toEqual([
+        'PING to node t1 took over 90 ms for 5 seconds.',
+      ]);
     });
 
     it('guards the replicas of the target and uses three times the baseline', async () => {
@@ -1393,7 +1412,7 @@ describe('PlacementRunner', () => {
         remote = new FakePort();
         remote.nodes = port.nodes;
         remote.report = port.report;
-        two = runner(remote);
+        two = runner(remote, 'monitor-2');
         await two.followRuns('seed-a');
         remote.pings.set('src', 60);
         remote.pings.set('t1', 120);
@@ -2093,6 +2112,26 @@ describe('PlacementRunner', () => {
         expect(port.sends).toHaveLength(1);
       });
 
+      it('trips on time when the wall clock steps back during the slow replies', async () => {
+        port.pings.set('t1', 200);
+
+        await guardFor(3);
+        wallShift = -60 * 60_000;
+        await guardFor(3);
+
+        expect(port.cancels).toEqual(['src']);
+      });
+
+      it('sends no PING in a round that started late', async () => {
+        await guardFor(1);
+        const before = port.pinged.length;
+        lagged.add(now);
+
+        await guardFor(1);
+
+        expect(port.pinged).toHaveLength(before);
+      });
+
       it('does not count a round with event-loop lag over 100 ms as slow', async () => {
         port.pings.set('t1', 200);
         for (let second = 0; second < 8; second += 1) lagged.add(now + second * 1_000);
@@ -2391,6 +2430,23 @@ describe('PlacementRunner', () => {
         ).toEqual([
           [SYSTEM_PLACEMENT_ACTOR, 502, 'refused'],
           [SYSTEM_PLACEMENT_ACTOR, 200, 'cancelling'],
+        ]);
+      });
+
+      it('records the first try of a trip whose cancel is blocked', async () => {
+        port.cancelBlocker = () => 'no_sign_in' as never;
+        port.pings.set('t1', 200);
+
+        await guardFor(6);
+
+        expect(port.cancels).toEqual([]);
+        expect(audits.filter((each) => each.action === 'placement.action.abort')).toEqual([
+          expect.objectContaining({
+            actor: SYSTEM_PLACEMENT_ACTOR,
+            statusCode: 403,
+            targetId: 'action-1',
+            details: expect.objectContaining({ step: 0, outcome: 'blocked' }),
+          }),
         ]);
       });
 
@@ -2731,6 +2787,22 @@ describe('PlacementRunner', () => {
         release();
         await stopping;
         expect(port.tripped).toHaveLength(1);
+      });
+
+      it('still trips an action whose cached row is dropped during the PINGs', async () => {
+        port.pings.set('t1', 200);
+        await guardFor(5);
+        const ping = port.pingNode.bind(port);
+        port.pingNode = async (connectionId, nodeId) => {
+          const cache = (one as unknown as { cache: Map<string, Map<string, unknown>> }).cache;
+          for (const entries of cache.values()) entries.delete('action-1');
+          return ping(connectionId, nodeId);
+        };
+
+        await guardFor(1);
+
+        expect(warnings.join('\n')).not.toContain('guard round failed');
+        expect(port.cancels).toEqual(['src']);
       });
 
       it('cancels nothing when the tripped action ends and another starts on its source during the PINGs', async () => {

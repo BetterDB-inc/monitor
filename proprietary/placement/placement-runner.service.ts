@@ -2,12 +2,14 @@ import {
   Inject,
   Injectable,
   Logger,
+  Optional,
   type OnModuleDestroy,
   type OnModuleInit,
 } from '@nestjs/common';
 import { monitorEventLoopDelay, type IntervalHistogram } from 'perf_hooks';
 import type { StoragePort } from '@app/common/interfaces/storage-port.interface';
 import { ActivityService } from '@app/activity/activity.service';
+import { LicenseService } from '@proprietary/licenses/license.service';
 import { AnomalyService } from '../anomaly-detection/anomaly.service';
 import { REBALANCE_FOLLOW_MS } from '../anomaly-detection/slot-rebalance-run';
 import { PlacementRunner } from './placement-runner';
@@ -28,6 +30,7 @@ export class PlacementRunnerService
     @Inject('STORAGE_CLIENT') storage: StoragePort,
     private readonly anomaly: AnomalyService,
     activity: ActivityService,
+    @Optional() license?: LicenseService,
   ) {
     super({
       store: storage,
@@ -35,10 +38,12 @@ export class PlacementRunnerService
       warn: (message) => this.logger.warn(message),
       audit: (input) => void activity.record(input),
       loopDelayMs: () => this.readLoopDelay(),
+      monitorId: license?.getInstanceId(),
     });
   }
 
-  private readLoopDelay(): number {
+  private async readLoopDelay(): Promise<number> {
+    await new Promise((resolve) => setTimeout(resolve, 1));
     const maxMs = this.loopDelay.max / 1e6;
     this.loopDelay.reset();
     return maxMs;

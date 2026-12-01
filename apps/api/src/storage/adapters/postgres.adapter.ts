@@ -388,14 +388,15 @@ async function insertPlacementAction(
   return placementFromRow(PLACEMENT_ACTION_COLUMNS, row);
 }
 
-const ANOMALY_EVENT_UPSERT = `INSERT INTO anomaly_events (
-        id, timestamp, metric_type, anomaly_type, severity,
+const ANOMALY_EVENT_COLUMNS = `id, timestamp, metric_type, anomaly_type, severity,
         value, baseline, std_dev, z_score, threshold,
         message, correlation_id, related_metrics, replica_addr, node_addr, node, dedupe_key, commands, event_sequence,
         kind, retry_trigger, resolved, resolved_at, duration_ms,
-        source_host, source_port, connection_id, scope_id
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)
-      ON CONFLICT (id) DO UPDATE SET
+        source_host, source_port, connection_id, scope_id`;
+
+const ANOMALY_EVENT_WIDTH = 28;
+
+const ANOMALY_EVENT_ON_CONFLICT = `ON CONFLICT (id) DO UPDATE SET
         correlation_id = COALESCE(EXCLUDED.correlation_id, anomaly_events.correlation_id),
         related_metrics = COALESCE(EXCLUDED.related_metrics, anomaly_events.related_metrics),
         scope_id = COALESCE(anomaly_events.scope_id, EXCLUDED.scope_id),
@@ -410,6 +411,18 @@ const ANOMALY_EVENT_UPSERT = `INSERT INTO anomaly_events (
         resolved = anomaly_events.resolved OR EXCLUDED.resolved,
         resolved_at = COALESCE(anomaly_events.resolved_at, EXCLUDED.resolved_at),
         duration_ms = COALESCE(anomaly_events.duration_ms, EXCLUDED.duration_ms)`;
+
+function anomalyEventUpsert(rows: number): string {
+  const values = Array.from(
+    { length: rows },
+    (_, row) =>
+      `(${Array.from({ length: ANOMALY_EVENT_WIDTH }, (_, column) => `$${row * ANOMALY_EVENT_WIDTH + column + 1}`).join(', ')})`,
+  );
+  return `INSERT INTO anomaly_events (${ANOMALY_EVENT_COLUMNS}) VALUES ${values.join(', ')}
+      ${ANOMALY_EVENT_ON_CONFLICT}`;
+}
+
+const ANOMALY_EVENT_UPSERT = anomalyEventUpsert(1);
 
 function anomalyEventParams(event: StoredAnomalyEvent, connectionId: string): unknown[] {
   return [
@@ -3143,76 +3156,9 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
 
   async saveAnomalyEvents(events: StoredAnomalyEvent[], connectionId: string): Promise<number> {
     if (!this.pool || events.length === 0) return 0;
-
-    const values: any[] = [];
-    const placeholders: string[] = [];
-    let paramIndex = 1;
-
-    for (const event of events) {
-      placeholders.push(`(
-        $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++},
-        $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++},
-        $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++},
-        $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++},
-        $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++},
-        $${paramIndex++}, $${paramIndex++}, $${paramIndex++}
-      )`);
-      values.push(
-        event.id,
-        event.timestamp,
-        event.metricType,
-        event.anomalyType,
-        event.severity,
-        event.value,
-        event.baseline,
-        event.stdDev,
-        event.zScore,
-        event.threshold,
-        event.message,
-        event.correlationId || null,
-        event.relatedMetrics ?? null,
-        event.replicaAddr ?? null,
-        event.nodeAddr ?? null,
-        event.node ? JSON.stringify(event.node) : null,
-        event.dedupeKey ?? null,
-        event.commands ?? null,
-        event.eventSequence ?? null,
-        event.kind ?? null,
-        event.retryTrigger ?? null,
-        event.resolved,
-        event.resolvedAt || null,
-        event.durationMs || null,
-        event.sourceHost || null,
-        event.sourcePort || null,
-        connectionId,
-        event.scopeId ?? null,
-      );
-    }
-
     const result = await this.pool.query(
-      `INSERT INTO anomaly_events (
-        id, timestamp, metric_type, anomaly_type, severity,
-        value, baseline, std_dev, z_score, threshold,
-        message, correlation_id, related_metrics, replica_addr, node_addr, node, dedupe_key, commands, event_sequence,
-        kind, retry_trigger, resolved, resolved_at, duration_ms,
-        source_host, source_port, connection_id, scope_id
-      ) VALUES ${placeholders.join(', ')}
-      ON CONFLICT (id) DO UPDATE SET
-        correlation_id = COALESCE(EXCLUDED.correlation_id, anomaly_events.correlation_id),
-        related_metrics = COALESCE(EXCLUDED.related_metrics, anomaly_events.related_metrics),
-        scope_id = COALESCE(anomaly_events.scope_id, EXCLUDED.scope_id),
-        replica_addr = COALESCE(EXCLUDED.replica_addr, anomaly_events.replica_addr),
-        node_addr = COALESCE(EXCLUDED.node_addr, anomaly_events.node_addr),
-        node = COALESCE(anomaly_events.node, EXCLUDED.node),
-        dedupe_key = COALESCE(EXCLUDED.dedupe_key, anomaly_events.dedupe_key),
-        commands = COALESCE(anomaly_events.commands, EXCLUDED.commands),
-        event_sequence = COALESCE(anomaly_events.event_sequence, EXCLUDED.event_sequence),
-        kind = COALESCE(anomaly_events.kind, EXCLUDED.kind),
-        retry_trigger = COALESCE(anomaly_events.retry_trigger, EXCLUDED.retry_trigger),
-        resolved = anomaly_events.resolved OR EXCLUDED.resolved,
-        resolved_at = COALESCE(anomaly_events.resolved_at, EXCLUDED.resolved_at),
-        duration_ms = COALESCE(anomaly_events.duration_ms, EXCLUDED.duration_ms)`,
-      values,
+      anomalyEventUpsert(events.length),
+      events.flatMap((event) => anomalyEventParams(event, connectionId)),
     );
 
     return result.rowCount ?? 0;
