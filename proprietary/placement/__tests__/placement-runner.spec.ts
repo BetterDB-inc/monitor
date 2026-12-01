@@ -3156,5 +3156,35 @@ describe('PlacementRunner', () => {
         details: expect.objectContaining({ step: null, outcome: 'cancelling' }),
       });
     });
+
+    it('ends an approved action aborted when another monitor tries to start it during the cancel', async () => {
+      const id = await propose();
+      await store.transitionPlacementAction(id, ['proposed'], {
+        state: 'approved',
+        approvedAt: START,
+        anomalyEventIds: ['event-1'],
+      });
+      const transition = store.transitionPlacementAction.bind(store);
+      const update = store.updatePlacementStep.bind(store);
+      let started: unknown = 'not tried';
+      jest.spyOn(store, 'updatePlacementStep').mockImplementation(async (...args) => {
+        if (started === 'not tried' && args[3].state === 'cancelled') {
+          started = await transition(id, ['approved'], { state: 'running', startedAt: now });
+        }
+        return update(...args);
+      });
+      const made = runner();
+
+      const result = await made.cancelAction(id, ACTOR);
+
+      expect(started).toBeNull();
+      expect(result.status).toBe('cancelling');
+      const stored = await store.getPlacementAction(id);
+      expect(stored?.action).toMatchObject({ state: 'aborted', message: 'Cancelled.' });
+      expect(stored?.steps.map((step) => step.state)).toEqual(['cancelled', 'cancelled']);
+      expect(await store.claimPlacementStep(id, 0, { jobsBefore: [], sendingAt: now })).toBeNull();
+      expect(port.resolved).toEqual([['event-1']]);
+      expect(audits.at(-1)).toMatchObject({ action: 'placement.action.abort', statusCode: 200 });
+    });
   });
 });

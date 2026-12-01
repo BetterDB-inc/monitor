@@ -1377,16 +1377,22 @@ export class PlacementRunner implements SlotMoveFollower {
   }
 
   private async expireUnstarted(entry: Entry): Promise<void> {
-    const expired = await this.store.transitionPlacementAction(entry.action.id, ['approved'], {
-      state: 'expired',
-      message: NOT_STARTED,
+    await this.endUnstarted(entry, 'expired', NOT_STARTED);
+  }
+
+  private async endUnstarted(
+    entry: Entry,
+    state: 'aborted' | 'expired',
+    message: string,
+  ): Promise<Entry> {
+    const ended = await this.store.transitionPlacementAction(entry.action.id, ['approved'], {
+      state,
+      message,
     });
-    if (!expired) {
-      await this.reread(entry);
-      return;
-    }
-    await this.cancelPlanned(this.withAction(entry, expired), NOT_SENT.expired);
-    await this.closeEvents(expired);
+    if (!ended) return this.reread(entry);
+    const left = await this.cancelPlanned(this.withAction(entry, ended), NOT_SENT[state]);
+    await this.closeEvents(ended);
+    return left.entry;
   }
 
   private async cancelPlanned(
@@ -1521,11 +1527,14 @@ export class PlacementRunner implements SlotMoveFollower {
     found.entry = entry;
     found.step = step;
     if (!step) {
-      const ended = await this.end(
-        entry,
-        'aborted',
-        entry.action.state === 'aborted_pending' ? null : abortMessage(entry.action),
-      );
+      const ended =
+        entry.action.state === 'approved'
+          ? await this.endUnstarted(entry, 'aborted', abortMessage(entry.action))
+          : await this.end(
+              entry,
+              'aborted',
+              entry.action.state === 'aborted_pending' ? null : abortMessage(entry.action),
+            );
       if (retry && ended.action.state === 'running') {
         return this.cancelRunning(connectionId, sourceShardId, found, tripped, false);
       }
