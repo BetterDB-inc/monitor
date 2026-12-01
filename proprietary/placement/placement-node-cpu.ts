@@ -1,0 +1,67 @@
+import { nodeCpuRate } from './placement-verifier';
+
+export const NODE_CPU_KEEP_MS = 60 * 60_000;
+
+export interface NodeCpuRead {
+  at: number;
+  cpuSecByNode: Record<string, number>;
+}
+
+export interface NodeCpuSample {
+  at: number;
+  nodeCpu: Record<string, number>;
+}
+
+export class NodeCpuHistory {
+  private reads: NodeCpuRead[] = [];
+
+  get size(): number {
+    return this.reads.length;
+  }
+
+  add(at: number, cpuSecByNode: Record<string, number>): void {
+    const last = this.reads[this.reads.length - 1];
+    if (last && at <= last.at) return;
+    this.reads.push({ at, cpuSecByNode: { ...cpuSecByNode } });
+    const keepFrom = at - NODE_CPU_KEEP_MS;
+    const stale = this.reads.findIndex((read) => read.at >= keepFrom);
+    if (stale > 0) this.reads.splice(0, stale);
+  }
+
+  rate(fromMs: number, toMs: number): Record<string, number> {
+    const first = new Map<string, { at: number; cpuSec: number }>();
+    const last = new Map<string, { at: number; cpuSec: number }>();
+    for (const read of this.within(fromMs, toMs)) {
+      for (const [node, cpuSec] of Object.entries(read.cpuSecByNode)) {
+        if (!first.has(node)) first.set(node, { at: read.at, cpuSec });
+        last.set(node, { at: read.at, cpuSec });
+      }
+    }
+    const rates: Record<string, number> = {};
+    for (const [node, start] of first) {
+      const rate = nodeCpuRate(start, last.get(node)!);
+      if (rate !== null) rates[node] = rate;
+    }
+    return rates;
+  }
+
+  samples(fromMs: number, toMs: number): NodeCpuSample[] {
+    const previous = new Map<string, { at: number; cpuSec: number }>();
+    const samples: NodeCpuSample[] = [];
+    for (const read of this.within(fromMs, toMs)) {
+      const nodeCpu: Record<string, number> = {};
+      for (const [node, cpuSec] of Object.entries(read.cpuSecByNode)) {
+        const before = previous.get(node);
+        const rate = before ? nodeCpuRate(before, { at: read.at, cpuSec }) : null;
+        if (rate !== null) nodeCpu[node] = rate;
+        previous.set(node, { at: read.at, cpuSec });
+      }
+      if (Object.keys(nodeCpu).length > 0) samples.push({ at: read.at, nodeCpu });
+    }
+    return samples;
+  }
+
+  private within(fromMs: number, toMs: number): NodeCpuRead[] {
+    return this.reads.filter((read) => read.at >= fromMs && read.at <= toMs);
+  }
+}
