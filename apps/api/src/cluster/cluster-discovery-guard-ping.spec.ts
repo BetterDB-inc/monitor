@@ -44,6 +44,7 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
   let closes: { count: number };
   let pingDelayMs: number;
   let infoMuted: boolean;
+  let pingMuted: boolean;
   let adapter: { getClusterNodes: jest.Mock };
   let service: ClusterDiscoveryService;
 
@@ -54,6 +55,7 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
     closes = counted;
     pingDelayMs = 0;
     infoMuted = false;
+    pingMuted = false;
     server = createServer((socket) => {
       sockets.push(socket);
       socket.on('error', () => undefined);
@@ -65,6 +67,7 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
           const name = nameOf(command);
           if (name === 'PING') {
             pings.set(socket, (pings.get(socket) ?? 0) + 1);
+            if (pingMuted) continue;
             if (pingDelayMs > 0) setTimeout(() => socket.write('+PONG\r\n'), pingDelayMs);
             else socket.write('+PONG\r\n');
           } else if (name === 'INFO') {
@@ -178,6 +181,24 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
     await wait(50);
     expect(closes.count).toBe(1);
     expect(await service.pingNodeAlone(NODE_ID, 'seed', 100, 400)).toBeNull();
+    expect(sockets).toHaveLength(2);
+  });
+
+  it('opens a new client once a PING stays unanswered past the connect budget', async () => {
+    expect(await service.pingNodeAlone(NODE_ID, 'seed', 100, 400)).toEqual(expect.any(Number));
+    pingMuted = true;
+
+    expect(await service.pingNodeAlone(NODE_ID, 'seed', 100, 400)).toBeNull();
+    expect(await service.pingNodeAlone(NODE_ID, 'seed', 100, 400)).toBeNull();
+    expect(closes.count).toBe(0);
+
+    await wait(300);
+    expect(await service.pingNodeAlone(NODE_ID, 'seed', 100, 400)).toBeNull();
+    await wait(50);
+    expect(closes.count).toBe(1);
+
+    pingMuted = false;
+    expect(await service.pingNodeAlone(NODE_ID, 'seed', 500, 400)).toEqual(expect.any(Number));
     expect(sockets).toHaveLength(2);
   });
 

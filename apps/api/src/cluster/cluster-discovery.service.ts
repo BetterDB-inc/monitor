@@ -32,6 +32,7 @@ interface PingClient {
   address: string;
   ownerId: string | undefined;
   inFlight: Promise<unknown> | null;
+  inFlightSince: number;
 }
 
 export interface NodeConnection {
@@ -986,10 +987,16 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
       this.dropPingClient(key, kept.client);
       return null;
     }
-    if (kept.inFlight) return null;
+    if (kept.inFlight) {
+      if (performance.now() - kept.inFlightSince > connectTimeoutMs) {
+        this.dropPingClient(key, kept.client);
+      }
+      return null;
+    }
     const started = performance.now();
     const ping = kept.client.ping();
     kept.inFlight = ping;
+    kept.inFlightSince = started;
     try {
       await ping;
       return performance.now() - started;
@@ -1035,7 +1042,14 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
         () => settle(false),
       );
     });
-    const opened: PingClient = { client, ready, address: address.key, ownerId, inFlight: null };
+    const opened: PingClient = {
+      client,
+      ready,
+      address: address.key,
+      ownerId,
+      inFlight: null,
+      inFlightSince: 0,
+    };
     this.pingClients.set(key, opened);
     return opened;
   }
