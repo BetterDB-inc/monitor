@@ -42,6 +42,7 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
   let sockets: Socket[];
   let pings: Map<Socket, number>;
   let closes: { count: number };
+  let closed: (count: number) => Promise<boolean>;
   let pingDelayMs: number;
   let infoMuted: boolean;
   let pingMuted: boolean;
@@ -52,7 +53,16 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
     sockets = [];
     pings = new Map();
     const counted = { count: 0 };
+    const waiters: { count: number; resolve: (seen: boolean) => void }[] = [];
     closes = counted;
+    closed = (count) =>
+      counted.count >= count
+        ? Promise.resolve(true)
+        : new Promise((resolve) => {
+            const waiter = { count, resolve };
+            waiters.push(waiter);
+            setTimeout(() => resolve(counted.count >= count), 2_000);
+          });
     pingDelayMs = 0;
     infoMuted = false;
     pingMuted = false;
@@ -61,6 +71,7 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
       socket.on('error', () => undefined);
       socket.on('close', () => {
         counted.count += 1;
+        for (const waiter of waiters) if (counted.count >= waiter.count) waiter.resolve(true);
       });
       socket.on('data', (chunk) => {
         for (const command of commandsIn(chunk)) {
@@ -178,7 +189,7 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
 
     await wait(300);
     expect(await service.pingNodeAlone(NODE_ID, 'seed', 100, 400)).toBeNull();
-    await wait(50);
+    expect(await closed(1)).toBe(true);
     expect(closes.count).toBe(1);
     expect(await service.pingNodeAlone(NODE_ID, 'seed', 100, 400)).toBeNull();
     expect(sockets).toHaveLength(2);
@@ -194,7 +205,7 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
 
     await wait(300);
     expect(await service.pingNodeAlone(NODE_ID, 'seed', 100, 400)).toBeNull();
-    await wait(50);
+    expect(await closed(1)).toBe(true);
     expect(closes.count).toBe(1);
 
     pingMuted = false;
@@ -243,7 +254,7 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
     expect(closes.count).toBe(0);
 
     service.keepPingClients([]);
-    await wait(50);
+    expect(await closed(1)).toBe(true);
     expect(closes.count).toBe(1);
     expect(await service.pingNodeAlone(NODE_ID, 'seed', 500)).toBeNull();
     expect(sockets).toHaveLength(1);
