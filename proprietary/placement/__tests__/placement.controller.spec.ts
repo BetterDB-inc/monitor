@@ -376,7 +376,14 @@ describe('PlacementController actions', () => {
     });
   });
 
-  it.each([[{ state: 'done' }], [{ from: 'yesterday' }], [{ limit: '0' }], [{ to: '-1' }]])(
+  it.each([
+    [{ state: 'done' }],
+    [{ from: 'yesterday' }],
+    [{ limit: '0' }],
+    [{ to: '-1' }],
+    [{ state: ['proposed', 'running'] }],
+    [{ cursor: ['c1', 'c2'] }],
+  ])(
     'refuses the list query %j',
     async (query) => {
       const service = actions();

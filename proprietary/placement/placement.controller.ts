@@ -81,6 +81,12 @@ function wholeNumber(value: unknown, name: string, min: number): number | undefi
 function parseActionQuery(query: Record<string, unknown> | undefined): PlacementActionListParams {
   const { state, from, to, cursor, limit } = query ?? {};
   const params: PlacementActionListParams = {};
+  if (state !== undefined && typeof state !== 'string') {
+    throw new BadRequestException('state must be given once, as a comma-separated list');
+  }
+  if (cursor !== undefined && typeof cursor !== 'string') {
+    throw new BadRequestException('cursor must be given once');
+  }
   if (typeof state === 'string' && state !== '') {
     const states = state.split(',');
     const unknown = states.find((each) => !ACTION_STATES.includes(each as PlacementActionState));
