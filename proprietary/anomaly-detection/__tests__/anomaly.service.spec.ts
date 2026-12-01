@@ -37562,6 +37562,59 @@ describe('AnomalyService', () => {
       expect(storage.saveAnomalyEvent).not.toHaveBeenCalled();
     });
 
+    it('raises a WARNING placement_rollback event for a rollback, resolved when it ends', async () => {
+      const rollback = action({ kind: 'rollback', rollbackOf: 'action-0' });
+      const id = await service.placementActionStarted('conn-1', rollback, step);
+
+      expect(storage.saveAnomalyEvent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          id,
+          metricType: 'placement_rollback',
+          severity: 'warning',
+          resolved: false,
+          message: 'Rolling back the slot move off 10.0.0.1:6379.',
+          dedupeKey: 'placement:action-1',
+        }),
+        'conn-1',
+      );
+
+      await service.placementActionEnded({ ...rollback, state: 'rolled_back' });
+
+      expect(storage.resolveAnomaly).toHaveBeenCalledWith(id, expect.any(Number));
+    });
+
+    it('records a WARNING placement_action event when a move did not help as projected', async () => {
+      await service.placementActionEnded(action({ state: 'ineffective' }));
+
+      type Saved = { id: string; dedupeKey?: string };
+      const saved = storage.saveAnomalyEvent.mock.calls
+        .map(([event]: [Saved]) => event)
+        .find((event: Saved) => event.dedupeKey === 'placement-verdict:action-1') as Saved;
+      expect(saved).toMatchObject({
+        metricType: 'placement_action',
+        severity: 'warning',
+        message: 'The slot move off 10.0.0.1:6379 did not lower its node CPU as projected.',
+      });
+      expect(storage.resolveAnomaly).toHaveBeenCalledWith(saved.id, expect.any(Number));
+    });
+
+    it('records the verdict event once when the end of an ineffective move is retried', async () => {
+      await service.placementActionEnded(action({ state: 'ineffective' }));
+      await service.placementActionEnded(action({ state: 'ineffective' }));
+
+      expect(
+        storage.saveAnomalyEvent.mock.calls.filter(
+          ([event]: [{ dedupeKey?: string }]) => event.dedupeKey === 'placement-verdict:action-1',
+        ),
+      ).toHaveLength(1);
+    });
+
+    it('records no verdict event for a move that passed', async () => {
+      await service.placementActionEnded(action({ state: 'succeeded' }));
+
+      expect(storage.saveAnomalyEvent).not.toHaveBeenCalled();
+    });
+
     it('resolves the events of an action that ended', async () => {
       const id = await service.placementActionStarted('conn-1', action(), step);
 

@@ -12836,13 +12836,16 @@ export class AnomalyService
     if (!base) return null;
     const ctx = this.clusterEventContext(base);
     const { moves, slots, sourceAddr, sentence } = placementMovesOf(action);
-    const message = `Moving ${sentence}`;
+    const rollback = action.kind === 'rollback';
+    const message = rollback
+      ? `Rolling back the slot move off ${sourceAddr ?? action.sourceShardId}.`
+      : `Moving ${sentence}`;
     const event: AnomalyEvent = {
       id: randomUUID(),
       timestamp: Date.now(),
-      metricType: MetricType.PLACEMENT_ACTION,
+      metricType: rollback ? MetricType.PLACEMENT_ROLLBACK : MetricType.PLACEMENT_ACTION,
       anomalyType: AnomalyType.SPIKE,
-      severity: AnomalySeverity.INFO,
+      severity: rollback ? AnomalySeverity.WARNING : AnomalySeverity.INFO,
       value: slots,
       baseline: 0,
       zScore: 0,
@@ -12950,7 +12953,42 @@ export class AnomalyService
     }
   }
 
+  private async placementIneffective(action: PlacementAction): Promise<string | null> {
+    const dedupeKey = `placement-verdict:${action.id}`;
+    if (this.recentAnomalies.some((event) => event.dedupeKey === dedupeKey)) return null;
+    const base = this.buildConnectionContext(action.connectionId);
+    if (!base) return null;
+    const ctx = this.clusterEventContext(base);
+    const { sourceAddr } = placementMovesOf(action);
+    const event: AnomalyEvent = {
+      id: randomUUID(),
+      timestamp: Date.now(),
+      metricType: MetricType.PLACEMENT_ACTION,
+      anomalyType: AnomalyType.SPIKE,
+      severity: AnomalySeverity.WARNING,
+      value: 0,
+      baseline: 0,
+      zScore: 0,
+      stdDev: 0,
+      threshold: 0,
+      message: `The slot move off ${sourceAddr ?? action.sourceShardId} did not lower its node CPU as projected.`,
+      dedupeKey,
+      resolved: false,
+      connectionId: ctx.connectionId,
+      nodeSubject: {
+        nodeId: action.sourceShardId,
+        ...(sourceAddr ? { address: sourceAddr } : {}),
+      },
+    };
+    this.anomalySaveHooks.set(event, () => {});
+    await this.addAnomaly(event, ctx);
+    return event.id;
+  }
+
   async placementActionEnded(action: PlacementAction): Promise<void> {
+    const verdictEvent =
+      action.state === 'ineffective' ? await this.placementIneffective(action) : null;
+    if (verdictEvent !== null) await this.resolveAnomalyOutcome(verdictEvent);
     const keys = [`placement:${action.id}`, `placement-guard:${action.id}`];
     const ids = new Set(action.anomalyEventIds);
     for (const event of this.recentAnomalies) {

@@ -2794,4 +2794,47 @@ describe('PlacementService in Approve mode', () => {
     expect(await storage.listOpenPlacementActions()).toEqual([proposal]);
     expect(anomaly.placementActionProposed).toHaveBeenCalledTimes(1);
   });
+
+  it('gates a rollback step with the rollback purpose, so the cooldown does not hold it', async () => {
+    const { runner } = await approving();
+    const [gate] = runner.setGate.mock.calls[0] as unknown as [PlacementStepGate];
+    const step = { sourceNodeId: 'b', targetNodeId: 'a', ranges: [[0, 2]] } as PlacementStep;
+    runner.cooldownOf.mockResolvedValue({ cooldown: new Set([1]), noReturn: new Map() });
+
+    await expect(
+      gate({ connectionId: 'seed', modeAtCreation: 'approve' } as PlacementAction, step),
+    ).resolves.toMatchObject({ allowed: false });
+    await expect(
+      gate(
+        { connectionId: 'seed', modeAtCreation: 'approve', kind: 'rollback' } as PlacementAction,
+        step,
+      ),
+    ).resolves.toMatchObject({ allowed: true });
+  });
+
+  it('quarantines the source of a move found ineffective in the last 24 hours', async () => {
+    const { service, storage } = await approving();
+    const now = Date.now();
+    await propose(storage, { id: 'q1', createdAt: now - 2 * 60 * 60_000 });
+    await storage.transitionPlacementAction('q1', ['proposed'], {
+      state: 'ineffective',
+      verifiedAt: now - 60 * 60_000,
+    });
+    const subject = { sourceShardId: 'a', targetShardIds: ['b'], moveCount: 1 };
+    const quarantined = expect.objectContaining({ kind: 'quarantined', scope: 'source' });
+
+    const approve = await service.gateFor('seed', subject, 'approve', { now });
+    const auto = await service.gateFor('seed', subject, 'auto', { now });
+    const other = await service.gateFor(
+      'seed',
+      { ...subject, sourceShardId: 'b', targetShardIds: ['a'] },
+      'auto',
+      { now },
+    );
+
+    expect(approve.warnings).toContainEqual(quarantined);
+    expect(approve.blockers).not.toContainEqual(quarantined);
+    expect(auto.blockers).toContainEqual(quarantined);
+    expect(other.blockers).not.toContainEqual(quarantined);
+  });
 });

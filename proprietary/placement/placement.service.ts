@@ -81,6 +81,7 @@ import { PlacementTriggers } from './placement-trigger';
 import { PLACEMENT_EPOCH_WINDOW_MS, placementGate } from './placement-gate';
 import { slotsOf } from './placement-steps';
 import { pingBaselineFrom } from './placement-guard';
+import { PLACEMENT_QUARANTINE_MS, quarantinedShardIds } from './placement-rollback';
 import {
   PlacementEpochs,
   placementGateFactsOf,
@@ -276,7 +277,11 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
             moveBytes: step.bytesEstimated,
             moves: [{ targetShardId: step.targetNodeId, ranges: step.ranges }],
           },
-          action.modeAtCreation === 'auto' ? 'auto' : 'approve',
+          action.kind === 'rollback'
+            ? 'rollback'
+            : action.modeAtCreation === 'auto'
+              ? 'auto'
+              : 'approve',
           { actionId: action.id, policy },
         );
       },
@@ -913,9 +918,10 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     { now = Date.now(), policy, ...options }: PlacementGateOptions = {},
   ): Promise<PlacementGateResult> {
     const seedId = this.seedOf(connectionId);
-    const [{ settings, invalid, paused }, support] = await Promise.all([
+    const [{ settings, invalid, paused }, support, quarantined] = await Promise.all([
       policy ?? this.settingsOf(seedId),
       this.readOnlySupport(seedId),
+      this.quarantinedOf(seedId, now),
     ]);
     const churnSlots =
       subject.moves && purpose !== 'rollback'
@@ -937,15 +943,41 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
           options.sourceTriggerFiredAt !== undefined
             ? options.sourceTriggerFiredAt
             : (this.triggerOf(seedId, subject.sourceShardId, now)?.firedAt ?? null),
-        quarantinedShardIds: [],
+        quarantinedShardIds: quarantined ?? [],
         churnSlots,
         movedShardIds: this.runner.movedShardsSince(seedId, now - PLACEMENT_EPOCH_WINDOW_MS),
         actionMoves: options.actionId ? this.runner.movesOf(seedId, options.actionId) : [],
       },
       now,
     );
-    const unreadable = invalid ? [...facts.unreadable, 'the placement policy'] : facts.unreadable;
+    const unreadable = [
+      ...facts.unreadable,
+      ...(invalid ? ['the placement policy'] : []),
+      ...(quarantined === null ? ['the recent placement actions'] : []),
+    ];
     return placementGate({ ...facts, unreadable }, settings, now, purpose);
+  }
+
+  private async quarantinedOf(seedId: string, now: number): Promise<string[] | null> {
+    const actions: PlacementAction[] = [];
+    let cursor: string | undefined;
+    try {
+      do {
+        const page = await this.storage.listPlacementActions(seedId, {
+          from: now - 2 * PLACEMENT_QUARANTINE_MS,
+          limit: 200,
+          cursor,
+        });
+        actions.push(...page.items);
+        cursor = page.nextCursor ?? undefined;
+      } while (cursor !== undefined);
+    } catch (err) {
+      this.logger.warn(
+        `Could not read the recent placement actions of ${seedId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return null;
+    }
+    return quarantinedShardIds(actions, now);
   }
 
   private async churnSlots(
