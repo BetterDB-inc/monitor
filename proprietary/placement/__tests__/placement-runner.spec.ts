@@ -3047,5 +3047,32 @@ describe('PlacementRunner', () => {
       await made.approve(id, confirmed(), ACTOR, 'ui', POLICY);
       expect((await made.cancelAction(id, ACTOR)).status).toBe('cancelling');
     });
+
+    it('ends an approved action that has not started when it is cancelled', async () => {
+      const id = await propose();
+      await store.transitionPlacementAction(id, ['proposed'], {
+        state: 'approved',
+        approvedAt: START,
+        anomalyEventIds: ['event-1'],
+      });
+      const made = runner();
+
+      const result = await made.cancelAction(id, ACTOR);
+
+      expect(result.status).toBe('cancelling');
+      const stored = await store.getPlacementAction(id);
+      expect(stored?.action).toMatchObject({ state: 'aborted', message: 'Cancelled.' });
+      expect(stored?.steps.map((step) => step.state)).toEqual(['cancelled', 'cancelled']);
+      expect(port.sends).toEqual([]);
+      expect(port.cancels).toEqual([]);
+      expect(port.resolved).toEqual([['event-1']]);
+      expect(made.actionOpen('seed')).toBe(false);
+      expect(audits.at(-1)).toMatchObject({
+        action: 'placement.action.abort',
+        statusCode: 200,
+        targetId: id,
+        details: expect.objectContaining({ step: null, outcome: 'cancelling' }),
+      });
+    });
   });
 });

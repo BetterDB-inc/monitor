@@ -1481,7 +1481,9 @@ export class PlacementRunner implements SlotMoveFollower {
     const read = await this.follow(seedId, { connectionId, force: true });
     const entry = this.entriesOf(seedId).find(
       (each) =>
-        (each.action.state === 'running' || each.action.state === 'aborted_pending') &&
+        (each.action.state === 'running' ||
+          each.action.state === 'aborted_pending' ||
+          (each.action.state === 'approved' && !tripped)) &&
         (tripped
           ? each.action.id === tripped.actionId
           : each.action.sourceShardId === sourceShardId),
