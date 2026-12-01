@@ -20187,6 +20187,27 @@ describe('AnomalyService', () => {
       ]);
     });
 
+    it('keeps the peer node of a live event when its stored copy is read back without one', async () => {
+      const now = Date.now();
+      const ctx = { connectionId: 'conn-1', host: 'h', port: 6379 };
+      const live = anomaly({
+        id: 'migration',
+        timestamp: now - MIN,
+        metricType: MetricType.SLOT_MIGRATION,
+        node: { nodeId: 'n1', address: '10.0.0.1:6379', role: 'primary' as const },
+        peerNode: { nodeId: 'n2' },
+      });
+      await (service as any).addAnomaly(live, ctx);
+      const { peerNode: _dropped, ...stored } = live;
+      storage.getAnomalyEvents.mockImplementation(async ({ offset }: { offset?: number }) =>
+        offset ? [] : [stored],
+      );
+
+      const events: any[] = await (service as any).loadIncidentEvents('conn-1', now - 10 * MIN, undefined);
+
+      expect(events.find((e) => e.id === 'migration').peerNode).toEqual({ nodeId: 'n2' });
+    });
+
     it('stores each live incident start once and keeps it across a restart', async () => {
       const now = Date.now();
       const event = anomaly({ id: 'live', timestamp: now - MIN });

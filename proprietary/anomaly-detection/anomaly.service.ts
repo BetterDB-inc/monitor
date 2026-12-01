@@ -11835,9 +11835,19 @@ export class AnomalyService
       const liveEvent = this.incidentEventsById.get(event.id);
       if (liveEvent) rememberValues(liveEvent);
     }
+    // peerNode is not stored: a stored copy replacing a live event keeps the live one's.
+    const peerOf = new Map<string, NonNullable<AnomalyEvent['peerNode']>>();
+    for (const event of [...cached, ...live]) {
+      if (event.peerNode && !peerOf.has(event.id)) peerOf.set(event.id, event.peerNode);
+    }
     const kept = stored.map((event) => {
       const values = valuesOf.get(event.id);
-      return values ? { ...event, values } : event;
+      const peerNode = event.peerNode ?? peerOf.get(event.id);
+      return {
+        ...event,
+        ...(values ? { values } : {}),
+        ...(peerNode ? { peerNode } : {}),
+      };
     });
     return [...new Map([...cached, ...kept].map((e) => [e.id, e])).values()];
   }

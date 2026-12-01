@@ -273,6 +273,35 @@ describe('sequence rule source scope', () => {
       expect(patternsOf(events)).toEqual([]);
     });
 
+    describe('an optional signal checked against the first step', () => {
+      const migrationAB = () => event(MetricType.SLOT_MIGRATION, 0, { node: ON_A, peerNode: { nodeId: ID_B } });
+      const errorsOnB = () => event(MetricType.ERROR_REPLIES, MIN, { connectionId: 'node-b', node: ON_B });
+
+      it('takes a retry on the source after errors on the target, in one incident', () => {
+        const events = [
+          migrationAB(),
+          errorsOnB(),
+          event(MetricType.RETRY_AMPLIFICATION, 12 * MIN, { connectionId: 'node-a', node: ON_A }),
+        ];
+        const incidents = incidentsOf(events);
+
+        expect(incidents).toHaveLength(1);
+        expect(incidents[0].sequenceMatches[0].pattern).toBe(redirects);
+        expect(incidents[0].sequenceMatches[0].anomalyIds).toContain(events[2].id);
+      });
+
+      it('does not take a retry on a third node', () => {
+        const events = [
+          migrationAB(),
+          errorsOnB(),
+          event(MetricType.RETRY_AMPLIFICATION, 12 * MIN, { connectionId: 'node-c', node: ON_C }),
+        ];
+        const [incident] = incidentsOf(events);
+
+        expect(incident.sequenceMatches[0].anomalyIds).not.toContain(events[2].id);
+      });
+    });
+
     it('still chains split_brain across shards', () => {
       const events = [
         event(MetricType.TOPOLOGY_DIVERGENCE, 0, { node: ON_A }),

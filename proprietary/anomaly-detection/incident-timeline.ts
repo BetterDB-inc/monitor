@@ -290,11 +290,14 @@ export function reachesStep(
   stepIndex: number,
 ): boolean {
   const candidates = earlier
-    .filter((e) => e.timestamp <= event.timestamp && sourceMatches(rule, e, event))
+    .filter(
+      (e) => e.timestamp <= event.timestamp && sourceMatches({ sameConnection: rule.sameConnection }, e, event),
+    )
     .sort((a, b) => a.timestamp - b.timestamp);
   return candidates.some((first) => {
     const opened = opensAt(rule, first);
     if (opened === null || opened >= stepIndex) return false;
+    if (!sourceMatches({ sameShard: rule.sameShard }, first, event)) return false;
     if (event.timestamp - first.timestamp > rule.maxSpanMs) return false;
     const used: RuleStepEvent[] = [first];
     let reached = first.timestamp;
@@ -305,6 +308,7 @@ export function reachesStep(
         (e) =>
           !used.includes(e) &&
           fills(rule, rule.steps[i], e) &&
+          sourceMatches({ sameShard: rule.sameShard }, e, first) &&
           e.timestamp >= reached - lead &&
           event.timestamp - Math.min(earliest, e.timestamp) <= rule.maxSpanMs,
       );
@@ -322,10 +326,20 @@ export function matchedBefore(
   event: RuleStepEvent,
   rule: SequenceRule,
 ): boolean {
+  // The shard is checked against the first step, not each earlier event against this one: a
+  // migration from A to B takes errors on B and a retry on A, which are not on one shard.
   const pool = earlier.filter(
-    (e) => e.timestamp <= event.timestamp && sourceMatches(rule, e, event),
+    (e) => e.timestamp <= event.timestamp && sourceMatches({ sameConnection: rule.sameConnection }, e, event),
   );
-  return matchSequence(pool, rule, (matched) => event.timestamp - matched[0].timestamp <= rule.maxSpanMs) !== null;
+  return (
+    matchSequence(
+      pool,
+      rule,
+      (matched) =>
+        event.timestamp - matched[0].timestamp <= rule.maxSpanMs &&
+        sourceMatches({ sameShard: rule.sameShard }, matched[0], event),
+    ) !== null
+  );
 }
 
 export function precedesLeadStep(
