@@ -1658,8 +1658,8 @@ export class PlacementRunner implements SlotMoveFollower {
       this.recordAbort(SYSTEM_PLACEMENT_ACTOR, seedId, sourceShardId, result, found);
     }
     if (result.status !== 'foreign_job') return;
-    const current = this.entryOf(seedId, id);
-    if (current.action.state !== 'running') return;
+    const current = await this.liveAt(live, step);
+    if (!current) return;
     const pending = await this.store.transitionPlacementAction(id, ['running'], {
       state: 'aborted_pending',
       message: notCancelled(abortMessage(current.action), result.jobName),

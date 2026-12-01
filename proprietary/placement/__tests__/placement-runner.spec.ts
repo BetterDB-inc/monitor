@@ -2296,6 +2296,26 @@ describe('PlacementRunner', () => {
         expect(one.actionOpen('seed-a', false)).toBe(true);
       });
 
+      it('leaves the action running when its step ends just after a foreign job holds back the cancel', async () => {
+        port.report = THEIRS;
+        port.pings.set('t1', 200);
+        const read = store.getPlacementAction.bind(store);
+        jest.spyOn(store, 'getPlacementAction').mockImplementation(async (id) => {
+          if (audits.some((each) => each.details?.outcome === 'foreign_job')) {
+            await store.updatePlacementStep('action-1', 0, ['running'], {
+              state: 'done',
+              endedAt: now,
+            });
+          }
+          return read(id);
+        });
+
+        await guardFor(6);
+
+        expect(port.cancels).toEqual([]);
+        expect((await read('action-1'))?.action.state).toBe('running');
+      });
+
       it('answers a manual cancel of an aborted_pending action with the foreign job and ends it aborted once the step ends', async () => {
         port.report = THEIRS;
         port.pings.set('t1', 200);
