@@ -302,6 +302,17 @@ describe('PlacementActions', () => {
     expect(dialog).not.toHaveTextContent('The monitor connects to every node of these shards.');
   });
 
+  it('scrolls the details within the screen height and keeps the buttons outside them', async () => {
+    await show([action()]);
+
+    const dialog = await openDialog('Approve');
+    expect(dialog).toHaveClass('max-h-[90dvh]');
+    const details = within(dialog).getByRole('region', { name: 'Slot move details' });
+    expect(details).toHaveClass('min-h-0', 'overflow-y-auto');
+    expect(within(details).queryByRole('button', { name: 'Approve' })).toBeNull();
+    expect(within(dialog).getByRole('button', { name: 'Approve' })).toBeVisible();
+  });
+
   it('repeats the same details before rejecting and sends the reject', async () => {
     api.rejectAction.mockResolvedValue(action({ state: 'rejected' }));
     await show([action()]);

@@ -195,12 +195,15 @@ function DecisionDialog({
   };
   return (
     <Dialog open onOpenChange={(next) => !sending && !next && onClose()}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent className="max-h-[90dvh] grid-rows-[auto_minmax(0,1fr)_auto] sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>{copy.title}</DialogTitle>
           <DialogDescription>{copy.description}</DialogDescription>
         </DialogHeader>
-        <div className="space-y-3 text-sm">
+        <section
+          aria-label="Slot move details"
+          className="min-h-0 space-y-3 overflow-y-auto pr-1 text-sm"
+        >
           <p>{`From the hot shard at ${sourceAddr(plan)}:`}</p>
           <ul aria-label="Moves" className="list-disc pl-5">
             {plan.moves.map((move) => (
@@ -250,24 +253,26 @@ function DecisionDialog({
             </ul>
           </div>
           <p className="text-muted-foreground">{expiry(action)}</p>
+        </section>
+        <div className="space-y-3">
           {error && (
-            <p role="alert" className="text-destructive">
+            <p role="alert" className="text-sm text-destructive">
               {error}
             </p>
           )}
+          <DialogFooter>
+            <Button variant="outline" disabled={sending} onClick={onClose}>
+              Keep it open
+            </Button>
+            <Button
+              variant={decision === 'reject' ? 'destructive' : 'default'}
+              disabled={sending}
+              onClick={confirm}
+            >
+              {sending ? copy.sending : copy.confirm}
+            </Button>
+          </DialogFooter>
         </div>
-        <DialogFooter>
-          <Button variant="outline" disabled={sending} onClick={onClose}>
-            Keep it open
-          </Button>
-          <Button
-            variant={decision === 'reject' ? 'destructive' : 'default'}
-            disabled={sending}
-            onClick={confirm}
-          >
-            {sending ? copy.sending : copy.confirm}
-          </Button>
-        </DialogFooter>
       </DialogContent>
     </Dialog>
   );
