@@ -153,6 +153,8 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
   private readonly OWN_NODE_IDLE_MS = 5 * 60_000;
   private readonly POOL_LIMIT_WARN_INTERVAL_MS = 60_000;
   private readonly PING_CONNECT_TIMEOUT_MS = 5_000;
+  private readonly DISCOVERY_FAILURE_LOG_INTERVAL_MS = 60_000;
+  private discoveryFailureLoggedAt: Map<string, number> = new Map();
   private pendingNodeClients = 0;
   private openingNodeClients = new Set<OpeningNodeClient>();
   private poolLimitWarnedAt = 0;
@@ -191,9 +193,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
         if (this.discoveryInFlight.get(cacheKey) !== discovery) return this.toDiscoveredNodes(nodes);
         return this.remember(cacheKey, nodes);
       } catch (error) {
-        this.logger.error(
-          `Failed to discover cluster nodes: ${error instanceof Error ? error.message : error}`,
-        );
+        this.logDiscoveryFailure(cacheKey, error);
         throw error;
       } finally {
         if (this.discoveryInFlight.get(cacheKey) === discovery) this.discoveryInFlight.delete(cacheKey);
@@ -402,6 +402,16 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     clearTimeout(own.idleTimer);
     if (this.ownNodeClients.get(key) === own) this.ownNodeClients.delete(key);
     own.client.disconnect();
+  }
+
+  private logDiscoveryFailure(cacheKey: string, error: unknown): void {
+    const now = Date.now();
+    const loggedAt = this.discoveryFailureLoggedAt.get(cacheKey);
+    if (loggedAt !== undefined && now - loggedAt < this.DISCOVERY_FAILURE_LOG_INTERVAL_MS) return;
+    this.discoveryFailureLoggedAt.set(cacheKey, now);
+    this.logger.error(
+      `Failed to discover cluster nodes: ${error instanceof Error ? error.message : error}`,
+    );
   }
 
   forgetTopology(connectionId?: string): void {
@@ -1021,7 +1031,11 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
       return kept;
     }
     if (kept) this.dropPingClient(key, kept.client);
-    const address = this.pingAddressOf(await this.discoverNodes(ownerId), nodeId);
+    const cached = this.discoveryCacheByConnection.get(ownerId ?? '')?.nodes;
+    const address = this.pingAddressOf(
+      cached?.length ? cached : await this.discoverNodes(ownerId),
+      nodeId,
+    );
     const raced = this.pingClients.get(key);
     if (raced) return raced;
     if (!address || (this.pingKept && !this.pingKept.has(key))) return undefined;
