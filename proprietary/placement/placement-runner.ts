@@ -68,6 +68,7 @@ import {
   PLACEMENT_GUARD_BASELINE_ROUNDS,
   PingWindow,
   PLACEMENT_GUARD_LOOP_DELAY_MS,
+  PLACEMENT_GUARD_MAX_GAP_MS,
   PLACEMENT_GUARD_PING_TIMEOUT_MS,
   PLACEMENT_GUARD_TRIP_MS,
   type GuardedNode,
@@ -376,6 +377,7 @@ export class PlacementRunner implements SlotMoveFollower {
   >();
   private readonly started = new Set<string>();
   private skipping: { since: number; warned: boolean } | null = null;
+  private countedAt: number | null = null;
   private stopped = false;
   private readonly unsavedEvents = new Map<string, string>();
   private proposer: (() => Promise<void>) | null = null;
@@ -1761,8 +1763,17 @@ export class PlacementRunner implements SlotMoveFollower {
     );
     const lagged = this.loopDelayMs() > PLACEMENT_GUARD_LOOP_DELAY_MS;
     if (this.stopped) return [];
-    if (watched.length === 0 || !(late || lagged)) this.skipping = null;
-    else return this.skipRound(now);
+    if (watched.length === 0) {
+      this.skipping = null;
+      this.countedAt = null;
+    } else if (late || lagged) {
+      return this.skipRound(now);
+    } else {
+      if (this.countedAt !== null && now - this.countedAt <= PLACEMENT_GUARD_MAX_GAP_MS) {
+        this.skipping = null;
+      }
+      this.countedAt = now;
+    }
     return watched.flatMap(({ entry, step, nodes }, index) => {
       const started = this.guardStep(entry, step, nodes, replies[index], now);
       return started ? [started] : [];

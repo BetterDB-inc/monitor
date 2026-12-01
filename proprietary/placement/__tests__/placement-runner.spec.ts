@@ -174,6 +174,7 @@ describe('PlacementRunner', () => {
   let audits: ActivityInput[];
   let warnings: string[];
   let lagged: Set<number>;
+  let delays: number[];
 
   const runner = (on = port) => {
     const made = new PlacementRunner({
@@ -183,7 +184,7 @@ describe('PlacementRunner', () => {
       newId: () => `action-${++ids}`,
       audit: (input) => audits.push(input),
       warn: (message) => warnings.push(message),
-      loopDelayMs: () => (lagged.has(now) ? 150 : 0),
+      loopDelayMs: () => delays.shift() ?? (lagged.has(now) ? 150 : 0),
     });
     made.setGate(async () => ({ allowed: true, blockers: [], warnings: [] }));
     return made;
@@ -204,6 +205,7 @@ describe('PlacementRunner', () => {
     audits = [];
     warnings = [];
     lagged = new Set();
+    delays = [];
   });
 
   it('raises a placement_action event for the first step and records its start for the person', async () => {
@@ -2108,6 +2110,38 @@ describe('PlacementRunner', () => {
         expect(warnings.join('\n')).not.toContain('skipped');
         await guardFor(7);
 
+        expect(warnings.filter((each) => each.includes('skipped'))).toEqual([
+          'The placement guard skipped its PING rounds for 5 seconds: the event loop was held up by more than 100 ms.',
+        ]);
+      });
+
+      it('drops a round whose timer fired late', async () => {
+        port.pings.set('t1', 200);
+        for (let second = 0; second < 8; second += 1) delays.push(150, 0);
+
+        await guardFor(8);
+
+        expect(port.cancels).toEqual([]);
+      });
+
+      it('drops a round whose PINGs were out while the event loop was held up', async () => {
+        port.pings.set('t1', 200);
+        for (let second = 0; second < 8; second += 1) delays.push(0, 150);
+
+        await guardFor(8);
+
+        expect(port.cancels).toEqual([]);
+      });
+
+      it('warns when lag leaves its counted rounds too far apart to trip on', async () => {
+        port.pings.set('t1', 200);
+        for (let second = 0; second < 12; second += 1) {
+          if (second % 3 !== 0) lagged.add(now + second * 1_000);
+        }
+
+        await guardFor(12);
+
+        expect(port.cancels).toEqual([]);
         expect(warnings.filter((each) => each.includes('skipped'))).toEqual([
           'The placement guard skipped its PING rounds for 5 seconds: the event loop was held up by more than 100 ms.',
         ]);
