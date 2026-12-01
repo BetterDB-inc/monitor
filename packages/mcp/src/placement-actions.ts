@@ -149,8 +149,12 @@ export async function runPlacementTool(
     data = await api.request(method, path, body);
   } catch (err) {
     if (!isHttpFailure(err)) throw err;
-    if (err.status === 404 && !err.message.startsWith('No placement action')) {
-      return api.unavailable(call.instanceId);
+    if (err.status === 404) {
+      const missing = [err.message, field(err.body, 'message')].find(
+        (message): message is string =>
+          typeof message === 'string' && message.startsWith('No placement action'),
+      );
+      return missing ? text(missing, true) : api.unavailable(call.instanceId);
     }
     return text(placementFailureText(call, err), true);
   }

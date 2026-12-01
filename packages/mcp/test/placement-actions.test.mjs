@@ -181,6 +181,26 @@ test('reports an unknown action, and an instance or monitor without the route', 
   assert.equal(unavailable.content[0].text, 'unavailable on seed');
 });
 
+test('reports an unknown action whose 404 names the error label first', async () => {
+  const { api } = apiReturning(
+    new HttpError('Not Found', 404, {
+      statusCode: 404,
+      error: 'Not Found',
+      message: 'No placement action p9 on this cluster',
+    }),
+  );
+  const result = await runPlacementTool(api, {
+    tool: 'approve_placement_action',
+    instanceId: 'seed',
+    actionId: 'p9',
+    moves,
+  });
+  assert.deepEqual(result, {
+    content: [{ type: 'text', text: 'No placement action p9 on this cluster' }],
+    isError: true,
+  });
+});
+
 test('explains a license error', async () => {
   const { api } = apiReturning({
     __licenseError: true,
