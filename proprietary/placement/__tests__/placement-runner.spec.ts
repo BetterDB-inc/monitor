@@ -2058,6 +2058,26 @@ describe('PlacementRunner', () => {
         expect(port.cancels).toEqual(['src']);
       });
 
+      it('sends no cancel in a round whose trip could not be stored, and trips again the next round', async () => {
+        port.pings.set('t1', 200);
+        const transition = store.transitionPlacementAction.bind(store);
+        let conflicting = true;
+        jest.spyOn(store, 'transitionPlacementAction').mockImplementation(async (...args) => {
+          if (conflicting && args[2].gateDecisions?.at(-1)?.tripped) return null;
+          return transition(...args);
+        });
+
+        await guardFor(6);
+        expect(port.cancels).toEqual([]);
+        expect(port.tripped).toEqual([]);
+
+        conflicting = false;
+        await guardFor(1);
+
+        expect(port.cancels).toEqual(['src']);
+        expect(port.tripped).toHaveLength(1);
+      });
+
       it('logs a guard round that fails instead of rejecting', async () => {
         port.keepPingClients = () => {
           throw new Error('clients unreadable');

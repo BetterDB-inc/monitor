@@ -1603,6 +1603,11 @@ export class PlacementRunner implements SlotMoveFollower {
       now,
       attempts === 1,
     )
+      .then((stored) => {
+        if (stored || this.trips.get(id)?.at !== now) return;
+        if (last) this.trips.set(id, last);
+        else this.trips.delete(id);
+      })
       .catch((err) => {
         this.warn(`The guard could not stop placement action ${id}: ${errorText(err)}`);
       })
@@ -1627,11 +1632,11 @@ export class PlacementRunner implements SlotMoveFollower {
     detail: string,
     now: number,
     first: boolean,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const seedId = entry.action.connectionId;
     const id = entry.action.id;
     const live = await this.liveAt(entry, step);
-    if (!live) return;
+    if (!live) return true;
     const gate: PlacementGateResult = {
       allowed: false,
       blockers: [{ kind: 'latency', scope: node.scope, nodeId: node.nodeId, detail }],
@@ -1639,9 +1644,10 @@ export class PlacementRunner implements SlotMoveFollower {
     };
     const before = live.action.gateDecisions.length;
     const decided = await this.recordGate(live, step.index, gate, now, { tripped: true }, step);
-    if (!stillLive(decided, step)) return;
+    if (!stillLive(decided, step)) return true;
     const written = decided.action.gateDecisions.at(-1);
-    if (decided.action.gateDecisions.length > before && written?.tripped && written.at === now) {
+    if (!written?.tripped || written.stepIndex !== step.index) return false;
+    if (decided.action.gateDecisions.length > before && written.at === now) {
       this.raiseGuardEvent(seedId, decided.action, detail);
     }
     const sourceShardId = live.action.sourceShardId;
@@ -1656,18 +1662,19 @@ export class PlacementRunner implements SlotMoveFollower {
     if (first || accepted || result.status === 'cancelling') {
       this.recordAbort(SYSTEM_PLACEMENT_ACTOR, seedId, sourceShardId, result, found);
     }
-    if (result.status !== 'foreign_job') return;
+    if (result.status !== 'foreign_job') return true;
     const current = await this.liveAt(live, step);
-    if (!current) return;
+    if (!current) return true;
     const pending = await this.store.transitionPlacementAction(id, ['running'], {
       state: 'aborted_pending',
       message: notCancelled(abortMessage(current.action), result.jobName),
     });
     if (!pending) {
       await this.reread(current);
-      return;
+      return true;
     }
     await this.cancelPlanned(this.withAction(current, pending), NOT_SENT.aborted);
+    return true;
   }
 
   private raiseGuardEvent(seedId: string, action: PlacementAction, detail: string): void {
