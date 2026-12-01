@@ -51,6 +51,10 @@ export function guardTripMessage(nodeId: string, thresholdMs: number): string {
   return `PING to node ${nodeId} took over ${thresholdMs} ms for ${PLACEMENT_GUARD_TRIP_MS / 1_000} seconds.`;
 }
 
+export function guardUnlistedMessage(nodeId: string): string {
+  return `PING to node ${nodeId} failed for ${PLACEMENT_GUARD_TRIP_MS / 1_000} seconds: the node is no longer listed in the cluster.`;
+}
+
 const isBaseline = (row: unknown): row is PlacementPingBaseline => {
   const each = row as Partial<PlacementPingBaseline> | null;
   return (

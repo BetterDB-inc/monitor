@@ -7917,7 +7917,11 @@ export class AnomalyService
     };
   }
 
-  async pingNode(connectionId: string, nodeId: string, timeoutMs: number): Promise<number | null> {
+  async pingNode(
+    connectionId: string,
+    nodeId: string,
+    timeoutMs: number,
+  ): Promise<number | null | 'unlisted'> {
     const discovery = this.clusterDiscovery;
     if (!discovery) return null;
     return discovery.pingNodeAlone(nodeId, connectionId, timeoutMs).catch((): null => null);

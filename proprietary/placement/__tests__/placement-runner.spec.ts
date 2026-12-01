@@ -94,7 +94,7 @@ class FakePort implements SlotMovePort {
   raised: Array<{ connectionId: string; actionId: string; step: number }> = [];
   resolved: string[][] = [];
   endedActions: string[] = [];
-  pings = new Map<string, number | null>();
+  pings = new Map<string, number | null | 'unlisted'>();
   pinged: string[] = [];
   kept: Array<Array<{ connectionId: string; nodeId: string }>> = [];
   tripped: Array<{ connectionId: string; actionId: string; message: string }> = [];
@@ -1366,6 +1366,26 @@ describe('PlacementRunner', () => {
       expect(port.cancels).toEqual(['src']);
       expect(port.tripped.map((each) => each.message)).toEqual([
         'PING to node t1 took over 90 ms for 5 seconds.',
+      ]);
+    });
+
+    it('stops guarding a replica that is no longer listed', async () => {
+      port.pings.set('t1-replica', 'unlisted');
+
+      await guardFor(8);
+
+      expect(port.cancels).toEqual([]);
+      expect(port.tripped).toEqual([]);
+    });
+
+    it('keeps tripping on a primary that is no longer listed, and says so', async () => {
+      port.pings.set('t1', 'unlisted');
+
+      await guardFor(6);
+
+      expect(port.cancels).toEqual(['src']);
+      expect(port.tripped.map((each) => each.message)).toEqual([
+        'PING to node t1 failed for 5 seconds: the node is no longer listed in the cluster.',
       ]);
     });
 

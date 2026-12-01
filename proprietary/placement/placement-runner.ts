@@ -56,6 +56,7 @@ import {
   guardRetryMs,
   guardThresholdMs,
   guardTripMessage,
+  guardUnlistedMessage,
   PingWindow,
   PLACEMENT_GUARD_LOOP_DELAY_MS,
   PLACEMENT_GUARD_PING_TIMEOUT_MS,
@@ -126,7 +127,11 @@ export interface SlotMovePort {
     step: PlacementStep,
   ): Promise<string | null>;
   placementActionEnded(action: PlacementAction): Promise<void>;
-  pingNode(connectionId: string, nodeId: string, timeoutMs: number): Promise<number | null>;
+  pingNode(
+    connectionId: string,
+    nodeId: string,
+    timeoutMs: number,
+  ): Promise<number | null | 'unlisted'>;
   keepPingClients(nodes: ReadonlyArray<{ connectionId: string; nodeId: string }>): void;
   placementGuardTripped(
     connectionId: string,
@@ -257,6 +262,8 @@ function stillLive(entry: Entry, sampled: PlacementStep): boolean {
     live.claimOrder === sampled.claimOrder
   );
 }
+
+type PingReply = { rtt: number | null | 'unlisted'; at: number };
 
 const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
@@ -1519,10 +1526,7 @@ export class PlacementRunner implements SlotMoveFollower {
     });
   }
 
-  private pingAll(
-    seedId: string,
-    nodes: readonly GuardedNode[],
-  ): Promise<Array<{ rtt: number | null; at: number }>> {
+  private pingAll(seedId: string, nodes: readonly GuardedNode[]): Promise<PingReply[]> {
     return Promise.all(
       nodes.map((node) =>
         this.port
@@ -1537,7 +1541,7 @@ export class PlacementRunner implements SlotMoveFollower {
     entry: Entry,
     step: PlacementStep,
     nodes: readonly GuardedNode[],
-    replies: ReadonlyArray<{ rtt: number | null; at: number }>,
+    replies: readonly PingReply[],
     now: number,
   ): Promise<void> | null {
     const seedId = entry.action.connectionId;
@@ -1549,15 +1553,26 @@ export class PlacementRunner implements SlotMoveFollower {
       this.guardedSince.set(id, since);
     }
     const from = Math.max(step.sendingAt ?? since.at, since.at);
-    let slow: { node: GuardedNode; thresholdMs: number } | undefined;
+    let slow: { node: GuardedNode; detail: string } | undefined;
     let allFast = true;
+    const primaries = [step.sourceNodeId, step.targetNodeId];
     nodes.forEach((node, index) => {
       const key = `${seedId} ${node.nodeId}`;
       const { rtt, at } = replies[index];
-      this.pings.add(key, at, rtt);
+      const unlisted = rtt === 'unlisted';
+      if (unlisted && !primaries.includes(node.nodeId)) return;
+      const read = unlisted ? null : rtt;
+      this.pings.add(key, at, read);
       const thresholdMs = guardThresholdMs(entry.action.settingsSnapshot, node.p50Ms);
-      if (rtt === null || rtt > thresholdMs) allFast = false;
-      if (!slow && this.pings.tripped(key, thresholdMs, at, from)) slow = { node, thresholdMs };
+      if (read === null || read > thresholdMs) allFast = false;
+      if (!slow && this.pings.tripped(key, thresholdMs, at, from)) {
+        slow = {
+          node,
+          detail: unlisted
+            ? guardUnlistedMessage(node.nodeId)
+            : guardTripMessage(node.nodeId, thresholdMs),
+        };
+      }
     });
     if (allFast) this.trips.delete(id);
     if (!slow) return null;
@@ -1570,7 +1585,7 @@ export class PlacementRunner implements SlotMoveFollower {
       this.entryOf(seedId, id),
       step,
       slow.node,
-      slow.thresholdMs,
+      slow.detail,
       now,
       attempts === 1,
     )
@@ -1595,7 +1610,7 @@ export class PlacementRunner implements SlotMoveFollower {
     entry: Entry,
     step: PlacementStep,
     node: GuardedNode,
-    thresholdMs: number,
+    detail: string,
     now: number,
     first: boolean,
   ): Promise<void> {
@@ -1603,7 +1618,6 @@ export class PlacementRunner implements SlotMoveFollower {
     const id = entry.action.id;
     const live = await this.liveAt(entry, step);
     if (!live) return;
-    const detail = guardTripMessage(node.nodeId, thresholdMs);
     const gate: PlacementGateResult = {
       allowed: false,
       blockers: [{ kind: 'latency', scope: node.scope, nodeId: node.nodeId, detail }],

@@ -312,8 +312,26 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
     expect(sockets).toHaveLength(2);
   });
 
-  it('answers null for a node that is not in the cluster', async () => {
-    expect(await service.pingNodeAlone('missing', 'seed', 500)).toBeNull();
+  it('answers unlisted for a node that is not in the cluster', async () => {
+    expect(await service.pingNodeAlone('missing', 'seed', 500)).toBe('unlisted');
     expect(sockets).toHaveLength(0);
+  });
+
+  it('answers unlisted once a node with a PING client leaves the cluster', async () => {
+    expect(await service.pingNodeAlone(NODE_ID, 'seed', 500)).toEqual(expect.any(Number));
+    const nodes = await adapter.getClusterNodes();
+    adapter.getClusterNodes.mockResolvedValue(
+      nodes.filter((node: { id: string }) => node.id !== NODE_ID),
+    );
+    (
+      service as unknown as {
+        discoveryCacheByConnection: Map<string, { lastDiscoveryTime: number }>;
+      }
+    ).discoveryCacheByConnection.forEach((cache) => (cache.lastDiscoveryTime = 0));
+
+    await service.pingNodeAlone(NODE_ID, 'seed', 500);
+    expect(await closed(1)).toBe(true);
+
+    expect(await service.pingNodeAlone(NODE_ID, 'seed', 500)).toBe('unlisted');
   });
 });

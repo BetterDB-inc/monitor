@@ -968,7 +968,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     connectionId: string,
     timeoutMs: number,
     connectTimeoutMs = this.PING_CONNECT_TIMEOUT_MS,
-  ): Promise<number | null> {
+  ): Promise<number | null | 'unlisted'> {
     const ownerId = connectionId || this.connectionRegistry.getDefaultId() || undefined;
     this.assertDialsDataNodes(ownerId, nodeId);
     let timer: NodeJS.Timeout | undefined;
@@ -990,10 +990,10 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     ownerId: string | undefined,
     nodeId: string,
     connectTimeoutMs: number,
-  ): Promise<number | null> {
+  ): Promise<number | null | 'unlisted'> {
     const key = this.pingClientKey(ownerId, nodeId);
     const kept = await this.pingClientOf(key, ownerId, nodeId, connectTimeoutMs);
-    if (!kept) return null;
+    if (!kept || kept === 'unlisted') return kept ?? null;
     if (!(await kept.ready)) {
       this.dropPingClient(key, kept.client);
       return null;
@@ -1024,7 +1024,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     ownerId: string | undefined,
     nodeId: string,
     connectTimeoutMs: number,
-  ): Promise<PingClient | undefined> {
+  ): Promise<PingClient | 'unlisted' | undefined> {
     const kept = this.pingClients.get(key);
     if (kept && kept.client.status !== 'end') {
       this.recheckPingAddress(key, ownerId, nodeId, kept.client);
@@ -1038,7 +1038,8 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     );
     const raced = this.pingClients.get(key);
     if (raced) return raced;
-    if (!address || (this.pingKept && !this.pingKept.has(key))) return undefined;
+    if (this.pingKept && !this.pingKept.has(key)) return undefined;
+    if (!address) return 'unlisted';
     const client = new Valkey({
       ...this.nodeClientOptions(ownerId, address.node, address.host, address.port),
       maxRetriesPerRequest: 0,
