@@ -10,15 +10,18 @@ import {
   type PlacementSupportReason,
 } from '@betterdb/shared';
 
-const { get, setMode, setPolicy, canMutate, license } = vi.hoisted(() => ({
+const { get, setMode, setPolicy, resume, canMutate, license } = vi.hoisted(() => ({
   get: vi.fn(),
   setMode: vi.fn(),
   setPolicy: vi.fn(),
+  resume: vi.fn(),
   canMutate: vi.fn(() => true),
   license: { licensed: true },
 }));
 
-vi.mock('../../api/placement', () => ({ placementApi: { get, setMode, setPolicy } }));
+vi.mock('../../api/placement', () => ({
+  placementApi: { get, setMode, setPolicy, resume },
+}));
 vi.mock('../../hooks/useCanMutate', () => ({ useCanMutate: canMutate }));
 vi.mock('../../hooks/useLicense', () => ({
   useLicense: () => ({ license: null, hasFeature: () => license.licensed }),
@@ -226,10 +229,26 @@ describe('PlacementCard', () => {
     expect(await card()).toHaveTextContent('Slot moves to approve, paused at 1000');
   });
 
-  it('keeps the slot moves to approve off the card in Recommend mode', async () => {
+  it('keeps the slot moves to approve and the pause off the card in Recommend mode', async () => {
     await show(status());
 
-    expect(await card()).not.toHaveTextContent('Slot moves to approve');
+    const region = await card();
+    expect(region).not.toHaveTextContent('Slot moves to approve');
+    expect(region).not.toHaveTextContent('Paused since');
+    expect(within(region).queryByRole('button', { name: 'Pause slot moves' })).toBeNull();
+  });
+
+  it('shows that slot moves are paused and offers Resume outside Approve mode', async () => {
+    resume.mockResolvedValue(status());
+    await show(status({ pausedAt: 1_000 }));
+
+    const region = await card();
+    expect(region).toHaveTextContent('Paused since');
+    expect(region).not.toHaveTextContent('Slot moves to approve');
+    expect(within(region).queryByRole('button', { name: 'Pause slot moves' })).toBeNull();
+    fireEvent.click(within(region).getByRole('button', { name: 'Resume' }));
+
+    await waitFor(() => expect(resume).toHaveBeenCalledWith('conn-1'));
   });
 
   it('warns that the stored policy is invalid and lists the problems', async () => {

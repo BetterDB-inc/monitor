@@ -16,7 +16,7 @@ import type { RebalanceExecutionBlocker } from '../../types/anomaly';
 import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '../ui/card';
-import { PlacementActions, clockTime } from './PlacementActions';
+import { PauseControl, PlacementActions, clockTime } from './PlacementActions';
 import { PlacementPolicyDrawer } from './PlacementPolicyDrawer';
 
 const MODE_LABELS: Record<PlacementMode, string> = {
@@ -323,8 +323,16 @@ function ClusterPlacementCard({ connectionId }: { connectionId: string | undefin
               <Support status={status} />
               <BalanceBars balance={status.balance} settings={status.settings} />
               <Recommendations status={status} stale={!!error} />
-              {status.mode === 'approve' && (
+              {status.mode === 'approve' ? (
                 <PlacementActions connectionId={connectionId} pausedAt={status.pausedAt} />
+              ) : (
+                status.pausedAt !== null && (
+                  <PauseControl
+                    connectionId={connectionId}
+                    pausedAt={status.pausedAt}
+                    canPause={false}
+                  />
+                )
               )}
               <Button size="sm" variant="outline" onClick={() => setPolicyOpen(true)}>
                 {canMutate ? 'Edit policy' : 'View policy'}

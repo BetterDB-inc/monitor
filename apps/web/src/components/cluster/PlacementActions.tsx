@@ -322,12 +322,14 @@ function CancelDialog({
   );
 }
 
-function PauseControl({
+export function PauseControl({
   connectionId,
   pausedAt,
+  canPause = true,
 }: {
   connectionId: string;
   pausedAt: number | null;
+  canPause?: boolean;
 }) {
   const canMutate = useCanMutate();
   const { pause, resume, pending, error } = usePlacementPause(connectionId);
@@ -337,9 +339,11 @@ function PauseControl({
         {pausedAt !== null && <p>{`Paused since ${clockTime(pausedAt)}.`}</p>}
         {canMutate &&
           (pausedAt === null ? (
+            canPause && (
             <Button size="sm" variant="outline" disabled={pending} onClick={() => pause()}>
               Pause slot moves
             </Button>
+            )
           ) : (
             <Button size="sm" variant="outline" disabled={pending} onClick={() => resume()}>
               Resume
