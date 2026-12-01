@@ -16,6 +16,14 @@ export const ACTION_MAP: Readonly<Record<string, string>> = {
   'POST /anomaly/slot-rebalance/cancel': 'slot_rebalance.cancel',
   'PUT /anomaly/placement/mode': 'placement.mode',
   'PUT /anomaly/placement/policy': 'placement.policy',
+  'POST /anomaly/placement/actions/:id/approve': 'placement.action.approve',
+  'POST /anomaly/placement/actions/:id/reject': 'placement.action.reject',
+  'POST /anomaly/placement/actions/:id/cancel': 'placement.action.cancel',
+  'POST /anomaly/placement/pause': 'placement.paused',
+  'POST /anomaly/placement/resume': 'placement.resumed',
+  'POST /mcp/instance/:id/placement/actions/:actionId/approve': 'placement.action.approve',
+  'POST /mcp/instance/:id/placement/actions/:actionId/reject': 'placement.action.reject',
+  'POST /mcp/instance/:id/placement/actions/:actionId/cancel': 'placement.action.cancel',
   'POST /workspace/invite': 'member.invite',
   'DELETE /workspace/invitations/:id': 'invitation.revoke',
   'DELETE /workspace/members/:userId': 'member.remove',
@@ -23,19 +31,14 @@ export const ACTION_MAP: Readonly<Record<string, string>> = {
   'POST /workspace/ownership/transfer': 'ownership.transfer',
 };
 
-const SELF_RECORDED: ReadonlySet<string> = new Set([
-  'POST /anomaly/placement/actions/:id/approve',
-  'POST /anomaly/placement/actions/:id/reject',
-  'POST /anomaly/placement/actions/:id/cancel',
-  'POST /anomaly/placement/pause',
-  'POST /anomaly/placement/resume',
-  'POST /mcp/instance/:id/placement/actions/:actionId/approve',
-  'POST /mcp/instance/:id/placement/actions/:actionId/reject',
-  'POST /mcp/instance/:id/placement/actions/:actionId/cancel',
-]);
+const RECORDED = new WeakSet<object>();
 
-export function recordsItself(method: string, pattern: string): boolean {
-  return SELF_RECORDED.has(`${method.toUpperCase()} ${stripApiPrefix(pattern)}`);
+export function markActivityRecorded(request: object): void {
+  RECORDED.add(request);
+}
+
+export function activityRecorded(request: object): boolean {
+  return RECORDED.has(request);
 }
 
 type TargetSource = 'response' | 'param' | 'body';
@@ -43,7 +46,7 @@ type TargetSource = 'response' | 'param' | 'body';
 interface TargetRule {
   type: string;
   source: TargetSource;
-  key: string;
+  key: string | readonly string[];
 }
 
 const TARGET_RULES: Readonly<Record<string, TargetRule>> = {
@@ -57,6 +60,15 @@ const TARGET_RULES: Readonly<Record<string, TargetRule>> = {
   'slot_rebalance.cancel': { type: 'shard', source: 'body', key: 'sourceShardId' },
   'placement.mode': { type: 'connection', source: 'response', key: 'connectionId' },
   'placement.policy': { type: 'connection', source: 'response', key: 'connectionId' },
+  'placement.action.approve': {
+    type: 'placement_action',
+    source: 'param',
+    key: ['actionId', 'id'],
+  },
+  'placement.action.reject': { type: 'placement_action', source: 'param', key: ['actionId', 'id'] },
+  'placement.action.cancel': { type: 'placement_action', source: 'param', key: ['actionId', 'id'] },
+  'placement.paused': { type: 'connection', source: 'response', key: 'connectionId' },
+  'placement.resumed': { type: 'connection', source: 'response', key: 'connectionId' },
   'member.invite': { type: 'invitation', source: 'response', key: 'id' },
   'invitation.revoke': { type: 'invitation', source: 'param', key: 'id' },
   'member.remove': { type: 'member', source: 'param', key: 'userId' },
@@ -73,15 +85,17 @@ export function actionFor(method: string, pattern: string): string {
   return key;
 }
 
-function readString(source: unknown, key: string): string | null {
+function readString(source: unknown, key: string | readonly string[]): string | null {
   if (typeof source !== 'object' || source === null) {
     return null;
   }
-  const value = (source as Record<string, unknown>)[key];
-  if (typeof value !== 'string' || value.length === 0) {
-    return null;
+  for (const each of typeof key === 'string' ? [key] : key) {
+    const value = (source as Record<string, unknown>)[each];
+    if (typeof value === 'string' && value.length > 0) {
+      return value;
+    }
   }
-  return value;
+  return null;
 }
 
 export function targetFor(

@@ -1,3 +1,4 @@
+import { activityRecorded } from '@app/activity/activity-actions';
 import { BadRequestException } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
@@ -274,7 +275,17 @@ describe('PlacementController actions', () => {
       actor: { userId: 'u1', email: 'ops@example.com', via: 'session', tokenId: null },
       ip: '10.1.1.1',
       source: 'ui',
+      recorded: expect.any(Function),
     });
+  });
+
+  it('marks the request recorded once the service writes its row', async () => {
+    const service = actions();
+    const request = { actor: admin, ip: '10.1.1.1' };
+    await controllerOf(service).approve('c1', 'p1', { moves }, request as never);
+    expect(activityRecorded(request)).toBe(false);
+    service.approveAction.mock.calls[0][3].recorded();
+    expect(activityRecorded(request)).toBe(true);
   });
 
   it('approves as anonymous with the address it came from when sign-in is off', async () => {
@@ -284,6 +295,7 @@ describe('PlacementController actions', () => {
       actor: ANONYMOUS_PLACEMENT_ACTOR,
       ip: '10.1.1.1',
       source: 'ui',
+      recorded: expect.any(Function),
     });
   });
 
@@ -423,6 +435,7 @@ describe('McpPlacementController actions', () => {
       actor: { userId: 'u2', email: 'agent@example.com', via: 'token', tokenId: 't1' },
       ip: '10.2.2.2',
       source: 'mcp',
+      recorded: expect.any(Function),
     });
   });
 

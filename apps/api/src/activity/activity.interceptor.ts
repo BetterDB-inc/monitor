@@ -13,7 +13,7 @@ import type { RequestWithActor } from '../auth/guards/actor.guard';
 import { isPublicPath, normalizePath } from '../auth/guards/public-paths';
 import { ALLOW_MEMBERS_KEY } from '../auth/guards/roles.decorator';
 import { CONNECTION_ID_HEADER } from '../common/decorators/connection-id.decorator';
-import { actionFor, recordsItself, targetFor } from './activity-actions';
+import { actionFor, activityRecorded, targetFor } from './activity-actions';
 import { ActivityService, toActivityActor } from './activity.service';
 
 const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
@@ -67,9 +67,6 @@ export class ActivityInterceptor implements NestInterceptor {
     }
     const reply = context.switchToHttp().getResponse<FastifyReply>();
     const pattern = request.routeOptions.url ?? normalizePath(request.url);
-    if (recordsItself(method, pattern) === true) {
-      return next.handle();
-    }
     const action = actionFor(method, pattern);
     return next.handle().pipe(
       tap({
@@ -90,6 +87,9 @@ export class ActivityInterceptor implements NestInterceptor {
     statusCode: number,
     response: unknown,
   ): void {
+    if (activityRecorded(request) === true) {
+      return;
+    }
     const params = (request.params ?? {}) as Record<string, string>;
     const target = targetFor(action, params, request.body, response);
     void this.activity.record({

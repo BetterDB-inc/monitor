@@ -98,6 +98,7 @@ export interface PlacementRequest {
   actor: ActivityActor;
   ip: string;
   source: Exclude<PlacementApprover['source'], 'system'>;
+  recorded?: () => void;
 }
 
 const APPROVE_STATUS: Record<PlacementApproveResult['status'], number> = {
@@ -729,7 +730,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       const config = this.registry.getConfig(key.split('\u0000')[0]);
       if ((config?.membership?.seedId ?? config?.id) === seedId) this.gateCache.delete(key);
     }
-    this.record({
+    this.record(request, {
       actor: request.actor,
       action: paused ? 'placement.paused' : 'placement.resumed',
       statusCode: 200,
@@ -751,7 +752,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     const plan = action.plan as Partial<RebalancePlan> | null;
     const source = plan?.projection?.find((row) => row.role === 'source');
     const projected = (action.loadProjected as { projectedRatio?: number } | null)?.projectedRatio;
-    this.record({
+    this.record(request, {
       actor: request.actor,
       action: name,
       statusCode,
@@ -763,8 +764,10 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
-  private record(input: Parameters<ActivityService['record']>[0]): void {
-    this.activity?.record(input).catch((err: unknown) => {
+  private record(request: PlacementRequest, input: Parameters<ActivityService['record']>[0]): void {
+    if (!this.activity) return;
+    request.recorded?.();
+    this.activity.record(input).catch((err: unknown) => {
       this.logger.warn(
         `Could not record ${input.action}: ${err instanceof Error ? err.message : String(err)}`,
       );

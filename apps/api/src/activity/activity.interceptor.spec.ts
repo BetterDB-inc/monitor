@@ -6,6 +6,7 @@ import {
   ExecutionContext,
   ForbiddenException,
   Get,
+  NotFoundException,
   HttpCode,
   Injectable,
   Param,
@@ -20,6 +21,7 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { Actor } from '@betterdb/shared';
 import type { RequestWithActor } from '../auth/guards/actor.guard';
 import { AllowMembers } from '../auth/guards/roles.decorator';
+import { markActivityRecorded } from './activity-actions';
 import { ActivityInterceptor } from './activity.interceptor';
 import { ActivityService } from './activity.service';
 
@@ -92,8 +94,10 @@ class AnomalyStubController {
 
   @Post('placement/actions/:id/approve')
   @HttpCode(200)
-  approve(): { id: string } {
-    return { id: 'p1' };
+  approve(@Param('id') id: string, @Req() req: FastifyRequest): { id: string } {
+    if (id === 'missing') throw new NotFoundException();
+    markActivityRecorded(req);
+    return { id };
   }
 
   @Post('placement/pause')
@@ -107,8 +111,9 @@ class AnomalyStubController {
 class McpStubController {
   @Post('instance/:id/placement/actions/:actionId/reject')
   @HttpCode(200)
-  reject(): { id: string } {
-    return { id: 'p1' };
+  reject(@Req() req: FastifyRequest): { id: string } {
+    markActivityRecorded(req);
+    throw new ConflictException({ reason: 'not_proposed' });
   }
 }
 
@@ -272,22 +277,50 @@ describe('ActivityInterceptor', () => {
     );
   });
 
-  it('leaves the placement routes that write their own rows to the service', async () => {
-    for (const url of [
-      '/api/anomaly/placement/actions/p1/approve',
-      '/api/anomaly/placement/pause',
-      '/api/mcp/instance/seed/placement/actions/p1/reject',
-    ]) {
-      const response = await app.inject({
-        method: 'POST',
-        url,
-        headers: { 'x-test-actor': 'admin' },
-        payload: { moves: [] },
-      });
-      expect(response.statusCode).toBe(200);
-    }
+  it('leaves a request whose row the service wrote, whatever its outcome', async () => {
+    const approved = await app.inject({
+      method: 'POST',
+      url: '/api/anomaly/placement/actions/p1/approve',
+      headers: { 'x-test-actor': 'admin' },
+      payload: {},
+    });
+    const rejected = await app.inject({
+      method: 'POST',
+      url: '/api/mcp/instance/seed/placement/actions/p1/reject',
+      headers: { 'x-test-actor': 'admin' },
+      payload: {},
+    });
+    expect([approved.statusCode, rejected.statusCode]).toEqual([200, 409]);
     await settle();
     expect(record).not.toHaveBeenCalled();
+  });
+
+  it('records a placement request the service did not record', async () => {
+    const missing = await app.inject({
+      method: 'POST',
+      url: '/api/anomaly/placement/actions/missing/approve',
+      headers: { 'x-test-actor': 'admin' },
+      payload: {},
+    });
+    const paused = await app.inject({
+      method: 'POST',
+      url: '/api/anomaly/placement/pause',
+      headers: { 'x-test-actor': 'admin' },
+      payload: {},
+    });
+    expect([missing.statusCode, paused.statusCode]).toEqual([404, 200]);
+    await settle();
+    expect(
+      record.mock.calls.map(([input]) => [
+        input.action,
+        input.statusCode,
+        input.targetType,
+        input.targetId,
+      ]),
+    ).toEqual([
+      ['placement.action.approve', 404, 'placement_action', 'missing'],
+      ['placement.paused', 200, 'connection', 'seed'],
+    ]);
   });
 
   it('skips reads, anonymous requests and public paths', async () => {

@@ -2337,6 +2337,16 @@ describe('PlacementService in Approve mode', () => {
     });
   });
 
+  it('tells the caller it wrote the activity row', async () => {
+    const { service, storage, runner } = await approving();
+    await propose(storage);
+    runner.approve.mockResolvedValue({ status: 'changed', reason: 'plan_changed' });
+    const recorded = jest.fn();
+    await service.approveAction('seed', 'p1', moves, { ...request, recorded });
+    await service.approveAction('seed', 'gone', moves, { ...request, recorded });
+    expect(recorded).toHaveBeenCalledTimes(1);
+  });
+
   it('records an approval without sign-in as anonymous with the address it came from', async () => {
     const { service, storage, runner, activity } = await approving({ signIn: false });
     await propose(storage);

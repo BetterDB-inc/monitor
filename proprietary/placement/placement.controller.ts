@@ -40,6 +40,7 @@ import { ConnectionRegistry } from '@app/connections/connection-registry.service
 import { ValidateInstanceIdPipe, mapMcpError } from '@app/mcp/mcp-helpers';
 import { WORKSPACE_CONFIG, type WorkspaceConfig } from '@app/auth/workspace-config';
 import type { RequestWithActor } from '@app/auth/guards/actor.guard';
+import { markActivityRecorded } from '@app/activity/activity-actions';
 import { PlacementCursorInvalid } from '@app/storage/adapters/placement-action-rows';
 import {
   parseConfirmedMoves,
@@ -118,7 +119,12 @@ function requestOf(
   workspace: Pick<WorkspaceConfig, 'enabled'> | undefined,
   source: PlacementRequest['source'],
 ): PlacementRequest {
-  return { actor: placementActor(request, workspace), ip: request.ip ?? '', source };
+  return {
+    actor: placementActor(request, workspace),
+    ip: request.ip ?? '',
+    source,
+    recorded: () => markActivityRecorded(request),
+  };
 }
 
 function movesOf(body: unknown) {
