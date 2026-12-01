@@ -6,6 +6,7 @@ import {
   type OnModuleDestroy,
   type OnModuleInit,
 } from '@nestjs/common';
+import { hostname } from 'os';
 import { monitorEventLoopDelay, type IntervalHistogram } from 'perf_hooks';
 import type { StoragePort } from '@app/common/interfaces/storage-port.interface';
 import { ActivityService } from '@app/activity/activity.service';
@@ -37,7 +38,7 @@ export class PlacementRunnerService
       warn: (message) => this.logger.warn(message),
       audit: (input) => void activity.record(input),
       loopDelayMs: () => this.readLoopDelay(),
-      monitorId: license?.getInstanceId(),
+      monitorId: license ? `${license.getInstanceId()}:${hostname()}` : undefined,
     });
   }
 

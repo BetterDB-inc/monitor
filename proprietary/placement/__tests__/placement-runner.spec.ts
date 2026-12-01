@@ -1341,7 +1341,7 @@ describe('PlacementRunner', () => {
     };
 
     beforeEach(async () => {
-      one = runner(port, 'monitor-1');
+      one = runner(port, 'instance-1:host-a');
       await one.run('seed-a', 'src', confirmed(), ACTOR, { ...POLICY, pingBaseline: BASELINE });
       port.report = {
         jobViews: [{ jobName: 'job-1', sourceNodeId: 'src', targetNodeId: 't1', slotRange: '0-9' }],
@@ -1355,13 +1355,13 @@ describe('PlacementRunner', () => {
     it('stores the baseline as the load before the move, with the monitor that measured it', async () => {
       expect((await store.getPlacementAction('action-1'))?.action.loadBefore).toEqual({
         pings: BASELINE,
-        monitorId: 'monitor-1',
+        monitorId: 'instance-1:host-a',
       });
     });
 
     it('reuses its stored baseline after a restart of the monitor that started the action', async () => {
       await one.stop();
-      one = runner(port, 'monitor-1');
+      one = runner(port, 'instance-1:host-a');
       await one.followRuns('seed-a');
       port.pings.set('t1', 100);
 
@@ -1371,6 +1371,18 @@ describe('PlacementRunner', () => {
       expect(port.tripped.map((each) => each.message)).toEqual([
         'PING to node t1 took over 90 ms for 5 seconds.',
       ]);
+    });
+
+    it('measures a baseline of its own on another host with the same instance id', async () => {
+      await one.stop();
+      one = runner(port, 'instance-1:host-b');
+      await one.followRuns('seed-a');
+      port.pings.set('t1', 100);
+
+      await guardFor(8);
+
+      expect(port.cancels).toEqual([]);
+      expect(port.tripped).toEqual([]);
     });
 
     it('guards the replicas of the target and uses three times the baseline', async () => {
