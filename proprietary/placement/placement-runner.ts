@@ -1190,8 +1190,20 @@ export class PlacementRunner implements SlotMoveFollower {
   async followRuns(connectionId: string): Promise<RebalanceRunView[]> {
     const seedId = this.port.seedOf(connectionId);
     await this.follow(seedId, { connectionId });
+    this.forgetOld(this.now());
+    return this.runViews(seedId);
+  }
+
+  /**
+   * The runs of the cluster as the last follow left them: reads storage and the cache only.
+   * It never reads the cluster, advances a step, writes to storage or drops a cached entry.
+   */
+  async runsSnapshot(connectionId: string): Promise<RebalanceRunView[]> {
+    return this.runViews(this.port.seedOf(connectionId));
+  }
+
+  private async runViews(seedId: string): Promise<RebalanceRunView[]> {
     const now = this.now();
-    this.forgetOld(now);
     const page = await this.store.listPlacementActions(seedId, { limit: 100 });
     const kept = page.items.filter(
       (action) =>
