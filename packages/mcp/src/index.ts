@@ -850,7 +850,7 @@ server.tool(
 
 server.tool(
   'approve_placement_action',
-  "Approve a proposed slot move on a cluster in Approve mode, and start it. Pass `moves` exactly as the proposal shows them in `plan.moves` (each `targetShardId` with its `ranges`): if the plan changed since you read it, nothing moves and you get `plan_changed`, so read it again with `list_placement_actions`. The safety gate runs again before anything moves; a blocked move lists its blockers (outside the maintenance window, a node unhealthy, the hourly budget spent, slot moves paused and the like) and nothing moves. Approving needs an admin token when sign-in is on, and it is recorded with your token's user and `source: mcp`. This moves data between shards: confirm with the user before you call it.",
+  "Approve a proposed slot move on a cluster in Approve mode, and start it. Pass `moves` exactly as the proposal shows them in `plan.moves` (each `targetShardId` with its `ranges`): if the plan changed since you read it, nothing moves and you get `plan_changed`, so read it again with `list_placement_actions`. A proposal older than 30 minutes is not approved: it is marked `expired` and you get `not_proposed`. The safety gate runs again before anything moves; a blocked move lists its blockers (outside the maintenance window, a node unhealthy, the hourly budget spent, slot moves paused and the like) and nothing moves. Approving needs an admin token when sign-in is on, and it is recorded with your token's user and `source: mcp`. This moves data between shards: confirm with the user before you call it.",
   {
     action_id: z.string().min(1).describe('The `id` of the proposed action'),
     moves: z

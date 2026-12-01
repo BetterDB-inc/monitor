@@ -12,7 +12,12 @@ import { hotShardRatio } from '../anomaly-detection/hot-shard-detector';
 import { median } from '../latency-regression/regression-detector';
 import { rangeKey } from '../anomaly-detection/slot-rebalance-run';
 import { placementMoveTooBig } from './placement-gate';
-import { PLACEMENT_PROPOSAL_TTL_MS, stepsOf } from './placement-steps';
+import {
+  PLACEMENT_PROPOSAL_NOT_SENT,
+  PLACEMENT_PROPOSAL_TIMED_OUT,
+  PLACEMENT_PROPOSAL_TTL_MS,
+  stepsOf,
+} from './placement-steps';
 
 export interface PlacementProposalPolicy {
   mode: PlacementMode;
@@ -48,9 +53,7 @@ export interface PlacementProposerDeps {
 }
 
 const PLAN_CHANGED = 'The plan changed before it was approved.';
-const TIMED_OUT = 'Not approved within 30 minutes.';
 const LEFT_APPROVE = 'The cluster left Approve mode.';
-const NOT_SENT = 'Not sent: the proposal expired.';
 const SLACK = 1e-6;
 
 const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
@@ -169,7 +172,7 @@ export class PlacementProposer {
       if (action.connectionId !== seedId) continue;
       if (action.state !== 'proposed') busy.add(action.sourceShardId);
       else if (now - action.createdAt >= PLACEMENT_PROPOSAL_TTL_MS) {
-        await this.expire(action, TIMED_OUT);
+        await this.expire(action, PLACEMENT_PROPOSAL_TIMED_OUT);
       } else open.push(action);
     }
     for (const [id, madeFor] of this.made) {
@@ -295,7 +298,7 @@ export class PlacementProposer {
     });
     if (!expired) return false;
     this.made.delete(action.id);
-    await cancelPlannedSteps(this.store, action.id, NOT_SENT, this.now());
+    await cancelPlannedSteps(this.store, action.id, PLACEMENT_PROPOSAL_NOT_SENT, this.now());
     return true;
   }
 }

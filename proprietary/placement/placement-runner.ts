@@ -42,6 +42,9 @@ import {
   nextMove,
   PLACEMENT_APPROVED_START_MS,
   PLACEMENT_BUDGET_WINDOW_MS,
+  PLACEMENT_PROPOSAL_NOT_SENT,
+  PLACEMENT_PROPOSAL_TIMED_OUT,
+  PLACEMENT_PROPOSAL_TTL_MS,
   recoverStep,
   stepAsRun,
   stepsOf,
@@ -743,6 +746,9 @@ export class PlacementRunner implements SlotMoveFollower {
       return { status: 'not_proposed', state: read.action.state };
     }
     const proposal = read.action;
+    if (this.now() - proposal.createdAt >= PLACEMENT_PROPOSAL_TTL_MS) {
+      return this.expireProposal(read);
+    }
     if (!sameMoves(proposal.plan as RebalancePlan, confirmed)) {
       return { status: 'changed', reason: 'plan_changed' };
     }
@@ -804,6 +810,23 @@ export class PlacementRunner implements SlotMoveFollower {
     } finally {
       this.starting.delete(seedId);
     }
+  }
+
+  private async expireProposal(read: Entry): Promise<PlacementApproveResult> {
+    const expired = await this.store.transitionPlacementAction(read.action.id, ['proposed'], {
+      state: 'expired',
+      message: PLACEMENT_PROPOSAL_TIMED_OUT,
+    });
+    if (expired) {
+      await this.cancelPlanned(
+        this.remember({ ...read, action: expired }),
+        PLACEMENT_PROPOSAL_NOT_SENT,
+      );
+    }
+    const current = await this.store.getPlacementAction(read.action.id);
+    return current
+      ? { status: 'not_proposed', state: current.action.state }
+      : { status: 'not_found' };
   }
 
   async reject(actionId: string): Promise<PlacementRejectResult> {

@@ -2828,6 +2828,35 @@ describe('PlacementRunner', () => {
       });
     });
 
+    it('refuses and expires a proposal past its 30 minutes', async () => {
+      const id = await propose();
+      now = START + 30 * MINUTE;
+      const prepare = jest.spyOn(port, 'prepareSlotMove');
+
+      expect(await runner().approve(id, confirmed(), ACTOR, 'ui', POLICY)).toEqual({
+        status: 'not_proposed',
+        state: 'expired',
+      });
+      const read = await store.getPlacementAction(id);
+      expect(read?.action).toMatchObject({
+        state: 'expired',
+        message: 'Not approved within 30 minutes.',
+      });
+      expect(read?.steps.map((step) => [step.state, step.job?.message])).toEqual([
+        ['cancelled', 'Not sent: the proposal expired.'],
+        ['cancelled', 'Not sent: the proposal expired.'],
+      ]);
+      expect(prepare).not.toHaveBeenCalled();
+      expect(port.sends).toEqual([]);
+    });
+
+    it('approves a proposal just inside its 30 minutes', async () => {
+      const id = await propose();
+      now = START + 30 * MINUTE - 1;
+
+      expect((await runner().approve(id, confirmed(), ACTOR, 'ui', POLICY)).status).toBe('started');
+    });
+
     it('leaves the proposal open when the hourly budget is spent', async () => {
       const id = await propose();
       const result = await runner().approve(id, confirmed(), ACTOR, 'ui', {
