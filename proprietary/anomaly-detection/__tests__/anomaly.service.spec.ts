@@ -37516,5 +37516,18 @@ describe('AnomalyService', () => {
       expect(storage.resolveAnomaly).toHaveBeenCalledWith('event-5', expect.any(Number));
       expect(storage.resolveAnomaly).not.toHaveBeenCalledWith('event-6', expect.any(Number));
     });
+
+    it.each(['succeeded', 'failed', 'aborted'] as const)(
+      'resolves the guard event of an action that ended %s',
+      async (state) => {
+        await service.placementGuardTripped('conn-1', action(), TRIP);
+
+        await service.placementActionEnded(action({ state }));
+
+        expect(service.getRecentEvents(100, MetricType.PLACEMENT_ROLLBACK)).toEqual([
+          expect.objectContaining({ dedupeKey: 'placement-guard:action-1', resolved: true }),
+        ]);
+      },
+    );
   });
 });

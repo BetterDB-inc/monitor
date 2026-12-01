@@ -2008,6 +2008,47 @@ describe('PlacementRunner', () => {
         expect(port.tripped).toEqual([]);
       });
 
+      it('verifies a move whose last step ends while its cancel is refused, and ends it succeeded', async () => {
+        port.cancelSlotMigrations = async (_connectionId, source) => {
+          port.cancels.push(source.id);
+          return { status: 'not_sent', message: 'The connection was lost.' };
+        };
+        finishStep('t1', [[0, 9]]);
+        now += 10_000;
+        await one.followRuns('seed-a');
+        now += PLACEMENT_STEP_PAUSE_MS;
+        await one.tick();
+        expect(port.sends).toHaveLength(2);
+        port.report = {
+          jobViews: [
+            { jobName: 'job-2', sourceNodeId: 'src', targetNodeId: 't2', slotRange: '10-19' },
+          ],
+          finishedJobs: [],
+          failed: [],
+        };
+        now += 1_000;
+        await one.followRuns('seed-a');
+        port.pings.set('t2', 200);
+
+        await guardFor(6);
+        expect(port.tripped).toHaveLength(1);
+        expect(port.cancels).toEqual(['src']);
+
+        finishStep('t2', [[10, 19]]);
+        now += 10_000;
+        await one.followRuns('seed-a');
+        expect((await store.getPlacementAction('action-1'))?.action.state).toBe('verifying');
+        expect(await one.cancelSource('seed-a', 'src', ACTOR)).toEqual({ status: 'not_running' });
+
+        now += 10 * MINUTE;
+        await one.tick();
+
+        const stored = await store.getPlacementAction('action-1');
+        expect(stored?.action.state).toBe('succeeded');
+        expect(stored?.steps.map((step) => step.state)).toEqual(['done', 'done']);
+        expect(port.endedActions).toEqual(['action-1']);
+      });
+
       it('keeps PING clients for the nodes it watches only, and closes them all on stop', async () => {
         await guardFor(1);
 
