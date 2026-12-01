@@ -4,6 +4,7 @@ import { WebhookDispatcherService } from '@app/webhooks/webhook-dispatcher.servi
 import {
   WebhookEventType,
   PlacementActionStartedData,
+  PlacementActionProposedData,
   getRequiredTierForEvent,
   Tier,
 } from '@betterdb/shared';
@@ -59,6 +60,58 @@ describe('WebhookEventsProService - dispatchPlacementActionStarted', () => {
   it('skips the event without a Pro license', async () => {
     licenseService.getLicenseTier.mockReturnValue('community');
     await service.dispatchPlacementActionStarted(data);
+    expect(webhookDispatcher.dispatchEvent).not.toHaveBeenCalled();
+  });
+});
+
+describe('WebhookEventsProService - dispatchPlacementActionProposed', () => {
+  let service: WebhookEventsProService;
+  let webhookDispatcher: { dispatchEvent: jest.Mock };
+  let licenseService: { getLicenseTier: jest.Mock };
+
+  const data: PlacementActionProposedData = {
+    actionId: 'action-2',
+    sourceShardId: 'a0000000',
+    moves: [{ targetShardId: 'b0000000', targetAddr: '10.0.0.2:6379', slots: 10 }],
+    slots: 10,
+    message: 'Proposes moving 10 slots off 10.0.0.1:6379 in 1 step: 10 to 10.0.0.2:6379.',
+    expiresAt: 1_700_001_800_000,
+    timestamp: 1_700_000_000_000,
+    instance: { host: '10.0.0.1', port: 6379 },
+    connectionId: 'conn-7',
+  };
+
+  beforeEach(async () => {
+    webhookDispatcher = { dispatchEvent: jest.fn().mockResolvedValue(undefined) };
+    licenseService = { getLicenseTier: jest.fn().mockReturnValue('pro') };
+    const module: TestingModule = await Test.createTestingModule({
+      providers: [
+        WebhookEventsProService,
+        { provide: WebhookDispatcherService, useValue: webhookDispatcher },
+        { provide: LicenseService, useValue: licenseService },
+      ],
+    }).compile();
+    service = module.get(WebhookEventsProService);
+  });
+
+  it('is a Pro event', () => {
+    expect(getRequiredTierForEvent(WebhookEventType.PLACEMENT_ACTION_PROPOSED)).toBe(Tier.pro);
+  });
+
+  it('dispatches the proposal and its moves keyed to the connection', async () => {
+    await service.dispatchPlacementActionProposed(data);
+
+    const { connectionId, ...payload } = data;
+    expect(webhookDispatcher.dispatchEvent).toHaveBeenCalledWith(
+      WebhookEventType.PLACEMENT_ACTION_PROPOSED,
+      { ...payload, metricType: 'placement_action', value: 10 },
+      connectionId,
+    );
+  });
+
+  it('skips the event without a Pro license', async () => {
+    licenseService.getLicenseTier.mockReturnValue('community');
+    await service.dispatchPlacementActionProposed(data);
     expect(webhookDispatcher.dispatchEvent).not.toHaveBeenCalled();
   });
 });

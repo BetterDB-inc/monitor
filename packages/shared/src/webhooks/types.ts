@@ -40,6 +40,7 @@ export enum WebhookEventType {
   MONITOR_TRIGGER_CREATED = 'monitor.trigger.created',
   RETRY_AMPLIFICATION_DETECTED = 'retry_amplification.detected',
   PLACEMENT_ACTION_STARTED = 'placement.action.started',
+  PLACEMENT_ACTION_PROPOSED = 'placement.action.proposed',
 }
 
 // Injection tokens for proprietary webhook services
@@ -86,6 +87,7 @@ export const PRO_EVENTS: WebhookEventType[] = [
   WebhookEventType.CVE_CRITICAL_DETECTED,
   WebhookEventType.RETRY_AMPLIFICATION_DETECTED,
   WebhookEventType.PLACEMENT_ACTION_STARTED,
+  WebhookEventType.PLACEMENT_ACTION_PROPOSED,
 ];
 
 export const ENTERPRISE_EVENTS: WebhookEventType[] = [
@@ -154,6 +156,7 @@ export const WEBHOOK_EVENT_TIERS: Record<WebhookEventType, Tier> = {
   [WebhookEventType.LATENCY_REGRESSION_DETECTED]: Tier.pro,
   [WebhookEventType.RETRY_AMPLIFICATION_DETECTED]: Tier.pro,
   [WebhookEventType.PLACEMENT_ACTION_STARTED]: Tier.pro,
+  [WebhookEventType.PLACEMENT_ACTION_PROPOSED]: Tier.pro,
   [WebhookEventType.INFERENCE_SLA_BREACH]: Tier.pro,
   [WebhookEventType.MONITOR_TRIGGER_CREATED]: Tier.pro,
   [WebhookEventType.CVE_CRITICAL_DETECTED]: Tier.pro,
@@ -453,6 +456,18 @@ export interface PlacementActionStartedData {
   node?: ServedClusterNodeRef;
 }
 
+export interface PlacementActionProposedData {
+  actionId: string;
+  sourceShardId: string;
+  moves: Array<{ targetShardId: string; targetAddr: string; slots: number }>;
+  slots: number;
+  message: string;
+  expiresAt: number;
+  timestamp: number;
+  instance: WebhookInstanceInfo;
+  connectionId?: string;
+}
+
 /**
  * PRO tier webhook events service interface
  * Implemented by proprietary/webhook-pro/webhook-events-pro.service.ts
@@ -591,6 +606,8 @@ export interface IWebhookEventsProService {
   dispatchRetryAmplificationDetected(data: RetryAmplificationDetectedData): Promise<void>;
 
   dispatchPlacementActionStarted(data: PlacementActionStartedData): Promise<void>;
+
+  dispatchPlacementActionProposed(data: PlacementActionProposedData): Promise<void>;
 
   dispatchReplicationDivergence(data: ReplicationDivergenceData): Promise<void>;
 

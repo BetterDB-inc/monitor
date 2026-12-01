@@ -170,6 +170,7 @@ describe('AnomalyService', () => {
       dispatchDataLossDetected: jest.fn().mockResolvedValue(undefined),
       dispatchRetryAmplificationDetected: jest.fn().mockResolvedValue(undefined),
       dispatchPlacementActionStarted: jest.fn().mockResolvedValue(undefined),
+      dispatchPlacementActionProposed: jest.fn().mockResolvedValue(undefined),
     };
 
     otelEvents = { dispatch: jest.fn() };
@@ -37411,6 +37412,31 @@ describe('AnomalyService', () => {
         }),
       );
       expect(anomalyWebhookSink.dispatchAnomalyWebhook).not.toHaveBeenCalled();
+    });
+
+    it('sends placement.action.proposed naming the moves and when the proposal expires, with no event', async () => {
+      service.placementActionProposed(
+        'conn-1',
+        action({ state: 'proposed', approvedBy: null, createdAt: 1_000 }),
+      );
+
+      expect(webhookEventsProService.dispatchPlacementActionProposed).toHaveBeenCalledWith(
+        expect.objectContaining({
+          actionId: 'action-1',
+          sourceShardId: 'a0000000',
+          moves: [
+            { targetShardId: 'b0000000', targetAddr: '10.0.0.2:6379', slots: 10 },
+            { targetShardId: 'c0000000', targetAddr: '10.0.0.3:6379', slots: 12 },
+          ],
+          slots: 22,
+          message:
+            'Proposes moving 22 slots off 10.0.0.1:6379 in 2 steps: 10 to 10.0.0.2:6379, 12 to 10.0.0.3:6379.',
+          expiresAt: 1_000 + 30 * 60_000,
+          instance: { host: '10.0.0.1', port: 6379 },
+          connectionId: 'conn-1',
+        }),
+      );
+      expect(storage.saveAnomalyEvent).not.toHaveBeenCalled();
     });
 
     it('resolves the events of an action that ended', async () => {

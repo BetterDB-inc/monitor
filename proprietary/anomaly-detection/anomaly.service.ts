@@ -154,6 +154,7 @@ import {
   type PlacementPrimaryRead,
 } from '../placement/placement-support';
 import { readPlacementPrimaryFacts } from '../placement/placement-primaries';
+import { PLACEMENT_PROPOSAL_TTL_MS } from '../placement/placement-steps';
 import type { PlacementGateIncident, PlacementGateSignal } from '../placement/placement-gate';
 import type { PlacementIncidentsRead } from '../placement/placement-facts';
 import {
@@ -12619,15 +12620,16 @@ export class AnomalyService
       this.refusedRebalancePlans.set(plan, 'plan_outdated');
       return changed(failure ?? 'source_unhealthy');
     }
-    const memory = await this.readShardInfo(connectionId, plan.sourceShardId)
+    const bytesPerKey = await this.bytesPerKeyOf(connectionId, plan.sourceShardId);
+    return { status: 'ready', plan, nodes, jobsBefore, bytesPerKey };
+  }
+
+  async bytesPerKeyOf(connectionId: string, shardId: string): Promise<number | null> {
+    const memory = await this.readShardInfo(connectionId, shardId)
       .then((info) => info && shardMemoryFromInfo(info))
       .catch(() => undefined);
-    const bytesPerKey = !memory
-      ? null
-      : memory.keyCount === 0
-        ? 0
-        : memory.usedBytes / memory.keyCount;
-    return { status: 'ready', plan, nodes, jobsBefore, bytesPerKey };
+    if (!memory) return null;
+    return memory.keyCount === 0 ? 0 : memory.usedBytes / memory.keyCount;
   }
 
   async readSlotMoves(connectionId: string, nodes?: readonly RunNode[]): Promise<SlotMoveRead> {
@@ -12754,6 +12756,28 @@ export class AnomalyService
     return this.shardLoad?.getLatest(connectionId) ?? null;
   }
 
+  placementActionProposed(connectionId: string, action: PlacementAction): void {
+    const base = this.buildConnectionContext(connectionId);
+    if (!base) return;
+    const ctx = this.clusterEventContext(base);
+    const { moves, slots, sentence } = placementMovesOf(action);
+    this.webhookEventsProService
+      ?.dispatchPlacementActionProposed({
+        actionId: action.id,
+        sourceShardId: action.sourceShardId,
+        moves,
+        slots,
+        message: `Proposes moving ${sentence}`,
+        expiresAt: action.createdAt + PLACEMENT_PROPOSAL_TTL_MS,
+        timestamp: Date.now(),
+        instance: { host: ctx.host, port: ctx.port },
+        connectionId: ctx.connectionId,
+      })
+      .catch((err) => {
+        this.logger.error('Failed to dispatch placement.action.proposed webhook', err);
+      });
+  }
+
   async placementActionStarted(
     connectionId: string,
     action: PlacementAction,
@@ -12762,18 +12786,8 @@ export class AnomalyService
     const base = this.buildConnectionContext(connectionId);
     if (!base) return null;
     const ctx = this.clusterEventContext(base);
-    const plan = action.plan as RebalancePlan;
-    const moves = plan.moves.map((move) => ({
-      targetShardId: move.targetShardId,
-      targetAddr: move.targetAddr,
-      slots: move.slotCount,
-    }));
-    const slots = moves.reduce((total, move) => total + move.slots, 0);
-    const sourceAddr = plan.projection.find((row) => row.role === 'source')?.nodeAddr;
-    const steps = `${moves.length} ${moves.length === 1 ? 'step' : 'steps'}`;
-    const message = `Moving ${slots} slots off ${sourceAddr ?? action.sourceShardId} in ${steps}: ${moves
-      .map((move) => `${move.slots} to ${move.targetAddr}`)
-      .join(', ')}.`;
+    const { moves, slots, sourceAddr, sentence } = placementMovesOf(action);
+    const message = `Moving ${sentence}`;
     const event: AnomalyEvent = {
       id: randomUUID(),
       timestamp: Date.now(),
@@ -15848,4 +15862,25 @@ export class AnomalyService
       this.logger.debug(`Failed to clear incident gauges: ${err instanceof Error ? err.message : err}`);
     }
   }
+}
+
+function placementMovesOf(action: PlacementAction): {
+  moves: Array<{ targetShardId: string; targetAddr: string; slots: number }>;
+  slots: number;
+  sourceAddr: string | undefined;
+  sentence: string;
+} {
+  const plan = action.plan as RebalancePlan;
+  const moves = plan.moves.map((move) => ({
+    targetShardId: move.targetShardId,
+    targetAddr: move.targetAddr,
+    slots: move.slotCount,
+  }));
+  const slots = moves.reduce((total, move) => total + move.slots, 0);
+  const sourceAddr = plan.projection.find((row) => row.role === 'source')?.nodeAddr;
+  const steps = `${moves.length} ${moves.length === 1 ? 'step' : 'steps'}`;
+  const sentence = `${slots} slots off ${sourceAddr ?? action.sourceShardId} in ${steps}: ${moves
+    .map((move) => `${move.slots} to ${move.targetAddr}`)
+    .join(', ')}.`;
+  return { moves, slots, sourceAddr, sentence };
 }
