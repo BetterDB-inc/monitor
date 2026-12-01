@@ -82,6 +82,7 @@ import {
 } from './placement-guard';
 import { NodeCpuHistory, nodeCpuBeforeOf } from './placement-node-cpu';
 import { verifyMove, type VerifyMoveSample } from './placement-verifier';
+import { rollbackStepsOf } from './placement-rollback';
 
 export type PlacementRunnerStore = Pick<
   StoragePort,
@@ -242,7 +243,13 @@ interface Entry {
 
 const ALLOWED: PlacementGateResult = { allowed: true, blockers: [], warnings: [] };
 const LIVE_STEP: readonly PlacementStepState[] = ['sending', 'running'];
-const OPEN_RUN_STATES = new Set(['approved', 'running', 'aborted_pending', 'verifying']);
+const OPEN_RUN_STATES = new Set([
+  'approved',
+  'running',
+  'aborted_pending',
+  'verifying',
+  'rolling_back',
+]);
 const FALLBACK_FOLLOW_MS = 2 * REBALANCE_FOLLOW_MS;
 const TERMINAL_ACTION = new Set([
   'succeeded',
@@ -251,7 +258,27 @@ const TERMINAL_ACTION = new Set([
   'failed',
   'aborted',
   'expired',
+  'rolled_back',
+  'rollback_blocked',
+  'rollback_failed',
 ]);
+type EndState =
+  | 'failed'
+  | 'aborted'
+  | 'expired'
+  | 'rolled_back'
+  | 'rollback_blocked'
+  | 'rollback_failed';
+const ROLLBACK_END: Record<EndState, EndState> = {
+  failed: 'rollback_failed',
+  aborted: 'rollback_failed',
+  expired: 'rollback_blocked',
+  rolled_back: 'rolled_back',
+  rollback_blocked: 'rollback_blocked',
+  rollback_failed: 'rollback_failed',
+};
+const ROLLBACK_BLOCKED = 'The rollback could not move every range back within 30 minutes.';
+const NOTHING_TO_ROLL_BACK = 'No finished step to move back.';
 const VERDICT_STATE: Record<PlacementVerdictKind, PlacementActionState> = {
   pass: 'succeeded',
   ineffective: 'ineffective',
@@ -282,6 +309,9 @@ const NOT_SENT = {
   expired: 'Not sent: the action expired.',
   rejected: 'Not sent: the proposal was rejected.',
   verifying: 'Not sent: the gate stayed closed for 30 minutes.',
+  rolled_back: 'Not sent: the rollback ended.',
+  rollback_blocked: 'Not sent: the rollback was blocked for 30 minutes.',
+  rollback_failed: 'Not sent: the rollback failed.',
 } as const;
 const SHUTTING_DOWN = 'The monitor is shutting down.';
 const CONNECTION_REMOVED = 'The connection was removed while this action was open.';
@@ -321,6 +351,9 @@ function stillLive(entry: Entry, sampled: PlacementStep): boolean {
 }
 
 type PingReply = { rtt: number | null | 'unlisted' | 'no_slot'; at: number };
+
+const rollsBack = (action: PlacementAction) =>
+  action.kind === 'rollback' || action.state === 'rolling_back';
 
 const verifiedNodes = (steps: readonly PlacementStep[]): string[] => [
   ...new Set(
@@ -1013,11 +1046,15 @@ export class PlacementRunner implements SlotMoveFollower {
     }
     const current = await this.store.getPlacementAction(entry.action.id);
     if (current?.action.state === 'approved') {
+      const state = entry.action.kind === 'rollback' ? 'rollback_blocked' : 'expired';
       const expired = await this.store.transitionPlacementAction(entry.action.id, ['approved'], {
-        state: 'expired',
+        state,
         message: NODE_HELD,
       });
-      if (expired) await this.cancelPlanned(this.withAction(entry, expired), NOT_SENT.expired);
+      if (expired) {
+        await this.cancelPlanned(this.withAction(entry, expired), NOT_SENT[state]);
+        if (expired.kind === 'rollback') await this.endRolledBack(expired);
+      }
     } else if (current) {
       this.remember(current);
     }
@@ -1065,7 +1102,8 @@ export class PlacementRunner implements SlotMoveFollower {
     try {
       let overBudget: PlacementBlocker | null;
       try {
-        overBudget = await this.overBudget(action, claimed, read.limits);
+        overBudget =
+          action.kind === 'rollback' ? null : await this.overBudget(action, claimed, read.limits);
       } catch (err) {
         this.warn(
           `Could not recount the hourly budget for step ${step.index} of placement action ${action.id}: ${errorText(err)}`,
@@ -1170,7 +1208,9 @@ export class PlacementRunner implements SlotMoveFollower {
       return { status: 'refused', message: call.message };
     }
     if (call.status === 'reply_error') {
-      this.port.refusePlan(read.connectionId, step.sourceNodeId, plannedMovesOf(action));
+      if (action.kind !== 'rollback') {
+        this.port.refusePlan(read.connectionId, step.sourceNodeId, plannedMovesOf(action));
+      }
       const failed = await this.store.updatePlacementStep(action.id, step.index, ['sending'], {
         state: 'failed',
         job: { state: 'failed', message: call.message },
@@ -1204,7 +1244,9 @@ export class PlacementRunner implements SlotMoveFollower {
     }
     current = await this.raiseEvent(current, read.connectionId, running ?? step);
     if (call.status === 'maybe_sent') {
-      this.port.refusePlan(read.connectionId, step.sourceNodeId, plannedMovesOf(action));
+      if (action.kind !== 'rollback') {
+        this.port.refusePlan(read.connectionId, step.sourceNodeId, plannedMovesOf(action));
+      }
     }
     return { status: 'started', run: view() };
   }
@@ -1307,20 +1349,93 @@ export class PlacementRunner implements SlotMoveFollower {
 
   private async end(
     entry: Entry,
-    state: 'failed' | 'aborted' | 'expired',
+    state: EndState,
     message: string | null,
     patch: Partial<PlacementAction> = {},
   ): Promise<Entry> {
-    const left = await this.cancelPlanned(entry, NOT_SENT[state]);
+    const final = rollsBack(entry.action) ? ROLLBACK_END[state] : state;
+    const left = await this.cancelPlanned(entry, NOT_SENT[final]);
     if (!left.complete) return this.reread(left.entry);
     const ended = await this.store.transitionPlacementAction(
       entry.action.id,
       [entry.action.state],
-      { ...patch, state, ...(message === null ? {} : { message }) },
+      { ...patch, state: final, ...(message === null ? {} : { message }) },
     );
     if (!ended) return this.reread(left.entry);
     await this.closeEvents(ended);
+    if (ended.kind === 'rollback') await this.endRolledBack(ended);
     return this.withAction(left.entry, ended);
+  }
+
+  private async endRolledBack(rollback: PlacementAction): Promise<void> {
+    if (rollback.rollbackOf === null) return;
+    const ended = await this.store.transitionPlacementAction(
+      rollback.rollbackOf,
+      ['rolling_back'],
+      {
+        state: rollback.state,
+        ...(rollback.message === null ? {} : { message: rollback.message }),
+      },
+    );
+    if (!ended) return;
+    const read = await this.store.getPlacementAction(ended.id);
+    if (read) this.remember(read);
+    await this.closeEvents(ended);
+  }
+
+  private async rollBack(entry: Entry): Promise<Entry> {
+    const { action } = entry;
+    const id = action.rolledBackBy;
+    if (id === null) return entry;
+    const seedId = action.connectionId;
+    const known = this.cache.get(seedId)?.get(id) ?? (await this.store.getPlacementAction(id));
+    if (known) {
+      const rollback = this.remember(known);
+      if (TERMINAL_ACTION.has(rollback.action.state)) await this.endRolledBack(rollback.action);
+      return this.entryOf(seedId, action.id);
+    }
+    const steps = rollbackStepsOf(id, action, entry.steps);
+    if (steps.length === 0) return this.end(entry, 'failed', NOTHING_TO_ROLL_BACK);
+    const now = this.now();
+    const rollback: PlacementAction = {
+      id,
+      connectionId: seedId,
+      clusterNodes: action.clusterNodes,
+      kind: 'rollback',
+      state: 'approved',
+      modeAtCreation: action.modeAtCreation,
+      plan: action.plan,
+      settingsSnapshot: action.settingsSnapshot,
+      policyVersion: action.policyVersion,
+      gateDecisions: [],
+      approvedBy: {
+        source: 'system',
+        userId: SYSTEM_PLACEMENT_ACTOR.userId,
+        email: SYSTEM_PLACEMENT_ACTOR.email,
+        via: SYSTEM_PLACEMENT_ACTOR.via,
+        tokenId: SYSTEM_PLACEMENT_ACTOR.tokenId,
+      },
+      loadBefore: action.loadBefore,
+      loadProjected: null,
+      loadMeasured: null,
+      verdict: null,
+      sourceShardId: action.sourceShardId,
+      rollbackOf: action.id,
+      rolledBackBy: null,
+      createdAt: now,
+      approvedAt: now,
+      startedAt: null,
+      endedAt: null,
+      verifiedAt: null,
+      anomalyEventIds: [],
+      message: null,
+    };
+    try {
+      this.remember({ action: await this.store.createPlacementAction(rollback, steps), steps });
+    } catch (err) {
+      this.warn(`Could not store the rollback of placement action ${action.id}: ${errorText(err)}`);
+    }
+    return entry;
   }
 
   private async patchStep(
@@ -1440,6 +1555,7 @@ export class PlacementRunner implements SlotMoveFollower {
     const { action, steps } = entry;
     const now = this.now();
     if (action.state === 'verifying') return this.verify(entry, now);
+    if (action.state === 'rolling_back') return this.rollBack(entry);
     if (action.state !== 'running' && action.state !== 'aborted_pending') return entry;
     if (steps.some((step) => LIVE_STEP.includes(step.state))) return entry;
     if (action.state === 'aborted_pending') {
@@ -1496,6 +1612,11 @@ export class PlacementRunner implements SlotMoveFollower {
   }
 
   private async toVerify(entry: Entry, notSent: string = NOT_SENT.verifying): Promise<Entry> {
+    if (entry.action.kind === 'rollback') {
+      return entry.steps.some((step) => step.state === 'planned')
+        ? this.end(entry, 'rollback_blocked', ROLLBACK_BLOCKED)
+        : this.end(entry, 'rolled_back', null);
+    }
     const left = await this.cancelPlanned(entry, notSent);
     if (!left.complete) return this.reread(left.entry);
     const pending = entry.action.state === 'aborted_pending';
@@ -1521,15 +1642,18 @@ export class PlacementRunner implements SlotMoveFollower {
       return entry;
     }
     const verdict = this.verdictOf(action, done, from, to);
+    const rollBack = verdict.verdict === 'worse' && action.settingsSnapshot.autoRollback;
     const written = await this.store.transitionPlacementAction(action.id, ['verifying'], {
-      state: VERDICT_STATE[verdict.verdict],
+      state: rollBack ? 'rolling_back' : VERDICT_STATE[verdict.verdict],
       verdict,
       verifiedAt: now,
       loadMeasured:
         verdict.reason === 'no_samples' ? null : { measuredNodeRatio: verdict.measuredNodeRatio },
+      ...(rollBack ? { rolledBackBy: this.newId() } : {}),
     });
     if (!written) return entry;
     this.verifyPings.delete(action.id);
+    if (rollBack) return this.rollBack(this.withAction(entry, written));
     await this.closeEvents(written);
     return this.withAction(entry, written);
   }
@@ -1690,18 +1814,19 @@ export class PlacementRunner implements SlotMoveFollower {
     const fresh = stored?.steps.find((each) => each.index === step.index) ?? step;
     const earlier = fresh.cancelAcceptedAt !== null || this.cancelsInFlight.has(key);
     const report = read?.report;
+    const leaving = step.sourceNodeId;
     const sourceRead =
       report !== undefined &&
-      (report.complete !== false || (report.jobsReadNodeIds ?? []).includes(sourceShardId));
+      (report.complete !== false || (report.jobsReadNodeIds ?? []).includes(leaving));
     if (!earlier && !sourceRead) {
       return {
         status: 'refused',
         message: 'Could not read the slot migrations on the hot shard, so no cancel was sent',
       };
     }
-    const foreign = report && this.foreignJob(entry, report, sourceShardId);
+    const foreign = report && this.foreignJob(entry, report, leaving);
     if (foreign) return { status: 'foreign_job', jobName: foreign };
-    const source = read?.nodes.find((node) => node.id === sourceShardId);
+    const source = read?.nodes.find((node) => node.id === leaving);
     if (!source) {
       return {
         status: 'refused',

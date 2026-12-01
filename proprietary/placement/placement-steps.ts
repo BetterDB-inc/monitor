@@ -183,7 +183,7 @@ export function nextMove(
   }
   if (!facts.gate.allowed) {
     const blocked = facts.now - blockedSince(action, next.index, facts.now);
-    if (action.state === 'approved') {
+    if (action.state === 'approved' && action.kind !== 'rollback') {
       return blocked >= PLACEMENT_APPROVED_BLOCKED_MS
         ? { kind: 'expire', message: 'The gate stayed closed for 15 minutes after approval.' }
         : { kind: 'wait', reason: 'gate' };

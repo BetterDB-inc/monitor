@@ -101,11 +101,19 @@ export function pingBaselineFrom(
 }
 
 export function guardedNodes(
-  action: Pick<PlacementAction, 'sourceShardId' | 'loadBefore'>,
+  action: Pick<PlacementAction, 'sourceShardId' | 'loadBefore'> &
+    Partial<Pick<PlacementAction, 'kind'>>,
   step: Pick<PlacementStep, 'sourceNodeId' | 'targetNodeId'>,
 ): GuardedNode[] {
+  const leaves = action.kind === 'rollback' ? step.sourceNodeId : null;
   const scopeOf = (shardId: string): GuardedNode['scope'] | null =>
-    shardId === action.sourceShardId ? 'source' : shardId === step.targetNodeId ? 'target' : null;
+    shardId === leaves
+      ? null
+      : shardId === action.sourceShardId || shardId === step.sourceNodeId
+        ? 'source'
+        : shardId === step.targetNodeId
+          ? 'target'
+          : null;
   const nodes = new Map<string, GuardedNode>();
   for (const { nodeId, shardId, p50Ms } of pingBaselineOf(action.loadBefore)) {
     const scope = scopeOf(shardId);
@@ -116,7 +124,9 @@ export function guardedNodes(
     [step.targetNodeId, 'target'],
   ];
   for (const [nodeId, scope] of primaries) {
-    if (!nodes.has(nodeId)) nodes.set(nodeId, { nodeId, scope, p50Ms: null });
+    if (nodeId !== leaves && !nodes.has(nodeId)) {
+      nodes.set(nodeId, { nodeId, scope: scopeOf(nodeId) ?? scope, p50Ms: null });
+    }
   }
   return [...nodes.values()];
 }
