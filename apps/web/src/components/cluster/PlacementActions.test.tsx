@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import {
   DEFAULT_PLACEMENT_SETTINGS,
   PLACEMENT_OPEN_STATES,
-  type PlacementAction,
+  type PlacementActionView,
   type PlacementSettings,
   type PlacementStatus,
 } from '@betterdb/shared';
@@ -84,7 +84,7 @@ const plan: RebalancePlan = {
   plannedAfter: [],
 };
 
-function action(overrides: Partial<PlacementAction> = {}): PlacementAction {
+function action(overrides: Partial<PlacementActionView> = {}): PlacementActionView {
   return {
     id: 'act-1',
     connectionId: 'conn-1',
@@ -171,7 +171,7 @@ const nodes: DiscoveredNode[] = [
 ];
 
 async function show(
-  items: PlacementAction[],
+  items: PlacementActionView[],
   pausedAt: number | null = null,
   discovered: DiscoveredNode[] = nodes,
   settings: PlacementSettings = action().settingsSnapshot,
@@ -247,6 +247,36 @@ describe('PlacementActions', () => {
     const rules = within(dialog).getByRole('list', { name: 'Policy rules' });
     expect(rules).toHaveTextContent('At most 5 moves an hour.');
     expect(rules).toHaveTextContent('No maintenance windows.');
+  });
+
+  it('repeats the warnings of the safety checks an approval would meet', async () => {
+    await show([
+      action({
+        gate: {
+          allowed: true,
+          blockers: [],
+          warnings: [
+            {
+              kind: 'outside_window',
+              scope: 'cluster',
+              detail: 'Outside every maintenance window.',
+            },
+          ],
+        },
+      }),
+    ]);
+
+    const dialog = await openDialog('Approve');
+    expect(within(dialog).getByRole('list', { name: 'Warnings' })).toHaveTextContent(
+      'Outside every maintenance window.',
+    );
+  });
+
+  it('shows no safety check warnings before the checks have run', async () => {
+    await show([action({ plan: { ...plan, warnings: [] } })]);
+
+    const dialog = await openDialog('Approve');
+    expect(within(dialog).queryByRole('list', { name: 'Warnings' })).not.toBeInTheDocument();
   });
 
   it('repeats the moves, warnings, unwatched nodes and policy rules before approving', async () => {

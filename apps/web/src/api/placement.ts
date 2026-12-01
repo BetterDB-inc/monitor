@@ -2,7 +2,8 @@ import { fetchApi } from './client';
 import type {
   PlacementAction,
   PlacementActionListParams,
-  PlacementActionPage,
+  PlacementActionView,
+  PlacementActionViewPage,
   PlacementMode,
   PlacementPolicySaved,
   PlacementSettings,
@@ -50,12 +51,12 @@ export const placementApi = {
     params: PlacementActionListParams = {},
     signal?: AbortSignal,
   ) =>
-    fetchApi<PlacementActionPage>(`/anomaly/placement/actions${actionQuery(params)}`, {
+    fetchApi<PlacementActionViewPage>(`/anomaly/placement/actions${actionQuery(params)}`, {
       signal,
       headers: { 'x-connection-id': connectionId },
     }),
   getAction: (connectionId: string, actionId: string, signal?: AbortSignal) =>
-    fetchApi<{ action: PlacementAction; steps: PlacementStep[] }>(actionPath(actionId), {
+    fetchApi<{ action: PlacementActionView; steps: PlacementStep[] }>(actionPath(actionId), {
       signal,
       headers: { 'x-connection-id': connectionId },
     }),

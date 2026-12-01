@@ -328,6 +328,10 @@ export interface PlacementAction {
   message: string | null;
 }
 
+export interface PlacementActionView extends PlacementAction {
+  gate?: PlacementGateResult;
+}
+
 export interface PlacementStepJob {
   jobName?: string;
   state: string;
@@ -371,6 +375,11 @@ export interface PlacementActionListParams {
 
 export interface PlacementActionPage {
   items: PlacementAction[];
+  nextCursor: string | null;
+}
+
+export interface PlacementActionViewPage {
+  items: PlacementActionView[];
   nextCursor: string | null;
 }
 

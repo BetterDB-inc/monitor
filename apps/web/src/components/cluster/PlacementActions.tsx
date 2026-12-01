@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import type {
   PlacementAction,
+  PlacementActionView,
   PlacementActionState,
   PlacementBlocker,
   PlacementMaintenanceWindow,
@@ -117,8 +118,8 @@ function unwatchedNodes(plan: RebalancePlan, nodes: DiscoveredNode[] | null): st
   return unwatched.map((node) => node.address);
 }
 
-function gateWarnings(action: PlacementAction): PlacementBlocker[] {
-  return action.gateDecisions[action.gateDecisions.length - 1]?.result.warnings ?? [];
+function gateWarnings(action: PlacementActionView): PlacementBlocker[] {
+  return action.gate?.warnings ?? [];
 }
 
 type Decision = 'approve' | 'reject';
@@ -152,7 +153,7 @@ function DecisionDialog({
   onConfirm,
   onClose,
 }: {
-  action: PlacementAction;
+  action: PlacementActionView;
   plan: RebalancePlan;
   decision: Decision;
   nodes: DiscoveredNode[] | null;
@@ -359,7 +360,7 @@ export function PauseControl({
 }
 
 type Open =
-  | { kind: Decision; action: PlacementAction; plan: RebalancePlan }
+  | { kind: Decision; action: PlacementActionView; plan: RebalancePlan }
   | { kind: 'cancel'; action: PlacementAction; plan: RebalancePlan };
 
 export function PlacementActions({

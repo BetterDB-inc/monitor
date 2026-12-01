@@ -2527,6 +2527,51 @@ describe('PlacementService in Approve mode', () => {
     expect(await service.getAction('seed', 'p2')).toBeNull();
   });
 
+  it('shows the safety checks an approval of a proposed action would meet', async () => {
+    const { service, storage } = await approving();
+    const later = new Date(Date.now() + 12 * 60 * 60_000);
+    const start = `${String(later.getUTCHours()).padStart(2, '0')}:00`;
+    await service.setSettings(
+      'seed',
+      {
+        ...DEFAULT_PLACEMENT_SETTINGS,
+        maintenanceWindows: [{ days: [0, 1, 2, 3, 4, 5, 6], start, durationMinutes: 60 }],
+      },
+      (await service.getStatus('seed')).policyVersion,
+    );
+    await propose(storage, { id: 'p1' });
+    const outside = expect.objectContaining({ kind: 'outside_window' });
+
+    const page = await service.listActions('seed', {});
+    expect(page.items[0].gate).toEqual({ allowed: true, blockers: [], warnings: [outside] });
+    expect((await service.getAction('seed', 'p1'))?.action.gate?.warnings).toEqual([outside]);
+  });
+
+  it('runs the safety checks again on approval instead of reusing the listed ones', async () => {
+    const { service, storage, runner, anomaly } = await approving();
+    await propose(storage, { id: 'p1' });
+    expect((await service.listActions('seed', {})).items[0].gate?.allowed).toBe(true);
+    anomaly.placementOpenEvents.mockResolvedValue([
+      { metricType: 'persistence_child', nodeId: 'b', openedAt: Date.now() },
+    ]);
+
+    await expect(service.approveAction('seed', 'p1', moves, request)).resolves.toMatchObject({
+      status: 'blocked',
+      blockedBy: 'gate',
+      blockers: [expect.objectContaining({ kind: 'fork', nodeId: 'b' })],
+    });
+    expect(runner.approve).not.toHaveBeenCalled();
+  });
+
+  it('shows no safety checks on actions past their proposal', async () => {
+    const { service, storage } = await approving();
+    const action = await propose(storage, { id: 'p1' });
+    await storage.transitionPlacementAction(action.id, ['proposed'], { state: 'rejected' });
+
+    expect((await service.listActions('seed', {})).items[0].gate).toBeUndefined();
+    expect((await service.getAction('seed', 'p1'))?.action.gate).toBeUndefined();
+  });
+
   it('pauses and resumes slot moves on the policy row and records both', async () => {
     const { service, storage, activity } = await approving();
 

@@ -4,7 +4,8 @@ import {
   Feature,
   PLACEMENT_OPEN_STATES,
   type PlacementAction,
-  type PlacementActionPage,
+  type PlacementActionView,
+  type PlacementActionViewPage,
   type PlacementMode,
   type PlacementPolicySaved,
   type PlacementSettings,
@@ -108,13 +109,13 @@ export function usePlacement(connectionId: string | undefined, enabled = true) {
 export async function listOpenActions(
   connectionId: string,
   signal?: AbortSignal,
-): Promise<PlacementActionPage> {
-  const items: PlacementAction[] = [];
+): Promise<PlacementActionViewPage> {
+  const items: PlacementActionView[] = [];
   const seen = new Set<string>();
   let cursor: string | null = null;
   do {
     if (cursor) seen.add(cursor);
-    const read: PlacementActionPage = await placementApi.listActions(
+    const read: PlacementActionViewPage = await placementApi.listActions(
       connectionId,
       { states: [...PLACEMENT_OPEN_STATES], ...(cursor ? { cursor } : {}) },
       signal,
@@ -128,7 +129,7 @@ export async function listOpenActions(
 export function usePlacementActions(connectionId: string | undefined, enabled = true) {
   const queryClient = useQueryClient();
   const active = enabled && !!connectionId;
-  const { data, error } = usePolling<PlacementActionPage>({
+  const { data, error } = usePolling<PlacementActionViewPage>({
     fetcher: (signal) => listOpenActions(connectionId as string, signal),
     interval: POLL_INTERVAL_MS,
     enabled: active,

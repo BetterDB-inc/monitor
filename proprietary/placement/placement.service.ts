@@ -17,7 +17,8 @@ import {
   validatePlacementSettings,
   type PlacementAction,
   type PlacementActionListParams,
-  type PlacementActionPage,
+  type PlacementActionView,
+  type PlacementActionViewPage,
   type PlacementApprover,
   type PlacementBlocker,
   type PlacementGatePurpose,
@@ -624,16 +625,35 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   async listActions(
     connectionId: string,
     params: PlacementActionListParams,
-  ): Promise<PlacementActionPage> {
-    return this.storage.listPlacementActions(this.seedOf(connectionId), params);
+  ): Promise<PlacementActionViewPage> {
+    const page = await this.storage.listPlacementActions(this.seedOf(connectionId), params);
+    return { ...page, items: await this.withGates(connectionId, page.items) };
   }
 
   async getAction(
     connectionId: string,
     actionId: string,
-  ): Promise<{ action: PlacementAction; steps: PlacementStep[] } | null> {
+  ): Promise<{ action: PlacementActionView; steps: PlacementStep[] } | null> {
     const read = await this.storage.getPlacementAction(actionId);
-    return read && read.action.connectionId === this.seedOf(connectionId) ? read : null;
+    if (!read || read.action.connectionId !== this.seedOf(connectionId)) return null;
+    const [action] = await this.withGates(connectionId, [read.action]);
+    return { ...read, action };
+  }
+
+  private async withGates(
+    connectionId: string,
+    actions: PlacementAction[],
+  ): Promise<PlacementActionView[]> {
+    const proposed = actions.filter((action) => action.state === 'proposed');
+    if (proposed.length === 0) return actions;
+    const gates = await this.cachedGates(
+      connectionId,
+      proposed.map((action) => action.plan as RebalancePlan),
+    );
+    return actions.map((action) => {
+      const index = proposed.indexOf(action);
+      return index === -1 ? action : { ...action, gate: gates[index] };
+    });
   }
 
   async approveAction(
