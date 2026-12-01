@@ -149,17 +149,20 @@ export function usePlacementActions(connectionId: string | undefined, enabled = 
       queryClient.invalidateQueries({ queryKey: ['slot-rebalance-runs', connectionId] }),
     ]);
   };
-  const outdated = async (err: Error) => {
-    if (err instanceof ApiError && (err.status === 409 || err.status === 404)) {
-      await queryClient.invalidateQueries({ queryKey: placementActionsQueryKey(connectionId) });
-    }
-  };
+  const refreshOn =
+    (statuses: readonly number[]) =>
+    async (err: Error): Promise<void> => {
+      if (err instanceof ApiError && statuses.includes(err.status)) {
+        await queryClient.invalidateQueries({ queryKey: placementActionsQueryKey(connectionId) });
+      }
+    };
+  const outdated = refreshOn([409, 404]);
 
   const { mutateAsync: approve } = useMutation<RebalanceRun, Error, PlacementAction>({
     mutationFn: (action) =>
       placementApi.approveAction(connectionId as string, action.id, confirmedMovesOf(action)),
     onSuccess: settled,
-    onError: outdated,
+    onError: refreshOn([409, 404, 403]),
   });
   const { mutateAsync: reject } = useMutation<PlacementAction, Error, PlacementAction>({
     mutationFn: (action) => placementApi.rejectAction(connectionId as string, action.id),

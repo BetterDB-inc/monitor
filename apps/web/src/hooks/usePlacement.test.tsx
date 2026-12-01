@@ -20,6 +20,7 @@ import {
 const mocks = vi.hoisted(() => ({
   setPolicy: vi.fn(),
   approveAction: vi.fn(),
+  rejectAction: vi.fn(),
   pause: vi.fn(),
   listActions: vi.fn(),
 }));
@@ -31,7 +32,7 @@ vi.mock('../api/placement', () => ({
     setPolicy: mocks.setPolicy,
     listActions: mocks.listActions,
     approveAction: mocks.approveAction,
-    rejectAction: vi.fn(),
+    rejectAction: mocks.rejectAction,
     cancelAction: vi.fn(),
     pause: mocks.pause,
     resume: vi.fn(),
@@ -119,12 +120,22 @@ describe('usePlacementActions', () => {
     expect(invalidate).toHaveBeenCalledWith({ queryKey: placementActionsQueryKey('conn-a') });
   });
 
-  it('leaves the actions alone when the safety checks hold an approval back', async () => {
+  it('reads the actions again when the safety checks hold an approval back', async () => {
     mocks.approveAction.mockRejectedValue(new ApiError('Forbidden', 403, { blockedBy: 'gate' }));
     const { wrapper, invalidate } = setup();
     const { result } = renderHook(() => usePlacementActions('conn-a'), { wrapper });
 
     await expect(result.current.approve(proposal)).rejects.toThrow();
+
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: placementActionsQueryKey('conn-a') });
+  });
+
+  it('leaves the actions alone when the safety checks hold a reject back', async () => {
+    mocks.rejectAction.mockRejectedValue(new ApiError('Forbidden', 403, { blockedBy: 'gate' }));
+    const { wrapper, invalidate } = setup();
+    const { result } = renderHook(() => usePlacementActions('conn-a'), { wrapper });
+
+    await expect(result.current.reject(proposal)).rejects.toThrow();
 
     expect(invalidate).not.toHaveBeenCalledWith({
       queryKey: placementActionsQueryKey('conn-a'),
