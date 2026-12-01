@@ -189,6 +189,41 @@ describe('verifyMove', () => {
     expect(verdict.reason).toBe('cluster_moved');
   });
 
+  it('judges a move that shifts the median by itself instead of calling it inconclusive', () => {
+    const before = {
+      src: 1_200_000,
+      t1: 100_000,
+      t2: 100_000,
+      n4: 600_000,
+      n5: 600_000,
+      n6: 100_000,
+    };
+    const after = { ...before, src: 400_000, t1: 500_000, t2: 500_000 };
+    const shifted = [
+      {
+        stepIndex: 0,
+        sourceNodeId: 'src',
+        targetNodeId: 't1',
+        slotCpu: 400_000,
+        slotCpuNow: 400_000,
+      },
+      {
+        stepIndex: 1,
+        sourceNodeId: 'src',
+        targetNodeId: 't2',
+        slotCpu: 400_000,
+        slotCpuNow: 400_000,
+      },
+    ];
+
+    const verdict = verifyMove(
+      input({ nodeBefore: before, moved: shifted, samples: windowOf(after) }),
+    );
+
+    expect(verdict.verdict).toBe('pass');
+    expect(verdict.reason).toBeUndefined();
+  });
+
   it('is inconclusive with no samples', () => {
     const verdict = verifyMove(input({ samples: [] }));
 

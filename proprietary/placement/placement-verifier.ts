@@ -102,7 +102,7 @@ export function verifyMove(input: VerifyMoveInput): PlacementVerdict {
 
   if (
     measuredPrimaries.length === 0 ||
-    Math.abs(medianMeasured - medianBefore) > PLACEMENT_CLUSTER_MOVED_SHARE * medianBefore
+    Math.abs(medianMeasured - medianProjected) > PLACEMENT_CLUSTER_MOVED_SHARE * medianProjected
   ) {
     return {
       ...measured,
