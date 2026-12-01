@@ -246,6 +246,16 @@ const ABORT_STATUS: Record<PlacementCancelResult['status'], number> = {
   refused: 502,
 };
 
+function stillLive(entry: Entry, sampled: PlacementStep): boolean {
+  const live = entry.steps.find((each) => LIVE_STEP.includes(each.state));
+  return (
+    entry.action.state === 'running' &&
+    live?.index === sampled.index &&
+    live.sendingAt === sampled.sendingAt &&
+    live.claimOrder === sampled.claimOrder
+  );
+}
+
 const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 const sameBlockers = (a: PlacementGateResult, b: PlacementGateResult) =>
@@ -1537,13 +1547,7 @@ export class PlacementRunner implements SlotMoveFollower {
     const read = await this.store.getPlacementAction(entry.action.id);
     if (!read) return null;
     const current = this.remember(read);
-    const live = current.steps.find((each) => LIVE_STEP.includes(each.state));
-    return current.action.state === 'running' &&
-      live?.index === sampled.index &&
-      live.sendingAt === sampled.sendingAt &&
-      live.claimOrder === sampled.claimOrder
-      ? current
-      : null;
+    return stillLive(current, sampled) ? current : null;
   }
 
   private async trip(
@@ -1565,7 +1569,7 @@ export class PlacementRunner implements SlotMoveFollower {
       warnings: [],
     };
     const before = live.action.gateDecisions.length;
-    const decided = await this.recordGate(live, step.index, gate, now, { tripped: true });
+    const decided = await this.recordGate(live, step.index, gate, now, { tripped: true }, step);
     const written = decided.action.gateDecisions.at(-1);
     if (decided.action.gateDecisions.length > before && written?.tripped && written.at === now) {
       await this.port.placementGuardTripped(seedId, decided.action, detail).catch((err) => {
@@ -1750,12 +1754,14 @@ export class PlacementRunner implements SlotMoveFollower {
     gate: PlacementGateResult,
     now: number,
     flags: Pick<PlacementGateDecision, 'givenBack' | 'tripped'> = {},
+    sampled: PlacementStep | null = null,
   ): Promise<Entry> {
     const decision: PlacementGateDecision = { at: now, stepIndex, result: gate, ...flags };
     let current = entry;
     for (let attempt = 0; attempt < STORE_ATTEMPTS; attempt += 1) {
       const { state, gateDecisions } = current.action;
       if (state !== 'approved' && state !== 'running') return current;
+      if (sampled && !stillLive(current, sampled)) return current;
       const last = gateDecisions.at(-1);
       if (
         last &&

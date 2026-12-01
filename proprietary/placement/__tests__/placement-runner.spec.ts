@@ -2507,11 +2507,11 @@ describe('PlacementRunner', () => {
           targets = null;
         });
 
-        it('stores no trip for a step that ended during the PINGs, and sends the next step', async () => {
-          port.pings.set('t1', 200);
-          await guardFor(5);
+        let later: number;
+
+        const sendNextElsewhere = async () => {
           const other = new FakePort();
-          let later = now + 10_000;
+          later = now + 10_000;
           const elsewhere = new PlacementRunner({
             store,
             port: other,
@@ -2521,23 +2521,29 @@ describe('PlacementRunner', () => {
             warn: (message) => warnings.push(message),
           });
           elsewhere.setGate(async () => ({ allowed: true, blockers: [], warnings: [] }));
+          finishStep('t1', [[0, 9]]);
+          other.nodes = port.nodes;
+          await elsewhere.followRuns('seed-a');
+          later += PLACEMENT_STEP_PAUSE_MS;
+          await elsewhere.tick();
+          port.report = {
+            jobViews: [
+              { jobName: 'job-2', sourceNodeId: 'src', targetNodeId: 't2', slotRange: '10-19' },
+            ],
+            finishedJobs: [],
+            failed: [],
+          };
+        };
+
+        it('stores no trip for a step that ended during the PINGs, and sends the next step', async () => {
+          port.pings.set('t1', 200);
+          await guardFor(5);
           const ping = port.pingNode.bind(port);
           let swapped = false;
           port.pingNode = async (connectionId, nodeId) => {
             if (!swapped) {
               swapped = true;
-              finishStep('t1', [[0, 9]]);
-              other.nodes = port.nodes;
-              await elsewhere.followRuns('seed-a');
-              later += PLACEMENT_STEP_PAUSE_MS;
-              await elsewhere.tick();
-              port.report = {
-                jobViews: [
-                  { jobName: 'job-2', sourceNodeId: 'src', targetNodeId: 't2', slotRange: '10-19' },
-                ],
-                finishedJobs: [],
-                failed: [],
-              };
+              await sendNextElsewhere();
             }
             return ping(connectionId, nodeId);
           };
@@ -2557,6 +2563,30 @@ describe('PlacementRunner', () => {
           expect(stored?.action.state).toBe('running');
           expect(stored?.steps.map((step) => step.state)).toEqual(['done', 'done', 'running']);
           expect(port.sends.map((sent) => sent.targetNodeId)).toEqual(['t1', 't3']);
+        });
+
+        it('stores no trip on a retried write once the next step has started', async () => {
+          port.pings.set('t1', 200);
+          await guardFor(5);
+          const transition = store.transitionPlacementAction.bind(store);
+          let swapped = false;
+          store.transitionPlacementAction = async (...args) => {
+            if (!swapped && args[2].gateDecisions?.at(-1)?.tripped) {
+              swapped = true;
+              await sendNextElsewhere();
+              return null;
+            }
+            return transition(...args);
+          };
+
+          await guardFor(1);
+
+          const stored = await store.getPlacementAction('action-1');
+          expect(swapped).toBe(true);
+          expect(stored?.action.gateDecisions.some((decision) => decision.tripped)).toBe(false);
+          expect(stored?.action.state).toBe('running');
+          expect(stored?.steps.map((step) => step.state)).toEqual(['done', 'running', 'planned']);
+          expect(port.cancels).toEqual([]);
         });
       });
     });
