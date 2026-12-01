@@ -765,6 +765,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       const config = this.registry.getConfig(key.split('\u0000')[0]);
       if ((config?.membership?.seedId ?? config?.id) === seedId) this.gateCache.delete(key);
     }
+    const status = await this.statusOf(seedId, saved);
     this.record(request, {
       actor: request.actor,
       action: paused ? 'placement.paused' : 'placement.resumed',
@@ -775,7 +776,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       targetId: seedId,
       details: { pausedAt: saved.pausedAt ?? null },
     });
-    return this.statusOf(seedId, saved);
+    return status;
   }
 
   private recordAction(

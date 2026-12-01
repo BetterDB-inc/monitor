@@ -2555,6 +2555,23 @@ describe('PlacementService in Approve mode', () => {
     );
   });
 
+  it('records no pause when the status after it cannot be read', async () => {
+    const { service, activity } = await approving();
+    jest
+      .spyOn(service as unknown as { statusOf: () => Promise<never> }, 'statusOf')
+      .mockRejectedValue(new Error('support unreadable'));
+
+    const recorded = jest.fn();
+    await expect(service.pause('seed', { ...request, recorded })).rejects.toThrow(
+      'support unreadable',
+    );
+
+    expect(activity.record).not.toHaveBeenCalledWith(
+      expect.objectContaining({ action: 'placement.paused' }),
+    );
+    expect(recorded).not.toHaveBeenCalled();
+  });
+
   it('proposes the plan of a shard that stayed over the trigger and sends the proposal webhook', async () => {
     const { service, storage, anomaly, runner, feed } = await approving();
     const now = Date.now();
