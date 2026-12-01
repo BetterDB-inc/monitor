@@ -303,6 +303,19 @@ describe('PlacementController actions', () => {
   it.each([
     [{ status: 'changed', reason: 'plan_changed' }, 409, { reason: 'plan_changed' }],
     [
+      { status: 'changed', reason: 'source_unhealthy' },
+      409,
+      {
+        reason: 'source_unhealthy',
+        message: 'The hot shard is not a healthy primary now, so this proposal ended.',
+      },
+    ],
+    [
+      { status: 'changed', reason: 'no_plan' },
+      409,
+      { reason: 'no_plan', message: 'The hot shard has no plan any more, so this proposal ended.' },
+    ],
+    [
       { status: 'not_proposed', state: 'expired' },
       409,
       { reason: 'not_proposed', state: 'expired' },

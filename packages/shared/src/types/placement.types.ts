@@ -284,6 +284,22 @@ export type PlacementStepState =
   | 'failed'
   | 'cancelled';
 
+export type PlacementProposalEndedReason =
+  | 'no_plan'
+  | 'slots_moved'
+  | 'source_unhealthy'
+  | 'target_unhealthy'
+  | 'policy_excludes';
+
+export const PLACEMENT_PROPOSAL_ENDED: Readonly<Record<PlacementProposalEndedReason, string>> = {
+  no_plan: 'The hot shard has no plan any more, so this proposal ended.',
+  slots_moved: 'The hot shard no longer owns these slots, so this proposal ended.',
+  source_unhealthy: 'The hot shard is not a healthy primary now, so this proposal ended.',
+  target_unhealthy: 'A target shard is not a healthy primary now, so this proposal ended.',
+  policy_excludes:
+    'The placement policy now excludes a shard or a slot of this proposal, so it ended.',
+};
+
 export interface PlacementApprover {
   source: 'ui' | 'mcp' | 'system';
   userId: string;

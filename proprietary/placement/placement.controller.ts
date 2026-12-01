@@ -23,6 +23,7 @@ import {
 import { ApiHeader, ApiOperation } from '@nestjs/swagger';
 import {
   PLACEMENT_MODES,
+  PLACEMENT_PROPOSAL_ENDED,
   PLACEMENT_OPEN_STATES,
   PLACEMENT_TERMINAL_STATES,
   type PlacementAction,
@@ -31,6 +32,7 @@ import {
   type PlacementActionState,
   type PlacementMode,
   type PlacementPolicySaved,
+  type PlacementProposalEndedReason,
   type PlacementStatus,
   type PlacementStep,
 } from '@betterdb/shared';
@@ -198,7 +200,13 @@ function approved(actionId: string, result: PlacementApproveResult): RebalanceRu
         ...(result.blockers ? { blockers: result.blockers } : {}),
       });
     case 'changed':
-      throw new ConflictException({ reason: result.reason, rebalance: result.rebalance });
+      throw new ConflictException({
+        reason: result.reason,
+        rebalance: result.rebalance,
+        ...(result.reason in PLACEMENT_PROPOSAL_ENDED
+          ? { message: PLACEMENT_PROPOSAL_ENDED[result.reason as PlacementProposalEndedReason] }
+          : {}),
+      });
     case 'refused':
       throw new BadGatewayException({ message: result.message });
     case 'open_action':

@@ -125,6 +125,8 @@ export function placementFailureText(call: PlacementToolCall, failure: HttpFailu
   if (status === 409 && reason === 'foreign_job') {
     return `The running slot migration was not started by this action (${String(field(body, 'jobName'))}), so it was not cancelled.`;
   }
+  const message = field(body, 'message');
+  if (status === 409 && typeof message === 'string') return message;
   if (status === 403) {
     const blockedBy = field(body, 'blockedBy');
     if (typeof blockedBy === 'string') {
@@ -133,7 +135,6 @@ export function placementFailureText(call: PlacementToolCall, failure: HttpFailu
     return `Forbidden: ${failure.message}. Approving, rejecting and cancelling need an admin when sign-in is on.`;
   }
   if (status === 502) {
-    const message = field(body, 'message');
     return `The server refused the slot migration: ${typeof message === 'string' ? message : failure.message}`;
   }
   return failure.message;

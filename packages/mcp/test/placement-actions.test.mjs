@@ -96,6 +96,26 @@ test('tells the agent to read the action again when the plan changed', async () 
   assert.match(result.content[0].text, /plan changed.*list_placement_actions/);
 });
 
+test('says why a proposal ended when the server names the reason', async () => {
+  const { api } = apiReturning(
+    new HttpError('Request failed with status 409', 409, {
+      reason: 'slots_moved',
+      message: 'The hot shard no longer owns these slots, so this proposal ended.',
+    }),
+  );
+  const result = await runPlacementTool(api, {
+    tool: 'approve_placement_action',
+    instanceId: 'seed',
+    actionId: 'p1',
+    moves,
+  });
+  assert.equal(result.isError, true);
+  assert.equal(
+    result.content[0].text,
+    'The hot shard no longer owns these slots, so this proposal ended.',
+  );
+});
+
 test('names the state of an action that is no longer proposed', async () => {
   const { api } = apiReturning(
     new HttpError('Request failed with status 409', 409, {

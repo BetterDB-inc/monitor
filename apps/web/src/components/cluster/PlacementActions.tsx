@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { PLACEMENT_PROPOSAL_ENDED } from '@betterdb/shared';
 import type {
   PlacementAction,
   PlacementActionView,
@@ -43,12 +44,7 @@ const REFUSED: Record<string, string> = {
   not_proposed: 'This proposal is no longer open.',
   not_running: 'This move is not running any more.',
   foreign_job: 'Another slot migration runs on the hot shard, so BetterDB does not cancel it.',
-  no_plan: 'The hot shard has no plan any more, so this proposal ended.',
-  slots_moved: 'The hot shard no longer owns these slots, so this proposal ended.',
-  source_unhealthy: 'The hot shard is not a healthy primary now, so this proposal ended.',
-  target_unhealthy: 'A target shard is not a healthy primary now, so this proposal ended.',
-  policy_excludes:
-    'The placement policy now excludes a shard or a slot of this proposal, so it ended.',
+  ...PLACEMENT_PROPOSAL_ENDED,
 };
 
 export function clockTime(at: number): string {
