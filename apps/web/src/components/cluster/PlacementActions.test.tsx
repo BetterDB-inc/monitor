@@ -508,6 +508,18 @@ describe('PlacementActions', () => {
     await waitFor(() => expect(api.pause).toHaveBeenCalledWith('conn-1'));
   });
 
+  it.each([
+    ['Pause slot moves', null, 'pause'],
+    ['Resume', PAUSED.getTime(), 'resume'],
+  ] as const)('shows why %s failed', async (button, pausedAt, call) => {
+    api[call].mockRejectedValue(new ApiError('Bad Gateway', 502, { message: 'Storage is down.' }));
+    await show([], pausedAt);
+
+    fireEvent.click(await screen.findByRole('button', { name: button }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Storage is down.');
+  });
+
   it('says since when slot moves are paused and offers Resume', async () => {
     api.resume.mockResolvedValue({ pausedAt: null } as PlacementStatus);
     await show([action()], PAUSED.getTime());

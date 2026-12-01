@@ -344,12 +344,22 @@ export function PauseControl({
         {canMutate &&
           (pausedAt === null ? (
             canPause && (
-            <Button size="sm" variant="outline" disabled={pending} onClick={() => pause()}>
-              Pause slot moves
-            </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={pending}
+                onClick={() => pause().catch(() => undefined)}
+              >
+                Pause slot moves
+              </Button>
             )
           ) : (
-            <Button size="sm" variant="outline" disabled={pending} onClick={() => resume()}>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={pending}
+              onClick={() => resume().catch(() => undefined)}
+            >
               Resume
             </Button>
           ))}
