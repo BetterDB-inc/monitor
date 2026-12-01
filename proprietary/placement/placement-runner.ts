@@ -1283,6 +1283,7 @@ export class PlacementRunner implements SlotMoveFollower {
     connectionId: string,
     sourceShardId: string,
     found: { entry?: Entry; step?: PlacementStep },
+    tripped: { actionId: string; stepIndex: number } | null = null,
     retry = true,
   ): Promise<PlacementCancelResult> {
     const blockedBy = this.port.cancelBlocker(connectionId);
@@ -1292,11 +1293,14 @@ export class PlacementRunner implements SlotMoveFollower {
     const entry = this.entriesOf(seedId).find(
       (each) =>
         (each.action.state === 'running' || each.action.state === 'aborted_pending') &&
-        each.action.sourceShardId === sourceShardId,
+        (tripped
+          ? each.action.id === tripped.actionId
+          : each.action.sourceShardId === sourceShardId),
     );
     if (!entry) return { status: 'not_running' };
-    found.entry = entry;
     const step = entry.steps.find((each) => LIVE_STEP.includes(each.state));
+    if (tripped && step && step.index !== tripped.stepIndex) return { status: 'not_running' };
+    found.entry = entry;
     found.step = step;
     if (!step) {
       const ended = await this.end(
@@ -1305,7 +1309,7 @@ export class PlacementRunner implements SlotMoveFollower {
         entry.action.state === 'aborted_pending' ? null : abortMessage(entry.action),
       );
       if (retry && ended.action.state === 'running') {
-        return this.cancelRunning(connectionId, sourceShardId, found, false);
+        return this.cancelRunning(connectionId, sourceShardId, found, tripped, false);
       }
       return { status: 'cancelling', run: actionRunView(ended.action, ended.steps) };
     }
@@ -1357,7 +1361,7 @@ export class PlacementRunner implements SlotMoveFollower {
       if (inFlight.count === 0) this.cancelsInFlight.delete(key);
     }
     await this.reread(entry);
-    if (retry) return this.cancelRunning(connectionId, sourceShardId, found, false);
+    if (retry) return this.cancelRunning(connectionId, sourceShardId, found, tripped, false);
     return {
       status: 'refused',
       message: 'The step ended while the cancel was marked, so no cancel was sent',
@@ -1548,7 +1552,10 @@ export class PlacementRunner implements SlotMoveFollower {
     }
     const sourceShardId = entry.action.sourceShardId;
     const found: { entry?: Entry; step?: PlacementStep } = {};
-    const result = await this.cancelRunning(seedId, sourceShardId, found);
+    const result = await this.cancelRunning(seedId, sourceShardId, found, {
+      actionId: id,
+      stepIndex: step.index,
+    });
     if (first || result.status === 'cancelling') {
       this.recordAbort(SYSTEM_PLACEMENT_ACTOR, seedId, sourceShardId, result, found);
     }

@@ -2314,6 +2314,79 @@ describe('PlacementRunner', () => {
         expect(order).toEqual(['ended action-1', 'tripped action-1', 'ended action-1']);
         expect(port.cancels).toEqual([]);
       });
+
+      it('cancels nothing when the tripped action ends and another starts on its source during the PINGs', async () => {
+        port.pings.set('t1', 200);
+        await guardFor(5);
+        const other = new FakePort();
+        other.nodes = port.nodes;
+        const ping = port.pingNode.bind(port);
+        let swapped = false;
+        port.pingNode = async (connectionId, nodeId) => {
+          if (!swapped) {
+            swapped = true;
+            await store.transitionPlacementAction('action-1', ['running'], {
+              state: 'aborted',
+              message: 'Ended by another monitor.',
+            });
+            await runner(other).run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+          }
+          return ping(connectionId, nodeId);
+        };
+
+        await guardFor(1);
+
+        expect(other.sends).toHaveLength(1);
+        expect(port.cancels).toEqual([]);
+        const started = await store.getPlacementAction('action-2');
+        expect(started?.action.state).toBe('running');
+        expect(started?.steps[0]).toMatchObject({ state: 'running', cancelRequestedAt: null });
+        expect(audits.filter((each) => each.action === 'placement.action.abort')).toEqual([]);
+      });
+
+      it('cancels nothing when the tripped step ends and the next one starts during the PINGs', async () => {
+        port.pings.set('t1', 200);
+        await guardFor(5);
+        const other = new FakePort();
+        let later = now + 10_000;
+        const elsewhere = new PlacementRunner({
+          store,
+          port: other,
+          now: () => later,
+          newId: () => `action-${++ids}`,
+          audit: (input) => audits.push(input),
+          warn: (message) => warnings.push(message),
+        });
+        elsewhere.setGate(async () => ({ allowed: true, blockers: [], warnings: [] }));
+        const ping = port.pingNode.bind(port);
+        let swapped = false;
+        port.pingNode = async (connectionId, nodeId) => {
+          if (!swapped) {
+            swapped = true;
+            finishStep('t1', [[0, 9]]);
+            other.nodes = port.nodes;
+            await elsewhere.followRuns('seed-a');
+            later += PLACEMENT_STEP_PAUSE_MS;
+            await elsewhere.tick();
+            port.report = {
+              jobViews: [
+                { jobName: 'job-2', sourceNodeId: 'src', targetNodeId: 't2', slotRange: '10-19' },
+              ],
+              finishedJobs: [],
+              failed: [],
+            };
+          }
+          return ping(connectionId, nodeId);
+        };
+
+        await guardFor(1);
+
+        expect(other.sends).toHaveLength(1);
+        expect(port.cancels).toEqual([]);
+        const stored = await store.getPlacementAction('action-1');
+        expect(stored?.action.state).toBe('running');
+        expect(stored?.steps[1]).toMatchObject({ state: 'running', cancelRequestedAt: null });
+      });
     });
 
     it('ends an action cancelled between steps and closes its event', async () => {
