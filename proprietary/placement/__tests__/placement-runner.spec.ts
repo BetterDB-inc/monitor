@@ -171,6 +171,7 @@ describe('PlacementRunner', () => {
   let ids: number;
   let audits: ActivityInput[];
   let warnings: string[];
+  let lagged: Set<number>;
 
   const runner = (on = port) => {
     const made = new PlacementRunner({
@@ -180,6 +181,7 @@ describe('PlacementRunner', () => {
       newId: () => `action-${++ids}`,
       audit: (input) => audits.push(input),
       warn: (message) => warnings.push(message),
+      loopDelayMs: () => (lagged.has(now) ? 150 : 0),
     });
     made.setGate(async () => ({ allowed: true, blockers: [], warnings: [] }));
     return made;
@@ -199,6 +201,7 @@ describe('PlacementRunner', () => {
     ids = 0;
     audits = [];
     warnings = [];
+    lagged = new Set();
   });
 
   it('raises a placement_action event for the first step and records its start for the person', async () => {
@@ -1998,6 +2001,29 @@ describe('PlacementRunner', () => {
         expect(stored?.action).toMatchObject({ state: 'aborted', message: SLOW_T1 });
         expect(stored?.steps.map((step) => step.state)).toEqual(['cancelled', 'cancelled']);
         expect(port.sends).toHaveLength(1);
+      });
+
+      it('does not count a round with event-loop lag over 100 ms as slow', async () => {
+        port.pings.set('t1', 200);
+        for (let second = 0; second < 8; second += 1) lagged.add(now + second * 1_000);
+
+        await guardFor(8);
+
+        expect(port.cancels).toEqual([]);
+        expect(port.tripped).toEqual([]);
+      });
+
+      it('does not count a round with event-loop lag over 100 ms as in time either', async () => {
+        port.pings.set('t1', 200);
+        await guardFor(3);
+        port.pings.set('t1', 1);
+        lagged.add(now);
+        await guardFor(1);
+        port.pings.set('t1', 200);
+
+        await guardFor(3);
+
+        expect(port.cancels).toEqual(['src']);
       });
 
       it('logs a guard round that fails instead of rejecting', async () => {

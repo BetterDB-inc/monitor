@@ -57,6 +57,7 @@ import {
   guardThresholdMs,
   guardTripMessage,
   PingWindow,
+  PLACEMENT_GUARD_LOOP_DELAY_MS,
   PLACEMENT_GUARD_PING_TIMEOUT_MS,
   type GuardedNode,
   type PlacementPingBaseline,
@@ -181,6 +182,7 @@ export interface PlacementRunnerDeps {
   newId?: () => string;
   warn?: (message: string) => void;
   audit?: (input: ActivityInput) => void;
+  loopDelayMs?: () => number;
 }
 
 export type PlacementCancelResult =
@@ -301,6 +303,7 @@ export class PlacementRunner implements SlotMoveFollower {
   private readonly newId: () => string;
   private readonly warn: (message: string) => void;
   private readonly audit: (input: ActivityInput) => void;
+  private readonly loopDelayMs: () => number;
   private gate: PlacementStepGate | null = null;
   private policyOf: PlacementPolicyOf | null = null;
   private readonly removed = new Set<string>();
@@ -330,6 +333,7 @@ export class PlacementRunner implements SlotMoveFollower {
     this.newId = deps.newId ?? (() => crypto.randomUUID());
     this.warn = deps.warn ?? (() => {});
     this.audit = deps.audit ?? (() => {});
+    this.loopDelayMs = deps.loopDelayMs ?? (() => 0);
   }
 
   private record(
@@ -1478,6 +1482,7 @@ export class PlacementRunner implements SlotMoveFollower {
 
   private async guardOnce(): Promise<Promise<void>[]> {
     const now = this.now();
+    const late = this.loopDelayMs() > PLACEMENT_GUARD_LOOP_DELAY_MS;
     const watched = [...this.cache].flatMap(([seedId, entries]) =>
       this.removed.has(seedId)
         ? []
@@ -1503,20 +1508,22 @@ export class PlacementRunner implements SlotMoveFollower {
     for (const actionId of [...this.guardedSince.keys()]) {
       if (unwatched(actionId)) this.guardedSince.delete(actionId);
     }
-    const handlers = await Promise.all(
-      watched.map(({ entry, step, nodes }) => this.guardStep(entry, step, nodes, now)),
+    const replies = await Promise.all(
+      watched.map(({ entry, nodes }) => this.pingAll(entry.action.connectionId, nodes)),
     );
-    return handlers.flatMap((started) => (started ? [started.handler] : []));
+    const lagged = this.loopDelayMs() > PLACEMENT_GUARD_LOOP_DELAY_MS;
+    if (this.stopped || late || lagged) return [];
+    return watched.flatMap(({ entry, step, nodes }, index) => {
+      const started = this.guardStep(entry, step, nodes, replies[index], now);
+      return started ? [started] : [];
+    });
   }
 
-  private async guardStep(
-    entry: Entry,
-    step: PlacementStep,
+  private pingAll(
+    seedId: string,
     nodes: readonly GuardedNode[],
-    now: number,
-  ): Promise<{ handler: Promise<void> } | null> {
-    const seedId = entry.action.connectionId;
-    const replies = await Promise.all(
+  ): Promise<Array<{ rtt: number | null; at: number }>> {
+    return Promise.all(
       nodes.map((node) =>
         this.port
           .pingNode(seedId, node.nodeId, PLACEMENT_GUARD_PING_TIMEOUT_MS)
@@ -1524,7 +1531,16 @@ export class PlacementRunner implements SlotMoveFollower {
           .then((rtt) => ({ rtt, at: this.now() })),
       ),
     );
-    if (this.stopped) return null;
+  }
+
+  private guardStep(
+    entry: Entry,
+    step: PlacementStep,
+    nodes: readonly GuardedNode[],
+    replies: ReadonlyArray<{ rtt: number | null; at: number }>,
+    now: number,
+  ): Promise<void> | null {
+    const seedId = entry.action.connectionId;
     const id = entry.action.id;
     const stepKey = `${step.index} ${step.claimOrder} ${step.sendingAt}`;
     let since = this.guardedSince.get(id);
@@ -1565,7 +1581,7 @@ export class PlacementRunner implements SlotMoveFollower {
         this.tripHandlers.delete(id);
       });
     this.tripHandlers.set(id, handler);
-    return { handler };
+    return handler;
   }
 
   private async liveAt(entry: Entry, sampled: PlacementStep): Promise<Entry | null> {
