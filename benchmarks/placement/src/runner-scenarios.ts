@@ -87,6 +87,7 @@ function addRunner(
     store: created.store,
     port,
     now: () => created.clock.now,
+    clock: () => created.clock.now,
     audit: (input) =>
       created.audits.push({
         userId: input.actor.userId,
