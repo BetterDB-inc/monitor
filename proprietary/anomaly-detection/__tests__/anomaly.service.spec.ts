@@ -37613,6 +37613,60 @@ describe('AnomalyService', () => {
       ).toHaveLength(1);
     });
 
+    const savedWith = (dedupeKey: string) =>
+      storage.saveAnomalyEvent.mock.calls
+        .map(([event]: [{ id: string; dedupeKey?: string }]) => event)
+        .filter((event: { dedupeKey?: string }) => event.dedupeKey === dedupeKey);
+
+    it('records a WARNING placement_rollback event for a worse move kept without autoRollback', async () => {
+      await service.placementActionEnded(
+        action({
+          state: 'succeeded',
+          verdict: {
+            verdict: 'worse',
+            projectedDrop: 0.3,
+            actualDrop: 0.05,
+            nodeRatioBefore: 2,
+            projectedNodeRatio: 1.4,
+            measuredNodeRatio: 1.9,
+            worse: [{ nodeId: 'b0000000', rule: 'ping', value: 80, limit: 50 }],
+            carried: [],
+          },
+        }),
+      );
+
+      const [saved] = savedWith('placement-verdict:action-1');
+      expect(saved).toMatchObject({
+        metricType: 'placement_rollback',
+        severity: 'warning',
+        message: 'The slot move off 10.0.0.1:6379 made things worse and was not rolled back.',
+      });
+      expect(storage.resolveAnomaly).toHaveBeenCalledWith(saved.id, expect.any(Number));
+    });
+
+    it('records one WARNING placement_rollback event when a rollback and its original end blocked', async () => {
+      const message = 'The rollback could not move every range back within 30 minutes.';
+      await service.placementActionEnded(
+        action({
+          id: 'action-2',
+          kind: 'rollback',
+          rollbackOf: 'action-1',
+          state: 'rollback_blocked',
+          message,
+        }),
+      );
+      await service.placementActionEnded(action({ state: 'rollback_blocked', message }));
+
+      const saved = savedWith('placement-rollback-blocked:action-1');
+      expect(saved).toHaveLength(1);
+      expect(saved[0]).toMatchObject({
+        metricType: 'placement_rollback',
+        severity: 'warning',
+        message: `The rollback of the slot move off 10.0.0.1:6379 was blocked: ${message}`,
+      });
+      expect(storage.resolveAnomaly).toHaveBeenCalledWith(saved[0].id, expect.any(Number));
+    });
+
     it('records no verdict event for a move that passed', async () => {
       await service.placementActionEnded(action({ state: 'succeeded' }));
 

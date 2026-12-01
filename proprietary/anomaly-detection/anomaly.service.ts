@@ -12956,17 +12956,20 @@ export class AnomalyService
     }
   }
 
-  private async placementIneffective(action: PlacementAction): Promise<string | null> {
-    const dedupeKey = `placement-verdict:${action.id}`;
+  private async placementOutcomeEvent(action: PlacementAction): Promise<string | null> {
+    const warning = placementWarningOf(action);
+    if (!warning) return null;
+    const { dedupeKey } = warning;
     if (this.recentAnomalies.some((event) => event.dedupeKey === dedupeKey)) return null;
     const base = this.buildConnectionContext(action.connectionId);
     if (!base) return null;
     const ctx = this.clusterEventContext(base);
     const { sourceAddr } = placementMovesOf(action);
+    const off = `the slot move off ${sourceAddr ?? action.sourceShardId}`;
     const event: AnomalyEvent = {
       id: randomUUID(),
       timestamp: Date.now(),
-      metricType: MetricType.PLACEMENT_ACTION,
+      metricType: warning.metricType,
       anomalyType: AnomalyType.SPIKE,
       severity: AnomalySeverity.WARNING,
       value: 0,
@@ -12974,7 +12977,7 @@ export class AnomalyService
       zScore: 0,
       stdDev: 0,
       threshold: 0,
-      message: `The slot move off ${sourceAddr ?? action.sourceShardId} did not lower its node CPU as projected.`,
+      message: warning.message(off),
       dedupeKey,
       resolved: false,
       connectionId: ctx.connectionId,
@@ -12989,8 +12992,7 @@ export class AnomalyService
   }
 
   async placementActionEnded(action: PlacementAction): Promise<void> {
-    const verdictEvent =
-      action.state === 'ineffective' ? await this.placementIneffective(action) : null;
+    const verdictEvent = await this.placementOutcomeEvent(action);
     if (verdictEvent !== null) await this.resolveAnomalyOutcome(verdictEvent);
     const keys = [`placement:${action.id}`, `placement-guard:${action.id}`];
     const ids = new Set(action.anomalyEventIds);
@@ -16053,6 +16055,37 @@ const ROLLBACK_END_STATES = new Set<PlacementAction['state']>([
 const capitalized = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 
 const verdictOf = (action: PlacementAction) => action.verdict as PlacementVerdict | null;
+
+function placementWarningOf(action: PlacementAction): {
+  dedupeKey: string;
+  metricType: MetricType;
+  message: (off: string) => string;
+} | null {
+  if (action.state === 'rollback_blocked') {
+    const why = action.message === null ? '' : `: ${action.message}`;
+    const original = action.kind === 'rollback' ? (action.rollbackOf ?? action.id) : action.id;
+    return {
+      dedupeKey: `placement-rollback-blocked:${original}`,
+      metricType: MetricType.PLACEMENT_ROLLBACK,
+      message: (off) => ROLLED_BACK_SENTENCE.rollback_blocked(off, why),
+    };
+  }
+  const dedupeKey = `placement-verdict:${action.id}`;
+  if (action.state === 'ineffective') {
+    return {
+      dedupeKey,
+      metricType: MetricType.PLACEMENT_ACTION,
+      message: (off) => `${capitalized(off)} ${COMPLETED_SENTENCE.ineffective}`,
+    };
+  }
+  const completed = placementCompletedOf(action);
+  if (completed?.verdict !== 'worse') return null;
+  return {
+    dedupeKey,
+    metricType: MetricType.PLACEMENT_ROLLBACK,
+    message: (off) => `${capitalized(off)} ${COMPLETED_SENTENCE.worse}`,
+  };
+}
 
 function placementCompletedOf(
   action: PlacementAction,
