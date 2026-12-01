@@ -62,6 +62,7 @@ import type {
   PlacementPolicy,
   PlacementModeWrite,
   PlacementSettingsWrite,
+  PlacementPauseWrite,
   KvCacheEngineSample,
   KvCacheFootprintSnapshot,
   KvCacheModelFootprint,
@@ -1743,13 +1744,15 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
           mode TEXT NOT NULL,
           policy TEXT,
           version INTEGER NOT NULL DEFAULT 0,
-          updated_at BIGINT NOT NULL
+          updated_at BIGINT NOT NULL,
+          paused_at BIGINT
         )
       `);
       await client.query(`
         ALTER TABLE placement_policies
           ADD COLUMN IF NOT EXISTS policy TEXT,
-          ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 0
+          ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 0,
+          ADD COLUMN IF NOT EXISTS paused_at BIGINT
       `);
       if (existed.rowCount === 0) {
         await client.query(
@@ -4851,7 +4854,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
   async getPlacementPolicy(connectionId: string): Promise<PlacementPolicy | null> {
     if (!this.pool) throw new Error('Database not initialized');
     const result = await this.pool.query(
-      'SELECT connection_id, mode, policy, version, updated_at FROM placement_policies WHERE connection_id = $1',
+      'SELECT connection_id, mode, policy, version, updated_at, paused_at FROM placement_policies WHERE connection_id = $1',
       [connectionId],
     );
     const row = result.rows[0];
@@ -4861,7 +4864,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
   async listPlacementPolicies(): Promise<PlacementPolicy[]> {
     if (!this.pool) throw new Error('Database not initialized');
     const result = await this.pool.query(
-      'SELECT connection_id, mode, policy, version, updated_at FROM placement_policies ORDER BY connection_id',
+      'SELECT connection_id, mode, policy, version, updated_at, paused_at FROM placement_policies ORDER BY connection_id',
     );
     return result.rows.map((row) => this.placementPolicyFromRow(row));
   }
@@ -4875,6 +4878,9 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       version: Number(row.version),
       updatedAt: Number(row.updated_at),
       ...(invalid ? { invalid } : {}),
+      ...(row.paused_at === null || row.paused_at === undefined
+        ? {}
+        : { pausedAt: Number(row.paused_at) }),
     };
   }
 
@@ -4886,7 +4892,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
        ON CONFLICT (connection_id) DO UPDATE SET
          mode = EXCLUDED.mode,
          updated_at = EXCLUDED.updated_at
-       RETURNING connection_id, mode, policy, version, updated_at`,
+       RETURNING connection_id, mode, policy, version, updated_at, paused_at`,
       [write.connectionId, write.mode, write.updatedAt],
     );
     return this.placementPolicyFromRow(result.rows[0]);
@@ -4908,17 +4914,31 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
                version = 1,
                updated_at = EXCLUDED.updated_at
              WHERE placement_policies.version = 0
-             RETURNING connection_id, mode, policy, version, updated_at`,
+             RETURNING connection_id, mode, policy, version, updated_at, paused_at`,
             [write.connectionId, write.modeIfNew, policy, write.updatedAt],
           )
         : await this.pool.query(
             `UPDATE placement_policies SET policy = $1, version = version + 1, updated_at = $2
              WHERE connection_id = $3 AND version = $4
-             RETURNING connection_id, mode, policy, version, updated_at`,
+             RETURNING connection_id, mode, policy, version, updated_at, paused_at`,
             [policy, write.updatedAt, write.connectionId, expectedVersion],
           );
     const row = result.rows[0];
     return row ? this.placementPolicyFromRow(row) : null;
+  }
+
+  async savePlacementPause(write: PlacementPauseWrite): Promise<PlacementPolicy> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      `INSERT INTO placement_policies (connection_id, mode, updated_at, paused_at)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (connection_id) DO UPDATE SET
+         paused_at = EXCLUDED.paused_at,
+         updated_at = EXCLUDED.updated_at
+       RETURNING connection_id, mode, policy, version, updated_at, paused_at`,
+      [write.connectionId, write.modeIfNew, write.updatedAt, write.pausedAt],
+    );
+    return this.placementPolicyFromRow(result.rows[0]);
   }
 
   async createPlacementAction(

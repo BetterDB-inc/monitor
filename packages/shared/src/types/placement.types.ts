@@ -75,9 +75,17 @@ export interface PlacementPolicy {
   version: number;
   updatedAt: number;
   invalid?: PlacementPolicyInvalid;
+  pausedAt?: number;
 }
 
 export type PlacementModeWrite = Pick<PlacementPolicy, 'connectionId' | 'mode' | 'updatedAt'>;
+
+export interface PlacementPauseWrite {
+  connectionId: string;
+  pausedAt: number | null;
+  updatedAt: number;
+  modeIfNew: PlacementMode;
+}
 
 export interface PlacementSettingsWrite {
   connectionId: string;

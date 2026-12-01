@@ -65,6 +65,7 @@ import type {
   PlacementMode,
   PlacementModeWrite,
   PlacementSettingsWrite,
+  PlacementPauseWrite,
   KvCacheEngineSample,
   KvCacheFootprintSnapshot,
   KvCacheModelFootprint,
@@ -851,6 +852,7 @@ interface PlacementPolicyRow {
   policy: string | null;
   version: number;
   updated_at: number;
+  paused_at: number | null;
 }
 
 export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
@@ -2122,7 +2124,8 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
           mode TEXT NOT NULL,
           policy TEXT,
           version INTEGER NOT NULL DEFAULT 0,
-          updated_at INTEGER NOT NULL
+          updated_at INTEGER NOT NULL,
+          paused_at INTEGER
         );
       `);
       const columns = new Set(
@@ -2133,6 +2136,9 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       if (!columns.has('policy')) db.exec('ALTER TABLE placement_policies ADD COLUMN policy TEXT');
       if (!columns.has('version')) {
         db.exec('ALTER TABLE placement_policies ADD COLUMN version INTEGER NOT NULL DEFAULT 0');
+      }
+      if (!columns.has('paused_at')) {
+        db.exec('ALTER TABLE placement_policies ADD COLUMN paused_at INTEGER');
       }
       if (existedBefore || !this.tableExists('connections')) return;
       this.ensureConnectionsSchema();
@@ -4884,7 +4890,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (!this.db) throw new Error('Database not initialized');
     const rows = this.db
       .prepare(
-        'SELECT connection_id, mode, policy, version, updated_at FROM placement_policies ORDER BY connection_id',
+        'SELECT connection_id, mode, policy, version, updated_at, paused_at FROM placement_policies ORDER BY connection_id',
       )
       .all() as PlacementPolicyRow[];
     return rows.map((row) => this.placementPolicyOfRow(row));
@@ -4894,7 +4900,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (!this.db) throw new Error('Database not initialized');
     const row = this.db
       .prepare(
-        'SELECT connection_id, mode, policy, version, updated_at FROM placement_policies WHERE connection_id = ?',
+        'SELECT connection_id, mode, policy, version, updated_at, paused_at FROM placement_policies WHERE connection_id = ?',
       )
       .get(connectionId) as PlacementPolicyRow | undefined;
     return row ? this.placementPolicyOfRow(row) : null;
@@ -4909,6 +4915,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       version: row.version,
       updatedAt: row.updated_at,
       ...(invalid ? { invalid } : {}),
+      ...(row.paused_at === null || row.paused_at === undefined ? {} : { pausedAt: row.paused_at }),
     };
   }
 
@@ -4945,18 +4952,36 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
                  version = 1,
                  updated_at = excluded.updated_at
                WHERE placement_policies.version = 0
-               RETURNING connection_id, mode, policy, version, updated_at`,
+               RETURNING connection_id, mode, policy, version, updated_at, paused_at`,
             )
             .get(write.connectionId, write.modeIfNew, policy, write.updatedAt)
         : this.db
             .prepare(
               `UPDATE placement_policies SET policy = ?, version = version + 1, updated_at = ?
                WHERE connection_id = ? AND version = ?
-               RETURNING connection_id, mode, policy, version, updated_at`,
+               RETURNING connection_id, mode, policy, version, updated_at, paused_at`,
             )
             .get(policy, write.updatedAt, write.connectionId, expectedVersion)
     ) as PlacementPolicyRow | undefined;
     return row ? this.placementPolicyOfRow(row) : null;
+  }
+
+  async savePlacementPause(write: PlacementPauseWrite): Promise<PlacementPolicy> {
+    if (!this.db) throw new Error('Database not initialized');
+    const row = this.db
+      .prepare(
+        `INSERT INTO placement_policies (connection_id, mode, updated_at, paused_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(connection_id) DO UPDATE SET
+           paused_at = excluded.paused_at,
+           updated_at = excluded.updated_at
+         RETURNING connection_id, mode, policy, version, updated_at, paused_at`,
+      )
+      .get(write.connectionId, write.modeIfNew, write.updatedAt, write.pausedAt) as
+      | PlacementPolicyRow
+      | undefined;
+    if (!row) throw new Error('Placement pause was not saved');
+    return this.placementPolicyOfRow(row);
   }
 
   async createPlacementAction(
