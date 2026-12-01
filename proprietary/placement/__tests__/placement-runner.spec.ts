@@ -2136,6 +2136,24 @@ describe('PlacementRunner', () => {
         ).toEqual(['refused', 'refused']);
       });
 
+      it('keeps backing off when a slow trip breaks the streak of samples', async () => {
+        port.cancelSlotMigrations = async (_connectionId, source) => {
+          port.cancels.push(source.id);
+          now += 3_000;
+          return { status: 'not_sent', message: 'The connection was lost.' };
+        };
+        port.pings.set('t1', 200);
+
+        await guardFor(90);
+
+        expect(
+          audits
+            .filter((each) => each.action === 'placement.action.abort')
+            .map((each) => each.details?.outcome),
+        ).toEqual(['refused']);
+        expect(port.cancels.length).toBeLessThanOrEqual(5);
+      });
+
       it('records the first try of a trip and the try that is accepted, not the refused ones between', async () => {
         let calls = 0;
         port.cancelSlotMigrations = async (_connectionId, source) => {

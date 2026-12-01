@@ -1486,17 +1486,18 @@ export class PlacementRunner implements SlotMoveFollower {
     );
     if (this.stopped) return;
     let slow: { node: GuardedNode; thresholdMs: number } | undefined;
+    let allFast = true;
     nodes.forEach((node, index) => {
       const key = `${seedId} ${node.nodeId}`;
-      this.pings.add(key, now, rtts[index]);
+      const rtt = rtts[index];
+      this.pings.add(key, now, rtt);
       const thresholdMs = guardThresholdMs(entry.action.settingsSnapshot, node.p50Ms);
+      if (rtt === null || rtt > thresholdMs) allFast = false;
       if (!slow && this.pings.tripped(key, thresholdMs, now)) slow = { node, thresholdMs };
     });
     const id = entry.action.id;
-    if (!slow) {
-      this.trips.delete(id);
-      return;
-    }
+    if (allFast) this.trips.delete(id);
+    if (!slow) return;
     const last = this.trips.get(id);
     if (this.tripping.has(id)) return;
     if (last && now - last.at < guardRetryMs(last.attempts)) return;
