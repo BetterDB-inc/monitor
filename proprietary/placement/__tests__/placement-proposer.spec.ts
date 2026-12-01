@@ -472,6 +472,31 @@ describe('PlacementProposer', () => {
     expect((await t.open()).map((action) => action.id)).toEqual(['p2']);
   });
 
+  it('holds a plan the trim cut down to some of the rejected moves', async () => {
+    const t = setup();
+    await t.proposer.proposeFor('seed');
+    await reject(t, 'p1');
+    t.budget.jobsUsed = t.policy.settings.maxMigrationsPerHour - 1;
+
+    t.advance(30_000);
+    await t.proposer.proposeFor('seed');
+
+    expect(await t.open()).toEqual([]);
+    expect(t.proposed).toHaveLength(1);
+  });
+
+  it('holds a plan that moves some rejected slots to the same target', async () => {
+    const t = setup();
+    await t.proposer.proposeFor('seed');
+    await reject(t, 'p1');
+    t.plans.set('seed', [{ ...plan('src', ['t1']), moves: [move('t1', [[5, 14]])] }]);
+
+    t.advance(30_000);
+    await t.proposer.proposeFor('seed');
+
+    expect(await t.open()).toEqual([]);
+  });
+
   it('proposes a changed plan right after a reject', async () => {
     const t = setup();
     await t.proposer.proposeFor('seed');
@@ -642,6 +667,30 @@ describe('trimPlan', () => {
 
     expect(trimmed.medianAfter).toBe(3000);
     expect(trimmed.projection[0].after.ratio).toBe(hotShardRatio(4000, 3000));
+  });
+
+  it('drops the warnings of the targets it trims', () => {
+    const source = plan();
+    const trimmed = trimPlan(
+      {
+        ...source,
+        warnings: [
+          ...source.warnings,
+          { code: 'target_memory', shardId: 't1', memoryShare: 0.9 },
+          { code: 'target_memory', shardId: 't2', memoryShare: 0.9 },
+          { code: 'memory_unknown', shardId: 't2' },
+          { code: 'memory_unlimited', shardId: 't2' },
+        ],
+      },
+      1,
+      1.25,
+    );
+
+    expect(trimmed.warnings).toEqual([
+      { code: 'source_fork', shardId: 'src' },
+      { code: 'fewer_replicas', shardId: 't1' },
+      { code: 'target_memory', shardId: 't1', memoryShare: 0.9 },
+    ]);
   });
 
   it('returns the plan as it is when every move is kept', () => {

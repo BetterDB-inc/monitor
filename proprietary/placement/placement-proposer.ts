@@ -91,6 +91,21 @@ export function sameMoveSet(plan: RebalancePlan, action: PlacementAction): boole
   return ours.length === theirs.length && ours.every((key, index) => key === theirs[index]);
 }
 
+const rangesMeet = (
+  ours: ReadonlyArray<readonly [number, number]>,
+  theirs: ReadonlyArray<readonly [number, number]>,
+) => ours.some(([start, end]) => theirs.some(([from, to]) => start <= to && from <= end));
+
+function sharesMoves(plan: RebalancePlan, action: PlacementAction): boolean {
+  if (action.sourceShardId !== plan.sourceShardId) return false;
+  const theirs = movesOf(action);
+  return plan.moves.some((ours) =>
+    theirs.some(
+      (move) => move.targetShardId === ours.targetShardId && rangesMeet(ours.ranges, move.ranges),
+    ),
+  );
+}
+
 export function trimPlan(plan: RebalancePlan, keep: number, resolveRatio: number): RebalancePlan {
   if (keep >= plan.moves.length) return plan;
   const moves = plan.moves.slice(0, keep);
@@ -140,7 +155,7 @@ export function trimPlan(plan: RebalancePlan, keep: number, resolveRatio: number
     medianAfter,
     effect: source && source.after.ratio <= resolveRatio + SLACK ? 'resolves' : 'headroom',
     warnings: plan.warnings.filter(
-      (warning) => warning.code !== 'fewer_replicas' || kept.has(warning.shardId),
+      (warning) => warning.code === 'source_fork' || kept.has(warning.shardId),
     ),
   };
 }
@@ -239,7 +254,7 @@ export class PlacementProposer {
         held.delete(plan.sourceShardId);
       }
       rejected ??= await this.rejectedSince(seedId, now);
-      if (rejected.some((action) => sameMoveSet(sized.plan, action))) continue;
+      if (rejected.some((action) => sharesMoves(sized.plan, action))) continue;
       const steps = await this.create(seedId, sized.plan, sized.bytesPerKey, policy, now);
       if (steps) held.set(plan.sourceShardId, useOf(steps));
     }

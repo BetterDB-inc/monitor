@@ -137,7 +137,7 @@ const DECISION_COPY: Record<
   reject: {
     title: 'Reject this slot move?',
     description:
-      'Nothing moves. The same moves are not proposed again for 30 minutes; a changed plan can be.',
+      'Nothing moves. For 30 minutes, no plan is proposed that sends any of these slots to the same target.',
     confirm: 'Reject',
     sending: 'Rejecting…',
   },

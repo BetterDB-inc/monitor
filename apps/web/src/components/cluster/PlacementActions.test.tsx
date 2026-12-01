@@ -321,7 +321,7 @@ describe('PlacementActions', () => {
     expect(within(dialog).getByRole('heading', { name: 'Reject this slot move?' })).toBeVisible();
     expect(
       within(dialog).getByText(
-        'Nothing moves. The same moves are not proposed again for 30 minutes; a changed plan can be.',
+        'Nothing moves. For 30 minutes, no plan is proposed that sends any of these slots to the same target.',
       ),
     ).toBeVisible();
     expect(within(dialog).getByRole('list', { name: 'Moves' })).toBeVisible();
