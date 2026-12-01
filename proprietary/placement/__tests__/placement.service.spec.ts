@@ -2552,8 +2552,15 @@ describe('PlacementService in Approve mode', () => {
     expect(anomaly.bytesPerKeyOf).toHaveBeenCalledWith('seed', 'a');
     expect(anomaly.placementActionProposed).toHaveBeenCalledWith('seed', proposal);
 
-    anomaly.placementPlans.mockReturnValue([]);
-    await tick();
-    expect(anomaly.placementPlans).toHaveBeenCalledTimes(1);
+    jest.useFakeTimers({ now: Date.now() + 31_000, doNotFake: ['nextTick', 'setImmediate'] });
+    try {
+      await tick();
+    } finally {
+      jest.useRealTimers();
+    }
+    expect(anomaly.placementPlans).toHaveBeenCalledTimes(2);
+    expect(anomaly.bytesPerKeyOf).toHaveBeenCalledTimes(2);
+    expect(await storage.listOpenPlacementActions()).toEqual([proposal]);
+    expect(anomaly.placementActionProposed).toHaveBeenCalledTimes(1);
   });
 });
