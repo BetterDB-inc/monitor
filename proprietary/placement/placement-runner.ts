@@ -1629,14 +1629,7 @@ export class PlacementRunner implements SlotMoveFollower {
     if (last && now - last.at < guardRetryMs(last.attempts)) return null;
     const attempts = (last?.attempts ?? 0) + 1;
     this.trips.set(id, { at: now, attempts });
-    const handler = this.trip(
-      this.entryOf(seedId, id),
-      step,
-      slow.node,
-      slow.detail,
-      now,
-      attempts === 1,
-    )
+    const handler = this.trip(entry, step, slow.node, slow.detail, now, attempts === 1)
       .then((stored) => {
         if (stored || this.trips.get(id)?.at !== now) return;
         if (last) this.trips.set(id, last);

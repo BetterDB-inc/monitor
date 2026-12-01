@@ -2726,6 +2726,22 @@ describe('PlacementRunner', () => {
         expect(port.tripped).toHaveLength(1);
       });
 
+      it('still trips an action whose cached row is dropped during the PINGs', async () => {
+        port.pings.set('t1', 200);
+        await guardFor(5);
+        const ping = port.pingNode.bind(port);
+        port.pingNode = async (connectionId, nodeId) => {
+          const cache = (one as unknown as { cache: Map<string, Map<string, unknown>> }).cache;
+          for (const entries of cache.values()) entries.delete('action-1');
+          return ping(connectionId, nodeId);
+        };
+
+        await guardFor(1);
+
+        expect(warnings.join('\n')).not.toContain('guard round failed');
+        expect(port.cancels).toEqual(['src']);
+      });
+
       it('cancels nothing when the tripped action ends and another starts on its source during the PINGs', async () => {
         port.pings.set('t1', 200);
         await guardFor(5);
