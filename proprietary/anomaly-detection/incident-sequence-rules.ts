@@ -2,7 +2,13 @@ import {
   RAISE_REPL_BACKLOG_RECOMMENDATION,
   RESYNC_ESCALATION_WINDOW_MS,
 } from './recovery-amplification-detector';
+import { PARTIAL_MEMBERSHIP_MIN_AGE_MS } from './partial-membership';
 import { registerSequenceRule } from './sequence-rules';
+import {
+  TOPOLOGY_DIVERGENCE_DEFAULTS,
+  TOPOLOGY_DIVERGENCE_MEMBERSHIP_MIN_AGE_MS,
+  TOPOLOGY_DIVERGENCE_NODE_TIMEOUT_FALLBACK_MS,
+} from './topology-divergence-monitor';
 import { AnomalyPattern, AnomalySeverity, MetricType } from './types';
 
 const MIN = 60_000;
@@ -13,7 +19,30 @@ export const RESHARD_DIVERGENCE_PRESSURE_MAX_SPAN_MS = 15 * MIN;
 export const RETRY_STORM_MAX_SPAN_MS = 10 * MIN;
 export const BACKLOG_EXHAUSTION_MAX_SPAN_MS = 30 * MIN;
 export const SPLIT_BRAIN_MAX_SPAN_MS = 15 * MIN;
-export const SPLIT_BRAIN_TOPOLOGY_LEAD_MS = 2 * MIN;
+
+/**
+ * Longest minimum age a disagreement waits before it is raised. failure_flags waits for
+ * cluster-node-timeout, taken here at its default. #755 adds role divergence (120s): add its
+ * constant to this list when it lands.
+ */
+const DISAGREEMENT_MAX_MIN_AGE_MS = Math.max(
+  TOPOLOGY_DIVERGENCE_MEMBERSHIP_MIN_AGE_MS,
+  PARTIAL_MEMBERSHIP_MIN_AGE_MS,
+  TOPOLOGY_DIVERGENCE_NODE_TIMEOUT_FALLBACK_MS,
+);
+/** Room for the poll that raises the duplicate primary and the poll that confirms the disagreement. */
+const SPLIT_BRAIN_LEAD_MARGIN_MS = MIN;
+
+/**
+ * How long before the disagreement a duplicate primary may be stamped: it is raised on the first
+ * poll that sees it, while a disagreement is raised only once confirmed (its minimum age, after
+ * minRounds rounds of the divergence poll).
+ */
+export const SPLIT_BRAIN_TOPOLOGY_LEAD_MS =
+  DISAGREEMENT_MAX_MIN_AGE_MS +
+  TOPOLOGY_DIVERGENCE_DEFAULTS.minRounds * TOPOLOGY_DIVERGENCE_DEFAULTS.intervalMs +
+  SPLIT_BRAIN_LEAD_MARGIN_MS;
+
 export const HOT_SHARD_LATENCY_MAX_SPAN_MS = 15 * MIN;
 export const HOT_SHARD_LATENCY_LEAD_MS = 10 * MIN;
 export const MIGRATION_REDIRECTS_MAX_SPAN_MS = 15 * MIN;
@@ -167,7 +196,8 @@ registerSequenceRule({
   directions: { [MetricType.COMMAND_P99]: 'rise', [MetricType.ERROR_REPLIES]: 'rise' },
   maxSpanMs: HOT_SHARD_LATENCY_MAX_SPAN_MS,
   leadMs: { 1: HOT_SHARD_LATENCY_LEAD_MS },
-  diagnosis: 'One shard carried far more load than the others, and tail latency rose with it.',
+  sameShard: true,
+  diagnosis: 'One shard carried far more load than the others, and tail latency rose on that shard.',
   recommendations: [
     'Open the hot shard and review the suggested slot rebalance',
     'If the load sits on a few keys, move it in the application: a slot move will not help',
@@ -184,6 +214,7 @@ registerSequenceRule({
   optionalMetrics: [MetricType.RETRY_AMPLIFICATION],
   directions: { [MetricType.ERROR_REPLIES]: 'rise', [MetricType.COMMAND_P99]: 'rise' },
   maxSpanMs: MIGRATION_REDIRECTS_MAX_SPAN_MS,
+  sameShard: true,
   diagnosis:
     'A slot migration was running when errors or tail latency rose: clients are being redirected (ASK, TRYAGAIN) or waiting on keys being moved.',
   recommendations: [

@@ -5986,6 +5986,13 @@ describe('AnomalyService', () => {
       expect(running()[0].node).toEqual({ nodeId: B.id, address: B.address, role: 'primary' });
     });
 
+    it('keeps the target of a migration as the peer node of its event', async () => {
+      see([job()]);
+      await after(0);
+
+      expect(running()[0].peerNode).toMatchObject({ nodeId: B.id });
+    });
+
     it('opens an info entry for a running migration and closes it when the job ends', async () => {
       see([job()]);
       await after(0);
@@ -20150,6 +20157,32 @@ describe('AnomalyService', () => {
               timestamp: now - MIN,
             },
           ]),
+        }),
+      ]);
+    });
+
+    it('remembers the node and peer node of a step on its boundary', async () => {
+      const now = Date.now();
+      const ctx = { connectionId: 'conn-1', host: 'h', port: 6379 };
+      const node = { nodeId: 'n1', address: '10.0.0.1:6379', role: 'primary' as const, shardId: 's1' };
+      await (service as any).addAnomaly(
+        anomaly({
+          id: 'migration',
+          timestamp: now - MIN,
+          metricType: MetricType.SLOT_MIGRATION,
+          node,
+          peerNode: { nodeId: 'n2', shardId: 's2' },
+        }),
+        ctx,
+      );
+
+      await (service as any).tickIncidentTimelines(now);
+
+      expect((service as any).liveBoundaries[0].members).toEqual([
+        expect.objectContaining({
+          metricType: MetricType.SLOT_MIGRATION,
+          node: { nodeId: 'n1', shardId: 's1' },
+          peerNode: { nodeId: 'n2', shardId: 's2' },
         }),
       ]);
     });

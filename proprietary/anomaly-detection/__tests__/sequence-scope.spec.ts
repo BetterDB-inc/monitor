@@ -1,4 +1,9 @@
-import { IncidentTimelineBuilder, RecoveryProbe, sourceMatches } from '../incident-timeline';
+import {
+  IncidentTimelineBuilder,
+  RecoveryProbe,
+  incidentStartOf,
+  sourceMatches,
+} from '../incident-timeline';
 import '../incident-sequence-rules';
 import { SequenceRule, getSequenceRules } from '../sequence-rules';
 import { AnomalyEvent, AnomalyPattern, AnomalySeverity, AnomalyType, MetricType } from '../types';
@@ -9,11 +14,35 @@ const NODE_A = '10.0.0.1:6379';
 const NODE_B = '10.0.0.2:6379';
 const neverRecovers: RecoveryProbe = () => null;
 
+const ID_A = 'a'.repeat(40);
+const ID_B = 'b'.repeat(40);
+const ID_C = 'c'.repeat(40);
+const ID_REPLICA_A = 'd'.repeat(40);
+const primary = (nodeId: string, shardId?: string) => ({
+  nodeId,
+  address: `10.0.0.${nodeId.charCodeAt(0) - 96}:6379`,
+  role: 'primary' as const,
+  ...(shardId ? { shardId } : {}),
+});
+const ON_A = primary(ID_A);
+const ON_B = primary(ID_B);
+const ON_C = primary(ID_C);
+
 let seq = 0;
 function event(
   metricType: MetricType,
   at: number,
-  { connectionId = 'seed', nodeAddr }: { connectionId?: string; nodeAddr?: string } = {},
+  {
+    connectionId = 'seed',
+    nodeAddr,
+    node = ON_A,
+    peerNode,
+  }: {
+    connectionId?: string;
+    nodeAddr?: string;
+    node?: AnomalyEvent['node'] | null;
+    peerNode?: AnomalyEvent['peerNode'];
+  } = {},
 ): AnomalyEvent {
   seq++;
   return {
@@ -35,6 +64,8 @@ function event(
     resolved: false,
     connectionId,
     ...(nodeAddr ? { nodeAddr } : {}),
+    ...(node ? { node } : {}),
+    ...(peerNode ? { peerNode } : {}),
   };
 }
 
@@ -83,6 +114,46 @@ describe('sequence rule source scope', () => {
       expect(sourceMatches(baseRule, onA, onB)).toBe(true);
       expect(sourceMatches(baseRule, onA, elsewhere)).toBe(true);
     });
+
+    describe('sameShard', () => {
+      const rule = { ...baseRule, sameShard: true };
+      const at = (nodeId: string, shardId?: string) => ({
+        connectionId: 'seed',
+        node: { nodeId, ...(shardId ? { shardId } : {}) },
+      });
+
+      it('takes the same node', () => {
+        expect(sourceMatches(rule, at('a'), at('a'))).toBe(true);
+      });
+
+      it('takes two nodes of one shard id', () => {
+        expect(sourceMatches(rule, at('a', 's1'), at('r', 's1'))).toBe(true);
+      });
+
+      it('takes the peer node of a migration', () => {
+        const migration = { connectionId: 'seed', node: { nodeId: 'a' }, peerNode: { nodeId: 'b' } };
+
+        expect(sourceMatches(rule, migration, at('b'))).toBe(true);
+        expect(sourceMatches(rule, at('b'), migration)).toBe(true);
+      });
+
+      it('refuses nodes with no shard in common', () => {
+        expect(sourceMatches(rule, at('a', 's1'), at('b', 's2'))).toBe(false);
+        expect(sourceMatches(rule, at('a'), at('b'))).toBe(false);
+      });
+
+      it('refuses an event whose node is not known', () => {
+        expect(sourceMatches(rule, at('a'), { connectionId: 'seed' })).toBe(false);
+        expect(sourceMatches(rule, { connectionId: 'seed' }, at('a'))).toBe(false);
+      });
+
+      it('needs the connection too when the rule sets sameConnection', () => {
+        const both = { ...rule, sameConnection: true };
+
+        expect(sourceMatches(both, { ...at('a'), nodeAddr: 'x' }, { ...at('a'), nodeAddr: 'y' })).toBe(false);
+        expect(sourceMatches(both, at('a'), at('a'))).toBe(true);
+      });
+    });
   });
 
   describe('cluster events filed under different connections', () => {
@@ -95,10 +166,10 @@ describe('sequence rule source scope', () => {
       expect(patternsOf(events)).toEqual([AnomalyPattern.SPLIT_BRAIN]);
     });
 
-    it('matches hot_shard_latency from a hot shard on the seed and a P99 rise on a node', () => {
+    it('matches hot_shard_latency from a hot shard on the seed and a P99 rise read by the node itself', () => {
       const events = [
         event(MetricType.HOT_SHARD, 0, { nodeAddr: NODE_A }),
-        event(MetricType.COMMAND_P99, 4 * MIN, { connectionId: 'node-b', nodeAddr: NODE_B }),
+        event(MetricType.COMMAND_P99, 4 * MIN, { connectionId: 'node-a', nodeAddr: NODE_A }),
       ];
 
       expect(patternsOf(events)).toEqual([AnomalyPattern.HOT_SHARD_LATENCY]);
@@ -114,6 +185,136 @@ describe('sequence rule source scope', () => {
 
       expect(incidents).toHaveLength(1);
       expect(incidents[0].sequenceMatches[0].anomalyIds).toEqual(events.map((e) => e.id));
+    });
+  });
+
+  describe('same shard', () => {
+    const hotShard = AnomalyPattern.HOT_SHARD_LATENCY;
+    const redirects = AnomalyPattern.MIGRATION_REDIRECTS;
+    const migration = { node: ON_A, peerNode: { nodeId: ID_B } };
+
+    it('does not match a hot shard and a P99 rise on another shard', () => {
+      const events = [
+        event(MetricType.HOT_SHARD, 0),
+        event(MetricType.COMMAND_P99, MIN, { connectionId: 'node-b', node: ON_B }),
+      ];
+
+      expect(patternsOf(events)).toEqual([]);
+    });
+
+    it('does not join a P99 rise on another shard to a hot shard 9 minutes later', () => {
+      const events = [
+        event(MetricType.COMMAND_P99, 0, { connectionId: 'node-b', node: ON_B }),
+        event(MetricType.HOT_SHARD, 9 * MIN),
+      ];
+
+      expect(patternsOf(events)).not.toContain(hotShard);
+    });
+
+    it('matches a P99 rise on a replica of the hot shard', () => {
+      const events = [
+        event(MetricType.HOT_SHARD, 0, { node: primary(ID_A, 'shard-a') }),
+        event(MetricType.COMMAND_P99, MIN, {
+          connectionId: 'node-a',
+          node: { ...primary(ID_REPLICA_A, 'shard-a'), role: 'replica' },
+        }),
+      ];
+
+      expect(patternsOf(events)).toEqual([hotShard]);
+    });
+
+    it('does not match a P99 rise on a node that is not known', () => {
+      const events = [
+        event(MetricType.HOT_SHARD, 0),
+        event(MetricType.COMMAND_P99, MIN, { node: null }),
+      ];
+
+      expect(patternsOf(events)).toEqual([]);
+    });
+
+    it('leaves out an optional signal from another shard', () => {
+      const events = [
+        event(MetricType.HOT_SHARD, 0),
+        event(MetricType.COMMAND_P99, MIN),
+        event(MetricType.ERROR_REPLIES, 90_000, { connectionId: 'node-b', node: ON_B }),
+      ];
+      const [incident] = incidentsOf(events);
+
+      expect(incident.sequenceMatches[0].anomalyIds).toEqual([events[0].id, events[1].id]);
+    });
+
+    it.each([
+      ['its source', ON_A],
+      ['its target', ON_B],
+    ])('matches migration_redirects from errors on %s', (_, node) => {
+      const events = [
+        event(MetricType.SLOT_MIGRATION, 0, migration),
+        event(MetricType.ERROR_REPLIES, MIN, { connectionId: `node-${node.nodeId[0]}`, node }),
+      ];
+
+      expect(patternsOf(events)).toEqual([redirects]);
+    });
+
+    it('does not match migration_redirects from a P99 rise on a third node', () => {
+      const events = [
+        event(MetricType.SLOT_MIGRATION, 0, migration),
+        event(MetricType.COMMAND_P99, MIN, { connectionId: 'node-c', node: ON_C }),
+      ];
+
+      expect(patternsOf(events)).toEqual([]);
+    });
+
+    it('counts only the source of a migration read back without its peer', () => {
+      const events = [
+        event(MetricType.SLOT_MIGRATION, 0, { node: ON_A }),
+        event(MetricType.COMMAND_P99, MIN, { connectionId: 'node-b', node: ON_B }),
+      ];
+
+      expect(patternsOf(events)).toEqual([]);
+    });
+
+    it('still chains split_brain across shards', () => {
+      const events = [
+        event(MetricType.TOPOLOGY_DIVERGENCE, 0, { node: ON_A }),
+        event(MetricType.CLUSTER_TOPOLOGY, MIN, { node: ON_B }),
+      ];
+
+      expect(patternsOf(events)).toEqual([AnomalyPattern.SPLIT_BRAIN]);
+    });
+
+    describe('once the hot shard has left the event cache', () => {
+      const startAfterEviction = (node: AnomalyEvent['node']) => {
+        const [incident] = new IncidentTimelineBuilder({}, () => 'cluster', getSequenceRules).build(
+          [event(MetricType.COMMAND_P99, 6 * MIN, { connectionId: 'node-x', node })],
+          T0 + 20 * MIN,
+          neverRecovers,
+          [
+            {
+              scopeId: 'cluster',
+              startedAt: T0,
+              anomalyId: 'evicted',
+              members: [
+                {
+                  metricType: MetricType.HOT_SHARD,
+                  connectionId: 'seed',
+                  timestamp: T0,
+                  node: { nodeId: ID_A },
+                },
+              ],
+            },
+          ],
+          new Map([['seed', T0 + MIN]]),
+        );
+        return incidentStartOf(incident.incidentId);
+      };
+
+      it('keeps a P99 rise on its shard in its incident', () => {
+        expect(startAfterEviction(ON_A)).toBe(T0);
+      });
+
+      it('starts a new incident for a P99 rise on another shard', () => {
+        expect(startAfterEviction(ON_B)).toBe(T0 + 6 * MIN);
+      });
     });
   });
 

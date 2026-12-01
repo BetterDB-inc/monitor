@@ -17,6 +17,7 @@ import {
   SPLIT_BRAIN_MAX_SPAN_MS,
   SPLIT_BRAIN_TOPOLOGY_LEAD_MS,
 } from '../incident-sequence-rules';
+import { PARTIAL_MEMBERSHIP_MIN_AGE_MS } from '../partial-membership';
 import { RESYNC_ESCALATION_WINDOW_MS } from '../recovery-amplification-detector';
 import { SequenceRule, getSequenceRules } from '../sequence-rules';
 import { AnomalyEvent, AnomalyPattern, AnomalySeverity, AnomalyType, MetricType } from '../types';
@@ -25,12 +26,16 @@ const T0 = 1_700_000_000_000;
 const MIN = 60_000;
 const neverRecovers: RecoveryProbe = () => null;
 
+const NODE_A = { nodeId: 'a'.repeat(40), address: '10.0.0.1:6379', role: 'primary' as const };
+const NODE_B = { nodeId: 'b'.repeat(40), address: '10.0.0.2:6379', role: 'primary' as const };
+
 let seq = 0;
 function event(
   metricType: MetricType,
   at: number,
   connectionId = 'conn-a',
   anomalyType = AnomalyType.SPIKE,
+  node: AnomalyEvent['node'] = NODE_A,
 ): AnomalyEvent {
   seq++;
   return {
@@ -51,6 +56,7 @@ function event(
     message: 'msg',
     resolved: false,
     connectionId,
+    node,
   };
 }
 
@@ -79,6 +85,7 @@ interface RuleCase {
   spanMs: number;
   lead?: { step: number; ms: number };
   sameConnection: boolean;
+  sameShard?: boolean;
   rising: MetricType[];
 }
 
@@ -170,6 +177,7 @@ const cases: RuleCase[] = [
     spanMs: HOT_SHARD_LATENCY_MAX_SPAN_MS,
     lead: { step: 1, ms: HOT_SHARD_LATENCY_LEAD_MS },
     sameConnection: false,
+    sameShard: true,
     rising: [MetricType.COMMAND_P99, MetricType.ERROR_REPLIES],
   },
   {
@@ -182,6 +190,7 @@ const cases: RuleCase[] = [
     optional: MetricType.RETRY_AMPLIFICATION,
     spanMs: MIGRATION_REDIRECTS_MAX_SPAN_MS,
     sameConnection: false,
+    sameShard: true,
     rising: [MetricType.ERROR_REPLIES, MetricType.COMMAND_P99],
   },
   {
@@ -212,7 +221,7 @@ describe('incident sequence rules', () => {
 
   describe.each(cases)(
     '$pattern',
-    ({ pattern, steps, alternatives, optional, spanMs, lead, sameConnection, rising }) => {
+    ({ pattern, steps, alternatives, optional, spanMs, lead, sameConnection, sameShard, rising }) => {
     const inOrder = (gapMs = MIN) => steps.map((metric, i) => event(metric, i * gapMs));
 
     it('matches its steps in order', () => {
@@ -334,6 +343,23 @@ describe('incident sequence rules', () => {
         const spread = steps.map((metric, i) => event(metric, i * MIN, `conn-${i}`));
 
         expect(patternsOf(spread, pattern, () => 'cluster')).toEqual(sameConnection ? [] : [pattern]);
+      },
+    );
+
+    it('declares the shard scope the table expects', () => {
+      expect(ruleFor(pattern).sameShard ?? false).toBe(sameShard ?? false);
+    });
+
+    it(
+      sameShard
+        ? 'does not chain steps from different shards of the cluster'
+        : 'chains steps from different shards of the cluster',
+      () => {
+        const spread = steps.map((metric, i) =>
+          event(metric, i * MIN, 'conn-a', AnomalyType.SPIKE, i === 0 ? NODE_A : NODE_B),
+        );
+
+        expect(patternsOf(spread, pattern)).toEqual(sameShard ? [] : [pattern]);
       },
     );
   },
@@ -506,6 +532,29 @@ describe('incident sequence rules', () => {
 
   describe('split_brain steps', () => {
     const splitBrain = AnomalyPattern.SPLIT_BRAIN;
+
+    it('derives its lead from the divergence confirmation times', () => {
+      expect(SPLIT_BRAIN_TOPOLOGY_LEAD_MS).toBe(PARTIAL_MEMBERSHIP_MIN_AGE_MS + 3 * 5_000 + MIN);
+      expect(SPLIT_BRAIN_TOPOLOGY_LEAD_MS).toBeLessThan(SPLIT_BRAIN_MAX_SPAN_MS);
+    });
+
+    it('matches a divergence confirmed after a 120 second minimum age', () => {
+      const events = [
+        event(MetricType.CLUSTER_TOPOLOGY, 5_000),
+        event(MetricType.TOPOLOGY_DIVERGENCE, 5_000 + 125_000),
+      ];
+
+      expect(patternsOf(events, splitBrain)).toEqual([splitBrain]);
+    });
+
+    it('does not match a divergence stamped past the lead', () => {
+      const events = [
+        event(MetricType.CLUSTER_TOPOLOGY, 0),
+        event(MetricType.TOPOLOGY_DIVERGENCE, SPLIT_BRAIN_TOPOLOGY_LEAD_MS + 1),
+      ];
+
+      expect(patternsOf(events, splitBrain)).toEqual([]);
+    });
 
     it.each([
       [MetricType.TOPOLOGY_DIVERGENCE, 15_000],

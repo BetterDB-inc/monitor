@@ -104,6 +104,18 @@ describe('sequence rule registry', () => {
     ).toThrow(/supersede itself/);
   });
 
+  it('rejects sameShard on a one-step rule', () => {
+    expect(() =>
+      registry.registerSequenceRule({ ...rule, steps: [[MetricType.OPS_PER_SEC]], sameShard: true }),
+    ).toThrow(/sameShard/);
+  });
+
+  it('accepts sameShard on a two-step rule', () => {
+    registry.registerSequenceRule({ ...rule, sameShard: true });
+
+    expect(registry.getSequenceRules()).toHaveLength(1);
+  });
+
   it('rejects carriesFirstStep on a one-step rule', () => {
     expect(() =>
       registry.registerSequenceRule({ ...rule, steps: [[MetricType.OPS_PER_SEC]], carriesFirstStep: () => true }),

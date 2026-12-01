@@ -271,6 +271,11 @@ export interface AnomalyEvent {
   nodeAddr?: string;
   node?: ClusterNodeRef;
   nodeSubject?: { nodeId: string; address?: string };
+  /**
+   * Another node the event is about besides `node`: the target of a slot migration.
+   * Used to match rules with `sameShard`; not stored with the event.
+   */
+  peerNode?: { nodeId: string; shardId?: string };
   dedupeKey?: string;
   commands?: string[];
   eventSequence?: number;

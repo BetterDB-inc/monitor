@@ -71,17 +71,51 @@ export interface IncidentTimeline {
   };
 }
 
-export type RuleStepEvent = Pick<AnomalyEvent, 'metricType' | 'connectionId' | 'nodeAddr' | 'timestamp'> &
-  Partial<Pick<AnomalyEvent, 'anomalyType' | 'retryTrigger' | 'severity'>>;
+export type ShardIdentity = { nodeId: string; shardId?: string };
 
-type EventSource = Pick<AnomalyEvent, 'connectionId' | 'nodeAddr'>;
+export type RuleStepEvent = Pick<AnomalyEvent, 'metricType' | 'connectionId' | 'nodeAddr' | 'timestamp'> &
+  Partial<Pick<AnomalyEvent, 'anomalyType' | 'retryTrigger' | 'severity'>> & {
+    node?: ShardIdentity;
+    peerNode?: ShardIdentity;
+  };
+
+type ShardSource = { node?: ShardIdentity; peerNode?: ShardIdentity };
+type EventSource = Pick<AnomalyEvent, 'connectionId' | 'nodeAddr'> & ShardSource;
+
+export const shardIdentity = (node: ShardIdentity): ShardIdentity =>
+  node.shardId ? { nodeId: node.nodeId, shardId: node.shardId } : { nodeId: node.nodeId };
+
+function shardKeysOf(event: ShardSource): Set<string> {
+  const keys = new Set<string>();
+  for (const node of [event.node, event.peerNode]) {
+    if (!node) continue;
+    keys.add(`node:${node.nodeId}`);
+    if (node.shardId) keys.add(`shard:${node.shardId}`);
+  }
+  return keys;
+}
+
+/**
+ * Two events are on one shard when they share a node or a shard id. A slot migration counts its
+ * target as well as its source. An event whose node is not known is on no shard.
+ */
+export function sameShard(a: ShardSource, b: ShardSource): boolean {
+  const keys = shardKeysOf(a);
+  if (keys.size === 0) return false;
+  for (const key of shardKeysOf(b)) if (keys.has(key)) return true;
+  return false;
+}
 
 export function sameSource(a: EventSource, b: EventSource): boolean {
   return a.connectionId === b.connectionId && (a.nodeAddr ?? '') === (b.nodeAddr ?? '');
 }
 
-export function sourceMatches(rule: SequenceRule, a: EventSource, b: EventSource): boolean {
-  return !rule.sameConnection || sameSource(a, b);
+export function sourceMatches(
+  rule: Pick<SequenceRule, 'sameConnection' | 'sameShard'>,
+  a: EventSource,
+  b: EventSource,
+): boolean {
+  return (!rule.sameConnection || sameSource(a, b)) && (!rule.sameShard || sameShard(a, b));
 }
 
 function sourceKey(event: EventSource): string {
@@ -173,7 +207,8 @@ export function mergeRuleSteps(
   for (const step of [...known, ...seen]) {
     // Severity is part of the key: one poll can raise a warning and a critical event of one metric.
     const key = `${step.metricType}\u0000${sourceKey(step)}\u0000${step.timestamp}`;
-    steps.set(`${key}\u0000${step.severity ?? ''}`, step);
+    const nodes = `${step.node?.nodeId ?? ''}\u0001${step.peerNode?.nodeId ?? ''}`;
+    steps.set(`${key}\u0000${step.severity ?? ''}\u0000${nodes}`, step);
   }
   return [...steps.values()].sort((a, b) => a.timestamp - b.timestamp);
 }
@@ -673,8 +708,8 @@ export class IncidentTimelineBuilder {
     }
 
     // A dropped step may have no stored severity, and a rule's minimum must see that.
-    type Candidate = Omit<IncidentTimelineEntry, 'severity'> &
-      Pick<RuleStepEvent, 'anomalyType' | 'retryTrigger' | 'severity'>;
+    type Candidate = Omit<IncidentTimelineEntry, 'severity' | 'node'> &
+      Pick<RuleStepEvent, 'anomalyType' | 'retryTrigger' | 'severity' | 'node' | 'peerNode'>;
     const dropped = prefix.map(
       (step): Candidate => ({
         anomalyId: '',
@@ -685,6 +720,8 @@ export class IncidentTimelineBuilder {
         ...(step.anomalyType ? { anomalyType: step.anomalyType } : {}),
         ...(step.retryTrigger ? { retryTrigger: step.retryTrigger } : {}),
         ...(step.severity ? { severity: step.severity } : {}),
+        ...(step.node ? { node: step.node } : {}),
+        ...(step.peerNode ? { peerNode: step.peerNode } : {}),
         message: '',
         recoveredAt: null,
         recoveryState: 'open',
@@ -695,6 +732,7 @@ export class IncidentTimelineBuilder {
         ...entry,
         anomalyType: events[i].anomalyType,
         ...(events[i].retryTrigger ? { retryTrigger: events[i].retryTrigger } : {}),
+        ...(events[i].peerNode ? { peerNode: events[i].peerNode } : {}),
       }),
     );
     const candidates = [...dropped, ...typed].sort((a, b) => a.timestamp - b.timestamp);

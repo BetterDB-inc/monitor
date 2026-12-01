@@ -1702,6 +1702,13 @@ describe('IncidentTimelineBuilder', () => {
       ]);
     });
 
+    it('keeps two steps of one metric raised in one poll on different nodes', () => {
+      const onA = { ...step(MetricType.SLOT_MIGRATION, 1), node: { nodeId: 'a' } };
+      const onB = { ...step(MetricType.SLOT_MIGRATION, 1), node: { nodeId: 'b' } };
+
+      expect(mergeRuleSteps([onA], [onA, onB])).toEqual([onA, onB]);
+    });
+
     it('keeps both severities of a metric raised twice in one poll', () => {
       const critical = { ...step(MetricType.CLUSTER_TOPOLOGY, 1), severity: AnomalySeverity.CRITICAL };
       const warning = { ...step(MetricType.CLUSTER_TOPOLOGY, 1), severity: AnomalySeverity.WARNING };

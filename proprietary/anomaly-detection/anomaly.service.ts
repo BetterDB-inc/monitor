@@ -70,6 +70,7 @@ import {
   incidentStartOf,
   signalKey,
   mergeRuleSteps,
+  shardIdentity,
 } from './incident-timeline';
 import { getSequenceRules } from './sequence-rules';
 import './incident-sequence-rules';
@@ -9773,6 +9774,7 @@ export class AnomalyService
       resolved: false,
       connectionId,
       nodeSubject: { nodeId: finding.sourceNodeId, address: finding.sourceAddress },
+      peerNode: { nodeId: finding.targetNodeId },
     };
   }
 
@@ -10340,6 +10342,11 @@ export class AnomalyService
   private stampNode(anomaly: AnomalyEvent, connectionId: string | undefined, readBy = connectionId): void {
     const node = connectionId ? this.nodeInClusterView(anomaly, connectionId, readBy) : anomaly.node;
     if (node) anomaly.node = node;
+    if (anomaly.peerNode && !anomaly.peerNode.shardId && readBy) {
+      const directory = this.clusterNodeViews.view(this.nodeViewKeyOf(readBy))?.directory;
+      const peer = resolveNodeRef(directory, { nodeId: anomaly.peerNode.nodeId });
+      if (peer?.shardId) anomaly.peerNode = { ...anomaly.peerNode, shardId: peer.shardId };
+    }
     delete anomaly.nodeSubject;
   }
 
@@ -11270,6 +11277,8 @@ export class AnomalyService
           connectionId,
           nodeAddr,
           timestamp,
+          node,
+          peerNode,
         } = event;
         return [
           {
@@ -11280,6 +11289,8 @@ export class AnomalyService
             connectionId,
             ...(nodeAddr ? { nodeAddr } : {}),
             timestamp,
+            ...(node ? { node: shardIdentity(node) } : {}),
+            ...(peerNode ? { peerNode: shardIdentity(peerNode) } : {}),
           },
         ];
       });

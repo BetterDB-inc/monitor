@@ -19,6 +19,12 @@ export interface SequenceRule {
   maxSpanMs: number;
   leadMs?: Readonly<Record<number, number>>;
   sameConnection?: boolean;
+  /**
+   * Every later step and optional signal must be on a shard of the first-step event: the same node,
+   * the same shard id, or for a slot migration its source or target. Events whose node is not known
+   * never count.
+   */
+  sameShard?: boolean;
   carriesFirstStep?: (event: StepEvidence) => boolean;
   supersedes?: readonly AnomalyPattern[];
   /** Replaced whenever this rule matches in the same incident, with or without a shared step. */
@@ -65,6 +71,9 @@ export function registerSequenceRule(rule: SequenceRule): void {
         `Sequence rule ${rule.pattern} sets a minimum severity on ${metric}, which it does not use`,
       );
     }
+  }
+  if (rule.sameShard && rule.steps.length < 2) {
+    throw new Error(`Sequence rule ${rule.pattern} needs a later step to use sameShard`);
   }
   if (rule.carriesFirstStep && rule.steps.length < 2) {
     throw new Error(`Sequence rule ${rule.pattern} needs a second step to carry its first step`);
