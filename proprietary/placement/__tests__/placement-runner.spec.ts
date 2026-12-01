@@ -2113,6 +2113,29 @@ describe('PlacementRunner', () => {
         expect(port.tripped).toHaveLength(1);
       });
 
+      it('starts the back-off over and records the first try again when the node slows down anew', async () => {
+        const started = now;
+        const tries: number[] = [];
+        port.cancelSlotMigrations = async (_connectionId, source) => {
+          port.cancels.push(source.id);
+          tries.push((now - started) / 1_000);
+          return { status: 'not_sent', message: 'The connection was lost.' };
+        };
+        port.pings.set('t1', 200);
+        await guardFor(26);
+        port.pings.set('t1', 1);
+        await guardFor(2);
+        port.pings.set('t1', 200);
+        await guardFor(6);
+
+        expect(tries).toEqual([5, 10, 20, 33]);
+        expect(
+          audits
+            .filter((each) => each.action === 'placement.action.abort')
+            .map((each) => each.details?.outcome),
+        ).toEqual(['refused', 'refused']);
+      });
+
       it('records the first try of a trip and the try that is accepted, not the refused ones between', async () => {
         let calls = 0;
         port.cancelSlotMigrations = async (_connectionId, source) => {

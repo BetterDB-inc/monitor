@@ -1493,8 +1493,12 @@ export class PlacementRunner implements SlotMoveFollower {
       if (!slow && this.pings.tripped(key, thresholdMs, now)) slow = { node, thresholdMs };
     });
     const id = entry.action.id;
+    if (!slow) {
+      this.trips.delete(id);
+      return;
+    }
     const last = this.trips.get(id);
-    if (!slow || this.tripping.has(id)) return;
+    if (this.tripping.has(id)) return;
     if (last && now - last.at < guardRetryMs(last.attempts)) return;
     const attempts = (last?.attempts ?? 0) + 1;
     this.trips.set(id, { at: now, attempts });
