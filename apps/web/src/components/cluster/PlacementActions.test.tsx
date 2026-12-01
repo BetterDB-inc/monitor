@@ -368,6 +368,25 @@ describe('PlacementActions', () => {
     await waitFor(() => expect(api.listActions).toHaveBeenCalled());
   });
 
+  it.each([
+    ['no_plan', 'The hot shard has no plan any more, so this proposal ended.'],
+    ['slots_moved', 'The hot shard no longer owns these slots, so this proposal ended.'],
+    ['source_unhealthy', 'The hot shard is not a healthy primary now, so this proposal ended.'],
+    ['target_unhealthy', 'A target shard is not a healthy primary now, so this proposal ended.'],
+    [
+      'policy_excludes',
+      'The placement policy now excludes a shard or a slot of this proposal, so it ended.',
+    ],
+  ])('explains a proposal the recheck ended with %s', async (reason, text) => {
+    api.approveAction.mockRejectedValue(new ApiError('Conflict', 409, { reason }));
+    await show([action()]);
+
+    const dialog = await openDialog('Approve');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Approve' }));
+
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(text);
+  });
+
   it('shows the message of a server that refused the move', async () => {
     api.approveAction.mockRejectedValue(
       new ApiError('Bad Gateway', 502, { message: 'ERR slot 5 is migrating' }),

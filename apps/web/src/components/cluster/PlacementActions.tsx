@@ -6,14 +6,14 @@ import type {
   PlacementMaintenanceWindow,
   PlacementSettings,
 } from '@betterdb/shared';
-import { ApiError } from '../../api/client';
 import { useCanMutate } from '../../hooks/useCanMutate';
 import { placementPlanOf, usePlacementActions, usePlacementPause } from '../../hooks/usePlacement';
 import { formatBytes } from '../../lib/utils';
-import type { RebalanceExecutionBlocker, RebalancePlan } from '../../types/anomaly';
+import type { RebalancePlan } from '../../types/anomaly';
 import type { DiscoveredNode } from '../../types/cluster';
 import { describeMove, describeWarning } from '../anomalies/RebalanceSuggestion';
-import { REBALANCE_BLOCKED, formatRatio } from '../anomalies/anomaly-display';
+import { refusalOf } from '../anomalies/placement-refusal';
+import { formatRatio } from '../anomalies/anomaly-display';
 import { Button } from '../ui/button';
 import {
   Dialog,
@@ -42,6 +42,12 @@ const REFUSED: Record<string, string> = {
   not_proposed: 'This proposal is no longer open.',
   not_running: 'This move is not running any more.',
   foreign_job: 'Another slot migration runs on the hot shard, so BetterDB does not cancel it.',
+  no_plan: 'The hot shard has no plan any more, so this proposal ended.',
+  slots_moved: 'The hot shard no longer owns these slots, so this proposal ended.',
+  source_unhealthy: 'The hot shard is not a healthy primary now, so this proposal ended.',
+  target_unhealthy: 'A target shard is not a healthy primary now, so this proposal ended.',
+  policy_excludes:
+    'The placement policy now excludes a shard or a slot of this proposal, so it ended.',
 };
 
 export function clockTime(at: number): string {
@@ -52,22 +58,7 @@ export function clockTime(at: number): string {
 }
 
 function refusal(err: unknown): string {
-  if (!(err instanceof ApiError)) return err instanceof Error ? err.message : String(err);
-  const payload = (err.payload ?? {}) as {
-    reason?: string;
-    blockedBy?: string;
-    blockers?: PlacementBlocker[];
-    message?: string;
-  };
-  if (payload.blockers?.length) {
-    return `Waits for: ${payload.blockers.map((blocker) => blocker.detail).join(' ')}`;
-  }
-  return (
-    (payload.reason && REFUSED[payload.reason]) ||
-    (payload.blockedBy && REBALANCE_BLOCKED[payload.blockedBy as RebalanceExecutionBlocker]) ||
-    payload.message ||
-    err.message
-  );
+  return refusalOf(err, REFUSED).message;
 }
 
 function sourceAddr(plan: RebalancePlan): string {

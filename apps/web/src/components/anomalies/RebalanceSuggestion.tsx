@@ -1,13 +1,8 @@
 import { useState } from 'react';
 import { Check, Copy } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
-import {
-  displayKeyName,
-  type PlacementBlocker,
-  type PlacementGateResult,
-  type PlacementMode,
-} from '@betterdb/shared';
-import { ApiError } from '../../api/client';
+import { displayKeyName, type PlacementGateResult, type PlacementMode } from '@betterdb/shared';
+import { refusalOf, type Refusal } from './placement-refusal';
 import { metricsApi } from '../../api/metrics';
 import { useCanMutate } from '../../hooks/useCanMutate';
 import { useOpenHotShards } from '../../hooks/useOpenHotShards';
@@ -17,7 +12,6 @@ import type {
   HashTagAdvice,
   HotShardDetail,
   RebalanceCommand,
-  RebalanceExecutionBlocker,
   RebalanceMove,
   RebalanceNoPlan,
   RebalanceNoPlanReason,
@@ -287,34 +281,8 @@ const REFUSED: Record<RebalanceRecheckFailure | 'plan_changed' | 'no_plan', stri
     'The placement policy now excludes a shard or a slot of this suggestion. A new suggestion follows.',
 };
 
-interface Refusal {
-  message: string;
-  waitedFor?: string;
-}
-
 function refusal(err: unknown): Refusal {
-  if (!(err instanceof ApiError)) {
-    return { message: err instanceof Error ? err.message : String(err) };
-  }
-  const payload = (err.payload ?? {}) as {
-    reason?: string;
-    blockedBy?: string;
-    message?: string;
-    blockers?: PlacementBlocker[];
-  };
-  const reason = payload.reason as keyof typeof REFUSED | undefined;
-  const blockedBy = payload.blockedBy as RebalanceExecutionBlocker | undefined;
-  if (blockedBy === 'gate' && payload.blockers?.length) {
-    const waitedFor = payload.blockers.map((blocker) => blocker.detail).join(' ');
-    return { message: `Waits for: ${waitedFor}`, waitedFor };
-  }
-  return {
-    message:
-      (reason && REFUSED[reason]) ||
-      (blockedBy && REBALANCE_BLOCKED[blockedBy]) ||
-      payload.message ||
-      err.message,
-  };
+  return refusalOf(err, REFUSED);
 }
 
 function GateWarnings({ gate }: { gate: PlacementGateResult | undefined }) {
