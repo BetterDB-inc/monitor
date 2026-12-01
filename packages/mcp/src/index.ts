@@ -872,7 +872,7 @@ server.tool(
 
 server.tool(
   'reject_placement_action',
-  "Reject a proposed slot move so it is not offered again for this plan. Nothing moves. Needs an admin token when sign-in is on, and it is recorded with your token's user.",
+  "Reject a proposed slot move. Nothing moves, and the same moves are not proposed again for 30 minutes; a changed plan can be. Needs an admin token when sign-in is on, and it is recorded with your token's user.",
   {
     action_id: z.string().min(1).describe('The `id` of the proposed action'),
     instanceId: z.string().optional().describe('Optional instance ID override'),

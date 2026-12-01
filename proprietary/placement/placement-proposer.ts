@@ -1,16 +1,16 @@
-import type {
-  PlacementAction,
-  PlacementMode,
-  PlacementPolicyInvalid,
-  PlacementSettings,
-  PlacementStep,
-  PlacementTriggerRead,
+import {
+  type PlacementAction,
+  type PlacementMode,
+  type PlacementPolicyInvalid,
+  type PlacementSettings,
+  type PlacementStep,
+  type PlacementTriggerRead,
 } from '@betterdb/shared';
 import type { StoragePort } from '@app/common/interfaces/storage-port.interface';
 import type { RebalancePlan, RebalanceProjection } from '../anomaly-detection/rebalance-planner';
 import { hotShardRatio } from '../anomaly-detection/hot-shard-detector';
 import { median } from '../latency-regression/regression-detector';
-import { sameMoves } from '../anomaly-detection/slot-rebalance-run';
+import { rangeKey } from '../anomaly-detection/slot-rebalance-run';
 import { placementMoveTooBig } from './placement-gate';
 import { PLACEMENT_PROPOSAL_TTL_MS, stepsOf } from './placement-steps';
 
@@ -24,9 +24,10 @@ export interface PlacementProposalPolicy {
 
 export type PlacementProposerStore = Pick<
   StoragePort,
-  | 'createPlacementAction'
+  | 'createPlacementProposal'
   | 'getPlacementAction'
   | 'listOpenPlacementActions'
+  | 'listPlacementActions'
   | 'listPlacementPolicies'
   | 'transitionPlacementAction'
   | 'updatePlacementStep'
@@ -54,8 +55,20 @@ const SLACK = 1e-6;
 
 const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
+const REJECTED_HOLD_MS = 30 * 60_000;
+const REJECTED_READ = 100;
+
 const movesOf = (action: PlacementAction): RebalancePlan['moves'] =>
   (action.plan as Partial<RebalancePlan> | null)?.moves ?? [];
+
+const moveKeys = (moves: RebalancePlan['moves']) =>
+  moves.map((move) => `${move.targetShardId} ${rangeKey(move.ranges)}`).sort();
+
+export function sameMoveSet(plan: RebalancePlan, action: PlacementAction): boolean {
+  const ours = moveKeys(plan.moves);
+  const theirs = moveKeys(movesOf(action));
+  return ours.length === theirs.length && ours.every((key, index) => key === theirs[index]);
+}
 
 export function trimPlan(plan: RebalancePlan, keep: number, resolveRatio: number): RebalancePlan {
   if (keep >= plan.moves.length) return plan;
@@ -111,6 +124,7 @@ export class PlacementProposer {
   private readonly now: () => number;
   private readonly newId: () => string;
   private readonly warn: (message: string) => void;
+  private readonly made = new Map<string, string>();
 
   constructor(private readonly deps: PlacementProposerDeps) {
     this.store = deps.store;
@@ -150,10 +164,16 @@ export class PlacementProposer {
   async proposeFor(seedId: string): Promise<void> {
     const now = this.now();
     const open: PlacementAction[] = [];
+    const busy = new Set<string>();
     for (const action of await this.store.listOpenPlacementActions()) {
-      if (action.connectionId !== seedId || action.state !== 'proposed') continue;
-      if (now - action.createdAt >= PLACEMENT_PROPOSAL_TTL_MS) await this.expire(action, TIMED_OUT);
-      else open.push(action);
+      if (action.connectionId !== seedId) continue;
+      if (action.state !== 'proposed') busy.add(action.sourceShardId);
+      else if (now - action.createdAt >= PLACEMENT_PROPOSAL_TTL_MS) {
+        await this.expire(action, TIMED_OUT);
+      } else open.push(action);
+    }
+    for (const [id, madeFor] of this.made) {
+      if (madeFor === seedId && !open.some((action) => action.id === id)) this.made.delete(id);
     }
     const policy = await this.deps.policyOf(seedId);
     if (policy.mode !== 'approve') {
@@ -163,7 +183,10 @@ export class PlacementProposer {
     if (policy.paused || (policy.invalid && !policy.invalid.exclusionsReadable)) return;
     const { settings } = policy;
     let budget: { jobsUsed: number; bytesUsed: number } | null = null;
+    let rejected: PlacementAction[] | null = null;
     for (const plan of this.deps.plansOf(seedId)) {
+      if (busy.has(plan.sourceShardId)) continue;
+      if (plan.execution?.blockedBy === 'migration_running') continue;
       if (settings.excludedShardIds.includes(plan.sourceShardId)) continue;
       if (this.deps.triggerOf(seedId, plan.sourceShardId)?.state !== 'over') continue;
       budget ??= await this.deps.budgetOf(seedId);
@@ -171,11 +194,24 @@ export class PlacementProposer {
       if (!sized) continue;
       const existing = open.find((action) => action.sourceShardId === plan.sourceShardId);
       if (existing) {
-        if (sameMoves(sized.plan, movesOf(existing))) continue;
+        if (sameMoveSet(sized.plan, existing) || !this.made.has(existing.id)) continue;
         if (!(await this.expire(existing, PLAN_CHANGED))) continue;
       }
+      rejected ??= await this.rejectedSince(seedId, now);
+      if (rejected.some((action) => sameMoveSet(sized.plan, action))) continue;
       await this.create(seedId, sized.plan, sized.bytesPerKey, policy, now);
     }
+  }
+
+  private async rejectedSince(seedId: string, now: number): Promise<PlacementAction[]> {
+    const page = await this.store.listPlacementActions(seedId, {
+      states: ['rejected'],
+      from: now - REJECTED_HOLD_MS - PLACEMENT_PROPOSAL_TTL_MS,
+      limit: REJECTED_READ,
+    });
+    return page.items.filter(
+      (action) => now - (action.endedAt ?? action.createdAt) < REJECTED_HOLD_MS,
+    );
   }
 
   private async sized(
@@ -246,7 +282,9 @@ export class PlacementProposer {
       anomalyEventIds: [],
       message: null,
     };
-    const created = await this.store.createPlacementAction(action, steps);
+    const created = await this.store.createPlacementProposal(action, steps);
+    if (!created) return;
+    this.made.set(created.id, seedId);
     this.deps.proposed?.(created, steps);
   }
 
@@ -256,6 +294,7 @@ export class PlacementProposer {
       message,
     });
     if (!expired) return false;
+    this.made.delete(action.id);
     await cancelPlannedSteps(this.store, action.id, NOT_SENT, this.now());
     return true;
   }

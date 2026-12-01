@@ -110,6 +110,7 @@ function setup() {
     policy,
     proposed,
     advance: (ms: number) => (now += ms),
+    clock: () => now,
     setBytesPerKey: (value: number | null) => (bytesPerKey = value),
     setSettings: (settings: Partial<PlacementSettings>) =>
       (policy.settings = { ...policy.settings, ...settings }),
@@ -267,6 +268,145 @@ describe('PlacementProposer', () => {
     expect((await t.store.getPlacementAction('p1'))?.action.message).toBe(
       'The cluster left Approve mode.',
     );
+  });
+
+  const reversed = (source = plan()): RebalancePlan => ({
+    ...source,
+    moves: [...source.moves].reverse(),
+  });
+
+  const reject = (t: ReturnType<typeof setup>, id: string) =>
+    t.store.transitionPlacementAction(id, ['proposed'], { state: 'rejected', endedAt: t.clock() });
+
+  it('does not propose the moves a person rejected again for 30 minutes', async () => {
+    const t = setup();
+    await t.proposer.proposeFor('seed');
+    await reject(t, 'p1');
+
+    t.advance(30_000);
+    await t.proposer.proposeFor('seed');
+    t.plans.set('seed', [reversed()]);
+    t.advance(PLACEMENT_PROPOSAL_TTL_MS - 30_001);
+    await t.proposer.proposeFor('seed');
+    expect(await t.open()).toEqual([]);
+    expect(t.proposed).toHaveLength(1);
+
+    t.advance(1);
+    await t.proposer.proposeFor('seed');
+    expect((await t.open()).map((action) => action.id)).toEqual(['p2']);
+  });
+
+  it('proposes a changed plan right after a reject', async () => {
+    const t = setup();
+    await t.proposer.proposeFor('seed');
+    await reject(t, 'p1');
+    t.plans.set('seed', [plan('src', ['t3'])]);
+
+    t.advance(30_000);
+    await t.proposer.proposeFor('seed');
+
+    expect((await t.open()).map((action) => action.id)).toEqual(['p2']);
+  });
+
+  it.each(['approved', 'running', 'verifying', 'aborted_pending'] as const)(
+    'proposes nothing for a source whose action is %s, and proposes again once it ends',
+    async (state) => {
+      const t = setup();
+      await t.proposer.proposeFor('seed');
+      const path = {
+        approved: ['approved'],
+        running: ['approved', 'running'],
+        verifying: ['approved', 'running', 'verifying'],
+        aborted_pending: ['approved', 'running', 'aborted_pending'],
+      }[state];
+      let from = 'proposed';
+      for (const next of path) {
+        await t.store.transitionPlacementAction('p1', [from as never], { state: next as never });
+        from = next;
+      }
+      t.plans.set('seed', [plan('src', ['t3'])]);
+
+      t.advance(30_000);
+      await t.proposer.proposeFor('seed');
+      expect(t.proposed).toHaveLength(1);
+
+      await t.store.transitionPlacementAction('p1', [state], { state: 'aborted' });
+      t.advance(30_000);
+      await t.proposer.proposeFor('seed');
+      expect((await t.open()).map((action) => action.id)).toEqual(['p2']);
+    },
+  );
+
+  it('proposes nothing while a slot migration runs on the cluster', async () => {
+    const t = setup();
+    t.plans.set('seed', [
+      { ...plan(), execution: { available: false, blockedBy: 'migration_running' } },
+    ]);
+
+    await t.proposer.proposeFor('seed');
+
+    expect(t.proposed).toEqual([]);
+  });
+
+  const monitor = (t: ReturnType<typeof setup>, plans: () => RebalancePlan[], prefix: string) => {
+    let ids = 0;
+    return new PlacementProposer({
+      store: t.store,
+      plansOf: plans,
+      triggerOf: () => over(),
+      policyOf: async () => t.policy,
+      budgetOf: async () => ({ jobsUsed: 0, bytesUsed: 0 }),
+      bytesPerKeyOf: async () => 50,
+      knows: () => true,
+      proposed: (action, steps) => t.proposed.push({ action, steps }),
+      now: t.clock,
+      newId: () => `${prefix}${++ids}`,
+    });
+  };
+
+  it('proposes once when two monitors propose together', async () => {
+    const t = setup();
+    const a = monitor(t, () => [plan()], 'a');
+    const b = monitor(t, () => [plan()], 'b');
+
+    await Promise.all([a.proposeFor('seed'), b.proposeFor('seed')]);
+
+    expect(await t.open()).toHaveLength(1);
+    expect(t.proposed).toHaveLength(1);
+  });
+
+  it('keeps a proposal whose moves differ from the plan only in target order', async () => {
+    const t = setup();
+    const a = monitor(t, () => [plan()], 'a');
+    const b = monitor(t, () => [reversed()], 'b');
+
+    for (let round = 0; round < 4; round += 1) {
+      await a.proposeFor('seed');
+      await b.proposeFor('seed');
+      t.advance(30_000);
+    }
+
+    expect((await t.open()).map((action) => action.id)).toEqual(['a1']);
+    expect(t.proposed).toHaveLength(1);
+  });
+
+  it('leaves the proposal of another monitor whose plan differs, and replaces its own', async () => {
+    const t = setup();
+    let ownPlan = plan();
+    const a = monitor(t, () => [ownPlan], 'a');
+    const b = monitor(t, () => [plan('src', ['t3'])], 'b');
+
+    for (let round = 0; round < 4; round += 1) {
+      await a.proposeFor('seed');
+      await b.proposeFor('seed');
+      t.advance(30_000);
+    }
+    expect((await t.open()).map((action) => action.id)).toEqual(['a1']);
+    expect(t.proposed).toHaveLength(1);
+
+    ownPlan = plan('src', ['t2']);
+    await a.proposeFor('seed');
+    expect((await t.open()).map((action) => action.id)).toEqual(['a2']);
   });
 });
 

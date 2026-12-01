@@ -163,7 +163,7 @@ export function executionBlocker(
   return undefined;
 }
 
-const rangeKey = (ranges: ReadonlyArray<readonly [number, number]>) =>
+export const rangeKey = (ranges: ReadonlyArray<readonly [number, number]>) =>
   ranges.map(([start, end]) => `${start}-${end}`).join(',');
 
 export function sameMoves(plan: RebalancePlan, confirmed: readonly ConfirmedMove[]): boolean {

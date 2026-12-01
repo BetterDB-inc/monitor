@@ -292,6 +292,11 @@ describe('PlacementActions', () => {
 
     const dialog = await openDialog('Reject');
     expect(within(dialog).getByRole('heading', { name: 'Reject this slot move?' })).toBeVisible();
+    expect(
+      within(dialog).getByText(
+        'Nothing moves. The same moves are not proposed again for 30 minutes; a changed plan can be.',
+      ),
+    ).toBeVisible();
     expect(within(dialog).getByRole('list', { name: 'Moves' })).toBeVisible();
     expect(within(dialog).getByRole('list', { name: 'Warnings' })).toBeVisible();
     expect(within(dialog).getByRole('list', { name: 'Unwatched nodes' })).toBeVisible();
