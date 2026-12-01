@@ -7,6 +7,7 @@ export const PLACEMENT_GUARD_PING_TIMEOUT_MS = 900;
 export const PLACEMENT_GUARD_TRIP_MS = 5_000;
 export const PLACEMENT_GUARD_BASELINE_FACTOR = 3;
 export const PLACEMENT_GUARD_RETRY_MAX_MS = 60_000;
+export const PLACEMENT_GUARD_MIN_SAMPLES = 4;
 
 const KEPT_MS = 2 * PLACEMENT_GUARD_TRIP_MS;
 
@@ -116,7 +117,7 @@ export class PingWindow {
     const samples = this.samples.get(nodeId) ?? [];
     const over = (sample: PingSample) => sample.rttMs === null || sample.rttMs > thresholdMs;
     const recent = samples.filter((sample) => now - sample.at <= PLACEMENT_GUARD_TRIP_MS);
-    if (recent.length === 0 || !recent.every(over)) return false;
+    if (recent.length < PLACEMENT_GUARD_MIN_SAMPLES || !recent.every(over)) return false;
     let start = samples.length;
     while (start > 0 && over(samples[start - 1])) start -= 1;
     const streakStart = samples[start];

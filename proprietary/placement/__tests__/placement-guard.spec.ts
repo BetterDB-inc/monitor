@@ -65,6 +65,23 @@ describe('PingWindow', () => {
     expect(window.tripped('n1', 50, 5_000)).toBe(true);
   });
 
+  it('does not trip on one fresh slow reply after a gap in the samples', () => {
+    const window = new PingWindow();
+    window.add('n1', 0, 200);
+    window.add('n1', 9_000, 200);
+
+    expect(window.tripped('n1', 50, 9_000)).toBe(false);
+  });
+
+  it('needs 4 replies in the last 5 seconds, all over the threshold', () => {
+    const window = new PingWindow();
+    for (const at of [0, 2_000, 4_000, 6_000]) window.add('n1', at, 200);
+
+    expect(window.tripped('n1', 50, 6_000)).toBe(false);
+    window.add('n1', 7_000, 200);
+    expect(window.tripped('n1', 50, 7_000)).toBe(true);
+  });
+
   it('counts a missing reply as over the threshold', () => {
     const window = new PingWindow();
     slowFor(window, 'n1', 5, null);
