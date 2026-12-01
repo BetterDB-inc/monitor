@@ -139,7 +139,7 @@ const CANCEL_STATUS: Record<PlacementActionCancelResult['status'], number> = {
 };
 
 const NOT_APPROVE_MODE: PlacementBlocker = {
-  kind: 'paused',
+  kind: 'mode',
   scope: 'cluster',
   detail: 'Approving needs the cluster in Approve mode.',
 };
@@ -157,7 +157,7 @@ const OBSERVE_MODE: PlacementGateResult = {
   allowed: false,
   blockers: [
     {
-      kind: 'paused',
+      kind: 'mode',
       scope: 'cluster',
       detail: 'Slot moves are off while the cluster is in Observe mode.',
     },

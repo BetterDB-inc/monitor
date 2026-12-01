@@ -197,6 +197,7 @@ export type PlacementBlockerKind =
   | 'ghost_membership'
   | 'budget'
   | 'paused'
+  | 'mode'
   | 'unsupported'
   | 'failover'
   | 'fork'

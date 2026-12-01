@@ -1177,7 +1177,7 @@ describe('PlacementService', () => {
             allowed: false,
             blockers: [
               expect.objectContaining({
-                kind: 'paused',
+                kind: 'mode',
                 detail: 'Slot moves are off while the cluster is in Observe mode.',
               }),
             ],
@@ -2428,7 +2428,9 @@ describe('PlacementService in Approve mode', () => {
     await expect(service.approveAction('seed', 'p1', moves, request)).resolves.toMatchObject({
       status: 'blocked',
       blockedBy: 'gate',
-      blockers: [expect.objectContaining({ kind: 'paused' })],
+      blockers: [
+        { kind: 'mode', scope: 'cluster', detail: 'Approving needs the cluster in Approve mode.' },
+      ],
     });
     expect(runner.approve).not.toHaveBeenCalled();
   });
