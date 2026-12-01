@@ -4220,6 +4220,36 @@ describe('PlacementRunner', () => {
         expect((await stored()).state).toBe('rollback_failed');
       });
 
+      it('ends rollback_failed when a range it moves back left its node since', async () => {
+        await verifyWorse();
+        port.report = {
+          jobViews: [
+            { jobName: 'job-r1', sourceNodeId: 't1', targetNodeId: 'src', slotRange: '0-9' },
+          ],
+          finishedJobs: [],
+          failed: [],
+        };
+        now += 1_000;
+        await one.followRuns('seed-a');
+        port.report = empty();
+        ownedBySrc([[0, 100]]);
+        port.nodes = port.nodes.map((each) =>
+          each.id === 't2' ? { ...each, slots: [[400, 500]] } : each,
+        );
+        now += 10_000;
+        await one.followRuns('seed-a');
+        now += PLACEMENT_STEP_PAUSE_MS;
+        await one.tick();
+        now += READ_MS;
+        await one.tick();
+
+        const { action, steps } = await rollback();
+        expect(steps.map((step) => step.state)).toEqual(['done', 'cancelled']);
+        expect(action.state).toBe('rollback_failed');
+        expect(action.message).toBe(steps[1].job?.message);
+        expect((await stored()).state).toBe('rollback_failed');
+      });
+
       it('creates the rollback on a later tick when storing it failed', async () => {
         const create = store.createPlacementAction.bind(store);
         let failed = false;

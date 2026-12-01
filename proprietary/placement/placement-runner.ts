@@ -288,6 +288,7 @@ const ROLLBACK_END: Record<EndState, EndState> = {
 };
 const ROLLBACK_BLOCKED = 'The rollback could not move every range back within 30 minutes.';
 const NOTHING_TO_ROLL_BACK = 'No finished step to move back.';
+const ROLLBACK_DROPPED = 'A range could not be moved back.';
 const VERDICT_STATE: Record<PlacementVerdictKind, PlacementActionState> = {
   pass: 'succeeded',
   ineffective: 'ineffective',
@@ -1705,8 +1706,12 @@ export class PlacementRunner implements SlotMoveFollower {
 
   private async toVerify(entry: Entry, notSent: string = NOT_SENT.verifying): Promise<Entry> {
     if (entry.action.kind === 'rollback') {
-      return entry.steps.some((step) => step.state === 'planned')
-        ? this.end(entry, 'rollback_blocked', ROLLBACK_BLOCKED)
+      if (entry.steps.some((step) => step.state === 'planned')) {
+        return this.end(entry, 'rollback_blocked', ROLLBACK_BLOCKED);
+      }
+      const dropped = entry.steps.find((step) => step.state === 'cancelled');
+      return dropped
+        ? this.end(entry, 'rollback_failed', dropped.job?.message ?? ROLLBACK_DROPPED)
         : this.end(entry, 'rolled_back', null);
     }
     const left = await this.cancelPlanned(entry, notSent);
