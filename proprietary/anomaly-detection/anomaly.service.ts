@@ -12831,15 +12831,6 @@ export class AnomalyService
     if (this.recentAnomalies.some((event) => event.dedupeKey === dedupeKey && !event.resolved)) {
       return;
     }
-    const stored = await this.storage
-      .getAnomalyEvents({
-        connectionId: ctx.connectionId,
-        metricType: MetricType.PLACEMENT_ROLLBACK,
-        resolved: false,
-        startTime: action.createdAt,
-      })
-      .catch((): StoredAnomalyEvent[] => []);
-    if (stored.some((event) => event.dedupeKey === dedupeKey)) return;
     const sourceAddr = (action.plan as Partial<RebalancePlan> | null)?.projection?.find(
       (row) => row.role === 'source',
     )?.nodeAddr;
@@ -12863,6 +12854,14 @@ export class AnomalyService
         ...(sourceAddr ? { address: sourceAddr } : {}),
       },
     };
+    const claim = { ...event };
+    this.stamp(claim, ctx.connectionId, this.eventReaders.get(ctx) ?? ctx.connectionId);
+    event.scopeId = claim.scopeId;
+    event.eventSequence = claim.eventSequence;
+    const saved = await this.storage
+      .saveAnomalyEventIfNoneOpen(this.toStoredAnomalyEvent(claim, ctx), ctx.connectionId)
+      .catch(() => true);
+    if (!saved) return;
     this.anomalySaveHooks.set(event, () => {});
     await this.addAnomaly(event, ctx);
   }

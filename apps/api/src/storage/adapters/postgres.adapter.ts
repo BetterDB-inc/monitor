@@ -366,6 +366,62 @@ async function insertPlacementRow(
   return result.rows[0];
 }
 
+const ANOMALY_EVENT_UPSERT = `INSERT INTO anomaly_events (
+        id, timestamp, metric_type, anomaly_type, severity,
+        value, baseline, std_dev, z_score, threshold,
+        message, correlation_id, related_metrics, replica_addr, node_addr, node, dedupe_key, commands, event_sequence,
+        kind, retry_trigger, resolved, resolved_at, duration_ms,
+        source_host, source_port, connection_id, scope_id
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)
+      ON CONFLICT (id) DO UPDATE SET
+        correlation_id = COALESCE(EXCLUDED.correlation_id, anomaly_events.correlation_id),
+        related_metrics = COALESCE(EXCLUDED.related_metrics, anomaly_events.related_metrics),
+        scope_id = COALESCE(anomaly_events.scope_id, EXCLUDED.scope_id),
+        replica_addr = COALESCE(EXCLUDED.replica_addr, anomaly_events.replica_addr),
+        node_addr = COALESCE(EXCLUDED.node_addr, anomaly_events.node_addr),
+        node = COALESCE(anomaly_events.node, EXCLUDED.node),
+        dedupe_key = COALESCE(EXCLUDED.dedupe_key, anomaly_events.dedupe_key),
+        commands = COALESCE(anomaly_events.commands, EXCLUDED.commands),
+        event_sequence = COALESCE(anomaly_events.event_sequence, EXCLUDED.event_sequence),
+        kind = COALESCE(anomaly_events.kind, EXCLUDED.kind),
+        retry_trigger = COALESCE(anomaly_events.retry_trigger, EXCLUDED.retry_trigger),
+        resolved = anomaly_events.resolved OR EXCLUDED.resolved,
+        resolved_at = COALESCE(anomaly_events.resolved_at, EXCLUDED.resolved_at),
+        duration_ms = COALESCE(anomaly_events.duration_ms, EXCLUDED.duration_ms)`;
+
+function anomalyEventParams(event: StoredAnomalyEvent, connectionId: string): unknown[] {
+  return [
+    event.id,
+    event.timestamp,
+    event.metricType,
+    event.anomalyType,
+    event.severity,
+    event.value,
+    event.baseline,
+    event.stdDev,
+    event.zScore,
+    event.threshold,
+    event.message,
+    event.correlationId || null,
+    event.relatedMetrics ?? null,
+    event.replicaAddr ?? null,
+    event.nodeAddr ?? null,
+    event.node ? JSON.stringify(event.node) : null,
+    event.dedupeKey ?? null,
+    event.commands ?? null,
+    event.eventSequence ?? null,
+    event.kind ?? null,
+    event.retryTrigger ?? null,
+    event.resolved,
+    event.resolvedAt || null,
+    event.durationMs || null,
+    event.sourceHost || null,
+    event.sourcePort || null,
+    connectionId,
+    event.scopeId ?? null,
+  ];
+}
+
 export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
   private pool: Pool | null = null;
   private ready: boolean = false;
@@ -3036,63 +3092,29 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
 
   async saveAnomalyEvent(event: StoredAnomalyEvent, connectionId: string): Promise<string> {
     if (!this.pool) throw new Error('Database not initialized');
-
-    await this.pool.query(
-      `INSERT INTO anomaly_events (
-        id, timestamp, metric_type, anomaly_type, severity,
-        value, baseline, std_dev, z_score, threshold,
-        message, correlation_id, related_metrics, replica_addr, node_addr, node, dedupe_key, commands, event_sequence,
-        kind, retry_trigger, resolved, resolved_at, duration_ms,
-        source_host, source_port, connection_id, scope_id
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)
-      ON CONFLICT (id) DO UPDATE SET
-        correlation_id = COALESCE(EXCLUDED.correlation_id, anomaly_events.correlation_id),
-        related_metrics = COALESCE(EXCLUDED.related_metrics, anomaly_events.related_metrics),
-        scope_id = COALESCE(anomaly_events.scope_id, EXCLUDED.scope_id),
-        replica_addr = COALESCE(EXCLUDED.replica_addr, anomaly_events.replica_addr),
-        node_addr = COALESCE(EXCLUDED.node_addr, anomaly_events.node_addr),
-        node = COALESCE(anomaly_events.node, EXCLUDED.node),
-        dedupe_key = COALESCE(EXCLUDED.dedupe_key, anomaly_events.dedupe_key),
-        commands = COALESCE(anomaly_events.commands, EXCLUDED.commands),
-        event_sequence = COALESCE(anomaly_events.event_sequence, EXCLUDED.event_sequence),
-        kind = COALESCE(anomaly_events.kind, EXCLUDED.kind),
-        retry_trigger = COALESCE(anomaly_events.retry_trigger, EXCLUDED.retry_trigger),
-        resolved = anomaly_events.resolved OR EXCLUDED.resolved,
-        resolved_at = COALESCE(anomaly_events.resolved_at, EXCLUDED.resolved_at),
-        duration_ms = COALESCE(anomaly_events.duration_ms, EXCLUDED.duration_ms)`,
-      [
-        event.id,
-        event.timestamp,
-        event.metricType,
-        event.anomalyType,
-        event.severity,
-        event.value,
-        event.baseline,
-        event.stdDev,
-        event.zScore,
-        event.threshold,
-        event.message,
-        event.correlationId || null,
-        event.relatedMetrics ?? null,
-        event.replicaAddr ?? null,
-        event.nodeAddr ?? null,
-        event.node ? JSON.stringify(event.node) : null,
-        event.dedupeKey ?? null,
-        event.commands ?? null,
-        event.eventSequence ?? null,
-        event.kind ?? null,
-        event.retryTrigger ?? null,
-        event.resolved,
-        event.resolvedAt || null,
-        event.durationMs || null,
-        event.sourceHost || null,
-        event.sourcePort || null,
-        connectionId,
-        event.scopeId ?? null,
-      ],
-    );
-
+    await this.pool.query(ANOMALY_EVENT_UPSERT, anomalyEventParams(event, connectionId));
     return event.id;
+  }
+
+  async saveAnomalyEventIfNoneOpen(
+    event: StoredAnomalyEvent,
+    connectionId: string,
+  ): Promise<boolean> {
+    return this.inTransaction(async (client) => {
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext('betterdb.anomaly-open:' || current_schema() || ':' || $1 || ':' || $2))`,
+        [connectionId, event.dedupeKey ?? ''],
+      );
+      const open = await client.query(
+        `SELECT 1 FROM anomaly_events
+         WHERE connection_id = $1 AND dedupe_key = $2 AND resolved = false
+         LIMIT 1`,
+        [connectionId, event.dedupeKey ?? null],
+      );
+      if ((open.rowCount ?? 0) > 0) return false;
+      await client.query(ANOMALY_EVENT_UPSERT, anomalyEventParams(event, connectionId));
+      return true;
+    });
   }
 
   async saveAnomalyEvents(events: StoredAnomalyEvent[], connectionId: string): Promise<number> {

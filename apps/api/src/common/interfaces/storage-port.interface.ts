@@ -722,6 +722,7 @@ export interface StoragePort {
 
   // Anomaly Methods - connectionId required for writes, optional filter for reads
   saveAnomalyEvent(event: StoredAnomalyEvent, connectionId: string): Promise<string>;
+  saveAnomalyEventIfNoneOpen(event: StoredAnomalyEvent, connectionId: string): Promise<boolean>;
   saveAnomalyEvents(events: StoredAnomalyEvent[], connectionId: string): Promise<number>;
   getAnomalyEvents(options?: AnomalyQueryOptions): Promise<StoredAnomalyEvent[]>;
   getAnomalyStats(
