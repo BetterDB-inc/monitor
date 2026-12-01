@@ -14,6 +14,7 @@ import {
   type ReplicationRecoveredData,
   type MetricKind,
   type RetryAmplificationDetectedData,
+  type PlacementActionStartedData,
   type ScalingReadinessLowData,
   type ServedClusterNodeRef,
   type WebhookInstanceInfo,
@@ -547,6 +548,33 @@ export class WebhookEventsProService implements OnModuleInit, IWebhookEventsProS
         pattern: data.pattern,
         correlation: data.correlation,
         topContributors: data.topContributors,
+        message: data.message,
+        timestamp: data.timestamp,
+        instance: data.instance,
+        ...(data.node ? { node: data.node } : {}),
+      },
+      data.connectionId,
+    );
+  }
+
+  async dispatchPlacementActionStarted(data: PlacementActionStartedData): Promise<void> {
+    if (!this.isEnabled()) {
+      this.logger.debug('Placement action event skipped - requires PRO license');
+      return;
+    }
+
+    await this.webhookDispatcher.dispatchEvent(
+      WebhookEventType.PLACEMENT_ACTION_STARTED,
+      {
+        metricType: 'placement_action',
+        value: data.slots,
+        actionId: data.actionId,
+        kind: data.kind,
+        mode: data.mode,
+        approvedBy: data.approvedBy,
+        sourceShardId: data.sourceShardId,
+        moves: data.moves,
+        slots: data.slots,
         message: data.message,
         timestamp: data.timestamp,
         instance: data.instance,

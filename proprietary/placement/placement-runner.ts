@@ -1,0 +1,1633 @@
+import type {
+  PlacementAction,
+  PlacementBlocker,
+  PlacementGateDecision,
+  PlacementGateResult,
+  PlacementMode,
+  PlacementPolicyInvalid,
+  PlacementSettings,
+  PlacementStep,
+  PlacementStepPatch,
+  PlacementStepState,
+} from '@betterdb/shared';
+import type { StoragePort } from '@app/common/interfaces/storage-port.interface';
+import type { ShardLoadSample } from '@app/cluster/shard-load';
+import type { ActivityActor, ActivityInput } from '@app/activity/activity.service';
+import type { RebalanceMove, RebalancePlan } from '../anomaly-detection/rebalance-planner';
+import type { RebalanceExecutionBlocker } from '../anomaly-detection/rebalance-planner';
+import {
+  jobNamesOf,
+  matchesJob,
+  REBALANCE_FOLLOW_MS,
+  REBALANCE_JOB_LISTING_GRACE_MS,
+  REBALANCE_RUN_KEPT_MS,
+  withOutcome,
+  type ConfirmedMove,
+  type RebalanceCancelResult,
+  type RebalanceRun,
+  type RebalanceRunResult,
+  type RebalanceRunView,
+  type RunNode,
+  type RunReport,
+} from '../anomaly-detection/slot-rebalance-run';
+import { countSlots } from '../anomaly-detection/topology-divergence';
+import {
+  actionRunView,
+  budgetUse,
+  cooldownSlots,
+  followStep,
+  nextMove,
+  PLACEMENT_APPROVED_START_MS,
+  PLACEMENT_BUDGET_WINDOW_MS,
+  recoverStep,
+  stepAsRun,
+  stepsOf,
+  type PlacementVerdict,
+} from './placement-steps';
+import { SYSTEM_PLACEMENT_ACTOR } from './placement-actor';
+import {
+  PLACEMENT_BUDGET_USED,
+  placementBudgetSpent,
+  placementMoveTooBig,
+  type PlacementGateMove,
+} from './placement-gate';
+
+export type PlacementRunnerStore = Pick<
+  StoragePort,
+  | 'createPlacementAction'
+  | 'getPlacementAction'
+  | 'listPlacementActions'
+  | 'listOpenPlacementActions'
+  | 'transitionPlacementAction'
+  | 'updatePlacementStep'
+  | 'claimPlacementStep'
+  | 'freeOrphanedPlacementLocks'
+  | 'placementStepsSince'
+>;
+
+export interface SlotMoveNode extends RunNode {
+  address: string;
+  hostname?: string;
+}
+
+export interface SlotMoveRead {
+  report: RunReport;
+  nodes: SlotMoveNode[];
+}
+
+export interface SlotMovePrepared {
+  status: 'ready';
+  plan: RebalancePlan;
+  nodes: SlotMoveNode[];
+  jobsBefore: string[];
+  bytesPerKey: number | null;
+}
+
+export type SlotMoveCall =
+  | { status: 'sent' }
+  | { status: 'not_sent'; message: string }
+  | { status: 'reply_error'; message: string }
+  | { status: 'maybe_sent'; message: string };
+
+export interface SlotMovePort {
+  seedOf(connectionId: string): string;
+  knows(connectionId: string): boolean;
+  prepareSlotMove(
+    connectionId: string,
+    shardId: string,
+    confirmed: readonly ConfirmedMove[],
+  ): Promise<SlotMovePrepared | RebalanceRunResult>;
+  readSlotMoves(connectionId: string, nodes?: readonly RunNode[]): Promise<SlotMoveRead>;
+  sendMigrateSlots(
+    connectionId: string,
+    source: SlotMoveNode,
+    move: { targetNodeId: string; ranges: Array<[number, number]> },
+  ): Promise<SlotMoveCall>;
+  cancelSlotMigrations(connectionId: string, source: SlotMoveNode): Promise<SlotMoveCall>;
+  refusePlan(connectionId: string, sourceShardId: string, moves: readonly ConfirmedMove[]): void;
+  cancelBlocker(connectionId: string): RebalanceExecutionBlocker | null;
+  slotMoveStarted(connectionId: string): void;
+  slotMoveEnded(connectionId: string): void;
+  sampleOf(connectionId: string): ShardLoadSample | null;
+  placementActionStarted(
+    connectionId: string,
+    action: PlacementAction,
+    step: PlacementStep,
+  ): Promise<string | null>;
+  placementActionEnded(action: PlacementAction): Promise<void>;
+}
+
+export interface SlotMoveFollower {
+  followOnPoll(
+    connectionId: string,
+    read: { report?: RunReport; nodes?: readonly RunNode[] },
+  ): Promise<void>;
+  followIsDue(connectionId: string, now: number): boolean;
+  followsWithOwnRead(connectionId: string): boolean;
+  stepRunning(connectionId: string): boolean;
+  actionOpen(connectionId: string, countStarting?: boolean): boolean;
+  runsOf(connectionId: string): RebalanceRun[];
+  connectionRemoved(connectionId: string): Promise<void>;
+}
+
+export interface PlacementRunPolicy {
+  mode: PlacementMode;
+  settings: PlacementSettings;
+  version: number;
+}
+
+export interface PlacementPolicyRead {
+  settings: PlacementSettings;
+  version: number;
+  invalid: PlacementPolicyInvalid | null;
+  mode: PlacementMode;
+}
+
+export type PlacementStepGate = (
+  action: PlacementAction,
+  step: PlacementStep,
+  policy?: PlacementPolicyRead,
+) => Promise<PlacementGateResult>;
+
+export type PlacementBudgetLimits = Pick<
+  PlacementSettings,
+  'maxMigrationsPerHour' | 'maxBytesPerHour'
+>;
+
+export type PlacementPolicyOf = (seedId: string) => Promise<PlacementPolicyRead>;
+
+export interface PlacementRunnerDeps {
+  store: PlacementRunnerStore;
+  port: SlotMovePort;
+  now?: () => number;
+  newId?: () => string;
+  warn?: (message: string) => void;
+  audit?: (input: ActivityInput) => void;
+}
+
+export type PlacementCancelResult =
+  | RebalanceCancelResult
+  | { status: 'foreign_job'; jobName: string };
+
+interface Entry {
+  action: PlacementAction;
+  steps: PlacementStep[];
+}
+
+const ALLOWED: PlacementGateResult = { allowed: true, blockers: [], warnings: [] };
+const LIVE_STEP: readonly PlacementStepState[] = ['sending', 'running'];
+const OPEN_RUN_STATES = new Set(['approved', 'running', 'verifying']);
+const FALLBACK_FOLLOW_MS = 2 * REBALANCE_FOLLOW_MS;
+const TERMINAL_ACTION = new Set(['succeeded', 'failed', 'aborted', 'expired']);
+const STORE_ATTEMPTS = 3;
+const BUDGET_TAKEN: PlacementBlocker = {
+  kind: 'budget',
+  scope: 'cluster',
+  detail: 'Another placement action used the hourly migration budget first.',
+};
+const BUDGET_UNREADABLE: PlacementBlocker = {
+  kind: 'unknown',
+  scope: 'cluster',
+  detail: 'Could not read the hourly budget.',
+};
+const KEY_SIZES_UNREADABLE: PlacementBlocker = {
+  kind: 'unknown',
+  scope: 'cluster',
+  detail: 'Could not read the key sizes of the hot shard, so the bytes of each move are unknown.',
+};
+const NOT_STARTED = 'The run did not start within a minute of its approval.';
+const NOT_SENT = {
+  failed: 'Not sent: the action failed.',
+  aborted: 'Cancelled before this step was sent.',
+  expired: 'Not sent: the action expired.',
+  verifying: 'Not sent: the gate stayed closed for 30 minutes.',
+} as const;
+const SHUTTING_DOWN = 'The monitor is shutting down.';
+const CONNECTION_REMOVED = 'The connection was removed while this action was open.';
+const closedGate = (detail: string): PlacementGateResult => ({
+  allowed: false,
+  blockers: [{ kind: 'unknown', scope: 'cluster', detail }],
+  warnings: [],
+});
+const GATE_NOT_READY = closedGate('The safety checks are not ready yet.');
+const GATE_UNREADABLE = closedGate('Could not run the safety checks.');
+const CLUSTER_UNREADABLE = closedGate('Could not read the cluster.');
+const NODE_HELD = 'Another placement action holds a node of this plan.';
+const START_STATUS: Record<SlotMoveCall['status'], number> = {
+  sent: 200,
+  maybe_sent: 202,
+  reply_error: 502,
+  not_sent: 503,
+};
+const ABORT_STATUS: Record<PlacementCancelResult['status'], number> = {
+  cancelling: 200,
+  foreign_job: 409,
+  not_running: 409,
+  blocked: 403,
+  refused: 502,
+};
+
+const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+const sameBlockers = (a: PlacementGateResult, b: PlacementGateResult) =>
+  a.allowed === b.allowed &&
+  JSON.stringify(a.blockers.map((each) => [each.kind, each.scope, each.nodeId ?? null])) ===
+    JSON.stringify(b.blockers.map((each) => [each.kind, each.scope, each.nodeId ?? null]));
+
+function startFailure(result: RebalanceRunResult): string {
+  switch (result.status) {
+    case 'refused':
+      return result.message;
+    case 'changed':
+      return 'The source node is no longer listed.';
+    default:
+      return 'Another placement runner holds the first step of this action.';
+  }
+}
+
+const plannedMoves = (action: PlacementAction): readonly ConfirmedMove[] =>
+  (action.plan as Partial<RebalancePlan> | null)?.moves ?? [];
+
+function planOf(plan: RebalancePlan): RebalancePlan {
+  const { execution, gate, ...rest } = plan;
+  return rest;
+}
+
+export class PlacementRunner implements SlotMoveFollower {
+  private readonly store: PlacementRunnerStore;
+  private readonly port: SlotMovePort;
+  private readonly now: () => number;
+  private readonly newId: () => string;
+  private readonly warn: (message: string) => void;
+  private readonly audit: (input: ActivityInput) => void;
+  private gate: PlacementStepGate | null = null;
+  private policyOf: PlacementPolicyOf | null = null;
+  private readonly removed = new Set<string>();
+  private readonly closing = new Map<string, string | undefined>();
+  private readonly cache = new Map<string, Map<string, Entry>>();
+  private readonly followedAt = new Map<string, number>();
+  private readonly recentSteps = new Map<string, PlacementStep[]>();
+  private readonly starting = new Set<string>();
+  private readonly cancelsInFlight = new Map<
+    string,
+    { count: number; requestedBefore: number | null }
+  >();
+  private ticking: Promise<void> | null = null;
+  private stopped = false;
+  private readonly unsavedEvents = new Map<string, string>();
+
+  constructor(deps: PlacementRunnerDeps) {
+    this.store = deps.store;
+    this.port = deps.port;
+    this.now = deps.now ?? (() => Date.now());
+    this.newId = deps.newId ?? (() => crypto.randomUUID());
+    this.warn = deps.warn ?? (() => {});
+    this.audit = deps.audit ?? (() => {});
+  }
+
+  private record(
+    actor: ActivityActor,
+    action: 'placement.action.start' | 'placement.action.abort',
+    statusCode: number,
+    connectionId: string,
+    placement: PlacementAction,
+    details: Record<string, unknown>,
+  ): void {
+    this.audit({
+      actor,
+      action,
+      statusCode,
+      ip: '',
+      connectionId,
+      targetType: 'placement_action',
+      targetId: placement.id,
+      details: {
+        ...details,
+        loadBefore: placement.loadBefore,
+        loadProjected: placement.loadProjected,
+        loadMeasured: placement.loadMeasured,
+      },
+    });
+  }
+
+  private async raiseEvent(
+    entry: Entry,
+    connectionId: string,
+    step: PlacementStep,
+  ): Promise<Entry> {
+    if (entry.action.anomalyEventIds.length > 0) return entry;
+    const id = entry.action.id;
+    const eventId =
+      this.unsavedEvents.get(id) ??
+      (await this.port
+        .placementActionStarted(connectionId, entry.action, step)
+        .catch((err: unknown) => {
+          this.warn(`Could not raise the event of placement action ${id}: ${errorText(err)}`);
+          return null;
+        }));
+    if (eventId === null) return entry;
+    this.unsavedEvents.set(id, eventId);
+    let current = entry;
+    try {
+      for (let attempt = 0; attempt < STORE_ATTEMPTS; attempt += 1) {
+        const { state, anomalyEventIds } = current.action;
+        const written = await this.store.transitionPlacementAction(
+          id,
+          [state],
+          { state, anomalyEventIds: [...anomalyEventIds, eventId] },
+          { anomalyEventIds: anomalyEventIds.length },
+        );
+        if (written) {
+          this.unsavedEvents.delete(id);
+          if (TERMINAL_ACTION.has(written.state)) await this.closeEvents(written);
+          return this.withAction(current, written);
+        }
+        const read = await this.store.getPlacementAction(id);
+        if (!read) return current;
+        current = this.remember(read);
+      }
+      this.warn(`Could not store the event of placement action ${id}`);
+    } catch (err) {
+      this.warn(`Could not store the event of placement action ${id}: ${errorText(err)}`);
+      this.closing.set(id, eventId);
+      await this.closeIfEnded(id);
+      return current;
+    }
+    if (TERMINAL_ACTION.has(current.action.state)) await this.closeEvents(current.action);
+    return current;
+  }
+
+  private async closeEvents(action: PlacementAction): Promise<void> {
+    const unsaved = this.unsavedEvents.get(action.id) ?? this.closing.get(action.id);
+    this.unsavedEvents.delete(action.id);
+    const anomalyEventIds =
+      unsaved === undefined || action.anomalyEventIds.includes(unsaved)
+        ? action.anomalyEventIds
+        : [...action.anomalyEventIds, unsaved];
+    try {
+      await this.port.placementActionEnded({ ...action, anomalyEventIds });
+      this.closing.delete(action.id);
+    } catch (err) {
+      this.closing.set(action.id, unsaved);
+      this.warn(`Could not close the event of placement action ${action.id}: ${errorText(err)}`);
+    }
+  }
+
+  private async closeIfEnded(actionId: string): Promise<void> {
+    let read: { action: PlacementAction } | null;
+    try {
+      read = await this.store.getPlacementAction(actionId);
+    } catch (err) {
+      this.warn(`Could not read placement action ${actionId}: ${errorText(err)}`);
+      return;
+    }
+    if (read && TERMINAL_ACTION.has(read.action.state)) await this.closeEvents(read.action);
+    else this.closing.delete(actionId);
+  }
+
+  setGate(gate: PlacementStepGate | null, policyOf: PlacementPolicyOf | null = null): void {
+    this.gate = gate;
+    this.policyOf = policyOf;
+  }
+
+  private entriesOf(seedId: string): Entry[] {
+    return [...(this.cache.get(seedId)?.values() ?? [])];
+  }
+
+  private remember(entry: Entry): Entry {
+    const seedId = entry.action.connectionId;
+    const entries = this.cache.get(seedId) ?? new Map<string, Entry>();
+    entries.set(entry.action.id, entry);
+    this.cache.set(seedId, entries);
+    return entry;
+  }
+
+  private forgetOld(now: number): void {
+    for (const [seedId, entries] of this.cache) {
+      for (const [id, entry] of entries) {
+        const ended = entry.action.endedAt;
+        if (ended !== null && now - ended >= REBALANCE_RUN_KEPT_MS) entries.delete(id);
+      }
+      if (entries.size === 0) this.cache.delete(seedId);
+    }
+  }
+
+  private withStep(entry: Entry, step: PlacementStep): Entry {
+    return this.remember({
+      action: entry.action,
+      steps: entry.steps.map((each) => (each.index === step.index ? step : each)),
+    });
+  }
+
+  private withAction(entry: Entry, action: PlacementAction): Entry {
+    return this.remember({ action, steps: entry.steps });
+  }
+
+  private async load(seedId: string, listed?: readonly PlacementAction[]): Promise<Entry[]> {
+    const open = (listed ?? (await this.store.listOpenPlacementActions())).filter(
+      (action) => action.connectionId === seedId,
+    );
+    const known = this.cache.get(seedId) ?? new Map<string, Entry>();
+    for (const [id, entry] of known) {
+      if (entry.action.endedAt === null && !open.some((action) => action.id === id)) {
+        const read = await this.store.getPlacementAction(id);
+        if (read) known.set(id, read);
+        else known.delete(id);
+      }
+    }
+    for (const action of open) {
+      const read = await this.store.getPlacementAction(action.id);
+      if (read) known.set(action.id, read);
+    }
+    if (known.size > 0) this.cache.set(seedId, known);
+    else this.cache.delete(seedId);
+    return open.flatMap((action) => {
+      const entry = known.get(action.id);
+      return entry ? [entry] : [];
+    });
+  }
+
+  private liveSteps(seedId: string): PlacementStep[] {
+    return this.entriesOf(seedId).flatMap((entry) =>
+      entry.action.endedAt === null
+        ? entry.steps.filter((step) => LIVE_STEP.includes(step.state))
+        : [],
+    );
+  }
+
+  stepRunning(connectionId: string): boolean {
+    const seedId = this.port.seedOf(connectionId);
+    return this.starting.has(seedId) || this.liveSteps(seedId).length > 0;
+  }
+
+  actionOpen(connectionId: string, countStarting = true): boolean {
+    const seedId = this.port.seedOf(connectionId);
+    return (
+      (countStarting && this.starting.has(seedId)) ||
+      this.entriesOf(seedId).some((entry) => OPEN_RUN_STATES.has(entry.action.state))
+    );
+  }
+
+  followsWithOwnRead(connectionId: string): boolean {
+    const live = this.liveSteps(this.port.seedOf(connectionId));
+    return live.length > 0 && live.every((step) => step.cancelAcceptedAt === null);
+  }
+
+  followIsDue(connectionId: string, now: number): boolean {
+    const followed = this.followedAt.get(this.port.seedOf(connectionId));
+    return followed === undefined || now - followed >= REBALANCE_FOLLOW_MS;
+  }
+
+  runsOf(connectionId: string): RebalanceRun[] {
+    return this.entriesOf(this.port.seedOf(connectionId)).flatMap((entry) =>
+      entry.steps.filter((step) => step.sendingAt !== null).map(stepAsRun),
+    );
+  }
+
+  movedShardsSince(connectionId: string, since: number): string[] {
+    const seedId = this.port.seedOf(connectionId);
+    const steps = [
+      ...this.entriesOf(seedId).flatMap((entry) => entry.steps),
+      ...(this.recentSteps.get(seedId) ?? []),
+    ];
+    return [
+      ...new Set(
+        steps
+          .filter((step) => step.sendingAt !== null && (step.endedAt ?? Infinity) >= since)
+          .flatMap((step) => [step.sourceNodeId, step.targetNodeId]),
+      ),
+    ];
+  }
+
+  movesOf(seedId: string, actionId: string): PlacementGateMove[] {
+    const entry = this.cache.get(seedId)?.get(actionId);
+    if (entry?.action.state !== 'running') return [];
+    const first = new Map<string, number>();
+    const sent = (nodeId: string, at: number) =>
+      first.set(nodeId, Math.min(first.get(nodeId) ?? at, at));
+    for (const step of entry.steps) {
+      if (step.sendingAt === null) continue;
+      sent(step.sourceNodeId, step.sendingAt);
+      sent(step.targetNodeId, step.sendingAt);
+    }
+    return [...first].map(([nodeId, sentAt]) => ({ nodeId, sentAt }));
+  }
+
+  async budgetOf(
+    seedId: string,
+    now = this.now(),
+  ): Promise<{ jobsUsed: number; bytesUsed: number }> {
+    const steps = await this.store.placementStepsSince(seedId, now - PLACEMENT_BUDGET_WINDOW_MS);
+    if (steps.length > 0) this.recentSteps.set(seedId, steps);
+    else this.recentSteps.delete(seedId);
+    return budgetUse(steps, now);
+  }
+
+  async cooldownOf(
+    seedId: string,
+    settings: Pick<PlacementSettings, 'slotCooldownDays' | 'noReturnDays'>,
+    now = this.now(),
+  ): Promise<ReturnType<typeof cooldownSlots>> {
+    const days = Math.max(settings.slotCooldownDays, settings.noReturnDays);
+    const since = now - days * 24 * 60 * 60_000;
+    return cooldownSlots(await this.store.placementStepsSince(seedId, since), settings, now);
+  }
+
+  async run(
+    connectionId: string,
+    shardId: string,
+    confirmed: readonly ConfirmedMove[],
+    actor: ActivityActor,
+    policy: PlacementRunPolicy,
+  ): Promise<RebalanceRunResult> {
+    const seedId = this.port.seedOf(connectionId);
+    if (this.starting.has(seedId)) return { status: 'blocked', blockedBy: 'migration_running' };
+    this.starting.add(seedId);
+    try {
+      const prepared = await this.port.prepareSlotMove(connectionId, shardId, confirmed);
+      if (prepared.status !== 'ready') return prepared;
+      const now = this.now();
+      const id = this.newId();
+      const plan = planOf(prepared.plan);
+      const { bytesPerKey } = prepared;
+      if (bytesPerKey === null) {
+        return { status: 'blocked', blockedBy: 'gate', blockers: [KEY_SIZES_UNREADABLE] };
+      }
+      const steps = stepsOf(id, plan, (move: RebalanceMove) =>
+        Math.round(move.keyCount * bytesPerKey),
+      );
+      const tooBig = steps
+        .map((step) => placementMoveTooBig(step.bytesEstimated, policy.settings))
+        .find((blocker) => blocker !== null);
+      if (tooBig) return { status: 'blocked', blockedBy: 'gate', blockers: [tooBig] };
+      const first = steps[0];
+      if (first) {
+        let budget: { jobsUsed: number; bytesUsed: number };
+        try {
+          budget = await this.budgetOf(seedId, now);
+        } catch (err) {
+          this.warn(`Could not read the hourly budget of ${seedId}: ${errorText(err)}`);
+          return { status: 'blocked', blockedBy: 'gate', blockers: [BUDGET_UNREADABLE] };
+        }
+        if (placementBudgetSpent(budget, first.bytesEstimated, policy.settings)) {
+          return { status: 'blocked', blockedBy: 'gate', blockers: [PLACEMENT_BUDGET_USED] };
+        }
+      }
+      const source = plan.projection.find((row) => row.role === 'source');
+      const action: PlacementAction = {
+        id,
+        connectionId: seedId,
+        clusterNodes: [
+          ...new Set([plan.sourceShardId, ...plan.moves.map((move) => move.targetShardId)]),
+        ],
+        kind: 'spread',
+        state: 'approved',
+        modeAtCreation: policy.mode,
+        plan,
+        settingsSnapshot: policy.settings,
+        policyVersion: policy.version,
+        gateDecisions: [],
+        approvedBy: {
+          source: 'ui',
+          userId: actor.userId,
+          email: actor.email,
+          via: actor.via,
+          tokenId: actor.tokenId,
+        },
+        loadBefore: null,
+        loadProjected: source ? { projectedRatio: source.after.ratio } : null,
+        loadMeasured: null,
+        verdict: null,
+        sourceShardId: plan.sourceShardId,
+        rollbackOf: null,
+        rolledBackBy: null,
+        createdAt: now,
+        approvedAt: now,
+        startedAt: null,
+        endedAt: null,
+        verifiedAt: null,
+        anomalyEventIds: [],
+        message: null,
+      };
+      const created = this.remember({
+        action: await this.store.createPlacementAction(
+          { ...action, approvedAt: this.now() },
+          steps,
+        ),
+        steps,
+      });
+      try {
+        const started = await this.start(created);
+        if (!started) {
+          const current = this.entryOf(seedId, id);
+          if (current.action.state === 'running') {
+            return { status: 'started', run: actionRunView(current.action, current.steps) };
+          }
+          const { message } = current.action;
+          return message && message !== NODE_HELD
+            ? { status: 'refused', message }
+            : { status: 'blocked', blockedBy: 'migration_running' };
+        }
+        const result = await this.send(started, started.steps[0], actor, {
+          connectionId,
+          nodes: prepared.nodes,
+          jobsBefore: prepared.jobsBefore,
+          limits: policy.settings,
+          retry: false,
+        });
+        return await this.settleStart(seedId, id, result);
+      } catch (err) {
+        await this.abandon(seedId, id, `Could not start: ${errorText(err)}`);
+        throw err;
+      }
+    } finally {
+      this.starting.delete(seedId);
+    }
+  }
+
+  private async settleStart(
+    seedId: string,
+    id: string,
+    result: RebalanceRunResult,
+  ): Promise<RebalanceRunResult> {
+    if (result.status === 'started') return result;
+    const current = await this.reread(this.entryOf(seedId, id));
+    if (current.steps.some((step) => step.sendingAt !== null)) {
+      return result.status === 'blocked'
+        ? { status: 'started', run: actionRunView(current.action, current.steps) }
+        : result;
+    }
+    if (!OPEN_RUN_STATES.has(current.action.state)) return result;
+    if (result.status === 'blocked' && result.blockedBy === 'gate') {
+      await this.end(current, 'expired', result.blockers?.[0]?.detail ?? BUDGET_TAKEN.detail);
+    } else {
+      await this.end(current, 'failed', startFailure(result));
+    }
+    return result;
+  }
+
+  private async abandon(seedId: string, id: string, message: string): Promise<void> {
+    try {
+      const current = await this.reread(this.entryOf(seedId, id));
+      if (!OPEN_RUN_STATES.has(current.action.state)) return;
+      if (current.steps.some((step) => step.sendingAt !== null)) return;
+      await this.end(current, 'failed', message);
+    } catch (err) {
+      this.warn(`Could not end placement action ${id} after a failed start: ${errorText(err)}`);
+    }
+  }
+
+  private async start(entry: Entry): Promise<Entry | null> {
+    const startedAt = this.now();
+    const running = await this.store.transitionPlacementAction(entry.action.id, ['approved'], {
+      state: 'running',
+      startedAt,
+    });
+    if (running) return this.withAction(entry, running);
+    const current = await this.store.getPlacementAction(entry.action.id);
+    if (current?.action.state === 'approved') {
+      const expired = await this.store.transitionPlacementAction(entry.action.id, ['approved'], {
+        state: 'expired',
+        message: NODE_HELD,
+      });
+      if (expired) await this.cancelPlanned(this.withAction(entry, expired), NOT_SENT.expired);
+    } else if (current) {
+      this.remember(current);
+    }
+    return null;
+  }
+
+  private async send(
+    entry: Entry,
+    step: PlacementStep,
+    actor: ActivityActor,
+    read: {
+      connectionId: string;
+      nodes: readonly SlotMoveNode[];
+      jobsBefore: string[];
+      limits: PlacementBudgetLimits;
+      retry: boolean;
+    },
+  ): Promise<RebalanceRunResult> {
+    const { action } = entry;
+    const seedId = action.connectionId;
+    const view = () =>
+      actionRunView(this.entryOf(seedId, action.id).action, this.entryOf(seedId, action.id).steps);
+    if (this.stopped) return { status: 'refused', message: SHUTTING_DOWN };
+    const source = read.nodes.find((node) => node.id === step.sourceNodeId);
+    if (!source) {
+      await this.dropStep(entry, step, 'The source node is no longer listed.');
+      return { status: 'changed', reason: 'source_unhealthy' };
+    }
+    const claimed = await this.store.claimPlacementStep(action.id, step.index, {
+      jobsBefore: read.jobsBefore,
+      sendingAt: this.now(),
+    });
+    if (!claimed) return { status: 'blocked', blockedBy: 'migration_running' };
+    let current = this.withStep(entry, claimed);
+    const giveBack = async () => {
+      const back = await this.store.updatePlacementStep(
+        action.id,
+        step.index,
+        ['sending'],
+        { state: 'planned', sendingAt: null, jobsBefore: null },
+        { claimOrder: claimed.claimOrder, sendingAt: claimed.sendingAt },
+      );
+      if (back) current = this.withStep(current, back);
+    };
+    try {
+      let overBudget: PlacementBlocker | null;
+      try {
+        overBudget = await this.overBudget(action, claimed, read.limits);
+      } catch (err) {
+        this.warn(
+          `Could not recount the hourly budget for step ${step.index} of placement action ${action.id}: ${errorText(err)}`,
+        );
+        overBudget = BUDGET_UNREADABLE;
+      }
+      if (overBudget) {
+        await giveBack();
+        const blocked = { allowed: false, blockers: [overBudget], warnings: [] };
+        await this.recordGate(current, step.index, blocked, this.now(), true);
+        return { status: 'blocked', blockedBy: 'gate', blockers: [overBudget] };
+      }
+      const fresh = await this.store.getPlacementAction(action.id);
+      const asked = fresh?.steps.find((each) => each.index === step.index);
+      if (fresh && asked && asked.cancelRequestedAt !== null) {
+        const dropped = await this.store.updatePlacementStep(action.id, step.index, ['sending'], {
+          state: 'cancelled',
+          sendingAt: null,
+          job: { state: 'cancelled', message: NOT_SENT.aborted },
+          endedAt: this.now(),
+        });
+        if (dropped) current = this.withStep(this.remember(fresh), dropped);
+        await this.end(current, 'aborted', 'Cancelled.');
+        return { status: 'refused', message: NOT_SENT.aborted };
+      }
+      if (this.stopped) {
+        await giveBack();
+        return { status: 'refused', message: SHUTTING_DOWN };
+      }
+    } catch (err) {
+      await giveBack().catch(() => undefined);
+      throw err;
+    }
+    const call = await this.port.sendMigrateSlots(read.connectionId, source, {
+      targetNodeId: step.targetNodeId,
+      ranges: step.ranges,
+    });
+    try {
+      return await this.afterSend(current, claimed, actor, read, source, call, view);
+    } catch (err) {
+      this.warn(
+        `Could not store the send of step ${step.index} of placement action ${action.id}: ${errorText(err)}`,
+      );
+      if (call.status === 'sent' || call.status === 'maybe_sent') {
+        return { status: 'started', run: view() };
+      }
+      return {
+        status: 'refused',
+        message: call.message,
+        ...(call.status === 'reply_error' ? { serverReply: true } : {}),
+      };
+    }
+  }
+
+  private async afterSend(
+    entry: Entry,
+    step: PlacementStep,
+    actor: ActivityActor,
+    read: { connectionId: string; retry: boolean },
+    source: SlotMoveNode,
+    call: SlotMoveCall,
+    view: () => RebalanceRunView,
+  ): Promise<RebalanceRunResult> {
+    const { action } = entry;
+    const seedId = action.connectionId;
+    let current = entry;
+    const now = this.now();
+    this.record(
+      actor,
+      'placement.action.start',
+      START_STATUS[call.status],
+      read.connectionId,
+      action,
+      {
+        step: step.index,
+        sourceShardId: action.sourceShardId,
+        targetShardId: step.targetShardId,
+        slots: countSlots(step.ranges),
+        outcome: call.status,
+        ...(call.status === 'sent' ? {} : { message: call.message }),
+      },
+    );
+    if (call.status === 'not_sent' && read.retry) {
+      const back = await this.store.updatePlacementStep(action.id, step.index, ['sending'], {
+        state: 'planned',
+        sendingAt: null,
+        jobsBefore: null,
+        job: { state: 'planned', message: call.message, unreadSince: step.job?.unreadSince ?? now },
+      });
+      if (back) current = this.withStep(current, back);
+      return { status: 'refused', message: call.message };
+    }
+    if (call.status === 'not_sent') {
+      const reset = await this.store.updatePlacementStep(action.id, step.index, ['sending'], {
+        state: 'cancelled',
+        sendingAt: null,
+        job: { state: 'cancelled', message: call.message },
+        endedAt: now,
+      });
+      if (reset) current = this.withStep(current, reset);
+      await this.end(current, 'failed', call.message);
+      return { status: 'refused', message: call.message };
+    }
+    if (call.status === 'reply_error') {
+      this.port.refusePlan(read.connectionId, step.sourceNodeId, plannedMoves(action));
+      const failed = await this.store.updatePlacementStep(action.id, step.index, ['sending'], {
+        state: 'failed',
+        job: { state: 'failed', message: call.message },
+        endedAt: now,
+      });
+      if (failed) current = this.withStep(current, failed);
+      await this.end(current, 'failed', call.message);
+      return { status: 'refused', message: call.message, serverReply: true };
+    }
+    this.port.slotMoveStarted(read.connectionId);
+    this.followedAt.delete(seedId);
+    const running = await this.store
+      .updatePlacementStep(action.id, step.index, ['sending'], {
+        state: 'running',
+        startedAt: now,
+        job:
+          call.status === 'maybe_sent'
+            ? { state: 'starting', message: call.message }
+            : { state: 'starting' },
+      })
+      .catch((err: unknown) => {
+        this.warn(
+          `Could not store the send of step ${step.index} of placement action ${action.id}: ${errorText(err)}`,
+        );
+        return null;
+      });
+    if (running) current = this.withStep(current, running);
+    const marked = running ?? (await this.markedStep(current, step.index));
+    if (marked && marked.cancelRequestedAt !== null) {
+      current = await this.cancelAfterSend(current, marked, read.connectionId, source);
+    }
+    current = await this.raiseEvent(current, read.connectionId, running ?? step);
+    if (call.status === 'maybe_sent') {
+      this.port.refusePlan(read.connectionId, step.sourceNodeId, plannedMoves(action));
+    }
+    return { status: 'started', run: view() };
+  }
+
+  private async markedStep(entry: Entry, index: number): Promise<PlacementStep | undefined> {
+    const fresh = await this.store.getPlacementAction(entry.action.id).catch(() => null);
+    const steps = fresh
+      ? this.remember(fresh).steps
+      : this.entryOf(entry.action.connectionId, entry.action.id).steps;
+    return steps.find((each) => each.index === index);
+  }
+
+  private async cancelAfterSend(
+    entry: Entry,
+    step: PlacementStep,
+    connectionId: string,
+    source: SlotMoveNode,
+  ): Promise<Entry> {
+    const call = await this.port.cancelSlotMigrations(connectionId, source);
+    this.port.slotMoveEnded(connectionId);
+    this.followedAt.delete(entry.action.connectionId);
+    let current = entry;
+    if (call.status === 'sent' || call.status === 'maybe_sent') {
+      if (step.cancelAcceptedAt === null) {
+        const accepted = await this.store.updatePlacementStep(
+          entry.action.id,
+          step.index,
+          LIVE_STEP,
+          { cancelAcceptedAt: this.now() },
+        );
+        if (accepted) current = this.withStep(current, accepted);
+      }
+    } else {
+      this.warn(
+        `Could not cancel step ${step.index} of placement action ${entry.action.id} after its send: ${call.message}`,
+      );
+    }
+    return (await this.cancelPlanned(current, NOT_SENT.aborted)).entry;
+  }
+
+  private async overBudget(
+    action: PlacementAction,
+    claimed: PlacementStep,
+    limits: PlacementBudgetLimits,
+  ): Promise<PlacementBlocker | null> {
+    const now = this.now();
+    const steps = await this.store.placementStepsSince(
+      action.connectionId,
+      now - PLACEMENT_BUDGET_WINDOW_MS,
+    );
+    const before = steps.filter(
+      (each) =>
+        (each.actionId !== claimed.actionId || each.index !== claimed.index) &&
+        (each.claimOrder === null ||
+          claimed.claimOrder === null ||
+          each.claimOrder < claimed.claimOrder),
+    );
+    const over = (counted: readonly PlacementStep[]) => {
+      const used = budgetUse(counted, now);
+      return (
+        used.jobsUsed + 1 > limits.maxMigrationsPerHour ||
+        used.bytesUsed + claimed.bytesEstimated > limits.maxBytesPerHour
+      );
+    };
+    if (!over(before)) return null;
+    return over(before.filter((each) => each.state !== 'sending'))
+      ? PLACEMENT_BUDGET_USED
+      : BUDGET_TAKEN;
+  }
+
+  private entryOf(seedId: string, actionId: string): Entry {
+    const entry = this.cache.get(seedId)?.get(actionId);
+    if (!entry) throw new Error(`placement action ${actionId} is not cached`);
+    return entry;
+  }
+
+  private async dropStep(entry: Entry, step: PlacementStep, message: string): Promise<Entry> {
+    return (await this.tryDrop(entry, step, message)).entry;
+  }
+
+  private async tryDrop(
+    entry: Entry,
+    step: PlacementStep,
+    message: string,
+  ): Promise<{ entry: Entry; dropped: boolean }> {
+    const dropped = await this.store.updatePlacementStep(entry.action.id, step.index, ['planned'], {
+      state: 'cancelled',
+      job: { state: 'cancelled', message },
+      endedAt: this.now(),
+    });
+    return dropped
+      ? { entry: this.withStep(entry, dropped), dropped: true }
+      : { entry, dropped: false };
+  }
+
+  private async reread(entry: Entry): Promise<Entry> {
+    const read = await this.store.getPlacementAction(entry.action.id);
+    return read ? this.remember(read) : entry;
+  }
+
+  private async end(
+    entry: Entry,
+    state: 'failed' | 'aborted' | 'expired',
+    message: string | null,
+    patch: Partial<PlacementAction> = {},
+  ): Promise<Entry> {
+    const left = await this.cancelPlanned(entry, NOT_SENT[state]);
+    if (!left.complete) return this.reread(left.entry);
+    const ended = await this.store.transitionPlacementAction(
+      entry.action.id,
+      [entry.action.state],
+      { ...patch, state, ...(message === null ? {} : { message }) },
+    );
+    if (!ended) return this.reread(left.entry);
+    await this.closeEvents(ended);
+    return this.withAction(left.entry, ended);
+  }
+
+  private async patchStep(
+    entry: Entry,
+    step: PlacementStep,
+    next: PlacementStep,
+    from: readonly PlacementStepState[],
+  ): Promise<Entry> {
+    const patch: PlacementStepPatch = {};
+    if (next.state !== step.state) patch.state = next.state;
+    if (JSON.stringify(next.job) !== JSON.stringify(step.job)) patch.job = next.job;
+    if (next.endedAt !== step.endedAt) patch.endedAt = next.endedAt;
+    if (next.startedAt !== step.startedAt) patch.startedAt = next.startedAt;
+    if (Object.keys(patch).length === 0) return entry;
+    const written = await this.store.updatePlacementStep(
+      entry.action.id,
+      step.index,
+      from,
+      patch,
+      step.state === 'sending'
+        ? { claimOrder: step.claimOrder, sendingAt: step.sendingAt }
+        : undefined,
+    );
+    return written ? this.withStep(entry, written) : this.reread(entry);
+  }
+
+  private async reportRecoveredStart(
+    entry: Entry,
+    before: PlacementStep,
+    connectionId: string,
+  ): Promise<void> {
+    if (before.state !== 'sending') return;
+    const after = entry.steps.find((each) => each.index === before.index);
+    if (!after || (after.state !== 'running' && after.state !== 'done')) return;
+    await this.raiseEvent(entry, connectionId, after);
+  }
+
+  async followOnPoll(
+    connectionId: string,
+    read: { report?: RunReport; nodes?: readonly RunNode[] },
+  ): Promise<void> {
+    const seedId = this.port.seedOf(connectionId);
+    if (this.liveSteps(seedId).length === 0) return;
+    const settling = this.liveSteps(seedId).some((step) => step.cancelAcceptedAt !== null);
+    try {
+      await this.follow(seedId, {
+        connectionId,
+        report: read.report,
+        nodes: settling ? undefined : read.nodes,
+      });
+    } catch (err) {
+      this.warn(`Could not follow the slot rebalance on ${seedId}: ${errorText(err)}`);
+    }
+  }
+
+  private async follow(
+    seedId: string,
+    options: {
+      connectionId?: string;
+      report?: RunReport;
+      nodes?: readonly RunNode[];
+      force?: boolean;
+      fallback?: boolean;
+      open?: readonly PlacementAction[];
+    } = {},
+  ): Promise<SlotMoveRead | undefined> {
+    const entries = await this.load(seedId, options.open);
+    const now = this.now();
+    const live = entries.flatMap((entry) =>
+      entry.steps.filter((step) => LIVE_STEP.includes(step.state)).map((step) => ({ entry, step })),
+    );
+    const followed = this.followedAt.get(seedId);
+    const due =
+      options.force ||
+      options.report !== undefined ||
+      followed === undefined ||
+      now - followed >= (options.fallback ? FALLBACK_FOLLOW_MS : REBALANCE_FOLLOW_MS);
+    let read: SlotMoveRead | undefined;
+    if (live.length > 0 && due) {
+      this.followedAt.set(seedId, now);
+      try {
+        const via = options.connectionId ?? seedId;
+        if (options.report && options.nodes) {
+          read = { report: options.report, nodes: [] };
+        } else if (options.report) {
+          const discovered = await this.port.readSlotMoves(via);
+          read = { report: options.report, nodes: discovered.nodes };
+        } else {
+          read = await this.port.readSlotMoves(via, options.nodes);
+        }
+        const nodes = options.nodes ?? read.nodes;
+        for (const { entry, step } of live) {
+          const current = this.entryOf(seedId, entry.action.id);
+          const latest = current.steps.find((each) => each.index === step.index) ?? step;
+          const next =
+            latest.state === 'sending'
+              ? now - (latest.sendingAt ?? now) >= REBALANCE_JOB_LISTING_GRACE_MS
+                ? recoverStep(latest, read.report, nodes, now)
+                : latest
+              : followStep(latest, read.report, nodes, this.now());
+          const written = await this.patchStep(current, latest, next, [latest.state]);
+          await this.reportRecoveredStart(written, latest, options.connectionId ?? seedId);
+          const after = written.steps.find((each) => each.index === step.index);
+          if (after && !LIVE_STEP.includes(after.state)) {
+            this.port.slotMoveEnded(options.connectionId ?? seedId);
+          }
+        }
+      } catch (err) {
+        this.warn(`Could not follow the slot rebalance on ${seedId}: ${errorText(err)}`);
+      }
+    }
+    for (const entry of entries) await this.settle(this.entryOf(seedId, entry.action.id));
+    return read;
+  }
+
+  private async settle(entry: Entry): Promise<Entry> {
+    const { action, steps } = entry;
+    const now = this.now();
+    if (action.state === 'verifying') return this.verify(entry, now);
+    if (action.state !== 'running') return entry;
+    if (steps.some((step) => LIVE_STEP.includes(step.state))) return entry;
+    const cancelled = steps.some(
+      (step) => step.cancelAcceptedAt !== null || step.cancelRequestedAt !== null,
+    );
+    if (cancelled && !steps.every((step) => step.state === 'done')) {
+      return this.end(entry, 'aborted', 'Cancelled.');
+    }
+    const move = nextMove(action, steps, { gate: ALLOWED, nodes: [], now });
+    if (move.kind === 'fail') return this.end(entry, 'failed', move.message);
+    if (move.kind === 'verify') return this.toVerify(entry);
+    return entry;
+  }
+
+  private async expireUnstarted(entry: Entry): Promise<void> {
+    const expired = await this.store.transitionPlacementAction(entry.action.id, ['approved'], {
+      state: 'expired',
+      message: NOT_STARTED,
+    });
+    if (!expired) {
+      await this.reread(entry);
+      return;
+    }
+    await this.cancelPlanned(this.withAction(entry, expired), NOT_SENT.expired);
+    await this.closeEvents(expired);
+  }
+
+  private async cancelPlanned(
+    entry: Entry,
+    message: string,
+  ): Promise<{ entry: Entry; complete: boolean }> {
+    let current = entry;
+    let complete = true;
+    for (const step of entry.steps) {
+      if (step.state !== 'planned') continue;
+      const drop = await this.tryDrop(current, step, message);
+      current = drop.entry;
+      complete &&= drop.dropped;
+    }
+    return { entry: current, complete };
+  }
+
+  private async toVerify(entry: Entry, notSent: string = NOT_SENT.verifying): Promise<Entry> {
+    const left = await this.cancelPlanned(entry, notSent);
+    if (!left.complete) return this.reread(left.entry);
+    const verifying = await this.store.transitionPlacementAction(entry.action.id, ['running'], {
+      state: 'verifying',
+    });
+    if (!verifying) return this.reread(left.entry);
+    return this.verify(this.withAction(left.entry, verifying), this.now());
+  }
+
+  private async verify(entry: Entry, now: number): Promise<Entry> {
+    const view = actionRunView(entry.action, entry.steps);
+    const run = withOutcome(
+      { ...view, state: 'succeeded', jobsBefore: [] } as RebalanceRun,
+      this.port.sampleOf(entry.action.connectionId),
+      now,
+    );
+    if (!run.outcome && !run.outcomeUnavailable) return entry;
+    const verdict: PlacementVerdict = run.outcome
+      ? { outcome: run.outcome }
+      : { outcomeUnavailable: true };
+    const done = await this.store.transitionPlacementAction(entry.action.id, ['verifying'], {
+      state: 'succeeded',
+      verdict,
+      verifiedAt: now,
+      ...(run.outcome ? { loadMeasured: { actualRatio: run.outcome.actualRatio } } : {}),
+    });
+    if (!done) return entry;
+    await this.closeEvents(done);
+    return this.withAction(entry, done);
+  }
+
+  async followRuns(connectionId: string): Promise<RebalanceRunView[]> {
+    const seedId = this.port.seedOf(connectionId);
+    await this.follow(seedId, { connectionId });
+    const now = this.now();
+    this.forgetOld(now);
+    const page = await this.store.listPlacementActions(seedId, { limit: 100 });
+    const kept = page.items.filter(
+      (action) =>
+        action.kind === 'spread' &&
+        action.startedAt !== null &&
+        (action.endedAt === null || now - action.endedAt < REBALANCE_RUN_KEPT_MS),
+    );
+    const views: RebalanceRunView[] = [];
+    for (const action of kept) {
+      const entry =
+        this.cache.get(seedId)?.get(action.id) ?? (await this.store.getPlacementAction(action.id));
+      if (entry) views.push(actionRunView(entry.action, entry.steps));
+    }
+    return views.sort((a, b) => b.startedAt - a.startedAt);
+  }
+
+  async cancelSource(
+    connectionId: string,
+    sourceShardId: string,
+    actor: ActivityActor,
+  ): Promise<PlacementCancelResult> {
+    const found: { entry?: Entry; step?: PlacementStep } = {};
+    const result = await this.cancelRunning(connectionId, sourceShardId, found);
+    if (found.entry) {
+      this.record(
+        actor,
+        'placement.action.abort',
+        ABORT_STATUS[result.status],
+        connectionId,
+        found.entry.action,
+        {
+          step: found.step?.index ?? null,
+          sourceShardId,
+          outcome: result.status,
+          ...(result.status === 'refused' ? { message: result.message } : {}),
+          ...(result.status === 'foreign_job' ? { jobName: result.jobName } : {}),
+        },
+      );
+    }
+    return result;
+  }
+
+  private async cancelRunning(
+    connectionId: string,
+    sourceShardId: string,
+    found: { entry?: Entry; step?: PlacementStep },
+    retry = true,
+  ): Promise<PlacementCancelResult> {
+    const blockedBy = this.port.cancelBlocker(connectionId);
+    if (blockedBy) return { status: 'blocked', blockedBy };
+    const seedId = this.port.seedOf(connectionId);
+    const read = await this.follow(seedId, { connectionId, force: true });
+    const entry = this.entriesOf(seedId).find(
+      (each) => each.action.state === 'running' && each.action.sourceShardId === sourceShardId,
+    );
+    if (!entry) return { status: 'not_running' };
+    found.entry = entry;
+    const step = entry.steps.find((each) => LIVE_STEP.includes(each.state));
+    found.step = step;
+    if (!step) {
+      const ended = await this.end(entry, 'aborted', 'Cancelled.');
+      if (retry && ended.action.state === 'running') {
+        return this.cancelRunning(connectionId, sourceShardId, found, false);
+      }
+      return { status: 'cancelling', run: actionRunView(ended.action, ended.steps) };
+    }
+    const key = entry.action.id;
+    const stored = await this.store.getPlacementAction(key);
+    const fresh = stored?.steps.find((each) => each.index === step.index) ?? step;
+    const earlier = fresh.cancelAcceptedAt !== null || this.cancelsInFlight.has(key);
+    const report = read?.report;
+    const sourceRead =
+      report !== undefined &&
+      (report.complete !== false || (report.jobsReadNodeIds ?? []).includes(sourceShardId));
+    if (!earlier && !sourceRead) {
+      return {
+        status: 'refused',
+        message: 'Could not read the slot migrations on the hot shard, so no cancel was sent',
+      };
+    }
+    const foreign = report && this.foreignJob(entry, report, sourceShardId);
+    if (foreign) return { status: 'foreign_job', jobName: foreign };
+    const source = read?.nodes.find((node) => node.id === sourceShardId);
+    if (!source) {
+      return {
+        status: 'refused',
+        message: 'Could not find the hot shard in CLUSTER NODES, so no cancel was sent',
+      };
+    }
+    const inFlight = this.cancelsInFlight.get(key) ?? {
+      count: 0,
+      requestedBefore: fresh.cancelRequestedAt,
+    };
+    inFlight.count += 1;
+    this.cancelsInFlight.set(key, inFlight);
+    try {
+      const marked = await this.store.updatePlacementStep(key, step.index, LIVE_STEP, {
+        cancelRequestedAt: this.now(),
+        ...(earlier
+          ? {}
+          : { failedBeforeCancel: report?.failed.map((each) => each.jobName) ?? [] }),
+      });
+      if (marked) {
+        const current = this.withStep(entry, marked);
+        const call = await this.port.cancelSlotMigrations(connectionId, source);
+        this.port.slotMoveEnded(connectionId);
+        this.followedAt.delete(seedId);
+        return await this.answerCancel(current, step.index, call, inFlight);
+      }
+    } finally {
+      inFlight.count -= 1;
+      if (inFlight.count === 0) this.cancelsInFlight.delete(key);
+    }
+    await this.reread(entry);
+    if (retry) return this.cancelRunning(connectionId, sourceShardId, found, false);
+    return {
+      status: 'refused',
+      message: 'The step ended while the cancel was marked, so no cancel was sent',
+    };
+  }
+
+  private async answerCancel(
+    entry: Entry,
+    index: number,
+    call: SlotMoveCall,
+    inFlight: { count: number; requestedBefore: number | null },
+  ): Promise<PlacementCancelResult> {
+    const key = entry.action.id;
+    let current = this.remember((await this.store.getPlacementAction(key)) ?? entry);
+    const now = current.steps.find((each) => each.index === index);
+    const same = now !== undefined && now.cancelAcceptedAt === null;
+    if (call.status === 'maybe_sent') {
+      if (same && LIVE_STEP.includes(now.state)) {
+        const accepted = await this.store.updatePlacementStep(key, index, LIVE_STEP, {
+          cancelAcceptedAt: this.now(),
+        });
+        if (accepted) current = this.withStep(current, accepted);
+      }
+      await this.cancelPlanned(current, NOT_SENT.aborted);
+      return { status: 'refused', message: call.message };
+    }
+    if (call.status !== 'sent') {
+      if (inFlight.count === 1 && same) {
+        const restored = await this.store.updatePlacementStep(key, index, null, {
+          cancelRequestedAt: inFlight.requestedBefore,
+        });
+        if (restored) this.withStep(current, restored);
+      }
+      return { status: 'refused', message: call.message };
+    }
+    if (same && LIVE_STEP.includes(now.state)) {
+      const accepted = await this.store.updatePlacementStep(key, index, LIVE_STEP, {
+        cancelAcceptedAt: this.now(),
+      });
+      if (accepted) current = this.withStep(current, accepted);
+    }
+    current = (await this.cancelPlanned(current, NOT_SENT.aborted)).entry;
+    return { status: 'cancelling', run: actionRunView(current.action, current.steps) };
+  }
+
+  private foreignJob(entry: Entry, report: RunReport, sourceShardId: string): string | undefined {
+    const ours = entry.steps.flatMap((step) => (step.job?.jobName ? [step.job.jobName] : []));
+    const listed = report.jobViews.find(
+      (view) =>
+        view.jobName !== undefined &&
+        (view.sourceNodeId === sourceShardId || view.targetNodeId === sourceShardId) &&
+        !ours.includes(view.jobName) &&
+        !entry.steps.some(
+          (step) =>
+            LIVE_STEP.includes(step.state) &&
+            matchesJob(stepAsRun(step), stepAsRun(step).jobs[0], view),
+        ),
+    );
+    return listed?.jobName;
+  }
+
+  tick(): Promise<void> {
+    if (this.ticking || this.stopped) return this.ticking ?? Promise.resolve();
+    const ticking = this.tickOnce().finally(() => {
+      this.ticking = null;
+    });
+    this.ticking = ticking;
+    return ticking;
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    await this.ticking;
+  }
+
+  private async tickOnce(): Promise<void> {
+    let open: PlacementAction[];
+    try {
+      open = await this.store.listOpenPlacementActions();
+    } catch (err) {
+      this.warn(`The placement runner could not list the open actions: ${errorText(err)}`);
+      return;
+    }
+    for (const actionId of [...this.closing.keys()]) await this.closeIfEnded(actionId);
+    for (const connectionId of [...this.removed]) {
+      if (this.port.knows(connectionId)) this.removed.delete(connectionId);
+      else await this.endRemoved(connectionId);
+    }
+    const seeds = [...new Set(open.map((action) => action.connectionId))].filter(
+      (seedId) => this.port.knows(seedId) && !this.removed.has(seedId),
+    );
+    const ended = [...this.cache.keys()].filter(
+      (seedId) =>
+        !seeds.includes(seedId) &&
+        this.entriesOf(seedId).some((entry) => entry.action.endedAt === null),
+    );
+    for (const seedId of [...ended, ...seeds]) {
+      if (this.stopped) return;
+      if (this.starting.has(seedId)) continue;
+      try {
+        if (!seeds.includes(seedId)) {
+          await this.load(seedId, open);
+          continue;
+        }
+        await this.follow(seedId, { fallback: true, open });
+        for (const entry of this.entriesOf(seedId)) {
+          if (this.stopped) return;
+          if (entry.action.state === 'running' || entry.action.state === 'approved') {
+            await this.advance(entry);
+          }
+        }
+      } catch (err) {
+        this.warn(`The placement runner tick failed on ${seedId}: ${errorText(err)}`);
+      }
+    }
+    this.forgetOld(this.now());
+  }
+
+  private async checkStep(
+    entry: Entry,
+    step: PlacementStep,
+  ): Promise<{ gate: PlacementGateResult; limits: PlacementBudgetLimits | null }> {
+    if (!this.gate) return { gate: GATE_NOT_READY, limits: null };
+    try {
+      const policy = this.policyOf ? await this.policyOf(entry.action.connectionId) : null;
+      return {
+        gate: await this.gate(entry.action, step, policy ?? undefined),
+        limits: policy?.settings ?? entry.action.settingsSnapshot,
+      };
+    } catch (err) {
+      this.warn(
+        `Could not run the safety checks for step ${step.index} of placement action ${entry.action.id}: ${errorText(err)}`,
+      );
+      return { gate: GATE_UNREADABLE, limits: null };
+    }
+  }
+
+  private async advance(entry: Entry): Promise<void> {
+    const seedId = entry.action.connectionId;
+    const now = this.now();
+    if (entry.action.state === 'approved' && entry.action.approvedBy?.source !== 'system') {
+      const approvedAt = entry.action.approvedAt ?? entry.action.createdAt;
+      if (now - approvedAt >= PLACEMENT_APPROVED_START_MS) await this.expireUnstarted(entry);
+      return;
+    }
+    const plain = nextMove(entry.action, entry.steps, { gate: ALLOWED, nodes: [], now });
+    if (plain.kind === 'wait' || plain.kind === 'fail' || plain.kind === 'verify') {
+      if (entry.action.state === 'approved' && plain.kind !== 'wait') {
+        await this.end(
+          entry,
+          plain.kind === 'fail' ? 'failed' : 'expired',
+          plain.kind === 'fail' ? plain.message : null,
+        );
+      }
+      return;
+    }
+    let read: SlotMoveRead;
+    try {
+      read = await this.port.readSlotMoves(seedId);
+    } catch (err) {
+      this.warn(
+        `Could not read the cluster for placement action ${entry.action.id}: ${errorText(err)}`,
+      );
+      const planned = entry.steps.find((step) => step.state === 'planned');
+      if (!planned) return;
+      await this.recordGate(entry, planned.index, CLUSTER_UNREADABLE, now);
+      await this.afterGiveBack(seedId, entry.action.id, CLUSTER_UNREADABLE.blockers, null, now);
+      return;
+    }
+    const next = entry.steps.find((step) => step.state === 'planned');
+    const checked = next ? await this.checkStep(entry, next) : { gate: ALLOWED, limits: null };
+    const { gate } = checked;
+    const decided = await this.recordGate(entry, next?.index ?? null, gate, now);
+    const move = nextMove(decided.action, decided.steps, { gate, nodes: read.nodes, now });
+    switch (move.kind) {
+      case 'send': {
+        if (!checked.limits || move.step.index !== next?.index) return;
+        const ready = decided.action.state === 'approved' ? await this.start(decided) : decided;
+        if (!ready) return;
+        const sent = await this.send(ready, move.step, SYSTEM_PLACEMENT_ACTOR, {
+          connectionId: seedId,
+          nodes: read.nodes,
+          jobsBefore: jobNamesOf(read.report),
+          limits: checked.limits,
+          retry: true,
+        });
+        if (sent.status === 'blocked' && sent.blockedBy === 'gate') {
+          await this.afterGiveBack(seedId, entry.action.id, sent.blockers ?? [], read.nodes, now);
+        }
+        return;
+      }
+      case 'drop':
+        await this.dropStep(decided, move.step, move.message);
+        return;
+      case 'verify':
+        await this.toVerify(decided, move.notSent);
+        return;
+      case 'expire':
+        await this.end(decided, 'expired', move.message);
+        return;
+      case 'fail':
+        await this.end(decided, 'failed', move.message);
+        return;
+      case 'wait':
+        return;
+    }
+  }
+
+  private async afterGiveBack(
+    seedId: string,
+    actionId: string,
+    blockers: PlacementBlocker[],
+    nodes: readonly SlotMoveNode[] | null,
+    now: number,
+  ): Promise<void> {
+    const current = this.cache.get(seedId)?.get(actionId);
+    if (!current) return;
+    const gate = { allowed: false, blockers, warnings: [] };
+    const move = nextMove(current.action, current.steps, { gate, nodes, now });
+    if (move.kind === 'verify') await this.toVerify(current, move.notSent);
+    if (move.kind === 'expire') await this.end(current, 'expired', move.message);
+  }
+
+  private async recordGate(
+    entry: Entry,
+    stepIndex: number | null,
+    gate: PlacementGateResult,
+    now: number,
+    givenBack = false,
+  ): Promise<Entry> {
+    const decision: PlacementGateDecision = {
+      at: now,
+      stepIndex,
+      result: gate,
+      ...(givenBack ? { givenBack: true as const } : {}),
+    };
+    let current = entry;
+    for (let attempt = 0; attempt < STORE_ATTEMPTS; attempt += 1) {
+      const { state, gateDecisions } = current.action;
+      if (state !== 'approved' && state !== 'running') return current;
+      const last = gateDecisions.at(-1);
+      if (
+        last &&
+        last.stepIndex === stepIndex &&
+        (sameBlockers(last.result, gate) || (gate.allowed && last.givenBack))
+      ) {
+        return current;
+      }
+      const written = await this.store.transitionPlacementAction(
+        current.action.id,
+        [state],
+        { state, gateDecisions: [...gateDecisions, decision] },
+        { gateDecisions: gateDecisions.length },
+      );
+      if (written) return this.withAction(current, written);
+      current = await this.reread(current);
+    }
+    return current;
+  }
+
+  async connectionRemoved(connectionId: string): Promise<void> {
+    this.removed.add(connectionId);
+    await this.endRemoved(connectionId);
+  }
+
+  private async endRemoved(connectionId: string): Promise<void> {
+    const openOf = async () =>
+      (await this.store.listOpenPlacementActions()).filter(
+        (action) => action.connectionId === connectionId,
+      );
+    try {
+      for (const action of await openOf()) {
+        const read = await this.store.getPlacementAction(action.id);
+        if (read) await this.end(this.remember(read), 'failed', CONNECTION_REMOVED);
+      }
+      this.followedAt.delete(connectionId);
+      this.recentSteps.delete(connectionId);
+      if ((await openOf()).length === 0) this.removed.delete(connectionId);
+    } catch (err) {
+      this.warn(
+        `Could not end the placement actions of removed connection ${connectionId}: ${errorText(err)}`,
+      );
+    }
+  }
+
+  async recover(): Promise<void> {
+    try {
+      await this.store.freeOrphanedPlacementLocks();
+      const open = await this.store.listOpenPlacementActions();
+      const seeds = [...new Set(open.map((action) => action.connectionId))].filter((seedId) =>
+        this.port.knows(seedId),
+      );
+      for (const seedId of seeds) {
+        const entries = await this.load(seedId, open);
+        const live = entries.flatMap((entry) =>
+          entry.steps
+            .filter((step) => LIVE_STEP.includes(step.state))
+            .map((step) => ({ entry, step })),
+        );
+        if (live.length === 0) continue;
+        const now = this.now();
+        const pending = live.filter(
+          ({ step }) =>
+            step.state === 'running' ||
+            now - (step.sendingAt ?? 0) >= REBALANCE_JOB_LISTING_GRACE_MS,
+        );
+        if (pending.length === 0) continue;
+        const read = await this.port.readSlotMoves(seedId);
+        for (const { entry, step } of pending) {
+          const current = this.entryOf(seedId, entry.action.id);
+          const written = await this.patchStep(
+            current,
+            step,
+            recoverStep(step, read.report, read.nodes, now),
+            [step.state],
+          );
+          await this.reportRecoveredStart(written, step, seedId);
+        }
+      }
+    } catch (err) {
+      this.warn(`Could not recover the placement actions after a restart: ${errorText(err)}`);
+    }
+  }
+}

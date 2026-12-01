@@ -52,6 +52,8 @@ import type {
   PlacementActionState,
   PlacementStep,
   PlacementStepPatch,
+  PlacementStepClaim,
+  PlacementStepClaimHeld,
   PlacementStepState,
   PlacementStepRead,
   SessionNamespace,
@@ -599,6 +601,11 @@ export function toSlowLogEntry(entry: StoredLogEntryBase): {
   };
 }
 
+export interface PlacementActionExpect {
+  gateDecisions?: number;
+  anomalyEventIds?: number;
+}
+
 export interface StoragePort {
   initialize(): Promise<void>;
   close(): Promise<void>;
@@ -889,12 +896,19 @@ export interface StoragePort {
     id: string,
     from: readonly PlacementActionState[],
     patch: PlacementActionPatch,
+    expect?: PlacementActionExpect,
   ): Promise<PlacementAction | null>;
   updatePlacementStep(
     actionId: string,
     index: number,
     from: readonly PlacementStepState[] | null,
     patch: PlacementStepPatch,
+    claim?: PlacementStepClaimHeld,
+  ): Promise<PlacementStep | null>;
+  claimPlacementStep(
+    actionId: string,
+    index: number,
+    claim: PlacementStepClaim,
   ): Promise<PlacementStep | null>;
   freeOrphanedPlacementLocks(): Promise<number>;
   placementStepsSince(connectionId: string, since: number): Promise<PlacementStepRead[]>;

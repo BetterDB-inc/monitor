@@ -142,6 +142,7 @@ import type {
   KvCacheFootprintQuery,
   KvCacheSampleQuery,
   KvCacheSampleTotals,
+  PlacementActionExpect,
 } from '../../common/interfaces/storage-port.interface';
 import type {
   ReadinessBand,
@@ -158,6 +159,8 @@ import type {
   PlacementActionState,
   PlacementStep,
   PlacementStepPatch,
+  PlacementStepClaim,
+  PlacementStepClaimHeld,
   PlacementStepState,
   PlacementStepRead,
   KvCacheEngineSample,
@@ -1539,6 +1542,7 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
 
   private placementActions = new Map<string, PlacementAction>();
   private placementSteps = new Map<string, PlacementStep[]>();
+  private placementClaims = 0;
   private placementLocks = new Map<string, { actionId: string; acquiredAt: number }>();
 
   async createPlacementAction(
@@ -1606,10 +1610,19 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     id: string,
     from: readonly PlacementActionState[],
     patch: PlacementActionPatch,
+    expect: PlacementActionExpect = {},
   ): Promise<PlacementAction | null> {
     assertPlacementMove(id, from, patch.state);
     const current = this.placementActions.get(id);
     if (!current || !from.includes(current.state)) return null;
+    if (
+      (expect.gateDecisions !== undefined &&
+        current.gateDecisions.length !== expect.gateDecisions) ||
+      (expect.anomalyEventIds !== undefined &&
+        current.anomalyEventIds.length !== expect.anomalyEventIds)
+    ) {
+      return null;
+    }
     const endStamp = placementEndStamp(patch, Date.now());
     const next = {
       ...current,
@@ -1663,12 +1676,19 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     index: number,
     from: readonly PlacementStepState[] | null,
     patch: PlacementStepPatch,
+    claim?: PlacementStepClaimHeld,
   ): Promise<PlacementStep | null> {
     const steps = this.placementSteps.get(actionId);
     const position = steps?.findIndex((each) => each.index === index) ?? -1;
     if (!steps || position < 0) return null;
     const current = steps[position];
     if (from && !from.includes(current.state)) return null;
+    if (
+      claim &&
+      (current.claimOrder !== claim.claimOrder || current.sendingAt !== claim.sendingAt)
+    ) {
+      return null;
+    }
     const next = {
       ...current,
       ...definedOf(patch),
@@ -1676,6 +1696,25 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       index,
       sourceNodeId: current.sourceNodeId,
       targetNodeId: current.targetNodeId,
+    };
+    steps[position] = next;
+    return structuredClone(next);
+  }
+
+  async claimPlacementStep(
+    actionId: string,
+    index: number,
+    claim: PlacementStepClaim,
+  ): Promise<PlacementStep | null> {
+    const steps = this.placementSteps.get(actionId);
+    const position = steps?.findIndex((each) => each.index === index) ?? -1;
+    if (!steps || position < 0 || steps[position].state !== 'planned') return null;
+    this.placementClaims += 1;
+    const next: PlacementStep = {
+      ...steps[position],
+      ...claim,
+      state: 'sending',
+      claimOrder: this.placementClaims,
     };
     steps[position] = next;
     return structuredClone(next);

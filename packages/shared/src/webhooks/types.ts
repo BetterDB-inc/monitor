@@ -39,6 +39,7 @@ export enum WebhookEventType {
   MONITOR_SESSION_SKIPPED = 'monitor.session.skipped',
   MONITOR_TRIGGER_CREATED = 'monitor.trigger.created',
   RETRY_AMPLIFICATION_DETECTED = 'retry_amplification.detected',
+  PLACEMENT_ACTION_STARTED = 'placement.action.started',
 }
 
 // Injection tokens for proprietary webhook services
@@ -84,6 +85,7 @@ export const PRO_EVENTS: WebhookEventType[] = [
   WebhookEventType.MONITOR_TRIGGER_CREATED,
   WebhookEventType.CVE_CRITICAL_DETECTED,
   WebhookEventType.RETRY_AMPLIFICATION_DETECTED,
+  WebhookEventType.PLACEMENT_ACTION_STARTED,
 ];
 
 export const ENTERPRISE_EVENTS: WebhookEventType[] = [
@@ -106,6 +108,11 @@ import type { MetricKind } from '../types/metric-forecasting.types';
 import type { KvCacheEvictionRiskData, KvCacheHitRateLowData } from '../types/kv-cache.types';
 import type { ScalingReadinessLowData } from '../types/scaling-readiness.types';
 import type { ServedClusterNodeRef } from '../utils/cluster-node-link';
+import type {
+  PlacementActionKind,
+  PlacementApprover,
+  PlacementMode,
+} from '../types/placement.types';
 export { Tier };
 
 /**
@@ -146,6 +153,7 @@ export const WEBHOOK_EVENT_TIERS: Record<WebhookEventType, Tier> = {
   [WebhookEventType.DATA_LOSS_DETECTED]: Tier.pro,
   [WebhookEventType.LATENCY_REGRESSION_DETECTED]: Tier.pro,
   [WebhookEventType.RETRY_AMPLIFICATION_DETECTED]: Tier.pro,
+  [WebhookEventType.PLACEMENT_ACTION_STARTED]: Tier.pro,
   [WebhookEventType.INFERENCE_SLA_BREACH]: Tier.pro,
   [WebhookEventType.MONITOR_TRIGGER_CREATED]: Tier.pro,
   [WebhookEventType.CVE_CRITICAL_DETECTED]: Tier.pro,
@@ -430,6 +438,21 @@ export interface RetryAmplificationDetectedData {
   node?: ServedClusterNodeRef;
 }
 
+export interface PlacementActionStartedData {
+  actionId: string;
+  kind: PlacementActionKind;
+  mode: PlacementMode;
+  approvedBy: PlacementApprover['source'] | null;
+  sourceShardId: string;
+  moves: Array<{ targetShardId: string; targetAddr: string; slots: number }>;
+  slots: number;
+  message: string;
+  timestamp: number;
+  instance: WebhookInstanceInfo;
+  connectionId?: string;
+  node?: ServedClusterNodeRef;
+}
+
 /**
  * PRO tier webhook events service interface
  * Implemented by proprietary/webhook-pro/webhook-events-pro.service.ts
@@ -566,6 +589,8 @@ export interface IWebhookEventsProService {
   dispatchLatencyRegressionDetected(data: LatencyRegressionDetectedData): Promise<void>;
 
   dispatchRetryAmplificationDetected(data: RetryAmplificationDetectedData): Promise<void>;
+
+  dispatchPlacementActionStarted(data: PlacementActionStartedData): Promise<void>;
 
   dispatchReplicationDivergence(data: ReplicationDivergenceData): Promise<void>;
 

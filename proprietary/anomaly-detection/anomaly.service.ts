@@ -40,6 +40,8 @@ import {
   excludedPrimaryIds,
   INCIDENT_LOOKBACK_MS,
   type ClusterNodeRef,
+  type PlacementAction,
+  type PlacementStep,
   type ServedClusterNodeRef,
 } from '@betterdb/shared';
 import { AnomalySavedBus, SavedAnomaly } from '@app/common/services/anomaly-saved-bus';
@@ -163,25 +165,23 @@ import {
 } from '../placement/placement-facts';
 import {
   type ConfirmedMove,
-  type RebalanceCancelResult,
-  type RebalanceRun,
-  type RebalanceRunActor,
   type RebalanceRunResult,
-  type RebalanceRunView,
   type RunNode,
-  REBALANCE_FOLLOW_MS,
   executionBlocker,
-  followRun,
+  jobNamesOf,
   runNodesOf,
   cancelledFailure,
-  isRunKept,
-  migrateSlotsArgs,
   recheckFailure,
-  runView,
   sameMoves,
-  startRun,
-  withOutcome,
 } from './slot-rebalance-run';
+import type {
+  SlotMoveCall,
+  SlotMoveFollower,
+  SlotMoveNode,
+  SlotMovePort,
+  SlotMovePrepared,
+  SlotMoveRead,
+} from '../placement/placement-runner';
 import { isManagedProviderBuild } from '@app/monitor/provider-detector';
 import {
   BACKLOG_COVERAGE_CRITICAL_SEC,
@@ -921,7 +921,7 @@ interface RetryAmplificationReport {
 @Injectable()
 export class AnomalyService
   extends MultiConnectionPoller
-  implements OnModuleInit, AnomalyEventSink
+  implements OnModuleInit, AnomalyEventSink, SlotMovePort
 {
   protected readonly logger = new Logger(AnomalyService.name);
 
@@ -1073,17 +1073,13 @@ export class AnomalyService
   private rebalancePolicyResolver: ((seedId: string) => Promise<RebalancePolicy>) | null = null;
   private rebalancePolicyWarned = new Map<string, string>();
   private historyCapWarnedAt = new Map<string, number>();
-  private rebalanceRuns = new Map<string, Map<string, RebalanceRun>>();
-  private replacedRebalanceRuns = new Map<string, RebalanceRun[]>();
   private placementIncidentReads = new Map<string, PlacementIncidentMemory>();
   private placementIncidentsReading = new Map<string, Promise<PlacementIncidentsRead>>();
   private placementUnresolvedReading = new Map<string, Promise<PlacementUnresolvedEvent[]>>();
   private clusterNodesObserver:
     | ((connectionId: string, nodes: readonly ClusterNode[], at: number) => void)
     | null = null;
-  private rebalanceStarting = new Set<string>();
-  private rebalanceFollowedAt = new Map<string, number>();
-  private cancelsInFlight = new Map<string, { count: number; requestedBefore?: number }>();
+  private slotMoveFollower: SlotMoveFollower | null = null;
   private failuresHeldForCancel = new Map<string, SlotMigrationFinding[]>();
   private slotMigrationReadOnPoll = new Map<
     string,
@@ -1725,6 +1721,7 @@ export class AnomalyService
   }
 
   protected onConnectionRemoved(connectionId: string): void {
+    void this.slotMoveFollower?.connectionRemoved(connectionId);
     this.setSummaryEvents(connectionId, []);
     this.buffers.delete(connectionId);
     this.detectors.delete(connectionId);
@@ -1802,11 +1799,8 @@ export class AnomalyService
     this.hotShardRebalance.delete(connectionId);
     this.rebalancePolicyWarned.delete(connectionId);
     this.historyCapWarnedAt.delete(connectionId);
-    this.rebalanceRuns.delete(connectionId);
-    this.replacedRebalanceRuns.delete(connectionId);
     this.placementIncidentReads.delete(connectionId);
     this.placementIncidentsReading.delete(connectionId);
-    this.rebalanceFollowedAt.delete(connectionId);
     this.slotMigrationReadOnPoll.delete(connectionId);
     this.hotKeyNoteLogged.delete(connectionId);
     this.forgetNodeWriteP99(connectionId);
@@ -7571,38 +7565,11 @@ export class AnomalyService
     );
   }
 
-  private placementRunsOf(connectionId: string, now: number): RebalanceRun[] {
-    const replaced = (this.replacedRebalanceRuns.get(connectionId) ?? []).filter((run) =>
-      isRunKept(run, now),
-    );
-    if (replaced.length > 0) this.replacedRebalanceRuns.set(connectionId, replaced);
-    else this.replacedRebalanceRuns.delete(connectionId);
-    return [...replaced, ...(this.rebalanceRuns.get(connectionId)?.values() ?? [])];
-  }
-
-  placementMovedShardsSince(connectionId: string, since: number): string[] {
-    const runs = this.placementRunsOf(connectionId, Date.now());
-    return [
-      ...new Set(
-        runs
-          .filter((run) => (run.endedAt ?? Infinity) >= since)
-          .flatMap((run) => [run.sourceShardId, ...run.jobs.map((job) => job.targetShardId)]),
-      ),
-    ];
-  }
-
   private observedNodeOf(connectionId: string): string | null {
     return (
       this.connectionRegistry.getObservedNodeId(connectionId) ??
       this.connectionRegistry.getConfig(connectionId)?.membership?.nodeId ??
       null
-    );
-  }
-
-  placementJobsSince(connectionId: string, since: number): number {
-    return this.placementRunsOf(connectionId, Date.now()).reduce(
-      (total, run) => total + (run.startedAt >= since ? run.jobs.length : 0),
-      0,
     );
   }
 
@@ -7938,11 +7905,7 @@ export class AnomalyService
         }
       }),
     );
-    const running =
-      this.rebalanceStarting.has(connectionId) ||
-      [...(this.rebalanceRuns.get(connectionId)?.values() ?? [])].some(
-        (run) => run.state === 'running',
-      );
+    const running = this.slotMoveFollower?.stepRunning(connectionId) ?? false;
     const migration = report ? this.slotMigrationStateOf(connectionId, report) : 'unknown';
     return {
       nodes,
@@ -8003,7 +7966,7 @@ export class AnomalyService
 
   private async writeShard<T>(
     connectionId: string,
-    node: DiscoveredNode,
+    node: Pick<DiscoveredNode, 'id' | 'address' | 'hostname'>,
     timedOut: string,
     write: (client: NodeClient) => Promise<T>,
   ): Promise<T> {
@@ -10272,7 +10235,7 @@ export class AnomalyService
         eventIdsByConn: this.stuckSlotMigrationEventIds,
         metricType: MetricType.SLOT_MIGRATION_STUCK,
       });
-      const runs = [...(this.rebalanceRuns.get(connectionId)?.values() ?? [])];
+      const runs = this.slotMoveFollower?.runsOf(connectionId) ?? [];
       const held: SlotMigrationFinding[] = [];
       const failures = [...(this.failuresHeldForCancel.get(connectionId) ?? []), ...judged.failed];
       for (const finding of failures) {
@@ -10992,17 +10955,10 @@ export class AnomalyService
   }
 
   private rebalanceFollowIsDue(connectionId: string, timestamp: number): boolean {
-    if (!this.followsRebalanceRunWithOwnRead(connectionId)) return false;
-    const followed = this.rebalanceFollowedAt.get(connectionId);
-    if (followed === undefined || Date.now() - followed >= REBALANCE_FOLLOW_MS) return true;
+    const follower = this.slotMoveFollower;
+    if (!follower?.followsWithOwnRead(connectionId)) return false;
+    if (follower.followIsDue(connectionId, Date.now())) return true;
     return this.slotMigrationCheckIsDue(connectionId, timestamp);
-  }
-
-  private followsRebalanceRunWithOwnRead(connectionId: string): boolean {
-    const running = [...(this.rebalanceRuns.get(connectionId)?.values() ?? [])].filter(
-      (run) => run.state === 'running',
-    );
-    return running.length > 0 && running.every((run) => run.cancelAcceptedAt === undefined);
   }
 
   private holdsNewShardLoad(connectionId: string, timestamp: number): boolean {
@@ -12551,152 +12507,325 @@ export class AnomalyService
       .sort((a, b) => b.cpu.ratio - a.cpu.ratio);
   }
 
-  async runRebalance(
+  setSlotMoveFollower(follower: SlotMoveFollower | null): void {
+    this.slotMoveFollower = follower;
+  }
+
+  seedOf(connectionId: string): string {
+    return this.seedIdOf(connectionId) ?? connectionId;
+  }
+
+  knows(connectionId: string): boolean {
+    return this.connectionRegistry.getConfig(connectionId) !== undefined;
+  }
+
+  cancelBlocker(connectionId: string): RebalanceExecutionBlocker | null {
+    if (!this.clusterDiscovery || !this.dialsDataNodes(connectionId)) return 'not_dialed';
+    return null;
+  }
+
+  async prepareSlotMove(
     connectionId: string,
     shardId: string,
     confirmed: readonly ConfirmedMove[],
-    startedBy: RebalanceRunActor,
-  ): Promise<RebalanceRunResult> {
+  ): Promise<SlotMovePrepared | RebalanceRunResult> {
     if (!this.slotMigrationEnabled()) return { status: 'blocked', blockedBy: 'flag_off' };
-    if (this.rebalanceStarting.has(connectionId)) {
-      return { status: 'blocked', blockedBy: 'migration_running' };
-    }
     const signature = hotShardSignature(shardId);
-    const changed = (reason: Extract<RebalanceRunResult, { status: 'changed' }>['reason']): RebalanceRunResult => {
-      this.rebalanceStarting.delete(connectionId);
+    const changed = (
+      reason: Extract<RebalanceRunResult, { status: 'changed' }>['reason'],
+    ): RebalanceRunResult => {
       const detail = this.hotShardDetails.get(connectionId)?.get(signature);
-      return { status: 'changed', reason, rebalance: detail && this.withExecution(connectionId, detail).rebalance };
+      return {
+        status: 'changed',
+        reason,
+        rebalance: detail && this.withExecution(connectionId, detail, false).rebalance,
+      };
     };
     const cached = this.hotShardRebalance.get(connectionId)?.get(signature)?.verdict;
     if (cached?.kind !== 'plan') return changed('no_plan');
     let plan = cached;
-    const blockedBy = this.rebalanceExecution(connectionId, plan).blockedBy;
+    const blockedBy = this.rebalanceExecution(connectionId, plan, false).blockedBy;
     if (blockedBy) return { status: 'blocked', blockedBy };
     if (!sameMoves(plan, confirmed)) return changed('plan_changed');
     const discovery = this.clusterDiscovery;
     if (!discovery) return { status: 'blocked', blockedBy: 'not_dialed' };
-    this.rebalanceStarting.add(connectionId);
+    let nodes: DiscoveredNode[];
+    let migration: SlotMigrationState = 'none';
+    let jobsBefore: string[] = [];
     try {
-      let nodes: DiscoveredNode[];
-      let migration: SlotMigrationState = 'none';
-      let jobsBefore: string[] = [];
-      try {
-        const [discovered, report] = await Promise.all([
-          discovery.discoverNodesIsolated(connectionId, AnomalyService.FANOUT_COMMAND_TIMEOUT_MS),
-          this.clusterMetrics?.readSlotMigrations(connectionId),
-        ]);
-        nodes = discovered;
-        if (report) {
-          migration = this.slotMigrationStateOf(connectionId, report);
-          jobsBefore = [
-            ...new Set([
-              ...report.finishedJobs,
-              ...report.failed.map((entry) => entry.jobName),
-              ...report.jobViews.flatMap((view) => (view.jobName ? [view.jobName] : [])),
-            ]),
-          ];
-        }
-      } catch (err) {
-        return { status: 'refused', message: `Could not re-check the cluster: ${errorText(err)}` };
+      const [discovered, report] = await Promise.all([
+        discovery.discoverNodesIsolated(connectionId, AnomalyService.FANOUT_COMMAND_TIMEOUT_MS),
+        this.clusterMetrics?.readSlotMigrations(connectionId),
+      ]);
+      nodes = discovered;
+      if (report) {
+        migration = this.slotMigrationStateOf(connectionId, report);
+        jobsBefore = jobNamesOf(report);
       }
-      if (migration === 'running') return { status: 'blocked', blockedBy: 'migration_running' };
-      if (migration === 'unknown') {
-        return {
-          status: 'refused',
-          message: 'Could not confirm that no slot migration is running on every primary',
-        };
-      }
-      const latest = this.hotShardRebalance.get(connectionId)?.get(signature)?.verdict;
-      if (latest !== cached) {
-        if (latest?.kind !== 'plan') return changed('no_plan');
-        const remade =
-          sameMoves(latest, confirmed) &&
-          latest.support === plan.support &&
-          !this.refusedRebalancePlans.has(latest);
-        if (!remade) return changed('plan_changed');
-        plan = latest;
-      }
-      let policy: RebalancePolicy;
-      try {
-        policy = await this.rebalancePolicyFor(connectionId);
-      } catch (err) {
-        return {
-          status: 'refused',
-          message: `Could not read the placement policy: ${errorText(err)}`,
-        };
-      }
-      const excluded = movesExcludedBy(plan, {
-        ...policy,
-        excludedShardIds: excludedPrimaryIds(
-          policy.excludedShardIds,
-          nodes.map((node) => ({ id: node.id, master: node.masterId ?? '-' })),
-        ),
-      });
-      const failure = recheckFailure(plan, nodes) ?? (excluded ? 'policy_excludes' : undefined);
-      const source = nodes.find((node) => node.id === plan.sourceShardId);
-      if (failure || !source) {
-        this.hotShardRebalance.get(connectionId)?.delete(signature);
-        this.refusedRebalancePlans.set(plan, 'plan_outdated');
-        return changed(failure ?? 'source_unhealthy');
-      }
-      const timedOut = `CLUSTER MIGRATESLOTS did not answer within ${AnomalyService.FANOUT_COMMAND_TIMEOUT_MS}ms; the migration may still have started`;
-      const notConnected = `Could not connect to the hot shard within ${AnomalyService.FANOUT_COMMAND_TIMEOUT_MS}ms; no migration was started`;
-      const record = () => {
-        const run = startRun(plan, startedBy, Date.now(), jobsBefore);
-        const runs = this.rebalanceRuns.get(connectionId) ?? new Map<string, RebalanceRun>();
-        const replaced = runs.get(plan.sourceShardId);
-        if (replaced) {
-          this.replacedRebalanceRuns.set(connectionId, [
-            ...(this.replacedRebalanceRuns.get(connectionId) ?? []).filter((each) =>
-              isRunKept(each, run.startedAt),
-            ),
-            { ...replaced, endedAt: replaced.endedAt ?? run.startedAt },
-          ]);
-        }
-        runs.set(plan.sourceShardId, run);
-        this.rebalanceRuns.set(connectionId, runs);
-        this.slotMigrationCheckedAt.delete(connectionId);
-        this.slotMigrationReadOnPoll.delete(connectionId);
-        this.rebalanceFollowedAt.delete(connectionId);
-        this.holdRebalance(connectionId, 'migration_running');
-        return run;
+    } catch (err) {
+      return { status: 'refused', message: `Could not re-check the cluster: ${errorText(err)}` };
+    }
+    if (migration === 'running') return { status: 'blocked', blockedBy: 'migration_running' };
+    if (migration === 'unknown') {
+      return {
+        status: 'refused',
+        message: 'Could not confirm that no slot migration is running on every primary',
       };
-      let sent = false;
-      try {
-        await this.writeShard(connectionId, source, timedOut, (client) => {
-          sent = true;
-          return client.call('CLUSTER', ...migrateSlotsArgs(plan));
-        });
-      } catch (err) {
-        const late = err instanceof Error && err.message === timedOut;
-        if (!sent) {
-          return {
-            status: 'refused',
-            message: late
-              ? notConnected
-              : `Could not connect to the hot shard (${errorText(err)}); no migration was started`,
-          };
-        }
-        this.refusedRebalancePlans.set(plan, 'server_refused');
-        if (late) record();
-        if (err instanceof Error && err.name === 'ReplyError') {
-          return { status: 'refused', message: errorText(err), serverReply: true };
-        }
-        if (late) return { status: 'refused', message: errorText(err) };
-        record();
+    }
+    const latest = this.hotShardRebalance.get(connectionId)?.get(signature)?.verdict;
+    if (latest !== cached) {
+      if (latest?.kind !== 'plan') return changed('no_plan');
+      const remade =
+        sameMoves(latest, confirmed) &&
+        latest.support === plan.support &&
+        !this.refusedRebalancePlans.has(latest);
+      if (!remade) return changed('plan_changed');
+      plan = latest;
+    }
+    let policy: RebalancePolicy;
+    try {
+      policy = await this.rebalancePolicyFor(connectionId);
+    } catch (err) {
+      return {
+        status: 'refused',
+        message: `Could not read the placement policy: ${errorText(err)}`,
+      };
+    }
+    const excluded = movesExcludedBy(plan, {
+      ...policy,
+      excludedShardIds: excludedPrimaryIds(
+        policy.excludedShardIds,
+        nodes.map((node) => ({ id: node.id, master: node.masterId ?? '-' })),
+      ),
+    });
+    const failure = recheckFailure(plan, nodes) ?? (excluded ? 'policy_excludes' : undefined);
+    const source = nodes.find((node) => node.id === plan.sourceShardId);
+    if (failure || !source) {
+      this.hotShardRebalance.get(connectionId)?.delete(signature);
+      this.refusedRebalancePlans.set(plan, 'plan_outdated');
+      return changed(failure ?? 'source_unhealthy');
+    }
+    const memory = await this.readShardInfo(connectionId, plan.sourceShardId)
+      .then((info) => info && shardMemoryFromInfo(info))
+      .catch(() => undefined);
+    const bytesPerKey = !memory
+      ? null
+      : memory.keyCount === 0
+        ? 0
+        : memory.usedBytes / memory.keyCount;
+    return { status: 'ready', plan, nodes, jobsBefore, bytesPerKey };
+  }
+
+  async readSlotMoves(connectionId: string, nodes?: readonly RunNode[]): Promise<SlotMoveRead> {
+    const metrics = this.clusterMetrics;
+    const discovery = this.clusterDiscovery;
+    if (!metrics || !discovery) {
+      throw new Error('the monitor does not connect to the cluster nodes directly');
+    }
+    const [report, discovered] = await Promise.all([
+      metrics.readSlotMigrations(connectionId),
+      nodes
+        ? undefined
+        : discovery.discoverNodesIsolated(connectionId, AnomalyService.FANOUT_COMMAND_TIMEOUT_MS),
+    ]);
+    return { report, nodes: discovered ?? [] };
+  }
+
+  async sendMigrateSlots(
+    connectionId: string,
+    source: SlotMoveNode,
+    move: { targetNodeId: string; ranges: Array<[number, number]> },
+  ): Promise<SlotMoveCall> {
+    const budget = AnomalyService.FANOUT_COMMAND_TIMEOUT_MS;
+    const timedOut = `CLUSTER MIGRATESLOTS did not answer within ${budget}ms; the migration may still have started`;
+    let sent = false;
+    try {
+      await this.writeShard(connectionId, source, timedOut, (client) => {
+        sent = true;
+        return client.call(
+          'CLUSTER',
+          'MIGRATESLOTS',
+          'SLOTSRANGE',
+          ...move.ranges.flatMap(([start, end]) => [String(start), String(end)]),
+          'NODE',
+          move.targetNodeId,
+        );
+      });
+      return { status: 'sent' };
+    } catch (err) {
+      const late = err instanceof Error && err.message === timedOut;
+      if (!sent) {
         return {
-          status: 'refused',
-          message: `The connection to the hot shard closed after CLUSTER MIGRATESLOTS was sent (${errorText(err)}); the migration may still have started`,
+          status: 'not_sent',
+          message: late
+            ? `Could not connect to the hot shard within ${budget}ms; no migration was started`
+            : `Could not connect to the hot shard (${errorText(err)}); no migration was started`,
         };
       }
-      return { status: 'started', run: runView(record()) };
-    } finally {
-      this.rebalanceStarting.delete(connectionId);
+      if (err instanceof Error && err.name === 'ReplyError' && !late) {
+        return { status: 'reply_error', message: errorText(err) };
+      }
+      return {
+        status: 'maybe_sent',
+        message: late
+          ? errorText(err)
+          : `The connection to the hot shard closed after CLUSTER MIGRATESLOTS was sent (${errorText(err)}); the migration may still have started`,
+      };
     }
   }
 
-  async followRebalanceRuns(connectionId: string): Promise<RebalanceRunView[]> {
-    return (await this.advanceRebalanceRuns(connectionId)).runs.map(runView);
+  async cancelSlotMigrations(connectionId: string, source: SlotMoveNode): Promise<SlotMoveCall> {
+    const budget = AnomalyService.FANOUT_COMMAND_TIMEOUT_MS;
+    const timedOut = `CLUSTER CANCELSLOTMIGRATIONS did not answer within ${budget}ms`;
+    let sent = false;
+    try {
+      await this.writeShard(connectionId, source, timedOut, (client) => {
+        sent = true;
+        return client.call('CLUSTER', 'CANCELSLOTMIGRATIONS');
+      });
+      return { status: 'sent' };
+    } catch (err) {
+      const late = err instanceof Error && err.message === timedOut;
+      if (sent && !(err instanceof Error && err.name === 'ReplyError')) {
+        return {
+          status: 'maybe_sent',
+          message: late
+            ? `${timedOut}; the cancel may still have taken effect`
+            : `The connection to the hot shard closed after CLUSTER CANCELSLOTMIGRATIONS was sent (${errorText(err)}); the cancel may still have taken effect`,
+        };
+      }
+      if (sent) return { status: 'reply_error', message: errorText(err) };
+      return {
+        status: 'not_sent',
+        message: late
+          ? `Could not connect to the hot shard within ${budget}ms; no cancel was sent`
+          : `Could not connect to the hot shard (${errorText(err)}); no cancel was sent`,
+      };
+    }
+  }
+
+  refusePlan(connectionId: string, sourceShardId: string, moves: readonly ConfirmedMove[]): void {
+    const verdict = this.hotShardRebalance
+      .get(connectionId)
+      ?.get(hotShardSignature(sourceShardId))?.verdict;
+    if (verdict?.kind === 'plan' && sameMoves(verdict, moves)) {
+      this.refusedRebalancePlans.set(verdict, 'server_refused');
+    }
+  }
+
+  private slotMovePeersOf(connectionId: string): string[] {
+    const seedId = this.seedOf(connectionId);
+    return [
+      ...new Set([
+        connectionId,
+        seedId,
+        ...this.connectionRegistry.listMembers(seedId).map((config) => config.id),
+      ]),
+    ];
+  }
+
+  slotMoveStarted(connectionId: string): void {
+    for (const peer of this.slotMovePeersOf(connectionId)) {
+      this.slotMigrationCheckedAt.delete(peer);
+      this.slotMigrationReadOnPoll.delete(peer);
+      this.holdRebalance(peer, 'migration_running');
+    }
+  }
+
+  slotMoveEnded(connectionId: string): void {
+    for (const peer of this.slotMovePeersOf(connectionId)) this.slotMigrationCheckedAt.delete(peer);
+  }
+
+  sampleOf(connectionId: string): ShardLoadSample | null {
+    return this.shardLoad?.getLatest(connectionId) ?? null;
+  }
+
+  async placementActionStarted(
+    connectionId: string,
+    action: PlacementAction,
+    _step: PlacementStep,
+  ): Promise<string | null> {
+    const base = this.buildConnectionContext(connectionId);
+    if (!base) return null;
+    const ctx = this.clusterEventContext(base);
+    const plan = action.plan as RebalancePlan;
+    const moves = plan.moves.map((move) => ({
+      targetShardId: move.targetShardId,
+      targetAddr: move.targetAddr,
+      slots: move.slotCount,
+    }));
+    const slots = moves.reduce((total, move) => total + move.slots, 0);
+    const sourceAddr = plan.projection.find((row) => row.role === 'source')?.nodeAddr;
+    const steps = `${moves.length} ${moves.length === 1 ? 'step' : 'steps'}`;
+    const message = `Moving ${slots} slots off ${sourceAddr ?? action.sourceShardId} in ${steps}: ${moves
+      .map((move) => `${move.slots} to ${move.targetAddr}`)
+      .join(', ')}.`;
+    const event: AnomalyEvent = {
+      id: randomUUID(),
+      timestamp: Date.now(),
+      metricType: MetricType.PLACEMENT_ACTION,
+      anomalyType: AnomalyType.SPIKE,
+      severity: AnomalySeverity.INFO,
+      value: slots,
+      baseline: 0,
+      zScore: 0,
+      stdDev: 0,
+      threshold: 0,
+      message,
+      dedupeKey: `placement:${action.id}`,
+      resolved: false,
+      connectionId: ctx.connectionId,
+      nodeSubject: {
+        nodeId: action.sourceShardId,
+        ...(sourceAddr ? { address: sourceAddr } : {}),
+      },
+    };
+    this.anomalySaveHooks.set(event, () => {
+      if (event.resolved) return;
+      this.webhookEventsProService
+        ?.dispatchPlacementActionStarted({
+          actionId: action.id,
+          kind: action.kind,
+          mode: action.modeAtCreation,
+          approvedBy: action.approvedBy?.source ?? null,
+          sourceShardId: action.sourceShardId,
+          moves,
+          slots,
+          message,
+          timestamp: event.timestamp,
+          instance: { host: ctx.host, port: ctx.port },
+          connectionId: ctx.connectionId,
+          ...this.webhookNodeOf(event),
+        })
+        .catch((err) => {
+          this.logger.error('Failed to dispatch placement.action.started webhook', err);
+        });
+    });
+    await this.addAnomaly(event, ctx);
+    return event.id;
+  }
+
+  async placementActionEnded(action: PlacementAction): Promise<void> {
+    const key = `placement:${action.id}`;
+    const ids = new Set(action.anomalyEventIds);
+    for (const event of this.recentAnomalies) {
+      if (event.dedupeKey === key && !event.resolved) ids.add(event.id);
+    }
+    let stored: StoredAnomalyEvent[];
+    try {
+      stored = await this.storage.getAnomalyEvents({
+        connectionId:
+          this.clusterIdentity?.eventConnectionOf(action.connectionId) ?? action.connectionId,
+        metricType: MetricType.PLACEMENT_ACTION,
+        resolved: false,
+        startTime: action.createdAt,
+      });
+    } catch (err) {
+      for (const id of ids) await this.resolveAnomalyOutcome(id);
+      throw err;
+    }
+    for (const event of stored) if (event.dedupeKey === key) ids.add(event.id);
+    for (const id of ids) await this.resolveAnomalyOutcome(id);
   }
 
   private async followRebalanceRunsOnPoll(
@@ -12706,191 +12835,44 @@ export class AnomalyService
   ): Promise<void> {
     const read = this.slotMigrationReadOnPoll.get(connectionId);
     this.slotMigrationReadOnPoll.delete(connectionId);
-    const runs = this.rebalanceRuns.get(connectionId);
-    if (!runs) return;
-    const settling = [...runs.values()].some(
-      (run) => run.state === 'running' && run.cancelAcceptedAt !== undefined,
-    );
-    await this.advanceRebalanceRuns(connectionId, {
+    await this.slotMoveFollower?.followOnPoll(connectionId, {
       report: read?.timestamp === timestamp ? read.report : undefined,
-      nodes: settling || !nodes ? undefined : runNodesOf(nodes),
+      nodes: nodes ? runNodesOf(nodes) : undefined,
     });
-  }
-
-  private async advanceRebalanceRuns(
-    connectionId: string,
-    options: { report?: SlotMigrationReport; nodes?: RunNode[]; force?: boolean } = {},
-  ): Promise<{ runs: RebalanceRun[]; report?: SlotMigrationReport; nodes?: DiscoveredNode[] }> {
-    const runs = this.rebalanceRuns.get(connectionId);
-    if (!runs) return { runs: [] };
-    const now = Date.now();
-    for (const [sourceShardId, run] of runs) {
-      if (!isRunKept(run, now)) runs.delete(sourceShardId);
-    }
-    const running = [...runs.values()].filter((run) => run.state === 'running');
-    const followed = this.rebalanceFollowedAt.get(connectionId);
-    const due =
-      options.force ||
-      options.report !== undefined ||
-      followed === undefined ||
-      now - followed >= REBALANCE_FOLLOW_MS;
-    let read: SlotMigrationReport | undefined;
-    let readNodes: DiscoveredNode[] | undefined;
-    if (running.length > 0 && due && this.clusterMetrics && this.clusterDiscovery) {
-      this.rebalanceFollowedAt.set(connectionId, now);
-      try {
-        const [report, discovered] = await Promise.all([
-          options.report ?? this.clusterMetrics.readSlotMigrations(connectionId),
-          options.nodes
-            ? undefined
-            : this.clusterDiscovery.discoverNodesIsolated(
-                connectionId,
-                AnomalyService.FANOUT_COMMAND_TIMEOUT_MS,
-              ),
-        ]);
-        const nodes = options.nodes ?? discovered ?? [];
-        read = report;
-        readNodes = discovered;
-        for (const run of running) {
-          if (runs.get(run.sourceShardId) !== run) continue;
-          const next = followRun(run, report, nodes, Date.now());
-          runs.set(run.sourceShardId, next);
-          if (next.state !== 'running') this.slotMigrationCheckedAt.delete(connectionId);
-        }
-      } catch (err) {
-        this.logger.warn(`Could not follow the slot rebalance on ${connectionId}: ${errorText(err)}`);
-      }
-    }
-    const sample = this.shardLoad?.getLatest(connectionId) ?? null;
-    for (const [sourceShardId, run] of runs) runs.set(sourceShardId, withOutcome(run, sample, now));
-    if (runs.size === 0) {
-      if (this.rebalanceRuns.get(connectionId) === runs) {
-        this.rebalanceRuns.delete(connectionId);
-        this.rebalanceFollowedAt.delete(connectionId);
-      }
-      return { runs: [], report: read, nodes: readNodes };
-    }
-    return {
-      runs: [...runs.values()].sort((a, b) => b.startedAt - a.startedAt),
-      report: read,
-      nodes: readNodes,
-    };
-  }
-
-  async cancelRebalance(
-    connectionId: string,
-    sourceShardId: string,
-  ): Promise<RebalanceCancelResult> {
-    if (!this.slotMigrationEnabled()) return { status: 'blocked', blockedBy: 'flag_off' };
-    if (!this.clusterDiscovery || !this.dialsDataNodes(connectionId)) {
-      return { status: 'blocked', blockedBy: 'not_dialed' };
-    }
-    const { report, nodes } = await this.advanceRebalanceRuns(connectionId, { force: true });
-    const runs = this.rebalanceRuns.get(connectionId);
-    const run = runs?.get(sourceShardId);
-    if (!runs || run?.state !== 'running') return { status: 'not_running' };
-    const key = `${connectionId}\n${sourceShardId}`;
-    const earlier = run.cancelAcceptedAt !== undefined || this.cancelsInFlight.has(key);
-    const sourceRead =
-      report !== undefined &&
-      (report.complete || (report.jobsReadNodeIds ?? []).includes(sourceShardId));
-    if (!earlier && !sourceRead) {
-      return {
-        status: 'refused',
-        message: 'Could not read the slot migrations on the hot shard, so no cancel was sent',
-      };
-    }
-    const source = nodes?.find((node) => node.id === sourceShardId);
-    if (!source) {
-      return {
-        status: 'refused',
-        message: 'Could not find the hot shard in CLUSTER NODES, so no cancel was sent',
-      };
-    }
-    const cancelling = {
-      ...run,
-      cancelRequestedAt: Date.now(),
-      failedBeforeCancel: earlier
-        ? run.failedBeforeCancel
-        : report?.failed.map((entry) => entry.jobName),
-    };
-    runs.set(sourceShardId, cancelling);
-    const inFlight = this.cancelsInFlight.get(key) ?? {
-      count: 0,
-      requestedBefore: run.cancelRequestedAt,
-    };
-    inFlight.count += 1;
-    this.cancelsInFlight.set(key, inFlight);
-    const budget = AnomalyService.FANOUT_COMMAND_TIMEOUT_MS;
-    const timedOut = `CLUSTER CANCELSLOTMIGRATIONS did not answer within ${budget}ms`;
-    let sent = false;
-    try {
-      await this.writeShard(connectionId, source, timedOut, (client) => {
-        sent = true;
-        return client.call('CLUSTER', 'CANCELSLOTMIGRATIONS');
-      });
-    } catch (err) {
-      const late = err instanceof Error && err.message === timedOut;
-      const now = runs.get(sourceShardId);
-      const same = now?.startedAt === run.startedAt && now.cancelAcceptedAt === undefined;
-      if (sent && !(err instanceof Error && err.name === 'ReplyError')) {
-        if (same && now.state === 'running') {
-          runs.set(sourceShardId, { ...now, cancelAcceptedAt: Date.now() });
-        }
-        this.slotMigrationCheckedAt.delete(connectionId);
-        this.rebalanceFollowedAt.delete(connectionId);
-        return {
-          status: 'refused',
-          message: late
-            ? `${timedOut}; the cancel may still have taken effect`
-            : `The connection to the hot shard closed after CLUSTER CANCELSLOTMIGRATIONS was sent (${errorText(err)}); the cancel may still have taken effect`,
-        };
-      }
-      if (inFlight.count === 1 && same) {
-        runs.set(sourceShardId, { ...now, cancelRequestedAt: inFlight.requestedBefore });
-      }
-      if (sent) return { status: 'refused', message: errorText(err) };
-      return {
-        status: 'refused',
-        message: late
-          ? `Could not connect to the hot shard within ${budget}ms; no cancel was sent`
-          : `Could not connect to the hot shard (${errorText(err)}); no cancel was sent`,
-      };
-    } finally {
-      inFlight.count -= 1;
-      if (inFlight.count === 0) this.cancelsInFlight.delete(key);
-    }
-    const current = runs.get(sourceShardId);
-    this.slotMigrationCheckedAt.delete(connectionId);
-    this.rebalanceFollowedAt.delete(connectionId);
-    if (current && current.state !== 'running') return { status: 'cancelling', run: runView(current) };
-    const accepted = { ...(current ?? cancelling), cancelAcceptedAt: Date.now() };
-    if (current) runs.set(sourceShardId, accepted);
-    return { status: 'cancelling', run: runView(accepted) };
   }
 
   private slotMigrationEnabled(): boolean {
     return String(this.configService.get<string | boolean>('BETTERDB_SLOT_MIGRATION')) === 'true';
   }
 
-  private rebalanceExecution(connectionId: string, plan: RebalancePlan): RebalanceExecution {
-    const runs = this.rebalanceRuns.get(connectionId)?.values() ?? [];
-    const blockedBy = executionBlocker(plan, {
-      enabled: this.slotMigrationEnabled(),
-      dialed: !!this.clusterDiscovery && this.dialsDataNodes(connectionId),
-      migrationRunning:
-        this.rebalanceStarting.has(connectionId) ||
-        [...runs].some((run) => run.state === 'running') ||
-        this.slotMigrationsListed.has(connectionId),
-    }) ?? this.refusedRebalancePlans.get(plan);
+  private rebalanceExecution(
+    connectionId: string,
+    plan: RebalancePlan,
+    countStarting = true,
+  ): RebalanceExecution {
+    const blockedBy =
+      executionBlocker(plan, {
+        enabled: this.slotMigrationEnabled(),
+        dialed: !!this.clusterDiscovery && this.dialsDataNodes(connectionId),
+        migrationRunning:
+          (this.slotMoveFollower?.actionOpen(connectionId, countStarting) ?? false) ||
+          this.slotMigrationsListed.has(connectionId),
+      }) ?? this.refusedRebalancePlans.get(plan);
     return blockedBy ? { available: false, blockedBy } : { available: true };
   }
 
-  private withExecution(connectionId: string, detail: HotShardDetail): HotShardDetail {
+  private withExecution(
+    connectionId: string,
+    detail: HotShardDetail,
+    countStarting = true,
+  ): HotShardDetail {
     if (detail.rebalance?.kind !== 'plan') return detail;
     return {
       ...detail,
-      rebalance: { ...detail.rebalance, execution: this.rebalanceExecution(connectionId, detail.rebalance) },
+      rebalance: {
+        ...detail.rebalance,
+        execution: this.rebalanceExecution(connectionId, detail.rebalance, countStarting),
+      },
     };
   }
 

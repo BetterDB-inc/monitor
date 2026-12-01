@@ -29,10 +29,35 @@ export {
   sampleHotKeys,
 } from '../../../proprietary/anomaly-detection/hot-shard-keys';
 export {
+  DEFAULT_REBALANCE_POLICY,
+  type RebalancePlan,
+  type RebalancePolicy,
   type RebalanceShard,
   type RebalanceVerdict,
   planRebalances,
 } from '../../../proprietary/anomaly-detection/rebalance-planner';
+export {
+  type ConfirmedMove,
+  type RebalanceRunResult,
+  type RunReport,
+  REBALANCE_FOLLOW_MS,
+  REBALANCE_JOB_LISTING_GRACE_MS,
+  jobNamesOf,
+  sameMoves,
+} from '../../../proprietary/anomaly-detection/slot-rebalance-run';
+export {
+  type SlotMoveCall,
+  type SlotMoveNode,
+  type SlotMovePort,
+  type SlotMovePrepared,
+  PlacementRunner,
+} from '../../../proprietary/placement/placement-runner';
+export {
+  PLACEMENT_BUDGET_WINDOW_MS,
+  PLACEMENT_STEP_PAUSE_MS,
+} from '../../../proprietary/placement/placement-steps';
+export { SYSTEM_PLACEMENT_ACTOR } from '../../../proprietary/placement/placement-actor';
+export { MemoryAdapter } from '../../../apps/api/src/storage/adapters/memory.adapter';
 export { placementBalance } from '../../../proprietary/placement/placement-balance';
 export { PlacementTriggers } from '../../../proprietary/placement/placement-trigger';
 export { placementPrimaryFacts } from '../../../proprietary/placement/placement-primaries';
@@ -40,6 +65,7 @@ export {
   type PlacementGateFacts,
   type PlacementGateIncident,
   type PlacementGateSignal,
+  PLACEMENT_EPOCH_WINDOW_MS,
   insideMaintenanceWindow,
   placementGate,
 } from '../../../proprietary/placement/placement-gate';
@@ -65,14 +91,19 @@ export const PINNED_FILES = [
   'apps/api/src/cluster/shard-load.ts',
   'apps/api/src/monitor/provider-detector.ts',
   'apps/api/src/prometheus/staleness.ts',
+  'apps/api/src/storage/adapters/memory.adapter.ts',
   'proprietary/anomaly-detection/hash-tag-advisor.ts',
   'proprietary/anomaly-detection/hot-shard-detector.ts',
   'proprietary/anomaly-detection/hot-shard-keys.ts',
   'proprietary/anomaly-detection/rebalance-planner.ts',
+  'proprietary/anomaly-detection/slot-rebalance-run.ts',
+  'proprietary/placement/placement-actor.ts',
   'proprietary/placement/placement-balance.ts',
   'proprietary/placement/placement-facts.ts',
   'proprietary/placement/placement-gate.ts',
   'proprietary/placement/placement-primaries.ts',
+  'proprietary/placement/placement-runner.ts',
+  'proprietary/placement/placement-steps.ts',
   'proprietary/placement/placement-support.ts',
   'proprietary/placement/placement-trigger.ts',
   'proprietary/placement/placement.service.ts',

@@ -23,6 +23,8 @@ import type {
   PlacementActionState,
   PlacementStep,
   PlacementStepPatch,
+  PlacementStepClaim,
+  PlacementStepClaimHeld,
   PlacementStepState,
   PlacementStepRead,
 } from '@betterdb/shared';
@@ -130,6 +132,7 @@ import {
   StoredScheduledCapture,
   ScheduledCaptureQueryOptions,
   ScheduledCapturePatch,
+  PlacementActionExpect,
 } from '../../common/interfaces/storage-port.interface';
 import type {
   ActorSource,
@@ -2909,10 +2912,13 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         slots_moved INTEGER NOT NULL,
         slot_cpu_before DOUBLE PRECISION NOT NULL,
         sending_at BIGINT,
+        claim_order BIGINT,
         started_at BIGINT,
         ended_at BIGINT,
         PRIMARY KEY (action_id, step_index)
       );
+
+      ALTER TABLE placement_steps ADD COLUMN IF NOT EXISTS claim_order BIGINT;
 
       CREATE TABLE IF NOT EXISTS placement_locks (
         node_id TEXT PRIMARY KEY,
@@ -5010,6 +5016,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     id: string,
     from: readonly PlacementActionState[],
     patch: PlacementActionPatch,
+    expect: PlacementActionExpect = {},
   ): Promise<PlacementAction | null> {
     assertPlacementMove(id, from, patch.state);
     if (from.length === 0) return null;
@@ -5020,13 +5027,23 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       params.push(set.endStamp);
       assignments.push(`ended_at = COALESCE(ended_at, $${params.length})`);
     }
+    const where = [`id = $${params.length + 1}`, `state = ANY($${params.length + 2}::text[])`];
+    const whereParams: unknown[] = [id, from];
+    for (const [column, length] of [
+      ['gate_decisions', expect.gateDecisions],
+      ['anomaly_event_ids', expect.anomalyEventIds],
+    ] as const) {
+      if (length === undefined) continue;
+      whereParams.push(length);
+      where.push(`json_array_length(${column}::json) = $${params.length + whereParams.length}`);
+    }
     try {
       return await this.inTransaction(async (client) => {
         const result = await client.query(
           `UPDATE placement_actions SET ${assignments.join(', ')}
-           WHERE id = $${params.length + 1} AND state = ANY($${params.length + 2}::text[])
+           WHERE ${where.join(' AND ')}
            RETURNING *`,
-          [...params, id, from],
+          [...params, ...whereParams],
         );
         if (result.rowCount === 0) return null;
         const action = placementFromRow<PlacementAction>(PLACEMENT_ACTION_COLUMNS, result.rows[0]);
@@ -5100,6 +5117,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     index: number,
     from: readonly PlacementStepState[] | null,
     patch: PlacementStepPatch,
+    claim?: PlacementStepClaimHeld,
   ): Promise<PlacementStep | null> {
     if (!this.pool) throw new Error('Database not initialized');
     if (from && from.length === 0) return null;
@@ -5118,13 +5136,46 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       args.push(from);
       stateCheck = ` AND state = ANY($${args.length}::text[])`;
     }
+    let claimCheck = '';
+    if (claim) {
+      args.push(claim.claimOrder, claim.sendingAt);
+      claimCheck = ` AND claim_order IS NOT DISTINCT FROM $${args.length - 1}::bigint AND sending_at IS NOT DISTINCT FROM $${args.length}::bigint`;
+    }
     const result = await this.pool.query(
       `UPDATE placement_steps SET ${assignments}
-       WHERE action_id = $${set.params.length + 1} AND step_index = $${set.params.length + 2}${stateCheck}
+       WHERE action_id = $${set.params.length + 1} AND step_index = $${set.params.length + 2}${stateCheck}${claimCheck}
        RETURNING *`,
       args,
     );
     return result.rowCount === 0 ? null : placementFromRow(PLACEMENT_STEP_COLUMNS, result.rows[0]);
+  }
+
+  async claimPlacementStep(
+    actionId: string,
+    index: number,
+    claim: PlacementStepClaim,
+  ): Promise<PlacementStep | null> {
+    return this.inTransaction(async (client) => {
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext('betterdb.placement-claim:' || current_schema()))`,
+      );
+      const result = await client.query(
+        `UPDATE placement_steps
+         SET state = 'sending', jobs_before = $1, sending_at = $2,
+           claim_order = (SELECT COALESCE(MAX(claim_order), 0) + 1 FROM placement_steps)
+         WHERE action_id = $3 AND step_index = $4 AND state = 'planned'
+         RETURNING *`,
+        [
+          claim.jobsBefore === null ? null : JSON.stringify(claim.jobsBefore),
+          claim.sendingAt,
+          actionId,
+          index,
+        ],
+      );
+      return result.rowCount === 0
+        ? null
+        : placementFromRow(PLACEMENT_STEP_COLUMNS, result.rows[0]);
+    });
   }
 
   async freeOrphanedPlacementLocks(): Promise<number> {

@@ -3,6 +3,7 @@ import { AnomalyController } from '../anomaly.controller';
 import { AnomalyService } from '../anomaly.service';
 import { LicenseGuard } from '@proprietary/licenses';
 import { ALLOW_MEMBERS_KEY } from '@app/auth/guards/roles.decorator';
+import { ANONYMOUS_PLACEMENT_ACTOR } from '../../placement/placement-actor';
 
 jest.mock('@proprietary/licenses', () => ({
   LicenseGuard: class {},
@@ -23,7 +24,11 @@ describe('AnomalyController time bounds', () => {
     getIncidentTimelines: jest.fn().mockResolvedValue([]),
     getIncidentTimeline: jest.fn().mockResolvedValue({}),
   };
-  const controller = new AnomalyController(service as unknown as AnomalyService, passThrough);
+  const controller = new AnomalyController(
+    service as unknown as AnomalyService,
+    passThrough,
+    {} as never,
+  );
 
   const routes: Array<[string, (start?: string, end?: string) => Promise<unknown>]> = [
     ['events', async (s, e) => controller.getEvents(undefined, undefined, undefined, s, e)],
@@ -82,7 +87,11 @@ describe('AnomalyController time bounds', () => {
 
 describe('AnomalyController incident limit', () => {
   const service = { getIncidentTimelines: jest.fn().mockResolvedValue([]) };
-  const controller = new AnomalyController(service as unknown as AnomalyService, passThrough);
+  const controller = new AnomalyController(
+    service as unknown as AnomalyService,
+    passThrough,
+    {} as never,
+  );
 
   beforeEach(() => jest.clearAllMocks());
 
@@ -125,7 +134,11 @@ describe('AnomalyController fan-out coverage', () => {
     timestamp: 1_000,
   };
   const service = { getFanoutCoverage: jest.fn().mockReturnValue([coverage]) };
-  const controller = new AnomalyController(service as unknown as AnomalyService, passThrough);
+  const controller = new AnomalyController(
+    service as unknown as AnomalyService,
+    passThrough,
+    {} as never,
+  );
 
   beforeEach(() => jest.clearAllMocks());
 
@@ -143,7 +156,11 @@ describe('AnomalyController fan-out coverage', () => {
 
 describe('AnomalyController incident by event', () => {
   const service = { findIncidentIdByEvent: jest.fn() };
-  const controller = new AnomalyController(service as unknown as AnomalyService, passThrough);
+  const controller = new AnomalyController(
+    service as unknown as AnomalyService,
+    passThrough,
+    {} as never,
+  );
 
   beforeEach(() => jest.clearAllMocks());
 
@@ -181,7 +198,11 @@ describe('AnomalyController hot shards', () => {
     keySource: 'lfu',
   };
   const service = { getHotShards: jest.fn().mockReturnValue([detail]) };
-  const controller = new AnomalyController(service as unknown as AnomalyService, passThrough);
+  const controller = new AnomalyController(
+    service as unknown as AnomalyService,
+    passThrough,
+    {} as never,
+  );
 
   beforeEach(() => jest.clearAllMocks());
 
@@ -196,6 +217,7 @@ describe('AnomalyController hot shards', () => {
     const withPlacement = new AnomalyController(
       service as unknown as AnomalyService,
       placement as never,
+      {} as never,
     );
 
     expect(await withPlacement.getHotShards('c1')).toBe(blocked);
@@ -222,7 +244,11 @@ describe('AnomalyController.getTopologyDivergence', () => {
     partialMembership: [],
   };
   const service = { getTopologyDivergence: jest.fn().mockReturnValue(report) };
-  const controller = new AnomalyController(service as unknown as AnomalyService, passThrough);
+  const controller = new AnomalyController(
+    service as unknown as AnomalyService,
+    passThrough,
+    {} as never,
+  );
 
   beforeEach(() => jest.clearAllMocks());
 
@@ -250,7 +276,11 @@ describe('AnomalyController.getTopologyDisagreements', () => {
     shards: [],
   };
   const service = { getTopologyDisagreements: jest.fn().mockReturnValue(summary) };
-  const controller = new AnomalyController(service as unknown as AnomalyService, passThrough);
+  const controller = new AnomalyController(
+    service as unknown as AnomalyService,
+    passThrough,
+    {} as never,
+  );
 
   beforeEach(() => jest.clearAllMocks());
 
@@ -292,7 +322,11 @@ describe('AnomalyController.startTopologyFullCheck', () => {
     getTopologyFullCheck: jest.fn().mockReturnValue(fullCheck),
     getTopologyDisagreements: jest.fn(),
   };
-  const controller = new AnomalyController(service as unknown as AnomalyService, passThrough);
+  const controller = new AnomalyController(
+    service as unknown as AnomalyService,
+    passThrough,
+    {} as never,
+  );
 
   async function refusal(): Promise<HttpException> {
     return controller.startTopologyFullCheck('c1').then(
@@ -401,14 +435,15 @@ describe('AnomalyController.startTopologyFullCheck', () => {
 
 describe('AnomalyController slot rebalance runs', () => {
   const run = { sourceShardId: 'src', startedBy: { userId: 'u1', email: 'admin@example.com' } };
-  const service = { followRebalanceRuns: jest.fn().mockResolvedValue([run]) };
-  const controller = new AnomalyController(service as unknown as AnomalyService, passThrough);
+  const runner = { followRuns: jest.fn().mockResolvedValue([run]) };
+  const controller = new AnomalyController({} as AnomalyService, passThrough, runner as never);
   const asRole = (role: 'admin' | 'member' | null) =>
     ({ actor: role ? { userId: 'u2', role } : null }) as never;
 
   it('shows an admin who started each run', async () => {
     const [listed] = await controller.getRebalanceRuns('c1', asRole('admin'));
-    expect(listed.startedBy).toEqual({ userId: 'u1', email: 'admin@example.com' });
+    expect(listed).toEqual(run);
+    expect(runner.followRuns).toHaveBeenCalledWith('c1');
   });
 
   it('hides the email of the admin from members', async () => {
@@ -421,7 +456,9 @@ describe('AnomalyController slot rebalance runs', () => {
 
 describe('AnomalyController rebalance and the placement mode', () => {
   const moves = { moves: [{ targetShardId: 't1', ranges: [[0, 10]] }] };
-  const admin = { actor: { userId: 'u1', email: 'a@example.com', role: 'admin' } } as never;
+  const admin = {
+    actor: { userId: 'u1', email: 'a@example.com', role: 'admin', via: 'session', tokenId: null },
+  } as never;
 
   it('answers a plan the placement mode blocks with 403', async () => {
     const service = { runRebalance: jest.fn() };
@@ -431,6 +468,7 @@ describe('AnomalyController rebalance and the placement mode', () => {
     const controller = new AnomalyController(
       service as unknown as AnomalyService,
       placement as never,
+      {} as never,
     );
     await expect(controller.runRebalance('c1', 'src', moves, admin)).rejects.toMatchObject({
       response: { blockedBy: 'observe_mode' },
@@ -438,6 +476,8 @@ describe('AnomalyController rebalance and the placement mode', () => {
     expect(placement.runRebalance).toHaveBeenCalledWith('c1', 'src', moves.moves, {
       userId: 'u1',
       email: 'a@example.com',
+      via: 'session',
+      tokenId: null,
     });
     expect(service.runRebalance).not.toHaveBeenCalled();
   });
@@ -449,7 +489,7 @@ describe('AnomalyController rebalance and the placement mode', () => {
     const placement = {
       runRebalance: jest.fn().mockResolvedValue({ status: 'blocked', blockedBy: 'gate', blockers }),
     };
-    const controller = new AnomalyController({} as AnomalyService, placement as never);
+    const controller = new AnomalyController({} as AnomalyService, placement as never, {} as never);
     await expect(controller.runRebalance('c1', 'src', moves, admin)).rejects.toMatchObject({
       response: { blockedBy: 'gate', blockers },
     });
@@ -459,7 +499,77 @@ describe('AnomalyController rebalance and the placement mode', () => {
     const placement = {
       runRebalance: jest.fn().mockResolvedValue({ status: 'refused', message: 'NOPERM no' }),
     };
-    const controller = new AnomalyController({} as AnomalyService, placement as never);
+    const controller = new AnomalyController({} as AnomalyService, placement as never, {} as never);
     await expect(controller.runRebalance('c1', 'src', moves, admin)).rejects.toThrow('NOPERM no');
+  });
+
+  it('records an anonymous actor when the workspace is turned off', async () => {
+    const placement = {
+      runRebalance: jest
+        .fn()
+        .mockResolvedValue({ status: 'started', run: { sourceShardId: 'src' } }),
+    };
+    const controller = new AnomalyController(
+      {} as AnomalyService,
+      placement as never,
+      {} as never,
+      { enabled: false } as never,
+    );
+    await expect(controller.runRebalance('c1', 'src', moves, admin)).resolves.toEqual({
+      sourceShardId: 'src',
+    });
+    expect(placement.runRebalance).toHaveBeenCalledWith(
+      'c1',
+      'src',
+      moves.moves,
+      ANONYMOUS_PLACEMENT_ACTOR,
+    );
+  });
+});
+
+describe('AnomalyController slot rebalance cancel', () => {
+  const admin = {
+    actor: { userId: 'u1', email: 'a@example.com', role: 'admin', via: 'session', tokenId: null },
+  } as never;
+  const cancelWith = (result: unknown) => {
+    const runner = { cancelSource: jest.fn().mockResolvedValue(result) };
+    const controller = new AnomalyController({} as AnomalyService, passThrough, runner as never);
+    return {
+      runner,
+      cancel: () => controller.cancelRebalance('c1', { sourceShardId: 'src' }, admin),
+    };
+  };
+
+  it('returns the run the runner is cancelling', async () => {
+    const { runner, cancel } = cancelWith({ status: 'cancelling', run: { sourceShardId: 'src' } });
+    await expect(cancel()).resolves.toEqual({ sourceShardId: 'src' });
+    expect(runner.cancelSource).toHaveBeenCalledWith('c1', 'src', {
+      userId: 'u1',
+      email: 'a@example.com',
+      via: 'session',
+      tokenId: null,
+    });
+  });
+
+  it.each([
+    [{ status: 'foreign_job', jobName: 'job-9' }, 409, { reason: 'foreign_job', jobName: 'job-9' }],
+    [{ status: 'not_running' }, 409, { reason: 'not_running' }],
+    [{ status: 'blocked', blockedBy: 'flag_off' }, 403, { blockedBy: 'flag_off' }],
+    [{ status: 'refused', message: 'NOPERM no' }, 502, { message: 'NOPERM no' }],
+  ])('answers %o with %i', async (result, status, response) => {
+    const { cancel } = cancelWith(result);
+    const error = await cancel().catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(HttpException);
+    expect((error as HttpException).getStatus()).toBe(status);
+    expect((error as HttpException).getResponse()).toMatchObject(response);
+  });
+
+  it('asks for the source shard before it reaches the runner', async () => {
+    const { runner } = cancelWith({ status: 'not_running' });
+    const controller = new AnomalyController({} as AnomalyService, passThrough, runner as never);
+    await expect(controller.cancelRebalance('c1', {}, admin)).rejects.toBeInstanceOf(
+      BadRequestException,
+    );
+    expect(runner.cancelSource).not.toHaveBeenCalled();
   });
 });

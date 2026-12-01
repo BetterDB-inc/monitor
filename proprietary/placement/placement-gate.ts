@@ -10,6 +10,39 @@ import type {
 
 export const PLACEMENT_LATENCY_FLOOR_MS = 50;
 export const PLACEMENT_EPOCH_WINDOW_MS = 5 * 60_000;
+export const PLACEMENT_BUDGET_USED: PlacementBlocker = {
+  kind: 'budget',
+  scope: 'cluster',
+  detail: 'The hourly migration budget is used up.',
+};
+
+const MIB = 1024 ** 2;
+
+const sizeText = (bytes: number) =>
+  bytes >= MIB ? `${Math.round(bytes / MIB)} MiB` : `${Math.round(bytes)} bytes`;
+
+export function placementMoveTooBig(
+  bytes: number,
+  settings: Pick<PlacementSettings, 'maxBytesPerHour'>,
+): PlacementBlocker | null {
+  if (bytes <= settings.maxBytesPerHour) return null;
+  return {
+    kind: 'budget',
+    scope: 'cluster',
+    detail: `This move would copy about ${sizeText(bytes)}, more than the ${sizeText(settings.maxBytesPerHour)} maxBytesPerHour allows in an hour.`,
+  };
+}
+
+export function placementBudgetSpent(
+  budget: { jobsUsed: number; bytesUsed: number },
+  moveBytes: number,
+  settings: Pick<PlacementSettings, 'maxMigrationsPerHour' | 'maxBytesPerHour'>,
+): boolean {
+  return (
+    budget.jobsUsed >= settings.maxMigrationsPerHour ||
+    budget.bytesUsed + moveBytes > settings.maxBytesPerHour
+  );
+}
 
 export interface PlacementGateNode {
   id: string;
@@ -34,6 +67,11 @@ export interface PlacementGateIncident {
   signals: PlacementGateSignal[];
 }
 
+export interface PlacementGateMove {
+  nodeId: string;
+  sentAt: number;
+}
+
 export interface PlacementGateFacts {
   nodes: PlacementGateNode[];
   clusterStateOk: boolean | null;
@@ -50,9 +88,11 @@ export interface PlacementGateFacts {
   sourceShardId: string;
   targetShardIds: string[];
   moveCount: number;
+  moveBytes: number;
   sourceTriggerFiredAt: number | null;
   quarantinedShardIds: string[];
-  cooldownLeftSlots: number | null;
+  churnSlots: { cooldown: number; noReturn: number } | null;
+  actionMoves: PlacementGateMove[];
   unreadable: string[];
 }
 
@@ -79,6 +119,7 @@ const REPLICA_EVENTS: Record<string, PlacementBlockerKind> = {
 
 const SOURCE_SYMPTOMS = new Set(['command_p99', 'load_saturation', 'cpu_utilization']);
 
+const MOVE_TRAFFIC = new Set(['ops_per_sec', 'input_kbps', 'output_kbps']);
 const INCIDENT_IGNORED = new Set([
   'cluster_state',
   'hot_shard',
@@ -104,6 +145,8 @@ const AUTO_ONLY = new Set<PlacementBlockerKind>(['coverage', 'outside_window', '
 const WARNING_ONLY = new Set<PlacementBlockerKind>(['incident_history']);
 
 const DAY_MS = 24 * 60 * 60_000;
+
+const slotCount = (count: number) => `${count} slot${count === 1 ? '' : 's'}`;
 
 export function insideMaintenanceWindow(
   windows: readonly PlacementMaintenanceWindow[],
@@ -183,11 +226,11 @@ export function placementGate(
     const kind = CLUSTER_EVENTS[event.metricType];
     if (kind) raise(kind, 'cluster', `An open ${event.metricType} event.`);
   }
-  if (
-    facts.budget.jobsUsed >= settings.maxMigrationsPerHour ||
-    facts.budget.bytesUsed >= settings.maxBytesPerHour
-  ) {
-    raise('budget', 'cluster', 'The hourly migration budget is used up.');
+  const tooBig = placementMoveTooBig(facts.moveBytes, settings);
+  if (tooBig) {
+    raise('budget', 'cluster', tooBig.detail);
+  } else if (placementBudgetSpent(facts.budget, facts.moveBytes, settings)) {
+    raise('budget', 'cluster', PLACEMENT_BUDGET_USED.detail);
   } else if (facts.budget.jobsUsed + facts.moveCount > settings.maxMigrationsPerHour) {
     raise(
       'budget',
@@ -204,6 +247,12 @@ export function placementGate(
     SOURCE_SYMPTOMS.has(signal.metricType) &&
     facts.sourceTriggerFiredAt !== null &&
     signal.openedAt >= facts.sourceTriggerFiredAt;
+
+  const moveCaused = (signal: PlacementGateSignal) =>
+    MOVE_TRAFFIC.has(signal.metricType) &&
+    facts.actionMoves.some(
+      (move) => move.nodeId === signal.nodeId && signal.openedAt >= move.sentAt,
+    );
 
   for (const event of openEvents) {
     const kind = NODE_EVENTS[event.metricType] ?? REPLICA_EVENTS[event.metricType];
@@ -284,7 +333,8 @@ export function placementGate(
           (signal) =>
             signal.nodeId === node.id &&
             !INCIDENT_IGNORED.has(signal.metricType) &&
-            !exempt(scope, signal),
+            !exempt(scope, signal) &&
+            (incident.patterns.includes('node_failover') || !moveCaused(signal)),
         );
         if (signals.length === 0) continue;
         if (incident.patterns.includes('node_failover')) {
@@ -324,8 +374,19 @@ export function placementGate(
   if (settings.excludedShardIds.includes(facts.sourceShardId)) {
     raise('excluded', 'source', 'The placement policy excludes this shard.');
   }
-  if (facts.cooldownLeftSlots === 0) {
-    raise('cooldown', 'source', 'Every slot of the plan moved too recently.');
+  if (facts.churnSlots && facts.churnSlots.cooldown > 0) {
+    raise(
+      'cooldown',
+      'source',
+      `${slotCount(facts.churnSlots.cooldown)} of this move moved in the last ${settings.slotCooldownDays} days.`,
+    );
+  }
+  if (facts.churnSlots && facts.churnSlots.noReturn > 0) {
+    raise(
+      'no_return',
+      'target',
+      `${slotCount(facts.churnSlots.noReturn)} of this move would go back to a shard they left in the last ${settings.noReturnDays} days.`,
+    );
   }
   if (facts.quarantinedShardIds.includes(facts.sourceShardId)) {
     raise('quarantined', 'source', 'A move off this shard was rolled back in the last 24 hours.');

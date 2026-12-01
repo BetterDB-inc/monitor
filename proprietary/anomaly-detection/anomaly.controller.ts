@@ -16,10 +16,15 @@ import {
   UseGuards,
   NotFoundException,
   Req,
+  Inject,
+  Optional,
 } from '@nestjs/common';
 import { ApiHeader, ApiOperation } from '@nestjs/swagger';
 import { AnomalyService } from './anomaly.service';
 import { PlacementService } from '../placement/placement.service';
+import { PlacementRunnerService } from '../placement/placement-runner.service';
+import { placementActor } from '../placement/placement-actor';
+import { WORKSPACE_CONFIG, type WorkspaceConfig } from '../../apps/api/src/auth/workspace-config';
 import { IncidentTimeline } from './incident-timeline';
 import {
   AnomalyEvent,
@@ -68,6 +73,8 @@ export class AnomalyController {
   constructor(
     private readonly anomalyService: AnomalyService,
     private readonly placement: PlacementService,
+    private readonly runner: PlacementRunnerService,
+    @Optional() @Inject(WORKSPACE_CONFIG) private readonly workspace?: WorkspaceConfig,
   ) {}
 
   @Get('events')
@@ -207,11 +214,12 @@ export class AnomalyController {
     if (!confirmed) {
       throw new BadRequestException('moves must list each target shard with its slot ranges');
     }
-    const actor = request.actor;
-    const result = await this.placement.runRebalance(connectionId, shardId, confirmed, {
-      userId: actor?.userId ?? null,
-      email: actor?.email ?? null,
-    });
+    const result = await this.placement.runRebalance(
+      connectionId,
+      shardId,
+      confirmed,
+      placementActor(request, this.workspace),
+    );
     switch (result.status) {
       case 'started':
         return result.run;
@@ -230,13 +238,13 @@ export class AnomalyController {
   @Get('slot-rebalance')
   @UseGuards(LicenseGuard)
   @RequiresFeature(Feature.ANOMALY_DETECTION)
-  @ApiOperation({ summary: 'Slot rebalances started from this monitor in the last hour' })
+  @ApiOperation({ summary: 'Slot rebalances of the cluster that are open or ended in the last hour' })
   @ApiHeader({ name: CONNECTION_ID_HEADER, required: true, description: 'Connection ID of the cluster' })
   async getRebalanceRuns(
     @ConnectionId({ required: true }) connectionId: string,
     @Req() request: RequestWithActor,
   ): Promise<RebalanceRunView[]> {
-    const runs = await this.anomalyService.followRebalanceRuns(connectionId);
+    const runs = await this.runner.followRuns(connectionId);
     if (request.actor?.role === 'admin') return runs;
     return runs.map((run) => ({ ...run, startedBy: { ...run.startedBy, email: null } }));
   }
@@ -250,12 +258,17 @@ export class AnomalyController {
   async cancelRebalance(
     @ConnectionId({ required: true }) connectionId: string,
     @Body() body: unknown,
+    @Req() request: RequestWithActor,
   ): Promise<RebalanceRunView> {
     const sourceShardId = (body as { sourceShardId?: unknown } | null)?.sourceShardId;
     if (typeof sourceShardId !== 'string' || sourceShardId === '') {
       throw new BadRequestException('sourceShardId is required');
     }
-    const result = await this.anomalyService.cancelRebalance(connectionId, sourceShardId);
+    const result = await this.runner.cancelSource(
+      connectionId,
+      sourceShardId,
+      placementActor(request, this.workspace),
+    );
     switch (result.status) {
       case 'cancelling':
         return result.run;
@@ -263,6 +276,8 @@ export class AnomalyController {
         throw new ForbiddenException({ blockedBy: result.blockedBy });
       case 'not_running':
         throw new ConflictException({ reason: 'not_running' });
+      case 'foreign_job':
+        throw new ConflictException({ reason: 'foreign_job', jobName: result.jobName });
       case 'refused':
         throw new BadGatewayException({ message: result.message });
     }

@@ -49,6 +49,14 @@ export const runNodesOf = (nodes: readonly ClusterNode[]): RunNode[] =>
     ];
   });
 
+export const jobNamesOf = (report: RunReport) => [
+  ...new Set([
+    ...report.finishedJobs,
+    ...report.failed.map((entry) => entry.jobName),
+    ...report.jobViews.flatMap((view) => (view.jobName ? [view.jobName] : [])),
+  ]),
+];
+
 export interface RunReport {
   jobViews: Array<{
     jobName?: string;
@@ -71,6 +79,7 @@ export interface RunReport {
 }
 
 export type RebalanceJobState =
+  | 'planned'
   | 'starting'
   | 'running'
   | 'succeeded'
@@ -119,12 +128,6 @@ export interface RebalanceRun extends RebalanceRunView {
   failedBeforeCancel?: string[];
   cancelRequestedAt?: number;
   cancelAcceptedAt?: number;
-}
-
-export function runView(run: RebalanceRun): RebalanceRunView {
-  const { jobsBefore, failedBeforeCancel, cancelRequestedAt, cancelAcceptedAt, jobs, ...view } =
-    run;
-  return { ...view, jobs: jobs.map(({ finishedSeenAt, unreadSince, ...job }) => job) };
 }
 
 export const isCancelPending = (run: RebalanceRun, now: number) =>
@@ -186,28 +189,19 @@ export function parseConfirmedMoves(body: unknown): ConfirmedMove[] | null {
   const moves = (body as { moves?: unknown } | null)?.moves;
   if (!Array.isArray(moves) || moves.length === 0) return null;
   const parsed: ConfirmedMove[] = [];
+  let slots = 0;
   for (const move of moves) {
     const { targetShardId, ranges } = (move ?? {}) as { targetShardId?: unknown; ranges?: unknown };
     if (typeof targetShardId !== 'string' || targetShardId === '') return null;
     if (!Array.isArray(ranges) || ranges.length === 0 || !ranges.every(isSlotRange)) return null;
+    for (const [start, end] of ranges) slots += end - start + 1;
+    if (slots > MAX_SLOT + 1) return null;
     parsed.push({ targetShardId, ranges: ranges.map(([start, end]) => [start, end]) });
   }
   return parsed;
 }
 
-export function migrateSlotsArgs(plan: RebalancePlan): string[] {
-  return [
-    'MIGRATESLOTS',
-    ...plan.moves.flatMap((move) => [
-      'SLOTSRANGE',
-      ...move.ranges.flatMap(([start, end]) => [String(start), String(end)]),
-      'NODE',
-      move.targetShardId,
-    ]),
-  ];
-}
-
-const owns = (node: RunNode | undefined, ranges: ReadonlyArray<readonly [number, number]>) =>
+export const owns = (node: RunNode | undefined, ranges: ReadonlyArray<readonly [number, number]>) =>
   node !== undefined &&
   ranges.every(([start, end]) =>
     node.slots.some(([from, to]) => start >= from && end <= (to ?? from)),
@@ -230,30 +224,6 @@ export function recheckFailure(
   return undefined;
 }
 
-export function startRun(
-  plan: RebalancePlan,
-  startedBy: RebalanceRunActor,
-  now: number,
-  jobsBefore: readonly string[] = [],
-): RebalanceRun {
-  const source = plan.projection.find((row) => row.role === 'source');
-  return {
-    sourceShardId: plan.sourceShardId,
-    sourceAddr: source?.nodeAddr ?? '',
-    startedBy,
-    startedAt: now,
-    projectedRatio: source?.after.ratio ?? 0,
-    jobsBefore: [...jobsBefore],
-    jobs: plan.moves.map((move) => ({
-      targetShardId: move.targetShardId,
-      targetAddr: move.targetAddr,
-      ranges: move.ranges,
-      state: 'starting',
-    })),
-    state: 'running',
-  };
-}
-
 function inside(text: string | undefined, ranges: ReadonlyArray<readonly [number, number]>) {
   const listed = parseSlotRangeList(text);
   const own = mergeSlotRanges(ranges);
@@ -266,14 +236,14 @@ function inside(text: string | undefined, ranges: ReadonlyArray<readonly [number
 const failedOnItsOwn = (run: RebalanceRun, jobName: string) =>
   run.cancelAcceptedAt === undefined || (run.failedBeforeCancel ?? []).includes(jobName);
 
-interface JobEntry {
+export interface JobEntry {
   jobName?: string;
   sourceNodeId?: string;
   targetNodeId?: string;
   slotRange?: string;
 }
 
-function matchesJob(run: RebalanceRun, job: RebalanceRunJob, entry: JobEntry): boolean {
+export function matchesJob(run: RebalanceRun, job: RebalanceRunJob, entry: JobEntry): boolean {
   return (
     entry.jobName !== undefined &&
     !run.jobsBefore.includes(entry.jobName) &&
@@ -453,8 +423,3 @@ export function cancelledFailure(
   if (!own) return undefined;
   return run.cancelAcceptedAt === undefined ? 'cancel_pending' : 'cancelled';
 }
-
-export function isRunKept(run: RebalanceRun, now: number): boolean {
-  return run.endedAt === undefined || now - run.endedAt < REBALANCE_RUN_KEPT_MS;
-}
-

@@ -63,6 +63,7 @@ export const PLACEMENT_STEP_COLUMNS: ColumnMap<PlacementStep> = {
   slotsMoved: ['slots_moved', 'number'],
   slotCpuBefore: ['slot_cpu_before', 'number'],
   sendingAt: ['sending_at', 'nullableNumber'],
+  claimOrder: ['claim_order', 'nullableNumber'],
   startedAt: ['started_at', 'nullableNumber'],
   endedAt: ['ended_at', 'nullableNumber'],
 };

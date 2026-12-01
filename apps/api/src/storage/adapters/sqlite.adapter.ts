@@ -23,6 +23,8 @@ import type {
   PlacementActionState,
   PlacementStep,
   PlacementStepPatch,
+  PlacementStepClaim,
+  PlacementStepClaimHeld,
   PlacementStepState,
   PlacementStepRead,
 } from '@betterdb/shared';
@@ -134,6 +136,7 @@ import {
   CaptureTriggerQueryOptions,
   CaptureTriggerPatch,
   CaptureTriggerStatus,
+  PlacementActionExpect,
 } from '../../common/interfaces/storage-port.interface';
 import type {
   VectorIndexSnapshot,
@@ -569,6 +572,7 @@ const PLACEMENT_ACTIONS_DDL = `
     slots_moved INTEGER NOT NULL,
     slot_cpu_before REAL NOT NULL,
     sending_at INTEGER,
+    claim_order INTEGER,
     started_at INTEGER,
     ended_at INTEGER,
     PRIMARY KEY (action_id, step_index)
@@ -2893,6 +2897,13 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       ${PLACEMENT_ACTIONS_DDL}
     `);
 
+    const placementStepCols = this.db.prepare('PRAGMA table_info(placement_steps)').all() as {
+      name: string;
+    }[];
+    if (!placementStepCols.some((c) => c.name === 'claim_order')) {
+      this.db.exec('ALTER TABLE placement_steps ADD COLUMN claim_order INTEGER');
+    }
+
     // Idempotent migration for deployments that ran the PR 19 schema before
     // cron support landed.
     const scheduledCols = this.db.prepare('PRAGMA table_info(scheduled_captures)').all() as {
@@ -5045,6 +5056,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     id: string,
     from: readonly PlacementActionState[],
     patch: PlacementActionPatch,
+    expect: PlacementActionExpect = {},
   ): Promise<PlacementAction | null> {
     const db = this.db;
     if (!db) throw new Error('Database not initialized');
@@ -5057,15 +5069,25 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       params.push(set.endStamp);
       assignments.push('ended_at = COALESCE(ended_at, ?)');
     }
+    const where = ['id = ?', `state IN (${from.map(() => '?').join(', ')})`];
+    const whereParams: unknown[] = [id, ...from];
+    for (const [column, length] of [
+      ['gate_decisions', expect.gateDecisions],
+      ['anomaly_event_ids', expect.anomalyEventIds],
+    ] as const) {
+      if (length === undefined) continue;
+      where.push(`json_array_length(${column}) = ?`);
+      whereParams.push(length);
+    }
     try {
       return db.transaction(() => {
         const row = db
           .prepare(
             `UPDATE placement_actions SET ${assignments.join(', ')}
-             WHERE id = ? AND state IN (${from.map(() => '?').join(', ')})
+             WHERE ${where.join(' AND ')}
              RETURNING *`,
           )
-          .get(...params, id, ...from) as Record<string, unknown> | undefined;
+          .get(...params, ...whereParams) as Record<string, unknown> | undefined;
         if (!row) return null;
         const action = placementFromRow<PlacementAction>(PLACEMENT_ACTION_COLUMNS, row);
         if (action.state === 'running') {
@@ -5122,6 +5144,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     index: number,
     from: readonly PlacementStepState[] | null,
     patch: PlacementStepPatch,
+    claim?: PlacementStepClaimHeld,
   ): Promise<PlacementStep | null> {
     const db = this.db;
     if (!db) throw new Error('Database not initialized');
@@ -5136,13 +5159,43 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       ? set.columns.map((column) => `${column} = ?`).join(', ')
       : 'state = state';
     const stateCheck = from ? ` AND state IN (${from.map(() => '?').join(', ')})` : '';
+    const claimCheck = claim ? ' AND claim_order IS ? AND sending_at IS ?' : '';
     const row = db
       .prepare(
         `UPDATE placement_steps SET ${assignments}
-         WHERE action_id = ? AND step_index = ?${stateCheck}
+         WHERE action_id = ? AND step_index = ?${stateCheck}${claimCheck}
          RETURNING *`,
       )
-      .get(...set.params, actionId, index, ...(from ?? [])) as Record<string, unknown> | undefined;
+      .get(
+        ...set.params,
+        actionId,
+        index,
+        ...(from ?? []),
+        ...(claim ? [claim.claimOrder, claim.sendingAt] : []),
+      ) as Record<string, unknown> | undefined;
+    return row ? placementFromRow(PLACEMENT_STEP_COLUMNS, row) : null;
+  }
+
+  async claimPlacementStep(
+    actionId: string,
+    index: number,
+    claim: PlacementStepClaim,
+  ): Promise<PlacementStep | null> {
+    if (!this.db) throw new Error('Database not initialized');
+    const row = this.db
+      .prepare(
+        `UPDATE placement_steps
+         SET state = 'sending', jobs_before = ?, sending_at = ?,
+           claim_order = (SELECT COALESCE(MAX(claim_order), 0) + 1 FROM placement_steps)
+         WHERE action_id = ? AND step_index = ? AND state = 'planned'
+         RETURNING *`,
+      )
+      .get(
+        claim.jobsBefore === null ? null : JSON.stringify(claim.jobsBefore),
+        claim.sendingAt,
+        actionId,
+        index,
+      ) as Record<string, unknown> | undefined;
     return row ? placementFromRow(PLACEMENT_STEP_COLUMNS, row) : null;
   }
 

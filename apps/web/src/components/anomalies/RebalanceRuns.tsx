@@ -36,6 +36,7 @@ const RUN_STATE: Record<RebalanceRunState, string> = {
 };
 
 const JOB_STATE: Record<RebalanceJobState, string> = {
+  planned: 'waiting for the step before it to finish',
   starting: 'starting',
   running: 'running',
   succeeded: 'moved',
@@ -62,12 +63,17 @@ function describeOutcome(run: RebalanceRun): string | null {
 }
 
 function cancelRefusal(err: unknown): string {
-  if (err instanceof ApiError && err.status === 409) return 'The migration is no longer running.';
   if (err instanceof ApiError) {
     const payload = (err.payload ?? {}) as {
       message?: string;
       blockedBy?: RebalanceExecutionBlocker;
+      reason?: string;
+      jobName?: string;
     };
+    if (err.status === 409 && payload.reason === 'foreign_job') {
+      return `Migration ${payload.jobName ?? 'that is listed'} on this shard was not started by BetterDB, so BetterDB did not cancel anything.`;
+    }
+    if (err.status === 409) return 'The migration is no longer running.';
     return (
       (payload.blockedBy && REBALANCE_BLOCKED[payload.blockedBy]) || payload.message || err.message
     );

@@ -40,6 +40,8 @@ import { isManagedProviderBuild } from '@app/monitor/provider-detector';
 import { withTimeout } from '@app/common/utils/with-timeout';
 import type { ClusterNode } from '@app/common/types/metrics.types';
 import { AnomalyService } from '../anomaly-detection/anomaly.service';
+import { PlacementRunnerService } from './placement-runner.service';
+import type { ActivityActor } from '@app/activity/activity.service';
 import type { ServedHotShardDetail } from '../anomaly-detection/hot-shard-detector';
 import {
   DEFAULT_REBALANCE_POLICY,
@@ -63,6 +65,7 @@ import {
 import { placementBalance } from './placement-balance';
 import { PlacementTriggers } from './placement-trigger';
 import { PLACEMENT_EPOCH_WINDOW_MS, placementGate } from './placement-gate';
+import { slotsOf } from './placement-steps';
 import {
   PlacementEpochs,
   placementGateFactsOf,
@@ -75,7 +78,6 @@ const POLICY_CACHE_MS = 30_000;
 const SHARD_NODES_TIMEOUT_MS = 2_000;
 const GATE_CACHE_MS = 10_000;
 const WARN_EVERY_MS = 60_000;
-const BUDGET_WINDOW_MS = 60 * 60_000;
 
 export class PlacementModeError extends Error {
   constructor(
@@ -85,6 +87,30 @@ export class PlacementModeError extends Error {
     super(message);
   }
 }
+
+const OBSERVE_MODE: PlacementGateResult = {
+  allowed: false,
+  blockers: [
+    {
+      kind: 'paused',
+      scope: 'cluster',
+      detail: 'Slot moves are off while the cluster is in Observe mode.',
+    },
+  ],
+  warnings: [],
+};
+
+const SLOT_MIGRATION_OFF: PlacementGateResult = {
+  allowed: false,
+  blockers: [
+    {
+      kind: 'unsupported',
+      scope: 'cluster',
+      detail: 'Running slot moves is off on this install (BETTERDB_SLOT_MIGRATION).',
+    },
+  ],
+  warnings: [],
+};
 
 export class PlacementPolicyError extends Error {
   constructor(readonly errors: string[]) {
@@ -104,10 +130,13 @@ export interface PlacementGateSubject {
   sourceShardId: string;
   targetShardIds: readonly string[];
   moveCount: number;
+  moveBytes?: number;
+  moves?: readonly ConfirmedMove[];
 }
 
 export interface PlacementGateOptions {
   now?: number;
+  actionId?: string;
   sourceTriggerFiredAt?: number | null;
   policy?: PlacementSettingsRead;
 }
@@ -172,6 +201,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     @Inject('STORAGE_CLIENT') private readonly storage: StoragePort,
     private readonly registry: ConnectionRegistry,
     private readonly anomaly: AnomalyService,
+    private readonly runner: PlacementRunnerService,
     private readonly config: ConfigService,
     private readonly prometheus: PrometheusService,
     @Optional() @Inject(WORKSPACE_CONFIG) private readonly workspace?: WorkspaceConfig,
@@ -181,6 +211,26 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
 
   onModuleInit(): void {
     this.anomaly.setRebalancePolicyResolver((seedId) => this.rebalancePolicyFor(seedId));
+    this.runner.setGate(
+      async (action, step, read) => {
+        if (!this.slotMigrationOn()) return SLOT_MIGRATION_OFF;
+        const policy = read ?? (await this.storedPolicyOf(action.connectionId));
+        if (policy.mode === 'observe') return OBSERVE_MODE;
+        return this.gateFor(
+          action.connectionId,
+          {
+            sourceShardId: step.sourceNodeId,
+            targetShardIds: [step.targetNodeId],
+            moveCount: 1,
+            moveBytes: step.bytesEstimated,
+            moves: [{ targetShardId: step.targetNodeId, ranges: step.ranges }],
+          },
+          action.modeAtCreation === 'auto' ? 'auto' : 'approve',
+          { actionId: action.id, policy },
+        );
+      },
+      (seedId) => this.storedPolicyOf(seedId),
+    );
     this.anomaly.setClusterNodesObserver((connectionId, nodes, at) =>
       this.observeEpochs(connectionId, nodes, at),
     );
@@ -214,7 +264,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       connectionId,
       reads,
       at,
-      this.anomaly.placementMovedShardsSince(connectionId, at - PLACEMENT_EPOCH_WINDOW_MS),
+      this.runner.movedShardsSince(connectionId, at - PLACEMENT_EPOCH_WINDOW_MS),
     );
   }
 
@@ -341,14 +391,18 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     return settingsReadOf(await this.cachedPolicy(seedId));
   }
 
+  private async storedPolicyOf(
+    seedId: string,
+  ): Promise<PlacementSettingsRead & { mode: PlacementMode }> {
+    const policy = await this.readPolicy(seedId);
+    return { ...settingsReadOf(policy), mode: this.modeOf(policy, seedId) };
+  }
+
   async rebalancePolicyFor(seedId: string): Promise<RebalancePolicy> {
     const { settings, invalid } = await this.settingsOf(seedId);
     if (invalid && !invalid.exclusionsReadable)
       throw new PlacementPolicyUnreadableError(invalid.problems);
-    return rebalancePolicyOf(
-      settings,
-      this.anomaly.placementJobsSince(seedId, Date.now() - BUDGET_WINDOW_MS),
-    );
+    return rebalancePolicyOf(settings, (await this.runner.budgetOf(seedId)).jobsUsed);
   }
 
   private async readPolicy(seedId: string): Promise<PlacementPolicy | null> {
@@ -426,16 +480,22 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     connectionId: string,
     shardId: string,
     confirmed: readonly ConfirmedMove[],
-    startedBy: RebalanceRunActor,
+    actor: ActivityActor,
   ): Promise<RebalanceRunResult> {
     const seedId = this.seedOf(connectionId);
     const policy = await this.readPolicy(seedId);
-    if ((await this.runningMode(seedId, policy)) === 'observe') {
+    const mode = await this.runningMode(seedId, policy);
+    if (mode === 'observe') {
       return { status: 'blocked', blockedBy: 'observe_mode' };
     }
     const gate = await this.gateFor(
       connectionId,
-      { sourceShardId: shardId, targetShardIds: targetsOf(confirmed), moveCount: confirmed.length },
+      {
+        sourceShardId: shardId,
+        targetShardIds: targetsOf(confirmed),
+        moveCount: confirmed.length,
+        moves: confirmed,
+      },
       'approve',
       { policy: settingsReadOf(policy) },
     ).catch((err: unknown) => this.unreadableGate(connectionId, err));
@@ -443,7 +503,12 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       this.forgetGates(connectionId, [shardId, ...targetsOf(confirmed)]);
       return { status: 'blocked', blockedBy: 'gate', blockers: gate.blockers };
     }
-    const result = await this.anomaly.runRebalance(connectionId, shardId, confirmed, startedBy);
+    const { settings } = settingsReadOf(policy);
+    const result = await this.runner.run(connectionId, shardId, confirmed, actor, {
+      mode,
+      settings,
+      version: policy?.version ?? 0,
+    });
     if (result.status === 'refused' && result.serverReply && isAclRefusal(result.message)) {
       this.aclDenied.set(seedId, null);
       this.supportCache.delete(seedId);
@@ -517,35 +582,52 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       policy ?? this.settingsOf(seedId),
       this.readOnlySupport(seedId),
     ]);
+    const churnSlots =
+      subject.moves && purpose !== 'rollback'
+        ? await this.churnSlots(seedId, subject.moves, settings, now)
+        : null;
     const facts = placementGateFactsOf(
       read,
       this.epochs,
       seedId,
       {
-        budget: {
-          jobsUsed: this.anomaly.placementJobsSince(seedId, now - BUDGET_WINDOW_MS),
-          bytesUsed: 0,
-        },
+        budget: await this.runner.budgetOf(seedId, now),
         paused: false,
         supported: support.modes[purpose === 'auto' ? 'auto' : 'recommend'].available,
         sourceShardId: subject.sourceShardId,
         targetShardIds: [...subject.targetShardIds],
         moveCount: subject.moveCount,
+        moveBytes: subject.moveBytes ?? 0,
         sourceTriggerFiredAt:
           options.sourceTriggerFiredAt !== undefined
             ? options.sourceTriggerFiredAt
             : (this.triggerOf(seedId, subject.sourceShardId, now)?.firedAt ?? null),
         quarantinedShardIds: [],
-        cooldownLeftSlots: null,
-        movedShardIds: this.anomaly.placementMovedShardsSince(
-          seedId,
-          now - PLACEMENT_EPOCH_WINDOW_MS,
-        ),
+        churnSlots,
+        movedShardIds: this.runner.movedShardsSince(seedId, now - PLACEMENT_EPOCH_WINDOW_MS),
+        actionMoves: options.actionId ? this.runner.movesOf(seedId, options.actionId) : [],
       },
       now,
     );
     const unreadable = invalid ? [...facts.unreadable, 'the placement policy'] : facts.unreadable;
     return placementGate({ ...facts, unreadable }, settings, now, purpose);
+  }
+
+  private async churnSlots(
+    seedId: string,
+    moves: readonly ConfirmedMove[],
+    settings: PlacementSettings,
+    now: number,
+  ): Promise<{ cooldown: number; noReturn: number }> {
+    const { cooldown, noReturn } = await this.runner.cooldownOf(seedId, settings, now);
+    const counted = { cooldown: 0, noReturn: 0 };
+    for (const move of moves) {
+      for (const slot of slotsOf(move.ranges)) {
+        if (cooldown.has(slot)) counted.cooldown += 1;
+        else if (noReturn.get(slot)?.has(move.targetShardId)) counted.noReturn += 1;
+      }
+    }
+    return counted;
   }
 
   private cachedGates(
@@ -704,6 +786,10 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     return effectiveModeOf(mode, support);
   }
 
+  private slotMigrationOn(): boolean {
+    return String(this.config.get('BETTERDB_SLOT_MIGRATION')) === 'true';
+  }
+
   private async readOnlySupport(seedId: string): Promise<PlacementSupport> {
     const cached = this.supportCache.get(seedId);
     if (cached && Date.now() - cached.at < SUPPORT_CACHE_MS) return cached.support;
@@ -817,7 +903,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       dialsDataNodes: dialed,
       primaries,
       aclDenied: readPrimaries ? this.noteTopology(seedId, primaries) : this.aclDenied.has(seedId),
-      slotMigrationFlag: String(this.config.get('BETTERDB_SLOT_MIGRATION')) === 'true',
+      slotMigrationFlag: this.slotMigrationOn(),
       memoryStorage: this.memoryStorage(),
       signIn: this.workspace?.enabled === true,
     });

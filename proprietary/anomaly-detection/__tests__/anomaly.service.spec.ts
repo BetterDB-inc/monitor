@@ -6,7 +6,11 @@ import { RESHARD_MARKER_STALL_MS, RESHARD_PERSIST_POLLS } from '../reshard-press
 import { RESYNC_ESCALATION_WINDOW_MS } from '../recovery-amplification-detector';
 import { judgeSlotMigrations, type SlotMigrationWatch } from '../slot-migration-detector';
 import { AnomalyService } from '../anomaly.service';
-import { DEFAULT_REBALANCE_POLICY, PlacementPolicyUnreadableError } from '../rebalance-planner';
+import {
+  DEFAULT_REBALANCE_POLICY,
+  PlacementPolicyUnreadableError,
+  type RebalancePlan,
+} from '../rebalance-planner';
 import { IncidentTimelineBuilder, incidentIdFor, incidentStartOf, signalKey } from '../incident-timeline';
 import { ReplicaSlotAnomaly, replicaSlotSignature } from '../replica-slot-state-detector';
 import { MetricBuffer } from '../metric-buffer';
@@ -63,6 +67,12 @@ import { ClientListCache } from '@app/common/services/client-list-cache';
 import { DETECTOR_DEFAULTS } from '@app/anomaly/anomaly.types';
 import { OtelEventDispatcherService } from '@app/otel-telemetry/otel-event-dispatcher.service';
 import { MemoryAdapter } from '@app/storage/adapters/memory.adapter';
+import { defaultPlacementSettings } from '@betterdb/shared';
+import { PlacementRunner } from '../../placement/placement-runner';
+import { SYSTEM_PLACEMENT_ACTOR } from '../../placement/placement-actor';
+import { actionRunView, stepAsRun } from '../../placement/placement-steps';
+import type { ConfirmedMove } from '../slot-rebalance-run';
+import type { PlacementAction, PlacementStep } from '@betterdb/shared';
 import { summarizeClientCaptures } from '@app/storage/adapters/client-analytics-stats';
 import { ExternalMetricsStore } from '@app/external-metrics/external-metrics-store';
 import { ExternalMetricsAdapter } from '@app/external-metrics/external-metrics.adapter';
@@ -159,6 +169,7 @@ describe('AnomalyService', () => {
       dispatchMetricForecastLimit: jest.fn().mockResolvedValue(undefined),
       dispatchDataLossDetected: jest.fn().mockResolvedValue(undefined),
       dispatchRetryAmplificationDetected: jest.fn().mockResolvedValue(undefined),
+      dispatchPlacementActionStarted: jest.fn().mockResolvedValue(undefined),
     };
 
     otelEvents = { dispatch: jest.fn() };
@@ -4844,6 +4855,50 @@ describe('AnomalyService', () => {
           const VALKEY_9 = server('redis_version:7.2.4\r\nvalkey_version:9.0.1');
           const MOVES = [{ targetShardId: 'b0000000', ranges: [[100, 107]] as Array<[number, number]> }];
           const ADMIN = { userId: 'u1', email: 'admin@example.com' };
+          const POLICY = {
+            mode: 'approve' as const,
+            settings: defaultPlacementSettings(),
+            version: 1,
+          };
+          let store: MemoryAdapter;
+          let runner: PlacementRunner;
+          const runRebalance = (
+            connectionId: string,
+            shardId: string,
+            moves: ConfirmedMove[],
+            actor: { userId: string; email: string } = ADMIN,
+          ) =>
+            runner.run(
+              connectionId,
+              shardId,
+              moves,
+              { ...actor, via: 'session', tokenId: null },
+              POLICY,
+            );
+          const followRebalanceRuns = (connectionId: string) => runner.followRuns(connectionId);
+          const cancelRebalance = (connectionId: string, sourceShardId: string) =>
+            runner.cancelSource(connectionId, sourceShardId, SYSTEM_PLACEMENT_ACTOR);
+          const storedRun = async () => {
+            const [action] = (await store.listPlacementActions('conn-a', { limit: 1 })).items;
+            const read = (await store.getPlacementAction(action.id))!;
+            const step = read.steps.find((each) => each.sendingAt !== null) ?? read.steps[0];
+            const { jobsBefore, cancelRequestedAt, cancelAcceptedAt, failedBeforeCancel } =
+              stepAsRun(step);
+            return {
+              ...actionRunView(read.action, read.steps),
+              jobsBefore,
+              cancelRequestedAt,
+              cancelAcceptedAt,
+              failedBeforeCancel,
+            };
+          };
+
+          beforeEach(async () => {
+            store = new MemoryAdapter();
+            await store.initialize();
+            runner = new PlacementRunner({ store, port: service });
+            service.setSlotMoveFollower(runner);
+          });
           const execution = () => (rebalance() as { execution?: unknown } | undefined)?.execution;
           let slotsOf: Record<string, number[][]>;
           let migrations: unknown[];
@@ -4927,6 +4982,12 @@ describe('AnomalyService', () => {
             enable();
 
             expect(execution()).toEqual({ available: true });
+          });
+
+          it('keeps cancel open while the switch is off', async () => {
+            await planned();
+
+            expect(service.cancelBlocker('conn-a')).toBeNull();
           });
 
           it('reads the placement facts of the shards it is asked about', async () => {
@@ -5807,36 +5868,73 @@ describe('AnomalyService', () => {
           it('counts an earlier run on the same shard in the hourly budget', async () => {
             enable();
             await planned();
-            const earlier = {
-              sourceShardId: 'a0000000',
-              sourceAddr: ADDRS[0],
-              startedBy: ADMIN,
-              startedAt: clock - 20 * 60_000,
-              endedAt: clock - 10 * 60_000,
-              projectedRatio: 1,
-              jobsBefore: [],
-              state: 'succeeded',
-              jobs: [
+            await store.createPlacementAction(
+              {
+                id: 'earlier',
+                connectionId: 'conn-a',
+                clusterNodes: ['a0000000', 'c0000000'],
+                kind: 'spread',
+                state: 'succeeded',
+                modeAtCreation: 'approve',
+                plan: null,
+                settingsSnapshot: defaultPlacementSettings(),
+                policyVersion: 1,
+                gateDecisions: [],
+                approvedBy: null,
+                loadBefore: null,
+                loadProjected: null,
+                loadMeasured: null,
+                verdict: null,
+                sourceShardId: 'a0000000',
+                rollbackOf: null,
+                rolledBackBy: null,
+                createdAt: clock - 20 * 60_000,
+                approvedAt: clock - 20 * 60_000,
+                startedAt: clock - 20 * 60_000,
+                endedAt: clock - 10 * 60_000,
+                verifiedAt: null,
+                anomalyEventIds: [],
+                message: null,
+              },
+              [
                 {
+                  actionId: 'earlier',
+                  index: 0,
+                  state: 'done',
+                  sourceNodeId: 'a0000000',
+                  targetNodeId: 'c0000000',
                   targetShardId: 'c0000000',
                   targetAddr: ADDRS[2],
                   ranges: [[110, 111]],
-                  state: 'succeeded',
+                  jobsBefore: [],
+                  job: null,
+                  cancelRequestedAt: null,
+                  cancelAcceptedAt: null,
+                  failedBeforeCancel: null,
+                  bytesEstimated: 0,
+                  keysMoved: 0,
+                  slotsMoved: 2,
+                  slotCpuBefore: 0,
+                  sendingAt: clock - 20 * 60_000,
+                  claimOrder: null,
+                  startedAt: clock - 20 * 60_000,
+                  endedAt: clock - 10 * 60_000,
                 },
               ],
-            };
-            (service as any).rebalanceRuns.set('conn-a', new Map([['a0000000', earlier]]));
+            );
 
-            expect(await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toMatchObject({
+            expect(await runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toMatchObject({
               status: 'started',
             });
 
-            expect(service.placementJobsSince('conn-a', clock - 60 * 60_000)).toBe(2);
-            expect(service.placementMovedShardsSince('conn-a', clock - 15 * 60_000).sort()).toEqual(
-              ['a0000000', 'b0000000', 'c0000000'],
-            );
+            expect((await runner.budgetOf('conn-a', clock)).jobsUsed).toBe(2);
+            expect(runner.movedShardsSince('conn-a', clock - 15 * 60_000).sort()).toEqual([
+              'a0000000',
+              'b0000000',
+              'c0000000',
+            ]);
             clock += 61 * 60_000;
-            expect(service.placementJobsSince('conn-a', clock - 60 * 60_000)).toBe(0);
+            expect((await runner.budgetOf('conn-a', clock)).jobsUsed).toBe(0);
           });
 
           it('hands each poll that read CLUSTER NODES to the cluster nodes observer', async () => {
@@ -5883,7 +5981,7 @@ describe('AnomalyService', () => {
             enable();
             const { calls } = await planned();
 
-            const result = await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
+            const result = await runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
 
             expect(result).toMatchObject({
               status: 'started',
@@ -5899,11 +5997,50 @@ describe('AnomalyService', () => {
               ['CLUSTER', 'MIGRATESLOTS', 'SLOTSRANGE', '100', '107', 'NODE', 'b0000000'],
             ]);
             expect(rebalance()).toMatchObject({ kind: 'no_plan', reason: 'migration_running' });
-            expect(await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toMatchObject({
+            expect(await runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toMatchObject({
               status: 'changed',
               reason: 'no_plan',
             });
             expect(calls).toHaveLength(1);
+          });
+
+          it('sizes the moves of a hot shard with no keys at 0 bytes', async () => {
+            enable();
+            const { source } = await planned();
+            (source as unknown as { info: jest.Mock }).info.mockResolvedValue(
+              `${VALKEY_9}# Memory\r\nused_memory:${GB}\r\nmaxmemory:${8 * GB}\r\n# Keyspace\r\n`,
+            );
+
+            const result = await runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
+
+            expect(result).toMatchObject({ status: 'started' });
+            const [action] = (await store.listPlacementActions('conn-a', { limit: 1 })).items;
+            const read = await store.getPlacementAction(action.id);
+            expect(read?.steps.map((each) => each.bytesEstimated)).toEqual([0]);
+          });
+
+          it('refuses a run when the key sizes of the hot shard cannot be read', async () => {
+            enable();
+            const { source, calls } = await planned();
+            (source as unknown as { info: jest.Mock }).info.mockRejectedValue(
+              new Error('ECONNRESET'),
+            );
+
+            const result = await runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
+
+            expect(result).toEqual({
+              status: 'blocked',
+              blockedBy: 'gate',
+              blockers: [
+                {
+                  kind: 'unknown',
+                  scope: 'cluster',
+                  detail:
+                    'Could not read the key sizes of the hot shard, so the bytes of each move are unknown.',
+                },
+              ],
+            });
+            expect(calls).toEqual([]);
           });
 
           it('starts a double click once', async () => {
@@ -5911,8 +6048,8 @@ describe('AnomalyService', () => {
             const { calls } = await planned();
 
             const results = await Promise.all([
-              service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN),
-              service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN),
+              runRebalance('conn-a', 'a0000000', MOVES, ADMIN),
+              runRebalance('conn-a', 'a0000000', MOVES, ADMIN),
             ]);
 
             expect(results.map((result) => result.status)).toEqual(['started', 'blocked']);
@@ -5923,7 +6060,7 @@ describe('AnomalyService', () => {
           it('refuses a cached plan once the switch is off', async () => {
             const { calls } = await planned();
 
-            expect(await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toEqual({
+            expect(await runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toEqual({
               status: 'blocked',
               blockedBy: 'flag_off',
             });
@@ -5934,7 +6071,7 @@ describe('AnomalyService', () => {
             enable();
             const { calls } = await planned();
 
-            const result = await service.runRebalance(
+            const result = await runRebalance(
               'conn-a',
               'a0000000',
               [{ targetShardId: 'c0000000', ranges: [[100, 107]] }],
@@ -5964,12 +6101,12 @@ describe('AnomalyService', () => {
               return answer();
             });
 
-            expect(await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toMatchObject({
+            expect(await runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toMatchObject({
               status: 'changed',
               reason: 'no_plan',
             });
             expect(calls).toEqual([]);
-            expect((service as any).rebalanceRuns.get('conn-a')).toBeUndefined();
+            expect((await store.listPlacementActions('conn-a', {})).items).toEqual([]);
           });
 
           it('starts when a poll makes the same moves again during the re-check', async () => {
@@ -5983,7 +6120,7 @@ describe('AnomalyService', () => {
               return answer();
             });
 
-            expect(await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toMatchObject({
+            expect(await runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toMatchObject({
               status: 'started',
             });
             expect(calls).toEqual([
@@ -6005,7 +6142,7 @@ describe('AnomalyService', () => {
               return answer();
             });
 
-            expect(await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toMatchObject({
+            expect(await runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toMatchObject({
               status: 'changed',
               reason: 'plan_changed',
             });
@@ -6017,7 +6154,7 @@ describe('AnomalyService', () => {
             const { calls } = await planned();
             slotsOf.a0000000 = [[104, 119]];
 
-            const result = await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
+            const result = await runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
 
             expect(result).toMatchObject({
               status: 'changed',
@@ -6039,7 +6176,7 @@ describe('AnomalyService', () => {
               excludedSlots: [105],
             }));
 
-            const result = await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
+            const result = await runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
 
             expect(result).toMatchObject({
               status: 'changed',
@@ -6074,7 +6211,7 @@ describe('AnomalyService', () => {
               excludedShardIds: ['r0000000'],
             }));
 
-            expect(await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toMatchObject({
+            expect(await runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toMatchObject({
               status: 'changed',
               reason: 'policy_excludes',
             });
@@ -6088,7 +6225,7 @@ describe('AnomalyService', () => {
               throw new Error('db down');
             });
 
-            expect(await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toEqual({
+            expect(await runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toEqual({
               status: 'refused',
               message: 'Could not read the placement policy: db down',
             });
@@ -6100,34 +6237,52 @@ describe('AnomalyService', () => {
             const { calls } = await planned();
             migrations = [{ jobName: 'other', slot: 5 }];
 
-            expect(await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toEqual({
+            expect(await runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toEqual({
               status: 'blocked',
               blockedBy: 'migration_running',
             });
             expect(calls).toEqual([]);
           });
 
-          it('records no run when the server refuses MIGRATESLOTS', async () => {
+          it('records a failed run when the server refuses MIGRATESLOTS', async () => {
             enable();
             const { source } = await planned();
             source.call.mockRejectedValueOnce(
               Object.assign(new Error("ERR I don't know about node b0000000"), { name: 'ReplyError' }),
             );
 
-            expect(await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toEqual({
+            expect(await runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toEqual({
               status: 'refused',
               message: "ERR I don't know about node b0000000",
               serverReply: true,
             });
-            expect(await service.followRebalanceRuns('conn-a')).toEqual([]);
+            expect(await followRebalanceRuns('conn-a')).toMatchObject([
+              {
+                state: 'failed',
+                jobs: [{ state: 'failed', message: "ERR I don't know about node b0000000" }],
+              },
+            ]);
             expect(execution()).toEqual({ available: false, blockedBy: 'server_refused' });
-            expect(await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toEqual({
+            expect(await runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toEqual({
               status: 'blocked',
               blockedBy: 'server_refused',
             });
           });
 
-          it('records no run when the hot shard does not connect in time', async () => {
+          it('marks only the cached plan whose moves the server refused', async () => {
+            enable();
+            await planned();
+            const cached = rebalance() as RebalancePlan;
+            service.refusePlan('conn-a', 'a0000000', [
+              { ...cached.moves[0], ranges: [[100, 103]] },
+            ]);
+            expect(execution()).not.toMatchObject({ blockedBy: 'server_refused' });
+
+            service.refusePlan('conn-a', 'a0000000', MOVES);
+            expect(execution()).toEqual({ available: false, blockedBy: 'server_refused' });
+          });
+
+          it('records a failed run that sent nothing when the hot shard does not connect in time', async () => {
             enable();
             const { source, discovery } = await planned();
             ((discovery as any).onNodeClientOnce as jest.Mock).mockImplementationOnce(
@@ -6136,7 +6291,7 @@ describe('AnomalyService', () => {
             const budget = (AnomalyService as any).FANOUT_COMMAND_TIMEOUT_MS;
             (AnomalyService as any).FANOUT_COMMAND_TIMEOUT_MS = 20;
             try {
-              expect(await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toEqual({
+              expect(await runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toEqual({
                 status: 'refused',
                 message: 'Could not connect to the hot shard within 20ms; no migration was started',
               });
@@ -6144,7 +6299,9 @@ describe('AnomalyService', () => {
               (AnomalyService as any).FANOUT_COMMAND_TIMEOUT_MS = budget;
             }
             expect(source.call).not.toHaveBeenCalled();
-            expect(await service.followRebalanceRuns('conn-a')).toEqual([]);
+            expect(await followRebalanceRuns('conn-a')).toMatchObject([
+              { state: 'failed', jobs: [{ state: 'cancelled' }] },
+            ]);
             expect(execution()).toEqual({ available: true });
           });
 
@@ -6154,16 +6311,17 @@ describe('AnomalyService', () => {
             const shared = (discovery.getNodeConnection as jest.Mock).mock.calls.length;
             const budget = (AnomalyService as any).FANOUT_COMMAND_TIMEOUT_MS;
 
-            await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
+            await runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
             report.jobViews = [listed()];
-            await service.cancelRebalance('conn-a', 'a0000000');
+            await cancelRebalance('conn-a', 'a0000000');
 
             const source = expect.objectContaining({ id: 'a0000000', address: ADDRS[0] });
             expect((discovery as any).onNodeClientOnce.mock.calls.map((call: unknown[]) => call.slice(0, 3))).toEqual([
               [source, 'conn-a', budget],
               [source, 'conn-a', budget],
             ]);
-            expect((discovery.getNodeConnection as jest.Mock).mock.calls.length).toBe(shared);
+            const lent = (discovery.getNodeConnection as jest.Mock).mock.calls.slice(shared);
+            expect(lent.map(([nodeId]) => nodeId)).toEqual(['a0000000']);
           });
 
           it('dials the hot shard at the address the re-check read', async () => {
@@ -6177,9 +6335,9 @@ describe('AnomalyService', () => {
               );
             isolated.mockImplementation(moved);
 
-            await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
+            await runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
             report.jobViews = [listed()];
-            await service.cancelRebalance('conn-a', 'a0000000');
+            await cancelRebalance('conn-a', 'a0000000');
 
             const dialled = (discovery as any).onNodeClientOnce.mock.calls.map(
               (call: Array<{ address: string }>) => call[0].address,
@@ -6187,20 +6345,22 @@ describe('AnomalyService', () => {
             expect(dialled).toEqual(['10.9.9.9:6379', '10.9.9.9:6379']);
           });
 
-          it('records no run when the hot shard refuses the connection', async () => {
+          it('records a failed run that sent nothing when the hot shard refuses the connection', async () => {
             enable();
             const { source, discovery } = await planned();
             ((discovery as any).onNodeClientOnce as jest.Mock).mockRejectedValueOnce(
               new Error('WRONGPASS invalid username-password pair'),
             );
 
-            expect(await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toEqual({
+            expect(await runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toEqual({
               status: 'refused',
               message:
                 'Could not connect to the hot shard (WRONGPASS invalid username-password pair); no migration was started',
             });
             expect(source.call).not.toHaveBeenCalled();
-            expect(await service.followRebalanceRuns('conn-a')).toEqual([]);
+            expect(await followRebalanceRuns('conn-a')).toMatchObject([
+              { state: 'failed', jobs: [{ state: 'cancelled' }] },
+            ]);
             expect(execution()).toEqual({ available: true });
           });
 
@@ -6222,7 +6382,7 @@ describe('AnomalyService', () => {
             const budget = (AnomalyService as any).FANOUT_COMMAND_TIMEOUT_MS;
             (AnomalyService as any).FANOUT_COMMAND_TIMEOUT_MS = 60;
             try {
-              expect(await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toMatchObject({
+              expect(await runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toMatchObject({
                 status: 'started',
               });
             } finally {
@@ -6241,19 +6401,28 @@ describe('AnomalyService', () => {
             const budget = (AnomalyService as any).FANOUT_COMMAND_TIMEOUT_MS;
             (AnomalyService as any).FANOUT_COMMAND_TIMEOUT_MS = 20;
             try {
-              expect(await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toEqual({
-                status: 'refused',
-                message: 'CLUSTER MIGRATESLOTS did not answer within 20ms; the migration may still have started',
+              expect(await runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toMatchObject({
+                status: 'started',
+                run: {
+                  state: 'running',
+                  jobs: [
+                    {
+                      state: 'starting',
+                      message:
+                        'CLUSTER MIGRATESLOTS did not answer within 20ms; the migration may still have started',
+                    },
+                  ],
+                },
               });
             } finally {
               (AnomalyService as any).FANOUT_COMMAND_TIMEOUT_MS = budget;
             }
-            expect((await service.followRebalanceRuns('conn-a'))[0]).toMatchObject({
+            expect((await followRebalanceRuns('conn-a'))[0]).toMatchObject({
               state: 'running',
               jobs: [{ state: 'starting' }],
             });
             expect(rebalance()).toMatchObject({ kind: 'no_plan', reason: 'migration_running' });
-            expect(await service.cancelRebalance('conn-a', 'a0000000')).toMatchObject({
+            expect(await cancelRebalance('conn-a', 'a0000000')).toMatchObject({
               status: 'cancelling',
             });
           });
@@ -6263,17 +6432,25 @@ describe('AnomalyService', () => {
             const { source } = await planned();
             source.call.mockRejectedValueOnce(new Error('Connection is closed.'));
 
-            expect(await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toEqual({
-              status: 'refused',
-              message:
-                'The connection to the hot shard closed after CLUSTER MIGRATESLOTS was sent (Connection is closed.); the migration may still have started',
+            expect(await runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toMatchObject({
+              status: 'started',
+              run: {
+                state: 'running',
+                jobs: [
+                  {
+                    state: 'starting',
+                    message:
+                      'The connection to the hot shard closed after CLUSTER MIGRATESLOTS was sent (Connection is closed.); the migration may still have started',
+                  },
+                ],
+              },
             });
-            expect((await service.followRebalanceRuns('conn-a'))[0]).toMatchObject({
+            expect((await followRebalanceRuns('conn-a'))[0]).toMatchObject({
               state: 'running',
               jobs: [{ state: 'starting' }],
             });
             expect(rebalance()).toMatchObject({ kind: 'no_plan', reason: 'migration_running' });
-            expect(await service.cancelRebalance('conn-a', 'a0000000')).toMatchObject({
+            expect(await cancelRebalance('conn-a', 'a0000000')).toMatchObject({
               status: 'cancelling',
             });
           });
@@ -6281,9 +6458,9 @@ describe('AnomalyService', () => {
           it('accepts a cancel that overlaps another that timed out', async () => {
             enable();
             const { source } = await planned();
-            await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
+            await runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
             report.jobViews = [listed()];
-            await service.followRebalanceRuns('conn-a');
+            await followRebalanceRuns('conn-a');
             let answerFirst: (value: unknown) => void = () => undefined;
             source.call
               .mockImplementationOnce(() => new Promise((resolve) => (answerFirst = resolve)))
@@ -6291,10 +6468,10 @@ describe('AnomalyService', () => {
             const budget = (AnomalyService as any).FANOUT_COMMAND_TIMEOUT_MS;
             (AnomalyService as any).FANOUT_COMMAND_TIMEOUT_MS = 20;
             try {
-              const first = service.cancelRebalance('conn-a', 'a0000000');
+              const first = cancelRebalance('conn-a', 'a0000000');
               await new Promise((resolve) => setTimeout(resolve, 0));
               clock += 1;
-              const second = service.cancelRebalance('conn-a', 'a0000000');
+              const second = cancelRebalance('conn-a', 'a0000000');
               await new Promise((resolve) => setTimeout(resolve, 0));
               answerFirst('OK');
               expect(await first).toMatchObject({ status: 'cancelling' });
@@ -6306,7 +6483,7 @@ describe('AnomalyService', () => {
             report.finishedJobs = ['job-1'];
             report.cancelledJobs = ['job-1'];
 
-            expect((await service.followRebalanceRuns('conn-a'))[0]).toMatchObject({
+            expect((await followRebalanceRuns('conn-a'))[0]).toMatchObject({
               state: 'cancelled',
               jobs: [{ state: 'cancelled' }],
             });
@@ -6315,26 +6492,26 @@ describe('AnomalyService', () => {
           it('clears the cancel request when two overlapping cancels are refused', async () => {
             enable();
             const { source } = await planned();
-            await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
+            await runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
             report.jobViews = [listed()];
-            await service.followRebalanceRuns('conn-a');
+            await followRebalanceRuns('conn-a');
             let refuseFirst: (err: Error) => void = () => undefined;
             let refuseSecond: (err: Error) => void = () => undefined;
             source.call
               .mockImplementationOnce(() => new Promise((_, reject) => (refuseFirst = reject)))
               .mockImplementationOnce(() => new Promise((_, reject) => (refuseSecond = reject)));
 
-            const first = service.cancelRebalance('conn-a', 'a0000000');
+            const first = cancelRebalance('conn-a', 'a0000000');
             await new Promise((resolve) => setTimeout(resolve, 0));
             clock += 1;
-            const second = service.cancelRebalance('conn-a', 'a0000000');
+            const second = cancelRebalance('conn-a', 'a0000000');
             await new Promise((resolve) => setTimeout(resolve, 0));
             refuseFirst(replyError('NOPERM'));
             expect(await first).toMatchObject({ status: 'refused' });
             refuseSecond(replyError('NOPERM'));
             expect(await second).toMatchObject({ status: 'refused' });
 
-            const run = (service as any).rebalanceRuns.get('conn-a').get('a0000000');
+            const run = await storedRun();
             expect(run.cancelRequestedAt).toBeUndefined();
             expect(run.cancelAcceptedAt).toBeUndefined();
           });
@@ -6342,16 +6519,26 @@ describe('AnomalyService', () => {
           it('keeps the failures before the first cancel when a second one overlaps it', async () => {
             enable();
             const { source } = await planned();
-            await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
+            await runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
             report.jobViews = [listed()];
-            await service.followRebalanceRuns('conn-a');
+            await followRebalanceRuns('conn-a');
             let answerFirst: (value: unknown) => void = () => undefined;
-            source.call.mockImplementationOnce(
-              () => new Promise((resolve) => (answerFirst = resolve)),
+            const entered = new Promise<void>((enter) =>
+              source.call.mockImplementationOnce(() => {
+                enter();
+                return new Promise((resolve) => (answerFirst = resolve));
+              }),
             );
 
-            const first = service.cancelRebalance('conn-a', 'a0000000');
-            await new Promise((resolve) => setTimeout(resolve, 0));
+            const first = cancelRebalance('conn-a', 'a0000000');
+            await Promise.race([
+              entered,
+              first.then((answer) => {
+                throw new Error(
+                  `The first cancel ended before its command: ${JSON.stringify(answer)}`,
+                );
+              }),
+            ]);
             report.failed = [
               {
                 jobName: 'job-1',
@@ -6361,44 +6548,44 @@ describe('AnomalyService', () => {
                 slotRange: '100-107',
               },
             ];
-            const second = service.cancelRebalance('conn-a', 'a0000000');
+            const second = cancelRebalance('conn-a', 'a0000000');
             answerFirst('OK');
             expect(await first).toMatchObject({ status: 'cancelling' });
             await second;
 
-            const run = (service as any).rebalanceRuns.get('conn-a').get('a0000000');
+            const run = await storedRun();
             expect(run.failedBeforeCancel).toEqual([]);
           });
 
           it('refuses a first cancel when the hot shard did not answer the migration read', async () => {
             enable();
             const { calls } = await planned();
-            await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
+            await runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
             report.jobViews = [listed()];
-            await service.followRebalanceRuns('conn-a');
+            await followRebalanceRuns('conn-a');
             report.complete = false;
             (report as any).jobsReadNodeIds = ['b0000000', 'c0000000'];
             const sent = calls.length;
 
-            expect(await service.cancelRebalance('conn-a', 'a0000000')).toEqual({
+            expect(await cancelRebalance('conn-a', 'a0000000')).toEqual({
               status: 'refused',
               message: 'Could not read the slot migrations on the hot shard, so no cancel was sent',
             });
             expect(calls).toHaveLength(sent);
-            const run = (service as any).rebalanceRuns.get('conn-a').get('a0000000');
+            const run = await storedRun();
             expect(run.cancelRequestedAt).toBeUndefined();
           });
 
           it('refuses a first cancel when the migration read failed', async () => {
             enable();
             const { calls } = await planned();
-            await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
+            await runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
             report.jobViews = [listed()];
-            await service.followRebalanceRuns('conn-a');
+            await followRebalanceRuns('conn-a');
             (service as any).clusterMetrics.readSlotMigrations.mockRejectedValueOnce(new Error('ECONNRESET'));
             const sent = calls.length;
 
-            expect(await service.cancelRebalance('conn-a', 'a0000000')).toEqual({
+            expect(await cancelRebalance('conn-a', 'a0000000')).toEqual({
               status: 'refused',
               message: 'Could not read the slot migrations on the hot shard, so no cancel was sent',
             });
@@ -6408,20 +6595,20 @@ describe('AnomalyService', () => {
           it('answers a cancel with the run as a follow ended it meanwhile', async () => {
             enable();
             const { source } = await planned();
-            await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
+            await runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
             report.jobViews = [listed()];
-            await service.followRebalanceRuns('conn-a');
+            await followRebalanceRuns('conn-a');
             let answer: (value: unknown) => void = () => undefined;
             source.call.mockImplementationOnce(() => new Promise((resolve) => (answer = resolve)));
 
-            const cancelling = service.cancelRebalance('conn-a', 'a0000000');
+            const cancelling = cancelRebalance('conn-a', 'a0000000');
             await new Promise((resolve) => setTimeout(resolve, 0));
             clock += 10_000;
             report.jobViews = [];
             report.finishedJobs = ['job-1'];
             slotsOf.a0000000 = [[108, 119]];
             slotsOf.b0000000 = [[10, 11], [100, 107]];
-            const [ended] = await service.followRebalanceRuns('conn-a');
+            const [ended] = await followRebalanceRuns('conn-a');
             answer('OK');
 
             expect(ended.state).toBe('succeeded');
@@ -6431,19 +6618,19 @@ describe('AnomalyService', () => {
           it('keeps a run running when the server refuses the cancel', async () => {
             enable();
             const { source } = await planned();
-            await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
+            await runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
             report.jobViews = [listed()];
-            await service.followRebalanceRuns('conn-a');
+            await followRebalanceRuns('conn-a');
             source.call.mockRejectedValueOnce(replyError('NOPERM'));
 
-            expect(await service.cancelRebalance('conn-a', 'a0000000')).toEqual({
+            expect(await cancelRebalance('conn-a', 'a0000000')).toEqual({
               status: 'refused',
               message: 'NOPERM',
             });
             report.jobViews = [];
             report.finishedJobs = ['job-1'];
 
-            expect((await service.followRebalanceRuns('conn-a'))[0]).toMatchObject({
+            expect((await followRebalanceRuns('conn-a'))[0]).toMatchObject({
               state: 'running',
               jobs: [{ state: 'running' }],
             });
@@ -6452,10 +6639,10 @@ describe('AnomalyService', () => {
           it('follows the job until the target owns the slots', async () => {
             enable();
             await planned();
-            await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
+            await runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
             report.jobViews = [listed()];
 
-            expect((await service.followRebalanceRuns('conn-a'))[0]).toMatchObject({
+            expect((await followRebalanceRuns('conn-a'))[0]).toMatchObject({
               state: 'running',
               jobs: [{ jobName: 'job-1', state: 'running', phase: 'snapshotting' }],
             });
@@ -6463,7 +6650,7 @@ describe('AnomalyService', () => {
             clock += 5_000;
             report.complete = false;
             report.jobViews = [];
-            expect((await service.followRebalanceRuns('conn-a'))[0].state).toBe('running');
+            expect((await followRebalanceRuns('conn-a'))[0].state).toBe('running');
 
             clock += 5_000;
             report.complete = true;
@@ -6471,7 +6658,7 @@ describe('AnomalyService', () => {
             slotsOf.a0000000 = [[108, 119]];
             slotsOf.b0000000 = [[10, 11], [100, 107]];
 
-            expect((await service.followRebalanceRuns('conn-a'))[0]).toMatchObject({
+            expect((await followRebalanceRuns('conn-a'))[0]).toMatchObject({
               state: 'succeeded',
               endedAt: clock,
               jobs: [{ state: 'succeeded' }],
@@ -6481,12 +6668,12 @@ describe('AnomalyService', () => {
           it('ends a run on slot ownership when a primary did not answer the migration read', async () => {
             enable();
             await planned();
-            await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
+            await runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
             report.complete = false;
             slotsOf.a0000000 = [[108, 119]];
             slotsOf.b0000000 = [[10, 11], [100, 107]];
 
-            expect((await service.followRebalanceRuns('conn-a'))[0]).toMatchObject({
+            expect((await followRebalanceRuns('conn-a'))[0]).toMatchObject({
               state: 'succeeded',
               jobs: [{ state: 'succeeded' }],
             });
@@ -6495,7 +6682,7 @@ describe('AnomalyService', () => {
           it('follows from the poll with the nodes the poll read', async () => {
             enable();
             const { discovery } = await planned();
-            await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
+            await runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
             const isolated = (discovery as any).discoverNodesIsolated as jest.Mock;
             isolated.mockClear();
             slotsOf.a0000000 = [[108, 119]];
@@ -6504,9 +6691,7 @@ describe('AnomalyService', () => {
             await (service as any).followRebalanceRunsOnPoll('conn-a', clock, pollNodes());
 
             expect(isolated).not.toHaveBeenCalled();
-            expect((service as any).rebalanceRuns.get('conn-a').get('a0000000').state).toBe(
-              'succeeded',
-            );
+            expect((await storedRun()).state).toBe('succeeded');
           });
 
           it('drops a poll read taken before the run started', async () => {
@@ -6516,13 +6701,13 @@ describe('AnomalyService', () => {
               timestamp: clock,
               report: { jobViews: [], finishedJobs: [], failed: [], complete: true, migrations: [] },
             });
-            await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
+            await runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
             report.jobViews = [listed()];
-            await service.followRebalanceRuns('conn-a');
+            await followRebalanceRuns('conn-a');
 
             await (service as any).followRebalanceRunsOnPoll('conn-a', clock, pollNodes());
 
-            expect((service as any).rebalanceRuns.get('conn-a').get('a0000000')).toMatchObject({
+            expect(await storedRun()).toMatchObject({
               state: 'running',
               jobs: [{ jobName: 'job-1', state: 'running' }],
             });
@@ -6531,10 +6716,10 @@ describe('AnomalyService', () => {
           it('reads fresh nodes on the poll after an accepted cancel', async () => {
             enable();
             await planned();
-            await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
+            await runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
             report.jobViews = [listed()];
-            await service.followRebalanceRuns('conn-a');
-            expect(await service.cancelRebalance('conn-a', 'a0000000')).toMatchObject({
+            await followRebalanceRuns('conn-a');
+            expect(await cancelRebalance('conn-a', 'a0000000')).toMatchObject({
               status: 'cancelling',
             });
             const stale = pollNodes();
@@ -6545,7 +6730,7 @@ describe('AnomalyService', () => {
 
             await (service as any).followRebalanceRunsOnPoll('conn-a', clock, stale);
 
-            expect((service as any).rebalanceRuns.get('conn-a').get('a0000000')).toMatchObject({
+            expect(await storedRun()).toMatchObject({
               state: 'succeeded',
               jobs: [{ state: 'succeeded' }],
             });
@@ -6564,17 +6749,15 @@ describe('AnomalyService', () => {
                 slotRange: '100-107',
               },
             ];
-            const started = await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
+            const started = await runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
             expect(started).toMatchObject({ status: 'started' });
-            expect((service as any).rebalanceRuns.get('conn-a').get('a0000000').jobsBefore).toEqual([
-              'old-job',
-            ]);
+            expect((await storedRun()).jobsBefore).toEqual(['old-job']);
 
             report.finishedJobs = ['old-job', 'job-1'];
             slotsOf.a0000000 = [[108, 119]];
             slotsOf.b0000000 = [[10, 11], [100, 107]];
 
-            expect((await service.followRebalanceRuns('conn-a'))[0]).toMatchObject({
+            expect((await followRebalanceRuns('conn-a'))[0]).toMatchObject({
               state: 'succeeded',
               jobs: [{ state: 'succeeded' }],
             });
@@ -6583,13 +6766,13 @@ describe('AnomalyService', () => {
           it('cancels only a run of its own that is still running', async () => {
             enable();
             const { calls } = await planned();
-            expect(await service.cancelRebalance('conn-a', 'a0000000')).toEqual({
+            expect(await cancelRebalance('conn-a', 'a0000000')).toEqual({
               status: 'not_running',
             });
-            await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
+            await runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
             report.jobViews = [listed()];
 
-            expect(await service.cancelRebalance('conn-a', 'a0000000')).toMatchObject({
+            expect(await cancelRebalance('conn-a', 'a0000000')).toMatchObject({
               status: 'cancelling',
               run: { sourceShardId: 'a0000000' },
             });
@@ -6600,11 +6783,11 @@ describe('AnomalyService', () => {
             report.cancelledJobs = ['job-1'];
             const sent = calls.length;
 
-            expect(await service.cancelRebalance('conn-a', 'a0000000')).toEqual({
+            expect(await cancelRebalance('conn-a', 'a0000000')).toEqual({
               status: 'not_running',
             });
             expect(calls).toHaveLength(sent);
-            expect((await service.followRebalanceRuns('conn-a'))[0].state).toBe('cancelled');
+            expect((await followRebalanceRuns('conn-a'))[0].state).toBe('cancelled');
           });
 
           const failedImport = {
@@ -6621,9 +6804,9 @@ describe('AnomalyService', () => {
           async function failAfterRun(cancel: boolean | 'timed_out') {
             enable();
             const { source } = await planned();
-            await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
+            await runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
             report.jobViews = [listed()];
-            await service.followRebalanceRuns('conn-a');
+            await followRebalanceRuns('conn-a');
             const running = {
               ...report,
               migrations: [{ ...listed(), slot: 100, state: 'migrating' }],
@@ -6641,7 +6824,7 @@ describe('AnomalyService', () => {
               const budget = (AnomalyService as any).FANOUT_COMMAND_TIMEOUT_MS;
               (AnomalyService as any).FANOUT_COMMAND_TIMEOUT_MS = 20;
               try {
-                expect(await service.cancelRebalance('conn-a', 'a0000000')).toEqual({
+                expect(await cancelRebalance('conn-a', 'a0000000')).toEqual({
                   status: 'refused',
                   message:
                     'CLUSTER CANCELSLOTMIGRATIONS did not answer within 20ms; the cancel may still have taken effect',
@@ -6650,7 +6833,7 @@ describe('AnomalyService', () => {
                 (AnomalyService as any).FANOUT_COMMAND_TIMEOUT_MS = budget;
               }
             } else if (cancel) {
-              await service.cancelRebalance('conn-a', 'a0000000');
+              await cancelRebalance('conn-a', 'a0000000');
             }
             report.jobViews = [];
             report.finishedJobs = ['job-1'];
@@ -6675,7 +6858,7 @@ describe('AnomalyService', () => {
             const added = await failAfterRun(true);
 
             expect(added).not.toHaveBeenCalled();
-            expect((await service.followRebalanceRuns('conn-a'))[0]).toMatchObject({
+            expect((await followRebalanceRuns('conn-a'))[0]).toMatchObject({
               state: 'cancelled',
               jobs: [{ state: 'cancelled' }],
             });
@@ -6685,7 +6868,7 @@ describe('AnomalyService', () => {
             const added = await failAfterRun('timed_out');
 
             expect(added).not.toHaveBeenCalled();
-            expect((await service.followRebalanceRuns('conn-a'))[0]).toMatchObject({
+            expect((await followRebalanceRuns('conn-a'))[0]).toMatchObject({
               state: 'cancelled',
               jobs: [{ state: 'cancelled' }],
             });
@@ -6694,36 +6877,36 @@ describe('AnomalyService', () => {
           it('treats a cancel whose connection closed after it was sent as possibly done', async () => {
             enable();
             const { source } = await planned();
-            await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
+            await runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
             report.jobViews = [listed()];
-            await service.followRebalanceRuns('conn-a');
+            await followRebalanceRuns('conn-a');
             source.call.mockRejectedValueOnce(new Error('Connection is closed.'));
 
-            expect(await service.cancelRebalance('conn-a', 'a0000000')).toEqual({
+            expect(await cancelRebalance('conn-a', 'a0000000')).toEqual({
               status: 'refused',
               message:
                 'The connection to the hot shard closed after CLUSTER CANCELSLOTMIGRATIONS was sent (Connection is closed.); the cancel may still have taken effect',
             });
-            const run = (service as any).rebalanceRuns.get('conn-a').get('a0000000');
+            const run = await storedRun();
             expect(run.cancelAcceptedAt).toBeDefined();
           });
 
           it('keeps a run running when the cancel could not reach the hot shard', async () => {
             enable();
             const { discovery } = await planned();
-            await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
+            await runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
             report.jobViews = [listed()];
-            await service.followRebalanceRuns('conn-a');
+            await followRebalanceRuns('conn-a');
             ((discovery as any).onNodeClientOnce as jest.Mock).mockRejectedValueOnce(
               new Error('WRONGPASS invalid username-password pair'),
             );
 
-            expect(await service.cancelRebalance('conn-a', 'a0000000')).toEqual({
+            expect(await cancelRebalance('conn-a', 'a0000000')).toEqual({
               status: 'refused',
               message:
                 'Could not connect to the hot shard (WRONGPASS invalid username-password pair); no cancel was sent',
             });
-            const run = (service as any).rebalanceRuns.get('conn-a').get('a0000000');
+            const run = await storedRun();
             expect(run.cancelRequestedAt).toBeUndefined();
             expect(run.cancelAcceptedAt).toBeUndefined();
           });
@@ -6736,7 +6919,7 @@ describe('AnomalyService', () => {
             expect((added.mock.calls[0][0] as { message: string }).message).toContain(
               'Slot migration failed',
             );
-            expect((await service.followRebalanceRuns('conn-a'))[0]).toMatchObject({
+            expect((await followRebalanceRuns('conn-a'))[0]).toMatchObject({
               state: 'failed',
               jobs: [{ state: 'failed', message: 'Connection lost to source' }],
             });
@@ -6745,9 +6928,9 @@ describe('AnomalyService', () => {
           it('raises a failure held while the cancel had not answered once the cancel is refused', async () => {
             enable();
             const { source } = await planned();
-            await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
+            await runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
             report.jobViews = [listed()];
-            await service.followRebalanceRuns('conn-a');
+            await followRebalanceRuns('conn-a');
             const running = {
               ...report,
               migrations: [{ ...listed(), slot: 100, state: 'migrating' }],
@@ -6762,7 +6945,7 @@ describe('AnomalyService', () => {
             );
             let refuse: (err: Error) => void = () => undefined;
             source.call.mockImplementationOnce(() => new Promise((_, reject) => (refuse = reject)));
-            const cancelling = service.cancelRebalance('conn-a', 'a0000000');
+            const cancelling = cancelRebalance('conn-a', 'a0000000');
             await new Promise((resolve) => setTimeout(resolve, 0));
             report.jobViews = [];
             report.finishedJobs = ['job-1'];
@@ -6798,20 +6981,20 @@ describe('AnomalyService', () => {
           it('keeps the server message of a move that failed before the cancel', async () => {
             enable();
             await planned();
-            await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
+            await runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
             report.jobViews = [listed()];
-            await service.followRebalanceRuns('conn-a');
+            await followRebalanceRuns('conn-a');
             report.complete = false;
             report.jobViews = [];
             report.finishedJobs = ['job-1'];
             report.failed = [{ ...failedImport, message: 'target refused' }];
 
-            expect(await service.cancelRebalance('conn-a', 'a0000000')).toEqual({
+            expect(await cancelRebalance('conn-a', 'a0000000')).toEqual({
               status: 'not_running',
             });
             report.complete = true;
 
-            expect((await service.followRebalanceRuns('conn-a'))[0]).toMatchObject({
+            expect((await followRebalanceRuns('conn-a'))[0]).toMatchObject({
               state: 'failed',
               jobs: [{ state: 'failed', message: 'target refused' }],
             });
@@ -6820,13 +7003,13 @@ describe('AnomalyService', () => {
           it('reads the cluster once per follow window and reuses the read of the poll', async () => {
             enable();
             await planned();
-            await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
+            await runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
             const metrics = (service as any).clusterMetrics;
             const reads = metrics.readSlotMigrations as jest.Mock;
             reads.mockClear();
 
-            await service.followRebalanceRuns('conn-a');
-            await service.followRebalanceRuns('conn-a');
+            await followRebalanceRuns('conn-a');
+            await followRebalanceRuns('conn-a');
             expect(reads).toHaveBeenCalledTimes(1);
 
             clock += 5_000;
@@ -6838,16 +7021,16 @@ describe('AnomalyService', () => {
             );
             await (service as any).followRebalanceRunsOnPoll('conn-a', clock, pollNodes());
             expect(reads).toHaveBeenCalledTimes(2);
-            expect((service as any).rebalanceFollowedAt.get('conn-a')).toBe(clock);
+            expect((runner as any).followedAt.get('conn-a')).toBe(clock);
           });
 
           it('follows on the read of the poll even when it lands just under 5 seconds', async () => {
             enable();
             await planned();
-            await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
+            await runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
             const metrics = (service as any).clusterMetrics;
             const reads = metrics.readSlotMigrations as jest.Mock;
-            await service.followRebalanceRuns('conn-a');
+            await followRebalanceRuns('conn-a');
             reads.mockClear();
 
             clock += 4_997;
@@ -6859,18 +7042,18 @@ describe('AnomalyService', () => {
             );
             await (service as any).followRebalanceRunsOnPoll('conn-a', clock, pollNodes());
             expect(reads).toHaveBeenCalledTimes(1);
-            expect((service as any).rebalanceFollowedAt.get('conn-a')).toBe(clock);
+            expect((runner as any).followedAt.get('conn-a')).toBe(clock);
 
             clock += 1_000;
             await (service as any).followRebalanceRunsOnPoll('conn-a', clock, pollNodes());
-            await service.followRebalanceRuns('conn-a');
+            await followRebalanceRuns('conn-a');
             expect(reads).toHaveBeenCalledTimes(1);
           });
 
           it('follows a run from the poll without a reader, at most every 5 seconds', async () => {
             enable();
             await planned();
-            await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
+            await runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
             const reads = (service as any).clusterMetrics.readSlotMigrations as jest.Mock;
             reads.mockClear();
             report.finishedJobs = ['job-1'];
@@ -6881,7 +7064,7 @@ describe('AnomalyService', () => {
             await (service as any).followRebalanceRunsOnPoll('conn-a', clock + 4_999, pollNodes());
 
             expect(reads).toHaveBeenCalledTimes(1);
-            const run = (service as any).rebalanceRuns.get('conn-a').get('a0000000');
+            const run = await storedRun();
             expect(run).toMatchObject({ state: 'succeeded', jobs: [{ state: 'succeeded' }] });
             expect(execution()).not.toEqual({ available: false, blockedBy: 'migration_running' });
           });
@@ -6889,10 +7072,10 @@ describe('AnomalyService', () => {
           it('keeps the internal job bookkeeping out of the run it returns', async () => {
             enable();
             await planned();
-            const started = await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
+            const started = await runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
             report.jobViews = [listed()];
-            const cancelling = await service.cancelRebalance('conn-a', 'a0000000');
-            const [listedRun] = await service.followRebalanceRuns('conn-a');
+            const cancelling = await cancelRebalance('conn-a', 'a0000000');
+            const [listedRun] = await followRebalanceRuns('conn-a');
 
             for (const run of [(started as any).run, (cancelling as any).run, listedRun]) {
               expect(run).not.toHaveProperty('jobsBefore');
@@ -6904,19 +7087,23 @@ describe('AnomalyService', () => {
           it('drops a run an hour after it ended', async () => {
             enable();
             await planned();
-            await service.runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
+            await runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
             report.finishedJobs = ['job-1'];
             report.jobViews = [listed()];
-            await service.followRebalanceRuns('conn-a');
+            await followRebalanceRuns('conn-a');
             report.jobViews = [];
             slotsOf.a0000000 = [[108, 119]];
             slotsOf.b0000000 = [[10, 11], [100, 107]];
             clock += 5_000;
-            await service.followRebalanceRuns('conn-a');
+            await followRebalanceRuns('conn-a');
+            clock += 10 * 60_000;
+            expect(await followRebalanceRuns('conn-a')).toMatchObject([
+              { outcomeUnavailable: true },
+            ]);
 
             clock += 60 * 60_000;
 
-            expect(await service.followRebalanceRuns('conn-a')).toEqual([]);
+            expect(await followRebalanceRuns('conn-a')).toEqual([]);
           });
         });
 
@@ -34834,6 +35021,82 @@ describe('AnomalyService', () => {
       await pollAll();
     }
 
+    let runner: PlacementRunner;
+
+    async function storeRunningStep(
+      connectionId: string,
+      sourceIndex: number,
+      step: Partial<PlacementStep> = {},
+    ): Promise<void> {
+      const store = new MemoryAdapter();
+      await store.initialize();
+      runner = new PlacementRunner({ store, port: service });
+      service.setSlotMoveFollower(runner);
+      const seedId = service.seedOf(connectionId);
+      const sourceNodeId = nodeIdOf(sourceIndex);
+      const targetNodeId = nodeIdOf(sourceIndex === 1 ? 0 : 1);
+      await store.createPlacementAction(
+        {
+          id: 'run',
+          connectionId: seedId,
+          clusterNodes: [sourceNodeId, targetNodeId].sort(),
+          kind: 'spread',
+          state: 'approved',
+          modeAtCreation: 'approve',
+          plan: null,
+          settingsSnapshot: defaultPlacementSettings(),
+          policyVersion: 1,
+          gateDecisions: [],
+          approvedBy: null,
+          loadBefore: null,
+          loadProjected: null,
+          loadMeasured: null,
+          verdict: null,
+          sourceShardId: sourceNodeId,
+          rollbackOf: null,
+          rolledBackBy: null,
+          createdAt: now,
+          approvedAt: now,
+          startedAt: null,
+          endedAt: null,
+          verifiedAt: null,
+          anomalyEventIds: [],
+          message: null,
+        },
+        [
+          {
+            actionId: 'run',
+            index: 0,
+            state: 'running',
+            sourceNodeId,
+            targetNodeId,
+            targetShardId: targetNodeId,
+            targetAddr: `${hostOf(sourceIndex === 1 ? 0 : 1)}:6379`,
+            ranges: [[0, 9]],
+            jobsBefore: [],
+            job: { state: 'starting' },
+            cancelRequestedAt: null,
+            cancelAcceptedAt: null,
+            failedBeforeCancel: null,
+            bytesEstimated: 0,
+            keysMoved: 0,
+            slotsMoved: 10,
+            slotCpuBefore: 0,
+            sendingAt: now,
+            claimOrder: null,
+            startedAt: now,
+            endedAt: null,
+            ...step,
+          },
+        ],
+      );
+      await store.transitionPlacementAction('run', ['approved'], {
+        state: 'running',
+        startedAt: now,
+      });
+      await (runner as any).load(seedId);
+    }
+
     const readWith = (command: 'getClusterNodes' | 'getClusterShards'): string[] =>
       ids.filter((id) => (ctxs[id].client[command] as jest.Mock).mock.calls.length > 0);
 
@@ -34921,7 +35184,7 @@ describe('AnomalyService', () => {
     describe('while the reader follows a slot rebalance run it started', () => {
       let discoverNodesIsolated: jest.Mock;
       let readSlotMigrations: jest.Mock;
-      const runState = (): string => (service as any).rebalanceRuns.get(SEED).get(nodeIdOf(0)).state;
+      const runState = (): string => runner.runsOf(SEED)[0].state;
 
       async function startRun(coveredBySeed: boolean): Promise<void> {
         grow(12);
@@ -34937,9 +35200,7 @@ describe('AnomalyService', () => {
           checkSlotMigrations: jest.fn(async () => ({ migrations: [], complete: true })),
           readSlotMigrations,
         };
-        const job = { targetShardId: nodeIdOf(1), ranges: [[0, 9]], state: 'starting' };
-        const run = { state: 'running', sourceShardId: nodeIdOf(0), startedAt: now, jobs: [job], jobsBefore: [] };
-        (service as any).rebalanceRuns.set(SEED, new Map([[run.sourceShardId, run]]));
+        await storeRunningStep(SEED, 0);
         forgetReads();
       }
 
@@ -34964,7 +35225,7 @@ describe('AnomalyService', () => {
 
       it('reads the topology on the poll the slot migration check reads the jobs of the run', async () => {
         await startRun(false);
-        (service as any).rebalanceFollowedAt.set(SEED, now);
+        (runner as any).followedAt.set(SEED, now);
 
         await pollAfter(1000);
 
@@ -35261,7 +35522,10 @@ describe('AnomalyService', () => {
         expect(built).toHaveBeenCalledTimes(waiting);
       });
 
-      const followsRun = (connectionId: string, run: Record<string, unknown> = {}): jest.Mock => {
+      const followsRun = async (
+        connectionId: string,
+        step: Partial<PlacementStep> = {},
+      ): Promise<jest.Mock> => {
         const discoverNodesIsolated = jest.fn().mockResolvedValue([]);
         (service as any).clusterDiscovery = { ...(service as any).clusterDiscovery, discoverNodesIsolated };
         (service as any).clusterMetrics = {
@@ -35270,13 +35534,7 @@ describe('AnomalyService', () => {
             .fn()
             .mockResolvedValue({ jobViews: [], finishedJobs: [], failed: [], complete: true, migrations: [] }),
         };
-        const sourceShardId = nodeIdOf(ids.indexOf(connectionId));
-        (service as any).rebalanceRuns.set(
-          connectionId,
-          new Map([
-            [sourceShardId, { state: 'running', sourceShardId, startedAt: now, jobs: [], jobsBefore: [], ...run }],
-          ]),
-        );
+        await storeRunningStep(connectionId, ids.indexOf(connectionId), step);
         return discoverNodesIsolated;
       };
 
@@ -35284,10 +35542,11 @@ describe('AnomalyService', () => {
         grow(12);
         await pollAll();
         await pollAfter(1000);
-        const discoverNodesIsolated = followsRun(WAITING);
+        const discoverNodesIsolated = await followsRun(WAITING);
         forgetReads();
 
-        await pollAfter(1000);
+        now += 1000;
+        await poll(ctxs[WAITING]);
 
         expect(readsOf(WAITING)).toBe(1);
         expect(discoverNodesIsolated).not.toHaveBeenCalled();
@@ -35297,10 +35556,14 @@ describe('AnomalyService', () => {
         grow(12);
         await pollAll();
         await pollAfter(1000);
-        const discoverNodesIsolated = followsRun(WAITING, { cancelRequestedAt: now, cancelAcceptedAt: now });
+        const discoverNodesIsolated = await followsRun(WAITING, {
+          cancelRequestedAt: now,
+          cancelAcceptedAt: now,
+        });
         forgetReads();
 
-        await pollAfter(1000);
+        now += 1000;
+        await poll(ctxs[WAITING]);
 
         expect(readsOf(WAITING)).toBe(0);
         expect(discoverNodesIsolated.mock.calls.map(([connectionId]) => connectionId)).toEqual([WAITING]);
@@ -37019,6 +37282,146 @@ describe('AnomalyService', () => {
           expect(slotEvents()).toHaveLength(0);
         });
       });
+    });
+  });
+
+  describe('placement action events', () => {
+    const action = (over: Partial<PlacementAction> = {}): PlacementAction =>
+      ({
+        id: 'action-1',
+        connectionId: 'conn-1',
+        clusterNodes: ['a0000000', 'b0000000', 'c0000000'],
+        kind: 'spread',
+        state: 'running',
+        modeAtCreation: 'approve',
+        plan: {
+          sourceShardId: 'a0000000',
+          moves: [
+            {
+              targetShardId: 'b0000000',
+              targetAddr: '10.0.0.2:6379',
+              slotCount: 10,
+              ranges: [[0, 9]],
+            },
+            {
+              targetShardId: 'c0000000',
+              targetAddr: '10.0.0.3:6379',
+              slotCount: 12,
+              ranges: [[10, 21]],
+            },
+          ],
+          projection: [{ shardId: 'a0000000', nodeAddr: '10.0.0.1:6379', role: 'source' }],
+        },
+        approvedBy: {
+          source: 'ui',
+          userId: 'u1',
+          email: 'ops@example.com',
+          via: 'session',
+          tokenId: null,
+        },
+        sourceShardId: 'a0000000',
+        anomalyEventIds: [],
+        ...over,
+      }) as PlacementAction;
+    const step = { index: 0, targetShardId: 'b0000000', ranges: [[0, 9]] } as PlacementStep;
+
+    beforeEach(() => {
+      const registry = (service as any).connectionRegistry;
+      registry.list.mockReturnValue([{ id: 'conn-1', name: 'Prod', host: '10.0.0.1', port: 6379 }]);
+      registry.get.mockReturnValue(dbClient);
+    });
+
+    it('raises an INFO placement_action event naming the moves and sends placement.action.started instead of anomaly.detected', async () => {
+      const id = await service.placementActionStarted('conn-1', action(), step);
+
+      const message =
+        'Moving 22 slots off 10.0.0.1:6379 in 2 steps: 10 to 10.0.0.2:6379, 12 to 10.0.0.3:6379.';
+      expect(id).toEqual(expect.any(String));
+      expect(storage.saveAnomalyEvent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          id,
+          metricType: 'placement_action',
+          severity: 'info',
+          resolved: false,
+          value: 22,
+          message,
+          dedupeKey: 'placement:action-1',
+        }),
+        'conn-1',
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(webhookEventsProService.dispatchPlacementActionStarted).toHaveBeenCalledWith(
+        expect.objectContaining({
+          actionId: 'action-1',
+          kind: 'spread',
+          mode: 'approve',
+          approvedBy: 'ui',
+          sourceShardId: 'a0000000',
+          moves: [
+            { targetShardId: 'b0000000', targetAddr: '10.0.0.2:6379', slots: 10 },
+            { targetShardId: 'c0000000', targetAddr: '10.0.0.3:6379', slots: 12 },
+          ],
+          slots: 22,
+          message,
+          instance: { host: '10.0.0.1', port: 6379 },
+          connectionId: 'conn-1',
+        }),
+      );
+      expect(anomalyWebhookSink.dispatchAnomalyWebhook).not.toHaveBeenCalled();
+    });
+
+    it('resolves the events of an action that ended', async () => {
+      const id = await service.placementActionStarted('conn-1', action(), step);
+
+      await service.placementActionEnded(action({ state: 'succeeded', anomalyEventIds: [id!] }));
+
+      expect(storage.resolveAnomaly).toHaveBeenCalledWith(id, expect.any(Number));
+      expect(service.getRecentEvents(100, MetricType.PLACEMENT_ACTION)).toEqual([
+        expect.objectContaining({ id, resolved: true }),
+      ]);
+    });
+
+    it('resolves the event of an action that ended without the link to it', async () => {
+      const id = await service.placementActionStarted('conn-1', action(), step);
+
+      await service.placementActionEnded(action({ state: 'failed' }));
+
+      expect(storage.resolveAnomaly).toHaveBeenCalledWith(id, expect.any(Number));
+    });
+
+    it('resolves the stored open event of an action that ended after a restart, and only that one', async () => {
+      storage.getAnomalyEvents.mockResolvedValue([
+        { id: 'event-9', dedupeKey: 'placement:action-1', resolved: false },
+        { id: 'event-8', dedupeKey: 'placement:action-2', resolved: false },
+      ]);
+
+      await service.placementActionEnded(action({ state: 'failed', createdAt: 1_000 }));
+
+      expect(storage.getAnomalyEvents).toHaveBeenCalledWith(
+        expect.objectContaining({
+          connectionId: 'conn-1',
+          metricType: MetricType.PLACEMENT_ACTION,
+          resolved: false,
+        }),
+      );
+      expect(storage.resolveAnomaly).toHaveBeenCalledWith('event-9', expect.any(Number));
+      expect(storage.resolveAnomaly).not.toHaveBeenCalledWith('event-8', expect.any(Number));
+    });
+
+    it('resolves the linked events and still rejects when the open events cannot be read, so the close is asked again', async () => {
+      storage.getAnomalyEvents.mockRejectedValueOnce(new Error('storage down'));
+
+      await expect(
+        service.placementActionEnded(action({ state: 'failed', anomalyEventIds: ['event-7'] })),
+      ).rejects.toThrow('storage down');
+      expect(storage.resolveAnomaly).toHaveBeenCalledWith('event-7', expect.any(Number));
+    });
+
+    it('raises nothing for a connection that is no longer registered', async () => {
+      (service as any).connectionRegistry.list.mockReturnValue([]);
+
+      expect(await service.placementActionStarted('conn-1', action(), step)).toBeNull();
+      expect(storage.saveAnomalyEvent).not.toHaveBeenCalled();
     });
   });
 });

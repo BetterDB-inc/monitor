@@ -22,6 +22,8 @@ import type { ServedHotShardDetail } from '../../anomaly-detection/hot-shard-det
 import type { RebalanceNoPlan, RebalancePlan } from '../../anomaly-detection/rebalance-planner';
 import type { PlacementNodeFacts } from '../placement-facts';
 import type { PlacementGateSignal } from '../placement-gate';
+import type { PlacementPolicyOf, PlacementStepGate } from '../placement-runner';
+import type { PlacementAction, PlacementStep } from '@betterdb/shared';
 
 const valkey9 = { dbType: 'valkey' as const, version: '9.0.0' };
 
@@ -124,15 +126,23 @@ async function setup(options: Setup = {}) {
   };
   const anomaly = {
     readPlacementPrimaries: jest.fn(async () => (options.primaries === undefined ? primaries() : options.primaries)),
-    runRebalance: jest.fn(),
     setRebalancePolicyResolver: jest.fn(),
     setClusterNodesObserver: jest.fn(),
     placementPlans: jest.fn((): RebalancePlan[] => []),
-    placementMovedShardsSince: jest.fn((): string[] => []),
-    placementJobsSince: jest.fn(() => 0),
     placementOpenEvents: jest.fn(async (): Promise<PlacementGateSignal[]> => []),
     placementIncidents: jest.fn(async () => ({ incidents: [], historyFrom: null })),
     readPlacementNodeFacts: jest.fn(async () => healthyNodes()),
+  };
+  const runner = {
+    run: jest.fn(),
+    setGate: jest.fn(),
+    budgetOf: jest.fn(async () => ({ jobsUsed: 0, bytesUsed: 0 })),
+    cooldownOf: jest.fn(async () => ({
+      cooldown: new Set<number>(),
+      noReturn: new Map<number, Set<string>>(),
+    })),
+    movedShardsSince: jest.fn((): string[] => []),
+    movesOf: jest.fn((): Array<{ nodeId: string; sentAt: number }> => []),
   };
   const env = { BETTERDB_SLOT_MIGRATION: 'true', STORAGE_TYPE: 'sqlite', ...options.env };
   const config = { get: jest.fn((key: string) => env[key as keyof typeof env]) };
@@ -152,6 +162,7 @@ async function setup(options: Setup = {}) {
     storage,
     registry as never,
     anomaly as never,
+    runner as never,
     config as never,
     prometheus as never,
     { enabled: options.signIn ?? true } as never,
@@ -174,6 +185,7 @@ async function setup(options: Setup = {}) {
     storage,
     registry,
     anomaly,
+    runner,
     prometheus,
     shardLoad,
     clusterMetrics,
@@ -694,6 +706,24 @@ describe('PlacementService', () => {
       }
     });
 
+    it('gives the runner a policy saved on another instance at once', async () => {
+      const { service, anomaly, runner, storage } = await setup();
+      service.onModuleInit();
+      const resolve = anomaly.setRebalancePolicyResolver.mock.calls[0][0] as (
+        seedId: string,
+      ) => Promise<unknown>;
+      const limitsOf = runner.setGate.mock.calls.at(-1)?.[1] as (
+        seedId: string,
+      ) => Promise<{ settings: { excludedSlots: readonly number[] } }>;
+      await resolve('seed');
+      await storage.savePlacementSettings(
+        { connectionId: 'seed', settings: tighter, updatedAt: 2, modeIfNew: 'observe' },
+        0,
+      );
+
+      expect((await limitsOf('seed')).settings.excludedSlots).toEqual([7]);
+    });
+
     it('holds the planner when the cached policy is old and the storage cannot be read', async () => {
       jest.useFakeTimers({ now: 1_000_000 });
       try {
@@ -796,19 +826,14 @@ describe('PlacementService', () => {
     );
 
     it('plans for no more targets than the hourly budget has left', async () => {
-      const { service, storage, anomaly } = await setup();
+      const { service, storage, runner } = await setup();
       await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
-      anomaly.placementJobsSince.mockReturnValue(
-        DEFAULT_PLACEMENT_SETTINGS.maxMigrationsPerHour - 1,
-      );
+      runner.budgetOf.mockResolvedValue({
+        jobsUsed: DEFAULT_PLACEMENT_SETTINGS.maxMigrationsPerHour - 1,
+        bytesUsed: 0,
+      });
       expect((await service.rebalancePolicyFor('seed')).maxTargets).toBe(1);
-      const [seedId, since] = anomaly.placementJobsSince.mock.calls.at(-1) as unknown as [
-        string,
-        number,
-      ];
-      expect(seedId).toBe('seed');
-      expect(Date.now() - since).toBeGreaterThanOrEqual(60 * 60_000);
-      expect(Date.now() - since).toBeLessThan(61 * 60_000);
+      expect(runner.budgetOf).toHaveBeenLastCalledWith('seed');
     });
 
     it('maps the settings the planner uses over the planner defaults', () => {
@@ -938,31 +963,37 @@ describe('PlacementService', () => {
 
   describe('running a plan', () => {
     const moves = [{ targetShardId: 'b', ranges: [[0, 10]] as [number, number][] }];
-    const actor = { userId: 'u1', email: null };
+    const actor = { userId: 'u1', email: 'u1@example.com', via: 'session' as const, tokenId: null };
     const noperm = 'NOPERM User monitor has no permissions to run the cluster|migrateslots command';
 
     it('runs no plan in Observe', async () => {
-      const { service, anomaly } = await setup();
+      const { service, anomaly, runner } = await setup();
       await expect(service.runRebalance('seed', 'a', moves, actor)).resolves.toEqual({
         status: 'blocked',
         blockedBy: 'observe_mode',
       });
-      expect(anomaly.runRebalance).not.toHaveBeenCalled();
+      expect(runner.run).not.toHaveBeenCalled();
     });
 
     it('passes the run on in Recommend', async () => {
-      const { service, storage, anomaly } = await setup();
+      const { service, storage, anomaly, runner } = await setup();
       await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
-      anomaly.runRebalance.mockResolvedValue({ status: 'blocked', blockedBy: 'flag_off' });
+      runner.run.mockResolvedValue({ status: 'blocked', blockedBy: 'flag_off' });
       await expect(service.runRebalance('seed', 'a', moves, actor)).resolves.toEqual({
         status: 'blocked',
         blockedBy: 'flag_off',
       });
-      expect(anomaly.runRebalance).toHaveBeenCalledWith('seed', 'a', moves, actor);
+      expect(runner.run).toHaveBeenCalledWith(
+        'seed',
+        'a',
+        moves,
+        actor,
+        expect.objectContaining({ mode: 'recommend' }),
+      );
     });
 
     it('runs no plan once another instance stored Observe, though the cache still says Recommend', async () => {
-      const { service, storage, anomaly } = await setup();
+      const { service, storage, anomaly, runner } = await setup();
       await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
       expect((await service.getStatus('seed')).mode).toBe('recommend');
       await storage.savePlacementMode({ connectionId: 'seed', mode: 'observe', updatedAt: 2 });
@@ -970,14 +1001,14 @@ describe('PlacementService', () => {
         status: 'blocked',
         blockedBy: 'observe_mode',
       });
-      expect(anomaly.runRebalance).not.toHaveBeenCalled();
+      expect(runner.run).not.toHaveBeenCalled();
     });
 
     describe('the gate', () => {
       const failover = { metricType: 'failover_churn', nodeId: 'b', openedAt: Date.now() };
 
       it('blocks the run while an event is open on a target node, and runs it once it closes', async () => {
-        const { service, storage, anomaly } = await setup();
+        const { service, storage, anomaly, runner } = await setup();
         await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
         anomaly.placementOpenEvents.mockResolvedValue([failover]);
         await expect(service.runRebalance('seed', 'a', moves, actor)).resolves.toEqual({
@@ -986,14 +1017,219 @@ describe('PlacementService', () => {
           blockers: [expect.objectContaining({ kind: 'failover', scope: 'target', nodeId: 'b' })],
         });
         expect(anomaly.readPlacementNodeFacts).toHaveBeenCalledWith('seed', ['a', 'b']);
-        expect(anomaly.runRebalance).not.toHaveBeenCalled();
+        expect(runner.run).not.toHaveBeenCalled();
 
         anomaly.placementOpenEvents.mockResolvedValue([]);
-        anomaly.runRebalance.mockResolvedValue({ status: 'started', run: {} });
+        runner.run.mockResolvedValue({ status: 'started', run: {} });
         await expect(service.runRebalance('seed', 'a', moves, actor)).resolves.toMatchObject({
           status: 'started',
         });
-        expect(anomaly.runRebalance).toHaveBeenCalledWith('seed', 'a', moves, actor);
+        expect(runner.run).toHaveBeenCalledWith(
+          'seed',
+          'a',
+          moves,
+          actor,
+          expect.objectContaining({ mode: 'recommend' }),
+        );
+      });
+
+      it('blocks the first step of a run when one of its slots cannot move to its target', async () => {
+        const { service, storage, runner } = await setup();
+        await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+        runner.cooldownOf.mockResolvedValue({
+          cooldown: new Set<number>(),
+          noReturn: new Map([[4, new Set(['b'])]]),
+        });
+
+        await expect(service.runRebalance('seed', 'a', moves, actor)).resolves.toEqual({
+          status: 'blocked',
+          blockedBy: 'gate',
+          blockers: [expect.objectContaining({ kind: 'no_return', scope: 'target' })],
+        });
+        expect(runner.run).not.toHaveBeenCalled();
+      });
+
+      it('gates each later step of an action as one move over the slots of that step', async () => {
+        const { storage, runner } = await setup();
+        await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+        const [gate] = runner.setGate.mock.calls[0] as unknown as [PlacementStepGate];
+        const action = { connectionId: 'seed', modeAtCreation: 'approve' } as PlacementAction;
+        const step = { sourceNodeId: 'a', targetNodeId: 'b', ranges: [[0, 2]] } as PlacementStep;
+        const cooled = (slots: number[], noReturn: Array<[number, string]> = []) =>
+          runner.cooldownOf.mockResolvedValue({
+            cooldown: new Set(slots),
+            noReturn: new Map(noReturn.map(([slot, target]) => [slot, new Set([target])])),
+          });
+
+        cooled([1]);
+        await expect(gate(action, step)).resolves.toMatchObject({
+          allowed: false,
+          blockers: [expect.objectContaining({ kind: 'cooldown', scope: 'source' })],
+        });
+        cooled([], [[2, 'b']]);
+        await expect(gate(action, step)).resolves.toMatchObject({
+          allowed: false,
+          blockers: [expect.objectContaining({ kind: 'no_return', scope: 'target' })],
+        });
+        cooled([5], [[2, 'c']]);
+        await expect(gate(action, step)).resolves.toMatchObject({ allowed: true });
+        expect(runner.cooldownOf).toHaveBeenCalledWith(
+          'seed',
+          expect.any(Object),
+          expect.any(Number),
+        );
+      });
+
+      it.each(['approve', 'auto'] as const)(
+        'blocks a later step of an %s action while running slot moves is off',
+        async (modeAtCreation) => {
+          const { storage, runner } = await setup({ env: { BETTERDB_SLOT_MIGRATION: 'false' } });
+          await storage.savePlacementMode({
+            connectionId: 'seed',
+            mode: 'recommend',
+            updatedAt: 1,
+          });
+          const [gate] = runner.setGate.mock.calls[0] as unknown as [PlacementStepGate];
+          const action = {
+            id: 'action-1',
+            connectionId: 'seed',
+            modeAtCreation,
+          } as PlacementAction;
+          const step = { sourceNodeId: 'a', targetNodeId: 'b', ranges: [[0, 2]] } as PlacementStep;
+
+          await expect(gate(action, step)).resolves.toMatchObject({
+            allowed: false,
+            blockers: [
+              expect.objectContaining({
+                kind: 'unsupported',
+                detail: 'Running slot moves is off on this install (BETTERDB_SLOT_MIGRATION).',
+              }),
+            ],
+          });
+        },
+      );
+
+      it.each(['approve', 'auto'] as const)(
+        'stops a later step of an %s action once the cluster is set to Observe',
+        async (modeAtCreation) => {
+          const { storage, runner } = await setup();
+          await storage.savePlacementMode({ connectionId: 'seed', mode: 'observe', updatedAt: 1 });
+          const [gate, policyOf] = runner.setGate.mock.calls[0] as unknown as [
+            PlacementStepGate,
+            PlacementPolicyOf,
+          ];
+          const action = {
+            id: 'action-1',
+            connectionId: 'seed',
+            modeAtCreation,
+          } as PlacementAction;
+          const step = { sourceNodeId: 'a', targetNodeId: 'b', ranges: [[0, 2]] } as PlacementStep;
+          const stopped = {
+            allowed: false,
+            blockers: [
+              expect.objectContaining({
+                kind: 'paused',
+                detail: 'Slot moves are off while the cluster is in Observe mode.',
+              }),
+            ],
+          };
+
+          await expect(gate(action, step)).resolves.toMatchObject(stopped);
+          await expect(gate(action, step, await policyOf('seed'))).resolves.toMatchObject(stopped);
+        },
+      );
+
+      it('blocks a later step whose own bytes do not fit in the bytes left this hour', async () => {
+        const { storage, runner } = await setup();
+        await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+        const [gate] = runner.setGate.mock.calls[0] as unknown as [PlacementStepGate];
+        const action = { connectionId: 'seed', modeAtCreation: 'approve' } as PlacementAction;
+        const step = {
+          sourceNodeId: 'a',
+          targetNodeId: 'b',
+          ranges: [[0, 2]],
+          bytesEstimated: 100,
+        } as PlacementStep;
+        const max = DEFAULT_PLACEMENT_SETTINGS.maxBytesPerHour;
+
+        runner.budgetOf.mockResolvedValue({ jobsUsed: 0, bytesUsed: max - 99 });
+        await expect(gate(action, step)).resolves.toMatchObject({
+          allowed: false,
+          blockers: [expect.objectContaining({ kind: 'budget' })],
+        });
+        runner.budgetOf.mockResolvedValue({ jobsUsed: 0, bytesUsed: max - 100 });
+        await expect(gate(action, step)).resolves.toMatchObject({ allowed: true });
+      });
+
+      it('recounts a claimed step against the hourly limits the gate reads', async () => {
+        const { storage, runner } = await setup();
+        await storage.savePlacementSettings(
+          {
+            connectionId: 'seed',
+            settings: {
+              ...DEFAULT_PLACEMENT_SETTINGS,
+              maxMigrationsPerHour: 7,
+              maxBytesPerHour: 9,
+            },
+            updatedAt: 2,
+            modeIfNew: 'recommend',
+          },
+          0,
+        );
+        const [, policyOf] = runner.setGate.mock.calls[0] as unknown as [
+          PlacementStepGate,
+          PlacementPolicyOf,
+        ];
+
+        await expect(policyOf('seed')).resolves.toMatchObject({
+          settings: { maxMigrationsPerHour: 7, maxBytesPerHour: 9 },
+        });
+      });
+
+      it('lets a later step through the traffic its own running action caused', async () => {
+        const { service, storage, anomaly, runner } = await setup();
+        await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+        const [gate] = runner.setGate.mock.calls[0] as unknown as [PlacementStepGate];
+        const action = {
+          id: 'action-1',
+          connectionId: 'seed',
+          modeAtCreation: 'approve',
+        } as PlacementAction;
+        const step = { sourceNodeId: 'a', targetNodeId: 'b', ranges: [[0, 2]] } as PlacementStep;
+        const sentAt = Date.now() - 60_000;
+        anomaly.placementIncidents.mockResolvedValue({
+          incidents: [
+            {
+              recovery: 'active',
+              patterns: [],
+              signals: [{ metricType: 'ops_per_sec', nodeId: 'b', openedAt: sentAt + 1 }],
+            },
+          ],
+          historyFrom: null,
+        } as never);
+
+        await expect(gate(action, step)).resolves.toMatchObject({
+          allowed: false,
+          blockers: [expect.objectContaining({ kind: 'incident', nodeId: 'b' })],
+        });
+        runner.movesOf.mockReturnValue([
+          { nodeId: 'a', sentAt },
+          { nodeId: 'b', sentAt },
+        ]);
+        await expect(gate(action, step)).resolves.toMatchObject({ allowed: true });
+        expect(runner.movesOf).toHaveBeenCalledWith('seed', 'action-1');
+        runner.movesOf.mockClear();
+        await expect(
+          service.gateFor(
+            'seed',
+            { sourceShardId: 'a', targetShardIds: ['b'], moveCount: 1 },
+            'approve',
+          ),
+        ).resolves.toMatchObject({
+          allowed: false,
+          blockers: [expect.objectContaining({ kind: 'incident', nodeId: 'b' })],
+        });
+        expect(runner.movesOf).not.toHaveBeenCalled();
       });
 
       const listing = (sourceShardId: string, targetShardId: string) => [
@@ -1107,7 +1343,7 @@ describe('PlacementService', () => {
       });
 
       it('gates a run started through a member on the events and the budget of its seed', async () => {
-        const { service, storage, anomaly } = await setup({ configs: withMember });
+        const { service, storage, anomaly, runner } = await setup({ configs: withMember });
         await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
         anomaly.placementOpenEvents.mockImplementation(async (...args: unknown[]) =>
           args[0] === 'seed' ? [failover] : [],
@@ -1118,25 +1354,25 @@ describe('PlacementService', () => {
           blockers: [expect.objectContaining({ kind: 'failover', scope: 'target', nodeId: 'b' })],
         });
         expect(anomaly.readPlacementNodeFacts).toHaveBeenCalledWith('seed', ['a', 'b']);
-        expect(anomaly.placementJobsSince).toHaveBeenCalledWith('seed', expect.any(Number));
-        expect(anomaly.placementMovedShardsSince).toHaveBeenCalledWith('seed', expect.any(Number));
-        expect(anomaly.runRebalance).not.toHaveBeenCalled();
+        expect(runner.budgetOf).toHaveBeenCalledWith('seed', expect.any(Number));
+        expect(runner.movedShardsSince).toHaveBeenCalledWith('seed', expect.any(Number));
+        expect(runner.run).not.toHaveBeenCalled();
       });
 
       it('counts the slot jobs of the last hour against the budget', async () => {
-        const { service, storage, anomaly } = await setup();
+        const { service, storage, anomaly, runner } = await setup();
         await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
-        anomaly.placementJobsSince.mockReturnValue(4);
+        runner.budgetOf.mockResolvedValue({ jobsUsed: 4, bytesUsed: 0 });
         const result = await service.runRebalance('seed', 'a', moves, actor);
         expect(result).toMatchObject({ status: 'blocked', blockedBy: 'gate' });
-        expect(anomaly.placementJobsSince).toHaveBeenCalledWith('seed', expect.any(Number));
+        expect(runner.budgetOf).toHaveBeenCalledWith('seed', expect.any(Number));
       });
 
       it('counts every move against the budget, even two to one target', async () => {
-        const { service, storage, anomaly } = await setup();
+        const { service, storage, anomaly, runner } = await setup();
         await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
-        anomaly.placementJobsSince.mockReturnValue(3);
-        anomaly.runRebalance.mockResolvedValue({ status: 'started', run: {} });
+        runner.budgetOf.mockResolvedValue({ jobsUsed: 3, bytesUsed: 0 });
+        runner.run.mockResolvedValue({ status: 'started', run: {} });
         const one = [{ targetShardId: 'b', ranges: [[0, 10]] as [number, number][] }];
         const two = [...one, { targetShardId: 'b', ranges: [[20, 30]] as [number, number][] }];
         await expect(service.runRebalance('seed', 'a', one, actor)).resolves.toMatchObject({
@@ -1150,7 +1386,7 @@ describe('PlacementService', () => {
       });
 
       it('gates the moves it was asked to run, not the plan it holds', async () => {
-        const { service, storage, anomaly } = await setup();
+        const { service, storage, anomaly, runner } = await setup();
         await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
         anomaly.placementPlans.mockReturnValue([
           { kind: 'plan', sourceShardId: 'a', moves } as unknown as RebalancePlan,
@@ -1163,11 +1399,11 @@ describe('PlacementService', () => {
           blockers: [expect.objectContaining({ kind: 'failover', scope: 'target', nodeId: 'c' })],
         });
         expect(anomaly.readPlacementNodeFacts).toHaveBeenCalledWith('seed', ['a', 'c']);
-        expect(anomaly.runRebalance).not.toHaveBeenCalled();
+        expect(runner.run).not.toHaveBeenCalled();
       });
 
       it('holds a run back while the stored policy does not validate', async () => {
-        const { service, storage, anomaly } = await setup();
+        const { service, storage, anomaly, runner } = await setup();
         jest.spyOn(storage, 'getPlacementPolicy').mockResolvedValue({
           connectionId: 'seed',
           mode: 'recommend',
@@ -1183,16 +1419,14 @@ describe('PlacementService', () => {
             { kind: 'unknown', scope: 'cluster', detail: 'Could not read the placement policy.' },
           ],
         });
-        expect(anomaly.runRebalance).not.toHaveBeenCalled();
+        expect(runner.run).not.toHaveBeenCalled();
       });
 
       it('answers an unknown gate and runs nothing when the safety checks cannot be read', async () => {
-        const { service, storage, anomaly } = await setup();
+        const { service, storage, anomaly, runner } = await setup();
         await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
         const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
-        anomaly.placementJobsSince.mockImplementation(() => {
-          throw new Error('db down');
-        });
+        runner.budgetOf.mockRejectedValue(new Error('db down'));
         await expect(service.runRebalance('seed', 'a', moves, actor)).resolves.toEqual({
           status: 'blocked',
           blockedBy: 'gate',
@@ -1200,33 +1434,32 @@ describe('PlacementService', () => {
             { kind: 'unknown', scope: 'cluster', detail: 'Could not run the safety checks.' },
           ],
         });
-        expect(anomaly.runRebalance).not.toHaveBeenCalled();
+        expect(runner.run).not.toHaveBeenCalled();
         expect(warn).toHaveBeenCalledWith(expect.stringContaining('db down'));
       });
 
       it.each([
         [
           'an unreadable part of the cluster',
-          (anomaly: Awaited<ReturnType<typeof setup>>['anomaly']) =>
+          ({ anomaly }: Awaited<ReturnType<typeof setup>>) =>
             anomaly.placementIncidents.mockRejectedValue(new Error('timed out')),
           'Could not read the open incidents of',
         ],
         [
           'safety checks that cannot run',
-          (anomaly: Awaited<ReturnType<typeof setup>>['anomaly']) =>
-            anomaly.placementJobsSince.mockImplementation(() => {
-              throw new Error('db down');
-            }),
+          ({ runner }: Awaited<ReturnType<typeof setup>>) =>
+            runner.budgetOf.mockRejectedValue(new Error('db down')),
           'Could not run the placement safety checks of',
         ],
       ])('warns of %s at most once a minute for each connection', async (_, fail, prefix) => {
-        const { service, storage, anomaly } = await setup({
+        const mocks = await setup({
           configs: { ...withMember, other: { id: 'other', host: '10.0.0.9', port: 7009 } },
         });
+        const { service, storage } = mocks;
         await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
         await storage.savePlacementMode({ connectionId: 'other', mode: 'recommend', updatedAt: 1 });
         const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
-        fail(anomaly);
+        fail(mocks);
         const warned = () =>
           warn.mock.calls.map(([message]) => String(message)).filter((m) => m.startsWith(prefix));
         jest.useFakeTimers({ now: Date.now(), doNotFake: ['nextTick', 'setImmediate'] });
@@ -1271,9 +1504,9 @@ describe('PlacementService', () => {
       });
 
       it('reads the placement policy once for a run', async () => {
-        const { service, storage, anomaly } = await setup();
+        const { service, storage, anomaly, runner } = await setup();
         await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
-        anomaly.runRebalance.mockResolvedValue({ status: 'started', run: {} });
+        runner.run.mockResolvedValue({ status: 'started', run: {} });
         const read = jest.spyOn(storage, 'getPlacementPolicy');
         await expect(service.runRebalance('seed', 'a', moves, actor)).resolves.toMatchObject({
           status: 'started',
@@ -1282,17 +1515,17 @@ describe('PlacementService', () => {
       });
 
       it('refuses a run without a gate when the placement policy cannot be read', async () => {
-        const { service, storage, anomaly } = await setup();
+        const { service, storage, anomaly, runner } = await setup();
         jest.spyOn(storage, 'getPlacementPolicy').mockRejectedValue(new Error('db down'));
         await expect(service.runRebalance('seed', 'a', moves, actor)).rejects.toThrow('db down');
         expect(anomaly.readPlacementNodeFacts).not.toHaveBeenCalled();
-        expect(anomaly.runRebalance).not.toHaveBeenCalled();
+        expect(runner.run).not.toHaveBeenCalled();
       });
 
       it('checks a run against the hourly limit saved on another instance', async () => {
-        const { service, storage, anomaly } = await setup();
+        const { service, storage, anomaly, runner } = await setup();
         await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
-        anomaly.placementJobsSince.mockReturnValue(1);
+        runner.budgetOf.mockResolvedValue({ jobsUsed: 1, bytesUsed: 0 });
         await service.getStatus('seed');
         await storage.savePlacementSettings(
           {
@@ -1308,13 +1541,13 @@ describe('PlacementService', () => {
           blockedBy: 'gate',
           blockers: [expect.objectContaining({ kind: 'budget', scope: 'cluster' })],
         });
-        expect(anomaly.runRebalance).not.toHaveBeenCalled();
+        expect(runner.run).not.toHaveBeenCalled();
       });
 
       it('reads the gate again once the policy is saved, not the verdict from before', async () => {
-        const { service, storage, anomaly } = await setup();
+        const { service, storage, anomaly, runner } = await setup();
         await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
-        anomaly.placementJobsSince.mockReturnValue(1);
+        runner.budgetOf.mockResolvedValue({ jobsUsed: 1, bytesUsed: 0 });
         anomaly.placementPlans.mockReturnValue([
           { kind: 'plan', sourceShardId: 'a', moves } as unknown as RebalancePlan,
         ]);
@@ -1332,9 +1565,9 @@ describe('PlacementService', () => {
       });
 
       it('reads the status gates again once another instance saves the policy', async () => {
-        const { service, storage, anomaly } = await setup();
+        const { service, storage, anomaly, runner } = await setup();
         await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
-        anomaly.placementJobsSince.mockReturnValue(1);
+        runner.budgetOf.mockResolvedValue({ jobsUsed: 1, bytesUsed: 0 });
         anomaly.placementPlans.mockReturnValue([
           { kind: 'plan', sourceShardId: 'a', moves } as unknown as RebalancePlan,
         ]);
@@ -1359,9 +1592,9 @@ describe('PlacementService', () => {
       });
 
       it('judges the status gates under the policy the status reports', async () => {
-        const { service, storage, anomaly } = await setup();
+        const { service, storage, anomaly, runner } = await setup();
         await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
-        anomaly.placementJobsSince.mockReturnValue(1);
+        runner.budgetOf.mockResolvedValue({ jobsUsed: 1, bytesUsed: 0 });
         anomaly.placementPlans.mockReturnValue([
           { kind: 'plan', sourceShardId: 'a', moves } as unknown as RebalancePlan,
         ]);
@@ -1455,23 +1688,20 @@ describe('PlacementService', () => {
       });
 
       it('reads a config epoch our own slot move raised as no failover', async () => {
-        const { service, anomaly } = await setup();
+        const { service, anomaly, runner } = await setup();
         const now = Date.now();
         const subject = { sourceShardId: 'a', targetShardIds: ['b'], moveCount: 1 };
         anomaly.readPlacementNodeFacts.mockResolvedValue(withUncollectedReplica(1));
         await service.gateFor('seed', subject, 'approve', { now: now - 10 * 60_000 });
 
         anomaly.readPlacementNodeFacts.mockResolvedValue(withUncollectedReplica(2));
-        anomaly.placementMovedShardsSince.mockReturnValue(['a', 'b']);
+        runner.movedShardsSince.mockReturnValue(['a', 'b']);
         const ours = await service.gateFor('seed', subject, 'approve', { now });
         expect(ours.blockers).toEqual([]);
-        expect(anomaly.placementMovedShardsSince).toHaveBeenLastCalledWith(
-          'seed',
-          now - 5 * 60_000,
-        );
+        expect(runner.movedShardsSince).toHaveBeenLastCalledWith('seed', now - 5 * 60_000);
 
         anomaly.readPlacementNodeFacts.mockResolvedValue(withUncollectedReplica(3));
-        anomaly.placementMovedShardsSince.mockReturnValue([]);
+        runner.movedShardsSince.mockReturnValue([]);
         const theirs = await service.gateFor('seed', subject, 'approve', { now: now + 60_000 });
         expect(theirs.blockers).toEqual([
           expect.objectContaining({ kind: 'failover', scope: 'target', nodeId: 'b2' }),
@@ -1480,9 +1710,9 @@ describe('PlacementService', () => {
     });
 
     it('records a NOPERM reply of the server as acl', async () => {
-      const { service, storage, anomaly } = await setup();
+      const { service, storage, anomaly, runner } = await setup();
       await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
-      anomaly.runRebalance.mockResolvedValue({
+      runner.run.mockResolvedValue({
         status: 'refused',
         message: noperm,
         serverReply: true,
@@ -1492,9 +1722,9 @@ describe('PlacementService', () => {
     });
 
     it('records no acl for a NOPERM met before the slot move', async () => {
-      const { service, storage, anomaly } = await setup();
+      const { service, storage, anomaly, runner } = await setup();
       await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
-      anomaly.runRebalance.mockResolvedValue({
+      runner.run.mockResolvedValue({
         status: 'refused',
         message: `Could not re-check the cluster: ${noperm}`,
       });
@@ -1507,7 +1737,7 @@ describe('PlacementService', () => {
     it.each(Array.from({ length: 12 }, (_, ticks) => ticks))(
       'keeps acl from a refusal that lands %i ticks after the primaries of a status read',
       async (ticks) => {
-        const { service, storage, anomaly } = await setup();
+        const { service, storage, anomaly, runner } = await setup();
         await storage.savePlacementMode({
           connectionId: 'seed',
           mode: 'recommend',
@@ -1520,7 +1750,7 @@ describe('PlacementService', () => {
           }),
         );
         let refuse: (value: unknown) => void = () => {};
-        anomaly.runRebalance.mockReturnValueOnce(
+        runner.run.mockReturnValueOnce(
           new Promise((resolve) => {
             refuse = resolve;
           }),
@@ -1538,9 +1768,9 @@ describe('PlacementService', () => {
     );
 
     it('keeps acl until the primaries of the cluster change', async () => {
-      const { service, storage, anomaly } = await setup();
+      const { service, storage, anomaly, runner } = await setup();
       await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
-      anomaly.runRebalance.mockResolvedValue({
+      runner.run.mockResolvedValue({
         status: 'refused',
         message: noperm,
         serverReply: true,
@@ -1617,7 +1847,7 @@ describe('PlacementService', () => {
   });
 
   it('warns again for a connection removed and added back within the minute', async () => {
-    const { service, storage, anomaly, configs } = await setup({
+    const { service, storage, anomaly, configs, runner } = await setup({
       configs: {
         seed: { id: 'seed', host: '10.0.0.1', port: 7001 },
         other: { id: 'other', host: '10.0.0.9' },
@@ -1625,11 +1855,9 @@ describe('PlacementService', () => {
     });
     await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
     const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
-    anomaly.placementJobsSince.mockImplementation(() => {
-      throw new Error('db down');
-    });
+    runner.budgetOf.mockRejectedValue(new Error('db down'));
     const moves = [{ targetShardId: 'b', ranges: [[0, 10]] as [number, number][] }];
-    const actor = { userId: 'u1', email: null };
+    const actor = { userId: 'u1', email: 'u1@example.com', via: 'session' as const, tokenId: null };
     try {
       await service.runRebalance('seed', 'a', moves, actor);
       delete configs.seed;
@@ -1783,9 +2011,7 @@ describe('PlacementService', () => {
         updatedAt: 1,
       });
       const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
-      later.anomaly.placementJobsSince.mockImplementation(() => {
-        throw new Error('storage is down');
-      });
+      later.runner.budgetOf.mockRejectedValue(new Error('storage is down'));
       const [marked] = await later.service.withPlacementBlocker('seed', shards);
       expect(warn).toHaveBeenCalledWith(expect.stringContaining('storage is down'));
       expect(marked.rebalance).toMatchObject({
