@@ -257,4 +257,33 @@ describe('verifyMove', () => {
     expect(verdict.projectedNodeRatio).toBeCloseTo(425 / 318.75);
     expect(verdict.measuredNodeRatio).toBeCloseTo(425 / 318.75);
   });
+
+  it('cannot judge a move whose source node has no CPU reading before it', () => {
+    const { src: _src, ...others } = nodeBefore;
+
+    const verdict = verifyMove(input({ nodeBefore: others }));
+
+    expect(verdict.verdict).toBe('inconclusive');
+    expect(verdict.reason).toBe('no_samples');
+  });
+
+  it('cannot judge a move whose source node has no CPU reading in the window', () => {
+    const { src: _src, ...others } = projected;
+
+    const verdict = verifyMove(input({ samples: windowOf(others) }));
+
+    expect(verdict.verdict).toBe('inconclusive');
+    expect(verdict.reason).toBe('no_samples');
+  });
+
+  it('does not call a target worse on CPU when it had no reading before the move', () => {
+    const { t1: _t1, ...others } = nodeBefore;
+
+    const verdict = verifyMove(
+      input({ nodeBefore: others, samples: windowOf({ ...projected, t1: 850_000 }) }),
+    );
+
+    expect(verdict.verdict).not.toBe('worse');
+    expect(verdict.worse).toEqual([]);
+  });
 });

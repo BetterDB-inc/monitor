@@ -82,7 +82,7 @@ export function verifyMove(input: VerifyMoveInput): PlacementVerdict {
   const projectedDrop = nodeRatioBefore - projectedNodeRatio;
   const base = { projectedDrop, nodeRatioBefore, projectedNodeRatio, carried };
 
-  if (samples.length === 0) {
+  if (samples.length === 0 || source === undefined || !(source in nodeBefore)) {
     return {
       ...base,
       verdict: 'inconclusive',
@@ -102,13 +102,17 @@ export function verifyMove(input: VerifyMoveInput): PlacementVerdict {
 
   if (
     measuredPrimaries.length === 0 ||
+    !(source in window.nodeCpu) ||
     Math.abs(medianMeasured - medianProjected) > PLACEMENT_CLUSTER_MOVED_SHARE * medianProjected
   ) {
     return {
       ...measured,
       verdict: 'inconclusive',
       worse: [],
-      reason: measuredPrimaries.length === 0 ? 'no_samples' : 'cluster_moved',
+      reason:
+        measuredPrimaries.length === 0 || !(source in window.nodeCpu)
+          ? 'no_samples'
+          : 'cluster_moved',
     };
   }
 
@@ -116,8 +120,8 @@ export function verifyMove(input: VerifyMoveInput): PlacementVerdict {
   const limit = settings.nodeCpuLimitUsecPerSecond;
   for (const node of targets) {
     const now = window.nodeCpu[node];
-    if (now === undefined) continue;
-    const before = nodeBefore[node] ?? 0;
+    const before = nodeBefore[node];
+    if (now === undefined || before === undefined) continue;
     if (now > limit && !(before > limit)) {
       worse.push({ nodeId: node, rule: 'node_cpu_limit', value: now, limit });
     }
