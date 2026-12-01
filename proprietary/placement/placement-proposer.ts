@@ -292,15 +292,28 @@ export class PlacementProposer {
   }
 
   private async expire(action: PlacementAction, message: string): Promise<boolean> {
-    const expired = await this.store.transitionPlacementAction(action.id, ['proposed'], {
-      state: 'expired',
-      message,
-    });
+    const expired = await expirePlacementProposal(this.store, action.id, message, this.now());
     if (!expired) return false;
     this.made.delete(action.id);
-    await cancelPlannedSteps(this.store, action.id, PLACEMENT_PROPOSAL_NOT_SENT, this.now());
     return true;
   }
+}
+
+export async function expirePlacementProposal(
+  store: Pick<
+    StoragePort,
+    'transitionPlacementAction' | 'getPlacementAction' | 'updatePlacementStep'
+  >,
+  actionId: string,
+  message: string,
+  now: number,
+): Promise<PlacementAction | null> {
+  const expired = await store.transitionPlacementAction(actionId, ['proposed'], {
+    state: 'expired',
+    message,
+  });
+  if (expired) await cancelPlannedSteps(store, actionId, PLACEMENT_PROPOSAL_NOT_SENT, now);
+  return expired;
 }
 
 export async function cancelPlannedSteps(

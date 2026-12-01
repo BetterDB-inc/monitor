@@ -67,7 +67,7 @@ import type {
   PlacementApproveResult,
   PlacementRejectResult,
 } from './placement-runner';
-import { PlacementProposer } from './placement-proposer';
+import { PlacementProposer, expirePlacementProposal } from './placement-proposer';
 import {
   isAclRefusal,
   judgePlacementSupport,
@@ -78,7 +78,11 @@ import {
 import { placementBalance } from './placement-balance';
 import { PlacementTriggers } from './placement-trigger';
 import { PLACEMENT_EPOCH_WINDOW_MS, placementGate } from './placement-gate';
-import { slotsOf } from './placement-steps';
+import {
+  PLACEMENT_PROPOSAL_TIMED_OUT,
+  PLACEMENT_PROPOSAL_TTL_MS,
+  slotsOf,
+} from './placement-steps';
 import { pingBaselineFrom } from './placement-guard';
 import {
   PlacementEpochs,
@@ -639,6 +643,20 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     request: PlacementRequest,
   ): Promise<PlacementApproveResult> {
     if (action.state !== 'proposed') return { status: 'not_proposed', state: action.state };
+    const now = Date.now();
+    if (now - action.createdAt >= PLACEMENT_PROPOSAL_TTL_MS) {
+      const expired = await expirePlacementProposal(
+        this.storage,
+        action.id,
+        PLACEMENT_PROPOSAL_TIMED_OUT,
+        now,
+      );
+      if (expired) return { status: 'not_proposed', state: expired.state };
+      const current = await this.storage.getPlacementAction(action.id);
+      return current
+        ? { status: 'not_proposed', state: current.action.state }
+        : { status: 'not_found' };
+    }
     if (!sameMoves(action.plan as RebalancePlan, confirmed)) {
       return { status: 'changed', reason: 'plan_changed' };
     }

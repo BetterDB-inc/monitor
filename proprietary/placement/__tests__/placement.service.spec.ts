@@ -2232,7 +2232,7 @@ describe('PlacementService in Approve mode', () => {
 
   async function propose(
     storage: Awaited<ReturnType<typeof setup>>['storage'],
-    { id = 'p1', connectionId = 'seed' } = {},
+    { id = 'p1', connectionId = 'seed', createdAt = Date.now() } = {},
   ): Promise<PlacementAction> {
     const plan = proposalPlan();
     const action: PlacementAction = {
@@ -2254,7 +2254,7 @@ describe('PlacementService in Approve mode', () => {
       sourceShardId: 'a',
       rollbackOf: null,
       rolledBackBy: null,
-      createdAt: Date.now(),
+      createdAt,
       approvedAt: null,
       startedAt: null,
       endedAt: null,
@@ -2380,6 +2380,34 @@ describe('PlacementService in Approve mode', () => {
       expect.objectContaining({ action: 'placement.action.approve', statusCode: 409 }),
     );
   });
+
+  it.each([
+    ['while slot moves are paused', moves, true],
+    ['with moves that changed since', [{ targetShardId: 'c', ranges: [[0, 10]] }], false],
+  ] as Array<[string, typeof moves, boolean]>)(
+    'expires a proposal past its 30 minutes when approved %s',
+    async (_when, confirmed, paused) => {
+      const { service, storage, runner, activity } = await approving();
+      await propose(storage, { createdAt: Date.now() - 31 * 60_000 });
+      if (paused) await service.pause('seed', request);
+
+      await expect(service.approveAction('seed', 'p1', confirmed, request)).resolves.toEqual({
+        status: 'not_proposed',
+        state: 'expired',
+      });
+
+      expect(runner.approve).not.toHaveBeenCalled();
+      const read = await storage.getPlacementAction('p1');
+      expect(read?.action).toMatchObject({
+        state: 'expired',
+        message: 'Not approved within 30 minutes.',
+      });
+      expect(read?.steps.every((step) => step.state === 'cancelled')).toBe(true);
+      expect(activity.record).toHaveBeenCalledWith(
+        expect.objectContaining({ action: 'placement.action.approve', statusCode: 409 }),
+      );
+    },
+  );
 
   it('does not approve a proposal of another cluster', async () => {
     const { service, storage, runner, activity } = await approving({ configs: withMember });
