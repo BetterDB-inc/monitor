@@ -30,6 +30,11 @@ describe('guardThresholdMs', () => {
   it('never goes under the 50 ms floor', () => {
     expect(guardThresholdMs({ ...settings, abortLatencyMs: 10 }, null)).toBe(50);
   });
+
+  it('never goes over the 900 ms PING timeout, since a PING that times out counts as slow', () => {
+    expect(guardThresholdMs({ ...settings, abortLatencyMs: 2_000 }, null)).toBe(900);
+    expect(guardThresholdMs(settings, 400)).toBe(900);
+  });
 });
 
 describe('guardRetryMs', () => {

@@ -31,10 +31,13 @@ export function guardThresholdMs(
   settings: Pick<PlacementSettings, 'abortLatencyMs'>,
   baselineP50Ms: number | null,
 ): number {
-  return Math.max(
-    PLACEMENT_LATENCY_FLOOR_MS,
-    settings.abortLatencyMs,
-    PLACEMENT_GUARD_BASELINE_FACTOR * (baselineP50Ms ?? 0),
+  return Math.min(
+    PLACEMENT_GUARD_PING_TIMEOUT_MS,
+    Math.max(
+      PLACEMENT_LATENCY_FLOOR_MS,
+      settings.abortLatencyMs,
+      PLACEMENT_GUARD_BASELINE_FACTOR * (baselineP50Ms ?? 0),
+    ),
   );
 }
 
