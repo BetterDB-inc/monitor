@@ -1,0 +1,225 @@
+import { defaultPlacementSettings } from '@betterdb/shared';
+import { nodeCpuRate, verifyMove, type VerifyMoveInput } from '../placement-verifier';
+
+const settings = defaultPlacementSettings();
+const NODES = ['src', 't1', 't2', 'n4', 'n5', 'n6'];
+const OVERHEAD = 200_000;
+
+const nodeBefore: Record<string, number> = {
+  src: 300_000 + OVERHEAD,
+  t1: 100_000 + OVERHEAD,
+  t2: 100_000 + OVERHEAD,
+  n4: 100_000 + OVERHEAD,
+  n5: 100_000 + OVERHEAD,
+  n6: 100_000 + OVERHEAD,
+};
+
+const pingBefore = Object.fromEntries(NODES.map((node) => [node, 1]));
+
+const moves = [
+  { stepIndex: 0, sourceNodeId: 'src', targetNodeId: 't1', slotCpu: 75_000, slotCpuNow: 74_000 },
+  { stepIndex: 1, sourceNodeId: 'src', targetNodeId: 't2', slotCpu: 75_000, slotCpuNow: 76_000 },
+];
+
+const windowOf = (
+  nodeCpu: Record<string, number>,
+  ping: Record<string, number | null> = pingBefore,
+  count = 10,
+) =>
+  Array.from({ length: count }, (_, index) => ({
+    at: 1_000_000 + index * 5_000,
+    nodeCpu,
+    pingP50Ms: ping,
+  }));
+
+const projected = { ...nodeBefore, src: 350_000, t1: 375_000, t2: 375_000 };
+
+const input = (overrides: Partial<VerifyMoveInput> = {}): VerifyMoveInput => ({
+  nodeBefore,
+  pingBefore,
+  moved: moves,
+  samples: windowOf(projected),
+  settings,
+  ...overrides,
+});
+
+describe('nodeCpuRate', () => {
+  it('turns two INFO cpu reads into microseconds of CPU per second', () => {
+    expect(nodeCpuRate({ at: 0, cpuSec: 10 }, { at: 10_000, cpuSec: 13 })).toBe(300_000);
+  });
+
+  it('has no rate over no time, or when the counter went back after a restart', () => {
+    expect(nodeCpuRate({ at: 5_000, cpuSec: 10 }, { at: 5_000, cpuSec: 11 })).toBeNull();
+    expect(nodeCpuRate({ at: 0, cpuSec: 10 }, { at: 10_000, cpuSec: 2 })).toBeNull();
+  });
+});
+
+describe('verifyMove', () => {
+  it('passes a skewed shard whose node CPU dropped as projected, with a fixed overhead on every node', () => {
+    const verdict = verifyMove(input());
+
+    expect(verdict.verdict).toBe('pass');
+    expect(verdict.nodeRatioBefore).toBeCloseTo(500 / 300);
+    expect(verdict.projectedNodeRatio).toBeCloseTo(350 / 325);
+    expect(verdict.measuredNodeRatio).toBeCloseTo(350 / 325);
+    expect(verdict.projectedDrop).toBeCloseTo(500 / 300 - 350 / 325);
+    expect(verdict.actualDrop).toBeCloseTo(verdict.projectedDrop);
+    expect(verdict.worse).toEqual([]);
+    expect(verdict.reason).toBeUndefined();
+  });
+
+  it('records how much slot CPU each finished step carried', () => {
+    expect(verifyMove(input()).carried).toEqual([
+      { stepIndex: 0, slotCpuBefore: 75_000, slotCpuNow: 74_000 },
+      { stepIndex: 1, slotCpuBefore: 75_000, slotCpuNow: 76_000 },
+    ]);
+  });
+
+  it('calls a move ineffective when the node CPU stays on the source', () => {
+    const verdict = verifyMove(input({ samples: windowOf({ ...projected, src: 500_000 }) }));
+
+    expect(verdict.verdict).toBe('ineffective');
+    expect(verdict.worse).toEqual([]);
+    expect(verdict.actualDrop).toBeLessThan(settings.verifyTolerance * verdict.projectedDrop);
+  });
+
+  it('calls a move worse when a target goes over the node CPU limit it was under before', () => {
+    const verdict = verifyMove(input({ samples: windowOf({ ...projected, t1: 850_000 }) }));
+
+    expect(verdict.verdict).toBe('worse');
+    expect(verdict.worse).toContainEqual({
+      nodeId: 't1',
+      rule: 'node_cpu_limit',
+      value: 850_000,
+      limit: settings.nodeCpuLimitUsecPerSecond,
+    });
+  });
+
+  it('calls a move worse when a target goes over the trigger ratio it was under before', () => {
+    const verdict = verifyMove(
+      input({
+        settings: { ...settings, nodeCpuLimitUsecPerSecond: 2_000_000 },
+        samples: windowOf({ ...projected, t1: 700_000 }),
+      }),
+    );
+
+    expect(verdict.verdict).toBe('worse');
+    expect(verdict.worse).toEqual([
+      { nodeId: 't1', rule: 'trigger_ratio', value: 700 / 325, limit: settings.triggerRatio },
+    ]);
+  });
+
+  it('does not call a target worse for a limit it was already over before the move', () => {
+    const verdict = verifyMove(
+      input({
+        nodeBefore: { ...nodeBefore, t1: 850_000 },
+        samples: windowOf({ ...projected, t1: 875_000 }),
+      }),
+    );
+
+    expect(verdict.worse).toEqual([]);
+    expect(verdict.verdict).not.toBe('worse');
+  });
+
+  it('only judges targets on node CPU, not the source or the other primaries', () => {
+    const verdict = verifyMove(
+      input({
+        nodeBefore: { ...nodeBefore, n4: 300_000 },
+        samples: windowOf({ ...projected, n4: 850_000 }),
+      }),
+    );
+
+    expect(verdict.worse).toEqual([]);
+  });
+
+  it('calls a move worse when a target answers PING slower than abortLatencyMs', () => {
+    const verdict = verifyMove(input({ samples: windowOf(projected, { ...pingBefore, t2: 80 }) }));
+
+    expect(verdict.verdict).toBe('worse');
+    expect(verdict.worse).toEqual([{ nodeId: 't2', rule: 'ping', value: 80, limit: 50 }]);
+  });
+
+  it('judges the PING of the source too, and counts a PING that failed as slow', () => {
+    const verdict = verifyMove(
+      input({ samples: windowOf(projected, { ...pingBefore, src: null }) }),
+    );
+
+    expect(verdict.verdict).toBe('worse');
+    expect(verdict.worse).toEqual([
+      { nodeId: 'src', rule: 'ping', value: Number.POSITIVE_INFINITY, limit: 50 },
+    ]);
+  });
+
+  it('does not judge the PING of a node outside the move', () => {
+    const verdict = verifyMove(input({ samples: windowOf(projected, { ...pingBefore, n5: 80 }) }));
+
+    expect(verdict.worse).toEqual([]);
+  });
+
+  it('does not call a node worse for a slow PING it already had before', () => {
+    const verdict = verifyMove(
+      input({
+        pingBefore: { ...pingBefore, t2: 70 },
+        samples: windowOf(projected, { ...pingBefore, t2: 80 }),
+      }),
+    );
+
+    expect(verdict.worse).toEqual([]);
+  });
+
+  it('takes the median of the window, so one slow sample does not decide it', () => {
+    const samples = windowOf(projected);
+    samples[3] = {
+      ...samples[3],
+      nodeCpu: { ...projected, t1: 950_000 },
+      pingP50Ms: { ...pingBefore, t1: 400 },
+    };
+
+    expect(verifyMove(input({ samples })).verdict).toBe('pass');
+  });
+
+  it('is inconclusive when the median node CPU of the cluster moved by more than 30%', () => {
+    const scaled = Object.fromEntries(
+      Object.entries(projected).map(([node, cpu]) => [node, cpu * 1.4]),
+    );
+
+    const verdict = verifyMove(input({ samples: windowOf(scaled) }));
+
+    expect(verdict.verdict).toBe('inconclusive');
+    expect(verdict.reason).toBe('cluster_moved');
+  });
+
+  it('is inconclusive with no samples', () => {
+    const verdict = verifyMove(input({ samples: [] }));
+
+    expect(verdict.verdict).toBe('inconclusive');
+    expect(verdict.reason).toBe('no_samples');
+    expect(verdict.worse).toEqual([]);
+  });
+
+  it('judges a partial action on the projection of its finished steps only', () => {
+    const finished = [
+      {
+        stepIndex: 0,
+        sourceNodeId: 'src',
+        targetNodeId: 't1',
+        slotCpu: 37_500,
+        slotCpuNow: 37_500,
+      },
+      {
+        stepIndex: 1,
+        sourceNodeId: 'src',
+        targetNodeId: 't2',
+        slotCpu: 37_500,
+        slotCpuNow: 37_500,
+      },
+    ];
+    const measured = { ...nodeBefore, src: 425_000, t1: 337_500, t2: 337_500 };
+
+    const verdict = verifyMove(input({ moved: finished, samples: windowOf(measured) }));
+
+    expect(verdict.verdict).toBe('pass');
+    expect(verdict.projectedNodeRatio).toBeCloseTo(425 / 318.75);
+    expect(verdict.measuredNodeRatio).toBeCloseTo(425 / 318.75);
+  });
+});

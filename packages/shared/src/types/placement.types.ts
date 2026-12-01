@@ -310,6 +310,33 @@ export interface PlacementApprover {
   tokenId: string | null;
 }
 
+export type PlacementVerdictKind = 'pass' | 'ineffective' | 'worse' | 'inconclusive';
+
+export interface PlacementWorseNode {
+  nodeId: string;
+  rule: 'node_cpu_limit' | 'trigger_ratio' | 'ping';
+  value: number;
+  limit: number;
+}
+
+export interface PlacementCarried {
+  stepIndex: number;
+  slotCpuBefore: number;
+  slotCpuNow: number | null;
+}
+
+export interface PlacementVerdict {
+  verdict: PlacementVerdictKind;
+  projectedDrop: number;
+  actualDrop: number;
+  nodeRatioBefore: number;
+  projectedNodeRatio: number;
+  measuredNodeRatio: number;
+  worse: PlacementWorseNode[];
+  carried: PlacementCarried[];
+  reason?: 'no_samples' | 'cluster_moved';
+}
+
 export interface PlacementGateDecision {
   at: number;
   stepIndex: number | null;

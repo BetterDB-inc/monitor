@@ -1,0 +1,152 @@
+import type {
+  PlacementCarried,
+  PlacementSettings,
+  PlacementVerdict,
+  PlacementWorseNode,
+} from '@betterdb/shared';
+import { median } from '../latency-regression/regression-detector';
+
+export const PLACEMENT_CLUSTER_MOVED_SHARE = 0.3;
+
+export interface VerifyMoveSample {
+  at: number;
+  nodeCpu: Record<string, number>;
+  pingP50Ms: Record<string, number | null>;
+}
+
+export interface VerifiedMove {
+  stepIndex: number;
+  sourceNodeId: string;
+  targetNodeId: string;
+  slotCpu: number;
+  slotCpuNow: number | null;
+}
+
+export interface VerifyMoveInput {
+  nodeBefore: Record<string, number>;
+  pingBefore: Record<string, number | null>;
+  moved: VerifiedMove[];
+  samples: VerifyMoveSample[];
+  settings: PlacementSettings;
+}
+
+export function nodeCpuRate(
+  before: { at: number; cpuSec: number },
+  after: { at: number; cpuSec: number },
+): number | null {
+  const elapsedMs = after.at - before.at;
+  const usedSec = after.cpuSec - before.cpuSec;
+  if (elapsedMs <= 0 || usedSec < 0) return null;
+  return (usedSec * 1_000_000) / (elapsedMs / 1_000);
+}
+
+const ratioTo = (value: number, of: number) => (of > 0 ? value / of : 0);
+
+function windowMedians(samples: VerifyMoveSample[], nodes: string[]) {
+  const nodeCpu: Record<string, number> = {};
+  const ping: Record<string, number | null> = {};
+  for (const node of nodes) {
+    const cpu = samples
+      .map((sample) => sample.nodeCpu[node])
+      .filter((value): value is number => value !== undefined);
+    if (cpu.length > 0) nodeCpu[node] = median(cpu);
+    const rtt = samples
+      .filter((sample) => node in sample.pingP50Ms)
+      .map((sample) => sample.pingP50Ms[node] ?? Number.POSITIVE_INFINITY);
+    ping[node] = rtt.length > 0 ? median(rtt) : null;
+  }
+  return { nodeCpu, ping };
+}
+
+export function verifyMove(input: VerifyMoveInput): PlacementVerdict {
+  const { nodeBefore, pingBefore, moved, samples, settings } = input;
+  const primaries = Object.keys(nodeBefore);
+  const sources = [...new Set(moved.map((move) => move.sourceNodeId))];
+  const targets = [...new Set(moved.map((move) => move.targetNodeId))];
+  const source = sources[0];
+  const carried: PlacementCarried[] = moved.map((move) => ({
+    stepIndex: move.stepIndex,
+    slotCpuBefore: move.slotCpu,
+    slotCpuNow: move.slotCpuNow,
+  }));
+
+  const projected = { ...nodeBefore };
+  for (const move of moved) {
+    projected[move.sourceNodeId] = (projected[move.sourceNodeId] ?? 0) - move.slotCpu;
+    projected[move.targetNodeId] = (projected[move.targetNodeId] ?? 0) + move.slotCpu;
+  }
+  const medianBefore = median(primaries.map((node) => nodeBefore[node]));
+  const medianProjected = median(primaries.map((node) => projected[node]));
+  const nodeRatioBefore = ratioTo(nodeBefore[source] ?? 0, medianBefore);
+  const projectedNodeRatio = ratioTo(projected[source] ?? 0, medianProjected);
+  const projectedDrop = nodeRatioBefore - projectedNodeRatio;
+  const base = { projectedDrop, nodeRatioBefore, projectedNodeRatio, carried };
+
+  if (samples.length === 0) {
+    return {
+      ...base,
+      verdict: 'inconclusive',
+      actualDrop: 0,
+      measuredNodeRatio: 0,
+      worse: [],
+      reason: 'no_samples',
+    };
+  }
+
+  const window = windowMedians(samples, [...new Set([...primaries, ...sources, ...targets])]);
+  const measuredPrimaries = primaries.filter((node) => node in window.nodeCpu);
+  const medianMeasured = median(measuredPrimaries.map((node) => window.nodeCpu[node]));
+  const measuredNodeRatio = ratioTo(window.nodeCpu[source] ?? 0, medianMeasured);
+  const actualDrop = nodeRatioBefore - measuredNodeRatio;
+  const measured = { ...base, actualDrop, measuredNodeRatio };
+
+  if (
+    measuredPrimaries.length === 0 ||
+    Math.abs(medianMeasured - medianBefore) > PLACEMENT_CLUSTER_MOVED_SHARE * medianBefore
+  ) {
+    return {
+      ...measured,
+      verdict: 'inconclusive',
+      worse: [],
+      reason: measuredPrimaries.length === 0 ? 'no_samples' : 'cluster_moved',
+    };
+  }
+
+  const worse: PlacementWorseNode[] = [];
+  const limit = settings.nodeCpuLimitUsecPerSecond;
+  for (const node of targets) {
+    const now = window.nodeCpu[node];
+    if (now === undefined) continue;
+    const before = nodeBefore[node] ?? 0;
+    if (now > limit && !(before > limit)) {
+      worse.push({ nodeId: node, rule: 'node_cpu_limit', value: now, limit });
+    }
+    const ratioNow = ratioTo(now, medianMeasured);
+    if (
+      ratioNow > settings.triggerRatio &&
+      !(ratioTo(before, medianBefore) > settings.triggerRatio)
+    ) {
+      worse.push({
+        nodeId: node,
+        rule: 'trigger_ratio',
+        value: ratioNow,
+        limit: settings.triggerRatio,
+      });
+    }
+  }
+  for (const node of [...new Set([...sources, ...targets])]) {
+    const now = window.ping[node];
+    const before = pingBefore[node] ?? null;
+    if (
+      now !== null &&
+      now > settings.abortLatencyMs &&
+      !(before !== null && before > settings.abortLatencyMs)
+    ) {
+      worse.push({ nodeId: node, rule: 'ping', value: now, limit: settings.abortLatencyMs });
+    }
+  }
+
+  if (worse.length > 0) return { ...measured, verdict: 'worse', worse };
+  const ineffective = actualDrop < settings.verifyTolerance * projectedDrop;
+  return { ...measured, verdict: ineffective ? 'ineffective' : 'pass', worse };
+}
