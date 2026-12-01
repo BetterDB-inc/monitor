@@ -1477,11 +1477,12 @@ export class PlacementRunner implements SlotMoveFollower {
     now: number,
   ): Promise<void> {
     const seedId = entry.action.connectionId;
-    const rtts = await Promise.all(
+    const replies = await Promise.all(
       nodes.map((node) =>
         this.port
           .pingNode(seedId, node.nodeId, PLACEMENT_GUARD_PING_TIMEOUT_MS)
-          .catch((): null => null),
+          .catch((): null => null)
+          .then((rtt) => ({ rtt, at: this.now() })),
       ),
     );
     if (this.stopped) return;
@@ -1489,11 +1490,11 @@ export class PlacementRunner implements SlotMoveFollower {
     let allFast = true;
     nodes.forEach((node, index) => {
       const key = `${seedId} ${node.nodeId}`;
-      const rtt = rtts[index];
-      this.pings.add(key, now, rtt);
+      const { rtt, at } = replies[index];
+      this.pings.add(key, at, rtt);
       const thresholdMs = guardThresholdMs(entry.action.settingsSnapshot, node.p50Ms);
       if (rtt === null || rtt > thresholdMs) allFast = false;
-      if (!slow && this.pings.tripped(key, thresholdMs, now)) slow = { node, thresholdMs };
+      if (!slow && this.pings.tripped(key, thresholdMs, at)) slow = { node, thresholdMs };
     });
     const id = entry.action.id;
     if (allFast) this.trips.delete(id);
