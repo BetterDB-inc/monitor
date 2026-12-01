@@ -16,6 +16,7 @@ import {
   type SlotMovePort,
 } from '../placement-runner';
 import {
+  stepsOf,
   PLACEMENT_APPROVED_START_MS,
   PLACEMENT_STEP_BLOCKED_MS,
   PLACEMENT_STEP_PAUSE_MS,
@@ -2745,6 +2746,129 @@ describe('PlacementRunner', () => {
           { targetShardId: 't2', state: 'planned' },
         ],
       });
+    });
+  });
+
+  describe('with a proposal', () => {
+    const propose = async (source = 'src') => {
+      const proposedPlan = port.plans.get(source) ?? plan(source);
+      const id = `proposal-${source}`;
+      const steps = stepsOf(id, proposedPlan, (each) => each.keyCount * 10);
+      await store.createPlacementAction(
+        {
+          id,
+          connectionId: 'seed',
+          clusterNodes: [source, ...proposedPlan.moves.map((each) => each.targetShardId)],
+          kind: 'spread',
+          state: 'proposed',
+          modeAtCreation: 'approve',
+          plan: proposedPlan,
+          settingsSnapshot: defaultPlacementSettings(),
+          policyVersion: 0,
+          gateDecisions: [],
+          approvedBy: null,
+          loadBefore: null,
+          loadProjected: { projectedRatio: 1.2 },
+          loadMeasured: null,
+          verdict: null,
+          sourceShardId: source,
+          rollbackOf: null,
+          rolledBackBy: null,
+          createdAt: START,
+          approvedAt: null,
+          startedAt: null,
+          endedAt: null,
+          verifiedAt: null,
+          anomalyEventIds: [],
+          message: null,
+        },
+        steps,
+      );
+      return id;
+    };
+
+    it('starts an approved proposal with the moves it showed', async () => {
+      const id = await propose();
+      const prepare = jest.spyOn(port, 'prepareSlotMove');
+      now += MINUTE;
+      const result = await runner().approve(id, confirmed(), ACTOR, 'mcp', POLICY);
+      expect(result.status).toBe('started');
+      expect(prepare).toHaveBeenCalledWith('seed', 'src', confirmed(), { prefix: true });
+      const read = await store.getPlacementAction(id);
+      expect(read?.action).toMatchObject({
+        state: 'running',
+        approvedBy: { source: 'mcp', ...ACTOR },
+        approvedAt: START + MINUTE,
+        policyVersion: POLICY.version,
+      });
+      expect(read?.steps.map((step) => step.bytesEstimated)).toEqual([5000, 5000]);
+      expect(port.sends.map((each) => each.targetNodeId)).toEqual(['t1']);
+    });
+
+    it('refuses moves that differ from the proposal', async () => {
+      const id = await propose();
+      const stale = confirmed().slice(0, 1);
+      expect(await runner().approve(id, stale, ACTOR, 'ui', POLICY)).toEqual({
+        status: 'changed',
+        reason: 'plan_changed',
+      });
+      expect((await store.getPlacementAction(id))?.action.state).toBe('proposed');
+      expect(port.sends).toEqual([]);
+    });
+
+    it('answers that an action is no longer proposed', async () => {
+      const id = await propose();
+      await runner().reject(id);
+      expect(await runner().approve(id, confirmed(), ACTOR, 'ui', POLICY)).toEqual({
+        status: 'not_proposed',
+        state: 'rejected',
+      });
+      expect(await runner().approve('missing', confirmed(), ACTOR, 'ui', POLICY)).toEqual({
+        status: 'not_found',
+      });
+    });
+
+    it('leaves the proposal open when the hourly budget is spent', async () => {
+      const id = await propose();
+      const result = await runner().approve(id, confirmed(), ACTOR, 'ui', {
+        ...POLICY,
+        settings: { ...POLICY.settings, maxBytesPerHour: 4000 },
+      });
+      expect(result).toMatchObject({ status: 'blocked', blockedBy: 'gate' });
+      expect((await store.getPlacementAction(id))?.action.state).toBe('proposed');
+    });
+
+    it('rejects a proposal and cancels its planned steps', async () => {
+      const id = await propose();
+      const result = await runner().reject(id);
+      expect(result).toMatchObject({ status: 'rejected', action: { id, state: 'rejected' } });
+      const read = await store.getPlacementAction(id);
+      expect(read?.action.endedAt).not.toBeNull();
+      expect(read?.steps.map((step) => step.state)).toEqual(['cancelled', 'cancelled']);
+    });
+
+    it('does not count a proposal as an open run', async () => {
+      await propose();
+      const made = runner();
+      await made.tick();
+      expect(made.actionOpen('seed')).toBe(false);
+    });
+
+    it('asks the proposer after each tick', async () => {
+      const made = runner();
+      const proposer = jest.fn(async () => {});
+      made.setProposer(proposer);
+      await made.tick();
+      expect(proposer).toHaveBeenCalledTimes(1);
+    });
+
+    it('cancels an action by its id and refuses a proposal', async () => {
+      const id = await propose();
+      const made = runner();
+      expect(await made.cancelAction(id, ACTOR)).toEqual({ status: 'not_running' });
+      expect(await made.cancelAction('missing', ACTOR)).toEqual({ status: 'not_found' });
+      await made.approve(id, confirmed(), ACTOR, 'ui', POLICY);
+      expect((await made.cancelAction(id, ACTOR)).status).toBe('cancelling');
     });
   });
 });

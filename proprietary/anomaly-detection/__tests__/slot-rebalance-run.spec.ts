@@ -7,6 +7,7 @@ import {
   REBALANCE_JOB_LISTING_GRACE_MS,
   recheckFailure,
   sameMoves,
+  startsWithMoves,
   withOutcome,
   REBALANCE_OUTCOME_WAIT_MS,
   type RebalanceRun,
@@ -174,6 +175,22 @@ describe('slot rebalance run', () => {
       widened[1] = { ...widened[1], ranges: [[300, 400]] };
       expect(sameMoves(plan(), widened)).toBe(false);
       expect(sameMoves(plan(), confirmed().slice(0, 1))).toBe(false);
+    });
+  });
+
+  describe('startsWithMoves', () => {
+    const confirmed = () =>
+      plan().moves.map((move) => ({ targetShardId: move.targetShardId, ranges: move.ranges }));
+
+    it('matches the first moves of the plan', () => {
+      expect(startsWithMoves(plan(), confirmed())).toBe(true);
+      expect(startsWithMoves(plan(), confirmed().slice(0, 1))).toBe(true);
+    });
+
+    it('refuses no moves, a later move alone or more moves than planned', () => {
+      expect(startsWithMoves(plan(), [])).toBe(false);
+      expect(startsWithMoves(plan(), confirmed().slice(1))).toBe(false);
+      expect(startsWithMoves(plan(), [...confirmed(), confirmed()[0]])).toBe(false);
     });
   });
 

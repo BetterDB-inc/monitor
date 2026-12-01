@@ -169,10 +169,18 @@ const rangeKey = (ranges: ReadonlyArray<readonly [number, number]>) =>
 export function sameMoves(plan: RebalancePlan, confirmed: readonly ConfirmedMove[]): boolean {
   return (
     plan.moves.length === confirmed.length &&
-    plan.moves.every(
+    (confirmed.length === 0 || startsWithMoves(plan, confirmed))
+  );
+}
+
+export function startsWithMoves(plan: RebalancePlan, confirmed: readonly ConfirmedMove[]): boolean {
+  return (
+    confirmed.length > 0 &&
+    confirmed.length <= plan.moves.length &&
+    confirmed.every(
       (move, index) =>
-        move.targetShardId === confirmed[index].targetShardId &&
-        rangeKey(move.ranges) === rangeKey(confirmed[index].ranges),
+        plan.moves[index].targetShardId === move.targetShardId &&
+        rangeKey(plan.moves[index].ranges) === rangeKey(move.ranges),
     )
   );
 }

@@ -173,6 +173,7 @@ import {
   cancelledFailure,
   recheckFailure,
   sameMoves,
+  startsWithMoves,
 } from './slot-rebalance-run';
 import type {
   SlotMoveCall,
@@ -12538,8 +12539,11 @@ export class AnomalyService
     connectionId: string,
     shardId: string,
     confirmed: readonly ConfirmedMove[],
+    options: { prefix?: boolean } = {},
   ): Promise<SlotMovePrepared | RebalanceRunResult> {
     if (!this.slotMigrationEnabled()) return { status: 'blocked', blockedBy: 'flag_off' };
+    const matches = (plan: RebalancePlan) =>
+      options.prefix ? startsWithMoves(plan, confirmed) : sameMoves(plan, confirmed);
     const signature = hotShardSignature(shardId);
     const changed = (
       reason: Extract<RebalanceRunResult, { status: 'changed' }>['reason'],
@@ -12556,7 +12560,7 @@ export class AnomalyService
     let plan = cached;
     const blockedBy = this.rebalanceExecution(connectionId, plan, false).blockedBy;
     if (blockedBy) return { status: 'blocked', blockedBy };
-    if (!sameMoves(plan, confirmed)) return changed('plan_changed');
+    if (!matches(plan)) return changed('plan_changed');
     const discovery = this.clusterDiscovery;
     if (!discovery) return { status: 'blocked', blockedBy: 'not_dialed' };
     let nodes: DiscoveredNode[];
@@ -12586,7 +12590,7 @@ export class AnomalyService
     if (latest !== cached) {
       if (latest?.kind !== 'plan') return changed('no_plan');
       const remade =
-        sameMoves(latest, confirmed) &&
+        matches(latest) &&
         latest.support === plan.support &&
         !this.refusedRebalancePlans.has(latest);
       if (!remade) return changed('plan_changed');

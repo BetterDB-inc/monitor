@@ -6116,6 +6116,23 @@ describe('AnomalyService', () => {
             expect(calls).toEqual([]);
           });
 
+          it('takes the first moves of the plan it holds only when asked to', async () => {
+            enable();
+            await planned();
+
+            expect(
+              await service.prepareSlotMove('conn-a', 'a0000000', MOVES, { prefix: true }),
+            ).toMatchObject({ status: 'ready', plan: { moves: [{ targetShardId: 'b0000000' }] } });
+            expect(
+              await service.prepareSlotMove('conn-a', 'a0000000', [], { prefix: true }),
+            ).toMatchObject({ status: 'changed', reason: 'plan_changed' });
+            expect(
+              await service.prepareSlotMove('conn-a', 'a0000000', [...MOVES, ...MOVES], {
+                prefix: true,
+              }),
+            ).toMatchObject({ status: 'changed', reason: 'plan_changed' });
+          });
+
           it('sends nothing when a poll changes the plan during the re-check', async () => {
             enable();
             const { calls, discovery } = await planned();

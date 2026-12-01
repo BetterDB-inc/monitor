@@ -1,5 +1,7 @@
 import type {
   PlacementAction,
+  PlacementActionState,
+  PlacementApprover,
   PlacementBlocker,
   PlacementGateDecision,
   PlacementGateResult,
@@ -19,6 +21,7 @@ import {
   jobNamesOf,
   matchesJob,
   REBALANCE_FOLLOW_MS,
+  sameMoves,
   REBALANCE_JOB_LISTING_GRACE_MS,
   REBALANCE_RUN_KEPT_MS,
   withOutcome,
@@ -106,6 +109,7 @@ export interface SlotMovePort {
     connectionId: string,
     shardId: string,
     confirmed: readonly ConfirmedMove[],
+    options?: { prefix?: boolean },
   ): Promise<SlotMovePrepared | RebalanceRunResult>;
   readSlotMoves(connectionId: string, nodes?: readonly RunNode[]): Promise<SlotMoveRead>;
   sendMigrateSlots(
@@ -187,6 +191,18 @@ export type PlacementCancelResult =
   | RebalanceCancelResult
   | { status: 'foreign_job'; jobName: string };
 
+export type PlacementActionMissing =
+  | { status: 'not_found' }
+  | { status: 'not_proposed'; state: PlacementActionState };
+
+export type PlacementApproveResult = RebalanceRunResult | PlacementActionMissing;
+
+export type PlacementRejectResult =
+  | { status: 'rejected'; action: PlacementAction }
+  | PlacementActionMissing;
+
+export type PlacementActionCancelResult = PlacementCancelResult | { status: 'not_found' };
+
 interface Entry {
   action: PlacementAction;
   steps: PlacementStep[];
@@ -218,6 +234,7 @@ const NOT_SENT = {
   failed: 'Not sent: the action failed.',
   aborted: 'Cancelled before this step was sent.',
   expired: 'Not sent: the action expired.',
+  rejected: 'Not sent: the proposal was rejected.',
   verifying: 'Not sent: the gate stayed closed for 30 minutes.',
 } as const;
 const SHUTTING_DOWN = 'The monitor is shutting down.';
@@ -317,6 +334,7 @@ export class PlacementRunner implements SlotMoveFollower {
   private readonly tripHandlers = new Map<string, Promise<void>>();
   private stopped = false;
   private readonly unsavedEvents = new Map<string, string>();
+  private proposer: (() => Promise<void>) | null = null;
 
   constructor(deps: PlacementRunnerDeps) {
     this.store = deps.store;
@@ -431,6 +449,10 @@ export class PlacementRunner implements SlotMoveFollower {
   setGate(gate: PlacementStepGate | null, policyOf: PlacementPolicyOf | null = null): void {
     this.gate = gate;
     this.policyOf = policyOf;
+  }
+
+  setProposer(proposer: (() => Promise<void>) | null): void {
+    this.proposer = proposer;
   }
 
   private entriesOf(seedId: string): Entry[] {
@@ -605,16 +627,8 @@ export class PlacementRunner implements SlotMoveFollower {
       if (tooBig) return { status: 'blocked', blockedBy: 'gate', blockers: [tooBig] };
       const first = steps[0];
       if (first) {
-        let budget: { jobsUsed: number; bytesUsed: number };
-        try {
-          budget = await this.budgetOf(seedId, now);
-        } catch (err) {
-          this.warn(`Could not read the hourly budget of ${seedId}: ${errorText(err)}`);
-          return { status: 'blocked', blockedBy: 'gate', blockers: [BUDGET_UNREADABLE] };
-        }
-        if (placementBudgetSpent(budget, first.bytesEstimated, policy.settings)) {
-          return { status: 'blocked', blockedBy: 'gate', blockers: [PLACEMENT_BUDGET_USED] };
-        }
+        const spent = await this.budgetBlocker(seedId, first.bytesEstimated, policy.settings, now);
+        if (spent) return { status: 'blocked', blockedBy: 'gate', blockers: [spent] };
       }
       const source = plan.projection.find((row) => row.role === 'source');
       const action: PlacementAction = {
@@ -659,33 +673,163 @@ export class PlacementRunner implements SlotMoveFollower {
         ),
         steps,
       });
-      try {
-        const started = await this.start(created);
-        if (!started) {
-          const current = this.entryOf(seedId, id);
-          if (current.action.state === 'running') {
-            return { status: 'started', run: actionRunView(current.action, current.steps) };
-          }
-          const { message } = current.action;
-          return message && message !== NODE_HELD
-            ? { status: 'refused', message }
-            : { status: 'blocked', blockedBy: 'migration_running' };
-        }
-        const result = await this.send(started, started.steps[0], actor, {
-          connectionId,
-          nodes: prepared.nodes,
-          jobsBefore: prepared.jobsBefore,
-          limits: policy.settings,
-          retry: false,
-        });
-        return await this.settleStart(seedId, id, result);
-      } catch (err) {
-        await this.abandon(seedId, id, `Could not start: ${errorText(err)}`);
-        throw err;
-      }
+      return await this.launch(created, actor, connectionId, prepared, policy);
     } finally {
       this.starting.delete(seedId);
     }
+  }
+
+  private async launch(
+    created: Entry,
+    actor: ActivityActor,
+    connectionId: string,
+    prepared: SlotMovePrepared,
+    policy: PlacementRunPolicy,
+  ): Promise<RebalanceRunResult> {
+    const seedId = created.action.connectionId;
+    const { id } = created.action;
+    try {
+      const started = await this.start(created);
+      if (!started) {
+        const current = this.entryOf(seedId, id);
+        if (current.action.state === 'running') {
+          return { status: 'started', run: actionRunView(current.action, current.steps) };
+        }
+        const { message } = current.action;
+        return message && message !== NODE_HELD
+          ? { status: 'refused', message }
+          : { status: 'blocked', blockedBy: 'migration_running' };
+      }
+      const result = await this.send(started, started.steps[0], actor, {
+        connectionId,
+        nodes: prepared.nodes,
+        jobsBefore: prepared.jobsBefore,
+        limits: policy.settings,
+        retry: false,
+      });
+      return await this.settleStart(seedId, id, result);
+    } catch (err) {
+      await this.abandon(seedId, id, `Could not start: ${errorText(err)}`);
+      throw err;
+    }
+  }
+
+  private async budgetBlocker(
+    seedId: string,
+    bytesEstimated: number,
+    settings: PlacementSettings,
+    now: number,
+  ): Promise<PlacementBlocker | null> {
+    let budget: { jobsUsed: number; bytesUsed: number };
+    try {
+      budget = await this.budgetOf(seedId, now);
+    } catch (err) {
+      this.warn(`Could not read the hourly budget of ${seedId}: ${errorText(err)}`);
+      return BUDGET_UNREADABLE;
+    }
+    return placementBudgetSpent(budget, bytesEstimated, settings) ? PLACEMENT_BUDGET_USED : null;
+  }
+
+  async approve(
+    actionId: string,
+    confirmed: readonly ConfirmedMove[],
+    actor: ActivityActor,
+    source: PlacementApprover['source'],
+    policy: PlacementRunPolicy,
+  ): Promise<PlacementApproveResult> {
+    const read = await this.store.getPlacementAction(actionId);
+    if (!read) return { status: 'not_found' };
+    if (read.action.state !== 'proposed') {
+      return { status: 'not_proposed', state: read.action.state };
+    }
+    const proposal = read.action;
+    if (!sameMoves(proposal.plan as RebalancePlan, confirmed)) {
+      return { status: 'changed', reason: 'plan_changed' };
+    }
+    const seedId = proposal.connectionId;
+    if (this.starting.has(seedId)) return { status: 'blocked', blockedBy: 'migration_running' };
+    this.starting.add(seedId);
+    try {
+      const prepared = await this.port.prepareSlotMove(seedId, proposal.sourceShardId, confirmed, {
+        prefix: true,
+      });
+      if (prepared.status !== 'ready') return prepared;
+      const { bytesPerKey } = prepared;
+      if (bytesPerKey === null) {
+        return { status: 'blocked', blockedBy: 'gate', blockers: [KEY_SIZES_UNREADABLE] };
+      }
+      const bytes = read.steps.map((step) => Math.round(step.keysMoved * bytesPerKey));
+      const tooBig = bytes
+        .map((each) => placementMoveTooBig(each, policy.settings))
+        .find((blocker) => blocker !== null);
+      if (tooBig) return { status: 'blocked', blockedBy: 'gate', blockers: [tooBig] };
+      const now = this.now();
+      if (bytes.length > 0) {
+        const spent = await this.budgetBlocker(seedId, bytes[0], policy.settings, now);
+        if (spent) return { status: 'blocked', blockedBy: 'gate', blockers: [spent] };
+      }
+      const approved = await this.store.transitionPlacementAction(actionId, ['proposed'], {
+        state: 'approved',
+        approvedBy: {
+          source,
+          userId: actor.userId,
+          email: actor.email,
+          via: actor.via,
+          tokenId: actor.tokenId,
+        },
+        approvedAt: now,
+        settingsSnapshot: policy.settings,
+        policyVersion: policy.version,
+        loadBefore: policy.pingBaseline ? { pings: policy.pingBaseline } : null,
+      });
+      if (!approved) {
+        const current = await this.store.getPlacementAction(actionId);
+        return current
+          ? { status: 'not_proposed', state: current.action.state }
+          : { status: 'not_found' };
+      }
+      const steps: PlacementStep[] = [];
+      for (const step of read.steps) {
+        const bytesEstimated = bytes[step.index] ?? step.bytesEstimated;
+        const written =
+          bytesEstimated === step.bytesEstimated
+            ? step
+            : await this.store.updatePlacementStep(actionId, step.index, ['planned'], {
+                bytesEstimated,
+              });
+        steps.push(written ?? step);
+      }
+      const entry = this.remember({ action: approved, steps });
+      return await this.launch(entry, actor, seedId, prepared, policy);
+    } finally {
+      this.starting.delete(seedId);
+    }
+  }
+
+  async reject(actionId: string): Promise<PlacementRejectResult> {
+    const read = await this.store.getPlacementAction(actionId);
+    if (!read) return { status: 'not_found' };
+    const rejected = await this.store.transitionPlacementAction(actionId, ['proposed'], {
+      state: 'rejected',
+    });
+    if (!rejected) {
+      const current = await this.store.getPlacementAction(actionId);
+      return current
+        ? { status: 'not_proposed', state: current.action.state }
+        : { status: 'not_found' };
+    }
+    const left = await this.cancelPlanned(
+      this.remember({ ...read, action: rejected }),
+      NOT_SENT.rejected,
+    );
+    return { status: 'rejected', action: left.entry.action };
+  }
+
+  async cancelAction(actionId: string, actor: ActivityActor): Promise<PlacementActionCancelResult> {
+    const read = await this.store.getPlacementAction(actionId);
+    if (!read) return { status: 'not_found' };
+    if (!OPEN_RUN_STATES.has(read.action.state)) return { status: 'not_running' };
+    return this.cancelSource(read.action.connectionId, read.action.sourceShardId, actor);
   }
 
   private async settleStart(
@@ -1641,6 +1785,11 @@ export class PlacementRunner implements SlotMoveFollower {
       }
     }
     this.forgetOld(this.now());
+    if (this.proposer && !this.stopped) {
+      await this.proposer().catch((err: unknown) =>
+        this.warn(`The placement proposer failed: ${errorText(err)}`),
+      );
+    }
   }
 
   private async checkStep(
