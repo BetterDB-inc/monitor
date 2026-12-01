@@ -283,6 +283,7 @@ export interface PlacementGateDecision {
   stepIndex: number | null;
   result: PlacementGateResult;
   givenBack?: true;
+  tripped?: true;
 }
 
 export interface PlacementAction {

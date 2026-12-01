@@ -1,6 +1,10 @@
 import { defaultPlacementSettings } from '@betterdb/shared';
 import {
+  guardedNodes,
   guardThresholdMs,
+  guardTripMessage,
+  pingBaselineFrom,
+  pingBaselineOf,
   PingWindow,
   PLACEMENT_GUARD_PING_MS,
   PLACEMENT_GUARD_TRIP_MS,
@@ -96,5 +100,69 @@ describe('PingWindow', () => {
     window.keepOnly([]);
 
     expect(window.tripped('n1', 50, 5_000)).toBe(false);
+  });
+});
+
+describe('guardedNodes', () => {
+  const action = (loadBefore: unknown) => ({ sourceShardId: 'src', loadBefore });
+  const step = { sourceNodeId: 'src', targetNodeId: 't1' };
+
+  it('guards the two primaries with no baseline when the action has none', () => {
+    expect(guardedNodes(action(null), step)).toEqual([
+      { nodeId: 'src', scope: 'source', p50Ms: null },
+      { nodeId: 't1', scope: 'target', p50Ms: null },
+    ]);
+  });
+
+  it('guards every baseline node of the source and target shards with its baseline', () => {
+    const pings = [
+      { nodeId: 'src', shardId: 'src', p50Ms: 1 },
+      { nodeId: 'src-replica', shardId: 'src', p50Ms: 2 },
+      { nodeId: 't1', shardId: 't1', p50Ms: null },
+      { nodeId: 't2', shardId: 't2', p50Ms: 3 },
+    ];
+
+    expect(guardedNodes(action({ pings }), step)).toEqual([
+      { nodeId: 'src', scope: 'source', p50Ms: 1 },
+      { nodeId: 'src-replica', scope: 'source', p50Ms: 2 },
+      { nodeId: 't1', scope: 'target', p50Ms: null },
+    ]);
+  });
+
+  it('ignores baseline rows it cannot read', () => {
+    const pings = [{ nodeId: 'src-replica', shardId: 'src', p50Ms: 'fast' }, null, 7];
+
+    expect(pingBaselineOf({ pings })).toEqual([]);
+    expect(pingBaselineOf({ pings: 'none' })).toEqual([]);
+  });
+});
+
+describe('pingBaselineFrom', () => {
+  const facts = {
+    nodes: [
+      { id: 'a', shardId: 'a' },
+      { id: 'a2', shardId: 'a' },
+      { id: 'b', shardId: 'b' },
+      { id: 'c', shardId: 'c' },
+    ],
+    pingP50Ms: { a: 1, b: 2, c: 3 },
+  };
+
+  it('keeps the nodes of the shards it is asked about, with null for a node it could not ping', () => {
+    expect(pingBaselineFrom(facts, ['a', 'b'])).toEqual([
+      { nodeId: 'a', shardId: 'a', p50Ms: 1 },
+      { nodeId: 'a2', shardId: 'a', p50Ms: null },
+      { nodeId: 'b', shardId: 'b', p50Ms: 2 },
+    ]);
+  });
+
+  it('has no baseline when the nodes could not be read', () => {
+    expect(pingBaselineFrom(null, ['a'])).toBeUndefined();
+  });
+});
+
+describe('guardTripMessage', () => {
+  it('names the node, the threshold and the trip time', () => {
+    expect(guardTripMessage('t1', 90)).toBe('PING to node t1 took over 90 ms for 5 seconds.');
   });
 });

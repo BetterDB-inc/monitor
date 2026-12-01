@@ -7917,6 +7917,24 @@ export class AnomalyService
     };
   }
 
+  async pingNode(connectionId: string, nodeId: string, timeoutMs: number): Promise<number | null> {
+    try {
+      return await this.readShard(
+        connectionId,
+        nodeId,
+        'PING on the node timed out',
+        async (client) => {
+          const started = performance.now();
+          await client.ping();
+          return performance.now() - started;
+        },
+        timeoutMs,
+      );
+    } catch {
+      return null;
+    }
+  }
+
   private async readShardInfo(
     connectionId: string,
     shardId: string,
@@ -7943,6 +7961,7 @@ export class AnomalyService
     shardId: string,
     timedOut: string,
     read: (client: NodeClient) => Promise<T>,
+    timeoutMs = AnomalyService.FANOUT_COMMAND_TIMEOUT_MS,
   ): Promise<T> {
     const discovery = this.clusterDiscovery;
     if (!discovery) throw new Error('the monitor does not connect to the cluster nodes directly');
@@ -7954,7 +7973,7 @@ export class AnomalyService
       return read(client);
     })();
     try {
-      return await withTimeout(reading, AnomalyService.FANOUT_COMMAND_TIMEOUT_MS, timedOut);
+      return await withTimeout(reading, timeoutMs, timedOut);
     } catch (err) {
       if (err instanceof Error && err.message === timedOut) {
         abandoned = true;
@@ -12805,26 +12824,68 @@ export class AnomalyService
     return event.id;
   }
 
+  async placementGuardTripped(
+    connectionId: string,
+    action: PlacementAction,
+    message: string,
+  ): Promise<void> {
+    const base = this.buildConnectionContext(connectionId);
+    if (!base) return;
+    const ctx = this.clusterEventContext(base);
+    const sourceAddr = (action.plan as Partial<RebalancePlan> | null)?.projection?.find(
+      (row) => row.role === 'source',
+    )?.nodeAddr;
+    const event: AnomalyEvent = {
+      id: randomUUID(),
+      timestamp: Date.now(),
+      metricType: MetricType.PLACEMENT_ROLLBACK,
+      anomalyType: AnomalyType.SPIKE,
+      severity: AnomalySeverity.WARNING,
+      value: 0,
+      baseline: 0,
+      zScore: 0,
+      stdDev: 0,
+      threshold: 0,
+      message: `Stopping the slot move off ${sourceAddr ?? action.sourceShardId}: ${message}`,
+      dedupeKey: `placement-guard:${action.id}`,
+      resolved: false,
+      connectionId: ctx.connectionId,
+      nodeSubject: {
+        nodeId: action.sourceShardId,
+        ...(sourceAddr ? { address: sourceAddr } : {}),
+      },
+    };
+    this.anomalySaveHooks.set(event, () => {});
+    await this.addAnomaly(event, ctx);
+  }
+
   async placementActionEnded(action: PlacementAction): Promise<void> {
-    const key = `placement:${action.id}`;
+    const keys = [`placement:${action.id}`, `placement-guard:${action.id}`];
     const ids = new Set(action.anomalyEventIds);
     for (const event of this.recentAnomalies) {
-      if (event.dedupeKey === key && !event.resolved) ids.add(event.id);
+      if (keys.includes(event.dedupeKey ?? '') && !event.resolved) ids.add(event.id);
     }
+    const connectionId =
+      this.clusterIdentity?.eventConnectionOf(action.connectionId) ?? action.connectionId;
     let stored: StoredAnomalyEvent[];
     try {
-      stored = await this.storage.getAnomalyEvents({
-        connectionId:
-          this.clusterIdentity?.eventConnectionOf(action.connectionId) ?? action.connectionId,
-        metricType: MetricType.PLACEMENT_ACTION,
-        resolved: false,
-        startTime: action.createdAt,
-      });
+      stored = (
+        await Promise.all(
+          [MetricType.PLACEMENT_ACTION, MetricType.PLACEMENT_ROLLBACK].map((metricType) =>
+            this.storage.getAnomalyEvents({
+              connectionId,
+              metricType,
+              resolved: false,
+              startTime: action.createdAt,
+            }),
+          ),
+        )
+      ).flat();
     } catch (err) {
       for (const id of ids) await this.resolveAnomalyOutcome(id);
       throw err;
     }
-    for (const event of stored) if (event.dedupeKey === key) ids.add(event.id);
+    for (const event of stored) if (keys.includes(event.dedupeKey ?? '')) ids.add(event.id);
     for (const id of ids) await this.resolveAnomalyOutcome(id);
   }
 

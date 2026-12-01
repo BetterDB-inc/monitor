@@ -5050,6 +5050,22 @@ describe('AnomalyService', () => {
             expect(clients.c0000000.info).not.toHaveBeenCalled();
           });
 
+          it('times one PING on a node for the guard, and answers null when it fails or runs out of time', async () => {
+            const { clients } = dialMemory({ a0000000: '', b0000000: '', c0000000: '' });
+            (clients.a0000000 as unknown as { ping: jest.Mock }).ping = jest.fn(async () => 'PONG');
+            (clients.b0000000 as unknown as { ping: jest.Mock }).ping = jest.fn(async () => {
+              throw new Error('ECONNRESET');
+            });
+            (clients.c0000000 as unknown as { ping: jest.Mock }).ping = jest.fn(
+              () => new Promise(() => {}),
+            );
+
+            expect(await service.pingNode('conn-a', 'a0000000', 900)).toEqual(expect.any(Number));
+            expect(await service.pingNode('conn-a', 'b0000000', 900)).toBeNull();
+            expect(await service.pingNode('conn-a', 'c0000000', 20)).toBeNull();
+            expect(await service.pingNode('conn-a', 'd0000000', 900)).toBeNull();
+          });
+
           it('names the node of each open event, by address or by the connection it came from', async () => {
             const registry = (service as any).connectionRegistry;
             registry.listMembers.mockReturnValue([{ id: 'conn-b' }]);
@@ -37422,6 +37438,46 @@ describe('AnomalyService', () => {
 
       expect(await service.placementActionStarted('conn-1', action(), step)).toBeNull();
       expect(storage.saveAnomalyEvent).not.toHaveBeenCalled();
+    });
+
+    const TRIP = 'PING to node b0000000 took over 50 ms for 5 seconds.';
+
+    it('raises a WARNING placement_rollback event when the guard trips, and sends no webhook', async () => {
+      await service.placementGuardTripped('conn-1', action(), TRIP);
+
+      expect(storage.saveAnomalyEvent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          metricType: 'placement_rollback',
+          severity: 'warning',
+          resolved: false,
+          message: `Stopping the slot move off 10.0.0.1:6379: ${TRIP}`,
+          dedupeKey: 'placement-guard:action-1',
+        }),
+        'conn-1',
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(anomalyWebhookSink.dispatchAnomalyWebhook).not.toHaveBeenCalled();
+      expect(webhookEventsProService.dispatchPlacementActionStarted).not.toHaveBeenCalled();
+    });
+
+    it('resolves the guard event of an action that ended, the stored one included', async () => {
+      await service.placementGuardTripped('conn-1', action(), TRIP);
+      storage.getAnomalyEvents.mockImplementation(async ({ metricType }) =>
+        metricType === MetricType.PLACEMENT_ROLLBACK
+          ? [
+              { id: 'event-5', dedupeKey: 'placement-guard:action-1', resolved: false },
+              { id: 'event-6', dedupeKey: 'placement-guard:action-2', resolved: false },
+            ]
+          : [],
+      );
+
+      await service.placementActionEnded(action({ state: 'aborted' }));
+
+      expect(service.getRecentEvents(100, MetricType.PLACEMENT_ROLLBACK)).toEqual([
+        expect.objectContaining({ dedupeKey: 'placement-guard:action-1', resolved: true }),
+      ]);
+      expect(storage.resolveAnomaly).toHaveBeenCalledWith('event-5', expect.any(Number));
+      expect(storage.resolveAnomaly).not.toHaveBeenCalledWith('event-6', expect.any(Number));
     });
   });
 });

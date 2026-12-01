@@ -10,6 +10,7 @@ import { ActivityService } from '@app/activity/activity.service';
 import { AnomalyService } from '../anomaly-detection/anomaly.service';
 import { REBALANCE_FOLLOW_MS } from '../anomaly-detection/slot-rebalance-run';
 import { PlacementRunner } from './placement-runner';
+import { PLACEMENT_GUARD_PING_MS } from './placement-guard';
 
 @Injectable()
 export class PlacementRunnerService
@@ -18,6 +19,7 @@ export class PlacementRunnerService
 {
   private readonly logger = new Logger(PlacementRunnerService.name);
   private timer: NodeJS.Timeout | null = null;
+  private guardTimer: NodeJS.Timeout | null = null;
 
   constructor(
     @Inject('STORAGE_CLIENT') storage: StoragePort,
@@ -37,11 +39,15 @@ export class PlacementRunnerService
     await this.recover();
     this.timer = setInterval(() => void this.tick(), REBALANCE_FOLLOW_MS);
     this.timer.unref?.();
+    this.guardTimer = setInterval(() => void this.guard(), PLACEMENT_GUARD_PING_MS);
+    this.guardTimer.unref?.();
   }
 
   async onModuleDestroy(): Promise<void> {
     if (this.timer) clearInterval(this.timer);
+    if (this.guardTimer) clearInterval(this.guardTimer);
     this.timer = null;
+    this.guardTimer = null;
     this.anomaly.setSlotMoveFollower(null);
     await this.stop();
   }

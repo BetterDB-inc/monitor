@@ -1,5 +1,6 @@
-import type { PlacementSettings } from '@betterdb/shared';
+import type { PlacementAction, PlacementSettings, PlacementStep } from '@betterdb/shared';
 import { PLACEMENT_LATENCY_FLOOR_MS } from './placement-gate';
+import type { PlacementNodeFacts } from './placement-facts';
 
 export const PLACEMENT_GUARD_PING_MS = 1_000;
 export const PLACEMENT_GUARD_PING_TIMEOUT_MS = 900;
@@ -7,6 +8,18 @@ export const PLACEMENT_GUARD_TRIP_MS = 5_000;
 export const PLACEMENT_GUARD_BASELINE_FACTOR = 3;
 
 const KEPT_MS = 2 * PLACEMENT_GUARD_TRIP_MS;
+
+export interface PlacementPingBaseline {
+  nodeId: string;
+  shardId: string;
+  p50Ms: number | null;
+}
+
+export interface GuardedNode {
+  nodeId: string;
+  scope: 'source' | 'target';
+  p50Ms: number | null;
+}
 
 interface PingSample {
   at: number;
@@ -22,6 +35,64 @@ export function guardThresholdMs(
     settings.abortLatencyMs,
     PLACEMENT_GUARD_BASELINE_FACTOR * (baselineP50Ms ?? 0),
   );
+}
+
+export function guardTripMessage(nodeId: string, thresholdMs: number): string {
+  return `PING to node ${nodeId} took over ${thresholdMs} ms for ${PLACEMENT_GUARD_TRIP_MS / 1_000} seconds.`;
+}
+
+const isBaseline = (row: unknown): row is PlacementPingBaseline => {
+  const each = row as Partial<PlacementPingBaseline> | null;
+  return (
+    typeof each?.nodeId === 'string' &&
+    typeof each.shardId === 'string' &&
+    (each.p50Ms === null || typeof each.p50Ms === 'number')
+  );
+};
+
+export function pingBaselineOf(loadBefore: unknown): PlacementPingBaseline[] {
+  const pings = (loadBefore as { pings?: unknown } | null)?.pings;
+  return Array.isArray(pings) ? pings.filter(isBaseline) : [];
+}
+
+export function pingBaselineFrom(
+  facts: {
+    nodes: ReadonlyArray<Pick<PlacementNodeFacts['nodes'][number], 'id' | 'shardId'>>;
+    pingP50Ms: PlacementNodeFacts['pingP50Ms'];
+  } | null,
+  shardIds: readonly string[],
+): PlacementPingBaseline[] | undefined {
+  if (!facts) return undefined;
+  return facts.nodes
+    .filter((node) => shardIds.includes(node.shardId))
+    .map((node) => ({
+      nodeId: node.id,
+      shardId: node.shardId,
+      p50Ms: facts.pingP50Ms[node.id] ?? null,
+    }));
+}
+
+export function guardedNodes(
+  action: Pick<PlacementAction, 'sourceShardId' | 'loadBefore'>,
+  step: Pick<PlacementStep, 'sourceNodeId' | 'targetNodeId'>,
+): GuardedNode[] {
+  const scopeOf = (shardId: string): GuardedNode['scope'] | null =>
+    shardId === action.sourceShardId || shardId === step.sourceNodeId
+      ? 'source'
+      : shardId === step.targetNodeId
+        ? 'target'
+        : null;
+  const nodes = new Map<string, GuardedNode>();
+  for (const { nodeId, shardId, p50Ms } of pingBaselineOf(action.loadBefore)) {
+    const scope = scopeOf(shardId);
+    if (scope) nodes.set(nodeId, { nodeId, scope, p50Ms });
+  }
+  for (const nodeId of [step.sourceNodeId, step.targetNodeId]) {
+    if (!nodes.has(nodeId)) {
+      nodes.set(nodeId, { nodeId, scope: scopeOf(nodeId) ?? 'target', p50Ms: null });
+    }
+  }
+  return [...nodes.values()];
 }
 
 export class PingWindow {

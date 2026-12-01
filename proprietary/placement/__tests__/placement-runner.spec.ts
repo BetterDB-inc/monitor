@@ -94,6 +94,9 @@ class FakePort implements SlotMovePort {
   raised: Array<{ connectionId: string; actionId: string; step: number }> = [];
   resolved: string[][] = [];
   endedActions: string[] = [];
+  pings = new Map<string, number | null>();
+  pinged: string[] = [];
+  tripped: Array<{ connectionId: string; actionId: string; message: string }> = [];
 
   seedOf(connectionId: string) {
     return connectionId.startsWith('seed') ? 'seed' : connectionId;
@@ -146,6 +149,14 @@ class FakePort implements SlotMovePort {
   async placementActionEnded(action: PlacementAction) {
     this.endedActions.push(action.id);
     if (action.anomalyEventIds.length > 0) this.resolved.push(action.anomalyEventIds);
+  }
+  async pingNode(_connectionId: string, nodeId: string) {
+    this.pinged.push(nodeId);
+    const rtt = this.pings.get(nodeId);
+    return rtt === undefined ? 1 : rtt;
+  }
+  async placementGuardTripped(connectionId: string, action: PlacementAction, message: string) {
+    this.tripped.push({ connectionId, actionId: action.id, message });
   }
 }
 
@@ -1300,6 +1311,72 @@ describe('PlacementRunner', () => {
     expect(port.resolved).toEqual([['event-1']]);
   });
 
+  describe('with a PING baseline', () => {
+    const BASELINE = [
+      { nodeId: 'src', shardId: 'src', p50Ms: 1 },
+      { nodeId: 't1', shardId: 't1', p50Ms: 30 },
+      { nodeId: 't1-replica', shardId: 't1', p50Ms: 2 },
+      { nodeId: 't2', shardId: 't2', p50Ms: 2 },
+    ];
+    let one: PlacementRunner;
+
+    const guardFor = async (seconds: number) => {
+      for (let second = 0; second < seconds; second += 1) {
+        await one.guard();
+        now += 1_000;
+      }
+    };
+
+    beforeEach(async () => {
+      one = runner();
+      await one.run('seed-a', 'src', confirmed(), ACTOR, { ...POLICY, pingBaseline: BASELINE });
+      port.report = {
+        jobViews: [{ jobName: 'job-1', sourceNodeId: 'src', targetNodeId: 't1', slotRange: '0-9' }],
+        finishedJobs: [],
+        failed: [],
+      };
+      now += 1_000;
+      await one.followRuns('seed-a');
+    });
+
+    it('stores the baseline as the load before the move', async () => {
+      expect((await store.getPlacementAction('action-1'))?.action.loadBefore).toEqual({
+        pings: BASELINE,
+      });
+    });
+
+    it('guards the replicas of the target and uses three times the baseline', async () => {
+      port.pings.set('t1', 80);
+
+      await guardFor(8);
+
+      expect(new Set(port.pinged)).toEqual(new Set(['src', 't1', 't1-replica']));
+      expect(port.cancels).toEqual([]);
+
+      port.pings.set('t1', 100);
+      await guardFor(6);
+
+      expect(port.cancels).toEqual(['src']);
+      expect(port.tripped.map((each) => each.message)).toEqual([
+        'PING to node t1 took over 90 ms for 5 seconds.',
+      ]);
+    });
+
+    it('trips on a replica of the target that stops answering', async () => {
+      port.pings.set('t1-replica', null);
+
+      await guardFor(6);
+
+      expect(port.cancels).toEqual(['src']);
+      const stored = await store.getPlacementAction('action-1');
+      expect(stored?.action.gateDecisions.at(-1)?.result.blockers[0]).toMatchObject({
+        kind: 'latency',
+        scope: 'target',
+        nodeId: 't1-replica',
+      });
+    });
+  });
+
   describe('after the first step', () => {
     let one: PlacementRunner;
 
@@ -1859,6 +1936,181 @@ describe('PlacementRunner', () => {
         action: 'placement.action.abort',
         statusCode: 409,
         details: { outcome: 'foreign_job', jobName: 'theirs' },
+      });
+    });
+
+    describe('with the guard', () => {
+      const SLOW_T1 = 'PING to node t1 took over 50 ms for 5 seconds.';
+      const THEIRS: RunReport = {
+        jobViews: [
+          { jobName: 'job-1', sourceNodeId: 'src', targetNodeId: 't1', slotRange: '0-9' },
+          { jobName: 'theirs', sourceNodeId: 't3', targetNodeId: 'src', slotRange: '650-660' },
+        ],
+        finishedJobs: [],
+        failed: [],
+      };
+
+      const guardFor = async (seconds: number) => {
+        for (let second = 0; second < seconds; second += 1) {
+          await one.guard();
+          now += 1_000;
+        }
+      };
+
+      it('cancels the step within 6 seconds of its target going slow and ends aborted', async () => {
+        port.pings.set('t1', 200);
+
+        await guardFor(5);
+        expect(port.cancels).toEqual([]);
+        await guardFor(1);
+
+        expect(port.cancels).toEqual(['src']);
+        let stored = await store.getPlacementAction('action-1');
+        expect(stored?.action.gateDecisions.at(-1)).toMatchObject({
+          stepIndex: 0,
+          tripped: true,
+          result: {
+            allowed: false,
+            blockers: [{ kind: 'latency', scope: 'target', nodeId: 't1', detail: SLOW_T1 }],
+          },
+        });
+        expect(port.tripped).toEqual([
+          { connectionId: 'seed', actionId: 'action-1', message: SLOW_T1 },
+        ]);
+        expect(audits.at(-1)).toMatchObject({
+          actor: SYSTEM_PLACEMENT_ACTOR,
+          action: 'placement.action.abort',
+          statusCode: 200,
+          details: { step: 0, outcome: 'cancelling' },
+        });
+
+        port.report = empty();
+        now += 1_000;
+        await one.followRuns('seed-a');
+
+        stored = await store.getPlacementAction('action-1');
+        expect(stored?.action).toMatchObject({ state: 'aborted', message: SLOW_T1 });
+        expect(stored?.steps.map((step) => step.state)).toEqual(['cancelled', 'cancelled']);
+        expect(port.sends).toHaveLength(1);
+      });
+
+      it('pings the source and the target of the running step only', async () => {
+        port.pings.set('t2', 200);
+
+        await guardFor(8);
+
+        expect(new Set(port.pinged)).toEqual(new Set(['src', 't1']));
+        expect(port.cancels).toEqual([]);
+        expect(port.tripped).toEqual([]);
+      });
+
+      it('trips once and raises one warning', async () => {
+        port.pings.set('src', null);
+
+        await guardFor(15);
+
+        expect(port.cancels).toEqual(['src']);
+        expect(port.tripped).toHaveLength(1);
+        const stored = await store.getPlacementAction('action-1');
+        expect(stored?.action.gateDecisions.filter((decision) => decision.tripped)).toHaveLength(1);
+        expect(stored?.action.gateDecisions.at(-1)?.result.blockers[0]).toMatchObject({
+          scope: 'source',
+          nodeId: 'src',
+        });
+      });
+
+      it('tries the cancel again while the node stays slow after a refused cancel', async () => {
+        let calls = 0;
+        port.cancelSlotMigrations = async (_connectionId, source) => {
+          port.cancels.push(source.id);
+          calls += 1;
+          return calls === 1
+            ? { status: 'not_sent', message: 'The connection was lost.' }
+            : { status: 'sent' };
+        };
+        port.pings.set('t1', 200);
+
+        await guardFor(6);
+        expect(port.cancels).toEqual(['src']);
+        await guardFor(4);
+        expect(port.cancels).toEqual(['src']);
+        await guardFor(1);
+
+        expect(port.cancels).toEqual(['src', 'src']);
+        expect(port.tripped).toHaveLength(1);
+      });
+
+      it('sends no cancel when a job it did not start touches the source and leaves the action aborted_pending', async () => {
+        port.report = THEIRS;
+        port.pings.set('t1', 200);
+
+        await guardFor(6);
+
+        expect(port.cancels).toEqual([]);
+        const stored = await store.getPlacementAction('action-1');
+        expect(stored?.action).toMatchObject({
+          state: 'aborted_pending',
+          message: `${SLOW_T1} Slot migration theirs was not started by this action, so no cancel was sent.`,
+        });
+        expect(stored?.steps.map((step) => step.state)).toEqual(['running', 'cancelled']);
+        expect(port.tripped).toEqual([
+          { connectionId: 'seed', actionId: 'action-1', message: SLOW_T1 },
+        ]);
+        expect(audits.at(-1)).toMatchObject({
+          actor: SYSTEM_PLACEMENT_ACTOR,
+          statusCode: 409,
+          details: { outcome: 'foreign_job', jobName: 'theirs' },
+        });
+        expect(one.actionOpen('seed-a', false)).toBe(true);
+      });
+
+      it('answers a manual cancel of an aborted_pending action with the foreign job and ends it aborted once the step ends', async () => {
+        port.report = THEIRS;
+        port.pings.set('t1', 200);
+        await guardFor(6);
+
+        await guardFor(10);
+        expect(port.tripped).toHaveLength(1);
+        expect(await one.cancelSource('seed-a', 'src', ACTOR)).toEqual({
+          status: 'foreign_job',
+          jobName: 'theirs',
+        });
+        expect(port.cancels).toEqual([]);
+        await one.tick();
+        expect(port.sends).toHaveLength(1);
+
+        finishStep('t1', [[0, 9]]);
+        now += 5_000;
+        await one.followRuns('seed-a');
+
+        const stored = await store.getPlacementAction('action-1');
+        expect(stored?.action).toMatchObject({
+          state: 'aborted',
+          message: `${SLOW_T1} Slot migration theirs was not started by this action, so no cancel was sent.`,
+        });
+        expect(stored?.steps.map((step) => step.state)).toEqual(['done', 'cancelled']);
+        expect(port.endedActions).toEqual(['action-1']);
+        expect(port.sends).toHaveLength(1);
+      });
+
+      it('lets a person cancel an aborted_pending action once the other job is gone', async () => {
+        port.report = THEIRS;
+        port.pings.set('t1', 200);
+        await guardFor(6);
+        port.report = {
+          jobViews: [THEIRS.jobViews[0]],
+          finishedJobs: [],
+          failed: [],
+        };
+
+        const result = await one.cancelSource('seed-a', 'src', ACTOR);
+
+        expect(result.status).toBe('cancelling');
+        expect(port.cancels).toEqual(['src']);
+        port.report = empty();
+        now += 1_000;
+        await one.followRuns('seed-a');
+        expect((await store.getPlacementAction('action-1'))?.action.state).toBe('aborted');
       });
     });
 

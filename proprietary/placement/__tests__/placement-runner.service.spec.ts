@@ -1,6 +1,7 @@
 import { MemoryAdapter } from '@app/storage/adapters/memory.adapter';
 import { REBALANCE_FOLLOW_MS } from '../../anomaly-detection/slot-rebalance-run';
 import { PlacementRunnerService } from '../placement-runner.service';
+import { PLACEMENT_GUARD_PING_MS } from '../placement-guard';
 
 describe('PlacementRunnerService', () => {
   afterEach(() => jest.useRealTimers());
@@ -29,6 +30,30 @@ describe('PlacementRunnerService', () => {
     expect(anomaly.setSlotMoveFollower).toHaveBeenLastCalledWith(null);
     jest.advanceTimersByTime(REBALANCE_FOLLOW_MS * 3);
     expect(tick).toHaveBeenCalledTimes(1);
+  });
+
+  it('runs the guard every second until the module stops', async () => {
+    jest.useFakeTimers();
+    const storage = new MemoryAdapter();
+    await storage.initialize();
+    const anomaly = { setSlotMoveFollower: jest.fn() };
+    const runner = new PlacementRunnerService(storage, anomaly as never, {} as never);
+    jest.spyOn(runner, 'recover').mockResolvedValue(undefined);
+    jest.spyOn(runner, 'tick').mockResolvedValue(undefined);
+    const guard = jest.spyOn(runner, 'guard').mockResolvedValue(undefined);
+
+    await runner.onModuleInit();
+    jest.advanceTimersByTime(PLACEMENT_GUARD_PING_MS - 1);
+    expect(guard).not.toHaveBeenCalled();
+    jest.advanceTimersByTime(1);
+    expect(guard).toHaveBeenCalledTimes(1);
+    jest.advanceTimersByTime(PLACEMENT_GUARD_PING_MS * 2);
+    expect(guard).toHaveBeenCalledTimes(3);
+
+    await runner.onModuleDestroy();
+    jest.advanceTimersByTime(PLACEMENT_GUARD_PING_MS * 3);
+
+    expect(guard).toHaveBeenCalledTimes(3);
   });
 
   it('writes the audit rows of the runner to the activity log', async () => {
