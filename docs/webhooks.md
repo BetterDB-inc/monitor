@@ -85,6 +85,7 @@ Advanced monitoring events for anomaly detection and performance tracking:
 | `kv_cache.hit_rate_low` | KV cache hit rate low | An LMCache engine's token hit rate over the last 15 minutes dropped to or below the connection's threshold |
 | `kv_cache.eviction_risk` | KV cache eviction risk | LMCache keys cannot be evicted under a `volatile-*` policy, or Valkey is evicting while LMCache holds most of its memory |
 | `retry_amplification.detected` | Retry amplification detected | Load per client keeps rising, or steps up and holds, together with error replies or connection churn while the client count stays flat |
+| `placement.action.proposed` | Slot move proposed | A cluster in Approve mode proposes a slot move for an admin to approve |
 | `placement.action.started` | Slot move started | The first step of a slot move started from this monitor is sent |
 
 ### Enterprise Tier
@@ -718,6 +719,28 @@ On a cluster or Sentinel connection the finding can come from another primary th
     { "key": "checkout", "keyKind": "name", "commandRateGrowth": 4.8, "newConnections": 12, "connections": 40 }
   ],
   "message": "WARNING: Retry amplification — commands per client at 1.9× baseline for 3 min while connected clients stay flat at ~120; load is rising with stress (r=0.97). Trigger: a latency regression (COMMAND_P99). Without client backoff the loop keeps feeding itself. Top clients: name checkout (cmds 4.8×, 12 reconnects).",
+  "timestamp": 1735689600000,
+  "instance": { "host": "valkey.example.com", "port": 6379 }
+}
+```
+
+#### placement.action.proposed (Pro)
+
+Fires when a cluster in [Approve mode](./anomaly-detection.md#approving-a-slot-move) proposes a slot move. Nothing moves until an admin approves it. The proposal expires at `expiresAt`, 30 minutes after it was made, unless it is approved or rejected first, and also when the plan of its hot shard changes; a changed plan sends a new `placement.action.proposed`. `moves` lists each target with the number of slots it would get, and `slots` is their sum, which is also `value`.
+
+```json
+{
+  "metricType": "placement_action",
+  "value": 22,
+  "actionId": "5b0f2c1e-8a4d-4c55-9f0e-1d2a3b4c5d6e",
+  "sourceShardId": "8f3c1d5e0a7b6c4d2e1f0a9b8c7d6e5f4a3b2c1d",
+  "moves": [
+    { "targetShardId": "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b", "targetAddr": "10.0.0.2:6379", "slots": 10 },
+    { "targetShardId": "2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c", "targetAddr": "10.0.0.3:6379", "slots": 12 }
+  ],
+  "slots": 22,
+  "message": "Proposes moving 22 slots off 10.0.0.1:6379 in 2 steps: 10 to 10.0.0.2:6379, 12 to 10.0.0.3:6379.",
+  "expiresAt": 1735691400000,
   "timestamp": 1735689600000,
   "instance": { "host": "valkey.example.com", "port": 6379 }
 }
