@@ -232,6 +232,13 @@ export class AnomalyController {
         throw new ConflictException({ reason: result.reason, rebalance: result.rebalance });
       case 'refused':
         throw new BadGatewayException({ message: result.message });
+      case 'open_action':
+        throw new ConflictException({
+          reason: 'open_action',
+          actionId: result.actionId,
+          state: result.state,
+          message: `Placement action ${result.actionId} is already ${result.state} for this shard. Approve, reject or cancel it first.`,
+        });
     }
   }
 

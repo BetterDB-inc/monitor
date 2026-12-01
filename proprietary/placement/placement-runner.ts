@@ -71,6 +71,7 @@ import {
 export type PlacementRunnerStore = Pick<
   StoragePort,
   | 'createPlacementAction'
+  | 'createPlacementActionIfNoneOpen'
   | 'getPlacementAction'
   | 'listPlacementActions'
   | 'listOpenPlacementActions'
@@ -671,17 +672,25 @@ export class PlacementRunner implements SlotMoveFollower {
         anomalyEventIds: [],
         message: null,
       };
-      const created = this.remember({
-        action: await this.store.createPlacementAction(
-          { ...action, approvedAt: this.now() },
-          steps,
-        ),
+      const stored = await this.store.createPlacementActionIfNoneOpen(
+        { ...action, approvedAt: this.now() },
         steps,
-      });
+      );
+      if (!stored) return await this.openActionOf(seedId, plan.sourceShardId);
+      const created = this.remember({ action: stored, steps });
       return await this.launch(created, actor, connectionId, prepared, policy);
     } finally {
       this.starting.delete(seedId);
     }
+  }
+
+  private async openActionOf(seedId: string, sourceShardId: string): Promise<RebalanceRunResult> {
+    const open = (await this.store.listOpenPlacementActions()).find(
+      (each) => each.connectionId === seedId && each.sourceShardId === sourceShardId,
+    );
+    return open
+      ? { status: 'open_action', actionId: open.id, state: open.state }
+      : { status: 'blocked', blockedBy: 'migration_running' };
   }
 
   private async launch(

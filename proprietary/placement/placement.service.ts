@@ -110,6 +110,7 @@ const APPROVE_STATUS: Record<PlacementApproveResult['status'], number> = {
   blocked: 403,
   changed: 409,
   refused: 502,
+  open_action: 409,
   not_found: 404,
   not_proposed: 409,
 };

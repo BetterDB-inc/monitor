@@ -411,40 +411,46 @@ describe.each([
 
   it('creates a proposal only while its connection and source have no open action', async () => {
     const steps = [step('p1', 0)];
-    expect(await storage.createPlacementProposal(action('p1'), steps)).toEqual(action('p1'));
+    expect(await storage.createPlacementActionIfNoneOpen(action('p1'), steps)).toEqual(
+      action('p1'),
+    );
     expect((await storage.getPlacementAction('p1'))?.steps).toEqual(steps);
 
-    expect(await storage.createPlacementProposal(action('p2'), [step('p2', 0)])).toBeNull();
+    expect(await storage.createPlacementActionIfNoneOpen(action('p2'), [step('p2', 0)])).toBeNull();
     expect(await storage.getPlacementAction('p2')).toBeNull();
     expect(
-      await storage.createPlacementProposal(action('p3', { sourceShardId: 'n2' }), []),
+      await storage.createPlacementActionIfNoneOpen(action('p3', { sourceShardId: 'n2' }), []),
     ).toMatchObject({ id: 'p3' });
     expect(
-      await storage.createPlacementProposal(action('p4', { connectionId: 'conn-b' }), []),
+      await storage.createPlacementActionIfNoneOpen(action('p4', { connectionId: 'conn-b' }), []),
     ).toMatchObject({ id: 'p4' });
 
     await storage.transitionPlacementAction('p1', ['proposed'], { state: 'rejected' });
-    expect(await storage.createPlacementProposal(action('p5'), [])).toMatchObject({ id: 'p5' });
+    expect(await storage.createPlacementActionIfNoneOpen(action('p5'), [])).toMatchObject({
+      id: 'p5',
+    });
   });
 
   it('refuses a proposal while an approved, running, verifying or aborting action has its source', async () => {
     await approved('a1', ['n1']);
-    expect(await storage.createPlacementProposal(action('p1'), [])).toBeNull();
+    expect(await storage.createPlacementActionIfNoneOpen(action('p1'), [])).toBeNull();
     await start('a1');
-    expect(await storage.createPlacementProposal(action('p1'), [])).toBeNull();
+    expect(await storage.createPlacementActionIfNoneOpen(action('p1'), [])).toBeNull();
     await storage.transitionPlacementAction('a1', ['running'], { state: 'verifying' });
-    expect(await storage.createPlacementProposal(action('p1'), [])).toBeNull();
+    expect(await storage.createPlacementActionIfNoneOpen(action('p1'), [])).toBeNull();
     await waitOnAbort('a2', ['n9']);
     await storage.transitionPlacementAction('a1', ['verifying'], { state: 'succeeded' });
-    expect(await storage.createPlacementProposal(action('p1'), [])).toBeNull();
+    expect(await storage.createPlacementActionIfNoneOpen(action('p1'), [])).toBeNull();
     await storage.transitionPlacementAction('a2', ['aborted_pending'], { state: 'aborted' });
-    expect(await storage.createPlacementProposal(action('p1'), [])).toMatchObject({ id: 'p1' });
+    expect(await storage.createPlacementActionIfNoneOpen(action('p1'), [])).toMatchObject({
+      id: 'p1',
+    });
   });
 
   it('creates one of two proposals for one source made together', async () => {
     const results = await Promise.all([
-      storage.createPlacementProposal(action('p1'), [step('p1', 0)]),
-      storage.createPlacementProposal(action('p2'), [step('p2', 0)]),
+      storage.createPlacementActionIfNoneOpen(action('p1'), [step('p1', 0)]),
+      storage.createPlacementActionIfNoneOpen(action('p2'), [step('p2', 0)]),
     ]);
 
     expect(results.filter((each) => each !== null)).toHaveLength(1);

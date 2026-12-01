@@ -479,10 +479,15 @@ describe('PlacementRunner', () => {
       runner(other).run('seed-a', 'src', confirmed(), ACTOR, POLICY),
     ]);
 
-    expect(results.map((each) => each.status).sort()).toEqual(['blocked', 'started']);
+    expect(results.map((each) => each.status).sort()).toEqual(['open_action', 'started']);
     expect(port.sends.length + other.sends.length).toBe(1);
-    const blocked = results.find((each) => each.status === 'blocked');
-    expect(blocked).toEqual({ status: 'blocked', blockedBy: 'migration_running' });
+    const open = (await store.listOpenPlacementActions()).map((each) => each.id);
+    expect(open).toHaveLength(1);
+    expect(results.find((each) => each.status === 'open_action')).toEqual({
+      status: 'open_action',
+      actionId: open[0],
+      state: expect.stringMatching(/^(approved|running)$/),
+    });
   });
 
   describe('with one migration left in the hour', () => {
@@ -2883,6 +2888,16 @@ describe('PlacementRunner', () => {
       );
       return id;
     };
+
+    it('refuses a manual run while its source has an open proposal, naming it', async () => {
+      const id = await propose();
+
+      const result = await runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+
+      expect(result).toEqual({ status: 'open_action', actionId: id, state: 'proposed' });
+      expect(port.sends).toEqual([]);
+      expect((await store.listOpenPlacementActions()).map((each) => each.id)).toEqual([id]);
+    });
 
     it('starts an approved proposal with the moves it showed', async () => {
       const id = await propose();

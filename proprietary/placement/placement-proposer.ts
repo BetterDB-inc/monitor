@@ -29,7 +29,7 @@ export interface PlacementProposalPolicy {
 
 export type PlacementProposerStore = Pick<
   StoragePort,
-  | 'createPlacementProposal'
+  | 'createPlacementActionIfNoneOpen'
   | 'getPlacementAction'
   | 'listOpenPlacementActions'
   | 'listPlacementActions'
@@ -285,7 +285,7 @@ export class PlacementProposer {
       anomalyEventIds: [],
       message: null,
     };
-    const created = await this.store.createPlacementProposal(action, steps);
+    const created = await this.store.createPlacementActionIfNoneOpen(action, steps);
     if (!created) return;
     this.made.set(created.id, seedId);
     this.deps.proposed?.(created, steps);

@@ -5012,7 +5012,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     return db.transaction(() => insertPlacementAction(db, stored, steps))();
   }
 
-  async createPlacementProposal(
+  async createPlacementActionIfNoneOpen(
     action: PlacementAction,
     steps: PlacementStep[],
   ): Promise<PlacementAction | null> {

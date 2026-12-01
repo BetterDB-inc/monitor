@@ -4971,7 +4971,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     return this.inTransaction((client) => insertPlacementAction(client, stored, steps));
   }
 
-  async createPlacementProposal(
+  async createPlacementActionIfNoneOpen(
     action: PlacementAction,
     steps: PlacementStep[],
   ): Promise<PlacementAction | null> {

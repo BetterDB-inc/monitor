@@ -1,4 +1,9 @@
-import { clusterNodeState, type ClusterNodeState, type PlacementBlocker } from '@betterdb/shared';
+import {
+  clusterNodeState,
+  type ClusterNodeState,
+  type PlacementActionState,
+  type PlacementBlocker,
+} from '@betterdb/shared';
 import type { ClusterNode } from '@app/common/types/metrics.types';
 import type { ShardLoadSample } from '@app/cluster/shard-load';
 import { median } from '../latency-regression/regression-detector';
@@ -143,7 +148,8 @@ export type RebalanceRunResult =
       reason: 'no_plan' | 'plan_changed' | RebalanceRecheckFailure;
       rebalance?: RebalanceVerdict;
     }
-  | { status: 'refused'; message: string; serverReply?: true };
+  | { status: 'refused'; message: string; serverReply?: true }
+  | { status: 'open_action'; actionId: string; state: PlacementActionState };
 
 export type RebalanceCancelResult =
   | { status: 'cancelling'; run: RebalanceRunView }

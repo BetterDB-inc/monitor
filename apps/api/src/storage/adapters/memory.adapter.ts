@@ -1581,7 +1581,7 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     return structuredClone(stored);
   }
 
-  async createPlacementProposal(
+  async createPlacementActionIfNoneOpen(
     action: PlacementAction,
     steps: PlacementStep[],
   ): Promise<PlacementAction | null> {

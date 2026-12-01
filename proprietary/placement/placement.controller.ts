@@ -152,6 +152,12 @@ function approved(actionId: string, result: PlacementApproveResult): RebalanceRu
       throw new ConflictException({ reason: result.reason, rebalance: result.rebalance });
     case 'refused':
       throw new BadGatewayException({ message: result.message });
+    case 'open_action':
+      throw new ConflictException({
+        reason: 'open_action',
+        actionId: result.actionId,
+        state: result.state,
+      });
     case 'not_found':
       throw missing(actionId);
     case 'not_proposed':
