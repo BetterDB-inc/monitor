@@ -110,6 +110,7 @@ import {
 } from './placement-action-rows';
 import {
   defaultPlacementSettings,
+  PLACEMENT_OPEN_STATES,
   PLACEMENT_TERMINAL_STATES,
   PROPOSAL_DEFAULT_EXPIRY_MS,
   variantPayloadSchemaFor,
@@ -1578,6 +1579,19 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       structuredClone(steps).sort((a, b) => a.index - b.index),
     );
     return structuredClone(stored);
+  }
+
+  async createPlacementProposal(
+    action: PlacementAction,
+    steps: PlacementStep[],
+  ): Promise<PlacementAction | null> {
+    const taken = [...this.placementActions.values()].some(
+      (each) =>
+        each.connectionId === action.connectionId &&
+        each.sourceShardId === action.sourceShardId &&
+        PLACEMENT_OPEN_STATES.includes(each.state),
+    );
+    return taken ? null : this.createPlacementAction(action, steps);
   }
 
   async getPlacementAction(

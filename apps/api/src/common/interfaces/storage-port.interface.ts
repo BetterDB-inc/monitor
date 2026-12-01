@@ -886,6 +886,10 @@ export interface StoragePort {
   ): Promise<PlacementPolicy | null>;
   savePlacementPause(write: PlacementPauseWrite): Promise<PlacementPolicy>;
   createPlacementAction(action: PlacementAction, steps: PlacementStep[]): Promise<PlacementAction>;
+  createPlacementProposal(
+    action: PlacementAction,
+    steps: PlacementStep[],
+  ): Promise<PlacementAction | null>;
   getPlacementAction(
     id: string,
   ): Promise<{ action: PlacementAction; steps: PlacementStep[] } | null>;

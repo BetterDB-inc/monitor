@@ -13,6 +13,7 @@ import {
   parseTlsConfig,
   parseNodeAvailabilityZones,
   readStoredPlacementSettings,
+  PLACEMENT_OPEN_STATES,
   PLACEMENT_TERMINAL_STATES,
 } from '@betterdb/shared';
 import type {
@@ -701,6 +702,22 @@ function insertPlacementRow(
        RETURNING *`,
     )
     .get(...values.params) as Record<string, unknown>;
+}
+
+function insertPlacementAction(
+  db: Database.Database,
+  action: PlacementAction,
+  steps: readonly PlacementStep[],
+): PlacementAction {
+  const row = insertPlacementRow(
+    db,
+    'placement_actions',
+    placementColumns(PLACEMENT_ACTION_COLUMNS, action),
+  );
+  for (const step of steps) {
+    insertPlacementRow(db, 'placement_steps', placementColumns(PLACEMENT_STEP_COLUMNS, step));
+  }
+  return placementFromRow(PLACEMENT_ACTION_COLUMNS, row);
 }
 
 function rebuildWithNullableColumns(
@@ -4992,16 +5009,27 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (!db) throw new Error('Database not initialized');
     assertPlacementSteps(action, steps);
     const stored = placementActionToCreate(action, Date.now());
+    return db.transaction(() => insertPlacementAction(db, stored, steps))();
+  }
+
+  async createPlacementProposal(
+    action: PlacementAction,
+    steps: PlacementStep[],
+  ): Promise<PlacementAction | null> {
+    const db = this.db;
+    if (!db) throw new Error('Database not initialized');
+    assertPlacementSteps(action, steps);
+    const stored = placementActionToCreate(action, Date.now());
     return db.transaction(() => {
-      const row = insertPlacementRow(
-        db,
-        'placement_actions',
-        placementColumns(PLACEMENT_ACTION_COLUMNS, stored),
-      );
-      for (const step of steps) {
-        insertPlacementRow(db, 'placement_steps', placementColumns(PLACEMENT_STEP_COLUMNS, step));
-      }
-      return placementFromRow(PLACEMENT_ACTION_COLUMNS, row);
+      const taken = db
+        .prepare(
+          `SELECT 1 FROM placement_actions
+           WHERE connection_id = ? AND source_shard_id = ?
+             AND state IN (${PLACEMENT_OPEN_STATES.map(() => '?').join(', ')})
+           LIMIT 1`,
+        )
+        .get(action.connectionId, action.sourceShardId, ...PLACEMENT_OPEN_STATES);
+      return taken ? null : insertPlacementAction(db, stored, steps);
     })();
   }
 

@@ -13,6 +13,7 @@ import {
   parseTlsConfig,
   parseNodeAvailabilityZones,
   readStoredPlacementSettings,
+  PLACEMENT_OPEN_STATES,
   PLACEMENT_TERMINAL_STATES,
 } from '@betterdb/shared';
 import type {
@@ -365,6 +366,26 @@ async function insertPlacementRow(
     values.params,
   );
   return result.rows[0];
+}
+
+async function insertPlacementAction(
+  client: PoolClient,
+  action: PlacementAction,
+  steps: readonly PlacementStep[],
+): Promise<PlacementAction> {
+  const row = await insertPlacementRow(
+    client,
+    'placement_actions',
+    placementColumns(PLACEMENT_ACTION_COLUMNS, action),
+  );
+  for (const step of steps) {
+    await insertPlacementRow(
+      client,
+      'placement_steps',
+      placementColumns(PLACEMENT_STEP_COLUMNS, step),
+    );
+  }
+  return placementFromRow(PLACEMENT_ACTION_COLUMNS, row);
 }
 
 export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
@@ -4947,20 +4968,27 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
   ): Promise<PlacementAction> {
     assertPlacementSteps(action, steps);
     const stored = placementActionToCreate(action, Date.now());
+    return this.inTransaction((client) => insertPlacementAction(client, stored, steps));
+  }
+
+  async createPlacementProposal(
+    action: PlacementAction,
+    steps: PlacementStep[],
+  ): Promise<PlacementAction | null> {
+    assertPlacementSteps(action, steps);
+    const stored = placementActionToCreate(action, Date.now());
     return this.inTransaction(async (client) => {
-      const row = await insertPlacementRow(
-        client,
-        'placement_actions',
-        placementColumns(PLACEMENT_ACTION_COLUMNS, stored),
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext('betterdb.placement-proposal:' || current_schema() || ':' || $1 || ':' || $2))`,
+        [action.connectionId, action.sourceShardId],
       );
-      for (const step of steps) {
-        await insertPlacementRow(
-          client,
-          'placement_steps',
-          placementColumns(PLACEMENT_STEP_COLUMNS, step),
-        );
-      }
-      return placementFromRow(PLACEMENT_ACTION_COLUMNS, row);
+      const taken = await client.query(
+        `SELECT 1 FROM placement_actions
+         WHERE connection_id = $1 AND source_shard_id = $2 AND state = ANY($3)
+         LIMIT 1`,
+        [action.connectionId, action.sourceShardId, [...PLACEMENT_OPEN_STATES]],
+      );
+      return taken.rowCount === 0 ? insertPlacementAction(client, stored, steps) : null;
     });
   }
 
