@@ -2290,6 +2290,30 @@ describe('PlacementRunner', () => {
         expect(port.cancels).toEqual(['src']);
         expect(port.tripped).toHaveLength(1);
       });
+
+      it('closes the guard event of an action that ends while the event is raised', async () => {
+        const order: string[] = [];
+        const ended = port.placementActionEnded.bind(port);
+        port.placementActionEnded = async (action) => {
+          order.push(`ended ${action.id}`);
+          await ended(action);
+        };
+        port.placementGuardTripped = async (connectionId, action, message) => {
+          const done = await store.transitionPlacementAction(action.id, ['running'], {
+            state: 'succeeded',
+            message: null,
+          });
+          if (done) await port.placementActionEnded(done);
+          port.tripped.push({ connectionId, actionId: action.id, message });
+          order.push(`tripped ${action.id}`);
+        };
+        port.pings.set('t1', 200);
+
+        await guardFor(6);
+
+        expect(order).toEqual(['ended action-1', 'tripped action-1', 'ended action-1']);
+        expect(port.cancels).toEqual([]);
+      });
     });
 
     it('ends an action cancelled between steps and closes its event', async () => {

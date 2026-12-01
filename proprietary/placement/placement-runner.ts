@@ -1544,6 +1544,7 @@ export class PlacementRunner implements SlotMoveFollower {
       await this.port.placementGuardTripped(seedId, decided.action, detail).catch((err) => {
         this.warn(`Could not raise the guard event of placement action ${id}: ${errorText(err)}`);
       });
+      await this.closeIfEnded(id);
     }
     const sourceShardId = entry.action.sourceShardId;
     const found: { entry?: Entry; step?: PlacementStep } = {};
