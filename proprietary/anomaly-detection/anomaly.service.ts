@@ -12608,7 +12608,11 @@ export class AnomalyService
     const memory = await this.readShardInfo(connectionId, plan.sourceShardId)
       .then((info) => info && shardMemoryFromInfo(info))
       .catch(() => undefined);
-    const bytesPerKey = memory && memory.keyCount > 0 ? memory.usedBytes / memory.keyCount : null;
+    const bytesPerKey = !memory
+      ? null
+      : memory.keyCount === 0
+        ? 0
+        : memory.usedBytes / memory.keyCount;
     return { status: 'ready', plan, nodes, jobsBefore, bytesPerKey };
   }
 

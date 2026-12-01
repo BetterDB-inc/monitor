@@ -125,7 +125,7 @@ function blockedSince(action: PlacementAction, stepIndex: number, now: number): 
 export function nextMove(
   action: PlacementAction,
   steps: readonly PlacementStep[],
-  facts: { gate: PlacementGateResult; nodes: readonly RunNode[]; now: number },
+  facts: { gate: PlacementGateResult; nodes: readonly RunNode[] | null; now: number },
 ): PlacementNextMove {
   const ordered = [...steps].sort((a, b) => a.index - b.index);
   if (ordered.some((step) => step.state === 'sending' || step.state === 'running')) {
@@ -142,8 +142,8 @@ export function nextMove(
   }
   const lastEnd = Math.max(...done.map((step) => step.endedAt ?? 0), -Infinity);
   if (facts.now - lastEnd < PLACEMENT_STEP_PAUSE_MS) return { kind: 'wait', reason: 'pause' };
-  const source = facts.nodes.find((node) => node.id === next.sourceNodeId);
-  if (!owns(source, next.ranges)) {
+  const source = facts.nodes?.find((node) => node.id === next.sourceNodeId);
+  if (facts.nodes && !owns(source, next.ranges)) {
     return {
       kind: 'drop',
       step: next,

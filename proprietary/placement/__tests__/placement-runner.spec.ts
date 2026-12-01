@@ -315,6 +315,25 @@ describe('PlacementRunner', () => {
     expect((await store.getPlacementAction('action-1'))?.action.state).toBe('running');
   });
 
+  it('answers refused with the reason when another monitor ended the action before it started', async () => {
+    const transition = store.transitionPlacementAction.bind(store);
+    jest.spyOn(store, 'transitionPlacementAction').mockImplementationOnce(async (...args) => {
+      await transition(args[0], ['approved'], {
+        state: 'expired',
+        message: 'The run did not start within a minute of its approval.',
+      });
+      return null;
+    });
+
+    const result = await runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+
+    expect(result).toEqual({
+      status: 'refused',
+      message: 'The run did not start within a minute of its approval.',
+    });
+    expect(port.sends).toEqual([]);
+  });
+
   it('leaves a step another runner claimed again alone when its own give-back comes late', async () => {
     port.plans.set('src', plan('src', ['t1']));
     const since = store.placementStepsSince.bind(store);
@@ -1093,6 +1112,44 @@ describe('PlacementRunner', () => {
     });
     expect(stored?.steps.map((step) => step.state)).toEqual(['cancelled', 'cancelled']);
     expect(port.sends).toHaveLength(1);
+  });
+
+  it('expires a running action when the cluster stays unreadable 30 minutes before any step moved', async () => {
+    await runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+    await store.updatePlacementStep('action-1', 0, null, {
+      state: 'planned',
+      sendingAt: null,
+      startedAt: null,
+      jobsBefore: null,
+      job: null,
+    });
+    const unread = new FakePort();
+    unread.readSlotMoves = async () => {
+      throw new Error('ECONNREFUSED');
+    };
+    const later = runner(unread);
+
+    await later.tick();
+    expect((await store.getPlacementAction('action-1'))?.action.gateDecisions.at(-1)).toMatchObject(
+      {
+        stepIndex: 0,
+        result: {
+          allowed: false,
+          blockers: [{ kind: 'unknown', detail: 'Could not read the cluster.' }],
+        },
+      },
+    );
+    now += PLACEMENT_STEP_BLOCKED_MS;
+    await later.tick();
+
+    const stored = await store.getPlacementAction('action-1');
+    expect(stored?.action).toMatchObject({
+      state: 'expired',
+      message: 'The gate stayed closed for 30 minutes before any step moved slots.',
+    });
+    expect(stored?.steps.map((step) => step.state)).toEqual(['cancelled', 'cancelled']);
+    expect(await store.listOpenPlacementActions()).toEqual([]);
+    expect(unread.sends).toEqual([]);
   });
 
   describe('when a start does not reach the send', () => {

@@ -6004,6 +6004,45 @@ describe('AnomalyService', () => {
             expect(calls).toHaveLength(1);
           });
 
+          it('sizes the moves of a hot shard with no keys at 0 bytes', async () => {
+            enable();
+            const { source } = await planned();
+            (source as unknown as { info: jest.Mock }).info.mockResolvedValue(
+              `${VALKEY_9}# Memory\r\nused_memory:${GB}\r\nmaxmemory:${8 * GB}\r\n# Keyspace\r\n`,
+            );
+
+            const result = await runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
+
+            expect(result).toMatchObject({ status: 'started' });
+            const [action] = (await store.listPlacementActions('conn-a', { limit: 1 })).items;
+            const read = await store.getPlacementAction(action.id);
+            expect(read?.steps.map((each) => each.bytesEstimated)).toEqual([0]);
+          });
+
+          it('refuses a run when the key sizes of the hot shard cannot be read', async () => {
+            enable();
+            const { source, calls } = await planned();
+            (source as unknown as { info: jest.Mock }).info.mockRejectedValue(
+              new Error('ECONNRESET'),
+            );
+
+            const result = await runRebalance('conn-a', 'a0000000', MOVES, ADMIN);
+
+            expect(result).toEqual({
+              status: 'blocked',
+              blockedBy: 'gate',
+              blockers: [
+                {
+                  kind: 'unknown',
+                  scope: 'cluster',
+                  detail:
+                    'Could not read the key sizes of the hot shard, so the bytes of each move are unknown.',
+                },
+              ],
+            });
+            expect(calls).toEqual([]);
+          });
+
           it('starts a double click once', async () => {
             enable();
             const { calls } = await planned();

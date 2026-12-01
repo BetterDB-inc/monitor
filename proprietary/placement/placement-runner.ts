@@ -211,6 +211,8 @@ const closedGate = (detail: string): PlacementGateResult => ({
 });
 const GATE_NOT_READY = closedGate('The safety checks are not ready yet.');
 const GATE_UNREADABLE = closedGate('Could not run the safety checks.');
+const CLUSTER_UNREADABLE = closedGate('Could not read the cluster.');
+const NODE_HELD = 'Another placement action holds a node of this plan.';
 const START_STATUS: Record<SlotMoveCall['status'], number> = {
   sent: 200,
   maybe_sent: 202,
@@ -618,8 +620,12 @@ export class PlacementRunner implements SlotMoveFollower {
         const started = await this.start(created);
         if (!started) {
           const current = this.entryOf(seedId, id);
-          return current.action.state === 'running'
-            ? { status: 'started', run: actionRunView(current.action, current.steps) }
+          if (current.action.state === 'running') {
+            return { status: 'started', run: actionRunView(current.action, current.steps) };
+          }
+          const { message } = current.action;
+          return message && message !== NODE_HELD
+            ? { status: 'refused', message }
             : { status: 'blocked', blockedBy: 'migration_running' };
         }
         const result = await this.send(started, started.steps[0], actor, {
@@ -682,7 +688,7 @@ export class PlacementRunner implements SlotMoveFollower {
     if (current?.action.state === 'approved') {
       const expired = await this.store.transitionPlacementAction(entry.action.id, ['approved'], {
         state: 'expired',
-        message: 'Another placement action holds a node of this plan.',
+        message: NODE_HELD,
       });
       if (expired) await this.cancelPlanned(this.withAction(entry, expired), NOT_SENT.expired);
     } else if (current) {
@@ -1464,6 +1470,10 @@ export class PlacementRunner implements SlotMoveFollower {
       this.warn(
         `Could not read the cluster for placement action ${entry.action.id}: ${errorText(err)}`,
       );
+      const planned = entry.steps.find((step) => step.state === 'planned');
+      if (!planned) return;
+      await this.recordGate(entry, planned.index, CLUSTER_UNREADABLE, now);
+      await this.afterGiveBack(seedId, entry.action.id, CLUSTER_UNREADABLE.blockers, null, now);
       return;
     }
     const next = entry.steps.find((step) => step.state === 'planned');
@@ -1509,7 +1519,7 @@ export class PlacementRunner implements SlotMoveFollower {
     seedId: string,
     actionId: string,
     blockers: PlacementBlocker[],
-    nodes: readonly SlotMoveNode[],
+    nodes: readonly SlotMoveNode[] | null,
     now: number,
   ): Promise<void> {
     const current = this.cache.get(seedId)?.get(actionId);
