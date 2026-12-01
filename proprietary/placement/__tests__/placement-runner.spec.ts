@@ -22,6 +22,7 @@ import {
   PLACEMENT_STEP_PAUSE_MS,
 } from '../placement-steps';
 import { SYSTEM_PLACEMENT_ACTOR } from '../placement-actor';
+import { PLACEMENT_BUDGET_USED } from '../placement-gate';
 
 const START = Date.UTC(2026, 10, 29, 12, 0);
 const MINUTE = 60_000;
@@ -2969,13 +2970,38 @@ describe('PlacementRunner', () => {
       expect((await runner().approve(id, confirmed(), ACTOR, 'ui', POLICY)).status).toBe('started');
     });
 
-    it('leaves the proposal open when the hourly budget is spent', async () => {
+    it('leaves the proposal open when its first move is bigger than the hourly byte limit', async () => {
       const id = await propose();
       const result = await runner().approve(id, confirmed(), ACTOR, 'ui', {
         ...POLICY,
         settings: { ...POLICY.settings, maxBytesPerHour: 4000 },
       });
       expect(result).toMatchObject({ status: 'blocked', blockedBy: 'gate' });
+      expect((await store.getPlacementAction(id))?.action.state).toBe('proposed');
+    });
+
+    it('leaves the proposal open when the steps of the last hour spent the budget', async () => {
+      const id = await propose();
+      const limits = { ...POLICY, settings: { ...POLICY.settings, maxBytesPerHour: 9000 } };
+      const [first] = (await store.getPlacementAction(id))?.steps ?? [];
+      jest.spyOn(store, 'placementStepsSince').mockResolvedValue([
+        {
+          ...first,
+          actionId: 'earlier',
+          sourceShardId: 'other',
+          bytesEstimated: 5000,
+          state: 'done',
+          sendingAt: now - 10 * MINUTE,
+        },
+      ]);
+
+      const result = await runner().approve(id, confirmed(), ACTOR, 'ui', limits);
+
+      expect(result).toEqual({
+        status: 'blocked',
+        blockedBy: 'gate',
+        blockers: [PLACEMENT_BUDGET_USED],
+      });
       expect((await store.getPlacementAction(id))?.action.state).toBe('proposed');
     });
 
