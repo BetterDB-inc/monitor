@@ -189,11 +189,12 @@ export class PlacementProposer {
       if (madeFor === seedId && !open.some((action) => action.id === id)) this.made.delete(id);
     }
     const policy = await this.deps.policyOf(seedId);
-    if (policy.mode !== 'approve') {
-      for (const action of open) await this.expire(action, LEFT_APPROVE);
+    if (
+      policy.mode !== 'approve' ||
+      policy.paused ||
+      (policy.invalid && !policy.invalid.exclusionsReadable)
+    )
       return;
-    }
-    if (policy.paused || (policy.invalid && !policy.invalid.exclusionsReadable)) return;
     const { settings } = policy;
     let sent: { jobsUsed: number; bytesUsed: number } | null = null;
     let held: Map<string, { jobsUsed: number; bytesUsed: number }> | null = null;

@@ -270,6 +270,23 @@ describe('PlacementProposer', () => {
     );
   });
 
+  it('keeps open proposals while the stored mode is Approve but Approve is briefly unavailable', async () => {
+    const t = setup();
+    await t.store.savePlacementMode({ connectionId: 'seed', mode: 'approve', updatedAt: START });
+    await t.proposer.tick();
+    t.setMode('recommend');
+
+    t.advance(30_000);
+    await t.proposer.tick();
+    expect((await t.open()).map((action) => action.id)).toEqual(['p1']);
+
+    t.setMode('approve');
+    t.advance(30_000);
+    await t.proposer.tick();
+    expect((await t.open()).map((action) => action.id)).toEqual(['p1']);
+    expect(t.proposed).toHaveLength(1);
+  });
+
   it('keeps proposing for other clusters when one proposal cannot be expired', async () => {
     const t = setup();
     await t.store.savePlacementMode({ connectionId: 'seed', mode: 'approve', updatedAt: START });
