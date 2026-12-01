@@ -1269,6 +1269,9 @@ export class AnomalyService
   private outboxDraining = false;
   private readonly anomalyContexts = new WeakMap<AnomalyEvent, ConnectionContext>();
   private readonly eventReaders = new WeakMap<ConnectionContext, string>();
+  // Set on alerts one connection raises for its whole cluster: the other
+  // connections, whose scoped webhooks must receive them too.
+  private readonly clusterAlertAudiences = new WeakMap<AnomalyEvent, readonly string[]>();
   private readonly latchHolders = new Map<string, string>();
   private readonly anomalySaveHooks = new WeakMap<AnomalyEvent, () => void>();
   private readonly saveTails = new Map<string, Promise<void>>();
@@ -11100,6 +11103,7 @@ export class AnomalyService
     this.rememberIncidentEvent(anomaly);
 
     if (ctx) this.anomalyContexts.set(anomaly, ctx);
+    this.rememberClusterAlertAudience(anomaly, ctx);
     this.countAnomaly(anomaly, this.anomalyConnectionId(anomaly));
 
     try {
@@ -11138,17 +11142,33 @@ export class AnomalyService
     return true;
   }
 
+  // Read when the alert is raised, not when it is saved: a save the outbox
+  // retries can run after the reader was removed.
+  private rememberClusterAlertAudience(anomaly: AnomalyEvent, ctx?: ConnectionContext): void {
+    const reader = ctx && this.eventReaders.get(ctx);
+    if (!reader) return;
+    const others = (this.clusterIdentity?.otherClusterConnections(reader) ?? [])
+      .map(({ connectionId }) => connectionId)
+      .filter((connectionId) => connectionId !== ctx.connectionId);
+    if (others.length > 0) this.clusterAlertAudiences.set(anomaly, others);
+  }
+
+  // The context for an alert about the whole cluster. It is a copy even when the
+  // reader files under its own id: eventReaders is what tells these alerts apart
+  // from the reader's per-connection ones, which use the original.
   private clusterEventContext(ctx: ConnectionContext): ConnectionContext {
-    const filedUnder = this.clusterIdentity?.eventConnectionOf(ctx.connectionId) ?? ctx.connectionId;
+    if (!this.clusterIdentity) return ctx;
+    const filedUnder = this.clusterIdentity.eventConnectionOf(ctx.connectionId);
     const config = filedUnder === ctx.connectionId ? null : this.connectionRegistry.getConfig(filedUnder);
-    if (!config) return ctx;
-    const filed = {
-      ...ctx,
-      connectionId: filedUnder,
-      connectionName: config.name ?? ctx.connectionName,
-      host: config.host ?? ctx.host,
-      port: config.port ?? ctx.port,
-    };
+    const filed = config
+      ? {
+          ...ctx,
+          connectionId: filedUnder,
+          connectionName: config.name ?? ctx.connectionName,
+          host: config.host ?? ctx.host,
+          port: config.port ?? ctx.port,
+        }
+      : { ...ctx };
     this.eventReaders.set(filed, ctx.connectionId);
     return filed;
   }
@@ -11335,7 +11355,11 @@ export class AnomalyService
       dedicatedHook?.();
       this.announceSaved(anomaly, { ...stored, connectionId });
       if (!dedicatedHook) {
-        this.anomalyWebhookSink?.dispatchAnomalyWebhook(this.withServedNode(stored)).catch((err) => {
+        const audience = this.clusterAlertAudiences.get(anomaly);
+        const alert: Parameters<AnomalyWebhookSink['dispatchAnomalyWebhook']> = audience
+          ? [this.withServedNode(stored), audience]
+          : [this.withServedNode(stored)];
+        this.anomalyWebhookSink?.dispatchAnomalyWebhook(...alert).catch((err) => {
           this.logger.error(`Failed to dispatch webhook for anomaly ${anomaly.id}`, err);
         });
       }

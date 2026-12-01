@@ -40,6 +40,13 @@ interface PendingEvent extends DispatchFilter {
   payloads: Map<string, WebhookPayload>;
   pendingWebhookIds: Set<string> | null;
   unconfirmedWebhookIds: Set<string>;
+  /** Set on a fan-out that has not looked up its webhooks yet; see dispatchScopedCopies. */
+  expand?: () => Promise<ExpandedEvent[]>;
+}
+
+interface ExpandedEvent {
+  event: PendingEvent;
+  webhooks: Webhook[];
 }
 
 export interface DispatchFilter {
@@ -228,6 +235,51 @@ export class WebhookDispatcherService implements OnModuleDestroy {
     );
   }
 
+  /**
+   * Send an event to the webhooks scoped to any of these connections, each as that
+   * connection's own event. Global webhooks are left to dispatchEvent. It costs one
+   * webhook lookup however many connections there are, and if that lookup fails the
+   * retry buffer holds one entry for the whole fan-out, so a large cluster cannot
+   * push other events out of the buffer.
+   * @returns the same as dispatchEvent
+   */
+  async dispatchScopedCopies(
+    eventType: WebhookEventType,
+    data: Record<string, unknown>,
+    connectionIds: readonly string[],
+  ): Promise<boolean> {
+    if (connectionIds.length === 0) return true;
+    const wanted = new Set(connectionIds);
+    const fanOut = this.createPendingEvent(eventType, data);
+    fanOut.expand = async () => {
+      const scoped = await this.webhooksService.getScopedWebhooksByEvent(eventType);
+      const byConnection = new Map<string, Webhook[]>();
+      for (const webhook of scoped) {
+        if (!webhook.connectionId || !wanted.has(webhook.connectionId)) continue;
+        const held = byConnection.get(webhook.connectionId);
+        if (held) held.push(webhook);
+        else byConnection.set(webhook.connectionId, [webhook]);
+      }
+      return [...byConnection].map(([connectionId, webhooks]) => ({
+        webhooks,
+        event: {
+          ...this.createPendingEvent(
+            eventType,
+            { ...data, connectionId },
+            connectionId,
+            webhooks.map((webhook) => webhook.id),
+            // A retried copy is looked up again by connection, which also returns
+            // global webhooks and any webhook moved off this connection since.
+            { skip: (webhook) => webhook.connectionId !== connectionId },
+          ),
+          sequence: fanOut.sequence,
+          timestamp: fanOut.timestamp,
+        },
+      }));
+    };
+    return this.dispatchPendingEvent(fanOut);
+  }
+
   private createPendingEvent(
     eventType: WebhookEventType,
     data: Record<string, unknown>,
@@ -279,6 +331,9 @@ export class WebhookDispatcherService implements OnModuleDestroy {
     knownWebhooks?: Webhook[],
   ): Promise<{ storageUnavailable: boolean; terminalFailure: boolean }> {
     const { eventType, connectionId } = event;
+    if (event.expand) {
+      return this.deliverExpanded(eventType, event.expand);
+    }
     let webhooks: Webhook[];
     if (knownWebhooks) {
       webhooks = knownWebhooks;
@@ -331,6 +386,24 @@ export class WebhookDispatcherService implements OnModuleDestroy {
     }
 
     return { storageUnavailable, terminalFailure: failed.length > 0 };
+  }
+
+  private async deliverExpanded(
+    eventType: WebhookEventType,
+    expand: () => Promise<ExpandedEvent[]>,
+  ): Promise<{ storageUnavailable: boolean; terminalFailure: boolean }> {
+    let copies: ExpandedEvent[];
+    try {
+      copies = await expand();
+    } catch (error) {
+      this.logger.error(`Failed to look up scoped webhooks for event ${eventType}:`, error);
+      return { storageUnavailable: true, terminalFailure: false };
+    }
+    // From here each copy buffers itself if storage fails.
+    const delivered = await Promise.all(
+      copies.map(({ event, webhooks }) => this.deliverDirectly(event, webhooks)),
+    );
+    return { storageUnavailable: false, terminalFailure: delivered.includes(false) };
   }
 
   private bufferEvent(event: PendingEvent): boolean {

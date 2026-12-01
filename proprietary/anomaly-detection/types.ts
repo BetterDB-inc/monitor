@@ -439,7 +439,11 @@ export interface AnomalyEventSink {
 export const ANOMALY_WEBHOOK_SINK = 'ANOMALY_WEBHOOK_SINK';
 
 export interface AnomalyWebhookSink {
-  dispatchAnomalyWebhook(anomaly: StoredAnomalyEvent): Promise<void>;
+  /**
+   * `alsoScopedTo` lists the other connections of the cluster for an alert that
+   * one connection raises for all of them. Their scoped webhooks receive it too.
+   */
+  dispatchAnomalyWebhook(anomaly: StoredAnomalyEvent, alsoScopedTo?: readonly string[]): Promise<void>;
   dispatchSequenceWebhook(group: CorrelatedAnomalyGroup): Promise<void>;
 }
 
