@@ -19,6 +19,8 @@ import {
   jobNamesOf,
   matchesJob,
   REBALANCE_FOLLOW_MS,
+  REBALANCE_HISTORY_DEFAULT_LIMIT,
+  REBALANCE_HISTORY_MAX_LIMIT,
   REBALANCE_JOB_LISTING_GRACE_MS,
   REBALANCE_RUN_KEPT_MS,
   withOutcome,
@@ -180,6 +182,8 @@ const OPEN_RUN_STATES = new Set(['approved', 'running', 'verifying']);
 const FALLBACK_FOLLOW_MS = 2 * REBALANCE_FOLLOW_MS;
 const TERMINAL_ACTION = new Set(['succeeded', 'failed', 'aborted', 'expired']);
 const STORE_ATTEMPTS = 3;
+/** Upper bound on pages read for one history request; retention bounds it anyway. */
+const HISTORY_MAX_PAGES = 10;
 const BUDGET_TAKEN: PlacementBlocker = {
   kind: 'budget',
   scope: 'cluster',
@@ -1204,6 +1208,49 @@ export class PlacementRunner implements SlotMoveFollower {
       const entry =
         this.cache.get(seedId)?.get(action.id) ?? (await this.store.getPlacementAction(action.id));
       if (entry) views.push(actionRunView(entry.action, entry.steps));
+    }
+    return views.sort((a, b) => b.startedAt - a.startedAt);
+  }
+
+  /**
+   * Stored slot rebalances of the cluster that started at or after `since`, newest first.
+   * A read only: it does not follow the runs. The live list stays `followRuns`.
+   * An action a person approved is stored at approval and starts within PLACEMENT_APPROVED_START_MS
+   * or expires, so listing by creation from that much before `since` finds every start since `since`.
+   */
+  async historyRuns(
+    connectionId: string,
+    options: { since: number; limit?: number },
+  ): Promise<RebalanceRunView[]> {
+    const seedId = this.port.seedOf(connectionId);
+    const limit = Math.min(
+      Math.max(Math.floor(options.limit ?? REBALANCE_HISTORY_DEFAULT_LIMIT), 1),
+      REBALANCE_HISTORY_MAX_LIMIT,
+    );
+    const views: RebalanceRunView[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < HISTORY_MAX_PAGES && views.length < limit; page += 1) {
+      const { items, nextCursor } = await this.store.listPlacementActions(seedId, {
+        from: options.since - PLACEMENT_APPROVED_START_MS,
+        cursor,
+        limit: REBALANCE_HISTORY_MAX_LIMIT,
+      });
+      for (const action of items) {
+        if (
+          action.kind !== 'spread' ||
+          action.startedAt === null ||
+          action.startedAt < options.since
+        ) {
+          continue;
+        }
+        const entry =
+          this.cache.get(seedId)?.get(action.id) ??
+          (await this.store.getPlacementAction(action.id));
+        if (entry) views.push(actionRunView(entry.action, entry.steps));
+        if (views.length >= limit) break;
+      }
+      if (!nextCursor) break;
+      cursor = nextCursor;
     }
     return views.sort((a, b) => b.startedAt - a.startedAt);
   }

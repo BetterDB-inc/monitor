@@ -16,6 +16,14 @@ export const REBALANCE_OUTCOME_WAIT_MS = 10 * 60_000;
 export const REBALANCE_RUN_KEPT_MS = 60 * 60_000;
 export const REBALANCE_FOLLOW_MS = 5_000;
 export const REBALANCE_CANCEL_PENDING_MS = 10_000;
+/**
+ * Default look-back of `GET /anomaly/slot-rebalance?history=true`. Placement actions are kept at
+ * least this long (`slotCooldownDays` and `noReturnDays` default to 7).
+ */
+export const REBALANCE_HISTORY_DEFAULT_MS = 7 * 24 * 60 * 60_000;
+export const REBALANCE_HISTORY_DEFAULT_LIMIT = 50;
+/** Same as the page cap of `listPlacementActions` (`placementPageLimit`). */
+export const REBALANCE_HISTORY_MAX_LIMIT = 200;
 
 export type RebalanceRecheckFailure =
   | 'slots_moved'

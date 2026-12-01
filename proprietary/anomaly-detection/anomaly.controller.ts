@@ -39,7 +39,11 @@ import { ReplicaDivergenceHistory } from './replication-divergence-detector';
 import { ServedHotShardDetail } from './hot-shard-detector';
 import { TopologyDivergenceReport } from './topology-divergence-report';
 import { TopologyDisagreementReport, TopologyFullCheckView } from './topology-full-check';
-import { type RebalanceRunView, parseConfirmedMoves } from './slot-rebalance-run';
+import {
+  type RebalanceRunView,
+  REBALANCE_HISTORY_DEFAULT_MS,
+  parseConfirmedMoves,
+} from './slot-rebalance-run';
 import type { RequestWithActor } from '../../apps/api/src/auth/guards/actor.guard';
 import { LicenseGuard, RequiresFeature, Feature } from '@proprietary/licenses';
 import { ConnectionId, CONNECTION_ID_HEADER } from '../../apps/api/src/common/decorators';
@@ -238,15 +242,36 @@ export class AnomalyController {
   @Get('slot-rebalance')
   @UseGuards(LicenseGuard)
   @RequiresFeature(Feature.ANOMALY_DETECTION)
-  @ApiOperation({ summary: 'Slot rebalances of the cluster that are open or ended in the last hour' })
+  @ApiOperation({
+    summary: 'Slot rebalances of the cluster that are open or ended in the last hour',
+    description:
+      'With history=true, the stored slot rebalances that started at or after `since` ' +
+      '(default: the last 7 days), newest first, at most `limit` (default 50, at most 200).',
+  })
   @ApiHeader({ name: CONNECTION_ID_HEADER, required: true, description: 'Connection ID of the cluster' })
   async getRebalanceRuns(
     @ConnectionId({ required: true }) connectionId: string,
     @Req() request: RequestWithActor,
+    @Query('history') history?: string,
+    @Query('since') since?: string,
+    @Query('limit') limit?: string,
   ): Promise<RebalanceRunView[]> {
-    const runs = await this.runner.followRuns(connectionId);
+    const runs =
+      history === 'true'
+        ? await this.runner.historyRuns(connectionId, {
+            since: this.historySince(since),
+            limit: parseOptionalInt(limit, 'limit'),
+          })
+        : await this.runner.followRuns(connectionId);
     if (request.actor?.role === 'admin') return runs;
     return runs.map((run) => ({ ...run, startedBy: { ...run.startedBy, email: null } }));
+  }
+
+  private historySince(since: string | undefined): number {
+    const parsed = parseOptionalInt(since, 'since');
+    if (parsed === undefined) return Date.now() - REBALANCE_HISTORY_DEFAULT_MS;
+    if (parsed < 0) throw new BadRequestException('since must not be negative');
+    return parsed;
   }
 
   @Post('slot-rebalance/cancel')
