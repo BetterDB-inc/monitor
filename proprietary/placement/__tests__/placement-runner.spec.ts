@@ -2127,6 +2127,49 @@ describe('PlacementRunner', () => {
         expect(port.cancels).toEqual(['src']);
       });
 
+      it('tries a refused cancel again on time when the wall clock steps back', async () => {
+        let calls = 0;
+        port.cancelSlotMigrations = async (_connectionId, source) => {
+          port.cancels.push(source.id);
+          calls += 1;
+          return calls === 1
+            ? { status: 'not_sent', message: 'The connection was lost.' }
+            : { status: 'sent' };
+        };
+        port.pings.set('t1', 200);
+
+        await guardFor(6);
+        expect(port.cancels).toEqual(['src']);
+        wallShift = -60 * 60_000;
+        await guardFor(5);
+
+        expect(port.cancels).toEqual(['src', 'src']);
+      });
+
+      it('warns about skipped rounds on time when the wall clock steps back', async () => {
+        for (let second = 0; second < 12; second += 1) lagged.add(now + second * 1_000);
+
+        await guardFor(2);
+        wallShift = -60 * 60_000;
+        await guardFor(5);
+
+        expect(warnings.filter((each) => each.includes('skipped'))).toHaveLength(1);
+      });
+
+      it('keeps counted rounds that the wall clock brings closer apart when it steps back', async () => {
+        port.pings.set('t1', 200);
+        for (let second = 0; second < 12; second += 1) {
+          if (second % 3 !== 0) lagged.add(now + second * 1_000);
+        }
+
+        await guardFor(3);
+        wallShift = -60 * 60_000;
+        await guardFor(5);
+
+        expect(port.cancels).toEqual([]);
+        expect(warnings.filter((each) => each.includes('skipped'))).toHaveLength(1);
+      });
+
       it('sends no PING in a round that started late', async () => {
         await guardFor(1);
         const before = port.pinged.length;
