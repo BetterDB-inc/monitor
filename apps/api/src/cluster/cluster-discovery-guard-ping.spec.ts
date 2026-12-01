@@ -334,6 +334,38 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
     expect(errors).toHaveBeenCalledTimes(2);
   });
 
+  describe('logging failed discoveries', () => {
+    let errors: jest.SpyInstance;
+    const failOnce = async () => {
+      service.forgetTopology('seed');
+      adapter.getClusterNodes.mockRejectedValueOnce(new Error('seed is down'));
+      await expect(service.discoverNodes('seed')).rejects.toThrow('seed is down');
+    };
+
+    beforeEach(() => {
+      errors = jest
+        .spyOn((service as unknown as { logger: { error: () => void } }).logger, 'error')
+        .mockImplementation();
+    });
+
+    it('logs the next failure again after a discovery succeeds', async () => {
+      await failOnce();
+      service.forgetTopology('seed');
+      await service.discoverNodes('seed');
+      await failOnce();
+
+      expect(errors).toHaveBeenCalledTimes(2);
+    });
+
+    it('logs the next failure again after the connection is released', async () => {
+      await failOnce();
+      await service.releaseConnection('seed');
+      await failOnce();
+
+      expect(errors).toHaveBeenCalledTimes(2);
+    });
+  });
+
   it('keeps one PING client per node and closes it once the guard stops watching the node', async () => {
     await service.pingNodeAlone(NODE_ID, 'seed', 500);
     await service.pingNodeAlone(NODE_ID, 'seed', 500);

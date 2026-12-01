@@ -188,6 +188,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
       try {
         const client = this.connectionRegistry.get(ownerId);
         const [clusterNodes, shards] = await Promise.all([client.getClusterNodes(), readClusterShards(client)]);
+        this.discoveryFailureLoggedAt.delete(cacheKey);
         const nodes = withConfiguredZones(
           withShardMetadata(clusterNodes, shards),
           this.connectionRegistry.getNodeAvailabilityZones(ownerId),
@@ -1143,6 +1144,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     }
     this.discoveryCacheByConnection.delete(connectionId);
     this.discoveryInFlight.delete(connectionId);
+    this.discoveryFailureLoggedAt.delete(connectionId);
     this.releaseOwnNodeClient(connectionId);
     await Promise.allSettled(owned.map(([, connection]) => this.closeNodeClient(connection.client)));
   }
