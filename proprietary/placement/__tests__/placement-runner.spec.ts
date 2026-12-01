@@ -2106,6 +2106,20 @@ describe('PlacementRunner', () => {
         ]);
       });
 
+      it('warns when lag leaves its counted rounds too far apart to trip on', async () => {
+        port.pings.set('t1', 200);
+        for (let second = 0; second < 12; second += 1) {
+          if (second % 3 !== 0) lagged.add(now + second * 1_000);
+        }
+
+        await guardFor(12);
+
+        expect(port.cancels).toEqual([]);
+        expect(warnings.filter((each) => each.includes('skipped'))).toEqual([
+          'The placement guard skipped its PING rounds for 5 seconds: the event loop was held up by more than 100 ms.',
+        ]);
+      });
+
       it('does not count a round with event-loop lag over 100 ms as in time either', async () => {
         port.pings.set('t1', 200);
         await guardFor(3);
