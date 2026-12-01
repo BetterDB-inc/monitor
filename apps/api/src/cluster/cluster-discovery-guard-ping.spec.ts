@@ -350,6 +350,57 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
     expect(adapter.getClusterNodes).toHaveBeenCalledTimes(3);
   });
 
+  describe('restarting the address recheck backoff', () => {
+    let pingAt: (at: number) => Promise<void>;
+    let seedUp: () => void;
+
+    beforeEach(async () => {
+      jest
+        .spyOn((service as unknown as { logger: { error: () => void } }).logger, 'error')
+        .mockImplementation();
+      const nodes = await adapter.getClusterNodes();
+      seedUp = () => adapter.getClusterNodes.mockResolvedValue(nodes);
+      expect(await service.pingNodeAlone(NODE_ID, 'seed', 500)).toEqual(expect.any(Number));
+      seedDown();
+      adapter.getClusterNodes.mockClear();
+      const start = Date.now();
+      const clock = jest.spyOn(Date, 'now').mockReturnValue(start);
+      pingAt = async (at: number) => {
+        clock.mockReturnValue(start + at);
+        await service.pingNodeAlone(NODE_ID, 'seed', 500);
+        await wait(10);
+      };
+      await pingAt(0);
+      await pingAt(1_100);
+      expect(adapter.getClusterNodes).toHaveBeenCalledTimes(2);
+    });
+
+    it('starts again from one second after a recheck succeeds', async () => {
+      seedUp();
+      await pingAt(3_200);
+      expect(adapter.getClusterNodes).toHaveBeenCalledTimes(3);
+      seedDown();
+      await pingAt(3_300);
+      expect(adapter.getClusterNodes).toHaveBeenCalledTimes(4);
+
+      await pingAt(4_400);
+
+      expect(adapter.getClusterNodes).toHaveBeenCalledTimes(5);
+    });
+
+    it('starts again when the connection is released', async () => {
+      await service.releaseConnection('seed');
+      seedUp();
+      await pingAt(1_200);
+      const reads = adapter.getClusterNodes.mock.calls.length;
+      seedDown();
+
+      await pingAt(1_300);
+
+      expect(adapter.getClusterNodes).toHaveBeenCalledTimes(reads + 1);
+    });
+  });
+
   it('logs a failed rediscovery at most once a minute', async () => {
     const errors = jest
       .spyOn((service as unknown as { logger: { error: () => void } }).logger, 'error')
