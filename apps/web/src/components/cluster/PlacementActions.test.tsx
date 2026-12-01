@@ -190,6 +190,14 @@ async function show(
   return client;
 }
 
+const BLOCKED = {
+  allowed: false,
+  blockers: [
+    { kind: 'paused' as const, scope: 'cluster' as const, detail: 'Slot moves are paused.' },
+  ],
+  warnings: [],
+};
+
 const proposals = () => screen.findByRole('list', { name: 'Proposed slot moves' });
 
 async function openDialog(button: 'Approve' | 'Reject') {
@@ -269,6 +277,39 @@ describe('PlacementActions', () => {
     const dialog = await openDialog('Approve');
     expect(within(dialog).getByRole('list', { name: 'Warnings' })).toHaveTextContent(
       'Outside every maintenance window.',
+    );
+  });
+
+  it('holds Approve and says what the safety checks wait for while they block', async () => {
+    await show([action({ gate: BLOCKED })]);
+
+    const item = within(await proposals()).getByRole('listitem');
+    expect(item).toHaveTextContent('Waits for: Slot moves are paused.');
+    expect(within(item).getByRole('button', { name: 'Approve' })).toBeDisabled();
+    expect(within(item).getByRole('button', { name: 'Reject' })).toBeEnabled();
+  });
+
+  it('holds the approval in an open dialog once the safety checks block', async () => {
+    const client = await show([action()]);
+    await openDialog('Approve');
+
+    api.listActions.mockResolvedValue({ items: [action({ gate: BLOCKED })], nextCursor: null });
+    await act(async () => {
+      await client.invalidateQueries();
+    });
+
+    const dialog = screen.getByRole('dialog');
+    await waitFor(() => expect(dialog).toHaveTextContent('Waits for: Slot moves are paused.'));
+    expect(within(dialog).getByRole('button', { name: 'Approve' })).toBeDisabled();
+  });
+
+  it('says an approval starts the moves now or leaves the proposal open', async () => {
+    await show([action()]);
+
+    const dialog = await openDialog('Approve');
+
+    expect(dialog).toHaveTextContent(
+      'BetterDB starts these moves now if the safety checks still allow them. Otherwise the proposal stays open. Slots that move stay on their target.',
     );
   });
 

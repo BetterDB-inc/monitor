@@ -118,6 +118,12 @@ function gateWarnings(action: PlacementActionView): PlacementBlocker[] {
   return action.gate?.warnings ?? [];
 }
 
+function waitsFor(action: PlacementActionView): string | null {
+  const blockers = action.gate?.blockers ?? [];
+  if (blockers.length === 0) return null;
+  return `Waits for: ${blockers.map((blocker) => blocker.detail).join(' ')}`;
+}
+
 type Decision = 'approve' | 'reject';
 
 const DECISION_COPY: Record<
@@ -127,7 +133,7 @@ const DECISION_COPY: Record<
   approve: {
     title: 'Approve this slot move?',
     description:
-      'BetterDB starts these moves once the safety checks allow it. Slots that move stay on their target.',
+      'BetterDB starts these moves now if the safety checks still allow them. Otherwise the proposal stays open. Slots that move stay on their target.',
     confirm: 'Approve',
     sending: 'Approving…',
   },
@@ -160,6 +166,7 @@ function DecisionDialog({
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const copy = DECISION_COPY[decision];
+  const held = decision === 'approve' ? waitsFor(action) : null;
   const unwatched = unwatchedNodes(plan, nodes);
   const warnings = [
     ...plan.warnings.map((warning) => ({
@@ -201,6 +208,7 @@ function DecisionDialog({
             ))}
           </ul>
           {projected(action, plan) && <p>{projected(action, plan)}</p>}
+          {held && <p className="text-yellow-600 dark:text-yellow-500">{held}</p>}
           <div className="space-y-1">
             <p className="font-medium">Warnings</p>
             {warnings.length === 0 ? (
@@ -256,7 +264,7 @@ function DecisionDialog({
             </Button>
             <Button
               variant={decision === 'reject' ? 'destructive' : 'default'}
-              disabled={sending}
+              disabled={sending || held !== null}
               onClick={confirm}
             >
               {sending ? copy.sending : copy.confirm}
@@ -377,6 +385,10 @@ export function PlacementActions({
   });
   const proposed = withPlans.filter(({ action }) => action.state === 'proposed');
   const runs = withPlans.filter(({ action }) => action.state !== 'proposed');
+  const shown =
+    open && open.kind !== 'cancel'
+      ? { ...open, ...withPlans.find(({ action }) => action.id === open.action.id) }
+      : null;
   return (
     <div className="space-y-3">
       <PauseControl connectionId={connectionId} pausedAt={pausedAt} />
@@ -400,9 +412,16 @@ export function PlacementActions({
                 <p className="text-muted-foreground">{projected(action, plan)}</p>
               )}
               <p className="text-muted-foreground">{expiry(action)}</p>
+              {waitsFor(action) && (
+                <p className="text-yellow-600 dark:text-yellow-500">{waitsFor(action)}</p>
+              )}
               {canMutate && (
                 <div className="flex gap-2">
-                  <Button size="sm" onClick={() => setOpen({ kind: 'approve', action, plan })}>
+                  <Button
+                    size="sm"
+                    disabled={waitsFor(action) !== null}
+                    onClick={() => setOpen({ kind: 'approve', action, plan })}
+                  >
                     Approve
                   </Button>
                   <Button
@@ -437,15 +456,15 @@ export function PlacementActions({
           ))}
         </ul>
       )}
-      {open && open.kind !== 'cancel' && (
+      {shown && (
         <DecisionDialog
-          key={`${open.kind} ${open.action.id}`}
-          action={open.action}
-          plan={open.plan}
-          decision={open.kind}
+          key={`${shown.kind} ${shown.action.id}`}
+          action={shown.action}
+          plan={shown.plan}
+          decision={shown.kind}
           nodes={nodes}
           settings={settings}
-          onConfirm={() => (open.kind === 'approve' ? approve : reject)(open.action)}
+          onConfirm={() => (shown.kind === 'approve' ? approve : reject)(shown.action)}
           onClose={() => setOpen(null)}
         />
       )}
