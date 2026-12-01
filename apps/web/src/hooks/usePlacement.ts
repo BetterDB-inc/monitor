@@ -105,16 +105,32 @@ export function usePlacement(connectionId: string | undefined, enabled = true) {
   };
 }
 
+const OPEN_ACTION_PAGES = 10;
+
+export async function listOpenActions(
+  connectionId: string,
+  signal?: AbortSignal,
+): Promise<PlacementActionPage> {
+  const items: PlacementAction[] = [];
+  let cursor: string | null = null;
+  for (let page = 0; page < OPEN_ACTION_PAGES; page += 1) {
+    const read: PlacementActionPage = await placementApi.listActions(
+      connectionId,
+      { states: [...PLACEMENT_OPEN_STATES], ...(cursor ? { cursor } : {}) },
+      signal,
+    );
+    items.push(...read.items);
+    cursor = read.nextCursor;
+    if (!cursor) break;
+  }
+  return { items, nextCursor: cursor };
+}
+
 export function usePlacementActions(connectionId: string | undefined, enabled = true) {
   const queryClient = useQueryClient();
   const active = enabled && !!connectionId;
   const { data, error } = usePolling<PlacementActionPage>({
-    fetcher: (signal) =>
-      placementApi.listActions(
-        connectionId as string,
-        { states: [...PLACEMENT_OPEN_STATES] },
-        signal,
-      ),
+    fetcher: (signal) => listOpenActions(connectionId as string, signal),
     interval: POLL_INTERVAL_MS,
     enabled: active,
     queryKey: placementActionsQueryKey(connectionId),

@@ -9,6 +9,7 @@ import {
 } from '@betterdb/shared';
 import { ApiError } from '../api/client';
 import {
+  listOpenActions,
   placementActionsQueryKey,
   placementQueryKey,
   usePlacement,
@@ -20,6 +21,7 @@ const mocks = vi.hoisted(() => ({
   setPolicy: vi.fn(),
   approveAction: vi.fn(),
   pause: vi.fn(),
+  listActions: vi.fn(),
 }));
 
 vi.mock('../api/placement', () => ({
@@ -27,7 +29,7 @@ vi.mock('../api/placement', () => ({
     get: vi.fn(),
     setMode: vi.fn(),
     setPolicy: mocks.setPolicy,
-    listActions: vi.fn(),
+    listActions: mocks.listActions,
     approveAction: mocks.approveAction,
     rejectAction: vi.fn(),
     cancelAction: vi.fn(),
@@ -127,6 +129,48 @@ describe('usePlacementActions', () => {
     expect(invalidate).not.toHaveBeenCalledWith({
       queryKey: placementActionsQueryKey('conn-a'),
     });
+  });
+});
+
+describe('listOpenActions', () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  const open = (id: string) => ({ id }) as PlacementAction;
+
+  it('reads one page when the first answers without a cursor', async () => {
+    mocks.listActions.mockResolvedValueOnce({ items: [open('a1')], nextCursor: null });
+
+    await expect(listOpenActions('conn-a')).resolves.toEqual({
+      items: [open('a1')],
+      nextCursor: null,
+    });
+    expect(mocks.listActions).toHaveBeenCalledTimes(1);
+  });
+
+  it('follows the cursor and joins the pages', async () => {
+    mocks.listActions
+      .mockResolvedValueOnce({ items: [open('a1'), open('a2')], nextCursor: 'c1' })
+      .mockResolvedValueOnce({ items: [open('a3')], nextCursor: null });
+
+    await expect(listOpenActions('conn-a')).resolves.toEqual({
+      items: [open('a1'), open('a2'), open('a3')],
+      nextCursor: null,
+    });
+    expect(mocks.listActions).toHaveBeenLastCalledWith(
+      'conn-a',
+      expect.objectContaining({ cursor: 'c1' }),
+      undefined,
+    );
+  });
+
+  it('stops after 10 pages', async () => {
+    mocks.listActions.mockImplementation(async () => ({ items: [open('a')], nextCursor: 'more' }));
+
+    const page = await listOpenActions('conn-a');
+
+    expect(mocks.listActions).toHaveBeenCalledTimes(10);
+    expect(page.items).toHaveLength(10);
+    expect(page.nextCursor).toBe('more');
   });
 });
 
