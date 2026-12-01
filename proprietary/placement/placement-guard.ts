@@ -113,8 +113,8 @@ export class PingWindow {
     this.samples.set(nodeId, kept);
   }
 
-  tripped(nodeId: string, thresholdMs: number, now: number): boolean {
-    const samples = this.samples.get(nodeId) ?? [];
+  tripped(nodeId: string, thresholdMs: number, now: number, from = -Infinity): boolean {
+    const samples = (this.samples.get(nodeId) ?? []).filter((sample) => sample.at >= from);
     const over = (sample: PingSample) => sample.rttMs === null || sample.rttMs > thresholdMs;
     const last = samples.at(-1);
     if (!last || !over(last) || now - last.at > PLACEMENT_GUARD_MAX_GAP_MS) return false;

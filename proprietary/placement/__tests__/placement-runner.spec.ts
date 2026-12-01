@@ -2256,16 +2256,20 @@ describe('PlacementRunner', () => {
 
       const flush = () => new Promise((resolve) => setImmediate(resolve));
 
-      const replyInTurn = async (base: number, rounds: Array<[number, number, number]>) => {
+      const replyInTurn = async (
+        base: number,
+        rounds: Array<[number, number, number] | [number, number, number, number]>,
+      ) => {
         const replies = new Map<string, (rtt: number) => void>();
         port.pingNode = (_connectionId, nodeId) => {
           port.pinged.push(nodeId);
           return new Promise((resolve) => replies.set(nodeId, resolve));
         };
-        for (const [offset, t1Rtt, srcLag] of rounds) {
+        for (const [offset, t1Rtt, srcLag, t1Delay = 0] of rounds) {
           now = base + offset;
           const round = one.guard();
           for (let i = 0; i < 50 && replies.size < 2; i += 1) await flush();
+          now += t1Delay;
           replies.get('t1')?.(t1Rtt);
           await flush();
           now += srcLag;
@@ -2286,6 +2290,73 @@ describe('PlacementRunner', () => {
 
         expect(port.cancels).toEqual([]);
         expect(port.tripped).toEqual([]);
+      });
+
+      it('breaks the streak on a gap over 2.5 s between replies when the rounds start closer', async () => {
+        await replyInTurn(now, [
+          [0, 800, 0, 800],
+          [1_000, 800, 0, 2_400],
+          [3_400, 800, 0, 800],
+          [5_000, 800, 0, 800],
+        ]);
+
+        expect(port.cancels).toEqual([]);
+        expect(port.tripped).toEqual([]);
+      });
+
+      it('does not count the PINGs of an ended action towards a trip of the next one', async () => {
+        port.pings.set('t1', 200);
+        await guardFor(4);
+        expect(port.tripped).toEqual([]);
+        await one.cancelSource('seed-a', 'src', ACTOR);
+        port.report = empty();
+        await one.followRuns('seed-a');
+        expect((await store.getPlacementAction('action-1'))?.action.state).toBe('aborted');
+        await one.run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+        port.report = {
+          jobViews: [
+            { jobName: 'job-2', sourceNodeId: 'src', targetNodeId: 't1', slotRange: '0-9' },
+          ],
+          finishedJobs: [],
+          failed: [],
+        };
+        await one.followRuns('seed-a');
+        expect((await store.getPlacementAction('action-2'))?.steps[0]?.state).toBe('running');
+        now += 1_000;
+
+        await one.guard();
+
+        expect(port.tripped).toEqual([]);
+        expect(port.cancels).toEqual(['src']);
+        expect((await store.getPlacementAction('action-2'))?.action.state).toBe('running');
+      });
+
+      it('sends the cancel without waiting for the guard event to be stored', async () => {
+        let release: () => void = () => undefined;
+        let held = 0;
+        const raise = port.placementGuardTripped.bind(port);
+        port.placementGuardTripped = async (connectionId, action, message) => {
+          held += 1;
+          await new Promise<void>((resolve) => (release = resolve));
+          await raise(connectionId, action, message);
+        };
+        port.pings.set('t1', 200);
+        await guardFor(5);
+
+        const round = await Promise.race([
+          one.guard().then(() => 'sampled'),
+          new Promise((resolve) => setTimeout(() => resolve('stuck'), 200)),
+        ]);
+
+        expect(round).toBe('sampled');
+        expect(port.cancels).toEqual(['src']);
+        expect(held).toBe(1);
+        now += 6_000;
+        await one.guard();
+        expect(held).toBe(1);
+        release();
+        await one.stop();
+        expect(port.tripped).toHaveLength(1);
       });
 
       it('still trips on slow replies that come back once a second', async () => {
@@ -2394,11 +2465,11 @@ describe('PlacementRunner', () => {
           expect(round).toBe('sampled');
         }
 
-        expect(port.cancels).toEqual(['t3']);
+        expect(port.cancels).toEqual(['src', 't3']);
         expect(held).toBe(1);
         release();
         await first;
-        expect(port.cancels).toEqual(['t3', 'src']);
+        expect(port.cancels).toEqual(['src', 't3']);
       });
 
       it('waits on stop for a trip handler in flight', async () => {
@@ -2564,6 +2635,32 @@ describe('PlacementRunner', () => {
           expect(stored?.action.state).toBe('running');
           expect(stored?.steps.map((step) => step.state)).toEqual(['done', 'done', 'running']);
           expect(port.sends.map((sent) => sent.targetNodeId)).toEqual(['t1', 't3']);
+        });
+
+        it('cancels nothing when a retried write finds the step ended and the next not sent', async () => {
+          port.pings.set('t1', 200);
+          await guardFor(5);
+          const transition = store.transitionPlacementAction.bind(store);
+          let swapped = false;
+          store.transitionPlacementAction = async (...args) => {
+            if (!swapped && args[2].gateDecisions?.at(-1)?.tripped) {
+              swapped = true;
+              finishStep('t1', [[0, 9]]);
+              await one.followRuns('seed-a');
+              return null;
+            }
+            return transition(...args);
+          };
+
+          await guardFor(1);
+
+          const stored = await store.getPlacementAction('action-1');
+          expect(swapped).toBe(true);
+          expect(stored?.action.gateDecisions.some((decision) => decision.tripped)).toBe(false);
+          expect(stored?.action.state).toBe('running');
+          expect(stored?.steps.map((step) => step.state)).toEqual(['done', 'planned', 'planned']);
+          expect(port.cancels).toEqual([]);
+          expect(audits.filter((each) => each.action === 'placement.action.abort')).toEqual([]);
         });
 
         it('stores no trip on a retried write once the next step has started', async () => {

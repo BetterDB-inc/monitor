@@ -335,6 +335,8 @@ export class PlacementRunner implements SlotMoveFollower {
   private readonly pings = new PingWindow();
   private readonly trips = new Map<string, { at: number; attempts: number }>();
   private readonly tripHandlers = new Map<string, Promise<void>>();
+  private readonly guardEvents = new Set<Promise<void>>();
+  private readonly guardedSince = new Map<string, { step: string; at: number }>();
   private stopped = false;
   private readonly unsavedEvents = new Map<string, string>();
   private proposer: (() => Promise<void>) | null = null;
@@ -1614,6 +1616,7 @@ export class PlacementRunner implements SlotMoveFollower {
     this.stopped = true;
     await Promise.all([this.ticking, this.guarding]);
     await Promise.all(this.tripHandlers.values());
+    await Promise.all(this.guardEvents);
     this.port.keepPingClients([]);
   }
 
@@ -1649,8 +1652,13 @@ export class PlacementRunner implements SlotMoveFollower {
     );
     this.pings.keepOnly(pinged.map(({ connectionId, nodeId }) => `${connectionId} ${nodeId}`));
     this.port.keepPingClients(pinged);
+    const unwatched = (actionId: string) =>
+      !watched.some(({ entry }) => entry.action.id === actionId);
     for (const actionId of [...this.trips.keys()]) {
-      if (!watched.some(({ entry }) => entry.action.id === actionId)) this.trips.delete(actionId);
+      if (unwatched(actionId)) this.trips.delete(actionId);
+    }
+    for (const actionId of [...this.guardedSince.keys()]) {
+      if (unwatched(actionId)) this.guardedSince.delete(actionId);
     }
     const handlers = await Promise.all(
       watched.map(({ entry, step, nodes }) => this.guardStep(entry, step, nodes, now)),
@@ -1674,6 +1682,14 @@ export class PlacementRunner implements SlotMoveFollower {
       ),
     );
     if (this.stopped) return null;
+    const id = entry.action.id;
+    const stepKey = `${step.index} ${step.claimOrder} ${step.sendingAt}`;
+    let since = this.guardedSince.get(id);
+    if (since?.step !== stepKey) {
+      since = { step: stepKey, at: now };
+      this.guardedSince.set(id, since);
+    }
+    const from = Math.max(step.sendingAt ?? since.at, since.at);
     let slow: { node: GuardedNode; thresholdMs: number } | undefined;
     let allFast = true;
     nodes.forEach((node, index) => {
@@ -1682,9 +1698,8 @@ export class PlacementRunner implements SlotMoveFollower {
       this.pings.add(key, at, rtt);
       const thresholdMs = guardThresholdMs(entry.action.settingsSnapshot, node.p50Ms);
       if (rtt === null || rtt > thresholdMs) allFast = false;
-      if (!slow && this.pings.tripped(key, thresholdMs, at)) slow = { node, thresholdMs };
+      if (!slow && this.pings.tripped(key, thresholdMs, at, from)) slow = { node, thresholdMs };
     });
-    const id = entry.action.id;
     if (allFast) this.trips.delete(id);
     if (!slow) return null;
     const last = this.trips.get(id);
@@ -1737,12 +1752,10 @@ export class PlacementRunner implements SlotMoveFollower {
     };
     const before = live.action.gateDecisions.length;
     const decided = await this.recordGate(live, step.index, gate, now, { tripped: true }, step);
+    if (!stillLive(decided, step)) return;
     const written = decided.action.gateDecisions.at(-1);
     if (decided.action.gateDecisions.length > before && written?.tripped && written.at === now) {
-      await this.port.placementGuardTripped(seedId, decided.action, detail).catch((err) => {
-        this.warn(`Could not raise the guard event of placement action ${id}: ${errorText(err)}`);
-      });
-      await this.closeIfEnded(id);
+      this.raiseGuardEvent(seedId, decided.action, detail);
     }
     const sourceShardId = live.action.sourceShardId;
     const found: { entry?: Entry; step?: PlacementStep } = {};
@@ -1765,6 +1778,21 @@ export class PlacementRunner implements SlotMoveFollower {
       return;
     }
     await this.cancelPlanned(this.withAction(current, pending), NOT_SENT.aborted);
+  }
+
+  private raiseGuardEvent(seedId: string, action: PlacementAction, detail: string): void {
+    const raised = this.port
+      .placementGuardTripped(seedId, action, detail)
+      .catch((err) => {
+        this.warn(
+          `Could not raise the guard event of placement action ${action.id}: ${errorText(err)}`,
+        );
+      })
+      .then(() => this.closeIfEnded(action.id))
+      .finally(() => {
+        this.guardEvents.delete(raised);
+      });
+    this.guardEvents.add(raised);
   }
 
   private async tickOnce(): Promise<void> {
