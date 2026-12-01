@@ -43,6 +43,7 @@ import {
   PLACEMENT_APPROVED_START_MS,
   PLACEMENT_BUDGET_WINDOW_MS,
   PLACEMENT_PROPOSAL_NOT_SENT,
+  PLACEMENT_PROPOSAL_PLAN_CHANGED,
   PLACEMENT_PROPOSAL_TIMED_OUT,
   PLACEMENT_PROPOSAL_TTL_MS,
   recoverStep,
@@ -786,6 +787,9 @@ export class PlacementRunner implements SlotMoveFollower {
       const prepared = await this.port.prepareSlotMove(seedId, proposal.sourceShardId, confirmed, {
         part: true,
       });
+      if (prepared.status === 'changed' && prepared.reason === 'plan_changed') {
+        await this.expire(read, PLACEMENT_PROPOSAL_PLAN_CHANGED);
+      }
       if (prepared.status !== 'ready') return prepared;
       const { bytesPerKey } = prepared;
       if (bytesPerKey === null) {
@@ -839,10 +843,10 @@ export class PlacementRunner implements SlotMoveFollower {
     }
   }
 
-  private async expireProposal(read: Entry): Promise<PlacementApproveResult> {
+  private async expire(read: Entry, message: string): Promise<void> {
     const expired = await this.store.transitionPlacementAction(read.action.id, ['proposed'], {
       state: 'expired',
-      message: PLACEMENT_PROPOSAL_TIMED_OUT,
+      message,
     });
     if (expired) {
       await this.cancelPlanned(
@@ -850,6 +854,10 @@ export class PlacementRunner implements SlotMoveFollower {
         PLACEMENT_PROPOSAL_NOT_SENT,
       );
     }
+  }
+
+  private async expireProposal(read: Entry): Promise<PlacementApproveResult> {
+    await this.expire(read, PLACEMENT_PROPOSAL_TIMED_OUT);
     const current = await this.store.getPlacementAction(read.action.id);
     return current
       ? { status: 'not_proposed', state: current.action.state }

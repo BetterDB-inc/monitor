@@ -17,6 +17,7 @@ import { median } from '../latency-regression/regression-detector';
 import { rangeKey } from '../anomaly-detection/slot-rebalance-run';
 import {
   PLACEMENT_PROPOSAL_NOT_SENT,
+  PLACEMENT_PROPOSAL_PLAN_CHANGED,
   PLACEMENT_PROPOSAL_TIMED_OUT,
   PLACEMENT_PROPOSAL_TTL_MS,
   stepsOf,
@@ -55,7 +56,6 @@ export interface PlacementProposerDeps {
   warn?: (message: string) => void;
 }
 
-const PLAN_CHANGED = 'The plan changed before it was approved.';
 const LEFT_APPROVE = 'The cluster left Approve mode.';
 const SLACK = 1e-6;
 
@@ -231,7 +231,7 @@ export class PlacementProposer {
       const existing = open.find((action) => action.sourceShardId === plan.sourceShardId);
       if (existing) {
         if (sameMoveSet(sized.plan, existing) || !this.made.has(existing.id)) continue;
-        if (!(await this.expire(existing, PLAN_CHANGED))) continue;
+        if (!(await this.expire(existing, PLACEMENT_PROPOSAL_PLAN_CHANGED))) continue;
         held.delete(plan.sourceShardId);
       }
       rejected ??= await this.rejectedSince(seedId, now);
