@@ -2495,6 +2495,25 @@ describe('PlacementService in Approve mode', () => {
     expect(runner.cancelAction).toHaveBeenCalledTimes(1);
   });
 
+  it('records who cancelled an action', async () => {
+    const { service, storage, runner, activity } = await approving();
+    await propose(storage);
+    runner.cancelAction.mockResolvedValue({ status: 'not_running' });
+
+    await service.cancelAction('seed', 'p1', request);
+
+    expect(activity.record).toHaveBeenCalledWith({
+      actor,
+      action: 'placement.action.cancel',
+      statusCode: 409,
+      ip: '10.9.9.9',
+      connectionId: 'seed',
+      targetType: 'placement_action',
+      targetId: 'p1',
+      details: { before: 3, projected: 1.2 },
+    });
+  });
+
   it('lists and reads the actions of the cluster only', async () => {
     const { service, storage } = await approving({ configs: withMember });
     await propose(storage, { id: 'p1' });

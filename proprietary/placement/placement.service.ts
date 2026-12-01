@@ -121,6 +121,15 @@ const REJECT_STATUS: Record<PlacementRejectResult['status'], number> = {
   not_proposed: 409,
 };
 
+const CANCEL_STATUS: Record<PlacementActionCancelResult['status'], number> = {
+  cancelling: 200,
+  not_found: 404,
+  not_running: 409,
+  foreign_job: 409,
+  blocked: 403,
+  refused: 502,
+};
+
 const NOT_APPROVE_MODE: PlacementBlocker = {
   kind: 'paused',
   scope: 'cluster',
@@ -718,7 +727,14 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   ): Promise<PlacementActionCancelResult> {
     const read = await this.getAction(connectionId, actionId);
     if (!read) return { status: 'not_found' };
-    return this.runner.cancelAction(actionId, request.actor);
+    const result = await this.runner.cancelAction(actionId, request.actor);
+    this.recordAction(
+      'placement.action.cancel',
+      CANCEL_STATUS[result.status],
+      read.action,
+      request,
+    );
+    return result;
   }
 
   async pause(connectionId: string, request: PlacementRequest): Promise<PlacementStatus> {
@@ -763,7 +779,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   }
 
   private recordAction(
-    name: 'placement.action.approve' | 'placement.action.reject',
+    name: 'placement.action.approve' | 'placement.action.reject' | 'placement.action.cancel',
     statusCode: number,
     action: PlacementAction,
     request: PlacementRequest,
