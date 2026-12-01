@@ -15,19 +15,45 @@ const nameOf = (command: string): string | undefined => command.split('\r\n')[2]
 
 const bulk = (text: string): string => `$${Buffer.byteLength(text)}\r\n${text}\r\n`;
 
+const closedPort = async (): Promise<number> => {
+  const probe = createServer();
+  await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve));
+  const { port } = probe.address() as AddressInfo;
+  await new Promise<void>((resolve) => probe.close(() => resolve()));
+  return port;
+};
+
+const clusterNode = (id: string, port: number) => ({
+  id,
+  address: `127.0.0.1:${port}`,
+  flags: ['master'],
+  master: '-',
+  pingSent: 0,
+  pongReceived: 1,
+  configEpoch: 1,
+  linkState: 'connected',
+  slots: [[0, 16383]],
+});
+
 describe('ClusterDiscoveryService PING clients of the placement guard', () => {
   const NODE_ID = 'guarded-node';
+  const DEAD_ID = 'dead-node';
   let server: Server;
   let sockets: Socket[];
+  let pings: Map<Socket, number>;
   let closes: { count: number };
-  let silent: boolean;
+  let pingDelayMs: number;
+  let infoMuted: boolean;
+  let adapter: { getClusterNodes: jest.Mock };
   let service: ClusterDiscoveryService;
 
   beforeEach(async () => {
     sockets = [];
+    pings = new Map();
     const counted = { count: 0 };
     closes = counted;
-    silent = false;
+    pingDelayMs = 0;
+    infoMuted = false;
     server = createServer((socket) => {
       sockets.push(socket);
       socket.on('error', () => undefined);
@@ -38,9 +64,11 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
         for (const command of commandsIn(chunk)) {
           const name = nameOf(command);
           if (name === 'PING') {
-            if (!silent) socket.write('+PONG\r\n');
+            pings.set(socket, (pings.get(socket) ?? 0) + 1);
+            if (pingDelayMs > 0) setTimeout(() => socket.write('+PONG\r\n'), pingDelayMs);
+            else socket.write('+PONG\r\n');
           } else if (name === 'INFO') {
-            socket.write(bulk('# Persistence\r\nloading:0\r\n'));
+            if (!infoMuted) socket.write(bulk('# Persistence\r\nloading:0\r\n'));
           } else {
             socket.write('+OK\r\n');
           }
@@ -49,25 +77,17 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     const { port } = server.address() as AddressInfo;
-    const adapter = {
-      getClusterNodes: jest.fn().mockResolvedValue([
-        {
-          id: NODE_ID,
-          address: `127.0.0.1:${port}`,
-          flags: ['master'],
-          master: '-',
-          pingSent: 0,
-          pongReceived: 1,
-          configEpoch: 1,
-          linkState: 'connected',
-          slots: [[0, 16383]],
-        },
-      ]),
+    const deadPort = await closedPort();
+    const seed = {
+      getClusterNodes: jest
+        .fn()
+        .mockResolvedValue([clusterNode(NODE_ID, port), clusterNode(DEAD_ID, deadPort)]),
       getClusterShards: jest.fn().mockResolvedValue([]),
       getClient: jest.fn().mockReturnValue({ options: { username: '', password: '' } }),
     };
+    adapter = seed;
     const registry = {
-      get: jest.fn().mockReturnValue(adapter),
+      get: jest.fn().mockReturnValue(seed),
       getDefaultId: jest.fn().mockReturnValue('seed'),
       getConfig: jest.fn().mockReturnValue({ id: 'seed', host: '127.0.0.1', port }),
       getNodeAvailabilityZones: jest.fn().mockReturnValue(undefined),
@@ -92,20 +112,87 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
-  it('times a PING on a client of its own and leaves the shared client open when it times out', async () => {
+  it('times a PING on a client of its own and keeps it, and the shared client, through a slow reply', async () => {
     const shared = await service.getNodeConnection(NODE_ID, 'seed');
     const dialed = sockets.length;
 
     expect(await service.pingNodeAlone(NODE_ID, 'seed', 500)).toEqual(expect.any(Number));
     expect(sockets).toHaveLength(dialed + 1);
-    silent = true;
+    pingDelayMs = 300;
     expect(await service.pingNodeAlone(NODE_ID, 'seed', 100)).toBeNull();
-    silent = false;
+    pingDelayMs = 0;
+    await wait(350);
 
     expect(shared.status).toBe('ready');
     expect(await shared.ping()).toBe('PONG');
     expect(await service.pingNodeAlone(NODE_ID, 'seed', 500)).toEqual(expect.any(Number));
-    expect(sockets).toHaveLength(dialed + 2);
+    expect(sockets).toHaveLength(dialed + 1);
+    expect(closes.count).toBe(0);
+  });
+
+  it('sends no second PING while the last one is unanswered, and counts the round as slow', async () => {
+    await service.pingNodeAlone(NODE_ID, 'seed', 500);
+    pingDelayMs = 300;
+
+    expect(await service.pingNodeAlone(NODE_ID, 'seed', 100)).toBeNull();
+    expect(await service.pingNodeAlone(NODE_ID, 'seed', 100)).toBeNull();
+    expect(pings.get(sockets[0])).toBe(2);
+
+    await wait(300);
+    pingDelayMs = 0;
+    expect(await service.pingNodeAlone(NODE_ID, 'seed', 500)).toEqual(expect.any(Number));
+    expect(pings.get(sockets[0])).toBe(3);
+  });
+
+  it('opens a new client once the connection drops', async () => {
+    expect(await service.pingNodeAlone(NODE_ID, 'seed', 500)).toEqual(expect.any(Number));
+    sockets[0].destroy();
+    await wait(50);
+
+    expect(await service.pingNodeAlone(NODE_ID, 'seed', 500)).toEqual(expect.any(Number));
+    expect(sockets).toHaveLength(2);
+  });
+
+  it('times the PING only, after the client is ready', async () => {
+    infoMuted = true;
+    const pinging = service.pingNodeAlone(NODE_ID, 'seed', 1_000);
+    await wait(300);
+    infoMuted = false;
+    sockets[0].write(bulk('# Persistence\r\nloading:0\r\n'));
+
+    const rtt = await pinging;
+    expect(rtt).toEqual(expect.any(Number));
+    expect(rtt).toBeLessThan(200);
+  });
+
+  it('keeps a client whose connect outlasts the PING, until its own connect budget runs out', async () => {
+    infoMuted = true;
+
+    expect(await service.pingNodeAlone(NODE_ID, 'seed', 100, 400)).toBeNull();
+    expect(await service.pingNodeAlone(NODE_ID, 'seed', 100, 400)).toBeNull();
+    expect(sockets).toHaveLength(1);
+    expect(closes.count).toBe(0);
+
+    await wait(300);
+    expect(await service.pingNodeAlone(NODE_ID, 'seed', 100, 400)).toBeNull();
+    await wait(50);
+    expect(closes.count).toBe(1);
+    expect(await service.pingNodeAlone(NODE_ID, 'seed', 100, 400)).toBeNull();
+    expect(sockets).toHaveLength(2);
+  });
+
+  it('counts a node that refuses the connection as slow', async () => {
+    expect(await service.pingNodeAlone(DEAD_ID, 'seed', 500)).toBeNull();
+  });
+
+  it('does not wait for a slow seed once the node has a PING client', async () => {
+    expect(await service.pingNodeAlone(NODE_ID, 'seed', 500)).toEqual(expect.any(Number));
+    adapter.getClusterNodes.mockImplementation(() => new Promise(() => undefined));
+    (
+      service as unknown as { discoveryCacheByConnection: Map<string, unknown> }
+    ).discoveryCacheByConnection.clear();
+
+    expect(await service.pingNodeAlone(NODE_ID, 'seed', 500)).toEqual(expect.any(Number));
   });
 
   it('keeps one PING client per node and closes it once the guard stops watching the node', async () => {

@@ -28,9 +28,10 @@ type NodeToDial = Pick<DiscoveredNode, 'id' | 'address' | 'hostname'>;
 
 interface PingClient {
   client: Valkey;
-  ready: Promise<void>;
+  ready: Promise<boolean>;
   address: string;
   ownerId: string | undefined;
+  inFlight: Promise<unknown> | null;
 }
 
 export interface NodeConnection {
@@ -149,6 +150,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
   private readonly MAX_CONNECTIONS = 512; // Maximum number of concurrent connections
   private readonly OWN_NODE_IDLE_MS = 5 * 60_000;
   private readonly POOL_LIMIT_WARN_INTERVAL_MS = 60_000;
+  private readonly PING_CONNECT_TIMEOUT_MS = 5_000;
   private pendingNodeClients = 0;
   private openingNodeClients = new Set<OpeningNodeClient>();
   private poolLimitWarnedAt = 0;
@@ -953,48 +955,116 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     nodeId: string,
     connectionId: string,
     timeoutMs: number,
+    connectTimeoutMs = this.PING_CONNECT_TIMEOUT_MS,
   ): Promise<number | null> {
     const ownerId = connectionId || this.connectionRegistry.getDefaultId() || undefined;
     this.assertDialsDataNodes(ownerId, nodeId);
-    const node = (await this.discoverNodes(ownerId)).find((each) => each.id === nodeId);
-    const parsed = node ? parseNodeAddress(node.address) : null;
-    if (!node || !parsed) return null;
-    const key = this.pingClientKey(ownerId, nodeId);
-    const address = `${parsed.host}:${parsed.port}`;
-    let kept = this.pingClients.get(key);
-    if (kept && (kept.address !== address || kept.client.status === 'end')) {
-      this.dropPingClient(key);
-      kept = undefined;
-    }
-    const started = performance.now();
-    if (!kept) {
-      const client = new Valkey({
-        ...this.nodeClientOptions(ownerId, node, parsed.host, parsed.port),
-        ...this.oneShotOptions(timeoutMs),
-      });
-      client.on('error', () => undefined);
-      const ready = client.connect();
-      ready.catch(() => undefined);
-      kept = { client, ready, address, ownerId };
-      this.pingClients.set(key, kept);
-    }
-    const { client, ready } = kept;
-    const timing = ready.then(() => client.ping()).then(() => performance.now() - started);
-    timing.catch(() => undefined);
     let timer: NodeJS.Timeout | undefined;
     const timedOut = new Promise<null>((resolve) => {
       timer = setTimeout(() => resolve(null), timeoutMs);
     });
+    const timing = this.pingOnce(ownerId, nodeId, connectTimeoutMs);
+    timing.catch(() => undefined);
     try {
-      const rtt = await Promise.race([timing, timedOut]);
-      if (rtt === null) this.dropPingClient(key, client);
-      return rtt;
+      return await Promise.race([timing, timedOut]);
     } catch {
-      this.dropPingClient(key, client);
       return null;
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  private async pingOnce(
+    ownerId: string | undefined,
+    nodeId: string,
+    connectTimeoutMs: number,
+  ): Promise<number | null> {
+    const key = this.pingClientKey(ownerId, nodeId);
+    const kept = await this.pingClientOf(key, ownerId, nodeId, connectTimeoutMs);
+    if (!kept) return null;
+    if (!(await kept.ready)) {
+      this.dropPingClient(key, kept.client);
+      return null;
+    }
+    if (kept.inFlight) return null;
+    const started = performance.now();
+    const ping = kept.client.ping();
+    kept.inFlight = ping;
+    try {
+      await ping;
+      return performance.now() - started;
+    } catch {
+      if (kept.client.status !== 'ready') this.dropPingClient(key, kept.client);
+      return null;
+    } finally {
+      if (kept.inFlight === ping) kept.inFlight = null;
+    }
+  }
+
+  private async pingClientOf(
+    key: string,
+    ownerId: string | undefined,
+    nodeId: string,
+    connectTimeoutMs: number,
+  ): Promise<PingClient | undefined> {
+    const kept = this.pingClients.get(key);
+    if (kept && kept.client.status !== 'end') {
+      this.recheckPingAddress(key, ownerId, nodeId, kept.client);
+      return kept;
+    }
+    if (kept) this.dropPingClient(key, kept.client);
+    const address = this.pingAddressOf(await this.discoverNodes(ownerId), nodeId);
+    const raced = this.pingClients.get(key);
+    if (raced) return raced;
+    if (!address) return undefined;
+    const client = new Valkey({
+      ...this.nodeClientOptions(ownerId, address.node, address.host, address.port),
+      maxRetriesPerRequest: 0,
+      retryStrategy: () => null,
+      connectTimeout: connectTimeoutMs,
+    });
+    client.on('error', () => undefined);
+    const ready = new Promise<boolean>((resolve) => {
+      const budget = setTimeout(() => resolve(false), connectTimeoutMs);
+      const settle = (connected: boolean) => {
+        clearTimeout(budget);
+        resolve(connected);
+      };
+      client.connect().then(
+        () => settle(true),
+        () => settle(false),
+      );
+    });
+    const opened: PingClient = { client, ready, address: address.key, ownerId, inFlight: null };
+    this.pingClients.set(key, opened);
+    return opened;
+  }
+
+  private pingAddressOf(
+    nodes: readonly DiscoveredNode[],
+    nodeId: string,
+  ): { node: DiscoveredNode; host: string; port: number; key: string } | undefined {
+    const node = nodes.find((each) => each.id === nodeId);
+    const parsed = node ? parseNodeAddress(node.address) : null;
+    if (!node || !parsed) return undefined;
+    return { node, host: parsed.host, port: parsed.port, key: `${parsed.host}:${parsed.port}` };
+  }
+
+  private recheckPingAddress(
+    key: string,
+    ownerId: string | undefined,
+    nodeId: string,
+    client: Valkey,
+  ): void {
+    this.discoverNodes(ownerId).then(
+      (nodes) => {
+        const kept = this.pingClients.get(key);
+        if (kept?.client === client && this.pingAddressOf(nodes, nodeId)?.key !== kept.address) {
+          this.dropPingClient(key, client);
+        }
+      },
+      () => undefined,
+    );
   }
 
   keepPingClients(keep: ReadonlyArray<{ connectionId: string; nodeId: string }>): void {
