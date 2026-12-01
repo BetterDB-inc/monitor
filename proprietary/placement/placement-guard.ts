@@ -1,6 +1,7 @@
 import type { PlacementAction, PlacementSettings, PlacementStep } from '@betterdb/shared';
 import { PLACEMENT_LATENCY_FLOOR_MS } from './placement-gate';
 import type { PlacementNodeFacts } from './placement-facts';
+import { median } from '../latency-regression/regression-detector';
 
 export const PLACEMENT_GUARD_PING_MS = 1_000;
 export const PLACEMENT_GUARD_PING_TIMEOUT_MS = 900;
@@ -8,6 +9,8 @@ export const PLACEMENT_GUARD_TRIP_MS = 5_000;
 export const PLACEMENT_GUARD_BASELINE_FACTOR = 3;
 export const PLACEMENT_GUARD_RETRY_MAX_MS = 60_000;
 export const PLACEMENT_GUARD_MAX_GAP_MS = 2_500;
+export const PLACEMENT_GUARD_LOOP_DELAY_MS = 100;
+export const PLACEMENT_GUARD_BASELINE_ROUNDS = 3;
 
 const KEPT_MS = 2 * PLACEMENT_GUARD_TRIP_MS;
 
@@ -42,12 +45,20 @@ export function guardThresholdMs(
   );
 }
 
+export function measuredBaselineMs(samples: readonly number[]): number | undefined {
+  return samples.length >= PLACEMENT_GUARD_BASELINE_ROUNDS ? median([...samples]) : undefined;
+}
+
 export function guardRetryMs(attempts: number): number {
   return Math.min(PLACEMENT_GUARD_TRIP_MS * 2 ** (attempts - 1), PLACEMENT_GUARD_RETRY_MAX_MS);
 }
 
 export function guardTripMessage(nodeId: string, thresholdMs: number): string {
   return `PING to node ${nodeId} took over ${thresholdMs} ms for ${PLACEMENT_GUARD_TRIP_MS / 1_000} seconds.`;
+}
+
+export function guardUnlistedMessage(nodeId: string): string {
+  return `PING to node ${nodeId} failed for ${PLACEMENT_GUARD_TRIP_MS / 1_000} seconds: the node is no longer listed in the cluster.`;
 }
 
 const isBaseline = (row: unknown): row is PlacementPingBaseline => {
@@ -86,20 +97,18 @@ export function guardedNodes(
   step: Pick<PlacementStep, 'sourceNodeId' | 'targetNodeId'>,
 ): GuardedNode[] {
   const scopeOf = (shardId: string): GuardedNode['scope'] | null =>
-    shardId === action.sourceShardId || shardId === step.sourceNodeId
-      ? 'source'
-      : shardId === step.targetNodeId
-        ? 'target'
-        : null;
+    shardId === action.sourceShardId ? 'source' : shardId === step.targetNodeId ? 'target' : null;
   const nodes = new Map<string, GuardedNode>();
   for (const { nodeId, shardId, p50Ms } of pingBaselineOf(action.loadBefore)) {
     const scope = scopeOf(shardId);
     if (scope) nodes.set(nodeId, { nodeId, scope, p50Ms });
   }
-  for (const nodeId of [step.sourceNodeId, step.targetNodeId]) {
-    if (!nodes.has(nodeId)) {
-      nodes.set(nodeId, { nodeId, scope: scopeOf(nodeId) ?? 'target', p50Ms: null });
-    }
+  const primaries: Array<[string, GuardedNode['scope']]> = [
+    [step.sourceNodeId, 'source'],
+    [step.targetNodeId, 'target'],
+  ];
+  for (const [nodeId, scope] of primaries) {
+    if (!nodes.has(nodeId)) nodes.set(nodeId, { nodeId, scope, p50Ms: null });
   }
   return [...nodes.values()];
 }
@@ -113,11 +122,11 @@ export class PingWindow {
     this.samples.set(nodeId, kept);
   }
 
-  tripped(nodeId: string, thresholdMs: number, now: number, from = -Infinity): boolean {
+  tripped(nodeId: string, thresholdMs: number, from = -Infinity): boolean {
     const samples = (this.samples.get(nodeId) ?? []).filter((sample) => sample.at >= from);
     const over = (sample: PingSample) => sample.rttMs === null || sample.rttMs > thresholdMs;
     const last = samples.at(-1);
-    if (!last || !over(last) || now - last.at > PLACEMENT_GUARD_MAX_GAP_MS) return false;
+    if (!last || !over(last)) return false;
     let start = samples.length - 1;
     while (
       start > 0 &&

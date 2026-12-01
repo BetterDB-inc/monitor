@@ -249,6 +249,49 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
     expect(await service.pingNodeAlone(NODE_ID, 'seed', 500)).toEqual(expect.any(Number));
   });
 
+  const seedDown = (): void => {
+    adapter.getClusterNodes.mockRejectedValue(new Error('seed is down'));
+    const caches = (
+      service as unknown as {
+        discoveryCacheByConnection: Map<string, { lastDiscoveryTime: number }>;
+      }
+    ).discoveryCacheByConnection;
+    for (const cache of caches.values()) cache.lastDiscoveryTime = 0;
+  };
+
+  it('reopens a PING client at the cached address while the seed is down', async () => {
+    jest
+      .spyOn((service as unknown as { logger: { error: () => void } }).logger, 'error')
+      .mockImplementation();
+    expect(await service.pingNodeAlone(NODE_ID, 'seed', 500)).toEqual(expect.any(Number));
+    seedDown();
+    sockets[0].destroy();
+    await wait(50);
+
+    expect(await service.pingNodeAlone(NODE_ID, 'seed', 500)).toEqual(expect.any(Number));
+    expect(sockets).toHaveLength(2);
+  });
+
+  it('logs a failed rediscovery at most once a minute', async () => {
+    const errors = jest
+      .spyOn((service as unknown as { logger: { error: () => void } }).logger, 'error')
+      .mockImplementation();
+    expect(await service.pingNodeAlone(NODE_ID, 'seed', 500)).toEqual(expect.any(Number));
+    seedDown();
+
+    for (let round = 0; round < 3; round += 1) {
+      expect(await service.pingNodeAlone(NODE_ID, 'seed', 500)).toEqual(expect.any(Number));
+      await wait(10);
+    }
+    expect(errors).toHaveBeenCalledTimes(1);
+
+    const later = Date.now() + 61_000;
+    jest.spyOn(Date, 'now').mockReturnValue(later);
+    await service.pingNodeAlone(NODE_ID, 'seed', 500);
+    await wait(10);
+    expect(errors).toHaveBeenCalledTimes(2);
+  });
+
   it('keeps one PING client per node and closes it once the guard stops watching the node', async () => {
     await service.pingNodeAlone(NODE_ID, 'seed', 500);
     await service.pingNodeAlone(NODE_ID, 'seed', 500);
@@ -269,8 +312,26 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
     expect(sockets).toHaveLength(2);
   });
 
-  it('answers null for a node that is not in the cluster', async () => {
-    expect(await service.pingNodeAlone('missing', 'seed', 500)).toBeNull();
+  it('answers unlisted for a node that is not in the cluster', async () => {
+    expect(await service.pingNodeAlone('missing', 'seed', 500)).toBe('unlisted');
     expect(sockets).toHaveLength(0);
+  });
+
+  it('answers unlisted once a node with a PING client leaves the cluster', async () => {
+    expect(await service.pingNodeAlone(NODE_ID, 'seed', 500)).toEqual(expect.any(Number));
+    const nodes = await adapter.getClusterNodes();
+    adapter.getClusterNodes.mockResolvedValue(
+      nodes.filter((node: { id: string }) => node.id !== NODE_ID),
+    );
+    (
+      service as unknown as {
+        discoveryCacheByConnection: Map<string, { lastDiscoveryTime: number }>;
+      }
+    ).discoveryCacheByConnection.forEach((cache) => (cache.lastDiscoveryTime = 0));
+
+    await service.pingNodeAlone(NODE_ID, 'seed', 500);
+    expect(await closed(1)).toBe(true);
+
+    expect(await service.pingNodeAlone(NODE_ID, 'seed', 500)).toBe('unlisted');
   });
 });

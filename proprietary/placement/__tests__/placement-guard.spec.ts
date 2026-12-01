@@ -55,14 +55,14 @@ describe('PingWindow', () => {
     const window = new PingWindow();
     slowFor(window, 'n1', 4, 200);
 
-    expect(window.tripped('n1', 50, 4_000)).toBe(false);
+    expect(window.tripped('n1', 50)).toBe(false);
   });
 
   it('trips after 5 seconds over the threshold', () => {
     const window = new PingWindow();
     slowFor(window, 'n1', 5, 200);
 
-    expect(window.tripped('n1', 50, 5_000)).toBe(true);
+    expect(window.tripped('n1', 50)).toBe(true);
   });
 
   it('does not trip on one fresh slow reply after a gap in the samples', () => {
@@ -70,39 +70,39 @@ describe('PingWindow', () => {
     window.add('n1', 0, 200);
     window.add('n1', 9_000, 200);
 
-    expect(window.tripped('n1', 50, 9_000)).toBe(false);
+    expect(window.tripped('n1', 50)).toBe(false);
   });
 
   it('trips on a slow reply every 2 seconds once they span 5 seconds', () => {
     const window = new PingWindow();
     for (const at of [0, 2_000, 4_000]) window.add('n1', at, 200);
 
-    expect(window.tripped('n1', 50, 4_000)).toBe(false);
+    expect(window.tripped('n1', 50)).toBe(false);
     window.add('n1', 6_000, 200);
-    expect(window.tripped('n1', 50, 6_000)).toBe(true);
+    expect(window.tripped('n1', 50)).toBe(true);
   });
 
   it('does not trip across a gap of more than 2.5 seconds between two replies', () => {
     const window = new PingWindow();
     for (const at of [0, 1_000, 2_000, 3_000, 5_600, 6_600, 7_600]) window.add('n1', at, 200);
 
-    expect(window.tripped('n1', 50, 7_600)).toBe(false);
+    expect(window.tripped('n1', 50)).toBe(false);
     for (const at of [8_600, 9_600, 10_600]) window.add('n1', at, 200);
-    expect(window.tripped('n1', 50, 10_600)).toBe(true);
+    expect(window.tripped('n1', 50)).toBe(true);
   });
 
   it('does not trip on three old slow replies and one fresh one', () => {
     const window = new PingWindow();
     for (const at of [0, 1_000, 2_000, 9_000]) window.add('n1', at, 200);
 
-    expect(window.tripped('n1', 50, 9_000)).toBe(false);
+    expect(window.tripped('n1', 50)).toBe(false);
   });
 
   it('counts a missing reply as over the threshold', () => {
     const window = new PingWindow();
     slowFor(window, 'n1', 5, null);
 
-    expect(window.tripped('n1', 50, 5_000)).toBe(true);
+    expect(window.tripped('n1', 50)).toBe(true);
   });
 
   it('starts over after one reply under the threshold', () => {
@@ -111,18 +111,18 @@ describe('PingWindow', () => {
     window.add('n1', 6_000, 10);
     window.add('n1', 7_000, 200);
 
-    expect(window.tripped('n1', 50, 7_000)).toBe(false);
+    expect(window.tripped('n1', 50)).toBe(false);
   });
 
   it('does not trip on a reply that equals the threshold', () => {
     const window = new PingWindow();
     slowFor(window, 'n1', 5, 50);
 
-    expect(window.tripped('n1', 50, 5_000)).toBe(false);
+    expect(window.tripped('n1', 50)).toBe(false);
   });
 
   it('does not trip a node it has no samples of', () => {
-    expect(new PingWindow().tripped('n1', 50, 5_000)).toBe(false);
+    expect(new PingWindow().tripped('n1', 50)).toBe(false);
   });
 
   it('keeps the nodes apart', () => {
@@ -130,15 +130,8 @@ describe('PingWindow', () => {
     slowFor(window, 'n1', 5, 200);
     slowFor(window, 'n2', 5, 10);
 
-    expect(window.tripped('n1', 50, 5_000)).toBe(true);
-    expect(window.tripped('n2', 50, 5_000)).toBe(false);
-  });
-
-  it('does not trip on samples older than the window when the node went quiet', () => {
-    const window = new PingWindow();
-    slowFor(window, 'n1', 5, 200);
-
-    expect(window.tripped('n1', 50, 60_000)).toBe(false);
+    expect(window.tripped('n1', 50)).toBe(true);
+    expect(window.tripped('n2', 50)).toBe(false);
   });
 
   it('forgets the nodes it no longer guards', () => {
@@ -146,7 +139,7 @@ describe('PingWindow', () => {
     slowFor(window, 'n1', 5, 200);
     window.keepOnly([]);
 
-    expect(window.tripped('n1', 50, 5_000)).toBe(false);
+    expect(window.tripped('n1', 50)).toBe(false);
   });
 });
 

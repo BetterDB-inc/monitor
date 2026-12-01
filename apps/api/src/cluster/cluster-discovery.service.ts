@@ -9,6 +9,7 @@ import { tlsIdentityOptions } from '../database/adapters/tls-servername';
 import { parseNodeAddress } from '../topology/membership-diff';
 import { collectionAmong, type NodeCollection } from './node-collection';
 import { readClusterShards, withConfiguredZones, withShardMetadata } from './shard-metadata';
+import { withTimeout } from '../common/utils/with-timeout';
 
 export interface DiscoveredNode {
   id: string;
@@ -153,6 +154,8 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
   private readonly OWN_NODE_IDLE_MS = 5 * 60_000;
   private readonly POOL_LIMIT_WARN_INTERVAL_MS = 60_000;
   private readonly PING_CONNECT_TIMEOUT_MS = 5_000;
+  private readonly DISCOVERY_FAILURE_LOG_INTERVAL_MS = 60_000;
+  private discoveryFailureLoggedAt: Map<string, number> = new Map();
   private pendingNodeClients = 0;
   private openingNodeClients = new Set<OpeningNodeClient>();
   private poolLimitWarnedAt = 0;
@@ -191,9 +194,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
         if (this.discoveryInFlight.get(cacheKey) !== discovery) return this.toDiscoveredNodes(nodes);
         return this.remember(cacheKey, nodes);
       } catch (error) {
-        this.logger.error(
-          `Failed to discover cluster nodes: ${error instanceof Error ? error.message : error}`,
-        );
+        this.logDiscoveryFailure(cacheKey, error);
         throw error;
       } finally {
         if (this.discoveryInFlight.get(cacheKey) === discovery) this.discoveryInFlight.delete(cacheKey);
@@ -402,6 +403,16 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     clearTimeout(own.idleTimer);
     if (this.ownNodeClients.get(key) === own) this.ownNodeClients.delete(key);
     own.client.disconnect();
+  }
+
+  private logDiscoveryFailure(cacheKey: string, error: unknown): void {
+    const now = Date.now();
+    const loggedAt = this.discoveryFailureLoggedAt.get(cacheKey);
+    if (loggedAt !== undefined && now - loggedAt < this.DISCOVERY_FAILURE_LOG_INTERVAL_MS) return;
+    this.discoveryFailureLoggedAt.set(cacheKey, now);
+    this.logger.error(
+      `Failed to discover cluster nodes: ${error instanceof Error ? error.message : error}`,
+    );
   }
 
   forgetTopology(connectionId?: string): void {
@@ -958,21 +969,13 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     connectionId: string,
     timeoutMs: number,
     connectTimeoutMs = this.PING_CONNECT_TIMEOUT_MS,
-  ): Promise<number | null> {
+  ): Promise<number | null | 'unlisted'> {
     const ownerId = connectionId || this.connectionRegistry.getDefaultId() || undefined;
     this.assertDialsDataNodes(ownerId, nodeId);
-    let timer: NodeJS.Timeout | undefined;
-    const timedOut = new Promise<null>((resolve) => {
-      timer = setTimeout(() => resolve(null), timeoutMs);
-    });
-    const timing = this.pingOnce(ownerId, nodeId, connectTimeoutMs);
-    timing.catch(() => undefined);
     try {
-      return await Promise.race([timing, timedOut]);
+      return await withTimeout(this.pingOnce(ownerId, nodeId, connectTimeoutMs), timeoutMs);
     } catch {
       return null;
-    } finally {
-      clearTimeout(timer);
     }
   }
 
@@ -980,10 +983,10 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     ownerId: string | undefined,
     nodeId: string,
     connectTimeoutMs: number,
-  ): Promise<number | null> {
+  ): Promise<number | null | 'unlisted'> {
     const key = this.pingClientKey(ownerId, nodeId);
     const kept = await this.pingClientOf(key, ownerId, nodeId, connectTimeoutMs);
-    if (!kept) return null;
+    if (!kept || kept === 'unlisted') return kept ?? null;
     if (!(await kept.ready)) {
       this.dropPingClient(key, kept.client);
       return null;
@@ -1014,17 +1017,22 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     ownerId: string | undefined,
     nodeId: string,
     connectTimeoutMs: number,
-  ): Promise<PingClient | undefined> {
+  ): Promise<PingClient | 'unlisted' | undefined> {
     const kept = this.pingClients.get(key);
     if (kept && kept.client.status !== 'end') {
       this.recheckPingAddress(key, ownerId, nodeId, kept.client);
       return kept;
     }
     if (kept) this.dropPingClient(key, kept.client);
-    const address = this.pingAddressOf(await this.discoverNodes(ownerId), nodeId);
+    const cached = this.discoveryCacheByConnection.get(ownerId ?? '')?.nodes;
+    const address = this.pingAddressOf(
+      cached?.length ? cached : await this.discoverNodes(ownerId),
+      nodeId,
+    );
     const raced = this.pingClients.get(key);
     if (raced) return raced;
-    if (!address || (this.pingKept && !this.pingKept.has(key))) return undefined;
+    if (this.pingKept && !this.pingKept.has(key)) return undefined;
+    if (!address) return 'unlisted';
     const client = new Valkey({
       ...this.nodeClientOptions(ownerId, address.node, address.host, address.port),
       maxRetriesPerRequest: 0,

@@ -96,7 +96,7 @@ class FakePort implements SlotMovePort {
   raised: Array<{ connectionId: string; actionId: string; step: number }> = [];
   resolved: string[][] = [];
   endedActions: string[] = [];
-  pings = new Map<string, number | null>();
+  pings = new Map<string, number | null | 'unlisted'>();
   pinged: string[] = [];
   kept: Array<Array<{ connectionId: string; nodeId: string }>> = [];
   tripped: Array<{ connectionId: string; actionId: string; message: string }> = [];
@@ -173,6 +173,7 @@ describe('PlacementRunner', () => {
   let ids: number;
   let audits: ActivityInput[];
   let warnings: string[];
+  let lagged: Set<number>;
 
   const runner = (on = port) => {
     const made = new PlacementRunner({
@@ -182,6 +183,7 @@ describe('PlacementRunner', () => {
       newId: () => `action-${++ids}`,
       audit: (input) => audits.push(input),
       warn: (message) => warnings.push(message),
+      loopDelayMs: () => (lagged.has(now) ? 150 : 0),
     });
     made.setGate(async () => ({ allowed: true, blockers: [], warnings: [] }));
     return made;
@@ -201,6 +203,7 @@ describe('PlacementRunner', () => {
     ids = 0;
     audits = [];
     warnings = [];
+    lagged = new Set();
   });
 
   it('raises a placement_action event for the first step and records its start for the person', async () => {
@@ -1373,6 +1376,87 @@ describe('PlacementRunner', () => {
       ]);
     });
 
+    describe('on a monitor that did not start the action', () => {
+      let remote: FakePort;
+      let two: PlacementRunner;
+
+      const remoteGuardFor = async (seconds: number) => {
+        for (let second = 0; second < seconds; second += 1) {
+          await two.guard();
+          now += 1_000;
+        }
+      };
+
+      beforeEach(async () => {
+        remote = new FakePort();
+        remote.nodes = port.nodes;
+        remote.report = port.report;
+        two = runner(remote);
+        await two.followRuns('seed-a');
+        remote.pings.set('src', 60);
+        remote.pings.set('t1', 120);
+        remote.pings.set('t1-replica', 60);
+      });
+
+      it('compares a healthy move against its own higher PING baseline and does not trip', async () => {
+        await remoteGuardFor(12);
+
+        expect(remote.cancels).toEqual([]);
+        expect(remote.tripped).toEqual([]);
+      });
+
+      it('trips on a real slowdown against the baseline it measured in its first 3 rounds', async () => {
+        await remoteGuardFor(3);
+        remote.pings.set('t1', 400);
+
+        await remoteGuardFor(6);
+
+        expect(remote.cancels).toEqual(['src']);
+        expect(remote.tripped.map((each) => each.message)).toEqual([
+          'PING to node t1 took over 360 ms for 5 seconds.',
+        ]);
+      });
+
+      it('trips on a node that stops answering while it is still measuring its baseline', async () => {
+        remote.pings.set('t1', null);
+
+        await remoteGuardFor(6);
+
+        expect(remote.cancels).toEqual(['src']);
+      });
+    });
+
+    it('trips on a real slowdown from the first round on the monitor that started the action', async () => {
+      port.pings.set('t1', 100);
+
+      await guardFor(6);
+
+      expect(port.cancels).toEqual(['src']);
+      expect(port.tripped.map((each) => each.message)).toEqual([
+        'PING to node t1 took over 90 ms for 5 seconds.',
+      ]);
+    });
+
+    it('stops guarding a replica that is no longer listed', async () => {
+      port.pings.set('t1-replica', 'unlisted');
+
+      await guardFor(8);
+
+      expect(port.cancels).toEqual([]);
+      expect(port.tripped).toEqual([]);
+    });
+
+    it('keeps tripping on a primary that is no longer listed, and says so', async () => {
+      port.pings.set('t1', 'unlisted');
+
+      await guardFor(6);
+
+      expect(port.cancels).toEqual(['src']);
+      expect(port.tripped.map((each) => each.message)).toEqual([
+        'PING to node t1 failed for 5 seconds: the node is no longer listed in the cluster.',
+      ]);
+    });
+
     it('trips on a replica of the target that stops answering', async () => {
       port.pings.set('t1-replica', null);
 
@@ -2007,6 +2091,95 @@ describe('PlacementRunner', () => {
         expect(port.sends).toHaveLength(1);
       });
 
+      it('does not count a round with event-loop lag over 100 ms as slow', async () => {
+        port.pings.set('t1', 200);
+        for (let second = 0; second < 8; second += 1) lagged.add(now + second * 1_000);
+
+        await guardFor(8);
+
+        expect(port.cancels).toEqual([]);
+        expect(port.tripped).toEqual([]);
+      });
+
+      it('warns once when event-loop lag keeps the guard skipping rounds for 5 seconds', async () => {
+        for (let second = 0; second < 12; second += 1) lagged.add(now + second * 1_000);
+
+        await guardFor(5);
+        expect(warnings.join('\n')).not.toContain('skipped');
+        await guardFor(7);
+
+        expect(warnings.filter((each) => each.includes('skipped'))).toEqual([
+          'The placement guard skipped its PING rounds for 5 seconds: the event loop was held up by more than 100 ms.',
+        ]);
+      });
+
+      it('does not count a round with event-loop lag over 100 ms as in time either', async () => {
+        port.pings.set('t1', 200);
+        await guardFor(3);
+        port.pings.set('t1', 1);
+        lagged.add(now);
+        await guardFor(1);
+        port.pings.set('t1', 200);
+
+        await guardFor(3);
+
+        expect(port.cancels).toEqual(['src']);
+      });
+
+      it('sends no cancel in a round whose trip could not be stored, and trips again the next round', async () => {
+        port.pings.set('t1', 200);
+        const transition = store.transitionPlacementAction.bind(store);
+        let conflicting = true;
+        jest.spyOn(store, 'transitionPlacementAction').mockImplementation(async (...args) => {
+          if (conflicting && args[2].gateDecisions?.at(-1)?.tripped) return null;
+          return transition(...args);
+        });
+
+        await guardFor(6);
+        expect(port.cancels).toEqual([]);
+        expect(port.tripped).toEqual([]);
+
+        conflicting = false;
+        await guardFor(1);
+
+        expect(port.cancels).toEqual(['src']);
+        expect(port.tripped).toHaveLength(1);
+      });
+
+      it('logs a guard round that fails instead of rejecting', async () => {
+        port.keepPingClients = () => {
+          throw new Error('clients unreadable');
+        };
+
+        await expect(one.guard()).resolves.toBeUndefined();
+
+        expect(warnings.join('\n')).toContain('clients unreadable');
+      });
+
+      it('records the abort of a retried cancel that may have been sent', async () => {
+        let calls = 0;
+        port.cancelSlotMigrations = async (_connectionId, source) => {
+          port.cancels.push(source.id);
+          calls += 1;
+          return calls === 1
+            ? { status: 'not_sent', message: 'The connection was lost.' }
+            : { status: 'maybe_sent', message: 'No reply within 2 seconds.' };
+        };
+        port.pings.set('t1', 200);
+
+        await guardFor(11);
+
+        expect(port.cancels).toEqual(['src', 'src']);
+        expect(
+          audits
+            .filter((each) => each.action === 'placement.action.abort')
+            .map((each) => [each.details?.outcome, each.details?.message]),
+        ).toEqual([
+          ['refused', 'The connection was lost.'],
+          ['refused', 'No reply within 2 seconds.'],
+        ]);
+      });
+
       it('pings the source and the target of the running step only', async () => {
         port.pings.set('t2', 200);
 
@@ -2211,6 +2384,26 @@ describe('PlacementRunner', () => {
         expect(one.actionOpen('seed-a', false)).toBe(true);
       });
 
+      it('leaves the action running when its step ends just after a foreign job holds back the cancel', async () => {
+        port.report = THEIRS;
+        port.pings.set('t1', 200);
+        const read = store.getPlacementAction.bind(store);
+        jest.spyOn(store, 'getPlacementAction').mockImplementation(async (id) => {
+          if (audits.some((each) => each.details?.outcome === 'foreign_job')) {
+            await store.updatePlacementStep('action-1', 0, ['running'], {
+              state: 'done',
+              endedAt: now,
+            });
+          }
+          return read(id);
+        });
+
+        await guardFor(6);
+
+        expect(port.cancels).toEqual([]);
+        expect((await read('action-1'))?.action.state).toBe('running');
+      });
+
       it('answers a manual cancel of an aborted_pending action with the foreign job and ends it aborted once the step ends', async () => {
         port.report = THEIRS;
         port.pings.set('t1', 200);
@@ -2257,7 +2450,10 @@ describe('PlacementRunner', () => {
         port.report = empty();
         now += 1_000;
         await one.followRuns('seed-a');
-        expect((await store.getPlacementAction('action-1'))?.action.state).toBe('aborted');
+        expect((await store.getPlacementAction('action-1'))?.action).toMatchObject({
+          state: 'aborted',
+          message: SLOW_T1,
+        });
       });
 
       const flush = () => new Promise((resolve) => setImmediate(resolve));

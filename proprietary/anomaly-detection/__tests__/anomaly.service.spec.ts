@@ -115,6 +115,7 @@ describe('AnomalyService', () => {
 
     storage = {
       saveAnomalyEvent: jest.fn().mockResolvedValue(undefined),
+      saveAnomalyEventIfNoneOpen: jest.fn().mockResolvedValue(true),
       saveReplicationDivergenceWindows: jest.fn().mockResolvedValue(0),
       pruneOldReplicationDivergenceWindows: jest.fn().mockResolvedValue(0),
       getReplicationDivergenceWindows: jest.fn().mockResolvedValue([]),
@@ -37593,20 +37594,30 @@ describe('AnomalyService', () => {
       expect(storage.saveAnomalyEvent).toHaveBeenCalledTimes(1);
     });
 
-    it('raises no guard event when another monitor stored an open one for the action', async () => {
-      storage.getAnomalyEvents.mockImplementation(async ({ metricType }) =>
-        metricType === MetricType.PLACEMENT_ROLLBACK
-          ? [{ id: 'event-9', dedupeKey: 'placement-guard:action-1', resolved: false }]
-          : [],
+    it('saves the guard event only while no other is open for the action', async () => {
+      await service.placementGuardTripped('conn-1', action(), TRIP);
+
+      expect(storage.saveAnomalyEventIfNoneOpen).toHaveBeenCalledWith(
+        expect.objectContaining({
+          metricType: 'placement_rollback',
+          dedupeKey: 'placement-guard:action-1',
+          resolved: false,
+        }),
+        'conn-1',
       );
+    });
+
+    it('raises no guard event when another monitor saved an open one for the action first', async () => {
+      storage.saveAnomalyEventIfNoneOpen.mockResolvedValue(false);
 
       await service.placementGuardTripped('conn-1', action(), TRIP);
 
       expect(storage.saveAnomalyEvent).not.toHaveBeenCalled();
+      expect(service.getRecentEvents(100, MetricType.PLACEMENT_ROLLBACK)).toEqual([]);
     });
 
-    it('still raises the guard event when the stored events cannot be read', async () => {
-      storage.getAnomalyEvents.mockRejectedValue(new Error('storage down'));
+    it('still raises the guard event when the conditional save fails', async () => {
+      storage.saveAnomalyEventIfNoneOpen.mockRejectedValue(new Error('storage down'));
 
       await service.placementGuardTripped('conn-1', action(), TRIP);
 

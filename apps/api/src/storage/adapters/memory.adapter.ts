@@ -728,6 +728,19 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     return event.id;
   }
 
+  async saveAnomalyEventIfNoneOpen(
+    event: StoredAnomalyEvent,
+    connectionId: string,
+  ): Promise<boolean> {
+    const open = [...this.anomalyEvents.values()].some(
+      (each) =>
+        each.connectionId === connectionId && each.dedupeKey === event.dedupeKey && !each.resolved,
+    );
+    if (open) return false;
+    this.upsertAnomalyEvent({ ...event, connectionId });
+    return true;
+  }
+
   private upsertAnomalyEvent(event: StoredAnomalyEvent): void {
     const existing = this.anomalyEvents.get(event.id);
     if (!existing) {

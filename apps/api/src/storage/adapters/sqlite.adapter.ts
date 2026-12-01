@@ -3133,10 +3133,36 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     }));
   }
 
+  async saveAnomalyEventIfNoneOpen(
+    event: StoredAnomalyEvent,
+    connectionId: string,
+  ): Promise<boolean> {
+    const db = this.db;
+    if (!db) throw new Error('Database not initialized');
+    return db.transaction((): boolean => {
+      const open = db
+        .prepare(
+          'SELECT 1 FROM anomaly_events WHERE connection_id = ? AND dedupe_key = ? AND resolved = 0 LIMIT 1',
+        )
+        .get(connectionId, event.dedupeKey ?? null);
+      if (open) return false;
+      this.writeAnomalyEvent(db, event, connectionId);
+      return true;
+    })();
+  }
+
   async saveAnomalyEvent(event: StoredAnomalyEvent, connectionId: string): Promise<string> {
     if (!this.db) throw new Error('Database not initialized');
+    this.writeAnomalyEvent(this.db, event, connectionId);
+    return event.id;
+  }
 
-    const stmt = this.db.prepare(`
+  private writeAnomalyEvent(
+    db: Database.Database,
+    event: StoredAnomalyEvent,
+    connectionId: string,
+  ): void {
+    const stmt = db.prepare(`
       INSERT INTO anomaly_events (
         id, timestamp, metric_type, anomaly_type, severity,
         value, baseline, std_dev, z_score, threshold,
@@ -3191,8 +3217,6 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       connectionId,
       event.scopeId ?? null,
     );
-
-    return event.id;
   }
 
   async saveAnomalyEvents(events: StoredAnomalyEvent[], connectionId: string): Promise<number> {
