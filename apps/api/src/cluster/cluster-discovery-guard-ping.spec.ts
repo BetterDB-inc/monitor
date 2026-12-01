@@ -202,6 +202,23 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
     expect(sockets).toHaveLength(2);
   });
 
+  it('opens no client for a node the guard stopped watching while discovery was pending', async () => {
+    let discovered: () => void = () => undefined;
+    const nodes = await adapter.getClusterNodes();
+    adapter.getClusterNodes.mockImplementation(
+      () => new Promise((resolve) => (discovered = () => resolve(nodes))),
+    );
+
+    const pinging = service.pingNodeAlone(NODE_ID, 'seed', 500);
+    await wait(20);
+    service.keepPingClients([]);
+    discovered();
+
+    expect(await pinging).toBeNull();
+    await wait(50);
+    expect(sockets).toHaveLength(0);
+  });
+
   it('counts a node that refuses the connection as slow', async () => {
     expect(await service.pingNodeAlone(DEAD_ID, 'seed', 500)).toBeNull();
   });
@@ -228,7 +245,11 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
     service.keepPingClients([]);
     await wait(50);
     expect(closes.count).toBe(1);
-    await service.pingNodeAlone(NODE_ID, 'seed', 500);
+    expect(await service.pingNodeAlone(NODE_ID, 'seed', 500)).toBeNull();
+    expect(sockets).toHaveLength(1);
+
+    service.keepPingClients([{ connectionId: 'seed', nodeId: NODE_ID }]);
+    expect(await service.pingNodeAlone(NODE_ID, 'seed', 500)).toEqual(expect.any(Number));
     expect(sockets).toHaveLength(2);
   });
 

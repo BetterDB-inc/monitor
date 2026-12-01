@@ -142,6 +142,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
   private discoveryInFlight: Map<string, Promise<DiscoveredNode[]>> = new Map();
   private ownNodeClients: Map<string, OwnNodeClient> = new Map();
   private pingClients: Map<string, PingClient> = new Map();
+  private pingKept: ReadonlySet<string> | null = null;
   private loggedConnectionErrors: Set<string> = new Set();
   private loggedGetConnectionErrors: Set<string> = new Set();
   private readonly MAX_LOGGED_ERRORS = 1000; // Prevent unbounded growth
@@ -1023,7 +1024,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     const address = this.pingAddressOf(await this.discoverNodes(ownerId), nodeId);
     const raced = this.pingClients.get(key);
     if (raced) return raced;
-    if (!address) return undefined;
+    if (!address || (this.pingKept && !this.pingKept.has(key))) return undefined;
     const client = new Valkey({
       ...this.nodeClientOptions(ownerId, address.node, address.host, address.port),
       maxRetriesPerRequest: 0,
@@ -1090,6 +1091,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
         ),
       ),
     );
+    this.pingKept = kept;
     for (const key of [...this.pingClients.keys()]) {
       if (!kept.has(key)) this.dropPingClient(key);
     }
@@ -1146,6 +1148,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
   async disconnectAll(): Promise<void> {
     this.logger.log(`Disconnecting from ${this.discoveredNodes.size} nodes`);
     for (const opening of this.openingNodeClients) opening.released = true;
+    this.pingKept = new Set();
     for (const key of [...this.pingClients.keys()]) this.dropPingClient(key);
 
     await Promise.allSettled(
