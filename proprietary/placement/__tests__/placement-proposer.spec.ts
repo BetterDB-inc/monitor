@@ -327,6 +327,92 @@ describe('PlacementProposer', () => {
     ]);
   });
 
+  const shape = async (t: ReturnType<typeof setup>) =>
+    (await t.open()).map((action) => [
+      action.id,
+      action.sourceShardId,
+      (action.plan as RebalancePlan).moves.length,
+    ]);
+
+  it('keeps the proposals of one pass when later passes find the same plans', async () => {
+    const t = setup();
+    t.plans.set('seed', [plan('src'), plan('src2', ['t3', 't4'])]);
+    t.triggers.set('src2', over());
+    t.setSettings({ maxMigrationsPerHour: 3 });
+
+    for (let pass = 0; pass < 3; pass += 1) {
+      await t.proposer.proposeFor('seed');
+      t.advance(30_000);
+    }
+
+    expect(await shape(t)).toEqual([
+      ['p1', 'src', 2],
+      ['p2', 'src2', 1],
+    ]);
+    expect(t.proposed).toHaveLength(2);
+  });
+
+  it('proposes nothing for another shard while open proposals use the whole hour', async () => {
+    const t = setup();
+    t.plans.set('seed', [plan('src'), plan('src2', ['t3', 't4'])]);
+    t.triggers.set('src2', over('under'));
+    t.setSettings({ maxMigrationsPerHour: 2 });
+    await t.proposer.proposeFor('seed');
+
+    t.triggers.set('src2', over());
+    t.advance(30_000);
+    await t.proposer.proposeFor('seed');
+
+    expect(await shape(t)).toEqual([['p1', 'src', 2]]);
+    expect(t.proposed).toHaveLength(1);
+  });
+
+  it('sizes a later proposal to the migrations open proposals leave this hour', async () => {
+    const t = setup();
+    t.plans.set('seed', [plan('src'), plan('src2', ['t3', 't4'])]);
+    t.triggers.set('src2', over('under'));
+    t.setSettings({ maxMigrationsPerHour: 3 });
+    await t.proposer.proposeFor('seed');
+
+    t.triggers.set('src2', over());
+    t.advance(30_000);
+    await t.proposer.proposeFor('seed');
+
+    expect(await shape(t)).toEqual([
+      ['p1', 'src', 2],
+      ['p2', 'src2', 1],
+    ]);
+  });
+
+  it('sizes a later proposal to the bytes open proposals leave this hour', async () => {
+    const t = setup();
+    t.plans.set('seed', [plan('src'), plan('src2', ['t3', 't4'])]);
+    t.triggers.set('src2', over('under'));
+    t.setSettings({ maxBytesPerHour: 15_000 });
+    await t.proposer.proposeFor('seed');
+
+    t.triggers.set('src2', over());
+    t.advance(30_000);
+    await t.proposer.proposeFor('seed');
+
+    expect(await shape(t)).toEqual([
+      ['p1', 'src', 2],
+      ['p2', 'src2', 1],
+    ]);
+  });
+
+  it('sizes the replacement of its own proposal without counting the one it replaces', async () => {
+    const t = setup();
+    t.setSettings({ maxMigrationsPerHour: 2 });
+    await t.proposer.proposeFor('seed');
+
+    t.plans.set('seed', [plan('src', ['t3', 't4'])]);
+    t.advance(30_000);
+    await t.proposer.proposeFor('seed');
+
+    expect(await shape(t)).toEqual([['p2', 'src', 2]]);
+  });
+
   const reversed = (source = plan()): RebalancePlan => ({
     ...source,
     moves: [...source.moves].reverse(),

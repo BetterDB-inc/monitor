@@ -61,6 +61,11 @@ const errorText = (err: unknown) => (err instanceof Error ? err.message : String
 const REJECTED_HOLD_MS = 30 * 60_000;
 const REJECTED_READ = 100;
 
+const useOf = (steps: PlacementStep[]) => ({
+  jobsUsed: steps.length,
+  bytesUsed: steps.reduce((total, step) => total + step.bytesEstimated, 0),
+});
+
 const movesOf = (action: PlacementAction): RebalancePlan['moves'] =>
   (action.plan as Partial<RebalancePlan> | null)?.moves ?? [];
 
@@ -190,31 +195,48 @@ export class PlacementProposer {
     }
     if (policy.paused || (policy.invalid && !policy.invalid.exclusionsReadable)) return;
     const { settings } = policy;
-    let budget: { jobsUsed: number; bytesUsed: number } | null = null;
+    let sent: { jobsUsed: number; bytesUsed: number } | null = null;
+    let held: Map<string, { jobsUsed: number; bytesUsed: number }> | null = null;
     let rejected: PlacementAction[] | null = null;
     for (const plan of this.deps.plansOf(seedId)) {
       if (busy.has(plan.sourceShardId)) continue;
       if (plan.execution?.blockedBy === 'migration_running') continue;
       if (settings.excludedShardIds.includes(plan.sourceShardId)) continue;
       if (this.deps.triggerOf(seedId, plan.sourceShardId)?.state !== 'over') continue;
-      budget ??= await this.deps.budgetOf(seedId);
+      sent ??= await this.deps.budgetOf(seedId);
+      held ??= await this.heldBy(open);
+      let budget = sent;
+      for (const [sourceShardId, use] of held) {
+        if (sourceShardId === plan.sourceShardId) continue;
+        budget = {
+          jobsUsed: budget.jobsUsed + use.jobsUsed,
+          bytesUsed: budget.bytesUsed + use.bytesUsed,
+        };
+      }
       const sized = await this.sized(seedId, plan, policy, budget);
       if (!sized) continue;
       const existing = open.find((action) => action.sourceShardId === plan.sourceShardId);
       if (existing) {
         if (sameMoveSet(sized.plan, existing) || !this.made.has(existing.id)) continue;
         if (!(await this.expire(existing, PLAN_CHANGED))) continue;
+        held.delete(plan.sourceShardId);
       }
       rejected ??= await this.rejectedSince(seedId, now);
       if (rejected.some((action) => sameMoveSet(sized.plan, action))) continue;
       const steps = await this.create(seedId, sized.plan, sized.bytesPerKey, policy, now);
-      if (steps) {
-        budget = {
-          jobsUsed: budget.jobsUsed + steps.length,
-          bytesUsed: steps.reduce((total, step) => total + step.bytesEstimated, budget.bytesUsed),
-        };
-      }
+      if (steps) held.set(plan.sourceShardId, useOf(steps));
     }
+  }
+
+  private async heldBy(
+    open: PlacementAction[],
+  ): Promise<Map<string, { jobsUsed: number; bytesUsed: number }>> {
+    const held = new Map<string, { jobsUsed: number; bytesUsed: number }>();
+    for (const action of open) {
+      const read = await this.store.getPlacementAction(action.id);
+      if (read) held.set(action.sourceShardId, useOf(read.steps));
+    }
+    return held;
   }
 
   private async rejectedSince(seedId: string, now: number): Promise<PlacementAction[]> {
