@@ -330,21 +330,6 @@ function planOf(plan: RebalancePlan): RebalancePlan {
   return rest;
 }
 
-const STARTED_STATES: PlacementActionState[] = [
-  'running',
-  'verifying',
-  'succeeded',
-  'ineffective',
-  'inconclusive',
-  'aborted',
-  'aborted_pending',
-  'failed',
-  'rolling_back',
-  'rolled_back',
-  'rollback_blocked',
-  'rollback_failed',
-];
-
 export class PlacementRunner implements SlotMoveFollower {
   private readonly store: PlacementRunnerStore;
   private readonly port: SlotMovePort;
@@ -1473,7 +1458,7 @@ export class PlacementRunner implements SlotMoveFollower {
     this.forgetOld(now);
     const page = await this.store.listPlacementActions(seedId, {
       limit: 100,
-      states: STARTED_STATES,
+      startedOnly: true,
     });
     const kept = page.items.filter(
       (action) =>

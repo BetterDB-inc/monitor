@@ -850,6 +850,22 @@ describe.each([
     expect(filtered.items.map((each) => each.id)).toEqual(['a3', 'a1']);
   });
 
+  it('lists only the actions that started when asked to', async () => {
+    await storage.createPlacementAction(action('never', { state: 'expired', createdAt: 300 }), []);
+    await storage.createPlacementAction(
+      action('started', { state: 'expired', createdAt: 200, startedAt: 210 }),
+      [],
+    );
+    await storage.createPlacementAction(
+      action('failed', { state: 'failed', createdAt: 100, startedAt: 110 }),
+      [],
+    );
+
+    const page = await storage.listPlacementActions('conn-a', { startedOnly: true });
+
+    expect(page.items.map((each) => each.id)).toEqual(['started', 'failed']);
+  });
+
   it.each([
     ['not base64url', 'zzz!'],
     ['without an id', Buffer.from('100:').toString('base64url')],

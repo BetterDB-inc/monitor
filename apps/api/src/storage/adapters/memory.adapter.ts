@@ -1629,6 +1629,7 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
         (action) =>
           action.connectionId === connectionId &&
           (!params.states || params.states.includes(action.state)) &&
+          (!params.startedOnly || action.startedAt !== null) &&
           (params.from === undefined || action.createdAt >= params.from) &&
           (params.to === undefined || action.createdAt <= params.to) &&
           (!after ||

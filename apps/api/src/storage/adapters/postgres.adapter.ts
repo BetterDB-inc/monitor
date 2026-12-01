@@ -4996,6 +4996,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       if (params.states.length === 0) return { items: [], nextCursor: null };
       where.push(`state = ANY(${arg(params.states)}::text[])`);
     }
+    if (params.startedOnly) where.push('started_at IS NOT NULL');
     if (params.from !== undefined) where.push(`created_at >= ${arg(params.from)}`);
     if (params.to !== undefined) where.push(`created_at <= ${arg(params.to)}`);
     if (params.cursor) {

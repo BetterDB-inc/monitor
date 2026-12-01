@@ -541,6 +541,25 @@ describe('PlacementRunner', () => {
       expect(await runner().budgetOf('seed')).toEqual({ jobsUsed: 1, bytesUsed: 5000 });
     });
 
+    it('keeps listing a run that started and then expired because the budget ran out', async () => {
+      const other = new FakePort();
+      other.plans = port.plans;
+      const create = store.createPlacementAction.bind(store);
+      jest.spyOn(store, 'createPlacementAction').mockImplementationOnce(async (action, steps) => {
+        await runner(other).run('seed-a', 'src', confirmed(), ACTOR, tight);
+        return create(action, steps);
+      });
+      await runner().run('seed-a', 't2', confirmed('t2'), ACTOR, tight);
+      expect((await store.getPlacementAction('action-1'))?.action).toMatchObject({
+        state: 'expired',
+        startedAt: expect.any(Number),
+      });
+
+      const runs = await runner().followRuns('seed-a');
+
+      expect(runs.map((run) => run.sourceShardId).sort()).toEqual(['src', 't2']);
+    });
+
     it('blocks a first step before storing it when its bytes take the hour over the byte cap', async () => {
       const atCap = {
         ...POLICY,
@@ -1143,6 +1162,31 @@ describe('PlacementRunner', () => {
     });
     expect(stored?.steps.map((step) => step.state)).toEqual(['cancelled', 'cancelled']);
     expect(port.sends).toHaveLength(1);
+  });
+
+  it('keeps listing a run that expired after its gate stayed closed for 30 minutes', async () => {
+    await runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+    await store.updatePlacementStep('action-1', 0, null, {
+      state: 'planned',
+      sendingAt: null,
+      startedAt: null,
+      jobsBefore: null,
+      job: null,
+    });
+    const later = runner();
+    later.setGate(async () => ({
+      allowed: false,
+      blockers: [{ kind: 'budget', scope: 'cluster', detail: 'Budget used.' }],
+      warnings: [],
+    }));
+    await later.tick();
+    now += PLACEMENT_STEP_BLOCKED_MS;
+    await later.tick();
+    expect((await store.getPlacementAction('action-1'))?.action.state).toBe('expired');
+
+    const runs = await later.followRuns('seed-a');
+
+    expect(runs.map((run) => run.sourceShardId)).toEqual(['src']);
   });
 
   it('expires a running action when the cluster stays unreadable 30 minutes before any step moved', async () => {
@@ -3252,12 +3296,12 @@ describe('PlacementRunner', () => {
       const made = runner();
       await made.approve(id, confirmed(), ACTOR, 'ui', POLICY);
       const proposal = (await store.getPlacementAction(id))!;
-      for (let i = 0; i < 120; i += 1) {
+      for (let i = 0; i < 150; i += 1) {
         await store.createPlacementAction(
           {
             ...proposal.action,
             id: `later-${i}`,
-            state: i % 2 ? 'proposed' : 'expired',
+            state: i % 5 ? 'expired' : 'proposed',
             createdAt: START + 1 + i,
             approvedAt: null,
             startedAt: null,
