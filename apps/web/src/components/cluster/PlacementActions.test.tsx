@@ -5,6 +5,7 @@ import {
   DEFAULT_PLACEMENT_SETTINGS,
   PLACEMENT_OPEN_STATES,
   type PlacementAction,
+  type PlacementSettings,
   type PlacementStatus,
 } from '@betterdb/shared';
 import type { RebalancePlan } from '../../types/anomaly';
@@ -173,13 +174,14 @@ async function show(
   items: PlacementAction[],
   pausedAt: number | null = null,
   discovered: DiscoveredNode[] = nodes,
+  settings: PlacementSettings = action().settingsSnapshot,
 ) {
   api.listActions.mockResolvedValue({ items, nextCursor: null });
   discover.mockResolvedValue(discovered);
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={client}>
-      <PlacementActions connectionId="conn-1" pausedAt={pausedAt} />
+      <PlacementActions connectionId="conn-1" pausedAt={pausedAt} settings={settings} />
     </QueryClientProvider>,
   );
   await act(async () => {
@@ -232,6 +234,19 @@ describe('PlacementActions', () => {
     await show([]);
 
     expect(await screen.findByText('No slot move is proposed.')).toBeInTheDocument();
+  });
+
+  it('shows the policy an approval runs with, not the one the proposal was made under', async () => {
+    await show([action()], null, nodes, {
+      ...action().settingsSnapshot,
+      maxMigrationsPerHour: 5,
+      maintenanceWindows: [],
+    });
+
+    const dialog = await openDialog('Approve');
+    const rules = within(dialog).getByRole('list', { name: 'Policy rules' });
+    expect(rules).toHaveTextContent('At most 5 moves an hour.');
+    expect(rules).toHaveTextContent('No maintenance windows.');
   });
 
   it('repeats the moves, warnings, unwatched nodes and policy rules before approving', async () => {

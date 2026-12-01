@@ -324,7 +324,11 @@ function ClusterPlacementCard({ connectionId }: { connectionId: string | undefin
               <BalanceBars balance={status.balance} settings={status.settings} />
               <Recommendations status={status} stale={!!error} />
               {status.mode === 'approve' ? (
-                <PlacementActions connectionId={connectionId} pausedAt={status.pausedAt} />
+                <PlacementActions
+                  connectionId={connectionId}
+                  pausedAt={status.pausedAt}
+                  settings={status.settings}
+                />
               ) : (
                 status.pausedAt !== null && (
                   <PauseControl

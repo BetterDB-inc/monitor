@@ -148,6 +148,7 @@ function DecisionDialog({
   plan,
   decision,
   nodes,
+  settings,
   onConfirm,
   onClose,
 }: {
@@ -155,6 +156,7 @@ function DecisionDialog({
   plan: RebalancePlan;
   decision: Decision;
   nodes: DiscoveredNode[] | null;
+  settings: PlacementSettings;
   onConfirm: () => Promise<unknown>;
   onClose: () => void;
 }) {
@@ -238,7 +240,7 @@ function DecisionDialog({
           <div className="space-y-1">
             <p className="font-medium">Policy rules</p>
             <ul aria-label="Policy rules" className="list-disc pl-5 text-muted-foreground">
-              {policyRules(action.settingsSnapshot).map((rule) => (
+              {policyRules(settings).map((rule) => (
                 <li key={rule}>{rule}</li>
               ))}
             </ul>
@@ -363,9 +365,11 @@ type Open =
 export function PlacementActions({
   connectionId,
   pausedAt,
+  settings,
 }: {
   connectionId: string;
   pausedAt: number | null;
+  settings: PlacementSettings;
 }) {
   const canMutate = useCanMutate();
   const { actions, error, nodes, approve, reject, cancel } = usePlacementActions(connectionId);
@@ -443,6 +447,7 @@ export function PlacementActions({
           plan={open.plan}
           decision={open.kind}
           nodes={nodes}
+          settings={settings}
           onConfirm={() => (open.kind === 'approve' ? approve : reject)(open.action)}
           onClose={() => setOpen(null)}
         />
