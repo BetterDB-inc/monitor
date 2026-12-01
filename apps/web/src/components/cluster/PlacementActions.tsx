@@ -147,7 +147,27 @@ const INCONCLUSIVE: Record<NonNullable<PlacementVerdict['reason']>, string> = {
   cluster_moved: 'Could not be judged: the load of the whole cluster changed.',
 };
 
-function outcome(action: PlacementAction): string {
+const RETRYABLE_ROLLBACK: PlacementActionState[] = [
+  'rollback_failed',
+  'rollback_blocked',
+  'expired',
+];
+
+const REQUESTED_ROLLBACK: Partial<Record<PlacementActionState, string>> = {
+  rolled_back: 'rolled back on request',
+  rollback_failed: 'the rollback on request failed',
+  rollback_blocked: 'the rollback on request was blocked',
+  expired: "the rollback on request didn't start",
+};
+
+function requestedRollback(rollback: PlacementAction | undefined): string {
+  if (!rollback) return 'rolled back on request';
+  return REQUESTED_ROLLBACK[rollback.state] ?? 'rolling back on request';
+}
+
+const sentence = (text: string) => `${text.charAt(0).toUpperCase()}${text.slice(1)}.`;
+
+function outcome(action: PlacementAction, rollback?: PlacementAction): string {
   const withMessage = (text: string) => (action.message ? `${text} ${action.message}` : text);
   if (action.kind === 'rollback') {
     return withMessage(ROLLBACK_ENDS[action.state] ?? `${action.state}.`);
@@ -156,28 +176,32 @@ function outcome(action: PlacementAction): string {
   if (worseEnd) return action.state === 'rolled_back' ? worseEnd : withMessage(worseEnd);
   const verdict = verdictOf(action);
   if (!verdict) return `${action.state}.`;
-  const handRolledBack = action.rolledBackBy ? ' Rolled back on request.' : '';
+  const requested = requestedRollback(rollback);
+  const handRolledBack = action.rolledBackBy ? ` ${sentence(requested)}` : '';
   switch (verdict.verdict) {
     case 'pass':
       return `Helped as projected: ${measuredText(verdict)}${handRolledBack}`;
     case 'ineffective': {
       const text = measuredText(verdict);
-      return `Didn't help as projected: ${action.rolledBackBy ? 'rolled back on request' : 'not rolled back'}. ${text.charAt(0).toUpperCase()}${text.slice(1)}`;
+      return `Didn't help as projected: ${action.rolledBackBy ? requested : 'not rolled back'}. ${text.charAt(0).toUpperCase()}${text.slice(1)}`;
     }
     case 'inconclusive':
       return `${INCONCLUSIVE[verdict.reason ?? 'no_samples']}${handRolledBack}`;
     case 'worse':
-      return action.rolledBackBy
-        ? 'Made things worse: rolled back on request.'
-        : 'Made things worse: not rolled back.';
+      return `Made things worse: ${action.rolledBackBy ? requested : 'not rolled back'}.`;
   }
 }
 
-function canRollBack(action: PlacementAction, now: number): boolean {
+function canRollBack(
+  action: PlacementAction,
+  rollback: PlacementAction | undefined,
+  now: number,
+): boolean {
   return (
     action.kind !== 'rollback' &&
     ROLLBACKABLE.includes(action.state) &&
-    action.rolledBackBy === null &&
+    (action.rolledBackBy === null ||
+      (rollback !== undefined && RETRYABLE_ROLLBACK.includes(rollback.state))) &&
     action.endedAt !== null &&
     now - action.endedAt < ROLLBACK_WINDOW_MS
   );
@@ -576,6 +600,11 @@ export function PlacementActions({
       ? { ...open, ...withPlans.find(({ action }) => action.id === open.action.id) }
       : null;
   const now = Date.now();
+  const known = new Map(
+    [...(actions ?? []), ...(finished ?? [])].map((action) => [action.id, action]),
+  );
+  const rollbackOf = (action: PlacementAction) =>
+    action.rolledBackBy === null ? undefined : known.get(action.rolledBackBy);
   const ended = (finished ?? []).flatMap((action) => {
     const plan = placementPlanOf(action);
     return plan ? [{ action, plan }] : [];
@@ -654,11 +683,11 @@ export function PlacementActions({
             return (
               <li key={action.id} className="space-y-1">
                 <p>{summary(plan, action)}</p>
-                <p className="text-muted-foreground">{outcome(action)}</p>
+                <p className="text-muted-foreground">{outcome(action, rollbackOf(action))}</p>
                 {worse.length > 0 && (
                   <WorseNodes connectionId={connectionId} plan={plan} worse={worse} />
                 )}
-                {canMutate && canRollBack(action, now) && (
+                {canMutate && canRollBack(action, rollbackOf(action), now) && (
                   <Button
                     size="sm"
                     variant="outline"

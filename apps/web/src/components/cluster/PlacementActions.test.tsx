@@ -802,6 +802,38 @@ describe('PlacementActions', () => {
       }
     });
 
+    it.each([
+      ['rollback_failed', 'The rollback on request failed.'],
+      ['rollback_blocked', 'The rollback on request was blocked.'],
+      ['expired', "The rollback on request didn't start."],
+    ] as const)(
+      'says the rollback on request ended %s and offers it again',
+      async (state, text) => {
+        await show([], null, nodes, [
+          finished({ id: 'act-4', kind: 'rollback', rollbackOf: 'act-3', state, verdict: null }),
+          finished({ rolledBackBy: 'act-4' }),
+        ]);
+
+        const original = within(await finishedList()).getAllByRole('listitem')[1];
+        expect(original).toHaveTextContent(text);
+        expect(original).not.toHaveTextContent('Rolled back on request.');
+        expect(within(original).getByRole('button', { name: 'Roll back' })).toBeEnabled();
+      },
+    );
+
+    it('says a move is rolling back on request while its rollback runs', async () => {
+      await show(
+        [finished({ id: 'act-4', kind: 'rollback', rollbackOf: 'act-3', state: 'running' })],
+        null,
+        nodes,
+        [finished({ rolledBackBy: 'act-4' })],
+      );
+
+      const original = within(await finishedList()).getByRole('listitem');
+      expect(original).toHaveTextContent('Rolling back on request.');
+      expect(within(original).queryByRole('button', { name: 'Roll back' })).not.toBeInTheDocument();
+    });
+
     it('offers no rollback for a move that ended more than 24 hours ago', async () => {
       await show([], null, nodes, [finished({ endedAt: NOW - 24 * 60 * 60_000 - 1 })]);
 
