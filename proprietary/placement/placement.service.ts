@@ -227,6 +227,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   private readonly policyGeneration = new Map<string, number>();
   private readonly supportCache = new Map<string, { at: number; support: PlacementSupport }>();
   private readonly supportReads = new Map<string, Promise<PlacementSupport>>();
+  private readonly nodeCpuReads = new Set<string>();
   private readonly aclDenied = new Map<string, string | null>();
   private readonly triggers = new PlacementTriggers();
   private readonly policyRefreshes = new Map<string, Promise<unknown>>();
@@ -348,6 +349,26 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     const cached = this.policyCache.get(seedId);
     if (!cached || Date.now() - cached.at >= POLICY_CACHE_MS) this.refreshPolicy(seedId);
     this.triggers.observe(seedId, sample, this.prometheus.shardLoadStalenessMs);
+    this.readNodeCpu(seedId);
+  }
+
+  private readNodeCpu(seedId: string): void {
+    if (this.nodeCpuReads.has(seedId)) return;
+    const cached = this.policyCache.get(seedId);
+    const mode = cached ? this.modeOf(cached.policy, seedId) : PLACEMENT_DEFAULT_MODE;
+    if (mode === 'observe' && !this.runner.actionOpen(seedId)) return;
+    this.nodeCpuReads.add(seedId);
+    void this.anomaly
+      .readPrimaryCpu(seedId)
+      .then((cpuSecByNode) => {
+        if (cpuSecByNode) this.runner.observeNodeCpu(seedId, Date.now(), cpuSecByNode);
+      })
+      .catch((err: unknown) => {
+        this.logger.debug(
+          `Could not read the CPU of the primaries of ${seedId}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      })
+      .finally(() => this.nodeCpuReads.delete(seedId));
   }
 
   private refreshPolicy(seedId: string): void {

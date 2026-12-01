@@ -100,6 +100,7 @@ class FakePort implements SlotMovePort {
   pinged: string[] = [];
   kept: Array<Array<{ connectionId: string; nodeId: string }>> = [];
   tripped: Array<{ connectionId: string; actionId: string; message: string }> = [];
+  slotCpu = new Map<string, number>();
 
   seedOf(connectionId: string) {
     return connectionId.startsWith('seed') ? 'seed' : connectionId;
@@ -144,6 +145,9 @@ class FakePort implements SlotMovePort {
   }
   sampleOf() {
     return null;
+  }
+  slotCpuOf(_connectionId: string, nodeId: string) {
+    return this.slotCpu.get(nodeId) ?? null;
   }
   async placementActionStarted(connectionId: string, action: PlacementAction, step: PlacementStep) {
     this.raised.push({ connectionId, actionId: action.id, step: step.index });
@@ -273,9 +277,9 @@ describe('PlacementRunner', () => {
     expect((await store.getPlacementAction('action-1'))?.action.anomalyEventIds).toEqual([
       'event-1',
     ]);
-    now += 10 * MINUTE;
+    now += 11 * MINUTE;
     await follower.tick();
-    expect((await store.getPlacementAction('action-1'))?.action.state).toBe('succeeded');
+    expect((await store.getPlacementAction('action-1'))?.action.state).toBe('inconclusive');
     expect(other.resolved).toEqual([['event-1']]);
   });
 
@@ -2108,13 +2112,13 @@ describe('PlacementRunner', () => {
         blockedBy: 'migration_running',
       });
 
-      now += 10 * MINUTE;
+      now += 11 * MINUTE;
       await one.tick();
 
       const stored = await store.getPlacementAction('action-1');
       expect(stored?.action).toMatchObject({
-        state: 'succeeded',
-        verdict: { outcomeUnavailable: true },
+        state: 'inconclusive',
+        verdict: { verdict: 'inconclusive', reason: 'no_samples' },
       });
       expect(port.resolved).toEqual([['event-1']]);
       const next = await one.run('seed-a', 't3', confirmed('t3'), ACTOR, POLICY);
@@ -2497,7 +2501,7 @@ describe('PlacementRunner', () => {
         expect(port.tripped).toEqual([]);
       });
 
-      it('verifies a move whose last step ends while its cancel is refused, and ends it succeeded', async () => {
+      it('verifies a move whose last step ends while its cancel is refused, and ends it with its verdict', async () => {
         port.cancelSlotMigrations = async (_connectionId, source) => {
           port.cancels.push(source.id);
           return { status: 'not_sent', message: 'The connection was lost.' };
@@ -2529,11 +2533,11 @@ describe('PlacementRunner', () => {
         expect((await store.getPlacementAction('action-1'))?.action.state).toBe('verifying');
         expect(await one.cancelSource('seed-a', 'src', ACTOR)).toEqual({ status: 'not_running' });
 
-        now += 10 * MINUTE;
+        now += 11 * MINUTE;
         await one.tick();
 
         const stored = await store.getPlacementAction('action-1');
-        expect(stored?.action.state).toBe('succeeded');
+        expect(stored?.action.state).toBe('inconclusive');
         expect(stored?.steps.map((step) => step.state)).toEqual(['done', 'done']);
         expect(port.endedActions).toEqual(['action-1']);
       });
@@ -3908,6 +3912,176 @@ describe('PlacementRunner', () => {
       expect(await store.claimPlacementStep(id, 0, { jobsBefore: [], sendingAt: now })).toBeNull();
       expect(port.resolved).toEqual([['event-1']]);
       expect(audits.at(-1)).toMatchObject({ action: 'placement.action.abort', statusCode: 200 });
+    });
+  });
+  describe('verifying a finished move on node CPU', () => {
+    const OTHERS = { t3: 200_000, n4: 200_000, n5: 200_000 };
+    const BEFORE = { src: 500_000, t1: 200_000, t2: 200_000, ...OTHERS };
+    const PROJECTED = { src: 350_000, t1: 275_000, t2: 275_000, ...OTHERS };
+    const READ_MS = 15_000;
+    let one: PlacementRunner;
+    let cpuSec: Record<string, number>;
+
+    const read = () => {
+      for (const [node, rate] of Object.entries(lastRates)) {
+        cpuSec[node] = (cpuSec[node] ?? 0) + (rate * READ_MS) / 1_000_000_000;
+      }
+      one.observeNodeCpu('seed', now, { ...cpuSec });
+    };
+    let lastRates: Record<string, number> = BEFORE;
+
+    const runFor = async (ms: number, rates: Record<string, number> | null) => {
+      for (let passed = 0; passed < ms; passed += READ_MS) {
+        now += READ_MS;
+        if (rates) {
+          lastRates = rates;
+          read();
+        }
+        await one.tick();
+      }
+    };
+
+    const finishMove = async () => {
+      port.report = {
+        jobViews: [{ jobName: 'job-1', sourceNodeId: 'src', targetNodeId: 't1', slotRange: '0-9' }],
+        finishedJobs: [],
+        failed: [],
+      };
+      now += 1_000;
+      await one.followRuns('seed-a');
+      port.report = empty();
+      port.nodes = port.nodes.map((each) =>
+        each.id === 't1' ? { ...each, slots: [...each.slots, [0, 9]] } : each,
+      );
+      now += 10_000;
+      await one.followRuns('seed-a');
+      now += PLACEMENT_STEP_PAUSE_MS;
+      await one.tick();
+      port.nodes = port.nodes.map((each) =>
+        each.id === 't2' ? { ...each, slots: [...each.slots, [10, 19]] } : each,
+      );
+      now += 10_000;
+      await one.followRuns('seed-a');
+      expect((await store.getPlacementAction('action-1'))?.action.state).toBe('verifying');
+    };
+
+    const start = async (
+      settings: Partial<PlacementSettings> = {},
+      before: Record<string, number> | null = BEFORE,
+    ) => {
+      port.plans.set('src', {
+        ...plan('src'),
+        moves: plan('src').moves.map((each) => ({ ...each, cpuUsecPerSecond: 75_000 })),
+      });
+      one = runner();
+      cpuSec = {};
+      lastRates = BEFORE;
+      if (before) {
+        now -= 10 * MINUTE + READ_MS;
+        await runFor(10 * MINUTE + READ_MS, before);
+      }
+      await one.run('seed-a', 'src', confirmed(), ACTOR, {
+        ...POLICY,
+        settings: { ...defaultPlacementSettings(), ...settings },
+      });
+      await finishMove();
+    };
+
+    const stored = async () => (await store.getPlacementAction('action-1'))!.action;
+
+    it('stores the node CPU of every primary over verifyMinutes before the move', async () => {
+      await start();
+
+      const { nodeCpu } = (await stored()).loadBefore as { nodeCpu: Record<string, number> };
+      expect(
+        Object.fromEntries(Object.entries(nodeCpu).map(([node, cpu]) => [node, Math.round(cpu)])),
+      ).toEqual(BEFORE);
+    });
+
+    it('keeps verifying until the move settled and verifyMinutes of reads were taken', async () => {
+      await start();
+
+      await runFor(MINUTE + 9 * MINUTE, PROJECTED);
+
+      expect((await stored()).state).toBe('verifying');
+    });
+
+    it('passes a move whose node CPU dropped as projected, and closes its event', async () => {
+      await start();
+
+      await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+      const action = await stored();
+      expect(action.state).toBe('succeeded');
+      expect(action.verifiedAt).toBeGreaterThan(START);
+      expect(action.verdict).toMatchObject({ verdict: 'pass', worse: [] });
+      expect((action.verdict as { measuredNodeRatio: number }).measuredNodeRatio).toBeCloseTo(
+        350 / 237.5,
+      );
+      expect(action.loadMeasured).toEqual({
+        measuredNodeRatio: (action.verdict as { measuredNodeRatio: number }).measuredNodeRatio,
+      });
+      expect(port.resolved).toEqual([['event-1']]);
+      expect(one.actionOpen('seed-a')).toBe(false);
+    });
+
+    it('ends a move ineffective when the node CPU stays on the source', async () => {
+      await start();
+
+      await runFor(MINUTE + 10 * MINUTE + READ_MS, { ...PROJECTED, src: 500_000 });
+
+      const action = await stored();
+      expect(action.state).toBe('ineffective');
+      expect(action.verdict).toMatchObject({ verdict: 'ineffective' });
+      expect(port.resolved).toEqual([['event-1']]);
+    });
+
+    it('ends a move inconclusive when no node CPU was read', async () => {
+      await start({}, null);
+
+      await runFor(MINUTE + 10 * MINUTE + READ_MS, null);
+
+      const action = await stored();
+      expect(action.state).toBe('inconclusive');
+      expect(action.verdict).toMatchObject({ verdict: 'inconclusive', reason: 'no_samples' });
+      expect(port.resolved).toEqual([['event-1']]);
+    });
+
+    it('PINGs the nodes of the move while verifying and flags a slow target without autoRollback', async () => {
+      await start({ autoRollback: false });
+      port.pings.set('t1', 80);
+
+      await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+      const action = await stored();
+      expect(action.state).toBe('succeeded');
+      expect(action.verdict).toMatchObject({
+        verdict: 'worse',
+        worse: [{ nodeId: 't1', rule: 'ping', value: 80, limit: 50 }],
+      });
+    });
+
+    it('keeps the PING clients of the nodes it verifies', async () => {
+      await start();
+      await one.guard();
+
+      expect(new Set(port.kept.at(-1)?.map((each) => each.nodeId))).toEqual(
+        new Set(['src', 't1', 't2']),
+      );
+    });
+
+    it('records the slot CPU each finished step carried', async () => {
+      await start();
+      port.slotCpu.set('t1', 70_000);
+
+      await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+      expect((await stored()).verdict).toMatchObject({
+        carried: [
+          { stepIndex: 0, slotCpuBefore: 75_000, slotCpuNow: 70_000 },
+          { stepIndex: 1, slotCpuBefore: 75_000, slotCpuNow: null },
+        ],
+      });
     });
   });
 });

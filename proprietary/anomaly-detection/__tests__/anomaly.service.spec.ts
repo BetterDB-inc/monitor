@@ -5076,6 +5076,34 @@ describe('AnomalyService', () => {
             ]);
           });
 
+          it('reads the CPU counters of every primary for the placement verifier', async () => {
+            const cpu = (sys: string, user: string) =>
+              `# CPU\r\nused_cpu_sys:${sys}\r\nused_cpu_user:${user}\r\n`;
+            const { clients, discovery } = dialMemory({
+              a0000000: cpu('1.5', '2.5'),
+              b0000000: cpu('3', '1'),
+              c0000000: '# CPU\r\nused_cpu_sys:x\r\n',
+              d0000000: cpu('9', '9'),
+            });
+            (discovery as any).discoverNodesIsolated = jest.fn(async () => [
+              ...IDS.map((id) => ({ id, role: 'master' })),
+              { id: 'd0000000', role: 'replica', masterId: 'a0000000' },
+            ]);
+
+            expect(await service.readPrimaryCpu('conn-a')).toEqual({ a0000000: 4, b0000000: 4 });
+            expect(clients.a0000000.info).toHaveBeenCalledWith('cpu');
+            expect(clients.d0000000.info).not.toHaveBeenCalled();
+          });
+
+          it('reads no primary CPU when the cluster cannot be listed', async () => {
+            const { discovery } = dialMemory({});
+            (discovery as any).discoverNodesIsolated = jest.fn(async () => {
+              throw new Error('ECONNREFUSED');
+            });
+
+            expect(await service.readPrimaryCpu('conn-a')).toBeNull();
+          });
+
           it('names the node of each open event, by address or by the connection it came from', async () => {
             const registry = (service as any).connectionRegistry;
             registry.listMembers.mockReturnValue([{ id: 'conn-b' }]);
@@ -7212,7 +7240,7 @@ describe('AnomalyService', () => {
             slotsOf.b0000000 = [[10, 11], [100, 107]];
             clock += 5_000;
             await followRebalanceRuns('conn-a');
-            clock += 10 * 60_000;
+            clock += 11 * 60_000;
             expect(await followRebalanceRuns('conn-a')).toMatchObject([
               { outcomeUnavailable: true },
             ]);
@@ -37398,6 +37426,29 @@ describe('AnomalyService', () => {
           expect(slotEvents()).toHaveLength(0);
         });
       });
+    });
+  });
+
+  describe('slot CPU of a moved range', () => {
+    it('adds up the CPU of the slots in the ranges that the target node now serves', () => {
+      const slot = (n: number, cpu: number) => ({
+        slot: n,
+        cpuUsecPerSecond: cpu,
+        networkBytesInPerSecond: 0,
+        networkBytesOutPerSecond: 0,
+        keyCount: 1,
+      });
+      const getSlots = jest.fn(() => [slot(0, 10), slot(4, 20), slot(5, 99), slot(40, 5)]);
+      (service as any).shardLoad = { getSlots };
+
+      expect(
+        service.slotCpuOf('conn-a', 'b0000000', [
+          [0, 4],
+          [40, 41],
+        ]),
+      ).toBe(35);
+      expect(getSlots).toHaveBeenCalledWith('conn-a', 'b0000000');
+      expect(service.slotCpuOf('conn-a', 'b0000000', [[100, 101]])).toBeNull();
     });
   });
 

@@ -1,5 +1,6 @@
 import type {
   PlacementAction,
+  PlacementVerdict,
   PlacementGateResult,
   PlacementSettings,
   PlacementStep,
@@ -43,9 +44,28 @@ export type PlacementNextMove =
   | { kind: 'expire'; message: string }
   | { kind: 'fail'; message: string };
 
-export interface PlacementVerdict {
+interface StoredVerdict extends Partial<PlacementVerdict> {
   outcome?: { projectedRatio: number; actualRatio: number; measuredAt: number };
   outcomeUnavailable?: boolean;
+}
+
+function outcomeOf(
+  action: PlacementAction,
+): Pick<RebalanceRunView, 'outcome' | 'outcomeUnavailable'> {
+  const stored = (action.verdict ?? {}) as StoredVerdict;
+  if (stored.verdict === undefined) {
+    return { outcome: stored.outcome, outcomeUnavailable: stored.outcomeUnavailable };
+  }
+  if (stored.reason === 'no_samples' || action.verifiedAt === null) {
+    return { outcomeUnavailable: true };
+  }
+  return {
+    outcome: {
+      projectedRatio: stored.projectedNodeRatio ?? 0,
+      actualRatio: stored.measuredNodeRatio ?? 0,
+      measuredAt: action.verifiedAt,
+    },
+  };
 }
 
 export const slotsOf = (ranges: ReadonlyArray<readonly [number, number]>) =>
@@ -409,7 +429,6 @@ export function actionRunView(
   const endedAt =
     action.endedAt ??
     (state !== 'running' && stepEnds.length > 0 ? Math.max(...stepEnds) : undefined);
-  const verdict = (action.verdict ?? {}) as PlacementVerdict;
   return defined({
     sourceShardId: action.sourceShardId,
     sourceAddr: source?.nodeAddr ?? '',
@@ -421,7 +440,6 @@ export function actionRunView(
     jobs,
     state,
     endedAt,
-    outcome: verdict.outcome,
-    outcomeUnavailable: verdict.outcomeUnavailable,
+    ...outcomeOf(action),
   });
 }

@@ -1,4 +1,4 @@
-import { NODE_CPU_KEEP_MS, NodeCpuHistory } from '../placement-node-cpu';
+import { NODE_CPU_KEEP_MS, NodeCpuHistory, nodeCpuBeforeOf } from '../placement-node-cpu';
 
 const SECOND = 1_000;
 
@@ -59,5 +59,17 @@ describe('NodeCpuHistory', () => {
     kept.add(25 * SECOND, { a: 99, b: 99 });
 
     expect(kept.size).toBe(4);
+  });
+});
+
+describe('nodeCpuBeforeOf', () => {
+  it('reads the node CPU stored as the load before a move', () => {
+    expect(nodeCpuBeforeOf({ pings: [], nodeCpu: { a: 1, b: 2 } })).toEqual({ a: 1, b: 2 });
+  });
+
+  it('drops values that are not numbers and reads nothing from an old load', () => {
+    expect(nodeCpuBeforeOf({ nodeCpu: { a: 1, b: 'x', c: null } })).toEqual({ a: 1 });
+    expect(nodeCpuBeforeOf({ pings: [] })).toEqual({});
+    expect(nodeCpuBeforeOf(null)).toEqual({});
   });
 });

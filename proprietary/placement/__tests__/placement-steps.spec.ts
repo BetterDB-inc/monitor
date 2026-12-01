@@ -708,4 +708,33 @@ describe('actionRunView', () => {
       outcome,
     });
   });
+  it('shows a node CPU verdict as the measured outcome of the run', () => {
+    const verdict = {
+      verdict: 'pass',
+      projectedDrop: 1,
+      actualDrop: 1,
+      nodeRatioBefore: 2.5,
+      projectedNodeRatio: 1.3,
+      measuredNodeRatio: 1.4,
+      worse: [],
+      carried: [],
+    };
+    const done = steps().map((each) => ({ ...each, state: 'done' as const }));
+
+    expect(
+      actionRunView(action({ state: 'succeeded', verdict, verifiedAt: NOW }), done),
+    ).toMatchObject({
+      outcome: { projectedRatio: 1.3, actualRatio: 1.4, measuredAt: NOW },
+    });
+    const unread = actionRunView(
+      action({
+        state: 'inconclusive',
+        verdict: { ...verdict, verdict: 'inconclusive', reason: 'no_samples' },
+        verifiedAt: NOW,
+      }),
+      done,
+    );
+    expect(unread.outcome).toBeUndefined();
+    expect(unread.outcomeUnavailable).toBe(true);
+  });
 });

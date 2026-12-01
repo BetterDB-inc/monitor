@@ -7934,6 +7934,34 @@ export class AnomalyService
     this.clusterDiscovery?.keepPingClients(nodes);
   }
 
+  async readPrimaryCpu(connectionId: string): Promise<Record<string, number> | null> {
+    const discovery = this.clusterDiscovery;
+    if (!discovery || !this.dialsDataNodes(connectionId)) return null;
+    const nodes = await discovery
+      .discoverNodesIsolated(connectionId, AnomalyService.FANOUT_COMMAND_TIMEOUT_MS)
+      .catch((): null => null);
+    if (!nodes) return null;
+    const cpuSecByNode: Record<string, number> = {};
+    await Promise.all(
+      nodes
+        .filter((node) => node.role === 'master')
+        .map(async (node) => {
+          const raw = await this.readShard(
+            connectionId,
+            node.id,
+            'reading INFO cpu on the node timed out',
+            (client) => client.info('cpu'),
+          ).catch((): null => null);
+          if (raw === null) return;
+          const cpu = (InfoParser.parse(raw) as Record<string, Record<string, string> | undefined>)
+            .cpu;
+          const used = Number(cpu?.used_cpu_sys) + Number(cpu?.used_cpu_user);
+          if (Number.isFinite(used)) cpuSecByNode[node.id] = used;
+        }),
+    );
+    return cpuSecByNode;
+  }
+
   private async readShardInfo(
     connectionId: string,
     shardId: string,
@@ -12762,6 +12790,19 @@ export class AnomalyService
 
   sampleOf(connectionId: string): ShardLoadSample | null {
     return this.shardLoad?.getLatest(connectionId) ?? null;
+  }
+
+  slotCpuOf(
+    connectionId: string,
+    nodeId: string,
+    ranges: ReadonlyArray<[number, number]>,
+  ): number | null {
+    const moved = (this.shardLoad?.getSlots(connectionId, nodeId) ?? []).filter((each) =>
+      ranges.some(([start, end]) => each.slot >= start && each.slot <= end),
+    );
+    return moved.length === 0
+      ? null
+      : moved.reduce((total, each) => total + each.cpuUsecPerSecond, 0);
   }
 
   placementActionProposed(connectionId: string, action: PlacementAction): void {

@@ -65,3 +65,14 @@ export class NodeCpuHistory {
     return this.reads.filter((read) => read.at >= fromMs && read.at <= toMs);
   }
 }
+
+export function nodeCpuBeforeOf(loadBefore: unknown): Record<string, number> {
+  const stored = (loadBefore as { nodeCpu?: unknown } | null)?.nodeCpu;
+  if (typeof stored !== 'object' || stored === null) return {};
+  return Object.fromEntries(
+    Object.entries(stored).filter(
+      (entry): entry is [string, number] =>
+        typeof entry[1] === 'number' && Number.isFinite(entry[1]),
+    ),
+  );
+}

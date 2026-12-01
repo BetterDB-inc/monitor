@@ -11,9 +11,11 @@ import type {
   PlacementStep,
   PlacementStepPatch,
   PlacementStepState,
+  PlacementVerdict,
+  PlacementVerdictKind,
 } from '@betterdb/shared';
 import type { StoragePort } from '@app/common/interfaces/storage-port.interface';
-import type { ShardLoadSample } from '@app/cluster/shard-load';
+import { SHARD_LOAD_SETTLE_SAMPLES, type ShardLoadSample } from '@app/cluster/shard-load';
 import type { ActivityActor, ActivityInput } from '@app/activity/activity.service';
 import type { RebalanceMove, RebalancePlan } from '../anomaly-detection/rebalance-planner';
 import type { RebalanceExecutionBlocker } from '../anomaly-detection/rebalance-planner';
@@ -22,8 +24,8 @@ import {
   matchesJob,
   REBALANCE_FOLLOW_MS,
   REBALANCE_JOB_LISTING_GRACE_MS,
+  REBALANCE_OUTCOME_SETTLE_MS,
   REBALANCE_RUN_KEPT_MS,
-  withOutcome,
   type ConfirmedMove,
   type RebalanceCancelResult,
   type RebalanceRun,
@@ -46,7 +48,6 @@ import {
   recoverStep,
   stepAsRun,
   stepsOf,
-  type PlacementVerdict,
 } from './placement-steps';
 import { SYSTEM_PLACEMENT_ACTOR } from './placement-actor';
 import {
@@ -73,11 +74,14 @@ import {
   PingWindow,
   PLACEMENT_GUARD_LOOP_DELAY_MS,
   PLACEMENT_GUARD_MAX_GAP_MS,
+  pingBaselineOf,
   PLACEMENT_GUARD_PING_TIMEOUT_MS,
   PLACEMENT_GUARD_TRIP_MS,
   type GuardedNode,
   type PlacementPingBaseline,
 } from './placement-guard';
+import { NodeCpuHistory, nodeCpuBeforeOf } from './placement-node-cpu';
+import { verifyMove, type VerifyMoveSample } from './placement-verifier';
 
 export type PlacementRunnerStore = Pick<
   StoragePort,
@@ -138,6 +142,11 @@ export interface SlotMovePort {
   slotMoveStarted(connectionId: string): void;
   slotMoveEnded(connectionId: string): void;
   sampleOf(connectionId: string): ShardLoadSample | null;
+  slotCpuOf(
+    connectionId: string,
+    nodeId: string,
+    ranges: ReadonlyArray<[number, number]>,
+  ): number | null;
   placementActionStarted(
     connectionId: string,
     action: PlacementAction,
@@ -235,7 +244,21 @@ const ALLOWED: PlacementGateResult = { allowed: true, blockers: [], warnings: []
 const LIVE_STEP: readonly PlacementStepState[] = ['sending', 'running'];
 const OPEN_RUN_STATES = new Set(['approved', 'running', 'aborted_pending', 'verifying']);
 const FALLBACK_FOLLOW_MS = 2 * REBALANCE_FOLLOW_MS;
-const TERMINAL_ACTION = new Set(['succeeded', 'failed', 'aborted', 'expired']);
+const TERMINAL_ACTION = new Set([
+  'succeeded',
+  'ineffective',
+  'inconclusive',
+  'failed',
+  'aborted',
+  'expired',
+]);
+const VERDICT_STATE: Record<PlacementVerdictKind, PlacementActionState> = {
+  pass: 'succeeded',
+  ineffective: 'ineffective',
+  inconclusive: 'inconclusive',
+  worse: 'succeeded',
+};
+const MINUTE_MS = 60_000;
 const STORE_ATTEMPTS = 3;
 const BUDGET_TAKEN: PlacementBlocker = {
   kind: 'budget',
@@ -298,6 +321,14 @@ function stillLive(entry: Entry, sampled: PlacementStep): boolean {
 }
 
 type PingReply = { rtt: number | null | 'unlisted' | 'no_slot'; at: number };
+
+const verifiedNodes = (steps: readonly PlacementStep[]): string[] => [
+  ...new Set(
+    steps
+      .filter((step) => step.state === 'done')
+      .flatMap((step) => [step.sourceNodeId, step.targetNodeId]),
+  ),
+];
 
 const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
@@ -377,6 +408,8 @@ export class PlacementRunner implements SlotMoveFollower {
   private stopped = false;
   private readonly unsavedEvents = new Map<string, string>();
   private proposer: (() => Promise<void>) | null = null;
+  private readonly nodeCpu = new Map<string, NodeCpuHistory>();
+  private readonly verifyPings = new Map<string, VerifyMoveSample[]>();
 
   constructor(deps: PlacementRunnerDeps) {
     this.store = deps.store;
@@ -409,6 +442,27 @@ export class PlacementRunner implements SlotMoveFollower {
     if (guarded === this.guardedNow) return;
     this.guardedNow = guarded;
     this.onGuarded(guarded);
+  }
+
+  observeNodeCpu(seedId: string, at: number, cpuSecByNode: Record<string, number>): void {
+    const history = this.nodeCpu.get(seedId) ?? new NodeCpuHistory();
+    history.add(at, cpuSecByNode);
+    this.nodeCpu.set(seedId, history);
+  }
+
+  private loadBeforeOf(
+    seedId: string,
+    policy: PlacementRunPolicy,
+    now: number,
+  ): Record<string, unknown> | null {
+    const nodeCpu =
+      this.nodeCpu.get(seedId)?.rate(now - policy.settings.verifyMinutes * MINUTE_MS, now) ?? {};
+    const measured = Object.keys(nodeCpu).length > 0;
+    if (!policy.pingBaseline && !measured) return null;
+    return {
+      ...(policy.pingBaseline ? { pings: policy.pingBaseline, monitorId: this.monitorId } : {}),
+      ...(measured ? { nodeCpu } : {}),
+    };
   }
 
   private record(
@@ -722,9 +776,7 @@ export class PlacementRunner implements SlotMoveFollower {
           via: actor.via,
           tokenId: actor.tokenId,
         },
-        loadBefore: policy.pingBaseline
-          ? { pings: policy.pingBaseline, monitorId: this.monitorId }
-          : null,
+        loadBefore: this.loadBeforeOf(seedId, policy, now),
         loadProjected: source ? { projectedRatio: source.after.ratio } : null,
         loadMeasured: null,
         verdict: null,
@@ -865,9 +917,7 @@ export class PlacementRunner implements SlotMoveFollower {
         approvedAt: now,
         settingsSnapshot: policy.settings,
         policyVersion: policy.version,
-        loadBefore: policy.pingBaseline
-          ? { pings: policy.pingBaseline, monitorId: this.monitorId }
-          : null,
+        loadBefore: this.loadBeforeOf(seedId, policy, now),
       });
       if (!approved) {
         const current = await this.store.getPlacementAction(actionId);
@@ -1459,25 +1509,80 @@ export class PlacementRunner implements SlotMoveFollower {
   }
 
   private async verify(entry: Entry, now: number): Promise<Entry> {
-    const view = actionRunView(entry.action, entry.steps);
-    const run = withOutcome(
-      { ...view, state: 'succeeded', jobsBefore: [] } as RebalanceRun,
-      this.port.sampleOf(entry.action.connectionId),
-      now,
-    );
-    if (!run.outcome && !run.outcomeUnavailable) return entry;
-    const verdict: PlacementVerdict = run.outcome
-      ? { outcome: run.outcome }
-      : { outcomeUnavailable: true };
-    const done = await this.store.transitionPlacementAction(entry.action.id, ['verifying'], {
-      state: 'succeeded',
+    const { action, steps } = entry;
+    const done = steps.filter((step) => step.state === 'done');
+    const ends = steps.flatMap((step) => (step.endedAt === null ? [] : [step.endedAt]));
+    const lastEnd = ends.length > 0 ? Math.max(...ends) : (action.startedAt ?? action.createdAt);
+    const from = lastEnd + REBALANCE_OUTCOME_SETTLE_MS;
+    const to = from + action.settingsSnapshot.verifyMinutes * MINUTE_MS;
+    if (now < from) return entry;
+    if (now < to) {
+      await this.pingVerified(action, steps, now);
+      return entry;
+    }
+    const verdict = this.verdictOf(action, done, from, to);
+    const written = await this.store.transitionPlacementAction(action.id, ['verifying'], {
+      state: VERDICT_STATE[verdict.verdict],
       verdict,
       verifiedAt: now,
-      ...(run.outcome ? { loadMeasured: { actualRatio: run.outcome.actualRatio } } : {}),
+      loadMeasured:
+        verdict.reason === 'no_samples' ? null : { measuredNodeRatio: verdict.measuredNodeRatio },
     });
-    if (!done) return entry;
-    await this.closeEvents(done);
-    return this.withAction(entry, done);
+    if (!written) return entry;
+    this.verifyPings.delete(action.id);
+    await this.closeEvents(written);
+    return this.withAction(entry, written);
+  }
+
+  private async pingVerified(
+    action: PlacementAction,
+    steps: readonly PlacementStep[],
+    now: number,
+  ): Promise<void> {
+    const nodes = verifiedNodes(steps);
+    const replies = await Promise.all(
+      nodes.map((nodeId) =>
+        this.port
+          .pingNode(action.connectionId, nodeId, PLACEMENT_GUARD_PING_TIMEOUT_MS)
+          .then((rtt) => (rtt === 'unlisted' ? null : rtt))
+          .catch((): null => null),
+      ),
+    );
+    const kept = this.verifyPings.get(action.id) ?? [];
+    kept.push({
+      at: now,
+      nodeCpu: {},
+      pingP50Ms: Object.fromEntries(nodes.map((nodeId, index) => [nodeId, replies[index]])),
+    });
+    this.verifyPings.set(action.id, kept);
+  }
+
+  private verdictOf(
+    action: PlacementAction,
+    done: readonly PlacementStep[],
+    from: number,
+    to: number,
+  ): PlacementVerdict {
+    const seedId = action.connectionId;
+    const cpu = (this.nodeCpu.get(seedId)?.samples(from, to) ?? [])
+      .slice(SHARD_LOAD_SETTLE_SAMPLES)
+      .map((sample) => ({ ...sample, pingP50Ms: {} }));
+    const pings = this.verifyPings.get(action.id) ?? [];
+    return verifyMove({
+      nodeBefore: nodeCpuBeforeOf(action.loadBefore),
+      pingBefore: Object.fromEntries(
+        pingBaselineOf(action.loadBefore).map((row) => [row.nodeId, row.p50Ms]),
+      ),
+      moved: done.map((step) => ({
+        stepIndex: step.index,
+        sourceNodeId: step.sourceNodeId,
+        targetNodeId: step.targetNodeId,
+        slotCpu: step.slotCpuBefore,
+        slotCpuNow: this.port.slotCpuOf(seedId, step.targetNodeId, step.ranges),
+      })),
+      samples: done.length > 0 ? [...cpu, ...pings] : [],
+      settings: action.settingsSnapshot,
+    });
   }
 
   async followRuns(connectionId: string): Promise<RebalanceRunView[]> {
@@ -1750,7 +1855,25 @@ export class PlacementRunner implements SlotMoveFollower {
       nodes.map((node) => ({ connectionId: entry.action.connectionId, nodeId: node.nodeId })),
     );
     this.pings.keepOnly(pinged.map(({ connectionId, nodeId }) => `${connectionId} ${nodeId}`));
-    this.port.keepPingClients(pinged);
+    const verifying = [...this.cache].flatMap(([seedId, entries]) =>
+      this.removed.has(seedId)
+        ? []
+        : [...entries.values()].filter((entry) => entry.action.state === 'verifying'),
+    );
+    for (const actionId of [...this.verifyPings.keys()]) {
+      if (!verifying.some((entry) => entry.action.id === actionId)) {
+        this.verifyPings.delete(actionId);
+      }
+    }
+    this.port.keepPingClients([
+      ...pinged,
+      ...verifying.flatMap((entry) =>
+        verifiedNodes(entry.steps).map((nodeId) => ({
+          connectionId: entry.action.connectionId,
+          nodeId,
+        })),
+      ),
+    ]);
     const unwatched = (actionId: string) =>
       !watched.some(({ entry }) => entry.action.id === actionId);
     for (const actionId of [...this.trips.keys()]) {
@@ -2206,6 +2329,7 @@ export class PlacementRunner implements SlotMoveFollower {
       }
       this.followedAt.delete(connectionId);
       this.recentSteps.delete(connectionId);
+      this.nodeCpu.delete(connectionId);
       if ((await openOf()).length === 0) {
         this.removed.delete(connectionId);
         this.noteGuarded();

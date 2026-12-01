@@ -137,6 +137,7 @@ async function setup(options: Setup = {}) {
     readPlacementNodeFacts: jest.fn(async () => healthyNodes()),
     bytesPerKeyOf: jest.fn(async (): Promise<number | null> => 10),
     placementActionProposed: jest.fn(),
+    readPrimaryCpu: jest.fn(async (): Promise<Record<string, number> | null> => null),
   };
   const runner = {
     run: jest.fn(),
@@ -153,6 +154,8 @@ async function setup(options: Setup = {}) {
     cancelAction: jest.fn(),
     setProposer: jest.fn(),
     monitorId: 'monitor-1',
+    actionOpen: jest.fn(() => false),
+    observeNodeCpu: jest.fn(),
   };
   const activity = { record: jest.fn(async () => {}) };
   const env = { BETTERDB_SLOT_MIGRATION: 'true', STORAGE_TYPE: 'sqlite', ...options.env };
@@ -364,6 +367,60 @@ describe('PlacementService', () => {
     await settled();
 
     expect(shardLoad.setSustainMinutes).toHaveBeenLastCalledWith('seed', 30);
+  });
+
+  it('reads the CPU of the primaries on each sample outside Observe and hands it to the runner', async () => {
+    const { service, storage, anomaly, runner, listeners } = await setup();
+    await storage.savePlacementMode({ connectionId: 'seed', mode: 'approve', updatedAt: 1 });
+    await service.settingsOf('seed');
+    anomaly.readPrimaryCpu.mockResolvedValue({ a: 12.5, b: 3 });
+
+    for (const listener of listeners) listener.sample('seed', sample);
+    await settled();
+
+    expect(anomaly.readPrimaryCpu).toHaveBeenCalledWith('seed');
+    expect(runner.observeNodeCpu).toHaveBeenCalledWith('seed', expect.any(Number), {
+      a: 12.5,
+      b: 3,
+    });
+  });
+
+  it('reads no CPU of the primaries in Observe unless an action is open', async () => {
+    const { service, anomaly, runner, listeners } = await setup();
+    await service.settingsOf('seed');
+
+    for (const listener of listeners) listener.sample('seed', sample);
+    await settled();
+    expect(anomaly.readPrimaryCpu).not.toHaveBeenCalled();
+
+    runner.actionOpen.mockReturnValue(true);
+    for (const listener of listeners) listener.sample('seed', sample);
+    await settled();
+    expect(anomaly.readPrimaryCpu).toHaveBeenCalledTimes(1);
+  });
+
+  it('reads the CPU of the primaries once at a time, and keeps going after a failed read', async () => {
+    const { service, storage, anomaly, runner, listeners } = await setup();
+    await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+    await service.settingsOf('seed');
+    let answer: (cpu: Record<string, number> | null) => void = () => undefined;
+    anomaly.readPrimaryCpu.mockImplementationOnce(
+      () => new Promise((resolve) => (answer = resolve)),
+    );
+
+    for (const listener of listeners) listener.sample('seed', sample);
+    for (const listener of listeners) listener.sample('seed', sample);
+    expect(anomaly.readPrimaryCpu).toHaveBeenCalledTimes(1);
+    answer(null);
+    await settled();
+    expect(runner.observeNodeCpu).not.toHaveBeenCalled();
+
+    anomaly.readPrimaryCpu.mockRejectedValueOnce(new Error('ECONNRESET'));
+    for (const listener of listeners) listener.sample('seed', sample);
+    await settled();
+    for (const listener of listeners) listener.sample('seed', sample);
+    await settled();
+    expect(anomaly.readPrimaryCpu).toHaveBeenCalledTimes(3);
   });
 
   it('reads a trigger whose samples stopped longer ago than the staleness bound as short', async () => {
