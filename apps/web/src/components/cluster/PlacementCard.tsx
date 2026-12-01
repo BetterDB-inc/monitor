@@ -16,6 +16,7 @@ import type { RebalanceExecutionBlocker } from '../../types/anomaly';
 import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '../ui/card';
+import { PlacementActions, clockTime } from './PlacementActions';
 import { PlacementPolicyDrawer } from './PlacementPolicyDrawer';
 
 const MODE_LABELS: Record<PlacementMode, string> = {
@@ -32,7 +33,7 @@ const MODE_HINTS: Record<PlacementMode, string> = {
   auto: 'Runs moves without approval when every policy rule allows it.',
 };
 
-const LATER: readonly PlacementMode[] = ['approve', 'auto'];
+const LATER: readonly PlacementMode[] = ['auto'];
 
 function highestSupported(status: PlacementStatus): PlacementMode {
   return (
@@ -74,7 +75,7 @@ function ModeSelector({
         })}
       </div>
       <p className="text-muted-foreground">{MODE_HINTS[status.mode]}</p>
-      <p className="text-muted-foreground">Approve and Auto come in a later release.</p>
+      <p className="text-muted-foreground">Auto comes in a later release.</p>
     </div>
   );
 }
@@ -103,13 +104,6 @@ function Support({ status }: { status: PlacementStatus }) {
 }
 
 const BAR_HEADROOM = 1.25;
-
-function clockTime(at: number): string {
-  const date = new Date(at);
-  const time = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  if (date.toDateString() === new Date().toDateString()) return time;
-  return `${date.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${time}`;
-}
 
 function SustainLine({ shard }: { shard: PlacementBalance['shards'][number] }) {
   if (shard.sustainRatio === null) return null;
@@ -329,6 +323,9 @@ function ClusterPlacementCard({ connectionId }: { connectionId: string | undefin
               <Support status={status} />
               <BalanceBars balance={status.balance} settings={status.settings} />
               <Recommendations status={status} stale={!!error} />
+              {status.mode === 'approve' && (
+                <PlacementActions connectionId={connectionId} pausedAt={status.pausedAt} />
+              )}
               <Button size="sm" variant="outline" onClick={() => setPolicyOpen(true)}>
                 {canMutate ? 'Edit policy' : 'View policy'}
               </Button>

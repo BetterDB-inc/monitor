@@ -23,6 +23,12 @@ vi.mock('../../hooks/useCanMutate', () => ({ useCanMutate: canMutate }));
 vi.mock('../../hooks/useLicense', () => ({
   useLicense: () => ({ license: null, hasFeature: () => license.licensed }),
 }));
+vi.mock('./PlacementActions', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./PlacementActions')>()),
+  PlacementActions: ({ pausedAt }: { pausedAt: number | null }) => (
+    <p>Slot moves to approve, paused at {pausedAt ?? 'none'}</p>
+  ),
+}));
 vi.mock('../anomalies/RebalanceSuggestion', () => ({
   RebalanceSuggestion: ({ mode, runnable }: { mode?: PlacementMode; runnable?: boolean }) => (
     <p>
@@ -141,6 +147,7 @@ function status(overrides: Partial<PlacementStatus> = {}): PlacementStatus {
     settings: DEFAULT_PLACEMENT_SETTINGS,
     policyVersion: 3,
     policyInvalid: null,
+    pausedAt: null,
     recommendations: [],
     ...overrides,
   };
@@ -186,7 +193,43 @@ describe('PlacementCard', () => {
     expect(modeButton(region, 'Observe')).toBeEnabled();
     expect(modeButton(region, 'Approve')).toBeDisabled();
     expect(modeButton(region, 'Auto')).toBeDisabled();
-    expect(region).toHaveTextContent('Approve and Auto come in a later release.');
+    expect(region).toHaveTextContent('Auto comes in a later release.');
+  });
+
+  it('offers Approve when the cluster can run it', async () => {
+    setMode.mockResolvedValue(
+      status({
+        mode: 'approve',
+        effectiveMode: 'approve',
+        selectableModes: ['observe', 'recommend', 'approve'],
+      }),
+    );
+    await show(status({ selectableModes: ['observe', 'recommend', 'approve'] }));
+
+    const region = await card();
+    fireEvent.click(modeButton(region, 'Approve'));
+
+    await waitFor(() => expect(setMode).toHaveBeenCalledWith('conn-1', 'approve'));
+    expect(modeButton(region, 'Auto')).toBeDisabled();
+  });
+
+  it('shows the slot moves to approve and the pause only in Approve mode', async () => {
+    await show(
+      status({
+        mode: 'approve',
+        effectiveMode: 'approve',
+        selectableModes: ['observe', 'recommend', 'approve'],
+        pausedAt: 1_000,
+      }),
+    );
+
+    expect(await card()).toHaveTextContent('Slot moves to approve, paused at 1000');
+  });
+
+  it('keeps the slot moves to approve off the card in Recommend mode', async () => {
+    await show(status());
+
+    expect(await card()).not.toHaveTextContent('Slot moves to approve');
   });
 
   it('warns that the stored policy is invalid and lists the problems', async () => {

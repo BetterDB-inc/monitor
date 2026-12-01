@@ -58,7 +58,7 @@ function listed(parts: string[]): string {
   return `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}`;
 }
 
-function describeMove(move: RebalanceMove): string {
+export function describeMove(move: RebalanceMove): string {
   const ranges = slotRangeLabels(move.ranges);
   const single = move.slotCount === 1;
   return (
@@ -76,7 +76,7 @@ function describePinned(pinned: RebalancePinnedSlot[]): string {
   return `Not moved: ${listed(parts)}.`;
 }
 
-function describeWarning(warning: RebalanceWarning): string {
+export function describeWarning(warning: RebalanceWarning): string {
   const shard = `shard ${shortShardId(warning.shardId)}`;
   switch (warning.code) {
     case 'source_fork':

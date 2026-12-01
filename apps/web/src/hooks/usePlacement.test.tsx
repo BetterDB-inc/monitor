@@ -2,15 +2,40 @@ import type { ReactNode } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { renderHook } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { DEFAULT_PLACEMENT_SETTINGS } from '@betterdb/shared';
+import {
+  DEFAULT_PLACEMENT_SETTINGS,
+  type PlacementAction,
+  type PlacementStatus,
+} from '@betterdb/shared';
 import { ApiError } from '../api/client';
-import { placementQueryKey, usePlacement } from './usePlacement';
+import {
+  placementActionsQueryKey,
+  placementQueryKey,
+  usePlacement,
+  usePlacementActions,
+  usePlacementPause,
+} from './usePlacement';
 
-const mocks = vi.hoisted(() => ({ setPolicy: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  setPolicy: vi.fn(),
+  approveAction: vi.fn(),
+  pause: vi.fn(),
+}));
 
 vi.mock('../api/placement', () => ({
-  placementApi: { get: vi.fn(), setMode: vi.fn(), setPolicy: mocks.setPolicy },
+  placementApi: {
+    get: vi.fn(),
+    setMode: vi.fn(),
+    setPolicy: mocks.setPolicy,
+    listActions: vi.fn(),
+    approveAction: mocks.approveAction,
+    rejectAction: vi.fn(),
+    cancelAction: vi.fn(),
+    pause: mocks.pause,
+    resume: vi.fn(),
+  },
 }));
+vi.mock('../api/metrics', () => ({ metricsApi: { discoverClusterNodes: vi.fn() } }));
 vi.mock('./useLicense', () => ({ useLicense: () => ({ hasFeature: () => true }) }));
 vi.mock('./usePolling', () => ({ usePolling: () => ({ data: undefined, error: null }) }));
 
@@ -21,8 +46,25 @@ function setup() {
     <QueryClientProvider client={client}>{children}</QueryClientProvider>
   );
   const { result } = renderHook(() => usePlacement('conn-a'), { wrapper });
-  return { result, invalidate };
+  return { result, invalidate, client, wrapper };
 }
+
+const proposal = {
+  id: 'act-1',
+  plan: {
+    moves: [
+      {
+        targetShardId: 'b2',
+        targetAddr: '10.0.0.2:6379',
+        ranges: [[0, 9]],
+        slotCount: 10,
+        keyCount: 5,
+        cpuUsecPerSecond: 1,
+        shareOfShard: 0.1,
+      },
+    ],
+  },
+} as unknown as PlacementAction;
 
 describe('usePlacement', () => {
   beforeEach(() => vi.clearAllMocks());
@@ -45,5 +87,60 @@ describe('usePlacement', () => {
     await expect(result.current.savePolicy(DEFAULT_PLACEMENT_SETTINGS, 3)).rejects.toThrow();
 
     expect(invalidate).not.toHaveBeenCalled();
+  });
+});
+
+describe('usePlacementActions', () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it('approves with exactly the moves of the proposal', async () => {
+    mocks.approveAction.mockResolvedValue({});
+    const { wrapper } = setup();
+    const { result } = renderHook(() => usePlacementActions('conn-a'), { wrapper });
+
+    await result.current.approve(proposal);
+
+    expect(mocks.approveAction).toHaveBeenCalledWith('conn-a', 'act-1', [
+      { targetShardId: 'b2', ranges: [[0, 9]] },
+    ]);
+  });
+
+  it('reads the actions again when the proposal is no longer what was shown', async () => {
+    mocks.approveAction.mockRejectedValue(
+      new ApiError('Conflict', 409, { reason: 'plan_changed' }),
+    );
+    const { wrapper, invalidate } = setup();
+    const { result } = renderHook(() => usePlacementActions('conn-a'), { wrapper });
+
+    await expect(result.current.approve(proposal)).rejects.toThrow();
+
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: placementActionsQueryKey('conn-a') });
+  });
+
+  it('leaves the actions alone when the safety checks hold an approval back', async () => {
+    mocks.approveAction.mockRejectedValue(new ApiError('Forbidden', 403, { blockedBy: 'gate' }));
+    const { wrapper, invalidate } = setup();
+    const { result } = renderHook(() => usePlacementActions('conn-a'), { wrapper });
+
+    await expect(result.current.approve(proposal)).rejects.toThrow();
+
+    expect(invalidate).not.toHaveBeenCalledWith({
+      queryKey: placementActionsQueryKey('conn-a'),
+    });
+  });
+});
+
+describe('usePlacementPause', () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it('keeps the status the pause returns', async () => {
+    const paused = { connectionId: 'conn-a', pausedAt: 5_000 } as PlacementStatus;
+    mocks.pause.mockResolvedValue(paused);
+    const { wrapper, client } = setup();
+    const { result } = renderHook(() => usePlacementPause('conn-a'), { wrapper });
+
+    await result.current.pause();
+
+    expect(client.getQueryData(placementQueryKey('conn-a'))).toEqual(paused);
   });
 });

@@ -2,19 +2,48 @@ import { useEffect } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   Feature,
+  PLACEMENT_OPEN_STATES,
+  type PlacementAction,
+  type PlacementActionPage,
   type PlacementMode,
   type PlacementPolicySaved,
   type PlacementSettings,
   type PlacementStatus,
 } from '@betterdb/shared';
 import { ApiError } from '../api/client';
-import { placementApi } from '../api/placement';
+import { metricsApi } from '../api/metrics';
+import { placementApi, type PlacementConfirmedMove } from '../api/placement';
+import type { RebalancePlan, RebalanceRun } from '../types/anomaly';
+import type { DiscoveredNode } from '../types/cluster';
 import { useLicense } from './useLicense';
 import { usePolling } from './usePolling';
 
 const POLL_INTERVAL_MS = 15_000;
+const NODES_POLL_INTERVAL_MS = 30_000;
 
 export const placementQueryKey = (connectionId: string | undefined) => ['placement', connectionId];
+
+export const placementActionsQueryKey = (connectionId: string | undefined) => [
+  'placement-actions',
+  connectionId,
+];
+
+export const placementNodesQueryKey = (connectionId: string | undefined) => [
+  'placement-nodes',
+  connectionId,
+];
+
+export function placementPlanOf(action: PlacementAction): RebalancePlan | null {
+  const plan = action.plan as Partial<RebalancePlan> | null;
+  return plan && Array.isArray(plan.moves) ? (plan as RebalancePlan) : null;
+}
+
+export function confirmedMovesOf(action: PlacementAction): PlacementConfirmedMove[] {
+  return (placementPlanOf(action)?.moves ?? []).map(({ targetShardId, ranges }) => ({
+    targetShardId,
+    ranges,
+  }));
+}
 
 export function usePlacement(connectionId: string | undefined, enabled = true) {
   const { hasFeature } = useLicense();
@@ -73,5 +102,89 @@ export function usePlacement(connectionId: string | undefined, enabled = true) {
     modeError,
     savePolicy: (settings: PlacementSettings, version: number) =>
       savePolicyAt({ settings, version }),
+  };
+}
+
+export function usePlacementActions(connectionId: string | undefined, enabled = true) {
+  const queryClient = useQueryClient();
+  const active = enabled && !!connectionId;
+  const { data, error } = usePolling<PlacementActionPage>({
+    fetcher: (signal) =>
+      placementApi.listActions(
+        connectionId as string,
+        { states: [...PLACEMENT_OPEN_STATES] },
+        signal,
+      ),
+    interval: POLL_INTERVAL_MS,
+    enabled: active,
+    queryKey: placementActionsQueryKey(connectionId),
+  });
+  const { data: nodes } = usePolling<DiscoveredNode[]>({
+    fetcher: (signal) => metricsApi.discoverClusterNodes(signal),
+    interval: NODES_POLL_INTERVAL_MS,
+    enabled: active,
+    queryKey: placementNodesQueryKey(connectionId),
+  });
+
+  const settled = async () => {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: placementActionsQueryKey(connectionId) }),
+      queryClient.invalidateQueries({ queryKey: placementQueryKey(connectionId) }),
+      queryClient.invalidateQueries({ queryKey: ['slot-rebalance-runs', connectionId] }),
+    ]);
+  };
+  const outdated = async (err: Error) => {
+    if (err instanceof ApiError && (err.status === 409 || err.status === 404)) {
+      await queryClient.invalidateQueries({ queryKey: placementActionsQueryKey(connectionId) });
+    }
+  };
+
+  const { mutateAsync: approve } = useMutation<RebalanceRun, Error, PlacementAction>({
+    mutationFn: (action) =>
+      placementApi.approveAction(connectionId as string, action.id, confirmedMovesOf(action)),
+    onSuccess: settled,
+    onError: outdated,
+  });
+  const { mutateAsync: reject } = useMutation<PlacementAction, Error, PlacementAction>({
+    mutationFn: (action) => placementApi.rejectAction(connectionId as string, action.id),
+    onSuccess: settled,
+    onError: outdated,
+  });
+  const { mutateAsync: cancel } = useMutation<RebalanceRun, Error, PlacementAction>({
+    mutationFn: (action) => placementApi.cancelAction(connectionId as string, action.id),
+    onSuccess: settled,
+    onError: outdated,
+  });
+
+  return {
+    actions: active ? (data?.items ?? null) : null,
+    error,
+    nodes: active ? (nodes ?? null) : null,
+    approve,
+    reject,
+    cancel,
+  };
+}
+
+export function usePlacementPause(connectionId: string | undefined) {
+  const queryClient = useQueryClient();
+  const { mutateAsync, isPending, error, reset } = useMutation<PlacementStatus, Error, boolean>({
+    mutationFn: (paused) =>
+      paused
+        ? placementApi.pause(connectionId as string)
+        : placementApi.resume(connectionId as string),
+    onSuccess: async (status) => {
+      await queryClient.cancelQueries({ queryKey: placementQueryKey(connectionId) });
+      queryClient.setQueryData(placementQueryKey(connectionId), status);
+    },
+  });
+
+  useEffect(() => reset, [connectionId, reset]);
+
+  return {
+    pause: () => mutateAsync(true),
+    resume: () => mutateAsync(false),
+    pending: isPending,
+    error,
   };
 }
