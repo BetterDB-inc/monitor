@@ -10,7 +10,7 @@ describe('PlacementRunnerService', () => {
     jest.useFakeTimers();
     const storage = new MemoryAdapter();
     await storage.initialize();
-    const anomaly = { setSlotMoveFollower: jest.fn() };
+    const anomaly = { setSlotMoveFollower: jest.fn(), keepPingClients: jest.fn() };
     const activity = { record: jest.fn().mockResolvedValue(undefined) };
     const runner = new PlacementRunnerService(storage, anomaly as never, activity as never);
     const recover = jest.spyOn(runner, 'recover');
@@ -36,7 +36,7 @@ describe('PlacementRunnerService', () => {
     jest.useFakeTimers();
     const storage = new MemoryAdapter();
     await storage.initialize();
-    const anomaly = { setSlotMoveFollower: jest.fn() };
+    const anomaly = { setSlotMoveFollower: jest.fn(), keepPingClients: jest.fn() };
     const runner = new PlacementRunnerService(storage, anomaly as never, {} as never);
     jest.spyOn(runner, 'recover').mockResolvedValue(undefined);
     jest.spyOn(runner, 'tick').mockResolvedValue(undefined);

@@ -126,6 +126,7 @@ export interface SlotMovePort {
   ): Promise<string | null>;
   placementActionEnded(action: PlacementAction): Promise<void>;
   pingNode(connectionId: string, nodeId: string, timeoutMs: number): Promise<number | null>;
+  keepPingClients(nodes: ReadonlyArray<{ connectionId: string; nodeId: string }>): void;
   placementGuardTripped(
     connectionId: string,
     action: PlacementAction,
@@ -1430,6 +1431,7 @@ export class PlacementRunner implements SlotMoveFollower {
   async stop(): Promise<void> {
     this.stopped = true;
     await Promise.all([this.ticking, this.guarding]);
+    this.port.keepPingClients([]);
   }
 
   guard(): Promise<void> {
@@ -1455,11 +1457,11 @@ export class PlacementRunner implements SlotMoveFollower {
               : [];
           }),
     );
-    this.pings.keepOnly(
-      watched.flatMap(({ entry, nodes }) =>
-        nodes.map((node) => `${entry.action.connectionId} ${node.nodeId}`),
-      ),
+    const pinged = watched.flatMap(({ entry, nodes }) =>
+      nodes.map((node) => ({ connectionId: entry.action.connectionId, nodeId: node.nodeId })),
     );
+    this.pings.keepOnly(pinged.map(({ connectionId, nodeId }) => `${connectionId} ${nodeId}`));
+    this.port.keepPingClients(pinged);
     for (const actionId of [...this.trips.keys()]) {
       if (!watched.some(({ entry }) => entry.action.id === actionId)) this.trips.delete(actionId);
     }

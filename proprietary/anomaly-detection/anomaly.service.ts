@@ -7918,21 +7918,13 @@ export class AnomalyService
   }
 
   async pingNode(connectionId: string, nodeId: string, timeoutMs: number): Promise<number | null> {
-    try {
-      return await this.readShard(
-        connectionId,
-        nodeId,
-        'PING on the node timed out',
-        async (client) => {
-          const started = performance.now();
-          await client.ping();
-          return performance.now() - started;
-        },
-        timeoutMs,
-      );
-    } catch {
-      return null;
-    }
+    const discovery = this.clusterDiscovery;
+    if (!discovery) return null;
+    return discovery.pingNodeAlone(nodeId, connectionId, timeoutMs).catch((): null => null);
+  }
+
+  keepPingClients(nodes: ReadonlyArray<{ connectionId: string; nodeId: string }>): void {
+    this.clusterDiscovery?.keepPingClients(nodes);
   }
 
   private async readShardInfo(
@@ -7961,7 +7953,6 @@ export class AnomalyService
     shardId: string,
     timedOut: string,
     read: (client: NodeClient) => Promise<T>,
-    timeoutMs = AnomalyService.FANOUT_COMMAND_TIMEOUT_MS,
   ): Promise<T> {
     const discovery = this.clusterDiscovery;
     if (!discovery) throw new Error('the monitor does not connect to the cluster nodes directly');
@@ -7973,7 +7964,7 @@ export class AnomalyService
       return read(client);
     })();
     try {
-      return await withTimeout(reading, timeoutMs, timedOut);
+      return await withTimeout(reading, AnomalyService.FANOUT_COMMAND_TIMEOUT_MS, timedOut);
     } catch (err) {
       if (err instanceof Error && err.message === timedOut) {
         abandoned = true;

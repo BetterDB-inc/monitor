@@ -96,6 +96,7 @@ class FakePort implements SlotMovePort {
   endedActions: string[] = [];
   pings = new Map<string, number | null>();
   pinged: string[] = [];
+  kept: Array<Array<{ connectionId: string; nodeId: string }>> = [];
   tripped: Array<{ connectionId: string; actionId: string; message: string }> = [];
 
   seedOf(connectionId: string) {
@@ -157,6 +158,9 @@ class FakePort implements SlotMovePort {
   }
   async placementGuardTripped(connectionId: string, action: PlacementAction, message: string) {
     this.tripped.push({ connectionId, actionId: action.id, message });
+  }
+  keepPingClients(nodes: ReadonlyArray<{ connectionId: string; nodeId: string }>) {
+    this.kept.push(nodes.map((node) => ({ ...node })));
   }
 }
 
@@ -2002,6 +2006,18 @@ describe('PlacementRunner', () => {
         expect(new Set(port.pinged)).toEqual(new Set(['src', 't1']));
         expect(port.cancels).toEqual([]);
         expect(port.tripped).toEqual([]);
+      });
+
+      it('keeps PING clients for the nodes it watches only, and closes them all on stop', async () => {
+        await guardFor(1);
+
+        const kept = port.kept.at(-1) ?? [];
+        expect(new Set(kept.map((node) => node.nodeId))).toEqual(new Set(['src', 't1']));
+        expect(kept.every((node) => node.connectionId === 'seed')).toBe(true);
+
+        await one.stop();
+
+        expect(port.kept.at(-1)).toEqual([]);
       });
 
       it('trips once and raises one warning', async () => {

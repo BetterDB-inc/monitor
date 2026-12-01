@@ -439,6 +439,8 @@ export class EmulatedPort implements SlotMovePort {
     return rtt === null || rtt >= timeoutMs ? null : rtt;
   }
 
+  keepPingClients(): void {}
+
   async placementGuardTripped(
     _connectionId: string,
     action: PlacementAction,

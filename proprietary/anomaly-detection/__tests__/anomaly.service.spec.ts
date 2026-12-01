@@ -5050,20 +5050,30 @@ describe('AnomalyService', () => {
             expect(clients.c0000000.info).not.toHaveBeenCalled();
           });
 
-          it('times one PING on a node for the guard, and answers null when it fails or runs out of time', async () => {
-            const { clients } = dialMemory({ a0000000: '', b0000000: '', c0000000: '' });
-            (clients.a0000000 as unknown as { ping: jest.Mock }).ping = jest.fn(async () => 'PONG');
-            (clients.b0000000 as unknown as { ping: jest.Mock }).ping = jest.fn(async () => {
-              throw new Error('ECONNRESET');
-            });
-            (clients.c0000000 as unknown as { ping: jest.Mock }).ping = jest.fn(
-              () => new Promise(() => {}),
-            );
+          it('times the guard PING on a client of its own, and answers null when it fails', async () => {
+            const discovery = {
+              pingNodeAlone: jest.fn(async (nodeId: string) => {
+                if (nodeId === 'a0000000') return 3;
+                if (nodeId === 'b0000000') return null;
+                throw new Error(`Node ${nodeId} not found in cluster`);
+              }),
+              keepPingClients: jest.fn(),
+              getNodeConnection: jest.fn(),
+              evictNodeClient: jest.fn(),
+            };
+            (service as any).clusterDiscovery = discovery;
 
-            expect(await service.pingNode('conn-a', 'a0000000', 900)).toEqual(expect.any(Number));
+            expect(await service.pingNode('conn-a', 'a0000000', 900)).toBe(3);
             expect(await service.pingNode('conn-a', 'b0000000', 900)).toBeNull();
-            expect(await service.pingNode('conn-a', 'c0000000', 20)).toBeNull();
-            expect(await service.pingNode('conn-a', 'd0000000', 900)).toBeNull();
+            expect(await service.pingNode('conn-a', 'c0000000', 900)).toBeNull();
+            expect(discovery.pingNodeAlone).toHaveBeenCalledWith('a0000000', 'conn-a', 900);
+            expect(discovery.getNodeConnection).not.toHaveBeenCalled();
+            expect(discovery.evictNodeClient).not.toHaveBeenCalled();
+
+            service.keepPingClients([{ connectionId: 'conn-a', nodeId: 'a0000000' }]);
+            expect(discovery.keepPingClients).toHaveBeenCalledWith([
+              { connectionId: 'conn-a', nodeId: 'a0000000' },
+            ]);
           });
 
           it('names the node of each open event, by address or by the connection it came from', async () => {

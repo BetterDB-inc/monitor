@@ -26,6 +26,13 @@ export interface DiscoveredNode {
 
 type NodeToDial = Pick<DiscoveredNode, 'id' | 'address' | 'hostname'>;
 
+interface PingClient {
+  client: Valkey;
+  ready: Promise<void>;
+  address: string;
+  ownerId: string | undefined;
+}
+
 export interface NodeConnection {
   node: DiscoveredNode;
   client: Valkey;
@@ -132,6 +139,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
   private discoveryCacheByConnection: Map<string, DiscoveryCache> = new Map();
   private discoveryInFlight: Map<string, Promise<DiscoveredNode[]>> = new Map();
   private ownNodeClients: Map<string, OwnNodeClient> = new Map();
+  private pingClients: Map<string, PingClient> = new Map();
   private loggedConnectionErrors: Set<string> = new Set();
   private loggedGetConnectionErrors: Set<string> = new Set();
   private readonly MAX_LOGGED_ERRORS = 1000; // Prevent unbounded growth
@@ -941,7 +949,83 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     return Array.from(this.discoveredNodes.values());
   }
 
+  async pingNodeAlone(
+    nodeId: string,
+    connectionId: string,
+    timeoutMs: number,
+  ): Promise<number | null> {
+    const ownerId = connectionId || this.connectionRegistry.getDefaultId() || undefined;
+    this.assertDialsDataNodes(ownerId, nodeId);
+    const node = (await this.discoverNodes(ownerId)).find((each) => each.id === nodeId);
+    const parsed = node ? parseNodeAddress(node.address) : null;
+    if (!node || !parsed) return null;
+    const key = this.pingClientKey(ownerId, nodeId);
+    const address = `${parsed.host}:${parsed.port}`;
+    let kept = this.pingClients.get(key);
+    if (kept && (kept.address !== address || kept.client.status === 'end')) {
+      this.dropPingClient(key);
+      kept = undefined;
+    }
+    const started = performance.now();
+    if (!kept) {
+      const client = new Valkey({
+        ...this.nodeClientOptions(ownerId, node, parsed.host, parsed.port),
+        ...this.oneShotOptions(timeoutMs),
+      });
+      client.on('error', () => undefined);
+      const ready = client.connect();
+      ready.catch(() => undefined);
+      kept = { client, ready, address, ownerId };
+      this.pingClients.set(key, kept);
+    }
+    const { client, ready } = kept;
+    const timing = ready.then(() => client.ping()).then(() => performance.now() - started);
+    timing.catch(() => undefined);
+    let timer: NodeJS.Timeout | undefined;
+    const timedOut = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), timeoutMs);
+    });
+    try {
+      const rtt = await Promise.race([timing, timedOut]);
+      if (rtt === null) this.dropPingClient(key, client);
+      return rtt;
+    } catch {
+      this.dropPingClient(key, client);
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  keepPingClients(keep: ReadonlyArray<{ connectionId: string; nodeId: string }>): void {
+    const kept = new Set(
+      keep.map(({ connectionId, nodeId }) =>
+        this.pingClientKey(
+          connectionId || this.connectionRegistry.getDefaultId() || undefined,
+          nodeId,
+        ),
+      ),
+    );
+    for (const key of [...this.pingClients.keys()]) {
+      if (!kept.has(key)) this.dropPingClient(key);
+    }
+  }
+
+  private pingClientKey(ownerId: string | undefined, nodeId: string): string {
+    return `${ownerId ?? ''} ${nodeId}`;
+  }
+
+  private dropPingClient(key: string, client?: Valkey): void {
+    const kept = this.pingClients.get(key);
+    if (!kept || (client && kept.client !== client)) return;
+    this.pingClients.delete(key);
+    kept.client.disconnect();
+  }
+
   async releaseConnection(connectionId: string): Promise<void> {
+    for (const [key, kept] of [...this.pingClients]) {
+      if (kept.ownerId === connectionId) this.dropPingClient(key);
+    }
     const owned = [...this.discoveredNodes].filter(([, connection]) => connection.connectionId === connectionId);
     for (const [key] of owned) this.discoveredNodes.delete(key);
     for (const opening of this.openingNodeClients) {
@@ -978,6 +1062,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
   async disconnectAll(): Promise<void> {
     this.logger.log(`Disconnecting from ${this.discoveredNodes.size} nodes`);
     for (const opening of this.openingNodeClients) opening.released = true;
+    for (const key of [...this.pingClients.keys()]) this.dropPingClient(key);
 
     await Promise.allSettled(
       Array.from(this.discoveredNodes.values(), (connection) => this.closeNodeClient(connection.client)),
