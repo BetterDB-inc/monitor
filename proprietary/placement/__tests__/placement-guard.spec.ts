@@ -73,13 +73,29 @@ describe('PingWindow', () => {
     expect(window.tripped('n1', 50, 9_000)).toBe(false);
   });
 
-  it('needs 4 replies in the last 5 seconds, all over the threshold', () => {
+  it('trips on a slow reply every 2 seconds once they span 5 seconds', () => {
     const window = new PingWindow();
-    for (const at of [0, 2_000, 4_000, 6_000]) window.add('n1', at, 200);
+    for (const at of [0, 2_000, 4_000]) window.add('n1', at, 200);
 
-    expect(window.tripped('n1', 50, 6_000)).toBe(false);
-    window.add('n1', 7_000, 200);
-    expect(window.tripped('n1', 50, 7_000)).toBe(true);
+    expect(window.tripped('n1', 50, 4_000)).toBe(false);
+    window.add('n1', 6_000, 200);
+    expect(window.tripped('n1', 50, 6_000)).toBe(true);
+  });
+
+  it('does not trip across a gap of more than 2.5 seconds between two replies', () => {
+    const window = new PingWindow();
+    for (const at of [0, 1_000, 2_000, 3_000, 5_600, 6_600, 7_600]) window.add('n1', at, 200);
+
+    expect(window.tripped('n1', 50, 7_600)).toBe(false);
+    for (const at of [8_600, 9_600, 10_600]) window.add('n1', at, 200);
+    expect(window.tripped('n1', 50, 10_600)).toBe(true);
+  });
+
+  it('does not trip on three old slow replies and one fresh one', () => {
+    const window = new PingWindow();
+    for (const at of [0, 1_000, 2_000, 9_000]) window.add('n1', at, 200);
+
+    expect(window.tripped('n1', 50, 9_000)).toBe(false);
   });
 
   it('counts a missing reply as over the threshold', () => {

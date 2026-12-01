@@ -7,7 +7,7 @@ export const PLACEMENT_GUARD_PING_TIMEOUT_MS = 900;
 export const PLACEMENT_GUARD_TRIP_MS = 5_000;
 export const PLACEMENT_GUARD_BASELINE_FACTOR = 3;
 export const PLACEMENT_GUARD_RETRY_MAX_MS = 60_000;
-export const PLACEMENT_GUARD_MIN_SAMPLES = 4;
+export const PLACEMENT_GUARD_MAX_GAP_MS = 2_500;
 
 const KEPT_MS = 2 * PLACEMENT_GUARD_TRIP_MS;
 
@@ -116,12 +116,17 @@ export class PingWindow {
   tripped(nodeId: string, thresholdMs: number, now: number): boolean {
     const samples = this.samples.get(nodeId) ?? [];
     const over = (sample: PingSample) => sample.rttMs === null || sample.rttMs > thresholdMs;
-    const recent = samples.filter((sample) => now - sample.at <= PLACEMENT_GUARD_TRIP_MS);
-    if (recent.length < PLACEMENT_GUARD_MIN_SAMPLES || !recent.every(over)) return false;
-    let start = samples.length;
-    while (start > 0 && over(samples[start - 1])) start -= 1;
-    const streakStart = samples[start];
-    return streakStart !== undefined && now - streakStart.at >= PLACEMENT_GUARD_TRIP_MS;
+    const last = samples.at(-1);
+    if (!last || !over(last) || now - last.at > PLACEMENT_GUARD_MAX_GAP_MS) return false;
+    let start = samples.length - 1;
+    while (
+      start > 0 &&
+      over(samples[start - 1]) &&
+      samples[start].at - samples[start - 1].at <= PLACEMENT_GUARD_MAX_GAP_MS
+    ) {
+      start -= 1;
+    }
+    return last.at - samples[start].at >= PLACEMENT_GUARD_TRIP_MS;
   }
 
   keepOnly(nodeIds: readonly string[]): void {
