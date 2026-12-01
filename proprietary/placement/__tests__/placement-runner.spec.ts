@@ -2363,6 +2363,68 @@ describe('PlacementRunner', () => {
         expect(order).toEqual(['ended action-1', 'tripped action-1', 'ended action-1']);
       });
 
+      it('keeps sampling and tripping other actions while a slow trip is handled', async () => {
+        port.nodes = [...port.nodes, node('t4', [[800, 900]])];
+        port.plans.set('t3', plan('t3', ['t4']));
+        await one.run('other', 't3', confirmed('t3'), ACTOR, POLICY);
+        let release: () => void = () => undefined;
+        let held = 0;
+        const raise = port.placementGuardTripped.bind(port);
+        port.placementGuardTripped = async (connectionId, action, message) => {
+          if (action.id === 'action-1') {
+            held += 1;
+            await new Promise<void>((resolve) => (release = resolve));
+          }
+          await raise(connectionId, action, message);
+        };
+        port.pings.set('t1', 200);
+        await guardFor(5);
+        const first = one.guard();
+        for (let i = 0; i < 50 && held === 0; i += 1) await flush();
+        expect(held).toBe(1);
+        port.pings.set('t4', 200);
+
+        for (let second = 1; second <= 12; second += 1) {
+          now += 1_000;
+          const round = await Promise.race([
+            one.guard().then(() => 'sampled'),
+            new Promise((resolve) => setTimeout(() => resolve('stuck'), 200)),
+          ]);
+          expect(round).toBe('sampled');
+        }
+
+        expect(port.cancels).toEqual(['t3']);
+        expect(held).toBe(1);
+        release();
+        await first;
+        expect(port.cancels).toEqual(['t3', 'src']);
+      });
+
+      it('waits on stop for a trip handler in flight', async () => {
+        let release: () => void = () => undefined;
+        let held = false;
+        const raise = port.placementGuardTripped.bind(port);
+        port.placementGuardTripped = async (connectionId, action, message) => {
+          held = true;
+          await new Promise<void>((resolve) => (release = resolve));
+          await raise(connectionId, action, message);
+        };
+        port.pings.set('t1', 200);
+        await guardFor(5);
+        void one.guard();
+        for (let i = 0; i < 50 && !held; i += 1) await flush();
+        let stopped = false;
+        const stopping = one.stop().then(() => {
+          stopped = true;
+        });
+
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(stopped).toBe(false);
+        release();
+        await stopping;
+        expect(port.tripped).toHaveLength(1);
+      });
+
       it('cancels nothing when the tripped action ends and another starts on its source during the PINGs', async () => {
         port.pings.set('t1', 200);
         await guardFor(5);

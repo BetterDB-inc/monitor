@@ -304,7 +304,7 @@ export class PlacementRunner implements SlotMoveFollower {
   private guarding: Promise<void> | null = null;
   private readonly pings = new PingWindow();
   private readonly trips = new Map<string, { at: number; attempts: number }>();
-  private readonly tripping = new Set<string>();
+  private readonly tripHandlers = new Map<string, Promise<void>>();
   private stopped = false;
   private readonly unsavedEvents = new Map<string, string>();
 
@@ -1436,19 +1436,24 @@ export class PlacementRunner implements SlotMoveFollower {
   async stop(): Promise<void> {
     this.stopped = true;
     await Promise.all([this.ticking, this.guarding]);
+    await Promise.all(this.tripHandlers.values());
     this.port.keepPingClients([]);
   }
 
   guard(): Promise<void> {
     if (this.guarding || this.stopped) return this.guarding ?? Promise.resolve();
-    const guarding = this.guardOnce().finally(() => {
-      this.guarding = null;
+    const sampling = this.guardOnce();
+    this.guarding = sampling
+      .then(() => undefined)
+      .finally(() => {
+        this.guarding = null;
+      });
+    return sampling.then(async (handlers) => {
+      await Promise.all(handlers);
     });
-    this.guarding = guarding;
-    return guarding;
   }
 
-  private async guardOnce(): Promise<void> {
+  private async guardOnce(): Promise<Promise<void>[]> {
     const now = this.now();
     const watched = [...this.cache].flatMap(([seedId, entries]) =>
       this.removed.has(seedId)
@@ -1470,9 +1475,10 @@ export class PlacementRunner implements SlotMoveFollower {
     for (const actionId of [...this.trips.keys()]) {
       if (!watched.some(({ entry }) => entry.action.id === actionId)) this.trips.delete(actionId);
     }
-    await Promise.all(
+    const handlers = await Promise.all(
       watched.map(({ entry, step, nodes }) => this.guardStep(entry, step, nodes, now)),
     );
+    return handlers.flatMap((started) => (started ? [started.handler] : []));
   }
 
   private async guardStep(
@@ -1480,7 +1486,7 @@ export class PlacementRunner implements SlotMoveFollower {
     step: PlacementStep,
     nodes: readonly GuardedNode[],
     now: number,
-  ): Promise<void> {
+  ): Promise<{ handler: Promise<void> } | null> {
     const seedId = entry.action.connectionId;
     const replies = await Promise.all(
       nodes.map((node) =>
@@ -1490,7 +1496,7 @@ export class PlacementRunner implements SlotMoveFollower {
           .then((rtt) => ({ rtt, at: this.now() })),
       ),
     );
-    if (this.stopped) return;
+    if (this.stopped) return null;
     let slow: { node: GuardedNode; thresholdMs: number } | undefined;
     let allFast = true;
     nodes.forEach((node, index) => {
@@ -1503,27 +1509,28 @@ export class PlacementRunner implements SlotMoveFollower {
     });
     const id = entry.action.id;
     if (allFast) this.trips.delete(id);
-    if (!slow) return;
+    if (!slow) return null;
     const last = this.trips.get(id);
-    if (this.tripping.has(id)) return;
-    if (last && now - last.at < guardRetryMs(last.attempts)) return;
+    if (this.tripHandlers.has(id)) return null;
+    if (last && now - last.at < guardRetryMs(last.attempts)) return null;
     const attempts = (last?.attempts ?? 0) + 1;
     this.trips.set(id, { at: now, attempts });
-    this.tripping.add(id);
-    try {
-      await this.trip(
-        this.entryOf(seedId, id),
-        step,
-        slow.node,
-        slow.thresholdMs,
-        now,
-        attempts === 1,
-      );
-    } catch (err) {
-      this.warn(`The guard could not stop placement action ${id}: ${errorText(err)}`);
-    } finally {
-      this.tripping.delete(id);
-    }
+    const handler = this.trip(
+      this.entryOf(seedId, id),
+      step,
+      slow.node,
+      slow.thresholdMs,
+      now,
+      attempts === 1,
+    )
+      .catch((err) => {
+        this.warn(`The guard could not stop placement action ${id}: ${errorText(err)}`);
+      })
+      .finally(() => {
+        this.tripHandlers.delete(id);
+      });
+    this.tripHandlers.set(id, handler);
+    return { handler };
   }
 
   private async liveAt(entry: Entry, sampled: PlacementStep): Promise<Entry | null> {
