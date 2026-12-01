@@ -3211,6 +3211,26 @@ describe('PlacementRunner', () => {
       expect(port.sends).toEqual([]);
     });
 
+    it.each(['no_plan', 'slots_moved', 'source_unhealthy', 'target_unhealthy', 'policy_excludes'])(
+      'expires a proposal whose plan the recheck drops with %s',
+      async (reason) => {
+        const id = await propose();
+        jest
+          .spyOn(port, 'prepareSlotMove')
+          .mockResolvedValue({ status: 'changed', reason } as never);
+
+        const result = await runner().approve(id, confirmed(), ACTOR, 'ui', POLICY);
+
+        expect(result).toEqual({ status: 'changed', reason });
+        const read = await store.getPlacementAction(id);
+        expect(read?.action).toMatchObject({
+          state: 'expired',
+          message: 'The plan changed before it was approved.',
+        });
+        expect(read?.steps.every((step) => step.state === 'cancelled')).toBe(true);
+      },
+    );
+
     it('answers that an action is no longer proposed', async () => {
       const id = await propose();
       await runner().reject(id);

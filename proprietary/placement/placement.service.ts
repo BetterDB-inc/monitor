@@ -57,7 +57,6 @@ import {
   type RebalancePolicy,
 } from '../anomaly-detection/rebalance-planner';
 import {
-  sameMovesInAnyOrder,
   type ConfirmedMove,
   type RebalanceRunActor,
   type RebalanceRunResult,
@@ -67,7 +66,7 @@ import type {
   PlacementApproveResult,
   PlacementRejectResult,
 } from './placement-runner';
-import { PlacementProposer, expirePlacementProposal } from './placement-proposer';
+import { PlacementProposer, checkPlacementProposal } from './placement-proposer';
 import {
   isAclRefusal,
   judgePlacementSupport,
@@ -78,11 +77,7 @@ import {
 import { placementBalance } from './placement-balance';
 import { PlacementTriggers } from './placement-trigger';
 import { PLACEMENT_EPOCH_WINDOW_MS, placementGate } from './placement-gate';
-import {
-  PLACEMENT_PROPOSAL_TIMED_OUT,
-  PLACEMENT_PROPOSAL_TTL_MS,
-  slotsOf,
-} from './placement-steps';
+import { slotsOf } from './placement-steps';
 import { pingBaselineFrom } from './placement-guard';
 import {
   PlacementEpochs,
@@ -636,7 +631,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   ): Promise<PlacementApproveResult> {
     const read = await this.getAction(connectionId, actionId);
     if (!read) return { status: 'not_found' };
-    const result = await this.approveRead(connectionId, read.action, confirmed, request);
+    const result = await this.approveRead(connectionId, read, confirmed, request);
     this.recordAction(
       'placement.action.approve',
       APPROVE_STATUS[result.status],
@@ -648,28 +643,13 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
 
   private async approveRead(
     connectionId: string,
-    action: PlacementAction,
+    proposal: { action: PlacementAction; steps: PlacementStep[] },
     confirmed: readonly ConfirmedMove[],
     request: PlacementRequest,
   ): Promise<PlacementApproveResult> {
-    if (action.state !== 'proposed') return { status: 'not_proposed', state: action.state };
-    const now = Date.now();
-    if (now - action.createdAt >= PLACEMENT_PROPOSAL_TTL_MS) {
-      const expired = await expirePlacementProposal(
-        this.storage,
-        action.id,
-        PLACEMENT_PROPOSAL_TIMED_OUT,
-        now,
-      );
-      if (expired) return { status: 'not_proposed', state: expired.state };
-      const current = await this.storage.getPlacementAction(action.id);
-      return current
-        ? { status: 'not_proposed', state: current.action.state }
-        : { status: 'not_found' };
-    }
-    if (!sameMovesInAnyOrder(action.plan as RebalancePlan, confirmed)) {
-      return { status: 'changed', reason: 'plan_changed' };
-    }
+    const refused = await checkPlacementProposal(this.storage, proposal, confirmed, Date.now());
+    if (refused) return refused;
+    const { action } = proposal;
     const seedId = action.connectionId;
     const policy = await this.readPolicy(seedId);
     const mode = await this.runningMode(seedId, policy);

@@ -14,7 +14,11 @@ import type {
 } from '../anomaly-detection/rebalance-planner';
 import { hotShardRatio } from '../anomaly-detection/hot-shard-detector';
 import { median } from '../latency-regression/regression-detector';
-import { rangeKey } from '../anomaly-detection/slot-rebalance-run';
+import {
+  rangeKey,
+  sameMovesInAnyOrder,
+  type ConfirmedMove,
+} from '../anomaly-detection/slot-rebalance-run';
 import {
   PLACEMENT_PROPOSAL_NOT_SENT,
   PLACEMENT_PROPOSAL_PLAN_CHANGED,
@@ -355,6 +359,41 @@ export async function expirePlacementProposal(
   });
   if (expired) await cancelPlannedSteps(store, actionId, PLACEMENT_PROPOSAL_NOT_SENT, now);
   return expired;
+}
+
+export type PlacementProposalRefusal =
+  | { status: 'not_proposed'; state: PlacementAction['state'] }
+  | { status: 'not_found' }
+  | { status: 'changed'; reason: 'plan_changed' };
+
+export async function checkPlacementProposal(
+  store: Pick<
+    StoragePort,
+    'transitionPlacementAction' | 'getPlacementAction' | 'updatePlacementStep'
+  >,
+  read: { action: PlacementAction },
+  confirmed: readonly ConfirmedMove[],
+  now: number,
+): Promise<PlacementProposalRefusal | null> {
+  const proposal = read.action;
+  if (proposal.state !== 'proposed') return { status: 'not_proposed', state: proposal.state };
+  if (now - proposal.createdAt >= PLACEMENT_PROPOSAL_TTL_MS) {
+    const expired = await expirePlacementProposal(
+      store,
+      proposal.id,
+      PLACEMENT_PROPOSAL_TIMED_OUT,
+      now,
+    );
+    if (expired) return { status: 'not_proposed', state: expired.state };
+    const current = await store.getPlacementAction(proposal.id);
+    return current
+      ? { status: 'not_proposed', state: current.action.state }
+      : { status: 'not_found' };
+  }
+  if (!sameMovesInAnyOrder(proposal.plan as RebalancePlan, confirmed)) {
+    return { status: 'changed', reason: 'plan_changed' };
+  }
+  return null;
 }
 
 export async function cancelPlannedSteps(

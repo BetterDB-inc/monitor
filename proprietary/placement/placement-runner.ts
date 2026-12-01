@@ -21,7 +21,6 @@ import {
   jobNamesOf,
   matchesJob,
   REBALANCE_FOLLOW_MS,
-  sameMovesInAnyOrder,
   REBALANCE_JOB_LISTING_GRACE_MS,
   REBALANCE_RUN_KEPT_MS,
   withOutcome,
@@ -44,14 +43,13 @@ import {
   PLACEMENT_BUDGET_WINDOW_MS,
   PLACEMENT_PROPOSAL_NOT_SENT,
   PLACEMENT_PROPOSAL_PLAN_CHANGED,
-  PLACEMENT_PROPOSAL_TIMED_OUT,
-  PLACEMENT_PROPOSAL_TTL_MS,
   recoverStep,
   stepAsRun,
   stepsOf,
   type PlacementVerdict,
 } from './placement-steps';
 import { SYSTEM_PLACEMENT_ACTOR } from './placement-actor';
+import { checkPlacementProposal } from './placement-proposer';
 import {
   PLACEMENT_BUDGET_USED,
   placementBudgetSpent,
@@ -797,16 +795,9 @@ export class PlacementRunner implements SlotMoveFollower {
   ): Promise<PlacementApproveResult> {
     const read = await this.store.getPlacementAction(actionId);
     if (!read) return { status: 'not_found' };
-    if (read.action.state !== 'proposed') {
-      return { status: 'not_proposed', state: read.action.state };
-    }
+    const refused = await checkPlacementProposal(this.store, read, confirmed, this.now());
+    if (refused) return refused;
     const proposal = read.action;
-    if (this.now() - proposal.createdAt >= PLACEMENT_PROPOSAL_TTL_MS) {
-      return this.expireProposal(read);
-    }
-    if (!sameMovesInAnyOrder(proposal.plan as RebalancePlan, confirmed)) {
-      return { status: 'changed', reason: 'plan_changed' };
-    }
     const seedId = proposal.connectionId;
     if (this.starting.has(seedId)) return { status: 'blocked', blockedBy: 'migration_running' };
     this.starting.add(seedId);
@@ -814,9 +805,7 @@ export class PlacementRunner implements SlotMoveFollower {
       const prepared = await this.port.prepareSlotMove(seedId, proposal.sourceShardId, confirmed, {
         part: true,
       });
-      if (prepared.status === 'changed' && prepared.reason === 'plan_changed') {
-        await this.expire(read, PLACEMENT_PROPOSAL_PLAN_CHANGED);
-      }
+      if (prepared.status === 'changed') await this.expire(read, PLACEMENT_PROPOSAL_PLAN_CHANGED);
       if (prepared.status !== 'ready') return prepared;
       const { bytesPerKey } = prepared;
       if (bytesPerKey === null) {
@@ -881,14 +870,6 @@ export class PlacementRunner implements SlotMoveFollower {
         PLACEMENT_PROPOSAL_NOT_SENT,
       );
     }
-  }
-
-  private async expireProposal(read: Entry): Promise<PlacementApproveResult> {
-    await this.expire(read, PLACEMENT_PROPOSAL_TIMED_OUT);
-    const current = await this.store.getPlacementAction(read.action.id);
-    return current
-      ? { status: 'not_proposed', state: current.action.state }
-      : { status: 'not_found' };
   }
 
   async reject(actionId: string): Promise<PlacementRejectResult> {
