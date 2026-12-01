@@ -560,7 +560,47 @@ describe('PlacementProposer', () => {
     expect(t.proposed).toEqual([]);
   });
 
-  const monitor = (t: ReturnType<typeof setup>, plans: () => RebalancePlan[], prefix: string) => {
+  it('proposes nothing for a plan the server cannot run', async () => {
+    const t = setup();
+    t.plans.set('seed', [
+      { ...plan(), execution: { available: false, blockedBy: 'unsupported_server' } },
+    ]);
+
+    await t.proposer.proposeFor('seed');
+
+    expect(t.proposed).toEqual([]);
+  });
+
+  it('reads the steps of the open proposals at once', async () => {
+    const t = setup();
+    t.plans.set('seed', [plan('s1'), plan('s2')]);
+    t.triggers.set('s1', over());
+    t.triggers.set('s2', over());
+    await t.proposer.proposeFor('seed');
+    expect(await t.open()).toHaveLength(2);
+    const read = t.store.getPlacementAction.bind(t.store);
+    let reading = 0;
+    let most = 0;
+    jest.spyOn(t.store, 'getPlacementAction').mockImplementation(async (id) => {
+      reading += 1;
+      most = Math.max(most, reading);
+      await new Promise((resolve) => setImmediate(resolve));
+      reading -= 1;
+      return read(id);
+    });
+
+    t.advance(30_000);
+    await t.proposer.proposeFor('seed');
+
+    expect(most).toBe(2);
+  });
+
+  const monitor = (
+    t: ReturnType<typeof setup>,
+    plans: () => RebalancePlan[],
+    prefix: string,
+    bytesPerKeyOf = async () => 50,
+  ) => {
     let ids = 0;
     return new PlacementProposer({
       store: t.store,
@@ -568,7 +608,7 @@ describe('PlacementProposer', () => {
       triggerOf: () => over(),
       policyOf: async () => t.policy,
       budgetOf: async () => ({ jobsUsed: 0, bytesUsed: 0 }),
-      bytesPerKeyOf: async () => 50,
+      bytesPerKeyOf,
       knows: () => true,
       proposed: (action, steps) => t.proposed.push({ action, steps }),
       now: t.clock,
@@ -600,6 +640,16 @@ describe('PlacementProposer', () => {
 
     expect((await t.open()).map((action) => action.id)).toEqual(['a1']);
     expect(t.proposed).toHaveLength(1);
+  });
+
+  it('reads no key sizes for a hot shard whose open proposal another monitor made', async () => {
+    const t = setup();
+    await monitor(t, () => [plan()], 'a').proposeFor('seed');
+    const keySizes = jest.fn(async () => 50);
+
+    await monitor(t, () => [plan('src', ['t3'])], 'b', keySizes).proposeFor('seed');
+
+    expect(keySizes).not.toHaveBeenCalled();
   });
 
   it('leaves the proposal of another monitor whose plan differs, and replaces its own', async () => {

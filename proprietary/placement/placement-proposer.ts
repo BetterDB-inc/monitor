@@ -7,18 +7,10 @@ import {
   type PlacementTriggerRead,
 } from '@betterdb/shared';
 import type { StoragePort } from '@app/common/interfaces/storage-port.interface';
-import type {
-  RebalanceExecutionBlocker,
-  RebalancePlan,
-  RebalanceProjection,
-} from '../anomaly-detection/rebalance-planner';
+import type { RebalancePlan, RebalanceProjection } from '../anomaly-detection/rebalance-planner';
 import { hotShardRatio } from '../anomaly-detection/hot-shard-detector';
 import { median } from '../latency-regression/regression-detector';
-import {
-  rangeKey,
-  sameMovesInAnyOrder,
-  type ConfirmedMove,
-} from '../anomaly-detection/slot-rebalance-run';
+import { sameMovesInAnyOrder, type ConfirmedMove } from '../anomaly-detection/slot-rebalance-run';
 import {
   PLACEMENT_PROPOSAL_NOT_SENT,
   PLACEMENT_PROPOSAL_PLAN_CHANGED,
@@ -68,12 +60,6 @@ const errorText = (err: unknown) => (err instanceof Error ? err.message : String
 const REJECTED_HOLD_MS = 30 * 60_000;
 const REJECTED_READ = 100;
 
-const NOT_PROPOSED = new Set<RebalanceExecutionBlocker>([
-  'migration_running',
-  'server_refused',
-  'plan_outdated',
-]);
-
 const useOf = (steps: PlacementStep[]) => ({
   jobsUsed: steps.length,
   bytesUsed: steps.reduce((total, step) => total + step.bytesEstimated, 0),
@@ -81,15 +67,6 @@ const useOf = (steps: PlacementStep[]) => ({
 
 const movesOf = (action: PlacementAction): RebalancePlan['moves'] =>
   (action.plan as Partial<RebalancePlan> | null)?.moves ?? [];
-
-const moveKeys = (moves: RebalancePlan['moves']) =>
-  moves.map((move) => `${move.targetShardId} ${rangeKey(move.ranges)}`).sort();
-
-export function sameMoveSet(plan: RebalancePlan, action: PlacementAction): boolean {
-  const ours = moveKeys(plan.moves);
-  const theirs = moveKeys(movesOf(action));
-  return ours.length === theirs.length && ours.every((key, index) => key === theirs[index]);
-}
 
 const rangesMeet = (
   ours: ReadonlyArray<readonly [number, number]>,
@@ -232,7 +209,7 @@ export class PlacementProposer {
     let rejected: PlacementAction[] | null = null;
     for (const plan of this.deps.plansOf(seedId)) {
       if (busy.has(plan.sourceShardId)) continue;
-      if (plan.execution?.blockedBy && NOT_PROPOSED.has(plan.execution.blockedBy)) continue;
+      if (plan.execution?.available === false) continue;
       if (settings.excludedShardIds.includes(plan.sourceShardId)) continue;
       if (this.deps.triggerOf(seedId, plan.sourceShardId)?.state !== 'over') continue;
       sent ??= await this.deps.budgetOf(seedId);
@@ -245,11 +222,12 @@ export class PlacementProposer {
           bytesUsed: budget.bytesUsed + use.bytesUsed,
         };
       }
+      const existing = open.find((action) => action.sourceShardId === plan.sourceShardId);
+      if (existing && !this.made.has(existing.id)) continue;
       const sized = await this.sized(seedId, plan, policy, budget);
       if (!sized) continue;
-      const existing = open.find((action) => action.sourceShardId === plan.sourceShardId);
       if (existing) {
-        if (sameMoveSet(sized.plan, existing) || !this.made.has(existing.id)) continue;
+        if (sameMovesInAnyOrder(sized.plan, movesOf(existing))) continue;
         if (!(await this.expire(existing, PLACEMENT_PROPOSAL_PLAN_CHANGED))) continue;
         held.delete(plan.sourceShardId);
       }
@@ -263,10 +241,10 @@ export class PlacementProposer {
   private async heldBy(
     open: PlacementAction[],
   ): Promise<Map<string, { jobsUsed: number; bytesUsed: number }>> {
+    const reads = await Promise.all(open.map((action) => this.store.getPlacementAction(action.id)));
     const held = new Map<string, { jobsUsed: number; bytesUsed: number }>();
-    for (const action of open) {
-      const read = await this.store.getPlacementAction(action.id);
-      if (read) held.set(action.sourceShardId, useOf(read.steps));
+    for (const read of reads) {
+      if (read) held.set(read.action.sourceShardId, useOf(read.steps));
     }
     return held;
   }
