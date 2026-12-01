@@ -152,7 +152,12 @@ export class PlacementProposer {
       return;
     }
     for (const action of open) {
-      if (!approving.has(action.connectionId)) await this.expire(action, LEFT_APPROVE);
+      if (approving.has(action.connectionId)) continue;
+      try {
+        await this.expire(action, LEFT_APPROVE);
+      } catch (err) {
+        this.warn(`The placement proposer could not expire ${action.id}: ${errorText(err)}`);
+      }
     }
     for (const seedId of approving) {
       if (!this.deps.knows(seedId)) continue;
@@ -202,7 +207,13 @@ export class PlacementProposer {
       }
       rejected ??= await this.rejectedSince(seedId, now);
       if (rejected.some((action) => sameMoveSet(sized.plan, action))) continue;
-      await this.create(seedId, sized.plan, sized.bytesPerKey, policy, now);
+      const steps = await this.create(seedId, sized.plan, sized.bytesPerKey, policy, now);
+      if (steps) {
+        budget = {
+          jobsUsed: budget.jobsUsed + steps.length,
+          bytesUsed: steps.reduce((total, step) => total + step.bytesEstimated, budget.bytesUsed),
+        };
+      }
     }
   }
 
@@ -251,7 +262,7 @@ export class PlacementProposer {
     bytesPerKey: number,
     policy: PlacementProposalPolicy,
     now: number,
-  ): Promise<void> {
+  ): Promise<PlacementStep[] | null> {
     const { execution, gate, ...kept } = plan;
     const id = this.newId();
     const steps = stepsOf(id, kept, (move) => Math.round(move.keyCount * bytesPerKey));
@@ -286,9 +297,10 @@ export class PlacementProposer {
       message: null,
     };
     const created = await this.store.createPlacementActionIfNoneOpen(action, steps);
-    if (!created) return;
+    if (!created) return null;
     this.made.set(created.id, seedId);
     this.deps.proposed?.(created, steps);
+    return steps;
   }
 
   private async expire(action: PlacementAction, message: string): Promise<boolean> {

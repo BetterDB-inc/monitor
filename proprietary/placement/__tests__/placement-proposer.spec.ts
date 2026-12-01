@@ -270,6 +270,63 @@ describe('PlacementProposer', () => {
     );
   });
 
+  it('keeps proposing for other clusters when one proposal cannot be expired', async () => {
+    const t = setup();
+    await t.store.savePlacementMode({ connectionId: 'seed', mode: 'approve', updatedAt: START });
+    await t.proposer.tick();
+    await t.store.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: START });
+    await t.store.savePlacementMode({ connectionId: 'seed-2', mode: 'approve', updatedAt: START });
+    t.plans.set('seed-2', [plan()]);
+    jest
+      .spyOn(t.store, 'transitionPlacementAction')
+      .mockRejectedValueOnce(new Error('storage down'));
+
+    await expect(t.proposer.tick()).resolves.toBeUndefined();
+
+    expect((await t.open()).map((action) => [action.id, action.connectionId])).toEqual([
+      ['p1', 'seed'],
+      ['p2', 'seed-2'],
+    ]);
+  });
+
+  it('shares the migrations left this hour between the proposals of one pass', async () => {
+    const t = setup();
+    t.plans.set('seed', [plan('src'), plan('src2', ['t3', 't4'])]);
+    t.triggers.set('src2', over());
+    t.setSettings({ maxMigrationsPerHour: 3 });
+
+    await t.proposer.proposeFor('seed');
+
+    expect(
+      (await t.open()).map((action) => [
+        action.sourceShardId,
+        (action.plan as RebalancePlan).moves.length,
+      ]),
+    ).toEqual([
+      ['src', 2],
+      ['src2', 1],
+    ]);
+  });
+
+  it('shares the bytes left this hour between the proposals of one pass', async () => {
+    const t = setup();
+    t.plans.set('seed', [plan('src'), plan('src2', ['t3', 't4'])]);
+    t.triggers.set('src2', over());
+    t.setSettings({ maxBytesPerHour: 15_000 });
+
+    await t.proposer.proposeFor('seed');
+
+    expect(
+      (await t.open()).map((action) => [
+        action.sourceShardId,
+        (action.plan as RebalancePlan).moves.length,
+      ]),
+    ).toEqual([
+      ['src', 2],
+      ['src2', 1],
+    ]);
+  });
+
   const reversed = (source = plan()): RebalancePlan => ({
     ...source,
     moves: [...source.moves].reverse(),
