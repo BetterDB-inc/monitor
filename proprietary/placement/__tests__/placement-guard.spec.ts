@@ -2,6 +2,7 @@ import { defaultPlacementSettings } from '@betterdb/shared';
 import {
   guardedNodes,
   guardThresholdMs,
+  guardRetryMs,
   guardTripMessage,
   pingBaselineFrom,
   pingBaselineOf,
@@ -28,6 +29,14 @@ describe('guardThresholdMs', () => {
 
   it('never goes under the 50 ms floor', () => {
     expect(guardThresholdMs({ ...settings, abortLatencyMs: 10 }, null)).toBe(50);
+  });
+});
+
+describe('guardRetryMs', () => {
+  it('doubles the wait after each refused cancel from 5 seconds up to a minute', () => {
+    expect([1, 2, 3, 4, 5, 6].map(guardRetryMs)).toEqual([
+      5_000, 10_000, 20_000, 40_000, 60_000, 60_000,
+    ]);
   });
 });
 

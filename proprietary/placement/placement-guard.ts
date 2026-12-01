@@ -6,6 +6,7 @@ export const PLACEMENT_GUARD_PING_MS = 1_000;
 export const PLACEMENT_GUARD_PING_TIMEOUT_MS = 900;
 export const PLACEMENT_GUARD_TRIP_MS = 5_000;
 export const PLACEMENT_GUARD_BASELINE_FACTOR = 3;
+export const PLACEMENT_GUARD_RETRY_MAX_MS = 60_000;
 
 const KEPT_MS = 2 * PLACEMENT_GUARD_TRIP_MS;
 
@@ -35,6 +36,10 @@ export function guardThresholdMs(
     settings.abortLatencyMs,
     PLACEMENT_GUARD_BASELINE_FACTOR * (baselineP50Ms ?? 0),
   );
+}
+
+export function guardRetryMs(attempts: number): number {
+  return Math.min(PLACEMENT_GUARD_TRIP_MS * 2 ** (attempts - 1), PLACEMENT_GUARD_RETRY_MAX_MS);
 }
 
 export function guardTripMessage(nodeId: string, thresholdMs: number): string {

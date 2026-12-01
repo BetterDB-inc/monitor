@@ -53,11 +53,11 @@ import {
 } from './placement-gate';
 import {
   guardedNodes,
+  guardRetryMs,
   guardThresholdMs,
   guardTripMessage,
   PingWindow,
   PLACEMENT_GUARD_PING_TIMEOUT_MS,
-  PLACEMENT_GUARD_TRIP_MS,
   type GuardedNode,
   type PlacementPingBaseline,
 } from './placement-guard';
@@ -302,7 +302,7 @@ export class PlacementRunner implements SlotMoveFollower {
   private ticking: Promise<void> | null = null;
   private guarding: Promise<void> | null = null;
   private readonly pings = new PingWindow();
-  private readonly trips = new Map<string, number>();
+  private readonly trips = new Map<string, { at: number; attempts: number }>();
   private readonly tripping = new Set<string>();
   private stopped = false;
   private readonly unsavedEvents = new Map<string, string>();
@@ -1250,23 +1250,32 @@ export class PlacementRunner implements SlotMoveFollower {
   ): Promise<PlacementCancelResult> {
     const found: { entry?: Entry; step?: PlacementStep } = {};
     const result = await this.cancelRunning(connectionId, sourceShardId, found);
-    if (found.entry) {
-      this.record(
-        actor,
-        'placement.action.abort',
-        ABORT_STATUS[result.status],
-        connectionId,
-        found.entry.action,
-        {
-          step: found.step?.index ?? null,
-          sourceShardId,
-          outcome: result.status,
-          ...(result.status === 'refused' ? { message: result.message } : {}),
-          ...(result.status === 'foreign_job' ? { jobName: result.jobName } : {}),
-        },
-      );
-    }
+    this.recordAbort(actor, connectionId, sourceShardId, result, found);
     return result;
+  }
+
+  private recordAbort(
+    actor: ActivityActor,
+    connectionId: string,
+    sourceShardId: string,
+    result: PlacementCancelResult,
+    found: { entry?: Entry; step?: PlacementStep },
+  ): void {
+    if (!found.entry) return;
+    this.record(
+      actor,
+      'placement.action.abort',
+      ABORT_STATUS[result.status],
+      connectionId,
+      found.entry.action,
+      {
+        step: found.step?.index ?? null,
+        sourceShardId,
+        outcome: result.status,
+        ...(result.status === 'refused' ? { message: result.message } : {}),
+        ...(result.status === 'foreign_job' ? { jobName: result.jobName } : {}),
+      },
+    );
   }
 
   private async cancelRunning(
@@ -1482,13 +1491,21 @@ export class PlacementRunner implements SlotMoveFollower {
       if (!slow && this.pings.tripped(key, thresholdMs, now)) slow = { node, thresholdMs };
     });
     const id = entry.action.id;
-    const tripped = this.trips.get(id);
+    const last = this.trips.get(id);
     if (!slow || this.tripping.has(id)) return;
-    if (tripped !== undefined && now - tripped < PLACEMENT_GUARD_TRIP_MS) return;
-    this.trips.set(id, now);
+    if (last && now - last.at < guardRetryMs(last.attempts)) return;
+    const attempts = (last?.attempts ?? 0) + 1;
+    this.trips.set(id, { at: now, attempts });
     this.tripping.add(id);
     try {
-      await this.trip(this.entryOf(seedId, id), step, slow.node, slow.thresholdMs, now);
+      await this.trip(
+        this.entryOf(seedId, id),
+        step,
+        slow.node,
+        slow.thresholdMs,
+        now,
+        attempts === 1,
+      );
     } catch (err) {
       this.warn(`The guard could not stop placement action ${id}: ${errorText(err)}`);
     } finally {
@@ -1502,6 +1519,7 @@ export class PlacementRunner implements SlotMoveFollower {
     node: GuardedNode,
     thresholdMs: number,
     now: number,
+    first: boolean,
   ): Promise<void> {
     const seedId = entry.action.connectionId;
     const id = entry.action.id;
@@ -1519,11 +1537,12 @@ export class PlacementRunner implements SlotMoveFollower {
         this.warn(`Could not raise the guard event of placement action ${id}: ${errorText(err)}`);
       });
     }
-    const result = await this.cancelSource(
-      seedId,
-      entry.action.sourceShardId,
-      SYSTEM_PLACEMENT_ACTOR,
-    );
+    const sourceShardId = entry.action.sourceShardId;
+    const found: { entry?: Entry; step?: PlacementStep } = {};
+    const result = await this.cancelRunning(seedId, sourceShardId, found);
+    if (first || result.status === 'cancelling') {
+      this.recordAbort(SYSTEM_PLACEMENT_ACTOR, seedId, sourceShardId, result, found);
+    }
     if (result.status !== 'foreign_job') return;
     const current = this.entryOf(seedId, id);
     if (current.action.state !== 'running') return;

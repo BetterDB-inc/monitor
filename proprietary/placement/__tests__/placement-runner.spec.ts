@@ -2040,6 +2040,46 @@ describe('PlacementRunner', () => {
         expect(port.tripped).toHaveLength(1);
       });
 
+      it('backs off a refused cancel to 10, 20 and 40 seconds, then tries it every minute', async () => {
+        const started = now;
+        const tries: number[] = [];
+        port.cancelSlotMigrations = async (_connectionId, source) => {
+          port.cancels.push(source.id);
+          tries.push((now - started) / 1_000);
+          return { status: 'not_sent', message: 'The connection was lost.' };
+        };
+        port.pings.set('t1', 200);
+
+        await guardFor(206);
+
+        expect(tries).toEqual([5, 10, 20, 40, 80, 140, 200]);
+        expect(port.tripped).toHaveLength(1);
+      });
+
+      it('records the first try of a trip and the try that is accepted, not the refused ones between', async () => {
+        let calls = 0;
+        port.cancelSlotMigrations = async (_connectionId, source) => {
+          port.cancels.push(source.id);
+          calls += 1;
+          return calls < 4
+            ? { status: 'not_sent', message: 'The connection was lost.' }
+            : { status: 'sent' };
+        };
+        port.pings.set('t1', 200);
+
+        await guardFor(50);
+
+        expect(port.cancels).toHaveLength(4);
+        expect(
+          audits
+            .filter((each) => each.action === 'placement.action.abort')
+            .map((each) => [each.actor, each.statusCode, each.details?.outcome]),
+        ).toEqual([
+          [SYSTEM_PLACEMENT_ACTOR, 502, 'refused'],
+          [SYSTEM_PLACEMENT_ACTOR, 200, 'cancelling'],
+        ]);
+      });
+
       it('sends no cancel when a job it did not start touches the source and leaves the action aborted_pending', async () => {
         port.report = THEIRS;
         port.pings.set('t1', 200);
