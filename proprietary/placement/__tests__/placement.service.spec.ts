@@ -152,6 +152,7 @@ async function setup(options: Setup = {}) {
     approve: jest.fn(),
     reject: jest.fn(),
     cancelAction: jest.fn(),
+    rollbackAction: jest.fn(),
     setProposer: jest.fn(),
     monitorId: 'monitor-1',
     actionOpen: jest.fn(() => false),
@@ -2572,6 +2573,32 @@ describe('PlacementService in Approve mode', () => {
       targetId: 'p1',
       details: { before: 3, projected: 1.2 },
     });
+  });
+
+  it('rolls back an action of the cluster only and records who asked', async () => {
+    const { service, storage, runner, activity } = await approving({ configs: withMember });
+    await propose(storage, { id: 'p1' });
+    await propose(storage, { id: 'p2', connectionId: 'other' });
+    runner.rollbackAction.mockResolvedValue({ status: 'cannot_roll_back', reason: 'too_old' });
+
+    await expect(service.rollbackAction('seed', 'p1', request)).resolves.toEqual({
+      status: 'cannot_roll_back',
+      reason: 'too_old',
+    });
+    expect(runner.rollbackAction).toHaveBeenCalledWith('p1', actor, 'ui');
+    expect(activity.record).toHaveBeenCalledWith(
+      expect.objectContaining({
+        actor,
+        action: 'placement.action.rollback',
+        statusCode: 409,
+        targetType: 'placement_action',
+        targetId: 'p1',
+      }),
+    );
+    await expect(service.rollbackAction('seed', 'p2', request)).resolves.toEqual({
+      status: 'not_found',
+    });
+    expect(runner.rollbackAction).toHaveBeenCalledTimes(1);
   });
 
   it('lists and reads the actions of the cluster only', async () => {

@@ -179,6 +179,7 @@ Clients that load skills from a plugin (Connect Apps and other skill-aware clien
 | `approve_placement_action` | Approve a proposed slot move in Approve mode with the moves it shows, and start it; needs an admin token when sign-in is on *(Pro)* |
 | `reject_placement_action` | Reject a proposed slot move *(Pro)* |
 | `cancel_placement_action` | Cancel the slot migrations of a running placement action *(Pro)* |
+| `rollback_placement_action` | Move the slots of a finished placement action back to their source within 24 hours *(Pro)* |
 | `get_topology_disagreements` | Where the nodes of a cluster disagree about slot owners, config epochs, failure flags or membership, with the number of views on each side and one line per shard, plus the last check that set out to ask every node when one was run from the Cluster page *(Pro)* |
 | `get_client_activity` | Time-bucketed client activity from persisted snapshots |
 | `get_acl_audit` | ACL audit log entries |

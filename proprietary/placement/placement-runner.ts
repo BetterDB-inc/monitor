@@ -82,7 +82,11 @@ import {
 } from './placement-guard';
 import { NodeCpuHistory, nodeCpuBeforeOf } from './placement-node-cpu';
 import { verifyMove, type VerifyMoveSample } from './placement-verifier';
-import { rollbackStepsOf } from './placement-rollback';
+import {
+  rollbackRefusal,
+  rollbackStepsOf,
+  type PlacementRollbackRefusal,
+} from './placement-rollback';
 
 export type PlacementRunnerStore = Pick<
   StoragePort,
@@ -236,6 +240,11 @@ export type PlacementRejectResult =
 
 export type PlacementActionCancelResult = PlacementCancelResult | { status: 'not_found' };
 
+export type PlacementRollbackResult =
+  | RebalanceRunResult
+  | { status: 'not_found' }
+  | { status: 'cannot_roll_back'; reason: PlacementRollbackRefusal };
+
 interface Entry {
   action: PlacementAction;
   steps: PlacementStep[];
@@ -323,6 +332,50 @@ const closedGate = (detail: string): PlacementGateResult => ({
 const GATE_NOT_READY = closedGate('The safety checks are not ready yet.');
 const GATE_UNREADABLE = closedGate('Could not run the safety checks.');
 const CLUSTER_UNREADABLE = closedGate('Could not read the cluster.');
+
+const ownerIn =
+  (nodes: readonly RunNode[]) =>
+  (slot: number): string | undefined =>
+    nodes.find(
+      (node) =>
+        node.role === 'master' &&
+        node.slots.some(([start, end]) => slot >= start && slot <= (end ?? start)),
+    )?.id;
+
+function rollbackActionOf(
+  id: string,
+  action: PlacementAction,
+  approvedBy: NonNullable<PlacementAction['approvedBy']>,
+  now: number,
+): PlacementAction {
+  return {
+    id,
+    connectionId: action.connectionId,
+    clusterNodes: action.clusterNodes,
+    kind: 'rollback',
+    state: 'approved',
+    modeAtCreation: action.modeAtCreation,
+    plan: action.plan,
+    settingsSnapshot: action.settingsSnapshot,
+    policyVersion: action.policyVersion,
+    gateDecisions: [],
+    approvedBy,
+    loadBefore: action.loadBefore,
+    loadProjected: null,
+    loadMeasured: null,
+    verdict: null,
+    sourceShardId: action.sourceShardId,
+    rollbackOf: action.id,
+    rolledBackBy: null,
+    createdAt: now,
+    approvedAt: now,
+    startedAt: null,
+    endedAt: null,
+    verifiedAt: null,
+    anomalyEventIds: [],
+    message: null,
+  };
+}
 const NODE_HELD = 'Another placement action holds a node of this plan.';
 const CANCELLED = 'Cancelled.';
 const START_STATUS: Record<SlotMoveCall['status'], number> = {
@@ -830,7 +883,7 @@ export class PlacementRunner implements SlotMoveFollower {
       );
       if (!stored) return await this.openActionOf(seedId, plan.sourceShardId);
       const created = this.remember({ action: stored, steps });
-      return await this.launch(created, actor, connectionId, prepared, policy);
+      return await this.launch(created, actor, connectionId, prepared, policy.settings);
     } finally {
       this.starting.delete(seedId);
     }
@@ -849,8 +902,8 @@ export class PlacementRunner implements SlotMoveFollower {
     created: Entry,
     actor: ActivityActor,
     connectionId: string,
-    prepared: SlotMovePrepared,
-    policy: PlacementRunPolicy,
+    prepared: Pick<SlotMovePrepared, 'nodes' | 'jobsBefore'>,
+    limits: PlacementBudgetLimits,
   ): Promise<RebalanceRunResult> {
     const seedId = created.action.connectionId;
     const { id } = created.action;
@@ -870,7 +923,7 @@ export class PlacementRunner implements SlotMoveFollower {
         connectionId,
         nodes: prepared.nodes,
         jobsBefore: prepared.jobsBefore,
-        limits: policy.settings,
+        limits,
         retry: false,
       });
       return await this.settleStart(seedId, id, result);
@@ -970,7 +1023,7 @@ export class PlacementRunner implements SlotMoveFollower {
         steps.push(written ?? step);
       }
       const entry = this.remember({ action: approved, steps });
-      return await this.launch(entry, actor, seedId, prepared, policy);
+      return await this.launch(entry, actor, seedId, prepared, policy.settings);
     } finally {
       this.starting.delete(seedId);
     }
@@ -1000,6 +1053,67 @@ export class PlacementRunner implements SlotMoveFollower {
     if (!read) return { status: 'not_found' };
     if (!OPEN_RUN_STATES.has(read.action.state)) return { status: 'not_running' };
     return this.cancelSource(read.action.connectionId, read.action.sourceShardId, actor);
+  }
+
+  async rollbackAction(
+    actionId: string,
+    actor: ActivityActor,
+    source: PlacementApprover['source'],
+  ): Promise<PlacementRollbackResult> {
+    const known = await this.store.getPlacementAction(actionId);
+    if (!known) return { status: 'not_found' };
+    const seedId = known.action.connectionId;
+    if (this.starting.has(seedId)) return { status: 'blocked', blockedBy: 'migration_running' };
+    this.starting.add(seedId);
+    try {
+      const read = (await this.store.getPlacementAction(actionId)) ?? known;
+      let slots: SlotMoveRead;
+      try {
+        slots = await this.port.readSlotMoves(seedId);
+      } catch (err) {
+        this.warn(`Could not read the cluster to roll back ${actionId}: ${errorText(err)}`);
+        return { status: 'blocked', blockedBy: 'gate', blockers: CLUSTER_UNREADABLE.blockers };
+      }
+      const now = this.now();
+      const reason = rollbackRefusal(read.action, read.steps, ownerIn(slots.nodes), now);
+      if (reason) return { status: 'cannot_roll_back', reason };
+      const id = this.newId();
+      const steps = rollbackStepsOf(id, read.action, read.steps);
+      const rollback = rollbackActionOf(
+        id,
+        read.action,
+        {
+          source,
+          userId: actor.userId,
+          email: actor.email,
+          via: actor.via,
+          tokenId: actor.tokenId,
+        },
+        now,
+      );
+      const { gate, limits } = await this.checkStep({ action: rollback, steps }, steps[0]);
+      if (!gate.allowed || !limits) {
+        return { status: 'blocked', blockedBy: 'gate', blockers: gate.blockers };
+      }
+      const created = this.remember({
+        action: await this.store.createPlacementAction(rollback, steps),
+        steps,
+      });
+      const marked = await this.store.transitionPlacementAction(actionId, [read.action.state], {
+        state: read.action.state,
+        rolledBackBy: id,
+      });
+      if (marked) this.remember({ action: marked, steps: read.steps });
+      return await this.launch(
+        created,
+        actor,
+        seedId,
+        { nodes: slots.nodes, jobsBefore: jobNamesOf(slots.report) },
+        limits,
+      );
+    } finally {
+      this.starting.delete(seedId);
+    }
   }
 
   private async settleStart(
@@ -1396,40 +1510,18 @@ export class PlacementRunner implements SlotMoveFollower {
     }
     const steps = rollbackStepsOf(id, action, entry.steps);
     if (steps.length === 0) return this.end(entry, 'failed', NOTHING_TO_ROLL_BACK);
-    const now = this.now();
-    const rollback: PlacementAction = {
+    const rollback = rollbackActionOf(
       id,
-      connectionId: seedId,
-      clusterNodes: action.clusterNodes,
-      kind: 'rollback',
-      state: 'approved',
-      modeAtCreation: action.modeAtCreation,
-      plan: action.plan,
-      settingsSnapshot: action.settingsSnapshot,
-      policyVersion: action.policyVersion,
-      gateDecisions: [],
-      approvedBy: {
+      action,
+      {
         source: 'system',
         userId: SYSTEM_PLACEMENT_ACTOR.userId,
         email: SYSTEM_PLACEMENT_ACTOR.email,
         via: SYSTEM_PLACEMENT_ACTOR.via,
         tokenId: SYSTEM_PLACEMENT_ACTOR.tokenId,
       },
-      loadBefore: action.loadBefore,
-      loadProjected: null,
-      loadMeasured: null,
-      verdict: null,
-      sourceShardId: action.sourceShardId,
-      rollbackOf: action.id,
-      rolledBackBy: null,
-      createdAt: now,
-      approvedAt: now,
-      startedAt: null,
-      endedAt: null,
-      verifiedAt: null,
-      anomalyEventIds: [],
-      message: null,
-    };
+      this.now(),
+    );
     try {
       this.remember({ action: await this.store.createPlacementAction(rollback, steps), steps });
     } catch (err) {

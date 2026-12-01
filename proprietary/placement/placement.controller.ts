@@ -49,6 +49,7 @@ import type {
   PlacementActionCancelResult,
   PlacementApproveResult,
   PlacementRejectResult,
+  PlacementRollbackResult,
 } from './placement-runner';
 import { placementActor } from './placement-actor';
 import { placementRefusal } from './placement-http';
@@ -163,7 +164,11 @@ async function recordingFailure<T>(
 }
 
 const actionFailure = (
-  action: 'placement.action.approve' | 'placement.action.reject' | 'placement.action.cancel',
+  action:
+    | 'placement.action.approve'
+    | 'placement.action.reject'
+    | 'placement.action.cancel'
+    | 'placement.action.rollback',
   connectionId: string,
   actionId: string,
 ): Omit<PlacementFailure, 'statusCode'> => ({
@@ -201,6 +206,11 @@ function rejected(actionId: string, result: PlacementRejectResult): PlacementAct
 
 function cancelled(actionId: string, result: PlacementActionCancelResult): RebalanceRunView {
   if (result.status === 'cancelling') return result.run;
+  throw placementRefusal(result, { missing: missingText(actionId) });
+}
+
+function rolledBack(actionId: string, result: PlacementRollbackResult): RebalanceRunView {
+  if (result.status === 'started') return result.run;
   throw placementRefusal(result, { missing: missingText(actionId) });
 }
 
@@ -441,6 +451,37 @@ export class PlacementController {
     );
   }
 
+  @Post('placement/actions/:id/rollback')
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(LicenseGuard)
+  @RequiresFeature(Feature.ANOMALY_DETECTION)
+  @ApiOperation({
+    summary: 'Move the ranges of a finished slot move back to its source, within 24 hours',
+  })
+  @ApiHeader({
+    name: CONNECTION_ID_HEADER,
+    required: true,
+    description: 'Connection ID of the cluster',
+  })
+  async rollback(
+    @ConnectionId({ required: true }) connectionId: string,
+    @Param('id') actionId: string,
+    @Req() request: ActionRequest,
+  ): Promise<RebalanceRunView> {
+    const placementRequest = requestOf(request, this.workspace, 'ui');
+    return recordingFailure(
+      this.placement,
+      request,
+      placementRequest,
+      actionFailure('placement.action.rollback', connectionId, actionId),
+      async () =>
+        rolledBack(
+          actionId,
+          await this.placement.rollbackAction(connectionId, actionId, placementRequest),
+        ),
+    );
+  }
+
   @Post('placement/pause')
   @HttpCode(HttpStatus.OK)
   @UseGuards(LicenseGuard)
@@ -621,6 +662,33 @@ export class McpPlacementController {
           );
         } catch (error) {
           throw mapMcpError(this.logger, error, 'Failed to cancel the placement action');
+        }
+      },
+    );
+  }
+
+  @Post('instance/:id/placement/actions/:actionId/rollback')
+  @HttpCode(HttpStatus.OK)
+  async rollback(
+    @Param('id', ValidateInstanceIdPipe) id: string,
+    @Param('actionId') actionId: string,
+    @Req() request: ActionRequest,
+  ): Promise<RebalanceRunView> {
+    const placementRequest = requestOf(request, this.workspace, 'mcp');
+    return recordingFailure(
+      this.placement,
+      request,
+      placementRequest,
+      actionFailure('placement.action.rollback', id, actionId),
+      async () => {
+        try {
+          this.registry.get(id);
+          return rolledBack(
+            actionId,
+            await this.placement.rollbackAction(id, actionId, placementRequest),
+          );
+        } catch (error) {
+          throw mapMcpError(this.logger, error, 'Failed to roll back the placement action');
         }
       },
     );

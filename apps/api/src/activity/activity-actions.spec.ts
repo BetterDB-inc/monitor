@@ -54,6 +54,18 @@ describe('actionFor', () => {
     });
   });
 
+  it('names a placement rollback by the action it rolls back', () => {
+    expect(actionFor('POST', '/api/anomaly/placement/actions/:id/rollback')).toBe(
+      'placement.action.rollback',
+    );
+    expect(actionFor('POST', '/api/mcp/instance/:id/placement/actions/:actionId/rollback')).toBe(
+      'placement.action.rollback',
+    );
+    expect(
+      targetFor('placement.action.rollback', { id: 'seed', actionId: 'p1' }, {}, null),
+    ).toEqual({ type: 'placement_action', id: 'p1' });
+  });
+
   it('strips the api prefix and upper-cases the method', () => {
     expect(actionFor('post', '/api/connections')).toBe('connection.create');
   });

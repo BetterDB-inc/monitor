@@ -66,6 +66,7 @@ import type {
   PlacementActionCancelResult,
   PlacementApproveResult,
   PlacementRejectResult,
+  PlacementRollbackResult,
 } from './placement-runner';
 import { PLACEMENT_HTTP_STATUS } from './placement-http';
 import { PlacementProposer, checkPlacementProposal } from './placement-proposer';
@@ -113,6 +114,7 @@ export interface PlacementFailure {
     | 'placement.action.approve'
     | 'placement.action.reject'
     | 'placement.action.cancel'
+    | 'placement.action.rollback'
     | 'placement.paused'
     | 'placement.resumed';
   statusCode: number;
@@ -616,7 +618,10 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     return result;
   }
 
-  private noteRefusal(seedId: string, result: RebalanceRunResult | PlacementApproveResult): void {
+  private noteRefusal(
+    seedId: string,
+    result: RebalanceRunResult | PlacementApproveResult | PlacementRollbackResult,
+  ): void {
     if (result.status === 'refused' && result.serverReply && isAclRefusal(result.message)) {
       this.aclDenied.set(seedId, null);
       this.supportCache.delete(seedId);
@@ -762,6 +767,24 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     return result;
   }
 
+  async rollbackAction(
+    connectionId: string,
+    actionId: string,
+    request: PlacementRequest,
+  ): Promise<PlacementRollbackResult> {
+    const read = await this.getAction(connectionId, actionId);
+    if (!read) return { status: 'not_found' };
+    const result = await this.runner.rollbackAction(actionId, request.actor, request.source);
+    this.recordAction(
+      'placement.action.rollback',
+      PLACEMENT_HTTP_STATUS[result.status],
+      read.action,
+      request,
+    );
+    this.noteRefusal(read.action.connectionId, result);
+    return result;
+  }
+
   async pause(connectionId: string, request: PlacementRequest): Promise<PlacementStatus> {
     return this.setPaused(connectionId, true, request);
   }
@@ -818,7 +841,11 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   }
 
   private recordAction(
-    name: 'placement.action.approve' | 'placement.action.reject' | 'placement.action.cancel',
+    name:
+      | 'placement.action.approve'
+      | 'placement.action.reject'
+      | 'placement.action.cancel'
+      | 'placement.action.rollback',
     statusCode: number,
     action: PlacementAction,
     request: PlacementRequest,
