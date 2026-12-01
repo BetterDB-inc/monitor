@@ -113,6 +113,7 @@ export interface RebalanceProjection {
   role: 'source' | 'target' | 'other';
   before: RebalanceShardLoad;
   after: RebalanceShardLoad;
+  hadSlots?: boolean;
 }
 
 export interface RebalanceWarning {
@@ -579,6 +580,7 @@ function spread(ctx: Spread): RebalanceVerdict | SlotLoadRate[] {
           share: cpuAfter(shard) / totalCpu,
           ratio: hotShardRatio(cpuAfter(shard), medianAfter),
         },
+        hadSlots: owners.includes(shard),
       }),
     );
 

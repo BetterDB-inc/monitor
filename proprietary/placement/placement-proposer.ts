@@ -108,7 +108,12 @@ export function trimPlan(plan: RebalancePlan, keep: number, resolveRatio: number
   const totalCpu = plan.projection.reduce((total, row) => total + row.before.cpuUsecPerSecond, 0);
   const medianAfter = median(
     plan.projection
-      .filter((row) => row.role !== 'other' || row.before.cpuUsecPerSecond > 0)
+      .filter(
+        (row) =>
+          row.role === 'source' ||
+          kept.has(row.shardId) ||
+          (row.hadSlots ?? row.before.cpuUsecPerSecond > 0),
+      )
       .map(afterCpu),
   );
   const projection = plan.projection.map((row): RebalanceProjection => {

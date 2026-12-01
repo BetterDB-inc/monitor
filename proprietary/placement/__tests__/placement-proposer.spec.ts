@@ -599,6 +599,35 @@ describe('trimPlan', () => {
     expect(trimmed.effect).toBe(hotShardRatio(4000, 2000) <= 1.25 ? 'resolves' : 'headroom');
   });
 
+  it('takes the median over the slot owners and the targets of the kept moves', () => {
+    const load = (cpu: number) => ({ cpuUsecPerSecond: cpu, share: 0, ratio: 0 });
+    const source = plan();
+    const trimmed = trimPlan(
+      {
+        ...source,
+        projection: [
+          { ...source.projection[0], hadSlots: true },
+          { ...source.projection[1], hadSlots: true },
+          { ...source.projection[2], hadSlots: false },
+          { ...source.projection[3], before: load(3000), after: load(3000), hadSlots: true },
+          {
+            shardId: 'empty',
+            nodeAddr: 'empty:6379',
+            role: 'other',
+            before: load(500),
+            after: load(500),
+            hadSlots: false,
+          },
+        ],
+      },
+      1,
+      1.25,
+    );
+
+    expect(trimmed.medianAfter).toBe(3000);
+    expect(trimmed.projection[0].after.ratio).toBe(hotShardRatio(4000, 3000));
+  });
+
   it('returns the plan as it is when every move is kept', () => {
     const whole = plan();
     expect(trimPlan(whole, 2, 1.25)).toBe(whole);
