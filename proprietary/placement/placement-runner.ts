@@ -21,7 +21,7 @@ import {
   jobNamesOf,
   matchesJob,
   REBALANCE_FOLLOW_MS,
-  sameMoves,
+  sameMovesInAnyOrder,
   REBALANCE_JOB_LISTING_GRACE_MS,
   REBALANCE_RUN_KEPT_MS,
   withOutcome,
@@ -113,7 +113,7 @@ export interface SlotMovePort {
     connectionId: string,
     shardId: string,
     confirmed: readonly ConfirmedMove[],
-    options?: { prefix?: boolean },
+    options?: { part?: boolean },
   ): Promise<SlotMovePrepared | RebalanceRunResult>;
   readSlotMoves(connectionId: string, nodes?: readonly RunNode[]): Promise<SlotMoveRead>;
   sendMigrateSlots(
@@ -760,7 +760,7 @@ export class PlacementRunner implements SlotMoveFollower {
     if (this.now() - proposal.createdAt >= PLACEMENT_PROPOSAL_TTL_MS) {
       return this.expireProposal(read);
     }
-    if (!sameMoves(proposal.plan as RebalancePlan, confirmed)) {
+    if (!sameMovesInAnyOrder(proposal.plan as RebalancePlan, confirmed)) {
       return { status: 'changed', reason: 'plan_changed' };
     }
     const seedId = proposal.connectionId;
@@ -768,7 +768,7 @@ export class PlacementRunner implements SlotMoveFollower {
     this.starting.add(seedId);
     try {
       const prepared = await this.port.prepareSlotMove(seedId, proposal.sourceShardId, confirmed, {
-        prefix: true,
+        part: true,
       });
       if (prepared.status !== 'ready') return prepared;
       const { bytesPerKey } = prepared;

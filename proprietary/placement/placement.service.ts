@@ -57,7 +57,7 @@ import {
   type RebalancePolicy,
 } from '../anomaly-detection/rebalance-planner';
 import {
-  sameMoves,
+  sameMovesInAnyOrder,
   type ConfirmedMove,
   type RebalanceRunActor,
   type RebalanceRunResult,
@@ -658,7 +658,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
         ? { status: 'not_proposed', state: current.action.state }
         : { status: 'not_found' };
     }
-    if (!sameMoves(action.plan as RebalancePlan, confirmed)) {
+    if (!sameMovesInAnyOrder(action.plan as RebalancePlan, confirmed)) {
       return { status: 'changed', reason: 'plan_changed' };
     }
     const seedId = action.connectionId;

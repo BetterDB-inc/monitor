@@ -173,8 +173,8 @@ import {
   runNodesOf,
   cancelledFailure,
   recheckFailure,
+  pickMoves,
   sameMoves,
-  startsWithMoves,
 } from './slot-rebalance-run';
 import type {
   SlotMoveCall,
@@ -12540,11 +12540,11 @@ export class AnomalyService
     connectionId: string,
     shardId: string,
     confirmed: readonly ConfirmedMove[],
-    options: { prefix?: boolean } = {},
+    options: { part?: boolean } = {},
   ): Promise<SlotMovePrepared | RebalanceRunResult> {
     if (!this.slotMigrationEnabled()) return { status: 'blocked', blockedBy: 'flag_off' };
     const matches = (plan: RebalancePlan) =>
-      options.prefix ? startsWithMoves(plan, confirmed) : sameMoves(plan, confirmed);
+      options.part ? pickMoves(plan, confirmed) !== null : sameMoves(plan, confirmed);
     const signature = hotShardSignature(shardId);
     const changed = (
       reason: Extract<RebalanceRunResult, { status: 'changed' }>['reason'],
@@ -12606,14 +12606,17 @@ export class AnomalyService
         message: `Could not read the placement policy: ${errorText(err)}`,
       };
     }
-    const excluded = movesExcludedBy(plan, {
+    const approved: RebalancePlan = options.part
+      ? { ...plan, moves: pickMoves(plan, confirmed) ?? [] }
+      : plan;
+    const excluded = movesExcludedBy(approved, {
       ...policy,
       excludedShardIds: excludedPrimaryIds(
         policy.excludedShardIds,
         nodes.map((node) => ({ id: node.id, master: node.masterId ?? '-' })),
       ),
     });
-    const failure = recheckFailure(plan, nodes) ?? (excluded ? 'policy_excludes' : undefined);
+    const failure = recheckFailure(approved, nodes) ?? (excluded ? 'policy_excludes' : undefined);
     const source = nodes.find((node) => node.id === plan.sourceShardId);
     if (failure || !source) {
       this.hotShardRebalance.get(connectionId)?.delete(signature);
@@ -12621,7 +12624,7 @@ export class AnomalyService
       return changed(failure ?? 'source_unhealthy');
     }
     const bytesPerKey = await this.bytesPerKeyOf(connectionId, plan.sourceShardId);
-    return { status: 'ready', plan, nodes, jobsBefore, bytesPerKey };
+    return { status: 'ready', plan: approved, nodes, jobsBefore, bytesPerKey };
   }
 
   async bytesPerKeyOf(connectionId: string, shardId: string): Promise<number | null> {
@@ -12724,7 +12727,7 @@ export class AnomalyService
     const verdict = this.hotShardRebalance
       .get(connectionId)
       ?.get(hotShardSignature(sourceShardId))?.verdict;
-    if (verdict?.kind === 'plan' && sameMoves(verdict, moves)) {
+    if (verdict?.kind === 'plan' && pickMoves(verdict, moves) !== null) {
       this.refusedRebalancePlans.set(verdict, 'server_refused');
     }
   }

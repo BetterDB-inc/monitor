@@ -7,7 +7,8 @@ import {
   REBALANCE_JOB_LISTING_GRACE_MS,
   recheckFailure,
   sameMoves,
-  startsWithMoves,
+  pickMoves,
+  sameMovesInAnyOrder,
   withOutcome,
   REBALANCE_OUTCOME_WAIT_MS,
   type RebalanceRun,
@@ -178,19 +179,31 @@ describe('slot rebalance run', () => {
     });
   });
 
-  describe('startsWithMoves', () => {
+  describe('pickMoves', () => {
     const confirmed = () =>
       plan().moves.map((move) => ({ targetShardId: move.targetShardId, ranges: move.ranges }));
 
-    it('matches the first moves of the plan', () => {
-      expect(startsWithMoves(plan(), confirmed())).toBe(true);
-      expect(startsWithMoves(plan(), confirmed().slice(0, 1))).toBe(true);
+    it('picks the confirmed moves of the plan in the order they were confirmed', () => {
+      const [first, second] = plan().moves;
+      expect(pickMoves(plan(), confirmed())).toEqual([first, second]);
+      expect(pickMoves(plan(), confirmed().slice(1))).toEqual([second]);
+      expect(pickMoves(plan(), [...confirmed()].reverse())).toEqual([second, first]);
     });
 
-    it('refuses no moves, a later move alone or more moves than planned', () => {
-      expect(startsWithMoves(plan(), [])).toBe(false);
-      expect(startsWithMoves(plan(), confirmed().slice(1))).toBe(false);
-      expect(startsWithMoves(plan(), [...confirmed(), confirmed()[0]])).toBe(false);
+    it('refuses no moves, a move outside the plan or a move twice', () => {
+      expect(pickMoves(plan(), [])).toBeNull();
+      expect(pickMoves(plan(), [{ targetShardId: 'other', ranges: [[0, 1]] }])).toBeNull();
+      expect(pickMoves(plan(), [...confirmed(), confirmed()[0]])).toBeNull();
+    });
+  });
+
+  describe('sameMovesInAnyOrder', () => {
+    const confirmed = () =>
+      plan().moves.map((move) => ({ targetShardId: move.targetShardId, ranges: move.ranges }));
+
+    it('matches every move of the plan in any order', () => {
+      expect(sameMovesInAnyOrder(plan(), [...confirmed()].reverse())).toBe(true);
+      expect(sameMovesInAnyOrder(plan(), confirmed().slice(0, 1))).toBe(false);
     });
   });
 

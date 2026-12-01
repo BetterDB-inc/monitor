@@ -6117,21 +6117,94 @@ describe('AnomalyService', () => {
             expect(calls).toEqual([]);
           });
 
-          it('takes the first moves of the plan it holds only when asked to', async () => {
+          it('takes part of the plan it holds only when asked to', async () => {
             enable();
             await planned();
 
             expect(
-              await service.prepareSlotMove('conn-a', 'a0000000', MOVES, { prefix: true }),
+              await service.prepareSlotMove('conn-a', 'a0000000', MOVES, { part: true }),
             ).toMatchObject({ status: 'ready', plan: { moves: [{ targetShardId: 'b0000000' }] } });
             expect(
-              await service.prepareSlotMove('conn-a', 'a0000000', [], { prefix: true }),
+              await service.prepareSlotMove('conn-a', 'a0000000', [], { part: true }),
             ).toMatchObject({ status: 'changed', reason: 'plan_changed' });
             expect(
               await service.prepareSlotMove('conn-a', 'a0000000', [...MOVES, ...MOVES], {
-                prefix: true,
+                part: true,
               }),
             ).toMatchObject({ status: 'changed', reason: 'plan_changed' });
+          });
+
+          const addMove = (move: { targetShardId: string; ranges: Array<[number, number]> }) => {
+            const [entry] = (service as any).hotShardRebalance.get('conn-a').values();
+            entry.verdict.moves.push({ ...entry.verdict.moves[0], ...move });
+            return entry.verdict;
+          };
+
+          it('takes moves of the plan it holds in any order when asked for part of it', async () => {
+            enable();
+            await planned();
+            addMove({ targetShardId: 'c0000000', ranges: [[110, 111]] });
+
+            expect(
+              await service.prepareSlotMove(
+                'conn-a',
+                'a0000000',
+                [{ targetShardId: 'c0000000', ranges: [[110, 111]] }],
+                { part: true },
+              ),
+            ).toMatchObject({ status: 'ready', plan: { moves: [{ targetShardId: 'c0000000' }] } });
+            expect(
+              await service.prepareSlotMove(
+                'conn-a',
+                'a0000000',
+                [{ targetShardId: 'c0000000', ranges: [[110, 111]] }, ...MOVES],
+                { part: true },
+              ),
+            ).toMatchObject({
+              status: 'ready',
+              plan: { moves: [{ targetShardId: 'c0000000' }, { targetShardId: 'b0000000' }] },
+            });
+          });
+
+          it('checks only the approved part of the plan for exclusions', async () => {
+            enable();
+            await planned();
+            const verdict = addMove({ targetShardId: 'c0000000', ranges: [[110, 111]] });
+            service.setRebalancePolicyResolver(async () => ({
+              ...DEFAULT_REBALANCE_POLICY,
+              excludedShardIds: ['c0000000'],
+            }));
+
+            expect(
+              await service.prepareSlotMove('conn-a', 'a0000000', MOVES, { part: true }),
+            ).toMatchObject({ status: 'ready', plan: { moves: [{ targetShardId: 'b0000000' }] } });
+            expect(
+              (service as any).hotShardRebalance.get('conn-a')?.get('hot_shard:a0000000')?.verdict,
+            ).toBe(verdict);
+            expect(execution()).toEqual({ available: true });
+          });
+
+          it('checks only the approved part of the plan for slots the source still owns', async () => {
+            enable();
+            await planned();
+            addMove({ targetShardId: 'c0000000', ranges: [[500, 501]] });
+
+            expect(
+              await service.prepareSlotMove('conn-a', 'a0000000', MOVES, { part: true }),
+            ).toMatchObject({ status: 'ready' });
+            expect(execution()).toEqual({ available: true });
+          });
+
+          it('marks a plan refused when the server refuses part of it', async () => {
+            enable();
+            await planned();
+            addMove({ targetShardId: 'c0000000', ranges: [[110, 111]] });
+
+            service.refusePlan('conn-a', 'a0000000', [
+              { targetShardId: 'c0000000', ranges: [[110, 111]] },
+            ]);
+
+            expect(execution()).toEqual({ available: false, blockedBy: 'server_refused' });
           });
 
           it('sends nothing when a poll changes the plan during the re-check', async () => {

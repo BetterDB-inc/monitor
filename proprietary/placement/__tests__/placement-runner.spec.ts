@@ -2906,7 +2906,7 @@ describe('PlacementRunner', () => {
       now += MINUTE;
       const result = await runner().approve(id, confirmed(), ACTOR, 'mcp', POLICY);
       expect(result.status).toBe('started');
-      expect(prepare).toHaveBeenCalledWith('seed', 'src', confirmed(), { prefix: true });
+      expect(prepare).toHaveBeenCalledWith('seed', 'src', confirmed(), { part: true });
       const read = await store.getPlacementAction(id);
       expect(read?.action).toMatchObject({
         state: 'running',
@@ -2915,6 +2915,16 @@ describe('PlacementRunner', () => {
         policyVersion: POLICY.version,
       });
       expect(read?.steps.map((step) => step.bytesEstimated)).toEqual([5000, 5000]);
+      expect(port.sends.map((each) => each.targetNodeId)).toEqual(['t1']);
+    });
+
+    it('starts a proposal confirmed with its moves in another order, in its own order', async () => {
+      const id = await propose();
+      now += MINUTE;
+
+      const result = await runner().approve(id, [...confirmed()].reverse(), ACTOR, 'ui', POLICY);
+
+      expect(result.status).toBe('started');
       expect(port.sends.map((each) => each.targetNodeId)).toEqual(['t1']);
     });
 

@@ -175,14 +175,6 @@ export const rangeKey = (ranges: ReadonlyArray<readonly [number, number]>) =>
 export function sameMoves(plan: RebalancePlan, confirmed: readonly ConfirmedMove[]): boolean {
   return (
     plan.moves.length === confirmed.length &&
-    (confirmed.length === 0 || startsWithMoves(plan, confirmed))
-  );
-}
-
-export function startsWithMoves(plan: RebalancePlan, confirmed: readonly ConfirmedMove[]): boolean {
-  return (
-    confirmed.length > 0 &&
-    confirmed.length <= plan.moves.length &&
     confirmed.every(
       (move, index) =>
         plan.moves[index].targetShardId === move.targetShardId &&
@@ -190,6 +182,27 @@ export function startsWithMoves(plan: RebalancePlan, confirmed: readonly Confirm
     )
   );
 }
+
+const confirmedKey = (move: ConfirmedMove | RebalancePlan['moves'][number]) =>
+  `${move.targetShardId}:${rangeKey(move.ranges)}`;
+
+export function pickMoves(
+  plan: RebalancePlan,
+  confirmed: readonly ConfirmedMove[],
+): RebalancePlan['moves'] | null {
+  if (confirmed.length === 0) return null;
+  const left = [...plan.moves];
+  const picked: RebalancePlan['moves'] = [];
+  for (const move of confirmed) {
+    const index = left.findIndex((each) => confirmedKey(each) === confirmedKey(move));
+    if (index < 0) return null;
+    picked.push(...left.splice(index, 1));
+  }
+  return picked;
+}
+
+export const sameMovesInAnyOrder = (plan: RebalancePlan, confirmed: readonly ConfirmedMove[]) =>
+  plan.moves.length === confirmed.length && pickMoves(plan, confirmed) !== null;
 
 const MAX_SLOT = 16383;
 
