@@ -105,15 +105,15 @@ export function usePlacement(connectionId: string | undefined, enabled = true) {
   };
 }
 
-const OPEN_ACTION_PAGES = 10;
-
 export async function listOpenActions(
   connectionId: string,
   signal?: AbortSignal,
 ): Promise<PlacementActionPage> {
   const items: PlacementAction[] = [];
+  const seen = new Set<string>();
   let cursor: string | null = null;
-  for (let page = 0; page < OPEN_ACTION_PAGES; page += 1) {
+  do {
+    if (cursor) seen.add(cursor);
     const read: PlacementActionPage = await placementApi.listActions(
       connectionId,
       { states: [...PLACEMENT_OPEN_STATES], ...(cursor ? { cursor } : {}) },
@@ -121,8 +121,7 @@ export async function listOpenActions(
     );
     items.push(...read.items);
     cursor = read.nextCursor;
-    if (!cursor) break;
-  }
+  } while (cursor && !seen.has(cursor));
   return { items, nextCursor: cursor };
 }
 

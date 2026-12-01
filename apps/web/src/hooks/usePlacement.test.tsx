@@ -174,14 +174,32 @@ describe('listOpenActions', () => {
     );
   });
 
-  it('stops after 10 pages', async () => {
-    mocks.listActions.mockImplementation(async () => ({ items: [open('a')], nextCursor: 'more' }));
+  it('reads every page until the cursor runs out, past 10 pages', async () => {
+    for (let page = 1; page <= 11; page += 1) {
+      mocks.listActions.mockResolvedValueOnce({
+        items: [open(`a${page}`)],
+        nextCursor: page < 11 ? `c${page}` : null,
+      });
+    }
 
     const page = await listOpenActions('conn-a');
 
-    expect(mocks.listActions).toHaveBeenCalledTimes(10);
-    expect(page.items).toHaveLength(10);
-    expect(page.nextCursor).toBe('more');
+    expect(mocks.listActions).toHaveBeenCalledTimes(11);
+    expect(page.items).toHaveLength(11);
+    expect(page.items.at(-1)).toEqual(open('a11'));
+    expect(page.nextCursor).toBeNull();
+  });
+
+  it('stops when the server hands back a cursor it already gave', async () => {
+    mocks.listActions
+      .mockResolvedValueOnce({ items: [open('a1')], nextCursor: 'c1' })
+      .mockResolvedValueOnce({ items: [open('a2')], nextCursor: 'c2' })
+      .mockResolvedValue({ items: [open('a3')], nextCursor: 'c1' });
+
+    const page = await listOpenActions('conn-a');
+
+    expect(mocks.listActions).toHaveBeenCalledTimes(3);
+    expect(page.items).toEqual([open('a1'), open('a2'), open('a3')]);
   });
 });
 
