@@ -175,6 +175,10 @@ Clients that load skills from a plugin (Connect Apps and other skill-aware clien
 | `get_retry_amplification` | Live retry-amplification state, last episode and top clients *(Pro)* |
 | `get_hot_shards` | Open hot shards on a cluster with their top slots, hot keys and a suggested slot rebalance, or the reason none is suggested, and the hash tags or crowded slots behind it *(Pro)* |
 | `get_placement_status` | Slot placement mode of a cluster, the reasons it can't take slot moves, and each shard's load against the median *(Pro)* |
+| `list_placement_actions` | Slot-move actions of a cluster with their state, plan and who approved them, filtered by state and time *(Pro)* |
+| `approve_placement_action` | Approve a proposed slot move in Approve mode with the moves it shows, and start it; needs an admin token when sign-in is on *(Pro)* |
+| `reject_placement_action` | Reject a proposed slot move *(Pro)* |
+| `cancel_placement_action` | Cancel the slot migrations of a running placement action *(Pro)* |
 | `get_topology_disagreements` | Where the nodes of a cluster disagree about slot owners, config epochs, failure flags or membership, with the number of views on each side and one line per shard, plus the last check that set out to ask every node when one was run from the Cluster page *(Pro)* |
 | `get_client_activity` | Time-bucketed client activity from persisted snapshots |
 | `get_acl_audit` | ACL audit log entries |

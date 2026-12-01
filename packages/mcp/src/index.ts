@@ -16,6 +16,7 @@ import {
 } from './telemetry.js';
 import type { MonitorTarget } from './monitor-target.js';
 import { MonitorSession, isSameMonitor } from './session.js';
+import { runPlacementTool, type PlacementApi } from './placement-actions.js';
 
 const require = createRequire(import.meta.url);
 const packageJson = require('../package.json') as { version: string };
@@ -119,6 +120,7 @@ class ApiHttpError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    readonly body?: unknown,
   ) {
     super(message);
   }
@@ -163,14 +165,16 @@ async function requestTo(
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
     let message = `Request failed with status ${res.status}`;
+    let parsed: unknown;
     try {
-      const parsed = JSON.parse(errText);
-      if (parsed.error) message = String(parsed.error);
-      else if (parsed.message) message = String(parsed.message);
+      parsed = JSON.parse(errText);
+      const { error, message: text } = (parsed ?? {}) as { error?: unknown; message?: unknown };
+      if (error) message = String(error);
+      else if (text) message = String(text);
     } catch {
       if (errText) message = errText;
     }
-    throw new ApiHttpError(message, res.status);
+    throw new ApiHttpError(message, res.status, parsed);
   }
 
   const text = await res.text();
@@ -809,6 +813,95 @@ server.tool(
         content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }],
       };
     }),
+);
+
+const placementApi: PlacementApi = {
+  request: apiRequest,
+  unavailable: (instanceId) => unavailableOrNotFoundResult(instanceId, 'Slot placement'),
+};
+
+const rangesSchema = z
+  .array(z.tuple([z.number().int().min(0).max(16383), z.number().int().min(0).max(16383)]))
+  .min(1);
+
+server.tool(
+  'list_placement_actions',
+  'List the slot-move actions of a cluster, newest first: each with its `id`, `state` (`proposed` waits for an admin to approve it in Approve mode and expires 30 minutes after `createdAt` or once the plan changes; then `approved`, `running`, `verifying`, `succeeded`, `rejected`, `expired`, `aborted`, `failed` and the like), `plan` (the slot `moves`, each with `targetShardId` and `ranges`, the `projection` of the load of every shard before and after, and the `warnings`), `settingsSnapshot` (the placement policy it was made under), `approvedBy` (who approved it and from where: `source` is `ui`, `mcp` or `system`; `email` is null unless you are an admin), `loadProjected` and `message`. Filter with `state` (one or more states), `from` and `to` (Unix ms on `createdAt`), and page with `limit` and the `nextCursor` of the last page. Read-only. Use to find a proposal to approve, or to see what slot moves ran on a cluster.',
+  {
+    state: z
+      .array(z.string())
+      .optional()
+      .describe('Only actions in these states, e.g. ["proposed"]'),
+    from: z.number().int().min(0).optional().describe('Created at or after (Unix ms)'),
+    to: z.number().int().min(0).optional().describe('Created at or before (Unix ms)'),
+    cursor: z.string().optional().describe('`nextCursor` of the last page'),
+    limit: z.number().int().min(1).optional().describe('Actions per page'),
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+  },
+  async ({ instanceId, ...filters }) =>
+    withTelemetry('list_placement_actions', () =>
+      runPlacementTool(placementApi, {
+        tool: 'list_placement_actions',
+        instanceId: resolveInstanceId(instanceId),
+        ...filters,
+      }),
+    ),
+);
+
+server.tool(
+  'approve_placement_action',
+  "Approve a proposed slot move on a cluster in Approve mode, and start it. Pass `moves` exactly as the proposal shows them in `plan.moves` (each `targetShardId` with its `ranges`): if the plan changed since you read it, nothing moves and you get `plan_changed`, so read it again with `list_placement_actions`. The safety gate runs again before anything moves; a blocked move lists its blockers (outside the maintenance window, a node unhealthy, the hourly budget spent, slot moves paused and the like) and nothing moves. Approving needs an admin token when sign-in is on, and it is recorded with your token's user and `source: mcp`. This moves data between shards: confirm with the user before you call it.",
+  {
+    action_id: z.string().min(1).describe('The `id` of the proposed action'),
+    moves: z
+      .array(z.object({ targetShardId: z.string().min(1), ranges: rangesSchema }))
+      .min(1)
+      .describe('The moves of the proposal, exactly as `plan.moves` lists them'),
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+  },
+  async ({ action_id, moves, instanceId }) =>
+    withTelemetry('approve_placement_action', () =>
+      runPlacementTool(placementApi, {
+        tool: 'approve_placement_action',
+        instanceId: resolveInstanceId(instanceId),
+        actionId: action_id,
+        moves,
+      }),
+    ),
+);
+
+server.tool(
+  'reject_placement_action',
+  "Reject a proposed slot move so it is not offered again for this plan. Nothing moves. Needs an admin token when sign-in is on, and it is recorded with your token's user.",
+  {
+    action_id: z.string().min(1).describe('The `id` of the proposed action'),
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+  },
+  async ({ action_id, instanceId }) =>
+    withTelemetry('reject_placement_action', () =>
+      runPlacementTool(placementApi, {
+        tool: 'reject_placement_action',
+        instanceId: resolveInstanceId(instanceId),
+        actionId: action_id,
+      }),
+    ),
+);
+
+server.tool(
+  'cancel_placement_action',
+  'Cancel the slot migrations of a running placement action. Slots already moved stay where they are; the migration that is running stops and the steps not started are dropped. Needs an admin token when sign-in is on.',
+  {
+    action_id: z.string().min(1).describe('The `id` of the running action'),
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+  },
+  async ({ action_id, instanceId }) =>
+    withTelemetry('cancel_placement_action', () =>
+      runPlacementTool(placementApi, {
+        tool: 'cancel_placement_action',
+        instanceId: resolveInstanceId(instanceId),
+        actionId: action_id,
+      }),
+    ),
 );
 
 server.tool(
