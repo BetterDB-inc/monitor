@@ -286,6 +286,22 @@ describe('PlacementActions', () => {
     );
   });
 
+  it('cannot tell which nodes it watches when a target shard is missing from discovery', async () => {
+    await show(
+      [action()],
+      null,
+      nodes.filter((node) => node.id !== TARGET).map((node) => ({ ...node, collected: true })),
+    );
+
+    const dialog = await openDialog('Approve');
+    await waitFor(() =>
+      expect(dialog).toHaveTextContent(
+        'Could not tell which nodes of these shards the monitor connects to.',
+      ),
+    );
+    expect(dialog).not.toHaveTextContent('The monitor connects to every node of these shards.');
+  });
+
   it('repeats the same details before rejecting and sends the reject', async () => {
     api.rejectAction.mockResolvedValue(action({ state: 'rejected' }));
     await show([action()]);

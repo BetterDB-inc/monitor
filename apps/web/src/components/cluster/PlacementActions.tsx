@@ -120,7 +120,8 @@ function unwatchedNodes(plan: RebalancePlan, nodes: DiscoveredNode[] | null): st
     (node) => shards.has(node.id) || (node.masterId !== undefined && shards.has(node.masterId)),
   );
   const unwatched = members.filter((node) => node.collected === false);
-  if (members.length === 0) return null;
+  const seen = new Set(members.map((node) => node.masterId ?? node.id));
+  if ([...shards].some((shard) => !seen.has(shard))) return null;
   if (unwatched.length === 0 && members.some((node) => node.collected === undefined)) return null;
   return unwatched.map((node) => node.address);
 }
