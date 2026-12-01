@@ -1541,6 +1541,7 @@ export class PlacementRunner implements SlotMoveFollower {
     for (const actionId of [...this.guardedSince.keys()]) {
       if (unwatched(actionId)) this.guardedSince.delete(actionId);
     }
+    if (late && watched.length > 0) return this.skipRound(tick);
     const replies = await Promise.all(
       watched.map(({ entry, nodes }) => this.pingAll(entry.action.connectionId, nodes)),
     );
@@ -1549,7 +1550,7 @@ export class PlacementRunner implements SlotMoveFollower {
     if (watched.length === 0) {
       this.skipping = null;
       this.countedAt = null;
-    } else if (late || lagged) {
+    } else if (lagged) {
       return this.skipRound(tick);
     } else {
       if (this.countedAt !== null && tick - this.countedAt <= PLACEMENT_GUARD_MAX_GAP_MS) {

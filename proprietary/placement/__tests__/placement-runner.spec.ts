@@ -2115,6 +2115,16 @@ describe('PlacementRunner', () => {
         expect(port.cancels).toEqual(['src']);
       });
 
+      it('sends no PING in a round that started late', async () => {
+        await guardFor(1);
+        const before = port.pinged.length;
+        lagged.add(now);
+
+        await guardFor(1);
+
+        expect(port.pinged).toHaveLength(before);
+      });
+
       it('does not count a round with event-loop lag over 100 ms as slow', async () => {
         port.pings.set('t1', 200);
         for (let second = 0; second < 8; second += 1) lagged.add(now + second * 1_000);
