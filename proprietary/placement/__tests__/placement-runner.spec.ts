@@ -3031,11 +3031,41 @@ describe('PlacementRunner', () => {
       expect(made.actionOpen('seed')).toBe(false);
     });
 
-    it('asks the proposer after each tick', async () => {
+    it('asks the proposer on its own pass and not during a tick', async () => {
       const made = runner();
       const proposer = jest.fn(async () => {});
       made.setProposer(proposer);
       await made.tick();
+      expect(proposer).not.toHaveBeenCalled();
+      await made.propose();
+      expect(proposer).toHaveBeenCalledTimes(1);
+    });
+
+    it('runs one proposer pass at a time and waits for it when stopping', async () => {
+      const made = runner();
+      let finish: () => void = () => {};
+      const proposer = jest.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            finish = resolve;
+          }),
+      );
+      made.setProposer(proposer);
+      const first = made.propose();
+      void made.propose();
+      let stopped = false;
+      const stopping = made.stop().then(() => {
+        stopped = true;
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(proposer).toHaveBeenCalledTimes(1);
+      expect(stopped).toBe(false);
+      finish();
+      await first;
+      await stopping;
+      expect(stopped).toBe(true);
+      await made.propose();
       expect(proposer).toHaveBeenCalledTimes(1);
     });
 

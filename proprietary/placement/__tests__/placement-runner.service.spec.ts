@@ -56,6 +56,29 @@ describe('PlacementRunnerService', () => {
     expect(guard).toHaveBeenCalledTimes(3);
   });
 
+  it('asks the proposer on its own timer until the module stops', async () => {
+    jest.useFakeTimers();
+    const storage = new MemoryAdapter();
+    await storage.initialize();
+    const anomaly = { setSlotMoveFollower: jest.fn(), keepPingClients: jest.fn() };
+    const runner = new PlacementRunnerService(storage, anomaly as never, {} as never);
+    jest.spyOn(runner, 'recover').mockResolvedValue(undefined);
+    jest.spyOn(runner, 'tick').mockResolvedValue(undefined);
+    jest.spyOn(runner, 'guard').mockResolvedValue(undefined);
+    const propose = jest.spyOn(runner, 'propose').mockResolvedValue(undefined);
+
+    await runner.onModuleInit();
+    jest.advanceTimersByTime(REBALANCE_FOLLOW_MS - 1);
+    expect(propose).not.toHaveBeenCalled();
+    jest.advanceTimersByTime(1);
+    expect(propose).toHaveBeenCalledTimes(1);
+
+    await runner.onModuleDestroy();
+    jest.advanceTimersByTime(REBALANCE_FOLLOW_MS * 3);
+
+    expect(propose).toHaveBeenCalledTimes(1);
+  });
+
   it('writes the audit rows of the runner to the activity log', async () => {
     const storage = new MemoryAdapter();
     await storage.initialize();

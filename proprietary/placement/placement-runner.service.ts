@@ -20,6 +20,7 @@ export class PlacementRunnerService
   private readonly logger = new Logger(PlacementRunnerService.name);
   private timer: NodeJS.Timeout | null = null;
   private guardTimer: NodeJS.Timeout | null = null;
+  private proposeTimer: NodeJS.Timeout | null = null;
 
   constructor(
     @Inject('STORAGE_CLIENT') storage: StoragePort,
@@ -41,13 +42,17 @@ export class PlacementRunnerService
     this.timer.unref?.();
     this.guardTimer = setInterval(() => void this.guard(), PLACEMENT_GUARD_PING_MS);
     this.guardTimer.unref?.();
+    this.proposeTimer = setInterval(() => void this.propose(), REBALANCE_FOLLOW_MS);
+    this.proposeTimer.unref?.();
   }
 
   async onModuleDestroy(): Promise<void> {
     if (this.timer) clearInterval(this.timer);
     if (this.guardTimer) clearInterval(this.guardTimer);
+    if (this.proposeTimer) clearInterval(this.proposeTimer);
     this.timer = null;
     this.guardTimer = null;
+    this.proposeTimer = null;
     this.anomaly.setSlotMoveFollower(null);
     await this.stop();
   }

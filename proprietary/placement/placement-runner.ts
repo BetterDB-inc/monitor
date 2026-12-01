@@ -333,6 +333,7 @@ export class PlacementRunner implements SlotMoveFollower {
   >();
   private ticking: Promise<void> | null = null;
   private guarding: Promise<void> | null = null;
+  private proposing: Promise<void> | null = null;
   private readonly pings = new PingWindow();
   private readonly trips = new Map<string, { at: number; attempts: number }>();
   private readonly tripHandlers = new Map<string, Promise<void>>();
@@ -1623,9 +1624,22 @@ export class PlacementRunner implements SlotMoveFollower {
     return ticking;
   }
 
+  propose(): Promise<void> {
+    if (this.proposing || this.stopped || !this.proposer) {
+      return this.proposing ?? Promise.resolve();
+    }
+    const proposing = this.proposer()
+      .catch((err: unknown) => this.warn(`The placement proposer failed: ${errorText(err)}`))
+      .finally(() => {
+        this.proposing = null;
+      });
+    this.proposing = proposing;
+    return proposing;
+  }
+
   async stop(): Promise<void> {
     this.stopped = true;
-    await Promise.all([this.ticking, this.guarding]);
+    await Promise.all([this.ticking, this.guarding, this.proposing]);
     await Promise.all(this.tripHandlers.values());
     await Promise.all(this.guardEvents);
     this.port.keepPingClients([]);
@@ -1847,11 +1861,6 @@ export class PlacementRunner implements SlotMoveFollower {
       }
     }
     this.forgetOld(this.now());
-    if (this.proposer && !this.stopped) {
-      await this.proposer().catch((err: unknown) =>
-        this.warn(`The placement proposer failed: ${errorText(err)}`),
-      );
-    }
   }
 
   private async checkStep(
