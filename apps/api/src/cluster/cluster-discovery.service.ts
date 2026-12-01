@@ -9,6 +9,7 @@ import { tlsIdentityOptions } from '../database/adapters/tls-servername';
 import { parseNodeAddress } from '../topology/membership-diff';
 import { collectionAmong, type NodeCollection } from './node-collection';
 import { readClusterShards, withConfiguredZones, withShardMetadata } from './shard-metadata';
+import { withTimeout } from '../common/utils/with-timeout';
 
 export interface DiscoveredNode {
   id: string;
@@ -971,18 +972,10 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
   ): Promise<number | null | 'unlisted'> {
     const ownerId = connectionId || this.connectionRegistry.getDefaultId() || undefined;
     this.assertDialsDataNodes(ownerId, nodeId);
-    let timer: NodeJS.Timeout | undefined;
-    const timedOut = new Promise<null>((resolve) => {
-      timer = setTimeout(() => resolve(null), timeoutMs);
-    });
-    const timing = this.pingOnce(ownerId, nodeId, connectTimeoutMs);
-    timing.catch(() => undefined);
     try {
-      return await Promise.race([timing, timedOut]);
+      return await withTimeout(this.pingOnce(ownerId, nodeId, connectTimeoutMs), timeoutMs);
     } catch {
       return null;
-    } finally {
-      clearTimeout(timer);
     }
   }
 
