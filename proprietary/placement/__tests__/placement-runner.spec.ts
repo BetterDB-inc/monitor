@@ -3296,6 +3296,26 @@ describe('PlacementRunner', () => {
       expect(read?.steps.every((step) => step.state === 'cancelled')).toBe(true);
     });
 
+    it('expires an approved action of a removed connection that never started', async () => {
+      const id = await propose();
+      await store.transitionPlacementAction(id, ['proposed'], {
+        state: 'approved',
+        approvedAt: START,
+        anomalyEventIds: ['event-1'],
+      });
+
+      await runner().connectionRemoved('seed');
+
+      const read = await store.getPlacementAction(id);
+      expect(read?.action).toMatchObject({
+        state: 'expired',
+        message: 'The connection was removed while this action was open.',
+      });
+      expect(read?.steps.every((step) => step.state === 'cancelled')).toBe(true);
+      expect(port.resolved).toEqual([['event-1']]);
+      expect(port.sends).toEqual([]);
+    });
+
     it.each(['no_plan', 'slots_moved', 'source_unhealthy', 'target_unhealthy', 'policy_excludes'])(
       'expires a proposal whose plan the recheck drops with %s',
       async (reason) => {
