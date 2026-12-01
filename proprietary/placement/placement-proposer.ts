@@ -7,7 +7,11 @@ import {
   type PlacementTriggerRead,
 } from '@betterdb/shared';
 import type { StoragePort } from '@app/common/interfaces/storage-port.interface';
-import type { RebalancePlan, RebalanceProjection } from '../anomaly-detection/rebalance-planner';
+import type {
+  RebalanceExecutionBlocker,
+  RebalancePlan,
+  RebalanceProjection,
+} from '../anomaly-detection/rebalance-planner';
 import { hotShardRatio } from '../anomaly-detection/hot-shard-detector';
 import { median } from '../latency-regression/regression-detector';
 import { rangeKey } from '../anomaly-detection/slot-rebalance-run';
@@ -60,6 +64,12 @@ const errorText = (err: unknown) => (err instanceof Error ? err.message : String
 
 const REJECTED_HOLD_MS = 30 * 60_000;
 const REJECTED_READ = 100;
+
+const NOT_PROPOSED = new Set<RebalanceExecutionBlocker>([
+  'migration_running',
+  'server_refused',
+  'plan_outdated',
+]);
 
 const useOf = (steps: PlacementStep[]) => ({
   jobsUsed: steps.length,
@@ -201,7 +211,7 @@ export class PlacementProposer {
     let rejected: PlacementAction[] | null = null;
     for (const plan of this.deps.plansOf(seedId)) {
       if (busy.has(plan.sourceShardId)) continue;
-      if (plan.execution?.blockedBy === 'migration_running') continue;
+      if (plan.execution?.blockedBy && NOT_PROPOSED.has(plan.execution.blockedBy)) continue;
       if (settings.excludedShardIds.includes(plan.sourceShardId)) continue;
       if (this.deps.triggerOf(seedId, plan.sourceShardId)?.state !== 'over') continue;
       sent ??= await this.deps.budgetOf(seedId);

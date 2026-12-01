@@ -508,6 +508,17 @@ describe('PlacementProposer', () => {
     expect(t.proposed).toEqual([]);
   });
 
+  it('proposes nothing for a plan the server refused', async () => {
+    const t = setup();
+    t.plans.set('seed', [
+      { ...plan(), execution: { available: false, blockedBy: 'server_refused' } },
+    ]);
+
+    await t.proposer.proposeFor('seed');
+
+    expect(t.proposed).toEqual([]);
+  });
+
   const monitor = (t: ReturnType<typeof setup>, plans: () => RebalancePlan[], prefix: string) => {
     let ids = 0;
     return new PlacementProposer({
