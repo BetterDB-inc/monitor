@@ -726,7 +726,7 @@ On a cluster or Sentinel connection the finding can come from another primary th
 
 #### placement.action.proposed (Pro)
 
-Fires when a cluster in [Approve mode](./anomaly-detection.md#approving-a-slot-move) proposes a slot move. Nothing moves until an admin approves it. The proposal expires at `expiresAt`, 30 minutes after it was made, unless it is approved or rejected first, and also when the plan of its hot shard changes; a changed plan sends a new `placement.action.proposed`. `moves` lists each target with the number of slots it would get, and `slots` is their sum, which is also `value`.
+Fires when a cluster in [Approve mode](./anomaly-detection.md#approving-a-slot-move) proposes a slot move. Nothing moves until an admin approves it. The proposal expires at `expiresAt`, 30 minutes after it was made, unless it is approved or rejected first. When the plan of its hot shard changes, the proposal ends early and a new `placement.action.proposed` is sent for the new plan, but only when the hot shard is still over its trigger, the hourly budget leaves room for at least one move of the new plan, and the proposal was made by the same monitor since it last started; otherwise the proposal stays open with its old plan until it expires. When the new plan repeats moves rejected in the last 30 minutes, the proposal ends and no new event is sent. `moves` lists each target with the number of slots it would get, and `slots` is their sum, which is also `value`.
 
 ```json
 {
