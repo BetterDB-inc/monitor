@@ -512,7 +512,7 @@ export class PlacementRunner implements SlotMoveFollower {
 
   private async load(seedId: string, listed?: readonly PlacementAction[]): Promise<Entry[]> {
     const open = (listed ?? (await this.store.listOpenPlacementActions())).filter(
-      (action) => action.connectionId === seedId,
+      (action) => action.connectionId === seedId && action.state !== 'proposed',
     );
     const known = this.cache.get(seedId) ?? new Map<string, Entry>();
     for (const [id, entry] of known) {
@@ -1841,7 +1841,9 @@ export class PlacementRunner implements SlotMoveFollower {
   private async tickOnce(): Promise<void> {
     let open: PlacementAction[];
     try {
-      open = await this.store.listOpenPlacementActions();
+      open = (await this.store.listOpenPlacementActions()).filter(
+        (action) => action.state !== 'proposed',
+      );
     } catch (err) {
       this.warn(`The placement runner could not list the open actions: ${errorText(err)}`);
       return;

@@ -3048,6 +3048,16 @@ describe('PlacementRunner', () => {
       expect(read?.steps.map((step) => step.state)).toEqual(['cancelled', 'cancelled']);
     });
 
+    it('reads no proposal while ticking', async () => {
+      await propose();
+      const made = runner();
+      const read = jest.spyOn(store, 'getPlacementAction');
+
+      await made.tick();
+
+      expect(read).not.toHaveBeenCalled();
+    });
+
     it('does not count a proposal as an open run', async () => {
       await propose();
       const made = runner();
