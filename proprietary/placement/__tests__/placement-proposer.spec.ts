@@ -1,0 +1,295 @@
+import {
+  defaultPlacementSettings,
+  type PlacementAction,
+  type PlacementMode,
+  type PlacementSettings,
+  type PlacementStep,
+  type PlacementTriggerRead,
+} from '@betterdb/shared';
+import { MemoryAdapter } from '@app/storage/adapters/memory.adapter';
+import type { RebalancePlan } from '../../anomaly-detection/rebalance-planner';
+import { hotShardRatio } from '../../anomaly-detection/hot-shard-detector';
+import { PlacementProposer, trimPlan, type PlacementProposalPolicy } from '../placement-proposer';
+import { PLACEMENT_PROPOSAL_TTL_MS } from '../placement-steps';
+
+const START = Date.UTC(2026, 11, 1, 12, 0);
+const MINUTE = 60_000;
+
+const move = (targetShardId: string, ranges: Array<[number, number]>, cpu = 1000) => ({
+  targetShardId,
+  targetAddr: `${targetShardId}:6379`,
+  ranges,
+  slotCount: ranges.reduce((total, [start, end]) => total + end - start + 1, 0),
+  keyCount: 100,
+  cpuUsecPerSecond: cpu,
+  shareOfShard: cpu / 5000,
+});
+
+const plan = (sourceShardId = 'src', targets = ['t1', 't2']): RebalancePlan => ({
+  kind: 'plan',
+  action: 'spread',
+  effect: 'resolves',
+  sourceShardId,
+  moves: targets.map((target, index) => move(target, [[index * 10, index * 10 + 9]])),
+  pinnedSlots: [],
+  projection: [
+    {
+      shardId: sourceShardId,
+      nodeAddr: `${sourceShardId}:6379`,
+      role: 'source',
+      before: { cpuUsecPerSecond: 5000, share: 0.5, ratio: 2.5 },
+      after: { cpuUsecPerSecond: 3000, share: 0.3, ratio: 1.2 },
+    },
+    ...targets.map((target) => ({
+      shardId: target,
+      nodeAddr: `${target}:6379`,
+      role: 'target' as const,
+      before: { cpuUsecPerSecond: 1000, share: 0.1, ratio: 0.5 },
+      after: { cpuUsecPerSecond: 2000, share: 0.2, ratio: 0.8 },
+    })),
+    {
+      shardId: 'quiet',
+      nodeAddr: 'quiet:6379',
+      role: 'other',
+      before: { cpuUsecPerSecond: 2000, share: 0.2, ratio: 1 },
+      after: { cpuUsecPerSecond: 2000, share: 0.2, ratio: 1 },
+    },
+  ],
+  medianBefore: 2000,
+  medianAfter: 2000,
+  warnings: [
+    { code: 'source_fork', shardId: sourceShardId },
+    ...targets.map((target) => ({ code: 'fewer_replicas' as const, shardId: target })),
+  ],
+  plannedAfter: [],
+  support: 'valkey_atomic',
+});
+
+const over = (state: PlacementTriggerRead['state'] = 'over'): PlacementTriggerRead => ({
+  state,
+  overShare: 1,
+  coveredMs: 30 * MINUTE,
+  firedAt: state === 'over' ? START - MINUTE : null,
+  warmUntil: null,
+});
+
+function setup() {
+  const store = new MemoryAdapter();
+  let now = START;
+  let ids = 0;
+  const plans = new Map<string, RebalancePlan[]>([['seed', [plan()]]]);
+  const triggers = new Map<string, PlacementTriggerRead>([['src', over()]]);
+  const budget = { jobsUsed: 0, bytesUsed: 0 };
+  const policy: PlacementProposalPolicy = {
+    mode: 'approve',
+    settings: defaultPlacementSettings(),
+    version: 3,
+    invalid: null,
+    paused: false,
+  };
+  let bytesPerKey: number | null = 50;
+  const proposed: Array<{ action: PlacementAction; steps: PlacementStep[] }> = [];
+  const proposer = new PlacementProposer({
+    store,
+    plansOf: (seedId) => plans.get(seedId) ?? [],
+    triggerOf: (_seedId, shardId) => triggers.get(shardId) ?? null,
+    policyOf: async () => policy,
+    budgetOf: async () => budget,
+    bytesPerKeyOf: async () => bytesPerKey,
+    knows: () => true,
+    proposed: (action, steps) => proposed.push({ action, steps }),
+    now: () => now,
+    newId: () => `p${++ids}`,
+  });
+  return {
+    store,
+    proposer,
+    plans,
+    triggers,
+    budget,
+    policy,
+    proposed,
+    advance: (ms: number) => (now += ms),
+    setBytesPerKey: (value: number | null) => (bytesPerKey = value),
+    setSettings: (settings: Partial<PlacementSettings>) =>
+      (policy.settings = { ...policy.settings, ...settings }),
+    setMode: (mode: PlacementMode) => (policy.mode = mode),
+    open: async () =>
+      (await store.listOpenPlacementActions()).filter((action) => action.state === 'proposed'),
+  };
+}
+
+describe('PlacementProposer', () => {
+  it('proposes the plan of a shard that stayed over the trigger', async () => {
+    const t = setup();
+    await t.proposer.proposeFor('seed');
+    const [action] = await t.open();
+    expect(action).toMatchObject({
+      id: 'p1',
+      connectionId: 'seed',
+      kind: 'spread',
+      state: 'proposed',
+      modeAtCreation: 'approve',
+      policyVersion: 3,
+      approvedBy: null,
+      approvedAt: null,
+      sourceShardId: 'src',
+      clusterNodes: ['src', 't1', 't2'],
+      createdAt: START,
+      loadProjected: { projectedRatio: 1.2 },
+    });
+    const read = await t.store.getPlacementAction('p1');
+    expect(
+      read?.steps.map((step) => [step.targetShardId, step.state, step.bytesEstimated]),
+    ).toEqual([
+      ['t1', 'planned', 5000],
+      ['t2', 'planned', 5000],
+    ]);
+    expect(t.proposed.map(({ action }) => action.id)).toEqual(['p1']);
+  });
+
+  it('does not propose the same plan twice', async () => {
+    const t = setup();
+    await t.proposer.proposeFor('seed');
+    t.advance(MINUTE);
+    await t.proposer.proposeFor('seed');
+    expect((await t.open()).map((action) => action.id)).toEqual(['p1']);
+    expect(t.proposed).toHaveLength(1);
+  });
+
+  it('expires the open proposal and proposes again when the plan changes', async () => {
+    const t = setup();
+    await t.proposer.proposeFor('seed');
+    t.plans.set('seed', [plan('src', ['t3'])]);
+    t.advance(MINUTE);
+    await t.proposer.proposeFor('seed');
+    expect((await t.open()).map((action) => action.id)).toEqual(['p2']);
+    const old = await t.store.getPlacementAction('p1');
+    expect(old?.action).toMatchObject({
+      state: 'expired',
+      message: 'The plan changed before it was approved.',
+    });
+    expect(old?.steps.map((step) => step.state)).toEqual(['cancelled', 'cancelled']);
+    expect(t.proposed.map(({ action }) => action.id)).toEqual(['p1', 'p2']);
+  });
+
+  it('plans one target when one migration is left this hour', async () => {
+    const t = setup();
+    t.budget.jobsUsed = t.policy.settings.maxMigrationsPerHour - 1;
+    await t.proposer.proposeFor('seed');
+    const [action] = await t.open();
+    expect((action.plan as RebalancePlan).moves.map((each) => each.targetShardId)).toEqual(['t1']);
+  });
+
+  it('proposes nothing when no migration is left this hour', async () => {
+    const t = setup();
+    t.budget.jobsUsed = t.policy.settings.maxMigrationsPerHour;
+    await t.proposer.proposeFor('seed');
+    expect(await t.open()).toEqual([]);
+  });
+
+  it('drops the last target while the bytes left are below the estimate', async () => {
+    const t = setup();
+    t.setSettings({ maxBytesPerHour: 9000 });
+    await t.proposer.proposeFor('seed');
+    const [action] = await t.open();
+    const proposedPlan = action.plan as RebalancePlan;
+    expect(proposedPlan.moves.map((each) => each.targetShardId)).toEqual(['t1']);
+    expect(action.clusterNodes).toEqual(['src', 't1']);
+    expect(proposedPlan.warnings.map((each) => [each.code, each.shardId])).toEqual([
+      ['source_fork', 'src'],
+      ['fewer_replicas', 't1'],
+    ]);
+  });
+
+  it('proposes nothing when not even one target fits the bytes left', async () => {
+    const t = setup();
+    t.setSettings({ maxBytesPerHour: 9000 });
+    t.budget.bytesUsed = 5000;
+    await t.proposer.proposeFor('seed');
+    expect(await t.open()).toEqual([]);
+  });
+
+  it('proposes nothing for an excluded source', async () => {
+    const t = setup();
+    t.setSettings({ excludedShardIds: ['src'] });
+    await t.proposer.proposeFor('seed');
+    expect(await t.open()).toEqual([]);
+  });
+
+  it('proposes nothing for a shard that is not over the trigger', async () => {
+    const t = setup();
+    t.triggers.set('src', over('short_history'));
+    await t.proposer.proposeFor('seed');
+    expect(await t.open()).toEqual([]);
+  });
+
+  it('proposes nothing while slot moves are paused', async () => {
+    const t = setup();
+    t.policy.paused = true;
+    await t.proposer.proposeFor('seed');
+    expect(await t.open()).toEqual([]);
+  });
+
+  it('proposes nothing when the key sizes of the source cannot be read', async () => {
+    const t = setup();
+    t.setBytesPerKey(null);
+    await t.proposer.proposeFor('seed');
+    expect(await t.open()).toEqual([]);
+  });
+
+  it('expires a proposal 30 minutes after it was made', async () => {
+    const t = setup();
+    await t.store.savePlacementMode({ connectionId: 'seed', mode: 'approve', updatedAt: START });
+    await t.proposer.proposeFor('seed');
+    t.triggers.set('src', over('under'));
+    t.advance(PLACEMENT_PROPOSAL_TTL_MS - 1);
+    await t.proposer.tick();
+    expect((await t.open()).map((action) => action.id)).toEqual(['p1']);
+    t.advance(1);
+    await t.proposer.tick();
+    expect(await t.open()).toEqual([]);
+    expect((await t.store.getPlacementAction('p1'))?.action).toMatchObject({
+      state: 'expired',
+      message: 'Not approved within 30 minutes.',
+    });
+  });
+
+  it('expires the open proposals of a cluster that left Approve mode', async () => {
+    const t = setup();
+    await t.store.savePlacementMode({ connectionId: 'seed', mode: 'approve', updatedAt: START });
+    await t.proposer.tick();
+    expect((await t.open()).map((action) => action.id)).toEqual(['p1']);
+    t.setMode('recommend');
+    await t.store.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: START });
+    await t.proposer.tick();
+    expect(await t.open()).toEqual([]);
+    expect((await t.store.getPlacementAction('p1'))?.action.message).toBe(
+      'The cluster left Approve mode.',
+    );
+  });
+});
+
+describe('trimPlan', () => {
+  it('keeps the first moves and moves the load of the dropped ones back', () => {
+    const trimmed = trimPlan(plan(), 1, 1.25);
+    expect(trimmed.moves.map((each) => each.targetShardId)).toEqual(['t1']);
+    expect(
+      trimmed.projection.map((row) => [row.shardId, row.role, row.after.cpuUsecPerSecond]),
+    ).toEqual([
+      ['src', 'source', 4000],
+      ['t1', 'target', 2000],
+      ['t2', 'other', 1000],
+      ['quiet', 'other', 2000],
+    ]);
+    expect(trimmed.medianAfter).toBe(2000);
+    expect(trimmed.projection[0].after.ratio).toBe(hotShardRatio(4000, 2000));
+    expect(trimmed.projection[2].after.share).toBe(1000 / 9000);
+    expect(trimmed.effect).toBe(hotShardRatio(4000, 2000) <= 1.25 ? 'resolves' : 'headroom');
+  });
+
+  it('returns the plan as it is when every move is kept', () => {
+    const whole = plan();
+    expect(trimPlan(whole, 2, 1.25)).toBe(whole);
+  });
+});
