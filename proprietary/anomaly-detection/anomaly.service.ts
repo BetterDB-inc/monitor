@@ -12832,6 +12832,19 @@ export class AnomalyService
     const base = this.buildConnectionContext(connectionId);
     if (!base) return;
     const ctx = this.clusterEventContext(base);
+    const dedupeKey = `placement-guard:${action.id}`;
+    if (this.recentAnomalies.some((event) => event.dedupeKey === dedupeKey && !event.resolved)) {
+      return;
+    }
+    const stored = await this.storage
+      .getAnomalyEvents({
+        connectionId: ctx.connectionId,
+        metricType: MetricType.PLACEMENT_ROLLBACK,
+        resolved: false,
+        startTime: action.createdAt,
+      })
+      .catch((): StoredAnomalyEvent[] => []);
+    if (stored.some((event) => event.dedupeKey === dedupeKey)) return;
     const sourceAddr = (action.plan as Partial<RebalancePlan> | null)?.projection?.find(
       (row) => row.role === 'source',
     )?.nodeAddr;
@@ -12847,7 +12860,7 @@ export class AnomalyService
       stdDev: 0,
       threshold: 0,
       message: `Stopping the slot move off ${sourceAddr ?? action.sourceShardId}: ${message}`,
-      dedupeKey: `placement-guard:${action.id}`,
+      dedupeKey,
       resolved: false,
       connectionId: ctx.connectionId,
       nodeSubject: {

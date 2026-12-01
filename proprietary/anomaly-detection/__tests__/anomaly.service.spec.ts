@@ -37460,6 +37460,33 @@ describe('AnomalyService', () => {
       expect(webhookEventsProService.dispatchPlacementActionStarted).not.toHaveBeenCalled();
     });
 
+    it('raises one guard event per action while it is open', async () => {
+      await service.placementGuardTripped('conn-1', action(), TRIP);
+      await service.placementGuardTripped('conn-1', action(), TRIP);
+
+      expect(storage.saveAnomalyEvent).toHaveBeenCalledTimes(1);
+    });
+
+    it('raises no guard event when another monitor stored an open one for the action', async () => {
+      storage.getAnomalyEvents.mockImplementation(async ({ metricType }) =>
+        metricType === MetricType.PLACEMENT_ROLLBACK
+          ? [{ id: 'event-9', dedupeKey: 'placement-guard:action-1', resolved: false }]
+          : [],
+      );
+
+      await service.placementGuardTripped('conn-1', action(), TRIP);
+
+      expect(storage.saveAnomalyEvent).not.toHaveBeenCalled();
+    });
+
+    it('still raises the guard event when the stored events cannot be read', async () => {
+      storage.getAnomalyEvents.mockRejectedValue(new Error('storage down'));
+
+      await service.placementGuardTripped('conn-1', action(), TRIP);
+
+      expect(storage.saveAnomalyEvent).toHaveBeenCalledTimes(1);
+    });
+
     it('resolves the guard event of an action that ended, the stored one included', async () => {
       await service.placementGuardTripped('conn-1', action(), TRIP);
       storage.getAnomalyEvents.mockImplementation(async ({ metricType }) =>
