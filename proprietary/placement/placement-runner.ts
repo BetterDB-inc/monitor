@@ -2131,7 +2131,9 @@ export class PlacementRunner implements SlotMoveFollower {
     try {
       for (const action of await openOf()) {
         const read = await this.store.getPlacementAction(action.id);
-        if (read) await this.end(this.remember(read), 'failed', CONNECTION_REMOVED);
+        if (!read) continue;
+        if (read.action.state === 'proposed') await this.expire(read, CONNECTION_REMOVED);
+        else await this.end(this.remember(read), 'failed', CONNECTION_REMOVED);
       }
       this.followedAt.delete(connectionId);
       this.recentSteps.delete(connectionId);
