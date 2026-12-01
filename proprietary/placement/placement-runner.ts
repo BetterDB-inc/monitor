@@ -411,6 +411,7 @@ export class PlacementRunner implements SlotMoveFollower {
       read = await this.store.getPlacementAction(actionId);
     } catch (err) {
       this.warn(`Could not read placement action ${actionId}: ${errorText(err)}`);
+      if (!this.closing.has(actionId)) this.closing.set(actionId, undefined);
       return;
     }
     if (read && TERMINAL_ACTION.has(read.action.state)) await this.closeEvents(read.action);

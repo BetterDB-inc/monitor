@@ -2326,6 +2326,41 @@ describe('PlacementRunner', () => {
         expect(port.cancels).toEqual([]);
       });
 
+      it('closes the guard event on a later tick when the read after the warning fails', async () => {
+        const order: string[] = [];
+        const ended = port.placementActionEnded.bind(port);
+        port.placementActionEnded = async (action) => {
+          order.push(`ended ${action.id}`);
+          await ended(action);
+        };
+        let failRead = false;
+        const read = store.getPlacementAction.bind(store);
+        jest.spyOn(store, 'getPlacementAction').mockImplementation(async (id) => {
+          if (failRead) {
+            failRead = false;
+            throw new Error('storage is down');
+          }
+          return read(id);
+        });
+        port.placementGuardTripped = async (connectionId, action, message) => {
+          const done = await store.transitionPlacementAction(action.id, ['running'], {
+            state: 'succeeded',
+            message: null,
+          });
+          if (done) await port.placementActionEnded(done);
+          port.tripped.push({ connectionId, actionId: action.id, message });
+          order.push(`tripped ${action.id}`);
+          failRead = true;
+        };
+        port.pings.set('t1', 200);
+
+        await guardFor(6);
+        expect(order).toEqual(['ended action-1', 'tripped action-1']);
+        await one.tick();
+
+        expect(order).toEqual(['ended action-1', 'tripped action-1', 'ended action-1']);
+      });
+
       it('cancels nothing when the tripped action ends and another starts on its source during the PINGs', async () => {
         port.pings.set('t1', 200);
         await guardFor(5);
