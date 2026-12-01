@@ -2572,6 +2572,64 @@ describe('PlacementService in Approve mode', () => {
     expect((await service.getAction('seed', 'p1'))?.action.gate).toBeUndefined();
   });
 
+  it('keeps the listed safety checks of a proposal across list polls', async () => {
+    const { service, storage, anomaly } = await approving();
+    await propose(storage, { id: 'p1' });
+    const start = Date.now();
+    const now = jest.spyOn(Date, 'now').mockReturnValue(start);
+    await service.listActions('seed', {});
+    const reads = anomaly.readPlacementNodeFacts.mock.calls.length;
+
+    now.mockReturnValue(start + 15_000);
+    await service.listActions('seed', {});
+    now.mockReturnValue(start + 29_000);
+    await service.getAction('seed', 'p1');
+
+    expect(anomaly.readPlacementNodeFacts).toHaveBeenCalledTimes(reads);
+    now.mockRestore();
+  });
+
+  it('keeps the hot-shard safety checks of a shard while its proposal is listed', async () => {
+    const { service, storage, anomaly } = await approving();
+    await propose(storage, { id: 'p1' });
+    const listed = [
+      {
+        eventId: 'evt',
+        shardId: 'a',
+        nodeAddr: 'a:7000',
+        rebalance: {
+          kind: 'plan',
+          sourceShardId: 'a',
+          moves: [{ targetShardId: 'c', ranges: [[20, 30]] }],
+          execution: { available: true },
+        },
+      } as unknown as ServedHotShardDetail,
+    ];
+    await service.withPlacementBlocker('seed', listed);
+    await service.listActions('seed', {});
+    const reads = anomaly.readPlacementNodeFacts.mock.calls.length;
+
+    await service.withPlacementBlocker('seed', listed);
+    await service.listActions('seed', {});
+
+    expect(anomaly.readPlacementNodeFacts).toHaveBeenCalledTimes(reads);
+  });
+
+  it('reads no listed safety checks to approve, reject or cancel an action', async () => {
+    const { service, storage, runner, anomaly } = await approving();
+    await propose(storage, { id: 'p1' });
+    runner.reject.mockResolvedValue({ status: 'not_proposed' });
+    runner.cancelAction.mockResolvedValue({ status: 'not_running' });
+    runner.approve.mockResolvedValue({ status: 'not_proposed' });
+
+    await service.rejectAction('seed', 'p1', request);
+    await service.cancelAction('seed', 'p1', request);
+    expect(anomaly.readPlacementNodeFacts).not.toHaveBeenCalled();
+    await service.approveAction('seed', 'p1', moves, request);
+
+    expect(anomaly.readPlacementNodeFacts).toHaveBeenCalledTimes(1);
+  });
+
   it('pauses and resumes slot moves on the policy row and records both', async () => {
     const { service, storage, activity } = await approving();
 

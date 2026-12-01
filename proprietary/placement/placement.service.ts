@@ -91,8 +91,14 @@ const SUPPORT_CACHE_MS = 30_000;
 const POLICY_CACHE_MS = 30_000;
 const SHARD_NODES_TIMEOUT_MS = 2_000;
 const GATE_CACHE_MS = 10_000;
+const DISPLAY_GATE_CACHE_MS = 30_000;
 const WARN_EVERY_MS = 60_000;
 const PROPOSE_EVERY_MS = 30_000;
+
+function gateCacheKey(connectionId: string, plan: RebalancePlan, slot: 'run' | 'display'): string {
+  const key = `${connectionId}\u0000${plan.sourceShardId}`;
+  return slot === 'display' ? `${key}\u0000display` : key;
+}
 
 export interface PlacementRequest {
   actor: ActivityActor;
@@ -634,10 +640,18 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     connectionId: string,
     actionId: string,
   ): Promise<{ action: PlacementActionView; steps: PlacementStep[] } | null> {
-    const read = await this.storage.getPlacementAction(actionId);
-    if (!read || read.action.connectionId !== this.seedOf(connectionId)) return null;
+    const read = await this.readAction(connectionId, actionId);
+    if (!read) return null;
     const [action] = await this.withGates(connectionId, [read.action]);
     return { ...read, action };
+  }
+
+  private async readAction(
+    connectionId: string,
+    actionId: string,
+  ): Promise<{ action: PlacementAction; steps: PlacementStep[] } | null> {
+    const read = await this.storage.getPlacementAction(actionId);
+    return read && read.action.connectionId === this.seedOf(connectionId) ? read : null;
   }
 
   private async withGates(
@@ -649,6 +663,8 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     const gates = await this.cachedGates(
       connectionId,
       proposed.map((action) => action.plan as RebalancePlan),
+      undefined,
+      'display',
     );
     return actions.map((action) => {
       const index = proposed.indexOf(action);
@@ -662,7 +678,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     confirmed: readonly ConfirmedMove[],
     request: PlacementRequest,
   ): Promise<PlacementApproveResult> {
-    const read = await this.getAction(connectionId, actionId);
+    const read = await this.readAction(connectionId, actionId);
     if (!read) return { status: 'not_found' };
     const result = await this.approveRead(connectionId, read, confirmed, request);
     this.recordAction(
@@ -721,7 +737,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     actionId: string,
     request: PlacementRequest,
   ): Promise<PlacementRejectResult> {
-    const read = await this.getAction(connectionId, actionId);
+    const read = await this.readAction(connectionId, actionId);
     if (!read) return { status: 'not_found' };
     const result = await this.runner.reject(actionId);
     this.recordAction(
@@ -738,7 +754,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     actionId: string,
     request: PlacementRequest,
   ): Promise<PlacementActionCancelResult> {
-    const read = await this.getAction(connectionId, actionId);
+    const read = await this.readAction(connectionId, actionId);
     if (!read) return { status: 'not_found' };
     const result = await this.runner.cancelAction(actionId, request.actor);
     this.recordAction(
@@ -962,20 +978,17 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     connectionId: string,
     plans: readonly RebalancePlan[],
     policy?: PlacementSettingsRead,
+    slot: 'run' | 'display' = 'run',
   ): Promise<PlacementGateResult[]> {
+    const ttlMs = slot === 'display' ? DISPLAY_GATE_CACHE_MS : GATE_CACHE_MS;
     const now = Date.now();
     const sameVersion = (version: number | null) =>
       policy === undefined || version === policy.version;
     const known = (plan: RebalancePlan): Promise<PlacementGateResult> | null => {
       const key = this.gateKeyFor(connectionId, plan);
-      const cacheKey = `${connectionId}\u0000${plan.sourceShardId}`;
+      const cacheKey = gateCacheKey(connectionId, plan, slot);
       const cached = this.gateCache.get(cacheKey);
-      if (
-        cached &&
-        cached.key === key &&
-        sameVersion(cached.version) &&
-        now - cached.at < GATE_CACHE_MS
-      ) {
+      if (cached && cached.key === key && sameVersion(cached.version) && now - cached.at < ttlMs) {
         return Promise.resolve(cached.gate);
       }
       const reading = this.gateReads.get(cacheKey);
@@ -993,7 +1006,8 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     );
     return Promise.all(
       plans.map(
-        (plan, index) => gates[index] ?? this.gateFromCluster(connectionId, plan, cluster, policy),
+        (plan, index) =>
+          gates[index] ?? this.gateFromCluster(connectionId, plan, cluster, policy, slot),
       ),
     );
   }
@@ -1002,10 +1016,11 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     connectionId: string,
     plan: RebalancePlan,
     cluster: Promise<PlacementClusterRead>,
-    policy?: PlacementSettingsRead,
+    policy: PlacementSettingsRead | undefined,
+    slot: 'run' | 'display',
   ): Promise<PlacementGateResult> {
     const key = this.gateKeyFor(connectionId, plan);
-    const cacheKey = `${connectionId}\u0000${plan.sourceShardId}`;
+    const cacheKey = gateCacheKey(connectionId, plan, slot);
     const subject = {
       sourceShardId: plan.sourceShardId,
       targetShardIds: targetsOf(plan.moves),
