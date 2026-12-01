@@ -272,6 +272,48 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
     expect(sockets).toHaveLength(2);
   });
 
+  const moveDeadNode = (): void => {
+    const { port } = server.address() as AddressInfo;
+    adapter.getClusterNodes.mockResolvedValue([
+      clusterNode(NODE_ID, port),
+      clusterNode(DEAD_ID, port),
+    ]);
+  };
+
+  const ageTopology = (): void => {
+    (
+      service as unknown as {
+        discoveryCacheByConnection: Map<string, { lastDiscoveryTime: number }>;
+      }
+    ).discoveryCacheByConnection.forEach((cache) => (cache.lastDiscoveryTime = 0));
+  };
+
+  it('reopens a PING client at the address a fresh discovery gives once the cache is stale', async () => {
+    expect(await service.pingNodeAlone(DEAD_ID, 'seed', 500)).toBeNull();
+    moveDeadNode();
+    ageTopology();
+
+    expect(await service.pingNodeAlone(DEAD_ID, 'seed', 500)).toEqual(expect.any(Number));
+  });
+
+  it('rediscovers on the next reopen after a refused connect at a cached address', async () => {
+    expect(await service.pingNodeAlone(DEAD_ID, 'seed', 500)).toBeNull();
+    moveDeadNode();
+
+    expect(await service.pingNodeAlone(DEAD_ID, 'seed', 500)).toEqual(expect.any(Number));
+  });
+
+  it('reopens at the cached address when a stale-cache rediscovery hangs', async () => {
+    expect(await service.pingNodeAlone(NODE_ID, 'seed', 500)).toEqual(expect.any(Number));
+    adapter.getClusterNodes.mockImplementation(() => new Promise(() => undefined));
+    ageTopology();
+    sockets[0].destroy();
+    await wait(50);
+
+    expect(await service.pingNodeAlone(NODE_ID, 'seed', 900)).toEqual(expect.any(Number));
+    expect(sockets).toHaveLength(2);
+  });
+
   it('logs a failed rediscovery at most once a minute', async () => {
     const errors = jest
       .spyOn((service as unknown as { logger: { error: () => void } }).logger, 'error')

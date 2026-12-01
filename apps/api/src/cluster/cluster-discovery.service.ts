@@ -154,6 +154,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
   private readonly OWN_NODE_IDLE_MS = 5 * 60_000;
   private readonly POOL_LIMIT_WARN_INTERVAL_MS = 60_000;
   private readonly PING_CONNECT_TIMEOUT_MS = 5_000;
+  private readonly PING_REDISCOVERY_TIMEOUT_MS = 300;
   private readonly DISCOVERY_FAILURE_LOG_INTERVAL_MS = 60_000;
   private discoveryFailureLoggedAt: Map<string, number> = new Map();
   private pendingNodeClients = 0;
@@ -989,6 +990,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     if (!kept || kept === 'unlisted') return kept ?? null;
     if (!(await kept.ready)) {
       this.dropPingClient(key, kept.client);
+      this.markTopologyStale(ownerId);
       return null;
     }
     if (kept.inFlight) {
@@ -1024,11 +1026,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
       return kept;
     }
     if (kept) this.dropPingClient(key, kept.client);
-    const cached = this.discoveryCacheByConnection.get(ownerId ?? '')?.nodes;
-    const address = this.pingAddressOf(
-      cached?.length ? cached : await this.discoverNodes(ownerId),
-      nodeId,
-    );
+    const address = this.pingAddressOf(await this.pingTopology(ownerId), nodeId);
     const raced = this.pingClients.get(key);
     if (raced) return raced;
     if (this.pingKept && !this.pingKept.has(key)) return undefined;
@@ -1061,6 +1059,24 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     };
     this.pingClients.set(key, opened);
     return opened;
+  }
+
+  private async pingTopology(ownerId: string | undefined): Promise<DiscoveredNode[]> {
+    const cacheKey = ownerId ?? '';
+    const fresh = this.freshCache(cacheKey);
+    if (fresh) return fresh;
+    const cached = this.discoveryCacheByConnection.get(cacheKey)?.nodes;
+    if (!cached?.length) return this.discoverNodes(ownerId);
+    try {
+      return await withTimeout(this.discoverNodes(ownerId), this.PING_REDISCOVERY_TIMEOUT_MS);
+    } catch {
+      return cached;
+    }
+  }
+
+  private markTopologyStale(ownerId: string | undefined): void {
+    const cached = this.discoveryCacheByConnection.get(ownerId ?? '');
+    if (cached) cached.lastDiscoveryTime = 0;
   }
 
   private pingAddressOf(
