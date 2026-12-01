@@ -15,7 +15,6 @@ import type {
 import { hotShardRatio } from '../anomaly-detection/hot-shard-detector';
 import { median } from '../latency-regression/regression-detector';
 import { rangeKey } from '../anomaly-detection/slot-rebalance-run';
-import { placementMoveTooBig } from './placement-gate';
 import {
   PLACEMENT_PROPOSAL_NOT_SENT,
   PLACEMENT_PROPOSAL_TIMED_OUT,
@@ -164,15 +163,13 @@ export class PlacementProposer {
       approving = new Set(
         policies.filter((policy) => policy.mode === 'approve').map((policy) => policy.connectionId),
       );
-      open = (await this.store.listOpenPlacementActions()).filter(
-        (action) => action.state === 'proposed',
-      );
+      open = await this.store.listOpenPlacementActions();
     } catch (err) {
       this.warn(`The placement proposer could not read the policies: ${errorText(err)}`);
       return;
     }
     for (const action of open) {
-      if (approving.has(action.connectionId)) continue;
+      if (action.state !== 'proposed' || approving.has(action.connectionId)) continue;
       try {
         await this.expire(action, LEFT_APPROVE);
       } catch (err) {
@@ -182,18 +179,18 @@ export class PlacementProposer {
     for (const seedId of approving) {
       if (!this.deps.knows(seedId)) continue;
       try {
-        await this.proposeFor(seedId);
+        await this.proposeFor(seedId, open);
       } catch (err) {
         this.warn(`The placement proposer failed on ${seedId}: ${errorText(err)}`);
       }
     }
   }
 
-  async proposeFor(seedId: string): Promise<void> {
+  async proposeFor(seedId: string, listed?: readonly PlacementAction[]): Promise<void> {
     const now = this.now();
     const open: PlacementAction[] = [];
     const busy = new Set<string>();
-    for (const action of await this.store.listOpenPlacementActions()) {
+    for (const action of listed ?? (await this.store.listOpenPlacementActions())) {
       if (action.connectionId !== seedId) continue;
       if (action.state !== 'proposed') busy.add(action.sourceShardId);
       else if (now - action.createdAt >= PLACEMENT_PROPOSAL_TTL_MS) {
@@ -285,12 +282,6 @@ export class PlacementProposer {
     let keep = Math.min(plan.moves.length, jobsLeft);
     while (keep > 0 && bytesOf(keep) > bytesLeft) keep -= 1;
     if (keep === 0) return null;
-    const tooBig = plan.moves
-      .slice(0, keep)
-      .some(
-        (move) => placementMoveTooBig(Math.round(move.keyCount * bytesPerKey), settings) !== null,
-      );
-    if (tooBig) return null;
     return { plan: trimPlan(plan, keep, settings.resolveRatio), bytesPerKey };
   }
 

@@ -287,6 +287,22 @@ describe('PlacementProposer', () => {
     expect(t.proposed).toHaveLength(1);
   });
 
+  it('reads the open actions once per pass for every cluster', async () => {
+    const t = setup();
+    await t.store.savePlacementMode({ connectionId: 'seed', mode: 'approve', updatedAt: START });
+    await t.store.savePlacementMode({ connectionId: 'seed-2', mode: 'approve', updatedAt: START });
+    t.plans.set('seed-2', [plan()]);
+    const listed = jest.spyOn(t.store, 'listOpenPlacementActions');
+
+    await t.proposer.tick();
+
+    expect(listed).toHaveBeenCalledTimes(1);
+    expect((await t.open()).map((action) => action.connectionId).sort()).toEqual([
+      'seed',
+      'seed-2',
+    ]);
+  });
+
   it('keeps proposing for other clusters when one proposal cannot be expired', async () => {
     const t = setup();
     await t.store.savePlacementMode({ connectionId: 'seed', mode: 'approve', updatedAt: START });
