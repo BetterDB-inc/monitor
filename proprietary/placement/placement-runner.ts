@@ -58,6 +58,7 @@ import {
   guardTripMessage,
   guardUnlistedMessage,
   measuredBaselineMs,
+  pingBaselineMonitorOf,
   PLACEMENT_GUARD_BASELINE_ROUNDS,
   PingWindow,
   PLACEMENT_GUARD_LOOP_DELAY_MS,
@@ -192,6 +193,7 @@ export interface PlacementRunnerDeps {
   warn?: (message: string) => void;
   audit?: (input: ActivityInput) => void;
   loopDelayMs?: () => number;
+  monitorId?: string;
 }
 
 export type PlacementCancelResult =
@@ -315,6 +317,7 @@ export class PlacementRunner implements SlotMoveFollower {
   private readonly warn: (message: string) => void;
   private readonly audit: (input: ActivityInput) => void;
   private readonly loopDelayMs: () => number;
+  private readonly monitorId: string;
   private gate: PlacementStepGate | null = null;
   private policyOf: PlacementPolicyOf | null = null;
   private readonly removed = new Set<string>();
@@ -351,6 +354,7 @@ export class PlacementRunner implements SlotMoveFollower {
     this.warn = deps.warn ?? (() => {});
     this.audit = deps.audit ?? (() => {});
     this.loopDelayMs = deps.loopDelayMs ?? (() => 0);
+    this.monitorId = deps.monitorId ?? crypto.randomUUID();
   }
 
   private record(
@@ -666,7 +670,9 @@ export class PlacementRunner implements SlotMoveFollower {
           via: actor.via,
           tokenId: actor.tokenId,
         },
-        loadBefore: policy.pingBaseline ? { pings: policy.pingBaseline } : null,
+        loadBefore: policy.pingBaseline
+          ? { pings: policy.pingBaseline, monitorId: this.monitorId }
+          : null,
         loadProjected: source ? { projectedRatio: source.after.ratio } : null,
         loadMeasured: null,
         verdict: null,
@@ -1594,6 +1600,8 @@ export class PlacementRunner implements SlotMoveFollower {
     let slow: { node: GuardedNode; detail: string } | undefined;
     let allFast = true;
     const primaries = [step.sourceNodeId, step.targetNodeId];
+    const ownBaseline =
+      this.started.has(id) || pingBaselineMonitorOf(entry.action.loadBefore) === this.monitorId;
     const measured = (nodeId: string, read: number | null) => {
       const samples = since.measured.get(nodeId) ?? [];
       if (read !== null && samples.length < PLACEMENT_GUARD_BASELINE_ROUNDS) samples.push(read);
@@ -1607,7 +1615,7 @@ export class PlacementRunner implements SlotMoveFollower {
       if (unlisted && !primaries.includes(node.nodeId)) return;
       const read = unlisted ? null : rtt;
       this.pings.add(key, at, read);
-      const p50Ms = this.started.has(id) ? node.p50Ms : measured(node.nodeId, read);
+      const p50Ms = ownBaseline ? node.p50Ms : measured(node.nodeId, read);
       const thresholdMs =
         p50Ms === undefined
           ? PLACEMENT_GUARD_PING_TIMEOUT_MS

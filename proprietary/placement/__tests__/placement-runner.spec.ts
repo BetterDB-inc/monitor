@@ -174,10 +174,11 @@ describe('PlacementRunner', () => {
   let lagged: Set<number>;
   let delays: number[];
 
-  const runner = (on = port) => {
+  const runner = (on = port, monitorId?: string) => {
     const made = new PlacementRunner({
       store,
       port: on,
+      monitorId,
       now: () => now,
       newId: () => `action-${++ids}`,
       audit: (input) => audits.push(input),
@@ -1337,7 +1338,7 @@ describe('PlacementRunner', () => {
     };
 
     beforeEach(async () => {
-      one = runner();
+      one = runner(port, 'monitor-1');
       await one.run('seed-a', 'src', confirmed(), ACTOR, { ...POLICY, pingBaseline: BASELINE });
       port.report = {
         jobViews: [{ jobName: 'job-1', sourceNodeId: 'src', targetNodeId: 't1', slotRange: '0-9' }],
@@ -1348,10 +1349,25 @@ describe('PlacementRunner', () => {
       await one.followRuns('seed-a');
     });
 
-    it('stores the baseline as the load before the move', async () => {
+    it('stores the baseline as the load before the move, with the monitor that measured it', async () => {
       expect((await store.getPlacementAction('action-1'))?.action.loadBefore).toEqual({
         pings: BASELINE,
+        monitorId: 'monitor-1',
       });
+    });
+
+    it('reuses its stored baseline after a restart of the monitor that started the action', async () => {
+      await one.stop();
+      one = runner(port, 'monitor-1');
+      await one.followRuns('seed-a');
+      port.pings.set('t1', 100);
+
+      await guardFor(6);
+
+      expect(port.cancels).toEqual(['src']);
+      expect(port.tripped.map((each) => each.message)).toEqual([
+        'PING to node t1 took over 90 ms for 5 seconds.',
+      ]);
     });
 
     it('guards the replicas of the target and uses three times the baseline', async () => {
@@ -1386,7 +1402,7 @@ describe('PlacementRunner', () => {
         remote = new FakePort();
         remote.nodes = port.nodes;
         remote.report = port.report;
-        two = runner(remote);
+        two = runner(remote, 'monitor-2');
         await two.followRuns('seed-a');
         remote.pings.set('src', 60);
         remote.pings.set('t1', 120);

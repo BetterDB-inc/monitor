@@ -72,4 +72,13 @@ describe('PlacementRunnerService', () => {
 
     expect(activity.record).toHaveBeenCalledWith(input);
   });
+
+  it('stores PING baselines under the instance id, which survives a restart', async () => {
+    const storage = new MemoryAdapter();
+    await storage.initialize();
+    const license = { getInstanceId: () => 'instance-1' };
+    const runner = new PlacementRunnerService(storage, {} as never, {} as never, license as never);
+
+    expect((runner as unknown as { monitorId: string }).monitorId).toBe('instance-1');
+  });
 });
