@@ -160,7 +160,11 @@ export interface PlacementBalance {
   shards: PlacementShardBalance[];
 }
 
-export const PLACEMENT_SETTABLE_MODES: readonly PlacementMode[] = ['observe', 'recommend'];
+export const PLACEMENT_SETTABLE_MODES: readonly PlacementMode[] = [
+  'observe',
+  'recommend',
+  'approve',
+];
 
 export interface PlacementStatus {
   connectionId: string;
@@ -172,6 +176,7 @@ export interface PlacementStatus {
   settings: PlacementSettings;
   policyVersion: number;
   policyInvalid: PlacementPolicyInvalid | null;
+  pausedAt: number | null;
   recommendations: PlacementRecommendation[];
 }
 

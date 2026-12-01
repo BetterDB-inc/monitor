@@ -30,6 +30,7 @@ export interface PlacementSupportFacts {
   slotMigrationFlag: boolean;
   memoryStorage: boolean;
   signIn: boolean;
+  cloud: boolean;
 }
 
 const READ_ONLY: readonly PlacementSupportReason[] = [
@@ -56,6 +57,11 @@ const BLOCKERS: Record<PlacementMode, readonly PlacementSupportReason[]> = {
   recommend: READ_ONLY,
   approve: RUN_BLOCKERS,
   auto: [...RUN_BLOCKERS, 'no_sign_in'],
+};
+
+const CLOUD_BLOCKERS: Record<PlacementMode, readonly PlacementSupportReason[]> = {
+  ...BLOCKERS,
+  approve: [...RUN_BLOCKERS, 'no_sign_in'],
 };
 
 const PROVIDER_NAMES: Partial<Record<Provider, string>> = {
@@ -195,7 +201,9 @@ function issuesOf(facts: PlacementSupportFacts): PlacementSupportIssue[] {
   if (!facts.signIn) {
     issues.push({
       reason: 'no_sign_in',
-      detail: 'Auto needs a signed-in admin; this install runs without sign-in.',
+      detail: facts.cloud
+        ? 'Approve and Auto need workspace roles, which cloud workspaces do not check yet.'
+        : 'Auto needs a signed-in admin; this install runs without sign-in.',
     });
   }
   return issues;
@@ -212,12 +220,15 @@ export function judgeUnconnectedPlacement(): PlacementSupport {
 }
 
 export function judgePlacementSupport(facts: PlacementSupportFacts): PlacementSupport {
-  return verdictOf(issuesOf(facts));
+  return verdictOf(issuesOf(facts), facts.cloud ? CLOUD_BLOCKERS : BLOCKERS);
 }
 
-function verdictOf(issues: PlacementSupportIssue[]): PlacementSupport {
+function verdictOf(
+  issues: PlacementSupportIssue[],
+  blockers: Record<PlacementMode, readonly PlacementSupportReason[]> = BLOCKERS,
+): PlacementSupport {
   const modeSupport = (mode: PlacementMode): PlacementModeSupport => {
-    const blocking = issues.find((issue) => BLOCKERS[mode].includes(issue.reason));
+    const blocking = issues.find((issue) => blockers[mode].includes(issue.reason));
     return { available: !blocking, blockedBy: blocking?.reason ?? null };
   };
   return {

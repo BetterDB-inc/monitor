@@ -24,6 +24,8 @@ import type { PlacementNodeFacts } from '../placement-facts';
 import type { PlacementGateSignal } from '../placement-gate';
 import type { PlacementPolicyOf, PlacementStepGate } from '../placement-runner';
 import type { PlacementAction, PlacementStep } from '@betterdb/shared';
+import { stepsOf } from '../placement-steps';
+import { ANONYMOUS_PLACEMENT_ACTOR } from '../placement-actor';
 
 const valkey9 = { dbType: 'valkey' as const, version: '9.0.0' };
 
@@ -106,6 +108,7 @@ interface Setup {
   clusterEnabled?: boolean;
   env?: Record<string, string>;
   signIn?: boolean;
+  cloud?: boolean;
   primaries?: PlacementPrimaryRead[] | null;
 }
 
@@ -132,6 +135,8 @@ async function setup(options: Setup = {}) {
     placementOpenEvents: jest.fn(async (): Promise<PlacementGateSignal[]> => []),
     placementIncidents: jest.fn(async () => ({ incidents: [], historyFrom: null })),
     readPlacementNodeFacts: jest.fn(async () => healthyNodes()),
+    bytesPerKeyOf: jest.fn(async (): Promise<number | null> => 10),
+    placementActionProposed: jest.fn(),
   };
   const runner = {
     run: jest.fn(),
@@ -143,7 +148,12 @@ async function setup(options: Setup = {}) {
     })),
     movedShardsSince: jest.fn((): string[] => []),
     movesOf: jest.fn((): Array<{ nodeId: string; sentAt: number }> => []),
+    approve: jest.fn(),
+    reject: jest.fn(),
+    cancelAction: jest.fn(),
+    setProposer: jest.fn(),
   };
+  const activity = { record: jest.fn(async () => {}) };
   const env = { BETTERDB_SLOT_MIGRATION: 'true', STORAGE_TYPE: 'sqlite', ...options.env };
   const config = { get: jest.fn((key: string) => env[key as keyof typeof env]) };
   const prometheus = { collectsClusterSlotStats: jest.fn(() => true), shardLoadStalenessMs: 90_000 };
@@ -165,9 +175,10 @@ async function setup(options: Setup = {}) {
     runner as never,
     config as never,
     prometheus as never,
-    { enabled: options.signIn ?? true } as never,
+    { enabled: options.signIn ?? true, mode: options.cloud ? 'cloud' : 'self-hosted' } as never,
     shardLoad as never,
     clusterMetrics as never,
+    activity as never,
   );
   service.onModuleInit();
   const feed = (
@@ -186,6 +197,7 @@ async function setup(options: Setup = {}) {
     registry,
     anomaly,
     runner,
+    activity,
     prometheus,
     shardLoad,
     clusterMetrics,
@@ -214,7 +226,8 @@ describe('PlacementService', () => {
     const { service } = await setup();
     const status = await service.getStatus('seed');
     expect(status).toMatchObject({ connectionId: 'seed', mode: 'observe', effectiveMode: 'observe' });
-    expect(status.selectableModes).toEqual(['observe', 'recommend']);
+    expect(status.selectableModes).toEqual(['observe', 'recommend', 'approve']);
+    expect(status.pausedAt).toBeNull();
   });
 
   it('reads the stored mode and the balance from the latest sample', async () => {
@@ -797,6 +810,7 @@ describe('PlacementService', () => {
         settings: DEFAULT_PLACEMENT_SETTINGS,
         version: 0,
         invalid: null,
+        paused: false,
       });
       await storage.savePlacementSettings(
         { connectionId: 'seed', settings: tighter, updatedAt: 2, modeIfNew: 'observe' },
@@ -809,6 +823,7 @@ describe('PlacementService', () => {
         settings: tighter,
         version: 1,
         invalid: null,
+        paused: false,
       });
     });
 
@@ -914,9 +929,8 @@ describe('PlacementService', () => {
     });
   });
 
-  it('refuses Approve and Auto in this phase', async () => {
+  it('refuses Auto in this phase', async () => {
     const { service } = await setup();
-    await expect(service.setMode('seed', 'approve')).rejects.toThrow(PlacementModeError);
     await expect(service.setMode('seed', 'auto')).rejects.toThrow(PlacementModeError);
   });
 
@@ -2177,5 +2191,331 @@ describe('PlacementService', () => {
   it('fails for an unknown connection', async () => {
     const { service } = await setup();
     await expect(service.getStatus('nope')).rejects.toThrow('nope');
+  });
+});
+
+describe('PlacementService in Approve mode', () => {
+  const moves = [{ targetShardId: 'b', ranges: [[0, 10]] as [number, number][] }];
+  const actor = { userId: 'u1', email: 'u1@example.com', via: 'session' as const, tokenId: null };
+  const request = { actor, ip: '10.9.9.9', source: 'ui' as const };
+
+  const proposalPlan = (targets = moves) =>
+    ({
+      kind: 'plan',
+      action: 'spread',
+      effect: 'resolves',
+      sourceShardId: 'a',
+      moves: targets.map((move) => ({
+        ...move,
+        targetAddr: `${move.targetShardId}:7000`,
+        slotCount: 11,
+        keyCount: 100,
+        cpuUsecPerSecond: 1000,
+        shareOfShard: 0.1,
+      })),
+      pinnedSlots: [],
+      projection: [
+        {
+          shardId: 'a',
+          nodeAddr: 'a:7000',
+          role: 'source',
+          before: { cpuUsecPerSecond: 900_000, share: 0.6, ratio: 3 },
+          after: { cpuUsecPerSecond: 400_000, share: 0.3, ratio: 1.2 },
+        },
+      ],
+      medianBefore: 300_000,
+      medianAfter: 300_000,
+      warnings: [],
+      plannedAfter: [],
+      support: 'valkey_atomic',
+    }) as unknown as RebalancePlan;
+
+  async function propose(
+    storage: Awaited<ReturnType<typeof setup>>['storage'],
+    { id = 'p1', connectionId = 'seed' } = {},
+  ): Promise<PlacementAction> {
+    const plan = proposalPlan();
+    const action: PlacementAction = {
+      id,
+      connectionId,
+      clusterNodes: ['a', 'b'],
+      kind: 'spread',
+      state: 'proposed',
+      modeAtCreation: 'approve',
+      plan,
+      settingsSnapshot: { ...DEFAULT_PLACEMENT_SETTINGS },
+      policyVersion: 1,
+      gateDecisions: [],
+      approvedBy: null,
+      loadBefore: null,
+      loadProjected: { projectedRatio: 1.2 },
+      loadMeasured: null,
+      verdict: null,
+      sourceShardId: 'a',
+      rollbackOf: null,
+      rolledBackBy: null,
+      createdAt: Date.now(),
+      approvedAt: null,
+      startedAt: null,
+      endedAt: null,
+      verifiedAt: null,
+      anomalyEventIds: [],
+      message: null,
+    };
+    return storage.createPlacementAction(
+      action,
+      stepsOf(id, plan, () => 1000),
+    );
+  }
+
+  async function approving(options: Setup = {}) {
+    const t = await setup(options);
+    await t.service.setMode('seed', 'approve');
+    return t;
+  }
+
+  it('can be selected where slot moves can run', async () => {
+    const { service } = await setup();
+    await expect(service.setMode('seed', 'approve')).resolves.toMatchObject({
+      mode: 'approve',
+      effectiveMode: 'approve',
+    });
+  });
+
+  it('can be selected without sign-in', async () => {
+    const { service } = await setup({ signIn: false });
+    await expect(service.setMode('seed', 'approve')).resolves.toMatchObject({ mode: 'approve' });
+  });
+
+  it('cannot be selected on memory storage', async () => {
+    const { service } = await setup({ env: { STORAGE_TYPE: 'memory' } });
+    expect((await service.getStatus('seed')).selectableModes).not.toContain('approve');
+    await expect(service.setMode('seed', 'approve')).rejects.toMatchObject({
+      blockedBy: 'memory_storage',
+    });
+  });
+
+  it('cannot be selected in a cloud workspace', async () => {
+    const { service } = await setup({ signIn: false, cloud: true });
+    await expect(service.setMode('seed', 'approve')).rejects.toMatchObject({
+      blockedBy: 'no_sign_in',
+    });
+  });
+
+  it('starts a proposal approved with the moves it showed and records who approved it', async () => {
+    const { service, storage, runner, activity } = await approving();
+    await propose(storage);
+    runner.approve.mockResolvedValue({ status: 'started', run: { id: 'p1' } });
+
+    await expect(service.approveAction('seed', 'p1', moves, request)).resolves.toEqual({
+      status: 'started',
+      run: { id: 'p1' },
+    });
+
+    expect(runner.approve).toHaveBeenCalledWith(
+      'p1',
+      moves,
+      actor,
+      'ui',
+      expect.objectContaining({
+        mode: 'approve',
+        pingBaseline: [
+          { nodeId: 'a', shardId: 'a', p50Ms: 1 },
+          { nodeId: 'b', shardId: 'b', p50Ms: 1 },
+        ],
+      }),
+    );
+    expect(activity.record).toHaveBeenCalledWith({
+      actor,
+      action: 'placement.action.approve',
+      statusCode: 200,
+      ip: '10.9.9.9',
+      connectionId: 'seed',
+      targetType: 'placement_action',
+      targetId: 'p1',
+      details: { before: 3, projected: 1.2 },
+    });
+  });
+
+  it('records an approval without sign-in as anonymous with the address it came from', async () => {
+    const { service, storage, runner, activity } = await approving({ signIn: false });
+    await propose(storage);
+    runner.approve.mockResolvedValue({ status: 'started', run: { id: 'p1' } });
+
+    await service.approveAction('seed', 'p1', moves, {
+      actor: ANONYMOUS_PLACEMENT_ACTOR,
+      ip: '10.9.9.9',
+      source: 'ui',
+    });
+
+    expect(activity.record).toHaveBeenCalledWith(
+      expect.objectContaining({
+        actor: ANONYMOUS_PLACEMENT_ACTOR,
+        ip: '10.9.9.9',
+        statusCode: 200,
+      }),
+    );
+  });
+
+  it('refuses moves that differ from the proposal', async () => {
+    const { service, storage, runner, activity } = await approving();
+    await propose(storage);
+
+    await expect(
+      service.approveAction('seed', 'p1', [{ targetShardId: 'c', ranges: [[0, 10]] }], request),
+    ).resolves.toEqual({ status: 'changed', reason: 'plan_changed' });
+
+    expect(runner.approve).not.toHaveBeenCalled();
+    expect(activity.record).toHaveBeenCalledWith(
+      expect.objectContaining({ action: 'placement.action.approve', statusCode: 409 }),
+    );
+  });
+
+  it('does not approve a proposal of another cluster', async () => {
+    const { service, storage, runner, activity } = await approving({ configs: withMember });
+    await propose(storage, { connectionId: 'other' });
+
+    await expect(service.approveAction('seed', 'p1', moves, request)).resolves.toEqual({
+      status: 'not_found',
+    });
+    expect(runner.approve).not.toHaveBeenCalled();
+    expect(activity.record).not.toHaveBeenCalled();
+  });
+
+  it('does not approve outside Approve mode', async () => {
+    const { service, storage, runner } = await setup();
+    await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+    await propose(storage);
+
+    await expect(service.approveAction('seed', 'p1', moves, request)).resolves.toMatchObject({
+      status: 'blocked',
+      blockedBy: 'gate',
+      blockers: [expect.objectContaining({ kind: 'paused' })],
+    });
+    expect(runner.approve).not.toHaveBeenCalled();
+  });
+
+  it('does not approve while slot moves are paused, and does again once resumed', async () => {
+    const { service, storage, runner } = await approving();
+    await propose(storage);
+    await service.pause('seed', request);
+
+    await expect(service.approveAction('seed', 'p1', moves, request)).resolves.toMatchObject({
+      status: 'blocked',
+      blockedBy: 'gate',
+      blockers: [
+        expect.objectContaining({ kind: 'paused', detail: 'An admin paused slot moves.' }),
+      ],
+    });
+    expect(runner.approve).not.toHaveBeenCalled();
+
+    await service.resume('seed', request);
+    runner.approve.mockResolvedValue({ status: 'started', run: { id: 'p1' } });
+    await expect(service.approveAction('seed', 'p1', moves, request)).resolves.toMatchObject({
+      status: 'started',
+    });
+  });
+
+  it('rejects a proposal and records who rejected it', async () => {
+    const { service, storage, runner, activity } = await approving();
+    const proposal = await propose(storage);
+    runner.reject.mockResolvedValue({
+      status: 'rejected',
+      action: { ...proposal, state: 'rejected' },
+    });
+
+    await expect(service.rejectAction('seed', 'p1', request)).resolves.toMatchObject({
+      status: 'rejected',
+    });
+
+    expect(runner.reject).toHaveBeenCalledWith('p1');
+    expect(activity.record).toHaveBeenCalledWith({
+      actor,
+      action: 'placement.action.reject',
+      statusCode: 200,
+      ip: '10.9.9.9',
+      connectionId: 'seed',
+      targetType: 'placement_action',
+      targetId: 'p1',
+      details: { before: 3, projected: 1.2 },
+    });
+  });
+
+  it('cancels a running action of the cluster only', async () => {
+    const { service, storage, runner } = await approving({ configs: withMember });
+    await propose(storage, { id: 'p1' });
+    await propose(storage, { id: 'p2', connectionId: 'other' });
+    runner.cancelAction.mockResolvedValue({ status: 'not_running' });
+
+    await expect(service.cancelAction('seed', 'p1', request)).resolves.toEqual({
+      status: 'not_running',
+    });
+    expect(runner.cancelAction).toHaveBeenCalledWith('p1', actor);
+    await expect(service.cancelAction('seed', 'p2', request)).resolves.toEqual({
+      status: 'not_found',
+    });
+    expect(runner.cancelAction).toHaveBeenCalledTimes(1);
+  });
+
+  it('lists and reads the actions of the cluster only', async () => {
+    const { service, storage } = await approving({ configs: withMember });
+    await propose(storage, { id: 'p1' });
+    await propose(storage, { id: 'p2', connectionId: 'other' });
+
+    const page = await service.listActions('member', {});
+    expect(page.items.map((action) => action.id)).toEqual(['p1']);
+    expect((await service.getAction('seed', 'p1'))?.steps).toHaveLength(1);
+    expect(await service.getAction('seed', 'p2')).toBeNull();
+  });
+
+  it('pauses and resumes slot moves on the policy row and records both', async () => {
+    const { service, storage, activity } = await approving();
+
+    const paused = await service.pause('seed', request);
+    expect(paused.pausedAt).toEqual(expect.any(Number));
+    expect((await storage.getPlacementPolicy('seed'))?.pausedAt).toBe(paused.pausedAt);
+    expect(activity.record).toHaveBeenCalledWith({
+      actor,
+      action: 'placement.paused',
+      statusCode: 200,
+      ip: '10.9.9.9',
+      connectionId: 'seed',
+      targetType: 'connection',
+      targetId: 'seed',
+      details: { pausedAt: paused.pausedAt },
+    });
+    const gate = await service.gateFor(
+      'seed',
+      { sourceShardId: 'a', targetShardIds: ['b'], moveCount: 1 },
+      'approve',
+    );
+    expect(gate.blockers).toEqual([expect.objectContaining({ kind: 'paused' })]);
+
+    const resumed = await service.resume('seed', request);
+    expect(resumed.pausedAt).toBeNull();
+    expect(activity.record).toHaveBeenLastCalledWith(
+      expect.objectContaining({ action: 'placement.resumed', details: { pausedAt: null } }),
+    );
+  });
+
+  it('proposes the plan of a shard that stayed over the trigger and sends the proposal webhook', async () => {
+    const { service, storage, anomaly, runner, feed } = await approving();
+    const now = Date.now();
+    await service.settingsOf('seed');
+    feed('seed', now - 30 * 60_000, now);
+    anomaly.placementPlans.mockClear();
+    anomaly.placementPlans.mockReturnValue([proposalPlan()]);
+    const [[tick]] = runner.setProposer.mock.calls as unknown as Array<[() => Promise<void>]>;
+
+    await tick();
+
+    const [proposal] = await storage.listOpenPlacementActions();
+    expect(proposal).toMatchObject({ connectionId: 'seed', state: 'proposed', sourceShardId: 'a' });
+    expect(anomaly.bytesPerKeyOf).toHaveBeenCalledWith('seed', 'a');
+    expect(anomaly.placementActionProposed).toHaveBeenCalledWith('seed', proposal);
+
+    anomaly.placementPlans.mockReturnValue([]);
+    await tick();
+    expect(anomaly.placementPlans).toHaveBeenCalledTimes(1);
   });
 });
