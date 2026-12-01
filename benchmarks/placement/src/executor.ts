@@ -58,6 +58,7 @@ const rangeText = (ranges: ReadonlyArray<readonly [number, number]>) =>
 
 export class EmulatedCluster {
   readonly jobs: EmulatedJob[] = [];
+  readonly pingMs = new Map<string, number>();
   private readonly owner: string[];
   private readonly nodes: EmulatedNode[];
   private count = 0;
@@ -164,6 +165,11 @@ export class EmulatedCluster {
       cancelledJobs: this.jobs.filter((job) => job.state === 'cancelled').map((job) => job.jobName),
       failed: [],
     };
+  }
+
+  ping(nodeId: string): number | null {
+    if (!this.nodes.some((node) => node.id === nodeId)) return null;
+    return this.pingMs.get(nodeId) ?? 1;
   }
 
   migrating(): boolean {
@@ -306,6 +312,7 @@ export class EmulatedPort implements SlotMovePort {
   dead = false;
   readonly events: Array<{ actionId: string; step: number }> = [];
   readonly resolved: string[] = [];
+  readonly trips: Array<{ actionId: string; at: number; message: string }> = [];
 
   constructor(
     private readonly world: PlacementWorld,
@@ -424,5 +431,19 @@ export class EmulatedPort implements SlotMovePort {
 
   async placementActionEnded(action: PlacementAction): Promise<void> {
     this.resolved.push(action.id);
+  }
+
+  async pingNode(_connectionId: string, nodeId: string, timeoutMs: number): Promise<number | null> {
+    if (this.dead) return this.hang();
+    const rtt = this.cluster.ping(nodeId);
+    return rtt === null || rtt >= timeoutMs ? null : rtt;
+  }
+
+  async placementGuardTripped(
+    _connectionId: string,
+    action: PlacementAction,
+    message: string,
+  ): Promise<void> {
+    this.trips.push({ actionId: action.id, at: this.world.now, message });
   }
 }
