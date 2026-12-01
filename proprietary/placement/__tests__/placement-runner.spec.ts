@@ -2033,6 +2033,18 @@ describe('PlacementRunner', () => {
         expect(port.tripped).toEqual([]);
       });
 
+      it('warns once when event-loop lag keeps the guard skipping rounds for 5 seconds', async () => {
+        for (let second = 0; second < 12; second += 1) lagged.add(now + second * 1_000);
+
+        await guardFor(5);
+        expect(warnings.join('\n')).not.toContain('skipped');
+        await guardFor(7);
+
+        expect(warnings.filter((each) => each.includes('skipped'))).toEqual([
+          'The placement guard skipped its PING rounds for 5 seconds: the event loop was held up by more than 100 ms.',
+        ]);
+      });
+
       it('does not count a round with event-loop lag over 100 ms as in time either', async () => {
         port.pings.set('t1', 200);
         await guardFor(3);

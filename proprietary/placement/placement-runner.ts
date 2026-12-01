@@ -60,6 +60,7 @@ import {
   PingWindow,
   PLACEMENT_GUARD_LOOP_DELAY_MS,
   PLACEMENT_GUARD_PING_TIMEOUT_MS,
+  PLACEMENT_GUARD_TRIP_MS,
   type GuardedNode,
   type PlacementPingBaseline,
 } from './placement-guard';
@@ -330,6 +331,7 @@ export class PlacementRunner implements SlotMoveFollower {
   private readonly tripHandlers = new Map<string, Promise<void>>();
   private readonly guardEvents = new Set<Promise<void>>();
   private readonly guardedSince = new Map<string, { step: string; at: number }>();
+  private skipping: { since: number; warned: boolean } | null = null;
   private stopped = false;
   private readonly unsavedEvents = new Map<string, string>();
 
@@ -1519,11 +1521,24 @@ export class PlacementRunner implements SlotMoveFollower {
       watched.map(({ entry, nodes }) => this.pingAll(entry.action.connectionId, nodes)),
     );
     const lagged = this.loopDelayMs() > PLACEMENT_GUARD_LOOP_DELAY_MS;
-    if (this.stopped || late || lagged) return [];
+    if (this.stopped) return [];
+    if (watched.length === 0 || !(late || lagged)) this.skipping = null;
+    else return this.skipRound(now);
     return watched.flatMap(({ entry, step, nodes }, index) => {
       const started = this.guardStep(entry, step, nodes, replies[index], now);
       return started ? [started] : [];
     });
+  }
+
+  private skipRound(now: number): [] {
+    if (!this.skipping) this.skipping = { since: now, warned: false };
+    if (!this.skipping.warned && now - this.skipping.since >= PLACEMENT_GUARD_TRIP_MS) {
+      this.skipping.warned = true;
+      this.warn(
+        `The placement guard skipped its PING rounds for ${PLACEMENT_GUARD_TRIP_MS / 1_000} seconds: the event loop was held up by more than ${PLACEMENT_GUARD_LOOP_DELAY_MS} ms.`,
+      );
+    }
+    return [];
   }
 
   private pingAll(seedId: string, nodes: readonly GuardedNode[]): Promise<PingReply[]> {
