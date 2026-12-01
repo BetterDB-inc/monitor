@@ -16,6 +16,8 @@ import {
   type RetryAmplificationDetectedData,
   type PlacementActionStartedData,
   type PlacementActionProposedData,
+  type PlacementActionCompletedData,
+  type PlacementActionRolledBackData,
   type ScalingReadinessLowData,
   type ServedClusterNodeRef,
   type WebhookInstanceInfo,
@@ -595,6 +597,39 @@ export class WebhookEventsProService implements OnModuleInit, IWebhookEventsProS
     await this.webhookDispatcher.dispatchEvent(
       WebhookEventType.PLACEMENT_ACTION_PROPOSED,
       { ...payload, metricType: 'placement_action', value: data.slots },
+      connectionId,
+    );
+  }
+
+  async dispatchPlacementActionCompleted(data: PlacementActionCompletedData): Promise<void> {
+    if (!this.isEnabled()) {
+      this.logger.debug('Placement verdict event skipped - requires PRO license');
+      return;
+    }
+
+    const { connectionId, ...payload } = data;
+    await this.webhookDispatcher.dispatchEvent(
+      WebhookEventType.PLACEMENT_ACTION_COMPLETED,
+      {
+        ...payload,
+        metricType: 'placement_action',
+        value: data.actualDrop,
+        baseline: data.projectedDrop,
+      },
+      connectionId,
+    );
+  }
+
+  async dispatchPlacementActionRolledBack(data: PlacementActionRolledBackData): Promise<void> {
+    if (!this.isEnabled()) {
+      this.logger.debug('Placement rollback event skipped - requires PRO license');
+      return;
+    }
+
+    const { connectionId, ...payload } = data;
+    await this.webhookDispatcher.dispatchEvent(
+      WebhookEventType.PLACEMENT_ACTION_ROLLED_BACK,
+      { ...payload, metricType: 'placement_rollback', value: data.slots },
       connectionId,
     );
   }

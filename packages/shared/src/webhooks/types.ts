@@ -41,6 +41,8 @@ export enum WebhookEventType {
   RETRY_AMPLIFICATION_DETECTED = 'retry_amplification.detected',
   PLACEMENT_ACTION_STARTED = 'placement.action.started',
   PLACEMENT_ACTION_PROPOSED = 'placement.action.proposed',
+  PLACEMENT_ACTION_COMPLETED = 'placement.action.completed',
+  PLACEMENT_ACTION_ROLLED_BACK = 'placement.action.rolled_back',
 }
 
 // Injection tokens for proprietary webhook services
@@ -88,6 +90,8 @@ export const PRO_EVENTS: WebhookEventType[] = [
   WebhookEventType.RETRY_AMPLIFICATION_DETECTED,
   WebhookEventType.PLACEMENT_ACTION_STARTED,
   WebhookEventType.PLACEMENT_ACTION_PROPOSED,
+  WebhookEventType.PLACEMENT_ACTION_COMPLETED,
+  WebhookEventType.PLACEMENT_ACTION_ROLLED_BACK,
 ];
 
 export const ENTERPRISE_EVENTS: WebhookEventType[] = [
@@ -114,6 +118,8 @@ import type {
   PlacementActionKind,
   PlacementApprover,
   PlacementMode,
+  PlacementVerdictKind,
+  PlacementWorseNode,
 } from '../types/placement.types';
 export { Tier };
 
@@ -157,6 +163,8 @@ export const WEBHOOK_EVENT_TIERS: Record<WebhookEventType, Tier> = {
   [WebhookEventType.RETRY_AMPLIFICATION_DETECTED]: Tier.pro,
   [WebhookEventType.PLACEMENT_ACTION_STARTED]: Tier.pro,
   [WebhookEventType.PLACEMENT_ACTION_PROPOSED]: Tier.pro,
+  [WebhookEventType.PLACEMENT_ACTION_COMPLETED]: Tier.pro,
+  [WebhookEventType.PLACEMENT_ACTION_ROLLED_BACK]: Tier.pro,
   [WebhookEventType.INFERENCE_SLA_BREACH]: Tier.pro,
   [WebhookEventType.MONITOR_TRIGGER_CREATED]: Tier.pro,
   [WebhookEventType.CVE_CRITICAL_DETECTED]: Tier.pro,
@@ -468,6 +476,40 @@ export interface PlacementActionProposedData {
   connectionId?: string;
 }
 
+export interface PlacementActionCompletedData {
+  actionId: string;
+  kind: PlacementActionKind;
+  state: 'succeeded' | 'ineffective' | 'inconclusive';
+  verdict: PlacementVerdictKind;
+  projectedDrop: number | null;
+  actualDrop: number | null;
+  worse: PlacementWorseNode[];
+  sourceShardId: string;
+  moves: Array<{ targetShardId: string; targetAddr: string; slots: number }>;
+  slots: number;
+  message: string;
+  timestamp: number;
+  instance: WebhookInstanceInfo;
+  connectionId?: string;
+  node?: ServedClusterNodeRef;
+}
+
+export interface PlacementActionRolledBackData {
+  actionId: string;
+  rollbackActionId: string | null;
+  state: 'rolled_back' | 'rollback_failed' | 'rollback_blocked' | 'aborted';
+  trigger: 'verdict' | 'admin' | 'guard';
+  worse: PlacementWorseNode[];
+  sourceShardId: string;
+  moves: Array<{ targetShardId: string; targetAddr: string; slots: number }>;
+  slots: number;
+  message: string;
+  timestamp: number;
+  instance: WebhookInstanceInfo;
+  connectionId?: string;
+  node?: ServedClusterNodeRef;
+}
+
 /**
  * PRO tier webhook events service interface
  * Implemented by proprietary/webhook-pro/webhook-events-pro.service.ts
@@ -608,6 +650,10 @@ export interface IWebhookEventsProService {
   dispatchPlacementActionStarted(data: PlacementActionStartedData): Promise<void>;
 
   dispatchPlacementActionProposed(data: PlacementActionProposedData): Promise<void>;
+
+  dispatchPlacementActionCompleted(data: PlacementActionCompletedData): Promise<void>;
+
+  dispatchPlacementActionRolledBack(data: PlacementActionRolledBackData): Promise<void>;
 
   dispatchReplicationDivergence(data: ReplicationDivergenceData): Promise<void>;
 

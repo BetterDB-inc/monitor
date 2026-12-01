@@ -87,6 +87,8 @@ Advanced monitoring events for anomaly detection and performance tracking:
 | `retry_amplification.detected` | Retry amplification detected | Load per client keeps rising, or steps up and holds, together with error replies or connection churn while the client count stays flat |
 | `placement.action.proposed` | Slot move proposed | A cluster in Approve mode proposes a slot move for an admin to approve |
 | `placement.action.started` | Slot move started | The first step of a slot move started from this monitor is sent |
+| `placement.action.completed` | Slot move verified | A finished slot move was measured: it helped, did not help as projected, could not be judged, or made things worse and was kept |
+| `placement.action.rolled_back` | Slot move rolled back | The rollback of a slot move ended, or the guard stopped a slot move |
 
 ### Enterprise Tier
 
@@ -750,7 +752,7 @@ Fires when a cluster in [Approve mode](./anomaly-detection.md#approving-a-slot-m
 
 Fires when the first step of a slot move started from this monitor is sent. A move that the server refuses at its first step sends nothing. It is sent when its [`placement_action`](./anomaly-detection.md#placement_action) event is first saved, and replaces `anomaly.detected` for that event. When that first save fails and the action ends before a later save succeeds, the event is saved already resolved and neither webhook is sent; the move is still listed and in the activity log. Later steps of the same action send nothing.
 
-`kind` is `spread`. `mode` is the placement mode when the action was created, and `approvedBy` says where it was approved (`ui`, `mcp` or `system`). `moves` lists each target with the number of slots it gets, and `slots` is their sum, which is also `value`.
+`kind` is `spread`, or `rollback` for a move that puts the slots of an earlier one back. `mode` is the placement mode when the action was created, and `approvedBy` says where it was approved (`ui`, `mcp` or `system`). `moves` lists each target with the number of slots it gets, and `slots` is their sum, which is also `value`.
 
 ```json
 {
@@ -768,6 +770,57 @@ Fires when the first step of a slot move started from this monitor is sent. A mo
   "slots": 22,
   "message": "Moving 22 slots off 10.0.0.1:6379 in 2 steps: 10 to 10.0.0.2:6379, 12 to 10.0.0.3:6379.",
   "timestamp": 1735689600000,
+  "instance": { "host": "valkey.example.com", "port": 6379 }
+}
+```
+
+#### placement.action.completed (Pro)
+
+Fires when a finished slot move has been measured on node CPU over `verifyMinutes` (see [Verifying a slot move](./anomaly-detection.md#approving-a-slot-move)). `verdict` is `pass` when the CPU of the hot shard's node dropped as projected, `ineffective` when it dropped by less than `verifyTolerance` (0.5 by default) of what was projected, `inconclusive` when there were no reads or the median CPU of the primaries moved by more than 30%, and `worse` when a node got worse and the policy does not roll back (`autoRollback` off); the move then ends `succeeded` and `worse` lists each node with the rule it broke (`node_cpu_limit`, `trigger_ratio` or `ping`), its `value` and the `limit`. `state` is how the action ended. `projectedDrop` and `actualDrop` are how much the move was projected to lower, and lowered, the CPU of the hot shard's node as a multiple of the median CPU of the primaries; `actualDrop` is also `value` and `projectedDrop` is `baseline`. A move rolled back for a `worse` verdict sends [`placement.action.rolled_back`](#placementactionrolled_back-pro) instead. `node` names the hot shard's node.
+
+```json
+{
+  "metricType": "placement_action",
+  "value": 0.2,
+  "baseline": 1.2,
+  "actionId": "5b0f2c1e-8a4d-4c55-9f0e-1d2a3b4c5d6e",
+  "kind": "spread",
+  "state": "ineffective",
+  "verdict": "ineffective",
+  "projectedDrop": 1.2,
+  "actualDrop": 0.2,
+  "worse": [],
+  "sourceShardId": "8f3c1d5e0a7b6c4d2e1f0a9b8c7d6e5f4a3b2c1d",
+  "moves": [
+    { "targetShardId": "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b", "targetAddr": "10.0.0.2:6379", "slots": 10 }
+  ],
+  "slots": 10,
+  "message": "The slot move off 10.0.0.1:6379 did not lower its node CPU as projected.",
+  "timestamp": 1735690500000,
+  "instance": { "host": "valkey.example.com", "port": 6379 }
+}
+```
+
+#### placement.action.rolled_back (Pro)
+
+Fires when a rollback ends and when the guard stops a slot move. `actionId` is the move that was rolled back or stopped and `rollbackActionId` the action that moved its slots back (`null` for a guard stop). `trigger` is `verdict` for a rollback started by a `worse` verdict, with the nodes that got worse in `worse`; `admin` for a rollback an admin asked for; and `guard` for a move the guard stopped because a node it moves slots between got slow. `state` is `rolled_back` when every range is back on its source, `rollback_failed` when the rollback failed or the guard stopped it, `rollback_blocked` when the safety checks held it for 30 minutes, and `aborted` for a guard stop; `message` gives the reason. The source shard of a rollback takes no automatic moves for 24 hours. `slots` is the number of slots the move had moved, which is also `value`.
+
+```json
+{
+  "metricType": "placement_rollback",
+  "value": 10,
+  "actionId": "5b0f2c1e-8a4d-4c55-9f0e-1d2a3b4c5d6e",
+  "rollbackActionId": "9c8b7a6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
+  "state": "rolled_back",
+  "trigger": "verdict",
+  "worse": [{ "nodeId": "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b", "rule": "ping", "value": 80, "limit": 50 }],
+  "sourceShardId": "8f3c1d5e0a7b6c4d2e1f0a9b8c7d6e5f4a3b2c1d",
+  "moves": [
+    { "targetShardId": "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b", "targetAddr": "10.0.0.2:6379", "slots": 10 }
+  ],
+  "slots": 10,
+  "message": "Rolled back the slot move off 10.0.0.1:6379.",
+  "timestamp": 1735691100000,
   "instance": { "host": "valkey.example.com", "port": 6379 }
 }
 ```

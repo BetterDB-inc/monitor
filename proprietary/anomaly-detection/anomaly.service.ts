@@ -41,7 +41,10 @@ import {
   INCIDENT_LOOKBACK_MS,
   type ClusterNodeRef,
   type PlacementAction,
+  type PlacementActionCompletedData,
+  type PlacementActionRolledBackData,
   type PlacementStep,
+  type PlacementVerdict,
   type ServedClusterNodeRef,
   PLACEMENT_PROPOSAL_TTL_MS,
 } from '@betterdb/shared';
@@ -13016,6 +13019,53 @@ export class AnomalyService
     }
     for (const event of stored) if (keys.includes(event.dedupeKey ?? '')) ids.add(event.id);
     for (const id of ids) await this.resolveAnomalyOutcome(id);
+    this.placementOutcomeWebhook(connectionId, action);
+  }
+
+  private placementOutcomeWebhook(connectionId: string, action: PlacementAction): void {
+    const completed = placementCompletedOf(action);
+    const rolledBack = completed ? null : placementRolledBackOf(action);
+    if (!completed && !rolledBack) return;
+    const base = this.buildConnectionContext(connectionId);
+    if (!base) return;
+    const ctx = this.clusterEventContext(base);
+    const { moves, slots, sourceAddr } = placementMovesOf(action);
+    const off = `the slot move off ${sourceAddr ?? action.sourceShardId}`;
+    const shared = {
+      sourceShardId: action.sourceShardId,
+      moves,
+      slots,
+      timestamp: Date.now(),
+      instance: { host: ctx.host, port: ctx.port },
+      connectionId: ctx.connectionId,
+      ...this.servedNodeOf(ctx.connectionId, {
+        nodeId: action.sourceShardId,
+        ...(sourceAddr ? { address: sourceAddr } : {}),
+      }),
+    };
+    if (completed) {
+      this.webhookEventsProService
+        ?.dispatchPlacementActionCompleted({
+          ...completed,
+          ...shared,
+          message: `${capitalized(off)} ${COMPLETED_SENTENCE[completed.verdict]}`,
+        })
+        .catch((err) => {
+          this.logger.error('Failed to dispatch placement.action.completed webhook', err);
+        });
+      return;
+    }
+    if (!rolledBack) return;
+    const why = action.message === null ? '' : `: ${action.message}`;
+    this.webhookEventsProService
+      ?.dispatchPlacementActionRolledBack({
+        ...rolledBack,
+        ...shared,
+        message: ROLLED_BACK_SENTENCE[rolledBack.state](off, why),
+      })
+      .catch((err) => {
+        this.logger.error('Failed to dispatch placement.action.rolled_back webhook', err);
+      });
   }
 
   private async followRebalanceRunsOnPoll(
@@ -15969,6 +16019,91 @@ export class AnomalyService
       this.logger.debug(`Failed to clear incident gauges: ${err instanceof Error ? err.message : err}`);
     }
   }
+}
+
+const COMPLETED_SENTENCE: Record<PlacementVerdict['verdict'], string> = {
+  pass: 'lowered its node CPU as projected.',
+  ineffective: 'did not lower its node CPU as projected.',
+  inconclusive: 'could not be judged.',
+  worse: 'made things worse and was not rolled back.',
+};
+
+const ROLLED_BACK_SENTENCE: Record<
+  PlacementActionRolledBackData['state'],
+  (off: string, why: string) => string
+> = {
+  rolled_back: (off) => `Rolled back ${off}.`,
+  rollback_failed: (off, why) => `The rollback of ${off} failed${why || '.'}`,
+  rollback_blocked: (off, why) => `The rollback of ${off} was blocked${why || '.'}`,
+  aborted: (off, why) => `Stopped ${off}${why || '.'}`,
+};
+
+const COMPLETED_STATES = new Set<PlacementAction['state']>([
+  'succeeded',
+  'ineffective',
+  'inconclusive',
+]);
+
+const ROLLBACK_END_STATES = new Set<PlacementAction['state']>([
+  'rolled_back',
+  'rollback_failed',
+  'rollback_blocked',
+]);
+
+const capitalized = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
+
+const verdictOf = (action: PlacementAction) => action.verdict as PlacementVerdict | null;
+
+function placementCompletedOf(
+  action: PlacementAction,
+): Pick<
+  PlacementActionCompletedData,
+  'actionId' | 'kind' | 'state' | 'verdict' | 'projectedDrop' | 'actualDrop' | 'worse'
+> | null {
+  const verdict = verdictOf(action);
+  if (action.kind === 'rollback' || !verdict || !COMPLETED_STATES.has(action.state)) return null;
+  return {
+    actionId: action.id,
+    kind: action.kind,
+    state: action.state as PlacementActionCompletedData['state'],
+    verdict: verdict.verdict,
+    projectedDrop: verdict.projectedDrop ?? null,
+    actualDrop: verdict.actualDrop ?? null,
+    worse: verdict.worse ?? [],
+  };
+}
+
+function placementRolledBackOf(
+  action: PlacementAction,
+): Pick<
+  PlacementActionRolledBackData,
+  'actionId' | 'rollbackActionId' | 'state' | 'trigger' | 'worse'
+> | null {
+  const state = action.state as PlacementActionRolledBackData['state'];
+  if (action.kind === 'rollback') {
+    if (action.approvedBy?.source === 'system' || action.rollbackOf === null) return null;
+    if (!ROLLBACK_END_STATES.has(action.state)) return null;
+    return {
+      actionId: action.rollbackOf,
+      rollbackActionId: action.id,
+      state,
+      trigger: 'admin',
+      worse: [],
+    };
+  }
+  if (ROLLBACK_END_STATES.has(action.state)) {
+    return {
+      actionId: action.id,
+      rollbackActionId: action.rolledBackBy,
+      state,
+      trigger: 'verdict',
+      worse: verdictOf(action)?.worse ?? [],
+    };
+  }
+  if (action.state === 'aborted' && action.gateDecisions.some((decision) => decision.tripped)) {
+    return { actionId: action.id, rollbackActionId: null, state, trigger: 'guard', worse: [] };
+  }
+  return null;
 }
 
 function placementMovesOf(action: PlacementAction): {
