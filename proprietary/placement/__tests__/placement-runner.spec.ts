@@ -2251,41 +2251,52 @@ describe('PlacementRunner', () => {
         expect((await store.getPlacementAction('action-1'))?.action.state).toBe('aborted');
       });
 
-      const answerT1 = (rtts: number[]) => {
-        let round = 0;
-        port.pingNode = async (_connectionId, nodeId) => {
-          port.pinged.push(nodeId);
-          if (nodeId !== 't1') return 1;
-          const rtt = rtts[round] ?? 1;
-          round += 1;
-          now += rtt;
-          return rtt;
-        };
-      };
+      const flush = () => new Promise((resolve) => setImmediate(resolve));
 
-      const guardAt = async (base: number, offsets: number[]) => {
-        for (const offset of offsets) {
+      const replyInTurn = async (base: number, rounds: Array<[number, number, number]>) => {
+        const replies = new Map<string, (rtt: number) => void>();
+        port.pingNode = (_connectionId, nodeId) => {
+          port.pinged.push(nodeId);
+          return new Promise((resolve) => replies.set(nodeId, resolve));
+        };
+        for (const [offset, t1Rtt, srcLag] of rounds) {
           now = base + offset;
-          await one.guard();
+          const round = one.guard();
+          for (let i = 0; i < 50 && replies.size < 2; i += 1) await flush();
+          replies.get('t1')?.(t1Rtt);
+          await flush();
+          now += srcLag;
+          replies.get('src')?.(1);
+          replies.clear();
+          await round;
         }
       };
 
       it('reads the gap between PING replies, not between guard rounds', async () => {
-        answerT1([100, 100, 100, 800, 200]);
-
-        await guardAt(now, [0, 1_000, 2_000, 4_000, 5_000]);
+        await replyInTurn(now, [
+          [0, 800, 0],
+          [1_000, 800, 0],
+          [2_000, 800, 300],
+          [4_600, 800, 0],
+          [5_100, 800, 0],
+        ]);
 
         expect(port.cancels).toEqual([]);
         expect(port.tripped).toEqual([]);
       });
 
       it('still trips on slow replies that come back once a second', async () => {
-        answerT1([800, 800, 800, 800, 800, 800]);
         const base = now;
 
-        await guardAt(base, [0, 1_000, 2_000, 3_000, 4_000]);
+        await replyInTurn(base, [
+          [0, 800, 300],
+          [1_000, 800, 0],
+          [2_000, 800, 0],
+          [3_000, 800, 0],
+          [4_000, 800, 0],
+        ]);
         expect(port.cancels).toEqual([]);
-        await guardAt(base, [5_000]);
+        await replyInTurn(base, [[5_000, 800, 0]]);
 
         expect(port.cancels).toEqual(['src']);
         expect(port.tripped).toHaveLength(1);
