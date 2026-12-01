@@ -91,20 +91,18 @@ export function guardedNodes(
   step: Pick<PlacementStep, 'sourceNodeId' | 'targetNodeId'>,
 ): GuardedNode[] {
   const scopeOf = (shardId: string): GuardedNode['scope'] | null =>
-    shardId === action.sourceShardId || shardId === step.sourceNodeId
-      ? 'source'
-      : shardId === step.targetNodeId
-        ? 'target'
-        : null;
+    shardId === action.sourceShardId ? 'source' : shardId === step.targetNodeId ? 'target' : null;
   const nodes = new Map<string, GuardedNode>();
   for (const { nodeId, shardId, p50Ms } of pingBaselineOf(action.loadBefore)) {
     const scope = scopeOf(shardId);
     if (scope) nodes.set(nodeId, { nodeId, scope, p50Ms });
   }
-  for (const nodeId of [step.sourceNodeId, step.targetNodeId]) {
-    if (!nodes.has(nodeId)) {
-      nodes.set(nodeId, { nodeId, scope: scopeOf(nodeId) ?? 'target', p50Ms: null });
-    }
+  const primaries: Array<[string, GuardedNode['scope']]> = [
+    [step.sourceNodeId, 'source'],
+    [step.targetNodeId, 'target'],
+  ];
+  for (const [nodeId, scope] of primaries) {
+    if (!nodes.has(nodeId)) nodes.set(nodeId, { nodeId, scope, p50Ms: null });
   }
   return [...nodes.values()];
 }
@@ -118,11 +116,11 @@ export class PingWindow {
     this.samples.set(nodeId, kept);
   }
 
-  tripped(nodeId: string, thresholdMs: number, now: number, from = -Infinity): boolean {
+  tripped(nodeId: string, thresholdMs: number, from = -Infinity): boolean {
     const samples = (this.samples.get(nodeId) ?? []).filter((sample) => sample.at >= from);
     const over = (sample: PingSample) => sample.rttMs === null || sample.rttMs > thresholdMs;
     const last = samples.at(-1);
-    if (!last || !over(last) || now - last.at > PLACEMENT_GUARD_MAX_GAP_MS) return false;
+    if (!last || !over(last)) return false;
     let start = samples.length - 1;
     while (
       start > 0 &&

@@ -1567,7 +1567,6 @@ export class PlacementRunner implements SlotMoveFollower {
       since = { step: stepKey, at: now };
       this.guardedSince.set(id, since);
     }
-    const from = Math.max(step.sendingAt ?? since.at, since.at);
     let slow: { node: GuardedNode; detail: string } | undefined;
     let allFast = true;
     const primaries = [step.sourceNodeId, step.targetNodeId];
@@ -1580,7 +1579,7 @@ export class PlacementRunner implements SlotMoveFollower {
       this.pings.add(key, at, read);
       const thresholdMs = guardThresholdMs(entry.action.settingsSnapshot, node.p50Ms);
       if (read === null || read > thresholdMs) allFast = false;
-      if (!slow && this.pings.tripped(key, thresholdMs, at, from)) {
+      if (!slow && this.pings.tripped(key, thresholdMs, since.at)) {
         slow = {
           node,
           detail: unlisted
