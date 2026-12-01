@@ -2000,6 +2000,40 @@ describe('PlacementRunner', () => {
         expect(port.sends).toHaveLength(1);
       });
 
+      it('logs a guard round that fails instead of rejecting', async () => {
+        port.keepPingClients = () => {
+          throw new Error('clients unreadable');
+        };
+
+        await expect(one.guard()).resolves.toBeUndefined();
+
+        expect(warnings.join('\n')).toContain('clients unreadable');
+      });
+
+      it('records the abort of a retried cancel that may have been sent', async () => {
+        let calls = 0;
+        port.cancelSlotMigrations = async (_connectionId, source) => {
+          port.cancels.push(source.id);
+          calls += 1;
+          return calls === 1
+            ? { status: 'not_sent', message: 'The connection was lost.' }
+            : { status: 'maybe_sent', message: 'No reply within 2 seconds.' };
+        };
+        port.pings.set('t1', 200);
+
+        await guardFor(11);
+
+        expect(port.cancels).toEqual(['src', 'src']);
+        expect(
+          audits
+            .filter((each) => each.action === 'placement.action.abort')
+            .map((each) => [each.details?.outcome, each.details?.message]),
+        ).toEqual([
+          ['refused', 'The connection was lost.'],
+          ['refused', 'No reply within 2 seconds.'],
+        ]);
+      });
+
       it('pings the source and the target of the running step only', async () => {
         port.pings.set('t2', 200);
 
@@ -2250,7 +2284,10 @@ describe('PlacementRunner', () => {
         port.report = empty();
         now += 1_000;
         await one.followRuns('seed-a');
-        expect((await store.getPlacementAction('action-1'))?.action.state).toBe('aborted');
+        expect((await store.getPlacementAction('action-1'))?.action).toMatchObject({
+          state: 'aborted',
+          message: SLOW_T1,
+        });
       });
 
       const flush = () => new Promise((resolve) => setImmediate(resolve));

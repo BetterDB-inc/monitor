@@ -280,6 +280,9 @@ const lastTrip = (action: PlacementAction): PlacementGateDecision | undefined =>
 const abortMessage = (action: PlacementAction): string =>
   lastTrip(action)?.result.blockers[0]?.detail ?? CANCELLED;
 
+const pendingEndMessage = ({ action, steps }: Entry): string | null =>
+  steps.some((step) => step.cancelAcceptedAt !== null) ? abortMessage(action) : null;
+
 const notCancelled = (tripMessage: string, jobName: string): string =>
   `${tripMessage} Slot migration ${jobName} was not started by this action, so no cancel was sent.`;
 
@@ -1160,7 +1163,9 @@ export class PlacementRunner implements SlotMoveFollower {
     if (action.state === 'verifying') return this.verify(entry, now);
     if (action.state !== 'running' && action.state !== 'aborted_pending') return entry;
     if (steps.some((step) => LIVE_STEP.includes(step.state))) return entry;
-    if (action.state === 'aborted_pending') return this.end(entry, 'aborted', null);
+    if (action.state === 'aborted_pending') {
+      return this.end(entry, 'aborted', pendingEndMessage(entry));
+    }
     const cancelled = steps.some(
       (step) => step.cancelAcceptedAt !== null || step.cancelRequestedAt !== null,
     );
@@ -1319,7 +1324,9 @@ export class PlacementRunner implements SlotMoveFollower {
       const ended = await this.end(
         entry,
         'aborted',
-        entry.action.state === 'aborted_pending' ? null : abortMessage(entry.action),
+        entry.action.state === 'aborted_pending'
+          ? pendingEndMessage(entry)
+          : abortMessage(entry.action),
       );
       if (retry && ended.action.state === 'running') {
         return this.cancelRunning(connectionId, sourceShardId, found, tripped, false);
@@ -1455,7 +1462,10 @@ export class PlacementRunner implements SlotMoveFollower {
 
   guard(): Promise<void> {
     if (this.guarding || this.stopped) return this.guarding ?? Promise.resolve();
-    const sampling = this.guardOnce();
+    const sampling = this.guardOnce().catch((err: unknown): Promise<void>[] => {
+      this.warn(`The placement guard round failed: ${errorText(err)}`);
+      return [];
+    });
     this.guarding = sampling
       .then(() => undefined)
       .finally(() => {
@@ -1596,7 +1606,10 @@ export class PlacementRunner implements SlotMoveFollower {
       actionId: id,
       stepIndex: step.index,
     });
-    if (first || result.status === 'cancelling') {
+    const accepted = this.entryOf(seedId, id).steps.some(
+      (each) => each.index === step.index && each.cancelAcceptedAt !== null,
+    );
+    if (first || accepted || result.status === 'cancelling') {
       this.recordAbort(SYSTEM_PLACEMENT_ACTOR, seedId, sourceShardId, result, found);
     }
     if (result.status !== 'foreign_job') return;
