@@ -197,6 +197,24 @@ describe('rollbackRefusal', () => {
     );
   });
 
+  it('allows another rollback only once the earlier one ended without moving everything back', () => {
+    const linked = action({ rolledBackBy: 'r0' });
+
+    for (const state of ['rollback_failed', 'rollback_blocked', 'expired'] as const) {
+      expect(rollbackRefusal(linked, finished(), ownedByTargets, NOW, state)).toBeNull();
+    }
+    for (const state of ['approved', 'running', 'rolled_back'] as const) {
+      expect(rollbackRefusal(linked, finished(), ownedByTargets, NOW, state)).toBe('state');
+    }
+  });
+
+  it('allows a range already back on its source and refuses when every range is back', () => {
+    const firstBack = (slot: number) => (slot < 10 ? 'src' : ownedByTargets(slot));
+
+    expect(rollbackRefusal(action(), finished(), firstBack, NOW)).toBeNull();
+    expect(rollbackRefusal(action(), finished(), () => 'src', NOW)).toBe('state');
+  });
+
   it('refuses an action with no finished step', () => {
     const none = finished().map((step) => ({ ...step, state: 'cancelled' as const }));
 

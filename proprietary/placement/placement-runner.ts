@@ -1076,10 +1076,15 @@ export class PlacementRunner implements SlotMoveFollower {
         return { status: 'blocked', blockedBy: 'gate', blockers: CLUSTER_UNREADABLE.blockers };
       }
       const now = this.now();
-      const reason = rollbackRefusal(read.action, read.steps, ownerIn(slots.nodes), now);
+      const previous =
+        read.action.rolledBackBy === null
+          ? null
+          : ((await this.store.getPlacementAction(read.action.rolledBackBy))?.action.state ?? null);
+      const ownerOf = ownerIn(slots.nodes);
+      const reason = rollbackRefusal(read.action, read.steps, ownerOf, now, previous);
       if (reason) return { status: 'cannot_roll_back', reason };
       const id = this.newId();
-      const steps = rollbackStepsOf(id, read.action, read.steps);
+      const steps = rollbackStepsOf(id, read.action, read.steps, ownerOf);
       const rollback = rollbackActionOf(
         id,
         read.action,

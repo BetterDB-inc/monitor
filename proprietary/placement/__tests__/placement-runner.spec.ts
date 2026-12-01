@@ -4361,6 +4361,66 @@ describe('PlacementRunner', () => {
         expect(await store.getPlacementAction('action-3')).toBeNull();
       });
 
+      const endFirstRollback = async (
+        state: 'rollback_failed' | 'rollback_blocked' | 'expired',
+      ) => {
+        await store.transitionPlacementAction('action-2', ['approved', 'running'], {
+          state,
+          message: 'It did not finish.',
+        });
+        now += 1_000;
+        await one.followRuns('seed-a');
+      };
+
+      it.each(['rollback_failed', 'rollback_blocked', 'expired'] as const)(
+        'rolls a move back again once its first rollback ended %s',
+        async (state) => {
+          await passed();
+          await one.rollbackAction('action-1', ACTOR, 'ui');
+          await endFirstRollback(state);
+          const sent = port.sends.length;
+
+          const result = await one.rollbackAction('action-1', ACTOR, 'ui');
+
+          expect(result.status).toBe('started');
+          expect(await stored()).toMatchObject({ state: 'succeeded', rolledBackBy: 'action-3' });
+          expect((await store.getPlacementAction('action-3'))?.action).toMatchObject({
+            kind: 'rollback',
+            rollbackOf: 'action-1',
+            state: 'running',
+          });
+          expect(port.sends.slice(sent)).toEqual([
+            { source: 't1', targetNodeId: 'src', ranges: [[0, 9]] },
+          ]);
+        },
+      );
+
+      it('moves back only the ranges the first rollback left on their targets', async () => {
+        await passed();
+        await one.rollbackAction('action-1', ACTOR, 'ui');
+        port.nodes = port.nodes.map((each) =>
+          each.id === 't1'
+            ? { ...each, slots: [[200, 300]] }
+            : each.id === 'src'
+              ? { ...each, slots: [[0, 9], ...each.slots] }
+              : each,
+        );
+        await endFirstRollback('rollback_failed');
+        const sent = port.sends.length;
+
+        await expect(one.rollbackAction('action-1', ACTOR, 'ui')).resolves.toMatchObject({
+          status: 'started',
+        });
+
+        const { steps } = (await store.getPlacementAction('action-3'))!;
+        expect(steps.map(({ sourceNodeId, ranges }) => ({ sourceNodeId, ranges }))).toEqual([
+          { sourceNodeId: 't2', ranges: [[10, 19]] },
+        ]);
+        expect(port.sends.slice(sent)).toEqual([
+          { source: 't2', targetNodeId: 'src', ranges: [[10, 19]] },
+        ]);
+      });
+
       it('stores nothing when the safety checks hold it', async () => {
         await passed();
         one.setGate(async () => SLOW_GATE);

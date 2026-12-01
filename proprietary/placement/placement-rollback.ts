@@ -10,6 +10,8 @@ export type PlacementRollbackRefusal = 'state' | 'too_old' | 'ranges_moved';
 
 const ROLLED_BACK_ONE_CLICK = new Set<PlacementActionState>(['succeeded', 'ineffective']);
 
+const RETRYABLE = new Set<PlacementActionState>(['rollback_blocked', 'rollback_failed', 'expired']);
+
 const QUARANTINING = new Set<PlacementActionState>([
   'ineffective',
   'rolling_back',
@@ -23,15 +25,30 @@ const sourceAddrOf = (action: PlacementAction) =>
     (shard) => shard.shardId === action.sourceShardId,
   )?.nodeAddr ?? action.sourceShardId;
 
+const stillMoved = (
+  step: PlacementStep,
+  ownerOf: ((slot: number) => string | undefined) | null,
+): Array<[number, number]> =>
+  step.ranges
+    .filter(
+      ([start, end]) =>
+        ownerOf === null ||
+        slotsOf([[start, end]]).some((slot) => ownerOf(slot) !== step.sourceNodeId),
+    )
+    .map(([start, end]) => [start, end]);
+
 export function rollbackStepsOf(
   rollbackId: string,
   action: PlacementAction,
   steps: readonly PlacementStep[],
+  ownerOf: ((slot: number) => string | undefined) | null = null,
 ): PlacementStep[] {
   const sourceAddr = sourceAddrOf(action);
   return steps
     .filter((step) => step.state === 'done')
-    .map((step, index) => ({
+    .map((step) => ({ step, ranges: stillMoved(step, ownerOf) }))
+    .filter(({ ranges }) => ranges.length > 0)
+    .map(({ step, ranges }, index) => ({
       actionId: rollbackId,
       index,
       state: 'planned',
@@ -39,7 +56,7 @@ export function rollbackStepsOf(
       targetNodeId: step.sourceNodeId,
       targetShardId: action.sourceShardId,
       targetAddr: sourceAddr,
-      ranges: step.ranges.map(([start, end]) => [start, end]),
+      ranges,
       jobsBefore: null,
       job: null,
       cancelRequestedAt: null,
@@ -61,11 +78,12 @@ export function rollbackRefusal(
   steps: readonly PlacementStep[],
   ownerOf: (slot: number) => string | undefined,
   now: number,
+  previous: PlacementActionState | null = null,
 ): PlacementRollbackRefusal | null {
   const done = steps.filter((step) => step.state === 'done');
   if (
     action.kind === 'rollback' ||
-    action.rolledBackBy !== null ||
+    (action.rolledBackBy !== null && !(previous !== null && RETRYABLE.has(previous))) ||
     !ROLLED_BACK_ONE_CLICK.has(action.state) ||
     done.length === 0
   ) {
@@ -74,10 +92,15 @@ export function rollbackRefusal(
   if (action.endedAt === null || now - action.endedAt > PLACEMENT_ROLLBACK_WINDOW_MS) {
     return 'too_old';
   }
-  const moved = done.some((step) =>
-    slotsOf(step.ranges).some((slot) => ownerOf(slot) !== step.targetNodeId),
+  const owners = done.flatMap((step) =>
+    slotsOf(step.ranges).map((slot) => ({ step, owner: ownerOf(slot) })),
   );
-  return moved ? 'ranges_moved' : null;
+  if (
+    owners.some(({ step, owner }) => owner !== step.targetNodeId && owner !== step.sourceNodeId)
+  ) {
+    return 'ranges_moved';
+  }
+  return owners.some(({ step, owner }) => owner === step.targetNodeId) ? null : 'state';
 }
 
 const verdictOf = (action: PlacementAction) =>
