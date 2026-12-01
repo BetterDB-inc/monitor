@@ -2890,6 +2890,30 @@ describe('PlacementRunner', () => {
       return id;
     };
 
+    it('follows a run behind a full page of newer proposals and expiries', async () => {
+      const id = await propose();
+      const made = runner();
+      await made.approve(id, confirmed(), ACTOR, 'ui', POLICY);
+      const proposal = (await store.getPlacementAction(id))!;
+      for (let i = 0; i < 120; i += 1) {
+        await store.createPlacementAction(
+          {
+            ...proposal.action,
+            id: `later-${i}`,
+            state: i % 2 ? 'proposed' : 'expired',
+            createdAt: START + 1 + i,
+            approvedAt: null,
+            startedAt: null,
+          },
+          [],
+        );
+      }
+
+      const runs = await made.followRuns('seed-a');
+
+      expect(runs.map((run) => run.state)).toEqual(['running']);
+    });
+
     it('refuses a manual run while its source has an open proposal, naming it', async () => {
       const id = await propose();
 
