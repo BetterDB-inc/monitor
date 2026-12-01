@@ -57,6 +57,8 @@ import {
   guardThresholdMs,
   guardTripMessage,
   guardUnlistedMessage,
+  measuredBaselineMs,
+  PLACEMENT_GUARD_BASELINE_ROUNDS,
   PingWindow,
   PLACEMENT_GUARD_LOOP_DELAY_MS,
   PLACEMENT_GUARD_PING_TIMEOUT_MS,
@@ -330,7 +332,11 @@ export class PlacementRunner implements SlotMoveFollower {
   private readonly trips = new Map<string, { at: number; attempts: number }>();
   private readonly tripHandlers = new Map<string, Promise<void>>();
   private readonly guardEvents = new Set<Promise<void>>();
-  private readonly guardedSince = new Map<string, { step: string; at: number }>();
+  private readonly guardedSince = new Map<
+    string,
+    { step: string; at: number; measured: Map<string, number[]> }
+  >();
+  private readonly started = new Set<string>();
   private skipping: { since: number; warned: boolean } | null = null;
   private stopped = false;
   private readonly unsavedEvents = new Map<string, string>();
@@ -470,6 +476,9 @@ export class PlacementRunner implements SlotMoveFollower {
         if (ended !== null && now - ended >= REBALANCE_RUN_KEPT_MS) entries.delete(id);
       }
       if (entries.size === 0) this.cache.delete(seedId);
+    }
+    for (const id of this.started) {
+      if (![...this.cache.values()].some((entries) => entries.has(id))) this.started.delete(id);
     }
   }
 
@@ -744,7 +753,10 @@ export class PlacementRunner implements SlotMoveFollower {
       state: 'running',
       startedAt,
     });
-    if (running) return this.withAction(entry, running);
+    if (running) {
+      this.started.add(entry.action.id);
+      return this.withAction(entry, running);
+    }
     const current = await this.store.getPlacementAction(entry.action.id);
     if (current?.action.state === 'approved') {
       const expired = await this.store.transitionPlacementAction(entry.action.id, ['approved'], {
@@ -1562,14 +1574,21 @@ export class PlacementRunner implements SlotMoveFollower {
     const seedId = entry.action.connectionId;
     const id = entry.action.id;
     const stepKey = `${step.index} ${step.claimOrder} ${step.sendingAt}`;
-    let since = this.guardedSince.get(id);
-    if (since?.step !== stepKey) {
-      since = { step: stepKey, at: now };
-      this.guardedSince.set(id, since);
-    }
+    const kept = this.guardedSince.get(id);
+    const since =
+      kept?.step === stepKey
+        ? kept
+        : { step: stepKey, at: now, measured: new Map<string, number[]>() };
+    this.guardedSince.set(id, since);
     let slow: { node: GuardedNode; detail: string } | undefined;
     let allFast = true;
     const primaries = [step.sourceNodeId, step.targetNodeId];
+    const measured = (nodeId: string, read: number | null) => {
+      const samples = since.measured.get(nodeId) ?? [];
+      if (read !== null && samples.length < PLACEMENT_GUARD_BASELINE_ROUNDS) samples.push(read);
+      since.measured.set(nodeId, samples);
+      return measuredBaselineMs(samples);
+    };
     nodes.forEach((node, index) => {
       const key = `${seedId} ${node.nodeId}`;
       const { rtt, at } = replies[index];
@@ -1577,7 +1596,11 @@ export class PlacementRunner implements SlotMoveFollower {
       if (unlisted && !primaries.includes(node.nodeId)) return;
       const read = unlisted ? null : rtt;
       this.pings.add(key, at, read);
-      const thresholdMs = guardThresholdMs(entry.action.settingsSnapshot, node.p50Ms);
+      const p50Ms = this.started.has(id) ? node.p50Ms : measured(node.nodeId, read);
+      const thresholdMs =
+        p50Ms === undefined
+          ? PLACEMENT_GUARD_PING_TIMEOUT_MS
+          : guardThresholdMs(entry.action.settingsSnapshot, p50Ms);
       if (read === null || read > thresholdMs) allFast = false;
       if (!slow && this.pings.tripped(key, thresholdMs, since.at)) {
         slow = {

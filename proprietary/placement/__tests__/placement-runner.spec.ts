@@ -1369,6 +1369,67 @@ describe('PlacementRunner', () => {
       ]);
     });
 
+    describe('on a monitor that did not start the action', () => {
+      let remote: FakePort;
+      let two: PlacementRunner;
+
+      const remoteGuardFor = async (seconds: number) => {
+        for (let second = 0; second < seconds; second += 1) {
+          await two.guard();
+          now += 1_000;
+        }
+      };
+
+      beforeEach(async () => {
+        remote = new FakePort();
+        remote.nodes = port.nodes;
+        remote.report = port.report;
+        two = runner(remote);
+        await two.followRuns('seed-a');
+        remote.pings.set('src', 60);
+        remote.pings.set('t1', 120);
+        remote.pings.set('t1-replica', 60);
+      });
+
+      it('compares a healthy move against its own higher PING baseline and does not trip', async () => {
+        await remoteGuardFor(12);
+
+        expect(remote.cancels).toEqual([]);
+        expect(remote.tripped).toEqual([]);
+      });
+
+      it('trips on a real slowdown against the baseline it measured in its first 3 rounds', async () => {
+        await remoteGuardFor(3);
+        remote.pings.set('t1', 400);
+
+        await remoteGuardFor(6);
+
+        expect(remote.cancels).toEqual(['src']);
+        expect(remote.tripped.map((each) => each.message)).toEqual([
+          'PING to node t1 took over 360 ms for 5 seconds.',
+        ]);
+      });
+
+      it('trips on a node that stops answering while it is still measuring its baseline', async () => {
+        remote.pings.set('t1', null);
+
+        await remoteGuardFor(6);
+
+        expect(remote.cancels).toEqual(['src']);
+      });
+    });
+
+    it('trips on a real slowdown from the first round on the monitor that started the action', async () => {
+      port.pings.set('t1', 100);
+
+      await guardFor(6);
+
+      expect(port.cancels).toEqual(['src']);
+      expect(port.tripped.map((each) => each.message)).toEqual([
+        'PING to node t1 took over 90 ms for 5 seconds.',
+      ]);
+    });
+
     it('stops guarding a replica that is no longer listed', async () => {
       port.pings.set('t1-replica', 'unlisted');
 
