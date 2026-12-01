@@ -1,5 +1,5 @@
 {
-  "commit": "25fd4a08",
+  "commit": "5dcabff5",
   "files": {
     "apps/api/src/cluster/shard-load.ts": "d984d27ee33c32feec820cc29e11092fa65abc3bdb21407582fd5bd54b96d2e6",
     "apps/api/src/common/utils/cloud-mode.ts": "967e14987609251d0202c74027df487178604f3c22d1c696fb536f5912304a04",
@@ -9,18 +9,18 @@
     "proprietary/anomaly-detection/hash-tag-advisor.ts": "a1c3c7d6d9a7add396116dc48abc8ffa9961fa901582b2a954846e392ad70eee",
     "proprietary/anomaly-detection/hot-shard-detector.ts": "5c91cb8368740c9fbd983f3ebb0cedf3e571aa2dfe12076de01aa547f64d2900",
     "proprietary/anomaly-detection/hot-shard-keys.ts": "165eefe9930b1a83b1e2ce4babf242010625620495c6d2784d771a3eee24c394",
-    "proprietary/anomaly-detection/rebalance-planner.ts": "f26e1436233e359c4e2006e30a827142410cdcb19a8d347d6fd6b67dac6d633a",
-    "proprietary/anomaly-detection/slot-rebalance-run.ts": "7aa3501ff9cc6ecadd87d206d6697f734fb15861811d252a7db08190361c492f",
+    "proprietary/anomaly-detection/rebalance-planner.ts": "9df508efd2f5ba3e5c469ec7f34a235051163ee86a3ce41a566b9f752a3ef8d1",
+    "proprietary/anomaly-detection/slot-rebalance-run.ts": "986437473748d225adaafa4729f4040646258ca3bb417f464511c4a8b3eade75",
     "proprietary/placement/placement-actor.ts": "9c67d861b26de42955932316eeacc104e589335c855215b9decdfc51642ffd5d",
     "proprietary/placement/placement-balance.ts": "36a5947e51ea5840b7b0ce44806d92e4258618ea18e8b967f0e54543fcc94a12",
     "proprietary/placement/placement-facts.ts": "4226d6aab5ce593c407ae6f96ccc06b4aa6b3a2d7b8855d03b5f3e743ffb94d5",
     "proprietary/placement/placement-gate.ts": "f3ff03ba1c6b9de514948c2860631561ead9fe6c8b29a3df6da0c02c721d1920",
     "proprietary/placement/placement-guard.ts": "5cbf120b4e2d34b53daa0558e210e71fdc37efb56e02338315f0f5a022b626df",
     "proprietary/placement/placement-primaries.ts": "af1e4c2fe5a86d29a4acb9b7a374a296520f70fe8a4774af678a309af4785c25",
-    "proprietary/placement/placement-runner.ts": "97b23b90a08e49c40c7adbfda15647b045da3b1c90842b57dab41212a7e4a536",
-    "proprietary/placement/placement-steps.ts": "304771746ac0009ad5e0b0d77693bd87a6262542c8c027f64d1eb567dd4bd93a",
+    "proprietary/placement/placement-runner.ts": "fd5d9a0416f70ad81b8d5d6272712bbd165c02f1db651e3c259b0e785d621b02",
+    "proprietary/placement/placement-steps.ts": "f1e47dab7672ce6c1b9b96fdd1c572ee1baca0c6b878ae704dad8f57f60fb45d",
     "proprietary/placement/placement-support.ts": "102e43ff8a5666d0f4d29eb670d6413f58881a5566660fc70617de96371c1d2a",
     "proprietary/placement/placement-trigger.ts": "7984faae0391e1acee410ed35d091856efca2d6b2805d51e227fb73bbcf0ebcb",
-    "proprietary/placement/placement.service.ts": "f84c9392d1988ca7960081d25e536b0714a708641146d5c45f671e9243691436"
+    "proprietary/placement/placement.service.ts": "8c9efa1061bd15604479d05987a34d0aecb0a5ee732d15f896b08ca3ffb68cb7"
   }
 }
