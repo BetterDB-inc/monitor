@@ -106,6 +106,18 @@ describe('ClusterDiscoveryService node client limit', () => {
     expect(openClients()).toBe(POOL_LIMIT);
   });
 
+  it('counts the PING clients of the placement guard against the limit', async () => {
+    const now = jest.spyOn(Date, 'now').mockReturnValue(START);
+    for (const node of nodes.slice(0, 2)) {
+      expect(await service.pingNodeAlone(node.id, 'seed', 500)).toEqual(expect.any(Number));
+    }
+
+    await askOneAfterAnother(now);
+
+    expect(service.getConnectionPoolSize()).toBe(POOL_LIMIT - 2);
+    expect(openClients()).toBe(POOL_LIMIT);
+  });
+
   it('hands every caller a usable client when more callers than the limit ask at the same time', async () => {
     const clients = await askAtTheSameTime();
 

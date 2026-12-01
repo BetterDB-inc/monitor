@@ -153,6 +153,16 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
     expect(closes.count).toBe(0);
   });
 
+  it('answers no reply, without dialing, for a connection that cannot reach its data nodes', async () => {
+    const registry = (service as unknown as { connectionRegistry: { getConfig: jest.Mock } })
+      .connectionRegistry;
+    registry.getConfig.mockReturnValue({ id: 'seed', host: 'agent', port: 1 });
+    const dialed = sockets.length;
+
+    await expect(service.pingNodeAlone(NODE_ID, 'seed', 500)).resolves.toBeNull();
+    expect(sockets).toHaveLength(dialed);
+  });
+
   it('sends no second PING while the last one is unanswered, and counts the round as slow', async () => {
     await service.pingNodeAlone(NODE_ID, 'seed', 500);
     pingDelayMs = 300;

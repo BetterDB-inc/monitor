@@ -1580,7 +1580,6 @@ export class PlacementRunner implements SlotMoveFollower {
       nodes.map((node) =>
         this.port
           .pingNode(seedId, node.nodeId, PLACEMENT_GUARD_PING_TIMEOUT_MS)
-          .catch((): null => null)
           .then((rtt) => ({ rtt, at: this.clock() })),
       ),
     );

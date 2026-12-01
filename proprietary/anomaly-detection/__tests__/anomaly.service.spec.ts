@@ -5051,12 +5051,11 @@ describe('AnomalyService', () => {
             expect(clients.c0000000.info).not.toHaveBeenCalled();
           });
 
-          it('times the guard PING on a client of its own, and answers null when it fails', async () => {
+          it('times the guard PING on a client of its own, and passes on a failed PING as null', async () => {
             const discovery = {
               pingNodeAlone: jest.fn(async (nodeId: string) => {
                 if (nodeId === 'a0000000') return 3;
-                if (nodeId === 'b0000000') return null;
-                throw new Error(`Node ${nodeId} not found in cluster`);
+                return null;
               }),
               keepPingClients: jest.fn(),
               getNodeConnection: jest.fn(),
@@ -5066,7 +5065,6 @@ describe('AnomalyService', () => {
 
             expect(await service.pingNode('conn-a', 'a0000000', 900)).toBe(3);
             expect(await service.pingNode('conn-a', 'b0000000', 900)).toBeNull();
-            expect(await service.pingNode('conn-a', 'c0000000', 900)).toBeNull();
             expect(discovery.pingNodeAlone).toHaveBeenCalledWith('a0000000', 'conn-a', 900);
             expect(discovery.getNodeConnection).not.toHaveBeenCalled();
             expect(discovery.evictNodeClient).not.toHaveBeenCalled();
