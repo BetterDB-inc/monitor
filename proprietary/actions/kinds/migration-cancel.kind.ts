@@ -1,0 +1,317 @@
+import type {
+  Action,
+  ActionBlocker,
+  ActionKindSupport,
+  ActionNodeResult,
+  ActionNodeStatus,
+  ActionResult,
+  ActionSupportIssue,
+  MigrationCancelPayload,
+} from '@betterdb/shared';
+import type { StoragePort } from '@app/common/interfaces/storage-port.interface';
+import { atomicMigration } from '../../anomaly-detection/rebalance-planner';
+import {
+  describeSlotMigration,
+  type SlotMigrationFinding,
+} from '../../anomaly-detection/slot-migration-detector';
+import type { RunReport } from '../../anomaly-detection/slot-rebalance-run';
+import type { PlacementPrimaryRead } from '../../placement/placement-support';
+import type { SlotMoveCall, SlotMoveNode, SlotMoveRead } from '../../placement/placement-runner';
+import type { ActionDraft, ActionKindHandler, ActionRunContext } from '../action-kind';
+import { judgeActionSupport, type SharedSupportFacts } from '../action-support';
+import { parseSlotRanges, RefusedCommands, SupportCache } from './kind-support';
+
+export const MIGRATION_CANCEL_FLAG = 'BETTERDB_SLOT_MIGRATION';
+export const MIGRATION_CANCEL_COMMAND = 'CLUSTER CANCELSLOTMIGRATIONS';
+export const MIGRATION_CANCEL_VERIFY_MS = 30_000;
+export const MIGRATION_CANCEL_POLL_MS = 1_000;
+
+export interface MigrationCancelClusterPort {
+  stuckSlotMigrations(connectionId: string): SlotMigrationFinding[];
+  readSlotMoves(connectionId: string): Promise<SlotMoveRead>;
+  cancelSlotMigrations(connectionId: string, source: SlotMoveNode): Promise<SlotMoveCall>;
+  readPlacementPrimaries(connectionId: string): Promise<PlacementPrimaryRead[] | null>;
+}
+
+export interface ActionSupportSource {
+  shared(
+    connectionId: string,
+    servers?: ReadonlyArray<Record<string, string | undefined> | undefined>,
+  ): SharedSupportFacts;
+  clusterEnabled(connectionId: string): boolean | null;
+  flag(name: string): boolean;
+}
+
+export interface MigrationCancelDeps {
+  cluster: MigrationCancelClusterPort;
+  storage: Pick<StoragePort, 'listOpenPlacementActions'>;
+  support: ActionSupportSource;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+}
+
+const CALL_STATUS: Record<SlotMoveCall['status'], ActionNodeStatus> = {
+  sent: 'done',
+  not_sent: 'not_sent',
+  maybe_sent: 'maybe_sent',
+  reply_error: 'failed',
+};
+
+const STOP_TAIL = / To stop it, run [\s\S]*$/;
+
+function reasonOf(finding: SlotMigrationFinding): string {
+  return describeSlotMigration(finding)
+    .replace(/^WARNING: /, '')
+    .replace(STOP_TAIL, '');
+}
+
+function inProgressOn(report: RunReport, nodeId: string): Set<string> {
+  const finished = new Set(report.finishedJobs);
+  return new Set(
+    report.jobViews.flatMap((view) =>
+      view.jobName !== undefined &&
+      !finished.has(view.jobName) &&
+      (view.sourceNodeId === nodeId || view.targetNodeId === nodeId)
+        ? [view.jobName]
+        : [],
+    ),
+  );
+}
+
+function readCovers(report: RunReport, nodeId: string): boolean {
+  return report.jobsReadNodeIds === undefined || report.jobsReadNodeIds.includes(nodeId);
+}
+
+function serverIssue(primaries: PlacementPrimaryRead[] | null): ActionSupportIssue | null {
+  if (!primaries || primaries.length === 0 || primaries.some((primary) => !primary.server)) {
+    return {
+      reason: 'server_version',
+      detail: 'The server versions of the primaries could not be read.',
+    };
+  }
+  if (primaries.every((primary) => primary.server?.dbType === 'redis')) {
+    return {
+      reason: 'server_version',
+      detail:
+        'Redis slot migrations are cancelled with CLUSTER MIGRATION CANCEL, which BetterDB does not send.',
+    };
+  }
+  const behind = primaries.filter(
+    (primary) => primary.server?.dbType !== 'valkey' || atomicMigration(primary.server) !== true,
+  );
+  if (behind.length === 0) return null;
+  return {
+    reason: 'server_version',
+    detail: `Cancelling a slot migration needs Valkey 9.0 or later on every primary: ${behind
+      .map(
+        (primary) => `${primary.address} runs ${primary.server?.dbType} ${primary.server?.version}`,
+      )
+      .join(', ')}.`,
+  };
+}
+
+export class MigrationCancelKind implements ActionKindHandler {
+  readonly kind = 'migration_cancel' as const;
+  readonly label = 'Cancel a stuck slot migration';
+  readonly description =
+    'Sends CLUSTER CANCELSLOTMIGRATIONS to the source of an atomic slot migration that has stopped making progress.';
+  readonly anonymousApprove = true;
+  readonly gateChecks = { clusterState: false, allNodesReachable: false };
+
+  private readonly refused = new RefusedCommands();
+  private readonly supportCache = new SupportCache<ActionKindSupport>();
+  private readonly sleep: (ms: number) => Promise<void>;
+  private readonly now: () => number;
+
+  constructor(private readonly deps: MigrationCancelDeps) {
+    this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    this.now = deps.now ?? Date.now;
+  }
+
+  support(connectionId: string): Promise<ActionKindSupport> {
+    return this.supportCache.read(connectionId, this.now(), () => this.judge(connectionId));
+  }
+
+  private async judge(connectionId: string): Promise<ActionKindSupport> {
+    const { support, cluster } = this.deps;
+    const issues: ActionSupportIssue[] = [];
+    let servers: PlacementPrimaryRead[] | null = null;
+    const shared = support.shared(connectionId);
+    if (shared.connected) {
+      if (support.clusterEnabled(connectionId) !== true) {
+        issues.push({
+          reason: 'not_cluster',
+          detail: 'Slot migrations exist only in cluster mode.',
+        });
+      } else if (!shared.agent) {
+        servers = await cluster.readPlacementPrimaries(connectionId).catch(() => null);
+        const server = serverIssue(servers);
+        if (server) issues.push(server);
+      }
+      const refused = this.refused.issueOf(connectionId);
+      if (refused) issues.push(refused);
+    }
+    return judgeActionSupport(
+      servers
+        ? support.shared(
+            connectionId,
+            servers.map((each) => each.serverInfo),
+          )
+        : shared,
+      {
+        anonymousApprove: this.anonymousApprove,
+        flag: {
+          on: support.flag(MIGRATION_CANCEL_FLAG),
+          name: MIGRATION_CANCEL_FLAG,
+          detail: `Set ${MIGRATION_CANCEL_FLAG}=true to let BetterDB cancel slot migrations.`,
+        },
+        issues,
+      },
+    );
+  }
+
+  async discover(connectionId: string): Promise<ActionDraft[]> {
+    const findings = this.deps.cluster
+      .stuckSlotMigrations(connectionId)
+      .filter((finding) => finding.atomic && !finding.importFailing && finding.jobName);
+    if (findings.length === 0) return [];
+    const placements = await this.deps.storage.listOpenPlacementActions();
+    const owned = new Set(placements.flatMap((placement) => placement.clusterNodes));
+    const bySource = new Map<string, SlotMigrationFinding[]>();
+    for (const finding of findings) {
+      if (owned.has(finding.sourceNodeId)) continue;
+      bySource.set(finding.sourceNodeId, [...(bySource.get(finding.sourceNodeId) ?? []), finding]);
+    }
+    return [...bySource.entries()].map(([sourceNodeId, group]) => {
+      const jobNames = [...new Set(group.map((finding) => finding.jobName as string))].sort();
+      const address = group[0].sourceAddress;
+      const payload: MigrationCancelPayload = {
+        sourceNodeId,
+        sourceAddress: address,
+        jobNames,
+        slotRanges: group.flatMap((finding) => parseSlotRanges(finding.slots)),
+      };
+      return {
+        findingKey: `stuck:${sourceNodeId}:${jobNames.join(',')}`,
+        title: `Cancel the stuck slot migration on ${address}`,
+        reason: reasonOf(group[0]),
+        nodeIds: [sourceNodeId],
+        commands: [{ nodeId: sourceNodeId, address, command: MIGRATION_CANCEL_COMMAND }],
+        payload,
+      };
+    });
+  }
+
+  async validate(action: Action): Promise<ActionBlocker[]> {
+    const payload = action.payload as MigrationCancelPayload;
+    let report: RunReport;
+    try {
+      report = (await this.deps.cluster.readSlotMoves(action.connectionId)).report;
+    } catch {
+      return [
+        {
+          kind: 'unknown',
+          nodeId: payload.sourceNodeId,
+          detail: 'Could not read the slot migrations.',
+        },
+      ];
+    }
+    if (!readCovers(report, payload.sourceNodeId)) {
+      return [
+        {
+          kind: 'unknown',
+          nodeId: payload.sourceNodeId,
+          detail: `Could not read the slot migrations on ${payload.sourceAddress}.`,
+        },
+      ];
+    }
+    const running = inProgressOn(report, payload.sourceNodeId);
+    if (!payload.jobNames.some((name) => running.has(name))) {
+      return [{ kind: 'stale', detail: 'The stuck migration is no longer running.' }];
+    }
+    const others = [...running].filter((name) => !payload.jobNames.includes(name));
+    if (others.length > 0) {
+      return [
+        {
+          kind: 'other_jobs',
+          nodeId: payload.sourceNodeId,
+          detail: `CLUSTER CANCELSLOTMIGRATIONS stops every migration on this node, and ${others.length} other migration(s) are running there.`,
+        },
+      ];
+    }
+    return [];
+  }
+
+  async execute(action: Action, context: ActionRunContext): Promise<ActionResult> {
+    const payload = action.payload as MigrationCancelPayload;
+    const nodeResult = (status: ActionNodeStatus, message: string | null): ActionNodeResult => ({
+      nodeId: payload.sourceNodeId,
+      address: payload.sourceAddress,
+      status,
+      message,
+      before: null,
+      after: null,
+      at: context.now(),
+    });
+    let source: SlotMoveNode | undefined;
+    try {
+      const read = await this.deps.cluster.readSlotMoves(action.connectionId);
+      source = read.nodes.find((node) => node.id === payload.sourceNodeId);
+    } catch (err) {
+      const result = nodeResult(
+        'not_sent',
+        `Could not read the cluster nodes (${err instanceof Error ? err.message : String(err)}); nothing was sent.`,
+      );
+      await context.note(result);
+      return { nodes: [result], verified: false, warnings: [] };
+    }
+    if (!source) {
+      const result = nodeResult(
+        'not_sent',
+        'The source node is no longer in the cluster; nothing was sent.',
+      );
+      await context.note(result);
+      return { nodes: [result], verified: false, warnings: [] };
+    }
+    const call = await this.deps.cluster.cancelSlotMigrations(action.connectionId, source);
+    if (call.status === 'reply_error') {
+      this.refused.note(action.connectionId, MIGRATION_CANCEL_COMMAND, call.message);
+      this.supportCache.clear(action.connectionId);
+    }
+    const result = nodeResult(CALL_STATUS[call.status], 'message' in call ? call.message : null);
+    await context.note(result);
+    if (result.status !== 'done' && result.status !== 'maybe_sent') {
+      return { nodes: [result], verified: false, warnings: [] };
+    }
+    const stopped = await this.waitForStop(action.connectionId, payload);
+    return {
+      nodes: [result],
+      verified: stopped === true,
+      warnings: stopped === null ? ['Could not confirm the migration stopped.'] : [],
+    };
+  }
+
+  private async waitForStop(
+    connectionId: string,
+    payload: MigrationCancelPayload,
+  ): Promise<boolean | null> {
+    let seen: boolean | null = null;
+    for (let waited = 0; waited < MIGRATION_CANCEL_VERIFY_MS; waited += MIGRATION_CANCEL_POLL_MS) {
+      await this.sleep(MIGRATION_CANCEL_POLL_MS);
+      try {
+        const { report } = await this.deps.cluster.readSlotMoves(connectionId);
+        if (!readCovers(report, payload.sourceNodeId)) continue;
+        const running = inProgressOn(report, payload.sourceNodeId);
+        if (!payload.jobNames.some((name) => running.has(name))) return true;
+        seen = false;
+      } catch {
+        continue;
+      }
+    }
+    return seen;
+  }
+
+  revert(): ActionDraft | null {
+    return null;
+  }
+}
