@@ -2522,6 +2522,27 @@ describe('PlacementRunner', () => {
         ]);
       });
 
+      it('writes nothing and sends no cancel when a cancel by a person was accepted before the trip', async () => {
+        port.pings.set('t1', 200);
+        await guardFor(5);
+        const read = store.getPlacementAction.bind(store);
+        jest.spyOn(store, 'getPlacementAction').mockImplementationOnce(async (id) => {
+          await store.updatePlacementStep('action-1', 0, ['running'], {
+            cancelRequestedAt: now,
+            cancelAcceptedAt: now,
+          });
+          return read(id);
+        });
+
+        await guardFor(1);
+
+        expect(port.cancels).toEqual([]);
+        expect(port.tripped).toEqual([]);
+        const stored = await read('action-1');
+        expect(stored?.action.gateDecisions.some((each) => each.tripped)).toBe(false);
+        expect(audits.filter((each) => each.action === 'placement.action.abort')).toEqual([]);
+      });
+
       it('records the first try of a trip whose cancel is blocked', async () => {
         port.cancelBlocker = () => 'no_sign_in' as never;
         port.pings.set('t1', 200);

@@ -265,6 +265,7 @@ function stillLive(entry: Entry, sampled: PlacementStep): boolean {
   return (
     entry.action.state === 'running' &&
     live?.index === sampled.index &&
+    live.cancelAcceptedAt === null &&
     live.sendingAt === sampled.sendingAt &&
     live.claimOrder === sampled.claimOrder
   );
