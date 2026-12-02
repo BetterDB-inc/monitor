@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Feature,
   PLACEMENT_OPEN_STATES,
@@ -12,7 +12,6 @@ import {
   type PlacementStatus,
 } from '@betterdb/shared';
 import { ApiError } from '../api/client';
-import { metricsApi } from '../api/metrics';
 import { placementApi, type PlacementConfirmedMove } from '../api/placement';
 import type { RebalancePlan, RebalanceRun } from '../types/anomaly';
 import type { DiscoveredNode } from '../types/cluster';
@@ -20,7 +19,6 @@ import { useLicense } from './useLicense';
 import { usePolling } from './usePolling';
 
 const POLL_INTERVAL_MS = 15_000;
-const NODES_POLL_INTERVAL_MS = 30_000;
 
 export const placementQueryKey = (connectionId: string | undefined) => ['placement', connectionId];
 
@@ -135,12 +133,6 @@ export function usePlacementActions(connectionId: string | undefined, enabled = 
     enabled: active,
     queryKey: placementActionsQueryKey(connectionId),
   });
-  const { data: nodes } = usePolling<DiscoveredNode[]>({
-    fetcher: (signal) => metricsApi.discoverClusterNodes(signal),
-    interval: NODES_POLL_INTERVAL_MS,
-    enabled: active,
-    queryKey: placementNodesQueryKey(connectionId),
-  });
 
   const settled = async () => {
     await Promise.all([
@@ -178,11 +170,21 @@ export function usePlacementActions(connectionId: string | undefined, enabled = 
   return {
     actions: active ? (data?.items ?? null) : null,
     error,
-    nodes: active ? (nodes ?? null) : null,
     approve,
     reject,
     cancel,
   };
+}
+
+export function usePlacementNodes(connectionId: string): {
+  nodes: DiscoveredNode[] | null;
+  loading: boolean;
+} {
+  const { data, isPending } = useQuery({
+    queryKey: placementNodesQueryKey(connectionId),
+    queryFn: ({ signal }) => placementApi.clusterNodes(connectionId, signal),
+  });
+  return { nodes: data ?? null, loading: isPending };
 }
 
 export function usePlacementPause(connectionId: string | undefined) {

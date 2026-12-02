@@ -11,7 +11,7 @@ import {
 import type { RebalancePlan } from '../../types/anomaly';
 import type { DiscoveredNode } from '../../types/cluster';
 
-const { api, discover, canMutate } = vi.hoisted(() => ({
+const { api, canMutate } = vi.hoisted(() => ({
   api: {
     listActions: vi.fn(),
     approveAction: vi.fn(),
@@ -19,13 +19,12 @@ const { api, discover, canMutate } = vi.hoisted(() => ({
     cancelAction: vi.fn(),
     pause: vi.fn(),
     resume: vi.fn(),
+    clusterNodes: vi.fn(),
   },
-  discover: vi.fn(),
   canMutate: vi.fn(() => true),
 }));
 
 vi.mock('../../api/placement', () => ({ placementApi: api }));
-vi.mock('../../api/metrics', () => ({ metricsApi: { discoverClusterNodes: discover } }));
 vi.mock('../../hooks/useCanMutate', () => ({ useCanMutate: canMutate }));
 
 import { ApiError } from '../../api/client';
@@ -177,7 +176,7 @@ async function show(
   settings: PlacementSettings = action().settingsSnapshot,
 ) {
   api.listActions.mockResolvedValue({ items, nextCursor: null });
-  discover.mockResolvedValue(discovered);
+  api.clusterNodes.mockResolvedValue(discovered);
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={client}>
@@ -320,6 +319,31 @@ describe('PlacementActions', () => {
     expect(within(dialog).queryByRole('list', { name: 'Warnings' })).not.toBeInTheDocument();
   });
 
+  it('reads the nodes of the card connection only once a dialog opens', async () => {
+    await show([action()]);
+    expect(api.clusterNodes).not.toHaveBeenCalled();
+
+    await openDialog('Approve');
+
+    await waitFor(() =>
+      expect(api.clusterNodes).toHaveBeenCalledWith('conn-1', expect.any(AbortSignal)),
+    );
+  });
+
+  it('says it is reading the nodes until they arrive', async () => {
+    await show([action()]);
+    api.clusterNodes.mockReturnValue(new Promise(() => {}));
+
+    const dialog = await openDialog('Approve');
+
+    expect(within(dialog).getByText('Reading the nodes of these shards…')).toBeVisible();
+    expect(
+      within(dialog).queryByText(
+        'Could not tell which nodes of these shards the monitor connects to.',
+      ),
+    ).toBeNull();
+  });
+
   it('repeats the moves, warnings, unwatched nodes and policy rules before approving', async () => {
     api.approveAction.mockResolvedValue({});
     await show([action()]);
@@ -332,7 +356,7 @@ describe('PlacementActions', () => {
     expect(within(dialog).getByRole('list', { name: 'Warnings' })).toHaveTextContent(
       'Shard bbbbbbbb has fewer replicas than the hot shard.',
     );
-    const unwatched = within(dialog).getByRole('list', { name: 'Unwatched nodes' });
+    const unwatched = await within(dialog).findByRole('list', { name: 'Unwatched nodes' });
     expect(unwatched).toHaveTextContent('10.0.0.11:6379');
     expect(unwatched).not.toHaveTextContent('10.0.0.3:6379');
     const rules = within(dialog).getByRole('list', { name: 'Policy rules' });
@@ -412,7 +436,7 @@ describe('PlacementActions', () => {
     ).toBeVisible();
     expect(within(dialog).getByRole('list', { name: 'Moves' })).toBeVisible();
     expect(within(dialog).getByRole('list', { name: 'Warnings' })).toBeVisible();
-    expect(within(dialog).getByRole('list', { name: 'Unwatched nodes' })).toBeVisible();
+    expect(await within(dialog).findByRole('list', { name: 'Unwatched nodes' })).toBeVisible();
     expect(within(dialog).getByRole('list', { name: 'Policy rules' })).toBeVisible();
 
     fireEvent.click(within(dialog).getByRole('button', { name: 'Reject' }));

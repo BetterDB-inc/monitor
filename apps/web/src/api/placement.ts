@@ -11,6 +11,7 @@ import type {
   PlacementStep,
 } from '@betterdb/shared';
 import type { RebalanceMove, RebalanceRun } from '../types/anomaly';
+import type { DiscoveredNode } from '../types/cluster';
 
 export type PlacementConfirmedMove = Pick<RebalanceMove, 'targetShardId' | 'ranges'>;
 
@@ -84,6 +85,11 @@ export const placementApi = {
   resume: (connectionId: string) =>
     fetchApi<PlacementStatus>('/anomaly/placement/resume', {
       method: 'POST',
+      headers: { 'x-connection-id': connectionId },
+    }),
+  clusterNodes: (connectionId: string, signal?: AbortSignal) =>
+    fetchApi<DiscoveredNode[]>('/metrics/cluster/nodes/discover', {
+      signal,
       headers: { 'x-connection-id': connectionId },
     }),
 };

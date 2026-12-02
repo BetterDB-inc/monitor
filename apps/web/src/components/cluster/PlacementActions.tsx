@@ -9,7 +9,12 @@ import type {
   PlacementSettings,
 } from '@betterdb/shared';
 import { useCanMutate } from '../../hooks/useCanMutate';
-import { placementPlanOf, usePlacementActions, usePlacementPause } from '../../hooks/usePlacement';
+import {
+  placementPlanOf,
+  usePlacementActions,
+  usePlacementNodes,
+  usePlacementPause,
+} from '../../hooks/usePlacement';
 import { formatBytes } from '../../lib/utils';
 import type { RebalancePlan } from '../../types/anomaly';
 import type { DiscoveredNode } from '../../types/cluster';
@@ -146,18 +151,18 @@ const DECISION_COPY: Record<
 };
 
 function DecisionDialog({
+  connectionId,
   action,
   plan,
   decision,
-  nodes,
   settings,
   onConfirm,
   onClose,
 }: {
+  connectionId: string;
   action: PlacementActionView;
   plan: RebalancePlan;
   decision: Decision;
-  nodes: DiscoveredNode[] | null;
   settings: PlacementSettings;
   onConfirm: () => Promise<unknown>;
   onClose: () => void;
@@ -165,6 +170,7 @@ function DecisionDialog({
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const copy = DECISION_COPY[decision];
+  const { nodes, loading } = usePlacementNodes(connectionId);
   const held = decision === 'approve' ? waitsFor(action) : null;
   const unwatched = unwatchedNodes(plan, nodes);
   const warnings = [
@@ -225,7 +231,9 @@ function DecisionDialog({
           </div>
           <div className="space-y-1">
             <p className="font-medium">Nodes the monitor does not connect to</p>
-            {unwatched === null ? (
+            {loading ? (
+              <p className="text-muted-foreground">Reading the nodes of these shards…</p>
+            ) : unwatched === null ? (
               <p className="text-muted-foreground">
                 Could not tell which nodes of these shards the monitor connects to.
               </p>
@@ -386,7 +394,7 @@ export function PlacementActions({
   settings: PlacementSettings;
 }) {
   const canMutate = useCanMutate();
-  const { actions, error, nodes, approve, reject, cancel } = usePlacementActions(connectionId);
+  const { actions, error, approve, reject, cancel } = usePlacementActions(connectionId);
   const [open, setOpen] = useState<Open | null>(null);
   const withPlans = (actions ?? []).flatMap((action) => {
     const plan = placementPlanOf(action);
@@ -468,10 +476,10 @@ export function PlacementActions({
       {shown && (
         <DecisionDialog
           key={`${shown.kind} ${shown.action.id}`}
+          connectionId={connectionId}
           action={shown.action}
           plan={shown.plan}
           decision={shown.kind}
-          nodes={nodes}
           settings={settings}
           onConfirm={() => (shown.kind === 'approve' ? approve : reject)(shown.action)}
           onClose={() => setOpen(null)}
