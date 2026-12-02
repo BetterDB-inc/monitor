@@ -256,7 +256,7 @@ describe('verifyMove', () => {
 
     it('is inconclusive when the primaries outside the move moved by more than 30%', () => {
       const verdict = verifyMove(
-        live({ samples: windowOf({ ...after, n4: 140_000, n5: 140_000 }) }),
+        live({ samples: windowOf({ ...after, n4: 300_000, n5: 300_000 }) }),
       );
 
       expect(verdict.verdict).toBe('inconclusive');
@@ -265,7 +265,7 @@ describe('verifyMove', () => {
 
     it('calls a move worse that put a target over the node CPU limit while the cluster moved', () => {
       const verdict = verifyMove(
-        live({ samples: windowOf({ ...after, t1: 900_000, n4: 140_000, n5: 140_000 }) }),
+        live({ samples: windowOf({ ...after, t1: 900_000, n4: 300_000, n5: 300_000 }) }),
       );
 
       expect(verdict.verdict).toBe('worse');
@@ -281,13 +281,45 @@ describe('verifyMove', () => {
     it('calls a move worse that slowed a PING while the cluster moved', () => {
       const ping = { ...pingBefore, t2: 80 };
       const verdict = verifyMove(
-        live({ samples: windowOf({ ...after, n4: 140_000, n5: 140_000 }, ping) }),
+        live({ samples: windowOf({ ...after, n4: 300_000, n5: 300_000 }, ping) }),
       );
 
       expect(verdict.verdict).toBe('worse');
       expect(verdict.worse).toEqual([
         { nodeId: 't2', rule: 'ping', value: 80, limit: settings.abortLatencyMs },
       ]);
+    });
+
+    it('judges a move whose idle outside primaries drift by a share of their tiny load', () => {
+      const idle = { src: 750_000, t1: 3_000, t2: 3_000, n4: 3_000, n5: 3_000 };
+      const verdict = verifyMove(
+        live({
+          nodeBefore: idle,
+          samples: windowOf({ src: 250_000, t1: 253_000, t2: 253_000, n4: 4_000, n5: 4_000 }),
+        }),
+      );
+
+      expect(verdict.verdict).toBe('pass');
+      expect(verdict.reason).toBeUndefined();
+    });
+
+    it('is inconclusive when idle outside primaries move by more than 30% of the moved slot CPU', () => {
+      const idle = { src: 750_000, t1: 3_000, t2: 3_000, n4: 3_000, n5: 3_000 };
+      const verdict = verifyMove(
+        live({
+          nodeBefore: idle,
+          samples: windowOf({
+            src: 250_000,
+            t1: 253_000,
+            t2: 253_000,
+            n4: 160_000,
+            n5: 160_000,
+          }),
+        }),
+      );
+
+      expect(verdict.verdict).toBe('inconclusive');
+      expect(verdict.reason).toBe('cluster_moved');
     });
 
     it('measures the drift on every primary when no primary is outside the move', () => {

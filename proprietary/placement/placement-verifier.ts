@@ -145,9 +145,10 @@ export function verifyMove(input: VerifyMoveInput): PlacementVerdict {
   const reference = outside.length > 0 ? outside : measuredPrimaries;
   const referenceProjected = median(reference.map((node) => projected[node]));
   const referenceMeasured = median(reference.map((node) => window.nodeCpu[node]));
+  const movedCpu = moved.reduce((sum, move) => sum + move.slotCpu, 0);
   if (
     Math.abs(referenceMeasured - referenceProjected) >
-    PLACEMENT_CLUSTER_MOVED_SHARE * referenceProjected
+    PLACEMENT_CLUSTER_MOVED_SHARE * Math.max(referenceProjected, movedCpu)
   ) {
     return { ...measured, verdict: 'inconclusive', worse: [], reason: 'cluster_moved' };
   }
