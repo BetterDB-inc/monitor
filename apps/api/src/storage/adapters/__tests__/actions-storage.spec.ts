@@ -143,7 +143,9 @@ describe.each([
   });
 
   it('keeps one open action per finding, and allows a new one once it closes', async () => {
-    expect(await storage.createActionIfNoneOpen(action('act:1', { findingKey: 'f' }))).not.toBeNull();
+    expect(
+      await storage.createActionIfNoneOpen(action('act:1', { findingKey: 'f' })),
+    ).not.toBeNull();
     expect(await storage.createActionIfNoneOpen(action('act:2', { findingKey: 'f' }))).toBeNull();
     expect(
       await storage.createActionIfNoneOpen(
@@ -151,11 +153,15 @@ describe.each([
       ),
     ).not.toBeNull();
     expect(
-      await storage.createActionIfNoneOpen(action('act:4', { findingKey: 'f', connectionId: 'conn-b' })),
+      await storage.createActionIfNoneOpen(
+        action('act:4', { findingKey: 'f', connectionId: 'conn-b' }),
+      ),
     ).not.toBeNull();
 
     await storage.transitionAction('act:1', ['proposed'], { state: 'rejected' });
-    expect(await storage.createActionIfNoneOpen(action('act:5', { findingKey: 'f' }))).not.toBeNull();
+    expect(
+      await storage.createActionIfNoneOpen(action('act:5', { findingKey: 'f' })),
+    ).not.toBeNull();
   });
 
   it('lets only one of two proposals made at once win', async () => {
@@ -211,7 +217,9 @@ describe.each([
       await storage.transitionAction('act:1', ['approved'], { state: 'running', startedAt: 5 }),
     ).toBeNull();
     expect((await storage.getAction('act:1'))?.state).toBe('proposed');
-    expect(await storage.transitionAction('act:missing', ['proposed'], { state: 'expired' })).toBeNull();
+    expect(
+      await storage.transitionAction('act:missing', ['proposed'], { state: 'expired' }),
+    ).toBeNull();
   });
 
   it('stamps the end of a terminal move and keeps the patch fields', async () => {
@@ -221,7 +229,11 @@ describe.each([
       rejectedReason: 'not now',
       message: 'Rejected.',
     });
-    expect(ended).toMatchObject({ state: 'rejected', rejectedReason: 'not now', message: 'Rejected.' });
+    expect(ended).toMatchObject({
+      state: 'rejected',
+      rejectedReason: 'not now',
+      message: 'Rejected.',
+    });
     expect(ended?.endedAt).toEqual(expect.any(Number));
   });
 
@@ -244,7 +256,10 @@ describe.each([
       verified: false,
       warnings: [],
     };
-    const noted = await storage.transitionAction('act:1', ['running'], { state: 'running', result });
+    const noted = await storage.transitionAction('act:1', ['running'], {
+      state: 'running',
+      result,
+    });
     expect(noted?.result).toEqual(result);
     expect(await storage.getNodeLockHolders(['n1'])).toEqual({ n1: 'act:1' });
   });
@@ -279,7 +294,10 @@ describe.each([
   it('blocks a generic action on a node a slot move holds, and the reverse', async () => {
     await storage.createPlacementAction(placement('p1', ['n1', 'n2']), []);
     expect(
-      await storage.transitionPlacementAction('p1', ['approved'], { state: 'running', startedAt: 1 }),
+      await storage.transitionPlacementAction('p1', ['approved'], {
+        state: 'running',
+        startedAt: 1,
+      }),
     ).not.toBeNull();
     await storage.createActionIfNoneOpen(action('act:1', { nodeIds: ['n2'] }));
     await approve('act:1');
@@ -290,7 +308,10 @@ describe.each([
 
     await storage.createPlacementAction(placement('p2', ['n2', 'n3']), []);
     expect(
-      await storage.transitionPlacementAction('p2', ['approved'], { state: 'running', startedAt: 1 }),
+      await storage.transitionPlacementAction('p2', ['approved'], {
+        state: 'running',
+        startedAt: 1,
+      }),
     ).toBeNull();
     expect(await storage.getNodeLockHolders(['n2', 'n3'])).toEqual({ n2: 'act:1' });
   });
@@ -335,7 +356,12 @@ describe.each([
   it('filters by state, kind, finding and creation time', async () => {
     await storage.createActionIfNoneOpen(action('act:1', { createdAt: 10 }));
     await storage.createActionIfNoneOpen(
-      action('act:2', { createdAt: 20, kind: 'config_set', payload: configPayload(), findingKey: 'config:x' }),
+      action('act:2', {
+        createdAt: 20,
+        kind: 'config_set',
+        payload: configPayload(),
+        findingKey: 'config:x',
+      }),
     );
     await storage.transitionAction('act:1', ['proposed'], { state: 'rejected' });
 
@@ -379,7 +405,9 @@ describe.each([
     await storage.saveActionMode('conn-a', 'config_set', 'approve', 5);
     await storage.saveActionMode('conn-b', 'config_set', 'approve', 5);
     await storage.createActionIfNoneOpen(action('act:1', { nodeIds: ['n1'] }));
-    await storage.createActionIfNoneOpen(action('act:2', { connectionId: 'conn-b', nodeIds: ['n2'] }));
+    await storage.createActionIfNoneOpen(
+      action('act:2', { connectionId: 'conn-b', nodeIds: ['n2'] }),
+    );
     await approve('act:1');
     await start('act:1');
 
@@ -410,10 +438,9 @@ async function plantLock(storage: StoragePort, nodeId: string, actionId: string)
         db: { prepare: (sql: string) => { run: (...args: unknown[]) => unknown } };
       }
     ).db;
-    db.prepare('INSERT INTO placement_locks (node_id, action_id, acquired_at) VALUES (?, ?, 1)').run(
-      nodeId,
-      actionId,
-    );
+    db.prepare(
+      'INSERT INTO placement_locks (node_id, action_id, acquired_at) VALUES (?, ?, 1)',
+    ).run(nodeId, actionId);
     return;
   }
   if (storage instanceof MemoryAdapter) {
@@ -426,8 +453,8 @@ async function plantLock(storage: StoragePort, nodeId: string, actionId: string)
   const pool = (
     storage as unknown as { pool: { query: (sql: string, args: unknown[]) => Promise<unknown> } }
   ).pool;
-  await pool.query('INSERT INTO placement_locks (node_id, action_id, acquired_at) VALUES ($1, $2, 1)', [
-    nodeId,
-    actionId,
-  ]);
+  await pool.query(
+    'INSERT INTO placement_locks (node_id, action_id, acquired_at) VALUES ($1, $2, 1)',
+    [nodeId, actionId],
+  );
 }

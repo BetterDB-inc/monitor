@@ -45,7 +45,9 @@ export interface KindSupportFacts {
 
 export function sharedSupportIssues(facts: SharedSupportFacts): ActionSupportIssue[] {
   if (!facts.connected) {
-    return [{ reason: 'not_connected', detail: 'The monitor has not connected to this database yet.' }];
+    return [
+      { reason: 'not_connected', detail: 'The monitor has not connected to this database yet.' },
+    ];
   }
   const issues: ActionSupportIssue[] = [];
   if (facts.managedProvider) {
@@ -57,7 +59,8 @@ export function sharedSupportIssues(facts: SharedSupportFacts): ActionSupportIss
   if (facts.agent) {
     issues.push({
       reason: 'agent_connection',
-      detail: 'The monitor reaches this database through a read-only agent, so it cannot send changes.',
+      detail:
+        'The monitor reaches this database through a read-only agent, so it cannot send changes.',
     });
   }
   if (facts.memoryStorage) {
@@ -79,7 +82,8 @@ export function judgeActionSupport(
     if (!shared.signIn && !kind.anonymousApprove) {
       issues.push({
         reason: 'no_sign_in',
-        detail: 'This kind needs a signed-in admin to approve it; this install runs without sign-in.',
+        detail:
+          'This kind needs a signed-in admin to approve it; this install runs without sign-in.',
       });
     }
     issues.push(...kind.issues);

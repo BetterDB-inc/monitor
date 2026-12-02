@@ -58,7 +58,10 @@ export function actionGate(input: {
   }
   const { clusterState, allNodesReachable } = handler.gateChecks;
   if (clusterState && facts.clusterStateOk === false) {
-    blockers.push({ kind: 'cluster_state', detail: 'CLUSTER INFO does not report cluster_state:ok.' });
+    blockers.push({
+      kind: 'cluster_state',
+      detail: 'CLUSTER INFO does not report cluster_state:ok.',
+    });
   }
   if (allNodesReachable) {
     for (const nodeId of action.nodeIds) {

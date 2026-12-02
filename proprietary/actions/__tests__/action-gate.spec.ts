@@ -85,7 +85,10 @@ describe('actionGate', () => {
   });
 
   it('blocks on cluster state and unreachable nodes only when the kind checks them', () => {
-    const bad = facts({ clusterStateOk: false, nodes: { n1: { reachable: false }, n2: { reachable: true } } });
+    const bad = facts({
+      clusterStateOk: false,
+      nodes: { n1: { reachable: false }, n2: { reachable: true } },
+    });
     expect(kinds(gate({ facts: bad }))).toEqual(['cluster_state', 'unhealthy_node']);
     expect(gate({ facts: bad, handler: checksOff }).allowed).toBe(true);
   });

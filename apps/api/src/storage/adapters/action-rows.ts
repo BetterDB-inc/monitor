@@ -98,7 +98,8 @@ function fromColumn(kind: ColumnKind, value: unknown): unknown {
     return typeof value === 'string' ? JSON.parse(value) : value;
   }
   if (kind === 'number') return Number(value);
-  if (kind === 'nullableNumber') return value === null || value === undefined ? null : Number(value);
+  if (kind === 'nullableNumber')
+    return value === null || value === undefined ? null : Number(value);
   if (kind === 'nullableText') return value ?? null;
   return value;
 }
