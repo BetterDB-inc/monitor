@@ -403,6 +403,7 @@ Webhooks (Pro tier, `node` block as on other cluster alerts):
 | --- | --- | --- |
 | `placement.action.proposed` | An Approve-mode proposal is created | 3 |
 | `placement.action.started` | The first step starts | 3 |
+| `placement.action.stopped` | A started action ends `failed`, `aborted` or `expired`, listing each step's state and the slots moved. The rows below cover a verified or rolled-back end, not a move that stops partway | 3 |
 | `placement.action.completed` | Verified `pass`, `ineffective` or `inconclusive` | 4 |
 | `placement.action.rolled_back` | A `worse` verdict's rollback done, failed or blocked; guard abort | 4 |
 | `placement.mode.changed` | Including the automatic drop from Auto to Approve, and Auto pausing on a foreign job | 5 |

@@ -140,6 +140,12 @@ export interface SlotMovePort {
   slotMoveStarted(connectionId: string): void;
   slotMoveEnded(connectionId: string): void;
   sampleOf(connectionId: string): ShardLoadSample | null;
+  /**
+   * An action that started a step ended without finishing it all: failed,
+   * aborted or expired. Called once, by the runner whose write ended it, with
+   * the steps as they ended. Optional, as a port with nothing to tell skips it.
+   */
+  placementActionStopped?(action: PlacementAction, steps: readonly PlacementStep[]): void;
   placementActionStarted(
     connectionId: string,
     action: PlacementAction,
@@ -1393,7 +1399,20 @@ export class PlacementRunner implements SlotMoveFollower {
     );
     if (!ended) return this.reread(left.entry);
     await this.closeEvents(ended);
+    this.reportStopped(ended, left.entry.steps);
     return this.withAction(left.entry, ended);
+  }
+
+  // Pairs with placement.action.started, which follows the first step that runs:
+  // an action that never ran a step stopped nothing, and its caller already has
+  // the answer (a refused or blocked start).
+  private reportStopped(action: PlacementAction, steps: readonly PlacementStep[]): void {
+    if (!steps.some((step) => step.startedAt !== null)) return;
+    try {
+      this.port.placementActionStopped?.(action, steps);
+    } catch (err) {
+      this.warn(`Could not report the end of placement action ${action.id}: ${errorText(err)}`);
+    }
   }
 
   private async patchStep(

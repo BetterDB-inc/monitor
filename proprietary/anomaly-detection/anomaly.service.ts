@@ -1275,6 +1275,13 @@ export class AnomalyService
   private outboxDraining = false;
   private readonly anomalyContexts = new WeakMap<AnomalyEvent, ConnectionContext>();
   private readonly eventReaders = new WeakMap<ConnectionContext, string>();
+  // Where a placement action was filed when its first step was sent, by action id.
+  // The registry drops a removed connection before the runner ends its open
+  // actions, so placement.action.stopped cannot always read it again.
+  private readonly placementFiled = new Map<
+    string,
+    { connectionId: string; host: string; port: number; node?: ServedClusterNodeRef }
+  >();
   private readonly latchHolders = new Map<string, string>();
   private readonly anomalySaveHooks = new WeakMap<AnomalyEvent, () => void>();
   private readonly saveTails = new Map<string, Promise<void>>();
@@ -12814,6 +12821,11 @@ export class AnomalyService
     const base = this.buildConnectionContext(connectionId);
     if (!base) return null;
     const ctx = this.clusterEventContext(base);
+    this.placementFiled.set(action.id, {
+      connectionId: ctx.connectionId,
+      host: ctx.host,
+      port: ctx.port,
+    });
     const { moves, slots, sourceAddr, sentence } = placementMovesOf(action);
     const message = `Moving ${sentence}`;
     const event: AnomalyEvent = {
@@ -12838,6 +12850,9 @@ export class AnomalyService
     };
     this.anomalySaveHooks.set(event, () => {
       if (event.resolved) return;
+      const served = this.webhookNodeOf(event);
+      const filed = this.placementFiled.get(action.id);
+      if (filed && served.node) filed.node = served.node;
       this.webhookEventsProService
         ?.dispatchPlacementActionStarted({
           actionId: action.id,
@@ -12851,7 +12866,7 @@ export class AnomalyService
           timestamp: event.timestamp,
           instance: { host: ctx.host, port: ctx.port },
           connectionId: ctx.connectionId,
-          ...this.webhookNodeOf(event),
+          ...served,
         })
         .catch((err) => {
           this.logger.error('Failed to dispatch placement.action.started webhook', err);
@@ -12952,6 +12967,82 @@ export class AnomalyService
     }
     for (const event of stored) ids.add(event.id);
     for (const id of ids) await this.resolveAnomalyOutcome(id);
+    // A stopped action is still reported after this, and drops its own entry.
+    if (action.state !== 'failed' && action.state !== 'aborted' && action.state !== 'expired') {
+      this.placementFiled.delete(action.id);
+    }
+  }
+
+  placementActionStopped(action: PlacementAction, steps: readonly PlacementStep[]): void {
+    const filed = this.placementFiled.get(action.id);
+    this.placementFiled.delete(action.id);
+    if (action.state !== 'failed' && action.state !== 'aborted' && action.state !== 'expired') return;
+    const state = action.state;
+    const plan = action.plan as Partial<RebalancePlan> | null;
+    const sourceAddr = plan?.projection?.find((row) => row.role === 'source')?.nodeAddr;
+    // The connection can be gone already: the registry drops it before the runner
+    // ends the actions it had open. Then use where the action was filed at its
+    // start, or, after a restart, the hot shard's address.
+    const base = this.buildConnectionContext(action.connectionId);
+    const live = base ? this.clusterEventContext(base) : undefined;
+    const fromSource = sourceAddr ? splitHostPort(sourceAddr) : null;
+    const where = live ?? filed ?? (fromSource ? { ...fromSource, connectionId: action.connectionId } : null);
+    if (!where) return;
+    const node =
+      (live ? this.servedNodeOf(live.connectionId, { nodeId: action.sourceShardId }).node : undefined) ??
+      filed?.node;
+    const slotsIn = (ranges: ReadonlyArray<readonly [number, number]>) =>
+      ranges.reduce((total, [start, end]) => total + end - start + 1, 0);
+    const ordered = [...steps].sort((a, b) => a.index - b.index);
+    const moves = ordered.map((step) => ({
+      targetShardId: step.targetShardId,
+      targetAddr: step.targetAddr,
+      slots: slotsIn(step.ranges),
+      state: step.state,
+      ...(step.job?.message ? { message: step.job.message } : {}),
+    }));
+    const slots = moves.reduce((total, move) => total + move.slots, 0);
+    const slotsMoved = moves
+      .filter((move) => move.state === 'done')
+      .reduce((total, move) => total + move.slots, 0);
+    // A step can still run when its action ends (the connection was removed), so
+    // its slots may yet move. A cancelled step that never ran was not sent.
+    const outcomeOf = (step: PlacementStep) => {
+      if (step.state === 'done') return 'moved';
+      if (step.state === 'failed') return 'failed';
+      if (step.state === 'sending' || step.state === 'running') return 'still running';
+      return step.startedAt !== null ? 'cancelled' : 'not sent';
+    };
+    const stepsText = ordered
+      .map((step, index) => `${moves[index].slots} to ${step.targetAddr} ${outcomeOf(step)}`)
+      .join(', ');
+    const verb = { failed: 'failed', aborted: 'was cancelled', expired: 'expired' }[state];
+    const reason = action.message && action.message !== 'Cancelled.' ? ` ${action.message}` : '';
+    const message =
+      `Slot move off ${sourceAddr ?? action.sourceShardId} ${verb} after moving ${slotsMoved} of ${slots} slots: ` +
+      `${stepsText}.${reason}`;
+    this.webhookEventsProService
+      ?.dispatchPlacementActionStopped({
+        actionId: action.id,
+        kind: action.kind,
+        mode: action.modeAtCreation,
+        approvedBy: action.approvedBy?.source ?? null,
+        state,
+        reason: action.message,
+        sourceShardId: action.sourceShardId,
+        moves,
+        slots,
+        slotsMoved,
+        message,
+        startedAt: action.startedAt,
+        timestamp: action.endedAt ?? Date.now(),
+        instance: { host: where.host, port: where.port },
+        connectionId: where.connectionId,
+        ...(node ? { node } : {}),
+      })
+      .catch((err) => {
+        this.logger.error('Failed to dispatch placement.action.stopped webhook', err);
+      });
   }
 
   private async followRebalanceRunsOnPoll(
