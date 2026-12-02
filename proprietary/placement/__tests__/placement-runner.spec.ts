@@ -4883,6 +4883,7 @@ describe('PlacementRunner', () => {
 
       it('ends rollback_blocked when the gate keeps the rollback from starting for 30 minutes', async () => {
         await start();
+        ownedBySrc([[20, 100]]);
         port.pings.set('t1', 80);
         one.setGate(async () => SLOW_GATE);
         await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
@@ -4899,6 +4900,7 @@ describe('PlacementRunner', () => {
 
       it('ends a cancelled rollback that waits at the gate rollback_failed, and its original with it', async () => {
         await start();
+        ownedBySrc([[20, 100]]);
         port.pings.set('t1', 80);
         one.setGate(async () => SLOW_GATE);
         await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
@@ -4920,6 +4922,7 @@ describe('PlacementRunner', () => {
 
       it('rolls back a worse move in the round that judged it when keeping the PING clients fails', async () => {
         await start();
+        ownedBySrc([[20, 100]]);
         port.keepPingClients = () => {
           throw new Error('discovery is gone');
         };
@@ -4935,6 +4938,7 @@ describe('PlacementRunner', () => {
 
       it('announces nothing from a gate cancel that lost its write to another runner', async () => {
         await start();
+        ownedBySrc([[20, 100]]);
         port.pings.set('t1', 80);
         one.setGate(async () => SLOW_GATE);
         await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
@@ -5028,6 +5032,64 @@ describe('PlacementRunner', () => {
         expect(action.state).toBe('rollback_failed');
         expect(action.message).toBe(steps[1].job?.message);
         expect((await stored()).state).toBe('rollback_failed');
+      });
+
+      it('moves back only the slots still on their targets', async () => {
+        await start();
+        ownedBySrc([[20, 100]]);
+        port.nodes = port.nodes.map((each) =>
+          each.id === 't2'
+            ? {
+                ...each,
+                slots: each.slots.map((range) =>
+                  range[0] === 10 && range[1] === 19 ? [10, 14] : range,
+                ),
+              }
+            : each.id === 't3'
+              ? { ...each, slots: [...each.slots, [15, 19]] }
+              : each,
+        );
+        port.pings.set('t1', 80);
+
+        await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+        expect(
+          (await rollback()).steps.map(({ sourceNodeId, ranges }) => ({ sourceNodeId, ranges })),
+        ).toEqual([
+          { sourceNodeId: 't1', ranges: [[0, 9]] },
+          { sourceNodeId: 't2', ranges: [[10, 14]] },
+        ]);
+      });
+
+      it('creates no rollback while the cluster cannot be read, and creates it once it can', async () => {
+        await start();
+        ownedBySrc([[20, 100]]);
+        port.pings.set('t1', 80);
+        const read = port.readSlotMoves.bind(port);
+        let unreadable = true;
+        port.readSlotMoves = async (connectionId?: string) => {
+          if (
+            unreadable &&
+            (await store.getPlacementAction('action-1'))?.action.state === 'rolling_back'
+          ) {
+            throw new Error('The cluster is down.');
+          }
+          return read(connectionId);
+        };
+
+        await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+        expect((await stored()).state).toBe('rolling_back');
+        expect(await store.getPlacementAction('action-2')).toBeNull();
+
+        unreadable = false;
+        now += READ_MS;
+        await one.tick();
+
+        expect((await rollback()).action).toMatchObject({
+          rollbackOf: 'action-1',
+          state: 'running',
+        });
       });
 
       it('creates the rollback on a later tick when storing it failed', async () => {

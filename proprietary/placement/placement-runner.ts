@@ -1651,7 +1651,14 @@ export class PlacementRunner implements SlotMoveFollower {
       if (TERMINAL_ACTION.has(rollback.action.state)) await this.endRolledBack(rollback.action);
       return this.entryOf(seedId, action.id);
     }
-    const steps = rollbackStepsOf(id, action, entry.steps);
+    let slots: SlotMoveRead;
+    try {
+      slots = await this.port.readSlotMoves(seedId);
+    } catch (err) {
+      this.warn(`Could not read the cluster to roll back ${action.id}: ${errorText(err)}`);
+      return entry;
+    }
+    const steps = rollbackStepsOf(id, action, entry.steps, ownerIn(slots.nodes));
     if (steps.length === 0) return this.end(entry, 'failed', NOTHING_TO_ROLL_BACK);
     const rollback = rollbackActionOf(
       id,

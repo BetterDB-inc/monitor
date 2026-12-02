@@ -108,8 +108,10 @@ const finished = (): PlacementStep[] =>
   );
 
 describe('rollbackStepsOf', () => {
+  const onTargets = (slot: number) => (slot < 10 || slot >= 40 ? 't1' : 't2');
+
   it('moves the ranges of each finished step back from its target to the source', () => {
-    const steps = rollbackStepsOf('r1', action(), finished());
+    const steps = rollbackStepsOf('r1', action(), finished(), onTargets);
 
     expect(steps).toHaveLength(2);
     expect(steps[0]).toMatchObject({
@@ -144,7 +146,7 @@ describe('rollbackStepsOf', () => {
 
   it('copies the ranges, so a rollback step never shares them with the step it undoes', () => {
     const original = finished();
-    const [step] = rollbackStepsOf('r1', action(), original);
+    const [step] = rollbackStepsOf('r1', action(), original, onTargets);
 
     step.ranges[0][0] = 99;
 
@@ -154,7 +156,33 @@ describe('rollbackStepsOf', () => {
   it('has nothing to move back when no step finished', () => {
     const none = finished().map((step) => ({ ...step, state: 'failed' as const }));
 
-    expect(rollbackStepsOf('r1', action(), none)).toEqual([]);
+    expect(rollbackStepsOf('r1', action(), none, onTargets)).toEqual([]);
+  });
+
+  it('moves back only the slots still on the target, split into ranges', () => {
+    const partly = (slot: number) => (slot <= 4 || slot === 41 ? 'src' : onTargets(slot));
+
+    const [first, second] = rollbackStepsOf('r1', action(), finished(), partly);
+
+    expect(first.ranges).toEqual([
+      [5, 9],
+      [40, 40],
+    ]);
+    expect(second.ranges).toEqual([[10, 14]]);
+  });
+
+  it('leaves out the slots another node owns now', () => {
+    const third = (slot: number) =>
+      slot === 7 || (slot >= 10 && slot < 40) ? 't3' : onTargets(slot);
+
+    const steps = rollbackStepsOf('r1', action(), finished(), third);
+
+    expect(steps).toHaveLength(1);
+    expect(steps[0].ranges).toEqual([
+      [0, 6],
+      [8, 9],
+      [40, 41],
+    ]);
   });
 });
 

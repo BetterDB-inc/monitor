@@ -25,23 +25,25 @@ const sourceAddrOf = (action: PlacementAction) =>
     (shard) => shard.shardId === action.sourceShardId,
   )?.nodeAddr ?? action.sourceShardId;
 
-const stillMoved = (
+function stillMoved(
   step: PlacementStep,
-  ownerOf: ((slot: number) => string | undefined) | null,
-): Array<[number, number]> =>
-  step.ranges
-    .filter(
-      ([start, end]) =>
-        ownerOf === null ||
-        slotsOf([[start, end]]).some((slot) => ownerOf(slot) !== step.sourceNodeId),
-    )
-    .map(([start, end]) => [start, end]);
+  ownerOf: (slot: number) => string | undefined,
+): Array<[number, number]> {
+  const ranges: Array<[number, number]> = [];
+  for (const slot of slotsOf(step.ranges)) {
+    if (ownerOf(slot) !== step.targetNodeId) continue;
+    const last = ranges.at(-1);
+    if (last && last[1] === slot - 1) last[1] = slot;
+    else ranges.push([slot, slot]);
+  }
+  return ranges;
+}
 
 export function rollbackStepsOf(
   rollbackId: string,
   action: PlacementAction,
   steps: readonly PlacementStep[],
-  ownerOf: ((slot: number) => string | undefined) | null = null,
+  ownerOf: (slot: number) => string | undefined,
 ): PlacementStep[] {
   const sourceAddr = sourceAddrOf(action);
   return steps
