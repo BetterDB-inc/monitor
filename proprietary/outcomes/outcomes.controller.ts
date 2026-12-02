@@ -117,7 +117,7 @@ export class OutcomesController {
   ): Promise<OutcomePage> {
     const params = parseListQuery(query);
     const page = await answered(() => this.outcomes.list(connectionId, params));
-    if (this.workspace?.enabled === false || request.actor?.role === 'admin') return page;
+    if (this.workspace?.mode === 'disabled' || request.actor?.role === 'admin') return page;
     return { ...page, items: page.items.map(withoutEmail) };
   }
 

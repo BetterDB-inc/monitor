@@ -10,6 +10,7 @@ import type {
   StoragePort,
   StoredBulkDeleteAudit,
 } from '@app/common/interfaces/storage-port.interface';
+import type { ConnectionRegistry } from '@app/connections/connection-registry.service';
 import { PlacementOutcomeSource } from '../sources/placement-outcome.source';
 import { CacheProposalOutcomeSource } from '../sources/cache-proposal-outcome.source';
 import { BulkDeleteOutcomeSource } from '../sources/bulk-delete-outcome.source';
@@ -96,6 +97,31 @@ describe('PlacementOutcomeSource', () => {
       ['a2', 'reverted'],
       ['early', 'improved'],
     ]);
+  });
+
+  it('reads the actions of a cluster member from its seed', async () => {
+    const storage = placementStorage([]);
+    const registry = {
+      getConfig: jest.fn(() => ({ membership: { seedId: 'seed' } })),
+    };
+    const source = new PlacementOutcomeSource(
+      storage as unknown as StoragePort,
+      registry as unknown as ConnectionRegistry,
+    );
+    await source.read('member', NOW - DAY, NOW);
+    expect(registry.getConfig).toHaveBeenCalledWith('member');
+    expect(storage.listPlacementActions.mock.calls[0][0]).toBe('seed');
+  });
+
+  it('reads a seed or unknown connection by its own id', async () => {
+    const storage = placementStorage([]);
+    const registry = { getConfig: jest.fn(() => null) };
+    const source = new PlacementOutcomeSource(
+      storage as unknown as StoragePort,
+      registry as unknown as ConnectionRegistry,
+    );
+    await source.read('c1', NOW - DAY, NOW);
+    expect(storage.listPlacementActions.mock.calls[0][0]).toBe('c1');
   });
 
   it('stops at the cap and says it was truncated', async () => {

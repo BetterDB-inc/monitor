@@ -33,12 +33,9 @@ interface OutcomeRead {
   failures: string[];
 }
 
-const ERROR_MAX = 200;
+const READ_FAILED = 'The stored history could not be read';
 
-function errorText(err: unknown): string {
-  const text = (err instanceof Error ? err.message : String(err)).split('\n')[0];
-  return text.length > ERROR_MAX ? `${text.slice(0, ERROR_MAX)}…` : text;
-}
+const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 export function outcomeWindow(from: number | undefined, to: number | undefined, now: number): OutcomeWindow {
   const end = to ?? now;
@@ -111,11 +108,16 @@ export class OutcomesService {
     }
     const connections = await this.storage.getConnections();
     const records: Pick<OutcomeRecord, 'kind' | 'verdict'>[] = [];
+    const seen = new Set<string>();
     const failures: string[] = [];
     let sources: OutcomeSourceStatus[] | null = null;
     for (const connection of connections) {
       const read = await this.read(connection.id, window, now);
-      records.push(...read.records.map(({ kind, verdict }) => ({ kind, verdict })));
+      for (const { id, kind, verdict } of read.records) {
+        if (seen.has(id)) continue;
+        seen.add(id);
+        records.push({ kind, verdict });
+      }
       failures.push(...read.failures);
       sources = sources
         ? sources.map((status, index) => mergedStatus(status, read.sources[index]))
@@ -155,9 +157,8 @@ export class OutcomesService {
     const sources = this.sources.map((source, index): OutcomeSourceStatus => {
       const result = settled[index];
       if (result.status === 'rejected') {
-        const error = errorText(result.reason);
-        failures.push(`${source.source} of connection ${connectionId}: ${error}`);
-        return { source: source.source, available: true, truncated: false, error };
+        failures.push(`${source.source} of connection ${connectionId}: ${errorText(result.reason)}`);
+        return { source: source.source, available: true, truncated: false, error: READ_FAILED };
       }
       records.push(
         ...result.value.records.filter(

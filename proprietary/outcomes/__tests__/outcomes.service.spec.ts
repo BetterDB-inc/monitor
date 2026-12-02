@@ -207,9 +207,10 @@ describe('OutcomesService.list', () => {
       source: 'placement',
       available: true,
       truncated: false,
-      error: 'database is locked',
+      error: 'The stored history could not be read',
     });
     expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toContain('database is locked');
   });
 
   it('carries the truncation flag', async () => {
@@ -288,6 +289,16 @@ describe('OutcomesService.summary', () => {
     expect(summary.sources[1]).toMatchObject({ source: 'cache_proposal', truncated: false });
   });
 
+  it('counts a record read through two connections once', async () => {
+    const { service, placement } = setup({ connections: ['seed', 'member'] });
+    const move = record('placement', 'p1', NOW - 1, 'slot_move', 'improved', 'seed');
+    placement.read.mockResolvedValue({ records: [move], truncated: false });
+
+    const summary = await service.summary('all', null, undefined, undefined, NOW);
+
+    expect(summary).toMatchObject({ connections: 2, total: 1 });
+  });
+
   it('reports the sources when there are no connections', async () => {
     const { service } = setup({ connections: [], features: [Feature.BULK_DELETE] });
     const summary = await service.summary('all', null, undefined, undefined, NOW);
@@ -301,7 +312,7 @@ describe('OutcomesService.summary', () => {
     bulk.read.mockRejectedValueOnce(new Error('boom'));
     jest.spyOn(service['logger'], 'warn').mockImplementation(() => undefined);
     const summary = await service.summary('all', null, undefined, undefined, NOW);
-    expect(summary.sources[2]).toMatchObject({ error: 'boom' });
+    expect(summary.sources[2]).toMatchObject({ error: 'The stored history could not be read' });
   });
 
   it('rejects a connection scope without a connection', async () => {

@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { StorageModule } from '@app/storage/storage.module';
+import { ConnectionsModule } from '@app/connections/connections.module';
 import { LicenseModule } from '@proprietary/licenses/license.module';
 import { OutcomesController } from './outcomes.controller';
 import { OutcomesService } from './outcomes.service';
@@ -11,7 +12,7 @@ import { BulkDeleteOutcomeSource } from './sources/bulk-delete-outcome.source';
 const SOURCE_CLASSES = [PlacementOutcomeSource, CacheProposalOutcomeSource, BulkDeleteOutcomeSource];
 
 @Module({
-  imports: [StorageModule, LicenseModule],
+  imports: [StorageModule, ConnectionsModule, LicenseModule],
   controllers: [OutcomesController],
   providers: [
     ...SOURCE_CLASSES,

@@ -38,14 +38,14 @@ const page = (): OutcomePage => ({
 
 const actor = (role: Actor['role']) => ({ actor: { role } as Actor });
 
-function setup(enabled = true) {
+function setup(mode: WorkspaceConfig['mode'] = 'self-hosted') {
   const service = {
     list: jest.fn(async () => page()),
     summary: jest.fn(async () => ({ total: 0 })),
   };
   const controller = new OutcomesController(
     service as unknown as OutcomesService,
-    { enabled } as WorkspaceConfig,
+    { mode, enabled: mode === 'self-hosted' } as WorkspaceConfig,
   );
   return { service, controller };
 }
@@ -123,6 +123,12 @@ describe('OutcomesController.list', () => {
     expect(result.items[0].actor?.email).toBeNull();
   });
 
+  it('removes actor emails for a cloud member', async () => {
+    const { controller } = setup('cloud');
+    const result = await controller.list('c1', {}, actor('member'));
+    expect(result.items[0].actor?.email).toBeNull();
+  });
+
   it('keeps actor emails for an admin', async () => {
     const { controller } = setup();
     const result = await controller.list('c1', {}, actor('admin'));
@@ -130,7 +136,7 @@ describe('OutcomesController.list', () => {
   });
 
   it('keeps actor emails with sign-in disabled', async () => {
-    const { controller } = setup(false);
+    const { controller } = setup('disabled');
     const result = await controller.list('c1', {}, { actor: null });
     expect(result.items).toEqual(page().items);
   });

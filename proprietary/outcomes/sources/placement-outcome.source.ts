@@ -1,4 +1,4 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Optional } from '@nestjs/common';
 import {
   Feature,
   OUTCOME_SOURCE_CAP,
@@ -6,6 +6,7 @@ import {
   type PlacementAction,
 } from '@betterdb/shared';
 import type { StoragePort } from '@app/common/interfaces/storage-port.interface';
+import { ConnectionRegistry } from '@app/connections/connection-registry.service';
 import type { OutcomeSource, OutcomeSourceRead } from '../outcome-source';
 import { placementOutcomeOf, type PlacementRollbackRead } from './placement-outcome.mapper';
 
@@ -19,15 +20,19 @@ export class PlacementOutcomeSource implements OutcomeSource {
   readonly source = 'placement' as const;
   readonly feature = Feature.ANOMALY_DETECTION;
 
-  constructor(@Inject('STORAGE_CLIENT') private readonly storage: StoragePort) {}
+  constructor(
+    @Inject('STORAGE_CLIENT') private readonly storage: StoragePort,
+    @Optional() private readonly registry?: ConnectionRegistry,
+  ) {}
 
   async read(connectionId: string, from: number, to: number): Promise<OutcomeSourceRead> {
     const rollbacks = new Map<string, PlacementRollbackRead>();
     const originals: PlacementAction[] = [];
     let cursor: string | undefined;
     let truncated = false;
+    const seedId = this.registry?.getConfig(connectionId)?.membership?.seedId ?? connectionId;
     do {
-      const page = await this.storage.listPlacementActions(connectionId, {
+      const page = await this.storage.listPlacementActions(seedId, {
         startedOnly: true,
         from: Math.max(0, from - CREATED_BEFORE_START_MS),
         to: to + ROLLBACK_AFTER_START_MS,
