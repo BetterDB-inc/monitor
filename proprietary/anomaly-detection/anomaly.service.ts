@@ -12561,8 +12561,17 @@ export class AnomalyService
         rebalance: detail && this.withExecution(connectionId, detail, false).rebalance,
       };
     };
+    const missing = (): RebalanceRunResult => {
+      if (!this.clusterDiscovery || !this.dialsDataNodes(connectionId)) {
+        return { status: 'blocked', blockedBy: 'not_dialed' };
+      }
+      if (this.slotMigrationRunning(connectionId, false)) {
+        return { status: 'blocked', blockedBy: 'migration_running' };
+      }
+      return changed('no_plan');
+    };
     const cached = this.hotShardRebalance.get(connectionId)?.get(signature)?.verdict;
-    if (cached?.kind !== 'plan') return changed('no_plan');
+    if (cached?.kind !== 'plan') return missing();
     let plan = cached;
     const blockedBy = this.rebalanceExecution(connectionId, plan, false).blockedBy;
     if (blockedBy) return { status: 'blocked', blockedBy };
@@ -12594,7 +12603,7 @@ export class AnomalyService
     }
     const latest = this.hotShardRebalance.get(connectionId)?.get(signature)?.verdict;
     if (latest !== cached) {
-      if (latest?.kind !== 'plan') return changed('no_plan');
+      if (latest?.kind !== 'plan') return missing();
       const remade =
         matches(latest) &&
         latest.support === plan.support &&
@@ -12965,11 +12974,16 @@ export class AnomalyService
       executionBlocker(plan, {
         enabled: this.slotMigrationEnabled(),
         dialed: !!this.clusterDiscovery && this.dialsDataNodes(connectionId),
-        migrationRunning:
-          (this.slotMoveFollower?.actionOpen(connectionId, countStarting) ?? false) ||
-          this.slotMigrationsListed.has(connectionId),
+        migrationRunning: this.slotMigrationRunning(connectionId, countStarting),
       }) ?? this.refusedRebalancePlans.get(plan);
     return blockedBy ? { available: false, blockedBy } : { available: true };
+  }
+
+  private slotMigrationRunning(connectionId: string, countStarting: boolean): boolean {
+    return (
+      (this.slotMoveFollower?.actionOpen(connectionId, countStarting) ?? false) ||
+      this.slotMigrationsListed.has(connectionId)
+    );
   }
 
   private withExecution(

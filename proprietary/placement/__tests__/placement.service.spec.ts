@@ -2737,4 +2737,34 @@ describe('PlacementService in Approve mode', () => {
     expect(await storage.listOpenPlacementActions()).toEqual([proposal]);
     expect(anomaly.placementActionProposed).toHaveBeenCalledTimes(1);
   });
+
+  it('keeps a proposal while the plans are gone and ends it once its source owns no slots', async () => {
+    const { service, storage, anomaly, runner, feed, shardLoad } = await approving();
+    const now = Date.now();
+    await service.settingsOf('seed');
+    feed('seed', now - 30 * 60_000, now);
+    anomaly.placementPlans.mockReturnValue([proposalPlan()]);
+    const [[tick]] = runner.setProposer.mock.calls as unknown as Array<[() => Promise<void>]>;
+    await tick();
+    const [proposal] = await storage.listOpenPlacementActions();
+
+    anomaly.placementPlans.mockReturnValue([]);
+    await tick();
+    expect(await storage.listOpenPlacementActions()).toEqual([proposal]);
+
+    shardLoad.getLatest.mockReturnValue({
+      ...sample,
+      timestamp: Date.now(),
+      shards: sample.shards.map((shard) =>
+        shard.nodeId === 'a' ? { ...shard, nodeId: 'a2', address: 'a2:7000' } : shard,
+      ),
+    });
+    await tick();
+
+    expect(await storage.listOpenPlacementActions()).toEqual([]);
+    expect((await storage.getPlacementAction(proposal.id))?.action).toMatchObject({
+      state: 'expired',
+      message: 'No current plan includes these moves.',
+    });
+  });
 });

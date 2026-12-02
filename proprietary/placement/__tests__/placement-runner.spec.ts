@@ -23,6 +23,7 @@ import {
 } from '../placement-steps';
 import { SYSTEM_PLACEMENT_ACTOR } from '../placement-actor';
 import { PLACEMENT_BUDGET_USED } from '../placement-gate';
+import { PLACEMENT_HTTP_STATUS } from '../placement-http';
 
 const START = Date.UTC(2026, 10, 29, 12, 0);
 const MINUTE = 60_000;
@@ -3648,7 +3649,50 @@ describe('PlacementRunner', () => {
       expect(port.sends).toEqual([]);
     });
 
-    it.each(['no_plan', 'slots_moved', 'source_unhealthy', 'target_unhealthy', 'policy_excludes'])(
+    it('keeps a proposal open when this monitor holds no plan for its hot shard yet', async () => {
+      const id = await propose();
+      jest
+        .spyOn(port, 'prepareSlotMove')
+        .mockResolvedValue({ status: 'changed', reason: 'no_plan' } as never);
+
+      const result = await runner().approve(id, confirmed(), ACTOR, 'ui', POLICY);
+
+      expect(result).toEqual({
+        status: 'blocked',
+        blockedBy: 'gate',
+        blockers: [
+          {
+            kind: 'unknown',
+            scope: 'source',
+            detail:
+              'This monitor has no plan for the hot shard yet, so the proposal stays open. Try again in a minute.',
+          },
+        ],
+      });
+      expect(PLACEMENT_HTTP_STATUS[result.status]).toBe(403);
+      const read = await store.getPlacementAction(id);
+      expect(read?.action.state).toBe('proposed');
+      expect(read?.steps.every((step) => step.state === 'planned')).toBe(true);
+      expect(port.sends).toEqual([]);
+    });
+
+    it('keeps a proposal open while another approved proposal runs', async () => {
+      const first = await propose('src');
+      const second = await propose('src2');
+      const made = runner();
+      expect((await made.approve(first, confirmed(), ACTOR, 'ui', POLICY)).status).toBe('started');
+      jest
+        .spyOn(port, 'prepareSlotMove')
+        .mockResolvedValue({ status: 'blocked', blockedBy: 'migration_running' } as never);
+
+      const result = await made.approve(second, confirmed('src2'), ACTOR, 'ui', POLICY);
+
+      expect(result).toEqual({ status: 'blocked', blockedBy: 'migration_running' });
+      expect(PLACEMENT_HTTP_STATUS[result.status]).toBe(403);
+      expect((await store.getPlacementAction(second))?.action.state).toBe('proposed');
+    });
+
+    it.each(['slots_moved', 'source_unhealthy', 'target_unhealthy', 'policy_excludes'])(
       'expires a proposal whose plan the recheck drops with %s',
       async (reason) => {
         const id = await propose();

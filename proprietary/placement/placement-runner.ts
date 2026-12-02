@@ -271,6 +271,12 @@ const GATE_NOT_READY = closedGate('The safety checks are not ready yet.');
 const GATE_UNREADABLE = closedGate('Could not run the safety checks.');
 const CLUSTER_UNREADABLE = closedGate('Could not read the cluster.');
 const NODE_HELD = 'Another placement action holds a node of this plan.';
+const NO_PLAN_HERE: PlacementBlocker = {
+  kind: 'unknown',
+  scope: 'source',
+  detail:
+    'This monitor has no plan for the hot shard yet, so the proposal stays open. Try again in a minute.',
+};
 const CANCELLED = 'Cancelled.';
 const START_STATUS: Record<SlotMoveCall['status'], number> = {
   sent: 200,
@@ -830,6 +836,9 @@ export class PlacementRunner implements SlotMoveFollower {
       const prepared = await this.port.prepareSlotMove(seedId, proposal.sourceShardId, confirmed, {
         part: true,
       });
+      if (prepared.status === 'changed' && prepared.reason === 'no_plan') {
+        return { status: 'blocked', blockedBy: 'gate', blockers: [NO_PLAN_HERE] };
+      }
       if (prepared.status === 'changed') {
         await expirePlacementProposal(
           this.store,

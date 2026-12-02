@@ -88,11 +88,14 @@ function setup() {
     paused: false,
   };
   let bytesPerKey: number | null = 50;
+  const owners: { ids: string[] | null } = { ids: null };
   const proposed: Array<{ action: PlacementAction; steps: PlacementStep[] }> = [];
   const proposer = new PlacementProposer({
+    monitorId: 'monitor-1',
     store,
     plansOf: (seedId) => plans.get(seedId) ?? [],
     triggerOf: (_seedId, shardId) => triggers.get(shardId) ?? null,
+    slotOwnersOf: () => owners.ids,
     policyOf: async () => policy,
     budgetOf: async () => budget,
     bytesPerKeyOf: async () => bytesPerKey,
@@ -109,6 +112,7 @@ function setup() {
     budget,
     policy,
     proposed,
+    owners,
     advance: (ms: number) => (now += ms),
     clock: () => now,
     setBytesPerKey: (value: number | null) => (bytesPerKey = value),
@@ -534,7 +538,10 @@ describe('PlacementProposer', () => {
     ['was excluded', (t: ReturnType<typeof setup>) => t.setSettings({ excludedShardIds: ['src'] })],
     [
       'failed over to a new primary',
-      (t: ReturnType<typeof setup>) => t.plans.set('seed', [plan('src-new')]),
+      (t: ReturnType<typeof setup>) => {
+        t.plans.set('seed', [plan('src-new')]);
+        t.owners.ids = ['src-new', 't1', 't2', 'quiet'];
+      },
     ],
   ])('expires its proposal once the source %s', async (_change, change) => {
     const t = setup();
@@ -572,6 +579,83 @@ describe('PlacementProposer', () => {
 
     expect((await t.open()).map((action) => action.id)).toEqual(['p1']);
     expect(t.proposed).toHaveLength(1);
+  });
+
+  it.each([
+    ['the slot owners are unknown', null],
+    ['the source still owns slots', ['src', 't1', 't2', 'quiet']],
+  ])('keeps its proposal while it holds no plan for the source and %s', async (_when, ids) => {
+    const t = setup();
+    await t.proposer.proposeFor('seed');
+
+    t.plans.set('seed', [plan('src2', ['t3'])]);
+    t.owners.ids = ids;
+    t.advance(30_000);
+    await t.proposer.proposeFor('seed');
+
+    expect((await t.open()).map((action) => action.id)).toEqual(['p1']);
+    expect(await t.store.getPlacementAction('p1')).toMatchObject({
+      action: { state: 'proposed' },
+      steps: [{ state: 'planned' }, { state: 'planned' }],
+    });
+  });
+
+  it('keeps a proposal while approving another one clears the plans, until they return', async () => {
+    const t = setup();
+    t.plans.set('seed', [plan('src'), plan('src2', ['t3', 't4'])]);
+    t.triggers.set('src2', over());
+    await t.proposer.proposeFor('seed');
+    expect((await t.open()).map((action) => action.id)).toEqual(['p1', 'p2']);
+
+    await t.store.transitionPlacementAction('p1', ['proposed'], {
+      state: 'approved',
+      approvedAt: t.clock(),
+    });
+    t.plans.set('seed', []);
+    t.advance(30_000);
+    await t.proposer.proposeFor('seed');
+    expect((await t.open()).map((action) => action.id)).toEqual(['p2']);
+
+    t.plans.set('seed', [plan('src2', ['t3', 't4'])]);
+    t.advance(30_000);
+    await t.proposer.proposeFor('seed');
+
+    expect((await t.open()).map((action) => action.id)).toEqual(['p2']);
+    expect(t.proposed.map(({ action }) => action.id)).toEqual(['p1', 'p2']);
+  });
+
+  it('keeps its proposals after a restart until the plans return', async () => {
+    const t = setup();
+    t.plans.set('seed', [plan('src'), plan('src2', ['t3', 't4'])]);
+    t.triggers.set('src2', over());
+    await t.proposer.proposeFor('seed');
+
+    const restarted = new PlacementProposer({
+      monitorId: 'monitor-1',
+      store: t.store,
+      plansOf: (seedId) => t.plans.get(seedId) ?? [],
+      triggerOf: () => over('short_history'),
+      policyOf: async () => t.policy,
+      budgetOf: async () => t.budget,
+      bytesPerKeyOf: async () => 50,
+      knows: () => true,
+      proposed: (action, steps) => t.proposed.push({ action, steps }),
+      now: t.clock,
+      newId: () => 'after-restart',
+    });
+    t.plans.set('seed', []);
+    for (let pass = 0; pass < 4; pass += 1) {
+      t.advance(30_000);
+      await restarted.proposeFor('seed');
+    }
+    expect((await t.open()).map((action) => action.id)).toEqual(['p1', 'p2']);
+
+    t.plans.set('seed', [plan('src'), plan('src2', ['t3', 't4'])]);
+    t.advance(30_000);
+    await restarted.proposeFor('seed');
+
+    expect((await t.open()).map((action) => action.id)).toEqual(['p1', 'p2']);
+    expect(t.proposed).toHaveLength(2);
   });
 
   it('frees the hour for another shard once its proposal matches no plan', async () => {
@@ -837,6 +921,7 @@ describe('PlacementProposer', () => {
       store: t.store,
       plansOf: plans,
       triggerOf: () => over(),
+      slotOwnersOf: () => t.owners.ids,
       policyOf: async () => t.policy,
       budgetOf: async () => ({ jobsUsed: 0, bytesUsed: 0 }),
       bytesPerKeyOf,
@@ -917,6 +1002,7 @@ describe('PlacementProposer', () => {
     await monitor(t, () => [plan()], 'a', undefined, 'monitor-1').proposeFor('seed');
 
     const restarted = monitor(t, () => [plan('src-new')], 'b', undefined, 'monitor-1');
+    t.owners.ids = ['src-new', 't1', 't2', 'quiet'];
     t.advance(30_000);
     await restarted.proposeFor('seed');
 

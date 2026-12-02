@@ -6023,11 +6023,73 @@ describe('AnomalyService', () => {
               ['CLUSTER', 'MIGRATESLOTS', 'SLOTSRANGE', '100', '107', 'NODE', 'b0000000'],
             ]);
             expect(rebalance()).toMatchObject({ kind: 'no_plan', reason: 'migration_running' });
-            expect(await runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toMatchObject({
-              status: 'changed',
-              reason: 'no_plan',
+            expect(await runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toEqual({
+              status: 'blocked',
+              blockedBy: 'migration_running',
             });
             expect(calls).toHaveLength(1);
+          });
+
+          const storeProposal = (id: string, sourceShardId: string, moves: ConfirmedMove[]) =>
+            store.createPlacementAction(
+              {
+                id,
+                connectionId: 'conn-a',
+                clusterNodes: [sourceShardId, ...moves.map((move) => move.targetShardId)],
+                kind: 'spread',
+                state: 'proposed',
+                modeAtCreation: 'approve',
+                plan: { sourceShardId, moves },
+                settingsSnapshot: defaultPlacementSettings(),
+                policyVersion: 1,
+                gateDecisions: [],
+                approvedBy: null,
+                loadBefore: null,
+                loadProjected: null,
+                loadMeasured: null,
+                verdict: null,
+                sourceShardId,
+                rollbackOf: null,
+                rolledBackBy: null,
+                createdAt: Date.now(),
+                approvedAt: null,
+                startedAt: null,
+                endedAt: null,
+                verifiedAt: null,
+                anomalyEventIds: [],
+                message: null,
+              },
+              [],
+            );
+          const approve = (id: string, moves: ConfirmedMove[]) =>
+            runner.approve(id, moves, { ...ADMIN, via: 'session', tokenId: null }, 'ui', POLICY);
+
+          it('answers migration_running to the approval of another proposal while a run holds the plans, and keeps it', async () => {
+            enable();
+            await planned();
+            const other = [{ targetShardId: 'c0000000', ranges: [[10, 11]] as Array<[number, number]> }];
+            await storeProposal('other', 'b0000000', other);
+            expect((await runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).status).toBe('started');
+
+            expect(await approve('other', other)).toEqual({
+              status: 'blocked',
+              blockedBy: 'migration_running',
+            });
+            expect((await store.getPlacementAction('other'))?.action.state).toBe('proposed');
+          });
+
+          it('keeps a proposal whose approval lands on a monitor without its plan', async () => {
+            enable();
+            const { calls } = dialRun();
+            await storeProposal('elsewhere', 'a0000000', MOVES);
+
+            expect(await approve('elsewhere', MOVES)).toMatchObject({
+              status: 'blocked',
+              blockedBy: 'gate',
+              blockers: [{ kind: 'unknown', scope: 'source' }],
+            });
+            expect((await store.getPlacementAction('elsewhere'))?.action.state).toBe('proposed');
+            expect(calls).toEqual([]);
           });
 
           it('sizes the moves of a hot shard with no keys at 0 bytes', async () => {

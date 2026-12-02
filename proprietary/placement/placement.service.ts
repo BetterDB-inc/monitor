@@ -299,6 +299,10 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       store: this.storage,
       plansOf: (seedId) => this.anomaly.placementPlans(seedId),
       triggerOf: (seedId, shardId) => this.triggerOf(seedId, shardId),
+      slotOwnersOf: (seedId) =>
+        this.freshSample(seedId)
+          ?.shards.filter((shard) => shard.slotCount > 0)
+          .map((shard) => shard.nodeId) ?? null,
       policyOf: async (seedId) => {
         const policy = await this.readPolicy(seedId);
         const read = settingsReadOf(policy);

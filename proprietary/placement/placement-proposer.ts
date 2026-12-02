@@ -49,6 +49,7 @@ export interface PlacementProposerDeps {
   store: PlacementProposerStore;
   plansOf: (seedId: string) => RebalancePlan[];
   triggerOf: (seedId: string, shardId: string) => PlacementTriggerRead | null;
+  slotOwnersOf?: (seedId: string) => readonly string[] | null;
   policyOf: (seedId: string) => Promise<PlacementProposalPolicy>;
   budgetOf: (seedId: string) => Promise<{ jobsUsed: number; bytesUsed: number }>;
   bytesPerKeyOf: (seedId: string, shardId: string) => Promise<number | null>;
@@ -222,17 +223,12 @@ export class PlacementProposer {
         (plan) =>
           !busy.has(plan.sourceShardId) && !settings.excludedShardIds.includes(plan.sourceShardId),
       );
-    const triggers = new Map(
-      eligible.map((plan) => [
-        plan.sourceShardId,
-        this.deps.triggerOf(seedId, plan.sourceShardId)?.state ?? 'short_history',
-      ]),
+    const wanted = eligible.filter(
+      (plan) => this.deps.triggerOf(seedId, plan.sourceShardId)?.state === 'over',
     );
-    const wanted = eligible.filter((plan) => triggers.get(plan.sourceShardId) === 'over');
+    const owners = this.deps.slotOwnersOf?.(seedId) ?? null;
     for (const action of [...open]) {
-      if (!this.owns(action)) continue;
-      const trigger = triggers.get(action.sourceShardId);
-      if (trigger !== undefined && trigger !== 'under') continue;
+      if (!this.owns(action) || !this.planGone(seedId, action, settings, owners)) continue;
       if (await this.expire(action, PLACEMENT_PROPOSAL_UNMATCHED))
         open.splice(open.indexOf(action), 1);
     }
@@ -272,6 +268,18 @@ export class PlacementProposer {
       const steps = await this.create(seedId, sized.plan, sized.bytesPerKey, policy, now);
       if (steps) held.set(plan.sourceShardId, useOf(steps));
     }
+  }
+
+  private planGone(
+    seedId: string,
+    action: PlacementAction,
+    settings: PlacementSettings,
+    owners: readonly string[] | null,
+  ): boolean {
+    const source = action.sourceShardId;
+    if (settings.excludedShardIds.includes(source)) return true;
+    if (this.deps.triggerOf(seedId, source)?.state === 'under') return true;
+    return owners !== null && owners.length > 0 && !owners.includes(source);
   }
 
   private async heldBy(
