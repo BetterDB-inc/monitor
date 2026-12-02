@@ -13,6 +13,12 @@ export interface OutcomeSummaryQuery extends Omit<OutcomeSummaryParams, 'from' |
   rangeMs: number;
 }
 
+interface NextOutcomePage {
+  cursor: string;
+  from: number;
+  to: number;
+}
+
 function windowOf(rangeMs: number): { from: number; to: number } {
   const to = Date.now();
   return { from: Math.max(0, to - rangeMs), to };
@@ -29,14 +35,19 @@ export function useOutcomes({ rangeMs, ...params }: OutcomeQuery) {
   const connectionId = currentConnection?.id ?? null;
   return useInfiniteQuery<OutcomePage>({
     queryKey: outcomesQueryKey(connectionId, { rangeMs, ...params }),
-    queryFn: ({ pageParam, signal }) =>
-      listOutcomes(
+    queryFn: ({ pageParam, signal }) => {
+      const next = pageParam as NextOutcomePage | null;
+      return listOutcomes(
         connectionId as string,
-        { ...windowOf(rangeMs), ...params, cursor: (pageParam as string | null) ?? undefined },
+        next
+          ? { from: next.from, to: next.to, ...params, cursor: next.cursor }
+          : { ...windowOf(rangeMs), ...params },
         signal,
-      ),
+      );
+    },
     initialPageParam: null,
-    getNextPageParam: (last) => last.nextCursor,
+    getNextPageParam: (last): NextOutcomePage | null =>
+      last.nextCursor ? { cursor: last.nextCursor, from: last.from, to: last.to } : null,
     enabled: !!connectionId,
     staleTime: STALE_MS,
   });

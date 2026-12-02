@@ -311,7 +311,7 @@ describe('Outcomes page', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Load more' }));
 
     expect(await screen.findByText('Second move')).toBeTruthy();
-    expect(listOutcomes.mock.calls[1][1]).toMatchObject({ cursor: 'next-1' });
+    expect(listOutcomes.mock.calls[1][1]).toMatchObject({ cursor: 'next-1', from: 0, to: 1 });
     expect(listOutcomes.mock.calls[0][1].cursor).toBeUndefined();
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Load more' })).toBeNull());
   });

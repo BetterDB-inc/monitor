@@ -26,7 +26,12 @@ const ROLLBACK_STATES: readonly PlacementActionState[] = [
 ];
 
 type StoredVerdict = Pick<PlacementVerdict, 'verdict' | 'reason'> &
-  Partial<Pick<PlacementVerdict, 'nodeRatioBefore' | 'projectedNodeRatio' | 'measuredNodeRatio'>>;
+  Partial<
+    Pick<
+      PlacementVerdict,
+      'nodeRatioBefore' | 'projectedNodeRatio' | 'measuredNodeRatio' | 'actualDrop'
+    >
+  >;
 
 export type PlacementRollbackRead = Pick<PlacementAction, 'id' | 'state'>;
 
@@ -49,12 +54,15 @@ function metricOf(stored: StoredVerdict | null): OutcomeMetric | null {
   ) {
     return null;
   }
+  const unmeasured =
+    stored.verdict === 'inconclusive' ||
+    (stored.verdict === 'worse' && stored.measuredNodeRatio === 0 && stored.actualDrop === 0);
   return {
     label: 'Hot shard node CPU, times the median',
     unit: 'x median',
     before: stored.nodeRatioBefore,
     projected: stored.projectedNodeRatio,
-    measured: stored.measuredNodeRatio,
+    measured: unmeasured ? null : stored.measuredNodeRatio,
     lowerIsBetter: true,
   };
 }
@@ -123,6 +131,7 @@ function judged(
     case 'failed':
       return { verdict: 'failed', detail: message ?? 'The move failed.' };
     case 'aborted':
+    case 'expired':
       return { verdict: 'failed', detail: message ?? 'The move was stopped before it finished.' };
     default:
       return { verdict: 'pending', detail: message ?? 'In progress.' };
@@ -149,7 +158,7 @@ export function placementOutcomeOf(
   rollback: PlacementRollbackRead | null = null,
 ): OutcomeRecord | null {
   if (action.kind === 'rollback' || action.startedAt === null) return null;
-  if (action.state === 'rejected' || action.state === 'expired') return null;
+  if (action.state === 'rejected') return null;
   const stored = storedVerdictOf(action.verdict);
   const { verdict, detail } = withRollback(action, rollback, judged(action, stored));
   return {

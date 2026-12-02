@@ -124,9 +124,41 @@ describe('placementOutcomeOf', () => {
     expect(record).toMatchObject({ verdict: outcome, detail });
   });
 
-  it.each<PlacementActionState>(['rejected', 'expired'])('skips a %s action', (state) => {
+  it.each<PlacementActionState>(['rejected', 'expired'])('skips a %s action that never started', (state) => {
     expect(placementOutcomeOf(action({ state, startedAt: null }))).toBeNull();
-    expect(placementOutcomeOf(action({ state }))).toBeNull();
+  });
+
+  it('fails a move that started and then expired', () => {
+    expect(
+      placementOutcomeOf(action({ state: 'expired', message: 'Another placement action used the hourly migration budget first.' })),
+    ).toMatchObject({
+      verdict: 'failed',
+      detail: 'Another placement action used the hourly migration budget first.',
+    });
+  });
+
+  it('has no measured ratio for an inconclusive verdict, which stores 0 in its place', () => {
+    const stored = verdict({
+      verdict: 'inconclusive',
+      reason: 'no_samples',
+      actualDrop: 0,
+      measuredNodeRatio: 0,
+    });
+    expect(placementOutcomeOf(action({ state: 'inconclusive', verdict: stored }))?.metric).toMatchObject({
+      before: 2.4,
+      projected: 1.3,
+      measured: null,
+    });
+  });
+
+  it('has no measured ratio for a move judged worse on PING alone', () => {
+    const stored = verdict({ verdict: 'worse', actualDrop: 0, measuredNodeRatio: 0 });
+    expect(placementOutcomeOf(action({ state: 'rolled_back', verdict: stored }))?.metric?.measured).toBeNull();
+  });
+
+  it('keeps the measured ratio of a move judged worse on node CPU', () => {
+    const stored = verdict({ verdict: 'worse', actualDrop: 0.1, measuredNodeRatio: 2.3 });
+    expect(placementOutcomeOf(action({ state: 'succeeded', verdict: stored }))?.metric?.measured).toBe(2.3);
   });
 
   it('uses the stored message as the detail', () => {
