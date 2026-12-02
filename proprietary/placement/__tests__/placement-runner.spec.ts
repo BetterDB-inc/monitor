@@ -4637,6 +4637,22 @@ describe('PlacementRunner', () => {
       expect(action.verdict).toMatchObject({ verdict: 'pass', worse: [] });
     });
 
+    it('cannot judge a move whose target is no longer listed, and does not roll it back', async () => {
+      await start();
+      port.pings.set('t1', 'unlisted');
+
+      await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+      const action = await stored();
+      expect(action.state).toBe('inconclusive');
+      expect(action.verdict).toMatchObject({
+        verdict: 'inconclusive',
+        reason: 'node_unlisted',
+        worse: [],
+      });
+      expect(await store.getPlacementAction('action-2')).toBeNull();
+    });
+
     it('counts a verify PING that timed out as failed', async () => {
       await start({ autoRollback: false });
       port.pings.set('t1', null);

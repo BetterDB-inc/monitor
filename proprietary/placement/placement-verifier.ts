@@ -14,6 +14,7 @@ export interface VerifyMoveSample {
   at: number;
   nodeCpu: Record<string, number>;
   pingP50Ms: Record<string, number | null>;
+  unlisted?: readonly string[];
 }
 
 export interface VerifiedMove {
@@ -47,6 +48,7 @@ const ratioTo = (value: number, of: number) => (of > 0 ? value / of : 0);
 function windowMedians(samples: VerifyMoveSample[], nodes: string[]) {
   const nodeCpu: Record<string, number> = {};
   const ping: Record<string, { ms: number; failed: boolean } | null> = {};
+  const unlisted = new Set<string>();
   for (const node of nodes) {
     const cpu = samples
       .map((sample) => sample.nodeCpu[node])
@@ -63,8 +65,10 @@ function windowMedians(samples: VerifyMoveSample[], nodes: string[]) {
             ms: median(rtt.map((value) => value ?? PLACEMENT_GUARD_PING_TIMEOUT_MS)),
             failed: failed * 2 > rtt.length,
           };
+    const gone = samples.filter((sample) => sample.unlisted?.includes(node)).length;
+    if (gone * 2 > rtt.length + gone) unlisted.add(node);
   }
-  return { nodeCpu, ping };
+  return { nodeCpu, ping, unlisted };
 }
 
 export function verifyMove(input: VerifyMoveInput): PlacementVerdict {
@@ -114,12 +118,20 @@ export function verifyMove(input: VerifyMoveInput): PlacementVerdict {
   }
 
   const inMove = new Set([...sources, ...targets]);
+  if ([...inMove].some((node) => window.unlisted.has(node))) {
+    return { ...measured, verdict: 'inconclusive', worse: [], reason: 'node_unlisted' };
+  }
+
   const worse: PlacementWorseNode[] = [];
   const limit = settings.nodeCpuLimitUsecPerSecond;
+  let unread = false;
   for (const node of targets) {
     const now = window.nodeCpu[node];
     const before = nodeBefore[node];
-    if (now === undefined || before === undefined) continue;
+    if (now === undefined || before === undefined) {
+      unread = true;
+      continue;
+    }
     if (now > limit && !(before > limit)) {
       worse.push({ nodeId: node, rule: 'node_cpu_limit', value: now, limit });
     }
@@ -152,6 +164,7 @@ export function verifyMove(input: VerifyMoveInput): PlacementVerdict {
   }
 
   if (worse.length > 0) return { ...measured, verdict: 'worse', worse };
+  if (unread) return { ...measured, verdict: 'inconclusive', worse: [], reason: 'no_samples' };
 
   const outside = measuredPrimaries.filter((node) => !inMove.has(node));
   const reference = outside.length > 0 ? outside : measuredPrimaries;

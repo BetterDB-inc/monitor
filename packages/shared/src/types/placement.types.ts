@@ -346,7 +346,7 @@ export interface PlacementVerdict {
   measuredNodeRatio: number;
   worse: PlacementWorseNode[];
   carried: PlacementCarried[];
-  reason?: 'no_samples' | 'cluster_moved';
+  reason?: 'no_samples' | 'cluster_moved' | 'node_unlisted';
   windowMinutes?: number;
 }
 

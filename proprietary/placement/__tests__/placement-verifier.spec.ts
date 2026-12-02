@@ -472,14 +472,62 @@ describe('verifyMove', () => {
     expect(verdict.reason).toBe('no_samples');
   });
 
-  it('does not call a target worse on CPU when it had no reading before the move', () => {
+  it('cannot judge a move whose target had no CPU reading before it, even over the node CPU limit', () => {
     const { t1: _t1, ...others } = nodeBefore;
 
     const verdict = verifyMove(
       input({ nodeBefore: others, samples: windowOf({ ...projected, t1: 850_000 }) }),
     );
 
-    expect(verdict.verdict).not.toBe('worse');
+    expect(verdict.verdict).toBe('inconclusive');
+    expect(verdict.reason).toBe('no_samples');
     expect(verdict.worse).toEqual([]);
+  });
+
+  it('cannot judge a move whose target has no CPU reading in the window', () => {
+    const { t2: _t2, ...others } = projected;
+
+    const verdict = verifyMove(input({ samples: windowOf(others) }));
+
+    expect(verdict.verdict).toBe('inconclusive');
+    expect(verdict.reason).toBe('no_samples');
+  });
+
+  it('still calls a move worse on PING when a target had no CPU reading before it', () => {
+    const { t1: _t1, ...others } = nodeBefore;
+
+    const verdict = verifyMove(
+      input({ nodeBefore: others, samples: windowOf(projected, { ...pingBefore, t2: 80 }) }),
+    );
+
+    expect(verdict.verdict).toBe('worse');
+    expect(verdict.worse).toEqual([{ nodeId: 't2', rule: 'ping', value: 80, limit: 50 }]);
+  });
+
+  describe('a node of the move that is no longer listed', () => {
+    const { t1: _t1, ...listed } = pingBefore;
+    const unlistedFor = (rounds: number) =>
+      windowOf({ ...projected, t1: 850_000 }).map((sample, index) =>
+        index < rounds
+          ? { ...sample, pingP50Ms: listed, unlisted: ['t1'] }
+          : { ...sample, pingP50Ms: pingBefore },
+      );
+
+    it('cannot judge the move when the node was unlisted in most of the window', () => {
+      const verdict = verifyMove(input({ samples: unlistedFor(6) }));
+
+      expect(verdict.verdict).toBe('inconclusive');
+      expect(verdict.reason).toBe('node_unlisted');
+      expect(verdict.worse).toEqual([]);
+    });
+
+    it('does not count an unlisted round as a slow PING', () => {
+      const verdict = verifyMove(input({ samples: unlistedFor(4) }));
+
+      expect(verdict.worse).toEqual([
+        { nodeId: 't1', rule: 'node_cpu_limit', value: 850_000, limit: expect.any(Number) },
+        expect.objectContaining({ nodeId: 't1', rule: 'trigger_ratio' }),
+      ]);
+    });
   });
 });

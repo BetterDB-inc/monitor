@@ -1919,7 +1919,6 @@ export class PlacementRunner implements SlotMoveFollower {
       nodes.map((nodeId) =>
         this.port
           .pingNode(action.connectionId, nodeId, PLACEMENT_GUARD_PING_TIMEOUT_MS)
-          .then((rtt) => (rtt === 'unlisted' ? null : rtt))
           .catch((): null => null),
       ),
     );
@@ -1930,9 +1929,12 @@ export class PlacementRunner implements SlotMoveFollower {
       pingP50Ms: Object.fromEntries(
         nodes.flatMap((nodeId, index) => {
           const rtt = replies[index];
-          return rtt === 'no_slot' || rtt === 'not_kept' ? [] : [[nodeId, rtt]];
+          return rtt === 'no_slot' || rtt === 'not_kept' || rtt === 'unlisted'
+            ? []
+            : [[nodeId, rtt]];
         }),
       ),
+      unlisted: nodes.filter((_, index) => replies[index] === 'unlisted'),
     });
     this.verifyPings.set(action.id, kept);
   }
