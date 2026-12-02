@@ -242,25 +242,25 @@ export class PlacementProposer {
       } else open.push(action);
     }
     const policy = await this.deps.policyOf(seedId);
+    const { settings } = policy;
+    const nodes = this.deps.clusterNodesOf?.(seedId) ?? [];
+    const owners = this.deps.slotOwnersOf?.(seedId) ?? null;
+    for (const action of [...open]) {
+      const gone = this.owns(action) && this.planGone(seedId, action, settings, nodes, owners);
+      if (gone && (await this.expire(action, gone))) open.splice(open.indexOf(action), 1);
+    }
     if (
       policy.mode !== 'approve' ||
       policy.paused ||
       (policy.invalid && !policy.invalid.exclusionsReadable)
     )
       return;
-    const { settings } = policy;
-    const nodes = this.deps.clusterNodesOf?.(seedId) ?? [];
     const eligible = this.deps
       .plansOf(seedId)
       .filter((plan) => !busy.has(plan.sourceShardId) && !excludes(plan, settings, nodes));
     const wanted = eligible.filter(
       (plan) => this.deps.triggerOf(seedId, plan.sourceShardId)?.state === 'over',
     );
-    const owners = this.deps.slotOwnersOf?.(seedId) ?? null;
-    for (const action of [...open]) {
-      const gone = this.owns(action) && this.planGone(seedId, action, settings, nodes, owners);
-      if (gone && (await this.expire(action, gone))) open.splice(open.indexOf(action), 1);
-    }
     let sent: { jobsUsed: number; bytesUsed: number } | null = null;
     let held: Map<string, { jobsUsed: number; bytesUsed: number }> | null = null;
     let rejected: PlacementAction[] | null = null;

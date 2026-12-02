@@ -380,6 +380,34 @@ describe('PlacementProposer', () => {
     expect(await t.open()).toEqual([]);
   });
 
+  it.each([
+    ['slot moves are paused', (t: ReturnType<typeof setup>) => (t.policy.paused = true)],
+    ['Approve is briefly unavailable', (t: ReturnType<typeof setup>) => t.setMode('recommend')],
+    [
+      'the policy is invalid',
+      (t: ReturnType<typeof setup>) =>
+        (t.policy.invalid = { problems: ['unreadable'], exclusionsReadable: false }),
+    ],
+  ])('expires its proposal whose hot shard cooled while %s', async (_while, hold) => {
+    const t = setup();
+    await t.proposer.proposeFor('seed');
+    hold(t);
+
+    t.advance(30_000);
+    await t.proposer.proposeFor('seed');
+    expect((await t.open()).map((action) => action.id)).toEqual(['p1']);
+
+    t.triggers.set('src', over('under'));
+    t.advance(30_000);
+    await t.proposer.proposeFor('seed');
+
+    expect((await t.store.getPlacementAction('p1'))?.action).toMatchObject({
+      state: 'expired',
+      message: 'No current plan includes these moves.',
+    });
+    expect(t.proposed).toHaveLength(1);
+  });
+
   it('proposes nothing when the key sizes of the source cannot be read', async () => {
     const t = setup();
     t.setBytesPerKey(null);
