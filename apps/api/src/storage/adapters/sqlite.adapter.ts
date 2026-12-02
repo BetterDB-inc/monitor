@@ -5051,10 +5051,11 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
            WHERE connection_id = ? AND source_shard_id = ?
              AND state IN (${PLACEMENT_OPEN_STATES.map(() => '?').join(', ')})
            LIMIT 1`,
-        )
-        .get(action.connectionId, action.sourceShardId, ...PLACEMENT_OPEN_STATES);
-      return taken ? null : insertPlacementAction(db, stored, steps);
-    })();
+          )
+          .get(action.connectionId, action.sourceShardId, ...PLACEMENT_OPEN_STATES);
+        return taken ? null : insertPlacementAction(db, stored, steps);
+      })
+      .immediate();
   }
 
   async getPlacementAction(

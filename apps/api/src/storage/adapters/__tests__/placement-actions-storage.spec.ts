@@ -9,6 +9,7 @@ import {
 } from '@betterdb/shared';
 import { Client } from 'pg';
 import { SqliteAdapter } from '../sqlite.adapter';
+import { loadBetterSqlite3 } from '../better-sqlite3-driver';
 import { MemoryAdapter } from '../memory.adapter';
 import { PostgresAdapter } from '../postgres.adapter';
 import { adapters, type AdapterFactory } from './anomaly-storage-adapters';
@@ -1107,5 +1108,57 @@ describe.each([
     ]);
     await storage.createPlacementAction(action('old'), []);
     expect((await storage.getPlacementAction('old'))?.steps).toEqual([]);
+  });
+});
+
+type RawDatabase = { exec: (sql: string) => unknown; close: () => unknown };
+
+const rawLibsql = async (file: string): Promise<RawDatabase> => {
+  const imported = (await import('libsql')) as unknown as {
+    default: new (file: string) => RawDatabase;
+  };
+  return new imported.default(file);
+};
+
+describe.each([
+  [
+    'sqlite',
+    (file: string) => new SqliteAdapter({ filepath: file }),
+    async (file: string): Promise<RawDatabase> => new (await loadBetterSqlite3())(file),
+  ],
+  ['libsql', (file: string) => new SqliteAdapter({ url: `file:${file}` }), rawLibsql],
+])('%s placement proposal write lock', (_name, open, connect) => {
+  afterEach(() => jest.restoreAllMocks());
+
+  it('takes the write lock before it reads whether the source has an open action', async () => {
+    const file = tempDbPath();
+    const storage = open(file) as unknown as StoragePort;
+    await storage.initialize();
+    const other = await connect(file);
+    other.exec('PRAGMA busy_timeout = 0');
+    const db = (storage as unknown as { db: { prepare: (sql: string) => unknown } }).db;
+    const prepare = db.prepare.bind(db);
+    const otherCouldWrite: boolean[] = [];
+    jest.spyOn(db, 'prepare').mockImplementation((sql: string) => {
+      if (sql.includes('SELECT 1 FROM placement_actions')) {
+        try {
+          other.exec('BEGIN IMMEDIATE');
+          other.exec('ROLLBACK');
+          otherCouldWrite.push(true);
+        } catch {
+          otherCouldWrite.push(false);
+        }
+      }
+      return prepare(sql);
+    });
+    try {
+      expect(await storage.createPlacementActionIfNoneOpen(action('p1'), [])).toMatchObject({
+        id: 'p1',
+      });
+      expect(otherCouldWrite).toEqual([false]);
+    } finally {
+      other.close();
+      await storage.close();
+    }
   });
 });
