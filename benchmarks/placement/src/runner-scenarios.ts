@@ -661,7 +661,7 @@ function median(values: readonly number[]): number {
 async function startB1(overheadUsec: number, hold?: HoldStep, shardCount?: number) {
   const model = b1Model(shardCount);
   const created = await bench(model, DEFAULT_PLACEMENT_SETTINGS);
-  created.world.cluster.cpuOverheadUsec = overheadUsec;
+  created.world.cluster.setCpuOverhead(overheadUsec);
   const entry = addRunner(created, { name: 'a', hold });
   await warm(created);
   const source = model.shards[0].nodeId;
@@ -734,7 +734,7 @@ export async function runB5(variant: B5Variant): Promise<ScenarioResult> {
   if (variant === 'ineffective') {
     for (const move of plan?.moves ?? []) {
       for (const [start, end] of move.ranges) {
-        for (let slot = start; slot <= end; slot++) cluster.cpuStaysOn.set(slot, source);
+        for (let slot = start; slot <= end; slot++) cluster.keepCpuOn(slot, source);
       }
     }
   }
@@ -743,7 +743,7 @@ export async function runB5(variant: B5Variant): Promise<ScenarioResult> {
     if (verifyingAt !== null) return;
     if (original(await actionsOf(created.store))?.action.state !== 'verifying') return;
     verifyingAt = now;
-    if (variant === 'worse') cluster.extraCpu.set(firstTarget, B5_EXTRA_USEC);
+    if (variant === 'worse') cluster.setExtraCpu(firstTarget, B5_EXTRA_USEC);
   });
   const all = await actionsOf(created.store);
   const moved = original(all);
@@ -866,7 +866,7 @@ export async function runB6Rollback(): Promise<ScenarioResult> {
   await runFor(created, 30, async (now) => {
     const all = await actionsOf(created.store);
     if (original(all)?.action.state === 'verifying' && !cluster.extraCpu.has(firstTarget)) {
-      cluster.extraCpu.set(firstTarget, B5_EXTRA_USEC);
+      cluster.setExtraCpu(firstTarget, B5_EXTRA_USEC);
     }
     const rollback = all.find(({ action }) => action.kind === 'rollback');
     if (rollback?.steps.some((step) => step.state === 'running')) {

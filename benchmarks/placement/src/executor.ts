@@ -62,9 +62,9 @@ const rangeText = (ranges: ReadonlyArray<readonly [number, number]>) =>
 export class EmulatedCluster {
   readonly jobs: EmulatedJob[] = [];
   readonly pingMs = new Map<string, number>();
-  readonly extraCpu = new Map<string, number>();
-  readonly cpuStaysOn = new Map<number, string>();
-  cpuOverheadUsec = 0;
+  private readonly addedCpu = new Map<string, number>();
+  private readonly cpuStaysOn = new Map<number, string>();
+  private cpuOverheadUsec = 0;
   private readonly owner: string[];
   private readonly nodes: EmulatedNode[];
   private readonly slotRate: number[];
@@ -107,7 +107,7 @@ export class EmulatedCluster {
 
   nodeCpuRates(): Record<string, number> {
     const rates: Record<string, number> = Object.fromEntries(
-      this.nodes.map((node) => [node.id, this.cpuOverheadUsec + (this.extraCpu.get(node.id) ?? 0)]),
+      this.nodes.map((node) => [node.id, this.cpuOverheadUsec + (this.addedCpu.get(node.id) ?? 0)]),
     );
     for (let slot = 0; slot < TOTAL_SLOTS; slot++) {
       rates[this.cpuStaysOn.get(slot) ?? this.owner[slot]] += this.slotRate[slot];
@@ -115,20 +115,40 @@ export class EmulatedCluster {
     return rates;
   }
 
+  get extraCpu(): ReadonlyMap<string, number> {
+    return this.addedCpu;
+  }
+
+  setExtraCpu(nodeId: string, usecPerSecond: number): void {
+    this.accrueCpu();
+    this.addedCpu.set(nodeId, usecPerSecond);
+  }
+
+  keepCpuOn(slot: number, nodeId: string): void {
+    this.accrueCpu();
+    this.cpuStaysOn.set(slot, nodeId);
+  }
+
+  setCpuOverhead(usecPerSecond: number): void {
+    this.accrueCpu();
+    this.cpuOverheadUsec = usecPerSecond;
+  }
+
   nodeCpuSec(): Record<string, number> {
+    this.accrueCpu();
+    this.cpuAt = this.clock.now;
+    return Object.fromEntries(this.nodes.map((node) => [node.id, this.cpuSec.get(node.id) ?? 0]));
+  }
+
+  private accrueCpu(): void {
     const now = this.clock.now;
-    if (this.cpuAt !== null && now > this.cpuAt) {
-      const rates = this.nodeCpuRates();
-      const seconds = (now - this.cpuAt) / 1000;
-      for (const node of this.nodes) {
-        this.cpuSec.set(
-          node.id,
-          (this.cpuSec.get(node.id) ?? 0) + (rates[node.id] * seconds) / 1e6,
-        );
-      }
+    if (this.cpuAt === null || now <= this.cpuAt) return;
+    const rates = this.nodeCpuRates();
+    const seconds = (now - this.cpuAt) / 1000;
+    for (const node of this.nodes) {
+      this.cpuSec.set(node.id, (this.cpuSec.get(node.id) ?? 0) + (rates[node.id] * seconds) / 1e6);
     }
     this.cpuAt = now;
-    return Object.fromEntries(this.nodes.map((node) => [node.id, this.cpuSec.get(node.id) ?? 0]));
   }
 
   bytesOf(ranges: ReadonlyArray<readonly [number, number]>): number {
@@ -149,6 +169,7 @@ export class EmulatedCluster {
   advance(): void {
     for (const job of this.jobs) {
       if (job.state !== 'running' || job.finishAt > this.clock.now) continue;
+      this.accrueCpu();
       for (const [start, end] of job.ranges) {
         for (let slot = start; slot <= end; slot++) this.owner[slot] = job.targetNodeId;
       }
