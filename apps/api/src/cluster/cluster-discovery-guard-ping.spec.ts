@@ -212,6 +212,18 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
     expect(sockets).toHaveLength(2);
   });
 
+  it('keeps the discovered topology when a node accepts the connection but never gets ready', async () => {
+    infoMuted = true;
+    expect(await service.pingNodeAlone(NODE_ID, 'seed', 100, 400)).toBeNull();
+    const discoveries = adapter.getClusterNodes.mock.calls.length;
+
+    expect(await pingUntilDropped()).toBe(true);
+    expect(await service.pingNodeAlone(NODE_ID, 'seed', 100, 400)).toBeNull();
+
+    expect(sockets).toHaveLength(2);
+    expect(adapter.getClusterNodes).toHaveBeenCalledTimes(discoveries);
+  });
+
   it('opens a new client once a PING stays unanswered past the connect budget', async () => {
     expect(await service.pingNodeAlone(NODE_ID, 'seed', 100, 400)).toEqual(expect.any(Number));
     pingMuted = true;

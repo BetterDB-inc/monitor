@@ -27,9 +27,18 @@ export interface DiscoveredNode {
 
 type NodeToDial = Pick<DiscoveredNode, 'id' | 'address' | 'hostname'>;
 
+const PING_UNREACHABLE_CODES = new Set([
+  'ECONNREFUSED',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+]);
+
 interface PingClient {
   client: Valkey;
   ready: Promise<boolean>;
+  unreachable: boolean;
   address: string;
   ownerId: string | undefined;
   inFlight: Promise<unknown> | null;
@@ -997,7 +1006,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     if (!kept || kept === 'unlisted') return kept ?? null;
     if (!(await kept.ready)) {
       this.dropPingClient(key, kept.client);
-      this.markTopologyStale(ownerId);
+      if (kept.unreachable) this.markTopologyStale(ownerId);
       return null;
     }
     if (kept.inFlight) {
@@ -1044,8 +1053,19 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
       retryStrategy: () => null,
       connectTimeout: connectTimeoutMs,
     });
-    client.on('error', () => undefined);
-    const ready = new Promise<boolean>((resolve) => {
+    const opened: PingClient = {
+      client,
+      ready: Promise.resolve(false),
+      unreachable: false,
+      address: address.key,
+      ownerId,
+      inFlight: null,
+      inFlightSince: 0,
+    };
+    client.on('error', (err: NodeJS.ErrnoException) => {
+      if (PING_UNREACHABLE_CODES.has(err.code ?? '')) opened.unreachable = true;
+    });
+    opened.ready = new Promise<boolean>((resolve) => {
       const budget = setTimeout(() => resolve(false), connectTimeoutMs);
       const settle = (connected: boolean) => {
         clearTimeout(budget);
@@ -1056,14 +1076,6 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
         () => settle(false),
       );
     });
-    const opened: PingClient = {
-      client,
-      ready,
-      address: address.key,
-      ownerId,
-      inFlight: null,
-      inFlightSince: 0,
-    };
     this.pingClients.set(key, opened);
     return opened;
   }
