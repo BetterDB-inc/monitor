@@ -80,6 +80,7 @@ const action = (overrides: Partial<PlacementAction> = {}): PlacementAction => ({
     via: 'session',
     tokenId: null,
   },
+  proposedBy: null,
   loadBefore: null,
   loadProjected: null,
   loadMeasured: null,

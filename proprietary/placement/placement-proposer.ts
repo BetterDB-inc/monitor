@@ -24,7 +24,6 @@ import {
   PLACEMENT_PROPOSAL_UNMATCHED,
   stepsOf,
 } from './placement-steps';
-import { monitorOfLoadBefore } from './placement-guard';
 
 export interface PlacementProposalPolicy {
   mode: PlacementMode;
@@ -187,7 +186,7 @@ export class PlacementProposer {
   }
 
   private owns(action: PlacementAction): boolean {
-    return monitorOfLoadBefore(action.loadBefore) === this.monitorId;
+    return action.proposedBy === this.monitorId;
   }
 
   async tick(): Promise<void> {
@@ -382,7 +381,8 @@ export class PlacementProposer {
       policyVersion: policy.version,
       gateDecisions: [],
       approvedBy: null,
-      loadBefore: { monitorId: this.monitorId },
+      proposedBy: this.monitorId,
+      loadBefore: null,
       loadProjected: source ? { projectedRatio: source.after.ratio } : null,
       loadMeasured: null,
       verdict: null,

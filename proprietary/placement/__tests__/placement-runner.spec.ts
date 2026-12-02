@@ -3505,6 +3505,7 @@ describe('PlacementRunner', () => {
           policyVersion: 0,
           gateDecisions: [],
           approvedBy: null,
+          proposedBy: null,
           loadBefore: null,
           loadProjected: { projectedRatio: 1.2 },
           loadMeasured: null,

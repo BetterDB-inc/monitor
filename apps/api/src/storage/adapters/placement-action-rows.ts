@@ -28,6 +28,7 @@ export const PLACEMENT_ACTION_COLUMNS: ColumnMap<PlacementAction> = {
   policyVersion: ['policy_version', 'number'],
   gateDecisions: ['gate_decisions', 'json'],
   approvedBy: ['approved_by', 'json'],
+  proposedBy: ['proposed_by', 'nullableText'],
   loadBefore: ['load_before', 'json'],
   loadProjected: ['load_projected', 'json'],
   loadMeasured: ['load_measured', 'json'],

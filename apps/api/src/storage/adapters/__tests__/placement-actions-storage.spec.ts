@@ -125,6 +125,7 @@ function action(id: string, overrides: Partial<PlacementAction> = {}): Placement
       { at: 1_000, stepIndex: null, result: { allowed: true, blockers: [], warnings: [] } },
     ],
     approvedBy: null,
+    proposedBy: 'monitor-1',
     loadBefore: { n1: 0.9 },
     loadProjected: null,
     loadMeasured: null,
@@ -217,6 +218,18 @@ describe.each([
     expect(read?.action).toEqual(stored);
     expect(read?.steps).toEqual([steps[1], steps[0]]);
     expect(await storage.getPlacementAction('missing')).toBeNull();
+  });
+
+  it('keeps the monitor that proposed an action through its approval', async () => {
+    await storage.createPlacementAction(action('a1'), []);
+
+    const approved = await storage.transitionPlacementAction('a1', ['proposed'], {
+      state: 'approved',
+      loadBefore: { pings: [], monitorId: 'monitor-2' },
+    });
+
+    expect(approved).toMatchObject({ proposedBy: 'monitor-1' });
+    expect((await storage.getPlacementAction('a1'))?.action.proposedBy).toBe('monitor-1');
   });
 
   it('moves an action only from a state it is in', async () => {
@@ -1158,6 +1171,36 @@ describe.each([
       expect(otherCouldWrite).toEqual([false]);
     } finally {
       other.close();
+      await storage.close();
+    }
+  });
+});
+
+describe.each([
+  [
+    'sqlite',
+    (file: string) => new SqliteAdapter({ filepath: file }),
+    async (file: string): Promise<RawDatabase> => new (await loadBetterSqlite3())(file),
+  ],
+  ['libsql', (file: string) => new SqliteAdapter({ url: `file:${file}` }), rawLibsql],
+])('%s placement actions stored before proposals had an owner', (_name, open, connect) => {
+  it('adds the owner column and reads the old rows without one', async () => {
+    const file = tempDbPath();
+    const first = open(file) as unknown as StoragePort;
+    await first.initialize();
+    await first.createPlacementAction(action('old'), []);
+    await first.close();
+    const raw = await connect(file);
+    raw.exec('ALTER TABLE placement_actions DROP COLUMN proposed_by');
+    raw.close();
+
+    const storage = open(file) as unknown as StoragePort;
+    await storage.initialize();
+    try {
+      expect((await storage.getPlacementAction('old'))?.action.proposedBy).toBeNull();
+      await storage.createPlacementAction(action('new'), []);
+      expect((await storage.getPlacementAction('new'))?.action.proposedBy).toBe('monitor-1');
+    } finally {
       await storage.close();
     }
   });

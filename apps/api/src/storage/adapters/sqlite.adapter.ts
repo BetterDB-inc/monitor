@@ -533,6 +533,7 @@ const PLACEMENT_ACTIONS_DDL = `
     policy_version INTEGER NOT NULL,
     gate_decisions TEXT NOT NULL,
     approved_by TEXT,
+    proposed_by TEXT,
     load_before TEXT,
     load_projected TEXT,
     load_measured TEXT,
@@ -2925,6 +2926,12 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     }[];
     if (!placementStepCols.some((c) => c.name === 'claim_order')) {
       this.db.exec('ALTER TABLE placement_steps ADD COLUMN claim_order INTEGER');
+    }
+    const placementActionCols = this.db.prepare('PRAGMA table_info(placement_actions)').all() as {
+      name: string;
+    }[];
+    if (!placementActionCols.some((c) => c.name === 'proposed_by')) {
+      this.db.exec('ALTER TABLE placement_actions ADD COLUMN proposed_by TEXT');
     }
 
     // Idempotent migration for deployments that ran the PR 19 schema before

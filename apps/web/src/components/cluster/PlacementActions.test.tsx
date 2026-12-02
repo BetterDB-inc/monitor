@@ -103,6 +103,7 @@ function action(overrides: Partial<PlacementActionView> = {}): PlacementActionVi
     policyVersion: 2,
     gateDecisions: [],
     approvedBy: null,
+    proposedBy: null,
     loadBefore: null,
     loadProjected: { projectedRatio: 1.2 },
     loadMeasured: null,

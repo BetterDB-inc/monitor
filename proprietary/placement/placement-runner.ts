@@ -734,6 +734,7 @@ export class PlacementRunner implements SlotMoveFollower {
           via: actor.via,
           tokenId: actor.tokenId,
         },
+        proposedBy: null,
         loadBefore: policy.pingBaseline
           ? { pings: policy.pingBaseline, monitorId: this.monitorId }
           : null,

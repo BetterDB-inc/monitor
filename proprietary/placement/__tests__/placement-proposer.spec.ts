@@ -1102,6 +1102,30 @@ describe('PlacementProposer', () => {
     expect((await t.open()).map((action) => action.id)).toEqual(['a2']);
   });
 
+  it('stores the monitor that proposed in its own field and reads ownership from it', async () => {
+    const t = setup();
+    await monitor(t, () => [plan()], 'a', undefined, 'monitor-1').proposeFor('seed');
+    const stored = (await t.store.getPlacementAction('a1'))!.action;
+    expect(stored).toMatchObject({ proposedBy: 'monitor-1', loadBefore: null });
+
+    const other = monitor(t, () => [plan()], 'b', undefined, 'monitor-2');
+    await t.store.createPlacementAction(
+      {
+        ...stored,
+        id: 'foreign',
+        sourceShardId: 'src2',
+        proposedBy: 'monitor-9',
+        loadBefore: { monitorId: 'monitor-2' },
+      },
+      [],
+    );
+    t.owners.ids = ['src', 't1', 't2', 'quiet'];
+    t.advance(30_000);
+    await other.proposeFor('seed');
+
+    expect((await t.open()).map((action) => action.id).sort()).toEqual(['a1', 'foreign']);
+  });
+
   it('expires its own proposal after a restart once the source failed over', async () => {
     const t = setup();
     t.setSettings({ maxMigrationsPerHour: 2 });

@@ -2964,6 +2964,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         policy_version INTEGER NOT NULL,
         gate_decisions TEXT NOT NULL,
         approved_by TEXT,
+        proposed_by TEXT,
         load_before TEXT,
         load_projected TEXT,
         load_measured TEXT,
@@ -3012,6 +3013,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       );
 
       ALTER TABLE placement_steps ADD COLUMN IF NOT EXISTS claim_order BIGINT;
+      ALTER TABLE placement_actions ADD COLUMN IF NOT EXISTS proposed_by TEXT;
 
       CREATE TABLE IF NOT EXISTS placement_locks (
         node_id TEXT PRIMARY KEY,

@@ -330,6 +330,7 @@ export interface PlacementAction {
   policyVersion: number;
   gateDecisions: PlacementGateDecision[];
   approvedBy: PlacementApprover | null;
+  proposedBy: string | null;
   loadBefore: unknown | null;
   loadProjected: unknown | null;
   loadMeasured: unknown | null;
@@ -402,7 +403,9 @@ export interface PlacementActionViewPage {
   nextCursor: string | null;
 }
 
-export type PlacementActionPatch = Partial<Omit<PlacementAction, 'id' | 'connectionId'>> & {
+export type PlacementActionPatch = Partial<
+  Omit<PlacementAction, 'id' | 'connectionId' | 'proposedBy'>
+> & {
   state: PlacementActionState;
 };
 

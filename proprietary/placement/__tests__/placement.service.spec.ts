@@ -2255,6 +2255,7 @@ describe('PlacementService in Approve mode', () => {
       policyVersion: 1,
       gateDecisions: [],
       approvedBy: null,
+      proposedBy: null,
       loadBefore: null,
       loadProjected: { projectedRatio: 1.2 },
       loadMeasured: null,
@@ -2802,7 +2803,8 @@ describe('PlacementService in Approve mode', () => {
       connectionId: 'seed',
       state: 'proposed',
       sourceShardId: 'a',
-      loadBefore: { monitorId: 'monitor-1' },
+      proposedBy: 'monitor-1',
+      loadBefore: null,
     });
     expect(anomaly.bytesPerKeyOf).toHaveBeenCalledWith('seed', 'a');
     expect(anomaly.placementActionProposed).toHaveBeenCalledWith('seed', proposal);
