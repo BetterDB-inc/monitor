@@ -2612,6 +2612,59 @@ describe('PlacementRunner', () => {
         expect(port.sends).toHaveLength(1);
       });
 
+      describe('with one step', () => {
+        beforeAll(() => {
+          targets = ['t1'];
+        });
+        afterAll(() => {
+          targets = null;
+        });
+
+        const stateOf = async () => (await store.getPlacementAction('action-1'))?.action;
+
+        it('verifies an action whose last step finishes under a foreign job and ends it succeeded', async () => {
+          port.report = THEIRS;
+          port.pings.set('t1', 200);
+          await guardFor(6);
+          expect((await stateOf())?.state).toBe('aborted_pending');
+
+          finishStep('t1', [[0, 9]]);
+          now += 10_000;
+          await one.followRuns('seed-a');
+          expect(await stateOf()).toMatchObject({ state: 'verifying', message: null });
+
+          now += 10 * MINUTE;
+          await one.tick();
+
+          const stored = await store.getPlacementAction('action-1');
+          expect(stored?.action.state).toBe('succeeded');
+          expect(stored?.steps.map((step) => step.state)).toEqual(['done']);
+          expect(port.cancels).toEqual([]);
+        });
+
+        it('verifies an action whose last step finishes just before a foreign job holds back the cancel', async () => {
+          port.report = THEIRS;
+          port.pings.set('t1', 200);
+          const transition = store.transitionPlacementAction.bind(store);
+          jest
+            .spyOn(store, 'transitionPlacementAction')
+            .mockImplementation(async (id, from, patch) => {
+              if (patch.state === 'aborted_pending') {
+                await store.updatePlacementStep('action-1', 0, ['running'], {
+                  state: 'done',
+                  endedAt: now,
+                });
+              }
+              return transition(id, from, patch);
+            });
+
+          await guardFor(6);
+
+          expect(port.cancels).toEqual([]);
+          expect(await stateOf()).toMatchObject({ state: 'verifying', message: null });
+        });
+      });
+
       it('lets a person cancel an aborted_pending action once the other job is gone', async () => {
         port.report = THEIRS;
         port.pings.set('t1', 200);

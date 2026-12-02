@@ -1199,6 +1199,7 @@ export class PlacementRunner implements SlotMoveFollower {
     if (action.state !== 'running' && action.state !== 'aborted_pending') return entry;
     if (steps.some((step) => LIVE_STEP.includes(step.state))) return entry;
     if (action.state === 'aborted_pending') {
+      if (steps.every((step) => step.state === 'done')) return this.toVerify(entry);
       return this.end(entry, 'aborted', pendingEndMessage(entry));
     }
     const cancelled = steps.some(
@@ -1247,9 +1248,12 @@ export class PlacementRunner implements SlotMoveFollower {
   private async toVerify(entry: Entry, notSent: string = NOT_SENT.verifying): Promise<Entry> {
     const left = await this.cancelPlanned(entry, notSent);
     if (!left.complete) return this.reread(left.entry);
-    const verifying = await this.store.transitionPlacementAction(entry.action.id, ['running'], {
-      state: 'verifying',
-    });
+    const pending = entry.action.state === 'aborted_pending';
+    const verifying = await this.store.transitionPlacementAction(
+      entry.action.id,
+      [pending ? 'aborted_pending' : 'running'],
+      { state: 'verifying', ...(pending ? { message: null } : {}) },
+    );
     if (!verifying) return this.reread(left.entry);
     return this.verify(this.withAction(left.entry, verifying), this.now());
   }
@@ -1719,7 +1723,9 @@ export class PlacementRunner implements SlotMoveFollower {
       await this.reread(current);
       return true;
     }
-    await this.cancelPlanned(this.withAction(current, pending), NOT_SENT.aborted);
+    const dropped = await this.cancelPlanned(this.withAction(current, pending), NOT_SENT.aborted);
+    const after = await this.reread(dropped.entry);
+    if (after.steps.every((each) => each.state === 'done')) await this.toVerify(after);
     return true;
   }
 
