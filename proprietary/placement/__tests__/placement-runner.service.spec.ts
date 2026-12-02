@@ -38,7 +38,7 @@ describe('PlacementRunnerService', () => {
     expect(tick).toHaveBeenCalledTimes(1);
   });
 
-  it('runs the guard every second until the module stops', async () => {
+  it('runs the guard and the loop-delay histogram only while a step is guarded', async () => {
     jest.useFakeTimers();
     const storage = new MemoryAdapter();
     await storage.initialize();
@@ -47,19 +47,37 @@ describe('PlacementRunnerService', () => {
     jest.spyOn(runner, 'recover').mockResolvedValue(undefined);
     jest.spyOn(runner, 'tick').mockResolvedValue(undefined);
     const guard = jest.spyOn(runner, 'guard').mockResolvedValue(undefined);
+    const histogram = (
+      runner as unknown as { loopDelay: { enable: () => boolean; disable: () => boolean } }
+    ).loopDelay;
+    const enable = jest.spyOn(histogram, 'enable');
+    const disable = jest.spyOn(histogram, 'disable');
+    const guarding = (on: boolean) =>
+      (runner as unknown as { onGuarded: (each: boolean) => void }).onGuarded(on);
 
     await runner.onModuleInit();
-    jest.advanceTimersByTime(PLACEMENT_GUARD_PING_MS - 1);
+    jest.advanceTimersByTime(PLACEMENT_GUARD_PING_MS * 3);
     expect(guard).not.toHaveBeenCalled();
-    jest.advanceTimersByTime(1);
-    expect(guard).toHaveBeenCalledTimes(1);
-    jest.advanceTimersByTime(PLACEMENT_GUARD_PING_MS * 2);
+    expect(enable).not.toHaveBeenCalled();
+
+    guarding(true);
+    expect(enable).toHaveBeenCalledTimes(1);
+    jest.advanceTimersByTime(PLACEMENT_GUARD_PING_MS * 3);
     expect(guard).toHaveBeenCalledTimes(3);
 
+    guarding(false);
+    expect(disable).toHaveBeenCalledTimes(1);
+    expect(guard).toHaveBeenCalledTimes(4);
+    jest.advanceTimersByTime(PLACEMENT_GUARD_PING_MS * 3);
+    expect(guard).toHaveBeenCalledTimes(4);
+
+    guarding(true);
+    jest.advanceTimersByTime(PLACEMENT_GUARD_PING_MS);
+    expect(guard).toHaveBeenCalledTimes(5);
     await runner.onModuleDestroy();
     jest.advanceTimersByTime(PLACEMENT_GUARD_PING_MS * 3);
 
-    expect(guard).toHaveBeenCalledTimes(3);
+    expect(guard).toHaveBeenCalledTimes(5);
   });
 
   it('writes the audit rows of the runner to the activity log', async () => {

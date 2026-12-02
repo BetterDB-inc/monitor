@@ -196,6 +196,7 @@ export interface PlacementRunnerDeps {
   loopDelayMs?: () => number | Promise<number>;
   monitorId?: string;
   clock?: () => number;
+  onGuarded?: (guarded: boolean) => void;
 }
 
 export type PlacementCancelResult =
@@ -322,6 +323,8 @@ export class PlacementRunner implements SlotMoveFollower {
   private readonly loopDelayMs: () => number | Promise<number>;
   private readonly monitorId: string;
   private readonly clock: () => number;
+  private readonly onGuarded: (guarded: boolean) => void;
+  private guardedNow = false;
   private gate: PlacementStepGate | null = null;
   private policyOf: PlacementPolicyOf | null = null;
   private readonly guardSettings = new Map<string, PlacementSettings>();
@@ -361,6 +364,27 @@ export class PlacementRunner implements SlotMoveFollower {
     this.loopDelayMs = deps.loopDelayMs ?? (() => 0);
     this.monitorId = deps.monitorId ?? crypto.randomUUID();
     this.clock = deps.clock ?? (() => performance.now());
+    this.onGuarded = deps.onGuarded ?? (() => {});
+  }
+
+  private watchedSteps(): { entry: Entry; step: PlacementStep }[] {
+    return [...this.cache].flatMap(([seedId, entries]) =>
+      this.removed.has(seedId)
+        ? []
+        : [...entries.values()].flatMap((entry) => {
+            const step = entry.steps.find(
+              (each) => each.state === 'running' && each.cancelAcceptedAt === null,
+            );
+            return entry.action.state === 'running' && step ? [{ entry, step }] : [];
+          }),
+    );
+  }
+
+  private noteGuarded(): void {
+    const guarded = this.watchedSteps().length > 0;
+    if (guarded === this.guardedNow) return;
+    this.guardedNow = guarded;
+    this.onGuarded(guarded);
   }
 
   private record(
@@ -477,6 +501,7 @@ export class PlacementRunner implements SlotMoveFollower {
     const entries = this.cache.get(seedId) ?? new Map<string, Entry>();
     entries.set(entry.action.id, entry);
     this.cache.set(seedId, entries);
+    this.noteGuarded();
     return entry;
   }
 
@@ -488,6 +513,7 @@ export class PlacementRunner implements SlotMoveFollower {
       }
       if (entries.size === 0) this.cache.delete(seedId);
     }
+    this.noteGuarded();
     for (const id of this.started) {
       if (![...this.cache.values()].some((entries) => entries.has(id))) this.started.delete(id);
     }
@@ -522,6 +548,7 @@ export class PlacementRunner implements SlotMoveFollower {
     }
     if (known.size > 0) this.cache.set(seedId, known);
     else this.cache.delete(seedId);
+    this.noteGuarded();
     return open.flatMap((action) => {
       const entry = known.get(action.id);
       return entry ? [entry] : [];
@@ -1523,18 +1550,11 @@ export class PlacementRunner implements SlotMoveFollower {
     const now = this.now();
     const tick = this.clock();
     const late = (await this.loopDelayMs()) > PLACEMENT_GUARD_LOOP_DELAY_MS;
-    const watched = [...this.cache].flatMap(([seedId, entries]) =>
-      this.removed.has(seedId)
-        ? []
-        : [...entries.values()].flatMap((entry) => {
-            const step = entry.steps.find(
-              (each) => each.state === 'running' && each.cancelAcceptedAt === null,
-            );
-            return entry.action.state === 'running' && step
-              ? [{ entry, step, nodes: guardedNodes(entry.action, step) }]
-              : [];
-          }),
-    );
+    const watched = this.watchedSteps().map(({ entry, step }) => ({
+      entry,
+      step,
+      nodes: guardedNodes(entry.action, step),
+    }));
     const pinged = watched.flatMap(({ entry, nodes }) =>
       nodes.map((node) => ({ connectionId: entry.action.connectionId, nodeId: node.nodeId })),
     );
@@ -1778,8 +1798,10 @@ export class PlacementRunner implements SlotMoveFollower {
     }
     for (const actionId of [...this.closing.keys()]) await this.closeIfEnded(actionId);
     for (const connectionId of [...this.removed]) {
-      if (this.port.knows(connectionId)) this.removed.delete(connectionId);
-      else await this.endRemoved(connectionId);
+      if (this.port.knows(connectionId)) {
+        this.removed.delete(connectionId);
+        this.noteGuarded();
+      } else await this.endRemoved(connectionId);
     }
     const seeds = [...new Set(open.map((action) => action.connectionId))].filter(
       (seedId) => this.port.knows(seedId) && !this.removed.has(seedId),
@@ -1952,6 +1974,7 @@ export class PlacementRunner implements SlotMoveFollower {
 
   async connectionRemoved(connectionId: string): Promise<void> {
     this.removed.add(connectionId);
+    this.noteGuarded();
     await this.endRemoved(connectionId);
   }
 
@@ -1967,7 +1990,10 @@ export class PlacementRunner implements SlotMoveFollower {
       }
       this.followedAt.delete(connectionId);
       this.recentSteps.delete(connectionId);
-      if ((await openOf()).length === 0) this.removed.delete(connectionId);
+      if ((await openOf()).length === 0) {
+        this.removed.delete(connectionId);
+        this.noteGuarded();
+      }
     } catch (err) {
       this.warn(
         `Could not end the placement actions of removed connection ${connectionId}: ${errorText(err)}`,

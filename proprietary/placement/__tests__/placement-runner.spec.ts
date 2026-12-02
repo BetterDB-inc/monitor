@@ -174,6 +174,7 @@ describe('PlacementRunner', () => {
   let warnings: string[];
   let lagged: Set<number>;
   let delays: number[];
+  let guarded: boolean[];
 
   const runner = (on = port, monitorId?: string) => {
     const made = new PlacementRunner({
@@ -186,6 +187,7 @@ describe('PlacementRunner', () => {
       audit: (input) => audits.push(input),
       warn: (message) => warnings.push(message),
       loopDelayMs: () => delays.shift() ?? (lagged.has(now) ? 150 : 0),
+      onGuarded: (each) => guarded.push(each),
     });
     made.setGate(async () => ({ allowed: true, blockers: [], warnings: [] }));
     return made;
@@ -208,6 +210,7 @@ describe('PlacementRunner', () => {
     warnings = [];
     lagged = new Set();
     delays = [];
+    guarded = [];
   });
 
   it('raises a placement_action event for the first step and records its start for the person', async () => {
@@ -2074,6 +2077,16 @@ describe('PlacementRunner', () => {
         statusCode: 409,
         details: { outcome: 'foreign_job', jobName: 'theirs' },
       });
+    });
+
+    it('tells when a step starts to need the guard and when none does any more', async () => {
+      expect(guarded).toEqual([true]);
+
+      finishStep('t1', [[0, 9]]);
+      now += 10_000;
+      await one.followRuns('seed-a');
+
+      expect(guarded).toEqual([true, false]);
     });
 
     describe('with the guard', () => {
