@@ -72,7 +72,7 @@ const useOf = (steps: PlacementStep[]) => ({
   bytesUsed: steps.reduce((total, step) => total + step.bytesEstimated, 0),
 });
 
-const movesOf = (action: PlacementAction): RebalancePlan['moves'] =>
+export const plannedMovesOf = (action: PlacementAction): RebalancePlan['moves'] =>
   (action.plan as Partial<RebalancePlan> | null)?.moves ?? [];
 
 const rangesMeet = (
@@ -82,7 +82,7 @@ const rangesMeet = (
 
 function sharesMoves(plan: RebalancePlan, action: PlacementAction): boolean {
   if (action.sourceShardId !== plan.sourceShardId) return false;
-  const theirs = movesOf(action);
+  const theirs = plannedMovesOf(action);
   return plan.moves.some((ours) =>
     theirs.some(
       (move) => move.targetShardId === ours.targetShardId && rangesMeet(ours.ranges, move.ranges),
@@ -231,7 +231,8 @@ export class PlacementProposer {
     for (const plan of wanted) {
       if (plan.execution?.available === false) continue;
       const existing = open.find((action) => action.sourceShardId === plan.sourceShardId);
-      if (existing && (!this.made.has(existing.id) || pickMoves(plan, movesOf(existing)))) continue;
+      if (existing && (!this.made.has(existing.id) || pickMoves(plan, plannedMovesOf(existing))))
+        continue;
       sent ??= await this.deps.budgetOf(seedId);
       held ??= await this.heldBy(open);
       let budget = sent;

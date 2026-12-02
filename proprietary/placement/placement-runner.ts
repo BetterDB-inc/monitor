@@ -41,7 +41,6 @@ import {
   nextMove,
   PLACEMENT_APPROVED_START_MS,
   PLACEMENT_BUDGET_WINDOW_MS,
-  PLACEMENT_PROPOSAL_NOT_SENT,
   PLACEMENT_PROPOSAL_PLAN_CHANGED,
   recoverStep,
   stepAsRun,
@@ -49,7 +48,11 @@ import {
   type PlacementVerdict,
 } from './placement-steps';
 import { SYSTEM_PLACEMENT_ACTOR } from './placement-actor';
-import { checkPlacementProposal } from './placement-proposer';
+import {
+  checkPlacementProposal,
+  expirePlacementProposal,
+  plannedMovesOf,
+} from './placement-proposer';
 import {
   PLACEMENT_BUDGET_USED,
   placementBudgetSpent,
@@ -321,9 +324,6 @@ const pendingEndMessage = ({ action, steps }: Entry): string | null =>
 
 const notCancelled = (tripMessage: string, jobName: string): string =>
   `${tripMessage} Slot migration ${jobName} was not started by this action, so no cancel was sent.`;
-
-const plannedMoves = (action: PlacementAction): readonly ConfirmedMove[] =>
-  (action.plan as Partial<RebalancePlan> | null)?.moves ?? [];
 
 function planOf(plan: RebalancePlan): RebalancePlan {
   const { execution, gate, ...rest } = plan;
@@ -799,7 +799,14 @@ export class PlacementRunner implements SlotMoveFollower {
       const prepared = await this.port.prepareSlotMove(seedId, proposal.sourceShardId, confirmed, {
         part: true,
       });
-      if (prepared.status === 'changed') await this.expire(read, PLACEMENT_PROPOSAL_PLAN_CHANGED);
+      if (prepared.status === 'changed') {
+        await expirePlacementProposal(
+          this.store,
+          proposal.id,
+          PLACEMENT_PROPOSAL_PLAN_CHANGED,
+          this.now(),
+        );
+      }
       if (prepared.status !== 'ready') return prepared;
       const { bytesPerKey } = prepared;
       if (bytesPerKey === null) {
@@ -852,19 +859,6 @@ export class PlacementRunner implements SlotMoveFollower {
       return await this.launch(entry, actor, seedId, prepared, policy);
     } finally {
       this.starting.delete(seedId);
-    }
-  }
-
-  private async expire(read: Entry, message: string): Promise<void> {
-    const expired = await this.store.transitionPlacementAction(read.action.id, ['proposed'], {
-      state: 'expired',
-      message,
-    });
-    if (expired) {
-      await this.cancelPlanned(
-        this.remember({ ...read, action: expired }),
-        PLACEMENT_PROPOSAL_NOT_SENT,
-      );
     }
   }
 
@@ -1095,7 +1089,7 @@ export class PlacementRunner implements SlotMoveFollower {
       return { status: 'refused', message: call.message };
     }
     if (call.status === 'reply_error') {
-      this.port.refusePlan(read.connectionId, step.sourceNodeId, plannedMoves(action));
+      this.port.refusePlan(read.connectionId, step.sourceNodeId, plannedMovesOf(action));
       const failed = await this.store.updatePlacementStep(action.id, step.index, ['sending'], {
         state: 'failed',
         job: { state: 'failed', message: call.message },
@@ -1129,7 +1123,7 @@ export class PlacementRunner implements SlotMoveFollower {
     }
     current = await this.raiseEvent(current, read.connectionId, running ?? step);
     if (call.status === 'maybe_sent') {
-      this.port.refusePlan(read.connectionId, step.sourceNodeId, plannedMoves(action));
+      this.port.refusePlan(read.connectionId, step.sourceNodeId, plannedMovesOf(action));
     }
     return { status: 'started', run: view() };
   }
@@ -2128,8 +2122,9 @@ export class PlacementRunner implements SlotMoveFollower {
       for (const action of await openOf()) {
         const read = await this.store.getPlacementAction(action.id);
         if (!read) continue;
-        if (read.action.state === 'proposed') await this.expire(read, CONNECTION_REMOVED);
-        else if (read.action.state === 'approved') {
+        if (read.action.state === 'proposed') {
+          await expirePlacementProposal(this.store, action.id, CONNECTION_REMOVED, this.now());
+        } else if (read.action.state === 'approved') {
           await this.endUnstarted(this.remember(read), 'expired', CONNECTION_REMOVED);
         } else await this.end(this.remember(read), 'failed', CONNECTION_REMOVED);
       }
