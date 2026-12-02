@@ -2727,7 +2727,7 @@ describe('PlacementService in Approve mode', () => {
       jest.useRealTimers();
     }
     expect(anomaly.placementPlans).toHaveBeenCalledTimes(2);
-    expect(anomaly.bytesPerKeyOf).toHaveBeenCalledTimes(2);
+    expect(anomaly.bytesPerKeyOf).toHaveBeenCalledTimes(1);
     expect(await storage.listOpenPlacementActions()).toEqual([proposal]);
     expect(anomaly.placementActionProposed).toHaveBeenCalledTimes(1);
   });

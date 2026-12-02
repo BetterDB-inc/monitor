@@ -10,12 +10,17 @@ import type { StoragePort } from '@app/common/interfaces/storage-port.interface'
 import type { RebalancePlan, RebalanceProjection } from '../anomaly-detection/rebalance-planner';
 import { hotShardRatio } from '../anomaly-detection/hot-shard-detector';
 import { median } from '../latency-regression/regression-detector';
-import { sameMovesInAnyOrder, type ConfirmedMove } from '../anomaly-detection/slot-rebalance-run';
+import {
+  pickMoves,
+  sameMovesInAnyOrder,
+  type ConfirmedMove,
+} from '../anomaly-detection/slot-rebalance-run';
 import {
   PLACEMENT_PROPOSAL_NOT_SENT,
   PLACEMENT_PROPOSAL_PLAN_CHANGED,
   PLACEMENT_PROPOSAL_TIMED_OUT,
   PLACEMENT_PROPOSAL_TTL_MS,
+  PLACEMENT_PROPOSAL_UNMATCHED,
   stepsOf,
 } from './placement-steps';
 
@@ -204,14 +209,27 @@ export class PlacementProposer {
     )
       return;
     const { settings } = policy;
+    const wanted = this.deps
+      .plansOf(seedId)
+      .filter(
+        (plan) =>
+          !busy.has(plan.sourceShardId) &&
+          !settings.excludedShardIds.includes(plan.sourceShardId) &&
+          this.deps.triggerOf(seedId, plan.sourceShardId)?.state === 'over',
+      );
+    for (const action of [...open]) {
+      if (!this.made.has(action.id)) continue;
+      if (wanted.some((plan) => plan.sourceShardId === action.sourceShardId)) continue;
+      if (await this.expire(action, PLACEMENT_PROPOSAL_UNMATCHED))
+        open.splice(open.indexOf(action), 1);
+    }
     let sent: { jobsUsed: number; bytesUsed: number } | null = null;
     let held: Map<string, { jobsUsed: number; bytesUsed: number }> | null = null;
     let rejected: PlacementAction[] | null = null;
-    for (const plan of this.deps.plansOf(seedId)) {
-      if (busy.has(plan.sourceShardId)) continue;
+    for (const plan of wanted) {
       if (plan.execution?.available === false) continue;
-      if (settings.excludedShardIds.includes(plan.sourceShardId)) continue;
-      if (this.deps.triggerOf(seedId, plan.sourceShardId)?.state !== 'over') continue;
+      const existing = open.find((action) => action.sourceShardId === plan.sourceShardId);
+      if (existing && (!this.made.has(existing.id) || pickMoves(plan, movesOf(existing)))) continue;
       sent ??= await this.deps.budgetOf(seedId);
       held ??= await this.heldBy(open);
       let budget = sent;
@@ -222,12 +240,9 @@ export class PlacementProposer {
           bytesUsed: budget.bytesUsed + use.bytesUsed,
         };
       }
-      const existing = open.find((action) => action.sourceShardId === plan.sourceShardId);
-      if (existing && !this.made.has(existing.id)) continue;
       const sized = await this.sized(seedId, plan, policy, budget);
       if (!sized) continue;
       if (existing) {
-        if (sameMovesInAnyOrder(sized.plan, movesOf(existing))) continue;
         if (!(await this.expire(existing, PLACEMENT_PROPOSAL_PLAN_CHANGED))) continue;
         held.delete(plan.sourceShardId);
       }

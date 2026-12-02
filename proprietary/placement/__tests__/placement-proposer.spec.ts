@@ -243,13 +243,12 @@ describe('PlacementProposer', () => {
     const t = setup();
     await t.store.savePlacementMode({ connectionId: 'seed', mode: 'approve', updatedAt: START });
     await t.proposer.proposeFor('seed');
-    t.triggers.set('src', over('under'));
     t.advance(PLACEMENT_PROPOSAL_TTL_MS - 1);
     await t.proposer.tick();
     expect((await t.open()).map((action) => action.id)).toEqual(['p1']);
     t.advance(1);
     await t.proposer.tick();
-    expect(await t.open()).toEqual([]);
+    expect((await t.open()).map((action) => action.id)).toEqual(['p2']);
     expect((await t.store.getPlacementAction('p1'))?.action).toMatchObject({
       state: 'expired',
       message: 'Not approved within 30 minutes.',
@@ -446,6 +445,97 @@ describe('PlacementProposer', () => {
     expect(await shape(t)).toEqual([['p2', 'src', 2]]);
   });
 
+  it('keeps its proposal when the hour frees more migrations', async () => {
+    const t = setup();
+    t.budget.jobsUsed = t.policy.settings.maxMigrationsPerHour - 1;
+    await t.proposer.proposeFor('seed');
+
+    t.budget.jobsUsed = 0;
+    t.advance(30_000);
+    await t.proposer.proposeFor('seed');
+
+    expect(await shape(t)).toEqual([['p1', 'src', 1]]);
+    expect(t.proposed).toHaveLength(1);
+  });
+
+  it('keeps its proposal when the hour has fewer migrations left', async () => {
+    const t = setup();
+    await t.proposer.proposeFor('seed');
+
+    t.budget.jobsUsed = t.policy.settings.maxMigrationsPerHour - 1;
+    t.advance(30_000);
+    await t.proposer.proposeFor('seed');
+
+    expect(await shape(t)).toEqual([['p1', 'src', 2]]);
+    expect(t.proposed).toHaveLength(1);
+  });
+
+  it('keeps its proposal when the key sizes of the source change', async () => {
+    const t = setup();
+    t.setSettings({ maxBytesPerHour: 9000 });
+    await t.proposer.proposeFor('seed');
+
+    t.setBytesPerKey(30);
+    t.advance(30_000);
+    await t.proposer.proposeFor('seed');
+
+    expect(await shape(t)).toEqual([['p1', 'src', 1]]);
+    expect(t.proposed).toHaveLength(1);
+  });
+
+  it('replaces its trimmed proposal when the moves of the plan change', async () => {
+    const t = setup();
+    t.setSettings({ maxMigrationsPerHour: 1 });
+    await t.proposer.proposeFor('seed');
+
+    t.plans.set('seed', [plan('src', ['t3', 't4'])]);
+    t.advance(30_000);
+    await t.proposer.proposeFor('seed');
+
+    const [action] = await t.open();
+    expect(action.id).toBe('p2');
+    expect((action.plan as RebalancePlan).moves.map((each) => each.targetShardId)).toEqual(['t3']);
+  });
+
+  it.each([
+    ['cooled down', (t: ReturnType<typeof setup>) => t.triggers.set('src', over('under'))],
+    ['was excluded', (t: ReturnType<typeof setup>) => t.setSettings({ excludedShardIds: ['src'] })],
+    [
+      'failed over to a new primary',
+      (t: ReturnType<typeof setup>) => t.plans.set('seed', [plan('src-new')]),
+    ],
+  ])('expires its proposal once the source %s', async (_change, change) => {
+    const t = setup();
+    await t.proposer.proposeFor('seed');
+
+    change(t);
+    t.advance(30_000);
+    await t.proposer.proposeFor('seed');
+
+    expect(await t.open()).toEqual([]);
+    const old = await t.store.getPlacementAction('p1');
+    expect(old?.action).toMatchObject({
+      state: 'expired',
+      message: 'No current plan includes these moves.',
+    });
+    expect(old?.steps.map((step) => step.state)).toEqual(['cancelled', 'cancelled']);
+  });
+
+  it('frees the hour for another shard once its proposal matches no plan', async () => {
+    const t = setup();
+    t.plans.set('seed', [plan('src'), plan('src2', ['t3', 't4'])]);
+    t.triggers.set('src2', over('under'));
+    t.setSettings({ maxMigrationsPerHour: 2 });
+    await t.proposer.proposeFor('seed');
+
+    t.triggers.set('src', over('under'));
+    t.triggers.set('src2', over());
+    t.advance(30_000);
+    await t.proposer.proposeFor('seed');
+
+    expect(await shape(t)).toEqual([['p2', 'src2', 2]]);
+  });
+
   const reversed = (source = plan()): RebalancePlan => ({
     ...source,
     moves: [...source.moves].reverse(),
@@ -573,11 +663,13 @@ describe('PlacementProposer', () => {
 
   it('reads the steps of the open proposals at once', async () => {
     const t = setup();
-    t.plans.set('seed', [plan('s1'), plan('s2')]);
+    t.plans.set('seed', [plan('s1'), plan('s2'), plan('s3')]);
     t.triggers.set('s1', over());
     t.triggers.set('s2', over());
+    t.triggers.set('s3', over('under'));
     await t.proposer.proposeFor('seed');
     expect(await t.open()).toHaveLength(2);
+    t.triggers.set('s3', over());
     const read = t.store.getPlacementAction.bind(t.store);
     let reading = 0;
     let most = 0;
@@ -650,6 +742,15 @@ describe('PlacementProposer', () => {
     await monitor(t, () => [plan('src', ['t3'])], 'b', keySizes).proposeFor('seed');
 
     expect(keySizes).not.toHaveBeenCalled();
+  });
+
+  it('leaves the proposal of another monitor that no plan of its own matches', async () => {
+    const t = setup();
+    await monitor(t, () => [plan()], 'a').proposeFor('seed');
+
+    await monitor(t, () => [], 'b').proposeFor('seed');
+
+    expect((await t.open()).map((action) => action.id)).toEqual(['a1']);
   });
 
   it('leaves the proposal of another monitor whose plan differs, and replaces its own', async () => {
