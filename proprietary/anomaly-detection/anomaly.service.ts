@@ -717,6 +717,7 @@ const SEED_RETRY_BASE_MS = 30_000;
 const SEED_RETRY_MAX_MS = 5 * 60_000;
 const OPEN_EVENTS_MAX_RETRY_MS = 60_000;
 const GUARD_EVENT_SAVE_ATTEMPTS = 3;
+const GUARD_EVENT_SAVE_RETRY_MS = 500;
 
 const ADOPTED_METRICS: MetricType[] = [
   MetricType.CLIENT_SATURATION,
@@ -12884,6 +12885,7 @@ export class AnomalyService
           );
           return null;
         }
+        await new Promise((resolve) => setTimeout(resolve, GUARD_EVENT_SAVE_RETRY_MS));
       }
     }
   }

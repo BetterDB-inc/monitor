@@ -37517,7 +37517,14 @@ describe('AnomalyService', () => {
         .mockRejectedValueOnce(new Error('storage down'))
         .mockResolvedValueOnce(true);
 
-      await service.placementGuardTripped('conn-1', action(), TRIP);
+      jest.useFakeTimers();
+      try {
+        const tripped = service.placementGuardTripped('conn-1', action(), TRIP);
+        await jest.advanceTimersByTimeAsync(500);
+        await tripped;
+      } finally {
+        jest.useRealTimers();
+      }
 
       expect(storage.saveAnomalyEventIfNoneOpen).toHaveBeenCalledTimes(2);
       expect(service.getRecentEvents(100, MetricType.PLACEMENT_ROLLBACK)).toEqual([
@@ -37525,13 +37532,44 @@ describe('AnomalyService', () => {
       ]);
     });
 
+    it('waits 500 ms between the tries of the conditional save', async () => {
+      jest.spyOn((service as any).logger, 'error').mockImplementation();
+      storage.saveAnomalyEventIfNoneOpen.mockRejectedValue(new Error('storage down'));
+
+      jest.useFakeTimers();
+      try {
+        const tripped = service.placementGuardTripped('conn-1', action(), TRIP);
+        await jest.advanceTimersByTimeAsync(0);
+        expect(storage.saveAnomalyEventIfNoneOpen).toHaveBeenCalledTimes(1);
+
+        await jest.advanceTimersByTimeAsync(499);
+        expect(storage.saveAnomalyEventIfNoneOpen).toHaveBeenCalledTimes(1);
+        await jest.advanceTimersByTimeAsync(1);
+        expect(storage.saveAnomalyEventIfNoneOpen).toHaveBeenCalledTimes(2);
+
+        await jest.advanceTimersByTimeAsync(499);
+        expect(storage.saveAnomalyEventIfNoneOpen).toHaveBeenCalledTimes(2);
+        await jest.advanceTimersByTimeAsync(1);
+        expect(storage.saveAnomalyEventIfNoneOpen).toHaveBeenCalledTimes(3);
+
+        await tripped;
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
     it('never saves the guard event unconditionally, and logs once the conditional save keeps throwing', async () => {
       const errors = jest.spyOn((service as any).logger, 'error').mockImplementation();
       storage.saveAnomalyEventIfNoneOpen.mockRejectedValue(new Error('storage down'));
 
-      await expect(
-        service.placementGuardTripped('conn-1', action(), TRIP),
-      ).resolves.toBeUndefined();
+      jest.useFakeTimers();
+      try {
+        const tripped = service.placementGuardTripped('conn-1', action(), TRIP);
+        await jest.advanceTimersByTimeAsync(1_000);
+        await expect(tripped).resolves.toBeUndefined();
+      } finally {
+        jest.useRealTimers();
+      }
 
       expect(storage.saveAnomalyEventIfNoneOpen).toHaveBeenCalledTimes(3);
       expect(storage.saveAnomalyEvent).not.toHaveBeenCalled();
