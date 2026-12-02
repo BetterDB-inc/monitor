@@ -50,30 +50,34 @@ export function rollbackStepsOf(
     .filter((step) => step.state === 'done')
     .map((step) => ({ step, ranges: stillMoved(step, ownerOf) }))
     .filter(({ ranges }) => ranges.length > 0)
-    .map(({ step, ranges }, index) => ({
-      actionId: rollbackId,
-      index,
-      state: 'planned',
-      sourceNodeId: step.targetNodeId,
-      targetNodeId: step.sourceNodeId,
-      targetShardId: action.sourceShardId,
-      targetAddr: sourceAddr,
-      ranges,
-      jobsBefore: null,
-      job: null,
-      cancelRequestedAt: null,
-      cancelAcceptedAt: null,
-      cancelMaybeSentAt: null,
-      failedBeforeCancel: null,
-      bytesEstimated: step.bytesEstimated,
-      keysMoved: step.keysMoved,
-      slotsMoved: step.slotsMoved,
-      slotCpuBefore: step.slotCpuBefore,
-      sendingAt: null,
-      claimOrder: null,
-      startedAt: null,
-      endedAt: null,
-    }));
+    .map(({ step, ranges }, index) => {
+      const slots = slotsOf(ranges).length;
+      const share = slots / slotsOf(step.ranges).length;
+      return {
+        actionId: rollbackId,
+        index,
+        state: 'planned',
+        sourceNodeId: step.targetNodeId,
+        targetNodeId: step.sourceNodeId,
+        targetShardId: action.sourceShardId,
+        targetAddr: sourceAddr,
+        ranges,
+        jobsBefore: null,
+        job: null,
+        cancelRequestedAt: null,
+        cancelAcceptedAt: null,
+        cancelMaybeSentAt: null,
+        failedBeforeCancel: null,
+        bytesEstimated: Math.round(step.bytesEstimated * share),
+        keysMoved: Math.round(step.keysMoved * share),
+        slotsMoved: slots,
+        slotCpuBefore: Math.round(step.slotCpuBefore * share),
+        sendingAt: null,
+        claimOrder: null,
+        startedAt: null,
+        endedAt: null,
+      };
+    });
 }
 
 export type MovedSlotsLayout = 'on_targets' | 'moved' | 'back';

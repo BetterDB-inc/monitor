@@ -171,6 +171,25 @@ describe('rollbackStepsOf', () => {
     expect(second.ranges).toEqual([[10, 14]]);
   });
 
+  it('sizes a partly kept step by the share of its slots that move back', () => {
+    const partly = (slot: number) => (slot <= 4 || slot === 41 ? 'src' : onTargets(slot));
+
+    const [first, second] = rollbackStepsOf('r1', action(), finished(), partly);
+
+    expect(first).toMatchObject({
+      slotsMoved: 6,
+      keysMoved: 60,
+      bytesEstimated: 500,
+      slotCpuBefore: 1_500,
+    });
+    expect(second).toMatchObject({
+      slotsMoved: 5,
+      keysMoved: 50,
+      bytesEstimated: 1_000,
+      slotCpuBefore: 2_000,
+    });
+  });
+
   it('leaves out the slots another node owns now', () => {
     const third = (slot: number) =>
       slot === 7 || (slot >= 10 && slot < 40) ? 't3' : onTargets(slot);
