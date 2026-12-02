@@ -5,6 +5,8 @@ import type {
   PlacementWorseNode,
 } from '@betterdb/shared';
 import { median } from '../latency-regression/regression-detector';
+import { PLACEMENT_LATENCY_FLOOR_MS } from './placement-gate';
+import { PLACEMENT_GUARD_PING_TIMEOUT_MS } from './placement-guard';
 
 export const PLACEMENT_CLUSTER_MOVED_SHARE = 0.3;
 
@@ -44,7 +46,7 @@ const ratioTo = (value: number, of: number) => (of > 0 ? value / of : 0);
 
 function windowMedians(samples: VerifyMoveSample[], nodes: string[]) {
   const nodeCpu: Record<string, number> = {};
-  const ping: Record<string, number | null> = {};
+  const ping: Record<string, { ms: number; failed: boolean } | null> = {};
   for (const node of nodes) {
     const cpu = samples
       .map((sample) => sample.nodeCpu[node])
@@ -52,8 +54,15 @@ function windowMedians(samples: VerifyMoveSample[], nodes: string[]) {
     if (cpu.length > 0) nodeCpu[node] = median(cpu);
     const rtt = samples
       .filter((sample) => node in sample.pingP50Ms)
-      .map((sample) => sample.pingP50Ms[node] ?? Number.POSITIVE_INFINITY);
-    ping[node] = rtt.length > 0 ? median(rtt) : null;
+      .map((sample) => sample.pingP50Ms[node]);
+    const failed = rtt.filter((value) => value === null).length;
+    ping[node] =
+      rtt.length === 0
+        ? null
+        : {
+            ms: median(rtt.map((value) => value ?? PLACEMENT_GUARD_PING_TIMEOUT_MS)),
+            failed: failed * 2 > rtt.length,
+          };
   }
   return { nodeCpu, ping };
 }
@@ -127,15 +136,18 @@ export function verifyMove(input: VerifyMoveInput): PlacementVerdict {
       });
     }
   }
+  const pingLimit = Math.max(PLACEMENT_LATENCY_FLOOR_MS, settings.abortLatencyMs);
   for (const node of inMove) {
     const now = window.ping[node];
     const before = pingBefore[node] ?? null;
-    if (
-      now !== null &&
-      now > settings.abortLatencyMs &&
-      !(before !== null && before > settings.abortLatencyMs)
-    ) {
-      worse.push({ nodeId: node, rule: 'ping', value: now, limit: settings.abortLatencyMs });
+    if (now !== null && now.ms > pingLimit && !(before !== null && before > pingLimit)) {
+      worse.push({
+        nodeId: node,
+        rule: 'ping',
+        value: now.ms,
+        limit: pingLimit,
+        ...(now.failed ? { failed: true } : {}),
+      });
     }
   }
 

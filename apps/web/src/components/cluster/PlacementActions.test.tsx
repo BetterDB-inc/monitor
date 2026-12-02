@@ -740,6 +740,24 @@ describe('PlacementActions', () => {
       expect(within(item).getByRole('button', { name: 'Roll back' })).toBeEnabled();
     });
 
+    it('says a node did not answer PING when its PINGs failed', async () => {
+      await show([], null, nodes, [
+        finished({
+          verdict: verdict({
+            verdict: 'worse',
+            worse: [{ nodeId: SOURCE, rule: 'ping', value: 900, limit: 50, failed: true }],
+          }),
+        }),
+      ]);
+
+      const item = await finishedItem();
+      expect(
+        within(within(item).getByRole('list', { name: 'What got worse' }))
+          .getAllByRole('listitem')
+          .map((row) => row.textContent),
+      ).toEqual(['10.0.0.1:6379: did not answer PING.']);
+    });
+
     it.each([
       ['rolled_back', 'Made things worse: rolled back.'],
       ['rollback_failed', 'Made things worse: the rollback failed. Not sent: the rollback failed.'],

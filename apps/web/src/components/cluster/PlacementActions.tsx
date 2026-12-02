@@ -102,7 +102,9 @@ function worseText(worse: PlacementWorseNode, address: string): string {
     case 'trigger_ratio':
       return `${address}: ${formatRatio(worse.value)} the median, over the ${formatRatio(worse.limit)} trigger.`;
     case 'ping':
-      return `${address}: PING ${Math.round(worse.value)} ms, over ${worse.limit} ms.`;
+      return worse.failed
+        ? `${address}: did not answer PING.`
+        : `${address}: PING ${Math.round(worse.value)} ms, over ${worse.limit} ms.`;
   }
 }
 

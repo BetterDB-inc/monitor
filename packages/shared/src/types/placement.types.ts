@@ -317,6 +317,7 @@ export interface PlacementWorseNode {
   rule: 'node_cpu_limit' | 'trigger_ratio' | 'ping';
   value: number;
   limit: number;
+  failed?: boolean;
 }
 
 export interface PlacementCarried {

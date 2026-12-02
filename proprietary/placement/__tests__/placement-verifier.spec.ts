@@ -1,4 +1,5 @@
 import { defaultPlacementSettings } from '@betterdb/shared';
+import { PLACEMENT_GUARD_PING_TIMEOUT_MS } from '../placement-guard';
 import { nodeCpuRate, verifyMove, type VerifyMoveInput } from '../placement-verifier';
 
 const settings = defaultPlacementSettings();
@@ -146,8 +147,51 @@ describe('verifyMove', () => {
 
     expect(verdict.verdict).toBe('worse');
     expect(verdict.worse).toEqual([
-      { nodeId: 'src', rule: 'ping', value: Number.POSITIVE_INFINITY, limit: 50 },
+      {
+        nodeId: 'src',
+        rule: 'ping',
+        value: PLACEMENT_GUARD_PING_TIMEOUT_MS,
+        limit: 50,
+        failed: true,
+      },
     ]);
+    expect(JSON.parse(JSON.stringify(verdict.worse))[0].value).toBe(
+      PLACEMENT_GUARD_PING_TIMEOUT_MS,
+    );
+  });
+
+  it('does not mark a PING failed when most of the window answered', () => {
+    const samples = [
+      ...windowOf(projected, { ...pingBefore, t1: 80 }, 6),
+      ...windowOf(projected, { ...pingBefore, t1: null }, 4),
+    ];
+
+    const verdict = verifyMove(input({ samples }));
+
+    expect(verdict.worse).toEqual([{ nodeId: 't1', rule: 'ping', value: 80, limit: 50 }]);
+  });
+
+  it('keeps the 50 ms floor when abortLatencyMs is lower', () => {
+    const verdict = verifyMove(
+      input({
+        settings: { ...settings, abortLatencyMs: 20 },
+        pingBefore: { ...pingBefore, t1: 5 },
+        samples: windowOf(projected, { ...pingBefore, t1: 30 }),
+      }),
+    );
+
+    expect(verdict.worse).toEqual([]);
+  });
+
+  it('reports the 50 ms floor as the limit of a slow PING when abortLatencyMs is lower', () => {
+    const verdict = verifyMove(
+      input({
+        settings: { ...settings, abortLatencyMs: 20 },
+        samples: windowOf(projected, { ...pingBefore, t1: 60 }),
+      }),
+    );
+
+    expect(verdict.worse).toEqual([{ nodeId: 't1', rule: 'ping', value: 60, limit: 50 }]);
   });
 
   it('does not judge the PING of a node outside the move', () => {
