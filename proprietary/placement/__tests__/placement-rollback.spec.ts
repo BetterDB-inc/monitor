@@ -200,10 +200,10 @@ describe('rollbackRefusal', () => {
   it('allows another rollback only once the earlier one ended without moving everything back', () => {
     const linked = action({ rolledBackBy: 'r0' });
 
-    for (const state of ['rollback_failed', 'rollback_blocked', 'expired'] as const) {
+    for (const state of ['rollback_failed', 'rollback_blocked'] as const) {
       expect(rollbackRefusal(linked, finished(), ownedByTargets, NOW, state)).toBeNull();
     }
-    for (const state of ['approved', 'running', 'rolled_back'] as const) {
+    for (const state of ['approved', 'running', 'rolled_back', 'expired'] as const) {
       expect(rollbackRefusal(linked, finished(), ownedByTargets, NOW, state)).toBe('state');
     }
   });

@@ -10,7 +10,7 @@ export type PlacementRollbackRefusal = 'state' | 'too_old' | 'ranges_moved';
 
 const ROLLED_BACK_ONE_CLICK = new Set<PlacementActionState>(['succeeded', 'ineffective']);
 
-const RETRYABLE = new Set<PlacementActionState>(['rollback_blocked', 'rollback_failed', 'expired']);
+const RETRYABLE = new Set<PlacementActionState>(['rollback_blocked', 'rollback_failed']);
 
 const QUARANTINING = new Set<PlacementActionState>([
   'ineffective',

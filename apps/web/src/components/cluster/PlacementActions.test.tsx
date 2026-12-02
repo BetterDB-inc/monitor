@@ -823,7 +823,6 @@ describe('PlacementActions', () => {
     it.each([
       ['rollback_failed', 'The rollback on request failed.'],
       ['rollback_blocked', 'The rollback on request was blocked.'],
-      ['expired', "The rollback on request didn't start."],
     ] as const)(
       'says the rollback on request ended %s and offers it again',
       async (state, text) => {

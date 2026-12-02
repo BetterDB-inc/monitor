@@ -149,17 +149,12 @@ const INCONCLUSIVE: Record<NonNullable<PlacementVerdict['reason']>, string> = {
   cluster_moved: 'Could not be judged: the load of the shards outside the move changed.',
 };
 
-const RETRYABLE_ROLLBACK: PlacementActionState[] = [
-  'rollback_failed',
-  'rollback_blocked',
-  'expired',
-];
+const RETRYABLE_ROLLBACK: PlacementActionState[] = ['rollback_failed', 'rollback_blocked'];
 
 const REQUESTED_ROLLBACK: Partial<Record<PlacementActionState, string>> = {
   rolled_back: 'rolled back on request',
   rollback_failed: 'the rollback on request failed',
   rollback_blocked: 'the rollback on request was blocked',
-  expired: "the rollback on request didn't start",
 };
 
 function requestedRollback(rollback: PlacementAction | undefined): string {
