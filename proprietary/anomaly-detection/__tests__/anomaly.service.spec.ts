@@ -37454,7 +37454,7 @@ describe('AnomalyService', () => {
     it('raises a WARNING placement_rollback event when the guard trips, and sends no webhook', async () => {
       await service.placementGuardTripped('conn-1', action(), TRIP);
 
-      expect(storage.saveAnomalyEvent).toHaveBeenCalledWith(
+      expect(storage.saveAnomalyEventIfNoneOpen).toHaveBeenCalledWith(
         expect.objectContaining({
           metricType: 'placement_rollback',
           severity: 'warning',
@@ -37473,7 +37473,19 @@ describe('AnomalyService', () => {
       await service.placementGuardTripped('conn-1', action(), TRIP);
       await service.placementGuardTripped('conn-1', action(), TRIP);
 
-      expect(storage.saveAnomalyEvent).toHaveBeenCalledTimes(1);
+      expect(storage.saveAnomalyEventIfNoneOpen).toHaveBeenCalledTimes(1);
+    });
+
+    it('saves the guard event once, so ending the action closes the stored row', async () => {
+      storage.saveAnomalyEvent.mockRejectedValue(new Error('storage down'));
+      jest.spyOn((service as any).logger, 'error').mockImplementation();
+
+      await service.placementGuardTripped('conn-1', action(), TRIP);
+      const [event] = service.getRecentEvents(100, MetricType.PLACEMENT_ROLLBACK);
+      await service.placementActionEnded(action({ state: 'aborted' }));
+
+      expect(storage.saveAnomalyEvent).not.toHaveBeenCalled();
+      expect(storage.resolveAnomaly).toHaveBeenCalledWith(event.id, expect.any(Number));
     });
 
     it('saves the guard event only while no other is open for the action', async () => {

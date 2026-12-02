@@ -12855,32 +12855,34 @@ export class AnomalyService
         ...(sourceAddr ? { address: sourceAddr } : {}),
       },
     };
-    const claim = { ...event };
-    this.stamp(claim, ctx.connectionId, this.eventReaders.get(ctx) ?? ctx.connectionId);
-    event.scopeId = claim.scopeId;
-    event.eventSequence = claim.eventSequence;
-    const saved = await this.saveGuardEvent(claim, ctx, action.id);
-    if (!saved) return;
-    this.anomalySaveHooks.set(event, () => {});
-    await this.addAnomaly(event, ctx);
+    this.stamp(event, ctx.connectionId, this.eventReaders.get(ctx) ?? ctx.connectionId);
+    const stored = await this.saveGuardEvent(event, ctx, action.id);
+    if (!stored) return;
+    event.persisted = true;
+    this.addRecentAnomaly(event, ctx.connectionId);
+    this.rememberIncidentEvent(event);
+    this.anomalyContexts.set(event, ctx);
+    this.countAnomaly(event, this.anomalyConnectionId(event));
+    this.announceSaved(event, { ...stored, connectionId: ctx.connectionId });
   }
 
   private async saveGuardEvent(
     claim: AnomalyEvent,
     ctx: ConnectionContext,
     actionId: string,
-  ): Promise<boolean> {
+  ): Promise<StoredAnomalyEvent | null> {
     const stored = this.toStoredAnomalyEvent(claim, ctx);
     for (let attempt = 1; ; attempt += 1) {
       try {
-        return await this.storage.saveAnomalyEventIfNoneOpen(stored, ctx.connectionId);
+        const saved = await this.storage.saveAnomalyEventIfNoneOpen(stored, ctx.connectionId);
+        return saved ? stored : null;
       } catch (err) {
         if (attempt >= GUARD_EVENT_SAVE_ATTEMPTS) {
           this.logger.error(
             `Could not save the guard event of placement action ${actionId}; raising none`,
             err,
           );
-          return false;
+          return null;
         }
       }
     }
