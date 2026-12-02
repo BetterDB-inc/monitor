@@ -224,6 +224,59 @@ describe('verifyMove', () => {
     expect(verdict.reason).toBeUndefined();
   });
 
+  describe('when targets run over their projection', () => {
+    const before = { src: 1_000_000, t1: 100_000, t2: 100_000, n4: 100_000, n5: 100_000 };
+    const spread = [
+      {
+        stepIndex: 0,
+        sourceNodeId: 'src',
+        targetNodeId: 't1',
+        slotCpu: 250_000,
+        slotCpuNow: 250_000,
+      },
+      {
+        stepIndex: 1,
+        sourceNodeId: 'src',
+        targetNodeId: 't2',
+        slotCpu: 250_000,
+        slotCpuNow: 250_000,
+      },
+    ];
+    const after = { src: 500_000, t1: 700_000, t2: 525_000, n4: 100_000, n5: 100_000 };
+    const live = (overrides: Partial<VerifyMoveInput> = {}) =>
+      input({ nodeBefore: before, moved: spread, samples: windowOf(after), ...overrides });
+
+    it('judges the move when the targets alone push the median over 30% of the projection', () => {
+      const verdict = verifyMove(live());
+
+      expect(verdict.verdict).toBe('pass');
+      expect(verdict.reason).toBeUndefined();
+      expect(verdict.measuredNodeRatio).toBeCloseTo(1);
+    });
+
+    it('is inconclusive when the primaries outside the move moved by more than 30%', () => {
+      const verdict = verifyMove(
+        live({ samples: windowOf({ ...after, n4: 140_000, n5: 140_000 }) }),
+      );
+
+      expect(verdict.verdict).toBe('inconclusive');
+      expect(verdict.reason).toBe('cluster_moved');
+    });
+
+    it('measures the drift on every primary when no primary is outside the move', () => {
+      const three = { src: before.src, t1: before.t1, t2: before.t2 };
+      const verdict = verifyMove(
+        live({
+          nodeBefore: three,
+          samples: windowOf({ src: 500_000, t1: 700_000, t2: 525_000 }),
+        }),
+      );
+
+      expect(verdict.verdict).toBe('inconclusive');
+      expect(verdict.reason).toBe('cluster_moved');
+    });
+  });
+
   it('is inconclusive with no samples', () => {
     const verdict = verifyMove(input({ samples: [] }));
 

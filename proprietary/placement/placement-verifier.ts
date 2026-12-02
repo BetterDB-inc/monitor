@@ -100,20 +100,20 @@ export function verifyMove(input: VerifyMoveInput): PlacementVerdict {
   const actualDrop = nodeRatioBefore - measuredNodeRatio;
   const measured = { ...base, actualDrop, measuredNodeRatio };
 
+  if (measuredPrimaries.length === 0 || !(source in window.nodeCpu)) {
+    return { ...measured, verdict: 'inconclusive', worse: [], reason: 'no_samples' };
+  }
+
+  const inMove = new Set([...sources, ...targets]);
+  const outside = measuredPrimaries.filter((node) => !inMove.has(node));
+  const reference = outside.length > 0 ? outside : measuredPrimaries;
+  const referenceProjected = median(reference.map((node) => projected[node]));
+  const referenceMeasured = median(reference.map((node) => window.nodeCpu[node]));
   if (
-    measuredPrimaries.length === 0 ||
-    !(source in window.nodeCpu) ||
-    Math.abs(medianMeasured - medianProjected) > PLACEMENT_CLUSTER_MOVED_SHARE * medianProjected
+    Math.abs(referenceMeasured - referenceProjected) >
+    PLACEMENT_CLUSTER_MOVED_SHARE * referenceProjected
   ) {
-    return {
-      ...measured,
-      verdict: 'inconclusive',
-      worse: [],
-      reason:
-        measuredPrimaries.length === 0 || !(source in window.nodeCpu)
-          ? 'no_samples'
-          : 'cluster_moved',
-    };
+    return { ...measured, verdict: 'inconclusive', worse: [], reason: 'cluster_moved' };
   }
 
   const worse: PlacementWorseNode[] = [];
