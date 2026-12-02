@@ -714,6 +714,34 @@ describe('PlacementProposer', () => {
     expect(t.proposed).toEqual([]);
   });
 
+  it('reads neither the budget, the key sizes nor the open steps in a pass where nothing changed', async () => {
+    const t = setup();
+    const budgetOf = jest.fn(async () => ({ jobsUsed: 0, bytesUsed: 0 }));
+    const bytesPerKeyOf = jest.fn(async () => 50);
+    const proposer = new PlacementProposer({
+      store: t.store,
+      plansOf: () => [plan()],
+      triggerOf: () => over(),
+      policyOf: async () => t.policy,
+      budgetOf,
+      bytesPerKeyOf,
+      knows: () => true,
+      now: t.clock,
+    });
+    await proposer.proposeFor('seed');
+    budgetOf.mockClear();
+    bytesPerKeyOf.mockClear();
+    const steps = jest.spyOn(t.store, 'getPlacementAction');
+
+    t.advance(30_000);
+    await proposer.proposeFor('seed');
+
+    expect(await t.open()).toHaveLength(1);
+    expect(budgetOf).not.toHaveBeenCalled();
+    expect(bytesPerKeyOf).not.toHaveBeenCalled();
+    expect(steps).not.toHaveBeenCalled();
+  });
+
   it('reads the steps of the open proposals at once', async () => {
     const t = setup();
     t.plans.set('seed', [plan('s1'), plan('s2'), plan('s3')]);
