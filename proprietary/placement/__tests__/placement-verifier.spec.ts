@@ -366,6 +366,46 @@ describe('verifyMove', () => {
       expect(verdict.reason).toBe('cluster_moved');
     });
 
+    it('bounds the drift by the slot CPU of every move, not the largest alone', () => {
+      const idle = { src: 750_000, t1: 3_000, t2: 3_000, n4: 3_000, n5: 3_000 };
+      const verdict = verifyMove(
+        live({
+          nodeBefore: idle,
+          samples: windowOf({
+            src: 250_000,
+            t1: 253_000,
+            t2: 253_000,
+            n4: 113_000,
+            n5: 113_000,
+          }),
+        }),
+      );
+
+      expect(verdict.verdict).toBe('pass');
+      expect(verdict.reason).toBeUndefined();
+    });
+
+    it('bounds the drift of busy outside primaries by their projection when the move is small', () => {
+      const busy = { src: 1_500_000, t1: 100_000, t2: 100_000, n4: 1_000_000, n5: 1_000_000 };
+      const small = spread.map((move) => ({ ...move, slotCpu: 25_000, slotCpuNow: 25_000 }));
+      const verdict = verifyMove(
+        live({
+          nodeBefore: busy,
+          moved: small,
+          samples: windowOf({
+            src: 1_450_000,
+            t1: 125_000,
+            t2: 125_000,
+            n4: 1_100_000,
+            n5: 1_100_000,
+          }),
+        }),
+      );
+
+      expect(verdict.verdict).toBe('pass');
+      expect(verdict.reason).toBeUndefined();
+    });
+
     it('measures the drift on every primary when no primary is outside the move', () => {
       const three = { src: before.src, t1: before.t1, t2: before.t2 };
       const verdict = verifyMove(

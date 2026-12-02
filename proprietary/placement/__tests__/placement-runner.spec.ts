@@ -4128,6 +4128,19 @@ describe('PlacementRunner', () => {
       expect(port.outcomes).toEqual([{ id: 'action-1', state: 'succeeded' }]);
     });
 
+    it('announces the outcome and closes the event when keeping the PING clients fails', async () => {
+      await start();
+      port.keepPingClients = () => {
+        throw new Error('discovery is gone');
+      };
+
+      await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+      expect((await stored()).state).toBe('succeeded');
+      expect(port.outcomes).toEqual([{ id: 'action-1', state: 'succeeded' }]);
+      expect(port.resolved).toEqual([['event-1']]);
+    });
+
     it('announces no outcome from a runner that lost the write that ended the move', async () => {
       await start();
       const transition = store.transitionPlacementAction.bind(store);
@@ -4303,8 +4316,11 @@ describe('PlacementRunner', () => {
       ).toEqual(
         new Set(['seed src', 'seed t1', 'seed t2', 'other o-src', 'other o-t1', 'other o-t2']),
       );
+      port.pinged = [];
+      await runFor(READ_MS, PROJECTED);
+      expect(new Set(port.pinged)).toEqual(new Set(['src', 't1', 't2', 'o-src', 'o-t1', 'o-t2']));
 
-      await runFor(4 * MINUTE + READ_MS, PROJECTED);
+      await runFor(4 * MINUTE, PROJECTED);
 
       expect((await stored()).state).toBe('succeeded');
       expect((await store.getPlacementAction('action-9'))?.action.state).toBe('verifying');
@@ -4316,6 +4332,9 @@ describe('PlacementRunner', () => {
         ]),
       );
       expect(port.kept.at(-1)?.every((each) => each.connectionId === 'other')).toBe(true);
+      port.pinged = [];
+      await runFor(READ_MS, PROJECTED);
+      expect(new Set(port.pinged)).toEqual(new Set(['o-src', 'o-t1', 'o-t2']));
     });
 
     it('keeps the PING clients of the nodes it verifies', async () => {
@@ -4455,6 +4474,41 @@ describe('PlacementRunner', () => {
         ]);
         expect(port.endedActions).toEqual(expect.arrayContaining(['action-1', 'action-2']));
         expect(one.actionOpen('seed-a')).toBe(false);
+      });
+
+      it('rolls back a worse move in the round that judged it when keeping the PING clients fails', async () => {
+        await start();
+        port.keepPingClients = () => {
+          throw new Error('discovery is gone');
+        };
+        port.pings.set('t1', 80);
+
+        await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+        expect((await stored()).state).toBe('rolling_back');
+        expect((await rollback()).action.kind).toBe('rollback');
+        expect(warnings).toContain('Keeping the PING clients failed: discovery is gone');
+        expect(warnings.filter((each) => each.includes('tick failed'))).toEqual([]);
+      });
+
+      it('announces nothing from a gate cancel that lost its write to another runner', async () => {
+        await start();
+        port.pings.set('t1', 80);
+        one.setGate(async () => SLOW_GATE);
+        await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+        port.outcomes = [];
+        const transition = store.transitionPlacementAction.bind(store);
+        store.transitionPlacementAction = async (id, from, patch, guard) => {
+          if (id === 'action-2' && patch.state === 'rollback_failed') {
+            await transition(id, from, { ...patch, state: 'rollback_blocked' }, guard);
+          }
+          return transition(id, from, patch, guard);
+        };
+
+        await one.cancelSource('seed-a', 'src', ACTOR);
+
+        expect((await rollback()).action.state).toBe('rollback_blocked');
+        expect(port.outcomes).toEqual([]);
       });
 
       it('does not hold the rollback on the slow node it moves slots off', async () => {

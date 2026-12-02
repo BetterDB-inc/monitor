@@ -2109,7 +2109,11 @@ export class PlacementRunner implements SlotMoveFollower {
         nodeId: node.nodeId,
       })),
     );
-    this.port.keepPingClients([...pinged, ...this.verifiedPingNodes(verifying)]);
+    try {
+      this.port.keepPingClients([...pinged, ...this.verifiedPingNodes(verifying)]);
+    } catch (err) {
+      this.warn(`Keeping the PING clients failed: ${errorText(err)}`);
+    }
   }
 
   private verifiedPingNodes(

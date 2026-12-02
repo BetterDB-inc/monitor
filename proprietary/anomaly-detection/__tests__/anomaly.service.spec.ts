@@ -4496,6 +4496,7 @@ describe('AnomalyService', () => {
             evictNodeClient: jest.fn(),
             retainAddressConnections: jest.fn().mockResolvedValue(undefined),
             releaseConnection: jest.fn().mockResolvedValue(undefined),
+            keepPingClients: jest.fn(),
           };
           (service as any).clusterDiscovery = discovery;
           return { clients, discovery };
