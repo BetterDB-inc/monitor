@@ -2548,6 +2548,45 @@ describe('PlacementService in Approve mode', () => {
     expect((await service.getAction('seed', 'p1'))?.action.gate?.warnings).toEqual([outside]);
   });
 
+  it.each([
+    [
+      'cooldown',
+      (t: Awaited<ReturnType<typeof approving>>) =>
+        t.runner.cooldownOf.mockResolvedValue({
+          cooldown: new Set([3]),
+          noReturn: new Map<number, Set<string>>(),
+        }),
+    ],
+    [
+      'no_return',
+      (t: Awaited<ReturnType<typeof approving>>) =>
+        t.runner.cooldownOf.mockResolvedValue({
+          cooldown: new Set<number>(),
+          noReturn: new Map([[3, new Set(['b'])]]),
+        }),
+    ],
+    [
+      'budget',
+      (t: Awaited<ReturnType<typeof approving>>) =>
+        t.runner.budgetOf.mockResolvedValue({
+          jobsUsed: 0,
+          bytesUsed: DEFAULT_PLACEMENT_SETTINGS.maxBytesPerHour - 500,
+        }),
+    ],
+  ] as const)('shows the %s blocker of a proposal an approval would meet', async (kind, change) => {
+    const t = await approving();
+    await propose(t.storage, { id: 'p1' });
+    change(t);
+    const blocked = {
+      allowed: false,
+      blockers: [expect.objectContaining({ kind })],
+      warnings: expect.any(Array),
+    };
+
+    expect((await t.service.listActions('seed', {})).items[0].gate).toEqual(blocked);
+    expect((await t.service.getAction('seed', 'p1'))?.action.gate).toEqual(blocked);
+  });
+
   it('runs the safety checks again on approval instead of reusing the listed ones', async () => {
     const { service, storage, runner, anomaly } = await approving();
     await propose(storage, { id: 'p1' });
@@ -2736,6 +2775,24 @@ describe('PlacementService in Approve mode', () => {
     expect(anomaly.bytesPerKeyOf).toHaveBeenCalledTimes(1);
     expect(await storage.listOpenPlacementActions()).toEqual([proposal]);
     expect(anomaly.placementActionProposed).toHaveBeenCalledTimes(1);
+  });
+
+  it('proposes nothing for a plan whose slots are in their cooldown', async () => {
+    const { service, storage, anomaly, runner, feed } = await approving();
+    const now = Date.now();
+    await service.settingsOf('seed');
+    feed('seed', now - 30 * 60_000, now);
+    anomaly.placementPlans.mockReturnValue([proposalPlan()]);
+    runner.cooldownOf.mockResolvedValue({
+      cooldown: new Set([3]),
+      noReturn: new Map<number, Set<string>>(),
+    });
+    const [[tick]] = runner.setProposer.mock.calls as unknown as Array<[() => Promise<void>]>;
+
+    await tick();
+
+    expect(await storage.listOpenPlacementActions()).toEqual([]);
+    expect(anomaly.placementActionProposed).not.toHaveBeenCalled();
   });
 
   it('keeps a proposal while the plans are gone and ends it once its source owns no slots', async () => {

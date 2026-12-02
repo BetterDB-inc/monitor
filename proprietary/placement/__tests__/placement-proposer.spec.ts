@@ -89,6 +89,8 @@ function setup() {
   };
   let bytesPerKey: number | null = 50;
   const owners: { ids: string[] | null } = { ids: null };
+  const churn = { cooldown: 0, noReturn: 0 };
+  const churned: Array<RebalancePlan['moves']> = [];
   const proposed: Array<{ action: PlacementAction; steps: PlacementStep[] }> = [];
   const proposer = new PlacementProposer({
     monitorId: 'monitor-1',
@@ -96,6 +98,10 @@ function setup() {
     plansOf: (seedId) => plans.get(seedId) ?? [],
     triggerOf: (_seedId, shardId) => triggers.get(shardId) ?? null,
     slotOwnersOf: () => owners.ids,
+    churnOf: async (_seedId, moves) => {
+      churned.push(moves);
+      return churn;
+    },
     policyOf: async () => policy,
     budgetOf: async () => budget,
     bytesPerKeyOf: async () => bytesPerKey,
@@ -113,6 +119,8 @@ function setup() {
     policy,
     proposed,
     owners,
+    churn,
+    churned,
     advance: (ms: number) => (now += ms),
     clock: () => now,
     setBytesPerKey: (value: number | null) => (bytesPerKey = value),
@@ -227,6 +235,28 @@ describe('PlacementProposer', () => {
     t.triggers.set('src', over('short_history'));
     await t.proposer.proposeFor('seed');
     expect(await t.open()).toEqual([]);
+  });
+
+  it.each([
+    ['moved in the cooldown', { cooldown: 3, noReturn: 0 }],
+    ['would go back to a shard they left', { cooldown: 0, noReturn: 2 }],
+  ])('proposes nothing for a plan with slots that %s', async (_why, churn) => {
+    const t = setup();
+    Object.assign(t.churn, churn);
+
+    await t.proposer.proposeFor('seed');
+
+    expect(await t.open()).toEqual([]);
+    expect(t.proposed).toEqual([]);
+  });
+
+  it('checks the churn of the moves it would propose after the trim', async () => {
+    const t = setup();
+    t.budget.jobsUsed = t.policy.settings.maxMigrationsPerHour - 1;
+
+    await t.proposer.proposeFor('seed');
+
+    expect(t.churned.map((moves) => moves.map((each) => each.targetShardId))).toEqual([['t1']]);
   });
 
   it('proposes nothing while slot moves are paused', async () => {

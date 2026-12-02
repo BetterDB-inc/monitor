@@ -78,7 +78,7 @@ import {
 } from './placement-support';
 import { placementBalance } from './placement-balance';
 import { PlacementTriggers } from './placement-trigger';
-import { PLACEMENT_EPOCH_WINDOW_MS, placementGate } from './placement-gate';
+import { PLACEMENT_EPOCH_WINDOW_MS, placementGate, placementMoveTooBig } from './placement-gate';
 import { slotsOf } from './placement-steps';
 import { pingBaselineFrom } from './placement-guard';
 import {
@@ -312,6 +312,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
           mode: await this.runningMode(seedId, policy),
         };
       },
+      churnOf: (seedId, moves, settings) => this.churnSlots(seedId, moves, settings, Date.now()),
       budgetOf: (seedId) => this.runner.budgetOf(seedId),
       bytesPerKeyOf: (seedId, shardId) => this.anomaly.bytesPerKeyOf(seedId, shardId),
       knows: (seedId) => Boolean(this.registry.getConfig(seedId)),
@@ -616,7 +617,11 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   ): Promise<{ action: PlacementActionView; steps: PlacementStep[] } | null> {
     const read = await this.readAction(connectionId, actionId);
     if (!read) return null;
-    const [action] = await this.withGates(connectionId, [read.action]);
+    const [action] = await this.withGates(
+      connectionId,
+      [read.action],
+      new Map([[read.action.id, read.steps]]),
+    );
     return { ...read, action };
   }
 
@@ -631,15 +636,17 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   private async withGates(
     connectionId: string,
     actions: PlacementAction[],
+    known?: ReadonlyMap<string, PlacementStep[]>,
   ): Promise<PlacementActionView[]> {
     const proposed = actions.filter((action) => action.state === 'proposed');
     if (proposed.length === 0) return actions;
-    const gates = await this.cachedGates(
-      connectionId,
-      proposed.map((action) => action.plan as RebalancePlan),
-      undefined,
-      'display',
-    );
+    const plans = proposed.map((action) => action.plan as RebalancePlan);
+    const stepBytesOf = async (plan: RebalancePlan): Promise<number[]> => {
+      const action = proposed[plans.indexOf(plan)];
+      const steps = known?.get(action.id) ?? (await this.storage.getPlacementAction(action.id))?.steps;
+      return (steps ?? []).map((step) => step.bytesEstimated);
+    };
+    const gates = await this.cachedGates(connectionId, plans, undefined, 'display', stepBytesOf);
     return actions.map((action) => {
       const index = proposed.indexOf(action);
       return index === -1 ? action : { ...action, gate: gates[index] };
@@ -953,6 +960,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     plans: readonly RebalancePlan[],
     policy?: PlacementSettingsRead,
     slot: 'run' | 'display' = 'run',
+    stepBytesOf?: (plan: RebalancePlan) => Promise<number[]>,
   ): Promise<PlacementGateResult[]> {
     const ttlMs = slot === 'display' ? DISPLAY_GATE_CACHE_MS : GATE_CACHE_MS;
     const now = Date.now();
@@ -981,7 +989,8 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     return Promise.all(
       plans.map(
         (plan, index) =>
-          gates[index] ?? this.gateFromCluster(connectionId, plan, cluster, policy, slot),
+          gates[index] ??
+          this.gateFromCluster(connectionId, plan, cluster, policy, slot, stepBytesOf),
       ),
     );
   }
@@ -992,21 +1001,34 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     cluster: Promise<PlacementClusterRead>,
     policy: PlacementSettingsRead | undefined,
     slot: 'run' | 'display',
+    stepBytesOf?: (plan: RebalancePlan) => Promise<number[]>,
   ): Promise<PlacementGateResult> {
     const key = this.gateKeyFor(connectionId, plan);
     const cacheKey = gateCacheKey(connectionId, plan, slot);
-    const subject = {
+    const subject: PlacementGateSubject = {
       sourceShardId: plan.sourceShardId,
       targetShardIds: targetsOf(plan.moves),
       moveCount: plan.moves.length,
+      moves: plan.moves.map(({ targetShardId, ranges }) => ({ targetShardId, ranges })),
     };
     const shardIds = [subject.sourceShardId, ...subject.targetShardIds];
     const owns = () => this.gateReads.get(cacheKey)?.read === read;
-    const read = Promise.all([cluster, policy ?? this.settingsOf(this.seedOf(connectionId))])
-      .then(async ([shared, used]) => {
-        const gate = await this.judgeGate(connectionId, subject, 'approve', shared, {
-          policy: used,
-        });
+    const read = Promise.all([
+      cluster,
+      policy ?? this.settingsOf(this.seedOf(connectionId)),
+      stepBytesOf?.(plan) ?? [],
+    ])
+      .then(async ([shared, used, stepBytes]) => {
+        const moveBytes =
+          stepBytes.find((bytes) => placementMoveTooBig(bytes, used.settings) !== null) ??
+          stepBytes[0];
+        const gate = await this.judgeGate(
+          connectionId,
+          { ...subject, moveBytes },
+          'approve',
+          shared,
+          { policy: used },
+        );
         if (owns()) {
           this.gateCache.set(cacheKey, {
             at: Date.now(),

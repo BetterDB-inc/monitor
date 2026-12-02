@@ -50,6 +50,11 @@ export interface PlacementProposerDeps {
   plansOf: (seedId: string) => RebalancePlan[];
   triggerOf: (seedId: string, shardId: string) => PlacementTriggerRead | null;
   slotOwnersOf?: (seedId: string) => readonly string[] | null;
+  churnOf?: (
+    seedId: string,
+    moves: RebalancePlan['moves'],
+    settings: PlacementSettings,
+  ) => Promise<{ cooldown: number; noReturn: number }>;
   policyOf: (seedId: string) => Promise<PlacementProposalPolicy>;
   budgetOf: (seedId: string) => Promise<{ jobsUsed: number; bytesUsed: number }>;
   bytesPerKeyOf: (seedId: string, shardId: string) => Promise<number | null>;
@@ -255,7 +260,7 @@ export class PlacementProposer {
         };
       }
       const sized = await this.sized(seedId, plan, policy, budget);
-      if (!sized) continue;
+      if (!sized || (await this.churns(seedId, sized.plan, settings))) continue;
       rejected ??= await this.rejectedSince(seedId, now);
       if (rejected.some((action) => sharesMoves(sized.plan, action))) continue;
       if (existing) {
@@ -280,6 +285,16 @@ export class PlacementProposer {
     if (settings.excludedShardIds.includes(source)) return true;
     if (this.deps.triggerOf(seedId, source)?.state === 'under') return true;
     return owners !== null && owners.length > 0 && !owners.includes(source);
+  }
+
+  private async churns(
+    seedId: string,
+    plan: RebalancePlan,
+    settings: PlacementSettings,
+  ): Promise<boolean> {
+    if (!this.deps.churnOf) return false;
+    const { cooldown, noReturn } = await this.deps.churnOf(seedId, plan.moves, settings);
+    return cooldown > 0 || noReturn > 0;
   }
 
   private async heldBy(
