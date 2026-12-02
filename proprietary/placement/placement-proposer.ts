@@ -260,6 +260,8 @@ export class PlacementProposer {
       }
       const sized = await this.sized(seedId, plan, policy, budget);
       if (!sized) continue;
+      rejected ??= await this.rejectedSince(seedId, now);
+      if (rejected.some((action) => sharesMoves(sized.plan, action))) continue;
       if (existing) {
         const message = policyChanged
           ? PLACEMENT_PROPOSAL_POLICY_CHANGED
@@ -267,8 +269,6 @@ export class PlacementProposer {
         if (!(await this.expire(existing, message))) continue;
         held.delete(plan.sourceShardId);
       }
-      rejected ??= await this.rejectedSince(seedId, now);
-      if (rejected.some((action) => sharesMoves(sized.plan, action))) continue;
       const steps = await this.create(seedId, sized.plan, sized.bytesPerKey, policy, now);
       if (steps) held.set(plan.sourceShardId, useOf(steps));
     }

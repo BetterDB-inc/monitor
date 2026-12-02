@@ -652,6 +652,62 @@ describe('PlacementProposer', () => {
     expect((await t.open()).map((action) => action.id)).toEqual(['p2']);
   });
 
+  const proposeAfterReject = async (t: ReturnType<typeof setup>, next: RebalancePlan) => {
+    t.setSettings({ maxMigrationsPerHour: 1 });
+    await t.proposer.proposeFor('seed');
+    await reject(t, 'p1');
+    t.plans.set('seed', [next]);
+    t.advance(30_000);
+    await t.proposer.proposeFor('seed');
+    expect(await shape(t)).toEqual([['p2', 'src', 1]]);
+  };
+
+  it('keeps its proposal when a policy change sizes it into rejected moves', async () => {
+    const t = setup();
+    await proposeAfterReject(t, reversed());
+
+    t.setSettings({ maxMigrationsPerHour: 2 });
+    t.policy.version = 4;
+    t.advance(30_000);
+    await t.proposer.proposeFor('seed');
+
+    expect((await t.open()).map((action) => [action.id, action.policyVersion])).toEqual([
+      ['p2', 3],
+    ]);
+    expect(t.proposed).toHaveLength(2);
+  });
+
+  it('keeps its proposal when the plan changes into rejected moves', async () => {
+    const t = setup();
+    await proposeAfterReject(t, reversed());
+
+    t.plans.set('seed', [{ ...plan('src', ['t1', 't3']), moves: [move('t1', [[0, 9]])] }]);
+    t.advance(30_000);
+    await t.proposer.proposeFor('seed');
+
+    expect(await shape(t)).toEqual([['p2', 'src', 1]]);
+    expect(t.proposed).toHaveLength(2);
+  });
+
+  it('replaces its proposal after a policy change whose plan shares no rejected move', async () => {
+    const t = setup();
+    await proposeAfterReject(t, {
+      ...plan('src', ['t2', 't3']),
+      moves: [move('t2', [[10, 19]]), move('t3', [[20, 29]])],
+    });
+
+    t.setSettings({ maxMigrationsPerHour: 2 });
+    t.policy.version = 4;
+    t.advance(30_000);
+    await t.proposer.proposeFor('seed');
+
+    expect(await shape(t)).toEqual([['p3', 'src', 2]]);
+    expect((await t.store.getPlacementAction('p2'))?.action).toMatchObject({
+      state: 'expired',
+      message: 'The policy changed before it was approved.',
+    });
+  });
+
   it.each(['approved', 'running', 'verifying', 'aborted_pending'] as const)(
     'proposes nothing for a source whose action is %s, and proposes again once it ends',
     async (state) => {
