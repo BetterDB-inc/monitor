@@ -553,6 +553,27 @@ describe('PlacementProposer', () => {
     expect(old?.steps.map((step) => step.state)).toEqual(['cancelled', 'cancelled']);
   });
 
+  it.each([
+    [
+      'has too short a history',
+      (t: ReturnType<typeof setup>) => t.triggers.set('src', over('short_history')),
+    ],
+    ['has no trigger read', (t: ReturnType<typeof setup>) => t.triggers.delete('src')],
+  ])('keeps its proposal while the trigger of the source %s', async (_change, change) => {
+    const t = setup();
+    await t.proposer.proposeFor('seed');
+
+    change(t);
+    t.advance(30_000);
+    await t.proposer.proposeFor('seed');
+    t.triggers.set('src', over());
+    t.advance(30_000);
+    await t.proposer.proposeFor('seed');
+
+    expect((await t.open()).map((action) => action.id)).toEqual(['p1']);
+    expect(t.proposed).toHaveLength(1);
+  });
+
   it('frees the hour for another shard once its proposal matches no plan', async () => {
     const t = setup();
     t.plans.set('seed', [plan('src'), plan('src2', ['t3', 't4'])]);

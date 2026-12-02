@@ -216,17 +216,23 @@ export class PlacementProposer {
     )
       return;
     const { settings } = policy;
-    const wanted = this.deps
+    const eligible = this.deps
       .plansOf(seedId)
       .filter(
         (plan) =>
-          !busy.has(plan.sourceShardId) &&
-          !settings.excludedShardIds.includes(plan.sourceShardId) &&
-          this.deps.triggerOf(seedId, plan.sourceShardId)?.state === 'over',
+          !busy.has(plan.sourceShardId) && !settings.excludedShardIds.includes(plan.sourceShardId),
       );
+    const triggers = new Map(
+      eligible.map((plan) => [
+        plan.sourceShardId,
+        this.deps.triggerOf(seedId, plan.sourceShardId)?.state ?? 'short_history',
+      ]),
+    );
+    const wanted = eligible.filter((plan) => triggers.get(plan.sourceShardId) === 'over');
     for (const action of [...open]) {
       if (!this.owns(action)) continue;
-      if (wanted.some((plan) => plan.sourceShardId === action.sourceShardId)) continue;
+      const trigger = triggers.get(action.sourceShardId);
+      if (trigger !== undefined && trigger !== 'under') continue;
       if (await this.expire(action, PLACEMENT_PROPOSAL_UNMATCHED))
         open.splice(open.indexOf(action), 1);
     }
