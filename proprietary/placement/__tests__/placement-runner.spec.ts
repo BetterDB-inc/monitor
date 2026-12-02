@@ -4025,6 +4025,23 @@ describe('PlacementRunner', () => {
       expect(one.actionOpen('seed-a')).toBe(false);
     });
 
+    it('passes a move whose targets run over their projection and push the median up, as on a live cluster', async () => {
+      const quiet = { src: 500_000, t1: 50_000, t2: 50_000, t3: 40_000, n4: 40_000, n5: 40_000 };
+      await start({}, quiet);
+
+      await runFor(MINUTE + 10 * MINUTE + READ_MS, {
+        ...quiet,
+        src: 350_000,
+        t1: 200_000,
+        t2: 187_500,
+      });
+
+      const action = await stored();
+      expect(action.state).toBe('succeeded');
+      expect(action.verdict).toMatchObject({ verdict: 'pass', worse: [] });
+      expect((action.verdict as { reason?: string }).reason).toBeUndefined();
+    });
+
     it('ends a move ineffective when the node CPU stays on the source', async () => {
       await start();
 
