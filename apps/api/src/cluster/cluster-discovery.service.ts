@@ -681,12 +681,13 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     return null;
   }
 
-  private async reserveNodeClientSlot(): Promise<void> {
+  private nodeClientCount(): number {
+    return this.discoveredNodes.size + this.pingClients.size + this.pendingNodeClients;
+  }
+
+  private async reserveNodeClientSlot(): Promise<boolean> {
     let cleanedUp = false;
-    while (
-      this.discoveredNodes.size + this.pingClients.size + this.pendingNodeClients >=
-      this.MAX_CONNECTIONS
-    ) {
+    while (this.nodeClientCount() >= this.MAX_CONNECTIONS) {
       if (!cleanedUp) {
         cleanedUp = true;
         this.warnAboutPoolLimit();
@@ -701,7 +702,9 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
       this.discoveredNodes.delete(oldestNodeId);
       void this.closeNodeClient(oldest.client).catch(() => undefined);
     }
+    const room = this.nodeClientCount() < this.MAX_CONNECTIONS;
     this.pendingNodeClients += 1;
+    return room;
   }
 
   private warnAboutPoolLimit(): void {
@@ -1047,6 +1050,23 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     if (raced) return raced;
     if (this.pingKept && !this.pingKept.has(key)) return undefined;
     if (!address) return 'unlisted';
+    const room = await this.reserveNodeClientSlot();
+    try {
+      const opened = this.pingClients.get(key);
+      if (opened || !room) return opened;
+      if (this.pingKept && !this.pingKept.has(key)) return undefined;
+      return this.openPingClient(key, ownerId, address, connectTimeoutMs);
+    } finally {
+      this.releaseNodeClientSlot();
+    }
+  }
+
+  private openPingClient(
+    key: string,
+    ownerId: string | undefined,
+    address: { node: DiscoveredNode; host: string; port: number; key: string },
+    connectTimeoutMs: number,
+  ): PingClient {
     const client = new Valkey({
       ...this.nodeClientOptions(ownerId, address.node, address.host, address.port),
       maxRetriesPerRequest: 0,

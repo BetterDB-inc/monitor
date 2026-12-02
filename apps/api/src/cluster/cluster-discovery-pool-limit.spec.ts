@@ -118,6 +118,31 @@ describe('ClusterDiscoveryService node client limit', () => {
     expect(openClients()).toBe(POOL_LIMIT);
   });
 
+  it('makes room for a PING client on a full pool, so the total stays at the limit', async () => {
+    const now = jest.spyOn(Date, 'now').mockReturnValue(START);
+    await Promise.all(
+      nodes.slice(0, POOL_LIMIT).map((node) => service.getNodeConnection(node.id, 'seed')),
+    );
+    now.mockReturnValue(START + COMMAND_TIMEOUT_MS + 1);
+
+    expect(await service.pingNodeAlone(spare.id, 'seed', 500)).toEqual(expect.any(Number));
+
+    expect(openClients()).toBe(POOL_LIMIT);
+  });
+
+  it('answers no reply, without a new client, while the full pool has no client to close', async () => {
+    jest.spyOn(Date, 'now').mockReturnValue(START);
+    await Promise.all(
+      nodes.slice(0, POOL_LIMIT).map((node) => service.getNodeConnection(node.id, 'seed')),
+    );
+    const created = createdClients();
+
+    expect(await service.pingNodeAlone(spare.id, 'seed', 500)).toBeNull();
+
+    expect(createdClients()).toBe(created);
+    expect(openClients()).toBe(POOL_LIMIT);
+  });
+
   it('hands every caller a usable client when more callers than the limit ask at the same time', async () => {
     const clients = await askAtTheSameTime();
 
