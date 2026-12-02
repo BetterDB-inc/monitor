@@ -169,6 +169,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
   private readonly PING_RECHECK_BACKOFF_MS = 1_000;
   private readonly PING_RECHECK_BACKOFF_MAX_MS = 60_000;
   private pingRecheckBackoff: Map<string, { until: number; delayMs: number }> = new Map();
+  private pingStaleBackoff: Map<string, { until: number; delayMs: number }> = new Map();
   private pendingNodeClients = 0;
   private openingNodeClients = new Set<OpeningNodeClient>();
   private poolLimitWarnedAt = 0;
@@ -1009,9 +1010,10 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     if (!kept || kept === 'unlisted' || kept === 'no_slot') return kept ?? null;
     if (!(await kept.ready)) {
       this.dropPingClient(key, kept.client);
-      if (kept.unreachable) this.markTopologyStale(ownerId);
+      if (kept.unreachable) this.markStaleAfterRefusal(key, ownerId);
       return null;
     }
+    this.pingStaleBackoff.delete(key);
     if (kept.inFlight) {
       if (performance.now() - kept.inFlightSince > connectTimeoutMs) {
         this.dropPingClient(key, kept.client);
@@ -1115,6 +1117,21 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     }
   }
 
+  private markStaleAfterRefusal(key: string, ownerId: string | undefined): void {
+    const backoff = this.pingStaleBackoff.get(key);
+    const now = performance.now();
+    if (backoff && now < backoff.until) return;
+    const delayMs = this.nextBackoffMs(backoff);
+    this.pingStaleBackoff.set(key, { until: now + delayMs, delayMs });
+    this.markTopologyStale(ownerId);
+  }
+
+  private nextBackoffMs(backoff: { delayMs: number } | undefined): number {
+    return backoff
+      ? Math.min(backoff.delayMs * 2, this.PING_RECHECK_BACKOFF_MAX_MS)
+      : this.PING_RECHECK_BACKOFF_MS;
+  }
+
   private markTopologyStale(ownerId: string | undefined): void {
     const cached = this.discoveryCacheByConnection.get(ownerId ?? '');
     if (cached) cached.lastDiscoveryTime = 0;
@@ -1148,9 +1165,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
         }
       },
       () => {
-        const delayMs = backoff
-          ? Math.min(backoff.delayMs * 2, this.PING_RECHECK_BACKOFF_MAX_MS)
-          : this.PING_RECHECK_BACKOFF_MS;
+        const delayMs = this.nextBackoffMs(backoff);
         this.pingRecheckBackoff.set(owner, { until: performance.now() + delayMs, delayMs });
       },
     );
@@ -1168,6 +1183,9 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     this.pingKept = kept;
     for (const key of [...this.pingClients.keys()]) {
       if (!kept.has(key)) this.dropPingClient(key);
+    }
+    for (const key of [...this.pingStaleBackoff.keys()]) {
+      if (!kept.has(key)) this.pingStaleBackoff.delete(key);
     }
   }
 
@@ -1195,6 +1213,9 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     this.discoveryInFlight.delete(connectionId);
     this.discoveryFailureLoggedAt.delete(connectionId);
     this.pingRecheckBackoff.delete(connectionId);
+    for (const key of [...this.pingStaleBackoff.keys()]) {
+      if (key.startsWith(`${connectionId} `)) this.pingStaleBackoff.delete(key);
+    }
     this.releaseOwnNodeClient(connectionId);
     await Promise.allSettled(owned.map(([, connection]) => this.closeNodeClient(connection.client)));
   }
@@ -1232,6 +1253,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     );
     this.discoveredNodes.clear();
     this.discoveryCacheByConnection.clear();
+    this.pingStaleBackoff.clear();
     for (const [key, own] of [...this.ownNodeClients]) this.dropOwnNodeClient(key, own);
     this.logger.log('All node connections closed');
   }

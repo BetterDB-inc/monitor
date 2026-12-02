@@ -47,6 +47,7 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
   let infoMuted: boolean;
   let pingMuted: boolean;
   let adapter: { getClusterNodes: jest.Mock };
+  let deadPort: number;
   let service: ClusterDiscoveryService;
 
   const pingUntilDropped = async (): Promise<boolean> => {
@@ -100,7 +101,7 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     const { port } = server.address() as AddressInfo;
-    const deadPort = await closedPort();
+    deadPort = await closedPort();
     const seed = {
       getClusterNodes: jest
         .fn()
@@ -347,6 +348,55 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
       }
     ).discoveryCacheByConnection.forEach((cache) => (cache.lastDiscoveryTime = 0));
   };
+
+  it('rediscovers a bounded number of times while a node keeps refusing the connection', async () => {
+    const start = performance.now();
+    const clock = jest.spyOn(performance, 'now').mockReturnValue(start);
+    const pingAt = async (at: number) => {
+      clock.mockReturnValue(start + at);
+      expect(await service.pingNodeAlone(DEAD_ID, 'seed', 500)).toBeNull();
+    };
+
+    for (let round = 0; round < 10; round += 1) await pingAt(round * 100);
+    expect(adapter.getClusterNodes).toHaveBeenCalledTimes(2);
+
+    await pingAt(1_100);
+    await pingAt(1_200);
+    expect(adapter.getClusterNodes).toHaveBeenCalledTimes(3);
+
+    for (let round = 13; round <= 30; round += 1) await pingAt(round * 100);
+    expect(adapter.getClusterNodes).toHaveBeenCalledTimes(3);
+
+    await pingAt(3_200);
+    await pingAt(3_300);
+    expect(adapter.getClusterNodes).toHaveBeenCalledTimes(4);
+  });
+
+  it('marks the topology stale at once when a node refuses again after it connected', async () => {
+    const start = performance.now();
+    const clock = jest.spyOn(performance, 'now').mockReturnValue(start);
+    const pingAt = (at: number) => {
+      clock.mockReturnValue(start + at);
+      return service.pingNodeAlone(DEAD_ID, 'seed', 500);
+    };
+    expect(await pingAt(0)).toBeNull();
+    moveDeadNode();
+    expect(await pingAt(100)).toEqual(expect.any(Number));
+    const reads = adapter.getClusterNodes.mock.calls.length;
+
+    const { port } = server.address() as AddressInfo;
+    adapter.getClusterNodes.mockResolvedValue([
+      clusterNode(NODE_ID, port),
+      clusterNode(DEAD_ID, deadPort),
+    ]);
+    sockets.at(-1)?.destroy();
+    await wait(50);
+    ageTopology();
+    expect(await pingAt(200)).toBeNull();
+    expect(await pingAt(300)).toBeNull();
+
+    expect(adapter.getClusterNodes).toHaveBeenCalledTimes(reads + 2);
+  });
 
   it('reopens a PING client at the address a fresh discovery gives once the cache is stale', async () => {
     expect(await service.pingNodeAlone(DEAD_ID, 'seed', 500)).toBeNull();
