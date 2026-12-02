@@ -1526,6 +1526,18 @@ describe('PlacementRunner', () => {
       ]);
     });
 
+    it('counts the 5 seconds of a slow node from when a long full pool had room again', async () => {
+      port.pings.set('t1', 'no_slot');
+      await guardFor(6);
+
+      port.pings.set('t1', 100);
+      await guardFor(5);
+      expect(port.cancels).toEqual([]);
+
+      await guardFor(1);
+      expect(port.cancels).toEqual(['src']);
+    });
+
     it('releases its PING clients when the last step ends while a round waits on its PINGs', async () => {
       let release = () => {};
       const held = new Promise<void>((resolve) => (release = resolve));
@@ -2403,6 +2415,25 @@ describe('PlacementRunner', () => {
             .filter((each) => each.action === 'placement.action.abort')
             .map((each) => each.details?.outcome),
         ).toEqual(['refused', 'cancelling']);
+      });
+
+      it('keeps backing off a refused cancel through a round the full pool left blind', async () => {
+        port.cancelSlotMigrations = async (_connectionId, source) => {
+          port.cancels.push(source.id);
+          return { status: 'not_sent', message: 'The connection was lost.' };
+        };
+        port.pings.set('t1', 200);
+        await guardFor(11);
+        expect(port.cancels).toEqual(['src', 'src']);
+
+        port.pings.set('t1', 'no_slot');
+        await guardFor(1);
+        port.pings.set('t1', 200);
+        await guardFor(7);
+        expect(port.cancels).toEqual(['src', 'src']);
+
+        await guardFor(2);
+        expect(port.cancels).toEqual(['src', 'src', 'src']);
       });
 
       it('pings the source and the target of the running step only', async () => {
