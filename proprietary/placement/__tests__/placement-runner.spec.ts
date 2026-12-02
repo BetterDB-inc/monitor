@@ -1799,6 +1799,35 @@ describe('PlacementRunner', () => {
       expect((await store.getPlacementAction('action-1'))?.action.state).toBe('aborted');
     });
 
+    it('announces no outcome from an end that lost its write to another runner', async () => {
+      const update = store.updatePlacementStep.bind(store);
+      jest
+        .spyOn(store, 'updatePlacementStep')
+        .mockImplementation(async (id, index, from, patch) => {
+          if (patch.cancelRequestedAt !== undefined) {
+            await update(id, index, ['running'], {
+              state: 'done',
+              job: { jobName: 'job-1', state: 'succeeded' },
+              endedAt: now,
+            });
+            return null;
+          }
+          return update(id, index, from, patch);
+        });
+      const transition = store.transitionPlacementAction.bind(store);
+      store.transitionPlacementAction = async (id, from, patch, guard) => {
+        if (patch.state === 'aborted') {
+          await transition(id, from, { ...patch, state: 'failed' }, guard);
+        }
+        return transition(id, from, patch, guard);
+      };
+
+      await one.cancelSource('seed-a', 'src', ACTOR);
+
+      expect((await store.getPlacementAction('action-1'))?.action.state).toBe('failed');
+      expect(port.outcomes).toEqual([]);
+    });
+
     it('lets a tick that is running finish but sends nothing once stopped', async () => {
       let release: () => void = () => {};
       const held = new Promise<void>((resolve) => {
