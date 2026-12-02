@@ -130,7 +130,7 @@ function WorseNodes({
 }
 
 const verifyWindowText = (verdict: PlacementVerdict) =>
-  verdict.windowMinutes === undefined ? '' : ` The window was ${verdict.windowMinutes} minutes.`;
+  verdict.windowMinutes === undefined ? '' : ` Measured over ${verdict.windowMinutes} minutes.`;
 
 const measuredText = (verdict: PlacementVerdict) =>
   `from ${formatRatio(verdict.nodeRatioBefore)} to ${formatRatio(verdict.measuredNodeRatio)} the median (projected ${formatRatio(verdict.projectedNodeRatio)}).${verifyWindowText(verdict)}`;
@@ -148,7 +148,7 @@ const ROLLBACK_ENDS: Partial<Record<PlacementActionState, string>> = {
 };
 
 const INCONCLUSIVE: Record<NonNullable<PlacementVerdict['reason']>, string> = {
-  no_samples: 'Could not be judged: node CPU reads were missing.',
+  no_samples: 'Could not be judged: too few node reads in the window.',
   node_unlisted: 'Could not be judged: a node of the move left the cluster.',
   cluster_moved: 'Could not be judged: the load of the shards outside the move changed.',
 };

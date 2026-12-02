@@ -31,6 +31,7 @@ export interface VerifyMoveInput {
   moved: VerifiedMove[];
   samples: VerifyMoveSample[];
   settings: PlacementSettings;
+  window: { from: number; to: number };
 }
 
 export function nodeCpuRate(
@@ -71,6 +72,41 @@ function windowMedians(samples: VerifyMoveSample[], nodes: string[]) {
   return { nodeCpu, ping, unlisted };
 }
 
+const MINUTE_MS = 60_000;
+
+export const PLACEMENT_VERIFY_MIN_SHARE = 0.5;
+
+function measuredMs(samples: VerifyMoveSample[], window: { from: number; to: number }): number {
+  if (samples.length === 0) return 0;
+  const ats = samples.map((sample) => sample.at);
+  const first = Math.max(window.from, Math.min(...ats));
+  const last = Math.min(window.to, Math.max(...ats));
+  return Math.max(0, last - first);
+}
+
+function pingWorse(
+  window: ReturnType<typeof windowMedians>,
+  pingBefore: Record<string, number | null>,
+  nodes: Iterable<string>,
+  pingLimit: number,
+): PlacementWorseNode[] {
+  const worse: PlacementWorseNode[] = [];
+  for (const node of nodes) {
+    const now = window.ping[node];
+    const before = pingBefore[node] ?? null;
+    if (now !== null && now.ms > pingLimit && !(before !== null && before > pingLimit)) {
+      worse.push({
+        nodeId: node,
+        rule: 'ping',
+        value: now.ms,
+        limit: pingLimit,
+        ...(now.failed ? { failed: true } : {}),
+      });
+    }
+  }
+  return worse;
+}
+
 export function verifyMove(input: VerifyMoveInput): PlacementVerdict {
   const { nodeBefore, pingBefore, moved, samples, settings } = input;
   const primaries = Object.keys(nodeBefore);
@@ -90,37 +126,55 @@ export function verifyMove(input: VerifyMoveInput): PlacementVerdict {
   }
   const medianBefore = median(primaries.map((node) => nodeBefore[node]));
   const medianProjected = median(primaries.map((node) => projected[node]));
-  const nodeRatioBefore = ratioTo(nodeBefore[source] ?? 0, medianBefore);
-  const projectedNodeRatio = ratioTo(projected[source] ?? 0, medianProjected);
+  const nodeRatioBefore = ratioTo(
+    source === undefined ? 0 : (nodeBefore[source] ?? 0),
+    medianBefore,
+  );
+  const projectedNodeRatio = ratioTo(
+    source === undefined ? 0 : (projected[source] ?? 0),
+    medianProjected,
+  );
   const projectedDrop = nodeRatioBefore - projectedNodeRatio;
-  const base = { projectedDrop, nodeRatioBefore, projectedNodeRatio, carried };
+  const spanMs = measuredMs(samples, input.window);
+  const windowMinutes = Math.round(spanMs / MINUTE_MS);
+  const base = { projectedDrop, nodeRatioBefore, projectedNodeRatio, carried, windowMinutes };
+  const unjudged = {
+    ...base,
+    verdict: 'inconclusive' as const,
+    actualDrop: 0,
+    measuredNodeRatio: 0,
+    worse: [],
+    reason: 'no_samples' as const,
+  };
 
-  if (samples.length === 0 || source === undefined || !(source in nodeBefore)) {
-    return {
-      ...base,
-      verdict: 'inconclusive',
-      actualDrop: 0,
-      measuredNodeRatio: 0,
-      worse: [],
-      reason: 'no_samples',
-    };
+  const windowMs = input.window.to - input.window.from;
+  if (
+    source === undefined ||
+    samples.length === 0 ||
+    spanMs < PLACEMENT_VERIFY_MIN_SHARE * windowMs
+  ) {
+    return unjudged;
   }
 
   const window = windowMedians(samples, [...new Set([...primaries, ...sources, ...targets])]);
-  const measuredPrimaries = primaries.filter((node) => node in window.nodeCpu);
-  const medianMeasured = median(measuredPrimaries.map((node) => window.nodeCpu[node]));
-  const measuredNodeRatio = ratioTo(window.nodeCpu[source] ?? 0, medianMeasured);
-  const actualDrop = nodeRatioBefore - measuredNodeRatio;
-  const measured = { ...base, actualDrop, measuredNodeRatio };
-
-  if (measuredPrimaries.length === 0 || !(source in window.nodeCpu)) {
-    return { ...measured, verdict: 'inconclusive', worse: [], reason: 'no_samples' };
-  }
-
   const inMove = new Set([...sources, ...targets]);
   if ([...inMove].some((node) => window.unlisted.has(node))) {
-    return { ...measured, verdict: 'inconclusive', worse: [], reason: 'node_unlisted' };
+    return { ...unjudged, reason: 'node_unlisted' };
   }
+
+  const pingLimit = Math.max(PLACEMENT_LATENCY_FLOOR_MS, settings.abortLatencyMs);
+  const pinged = pingWorse(window, pingBefore, inMove, pingLimit);
+  const measuredPrimaries = primaries.filter((node) => node in window.nodeCpu);
+  const medianMeasured = median(measuredPrimaries.map((node) => window.nodeCpu[node]));
+
+  if (measuredPrimaries.length === 0 || !(source in nodeBefore) || !(source in window.nodeCpu)) {
+    if (pinged.length === 0) return unjudged;
+    return { ...base, verdict: 'worse', actualDrop: 0, measuredNodeRatio: 0, worse: pinged };
+  }
+
+  const measuredNodeRatio = ratioTo(window.nodeCpu[source], medianMeasured);
+  const actualDrop = nodeRatioBefore - measuredNodeRatio;
+  const measured = { ...base, actualDrop, measuredNodeRatio };
 
   const worse: PlacementWorseNode[] = [];
   const limit = settings.nodeCpuLimitUsecPerSecond;
@@ -148,20 +202,7 @@ export function verifyMove(input: VerifyMoveInput): PlacementVerdict {
       });
     }
   }
-  const pingLimit = Math.max(PLACEMENT_LATENCY_FLOOR_MS, settings.abortLatencyMs);
-  for (const node of inMove) {
-    const now = window.ping[node];
-    const before = pingBefore[node] ?? null;
-    if (now !== null && now.ms > pingLimit && !(before !== null && before > pingLimit)) {
-      worse.push({
-        nodeId: node,
-        rule: 'ping',
-        value: now.ms,
-        limit: pingLimit,
-        ...(now.failed ? { failed: true } : {}),
-      });
-    }
-  }
+  worse.push(...pinged);
 
   if (worse.length > 0) return { ...measured, verdict: 'worse', worse };
   if (unread) return { ...measured, verdict: 'inconclusive', worse: [], reason: 'no_samples' };

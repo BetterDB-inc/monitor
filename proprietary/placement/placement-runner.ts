@@ -1901,7 +1901,7 @@ export class PlacementRunner implements SlotMoveFollower {
       if (sample) await this.pingVerified(action, steps, now);
       return entry;
     }
-    const verdict = { ...this.verdictOf(action, done, from, to), windowMinutes };
+    const verdict = this.verdictOf(action, done, from, to);
     const rollBack = verdict.verdict === 'worse' && action.settingsSnapshot.autoRollback;
     const written = await this.store.transitionPlacementAction(action.id, ['verifying'], {
       state: rollBack ? 'rolling_back' : VERDICT_STATE[verdict.verdict],
@@ -1977,6 +1977,7 @@ export class PlacementRunner implements SlotMoveFollower {
       })),
       samples: done.length > 0 ? [...cpu, ...pings] : [],
       settings: action.settingsSnapshot,
+      window: { from, to },
     });
   }
 

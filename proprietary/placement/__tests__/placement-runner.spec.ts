@@ -4487,7 +4487,7 @@ describe('PlacementRunner', () => {
       expect(action.verdict).toMatchObject({
         verdict: 'inconclusive',
         reason: 'no_samples',
-        windowMinutes: 59,
+        windowMinutes: 0,
       });
     });
 

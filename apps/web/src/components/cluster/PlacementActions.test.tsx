@@ -709,10 +709,10 @@ describe('PlacementActions', () => {
 
       const [passed, unjudged] = within(await finishedList()).getAllByRole('listitem');
       expect(passed).toHaveTextContent(
-        'Helped as projected: from 3x to 1.3x the median (projected 1.2x). The window was 59 minutes.',
+        'Helped as projected: from 3x to 1.3x the median (projected 1.2x). Measured over 59 minutes.',
       );
       expect(unjudged).toHaveTextContent(
-        'Could not be judged: node CPU reads were missing. The window was 10 minutes.',
+        'Could not be judged: too few node reads in the window. Measured over 10 minutes.',
       );
     });
 
@@ -863,7 +863,7 @@ describe('PlacementActions', () => {
     });
 
     it.each([
-      ['no_samples', 'Could not be judged: node CPU reads were missing.'],
+      ['no_samples', 'Could not be judged: too few node reads in the window.'],
       ['node_unlisted', 'Could not be judged: a node of the move left the cluster.'],
       ['cluster_moved', 'Could not be judged: the load of the shards outside the move changed.'],
     ] as const)('says why a move could not be judged (%s)', async (reason, text) => {

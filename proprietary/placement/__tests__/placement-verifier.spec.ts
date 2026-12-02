@@ -41,6 +41,7 @@ const input = (overrides: Partial<VerifyMoveInput> = {}): VerifyMoveInput => ({
   moved: moves,
   samples: windowOf(projected),
   settings,
+  window: { from: 1_000_000, to: 1_050_000 },
   ...overrides,
 });
 
@@ -420,12 +421,65 @@ describe('verifyMove', () => {
     });
   });
 
+  it('calls a move worse on PING when the source stopped answering and has no CPU reading in the window', () => {
+    const { src: _src, ...others } = projected;
+
+    const verdict = verifyMove(input({ samples: windowOf(others, { ...pingBefore, src: null }) }));
+
+    expect(verdict.verdict).toBe('worse');
+    expect(verdict.worse).toEqual([
+      {
+        nodeId: 'src',
+        rule: 'ping',
+        value: PLACEMENT_GUARD_PING_TIMEOUT_MS,
+        limit: 50,
+        failed: true,
+      },
+    ]);
+  });
+
+  it('calls a move worse on PING when no node CPU was read before the move', () => {
+    const verdict = verifyMove(
+      input({ nodeBefore: {}, samples: windowOf(projected, { ...pingBefore, t1: 80 }) }),
+    );
+
+    expect(verdict.verdict).toBe('worse');
+    expect(verdict.worse).toEqual([{ nodeId: 't1', rule: 'ping', value: 80, limit: 50 }]);
+  });
+
+  it('cannot judge a move measured over less than half of its window, even on PING', () => {
+    const verdict = verifyMove(
+      input({
+        samples: windowOf(projected, { ...pingBefore, t1: 80 }),
+        window: { from: 1_000_000 - 10 * 60_000, to: 1_050_000 },
+      }),
+    );
+
+    expect(verdict.verdict).toBe('inconclusive');
+    expect(verdict.reason).toBe('no_samples');
+    expect(verdict.worse).toEqual([]);
+    expect(verdict.windowMinutes).toBe(1);
+  });
+
+  it('judges a move measured over half of its window, and reports the minutes it measured', () => {
+    const verdict = verifyMove(
+      input({
+        samples: windowOf(projected, pingBefore, 61),
+        window: { from: 1_000_000 - 5 * 60_000, to: 1_000_000 + 5 * 60_000 },
+      }),
+    );
+
+    expect(verdict.verdict).toBe('pass');
+    expect(verdict.windowMinutes).toBe(5);
+  });
+
   it('is inconclusive with no samples', () => {
     const verdict = verifyMove(input({ samples: [] }));
 
     expect(verdict.verdict).toBe('inconclusive');
     expect(verdict.reason).toBe('no_samples');
     expect(verdict.worse).toEqual([]);
+    expect(verdict.windowMinutes).toBe(0);
   });
 
   it('judges a partial action on the projection of its finished steps only', () => {
