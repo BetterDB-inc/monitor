@@ -4232,6 +4232,27 @@ describe('PlacementRunner', () => {
         expect(port.sends.filter((each) => each.targetNodeId === 'src')).toEqual([]);
       });
 
+      it('ends a cancelled rollback that waits at the gate rollback_failed, and its original with it', async () => {
+        await start();
+        port.pings.set('t1', 80);
+        one.setGate(async () => SLOW_GATE);
+        await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+        expect((await rollback()).action.state).toBe('approved');
+
+        await expect(one.cancelSource('seed-a', 'src', ACTOR)).resolves.toMatchObject({
+          status: 'cancelling',
+        });
+
+        expect((await rollback()).action.state).toBe('rollback_failed');
+        expect((await stored()).state).toBe('rollback_failed');
+        expect(port.outcomes).toEqual([
+          { id: 'action-2', state: 'rollback_failed' },
+          { id: 'action-1', state: 'rollback_failed' },
+        ]);
+        expect(port.endedActions).toEqual(expect.arrayContaining(['action-1', 'action-2']));
+        expect(one.actionOpen('seed-a')).toBe(false);
+      });
+
       it('does not hold the rollback on the slow node it moves slots off', async () => {
         await verifyWorse();
         port.report = {
@@ -4420,9 +4441,7 @@ describe('PlacementRunner', () => {
         expect(await store.getPlacementAction('action-3')).toBeNull();
       });
 
-      const endFirstRollback = async (
-        state: 'rollback_failed' | 'rollback_blocked' | 'expired',
-      ) => {
+      const endFirstRollback = async (state: 'rollback_failed' | 'rollback_blocked') => {
         await store.transitionPlacementAction('action-2', ['approved', 'running'], {
           state,
           message: 'It did not finish.',
@@ -4431,7 +4450,7 @@ describe('PlacementRunner', () => {
         await one.followRuns('seed-a');
       };
 
-      it.each(['rollback_failed', 'rollback_blocked', 'expired'] as const)(
+      it.each(['rollback_failed', 'rollback_blocked'] as const)(
         'rolls a move back again once its first rollback ended %s',
         async (state) => {
           await passed();
@@ -4453,6 +4472,65 @@ describe('PlacementRunner', () => {
           ]);
         },
       );
+
+      it('ends a rollback whose start finds its nodes held rollback_blocked, and offers it again', async () => {
+        await passed();
+        const transition = store.transitionPlacementAction.bind(store);
+        let held = false;
+        store.transitionPlacementAction = async (id, from, patch, guard) => {
+          if (id === 'action-2' && patch.state === 'running' && !held) {
+            held = true;
+            return null;
+          }
+          return transition(id, from, patch, guard);
+        };
+
+        await expect(one.rollbackAction('action-1', ACTOR, 'ui')).resolves.toEqual({
+          status: 'blocked',
+          blockedBy: 'migration_running',
+        });
+
+        expect((await rollback()).action).toMatchObject({
+          state: 'rollback_blocked',
+          message: 'Another placement action holds a node of this plan.',
+        });
+        expect(port.outcomes).toEqual([
+          { id: 'action-1', state: 'succeeded' },
+          { id: 'action-2', state: 'rollback_blocked' },
+        ]);
+        expect(port.endedActions).toContain('action-2');
+        expect(await stored()).toMatchObject({ state: 'succeeded', rolledBackBy: 'action-2' });
+        await expect(one.rollbackAction('action-1', ACTOR, 'ui')).resolves.toMatchObject({
+          status: 'started',
+        });
+      });
+
+      it('ends a rollback left approved by a monitor that stopped rollback_blocked, and offers it again', async () => {
+        await passed();
+        const transition = store.transitionPlacementAction.bind(store);
+        store.transitionPlacementAction = async (id, from, patch, guard) =>
+          id === 'action-2' && patch.state === 'running'
+            ? new Promise(() => undefined)
+            : transition(id, from, patch, guard);
+        void one.rollbackAction('action-1', ACTOR, 'ui');
+        for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve));
+        store.transitionPlacementAction = transition;
+        const other = new FakePort();
+        other.nodes = port.nodes;
+        const follower = runner(other);
+        await follower.tick();
+
+        now += PLACEMENT_APPROVED_START_MS;
+        await follower.tick();
+
+        expect((await rollback()).action.state).toBe('rollback_blocked');
+        expect(other.outcomes).toEqual([{ id: 'action-2', state: 'rollback_blocked' }]);
+        expect(other.endedActions).toContain('action-2');
+        expect(await stored()).toMatchObject({ state: 'succeeded', rolledBackBy: 'action-2' });
+        await expect(follower.rollbackAction('action-1', ACTOR, 'ui')).resolves.toMatchObject({
+          status: 'started',
+        });
+      });
 
       it('moves back only the ranges the first rollback left on their targets', async () => {
         await passed();

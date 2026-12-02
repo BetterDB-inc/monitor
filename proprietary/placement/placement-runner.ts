@@ -1175,15 +1175,7 @@ export class PlacementRunner implements SlotMoveFollower {
     }
     const current = await this.store.getPlacementAction(entry.action.id);
     if (current?.action.state === 'approved') {
-      const state = entry.action.kind === 'rollback' ? 'rollback_blocked' : 'expired';
-      const expired = await this.store.transitionPlacementAction(entry.action.id, ['approved'], {
-        state,
-        message: NODE_HELD,
-      });
-      if (expired) {
-        await this.cancelPlanned(this.withAction(entry, expired), NOT_SENT[state]);
-        if (expired.kind === 'rollback') await this.endRolledBack(expired);
-      }
+      await this.endUnstarted(entry, 'expired', NODE_HELD);
     } else if (current) {
       this.remember(current);
     }
@@ -1695,14 +1687,16 @@ export class PlacementRunner implements SlotMoveFollower {
     state: 'aborted' | 'expired',
     message: string,
   ): Promise<Entry> {
+    const final = rollsBack(entry.action) ? ROLLBACK_END[state] : state;
     const ended = await this.store.transitionPlacementAction(entry.action.id, ['approved'], {
-      state,
+      state: final,
       message,
     });
     if (!ended) return this.reread(entry);
-    const left = await this.cancelPlanned(this.withAction(entry, ended), NOT_SENT[state]);
+    const left = await this.cancelPlanned(this.withAction(entry, ended), NOT_SENT[final]);
     await this.closeEvents(ended);
     await this.announce(ended);
+    if (ended.kind === 'rollback') await this.endRolledBack(ended);
     return left.entry;
   }
 
