@@ -2318,28 +2318,32 @@ describe('PlacementRunner', () => {
         expect(warnings.join('\n')).toContain('clients unreadable');
       });
 
-      it('records the abort of a retried cancel that may have been sent', async () => {
+      it('keeps guarding a step whose own cancel may have been sent, and records the try that is accepted', async () => {
         let calls = 0;
         port.cancelSlotMigrations = async (_connectionId, source) => {
           port.cancels.push(source.id);
           calls += 1;
-          return calls === 1
-            ? { status: 'not_sent', message: 'The connection was lost.' }
-            : { status: 'maybe_sent', message: 'No reply within 2 seconds.' };
+          if (calls === 1) return { status: 'not_sent', message: 'The connection was lost.' };
+          if (calls === 2) return { status: 'maybe_sent', message: 'No reply within 2 seconds.' };
+          return { status: 'sent' };
         };
         port.pings.set('t1', 200);
 
         await guardFor(11);
-
         expect(port.cancels).toEqual(['src', 'src']);
+        expect((await store.getPlacementAction('action-1'))?.steps[0].cancelAcceptedAt).toBeNull();
+
+        await guardFor(11);
+
+        expect(port.cancels).toEqual(['src', 'src', 'src']);
+        expect(
+          (await store.getPlacementAction('action-1'))?.steps[0].cancelAcceptedAt,
+        ).not.toBeNull();
         expect(
           audits
             .filter((each) => each.action === 'placement.action.abort')
-            .map((each) => [each.details?.outcome, each.details?.message]),
-        ).toEqual([
-          ['refused', 'The connection was lost.'],
-          ['refused', 'No reply within 2 seconds.'],
-        ]);
+            .map((each) => each.details?.outcome),
+        ).toEqual(['refused', 'cancelling']);
       });
 
       it('pings the source and the target of the running step only', async () => {

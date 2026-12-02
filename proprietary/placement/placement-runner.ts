@@ -1414,7 +1414,7 @@ export class PlacementRunner implements SlotMoveFollower {
         const call = await this.port.cancelSlotMigrations(connectionId, source);
         this.port.slotMoveEnded(connectionId);
         this.followedAt.delete(seedId);
-        return await this.answerCancel(current, step.index, call, inFlight);
+        return await this.answerCancel(current, step.index, call, inFlight, tripped !== null);
       }
     } finally {
       inFlight.count -= 1;
@@ -1433,13 +1433,14 @@ export class PlacementRunner implements SlotMoveFollower {
     index: number,
     call: SlotMoveCall,
     inFlight: { count: number; requestedBefore: number | null },
+    guarded: boolean,
   ): Promise<PlacementCancelResult> {
     const key = entry.action.id;
     let current = this.remember((await this.store.getPlacementAction(key)) ?? entry);
     const now = current.steps.find((each) => each.index === index);
     const same = now !== undefined && now.cancelAcceptedAt === null;
     if (call.status === 'maybe_sent') {
-      if (same && LIVE_STEP.includes(now.state)) {
+      if (!guarded && same && LIVE_STEP.includes(now.state)) {
         const accepted = await this.store.updatePlacementStep(key, index, LIVE_STEP, {
           cancelAcceptedAt: this.now(),
         });
