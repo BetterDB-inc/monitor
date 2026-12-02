@@ -309,6 +309,9 @@ const abortMessage = (action: PlacementAction): string =>
 const pendingEndMessage = ({ action, steps }: Entry): string | null =>
   steps.some((step) => step.cancelAcceptedAt !== null) ? abortMessage(action) : null;
 
+const endMessage = (entry: Entry): string | null =>
+  entry.action.state === 'aborted_pending' ? pendingEndMessage(entry) : abortMessage(entry.action);
+
 const notCancelled = (tripMessage: string, jobName: string): string =>
   `${tripMessage} Slot migration ${jobName} was not started by this action, so no cancel was sent.`;
 
@@ -1244,7 +1247,7 @@ export class PlacementRunner implements SlotMoveFollower {
     if (steps.some((step) => LIVE_STEP.includes(step.state))) return entry;
     if (action.state === 'aborted_pending') {
       if (steps.every((step) => step.state === 'done')) return this.toVerify(entry);
-      return this.end(entry, 'aborted', pendingEndMessage(entry));
+      return this.end(entry, 'aborted', endMessage(entry));
     }
     const cancelled = steps.some(
       (step) => step.cancelAcceptedAt !== null || step.cancelRequestedAt !== null,
@@ -1253,7 +1256,7 @@ export class PlacementRunner implements SlotMoveFollower {
       (cancelled || lastTrip(action) !== undefined) &&
       !steps.every((step) => step.state === 'done')
     ) {
-      return this.end(entry, 'aborted', abortMessage(action));
+      return this.end(entry, 'aborted', endMessage(entry));
     }
     const move = nextMove(action, steps, { gate: ALLOWED, nodes: [], now });
     if (move.kind === 'fail') return this.end(entry, 'failed', move.message);
@@ -1404,13 +1407,7 @@ export class PlacementRunner implements SlotMoveFollower {
     found.entry = entry;
     found.step = step;
     if (!step) {
-      const ended = await this.end(
-        entry,
-        'aborted',
-        entry.action.state === 'aborted_pending'
-          ? pendingEndMessage(entry)
-          : abortMessage(entry.action),
-      );
+      const ended = await this.end(entry, 'aborted', endMessage(entry));
       if (retry && ended.action.state === 'running') {
         return this.cancelRunning(connectionId, sourceShardId, found, tripped, false);
       }
