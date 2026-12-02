@@ -142,6 +142,24 @@ describe('PlacementRunnerService', () => {
     inside.loopDelay.disable();
   });
 
+  it('reads the event-loop lag without the 20 ms the histogram samples at', async () => {
+    const storage = new MemoryAdapter();
+    await storage.initialize();
+    const runner = new PlacementRunnerService(storage, {} as never, {} as never);
+    const inside = runner as unknown as {
+      loopDelay: { max: number; reset: () => void };
+      loopDelayMs: () => number | Promise<number>;
+    };
+    const reset = jest.fn();
+    inside.loopDelay = { max: 95e6, reset };
+
+    expect(await inside.loopDelayMs()).toBe(75);
+    expect(reset).toHaveBeenCalledTimes(1);
+
+    inside.loopDelay = { max: 12e6, reset };
+    expect(await inside.loopDelayMs()).toBe(0);
+  });
+
   it('stores PING baselines under the instance id and host, which survive a restart', async () => {
     const storage = new MemoryAdapter();
     await storage.initialize();

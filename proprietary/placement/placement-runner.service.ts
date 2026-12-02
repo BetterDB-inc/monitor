@@ -16,6 +16,8 @@ import { REBALANCE_FOLLOW_MS } from '../anomaly-detection/slot-rebalance-run';
 import { PlacementRunner } from './placement-runner';
 import { PLACEMENT_GUARD_PING_MS } from './placement-guard';
 
+const LOOP_DELAY_RESOLUTION_MS = 20;
+
 @Injectable()
 export class PlacementRunnerService
   extends PlacementRunner
@@ -25,7 +27,9 @@ export class PlacementRunnerService
   private live = false;
   private timer: NodeJS.Timeout | null = null;
   private guardTimer: NodeJS.Timeout | null = null;
-  private readonly loopDelay: IntervalHistogram = monitorEventLoopDelay({ resolution: 20 });
+  private readonly loopDelay: IntervalHistogram = monitorEventLoopDelay({
+    resolution: LOOP_DELAY_RESOLUTION_MS,
+  });
 
   constructor(
     @Inject('STORAGE_CLIENT') storage: StoragePort,
@@ -66,7 +70,7 @@ export class PlacementRunnerService
     await new Promise((resolve) => setTimeout(resolve, 1));
     const maxMs = this.loopDelay.max / 1e6;
     this.loopDelay.reset();
-    return maxMs;
+    return Math.max(0, maxMs - LOOP_DELAY_RESOLUTION_MS);
   }
 
   async onModuleInit(): Promise<void> {
