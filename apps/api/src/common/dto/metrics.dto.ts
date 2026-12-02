@@ -301,6 +301,18 @@ export class ClusterNodeDto implements ClusterNode {
 
   @ApiProperty({ description: 'Slot ranges [[start, end], ...]', type: 'array', example: [[0, 5460]] })
   slots: number[][];
+
+  @ApiPropertyOptional({
+    description: 'Availability zone the node reports in CLUSTER SHARDS (Valkey 9.1+, when the node has one set)',
+    example: 'us-east-1a',
+  })
+  availabilityZone?: string;
+
+  @ApiPropertyOptional({
+    description: 'Id of the shard the node belongs to, from CLUSTER SHARDS (Valkey 9.1+)',
+    example: '7c9e1b0f5a3d4e6f8a2b1c0d9e8f7a6b5c4d3e2f',
+  })
+  shardId?: string;
 }
 
 /**
@@ -310,14 +322,17 @@ export class SlotStatsMetricDto implements SlotStatsMetric {
   @ApiProperty({ description: 'Number of keys in slot', example: 100 })
   key_count: number;
 
-  @ApiProperty({ description: 'Number of keys with expiration', example: 25 })
-  expires_count: number;
+  @ApiPropertyOptional({
+    description: 'CPU time spent on the slot in microseconds, cumulative. Only with cluster-slot-stats-enabled',
+    example: 1200,
+  })
+  cpu_usec?: number;
 
-  @ApiProperty({ description: 'Total read operations', example: 1000 })
-  total_reads: number;
+  @ApiPropertyOptional({ description: 'Bytes received for commands on the slot', example: 4096 })
+  network_bytes_in?: number;
 
-  @ApiProperty({ description: 'Total write operations', example: 500 })
-  total_writes: number;
+  @ApiPropertyOptional({ description: 'Bytes sent in replies for the slot', example: 8192 })
+  network_bytes_out?: number;
 }
 
 // Simple response DTOs for common patterns
@@ -375,8 +390,42 @@ export class DiscoveredNodeDto {
   @ApiProperty({ description: 'Slot ranges [[start, end], ...]', type: 'array', example: [[0, 5460]] })
   slots: number[][];
 
-  @ApiProperty({ description: 'Node health status', example: true })
+  @ApiProperty({
+    description:
+      'Node state from its CLUSTER NODES flags: failed when its peers agreed it is down (fail), suspect when they only suspect it (fail?) or it is not a full member yet (handshake, noaddr), healthy otherwise',
+    enum: ['healthy', 'suspect', 'failed'],
+    example: 'healthy',
+  })
+  state: 'healthy' | 'suspect' | 'failed';
+
+  @ApiProperty({
+    description: 'True only when state is healthy. Kept for older clients; read state instead',
+    example: true,
+    deprecated: true,
+  })
   healthy: boolean;
+
+  @ApiPropertyOptional({
+    description: 'Availability zone the node reports in CLUSTER SHARDS (Valkey 9.1+, when the node has one set)',
+    example: 'us-east-1a',
+  })
+  availabilityZone?: string;
+
+  @ApiPropertyOptional({
+    description: 'Id of the shard the node belongs to, from CLUSTER SHARDS (Valkey 9.1+)',
+    example: '7c9e1b0f5a3d4e6f8a2b1c0d9e8f7a6b5c4d3e2f',
+  })
+  shardId?: string;
+
+  @ApiProperty({
+    description:
+      'True when a connection of the monitor points at this node, so its metrics and events are collected',
+    example: true,
+  })
+  collected: boolean;
+
+  @ApiPropertyOptional({ description: 'Id of the connection that collects this node, when one does' })
+  connectionId?: string;
 }
 
 export class NodeStatsDto {
@@ -477,4 +526,13 @@ export class SlotMigrationDto {
 
   @ApiPropertyOptional({ description: 'Number of keys remaining to migrate', example: 2450 })
   keysRemaining?: number;
+
+  @ApiPropertyOptional({
+    description: 'Atomic slot migration (Valkey 9+): the slot ranges the job moves',
+    example: '0-1365 5462-6826',
+  })
+  slotRange?: string;
+
+  @ApiPropertyOptional({ description: 'Atomic slot migration job state as Valkey reports it', example: 'snapshotting' })
+  phase?: string;
 }

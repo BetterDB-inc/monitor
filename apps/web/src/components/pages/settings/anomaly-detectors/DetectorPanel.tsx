@@ -7,7 +7,6 @@ import type {
   AnomalyDetectorSettingsResponse,
 } from '@betterdb/shared';
 import { settingsApi } from '../../../../api/settings';
-import { Alert, AlertDescription } from '../../../ui/alert';
 import { Badge } from '../../../ui/badge';
 import { Button } from '../../../ui/button';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '../../../ui/collapsible';
@@ -16,8 +15,8 @@ import { Switch } from '../../../ui/switch';
 import { cn } from '../../../../lib/utils';
 import {
   ANOMALY_DETECTORS_QUERY_KEY,
-  LIFETIME_COUNTER_METRICS,
   METRIC_UNITS,
+  WARNING_ZSCORE_ONLY_METRICS,
   buildSave,
   isDirty,
   summarize,
@@ -83,9 +82,9 @@ export function DetectorPanel({
   }
 
   const dirty = isDirty(form, baseline);
-  const errors = validateForm(form, defaults);
+  const errors = validateForm(form, defaults, metric);
   const hasErrors = Object.keys(errors).length > 0;
-  const summary = summarize(resolved, defaults);
+  const summary = summarize(resolved, defaults, metric);
 
   const mutation = useMutation({
     mutationFn: ({
@@ -234,17 +233,10 @@ export function DetectorPanel({
       </CollapsibleTrigger>
       <CollapsibleContent className="space-y-4 px-3 pb-4 pt-2">
         <p className="text-sm text-muted-foreground">Unit: {METRIC_UNITS[metric]}</p>
-        {LIFETIME_COUNTER_METRICS.has(metric) && (
-          <Alert>
-            <AlertDescription>
-              This metric is a lifetime total since the server's last restart. Once it passes an
-              absolute threshold it alerts every cooldown until the server restarts.
-            </AlertDescription>
-          </Alert>
-        )}
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           {textField('warningZScore', 'Warning z-score', '0.5–10', '0.1')}
-          {textField('criticalZScore', 'Critical z-score', '1–15, above warning', '0.1')}
+          {!WARNING_ZSCORE_ONLY_METRICS.has(metric) &&
+            textField('criticalZScore', 'Critical z-score', '1–15, above warning', '0.1')}
           {absoluteField('warningAbsolute', 'Warning above')}
           {absoluteField('criticalAbsolute', 'Critical above')}
           {textField('consecutiveRequired', 'Consecutive breaches', '1–20', '1')}

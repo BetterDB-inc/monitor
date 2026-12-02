@@ -7,8 +7,20 @@ import {
 } from '@app/common/services/multi-connection-poller';
 import { ConnectionRegistry } from '@app/connections/connection-registry.service';
 import { WEBHOOK_EVENTS_PRO_SERVICE, IWebhookEventsProService } from '@betterdb/shared';
-import { MetricType, AnomalyType } from '../anomaly-detection/types';
-import { RegressionDetector, parseMajorVersion, STALE_SAMPLE_MS } from './regression-detector';
+import {
+  MetricType,
+  AnomalyType,
+  AnomalySeverity,
+  AnomalyEventSink,
+  ANOMALY_EVENT_SINK,
+} from '../anomaly-detection/types';
+import { csvList } from '@app/common/utils/csv-list';
+import {
+  ADMIN_COMMANDS,
+  RegressionDetector,
+  parseMajorVersion,
+  STALE_SAMPLE_MS,
+} from './regression-detector';
 import { ClusterRefreshPoint, DetectorInput, RegressionFinding } from './types';
 
 const POLL_INTERVAL_MS = 60_000;
@@ -21,6 +33,20 @@ const CLUSTER_DELTA_WINDOW_MS = 60 * 60 * 1000;
 const CLUSTER_REFRESH_COMMANDS = ['cluster|slots', 'cluster|shards'];
 
 /**
+ * Commands the detector skips. LATENCY_REGRESSION_IGNORE_COMMANDS replaces the
+ * built-in ADMIN_COMMANDS (set but empty turns the filter off), and
+ * LATENCY_REGRESSION_EXTRA_IGNORE_COMMANDS is added to whichever list applies.
+ */
+export function latencyRegressionIgnoreCommands(
+  env: Record<string, string | undefined> = process.env,
+): Set<string> {
+  const replace = env.LATENCY_REGRESSION_IGNORE_COMMANDS;
+  const base = replace === undefined ? ADMIN_COMMANDS : csvList(replace);
+  const extra = csvList(env.LATENCY_REGRESSION_EXTRA_IGNORE_COMMANDS);
+  return new Set([...base, ...extra].map((command) => command.toLowerCase()));
+}
+
+/**
  * Pro guard for per-command P99 latency regressions (valkey/valkey#3527).
  * Feeds stored INFO latencystats samples into a pure per-connection
  * RegressionDetector and turns findings into anomaly events + webhooks.
@@ -30,6 +56,8 @@ export class LatencyRegressionService extends MultiConnectionPoller implements O
   protected readonly logger = new Logger(LatencyRegressionService.name);
 
   private detectors = new Map<string, RegressionDetector>();
+  // Read once at startup, like the slowlog ignore lists.
+  private readonly ignoreCommands = latencyRegressionIgnoreCommands();
 
   constructor(
     connectionRegistry: ConnectionRegistry,
@@ -38,6 +66,9 @@ export class LatencyRegressionService extends MultiConnectionPoller implements O
     @Optional()
     @Inject(WEBHOOK_EVENTS_PRO_SERVICE)
     private readonly webhookEventsProService?: IWebhookEventsProService,
+    @Optional()
+    @Inject(ANOMALY_EVENT_SINK)
+    private readonly anomalyEventSink?: AnomalyEventSink,
   ) {
     super(connectionRegistry);
   }
@@ -111,12 +142,13 @@ export class LatencyRegressionService extends MultiConnectionPoller implements O
 
     let detector = this.detectors.get(ctx.connectionId);
     if (!detector) {
-      detector = new RegressionDetector();
+      detector = new RegressionDetector({ ignoreCommands: this.ignoreCommands });
       this.detectors.set(ctx.connectionId, detector);
     }
 
     const input: DetectorInput = { nowMs, samples, callsPerMin, clusterRefreshDeltas };
     const findings = detector.evaluate(input);
+    this.anomalyEventSink?.reportLatencyDegraded?.(ctx.connectionId, detector.isDegraded());
 
     for (const finding of findings) {
       await this.handleFinding(finding, ctx, detector);
@@ -134,32 +166,41 @@ export class LatencyRegressionService extends MultiConnectionPoller implements O
     const runbook = this.buildRunbook(finding, prefetchBatchMaxSize);
     const worst = finding.commands[0];
 
+    const event = {
+      // Storage adapters (postgres) require UUID event ids
+      id: randomUUID(),
+      timestamp: finding.timestamp,
+      metricType: MetricType.COMMAND_P99,
+      anomalyType: AnomalyType.SPIKE,
+      severity:
+        finding.severity === 'critical' ? AnomalySeverity.CRITICAL : AnomalySeverity.WARNING,
+      value: worst.currentP99Us,
+      baseline: worst.baselineP99Us,
+      zScore: 0,
+      stdDev: 0,
+      threshold: worst.degradationFactor,
+      message: finding.message,
+      kind: finding.kind,
+      commands: finding.commands.map((c) => c.command).sort(),
+      // Instance metadata, consistent with other anomaly producers.
+      sourceHost: ctx.host,
+      sourcePort: ctx.port,
+      relatedMetrics: finding.topologyRefreshCorrelated
+        ? [MetricType.CLUSTER_STATE, MetricType.COMMAND_P99]
+        : undefined,
+      resolved: false,
+      connectionId: ctx.connectionId,
+    };
     try {
-      await this.storage.saveAnomalyEvent(
-        {
-          // Storage adapters (postgres) require UUID event ids
-          id: randomUUID(),
-          timestamp: finding.timestamp,
-          metricType: MetricType.COMMAND_P99,
-          anomalyType: AnomalyType.SPIKE,
-          severity: finding.severity,
-          value: worst.currentP99Us,
-          baseline: worst.baselineP99Us,
-          zScore: 0,
-          stdDev: 0,
-          threshold: worst.degradationFactor,
-          message: finding.message,
-          // Instance metadata, consistent with other anomaly producers.
-          sourceHost: ctx.host,
-          sourcePort: ctx.port,
-          relatedMetrics: finding.topologyRefreshCorrelated
-            ? [MetricType.CLUSTER_STATE, MetricType.COMMAND_P99]
-            : undefined,
-          resolved: false,
-          connectionId: ctx.connectionId,
-        },
-        ctx.connectionId,
+      this.anomalyEventSink?.stampExternalAnomaly?.(event);
+    } catch (err) {
+      this.logger.warn(
+        `Failed to stamp latency regression event: ${err instanceof Error ? err.message : err}`,
       );
+    }
+
+    try {
+      await this.storage.saveAnomalyEvent(event, ctx.connectionId);
     } catch (err) {
       // The detector already latched its one-shot/cooldown when it returned this finding. Since
       // no durable record was written, re-arm it so the regression re-emits on the next poll, and
@@ -169,6 +210,14 @@ export class LatencyRegressionService extends MultiConnectionPoller implements O
       );
       detector.revert(finding);
       return;
+    }
+
+    try {
+      this.anomalyEventSink?.ingestExternalAnomaly(event);
+    } catch (err) {
+      this.logger.warn(
+        `Failed to hand latency regression event to the anomaly sink: ${err instanceof Error ? err.message : err}`,
+      );
     }
 
     if (this.webhookEventsProService) {

@@ -17,6 +17,7 @@ BetterDB can send HTTP POST requests to your endpoints when monitoring events oc
 - [Per-Webhook Configuration](#per-webhook-configuration)
 - [Rate Limiting & Hysteresis](#rate-limiting--hysteresis)
 - [API Reference](#api-reference)
+- [Receivers on a Private Network](#receivers-on-a-private-network)
 - [Troubleshooting](#troubleshooting)
 
 ## Quick Start
@@ -72,14 +73,20 @@ Advanced monitoring events for anomaly detection and performance tracking:
 |-------|-------------|-------------------|
 | `slowlog.threshold` | Slow query detected | Slowlog count exceeds configured threshold |
 | `replication.lag` | Replication lag detected | Replica lag exceeds acceptable threshold |
+| `replication.divergence` | Replica falling behind | A replica's byte gap to the primary keeps growing, stays far behind, or stops draining |
+| `replication.recovered` | Replica divergence closed | A diverged replica is back under the alert thresholds, or a divergence left open by a restart was resolved |
 | `cluster.failover` | Cluster failover occurred | Cluster state changes or slot failures |
-| `anomaly.detected` | Anomaly detected | Z-score analysis detects unusual patterns |
+| `anomaly.detected` | Anomaly detected | Z-score analysis detects unusual patterns. Sent when the event is first saved, so it waits for storage if a save has to be retried. `command_p99`, `retry_amplification`, `replication_divergence` and `placement_action` are excluded; they send `latency.regression.detected`, `retry_amplification.detected`, `replication.divergence` and `placement.action.started` instead. `placement_rollback` sends none |
+| `anomaly.sequence.detected` | Anomaly sequence matched | A sequence rule matched inside an incident. Sent once when the match is recorded; nothing is sent on recovery. A compound rule that replaces an earlier match sends a second alert with the more severe diagnosis |
 | `latency.spike` | Latency spike detected | Command latency spikes above baseline |
 | `connection.spike` | Connection spike detected | Connection count spikes above baseline |
 | `cve.critical_detected` | New critical CVEs | CVE scan finds new critical findings vs previous scan |
 | `scaling_readiness.low` | Scaling readiness low | Scaling readiness score dropped to or below the connection's alert threshold |
 | `kv_cache.hit_rate_low` | KV cache hit rate low | An LMCache engine's token hit rate over the last 15 minutes dropped to or below the connection's threshold |
 | `kv_cache.eviction_risk` | KV cache eviction risk | LMCache keys cannot be evicted under a `volatile-*` policy, or Valkey is evicting while LMCache holds most of its memory |
+| `retry_amplification.detected` | Retry amplification detected | Load per client keeps rising, or steps up and holds, together with error replies or connection churn while the client count stays flat |
+| `placement.action.proposed` | Slot move proposed | A cluster in Approve mode proposes a slot move for an admin to approve |
+| `placement.action.started` | Slot move started | The first step of a slot move started from this monitor is sent |
 
 ### Enterprise Tier
 
@@ -99,7 +106,10 @@ Compliance and audit events for regulated environments:
 Set `payloadFormat` per webhook (`generic` default, `slack`, or `discord`).
 `generic` sends the raw BetterDB event JSON below; `slack` sends Block Kit
 blocks and `discord` sends an embed with the same fields (instance, metric,
-value/baseline, link back to `/anomalies` or `/dashboard`).
+value/baseline, link back to `/anomalies` or `/dashboard`). For
+`anomaly.detected` and `anomaly.sequence.detected` the link opens the incident
+that holds the event. A `message` too long for the title is shown in full
+below it.
 HMAC headers are still sent for all formats; Slack/Discord ignore them.
 
 Getting the webhook URL: Slack — create an app and enable an **Incoming
@@ -110,6 +120,9 @@ format (it is auto-suggested from the URL).
 The "View in BetterDB" button (Slack) / embed link (Discord) points at your
 `FRONTEND_URL` (e.g. `https://monitor.example.com`). When `FRONTEND_URL` is
 unset, messages render without the link — everything else is unchanged.
+For `anomaly.detected` and `anomaly.sequence.detected` the link opens the
+incident that holds the event, looked up again each time it is opened, so it
+keeps working when the incident is regrouped.
 
 ```jsonc
 // generic (default)
@@ -220,6 +233,50 @@ X-Webhook-Delivery-Id: <delivery-id>
 X-Webhook-Event: <event-type>
 ```
 
+### Failing node on cluster alerts
+
+On a cluster connection, an alert that is about one node names it in `node`:
+
+```json
+"node": {
+  "nodeId": "e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca",
+  "address": "10.0.1.12:6379",
+  "role": "primary",
+  "shardId": "8f3c1d5e0a9b4c7d2e6f1a0b3c4d5e6f7a8b9c0d",
+  "availabilityZone": "eu-west-1a",
+  "collected": true,
+  "connectionId": "conn-7"
+},
+"nodeUrl": "https://monitor.example.com/cluster?tab=nodes&node=e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca&connection=conn-1"
+```
+
+| Field | Meaning |
+| --- | --- |
+| `node.nodeId` | The node's cluster id |
+| `node.address` | `host:port` as the cluster reports it |
+| `node.role` | `primary`, `replica`, or `unknown` for a node that is still joining or has left the cluster view |
+| `node.shardId` | From `CLUSTER SHARDS`. Absent on servers without that command |
+| `node.availabilityZone` | From the server, or from the connection's zone map. Absent when neither gives one |
+| `node.collected` | `false` when no connection of the monitor points at this node, so its own metrics are not gathered. This is the usual case for the other nodes of a cluster with auto-registration off |
+| `node.connectionId` | The connection that collects the node. Absent when `collected` is `false` |
+| `nodeUrl` | Opens that node on the Cluster page. Only on `anomaly.detected` and `anomaly.sequence.detected`, and only when `FRONTEND_URL` is set |
+
+Which alerts carry it:
+
+| Event | `node` |
+| --- | --- |
+| `anomaly.detected` | The node of the anomaly event. See [which node each event type names](./anomaly-detection.md#failing-node-on-cluster-events), including the types that name none |
+| `anomaly.sequence.detected` | `nodes`: every node named by the events of the sequence, each once, in the order of the events. Left out when none of them names a node. `nodeUrl` opens the node of the first event |
+| `failover.started`, `failover.completed` | The node that changed role, with the role it changed to |
+| `data.loss.detected` | The node that was read |
+| `retry_amplification.detected` | The primary the finding was read on |
+| `placement.action.started` | The hot shard the action moves slots off |
+| `replication.divergence`, `replication.recovered` | The replica in `replica`, not the primary in `instance`. `replication.recovered` names the node stored on the divergence event it closes, so both name the same node and role when the replica's address was reused or its role changed in between. This holds while BetterDB still has that event in memory (the recent events and incidents of the connection) and for an event a restart left open. For an older event it names the node at the replica's address in the current cluster view, with `role` `unknown` when that view is old |
+
+`node` is left out on a standalone or Sentinel connection, and when the node cannot be found in the cluster view. `replication.lag`, `cluster.failover`, `cluster.demoted.writes` and `cluster.bus.corruption` do not carry it yet.
+
+The Slack and Discord formats add a **Node** field: `10.0.1.12:6379 (primary, shard 8f3c1d5e, eu-west-1a)`, with `not collected` at the end when it applies. A sequence alert lists up to 5 nodes under **Nodes**.
+
 ### Event-Specific Payloads
 
 #### instance.down / instance.up
@@ -231,6 +288,28 @@ X-Webhook-Event: <event-type>
   "detectedAt": "2024-01-28T12:00:00.000Z"
 }
 ```
+
+BetterDB checks every connection in rounds, and starts the next round 10
+seconds after the previous one ends. A refused or dropped connection raises
+`instance.down` on the first failed check. A database that keeps the
+connection open but does not answer a ping within 5 seconds counts as one
+missed check. Such a check takes the full 5 seconds, so a database that does
+not answer is checked about every 15 seconds. Two of these checks missed in a
+row raise `instance.down` with the reason `Database ping timed out`. A stall
+shorter than 15 seconds does not page anyone; the event usually comes 20 to 35
+seconds after the database stops answering. Health requests from the dashboard
+or the Prometheus poll do not count as checks.
+
+For a connection BetterDB opens itself, every check after the first missed one
+also pings once over a new connection. If that answers, the database is up and
+only BetterDB's own client is busy, for example behind a long search, so
+nothing is raised. If it stays busy for six checks in a row (about 80
+seconds), BetterDB reconnects its client without raising an event. If the new
+connection gets no answer either, BetterDB raises `instance.down`, closes its
+client to that database and reconnects. Agent and external connections keep
+their client and are reported down after two missed checks.
+
+`instance.up` follows the first ping that answers.
 
 #### memory.critical
 
@@ -355,6 +434,62 @@ Escalation of an open edge, after clients start receiving `MISCONF`:
 }
 ```
 
+#### replication.divergence (Pro)
+
+Sent when a divergence opens or escalates, once the event has been saved. If storage is down the webhook waits for the retry, and is skipped if the event closes first. `reason` is one of `growth`, `ceiling`, `not_catching_up`, `not_applying` or `not_acking`. `not_applying` means writes have stopped and the gap is not draining; a window counts as stopped when the replication stream stays under 4 KiB/s, so PINGs count as idle. `secondsBehind` is `null` when writes have stopped.
+
+When the primary and the stalled replica are both monitored, a webhook subscribed to both `replication.lag` and `replication.divergence` gets one alert when the replica stops acknowledging writes, whichever is delivered first:
+
+- **Divergence first.** Once the webhook has received a `not_acking` divergence for the open stall, the replica's `replication.lag` alert is skipped. A divergence with another reason does not skip it. The skipped alert stays latched, so it is not sent until lag drops below the recovery level and crosses the threshold again, even if the stall recovers in between.
+- **Lag first.** If the webhook's lag alert is still active when the stall opens with `not_acking`, that divergence is skipped, and so is the stall's `replication.recovered`. A lag alert covers one stall only: an escalation to `critical` is sent (followed by `replication.recovered`), and so is any later stall.
+
+An alert only counts once its delivery succeeds, so a failed or dropped delivery never suppresses the other one. Divergences with other reasons are always sent. The anomaly event is still recorded either way.
+
+`replicaView` is what the replica itself reported when the monitor could read it: `gapBytes` from its `slave_repl_offset`, `linkStatus` from `master_link_status`, and `applyBacklogBytes`, the data it has received but not applied (`null` when the server does not report `slave_read_repl_offset`). It is `null` when the replica could not be read. A divergence is not sent when the replica reports its link is up and it is less than 1 MiB behind, except a `not_acking` one: that is still sent, and its message says the replica's acknowledgements are not reaching the primary. See [Replica cross-check](./anomaly-detection.md#replication_divergence).
+
+On a cluster the payload also carries `node`, the replica in `replica` (see [Failing node on cluster alerts](#failing-node-on-cluster-alerts)).
+
+Detection works on windows of at least 30 seconds, or three poll intervals if that's longer. If polling stops for longer than a window and more than twice the previous gap between polls, the monitor treats it as an outage: every streak restarts, so an alert can take several windows to fire after polling resumes. A divergence that was already open stays open. Polling that stays steadily slower than a window is not an outage, and detection continues on longer windows.
+
+```json
+{
+  "replica": "10.0.0.2:6379",
+  "level": "critical",
+  "reason": "ceiling",
+  "gapBytes": 629145600,
+  "secondsBehind": 600,
+  "bytesPerSec": 1048576,
+  "slopeBytesPerWindow": -1048576,
+  "windowCount": 2,
+  "correlatedSignals": ["memory_used"],
+  "replicaView": { "gapBytes": 629145600, "linkStatus": "up", "applyBacklogBytes": 524288000 },
+  "message": "CRITICAL: Replica 10.0.0.2:6379 is 600 MB (~600s at the current write rate) behind the primary; it has stayed at least 120s behind for 2 windows. The replica confirms it is 600 MB behind; it has received 500 MB it has not applied yet, so it is slow to apply.",
+  "timestamp": 1706457600000,
+  "instance": { "host": "10.0.0.1", "port": 6379 },
+  "connectionId": "conn-1"
+}
+```
+
+#### replication.recovered (Pro)
+
+`reason` is `caught_up` when the replica stays under the alert thresholds for two windows: its gap is below 1 MiB, or less than 5 seconds behind at the current write rate. `gapBytes` can therefore be above zero, and above 1 MiB on a fast primary. It is `resolved_after_restart` when the monitor closes a divergence the previous run left open and the replica has stayed under the alert thresholds for two windows; `gapBytes` is then `null`. A replica that is still behind but below the alert thresholds keeps its event open.
+
+No `replication.recovered` is sent when the replica was not seen to catch up: when an alerted replica goes offline or drops out of the primary's replica list, when the node stops being a primary, or when a replica with a restart-orphaned event is gone. The anomaly event closes silently, because a dropped replica is usually worse off than one that was behind. Treat a missing recovery as unknown, and watch `replication.lag` or the replica's connection state if you need to page on it.
+
+If the replica alerts again, the old event closes with no `replication.recovered`, since the new `replication.divergence` replaces it. A restart sends at most one per replica, and none when the event was already resolved elsewhere. Removing a connection closes its divergence events without sending `replication.recovered`.
+
+```json
+{
+  "replica": "10.0.0.2:6379",
+  "reason": "caught_up",
+  "gapBytes": 0,
+  "message": "Replica 10.0.0.2:6379 is back under the alert thresholds.",
+  "timestamp": 1706457660000,
+  "instance": { "host": "10.0.0.1", "port": 6379 },
+  "connectionId": "conn-1"
+}
+```
+
 #### cluster.failover (Pro)
 
 ```json
@@ -368,6 +503,24 @@ Escalation of an open edge, after clients start receiving `MISCONF`:
   "timestamp": 1706457600000
 }
 ```
+
+The event is sent once per cluster, not once per registered connection. When several connections of one cluster see the same change, only the first one reports it:
+
+| Change | Reported again after |
+|---|---|
+| Outage: cluster state goes to `fail`, new slot failures, or both | 1 minute, or sooner when a node that was seen recovering fails again |
+| Recovery: cluster state goes back to `ok` | 1 minute, or sooner when a node that was seen failing again recovers |
+| A replica is promoted | 10 minutes for the same new primary, or as soon as that node is promoted again at a later config epoch |
+
+A state failure and slot failures count as one outage, whichever is seen first and by whichever connection. Nodes do not change state at the same moment: a node that only shows the failure after the recovery was reported is a late view of the same outage, and neither its failure nor its recovery is reported again. An outage and a promotion are separate changes. When one poll sees both, they share one event that lists the reasons of both. When they are seen in different polls, each sends its own event. The old primary coming back as a replica and replicas moving to the new primary belong to that promotion and are not reported again. Connections belong to the same cluster when their `CLUSTER NODES` views share a node that is not flagged `fail`, `fail?`, `noaddr` or `handshake`. A node whose view lists only itself, such as one just removed from the cluster or a fresh node that has not joined yet, is on its own: what it reports goes to global webhooks and to webhooks scoped to its own connection.
+
+The event is filed under the seed connection when the connection that saw the change was registered automatically from that seed, also while the seed itself is not connected. Otherwise it is filed under the connection that saw it first. An automatically registered node that reads another cluster than its seed, for example a fresh node that came up at the same address, counts as a connection of that other cluster and not of the seed. The same rule decides which connection the OTLP log record is sent for.
+
+Every webhook of the cluster receives the event once:
+
+- A global webhook and a webhook scoped to the filing connection receive it under the filing connection.
+- A webhook scoped to any other connection of the same cluster, a second connection you added or an automatically registered node, also receives it. In that delivery `connectionId` and `instance` are the connection the webhook is scoped to; the rest of the payload is the same.
+- A webhook scoped to a connection of another cluster does not receive it.
 
 #### anomaly.detected (Pro)
 
@@ -383,9 +536,58 @@ Escalation of an open edge, after clients start receiving `MISCONF`:
   "zScore": 4.2,
   "threshold": 3.0,
   "message": "Unusual spike in ops_per_sec: 50000 (baseline: 10000, z-score: 4.2)",
-  "timestamp": 1706457600000
+  "timestamp": 1706457600000,
+  "incidentUrl": "https://monitor.example.com/anomalies/incidents/by-event/anom-550e8400-e29b-41d4-a716-446655440000?at=1706457600000&connection=conn-1"
 }
 ```
+
+`incidentUrl` opens the incident that holds the event. It is only present when `FRONTEND_URL` is set.
+
+On a cluster the payload also carries `node` and `nodeUrl` for an event that is about one node (see [Failing node on cluster alerts](#failing-node-on-cluster-alerts)).
+
+A finding on a primary that a cluster connection reads but that is not registered, such as `reshard_shard_skew` or `hot_shard`, also carries `nodeAddr`, and its `sourceHost` and `sourcePort` are that primary's address rather than the registered node's. A `topology_divergence` event carries them too when exactly one node disagrees with the rest; when several nodes stand on each side it has no `nodeAddr`, and the nodes are named in the `message` (see [topology_divergence](anomaly-detection.md#topology_divergence)). A `partial_membership` event carries the address of the node that has only partly joined; its `message` names the peers that know it, those that do not, and the `CLUSTER MEET` command to run, and its `value` is the number of peers it has a broken link with (see [partial_membership](anomaly-detection.md#partial_membership)). When no view has an address for the node, the event has no `nodeAddr`. The `message` then says so and gives no command, as it does when the address is a host name or no peer that showed the gap gave a view.
+
+**Key names in `hot_shard` messages.** On a cluster with an LFU `maxmemory-policy`, the `message` of a `hot_shard` event names up to 3 of the hottest keys it sampled on the shard, for example `Hot keys: "user:42" (freq 255), "cart:{9}" (freq 201).` (see [hot keys](anomaly-detection.md#hot_shard)). The sample is the first 500 names of each of the shard's top three slots, so a hotter key can be missing. If your key names hold personal or otherwise sensitive data, such as an email address or a session token, check where the webhook delivers before you subscribe a chat channel or a third-party tool to `anomaly.detected`. Each name is cut to 64 characters, and control and invisible characters are written as `\xNN` or `\u{NNNN}`, so a name cannot add a line. The Slack and Discord formats also escape mentions, links and markdown. The generic format carries the text as it is in a JSON string, so escape it yourself if you forward it to a chat tool.
+
+#### anomaly.sequence.detected (Pro)
+
+```json
+{
+  "correlationId": "7d0f6f0e-3b0a-4a51-9d57-2f6f6c1b8a10",
+  "pattern": "backlog_exhaustion",
+  "severity": "critical",
+  "diagnosis": "The replication backlog had shrunk below the time a replica needs to reconnect, and a later disconnect outran it and forced a full resync.",
+  "recommendations": [
+    "Raise repl-backlog-size so a disconnect of this length resumes with a partial sync",
+    "Check why the replica disconnected",
+    "Act on backlog coverage warnings before a disconnect turns them into a full resync"
+  ],
+  "values": [
+    { "setting": "repl-backlog-size", "current": 1, "target": 64, "unit": "MB" }
+  ],
+  "anomalyIds": ["anom-1", "anom-2"],
+  "metricTypes": ["backlog_coverage_risk", "resync_escalation"],
+  "anomalyId": "anom-1",
+  "timestamp": 1706457600000,
+  "message": "Backlog exhaustion: The replication backlog had shrunk below the time a replica needs to reconnect, and a later disconnect outran it and forced a full resync.",
+  "incidentUrl": "https://monitor.example.com/anomalies/incidents/by-event/anom-1?at=1706457600000&connection=conn-1",
+  "connectionId": "conn-1"
+}
+```
+
+Notes:
+- `anomalyId` and `timestamp` are the first event listed in `anomalyIds`. The
+  alert is sent under that event's connection. A sequence can span several nodes of a
+  cluster; a webhook scoped only to another connection of the same sequence
+  does not receive it.
+- `incidentUrl` opens the incident that holds the sequence. It is only present
+  when `FRONTEND_URL` is set.
+- `values` is only present when the match carries settings to change.
+- On a cluster, `nodes` lists the nodes the events of the sequence name and
+  `nodeUrl` opens the node of the first event (see
+  [Failing node on cluster alerts](#failing-node-on-cluster-alerts)).
+- Sent once per recorded match, and again when a compound rule replaces it
+  with a more severe diagnosis. Nothing is sent on recovery.
 
 #### cve.critical_detected (Pro)
 
@@ -406,6 +608,10 @@ Notes:
 - A single finding that is both critical and KEV-exploited emits both
   `cve.critical_detected` (Pro) and `cve.kev_detected` (Enterprise) plus one
   OTel event each, so subscribe accordingly.
+- Findings matched only through NVD data for a branch the vendor advisory
+  doesn't list (typically an end-of-life branch, shown with confidence `broad`)
+  are shown in the UI but don't fire these events unless
+  `CVE_ALERT_ON_BROAD=true`. Other findings fire regardless of confidence.
 
 ```json
 {
@@ -414,7 +620,7 @@ Notes:
   "fingerprint": "a1b2c3d4e5f60718",
   "datasetVersion": "2026-09-15T00:00:00Z",
   "topFindings": [
-    { "cveId": "CVE-2026-12345", "severity": "critical", "knownExploited": true, "fixedIn": "8.0.10" }
+    { "cveId": "CVE-2026-12345", "severity": "critical", "knownExploited": true, "fixedIn": "8.0.10", "confidence": "exact" }
   ],
   "drift": false,
   "partial": false,
@@ -484,6 +690,88 @@ Fires once per connection and reason when a footprint collection finds LMCache a
 }
 ```
 
+#### retry_amplification.detected (Pro)
+
+Fires when the anomaly detector sees a self-sustaining retry loop rather than a transient blip. Polls are grouped into 60-second windows and compared with the median of the last 30 normal windows (detection starts after 10). A window is hot when commands per client are at least 1.3× baseline, ops/s at least 1.2× baseline and the client count within ±15% of baseline, while a P99 latency regression, an error-reply burst or connection churn is present. A burst shorter than 3 hot windows is treated as transient and never alerts. After 3 hot windows the event fires in one of two shapes, given in `pattern`:
+- `rising`: load rises at least 10% and moves with stress inside the run (`correlation` ≥ 0.5).
+- `step`: the last 3 windows hold at 2× baseline or more with an error-reply or reconnect burst. `correlation` is `null` for this shape.
+
+`level` is `critical` while saturation is active in the latest window, otherwise `warning`. It fires when a run first reaches a level and each time it rises to `critical` again after falling back to `warning`. A fall to `warning` does not fire. It is sent when the event is first saved, so it waits for storage if a save has to be retried, and a finding that is never saved sends nothing. It re-arms after 2 normal windows.
+
+This event replaces the generic `anomaly.detected` for retry amplification, so one finding is delivered once.
+
+`trigger` is the stress signal that showed up first: `latency`, `errors` or `churn`. `loadRatio` is commands per client against baseline; `value` is the same ratio rounded to two decimals against a `baseline` of 1, which is what Slack and Discord show. `topContributors` lists up to 5 clients grouped by name, then user, then IP; a connection captured before it ran `CLIENT SETNAME` counts under the name it set later, and BetterDB's own connections are left out. `commandRateGrowth` compares each client's command rate during the episode with its rate just before the episode and needs CLIENT LIST `tot-cmds` (Valkey 8+). It is `null` for a client with no reading from before the episode. On older servers it is `null` for every client, and clients are ranked by `newConnections` (reconnects seen in client snapshots). `topContributors` is `null` when neither source could be read.
+
+On a cluster or Sentinel connection the finding can come from another primary the connection reads rather than the registered node. `instance` is then that primary's address, `connectionId` stays the cluster or Sentinel connection, and `topContributors` is `null`. On a cluster `node` names that primary (see [Failing node on cluster alerts](#failing-node-on-cluster-alerts)).
+
+```json
+{
+  "metricType": "retry_amplification",
+  "value": 1.9,
+  "baseline": 1,
+  "level": "warning",
+  "trigger": "latency",
+  "windows": 3,
+  "loadRatio": 1.9,
+  "pattern": "rising",
+  "correlation": 0.97,
+  "topContributors": [
+    { "key": "checkout", "keyKind": "name", "commandRateGrowth": 4.8, "newConnections": 12, "connections": 40 }
+  ],
+  "message": "WARNING: Retry amplification — commands per client at 1.9× baseline for 3 min while connected clients stay flat at ~120; load is rising with stress (r=0.97). Trigger: a latency regression (COMMAND_P99). Without client backoff the loop keeps feeding itself. Top clients: name checkout (cmds 4.8×, 12 reconnects).",
+  "timestamp": 1735689600000,
+  "instance": { "host": "valkey.example.com", "port": 6379 }
+}
+```
+
+#### placement.action.proposed (Pro)
+
+Fires when a cluster in [Approve mode](./anomaly-detection.md#approving-a-slot-move) proposes a slot move. Nothing moves until an admin approves it. The proposal expires at `expiresAt`, 30 minutes after it was made, unless it is approved or rejected first. An approval that finds the hot shard's current plan no longer matches the proposal expires it then, before the 30 minutes are up. When the plan of its hot shard changes or the placement policy is saved again, the proposal ends early only when the hot shard is still over its trigger, the hourly budget leaves room for at least one move of the new plan, and the proposal was made by the same monitor; otherwise the proposal stays open with its old plan until it expires. It also ends early once no current plan includes it, for example when its hot shard is under its trigger, is excluded or no longer owns slots, but not while the trigger has too short a history to judge, nor while the monitor only lacks the plan for now, as while another approved action runs or after a restart. Once it has ended, a new `placement.action.proposed` is sent for the new plan, unless the new plan sends a slot rejected in the last 30 minutes to the same target, in which case no new event is sent. `moves` lists each target with the number of slots it would get, and `slots` is their sum, which is also `value`.
+
+```json
+{
+  "metricType": "placement_action",
+  "value": 22,
+  "actionId": "5b0f2c1e-8a4d-4c55-9f0e-1d2a3b4c5d6e",
+  "sourceShardId": "8f3c1d5e0a7b6c4d2e1f0a9b8c7d6e5f4a3b2c1d",
+  "moves": [
+    { "targetShardId": "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b", "targetAddr": "10.0.0.2:6379", "slots": 10 },
+    { "targetShardId": "2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c", "targetAddr": "10.0.0.3:6379", "slots": 12 }
+  ],
+  "slots": 22,
+  "message": "Proposes moving 22 slots off 10.0.0.1:6379 in 2 steps: 10 to 10.0.0.2:6379, 12 to 10.0.0.3:6379.",
+  "expiresAt": 1735691400000,
+  "timestamp": 1735689600000,
+  "instance": { "host": "valkey.example.com", "port": 6379 }
+}
+```
+
+#### placement.action.started (Pro)
+
+Fires when the first step of a slot move started from this monitor is sent. A move that the server refuses at its first step sends nothing. It is sent when its [`placement_action`](./anomaly-detection.md#placement_action) event is first saved, and replaces `anomaly.detected` for that event. When that first save fails and the action ends before a later save succeeds, the event is saved already resolved and neither webhook is sent; the move is still listed and in the activity log. Later steps of the same action send nothing.
+
+`kind` is `spread`. `mode` is the placement mode when the action was created, and `approvedBy` says where it was approved (`ui`, `mcp` or `system`). `moves` lists each target with the number of slots it gets, and `slots` is their sum, which is also `value`.
+
+```json
+{
+  "metricType": "placement_action",
+  "value": 22,
+  "actionId": "5b0f2c1e-8a4d-4c55-9f0e-1d2a3b4c5d6e",
+  "kind": "spread",
+  "mode": "approve",
+  "approvedBy": "ui",
+  "sourceShardId": "8f3c1d5e0a7b6c4d2e1f0a9b8c7d6e5f4a3b2c1d",
+  "moves": [
+    { "targetShardId": "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b", "targetAddr": "10.0.0.2:6379", "slots": 10 },
+    { "targetShardId": "2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c", "targetAddr": "10.0.0.3:6379", "slots": 12 }
+  ],
+  "slots": 22,
+  "message": "Moving 22 slots off 10.0.0.1:6379 in 2 steps: 10 to 10.0.0.2:6379, 12 to 10.0.0.3:6379.",
+  "timestamp": 1735689600000,
+  "instance": { "host": "valkey.example.com", "port": 6379 }
+}
+```
+
 #### cve.kev_detected (Enterprise)
 
 Fired only when a CVE scan finds new CISA KEV-exploited findings vs the
@@ -496,7 +784,7 @@ previous stored scan, even when severity is below critical.
   "fingerprint": "a1b2c3d4e5f60718",
   "datasetVersion": "2026-09-15T00:00:00Z",
   "topFindings": [
-    { "cveId": "CVE-2026-54321", "severity": "high", "knownExploited": true, "fixedIn": "8.0.10" }
+    { "cveId": "CVE-2026-54321", "severity": "high", "knownExploited": true, "fixedIn": "8.0.10", "confidence": "exact" }
   ],
   "drift": false,
   "partial": false,
@@ -965,7 +1253,8 @@ These events fire immediately without hysteresis:
 
 - `instance.down` / `instance.up` (state change events)
 - `client.blocked` (each occurrence)
-- `anomaly.detected` (each detection)
+- `anomaly.detected` (each detection, except `command_p99`, `retry_amplification` and `replication_divergence`, which have their own events)
+- `anomaly.sequence.detected` (each recorded sequence match)
 - `acl.violation` (each violation)
 - `audit.policy.violation` (each violation)
 - `acl.modified` (each change)
@@ -1175,6 +1464,57 @@ GET /api/webhooks/stats/retry-queue
 }
 ```
 
+## Receivers on a Private Network
+
+By default BetterDB only delivers webhooks to public addresses. In production (`NODE_ENV=production`, which the Docker image and the Helm chart set) a webhook URL is rejected when it points at a private, loopback or link-local address, or at a hostname that resolves to one. This protects against server-side request forgery (SSRF): without it, anyone who can create a webhook could make BetterDB call services on its own network.
+
+A self-hosted BetterDB often needs to reach a receiver on that network: an alert relay in the same Kubernetes cluster, an n8n instance, a self-hosted chat server. Two environment variables allow specific private targets. Both are empty by default.
+
+| Variable | Meaning |
+| --- | --- |
+| `WEBHOOK_ALLOWED_PRIVATE_CIDRS` | Comma-separated IPv4/IPv6 CIDRs, e.g. `10.244.0.0/16,10.96.0.0/12`. A webhook address inside one of them is accepted even though it is private. |
+| `WEBHOOK_ALLOWED_PRIVATE_HOSTS` | Comma-separated hostnames, exact (`relay.internal`) or suffix wildcards (`*.svc.cluster.local`). A URL whose hostname matches may resolve to a private address. |
+
+The same allowlist applies when a webhook is created, updated, tested and on every delivery and retry, so a webhook that saves also delivers.
+
+### Examples
+
+**Kubernetes**, by Service DNS name (the Helm chart values render the same variables):
+
+```yaml
+# values.yaml
+webhooks:
+  allowedPrivateHosts: ["*.svc.cluster.local"]
+```
+
+**Kubernetes**, by pod and Service CIDR:
+
+```yaml
+# values.yaml
+webhooks:
+  allowedPrivateCidrs: ["10.244.0.0/16", "10.96.0.0/12"]
+```
+
+**Docker**, a receiver on the default bridge network:
+
+```bash
+docker run -e WEBHOOK_ALLOWED_PRIVATE_CIDRS=172.17.0.0/16 ... betterdb/monitor
+```
+
+### Rules
+
+- **Metadata and link-local addresses stay blocked.** `169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`, `100.100.100.200` and `192.0.0.192` can never be allowed. A CIDR that overlaps one of them (for example `0.0.0.0/0`, `169.254.0.0/16`, or the whole `100.64.0.0/10` or `fd00::/8` range) is refused at startup; list narrower ranges instead.
+- **Loopback needs its own CIDR.** `127.0.0.0/8`, `::1` and `0.0.0.0/8` are accepted only when listed as a CIDR, and never through a hostname pattern, so a webhook cannot reach BetterDB's own API or a sidecar by accident. Use the IP literal (`http://127.0.0.1:9000/hook`); the name `localhost` stays rejected.
+- **The allowlist applies in every environment.** Without one, `localhost` and `127.x.x.x` are allowed when `NODE_ENV` is not `production`. Once either variable is set, that exception no longer applies and loopback must be listed like any other private range.
+- **A typo fails startup.** An invalid CIDR or hostname pattern stops BetterDB from starting with an error naming the entry. `*` alone is not a valid hostname pattern.
+- **Ignored in cloud mode.** With `CLOUD_MODE` set, both variables are ignored and a warning is logged at startup.
+- **Shrinking the allowlist blocks existing webhooks.** Deliveries to a target that is no longer allowed fail with `Webhook URL resolves to a blocked address` and are recorded as failed deliveries.
+
+### Security Considerations
+
+- Anyone who can create a webhook can make BetterDB send a POST request to anything in the allowlist. List the narrowest CIDR or hostname that works.
+- Allow a hostname only when you control its DNS, such as cluster DNS or a private zone. Whoever controls the DNS for an allowed name decides which private address it reaches. BetterDB checks the address it actually connects to and does not follow redirects, so a name that changes its answer between the check and the request (DNS rebinding) is still held to the allowlist.
+
 ## Troubleshooting
 
 ### Webhook Not Firing
@@ -1286,10 +1626,11 @@ BetterDB blocks private IP addresses to prevent SSRF attacks:
 - IPv6 private ranges
 
 **Allowed in development:**
-- `localhost` and `127.x.x.x` are allowed when `NODE_ENV !== 'production'`
+- `localhost` and `127.x.x.x` are allowed when `NODE_ENV !== 'production'` and no private-network allowlist is set
 
 **Solution:**
-- Use public endpoints or reverse proxy
+- For a receiver on your own network (same Kubernetes cluster, VPC or Docker network), allow it with `WEBHOOK_ALLOWED_PRIVATE_CIDRS` or `WEBHOOK_ALLOWED_PRIVATE_HOSTS`; see [Receivers on a Private Network](#receivers-on-a-private-network)
+- Otherwise use public endpoints or a reverse proxy
 - For testing, set `NODE_ENV=development`
 
 ### Delivery History Missing

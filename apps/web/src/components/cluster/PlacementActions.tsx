@@ -1,0 +1,499 @@
+import { useState } from 'react';
+import { PLACEMENT_PROPOSAL_ENDED, PLACEMENT_PROPOSAL_TTL_MS } from '@betterdb/shared';
+import type {
+  PlacementAction,
+  PlacementActionView,
+  PlacementActionState,
+  PlacementBlocker,
+  PlacementMaintenanceWindow,
+  PlacementSettings,
+} from '@betterdb/shared';
+import { useCanMutate } from '../../hooks/useCanMutate';
+import {
+  placementPlanOf,
+  usePlacementActions,
+  usePlacementNodes,
+  usePlacementPause,
+} from '../../hooks/usePlacement';
+import { formatBytes } from '../../lib/utils';
+import type { RebalancePlan } from '../../types/anomaly';
+import type { DiscoveredNode } from '../../types/cluster';
+import { describeMove, describeWarning } from '../anomalies/RebalanceSuggestion';
+import { refusalOf } from '../anomalies/placement-refusal';
+import { formatRatio } from '../anomalies/anomaly-display';
+import { Button } from '../ui/button';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '../ui/dialog';
+import { DAY_NAMES } from './placement-policy-form';
+
+const CANCELLABLE: readonly PlacementActionState[] = ['approved', 'running', 'aborted_pending'];
+
+const STATE_LABELS: Partial<Record<PlacementActionState, string>> = {
+  approved: 'Approved, waiting for the safety checks',
+  running: 'Running',
+  verifying: 'Verifying',
+  rolling_back: 'Rolling back',
+  aborted_pending: 'Stopping',
+};
+
+const REFUSED: Record<string, string> = {
+  plan_changed: 'The proposal changed since it was shown. Review the new one.',
+  not_proposed: 'This proposal is no longer open.',
+  not_running: 'This move is not running any more.',
+  foreign_job: 'Another slot migration runs on the hot shard, so BetterDB does not cancel it.',
+  ...PLACEMENT_PROPOSAL_ENDED,
+};
+
+export function clockTime(at: number): string {
+  const date = new Date(at);
+  const time = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  if (date.toDateString() === new Date().toDateString()) return time;
+  return `${date.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${time}`;
+}
+
+function refusal(err: unknown): string {
+  return refusalOf(err, REFUSED).message;
+}
+
+function sourceAddr(plan: RebalancePlan): string {
+  return plan.projection.find((row) => row.role === 'source')?.nodeAddr ?? plan.sourceShardId;
+}
+
+function summary(plan: RebalancePlan): string {
+  return `Move slots from ${sourceAddr(plan)} to ${plan.moves.map((move) => move.targetAddr).join(', ')}.`;
+}
+
+function projected(action: PlacementAction, plan: RebalancePlan): string | null {
+  const source = plan.projection.find((row) => row.role === 'source');
+  const after = (action.loadProjected as { projectedRatio?: number } | null)?.projectedRatio;
+  if (!source || typeof after !== 'number') return null;
+  return `From ${formatRatio(source.before.ratio)} to ${formatRatio(after)} the median.`;
+}
+
+const expiry = (action: PlacementAction) =>
+  `Expires at ${clockTime(action.createdAt + PLACEMENT_PROPOSAL_TTL_MS)}.`;
+
+function runLine(action: PlacementAction): string {
+  const label = `${STATE_LABELS[action.state] ?? action.state}.`;
+  if (action.approvedAt === null) return label;
+  const by = action.approvedBy?.email ? ` by ${action.approvedBy.email}` : '';
+  return `${label} Approved${by} at ${clockTime(action.approvedAt)}.`;
+}
+
+function windowText(window: PlacementMaintenanceWindow): string {
+  const days = window.days.map((day) => DAY_NAMES[day] ?? String(day)).join(', ');
+  return `${days} from ${window.start} UTC for ${window.durationMinutes} minutes`;
+}
+
+function policyRules(settings: PlacementSettings): string[] {
+  const moves = settings.maxMigrationsPerHour;
+  return [
+    `Aims to bring the hot shard under ${formatRatio(settings.resolveRatio)} the median.`,
+    `At most ${moves} move${moves === 1 ? '' : 's'} an hour.`,
+    `At most ${formatBytes(settings.maxBytesPerHour)} moved an hour.`,
+    `Waits or stops while a source or target node answers PING slower than ${settings.abortLatencyMs} ms.`,
+    settings.maintenanceWindows.length === 0
+      ? 'No maintenance windows.'
+      : `Maintenance windows: ${settings.maintenanceWindows.map(windowText).join('; ')}. Outside them an approval still runs, with a warning.`,
+  ];
+}
+
+function unwatchedNodes(plan: RebalancePlan, nodes: DiscoveredNode[] | null): string[] | null {
+  if (!nodes) return null;
+  const shards = new Set([plan.sourceShardId, ...plan.moves.map((move) => move.targetShardId)]);
+  const members = nodes.filter(
+    (node) => shards.has(node.id) || (node.masterId !== undefined && shards.has(node.masterId)),
+  );
+  const unwatched = members.filter((node) => node.collected === false);
+  const seen = new Set(members.map((node) => node.masterId ?? node.id));
+  if ([...shards].some((shard) => !seen.has(shard))) return null;
+  if (unwatched.length === 0 && members.some((node) => node.collected === undefined)) return null;
+  return unwatched.map((node) => node.address);
+}
+
+function gateWarnings(action: PlacementActionView): PlacementBlocker[] {
+  return action.gate?.warnings ?? [];
+}
+
+function waitsFor(action: PlacementActionView): string | null {
+  const blockers = action.gate?.blockers ?? [];
+  if (blockers.length === 0) return null;
+  return `Waits for: ${blockers.map((blocker) => blocker.detail).join(' ')}`;
+}
+
+type Decision = 'approve' | 'reject';
+
+const DECISION_COPY: Record<
+  Decision,
+  { title: string; description: string; confirm: string; sending: string }
+> = {
+  approve: {
+    title: 'Approve this slot move?',
+    description:
+      'BetterDB starts these moves now if the safety checks still allow them. Otherwise the proposal stays open, unless its plan changed or another slot move took one of its nodes first. Slots that move stay on their target.',
+    confirm: 'Approve',
+    sending: 'Approving…',
+  },
+  reject: {
+    title: 'Reject this slot move?',
+    description:
+      'Nothing moves. For 30 minutes, no plan is proposed that sends any of these slots to the same target.',
+    confirm: 'Reject',
+    sending: 'Rejecting…',
+  },
+};
+
+function DecisionDialog({
+  connectionId,
+  action,
+  plan,
+  decision,
+  settings,
+  onConfirm,
+  onClose,
+}: {
+  connectionId: string;
+  action: PlacementActionView;
+  plan: RebalancePlan;
+  decision: Decision;
+  settings: PlacementSettings;
+  onConfirm: () => Promise<unknown>;
+  onClose: () => void;
+}) {
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const copy = DECISION_COPY[decision];
+  const { nodes, loading } = usePlacementNodes(connectionId);
+  const held = decision === 'approve' ? waitsFor(action) : null;
+  const unwatched = unwatchedNodes(plan, nodes);
+  const warnings = [
+    ...plan.warnings.map((warning) => ({
+      key: `${warning.code} ${warning.shardId}`,
+      text: describeWarning(warning),
+    })),
+    ...gateWarnings(action).map((warning) => ({
+      key: `${warning.kind} ${warning.scope} ${warning.nodeId ?? ''} ${warning.detail}`,
+      text: warning.detail,
+    })),
+  ];
+  const confirm = async () => {
+    setSending(true);
+    setError(null);
+    try {
+      await onConfirm();
+      onClose();
+    } catch (err) {
+      setError(refusal(err));
+    } finally {
+      setSending(false);
+    }
+  };
+  return (
+    <Dialog open onOpenChange={(next) => !sending && !next && onClose()}>
+      <DialogContent className="max-h-[90dvh] grid-rows-[auto_minmax(0,1fr)_auto] sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>{copy.title}</DialogTitle>
+          <DialogDescription>{copy.description}</DialogDescription>
+        </DialogHeader>
+        <section
+          aria-label="Slot move details"
+          className="min-h-0 space-y-3 overflow-y-auto pr-1 text-sm"
+        >
+          <p>{`From the hot shard at ${sourceAddr(plan)}:`}</p>
+          <ul aria-label="Moves" className="list-disc pl-5">
+            {plan.moves.map((move) => (
+              <li key={move.targetShardId}>{describeMove(move)}</li>
+            ))}
+          </ul>
+          {projected(action, plan) && <p>{projected(action, plan)}</p>}
+          {held && <p className="text-yellow-600 dark:text-yellow-500">{held}</p>}
+          <div className="space-y-1">
+            <p className="font-medium">Warnings</p>
+            {warnings.length === 0 ? (
+              <p className="text-muted-foreground">No warnings.</p>
+            ) : (
+              <ul
+                aria-label="Warnings"
+                className="list-disc pl-5 text-yellow-600 dark:text-yellow-500"
+              >
+                {warnings.map((warning) => (
+                  <li key={warning.key}>{warning.text}</li>
+                ))}
+              </ul>
+            )}
+          </div>
+          <div className="space-y-1">
+            <p className="font-medium">Nodes the monitor does not connect to</p>
+            {loading ? (
+              <p className="text-muted-foreground">Reading the nodes of these shards…</p>
+            ) : unwatched === null ? (
+              <p className="text-muted-foreground">
+                Could not tell which nodes of these shards the monitor connects to.
+              </p>
+            ) : unwatched.length === 0 ? (
+              <p className="text-muted-foreground">
+                The monitor connects to every node of these shards.
+              </p>
+            ) : (
+              <ul aria-label="Unwatched nodes" className="list-disc pl-5 font-mono">
+                {unwatched.map((address) => (
+                  <li key={address}>{address}</li>
+                ))}
+              </ul>
+            )}
+          </div>
+          <div className="space-y-1">
+            <p className="font-medium">Policy rules</p>
+            <ul aria-label="Policy rules" className="list-disc pl-5 text-muted-foreground">
+              {policyRules(settings).map((rule) => (
+                <li key={rule}>{rule}</li>
+              ))}
+            </ul>
+          </div>
+          <p className="text-muted-foreground">{expiry(action)}</p>
+        </section>
+        <div className="space-y-3">
+          {error && (
+            <p role="alert" className="text-sm text-destructive">
+              {error}
+            </p>
+          )}
+          <DialogFooter>
+            <Button variant="outline" disabled={sending} onClick={onClose}>
+              Keep it open
+            </Button>
+            <Button
+              variant={decision === 'reject' ? 'destructive' : 'default'}
+              disabled={sending || held !== null}
+              onClick={confirm}
+            >
+              {sending ? copy.sending : copy.confirm}
+            </Button>
+          </DialogFooter>
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function CancelDialog({
+  plan,
+  onConfirm,
+  onClose,
+}: {
+  plan: RebalancePlan;
+  onConfirm: () => Promise<unknown>;
+  onClose: () => void;
+}) {
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const confirm = async () => {
+    setSending(true);
+    setError(null);
+    try {
+      await onConfirm();
+      onClose();
+    } catch (err) {
+      setError(refusal(err));
+    } finally {
+      setSending(false);
+    }
+  };
+  return (
+    <Dialog open onOpenChange={(next) => !sending && !next && onClose()}>
+      <DialogContent className="sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>Cancel this slot move?</DialogTitle>
+          <DialogDescription>
+            {`BetterDB stops the slot migrations of this move on ${sourceAddr(plan)}. Slots already moved stay on their target.`}
+          </DialogDescription>
+        </DialogHeader>
+        {error && (
+          <p role="alert" className="text-sm text-destructive">
+            {error}
+          </p>
+        )}
+        <DialogFooter>
+          <Button variant="outline" disabled={sending} onClick={onClose}>
+            Keep it running
+          </Button>
+          <Button variant="destructive" disabled={sending} onClick={confirm}>
+            {sending ? 'Cancelling…' : 'Cancel the move'}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+export function PauseControl({
+  connectionId,
+  pausedAt,
+  canPause = true,
+}: {
+  connectionId: string;
+  pausedAt: number | null;
+  canPause?: boolean;
+}) {
+  const canMutate = useCanMutate();
+  const { pause, resume, pending, error } = usePlacementPause(connectionId);
+  return (
+    <div className="space-y-1">
+      <div className="flex flex-wrap items-center gap-2">
+        {pausedAt !== null && <p>{`Paused since ${clockTime(pausedAt)}.`}</p>}
+        {canMutate &&
+          (pausedAt === null ? (
+            canPause && (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={pending}
+                onClick={() => pause().catch(() => undefined)}
+              >
+                Pause slot moves
+              </Button>
+            )
+          ) : (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={pending}
+              onClick={() => resume().catch(() => undefined)}
+            >
+              Resume
+            </Button>
+          ))}
+      </div>
+      {error && (
+        <p role="alert" className="text-destructive">
+          {refusal(error)}
+        </p>
+      )}
+    </div>
+  );
+}
+
+type Open =
+  | { kind: Decision; action: PlacementActionView; plan: RebalancePlan }
+  | { kind: 'cancel'; action: PlacementAction; plan: RebalancePlan };
+
+export function PlacementActions({
+  connectionId,
+  pausedAt,
+  settings,
+  approving,
+}: {
+  connectionId: string;
+  pausedAt: number | null;
+  settings: PlacementSettings;
+  approving: boolean;
+}) {
+  const canMutate = useCanMutate();
+  const { actions, error, approve, reject, cancel } = usePlacementActions(connectionId);
+  const [open, setOpen] = useState<Open | null>(null);
+  const withPlans = (actions ?? []).flatMap((action) => {
+    const plan = placementPlanOf(action);
+    return plan ? [{ action, plan }] : [];
+  });
+  const proposed = withPlans.filter(({ action }) => action.state === 'proposed');
+  const runs = withPlans.filter(({ action }) => action.state !== 'proposed');
+  const shown =
+    open && open.kind !== 'cancel'
+      ? { ...open, ...withPlans.find(({ action }) => action.id === open.action.id) }
+      : null;
+  return (
+    <div className="space-y-3">
+      <PauseControl connectionId={connectionId} pausedAt={pausedAt} canPause={approving} />
+      {approving && !canMutate && (
+        <p className="text-muted-foreground">
+          Only an admin can approve, reject, cancel or pause slot moves.
+        </p>
+      )}
+      {!approving ? null : actions === null ? (
+        <p className="text-muted-foreground">
+          {error ? 'Could not read the proposed slot moves.' : 'Reading the proposed slot moves…'}
+        </p>
+      ) : proposed.length === 0 ? (
+        <p className="text-muted-foreground">No slot move is proposed.</p>
+      ) : (
+        <ul aria-label="Proposed slot moves" className="space-y-3">
+          {proposed.map(({ action, plan }) => (
+            <li key={action.id} className="space-y-1">
+              <p>{summary(plan)}</p>
+              {projected(action, plan) && (
+                <p className="text-muted-foreground">{projected(action, plan)}</p>
+              )}
+              <p className="text-muted-foreground">{expiry(action)}</p>
+              {waitsFor(action) && (
+                <p className="text-yellow-600 dark:text-yellow-500">{waitsFor(action)}</p>
+              )}
+              {canMutate && (
+                <div className="flex gap-2">
+                  <Button
+                    size="sm"
+                    disabled={waitsFor(action) !== null}
+                    onClick={() => setOpen({ kind: 'approve', action, plan })}
+                  >
+                    Approve
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setOpen({ kind: 'reject', action, plan })}
+                  >
+                    Reject
+                  </Button>
+                </div>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {runs.length > 0 && (
+        <ul aria-label="Running slot moves" className="space-y-3">
+          {runs.map(({ action, plan }) => (
+            <li key={action.id} className="space-y-1">
+              <p>{summary(plan)}</p>
+              <p className="text-muted-foreground">{runLine(action)}</p>
+              {canMutate && CANCELLABLE.includes(action.state) && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setOpen({ kind: 'cancel', action, plan })}
+                >
+                  Cancel
+                </Button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {shown && (
+        <DecisionDialog
+          key={`${shown.kind} ${shown.action.id}`}
+          connectionId={connectionId}
+          action={shown.action}
+          plan={shown.plan}
+          decision={shown.kind}
+          settings={settings}
+          onConfirm={() => (shown.kind === 'approve' ? approve : reject)(shown.action)}
+          onClose={() => setOpen(null)}
+        />
+      )}
+      {open?.kind === 'cancel' && (
+        <CancelDialog
+          key={`cancel ${open.action.id}`}
+          plan={open.plan}
+          onConfirm={() => cancel(open.action)}
+          onClose={() => setOpen(null)}
+        />
+      )}
+    </div>
+  );
+}

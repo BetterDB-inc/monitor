@@ -1,0 +1,1327 @@
+import {
+  Inject,
+  Injectable,
+  Logger,
+  NotFoundException,
+  OnModuleDestroy,
+  OnModuleInit,
+  Optional,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import {
+  DEFAULT_PLACEMENT_SETTINGS,
+  PLACEMENT_DEFAULT_MODE,
+  PLACEMENT_MODES,
+  PLACEMENT_SETTABLE_MODES,
+  excludedShardNodeIds,
+  validatePlacementSettings,
+  type PlacementAction,
+  type PlacementActionListParams,
+  type PlacementActionView,
+  type PlacementActionViewPage,
+  type PlacementApprover,
+  type PlacementBlocker,
+  type PlacementGatePurpose,
+  type PlacementGateResult,
+  type PlacementStep,
+  type PlacementMode,
+  type PlacementPolicy,
+  type PlacementPolicyInvalid,
+  type PlacementPolicySaved,
+  type PlacementRecommendation,
+  type PlacementSettings,
+  type PlacementStatus,
+  type PlacementSupport,
+  type PlacementSupportReason,
+  type PlacementTriggerRead,
+} from '@betterdb/shared';
+import type { StoragePort } from '@app/common/interfaces/storage-port.interface';
+import { ConnectionRegistry } from '@app/connections/connection-registry.service';
+import { dialsDataNodes } from '@app/connections/data-node-reach';
+import { PrometheusService } from '@app/prometheus/prometheus.service';
+import { ShardLoadService } from '@app/cluster/shard-load.service';
+import type { ShardLoadSample } from '@app/cluster/shard-load';
+import { ClusterMetricsService } from '@app/cluster/cluster-metrics.service';
+import { WORKSPACE_CONFIG, type WorkspaceConfig } from '@app/auth/workspace-config';
+import { isManagedProviderBuild } from '@app/monitor/provider-detector';
+import { withTimeout } from '@app/common/utils/with-timeout';
+import type { ClusterNode } from '@app/common/types/metrics.types';
+import { AnomalyService } from '../anomaly-detection/anomaly.service';
+import { PlacementRunnerService } from './placement-runner.service';
+import { ActivityService, type ActivityActor } from '@app/activity/activity.service';
+import type { ServedHotShardDetail } from '../anomaly-detection/hot-shard-detector';
+import {
+  DEFAULT_REBALANCE_POLICY,
+  PlacementPolicyUnreadableError,
+  type RebalanceExecution,
+  type RebalancePlan,
+  type RebalancePolicy,
+} from '../anomaly-detection/rebalance-planner';
+import {
+  type ConfirmedMove,
+  type RebalanceRunActor,
+  type RebalanceRunResult,
+} from '../anomaly-detection/slot-rebalance-run';
+import type {
+  PlacementActionCancelResult,
+  PlacementApproveResult,
+  PlacementRejectResult,
+} from './placement-runner';
+import { PLACEMENT_HTTP_STATUS } from './placement-http';
+import { PlacementProposer } from './placement-proposer';
+import {
+  isAclRefusal,
+  judgePlacementSupport,
+  judgeUnconnectedPlacement,
+  managedPlacementProvider,
+  type PlacementPrimaryRead,
+} from './placement-support';
+import { placementBalance } from './placement-balance';
+import { PlacementTriggers } from './placement-trigger';
+import { PLACEMENT_EPOCH_WINDOW_MS, placementGate, placementMoveTooBig } from './placement-gate';
+import { slotsOf } from './placement-steps';
+import { pingBaselineFrom } from './placement-guard';
+import {
+  PlacementEpochs,
+  placementGateFactsOf,
+  readPlacementCluster,
+  type PlacementClusterRead,
+} from './placement-facts';
+
+const SUPPORT_CACHE_MS = 30_000;
+const POLICY_CACHE_MS = 30_000;
+const SHARD_NODES_TIMEOUT_MS = 2_000;
+const GATE_CACHE_MS = 10_000;
+const DISPLAY_GATE_CACHE_MS = 30_000;
+const WARN_EVERY_MS = 60_000;
+
+function gateCacheKey(connectionId: string, plan: RebalancePlan, slot: 'run' | 'display'): string {
+  const key = `${connectionId}\u0000${plan.sourceShardId}`;
+  return slot === 'display' ? `${key}\u0000display` : key;
+}
+
+export interface PlacementRequest {
+  actor: ActivityActor;
+  ip: string;
+  source: Exclude<PlacementApprover['source'], 'system'>;
+  recorded?: () => void;
+}
+
+export interface PlacementFailure {
+  action:
+    | 'placement.action.approve'
+    | 'placement.action.reject'
+    | 'placement.action.cancel'
+    | 'placement.paused'
+    | 'placement.resumed';
+  statusCode: number;
+  connectionId: string;
+  targetType: 'placement_action' | 'connection';
+  targetId: string;
+}
+
+const NOT_APPROVE_MODE: PlacementBlocker = {
+  kind: 'mode',
+  scope: 'cluster',
+  detail: 'Approving needs the cluster in Approve mode.',
+};
+
+export class PlacementModeError extends Error {
+  constructor(
+    message: string,
+    readonly blockedBy: PlacementSupportReason | null = null,
+  ) {
+    super(message);
+  }
+}
+
+const OBSERVE_MODE: PlacementGateResult = {
+  allowed: false,
+  blockers: [
+    {
+      kind: 'mode',
+      scope: 'cluster',
+      detail: 'Slot moves are off while the cluster is in Observe mode.',
+    },
+  ],
+  warnings: [],
+};
+
+const SLOT_MIGRATION_OFF: PlacementGateResult = {
+  allowed: false,
+  blockers: [
+    {
+      kind: 'unsupported',
+      scope: 'cluster',
+      detail: 'Running slot moves is off on this install (BETTERDB_SLOT_MIGRATION).',
+    },
+  ],
+  warnings: [],
+};
+
+export class PlacementPolicyError extends Error {
+  constructor(readonly errors: string[]) {
+    super(`The placement policy is not valid: ${errors.join('; ')}`);
+  }
+}
+
+export class PlacementPolicyConflictError extends Error {
+  constructor() {
+    super('The placement policy changed since it was read');
+  }
+}
+
+export { PlacementPolicyUnreadableError };
+
+export interface PlacementGateSubject {
+  sourceShardId: string;
+  targetShardIds: readonly string[];
+  moveCount: number;
+  moveBytes?: number;
+  moves?: readonly ConfirmedMove[];
+}
+
+export interface PlacementGateOptions {
+  now?: number;
+  actionId?: string;
+  sourceTriggerFiredAt?: number | null;
+  policy?: PlacementSettingsRead;
+}
+
+export interface PlacementSettingsRead {
+  settings: PlacementSettings;
+  version: number;
+  invalid: PlacementPolicyInvalid | null;
+  paused?: boolean;
+}
+
+export function rebalancePolicyOf(settings: PlacementSettings, jobsUsed = 0): RebalancePolicy {
+  return {
+    ...DEFAULT_REBALANCE_POLICY,
+    nodeCpuLimitUsecPerSecond: settings.nodeCpuLimitUsecPerSecond,
+    resolveRatio: settings.resolveRatio,
+    excludedShardIds: settings.excludedShardIds,
+    excludedSlots: settings.excludedSlots,
+    maxTargets: Math.max(
+      1,
+      Math.min(DEFAULT_REBALANCE_POLICY.maxTargets, settings.maxMigrationsPerHour - jobsUsed),
+    ),
+  };
+}
+
+function settingsReadOf(policy: PlacementPolicy | null): PlacementSettingsRead {
+  return {
+    settings: policy?.settings ?? DEFAULT_PLACEMENT_SETTINGS,
+    version: policy?.version ?? 0,
+    invalid: policy?.invalid ?? null,
+    paused: policy?.pausedAt !== undefined,
+  };
+}
+
+@Injectable()
+export class PlacementService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(PlacementService.name);
+  private readonly warnedAt = new Map<string, number>();
+  private readonly invalidWarned = new Map<string, string>();
+  private readonly clusterNodes = new Map<string, readonly ClusterNode[]>();
+  private readonly policyCache = new Map<string, { at: number; policy: PlacementPolicy | null }>();
+  private readonly policyGeneration = new Map<string, number>();
+  private readonly supportCache = new Map<string, { at: number; support: PlacementSupport }>();
+  private readonly supportReads = new Map<string, Promise<PlacementSupport>>();
+  private readonly aclDenied = new Map<string, string | null>();
+  private readonly triggers = new PlacementTriggers();
+  private readonly policyRefreshes = new Map<string, Promise<unknown>>();
+  private readonly policyReads = new Map<string, Promise<PlacementPolicy | null>>();
+  private readonly epochs = new PlacementEpochs();
+  private readonly gateCache = new Map<
+    string,
+    { at: number; key: string; shardIds: string[]; version: number; gate: PlacementGateResult }
+  >();
+  private readonly gateReads = new Map<
+    string,
+    {
+      key: string;
+      shardIds: string[];
+      version: number | null;
+      read: Promise<PlacementGateResult>;
+    }
+  >();
+  private stopListening: (() => void) | null = null;
+
+  constructor(
+    @Inject('STORAGE_CLIENT') private readonly storage: StoragePort,
+    private readonly registry: ConnectionRegistry,
+    private readonly anomaly: AnomalyService,
+    private readonly runner: PlacementRunnerService,
+    private readonly config: ConfigService,
+    private readonly prometheus: PrometheusService,
+    @Optional() @Inject(WORKSPACE_CONFIG) private readonly workspace?: WorkspaceConfig,
+    @Optional() private readonly shardLoad?: ShardLoadService,
+    @Optional() private readonly clusterMetrics?: ClusterMetricsService,
+    @Optional() private readonly activity?: ActivityService,
+  ) {}
+
+  onModuleInit(): void {
+    this.anomaly.setRebalancePolicyResolver((seedId) => this.rebalancePolicyFor(seedId));
+    this.runner.setGate(
+      async (action, step, read) => {
+        if (!this.slotMigrationOn()) return SLOT_MIGRATION_OFF;
+        const policy = read ?? (await this.storedPolicyOf(action.connectionId));
+        if (policy.mode === 'observe') return OBSERVE_MODE;
+        return this.gateFor(
+          action.connectionId,
+          {
+            sourceShardId: step.sourceNodeId,
+            targetShardIds: [step.targetNodeId],
+            moveCount: 1,
+            moveBytes: step.bytesEstimated,
+            moves: [{ targetShardId: step.targetNodeId, ranges: step.ranges }],
+          },
+          action.modeAtCreation === 'auto' ? 'auto' : 'approve',
+          { actionId: action.id, policy },
+        );
+      },
+      (seedId) => this.storedPolicyOf(seedId),
+      async (seedId) => this.policyReadOf(seedId, await this.cachedPolicy(seedId)),
+    );
+    this.runner.setProposer(this.proposerOf());
+    this.anomaly.setClusterNodesObserver((connectionId, nodes, at) => {
+      this.clusterNodes.set(connectionId, nodes);
+      this.observeEpochs(connectionId, nodes, at);
+    });
+    this.stopListening?.();
+    this.stopListening =
+      this.shardLoad?.addListener({
+        tracking: (seedId) => this.refreshPolicy(seedId),
+        sample: (seedId, sample) => this.observeSample(seedId, sample),
+        reset: (seedId) => this.triggers.reset(seedId),
+      }) ?? null;
+  }
+
+  private proposerOf(): () => Promise<void> {
+    const proposer = new PlacementProposer({
+      store: this.storage,
+      plansOf: (seedId) => this.anomaly.placementPlans(seedId),
+      triggerOf: (seedId, shardId) => this.triggerOf(seedId, shardId),
+      slotOwnersOf: (seedId) =>
+        this.freshSample(seedId)
+          ?.shards.filter((shard) => shard.slotCount > 0)
+          .map((shard) => shard.nodeId) ?? null,
+      noPlanOf: (seedId, shardId) => this.anomaly.placementNoPlan(seedId, shardId),
+      clusterNodesOf: (seedId) => this.clusterNodes.get(seedId) ?? null,
+      policyOf: async (seedId) => {
+        const policy = await this.readPolicy(seedId);
+        const read = settingsReadOf(policy);
+        return {
+          ...read,
+          paused: read.paused === true,
+          mode: await this.runningMode(seedId, policy),
+        };
+      },
+      churnOf: (seedId, moves, settings) => this.churnSlots(seedId, moves, settings, Date.now()),
+      budgetOf: (seedId) => this.runner.budgetOf(seedId),
+      bytesPerKeyOf: (seedId, shardId) => this.anomaly.bytesPerKeyOf(seedId, shardId),
+      knows: (seedId) => Boolean(this.registry.getConfig(seedId)),
+      monitorId: this.runner.monitorId,
+      expire: (actionId, message) => this.runner.expireProposal(actionId, message),
+      proposed: (action) => this.anomaly.placementActionProposed(action.connectionId, action),
+      warn: (message) => this.logger.warn(message),
+    });
+    return () => proposer.tick();
+  }
+
+  onModuleDestroy(): void {
+    this.stopListening?.();
+    this.stopListening = null;
+    this.anomaly.setClusterNodesObserver(null);
+  }
+
+  private observeEpochs(connectionId: string, nodes: readonly ClusterNode[], at: number): void {
+    if (!this.epochs.has(connectionId)) return;
+    const reads = nodes.flatMap((node) => {
+      if (node.flags.includes('master')) {
+        return [{ id: node.id, shardId: node.id, configEpoch: node.configEpoch }];
+      }
+      if (node.flags.includes('slave') || node.flags.includes('replica')) {
+        return [{ id: node.id, shardId: node.master, configEpoch: node.configEpoch }];
+      }
+      return [];
+    });
+    this.epochs.observe(
+      connectionId,
+      reads,
+      at,
+      this.runner.movedShardsSince(connectionId, at - PLACEMENT_EPOCH_WINDOW_MS),
+    );
+  }
+
+  private observeSample(seedId: string, sample: ShardLoadSample): void {
+    if (!this.registry.getConfig(seedId)) return;
+    const cached = this.policyCache.get(seedId);
+    if (!cached || Date.now() - cached.at >= POLICY_CACHE_MS) this.refreshPolicy(seedId);
+    this.triggers.observe(seedId, sample, this.prometheus.shardLoadStalenessMs);
+  }
+
+  private refreshPolicy(seedId: string): void {
+    if (this.policyRefreshes.has(seedId) || !this.registry.getConfig(seedId)) return;
+    const refresh = this.readPolicy(seedId)
+      .catch(() => null)
+      .finally(() => this.policyRefreshes.delete(seedId));
+    this.policyRefreshes.set(seedId, refresh);
+  }
+
+  async getStatus(connectionId: string): Promise<PlacementStatus> {
+    const seedId = this.seedOf(connectionId);
+    return this.statusOf(seedId, this.readPolicy(seedId));
+  }
+
+  private async statusOf(
+    seedId: string,
+    policyRead: Promise<PlacementPolicy | null> | PlacementPolicy,
+  ): Promise<PlacementStatus> {
+    const [policy, support] = await Promise.all([policyRead, this.support(seedId)]);
+    const mode = this.modeOf(policy, seedId);
+    const snapshot = settingsReadOf(policy);
+    const { settings, version, invalid } = snapshot;
+    const selectableModes = PLACEMENT_SETTABLE_MODES.filter((each) => support.modes[each].available);
+    const recommendations =
+      mode === 'observe' ? [] : await this.recommendationsOf(seedId, snapshot);
+    return {
+      connectionId: seedId,
+      mode,
+      effectiveMode: effectiveModeOf(mode, support),
+      selectableModes,
+      support,
+      balance: placementBalance(this.freshSample(seedId), settings, (shardId) =>
+        this.triggerOf(seedId, shardId),
+      ),
+      settings,
+      policyVersion: version,
+      policyInvalid: invalid,
+      pausedAt: policy?.pausedAt ?? null,
+      recommendations,
+    };
+  }
+
+  private async recommendationsOf(
+    seedId: string,
+    policy: PlacementSettingsRead,
+  ): Promise<PlacementRecommendation[]> {
+    const plans = this.anomaly.placementPlans(seedId);
+    const gates = await this.cachedGates(seedId, plans, policy);
+    return plans.map((plan, index) => ({
+      sourceShardId: plan.sourceShardId,
+      targetShardIds: targetsOf(plan.moves),
+      gate: gates[index],
+      execution: plan.execution ?? { available: false },
+    }));
+  }
+
+  async setSettings(
+    connectionId: string,
+    input: unknown,
+    version: number,
+  ): Promise<PlacementPolicySaved> {
+    const validated = validatePlacementSettings(input);
+    if (!validated.ok) throw new PlacementPolicyError(validated.errors);
+    const seedId = this.seedOf(connectionId);
+    const current = await this.storage.getPlacementPolicy(seedId);
+    const expansion = await this.withShardNodes(seedId, validated.settings);
+    const saved = await this.storage.savePlacementSettings(
+      {
+        connectionId: seedId,
+        settings: expansion.settings,
+        updatedAt: Date.now(),
+        modeIfNew: this.modeOf(current, seedId),
+      },
+      version,
+    );
+    if (!saved) throw new PlacementPolicyConflictError();
+    if (expansion.problem !== null) {
+      this.logger.warn(
+        `The placement policy of ${seedId} was saved with the excluded shards as typed: the other nodes of each shard were not added (${expansion.problem}).`,
+      );
+    }
+    this.advancePolicy(seedId);
+    this.policyCache.set(seedId, { at: Date.now(), policy: saved });
+    this.applyTriggerSettings(seedId, saved.settings);
+    return {
+      ...(await this.statusOf(seedId, saved)),
+      exclusionsExpanded: expansion.problem === null,
+      exclusionsExpandProblem: expansion.problem,
+    };
+  }
+
+  private async withShardNodes(
+    seedId: string,
+    settings: PlacementSettings,
+  ): Promise<{ settings: PlacementSettings; problem: string | null }> {
+    if (settings.excludedShardIds.length === 0) return { settings, problem: null };
+    try {
+      const nodes = await withTimeout(
+        this.registry.get(seedId).getClusterNodes(),
+        SHARD_NODES_TIMEOUT_MS,
+        `CLUSTER NODES did not answer within ${SHARD_NODES_TIMEOUT_MS / 1000} s`,
+      );
+      return {
+        settings: {
+          ...settings,
+          excludedShardIds: excludedShardNodeIds(settings.excludedShardIds, nodes),
+        },
+        problem: null,
+      };
+    } catch (err) {
+      return { settings, problem: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  async settingsOf(seedId: string): Promise<PlacementSettingsRead> {
+    return settingsReadOf(await this.cachedPolicy(seedId));
+  }
+
+  private async storedPolicyOf(
+    seedId: string,
+  ): Promise<PlacementSettingsRead & { mode: PlacementMode }> {
+    return this.policyReadOf(seedId, await this.readPolicy(seedId));
+  }
+
+  private policyReadOf(
+    seedId: string,
+    policy: PlacementPolicy | null,
+  ): PlacementSettingsRead & { mode: PlacementMode } {
+    return { ...settingsReadOf(policy), mode: this.modeOf(policy, seedId) };
+  }
+
+  async rebalancePolicyFor(seedId: string): Promise<RebalancePolicy> {
+    const { settings, invalid } = await this.settingsOf(seedId);
+    if (invalid && !invalid.exclusionsReadable)
+      throw new PlacementPolicyUnreadableError(invalid.problems);
+    return rebalancePolicyOf(settings, (await this.runner.budgetOf(seedId)).jobsUsed);
+  }
+
+  private async readPolicy(seedId: string): Promise<PlacementPolicy | null> {
+    const generation = this.policyGeneration.get(seedId) ?? 0;
+    const policy = await this.storage.getPlacementPolicy(seedId);
+    if (
+      this.registry.getConfig(seedId) &&
+      (this.policyGeneration.get(seedId) ?? 0) === generation
+    ) {
+      this.policyCache.set(seedId, { at: Date.now(), policy });
+      this.applyTriggerSettings(seedId, settingsReadOf(policy).settings);
+    }
+    this.warnInvalid(seedId, policy);
+    return policy;
+  }
+
+  private applyTriggerSettings(seedId: string, settings: PlacementSettings): void {
+    this.shardLoad?.setSustainMinutes(seedId, settings.sustainMinutes);
+    this.triggers.configure(seedId, settings);
+  }
+
+  triggerOf(seedId: string, shardId: string, now = Date.now()): PlacementTriggerRead | null {
+    if (!this.shardLoad) return null;
+    return this.triggers.read(seedId, shardId, now, this.prometheus.shardLoadStalenessMs);
+  }
+
+  private warnInvalid(seedId: string, policy: PlacementPolicy | null): void {
+    if (!policy?.invalid) {
+      this.invalidWarned.delete(seedId);
+      return;
+    }
+    const key = `${policy.version}:${policy.invalid.problems.join('; ')}`;
+    if (this.invalidWarned.get(seedId) === key) return;
+    this.invalidWarned.set(seedId, key);
+    this.logger.warn(
+      `The stored placement policy of ${seedId} (version ${policy.version}) does not validate: ${policy.invalid.problems.join('; ')}. ` +
+        (policy.invalid.exclusionsReadable
+          ? 'The fields it could not read use their defaults until it is saved again.'
+          : 'Its exclusions cannot be read, so no slot moves are planned until it is saved again.'),
+    );
+  }
+
+  private async cachedPolicy(seedId: string): Promise<PlacementPolicy | null> {
+    const cached = this.policyCache.get(seedId);
+    if (cached && Date.now() - cached.at < POLICY_CACHE_MS) return cached.policy;
+    const pending = this.policyReads.get(seedId);
+    if (pending) return pending;
+    const read = this.readPolicy(seedId).finally(() => {
+      if (this.policyReads.get(seedId) === read) this.policyReads.delete(seedId);
+    });
+    this.policyReads.set(seedId, read);
+    return read;
+  }
+
+  private advancePolicy(seedId: string): void {
+    this.policyGeneration.set(seedId, (this.policyGeneration.get(seedId) ?? 0) + 1);
+  }
+
+  async setMode(connectionId: string, mode: PlacementMode): Promise<PlacementStatus> {
+    if (!PLACEMENT_SETTABLE_MODES.includes(mode)) {
+      throw new PlacementModeError(`The ${mode} mode is not available yet`);
+    }
+    const seedId = this.seedOf(connectionId);
+    const support = await this.support(seedId);
+    const state = support.modes[mode];
+    if (!state.available) {
+      const issue = support.issues.find((each) => each.reason === state.blockedBy);
+      throw new PlacementModeError(issue?.detail ?? `The ${mode} mode is not supported here`, state.blockedBy);
+    }
+    await this.storage.savePlacementMode({ connectionId: seedId, mode, updatedAt: Date.now() });
+    this.advancePolicy(seedId);
+    this.policyCache.delete(seedId);
+    return this.getStatus(seedId);
+  }
+
+  async allowsRun(connectionId: string): Promise<boolean> {
+    return (await this.runningMode(this.seedOf(connectionId))) !== 'observe';
+  }
+
+  async runRebalance(
+    connectionId: string,
+    shardId: string,
+    confirmed: readonly ConfirmedMove[],
+    actor: ActivityActor,
+  ): Promise<RebalanceRunResult> {
+    const seedId = this.seedOf(connectionId);
+    const policy = await this.readPolicy(seedId);
+    const mode = await this.runningMode(seedId, policy);
+    if (mode === 'observe') {
+      return { status: 'blocked', blockedBy: 'observe_mode' };
+    }
+    const { gate, read } = await this.gateAndRead(
+      connectionId,
+      {
+        sourceShardId: shardId,
+        targetShardIds: targetsOf(confirmed),
+        moveCount: confirmed.length,
+        moves: confirmed,
+      },
+      'approve',
+      { policy: settingsReadOf(policy) },
+    ).catch((err: unknown) => ({ gate: this.unreadableGate(connectionId, err), read: null }));
+    if (!gate.allowed) {
+      this.forgetGates(connectionId, [shardId, ...targetsOf(confirmed)]);
+      return { status: 'blocked', blockedBy: 'gate', blockers: gate.blockers };
+    }
+    const { settings } = settingsReadOf(policy);
+    const result = await this.runner.run(connectionId, shardId, confirmed, actor, {
+      mode,
+      settings,
+      version: policy?.version ?? 0,
+      pingBaseline: pingBaselineFrom(read?.nodeFacts ?? null, [shardId, ...targetsOf(confirmed)]),
+    });
+    this.noteRefusal(seedId, result);
+    return result;
+  }
+
+  private noteRefusal(seedId: string, result: RebalanceRunResult | PlacementApproveResult): void {
+    if (result.status === 'refused' && result.serverReply && isAclRefusal(result.message)) {
+      this.aclDenied.set(seedId, null);
+      this.supportCache.delete(seedId);
+      this.supportReads.delete(seedId);
+    }
+  }
+
+  async listActions(
+    connectionId: string,
+    params: PlacementActionListParams,
+  ): Promise<PlacementActionViewPage> {
+    const page = await this.storage.listPlacementActions(this.seedOf(connectionId), params);
+    return { ...page, items: await this.withGates(connectionId, page.items) };
+  }
+
+  async getAction(
+    connectionId: string,
+    actionId: string,
+  ): Promise<{ action: PlacementActionView; steps: PlacementStep[] } | null> {
+    const read = await this.readAction(connectionId, actionId);
+    if (!read) return null;
+    const [action] = await this.withGates(
+      connectionId,
+      [read.action],
+      new Map([[read.action.id, read.steps]]),
+    );
+    return { ...read, action };
+  }
+
+  private async readAction(
+    connectionId: string,
+    actionId: string,
+  ): Promise<{ action: PlacementAction; steps: PlacementStep[] } | null> {
+    const read = await this.storage.getPlacementAction(actionId);
+    return read && read.action.connectionId === this.seedOf(connectionId) ? read : null;
+  }
+
+  private async withGates(
+    connectionId: string,
+    actions: PlacementAction[],
+    known?: ReadonlyMap<string, PlacementStep[]>,
+  ): Promise<PlacementActionView[]> {
+    const proposed = actions.filter((action) => action.state === 'proposed');
+    if (proposed.length === 0) return actions;
+    const plans = proposed.map((action) => action.plan as RebalancePlan);
+    const stepBytesOf = async (plan: RebalancePlan): Promise<number[]> => {
+      const action = proposed[plans.indexOf(plan)];
+      const steps =
+        known?.get(action.id) ?? (await this.storage.getPlacementAction(action.id))?.steps;
+      return (steps ?? []).map((step) => step.bytesEstimated);
+    };
+    const gates = await this.cachedGates(connectionId, plans, undefined, 'display', stepBytesOf);
+    return actions.map((action) => {
+      const index = proposed.indexOf(action);
+      return index === -1 ? action : { ...action, gate: gates[index] };
+    });
+  }
+
+  async approveAction(
+    connectionId: string,
+    actionId: string,
+    confirmed: readonly ConfirmedMove[],
+    request: PlacementRequest,
+  ): Promise<PlacementApproveResult> {
+    const read = await this.readAction(connectionId, actionId);
+    if (!read) return { status: 'not_found' };
+    const result = await this.approveRead(connectionId, read, confirmed, request);
+    this.recordAction(
+      'placement.action.approve',
+      PLACEMENT_HTTP_STATUS[result.status],
+      read.action,
+      request,
+    );
+    return result;
+  }
+
+  private async approveRead(
+    connectionId: string,
+    proposal: { action: PlacementAction; steps: PlacementStep[] },
+    confirmed: readonly ConfirmedMove[],
+    request: PlacementRequest,
+  ): Promise<PlacementApproveResult> {
+    const refused = await this.runner.checkProposal(proposal, confirmed);
+    if (refused) return refused;
+    const { action } = proposal;
+    const seedId = action.connectionId;
+    const policy = await this.readPolicy(seedId);
+    const mode = await this.runningMode(seedId, policy);
+    if (mode !== 'approve') {
+      return {
+        status: 'blocked',
+        blockedBy: 'gate',
+        blockers: [await this.notApprovingBlocker(seedId, policy)],
+      };
+    }
+    const targets = targetsOf(confirmed);
+    const { gate, read } = await this.gateAndRead(
+      connectionId,
+      {
+        sourceShardId: action.sourceShardId,
+        targetShardIds: targets,
+        moveCount: confirmed.length,
+        moves: confirmed,
+      },
+      'approve',
+      { policy: settingsReadOf(policy) },
+    ).catch((err: unknown) => ({ gate: this.unreadableGate(connectionId, err), read: null }));
+    if (!gate.allowed) {
+      this.forgetGates(connectionId, [action.sourceShardId, ...targets]);
+      return { status: 'blocked', blockedBy: 'gate', blockers: gate.blockers };
+    }
+    const { settings, version } = settingsReadOf(policy);
+    const result = await this.runner.approve(
+      action.id,
+      confirmed,
+      request.actor,
+      request.source,
+      {
+        mode,
+        settings,
+        version,
+        pingBaseline: pingBaselineFrom(read?.nodeFacts ?? null, [action.sourceShardId, ...targets]),
+      },
+      proposal,
+    );
+    this.noteRefusal(seedId, result);
+    return result;
+  }
+
+  private async notApprovingBlocker(
+    seedId: string,
+    policy: PlacementPolicy | null,
+  ): Promise<PlacementBlocker> {
+    if (this.modeOf(policy, seedId) !== 'approve') return NOT_APPROVE_MODE;
+    const support = await this.support(seedId);
+    const { blockedBy } = support.modes.approve;
+    const issue = support.issues.find((each) => each.reason === blockedBy);
+    if (!issue) return NOT_APPROVE_MODE;
+    return {
+      ...NOT_APPROVE_MODE,
+      detail: `The cluster is set to Approve, but Approve is unavailable: ${issue.detail}`,
+    };
+  }
+
+  async rejectAction(
+    connectionId: string,
+    actionId: string,
+    request: PlacementRequest,
+  ): Promise<PlacementRejectResult> {
+    const read = await this.readAction(connectionId, actionId);
+    if (!read) return { status: 'not_found' };
+    const result = await this.runner.reject(actionId);
+    this.recordAction(
+      'placement.action.reject',
+      PLACEMENT_HTTP_STATUS[result.status],
+      read.action,
+      request,
+    );
+    return result;
+  }
+
+  async cancelAction(
+    connectionId: string,
+    actionId: string,
+    request: PlacementRequest,
+  ): Promise<PlacementActionCancelResult> {
+    const read = await this.readAction(connectionId, actionId);
+    if (!read) return { status: 'not_found' };
+    const result = await this.runner.cancelAction(actionId, request.actor);
+    this.recordAction(
+      'placement.action.cancel',
+      PLACEMENT_HTTP_STATUS[result.status],
+      read.action,
+      request,
+    );
+    return result;
+  }
+
+  async pause(connectionId: string, request: PlacementRequest): Promise<PlacementStatus> {
+    return this.setPaused(connectionId, true, request);
+  }
+
+  async resume(connectionId: string, request: PlacementRequest): Promise<PlacementStatus> {
+    return this.setPaused(connectionId, false, request);
+  }
+
+  private async setPaused(
+    connectionId: string,
+    paused: boolean,
+    request: PlacementRequest,
+  ): Promise<PlacementStatus> {
+    const seedId = this.seedOf(connectionId);
+    const current = await this.storage.getPlacementPolicy(seedId);
+    const now = Date.now();
+    const saved = await this.storage.savePlacementPause({
+      connectionId: seedId,
+      pausedAt: paused ? (current?.pausedAt ?? now) : null,
+      updatedAt: now,
+      modeIfNew: this.modeOf(current, seedId),
+    });
+    this.advancePolicy(seedId);
+    this.policyCache.set(seedId, { at: Date.now(), policy: saved });
+    this.record(request, {
+      actor: request.actor,
+      action: paused ? 'placement.paused' : 'placement.resumed',
+      statusCode: 200,
+      ip: request.ip,
+      connectionId: seedId,
+      targetType: 'connection',
+      targetId: seedId,
+      details: { pausedAt: saved.pausedAt ?? null },
+    });
+    return this.statusOf(seedId, saved);
+  }
+
+  recordFailure(request: PlacementRequest, failure: PlacementFailure): void {
+    const seedId = this.clusterOf(failure.connectionId);
+    this.record(request, {
+      actor: request.actor,
+      action: failure.action,
+      statusCode: failure.statusCode,
+      ip: request.ip,
+      connectionId: seedId,
+      targetType: failure.targetType,
+      targetId: failure.targetType === 'connection' ? seedId : failure.targetId,
+    });
+  }
+
+  private recordAction(
+    name: 'placement.action.approve' | 'placement.action.reject' | 'placement.action.cancel',
+    statusCode: number,
+    action: PlacementAction,
+    request: PlacementRequest,
+  ): void {
+    const plan = action.plan as Partial<RebalancePlan> | null;
+    const source = plan?.projection?.find((row) => row.role === 'source');
+    const projected = (action.loadProjected as { projectedRatio?: number } | null)?.projectedRatio;
+    this.record(request, {
+      actor: request.actor,
+      action: name,
+      statusCode,
+      ip: request.ip,
+      connectionId: action.connectionId,
+      targetType: 'placement_action',
+      targetId: action.id,
+      details: { before: source?.before.ratio ?? null, projected: projected ?? null },
+    });
+  }
+
+  private record(request: PlacementRequest, input: Parameters<ActivityService['record']>[0]): void {
+    if (!this.activity) return;
+    request.recorded?.();
+    this.activity.record(input).catch((err: unknown) => {
+      this.logger.warn(
+        `Could not record ${input.action}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    });
+  }
+
+  async withPlacementBlocker(
+    connectionId: string,
+    shards: ServedHotShardDetail[],
+  ): Promise<ServedHotShardDetail[]> {
+    if (!shards.some((shard) => namesAPlan(shard.rebalance))) return shards;
+    const mode = await this.readableMode(connectionId);
+    if (mode === 'observe') {
+      return shards.map((shard) =>
+        namesAPlan(shard.rebalance) ? { ...shard, rebalance: undefined } : shard,
+      );
+    }
+    if (mode !== null) {
+      const runnable = shards.flatMap((shard) =>
+        shard.rebalance?.kind === 'plan' && shard.rebalance.execution?.available === true
+          ? [shard.rebalance]
+          : [],
+      );
+      const gates = await this.cachedGates(connectionId, runnable);
+      return shards.map((shard) => {
+        const plan = shard.rebalance;
+        const index = runnable.findIndex((each) => each === plan);
+        if (plan?.kind !== 'plan' || index === -1) return shard;
+        const gate = gates[index];
+        const execution: RebalanceExecution = gate.allowed
+          ? { available: true }
+          : { available: false, blockedBy: 'gate' };
+        return { ...shard, rebalance: { ...plan, execution, gate } };
+      });
+    }
+    const execution: RebalanceExecution = { available: false };
+    return shards.map((shard) =>
+      shard.rebalance?.kind === 'plan' && shard.rebalance.execution?.available === true
+        ? { ...shard, rebalance: { ...shard.rebalance, execution } }
+        : shard,
+    );
+  }
+
+  async gateFor(
+    connectionId: string,
+    subject: PlacementGateSubject,
+    purpose: PlacementGatePurpose,
+    options: PlacementGateOptions = {},
+  ): Promise<PlacementGateResult> {
+    return (await this.gateAndRead(connectionId, subject, purpose, options)).gate;
+  }
+
+  private async gateAndRead(
+    connectionId: string,
+    subject: PlacementGateSubject,
+    purpose: PlacementGatePurpose,
+    options: PlacementGateOptions = {},
+  ): Promise<{ gate: PlacementGateResult; read: PlacementClusterRead }> {
+    const seedId = this.seedOf(connectionId);
+    const read = await readPlacementCluster(
+      this.anomaly,
+      seedId,
+      [subject.sourceShardId, ...subject.targetShardIds],
+      this.warnReadOf(seedId),
+    );
+    return { gate: await this.judgeGate(connectionId, subject, purpose, read, options), read };
+  }
+
+  private async judgeGate(
+    connectionId: string,
+    subject: PlacementGateSubject,
+    purpose: PlacementGatePurpose,
+    read: PlacementClusterRead,
+    { now = Date.now(), policy, ...options }: PlacementGateOptions = {},
+  ): Promise<PlacementGateResult> {
+    const seedId = this.seedOf(connectionId);
+    const [{ settings, invalid, paused }, support] = await Promise.all([
+      policy ?? this.settingsOf(seedId),
+      this.readOnlySupport(seedId),
+    ]);
+    const churnSlots =
+      subject.moves && purpose !== 'rollback'
+        ? await this.churnSlots(seedId, subject.moves, settings, now)
+        : null;
+    const facts = placementGateFactsOf(
+      read,
+      this.epochs,
+      seedId,
+      {
+        budget: await this.runner.budgetOf(seedId, now),
+        paused: paused === true,
+        supported: support.modes[purpose === 'auto' ? 'auto' : 'recommend'].available,
+        sourceShardId: subject.sourceShardId,
+        targetShardIds: [...subject.targetShardIds],
+        moveCount: subject.moveCount,
+        moveBytes: subject.moveBytes ?? 0,
+        sourceTriggerFiredAt:
+          options.sourceTriggerFiredAt !== undefined
+            ? options.sourceTriggerFiredAt
+            : (this.triggerOf(seedId, subject.sourceShardId, now)?.firedAt ?? null),
+        quarantinedShardIds: [],
+        churnSlots,
+        movedShardIds: this.runner.movedShardsSince(seedId, now - PLACEMENT_EPOCH_WINDOW_MS),
+        actionMoves: options.actionId ? this.runner.movesOf(seedId, options.actionId) : [],
+      },
+      now,
+    );
+    const unreadable = invalid ? [...facts.unreadable, 'the placement policy'] : facts.unreadable;
+    return placementGate({ ...facts, unreadable }, settings, now, purpose);
+  }
+
+  private async churnSlots(
+    seedId: string,
+    moves: readonly ConfirmedMove[],
+    settings: PlacementSettings,
+    now: number,
+  ): Promise<{ cooldown: number; noReturn: number }> {
+    const { cooldown, noReturn } = await this.runner.cooldownOf(seedId, settings, now);
+    const counted = { cooldown: 0, noReturn: 0 };
+    for (const move of moves) {
+      for (const slot of slotsOf(move.ranges)) {
+        if (cooldown.has(slot)) counted.cooldown += 1;
+        else if (noReturn.get(slot)?.has(move.targetShardId)) counted.noReturn += 1;
+      }
+    }
+    return counted;
+  }
+
+  private cachedGates(
+    connectionId: string,
+    plans: readonly RebalancePlan[],
+    policy?: PlacementSettingsRead,
+    slot: 'run' | 'display' = 'run',
+    stepBytesOf?: (plan: RebalancePlan) => Promise<number[]>,
+  ): Promise<PlacementGateResult[]> {
+    const ttlMs = slot === 'display' ? DISPLAY_GATE_CACHE_MS : GATE_CACHE_MS;
+    const now = Date.now();
+    const sameVersion = (version: number | null) =>
+      policy === undefined || version === policy.version;
+    const known = (plan: RebalancePlan): Promise<PlacementGateResult> | null => {
+      const key = this.gateKeyFor(connectionId, plan);
+      const cacheKey = gateCacheKey(connectionId, plan, slot);
+      const cached = this.gateCache.get(cacheKey);
+      if (cached && cached.key === key && sameVersion(cached.version) && now - cached.at < ttlMs) {
+        return Promise.resolve(cached.gate);
+      }
+      const reading = this.gateReads.get(cacheKey);
+      return reading && reading.key === key && sameVersion(reading.version) ? reading.read : null;
+    };
+    const gates = plans.map(known);
+    const missing = plans.filter((_, index) => gates[index] === null);
+    if (missing.length === 0) return Promise.all(gates as Promise<PlacementGateResult>[]);
+    const clusterId = this.clusterOf(connectionId);
+    const cluster = readPlacementCluster(
+      this.anomaly,
+      clusterId,
+      missing.flatMap((plan) => [plan.sourceShardId, ...targetsOf(plan.moves)]),
+      this.warnReadOf(clusterId),
+    );
+    return Promise.all(
+      plans.map(
+        (plan, index) =>
+          gates[index] ??
+          this.gateFromCluster(connectionId, plan, cluster, policy, slot, stepBytesOf),
+      ),
+    );
+  }
+
+  private gateFromCluster(
+    connectionId: string,
+    plan: RebalancePlan,
+    cluster: Promise<PlacementClusterRead>,
+    policy: PlacementSettingsRead | undefined,
+    slot: 'run' | 'display',
+    stepBytesOf?: (plan: RebalancePlan) => Promise<number[]>,
+  ): Promise<PlacementGateResult> {
+    const key = this.gateKeyFor(connectionId, plan);
+    const cacheKey = gateCacheKey(connectionId, plan, slot);
+    const subject: PlacementGateSubject = {
+      sourceShardId: plan.sourceShardId,
+      targetShardIds: targetsOf(plan.moves),
+      moveCount: plan.moves.length,
+      moves: plan.moves.map(({ targetShardId, ranges }) => ({ targetShardId, ranges })),
+    };
+    const shardIds = [subject.sourceShardId, ...subject.targetShardIds];
+    const owns = () => this.gateReads.get(cacheKey)?.read === read;
+    const read = Promise.all([
+      cluster,
+      policy ?? this.settingsOf(this.seedOf(connectionId)),
+      stepBytesOf?.(plan) ?? [],
+    ])
+      .then(async ([shared, used, stepBytes]) => {
+        const moveBytes =
+          stepBytes.find((bytes) => placementMoveTooBig(bytes, used.settings) !== null) ??
+          stepBytes[0];
+        const gate = await this.judgeGate(
+          connectionId,
+          { ...subject, moveBytes },
+          'approve',
+          shared,
+          { policy: used },
+        );
+        if (owns()) {
+          this.gateCache.set(cacheKey, {
+            at: Date.now(),
+            key,
+            shardIds,
+            version: used.version,
+            gate,
+          });
+        }
+        return gate;
+      })
+      .catch((err: unknown): PlacementGateResult => {
+        if (owns()) this.gateCache.delete(cacheKey);
+        return this.unreadableGate(connectionId, err);
+      })
+      .finally(() => {
+        if (this.gateReads.get(cacheKey)?.read === read) this.gateReads.delete(cacheKey);
+      });
+    this.gateReads.set(cacheKey, { key, shardIds, version: policy?.version ?? null, read });
+    return read;
+  }
+
+  private unreadableGate(connectionId: string, err: unknown): PlacementGateResult {
+    this.warnSparingly(
+      `${connectionId}\u0000gate`,
+      `Could not run the placement safety checks of ${connectionId}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return unreadableGate();
+  }
+
+  private warnReadOf(connectionId: string): (message: string, read: string) => void {
+    return (message, read) => this.warnSparingly(`${connectionId}\u0000${read}`, message);
+  }
+
+  private warnSparingly(key: string, message: string): void {
+    const now = Date.now();
+    const last = this.warnedAt.get(key);
+    if (last !== undefined && now - last < WARN_EVERY_MS) return;
+    this.warnedAt.set(key, now);
+    this.logger.warn(message);
+  }
+
+  private forgetGates(connectionId: string, shardIds: readonly string[]): void {
+    const cluster = this.clusterOf(connectionId);
+    for (const cache of [this.gateCache, this.gateReads]) {
+      for (const [cacheKey, entry] of cache) {
+        const [listedThrough] = cacheKey.split('\u0000');
+        if (
+          entry.shardIds.some((shardId) => shardIds.includes(shardId)) &&
+          this.clusterOf(listedThrough) === cluster
+        ) {
+          cache.delete(cacheKey);
+        }
+      }
+    }
+  }
+
+  private gateKeyFor(connectionId: string, plan: RebalancePlan): string {
+    return `${this.policyGeneration.get(this.clusterOf(connectionId)) ?? 0}\u0000${gateKeyOf(plan)}`;
+  }
+
+  private clusterOf(connectionId: string): string {
+    return this.registry.getConfig(connectionId)?.membership?.seedId ?? connectionId;
+  }
+
+  private seedOf(connectionId: string): string {
+    const config = this.registry.getConfig(connectionId);
+    if (!config) throw new NotFoundException(`Connection ${connectionId} not found`);
+    return config.membership?.seedId ?? connectionId;
+  }
+
+  private freshSample(seedId: string): ShardLoadSample | null {
+    const sample = this.shardLoad?.getLatest(seedId) ?? null;
+    if (!sample) return null;
+    return Date.now() - sample.timestamp <= this.prometheus.shardLoadStalenessMs ? sample : null;
+  }
+
+  private async readableMode(connectionId: string): Promise<PlacementMode | null> {
+    try {
+      return await this.runningMode(this.seedOf(connectionId));
+    } catch {
+      return null;
+    }
+  }
+
+  private async runningMode(
+    seedId: string,
+    policy?: PlacementPolicy | null,
+  ): Promise<PlacementMode> {
+    const mode = policy === undefined ? await this.storedMode(seedId) : this.modeOf(policy, seedId);
+    if (mode === 'observe') return 'observe';
+    const support =
+      mode === 'recommend' ? await this.readOnlySupport(seedId) : await this.support(seedId);
+    return effectiveModeOf(mode, support);
+  }
+
+  private slotMigrationOn(): boolean {
+    return String(this.config.get('BETTERDB_SLOT_MIGRATION')) === 'true';
+  }
+
+  private async readOnlySupport(seedId: string): Promise<PlacementSupport> {
+    const cached = this.supportCache.get(seedId);
+    if (cached && Date.now() - cached.at < SUPPORT_CACHE_MS) return cached.support;
+    return this.judge(seedId, false);
+  }
+
+  private async storedMode(seedId: string): Promise<PlacementMode> {
+    return this.modeOf(await this.storage.getPlacementPolicy(seedId), seedId);
+  }
+
+  private modeOf(policy: PlacementPolicy | null, seedId: string): PlacementMode {
+    if (policy) return policy.mode;
+    return this.memoryStorage() && this.clusterEnabled(seedId) ? 'recommend' : PLACEMENT_DEFAULT_MODE;
+  }
+
+  private clusterEnabled(seedId: string): boolean {
+    if (!this.registry.getConfig(seedId)) return false;
+    try {
+      return this.registry.get(seedId).getCapabilities().clusterEnabled === true;
+    } catch {
+      return false;
+    }
+  }
+
+  private memoryStorage(): boolean {
+    return String(this.config.get('STORAGE_TYPE') ?? 'memory') === 'memory';
+  }
+
+  private async support(seedId: string): Promise<PlacementSupport> {
+    this.forgetRemovedConnections();
+    const cached = this.supportCache.get(seedId);
+    if (cached && Date.now() - cached.at < SUPPORT_CACHE_MS) return cached.support;
+    const inFlight = this.supportReads.get(seedId);
+    if (inFlight) return inFlight;
+    const read = this.judge(seedId, true).finally(() => {
+      if (this.supportReads.get(seedId) === read) this.supportReads.delete(seedId);
+    });
+    this.supportReads.set(seedId, read);
+    return read;
+  }
+
+  private forgetRemovedConnections(): void {
+    for (const cache of [
+      this.supportCache,
+      this.supportReads,
+      this.aclDenied,
+      this.policyCache,
+      this.policyGeneration,
+      this.invalidWarned,
+      this.clusterNodes,
+    ]) {
+      for (const seedId of cache.keys()) {
+        if (!this.registry.getConfig(seedId)) cache.delete(seedId);
+      }
+    }
+    for (const seedId of this.triggers.seeds()) {
+      if (!this.registry.getConfig(seedId)) this.triggers.forget(seedId);
+    }
+    for (const connectionId of this.epochs.seeds()) {
+      if (!this.registry.getConfig(connectionId)) this.epochs.forget(connectionId);
+    }
+    for (const cache of [this.gateCache, this.gateReads, this.warnedAt]) {
+      for (const cacheKey of cache.keys()) {
+        if (!this.registry.getConfig(cacheKey.split('\u0000')[0])) cache.delete(cacheKey);
+      }
+    }
+  }
+
+  private noteTopology(seedId: string, primaries: PlacementPrimaryRead[] | null): boolean {
+    if (!this.aclDenied.has(seedId)) return false;
+    if (!primaries || primaries.length === 0) return true;
+    const topology = primaries
+      .map((primary) => primary.address)
+      .sort()
+      .join(',');
+    const deniedAt = this.aclDenied.get(seedId);
+    if (deniedAt === null) {
+      this.aclDenied.set(seedId, topology);
+      return true;
+    }
+    if (deniedAt === topology) return true;
+    this.aclDenied.delete(seedId);
+    return false;
+  }
+
+  private async judge(seedId: string, readPrimaries: boolean): Promise<PlacementSupport> {
+    const config = this.registry.getConfig(seedId);
+    const client = this.registry.get(seedId);
+    let clusterEnabled: boolean;
+    try {
+      clusterEnabled = client.getCapabilities().clusterEnabled === true;
+    } catch {
+      return judgeUnconnectedPlacement();
+    }
+    const dialed = dialsDataNodes(config);
+    const [clusterWide, primaries] = clusterEnabled
+      ? await Promise.all([
+          this.clusterMetrics?.usesClusterWideSlotStats(seedId) ?? Promise.resolve(true),
+          dialed && readPrimaries
+            ? this.anomaly.readPlacementPrimaries(seedId)
+            : Promise.resolve(null),
+        ])
+      : [true, null];
+    const managedBuild = primaries?.find((primary) => isManagedProviderBuild(primary.serverInfo));
+    const support = judgePlacementSupport({
+      clusterEnabled,
+      managedProvider: managedPlacementProvider(config?.host, managedBuild?.serverInfo),
+      clusterWideView: clusterWide !== false,
+      slotStats:
+        this.prometheus.collectsClusterSlotStats(seedId, client) &&
+        this.shardLoad?.reportsUsage(seedId) !== false,
+      dialsDataNodes: dialed,
+      primaries,
+      aclDenied: readPrimaries ? this.noteTopology(seedId, primaries) : this.aclDenied.has(seedId),
+      slotMigrationFlag: this.slotMigrationOn(),
+      memoryStorage: this.memoryStorage(),
+      signIn: this.workspace?.enabled === true,
+      cloud: this.workspace?.mode === 'cloud',
+    });
+    if (readPrimaries && !support.issues.some((issue) => issue.reason === 'not_connected')) {
+      this.supportCache.set(seedId, { at: Date.now(), support });
+    }
+    return support;
+  }
+}
+
+function namesAPlan(rebalance: ServedHotShardDetail['rebalance']): boolean {
+  if (rebalance?.kind === 'plan') return true;
+  return (
+    rebalance?.kind === 'no_plan' &&
+    (rebalance.reason === 'covered_by_other_plan' ||
+      rebalance.reason === 'conflicts_with_other_plan')
+  );
+}
+
+function targetsOf(moves: readonly { targetShardId: string }[]): string[] {
+  return [...new Set(moves.map((move) => move.targetShardId))];
+}
+
+function unreadableGate(): PlacementGateResult {
+  return {
+    allowed: false,
+    blockers: [{ kind: 'unknown', scope: 'cluster', detail: 'Could not run the safety checks.' }],
+    warnings: [],
+  };
+}
+
+function gateKeyOf(plan: RebalancePlan): string {
+  return JSON.stringify(plan.moves.map((move) => [move.targetShardId, move.ranges]));
+}
+
+function effectiveModeOf(mode: PlacementMode, support: PlacementSupport): PlacementMode {
+  const ladder = PLACEMENT_MODES.slice(0, PLACEMENT_MODES.indexOf(mode) + 1).reverse();
+  return ladder.find((each) => support.modes[each].available) ?? 'observe';
+}

@@ -9,6 +9,51 @@ describe('actionFor', () => {
     expect(actionFor('PATCH', '/workspace/members/:userId/role')).toBe('member.role');
   });
 
+  it('names the slot rebalance run and cancel', () => {
+    expect(actionFor('POST', '/api/anomaly/hot-shards/:shardId/rebalance')).toBe(
+      'slot_rebalance.run',
+    );
+    expect(actionFor('POST', '/anomaly/slot-rebalance/cancel')).toBe('slot_rebalance.cancel');
+    expect(targetFor('slot_rebalance.run', { shardId: 'n1' }, {}, undefined)).toEqual({
+      type: 'shard',
+      id: 'n1',
+    });
+    expect(targetFor('slot_rebalance.cancel', {}, { sourceShardId: 'n1' }, undefined)).toEqual({
+      type: 'shard',
+      id: 'n1',
+    });
+  });
+
+  it('names a placement mode change with the cluster as the target', () => {
+    expect(actionFor('PUT', '/api/anomaly/placement/mode')).toBe('placement.mode');
+    expect(targetFor('placement.mode', {}, { mode: 'recommend' }, { connectionId: 'seed' })).toEqual({
+      type: 'connection',
+      id: 'seed',
+    });
+  });
+
+  it('names a placement policy save with the cluster as the target', () => {
+    expect(actionFor('PUT', '/api/anomaly/placement/policy')).toBe('placement.policy');
+    expect(targetFor('placement.policy', {}, { version: 2 }, { connectionId: 'seed' })).toEqual({
+      type: 'connection',
+      id: 'seed',
+    });
+  });
+
+  it('names a placement action request by the action, not the instance, on MCP routes', () => {
+    expect(actionFor('POST', '/api/mcp/instance/:id/placement/actions/:actionId/cancel')).toBe(
+      'placement.action.cancel',
+    );
+    expect(targetFor('placement.action.cancel', { id: 'seed', actionId: 'p1' }, {}, null)).toEqual({
+      type: 'placement_action',
+      id: 'p1',
+    });
+    expect(targetFor('placement.action.cancel', { id: 'p2' }, {}, null)).toEqual({
+      type: 'placement_action',
+      id: 'p2',
+    });
+  });
+
   it('strips the api prefix and upper-cases the method', () => {
     expect(actionFor('post', '/api/connections')).toBe('connection.create');
   });
