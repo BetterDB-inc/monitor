@@ -465,6 +465,7 @@ export class PlacementRunner implements SlotMoveFollower {
   private readonly clock: () => number;
   private readonly onGuarded: (guarded: boolean) => void;
   private guardedNow = false;
+  private keptVerifying = '';
   private gate: PlacementStepGate | null = null;
   private policyOf: PlacementPolicyOf | null = null;
   private readonly guardSettings = new Map<string, PlacementSettings>();
@@ -526,6 +527,7 @@ export class PlacementRunner implements SlotMoveFollower {
   }
 
   private noteGuarded(): void {
+    this.noteVerifying();
     const guarded = this.watchedSteps().length > 0;
     if (guarded === this.guardedNow) return;
     this.guardedNow = guarded;
@@ -1749,7 +1751,6 @@ export class PlacementRunner implements SlotMoveFollower {
     const to = from + windowMinutes * MINUTE_MS;
     if (now < from) return entry;
     if (now < to) {
-      this.keepPingClientsWith(action.id, entry);
       await this.pingVerified(action, steps, now);
       return entry;
     }
@@ -1765,7 +1766,6 @@ export class PlacementRunner implements SlotMoveFollower {
     });
     if (!written) return entry;
     this.verifyPings.delete(action.id);
-    this.keepPingClientsWith(action.id, null);
     if (rollBack) return this.rollBack(this.withAction(entry, written));
     await this.closeEvents(written);
     await this.announce(written);
@@ -2094,18 +2094,22 @@ export class PlacementRunner implements SlotMoveFollower {
     );
   }
 
-  private keepPingClientsWith(actionId: string, verifying: Entry | null): void {
+  private noteVerifying(): void {
+    if (this.stopped) return;
+    const verifying = this.verifyingEntries();
+    const kept = verifying
+      .map((entry) => entry.action.id)
+      .sort()
+      .join(' ');
+    if (kept === this.keptVerifying) return;
+    this.keptVerifying = kept;
     const pinged = this.watchedSteps().flatMap(({ entry, step }) =>
       guardedNodes(entry.action, step).map((node) => ({
         connectionId: entry.action.connectionId,
         nodeId: node.nodeId,
       })),
     );
-    const others = this.verifyingEntries().filter((entry) => entry.action.id !== actionId);
-    this.port.keepPingClients([
-      ...pinged,
-      ...this.verifiedPingNodes(verifying ? [...others, verifying] : others),
-    ]);
+    this.port.keepPingClients([...pinged, ...this.verifiedPingNodes(verifying)]);
   }
 
   private verifiedPingNodes(

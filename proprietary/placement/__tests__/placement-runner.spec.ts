@@ -4239,6 +4239,85 @@ describe('PlacementRunner', () => {
       expect(action.verdict).toMatchObject({ verdict: 'pass', worse: [] });
     });
 
+    it('counts a verify PING that timed out as failed', async () => {
+      await start({ autoRollback: false });
+      port.pings.set('t1', null);
+
+      await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+      expect((await stored()).verdict).toMatchObject({
+        verdict: 'worse',
+        worse: [{ nodeId: 't1', rule: 'ping', failed: true }],
+      });
+    });
+
+    it('releases the verify PING clients once another monitor judged the move', async () => {
+      await start();
+      await runFor(MINUTE + 2 * MINUTE, PROJECTED);
+      expect(new Set(port.kept.at(-1)?.map((each) => each.nodeId))).toEqual(
+        new Set(['src', 't1', 't2']),
+      );
+
+      await store.transitionPlacementAction('action-1', ['verifying'], {
+        state: 'succeeded',
+        verifiedAt: now,
+      });
+      await runFor(READ_MS, PROJECTED);
+
+      expect((await stored()).state).toBe('succeeded');
+      expect(port.kept.at(-1)).toEqual([]);
+    });
+
+    it('keeps the PING clients of a move still verifying when another move is judged', async () => {
+      await start();
+      const first = (await store.getPlacementAction('action-1'))!;
+      await store.createPlacementAction(
+        {
+          ...first.action,
+          id: 'action-9',
+          connectionId: 'other',
+          clusterNodes: first.action.clusterNodes.map((nodeId) => `o-${nodeId}`),
+          state: 'proposed',
+        },
+        first.steps.map((step) => ({
+          ...step,
+          actionId: 'action-9',
+          sourceNodeId: `o-${step.sourceNodeId}`,
+          targetNodeId: `o-${step.targetNodeId}`,
+          endedAt: step.endedAt === null ? null : step.endedAt + 5 * MINUTE,
+        })),
+      );
+      for (const [from, to] of [
+        ['proposed', 'approved'],
+        ['approved', 'running'],
+        ['running', 'verifying'],
+      ] as const) {
+        expect(
+          await store.transitionPlacementAction('action-9', [from], { state: to }),
+        ).not.toBeNull();
+      }
+
+      await runFor(MINUTE + 6 * MINUTE, PROJECTED);
+      expect(
+        new Set(port.kept.at(-1)?.map((each) => `${each.connectionId} ${each.nodeId}`)),
+      ).toEqual(
+        new Set(['seed src', 'seed t1', 'seed t2', 'other o-src', 'other o-t1', 'other o-t2']),
+      );
+
+      await runFor(4 * MINUTE + READ_MS, PROJECTED);
+
+      expect((await stored()).state).toBe('succeeded');
+      expect((await store.getPlacementAction('action-9'))?.action.state).toBe('verifying');
+      expect(port.kept.at(-1)).toEqual(
+        expect.arrayContaining([
+          { connectionId: 'other', nodeId: 'o-src' },
+          { connectionId: 'other', nodeId: 'o-t1' },
+          { connectionId: 'other', nodeId: 'o-t2' },
+        ]),
+      );
+      expect(port.kept.at(-1)?.every((each) => each.connectionId === 'other')).toBe(true);
+    });
+
     it('keeps the PING clients of the nodes it verifies', async () => {
       await start();
       await one.guard();
@@ -4287,6 +4366,13 @@ describe('PlacementRunner', () => {
         port.pings.set('t1', 80);
         await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
       };
+
+      it('stops keeping the PING clients it verified once the move rolls back', async () => {
+        await verifyWorse();
+
+        expect((await stored()).state).toBe('rolling_back');
+        expect(port.kept.at(-1)?.map((each) => each.nodeId)).not.toContain('t2');
+      });
 
       it('moves the original to rolling_back and sends a system rollback of its ranges', async () => {
         await verifyWorse();
