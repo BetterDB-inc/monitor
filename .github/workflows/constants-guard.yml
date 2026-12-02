@@ -8,9 +8,15 @@ on:
         required: false
         type: string
   pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ (github.event.action == 'edited' && github.event.changes.base == null) && github.run_id || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   ttl-constants:
+    if: github.event.action != 'edited' || github.event.changes.base != null
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -19,7 +25,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.branch || github.ref }}
+          ref: ${{ inputs.branch || github.sha }}
           persist-credentials: false
 
       - uses: actions/setup-node@v4
@@ -29,7 +35,11 @@ jobs:
       - name: Check canonical TTL bounds against every mirror and call site
         run: node scripts/check-ttl-constants.mjs
 
+      - name: Check no pull_request trigger is limited to some base branches
+        run: node scripts/check-workflow-triggers.mjs
+
   dockerfile-aiven:
+    if: github.event.action != 'edited' || github.event.changes.base != null
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -38,7 +48,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.branch || github.ref }}
+          ref: ${{ inputs.branch || github.sha }}
           persist-credentials: false
 
       - uses: actions/setup-node@v4
@@ -49,6 +59,7 @@ jobs:
         run: node scripts/generate-dockerfile-aiven.mjs --check
 
   mcp-versions:
+    if: github.event.action != 'edited' || github.event.changes.base != null
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -57,7 +68,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.branch || github.ref }}
+          ref: ${{ inputs.branch || github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -68,10 +79,8 @@ jobs:
       - name: Check the MCP telemetry off-values mirror the API's negative env values
         run: node scripts/check-env-negatives.mjs
 
-      - name: Fetch the base branch
-        run: git fetch --no-tags origin "$BASE_REF"
-        env:
-          BASE_REF: ${{ github.base_ref || 'master' }}
+      - name: Fetch master
+        run: git fetch --no-tags origin master
 
       - name: Check @betterdb/mcp versions and that the plugin pin is published
         run: node scripts/check-mcp-versions.mjs --check-published --base FETCH_HEAD

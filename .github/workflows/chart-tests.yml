@@ -20,6 +20,7 @@ on:
         required: false
         type: string
   pull_request:
+    types: [opened, synchronize, reopened, edited]
     paths:
       - 'charts/**'
       - 'package.json'
@@ -40,15 +41,20 @@ env:
   HELM_UNITTEST_VERSION: v1.2.1
   KUBECONFORM_VERSION: v0.8.0
 
+concurrency:
+  group: ${{ github.workflow }}-${{ (github.event.action == 'edited' && github.event.changes.base == null) && github.run_id || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   version-sync:
+    if: github.event.action != 'edited' || github.event.changes.base != null
     runs-on: ubuntu-latest
     timeout-minutes: 5
 
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.branch || github.ref }}
+          ref: ${{ inputs.branch || github.sha }}
           persist-credentials: false
 
       - uses: actions/setup-node@v4
@@ -59,13 +65,14 @@ jobs:
         run: scripts/check-chart-version.sh
 
   chart:
+    if: github.event.action != 'edited' || github.event.changes.base != null
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.branch || github.ref }}
+          ref: ${{ inputs.branch || github.sha }}
           persist-credentials: false
 
       - name: Set up Helm
@@ -112,13 +119,14 @@ jobs:
           done
 
   openeverest-chart:
+    if: github.event.action != 'edited' || github.event.changes.base != null
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.branch || github.ref }}
+          ref: ${{ inputs.branch || github.sha }}
           persist-credentials: false
 
       - name: Set up Helm
