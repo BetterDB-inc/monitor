@@ -726,6 +726,22 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     return event.id;
   }
 
+  async saveAnomalyEventIfNoneOpen(
+    event: StoredAnomalyEvent,
+    connectionId: string,
+  ): Promise<boolean> {
+    const open = [...this.anomalyEvents.values()].some(
+      (each) =>
+        event.dedupeKey !== undefined &&
+        each.connectionId === connectionId &&
+        each.dedupeKey === event.dedupeKey &&
+        !each.resolved,
+    );
+    if (open) return false;
+    this.upsertAnomalyEvent({ ...event, connectionId });
+    return true;
+  }
+
   private upsertAnomalyEvent(event: StoredAnomalyEvent): void {
     const existing = this.anomalyEvents.get(event.id);
     if (!existing) {
@@ -812,6 +828,10 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
         const stored = e.commands ?? [];
         return stored.length === commands.length && stored.every((c, i) => c === commands[i]);
       });
+    }
+    if (options.dedupeKeys) {
+      const keys = new Set(options.dedupeKeys);
+      filtered = filtered.filter((e) => e.dedupeKey !== undefined && keys.has(e.dedupeKey));
     }
 
     const direction = options.order === 'asc' ? 1 : -1;

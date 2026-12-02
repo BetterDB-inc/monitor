@@ -716,6 +716,8 @@ function outputBufferValues(
 const SEED_RETRY_BASE_MS = 30_000;
 const SEED_RETRY_MAX_MS = 5 * 60_000;
 const OPEN_EVENTS_MAX_RETRY_MS = 60_000;
+const GUARD_EVENT_SAVE_ATTEMPTS = 3;
+const GUARD_EVENT_SAVE_RETRY_MS = 500;
 
 const ADOPTED_METRICS: MetricType[] = [
   MetricType.CLIENT_SATURATION,
@@ -7917,6 +7919,20 @@ export class AnomalyService
     };
   }
 
+  async pingNode(
+    connectionId: string,
+    nodeId: string,
+    timeoutMs: number,
+  ): Promise<number | null | 'unlisted' | 'no_slot'> {
+    const discovery = this.clusterDiscovery;
+    if (!discovery) return null;
+    return discovery.pingNodeAlone(nodeId, connectionId, timeoutMs);
+  }
+
+  keepPingClients(nodes: ReadonlyArray<{ connectionId: string; nodeId: string }>): void {
+    this.clusterDiscovery?.keepPingClients(nodes);
+  }
+
   private async readShardInfo(
     connectionId: string,
     shardId: string,
@@ -12805,18 +12821,88 @@ export class AnomalyService
     return event.id;
   }
 
+  async placementGuardTripped(
+    connectionId: string,
+    action: PlacementAction,
+    message: string,
+  ): Promise<void> {
+    const base = this.buildConnectionContext(connectionId);
+    if (!base) return;
+    const ctx = this.clusterEventContext(base);
+    const dedupeKey = `placement-guard:${action.id}`;
+    if (this.recentAnomalies.some((event) => event.dedupeKey === dedupeKey && !event.resolved)) {
+      return;
+    }
+    const sourceAddr = (action.plan as Partial<RebalancePlan> | null)?.projection?.find(
+      (row) => row.role === 'source',
+    )?.nodeAddr;
+    const event: AnomalyEvent = {
+      id: randomUUID(),
+      timestamp: Date.now(),
+      metricType: MetricType.PLACEMENT_ROLLBACK,
+      anomalyType: AnomalyType.SPIKE,
+      severity: AnomalySeverity.WARNING,
+      value: 0,
+      baseline: 0,
+      zScore: 0,
+      stdDev: 0,
+      threshold: 0,
+      message: `Stopping the slot move off ${sourceAddr ?? action.sourceShardId}: ${message}`,
+      dedupeKey,
+      resolved: false,
+      connectionId: ctx.connectionId,
+      nodeSubject: {
+        nodeId: action.sourceShardId,
+        ...(sourceAddr ? { address: sourceAddr } : {}),
+      },
+    };
+    this.stamp(event, ctx.connectionId, this.eventReaders.get(ctx) ?? ctx.connectionId);
+    const stored = await this.saveGuardEvent(event, ctx, action.id);
+    if (!stored) return;
+    event.persisted = true;
+    this.addRecentAnomaly(event, ctx.connectionId);
+    this.rememberIncidentEvent(event);
+    this.anomalyContexts.set(event, ctx);
+    this.countAnomaly(event, this.anomalyConnectionId(event));
+    this.announceSaved(event, { ...stored, connectionId: ctx.connectionId });
+  }
+
+  private async saveGuardEvent(
+    claim: AnomalyEvent,
+    ctx: ConnectionContext,
+    actionId: string,
+  ): Promise<StoredAnomalyEvent | null> {
+    const stored = this.toStoredAnomalyEvent(claim, ctx);
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        const saved = await this.storage.saveAnomalyEventIfNoneOpen(stored, ctx.connectionId);
+        return saved ? stored : null;
+      } catch (err) {
+        if (attempt >= GUARD_EVENT_SAVE_ATTEMPTS) {
+          this.logger.error(
+            `Could not save the guard event of placement action ${actionId}; raising none`,
+            err,
+          );
+          return null;
+        }
+        await new Promise((resolve) => setTimeout(resolve, GUARD_EVENT_SAVE_RETRY_MS));
+      }
+    }
+  }
+
   async placementActionEnded(action: PlacementAction): Promise<void> {
-    const key = `placement:${action.id}`;
+    const keys = [`placement:${action.id}`, `placement-guard:${action.id}`];
     const ids = new Set(action.anomalyEventIds);
     for (const event of this.recentAnomalies) {
-      if (event.dedupeKey === key && !event.resolved) ids.add(event.id);
+      if (keys.includes(event.dedupeKey ?? '') && !event.resolved) ids.add(event.id);
     }
+    const connectionId =
+      this.clusterIdentity?.eventConnectionOf(action.connectionId) ?? action.connectionId;
     let stored: StoredAnomalyEvent[];
     try {
       stored = await this.storage.getAnomalyEvents({
-        connectionId:
-          this.clusterIdentity?.eventConnectionOf(action.connectionId) ?? action.connectionId,
-        metricType: MetricType.PLACEMENT_ACTION,
+        connectionId,
+        dedupeKeys: keys,
         resolved: false,
         startTime: action.createdAt,
       });
@@ -12824,7 +12910,7 @@ export class AnomalyService
       for (const id of ids) await this.resolveAnomalyOutcome(id);
       throw err;
     }
-    for (const event of stored) if (event.dedupeKey === key) ids.add(event.id);
+    for (const event of stored) ids.add(event.id);
     for (const id of ids) await this.resolveAnomalyOutcome(id);
   }
 

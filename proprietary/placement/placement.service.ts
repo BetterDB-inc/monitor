@@ -66,6 +66,7 @@ import { placementBalance } from './placement-balance';
 import { PlacementTriggers } from './placement-trigger';
 import { PLACEMENT_EPOCH_WINDOW_MS, placementGate } from './placement-gate';
 import { slotsOf } from './placement-steps';
+import { pingBaselineFrom } from './placement-guard';
 import {
   PlacementEpochs,
   placementGateFactsOf,
@@ -181,6 +182,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   private readonly aclDenied = new Map<string, string | null>();
   private readonly triggers = new PlacementTriggers();
   private readonly policyRefreshes = new Map<string, Promise<unknown>>();
+  private readonly policyReads = new Map<string, Promise<PlacementPolicy | null>>();
   private readonly epochs = new PlacementEpochs();
   private readonly gateCache = new Map<
     string,
@@ -230,6 +232,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
         );
       },
       (seedId) => this.storedPolicyOf(seedId),
+      async (seedId) => this.policyReadOf(seedId, await this.cachedPolicy(seedId)),
     );
     this.anomaly.setClusterNodesObserver((connectionId, nodes, at) =>
       this.observeEpochs(connectionId, nodes, at),
@@ -394,7 +397,13 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   private async storedPolicyOf(
     seedId: string,
   ): Promise<PlacementSettingsRead & { mode: PlacementMode }> {
-    const policy = await this.readPolicy(seedId);
+    return this.policyReadOf(seedId, await this.readPolicy(seedId));
+  }
+
+  private policyReadOf(
+    seedId: string,
+    policy: PlacementPolicy | null,
+  ): PlacementSettingsRead & { mode: PlacementMode } {
     return { ...settingsReadOf(policy), mode: this.modeOf(policy, seedId) };
   }
 
@@ -448,7 +457,13 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   private async cachedPolicy(seedId: string): Promise<PlacementPolicy | null> {
     const cached = this.policyCache.get(seedId);
     if (cached && Date.now() - cached.at < POLICY_CACHE_MS) return cached.policy;
-    return this.readPolicy(seedId);
+    const pending = this.policyReads.get(seedId);
+    if (pending) return pending;
+    const read = this.readPolicy(seedId).finally(() => {
+      if (this.policyReads.get(seedId) === read) this.policyReads.delete(seedId);
+    });
+    this.policyReads.set(seedId, read);
+    return read;
   }
 
   private advancePolicy(seedId: string): void {
@@ -488,7 +503,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     if (mode === 'observe') {
       return { status: 'blocked', blockedBy: 'observe_mode' };
     }
-    const gate = await this.gateFor(
+    const { gate, read } = await this.gateAndRead(
       connectionId,
       {
         sourceShardId: shardId,
@@ -498,7 +513,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       },
       'approve',
       { policy: settingsReadOf(policy) },
-    ).catch((err: unknown) => this.unreadableGate(connectionId, err));
+    ).catch((err: unknown) => ({ gate: this.unreadableGate(connectionId, err), read: null }));
     if (!gate.allowed) {
       this.forgetGates(connectionId, [shardId, ...targetsOf(confirmed)]);
       return { status: 'blocked', blockedBy: 'gate', blockers: gate.blockers };
@@ -508,6 +523,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       mode,
       settings,
       version: policy?.version ?? 0,
+      pingBaseline: pingBaselineFrom(read?.nodeFacts ?? null, [shardId, ...targetsOf(confirmed)]),
     });
     if (result.status === 'refused' && result.serverReply && isAclRefusal(result.message)) {
       this.aclDenied.set(seedId, null);
@@ -560,6 +576,15 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     purpose: PlacementGatePurpose,
     options: PlacementGateOptions = {},
   ): Promise<PlacementGateResult> {
+    return (await this.gateAndRead(connectionId, subject, purpose, options)).gate;
+  }
+
+  private async gateAndRead(
+    connectionId: string,
+    subject: PlacementGateSubject,
+    purpose: PlacementGatePurpose,
+    options: PlacementGateOptions = {},
+  ): Promise<{ gate: PlacementGateResult; read: PlacementClusterRead }> {
     const seedId = this.seedOf(connectionId);
     const read = await readPlacementCluster(
       this.anomaly,
@@ -567,7 +592,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       [subject.sourceShardId, ...subject.targetShardIds],
       this.warnReadOf(seedId),
     );
-    return this.judgeGate(connectionId, subject, purpose, read, options);
+    return { gate: await this.judgeGate(connectionId, subject, purpose, read, options), read };
   }
 
   private async judgeGate(

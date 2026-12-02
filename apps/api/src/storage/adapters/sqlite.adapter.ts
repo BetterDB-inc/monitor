@@ -566,6 +566,7 @@ const PLACEMENT_ACTIONS_DDL = `
     job TEXT,
     cancel_requested_at INTEGER,
     cancel_accepted_at INTEGER,
+    cancel_maybe_sent_at INTEGER,
     failed_before_cancel TEXT,
     bytes_estimated REAL NOT NULL,
     keys_moved INTEGER NOT NULL,
@@ -2903,6 +2904,9 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (!placementStepCols.some((c) => c.name === 'claim_order')) {
       this.db.exec('ALTER TABLE placement_steps ADD COLUMN claim_order INTEGER');
     }
+    if (!placementStepCols.some((c) => c.name === 'cancel_maybe_sent_at')) {
+      this.db.exec('ALTER TABLE placement_steps ADD COLUMN cancel_maybe_sent_at INTEGER');
+    }
 
     // Idempotent migration for deployments that ran the PR 19 schema before
     // cron support landed.
@@ -3110,10 +3114,36 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     }));
   }
 
+  async saveAnomalyEventIfNoneOpen(
+    event: StoredAnomalyEvent,
+    connectionId: string,
+  ): Promise<boolean> {
+    const db = this.db;
+    if (!db) throw new Error('Database not initialized');
+    return db.transaction((): boolean => {
+      const open = db
+        .prepare(
+          'SELECT 1 FROM anomaly_events WHERE connection_id = ? AND dedupe_key = ? AND resolved = 0 LIMIT 1',
+        )
+        .get(connectionId, event.dedupeKey ?? null);
+      if (open) return false;
+      this.writeAnomalyEvent(db, event, connectionId);
+      return true;
+    })();
+  }
+
   async saveAnomalyEvent(event: StoredAnomalyEvent, connectionId: string): Promise<string> {
     if (!this.db) throw new Error('Database not initialized');
+    this.writeAnomalyEvent(this.db, event, connectionId);
+    return event.id;
+  }
 
-    const stmt = this.db.prepare(`
+  private writeAnomalyEvent(
+    db: Database.Database,
+    event: StoredAnomalyEvent,
+    connectionId: string,
+  ): void {
+    const stmt = db.prepare(`
       INSERT INTO anomaly_events (
         id, timestamp, metric_type, anomaly_type, severity,
         value, baseline, std_dev, z_score, threshold,
@@ -3168,8 +3198,6 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       connectionId,
       event.scopeId ?? null,
     );
-
-    return event.id;
   }
 
   async saveAnomalyEvents(events: StoredAnomalyEvent[], connectionId: string): Promise<number> {
@@ -3284,6 +3312,10 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       params.push(JSON.stringify(options.commands));
     } else if (options.commands !== undefined) {
       conditions.push("(commands IS NULL OR commands = '[]')");
+    }
+    if (options.dedupeKeys) {
+      conditions.push(`dedupe_key IN (${options.dedupeKeys.map(() => '?').join(', ')})`);
+      params.push(...options.dedupeKeys);
     }
     const direction = options.order === 'asc' ? 'ASC' : 'DESC';
     if (options.after) {

@@ -283,6 +283,7 @@ export interface PlacementGateDecision {
   stepIndex: number | null;
   result: PlacementGateResult;
   givenBack?: true;
+  tripped?: true;
 }
 
 export interface PlacementAction {
@@ -335,6 +336,7 @@ export interface PlacementStep {
   job: PlacementStepJob | null;
   cancelRequestedAt: number | null;
   cancelAcceptedAt: number | null;
+  cancelMaybeSentAt: number | null;
   failedBeforeCancel: string[] | null;
   bytesEstimated: number;
   keysMoved: number;

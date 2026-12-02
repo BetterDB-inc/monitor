@@ -57,6 +57,7 @@ export const PLACEMENT_STEP_COLUMNS: ColumnMap<PlacementStep> = {
   job: ['job', 'json'],
   cancelRequestedAt: ['cancel_requested_at', 'nullableNumber'],
   cancelAcceptedAt: ['cancel_accepted_at', 'nullableNumber'],
+  cancelMaybeSentAt: ['cancel_maybe_sent_at', 'nullableNumber'],
   failedBeforeCancel: ['failed_before_cancel', 'json'],
   bytesEstimated: ['bytes_estimated', 'number'],
   keysMoved: ['keys_moved', 'number'],

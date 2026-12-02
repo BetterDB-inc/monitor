@@ -115,6 +115,7 @@ describe('AnomalyService', () => {
 
     storage = {
       saveAnomalyEvent: jest.fn().mockResolvedValue(undefined),
+      saveAnomalyEventIfNoneOpen: jest.fn().mockResolvedValue(true),
       saveReplicationDivergenceWindows: jest.fn().mockResolvedValue(0),
       pruneOldReplicationDivergenceWindows: jest.fn().mockResolvedValue(0),
       getReplicationDivergenceWindows: jest.fn().mockResolvedValue([]),
@@ -5050,6 +5051,30 @@ describe('AnomalyService', () => {
             expect(clients.c0000000.info).not.toHaveBeenCalled();
           });
 
+          it('times the guard PING on a client of its own, and passes on a failed PING as null', async () => {
+            const discovery = {
+              pingNodeAlone: jest.fn(async (nodeId: string) => {
+                if (nodeId === 'a0000000') return 3;
+                return null;
+              }),
+              keepPingClients: jest.fn(),
+              getNodeConnection: jest.fn(),
+              evictNodeClient: jest.fn(),
+            };
+            (service as any).clusterDiscovery = discovery;
+
+            expect(await service.pingNode('conn-a', 'a0000000', 900)).toBe(3);
+            expect(await service.pingNode('conn-a', 'b0000000', 900)).toBeNull();
+            expect(discovery.pingNodeAlone).toHaveBeenCalledWith('a0000000', 'conn-a', 900);
+            expect(discovery.getNodeConnection).not.toHaveBeenCalled();
+            expect(discovery.evictNodeClient).not.toHaveBeenCalled();
+
+            service.keepPingClients([{ connectionId: 'conn-a', nodeId: 'a0000000' }]);
+            expect(discovery.keepPingClients).toHaveBeenCalledWith([
+              { connectionId: 'conn-a', nodeId: 'a0000000' },
+            ]);
+          });
+
           it('names the node of each open event, by address or by the connection it came from', async () => {
             const registry = (service as any).connectionRegistry;
             registry.listMembers.mockReturnValue([{ id: 'conn-b' }]);
@@ -5910,6 +5935,7 @@ describe('AnomalyService', () => {
                   job: null,
                   cancelRequestedAt: null,
                   cancelAcceptedAt: null,
+                  cancelMaybeSentAt: null,
                   failedBeforeCancel: null,
                   bytesEstimated: 0,
                   keysMoved: 0,
@@ -35077,6 +35103,7 @@ describe('AnomalyService', () => {
             job: { state: 'starting' },
             cancelRequestedAt: null,
             cancelAcceptedAt: null,
+            cancelMaybeSentAt: null,
             failedBeforeCancel: null,
             bytesEstimated: 0,
             keysMoved: 0,
@@ -37389,23 +37416,23 @@ describe('AnomalyService', () => {
       expect(storage.resolveAnomaly).toHaveBeenCalledWith(id, expect.any(Number));
     });
 
-    it('resolves the stored open event of an action that ended after a restart, and only that one', async () => {
+    it('resolves the stored open events of an action that ended after a restart, read in one query', async () => {
       storage.getAnomalyEvents.mockResolvedValue([
         { id: 'event-9', dedupeKey: 'placement:action-1', resolved: false },
-        { id: 'event-8', dedupeKey: 'placement:action-2', resolved: false },
+        { id: 'event-5', dedupeKey: 'placement-guard:action-1', resolved: false },
       ]);
 
       await service.placementActionEnded(action({ state: 'failed', createdAt: 1_000 }));
 
-      expect(storage.getAnomalyEvents).toHaveBeenCalledWith(
-        expect.objectContaining({
-          connectionId: 'conn-1',
-          metricType: MetricType.PLACEMENT_ACTION,
-          resolved: false,
-        }),
-      );
+      expect(storage.getAnomalyEvents).toHaveBeenCalledTimes(1);
+      expect(storage.getAnomalyEvents).toHaveBeenCalledWith({
+        connectionId: 'conn-1',
+        dedupeKeys: ['placement:action-1', 'placement-guard:action-1'],
+        resolved: false,
+        startTime: 1_000,
+      });
       expect(storage.resolveAnomaly).toHaveBeenCalledWith('event-9', expect.any(Number));
-      expect(storage.resolveAnomaly).not.toHaveBeenCalledWith('event-8', expect.any(Number));
+      expect(storage.resolveAnomaly).toHaveBeenCalledWith('event-5', expect.any(Number));
     });
 
     it('resolves the linked events and still rejects when the open events cannot be read, so the close is asked again', async () => {
@@ -37423,5 +37450,162 @@ describe('AnomalyService', () => {
       expect(await service.placementActionStarted('conn-1', action(), step)).toBeNull();
       expect(storage.saveAnomalyEvent).not.toHaveBeenCalled();
     });
+
+    const TRIP = 'PING to node b0000000 took over 50 ms for 5 seconds.';
+
+    it('raises a WARNING placement_rollback event when the guard trips, and sends no webhook', async () => {
+      await service.placementGuardTripped('conn-1', action(), TRIP);
+
+      expect(storage.saveAnomalyEventIfNoneOpen).toHaveBeenCalledWith(
+        expect.objectContaining({
+          metricType: 'placement_rollback',
+          severity: 'warning',
+          resolved: false,
+          message: `Stopping the slot move off 10.0.0.1:6379: ${TRIP}`,
+          dedupeKey: 'placement-guard:action-1',
+        }),
+        'conn-1',
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(anomalyWebhookSink.dispatchAnomalyWebhook).not.toHaveBeenCalled();
+      expect(webhookEventsProService.dispatchPlacementActionStarted).not.toHaveBeenCalled();
+    });
+
+    it('raises one guard event per action while it is open', async () => {
+      await service.placementGuardTripped('conn-1', action(), TRIP);
+      await service.placementGuardTripped('conn-1', action(), TRIP);
+
+      expect(storage.saveAnomalyEventIfNoneOpen).toHaveBeenCalledTimes(1);
+    });
+
+    it('saves the guard event once, so ending the action closes the stored row', async () => {
+      storage.saveAnomalyEvent.mockRejectedValue(new Error('storage down'));
+      jest.spyOn((service as any).logger, 'error').mockImplementation();
+
+      await service.placementGuardTripped('conn-1', action(), TRIP);
+      const [event] = service.getRecentEvents(100, MetricType.PLACEMENT_ROLLBACK);
+      await service.placementActionEnded(action({ state: 'aborted' }));
+
+      expect(storage.saveAnomalyEvent).not.toHaveBeenCalled();
+      expect(storage.resolveAnomaly).toHaveBeenCalledWith(event.id, expect.any(Number));
+    });
+
+    it('saves the guard event only while no other is open for the action', async () => {
+      await service.placementGuardTripped('conn-1', action(), TRIP);
+
+      expect(storage.saveAnomalyEventIfNoneOpen).toHaveBeenCalledWith(
+        expect.objectContaining({
+          metricType: 'placement_rollback',
+          dedupeKey: 'placement-guard:action-1',
+          resolved: false,
+        }),
+        'conn-1',
+      );
+    });
+
+    it('raises no guard event when another monitor saved an open one for the action first', async () => {
+      storage.saveAnomalyEventIfNoneOpen.mockResolvedValue(false);
+
+      await service.placementGuardTripped('conn-1', action(), TRIP);
+
+      expect(storage.saveAnomalyEvent).not.toHaveBeenCalled();
+      expect(service.getRecentEvents(100, MetricType.PLACEMENT_ROLLBACK)).toEqual([]);
+    });
+
+    it('retries the conditional save when it throws, and raises the event once it saves', async () => {
+      storage.saveAnomalyEventIfNoneOpen
+        .mockRejectedValueOnce(new Error('storage down'))
+        .mockResolvedValueOnce(true);
+
+      jest.useFakeTimers();
+      try {
+        const tripped = service.placementGuardTripped('conn-1', action(), TRIP);
+        await jest.advanceTimersByTimeAsync(500);
+        await tripped;
+      } finally {
+        jest.useRealTimers();
+      }
+
+      expect(storage.saveAnomalyEventIfNoneOpen).toHaveBeenCalledTimes(2);
+      expect(service.getRecentEvents(100, MetricType.PLACEMENT_ROLLBACK)).toEqual([
+        expect.objectContaining({ dedupeKey: 'placement-guard:action-1', resolved: false }),
+      ]);
+    });
+
+    it('waits 500 ms between the tries of the conditional save', async () => {
+      jest.spyOn((service as any).logger, 'error').mockImplementation();
+      storage.saveAnomalyEventIfNoneOpen.mockRejectedValue(new Error('storage down'));
+
+      jest.useFakeTimers();
+      try {
+        const tripped = service.placementGuardTripped('conn-1', action(), TRIP);
+        await jest.advanceTimersByTimeAsync(0);
+        expect(storage.saveAnomalyEventIfNoneOpen).toHaveBeenCalledTimes(1);
+
+        await jest.advanceTimersByTimeAsync(499);
+        expect(storage.saveAnomalyEventIfNoneOpen).toHaveBeenCalledTimes(1);
+        await jest.advanceTimersByTimeAsync(1);
+        expect(storage.saveAnomalyEventIfNoneOpen).toHaveBeenCalledTimes(2);
+
+        await jest.advanceTimersByTimeAsync(499);
+        expect(storage.saveAnomalyEventIfNoneOpen).toHaveBeenCalledTimes(2);
+        await jest.advanceTimersByTimeAsync(1);
+        expect(storage.saveAnomalyEventIfNoneOpen).toHaveBeenCalledTimes(3);
+
+        await tripped;
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('never saves the guard event unconditionally, and logs once the conditional save keeps throwing', async () => {
+      const errors = jest.spyOn((service as any).logger, 'error').mockImplementation();
+      storage.saveAnomalyEventIfNoneOpen.mockRejectedValue(new Error('storage down'));
+
+      jest.useFakeTimers();
+      try {
+        const tripped = service.placementGuardTripped('conn-1', action(), TRIP);
+        await jest.advanceTimersByTimeAsync(1_000);
+        await expect(tripped).resolves.toBeUndefined();
+      } finally {
+        jest.useRealTimers();
+      }
+
+      expect(storage.saveAnomalyEventIfNoneOpen).toHaveBeenCalledTimes(3);
+      expect(storage.saveAnomalyEvent).not.toHaveBeenCalled();
+      expect(service.getRecentEvents(100, MetricType.PLACEMENT_ROLLBACK)).toEqual([]);
+      expect(errors).toHaveBeenCalledWith(expect.stringContaining('action-1'), expect.any(Error));
+    });
+
+    it('resolves the guard event of an action that ended, the stored one included', async () => {
+      await service.placementGuardTripped('conn-1', action(), TRIP);
+      storage.getAnomalyEvents.mockImplementation(async ({ dedupeKeys }) =>
+        [
+          { id: 'event-5', dedupeKey: 'placement-guard:action-1', resolved: false },
+          { id: 'event-6', dedupeKey: 'placement-guard:action-2', resolved: false },
+        ].filter((event) => dedupeKeys?.includes(event.dedupeKey)),
+      );
+
+      await service.placementActionEnded(action({ state: 'aborted' }));
+
+      expect(service.getRecentEvents(100, MetricType.PLACEMENT_ROLLBACK)).toEqual([
+        expect.objectContaining({ dedupeKey: 'placement-guard:action-1', resolved: true }),
+      ]);
+      expect(storage.resolveAnomaly).toHaveBeenCalledWith('event-5', expect.any(Number));
+      expect(storage.resolveAnomaly).not.toHaveBeenCalledWith('event-6', expect.any(Number));
+    });
+
+    it.each(['succeeded', 'failed', 'aborted'] as const)(
+      'resolves the guard event of an action that ended %s',
+      async (state) => {
+        await service.placementGuardTripped('conn-1', action(), TRIP);
+
+        await service.placementActionEnded(action({ state }));
+
+        expect(service.getRecentEvents(100, MetricType.PLACEMENT_ROLLBACK)).toEqual([
+          expect.objectContaining({ dedupeKey: 'placement-guard:action-1', resolved: true }),
+        ]);
+      },
+    );
   });
 });

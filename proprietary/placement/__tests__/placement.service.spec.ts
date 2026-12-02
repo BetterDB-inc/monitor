@@ -685,6 +685,39 @@ describe('PlacementService', () => {
       expect(read).toHaveBeenCalledTimes(1);
     });
 
+    it('lets the guard read the policy once per half minute', async () => {
+      const { service, runner, storage } = await setup();
+      service.onModuleInit();
+      const guardPolicyOf = runner.setGate.mock.calls.at(-1)?.[2] as (
+        seedId: string,
+      ) => Promise<{ settings: { abortLatencyMs: number }; mode: string }>;
+      const read = jest.spyOn(storage, 'getPlacementPolicy');
+
+      const first = await guardPolicyOf('seed');
+      await guardPolicyOf('seed');
+
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(first.settings.abortLatencyMs).toEqual(expect.any(Number));
+      expect(first.mode).toEqual(expect.any(String));
+    });
+
+    it('keeps one policy read in flight while the store hangs', async () => {
+      const { service, runner, storage } = await setup();
+      service.onModuleInit();
+      const guardPolicyOf = runner.setGate.mock.calls.at(-1)?.[2] as (
+        seedId: string,
+      ) => Promise<unknown>;
+      const read = jest
+        .spyOn(storage, 'getPlacementPolicy')
+        .mockReturnValue(new Promise<never>(() => {}));
+
+      void guardPolicyOf('seed');
+      void guardPolicyOf('seed');
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(read).toHaveBeenCalledTimes(1);
+    });
+
     it('gives the planner a policy saved on another instance after half a minute', async () => {
       jest.useFakeTimers({ now: 1_000_000 });
       try {
@@ -989,6 +1022,41 @@ describe('PlacementService', () => {
         moves,
         actor,
         expect.objectContaining({ mode: 'recommend' }),
+      );
+    });
+
+    it('passes the PING times the gate read on the source and target shards to the run', async () => {
+      const { service, storage, anomaly, runner } = await setup();
+      await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+      const facts = healthyNodes();
+      facts.nodes.push({
+        id: 'b2',
+        address: 'b2:7000',
+        role: 'replica',
+        state: 'healthy',
+        shardId: 'b',
+        collected: true,
+        configEpoch: 1,
+      });
+      facts.pingP50Ms = { a: 1.5, b: 2, b2: 3, c: 9 };
+      facts.persistence.b2 = { forkRunning: false };
+      anomaly.readPlacementNodeFacts.mockResolvedValue(facts);
+      runner.run.mockResolvedValue({ status: 'started', run: {} });
+
+      await service.runRebalance('seed', 'a', moves, actor);
+
+      expect(runner.run).toHaveBeenCalledWith(
+        'seed',
+        'a',
+        moves,
+        actor,
+        expect.objectContaining({
+          pingBaseline: [
+            { nodeId: 'a', shardId: 'a', p50Ms: 1.5 },
+            { nodeId: 'b', shardId: 'b', p50Ms: 2 },
+            { nodeId: 'b2', shardId: 'b', p50Ms: 3 },
+          ],
+        }),
       );
     });
 

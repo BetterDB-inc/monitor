@@ -16,8 +16,10 @@ import { type LoadModel, evenShards } from './model';
 import {
   MemoryAdapter,
   PLACEMENT_BUDGET_WINDOW_MS,
+  PLACEMENT_GUARD_PING_MS,
   PlacementRunner,
   REBALANCE_FOLLOW_MS,
+  pingBaselineFrom,
 } from './product';
 import type { Check, ScenarioResult } from './scenarios';
 import { simulate } from './simulate';
@@ -59,6 +61,7 @@ interface Bench {
   store: MemoryAdapter;
   clock: Clock;
   live: Array<{ runner: PlacementRunner; port: EmulatedPort }>;
+  audits: Array<{ userId: unknown; action: string; statusCode: number }>;
 }
 
 async function bench(model: LoadModel, settings: PlacementSettings): Promise<Bench> {
@@ -67,7 +70,7 @@ async function bench(model: LoadModel, settings: PlacementSettings): Promise<Ben
   const world = new PlacementWorld(cluster, simulate(model, 10), settings);
   const store = new MemoryAdapter();
   await store.initialize();
-  const created: Bench = { world, store, clock, live: [] };
+  const created: Bench = { world, store, clock, live: [], audits: [] };
   while (clock.now < RUNNER_START) {
     world.observeEpochs();
     clock.now += 15_000;
@@ -84,6 +87,13 @@ function addRunner(
     store: created.store,
     port,
     now: () => created.clock.now,
+    clock: () => created.clock.now,
+    audit: (input) =>
+      created.audits.push({
+        userId: input.actor.userId,
+        action: input.action,
+        statusCode: input.statusCode,
+      }),
   });
   runner.setGate(
     (action, step) =>
@@ -130,6 +140,25 @@ async function runFor(
     created.world.cluster.advance();
     if (++polls % 3 === 0) created.world.observeEpochs();
     await Promise.all(created.live.map(({ port, runner }) => (port.dead ? null : runner.tick())));
+    if (each) await each(created.clock.now);
+  }
+}
+
+async function runGuarded(
+  created: Bench,
+  seconds: number,
+  each?: (now: number) => Promise<void>,
+): Promise<void> {
+  const end = created.clock.now + seconds * 1000;
+  while (created.clock.now < end) {
+    created.clock.now += PLACEMENT_GUARD_PING_MS;
+    created.world.cluster.advance();
+    if (created.clock.now % 15_000 === 0) created.world.observeEpochs();
+    const live = created.live.filter(({ port }) => !port.dead);
+    if (created.clock.now % REBALANCE_FOLLOW_MS === 0) {
+      await Promise.all(live.map(({ runner }) => runner.tick()));
+    }
+    await Promise.all(live.map(({ runner }) => runner.guard()));
     if (each) await each(created.clock.now);
   }
 }
@@ -441,8 +470,139 @@ export async function runB12(): Promise<ScenarioResult> {
   ]);
 }
 
+export type B6Variant = 'plain' | 'foreign_job' | 'manual_cancel';
+
+const B6_VARIANTS: Record<B6Variant, string> = {
+  plain: 'the target PING goes to 200 ms mid-step',
+  foreign_job: 'the same with a slot migration on the source the action did not start',
+  manual_cancel: 'a person cancels while that migration runs',
+};
+
+const B6_SLOW_MS = 200;
+
+export async function runB6(variant: B6Variant): Promise<ScenarioResult> {
+  const model = b7Model();
+  const created = await bench(model, DEFAULT_PLACEMENT_SETTINGS);
+  const { runner, port } = addRunner(created, { name: 'a' });
+  const { cluster } = created.world;
+  const source = model.shards[0];
+  const plan = await created.world.planFor(runner, source.nodeId);
+  const moves = (plan?.moves ?? []).map(({ targetShardId, ranges }) => ({ targetShardId, ranges }));
+  const facts = await created.world.factsPort().readPlacementNodeFacts('seed', []);
+  await runner.run('conn-a', source.nodeId, moves, ACTOR, {
+    mode: 'approve',
+    settings: DEFAULT_PLACEMENT_SETTINGS,
+    version: 1,
+    pingBaseline: pingBaselineFrom(facts, [
+      source.nodeId,
+      ...moves.map((move) => move.targetShardId),
+    ]),
+  });
+  await settle();
+  await runGuarded(created, 2);
+  const [started] = await actionsOf(created.store);
+  const stepBefore = started?.steps[0]?.state;
+  const targetNodeId = started?.steps[0]?.targetShardId ?? '';
+  let foreign: string | undefined;
+  if (variant !== 'plain') {
+    const end = source.slots[1];
+    const sent = cluster.migrateSlots(
+      source.nodeId,
+      model.shards[1].nodeId,
+      [[end - 99, end]],
+      true,
+    );
+    foreign = sent.ok ? sent.job.jobName : undefined;
+  }
+  const slowFrom = created.clock.now;
+  cluster.pingMs.set(targetNodeId, B6_SLOW_MS);
+  await runGuarded(created, 8);
+  const [tripped] = await actionsOf(created.store);
+  const manual =
+    variant === 'manual_cancel'
+      ? await runner.cancelSource('conn-a', source.nodeId, ACTOR)
+      : undefined;
+  const manualAudit = created.audits.filter(
+    (each) => each.userId === ACTOR.userId && each.action === 'placement.action.abort',
+  );
+  await runGuarded(created, 5 * 60);
+  const [after] = await actionsOf(created.store);
+  const cancels = created.world.sent.filter((each) => each.command === 'CANCELSLOTMIGRATIONS');
+  const sent = migrations(created.world.sent);
+  const trips = port.trips.filter((each) => each.actionId === started?.action.id);
+  const tripText = `PING to node ${targetNodeId} took over`;
+  const ended = `action ${after?.action.state ?? 'missing'} (${after?.action.message ?? 'no message'}); steps ${after?.steps.map((step) => step.state).join('/') ?? 'none'}`;
+  const checks = [
+    check(
+      'the first step was running when the target PING slowed',
+      stepBefore === 'running' && targetNodeId !== '',
+      `step 0 ${stepBefore ?? 'missing'} towards ${targetNodeId || 'no target'}`,
+    ),
+    check(
+      'one WARNING event names the slow node, and it is resolved when the action ends',
+      trips.length === 1 &&
+        trips[0].message.startsWith(tripText) &&
+        port.resolved.includes(started?.action.id ?? ''),
+      `${trips.length} guard events${trips[0] ? `, ${(trips[0].at - slowFrom) / 1000} s after the slowdown: ${trips[0].message}` : ''}; resolved ${port.resolved.length}`,
+    ),
+    check('no slot move starts after the trip', sent.length === 1, `${sent.length} MIGRATESLOTS`),
+  ];
+  if (variant === 'plain') {
+    checks.push(
+      check(
+        'one CANCELSLOTMIGRATIONS within 6 s of the slowdown',
+        cancels.length === 1 && cancels[0].at - slowFrom <= 6_000,
+        `${cancels.length} sent${cancels[0] ? `, the first ${(cancels[0].at - slowFrom) / 1000} s after the slowdown` : ''}`,
+      ),
+      check(
+        'the action ends aborted with the trip as its message',
+        after?.action.state === 'aborted' && (after.action.message ?? '').startsWith(tripText),
+        ended,
+      ),
+    );
+  } else {
+    checks.push(
+      check(
+        'no cancel is sent while a migration the action did not start runs on the source',
+        foreign !== undefined && cancels.length === 0,
+        `other job ${foreign ?? 'not started'}; ${cancels.length} CANCELSLOTMIGRATIONS`,
+      ),
+      check(
+        'the action waits in aborted_pending, naming the other job',
+        tripped?.action.state === 'aborted_pending' &&
+          (tripped.action.message ?? '').includes(`Slot migration ${foreign} was not started`),
+        `action ${tripped?.action.state ?? 'missing'}: ${tripped?.action.message ?? 'no message'}`,
+      ),
+      check(
+        'the action ends aborted once its step ends, keeping the message',
+        after?.action.state === 'aborted' &&
+          after.steps[0]?.state === 'done' &&
+          after.steps.slice(1).every((step) => step.state === 'cancelled') &&
+          after.action.message === tripped?.action.message,
+        ended,
+      ),
+    );
+  }
+  if (variant === 'manual_cancel') {
+    checks.push(
+      check(
+        'the Cancel answers 409, naming the other job',
+        manual?.status === 'foreign_job' &&
+          manual.jobName === foreign &&
+          manualAudit.length === 1 &&
+          manualAudit[0].statusCode === 409,
+        `answer ${manual?.status ?? 'none'}${manual?.status === 'foreign_job' ? ` ${manual.jobName}` : ''}; audit ${manualAudit.map((each) => each.statusCode).join(', ') || 'none'}`,
+      ),
+    );
+  }
+  return result('B6', B6_VARIANTS[variant], checks);
+}
+
 export async function runRunnerScenarios(): Promise<ScenarioResult[]> {
   const results: ScenarioResult[] = [];
+  for (const variant of Object.keys(B6_VARIANTS) as B6Variant[]) {
+    results.push(await runB6(variant));
+  }
   for (const entry of B7_CASES) results.push(await runB7Case(entry));
   results.push(await runB11('mid_run'), await runB11('send_reply'), await runB12());
   return results;

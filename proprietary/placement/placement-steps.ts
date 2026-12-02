@@ -67,6 +67,7 @@ export function stepsOf(
     job: null,
     cancelRequestedAt: null,
     cancelAcceptedAt: null,
+    cancelMaybeSentAt: null,
     failedBeforeCancel: null,
     bytesEstimated: bytes(move),
     keysMoved: move.keyCount,
@@ -201,8 +202,9 @@ export function stepAsRun(step: PlacementStep): RebalanceRun {
   const job = step.job;
   const live = step.state === 'sending' || step.state === 'running';
   const ended = viewJobState(step);
+  const cancelAcceptedAt = step.cancelAcceptedAt ?? step.cancelMaybeSentAt ?? undefined;
   const heldForCancel =
-    ended === 'failed' && step.cancelRequestedAt != null && step.cancelAcceptedAt == null;
+    ended === 'failed' && step.cancelRequestedAt != null && cancelAcceptedAt === undefined;
   const state: RebalanceJobState = heldForCancel ? 'running' : ended;
   const runJob: RunJob = defined({
     targetShardId: step.targetNodeId,
@@ -227,7 +229,7 @@ export function stepAsRun(step: PlacementStep): RebalanceRun {
     endedAt: live ? undefined : (step.endedAt ?? undefined),
     failedBeforeCancel: step.failedBeforeCancel ?? undefined,
     cancelRequestedAt: step.cancelRequestedAt ?? undefined,
-    cancelAcceptedAt: step.cancelAcceptedAt ?? undefined,
+    cancelAcceptedAt,
   });
 }
 
