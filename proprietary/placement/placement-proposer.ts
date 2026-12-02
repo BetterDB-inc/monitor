@@ -28,6 +28,7 @@ import {
   PLACEMENT_PROPOSAL_UNMATCHED,
   stepsOf,
 } from './placement-steps';
+import { monitorOfLoadBefore } from './placement-guard';
 
 export interface PlacementProposalPolicy {
   mode: PlacementMode;
@@ -191,7 +192,8 @@ export class PlacementProposer {
   }
 
   private owns(action: PlacementAction): boolean {
-    return action.proposedBy === this.monitorId;
+    const legacy = action.state === 'proposed' ? monitorOfLoadBefore(action.loadBefore) : null;
+    return (action.proposedBy ?? legacy) === this.monitorId;
   }
 
   async tick(): Promise<void> {
