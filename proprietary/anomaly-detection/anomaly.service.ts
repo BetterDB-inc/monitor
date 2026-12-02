@@ -43,6 +43,7 @@ import {
   type PlacementAction,
   type PlacementStep,
   type ServedClusterNodeRef,
+  PLACEMENT_PROPOSAL_TTL_MS,
 } from '@betterdb/shared';
 import { AnomalySavedBus, SavedAnomaly } from '@app/common/services/anomaly-saved-bus';
 import { ClientListCache } from '@app/common/services/client-list-cache';
@@ -154,7 +155,6 @@ import {
   type PlacementPrimaryRead,
 } from '../placement/placement-support';
 import { readPlacementPrimaryFacts } from '../placement/placement-primaries';
-import { PLACEMENT_PROPOSAL_TTL_MS } from '../placement/placement-steps';
 import type { PlacementGateIncident, PlacementGateSignal } from '../placement/placement-gate';
 import type { PlacementIncidentsRead } from '../placement/placement-facts';
 import {

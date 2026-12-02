@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { PLACEMENT_PROPOSAL_ENDED } from '@betterdb/shared';
+import { PLACEMENT_PROPOSAL_ENDED, PLACEMENT_PROPOSAL_TTL_MS } from '@betterdb/shared';
 import type {
   PlacementAction,
   PlacementActionView,
@@ -27,7 +27,6 @@ import {
 } from '../ui/dialog';
 import { DAY_NAMES } from './placement-policy-form';
 
-const PROPOSAL_TTL_MS = 30 * 60_000;
 
 const CANCELLABLE: readonly PlacementActionState[] = ['approved', 'running', 'aborted_pending'];
 
@@ -74,7 +73,7 @@ function projected(action: PlacementAction, plan: RebalancePlan): string | null 
 }
 
 const expiry = (action: PlacementAction) =>
-  `Expires at ${clockTime(action.createdAt + PROPOSAL_TTL_MS)}.`;
+  `Expires at ${clockTime(action.createdAt + PLACEMENT_PROPOSAL_TTL_MS)}.`;
 
 function runLine(action: PlacementAction): string {
   const label = `${STATE_LABELS[action.state] ?? action.state}.`;

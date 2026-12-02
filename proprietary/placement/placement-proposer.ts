@@ -1,4 +1,5 @@
 import {
+  PLACEMENT_PROPOSAL_TTL_MS,
   type PlacementAction,
   type PlacementMode,
   type PlacementPolicyInvalid,
@@ -19,7 +20,6 @@ import {
   PLACEMENT_PROPOSAL_NOT_SENT,
   PLACEMENT_PROPOSAL_PLAN_CHANGED,
   PLACEMENT_PROPOSAL_TIMED_OUT,
-  PLACEMENT_PROPOSAL_TTL_MS,
   PLACEMENT_PROPOSAL_UNMATCHED,
   stepsOf,
 } from './placement-steps';

@@ -1,5 +1,6 @@
 import {
   defaultPlacementSettings,
+  PLACEMENT_PROPOSAL_TTL_MS,
   type PlacementAction,
   type PlacementMode,
   type PlacementSettings,
@@ -10,7 +11,6 @@ import { MemoryAdapter } from '@app/storage/adapters/memory.adapter';
 import type { RebalancePlan } from '../../anomaly-detection/rebalance-planner';
 import { hotShardRatio } from '../../anomaly-detection/hot-shard-detector';
 import { PlacementProposer, trimPlan, type PlacementProposalPolicy } from '../placement-proposer';
-import { PLACEMENT_PROPOSAL_TTL_MS } from '../placement-steps';
 
 const START = Date.UTC(2026, 11, 1, 12, 0);
 const MINUTE = 60_000;

@@ -291,6 +291,8 @@ export type PlacementProposalEndedReason =
   | 'target_unhealthy'
   | 'policy_excludes';
 
+export const PLACEMENT_PROPOSAL_TTL_MS = 30 * 60_000;
+
 export const PLACEMENT_PROPOSAL_ENDED: Readonly<Record<PlacementProposalEndedReason, string>> = {
   no_plan: 'The hot shard has no plan any more, so this proposal ended.',
   slots_moved: 'The hot shard no longer owns these slots, so this proposal ended.',
