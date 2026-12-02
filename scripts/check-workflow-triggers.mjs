@@ -10,17 +10,37 @@ const workflowDir = join(repoRoot, '.github/workflows');
 const TRIGGER = /(?<![\w-])(["']?)pull_request\1\s*:/g;
 const FILTER = /(?<![\w-])(["']?)branches(-ignore)?\1\s*:/;
 
-const withoutComments = (text) =>
-  text
-    .split('\n')
-    .map((line) => line.replace(/(^|\s)#.*$/, '$1'))
-    .join('\n');
+function withoutComment(line) {
+  let quote = null;
+  for (let at = 0; at < line.length; at++) {
+    const char = line[at];
+    if (quote === '"' && char === '\\') at++;
+    else if (quote && char === quote) quote = null;
+    else if (!quote && (char === '"' || char === "'")) quote = char;
+    else if (!quote && char === '#' && (at === 0 || /\s/.test(line[at - 1]))) return line.slice(0, at);
+  }
+  return line;
+}
+
+const withoutComments = (text) => text.split('\n').map(withoutComment).join('\n');
 
 function flowValue(text, open) {
   let depth = 0;
+  let quote = null;
   for (let at = open; at < text.length; at++) {
-    if (text[at] === '{') depth++;
-    if (text[at] === '}' && --depth === 0) return text.slice(open, at + 1);
+    const char = text[at];
+    if (quote === '"' && char === '\\') {
+      at++;
+    } else if (quote) {
+      if (char === quote && quote === "'" && text[at + 1] === "'") at++;
+      else if (char === quote) quote = null;
+    } else if (char === '"' || char === "'") {
+      quote = char;
+    } else if (char === '{') {
+      depth++;
+    } else if (char === '}' && --depth === 0) {
+      return text.slice(open, at + 1);
+    }
   }
   return text.slice(open);
 }
