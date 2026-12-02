@@ -4337,6 +4337,63 @@ describe('PlacementRunner', () => {
       expect(new Set(port.pinged)).toEqual(new Set(['o-src', 'o-t1', 'o-t2']));
     });
 
+    it('keeps the PING clients of a step it guards when a move it verified is judged', async () => {
+      await start();
+      await runFor(MINUTE + 9 * MINUTE, PROJECTED);
+      expect((await stored()).state).toBe('verifying');
+      const first = (await store.getPlacementAction('action-1'))!;
+      await store.createPlacementAction(
+        {
+          ...first.action,
+          id: 'action-9',
+          connectionId: 'other',
+          clusterNodes: first.action.clusterNodes.map((nodeId) => `o-${nodeId}`),
+          state: 'proposed',
+        },
+        first.steps.map((step) => ({
+          ...step,
+          actionId: 'action-9',
+          sourceNodeId: `o-${step.sourceNodeId}`,
+          targetNodeId: `o-${step.targetNodeId}`,
+          ...(step.index === 0
+            ? {
+                state: 'running' as const,
+                endedAt: null,
+                job: { jobName: 'o-job', state: 'running' },
+              }
+            : { state: 'planned' as const, endedAt: null, job: null }),
+        })),
+      );
+      for (const [from, to] of [
+        ['proposed', 'approved'],
+        ['approved', 'running'],
+      ] as const) {
+        expect(
+          await store.transitionPlacementAction('action-9', [from], { state: to }),
+        ).not.toBeNull();
+      }
+      port.report = {
+        jobViews: [
+          { jobName: 'o-job', sourceNodeId: 'o-src', targetNodeId: 'o-t1', slotRange: '0-9' },
+        ],
+        finishedJobs: [],
+        failed: [],
+      };
+
+      await runFor(MINUTE + READ_MS, PROJECTED);
+
+      expect((await stored()).state).toBe('succeeded');
+      const moving = (await store.getPlacementAction('action-9'))!;
+      expect([moving.action.state, moving.steps[0].state]).toEqual(['running', 'running']);
+      expect(port.kept.at(-1)).toEqual(
+        expect.arrayContaining([
+          { connectionId: 'other', nodeId: 'o-src' },
+          { connectionId: 'other', nodeId: 'o-t1' },
+        ]),
+      );
+      expect(port.kept.at(-1)?.every((each) => each.connectionId === 'other')).toBe(true);
+    });
+
     it('keeps the PING clients of the nodes it verifies', async () => {
       await start();
       await one.guard();
