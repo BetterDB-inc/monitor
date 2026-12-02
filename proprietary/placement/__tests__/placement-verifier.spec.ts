@@ -513,6 +513,62 @@ describe('verifyMove', () => {
     expect(verdict.worse).toEqual([]);
   });
 
+  it('does not judge a target on one node CPU read while the other nodes covered the window', () => {
+    const { t1: _t1, ...others } = projected;
+    const samples = [
+      ...windowOf(others),
+      { at: 1_020_000, nodeCpu: { t1: 850_000 }, pingP50Ms: {} },
+    ];
+
+    const verdict = verifyMove(input({ samples }));
+
+    expect(verdict.verdict).toBe('inconclusive');
+    expect(verdict.worse).toEqual([]);
+  });
+
+  it('does not judge a node on one slow PING while the other nodes covered the window', () => {
+    const { t1: _t1, ...others } = pingBefore;
+    const samples = [
+      ...windowOf(projected, others),
+      { at: 1_020_000, nodeCpu: {}, pingP50Ms: { t1: 80 } },
+    ];
+
+    const verdict = verifyMove(input({ samples }));
+
+    expect(verdict.verdict).toBe('pass');
+    expect(verdict.worse).toEqual([]);
+  });
+
+  it('does not compare node CPU when a primary outside the move has no reading in the window', () => {
+    const verdict = verifyMove(
+      input({ samples: windowOf({ src: 500_000, t1: 375_000, t2: 375_000 }) }),
+    );
+
+    expect(verdict.verdict).toBe('inconclusive');
+    expect(verdict.reason).toBe('no_samples');
+    expect(verdict.worse).toEqual([]);
+  });
+
+  it('calls a move worse on PING when a node stopped answering and the latency limit is above the PING timeout', () => {
+    const verdict = verifyMove(
+      input({
+        settings: { ...settings, abortLatencyMs: 2_000 },
+        samples: windowOf(projected, { ...pingBefore, t1: null }),
+      }),
+    );
+
+    expect(verdict.verdict).toBe('worse');
+    expect(verdict.worse).toEqual([
+      {
+        nodeId: 't1',
+        rule: 'ping',
+        value: PLACEMENT_GUARD_PING_TIMEOUT_MS,
+        limit: 2_000,
+        failed: true,
+      },
+    ]);
+  });
+
   it('is inconclusive with no samples', () => {
     const verdict = verifyMove(input({ samples: [] }));
 
