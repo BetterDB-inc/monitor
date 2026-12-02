@@ -692,9 +692,11 @@ describe('PlacementProposer', () => {
     plans: () => RebalancePlan[],
     prefix: string,
     bytesPerKeyOf = async () => 50,
+    monitorId?: string,
   ) => {
     let ids = 0;
     return new PlacementProposer({
+      monitorId,
       store: t.store,
       plansOf: plans,
       triggerOf: () => over(),
@@ -770,6 +772,24 @@ describe('PlacementProposer', () => {
     ownPlan = plan('src', ['t2']);
     await a.proposeFor('seed');
     expect((await t.open()).map((action) => action.id)).toEqual(['a2']);
+  });
+
+  it('expires its own proposal after a restart once the source failed over', async () => {
+    const t = setup();
+    t.setSettings({ maxMigrationsPerHour: 2 });
+    await monitor(t, () => [plan()], 'a', undefined, 'monitor-1').proposeFor('seed');
+
+    const restarted = monitor(t, () => [plan('src-new')], 'b', undefined, 'monitor-1');
+    t.advance(30_000);
+    await restarted.proposeFor('seed');
+
+    expect((await t.store.getPlacementAction('a1'))?.action).toMatchObject({
+      state: 'expired',
+      message: 'No current plan includes these moves.',
+    });
+    expect((await t.open()).map((action) => [action.id, action.sourceShardId])).toEqual([
+      ['b1', 'src-new'],
+    ]);
   });
 });
 

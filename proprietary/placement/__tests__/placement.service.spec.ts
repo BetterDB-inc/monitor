@@ -152,6 +152,7 @@ async function setup(options: Setup = {}) {
     reject: jest.fn(),
     cancelAction: jest.fn(),
     setProposer: jest.fn(),
+    monitorId: 'monitor-1',
   };
   const activity = { record: jest.fn(async () => {}) };
   const env = { BETTERDB_SLOT_MIGRATION: 'true', STORAGE_TYPE: 'sqlite', ...options.env };
@@ -2716,7 +2717,12 @@ describe('PlacementService in Approve mode', () => {
     await tick();
 
     const [proposal] = await storage.listOpenPlacementActions();
-    expect(proposal).toMatchObject({ connectionId: 'seed', state: 'proposed', sourceShardId: 'a' });
+    expect(proposal).toMatchObject({
+      connectionId: 'seed',
+      state: 'proposed',
+      sourceShardId: 'a',
+      loadBefore: { monitorId: 'monitor-1' },
+    });
     expect(anomaly.bytesPerKeyOf).toHaveBeenCalledWith('seed', 'a');
     expect(anomaly.placementActionProposed).toHaveBeenCalledWith('seed', proposal);
 

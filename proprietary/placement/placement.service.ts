@@ -311,6 +311,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       budgetOf: (seedId) => this.runner.budgetOf(seedId),
       bytesPerKeyOf: (seedId, shardId) => this.anomaly.bytesPerKeyOf(seedId, shardId),
       knows: (seedId) => Boolean(this.registry.getConfig(seedId)),
+      monitorId: this.runner.monitorId,
       proposed: (action) => this.anomaly.placementActionProposed(action.connectionId, action),
       warn: (message) => this.logger.warn(message),
     });

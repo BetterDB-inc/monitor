@@ -67,7 +67,7 @@ import {
   guardTripMessage,
   guardUnlistedMessage,
   measuredBaselineMs,
-  pingBaselineMonitorOf,
+  monitorOfLoadBefore,
   PLACEMENT_GUARD_BASELINE_ROUNDS,
   PingWindow,
   PLACEMENT_GUARD_LOOP_DELAY_MS,
@@ -341,7 +341,7 @@ export class PlacementRunner implements SlotMoveFollower {
   private readonly warn: (message: string) => void;
   private readonly audit: (input: ActivityInput) => void;
   private readonly loopDelayMs: () => number | Promise<number>;
-  private readonly monitorId: string;
+  readonly monitorId: string;
   private readonly clock: () => number;
   private readonly onGuarded: (guarded: boolean) => void;
   private guardedNow = false;
@@ -1839,7 +1839,7 @@ export class PlacementRunner implements SlotMoveFollower {
     let allFast = true;
     const primaries = [step.sourceNodeId, step.targetNodeId];
     const ownBaseline =
-      this.started.has(id) || pingBaselineMonitorOf(entry.action.loadBefore) === this.monitorId;
+      this.started.has(id) || monitorOfLoadBefore(entry.action.loadBefore) === this.monitorId;
     const measured = (nodeId: string, read: number | null) => {
       const samples = since.measured.get(nodeId) ?? [];
       if (read !== null && samples.length < PLACEMENT_GUARD_BASELINE_ROUNDS) samples.push(read);

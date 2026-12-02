@@ -23,6 +23,7 @@ import {
   PLACEMENT_PROPOSAL_UNMATCHED,
   stepsOf,
 } from './placement-steps';
+import { monitorOfLoadBefore } from './placement-guard';
 
 export interface PlacementProposalPolicy {
   mode: PlacementMode;
@@ -51,6 +52,7 @@ export interface PlacementProposerDeps {
   budgetOf: (seedId: string) => Promise<{ jobsUsed: number; bytesUsed: number }>;
   bytesPerKeyOf: (seedId: string, shardId: string) => Promise<number | null>;
   knows: (seedId: string) => boolean;
+  monitorId?: string;
   proposed?: (action: PlacementAction, steps: PlacementStep[]) => void;
   now?: () => number;
   newId?: () => string;
@@ -149,13 +151,18 @@ export class PlacementProposer {
   private readonly now: () => number;
   private readonly newId: () => string;
   private readonly warn: (message: string) => void;
-  private readonly made = new Map<string, string>();
+  private readonly monitorId: string;
 
   constructor(private readonly deps: PlacementProposerDeps) {
     this.store = deps.store;
     this.now = deps.now ?? (() => Date.now());
     this.newId = deps.newId ?? (() => crypto.randomUUID());
     this.warn = deps.warn ?? (() => {});
+    this.monitorId = deps.monitorId ?? crypto.randomUUID();
+  }
+
+  private owns(action: PlacementAction): boolean {
+    return monitorOfLoadBefore(action.loadBefore) === this.monitorId;
   }
 
   async tick(): Promise<void> {
@@ -200,9 +207,6 @@ export class PlacementProposer {
         await this.expire(action, PLACEMENT_PROPOSAL_TIMED_OUT);
       } else open.push(action);
     }
-    for (const [id, madeFor] of this.made) {
-      if (madeFor === seedId && !open.some((action) => action.id === id)) this.made.delete(id);
-    }
     const policy = await this.deps.policyOf(seedId);
     if (
       policy.mode !== 'approve' ||
@@ -220,7 +224,7 @@ export class PlacementProposer {
           this.deps.triggerOf(seedId, plan.sourceShardId)?.state === 'over',
       );
     for (const action of [...open]) {
-      if (!this.made.has(action.id)) continue;
+      if (!this.owns(action)) continue;
       if (wanted.some((plan) => plan.sourceShardId === action.sourceShardId)) continue;
       if (await this.expire(action, PLACEMENT_PROPOSAL_UNMATCHED))
         open.splice(open.indexOf(action), 1);
@@ -231,7 +235,7 @@ export class PlacementProposer {
     for (const plan of wanted) {
       if (plan.execution?.available === false) continue;
       const existing = open.find((action) => action.sourceShardId === plan.sourceShardId);
-      if (existing && (!this.made.has(existing.id) || pickMoves(plan, plannedMovesOf(existing))))
+      if (existing && (!this.owns(existing) || pickMoves(plan, plannedMovesOf(existing))))
         continue;
       sent ??= await this.deps.budgetOf(seedId);
       held ??= await this.heldBy(open);
@@ -325,7 +329,7 @@ export class PlacementProposer {
       policyVersion: policy.version,
       gateDecisions: [],
       approvedBy: null,
-      loadBefore: null,
+      loadBefore: { monitorId: this.monitorId },
       loadProjected: source ? { projectedRatio: source.after.ratio } : null,
       loadMeasured: null,
       verdict: null,
@@ -342,16 +346,12 @@ export class PlacementProposer {
     };
     const created = await this.store.createPlacementActionIfNoneOpen(action, steps);
     if (!created) return null;
-    this.made.set(created.id, seedId);
     this.deps.proposed?.(created, steps);
     return steps;
   }
 
   private async expire(action: PlacementAction, message: string): Promise<boolean> {
-    const expired = await expirePlacementProposal(this.store, action.id, message, this.now());
-    if (!expired) return false;
-    this.made.delete(action.id);
-    return true;
+    return Boolean(await expirePlacementProposal(this.store, action.id, message, this.now()));
   }
 }
 
