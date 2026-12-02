@@ -1778,7 +1778,12 @@ export class PlacementRunner implements SlotMoveFollower {
     kept.push({
       at: now,
       nodeCpu: {},
-      pingP50Ms: Object.fromEntries(nodes.map((nodeId, index) => [nodeId, replies[index]])),
+      pingP50Ms: Object.fromEntries(
+        nodes.flatMap((nodeId, index) => {
+          const rtt = replies[index];
+          return rtt === 'no_slot' ? [] : [[nodeId, rtt]];
+        }),
+      ),
     });
     this.verifyPings.set(action.id, kept);
   }
@@ -2069,6 +2074,25 @@ export class PlacementRunner implements SlotMoveFollower {
     });
   }
 
+  private verifyingEntries(): Entry[] {
+    return [...this.cache].flatMap(([seedId, entries]) =>
+      this.removed.has(seedId)
+        ? []
+        : [...entries.values()].filter((entry) => entry.action.state === 'verifying'),
+    );
+  }
+
+  private verifiedPingNodes(
+    verifying: readonly Entry[],
+  ): { connectionId: string; nodeId: string }[] {
+    return verifying.flatMap((entry) =>
+      verifiedNodes(entry.steps).map((nodeId) => ({
+        connectionId: entry.action.connectionId,
+        nodeId,
+      })),
+    );
+  }
+
   private async guardOnce(): Promise<Promise<void>[]> {
     const now = this.now();
     const tick = this.clock();
@@ -2082,25 +2106,13 @@ export class PlacementRunner implements SlotMoveFollower {
       nodes.map((node) => ({ connectionId: entry.action.connectionId, nodeId: node.nodeId })),
     );
     this.pings.keepOnly(pinged.map(({ connectionId, nodeId }) => `${connectionId} ${nodeId}`));
-    const verifying = [...this.cache].flatMap(([seedId, entries]) =>
-      this.removed.has(seedId)
-        ? []
-        : [...entries.values()].filter((entry) => entry.action.state === 'verifying'),
-    );
+    const verifying = this.verifyingEntries();
     for (const actionId of [...this.verifyPings.keys()]) {
       if (!verifying.some((entry) => entry.action.id === actionId)) {
         this.verifyPings.delete(actionId);
       }
     }
-    this.port.keepPingClients([
-      ...pinged,
-      ...verifying.flatMap((entry) =>
-        verifiedNodes(entry.steps).map((nodeId) => ({
-          connectionId: entry.action.connectionId,
-          nodeId,
-        })),
-      ),
-    ]);
+    this.port.keepPingClients([...pinged, ...this.verifiedPingNodes(verifying)]);
     const unwatched = (actionId: string) =>
       !watched.some(({ entry }) => entry.action.id === actionId);
     for (const actionId of [...this.trips.keys()]) {
@@ -2120,7 +2132,9 @@ export class PlacementRunner implements SlotMoveFollower {
       ),
       Promise.all([...seeds].map((seedId) => this.readGuardSettings(seedId))),
     ]);
-    if (this.watchedSteps().length === 0) this.port.keepPingClients([]);
+    if (this.watchedSteps().length === 0) {
+      this.port.keepPingClients(this.verifiedPingNodes(this.verifyingEntries()));
+    }
     const lagged = (await this.loopDelayMs()) > PLACEMENT_GUARD_LOOP_DELAY_MS;
     if (this.stopped) return [];
     if (watched.length === 0) {

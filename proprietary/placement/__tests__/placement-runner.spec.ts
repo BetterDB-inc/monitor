@@ -4079,6 +4079,17 @@ describe('PlacementRunner', () => {
       });
     });
 
+    it('takes no PING sample while a full pool leaves no client, so the move is not judged worse', async () => {
+      await start();
+      port.pings.set('t1', 'no_slot');
+
+      await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+      const action = await stored();
+      expect(action.state).toBe('succeeded');
+      expect(action.verdict).toMatchObject({ verdict: 'pass', worse: [] });
+    });
+
     it('keeps the PING clients of the nodes it verifies', async () => {
       await start();
       await one.guard();
