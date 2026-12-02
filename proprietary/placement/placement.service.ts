@@ -831,8 +831,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   }
 
   recordFailure(request: PlacementRequest, failure: PlacementFailure): void {
-    const config = this.registry.getConfig(failure.connectionId);
-    const seedId = config?.membership?.seedId ?? failure.connectionId;
+    const seedId = this.clusterOf(failure.connectionId);
     this.record(request, {
       actor: request.actor,
       action: failure.action,
