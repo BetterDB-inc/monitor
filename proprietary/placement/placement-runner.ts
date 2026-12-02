@@ -88,6 +88,7 @@ import {
 import { NodeCpuHistory, nodeCpuBeforeOf } from './placement-node-cpu';
 import { verifyMove, type VerifyMoveSample } from './placement-verifier';
 import {
+  movedSlotsLayout,
   rollbackRefusal,
   rollbackStepsOf,
   type PlacementRollbackRefusal,
@@ -305,6 +306,8 @@ const ROLLBACK_END: Record<EndState, EndState> = {
 };
 const ROLLBACK_BLOCKED = 'The rollback could not move every range back within 30 minutes.';
 const NOTHING_TO_ROLL_BACK = 'No finished step to move back.';
+const ROLLBACK_SLOTS_MOVED = 'Some slots moved to another node since, so none were moved back.';
+const ROLLBACK_ALREADY_BACK = 'Every slot was back on its source already.';
 const ROLLBACK_DROPPED = 'A range could not be moved back.';
 const VERDICT_STATE: Record<PlacementVerdictKind, PlacementActionState> = {
   pass: 'succeeded',
@@ -1658,8 +1661,14 @@ export class PlacementRunner implements SlotMoveFollower {
       this.warn(`Could not read the cluster to roll back ${action.id}: ${errorText(err)}`);
       return entry;
     }
-    const steps = rollbackStepsOf(id, action, entry.steps, ownerIn(slots.nodes));
-    if (steps.length === 0) return this.end(entry, 'failed', NOTHING_TO_ROLL_BACK);
+    if (!entry.steps.some((step) => step.state === 'done')) {
+      return this.end(entry, 'failed', NOTHING_TO_ROLL_BACK);
+    }
+    const ownerOf = ownerIn(slots.nodes);
+    const layout = movedSlotsLayout(entry.steps, ownerOf);
+    if (layout === 'moved') return this.end(entry, 'failed', ROLLBACK_SLOTS_MOVED);
+    if (layout === 'back') return this.end(entry, 'rolled_back', ROLLBACK_ALREADY_BACK);
+    const steps = rollbackStepsOf(id, action, entry.steps, ownerOf);
     const rollback = rollbackActionOf(
       id,
       action,

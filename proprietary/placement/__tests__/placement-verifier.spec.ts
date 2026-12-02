@@ -521,6 +521,13 @@ describe('verifyMove', () => {
       expect(verdict.worse).toEqual([]);
     });
 
+    it('still judges the move when the node was unlisted in exactly half the window', () => {
+      const verdict = verifyMove(input({ samples: unlistedFor(5) }));
+
+      expect(verdict.verdict).toBe('worse');
+      expect(verdict.reason).toBeUndefined();
+    });
+
     it('does not count an unlisted round as a slow PING', () => {
       const verdict = verifyMove(input({ samples: unlistedFor(4) }));
 

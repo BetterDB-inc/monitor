@@ -76,6 +76,23 @@ export function rollbackStepsOf(
     }));
 }
 
+export type MovedSlotsLayout = 'on_targets' | 'moved' | 'back';
+
+export function movedSlotsLayout(
+  steps: readonly PlacementStep[],
+  ownerOf: (slot: number) => string | undefined,
+): MovedSlotsLayout {
+  const owners = steps
+    .filter((step) => step.state === 'done')
+    .flatMap((step) => slotsOf(step.ranges).map((slot) => ({ step, owner: ownerOf(slot) })));
+  if (
+    owners.some(({ step, owner }) => owner !== step.targetNodeId && owner !== step.sourceNodeId)
+  ) {
+    return 'moved';
+  }
+  return owners.some(({ step, owner }) => owner === step.targetNodeId) ? 'on_targets' : 'back';
+}
+
 export function rollbackRefusal(
   action: PlacementAction,
   steps: readonly PlacementStep[],
@@ -95,15 +112,9 @@ export function rollbackRefusal(
   if (action.endedAt === null || now - action.endedAt > PLACEMENT_ROLLBACK_WINDOW_MS) {
     return 'too_old';
   }
-  const owners = done.flatMap((step) =>
-    slotsOf(step.ranges).map((slot) => ({ step, owner: ownerOf(slot) })),
-  );
-  if (
-    owners.some(({ step, owner }) => owner !== step.targetNodeId && owner !== step.sourceNodeId)
-  ) {
-    return 'ranges_moved';
-  }
-  return owners.some(({ step, owner }) => owner === step.targetNodeId) ? null : 'state';
+  const layout = movedSlotsLayout(done, ownerOf);
+  if (layout === 'moved') return 'ranges_moved';
+  return layout === 'on_targets' ? null : 'state';
 }
 
 const verdictOf = (action: PlacementAction) =>
