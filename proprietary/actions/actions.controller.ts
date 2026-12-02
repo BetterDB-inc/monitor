@@ -1,0 +1,299 @@
+import {
+  BadRequestException,
+  Body,
+  HttpException,
+  Controller,
+  Get,
+  HttpCode,
+  HttpStatus,
+  Inject,
+  NotFoundException,
+  Optional,
+  Param,
+  Post,
+  Put,
+  Query,
+  Req,
+  UseGuards,
+} from '@nestjs/common';
+import { ApiHeader, ApiOperation } from '@nestjs/swagger';
+import {
+  ACTION_KINDS,
+  ACTION_MODES,
+  type Action,
+  type ActionKind,
+  type ActionKindStatus,
+  type ActionMode,
+  type ActionView,
+  type InboxItem,
+  type InboxPage,
+} from '@betterdb/shared';
+import { LicenseGuard, RequiresFeature, Feature } from '@proprietary/licenses';
+import { ConnectionId, CONNECTION_ID_HEADER } from '@app/common/decorators';
+import { WORKSPACE_CONFIG, type WorkspaceConfig } from '@app/auth/workspace-config';
+import type { RequestWithActor } from '@app/auth/guards/actor.guard';
+import { activityRecorded, markActivityRecorded } from '@app/activity/activity-actions';
+import { actionActor, type ActionRequest } from './action-actor';
+import { actionRefusal } from './action-http';
+import { InboxCursorInvalid } from './inbox-sources';
+import { ActionsService, REJECTED_REASON_MAX } from './actions.service';
+
+type HttpRequest = Pick<RequestWithActor, 'actor' | 'ip'>;
+
+const INBOX_LIMIT_MAX = 200;
+const INBOX_LIMIT_DEFAULT = 50;
+
+function parseInboxQuery(query: Record<string, unknown> | undefined) {
+  const { open, kind, cursor, limit } = query ?? {};
+  for (const [name, value] of Object.entries({ open, kind, cursor, limit })) {
+    if (value !== undefined && typeof value !== 'string') {
+      throw new BadRequestException(`${name} must be given once`);
+    }
+  }
+  if (open !== undefined && open !== 'true' && open !== 'false') {
+    throw new BadRequestException('open must be true or false');
+  }
+  let pageSize = INBOX_LIMIT_DEFAULT;
+  if (limit !== undefined && limit !== '') {
+    pageSize = /^\d+$/.test(limit as string) ? Number(limit) : NaN;
+    if (!Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > INBOX_LIMIT_MAX) {
+      throw new BadRequestException(`limit must be a whole number from 1 to ${INBOX_LIMIT_MAX}`);
+    }
+  }
+  const kinds =
+    typeof kind === 'string' && kind !== ''
+      ? kind
+          .split(',')
+          .map((each) => each.trim())
+          .filter(Boolean)
+      : undefined;
+  return {
+    open: open !== 'false',
+    kinds,
+    cursor: typeof cursor === 'string' && cursor !== '' ? cursor : undefined,
+    limit: pageSize,
+  };
+}
+
+function parseMode(body: unknown): ActionMode {
+  const mode =
+    typeof body === 'object' && body !== null ? (body as { mode?: unknown }).mode : undefined;
+  if (typeof mode !== 'string' || !ACTION_MODES.includes(mode as ActionMode)) {
+    throw new BadRequestException(`mode must be one of: ${ACTION_MODES.join(', ')}`);
+  }
+  return mode as ActionMode;
+}
+
+function parseKind(kind: string): ActionKind {
+  if (!ACTION_KINDS.includes(kind as ActionKind)) {
+    throw new BadRequestException(`kind must be one of: ${ACTION_KINDS.join(', ')}`);
+  }
+  return kind as ActionKind;
+}
+
+function bodyObject(body: unknown): Record<string, unknown> {
+  if (body === undefined || body === null) return {};
+  if (typeof body !== 'object' || Array.isArray(body)) {
+    throw new BadRequestException('The body must be a JSON object');
+  }
+  return body as Record<string, unknown>;
+}
+
+function parseApprove(body: unknown): { persist?: boolean } {
+  const { persist, ...rest } = bodyObject(body);
+  if (Object.keys(rest).length > 0) {
+    throw new BadRequestException(`Unknown field: ${Object.keys(rest)[0]}`);
+  }
+  if (persist !== undefined && typeof persist !== 'boolean') {
+    throw new BadRequestException('persist must be true or false');
+  }
+  return persist === undefined ? {} : { persist };
+}
+
+function parseReject(body: unknown): string | undefined {
+  const { reason, ...rest } = bodyObject(body);
+  if (Object.keys(rest).length > 0) {
+    throw new BadRequestException(`Unknown field: ${Object.keys(rest)[0]}`);
+  }
+  if (reason === undefined) return undefined;
+  if (typeof reason !== 'string' || reason.length > REJECTED_REASON_MAX) {
+    throw new BadRequestException(
+      `reason must be text of at most ${REJECTED_REASON_MAX} characters`,
+    );
+  }
+  return reason;
+}
+
+function withoutEmail<T extends Action>(action: T): T {
+  return action.approvedBy
+    ? { ...action, approvedBy: { ...action.approvedBy, email: null } }
+    : action;
+}
+
+export function shownTo<T extends Action>(request: Pick<RequestWithActor, 'actor'>, action: T): T {
+  if (request.actor?.role === 'admin' || !request.actor) return action;
+  return withoutEmail(action);
+}
+
+@Controller('actions')
+@UseGuards(LicenseGuard)
+@RequiresFeature(Feature.ANOMALY_DETECTION)
+export class ActionsController {
+  constructor(
+    private readonly actions: ActionsService,
+    @Optional() @Inject(WORKSPACE_CONFIG) private readonly workspace?: WorkspaceConfig,
+  ) {}
+
+  private requestOf(request: HttpRequest): ActionRequest {
+    return {
+      actor: actionActor(request, this.workspace),
+      ip: request.ip ?? '',
+      recorded: () => markActivityRecorded(request),
+    };
+  }
+
+  private async recording<T>(
+    request: HttpRequest,
+    input: { action: string; connectionId: string; targetType: string; targetId: string },
+    run: () => Promise<T>,
+  ): Promise<T> {
+    try {
+      return await run();
+    } catch (error) {
+      if (!activityRecorded(request)) {
+        this.actions.record(this.requestOf(request), {
+          ...input,
+          connectionId: this.actions.seedOf(input.connectionId),
+          statusCode: error instanceof HttpException ? error.getStatus() : 500,
+        });
+      }
+      throw error;
+    }
+  }
+
+  @Get('kinds')
+  @ApiOperation({ summary: 'Each kind of action with its mode and support on this connection' })
+  @ApiHeader({ name: CONNECTION_ID_HEADER, required: true, description: 'Connection ID' })
+  kinds(@ConnectionId({ required: true }) connectionId: string): Promise<ActionKindStatus[]> {
+    return this.actions.kinds(connectionId);
+  }
+
+  @Put('kinds/:kind/mode')
+  @ApiOperation({ summary: 'Set the mode of one kind of action' })
+  @ApiHeader({ name: CONNECTION_ID_HEADER, required: true, description: 'Connection ID' })
+  async setMode(
+    @ConnectionId({ required: true }) connectionId: string,
+    @Param('kind') kind: string,
+    @Body() body: unknown,
+    @Req() request: HttpRequest,
+  ): Promise<ActionKindStatus> {
+    const target = {
+      action: 'action.mode',
+      connectionId,
+      targetType: 'action_kind',
+      targetId: kind,
+    };
+    return this.recording(request, target, async () => {
+      const result = await this.actions.setMode(
+        connectionId,
+        parseKind(kind),
+        parseMode(body),
+        this.requestOf(request),
+      );
+      if ('status' in result) throw actionRefusal(result);
+      return result;
+    });
+  }
+
+  @Get('inbox')
+  @ApiOperation({ summary: 'Changes waiting for a decision, or decided ones, from every pipeline' })
+  @ApiHeader({ name: CONNECTION_ID_HEADER, required: true, description: 'Connection ID' })
+  async inbox(
+    @ConnectionId({ required: true }) connectionId: string,
+    @Query() query: Record<string, unknown>,
+    @Req() request: HttpRequest,
+  ): Promise<InboxPage> {
+    const parsed = parseInboxQuery(query);
+    try {
+      const page = await this.actions.inbox(connectionId, parsed);
+      return {
+        ...page,
+        items: page.items.map(
+          (item): InboxItem =>
+            item.action ? { ...item, action: shownTo(request, item.action) } : item,
+        ),
+      };
+    } catch (err) {
+      if (err instanceof InboxCursorInvalid) throw new BadRequestException(err.message);
+      throw err;
+    }
+  }
+
+  @Get(':id')
+  @ApiOperation({ summary: 'One action, with a fresh gate while it is open' })
+  @ApiHeader({ name: CONNECTION_ID_HEADER, required: true, description: 'Connection ID' })
+  async view(
+    @ConnectionId({ required: true }) connectionId: string,
+    @Param('id') id: string,
+    @Req() request: HttpRequest,
+  ): Promise<ActionView> {
+    const view = await this.actions.view(connectionId, id);
+    if (!view) throw new NotFoundException(`No action ${id} on this connection`);
+    return shownTo(request, view);
+  }
+
+  @Post(':id/approve')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Approve a proposed action; the runner starts it within seconds' })
+  @ApiHeader({ name: CONNECTION_ID_HEADER, required: true, description: 'Connection ID' })
+  async approve(
+    @ConnectionId({ required: true }) connectionId: string,
+    @Param('id') id: string,
+    @Body() body: unknown,
+    @Req() request: HttpRequest,
+  ): Promise<Action> {
+    const target = { action: 'action.approve', connectionId, targetType: 'action', targetId: id };
+    return this.recording(request, target, async () => {
+      const options = parseApprove(body);
+      const result = await this.actions.approve(connectionId, id, options, this.requestOf(request));
+      if (result.status !== 'approved') throw actionRefusal(result, id);
+      return result.action;
+    });
+  }
+
+  @Post(':id/reject')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Reject a proposed action' })
+  @ApiHeader({ name: CONNECTION_ID_HEADER, required: true, description: 'Connection ID' })
+  async reject(
+    @ConnectionId({ required: true }) connectionId: string,
+    @Param('id') id: string,
+    @Body() body: unknown,
+    @Req() request: HttpRequest,
+  ): Promise<Action> {
+    const target = { action: 'action.reject', connectionId, targetType: 'action', targetId: id };
+    return this.recording(request, target, async () => {
+      const reason = parseReject(body);
+      const result = await this.actions.reject(connectionId, id, reason, this.requestOf(request));
+      if (result.status !== 'rejected') throw actionRefusal(result, id);
+      return result.action;
+    });
+  }
+
+  @Post(':id/revert')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Undo a finished action by proposing and approving its revert' })
+  @ApiHeader({ name: CONNECTION_ID_HEADER, required: true, description: 'Connection ID' })
+  async revert(
+    @ConnectionId({ required: true }) connectionId: string,
+    @Param('id') id: string,
+    @Req() request: HttpRequest,
+  ): Promise<{ original: Action; revert: Action }> {
+    const target = { action: 'action.revert', connectionId, targetType: 'action', targetId: id };
+    return this.recording(request, target, async () => {
+      const result = await this.actions.revert(connectionId, id, this.requestOf(request));
+      if (result.status !== 'reverting') throw actionRefusal(result, id);
+      return { original: result.original, revert: result.revert };
+    });
+  }
+}

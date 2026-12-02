@@ -50,6 +50,7 @@ let InferenceLatencyProModule: any = null;
 let ScalingReadinessProModule: any = null;
 let KvCacheModule: any = null;
 let CacheProposalsModule: any = null;
+let ActionsModule: any = null;
 let MemoryProposalsModule: any = null;
 let AgentModule: any = null;
 let SelfHostedAgentModule: any = null;
@@ -141,6 +142,14 @@ try {
   const cacheProposalsModule = require('../../../proprietary/cache-proposals/cache-proposals.module');
   CacheProposalsModule = cacheProposalsModule.CacheProposalsModule;
   console.log('[CacheProposals] Proprietary module loaded');
+} catch {
+  // Proprietary module not available
+}
+
+try {
+  const actionsModule = require('../../../proprietary/actions/actions.module');
+  ActionsModule = actionsModule.ActionsModule;
+  console.log('[Actions] Proprietary module loaded');
 } catch {
   // Proprietary module not available
 }
@@ -263,6 +272,7 @@ const proprietaryImports = [
   ScalingReadinessProModule,
   KvCacheModule,
   CacheProposalsModule,
+  ActionsModule,
   MemoryProposalsModule,
   AiModule,
   AgentModule,

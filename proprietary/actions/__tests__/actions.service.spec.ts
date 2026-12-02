@@ -1,0 +1,538 @@
+import {
+  ACTION_REVERT_WINDOW_MS,
+  defaultPlacementSettings,
+  type Action,
+  type PlacementAction,
+} from '@betterdb/shared';
+import { PlacementModeError } from '../../placement/placement.service';
+import { newAction } from '../actions.service';
+import {
+  adminRequest,
+  draft,
+  fakeHandler,
+  kit,
+  placementStatus,
+  type Kit,
+} from './action-test-kit';
+
+async function propose(k: Kit, findingKey = 'config:p', overrides: Partial<Action> = {}) {
+  const action = {
+    ...newAction('seed', 'config_set', draft(findingKey), 'approve', 1_000),
+    ...overrides,
+  };
+  const stored = await k.storage.createActionIfNoneOpen(action);
+  if (!stored) throw new Error('not stored');
+  return stored;
+}
+
+async function finished(k: Kit, state: 'succeeded' | 'failed' = 'succeeded', endedAt = Date.now()) {
+  const action = await propose(k);
+  await k.storage.transitionAction(action.id, ['proposed'], { state: 'approved' });
+  await k.storage.transitionAction(action.id, ['approved'], { state: 'running', startedAt: 1 });
+  return (await k.storage.transitionAction(action.id, ['running'], {
+    state,
+    endedAt,
+    result: {
+      verified: state === 'succeeded',
+      warnings: [],
+      nodes: [
+        {
+          nodeId: 'n1',
+          address: '10.0.0.1:6379',
+          status: 'done',
+          message: null,
+          before: 'no',
+          after: 'yes',
+          at: 1,
+        },
+      ],
+    },
+  })) as Action;
+}
+
+describe('ActionsService', () => {
+  describe('modes', () => {
+    it('defaults a native kind to Recommend and lists kinds in order', async () => {
+      const k = await kit([fakeHandler('migration_cancel'), fakeHandler('config_set')]);
+      const kinds = await k.service.kinds('seed');
+      expect(kinds.map((each) => each.kind)).toEqual([
+        'slot_move',
+        'migration_cancel',
+        'config_set',
+      ]);
+      expect(kinds[1]).toMatchObject({
+        mode: 'recommend',
+        effectiveMode: 'recommend',
+        backedBy: 'actions',
+        selectableModes: ['observe', 'recommend', 'approve'],
+        settingsLink: null,
+      });
+    });
+
+    it('reads and writes slot_move through placement', async () => {
+      const k = await kit();
+      k.placement.getStatus.mockResolvedValue(
+        placementStatus({ mode: 'approve', effectiveMode: 'approve' }),
+      );
+      const [slotMove] = await k.service.kinds('seed');
+      expect(slotMove).toMatchObject({
+        kind: 'slot_move',
+        backedBy: 'placement',
+        mode: 'approve',
+        settingsLink: '/cluster',
+        support: { maxMode: 'approve' },
+      });
+      await k.service.setMode('seed', 'slot_move', 'observe', adminRequest());
+      expect(k.placement.setMode).toHaveBeenCalledWith('seed', 'observe');
+      expect(await k.storage.getActionModes('seed')).toEqual([]);
+    });
+
+    it('maps a placement refusal to a mode refusal', async () => {
+      const k = await kit();
+      k.placement.setMode.mockRejectedValueOnce(
+        new PlacementModeError('Needs durable storage', 'memory_storage'),
+      );
+      expect(await k.service.setMode('seed', 'slot_move', 'approve', adminRequest())).toEqual({
+        status: 'mode_unavailable',
+        blockedBy: 'memory_storage',
+        detail: 'Needs durable storage',
+      });
+    });
+
+    it('refuses Auto on a native kind and a mode above what support allows', async () => {
+      const k = await kit();
+      expect(await k.service.setMode('seed', 'config_set', 'auto', adminRequest())).toEqual({
+        status: 'bad_mode',
+        message: 'Auto is not available for this kind yet.',
+      });
+      k.handlers[0].support.mockResolvedValue({
+        issues: [{ reason: 'flag_off', detail: 'Set the flag.' }],
+        maxMode: 'recommend',
+      });
+      expect(await k.service.setMode('seed', 'config_set', 'approve', adminRequest())).toEqual({
+        status: 'mode_unavailable',
+        blockedBy: 'flag_off',
+        detail: 'Set the flag.',
+      });
+      expect(await k.storage.getActionModes('seed')).toEqual([]);
+    });
+
+    it('stores a mode, records it, and expires proposals when set to Observe', async () => {
+      const k = await kit();
+      const request = adminRequest();
+      const proposed = await propose(k);
+      expect(await k.service.setMode('seed', 'config_set', 'approve', request)).toMatchObject({
+        mode: 'approve',
+        effectiveMode: 'approve',
+      });
+      expect((await k.storage.getAction(proposed.id))?.state).toBe('proposed');
+      await k.service.setMode('seed', 'config_set', 'observe', request);
+      expect(await k.storage.getAction(proposed.id)).toMatchObject({
+        state: 'expired',
+        message: 'The mode was set to Observe.',
+      });
+      expect(k.activity.record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'action.mode',
+          targetType: 'action_kind',
+          targetId: 'config_set',
+          statusCode: 200,
+        }),
+      );
+      expect(request.recorded).toHaveBeenCalled();
+    });
+
+    it('leaves approved actions alone when the mode is lowered', async () => {
+      const k = await kit();
+      const action = await propose(k);
+      await k.storage.transitionAction(action.id, ['proposed'], { state: 'approved' });
+      await k.service.setMode('seed', 'config_set', 'observe', adminRequest());
+      expect((await k.storage.getAction(action.id))?.state).toBe('approved');
+    });
+  });
+
+  describe('approve', () => {
+    it('approves a proposal that passes the gate, folding in the options', async () => {
+      const handler = fakeHandler('config_set', {
+        withApproval: (action, options) =>
+          ({ ...(action.payload as object), persist: options.persist }) as Action['payload'],
+      });
+      const k = await kit([handler]);
+      await k.storage.saveActionMode('seed', 'config_set', 'approve', 1);
+      const action = await propose(k);
+      const result = await k.service.approve('seed', action.id, { persist: true }, adminRequest());
+      expect(result).toMatchObject({
+        status: 'approved',
+        action: {
+          state: 'approved',
+          approvedBy: { source: 'ui', userId: 'u1', email: 'admin@example.com' },
+          payload: { persist: true },
+        },
+      });
+      expect(result.status === 'approved' && result.action.gateDecisions).toHaveLength(1);
+      expect(k.activity.record).toHaveBeenCalledWith(
+        expect.objectContaining({ action: 'action.approve', statusCode: 200, targetId: action.id }),
+      );
+    });
+
+    it('answers not found for a missing action or one on another connection', async () => {
+      const k = await kit();
+      const action = await propose(k);
+      expect(await k.service.approve('other', action.id, {}, adminRequest())).toEqual({
+        status: 'not_found',
+      });
+      expect(await k.service.approve('seed', 'act:missing', {}, adminRequest())).toEqual({
+        status: 'not_found',
+      });
+      expect(k.activity.record).toHaveBeenLastCalledWith(
+        expect.objectContaining({ statusCode: 404 }),
+      );
+    });
+
+    it('refuses an action that is not proposed', async () => {
+      const k = await kit();
+      const action = await propose(k);
+      await k.storage.transitionAction(action.id, ['proposed'], { state: 'rejected' });
+      expect(await k.service.approve('seed', action.id, {}, adminRequest())).toEqual({
+        status: 'not_proposed',
+        state: 'rejected',
+      });
+    });
+
+    it('refuses in Recommend mode, keeps it proposed and appends the gate', async () => {
+      const k = await kit();
+      const action = await propose(k);
+      const result = await k.service.approve('seed', action.id, {}, adminRequest());
+      expect(result).toMatchObject({ status: 'blocked', blockedBy: 'mode' });
+      const stored = await k.storage.getAction(action.id);
+      expect(stored?.state).toBe('proposed');
+      expect(stored?.gateDecisions).toHaveLength(1);
+      expect(k.activity.record).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 403 }));
+    });
+
+    it('refuses with the blockers when a node is locked', async () => {
+      const k = await kit();
+      await k.storage.saveActionMode('seed', 'config_set', 'approve', 1);
+      const other = await propose(k, 'other', { nodeIds: ['n2'] });
+      await k.storage.transitionAction(other.id, ['proposed'], { state: 'approved' });
+      await k.storage.transitionAction(other.id, ['approved'], { state: 'running', startedAt: 1 });
+      const action = await propose(k);
+      const result = await k.service.approve('seed', action.id, {}, adminRequest());
+      expect(result).toMatchObject({
+        status: 'blocked',
+        blockedBy: 'node_locked',
+        blockers: [expect.objectContaining({ kind: 'node_locked', nodeId: 'n2' })],
+      });
+    });
+
+    it('expires a proposal whose finding is gone', async () => {
+      const k = await kit();
+      await k.storage.saveActionMode('seed', 'config_set', 'approve', 1);
+      k.handlers[0].validate.mockResolvedValue([{ kind: 'stale', detail: 'The hazard is gone.' }]);
+      const action = await propose(k);
+      expect(await k.service.approve('seed', action.id, {}, adminRequest())).toEqual({
+        status: 'stale',
+        message: 'The hazard is gone.',
+      });
+      expect(await k.storage.getAction(action.id)).toMatchObject({
+        state: 'expired',
+        message: 'The hazard is gone.',
+      });
+    });
+
+    it('applies the sign-in rule per kind', async () => {
+      const k = await kit([fakeHandler('config_set'), fakeHandler('migration_cancel')]);
+      k.support.signIn.mockReturnValue(false);
+      await k.storage.saveActionMode('seed', 'config_set', 'approve', 1);
+      await k.storage.saveActionMode('seed', 'migration_cancel', 'approve', 1);
+      const config = await propose(k);
+      expect(await k.service.approve('seed', config.id, {}, adminRequest())).toMatchObject({
+        status: 'blocked',
+        blockedBy: 'no_sign_in',
+      });
+      const cancel = await k.storage.createActionIfNoneOpen(
+        newAction(
+          'seed',
+          'migration_cancel',
+          {
+            ...draft('stuck:n1:j'),
+            payload: { sourceNodeId: 'n1', sourceAddress: 'a', jobNames: ['j'], slotRanges: [] },
+          },
+          'approve',
+          1,
+        ),
+      );
+      expect((await k.service.approve('seed', cancel!.id, {}, adminRequest())).status).toBe(
+        'approved',
+      );
+      k.support.anonymousApproveAllowed.mockReturnValue(false);
+      const again = await k.storage.createActionIfNoneOpen(
+        newAction(
+          'seed',
+          'migration_cancel',
+          {
+            ...draft('stuck:n9:j'),
+            payload: { sourceNodeId: 'n9', sourceAddress: 'a', jobNames: ['j'], slotRanges: [] },
+          },
+          'approve',
+          1,
+        ),
+      );
+      expect((await k.service.approve('seed', again!.id, {}, adminRequest())).status).toBe(
+        'blocked',
+      );
+    });
+  });
+
+  describe('reject', () => {
+    it('rejects with a trimmed reason, and refuses one that is not proposed', async () => {
+      const k = await kit();
+      const action = await propose(k);
+      const result = await k.service.reject(
+        'seed',
+        action.id,
+        `  ${'x'.repeat(600)}  `,
+        adminRequest(),
+      );
+      expect(result).toMatchObject({
+        status: 'rejected',
+        action: { state: 'rejected', message: 'Rejected.' },
+      });
+      expect(result.status === 'rejected' && result.action.rejectedReason).toHaveLength(500);
+      expect(await k.service.reject('seed', action.id, undefined, adminRequest())).toEqual({
+        status: 'not_proposed',
+        state: 'rejected',
+      });
+      expect(k.activity.record).toHaveBeenCalledWith(
+        expect.objectContaining({ action: 'action.reject', statusCode: 409 }),
+      );
+    });
+  });
+
+  describe('revert', () => {
+    function revertible(k: Kit) {
+      k.handlers[0].revert.mockImplementation((action: Action) =>
+        draft(`revert:${action.id}`, { nodeIds: ['n1'] }),
+      );
+    }
+
+    it('creates and approves a revert, and marks the original', async () => {
+      const k = await kit();
+      revertible(k);
+      await k.storage.saveActionMode('seed', 'config_set', 'approve', 1);
+      const original = await finished(k);
+      const result = await k.service.revert('seed', original.id, adminRequest());
+      expect(result).toMatchObject({
+        status: 'reverting',
+        revert: { state: 'approved', revertOf: original.id },
+        original: { id: original.id },
+      });
+      const revertId = result.status === 'reverting' ? result.revert.id : '';
+      expect((await k.storage.getAction(original.id))?.revertedBy).toBe(revertId);
+      expect(k.activity.record).toHaveBeenCalledWith(
+        expect.objectContaining({ action: 'action.revert', statusCode: 200 }),
+      );
+    });
+
+    it('leaves the revert proposed and says why when the gate refuses it', async () => {
+      const k = await kit();
+      revertible(k);
+      const original = await finished(k);
+      const result = await k.service.revert('seed', original.id, adminRequest());
+      expect(result).toMatchObject({
+        status: 'blocked',
+        blockedBy: 'mode',
+        revert: { state: 'proposed' },
+      });
+    });
+
+    it.each<[string, (k: Kit) => Promise<Action>, string]>([
+      ['still open', (k) => propose(k), 'Only a finished action can be reverted.'],
+      [
+        'past the window',
+        (k) => finished(k, 'succeeded', Date.now() - ACTION_REVERT_WINDOW_MS - 1),
+        'The revert window of 24 hours has passed.',
+      ],
+      [
+        'already reverted',
+        async (k) => {
+          const action = await finished(k);
+          return (await k.storage.transitionAction(action.id, ['succeeded'], {
+            state: 'succeeded',
+            revertedBy: 'act:x',
+          })) as Action;
+        },
+        'This action was already reverted.',
+      ],
+      [
+        'a revert itself',
+        async (k) => {
+          const action = await finished(k);
+          await k.storage.transitionAction(action.id, ['succeeded'], { state: 'succeeded' });
+          const stored = (await k.storage.getAction(action.id)) as Action;
+          (k.storage as unknown as { actions: Map<string, Action> }).actions.set(action.id, {
+            ...stored,
+            revertOf: 'act:0',
+          });
+          return { ...stored, revertOf: 'act:0' };
+        },
+        'A revert cannot itself be reverted.',
+      ],
+    ])('refuses to revert an action %s', async (_name, make, why) => {
+      const k = await kit();
+      revertible(k);
+      const action = await make(k);
+      expect(await k.service.revert('seed', action.id, adminRequest())).toEqual({
+        status: 'cannot_revert',
+        why,
+      });
+    });
+
+    it('refuses a kind that cannot be undone', async () => {
+      const k = await kit();
+      const action = await finished(k);
+      expect(await k.service.revert('seed', action.id, adminRequest())).toEqual({
+        status: 'cannot_revert',
+        why: 'This kind of action cannot be undone.',
+      });
+    });
+
+    it('marks revertible views', async () => {
+      const k = await kit();
+      revertible(k);
+      const action = await finished(k, 'failed');
+      expect(k.service.viewOf(action, null).revertible).toBe(true);
+      expect(k.service.viewOf({ ...action, revertedBy: 'act:x' }, null).revertible).toBe(false);
+    });
+  });
+
+  describe('inbox', () => {
+    function placementAction(
+      id: string,
+      createdAt: number,
+      overrides: Partial<PlacementAction> = {},
+    ): PlacementAction {
+      return {
+        id,
+        connectionId: 'seed',
+        clusterNodes: ['p1'],
+        kind: 'spread',
+        state: 'proposed',
+        modeAtCreation: 'approve',
+        plan: null,
+        settingsSnapshot: defaultPlacementSettings(),
+        policyVersion: 1,
+        gateDecisions: [],
+        approvedBy: null,
+        proposedBy: 'm',
+        loadBefore: null,
+        loadProjected: null,
+        loadMeasured: null,
+        verdict: null,
+        sourceShardId: 'abcdef1234567890',
+        rollbackOf: null,
+        rolledBackBy: null,
+        createdAt,
+        approvedAt: null,
+        startedAt: null,
+        endedAt: null,
+        verifiedAt: null,
+        anomalyEventIds: [],
+        message: 'Shard is hot.',
+        ...overrides,
+      };
+    }
+
+    async function seeded() {
+      const k = await kit();
+      await propose(k, 'a', { createdAt: 300 });
+      const closed = await propose(k, 'b', { createdAt: 100 });
+      await k.storage.transitionAction(closed.id, ['proposed'], { state: 'rejected' });
+      await k.storage.createPlacementAction(placementAction('11111111-p', 200), []);
+      await k.storage.createPlacementAction(
+        placementAction('22222222-p', 50, { state: 'expired', endedAt: 60 }),
+        [],
+      );
+      await k.storage.createPlacementAction(
+        placementAction('33333333-r', 10, { kind: 'rollback' }),
+        [],
+      );
+      await k.storage.createCacheProposal({
+        id: 'cp1',
+        connection_id: 'seed',
+        cache_name: 'faq',
+        cache_type: 'semantic_cache',
+        proposal_type: 'threshold_adjust',
+        proposal_payload: { category: null, current_threshold: 0.1, new_threshold: 0.2 },
+        reasoning: 'Hit rate is low.',
+        proposed_at: 250,
+        expires_at: 10_000_000_000_000,
+      });
+      return k;
+    }
+
+    it('merges open items oldest first, with the open count', async () => {
+      const k = await seeded();
+      const page = await k.service.inbox('seed', { open: true, limit: 50 });
+      expect(page.items.map((item) => [item.source, item.kind])).toEqual([
+        ['placement', 'slot_move'],
+        ['cache_proposal', 'cache_threshold_adjust'],
+        ['action', 'config_set'],
+      ]);
+      expect(page.openCount).toBe(3);
+      expect(page.items[0]).toMatchObject({
+        title: 'Move slots off shard abcdef12',
+        reason: 'Shard is hot.',
+        decidable: false,
+        link: '/cluster',
+      });
+      expect(page.items[1]).toMatchObject({
+        kindLabel: 'Cache threshold',
+        link: '/cache-proposals',
+        reason: 'Hit rate is low.',
+      });
+      expect(page.items[2]).toMatchObject({
+        decidable: true,
+        action: { revertible: false, gate: null },
+      });
+      expect(page.items[2].link).toBe(`/actions?id=${encodeURIComponent(page.items[2].sourceId)}`);
+    });
+
+    it('lists closed items newest first and filters by kind', async () => {
+      const k = await seeded();
+      const page = await k.service.inbox('seed', { open: false, limit: 50 });
+      expect(page.items.map((item) => [item.source, item.state])).toEqual([
+        ['action', 'rejected'],
+        ['placement', 'expired'],
+      ]);
+      expect(page.openCount).toBe(3);
+      const slotMoves = await k.service.inbox('seed', {
+        open: true,
+        kinds: ['slot_move'],
+        limit: 50,
+      });
+      expect(slotMoves.items.map((item) => item.kind)).toEqual(['slot_move']);
+      expect(slotMoves.openCount).toBe(3);
+    });
+
+    it('pages with a cursor', async () => {
+      const k = await seeded();
+      const first = await k.service.inbox('seed', { open: true, limit: 2 });
+      expect(first.items).toHaveLength(2);
+      const second = await k.service.inbox('seed', {
+        open: true,
+        limit: 2,
+        cursor: first.nextCursor!,
+      });
+      expect(second.items.map((item) => item.source)).toEqual(['action']);
+      expect(second.nextCursor).toBeNull();
+    });
+
+    it('leaves out sources the licence does not cover', async () => {
+      const k = await seeded();
+      k.license.hasFeature.mockReturnValue(false);
+      const page = await k.service.inbox('seed', { open: true, limit: 50 });
+      expect(page.items.map((item) => item.source)).toEqual(['action']);
+    });
+  });
+});

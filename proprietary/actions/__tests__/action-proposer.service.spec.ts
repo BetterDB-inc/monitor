@@ -1,0 +1,121 @@
+import { ACTION_PROPOSAL_TTL_MS } from '@betterdb/shared';
+import { ActionProposerService } from '../action-proposer.service';
+import { draft, kit, type Kit } from './action-test-kit';
+
+function proposer(k: Kit, connections = [{ id: 'seed', isConnected: true }]) {
+  return new ActionProposerService(k.storage, k.service, { list: () => connections });
+}
+
+async function stored(k: Kit) {
+  return (await k.storage.listActions('seed', {})).items;
+}
+
+describe('ActionProposerService', () => {
+  it('proposes once per finding, with the effective mode', async () => {
+    const k = await kit();
+    k.handlers[0].discover.mockResolvedValue([draft('config:p')]);
+    const run = proposer(k);
+    await run.tick(1_000);
+    await run.tick(2_000);
+    const actions = await stored(k);
+    expect(actions).toHaveLength(1);
+    expect(actions[0]).toMatchObject({
+      state: 'proposed',
+      proposedBy: 'system',
+      modeAtCreation: 'recommend',
+      findingKey: 'config:p',
+      gateDecisions: [],
+      expiresAt: 1_000 + ACTION_PROPOSAL_TTL_MS,
+    });
+    expect(actions[0].id).toMatch(/^act:[0-9a-f-]{36}$/);
+  });
+
+  it('expires a proposal when its finding disappears, but not when discover throws', async () => {
+    const k = await kit();
+    k.handlers[0].discover.mockResolvedValue([draft('config:p')]);
+    const run = proposer(k);
+    await run.tick(1_000);
+    k.handlers[0].discover.mockRejectedValue(new Error('down'));
+    await run.tick(2_000);
+    expect((await stored(k))[0].state).toBe('proposed');
+    k.handlers[0].discover.mockResolvedValue([]);
+    await run.tick(3_000);
+    expect((await stored(k))[0]).toMatchObject({
+      state: 'expired',
+      message: 'The problem is no longer present.',
+    });
+  });
+
+  it('expires a proposal nobody decided in time', async () => {
+    const k = await kit();
+    k.handlers[0].discover.mockResolvedValue([draft('config:p')]);
+    const run = proposer(k);
+    await run.tick(1_000);
+    await run.tick(1_000 + ACTION_PROPOSAL_TTL_MS);
+    const actions = await stored(k);
+    expect(actions.find((each) => each.state === 'expired')?.message).toBe(
+      'Nobody decided in time.',
+    );
+  });
+
+  it('does not propose a finding again within 7 days of a rejection', async () => {
+    const k = await kit();
+    k.handlers[0].discover.mockResolvedValue([draft('config:p')]);
+    const run = proposer(k);
+    const now = Date.now();
+    await run.tick(now);
+    const [first] = await stored(k);
+    await k.storage.transitionAction(first.id, ['proposed'], { state: 'rejected' });
+    await run.tick(now + 1_000);
+    expect(await stored(k)).toHaveLength(1);
+    await run.tick(now + 8 * 24 * 60 * 60_000);
+    expect((await stored(k)).filter((each) => each.state === 'proposed')).toHaveLength(1);
+  });
+
+  it('keeps a pending revert when the finding is not among the drafts', async () => {
+    const k = await kit();
+    const revert = await k.storage.createActionIfNoneOpen({
+      ...(await import('../actions.service')).newAction(
+        'seed',
+        'config_set',
+        draft('revert:act:0'),
+        'approve',
+        1_000,
+        'act:0',
+      ),
+    });
+    await proposer(k).tick(2_000);
+    expect((await k.storage.getAction(revert!.id))?.state).toBe('proposed');
+  });
+
+  it('skips a kind in Observe', async () => {
+    const k = await kit();
+    await k.storage.saveActionMode('seed', 'config_set', 'observe', 1);
+    k.handlers[0].discover.mockResolvedValue([draft('config:p')]);
+    await proposer(k).tick();
+    expect(k.handlers[0].discover).not.toHaveBeenCalled();
+    expect(await stored(k)).toEqual([]);
+  });
+
+  it('skips everything without the licence feature', async () => {
+    const k = await kit();
+    k.license.hasFeature.mockReturnValue(false);
+    k.handlers[0].discover.mockResolvedValue([draft('config:p')]);
+    await proposer(k).tick();
+    expect(k.handlers[0].discover).not.toHaveBeenCalled();
+  });
+
+  it('looks only at live seed connections, and one failing kind does not stop the others', async () => {
+    const k = await kit();
+    k.cluster.seedOf.mockImplementation((id: string) => (id === 'member' ? 'seed' : id));
+    k.handlers[0].support.mockRejectedValueOnce(new Error('boom'));
+    k.handlers[0].discover.mockResolvedValue([draft('config:p')]);
+    await proposer(k, [
+      { id: 'member', isConnected: true },
+      { id: 'down', isConnected: false },
+      { id: 'seed', isConnected: true },
+      { id: 'other', isConnected: true },
+    ]).tick();
+    expect(k.handlers[0].discover.mock.calls.map(([id]) => id)).toEqual(['other']);
+  });
+});

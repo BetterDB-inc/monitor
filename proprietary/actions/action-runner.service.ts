@@ -1,0 +1,196 @@
+import {
+  Inject,
+  Injectable,
+  Logger,
+  Optional,
+  type OnModuleDestroy,
+  type OnModuleInit,
+} from '@nestjs/common';
+import {
+  ACTION_APPROVED_TTL_MS,
+  ACTION_RUNNING_STALE_MS,
+  type Action,
+  type ActionNodeResult,
+  type ActionResult,
+} from '@betterdb/shared';
+import type { StoragePort } from '@app/common/interfaces/storage-port.interface';
+import { ActivityService } from '@app/activity/activity.service';
+import { SYSTEM_ACTIONS_ACTOR } from './action-actor';
+import { ActionsService } from './actions.service';
+
+export const ACTION_RUN_EVERY_MS = 5_000;
+export const ACTION_FREE_LOCKS_EVERY_MS = 60_000;
+export const ACTION_MESSAGE_MAX = 500;
+
+function errorText(err: unknown): string {
+  return (err instanceof Error ? err.message : String(err)).slice(0, ACTION_MESSAGE_MAX);
+}
+
+function endMessage(result: ActionResult): string {
+  if (result.verified) return 'Done and verified.';
+  const failed = result.nodes.find((node) => node.status !== 'done' && node.status !== 'skipped');
+  if (failed)
+    return `${failed.address}: ${failed.message ?? failed.status}`.slice(0, ACTION_MESSAGE_MAX);
+  return 'The change could not be verified.';
+}
+
+@Injectable()
+export class ActionRunnerService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(ActionRunnerService.name);
+  private timer: NodeJS.Timeout | null = null;
+  private ticking: Promise<void> | null = null;
+  private freedAt = 0;
+  private readonly runningHere = new Set<string>();
+
+  constructor(
+    @Inject('STORAGE_CLIENT') private readonly storage: StoragePort,
+    private readonly actions: ActionsService,
+    @Optional() private readonly activity?: ActivityService,
+  ) {}
+
+  onModuleInit(): void {
+    if (process.env.NODE_ENV === 'test') return;
+    this.timer = setInterval(() => void this.tick(), ACTION_RUN_EVERY_MS);
+    this.timer.unref?.();
+  }
+
+  onModuleDestroy(): void {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+  }
+
+  tick(now: number = Date.now()): Promise<void> {
+    if (this.ticking) return this.ticking;
+    const ticking = this.tickOnce(now)
+      .catch((err: unknown) => this.logger.warn(`Action runner tick failed: ${errorText(err)}`))
+      .finally(() => {
+        this.ticking = null;
+      });
+    this.ticking = ticking;
+    return ticking;
+  }
+
+  private async tickOnce(now: number): Promise<void> {
+    if (now - this.freedAt >= ACTION_FREE_LOCKS_EVERY_MS) {
+      this.freedAt = now;
+      await this.storage.freeOrphanedActionLocks().catch((err: unknown) => {
+        this.logger.warn(`Could not free orphaned action locks: ${errorText(err)}`);
+      });
+    }
+    const open = await this.storage.listOpenActions();
+    for (const action of open) {
+      if (
+        action.state === 'running' &&
+        !this.runningHere.has(action.id) &&
+        (action.startedAt ?? 0) < now - ACTION_RUNNING_STALE_MS
+      ) {
+        await this.recover(action);
+      }
+    }
+    const approved = open
+      .filter((action) => action.state === 'approved')
+      .sort((a, b) => (a.approvedAt ?? a.createdAt) - (b.approvedAt ?? b.createdAt));
+    for (const action of approved) {
+      if (await this.tryRun(action, now)) return;
+    }
+  }
+
+  private async recover(action: Action): Promise<void> {
+    const handler = this.actions.handler(action.kind);
+    const blockers = handler ? await handler.validate(action).catch(() => null) : null;
+    const inPlace = blockers?.some((blocker) => blocker.kind === 'stale') === true;
+    const ended = await this.storage.transitionAction(action.id, ['running'], {
+      state: inPlace ? 'succeeded' : 'failed',
+      message: inPlace
+        ? 'Finished after a restart; the change is in place.'
+        : 'Interrupted by a restart; the change is not fully in place.',
+    });
+    if (ended) this.recordEnd(ended);
+  }
+
+  private async tryRun(action: Action, now: number): Promise<boolean> {
+    const handler = this.actions.handler(action.kind);
+    if (!handler) return false;
+    if ((action.approvedAt ?? action.createdAt) < now - ACTION_APPROVED_TTL_MS) {
+      const last = action.gateDecisions[action.gateDecisions.length - 1];
+      await this.storage.transitionAction(action.id, ['approved'], {
+        state: 'blocked',
+        message: last?.blockers[0]?.detail ?? 'It stayed blocked until it timed out.',
+      });
+      return false;
+    }
+    const gate = await this.actions.gateFor(action, handler, { ignoreMode: true });
+    const gateDecisions = [...action.gateDecisions, gate];
+    if (!gate.allowed) {
+      const stale = gate.blockers.find((blocker) => blocker.kind === 'stale');
+      await this.storage.transitionAction(
+        action.id,
+        ['approved'],
+        stale
+          ? { state: 'expired', gateDecisions, message: stale.detail }
+          : { state: 'approved', gateDecisions },
+      );
+      return false;
+    }
+    const started = await this.storage.transitionAction(action.id, ['approved'], {
+      state: 'running',
+      startedAt: Date.now(),
+      gateDecisions,
+    });
+    if (!started) return false;
+    this.record(started, 'action.start', {});
+    const notes: ActionNodeResult[] = [];
+    const context = {
+      now: () => Date.now(),
+      note: async (result: ActionNodeResult) => {
+        notes.push(result);
+        const kept = await this.storage.transitionAction(started.id, ['running'], {
+          state: 'running',
+          result: { nodes: [...notes], verified: false, warnings: [] },
+        });
+        if (!kept)
+          throw new Error('The action is no longer running; stopped before the next node.');
+      },
+    };
+    let ended: Action | null;
+    this.runningHere.add(started.id);
+    try {
+      const result = await handler.execute(started, context);
+      ended = await this.storage.transitionAction(started.id, ['running'], {
+        state: result.verified ? 'succeeded' : 'failed',
+        result,
+        message: endMessage(result),
+      });
+    } catch (err) {
+      ended = await this.storage.transitionAction(started.id, ['running'], {
+        state: 'failed',
+        result: { nodes: notes, verified: false, warnings: [] },
+        message: errorText(err),
+      });
+    } finally {
+      this.runningHere.delete(started.id);
+    }
+    if (ended) this.recordEnd(ended);
+    return true;
+  }
+
+  private recordEnd(action: Action): void {
+    this.record(action, 'action.end', { state: action.state, message: action.message });
+  }
+
+  private record(action: Action, name: string, details: Record<string, unknown>): void {
+    if (!this.activity) return;
+    this.activity
+      .record({
+        actor: SYSTEM_ACTIONS_ACTOR,
+        action: name,
+        statusCode: 200,
+        ip: '',
+        connectionId: action.connectionId,
+        targetType: 'action',
+        targetId: action.id,
+        details: { kind: action.kind, ...details },
+      })
+      .catch((err: unknown) => this.logger.warn(`Could not record ${name}: ${errorText(err)}`));
+  }
+}

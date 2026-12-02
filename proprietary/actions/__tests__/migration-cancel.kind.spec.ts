@@ -57,15 +57,13 @@ function setup(
     stuckSlotMigrations: jest.fn().mockReturnValue([]),
     readSlotMoves: jest.fn().mockResolvedValue({ report: report([]), nodes: [source] }),
     cancelSlotMigrations: jest.fn().mockResolvedValue({ status: 'sent' }),
-    readPlacementPrimaries: jest
-      .fn()
-      .mockResolvedValue([
-        {
-          address: '10.0.0.1:6379',
-          server: { dbType: 'valkey', version: '9.0.0' },
-          migrateSlotsCommand: true,
-        },
-      ]),
+    readPlacementPrimaries: jest.fn().mockResolvedValue([
+      {
+        address: '10.0.0.1:6379',
+        server: { dbType: 'valkey', version: '9.0.0' },
+        migrateSlotsCommand: true,
+      },
+    ]),
     ...overrides,
   } as jest.Mocked<MigrationCancelClusterPort>;
   const support: ActionSupportSource = {
@@ -276,29 +274,25 @@ describe('MigrationCancelKind', () => {
   describe('support', () => {
     it('needs Valkey 9 on every primary and says why Redis is out', async () => {
       const valkey8 = setup({
-        readPlacementPrimaries: jest
-          .fn()
-          .mockResolvedValue([
-            {
-              address: 'a:1',
-              server: { dbType: 'valkey', version: '8.1.0' },
-              migrateSlotsCommand: true,
-            },
-          ]),
+        readPlacementPrimaries: jest.fn().mockResolvedValue([
+          {
+            address: 'a:1',
+            server: { dbType: 'valkey', version: '8.1.0' },
+            migrateSlotsCommand: true,
+          },
+        ]),
       });
       expect((await valkey8.kind.support('seed')).issues[0]).toMatchObject({
         reason: 'server_version',
       });
       const redis = setup({
-        readPlacementPrimaries: jest
-          .fn()
-          .mockResolvedValue([
-            {
-              address: 'a:1',
-              server: { dbType: 'redis', version: '8.4.0' },
-              migrateSlotsCommand: true,
-            },
-          ]),
+        readPlacementPrimaries: jest.fn().mockResolvedValue([
+          {
+            address: 'a:1',
+            server: { dbType: 'redis', version: '8.4.0' },
+            migrateSlotsCommand: true,
+          },
+        ]),
       });
       expect((await redis.kind.support('seed')).issues[0].detail).toContain(
         'CLUSTER MIGRATION CANCEL',

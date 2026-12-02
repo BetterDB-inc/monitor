@@ -35,6 +35,7 @@ export interface SharedSupportFacts {
   agent: boolean;
   memoryStorage: boolean;
   signIn: boolean;
+  cloud?: boolean;
 }
 
 export interface KindSupportFacts {
@@ -79,7 +80,7 @@ export function judgeActionSupport(
   const issues = sharedSupportIssues(shared);
   if (shared.connected) {
     if (!kind.flag.on) issues.push({ reason: 'flag_off', detail: kind.flag.detail });
-    if (!shared.signIn && !kind.anonymousApprove) {
+    if (!shared.signIn && (!kind.anonymousApprove || shared.cloud === true)) {
       issues.push({
         reason: 'no_sign_in',
         detail:
@@ -135,11 +136,16 @@ export class ActionSupportReader {
       agent: !dialsDataNodes(config),
       memoryStorage: String(this.config.get('STORAGE_TYPE') ?? 'memory') === 'memory',
       signIn: this.signIn(),
+      cloud: this.workspace?.mode === 'cloud',
     };
   }
 
   signIn(): boolean {
     return this.workspace?.enabled === true;
+  }
+
+  anonymousApproveAllowed(): boolean {
+    return this.workspace?.mode !== 'cloud';
   }
 
   clusterEnabled(connectionId: string): boolean | null {

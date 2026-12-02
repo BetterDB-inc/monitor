@@ -24,9 +24,25 @@ describe('actionFor', () => {
     });
   });
 
+  it('names the generic action routes with the kind or the action as the target', () => {
+    expect(actionFor('PUT', '/api/actions/kinds/:kind/mode')).toBe('action.mode');
+    expect(actionFor('POST', '/actions/:id/approve')).toBe('action.approve');
+    expect(actionFor('POST', '/actions/:id/reject')).toBe('action.reject');
+    expect(actionFor('POST', '/actions/:id/revert')).toBe('action.revert');
+    expect(targetFor('action.mode', { kind: 'config_set' }, { mode: 'approve' }, null)).toEqual({
+      type: 'action_kind',
+      id: 'config_set',
+    });
+    for (const name of ['action.approve', 'action.reject', 'action.revert']) {
+      expect(targetFor(name, { id: 'act:1' }, {}, null)).toEqual({ type: 'action', id: 'act:1' });
+    }
+  });
+
   it('names a placement mode change with the cluster as the target', () => {
     expect(actionFor('PUT', '/api/anomaly/placement/mode')).toBe('placement.mode');
-    expect(targetFor('placement.mode', {}, { mode: 'recommend' }, { connectionId: 'seed' })).toEqual({
+    expect(
+      targetFor('placement.mode', {}, { mode: 'recommend' }, { connectionId: 'seed' }),
+    ).toEqual({
       type: 'connection',
       id: 'seed',
     });
