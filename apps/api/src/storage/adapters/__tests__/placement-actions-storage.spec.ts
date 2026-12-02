@@ -125,6 +125,7 @@ function action(id: string, overrides: Partial<PlacementAction> = {}): Placement
       { at: 1_000, stepIndex: null, result: { allowed: true, blockers: [], warnings: [] } },
     ],
     approvedBy: null,
+    proposedBy: 'monitor-1',
     loadBefore: { n1: 0.9 },
     loadProjected: null,
     loadMeasured: null,
@@ -161,6 +162,7 @@ function step(
     job: null,
     cancelRequestedAt: null,
     cancelAcceptedAt: null,
+    cancelMaybeSentAt: null,
     failedBeforeCancel: null,
     bytesEstimated: 1536.75,
     keysMoved: 0,
@@ -217,6 +219,18 @@ describe.each([
     expect(read?.action).toEqual(stored);
     expect(read?.steps).toEqual([steps[1], steps[0]]);
     expect(await storage.getPlacementAction('missing')).toBeNull();
+  });
+
+  it('keeps the monitor that proposed an action through its approval', async () => {
+    await storage.createPlacementAction(action('a1'), []);
+
+    const approved = await storage.transitionPlacementAction('a1', ['proposed'], {
+      state: 'approved',
+      loadBefore: { pings: [], monitorId: 'monitor-2' },
+    });
+
+    expect(approved).toMatchObject({ proposedBy: 'monitor-1' });
+    expect((await storage.getPlacementAction('a1'))?.action.proposedBy).toBe('monitor-1');
   });
 
   it('moves an action only from a state it is in', async () => {
@@ -711,6 +725,15 @@ describe.each([
     expect(await storage.updatePlacementStep('a1', 5, null, { keysMoved: 1 })).toBeNull();
   });
 
+  it('stores when a cancel of a step may have been sent', async () => {
+    await storage.createPlacementAction(action('a1'), [step('a1', 0, { state: 'running' })]);
+
+    expect(
+      await storage.updatePlacementStep('a1', 0, ['running'], { cancelMaybeSentAt: 12 }),
+    ).toMatchObject({ cancelMaybeSentAt: 12, cancelAcceptedAt: null });
+    expect((await storage.getPlacementAction('a1'))?.steps[0].cancelMaybeSentAt).toBe(12);
+  });
+
   it('claims a planned step once, ordering each claim after the claims written before it', async () => {
     await storage.createPlacementAction(action('a1'), [step('a1', 0), step('a1', 1)]);
     await storage.createPlacementAction(action('b1'), [step('b1', 0)]);
@@ -1160,5 +1183,57 @@ describe.each([
       other.close();
       await storage.close();
     }
+  });
+});
+
+describe.each([
+  [
+    'sqlite',
+    (file: string) => new SqliteAdapter({ filepath: file }),
+    async (file: string): Promise<RawDatabase> => new (await loadBetterSqlite3())(file),
+  ],
+  ['libsql', (file: string) => new SqliteAdapter({ url: `file:${file}` }), rawLibsql],
+])('%s placement actions stored before proposals had an owner', (_name, open, connect) => {
+  it('adds the owner column and reads the old rows without one', async () => {
+    const file = tempDbPath();
+    const first = open(file) as unknown as StoragePort;
+    await first.initialize();
+    await first.createPlacementAction(action('old'), []);
+    await first.close();
+    const raw = await connect(file);
+    raw.exec('ALTER TABLE placement_actions DROP COLUMN proposed_by');
+    raw.close();
+
+    const storage = open(file) as unknown as StoragePort;
+    await storage.initialize();
+    try {
+      expect((await storage.getPlacementAction('old'))?.action.proposedBy).toBeNull();
+      await storage.createPlacementAction(action('new'), []);
+      expect((await storage.getPlacementAction('new'))?.action.proposedBy).toBe('monitor-1');
+    } finally {
+      await storage.close();
+    }
+  });
+});
+
+describe('sqlite placement steps from before the guard cancel was stored', () => {
+  it('adds the column and stores when a cancel may have been sent', async () => {
+    const filepath = tempDbPath();
+    const first = new SqliteAdapter({ filepath });
+    await first.initialize();
+    await first.createPlacementAction(action('a1'), [step('a1', 0, { state: 'running' })]);
+    await first.close();
+
+    const Database = await loadBetterSqlite3();
+    const raw = new Database(filepath);
+    raw.exec('ALTER TABLE placement_steps DROP COLUMN cancel_maybe_sent_at');
+    raw.close();
+
+    const upgraded = new SqliteAdapter({ filepath });
+    await upgraded.initialize();
+    expect((await upgraded.getPlacementAction('a1'))?.steps[0].cancelMaybeSentAt).toBeNull();
+    await upgraded.updatePlacementStep('a1', 0, null, { cancelMaybeSentAt: 12 });
+    expect((await upgraded.getPlacementAction('a1'))?.steps[0].cancelMaybeSentAt).toBe(12);
+    await upgraded.close();
   });
 });

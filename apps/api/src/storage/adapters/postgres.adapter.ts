@@ -2964,6 +2964,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         policy_version INTEGER NOT NULL,
         gate_decisions TEXT NOT NULL,
         approved_by TEXT,
+        proposed_by TEXT,
         load_before TEXT,
         load_projected TEXT,
         load_measured TEXT,
@@ -2999,6 +3000,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         job TEXT,
         cancel_requested_at BIGINT,
         cancel_accepted_at BIGINT,
+        cancel_maybe_sent_at BIGINT,
         failed_before_cancel TEXT,
         bytes_estimated DOUBLE PRECISION NOT NULL,
         keys_moved BIGINT NOT NULL,
@@ -3012,6 +3014,8 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       );
 
       ALTER TABLE placement_steps ADD COLUMN IF NOT EXISTS claim_order BIGINT;
+      ALTER TABLE placement_actions ADD COLUMN IF NOT EXISTS proposed_by TEXT;
+      ALTER TABLE placement_steps ADD COLUMN IF NOT EXISTS cancel_maybe_sent_at BIGINT;
 
       CREATE TABLE IF NOT EXISTS placement_locks (
         node_id TEXT PRIMARY KEY,
@@ -3213,6 +3217,10 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       params.push(options.commands);
     } else if (options.commands !== undefined) {
       conditions.push('(commands IS NULL OR cardinality(commands) = 0)');
+    }
+    if (options.dedupeKeys) {
+      conditions.push(`dedupe_key = ANY($${paramIndex++}::text[])`);
+      params.push(options.dedupeKeys);
     }
     const direction = options.order === 'asc' ? 'ASC' : 'DESC';
     if (options.after) {

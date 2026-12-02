@@ -1,5 +1,7 @@
 import {
+  PLACEMENT_PROPOSAL_ENDED,
   PLACEMENT_PROPOSAL_TTL_MS,
+  excludedPrimaryIds,
   type PlacementAction,
   type PlacementMode,
   type PlacementPolicyInvalid,
@@ -8,23 +10,26 @@ import {
   type PlacementTriggerRead,
 } from '@betterdb/shared';
 import type { StoragePort } from '@app/common/interfaces/storage-port.interface';
-import type { RebalancePlan, RebalanceProjection } from '../anomaly-detection/rebalance-planner';
+import {
+  DEFAULT_REBALANCE_POLICY,
+  isDefinitiveNoPlan,
+  movesExcludedBy,
+  noRebalancePlan,
+  type RebalanceNoPlanReason,
+  type RebalancePlan,
+  type RebalanceProjection,
+} from '../anomaly-detection/rebalance-planner';
 import { hotShardRatio } from '../anomaly-detection/hot-shard-detector';
 import { median } from '../latency-regression/regression-detector';
+import { pickMoves } from '../anomaly-detection/slot-rebalance-run';
+import { slotRangesOverlap } from '../anomaly-detection/topology-divergence';
 import {
-  pickMoves,
-  sameMovesInAnyOrder,
-  type ConfirmedMove,
-} from '../anomaly-detection/slot-rebalance-run';
-import {
-  PLACEMENT_PROPOSAL_NOT_SENT,
   PLACEMENT_PROPOSAL_PLAN_CHANGED,
   PLACEMENT_PROPOSAL_POLICY_CHANGED,
   PLACEMENT_PROPOSAL_TIMED_OUT,
   PLACEMENT_PROPOSAL_UNMATCHED,
   stepsOf,
 } from './placement-steps';
-import { monitorOfLoadBefore } from './placement-guard';
 
 export interface PlacementProposalPolicy {
   mode: PlacementMode;
@@ -41,19 +46,26 @@ export type PlacementProposerStore = Pick<
   | 'listOpenPlacementActions'
   | 'listPlacementActions'
   | 'listPlacementPolicies'
-  | 'transitionPlacementAction'
-  | 'updatePlacementStep'
 >;
 
 export interface PlacementProposerDeps {
   store: PlacementProposerStore;
   plansOf: (seedId: string) => RebalancePlan[];
   triggerOf: (seedId: string, shardId: string) => PlacementTriggerRead | null;
+  slotOwnersOf?: (seedId: string) => readonly string[] | null;
+  noPlanOf?: (seedId: string, shardId: string) => RebalanceNoPlanReason | null;
+  clusterNodesOf?: (seedId: string) => ReadonlyArray<{ id: string; master: string }> | null;
+  churnOf?: (
+    seedId: string,
+    moves: RebalancePlan['moves'],
+    settings: PlacementSettings,
+  ) => Promise<{ cooldown: number; noReturn: number }>;
   policyOf: (seedId: string) => Promise<PlacementProposalPolicy>;
   budgetOf: (seedId: string) => Promise<{ jobsUsed: number; bytesUsed: number }>;
   bytesPerKeyOf: (seedId: string, shardId: string) => Promise<number | null>;
   knows: (seedId: string) => boolean;
   monitorId?: string;
+  expire: (actionId: string, message: string) => Promise<PlacementAction | null>;
   proposed?: (action: PlacementAction, steps: PlacementStep[]) => void;
   now?: () => number;
   newId?: () => string;
@@ -78,17 +90,25 @@ const useOf = (steps: PlacementStep[]) => ({
 export const plannedMovesOf = (action: PlacementAction): RebalancePlan['moves'] =>
   (action.plan as Partial<RebalancePlan> | null)?.moves ?? [];
 
-const rangesMeet = (
-  ours: ReadonlyArray<readonly [number, number]>,
-  theirs: ReadonlyArray<readonly [number, number]>,
-) => ours.some(([start, end]) => theirs.some(([from, to]) => start <= to && from <= end));
+function excludes(
+  plan: Pick<RebalancePlan, 'sourceShardId' | 'moves'>,
+  settings: PlacementSettings,
+  nodes: ReadonlyArray<{ id: string; master: string }>,
+): boolean {
+  return movesExcludedBy(plan, {
+    ...DEFAULT_REBALANCE_POLICY,
+    excludedShardIds: excludedPrimaryIds(settings.excludedShardIds, nodes),
+    excludedSlots: settings.excludedSlots,
+  });
+}
 
 function sharesMoves(plan: RebalancePlan, action: PlacementAction): boolean {
   if (action.sourceShardId !== plan.sourceShardId) return false;
   const theirs = plannedMovesOf(action);
   return plan.moves.some((ours) =>
     theirs.some(
-      (move) => move.targetShardId === ours.targetShardId && rangesMeet(ours.ranges, move.ranges),
+      (move) =>
+        move.targetShardId === ours.targetShardId && slotRangesOverlap(ours.ranges, move.ranges),
     ),
   );
 }
@@ -147,6 +167,14 @@ export function trimPlan(plan: RebalancePlan, keep: number, resolveRatio: number
   };
 }
 
+function freesEnough(plan: RebalancePlan): boolean {
+  if (plan.effect !== 'headroom') return true;
+  const sourceCpu =
+    plan.projection.find((row) => row.role === 'source')?.before.cpuUsecPerSecond ?? 0;
+  const freed = plan.moves.reduce((total, move) => total + move.cpuUsecPerSecond, 0);
+  return freed >= DEFAULT_REBALANCE_POLICY.headroomShare * sourceCpu - SLACK;
+}
+
 export class PlacementProposer {
   private readonly store: PlacementProposerStore;
   private readonly now: () => number;
@@ -163,7 +191,7 @@ export class PlacementProposer {
   }
 
   private owns(action: PlacementAction): boolean {
-    return monitorOfLoadBefore(action.loadBefore) === this.monitorId;
+    return action.proposedBy === this.monitorId;
   }
 
   async tick(): Promise<void> {
@@ -209,33 +237,25 @@ export class PlacementProposer {
       } else open.push(action);
     }
     const policy = await this.deps.policyOf(seedId);
+    const { settings } = policy;
+    const nodes = this.deps.clusterNodesOf?.(seedId) ?? [];
+    const owners = this.deps.slotOwnersOf?.(seedId) ?? null;
+    for (const action of [...open]) {
+      const gone = this.owns(action) && this.planGone(seedId, action, settings, nodes, owners);
+      if (gone && (await this.expire(action, gone))) open.splice(open.indexOf(action), 1);
+    }
     if (
       policy.mode !== 'approve' ||
       policy.paused ||
       (policy.invalid && !policy.invalid.exclusionsReadable)
     )
       return;
-    const { settings } = policy;
     const eligible = this.deps
       .plansOf(seedId)
-      .filter(
-        (plan) =>
-          !busy.has(plan.sourceShardId) && !settings.excludedShardIds.includes(plan.sourceShardId),
-      );
-    const triggers = new Map(
-      eligible.map((plan) => [
-        plan.sourceShardId,
-        this.deps.triggerOf(seedId, plan.sourceShardId)?.state ?? 'short_history',
-      ]),
+      .filter((plan) => !busy.has(plan.sourceShardId) && !excludes(plan, settings, nodes));
+    const wanted = eligible.filter(
+      (plan) => this.deps.triggerOf(seedId, plan.sourceShardId)?.state === 'over',
     );
-    const wanted = eligible.filter((plan) => triggers.get(plan.sourceShardId) === 'over');
-    for (const action of [...open]) {
-      if (!this.owns(action)) continue;
-      const trigger = triggers.get(action.sourceShardId);
-      if (trigger !== undefined && trigger !== 'under') continue;
-      if (await this.expire(action, PLACEMENT_PROPOSAL_UNMATCHED))
-        open.splice(open.indexOf(action), 1);
-    }
     let sent: { jobsUsed: number; bytesUsed: number } | null = null;
     let held: Map<string, { jobsUsed: number; bytesUsed: number }> | null = null;
     let rejected: PlacementAction[] | null = null;
@@ -259,7 +279,7 @@ export class PlacementProposer {
         };
       }
       const sized = await this.sized(seedId, plan, policy, budget);
-      if (!sized) continue;
+      if (!sized || (await this.churns(seedId, sized.plan, settings))) continue;
       rejected ??= await this.rejectedSince(seedId, now);
       if (rejected.some((action) => sharesMoves(sized.plan, action))) continue;
       if (existing) {
@@ -272,6 +292,38 @@ export class PlacementProposer {
       const steps = await this.create(seedId, sized.plan, sized.bytesPerKey, policy, now);
       if (steps) held.set(plan.sourceShardId, useOf(steps));
     }
+  }
+
+  private planGone(
+    seedId: string,
+    action: PlacementAction,
+    settings: PlacementSettings,
+    nodes: ReadonlyArray<{ id: string; master: string }>,
+    owners: readonly string[] | null,
+  ): string | null {
+    const source = action.sourceShardId;
+    const moves = plannedMovesOf(action);
+    if (excludes({ sourceShardId: source, moves }, settings, nodes)) {
+      return PLACEMENT_PROPOSAL_UNMATCHED;
+    }
+    if (this.deps.triggerOf(seedId, source)?.state === 'under') return PLACEMENT_PROPOSAL_UNMATCHED;
+    if (owners !== null && owners.length > 0 && !owners.includes(source)) {
+      return PLACEMENT_PROPOSAL_UNMATCHED;
+    }
+    const reason = this.deps.noPlanOf?.(seedId, source) ?? null;
+    return reason && isDefinitiveNoPlan(noRebalancePlan(reason))
+      ? PLACEMENT_PROPOSAL_ENDED.no_plan
+      : null;
+  }
+
+  private async churns(
+    seedId: string,
+    plan: RebalancePlan,
+    settings: PlacementSettings,
+  ): Promise<boolean> {
+    if (!this.deps.churnOf) return false;
+    const { cooldown, noReturn } = await this.deps.churnOf(seedId, plan.moves, settings);
+    return cooldown > 0 || noReturn > 0;
   }
 
   private async heldBy(
@@ -315,7 +367,8 @@ export class PlacementProposer {
     let keep = Math.min(plan.moves.length, jobsLeft);
     while (keep > 0 && bytesOf(keep) > bytesLeft) keep -= 1;
     if (keep === 0) return null;
-    return { plan: trimPlan(plan, keep, settings.resolveRatio), bytesPerKey };
+    const trimmed = trimPlan(plan, keep, settings.resolveRatio);
+    return trimmed === plan || freesEnough(trimmed) ? { plan: trimmed, bytesPerKey } : null;
   }
 
   private async create(
@@ -343,7 +396,8 @@ export class PlacementProposer {
       policyVersion: policy.version,
       gateDecisions: [],
       approvedBy: null,
-      loadBefore: { monitorId: this.monitorId },
+      proposedBy: this.monitorId,
+      loadBefore: null,
       loadProjected: source ? { projectedRatio: source.after.ratio } : null,
       loadMeasured: null,
       verdict: null,
@@ -365,75 +419,6 @@ export class PlacementProposer {
   }
 
   private async expire(action: PlacementAction, message: string): Promise<boolean> {
-    return Boolean(await expirePlacementProposal(this.store, action.id, message, this.now()));
-  }
-}
-
-export async function expirePlacementProposal(
-  store: Pick<
-    StoragePort,
-    'transitionPlacementAction' | 'getPlacementAction' | 'updatePlacementStep'
-  >,
-  actionId: string,
-  message: string,
-  now: number,
-): Promise<PlacementAction | null> {
-  const expired = await store.transitionPlacementAction(actionId, ['proposed'], {
-    state: 'expired',
-    message,
-  });
-  if (expired) await cancelPlannedSteps(store, actionId, PLACEMENT_PROPOSAL_NOT_SENT, now);
-  return expired;
-}
-
-export type PlacementProposalRefusal =
-  | { status: 'not_proposed'; state: PlacementAction['state'] }
-  | { status: 'not_found' }
-  | { status: 'changed'; reason: 'plan_changed' };
-
-export async function checkPlacementProposal(
-  store: Pick<
-    StoragePort,
-    'transitionPlacementAction' | 'getPlacementAction' | 'updatePlacementStep'
-  >,
-  read: { action: PlacementAction },
-  confirmed: readonly ConfirmedMove[],
-  now: number,
-): Promise<PlacementProposalRefusal | null> {
-  const proposal = read.action;
-  if (proposal.state !== 'proposed') return { status: 'not_proposed', state: proposal.state };
-  if (now - proposal.createdAt >= PLACEMENT_PROPOSAL_TTL_MS) {
-    const expired = await expirePlacementProposal(
-      store,
-      proposal.id,
-      PLACEMENT_PROPOSAL_TIMED_OUT,
-      now,
-    );
-    if (expired) return { status: 'not_proposed', state: expired.state };
-    const current = await store.getPlacementAction(proposal.id);
-    return current
-      ? { status: 'not_proposed', state: current.action.state }
-      : { status: 'not_found' };
-  }
-  if (!sameMovesInAnyOrder(proposal.plan as RebalancePlan, confirmed)) {
-    return { status: 'changed', reason: 'plan_changed' };
-  }
-  return null;
-}
-
-export async function cancelPlannedSteps(
-  store: Pick<StoragePort, 'getPlacementAction' | 'updatePlacementStep'>,
-  actionId: string,
-  message: string,
-  now: number,
-): Promise<void> {
-  const read = await store.getPlacementAction(actionId);
-  for (const step of read?.steps ?? []) {
-    if (step.state !== 'planned') continue;
-    await store.updatePlacementStep(actionId, step.index, ['planned'], {
-      state: 'cancelled',
-      job: { state: 'cancelled', message },
-      endedAt: now,
-    });
+    return Boolean(await this.deps.expire(action.id, message));
   }
 }

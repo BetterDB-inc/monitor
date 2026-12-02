@@ -274,7 +274,7 @@ const DECISION_COPY: Record<
   approve: {
     title: 'Approve this slot move?',
     description:
-      'BetterDB starts these moves now if the safety checks still allow them. Otherwise the proposal stays open. Slots that move stay on their target.',
+      'BetterDB starts these moves now if the safety checks still allow them. Otherwise the proposal stays open, unless its plan changed or another slot move took one of its nodes first. Slots that move stay on their target.',
     confirm: 'Approve',
     sending: 'Approving…',
   },
@@ -580,10 +580,12 @@ export function PlacementActions({
   connectionId,
   pausedAt,
   settings,
+  approving,
 }: {
   connectionId: string;
   pausedAt: number | null;
   settings: PlacementSettings;
+  approving: boolean;
 }) {
   const canMutate = useCanMutate();
   const { actions, finished, error, approve, reject, cancel, rollBack } =
@@ -611,13 +613,13 @@ export function PlacementActions({
   });
   return (
     <div className="space-y-3">
-      <PauseControl connectionId={connectionId} pausedAt={pausedAt} />
-      {!canMutate && (
+      <PauseControl connectionId={connectionId} pausedAt={pausedAt} canPause={approving} />
+      {approving && !canMutate && (
         <p className="text-muted-foreground">
           Only an admin can approve, reject, cancel, roll back or pause slot moves.
         </p>
       )}
-      {actions === null ? (
+      {!approving ? null : actions === null ? (
         <p className="text-muted-foreground">
           {error ? 'Could not read the proposed slot moves.' : 'Reading the proposed slot moves…'}
         </p>

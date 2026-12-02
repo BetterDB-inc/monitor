@@ -370,6 +370,7 @@ export interface PlacementAction {
   policyVersion: number;
   gateDecisions: PlacementGateDecision[];
   approvedBy: PlacementApprover | null;
+  proposedBy: string | null;
   loadBefore: unknown | null;
   loadProjected: unknown | null;
   loadMeasured: unknown | null;
@@ -412,6 +413,7 @@ export interface PlacementStep {
   job: PlacementStepJob | null;
   cancelRequestedAt: number | null;
   cancelAcceptedAt: number | null;
+  cancelMaybeSentAt: number | null;
   failedBeforeCancel: string[] | null;
   bytesEstimated: number;
   keysMoved: number;
@@ -442,7 +444,9 @@ export interface PlacementActionViewPage {
   nextCursor: string | null;
 }
 
-export type PlacementActionPatch = Partial<Omit<PlacementAction, 'id' | 'connectionId'>> & {
+export type PlacementActionPatch = Partial<
+  Omit<PlacementAction, 'id' | 'connectionId' | 'proposedBy'>
+> & {
   state: PlacementActionState;
 };
 

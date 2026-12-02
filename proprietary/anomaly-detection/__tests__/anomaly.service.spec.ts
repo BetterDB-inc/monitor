@@ -5938,6 +5938,7 @@ describe('AnomalyService', () => {
                 policyVersion: 1,
                 gateDecisions: [],
                 approvedBy: null,
+                proposedBy: null,
                 loadBefore: null,
                 loadProjected: null,
                 loadMeasured: null,
@@ -5967,6 +5968,7 @@ describe('AnomalyService', () => {
                   job: null,
                   cancelRequestedAt: null,
                   cancelAcceptedAt: null,
+                  cancelMaybeSentAt: null,
                   failedBeforeCancel: null,
                   bytesEstimated: 0,
                   keysMoved: 0,
@@ -6054,11 +6056,74 @@ describe('AnomalyService', () => {
               ['CLUSTER', 'MIGRATESLOTS', 'SLOTSRANGE', '100', '107', 'NODE', 'b0000000'],
             ]);
             expect(rebalance()).toMatchObject({ kind: 'no_plan', reason: 'migration_running' });
-            expect(await runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toMatchObject({
-              status: 'changed',
-              reason: 'no_plan',
+            expect(await runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).toEqual({
+              status: 'blocked',
+              blockedBy: 'migration_running',
             });
             expect(calls).toHaveLength(1);
+          });
+
+          const storeProposal = (id: string, sourceShardId: string, moves: ConfirmedMove[]) =>
+            store.createPlacementAction(
+              {
+                id,
+                connectionId: 'conn-a',
+                clusterNodes: [sourceShardId, ...moves.map((move) => move.targetShardId)],
+                kind: 'spread',
+                state: 'proposed',
+                modeAtCreation: 'approve',
+                plan: { sourceShardId, moves },
+                settingsSnapshot: defaultPlacementSettings(),
+                policyVersion: 1,
+                gateDecisions: [],
+                approvedBy: null,
+                proposedBy: null,
+                loadBefore: null,
+                loadProjected: null,
+                loadMeasured: null,
+                verdict: null,
+                sourceShardId,
+                rollbackOf: null,
+                rolledBackBy: null,
+                createdAt: Date.now(),
+                approvedAt: null,
+                startedAt: null,
+                endedAt: null,
+                verifiedAt: null,
+                anomalyEventIds: [],
+                message: null,
+              },
+              [],
+            );
+          const approve = (id: string, moves: ConfirmedMove[]) =>
+            runner.approve(id, moves, { ...ADMIN, via: 'session', tokenId: null }, 'ui', POLICY);
+
+          it('answers migration_running to the approval of another proposal while a run holds the plans, and keeps it', async () => {
+            enable();
+            await planned();
+            const other = [{ targetShardId: 'c0000000', ranges: [[10, 11]] as Array<[number, number]> }];
+            await storeProposal('other', 'b0000000', other);
+            expect((await runRebalance('conn-a', 'a0000000', MOVES, ADMIN)).status).toBe('started');
+
+            expect(await approve('other', other)).toEqual({
+              status: 'blocked',
+              blockedBy: 'migration_running',
+            });
+            expect((await store.getPlacementAction('other'))?.action.state).toBe('proposed');
+          });
+
+          it('keeps a proposal whose approval lands on a monitor without its plan', async () => {
+            enable();
+            const { calls } = dialRun();
+            await storeProposal('elsewhere', 'a0000000', MOVES);
+
+            expect(await approve('elsewhere', MOVES)).toMatchObject({
+              status: 'blocked',
+              blockedBy: 'gate',
+              blockers: [{ kind: 'unknown', scope: 'source' }],
+            });
+            expect((await store.getPlacementAction('elsewhere'))?.action.state).toBe('proposed');
+            expect(calls).toEqual([]);
           });
 
           it('sizes the moves of a hot shard with no keys at 0 bytes', async () => {
@@ -6225,6 +6290,74 @@ describe('AnomalyService', () => {
             expect(execution()).toEqual({ available: true });
           });
 
+          const holdVerdict = (verdict: object | null) => {
+            const plans = (service as any).hotShardRebalance.get('conn-a');
+            if (verdict === null) {
+              plans.delete('hot_shard:a0000000');
+              return;
+            }
+            plans.get('hot_shard:a0000000').verdict = verdict;
+          };
+          const NOT_READY = {
+            status: 'blocked',
+            blockedBy: 'gate',
+            blockers: [{ kind: 'unknown', scope: 'source' }],
+          };
+
+          it.each(['cluster_hot', 'key_level', 'no_target', 'slots_scattered', 'too_many_targets'])(
+            'answers no_plan to part of a plan when the hot shard holds a %s verdict',
+            async (reason) => {
+              enable();
+              await planned();
+              holdVerdict({ kind: 'no_plan', reason });
+
+              expect(
+                await service.prepareSlotMove('conn-a', 'a0000000', MOVES, { part: true }),
+              ).toMatchObject({ status: 'changed', reason: 'no_plan' });
+            },
+          );
+
+          it.each([
+            ['no verdict', null],
+            ['a settling verdict', { kind: 'no_plan', reason: 'settling' }],
+            ['an unhealthy node', { kind: 'no_plan', reason: 'unhealthy_node' }],
+            ['an unreadable policy', { kind: 'no_plan', reason: 'policy_unreadable' }],
+          ])(
+            'answers not ready to part of a plan when the hot shard holds %s',
+            async (_, verdict) => {
+              enable();
+              await planned();
+              holdVerdict(verdict);
+
+              expect(
+                await service.prepareSlotMove('conn-a', 'a0000000', MOVES, { part: true }),
+              ).toMatchObject(NOT_READY);
+            },
+          );
+
+          it('reads the no-plan reason it holds for a hot shard', async () => {
+            enable();
+            await planned();
+            expect(service.placementNoPlan('conn-a', 'a0000000')).toBeNull();
+
+            holdVerdict({ kind: 'no_plan', reason: 'cluster_hot' });
+            expect(service.placementNoPlan('conn-a', 'a0000000')).toBe('cluster_hot');
+
+            holdVerdict(null);
+            expect(service.placementNoPlan('conn-a', 'a0000000')).toBeNull();
+          });
+
+          it('answers no_plan to a whole plan when the hot shard holds no verdict', async () => {
+            enable();
+            await planned();
+            holdVerdict(null);
+
+            expect(await service.prepareSlotMove('conn-a', 'a0000000', MOVES)).toMatchObject({
+              status: 'changed',
+              reason: 'no_plan',
+            });
+          });
+
           it('marks a plan refused when the server refuses part of it', async () => {
             enable();
             await planned();
@@ -6255,6 +6388,28 @@ describe('AnomalyService', () => {
             expect(calls).toEqual([]);
             expect((await store.listPlacementActions('conn-a', {})).items).toEqual([]);
           });
+
+          it.each([
+            ['cluster_hot', { status: 'changed', reason: 'no_plan' }],
+            ['settling', NOT_READY],
+          ])(
+            'answers part of a plan by the %s verdict a poll holds after the re-check',
+            async (reason, answer) => {
+              enable();
+              const { calls, discovery } = await planned();
+              const isolated = (discovery as any).discoverNodesIsolated as jest.Mock;
+              const read = isolated.getMockImplementation()!;
+              isolated.mockImplementationOnce(async () => {
+                holdVerdict({ kind: 'no_plan', reason });
+                return read();
+              });
+
+              expect(
+                await service.prepareSlotMove('conn-a', 'a0000000', MOVES, { part: true }),
+              ).toMatchObject(answer);
+              expect(calls).toEqual([]);
+            },
+          );
 
           it('starts when a poll makes the same moves again during the re-check', async () => {
             enable();
@@ -35195,6 +35350,7 @@ describe('AnomalyService', () => {
           policyVersion: 1,
           gateDecisions: [],
           approvedBy: null,
+          proposedBy: null,
           loadBefore: null,
           loadProjected: null,
           loadMeasured: null,
@@ -35224,6 +35380,7 @@ describe('AnomalyService', () => {
             job: { state: 'starting' },
             cancelRequestedAt: null,
             cancelAcceptedAt: null,
+            cancelMaybeSentAt: null,
             failedBeforeCancel: null,
             bytesEstimated: 0,
             keysMoved: 0,
@@ -37911,23 +38068,23 @@ describe('AnomalyService', () => {
       expect(storage.resolveAnomaly).toHaveBeenCalledWith(id, expect.any(Number));
     });
 
-    it('resolves the stored open event of an action that ended after a restart, and only that one', async () => {
+    it('resolves the stored open events of an action that ended after a restart, read in one query', async () => {
       storage.getAnomalyEvents.mockResolvedValue([
         { id: 'event-9', dedupeKey: 'placement:action-1', resolved: false },
-        { id: 'event-8', dedupeKey: 'placement:action-2', resolved: false },
+        { id: 'event-5', dedupeKey: 'placement-guard:action-1', resolved: false },
       ]);
 
       await service.placementActionEnded(action({ state: 'failed', createdAt: 1_000 }));
 
-      expect(storage.getAnomalyEvents).toHaveBeenCalledWith(
-        expect.objectContaining({
-          connectionId: 'conn-1',
-          metricType: MetricType.PLACEMENT_ACTION,
-          resolved: false,
-        }),
-      );
+      expect(storage.getAnomalyEvents).toHaveBeenCalledTimes(1);
+      expect(storage.getAnomalyEvents).toHaveBeenCalledWith({
+        connectionId: 'conn-1',
+        dedupeKeys: ['placement:action-1', 'placement-guard:action-1'],
+        resolved: false,
+        startTime: 1_000,
+      });
       expect(storage.resolveAnomaly).toHaveBeenCalledWith('event-9', expect.any(Number));
-      expect(storage.resolveAnomaly).not.toHaveBeenCalledWith('event-8', expect.any(Number));
+      expect(storage.resolveAnomaly).toHaveBeenCalledWith('event-5', expect.any(Number));
     });
 
     it('resolves the linked events and still rejects when the open events cannot be read, so the close is asked again', async () => {
@@ -38012,7 +38169,14 @@ describe('AnomalyService', () => {
         .mockRejectedValueOnce(new Error('storage down'))
         .mockResolvedValueOnce(true);
 
-      await service.placementGuardTripped('conn-1', action(), TRIP);
+      jest.useFakeTimers();
+      try {
+        const tripped = service.placementGuardTripped('conn-1', action(), TRIP);
+        await jest.advanceTimersByTimeAsync(500);
+        await tripped;
+      } finally {
+        jest.useRealTimers();
+      }
 
       expect(storage.saveAnomalyEventIfNoneOpen).toHaveBeenCalledTimes(2);
       expect(service.getRecentEvents(100, MetricType.PLACEMENT_ROLLBACK)).toEqual([
@@ -38020,13 +38184,44 @@ describe('AnomalyService', () => {
       ]);
     });
 
+    it('waits 500 ms between the tries of the conditional save', async () => {
+      jest.spyOn((service as any).logger, 'error').mockImplementation();
+      storage.saveAnomalyEventIfNoneOpen.mockRejectedValue(new Error('storage down'));
+
+      jest.useFakeTimers();
+      try {
+        const tripped = service.placementGuardTripped('conn-1', action(), TRIP);
+        await jest.advanceTimersByTimeAsync(0);
+        expect(storage.saveAnomalyEventIfNoneOpen).toHaveBeenCalledTimes(1);
+
+        await jest.advanceTimersByTimeAsync(499);
+        expect(storage.saveAnomalyEventIfNoneOpen).toHaveBeenCalledTimes(1);
+        await jest.advanceTimersByTimeAsync(1);
+        expect(storage.saveAnomalyEventIfNoneOpen).toHaveBeenCalledTimes(2);
+
+        await jest.advanceTimersByTimeAsync(499);
+        expect(storage.saveAnomalyEventIfNoneOpen).toHaveBeenCalledTimes(2);
+        await jest.advanceTimersByTimeAsync(1);
+        expect(storage.saveAnomalyEventIfNoneOpen).toHaveBeenCalledTimes(3);
+
+        await tripped;
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
     it('never saves the guard event unconditionally, and logs once the conditional save keeps throwing', async () => {
       const errors = jest.spyOn((service as any).logger, 'error').mockImplementation();
       storage.saveAnomalyEventIfNoneOpen.mockRejectedValue(new Error('storage down'));
 
-      await expect(
-        service.placementGuardTripped('conn-1', action(), TRIP),
-      ).resolves.toBeUndefined();
+      jest.useFakeTimers();
+      try {
+        const tripped = service.placementGuardTripped('conn-1', action(), TRIP);
+        await jest.advanceTimersByTimeAsync(1_000);
+        await expect(tripped).resolves.toBeUndefined();
+      } finally {
+        jest.useRealTimers();
+      }
 
       expect(storage.saveAnomalyEventIfNoneOpen).toHaveBeenCalledTimes(3);
       expect(storage.saveAnomalyEvent).not.toHaveBeenCalled();
@@ -38036,13 +38231,11 @@ describe('AnomalyService', () => {
 
     it('resolves the guard event of an action that ended, the stored one included', async () => {
       await service.placementGuardTripped('conn-1', action(), TRIP);
-      storage.getAnomalyEvents.mockImplementation(async ({ metricType }) =>
-        metricType === MetricType.PLACEMENT_ROLLBACK
-          ? [
-              { id: 'event-5', dedupeKey: 'placement-guard:action-1', resolved: false },
-              { id: 'event-6', dedupeKey: 'placement-guard:action-2', resolved: false },
-            ]
-          : [],
+      storage.getAnomalyEvents.mockImplementation(async ({ dedupeKeys }) =>
+        [
+          { id: 'event-5', dedupeKey: 'placement-guard:action-1', resolved: false },
+          { id: 'event-6', dedupeKey: 'placement-guard:action-2', resolved: false },
+        ].filter((event) => dedupeKeys?.includes(event.dedupeKey)),
       );
 
       await service.placementActionEnded(action({ state: 'aborted' }));

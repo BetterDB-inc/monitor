@@ -21,6 +21,12 @@ export const REBALANCE_OUTCOME_WAIT_MS = 10 * 60_000;
 export const REBALANCE_RUN_KEPT_MS = 60 * 60_000;
 export const REBALANCE_FOLLOW_MS = 5_000;
 export const REBALANCE_CANCEL_PENDING_MS = 10_000;
+export const PLAN_NOT_READY: PlacementBlocker = {
+  kind: 'unknown',
+  scope: 'source',
+  detail:
+    'This monitor has no plan for the hot shard yet, so the proposal stays open. Try again in a minute.',
+};
 
 export type RebalanceRecheckFailure =
   | 'slots_moved'

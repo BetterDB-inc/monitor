@@ -107,6 +107,7 @@ function action(overrides: Partial<PlacementActionView> = {}): PlacementActionVi
     policyVersion: 2,
     gateDecisions: [],
     approvedBy: null,
+    proposedBy: null,
     loadBefore: null,
     loadProjected: { projectedRatio: 1.2 },
     loadMeasured: null,
@@ -179,6 +180,7 @@ async function show(
   discovered: DiscoveredNode[] = nodes,
   finished: PlacementAction[] = [],
   settings: PlacementSettings = action().settingsSnapshot,
+  approving = true,
 ) {
   api.listActions.mockImplementation(async (_id: string, params: PlacementActionListParams) => ({
     items: params.states?.includes('proposed') ? items : finished,
@@ -188,7 +190,12 @@ async function show(
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={client}>
-      <PlacementActions connectionId="conn-1" pausedAt={pausedAt} settings={settings} />
+      <PlacementActions
+        connectionId="conn-1"
+        pausedAt={pausedAt}
+        settings={settings}
+        approving={approving}
+      />
     </QueryClientProvider>,
   );
   await act(async () => {
@@ -310,13 +317,13 @@ describe('PlacementActions', () => {
     expect(within(dialog).getByRole('button', { name: 'Approve' })).toBeDisabled();
   });
 
-  it('says an approval starts the moves now or leaves the proposal open', async () => {
+  it('says when an approval leaves the proposal open', async () => {
     await show([action()]);
 
     const dialog = await openDialog('Approve');
 
     expect(dialog).toHaveTextContent(
-      'BetterDB starts these moves now if the safety checks still allow them. Otherwise the proposal stays open. Slots that move stay on their target.',
+      'BetterDB starts these moves now if the safety checks still allow them. Otherwise the proposal stays open, unless its plan changed or another slot move took one of its nodes first. Slots that move stay on their target.',
     );
   });
 
@@ -505,6 +512,35 @@ describe('PlacementActions', () => {
     expect(await within(dialog).findByRole('alert')).toHaveTextContent(text);
   });
 
+  it('says the proposal ended when another move took one of its nodes first', async () => {
+    const message = 'Another placement action holds a node of this plan, so this proposal ended.';
+    api.approveAction.mockRejectedValue(
+      new ApiError('Conflict', 409, { reason: 'not_proposed', state: 'expired', message }),
+    );
+    await show([action()]);
+    api.listActions.mockClear();
+
+    const dialog = await openDialog('Approve');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Approve' }));
+
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(message);
+    await waitFor(() => expect(api.listActions).toHaveBeenCalled());
+  });
+
+  it('says a proposal is no longer open when the server gives no reason', async () => {
+    api.approveAction.mockRejectedValue(
+      new ApiError('Conflict', 409, { reason: 'not_proposed', state: 'rejected' }),
+    );
+    await show([action()]);
+
+    const dialog = await openDialog('Approve');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Approve' }));
+
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+      'This proposal is no longer open.',
+    );
+  });
+
   it('shows the message of a server that refused the move', async () => {
     api.approveAction.mockRejectedValue(
       new ApiError('Bad Gateway', 502, { message: 'ERR slot 5 is migrating' }),
@@ -529,6 +565,24 @@ describe('PlacementActions', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel the move' }));
 
     await waitFor(() => expect(api.cancelAction).toHaveBeenCalledWith('conn-1', 'act-2'));
+  });
+
+  it('shows only the running moves, their Cancel and Resume outside Approve mode', async () => {
+    await show([action(), running], PAUSED.getTime(), nodes, action().settingsSnapshot, false);
+
+    const list = await screen.findByRole('list', { name: 'Running slot moves' });
+    expect(within(list).getByRole('button', { name: 'Cancel' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Resume' })).toBeInTheDocument();
+    expect(screen.queryByRole('list', { name: 'Proposed slot moves' })).not.toBeInTheDocument();
+    expect(screen.queryByText('No slot move is proposed.')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument();
+  });
+
+  it('offers no Pause outside Approve mode', async () => {
+    await show([], null, nodes, action().settingsSnapshot, false);
+
+    await waitFor(() => expect(api.listActions).toHaveBeenCalled());
+    expect(screen.queryByRole('button', { name: 'Pause slot moves' })).not.toBeInTheDocument();
   });
 
   it('shows Pause while nothing is proposed and sends it', async () => {

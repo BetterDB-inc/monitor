@@ -24,6 +24,7 @@ export function refusalOf(err: unknown, reasons: Readonly<Record<string, string>
   }
   return {
     message:
+      (payload.reason === 'not_proposed' && payload.message) ||
       (payload.reason && reasons[payload.reason]) ||
       (payload.blockedBy && REBALANCE_BLOCKED[payload.blockedBy as RebalanceExecutionBlocker]) ||
       payload.message ||

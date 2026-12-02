@@ -533,6 +533,7 @@ const PLACEMENT_ACTIONS_DDL = `
     policy_version INTEGER NOT NULL,
     gate_decisions TEXT NOT NULL,
     approved_by TEXT,
+    proposed_by TEXT,
     load_before TEXT,
     load_projected TEXT,
     load_measured TEXT,
@@ -568,6 +569,7 @@ const PLACEMENT_ACTIONS_DDL = `
     job TEXT,
     cancel_requested_at INTEGER,
     cancel_accepted_at INTEGER,
+    cancel_maybe_sent_at INTEGER,
     failed_before_cancel TEXT,
     bytes_estimated REAL NOT NULL,
     keys_moved INTEGER NOT NULL,
@@ -2926,6 +2928,15 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (!placementStepCols.some((c) => c.name === 'claim_order')) {
       this.db.exec('ALTER TABLE placement_steps ADD COLUMN claim_order INTEGER');
     }
+    if (!placementStepCols.some((c) => c.name === 'cancel_maybe_sent_at')) {
+      this.db.exec('ALTER TABLE placement_steps ADD COLUMN cancel_maybe_sent_at INTEGER');
+    }
+    const placementActionCols = this.db.prepare('PRAGMA table_info(placement_actions)').all() as {
+      name: string;
+    }[];
+    if (!placementActionCols.some((c) => c.name === 'proposed_by')) {
+      this.db.exec('ALTER TABLE placement_actions ADD COLUMN proposed_by TEXT');
+    }
 
     // Idempotent migration for deployments that ran the PR 19 schema before
     // cron support landed.
@@ -3331,6 +3342,10 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       params.push(JSON.stringify(options.commands));
     } else if (options.commands !== undefined) {
       conditions.push("(commands IS NULL OR commands = '[]')");
+    }
+    if (options.dedupeKeys) {
+      conditions.push(`dedupe_key IN (${options.dedupeKeys.map(() => '?').join(', ')})`);
+      params.push(...options.dedupeKeys);
     }
     const direction = options.order === 'asc' ? 'ASC' : 'DESC';
     if (options.after) {
@@ -5044,10 +5059,11 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (!db) throw new Error('Database not initialized');
     assertPlacementSteps(action, steps);
     const stored = placementActionToCreate(action, Date.now());
-    return db.transaction(() => {
-      const taken = db
-        .prepare(
-          `SELECT 1 FROM placement_actions
+    return db
+      .transaction(() => {
+        const taken = db
+          .prepare(
+            `SELECT 1 FROM placement_actions
            WHERE connection_id = ? AND source_shard_id = ?
              AND state IN (${PLACEMENT_OPEN_STATES.map(() => '?').join(', ')})
            LIMIT 1`,

@@ -23,6 +23,7 @@ import {
 } from '../placement-steps';
 import { SYSTEM_PLACEMENT_ACTOR } from '../placement-actor';
 import { PLACEMENT_BUDGET_USED } from '../placement-gate';
+import { PLACEMENT_HTTP_STATUS, placementRefusal } from '../placement-http';
 
 const START = Date.UTC(2026, 10, 29, 12, 0);
 const MINUTE = 60_000;
@@ -1654,6 +1655,64 @@ describe('PlacementRunner', () => {
     });
   });
 
+  describe('without a PING baseline', () => {
+    let one: PlacementRunner;
+
+    const guardFor = async (seconds: number) => {
+      for (let second = 0; second < seconds; second += 1) {
+        await one.guard();
+        now += 1_000;
+      }
+    };
+
+    beforeEach(async () => {
+      one = runner(port, 'instance-1:host-a');
+      await one.run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+      port.report = {
+        jobViews: [{ jobName: 'job-1', sourceNodeId: 'src', targetNodeId: 't1', slotRange: '0-9' }],
+        finishedJobs: [],
+        failed: [],
+      };
+      now += 1_000;
+      await one.followRuns('seed-a');
+    });
+
+    it('stores the monitor that started the action with no PINGs', async () => {
+      expect((await store.getPlacementAction('action-1'))?.action.loadBefore).toEqual({
+        pings: [],
+        monitorId: 'instance-1:host-a',
+      });
+    });
+
+    it('trips from the first round after a restart of the monitor that started the action', async () => {
+      await one.stop();
+      one = runner(port, 'instance-1:host-a');
+      await one.followRuns('seed-a');
+      port.pings.set('t1', 100);
+
+      await guardFor(6);
+
+      expect(port.cancels).toEqual(['src']);
+      expect(port.tripped.map((each) => each.message)).toEqual([
+        'PING to node t1 took over 50 ms for 5 seconds.',
+      ]);
+    });
+
+    it('measures a baseline of its own on another monitor', async () => {
+      const two = runner(port, 'monitor-2');
+      await two.followRuns('seed-a');
+      port.pings.set('t1', 100);
+
+      for (let second = 0; second < 8; second += 1) {
+        await two.guard();
+        now += 1_000;
+      }
+
+      expect(port.cancels).toEqual([]);
+      expect(port.tripped).toEqual([]);
+    });
+  });
+
   describe('after the first step', () => {
     let one: PlacementRunner;
     let targets: string[] | null = null;
@@ -2499,7 +2558,7 @@ describe('PlacementRunner', () => {
         expect(warnings.join('\n')).toContain('clients unreadable');
       });
 
-      it('keeps guarding a step whose own cancel may have been sent, and records the try that is accepted', async () => {
+      it('keeps guarding a step whose own cancel may have been sent, and records each try that may have been sent', async () => {
         let calls = 0;
         port.cancelSlotMigrations = async (_connectionId, source) => {
           port.cancels.push(source.id);
@@ -2523,8 +2582,90 @@ describe('PlacementRunner', () => {
         expect(
           audits
             .filter((each) => each.action === 'placement.action.abort')
-            .map((each) => each.details?.outcome),
-        ).toEqual(['refused', 'cancelling']);
+            .map((each) => [each.details?.outcome, each.details?.message]),
+        ).toEqual([
+          ['refused', 'The connection was lost.'],
+          ['refused', 'No reply within 2 seconds.'],
+          ['cancelling', undefined],
+        ]);
+      });
+
+      it('records every guard cancel try that may have been sent', async () => {
+        port.cancelSlotMigrations = async (_connectionId, source) => {
+          port.cancels.push(source.id);
+          return { status: 'maybe_sent', message: 'No reply within 2 seconds.' };
+        };
+        port.pings.set('t1', 200);
+
+        await guardFor(21);
+
+        expect(port.cancels).toEqual(['src', 'src', 'src']);
+        expect(
+          audits
+            .filter((each) => each.action === 'placement.action.abort')
+            .map((each) => [each.statusCode, each.details?.outcome]),
+        ).toEqual([
+          [502, 'refused'],
+          [502, 'refused'],
+          [502, 'refused'],
+        ]);
+      });
+
+      it('ends the step cancelled when a guard cancel that got no answer did land', async () => {
+        port.cancelSlotMigrations = async (_connectionId, source) => {
+          port.cancels.push(source.id);
+          return { status: 'maybe_sent', message: 'No reply within 2 seconds.' };
+        };
+        port.pings.set('t1', 200);
+
+        await guardFor(6);
+        expect(port.cancels).toEqual(['src']);
+        let stored = await store.getPlacementAction('action-1');
+        expect(stored?.steps[0].cancelAcceptedAt).toBeNull();
+        expect(stored?.steps[0].cancelMaybeSentAt).toEqual(expect.any(Number));
+
+        port.report = {
+          jobViews: [],
+          finishedJobs: [],
+          failed: [{ jobName: 'job-1', message: 'Import cancelled by the source.' }],
+        };
+        now += 1_000;
+        await one.followRuns('seed-a');
+
+        stored = await store.getPlacementAction('action-1');
+        expect(stored?.steps[0]).toMatchObject({ state: 'cancelled' });
+        expect(stored?.action).toMatchObject({ state: 'aborted', message: SLOW_T1 });
+      });
+
+      it('stops following from its own read once a guard cancel got no answer', async () => {
+        port.cancelSlotMigrations = async (_connectionId, source) => {
+          port.cancels.push(source.id);
+          return { status: 'maybe_sent', message: 'No reply within 2 seconds.' };
+        };
+        port.pings.set('t1', 200);
+        expect(one.followsWithOwnRead('seed-a')).toBe(true);
+
+        await guardFor(6);
+
+        expect(port.cancels).toEqual(['src']);
+        expect(one.followsWithOwnRead('seed-a')).toBe(false);
+      });
+
+      it('reads the nodes afresh on a poll after a guard cancel that got no answer', async () => {
+        port.cancelSlotMigrations = async (_connectionId, source) => {
+          port.cancels.push(source.id);
+          return { status: 'maybe_sent', message: 'No reply within 2 seconds.' };
+        };
+        port.pings.set('t1', 200);
+        await guardFor(6);
+        const stale = port.nodes.map((each) => ({ ...each, slots: [...each.slots] }));
+        finishStep('t1', [[0, 9]]);
+
+        now += 1_000;
+        await one.followOnPoll('seed-a', { report: empty(), nodes: stale });
+
+        const stored = await store.getPlacementAction('action-1');
+        expect(stored?.steps[0]).toMatchObject({ state: 'done' });
       });
 
       it('keeps backing off a refused cancel through a round the full pool left blind', async () => {
@@ -2771,21 +2912,48 @@ describe('PlacementRunner', () => {
         ]);
       });
 
-      it('records the first try of a trip whose cancel is blocked', async () => {
+      it('reads the policy of each round through the guard reader the gate was given', async () => {
+        const read: string[] = [];
+        one.setGate(
+          async () => ({ allowed: true, blockers: [], warnings: [] }),
+          async () => {
+            read.push('gate');
+            return storedPolicy({ abortLatencyMs: 300 });
+          },
+          async () => {
+            read.push('guard');
+            return storedPolicy({ abortLatencyMs: 100 });
+          },
+        );
+        port.pings.set('t1', 200);
+
+        await guardFor(6);
+
+        expect(read).toEqual(['guard', 'guard', 'guard', 'guard', 'guard', 'guard']);
+        expect(port.cancels).toEqual(['src']);
+      });
+
+      it('writes no abort row for a trip whose cancel is blocked, as Cancel does', async () => {
         port.cancelBlocker = () => 'no_sign_in' as never;
         port.pings.set('t1', 200);
 
         await guardFor(6);
 
         expect(port.cancels).toEqual([]);
-        expect(audits.filter((each) => each.action === 'placement.action.abort')).toEqual([
-          expect.objectContaining({
-            actor: SYSTEM_PLACEMENT_ACTOR,
-            statusCode: 403,
-            targetId: 'action-1',
-            details: expect.objectContaining({ step: 0, outcome: 'blocked' }),
-          }),
-        ]);
+        expect(port.tripped).toHaveLength(1);
+        expect(audits.filter((each) => each.action === 'placement.action.abort')).toEqual([]);
+      });
+
+      it('writes no abort row for a trip whose step is no longer running, as Cancel does', async () => {
+        jest
+          .spyOn(one as unknown as { cancelRunning: () => Promise<unknown> }, 'cancelRunning')
+          .mockResolvedValue({ status: 'not_running' });
+        port.pings.set('t1', 200);
+
+        await guardFor(6);
+
+        expect(port.tripped).toHaveLength(1);
+        expect(audits.filter((each) => each.action === 'placement.action.abort')).toEqual([]);
       });
 
       it('sends no cancel when a job it did not start touches the source and leaves the action aborted_pending', async () => {
@@ -3563,6 +3731,7 @@ describe('PlacementRunner', () => {
           policyVersion: 0,
           gateDecisions: [],
           approvedBy: null,
+          proposedBy: null,
           loadBefore: null,
           loadProjected: { projectedRatio: 1.2 },
           loadMeasured: null,
@@ -3633,6 +3802,35 @@ describe('PlacementRunner', () => {
       });
       expect(read?.steps.map((step) => step.bytesEstimated)).toEqual([5000, 5000]);
       expect(port.sends.map((each) => each.targetNodeId)).toEqual(['t1']);
+    });
+
+    it('checks a proposal once when the caller already checked it', async () => {
+      const id = await propose();
+      now += MINUTE;
+      const made = runner();
+      const checked = (await store.getPlacementAction(id))!;
+      expect(await made.checkProposal(checked, confirmed())).toBeNull();
+      const check = jest.spyOn(made, 'checkProposal');
+
+      const result = await made.approve(id, confirmed(), ACTOR, 'ui', POLICY, checked);
+
+      expect(result.status).toBe('started');
+      expect(check).not.toHaveBeenCalled();
+    });
+
+    it('expires a proposal into the cache with its steps cancelled', async () => {
+      const id = await propose();
+      const made = runner();
+
+      const expired = await made.expireProposal(id, 'Gone.');
+
+      expect(expired).toMatchObject({ id, state: 'expired', message: 'Gone.' });
+      const read = await store.getPlacementAction(id);
+      expect(read?.steps.map((step) => step.job?.message)).toEqual([
+        'Not sent: the proposal expired.',
+        'Not sent: the proposal expired.',
+      ]);
+      expect(await made.expireProposal(id, 'Again.')).toBeNull();
     });
 
     it('starts a proposal confirmed with its moves in another order, in its own order', async () => {
@@ -3707,9 +3905,196 @@ describe('PlacementRunner', () => {
       expect(port.sends).toEqual([]);
     });
 
-    it.each(['no_plan', 'slots_moved', 'source_unhealthy', 'target_unhealthy', 'policy_excludes'])(
-      'expires a proposal whose plan the recheck drops with %s',
-      async (reason) => {
+    it('keeps a proposal open when this monitor holds no plan for its hot shard yet', async () => {
+      const id = await propose();
+      jest.spyOn(port, 'prepareSlotMove').mockResolvedValue({
+        status: 'blocked',
+        blockedBy: 'gate',
+        blockers: [
+          {
+            kind: 'unknown',
+            scope: 'source',
+            detail:
+              'This monitor has no plan for the hot shard yet, so the proposal stays open. Try again in a minute.',
+          },
+        ],
+      } as never);
+
+      const result = await runner().approve(id, confirmed(), ACTOR, 'ui', POLICY);
+
+      expect(result).toEqual({
+        status: 'blocked',
+        blockedBy: 'gate',
+        blockers: [
+          {
+            kind: 'unknown',
+            scope: 'source',
+            detail:
+              'This monitor has no plan for the hot shard yet, so the proposal stays open. Try again in a minute.',
+          },
+        ],
+      });
+      expect(PLACEMENT_HTTP_STATUS[result.status]).toBe(403);
+      const read = await store.getPlacementAction(id);
+      expect(read?.action.state).toBe('proposed');
+      expect(read?.steps.every((step) => step.state === 'planned')).toBe(true);
+      expect(port.sends).toEqual([]);
+    });
+
+    it('keeps a proposal open while another approved proposal runs', async () => {
+      const first = await propose('src');
+      const second = await propose('src2');
+      const made = runner();
+      expect((await made.approve(first, confirmed(), ACTOR, 'ui', POLICY)).status).toBe('started');
+      jest
+        .spyOn(port, 'prepareSlotMove')
+        .mockResolvedValue({ status: 'blocked', blockedBy: 'migration_running' } as never);
+
+      const result = await made.approve(second, confirmed('src2'), ACTOR, 'ui', POLICY);
+
+      expect(result).toEqual({ status: 'blocked', blockedBy: 'migration_running' });
+      expect(PLACEMENT_HTTP_STATUS[result.status]).toBe(403);
+      expect((await store.getPlacementAction(second))?.action.state).toBe('proposed');
+    });
+
+    it.each([
+      ['running', 'running'],
+      ['verifying', 'verifying'],
+      ['rolling_back', 'rolling back'],
+      ['aborted_pending', 'stopping'],
+    ] as const)(
+      'keeps a proposal open while another monitor holds one of its nodes %s, naming the holder',
+      async (state, said) => {
+        const id = await propose();
+        const holderPlan = plan('t3', ['t1']);
+        await store.createPlacementAction(
+          {
+            ...(await store.getPlacementAction(id))!.action,
+            id: 'holder',
+            clusterNodes: ['t3', 't1'],
+            plan: holderPlan,
+            sourceShardId: 't3',
+            state: 'approved',
+            proposedBy: 'monitor-b',
+          },
+          [],
+        );
+        await store.transitionPlacementAction('holder', ['approved'], {
+          state: 'running',
+          startedAt: START,
+        });
+        if (state !== 'running') {
+          await store.transitionPlacementAction('holder', ['running'], { state });
+        }
+
+        const result = await runner().approve(id, confirmed(), ACTOR, 'ui', POLICY);
+
+        expect(result).toEqual({
+          status: 'blocked',
+          blockedBy: 'gate',
+          blockers: [
+            {
+              kind: 'migration_running',
+              scope: 'target',
+              nodeId: 't1',
+              detail: `Placement action holder is ${said} on t1:6379, a node of this plan, so the proposal stays open. Approve it again once that action ends.`,
+            },
+          ],
+        });
+        expect(PLACEMENT_HTTP_STATUS[result.status]).toBe(403);
+        const read = await store.getPlacementAction(id);
+        expect(read?.action).toMatchObject({ state: 'proposed', approvedBy: null });
+        expect(read?.steps.every((step) => step.state === 'planned')).toBe(true);
+        expect(port.sends).toEqual([]);
+      },
+    );
+
+    it('names the hot shard when another action holds it', async () => {
+      const id = await propose();
+      await store.createPlacementAction(
+        {
+          ...(await store.getPlacementAction(id))!.action,
+          id: 'holder',
+          clusterNodes: ['t3', 'src'],
+          plan: plan('t3', ['src']),
+          sourceShardId: 't3',
+          state: 'approved',
+        },
+        [],
+      );
+      await store.transitionPlacementAction('holder', ['approved'], {
+        state: 'running',
+        startedAt: START,
+      });
+
+      const result = await runner().approve(id, confirmed(), ACTOR, 'ui', POLICY);
+
+      expect(result).toMatchObject({
+        blockers: [
+          {
+            scope: 'source',
+            nodeId: 'src',
+            detail: expect.stringContaining('Placement action holder is running on src:6379'),
+          },
+        ],
+      });
+      expect((await store.getPlacementAction(id))?.action.state).toBe('proposed');
+    });
+
+    it('ends a proposal whose node another monitor took after the check', async () => {
+      const id = await propose();
+      const transition = store.transitionPlacementAction.bind(store);
+      jest
+        .spyOn(store, 'transitionPlacementAction')
+        .mockImplementation(async (actionId, from, patch) => {
+          if (actionId === id && patch.state === 'running') {
+            await store.createPlacementAction(
+              {
+                ...(await store.getPlacementAction(id))!.action,
+                id: 'holder',
+                clusterNodes: ['t3', 't1'],
+                plan: plan('t3', ['t1']),
+                sourceShardId: 't3',
+                state: 'approved',
+                approvedBy: null,
+                proposedBy: 'monitor-b',
+              },
+              [],
+            );
+            await transition('holder', ['approved'], { state: 'running', startedAt: START });
+          }
+          return transition(actionId, from, patch);
+        });
+
+      const result = await runner().approve(id, confirmed(), ACTOR, 'ui', POLICY);
+
+      expect(result).toEqual({
+        status: 'not_proposed',
+        state: 'expired',
+        message: 'Another placement action holds a node of this plan, so this proposal ended.',
+      });
+      expect(PLACEMENT_HTTP_STATUS[result.status]).toBe(409);
+      const read = await store.getPlacementAction(id);
+      expect(read?.action).toMatchObject({
+        state: 'expired',
+        message: 'Another placement action holds a node of this plan.',
+      });
+      expect(read?.steps.some((step) => step.state === 'planned')).toBe(false);
+      expect(port.sends).toEqual([]);
+    });
+
+    it.each([
+      ['no_plan', 'The hot shard has no plan any more, so this proposal ended.'],
+      ['slots_moved', 'The hot shard no longer owns these slots, so this proposal ended.'],
+      ['source_unhealthy', 'The hot shard is not a healthy primary now, so this proposal ended.'],
+      ['target_unhealthy', 'A target shard is not a healthy primary now, so this proposal ended.'],
+      [
+        'policy_excludes',
+        'The placement policy now excludes a shard or a slot of this proposal, so it ended.',
+      ],
+    ])(
+      'expires a proposal whose plan the recheck drops with %s, storing the message it answers',
+      async (reason, message) => {
         const id = await propose();
         jest
           .spyOn(port, 'prepareSlotMove')
@@ -3719,9 +4104,9 @@ describe('PlacementRunner', () => {
 
         expect(result).toEqual({ status: 'changed', reason });
         const read = await store.getPlacementAction(id);
-        expect(read?.action).toMatchObject({
-          state: 'expired',
-          message: 'The plan changed before it was approved.',
+        expect(read?.action).toMatchObject({ state: 'expired', message });
+        expect(placementRefusal(result as never, { proposal: true }).getResponse()).toMatchObject({
+          message,
         });
         expect(read?.steps.every((step) => step.state === 'cancelled')).toBe(true);
       },

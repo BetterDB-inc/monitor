@@ -831,6 +831,10 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
         return stored.length === commands.length && stored.every((c, i) => c === commands[i]);
       });
     }
+    if (options.dedupeKeys) {
+      const keys = new Set(options.dedupeKeys);
+      filtered = filtered.filter((e) => e.dedupeKey !== undefined && keys.has(e.dedupeKey));
+    }
 
     const direction = options.order === 'asc' ? 1 : -1;
     const compare = (a: AnomalyEventCursor, b: AnomalyEventCursor) =>

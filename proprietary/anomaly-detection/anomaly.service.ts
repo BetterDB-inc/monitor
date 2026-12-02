@@ -132,6 +132,7 @@ import {
 } from './hash-tag-advisor';
 import {
   REBALANCE_REFRESH_MS,
+  isDefinitiveNoPlan,
   isTransientNoPlan,
   type RebalanceExecution,
   type RebalanceExecutionBlocker,
@@ -168,6 +169,7 @@ import {
   type PlacementNodeFacts,
 } from '../placement/placement-facts';
 import {
+  PLAN_NOT_READY,
   type ConfirmedMove,
   type RebalanceRunResult,
   type RunNode,
@@ -722,6 +724,7 @@ const SEED_RETRY_BASE_MS = 30_000;
 const SEED_RETRY_MAX_MS = 5 * 60_000;
 const OPEN_EVENTS_MAX_RETRY_MS = 60_000;
 const GUARD_EVENT_SAVE_ATTEMPTS = 3;
+const GUARD_EVENT_SAVE_RETRY_MS = 500;
 
 const ADOPTED_METRICS: MetricType[] = [
   MetricType.CLIENT_SATURATION,
@@ -7571,6 +7574,11 @@ export class AnomalyService
     );
   }
 
+  placementNoPlan(connectionId: string, shardId: string): RebalanceNoPlanReason | null {
+    const kept = this.hotShardRebalance.get(connectionId)?.get(hotShardSignature(shardId));
+    return kept?.verdict.kind === 'no_plan' ? kept.verdict.reason : null;
+  }
+
   private observedNodeOf(connectionId: string): string | null {
     return (
       this.connectionRegistry.getObservedNodeId(connectionId) ??
@@ -12592,8 +12600,20 @@ export class AnomalyService
         rebalance: detail && this.withExecution(connectionId, detail, false).rebalance,
       };
     };
+    const missing = (verdict: RebalanceVerdict | undefined): RebalanceRunResult => {
+      if (!this.clusterDiscovery || !this.dialsDataNodes(connectionId)) {
+        return { status: 'blocked', blockedBy: 'not_dialed' };
+      }
+      if (this.slotMigrationRunning(connectionId, false)) {
+        return { status: 'blocked', blockedBy: 'migration_running' };
+      }
+      if (options.part && !(verdict && isDefinitiveNoPlan(verdict))) {
+        return { status: 'blocked', blockedBy: 'gate', blockers: [PLAN_NOT_READY] };
+      }
+      return changed('no_plan');
+    };
     const cached = this.hotShardRebalance.get(connectionId)?.get(signature)?.verdict;
-    if (cached?.kind !== 'plan') return changed('no_plan');
+    if (cached?.kind !== 'plan') return missing(cached);
     let plan = cached;
     const blockedBy = this.rebalanceExecution(connectionId, plan, false).blockedBy;
     if (blockedBy) return { status: 'blocked', blockedBy };
@@ -12625,7 +12645,7 @@ export class AnomalyService
     }
     const latest = this.hotShardRebalance.get(connectionId)?.get(signature)?.verdict;
     if (latest !== cached) {
-      if (latest?.kind !== 'plan') return changed('no_plan');
+      if (latest?.kind !== 'plan') return missing(latest);
       const remade =
         matches(latest) &&
         latest.support === plan.support &&
@@ -12952,6 +12972,7 @@ export class AnomalyService
           );
           return null;
         }
+        await new Promise((resolve) => setTimeout(resolve, GUARD_EVENT_SAVE_RETRY_MS));
       }
     }
   }
@@ -13009,23 +13030,17 @@ export class AnomalyService
       this.clusterIdentity?.eventConnectionOf(action.connectionId) ?? action.connectionId;
     let stored: StoredAnomalyEvent[];
     try {
-      stored = (
-        await Promise.all(
-          [MetricType.PLACEMENT_ACTION, MetricType.PLACEMENT_ROLLBACK].map((metricType) =>
-            this.storage.getAnomalyEvents({
-              connectionId,
-              metricType,
-              resolved: false,
-              startTime: action.createdAt,
-            }),
-          ),
-        )
-      ).flat();
+      stored = await this.storage.getAnomalyEvents({
+        connectionId,
+        dedupeKeys: keys,
+        resolved: false,
+        startTime: action.createdAt,
+      });
     } catch (err) {
       for (const id of ids) await this.resolveAnomalyOutcome(id);
       throw err;
     }
-    for (const event of stored) if (keys.includes(event.dedupeKey ?? '')) ids.add(event.id);
+    for (const event of stored) ids.add(event.id);
     for (const id of ids) await this.resolveAnomalyOutcome(id);
   }
 
@@ -13101,11 +13116,16 @@ export class AnomalyService
       executionBlocker(plan, {
         enabled: this.slotMigrationEnabled(),
         dialed: !!this.clusterDiscovery && this.dialsDataNodes(connectionId),
-        migrationRunning:
-          (this.slotMoveFollower?.actionOpen(connectionId, countStarting) ?? false) ||
-          this.slotMigrationsListed.has(connectionId),
+        migrationRunning: this.slotMigrationRunning(connectionId, countStarting),
       }) ?? this.refusedRebalancePlans.get(plan);
     return blockedBy ? { available: false, blockedBy } : { available: true };
+  }
+
+  private slotMigrationRunning(connectionId: string, countStarting: boolean): boolean {
+    return (
+      (this.slotMoveFollower?.actionOpen(connectionId, countStarting) ?? false) ||
+      this.slotMigrationsListed.has(connectionId)
+    );
   }
 
   private withExecution(

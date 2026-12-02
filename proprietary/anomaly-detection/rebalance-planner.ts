@@ -24,7 +24,10 @@ export class PlacementPolicyUnreadableError extends Error {
   }
 }
 
-export function movesExcludedBy(plan: RebalancePlan, policy: RebalancePolicy): boolean {
+export function movesExcludedBy(
+  plan: Pick<RebalancePlan, 'sourceShardId' | 'moves'>,
+  policy: RebalancePolicy,
+): boolean {
   const shards = new Set(policy.excludedShardIds);
   const slots = new Set(policy.excludedSlots);
   if (shards.has(plan.sourceShardId)) return true;
@@ -237,6 +240,16 @@ const TRANSIENT_NO_PLAN_REASONS: readonly RebalanceNoPlanReason[] = [
 
 export function isTransientNoPlan(verdict: RebalanceVerdict): boolean {
   return verdict.kind === 'no_plan' && TRANSIENT_NO_PLAN_REASONS.includes(verdict.reason);
+}
+
+const UNSETTLED_NO_PLAN_REASONS: readonly RebalanceNoPlanReason[] = [
+  ...TRANSIENT_NO_PLAN_REASONS,
+  'unhealthy_node',
+  'policy_unreadable',
+];
+
+export function isDefinitiveNoPlan(verdict: RebalanceVerdict): verdict is RebalanceNoPlan {
+  return verdict.kind === 'no_plan' && !UNSETTLED_NO_PLAN_REASONS.includes(verdict.reason);
 }
 
 function cpuOf(slots: readonly SlotLoadRate[]): number {

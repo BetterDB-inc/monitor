@@ -80,6 +80,7 @@ const action = (overrides: Partial<PlacementAction> = {}): PlacementAction => ({
     via: 'session',
     tokenId: null,
   },
+  proposedBy: null,
   loadBefore: null,
   loadProjected: null,
   loadMeasured: null,
@@ -498,6 +499,30 @@ describe('stepAsRun', () => {
         NOW,
       ),
     ).toBe('cancel_pending');
+  });
+
+  it('reads the failure of a step whose guard cancel may have been sent as cancelled', () => {
+    const running = step({
+      state: 'running',
+      sendingAt: NOW - 2 * MINUTE,
+      cancelRequestedAt: NOW - 2_000,
+      cancelMaybeSentAt: NOW - 2_000,
+      failedBeforeCancel: [],
+      job: { jobName: 'job-1', state: 'running' },
+    });
+    const failure = { jobName: 'job-1', message: 'Import cancelled by the source.' };
+
+    expect(
+      cancelledFailure(
+        stepAsRun(running),
+        { jobName: 'job-1', sourceNodeId: 'src', targetNodeId: 't1', slots: '0-9' },
+        NOW,
+      ),
+    ).toBe('cancelled');
+    expect(followStep(running, report({ failed: [failure] }), before(), NOW)).toMatchObject({
+      state: 'cancelled',
+      job: { jobName: 'job-1', state: 'cancelled' },
+    });
   });
 
   it('lets a later failure of the same move through once the cancelled step ended', () => {
