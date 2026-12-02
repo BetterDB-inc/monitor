@@ -231,6 +231,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
         );
       },
       (seedId) => this.storedPolicyOf(seedId),
+      async (seedId) => this.policyReadOf(seedId, await this.cachedPolicy(seedId)),
     );
     this.anomaly.setClusterNodesObserver((connectionId, nodes, at) =>
       this.observeEpochs(connectionId, nodes, at),
@@ -395,7 +396,13 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   private async storedPolicyOf(
     seedId: string,
   ): Promise<PlacementSettingsRead & { mode: PlacementMode }> {
-    const policy = await this.readPolicy(seedId);
+    return this.policyReadOf(seedId, await this.readPolicy(seedId));
+  }
+
+  private policyReadOf(
+    seedId: string,
+    policy: PlacementPolicy | null,
+  ): PlacementSettingsRead & { mode: PlacementMode } {
     return { ...settingsReadOf(policy), mode: this.modeOf(policy, seedId) };
   }
 

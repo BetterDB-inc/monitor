@@ -685,6 +685,22 @@ describe('PlacementService', () => {
       expect(read).toHaveBeenCalledTimes(1);
     });
 
+    it('lets the guard read the policy once per half minute', async () => {
+      const { service, runner, storage } = await setup();
+      service.onModuleInit();
+      const guardPolicyOf = runner.setGate.mock.calls.at(-1)?.[2] as (
+        seedId: string,
+      ) => Promise<{ settings: { abortLatencyMs: number }; mode: string }>;
+      const read = jest.spyOn(storage, 'getPlacementPolicy');
+
+      const first = await guardPolicyOf('seed');
+      await guardPolicyOf('seed');
+
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(first.settings.abortLatencyMs).toEqual(expect.any(Number));
+      expect(first.mode).toEqual(expect.any(String));
+    });
+
     it('gives the planner a policy saved on another instance after half a minute', async () => {
       jest.useFakeTimers({ now: 1_000_000 });
       try {

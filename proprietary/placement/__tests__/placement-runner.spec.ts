@@ -2712,6 +2712,27 @@ describe('PlacementRunner', () => {
         ]);
       });
 
+      it('reads the policy of each round through the guard reader the gate was given', async () => {
+        const read: string[] = [];
+        one.setGate(
+          async () => ({ allowed: true, blockers: [], warnings: [] }),
+          async () => {
+            read.push('gate');
+            return storedPolicy({ abortLatencyMs: 300 });
+          },
+          async () => {
+            read.push('guard');
+            return storedPolicy({ abortLatencyMs: 100 });
+          },
+        );
+        port.pings.set('t1', 200);
+
+        await guardFor(6);
+
+        expect(read).toEqual(['guard', 'guard', 'guard', 'guard', 'guard', 'guard']);
+        expect(port.cancels).toEqual(['src']);
+      });
+
       it('records the first try of a trip whose cancel is blocked', async () => {
         port.cancelBlocker = () => 'no_sign_in' as never;
         port.pings.set('t1', 200);

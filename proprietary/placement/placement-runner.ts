@@ -334,6 +334,7 @@ export class PlacementRunner implements SlotMoveFollower {
   private guardedNow = false;
   private gate: PlacementStepGate | null = null;
   private policyOf: PlacementPolicyOf | null = null;
+  private guardPolicyOf: PlacementPolicyOf | null = null;
   private readonly guardSettings = new Map<string, PlacementSettings>();
   private readonly removed = new Set<string>();
   private readonly closing = new Map<string, string | undefined>();
@@ -495,9 +496,14 @@ export class PlacementRunner implements SlotMoveFollower {
     else this.closing.delete(actionId);
   }
 
-  setGate(gate: PlacementStepGate | null, policyOf: PlacementPolicyOf | null = null): void {
+  setGate(
+    gate: PlacementStepGate | null,
+    policyOf: PlacementPolicyOf | null = null,
+    guardPolicyOf: PlacementPolicyOf | null = policyOf,
+  ): void {
     this.gate = gate;
     this.policyOf = policyOf;
+    this.guardPolicyOf = guardPolicyOf;
   }
 
   private entriesOf(seedId: string): Entry[] {
@@ -1639,9 +1645,9 @@ export class PlacementRunner implements SlotMoveFollower {
   }
 
   private async readGuardSettings(seedId: string): Promise<void> {
-    if (!this.policyOf) return;
+    if (!this.guardPolicyOf) return;
     try {
-      const read = await withTimeout(this.policyOf(seedId), PLACEMENT_GUARD_PING_TIMEOUT_MS);
+      const read = await withTimeout(this.guardPolicyOf(seedId), PLACEMENT_GUARD_PING_TIMEOUT_MS);
       this.guardSettings.set(seedId, read.settings);
     } catch {
       return;
