@@ -2436,6 +2436,39 @@ describe('PlacementService in Approve mode', () => {
     expect(runner.approve).not.toHaveBeenCalled();
   });
 
+  it.each([
+    [
+      'slot moves are off on this install',
+      { env: { BETTERDB_SLOT_MIGRATION: 'false' } },
+      'Running slot moves is off on this install (BETTERDB_SLOT_MIGRATION).',
+    ],
+    [
+      'the server versions cannot be read',
+      { primaries: null },
+      'The server versions of the primaries could not be read.',
+    ],
+  ] as Array<[string, Setup, string]>)(
+    'names why Approve is unavailable when it is stored but %s',
+    async (_why, options, reason) => {
+      const { service, storage, runner } = await setup(options);
+      await storage.savePlacementMode({ connectionId: 'seed', mode: 'approve', updatedAt: 1 });
+      await propose(storage);
+
+      await expect(service.approveAction('seed', 'p1', moves, request)).resolves.toEqual({
+        status: 'blocked',
+        blockedBy: 'gate',
+        blockers: [
+          {
+            kind: 'mode',
+            scope: 'cluster',
+            detail: `The cluster is set to Approve, but Approve is unavailable: ${reason}`,
+          },
+        ],
+      });
+      expect(runner.approve).not.toHaveBeenCalled();
+    },
+  );
+
   it('does not approve while slot moves are paused, and does again once resumed', async () => {
     const { service, storage, runner } = await approving();
     await propose(storage);

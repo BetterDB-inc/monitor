@@ -684,7 +684,11 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     const policy = await this.readPolicy(seedId);
     const mode = await this.runningMode(seedId, policy);
     if (mode !== 'approve') {
-      return { status: 'blocked', blockedBy: 'gate', blockers: [NOT_APPROVE_MODE] };
+      return {
+        status: 'blocked',
+        blockedBy: 'gate',
+        blockers: [await this.notApprovingBlocker(seedId, policy)],
+      };
     }
     const targets = targetsOf(confirmed);
     const { gate, read } = await this.gateAndRead(
@@ -711,6 +715,21 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     });
     this.noteRefusal(seedId, result);
     return result;
+  }
+
+  private async notApprovingBlocker(
+    seedId: string,
+    policy: PlacementPolicy | null,
+  ): Promise<PlacementBlocker> {
+    if (this.modeOf(policy, seedId) !== 'approve') return NOT_APPROVE_MODE;
+    const support = await this.support(seedId);
+    const { blockedBy } = support.modes.approve;
+    const issue = support.issues.find((each) => each.reason === blockedBy);
+    if (!issue) return NOT_APPROVE_MODE;
+    return {
+      ...NOT_APPROVE_MODE,
+      detail: `The cluster is set to Approve, but Approve is unavailable: ${issue.detail}`,
+    };
   }
 
   async rejectAction(
