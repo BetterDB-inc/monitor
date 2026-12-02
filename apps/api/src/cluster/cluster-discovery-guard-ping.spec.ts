@@ -252,7 +252,7 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
     service.keepPingClients([]);
     discovered();
 
-    expect(await pinging).toBeNull();
+    expect(await pinging).toBe('not_kept');
     await wait(50);
     expect(sockets).toHaveLength(0);
   });
@@ -498,7 +498,7 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
     service.keepPingClients([]);
     expect(await closed(1)).toBe(true);
     expect(closes.count).toBe(1);
-    expect(await service.pingNodeAlone(NODE_ID, 'seed', 500)).toBeNull();
+    expect(await service.pingNodeAlone(NODE_ID, 'seed', 500)).toBe('not_kept');
     expect(sockets).toHaveLength(1);
 
     service.keepPingClients([{ connectionId: 'seed', nodeId: NODE_ID }]);

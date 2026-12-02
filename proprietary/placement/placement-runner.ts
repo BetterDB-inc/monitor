@@ -163,7 +163,7 @@ export interface SlotMovePort {
     connectionId: string,
     nodeId: string,
     timeoutMs: number,
-  ): Promise<number | null | 'unlisted' | 'no_slot'>;
+  ): Promise<number | null | 'unlisted' | 'no_slot' | 'not_kept'>;
   keepPingClients(nodes: ReadonlyArray<{ connectionId: string; nodeId: string }>): void;
   placementGuardTripped(
     connectionId: string,
@@ -405,7 +405,7 @@ function stillLive(entry: Entry, sampled: PlacementStep): boolean {
   );
 }
 
-type PingReply = { rtt: number | null | 'unlisted' | 'no_slot'; at: number };
+type PingReply = { rtt: number | null | 'unlisted' | 'no_slot' | 'not_kept'; at: number };
 
 const rollsBack = (action: PlacementAction) =>
   action.kind === 'rollback' || action.state === 'rolling_back';
@@ -1749,6 +1749,7 @@ export class PlacementRunner implements SlotMoveFollower {
     const to = from + windowMinutes * MINUTE_MS;
     if (now < from) return entry;
     if (now < to) {
+      this.keepPingClientsWith(action.id, entry);
       await this.pingVerified(action, steps, now);
       return entry;
     }
@@ -1764,6 +1765,7 @@ export class PlacementRunner implements SlotMoveFollower {
     });
     if (!written) return entry;
     this.verifyPings.delete(action.id);
+    this.keepPingClientsWith(action.id, null);
     if (rollBack) return this.rollBack(this.withAction(entry, written));
     await this.closeEvents(written);
     await this.announce(written);
@@ -1791,7 +1793,7 @@ export class PlacementRunner implements SlotMoveFollower {
       pingP50Ms: Object.fromEntries(
         nodes.flatMap((nodeId, index) => {
           const rtt = replies[index];
-          return rtt === 'no_slot' ? [] : [[nodeId, rtt]];
+          return rtt === 'no_slot' || rtt === 'not_kept' ? [] : [[nodeId, rtt]];
         }),
       ),
     });
@@ -2092,6 +2094,20 @@ export class PlacementRunner implements SlotMoveFollower {
     );
   }
 
+  private keepPingClientsWith(actionId: string, verifying: Entry | null): void {
+    const pinged = this.watchedSteps().flatMap(({ entry, step }) =>
+      guardedNodes(entry.action, step).map((node) => ({
+        connectionId: entry.action.connectionId,
+        nodeId: node.nodeId,
+      })),
+    );
+    const others = this.verifyingEntries().filter((entry) => entry.action.id !== actionId);
+    this.port.keepPingClients([
+      ...pinged,
+      ...this.verifiedPingNodes(verifying ? [...others, verifying] : others),
+    ]);
+  }
+
   private verifiedPingNodes(
     verifying: readonly Entry[],
   ): { connectionId: string; nodeId: string }[] {
@@ -2239,7 +2255,7 @@ export class PlacementRunner implements SlotMoveFollower {
     nodes.forEach((node, index) => {
       const key = `${seedId} ${node.nodeId}`;
       const { rtt, at } = replies[index];
-      if (rtt === 'no_slot') {
+      if (rtt === 'no_slot' || rtt === 'not_kept') {
         allFast = false;
         return;
       }

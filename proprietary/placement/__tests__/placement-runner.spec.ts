@@ -97,9 +97,10 @@ class FakePort implements SlotMovePort {
   resolved: string[][] = [];
   endedActions: string[] = [];
   outcomes: Array<{ id: string; state: string }> = [];
-  pings = new Map<string, number | null | 'unlisted' | 'no_slot'>();
+  pings = new Map<string, number | null | 'unlisted' | 'no_slot' | 'not_kept'>();
   pinged: string[] = [];
   kept: Array<Array<{ connectionId: string; nodeId: string }>> = [];
+  pingKept: Set<string> | null = null;
   tripped: Array<{ connectionId: string; actionId: string; message: string }> = [];
   slotCpu = new Map<string, number>();
 
@@ -161,7 +162,10 @@ class FakePort implements SlotMovePort {
   async placementActionOutcome(action: PlacementAction) {
     this.outcomes.push({ id: action.id, state: action.state });
   }
-  async pingNode(_connectionId: string, nodeId: string) {
+  async pingNode(connectionId: string, nodeId: string) {
+    if (this.pingKept && !this.pingKept.has(`${this.seedOf(connectionId)} ${nodeId}`)) {
+      return 'not_kept' as const;
+    }
     this.pinged.push(nodeId);
     const rtt = this.pings.get(nodeId);
     return rtt === undefined ? 1 : rtt;
@@ -171,6 +175,9 @@ class FakePort implements SlotMovePort {
   }
   keepPingClients(nodes: ReadonlyArray<{ connectionId: string; nodeId: string }>) {
     this.kept.push(nodes.map((node) => ({ ...node })));
+    this.pingKept = new Set(
+      nodes.map(({ connectionId, nodeId }) => `${this.seedOf(connectionId)} ${nodeId}`),
+    );
   }
 }
 
@@ -185,6 +192,7 @@ describe('PlacementRunner', () => {
   let lagged: Set<number>;
   let delays: number[];
   let guarded: boolean[];
+  let onGuarded: ((guarded: boolean) => void) | null;
 
   const runner = (on = port, monitorId?: string) => {
     const made = new PlacementRunner({
@@ -197,7 +205,10 @@ describe('PlacementRunner', () => {
       audit: (input) => audits.push(input),
       warn: (message) => warnings.push(message),
       loopDelayMs: () => delays.shift() ?? (lagged.has(now) ? 150 : 0),
-      onGuarded: (each) => guarded.push(each),
+      onGuarded: (each) => {
+        guarded.push(each);
+        onGuarded?.(each);
+      },
     });
     made.setGate(async () => ({ allowed: true, blockers: [], warnings: [] }));
     return made;
@@ -221,6 +232,7 @@ describe('PlacementRunner', () => {
     lagged = new Set();
     delays = [];
     guarded = [];
+    onGuarded = null;
   });
 
   it('raises a placement_action event for the first step and records its start for the person', async () => {
@@ -1570,6 +1582,16 @@ describe('PlacementRunner', () => {
         'The placement guard could not PING 3 nodes: the node connection pool is full, so it cannot see them.',
         'The placement guard could not PING 3 nodes: the node connection pool is full, so it cannot see them.',
       ]);
+    });
+
+    it('does not trip or warn on nodes whose PING clients were released', async () => {
+      for (const node of ['src', 't1', 't1-replica']) port.pings.set(node, 'not_kept');
+
+      await guardFor(62);
+
+      expect(port.cancels).toEqual([]);
+      expect(port.tripped).toEqual([]);
+      expect(warnings).toEqual([]);
     });
 
     it('trips as usual once the pool has room again and a node is slow', async () => {
@@ -4179,6 +4201,36 @@ describe('PlacementRunner', () => {
     it('takes no PING sample while a full pool leaves no client, so the move is not judged worse', async () => {
       await start();
       port.pings.set('t1', 'no_slot');
+
+      await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+      const action = await stored();
+      expect(action.state).toBe('succeeded');
+      expect(action.verdict).toMatchObject({ verdict: 'pass', worse: [] });
+    });
+
+    it('passes a healthy move when the guard ran its last round as the move ended', async () => {
+      const rounds: Promise<void>[] = [];
+      onGuarded = (each) => {
+        if (!each) rounds.push(one.guard());
+      };
+      await start();
+      await Promise.all(rounds);
+      expect(rounds).toHaveLength(2);
+      const pingedBefore = port.pinged.length;
+
+      await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+      const action = await stored();
+      expect(action.state).toBe('succeeded');
+      expect(action.verdict).toMatchObject({ verdict: 'pass', worse: [] });
+      expect(new Set(port.pinged.slice(pingedBefore))).toEqual(new Set(['src', 't1', 't2']));
+      expect(port.kept.at(-1)).toEqual([]);
+    });
+
+    it('takes no PING sample for a node whose client was released, so the move is not judged worse', async () => {
+      await start();
+      port.pings.set('t1', 'not_kept');
 
       await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
 
