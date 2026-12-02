@@ -36,6 +36,7 @@ import {
 } from '../anomaly-detection/slot-rebalance-run';
 import { countSlots } from '../anomaly-detection/topology-divergence';
 import { withTimeout } from '@app/common/utils/with-timeout';
+import { holdsPlacementLocks } from '@app/storage/adapters/placement-action-rows';
 import {
   actionRunView,
   budgetUse,
@@ -283,6 +284,10 @@ const GATE_NOT_READY = closedGate('The safety checks are not ready yet.');
 const GATE_UNREADABLE = closedGate('Could not run the safety checks.');
 const CLUSTER_UNREADABLE = closedGate('Could not read the cluster.');
 const NODE_HELD = 'Another placement action holds a node of this plan.';
+const HOLDING: Partial<Record<PlacementActionState, string>> = {
+  rolling_back: 'rolling back',
+  aborted_pending: 'stopping',
+};
 const CANCELLED = 'Cancelled.';
 const START_STATUS: Record<SlotMoveCall['status'], number> = {
   sent: 200,
@@ -912,6 +917,8 @@ export class PlacementRunner implements SlotMoveFollower {
         const spent = await this.budgetBlocker(seedId, bytes[0], policy.settings, now);
         if (spent) return { status: 'blocked', blockedBy: 'gate', blockers: [spent] };
       }
+      const held = await this.heldNode(proposal);
+      if (held) return { status: 'blocked', blockedBy: 'gate', blockers: [held] };
       const approved = await this.store.transitionPlacementAction(actionId, ['proposed'], {
         state: 'approved',
         approvedBy: {
@@ -950,6 +957,29 @@ export class PlacementRunner implements SlotMoveFollower {
     } finally {
       this.starting.delete(seedId);
     }
+  }
+
+  private async heldNode(proposal: PlacementAction): Promise<PlacementBlocker | null> {
+    const nodes = new Set(proposal.clusterNodes);
+    for (const holder of await this.store.listOpenPlacementActions()) {
+      if (holder.id === proposal.id || !holdsPlacementLocks(holder.state)) continue;
+      const nodeId = holder.clusterNodes.find((each) => nodes.has(each));
+      if (nodeId === undefined) continue;
+      const source = nodeId === proposal.sourceShardId;
+      const address = source
+        ? (proposal.plan as Partial<RebalancePlan> | null)?.projection?.find(
+            (row) => row.role === 'source',
+          )?.nodeAddr
+        : plannedMovesOf(proposal).find((move) => move.targetShardId === nodeId)?.targetAddr;
+      const state = HOLDING[holder.state] ?? holder.state;
+      return {
+        kind: 'migration_running',
+        scope: source ? 'source' : 'target',
+        nodeId,
+        detail: `Placement action ${holder.id} is ${state} on ${address ?? nodeId}, a node of this plan, so the proposal stays open. Approve it again once that action ends.`,
+      };
+    }
+    return null;
   }
 
   async reject(actionId: string): Promise<PlacementRejectResult> {

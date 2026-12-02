@@ -3841,6 +3841,90 @@ describe('PlacementRunner', () => {
     });
 
     it.each([
+      ['running', 'running'],
+      ['verifying', 'verifying'],
+      ['rolling_back', 'rolling back'],
+      ['aborted_pending', 'stopping'],
+    ] as const)(
+      'keeps a proposal open while another monitor holds one of its nodes %s, naming the holder',
+      async (state, said) => {
+        const id = await propose();
+        const holderPlan = plan('t3', ['t1']);
+        await store.createPlacementAction(
+          {
+            ...(await store.getPlacementAction(id))!.action,
+            id: 'holder',
+            clusterNodes: ['t3', 't1'],
+            plan: holderPlan,
+            sourceShardId: 't3',
+            state: 'approved',
+            proposedBy: 'monitor-b',
+          },
+          [],
+        );
+        await store.transitionPlacementAction('holder', ['approved'], {
+          state: 'running',
+          startedAt: START,
+        });
+        if (state !== 'running') {
+          await store.transitionPlacementAction('holder', ['running'], { state });
+        }
+
+        const result = await runner().approve(id, confirmed(), ACTOR, 'ui', POLICY);
+
+        expect(result).toEqual({
+          status: 'blocked',
+          blockedBy: 'gate',
+          blockers: [
+            {
+              kind: 'migration_running',
+              scope: 'target',
+              nodeId: 't1',
+              detail: `Placement action holder is ${said} on t1:6379, a node of this plan, so the proposal stays open. Approve it again once that action ends.`,
+            },
+          ],
+        });
+        expect(PLACEMENT_HTTP_STATUS[result.status]).toBe(403);
+        const read = await store.getPlacementAction(id);
+        expect(read?.action).toMatchObject({ state: 'proposed', approvedBy: null });
+        expect(read?.steps.every((step) => step.state === 'planned')).toBe(true);
+        expect(port.sends).toEqual([]);
+      },
+    );
+
+    it('names the hot shard when another action holds it', async () => {
+      const id = await propose();
+      await store.createPlacementAction(
+        {
+          ...(await store.getPlacementAction(id))!.action,
+          id: 'holder',
+          clusterNodes: ['t3', 'src'],
+          plan: plan('t3', ['src']),
+          sourceShardId: 't3',
+          state: 'approved',
+        },
+        [],
+      );
+      await store.transitionPlacementAction('holder', ['approved'], {
+        state: 'running',
+        startedAt: START,
+      });
+
+      const result = await runner().approve(id, confirmed(), ACTOR, 'ui', POLICY);
+
+      expect(result).toMatchObject({
+        blockers: [
+          {
+            scope: 'source',
+            nodeId: 'src',
+            detail: expect.stringContaining('Placement action holder is running on src:6379'),
+          },
+        ],
+      });
+      expect((await store.getPlacementAction(id))?.action.state).toBe('proposed');
+    });
+
+    it.each([
       ['no_plan', 'The hot shard has no plan any more, so this proposal ended.'],
       ['slots_moved', 'The hot shard no longer owns these slots, so this proposal ended.'],
       ['source_unhealthy', 'The hot shard is not a healthy primary now, so this proposal ended.'],
