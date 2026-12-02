@@ -132,6 +132,28 @@ test('names the state of an action that is no longer proposed', async () => {
   assert.match(result.content[0].text, /p1 is expired, not proposed/);
 });
 
+test('says why a proposal ended when its approval lost a node', async () => {
+  const message = 'Another placement action holds a node of this plan, so this proposal ended.';
+  const { api } = apiReturning(
+    new HttpError('Request failed with status 409', 409, {
+      reason: 'not_proposed',
+      state: 'expired',
+      message,
+    }),
+  );
+  const result = await runPlacementTool(api, {
+    tool: 'approve_placement_action',
+    instanceId: 'seed',
+    actionId: 'p1',
+    moves,
+  });
+  assert.equal(result.isError, true);
+  assert.equal(
+    result.content[0].text,
+    `Placement action p1 is expired, not proposed, so it cannot be approved or rejected. ${message}`,
+  );
+});
+
 test('lists the blockers of a move the gate holds back', async () => {
   const { api } = apiReturning(
     new HttpError('Request failed with status 403', 403, {

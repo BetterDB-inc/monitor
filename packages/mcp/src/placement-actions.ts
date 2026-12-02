@@ -113,11 +113,13 @@ export function placementFailureText(call: PlacementToolCall, failure: HttpFailu
   const { status, body } = failure;
   const reason = field(body, 'reason');
   const state = field(body, 'state');
+  const message = field(body, 'message');
   if (status === 409 && reason === 'plan_changed') {
     return 'The plan changed since it was proposed, so nothing was moved. Read the action again with list_placement_actions and approve the moves it shows now.';
   }
   if (status === 409 && reason === 'not_proposed') {
-    return `Placement action ${(call as { actionId: string }).actionId} is ${String(state)}, not proposed, so it cannot be approved or rejected.`;
+    const ended = typeof message === 'string' ? ` ${message}` : '';
+    return `Placement action ${(call as { actionId: string }).actionId} is ${String(state)}, not proposed, so it cannot be approved or rejected.${ended}`;
   }
   if (status === 409 && reason === 'not_running') {
     return `Placement action ${(call as { actionId: string }).actionId} is not running, so there is nothing to cancel.`;
@@ -125,7 +127,6 @@ export function placementFailureText(call: PlacementToolCall, failure: HttpFailu
   if (status === 409 && reason === 'foreign_job') {
     return `The running slot migration was not started by this action (${String(field(body, 'jobName'))}), so it was not cancelled.`;
   }
-  const message = field(body, 'message');
   if (status === 409 && typeof message === 'string') return message;
   if (status === 403) {
     const blockedBy = field(body, 'blockedBy');
