@@ -721,6 +721,7 @@ const SEED_RETRY_BASE_MS = 30_000;
 const SEED_RETRY_MAX_MS = 5 * 60_000;
 const OPEN_EVENTS_MAX_RETRY_MS = 60_000;
 const GUARD_EVENT_SAVE_ATTEMPTS = 3;
+const GUARD_EVENT_SAVE_RETRY_MS = 500;
 
 const ADOPTED_METRICS: MetricType[] = [
   MetricType.CLIENT_SATURATION,
@@ -12924,6 +12925,7 @@ export class AnomalyService
           );
           return null;
         }
+        await new Promise((resolve) => setTimeout(resolve, GUARD_EVENT_SAVE_RETRY_MS));
       }
     }
   }
@@ -12938,23 +12940,17 @@ export class AnomalyService
       this.clusterIdentity?.eventConnectionOf(action.connectionId) ?? action.connectionId;
     let stored: StoredAnomalyEvent[];
     try {
-      stored = (
-        await Promise.all(
-          [MetricType.PLACEMENT_ACTION, MetricType.PLACEMENT_ROLLBACK].map((metricType) =>
-            this.storage.getAnomalyEvents({
-              connectionId,
-              metricType,
-              resolved: false,
-              startTime: action.createdAt,
-            }),
-          ),
-        )
-      ).flat();
+      stored = await this.storage.getAnomalyEvents({
+        connectionId,
+        dedupeKeys: keys,
+        resolved: false,
+        startTime: action.createdAt,
+      });
     } catch (err) {
       for (const id of ids) await this.resolveAnomalyOutcome(id);
       throw err;
     }
-    for (const event of stored) if (keys.includes(event.dedupeKey ?? '')) ids.add(event.id);
+    for (const event of stored) ids.add(event.id);
     for (const id of ids) await this.resolveAnomalyOutcome(id);
   }
 

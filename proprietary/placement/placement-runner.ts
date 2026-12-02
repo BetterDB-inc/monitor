@@ -403,7 +403,6 @@ export class PlacementRunner implements SlotMoveFollower {
   private readonly pings = new PingWindow();
   private readonly guards = new Map<string, ActionGuard>();
   private readonly guardEvents = new Set<Promise<void>>();
-  private readonly started = new Set<string>();
   private skipping: { since: number; warned: boolean } | null = null;
   private countedAt: number | null = null;
   private blindWarnedAt: number | null = null;
@@ -600,9 +599,6 @@ export class PlacementRunner implements SlotMoveFollower {
       if (entries.size === 0) this.cache.delete(seedId);
     }
     this.noteGuarded();
-    for (const id of this.started) {
-      if (![...this.cache.values()].some((entries) => entries.has(id))) this.started.delete(id);
-    }
   }
 
   private withStep(entry: Entry, step: PlacementStep): Entry {
@@ -789,9 +785,7 @@ export class PlacementRunner implements SlotMoveFollower {
           tokenId: actor.tokenId,
         },
         proposedBy: null,
-        loadBefore: policy.pingBaseline
-          ? { pings: policy.pingBaseline, monitorId: this.monitorId }
-          : null,
+        loadBefore: { pings: policy.pingBaseline ?? [], monitorId: this.monitorId },
         loadProjected: source ? { projectedRatio: source.after.ratio } : null,
         loadMeasured: null,
         verdict: null,
@@ -933,9 +927,7 @@ export class PlacementRunner implements SlotMoveFollower {
         approvedAt: now,
         settingsSnapshot: policy.settings,
         policyVersion: policy.version,
-        loadBefore: policy.pingBaseline
-          ? { pings: policy.pingBaseline, monitorId: this.monitorId }
-          : null,
+        loadBefore: { pings: policy.pingBaseline ?? [], monitorId: this.monitorId },
       });
       if (!approved) {
         const current = await this.store.getPlacementAction(actionId);
@@ -1090,7 +1082,6 @@ export class PlacementRunner implements SlotMoveFollower {
       startedAt,
     });
     if (running) {
-      this.started.add(entry.action.id);
       return this.withAction(entry, running);
     }
     const current = await this.store.getPlacementAction(entry.action.id);
@@ -1987,8 +1978,7 @@ export class PlacementRunner implements SlotMoveFollower {
     let slow: { node: GuardedNode; detail: string } | undefined;
     let allFast = true;
     const primaries = [step.sourceNodeId, step.targetNodeId];
-    const ownBaseline =
-      this.started.has(id) || monitorOfLoadBefore(entry.action.loadBefore) === this.monitorId;
+    const ownBaseline = monitorOfLoadBefore(entry.action.loadBefore) === this.monitorId;
     const measured = (nodeId: string, read: number | null) => {
       const samples = since.measured.get(nodeId) ?? [];
       if (read !== null && samples.length < PLACEMENT_GUARD_BASELINE_ROUNDS) samples.push(read);

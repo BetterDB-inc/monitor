@@ -3218,6 +3218,10 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     } else if (options.commands !== undefined) {
       conditions.push('(commands IS NULL OR cardinality(commands) = 0)');
     }
+    if (options.dedupeKeys) {
+      conditions.push(`dedupe_key = ANY($${paramIndex++}::text[])`);
+      params.push(options.dedupeKeys);
+    }
     const direction = options.order === 'asc' ? 'ASC' : 'DESC';
     if (options.after) {
       const past = direction === 'ASC' ? '>' : '<';
