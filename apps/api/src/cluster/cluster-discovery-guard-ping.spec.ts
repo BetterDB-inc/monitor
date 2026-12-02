@@ -294,6 +294,44 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
     expect(sockets).toHaveLength(2);
   });
 
+  describe('after the topology is forgotten', () => {
+    beforeEach(async () => {
+      jest
+        .spyOn((service as unknown as { logger: { error: () => void } }).logger, 'error')
+        .mockImplementation();
+      expect(await service.pingNodeAlone(NODE_ID, 'seed', 500)).toEqual(expect.any(Number));
+    });
+
+    it('reopens a PING client at the last known address while the seed is down', async () => {
+      adapter.getClusterNodes.mockRejectedValue(new Error('seed is down'));
+      service.forgetTopology('seed');
+      sockets[0].destroy();
+      await wait(50);
+
+      expect(await service.pingNodeAlone(NODE_ID, 'seed', 500)).toEqual(expect.any(Number));
+      expect(sockets).toHaveLength(2);
+    });
+
+    it('reopens a PING client at the last known address while discovery hangs', async () => {
+      adapter.getClusterNodes.mockImplementation(() => new Promise(() => undefined));
+      service.forgetTopology('seed');
+      sockets[0].destroy();
+      await wait(50);
+
+      expect(await service.pingNodeAlone(NODE_ID, 'seed', 900)).toEqual(expect.any(Number));
+      expect(sockets).toHaveLength(2);
+    });
+  });
+
+  it('gives up on a hanging discovery after 300 ms when no address is known', async () => {
+    adapter.getClusterNodes.mockImplementation(() => new Promise(() => undefined));
+
+    const started = performance.now();
+    expect(await service.pingNodeAlone(NODE_ID, 'seed', 900)).toBeNull();
+
+    expect(performance.now() - started).toBeLessThan(700);
+  });
+
   const moveDeadNode = (): void => {
     const { port } = server.address() as AddressInfo;
     adapter.getClusterNodes.mockResolvedValue([

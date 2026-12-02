@@ -431,7 +431,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
 
   forgetTopology(connectionId?: string): void {
     const cacheKey = connectionId || this.connectionRegistry.getDefaultId() || 'default';
-    this.discoveryCacheByConnection.delete(cacheKey);
+    this.markTopologyStale(cacheKey);
     this.discoveryInFlight.delete(cacheKey);
   }
 
@@ -1106,9 +1106,10 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     const fresh = this.freshCache(cacheKey);
     if (fresh) return fresh;
     const cached = this.discoveryCacheByConnection.get(cacheKey)?.nodes;
-    if (!cached?.length) return this.discoverNodes(ownerId);
+    const discovery = withTimeout(this.discoverNodes(ownerId), this.PING_REDISCOVERY_TIMEOUT_MS);
+    if (!cached?.length) return discovery;
     try {
-      return await withTimeout(this.discoverNodes(ownerId), this.PING_REDISCOVERY_TIMEOUT_MS);
+      return await discovery;
     } catch {
       return cached;
     }
