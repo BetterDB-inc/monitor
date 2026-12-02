@@ -2389,7 +2389,7 @@ describe('PlacementRunner', () => {
         expect(warnings.join('\n')).toContain('clients unreadable');
       });
 
-      it('keeps guarding a step whose own cancel may have been sent, and records the try that is accepted', async () => {
+      it('keeps guarding a step whose own cancel may have been sent, and records each try that may have been sent', async () => {
         let calls = 0;
         port.cancelSlotMigrations = async (_connectionId, source) => {
           port.cancels.push(source.id);
@@ -2413,8 +2413,33 @@ describe('PlacementRunner', () => {
         expect(
           audits
             .filter((each) => each.action === 'placement.action.abort')
-            .map((each) => each.details?.outcome),
-        ).toEqual(['refused', 'cancelling']);
+            .map((each) => [each.details?.outcome, each.details?.message]),
+        ).toEqual([
+          ['refused', 'The connection was lost.'],
+          ['refused', 'No reply within 2 seconds.'],
+          ['cancelling', undefined],
+        ]);
+      });
+
+      it('records every guard cancel try that may have been sent', async () => {
+        port.cancelSlotMigrations = async (_connectionId, source) => {
+          port.cancels.push(source.id);
+          return { status: 'maybe_sent', message: 'No reply within 2 seconds.' };
+        };
+        port.pings.set('t1', 200);
+
+        await guardFor(21);
+
+        expect(port.cancels).toEqual(['src', 'src', 'src']);
+        expect(
+          audits
+            .filter((each) => each.action === 'placement.action.abort')
+            .map((each) => [each.statusCode, each.details?.outcome]),
+        ).toEqual([
+          [502, 'refused'],
+          [502, 'refused'],
+          [502, 'refused'],
+        ]);
       });
 
       it('ends the step cancelled when a guard cancel that got no answer did land', async () => {

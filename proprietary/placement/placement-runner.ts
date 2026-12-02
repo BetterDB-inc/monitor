@@ -209,6 +209,12 @@ interface Entry {
   steps: PlacementStep[];
 }
 
+interface CancelFound {
+  entry?: Entry;
+  step?: PlacementStep;
+  call?: SlotMoveCall['status'];
+}
+
 const ALLOWED: PlacementGateResult = { allowed: true, blockers: [], warnings: [] };
 const LIVE_STEP: readonly PlacementStepState[] = ['sending', 'running'];
 const OPEN_RUN_STATES = new Set(['approved', 'running', 'aborted_pending', 'verifying']);
@@ -1338,7 +1344,7 @@ export class PlacementRunner implements SlotMoveFollower {
     sourceShardId: string,
     actor: ActivityActor,
   ): Promise<PlacementCancelResult> {
-    const found: { entry?: Entry; step?: PlacementStep } = {};
+    const found: CancelFound = {};
     const result = await this.cancelRunning(connectionId, sourceShardId, found);
     this.recordAbort(actor, connectionId, sourceShardId, result, found);
     return result;
@@ -1349,7 +1355,7 @@ export class PlacementRunner implements SlotMoveFollower {
     connectionId: string,
     sourceShardId: string,
     result: PlacementCancelResult,
-    found: { entry?: Entry; step?: PlacementStep },
+    found: CancelFound,
   ): void {
     if (!found.entry) return;
     this.record(
@@ -1371,7 +1377,7 @@ export class PlacementRunner implements SlotMoveFollower {
   private async cancelRunning(
     connectionId: string,
     sourceShardId: string,
-    found: { entry?: Entry; step?: PlacementStep },
+    found: CancelFound,
     tripped: { actionId: string; stepIndex: number } | null = null,
     retry = true,
   ): Promise<PlacementCancelResult> {
@@ -1446,6 +1452,7 @@ export class PlacementRunner implements SlotMoveFollower {
       if (marked) {
         const current = this.withStep(entry, marked);
         const call = await this.port.cancelSlotMigrations(connectionId, source);
+        found.call = call.status;
         this.port.slotMoveEnded(connectionId);
         this.followedAt.delete(seedId);
         return await this.answerCancel(current, step.index, call, inFlight, tripped !== null);
@@ -1768,7 +1775,7 @@ export class PlacementRunner implements SlotMoveFollower {
       this.raiseGuardEvent(seedId, decided.action, detail);
     }
     const sourceShardId = live.action.sourceShardId;
-    const found: { entry?: Entry; step?: PlacementStep } = {};
+    const found: CancelFound = {};
     const result = await this.cancelRunning(seedId, sourceShardId, found, {
       actionId: id,
       stepIndex: step.index,
@@ -1776,7 +1783,7 @@ export class PlacementRunner implements SlotMoveFollower {
     const accepted = (this.cache.get(seedId)?.get(id) ?? decided).steps.some(
       (each) => each.index === step.index && each.cancelAcceptedAt !== null,
     );
-    if (first || accepted || result.status === 'cancelling') {
+    if (first || accepted || result.status === 'cancelling' || found.call === 'maybe_sent') {
       this.recordAbort(SYSTEM_PLACEMENT_ACTOR, seedId, sourceShardId, result, {
         entry: found.entry ?? decided,
         step: found.step ?? step,
