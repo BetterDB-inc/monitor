@@ -100,6 +100,8 @@ export class ActionProposerService implements OnModuleInit, OnModuleDestroy {
         const present = new Set(drafts.map((draft) => draft.findingKey));
         for (const action of proposed) {
           if (action.revertOf !== null || present.has(action.findingKey)) continue;
+          const blockers = await handler.validate(action).catch(() => null);
+          if (!blockers?.some((blocker) => blocker.kind === 'stale')) continue;
           await this.storage.transitionAction(action.id, ['proposed'], {
             state: 'expired',
             message: 'The problem is no longer present.',

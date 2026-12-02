@@ -398,7 +398,7 @@ describe('ActionsService', () => {
       },
     );
 
-    it('marks the original after a failed revert that changed a node', async () => {
+    it('leaves the original revertible after a revert that failed part way', async () => {
       const k = await kit();
       revertible(k);
       await k.storage.saveActionMode('seed', 'config_set', 'approve', 1);
@@ -406,7 +406,9 @@ describe('ActionsService', () => {
       const result = await k.service.revert('seed', original.id, adminRequest());
       const revertId = result.status === 'reverting' ? result.revert.id : '';
       await ended(k, revertId, 'failed', 'done');
-      expect((await k.storage.getAction(original.id))?.revertedBy).toBe(revertId);
+      const reread = (await k.storage.getAction(original.id)) as Action;
+      expect(reread.revertedBy).toBeNull();
+      expect(k.service.viewOf(reread, null).revertible).toBe(true);
     });
 
     it('gives a revert proposal no more time than the revert window', async () => {

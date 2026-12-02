@@ -449,12 +449,7 @@ export class ActionsService {
 
   async revertEnded(revert: Action): Promise<void> {
     if (revert.revertOf === null) return;
-    const changed =
-      revert.state === 'succeeded' ||
-      (revert.result?.nodes ?? []).some(
-        (node) => node.status === 'done' || node.status === 'maybe_sent',
-      );
-    if (!changed) return;
+    if (revert.state !== 'succeeded') return;
     const originalId = revert.revertOf;
     const revertId = revert.id;
     const original = await this.storage.getAction(originalId);

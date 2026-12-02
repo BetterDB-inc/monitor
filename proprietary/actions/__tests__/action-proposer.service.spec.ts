@@ -39,11 +39,25 @@ describe('ActionProposerService', () => {
     await run.tick(2_000);
     expect((await stored(k))[0].state).toBe('proposed');
     k.handlers[0].discover.mockResolvedValue([]);
+    k.handlers[0].validate.mockResolvedValue([{ kind: 'stale', detail: 'gone' }]);
     await run.tick(3_000);
     expect((await stored(k))[0]).toMatchObject({
       state: 'expired',
       message: 'The problem is no longer present.',
     });
+  });
+
+  it('keeps a proposal missing from discovery while a fresh check still finds the problem', async () => {
+    const k = await kit();
+    k.handlers[0].discover.mockResolvedValue([draft('config:p')]);
+    const run = proposer(k);
+    await run.tick(1_000);
+    k.handlers[0].discover.mockResolvedValue([]);
+    k.handlers[0].validate.mockResolvedValue([]);
+    await run.tick(2_000);
+    k.handlers[0].validate.mockRejectedValue(new Error('down'));
+    await run.tick(3_000);
+    expect((await stored(k))[0].state).toBe('proposed');
   });
 
   it('expires a proposal nobody decided in time', async () => {
