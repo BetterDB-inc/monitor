@@ -55,6 +55,7 @@ let AgentModule: any = null;
 let SelfHostedAgentModule: any = null;
 let DataRetentionModule: any = null;
 let CacheSimulatorModule: any = null;
+let OutcomesModule: any = null;
 
 try {
   // Use relative path for runtime resolution (tsconfig paths only work at compile time)
@@ -157,6 +158,14 @@ try {
   const cacheSimulatorModule = require('../../../proprietary/cache-simulator/cache-simulator.module');
   CacheSimulatorModule = cacheSimulatorModule.CacheSimulatorModule;
   console.log('[CacheSimulator] Proprietary module loaded');
+} catch {
+  // Proprietary module not available
+}
+
+try {
+  const outcomesModule = require('../../../proprietary/outcomes/outcomes.module');
+  OutcomesModule = outcomesModule.OutcomesModule;
+  console.log('[Outcomes] Proprietary module loaded');
 } catch {
   // Proprietary module not available
 }
@@ -269,6 +278,7 @@ const proprietaryImports = [
   SelfHostedAgentModule,
   DataRetentionModule,
   CacheSimulatorModule,
+  OutcomesModule,
 ].filter(Boolean);
 
 @Module({
