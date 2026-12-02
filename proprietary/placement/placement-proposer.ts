@@ -8,7 +8,12 @@ import {
   type PlacementTriggerRead,
 } from '@betterdb/shared';
 import type { StoragePort } from '@app/common/interfaces/storage-port.interface';
-import type { RebalancePlan, RebalanceProjection } from '../anomaly-detection/rebalance-planner';
+import {
+  DEFAULT_REBALANCE_POLICY,
+  movesExcludedBy,
+  type RebalancePlan,
+  type RebalanceProjection,
+} from '../anomaly-detection/rebalance-planner';
 import { hotShardRatio } from '../anomaly-detection/hot-shard-detector';
 import { median } from '../latency-regression/regression-detector';
 import {
@@ -88,6 +93,17 @@ const rangesMeet = (
   ours: ReadonlyArray<readonly [number, number]>,
   theirs: ReadonlyArray<readonly [number, number]>,
 ) => ours.some(([start, end]) => theirs.some(([from, to]) => start <= to && from <= end));
+
+function excludes(
+  plan: Pick<RebalancePlan, 'sourceShardId' | 'moves'>,
+  settings: PlacementSettings,
+): boolean {
+  return movesExcludedBy(plan, {
+    ...DEFAULT_REBALANCE_POLICY,
+    excludedShardIds: settings.excludedShardIds,
+    excludedSlots: settings.excludedSlots,
+  });
+}
 
 function sharesMoves(plan: RebalancePlan, action: PlacementAction): boolean {
   if (action.sourceShardId !== plan.sourceShardId) return false;
@@ -224,10 +240,7 @@ export class PlacementProposer {
     const { settings } = policy;
     const eligible = this.deps
       .plansOf(seedId)
-      .filter(
-        (plan) =>
-          !busy.has(plan.sourceShardId) && !settings.excludedShardIds.includes(plan.sourceShardId),
-      );
+      .filter((plan) => !busy.has(plan.sourceShardId) && !excludes(plan, settings));
     const wanted = eligible.filter(
       (plan) => this.deps.triggerOf(seedId, plan.sourceShardId)?.state === 'over',
     );
@@ -282,7 +295,7 @@ export class PlacementProposer {
     owners: readonly string[] | null,
   ): boolean {
     const source = action.sourceShardId;
-    if (settings.excludedShardIds.includes(source)) return true;
+    if (excludes({ sourceShardId: source, moves: plannedMovesOf(action) }, settings)) return true;
     if (this.deps.triggerOf(seedId, source)?.state === 'under') return true;
     return owners !== null && owners.length > 0 && !owners.includes(source);
   }

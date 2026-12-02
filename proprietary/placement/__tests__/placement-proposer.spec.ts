@@ -230,6 +230,26 @@ describe('PlacementProposer', () => {
     expect(await t.open()).toEqual([]);
   });
 
+  it.each([
+    ['a target', { excludedShardIds: ['t2'] }],
+    ['a slot', { excludedSlots: [12] }],
+  ])('proposes nothing toward %s that a policy save excludes', async (_what, excluded) => {
+    const t = setup();
+    await t.proposer.proposeFor('seed');
+
+    t.setSettings(excluded);
+    t.policy.version = 4;
+    t.advance(30_000);
+    await t.proposer.proposeFor('seed');
+
+    expect(await t.open()).toEqual([]);
+    expect(t.proposed.map(({ action }) => action.id)).toEqual(['p1']);
+    expect((await t.store.getPlacementAction('p1'))?.action).toMatchObject({
+      state: 'expired',
+      message: 'No current plan includes these moves.',
+    });
+  });
+
   it('proposes nothing for a shard that is not over the trigger', async () => {
     const t = setup();
     t.triggers.set('src', over('short_history'));

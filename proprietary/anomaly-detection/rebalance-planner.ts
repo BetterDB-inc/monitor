@@ -24,7 +24,10 @@ export class PlacementPolicyUnreadableError extends Error {
   }
 }
 
-export function movesExcludedBy(plan: RebalancePlan, policy: RebalancePolicy): boolean {
+export function movesExcludedBy(
+  plan: Pick<RebalancePlan, 'sourceShardId' | 'moves'>,
+  policy: RebalancePolicy,
+): boolean {
   const shards = new Set(policy.excludedShardIds);
   const slots = new Set(policy.excludedSlots);
   if (shards.has(plan.sourceShardId)) return true;
