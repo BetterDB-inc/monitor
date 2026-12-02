@@ -566,6 +566,7 @@ const PLACEMENT_ACTIONS_DDL = `
     job TEXT,
     cancel_requested_at INTEGER,
     cancel_accepted_at INTEGER,
+    cancel_maybe_sent_at INTEGER,
     failed_before_cancel TEXT,
     bytes_estimated REAL NOT NULL,
     keys_moved INTEGER NOT NULL,
@@ -2902,6 +2903,9 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     }[];
     if (!placementStepCols.some((c) => c.name === 'claim_order')) {
       this.db.exec('ALTER TABLE placement_steps ADD COLUMN claim_order INTEGER');
+    }
+    if (!placementStepCols.some((c) => c.name === 'cancel_maybe_sent_at')) {
+      this.db.exec('ALTER TABLE placement_steps ADD COLUMN cancel_maybe_sent_at INTEGER');
     }
 
     // Idempotent migration for deployments that ran the PR 19 schema before

@@ -2417,6 +2417,32 @@ describe('PlacementRunner', () => {
         ).toEqual(['refused', 'cancelling']);
       });
 
+      it('ends the step cancelled when a guard cancel that got no answer did land', async () => {
+        port.cancelSlotMigrations = async (_connectionId, source) => {
+          port.cancels.push(source.id);
+          return { status: 'maybe_sent', message: 'No reply within 2 seconds.' };
+        };
+        port.pings.set('t1', 200);
+
+        await guardFor(6);
+        expect(port.cancels).toEqual(['src']);
+        let stored = await store.getPlacementAction('action-1');
+        expect(stored?.steps[0].cancelAcceptedAt).toBeNull();
+        expect(stored?.steps[0].cancelMaybeSentAt).toEqual(expect.any(Number));
+
+        port.report = {
+          jobViews: [],
+          finishedJobs: [],
+          failed: [{ jobName: 'job-1', message: 'Import cancelled by the source.' }],
+        };
+        now += 1_000;
+        await one.followRuns('seed-a');
+
+        stored = await store.getPlacementAction('action-1');
+        expect(stored?.steps[0]).toMatchObject({ state: 'cancelled' });
+        expect(stored?.action).toMatchObject({ state: 'aborted', message: SLOW_T1 });
+      });
+
       it('keeps backing off a refused cancel through a round the full pool left blind', async () => {
         port.cancelSlotMigrations = async (_connectionId, source) => {
           port.cancels.push(source.id);

@@ -1407,7 +1407,10 @@ export class PlacementRunner implements SlotMoveFollower {
     const key = entry.action.id;
     const stored = await this.store.getPlacementAction(key);
     const fresh = stored?.steps.find((each) => each.index === step.index) ?? step;
-    const earlier = fresh.cancelAcceptedAt !== null || this.cancelsInFlight.has(key);
+    const earlier =
+      fresh.cancelAcceptedAt !== null ||
+      fresh.cancelMaybeSentAt !== null ||
+      this.cancelsInFlight.has(key);
     const report = read?.report;
     const sourceRead =
       report !== undefined &&
@@ -1471,11 +1474,14 @@ export class PlacementRunner implements SlotMoveFollower {
     const now = current.steps.find((each) => each.index === index);
     const same = now !== undefined && now.cancelAcceptedAt === null;
     if (call.status === 'maybe_sent') {
-      if (!guarded && same && LIVE_STEP.includes(now.state)) {
-        const accepted = await this.store.updatePlacementStep(key, index, LIVE_STEP, {
-          cancelAcceptedAt: this.now(),
-        });
-        if (accepted) current = this.withStep(current, accepted);
+      if (same && LIVE_STEP.includes(now.state) && !(guarded && now.cancelMaybeSentAt !== null)) {
+        const marked = await this.store.updatePlacementStep(
+          key,
+          index,
+          LIVE_STEP,
+          guarded ? { cancelMaybeSentAt: this.now() } : { cancelAcceptedAt: this.now() },
+        );
+        if (marked) current = this.withStep(current, marked);
       }
       await this.cancelPlanned(current, NOT_SENT.aborted);
       return { status: 'refused', message: call.message };
