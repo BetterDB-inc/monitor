@@ -5,23 +5,34 @@ import { useConnection } from './useConnection';
 
 const STALE_MS = 30_000;
 
-export const outcomesQueryKey = (
-  connectionId: string | null,
-  params: Omit<OutcomeListParams, 'cursor'>,
-) => ['outcomes', connectionId, params] as const;
+export interface OutcomeQuery extends Omit<OutcomeListParams, 'cursor' | 'from' | 'to'> {
+  rangeMs: number;
+}
 
-export const outcomeSummaryQueryKey = (connectionId: string | null, params: OutcomeSummaryParams) =>
+export interface OutcomeSummaryQuery extends Omit<OutcomeSummaryParams, 'from' | 'to'> {
+  rangeMs: number;
+}
+
+function windowOf(rangeMs: number): { from: number; to: number } {
+  const to = Date.now();
+  return { from: Math.max(0, to - rangeMs), to };
+}
+
+export const outcomesQueryKey = (connectionId: string | null, params: OutcomeQuery) =>
+  ['outcomes', connectionId, params] as const;
+
+export const outcomeSummaryQueryKey = (connectionId: string | null, params: OutcomeSummaryQuery) =>
   ['outcomes-summary', connectionId, params] as const;
 
-export function useOutcomes(params: Omit<OutcomeListParams, 'cursor'>) {
+export function useOutcomes({ rangeMs, ...params }: OutcomeQuery) {
   const { currentConnection } = useConnection();
   const connectionId = currentConnection?.id ?? null;
   return useInfiniteQuery<OutcomePage>({
-    queryKey: outcomesQueryKey(connectionId, params),
+    queryKey: outcomesQueryKey(connectionId, { rangeMs, ...params }),
     queryFn: ({ pageParam, signal }) =>
       listOutcomes(
         connectionId as string,
-        { ...params, cursor: (pageParam as string | null) ?? undefined },
+        { ...windowOf(rangeMs), ...params, cursor: (pageParam as string | null) ?? undefined },
         signal,
       ),
     initialPageParam: null,
@@ -31,12 +42,13 @@ export function useOutcomes(params: Omit<OutcomeListParams, 'cursor'>) {
   });
 }
 
-export function useOutcomeSummary(params: OutcomeSummaryParams) {
+export function useOutcomeSummary({ rangeMs, ...params }: OutcomeSummaryQuery) {
   const { currentConnection } = useConnection();
   const connectionId = currentConnection?.id ?? null;
   return useQuery<OutcomeSummary>({
-    queryKey: outcomeSummaryQueryKey(connectionId, params),
-    queryFn: ({ signal }) => getOutcomeSummary(connectionId as string, params, signal),
+    queryKey: outcomeSummaryQueryKey(connectionId, { rangeMs, ...params }),
+    queryFn: ({ signal }) =>
+      getOutcomeSummary(connectionId as string, { ...windowOf(rangeMs), ...params }, signal),
     enabled: !!connectionId,
     staleTime: STALE_MS,
   });

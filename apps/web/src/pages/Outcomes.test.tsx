@@ -210,6 +210,27 @@ describe('Outcomes page', () => {
     ).toBeTruthy();
   });
 
+  it('shows a notice for a source truncated behind the summary', async () => {
+    getOutcomeSummary.mockResolvedValue(
+      summary({ scope: 'all', sources: status({ source: 'cache_proposal', truncated: true }) }),
+    );
+    renderPage('/outcomes?scope=all');
+    expect(
+      await screen.findByText('Showing the most recent 2,000 cache proposal changes in this period.'),
+    ).toBeTruthy();
+  });
+
+  it('asks for a fresh period on every read', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_000 * DAY);
+    renderPage();
+    await waitFor(() => expect(listOutcomes).toHaveBeenCalled());
+    expect(listOutcomes.mock.calls[0][1].to).toBe(1_000 * DAY);
+    now.mockReturnValue(1_001 * DAY);
+    fireEvent.change(screen.getByLabelText('Period'), { target: { value: '7d' } });
+    await waitFor(() => expect(listOutcomes.mock.calls.at(-1)![1].to).toBe(1_001 * DAY));
+    now.mockRestore();
+  });
+
   it('says there were no changes in the period', async () => {
     renderPage();
     expect(await screen.findByText('No changes in this period.')).toBeTruthy();

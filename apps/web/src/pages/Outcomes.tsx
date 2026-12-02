@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
   OUTCOME_ACTION_KINDS,
@@ -88,6 +88,25 @@ function Tile({ label, value, note }: { label: string; value: string | number; n
   );
 }
 
+function mergedSources(reads: OutcomeSourceStatus[][]): OutcomeSourceStatus[] {
+  const merged = new Map<OutcomeSourceStatus['source'], OutcomeSourceStatus>();
+  for (const status of reads.flat()) {
+    const known = merged.get(status.source);
+    merged.set(
+      status.source,
+      known
+        ? {
+            source: status.source,
+            available: known.available && status.available,
+            truncated: known.truncated || status.truncated,
+            error: known.error ?? status.error,
+          }
+        : status,
+    );
+  }
+  return [...merged.values()];
+}
+
 function sourceNotices(sources: OutcomeSourceStatus[]): string[] {
   return sources.flatMap((status) => {
     const label = OUTCOME_SOURCE_LABELS[status.source];
@@ -173,17 +192,14 @@ export function Outcomes() {
   const kinds = useMemo(() => listParam(kindParam, OUTCOME_ACTION_KINDS), [kindParam]);
   const verdicts = useMemo(() => listParam(verdictParam, OUTCOME_VERDICTS), [verdictParam]);
 
-  const [readAt, setReadAt] = useState(() => Date.now());
-  const period = useMemo(() => ({ from: readAt - range.ms, to: readAt }), [readAt, range.ms]);
-
-  const summary = useOutcomeSummary({ ...period, scope });
+  const summary = useOutcomeSummary({ rangeMs: range.ms, scope });
   const listParams = useMemo(
     () => ({
-      ...period,
+      rangeMs: range.ms,
       ...(kinds.length > 0 ? { kinds } : {}),
       ...(verdicts.length > 0 ? { verdicts } : {}),
     }),
-    [period, kinds, verdicts],
+    [range.ms, kinds, verdicts],
   );
   const outcomes = useOutcomes(listParams);
 
@@ -201,10 +217,10 @@ export function Outcomes() {
 
   const pages = outcomes.data?.pages ?? [];
   const items = pages.flatMap((page) => page.items);
-  const sources = pages[0]?.sources ?? [];
+  const data = summary.data;
+  const sources = mergedSources([...pages.map((page) => page.sources), data?.sources ?? []]);
   const notices = sourceNotices(sources);
   const allLocked = sources.length > 0 && sources.every((status) => !status.available);
-  const data = summary.data;
 
   return (
     <div className="space-y-6">
@@ -222,10 +238,9 @@ export function Outcomes() {
             aria-label="Period"
             className="border rounded px-2 py-1 text-sm bg-background"
             value={range.value}
-            onChange={(event) => {
-              setReadAt(Date.now());
-              setParam('range', event.target.value === DEFAULT_RANGE ? null : event.target.value);
-            }}
+            onChange={(event) =>
+              setParam('range', event.target.value === DEFAULT_RANGE ? null : event.target.value)
+            }
           >
             {RANGES.map((option) => (
               <option key={option.value} value={option.value}>
