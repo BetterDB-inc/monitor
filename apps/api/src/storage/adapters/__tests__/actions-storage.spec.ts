@@ -11,7 +11,18 @@ import { SqliteAdapter } from '../sqlite.adapter';
 import { MemoryAdapter } from '../memory.adapter';
 import { adapters, type AdapterFactory } from './anomaly-storage-adapters';
 import type { StoragePort } from '../../../common/interfaces/storage-port.interface';
-import { ActionCursorInvalid } from '../action-rows';
+import { ActionCursorInvalid, ActionLockTaken, lostActionStart } from '../action-rows';
+
+describe('lostActionStart', () => {
+  const busy = Object.assign(new Error('busy'), { code: 'SQLITE_BUSY' });
+
+  it('treats a busy start as lost, but not a busy write to a running action', () => {
+    expect(lostActionStart(busy, 'running', ['approved'])).toBe(true);
+    expect(lostActionStart(busy, 'running', ['running'])).toBe(false);
+    expect(lostActionStart(new ActionLockTaken(), 'running', ['approved'])).toBe(true);
+    expect(lostActionStart(busy, 'failed', ['running'])).toBe(false);
+  });
+});
 
 const tempDirs: string[] = [];
 

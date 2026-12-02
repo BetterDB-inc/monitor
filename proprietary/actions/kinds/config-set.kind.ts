@@ -92,13 +92,14 @@ export class ConfigSetKind implements ActionKindHandler {
   readonly gateChecks = { clusterState: true, allNodesReachable: true };
 
   private readonly fixes: readonly ConfigFix[];
-  private readonly refused = new RefusedCommands();
+  private readonly refused: RefusedCommands;
   private readonly supportCache = new SupportCache<ActionKindSupport>();
   private readonly now: () => number;
 
   constructor(private readonly deps: ConfigSetDeps) {
     this.fixes = deps.fixes ?? CONFIG_FIXES;
     this.now = deps.now ?? Date.now;
+    this.refused = new RefusedCommands(this.now);
   }
 
   support(connectionId: string): Promise<ActionKindSupport> {
@@ -199,7 +200,7 @@ export class ConfigSetKind implements ActionKindHandler {
     try {
       nodes = (await this.deps.cluster.readSlotMoves(action.connectionId)).nodes;
     } catch {
-      return [];
+      return [{ kind: 'unknown', detail: 'Could not list the cluster nodes.' }];
     }
     const values = await Promise.all(
       payload.nodes.map(async (entry) => {

@@ -187,6 +187,12 @@ describe('ConfigSetKind', () => {
       expect((await failing.validate(action))[0].kind).toBe('unknown');
     });
 
+    it('is unknown when the nodes cannot be listed', async () => {
+      const { kind, action, cluster } = setup();
+      cluster.readSlotMoves.mockRejectedValue(new Error('down'));
+      expect((await kind.validate(action))[0].kind).toBe('unknown');
+    });
+
     it('has no blockers of its own for a revert', async () => {
       const { kind, action } = setup({ hazards: [] });
       expect(await kind.validate({ ...action, revertOf: 'act:0' })).toEqual([]);

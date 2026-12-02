@@ -194,6 +194,21 @@ describe('Actions page', () => {
       );
     });
 
+    it('keeps the persist choice of a revert, offering no checkbox', async () => {
+      const revert = view({
+        revertOf: 'act:original',
+        payload: { ...view().payload, persist: true } as ActionView['payload'],
+      });
+      api.inbox.mockResolvedValue(page([actionItem(revert)]));
+      api.get.mockResolvedValue(revert);
+      renderPage();
+      await screen.findByText('Set p to yes on every node');
+      expect(screen.queryByRole('checkbox')).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Run on 2 nodes' }));
+      await waitFor(() => expect(api.approve).toHaveBeenCalledWith('conn-1', ID, {}));
+    });
+
     it('disables Approve in Recommend mode with the reason', async () => {
       api.kinds.mockResolvedValue([kind({ mode: 'recommend', effectiveMode: 'recommend' })]);
       renderPage();

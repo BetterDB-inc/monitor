@@ -207,11 +207,16 @@ export function parseActionCursor(cursor: string): { createdAt: number; id: stri
 
 export class ActionLockTaken extends Error {}
 
-export function lostActionStart(error: unknown, state: ActionState): boolean {
+export function lostActionStart(
+  error: unknown,
+  state: ActionState,
+  from: readonly ActionState[],
+): boolean {
   if (error instanceof ActionLockTaken) return true;
   const code = (error as { code?: unknown } | null)?.code;
   return (
     state === 'running' &&
+    !from.includes('running') &&
     typeof code === 'string' &&
     (code === '40P01' || code.startsWith('SQLITE_BUSY'))
   );

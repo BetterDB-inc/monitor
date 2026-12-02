@@ -394,6 +394,13 @@ export class ActionsService {
         ],
       };
     }
+    if (action.expiresAt <= Date.now()) {
+      await this.storage.transitionAction(action.id, ['proposed'], {
+        state: 'expired',
+        message: 'Nobody decided in time.',
+      });
+      return { status: 'stale', message: 'Nobody decided in time.' };
+    }
     const gate = await this.gateFor(action, handler);
     const gateDecisions = [...action.gateDecisions, gate];
     if (!gate.allowed) {
@@ -424,7 +431,17 @@ export class ActionsService {
       const current = await this.storage.getAction(action.id);
       return { status: 'not_proposed', state: current?.state ?? action.state };
     }
+    if (approved.revertOf !== null) await this.markReverted(approved.revertOf, approved.id);
     return { status: 'approved', action: approved };
+  }
+
+  private async markReverted(originalId: string, revertId: string): Promise<void> {
+    const original = await this.storage.getAction(originalId);
+    if (!original || original.revertedBy !== null) return;
+    await this.storage.transitionAction(originalId, [original.state], {
+      state: original.state,
+      revertedBy: revertId,
+    });
   }
 
   async reject(
@@ -510,13 +527,10 @@ export class ActionsService {
     );
     if (!created)
       return { status: 'cannot_revert', why: 'A revert of this action is already open.' };
-    const original = await this.storage.transitionAction(action.id, [action.state], {
-      state: action.state,
-      revertedBy: created.id,
-    });
     const approval = await this.approveRead(created, {}, request);
     if (approval.status === 'approved') {
-      return { status: 'reverting', original: original ?? action, revert: approval.action };
+      const original = (await this.storage.getAction(action.id)) ?? action;
+      return { status: 'reverting', original, revert: approval.action };
     }
     if (approval.status === 'blocked') {
       const current = (await this.storage.getAction(created.id)) ?? created;

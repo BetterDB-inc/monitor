@@ -10,9 +10,10 @@ import {
 import { migrationCancelAction } from './action-fixtures';
 
 function finding(overrides: Partial<SlotMigrationFinding> = {}): SlotMigrationFinding {
-  return {
+  const { jobName = 'job-1', ...rest } = overrides;
+  const base: SlotMigrationFinding = {
     kind: 'stuck',
-    signature: 's',
+    signature: jobName ? `stuck:job:${jobName}` : 'stuck:legacy:n4>n2',
     atomic: true,
     slots: '0-99',
     sourceNodeId: 'n1',
@@ -20,9 +21,9 @@ function finding(overrides: Partial<SlotMigrationFinding> = {}): SlotMigrationFi
     targetNodeId: 'n2',
     targetAddress: '10.0.0.2:6379',
     quietMs: 12 * 60_000,
-    jobName: 'job-1',
-    ...overrides,
+    ...rest,
   };
+  return rest.importFailing ? { ...base, jobName } : base;
 }
 
 const source: SlotMoveNode = {
@@ -101,6 +102,41 @@ describe('MigrationCancelKind', () => {
   });
 
   describe('discover', () => {
+    it('reads the job name of a real stuck finding from its signature', async () => {
+      const { judgeSlotMigrations, ATOMIC_MIGRATION_STALL_MS } =
+        await import('../../anomaly-detection/slot-migration-detector');
+      const view = {
+        slot: 0,
+        slotRange: '0-99',
+        sourceNodeId: 'n1',
+        sourceAddress: '10.0.0.1:6379',
+        targetNodeId: 'n2',
+        targetAddress: '10.0.0.2:6379',
+        state: 'migrating' as const,
+        phase: 'streaming',
+        lastUpdateAt: 1,
+        jobName: 'job-real',
+      };
+      const report = {
+        migrations: [view],
+        complete: true,
+        failed: [],
+        finishedJobs: [],
+        jobViews: [view],
+        readNodeIds: ['n1', 'n2'],
+        jobsReadNodeIds: ['n1', 'n2'],
+        markersComplete: true,
+        ownNodeOnly: false,
+      };
+      const first = judgeSlotMigrations(undefined, report, 0);
+      const later = judgeSlotMigrations(first.watch, report, ATOMIC_MIGRATION_STALL_MS + 1);
+      expect(later.stuck).toHaveLength(1);
+      expect(later.stuck[0].jobName).toBeUndefined();
+      const { kind } = setup({ stuckSlotMigrations: jest.fn().mockReturnValue(later.stuck) });
+      const drafts = await kind.discover('seed');
+      expect(drafts.map((draft) => draft.findingKey)).toEqual(['stuck:n1:job-real']);
+    });
+
     it('makes one draft per source node from the atomic stuck migrations only', async () => {
       const { kind } = setup({
         stuckSlotMigrations: jest
@@ -257,6 +293,48 @@ describe('MigrationCancelKind', () => {
       expect(cluster.cancelSlotMigrations).not.toHaveBeenCalled();
     });
 
+    it('checks the ACL again 10 minutes after a NOPERM', async () => {
+      let now = 5;
+      const cluster = {
+        stuckSlotMigrations: jest.fn().mockReturnValue([]),
+        readSlotMoves: jest.fn().mockResolvedValue({ report: report([]), nodes: [source] }),
+        cancelSlotMigrations: jest
+          .fn()
+          .mockResolvedValue({ status: 'reply_error', message: 'NOPERM no' }),
+        readPlacementPrimaries: jest.fn().mockResolvedValue([
+          {
+            address: 'a:1',
+            server: { dbType: 'valkey', version: '9.0.0' },
+            migrateSlotsCommand: true,
+          },
+        ]),
+      };
+      const kind = new MigrationCancelKind({
+        cluster,
+        storage: { listOpenPlacementActions: jest.fn().mockResolvedValue([]) },
+        support: {
+          shared: () => ({
+            connected: true,
+            managedProvider: null,
+            agent: false,
+            memoryStorage: false,
+            signIn: true,
+          }),
+          clusterEnabled: () => true,
+          flag: () => true,
+        },
+        sleep: jest.fn().mockResolvedValue(undefined),
+        now: () => now,
+      });
+      await kind.execute(migrationCancelAction(), {
+        now: () => now,
+        note: async () => undefined,
+      });
+      expect((await kind.support('seed')).maxMode).toBe('observe');
+      now += 10 * 60_000;
+      expect(await kind.support('seed')).toEqual({ issues: [], maxMode: 'approve' });
+    });
+
     it('reports an ACL refusal in its support after a NOPERM', async () => {
       const { kind, cluster, context } = setup({
         cancelSlotMigrations: jest
@@ -302,6 +380,31 @@ describe('MigrationCancelKind', () => {
     it('allows Approve on a supported cluster', async () => {
       expect(await setup().kind.support('seed')).toEqual({ issues: [], maxMode: 'approve' });
     });
+  });
+
+  it('keeps a stuck finding the detector only holds or could not see on this read', async () => {
+    const { stillStuckSlotMigrations } =
+      await import('../../anomaly-detection/slot-migration-detector');
+    const kept = finding({ jobName: 'job-held' });
+    const gone = finding({ jobName: 'job-gone' });
+    const fresh = finding({ jobName: 'job-new' });
+    expect(
+      stillStuckSlotMigrations([kept, gone], {
+        stuck: [fresh],
+        held: new Set([kept.signature]),
+        unseen: new Set(),
+      }),
+    ).toEqual([fresh, kept]);
+    expect(
+      stillStuckSlotMigrations([kept], {
+        stuck: [],
+        held: new Set(),
+        unseen: new Set([kept.signature]),
+      }),
+    ).toEqual([kept]);
+    expect(
+      stillStuckSlotMigrations(undefined, { stuck: [], held: new Set(), unseen: new Set() }),
+    ).toEqual([]);
   });
 
   it('cannot be reverted', () => {

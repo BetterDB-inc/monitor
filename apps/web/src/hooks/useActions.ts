@@ -100,7 +100,7 @@ export function useActionKinds(connectionId: string | undefined, enabled = true)
 export function useActionView(
   connectionId: string | undefined,
   id: string | null,
-  options: { enabled?: boolean; poll?: boolean } = {},
+  options: { enabled?: boolean; poll?: 'fast' | 'slow' } = {},
 ) {
   const active = (options.enabled ?? true) && !!connectionId && !!id;
   return useQuery<ActionView, Error>({
@@ -108,7 +108,12 @@ export function useActionView(
     queryFn: ({ signal }) => actionsApi.get(connectionId as string, id as string, signal),
     enabled: active,
     retry: false,
-    refetchInterval: options.poll ? ACTIONS_FAST_POLL_MS : false,
+    refetchInterval:
+      options.poll === 'fast'
+        ? ACTIONS_FAST_POLL_MS
+        : options.poll === 'slow'
+          ? ACTIONS_SLOW_POLL_MS
+          : false,
   });
 }
 

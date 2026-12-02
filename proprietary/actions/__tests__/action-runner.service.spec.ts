@@ -196,6 +196,49 @@ describe('ActionRunnerService', () => {
     },
   );
 
+  it('does not recover a long run that is still noting node results', async () => {
+    const k = await kit();
+    const action = await approved(k);
+    await k.storage.transitionAction(action.id, ['approved'], {
+      state: 'running',
+      startedAt: Date.now() - ACTION_RUNNING_STALE_MS - 60_000,
+      result: {
+        nodes: [{ ...node('done'), at: Date.now() - 10_000 }],
+        verified: false,
+        warnings: [],
+      },
+    });
+    await runner(k).tick();
+    expect((await k.storage.getAction(action.id))?.state).toBe('running');
+    expect(k.handlers[0].validate).not.toHaveBeenCalled();
+  });
+
+  it('appends a blocked gate only when the blockers change', async () => {
+    const k = await kit();
+    k.cluster.readPlacementNodeFacts.mockResolvedValue({
+      nodes: [
+        { id: 'n1', state: 'failed' },
+        { id: 'n2', state: 'healthy' },
+      ],
+      clusterStateOk: true,
+    });
+    const action = await approved(k);
+    const run = runner(k);
+    await run.tick();
+    await run.tick();
+    await run.tick();
+    expect((await k.storage.getAction(action.id))?.gateDecisions).toHaveLength(1);
+    k.cluster.readPlacementNodeFacts.mockResolvedValue({
+      nodes: [
+        { id: 'n1', state: 'healthy' },
+        { id: 'n2', state: 'failed' },
+      ],
+      clusterStateOk: true,
+    });
+    await run.tick();
+    expect((await k.storage.getAction(action.id))?.gateDecisions).toHaveLength(2);
+  });
+
   it('leaves a recent running action alone', async () => {
     const k = await kit();
     const action = await approved(k);

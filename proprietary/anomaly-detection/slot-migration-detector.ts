@@ -445,6 +445,18 @@ function oneLine(text: string): string {
   return flat.length > MAX_REASON_LENGTH ? `${flat.slice(0, MAX_REASON_LENGTH)}...` : flat;
 }
 
+export function stillStuckSlotMigrations(
+  previous: readonly SlotMigrationFinding[] | undefined,
+  judged: Pick<SlotMigrationJudgement, 'stuck' | 'held' | 'unseen'>,
+): SlotMigrationFinding[] {
+  const kept = (previous ?? []).filter(
+    (finding) =>
+      !judged.stuck.some((each) => each.signature === finding.signature) &&
+      (judged.held.has(finding.signature) || judged.unseen.has(finding.signature)),
+  );
+  return [...judged.stuck, ...kept];
+}
+
 export function describeSlotMigration(finding: SlotMigrationFinding): string {
   const source = nodeLabel(finding.sourceAddress, finding.sourceNodeId);
   const target = nodeLabel(finding.targetAddress, finding.targetNodeId);

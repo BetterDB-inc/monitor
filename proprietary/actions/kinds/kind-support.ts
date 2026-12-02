@@ -7,25 +7,41 @@ export function isUnknownCommand(message: string): boolean {
   return /unknown (sub)?command/i.test(message);
 }
 
+export const REFUSAL_REMEMBERED_MS = 10 * 60_000;
+
 export class RefusedCommands {
-  private readonly refused = new Map<string, ActionSupportIssue>();
+  private readonly refused = new Map<string, { issue: ActionSupportIssue; at: number }>();
+
+  constructor(private readonly now: () => number = Date.now) {}
 
   note(connectionId: string, command: string, message: string): void {
     if (isAclRefusal(message)) {
       this.refused.set(connectionId, {
-        reason: 'acl',
-        detail: `The monitor's user was refused ${command} (NOPERM).`,
+        issue: {
+          reason: 'acl',
+          detail: `The monitor's user was refused ${command} (NOPERM). BetterDB checks again 10 minutes after the refusal.`,
+        },
+        at: this.now(),
       });
     } else if (isUnknownCommand(message)) {
       this.refused.set(connectionId, {
-        reason: 'command_unavailable',
-        detail: `${command} is renamed or disabled on this server.`,
+        issue: {
+          reason: 'command_unavailable',
+          detail: `${command} is renamed or disabled on this server. BetterDB checks again 10 minutes after the refusal.`,
+        },
+        at: this.now(),
       });
     }
   }
 
   issueOf(connectionId: string): ActionSupportIssue | null {
-    return this.refused.get(connectionId) ?? null;
+    const refused = this.refused.get(connectionId);
+    if (!refused) return null;
+    if (this.now() - refused.at >= REFUSAL_REMEMBERED_MS) {
+      this.refused.delete(connectionId);
+      return null;
+    }
+    return refused.issue;
   }
 
   forget(connectionId: string): void {

@@ -68,7 +68,7 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
     listed.state === 'proposed' || listed.state === 'approved' || listed.state === 'running';
   const { data: fresh } = useActionView(connectionId, listed.id, {
     enabled: open,
-    poll: listed.state !== 'proposed',
+    poll: listed.state === 'proposed' ? 'slow' : 'fast',
   });
   const action = fresh ?? listed;
   const { approve, reject } = useActionMutations(connectionId);
@@ -101,7 +101,7 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
     try {
       await approve.mutateAsync({
         id: action.id,
-        ...(action.kind === 'config_set' ? { persist } : {}),
+        ...(action.kind === 'config_set' && action.revertOf === null ? { persist } : {}),
       });
       setConfirming(false);
     } catch (err) {
@@ -156,7 +156,7 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
         )}
         {action.state === 'proposed' && (
           <>
-            {action.kind === 'config_set' && (
+            {action.kind === 'config_set' && action.revertOf === null && (
               <label className="flex items-start gap-2 text-sm">
                 <input
                   type="checkbox"
@@ -229,7 +229,11 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
           <CommandBlock action={action} />
           {action.kind === 'config_set' && (
             <p className="text-sm">
-              {persist
+              {(
+                action.revertOf === null
+                  ? persist
+                  : (action.payload as { persist?: boolean }).persist
+              )
                 ? 'It will also run CONFIG REWRITE on each changed node.'
                 : 'It will not write the config file.'}
             </p>

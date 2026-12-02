@@ -93,7 +93,7 @@ Every approval, and every attempt to run an approved action, checks on fresh rea
 
 A check that can't be read counts as failed. An approved action that stays blocked for 10 minutes ends **Blocked**. A proposal that nobody decides on within 7 days expires. A rejected proposal is not proposed again for 7 days.
 
-BetterDB never retries a command, and never runs two actions on the same node at once, across API instances that share a database. If an API instance stops in the middle of an action, another one finishes the record within 5 minutes without sending anything: it checks whether the change is in place and ends the action **Done** or **Failed**.
+BetterDB never retries a command, and never runs two actions on the same node at once, across API instances that share a database. If an API instance stops in the middle of an action, another one finishes the record once the action has made no progress for 5 minutes, without sending anything: it checks whether the change is in place and ends the action **Done** or **Failed**.
 
 ## Requirements
 
@@ -105,7 +105,7 @@ BetterDB never retries a command, and never runs two actions on the same node at
 | Server | Valkey 9.0+ cluster | A cluster |
 | ACL | [`+cluster\|cancelslotmigrations`](minimum-acl.md#actions-cancel-a-stuck-slot-migration) | [`+config\|set`, `+config\|rewrite`](minimum-acl.md#actions-apply-a-recommended-config-change) |
 
-With `STORAGE_TYPE=memory`, or on a connection through a read-only agent, a kind stops at Recommend. On a managed service, or when the server or ACL does not allow the command, it stops at Observe.
+With `STORAGE_TYPE=memory`, or on a connection through a read-only agent, a kind stops at Recommend. On a managed service, or when the server or ACL does not allow the command, it stops at Observe. After a refused command BetterDB tries again 10 minutes later, so a fixed ACL is picked up without a restart.
 
 ## Activity log
 

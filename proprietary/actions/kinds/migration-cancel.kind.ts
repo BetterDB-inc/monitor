@@ -65,6 +65,15 @@ function reasonOf(finding: SlotMigrationFinding): string {
     .replace(STOP_TAIL, '');
 }
 
+const STUCK_JOB_PREFIX = 'stuck:job:';
+
+export function jobNameOf(finding: SlotMigrationFinding): string | null {
+  if (finding.jobName) return finding.jobName;
+  return finding.signature.startsWith(STUCK_JOB_PREFIX)
+    ? finding.signature.slice(STUCK_JOB_PREFIX.length) || null
+    : null;
+}
+
 function inProgressOn(report: RunReport, nodeId: string): Set<string> {
   const finished = new Set(report.finishedJobs);
   return new Set(
@@ -118,7 +127,7 @@ export class MigrationCancelKind implements ActionKindHandler {
   readonly anonymousApprove = true;
   readonly gateChecks = { clusterState: false, allNodesReachable: false };
 
-  private readonly refused = new RefusedCommands();
+  private readonly refused: RefusedCommands;
   private readonly supportCache = new SupportCache<ActionKindSupport>();
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly now: () => number;
@@ -126,6 +135,7 @@ export class MigrationCancelKind implements ActionKindHandler {
   constructor(private readonly deps: MigrationCancelDeps) {
     this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.now = deps.now ?? Date.now;
+    this.refused = new RefusedCommands(this.now);
   }
 
   support(connectionId: string): Promise<ActionKindSupport> {
@@ -173,7 +183,7 @@ export class MigrationCancelKind implements ActionKindHandler {
   async discover(connectionId: string): Promise<ActionDraft[]> {
     const findings = this.deps.cluster
       .stuckSlotMigrations(connectionId)
-      .filter((finding) => finding.atomic && !finding.importFailing && finding.jobName);
+      .filter((finding) => finding.atomic && !finding.importFailing && jobNameOf(finding));
     if (findings.length === 0) return [];
     const placements = await this.deps.storage.listOpenPlacementActions();
     const owned = new Set(placements.flatMap((placement) => placement.clusterNodes));
@@ -183,7 +193,7 @@ export class MigrationCancelKind implements ActionKindHandler {
       bySource.set(finding.sourceNodeId, [...(bySource.get(finding.sourceNodeId) ?? []), finding]);
     }
     return [...bySource.entries()].map(([sourceNodeId, group]) => {
-      const jobNames = [...new Set(group.map((finding) => finding.jobName as string))].sort();
+      const jobNames = [...new Set(group.map((finding) => jobNameOf(finding) as string))].sort();
       const address = group[0].sourceAddress;
       const payload: MigrationCancelPayload = {
         sourceNodeId,

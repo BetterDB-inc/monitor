@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useConnection } from '../hooks/useConnection';
@@ -30,13 +30,18 @@ export function Actions() {
     : null;
   const tab: Tab = TABS.includes(requested as Tab) ? (requested as Tab) : (linkedTab ?? 'inbox');
 
+  const scrolledTo = useRef<string | null>(null);
+  const linkedFound = linked?.id ?? null;
   useEffect(() => {
-    if (!linked) return;
+    if (!linkedFound || scrolledTo.current === linkedFound) return;
     const timer = setTimeout(() => {
-      document.getElementById(`action-${linked.id}`)?.scrollIntoView?.({ block: 'center' });
+      const element = document.getElementById(`action-${linkedFound}`);
+      if (!element) return;
+      scrolledTo.current = linkedFound;
+      element.scrollIntoView?.({ block: 'center' });
     }, 100);
     return () => clearTimeout(timer);
-  }, [linked, tab]);
+  }, [linkedFound, tab]);
 
   const setTab = (next: string) => {
     const updated = new URLSearchParams(params);

@@ -5529,7 +5529,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         return action;
       })();
     } catch (error) {
-      if (lostActionStart(error, patch.state)) return null;
+      if (lostActionStart(error, patch.state, from)) return null;
       throw error;
     }
   }

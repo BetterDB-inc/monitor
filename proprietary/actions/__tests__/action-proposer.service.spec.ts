@@ -72,6 +72,29 @@ describe('ActionProposerService', () => {
     expect((await stored(k)).filter((each) => each.state === 'proposed')).toHaveLength(1);
   });
 
+  it('remembers a rejection for 7 days from when it was rejected', async () => {
+    const k = await kit();
+    const now = Date.now();
+    const day = 24 * 60 * 60_000;
+    k.handlers[0].discover.mockResolvedValue([draft('config:p')]);
+    const run = proposer(k);
+    await run.tick(now - 6 * day);
+    const [first] = await stored(k);
+    await k.storage.transitionAction(first.id, ['proposed'], { state: 'rejected', endedAt: now });
+    await run.tick(now + 2 * day);
+    expect((await stored(k)).filter((each) => each.state === 'proposed')).toHaveLength(0);
+  });
+
+  it('keeps ticking when listing the connections throws', async () => {
+    const k = await kit();
+    const run = new ActionProposerService(k.storage, k.service, {
+      list: () => {
+        throw new Error('registry is changing');
+      },
+    });
+    await expect(run.tick()).resolves.toBeUndefined();
+  });
+
   it('keeps a pending revert when the finding is not among the drafts', async () => {
     const k = await kit();
     const revert = await k.storage.createActionIfNoneOpen({

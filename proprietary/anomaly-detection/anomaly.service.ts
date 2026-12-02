@@ -238,6 +238,7 @@ import {
   SlotMigrationWatch,
   describeSlotMigration,
   judgeSlotMigrations,
+  stillStuckSlotMigrations,
   isStuckFailingImport,
   withAdoptedSlotMigrations,
 } from './slot-migration-detector';
@@ -10274,7 +10275,10 @@ export class AnomalyService
         timestamp,
       );
       this.slotMigrationWatch.set(connectionId, judged.watch);
-      this.stuckSlotMigrationFindings.set(connectionId, judged.stuck);
+      this.stuckSlotMigrationFindings.set(
+        connectionId,
+        stillStuckSlotMigrations(this.stuckSlotMigrationFindings.get(connectionId), judged),
+      );
       if (judged.busy) this.slotMigrationsListed.add(connectionId);
       else this.slotMigrationsListed.delete(connectionId);
 

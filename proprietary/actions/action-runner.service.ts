@@ -10,6 +10,7 @@ import {
   ACTION_APPROVED_TTL_MS,
   ACTION_RUNNING_STALE_MS,
   type Action,
+  type ActionGateResult,
   type ActionNodeResult,
   type ActionResult,
 } from '@betterdb/shared';
@@ -24,6 +25,18 @@ export const ACTION_MESSAGE_MAX = 500;
 
 function errorText(err: unknown): string {
   return (err instanceof Error ? err.message : String(err)).slice(0, ACTION_MESSAGE_MAX);
+}
+
+function lastProgressOf(action: Action): number {
+  return Math.max(action.startedAt ?? 0, ...(action.result?.nodes ?? []).map((node) => node.at));
+}
+
+function sameBlockers(last: ActionGateResult | undefined, gate: ActionGateResult): boolean {
+  return (
+    last !== undefined &&
+    !last.allowed &&
+    JSON.stringify(last.blockers) === JSON.stringify(gate.blockers)
+  );
 }
 
 function endMessage(result: ActionResult): string {
@@ -82,7 +95,7 @@ export class ActionRunnerService implements OnModuleInit, OnModuleDestroy {
       if (
         action.state === 'running' &&
         !this.runningHere.has(action.id) &&
-        (action.startedAt ?? 0) < now - ACTION_RUNNING_STALE_MS
+        lastProgressOf(action) < now - ACTION_RUNNING_STALE_MS
       ) {
         await this.recover(action);
       }
@@ -123,13 +136,18 @@ export class ActionRunnerService implements OnModuleInit, OnModuleDestroy {
     const gateDecisions = [...action.gateDecisions, gate];
     if (!gate.allowed) {
       const stale = gate.blockers.find((blocker) => blocker.kind === 'stale');
-      await this.storage.transitionAction(
-        action.id,
-        ['approved'],
-        stale
-          ? { state: 'expired', gateDecisions, message: stale.detail }
-          : { state: 'approved', gateDecisions },
-      );
+      if (stale) {
+        await this.storage.transitionAction(action.id, ['approved'], {
+          state: 'expired',
+          gateDecisions,
+          message: stale.detail,
+        });
+      } else if (!sameBlockers(action.gateDecisions[action.gateDecisions.length - 1], gate)) {
+        await this.storage.transitionAction(action.id, ['approved'], {
+          state: 'approved',
+          gateDecisions,
+        });
+      }
       return false;
     }
     const started = await this.storage.transitionAction(action.id, ['approved'], {

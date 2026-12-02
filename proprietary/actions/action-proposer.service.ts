@@ -5,7 +5,7 @@ import {
   type OnModuleDestroy,
   type OnModuleInit,
 } from '@nestjs/common';
-import type { Action } from '@betterdb/shared';
+import { ACTION_PROPOSAL_TTL_MS, type Action } from '@betterdb/shared';
 import type { StoragePort } from '@app/common/interfaces/storage-port.interface';
 import { ConnectionRegistry } from '@app/connections/connection-registry.service';
 import { Feature } from '@proprietary/licenses';
@@ -48,9 +48,11 @@ export class ActionProposerService implements OnModuleInit, OnModuleDestroy {
 
   tick(now: number = Date.now()): Promise<void> {
     if (this.ticking) return this.ticking;
-    const ticking = this.tickOnce(now).finally(() => {
-      this.ticking = null;
-    });
+    const ticking = this.tickOnce(now)
+      .catch((err: unknown) => this.logger.warn(`Action proposer tick failed: ${errorText(err)}`))
+      .finally(() => {
+        this.ticking = null;
+      });
     this.ticking = ticking;
     return ticking;
   }
@@ -131,9 +133,15 @@ export class ActionProposerService implements OnModuleInit, OnModuleDestroy {
     const page = await this.storage.listActions(connectionId, {
       states: ['rejected'],
       kinds: [handler.kind],
-      createdFrom: now - ACTION_REJECTION_MEMORY_MS,
+      createdFrom: now - ACTION_REJECTION_MEMORY_MS - ACTION_PROPOSAL_TTL_MS,
       limit: 200,
     });
-    return new Set(page.items.map((action) => action.findingKey));
+    return new Set(
+      page.items
+        .filter(
+          (action) => (action.endedAt ?? action.createdAt) >= now - ACTION_REJECTION_MEMORY_MS,
+        )
+        .map((action) => action.findingKey),
+    );
   }
 }

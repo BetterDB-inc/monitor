@@ -17,7 +17,8 @@ import {
 
 async function propose(k: Kit, findingKey = 'config:p', overrides: Partial<Action> = {}) {
   const action = {
-    ...newAction('seed', 'config_set', draft(findingKey), 'approve', 1_000),
+    ...newAction('seed', 'config_set', draft(findingKey), 'approve', Date.now()),
+    createdAt: 1_000,
     ...overrides,
   };
   const stored = await k.storage.createActionIfNoneOpen(action);
@@ -189,6 +190,17 @@ describe('ActionsService', () => {
       );
     });
 
+    it('expires a proposal past its expiry instead of approving it', async () => {
+      const k = await kit();
+      await k.storage.saveActionMode('seed', 'config_set', 'approve', 1);
+      const action = await propose(k, 'config:p', { expiresAt: Date.now() - 1 });
+      expect(await k.service.approve('seed', action.id, {}, adminRequest())).toEqual({
+        status: 'stale',
+        message: 'Nobody decided in time.',
+      });
+      expect((await k.storage.getAction(action.id))?.state).toBe('expired');
+    });
+
     it('refuses an action that is not proposed', async () => {
       const k = await kit();
       const action = await propose(k);
@@ -259,7 +271,7 @@ describe('ActionsService', () => {
             payload: { sourceNodeId: 'n1', sourceAddress: 'a', jobNames: ['j'], slotRanges: [] },
           },
           'approve',
-          1,
+          Date.now(),
         ),
       );
       expect((await k.service.approve('seed', cancel!.id, {}, adminRequest())).status).toBe(
@@ -275,7 +287,7 @@ describe('ActionsService', () => {
             payload: { sourceNodeId: 'n9', sourceAddress: 'a', jobNames: ['j'], slotRanges: [] },
           },
           'approve',
-          1,
+          Date.now(),
         ),
       );
       expect((await k.service.approve('seed', again!.id, {}, adminRequest())).status).toBe(
@@ -332,6 +344,41 @@ describe('ActionsService', () => {
       expect(k.activity.record).toHaveBeenCalledWith(
         expect.objectContaining({ action: 'action.revert', statusCode: 200 }),
       );
+    });
+
+    it('marks the original reverted only once its revert is approved', async () => {
+      const k = await kit();
+      revertible(k);
+      const original = await finished(k);
+      const blocked = await k.service.revert('seed', original.id, adminRequest());
+      expect(blocked.status).toBe('blocked');
+      expect((await k.storage.getAction(original.id))?.revertedBy).toBeNull();
+      expect(await k.service.revert('seed', original.id, adminRequest())).toEqual({
+        status: 'cannot_revert',
+        why: 'A revert of this action is already open.',
+      });
+      const revertId = blocked.status === 'blocked' ? blocked.revert!.id : '';
+      await k.service.reject('seed', revertId, undefined, adminRequest());
+      const reread = (await k.storage.getAction(original.id)) as Action;
+      expect(k.service.viewOf(reread, null).revertible).toBe(true);
+
+      await k.storage.saveActionMode('seed', 'config_set', 'approve', 1);
+      const second = await k.service.revert('seed', original.id, adminRequest());
+      expect(second.status).toBe('reverting');
+      const secondId = second.status === 'reverting' ? second.revert.id : '';
+      expect((await k.storage.getAction(original.id))?.revertedBy).toBe(secondId);
+    });
+
+    it('marks the original when a pending revert is approved from the inbox', async () => {
+      const k = await kit();
+      revertible(k);
+      const original = await finished(k);
+      const blocked = await k.service.revert('seed', original.id, adminRequest());
+      await k.storage.saveActionMode('seed', 'config_set', 'approve', 1);
+      const revertId = blocked.status === 'blocked' ? blocked.revert!.id : '';
+      const approval = await k.service.approve('seed', revertId, {}, adminRequest());
+      expect(approval.status).toBe('approved');
+      expect((await k.storage.getAction(original.id))?.revertedBy).toBe(revertId);
     });
 
     it('leaves the revert proposed and says why when the gate refuses it', async () => {
