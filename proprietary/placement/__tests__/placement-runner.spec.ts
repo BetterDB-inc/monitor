@@ -1573,6 +1573,64 @@ describe('PlacementRunner', () => {
     });
   });
 
+  describe('without a PING baseline', () => {
+    let one: PlacementRunner;
+
+    const guardFor = async (seconds: number) => {
+      for (let second = 0; second < seconds; second += 1) {
+        await one.guard();
+        now += 1_000;
+      }
+    };
+
+    beforeEach(async () => {
+      one = runner(port, 'instance-1:host-a');
+      await one.run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+      port.report = {
+        jobViews: [{ jobName: 'job-1', sourceNodeId: 'src', targetNodeId: 't1', slotRange: '0-9' }],
+        finishedJobs: [],
+        failed: [],
+      };
+      now += 1_000;
+      await one.followRuns('seed-a');
+    });
+
+    it('stores the monitor that started the action with no PINGs', async () => {
+      expect((await store.getPlacementAction('action-1'))?.action.loadBefore).toEqual({
+        pings: [],
+        monitorId: 'instance-1:host-a',
+      });
+    });
+
+    it('trips from the first round after a restart of the monitor that started the action', async () => {
+      await one.stop();
+      one = runner(port, 'instance-1:host-a');
+      await one.followRuns('seed-a');
+      port.pings.set('t1', 100);
+
+      await guardFor(6);
+
+      expect(port.cancels).toEqual(['src']);
+      expect(port.tripped.map((each) => each.message)).toEqual([
+        'PING to node t1 took over 50 ms for 5 seconds.',
+      ]);
+    });
+
+    it('measures a baseline of its own on another monitor', async () => {
+      const two = runner(port, 'monitor-2');
+      await two.followRuns('seed-a');
+      port.pings.set('t1', 100);
+
+      for (let second = 0; second < 8; second += 1) {
+        await two.guard();
+        now += 1_000;
+      }
+
+      expect(port.cancels).toEqual([]);
+      expect(port.tripped).toEqual([]);
+    });
+  });
+
   describe('after the first step', () => {
     let one: PlacementRunner;
     let targets: string[] | null = null;
