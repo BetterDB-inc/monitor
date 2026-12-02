@@ -57,6 +57,8 @@ export interface PlacementProposerDeps {
   warn?: (message: string) => void;
 }
 
+export const PLACEMENT_PROPOSE_EVERY_MS = 30_000;
+
 const LEFT_APPROVE = 'The cluster left Approve mode.';
 const SLACK = 1e-6;
 

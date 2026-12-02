@@ -93,7 +93,6 @@ const SHARD_NODES_TIMEOUT_MS = 2_000;
 const GATE_CACHE_MS = 10_000;
 const DISPLAY_GATE_CACHE_MS = 30_000;
 const WARN_EVERY_MS = 60_000;
-const PROPOSE_EVERY_MS = 30_000;
 
 function gateCacheKey(connectionId: string, plan: RebalancePlan, slot: 'run' | 'display'): string {
   const key = `${connectionId}\u0000${plan.sourceShardId}`;
@@ -306,7 +305,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       },
       (seedId) => this.storedPolicyOf(seedId),
     );
-    this.runner.setProposer(this.throttledProposer());
+    this.runner.setProposer(this.proposerOf());
     this.anomaly.setClusterNodesObserver((connectionId, nodes, at) =>
       this.observeEpochs(connectionId, nodes, at),
     );
@@ -319,7 +318,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       }) ?? null;
   }
 
-  private throttledProposer(): () => Promise<void> {
+  private proposerOf(): () => Promise<void> {
     const proposer = new PlacementProposer({
       store: this.storage,
       plansOf: (seedId) => this.anomaly.placementPlans(seedId),
@@ -339,13 +338,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       proposed: (action) => this.anomaly.placementActionProposed(action.connectionId, action),
       warn: (message) => this.logger.warn(message),
     });
-    let lastAt = -Infinity;
-    return async () => {
-      const now = Date.now();
-      if (now - lastAt < PROPOSE_EVERY_MS) return;
-      lastAt = now;
-      await proposer.tick();
-    };
+    return () => proposer.tick();
   }
 
   onModuleDestroy(): void {

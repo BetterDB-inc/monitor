@@ -15,6 +15,7 @@ import { AnomalyService } from '../anomaly-detection/anomaly.service';
 import { REBALANCE_FOLLOW_MS } from '../anomaly-detection/slot-rebalance-run';
 import { PlacementRunner } from './placement-runner';
 import { PLACEMENT_GUARD_PING_MS } from './placement-guard';
+import { PLACEMENT_PROPOSE_EVERY_MS } from './placement-proposer';
 
 @Injectable()
 export class PlacementRunnerService
@@ -58,7 +59,7 @@ export class PlacementRunnerService
     this.timer.unref?.();
     this.guardTimer = setInterval(() => void this.guard(), PLACEMENT_GUARD_PING_MS);
     this.guardTimer.unref?.();
-    this.proposeTimer = setInterval(() => void this.propose(), REBALANCE_FOLLOW_MS);
+    this.proposeTimer = setInterval(() => void this.propose(), PLACEMENT_PROPOSE_EVERY_MS);
     this.proposeTimer.unref?.();
   }
 

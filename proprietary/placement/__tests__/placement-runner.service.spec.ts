@@ -62,7 +62,7 @@ describe('PlacementRunnerService', () => {
     expect(guard).toHaveBeenCalledTimes(3);
   });
 
-  it('asks the proposer on its own timer until the module stops', async () => {
+  it('asks the proposer every 30 seconds until the module stops', async () => {
     jest.useFakeTimers();
     const storage = new MemoryAdapter();
     await storage.initialize();
@@ -74,13 +74,13 @@ describe('PlacementRunnerService', () => {
     const propose = jest.spyOn(runner, 'propose').mockResolvedValue(undefined);
 
     await runner.onModuleInit();
-    jest.advanceTimersByTime(REBALANCE_FOLLOW_MS - 1);
+    jest.advanceTimersByTime(30_000 - 1);
     expect(propose).not.toHaveBeenCalled();
     jest.advanceTimersByTime(1);
     expect(propose).toHaveBeenCalledTimes(1);
 
     await runner.onModuleDestroy();
-    jest.advanceTimersByTime(REBALANCE_FOLLOW_MS * 3);
+    jest.advanceTimersByTime(30_000 * 3);
 
     expect(propose).toHaveBeenCalledTimes(1);
   });
