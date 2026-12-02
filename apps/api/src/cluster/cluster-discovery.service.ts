@@ -1136,7 +1136,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
   ): void {
     const owner = ownerId ?? '';
     const backoff = this.pingRecheckBackoff.get(owner);
-    if (backoff && Date.now() < backoff.until) return;
+    if (backoff && performance.now() < backoff.until) return;
     this.discoverNodes(ownerId).then(
       (nodes) => {
         this.pingRecheckBackoff.delete(owner);
@@ -1149,7 +1149,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
         const delayMs = backoff
           ? Math.min(backoff.delayMs * 2, this.PING_RECHECK_BACKOFF_MAX_MS)
           : this.PING_RECHECK_BACKOFF_MS;
-        this.pingRecheckBackoff.set(owner, { until: Date.now() + delayMs, delayMs });
+        this.pingRecheckBackoff.set(owner, { until: performance.now() + delayMs, delayMs });
       },
     );
   }

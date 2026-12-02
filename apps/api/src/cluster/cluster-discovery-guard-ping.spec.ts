@@ -343,8 +343,8 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
     expect(await service.pingNodeAlone(NODE_ID, 'seed', 500)).toEqual(expect.any(Number));
     seedDown();
     adapter.getClusterNodes.mockClear();
-    const start = Date.now();
-    const clock = jest.spyOn(Date, 'now').mockReturnValue(start);
+    const start = performance.now();
+    const clock = jest.spyOn(performance, 'now').mockReturnValue(start);
     const pingAt = async (at: number) => {
       clock.mockReturnValue(start + at);
       await service.pingNodeAlone(NODE_ID, 'seed', 500);
@@ -362,6 +362,27 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
     expect(adapter.getClusterNodes).toHaveBeenCalledTimes(3);
   });
 
+  it('times its address recheck backoff on the monotonic clock, not the wall clock', async () => {
+    jest
+      .spyOn((service as unknown as { logger: { error: () => void } }).logger, 'error')
+      .mockImplementation();
+    expect(await service.pingNodeAlone(NODE_ID, 'seed', 500)).toEqual(expect.any(Number));
+    seedDown();
+    adapter.getClusterNodes.mockClear();
+    const start = performance.now();
+    jest.spyOn(performance, 'now').mockReturnValue(start);
+    const wall = jest.spyOn(Date, 'now').mockReturnValue(Date.now());
+    await service.pingNodeAlone(NODE_ID, 'seed', 500);
+    await wait(10);
+    expect(adapter.getClusterNodes).toHaveBeenCalledTimes(1);
+
+    wall.mockReturnValue(Date.now() + 60 * 60_000);
+    await service.pingNodeAlone(NODE_ID, 'seed', 500);
+    await wait(10);
+
+    expect(adapter.getClusterNodes).toHaveBeenCalledTimes(1);
+  });
+
   describe('restarting the address recheck backoff', () => {
     let pingAt: (at: number) => Promise<void>;
     let seedUp: () => void;
@@ -375,8 +396,8 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
       expect(await service.pingNodeAlone(NODE_ID, 'seed', 500)).toEqual(expect.any(Number));
       seedDown();
       adapter.getClusterNodes.mockClear();
-      const start = Date.now();
-      const clock = jest.spyOn(Date, 'now').mockReturnValue(start);
+      const start = performance.now();
+      const clock = jest.spyOn(performance, 'now').mockReturnValue(start);
       pingAt = async (at: number) => {
         clock.mockReturnValue(start + at);
         await service.pingNodeAlone(NODE_ID, 'seed', 500);
@@ -426,8 +447,8 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
     }
     expect(errors).toHaveBeenCalledTimes(1);
 
-    const later = Date.now() + 61_000;
-    jest.spyOn(Date, 'now').mockReturnValue(later);
+    jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 61_000);
+    jest.spyOn(performance, 'now').mockReturnValue(performance.now() + 61_000);
     await service.pingNodeAlone(NODE_ID, 'seed', 500);
     await wait(10);
     expect(errors).toHaveBeenCalledTimes(2);
