@@ -126,6 +126,8 @@ export interface SlotMovePrepared {
   bytesPerKey: number | null;
 }
 
+export type NodePing = number | null | 'unlisted' | 'no_slot' | 'not_kept' | 'in_flight';
+
 export type SlotMoveCall =
   | { status: 'sent' }
   | { status: 'not_sent'; message: string }
@@ -165,11 +167,7 @@ export interface SlotMovePort {
   ): Promise<string | null>;
   placementActionEnded(action: PlacementAction): Promise<void>;
   placementActionOutcome(action: PlacementAction): Promise<void>;
-  pingNode(
-    connectionId: string,
-    nodeId: string,
-    timeoutMs: number,
-  ): Promise<number | null | 'unlisted' | 'no_slot' | 'not_kept'>;
+  pingNode(connectionId: string, nodeId: string, timeoutMs: number): Promise<NodePing>;
   keepPingClients(nodes: ReadonlyArray<{ connectionId: string; nodeId: string }>): void;
   placementGuardTripped(
     connectionId: string,
@@ -431,7 +429,7 @@ function stillLive(entry: Entry, sampled: PlacementStep): boolean {
   );
 }
 
-type PingReply = { rtt: number | null | 'unlisted' | 'no_slot' | 'not_kept'; at: number };
+type PingReply = { rtt: Exclude<NodePing, 'in_flight'>; at: number };
 
 const rollsBack = (action: PlacementAction) =>
   action.kind === 'rollback' || action.state === 'rolling_back';
@@ -1751,6 +1749,7 @@ export class PlacementRunner implements SlotMoveFollower {
       force?: boolean;
       fallback?: boolean;
       open?: readonly PlacementAction[];
+      sample?: boolean;
     } = {},
   ): Promise<SlotMoveRead | undefined> {
     const entries = await this.load(seedId, options.open);
@@ -1798,14 +1797,16 @@ export class PlacementRunner implements SlotMoveFollower {
         this.warn(`Could not follow the slot rebalance on ${seedId}: ${errorText(err)}`);
       }
     }
-    for (const entry of entries) await this.settle(this.entryOf(seedId, entry.action.id));
+    for (const entry of entries) {
+      await this.settle(this.entryOf(seedId, entry.action.id), options.sample === true);
+    }
     return read;
   }
 
-  private async settle(entry: Entry): Promise<Entry> {
+  private async settle(entry: Entry, sample = false): Promise<Entry> {
     const { action, steps } = entry;
     const now = this.now();
-    if (action.state === 'verifying') return this.verify(entry, now);
+    if (action.state === 'verifying') return this.verify(entry, now, sample);
     if (action.state === 'rolling_back') return this.rollBack(entry);
     if (action.state !== 'running' && action.state !== 'aborted_pending') return entry;
     if (steps.some((step) => LIVE_STEP.includes(step.state))) return entry;
@@ -1887,7 +1888,7 @@ export class PlacementRunner implements SlotMoveFollower {
     return this.verify(this.withAction(left.entry, verifying), this.now());
   }
 
-  private async verify(entry: Entry, now: number): Promise<Entry> {
+  private async verify(entry: Entry, now: number, sample = false): Promise<Entry> {
     const { action, steps } = entry;
     const done = steps.filter((step) => step.state === 'done');
     const ends = steps.flatMap((step) => (step.endedAt === null ? [] : [step.endedAt]));
@@ -1897,7 +1898,7 @@ export class PlacementRunner implements SlotMoveFollower {
     const to = from + windowMinutes * MINUTE_MS;
     if (now < from) return entry;
     if (now < to) {
-      await this.pingVerified(action, steps, now);
+      if (sample) await this.pingVerified(action, steps, now);
       return entry;
     }
     const verdict = { ...this.verdictOf(action, done, from, to), windowMinutes };
@@ -1938,7 +1939,10 @@ export class PlacementRunner implements SlotMoveFollower {
       pingP50Ms: Object.fromEntries(
         nodes.flatMap((nodeId, index) => {
           const rtt = replies[index];
-          return rtt === 'no_slot' || rtt === 'not_kept' || rtt === 'unlisted'
+          return rtt === 'no_slot' ||
+            rtt === 'not_kept' ||
+            rtt === 'unlisted' ||
+            rtt === 'in_flight'
             ? []
             : [[nodeId, rtt]];
         }),
@@ -2376,7 +2380,7 @@ export class PlacementRunner implements SlotMoveFollower {
       nodes.map((node) =>
         this.port
           .pingNode(seedId, node.nodeId, PLACEMENT_GUARD_PING_TIMEOUT_MS)
-          .then((rtt) => ({ rtt, at: this.clock() })),
+          .then((rtt) => ({ rtt: rtt === 'in_flight' ? null : rtt, at: this.clock() })),
       ),
     );
   }
@@ -2572,7 +2576,7 @@ export class PlacementRunner implements SlotMoveFollower {
           await this.load(seedId, open);
           continue;
         }
-        await this.follow(seedId, { fallback: true, open });
+        await this.follow(seedId, { fallback: true, open, sample: true });
         for (const entry of this.entriesOf(seedId)) {
           if (this.stopped) return;
           if (entry.action.state === 'running' || entry.action.state === 'approved') {

@@ -98,7 +98,7 @@ class FakePort implements SlotMovePort {
   resolved: string[][] = [];
   endedActions: string[] = [];
   outcomes: Array<{ id: string; state: string }> = [];
-  pings = new Map<string, number | null | 'unlisted' | 'no_slot' | 'not_kept'>();
+  pings = new Map<string, number | null | 'unlisted' | 'no_slot' | 'not_kept' | 'in_flight'>();
   pinged: string[] = [];
   kept: Array<Array<{ connectionId: string; nodeId: string }>> = [];
   pingKept: Set<string> | null = null;
@@ -1550,6 +1550,14 @@ describe('PlacementRunner', () => {
       expect(port.tripped.map((each) => each.message)).toEqual([
         'PING to node t1 took over 90 ms for 5 seconds.',
       ]);
+    });
+
+    it('counts a round whose last PING is still out as too slow', async () => {
+      port.pings.set('t1', 'in_flight');
+
+      await guardFor(6);
+
+      expect(port.cancels).toEqual(['src']);
     });
 
     it('stops guarding a replica that is no longer listed', async () => {
@@ -4624,6 +4632,29 @@ describe('PlacementRunner', () => {
       expect(action.verdict).toMatchObject({ verdict: 'pass', worse: [] });
       expect(new Set(port.pinged.slice(pingedBefore))).toEqual(new Set(['src', 't1', 't2']));
       expect(port.kept.at(-1)).toEqual([]);
+    });
+
+    it('takes no PING sample while the last PING to the node is still out, so the move is not judged worse', async () => {
+      await start();
+      port.pings.set('t1', 'in_flight');
+
+      await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+      const action = await stored();
+      expect(action.state).toBe('succeeded');
+      expect(action.verdict).toMatchObject({ verdict: 'pass', worse: [] });
+    });
+
+    it('takes verify PING samples only on its own tick, not when the runs are read', async () => {
+      await start();
+      now += MINUTE + READ_MS;
+      await one.tick();
+      const pingedBefore = port.pinged.length;
+
+      for (let read = 0; read < 5; read += 1) await one.followRuns('seed-a');
+
+      expect(port.pinged).toHaveLength(pingedBefore);
+      expect((await stored()).state).toBe('verifying');
     });
 
     it('takes no PING sample for a node whose client was released, so the move is not judged worse', async () => {

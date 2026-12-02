@@ -992,7 +992,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     connectionId: string,
     timeoutMs: number,
     connectTimeoutMs = this.PING_CONNECT_TIMEOUT_MS,
-  ): Promise<number | null | 'unlisted' | 'no_slot' | 'not_kept'> {
+  ): Promise<number | null | 'unlisted' | 'no_slot' | 'not_kept' | 'in_flight'> {
     const ownerId = connectionId || this.connectionRegistry.getDefaultId() || undefined;
     try {
       this.assertDialsDataNodes(ownerId, nodeId);
@@ -1006,7 +1006,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     ownerId: string | undefined,
     nodeId: string,
     connectTimeoutMs: number,
-  ): Promise<number | null | 'unlisted' | 'no_slot' | 'not_kept'> {
+  ): Promise<number | null | 'unlisted' | 'no_slot' | 'not_kept' | 'in_flight'> {
     const key = this.pingClientKey(ownerId, nodeId);
     const kept = await this.pingClientOf(key, ownerId, nodeId, connectTimeoutMs);
     if (kept === 'not_kept' || kept === 'unlisted' || kept === 'no_slot') return kept;
@@ -1017,9 +1017,8 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     }
     this.pingStaleBackoff.delete(key);
     if (kept.inFlight) {
-      if (performance.now() - kept.inFlightSince > connectTimeoutMs) {
-        this.dropPingClient(key, kept.client);
-      }
+      if (performance.now() - kept.inFlightSince <= connectTimeoutMs) return 'in_flight';
+      this.dropPingClient(key, kept.client);
       return null;
     }
     const started = performance.now();

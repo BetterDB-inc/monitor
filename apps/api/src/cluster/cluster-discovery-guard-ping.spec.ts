@@ -53,7 +53,7 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
   const pingUntilDropped = async (): Promise<boolean> => {
     const deadline = Date.now() + 2_000;
     while (Date.now() < deadline) {
-      expect(await service.pingNodeAlone(NODE_ID, 'seed', 100, 400)).toBeNull();
+      expect([null, 'in_flight']).toContain(await service.pingNodeAlone(NODE_ID, 'seed', 100, 400));
       if (await Promise.race([closed(1), wait(50).then(() => false)])) return true;
     }
     return false;
@@ -164,12 +164,12 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
     expect(sockets).toHaveLength(dialed);
   });
 
-  it('sends no second PING while the last one is unanswered, and counts the round as slow', async () => {
+  it('sends no second PING while the last one is unanswered, and says it is still out', async () => {
     await service.pingNodeAlone(NODE_ID, 'seed', 500);
     pingDelayMs = 300;
 
     expect(await service.pingNodeAlone(NODE_ID, 'seed', 100)).toBeNull();
-    expect(await service.pingNodeAlone(NODE_ID, 'seed', 100)).toBeNull();
+    expect(await service.pingNodeAlone(NODE_ID, 'seed', 100)).toBe('in_flight');
     expect(pings.get(sockets[0])).toBe(2);
 
     await wait(300);
@@ -230,7 +230,7 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
     pingMuted = true;
 
     expect(await service.pingNodeAlone(NODE_ID, 'seed', 100, 400)).toBeNull();
-    expect(await service.pingNodeAlone(NODE_ID, 'seed', 100, 400)).toBeNull();
+    expect(await service.pingNodeAlone(NODE_ID, 'seed', 100, 400)).toBe('in_flight');
     expect(closes.count).toBe(0);
 
     expect(await pingUntilDropped()).toBe(true);
