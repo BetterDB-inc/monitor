@@ -142,7 +142,9 @@ async function setup(options: Setup = {}) {
     readPlacementNodeFacts: jest.fn(async () => healthyNodes()),
     bytesPerKeyOf: jest.fn(async (): Promise<number | null> => 10),
     placementActionProposed: jest.fn(),
-    readPrimaryCpu: jest.fn(async (): Promise<Record<string, number> | null> => null),
+    readPrimaryCpu: jest.fn(
+      async (): Promise<Record<string, { cpuSec: number; at: number }> | null> => null,
+    ),
   };
   const real = new PlacementRunner({ store: storage, port: {} as never });
   const runner = {
@@ -156,6 +158,7 @@ async function setup(options: Setup = {}) {
       noReturn: new Map<number, Set<string>>(),
     })),
     movedShardsSince: jest.fn((): string[] => []),
+    revisionOf: jest.fn((): number => 0),
     movesOf: jest.fn((): Array<{ nodeId: string; sentAt: number }> => []),
     approve: jest.fn(),
     reject: jest.fn(),
@@ -383,16 +386,21 @@ describe('PlacementService', () => {
     const { service, storage, anomaly, runner, listeners } = await setup();
     await storage.savePlacementMode({ connectionId: 'seed', mode: 'approve', updatedAt: 1 });
     await service.settingsOf('seed');
-    anomaly.readPrimaryCpu.mockResolvedValue({ a: 12.5, b: 3 });
+    anomaly.readPrimaryCpu.mockResolvedValue({
+      a: { cpuSec: 12.5, at: 100 },
+      b: { cpuSec: 3, at: 200 },
+    });
 
     for (const listener of listeners) listener.sample('seed', sample);
     await settled();
 
     expect(anomaly.readPrimaryCpu).toHaveBeenCalledWith('seed');
-    expect(runner.observeNodeCpu).toHaveBeenCalledWith('seed', expect.any(Number), {
-      a: 12.5,
-      b: 3,
-    });
+    expect(runner.observeNodeCpu).toHaveBeenCalledWith(
+      'seed',
+      expect.any(Number),
+      { a: 12.5, b: 3 },
+      { a: 100, b: 200 },
+    );
   });
 
   it('reads no CPU of the primaries in Observe unless an action is open', async () => {
@@ -413,7 +421,8 @@ describe('PlacementService', () => {
     const { service, storage, anomaly, runner, listeners } = await setup();
     await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
     await service.settingsOf('seed');
-    let answer: (cpu: Record<string, number> | null) => void = () => undefined;
+    let answer: (cpu: Record<string, { cpuSec: number; at: number }> | null) => void = () =>
+      undefined;
     anomaly.readPrimaryCpu.mockImplementationOnce(
       () => new Promise((resolve) => (answer = resolve)),
     );
@@ -2998,6 +3007,60 @@ describe('PlacementService in Approve mode', () => {
     expect(approve.blockers).not.toContainEqual(quarantined);
     expect(auto.blockers).toContainEqual(quarantined);
     expect(other.blockers).not.toContainEqual(quarantined);
+  });
+
+  it('reads the recent placement actions again only once one of them changes', async () => {
+    const { service, storage, runner } = await approving();
+    const now = Date.now();
+    await propose(storage, { id: 'q1', createdAt: now - 2 * 60 * 60_000 });
+    const listed = jest.spyOn(storage, 'listPlacementActions');
+    const subject = { sourceShardId: 'a', targetShardIds: ['b'], moveCount: 1 };
+    const quarantined = expect.objectContaining({ kind: 'quarantined', scope: 'source' });
+
+    await service.gateFor('seed', subject, 'auto', { now });
+    await storage.transitionPlacementAction('q1', ['proposed'], {
+      state: 'ineffective',
+      verifiedAt: now - 60 * 60_000,
+    });
+    const unchanged = await service.gateFor('seed', subject, 'auto', { now: now + 1000 });
+    runner.revisionOf.mockReturnValue(1);
+    const changed = await service.gateFor('seed', subject, 'auto', { now: now + 2000 });
+
+    expect(listed).toHaveBeenCalledTimes(2);
+    expect(unchanged.blockers).not.toContainEqual(quarantined);
+    expect(changed.blockers).toContainEqual(quarantined);
+  });
+
+  it('reads the recent placement actions again after ten seconds', async () => {
+    const { service, storage } = await approving();
+    const now = Date.now();
+    const listed = jest.spyOn(storage, 'listPlacementActions');
+    const subject = { sourceShardId: 'a', targetShardIds: ['b'], moveCount: 1 };
+
+    await service.gateFor('seed', subject, 'auto', { now });
+    await service.gateFor('seed', subject, 'auto', { now: now + 10_000 });
+
+    expect(listed).toHaveBeenCalledTimes(2);
+  });
+
+  it('reads the recent placement actions again after a failed read', async () => {
+    const { service, storage } = await approving();
+    const now = Date.now();
+    const listed = jest
+      .spyOn(storage, 'listPlacementActions')
+      .mockRejectedValueOnce(new Error('down'));
+    const subject = { sourceShardId: 'a', targetShardIds: ['b'], moveCount: 1 };
+
+    const failed = await service.gateFor('seed', subject, 'auto', { now });
+    const read = await service.gateFor('seed', subject, 'auto', { now: now + 1000 });
+
+    expect(listed).toHaveBeenCalledTimes(2);
+    const unread = expect.objectContaining({
+      kind: 'unknown',
+      detail: 'Could not read the recent placement actions.',
+    });
+    expect([...failed.blockers, ...failed.warnings]).toContainEqual(unread);
+    expect([...read.blockers, ...read.warnings]).not.toContainEqual(unread);
   });
 
   it('proposes nothing for a plan whose slots are in their cooldown', async () => {

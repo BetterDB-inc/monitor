@@ -7946,14 +7946,17 @@ export class AnomalyService
     this.clusterDiscovery?.keepPingClients(nodes);
   }
 
-  async readPrimaryCpu(connectionId: string): Promise<Record<string, number> | null> {
+  async readPrimaryCpu(
+    connectionId: string,
+  ): Promise<Record<string, { cpuSec: number; at: number }> | null> {
     const discovery = this.clusterDiscovery;
     if (!discovery || !this.dialsDataNodes(connectionId)) return null;
-    const nodes = await discovery
-      .discoverNodesIsolated(connectionId, AnomalyService.FANOUT_COMMAND_TIMEOUT_MS)
-      .catch((): null => null);
+    const nodes = await withTimeout(
+      discovery.discoverNodes(connectionId),
+      AnomalyService.FANOUT_COMMAND_TIMEOUT_MS,
+    ).catch((): null => null);
     if (!nodes) return null;
-    const cpuSecByNode: Record<string, number> = {};
+    const cpuByNode: Record<string, { cpuSec: number; at: number }> = {};
     await Promise.all(
       nodes
         .filter((node) => node.role === 'master')
@@ -7968,10 +7971,10 @@ export class AnomalyService
           const cpu = (InfoParser.parse(raw) as Record<string, Record<string, string> | undefined>)
             .cpu;
           const used = Number(cpu?.used_cpu_sys) + Number(cpu?.used_cpu_user);
-          if (Number.isFinite(used)) cpuSecByNode[node.id] = used;
+          if (Number.isFinite(used)) cpuByNode[node.id] = { cpuSec: used, at: Date.now() };
         }),
     );
-    return cpuSecByNode;
+    return cpuByNode;
   }
 
   private async readShardInfo(

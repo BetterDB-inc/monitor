@@ -28,6 +28,17 @@ describe('NodeCpuHistory', () => {
     expect(kept.rate(0, 40 * SECOND)).toEqual({ b: 175_000 });
   });
 
+  it('times each node by when its own counter was read', () => {
+    const kept = new NodeCpuHistory();
+    kept.add(10 * SECOND, { a: 10, b: 20 }, { a: 0, b: 10 * SECOND });
+    kept.add(30 * SECOND, { a: 13, b: 22 }, { a: 25 * SECOND, b: 30 * SECOND });
+
+    expect(kept.rate(0, 30 * SECOND)).toEqual({ a: 120_000, b: 100_000 });
+    expect(kept.samples(0, 30 * SECOND)).toEqual([
+      { at: 30 * SECOND, nodeCpu: { a: 120_000, b: 100_000 } },
+    ]);
+  });
+
   it('turns each pair of reads in a span into one sample', () => {
     expect(history().samples(10 * SECOND, 30 * SECOND)).toEqual([
       { at: 20 * SECOND, nodeCpu: { a: 200_000, b: 100_000 } },

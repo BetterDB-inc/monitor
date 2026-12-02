@@ -238,6 +238,10 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   private readonly policyRefreshes = new Map<string, Promise<unknown>>();
   private readonly policyReads = new Map<string, Promise<PlacementPolicy | null>>();
   private readonly epochs = new PlacementEpochs();
+  private readonly recentActions = new Map<
+    string,
+    { at: number; revision: number; read: Promise<PlacementAction[] | null> }
+  >();
   private readonly gateCache = new Map<
     string,
     { at: number; key: string; shardIds: string[]; version: number; gate: PlacementGateResult }
@@ -380,8 +384,15 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     this.nodeCpuReads.add(seedId);
     void this.anomaly
       .readPrimaryCpu(seedId)
-      .then((cpuSecByNode) => {
-        if (cpuSecByNode) this.runner.observeNodeCpu(seedId, Date.now(), cpuSecByNode);
+      .then((cpuByNode) => {
+        if (!cpuByNode) return;
+        const nodes = Object.entries(cpuByNode);
+        this.runner.observeNodeCpu(
+          seedId,
+          Date.now(),
+          Object.fromEntries(nodes.map(([node, read]) => [node, read.cpuSec])),
+          Object.fromEntries(nodes.map(([node, read]) => [node, read.at])),
+        );
       })
       .catch((err: unknown) => {
         this.logger.debug(
@@ -1044,6 +1055,22 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async quarantinedOf(seedId: string, now: number): Promise<string[] | null> {
+    const revision = this.runner.revisionOf(seedId);
+    const cached = this.recentActions.get(seedId);
+    const recent =
+      cached && cached.revision === revision && Math.abs(now - cached.at) < GATE_CACHE_MS
+        ? cached
+        : { at: now, revision, read: this.readRecentActions(seedId, now) };
+    if (recent !== cached) this.recentActions.set(seedId, recent);
+    const actions = await recent.read;
+    if (actions === null) {
+      if (this.recentActions.get(seedId) === recent) this.recentActions.delete(seedId);
+      return null;
+    }
+    return quarantinedShardIds(actions, now);
+  }
+
+  private async readRecentActions(seedId: string, now: number): Promise<PlacementAction[] | null> {
     const actions: PlacementAction[] = [];
     let cursor: string | undefined;
     try {
@@ -1062,7 +1089,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       );
       return null;
     }
-    return quarantinedShardIds(actions, now);
+    return actions;
   }
 
   private async churnSlots(
@@ -1317,7 +1344,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     for (const connectionId of this.epochs.seeds()) {
       if (!this.registry.getConfig(connectionId)) this.epochs.forget(connectionId);
     }
-    for (const cache of [this.gateCache, this.gateReads, this.warnedAt]) {
+    for (const cache of [this.gateCache, this.gateReads, this.warnedAt, this.recentActions]) {
       for (const cacheKey of cache.keys()) {
         if (!this.registry.getConfig(cacheKey.split('\u0000')[0])) cache.delete(cacheKey);
       }

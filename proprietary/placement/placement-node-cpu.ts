@@ -6,6 +6,7 @@ export const NODE_CPU_KEEP_MS = PLACEMENT_NODE_CPU_KEEP_MS;
 export interface NodeCpuRead {
   at: number;
   cpuSecByNode: Record<string, number>;
+  atByNode: Record<string, number>;
 }
 
 export interface NodeCpuSample {
@@ -20,10 +21,14 @@ export class NodeCpuHistory {
     return this.reads.length;
   }
 
-  add(at: number, cpuSecByNode: Record<string, number>): void {
+  add(
+    at: number,
+    cpuSecByNode: Record<string, number>,
+    atByNode: Record<string, number> = {},
+  ): void {
     const last = this.reads[this.reads.length - 1];
     if (last && at <= last.at) return;
-    this.reads.push({ at, cpuSecByNode: { ...cpuSecByNode } });
+    this.reads.push({ at, cpuSecByNode: { ...cpuSecByNode }, atByNode: { ...atByNode } });
     const keepFrom = at - NODE_CPU_KEEP_MS;
     const stale = this.reads.findIndex((read) => read.at >= keepFrom);
     if (stale > 0) this.reads.splice(0, stale);
@@ -34,8 +39,9 @@ export class NodeCpuHistory {
     const last = new Map<string, { at: number; cpuSec: number }>();
     for (const read of this.within(fromMs, toMs)) {
       for (const [node, cpuSec] of Object.entries(read.cpuSecByNode)) {
-        if (!first.has(node)) first.set(node, { at: read.at, cpuSec });
-        last.set(node, { at: read.at, cpuSec });
+        const at = read.atByNode[node] ?? read.at;
+        if (!first.has(node)) first.set(node, { at, cpuSec });
+        last.set(node, { at, cpuSec });
       }
     }
     const rates: Record<string, number> = {};
@@ -52,10 +58,11 @@ export class NodeCpuHistory {
     for (const read of this.within(fromMs, toMs)) {
       const nodeCpu: Record<string, number> = {};
       for (const [node, cpuSec] of Object.entries(read.cpuSecByNode)) {
+        const at = read.atByNode[node] ?? read.at;
         const before = previous.get(node);
-        const rate = before ? nodeCpuRate(before, { at: read.at, cpuSec }) : null;
+        const rate = before ? nodeCpuRate(before, { at, cpuSec }) : null;
         if (rate !== null) nodeCpu[node] = rate;
-        previous.set(node, { at: read.at, cpuSec });
+        previous.set(node, { at, cpuSec });
       }
       if (Object.keys(nodeCpu).length > 0) samples.push({ at: read.at, nodeCpu });
     }

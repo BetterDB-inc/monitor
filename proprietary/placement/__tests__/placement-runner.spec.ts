@@ -4246,6 +4246,17 @@ describe('PlacementRunner', () => {
       expect(read?.steps.map((step) => step.state)).toEqual(['cancelled', 'cancelled']);
     });
 
+    it('counts each change of an action state in its cluster', async () => {
+      const id = await propose();
+      const made = runner();
+      const before = made.revisionOf('seed');
+
+      await made.reject(id);
+
+      expect(made.revisionOf('seed')).toBeGreaterThan(before);
+      expect(made.revisionOf('other')).toBe(0);
+    });
+
     it('reads no proposal while ticking', async () => {
       await propose();
       const made = runner();

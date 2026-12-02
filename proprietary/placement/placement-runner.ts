@@ -527,6 +527,7 @@ export class PlacementRunner implements SlotMoveFollower {
   private guardedNow = false;
   private keptVerifying = '';
   private gate: PlacementStepGate | null = null;
+  private readonly revisions = new Map<string, number>();
   private policyOf: PlacementPolicyOf | null = null;
   private guardPolicyOf: PlacementPolicyOf | null = null;
   private readonly guardSettings = new Map<string, PlacementSettings>();
@@ -606,9 +607,14 @@ export class PlacementRunner implements SlotMoveFollower {
     this.onGuarded(guarded);
   }
 
-  observeNodeCpu(seedId: string, at: number, cpuSecByNode: Record<string, number>): void {
+  observeNodeCpu(
+    seedId: string,
+    at: number,
+    cpuSecByNode: Record<string, number>,
+    atByNode: Record<string, number> = {},
+  ): void {
     const history = this.nodeCpu.get(seedId) ?? new NodeCpuHistory();
-    history.add(at, cpuSecByNode);
+    history.add(at, cpuSecByNode, atByNode);
     this.nodeCpu.set(seedId, history);
   }
 
@@ -757,6 +763,10 @@ export class PlacementRunner implements SlotMoveFollower {
   private remember(entry: Entry): Entry {
     const seedId = entry.action.connectionId;
     const entries = this.cache.get(seedId) ?? new Map<string, Entry>();
+    const known = entries.get(entry.action.id)?.action;
+    if (known?.state !== entry.action.state || known.verifiedAt !== entry.action.verifiedAt) {
+      this.revisions.set(seedId, this.revisionOf(seedId) + 1);
+    }
     entries.set(entry.action.id, entry);
     this.cache.set(seedId, entries);
     this.track(entry);
@@ -857,6 +867,10 @@ export class PlacementRunner implements SlotMoveFollower {
     return this.entriesOf(this.port.seedOf(connectionId)).flatMap((entry) =>
       entry.steps.filter((step) => step.sendingAt !== null).map(stepAsRun),
     );
+  }
+
+  revisionOf(seedId: string): number {
+    return this.revisions.get(seedId) ?? 0;
   }
 
   movedShardsSince(connectionId: string, since: number): string[] {

@@ -5088,19 +5088,25 @@ describe('AnomalyService', () => {
               c0000000: '# CPU\r\nused_cpu_sys:x\r\n',
               d0000000: cpu('9', '9'),
             });
-            (discovery as any).discoverNodesIsolated = jest.fn(async () => [
+            (discovery as any).discoverNodesIsolated = jest.fn();
+            (discovery as any).discoverNodes = jest.fn(async () => [
               ...IDS.map((id) => ({ id, role: 'master' })),
               { id: 'd0000000', role: 'replica', masterId: 'a0000000' },
             ]);
 
-            expect(await service.readPrimaryCpu('conn-a')).toEqual({ a0000000: 4, b0000000: 4 });
+            expect(await service.readPrimaryCpu('conn-a')).toEqual({
+              a0000000: { cpuSec: 4, at: expect.any(Number) },
+              b0000000: { cpuSec: 4, at: expect.any(Number) },
+            });
             expect(clients.a0000000.info).toHaveBeenCalledWith('cpu');
             expect(clients.d0000000.info).not.toHaveBeenCalled();
+            expect((discovery as any).discoverNodes).toHaveBeenCalledWith('conn-a');
+            expect((discovery as any).discoverNodesIsolated).not.toHaveBeenCalled();
           });
 
           it('reads no primary CPU when the cluster cannot be listed', async () => {
             const { discovery } = dialMemory({});
-            (discovery as any).discoverNodesIsolated = jest.fn(async () => {
+            (discovery as any).discoverNodes = jest.fn(async () => {
               throw new Error('ECONNREFUSED');
             });
 
