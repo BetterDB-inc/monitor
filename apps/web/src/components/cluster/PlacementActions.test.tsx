@@ -309,13 +309,13 @@ describe('PlacementActions', () => {
     expect(within(dialog).getByRole('button', { name: 'Approve' })).toBeDisabled();
   });
 
-  it('says an approval starts the moves now or leaves the proposal open', async () => {
+  it('says when an approval leaves the proposal open', async () => {
     await show([action()]);
 
     const dialog = await openDialog('Approve');
 
     expect(dialog).toHaveTextContent(
-      'BetterDB starts these moves now if the safety checks still allow them. Otherwise the proposal stays open. Slots that move stay on their target.',
+      'BetterDB starts these moves now if the safety checks still allow them. Otherwise the proposal stays open, unless its plan changed or another slot move took one of its nodes first. Slots that move stay on their target.',
     );
   });
 
@@ -502,6 +502,35 @@ describe('PlacementActions', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: 'Approve' }));
 
     expect(await within(dialog).findByRole('alert')).toHaveTextContent(text);
+  });
+
+  it('says the proposal ended when another move took one of its nodes first', async () => {
+    const message = 'Another placement action holds a node of this plan, so this proposal ended.';
+    api.approveAction.mockRejectedValue(
+      new ApiError('Conflict', 409, { reason: 'not_proposed', state: 'expired', message }),
+    );
+    await show([action()]);
+    api.listActions.mockClear();
+
+    const dialog = await openDialog('Approve');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Approve' }));
+
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(message);
+    await waitFor(() => expect(api.listActions).toHaveBeenCalled());
+  });
+
+  it('says a proposal is no longer open when the server gives no reason', async () => {
+    api.approveAction.mockRejectedValue(
+      new ApiError('Conflict', 409, { reason: 'not_proposed', state: 'rejected' }),
+    );
+    await show([action()]);
+
+    const dialog = await openDialog('Approve');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Approve' }));
+
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+      'This proposal is no longer open.',
+    );
   });
 
   it('shows the message of a server that refused the move', async () => {

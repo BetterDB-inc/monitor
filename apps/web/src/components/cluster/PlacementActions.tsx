@@ -136,7 +136,7 @@ const DECISION_COPY: Record<
   approve: {
     title: 'Approve this slot move?',
     description:
-      'BetterDB starts these moves now if the safety checks still allow them. Otherwise the proposal stays open. Slots that move stay on their target.',
+      'BetterDB starts these moves now if the safety checks still allow them. Otherwise the proposal stays open, unless its plan changed or another slot move took one of its nodes first. Slots that move stay on their target.',
     confirm: 'Approve',
     sending: 'Approving…',
   },
