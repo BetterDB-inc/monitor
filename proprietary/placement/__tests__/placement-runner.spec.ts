@@ -3577,6 +3577,35 @@ describe('PlacementRunner', () => {
       expect(port.sends.map((each) => each.targetNodeId)).toEqual(['t1']);
     });
 
+    it('checks a proposal once when the caller already checked it', async () => {
+      const id = await propose();
+      now += MINUTE;
+      const made = runner();
+      const checked = (await store.getPlacementAction(id))!;
+      expect(await made.checkProposal(checked, confirmed())).toBeNull();
+      const check = jest.spyOn(made, 'checkProposal');
+
+      const result = await made.approve(id, confirmed(), ACTOR, 'ui', POLICY, checked);
+
+      expect(result.status).toBe('started');
+      expect(check).not.toHaveBeenCalled();
+    });
+
+    it('expires a proposal into the cache with its steps cancelled', async () => {
+      const id = await propose();
+      const made = runner();
+
+      const expired = await made.expireProposal(id, 'Gone.');
+
+      expect(expired).toMatchObject({ id, state: 'expired', message: 'Gone.' });
+      const read = await store.getPlacementAction(id);
+      expect(read?.steps.map((step) => step.job?.message)).toEqual([
+        'Not sent: the proposal expired.',
+        'Not sent: the proposal expired.',
+      ]);
+      expect(await made.expireProposal(id, 'Again.')).toBeNull();
+    });
+
     it('starts a proposal confirmed with its moves in another order, in its own order', async () => {
       const id = await propose();
       now += MINUTE;

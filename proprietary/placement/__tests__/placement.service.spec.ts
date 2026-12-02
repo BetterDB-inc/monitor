@@ -22,7 +22,11 @@ import type { ServedHotShardDetail } from '../../anomaly-detection/hot-shard-det
 import type { RebalanceNoPlan, RebalancePlan } from '../../anomaly-detection/rebalance-planner';
 import type { PlacementNodeFacts } from '../placement-facts';
 import type { PlacementGateSignal } from '../placement-gate';
-import type { PlacementPolicyOf, PlacementStepGate } from '../placement-runner';
+import {
+  PlacementRunner,
+  type PlacementPolicyOf,
+  type PlacementStepGate,
+} from '../placement-runner';
 import type { PlacementAction, PlacementStep } from '@betterdb/shared';
 import { stepsOf } from '../placement-steps';
 import { ANONYMOUS_PLACEMENT_ACTOR } from '../placement-actor';
@@ -138,8 +142,11 @@ async function setup(options: Setup = {}) {
     bytesPerKeyOf: jest.fn(async (): Promise<number | null> => 10),
     placementActionProposed: jest.fn(),
   };
+  const real = new PlacementRunner({ store: storage, port: {} as never });
   const runner = {
     run: jest.fn(),
+    checkProposal: jest.fn(real.checkProposal.bind(real)),
+    expireProposal: jest.fn(real.expireProposal.bind(real)),
     setGate: jest.fn(),
     budgetOf: jest.fn(async () => ({ jobsUsed: 0, bytesUsed: 0 })),
     cooldownOf: jest.fn(async () => ({
@@ -2325,7 +2332,9 @@ describe('PlacementService in Approve mode', () => {
           { nodeId: 'b', shardId: 'b', p50Ms: 1 },
         ],
       }),
+      expect.objectContaining({ action: expect.objectContaining({ id: 'p1' }) }),
     );
+    expect(runner.checkProposal).toHaveBeenCalledTimes(1);
     expect(activity.record).toHaveBeenCalledWith({
       actor,
       action: 'placement.action.approve',

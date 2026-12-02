@@ -12,6 +12,7 @@ import type {
   PlacementStepPatch,
   PlacementStepState,
 } from '@betterdb/shared';
+import { PLACEMENT_PROPOSAL_TTL_MS } from '@betterdb/shared';
 import type { StoragePort } from '@app/common/interfaces/storage-port.interface';
 import type { ShardLoadSample } from '@app/cluster/shard-load';
 import type { ActivityActor, ActivityInput } from '@app/activity/activity.service';
@@ -23,6 +24,7 @@ import {
   REBALANCE_FOLLOW_MS,
   REBALANCE_JOB_LISTING_GRACE_MS,
   REBALANCE_RUN_KEPT_MS,
+  sameMovesInAnyOrder,
   withOutcome,
   type ConfirmedMove,
   type RebalanceCancelResult,
@@ -42,7 +44,9 @@ import {
   nextMove,
   PLACEMENT_APPROVED_START_MS,
   PLACEMENT_BUDGET_WINDOW_MS,
+  PLACEMENT_PROPOSAL_NOT_SENT,
   PLACEMENT_PROPOSAL_PLAN_CHANGED,
+  PLACEMENT_PROPOSAL_TIMED_OUT,
   placementProposalEndedMessage,
   recoverStep,
   stepAsRun,
@@ -50,11 +54,7 @@ import {
   type PlacementVerdict,
 } from './placement-steps';
 import { SYSTEM_PLACEMENT_ACTOR } from './placement-actor';
-import {
-  checkPlacementProposal,
-  expirePlacementProposal,
-  plannedMovesOf,
-} from './placement-proposer';
+import { plannedMovesOf } from './placement-proposer';
 import {
   PLACEMENT_BUDGET_USED,
   placementBudgetSpent,
@@ -224,6 +224,11 @@ export type PlacementApproveResult = RebalanceRunResult | PlacementActionMissing
 export type PlacementRejectResult =
   | { status: 'rejected'; action: PlacementAction }
   | PlacementActionMissing;
+
+export type PlacementProposalRefusal =
+  | { status: 'not_proposed'; state: PlacementAction['state'] }
+  | { status: 'not_found' }
+  | { status: 'changed'; reason: 'plan_changed' };
 
 export type PlacementActionCancelResult = PlacementCancelResult | { status: 'not_found' };
 
@@ -824,10 +829,11 @@ export class PlacementRunner implements SlotMoveFollower {
     actor: ActivityActor,
     source: PlacementApprover['source'],
     policy: PlacementRunPolicy,
+    checked?: Entry,
   ): Promise<PlacementApproveResult> {
-    const read = await this.store.getPlacementAction(actionId);
+    const read = checked ?? (await this.store.getPlacementAction(actionId));
     if (!read) return { status: 'not_found' };
-    const refused = await checkPlacementProposal(this.store, read, confirmed, this.now());
+    const refused = checked ? null : await this.checkProposal(read, confirmed);
     if (refused) return refused;
     const proposal = read.action;
     const seedId = proposal.connectionId;
@@ -841,11 +847,9 @@ export class PlacementRunner implements SlotMoveFollower {
         return { status: 'blocked', blockedBy: 'gate', blockers: [NO_PLAN_HERE] };
       }
       if (prepared.status === 'changed') {
-        await expirePlacementProposal(
-          this.store,
+        await this.expireProposal(
           proposal.id,
           placementProposalEndedMessage(prepared.reason) ?? PLACEMENT_PROPOSAL_PLAN_CHANGED,
-          this.now(),
         );
       }
       if (prepared.status !== 'ready') return prepared;
@@ -920,6 +924,42 @@ export class PlacementRunner implements SlotMoveFollower {
       NOT_SENT.rejected,
     );
     return { status: 'rejected', action: left.entry.action };
+  }
+
+  async expireProposal(actionId: string, message: string): Promise<PlacementAction | null> {
+    const expired = await this.store.transitionPlacementAction(actionId, ['proposed'], {
+      state: 'expired',
+      message,
+    });
+    if (!expired) return null;
+    const read = await this.store.getPlacementAction(actionId);
+    if (read) {
+      await this.cancelPlanned(
+        this.remember({ ...read, action: expired }),
+        PLACEMENT_PROPOSAL_NOT_SENT,
+      );
+    }
+    return expired;
+  }
+
+  async checkProposal(
+    read: Entry,
+    confirmed: readonly ConfirmedMove[],
+  ): Promise<PlacementProposalRefusal | null> {
+    const proposal = read.action;
+    if (proposal.state !== 'proposed') return { status: 'not_proposed', state: proposal.state };
+    if (this.now() - proposal.createdAt >= PLACEMENT_PROPOSAL_TTL_MS) {
+      const expired = await this.expireProposal(proposal.id, PLACEMENT_PROPOSAL_TIMED_OUT);
+      if (expired) return { status: 'not_proposed', state: expired.state };
+      const current = await this.store.getPlacementAction(proposal.id);
+      return current
+        ? { status: 'not_proposed', state: current.action.state }
+        : { status: 'not_found' };
+    }
+    if (!sameMovesInAnyOrder(proposal.plan as RebalancePlan, confirmed)) {
+      return { status: 'changed', reason: 'plan_changed' };
+    }
+    return null;
   }
 
   async cancelAction(actionId: string, actor: ActivityActor): Promise<PlacementActionCancelResult> {
@@ -2209,7 +2249,7 @@ export class PlacementRunner implements SlotMoveFollower {
         const read = await this.store.getPlacementAction(action.id);
         if (!read) continue;
         if (read.action.state === 'proposed') {
-          await expirePlacementProposal(this.store, action.id, CONNECTION_REMOVED, this.now());
+          await this.expireProposal(action.id, CONNECTION_REMOVED);
         } else if (read.action.state === 'approved') {
           await this.endUnstarted(this.remember(read), 'expired', CONNECTION_REMOVED);
         } else await this.end(this.remember(read), 'failed', CONNECTION_REMOVED);

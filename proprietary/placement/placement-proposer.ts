@@ -16,13 +16,8 @@ import {
 } from '../anomaly-detection/rebalance-planner';
 import { hotShardRatio } from '../anomaly-detection/hot-shard-detector';
 import { median } from '../latency-regression/regression-detector';
+import { pickMoves } from '../anomaly-detection/slot-rebalance-run';
 import {
-  pickMoves,
-  sameMovesInAnyOrder,
-  type ConfirmedMove,
-} from '../anomaly-detection/slot-rebalance-run';
-import {
-  PLACEMENT_PROPOSAL_NOT_SENT,
   PLACEMENT_PROPOSAL_PLAN_CHANGED,
   PLACEMENT_PROPOSAL_POLICY_CHANGED,
   PLACEMENT_PROPOSAL_TIMED_OUT,
@@ -46,8 +41,6 @@ export type PlacementProposerStore = Pick<
   | 'listOpenPlacementActions'
   | 'listPlacementActions'
   | 'listPlacementPolicies'
-  | 'transitionPlacementAction'
-  | 'updatePlacementStep'
 >;
 
 export interface PlacementProposerDeps {
@@ -65,6 +58,7 @@ export interface PlacementProposerDeps {
   bytesPerKeyOf: (seedId: string, shardId: string) => Promise<number | null>;
   knows: (seedId: string) => boolean;
   monitorId?: string;
+  expire: (actionId: string, message: string) => Promise<PlacementAction | null>;
   proposed?: (action: PlacementAction, steps: PlacementStep[]) => void;
   now?: () => number;
   newId?: () => string;
@@ -410,75 +404,6 @@ export class PlacementProposer {
   }
 
   private async expire(action: PlacementAction, message: string): Promise<boolean> {
-    return Boolean(await expirePlacementProposal(this.store, action.id, message, this.now()));
-  }
-}
-
-export async function expirePlacementProposal(
-  store: Pick<
-    StoragePort,
-    'transitionPlacementAction' | 'getPlacementAction' | 'updatePlacementStep'
-  >,
-  actionId: string,
-  message: string,
-  now: number,
-): Promise<PlacementAction | null> {
-  const expired = await store.transitionPlacementAction(actionId, ['proposed'], {
-    state: 'expired',
-    message,
-  });
-  if (expired) await cancelPlannedSteps(store, actionId, PLACEMENT_PROPOSAL_NOT_SENT, now);
-  return expired;
-}
-
-export type PlacementProposalRefusal =
-  | { status: 'not_proposed'; state: PlacementAction['state'] }
-  | { status: 'not_found' }
-  | { status: 'changed'; reason: 'plan_changed' };
-
-export async function checkPlacementProposal(
-  store: Pick<
-    StoragePort,
-    'transitionPlacementAction' | 'getPlacementAction' | 'updatePlacementStep'
-  >,
-  read: { action: PlacementAction },
-  confirmed: readonly ConfirmedMove[],
-  now: number,
-): Promise<PlacementProposalRefusal | null> {
-  const proposal = read.action;
-  if (proposal.state !== 'proposed') return { status: 'not_proposed', state: proposal.state };
-  if (now - proposal.createdAt >= PLACEMENT_PROPOSAL_TTL_MS) {
-    const expired = await expirePlacementProposal(
-      store,
-      proposal.id,
-      PLACEMENT_PROPOSAL_TIMED_OUT,
-      now,
-    );
-    if (expired) return { status: 'not_proposed', state: expired.state };
-    const current = await store.getPlacementAction(proposal.id);
-    return current
-      ? { status: 'not_proposed', state: current.action.state }
-      : { status: 'not_found' };
-  }
-  if (!sameMovesInAnyOrder(proposal.plan as RebalancePlan, confirmed)) {
-    return { status: 'changed', reason: 'plan_changed' };
-  }
-  return null;
-}
-
-export async function cancelPlannedSteps(
-  store: Pick<StoragePort, 'getPlacementAction' | 'updatePlacementStep'>,
-  actionId: string,
-  message: string,
-  now: number,
-): Promise<void> {
-  const read = await store.getPlacementAction(actionId);
-  for (const step of read?.steps ?? []) {
-    if (step.state !== 'planned') continue;
-    await store.updatePlacementStep(actionId, step.index, ['planned'], {
-      state: 'cancelled',
-      job: { state: 'cancelled', message },
-      endedAt: now,
-    });
+    return Boolean(await this.deps.expire(action.id, message));
   }
 }

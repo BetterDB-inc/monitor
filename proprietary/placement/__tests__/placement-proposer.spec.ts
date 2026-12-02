@@ -11,6 +11,7 @@ import { MemoryAdapter } from '@app/storage/adapters/memory.adapter';
 import type { RebalancePlan } from '../../anomaly-detection/rebalance-planner';
 import { hotShardRatio } from '../../anomaly-detection/hot-shard-detector';
 import { PlacementProposer, trimPlan, type PlacementProposalPolicy } from '../placement-proposer';
+import { PlacementRunner } from '../placement-runner';
 
 const START = Date.UTC(2026, 11, 1, 12, 0);
 const MINUTE = 60_000;
@@ -92,6 +93,7 @@ function setup() {
   const churn = { cooldown: 0, noReturn: 0 };
   const churned: Array<RebalancePlan['moves']> = [];
   const proposed: Array<{ action: PlacementAction; steps: PlacementStep[] }> = [];
+  const runner = new PlacementRunner({ store, port: {} as never, now: () => now });
   const proposer = new PlacementProposer({
     monitorId: 'monitor-1',
     store,
@@ -106,12 +108,14 @@ function setup() {
     budgetOf: async () => budget,
     bytesPerKeyOf: async () => bytesPerKey,
     knows: () => true,
+    expire: (actionId, message) => runner.expireProposal(actionId, message),
     proposed: (action, steps) => proposed.push({ action, steps }),
     now: () => now,
     newId: () => `p${++ids}`,
   });
   return {
     store,
+    runner,
     proposer,
     plans,
     triggers,
@@ -197,7 +201,12 @@ describe('PlacementProposer', () => {
   const spread = (cpu: number): RebalancePlan => {
     const targets = ['t1', 't2', 't3', 't4'];
     const wide = plan('src', targets);
-    const row = (shardId: string, role: 'source' | 'target' | 'other', before: number, after: number) => ({
+    const row = (
+      shardId: string,
+      role: 'source' | 'target' | 'other',
+      before: number,
+      after: number,
+    ) => ({
       shardId,
       nodeAddr: `${shardId}:6379`,
       role,
@@ -223,21 +232,20 @@ describe('PlacementProposer', () => {
   it.each([
     ['frees less than the headroom share of the source', 30_000, []],
     ['frees at least the headroom share of the source', 130_000, ['t1']],
-  ])(
-    'trims a headroom plan to one move only when that move %s',
-    async (_frees, cpu, targets) => {
-      const t = setup();
-      t.plans.set('seed', [spread(cpu)]);
-      t.budget.jobsUsed = t.policy.settings.maxMigrationsPerHour - 1;
+  ])('trims a headroom plan to one move only when that move %s', async (_frees, cpu, targets) => {
+    const t = setup();
+    t.plans.set('seed', [spread(cpu)]);
+    t.budget.jobsUsed = t.policy.settings.maxMigrationsPerHour - 1;
 
-      await t.proposer.proposeFor('seed');
+    await t.proposer.proposeFor('seed');
 
-      const open = await t.open();
-      expect(
-        open.flatMap((action) => (action.plan as RebalancePlan).moves.map((each) => each.targetShardId)),
-      ).toEqual(targets);
-    },
-  );
+    const open = await t.open();
+    expect(
+      open.flatMap((action) =>
+        (action.plan as RebalancePlan).moves.map((each) => each.targetShardId),
+      ),
+    ).toEqual(targets);
+  });
 
   it('proposes nothing when no migration is left this hour', async () => {
     const t = setup();
@@ -734,6 +742,7 @@ describe('PlacementProposer', () => {
       budgetOf: async () => t.budget,
       bytesPerKeyOf: async () => 50,
       knows: () => true,
+      expire: (actionId, message) => t.runner.expireProposal(actionId, message),
       proposed: (action, steps) => t.proposed.push({ action, steps }),
       now: t.clock,
       newId: () => 'after-restart',
@@ -961,6 +970,7 @@ describe('PlacementProposer', () => {
       budgetOf,
       bytesPerKeyOf,
       knows: () => true,
+      expire: (actionId, message) => t.runner.expireProposal(actionId, message),
       now: t.clock,
     });
     await proposer.proposeFor('seed');
@@ -1021,6 +1031,7 @@ describe('PlacementProposer', () => {
       budgetOf: async () => ({ jobsUsed: 0, bytesUsed: 0 }),
       bytesPerKeyOf,
       knows: () => true,
+      expire: (actionId, message) => t.runner.expireProposal(actionId, message),
       proposed: (action, steps) => t.proposed.push({ action, steps }),
       now: t.clock,
       newId: () => `${prefix}${++ids}`,

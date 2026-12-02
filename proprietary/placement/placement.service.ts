@@ -68,7 +68,7 @@ import type {
   PlacementRejectResult,
 } from './placement-runner';
 import { PLACEMENT_HTTP_STATUS } from './placement-http';
-import { PlacementProposer, checkPlacementProposal } from './placement-proposer';
+import { PlacementProposer } from './placement-proposer';
 import {
   isAclRefusal,
   judgePlacementSupport,
@@ -317,6 +317,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       bytesPerKeyOf: (seedId, shardId) => this.anomaly.bytesPerKeyOf(seedId, shardId),
       knows: (seedId) => Boolean(this.registry.getConfig(seedId)),
       monitorId: this.runner.monitorId,
+      expire: (actionId, message) => this.runner.expireProposal(actionId, message),
       proposed: (action) => this.anomaly.placementActionProposed(action.connectionId, action),
       warn: (message) => this.logger.warn(message),
     });
@@ -643,7 +644,8 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     const plans = proposed.map((action) => action.plan as RebalancePlan);
     const stepBytesOf = async (plan: RebalancePlan): Promise<number[]> => {
       const action = proposed[plans.indexOf(plan)];
-      const steps = known?.get(action.id) ?? (await this.storage.getPlacementAction(action.id))?.steps;
+      const steps =
+        known?.get(action.id) ?? (await this.storage.getPlacementAction(action.id))?.steps;
       return (steps ?? []).map((step) => step.bytesEstimated);
     };
     const gates = await this.cachedGates(connectionId, plans, undefined, 'display', stepBytesOf);
@@ -677,7 +679,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     confirmed: readonly ConfirmedMove[],
     request: PlacementRequest,
   ): Promise<PlacementApproveResult> {
-    const refused = await checkPlacementProposal(this.storage, proposal, confirmed, Date.now());
+    const refused = await this.runner.checkProposal(proposal, confirmed);
     if (refused) return refused;
     const { action } = proposal;
     const seedId = action.connectionId;
@@ -707,12 +709,19 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       return { status: 'blocked', blockedBy: 'gate', blockers: gate.blockers };
     }
     const { settings, version } = settingsReadOf(policy);
-    const result = await this.runner.approve(action.id, confirmed, request.actor, request.source, {
-      mode,
-      settings,
-      version,
-      pingBaseline: pingBaselineFrom(read?.nodeFacts ?? null, [action.sourceShardId, ...targets]),
-    });
+    const result = await this.runner.approve(
+      action.id,
+      confirmed,
+      request.actor,
+      request.source,
+      {
+        mode,
+        settings,
+        version,
+        pingBaseline: pingBaselineFrom(read?.nodeFacts ?? null, [action.sourceShardId, ...targets]),
+      },
+      proposal,
+    );
     this.noteRefusal(seedId, result);
     return result;
   }
