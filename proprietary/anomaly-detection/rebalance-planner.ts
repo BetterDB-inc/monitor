@@ -242,6 +242,16 @@ export function isTransientNoPlan(verdict: RebalanceVerdict): boolean {
   return verdict.kind === 'no_plan' && TRANSIENT_NO_PLAN_REASONS.includes(verdict.reason);
 }
 
+const UNSETTLED_NO_PLAN_REASONS: readonly RebalanceNoPlanReason[] = [
+  ...TRANSIENT_NO_PLAN_REASONS,
+  'unhealthy_node',
+  'policy_unreadable',
+];
+
+export function isDefinitiveNoPlan(verdict: RebalanceVerdict): verdict is RebalanceNoPlan {
+  return verdict.kind === 'no_plan' && !UNSETTLED_NO_PLAN_REASONS.includes(verdict.reason);
+}
+
 function cpuOf(slots: readonly SlotLoadRate[]): number {
   return slots.reduce((total, slot) => total + slot.cpuUsecPerSecond, 0);
 }

@@ -136,6 +136,7 @@ async function setup(options: Setup = {}) {
     setRebalancePolicyResolver: jest.fn(),
     setClusterNodesObserver: jest.fn(),
     placementPlans: jest.fn((): RebalancePlan[] => []),
+    placementNoPlan: jest.fn((): string | null => null),
     placementOpenEvents: jest.fn(async (): Promise<PlacementGateSignal[]> => []),
     placementIncidents: jest.fn(async () => ({ incidents: [], historyFrom: null })),
     readPlacementNodeFacts: jest.fn(async () => healthyNodes()),
@@ -2870,6 +2871,28 @@ describe('PlacementService in Approve mode', () => {
 
     expect(await storage.listOpenPlacementActions()).toEqual([]);
     expect(anomaly.placementActionProposed).not.toHaveBeenCalled();
+  });
+
+  it('ends a proposal once its hot shard holds a definitive no-plan verdict', async () => {
+    const { service, storage, anomaly, runner, feed } = await approving();
+    const now = Date.now();
+    await service.settingsOf('seed');
+    feed('seed', now - 30 * 60_000, now);
+    anomaly.placementPlans.mockReturnValue([proposalPlan()]);
+    const [[tick]] = runner.setProposer.mock.calls as unknown as Array<[() => Promise<void>]>;
+    await tick();
+    const [proposal] = await storage.listOpenPlacementActions();
+
+    anomaly.placementPlans.mockReturnValue([]);
+    anomaly.placementNoPlan.mockReturnValue('cluster_hot');
+    await tick();
+
+    expect(anomaly.placementNoPlan).toHaveBeenCalledWith('seed', 'a');
+    expect(await storage.listOpenPlacementActions()).toEqual([]);
+    expect((await storage.getPlacementAction(proposal.id))?.action).toMatchObject({
+      state: 'expired',
+      message: 'The hot shard has no plan any more, so this proposal ended.',
+    });
   });
 
   it('keeps a proposal while the plans are gone and ends it once its source owns no slots', async () => {

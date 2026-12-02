@@ -3790,9 +3790,18 @@ describe('PlacementRunner', () => {
 
     it('keeps a proposal open when this monitor holds no plan for its hot shard yet', async () => {
       const id = await propose();
-      jest
-        .spyOn(port, 'prepareSlotMove')
-        .mockResolvedValue({ status: 'changed', reason: 'no_plan' } as never);
+      jest.spyOn(port, 'prepareSlotMove').mockResolvedValue({
+        status: 'blocked',
+        blockedBy: 'gate',
+        blockers: [
+          {
+            kind: 'unknown',
+            scope: 'source',
+            detail:
+              'This monitor has no plan for the hot shard yet, so the proposal stays open. Try again in a minute.',
+          },
+        ],
+      } as never);
 
       const result = await runner().approve(id, confirmed(), ACTOR, 'ui', POLICY);
 
@@ -3832,6 +3841,7 @@ describe('PlacementRunner', () => {
     });
 
     it.each([
+      ['no_plan', 'The hot shard has no plan any more, so this proposal ended.'],
       ['slots_moved', 'The hot shard no longer owns these slots, so this proposal ended.'],
       ['source_unhealthy', 'The hot shard is not a healthy primary now, so this proposal ended.'],
       ['target_unhealthy', 'A target shard is not a healthy primary now, so this proposal ended.'],

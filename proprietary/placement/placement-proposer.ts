@@ -1,4 +1,5 @@
 import {
+  PLACEMENT_PROPOSAL_ENDED,
   PLACEMENT_PROPOSAL_TTL_MS,
   type PlacementAction,
   type PlacementMode,
@@ -10,7 +11,10 @@ import {
 import type { StoragePort } from '@app/common/interfaces/storage-port.interface';
 import {
   DEFAULT_REBALANCE_POLICY,
+  isDefinitiveNoPlan,
   movesExcludedBy,
+  noRebalancePlan,
+  type RebalanceNoPlanReason,
   type RebalancePlan,
   type RebalanceProjection,
 } from '../anomaly-detection/rebalance-planner';
@@ -47,6 +51,7 @@ export interface PlacementProposerDeps {
   plansOf: (seedId: string) => RebalancePlan[];
   triggerOf: (seedId: string, shardId: string) => PlacementTriggerRead | null;
   slotOwnersOf?: (seedId: string) => readonly string[] | null;
+  noPlanOf?: (seedId: string, shardId: string) => RebalanceNoPlanReason | null;
   churnOf?: (
     seedId: string,
     moves: RebalancePlan['moves'],
@@ -247,9 +252,8 @@ export class PlacementProposer {
     );
     const owners = this.deps.slotOwnersOf?.(seedId) ?? null;
     for (const action of [...open]) {
-      if (!this.owns(action) || !this.planGone(seedId, action, settings, owners)) continue;
-      if (await this.expire(action, PLACEMENT_PROPOSAL_UNMATCHED))
-        open.splice(open.indexOf(action), 1);
+      const gone = this.owns(action) && this.planGone(seedId, action, settings, owners);
+      if (gone && (await this.expire(action, gone))) open.splice(open.indexOf(action), 1);
     }
     let sent: { jobsUsed: number; bytesUsed: number } | null = null;
     let held: Map<string, { jobsUsed: number; bytesUsed: number }> | null = null;
@@ -294,11 +298,20 @@ export class PlacementProposer {
     action: PlacementAction,
     settings: PlacementSettings,
     owners: readonly string[] | null,
-  ): boolean {
+  ): string | null {
     const source = action.sourceShardId;
-    if (excludes({ sourceShardId: source, moves: plannedMovesOf(action) }, settings)) return true;
-    if (this.deps.triggerOf(seedId, source)?.state === 'under') return true;
-    return owners !== null && owners.length > 0 && !owners.includes(source);
+    const moves = plannedMovesOf(action);
+    if (excludes({ sourceShardId: source, moves }, settings)) {
+      return PLACEMENT_PROPOSAL_UNMATCHED;
+    }
+    if (this.deps.triggerOf(seedId, source)?.state === 'under') return PLACEMENT_PROPOSAL_UNMATCHED;
+    if (owners !== null && owners.length > 0 && !owners.includes(source)) {
+      return PLACEMENT_PROPOSAL_UNMATCHED;
+    }
+    const reason = this.deps.noPlanOf?.(seedId, source) ?? null;
+    return reason && isDefinitiveNoPlan(noRebalancePlan(reason))
+      ? PLACEMENT_PROPOSAL_ENDED.no_plan
+      : null;
   }
 
   private async churns(

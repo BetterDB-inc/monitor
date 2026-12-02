@@ -129,6 +129,7 @@ import {
 } from './hash-tag-advisor';
 import {
   REBALANCE_REFRESH_MS,
+  isDefinitiveNoPlan,
   isTransientNoPlan,
   type RebalanceExecution,
   type RebalanceExecutionBlocker,
@@ -165,6 +166,7 @@ import {
   type PlacementNodeFacts,
 } from '../placement/placement-facts';
 import {
+  PLAN_NOT_READY,
   type ConfirmedMove,
   type RebalanceRunResult,
   type RunNode,
@@ -7568,6 +7570,11 @@ export class AnomalyService
     );
   }
 
+  placementNoPlan(connectionId: string, shardId: string): RebalanceNoPlanReason | null {
+    const kept = this.hotShardRebalance.get(connectionId)?.get(hotShardSignature(shardId));
+    return kept?.verdict.kind === 'no_plan' ? kept.verdict.reason : null;
+  }
+
   private observedNodeOf(connectionId: string): string | null {
     return (
       this.connectionRegistry.getObservedNodeId(connectionId) ??
@@ -12567,6 +12574,9 @@ export class AnomalyService
       }
       if (this.slotMigrationRunning(connectionId, false)) {
         return { status: 'blocked', blockedBy: 'migration_running' };
+      }
+      if (options.part && !(cached && isDefinitiveNoPlan(cached))) {
+        return { status: 'blocked', blockedBy: 'gate', blockers: [PLAN_NOT_READY] };
       }
       return changed('no_plan');
     };

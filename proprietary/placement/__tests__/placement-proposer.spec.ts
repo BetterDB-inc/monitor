@@ -1,5 +1,6 @@
 import {
   defaultPlacementSettings,
+  PLACEMENT_PROPOSAL_ENDED,
   PLACEMENT_PROPOSAL_TTL_MS,
   type PlacementAction,
   type PlacementMode,
@@ -8,7 +9,10 @@ import {
   type PlacementTriggerRead,
 } from '@betterdb/shared';
 import { MemoryAdapter } from '@app/storage/adapters/memory.adapter';
-import type { RebalancePlan } from '../../anomaly-detection/rebalance-planner';
+import type {
+  RebalanceNoPlanReason,
+  RebalancePlan,
+} from '../../anomaly-detection/rebalance-planner';
 import { hotShardRatio } from '../../anomaly-detection/hot-shard-detector';
 import { PlacementProposer, trimPlan, type PlacementProposalPolicy } from '../placement-proposer';
 import { PlacementRunner } from '../placement-runner';
@@ -90,6 +94,7 @@ function setup() {
   };
   let bytesPerKey: number | null = 50;
   const owners: { ids: string[] | null } = { ids: null };
+  const noPlans = new Map<string, RebalanceNoPlanReason>();
   const churn = { cooldown: 0, noReturn: 0 };
   const churned: Array<RebalancePlan['moves']> = [];
   const proposed: Array<{ action: PlacementAction; steps: PlacementStep[] }> = [];
@@ -100,6 +105,7 @@ function setup() {
     plansOf: (seedId) => plans.get(seedId) ?? [],
     triggerOf: (_seedId, shardId) => triggers.get(shardId) ?? null,
     slotOwnersOf: () => owners.ids,
+    noPlanOf: (_seedId, shardId) => noPlans.get(shardId) ?? null,
     churnOf: async (_seedId, moves) => {
       churned.push(moves);
       return churn;
@@ -123,6 +129,7 @@ function setup() {
     policy,
     proposed,
     owners,
+    noPlans,
     churn,
     churned,
     advance: (ms: number) => (now += ms),
@@ -702,6 +709,43 @@ describe('PlacementProposer', () => {
       steps: [{ state: 'planned' }, { state: 'planned' }],
     });
   });
+
+  it.each([
+    'cluster_hot',
+    'key_level',
+    'no_target',
+    'slots_scattered',
+    'too_many_targets',
+  ] as const)('expires its proposal once the source holds a %s no-plan verdict', async (reason) => {
+    const t = setup();
+    await t.proposer.proposeFor('seed');
+
+    t.plans.set('seed', []);
+    t.noPlans.set('src', reason);
+    t.owners.ids = ['src', 't1', 't2', 'quiet'];
+    t.advance(30_000);
+    await t.proposer.proposeFor('seed');
+
+    expect(await t.store.getPlacementAction('p1')).toMatchObject({
+      action: { state: 'expired', message: PLACEMENT_PROPOSAL_ENDED.no_plan },
+      steps: [{ state: 'cancelled' }, { state: 'cancelled' }],
+    });
+  });
+
+  it.each(['settling', 'migration_running', 'unhealthy_node', 'policy_unreadable'] as const)(
+    'keeps its proposal while the source holds a %s no-plan verdict',
+    async (reason) => {
+      const t = setup();
+      await t.proposer.proposeFor('seed');
+
+      t.plans.set('seed', []);
+      t.noPlans.set('src', reason);
+      t.advance(30_000);
+      await t.proposer.proposeFor('seed');
+
+      expect((await t.open()).map((action) => action.id)).toEqual(['p1']);
+    },
+  );
 
   it('keeps a proposal while approving another one clears the plans, until they return', async () => {
     const t = setup();

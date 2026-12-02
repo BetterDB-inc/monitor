@@ -6259,6 +6259,74 @@ describe('AnomalyService', () => {
             expect(execution()).toEqual({ available: true });
           });
 
+          const holdVerdict = (verdict: object | null) => {
+            const plans = (service as any).hotShardRebalance.get('conn-a');
+            if (verdict === null) {
+              plans.delete('hot_shard:a0000000');
+              return;
+            }
+            plans.get('hot_shard:a0000000').verdict = verdict;
+          };
+          const NOT_READY = {
+            status: 'blocked',
+            blockedBy: 'gate',
+            blockers: [{ kind: 'unknown', scope: 'source' }],
+          };
+
+          it.each(['cluster_hot', 'key_level', 'no_target', 'slots_scattered', 'too_many_targets'])(
+            'answers no_plan to part of a plan when the hot shard holds a %s verdict',
+            async (reason) => {
+              enable();
+              await planned();
+              holdVerdict({ kind: 'no_plan', reason });
+
+              expect(
+                await service.prepareSlotMove('conn-a', 'a0000000', MOVES, { part: true }),
+              ).toMatchObject({ status: 'changed', reason: 'no_plan' });
+            },
+          );
+
+          it.each([
+            ['no verdict', null],
+            ['a settling verdict', { kind: 'no_plan', reason: 'settling' }],
+            ['an unhealthy node', { kind: 'no_plan', reason: 'unhealthy_node' }],
+            ['an unreadable policy', { kind: 'no_plan', reason: 'policy_unreadable' }],
+          ])(
+            'answers not ready to part of a plan when the hot shard holds %s',
+            async (_, verdict) => {
+              enable();
+              await planned();
+              holdVerdict(verdict);
+
+              expect(
+                await service.prepareSlotMove('conn-a', 'a0000000', MOVES, { part: true }),
+              ).toMatchObject(NOT_READY);
+            },
+          );
+
+          it('reads the no-plan reason it holds for a hot shard', async () => {
+            enable();
+            await planned();
+            expect(service.placementNoPlan('conn-a', 'a0000000')).toBeNull();
+
+            holdVerdict({ kind: 'no_plan', reason: 'cluster_hot' });
+            expect(service.placementNoPlan('conn-a', 'a0000000')).toBe('cluster_hot');
+
+            holdVerdict(null);
+            expect(service.placementNoPlan('conn-a', 'a0000000')).toBeNull();
+          });
+
+          it('answers no_plan to a whole plan when the hot shard holds no verdict', async () => {
+            enable();
+            await planned();
+            holdVerdict(null);
+
+            expect(await service.prepareSlotMove('conn-a', 'a0000000', MOVES)).toMatchObject({
+              status: 'changed',
+              reason: 'no_plan',
+            });
+          });
+
           it('marks a plan refused when the server refuses part of it', async () => {
             enable();
             await planned();
