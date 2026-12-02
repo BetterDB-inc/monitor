@@ -2267,6 +2267,33 @@ describe('PlacementRunner', () => {
         expect(port.tripped).toHaveLength(1);
       });
 
+      it('trips again the next round and records the first try after a trip that throws', async () => {
+        port.cancelSlotMigrations = async (_connectionId, source) => {
+          port.cancels.push(source.id);
+          return { status: 'not_sent', message: 'The connection was lost.' };
+        };
+        port.pings.set('t1', 200);
+        const transition = store.transitionPlacementAction.bind(store);
+        let failing = true;
+        jest.spyOn(store, 'transitionPlacementAction').mockImplementation(async (...args) => {
+          if (failing && args[2].gateDecisions?.at(-1)?.tripped) throw new Error('storage is down');
+          return transition(...args);
+        });
+
+        await guardFor(6);
+        expect(port.cancels).toEqual([]);
+
+        failing = false;
+        await guardFor(1);
+
+        expect(port.cancels).toEqual(['src']);
+        expect(
+          audits
+            .filter((each) => each.action === 'placement.action.abort')
+            .map((each) => each.details?.outcome),
+        ).toEqual(['refused']);
+      });
+
       it('logs a guard round that fails instead of rejecting', async () => {
         port.keepPingClients = () => {
           throw new Error('clients unreadable');

@@ -1642,13 +1642,17 @@ export class PlacementRunner implements SlotMoveFollower {
     if (last && tick - last.at < guardRetryMs(last.attempts)) return null;
     const attempts = (last?.attempts ?? 0) + 1;
     this.trips.set(id, { at: tick, attempts });
+    const undo = () => {
+      if (this.trips.get(id)?.at !== tick) return;
+      if (last) this.trips.set(id, last);
+      else this.trips.delete(id);
+    };
     const handler = this.trip(entry, step, slow.node, slow.detail, now, attempts === 1)
       .then((stored) => {
-        if (stored || this.trips.get(id)?.at !== tick) return;
-        if (last) this.trips.set(id, last);
-        else this.trips.delete(id);
+        if (!stored) undo();
       })
       .catch((err) => {
+        undo();
         this.warn(`The guard could not stop placement action ${id}: ${errorText(err)}`);
       })
       .finally(() => {
