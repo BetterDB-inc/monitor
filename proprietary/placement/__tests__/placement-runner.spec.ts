@@ -23,7 +23,7 @@ import {
 } from '../placement-steps';
 import { SYSTEM_PLACEMENT_ACTOR } from '../placement-actor';
 import { PLACEMENT_BUDGET_USED } from '../placement-gate';
-import { PLACEMENT_HTTP_STATUS } from '../placement-http';
+import { PLACEMENT_HTTP_STATUS, placementRefusal } from '../placement-http';
 
 const START = Date.UTC(2026, 10, 29, 12, 0);
 const MINUTE = 60_000;
@@ -3692,9 +3692,17 @@ describe('PlacementRunner', () => {
       expect((await store.getPlacementAction(second))?.action.state).toBe('proposed');
     });
 
-    it.each(['slots_moved', 'source_unhealthy', 'target_unhealthy', 'policy_excludes'])(
-      'expires a proposal whose plan the recheck drops with %s',
-      async (reason) => {
+    it.each([
+      ['slots_moved', 'The hot shard no longer owns these slots, so this proposal ended.'],
+      ['source_unhealthy', 'The hot shard is not a healthy primary now, so this proposal ended.'],
+      ['target_unhealthy', 'A target shard is not a healthy primary now, so this proposal ended.'],
+      [
+        'policy_excludes',
+        'The placement policy now excludes a shard or a slot of this proposal, so it ended.',
+      ],
+    ])(
+      'expires a proposal whose plan the recheck drops with %s, storing the message it answers',
+      async (reason, message) => {
         const id = await propose();
         jest
           .spyOn(port, 'prepareSlotMove')
@@ -3704,9 +3712,9 @@ describe('PlacementRunner', () => {
 
         expect(result).toEqual({ status: 'changed', reason });
         const read = await store.getPlacementAction(id);
-        expect(read?.action).toMatchObject({
-          state: 'expired',
-          message: 'The plan changed before it was approved.',
+        expect(read?.action).toMatchObject({ state: 'expired', message });
+        expect(placementRefusal(result as never, { proposal: true }).getResponse()).toMatchObject({
+          message,
         });
         expect(read?.steps.every((step) => step.state === 'cancelled')).toBe(true);
       },

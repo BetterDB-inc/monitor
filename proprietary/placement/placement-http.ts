@@ -5,13 +5,13 @@ import {
   NotFoundException,
   type HttpException,
 } from '@nestjs/common';
-import { PLACEMENT_PROPOSAL_ENDED, type PlacementProposalEndedReason } from '@betterdb/shared';
 import type { RebalanceRunResult } from '../anomaly-detection/slot-rebalance-run';
 import type {
   PlacementActionCancelResult,
   PlacementActionMissing,
   PlacementRejectResult,
 } from './placement-runner';
+import { placementProposalEndedMessage } from './placement-steps';
 
 type PlacementOutcome =
   | RebalanceRunResult
@@ -55,14 +55,14 @@ function bodyOf(
         blockedBy: result.blockedBy,
         ...('blockers' in result && result.blockers ? { blockers: result.blockers } : {}),
       };
-    case 'changed':
+    case 'changed': {
+      const message = options.proposal ? placementProposalEndedMessage(result.reason) : null;
       return {
         reason: result.reason,
         rebalance: result.rebalance,
-        ...(options.proposal && result.reason in PLACEMENT_PROPOSAL_ENDED
-          ? { message: PLACEMENT_PROPOSAL_ENDED[result.reason as PlacementProposalEndedReason] }
-          : {}),
+        ...(message ? { message } : {}),
       };
+    }
     case 'refused':
       return { message: result.message };
     case 'open_action':

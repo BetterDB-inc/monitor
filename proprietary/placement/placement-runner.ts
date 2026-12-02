@@ -43,6 +43,7 @@ import {
   PLACEMENT_APPROVED_START_MS,
   PLACEMENT_BUDGET_WINDOW_MS,
   PLACEMENT_PROPOSAL_PLAN_CHANGED,
+  placementProposalEndedMessage,
   recoverStep,
   stepAsRun,
   stepsOf,
@@ -843,7 +844,7 @@ export class PlacementRunner implements SlotMoveFollower {
         await expirePlacementProposal(
           this.store,
           proposal.id,
-          PLACEMENT_PROPOSAL_PLAN_CHANGED,
+          placementProposalEndedMessage(prepared.reason) ?? PLACEMENT_PROPOSAL_PLAN_CHANGED,
           this.now(),
         );
       }

@@ -1,3 +1,7 @@
+import {
+  PLACEMENT_PROPOSAL_ENDED,
+  type PlacementProposalEndedReason,
+} from '@betterdb/shared';
 import type {
   PlacementAction,
   PlacementGateResult,
@@ -32,6 +36,12 @@ export const PLACEMENT_PROPOSAL_POLICY_CHANGED = 'The policy changed before it w
 export const PLACEMENT_PROPOSAL_NOT_SENT = 'Not sent: the proposal expired.';
 export const PLACEMENT_PROPOSAL_UNMATCHED = 'No current plan includes these moves.';
 export const PLACEMENT_BUDGET_WINDOW_MS = 60 * 60_000;
+
+export function placementProposalEndedMessage(reason: string): string | null {
+  return reason in PLACEMENT_PROPOSAL_ENDED
+    ? PLACEMENT_PROPOSAL_ENDED[reason as PlacementProposalEndedReason]
+    : null;
+}
 
 const DAY_MS = 24 * 60 * 60_000;
 
