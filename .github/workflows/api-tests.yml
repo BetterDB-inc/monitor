@@ -23,12 +23,11 @@ on:
       - 'scripts/ci-test-matrix.mjs'
 
 concurrency:
-  group: ${{ github.workflow }}-${{ (github.event.action == 'edited' && github.event.changes.base == null) && github.run_id || github.event.pull_request.number || format('{0}:{1}', github.ref, inputs.branch) }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || format('{0}:{1}', github.ref, inputs.branch) }}
   cancel-in-progress: true
 
 jobs:
   test-matrix:
-    if: github.event.action != 'edited' || github.event.changes.base != null
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
