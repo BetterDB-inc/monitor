@@ -473,6 +473,46 @@ describe('verifyMove', () => {
     expect(verdict.windowMinutes).toBe(5);
   });
 
+  it('does not judge node CPU on two reads because the PINGs covered the window', () => {
+    const pings = windowOf({}, pingBefore);
+    const cpu = windowOf({ ...projected, t1: 1_200_000 }, {}, 2).map((sample, index) => ({
+      ...sample,
+      at: 1_040_000 + index * 5_000,
+    }));
+
+    const verdict = verifyMove(input({ samples: [...pings, ...cpu] }));
+
+    expect(verdict.verdict).toBe('inconclusive');
+    expect(verdict.reason).toBe('no_samples');
+    expect(verdict.worse).toEqual([]);
+  });
+
+  it('does not judge PING on two rounds because the node CPU reads covered the window', () => {
+    const cpu = windowOf(projected, {});
+    const pings = windowOf({}, { ...pingBefore, t1: 80 }, 2).map((sample, index) => ({
+      ...sample,
+      at: 1_040_000 + index * 5_000,
+    }));
+
+    const verdict = verifyMove(input({ samples: [...cpu, ...pings] }));
+
+    expect(verdict.verdict).toBe('pass');
+    expect(verdict.worse).toEqual([]);
+  });
+
+  it('does not judge node CPU on one read at each end of the window', () => {
+    const cpu = [1_000_000, 1_050_000].map((at) => ({
+      at,
+      nodeCpu: { ...projected, t1: 1_200_000 },
+      pingP50Ms: {},
+    }));
+
+    const verdict = verifyMove(input({ samples: [...windowOf({}, pingBefore), ...cpu] }));
+
+    expect(verdict.verdict).toBe('inconclusive');
+    expect(verdict.worse).toEqual([]);
+  });
+
   it('is inconclusive with no samples', () => {
     const verdict = verifyMove(input({ samples: [] }));
 

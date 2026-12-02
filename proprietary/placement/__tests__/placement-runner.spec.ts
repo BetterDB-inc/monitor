@@ -5228,6 +5228,36 @@ describe('PlacementRunner', () => {
         expect(one.actionOpen('seed-a')).toBe(false);
       });
 
+      it('announces a failed automatic rollback once when another monitor still saw it rolling back', async () => {
+        await start();
+        ownedBySrc([[20, 100]]);
+        port.pings.set('t1', 80);
+        one.setGate(async () => SLOW_GATE);
+        await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+        expect((await stored()).state).toBe('rolling_back');
+        const seen = (await store.listOpenPlacementActions()).filter(
+          (action) => action.kind !== 'rollback',
+        );
+        const before = (await store.getPlacementAction('action-1'))!;
+        await one.cancelSource('seed-a', 'src', ACTOR);
+        expect((await stored()).state).toBe('rollback_failed');
+        const announced = port.outcomes.length;
+        const message = (await stored()).message;
+        jest.spyOn(store, 'listOpenPlacementActions').mockResolvedValueOnce(seen);
+        const get = store.getPlacementAction.bind(store);
+        jest
+          .spyOn(store, 'getPlacementAction')
+          .mockImplementation(async (id) => (id === 'action-1' ? before : get(id)));
+
+        await runner(port, 'monitor-2').tick();
+
+        expect(port.outcomes.length).toBe(announced);
+        expect((await get('action-1'))?.action).toMatchObject({
+          state: 'rollback_failed',
+          message,
+        });
+      });
+
       it.each(['rollback_blocked', 'rollback_failed'] as const)(
         'rolls back by hand a move whose automatic rollback ended %s, and announces it once',
         async (state) => {

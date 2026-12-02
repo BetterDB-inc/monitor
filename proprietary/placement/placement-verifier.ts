@@ -75,6 +75,7 @@ function windowMedians(samples: VerifyMoveSample[], nodes: string[]) {
 const MINUTE_MS = 60_000;
 
 export const PLACEMENT_VERIFY_MIN_SHARE = 0.5;
+export const PLACEMENT_VERIFY_MIN_READS = 3;
 
 function measuredMs(samples: VerifyMoveSample[], window: { from: number; to: number }): number {
   if (samples.length === 0) return 0;
@@ -135,7 +136,22 @@ export function verifyMove(input: VerifyMoveInput): PlacementVerdict {
     medianProjected,
   );
   const projectedDrop = nodeRatioBefore - projectedNodeRatio;
-  const spanMs = measuredMs(samples, input.window);
+  const windowMs = input.window.to - input.window.from;
+  const cpuReads = samples.filter((sample) => Object.keys(sample.nodeCpu).length > 0);
+  const pingReads = samples.filter(
+    (sample) => Object.keys(sample.pingP50Ms).length > 0 || (sample.unlisted?.length ?? 0) > 0,
+  );
+  const covers = (reads: VerifyMoveSample[]) =>
+    reads.length >= PLACEMENT_VERIFY_MIN_READS &&
+    measuredMs(reads, input.window) >= PLACEMENT_VERIFY_MIN_SHARE * windowMs;
+  const cpuCovered = covers(cpuReads);
+  const pingCovered = covers(pingReads);
+  const spanMs = measuredMs(
+    cpuCovered || pingCovered
+      ? [...(cpuCovered ? cpuReads : []), ...(pingCovered ? pingReads : [])]
+      : samples,
+    input.window,
+  );
   const windowMinutes = Math.round(spanMs / MINUTE_MS);
   const base = { projectedDrop, nodeRatioBefore, projectedNodeRatio, carried, windowMinutes };
   const unjudged = {
@@ -147,16 +163,15 @@ export function verifyMove(input: VerifyMoveInput): PlacementVerdict {
     reason: 'no_samples' as const,
   };
 
-  const windowMs = input.window.to - input.window.from;
-  if (
-    source === undefined ||
-    samples.length === 0 ||
-    spanMs < PLACEMENT_VERIFY_MIN_SHARE * windowMs
-  ) {
-    return unjudged;
-  }
+  if (source === undefined || (!cpuCovered && !pingCovered)) return unjudged;
 
-  const window = windowMedians(samples, [...new Set([...primaries, ...sources, ...targets])]);
+  const judged = samples.map((sample) => ({
+    at: sample.at,
+    nodeCpu: cpuCovered ? sample.nodeCpu : {},
+    pingP50Ms: pingCovered ? sample.pingP50Ms : {},
+    unlisted: pingCovered ? sample.unlisted : undefined,
+  }));
+  const window = windowMedians(judged, [...new Set([...primaries, ...sources, ...targets])]);
   const inMove = new Set([...sources, ...targets]);
   if ([...inMove].some((node) => window.unlisted.has(node))) {
     return { ...unjudged, reason: 'node_unlisted' };

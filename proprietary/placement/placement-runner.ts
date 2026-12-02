@@ -1691,9 +1691,10 @@ export class PlacementRunner implements SlotMoveFollower {
 
   private async endRolledBack(rollback: PlacementAction): Promise<void> {
     if (rollback.rollbackOf === null) return;
+    const system = rollback.approvedBy?.source === 'system';
     const ended = await this.store.transitionPlacementAction(
       rollback.rollbackOf,
-      ['rolling_back', ...PLACEMENT_ROLLBACK_RETRYABLE],
+      system ? ['rolling_back'] : ['rolling_back', ...PLACEMENT_ROLLBACK_RETRYABLE],
       {
         state: rollback.state,
         ...(rollback.message === null ? {} : { message: rollback.message }),
@@ -1703,7 +1704,7 @@ export class PlacementRunner implements SlotMoveFollower {
     const read = await this.store.getPlacementAction(ended.id);
     if (read) this.remember(read);
     await this.closeEvents(ended);
-    if (rollback.approvedBy?.source === 'system') await this.announce(ended, rollback);
+    if (system) await this.announce(ended, rollback);
   }
 
   private async rollBack(entry: Entry): Promise<Entry> {

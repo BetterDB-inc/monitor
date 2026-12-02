@@ -151,6 +151,22 @@ describe('RebalanceRuns', () => {
     expect(region).not.toHaveTextContent('Projected');
   });
 
+  it('does not say a worse move was kept once a rollback of it was requested', async () => {
+    await show([
+      run({
+        state: 'succeeded',
+        endedAt: 5_000,
+        jobs: [{ ...run().jobs[0], state: 'succeeded' }],
+        verdict: 'worse',
+        rolledBack: true,
+      }),
+    ]);
+
+    const region = await panel();
+    expect(region).toHaveTextContent('Made things worse; a rollback was requested.');
+    expect(region).not.toHaveTextContent('kept');
+  });
+
   it('says a move did not help as projected', async () => {
     await show([
       run({

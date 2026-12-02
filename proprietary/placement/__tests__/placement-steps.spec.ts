@@ -811,6 +811,21 @@ describe('actionRunView', () => {
     expect(view.verdict).toBe('worse');
   });
 
+  it('says a worse move was rolled back once a rollback of it was requested', () => {
+    const worse = {
+      state: 'succeeded' as const,
+      verdict: { verdict: 'worse', projectedNodeRatio: 1.3, measuredNodeRatio: 0, worse: [] },
+      verifiedAt: NOW,
+    };
+    const done = steps().map((each) => ({ ...each, state: 'done' as const }));
+
+    expect(actionRunView(action({ ...worse, rolledBackBy: 'r1' }), done)).toMatchObject({
+      verdict: 'worse',
+      rolledBack: true,
+    });
+    expect(actionRunView(action(worse), done).rolledBack).toBeUndefined();
+  });
+
   it('says a move did not help as projected next to its ratios', () => {
     const view = actionRunView(
       action({

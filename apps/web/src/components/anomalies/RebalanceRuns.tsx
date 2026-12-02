@@ -60,7 +60,11 @@ function describeJob(job: RebalanceRunJob): string {
 
 function describeOutcome(run: RebalanceRun): string | null {
   if (run.state !== 'succeeded') return null;
-  if (run.verdict === 'worse') return 'Made things worse; kept because automatic rollback is off.';
+  if (run.verdict === 'worse') {
+    return run.rolledBack
+      ? 'Made things worse; a rollback was requested.'
+      : 'Made things worse; kept because automatic rollback is off.';
+  }
   if (run.verdict === 'inconclusive') {
     return PLACEMENT_INCONCLUSIVE[run.verdictReason ?? 'no_samples'];
   }
