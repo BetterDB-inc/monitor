@@ -889,8 +889,7 @@ describe('PlacementActions', () => {
               worse: [{ nodeId: TARGET, rule: 'ping', value: 80, limit: 50 }],
             }),
           }),
-        }),
-      ]);
+        ]);
 
         const item = await finishedItem();
         expect(item).toHaveTextContent(text);

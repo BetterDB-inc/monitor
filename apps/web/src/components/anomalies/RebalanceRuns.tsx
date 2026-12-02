@@ -11,7 +11,13 @@ import type {
   RebalanceRunJob,
   RebalanceRunState,
 } from '../../types/anomaly';
-import { REBALANCE_BLOCKED, formatRatio, slotRangeLabels, shortShardId } from './anomaly-display';
+import {
+  PLACEMENT_INCONCLUSIVE,
+  REBALANCE_BLOCKED,
+  formatRatio,
+  slotRangeLabels,
+  shortShardId,
+} from './anomaly-display';
 import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '../ui/card';
@@ -54,12 +60,18 @@ function describeJob(job: RebalanceRunJob): string {
 
 function describeOutcome(run: RebalanceRun): string | null {
   if (run.state !== 'succeeded') return null;
+  if (run.verdict === 'worse') return 'Made things worse; kept because automatic rollback is off.';
+  if (run.verdict === 'inconclusive') {
+    return PLACEMENT_INCONCLUSIVE[run.verdictReason ?? 'no_samples'];
+  }
   if (run.outcomeUnavailable) return 'The load after the move could not be measured.';
   if (!run.outcome) return 'Measuring the load now that the slots have moved.';
-  return (
-    `Projected ${formatRatio(run.outcome.projectedRatio)} the median for the hot shard; ` +
-    `measured ${formatRatio(run.outcome.actualRatio)}.`
-  );
+  const ratios =
+    `projected ${formatRatio(run.outcome.projectedRatio)} the median for the hot shard; ` +
+    `measured ${formatRatio(run.outcome.actualRatio)}.`;
+  return run.verdict === 'ineffective'
+    ? `Didn't help as projected: ${ratios}`
+    : `${ratios.charAt(0).toUpperCase()}${ratios.slice(1)}`;
 }
 
 function cancelRefusal(err: unknown): string {

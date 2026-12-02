@@ -61,20 +61,27 @@ interface StoredVerdict extends Partial<PlacementVerdict> {
 
 function outcomeOf(
   action: PlacementAction,
-): Pick<RebalanceRunView, 'outcome' | 'outcomeUnavailable'> {
+): Pick<RebalanceRunView, 'outcome' | 'outcomeUnavailable' | 'verdict' | 'verdictReason'> {
   const stored = (action.verdict ?? {}) as StoredVerdict;
   if (stored.verdict === undefined) {
     return { outcome: stored.outcome, outcomeUnavailable: stored.outcomeUnavailable };
   }
-  if (stored.reason === 'no_samples' || action.verifiedAt === null) {
-    return { outcomeUnavailable: true };
+  if (action.verifiedAt === null) return { outcomeUnavailable: true };
+  if (stored.verdict === 'inconclusive') {
+    return {
+      outcomeUnavailable: true,
+      verdict: 'inconclusive',
+      verdictReason: stored.reason ?? 'no_samples',
+    };
   }
+  if (stored.verdict === 'worse') return { verdict: 'worse' };
   return {
     outcome: {
       projectedRatio: stored.projectedNodeRatio ?? 0,
       actualRatio: stored.measuredNodeRatio ?? 0,
       measuredAt: action.verifiedAt,
     },
+    verdict: stored.verdict,
   };
 }
 

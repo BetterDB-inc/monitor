@@ -29,7 +29,7 @@ import type { RebalancePlan } from '../../types/anomaly';
 import type { DiscoveredNode } from '../../types/cluster';
 import { describeMove, describeWarning } from '../anomalies/RebalanceSuggestion';
 import { refusalOf } from '../anomalies/placement-refusal';
-import { formatRatio, slotRangeLabels } from '../anomalies/anomaly-display';
+import { PLACEMENT_INCONCLUSIVE, formatRatio, slotRangeLabels } from '../anomalies/anomaly-display';
 import { Button } from '../ui/button';
 import {
   Dialog,
@@ -146,12 +146,6 @@ const ROLLBACK_ENDS: Partial<Record<PlacementActionState, string>> = {
   rollback_blocked: 'The rollback was blocked.',
 };
 
-const INCONCLUSIVE: Record<NonNullable<PlacementVerdict['reason']>, string> = {
-  no_samples: 'Could not be judged: too few node reads in the window.',
-  node_unlisted: 'Could not be judged: a node of the move left the cluster.',
-  cluster_moved: 'Could not be judged: the load of the shards outside the move changed.',
-};
-
 const REQUESTED_ROLLBACK: Partial<Record<PlacementActionState, string>> = {
   rolled_back: 'rolled back on request',
   rollback_failed: 'the rollback on request failed',
@@ -183,7 +177,7 @@ function outcome(action: PlacementAction, rollback?: PlacementAction): string {
       return `Didn't help as projected: ${action.rolledBackBy ? requested : 'not rolled back'}. ${text.charAt(0).toUpperCase()}${text.slice(1)}`;
     }
     case 'inconclusive':
-      return `${INCONCLUSIVE[verdict.reason ?? 'no_samples']}${verifyWindowText(verdict)}`;
+      return `${PLACEMENT_INCONCLUSIVE[verdict.reason ?? 'no_samples']}${verifyWindowText(verdict)}`;
     case 'worse':
       return `Made things worse: ${action.rolledBackBy ? requested : 'not rolled back'}.`;
   }

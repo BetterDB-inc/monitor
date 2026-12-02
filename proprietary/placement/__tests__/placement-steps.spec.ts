@@ -762,4 +762,68 @@ describe('actionRunView', () => {
     expect(unread.outcome).toBeUndefined();
     expect(unread.outcomeUnavailable).toBe(true);
   });
+
+  it.each(['node_unlisted', 'cluster_moved'] as const)(
+    'shows a move that could not be judged (%s) as unjudged, with why',
+    (reason) => {
+      const view = actionRunView(
+        action({
+          state: 'inconclusive',
+          verdict: {
+            verdict: 'inconclusive',
+            reason,
+            projectedNodeRatio: 1.3,
+            measuredNodeRatio: 2.4,
+            windowMinutes: 59,
+          },
+          verifiedAt: NOW,
+        }),
+        steps().map((each) => ({ ...each, state: 'done' as const })),
+      );
+
+      expect(view.outcome).toBeUndefined();
+      expect(view).toMatchObject({
+        outcomeUnavailable: true,
+        verdict: 'inconclusive',
+        verdictReason: reason,
+      });
+    },
+  );
+
+  it('shows a worse move that was kept as worse, without the measured ratio', () => {
+    const view = actionRunView(
+      action({
+        state: 'succeeded',
+        verdict: {
+          verdict: 'worse',
+          projectedNodeRatio: 1.3,
+          measuredNodeRatio: 0,
+          worse: [{ nodeId: 't1', rule: 'ping', value: 80, limit: 50 }],
+          windowMinutes: 59,
+        },
+        verifiedAt: NOW,
+      }),
+      steps().map((each) => ({ ...each, state: 'done' as const })),
+    );
+
+    expect(view.outcome).toBeUndefined();
+    expect(view.outcomeUnavailable).toBeUndefined();
+    expect(view.verdict).toBe('worse');
+  });
+
+  it('says a move did not help as projected next to its ratios', () => {
+    const view = actionRunView(
+      action({
+        state: 'ineffective',
+        verdict: { verdict: 'ineffective', projectedNodeRatio: 1.3, measuredNodeRatio: 2.4 },
+        verifiedAt: NOW,
+      }),
+      steps().map((each) => ({ ...each, state: 'done' as const })),
+    );
+
+    expect(view).toMatchObject({
+      outcome: { projectedRatio: 1.3, actualRatio: 2.4, measuredAt: NOW },
+      verdict: 'ineffective',
+    });
+  });
 });

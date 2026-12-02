@@ -28,9 +28,9 @@ vi.mock('../../hooks/useLicense', () => ({
 }));
 vi.mock('./PlacementActions', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./PlacementActions')>()),
-  PlacementActions: ({ pausedAt, approving }: { pausedAt: number | null; approving: boolean }) => (
+  PlacementActions: ({ pausedAt, mode }: { pausedAt: number | null; mode: string }) => (
     <p>
-      Open slot moves{approving ? ' to approve' : ''}, paused at {pausedAt ?? 'none'}
+      Open slot moves{mode === 'approve' ? ' to approve' : ''}, paused at {pausedAt ?? 'none'}
     </p>
   ),
 }));

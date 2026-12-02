@@ -183,3 +183,12 @@ export const REBALANCE_BLOCKED: Record<RebalanceExecutionBlocker, string> = {
     'This cluster is in Observe mode. Switch it to Recommend on the Cluster page to run plans.',
   gate: 'A safety check holds this plan back. It can run once the check clears.',
 };
+
+export const PLACEMENT_INCONCLUSIVE: Record<
+  'no_samples' | 'node_unlisted' | 'cluster_moved',
+  string
+> = {
+  no_samples: 'Could not be judged: too few node reads in the window.',
+  node_unlisted: 'Could not be judged: a node of the move left the cluster.',
+  cluster_moved: 'Could not be judged: the load of the shards outside the move changed.',
+};

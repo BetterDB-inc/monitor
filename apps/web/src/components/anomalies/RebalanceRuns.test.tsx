@@ -115,6 +115,58 @@ describe('RebalanceRuns', () => {
     expect(region).not.toHaveTextContent('Measuring the load');
   });
 
+  it.each([
+    ['no_samples', 'Could not be judged: too few node reads in the window.'],
+    ['node_unlisted', 'Could not be judged: a node of the move left the cluster.'],
+    ['cluster_moved', 'Could not be judged: the load of the shards outside the move changed.'],
+  ] as const)('says why a move could not be judged (%s)', async (reason, text) => {
+    await show([
+      run({
+        state: 'succeeded',
+        endedAt: 5_000,
+        jobs: [{ ...run().jobs[0], state: 'succeeded' }],
+        outcomeUnavailable: true,
+        verdict: 'inconclusive',
+        verdictReason: reason,
+      }),
+    ]);
+
+    const region = await panel();
+    expect(region).toHaveTextContent(text);
+    expect(region).not.toHaveTextContent('Projected');
+  });
+
+  it('says a move made things worse and was kept', async () => {
+    await show([
+      run({
+        state: 'succeeded',
+        endedAt: 5_000,
+        jobs: [{ ...run().jobs[0], state: 'succeeded' }],
+        verdict: 'worse',
+      }),
+    ]);
+
+    const region = await panel();
+    expect(region).toHaveTextContent('Made things worse; kept because automatic rollback is off.');
+    expect(region).not.toHaveTextContent('Projected');
+  });
+
+  it('says a move did not help as projected', async () => {
+    await show([
+      run({
+        state: 'succeeded',
+        endedAt: 5_000,
+        jobs: [{ ...run().jobs[0], state: 'succeeded' }],
+        outcome: { projectedRatio: 1.19, actualRatio: 2.4, measuredAt: 70_000 },
+        verdict: 'ineffective',
+      }),
+    ]);
+
+    expect(await panel()).toHaveTextContent(
+      "Didn't help as projected: projected 1.19x the median for the hot shard; measured 2.4x.",
+    );
+  });
+
   it('keeps the last runs and their cancel when a refresh fails', async () => {
     const client = await show([run()]);
     await panel();
