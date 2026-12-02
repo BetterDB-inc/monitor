@@ -312,6 +312,12 @@ const pendingEndMessage = ({ action, steps }: Entry): string | null =>
 const endMessage = (entry: Entry): string | null =>
   entry.action.state === 'aborted_pending' ? pendingEndMessage(entry) : abortMessage(entry.action);
 
+interface ActionGuard {
+  since: { step: string; at: number; measured: Map<string, number[]> } | null;
+  trip: { at: number; attempts: number } | null;
+  handler: Promise<void> | null;
+}
+
 const notCancelled = (tripMessage: string, jobName: string): string =>
   `${tripMessage} Slot migration ${jobName} was not started by this action, so no cancel was sent.`;
 
@@ -352,13 +358,8 @@ export class PlacementRunner implements SlotMoveFollower {
   private ticking: Promise<void> | null = null;
   private guarding: Promise<void> | null = null;
   private readonly pings = new PingWindow();
-  private readonly trips = new Map<string, { at: number; attempts: number }>();
-  private readonly tripHandlers = new Map<string, Promise<void>>();
+  private readonly guards = new Map<string, ActionGuard>();
   private readonly guardEvents = new Set<Promise<void>>();
-  private readonly guardedSince = new Map<
-    string,
-    { step: string; at: number; measured: Map<string, number[]> }
-  >();
   private readonly started = new Set<string>();
   private skipping: { since: number; warned: boolean } | null = null;
   private countedAt: number | null = null;
@@ -390,6 +391,19 @@ export class PlacementRunner implements SlotMoveFollower {
             return entry.action.state === 'running' && step ? [{ entry, step }] : [];
           }),
     );
+  }
+
+  private guardOf(actionId: string): ActionGuard {
+    const kept = this.guards.get(actionId);
+    if (kept) return kept;
+    const made: ActionGuard = { since: null, trip: null, handler: null };
+    this.guards.set(actionId, made);
+    return made;
+  }
+
+  private tidyGuard(actionId: string): void {
+    const guard = this.guards.get(actionId);
+    if (guard && !guard.since && !guard.trip && !guard.handler) this.guards.delete(actionId);
   }
 
   private noteGuarded(): void {
@@ -1543,7 +1557,7 @@ export class PlacementRunner implements SlotMoveFollower {
   async stop(): Promise<void> {
     this.stopped = true;
     await Promise.all([this.ticking, this.guarding]);
-    await Promise.all(this.tripHandlers.values());
+    await Promise.all([...this.guards.values()].map((guard) => guard.handler));
     await Promise.all(this.guardEvents);
     this.port.keepPingClients([]);
   }
@@ -1580,11 +1594,11 @@ export class PlacementRunner implements SlotMoveFollower {
     this.port.keepPingClients(pinged);
     const unwatched = (actionId: string) =>
       !watched.some(({ entry }) => entry.action.id === actionId);
-    for (const actionId of [...this.trips.keys()]) {
-      if (unwatched(actionId)) this.trips.delete(actionId);
-    }
-    for (const actionId of [...this.guardedSince.keys()]) {
-      if (unwatched(actionId)) this.guardedSince.delete(actionId);
+    for (const [actionId, guard] of this.guards) {
+      if (!unwatched(actionId)) continue;
+      guard.since = null;
+      guard.trip = null;
+      this.tidyGuard(actionId);
     }
     if (late && watched.length > 0) return this.skipRound(tick);
     const seeds = new Set(watched.map(({ entry }) => entry.action.connectionId));
@@ -1672,12 +1686,12 @@ export class PlacementRunner implements SlotMoveFollower {
     const seedId = entry.action.connectionId;
     const id = entry.action.id;
     const stepKey = `${step.index} ${step.claimOrder} ${step.sendingAt}`;
-    const kept = this.guardedSince.get(id);
+    const guard = this.guardOf(id);
     const since =
-      kept?.step === stepKey
-        ? kept
+      guard.since?.step === stepKey
+        ? guard.since
         : { step: stepKey, at: tick, measured: new Map<string, number[]>() };
-    this.guardedSince.set(id, since);
+    guard.since = since;
     let slow: { node: GuardedNode; detail: string } | undefined;
     let allFast = true;
     const primaries = [step.sourceNodeId, step.targetNodeId];
@@ -1718,17 +1732,15 @@ export class PlacementRunner implements SlotMoveFollower {
         };
       }
     });
-    if (allFast) this.trips.delete(id);
+    if (allFast) guard.trip = null;
     if (!slow) return null;
-    const last = this.trips.get(id);
-    if (this.tripHandlers.has(id)) return null;
+    const last = guard.trip;
+    if (guard.handler) return null;
     if (last && tick - last.at < guardRetryMs(last.attempts)) return null;
     const attempts = (last?.attempts ?? 0) + 1;
-    this.trips.set(id, { at: tick, attempts });
+    guard.trip = { at: tick, attempts };
     const undo = () => {
-      if (this.trips.get(id)?.at !== tick) return;
-      if (last) this.trips.set(id, last);
-      else this.trips.delete(id);
+      if (guard.trip?.at === tick) guard.trip = last;
     };
     const handler = this.trip(entry, step, slow.node, slow.detail, now, attempts === 1)
       .then((stored) => {
@@ -1739,9 +1751,10 @@ export class PlacementRunner implements SlotMoveFollower {
         this.warn(`The guard could not stop placement action ${id}: ${errorText(err)}`);
       })
       .finally(() => {
-        this.tripHandlers.delete(id);
+        guard.handler = null;
+        this.tidyGuard(id);
       });
-    this.tripHandlers.set(id, handler);
+    guard.handler = handler;
     return handler;
   }
 
