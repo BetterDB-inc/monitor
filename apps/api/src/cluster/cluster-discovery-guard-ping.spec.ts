@@ -616,4 +616,51 @@ describe('ClusterDiscoveryService PING clients of the placement guard', () => {
 
     expect(await service.pingNodeAlone(NODE_ID, 'seed', 500)).toBe('unlisted');
   });
+
+  describe('a node missing from the cached topology', () => {
+    const JOINED_ID = 'joined-node';
+
+    beforeEach(async () => {
+      expect(await service.pingNodeAlone(NODE_ID, 'seed', 500)).toEqual(expect.any(Number));
+    });
+
+    it('pings a node that joined after the topology was cached, instead of answering unlisted', async () => {
+      const { port } = server.address() as AddressInfo;
+      const nodes = await adapter.getClusterNodes();
+      adapter.getClusterNodes.mockResolvedValue([...nodes, clusterNode(JOINED_ID, port)]);
+
+      expect(await service.pingNodeAlone(JOINED_ID, 'seed', 500)).toEqual(expect.any(Number));
+    });
+
+    it('answers unlisted within 300 ms when that rediscovery hangs', async () => {
+      adapter.getClusterNodes.mockImplementation(() => new Promise(() => undefined));
+
+      const started = performance.now();
+      expect(await service.pingNodeAlone(JOINED_ID, 'seed', 900)).toBe('unlisted');
+
+      expect(performance.now() - started).toBeLessThan(700);
+    });
+
+    it('rediscovers a bounded number of times while a node stays unlisted', async () => {
+      const reads = adapter.getClusterNodes.mock.calls.length;
+      const start = performance.now();
+      const clock = jest.spyOn(performance, 'now').mockReturnValue(start);
+      const pingAt = async (at: number) => {
+        clock.mockReturnValue(start + at);
+        expect(await service.pingNodeAlone(JOINED_ID, 'seed', 500)).toBe('unlisted');
+      };
+
+      for (let round = 0; round <= 9; round += 1) await pingAt(round * 100);
+      expect(adapter.getClusterNodes).toHaveBeenCalledTimes(reads + 1);
+
+      await pingAt(1_000);
+      expect(adapter.getClusterNodes).toHaveBeenCalledTimes(reads + 2);
+
+      for (let round = 11; round <= 29; round += 1) await pingAt(round * 100);
+      expect(adapter.getClusterNodes).toHaveBeenCalledTimes(reads + 2);
+
+      await pingAt(3_000);
+      expect(adapter.getClusterNodes).toHaveBeenCalledTimes(reads + 3);
+    });
+  });
 });

@@ -27,6 +27,8 @@ export interface DiscoveredNode {
 
 type NodeToDial = Pick<DiscoveredNode, 'id' | 'address' | 'hostname'>;
 
+type PingAddress = { node: DiscoveredNode; host: string; port: number; key: string };
+
 const PING_UNREACHABLE_CODES = new Set([
   'ECONNREFUSED',
   'EHOSTUNREACH',
@@ -1010,7 +1012,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     if (!kept || kept === 'unlisted' || kept === 'no_slot') return kept ?? null;
     if (!(await kept.ready)) {
       this.dropPingClient(key, kept.client);
-      if (kept.unreachable) this.markStaleAfterRefusal(key, ownerId);
+      if (kept.unreachable) this.markStaleWithBackoff(key, ownerId);
       return null;
     }
     this.pingStaleBackoff.delete(key);
@@ -1047,7 +1049,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
       return kept;
     }
     if (kept) this.dropPingClient(key, kept.client);
-    const address = this.pingAddressOf(await this.pingTopology(ownerId), nodeId);
+    const address = await this.listedPingAddress(key, ownerId, nodeId);
     const raced = this.pingClients.get(key);
     if (raced) return raced;
     if (this.pingKept && !this.pingKept.has(key)) return undefined;
@@ -1067,7 +1069,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
   private openPingClient(
     key: string,
     ownerId: string | undefined,
-    address: { node: DiscoveredNode; host: string; port: number; key: string },
+    address: PingAddress,
     connectTimeoutMs: number,
   ): PingClient {
     const client = new Valkey({
@@ -1117,13 +1119,25 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     }
   }
 
-  private markStaleAfterRefusal(key: string, ownerId: string | undefined): void {
+  private async listedPingAddress(
+    key: string,
+    ownerId: string | undefined,
+    nodeId: string,
+  ): Promise<PingAddress | undefined> {
+    const cached = this.freshCache(ownerId ?? '') !== null;
+    const address = this.pingAddressOf(await this.pingTopology(ownerId), nodeId);
+    if (address || !cached || !this.markStaleWithBackoff(key, ownerId)) return address;
+    return this.pingAddressOf(await this.pingTopology(ownerId), nodeId);
+  }
+
+  private markStaleWithBackoff(key: string, ownerId: string | undefined): boolean {
     const backoff = this.pingStaleBackoff.get(key);
     const now = performance.now();
-    if (backoff && now < backoff.until) return;
+    if (backoff && now < backoff.until) return false;
     const delayMs = this.nextBackoffMs(backoff);
     this.pingStaleBackoff.set(key, { until: now + delayMs, delayMs });
     this.markTopologyStale(ownerId);
+    return true;
   }
 
   private nextBackoffMs(backoff: { delayMs: number } | undefined): number {
@@ -1137,10 +1151,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     if (cached) cached.lastDiscoveryTime = 0;
   }
 
-  private pingAddressOf(
-    nodes: readonly DiscoveredNode[],
-    nodeId: string,
-  ): { node: DiscoveredNode; host: string; port: number; key: string } | undefined {
+  private pingAddressOf(nodes: readonly DiscoveredNode[], nodeId: string): PingAddress | undefined {
     const node = nodes.find((each) => each.id === nodeId);
     const parsed = node ? parseNodeAddress(node.address) : null;
     if (!node || !parsed) return undefined;
