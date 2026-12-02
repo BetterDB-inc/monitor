@@ -37416,23 +37416,23 @@ describe('AnomalyService', () => {
       expect(storage.resolveAnomaly).toHaveBeenCalledWith(id, expect.any(Number));
     });
 
-    it('resolves the stored open event of an action that ended after a restart, and only that one', async () => {
+    it('resolves the stored open events of an action that ended after a restart, read in one query', async () => {
       storage.getAnomalyEvents.mockResolvedValue([
         { id: 'event-9', dedupeKey: 'placement:action-1', resolved: false },
-        { id: 'event-8', dedupeKey: 'placement:action-2', resolved: false },
+        { id: 'event-5', dedupeKey: 'placement-guard:action-1', resolved: false },
       ]);
 
       await service.placementActionEnded(action({ state: 'failed', createdAt: 1_000 }));
 
-      expect(storage.getAnomalyEvents).toHaveBeenCalledWith(
-        expect.objectContaining({
-          connectionId: 'conn-1',
-          metricType: MetricType.PLACEMENT_ACTION,
-          resolved: false,
-        }),
-      );
+      expect(storage.getAnomalyEvents).toHaveBeenCalledTimes(1);
+      expect(storage.getAnomalyEvents).toHaveBeenCalledWith({
+        connectionId: 'conn-1',
+        dedupeKeys: ['placement:action-1', 'placement-guard:action-1'],
+        resolved: false,
+        startTime: 1_000,
+      });
       expect(storage.resolveAnomaly).toHaveBeenCalledWith('event-9', expect.any(Number));
-      expect(storage.resolveAnomaly).not.toHaveBeenCalledWith('event-8', expect.any(Number));
+      expect(storage.resolveAnomaly).toHaveBeenCalledWith('event-5', expect.any(Number));
     });
 
     it('resolves the linked events and still rejects when the open events cannot be read, so the close is asked again', async () => {
@@ -37579,13 +37579,11 @@ describe('AnomalyService', () => {
 
     it('resolves the guard event of an action that ended, the stored one included', async () => {
       await service.placementGuardTripped('conn-1', action(), TRIP);
-      storage.getAnomalyEvents.mockImplementation(async ({ metricType }) =>
-        metricType === MetricType.PLACEMENT_ROLLBACK
-          ? [
-              { id: 'event-5', dedupeKey: 'placement-guard:action-1', resolved: false },
-              { id: 'event-6', dedupeKey: 'placement-guard:action-2', resolved: false },
-            ]
-          : [],
+      storage.getAnomalyEvents.mockImplementation(async ({ dedupeKeys }) =>
+        [
+          { id: 'event-5', dedupeKey: 'placement-guard:action-1', resolved: false },
+          { id: 'event-6', dedupeKey: 'placement-guard:action-2', resolved: false },
+        ].filter((event) => dedupeKeys?.includes(event.dedupeKey)),
       );
 
       await service.placementActionEnded(action({ state: 'aborted' }));

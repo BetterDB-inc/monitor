@@ -283,12 +283,13 @@ export interface AnomalyQueryOptions {
   scope?: AnomalyScopeFilter;
   nodeAddr?: string | null;
   commands?: string[];
+  dedupeKeys?: string[];
 }
 
 export interface CorrelatedGroupQueryOptions
   extends Omit<
     AnomalyQueryOptions,
-    'metricType' | 'resolved' | 'order' | 'after' | 'nodeAddr' | 'commands'
+    'metricType' | 'resolved' | 'order' | 'after' | 'nodeAddr' | 'commands' | 'dedupeKeys'
   > {
   patterns?: string[];
   involvingConnectionId?: string;

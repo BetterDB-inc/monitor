@@ -12900,23 +12900,17 @@ export class AnomalyService
       this.clusterIdentity?.eventConnectionOf(action.connectionId) ?? action.connectionId;
     let stored: StoredAnomalyEvent[];
     try {
-      stored = (
-        await Promise.all(
-          [MetricType.PLACEMENT_ACTION, MetricType.PLACEMENT_ROLLBACK].map((metricType) =>
-            this.storage.getAnomalyEvents({
-              connectionId,
-              metricType,
-              resolved: false,
-              startTime: action.createdAt,
-            }),
-          ),
-        )
-      ).flat();
+      stored = await this.storage.getAnomalyEvents({
+        connectionId,
+        dedupeKeys: keys,
+        resolved: false,
+        startTime: action.createdAt,
+      });
     } catch (err) {
       for (const id of ids) await this.resolveAnomalyOutcome(id);
       throw err;
     }
-    for (const event of stored) if (keys.includes(event.dedupeKey ?? '')) ids.add(event.id);
+    for (const event of stored) ids.add(event.id);
     for (const id of ids) await this.resolveAnomalyOutcome(id);
   }
 

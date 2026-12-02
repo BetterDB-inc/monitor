@@ -3313,6 +3313,10 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     } else if (options.commands !== undefined) {
       conditions.push("(commands IS NULL OR commands = '[]')");
     }
+    if (options.dedupeKeys) {
+      conditions.push(`dedupe_key IN (${options.dedupeKeys.map(() => '?').join(', ')})`);
+      params.push(...options.dedupeKeys);
+    }
     const direction = options.order === 'asc' ? 'ASC' : 'DESC';
     if (options.after) {
       const past = direction === 'ASC' ? '>' : '<';
