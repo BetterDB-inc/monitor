@@ -232,7 +232,6 @@ describe('PlacementRunner', () => {
           targetShardId: 't1',
           slots: 10,
           outcome: 'sent',
-          loadBefore: null,
           loadProjected: { projectedRatio: 1.2 },
           loadMeasured: null,
         },
@@ -1357,6 +1356,21 @@ describe('PlacementRunner', () => {
         pings: BASELINE,
         monitorId: 'instance-1:host-a',
       });
+    });
+
+    it('keeps the monitor and its PINGs out of the activity log', async () => {
+      port.pings.set('t1', 200);
+
+      await guardFor(6);
+
+      expect(audits.map((each) => each.action)).toEqual([
+        'placement.action.start',
+        'placement.action.abort',
+      ]);
+      for (const row of audits) {
+        expect(row.details).not.toHaveProperty('loadBefore');
+        expect(JSON.stringify(row)).not.toContain('host-a');
+      }
     });
 
     it('reuses its stored baseline after a restart of the monitor that started the action', async () => {

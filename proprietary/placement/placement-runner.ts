@@ -378,7 +378,6 @@ export class PlacementRunner implements SlotMoveFollower {
       targetId: placement.id,
       details: {
         ...details,
-        loadBefore: placement.loadBefore,
         loadProjected: placement.loadProjected,
         loadMeasured: placement.loadMeasured,
       },
