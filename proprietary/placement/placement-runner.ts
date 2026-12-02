@@ -158,6 +158,7 @@ export interface SlotMovePort {
     step: PlacementStep,
   ): Promise<string | null>;
   placementActionEnded(action: PlacementAction): Promise<void>;
+  placementActionOutcome(action: PlacementAction): Promise<void>;
   pingNode(
     connectionId: string,
     nodeId: string,
@@ -636,6 +637,14 @@ export class PlacementRunner implements SlotMoveFollower {
     } catch (err) {
       this.closing.set(action.id, unsaved);
       this.warn(`Could not close the event of placement action ${action.id}: ${errorText(err)}`);
+    }
+  }
+
+  private async announce(action: PlacementAction): Promise<void> {
+    try {
+      await this.port.placementActionOutcome(action);
+    } catch (err) {
+      this.warn(`Could not announce the end of placement action ${action.id}: ${errorText(err)}`);
     }
   }
 
@@ -1483,6 +1492,7 @@ export class PlacementRunner implements SlotMoveFollower {
     );
     if (!ended) return this.reread(left.entry);
     await this.closeEvents(ended);
+    await this.announce(ended);
     if (ended.kind === 'rollback') await this.endRolledBack(ended);
     return this.withAction(left.entry, ended);
   }
@@ -1501,6 +1511,7 @@ export class PlacementRunner implements SlotMoveFollower {
     const read = await this.store.getPlacementAction(ended.id);
     if (read) this.remember(read);
     await this.closeEvents(ended);
+    await this.announce(ended);
   }
 
   private async rollBack(entry: Entry): Promise<Entry> {
@@ -1691,6 +1702,7 @@ export class PlacementRunner implements SlotMoveFollower {
     if (!ended) return this.reread(entry);
     const left = await this.cancelPlanned(this.withAction(entry, ended), NOT_SENT[state]);
     await this.closeEvents(ended);
+    await this.announce(ended);
     return left.entry;
   }
 
@@ -1757,6 +1769,7 @@ export class PlacementRunner implements SlotMoveFollower {
     this.verifyPings.delete(action.id);
     if (rollBack) return this.rollBack(this.withAction(entry, written));
     await this.closeEvents(written);
+    await this.announce(written);
     return this.withAction(entry, written);
   }
 

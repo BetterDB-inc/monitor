@@ -12960,7 +12960,6 @@ export class AnomalyService
     const warning = placementWarningOf(action);
     if (!warning) return null;
     const { dedupeKey } = warning;
-    if (this.recentAnomalies.some((event) => event.dedupeKey === dedupeKey)) return null;
     const base = this.buildConnectionContext(action.connectionId);
     if (!base) return null;
     const ctx = this.clusterEventContext(base);
@@ -12991,9 +12990,16 @@ export class AnomalyService
     return event.id;
   }
 
+  async placementActionOutcome(action: PlacementAction): Promise<void> {
+    const warning = await this.placementOutcomeEvent(action);
+    if (warning !== null) await this.resolveAnomalyOutcome(warning);
+    this.placementOutcomeWebhook(
+      this.clusterIdentity?.eventConnectionOf(action.connectionId) ?? action.connectionId,
+      action,
+    );
+  }
+
   async placementActionEnded(action: PlacementAction): Promise<void> {
-    const verdictEvent = await this.placementOutcomeEvent(action);
-    if (verdictEvent !== null) await this.resolveAnomalyOutcome(verdictEvent);
     const keys = [`placement:${action.id}`, `placement-guard:${action.id}`];
     const ids = new Set(action.anomalyEventIds);
     for (const event of this.recentAnomalies) {
@@ -13021,7 +13027,6 @@ export class AnomalyService
     }
     for (const event of stored) if (keys.includes(event.dedupeKey ?? '')) ids.add(event.id);
     for (const id of ids) await this.resolveAnomalyOutcome(id);
-    this.placementOutcomeWebhook(connectionId, action);
   }
 
   private placementOutcomeWebhook(connectionId: string, action: PlacementAction): void {
@@ -16062,10 +16067,10 @@ function placementWarningOf(action: PlacementAction): {
   message: (off: string) => string;
 } | null {
   if (action.state === 'rollback_blocked') {
+    if (action.kind !== 'rollback') return null;
     const why = action.message === null ? '' : `: ${action.message}`;
-    const original = action.kind === 'rollback' ? (action.rollbackOf ?? action.id) : action.id;
     return {
-      dedupeKey: `placement-rollback-blocked:${original}`,
+      dedupeKey: `placement-rollback-blocked:${action.rollbackOf ?? action.id}`,
       metricType: MetricType.PLACEMENT_ROLLBACK,
       message: (off) => ROLLED_BACK_SENTENCE.rollback_blocked(off, why),
     };

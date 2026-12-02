@@ -96,6 +96,7 @@ class FakePort implements SlotMovePort {
   raised: Array<{ connectionId: string; actionId: string; step: number }> = [];
   resolved: string[][] = [];
   endedActions: string[] = [];
+  outcomes: Array<{ id: string; state: string }> = [];
   pings = new Map<string, number | null | 'unlisted' | 'no_slot'>();
   pinged: string[] = [];
   kept: Array<Array<{ connectionId: string; nodeId: string }>> = [];
@@ -156,6 +157,9 @@ class FakePort implements SlotMovePort {
   async placementActionEnded(action: PlacementAction) {
     this.endedActions.push(action.id);
     if (action.anomalyEventIds.length > 0) this.resolved.push(action.anomalyEventIds);
+  }
+  async placementActionOutcome(action: PlacementAction) {
+    this.outcomes.push({ id: action.id, state: action.state });
   }
   async pingNode(_connectionId: string, nodeId: string) {
     this.pinged.push(nodeId);
@@ -4023,6 +4027,33 @@ describe('PlacementRunner', () => {
       });
       expect(port.resolved).toEqual([['event-1']]);
       expect(one.actionOpen('seed-a')).toBe(false);
+    });
+
+    it('announces the outcome of a finished move once, from the runner whose write ended it', async () => {
+      await start();
+
+      await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+      now += 1_000;
+      await one.followRuns('seed-a');
+      await one.tick();
+
+      expect(port.outcomes).toEqual([{ id: 'action-1', state: 'succeeded' }]);
+    });
+
+    it('announces no outcome from a runner that lost the write that ended the move', async () => {
+      await start();
+      const transition = store.transitionPlacementAction.bind(store);
+      store.transitionPlacementAction = async (id, from, patch, guard) => {
+        if (patch.state === 'succeeded') {
+          await transition(id, from, { ...patch, state: 'inconclusive' }, guard);
+        }
+        return transition(id, from, patch, guard);
+      };
+
+      await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+      expect((await stored()).state).toBe('inconclusive');
+      expect(port.outcomes).toEqual([]);
     });
 
     it('passes a move whose targets run over their projection and push the median up, as on a live cluster', async () => {

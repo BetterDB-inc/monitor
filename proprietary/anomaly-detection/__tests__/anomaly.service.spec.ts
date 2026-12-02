@@ -37588,7 +37588,7 @@ describe('AnomalyService', () => {
     });
 
     it('records a WARNING placement_action event when a move did not help as projected', async () => {
-      await service.placementActionEnded(action({ state: 'ineffective' }));
+      await service.placementActionOutcome(action({ state: 'ineffective' }));
 
       type Saved = { id: string; dedupeKey?: string };
       const saved = storage.saveAnomalyEvent.mock.calls
@@ -37602,15 +37602,29 @@ describe('AnomalyService', () => {
       expect(storage.resolveAnomaly).toHaveBeenCalledWith(saved.id, expect.any(Number));
     });
 
-    it('records the verdict event once when the end of an ineffective move is retried', async () => {
-      await service.placementActionEnded(action({ state: 'ineffective' }));
-      await service.placementActionEnded(action({ state: 'ineffective' }));
+    it('raises no warning and sends no webhook when an ended action is closed, even twice', async () => {
+      const worse = {
+        verdict: 'worse',
+        projectedDrop: 0.3,
+        actualDrop: 0.05,
+        nodeRatioBefore: 2,
+        projectedNodeRatio: 1.4,
+        measuredNodeRatio: 1.9,
+        worse: [{ nodeId: 'b0000000', rule: 'ping', value: 80, limit: 50 }],
+        carried: [],
+      };
+      for (const ended of [
+        action({ state: 'ineffective' }),
+        action({ state: 'rollback_blocked', verdict: worse, rolledBackBy: 'action-2' }),
+        action({ state: 'succeeded', verdict: worse }),
+      ]) {
+        await service.placementActionEnded(ended);
+        await service.placementActionEnded(ended);
+      }
 
-      expect(
-        storage.saveAnomalyEvent.mock.calls.filter(
-          ([event]: [{ dedupeKey?: string }]) => event.dedupeKey === 'placement-verdict:action-1',
-        ),
-      ).toHaveLength(1);
+      expect(storage.saveAnomalyEvent).not.toHaveBeenCalled();
+      expect(webhookEventsProService.dispatchPlacementActionCompleted).not.toHaveBeenCalled();
+      expect(webhookEventsProService.dispatchPlacementActionRolledBack).not.toHaveBeenCalled();
     });
 
     const savedWith = (dedupeKey: string) =>
@@ -37619,7 +37633,7 @@ describe('AnomalyService', () => {
         .filter((event: { dedupeKey?: string }) => event.dedupeKey === dedupeKey);
 
     it('records a WARNING placement_rollback event for a worse move kept without autoRollback', async () => {
-      await service.placementActionEnded(
+      await service.placementActionOutcome(
         action({
           state: 'succeeded',
           verdict: {
@@ -37644,9 +37658,9 @@ describe('AnomalyService', () => {
       expect(storage.resolveAnomaly).toHaveBeenCalledWith(saved.id, expect.any(Number));
     });
 
-    it('records one WARNING placement_rollback event when a rollback and its original end blocked', async () => {
+    it('records the blocked-rollback WARNING from the rollback, not again from its original', async () => {
       const message = 'The rollback could not move every range back within 30 minutes.';
-      await service.placementActionEnded(
+      await service.placementActionOutcome(
         action({
           id: 'action-2',
           kind: 'rollback',
@@ -37655,7 +37669,7 @@ describe('AnomalyService', () => {
           message,
         }),
       );
-      await service.placementActionEnded(action({ state: 'rollback_blocked', message }));
+      await service.placementActionOutcome(action({ state: 'rollback_blocked', message }));
 
       const saved = savedWith('placement-rollback-blocked:action-1');
       expect(saved).toHaveLength(1);
@@ -37668,7 +37682,7 @@ describe('AnomalyService', () => {
     });
 
     it('records no verdict event for a move that passed', async () => {
-      await service.placementActionEnded(action({ state: 'succeeded' }));
+      await service.placementActionOutcome(action({ state: 'succeeded' }));
 
       expect(storage.saveAnomalyEvent).not.toHaveBeenCalled();
     });
@@ -37707,7 +37721,7 @@ describe('AnomalyService', () => {
       ])(
         'sends placement.action.completed for a move that ended %s',
         async (state, kind, message) => {
-          await service.placementActionEnded(
+          await service.placementActionOutcome(
             action({ state: state as PlacementAction['state'], verdict: verdict(kind) }),
           );
 
@@ -37729,7 +37743,7 @@ describe('AnomalyService', () => {
       );
 
       it('sends completed with the worse verdict for a move kept without autoRollback', async () => {
-        await service.placementActionEnded(
+        await service.placementActionOutcome(
           action({ state: 'succeeded', verdict: verdict('worse', WORSE) }),
         );
 
@@ -37745,7 +37759,9 @@ describe('AnomalyService', () => {
       it.each(['failed', 'expired', 'rejected', 'aborted'])(
         'sends no verdict webhook for a move that ended %s without one',
         async (state) => {
-          await service.placementActionEnded(action({ state: state as PlacementAction['state'] }));
+          await service.placementActionOutcome(
+            action({ state: state as PlacementAction['state'] }),
+          );
 
           expect(webhookEventsProService.dispatchPlacementActionCompleted).not.toHaveBeenCalled();
           expect(webhookEventsProService.dispatchPlacementActionRolledBack).not.toHaveBeenCalled();
@@ -37767,7 +37783,7 @@ describe('AnomalyService', () => {
       ])(
         'sends placement.action.rolled_back for a worse move that ended %s',
         async (state, why, message) => {
-          await service.placementActionEnded(
+          await service.placementActionOutcome(
             action({
               state: state as PlacementAction['state'],
               verdict: verdict('worse', WORSE),
@@ -37792,7 +37808,7 @@ describe('AnomalyService', () => {
       );
 
       it('sends rolled_back for a rollback an admin asked for, under the move it rolled back', async () => {
-        await service.placementActionEnded(
+        await service.placementActionOutcome(
           action({
             id: 'action-2',
             kind: 'rollback',
@@ -37813,7 +37829,7 @@ describe('AnomalyService', () => {
       });
 
       it('leaves the rolled_back webhook of a system rollback to the move it rolled back', async () => {
-        await service.placementActionEnded(
+        await service.placementActionOutcome(
           action({
             id: 'action-2',
             kind: 'rollback',
@@ -37833,7 +37849,7 @@ describe('AnomalyService', () => {
       });
 
       it('sends rolled_back for a move the guard stopped', async () => {
-        await service.placementActionEnded(
+        await service.placementActionOutcome(
           action({
             state: 'aborted',
             message: 'The PING of 10.0.0.2:6379 is over 50 ms.',

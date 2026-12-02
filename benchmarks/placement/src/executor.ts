@@ -506,6 +506,8 @@ export class EmulatedPort implements SlotMovePort {
     this.resolved.push(action.id);
   }
 
+  async placementActionOutcome(): Promise<void> {}
+
   async pingNode(_connectionId: string, nodeId: string, timeoutMs: number): Promise<number | null> {
     if (this.dead) return this.hang();
     const rtt = this.cluster.ping(nodeId);
