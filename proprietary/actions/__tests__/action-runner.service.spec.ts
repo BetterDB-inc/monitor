@@ -64,6 +64,34 @@ describe('ActionRunnerService', () => {
     expect(k.activity.record.mock.calls[1][0].details).toMatchObject({ state: 'succeeded' });
   });
 
+  it('marks the original reverted when a revert run changes a node', async () => {
+    const k = await kit();
+    const original = await approved(k, 'config:orig');
+    await k.storage.transitionAction(original.id, ['approved'], { state: 'running', startedAt: 1 });
+    await k.storage.transitionAction(original.id, ['running'], { state: 'succeeded' });
+    const revert = await k.storage.createActionIfNoneOpen({
+      ...newAction(
+        'seed',
+        'config_set',
+        draft(`revert:${original.id}`),
+        'approve',
+        Date.now(),
+        original.id,
+      ),
+    });
+    await k.storage.transitionAction(revert!.id, ['proposed'], {
+      state: 'approved',
+      approvedAt: Date.now(),
+    });
+    k.handlers[0].execute.mockResolvedValue({
+      nodes: [node('done')],
+      verified: true,
+      warnings: [],
+    });
+    await runner(k).tick();
+    expect((await k.storage.getAction(original.id))?.revertedBy).toBe(revert!.id);
+  });
+
   it('holds the node locks while it runs', async () => {
     const k = await kit();
     await approved(k);

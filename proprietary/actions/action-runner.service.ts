@@ -118,7 +118,7 @@ export class ActionRunnerService implements OnModuleInit, OnModuleDestroy {
         ? 'Finished after a restart; the change is in place.'
         : 'Interrupted by a restart; the change is not fully in place.',
     });
-    if (ended) this.recordEnd(ended);
+    if (ended) await this.recordEnd(ended);
   }
 
   private async tryRun(action: Action, now: number): Promise<boolean> {
@@ -188,11 +188,14 @@ export class ActionRunnerService implements OnModuleInit, OnModuleDestroy {
     } finally {
       this.runningHere.delete(started.id);
     }
-    if (ended) this.recordEnd(ended);
+    if (ended) await this.recordEnd(ended);
     return true;
   }
 
-  private recordEnd(action: Action): void {
+  private async recordEnd(action: Action): Promise<void> {
+    await this.actions.revertEnded(action).catch((err: unknown) => {
+      this.logger.warn(`Could not mark the action ${action.revertOf} reverted: ${errorText(err)}`);
+    });
     this.record(action, 'action.end', { state: action.state, message: action.message });
   }
 

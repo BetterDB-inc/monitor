@@ -328,7 +328,30 @@ describe('ActionsService', () => {
       );
     }
 
-    it('creates and approves a revert, and marks the original', async () => {
+    async function ended(k: Kit, id: string, state: 'succeeded' | 'failed', status = 'done') {
+      await k.storage.transitionAction(id, ['approved'], { state: 'running', startedAt: 1 });
+      const action = (await k.storage.transitionAction(id, ['running'], {
+        state,
+        result: {
+          verified: state === 'succeeded',
+          warnings: [],
+          nodes: [
+            {
+              nodeId: 'n1',
+              address: '10.0.0.1:6379',
+              status: status as 'done',
+              message: null,
+              before: 'yes',
+              after: 'no',
+              at: 1,
+            },
+          ],
+        },
+      })) as Action;
+      await k.service.revertEnded(action);
+    }
+
+    it('creates and approves a revert, and marks the original once the revert ran', async () => {
       const k = await kit();
       revertible(k);
       await k.storage.saveActionMode('seed', 'config_set', 'approve', 1);
@@ -340,13 +363,59 @@ describe('ActionsService', () => {
         original: { id: original.id },
       });
       const revertId = result.status === 'reverting' ? result.revert.id : '';
+      expect((await k.storage.getAction(original.id))?.revertedBy).toBeNull();
+      await ended(k, revertId, 'succeeded');
       expect((await k.storage.getAction(original.id))?.revertedBy).toBe(revertId);
       expect(k.activity.record).toHaveBeenCalledWith(
         expect.objectContaining({ action: 'action.revert', statusCode: 200 }),
       );
     });
 
-    it('marks the original reverted only once its revert is approved', async () => {
+    it('leaves the original revertible when its revert sent nothing', async () => {
+      const k = await kit();
+      revertible(k);
+      await k.storage.saveActionMode('seed', 'config_set', 'approve', 1);
+      const original = await finished(k);
+      const result = await k.service.revert('seed', original.id, adminRequest());
+      const revertId = result.status === 'reverting' ? result.revert.id : '';
+      await ended(k, revertId, 'failed', 'not_sent');
+      const reread = (await k.storage.getAction(original.id)) as Action;
+      expect(reread.revertedBy).toBeNull();
+      expect(k.service.viewOf(reread, null).revertible).toBe(true);
+    });
+
+    it('marks the original after a failed revert that changed a node', async () => {
+      const k = await kit();
+      revertible(k);
+      await k.storage.saveActionMode('seed', 'config_set', 'approve', 1);
+      const original = await finished(k);
+      const result = await k.service.revert('seed', original.id, adminRequest());
+      const revertId = result.status === 'reverting' ? result.revert.id : '';
+      await ended(k, revertId, 'failed', 'done');
+      expect((await k.storage.getAction(original.id))?.revertedBy).toBe(revertId);
+    });
+
+    it('gives a revert proposal no more time than the revert window', async () => {
+      const k = await kit();
+      revertible(k);
+      const endedAt = Date.now() - 23 * 60 * 60_000;
+      const original = await finished(k, 'succeeded', endedAt);
+      const result = await k.service.revert('seed', original.id, adminRequest());
+      expect(result.status).toBe('blocked');
+      const revert = result.status === 'blocked' ? result.revert! : null;
+      expect(revert?.expiresAt).toBe(endedAt + ACTION_REVERT_WINDOW_MS);
+      await k.storage.saveActionMode('seed', 'config_set', 'approve', 1);
+      (k.storage as unknown as { actions: Map<string, Action> }).actions.set(revert!.id, {
+        ...revert!,
+        expiresAt: Date.now() - 1,
+      });
+      expect(await k.service.approve('seed', revert!.id, {}, adminRequest())).toEqual({
+        status: 'stale',
+        message: 'Nobody decided in time.',
+      });
+    });
+
+    it('does not mark the original while its revert waits', async () => {
       const k = await kit();
       revertible(k);
       const original = await finished(k);
@@ -365,20 +434,7 @@ describe('ActionsService', () => {
       await k.storage.saveActionMode('seed', 'config_set', 'approve', 1);
       const second = await k.service.revert('seed', original.id, adminRequest());
       expect(second.status).toBe('reverting');
-      const secondId = second.status === 'reverting' ? second.revert.id : '';
-      expect((await k.storage.getAction(original.id))?.revertedBy).toBe(secondId);
-    });
-
-    it('marks the original when a pending revert is approved from the inbox', async () => {
-      const k = await kit();
-      revertible(k);
-      const original = await finished(k);
-      const blocked = await k.service.revert('seed', original.id, adminRequest());
-      await k.storage.saveActionMode('seed', 'config_set', 'approve', 1);
-      const revertId = blocked.status === 'blocked' ? blocked.revert!.id : '';
-      const approval = await k.service.approve('seed', revertId, {}, adminRequest());
-      expect(approval.status).toBe('approved');
-      expect((await k.storage.getAction(original.id))?.revertedBy).toBe(revertId);
+      expect((await k.storage.getAction(original.id))?.revertedBy).toBeNull();
     });
 
     it('leaves the revert proposed and says why when the gate refuses it', async () => {

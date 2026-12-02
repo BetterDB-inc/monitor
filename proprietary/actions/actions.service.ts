@@ -127,6 +127,19 @@ export function newAction(
   };
 }
 
+function revertActionOf(original: Action, draft: ActionDraft, now: number): Action {
+  const revert = newAction(
+    original.connectionId,
+    original.kind,
+    draft,
+    'approve',
+    now,
+    original.id,
+  );
+  const windowEnd = (original.endedAt ?? now) + ACTION_REVERT_WINDOW_MS;
+  return { ...revert, expiresAt: Math.min(revert.expiresAt, windowEnd) };
+}
+
 function placementSupportOf(status: PlacementStatus): ActionKindSupport {
   const issues: ActionSupportIssue[] = status.support.issues.map((issue) => ({
     reason: PLACEMENT_REASON_MAP[issue.reason] ?? (issue.reason as ActionSupportReason),
@@ -431,11 +444,17 @@ export class ActionsService {
       const current = await this.storage.getAction(action.id);
       return { status: 'not_proposed', state: current?.state ?? action.state };
     }
-    if (approved.revertOf !== null) await this.markReverted(approved.revertOf, approved.id);
     return { status: 'approved', action: approved };
   }
 
-  private async markReverted(originalId: string, revertId: string): Promise<void> {
+  async revertEnded(revert: Action): Promise<void> {
+    if (revert.revertOf === null) return;
+    const changed =
+      revert.state === 'succeeded' ||
+      (revert.result?.nodes ?? []).some((node) => node.status !== 'not_sent');
+    if (!changed) return;
+    const originalId = revert.revertOf;
+    const revertId = revert.id;
     const original = await this.storage.getAction(originalId);
     if (!original || original.revertedBy !== null) return;
     await this.storage.transitionAction(originalId, [original.state], {
@@ -522,9 +541,7 @@ export class ActionsService {
     if (why) return { status: 'cannot_revert', why };
     const handler = this.handlers.get(action.kind) as ActionKindHandler;
     const draft = handler.revert(action) as ActionDraft;
-    const created = await this.storage.createActionIfNoneOpen(
-      newAction(action.connectionId, action.kind, draft, 'approve', now, action.id),
-    );
+    const created = await this.storage.createActionIfNoneOpen(revertActionOf(action, draft, now));
     if (!created)
       return { status: 'cannot_revert', why: 'A revert of this action is already open.' };
     const approval = await this.approveRead(created, {}, request);
