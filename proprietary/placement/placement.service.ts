@@ -799,10 +799,6 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     });
     this.advancePolicy(seedId);
     this.policyCache.set(seedId, { at: Date.now(), policy: saved });
-    for (const key of [...this.gateCache.keys()]) {
-      const config = this.registry.getConfig(key.split('\u0000')[0]);
-      if ((config?.membership?.seedId ?? config?.id) === seedId) this.gateCache.delete(key);
-    }
     this.record(request, {
       actor: request.actor,
       action: paused ? 'placement.paused' : 'placement.resumed',
