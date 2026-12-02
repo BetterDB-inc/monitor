@@ -28,8 +28,10 @@ vi.mock('../../hooks/useLicense', () => ({
 }));
 vi.mock('./PlacementActions', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./PlacementActions')>()),
-  PlacementActions: ({ pausedAt }: { pausedAt: number | null }) => (
-    <p>Slot moves to approve, paused at {pausedAt ?? 'none'}</p>
+  PlacementActions: ({ pausedAt, approving }: { pausedAt: number | null; approving: boolean }) => (
+    <p>
+      Open slot moves{approving ? ' to approve' : ''}, paused at {pausedAt ?? 'none'}
+    </p>
   ),
 }));
 vi.mock('../anomalies/RebalanceSuggestion', () => ({
@@ -216,7 +218,7 @@ describe('PlacementCard', () => {
     expect(modeButton(region, 'Auto')).toBeDisabled();
   });
 
-  it('shows the slot moves to approve and the pause only in Approve mode', async () => {
+  it('shows the slot moves to approve and the pause in Approve mode', async () => {
     await show(
       status({
         mode: 'approve',
@@ -226,29 +228,13 @@ describe('PlacementCard', () => {
       }),
     );
 
-    expect(await card()).toHaveTextContent('Slot moves to approve, paused at 1000');
+    expect(await card()).toHaveTextContent('Open slot moves to approve, paused at 1000');
   });
 
-  it('keeps the slot moves to approve and the pause off the card in Recommend mode', async () => {
-    await show(status());
-
-    const region = await card();
-    expect(region).not.toHaveTextContent('Slot moves to approve');
-    expect(region).not.toHaveTextContent('Paused since');
-    expect(within(region).queryByRole('button', { name: 'Pause slot moves' })).toBeNull();
-  });
-
-  it('shows that slot moves are paused and offers Resume outside Approve mode', async () => {
-    resume.mockResolvedValue(status());
+  it('shows the open slot moves without approving them in Recommend mode', async () => {
     await show(status({ pausedAt: 1_000 }));
 
-    const region = await card();
-    expect(region).toHaveTextContent('Paused since');
-    expect(region).not.toHaveTextContent('Slot moves to approve');
-    expect(within(region).queryByRole('button', { name: 'Pause slot moves' })).toBeNull();
-    fireEvent.click(within(region).getByRole('button', { name: 'Resume' }));
-
-    await waitFor(() => expect(resume).toHaveBeenCalledWith('conn-1'));
+    expect(await card()).toHaveTextContent('Open slot moves, paused at 1000');
   });
 
   it('warns that the stored policy is invalid and lists the problems', async () => {

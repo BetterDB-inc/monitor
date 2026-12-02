@@ -174,13 +174,19 @@ async function show(
   pausedAt: number | null = null,
   discovered: DiscoveredNode[] = nodes,
   settings: PlacementSettings = action().settingsSnapshot,
+  approving = true,
 ) {
   api.listActions.mockResolvedValue({ items, nextCursor: null });
   api.clusterNodes.mockResolvedValue(discovered);
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={client}>
-      <PlacementActions connectionId="conn-1" pausedAt={pausedAt} settings={settings} />
+      <PlacementActions
+        connectionId="conn-1"
+        pausedAt={pausedAt}
+        settings={settings}
+        approving={approving}
+      />
     </QueryClientProvider>,
   );
   await act(async () => {
@@ -521,6 +527,24 @@ describe('PlacementActions', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel the move' }));
 
     await waitFor(() => expect(api.cancelAction).toHaveBeenCalledWith('conn-1', 'act-2'));
+  });
+
+  it('shows only the running moves, their Cancel and Resume outside Approve mode', async () => {
+    await show([action(), running], PAUSED.getTime(), nodes, action().settingsSnapshot, false);
+
+    const list = await screen.findByRole('list', { name: 'Running slot moves' });
+    expect(within(list).getByRole('button', { name: 'Cancel' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Resume' })).toBeInTheDocument();
+    expect(screen.queryByRole('list', { name: 'Proposed slot moves' })).not.toBeInTheDocument();
+    expect(screen.queryByText('No slot move is proposed.')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument();
+  });
+
+  it('offers no Pause outside Approve mode', async () => {
+    await show([], null, nodes, action().settingsSnapshot, false);
+
+    await waitFor(() => expect(api.listActions).toHaveBeenCalled());
+    expect(screen.queryByRole('button', { name: 'Pause slot moves' })).not.toBeInTheDocument();
   });
 
   it('shows Pause while nothing is proposed and sends it', async () => {

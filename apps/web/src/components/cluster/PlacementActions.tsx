@@ -32,7 +32,6 @@ import {
 } from '../ui/dialog';
 import { DAY_NAMES } from './placement-policy-form';
 
-
 const CANCELLABLE: readonly PlacementActionState[] = ['approved', 'running', 'aborted_pending'];
 
 const STATE_LABELS: Partial<Record<PlacementActionState, string>> = {
@@ -388,10 +387,12 @@ export function PlacementActions({
   connectionId,
   pausedAt,
   settings,
+  approving,
 }: {
   connectionId: string;
   pausedAt: number | null;
   settings: PlacementSettings;
+  approving: boolean;
 }) {
   const canMutate = useCanMutate();
   const { actions, error, approve, reject, cancel } = usePlacementActions(connectionId);
@@ -408,13 +409,13 @@ export function PlacementActions({
       : null;
   return (
     <div className="space-y-3">
-      <PauseControl connectionId={connectionId} pausedAt={pausedAt} />
-      {!canMutate && (
+      <PauseControl connectionId={connectionId} pausedAt={pausedAt} canPause={approving} />
+      {approving && !canMutate && (
         <p className="text-muted-foreground">
           Only an admin can approve, reject, cancel or pause slot moves.
         </p>
       )}
-      {actions === null ? (
+      {!approving ? null : actions === null ? (
         <p className="text-muted-foreground">
           {error ? 'Could not read the proposed slot moves.' : 'Reading the proposed slot moves…'}
         </p>
