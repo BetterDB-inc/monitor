@@ -28,6 +28,7 @@ export const PLACEMENT_APPROVED_BLOCKED_MS = 15 * 60_000;
 export const PLACEMENT_APPROVED_START_MS = 60_000;
 export const PLACEMENT_PROPOSAL_TIMED_OUT = 'Not approved within 30 minutes.';
 export const PLACEMENT_PROPOSAL_PLAN_CHANGED = 'The plan changed before it was approved.';
+export const PLACEMENT_PROPOSAL_POLICY_CHANGED = 'The policy changed before it was approved.';
 export const PLACEMENT_PROPOSAL_NOT_SENT = 'Not sent: the proposal expired.';
 export const PLACEMENT_PROPOSAL_UNMATCHED = 'No current plan includes these moves.';
 export const PLACEMENT_BUDGET_WINDOW_MS = 60 * 60_000;

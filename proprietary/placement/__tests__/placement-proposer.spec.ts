@@ -497,6 +497,38 @@ describe('PlacementProposer', () => {
     expect((action.plan as RebalancePlan).moves.map((each) => each.targetShardId)).toEqual(['t3']);
   });
 
+  it('replaces its proposal with a smaller one once the policy lowers the migrations per hour', async () => {
+    const t = setup();
+    await t.proposer.proposeFor('seed');
+
+    t.setSettings({ maxMigrationsPerHour: 1 });
+    t.policy.version = 4;
+    t.advance(30_000);
+    await t.proposer.proposeFor('seed');
+
+    const [action] = await t.open();
+    expect(action).toMatchObject({ id: 'p2', policyVersion: 4 });
+    expect((action.plan as RebalancePlan).moves.map((each) => each.targetShardId)).toEqual(['t1']);
+    expect((await t.store.getPlacementAction('p1'))?.action).toMatchObject({
+      state: 'expired',
+      message: 'The policy changed before it was approved.',
+    });
+  });
+
+  it('keeps its proposal after a policy change while no new one fits the hour', async () => {
+    const t = setup();
+    await t.proposer.proposeFor('seed');
+
+    t.policy.version = 4;
+    t.budget.jobsUsed = t.policy.settings.maxMigrationsPerHour;
+    t.advance(30_000);
+    await t.proposer.proposeFor('seed');
+
+    expect((await t.open()).map((action) => [action.id, action.policyVersion])).toEqual([
+      ['p1', 3],
+    ]);
+  });
+
   it.each([
     ['cooled down', (t: ReturnType<typeof setup>) => t.triggers.set('src', over('under'))],
     ['was excluded', (t: ReturnType<typeof setup>) => t.setSettings({ excludedShardIds: ['src'] })],

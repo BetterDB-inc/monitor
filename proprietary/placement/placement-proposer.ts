@@ -19,6 +19,7 @@ import {
 import {
   PLACEMENT_PROPOSAL_NOT_SENT,
   PLACEMENT_PROPOSAL_PLAN_CHANGED,
+  PLACEMENT_PROPOSAL_POLICY_CHANGED,
   PLACEMENT_PROPOSAL_TIMED_OUT,
   PLACEMENT_PROPOSAL_UNMATCHED,
   stepsOf,
@@ -235,7 +236,11 @@ export class PlacementProposer {
     for (const plan of wanted) {
       if (plan.execution?.available === false) continue;
       const existing = open.find((action) => action.sourceShardId === plan.sourceShardId);
-      if (existing && (!this.owns(existing) || pickMoves(plan, plannedMovesOf(existing))))
+      const policyChanged = existing?.policyVersion !== policy.version;
+      if (
+        existing &&
+        (!this.owns(existing) || (!policyChanged && pickMoves(plan, plannedMovesOf(existing))))
+      )
         continue;
       sent ??= await this.deps.budgetOf(seedId);
       held ??= await this.heldBy(open);
@@ -250,7 +255,10 @@ export class PlacementProposer {
       const sized = await this.sized(seedId, plan, policy, budget);
       if (!sized) continue;
       if (existing) {
-        if (!(await this.expire(existing, PLACEMENT_PROPOSAL_PLAN_CHANGED))) continue;
+        const message = policyChanged
+          ? PLACEMENT_PROPOSAL_POLICY_CHANGED
+          : PLACEMENT_PROPOSAL_PLAN_CHANGED;
+        if (!(await this.expire(existing, message))) continue;
         held.delete(plan.sourceShardId);
       }
       rejected ??= await this.rejectedSince(seedId, now);
