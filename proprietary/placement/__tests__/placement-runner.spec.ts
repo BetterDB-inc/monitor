@@ -2547,6 +2547,30 @@ describe('PlacementRunner', () => {
         expect(audits.filter((each) => each.action === 'placement.action.abort')).toEqual([]);
       });
 
+      it('trips on the abortLatencyMs the policy has now, not the one the action started with', async () => {
+        let policy = storedPolicy({ abortLatencyMs: 300 });
+        one.setGate(
+          async () => ({ allowed: true, blockers: [], warnings: [] }),
+          async () => policy,
+        );
+        port.pings.set('t1', 200);
+
+        await guardFor(8);
+        expect(port.cancels).toEqual([]);
+
+        policy = storedPolicy({ abortLatencyMs: 100 });
+        await guardFor(6);
+
+        expect(port.cancels).toEqual(['src']);
+        expect(port.tripped).toEqual([
+          {
+            connectionId: 'seed',
+            actionId: 'action-1',
+            message: 'PING to node t1 took over 100 ms for 5 seconds.',
+          },
+        ]);
+      });
+
       it('records the first try of a trip whose cancel is blocked', async () => {
         port.cancelBlocker = () => 'no_sign_in' as never;
         port.pings.set('t1', 200);

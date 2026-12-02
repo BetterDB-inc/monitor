@@ -31,6 +31,7 @@ import {
   type RunReport,
 } from '../anomaly-detection/slot-rebalance-run';
 import { countSlots } from '../anomaly-detection/topology-divergence';
+import { withTimeout } from '@app/common/utils/with-timeout';
 import {
   actionRunView,
   budgetUse,
@@ -323,6 +324,7 @@ export class PlacementRunner implements SlotMoveFollower {
   private readonly clock: () => number;
   private gate: PlacementStepGate | null = null;
   private policyOf: PlacementPolicyOf | null = null;
+  private readonly guardSettings = new Map<string, PlacementSettings>();
   private readonly removed = new Set<string>();
   private readonly closing = new Map<string, string | undefined>();
   private readonly cache = new Map<string, Map<string, Entry>>();
@@ -1547,9 +1549,16 @@ export class PlacementRunner implements SlotMoveFollower {
       if (unwatched(actionId)) this.guardedSince.delete(actionId);
     }
     if (late && watched.length > 0) return this.skipRound(tick);
-    const replies = await Promise.all(
-      watched.map(({ entry, nodes }) => this.pingAll(entry.action.connectionId, nodes)),
-    );
+    const seeds = new Set(watched.map(({ entry }) => entry.action.connectionId));
+    for (const seedId of [...this.guardSettings.keys()]) {
+      if (!seeds.has(seedId)) this.guardSettings.delete(seedId);
+    }
+    const [replies] = await Promise.all([
+      Promise.all(
+        watched.map(({ entry, nodes }) => this.pingAll(entry.action.connectionId, nodes)),
+      ),
+      Promise.all([...seeds].map((seedId) => this.readGuardSettings(seedId))),
+    ]);
     const lagged = (await this.loopDelayMs()) > PLACEMENT_GUARD_LOOP_DELAY_MS;
     if (this.stopped) return [];
     if (watched.length === 0) {
@@ -1578,6 +1587,16 @@ export class PlacementRunner implements SlotMoveFollower {
       );
     }
     return [];
+  }
+
+  private async readGuardSettings(seedId: string): Promise<void> {
+    if (!this.policyOf) return;
+    try {
+      const read = await withTimeout(this.policyOf(seedId), PLACEMENT_GUARD_PING_TIMEOUT_MS);
+      this.guardSettings.set(seedId, read.settings);
+    } catch {
+      return;
+    }
   }
 
   private pingAll(seedId: string, nodes: readonly GuardedNode[]): Promise<PingReply[]> {
@@ -1629,7 +1648,10 @@ export class PlacementRunner implements SlotMoveFollower {
       const thresholdMs =
         p50Ms === undefined
           ? PLACEMENT_GUARD_PING_TIMEOUT_MS
-          : guardThresholdMs(entry.action.settingsSnapshot, p50Ms);
+          : guardThresholdMs(
+              this.guardSettings.get(seedId) ?? entry.action.settingsSnapshot,
+              p50Ms,
+            );
       if (read === null || read > thresholdMs) allFast = false;
       if (!slow && this.pings.tripped(key, thresholdMs, since.at)) {
         slow = {
