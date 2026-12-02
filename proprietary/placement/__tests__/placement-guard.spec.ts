@@ -27,6 +27,10 @@ describe('guardThresholdMs', () => {
     expect(guardThresholdMs(settings, 30)).toBe(90);
   });
 
+  it('rounds a threshold from a fractional baseline to whole milliseconds', () => {
+    expect(guardThresholdMs(settings, 17.1)).toBe(51);
+  });
+
   it('never goes under the 50 ms floor', () => {
     expect(guardThresholdMs({ ...settings, abortLatencyMs: 10 }, null)).toBe(50);
   });
@@ -204,5 +208,9 @@ describe('pingBaselineFrom', () => {
 describe('guardTripMessage', () => {
   it('names the node, the threshold and the trip time', () => {
     expect(guardTripMessage('t1', 90)).toBe('PING to node t1 took over 90 ms for 5 seconds.');
+  });
+
+  it('prints a fractional threshold in whole milliseconds', () => {
+    expect(guardTripMessage('t1', 3 * 17.1)).toBe('PING to node t1 took over 51 ms for 5 seconds.');
   });
 });

@@ -3137,18 +3137,21 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     event: StoredAnomalyEvent,
     connectionId: string,
   ): Promise<boolean> {
+    const dedupeKey = event.dedupeKey;
     return this.inTransaction(async (client) => {
-      await client.query(
-        `SELECT pg_advisory_xact_lock(hashtext('betterdb.anomaly-open:' || current_schema() || ':' || $1 || ':' || $2))`,
-        [connectionId, event.dedupeKey ?? ''],
-      );
-      const open = await client.query(
-        `SELECT 1 FROM anomaly_events
-         WHERE connection_id = $1 AND dedupe_key = $2 AND resolved = false
-         LIMIT 1`,
-        [connectionId, event.dedupeKey ?? null],
-      );
-      if ((open.rowCount ?? 0) > 0) return false;
+      if (dedupeKey !== undefined) {
+        await client.query(
+          `SELECT pg_advisory_xact_lock(hashtext('betterdb.anomaly-open:' || current_schema() || ':' || $1 || ':' || $2))`,
+          [connectionId, dedupeKey],
+        );
+        const open = await client.query(
+          `SELECT 1 FROM anomaly_events
+           WHERE connection_id = $1 AND dedupe_key = $2 AND resolved = false
+           LIMIT 1`,
+          [connectionId, dedupeKey],
+        );
+        if ((open.rowCount ?? 0) > 0) return false;
+      }
       await client.query(ANOMALY_EVENT_UPSERT, anomalyEventParams(event, connectionId));
       return true;
     });

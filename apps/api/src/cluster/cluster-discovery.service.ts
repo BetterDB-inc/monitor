@@ -27,9 +27,18 @@ export interface DiscoveredNode {
 
 type NodeToDial = Pick<DiscoveredNode, 'id' | 'address' | 'hostname'>;
 
+const PING_UNREACHABLE_CODES = new Set([
+  'ECONNREFUSED',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+]);
+
 interface PingClient {
   client: Valkey;
   ready: Promise<boolean>;
+  unreachable: boolean;
   address: string;
   ownerId: string | undefined;
   inFlight: Promise<unknown> | null;
@@ -672,12 +681,13 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     return null;
   }
 
-  private async reserveNodeClientSlot(): Promise<void> {
+  private nodeClientCount(): number {
+    return this.discoveredNodes.size + this.pingClients.size + this.pendingNodeClients;
+  }
+
+  private async reserveNodeClientSlot(): Promise<boolean> {
     let cleanedUp = false;
-    while (
-      this.discoveredNodes.size + this.pingClients.size + this.pendingNodeClients >=
-      this.MAX_CONNECTIONS
-    ) {
+    while (this.nodeClientCount() >= this.MAX_CONNECTIONS) {
       if (!cleanedUp) {
         cleanedUp = true;
         this.warnAboutPoolLimit();
@@ -692,7 +702,9 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
       this.discoveredNodes.delete(oldestNodeId);
       void this.closeNodeClient(oldest.client).catch(() => undefined);
     }
+    const room = this.nodeClientCount() < this.MAX_CONNECTIONS;
     this.pendingNodeClients += 1;
+    return room;
   }
 
   private warnAboutPoolLimit(): void {
@@ -997,7 +1009,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     if (!kept || kept === 'unlisted') return kept ?? null;
     if (!(await kept.ready)) {
       this.dropPingClient(key, kept.client);
-      this.markTopologyStale(ownerId);
+      if (kept.unreachable) this.markTopologyStale(ownerId);
       return null;
     }
     if (kept.inFlight) {
@@ -1038,14 +1050,42 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     if (raced) return raced;
     if (this.pingKept && !this.pingKept.has(key)) return undefined;
     if (!address) return 'unlisted';
+    const room = await this.reserveNodeClientSlot();
+    try {
+      const opened = this.pingClients.get(key);
+      if (opened || !room) return opened;
+      if (this.pingKept && !this.pingKept.has(key)) return undefined;
+      return this.openPingClient(key, ownerId, address, connectTimeoutMs);
+    } finally {
+      this.releaseNodeClientSlot();
+    }
+  }
+
+  private openPingClient(
+    key: string,
+    ownerId: string | undefined,
+    address: { node: DiscoveredNode; host: string; port: number; key: string },
+    connectTimeoutMs: number,
+  ): PingClient {
     const client = new Valkey({
       ...this.nodeClientOptions(ownerId, address.node, address.host, address.port),
       maxRetriesPerRequest: 0,
       retryStrategy: () => null,
       connectTimeout: connectTimeoutMs,
     });
-    client.on('error', () => undefined);
-    const ready = new Promise<boolean>((resolve) => {
+    const opened: PingClient = {
+      client,
+      ready: Promise.resolve(false),
+      unreachable: false,
+      address: address.key,
+      ownerId,
+      inFlight: null,
+      inFlightSince: 0,
+    };
+    client.on('error', (err: NodeJS.ErrnoException) => {
+      if (PING_UNREACHABLE_CODES.has(err.code ?? '')) opened.unreachable = true;
+    });
+    opened.ready = new Promise<boolean>((resolve) => {
       const budget = setTimeout(() => resolve(false), connectTimeoutMs);
       const settle = (connected: boolean) => {
         clearTimeout(budget);
@@ -1056,14 +1096,6 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
         () => settle(false),
       );
     });
-    const opened: PingClient = {
-      client,
-      ready,
-      address: address.key,
-      ownerId,
-      inFlight: null,
-      inFlightSince: 0,
-    };
     this.pingClients.set(key, opened);
     return opened;
   }
@@ -1104,7 +1136,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
   ): void {
     const owner = ownerId ?? '';
     const backoff = this.pingRecheckBackoff.get(owner);
-    if (backoff && Date.now() < backoff.until) return;
+    if (backoff && performance.now() < backoff.until) return;
     this.discoverNodes(ownerId).then(
       (nodes) => {
         this.pingRecheckBackoff.delete(owner);
@@ -1117,7 +1149,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
         const delayMs = backoff
           ? Math.min(backoff.delayMs * 2, this.PING_RECHECK_BACKOFF_MAX_MS)
           : this.PING_RECHECK_BACKOFF_MS;
-        this.pingRecheckBackoff.set(owner, { until: Date.now() + delayMs, delayMs });
+        this.pingRecheckBackoff.set(owner, { until: performance.now() + delayMs, delayMs });
       },
     );
   }

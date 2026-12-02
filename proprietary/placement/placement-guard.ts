@@ -35,12 +35,14 @@ export function guardThresholdMs(
   settings: Pick<PlacementSettings, 'abortLatencyMs'>,
   baselineP50Ms: number | null,
 ): number {
-  return Math.min(
-    PLACEMENT_GUARD_PING_TIMEOUT_MS,
-    Math.max(
-      PLACEMENT_LATENCY_FLOOR_MS,
-      settings.abortLatencyMs,
-      PLACEMENT_GUARD_BASELINE_FACTOR * (baselineP50Ms ?? 0),
+  return Math.round(
+    Math.min(
+      PLACEMENT_GUARD_PING_TIMEOUT_MS,
+      Math.max(
+        PLACEMENT_LATENCY_FLOOR_MS,
+        settings.abortLatencyMs,
+        PLACEMENT_GUARD_BASELINE_FACTOR * (baselineP50Ms ?? 0),
+      ),
     ),
   );
 }
@@ -54,7 +56,7 @@ export function guardRetryMs(attempts: number): number {
 }
 
 export function guardTripMessage(nodeId: string, thresholdMs: number): string {
-  return `PING to node ${nodeId} took over ${thresholdMs} ms for ${PLACEMENT_GUARD_TRIP_MS / 1_000} seconds.`;
+  return `PING to node ${nodeId} took over ${Math.round(thresholdMs)} ms for ${PLACEMENT_GUARD_TRIP_MS / 1_000} seconds.`;
 }
 
 export function guardUnlistedMessage(nodeId: string): string {

@@ -66,6 +66,17 @@ describe.each<[string, AdapterFactory]>(adapters)(
       expect(await storage.saveAnomalyEventIfNoneOpen(event(), CONN)).toBe(true);
     });
 
+    it('saves every event without a dedupe key, since a missing key matches none', async () => {
+      expect(await storage.saveAnomalyEventIfNoneOpen(event({ dedupeKey: undefined }), CONN)).toBe(
+        true,
+      );
+      expect(await storage.saveAnomalyEventIfNoneOpen(event({ dedupeKey: undefined }), CONN)).toBe(
+        true,
+      );
+
+      expect(await storage.getAnomalyEvents({ connectionId: CONN })).toHaveLength(2);
+    });
+
     it('does not let an open event of another connection hold back the save', async () => {
       await storage.saveAnomalyEventIfNoneOpen(event(), 'conn-b');
 
