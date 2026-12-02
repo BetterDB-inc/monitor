@@ -230,6 +230,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   private readonly aclDenied = new Map<string, string | null>();
   private readonly triggers = new PlacementTriggers();
   private readonly policyRefreshes = new Map<string, Promise<unknown>>();
+  private readonly policyReads = new Map<string, Promise<PlacementPolicy | null>>();
   private readonly epochs = new PlacementEpochs();
   private readonly gateCache = new Map<
     string,
@@ -280,6 +281,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
         );
       },
       (seedId) => this.storedPolicyOf(seedId),
+      async (seedId) => this.policyReadOf(seedId, await this.cachedPolicy(seedId)),
     );
     this.runner.setProposer(this.proposerOf());
     this.anomaly.setClusterNodesObserver((connectionId, nodes, at) =>
@@ -476,7 +478,13 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   private async storedPolicyOf(
     seedId: string,
   ): Promise<PlacementSettingsRead & { mode: PlacementMode }> {
-    const policy = await this.readPolicy(seedId);
+    return this.policyReadOf(seedId, await this.readPolicy(seedId));
+  }
+
+  private policyReadOf(
+    seedId: string,
+    policy: PlacementPolicy | null,
+  ): PlacementSettingsRead & { mode: PlacementMode } {
     return { ...settingsReadOf(policy), mode: this.modeOf(policy, seedId) };
   }
 
@@ -530,7 +538,13 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   private async cachedPolicy(seedId: string): Promise<PlacementPolicy | null> {
     const cached = this.policyCache.get(seedId);
     if (cached && Date.now() - cached.at < POLICY_CACHE_MS) return cached.policy;
-    return this.readPolicy(seedId);
+    const pending = this.policyReads.get(seedId);
+    if (pending) return pending;
+    const read = this.readPolicy(seedId).finally(() => {
+      if (this.policyReads.get(seedId) === read) this.policyReads.delete(seedId);
+    });
+    this.policyReads.set(seedId, read);
+    return read;
   }
 
   private advancePolicy(seedId: string): void {

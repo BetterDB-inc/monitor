@@ -373,6 +373,7 @@ export interface PlacementStep {
   job: PlacementStepJob | null;
   cancelRequestedAt: number | null;
   cancelAcceptedAt: number | null;
+  cancelMaybeSentAt: number | null;
   failedBeforeCancel: string[] | null;
   bytesEstimated: number;
   keysMoved: number;

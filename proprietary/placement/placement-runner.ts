@@ -237,6 +237,12 @@ interface Entry {
   steps: PlacementStep[];
 }
 
+interface CancelFound {
+  entry?: Entry;
+  step?: PlacementStep;
+  call?: SlotMoveCall['status'];
+}
+
 const ALLOWED: PlacementGateResult = { allowed: true, blockers: [], warnings: [] };
 const LIVE_STEP: readonly PlacementStepState[] = ['sending', 'running'];
 const OPEN_RUN_STATES = new Set(['approved', 'running', 'aborted_pending', 'verifying']);
@@ -338,6 +344,23 @@ const abortMessage = (action: PlacementAction): string =>
 const pendingEndMessage = ({ action, steps }: Entry): string | null =>
   steps.some((step) => step.cancelAcceptedAt !== null) ? abortMessage(action) : null;
 
+const endMessage = (entry: Entry): string | null =>
+  entry.action.state === 'aborted_pending' ? pendingEndMessage(entry) : abortMessage(entry.action);
+
+interface ActionGuard {
+  since: { step: string; at: number; measured: Map<string, number[]> } | null;
+  trip: { at: number; attempts: number } | null;
+  handler: Promise<void> | null;
+}
+
+const watchedStepOf = ({ action, steps }: Entry): PlacementStep | undefined =>
+  action.state === 'running'
+    ? steps.find((each) => each.state === 'running' && each.cancelAcceptedAt === null)
+    : undefined;
+
+const cancelMayHaveLanded = (step: PlacementStep): boolean =>
+  step.cancelAcceptedAt !== null || step.cancelMaybeSentAt !== null;
+
 const notCancelled = (tripMessage: string, jobName: string): string =>
   `${tripMessage} Slot migration ${jobName} was not started by this action, so no cancel was sent.`;
 
@@ -360,8 +383,10 @@ export class PlacementRunner implements SlotMoveFollower {
   private guardedNow = false;
   private gate: PlacementStepGate | null = null;
   private policyOf: PlacementPolicyOf | null = null;
+  private guardPolicyOf: PlacementPolicyOf | null = null;
   private readonly guardSettings = new Map<string, PlacementSettings>();
   private readonly removed = new Set<string>();
+  private readonly watchedIds = new Map<string, string>();
   private readonly closing = new Map<string, string | undefined>();
   private readonly cache = new Map<string, Map<string, Entry>>();
   private readonly followedAt = new Map<string, number>();
@@ -375,13 +400,8 @@ export class PlacementRunner implements SlotMoveFollower {
   private guarding: Promise<void> | null = null;
   private proposing: Promise<void> | null = null;
   private readonly pings = new PingWindow();
-  private readonly trips = new Map<string, { at: number; attempts: number }>();
-  private readonly tripHandlers = new Map<string, Promise<void>>();
+  private readonly guards = new Map<string, ActionGuard>();
   private readonly guardEvents = new Set<Promise<void>>();
-  private readonly guardedSince = new Map<
-    string,
-    { step: string; at: number; measured: Map<string, number[]> }
-  >();
   private readonly started = new Set<string>();
   private skipping: { since: number; warned: boolean } | null = null;
   private countedAt: number | null = null;
@@ -408,16 +428,32 @@ export class PlacementRunner implements SlotMoveFollower {
       this.removed.has(seedId)
         ? []
         : [...entries.values()].flatMap((entry) => {
-            const step = entry.steps.find(
-              (each) => each.state === 'running' && each.cancelAcceptedAt === null,
-            );
-            return entry.action.state === 'running' && step ? [{ entry, step }] : [];
+            const step = watchedStepOf(entry);
+            return step ? [{ entry, step }] : [];
           }),
     );
   }
 
+  private track(entry: Entry): void {
+    if (watchedStepOf(entry)) this.watchedIds.set(entry.action.id, entry.action.connectionId);
+    else this.watchedIds.delete(entry.action.id);
+  }
+
+  private guardOf(actionId: string): ActionGuard {
+    const kept = this.guards.get(actionId);
+    if (kept) return kept;
+    const made: ActionGuard = { since: null, trip: null, handler: null };
+    this.guards.set(actionId, made);
+    return made;
+  }
+
+  private tidyGuard(actionId: string): void {
+    const guard = this.guards.get(actionId);
+    if (guard && !guard.since && !guard.trip && !guard.handler) this.guards.delete(actionId);
+  }
+
   private noteGuarded(): void {
-    const guarded = this.watchedSteps().length > 0;
+    const guarded = [...this.watchedIds.values()].some((seedId) => !this.removed.has(seedId));
     if (guarded === this.guardedNow) return;
     this.guardedNow = guarded;
     this.onGuarded(guarded);
@@ -523,9 +559,14 @@ export class PlacementRunner implements SlotMoveFollower {
     else this.closing.delete(actionId);
   }
 
-  setGate(gate: PlacementStepGate | null, policyOf: PlacementPolicyOf | null = null): void {
+  setGate(
+    gate: PlacementStepGate | null,
+    policyOf: PlacementPolicyOf | null = null,
+    guardPolicyOf: PlacementPolicyOf | null = policyOf,
+  ): void {
     this.gate = gate;
     this.policyOf = policyOf;
+    this.guardPolicyOf = guardPolicyOf;
   }
 
   setProposer(proposer: (() => Promise<void>) | null): void {
@@ -541,6 +582,7 @@ export class PlacementRunner implements SlotMoveFollower {
     const entries = this.cache.get(seedId) ?? new Map<string, Entry>();
     entries.set(entry.action.id, entry);
     this.cache.set(seedId, entries);
+    this.track(entry);
     this.noteGuarded();
     return entry;
   }
@@ -549,7 +591,10 @@ export class PlacementRunner implements SlotMoveFollower {
     for (const [seedId, entries] of this.cache) {
       for (const [id, entry] of entries) {
         const ended = entry.action.endedAt;
-        if (ended !== null && now - ended >= REBALANCE_RUN_KEPT_MS) entries.delete(id);
+        if (ended !== null && now - ended >= REBALANCE_RUN_KEPT_MS) {
+          entries.delete(id);
+          this.watchedIds.delete(id);
+        }
       }
       if (entries.size === 0) this.cache.delete(seedId);
     }
@@ -578,13 +623,21 @@ export class PlacementRunner implements SlotMoveFollower {
     for (const [id, entry] of known) {
       if (entry.action.endedAt === null && !open.some((action) => action.id === id)) {
         const read = await this.store.getPlacementAction(id);
-        if (read) known.set(id, read);
-        else known.delete(id);
+        if (read) {
+          known.set(id, read);
+          this.track(read);
+        } else {
+          known.delete(id);
+          this.watchedIds.delete(id);
+        }
       }
     }
     for (const action of open) {
       const read = await this.store.getPlacementAction(action.id);
-      if (read) known.set(action.id, read);
+      if (read) {
+        known.set(action.id, read);
+        this.track(read);
+      }
     }
     if (known.size > 0) this.cache.set(seedId, known);
     else this.cache.delete(seedId);
@@ -618,7 +671,7 @@ export class PlacementRunner implements SlotMoveFollower {
 
   followsWithOwnRead(connectionId: string): boolean {
     const live = this.liveSteps(this.port.seedOf(connectionId));
-    return live.length > 0 && live.every((step) => step.cancelAcceptedAt === null);
+    return live.length > 0 && live.every((step) => !cancelMayHaveLanded(step));
   }
 
   followIsDue(connectionId: string, now: number): boolean {
@@ -1365,7 +1418,7 @@ export class PlacementRunner implements SlotMoveFollower {
   ): Promise<void> {
     const seedId = this.port.seedOf(connectionId);
     if (this.liveSteps(seedId).length === 0) return;
-    const settling = this.liveSteps(seedId).some((step) => step.cancelAcceptedAt !== null);
+    const settling = this.liveSteps(seedId).some(cancelMayHaveLanded);
     try {
       await this.follow(seedId, {
         connectionId,
@@ -1445,7 +1498,7 @@ export class PlacementRunner implements SlotMoveFollower {
     if (steps.some((step) => LIVE_STEP.includes(step.state))) return entry;
     if (action.state === 'aborted_pending') {
       if (steps.every((step) => step.state === 'done')) return this.toVerify(entry);
-      return this.end(entry, 'aborted', pendingEndMessage(entry));
+      return this.end(entry, 'aborted', endMessage(entry));
     }
     const cancelled = steps.some(
       (step) => step.cancelAcceptedAt !== null || step.cancelRequestedAt !== null,
@@ -1454,7 +1507,7 @@ export class PlacementRunner implements SlotMoveFollower {
       (cancelled || lastTrip(action) !== undefined) &&
       !steps.every((step) => step.state === 'done')
     ) {
-      return this.end(entry, 'aborted', abortMessage(action));
+      return this.end(entry, 'aborted', endMessage(entry));
     }
     const move = nextMove(action, steps, { gate: ALLOWED, nodes: [], now });
     if (move.kind === 'fail') return this.end(entry, 'failed', move.message);
@@ -1560,7 +1613,7 @@ export class PlacementRunner implements SlotMoveFollower {
     sourceShardId: string,
     actor: ActivityActor,
   ): Promise<PlacementCancelResult> {
-    const found: { entry?: Entry; step?: PlacementStep } = {};
+    const found: CancelFound = {};
     const result = await this.cancelRunning(connectionId, sourceShardId, found);
     this.recordAbort(actor, connectionId, sourceShardId, result, found);
     return result;
@@ -1571,7 +1624,7 @@ export class PlacementRunner implements SlotMoveFollower {
     connectionId: string,
     sourceShardId: string,
     result: PlacementCancelResult,
-    found: { entry?: Entry; step?: PlacementStep },
+    found: CancelFound,
   ): void {
     if (!found.entry) return;
     this.record(
@@ -1593,7 +1646,7 @@ export class PlacementRunner implements SlotMoveFollower {
   private async cancelRunning(
     connectionId: string,
     sourceShardId: string,
-    found: { entry?: Entry; step?: PlacementStep },
+    found: CancelFound,
     tripped: { actionId: string; stepIndex: number } | null = null,
     retry = true,
   ): Promise<PlacementCancelResult> {
@@ -1619,13 +1672,7 @@ export class PlacementRunner implements SlotMoveFollower {
       const ended =
         entry.action.state === 'approved'
           ? await this.endUnstarted(entry, 'aborted', abortMessage(entry.action))
-          : await this.end(
-              entry,
-              'aborted',
-              entry.action.state === 'aborted_pending'
-                ? pendingEndMessage(entry)
-                : abortMessage(entry.action),
-            );
+          : await this.end(entry, 'aborted', endMessage(entry));
       if (retry && ended.action.state === 'running') {
         return this.cancelRunning(connectionId, sourceShardId, found, tripped, false);
       }
@@ -1634,7 +1681,10 @@ export class PlacementRunner implements SlotMoveFollower {
     const key = entry.action.id;
     const stored = await this.store.getPlacementAction(key);
     const fresh = stored?.steps.find((each) => each.index === step.index) ?? step;
-    const earlier = fresh.cancelAcceptedAt !== null || this.cancelsInFlight.has(key);
+    const earlier =
+      fresh.cancelAcceptedAt !== null ||
+      fresh.cancelMaybeSentAt !== null ||
+      this.cancelsInFlight.has(key);
     const report = read?.report;
     const sourceRead =
       report !== undefined &&
@@ -1670,6 +1720,7 @@ export class PlacementRunner implements SlotMoveFollower {
       if (marked) {
         const current = this.withStep(entry, marked);
         const call = await this.port.cancelSlotMigrations(connectionId, source);
+        found.call = call.status;
         this.port.slotMoveEnded(connectionId);
         this.followedAt.delete(seedId);
         return await this.answerCancel(current, step.index, call, inFlight, tripped !== null);
@@ -1698,11 +1749,14 @@ export class PlacementRunner implements SlotMoveFollower {
     const now = current.steps.find((each) => each.index === index);
     const same = now !== undefined && now.cancelAcceptedAt === null;
     if (call.status === 'maybe_sent') {
-      if (!guarded && same && LIVE_STEP.includes(now.state)) {
-        const accepted = await this.store.updatePlacementStep(key, index, LIVE_STEP, {
-          cancelAcceptedAt: this.now(),
-        });
-        if (accepted) current = this.withStep(current, accepted);
+      if (same && LIVE_STEP.includes(now.state) && !(guarded && now.cancelMaybeSentAt !== null)) {
+        const marked = await this.store.updatePlacementStep(
+          key,
+          index,
+          LIVE_STEP,
+          guarded ? { cancelMaybeSentAt: this.now() } : { cancelAcceptedAt: this.now() },
+        );
+        if (marked) current = this.withStep(current, marked);
       }
       await this.cancelPlanned(current, NOT_SENT.aborted);
       return { status: 'refused', message: call.message };
@@ -1767,7 +1821,7 @@ export class PlacementRunner implements SlotMoveFollower {
   async stop(): Promise<void> {
     this.stopped = true;
     await Promise.all([this.ticking, this.guarding, this.proposing]);
-    await Promise.all(this.tripHandlers.values());
+    await Promise.all([...this.guards.values()].map((guard) => guard.handler));
     await Promise.all(this.guardEvents);
     this.port.keepPingClients([]);
   }
@@ -1804,11 +1858,11 @@ export class PlacementRunner implements SlotMoveFollower {
     this.port.keepPingClients(pinged);
     const unwatched = (actionId: string) =>
       !watched.some(({ entry }) => entry.action.id === actionId);
-    for (const actionId of [...this.trips.keys()]) {
-      if (unwatched(actionId)) this.trips.delete(actionId);
-    }
-    for (const actionId of [...this.guardedSince.keys()]) {
-      if (unwatched(actionId)) this.guardedSince.delete(actionId);
+    for (const [actionId, guard] of this.guards) {
+      if (!unwatched(actionId)) continue;
+      guard.since = null;
+      guard.trip = null;
+      this.tidyGuard(actionId);
     }
     if (late && watched.length > 0) return this.skipRound(tick);
     const seeds = new Set(watched.map(({ entry }) => entry.action.connectionId));
@@ -1866,9 +1920,9 @@ export class PlacementRunner implements SlotMoveFollower {
   }
 
   private async readGuardSettings(seedId: string): Promise<void> {
-    if (!this.policyOf) return;
+    if (!this.guardPolicyOf) return;
     try {
-      const read = await withTimeout(this.policyOf(seedId), PLACEMENT_GUARD_PING_TIMEOUT_MS);
+      const read = await withTimeout(this.guardPolicyOf(seedId), PLACEMENT_GUARD_PING_TIMEOUT_MS);
       this.guardSettings.set(seedId, read.settings);
     } catch {
       return;
@@ -1896,12 +1950,12 @@ export class PlacementRunner implements SlotMoveFollower {
     const seedId = entry.action.connectionId;
     const id = entry.action.id;
     const stepKey = `${step.index} ${step.claimOrder} ${step.sendingAt}`;
-    const kept = this.guardedSince.get(id);
+    const guard = this.guardOf(id);
     const since =
-      kept?.step === stepKey
-        ? kept
+      guard.since?.step === stepKey
+        ? guard.since
         : { step: stepKey, at: tick, measured: new Map<string, number[]>() };
-    this.guardedSince.set(id, since);
+    guard.since = since;
     let slow: { node: GuardedNode; detail: string } | undefined;
     let allFast = true;
     const primaries = [step.sourceNodeId, step.targetNodeId];
@@ -1942,17 +1996,15 @@ export class PlacementRunner implements SlotMoveFollower {
         };
       }
     });
-    if (allFast) this.trips.delete(id);
+    if (allFast) guard.trip = null;
     if (!slow) return null;
-    const last = this.trips.get(id);
-    if (this.tripHandlers.has(id)) return null;
+    const last = guard.trip;
+    if (guard.handler) return null;
     if (last && tick - last.at < guardRetryMs(last.attempts)) return null;
     const attempts = (last?.attempts ?? 0) + 1;
-    this.trips.set(id, { at: tick, attempts });
+    guard.trip = { at: tick, attempts };
     const undo = () => {
-      if (this.trips.get(id)?.at !== tick) return;
-      if (last) this.trips.set(id, last);
-      else this.trips.delete(id);
+      if (guard.trip?.at === tick) guard.trip = last;
     };
     const handler = this.trip(entry, step, slow.node, slow.detail, now, attempts === 1)
       .then((stored) => {
@@ -1963,9 +2015,10 @@ export class PlacementRunner implements SlotMoveFollower {
         this.warn(`The guard could not stop placement action ${id}: ${errorText(err)}`);
       })
       .finally(() => {
-        this.tripHandlers.delete(id);
+        guard.handler = null;
+        this.tidyGuard(id);
       });
-    this.tripHandlers.set(id, handler);
+    guard.handler = handler;
     return handler;
   }
 
@@ -2002,7 +2055,7 @@ export class PlacementRunner implements SlotMoveFollower {
       this.raiseGuardEvent(seedId, decided.action, detail);
     }
     const sourceShardId = live.action.sourceShardId;
-    const found: { entry?: Entry; step?: PlacementStep } = {};
+    const found: CancelFound = {};
     const result = await this.cancelRunning(seedId, sourceShardId, found, {
       actionId: id,
       stepIndex: step.index,
@@ -2010,11 +2063,8 @@ export class PlacementRunner implements SlotMoveFollower {
     const accepted = (this.cache.get(seedId)?.get(id) ?? decided).steps.some(
       (each) => each.index === step.index && each.cancelAcceptedAt !== null,
     );
-    if (first || accepted || result.status === 'cancelling') {
-      this.recordAbort(SYSTEM_PLACEMENT_ACTOR, seedId, sourceShardId, result, {
-        entry: found.entry ?? decided,
-        step: found.step ?? step,
-      });
+    if (first || accepted || result.status === 'cancelling' || found.call === 'maybe_sent') {
+      this.recordAbort(SYSTEM_PLACEMENT_ACTOR, seedId, sourceShardId, result, found);
     }
     if (result.status !== 'foreign_job') return true;
     const current = await this.liveAt(live, step);

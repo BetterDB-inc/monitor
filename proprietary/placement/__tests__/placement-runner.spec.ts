@@ -2441,7 +2441,7 @@ describe('PlacementRunner', () => {
         expect(warnings.join('\n')).toContain('clients unreadable');
       });
 
-      it('keeps guarding a step whose own cancel may have been sent, and records the try that is accepted', async () => {
+      it('keeps guarding a step whose own cancel may have been sent, and records each try that may have been sent', async () => {
         let calls = 0;
         port.cancelSlotMigrations = async (_connectionId, source) => {
           port.cancels.push(source.id);
@@ -2465,8 +2465,90 @@ describe('PlacementRunner', () => {
         expect(
           audits
             .filter((each) => each.action === 'placement.action.abort')
-            .map((each) => each.details?.outcome),
-        ).toEqual(['refused', 'cancelling']);
+            .map((each) => [each.details?.outcome, each.details?.message]),
+        ).toEqual([
+          ['refused', 'The connection was lost.'],
+          ['refused', 'No reply within 2 seconds.'],
+          ['cancelling', undefined],
+        ]);
+      });
+
+      it('records every guard cancel try that may have been sent', async () => {
+        port.cancelSlotMigrations = async (_connectionId, source) => {
+          port.cancels.push(source.id);
+          return { status: 'maybe_sent', message: 'No reply within 2 seconds.' };
+        };
+        port.pings.set('t1', 200);
+
+        await guardFor(21);
+
+        expect(port.cancels).toEqual(['src', 'src', 'src']);
+        expect(
+          audits
+            .filter((each) => each.action === 'placement.action.abort')
+            .map((each) => [each.statusCode, each.details?.outcome]),
+        ).toEqual([
+          [502, 'refused'],
+          [502, 'refused'],
+          [502, 'refused'],
+        ]);
+      });
+
+      it('ends the step cancelled when a guard cancel that got no answer did land', async () => {
+        port.cancelSlotMigrations = async (_connectionId, source) => {
+          port.cancels.push(source.id);
+          return { status: 'maybe_sent', message: 'No reply within 2 seconds.' };
+        };
+        port.pings.set('t1', 200);
+
+        await guardFor(6);
+        expect(port.cancels).toEqual(['src']);
+        let stored = await store.getPlacementAction('action-1');
+        expect(stored?.steps[0].cancelAcceptedAt).toBeNull();
+        expect(stored?.steps[0].cancelMaybeSentAt).toEqual(expect.any(Number));
+
+        port.report = {
+          jobViews: [],
+          finishedJobs: [],
+          failed: [{ jobName: 'job-1', message: 'Import cancelled by the source.' }],
+        };
+        now += 1_000;
+        await one.followRuns('seed-a');
+
+        stored = await store.getPlacementAction('action-1');
+        expect(stored?.steps[0]).toMatchObject({ state: 'cancelled' });
+        expect(stored?.action).toMatchObject({ state: 'aborted', message: SLOW_T1 });
+      });
+
+      it('stops following from its own read once a guard cancel got no answer', async () => {
+        port.cancelSlotMigrations = async (_connectionId, source) => {
+          port.cancels.push(source.id);
+          return { status: 'maybe_sent', message: 'No reply within 2 seconds.' };
+        };
+        port.pings.set('t1', 200);
+        expect(one.followsWithOwnRead('seed-a')).toBe(true);
+
+        await guardFor(6);
+
+        expect(port.cancels).toEqual(['src']);
+        expect(one.followsWithOwnRead('seed-a')).toBe(false);
+      });
+
+      it('reads the nodes afresh on a poll after a guard cancel that got no answer', async () => {
+        port.cancelSlotMigrations = async (_connectionId, source) => {
+          port.cancels.push(source.id);
+          return { status: 'maybe_sent', message: 'No reply within 2 seconds.' };
+        };
+        port.pings.set('t1', 200);
+        await guardFor(6);
+        const stale = port.nodes.map((each) => ({ ...each, slots: [...each.slots] }));
+        finishStep('t1', [[0, 9]]);
+
+        now += 1_000;
+        await one.followOnPoll('seed-a', { report: empty(), nodes: stale });
+
+        const stored = await store.getPlacementAction('action-1');
+        expect(stored?.steps[0]).toMatchObject({ state: 'done' });
       });
 
       it('keeps backing off a refused cancel through a round the full pool left blind', async () => {
@@ -2713,21 +2795,48 @@ describe('PlacementRunner', () => {
         ]);
       });
 
-      it('records the first try of a trip whose cancel is blocked', async () => {
+      it('reads the policy of each round through the guard reader the gate was given', async () => {
+        const read: string[] = [];
+        one.setGate(
+          async () => ({ allowed: true, blockers: [], warnings: [] }),
+          async () => {
+            read.push('gate');
+            return storedPolicy({ abortLatencyMs: 300 });
+          },
+          async () => {
+            read.push('guard');
+            return storedPolicy({ abortLatencyMs: 100 });
+          },
+        );
+        port.pings.set('t1', 200);
+
+        await guardFor(6);
+
+        expect(read).toEqual(['guard', 'guard', 'guard', 'guard', 'guard', 'guard']);
+        expect(port.cancels).toEqual(['src']);
+      });
+
+      it('writes no abort row for a trip whose cancel is blocked, as Cancel does', async () => {
         port.cancelBlocker = () => 'no_sign_in' as never;
         port.pings.set('t1', 200);
 
         await guardFor(6);
 
         expect(port.cancels).toEqual([]);
-        expect(audits.filter((each) => each.action === 'placement.action.abort')).toEqual([
-          expect.objectContaining({
-            actor: SYSTEM_PLACEMENT_ACTOR,
-            statusCode: 403,
-            targetId: 'action-1',
-            details: expect.objectContaining({ step: 0, outcome: 'blocked' }),
-          }),
-        ]);
+        expect(port.tripped).toHaveLength(1);
+        expect(audits.filter((each) => each.action === 'placement.action.abort')).toEqual([]);
+      });
+
+      it('writes no abort row for a trip whose step is no longer running, as Cancel does', async () => {
+        jest
+          .spyOn(one as unknown as { cancelRunning: () => Promise<unknown> }, 'cancelRunning')
+          .mockResolvedValue({ status: 'not_running' });
+        port.pings.set('t1', 200);
+
+        await guardFor(6);
+
+        expect(port.tripped).toHaveLength(1);
+        expect(audits.filter((each) => each.action === 'placement.action.abort')).toEqual([]);
       });
 
       it('sends no cancel when a job it did not start touches the source and leaves the action aborted_pending', async () => {
