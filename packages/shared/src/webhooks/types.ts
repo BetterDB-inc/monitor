@@ -39,6 +39,7 @@ export enum WebhookEventType {
   MONITOR_SESSION_SKIPPED = 'monitor.session.skipped',
   MONITOR_TRIGGER_CREATED = 'monitor.trigger.created',
   RETRY_AMPLIFICATION_DETECTED = 'retry_amplification.detected',
+  PLACEMENT_ACTION_STOPPED = 'placement.action.stopped',
   PLACEMENT_ACTION_STARTED = 'placement.action.started',
   PLACEMENT_ACTION_PROPOSED = 'placement.action.proposed',
 }
@@ -86,6 +87,7 @@ export const PRO_EVENTS: WebhookEventType[] = [
   WebhookEventType.MONITOR_TRIGGER_CREATED,
   WebhookEventType.CVE_CRITICAL_DETECTED,
   WebhookEventType.RETRY_AMPLIFICATION_DETECTED,
+  WebhookEventType.PLACEMENT_ACTION_STOPPED,
   WebhookEventType.PLACEMENT_ACTION_STARTED,
   WebhookEventType.PLACEMENT_ACTION_PROPOSED,
 ];
@@ -114,6 +116,7 @@ import type {
   PlacementActionKind,
   PlacementApprover,
   PlacementMode,
+  PlacementStepState,
 } from '../types/placement.types';
 export { Tier };
 
@@ -155,6 +158,7 @@ export const WEBHOOK_EVENT_TIERS: Record<WebhookEventType, Tier> = {
   [WebhookEventType.DATA_LOSS_DETECTED]: Tier.pro,
   [WebhookEventType.LATENCY_REGRESSION_DETECTED]: Tier.pro,
   [WebhookEventType.RETRY_AMPLIFICATION_DETECTED]: Tier.pro,
+  [WebhookEventType.PLACEMENT_ACTION_STOPPED]: Tier.pro,
   [WebhookEventType.PLACEMENT_ACTION_STARTED]: Tier.pro,
   [WebhookEventType.PLACEMENT_ACTION_PROPOSED]: Tier.pro,
   [WebhookEventType.INFERENCE_SLA_BREACH]: Tier.pro,
@@ -469,6 +473,38 @@ export interface PlacementActionProposedData {
 }
 
 /**
+ * A slot move that sent at least one step and then ended without finishing:
+ * a step failed or the server refused it (`failed`), an admin cancelled it
+ * (`aborted`), or a later step could not be sent in time (`expired`). Each
+ * target lists its step's state, so `slotsMoved` (steps that finished) tells
+ * how far the cluster got.
+ */
+export interface PlacementActionStoppedData {
+  actionId: string;
+  kind: PlacementActionKind;
+  mode: PlacementMode;
+  approvedBy: PlacementApprover['source'] | null;
+  state: 'failed' | 'aborted' | 'expired';
+  reason: string | null;
+  sourceShardId: string;
+  moves: Array<{
+    targetShardId: string;
+    targetAddr: string;
+    slots: number;
+    state: PlacementStepState;
+    message?: string;
+  }>;
+  slots: number;
+  slotsMoved: number;
+  message: string;
+  startedAt: number | null;
+  timestamp: number;
+  instance: WebhookInstanceInfo;
+  connectionId?: string;
+  node?: ServedClusterNodeRef;
+}
+
+/**
  * PRO tier webhook events service interface
  * Implemented by proprietary/webhook-pro/webhook-events-pro.service.ts
  */
@@ -604,6 +640,8 @@ export interface IWebhookEventsProService {
   dispatchLatencyRegressionDetected(data: LatencyRegressionDetectedData): Promise<void>;
 
   dispatchRetryAmplificationDetected(data: RetryAmplificationDetectedData): Promise<void>;
+
+  dispatchPlacementActionStopped(data: PlacementActionStoppedData): Promise<void>;
 
   dispatchPlacementActionStarted(data: PlacementActionStartedData): Promise<void>;
 

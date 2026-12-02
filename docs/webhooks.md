@@ -87,6 +87,7 @@ Advanced monitoring events for anomaly detection and performance tracking:
 | `retry_amplification.detected` | Retry amplification detected | Load per client keeps rising, or steps up and holds, together with error replies or connection churn while the client count stays flat |
 | `placement.action.proposed` | Slot move proposed | A cluster in Approve mode proposes a slot move for an admin to approve |
 | `placement.action.started` | Slot move started | The first step of a slot move started from this monitor is sent |
+| `placement.action.stopped` | Slot move stopped before it finished | A slot move that sent a `placement.action.started` failed, was cancelled or expired, so some of its slots may not have moved |
 
 ### Enterprise Tier
 
@@ -270,7 +271,7 @@ Which alerts carry it:
 | `failover.started`, `failover.completed` | The node that changed role, with the role it changed to |
 | `data.loss.detected` | The node that was read |
 | `retry_amplification.detected` | The primary the finding was read on |
-| `placement.action.started` | The hot shard the action moves slots off |
+| `placement.action.started`, `placement.action.stopped` | The hot shard the action moves slots off |
 | `replication.divergence`, `replication.recovered` | The replica in `replica`, not the primary in `instance`. `replication.recovered` names the node stored on the divergence event it closes, so both name the same node and role when the replica's address was reused or its role changed in between. This holds while BetterDB still has that event in memory (the recent events and incidents of the connection) and for an event a restart left open. For an older event it names the node at the replica's address in the current cluster view, with `role` `unknown` when that view is old |
 
 `node` is left out on a standalone or Sentinel connection, and when the node cannot be found in the cluster view. `replication.lag`, `cluster.failover`, `cluster.demoted.writes` and `cluster.bus.corruption` do not carry it yet.
@@ -768,6 +769,42 @@ Fires when the first step of a slot move started from this monitor is sent. A mo
   "slots": 22,
   "message": "Moving 22 slots off 10.0.0.1:6379 in 2 steps: 10 to 10.0.0.2:6379, 12 to 10.0.0.3:6379.",
   "timestamp": 1735689600000,
+  "instance": { "host": "valkey.example.com", "port": 6379 }
+}
+```
+
+#### placement.action.stopped (Pro)
+
+Fires when a slot move that sent `placement.action.started` ends without finishing every step, so the cluster may be left with only some of the slots moved. `state` says how it ended:
+
+- `failed`: a step failed, the server refused a later step, the monitor could not find the step's job, or the connection was removed.
+- `aborted`: an admin cancelled it.
+- `expired`: the action ran out of time before any step finished.
+
+`reason` is the action's message. `moves` lists every step in order, with its target, its slots and the state it ended in: `done` moved, `failed` failed, `cancelled` was cancelled or never sent, and `running` was still running when the action ended (when its connection was removed), so its slots may still move; `CLUSTER GETSLOTMIGRATIONS` on the hot shard tells. A failed step's `message` is the server's or the job's text. `slotsMoved` sums the `done` steps and is also `value`; `slots` is what the plan meant to move. A move whose first step never ran sends neither webhook, as the start already answered with why.
+
+It is sent once per action, by the monitor whose write ended it, also when several monitors share the storage. A move that ran out of time with some steps done is verified instead of expiring, and its end is not sent here.
+
+```json
+{
+  "metricType": "placement_action",
+  "value": 10,
+  "actionId": "5b0f2c1e-8a4d-4c55-9f0e-1d2a3b4c5d6e",
+  "kind": "spread",
+  "mode": "approve",
+  "approvedBy": "ui",
+  "state": "failed",
+  "reason": "ERR Target node is busy",
+  "sourceShardId": "8f3c1d5e0a7b6c4d2e1f0a9b8c7d6e5f4a3b2c1d",
+  "moves": [
+    { "targetShardId": "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b", "targetAddr": "10.0.0.2:6379", "slots": 10, "state": "done" },
+    { "targetShardId": "2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c", "targetAddr": "10.0.0.3:6379", "slots": 12, "state": "failed", "message": "ERR Target node is busy" }
+  ],
+  "slots": 22,
+  "slotsMoved": 10,
+  "message": "Slot move off 10.0.0.1:6379 failed after moving 10 of 22 slots: 10 to 10.0.0.2:6379 moved, 12 to 10.0.0.3:6379 failed. ERR Target node is busy",
+  "startedAt": 1735689600000,
+  "timestamp": 1735689900000,
   "instance": { "host": "valkey.example.com", "port": 6379 }
 }
 ```

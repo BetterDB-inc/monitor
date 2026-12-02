@@ -79,6 +79,7 @@ const EVENT_LABELS: Record<WebhookEventType, string> = {
   'retry_amplification.detected': 'Retry Amplification Detected',
   'placement.action.proposed': 'Placement Action Proposed',
   'placement.action.started': 'Placement Action Started',
+  'placement.action.stopped': 'Placement Action Stopped',
   'latency.spike': 'Latency Spike',
   'connection.spike': 'Connection Spike',
   'audit.policy.violation': 'Audit Policy Violation',

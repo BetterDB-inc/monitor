@@ -12954,6 +12954,68 @@ export class AnomalyService
     for (const id of ids) await this.resolveAnomalyOutcome(id);
   }
 
+  placementActionStopped(action: PlacementAction, steps: readonly PlacementStep[]): void {
+    if (action.state !== 'failed' && action.state !== 'aborted' && action.state !== 'expired') return;
+    const state = action.state;
+    const base = this.buildConnectionContext(action.connectionId);
+    if (!base) return;
+    const ctx = this.clusterEventContext(base);
+    const plan = action.plan as Partial<RebalancePlan> | null;
+    const sourceAddr = plan?.projection?.find((row) => row.role === 'source')?.nodeAddr;
+    const slotsIn = (ranges: ReadonlyArray<readonly [number, number]>) =>
+      ranges.reduce((total, [start, end]) => total + end - start + 1, 0);
+    const ordered = [...steps].sort((a, b) => a.index - b.index);
+    const moves = ordered.map((step) => ({
+      targetShardId: step.targetShardId,
+      targetAddr: step.targetAddr,
+      slots: slotsIn(step.ranges),
+      state: step.state,
+      ...(step.job?.message ? { message: step.job.message } : {}),
+    }));
+    const slots = moves.reduce((total, move) => total + move.slots, 0);
+    const slotsMoved = moves
+      .filter((move) => move.state === 'done')
+      .reduce((total, move) => total + move.slots, 0);
+    // A step can still run when its action ends (the connection was removed), so
+    // its slots may yet move. A cancelled step that never ran was not sent.
+    const outcomeOf = (step: PlacementStep) => {
+      if (step.state === 'done') return 'moved';
+      if (step.state === 'failed') return 'failed';
+      if (step.state === 'sending' || step.state === 'running') return 'still running';
+      return step.startedAt !== null ? 'cancelled' : 'not sent';
+    };
+    const stepsText = ordered
+      .map((step, index) => `${moves[index].slots} to ${step.targetAddr} ${outcomeOf(step)}`)
+      .join(', ');
+    const verb = { failed: 'failed', aborted: 'was cancelled', expired: 'expired' }[state];
+    const reason = action.message && action.message !== 'Cancelled.' ? ` ${action.message}` : '';
+    const message =
+      `Slot move off ${sourceAddr ?? action.sourceShardId} ${verb} after moving ${slotsMoved} of ${slots} slots: ` +
+      `${stepsText}.${reason}`;
+    this.webhookEventsProService
+      ?.dispatchPlacementActionStopped({
+        actionId: action.id,
+        kind: action.kind,
+        mode: action.modeAtCreation,
+        approvedBy: action.approvedBy?.source ?? null,
+        state,
+        reason: action.message,
+        sourceShardId: action.sourceShardId,
+        moves,
+        slots,
+        slotsMoved,
+        message,
+        startedAt: action.startedAt,
+        timestamp: action.endedAt ?? Date.now(),
+        instance: { host: ctx.host, port: ctx.port },
+        connectionId: ctx.connectionId,
+        ...this.servedNodeOf(ctx.connectionId, { nodeId: action.sourceShardId }),
+      })
+      .catch((err) => {
+        this.logger.error('Failed to dispatch placement.action.stopped webhook', err);
+      });
+  }
+
   private async followRebalanceRunsOnPoll(
     connectionId: string,
     timestamp: number,

@@ -170,6 +170,7 @@ describe('AnomalyService', () => {
       dispatchMetricForecastLimit: jest.fn().mockResolvedValue(undefined),
       dispatchDataLossDetected: jest.fn().mockResolvedValue(undefined),
       dispatchRetryAmplificationDetected: jest.fn().mockResolvedValue(undefined),
+      dispatchPlacementActionStopped: jest.fn().mockResolvedValue(undefined),
       dispatchPlacementActionStarted: jest.fn().mockResolvedValue(undefined),
       dispatchPlacementActionProposed: jest.fn().mockResolvedValue(undefined),
     };
@@ -37602,6 +37603,153 @@ describe('AnomalyService', () => {
       const registry = (service as any).connectionRegistry;
       registry.list.mockReturnValue([{ id: 'conn-1', name: 'Prod', host: '10.0.0.1', port: 6379 }]);
       registry.get.mockReturnValue(dbClient);
+    });
+
+    describe('placement.action.stopped', () => {
+      const stepOf = (over: Partial<PlacementStep>): PlacementStep =>
+        ({
+          index: 0,
+          state: 'done',
+          targetShardId: 'b0000000',
+          targetAddr: '10.0.0.2:6379',
+          ranges: [[0, 9]],
+          job: { state: 'succeeded' },
+          startedAt: 1_000,
+          ...over,
+        }) as PlacementStep;
+      const stopped = () =>
+        (webhookEventsProService.dispatchPlacementActionStopped as jest.Mock).mock.calls.map(
+          ([data]) => data,
+        );
+
+      it('says how far a failed move got, step by step, filed like its start', () => {
+        service.placementActionStopped(
+          action({
+            state: 'failed',
+            message: 'ERR Target node is busy',
+            startedAt: 1_000,
+            endedAt: 5_000,
+          }),
+          [
+            stepOf({
+              index: 1,
+              state: 'failed',
+              targetShardId: 'c0000000',
+              targetAddr: '10.0.0.3:6379',
+              ranges: [[10, 21]],
+              job: { state: 'failed', message: 'ERR Target node is busy' },
+            }),
+            stepOf({}),
+          ],
+        );
+
+        expect(stopped()).toEqual([
+          {
+            actionId: 'action-1',
+            kind: 'spread',
+            mode: 'approve',
+            approvedBy: 'ui',
+            state: 'failed',
+            reason: 'ERR Target node is busy',
+            sourceShardId: 'a0000000',
+            moves: [
+              { targetShardId: 'b0000000', targetAddr: '10.0.0.2:6379', slots: 10, state: 'done' },
+              {
+                targetShardId: 'c0000000',
+                targetAddr: '10.0.0.3:6379',
+                slots: 12,
+                state: 'failed',
+                message: 'ERR Target node is busy',
+              },
+            ],
+            slots: 22,
+            slotsMoved: 10,
+            message:
+              'Slot move off 10.0.0.1:6379 failed after moving 10 of 22 slots: 10 to 10.0.0.2:6379 moved, 12 to 10.0.0.3:6379 failed. ERR Target node is busy',
+            startedAt: 1_000,
+            timestamp: 5_000,
+            instance: { host: '10.0.0.1', port: 6379 },
+            connectionId: 'conn-1',
+          },
+        ]);
+        expect(anomalyWebhookSink.dispatchAnomalyWebhook).not.toHaveBeenCalled();
+      });
+
+      it('tells a step that was cancelled while it ran from one that was never sent', () => {
+        service.placementActionStopped(
+          action({ state: 'aborted', message: 'Cancelled.', endedAt: 5_000 }),
+          [
+            stepOf({}),
+            stepOf({
+              index: 1,
+              state: 'cancelled',
+              targetShardId: 'c0000000',
+              targetAddr: '10.0.0.3:6379',
+              ranges: [[10, 21]],
+              startedAt: null,
+              job: { state: 'cancelled', message: 'Not sent: the action was cancelled.' },
+            }),
+          ],
+        );
+        service.placementActionStopped(
+          action({ id: 'action-2', state: 'aborted', message: 'Cancelled.', endedAt: 6_000 }),
+          [stepOf({ state: 'cancelled', job: { state: 'cancelled' } })],
+        );
+
+        expect(stopped().map((data) => [data.state, data.slotsMoved, data.message])).toEqual([
+          [
+            'aborted',
+            10,
+            'Slot move off 10.0.0.1:6379 was cancelled after moving 10 of 22 slots: 10 to 10.0.0.2:6379 moved, 12 to 10.0.0.3:6379 not sent.',
+          ],
+          [
+            'aborted',
+            0,
+            'Slot move off 10.0.0.1:6379 was cancelled after moving 0 of 10 slots: 10 to 10.0.0.2:6379 cancelled.',
+          ],
+        ]);
+      });
+
+      it('says a step that still ran when its connection was removed may still move', () => {
+        service.placementActionStopped(
+          action({
+            state: 'failed',
+            message: 'The connection was removed while this action was open.',
+            endedAt: 5_000,
+          }),
+          [
+            stepOf({ state: 'running', job: { state: 'running', jobName: 'job-1' } }),
+            stepOf({
+              index: 1,
+              state: 'cancelled',
+              targetShardId: 'c0000000',
+              targetAddr: '10.0.0.3:6379',
+              ranges: [[10, 21]],
+              startedAt: null,
+              job: { state: 'cancelled' },
+            }),
+          ],
+        );
+
+        expect(stopped()[0].message).toBe(
+          'Slot move off 10.0.0.1:6379 failed after moving 0 of 22 slots: 10 to 10.0.0.2:6379 still running, 12 to 10.0.0.3:6379 not sent. The connection was removed while this action was open.',
+        );
+      });
+
+      it('sends nothing for an action that is still open or ended well', () => {
+        for (const state of ['running', 'verifying', 'succeeded'] as const) {
+          service.placementActionStopped(action({ state }), [stepOf({})]);
+        }
+        expect(stopped()).toEqual([]);
+      });
+
+      it('sends nothing when the connection is gone', () => {
+        (service as any).connectionRegistry.list.mockReturnValue([]);
+        service.placementActionStopped(action({ state: 'failed', connectionId: 'gone' }), [
+          stepOf({}),
+        ]);
+        expect(stopped()).toEqual([]);
+      });
     });
 
     it('raises an INFO placement_action event naming the moves and sends placement.action.started instead of anomaly.detected', async () => {
