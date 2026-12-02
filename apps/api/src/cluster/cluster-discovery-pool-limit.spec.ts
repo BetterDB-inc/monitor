@@ -130,14 +130,14 @@ describe('ClusterDiscoveryService node client limit', () => {
     expect(openClients()).toBe(POOL_LIMIT);
   });
 
-  it('answers no reply, without a new client, while the full pool has no client to close', async () => {
+  it('answers no slot, without a new client, while the full pool has no client to close', async () => {
     jest.spyOn(Date, 'now').mockReturnValue(START);
     await Promise.all(
       nodes.slice(0, POOL_LIMIT).map((node) => service.getNodeConnection(node.id, 'seed')),
     );
     const created = createdClients();
 
-    expect(await service.pingNodeAlone(spare.id, 'seed', 500)).toBeNull();
+    expect(await service.pingNodeAlone(spare.id, 'seed', 500)).toBe('no_slot');
 
     expect(createdClients()).toBe(created);
     expect(openClients()).toBe(POOL_LIMIT);

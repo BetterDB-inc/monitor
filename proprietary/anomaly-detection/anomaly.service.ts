@@ -7924,7 +7924,7 @@ export class AnomalyService
     connectionId: string,
     nodeId: string,
     timeoutMs: number,
-  ): Promise<number | null | 'unlisted'> {
+  ): Promise<number | null | 'unlisted' | 'no_slot'> {
     const discovery = this.clusterDiscovery;
     if (!discovery) return null;
     return discovery.pingNodeAlone(nodeId, connectionId, timeoutMs);

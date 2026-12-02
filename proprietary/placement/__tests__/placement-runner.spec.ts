@@ -96,7 +96,7 @@ class FakePort implements SlotMovePort {
   raised: Array<{ connectionId: string; actionId: string; step: number }> = [];
   resolved: string[][] = [];
   endedActions: string[] = [];
-  pings = new Map<string, number | null | 'unlisted'>();
+  pings = new Map<string, number | null | 'unlisted' | 'no_slot'>();
   pinged: string[] = [];
   kept: Array<Array<{ connectionId: string; nodeId: string }>> = [];
   tripped: Array<{ connectionId: string; actionId: string; message: string }> = [];
@@ -1549,6 +1549,52 @@ describe('PlacementRunner', () => {
       expect(port.tripped.map((each) => each.message)).toEqual([
         'PING to node t1 failed for 5 seconds: the node is no longer listed in the cluster.',
       ]);
+    });
+
+    it('does not trip while a full pool leaves it no PING client, and logs once a minute that it cannot see', async () => {
+      for (const node of ['src', 't1', 't1-replica']) port.pings.set(node, 'no_slot');
+
+      await guardFor(62);
+
+      expect(port.cancels).toEqual([]);
+      expect(port.tripped).toEqual([]);
+      expect(warnings.filter((each) => each.includes('connection pool is full'))).toEqual([
+        'The placement guard could not PING 3 nodes: the node connection pool is full, so it cannot see them.',
+        'The placement guard could not PING 3 nodes: the node connection pool is full, so it cannot see them.',
+      ]);
+    });
+
+    it('trips as usual once the pool has room again and a node is slow', async () => {
+      port.pings.set('t1', 'no_slot');
+      await guardFor(4);
+
+      port.pings.set('t1', 100);
+      await guardFor(6);
+
+      expect(port.cancels).toEqual(['src']);
+      expect(port.tripped.map((each) => each.message)).toEqual([
+        'PING to node t1 took over 90 ms for 5 seconds.',
+      ]);
+    });
+
+    it('releases its PING clients when the last step ends while a round waits on its PINGs', async () => {
+      let release = () => {};
+      const held = new Promise<void>((resolve) => (release = resolve));
+      const ping = port.pingNode.bind(port);
+      port.pingNode = async (connectionId: string, nodeId: string) => {
+        await held;
+        return ping(connectionId, nodeId);
+      };
+      const round = one.guard();
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(await one.cancelSource('seed-a', 'src', ACTOR)).toMatchObject({
+        status: 'cancelling',
+      });
+      release();
+      await round;
+
+      expect(port.kept.at(-1)).toEqual([]);
     });
 
     it('trips on a replica of the target that stops answering', async () => {
