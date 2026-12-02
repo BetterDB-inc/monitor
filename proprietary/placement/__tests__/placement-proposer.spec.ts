@@ -794,31 +794,6 @@ describe('PlacementProposer', () => {
     });
   });
 
-  it('owns a proposal stored before proposedBy when its loadBefore names this monitor', async () => {
-    const t = setup();
-    await t.proposer.proposeFor('seed');
-    const stored = (await t.store.getPlacementAction('p1'))!;
-    await t.store.createPlacementAction(
-      {
-        ...stored.action,
-        id: 'legacy',
-        sourceShardId: 'src2',
-        proposedBy: null,
-        loadBefore: { monitorId: 'monitor-1' },
-      },
-      [],
-    );
-
-    t.noPlans.set('src2', 'cluster_hot');
-    t.advance(30_000);
-    await t.proposer.proposeFor('seed');
-
-    expect((await t.store.getPlacementAction('legacy'))?.action).toMatchObject({
-      state: 'expired',
-      message: PLACEMENT_PROPOSAL_ENDED.no_plan,
-    });
-  });
-
   it.each(['settling', 'migration_running', 'unhealthy_node', 'policy_unreadable'] as const)(
     'keeps its proposal while the source holds a %s no-plan verdict',
     async (reason) => {

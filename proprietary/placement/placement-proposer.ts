@@ -22,6 +22,7 @@ import {
 import { hotShardRatio } from '../anomaly-detection/hot-shard-detector';
 import { median } from '../latency-regression/regression-detector';
 import { pickMoves } from '../anomaly-detection/slot-rebalance-run';
+import { slotRangesOverlap } from '../anomaly-detection/topology-divergence';
 import {
   PLACEMENT_PROPOSAL_PLAN_CHANGED,
   PLACEMENT_PROPOSAL_POLICY_CHANGED,
@@ -29,7 +30,6 @@ import {
   PLACEMENT_PROPOSAL_UNMATCHED,
   stepsOf,
 } from './placement-steps';
-import { monitorOfLoadBefore } from './placement-guard';
 
 export interface PlacementProposalPolicy {
   mode: PlacementMode;
@@ -90,11 +90,6 @@ const useOf = (steps: PlacementStep[]) => ({
 export const plannedMovesOf = (action: PlacementAction): RebalancePlan['moves'] =>
   (action.plan as Partial<RebalancePlan> | null)?.moves ?? [];
 
-const rangesMeet = (
-  ours: ReadonlyArray<readonly [number, number]>,
-  theirs: ReadonlyArray<readonly [number, number]>,
-) => ours.some(([start, end]) => theirs.some(([from, to]) => start <= to && from <= end));
-
 function excludes(
   plan: Pick<RebalancePlan, 'sourceShardId' | 'moves'>,
   settings: PlacementSettings,
@@ -112,7 +107,8 @@ function sharesMoves(plan: RebalancePlan, action: PlacementAction): boolean {
   const theirs = plannedMovesOf(action);
   return plan.moves.some((ours) =>
     theirs.some(
-      (move) => move.targetShardId === ours.targetShardId && rangesMeet(ours.ranges, move.ranges),
+      (move) =>
+        move.targetShardId === ours.targetShardId && slotRangesOverlap(ours.ranges, move.ranges),
     ),
   );
 }
@@ -195,8 +191,7 @@ export class PlacementProposer {
   }
 
   private owns(action: PlacementAction): boolean {
-    const legacy = action.state === 'proposed' ? monitorOfLoadBefore(action.loadBefore) : null;
-    return (action.proposedBy ?? legacy) === this.monitorId;
+    return action.proposedBy === this.monitorId;
   }
 
   async tick(): Promise<void> {
