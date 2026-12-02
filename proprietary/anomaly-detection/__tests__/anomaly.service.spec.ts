@@ -4990,6 +4990,48 @@ describe('AnomalyService', () => {
             expect(service.cancelBlocker('conn-a')).toBeNull();
           });
 
+          it('reads each node\'s memory in the same INFO call, for the target memory check', async () => {
+            const reply = (used: number, max: number | null) =>
+              `# Persistence\r\nrdb_bgsave_in_progress:0\r\naof_rewrite_in_progress:0\r\n` +
+              `# Replication\r\nrole:master\r\nconnected_slaves:0\r\n` +
+              `# Memory\r\nused_memory:${used}\r\n` +
+              (max === null ? '' : `maxmemory:${max}\r\n`);
+            const { clients, discovery } = dialMemory({
+              a0000000: reply(3_000, 4_000),
+              b0000000: reply(1_000, null),
+            });
+            for (const client of Object.values(clients)) {
+              (client as unknown as { ping: jest.Mock }).ping = jest.fn(async () => 'PONG');
+            }
+            (discovery as any).discoverNodesIsolated = jest.fn(async () =>
+              IDS.map((id, i) => ({
+                id,
+                address: ADDRS[i],
+                role: 'master',
+                state: 'healthy',
+                flags: ['master'],
+                slots: [],
+                configEpoch: i + 1,
+              })),
+            );
+            (service as any).connectionRegistry.get.mockReturnValue({
+              getClusterInfo: jest.fn(async () => ({ cluster_state: 'ok' })),
+            });
+
+            const facts = await service.readPlacementNodeFacts('conn-a', ['a0000000', 'b0000000']);
+
+            expect(clients.a0000000.info).toHaveBeenCalledTimes(1);
+            expect(clients.a0000000.info).toHaveBeenCalledWith('persistence', 'replication', 'memory');
+            expect(facts.memory).toEqual({
+              a0000000: { usedBytes: 3_000, maxBytes: 4_000 },
+              b0000000: null,
+            });
+            expect(facts.persistence).toEqual({
+              a0000000: { forkRunning: false },
+              b0000000: { forkRunning: false },
+            });
+          });
+
           it('reads the placement facts of the shards it is asked about', async () => {
             const section = (bgsave: number) =>
               `# Persistence\r\nrdb_bgsave_in_progress:${bgsave}\r\naof_rewrite_in_progress:0\r\n` +

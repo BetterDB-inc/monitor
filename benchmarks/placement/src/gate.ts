@@ -51,6 +51,8 @@ export interface GateWorld {
   jobsUsed: number;
   unreadable: Set<keyof PlacementFactsPort>;
   firedAt: number | null;
+  memory: Map<string, { usedBytes: number; maxBytes: number }>;
+  moveBytes: number;
 }
 
 export function quietWorld(): GateWorld {
@@ -68,6 +70,8 @@ export function quietWorld(): GateWorld {
     jobsUsed: 0,
     unreadable: new Set(),
     firedAt: GATE_FIRED_AT,
+    memory: new Map(),
+    moveBytes: 0,
   };
 }
 
@@ -110,7 +114,10 @@ function portOf(world: GateWorld): PlacementFactsPort {
         replication: {},
         pingP50Ms: {},
       };
+      const memory: NonNullable<PlacementNodeFacts['memory']> = {};
+      facts.memory = memory;
       for (const node of read) {
+        memory[node.id] = world.memory.get(node.id) ?? null;
         facts.persistence[node.id] = { forkRunning: world.forks.has(node.id) };
         facts.pingP50Ms[node.id] = world.pings.has(node.id)
           ? (world.pings.get(node.id) ?? null)
@@ -146,7 +153,7 @@ export async function judgeGate(
       sourceShardId: 's1',
       targetShardIds: ['t1'],
       moveCount: 1,
-      moveBytes: 0,
+      moveBytes: world.moveBytes,
       sourceTriggerFiredAt: world.firedAt,
       quarantinedShardIds: [],
       churnSlots: null,

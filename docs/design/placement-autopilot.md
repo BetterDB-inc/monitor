@@ -117,6 +117,7 @@ Blocked means no migration job starts (acceptance criterion 4).
 | `excluded` | Policy | The source shard is excluded |
 | `cooldown` / `no_return` | `placement_actions` history (phase 3) | Per slot. The planner drops those slots; it blocks only when nothing is left |
 | `quarantined` | A source shard whose action was rolled back in the last 24 h | Auto only. Approve shows it |
+| `target_memory` | The target primary's `INFO memory`, read with `INFO persistence`: `used_memory` plus the step's estimated bytes over `maxmemory` blocks, over 80% of it warns (the planner's `target_memory` share). The planner's warning is made once, at plan time; steps run minutes apart, so each step checks again | Per step, target primary. A plan counts no bytes, so it waits only for a target already full. Not for a rollback |
 | `outside_window` | Policy | Auto only |
 | `coverage` | A node of the source or target has no connection (`collected: false`) | Auto only; Approve warns, naming the nodes (below) |
 | `unknown` | Any read above failed or timed out, including a fresh stand-in | Blocked: a blocker we can't read is a blocker |

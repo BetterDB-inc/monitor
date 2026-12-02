@@ -4,6 +4,7 @@ import {
   type PlacementGateIncident,
   type PlacementGateNode,
   type PlacementGateSignal,
+  type PlacementNodeMemory,
 } from './placement-gate';
 
 export const PLACEMENT_GATE_EVENT_TYPES: readonly string[] = [
@@ -38,6 +39,7 @@ export interface PlacementNodeFacts {
   persistence: PlacementGateFacts['persistence'];
   replication: PlacementGateFacts['replication'];
   pingP50Ms: PlacementGateFacts['pingP50Ms'];
+  memory?: PlacementGateFacts['memory'];
 }
 
 export interface PlacementIncidentsRead {
@@ -165,6 +167,14 @@ export function forkOf(
   };
 }
 
+export function memoryOf(memory: Record<string, string> | undefined): PlacementNodeMemory | null {
+  if (memory?.used_memory === undefined || memory.maxmemory === undefined) return null;
+  const usedBytes = Number(memory.used_memory);
+  const maxBytes = Number(memory.maxmemory);
+  if (!Number.isFinite(usedBytes) || !Number.isFinite(maxBytes)) return null;
+  return { usedBytes, maxBytes };
+}
+
 export function replicasInSyncOf(
   replication: Record<string, string> | undefined,
   listedReplicas: number,
@@ -290,6 +300,7 @@ export function placementGateFactsOf(
     persistence: nodeFacts?.persistence ?? {},
     replication: nodeFacts?.replication ?? {},
     pingP50Ms: nodeFacts?.pingP50Ms ?? {},
+    memory: nodeFacts?.memory ?? {},
     unreadable: [...unreadable],
   };
 }

@@ -189,6 +189,7 @@ export type PlacementBlockerKind =
   | 'fork'
   | 'replication_divergence'
   | 'latency'
+  | 'target_memory'
   | 'incident'
   | 'excluded'
   | 'cooldown'

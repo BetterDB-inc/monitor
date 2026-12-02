@@ -7,6 +7,7 @@ import type {
   PlacementMaintenanceWindow,
   PlacementSettings,
 } from '@betterdb/shared';
+import { DEFAULT_REBALANCE_POLICY } from '../anomaly-detection/rebalance-planner';
 
 export const PLACEMENT_LATENCY_FLOOR_MS = 50;
 export const PLACEMENT_EPOCH_WINDOW_MS = 5 * 60_000;
@@ -20,6 +21,9 @@ const MIB = 1024 ** 2;
 
 const sizeText = (bytes: number) =>
   bytes >= MIB ? `${Math.round(bytes / MIB)} MiB` : `${Math.round(bytes)} bytes`;
+
+/** The share of `maxmemory` past which the planner warns `target_memory`; the gate warns at the same share. */
+export const PLACEMENT_TARGET_MEMORY_SHARE = DEFAULT_REBALANCE_POLICY.targetMemoryShare;
 
 export function placementMoveTooBig(
   bytes: number,
@@ -67,6 +71,12 @@ export interface PlacementGateIncident {
   signals: PlacementGateSignal[];
 }
 
+/** `used_memory` and `maxmemory` from a node's `INFO memory`; `maxBytes` 0 means no limit. */
+export interface PlacementNodeMemory {
+  usedBytes: number;
+  maxBytes: number;
+}
+
 export interface PlacementGateMove {
   nodeId: string;
   sentAt: number;
@@ -82,6 +92,11 @@ export interface PlacementGateFacts {
   persistence: Record<string, { forkRunning: boolean } | null>;
   replication: Record<string, { replicasInSync: boolean } | null>;
   pingP50Ms: Record<string, number | null>;
+  /**
+   * `INFO memory` of each node read, by node id. Optional so that facts built
+   * without it (older callers, tests) skip the memory check.
+   */
+  memory?: Record<string, PlacementNodeMemory | null>;
   budget: { jobsUsed: number; bytesUsed: number };
   paused: boolean;
   supported: boolean;
@@ -188,6 +203,7 @@ export function placementGate(
     scope: PlacementBlockerScope,
     detail: string,
     nodeId?: string,
+    asWarning = false,
   ) => {
     const blocker: PlacementBlocker = nodeId
       ? { kind, scope, nodeId, detail }
@@ -196,7 +212,9 @@ export function placementGate(
       if (!ROLLBACK_KINDS.has(kind) || (kind === 'latency' && scope === 'source')) return;
     }
     const list =
-      WARNING_ONLY.has(kind) || (AUTO_ONLY.has(kind) && purpose !== 'auto') ? warnings : blockers;
+      asWarning || WARNING_ONLY.has(kind) || (AUTO_ONLY.has(kind) && purpose !== 'auto')
+        ? warnings
+        : blockers;
     if (!list.some((each) => sameBlocker(each, blocker))) list.push(blocker);
   };
 
@@ -279,6 +297,35 @@ export function placementGate(
     }
   }
 
+  // The planner warns `target_memory` once, when it makes the plan. A run sends its
+  // steps minutes apart, and the estimate of the earlier ones can be wrong (big
+  // keys), so each step reads the target primary's memory again. Bytes it would
+  // copy are this move's estimate when it has one target (a step); a whole plan
+  // counts none, so a plan only waits for a target that is already full.
+  const judgeTargetMemory = (primary: PlacementGateNode, shardId: string) => {
+    const memory = facts.memory?.[shardId];
+    if (!memory || memory.maxBytes <= 0) return;
+    const incoming = facts.targetShardIds.length === 1 ? Math.max(0, facts.moveBytes) : 0;
+    const after = memory.usedBytes + incoming;
+    const moving = incoming > 0 ? ` and about ${sizeText(incoming)} moving in` : '';
+    if (after > memory.maxBytes) {
+      raise(
+        'target_memory',
+        'target',
+        `${primary.address} would go past its maxmemory: ${sizeText(memory.usedBytes)} used${moving}, over ${sizeText(memory.maxBytes)}.`,
+        shardId,
+      );
+    } else if (after > PLACEMENT_TARGET_MEMORY_SHARE * memory.maxBytes) {
+      raise(
+        'target_memory',
+        'target',
+        `${primary.address} would be at ${Math.round((after / memory.maxBytes) * 100)}% of its ${sizeText(memory.maxBytes)} maxmemory: ${sizeText(memory.usedBytes)} used${moving}.`,
+        shardId,
+        true,
+      );
+    }
+  };
+
   const judgeShard = (scope: Exclude<PlacementBlockerScope, 'cluster'>, shardId: string) => {
     const members = facts.nodes.filter((node) => node.shardId === shardId);
     if (!members.some((node) => node.id === shardId && node.role === 'master')) {
@@ -357,6 +404,7 @@ export function placementGate(
         );
       }
     }
+    if (scope === 'target' && primary) judgeTargetMemory(primary, shardId);
     const unwatched = members.filter((node) => !node.collected);
     if (unwatched.length > 0) {
       raise(
