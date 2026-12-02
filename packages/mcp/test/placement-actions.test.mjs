@@ -97,7 +97,7 @@ test('rolls back without a body', async () => {
 for (const [reason, said] of [
   ['ranges_moved', /p1 cannot be rolled back: some of its slots moved again since/],
   ['too_old', /p1 cannot be rolled back: it ended more than 24 hours ago/],
-  ['state', /p1 cannot be rolled back: only a move that succeeded or did not help/],
+  ['state', /p1 cannot be rolled back: only a move that succeeded, did not help, or whose rollback failed or was blocked/],
 ]) {
   test(`explains a rollback refused with ${reason}`, async () => {
     const { api } = apiReturning(new HttpError('Request failed with status 409', 409, { reason }));

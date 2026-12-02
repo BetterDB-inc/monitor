@@ -1,16 +1,17 @@
-import type { PlacementAction, PlacementActionState, PlacementStep } from '@betterdb/shared';
+import {
+  placementRollbackRefusal,
+  placementVerdictOf,
+  type PlacementAction,
+  type PlacementActionState,
+  type PlacementRollbackRefusal,
+  type PlacementStep,
+} from '@betterdb/shared';
 import type { RebalancePlan } from '../anomaly-detection/rebalance-planner';
 import { slotsOf } from './placement-steps';
 
 export const PLACEMENT_QUARANTINE_MS = 24 * 60 * 60_000;
-export const PLACEMENT_ROLLBACK_WINDOW_MS = 24 * 60 * 60_000;
+export { PLACEMENT_ROLLBACK_WINDOW_MS, type PlacementRollbackRefusal } from '@betterdb/shared';
 export const PLACEMENT_ROLLBACK_BLOCKED_MS = 30 * 60_000;
-
-export type PlacementRollbackRefusal = 'state' | 'too_old' | 'ranges_moved';
-
-const ROLLED_BACK_ONE_CLICK = new Set<PlacementActionState>(['succeeded', 'ineffective']);
-
-const RETRYABLE = new Set<PlacementActionState>(['rollback_blocked', 'rollback_failed']);
 
 const QUARANTINING = new Set<PlacementActionState>([
   'ineffective',
@@ -80,6 +81,27 @@ export function rollbackStepsOf(
     });
 }
 
+export function rollbackPlanOf(action: PlacementAction, steps: readonly PlacementStep[]): unknown {
+  const plan = action.plan as RebalancePlan | null;
+  if (!plan) return plan;
+  return {
+    ...plan,
+    moves: steps.map((step) => {
+      const move = plan.moves.find((each) => each.targetShardId === step.sourceNodeId);
+      return {
+        targetShardId: step.sourceNodeId,
+        targetAddr: move?.targetAddr ?? step.sourceNodeId,
+        ranges: step.ranges,
+        slotCount: step.slotsMoved,
+        keyCount: step.keysMoved,
+        cpuUsecPerSecond: step.slotCpuBefore,
+        shareOfShard:
+          move && move.slotCount > 0 ? move.shareOfShard * (step.slotsMoved / move.slotCount) : 0,
+      };
+    }),
+  };
+}
+
 export type MovedSlotsLayout = 'on_targets' | 'moved' | 'back';
 
 export function movedSlotsLayout(
@@ -104,25 +126,14 @@ export function rollbackRefusal(
   now: number,
   previous: PlacementActionState | null = null,
 ): PlacementRollbackRefusal | null {
+  const refused = placementRollbackRefusal(action, previous, now);
+  if (refused) return refused;
   const done = steps.filter((step) => step.state === 'done');
-  if (
-    action.kind === 'rollback' ||
-    (action.rolledBackBy !== null && !(previous !== null && RETRYABLE.has(previous))) ||
-    !ROLLED_BACK_ONE_CLICK.has(action.state) ||
-    done.length === 0
-  ) {
-    return 'state';
-  }
-  if (action.endedAt === null || now - action.endedAt > PLACEMENT_ROLLBACK_WINDOW_MS) {
-    return 'too_old';
-  }
+  if (done.length === 0) return 'state';
   const layout = movedSlotsLayout(done, ownerOf);
   if (layout === 'moved') return 'ranges_moved';
   return layout === 'on_targets' ? null : 'state';
 }
-
-const verdictOf = (action: PlacementAction) =>
-  (action.verdict as { verdict?: string } | null)?.verdict;
 
 export function quarantinedShardIds(actions: readonly PlacementAction[], now: number): string[] {
   const since = now - PLACEMENT_QUARANTINE_MS;
@@ -132,7 +143,8 @@ export function quarantinedShardIds(actions: readonly PlacementAction[], now: nu
       if (action.createdAt >= since) shards.add(action.sourceShardId);
       continue;
     }
-    const flagged = QUARANTINING.has(action.state) || verdictOf(action) === 'worse';
+    const flagged =
+      QUARANTINING.has(action.state) || placementVerdictOf(action)?.verdict === 'worse';
     if (flagged && action.verifiedAt !== null && action.verifiedAt >= since) {
       shards.add(action.sourceShardId);
     }

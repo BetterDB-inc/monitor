@@ -161,6 +161,7 @@ async function setup(options: Setup = {}) {
     reject: jest.fn(),
     cancelAction: jest.fn(),
     rollbackAction: jest.fn(),
+    previewRollback: jest.fn(),
     setProposer: jest.fn(),
     monitorId: 'monitor-1',
     actionOpen: jest.fn(() => false),
@@ -2676,6 +2677,23 @@ describe('PlacementService in Approve mode', () => {
       status: 'not_found',
     });
     expect(runner.rollbackAction).toHaveBeenCalledTimes(1);
+  });
+
+  it('previews the rollback of an action of the cluster only', async () => {
+    const { service, storage, runner } = await approving({ configs: withMember });
+    await propose(storage, { id: 'p1' });
+    await propose(storage, { id: 'p2', connectionId: 'other' });
+    runner.previewRollback.mockResolvedValue({ status: 'ready', plan: { moves: [] } });
+
+    await expect(service.previewRollback('seed', 'p1')).resolves.toEqual({
+      status: 'ready',
+      plan: { moves: [] },
+    });
+    expect(runner.previewRollback).toHaveBeenCalledWith('p1');
+    await expect(service.previewRollback('seed', 'p2')).resolves.toEqual({
+      status: 'not_found',
+    });
+    expect(runner.previewRollback).toHaveBeenCalledTimes(1);
   });
 
   it('lists and reads the actions of the cluster only', async () => {

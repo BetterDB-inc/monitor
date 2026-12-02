@@ -10,7 +10,7 @@ import type {
   PlacementStatus,
   PlacementStep,
 } from '@betterdb/shared';
-import type { RebalanceMove, RebalanceRun } from '../types/anomaly';
+import type { RebalanceMove, RebalancePlan, RebalanceRun } from '../types/anomaly';
 import type { DiscoveredNode } from '../types/cluster';
 
 export type PlacementConfirmedMove = Pick<RebalanceMove, 'targetShardId' | 'ranges'>;
@@ -75,6 +75,11 @@ export const placementApi = {
   cancelAction: (connectionId: string, actionId: string) =>
     fetchApi<RebalanceRun>(`${actionPath(actionId)}/cancel`, {
       method: 'POST',
+      headers: { 'x-connection-id': connectionId },
+    }),
+  previewRollback: (connectionId: string, actionId: string, signal?: AbortSignal) =>
+    fetchApi<{ plan: RebalancePlan }>(`${actionPath(actionId)}/rollback`, {
+      signal,
       headers: { 'x-connection-id': connectionId },
     }),
   rollbackAction: (connectionId: string, actionId: string) =>

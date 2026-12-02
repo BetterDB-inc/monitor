@@ -7,6 +7,7 @@ import {
   type PlacementAction,
   type PlacementActionListParams,
   type PlacementActionView,
+  type PlacementMode,
   type PlacementSettings,
   type PlacementVerdict,
   type PlacementStatus,
@@ -21,6 +22,7 @@ const { api, canMutate } = vi.hoisted(() => ({
     rejectAction: vi.fn(),
     cancelAction: vi.fn(),
     rollbackAction: vi.fn(),
+    previewRollback: vi.fn(),
     pause: vi.fn(),
     resume: vi.fn(),
     clusterNodes: vi.fn(),
@@ -180,7 +182,7 @@ async function show(
   discovered: DiscoveredNode[] = nodes,
   finished: PlacementAction[] = [],
   settings: PlacementSettings = action().settingsSnapshot,
-  approving = true,
+  mode: PlacementMode = 'approve',
 ) {
   api.listActions.mockImplementation(async (_id: string, params: PlacementActionListParams) => ({
     items: params.states?.includes('proposed') ? items : finished,
@@ -190,12 +192,7 @@ async function show(
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={client}>
-      <PlacementActions
-        connectionId="conn-1"
-        pausedAt={pausedAt}
-        settings={settings}
-        approving={approving}
-      />
+      <PlacementActions connectionId="conn-1" pausedAt={pausedAt} settings={settings} mode={mode} />
     </QueryClientProvider>,
   );
   await act(async () => {
@@ -224,6 +221,7 @@ describe('PlacementActions', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     canMutate.mockReturnValue(true);
+    api.previewRollback.mockResolvedValue({ plan });
     vi.useFakeTimers({ toFake: ['Date'], now: new Date(2026, 10, 26, 14, 5) });
   });
 
@@ -579,7 +577,7 @@ describe('PlacementActions', () => {
   });
 
   it('offers no Pause outside Approve mode', async () => {
-    await show([], null, nodes, [], action().settingsSnapshot, false);
+    await show([], null, nodes, [], action().settingsSnapshot, 'recommend');
 
     await waitFor(() => expect(api.listActions).toHaveBeenCalled());
     expect(screen.queryByRole('button', { name: 'Pause slot moves' })).not.toBeInTheDocument();
@@ -718,6 +716,12 @@ describe('PlacementActions', () => {
 
     it('says a move did not help and offers an admin to roll it back', async () => {
       api.rollbackAction.mockResolvedValue({});
+      api.previewRollback.mockResolvedValue({
+        plan: {
+          ...plan,
+          moves: [{ ...plan.moves[0], ranges: [[0, 9]], slotCount: 10 }],
+        },
+      });
       await show([], null, nodes, [
         finished({
           state: 'ineffective',
@@ -735,9 +739,10 @@ describe('PlacementActions', () => {
       expect(dialog).toHaveTextContent(
         'BetterDB moves these slots back to 10.0.0.1:6379. The rollback skips the hourly budget and the cooldown; the other safety checks still apply.',
       );
-      expect(within(dialog).getByRole('list', { name: 'Moves' })).toHaveTextContent(
-        'Move slots 0-99, 200 from 10.0.0.2:6379 back to 10.0.0.1:6379.',
+      expect(await within(dialog).findByRole('list', { name: 'Moves' })).toHaveTextContent(
+        'Move slots 0-9 from 10.0.0.2:6379 back to 10.0.0.1:6379.',
       );
+      expect(api.previewRollback).toHaveBeenCalledWith('conn-1', 'act-3', expect.anything());
       fireEvent.click(within(dialog).getByRole('button', { name: 'Roll back' }));
 
       await waitFor(() => expect(api.rollbackAction).toHaveBeenCalledWith('conn-1', 'act-3'));
@@ -760,6 +765,7 @@ describe('PlacementActions', () => {
         }),
       );
       const dialog = screen.getByRole('dialog');
+      await within(dialog).findByRole('list', { name: 'Moves' });
       fireEvent.click(within(dialog).getByRole('button', { name: 'Roll back' }));
 
       expect(await within(dialog).findByRole('alert')).toHaveTextContent(text);
@@ -780,6 +786,7 @@ describe('PlacementActions', () => {
         }),
       );
       const dialog = screen.getByRole('dialog');
+      await within(dialog).findByRole('list', { name: 'Moves' });
       fireEvent.click(within(dialog).getByRole('button', { name: 'Roll back' }));
 
       expect(await within(dialog).findByRole('alert')).toHaveTextContent(
@@ -816,6 +823,29 @@ describe('PlacementActions', () => {
       expect(within(item).getByRole('button', { name: 'Roll back' })).toBeEnabled();
     });
 
+    it('says why the rollback preview could not be read', async () => {
+      api.previewRollback.mockRejectedValue(
+        new ApiError('Conflict', 409, { reason: 'ranges_moved' }),
+      );
+      await show([], null, nodes, [finished()]);
+
+      fireEvent.click(within(await finishedItem()).getByRole('button', { name: 'Roll back' }));
+      const dialog = screen.getByRole('dialog');
+
+      expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+        'Some of its slots moved again since, so moving them back would undo later moves.',
+      );
+      expect(within(dialog).getByRole('button', { name: 'Roll back' })).toBeDisabled();
+    });
+
+    it('offers no rollback in Observe, which stops one in progress', async () => {
+      await show([], null, nodes, [finished()], action().settingsSnapshot, 'observe');
+
+      const item = await finishedItem();
+      expect(item).toHaveTextContent('Helped as projected');
+      expect(within(item).queryByRole('button', { name: /Roll back/ })).not.toBeInTheDocument();
+    });
+
     it('says a node did not answer PING when its PINGs failed', async () => {
       await show([], null, nodes, [
         finished({
@@ -835,32 +865,45 @@ describe('PlacementActions', () => {
     });
 
     it.each([
-      ['rolled_back', 'Made things worse: rolled back.'],
-      ['rollback_failed', 'Made things worse: the rollback failed. Not sent: the rollback failed.'],
+      ['rolled_back', 'Made things worse: rolled back.', null],
+      [
+        'rollback_failed',
+        'Made things worse: the rollback failed. Not sent: the rollback failed.',
+        'Roll back again',
+      ],
       [
         'rollback_blocked',
         'Made things worse: the rollback was blocked. Not sent: the rollback failed.',
+        'Roll back again',
       ],
-    ] as const)('says how the rollback of a worse move ended as %s', async (state, text) => {
-      await show([], null, nodes, [
-        finished({
-          state,
-          rolledBackBy: 'act-4',
-          message: state === 'rolled_back' ? null : 'Not sent: the rollback failed.',
-          verdict: verdict({
-            verdict: 'worse',
-            worse: [{ nodeId: TARGET, rule: 'ping', value: 80, limit: 50 }],
+    ] as const)(
+      'says how the rollback of a worse move ended as %s',
+      async (state, text, button) => {
+        await show([], null, nodes, [
+          finished({
+            state,
+            rolledBackBy: 'act-4',
+            message: state === 'rolled_back' ? null : 'Not sent: the rollback failed.',
+            verdict: verdict({
+              verdict: 'worse',
+              worse: [{ nodeId: TARGET, rule: 'ping', value: 80, limit: 50 }],
+            }),
           }),
         }),
       ]);
 
-      const item = await finishedItem();
-      expect(item).toHaveTextContent(text);
-      expect(within(item).getByRole('list', { name: 'What got worse' })).toHaveTextContent(
-        '10.0.0.2:6379: PING 80 ms, over 50 ms.',
-      );
-      expect(within(item).queryByRole('button', { name: 'Roll back' })).not.toBeInTheDocument();
-    });
+        const item = await finishedItem();
+        expect(item).toHaveTextContent(text);
+        expect(within(item).getByRole('list', { name: 'What got worse' })).toHaveTextContent(
+          '10.0.0.2:6379: PING 80 ms, over 50 ms.',
+        );
+        expect(
+          within(item)
+            .queryAllByRole('button', { name: /Roll back/ })
+            .map((each) => each.textContent),
+        ).toEqual(button ? [button] : []);
+      },
+    );
 
     it.each([
       ['no_samples', 'Could not be judged: too few node reads in the window.'],
@@ -911,7 +954,7 @@ describe('PlacementActions', () => {
         const original = within(await finishedList()).getAllByRole('listitem')[1];
         expect(original).toHaveTextContent(text);
         expect(original).not.toHaveTextContent('Rolled back on request.');
-        expect(within(original).getByRole('button', { name: 'Roll back' })).toBeEnabled();
+        expect(within(original).getByRole('button', { name: 'Roll back again' })).toBeEnabled();
       },
     );
 

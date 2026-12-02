@@ -66,6 +66,7 @@ import type {
   PlacementActionCancelResult,
   PlacementApproveResult,
   PlacementRejectResult,
+  PlacementRollbackPreview,
   PlacementRollbackResult,
 } from './placement-runner';
 import { PLACEMENT_HTTP_STATUS } from './placement-http';
@@ -822,6 +823,11 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       request,
     );
     return result;
+  }
+
+  async previewRollback(connectionId: string, actionId: string): Promise<PlacementRollbackPreview> {
+    if (!(await this.getAction(connectionId, actionId))) return { status: 'not_found' };
+    return this.runner.previewRollback(actionId);
   }
 
   async rollbackAction(

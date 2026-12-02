@@ -9,6 +9,7 @@ import {
   PLACEMENT_QUARANTINE_MS,
   PLACEMENT_ROLLBACK_WINDOW_MS,
   quarantinedShardIds,
+  rollbackPlanOf,
   rollbackRefusal,
   rollbackStepsOf,
 } from '../placement-rollback';
@@ -205,6 +206,43 @@ describe('rollbackStepsOf', () => {
   });
 });
 
+describe('rollbackPlanOf', () => {
+  const partly = (slot: number) =>
+    slot <= 4 || slot === 41 ? 'src' : slot < 10 || slot >= 40 ? 't1' : 't2';
+
+  it('lists only the slots that move back, under the target they leave', () => {
+    const steps = rollbackStepsOf('r1', action(), finished(), partly);
+
+    const rolled = rollbackPlanOf(action(), steps) as RebalancePlan;
+
+    expect(rolled.moves).toEqual([
+      {
+        targetShardId: 't1',
+        targetAddr: '10.0.0.2:6379',
+        ranges: [
+          [5, 9],
+          [40, 40],
+        ],
+        slotCount: 6,
+        keyCount: 60,
+        cpuUsecPerSecond: 1_500,
+        shareOfShard: 0.05,
+      },
+      {
+        targetShardId: 't2',
+        targetAddr: '10.0.0.3:6379',
+        ranges: [[10, 14]],
+        slotCount: 5,
+        keyCount: 50,
+        cpuUsecPerSecond: 2_000,
+        shareOfShard: 0.05,
+      },
+    ]);
+    expect(rolled.projection).toEqual(plan.projection);
+    expect(rolled.sourceShardId).toBe('src');
+  });
+});
+
 describe('rollbackRefusal', () => {
   const ownedByTargets = (slot: number) => (slot < 10 || slot >= 40 ? 't1' : 't2');
 
@@ -253,6 +291,41 @@ describe('rollbackRefusal', () => {
     }
     for (const state of ['approved', 'running', 'rolled_back', 'expired'] as const) {
       expect(rollbackRefusal(linked, finished(), ownedByTargets, NOW, state)).toBe('state');
+    }
+  });
+
+  it('allows a rollback of a move whose automatic rollback failed or was blocked', () => {
+    for (const state of ['rollback_failed', 'rollback_blocked'] as const) {
+      expect(rollbackRefusal(action({ state }), finished(), ownedByTargets, NOW)).toBeNull();
+      expect(
+        rollbackRefusal(
+          action({ state, rolledBackBy: 'r0' }),
+          finished(),
+          ownedByTargets,
+          NOW,
+          state,
+        ),
+      ).toBeNull();
+      expect(
+        rollbackRefusal(action({ state, rolledBackBy: 'r0' }), finished(), ownedByTargets, NOW),
+      ).toBeNull();
+    }
+  });
+
+  it('refuses a move whose automatic rollback ended more than 24 hours ago', () => {
+    const old = action({
+      state: 'rollback_failed',
+      endedAt: NOW - PLACEMENT_ROLLBACK_WINDOW_MS - 1,
+    });
+
+    expect(rollbackRefusal(old, finished(), ownedByTargets, NOW)).toBe('too_old');
+  });
+
+  it('refuses a move whose rollback is still running', () => {
+    for (const state of ['rollback_failed', 'succeeded'] as const) {
+      const linked = action({ state, rolledBackBy: 'r1' });
+
+      expect(rollbackRefusal(linked, finished(), ownedByTargets, NOW, 'running')).toBe('state');
     }
   });
 

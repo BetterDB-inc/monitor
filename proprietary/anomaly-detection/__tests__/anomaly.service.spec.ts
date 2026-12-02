@@ -37839,6 +37839,20 @@ describe('AnomalyService', () => {
       expect(storage.resolveAnomaly).toHaveBeenCalledWith(saved[0].id, expect.any(Number));
     });
 
+    it('records a WARNING placement_rollback event for a worse move whose automatic rollback moved nothing back', async () => {
+      const message = 'Some slots moved to another node since, so none were moved back.';
+      await service.placementActionOutcome(
+        action({ state: 'rollback_failed', rolledBackBy: null, message }),
+      );
+
+      const [saved] = savedWith('placement-verdict:action-1');
+      expect(saved).toMatchObject({
+        metricType: 'placement_rollback',
+        severity: 'warning',
+        message: `The rollback of the slot move off 10.0.0.1:6379 failed: ${message}`,
+      });
+    });
+
     it('records no verdict event for a move that passed', async () => {
       await service.placementActionOutcome(action({ state: 'succeeded' }));
 
@@ -37978,6 +37992,66 @@ describe('AnomalyService', () => {
           expect(webhookEventsProService.dispatchPlacementActionCompleted).not.toHaveBeenCalled();
         },
       );
+
+      it('sends rolled_back with no rollback action and no moves when the rollback moved nothing back', async () => {
+        await service.placementActionOutcome(
+          action({
+            state: 'rollback_failed',
+            verdict: verdict('worse', WORSE),
+            rolledBackBy: null,
+            message: 'Some slots moved to another node since, so none were moved back.',
+          }),
+        );
+
+        expect(webhookEventsProService.dispatchPlacementActionRolledBack).toHaveBeenCalledWith(
+          expect.objectContaining({
+            actionId: 'action-1',
+            rollbackActionId: null,
+            state: 'rollback_failed',
+            trigger: 'verdict',
+            moves: [],
+            slots: 0,
+          }),
+        );
+      });
+
+      it('sends rolled_back for a worse move with the moves its rollback made', async () => {
+        const rollback = action({
+          id: 'action-2',
+          kind: 'rollback',
+          rollbackOf: 'action-1',
+          state: 'rolled_back',
+          plan: {
+            ...(action().plan as object),
+            moves: [
+              {
+                targetShardId: 'b0000000',
+                targetAddr: '10.0.0.2:6379',
+                slotCount: 4,
+                ranges: [[6, 9]],
+              },
+            ],
+          },
+        });
+
+        await service.placementActionOutcome(
+          action({
+            state: 'rolled_back',
+            verdict: verdict('worse', WORSE),
+            rolledBackBy: 'action-2',
+          }),
+          rollback,
+        );
+
+        expect(webhookEventsProService.dispatchPlacementActionRolledBack).toHaveBeenCalledWith(
+          expect.objectContaining({
+            actionId: 'action-1',
+            rollbackActionId: 'action-2',
+            moves: [{ targetShardId: 'b0000000', targetAddr: '10.0.0.2:6379', slots: 4 }],
+            slots: 4,
+          }),
+        );
+      });
 
       it('sends rolled_back for a rollback an admin asked for, under the move it rolled back', async () => {
         await service.placementActionOutcome(

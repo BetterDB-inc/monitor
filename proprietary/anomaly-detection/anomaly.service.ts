@@ -47,6 +47,7 @@ import {
   type PlacementVerdict,
   type ServedClusterNodeRef,
   PLACEMENT_PROPOSAL_TTL_MS,
+  placementVerdictOf,
 } from '@betterdb/shared';
 import { AnomalySavedBus, SavedAnomaly } from '@app/common/services/anomaly-saved-bus';
 import { ClientListCache } from '@app/common/services/client-list-cache';
@@ -13011,12 +13012,13 @@ export class AnomalyService
     return event.id;
   }
 
-  async placementActionOutcome(action: PlacementAction): Promise<void> {
+  async placementActionOutcome(action: PlacementAction, rollback?: PlacementAction): Promise<void> {
     const warning = await this.placementOutcomeEvent(action);
     if (warning !== null) await this.resolveAnomalyOutcome(warning);
     this.placementOutcomeWebhook(
       this.clusterIdentity?.eventConnectionOf(action.connectionId) ?? action.connectionId,
       action,
+      rollback,
     );
   }
 
@@ -13044,14 +13046,23 @@ export class AnomalyService
     for (const id of ids) await this.resolveAnomalyOutcome(id);
   }
 
-  private placementOutcomeWebhook(connectionId: string, action: PlacementAction): void {
+  private placementOutcomeWebhook(
+    connectionId: string,
+    action: PlacementAction,
+    rollback?: PlacementAction,
+  ): void {
     const completed = placementCompletedOf(action);
     const rolledBack = completed ? null : placementRolledBackOf(action);
     if (!completed && !rolledBack) return;
     const base = this.buildConnectionContext(connectionId);
     if (!base) return;
     const ctx = this.clusterEventContext(base);
-    const { moves, slots, sourceAddr } = placementMovesOf(action);
+    const { sourceAddr } = placementMovesOf(action);
+    const movedBy =
+      rolledBack?.trigger === 'verdict'
+        ? (rollback ?? (action.rolledBackBy === null ? null : action))
+        : action;
+    const { moves, slots } = movedBy ? placementMovesOf(movedBy) : { moves: [], slots: 0 };
     const off = `the slot move off ${sourceAddr ?? action.sourceShardId}`;
     const shared = {
       sourceShardId: action.sourceShardId,
@@ -16079,7 +16090,6 @@ const ROLLBACK_END_STATES = new Set<PlacementAction['state']>([
 
 const capitalized = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 
-const verdictOf = (action: PlacementAction) => action.verdict as PlacementVerdict | null;
 
 function placementWarningOf(action: PlacementAction): {
   dedupeKey: string;
@@ -16096,6 +16106,14 @@ function placementWarningOf(action: PlacementAction): {
     };
   }
   const dedupeKey = `placement-verdict:${action.id}`;
+  if (action.state === 'rollback_failed' && action.kind !== 'rollback') {
+    const why = action.message === null ? '' : `: ${action.message}`;
+    return {
+      dedupeKey,
+      metricType: MetricType.PLACEMENT_ROLLBACK,
+      message: (off) => ROLLED_BACK_SENTENCE.rollback_failed(off, why),
+    };
+  }
   if (action.state === 'ineffective') {
     return {
       dedupeKey,
@@ -16125,7 +16143,7 @@ function placementCompletedOf(
   | 'windowMinutes'
   | 'worse'
 > | null {
-  const verdict = verdictOf(action);
+  const verdict = placementVerdictOf(action);
   if (action.kind === 'rollback' || !verdict || !COMPLETED_STATES.has(action.state)) return null;
   return {
     actionId: action.id,
@@ -16163,7 +16181,7 @@ function placementRolledBackOf(
       rollbackActionId: action.rolledBackBy,
       state,
       trigger: 'verdict',
-      worse: verdictOf(action)?.worse ?? [],
+      worse: placementVerdictOf(action)?.worse ?? [],
     };
   }
   if (action.state === 'aborted' && action.gateDecisions.some((decision) => decision.tripped)) {

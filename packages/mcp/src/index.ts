@@ -897,7 +897,7 @@ server.tool(
 
 server.tool(
   'rollback_placement_action',
-  'Move the slots of a finished placement action back to the shard they came from. Allowed for an action that `succeeded` or was `ineffective`, within 24 hours of its end, while each slot it moved is still on its target or already back on its source; only the slots still on their targets move back. It answers why not and moves nothing when another shard now owns one of those slots or every slot is back already. The rollback is a new action of kind `rollback` that runs through the same safety checks and is followed like any other; its source shard is held from automatic moves for 24 hours. Needs an admin token when sign-in is on.',
+  'Move the slots of a finished placement action back to the shard they came from. Allowed for an action that `succeeded`, was `ineffective`, or whose rollback ended `rollback_failed` or `rollback_blocked`, within 24 hours of its end, also again after such a rollback, while each slot it moved is still on its target or already back on its source; only the slots still on their targets move back. It answers why not and moves nothing when another shard now owns one of those slots or every slot is back already. The rollback is a new action of kind `rollback` that runs through the same safety checks and is followed like any other; its source shard is held from automatic moves for 24 hours. It answers blocked and stores nothing while another open action holds a node of the move. Needs an admin token when sign-in is on.',
   {
     action_id: z.string().min(1).describe('The `id` of the finished action to roll back'),
     instanceId: z.string().optional().describe('Optional instance ID override'),

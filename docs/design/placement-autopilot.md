@@ -218,7 +218,7 @@ Step states: `planned → sending → running → done | failed | cancelled`.
 
   **My call**, within the rule **Agreed in review**.
 - **Quarantine:** after a rollback or an ineffective verdict, the source shard is quarantined for 24 h in Auto, whatever a new plan picks: the usual cause (pinned clients, a proxy) belongs to the source. Approve shows the quarantine and lets an admin go ahead.
-- **One-click rollback:** any `succeeded` or `ineffective` action from the last 24 h whose ranges are all still owned by its targets. It goes through the same rollback path, and an admin starts it.
+- **One-click rollback:** any `succeeded` or `ineffective` action from the last 24 h, or one whose rollback ended `rollback_failed` or `rollback_blocked`, whose ranges are each still on their target or already back. Only the ranges still on their targets move back, and the rollback's plan lists only those. It goes through the same rollback path, and an admin starts it.
 
 ### 2.8 Support verdict ("not supported" for managed services)
 

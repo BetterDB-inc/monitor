@@ -51,6 +51,26 @@ export const placementNodesQueryKey = (connectionId: string | undefined) => [
   connectionId,
 ];
 
+export const placementRollbackPreviewQueryKey = (connectionId: string, actionId: string) => [
+  'placement-rollback-preview',
+  connectionId,
+  actionId,
+];
+
+export function usePlacementRollbackPreview(
+  connectionId: string,
+  actionId: string,
+): { plan: RebalancePlan | null; error: Error | null } {
+  const { data, error } = useQuery({
+    queryKey: placementRollbackPreviewQueryKey(connectionId, actionId),
+    queryFn: ({ signal }) => placementApi.previewRollback(connectionId, actionId, signal),
+    retry: false,
+    staleTime: 0,
+    gcTime: 0,
+  });
+  return { plan: data?.plan ?? null, error };
+}
+
 export function placementPlanOf(action: PlacementAction): RebalancePlan | null {
   const plan = action.plan as Partial<RebalancePlan> | null;
   return plan && Array.isArray(plan.moves) ? (plan as RebalancePlan) : null;

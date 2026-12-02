@@ -1,11 +1,17 @@
 import { useState } from 'react';
-import { PLACEMENT_PROPOSAL_ENDED, PLACEMENT_PROPOSAL_TTL_MS } from '@betterdb/shared';
+import {
+  PLACEMENT_PROPOSAL_ENDED,
+  PLACEMENT_PROPOSAL_TTL_MS,
+  placementRollbackRefusal,
+  placementVerdictOf,
+} from '@betterdb/shared';
 import type {
   PlacementAction,
   PlacementActionView,
   PlacementActionState,
   PlacementBlocker,
   PlacementMaintenanceWindow,
+  PlacementMode,
   PlacementSettings,
   PlacementVerdict,
   PlacementWorseNode,
@@ -16,6 +22,7 @@ import {
   usePlacementActions,
   usePlacementNodes,
   usePlacementPause,
+  usePlacementRollbackPreview,
 } from '../../hooks/usePlacement';
 import { formatBytes } from '../../lib/utils';
 import type { RebalancePlan } from '../../types/anomaly';
@@ -33,9 +40,6 @@ import {
   DialogTitle,
 } from '../ui/dialog';
 import { DAY_NAMES } from './placement-policy-form';
-
-const ROLLBACK_WINDOW_MS = 24 * 60 * 60_000;
-const ROLLBACKABLE: readonly PlacementActionState[] = ['succeeded', 'ineffective'];
 
 const CANCELLABLE: readonly PlacementActionState[] = ['approved', 'running', 'aborted_pending'];
 
@@ -78,11 +82,6 @@ function summary(plan: RebalancePlan, action?: PlacementAction): string {
   return action?.kind === 'rollback'
     ? `Move slots back to ${sourceAddr(plan)} from ${targets}.`
     : `Move slots from ${sourceAddr(plan)} to ${targets}.`;
-}
-
-function verdictOf(action: PlacementAction): PlacementVerdict | null {
-  const verdict = action.verdict as Partial<PlacementVerdict> | null;
-  return verdict && typeof verdict.verdict === 'string' ? (verdict as PlacementVerdict) : null;
 }
 
 function addressOf(nodeId: string, plan: RebalancePlan, nodes: DiscoveredNode[] | null): string {
@@ -153,8 +152,6 @@ const INCONCLUSIVE: Record<NonNullable<PlacementVerdict['reason']>, string> = {
   cluster_moved: 'Could not be judged: the load of the shards outside the move changed.',
 };
 
-const RETRYABLE_ROLLBACK: PlacementActionState[] = ['rollback_failed', 'rollback_blocked'];
-
 const REQUESTED_ROLLBACK: Partial<Record<PlacementActionState, string>> = {
   rolled_back: 'rolled back on request',
   rollback_failed: 'the rollback on request failed',
@@ -175,19 +172,18 @@ function outcome(action: PlacementAction, rollback?: PlacementAction): string {
   }
   const worseEnd = WORSE_ENDS[action.state];
   if (worseEnd) return action.state === 'rolled_back' ? worseEnd : withMessage(worseEnd);
-  const verdict = verdictOf(action);
+  const verdict = placementVerdictOf(action);
   if (!verdict) return `${action.state}.`;
   const requested = requestedRollback(rollback);
-  const handRolledBack = action.rolledBackBy ? ` ${sentence(requested)}` : '';
   switch (verdict.verdict) {
     case 'pass':
-      return `Helped as projected: ${measuredText(verdict)}${handRolledBack}`;
+      return `Helped as projected: ${measuredText(verdict)}${action.rolledBackBy ? ` ${sentence(requested)}` : ''}`;
     case 'ineffective': {
       const text = measuredText(verdict);
       return `Didn't help as projected: ${action.rolledBackBy ? requested : 'not rolled back'}. ${text.charAt(0).toUpperCase()}${text.slice(1)}`;
     }
     case 'inconclusive':
-      return `${INCONCLUSIVE[verdict.reason ?? 'no_samples']}${verifyWindowText(verdict)}${handRolledBack}`;
+      return `${INCONCLUSIVE[verdict.reason ?? 'no_samples']}${verifyWindowText(verdict)}`;
     case 'worse':
       return `Made things worse: ${action.rolledBackBy ? requested : 'not rolled back'}.`;
   }
@@ -198,14 +194,7 @@ function canRollBack(
   rollback: PlacementAction | undefined,
   now: number,
 ): boolean {
-  return (
-    action.kind !== 'rollback' &&
-    ROLLBACKABLE.includes(action.state) &&
-    (action.rolledBackBy === null ||
-      (rollback !== undefined && RETRYABLE_ROLLBACK.includes(rollback.state))) &&
-    action.endedAt !== null &&
-    now - action.endedAt < ROLLBACK_WINDOW_MS
-  );
+  return placementRollbackRefusal(action, rollback?.state ?? null, now) === null;
 }
 
 function projected(action: PlacementAction, plan: RebalancePlan): string | null {
@@ -427,14 +416,19 @@ function describeMoveBack(move: RebalancePlan['moves'][number], plan: RebalanceP
 }
 
 function RollbackDialog({
+  connectionId,
+  action,
   plan,
   onConfirm,
   onClose,
 }: {
+  connectionId: string;
+  action: PlacementAction;
   plan: RebalancePlan;
   onConfirm: () => Promise<unknown>;
   onClose: () => void;
 }) {
+  const preview = usePlacementRollbackPreview(connectionId, action.id);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const confirm = async () => {
@@ -458,21 +452,27 @@ function RollbackDialog({
             {`BetterDB moves these slots back to ${sourceAddr(plan)}. The rollback skips the hourly budget and the cooldown; the other safety checks still apply.`}
           </DialogDescription>
         </DialogHeader>
-        <ul aria-label="Moves" className="list-disc pl-5 text-sm">
-          {plan.moves.map((move) => (
-            <li key={move.targetShardId}>{describeMoveBack(move, plan)}</li>
-          ))}
-        </ul>
-        {error && (
+        {preview.plan ? (
+          <ul aria-label="Moves" className="list-disc pl-5 text-sm">
+            {preview.plan.moves.map((move) => (
+              <li key={move.targetShardId}>{describeMoveBack(move, plan)}</li>
+            ))}
+          </ul>
+        ) : (
+          !preview.error && (
+            <p className="text-sm text-muted-foreground">Reading what moves back…</p>
+          )
+        )}
+        {(error ?? (preview.error && refusal(preview.error))) && (
           <p role="alert" className="text-sm text-destructive">
-            {error}
+            {error ?? refusal(preview.error)}
           </p>
         )}
         <DialogFooter>
           <Button variant="outline" disabled={sending} onClick={onClose}>
             Keep the slots where they are
           </Button>
-          <Button variant="destructive" disabled={sending} onClick={confirm}>
+          <Button variant="destructive" disabled={sending || !preview.plan} onClick={confirm}>
             {sending ? 'Rolling back…' : 'Roll back'}
           </Button>
         </DialogFooter>
@@ -586,13 +586,14 @@ export function PlacementActions({
   connectionId,
   pausedAt,
   settings,
-  approving,
+  mode,
 }: {
   connectionId: string;
   pausedAt: number | null;
   settings: PlacementSettings;
-  approving: boolean;
+  mode: PlacementMode;
 }) {
+  const approving = mode === 'approve';
   const canMutate = useCanMutate();
   const { actions, finished, error, approve, reject, cancel, rollBack } =
     usePlacementActions(connectionId);
@@ -687,7 +688,8 @@ export function PlacementActions({
       {ended.length > 0 && (
         <ul aria-label="Finished slot moves" className="space-y-3">
           {ended.map(({ action, plan }) => {
-            const worse = action.kind === 'rollback' ? [] : (verdictOf(action)?.worse ?? []);
+            const worse =
+              action.kind === 'rollback' ? [] : (placementVerdictOf(action)?.worse ?? []);
             return (
               <li key={action.id} className="space-y-1">
                 <p>{summary(plan, action)}</p>
@@ -695,15 +697,17 @@ export function PlacementActions({
                 {worse.length > 0 && (
                   <WorseNodes connectionId={connectionId} plan={plan} worse={worse} />
                 )}
-                {canMutate && canRollBack(action, rollbackOf(action), now) && (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => setOpen({ kind: 'rollback', action, plan })}
-                  >
-                    Roll back
-                  </Button>
-                )}
+                {canMutate &&
+                  mode !== 'observe' &&
+                  canRollBack(action, rollbackOf(action), now) && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setOpen({ kind: 'rollback', action, plan })}
+                    >
+                      {action.rolledBackBy === null ? 'Roll back' : 'Roll back again'}
+                    </Button>
+                  )}
               </li>
             );
           })}
@@ -724,6 +728,8 @@ export function PlacementActions({
       {open?.kind === 'rollback' && (
         <RollbackDialog
           key={`rollback ${open.action.id}`}
+          connectionId={connectionId}
+          action={open.action}
           plan={open.plan}
           onConfirm={() => rollBack(open.action)}
           onClose={() => setOpen(null)}

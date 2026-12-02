@@ -116,7 +116,7 @@ const ROLLBACK_REFUSED: Record<string, string> = {
   ranges_moved: 'some of its slots moved again since, so moving them back would undo later moves',
   too_old: 'it ended more than 24 hours ago',
   state:
-    'only a move that succeeded or did not help, and was not rolled back already, can be rolled back',
+    'only a move that succeeded, did not help, or whose rollback failed or was blocked, and that is not rolled back already, can be rolled back',
 };
 
 export function placementFailureText(call: PlacementToolCall, failure: HttpFailure): string {

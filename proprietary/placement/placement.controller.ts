@@ -451,6 +451,26 @@ export class PlacementController {
     );
   }
 
+  @Get('placement/actions/:id/rollback')
+  @UseGuards(LicenseGuard)
+  @RequiresFeature(Feature.ANOMALY_DETECTION)
+  @ApiOperation({
+    summary: 'The slot moves a rollback of a finished move would make now, without starting it',
+  })
+  @ApiHeader({
+    name: CONNECTION_ID_HEADER,
+    required: true,
+    description: 'Connection ID of the cluster',
+  })
+  async previewRollback(
+    @ConnectionId({ required: true }) connectionId: string,
+    @Param('id') actionId: string,
+  ): Promise<{ plan: unknown }> {
+    const result = await this.placement.previewRollback(connectionId, actionId);
+    if (result.status === 'ready') return { plan: result.plan };
+    throw placementRefusal(result, { missing: missingText(actionId) });
+  }
+
   @Post('placement/actions/:id/rollback')
   @HttpCode(HttpStatus.OK)
   @UseGuards(LicenseGuard)

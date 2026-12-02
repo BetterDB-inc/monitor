@@ -269,6 +269,7 @@ describe('PlacementController actions', () => {
       rejectAction: jest.fn().mockResolvedValue({ status: 'rejected', action: proposal }),
       cancelAction: jest.fn().mockResolvedValue({ status: 'cancelling', run: { id: 'p1' } }),
       rollbackAction: jest.fn().mockResolvedValue({ status: 'started', run: { id: 'r1' } }),
+      previewRollback: jest.fn().mockResolvedValue({ status: 'ready', plan: { moves: [] } }),
       pause: jest.fn().mockResolvedValue(status),
       resume: jest.fn().mockResolvedValue(status),
       recordFailure: jest.fn(),
@@ -405,6 +406,26 @@ describe('PlacementController actions', () => {
     const service = actions();
     service.rollbackAction.mockResolvedValue(result);
     await expect(controllerOf(service).rollback('c1', 'p1', req())).rejects.toMatchObject({
+      status: code,
+      response: expect.objectContaining(response),
+    });
+  });
+
+  it('previews what a rollback would move back', async () => {
+    const service = actions();
+    await expect(controllerOf(service).previewRollback('c1', 'p1')).resolves.toEqual({
+      plan: { moves: [] },
+    });
+    expect(service.previewRollback).toHaveBeenCalledWith('c1', 'p1');
+  });
+
+  it.each([
+    [{ status: 'cannot_roll_back', reason: 'too_old' }, 409, { reason: 'too_old' }],
+    [{ status: 'not_found' }, 404, {}],
+  ])('answers a rollback preview that ended %j with %i', async (result, code, response) => {
+    const service = actions();
+    service.previewRollback.mockResolvedValue(result);
+    await expect(controllerOf(service).previewRollback('c1', 'p1')).rejects.toMatchObject({
       status: code,
       response: expect.objectContaining(response),
     });

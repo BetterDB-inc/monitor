@@ -17,6 +17,7 @@ import type {
 import {
   PLACEMENT_MOVE_SETTLE_MS,
   PLACEMENT_PROPOSAL_TTL_MS,
+  PLACEMENT_ROLLBACK_RETRYABLE,
   placementVerifyMinutes,
 } from '@betterdb/shared';
 import type { StoragePort } from '@app/common/interfaces/storage-port.interface';
@@ -88,8 +89,10 @@ import {
 import { NodeCpuHistory, nodeCpuBeforeOf } from './placement-node-cpu';
 import { verifyMove, type VerifyMoveSample } from './placement-verifier';
 import {
+  PLACEMENT_ROLLBACK_BLOCKED_MS,
   movedSlotsLayout,
   rollbackRefusal,
+  rollbackPlanOf,
   rollbackStepsOf,
   type PlacementRollbackRefusal,
 } from './placement-rollback';
@@ -166,7 +169,7 @@ export interface SlotMovePort {
     step: PlacementStep,
   ): Promise<string | null>;
   placementActionEnded(action: PlacementAction): Promise<void>;
-  placementActionOutcome(action: PlacementAction): Promise<void>;
+  placementActionOutcome(action: PlacementAction, rollback?: PlacementAction): Promise<void>;
   pingNode(connectionId: string, nodeId: string, timeoutMs: number): Promise<NodePing>;
   keepPingClients(nodes: ReadonlyArray<{ connectionId: string; nodeId: string }>): void;
   placementGuardTripped(
@@ -255,6 +258,12 @@ export type PlacementRollbackResult =
   | { status: 'not_found' }
   | { status: 'cannot_roll_back'; reason: PlacementRollbackRefusal };
 
+export type PlacementRollbackPreview =
+  | { status: 'ready'; plan: unknown }
+  | { status: 'not_found' }
+  | { status: 'blocked'; blockedBy: 'gate'; blockers: PlacementBlocker[] }
+  | { status: 'cannot_roll_back'; reason: PlacementRollbackRefusal };
+
 interface Entry {
   action: PlacementAction;
   steps: PlacementStep[];
@@ -306,6 +315,7 @@ const ROLLBACK_BLOCKED = 'The rollback could not move every range back within 30
 const NOTHING_TO_ROLL_BACK = 'No finished step to move back.';
 const ROLLBACK_SLOTS_MOVED = 'Some slots moved to another node since, so none were moved back.';
 const ROLLBACK_ALREADY_BACK = 'Every slot was back on its source already.';
+const ROLLBACK_NOT_STARTED = 'The rollback could not be started within 30 minutes.';
 const ROLLBACK_DROPPED = 'A range could not be moved back.';
 const VERDICT_STATE: Record<PlacementVerdictKind, PlacementActionState> = {
   pass: 'succeeded',
@@ -364,6 +374,7 @@ const ownerIn =
 function rollbackActionOf(
   id: string,
   action: PlacementAction,
+  steps: readonly PlacementStep[],
   approvedBy: NonNullable<PlacementAction['approvedBy']>,
   now: number,
 ): PlacementAction {
@@ -374,7 +385,7 @@ function rollbackActionOf(
     kind: 'rollback',
     state: 'approved',
     modeAtCreation: action.modeAtCreation,
-    plan: action.plan,
+    plan: rollbackPlanOf(action, steps),
     settingsSnapshot: action.settingsSnapshot,
     policyVersion: action.policyVersion,
     gateDecisions: [],
@@ -397,6 +408,14 @@ function rollbackActionOf(
   };
 }
 const NODE_HELD = 'Another placement action holds a node of this plan.';
+const HELD_PROPOSAL = {
+  node: 'a node of this plan',
+  then: 'so the proposal stays open. Approve it again once that action ends.',
+};
+const HELD_ROLLBACK = {
+  node: 'a node of this move',
+  then: 'so nothing was rolled back. Roll it back again once that action ends.',
+};
 const PROPOSAL_NODE_HELD =
   'Another placement action holds a node of this plan, so this proposal ended.';
 const HOLDING: Partial<Record<PlacementActionState, string>> = {
@@ -696,9 +715,9 @@ export class PlacementRunner implements SlotMoveFollower {
     }
   }
 
-  private async announce(action: PlacementAction): Promise<void> {
+  private async announce(action: PlacementAction, rollback?: PlacementAction): Promise<void> {
     try {
-      await this.port.placementActionOutcome(action);
+      await this.port.placementActionOutcome(action, rollback);
     } catch (err) {
       this.warn(`Could not announce the end of placement action ${action.id}: ${errorText(err)}`);
     }
@@ -1071,7 +1090,7 @@ export class PlacementRunner implements SlotMoveFollower {
         const spent = await this.budgetBlocker(seedId, bytes[0], policy.settings, now);
         if (spent) return { status: 'blocked', blockedBy: 'gate', blockers: [spent] };
       }
-      const held = await this.heldNode(proposal);
+      const held = await this.heldNode(proposal, HELD_PROPOSAL);
       if (held) return { status: 'blocked', blockedBy: 'gate', blockers: [held] };
       const approved = await this.store.transitionPlacementAction(actionId, ['proposed'], {
         state: 'approved',
@@ -1116,7 +1135,10 @@ export class PlacementRunner implements SlotMoveFollower {
     }
   }
 
-  private async heldNode(proposal: PlacementAction): Promise<PlacementBlocker | null> {
+  private async heldNode(
+    proposal: PlacementAction,
+    what: { node: string; then: string },
+  ): Promise<PlacementBlocker | null> {
     const nodes = new Set(proposal.clusterNodes);
     for (const holder of await this.store.listOpenPlacementActions()) {
       if (holder.id === proposal.id || !holdsPlacementLocks(holder.state)) continue;
@@ -1133,7 +1155,7 @@ export class PlacementRunner implements SlotMoveFollower {
         kind: 'migration_running',
         scope: source ? 'source' : 'target',
         nodeId,
-        detail: `Placement action ${holder.id} is ${state} on ${address ?? nodeId}, a node of this plan, so the proposal stays open. Approve it again once that action ends.`,
+        detail: `Placement action ${holder.id} is ${state} on ${address ?? nodeId}, ${what.node}, ${what.then}`,
       };
     }
     return null;
@@ -1201,6 +1223,36 @@ export class PlacementRunner implements SlotMoveFollower {
     return this.cancelSource(read.action.connectionId, read.action.sourceShardId, actor);
   }
 
+  async previewRollback(actionId: string): Promise<PlacementRollbackPreview> {
+    const read = await this.store.getPlacementAction(actionId);
+    if (!read) return { status: 'not_found' };
+    let slots: SlotMoveRead;
+    try {
+      slots = await this.port.readSlotMoves(read.action.connectionId);
+    } catch (err) {
+      this.warn(
+        `Could not read the cluster to preview the rollback of ${actionId}: ${errorText(err)}`,
+      );
+      return { status: 'blocked', blockedBy: 'gate', blockers: CLUSTER_UNREADABLE.blockers };
+    }
+    const ownerOf = ownerIn(slots.nodes);
+    const reason = await this.rollbackRefusalOf(read, ownerOf);
+    if (reason) return { status: 'cannot_roll_back', reason };
+    const steps = rollbackStepsOf(actionId, read.action, read.steps, ownerOf);
+    return { status: 'ready', plan: rollbackPlanOf(read.action, steps) };
+  }
+
+  private async rollbackRefusalOf(
+    read: Entry,
+    ownerOf: (slot: number) => string | undefined,
+  ): Promise<PlacementRollbackRefusal | null> {
+    const previous =
+      read.action.rolledBackBy === null
+        ? null
+        : ((await this.store.getPlacementAction(read.action.rolledBackBy))?.action.state ?? null);
+    return rollbackRefusal(read.action, read.steps, ownerOf, this.now(), previous);
+  }
+
   async rollbackAction(
     actionId: string,
     actor: ActivityActor,
@@ -1221,18 +1273,17 @@ export class PlacementRunner implements SlotMoveFollower {
         return { status: 'blocked', blockedBy: 'gate', blockers: CLUSTER_UNREADABLE.blockers };
       }
       const now = this.now();
-      const previous =
-        read.action.rolledBackBy === null
-          ? null
-          : ((await this.store.getPlacementAction(read.action.rolledBackBy))?.action.state ?? null);
       const ownerOf = ownerIn(slots.nodes);
-      const reason = rollbackRefusal(read.action, read.steps, ownerOf, now, previous);
+      const reason = await this.rollbackRefusalOf(read, ownerOf);
       if (reason) return { status: 'cannot_roll_back', reason };
+      const held = await this.heldNode(read.action, HELD_ROLLBACK);
+      if (held) return { status: 'blocked', blockedBy: 'gate', blockers: [held] };
       const id = this.newId();
       const steps = rollbackStepsOf(id, read.action, read.steps, ownerOf);
       const rollback = rollbackActionOf(
         id,
         read.action,
+        steps,
         {
           source,
           userId: actor.userId,
@@ -1628,7 +1679,7 @@ export class PlacementRunner implements SlotMoveFollower {
     if (rollback.rollbackOf === null) return;
     const ended = await this.store.transitionPlacementAction(
       rollback.rollbackOf,
-      ['rolling_back'],
+      ['rolling_back', ...PLACEMENT_ROLLBACK_RETRYABLE],
       {
         state: rollback.state,
         ...(rollback.message === null ? {} : { message: rollback.message }),
@@ -1638,7 +1689,7 @@ export class PlacementRunner implements SlotMoveFollower {
     const read = await this.store.getPlacementAction(ended.id);
     if (read) this.remember(read);
     await this.closeEvents(ended);
-    await this.announce(ended);
+    if (rollback.approvedBy?.source === 'system') await this.announce(ended, rollback);
   }
 
   private async rollBack(entry: Entry): Promise<Entry> {
@@ -1652,6 +1703,13 @@ export class PlacementRunner implements SlotMoveFollower {
       if (TERMINAL_ACTION.has(rollback.action.state)) await this.endRolledBack(rollback.action);
       return this.entryOf(seedId, action.id);
     }
+    const none = { rolledBackBy: null };
+    if (
+      action.verifiedAt !== null &&
+      this.now() - action.verifiedAt >= PLACEMENT_ROLLBACK_BLOCKED_MS
+    ) {
+      return this.end(entry, 'failed', ROLLBACK_NOT_STARTED, none);
+    }
     let slots: SlotMoveRead;
     try {
       slots = await this.port.readSlotMoves(seedId);
@@ -1660,16 +1718,17 @@ export class PlacementRunner implements SlotMoveFollower {
       return entry;
     }
     if (!entry.steps.some((step) => step.state === 'done')) {
-      return this.end(entry, 'failed', NOTHING_TO_ROLL_BACK);
+      return this.end(entry, 'failed', NOTHING_TO_ROLL_BACK, none);
     }
     const ownerOf = ownerIn(slots.nodes);
     const layout = movedSlotsLayout(entry.steps, ownerOf);
-    if (layout === 'moved') return this.end(entry, 'failed', ROLLBACK_SLOTS_MOVED);
-    if (layout === 'back') return this.end(entry, 'rolled_back', ROLLBACK_ALREADY_BACK);
+    if (layout === 'moved') return this.end(entry, 'failed', ROLLBACK_SLOTS_MOVED, none);
+    if (layout === 'back') return this.end(entry, 'rolled_back', ROLLBACK_ALREADY_BACK, none);
     const steps = rollbackStepsOf(id, action, entry.steps, ownerOf);
     const rollback = rollbackActionOf(
       id,
       action,
+      steps,
       {
         source: 'system',
         userId: SYSTEM_PLACEMENT_ACTOR.userId,
