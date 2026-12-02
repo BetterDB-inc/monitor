@@ -223,6 +223,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(PlacementService.name);
   private readonly warnedAt = new Map<string, number>();
   private readonly invalidWarned = new Map<string, string>();
+  private readonly clusterNodes = new Map<string, readonly ClusterNode[]>();
   private readonly policyCache = new Map<string, { at: number; policy: PlacementPolicy | null }>();
   private readonly policyGeneration = new Map<string, number>();
   private readonly supportCache = new Map<string, { at: number; support: PlacementSupport }>();
@@ -284,9 +285,10 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       async (seedId) => this.policyReadOf(seedId, await this.cachedPolicy(seedId)),
     );
     this.runner.setProposer(this.proposerOf());
-    this.anomaly.setClusterNodesObserver((connectionId, nodes, at) =>
-      this.observeEpochs(connectionId, nodes, at),
-    );
+    this.anomaly.setClusterNodesObserver((connectionId, nodes, at) => {
+      this.clusterNodes.set(connectionId, nodes);
+      this.observeEpochs(connectionId, nodes, at);
+    });
     this.stopListening?.();
     this.stopListening =
       this.shardLoad?.addListener({
@@ -306,6 +308,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
           ?.shards.filter((shard) => shard.slotCount > 0)
           .map((shard) => shard.nodeId) ?? null,
       noPlanOf: (seedId, shardId) => this.anomaly.placementNoPlan(seedId, shardId),
+      clusterNodesOf: (seedId) => this.clusterNodes.get(seedId) ?? null,
       policyOf: async (seedId) => {
         const policy = await this.readPolicy(seedId);
         const read = settingsReadOf(policy);
@@ -1217,6 +1220,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       this.policyCache,
       this.policyGeneration,
       this.invalidWarned,
+      this.clusterNodes,
     ]) {
       for (const seedId of cache.keys()) {
         if (!this.registry.getConfig(seedId)) cache.delete(seedId);

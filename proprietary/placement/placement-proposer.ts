@@ -1,6 +1,7 @@
 import {
   PLACEMENT_PROPOSAL_ENDED,
   PLACEMENT_PROPOSAL_TTL_MS,
+  excludedPrimaryIds,
   type PlacementAction,
   type PlacementMode,
   type PlacementPolicyInvalid,
@@ -53,6 +54,7 @@ export interface PlacementProposerDeps {
   triggerOf: (seedId: string, shardId: string) => PlacementTriggerRead | null;
   slotOwnersOf?: (seedId: string) => readonly string[] | null;
   noPlanOf?: (seedId: string, shardId: string) => RebalanceNoPlanReason | null;
+  clusterNodesOf?: (seedId: string) => ReadonlyArray<{ id: string; master: string }> | null;
   churnOf?: (
     seedId: string,
     moves: RebalancePlan['moves'],
@@ -96,10 +98,11 @@ const rangesMeet = (
 function excludes(
   plan: Pick<RebalancePlan, 'sourceShardId' | 'moves'>,
   settings: PlacementSettings,
+  nodes: ReadonlyArray<{ id: string; master: string }>,
 ): boolean {
   return movesExcludedBy(plan, {
     ...DEFAULT_REBALANCE_POLICY,
-    excludedShardIds: settings.excludedShardIds,
+    excludedShardIds: excludedPrimaryIds(settings.excludedShardIds, nodes),
     excludedSlots: settings.excludedSlots,
   });
 }
@@ -246,15 +249,16 @@ export class PlacementProposer {
     )
       return;
     const { settings } = policy;
+    const nodes = this.deps.clusterNodesOf?.(seedId) ?? [];
     const eligible = this.deps
       .plansOf(seedId)
-      .filter((plan) => !busy.has(plan.sourceShardId) && !excludes(plan, settings));
+      .filter((plan) => !busy.has(plan.sourceShardId) && !excludes(plan, settings, nodes));
     const wanted = eligible.filter(
       (plan) => this.deps.triggerOf(seedId, plan.sourceShardId)?.state === 'over',
     );
     const owners = this.deps.slotOwnersOf?.(seedId) ?? null;
     for (const action of [...open]) {
-      const gone = this.owns(action) && this.planGone(seedId, action, settings, owners);
+      const gone = this.owns(action) && this.planGone(seedId, action, settings, nodes, owners);
       if (gone && (await this.expire(action, gone))) open.splice(open.indexOf(action), 1);
     }
     let sent: { jobsUsed: number; bytesUsed: number } | null = null;
@@ -299,11 +303,12 @@ export class PlacementProposer {
     seedId: string,
     action: PlacementAction,
     settings: PlacementSettings,
+    nodes: ReadonlyArray<{ id: string; master: string }>,
     owners: readonly string[] | null,
   ): string | null {
     const source = action.sourceShardId;
     const moves = plannedMovesOf(action);
-    if (excludes({ sourceShardId: source, moves }, settings)) {
+    if (excludes({ sourceShardId: source, moves }, settings, nodes)) {
       return PLACEMENT_PROPOSAL_UNMATCHED;
     }
     if (this.deps.triggerOf(seedId, source)?.state === 'under') return PLACEMENT_PROPOSAL_UNMATCHED;

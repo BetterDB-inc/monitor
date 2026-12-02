@@ -2895,6 +2895,44 @@ describe('PlacementService in Approve mode', () => {
     });
   });
 
+  it('ends a proposal once a node excluded after the save leads its source', async () => {
+    const { service, storage, anomaly, runner, feed } = await approving();
+    const now = Date.now();
+    await service.settingsOf('seed');
+    feed('seed', now - 30 * 60_000, now);
+    anomaly.placementPlans.mockReturnValue([proposalPlan()]);
+    const [[tick]] = runner.setProposer.mock.calls as unknown as Array<[() => Promise<void>]>;
+    await tick();
+    const [proposal] = await storage.listOpenPlacementActions();
+    const { policyVersion } = await service.getStatus('seed');
+    await service.setSettings(
+      'seed',
+      { ...DEFAULT_PLACEMENT_SETTINGS, excludedShardIds: ['a-old'] },
+      policyVersion,
+    );
+    const observe = anomaly.setClusterNodesObserver.mock.calls[0][0] as (
+      connectionId: string,
+      nodes: ClusterNode[],
+      at: number,
+    ) => void;
+    observe(
+      'seed',
+      [
+        { id: 'a', master: '-', flags: ['master'] },
+        { id: 'a-old', master: 'a', flags: ['slave'] },
+      ] as ClusterNode[],
+      Date.now(),
+    );
+
+    await tick();
+
+    expect(await storage.listOpenPlacementActions()).toEqual([]);
+    expect((await storage.getPlacementAction(proposal.id))?.action).toMatchObject({
+      state: 'expired',
+      message: 'No current plan includes these moves.',
+    });
+  });
+
   it('keeps a proposal while the plans are gone and ends it once its source owns no slots', async () => {
     const { service, storage, anomaly, runner, feed, shardLoad } = await approving();
     const now = Date.now();

@@ -95,6 +95,7 @@ function setup() {
   let bytesPerKey: number | null = 50;
   const owners: { ids: string[] | null } = { ids: null };
   const noPlans = new Map<string, RebalanceNoPlanReason>();
+  const nodes: { list: Array<{ id: string; master: string }> | null } = { list: null };
   const churn = { cooldown: 0, noReturn: 0 };
   const churned: Array<RebalancePlan['moves']> = [];
   const proposed: Array<{ action: PlacementAction; steps: PlacementStep[] }> = [];
@@ -106,6 +107,7 @@ function setup() {
     triggerOf: (_seedId, shardId) => triggers.get(shardId) ?? null,
     slotOwnersOf: () => owners.ids,
     noPlanOf: (_seedId, shardId) => noPlans.get(shardId) ?? null,
+    clusterNodesOf: () => nodes.list,
     churnOf: async (_seedId, moves) => {
       churned.push(moves);
       return churn;
@@ -130,6 +132,7 @@ function setup() {
     proposed,
     owners,
     noPlans,
+    nodes,
     churn,
     churned,
     advance: (ms: number) => (now += ms),
@@ -288,6 +291,37 @@ describe('PlacementProposer', () => {
     t.setSettings({ excludedShardIds: ['src'] });
     await t.proposer.proposeFor('seed');
     expect(await t.open()).toEqual([]);
+  });
+
+  it('maps an excluded node to the shard it now leads, as the planner does', async () => {
+    const t = setup();
+    t.setSettings({ excludedShardIds: ['old-src'] });
+    t.nodes.list = [
+      { id: 'src', master: '-' },
+      { id: 'old-src', master: 'src' },
+    ];
+
+    await t.proposer.proposeFor('seed');
+
+    expect(await t.open()).toEqual([]);
+  });
+
+  it('expires its proposal once a replica excluded after the save leads the source', async () => {
+    const t = setup();
+    await t.proposer.proposeFor('seed');
+    t.setSettings({ excludedShardIds: ['old-src'] });
+    t.nodes.list = [
+      { id: 'src', master: '-' },
+      { id: 'old-src', master: 'src' },
+    ];
+    t.plans.set('seed', []);
+    t.advance(30_000);
+    await t.proposer.proposeFor('seed');
+
+    expect((await t.store.getPlacementAction('p1'))?.action).toMatchObject({
+      state: 'expired',
+      message: 'No current plan includes these moves.',
+    });
   });
 
   it.each([
