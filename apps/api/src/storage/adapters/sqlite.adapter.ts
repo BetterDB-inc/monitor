@@ -15,8 +15,15 @@ import {
   readStoredPlacementSettings,
   PLACEMENT_OPEN_STATES,
   PLACEMENT_TERMINAL_STATES,
+  ACTION_TERMINAL_STATES,
 } from '@betterdb/shared';
 import type {
+  Action,
+  ActionListParams,
+  ActionMode,
+  ActionPage,
+  ActionPatch,
+  ActionState,
   PlacementAction,
   PlacementActionListParams,
   PlacementActionPage,
@@ -47,6 +54,22 @@ import {
   holdsPlacementLocks,
   PlacementLockTaken,
 } from './placement-action-rows';
+import {
+  ACTIONS_DDL,
+  ACTION_LOCK_PREFIX_PATTERN,
+  ActionLockTaken,
+  actionColumns,
+  actionCursor,
+  actionFromRow,
+  actionNodesToLock,
+  actionPageLimit,
+  actionPatchColumns,
+  assertActionMove,
+  assertNewAction,
+  lostActionStart,
+  openActionTaken,
+  parseActionCursor,
+} from './action-rows';
 import type {
   StoredScalingReadinessScore,
   ScalingReadinessScoreQuery,
@@ -2920,6 +2943,8 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       ${ACTIVITY_EVENTS_INDEXES}
 
       ${PLACEMENT_ACTIONS_DDL}
+
+      ${ACTIONS_DDL}
     `);
 
     const placementStepCols = this.db.prepare('PRAGMA table_info(placement_steps)').all() as {
@@ -5300,7 +5325,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       .prepare(
         `DELETE FROM placement_locks WHERE action_id NOT IN (
            SELECT id FROM placement_actions WHERE state NOT IN (${TERMINAL_PLACEHOLDERS})
-         )`,
+         ) AND action_id NOT LIKE 'act:%'`,
       )
       .run(...PLACEMENT_TERMINAL_STATES).changes;
   }
@@ -5333,6 +5358,214 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         .prepare(`DELETE FROM placement_actions WHERE id IN (${ended})`)
         .run(...PLACEMENT_TERMINAL_STATES, before).changes;
     })();
+  }
+
+  async getActionModes(
+    connectionId: string,
+  ): Promise<{ kind: string; mode: ActionMode; updatedAt: number }[]> {
+    if (!this.db) throw new Error('Database not initialized');
+    const rows = this.db
+      .prepare('SELECT kind, mode, updated_at FROM action_modes WHERE connection_id = ? ORDER BY kind')
+      .all(connectionId) as { kind: string; mode: ActionMode; updated_at: number }[];
+    return rows.map((row) => ({ kind: row.kind, mode: row.mode, updatedAt: Number(row.updated_at) }));
+  }
+
+  async saveActionMode(
+    connectionId: string,
+    kind: string,
+    mode: ActionMode,
+    updatedAt: number,
+  ): Promise<void> {
+    if (!this.db) throw new Error('Database not initialized');
+    this.db
+      .prepare(
+        `INSERT INTO action_modes (connection_id, kind, mode, updated_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(connection_id, kind) DO UPDATE SET
+           mode = excluded.mode,
+           updated_at = excluded.updated_at`,
+      )
+      .run(connectionId, kind, mode, updatedAt);
+  }
+
+  async createActionIfNoneOpen(action: Action): Promise<Action | null> {
+    const db = this.db;
+    if (!db) throw new Error('Database not initialized');
+    assertNewAction(action);
+    const values = actionColumns(action);
+    try {
+      return db
+        .transaction(() => {
+          const taken = db
+            .prepare(
+              `SELECT 1 FROM actions
+               WHERE connection_id = ? AND kind = ? AND finding_key = ?
+                 AND state IN ('proposed', 'approved', 'running')
+               LIMIT 1`,
+            )
+            .get(action.connectionId, action.kind, action.findingKey);
+          if (taken) return null;
+          const row = db
+            .prepare(
+              `INSERT INTO actions (${values.columns.join(', ')})
+               VALUES (${values.columns.map(() => '?').join(', ')})
+               RETURNING *`,
+            )
+            .get(...values.params) as Record<string, unknown>;
+          return actionFromRow(row);
+        })
+        .immediate();
+    } catch (error) {
+      if (openActionTaken(error)) return null;
+      throw error;
+    }
+  }
+
+  async getAction(id: string): Promise<Action | null> {
+    if (!this.db) throw new Error('Database not initialized');
+    const row = this.db.prepare('SELECT * FROM actions WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? actionFromRow(row) : null;
+  }
+
+  async listActions(connectionId: string | null, params: ActionListParams): Promise<ActionPage> {
+    if (!this.db) throw new Error('Database not initialized');
+    const limit = actionPageLimit(params.limit);
+    const where: string[] = [];
+    const args: unknown[] = [];
+    if (connectionId !== null) {
+      where.push('connection_id = ?');
+      args.push(connectionId);
+    }
+    for (const [column, values] of [
+      ['state', params.states],
+      ['kind', params.kinds],
+    ] as const) {
+      if (!values) continue;
+      if (values.length === 0) return { items: [], nextCursor: null };
+      where.push(`${column} IN (${values.map(() => '?').join(', ')})`);
+      args.push(...values);
+    }
+    if (params.findingKey !== undefined) {
+      where.push('finding_key = ?');
+      args.push(params.findingKey);
+    }
+    if (params.createdFrom !== undefined) {
+      where.push('created_at >= ?');
+      args.push(params.createdFrom);
+    }
+    if (params.cursor) {
+      const after = parseActionCursor(params.cursor);
+      where.push('(created_at < ? OR (created_at = ? AND id < ?))');
+      args.push(after.createdAt, after.createdAt, after.id);
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM actions ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+         ORDER BY created_at DESC, id DESC LIMIT ?`,
+      )
+      .all(...args, limit + 1) as Record<string, unknown>[];
+    const items = rows.slice(0, limit).map((row) => actionFromRow(row));
+    return {
+      items,
+      nextCursor: rows.length > limit ? actionCursor(items[items.length - 1]) : null,
+    };
+  }
+
+  async listOpenActions(): Promise<Action[]> {
+    if (!this.db) throw new Error('Database not initialized');
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM actions WHERE state IN ('proposed', 'approved', 'running')
+         ORDER BY created_at ASC, id ASC`,
+      )
+      .all() as Record<string, unknown>[];
+    return rows.map((row) => actionFromRow(row));
+  }
+
+  async transitionAction(
+    id: string,
+    from: readonly ActionState[],
+    patch: ActionPatch,
+  ): Promise<Action | null> {
+    const db = this.db;
+    if (!db) throw new Error('Database not initialized');
+    assertActionMove(id, from, patch.state);
+    if (from.length === 0) return null;
+    const set = actionPatchColumns(patch, Date.now());
+    const params = [...set.params];
+    const assignments = set.columns.map((column) => `${column} = ?`);
+    if (set.endStamp !== null) {
+      params.push(set.endStamp);
+      assignments.push('ended_at = COALESCE(ended_at, ?)');
+    }
+    try {
+      return db.transaction(() => {
+        const row = db
+          .prepare(
+            `UPDATE actions SET ${assignments.join(', ')}
+             WHERE id = ? AND state IN (${from.map(() => '?').join(', ')})
+             RETURNING *`,
+          )
+          .get(...params, id, ...from) as Record<string, unknown> | undefined;
+        if (!row) return null;
+        const action = actionFromRow(row);
+        if (action.state === 'running') {
+          const acquiredAt = action.startedAt ?? Date.now();
+          const take = db.prepare(
+            `INSERT INTO placement_locks (node_id, action_id, acquired_at) VALUES (?, ?, ?)
+             ON CONFLICT(node_id) DO NOTHING`,
+          );
+          const holderOf = db.prepare('SELECT action_id FROM placement_locks WHERE node_id = ?');
+          for (const nodeId of actionNodesToLock(action)) {
+            take.run(nodeId, id, acquiredAt);
+            const holder = holderOf.get(nodeId) as { action_id: string };
+            if (holder.action_id !== id) throw new ActionLockTaken();
+          }
+        }
+        if (ACTION_TERMINAL_STATES.includes(action.state)) {
+          db.prepare('DELETE FROM placement_locks WHERE action_id = ?').run(id);
+        }
+        return action;
+      })();
+    } catch (error) {
+      if (lostActionStart(error, patch.state)) return null;
+      throw error;
+    }
+  }
+
+  async getNodeLockHolders(nodeIds: readonly string[]): Promise<Record<string, string>> {
+    if (!this.db) throw new Error('Database not initialized');
+    if (nodeIds.length === 0) return {};
+    const rows = this.db
+      .prepare(
+        `SELECT node_id, action_id FROM placement_locks
+         WHERE node_id IN (${nodeIds.map(() => '?').join(', ')})`,
+      )
+      .all(...nodeIds) as { node_id: string; action_id: string }[];
+    return Object.fromEntries(rows.map((row) => [row.node_id, row.action_id]));
+  }
+
+  async freeOrphanedActionLocks(): Promise<number> {
+    if (!this.db) throw new Error('Database not initialized');
+    return this.db
+      .prepare(
+        `DELETE FROM placement_locks WHERE action_id LIKE ? AND action_id NOT IN (
+           SELECT id FROM actions WHERE state = 'running'
+         )`,
+      )
+      .run(ACTION_LOCK_PREFIX_PATTERN).changes;
+  }
+
+  async pruneActions(before: number): Promise<number> {
+    if (!this.db) throw new Error('Database not initialized');
+    return this.db
+      .prepare(
+        `DELETE FROM actions
+         WHERE state NOT IN ('proposed', 'approved', 'running')
+           AND ended_at IS NOT NULL AND ended_at < ?`,
+      )
+      .run(before).changes;
   }
 
   private kvCacheSnapshotFromRow(r: Record<string, any>): KvCacheFootprintSnapshot {
@@ -6873,6 +7106,14 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
 
     this.db.prepare('DELETE FROM connections WHERE id = ?').run(id);
     this.db.prepare('DELETE FROM placement_policies WHERE connection_id = ?').run(id);
+    const db = this.db;
+    db.transaction(() => {
+      db.prepare(
+        'DELETE FROM placement_locks WHERE action_id IN (SELECT id FROM actions WHERE connection_id = ?)',
+      ).run(id);
+      db.prepare('DELETE FROM actions WHERE connection_id = ?').run(id);
+      db.prepare('DELETE FROM action_modes WHERE connection_id = ?').run(id);
+    })();
   }
 
   async updateConnection(id: string, updates: Partial<DatabaseConnectionConfig>): Promise<void> {

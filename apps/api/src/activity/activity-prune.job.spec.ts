@@ -13,7 +13,11 @@ function serviceWith(
   prune: jest.Mock,
   prunePlacementActions: jest.Mock = jest.fn().mockResolvedValue(0),
 ): ActivityService {
-  return { prune, prunePlacementActions } as unknown as ActivityService;
+  return {
+    prune,
+    prunePlacementActions,
+    pruneActions: jest.fn().mockResolvedValue(0),
+  } as unknown as ActivityService;
 }
 
 function configWith(mode: WorkspaceMode): WorkspaceConfig {

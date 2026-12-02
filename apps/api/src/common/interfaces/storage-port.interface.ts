@@ -57,6 +57,12 @@ import type {
   PlacementStepClaimHeld,
   PlacementStepState,
   PlacementStepRead,
+  Action,
+  ActionListParams,
+  ActionMode,
+  ActionPage,
+  ActionPatch,
+  ActionState,
   SessionNamespace,
   KvCacheEngineSample,
   KvCacheEngineSource,
@@ -921,6 +927,19 @@ export interface StoragePort {
   freeOrphanedPlacementLocks(): Promise<number>;
   placementStepsSince(connectionId: string, since: number): Promise<PlacementStepRead[]>;
   prunePlacementActions(before: number): Promise<number>;
+
+  // Actions
+  getActionModes(connectionId: string): Promise<{ kind: string; mode: ActionMode; updatedAt: number }[]>;
+  saveActionMode(connectionId: string, kind: string, mode: ActionMode, updatedAt: number): Promise<void>;
+  createActionIfNoneOpen(action: Action): Promise<Action | null>;
+  getAction(id: string): Promise<Action | null>;
+  listActions(connectionId: string | null, params: ActionListParams): Promise<ActionPage>;
+  listOpenActions(): Promise<Action[]>;
+  transitionAction(id: string, from: readonly ActionState[], patch: ActionPatch): Promise<Action | null>;
+  getNodeLockHolders(nodeIds: readonly string[]): Promise<Record<string, string>>;
+  freeOrphanedActionLocks(): Promise<number>;
+  pruneActions(before: number): Promise<number>;
+
   saveKvCacheFootprintSnapshot(snapshot: KvCacheFootprintSnapshot): Promise<void>;
   getKvCacheFootprintSnapshots(query: KvCacheFootprintQuery): Promise<KvCacheFootprintSnapshot[]>;
   pruneOldKvCacheFootprintSnapshots(cutoffTimestamp: number, connectionId?: string): Promise<number>;

@@ -494,6 +494,17 @@ describe.each([
     expect(await start('blocked')).toBeNull();
   });
 
+  it('leaves the locks of generic actions alone, and generic cleanup leaves its locks alone', async () => {
+    await approved('open', ['n1']);
+    await start('open');
+    await plantLock(storage, 'n2', 'act:generic');
+
+    expect(await storage.freeOrphanedPlacementLocks()).toBe(0);
+    expect(await storage.getNodeLockHolders(['n1', 'n2'])).toEqual({ n1: 'open', n2: 'act:generic' });
+    expect(await storage.freeOrphanedActionLocks()).toBe(1);
+    expect(await storage.getNodeLockHolders(['n1', 'n2'])).toEqual({ n1: 'open' });
+  });
+
   it.each(['running', 'verifying', 'rolling_back', 'aborted_pending'] as const)(
     'refuses to create an action already %s, storing nothing',
     async (state) => {

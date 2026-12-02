@@ -44,6 +44,7 @@ export class ActivityPruneJob implements OnApplicationBootstrap, OnModuleDestroy
     await this.prune('Placement action', 'placement action', () =>
       this.activity.prunePlacementActions(),
     );
+    await this.prune('Action', 'action', () => this.activity.pruneActions());
   }
 
   private async prune(label: string, noun: string, run: () => Promise<number>): Promise<void> {
