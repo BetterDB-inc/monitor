@@ -2468,6 +2468,37 @@ describe('PlacementRunner', () => {
         expect(stored?.action).toMatchObject({ state: 'aborted', message: SLOW_T1 });
       });
 
+      it('stops following from its own read once a guard cancel got no answer', async () => {
+        port.cancelSlotMigrations = async (_connectionId, source) => {
+          port.cancels.push(source.id);
+          return { status: 'maybe_sent', message: 'No reply within 2 seconds.' };
+        };
+        port.pings.set('t1', 200);
+        expect(one.followsWithOwnRead('seed-a')).toBe(true);
+
+        await guardFor(6);
+
+        expect(port.cancels).toEqual(['src']);
+        expect(one.followsWithOwnRead('seed-a')).toBe(false);
+      });
+
+      it('reads the nodes afresh on a poll after a guard cancel that got no answer', async () => {
+        port.cancelSlotMigrations = async (_connectionId, source) => {
+          port.cancels.push(source.id);
+          return { status: 'maybe_sent', message: 'No reply within 2 seconds.' };
+        };
+        port.pings.set('t1', 200);
+        await guardFor(6);
+        const stale = port.nodes.map((each) => ({ ...each, slots: [...each.slots] }));
+        finishStep('t1', [[0, 9]]);
+
+        now += 1_000;
+        await one.followOnPoll('seed-a', { report: empty(), nodes: stale });
+
+        const stored = await store.getPlacementAction('action-1');
+        expect(stored?.steps[0]).toMatchObject({ state: 'done' });
+      });
+
       it('keeps backing off a refused cancel through a round the full pool left blind', async () => {
         port.cancelSlotMigrations = async (_connectionId, source) => {
           port.cancels.push(source.id);

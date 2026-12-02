@@ -323,6 +323,9 @@ const watchedStepOf = ({ action, steps }: Entry): PlacementStep | undefined =>
     ? steps.find((each) => each.state === 'running' && each.cancelAcceptedAt === null)
     : undefined;
 
+const cancelMayHaveLanded = (step: PlacementStep): boolean =>
+  step.cancelAcceptedAt !== null || step.cancelMaybeSentAt !== null;
+
 const notCancelled = (tripMessage: string, jobName: string): string =>
   `${tripMessage} Slot migration ${jobName} was not started by this action, so no cancel was sent.`;
 
@@ -630,7 +633,7 @@ export class PlacementRunner implements SlotMoveFollower {
 
   followsWithOwnRead(connectionId: string): boolean {
     const live = this.liveSteps(this.port.seedOf(connectionId));
-    return live.length > 0 && live.every((step) => step.cancelAcceptedAt === null);
+    return live.length > 0 && live.every((step) => !cancelMayHaveLanded(step));
   }
 
   followIsDue(connectionId: string, now: number): boolean {
@@ -1202,7 +1205,7 @@ export class PlacementRunner implements SlotMoveFollower {
   ): Promise<void> {
     const seedId = this.port.seedOf(connectionId);
     if (this.liveSteps(seedId).length === 0) return;
-    const settling = this.liveSteps(seedId).some((step) => step.cancelAcceptedAt !== null);
+    const settling = this.liveSteps(seedId).some(cancelMayHaveLanded);
     try {
       await this.follow(seedId, {
         connectionId,
