@@ -1,5 +1,5 @@
 {
-  "commit": "65068362",
+  "commit": "27636590",
   "files": {
     "apps/api/src/cluster/shard-load.ts": "d984d27ee33c32feec820cc29e11092fa65abc3bdb21407582fd5bd54b96d2e6",
     "apps/api/src/monitor/provider-detector.ts": "3aaed64f0e2351d973cb864b3e058a834d130358fbcb3ad8eb7b93782d34a935",
@@ -16,10 +16,10 @@
     "proprietary/placement/placement-gate.ts": "f3ff03ba1c6b9de514948c2860631561ead9fe6c8b29a3df6da0c02c721d1920",
     "proprietary/placement/placement-guard.ts": "543e3a4b77d8fa3ceb3de9bccd50ef9d5c6ac7698febbd854e716ee89b18ce8e",
     "proprietary/placement/placement-primaries.ts": "af1e4c2fe5a86d29a4acb9b7a374a296520f70fe8a4774af678a309af4785c25",
-    "proprietary/placement/placement-runner.ts": "df90064101077c0bd121912b5b22627954f71976c270356fc78de3f31f573fce",
-    "proprietary/placement/placement-steps.ts": "5db460e4a4122114d834a954b14e1734543e4544610350ee4601aead6d6a355e",
+    "proprietary/placement/placement-runner.ts": "847354b350f204a9a8ef75153da53b76f5ff2297f38d715b09a4c7c895c2bf16",
+    "proprietary/placement/placement-steps.ts": "e803a968ba115ff52c667f4a344b7b431bc1b3259def7e934c5f3574b6f50514",
     "proprietary/placement/placement-support.ts": "7807d67fcc17f44858ce8d5429850f0dec1d55b41c465b9995025f62bca72c77",
     "proprietary/placement/placement-trigger.ts": "7984faae0391e1acee410ed35d091856efca2d6b2805d51e227fb73bbcf0ebcb",
-    "proprietary/placement/placement.service.ts": "8caa1d091ffa4a81acdb3622f059f170211100dcc1100b7befde0162ae911554"
+    "proprietary/placement/placement.service.ts": "150b800c104d073feab13c5863cfa609feae0c52090629edc70f24967ad35f5e"
   }
 }
