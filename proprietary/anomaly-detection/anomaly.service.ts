@@ -12568,20 +12568,20 @@ export class AnomalyService
         rebalance: detail && this.withExecution(connectionId, detail, false).rebalance,
       };
     };
-    const missing = (): RebalanceRunResult => {
+    const missing = (verdict: RebalanceVerdict | undefined): RebalanceRunResult => {
       if (!this.clusterDiscovery || !this.dialsDataNodes(connectionId)) {
         return { status: 'blocked', blockedBy: 'not_dialed' };
       }
       if (this.slotMigrationRunning(connectionId, false)) {
         return { status: 'blocked', blockedBy: 'migration_running' };
       }
-      if (options.part && !(cached && isDefinitiveNoPlan(cached))) {
+      if (options.part && !(verdict && isDefinitiveNoPlan(verdict))) {
         return { status: 'blocked', blockedBy: 'gate', blockers: [PLAN_NOT_READY] };
       }
       return changed('no_plan');
     };
     const cached = this.hotShardRebalance.get(connectionId)?.get(signature)?.verdict;
-    if (cached?.kind !== 'plan') return missing();
+    if (cached?.kind !== 'plan') return missing(cached);
     let plan = cached;
     const blockedBy = this.rebalanceExecution(connectionId, plan, false).blockedBy;
     if (blockedBy) return { status: 'blocked', blockedBy };
@@ -12613,7 +12613,7 @@ export class AnomalyService
     }
     const latest = this.hotShardRebalance.get(connectionId)?.get(signature)?.verdict;
     if (latest !== cached) {
-      if (latest?.kind !== 'plan') return missing();
+      if (latest?.kind !== 'plan') return missing(latest);
       const remade =
         matches(latest) &&
         latest.support === plan.support &&

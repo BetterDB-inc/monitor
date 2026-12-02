@@ -6358,6 +6358,28 @@ describe('AnomalyService', () => {
             expect((await store.listPlacementActions('conn-a', {})).items).toEqual([]);
           });
 
+          it.each([
+            ['cluster_hot', { status: 'changed', reason: 'no_plan' }],
+            ['settling', NOT_READY],
+          ])(
+            'answers part of a plan by the %s verdict a poll holds after the re-check',
+            async (reason, answer) => {
+              enable();
+              const { calls, discovery } = await planned();
+              const isolated = (discovery as any).discoverNodesIsolated as jest.Mock;
+              const read = isolated.getMockImplementation()!;
+              isolated.mockImplementationOnce(async () => {
+                holdVerdict({ kind: 'no_plan', reason });
+                return read();
+              });
+
+              expect(
+                await service.prepareSlotMove('conn-a', 'a0000000', MOVES, { part: true }),
+              ).toMatchObject(answer);
+              expect(calls).toEqual([]);
+            },
+          );
+
           it('starts when a poll makes the same moves again during the re-check', async () => {
             enable();
             const { calls, discovery } = await planned();
