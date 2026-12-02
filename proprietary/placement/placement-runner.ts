@@ -218,7 +218,7 @@ export type PlacementCancelResult =
 
 export type PlacementActionMissing =
   | { status: 'not_found' }
-  | { status: 'not_proposed'; state: PlacementActionState };
+  | { status: 'not_proposed'; state: PlacementActionState; message?: string };
 
 export type PlacementApproveResult = RebalanceRunResult | PlacementActionMissing;
 
@@ -284,6 +284,8 @@ const GATE_NOT_READY = closedGate('The safety checks are not ready yet.');
 const GATE_UNREADABLE = closedGate('Could not run the safety checks.');
 const CLUSTER_UNREADABLE = closedGate('Could not read the cluster.');
 const NODE_HELD = 'Another placement action holds a node of this plan.';
+const PROPOSAL_NODE_HELD =
+  'Another placement action holds a node of this plan, so this proposal ended.';
 const HOLDING: Partial<Record<PlacementActionState, string>> = {
   rolling_back: 'rolling back',
   aborted_pending: 'stopping',
@@ -953,7 +955,12 @@ export class PlacementRunner implements SlotMoveFollower {
         steps.push(written ?? step);
       }
       const entry = this.remember({ action: approved, steps });
-      return await this.launch(entry, actor, seedId, prepared, policy);
+      const result = await this.launch(entry, actor, seedId, prepared, policy);
+      if (result.status !== 'blocked') return result;
+      const { action } = this.entryOf(seedId, actionId);
+      return action.state === 'expired' && action.message === NODE_HELD
+        ? { status: 'not_proposed', state: action.state, message: PROPOSAL_NODE_HELD }
+        : result;
     } finally {
       this.starting.delete(seedId);
     }

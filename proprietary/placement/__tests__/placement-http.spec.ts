@@ -44,6 +44,19 @@ describe('placementRefusal', () => {
     });
   });
 
+  it('says why a proposal ended before it started', () => {
+    const ended = { status: 'not_proposed' as const, state: 'expired' as const };
+    expect(placementRefusal({ ...ended, message: 'Ended.' }).getResponse()).toEqual({
+      reason: 'not_proposed',
+      state: 'expired',
+      message: 'Ended.',
+    });
+    expect(placementRefusal(ended).getResponse()).toEqual({
+      reason: 'not_proposed',
+      state: 'expired',
+    });
+  });
+
   it.each([
     [{ status: 'blocked' as const, blockedBy: 'gate' as const }, ForbiddenException, 403],
     [{ status: 'refused' as const, message: 'no' }, BadGatewayException, 502],

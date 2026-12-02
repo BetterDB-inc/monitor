@@ -75,7 +75,11 @@ function bodyOf(
     case 'not_found':
       return options.missing;
     case 'not_proposed':
-      return { reason: 'not_proposed', state: result.state };
+      return {
+        reason: 'not_proposed',
+        state: result.state,
+        ...(result.message ? { message: result.message } : {}),
+      };
     case 'not_running':
       return { reason: 'not_running' };
     case 'foreign_job':

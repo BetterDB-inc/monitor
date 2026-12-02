@@ -3924,6 +3924,48 @@ describe('PlacementRunner', () => {
       expect((await store.getPlacementAction(id))?.action.state).toBe('proposed');
     });
 
+    it('ends a proposal whose node another monitor took after the check', async () => {
+      const id = await propose();
+      const transition = store.transitionPlacementAction.bind(store);
+      jest
+        .spyOn(store, 'transitionPlacementAction')
+        .mockImplementation(async (actionId, from, patch) => {
+          if (actionId === id && patch.state === 'running') {
+            await store.createPlacementAction(
+              {
+                ...(await store.getPlacementAction(id))!.action,
+                id: 'holder',
+                clusterNodes: ['t3', 't1'],
+                plan: plan('t3', ['t1']),
+                sourceShardId: 't3',
+                state: 'approved',
+                approvedBy: null,
+                proposedBy: 'monitor-b',
+              },
+              [],
+            );
+            await transition('holder', ['approved'], { state: 'running', startedAt: START });
+          }
+          return transition(actionId, from, patch);
+        });
+
+      const result = await runner().approve(id, confirmed(), ACTOR, 'ui', POLICY);
+
+      expect(result).toEqual({
+        status: 'not_proposed',
+        state: 'expired',
+        message: 'Another placement action holds a node of this plan, so this proposal ended.',
+      });
+      expect(PLACEMENT_HTTP_STATUS[result.status]).toBe(409);
+      const read = await store.getPlacementAction(id);
+      expect(read?.action).toMatchObject({
+        state: 'expired',
+        message: 'Another placement action holds a node of this plan.',
+      });
+      expect(read?.steps.some((step) => step.state === 'planned')).toBe(false);
+      expect(port.sends).toEqual([]);
+    });
+
     it.each([
       ['no_plan', 'The hot shard has no plan any more, so this proposal ended.'],
       ['slots_moved', 'The hot shard no longer owns these slots, so this proposal ended.'],
