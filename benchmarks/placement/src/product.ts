@@ -11,6 +11,7 @@ export type {
 export { ShardLoadTracker } from '../../../apps/api/src/cluster/shard-load';
 export { resolveStalenessMs } from '../../../apps/api/src/prometheus/staleness';
 export { isManagedProviderBuild } from '../../../apps/api/src/monitor/provider-detector';
+export { isCloudModeValue } from '../../../apps/api/src/common/utils/cloud-mode';
 export {
   type HashTagAdvice,
   type HashTagRead,
@@ -57,6 +58,10 @@ export {
   PLACEMENT_STEP_PAUSE_MS,
 } from '../../../proprietary/placement/placement-steps';
 export { SYSTEM_PLACEMENT_ACTOR } from '../../../proprietary/placement/placement-actor';
+export {
+  PLACEMENT_GUARD_PING_MS,
+  pingBaselineFrom,
+} from '../../../proprietary/placement/placement-guard';
 export { MemoryAdapter } from '../../../apps/api/src/storage/adapters/memory.adapter';
 export { placementBalance } from '../../../proprietary/placement/placement-balance';
 export { PlacementTriggers } from '../../../proprietary/placement/placement-trigger';
@@ -89,6 +94,7 @@ const pinFile = join(__dirname, '..', 'product-pin.json');
 
 export const PINNED_FILES = [
   'apps/api/src/cluster/shard-load.ts',
+  'apps/api/src/common/utils/cloud-mode.ts',
   'apps/api/src/monitor/provider-detector.ts',
   'apps/api/src/prometheus/staleness.ts',
   'apps/api/src/storage/adapters/memory.adapter.ts',
@@ -101,6 +107,7 @@ export const PINNED_FILES = [
   'proprietary/placement/placement-balance.ts',
   'proprietary/placement/placement-facts.ts',
   'proprietary/placement/placement-gate.ts',
+  'proprietary/placement/placement-guard.ts',
   'proprietary/placement/placement-primaries.ts',
   'proprietary/placement/placement-runner.ts',
   'proprietary/placement/placement-steps.ts',

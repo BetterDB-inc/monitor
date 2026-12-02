@@ -1,3 +1,7 @@
+import {
+  PLACEMENT_PROPOSAL_ENDED,
+  type PlacementProposalEndedReason,
+} from '@betterdb/shared';
 import type {
   PlacementAction,
   PlacementGateResult,
@@ -26,7 +30,18 @@ export const PLACEMENT_STEP_PAUSE_MS = 120_000;
 export const PLACEMENT_STEP_BLOCKED_MS = 30 * 60_000;
 export const PLACEMENT_APPROVED_BLOCKED_MS = 15 * 60_000;
 export const PLACEMENT_APPROVED_START_MS = 60_000;
+export const PLACEMENT_PROPOSAL_TIMED_OUT = 'Not approved within 30 minutes.';
+export const PLACEMENT_PROPOSAL_PLAN_CHANGED = 'The plan changed before it was approved.';
+export const PLACEMENT_PROPOSAL_POLICY_CHANGED = 'The policy changed before it was approved.';
+export const PLACEMENT_PROPOSAL_NOT_SENT = 'Not sent: the proposal expired.';
+export const PLACEMENT_PROPOSAL_UNMATCHED = 'No current plan includes these moves.';
 export const PLACEMENT_BUDGET_WINDOW_MS = 60 * 60_000;
+
+export function placementProposalEndedMessage(reason: string): string | null {
+  return reason in PLACEMENT_PROPOSAL_ENDED
+    ? PLACEMENT_PROPOSAL_ENDED[reason as PlacementProposalEndedReason]
+    : null;
+}
 
 const DAY_MS = 24 * 60 * 60_000;
 
@@ -67,6 +82,7 @@ export function stepsOf(
     job: null,
     cancelRequestedAt: null,
     cancelAcceptedAt: null,
+    cancelMaybeSentAt: null,
     failedBeforeCancel: null,
     bytesEstimated: bytes(move),
     keysMoved: move.keyCount,
@@ -201,8 +217,9 @@ export function stepAsRun(step: PlacementStep): RebalanceRun {
   const job = step.job;
   const live = step.state === 'sending' || step.state === 'running';
   const ended = viewJobState(step);
+  const cancelAcceptedAt = step.cancelAcceptedAt ?? step.cancelMaybeSentAt ?? undefined;
   const heldForCancel =
-    ended === 'failed' && step.cancelRequestedAt != null && step.cancelAcceptedAt == null;
+    ended === 'failed' && step.cancelRequestedAt != null && cancelAcceptedAt === undefined;
   const state: RebalanceJobState = heldForCancel ? 'running' : ended;
   const runJob: RunJob = defined({
     targetShardId: step.targetNodeId,
@@ -227,7 +244,7 @@ export function stepAsRun(step: PlacementStep): RebalanceRun {
     endedAt: live ? undefined : (step.endedAt ?? undefined),
     failedBeforeCancel: step.failedBeforeCancel ?? undefined,
     cancelRequestedAt: step.cancelRequestedAt ?? undefined,
-    cancelAcceptedAt: step.cancelAcceptedAt ?? undefined,
+    cancelAcceptedAt,
   });
 }
 

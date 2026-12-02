@@ -40,6 +40,20 @@ describe('actionFor', () => {
     });
   });
 
+  it('names a placement action request by the action, not the instance, on MCP routes', () => {
+    expect(actionFor('POST', '/api/mcp/instance/:id/placement/actions/:actionId/cancel')).toBe(
+      'placement.action.cancel',
+    );
+    expect(targetFor('placement.action.cancel', { id: 'seed', actionId: 'p1' }, {}, null)).toEqual({
+      type: 'placement_action',
+      id: 'p1',
+    });
+    expect(targetFor('placement.action.cancel', { id: 'p2' }, {}, null)).toEqual({
+      type: 'placement_action',
+      id: 'p2',
+    });
+  });
+
   it('strips the api prefix and upper-cases the method', () => {
     expect(actionFor('post', '/api/connections')).toBe('connection.create');
   });

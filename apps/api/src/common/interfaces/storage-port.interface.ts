@@ -45,6 +45,7 @@ import type {
   PlacementPolicy,
   PlacementModeWrite,
   PlacementSettingsWrite,
+  PlacementPauseWrite,
   PlacementAction,
   PlacementActionListParams,
   PlacementActionPage,
@@ -283,12 +284,13 @@ export interface AnomalyQueryOptions {
   scope?: AnomalyScopeFilter;
   nodeAddr?: string | null;
   commands?: string[];
+  dedupeKeys?: string[];
 }
 
 export interface CorrelatedGroupQueryOptions
   extends Omit<
     AnomalyQueryOptions,
-    'metricType' | 'resolved' | 'order' | 'after' | 'nodeAddr' | 'commands'
+    'metricType' | 'resolved' | 'order' | 'after' | 'nodeAddr' | 'commands' | 'dedupeKeys'
   > {
   patterns?: string[];
   involvingConnectionId?: string;
@@ -722,6 +724,7 @@ export interface StoragePort {
 
   // Anomaly Methods - connectionId required for writes, optional filter for reads
   saveAnomalyEvent(event: StoredAnomalyEvent, connectionId: string): Promise<string>;
+  saveAnomalyEventIfNoneOpen(event: StoredAnomalyEvent, connectionId: string): Promise<boolean>;
   saveAnomalyEvents(events: StoredAnomalyEvent[], connectionId: string): Promise<number>;
   getAnomalyEvents(options?: AnomalyQueryOptions): Promise<StoredAnomalyEvent[]>;
   getAnomalyStats(
@@ -883,7 +886,12 @@ export interface StoragePort {
     write: PlacementSettingsWrite,
     expectedVersion: number,
   ): Promise<PlacementPolicy | null>;
+  savePlacementPause(write: PlacementPauseWrite): Promise<PlacementPolicy>;
   createPlacementAction(action: PlacementAction, steps: PlacementStep[]): Promise<PlacementAction>;
+  createPlacementActionIfNoneOpen(
+    action: PlacementAction,
+    steps: PlacementStep[],
+  ): Promise<PlacementAction | null>;
   getPlacementAction(
     id: string,
   ): Promise<{ action: PlacementAction; steps: PlacementStep[] } | null>;

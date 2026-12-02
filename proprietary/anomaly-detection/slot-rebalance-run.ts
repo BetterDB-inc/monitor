@@ -1,4 +1,9 @@
-import { clusterNodeState, type ClusterNodeState, type PlacementBlocker } from '@betterdb/shared';
+import {
+  clusterNodeState,
+  type ClusterNodeState,
+  type PlacementActionState,
+  type PlacementBlocker,
+} from '@betterdb/shared';
 import type { ClusterNode } from '@app/common/types/metrics.types';
 import type { ShardLoadSample } from '@app/cluster/shard-load';
 import { median } from '../latency-regression/regression-detector';
@@ -16,6 +21,12 @@ export const REBALANCE_OUTCOME_WAIT_MS = 10 * 60_000;
 export const REBALANCE_RUN_KEPT_MS = 60 * 60_000;
 export const REBALANCE_FOLLOW_MS = 5_000;
 export const REBALANCE_CANCEL_PENDING_MS = 10_000;
+export const PLAN_NOT_READY: PlacementBlocker = {
+  kind: 'unknown',
+  scope: 'source',
+  detail:
+    'This monitor has no plan for the hot shard yet, so the proposal stays open. Try again in a minute.',
+};
 
 export type RebalanceRecheckFailure =
   | 'slots_moved'
@@ -143,7 +154,8 @@ export type RebalanceRunResult =
       reason: 'no_plan' | 'plan_changed' | RebalanceRecheckFailure;
       rebalance?: RebalanceVerdict;
     }
-  | { status: 'refused'; message: string; serverReply?: true };
+  | { status: 'refused'; message: string; serverReply?: true }
+  | { status: 'open_action'; actionId: string; state: PlacementActionState };
 
 export type RebalanceCancelResult =
   | { status: 'cancelling'; run: RebalanceRunView }
@@ -163,19 +175,40 @@ export function executionBlocker(
   return undefined;
 }
 
-const rangeKey = (ranges: ReadonlyArray<readonly [number, number]>) =>
+export const rangeKey = (ranges: ReadonlyArray<readonly [number, number]>) =>
   ranges.map(([start, end]) => `${start}-${end}`).join(',');
 
 export function sameMoves(plan: RebalancePlan, confirmed: readonly ConfirmedMove[]): boolean {
   return (
     plan.moves.length === confirmed.length &&
-    plan.moves.every(
+    confirmed.every(
       (move, index) =>
-        move.targetShardId === confirmed[index].targetShardId &&
-        rangeKey(move.ranges) === rangeKey(confirmed[index].ranges),
+        plan.moves[index].targetShardId === move.targetShardId &&
+        rangeKey(plan.moves[index].ranges) === rangeKey(move.ranges),
     )
   );
 }
+
+const confirmedKey = (move: ConfirmedMove | RebalancePlan['moves'][number]) =>
+  `${move.targetShardId}:${rangeKey(move.ranges)}`;
+
+export function pickMoves(
+  plan: RebalancePlan,
+  confirmed: readonly ConfirmedMove[],
+): RebalancePlan['moves'] | null {
+  if (confirmed.length === 0) return null;
+  const left = [...plan.moves];
+  const picked: RebalancePlan['moves'] = [];
+  for (const move of confirmed) {
+    const index = left.findIndex((each) => confirmedKey(each) === confirmedKey(move));
+    if (index < 0) return null;
+    picked.push(...left.splice(index, 1));
+  }
+  return picked;
+}
+
+export const sameMovesInAnyOrder = (plan: RebalancePlan, confirmed: readonly ConfirmedMove[]) =>
+  plan.moves.length === confirmed.length && pickMoves(plan, confirmed) !== null;
 
 const MAX_SLOT = 16383;
 

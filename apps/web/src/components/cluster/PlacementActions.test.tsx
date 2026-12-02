@@ -1,0 +1,627 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import {
+  DEFAULT_PLACEMENT_SETTINGS,
+  PLACEMENT_OPEN_STATES,
+  type PlacementActionView,
+  type PlacementSettings,
+  type PlacementStatus,
+} from '@betterdb/shared';
+import type { RebalancePlan } from '../../types/anomaly';
+import type { DiscoveredNode } from '../../types/cluster';
+
+const { api, canMutate } = vi.hoisted(() => ({
+  api: {
+    listActions: vi.fn(),
+    approveAction: vi.fn(),
+    rejectAction: vi.fn(),
+    cancelAction: vi.fn(),
+    pause: vi.fn(),
+    resume: vi.fn(),
+    clusterNodes: vi.fn(),
+  },
+  canMutate: vi.fn(() => true),
+}));
+
+vi.mock('../../api/placement', () => ({ placementApi: api }));
+vi.mock('../../hooks/useCanMutate', () => ({ useCanMutate: canMutate }));
+
+import { ApiError } from '../../api/client';
+import { PlacementActions } from './PlacementActions';
+
+const CREATED = new Date(2026, 10, 26, 14, 0).getTime();
+const EXPIRES = new Date(2026, 10, 26, 14, 30).toLocaleTimeString([], {
+  hour: '2-digit',
+  minute: '2-digit',
+});
+const PAUSED = new Date(2026, 10, 26, 13, 5);
+const PAUSED_TIME = PAUSED.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+const SOURCE = 'aaaaaaaa11';
+const TARGET = 'bbbbbbbb22';
+
+const plan: RebalancePlan = {
+  kind: 'plan',
+  action: 'spread',
+  effect: 'resolves',
+  sourceShardId: SOURCE,
+  moves: [
+    {
+      targetShardId: TARGET,
+      targetAddr: '10.0.0.2:6379',
+      ranges: [
+        [0, 99],
+        [200, 200],
+      ],
+      slotCount: 101,
+      keyCount: 1200,
+      cpuUsecPerSecond: 200_000,
+      shareOfShard: 0.3,
+    },
+  ],
+  pinnedSlots: [],
+  projection: [
+    {
+      shardId: SOURCE,
+      nodeAddr: '10.0.0.1:6379',
+      role: 'source',
+      before: { cpuUsecPerSecond: 900_000, share: 0.6, ratio: 3 },
+      after: { cpuUsecPerSecond: 700_000, share: 0.45, ratio: 1.2 },
+    },
+    {
+      shardId: TARGET,
+      nodeAddr: '10.0.0.2:6379',
+      role: 'target',
+      before: { cpuUsecPerSecond: 300_000, share: 0.2, ratio: 1 },
+      after: { cpuUsecPerSecond: 500_000, share: 0.33, ratio: 1.1 },
+    },
+  ],
+  medianBefore: 300_000,
+  medianAfter: 300_000,
+  warnings: [{ code: 'fewer_replicas', shardId: TARGET }],
+  plannedAfter: [],
+};
+
+function action(overrides: Partial<PlacementActionView> = {}): PlacementActionView {
+  return {
+    id: 'act-1',
+    connectionId: 'conn-1',
+    clusterNodes: [SOURCE, TARGET],
+    kind: 'spread',
+    state: 'proposed',
+    modeAtCreation: 'approve',
+    plan,
+    settingsSnapshot: {
+      ...DEFAULT_PLACEMENT_SETTINGS,
+      maxMigrationsPerHour: 3,
+      maxBytesPerHour: 1024 ** 3,
+      abortLatencyMs: 60,
+      resolveRatio: 1.3,
+      maintenanceWindows: [{ days: [1, 2], start: '02:00', durationMinutes: 120 }],
+    },
+    policyVersion: 2,
+    gateDecisions: [],
+    approvedBy: null,
+    proposedBy: null,
+    loadBefore: null,
+    loadProjected: { projectedRatio: 1.2 },
+    loadMeasured: null,
+    verdict: null,
+    sourceShardId: SOURCE,
+    rollbackOf: null,
+    rolledBackBy: null,
+    createdAt: CREATED,
+    approvedAt: null,
+    startedAt: null,
+    endedAt: null,
+    verifiedAt: null,
+    anomalyEventIds: [],
+    message: null,
+    ...overrides,
+  };
+}
+
+const running = action({
+  id: 'act-2',
+  state: 'running',
+  approvedAt: CREATED,
+  startedAt: CREATED,
+  approvedBy: { source: 'ui', userId: 'u1', email: null, via: 'session', tokenId: null },
+});
+
+const nodes: DiscoveredNode[] = [
+  {
+    id: SOURCE,
+    address: '10.0.0.1:6379',
+    role: 'master',
+    slots: [],
+    state: 'connected' as DiscoveredNode['state'],
+    healthy: true,
+    collected: true,
+  },
+  {
+    id: 'replica-1',
+    address: '10.0.0.11:6379',
+    role: 'replica',
+    masterId: SOURCE,
+    slots: [],
+    state: 'connected' as DiscoveredNode['state'],
+    healthy: true,
+    collected: false,
+  },
+  {
+    id: TARGET,
+    address: '10.0.0.2:6379',
+    role: 'master',
+    slots: [],
+    state: 'connected' as DiscoveredNode['state'],
+    healthy: true,
+    collected: true,
+  },
+  {
+    id: 'cccccccc33',
+    address: '10.0.0.3:6379',
+    role: 'master',
+    slots: [],
+    state: 'connected' as DiscoveredNode['state'],
+    healthy: true,
+    collected: false,
+  },
+];
+
+async function show(
+  items: PlacementActionView[],
+  pausedAt: number | null = null,
+  discovered: DiscoveredNode[] = nodes,
+  settings: PlacementSettings = action().settingsSnapshot,
+  approving = true,
+) {
+  api.listActions.mockResolvedValue({ items, nextCursor: null });
+  api.clusterNodes.mockResolvedValue(discovered);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={client}>
+      <PlacementActions
+        connectionId="conn-1"
+        pausedAt={pausedAt}
+        settings={settings}
+        approving={approving}
+      />
+    </QueryClientProvider>,
+  );
+  await act(async () => {
+    await client.invalidateQueries();
+  });
+  return client;
+}
+
+const BLOCKED = {
+  allowed: false,
+  blockers: [
+    { kind: 'paused' as const, scope: 'cluster' as const, detail: 'Slot moves are paused.' },
+  ],
+  warnings: [],
+};
+
+const proposals = () => screen.findByRole('list', { name: 'Proposed slot moves' });
+
+async function openDialog(button: 'Approve' | 'Reject') {
+  const list = await proposals();
+  fireEvent.click(within(list).getByRole('button', { name: button }));
+  return screen.getByRole('dialog');
+}
+
+describe('PlacementActions', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    canMutate.mockReturnValue(true);
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date(2026, 10, 26, 14, 5) });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('reads the open actions of the cluster', async () => {
+    await show([]);
+
+    expect(api.listActions).toHaveBeenCalledWith(
+      'conn-1',
+      { states: [...PLACEMENT_OPEN_STATES] },
+      expect.anything(),
+    );
+  });
+
+  it('lists each proposal with Approve and Reject and when it expires', async () => {
+    await show([action()]);
+
+    const item = within(await proposals()).getByRole('listitem');
+    expect(item).toHaveTextContent('Move slots from 10.0.0.1:6379 to 10.0.0.2:6379.');
+    expect(item).toHaveTextContent('From 3x to 1.2x the median.');
+    expect(item).toHaveTextContent(`Expires at ${EXPIRES}.`);
+    expect(within(item).getByRole('button', { name: 'Approve' })).toBeEnabled();
+    expect(within(item).getByRole('button', { name: 'Reject' })).toBeEnabled();
+  });
+
+  it('says when no slot move is proposed', async () => {
+    await show([]);
+
+    expect(await screen.findByText('No slot move is proposed.')).toBeInTheDocument();
+  });
+
+  it('shows the policy an approval runs with, not the one the proposal was made under', async () => {
+    await show([action()], null, nodes, {
+      ...action().settingsSnapshot,
+      maxMigrationsPerHour: 5,
+      maintenanceWindows: [],
+    });
+
+    const dialog = await openDialog('Approve');
+    const rules = within(dialog).getByRole('list', { name: 'Policy rules' });
+    expect(rules).toHaveTextContent('At most 5 moves an hour.');
+    expect(rules).toHaveTextContent('No maintenance windows.');
+  });
+
+  it('repeats the warnings of the safety checks an approval would meet', async () => {
+    await show([
+      action({
+        gate: {
+          allowed: true,
+          blockers: [],
+          warnings: [
+            {
+              kind: 'outside_window',
+              scope: 'cluster',
+              detail: 'Outside every maintenance window.',
+            },
+          ],
+        },
+      }),
+    ]);
+
+    const dialog = await openDialog('Approve');
+    expect(within(dialog).getByRole('list', { name: 'Warnings' })).toHaveTextContent(
+      'Outside every maintenance window.',
+    );
+  });
+
+  it('holds Approve and says what the safety checks wait for while they block', async () => {
+    await show([action({ gate: BLOCKED })]);
+
+    const item = within(await proposals()).getByRole('listitem');
+    expect(item).toHaveTextContent('Waits for: Slot moves are paused.');
+    expect(within(item).getByRole('button', { name: 'Approve' })).toBeDisabled();
+    expect(within(item).getByRole('button', { name: 'Reject' })).toBeEnabled();
+  });
+
+  it('holds the approval in an open dialog once the safety checks block', async () => {
+    const client = await show([action()]);
+    await openDialog('Approve');
+
+    api.listActions.mockResolvedValue({ items: [action({ gate: BLOCKED })], nextCursor: null });
+    await act(async () => {
+      await client.invalidateQueries();
+    });
+
+    const dialog = screen.getByRole('dialog');
+    await waitFor(() => expect(dialog).toHaveTextContent('Waits for: Slot moves are paused.'));
+    expect(within(dialog).getByRole('button', { name: 'Approve' })).toBeDisabled();
+  });
+
+  it('says when an approval leaves the proposal open', async () => {
+    await show([action()]);
+
+    const dialog = await openDialog('Approve');
+
+    expect(dialog).toHaveTextContent(
+      'BetterDB starts these moves now if the safety checks still allow them. Otherwise the proposal stays open, unless its plan changed or another slot move took one of its nodes first. Slots that move stay on their target.',
+    );
+  });
+
+  it('shows no safety check warnings before the checks have run', async () => {
+    await show([action({ plan: { ...plan, warnings: [] } })]);
+
+    const dialog = await openDialog('Approve');
+    expect(within(dialog).queryByRole('list', { name: 'Warnings' })).not.toBeInTheDocument();
+  });
+
+  it('reads the nodes of the card connection only once a dialog opens', async () => {
+    await show([action()]);
+    expect(api.clusterNodes).not.toHaveBeenCalled();
+
+    await openDialog('Approve');
+
+    await waitFor(() =>
+      expect(api.clusterNodes).toHaveBeenCalledWith('conn-1', expect.any(AbortSignal)),
+    );
+  });
+
+  it('says it is reading the nodes until they arrive', async () => {
+    await show([action()]);
+    api.clusterNodes.mockReturnValue(new Promise(() => {}));
+
+    const dialog = await openDialog('Approve');
+
+    expect(within(dialog).getByText('Reading the nodes of these shards…')).toBeVisible();
+    expect(
+      within(dialog).queryByText(
+        'Could not tell which nodes of these shards the monitor connects to.',
+      ),
+    ).toBeNull();
+  });
+
+  it('repeats the moves, warnings, unwatched nodes and policy rules before approving', async () => {
+    api.approveAction.mockResolvedValue({});
+    await show([action()]);
+
+    const dialog = await openDialog('Approve');
+    expect(within(dialog).getByRole('heading', { name: 'Approve this slot move?' })).toBeVisible();
+    const moves = within(dialog).getByRole('list', { name: 'Moves' });
+    expect(moves).toHaveTextContent('Move slots 0-99 and 200 (101 slots');
+    expect(moves).toHaveTextContent('to shard bbbbbbbb at 10.0.0.2:6379');
+    expect(within(dialog).getByRole('list', { name: 'Warnings' })).toHaveTextContent(
+      'Shard bbbbbbbb has fewer replicas than the hot shard.',
+    );
+    const unwatched = await within(dialog).findByRole('list', { name: 'Unwatched nodes' });
+    expect(unwatched).toHaveTextContent('10.0.0.11:6379');
+    expect(unwatched).not.toHaveTextContent('10.0.0.3:6379');
+    const rules = within(dialog).getByRole('list', { name: 'Policy rules' });
+    expect(rules).toHaveTextContent('Aims to bring the hot shard under 1.3x the median.');
+    expect(rules).toHaveTextContent('At most 3 moves an hour.');
+    expect(rules).toHaveTextContent('At most 1.00 GB moved an hour.');
+    expect(rules).toHaveTextContent('slower than 60 ms');
+    expect(rules).toHaveTextContent('Mon, Tue from 02:00 UTC for 120 minutes');
+    expect(dialog).toHaveTextContent(`Expires at ${EXPIRES}.`);
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Approve' }));
+
+    await waitFor(() =>
+      expect(api.approveAction).toHaveBeenCalledWith('conn-1', 'act-1', [
+        {
+          targetShardId: TARGET,
+          ranges: [
+            [0, 99],
+            [200, 200],
+          ],
+        },
+      ]),
+    );
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+  });
+
+  it('says when the monitor connects to every node of the move', async () => {
+    await show(
+      [action()],
+      null,
+      nodes.map((node) => ({ ...node, collected: true })),
+    );
+
+    const dialog = await openDialog('Approve');
+    await waitFor(() =>
+      expect(dialog).toHaveTextContent('The monitor connects to every node of these shards.'),
+    );
+  });
+
+  it('cannot tell which nodes it watches when a target shard is missing from discovery', async () => {
+    await show(
+      [action()],
+      null,
+      nodes.filter((node) => node.id !== TARGET).map((node) => ({ ...node, collected: true })),
+    );
+
+    const dialog = await openDialog('Approve');
+    await waitFor(() =>
+      expect(dialog).toHaveTextContent(
+        'Could not tell which nodes of these shards the monitor connects to.',
+      ),
+    );
+    expect(dialog).not.toHaveTextContent('The monitor connects to every node of these shards.');
+  });
+
+  it('scrolls the details within the screen height and keeps the buttons outside them', async () => {
+    await show([action()]);
+
+    const dialog = await openDialog('Approve');
+    expect(dialog).toHaveClass('max-h-[90dvh]');
+    const details = within(dialog).getByRole('region', { name: 'Slot move details' });
+    expect(details).toHaveClass('min-h-0', 'overflow-y-auto');
+    expect(within(details).queryByRole('button', { name: 'Approve' })).toBeNull();
+    expect(within(dialog).getByRole('button', { name: 'Approve' })).toBeVisible();
+  });
+
+  it('repeats the same details before rejecting and sends the reject', async () => {
+    api.rejectAction.mockResolvedValue(action({ state: 'rejected' }));
+    await show([action()]);
+
+    const dialog = await openDialog('Reject');
+    expect(within(dialog).getByRole('heading', { name: 'Reject this slot move?' })).toBeVisible();
+    expect(
+      within(dialog).getByText(
+        'Nothing moves. For 30 minutes, no plan is proposed that sends any of these slots to the same target.',
+      ),
+    ).toBeVisible();
+    expect(within(dialog).getByRole('list', { name: 'Moves' })).toBeVisible();
+    expect(within(dialog).getByRole('list', { name: 'Warnings' })).toBeVisible();
+    expect(await within(dialog).findByRole('list', { name: 'Unwatched nodes' })).toBeVisible();
+    expect(within(dialog).getByRole('list', { name: 'Policy rules' })).toBeVisible();
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Reject' }));
+
+    await waitFor(() => expect(api.rejectAction).toHaveBeenCalledWith('conn-1', 'act-1'));
+    expect(api.approveAction).not.toHaveBeenCalled();
+  });
+
+  it('shows what the safety checks wait for when an approval is held back', async () => {
+    api.approveAction.mockRejectedValue(
+      new ApiError('Forbidden', 403, {
+        blockedBy: 'gate',
+        blockers: [
+          { kind: 'latency', scope: 'target', detail: '10.0.0.2:6379 answers PING in 90 ms.' },
+        ],
+      }),
+    );
+    await show([action()]);
+
+    const dialog = await openDialog('Approve');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Approve' }));
+
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+      'Waits for: 10.0.0.2:6379 answers PING in 90 ms.',
+    );
+  });
+
+  it('reads the proposals again when the plan changed', async () => {
+    api.approveAction.mockRejectedValue(new ApiError('Conflict', 409, { reason: 'plan_changed' }));
+    await show([action()]);
+    api.listActions.mockClear();
+
+    const dialog = await openDialog('Approve');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Approve' }));
+
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+      'The proposal changed since it was shown.',
+    );
+    await waitFor(() => expect(api.listActions).toHaveBeenCalled());
+  });
+
+  it.each([
+    ['no_plan', 'The hot shard has no plan any more, so this proposal ended.'],
+    ['slots_moved', 'The hot shard no longer owns these slots, so this proposal ended.'],
+    ['source_unhealthy', 'The hot shard is not a healthy primary now, so this proposal ended.'],
+    ['target_unhealthy', 'A target shard is not a healthy primary now, so this proposal ended.'],
+    [
+      'policy_excludes',
+      'The placement policy now excludes a shard or a slot of this proposal, so it ended.',
+    ],
+  ])('explains a proposal the recheck ended with %s', async (reason, text) => {
+    api.approveAction.mockRejectedValue(new ApiError('Conflict', 409, { reason }));
+    await show([action()]);
+
+    const dialog = await openDialog('Approve');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Approve' }));
+
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(text);
+  });
+
+  it('says the proposal ended when another move took one of its nodes first', async () => {
+    const message = 'Another placement action holds a node of this plan, so this proposal ended.';
+    api.approveAction.mockRejectedValue(
+      new ApiError('Conflict', 409, { reason: 'not_proposed', state: 'expired', message }),
+    );
+    await show([action()]);
+    api.listActions.mockClear();
+
+    const dialog = await openDialog('Approve');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Approve' }));
+
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(message);
+    await waitFor(() => expect(api.listActions).toHaveBeenCalled());
+  });
+
+  it('says a proposal is no longer open when the server gives no reason', async () => {
+    api.approveAction.mockRejectedValue(
+      new ApiError('Conflict', 409, { reason: 'not_proposed', state: 'rejected' }),
+    );
+    await show([action()]);
+
+    const dialog = await openDialog('Approve');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Approve' }));
+
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+      'This proposal is no longer open.',
+    );
+  });
+
+  it('shows the message of a server that refused the move', async () => {
+    api.approveAction.mockRejectedValue(
+      new ApiError('Bad Gateway', 502, { message: 'ERR slot 5 is migrating' }),
+    );
+    await show([action()]);
+
+    const dialog = await openDialog('Approve');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Approve' }));
+
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('ERR slot 5 is migrating');
+  });
+
+  it('offers Cancel on a running action and sends it after a confirmation', async () => {
+    api.cancelAction.mockResolvedValue({});
+    await show([running]);
+
+    const list = await screen.findByRole('list', { name: 'Running slot moves' });
+    const item = within(list).getByRole('listitem');
+    expect(item).toHaveTextContent('Running');
+    fireEvent.click(within(item).getByRole('button', { name: 'Cancel' }));
+    const dialog = screen.getByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel the move' }));
+
+    await waitFor(() => expect(api.cancelAction).toHaveBeenCalledWith('conn-1', 'act-2'));
+  });
+
+  it('shows only the running moves, their Cancel and Resume outside Approve mode', async () => {
+    await show([action(), running], PAUSED.getTime(), nodes, action().settingsSnapshot, false);
+
+    const list = await screen.findByRole('list', { name: 'Running slot moves' });
+    expect(within(list).getByRole('button', { name: 'Cancel' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Resume' })).toBeInTheDocument();
+    expect(screen.queryByRole('list', { name: 'Proposed slot moves' })).not.toBeInTheDocument();
+    expect(screen.queryByText('No slot move is proposed.')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument();
+  });
+
+  it('offers no Pause outside Approve mode', async () => {
+    await show([], null, nodes, action().settingsSnapshot, false);
+
+    await waitFor(() => expect(api.listActions).toHaveBeenCalled());
+    expect(screen.queryByRole('button', { name: 'Pause slot moves' })).not.toBeInTheDocument();
+  });
+
+  it('shows Pause while nothing is proposed and sends it', async () => {
+    api.pause.mockResolvedValue({ pausedAt: PAUSED.getTime() } as PlacementStatus);
+    await show([]);
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Pause slot moves' }));
+
+    await waitFor(() => expect(api.pause).toHaveBeenCalledWith('conn-1'));
+  });
+
+  it.each([
+    ['Pause slot moves', null, 'pause'],
+    ['Resume', PAUSED.getTime(), 'resume'],
+  ] as const)('shows why %s failed', async (button, pausedAt, call) => {
+    api[call].mockRejectedValue(new ApiError('Bad Gateway', 502, { message: 'Storage is down.' }));
+    await show([], pausedAt);
+
+    fireEvent.click(await screen.findByRole('button', { name: button }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Storage is down.');
+  });
+
+  it('says since when slot moves are paused and offers Resume', async () => {
+    api.resume.mockResolvedValue({ pausedAt: null } as PlacementStatus);
+    await show([action()], PAUSED.getTime());
+
+    expect(await screen.findByText(`Paused since ${PAUSED_TIME}.`)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Pause slot moves' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Resume' }));
+
+    await waitFor(() => expect(api.resume).toHaveBeenCalledWith('conn-1'));
+  });
+
+  it('lets a member see the proposals and the pause without acting on them', async () => {
+    canMutate.mockReturnValue(false);
+    await show([action(), running], PAUSED.getTime());
+
+    expect(within(await proposals()).getByRole('listitem')).toHaveTextContent(
+      'Move slots from 10.0.0.1:6379 to 10.0.0.2:6379.',
+    );
+    expect(screen.getByText(`Paused since ${PAUSED_TIME}.`)).toBeInTheDocument();
+    for (const name of ['Approve', 'Reject', 'Cancel', 'Resume', 'Pause slot moves']) {
+      expect(screen.queryByRole('button', { name })).not.toBeInTheDocument();
+    }
+    expect(
+      screen.getByText('Only an admin can approve, reject, cancel or pause slot moves.'),
+    ).toBeInTheDocument();
+  });
+});

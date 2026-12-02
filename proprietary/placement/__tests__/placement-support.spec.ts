@@ -24,6 +24,7 @@ function facts(overrides: Partial<PlacementSupportFacts> = {}): PlacementSupport
     slotMigrationFlag: true,
     memoryStorage: false,
     signIn: true,
+    cloud: false,
     ...overrides,
   };
 }
@@ -204,6 +205,22 @@ describe('judgePlacementSupport', () => {
       approve: null,
       auto: 'no_sign_in',
     });
+  });
+
+  it('gates no sign-in on Approve too in a cloud workspace', () => {
+    const f = facts({ signIn: false, cloud: true });
+    expect(blockedBy(f)).toEqual({
+      observe: null,
+      recommend: null,
+      approve: 'no_sign_in',
+      auto: 'no_sign_in',
+    });
+    expect(judgePlacementSupport(f).issues).toEqual([
+      {
+        reason: 'no_sign_in',
+        detail: 'Approve and Auto need workspace roles, which cloud workspaces do not check yet.',
+      },
+    ]);
   });
 
   it('lists every failing reason in order and picks the first that blocks each mode', () => {

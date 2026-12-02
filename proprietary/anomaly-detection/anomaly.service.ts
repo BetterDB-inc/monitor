@@ -43,6 +43,7 @@ import {
   type PlacementAction,
   type PlacementStep,
   type ServedClusterNodeRef,
+  PLACEMENT_PROPOSAL_TTL_MS,
 } from '@betterdb/shared';
 import { AnomalySavedBus, SavedAnomaly } from '@app/common/services/anomaly-saved-bus';
 import { ClientListCache } from '@app/common/services/client-list-cache';
@@ -128,6 +129,7 @@ import {
 } from './hash-tag-advisor';
 import {
   REBALANCE_REFRESH_MS,
+  isDefinitiveNoPlan,
   isTransientNoPlan,
   type RebalanceExecution,
   type RebalanceExecutionBlocker,
@@ -165,6 +167,7 @@ import {
   type PlacementNodeFacts,
 } from '../placement/placement-facts';
 import {
+  PLAN_NOT_READY,
   type ConfirmedMove,
   type RebalanceRunResult,
   type RunNode,
@@ -173,6 +176,7 @@ import {
   runNodesOf,
   cancelledFailure,
   recheckFailure,
+  pickMoves,
   sameMoves,
 } from './slot-rebalance-run';
 import type {
@@ -717,6 +721,8 @@ function outputBufferValues(
 const SEED_RETRY_BASE_MS = 30_000;
 const SEED_RETRY_MAX_MS = 5 * 60_000;
 const OPEN_EVENTS_MAX_RETRY_MS = 60_000;
+const GUARD_EVENT_SAVE_ATTEMPTS = 3;
+const GUARD_EVENT_SAVE_RETRY_MS = 500;
 
 const ADOPTED_METRICS: MetricType[] = [
   MetricType.CLIENT_SATURATION,
@@ -7566,6 +7572,11 @@ export class AnomalyService
     );
   }
 
+  placementNoPlan(connectionId: string, shardId: string): RebalanceNoPlanReason | null {
+    const kept = this.hotShardRebalance.get(connectionId)?.get(hotShardSignature(shardId));
+    return kept?.verdict.kind === 'no_plan' ? kept.verdict.reason : null;
+  }
+
   private observedNodeOf(connectionId: string): string | null {
     return (
       this.connectionRegistry.getObservedNodeId(connectionId) ??
@@ -7919,6 +7930,20 @@ export class AnomalyService
       pingP50Ms,
       memory,
     };
+  }
+
+  async pingNode(
+    connectionId: string,
+    nodeId: string,
+    timeoutMs: number,
+  ): Promise<number | null | 'unlisted' | 'no_slot'> {
+    const discovery = this.clusterDiscovery;
+    if (!discovery) return null;
+    return discovery.pingNodeAlone(nodeId, connectionId, timeoutMs);
+  }
+
+  keepPingClients(nodes: ReadonlyArray<{ connectionId: string; nodeId: string }>): void {
+    this.clusterDiscovery?.keepPingClients(nodes);
   }
 
   private async readShardInfo(
@@ -12532,8 +12557,11 @@ export class AnomalyService
     connectionId: string,
     shardId: string,
     confirmed: readonly ConfirmedMove[],
+    options: { part?: boolean } = {},
   ): Promise<SlotMovePrepared | RebalanceRunResult> {
     if (!this.slotMigrationEnabled()) return { status: 'blocked', blockedBy: 'flag_off' };
+    const matches = (plan: RebalancePlan) =>
+      options.part ? pickMoves(plan, confirmed) !== null : sameMoves(plan, confirmed);
     const signature = hotShardSignature(shardId);
     const changed = (
       reason: Extract<RebalanceRunResult, { status: 'changed' }>['reason'],
@@ -12545,12 +12573,24 @@ export class AnomalyService
         rebalance: detail && this.withExecution(connectionId, detail, false).rebalance,
       };
     };
+    const missing = (verdict: RebalanceVerdict | undefined): RebalanceRunResult => {
+      if (!this.clusterDiscovery || !this.dialsDataNodes(connectionId)) {
+        return { status: 'blocked', blockedBy: 'not_dialed' };
+      }
+      if (this.slotMigrationRunning(connectionId, false)) {
+        return { status: 'blocked', blockedBy: 'migration_running' };
+      }
+      if (options.part && !(verdict && isDefinitiveNoPlan(verdict))) {
+        return { status: 'blocked', blockedBy: 'gate', blockers: [PLAN_NOT_READY] };
+      }
+      return changed('no_plan');
+    };
     const cached = this.hotShardRebalance.get(connectionId)?.get(signature)?.verdict;
-    if (cached?.kind !== 'plan') return changed('no_plan');
+    if (cached?.kind !== 'plan') return missing(cached);
     let plan = cached;
     const blockedBy = this.rebalanceExecution(connectionId, plan, false).blockedBy;
     if (blockedBy) return { status: 'blocked', blockedBy };
-    if (!sameMoves(plan, confirmed)) return changed('plan_changed');
+    if (!matches(plan)) return changed('plan_changed');
     const discovery = this.clusterDiscovery;
     if (!discovery) return { status: 'blocked', blockedBy: 'not_dialed' };
     let nodes: DiscoveredNode[];
@@ -12578,9 +12618,9 @@ export class AnomalyService
     }
     const latest = this.hotShardRebalance.get(connectionId)?.get(signature)?.verdict;
     if (latest !== cached) {
-      if (latest?.kind !== 'plan') return changed('no_plan');
+      if (latest?.kind !== 'plan') return missing(latest);
       const remade =
-        sameMoves(latest, confirmed) &&
+        matches(latest) &&
         latest.support === plan.support &&
         !this.refusedRebalancePlans.has(latest);
       if (!remade) return changed('plan_changed');
@@ -12595,29 +12635,33 @@ export class AnomalyService
         message: `Could not read the placement policy: ${errorText(err)}`,
       };
     }
-    const excluded = movesExcludedBy(plan, {
+    const approved: RebalancePlan = options.part
+      ? { ...plan, moves: pickMoves(plan, confirmed) ?? [] }
+      : plan;
+    const excluded = movesExcludedBy(approved, {
       ...policy,
       excludedShardIds: excludedPrimaryIds(
         policy.excludedShardIds,
         nodes.map((node) => ({ id: node.id, master: node.masterId ?? '-' })),
       ),
     });
-    const failure = recheckFailure(plan, nodes) ?? (excluded ? 'policy_excludes' : undefined);
+    const failure = recheckFailure(approved, nodes) ?? (excluded ? 'policy_excludes' : undefined);
     const source = nodes.find((node) => node.id === plan.sourceShardId);
     if (failure || !source) {
       this.hotShardRebalance.get(connectionId)?.delete(signature);
       this.refusedRebalancePlans.set(plan, 'plan_outdated');
       return changed(failure ?? 'source_unhealthy');
     }
-    const memory = await this.readShardInfo(connectionId, plan.sourceShardId)
+    const bytesPerKey = await this.bytesPerKeyOf(connectionId, plan.sourceShardId);
+    return { status: 'ready', plan: approved, nodes, jobsBefore, bytesPerKey };
+  }
+
+  async bytesPerKeyOf(connectionId: string, shardId: string): Promise<number | null> {
+    const memory = await this.readShardInfo(connectionId, shardId)
       .then((info) => info && shardMemoryFromInfo(info))
       .catch(() => undefined);
-    const bytesPerKey = !memory
-      ? null
-      : memory.keyCount === 0
-        ? 0
-        : memory.usedBytes / memory.keyCount;
-    return { status: 'ready', plan, nodes, jobsBefore, bytesPerKey };
+    if (!memory) return null;
+    return memory.keyCount === 0 ? 0 : memory.usedBytes / memory.keyCount;
   }
 
   async readSlotMoves(connectionId: string, nodes?: readonly RunNode[]): Promise<SlotMoveRead> {
@@ -12712,7 +12756,7 @@ export class AnomalyService
     const verdict = this.hotShardRebalance
       .get(connectionId)
       ?.get(hotShardSignature(sourceShardId))?.verdict;
-    if (verdict?.kind === 'plan' && sameMoves(verdict, moves)) {
+    if (verdict?.kind === 'plan' && pickMoves(verdict, moves) !== null) {
       this.refusedRebalancePlans.set(verdict, 'server_refused');
     }
   }
@@ -12744,6 +12788,28 @@ export class AnomalyService
     return this.shardLoad?.getLatest(connectionId) ?? null;
   }
 
+  placementActionProposed(connectionId: string, action: PlacementAction): void {
+    const base = this.buildConnectionContext(connectionId);
+    if (!base) return;
+    const ctx = this.clusterEventContext(base);
+    const { moves, slots, sentence } = placementMovesOf(action);
+    this.webhookEventsProService
+      ?.dispatchPlacementActionProposed({
+        actionId: action.id,
+        sourceShardId: action.sourceShardId,
+        moves,
+        slots,
+        message: `Proposes moving ${sentence}`,
+        expiresAt: action.createdAt + PLACEMENT_PROPOSAL_TTL_MS,
+        timestamp: Date.now(),
+        instance: { host: ctx.host, port: ctx.port },
+        connectionId: ctx.connectionId,
+      })
+      .catch((err) => {
+        this.logger.error('Failed to dispatch placement.action.proposed webhook', err);
+      });
+  }
+
   async placementActionStarted(
     connectionId: string,
     action: PlacementAction,
@@ -12752,18 +12818,8 @@ export class AnomalyService
     const base = this.buildConnectionContext(connectionId);
     if (!base) return null;
     const ctx = this.clusterEventContext(base);
-    const plan = action.plan as RebalancePlan;
-    const moves = plan.moves.map((move) => ({
-      targetShardId: move.targetShardId,
-      targetAddr: move.targetAddr,
-      slots: move.slotCount,
-    }));
-    const slots = moves.reduce((total, move) => total + move.slots, 0);
-    const sourceAddr = plan.projection.find((row) => row.role === 'source')?.nodeAddr;
-    const steps = `${moves.length} ${moves.length === 1 ? 'step' : 'steps'}`;
-    const message = `Moving ${slots} slots off ${sourceAddr ?? action.sourceShardId} in ${steps}: ${moves
-      .map((move) => `${move.slots} to ${move.targetAddr}`)
-      .join(', ')}.`;
+    const { moves, slots, sourceAddr, sentence } = placementMovesOf(action);
+    const message = `Moving ${sentence}`;
     const event: AnomalyEvent = {
       id: randomUUID(),
       timestamp: Date.now(),
@@ -12809,18 +12865,88 @@ export class AnomalyService
     return event.id;
   }
 
+  async placementGuardTripped(
+    connectionId: string,
+    action: PlacementAction,
+    message: string,
+  ): Promise<void> {
+    const base = this.buildConnectionContext(connectionId);
+    if (!base) return;
+    const ctx = this.clusterEventContext(base);
+    const dedupeKey = `placement-guard:${action.id}`;
+    if (this.recentAnomalies.some((event) => event.dedupeKey === dedupeKey && !event.resolved)) {
+      return;
+    }
+    const sourceAddr = (action.plan as Partial<RebalancePlan> | null)?.projection?.find(
+      (row) => row.role === 'source',
+    )?.nodeAddr;
+    const event: AnomalyEvent = {
+      id: randomUUID(),
+      timestamp: Date.now(),
+      metricType: MetricType.PLACEMENT_ROLLBACK,
+      anomalyType: AnomalyType.SPIKE,
+      severity: AnomalySeverity.WARNING,
+      value: 0,
+      baseline: 0,
+      zScore: 0,
+      stdDev: 0,
+      threshold: 0,
+      message: `Stopping the slot move off ${sourceAddr ?? action.sourceShardId}: ${message}`,
+      dedupeKey,
+      resolved: false,
+      connectionId: ctx.connectionId,
+      nodeSubject: {
+        nodeId: action.sourceShardId,
+        ...(sourceAddr ? { address: sourceAddr } : {}),
+      },
+    };
+    this.stamp(event, ctx.connectionId, this.eventReaders.get(ctx) ?? ctx.connectionId);
+    const stored = await this.saveGuardEvent(event, ctx, action.id);
+    if (!stored) return;
+    event.persisted = true;
+    this.addRecentAnomaly(event, ctx.connectionId);
+    this.rememberIncidentEvent(event);
+    this.anomalyContexts.set(event, ctx);
+    this.countAnomaly(event, this.anomalyConnectionId(event));
+    this.announceSaved(event, { ...stored, connectionId: ctx.connectionId });
+  }
+
+  private async saveGuardEvent(
+    claim: AnomalyEvent,
+    ctx: ConnectionContext,
+    actionId: string,
+  ): Promise<StoredAnomalyEvent | null> {
+    const stored = this.toStoredAnomalyEvent(claim, ctx);
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        const saved = await this.storage.saveAnomalyEventIfNoneOpen(stored, ctx.connectionId);
+        return saved ? stored : null;
+      } catch (err) {
+        if (attempt >= GUARD_EVENT_SAVE_ATTEMPTS) {
+          this.logger.error(
+            `Could not save the guard event of placement action ${actionId}; raising none`,
+            err,
+          );
+          return null;
+        }
+        await new Promise((resolve) => setTimeout(resolve, GUARD_EVENT_SAVE_RETRY_MS));
+      }
+    }
+  }
+
   async placementActionEnded(action: PlacementAction): Promise<void> {
-    const key = `placement:${action.id}`;
+    const keys = [`placement:${action.id}`, `placement-guard:${action.id}`];
     const ids = new Set(action.anomalyEventIds);
     for (const event of this.recentAnomalies) {
-      if (event.dedupeKey === key && !event.resolved) ids.add(event.id);
+      if (keys.includes(event.dedupeKey ?? '') && !event.resolved) ids.add(event.id);
     }
+    const connectionId =
+      this.clusterIdentity?.eventConnectionOf(action.connectionId) ?? action.connectionId;
     let stored: StoredAnomalyEvent[];
     try {
       stored = await this.storage.getAnomalyEvents({
-        connectionId:
-          this.clusterIdentity?.eventConnectionOf(action.connectionId) ?? action.connectionId,
-        metricType: MetricType.PLACEMENT_ACTION,
+        connectionId,
+        dedupeKeys: keys,
         resolved: false,
         startTime: action.createdAt,
       });
@@ -12828,7 +12954,7 @@ export class AnomalyService
       for (const id of ids) await this.resolveAnomalyOutcome(id);
       throw err;
     }
-    for (const event of stored) if (event.dedupeKey === key) ids.add(event.id);
+    for (const event of stored) ids.add(event.id);
     for (const id of ids) await this.resolveAnomalyOutcome(id);
   }
 
@@ -12858,11 +12984,16 @@ export class AnomalyService
       executionBlocker(plan, {
         enabled: this.slotMigrationEnabled(),
         dialed: !!this.clusterDiscovery && this.dialsDataNodes(connectionId),
-        migrationRunning:
-          (this.slotMoveFollower?.actionOpen(connectionId, countStarting) ?? false) ||
-          this.slotMigrationsListed.has(connectionId),
+        migrationRunning: this.slotMigrationRunning(connectionId, countStarting),
       }) ?? this.refusedRebalancePlans.get(plan);
     return blockedBy ? { available: false, blockedBy } : { available: true };
+  }
+
+  private slotMigrationRunning(connectionId: string, countStarting: boolean): boolean {
+    return (
+      (this.slotMoveFollower?.actionOpen(connectionId, countStarting) ?? false) ||
+      this.slotMigrationsListed.has(connectionId)
+    );
   }
 
   private withExecution(
@@ -15783,4 +15914,25 @@ export class AnomalyService
       this.logger.debug(`Failed to clear incident gauges: ${err instanceof Error ? err.message : err}`);
     }
   }
+}
+
+function placementMovesOf(action: PlacementAction): {
+  moves: Array<{ targetShardId: string; targetAddr: string; slots: number }>;
+  slots: number;
+  sourceAddr: string | undefined;
+  sentence: string;
+} {
+  const plan = action.plan as RebalancePlan;
+  const moves = plan.moves.map((move) => ({
+    targetShardId: move.targetShardId,
+    targetAddr: move.targetAddr,
+    slots: move.slotCount,
+  }));
+  const slots = moves.reduce((total, move) => total + move.slots, 0);
+  const sourceAddr = plan.projection.find((row) => row.role === 'source')?.nodeAddr;
+  const steps = `${moves.length} ${moves.length === 1 ? 'step' : 'steps'}`;
+  const sentence = `${slots} slots off ${sourceAddr ?? action.sourceShardId} in ${steps}: ${moves
+    .map((move) => `${move.slots} to ${move.targetAddr}`)
+    .join(', ')}.`;
+  return { moves, slots, sourceAddr, sentence };
 }

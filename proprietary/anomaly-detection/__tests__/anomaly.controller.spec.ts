@@ -503,6 +503,24 @@ describe('AnomalyController rebalance and the placement mode', () => {
     await expect(controller.runRebalance('c1', 'src', moves, admin)).rejects.toThrow('NOPERM no');
   });
 
+  it('answers a run on a shard with an open action with 409 naming it', async () => {
+    const placement = {
+      runRebalance: jest
+        .fn()
+        .mockResolvedValue({ status: 'open_action', actionId: 'p1', state: 'proposed' }),
+    };
+    const controller = new AnomalyController({} as AnomalyService, placement as never, {} as never);
+    await expect(controller.runRebalance('c1', 'src', moves, admin)).rejects.toMatchObject({
+      status: 409,
+      response: {
+        reason: 'open_action',
+        actionId: 'p1',
+        state: 'proposed',
+        message: expect.stringContaining('p1'),
+      },
+    });
+  });
+
   it('records an anonymous actor when the workspace is turned off', async () => {
     const placement = {
       runRebalance: jest

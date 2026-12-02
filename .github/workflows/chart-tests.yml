@@ -20,8 +20,7 @@ on:
         required: false
         type: string
   pull_request:
-    branches:
-      - master
+    types: [opened, synchronize, reopened, edited]
     paths:
       - 'charts/**'
       - 'package.json'
@@ -42,6 +41,10 @@ env:
   HELM_UNITTEST_VERSION: v1.2.1
   KUBECONFORM_VERSION: v0.8.0
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || format('{0}:{1}', github.ref, inputs.branch) }}
+  cancel-in-progress: true
+
 jobs:
   version-sync:
     runs-on: ubuntu-latest
@@ -50,7 +53,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.branch || github.ref }}
+          ref: ${{ inputs.branch || github.sha }}
           persist-credentials: false
 
       - uses: actions/setup-node@v4
@@ -67,7 +70,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.branch || github.ref }}
+          ref: ${{ inputs.branch || github.sha }}
           persist-credentials: false
 
       - name: Set up Helm
@@ -120,7 +123,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.branch || github.ref }}
+          ref: ${{ inputs.branch || github.sha }}
           persist-credentials: false
 
       - name: Set up Helm

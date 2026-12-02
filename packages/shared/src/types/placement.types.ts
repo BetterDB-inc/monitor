@@ -75,9 +75,17 @@ export interface PlacementPolicy {
   version: number;
   updatedAt: number;
   invalid?: PlacementPolicyInvalid;
+  pausedAt?: number;
 }
 
 export type PlacementModeWrite = Pick<PlacementPolicy, 'connectionId' | 'mode' | 'updatedAt'>;
+
+export interface PlacementPauseWrite {
+  connectionId: string;
+  pausedAt: number | null;
+  updatedAt: number;
+  modeIfNew: PlacementMode;
+}
 
 export interface PlacementSettingsWrite {
   connectionId: string;
@@ -152,7 +160,11 @@ export interface PlacementBalance {
   shards: PlacementShardBalance[];
 }
 
-export const PLACEMENT_SETTABLE_MODES: readonly PlacementMode[] = ['observe', 'recommend'];
+export const PLACEMENT_SETTABLE_MODES: readonly PlacementMode[] = [
+  'observe',
+  'recommend',
+  'approve',
+];
 
 export interface PlacementStatus {
   connectionId: string;
@@ -164,6 +176,7 @@ export interface PlacementStatus {
   settings: PlacementSettings;
   policyVersion: number;
   policyInvalid: PlacementPolicyInvalid | null;
+  pausedAt: number | null;
   recommendations: PlacementRecommendation[];
 }
 
@@ -184,6 +197,7 @@ export type PlacementBlockerKind =
   | 'ghost_membership'
   | 'budget'
   | 'paused'
+  | 'mode'
   | 'unsupported'
   | 'failover'
   | 'fork'
@@ -271,10 +285,28 @@ export type PlacementStepState =
   | 'failed'
   | 'cancelled';
 
+export type PlacementProposalEndedReason =
+  | 'no_plan'
+  | 'slots_moved'
+  | 'source_unhealthy'
+  | 'target_unhealthy'
+  | 'policy_excludes';
+
+export const PLACEMENT_PROPOSAL_TTL_MS = 30 * 60_000;
+
+export const PLACEMENT_PROPOSAL_ENDED: Readonly<Record<PlacementProposalEndedReason, string>> = {
+  no_plan: 'The hot shard has no plan any more, so this proposal ended.',
+  slots_moved: 'The hot shard no longer owns these slots, so this proposal ended.',
+  source_unhealthy: 'The hot shard is not a healthy primary now, so this proposal ended.',
+  target_unhealthy: 'A target shard is not a healthy primary now, so this proposal ended.',
+  policy_excludes:
+    'The placement policy now excludes a shard or a slot of this proposal, so it ended.',
+};
+
 export interface PlacementApprover {
   source: 'ui' | 'mcp' | 'system';
   userId: string;
-  email: string;
+  email: string | null;
   via: ActorVia;
   tokenId: string | null;
 }
@@ -284,6 +316,7 @@ export interface PlacementGateDecision {
   stepIndex: number | null;
   result: PlacementGateResult;
   givenBack?: true;
+  tripped?: true;
 }
 
 export interface PlacementAction {
@@ -298,6 +331,7 @@ export interface PlacementAction {
   policyVersion: number;
   gateDecisions: PlacementGateDecision[];
   approvedBy: PlacementApprover | null;
+  proposedBy: string | null;
   loadBefore: unknown | null;
   loadProjected: unknown | null;
   loadMeasured: unknown | null;
@@ -312,6 +346,10 @@ export interface PlacementAction {
   verifiedAt: number | null;
   anomalyEventIds: string[];
   message: string | null;
+}
+
+export interface PlacementActionView extends PlacementAction {
+  gate?: PlacementGateResult;
 }
 
 export interface PlacementStepJob {
@@ -336,6 +374,7 @@ export interface PlacementStep {
   job: PlacementStepJob | null;
   cancelRequestedAt: number | null;
   cancelAcceptedAt: number | null;
+  cancelMaybeSentAt: number | null;
   failedBeforeCancel: string[] | null;
   bytesEstimated: number;
   keysMoved: number;
@@ -349,6 +388,7 @@ export interface PlacementStep {
 
 export interface PlacementActionListParams {
   states?: PlacementActionState[];
+  startedOnly?: boolean;
   from?: number;
   to?: number;
   cursor?: string;
@@ -360,7 +400,14 @@ export interface PlacementActionPage {
   nextCursor: string | null;
 }
 
-export type PlacementActionPatch = Partial<Omit<PlacementAction, 'id' | 'connectionId'>> & {
+export interface PlacementActionViewPage {
+  items: PlacementActionView[];
+  nextCursor: string | null;
+}
+
+export type PlacementActionPatch = Partial<
+  Omit<PlacementAction, 'id' | 'connectionId' | 'proposedBy'>
+> & {
   state: PlacementActionState;
 };
 
