@@ -20,8 +20,6 @@ on:
         required: false
         type: string
   pull_request:
-    branches:
-      - master
     paths:
       - 'charts/**'
       - 'package.json'
