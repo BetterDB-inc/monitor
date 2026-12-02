@@ -7,26 +7,53 @@ import { fileURLToPath } from 'node:url';
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const workflowDir = join(repoRoot, '.github/workflows');
 
-const indentOf = (line) => line.length - line.trimStart().length;
+const TRIGGER = /(?<![\w-])(["']?)pull_request\1\s*:/g;
+const FILTER = /(?<![\w-])(["']?)branches(-ignore)?\1\s*:/;
+
+const withoutComments = (text) =>
+  text
+    .split('\n')
+    .map((line) => line.replace(/(^|\s)#.*$/, '$1'))
+    .join('\n');
+
+function flowValue(text, open) {
+  let depth = 0;
+  for (let at = open; at < text.length; at++) {
+    if (text[at] === '{') depth++;
+    if (text[at] === '}' && --depth === 0) return text.slice(open, at + 1);
+  }
+  return text.slice(open);
+}
+
+function blockValue(lines, lineIndex, column) {
+  const body = [];
+  for (let next = lineIndex + 1; next < lines.length; next++) {
+    const line = lines[next];
+    if (line.trim() === '') continue;
+    if (line.length - line.trimStart().length <= column) break;
+    body.push(line);
+  }
+  return body.join('\n');
+}
 
 function branchFilters(file) {
-  const lines = readFileSync(join(workflowDir, file), 'utf8').split('\n');
+  const text = withoutComments(readFileSync(join(workflowDir, file), 'utf8'));
+  const lines = text.split('\n');
   const found = [];
-  lines.forEach((line, index) => {
-    const trigger = line.match(/^(\s*)pull_request:\s*(.*)$/);
-    if (!trigger) return;
-    if (/\bbranches(-ignore)?\s*:/.test(trigger[2])) {
-      found.push(index + 1);
-      return;
-    }
-    const indent = trigger[1].length;
-    for (let next = index + 1; next < lines.length; next++) {
-      const body = lines[next];
-      if (body.trim() === '' || body.trimStart().startsWith('#')) continue;
-      if (indentOf(body) <= indent) break;
-      if (/^\s*branches(-ignore)?\s*:/.test(body)) found.push(next + 1);
-    }
-  });
+  for (const match of text.matchAll(TRIGGER)) {
+    const start = match.index;
+    const lineIndex = text.slice(0, start).split('\n').length - 1;
+    const lineStart = text.lastIndexOf('\n', start - 1) + 1;
+    const afterColon = start + match[0].length;
+    const lineEnd = text.indexOf('\n', afterColon);
+    const rest = text.slice(afterColon, lineEnd === -1 ? text.length : lineEnd).trim();
+    const value = rest.startsWith('{')
+      ? flowValue(text, text.indexOf('{', afterColon))
+      : rest === ''
+        ? blockValue(lines, lineIndex, start - lineStart)
+        : rest;
+    if (FILTER.test(value)) found.push(lineIndex + 1);
+  }
   return found;
 }
 
