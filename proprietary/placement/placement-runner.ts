@@ -847,7 +847,7 @@ export class PlacementRunner implements SlotMoveFollower {
           endedAt: this.now(),
         });
         if (dropped) current = this.withStep(this.remember(fresh), dropped);
-        await this.end(current, 'aborted', 'Cancelled.');
+        await this.end(current, 'aborted', CANCELLED);
         return { status: 'refused', message: NOT_SENT.aborted };
       }
       if (this.stopped) {
