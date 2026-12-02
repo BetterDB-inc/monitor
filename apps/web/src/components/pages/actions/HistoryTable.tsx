@@ -1,0 +1,250 @@
+import { Fragment, useState } from 'react';
+import { Link } from 'react-router-dom';
+import type { ActionView, InboxItem } from '@betterdb/shared';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table';
+import { Button } from '@/components/ui/button';
+import { Skeleton } from '@/components/ui/skeleton';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import { useActionHistory, useActionMutations } from '../../../hooks/useActions';
+import { formatTimeAgo } from '../../../lib/formatters';
+import { NodeResults } from './ActionCard';
+import { BlockerList, StateBadge } from './ActionBadges';
+import { errorMessage, nodeCounts, refusalBlockers } from './action-text';
+
+const KIND_FILTERS: Array<{ value: string; label: string }> = [
+  { value: 'all', label: 'All kinds' },
+  { value: 'slot_move', label: 'Slot move' },
+  { value: 'migration_cancel', label: 'Cancel a stuck slot migration' },
+  { value: 'config_set', label: 'Apply a recommended config change' },
+  { value: 'cache_threshold_adjust', label: 'Cache threshold' },
+  { value: 'cache_tool_ttl_adjust', label: 'Cache tool TTL' },
+  { value: 'cache_invalidate', label: 'Cache invalidation' },
+];
+
+interface HistoryTableProps {
+  connectionId: string;
+  canMutate: boolean;
+  highlightId: string | null;
+}
+
+function byOf(item: InboxItem): string {
+  const approver = item.action?.approvedBy;
+  if (approver) return approver.email ?? approver.userId;
+  return item.action?.proposedBy ?? '—';
+}
+
+function RevertDialog({
+  action,
+  connectionId,
+  onClose,
+}: {
+  action: ActionView;
+  connectionId: string;
+  onClose: () => void;
+}) {
+  const { revert } = useActionMutations(connectionId);
+  const [error, setError] = useState<unknown>(null);
+  const restore = (action.result?.nodes ?? []).filter(
+    (node) => node.status === 'done' && node.before !== null,
+  );
+  const onConfirm = async () => {
+    setError(null);
+    try {
+      await revert.mutateAsync({ id: action.id });
+      onClose();
+    } catch (err) {
+      setError(err);
+    }
+  };
+  const refused = refusalBlockers(error);
+  return (
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>Revert this action?</DialogTitle>
+          <DialogDescription>These values will be set back:</DialogDescription>
+        </DialogHeader>
+        <ul className="text-sm font-mono space-y-1" data-testid="revert-list">
+          {restore.map((node) => (
+            <li key={node.nodeId}>
+              {node.address}: {node.after ?? '?'} → {node.before}
+            </li>
+          ))}
+        </ul>
+        {refused && <BlockerList blockers={refused} />}
+        {error !== null && !refused && (
+          <p className="text-sm text-destructive">{errorMessage(error)}</p>
+        )}
+        <DialogFooter>
+          <Button variant="ghost" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button onClick={onConfirm} disabled={revert.isPending}>
+            Revert
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+export function HistoryTable({ connectionId, canMutate, highlightId }: HistoryTableProps) {
+  const [kind, setKind] = useState('all');
+  const [expanded, setExpanded] = useState<string | null>(() =>
+    highlightId ? `action:${highlightId}` : null,
+  );
+  const [reverting, setReverting] = useState<ActionView | null>(null);
+  const kinds = kind === 'all' ? [] : [kind];
+  const { data, error, isPending, fetchNextPage, hasNextPage, isFetchingNextPage } =
+    useActionHistory(connectionId, kinds);
+  const items = data?.pages.flatMap((page) => page.items) ?? [];
+
+  return (
+    <div className="space-y-4">
+      <label className="flex items-center gap-2 text-sm">
+        Kind
+        <select
+          className="border rounded px-2 py-1 bg-background"
+          value={kind}
+          onChange={(event) => setKind(event.target.value)}
+          aria-label="Filter by kind"
+        >
+          {KIND_FILTERS.map((option) => (
+            <option key={option.value} value={option.value}>
+              {option.label}
+            </option>
+          ))}
+        </select>
+      </label>
+      {isPending ? (
+        <Skeleton className="h-32 w-full" />
+      ) : error ? (
+        <p className="text-sm text-destructive">{errorMessage(error)}</p>
+      ) : items.length === 0 ? (
+        <p className="text-sm text-muted-foreground">No decided changes yet.</p>
+      ) : (
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>When</TableHead>
+              <TableHead>Kind</TableHead>
+              <TableHead>Title</TableHead>
+              <TableHead>Result</TableHead>
+              <TableHead>By</TableHead>
+              <TableHead />
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {items.map((item) => {
+              const action = item.action;
+              const open = expanded === item.id;
+              return (
+                <Fragment key={item.id}>
+                  <TableRow
+                    id={action ? `action-${action.id}` : `inbox-${item.id}`}
+                    className="cursor-pointer"
+                    onClick={() => setExpanded(open ? null : item.id)}
+                  >
+                    <TableCell>{formatTimeAgo(item.createdAt)}</TableCell>
+                    <TableCell>{item.kindLabel}</TableCell>
+                    <TableCell>{item.title}</TableCell>
+                    <TableCell>
+                      <div className="flex flex-col gap-1">
+                        <StateBadge state={item.state} />
+                        {action && nodeCounts(action.result) && (
+                          <span className="text-xs text-muted-foreground">
+                            {nodeCounts(action.result)}
+                          </span>
+                        )}
+                      </div>
+                    </TableCell>
+                    <TableCell>{byOf(item)}</TableCell>
+                    <TableCell>
+                      {action?.revertible && canMutate && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            setReverting(action);
+                          }}
+                        >
+                          Revert
+                        </Button>
+                      )}
+                      {!action && (
+                        <Link
+                          to={item.link}
+                          className="text-sm text-primary underline"
+                          onClick={(event) => event.stopPropagation()}
+                        >
+                          Review
+                        </Link>
+                      )}
+                    </TableCell>
+                  </TableRow>
+                  {open && (
+                    <TableRow>
+                      <TableCell colSpan={6}>
+                        <div className="space-y-2 text-sm" data-testid="history-detail">
+                          {action ? (
+                            <>
+                              {action.message && <p>{action.message}</p>}
+                              <NodeResults nodes={action.result?.nodes ?? []} />
+                              {(action.result?.warnings ?? []).map((warning) => (
+                                <p key={warning} className="text-yellow-600">
+                                  {warning}
+                                </p>
+                              ))}
+                              {action.gateDecisions.map((decision, index) => (
+                                <div key={index}>
+                                  <p className="text-xs text-muted-foreground">
+                                    Checked {formatTimeAgo(decision.checkedAt)}:{' '}
+                                    {decision.allowed ? 'allowed' : 'blocked'}
+                                  </p>
+                                  <BlockerList blockers={decision.blockers} />
+                                </div>
+                              ))}
+                            </>
+                          ) : (
+                            item.reason && <p>{item.reason}</p>
+                          )}
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  )}
+                </Fragment>
+              );
+            })}
+          </TableBody>
+        </Table>
+      )}
+      {hasNextPage && (
+        <Button variant="outline" onClick={() => fetchNextPage()} disabled={isFetchingNextPage}>
+          Load more
+        </Button>
+      )}
+      {reverting && (
+        <RevertDialog
+          action={reverting}
+          connectionId={connectionId}
+          onClose={() => setReverting(null)}
+        />
+      )}
+    </div>
+  );
+}

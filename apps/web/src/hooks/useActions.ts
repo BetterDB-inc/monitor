@@ -1,0 +1,142 @@
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  Feature,
+  type Action,
+  type ActionKind,
+  type ActionKindStatus,
+  type ActionMode,
+  type ActionView,
+  type InboxPage,
+} from '@betterdb/shared';
+import { actionsApi } from '../api/actions';
+import { useLicense } from './useLicense';
+
+export const ACTIONS_FAST_POLL_MS = 10_000;
+export const ACTIONS_SLOW_POLL_MS = 60_000;
+const OPEN_LIMIT = 200;
+const HISTORY_LIMIT = 50;
+
+export const actionsInboxKey = (connectionId: string | undefined) => [
+  'actions-inbox',
+  connectionId,
+];
+export const actionKindsKey = (connectionId: string | undefined) => ['action-kinds', connectionId];
+export const actionKey = (connectionId: string | undefined, id: string | null) => [
+  'action',
+  connectionId,
+  id,
+];
+
+export function inboxPollInterval(page: InboxPage | undefined): number {
+  const moving = page?.items.some((item) => item.state === 'approved' || item.state === 'running');
+  return moving ? ACTIONS_FAST_POLL_MS : ACTIONS_SLOW_POLL_MS;
+}
+
+function useLicensed(): boolean {
+  const { hasFeature } = useLicense();
+  return hasFeature(Feature.ANOMALY_DETECTION);
+}
+
+export function useActionInbox(connectionId: string | undefined, enabled = true) {
+  const active = useLicensed() && enabled && !!connectionId;
+  return useQuery<InboxPage, Error>({
+    queryKey: [...actionsInboxKey(connectionId), 'open'],
+    queryFn: ({ signal }) =>
+      actionsApi.inbox(connectionId as string, { open: true, limit: OPEN_LIMIT }, signal),
+    enabled: active,
+    refetchInterval: (query) => inboxPollInterval(query.state.data),
+  });
+}
+
+export function useActionHistory(
+  connectionId: string | undefined,
+  kinds: string[],
+  enabled = true,
+) {
+  const active = useLicensed() && enabled && !!connectionId;
+  return useInfiniteQuery<InboxPage, Error>({
+    queryKey: [...actionsInboxKey(connectionId), 'closed', kinds.join(',')],
+    queryFn: ({ signal, pageParam }) =>
+      actionsApi.inbox(
+        connectionId as string,
+        {
+          open: false,
+          kinds,
+          limit: HISTORY_LIMIT,
+          ...(pageParam ? { cursor: pageParam as string } : {}),
+        },
+        signal,
+      ),
+    initialPageParam: null as string | null,
+    getNextPageParam: (last) => last.nextCursor,
+    enabled: active,
+    refetchInterval: ACTIONS_SLOW_POLL_MS,
+  });
+}
+
+export function useActionsOpenCount(connectionId: string | undefined): number {
+  const active = useLicensed() && !!connectionId;
+  const { data } = useQuery<InboxPage, Error>({
+    queryKey: [...actionsInboxKey(connectionId), 'count'],
+    queryFn: ({ signal }) =>
+      actionsApi.inbox(connectionId as string, { open: true, limit: 1 }, signal),
+    enabled: active,
+    refetchInterval: ACTIONS_SLOW_POLL_MS,
+    retry: false,
+  });
+  return active ? (data?.openCount ?? 0) : 0;
+}
+
+export function useActionKinds(connectionId: string | undefined, enabled = true) {
+  const active = useLicensed() && enabled && !!connectionId;
+  return useQuery<ActionKindStatus[], Error>({
+    queryKey: actionKindsKey(connectionId),
+    queryFn: ({ signal }) => actionsApi.kinds(connectionId as string, signal),
+    enabled: active,
+    refetchInterval: ACTIONS_SLOW_POLL_MS,
+  });
+}
+
+export function useActionView(
+  connectionId: string | undefined,
+  id: string | null,
+  options: { enabled?: boolean; poll?: boolean } = {},
+) {
+  const active = (options.enabled ?? true) && !!connectionId && !!id;
+  return useQuery<ActionView, Error>({
+    queryKey: actionKey(connectionId, id),
+    queryFn: ({ signal }) => actionsApi.get(connectionId as string, id as string, signal),
+    enabled: active,
+    retry: false,
+    refetchInterval: options.poll ? ACTIONS_FAST_POLL_MS : false,
+  });
+}
+
+export function useActionMutations(connectionId: string | undefined) {
+  const queryClient = useQueryClient();
+  const settled = async () => {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: actionsInboxKey(connectionId) }),
+      queryClient.invalidateQueries({ queryKey: actionKindsKey(connectionId) }),
+      queryClient.invalidateQueries({ queryKey: ['action', connectionId] }),
+    ]);
+  };
+  const approve = useMutation<Action, Error, { id: string; persist?: boolean }>({
+    mutationFn: ({ id, persist }) =>
+      actionsApi.approve(connectionId as string, id, persist === undefined ? {} : { persist }),
+    onSettled: settled,
+  });
+  const reject = useMutation<Action, Error, { id: string; reason?: string }>({
+    mutationFn: ({ id, reason }) => actionsApi.reject(connectionId as string, id, reason),
+    onSettled: settled,
+  });
+  const revert = useMutation<{ original: Action; revert: Action }, Error, { id: string }>({
+    mutationFn: ({ id }) => actionsApi.revert(connectionId as string, id),
+    onSettled: settled,
+  });
+  const setMode = useMutation<ActionKindStatus, Error, { kind: ActionKind; mode: ActionMode }>({
+    mutationFn: ({ kind, mode }) => actionsApi.setMode(connectionId as string, kind, mode),
+    onSettled: settled,
+  });
+  return { approve, reject, revert, setMode };
+}

@@ -3,6 +3,7 @@ import { useIsDemo } from '../../contexts/DemoContext';
 import { useCanMutate } from '../../hooks/useCanMutate';
 import { useCapabilities } from '../../hooks/useCapabilities';
 import { useCacheProposalsUnread } from '../../hooks/useCacheProposals';
+import { useActionsOpenCount } from '../../hooks/useActions';
 import { useConnection } from '../../hooks/useConnection';
 import { ConnectionSelector } from '../ConnectionSelector';
 import { hasKvCacheFootprint } from '../../utils/connectionType';
@@ -33,6 +34,7 @@ export function AppSidebar({ cloudUser, onFeedbackClick, onShortcutsClick }: Sid
   const isDemo = useIsDemo();
   const canMutate = useCanMutate();
   const { currentConnection, connections, setConnection } = useConnection();
+  const actionsOpen = useActionsOpenCount(currentConnection?.id);
   const isChild = !!currentConnection?.membership;
   const seed = isChild
     ? connections.find((c) => c.id === currentConnection!.membership!.seedId)
@@ -117,6 +119,23 @@ export function AppSidebar({ cloudUser, onFeedbackClick, onShortcutsClick }: Sid
             requiredFeature={Feature.ANOMALY_DETECTION}
           >
             Anomaly Detection
+          </NavItem>
+          <NavItem
+            to="/actions"
+            active={location.pathname === '/actions'}
+            requiredFeature={Feature.ANOMALY_DETECTION}
+          >
+            <span className="flex items-center justify-between w-full">
+              Actions
+              {actionsOpen > 0 && (
+                <span
+                  data-testid="actions-open-badge"
+                  className="ml-2 inline-flex items-center justify-center min-w-[1.25rem] h-5 px-1.5 rounded-full bg-primary text-primary-foreground text-[10px] font-semibold"
+                >
+                  {actionsOpen > 99 ? '99+' : actionsOpen}
+                </span>
+              )}
+            </span>
           </NavItem>
           {hasOwnKeyAnalytics(currentConnection?.membership) && (
             <NavItem
