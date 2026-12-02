@@ -735,6 +735,9 @@ describe('PlacementActions', () => {
       expect(dialog).toHaveTextContent(
         'BetterDB moves these slots back to 10.0.0.1:6379. The rollback skips the hourly budget and the cooldown; the other safety checks still apply.',
       );
+      expect(within(dialog).getByRole('list', { name: 'Moves' })).toHaveTextContent(
+        'Move slots 0-99, 200 from 10.0.0.2:6379 back to 10.0.0.1:6379.',
+      );
       fireEvent.click(within(dialog).getByRole('button', { name: 'Roll back' }));
 
       await waitFor(() => expect(api.rollbackAction).toHaveBeenCalledWith('conn-1', 'act-3'));
@@ -911,6 +914,28 @@ describe('PlacementActions', () => {
         expect(within(original).getByRole('button', { name: 'Roll back' })).toBeEnabled();
       },
     );
+
+    it('does not say a rollback ended while its record is not read yet', async () => {
+      await show([], null, nodes, [
+        finished({ rolledBackBy: 'act-4' }),
+        finished({
+          id: 'act-5',
+          state: 'succeeded',
+          rolledBackBy: 'act-6',
+          verdict: verdict({ verdict: 'worse' }),
+        }),
+      ]);
+
+      const [passed, worse] = within(await finishedList()).getAllByRole('listitem');
+      expect(passed).toHaveTextContent(
+        'Helped as projected: from 3x to 1.3x the median (projected 1.2x). A rollback was requested.',
+      );
+      expect(worse).toHaveTextContent('Made things worse: a rollback was requested.');
+      for (const item of [passed, worse]) {
+        expect(item).not.toHaveTextContent('Rolled back on request');
+        expect(item).not.toHaveTextContent('rolled back on request');
+      }
+    });
 
     it('says a move is rolling back on request while its rollback runs', async () => {
       await show(

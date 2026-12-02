@@ -22,7 +22,7 @@ import type { RebalancePlan } from '../../types/anomaly';
 import type { DiscoveredNode } from '../../types/cluster';
 import { describeMove, describeWarning } from '../anomalies/RebalanceSuggestion';
 import { refusalOf } from '../anomalies/placement-refusal';
-import { formatRatio } from '../anomalies/anomaly-display';
+import { formatRatio, slotRangeLabels } from '../anomalies/anomaly-display';
 import { Button } from '../ui/button';
 import {
   Dialog,
@@ -162,7 +162,7 @@ const REQUESTED_ROLLBACK: Partial<Record<PlacementActionState, string>> = {
 };
 
 function requestedRollback(rollback: PlacementAction | undefined): string {
-  if (!rollback) return 'rolled back on request';
+  if (!rollback) return 'a rollback was requested';
   return REQUESTED_ROLLBACK[rollback.state] ?? 'rolling back on request';
 }
 
@@ -421,6 +421,11 @@ function DecisionDialog({
   );
 }
 
+function describeMoveBack(move: RebalancePlan['moves'][number], plan: RebalancePlan): string {
+  const single = move.slotCount === 1;
+  return `Move slot${single ? '' : 's'} ${slotRangeLabels(move.ranges).join(', ')} from ${move.targetAddr} back to ${sourceAddr(plan)}.`;
+}
+
 function RollbackDialog({
   plan,
   onConfirm,
@@ -455,7 +460,7 @@ function RollbackDialog({
         </DialogHeader>
         <ul aria-label="Moves" className="list-disc pl-5 text-sm">
           {plan.moves.map((move) => (
-            <li key={move.targetShardId}>{describeMove(move)}</li>
+            <li key={move.targetShardId}>{describeMoveBack(move, plan)}</li>
           ))}
         </ul>
         {error && (
