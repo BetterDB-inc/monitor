@@ -51,6 +51,7 @@ function setup(hooks: Webhook[]) {
   const slowlog = (connectionId: string, slowlogCount: number) =>
     pro.dispatchSlowlogThreshold({
       slowlogCount,
+      windowSeconds: 300,
       threshold: 100,
       timestamp: 0,
       instance: { host: connectionId, port: 6379 },
