@@ -5044,10 +5044,11 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (!db) throw new Error('Database not initialized');
     assertPlacementSteps(action, steps);
     const stored = placementActionToCreate(action, Date.now());
-    return db.transaction(() => {
-      const taken = db
-        .prepare(
-          `SELECT 1 FROM placement_actions
+    return db
+      .transaction(() => {
+        const taken = db
+          .prepare(
+            `SELECT 1 FROM placement_actions
            WHERE connection_id = ? AND source_shard_id = ?
              AND state IN (${PLACEMENT_OPEN_STATES.map(() => '?').join(', ')})
            LIMIT 1`,
