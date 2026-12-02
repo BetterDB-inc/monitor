@@ -37743,11 +37743,56 @@ describe('AnomalyService', () => {
         expect(stopped()).toEqual([]);
       });
 
-      it('sends nothing when the connection is gone', () => {
+      it('still sends when the connection was removed after the action started, filed as at its start', async () => {
+        await service.placementActionStarted('conn-1', action(), step);
+        const registry = (service as any).connectionRegistry;
+        registry.list.mockReturnValue([]);
+        registry.get.mockImplementation(() => {
+          throw new Error('Connection not found');
+        });
+
+        service.placementActionStopped(
+          action({
+            state: 'failed',
+            message: 'The connection was removed while this action was open.',
+            endedAt: 5_000,
+          }),
+          [stepOf({ state: 'running', job: { state: 'running', jobName: 'job-1' } })],
+        );
+
+        expect(stopped()).toHaveLength(1);
+        expect(stopped()[0]).toMatchObject({
+          actionId: 'action-1',
+          state: 'failed',
+          instance: { host: '10.0.0.1', port: 6379 },
+          connectionId: 'conn-1',
+        });
+      });
+
+      it('names the hot shard when the connection is gone and the action was not started here', () => {
         (service as any).connectionRegistry.list.mockReturnValue([]);
+
         service.placementActionStopped(action({ state: 'failed', connectionId: 'gone' }), [
           stepOf({}),
         ]);
+
+        expect(stopped()).toHaveLength(1);
+        expect(stopped()[0]).toMatchObject({
+          instance: { host: '10.0.0.1', port: 6379 },
+          connectionId: 'gone',
+        });
+      });
+
+      it('sends nothing when the connection is gone and nothing says where the move ran', () => {
+        (service as any).connectionRegistry.list.mockReturnValue([]);
+        service.placementActionStopped(
+          action({
+            state: 'failed',
+            connectionId: 'gone',
+            plan: { sourceShardId: 'a0000000', moves: [], projection: [] } as never,
+          }),
+          [stepOf({})],
+        );
         expect(stopped()).toEqual([]);
       });
     });
