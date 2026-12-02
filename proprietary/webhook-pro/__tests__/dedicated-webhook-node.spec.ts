@@ -101,6 +101,7 @@ describe('WebhookEventsProService - failing node on dedicated webhooks', () => {
           verdict: 'pass',
           projectedDrop: 1,
           actualDrop: 1,
+          windowMinutes: 10,
           worse: [],
           sourceShardId: 'primA',
           moves: [],

@@ -139,6 +139,7 @@ describe('WebhookEventsProService - placement verdict events', () => {
     verdict: 'ineffective',
     projectedDrop: 0.3,
     actualDrop: 0.05,
+    windowMinutes: 10,
     worse: [],
     message: 'The slot move off 10.0.0.1:6379 did not lower its node CPU as projected.',
   };
