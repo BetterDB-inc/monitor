@@ -349,7 +349,14 @@ export function placementGate(
     if (primary && members.some((node) => node.role === 'replica' && !node.collected)) {
       const replication = facts.replication[shardId];
       if (!replication) {
-        raise('unknown', scope, `Could not read INFO replication on ${primary.address}.`, shardId);
+        if (!(purpose === 'rollback' && scope === 'source')) {
+          raise(
+            'unknown',
+            scope,
+            `Could not read INFO replication on ${primary.address}.`,
+            shardId,
+          );
+        }
       } else if (!replication.replicasInSync) {
         raise(
           'replication_divergence',

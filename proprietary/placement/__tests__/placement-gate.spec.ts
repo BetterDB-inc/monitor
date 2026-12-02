@@ -663,6 +663,20 @@ describe('placementGate', () => {
       expect(kindsOf(gate(leaving))).toEqual(['unknown:source:s1', 'unknown:source:s1']);
     });
 
+    it('does not hold a rollback on a leaving primary too slow to answer INFO replication', () => {
+      const leaving = facts((f) => {
+        nodeOf(f, 's2').collected = false;
+        f.replication.s1 = null;
+      });
+      expect(gate(leaving, 'rollback')).toEqual({ allowed: true, blockers: [], warnings: [] });
+      expect(kindsOf(gate(leaving))).toContain('unknown:source:s1');
+      const returning = facts((f) => {
+        nodeOf(f, 't2').collected = false;
+        f.replication.t1 = null;
+      });
+      expect(kindsOf(gate(returning, 'rollback'))).toEqual(['unknown:target:t1']);
+    });
+
     it('holds a rollback back on what it cannot read', () => {
       const built = facts((f) => {
         f.nodes = [];
