@@ -61,6 +61,7 @@ import {
   measuredBaselineMs,
   pingBaselineMonitorOf,
   PLACEMENT_GUARD_BASELINE_ROUNDS,
+  PLACEMENT_GUARD_BLIND_LOG_MS,
   PingWindow,
   PLACEMENT_GUARD_LOOP_DELAY_MS,
   PLACEMENT_GUARD_MAX_GAP_MS,
@@ -137,7 +138,7 @@ export interface SlotMovePort {
     connectionId: string,
     nodeId: string,
     timeoutMs: number,
-  ): Promise<number | null | 'unlisted'>;
+  ): Promise<number | null | 'unlisted' | 'no_slot'>;
   keepPingClients(nodes: ReadonlyArray<{ connectionId: string; nodeId: string }>): void;
   placementGuardTripped(
     connectionId: string,
@@ -273,7 +274,7 @@ function stillLive(entry: Entry, sampled: PlacementStep): boolean {
   );
 }
 
-type PingReply = { rtt: number | null | 'unlisted'; at: number };
+type PingReply = { rtt: number | null | 'unlisted' | 'no_slot'; at: number };
 
 const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
@@ -351,6 +352,7 @@ export class PlacementRunner implements SlotMoveFollower {
   private readonly started = new Set<string>();
   private skipping: { since: number; warned: boolean } | null = null;
   private countedAt: number | null = null;
+  private blindWarnedAt: number | null = null;
   private stopped = false;
   private readonly unsavedEvents = new Map<string, string>();
 
@@ -1591,11 +1593,24 @@ export class PlacementRunner implements SlotMoveFollower {
         this.skipping = null;
       }
       this.countedAt = tick;
+      this.warnBlind(replies.flat(), tick);
     }
     return watched.flatMap(({ entry, step, nodes }, index) => {
       const started = this.guardStep(entry, step, nodes, replies[index], now, tick);
       return started ? [started] : [];
     });
+  }
+
+  private warnBlind(replies: readonly PingReply[], tick: number): void {
+    const blind = replies.filter(({ rtt }) => rtt === 'no_slot').length;
+    if (blind === 0) return;
+    if (this.blindWarnedAt !== null && tick - this.blindWarnedAt < PLACEMENT_GUARD_BLIND_LOG_MS) {
+      return;
+    }
+    this.blindWarnedAt = tick;
+    this.warn(
+      `The placement guard could not PING ${blind} nodes: the node connection pool is full, so it cannot see them.`,
+    );
   }
 
   private skipRound(tick: number): [] {
@@ -1660,6 +1675,10 @@ export class PlacementRunner implements SlotMoveFollower {
     nodes.forEach((node, index) => {
       const key = `${seedId} ${node.nodeId}`;
       const { rtt, at } = replies[index];
+      if (rtt === 'no_slot') {
+        allFast = false;
+        return;
+      }
       const unlisted = rtt === 'unlisted';
       if (unlisted && !primaries.includes(node.nodeId)) return;
       const read = unlisted ? null : rtt;

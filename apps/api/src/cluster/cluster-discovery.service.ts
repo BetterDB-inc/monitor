@@ -989,7 +989,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     connectionId: string,
     timeoutMs: number,
     connectTimeoutMs = this.PING_CONNECT_TIMEOUT_MS,
-  ): Promise<number | null | 'unlisted'> {
+  ): Promise<number | null | 'unlisted' | 'no_slot'> {
     const ownerId = connectionId || this.connectionRegistry.getDefaultId() || undefined;
     try {
       this.assertDialsDataNodes(ownerId, nodeId);
@@ -1003,10 +1003,10 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     ownerId: string | undefined,
     nodeId: string,
     connectTimeoutMs: number,
-  ): Promise<number | null | 'unlisted'> {
+  ): Promise<number | null | 'unlisted' | 'no_slot'> {
     const key = this.pingClientKey(ownerId, nodeId);
     const kept = await this.pingClientOf(key, ownerId, nodeId, connectTimeoutMs);
-    if (!kept || kept === 'unlisted') return kept ?? null;
+    if (!kept || kept === 'unlisted' || kept === 'no_slot') return kept ?? null;
     if (!(await kept.ready)) {
       this.dropPingClient(key, kept.client);
       if (kept.unreachable) this.markTopologyStale(ownerId);
@@ -1038,7 +1038,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     ownerId: string | undefined,
     nodeId: string,
     connectTimeoutMs: number,
-  ): Promise<PingClient | 'unlisted' | undefined> {
+  ): Promise<PingClient | 'unlisted' | 'no_slot' | undefined> {
     const kept = this.pingClients.get(key);
     if (kept && kept.client.status !== 'end') {
       this.recheckPingAddress(key, ownerId, nodeId, kept.client);
@@ -1053,7 +1053,8 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     const room = await this.reserveNodeClientSlot();
     try {
       const opened = this.pingClients.get(key);
-      if (opened || !room) return opened;
+      if (opened) return opened;
+      if (!room) return 'no_slot';
       if (this.pingKept && !this.pingKept.has(key)) return undefined;
       return this.openPingClient(key, ownerId, address, connectTimeoutMs);
     } finally {
