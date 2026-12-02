@@ -320,6 +320,7 @@ Four new tables and one changed table, each in the memory, sqlite and postgres a
 | `jobs_before` | JSON | Written with `sending`, before the command is sent |
 | `job` | JSON | The job name, state, phase and message, as `RebalanceRunJob` |
 | `cancel_requested_at`, `cancel_accepted_at`, `failed_before_cancel` | integer / JSON | As `RebalanceRun` |
+| `cancel_maybe_sent_at` | integer | Set when a guard cancel got no answer; the step is followed as if the cancel was accepted, while the guard keeps watching it |
 | `bytes_estimated` / `keys_moved` / `slots_moved` | integer | Budgets |
 | `sending_at`, `started_at`, `ended_at` | integer | `sending_at` indexed for the hourly budget |
 
