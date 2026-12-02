@@ -1790,10 +1790,7 @@ export class PlacementRunner implements SlotMoveFollower {
       (each) => each.index === step.index && each.cancelAcceptedAt !== null,
     );
     if (first || accepted || result.status === 'cancelling' || found.call === 'maybe_sent') {
-      this.recordAbort(SYSTEM_PLACEMENT_ACTOR, seedId, sourceShardId, result, {
-        entry: found.entry ?? decided,
-        step: found.step ?? step,
-      });
+      this.recordAbort(SYSTEM_PLACEMENT_ACTOR, seedId, sourceShardId, result, found);
     }
     if (result.status !== 'foreign_job') return true;
     const current = await this.liveAt(live, step);

@@ -2733,21 +2733,27 @@ describe('PlacementRunner', () => {
         expect(port.cancels).toEqual(['src']);
       });
 
-      it('records the first try of a trip whose cancel is blocked', async () => {
+      it('writes no abort row for a trip whose cancel is blocked, as Cancel does', async () => {
         port.cancelBlocker = () => 'no_sign_in' as never;
         port.pings.set('t1', 200);
 
         await guardFor(6);
 
         expect(port.cancels).toEqual([]);
-        expect(audits.filter((each) => each.action === 'placement.action.abort')).toEqual([
-          expect.objectContaining({
-            actor: SYSTEM_PLACEMENT_ACTOR,
-            statusCode: 403,
-            targetId: 'action-1',
-            details: expect.objectContaining({ step: 0, outcome: 'blocked' }),
-          }),
-        ]);
+        expect(port.tripped).toHaveLength(1);
+        expect(audits.filter((each) => each.action === 'placement.action.abort')).toEqual([]);
+      });
+
+      it('writes no abort row for a trip whose step is no longer running, as Cancel does', async () => {
+        jest
+          .spyOn(one as unknown as { cancelRunning: () => Promise<unknown> }, 'cancelRunning')
+          .mockResolvedValue({ status: 'not_running' });
+        port.pings.set('t1', 200);
+
+        await guardFor(6);
+
+        expect(port.tripped).toHaveLength(1);
+        expect(audits.filter((each) => each.action === 'placement.action.abort')).toEqual([]);
       });
 
       it('sends no cancel when a job it did not start touches the source and leaves the action aborted_pending', async () => {
