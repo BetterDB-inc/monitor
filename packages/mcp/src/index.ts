@@ -17,6 +17,7 @@ import {
 import type { MonitorTarget } from './monitor-target.js';
 import { MonitorSession, isSameMonitor } from './session.js';
 import { runPlacementTool, type PlacementApi } from './placement-actions.js';
+import { httpErrorOf } from './http-error.js';
 
 const require = createRequire(import.meta.url);
 const packageJson = require('../package.json') as { version: string };
@@ -163,17 +164,7 @@ async function requestTo(
   }
 
   if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    let message = `Request failed with status ${res.status}`;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(errText);
-      const { error, message: text } = (parsed ?? {}) as { error?: unknown; message?: unknown };
-      if (error) message = String(error);
-      else if (text) message = String(text);
-    } catch {
-      if (errText) message = errText;
-    }
+    const { message, body: parsed } = httpErrorOf(res.status, await res.text().catch(() => ''));
     throw new ApiHttpError(message, res.status, parsed);
   }
 
