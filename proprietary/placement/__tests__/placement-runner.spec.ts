@@ -1526,6 +1526,26 @@ describe('PlacementRunner', () => {
       ]);
     });
 
+    it('releases its PING clients when the last step ends while a round waits on its PINGs', async () => {
+      let release = () => {};
+      const held = new Promise<void>((resolve) => (release = resolve));
+      const ping = port.pingNode.bind(port);
+      port.pingNode = async (connectionId: string, nodeId: string) => {
+        await held;
+        return ping(connectionId, nodeId);
+      };
+      const round = one.guard();
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(await one.cancelSource('seed-a', 'src', ACTOR)).toMatchObject({
+        status: 'cancelling',
+      });
+      release();
+      await round;
+
+      expect(port.kept.at(-1)).toEqual([]);
+    });
+
     it('trips on a replica of the target that stops answering', async () => {
       port.pings.set('t1-replica', null);
 

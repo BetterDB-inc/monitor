@@ -1581,6 +1581,7 @@ export class PlacementRunner implements SlotMoveFollower {
       ),
       Promise.all([...seeds].map((seedId) => this.readGuardSettings(seedId))),
     ]);
+    if (this.watchedSteps().length === 0) this.port.keepPingClients([]);
     const lagged = (await this.loopDelayMs()) > PLACEMENT_GUARD_LOOP_DELAY_MS;
     if (this.stopped) return [];
     if (watched.length === 0) {
