@@ -82,6 +82,7 @@ const action = (overrides: Partial<PlacementAction> = {}): PlacementAction => ({
   policyVersion: 1,
   gateDecisions: [],
   approvedBy: null,
+  proposedBy: null,
   loadBefore: null,
   loadProjected: null,
   loadMeasured: null,

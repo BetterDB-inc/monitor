@@ -61,6 +61,7 @@ export function rollbackStepsOf(
       job: null,
       cancelRequestedAt: null,
       cancelAcceptedAt: null,
+      cancelMaybeSentAt: null,
       failedBeforeCancel: null,
       bytesEstimated: step.bytesEstimated,
       keysMoved: step.keysMoved,

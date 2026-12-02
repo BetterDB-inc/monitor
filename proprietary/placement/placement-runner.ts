@@ -378,6 +378,7 @@ function rollbackActionOf(
     policyVersion: action.policyVersion,
     gateDecisions: [],
     approvedBy,
+    proposedBy: null,
     loadBefore: action.loadBefore,
     loadProjected: null,
     loadMeasured: null,

@@ -568,7 +568,7 @@ describe('PlacementActions', () => {
   });
 
   it('shows only the running moves, their Cancel and Resume outside Approve mode', async () => {
-    await show([action(), running], PAUSED.getTime(), nodes, action().settingsSnapshot, false);
+    await show([action(), running], PAUSED.getTime(), nodes, [], action().settingsSnapshot, false);
 
     const list = await screen.findByRole('list', { name: 'Running slot moves' });
     expect(within(list).getByRole('button', { name: 'Cancel' })).toBeInTheDocument();
@@ -579,7 +579,7 @@ describe('PlacementActions', () => {
   });
 
   it('offers no Pause outside Approve mode', async () => {
-    await show([], null, nodes, action().settingsSnapshot, false);
+    await show([], null, nodes, [], action().settingsSnapshot, false);
 
     await waitFor(() => expect(api.listActions).toHaveBeenCalled());
     expect(screen.queryByRole('button', { name: 'Pause slot moves' })).not.toBeInTheDocument();
