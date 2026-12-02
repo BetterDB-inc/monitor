@@ -67,7 +67,10 @@ function setup(options: { features?: Feature[]; connections?: string[] } = {}) {
   const features = new Set(
     options.features ?? [Feature.ANOMALY_DETECTION, Feature.CACHE_INTELLIGENCE, Feature.BULK_DELETE],
   );
-  const license = { hasFeature: jest.fn((feature: Feature) => features.has(feature)) };
+  const license = {
+    hasFeature: jest.fn((feature: Feature) => features.has(feature)),
+    ensureValidated: jest.fn(async () => undefined),
+  };
   const storage = {
     getConnections: jest.fn(async () =>
       (options.connections ?? ['c1']).map((id) => ({ id, name: id })),
@@ -78,7 +81,7 @@ function setup(options: { features?: Feature[]; connections?: string[] } = {}) {
     storage as unknown as StoragePort,
     license as unknown as LicenseService,
   );
-  return { service, placement, cache, bulk, storage };
+  return { service, placement, cache, bulk, storage, license, features };
 }
 
 describe('OutcomesService.list', () => {
@@ -192,6 +195,19 @@ describe('OutcomesService.list', () => {
       { source: 'cache_proposal', available: false, truncated: false, error: null },
       { source: 'bulk_delete', available: true, truncated: false, error: null },
     ]);
+  });
+
+  it('waits for the licence to be validated before it checks the sources', async () => {
+    const { service, placement, license, features } = setup({ features: [] });
+    license.ensureValidated.mockImplementation(async () => {
+      features.add(Feature.ANOMALY_DETECTION);
+    });
+    placement.records = [record('placement', 'p1', NOW - 1)];
+
+    const page = await service.list('c1', {}, NOW);
+
+    expect(page.items.map((each) => each.id)).toEqual(['placement:p1']);
+    expect(page.sources[0]).toMatchObject({ available: true });
   });
 
   it('reports a source that throws and answers with the others', async () => {

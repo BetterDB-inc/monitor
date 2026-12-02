@@ -73,6 +73,7 @@ export class OutcomesService {
     const window = outcomeWindow(params.from, params.to, now);
     const after = params.cursor ? decodeOutcomeCursor(params.cursor) : null;
     const limit = pageLimit(params.limit);
+    await this.license?.ensureValidated();
     const read = await this.read(connectionId, window, now);
     this.warnFailures(read.failures);
     const kinds = params.kinds?.length ? new Set(params.kinds) : null;
@@ -100,6 +101,7 @@ export class OutcomesService {
     now: number = Date.now(),
   ): Promise<OutcomeSummary> {
     const window = outcomeWindow(from, to, now);
+    await this.license?.ensureValidated();
     if (scope === 'connection') {
       if (!connectionId) throw new OutcomeParamsError('A connection is required');
       const read = await this.read(connectionId, window, now);
