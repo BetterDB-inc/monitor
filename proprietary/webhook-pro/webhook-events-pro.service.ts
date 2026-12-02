@@ -15,6 +15,7 @@ import {
   type MetricKind,
   type RetryAmplificationDetectedData,
   type PlacementActionStartedData,
+  type PlacementActionProposedData,
   type ScalingReadinessLowData,
   type ServedClusterNodeRef,
   type WebhookInstanceInfo,
@@ -581,6 +582,20 @@ export class WebhookEventsProService implements OnModuleInit, IWebhookEventsProS
         ...(data.node ? { node: data.node } : {}),
       },
       data.connectionId,
+    );
+  }
+
+  async dispatchPlacementActionProposed(data: PlacementActionProposedData): Promise<void> {
+    if (!this.isEnabled()) {
+      this.logger.debug('Placement proposal event skipped - requires PRO license');
+      return;
+    }
+
+    const { connectionId, ...payload } = data;
+    await this.webhookDispatcher.dispatchEvent(
+      WebhookEventType.PLACEMENT_ACTION_PROPOSED,
+      { ...payload, metricType: 'placement_action', value: data.slots },
+      connectionId,
     );
   }
 

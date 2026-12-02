@@ -16,11 +16,14 @@ import {
   type SlotMovePort,
 } from '../placement-runner';
 import {
+  stepsOf,
   PLACEMENT_APPROVED_START_MS,
   PLACEMENT_STEP_BLOCKED_MS,
   PLACEMENT_STEP_PAUSE_MS,
 } from '../placement-steps';
 import { SYSTEM_PLACEMENT_ACTOR } from '../placement-actor';
+import { PLACEMENT_BUDGET_USED } from '../placement-gate';
+import { PLACEMENT_HTTP_STATUS, placementRefusal } from '../placement-http';
 
 const START = Date.UTC(2026, 10, 29, 12, 0);
 const MINUTE = 60_000;
@@ -489,10 +492,15 @@ describe('PlacementRunner', () => {
       runner(other).run('seed-a', 'src', confirmed(), ACTOR, POLICY),
     ]);
 
-    expect(results.map((each) => each.status).sort()).toEqual(['blocked', 'started']);
+    expect(results.map((each) => each.status).sort()).toEqual(['open_action', 'started']);
     expect(port.sends.length + other.sends.length).toBe(1);
-    const blocked = results.find((each) => each.status === 'blocked');
-    expect(blocked).toEqual({ status: 'blocked', blockedBy: 'migration_running' });
+    const open = (await store.listOpenPlacementActions()).map((each) => each.id);
+    expect(open).toHaveLength(1);
+    expect(results.find((each) => each.status === 'open_action')).toEqual({
+      status: 'open_action',
+      actionId: open[0],
+      state: expect.stringMatching(/^(approved|running)$/),
+    });
   });
 
   describe('with one migration left in the hour', () => {
@@ -534,6 +542,25 @@ describe('PlacementRunner', () => {
       });
       expect(stored?.steps[0]).toMatchObject({ state: 'cancelled', sendingAt: null });
       expect(await runner().budgetOf('seed')).toEqual({ jobsUsed: 1, bytesUsed: 5000 });
+    });
+
+    it('keeps listing a run that started and then expired because the budget ran out', async () => {
+      const other = new FakePort();
+      other.plans = port.plans;
+      const create = store.createPlacementAction.bind(store);
+      jest.spyOn(store, 'createPlacementAction').mockImplementationOnce(async (action, steps) => {
+        await runner(other).run('seed-a', 'src', confirmed(), ACTOR, tight);
+        return create(action, steps);
+      });
+      await runner().run('seed-a', 't2', confirmed('t2'), ACTOR, tight);
+      expect((await store.getPlacementAction('action-1'))?.action).toMatchObject({
+        state: 'expired',
+        startedAt: expect.any(Number),
+      });
+
+      const runs = await runner().followRuns('seed-a');
+
+      expect(runs.map((run) => run.sourceShardId).sort()).toEqual(['src', 't2']);
     });
 
     it('blocks a first step before storing it when its bytes take the hour over the byte cap', async () => {
@@ -1138,6 +1165,31 @@ describe('PlacementRunner', () => {
     });
     expect(stored?.steps.map((step) => step.state)).toEqual(['cancelled', 'cancelled']);
     expect(port.sends).toHaveLength(1);
+  });
+
+  it('keeps listing a run that expired after its gate stayed closed for 30 minutes', async () => {
+    await runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+    await store.updatePlacementStep('action-1', 0, null, {
+      state: 'planned',
+      sendingAt: null,
+      startedAt: null,
+      jobsBefore: null,
+      job: null,
+    });
+    const later = runner();
+    later.setGate(async () => ({
+      allowed: false,
+      blockers: [{ kind: 'budget', scope: 'cluster', detail: 'Budget used.' }],
+      warnings: [],
+    }));
+    await later.tick();
+    now += PLACEMENT_STEP_BLOCKED_MS;
+    await later.tick();
+    expect((await store.getPlacementAction('action-1'))?.action.state).toBe('expired');
+
+    const runs = await later.followRuns('seed-a');
+
+    expect(runs.map((run) => run.sourceShardId)).toEqual(['src']);
   });
 
   it('expires a running action when the cluster stays unreadable 30 minutes before any step moved', async () => {
@@ -3599,6 +3651,648 @@ describe('PlacementRunner', () => {
           { targetShardId: 't2', state: 'planned' },
         ],
       });
+    });
+  });
+
+  describe('with a proposal', () => {
+    const propose = async (source = 'src') => {
+      const proposedPlan = port.plans.get(source) ?? plan(source);
+      const id = `proposal-${source}`;
+      const steps = stepsOf(id, proposedPlan, (each) => each.keyCount * 10);
+      await store.createPlacementAction(
+        {
+          id,
+          connectionId: 'seed',
+          clusterNodes: [source, ...proposedPlan.moves.map((each) => each.targetShardId)],
+          kind: 'spread',
+          state: 'proposed',
+          modeAtCreation: 'approve',
+          plan: proposedPlan,
+          settingsSnapshot: defaultPlacementSettings(),
+          policyVersion: 0,
+          gateDecisions: [],
+          approvedBy: null,
+          proposedBy: null,
+          loadBefore: null,
+          loadProjected: { projectedRatio: 1.2 },
+          loadMeasured: null,
+          verdict: null,
+          sourceShardId: source,
+          rollbackOf: null,
+          rolledBackBy: null,
+          createdAt: START,
+          approvedAt: null,
+          startedAt: null,
+          endedAt: null,
+          verifiedAt: null,
+          anomalyEventIds: [],
+          message: null,
+        },
+        steps,
+      );
+      return id;
+    };
+
+    it('follows a run behind a full page of newer proposals and expiries', async () => {
+      const id = await propose();
+      const made = runner();
+      await made.approve(id, confirmed(), ACTOR, 'ui', POLICY);
+      const proposal = (await store.getPlacementAction(id))!;
+      for (let i = 0; i < 150; i += 1) {
+        await store.createPlacementAction(
+          {
+            ...proposal.action,
+            id: `later-${i}`,
+            state: i % 5 ? 'expired' : 'proposed',
+            createdAt: START + 1 + i,
+            approvedAt: null,
+            startedAt: null,
+          },
+          [],
+        );
+      }
+
+      const runs = await made.followRuns('seed-a');
+
+      expect(runs.map((run) => run.state)).toEqual(['running']);
+    });
+
+    it('refuses a manual run while its source has an open proposal, naming it', async () => {
+      const id = await propose();
+
+      const result = await runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+
+      expect(result).toEqual({ status: 'open_action', actionId: id, state: 'proposed' });
+      expect(port.sends).toEqual([]);
+      expect((await store.listOpenPlacementActions()).map((each) => each.id)).toEqual([id]);
+    });
+
+    it('starts an approved proposal with the moves it showed', async () => {
+      const id = await propose();
+      const prepare = jest.spyOn(port, 'prepareSlotMove');
+      now += MINUTE;
+      const result = await runner().approve(id, confirmed(), ACTOR, 'mcp', POLICY);
+      expect(result.status).toBe('started');
+      expect(prepare).toHaveBeenCalledWith('seed', 'src', confirmed(), { part: true });
+      const read = await store.getPlacementAction(id);
+      expect(read?.action).toMatchObject({
+        state: 'running',
+        approvedBy: { source: 'mcp', ...ACTOR },
+        approvedAt: START + MINUTE,
+        policyVersion: POLICY.version,
+      });
+      expect(read?.steps.map((step) => step.bytesEstimated)).toEqual([5000, 5000]);
+      expect(port.sends.map((each) => each.targetNodeId)).toEqual(['t1']);
+    });
+
+    it('checks a proposal once when the caller already checked it', async () => {
+      const id = await propose();
+      now += MINUTE;
+      const made = runner();
+      const checked = (await store.getPlacementAction(id))!;
+      expect(await made.checkProposal(checked, confirmed())).toBeNull();
+      const check = jest.spyOn(made, 'checkProposal');
+
+      const result = await made.approve(id, confirmed(), ACTOR, 'ui', POLICY, checked);
+
+      expect(result.status).toBe('started');
+      expect(check).not.toHaveBeenCalled();
+    });
+
+    it('expires a proposal into the cache with its steps cancelled', async () => {
+      const id = await propose();
+      const made = runner();
+
+      const expired = await made.expireProposal(id, 'Gone.');
+
+      expect(expired).toMatchObject({ id, state: 'expired', message: 'Gone.' });
+      const read = await store.getPlacementAction(id);
+      expect(read?.steps.map((step) => step.job?.message)).toEqual([
+        'Not sent: the proposal expired.',
+        'Not sent: the proposal expired.',
+      ]);
+      expect(await made.expireProposal(id, 'Again.')).toBeNull();
+    });
+
+    it('starts a proposal confirmed with its moves in another order, in its own order', async () => {
+      const id = await propose();
+      now += MINUTE;
+
+      const result = await runner().approve(id, [...confirmed()].reverse(), ACTOR, 'ui', POLICY);
+
+      expect(result.status).toBe('started');
+      expect(port.sends.map((each) => each.targetNodeId)).toEqual(['t1']);
+    });
+
+    it('refuses moves that differ from the proposal', async () => {
+      const id = await propose();
+      const stale = confirmed().slice(0, 1);
+      expect(await runner().approve(id, stale, ACTOR, 'ui', POLICY)).toEqual({
+        status: 'changed',
+        reason: 'plan_changed',
+      });
+      expect((await store.getPlacementAction(id))?.action.state).toBe('proposed');
+      expect(port.sends).toEqual([]);
+    });
+
+    it('expires a proposal whose plan the server no longer holds', async () => {
+      const id = await propose();
+      jest
+        .spyOn(port, 'prepareSlotMove')
+        .mockResolvedValue({ status: 'changed', reason: 'plan_changed' } as never);
+
+      const result = await runner().approve(id, confirmed(), ACTOR, 'ui', POLICY);
+
+      expect(result).toEqual({ status: 'changed', reason: 'plan_changed' });
+      const read = await store.getPlacementAction(id);
+      expect(read?.action).toMatchObject({
+        state: 'expired',
+        message: 'The plan changed before it was approved.',
+      });
+      expect(read?.steps.every((step) => step.state === 'cancelled')).toBe(true);
+      expect(port.sends).toEqual([]);
+    });
+
+    it('expires a proposal of a removed connection instead of failing it', async () => {
+      const id = await propose();
+
+      await runner().connectionRemoved('seed');
+
+      const read = await store.getPlacementAction(id);
+      expect(read?.action).toMatchObject({
+        state: 'expired',
+        message: 'The connection was removed while this action was open.',
+      });
+      expect(read?.steps.every((step) => step.state === 'cancelled')).toBe(true);
+    });
+
+    it('expires an approved action of a removed connection that never started', async () => {
+      const id = await propose();
+      await store.transitionPlacementAction(id, ['proposed'], {
+        state: 'approved',
+        approvedAt: START,
+        anomalyEventIds: ['event-1'],
+      });
+
+      await runner().connectionRemoved('seed');
+
+      const read = await store.getPlacementAction(id);
+      expect(read?.action).toMatchObject({
+        state: 'expired',
+        message: 'The connection was removed while this action was open.',
+      });
+      expect(read?.steps.every((step) => step.state === 'cancelled')).toBe(true);
+      expect(port.resolved).toEqual([['event-1']]);
+      expect(port.sends).toEqual([]);
+    });
+
+    it('keeps a proposal open when this monitor holds no plan for its hot shard yet', async () => {
+      const id = await propose();
+      jest.spyOn(port, 'prepareSlotMove').mockResolvedValue({
+        status: 'blocked',
+        blockedBy: 'gate',
+        blockers: [
+          {
+            kind: 'unknown',
+            scope: 'source',
+            detail:
+              'This monitor has no plan for the hot shard yet, so the proposal stays open. Try again in a minute.',
+          },
+        ],
+      } as never);
+
+      const result = await runner().approve(id, confirmed(), ACTOR, 'ui', POLICY);
+
+      expect(result).toEqual({
+        status: 'blocked',
+        blockedBy: 'gate',
+        blockers: [
+          {
+            kind: 'unknown',
+            scope: 'source',
+            detail:
+              'This monitor has no plan for the hot shard yet, so the proposal stays open. Try again in a minute.',
+          },
+        ],
+      });
+      expect(PLACEMENT_HTTP_STATUS[result.status]).toBe(403);
+      const read = await store.getPlacementAction(id);
+      expect(read?.action.state).toBe('proposed');
+      expect(read?.steps.every((step) => step.state === 'planned')).toBe(true);
+      expect(port.sends).toEqual([]);
+    });
+
+    it('keeps a proposal open while another approved proposal runs', async () => {
+      const first = await propose('src');
+      const second = await propose('src2');
+      const made = runner();
+      expect((await made.approve(first, confirmed(), ACTOR, 'ui', POLICY)).status).toBe('started');
+      jest
+        .spyOn(port, 'prepareSlotMove')
+        .mockResolvedValue({ status: 'blocked', blockedBy: 'migration_running' } as never);
+
+      const result = await made.approve(second, confirmed('src2'), ACTOR, 'ui', POLICY);
+
+      expect(result).toEqual({ status: 'blocked', blockedBy: 'migration_running' });
+      expect(PLACEMENT_HTTP_STATUS[result.status]).toBe(403);
+      expect((await store.getPlacementAction(second))?.action.state).toBe('proposed');
+    });
+
+    it.each([
+      ['running', 'running'],
+      ['verifying', 'verifying'],
+      ['rolling_back', 'rolling back'],
+      ['aborted_pending', 'stopping'],
+    ] as const)(
+      'keeps a proposal open while another monitor holds one of its nodes %s, naming the holder',
+      async (state, said) => {
+        const id = await propose();
+        const holderPlan = plan('t3', ['t1']);
+        await store.createPlacementAction(
+          {
+            ...(await store.getPlacementAction(id))!.action,
+            id: 'holder',
+            clusterNodes: ['t3', 't1'],
+            plan: holderPlan,
+            sourceShardId: 't3',
+            state: 'approved',
+            proposedBy: 'monitor-b',
+          },
+          [],
+        );
+        await store.transitionPlacementAction('holder', ['approved'], {
+          state: 'running',
+          startedAt: START,
+        });
+        if (state !== 'running') {
+          await store.transitionPlacementAction('holder', ['running'], { state });
+        }
+
+        const result = await runner().approve(id, confirmed(), ACTOR, 'ui', POLICY);
+
+        expect(result).toEqual({
+          status: 'blocked',
+          blockedBy: 'gate',
+          blockers: [
+            {
+              kind: 'migration_running',
+              scope: 'target',
+              nodeId: 't1',
+              detail: `Placement action holder is ${said} on t1:6379, a node of this plan, so the proposal stays open. Approve it again once that action ends.`,
+            },
+          ],
+        });
+        expect(PLACEMENT_HTTP_STATUS[result.status]).toBe(403);
+        const read = await store.getPlacementAction(id);
+        expect(read?.action).toMatchObject({ state: 'proposed', approvedBy: null });
+        expect(read?.steps.every((step) => step.state === 'planned')).toBe(true);
+        expect(port.sends).toEqual([]);
+      },
+    );
+
+    it('names the hot shard when another action holds it', async () => {
+      const id = await propose();
+      await store.createPlacementAction(
+        {
+          ...(await store.getPlacementAction(id))!.action,
+          id: 'holder',
+          clusterNodes: ['t3', 'src'],
+          plan: plan('t3', ['src']),
+          sourceShardId: 't3',
+          state: 'approved',
+        },
+        [],
+      );
+      await store.transitionPlacementAction('holder', ['approved'], {
+        state: 'running',
+        startedAt: START,
+      });
+
+      const result = await runner().approve(id, confirmed(), ACTOR, 'ui', POLICY);
+
+      expect(result).toMatchObject({
+        blockers: [
+          {
+            scope: 'source',
+            nodeId: 'src',
+            detail: expect.stringContaining('Placement action holder is running on src:6379'),
+          },
+        ],
+      });
+      expect((await store.getPlacementAction(id))?.action.state).toBe('proposed');
+    });
+
+    it('ends a proposal whose node another monitor took after the check', async () => {
+      const id = await propose();
+      const transition = store.transitionPlacementAction.bind(store);
+      jest
+        .spyOn(store, 'transitionPlacementAction')
+        .mockImplementation(async (actionId, from, patch) => {
+          if (actionId === id && patch.state === 'running') {
+            await store.createPlacementAction(
+              {
+                ...(await store.getPlacementAction(id))!.action,
+                id: 'holder',
+                clusterNodes: ['t3', 't1'],
+                plan: plan('t3', ['t1']),
+                sourceShardId: 't3',
+                state: 'approved',
+                approvedBy: null,
+                proposedBy: 'monitor-b',
+              },
+              [],
+            );
+            await transition('holder', ['approved'], { state: 'running', startedAt: START });
+          }
+          return transition(actionId, from, patch);
+        });
+
+      const result = await runner().approve(id, confirmed(), ACTOR, 'ui', POLICY);
+
+      expect(result).toEqual({
+        status: 'not_proposed',
+        state: 'expired',
+        message: 'Another placement action holds a node of this plan, so this proposal ended.',
+      });
+      expect(PLACEMENT_HTTP_STATUS[result.status]).toBe(409);
+      const read = await store.getPlacementAction(id);
+      expect(read?.action).toMatchObject({
+        state: 'expired',
+        message: 'Another placement action holds a node of this plan.',
+      });
+      expect(read?.steps.some((step) => step.state === 'planned')).toBe(false);
+      expect(port.sends).toEqual([]);
+    });
+
+    it.each([
+      ['no_plan', 'The hot shard has no plan any more, so this proposal ended.'],
+      ['slots_moved', 'The hot shard no longer owns these slots, so this proposal ended.'],
+      ['source_unhealthy', 'The hot shard is not a healthy primary now, so this proposal ended.'],
+      ['target_unhealthy', 'A target shard is not a healthy primary now, so this proposal ended.'],
+      [
+        'policy_excludes',
+        'The placement policy now excludes a shard or a slot of this proposal, so it ended.',
+      ],
+    ])(
+      'expires a proposal whose plan the recheck drops with %s, storing the message it answers',
+      async (reason, message) => {
+        const id = await propose();
+        jest
+          .spyOn(port, 'prepareSlotMove')
+          .mockResolvedValue({ status: 'changed', reason } as never);
+
+        const result = await runner().approve(id, confirmed(), ACTOR, 'ui', POLICY);
+
+        expect(result).toEqual({ status: 'changed', reason });
+        const read = await store.getPlacementAction(id);
+        expect(read?.action).toMatchObject({ state: 'expired', message });
+        expect(placementRefusal(result as never, { proposal: true }).getResponse()).toMatchObject({
+          message,
+        });
+        expect(read?.steps.every((step) => step.state === 'cancelled')).toBe(true);
+      },
+    );
+
+    it('answers that an action is no longer proposed', async () => {
+      const id = await propose();
+      await runner().reject(id);
+      expect(await runner().approve(id, confirmed(), ACTOR, 'ui', POLICY)).toEqual({
+        status: 'not_proposed',
+        state: 'rejected',
+      });
+      expect(await runner().approve('missing', confirmed(), ACTOR, 'ui', POLICY)).toEqual({
+        status: 'not_found',
+      });
+    });
+
+    it('refuses and expires a proposal past its 30 minutes', async () => {
+      const id = await propose();
+      now = START + 30 * MINUTE;
+      const prepare = jest.spyOn(port, 'prepareSlotMove');
+
+      expect(await runner().approve(id, confirmed(), ACTOR, 'ui', POLICY)).toEqual({
+        status: 'not_proposed',
+        state: 'expired',
+      });
+      const read = await store.getPlacementAction(id);
+      expect(read?.action).toMatchObject({
+        state: 'expired',
+        message: 'Not approved within 30 minutes.',
+      });
+      expect(read?.steps.map((step) => [step.state, step.job?.message])).toEqual([
+        ['cancelled', 'Not sent: the proposal expired.'],
+        ['cancelled', 'Not sent: the proposal expired.'],
+      ]);
+      expect(prepare).not.toHaveBeenCalled();
+      expect(port.sends).toEqual([]);
+    });
+
+    it('reuses the baseline of an approved action after a restart of the monitor that started it', async () => {
+      const id = await propose();
+      const baseline = [
+        { nodeId: 'src', shardId: 'src', p50Ms: 1 },
+        { nodeId: 't1', shardId: 't1', p50Ms: 30 },
+        { nodeId: 't2', shardId: 't2', p50Ms: 2 },
+      ];
+      let one = runner(port, 'instance-1:host-a');
+      await one.approve(id, confirmed(), ACTOR, 'ui', { ...POLICY, pingBaseline: baseline });
+      expect((await store.getPlacementAction(id))?.action.loadBefore).toEqual({
+        pings: baseline,
+        monitorId: 'instance-1:host-a',
+      });
+      port.report = {
+        jobViews: [{ jobName: 'job-1', sourceNodeId: 'src', targetNodeId: 't1', slotRange: '0-9' }],
+        finishedJobs: [],
+        failed: [],
+      };
+      now += 1_000;
+      await one.followRuns('seed');
+      await one.stop();
+      one = runner(port, 'instance-1:host-a');
+      await one.followRuns('seed');
+      port.pings.set('t1', 100);
+
+      for (let second = 0; second < 6; second += 1) {
+        await one.guard();
+        now += 1_000;
+      }
+
+      expect(port.cancels).toEqual(['src']);
+      expect(port.tripped.map((each) => each.message)).toEqual([
+        'PING to node t1 took over 90 ms for 5 seconds.',
+      ]);
+    });
+
+    it('approves a proposal just inside its 30 minutes', async () => {
+      const id = await propose();
+      now = START + 30 * MINUTE - 1;
+
+      expect((await runner().approve(id, confirmed(), ACTOR, 'ui', POLICY)).status).toBe('started');
+    });
+
+    it('leaves the proposal open when its first move is bigger than the hourly byte limit', async () => {
+      const id = await propose();
+      const result = await runner().approve(id, confirmed(), ACTOR, 'ui', {
+        ...POLICY,
+        settings: { ...POLICY.settings, maxBytesPerHour: 4000 },
+      });
+      expect(result).toMatchObject({ status: 'blocked', blockedBy: 'gate' });
+      expect((await store.getPlacementAction(id))?.action.state).toBe('proposed');
+    });
+
+    it('leaves the proposal open when the steps of the last hour spent the budget', async () => {
+      const id = await propose();
+      const limits = { ...POLICY, settings: { ...POLICY.settings, maxBytesPerHour: 9000 } };
+      const [first] = (await store.getPlacementAction(id))?.steps ?? [];
+      jest.spyOn(store, 'placementStepsSince').mockResolvedValue([
+        {
+          ...first,
+          actionId: 'earlier',
+          sourceShardId: 'other',
+          bytesEstimated: 5000,
+          state: 'done',
+          sendingAt: now - 10 * MINUTE,
+        },
+      ]);
+
+      const result = await runner().approve(id, confirmed(), ACTOR, 'ui', limits);
+
+      expect(result).toEqual({
+        status: 'blocked',
+        blockedBy: 'gate',
+        blockers: [PLACEMENT_BUDGET_USED],
+      });
+      expect((await store.getPlacementAction(id))?.action.state).toBe('proposed');
+    });
+
+    it('rejects a proposal and cancels its planned steps', async () => {
+      const id = await propose();
+      const result = await runner().reject(id);
+      expect(result).toMatchObject({ status: 'rejected', action: { id, state: 'rejected' } });
+      const read = await store.getPlacementAction(id);
+      expect(read?.action.endedAt).not.toBeNull();
+      expect(read?.steps.map((step) => step.state)).toEqual(['cancelled', 'cancelled']);
+    });
+
+    it('reads no proposal while ticking', async () => {
+      await propose();
+      const made = runner();
+      const read = jest.spyOn(store, 'getPlacementAction');
+
+      await made.tick();
+
+      expect(read).not.toHaveBeenCalled();
+    });
+
+    it('does not count a proposal as an open run', async () => {
+      await propose();
+      const made = runner();
+      await made.tick();
+      expect(made.actionOpen('seed')).toBe(false);
+    });
+
+    it('asks the proposer on its own pass and not during a tick', async () => {
+      const made = runner();
+      const proposer = jest.fn(async () => {});
+      made.setProposer(proposer);
+      await made.tick();
+      expect(proposer).not.toHaveBeenCalled();
+      await made.propose();
+      expect(proposer).toHaveBeenCalledTimes(1);
+    });
+
+    it('runs one proposer pass at a time and waits for it when stopping', async () => {
+      const made = runner();
+      let finish: () => void = () => {};
+      const proposer = jest.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            finish = resolve;
+          }),
+      );
+      made.setProposer(proposer);
+      const first = made.propose();
+      void made.propose();
+      let stopped = false;
+      const stopping = made.stop().then(() => {
+        stopped = true;
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(proposer).toHaveBeenCalledTimes(1);
+      expect(stopped).toBe(false);
+      finish();
+      await first;
+      await stopping;
+      expect(stopped).toBe(true);
+      await made.propose();
+      expect(proposer).toHaveBeenCalledTimes(1);
+    });
+
+    it('cancels an action by its id and refuses a proposal', async () => {
+      const id = await propose();
+      const made = runner();
+      expect(await made.cancelAction(id, ACTOR)).toEqual({ status: 'not_running' });
+      expect(await made.cancelAction('missing', ACTOR)).toEqual({ status: 'not_found' });
+      await made.approve(id, confirmed(), ACTOR, 'ui', POLICY);
+      expect((await made.cancelAction(id, ACTOR)).status).toBe('cancelling');
+    });
+
+    it('ends an approved action that has not started when it is cancelled', async () => {
+      const id = await propose();
+      await store.transitionPlacementAction(id, ['proposed'], {
+        state: 'approved',
+        approvedAt: START,
+        anomalyEventIds: ['event-1'],
+      });
+      const made = runner();
+
+      const result = await made.cancelAction(id, ACTOR);
+
+      expect(result.status).toBe('cancelling');
+      const stored = await store.getPlacementAction(id);
+      expect(stored?.action).toMatchObject({ state: 'aborted', message: 'Cancelled.' });
+      expect(stored?.steps.map((step) => step.state)).toEqual(['cancelled', 'cancelled']);
+      expect(port.sends).toEqual([]);
+      expect(port.cancels).toEqual([]);
+      expect(port.resolved).toEqual([['event-1']]);
+      expect(made.actionOpen('seed')).toBe(false);
+      expect(audits.at(-1)).toMatchObject({
+        action: 'placement.action.abort',
+        statusCode: 200,
+        targetId: id,
+        details: expect.objectContaining({ step: null, outcome: 'cancelling' }),
+      });
+    });
+
+    it('ends an approved action aborted when another monitor tries to start it during the cancel', async () => {
+      const id = await propose();
+      await store.transitionPlacementAction(id, ['proposed'], {
+        state: 'approved',
+        approvedAt: START,
+        anomalyEventIds: ['event-1'],
+      });
+      const transition = store.transitionPlacementAction.bind(store);
+      const update = store.updatePlacementStep.bind(store);
+      let started: unknown = 'not tried';
+      jest.spyOn(store, 'updatePlacementStep').mockImplementation(async (...args) => {
+        if (started === 'not tried' && args[3].state === 'cancelled') {
+          started = await transition(id, ['approved'], { state: 'running', startedAt: now });
+        }
+        return update(...args);
+      });
+      const made = runner();
+
+      const result = await made.cancelAction(id, ACTOR);
+
+      expect(started).toBeNull();
+      expect(result.status).toBe('cancelling');
+      const stored = await store.getPlacementAction(id);
+      expect(stored?.action).toMatchObject({ state: 'aborted', message: 'Cancelled.' });
+      expect(stored?.steps.map((step) => step.state)).toEqual(['cancelled', 'cancelled']);
+      expect(await store.claimPlacementStep(id, 0, { jobsBefore: [], sendingAt: now })).toBeNull();
+      expect(port.resolved).toEqual([['event-1']]);
+      expect(audits.at(-1)).toMatchObject({ action: 'placement.action.abort', statusCode: 200 });
     });
   });
 });

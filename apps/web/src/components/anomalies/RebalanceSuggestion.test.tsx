@@ -29,6 +29,7 @@ vi.mock('../../hooks/useCanMutate', () => ({ useCanMutate: canMutate }));
 import { ApiError } from '../../api/client';
 
 import { RebalanceSuggestion } from './RebalanceSuggestion';
+import { placementActionsQueryKey } from '../../hooks/usePlacement';
 
 const EVENT = { id: 'evt-1', metricType: 'hot_shard', resolved: false };
 const SOURCE = '3f2a9c1e77aa5d0c9b1e4f6a8c2d0e1f3a5b7c9d';
@@ -193,6 +194,20 @@ describe('RebalanceSuggestion', () => {
       expect(runRebalance).toHaveBeenCalledWith(SOURCE, [
         { targetShardId: TARGET, ranges: [[2000, 2410]] },
       ]);
+    });
+
+    it('refreshes the running slot moves of the placement card after a run', async () => {
+      runRebalance.mockResolvedValue({});
+      const client = await show([hotShard(runnable())]);
+      const invalidate = vi.spyOn(client, 'invalidateQueries');
+
+      fireEvent.click(within(await panel()).getByRole('button', { name: 'Run this plan' }));
+      const dialog = await screen.findByRole('dialog');
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Start the migration' }));
+
+      await waitFor(() =>
+        expect(invalidate).toHaveBeenCalledWith({ queryKey: placementActionsQueryKey('conn-1') }),
+      );
     });
 
     const replaced = () =>

@@ -110,6 +110,7 @@ import {
 } from './placement-action-rows';
 import {
   defaultPlacementSettings,
+  PLACEMENT_OPEN_STATES,
   PLACEMENT_TERMINAL_STATES,
   PROPOSAL_DEFAULT_EXPIRY_MS,
   variantPayloadSchemaFor,
@@ -152,6 +153,7 @@ import type {
   PlacementPolicy,
   PlacementModeWrite,
   PlacementSettingsWrite,
+  PlacementPauseWrite,
   PlacementAction,
   PlacementActionListParams,
   PlacementActionPage,
@@ -1538,6 +1540,7 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       settings: current?.settings ?? defaultPlacementSettings(),
       version: current?.version ?? 0,
       updatedAt: write.updatedAt,
+      ...(current?.pausedAt !== undefined ? { pausedAt: current.pausedAt } : {}),
     };
     this.placementPolicies.set(write.connectionId, policy);
     return structuredClone(policy);
@@ -1555,6 +1558,22 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       settings: structuredClone(write.settings),
       version: expectedVersion + 1,
       updatedAt: write.updatedAt,
+      ...(current?.pausedAt !== undefined ? { pausedAt: current.pausedAt } : {}),
+    };
+    this.placementPolicies.set(write.connectionId, policy);
+    return structuredClone(policy);
+  }
+
+  async savePlacementPause(write: PlacementPauseWrite): Promise<PlacementPolicy> {
+    const current = this.placementPolicies.get(write.connectionId);
+    const policy: PlacementPolicy = {
+      connectionId: write.connectionId,
+      mode: current?.mode ?? write.modeIfNew,
+      settings: current?.settings ?? defaultPlacementSettings(),
+      version: current?.version ?? 0,
+      updatedAt: write.updatedAt,
+      ...(current?.invalid ? { invalid: current.invalid } : {}),
+      ...(write.pausedAt === null ? {} : { pausedAt: write.pausedAt }),
     };
     this.placementPolicies.set(write.connectionId, policy);
     return structuredClone(policy);
@@ -1582,6 +1601,19 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     return structuredClone(stored);
   }
 
+  async createPlacementActionIfNoneOpen(
+    action: PlacementAction,
+    steps: PlacementStep[],
+  ): Promise<PlacementAction | null> {
+    const taken = [...this.placementActions.values()].some(
+      (each) =>
+        each.connectionId === action.connectionId &&
+        each.sourceShardId === action.sourceShardId &&
+        PLACEMENT_OPEN_STATES.includes(each.state),
+    );
+    return taken ? null : this.createPlacementAction(action, steps);
+  }
+
   async getPlacementAction(
     id: string,
   ): Promise<{ action: PlacementAction; steps: PlacementStep[] } | null> {
@@ -1604,6 +1636,7 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
         (action) =>
           action.connectionId === connectionId &&
           (!params.states || params.states.includes(action.state)) &&
+          (!params.startedOnly || action.startedAt !== null) &&
           (params.from === undefined || action.createdAt >= params.from) &&
           (params.to === undefined || action.createdAt <= params.to) &&
           (!after ||

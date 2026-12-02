@@ -16,6 +16,7 @@ import {
   hashTagsUnavailable,
   hotKeysUnavailable,
   isAclRefusal,
+  isCloudModeValue,
   isManagedProviderBuild,
   managedPlacementProvider,
   migrateSlotsListed,
@@ -80,6 +81,7 @@ export function supportFacts(install: InstallFacts): PlacementSupportFacts {
     slotMigrationFlag: String(install.env.BETTERDB_SLOT_MIGRATION) === 'true',
     memoryStorage: String(install.env.STORAGE_TYPE ?? 'memory') === 'memory',
     signIn: install.signIn,
+    cloud: isCloudModeValue(install.env.CLOUD_MODE),
   };
 }
 

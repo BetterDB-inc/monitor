@@ -13,6 +13,7 @@ import {
   parseTlsConfig,
   parseNodeAvailabilityZones,
   readStoredPlacementSettings,
+  PLACEMENT_OPEN_STATES,
   PLACEMENT_TERMINAL_STATES,
 } from '@betterdb/shared';
 import type {
@@ -65,6 +66,7 @@ import type {
   PlacementMode,
   PlacementModeWrite,
   PlacementSettingsWrite,
+  PlacementPauseWrite,
   KvCacheEngineSample,
   KvCacheFootprintSnapshot,
   KvCacheModelFootprint,
@@ -531,6 +533,7 @@ const PLACEMENT_ACTIONS_DDL = `
     policy_version INTEGER NOT NULL,
     gate_decisions TEXT NOT NULL,
     approved_by TEXT,
+    proposed_by TEXT,
     load_before TEXT,
     load_projected TEXT,
     load_measured TEXT,
@@ -703,6 +706,22 @@ function insertPlacementRow(
     .get(...values.params) as Record<string, unknown>;
 }
 
+function insertPlacementAction(
+  db: Database.Database,
+  action: PlacementAction,
+  steps: readonly PlacementStep[],
+): PlacementAction {
+  const row = insertPlacementRow(
+    db,
+    'placement_actions',
+    placementColumns(PLACEMENT_ACTION_COLUMNS, action),
+  );
+  for (const step of steps) {
+    insertPlacementRow(db, 'placement_steps', placementColumns(PLACEMENT_STEP_COLUMNS, step));
+  }
+  return placementFromRow(PLACEMENT_ACTION_COLUMNS, row);
+}
+
 function rebuildWithNullableColumns(
   db: Database.Database,
   table: string,
@@ -852,6 +871,7 @@ interface PlacementPolicyRow {
   policy: string | null;
   version: number;
   updated_at: number;
+  paused_at: number | null;
 }
 
 export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
@@ -2123,7 +2143,8 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
           mode TEXT NOT NULL,
           policy TEXT,
           version INTEGER NOT NULL DEFAULT 0,
-          updated_at INTEGER NOT NULL
+          updated_at INTEGER NOT NULL,
+          paused_at INTEGER
         );
       `);
       const columns = new Set(
@@ -2134,6 +2155,9 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       if (!columns.has('policy')) db.exec('ALTER TABLE placement_policies ADD COLUMN policy TEXT');
       if (!columns.has('version')) {
         db.exec('ALTER TABLE placement_policies ADD COLUMN version INTEGER NOT NULL DEFAULT 0');
+      }
+      if (!columns.has('paused_at')) {
+        db.exec('ALTER TABLE placement_policies ADD COLUMN paused_at INTEGER');
       }
       if (existedBefore || !this.tableExists('connections')) return;
       this.ensureConnectionsSchema();
@@ -2906,6 +2930,12 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     }
     if (!placementStepCols.some((c) => c.name === 'cancel_maybe_sent_at')) {
       this.db.exec('ALTER TABLE placement_steps ADD COLUMN cancel_maybe_sent_at INTEGER');
+    }
+    const placementActionCols = this.db.prepare('PRAGMA table_info(placement_actions)').all() as {
+      name: string;
+    }[];
+    if (!placementActionCols.some((c) => c.name === 'proposed_by')) {
+      this.db.exec('ALTER TABLE placement_actions ADD COLUMN proposed_by TEXT');
     }
 
     // Idempotent migration for deployments that ran the PR 19 schema before
@@ -4916,7 +4946,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (!this.db) throw new Error('Database not initialized');
     const rows = this.db
       .prepare(
-        'SELECT connection_id, mode, policy, version, updated_at FROM placement_policies ORDER BY connection_id',
+        'SELECT connection_id, mode, policy, version, updated_at, paused_at FROM placement_policies ORDER BY connection_id',
       )
       .all() as PlacementPolicyRow[];
     return rows.map((row) => this.placementPolicyOfRow(row));
@@ -4926,7 +4956,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (!this.db) throw new Error('Database not initialized');
     const row = this.db
       .prepare(
-        'SELECT connection_id, mode, policy, version, updated_at FROM placement_policies WHERE connection_id = ?',
+        'SELECT connection_id, mode, policy, version, updated_at, paused_at FROM placement_policies WHERE connection_id = ?',
       )
       .get(connectionId) as PlacementPolicyRow | undefined;
     return row ? this.placementPolicyOfRow(row) : null;
@@ -4941,6 +4971,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       version: row.version,
       updatedAt: row.updated_at,
       ...(invalid ? { invalid } : {}),
+      ...(row.paused_at === null || row.paused_at === undefined ? {} : { pausedAt: row.paused_at }),
     };
   }
 
@@ -4977,18 +5008,36 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
                  version = 1,
                  updated_at = excluded.updated_at
                WHERE placement_policies.version = 0
-               RETURNING connection_id, mode, policy, version, updated_at`,
+               RETURNING connection_id, mode, policy, version, updated_at, paused_at`,
             )
             .get(write.connectionId, write.modeIfNew, policy, write.updatedAt)
         : this.db
             .prepare(
               `UPDATE placement_policies SET policy = ?, version = version + 1, updated_at = ?
                WHERE connection_id = ? AND version = ?
-               RETURNING connection_id, mode, policy, version, updated_at`,
+               RETURNING connection_id, mode, policy, version, updated_at, paused_at`,
             )
             .get(policy, write.updatedAt, write.connectionId, expectedVersion)
     ) as PlacementPolicyRow | undefined;
     return row ? this.placementPolicyOfRow(row) : null;
+  }
+
+  async savePlacementPause(write: PlacementPauseWrite): Promise<PlacementPolicy> {
+    if (!this.db) throw new Error('Database not initialized');
+    const row = this.db
+      .prepare(
+        `INSERT INTO placement_policies (connection_id, mode, updated_at, paused_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(connection_id) DO UPDATE SET
+           paused_at = excluded.paused_at,
+           updated_at = excluded.updated_at
+         RETURNING connection_id, mode, policy, version, updated_at, paused_at`,
+      )
+      .get(write.connectionId, write.modeIfNew, write.updatedAt, write.pausedAt) as
+      | PlacementPolicyRow
+      | undefined;
+    if (!row) throw new Error('Placement pause was not saved');
+    return this.placementPolicyOfRow(row);
   }
 
   async createPlacementAction(
@@ -4999,17 +5048,30 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (!db) throw new Error('Database not initialized');
     assertPlacementSteps(action, steps);
     const stored = placementActionToCreate(action, Date.now());
-    return db.transaction(() => {
-      const row = insertPlacementRow(
-        db,
-        'placement_actions',
-        placementColumns(PLACEMENT_ACTION_COLUMNS, stored),
-      );
-      for (const step of steps) {
-        insertPlacementRow(db, 'placement_steps', placementColumns(PLACEMENT_STEP_COLUMNS, step));
-      }
-      return placementFromRow(PLACEMENT_ACTION_COLUMNS, row);
-    })();
+    return db.transaction(() => insertPlacementAction(db, stored, steps))();
+  }
+
+  async createPlacementActionIfNoneOpen(
+    action: PlacementAction,
+    steps: PlacementStep[],
+  ): Promise<PlacementAction | null> {
+    const db = this.db;
+    if (!db) throw new Error('Database not initialized');
+    assertPlacementSteps(action, steps);
+    const stored = placementActionToCreate(action, Date.now());
+    return db
+      .transaction(() => {
+        const taken = db
+          .prepare(
+            `SELECT 1 FROM placement_actions
+           WHERE connection_id = ? AND source_shard_id = ?
+             AND state IN (${PLACEMENT_OPEN_STATES.map(() => '?').join(', ')})
+           LIMIT 1`,
+          )
+          .get(action.connectionId, action.sourceShardId, ...PLACEMENT_OPEN_STATES);
+        return taken ? null : insertPlacementAction(db, stored, steps);
+      })
+      .immediate();
   }
 
   async getPlacementAction(
@@ -5045,6 +5107,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       where.push(`state IN (${params.states.map(() => '?').join(', ')})`);
       args.push(...params.states);
     }
+    if (params.startedOnly) where.push('started_at IS NOT NULL');
     if (params.from !== undefined) {
       where.push('created_at >= ?');
       args.push(params.from);

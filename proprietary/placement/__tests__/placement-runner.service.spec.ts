@@ -80,6 +80,29 @@ describe('PlacementRunnerService', () => {
     expect(guard).toHaveBeenCalledTimes(5);
   });
 
+  it('asks the proposer every 30 seconds until the module stops', async () => {
+    jest.useFakeTimers();
+    const storage = new MemoryAdapter();
+    await storage.initialize();
+    const anomaly = { setSlotMoveFollower: jest.fn(), keepPingClients: jest.fn() };
+    const runner = new PlacementRunnerService(storage, anomaly as never, {} as never);
+    jest.spyOn(runner, 'recover').mockResolvedValue(undefined);
+    jest.spyOn(runner, 'tick').mockResolvedValue(undefined);
+    jest.spyOn(runner, 'guard').mockResolvedValue(undefined);
+    const propose = jest.spyOn(runner, 'propose').mockResolvedValue(undefined);
+
+    await runner.onModuleInit();
+    jest.advanceTimersByTime(30_000 - 1);
+    expect(propose).not.toHaveBeenCalled();
+    jest.advanceTimersByTime(1);
+    expect(propose).toHaveBeenCalledTimes(1);
+
+    await runner.onModuleDestroy();
+    jest.advanceTimersByTime(30_000 * 3);
+
+    expect(propose).toHaveBeenCalledTimes(1);
+  });
+
   it('starts no guard before the module starts or after it stopped', async () => {
     jest.useFakeTimers();
     const storage = new MemoryAdapter();
@@ -89,6 +112,7 @@ describe('PlacementRunnerService', () => {
     jest.spyOn(runner, 'recover').mockResolvedValue(undefined);
     jest.spyOn(runner, 'tick').mockResolvedValue(undefined);
     const guard = jest.spyOn(runner, 'guard').mockResolvedValue(undefined);
+    jest.spyOn(runner, 'propose').mockResolvedValue(undefined);
     const guarding = (on: boolean) =>
       (runner as unknown as { onGuarded: (each: boolean) => void }).onGuarded(on);
 

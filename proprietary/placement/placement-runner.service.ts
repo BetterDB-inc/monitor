@@ -15,6 +15,7 @@ import { AnomalyService } from '../anomaly-detection/anomaly.service';
 import { REBALANCE_FOLLOW_MS } from '../anomaly-detection/slot-rebalance-run';
 import { PlacementRunner } from './placement-runner';
 import { PLACEMENT_GUARD_PING_MS } from './placement-guard';
+import { PLACEMENT_PROPOSE_EVERY_MS } from './placement-proposer';
 
 const LOOP_DELAY_RESOLUTION_MS = 20;
 
@@ -27,6 +28,7 @@ export class PlacementRunnerService
   private live = false;
   private timer: NodeJS.Timeout | null = null;
   private guardTimer: NodeJS.Timeout | null = null;
+  private proposeTimer: NodeJS.Timeout | null = null;
   private readonly loopDelay: IntervalHistogram = monitorEventLoopDelay({
     resolution: LOOP_DELAY_RESOLUTION_MS,
   });
@@ -79,14 +81,18 @@ export class PlacementRunnerService
     await this.recover();
     this.timer = setInterval(() => void this.tick(), REBALANCE_FOLLOW_MS);
     this.timer.unref?.();
+    this.proposeTimer = setInterval(() => void this.propose(), PLACEMENT_PROPOSE_EVERY_MS);
+    this.proposeTimer.unref?.();
   }
 
   async onModuleDestroy(): Promise<void> {
     this.live = false;
     if (this.timer) clearInterval(this.timer);
+    if (this.proposeTimer) clearInterval(this.proposeTimer);
     this.timer = null;
     if (this.guardTimer) clearInterval(this.guardTimer);
     this.guardTimer = null;
+    this.proposeTimer = null;
     this.loopDelay.disable();
     this.anomaly.setSlotMoveFollower(null);
     await this.stop();

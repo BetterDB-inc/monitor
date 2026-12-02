@@ -13,6 +13,7 @@ import {
   parseTlsConfig,
   parseNodeAvailabilityZones,
   readStoredPlacementSettings,
+  PLACEMENT_OPEN_STATES,
   PLACEMENT_TERMINAL_STATES,
 } from '@betterdb/shared';
 import type {
@@ -62,6 +63,7 @@ import type {
   PlacementPolicy,
   PlacementModeWrite,
   PlacementSettingsWrite,
+  PlacementPauseWrite,
   KvCacheEngineSample,
   KvCacheFootprintSnapshot,
   KvCacheModelFootprint,
@@ -364,6 +366,26 @@ async function insertPlacementRow(
     values.params,
   );
   return result.rows[0];
+}
+
+async function insertPlacementAction(
+  client: PoolClient,
+  action: PlacementAction,
+  steps: readonly PlacementStep[],
+): Promise<PlacementAction> {
+  const row = await insertPlacementRow(
+    client,
+    'placement_actions',
+    placementColumns(PLACEMENT_ACTION_COLUMNS, action),
+  );
+  for (const step of steps) {
+    await insertPlacementRow(
+      client,
+      'placement_steps',
+      placementColumns(PLACEMENT_STEP_COLUMNS, step),
+    );
+  }
+  return placementFromRow(PLACEMENT_ACTION_COLUMNS, row);
 }
 
 const ANOMALY_EVENT_COLUMNS = `id, timestamp, metric_type, anomaly_type, severity,
@@ -1812,13 +1834,15 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
           mode TEXT NOT NULL,
           policy TEXT,
           version INTEGER NOT NULL DEFAULT 0,
-          updated_at BIGINT NOT NULL
+          updated_at BIGINT NOT NULL,
+          paused_at BIGINT
         )
       `);
       await client.query(`
         ALTER TABLE placement_policies
           ADD COLUMN IF NOT EXISTS policy TEXT,
-          ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 0
+          ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 0,
+          ADD COLUMN IF NOT EXISTS paused_at BIGINT
       `);
       if (existed.rowCount === 0) {
         await client.query(
@@ -2940,6 +2964,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         policy_version INTEGER NOT NULL,
         gate_decisions TEXT NOT NULL,
         approved_by TEXT,
+        proposed_by TEXT,
         load_before TEXT,
         load_projected TEXT,
         load_measured TEXT,
@@ -2989,6 +3014,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       );
 
       ALTER TABLE placement_steps ADD COLUMN IF NOT EXISTS claim_order BIGINT;
+      ALTER TABLE placement_actions ADD COLUMN IF NOT EXISTS proposed_by TEXT;
       ALTER TABLE placement_steps ADD COLUMN IF NOT EXISTS cancel_maybe_sent_at BIGINT;
 
       CREATE TABLE IF NOT EXISTS placement_locks (
@@ -4828,7 +4854,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
   async getPlacementPolicy(connectionId: string): Promise<PlacementPolicy | null> {
     if (!this.pool) throw new Error('Database not initialized');
     const result = await this.pool.query(
-      'SELECT connection_id, mode, policy, version, updated_at FROM placement_policies WHERE connection_id = $1',
+      'SELECT connection_id, mode, policy, version, updated_at, paused_at FROM placement_policies WHERE connection_id = $1',
       [connectionId],
     );
     const row = result.rows[0];
@@ -4838,7 +4864,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
   async listPlacementPolicies(): Promise<PlacementPolicy[]> {
     if (!this.pool) throw new Error('Database not initialized');
     const result = await this.pool.query(
-      'SELECT connection_id, mode, policy, version, updated_at FROM placement_policies ORDER BY connection_id',
+      'SELECT connection_id, mode, policy, version, updated_at, paused_at FROM placement_policies ORDER BY connection_id',
     );
     return result.rows.map((row) => this.placementPolicyFromRow(row));
   }
@@ -4852,6 +4878,9 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       version: Number(row.version),
       updatedAt: Number(row.updated_at),
       ...(invalid ? { invalid } : {}),
+      ...(row.paused_at === null || row.paused_at === undefined
+        ? {}
+        : { pausedAt: Number(row.paused_at) }),
     };
   }
 
@@ -4863,7 +4892,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
        ON CONFLICT (connection_id) DO UPDATE SET
          mode = EXCLUDED.mode,
          updated_at = EXCLUDED.updated_at
-       RETURNING connection_id, mode, policy, version, updated_at`,
+       RETURNING connection_id, mode, policy, version, updated_at, paused_at`,
       [write.connectionId, write.mode, write.updatedAt],
     );
     return this.placementPolicyFromRow(result.rows[0]);
@@ -4885,17 +4914,31 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
                version = 1,
                updated_at = EXCLUDED.updated_at
              WHERE placement_policies.version = 0
-             RETURNING connection_id, mode, policy, version, updated_at`,
+             RETURNING connection_id, mode, policy, version, updated_at, paused_at`,
             [write.connectionId, write.modeIfNew, policy, write.updatedAt],
           )
         : await this.pool.query(
             `UPDATE placement_policies SET policy = $1, version = version + 1, updated_at = $2
              WHERE connection_id = $3 AND version = $4
-             RETURNING connection_id, mode, policy, version, updated_at`,
+             RETURNING connection_id, mode, policy, version, updated_at, paused_at`,
             [policy, write.updatedAt, write.connectionId, expectedVersion],
           );
     const row = result.rows[0];
     return row ? this.placementPolicyFromRow(row) : null;
+  }
+
+  async savePlacementPause(write: PlacementPauseWrite): Promise<PlacementPolicy> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      `INSERT INTO placement_policies (connection_id, mode, updated_at, paused_at)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (connection_id) DO UPDATE SET
+         paused_at = EXCLUDED.paused_at,
+         updated_at = EXCLUDED.updated_at
+       RETURNING connection_id, mode, policy, version, updated_at, paused_at`,
+      [write.connectionId, write.modeIfNew, write.updatedAt, write.pausedAt],
+    );
+    return this.placementPolicyFromRow(result.rows[0]);
   }
 
   async createPlacementAction(
@@ -4904,20 +4947,27 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
   ): Promise<PlacementAction> {
     assertPlacementSteps(action, steps);
     const stored = placementActionToCreate(action, Date.now());
+    return this.inTransaction((client) => insertPlacementAction(client, stored, steps));
+  }
+
+  async createPlacementActionIfNoneOpen(
+    action: PlacementAction,
+    steps: PlacementStep[],
+  ): Promise<PlacementAction | null> {
+    assertPlacementSteps(action, steps);
+    const stored = placementActionToCreate(action, Date.now());
     return this.inTransaction(async (client) => {
-      const row = await insertPlacementRow(
-        client,
-        'placement_actions',
-        placementColumns(PLACEMENT_ACTION_COLUMNS, stored),
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext('betterdb.placement-proposal:' || current_schema() || ':' || $1 || ':' || $2))`,
+        [action.connectionId, action.sourceShardId],
       );
-      for (const step of steps) {
-        await insertPlacementRow(
-          client,
-          'placement_steps',
-          placementColumns(PLACEMENT_STEP_COLUMNS, step),
-        );
-      }
-      return placementFromRow(PLACEMENT_ACTION_COLUMNS, row);
+      const taken = await client.query(
+        `SELECT 1 FROM placement_actions
+         WHERE connection_id = $1 AND source_shard_id = $2 AND state = ANY($3)
+         LIMIT 1`,
+        [action.connectionId, action.sourceShardId, [...PLACEMENT_OPEN_STATES]],
+      );
+      return taken.rowCount === 0 ? insertPlacementAction(client, stored, steps) : null;
     });
   }
 
@@ -4957,6 +5007,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       if (params.states.length === 0) return { items: [], nextCursor: null };
       where.push(`state = ANY(${arg(params.states)}::text[])`);
     }
+    if (params.startedOnly) where.push('started_at IS NOT NULL');
     if (params.from !== undefined) where.push(`created_at >= ${arg(params.from)}`);
     if (params.to !== undefined) where.push(`created_at <= ${arg(params.to)}`);
     if (params.cursor) {

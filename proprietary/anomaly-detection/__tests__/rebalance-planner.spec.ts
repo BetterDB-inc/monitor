@@ -144,6 +144,7 @@ describe('planRebalance', () => {
         shardId: 'a',
         nodeAddr: '10.0.0.1:6379',
         role: 'source',
+        hadSlots: true,
         before: { cpuUsecPerSecond: 300_000, share: 0.6, ratio: 3 },
         after: {
           cpuUsecPerSecond: 222_000,
@@ -155,6 +156,7 @@ describe('planRebalance', () => {
         shardId: 'b',
         nodeAddr: '10.0.0.2:6379',
         role: 'target',
+        hadSlots: true,
         before: { cpuUsecPerSecond: 100_000, share: 0.2, ratio: 1 },
         after: { cpuUsecPerSecond: 178_000, share: expect.closeTo(0.356), ratio: 1 },
       },
@@ -162,6 +164,7 @@ describe('planRebalance', () => {
         shardId: 'c',
         nodeAddr: '10.0.0.3:6379',
         role: 'other',
+        hadSlots: true,
         before: { cpuUsecPerSecond: 100_000, share: 0.2, ratio: 1 },
         after: {
           cpuUsecPerSecond: 100_000,
@@ -170,6 +173,29 @@ describe('planRebalance', () => {
         },
       },
     ]);
+  });
+
+  it('marks which shards owned slots before the move', () => {
+    const plan = planOf(
+      planRebalance({
+        hotShardId: 'a',
+        shards: [
+          shard('a', 300_000),
+          shard('b', 100_000),
+          shard('c', 100_000),
+          shard('d', 50_000, { slotCount: 0 }),
+        ],
+        slots: slots(0, even(100, 3_000)),
+      }),
+    );
+
+    expect(plan.projection.map((row) => [row.shardId, row.hadSlots])).toEqual(
+      expect.arrayContaining([
+        ['a', true],
+        ['c', true],
+        ['d', false],
+      ]),
+    );
   });
 
   it('prefers the run with the fewest keys', () => {

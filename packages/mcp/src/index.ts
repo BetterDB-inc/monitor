@@ -16,6 +16,8 @@ import {
 } from './telemetry.js';
 import type { MonitorTarget } from './monitor-target.js';
 import { MonitorSession, isSameMonitor } from './session.js';
+import { runPlacementTool, type PlacementApi } from './placement-actions.js';
+import { httpErrorOf } from './http-error.js';
 
 const require = createRequire(import.meta.url);
 const packageJson = require('../package.json') as { version: string };
@@ -119,6 +121,7 @@ class ApiHttpError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    readonly body?: unknown,
   ) {
     super(message);
   }
@@ -161,16 +164,8 @@ async function requestTo(
   }
 
   if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    let message = `Request failed with status ${res.status}`;
-    try {
-      const parsed = JSON.parse(errText);
-      if (parsed.error) message = String(parsed.error);
-      else if (parsed.message) message = String(parsed.message);
-    } catch {
-      if (errText) message = errText;
-    }
-    throw new ApiHttpError(message, res.status);
+    const { message, body: parsed } = httpErrorOf(res.status, await res.text().catch(() => ''));
+    throw new ApiHttpError(message, res.status, parsed);
   }
 
   const text = await res.text();
@@ -786,7 +781,7 @@ server.tool(
 
 server.tool(
   'get_placement_status',
-  'Get the slot placement state of a cluster: `mode` is the stored placement mode (`observe` shows load only: `get_hot_shards` then leaves out every slot-move plan, its commands and the verdicts that point at the plan of another shard, and keeps only the verdicts that say why moving slots will not help; `recommend` also shows the suggested slot moves), `effectiveMode` is the mode in force once the support verdict is applied, and `selectableModes` lists the modes an admin can pick now. `support.issues` lists every reason the cluster cannot take slot moves, in order, each with a `reason` (`not_connected`, `not_cluster`, `provider_managed` with `provider`, `per_node_connections`, `slot_stats_off`, `not_dialed`, `server_version`, `copy_only`, `command_unavailable`, `acl`, `flag_off`, `memory_storage`, `no_sign_in`) and a `detail` in words; `support.modes` says per mode whether it is available and which reason blocks it. `balance` has the CPU per second of each shard, its `ratio` to the median shard, and `overTrigger` when it is at or over `triggerRatio` (2 by default), with `resolveRatio` (1.25 by default) as the line a move aims under. Each shard also has `sustainRatio` (its sustained load, averaged over about a third of `sustainMinutes`, to the median), `baselineRatio` (its 6-hour baseline to the median), `trigger` (`over` once the sustained load stayed over the trigger, or over `maxCpuShare`, for 90% of the last `sustainMinutes`; `under`; or `short_history` while less than 80% of that time is measured, after a primary restart or a change to the trigger settings, and once polls stop) and `warmUntil` for a shard that is warming up, null when the end is not known; the trigger moves no slots yet. It is null until the per-slot load has been sampled, and nothing is flagged while slots settle. `settings` is the placement policy of the cluster and `policyVersion` its saved version (0 until one is saved); `triggerRatio` sets `overTrigger` on the card, resolve ratio, the node CPU limit and the excluded shards and slots shape the suggested moves now, sustain minutes and the CPU share limit shape the trigger, `maxMigrationsPerHour`, `maxBytesPerHour`, `abortLatencyMs` and `maintenanceWindows` feed the `gate` safety checks, and the other fields are stored for later. `policyInvalid` is null, or lists in `problems` the stored fields that did not validate and now read as their defaults; when `exclusionsReadable` is false the excluded shards and slots could not be read, so no slot moves are suggested until an admin saves the policy again; an invalid policy also holds every slot move back with an `unknown` blocker. `recommendations` lists each slot-move plan held now, with its `sourceShardId`, `targetShardIds` and `gate`: `allowed`, the `blockers` that hold the move back (each with `kind`, `scope`, `nodeId` and `detail`) and the `warnings`, and `execution`: `available` false with `blockedBy` when the plan cannot run from the monitor at all (`flag_off`, `plan_outdated`, `server_refused`, `unsupported_server` and the like); it is empty in Observe. `connectionId` is the connection that owns the mode: a node registered under a cluster answers with its seed. Read-only: this tool never changes the mode or moves slots. Use to tell why no rebalance is suggested or offered, or how even the load is across shards.',
+  'Get the slot placement state of a cluster: `mode` is the stored placement mode (`observe` shows load only: `get_hot_shards` then leaves out every slot-move plan, its commands and the verdicts that point at the plan of another shard, and keeps only the verdicts that say why moving slots will not help; `recommend` also shows the suggested slot moves; `approve` also proposes a slot move for each shard whose trigger fires, for an admin to approve with `approve_placement_action`), `effectiveMode` is the mode in force once the support verdict is applied, and `selectableModes` lists the modes an admin can pick now. `support.issues` lists every reason the cluster cannot take slot moves, in order, each with a `reason` (`not_connected`, `not_cluster`, `provider_managed` with `provider`, `per_node_connections`, `slot_stats_off`, `not_dialed`, `server_version`, `copy_only`, `command_unavailable`, `acl`, `flag_off`, `memory_storage`, `no_sign_in`) and a `detail` in words; `support.modes` says per mode whether it is available and which reason blocks it. `balance` has the CPU per second of each shard, its `ratio` to the median shard, and `overTrigger` when it is at or over `triggerRatio` (2 by default), with `resolveRatio` (1.25 by default) as the line a move aims under. Each shard also has `sustainRatio` (its sustained load, averaged over about a third of `sustainMinutes`, to the median), `baselineRatio` (its 6-hour baseline to the median), `trigger` (`over` once the sustained load stayed over the trigger, or over `maxCpuShare`, for 90% of the last `sustainMinutes`; `under`; or `short_history` while less than 80% of that time is measured, after a primary restart or a change to the trigger settings, and once polls stop) and `warmUntil` for a shard that is warming up, null when the end is not known; in Approve mode a firing trigger proposes a slot move (see `list_placement_actions`), in the other modes it moves no slots. It is null until the per-slot load has been sampled, and nothing is flagged while slots settle. `settings` is the placement policy of the cluster and `policyVersion` its saved version (0 until one is saved), and `pausedAt` when an admin paused slot moves (null when they are not paused); `triggerRatio` sets `overTrigger` on the card, resolve ratio, the node CPU limit and the excluded shards and slots shape the suggested moves now, sustain minutes and the CPU share limit shape the trigger, `maxMigrationsPerHour`, `maxBytesPerHour`, `abortLatencyMs` and `maintenanceWindows` feed the `gate` safety checks, and the other fields are stored for later. `policyInvalid` is null, or lists in `problems` the stored fields that did not validate and now read as their defaults; when `exclusionsReadable` is false the excluded shards and slots could not be read, so no slot moves are suggested until an admin saves the policy again; an invalid policy also holds every slot move back with an `unknown` blocker. `recommendations` lists each slot-move plan held now, with its `sourceShardId`, `targetShardIds` and `gate`: `allowed`, the `blockers` that hold the move back (each with `kind`, `scope`, `nodeId` and `detail`) and the `warnings`, and `execution`: `available` false with `blockedBy` when the plan cannot run from the monitor at all (`flag_off`, `plan_outdated`, `server_refused`, `unsupported_server` and the like); it is empty in Observe. `connectionId` is the connection that owns the mode: a node registered under a cluster answers with its seed. Read-only: this tool never changes the mode or moves slots. Use to tell why no rebalance is suggested or offered, or how even the load is across shards.',
   {
     instanceId: z.string().optional().describe('Optional instance ID override'),
   },
@@ -809,6 +804,95 @@ server.tool(
         content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }],
       };
     }),
+);
+
+const placementApi: PlacementApi = {
+  request: apiRequest,
+  unavailable: (instanceId) => unavailableOrNotFoundResult(instanceId, 'Slot placement'),
+};
+
+const rangesSchema = z
+  .array(z.tuple([z.number().int().min(0).max(16383), z.number().int().min(0).max(16383)]))
+  .min(1);
+
+server.tool(
+  'list_placement_actions',
+  'List the slot-move actions of a cluster, newest first: each with its `id`, `state` (`proposed` waits for an admin to approve it in Approve mode and expires 30 minutes after `createdAt` or once the plan changes; then `approved`, `running`, `verifying`, `succeeded`, `rejected`, `expired`, `aborted`, `failed` and the like), `plan` (the slot `moves`, each with `targetShardId` and `ranges`, the `projection` of the load of every shard before and after, and the `warnings`), `settingsSnapshot` (the placement policy it was made under), `approvedBy` (who approved it and from where: `source` is `ui`, `mcp` or `system`; `email` is null unless you are an admin), `loadProjected`, `message`, and on a `proposed` action `gate` (the safety checks an approval would meet now: `allowed`, `blockers` and `warnings`; the approval runs them again). Filter with `state` (one or more states), `from` and `to` (Unix ms on `createdAt`), and page with `limit` and the `nextCursor` of the last page. Read-only. Use to find a proposal to approve, or to see what slot moves ran on a cluster.',
+  {
+    state: z
+      .array(z.string())
+      .optional()
+      .describe('Only actions in these states, e.g. ["proposed"]'),
+    from: z.number().int().min(0).optional().describe('Created at or after (Unix ms)'),
+    to: z.number().int().min(0).optional().describe('Created at or before (Unix ms)'),
+    cursor: z.string().optional().describe('`nextCursor` of the last page'),
+    limit: z.number().int().min(1).optional().describe('Actions per page'),
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+  },
+  async ({ instanceId, ...filters }) =>
+    withTelemetry('list_placement_actions', () =>
+      runPlacementTool(placementApi, {
+        tool: 'list_placement_actions',
+        instanceId: resolveInstanceId(instanceId),
+        ...filters,
+      }),
+    ),
+);
+
+server.tool(
+  'approve_placement_action',
+  "Approve a proposed slot move on a cluster in Approve mode, and start it. Pass `moves` exactly as the proposal shows them in `plan.moves` (each `targetShardId` with its `ranges`): if the plan changed since you read it, nothing moves and you get `plan_changed`, so read it again with `list_placement_actions`. A proposal older than 30 minutes is not approved: it is marked `expired` and you get `not_proposed`. The safety gate runs again before anything moves; a blocked move lists its blockers (outside the maintenance window, a node unhealthy, the hourly budget spent, slot moves paused and the like) and nothing moves. Approving needs an admin token when sign-in is on, and it is recorded with your token's user and `source: mcp`. This moves data between shards: confirm with the user before you call it.",
+  {
+    action_id: z.string().min(1).describe('The `id` of the proposed action'),
+    moves: z
+      .array(z.object({ targetShardId: z.string().min(1), ranges: rangesSchema }))
+      .min(1)
+      .describe('The moves of the proposal, exactly as `plan.moves` lists them'),
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+  },
+  async ({ action_id, moves, instanceId }) =>
+    withTelemetry('approve_placement_action', () =>
+      runPlacementTool(placementApi, {
+        tool: 'approve_placement_action',
+        instanceId: resolveInstanceId(instanceId),
+        actionId: action_id,
+        moves,
+      }),
+    ),
+);
+
+server.tool(
+  'reject_placement_action',
+  "Reject a proposed slot move. Nothing moves, and for 30 minutes no plan is proposed that sends any of its slots to the same target. Needs an admin token when sign-in is on, and it is recorded with your token's user.",
+  {
+    action_id: z.string().min(1).describe('The `id` of the proposed action'),
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+  },
+  async ({ action_id, instanceId }) =>
+    withTelemetry('reject_placement_action', () =>
+      runPlacementTool(placementApi, {
+        tool: 'reject_placement_action',
+        instanceId: resolveInstanceId(instanceId),
+        actionId: action_id,
+      }),
+    ),
+);
+
+server.tool(
+  'cancel_placement_action',
+  'Cancel the slot migrations of a running placement action. Slots already moved stay where they are; the migration that is running stops and the steps not started are dropped. Needs an admin token when sign-in is on.',
+  {
+    action_id: z.string().min(1).describe('The `id` of the running action'),
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+  },
+  async ({ action_id, instanceId }) =>
+    withTelemetry('cancel_placement_action', () =>
+      runPlacementTool(placementApi, {
+        tool: 'cancel_placement_action',
+        instanceId: resolveInstanceId(instanceId),
+        actionId: action_id,
+      }),
+    ),
 );
 
 server.tool(

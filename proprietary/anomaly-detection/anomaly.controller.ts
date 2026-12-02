@@ -1,10 +1,8 @@
 import {
-  BadGatewayException,
   BadRequestException,
   Body,
   ConflictException,
   Controller,
-  ForbiddenException,
   Get,
   Post,
   Query,
@@ -24,6 +22,7 @@ import { AnomalyService } from './anomaly.service';
 import { PlacementService } from '../placement/placement.service';
 import { PlacementRunnerService } from '../placement/placement-runner.service';
 import { placementActor } from '../placement/placement-actor';
+import { placementRefusal } from '../placement/placement-http';
 import { WORKSPACE_CONFIG, type WorkspaceConfig } from '../../apps/api/src/auth/workspace-config';
 import { IncidentTimeline } from './incident-timeline';
 import {
@@ -220,19 +219,8 @@ export class AnomalyController {
       confirmed,
       placementActor(request, this.workspace),
     );
-    switch (result.status) {
-      case 'started':
-        return result.run;
-      case 'blocked':
-        throw new ForbiddenException({
-          blockedBy: result.blockedBy,
-          ...(result.blockers ? { blockers: result.blockers } : {}),
-        });
-      case 'changed':
-        throw new ConflictException({ reason: result.reason, rebalance: result.rebalance });
-      case 'refused':
-        throw new BadGatewayException({ message: result.message });
-    }
+    if (result.status === 'started') return result.run;
+    throw placementRefusal(result);
   }
 
   @Get('slot-rebalance')
@@ -269,18 +257,8 @@ export class AnomalyController {
       sourceShardId,
       placementActor(request, this.workspace),
     );
-    switch (result.status) {
-      case 'cancelling':
-        return result.run;
-      case 'blocked':
-        throw new ForbiddenException({ blockedBy: result.blockedBy });
-      case 'not_running':
-        throw new ConflictException({ reason: 'not_running' });
-      case 'foreign_job':
-        throw new ConflictException({ reason: 'foreign_job', jobName: result.jobName });
-      case 'refused':
-        throw new BadGatewayException({ message: result.message });
-    }
+    if (result.status === 'cancelling') return result.run;
+    throw placementRefusal(result);
   }
 
   @Get('topology-divergence')
