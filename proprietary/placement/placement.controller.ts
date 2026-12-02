@@ -1,10 +1,8 @@
 import {
-  BadGatewayException,
   BadRequestException,
   Body,
   ConflictException,
   Controller,
-  ForbiddenException,
   Get,
   HttpCode,
   HttpException,
@@ -23,7 +21,6 @@ import {
 import { ApiHeader, ApiOperation } from '@nestjs/swagger';
 import {
   PLACEMENT_MODES,
-  PLACEMENT_PROPOSAL_ENDED,
   PLACEMENT_OPEN_STATES,
   PLACEMENT_TERMINAL_STATES,
   type PlacementAction,
@@ -32,7 +29,6 @@ import {
   type PlacementActionState,
   type PlacementMode,
   type PlacementPolicySaved,
-  type PlacementProposalEndedReason,
   type PlacementStatus,
   type PlacementStep,
 } from '@betterdb/shared';
@@ -55,6 +51,7 @@ import type {
   PlacementRejectResult,
 } from './placement-runner';
 import { placementActor } from './placement-actor';
+import { placementRefusal } from './placement-http';
 import {
   PlacementModeError,
   PlacementPolicyConflictError,
@@ -186,68 +183,25 @@ const connectionFailure = (
   targetId: connectionId,
 });
 
+const missingText = (actionId: string) => `No placement action ${actionId} on this cluster`;
+
 function missing(actionId: string): NotFoundException {
-  return new NotFoundException(`No placement action ${actionId} on this cluster`);
+  return new NotFoundException(missingText(actionId));
 }
 
 function approved(actionId: string, result: PlacementApproveResult): RebalanceRunView {
-  switch (result.status) {
-    case 'started':
-      return result.run;
-    case 'blocked':
-      throw new ForbiddenException({
-        blockedBy: result.blockedBy,
-        ...(result.blockers ? { blockers: result.blockers } : {}),
-      });
-    case 'changed':
-      throw new ConflictException({
-        reason: result.reason,
-        rebalance: result.rebalance,
-        ...(result.reason in PLACEMENT_PROPOSAL_ENDED
-          ? { message: PLACEMENT_PROPOSAL_ENDED[result.reason as PlacementProposalEndedReason] }
-          : {}),
-      });
-    case 'refused':
-      throw new BadGatewayException({ message: result.message });
-    case 'open_action':
-      throw new ConflictException({
-        reason: 'open_action',
-        actionId: result.actionId,
-        state: result.state,
-      });
-    case 'not_found':
-      throw missing(actionId);
-    case 'not_proposed':
-      throw new ConflictException({ reason: 'not_proposed', state: result.state });
-  }
+  if (result.status === 'started') return result.run;
+  throw placementRefusal(result, { missing: missingText(actionId), proposal: true });
 }
 
 function rejected(actionId: string, result: PlacementRejectResult): PlacementAction {
-  switch (result.status) {
-    case 'rejected':
-      return result.action;
-    case 'not_found':
-      throw missing(actionId);
-    case 'not_proposed':
-      throw new ConflictException({ reason: 'not_proposed', state: result.state });
-  }
+  if (result.status === 'rejected') return result.action;
+  throw placementRefusal(result, { missing: missingText(actionId) });
 }
 
 function cancelled(actionId: string, result: PlacementActionCancelResult): RebalanceRunView {
-  switch (result.status) {
-    case 'cancelling':
-      return result.run;
-    case 'blocked':
-      throw new ForbiddenException({ blockedBy: result.blockedBy });
-    case 'not_running':
-      throw new ConflictException({ reason: 'not_running' });
-    case 'foreign_job':
-      throw new ConflictException({ reason: 'foreign_job', jobName: result.jobName });
-    case 'refused':
-      throw new BadGatewayException({ message: result.message });
-    case 'not_found':
-      throw missing(actionId);
-  }
+  if (result.status === 'cancelling') return result.run;
+  throw placementRefusal(result, { missing: missingText(actionId) });
 }
 
 async function listed(

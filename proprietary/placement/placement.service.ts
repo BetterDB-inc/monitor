@@ -67,6 +67,7 @@ import type {
   PlacementApproveResult,
   PlacementRejectResult,
 } from './placement-runner';
+import { PLACEMENT_HTTP_STATUS } from './placement-http';
 import { PlacementProposer, checkPlacementProposal } from './placement-proposer';
 import {
   isAclRefusal,
@@ -118,31 +119,6 @@ export interface PlacementFailure {
   targetType: 'placement_action' | 'connection';
   targetId: string;
 }
-
-const APPROVE_STATUS: Record<PlacementApproveResult['status'], number> = {
-  started: 200,
-  blocked: 403,
-  changed: 409,
-  refused: 502,
-  open_action: 409,
-  not_found: 404,
-  not_proposed: 409,
-};
-
-const REJECT_STATUS: Record<PlacementRejectResult['status'], number> = {
-  rejected: 200,
-  not_found: 404,
-  not_proposed: 409,
-};
-
-const CANCEL_STATUS: Record<PlacementActionCancelResult['status'], number> = {
-  cancelling: 200,
-  not_found: 404,
-  not_running: 409,
-  foreign_job: 409,
-  blocked: 403,
-  refused: 502,
-};
 
 const NOT_APPROVE_MODE: PlacementBlocker = {
   kind: 'mode',
@@ -676,7 +652,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     const result = await this.approveRead(connectionId, read, confirmed, request);
     this.recordAction(
       'placement.action.approve',
-      APPROVE_STATUS[result.status],
+      PLACEMENT_HTTP_STATUS[result.status],
       read.action,
       request,
     );
@@ -735,7 +711,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     const result = await this.runner.reject(actionId);
     this.recordAction(
       'placement.action.reject',
-      REJECT_STATUS[result.status],
+      PLACEMENT_HTTP_STATUS[result.status],
       read.action,
       request,
     );
@@ -752,7 +728,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     const result = await this.runner.cancelAction(actionId, request.actor);
     this.recordAction(
       'placement.action.cancel',
-      CANCEL_STATUS[result.status],
+      PLACEMENT_HTTP_STATUS[result.status],
       read.action,
       request,
     );
