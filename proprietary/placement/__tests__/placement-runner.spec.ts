@@ -99,6 +99,7 @@ class FakePort implements SlotMovePort {
   resolved: string[][] = [];
   endedActions: string[] = [];
   outcomes: Array<{ id: string; state: string; rollback?: string }> = [];
+  movedBack: PlacementAction[] = [];
   pings = new Map<string, number | null | 'unlisted' | 'no_slot' | 'not_kept' | 'in_flight'>();
   pinged: string[] = [];
   kept: Array<Array<{ connectionId: string; nodeId: string }>> = [];
@@ -162,6 +163,8 @@ class FakePort implements SlotMovePort {
     if (action.anomalyEventIds.length > 0) this.resolved.push(action.anomalyEventIds);
   }
   async placementActionOutcome(action: PlacementAction, rollback?: PlacementAction) {
+    const movedBack = rollback ?? (action.kind === 'rollback' ? action : null);
+    if (movedBack) this.movedBack.push(movedBack);
     this.outcomes.push({
       id: action.id,
       state: action.state,
@@ -4462,6 +4465,21 @@ describe('PlacementRunner', () => {
       ).toEqual(BEFORE);
     });
 
+    it('counts a change of state another monitor wrote to an action it follows', async () => {
+      await start();
+      const seedId = (await stored()).connectionId;
+      const before = one.revisionOf(seedId);
+      await store.transitionPlacementAction('action-1', ['verifying'], {
+        state: 'succeeded',
+        verifiedAt: now,
+      });
+
+      now += READ_MS;
+      await one.tick();
+
+      expect(one.revisionOf(seedId)).toBeGreaterThan(before);
+    });
+
     it('keeps verifying until the move settled and verifyMinutes of reads were taken', async () => {
       await start();
 
@@ -5293,6 +5311,127 @@ describe('PlacementRunner', () => {
           ]);
         },
       );
+
+      it('ends rollback_failed when the cluster read that would create the rollback ends after 30 minutes', async () => {
+        await start();
+        ownedBySrc([[20, 100]]);
+        port.pings.set('t1', 80);
+        const read = port.readSlotMoves.bind(port);
+        let slow = false;
+        port.readSlotMoves = async (connectionId?: string) => {
+          if ((await store.getPlacementAction('action-1'))?.action.state === 'rolling_back') {
+            if (!slow) throw new Error('The cluster is down.');
+            slow = false;
+            now += 2 * MINUTE;
+          }
+          return read(connectionId);
+        };
+        await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+        await runFor(PLACEMENT_ROLLBACK_BLOCKED_MS - MINUTE, null);
+        expect((await stored()).state).toBe('rolling_back');
+
+        slow = true;
+        now += READ_MS;
+        await one.tick();
+
+        expect(await stored()).toMatchObject({
+          state: 'rollback_failed',
+          message: 'The rollback could not be started within 30 minutes.',
+        });
+        expect(await store.getPlacementAction('action-2')).toBeNull();
+      });
+
+      it('announces only the ranges a cancelled rollback moved back', async () => {
+        await verifyWorse();
+        port.report = {
+          jobViews: [
+            { jobName: 'job-r1', sourceNodeId: 't1', targetNodeId: 'src', slotRange: '0-9' },
+          ],
+          finishedJobs: [],
+          failed: [],
+        };
+        now += 1_000;
+        await one.followRuns('seed-a');
+        port.report = empty();
+        ownedBySrc([
+          [0, 9],
+          [20, 100],
+        ]);
+        now += 10_000;
+        await one.followRuns('seed-a');
+        expect((await rollback()).steps.map((step) => step.state)).toEqual(['done', 'planned']);
+
+        await one.cancelSource('seed-a', 'src', ACTOR);
+
+        expect((await rollback()).action.state).toBe('rollback_failed');
+        const announced = port.movedBack.at(-1)?.plan as RebalancePlan;
+        expect(announced.moves.map((move) => move.ranges)).toEqual([[[0, 9]]]);
+      });
+
+      describe('after a rollback by hand of a move whose automatic rollback was blocked', () => {
+        const retried = async () => {
+          await start();
+          ownedBySrc([[20, 100]]);
+          port.pings.set('t1', 80);
+          one.setGate(async () => SLOW_GATE);
+          await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+          await runFor(PLACEMENT_STEP_BLOCKED_MS + MINUTE, null);
+          expect((await stored()).state).toBe('rollback_blocked');
+          one.setGate(async () => ({ allowed: true, blockers: [], warnings: [] }));
+          await expect(one.rollbackAction('action-1', ACTOR, 'ui')).resolves.toMatchObject({
+            status: 'started',
+          });
+        };
+
+        it('leaves the original to a newer rollback when an older one ends', async () => {
+          await retried();
+          await store.transitionPlacementAction('action-1', ['rollback_blocked'], {
+            state: 'rollback_blocked',
+            rolledBackBy: 'action-9',
+          });
+
+          await finishRollback();
+
+          expect((await store.getPlacementAction('action-3'))?.action.state).toBe('rolled_back');
+          expect(await stored()).toMatchObject({
+            state: 'rollback_blocked',
+            rolledBackBy: 'action-9',
+          });
+        });
+
+        it('ends the original as its rollback ended when the monitor stopped before writing it', async () => {
+          await retried();
+          const transition = store.transitionPlacementAction.bind(store);
+          const lost = jest
+            .spyOn(store, 'transitionPlacementAction')
+            .mockImplementation(async (id, ...rest) =>
+              id === 'action-1' ? null : transition(id, ...rest),
+            );
+          await finishRollback();
+          lost.mockRestore();
+          expect((await store.getPlacementAction('action-3'))?.action.state).toBe('rolled_back');
+          expect((await stored()).state).toBe('rollback_blocked');
+          const announced = port.outcomes.length;
+
+          const [settled] = await runner(port, 'monitor-2').settledRollbacks([await stored()]);
+
+          expect(settled).toMatchObject({ id: 'action-1', state: 'rolled_back' });
+          expect((await stored()).state).toBe('rolled_back');
+          expect(port.outcomes.length).toBe(announced);
+        });
+
+        it('reads no rollback for an original whose state its rollback already set', async () => {
+          await retried();
+          await finishRollback();
+          const original = await stored();
+          const other = runner(port, 'monitor-2');
+          const read = jest.spyOn(store, 'getPlacementAction');
+
+          await other.settledRollbacks([original]);
+
+          expect(read).not.toHaveBeenCalled();
+        });
+      });
 
       it('creates the rollback on a later tick when storing it failed', async () => {
         const create = store.createPlacementAction.bind(store);

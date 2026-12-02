@@ -159,6 +159,7 @@ async function setup(options: Setup = {}) {
     })),
     movedShardsSince: jest.fn((): string[] => []),
     revisionOf: jest.fn((): number => 0),
+    settledRollbacks: jest.fn(async (actions: PlacementAction[]) => actions),
     movesOf: jest.fn((): Array<{ nodeId: string; sentAt: number }> => []),
     approve: jest.fn(),
     reject: jest.fn(),
@@ -2716,6 +2717,19 @@ describe('PlacementService in Approve mode', () => {
     expect(await service.getAction('seed', 'p2')).toBeNull();
   });
 
+  it('lists and reads each action as its rollback ended', async () => {
+    const { service, storage, runner } = await approving();
+    await propose(storage, { id: 'p1' });
+    runner.settledRollbacks.mockImplementation(async (actions: PlacementAction[]) =>
+      actions.map((action) => ({ ...action, state: 'rolled_back' as const })),
+    );
+
+    const page = await service.listActions('seed', {});
+
+    expect(page.items.map((action) => action.state)).toEqual(['rolled_back']);
+    expect((await service.getAction('seed', 'p1'))?.action.state).toBe('rolled_back');
+  });
+
   it('shows the safety checks an approval of a proposed action would meet', async () => {
     const { service, storage } = await approving();
     const later = new Date(Date.now() + 12 * 60 * 60_000);
@@ -3009,6 +3023,23 @@ describe('PlacementService in Approve mode', () => {
     expect(other.blockers).not.toContainEqual(quarantined);
   });
 
+  it('quarantines the source of a move created days ago whose verdict came in the last 24 hours', async () => {
+    const { service, storage } = await approving();
+    const now = Date.now();
+    await propose(storage, { id: 'q1', createdAt: now - 50 * 60 * 60_000 });
+    await storage.transitionPlacementAction('q1', ['proposed'], {
+      state: 'ineffective',
+      verifiedAt: now - 60 * 60_000,
+    });
+    const subject = { sourceShardId: 'a', targetShardIds: ['b'], moveCount: 1 };
+
+    const auto = await service.gateFor('seed', subject, 'auto', { now });
+
+    expect(auto.blockers).toContainEqual(
+      expect.objectContaining({ kind: 'quarantined', scope: 'source' }),
+    );
+  });
+
   it('reads the recent placement actions again only once one of them changes', async () => {
     const { service, storage, runner } = await approving();
     const now = Date.now();
@@ -3026,7 +3057,7 @@ describe('PlacementService in Approve mode', () => {
     runner.revisionOf.mockReturnValue(1);
     const changed = await service.gateFor('seed', subject, 'auto', { now: now + 2000 });
 
-    expect(listed).toHaveBeenCalledTimes(2);
+    expect(listed).toHaveBeenCalledTimes(4);
     expect(unchanged.blockers).not.toContainEqual(quarantined);
     expect(changed.blockers).toContainEqual(quarantined);
   });
@@ -3040,7 +3071,7 @@ describe('PlacementService in Approve mode', () => {
     await service.gateFor('seed', subject, 'auto', { now });
     await service.gateFor('seed', subject, 'auto', { now: now + 10_000 });
 
-    expect(listed).toHaveBeenCalledTimes(2);
+    expect(listed).toHaveBeenCalledTimes(4);
   });
 
   it('reads the recent placement actions again after a failed read', async () => {
@@ -3054,7 +3085,7 @@ describe('PlacementService in Approve mode', () => {
     const failed = await service.gateFor('seed', subject, 'auto', { now });
     const read = await service.gateFor('seed', subject, 'auto', { now: now + 1000 });
 
-    expect(listed).toHaveBeenCalledTimes(2);
+    expect(listed).toHaveBeenCalledTimes(3);
     const unread = expect.objectContaining({
       kind: 'unknown',
       detail: 'Could not read the recent placement actions.',

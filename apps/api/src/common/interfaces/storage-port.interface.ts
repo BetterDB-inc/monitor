@@ -606,6 +606,7 @@ export function toSlowLogEntry(entry: StoredLogEntryBase): {
 export interface PlacementActionExpect {
   gateDecisions?: number;
   anomalyEventIds?: number;
+  rolledBackBy?: string;
 }
 
 export interface StoragePort {

@@ -428,6 +428,7 @@ export interface PlacementStep {
 export interface PlacementActionListParams {
   states?: PlacementActionState[];
   startedOnly?: boolean;
+  verifiedFrom?: number;
   from?: number;
   to?: number;
   cursor?: string;

@@ -102,6 +102,19 @@ export function rollbackPlanOf(action: PlacementAction, steps: readonly Placemen
   };
 }
 
+export function movedBackOf(
+  rollback: PlacementAction,
+  steps: readonly PlacementStep[],
+): PlacementAction {
+  const plan = rollback.plan as RebalancePlan | null;
+  if (!plan) return rollback;
+  const done = new Set(steps.filter((step) => step.state === 'done').map((step) => step.index));
+  return {
+    ...rollback,
+    plan: { ...plan, moves: plan.moves.filter((_, index) => done.has(index)) },
+  };
+}
+
 export type MovedSlotsLayout = 'on_targets' | 'moved' | 'back';
 
 export function movedSlotsLayout(
