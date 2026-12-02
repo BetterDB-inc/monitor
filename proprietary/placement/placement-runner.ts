@@ -318,6 +318,11 @@ interface ActionGuard {
   handler: Promise<void> | null;
 }
 
+const watchedStepOf = ({ action, steps }: Entry): PlacementStep | undefined =>
+  action.state === 'running'
+    ? steps.find((each) => each.state === 'running' && each.cancelAcceptedAt === null)
+    : undefined;
+
 const notCancelled = (tripMessage: string, jobName: string): string =>
   `${tripMessage} Slot migration ${jobName} was not started by this action, so no cancel was sent.`;
 
@@ -346,6 +351,7 @@ export class PlacementRunner implements SlotMoveFollower {
   private guardPolicyOf: PlacementPolicyOf | null = null;
   private readonly guardSettings = new Map<string, PlacementSettings>();
   private readonly removed = new Set<string>();
+  private readonly watchedIds = new Map<string, string>();
   private readonly closing = new Map<string, string | undefined>();
   private readonly cache = new Map<string, Map<string, Entry>>();
   private readonly followedAt = new Map<string, number>();
@@ -385,12 +391,15 @@ export class PlacementRunner implements SlotMoveFollower {
       this.removed.has(seedId)
         ? []
         : [...entries.values()].flatMap((entry) => {
-            const step = entry.steps.find(
-              (each) => each.state === 'running' && each.cancelAcceptedAt === null,
-            );
-            return entry.action.state === 'running' && step ? [{ entry, step }] : [];
+            const step = watchedStepOf(entry);
+            return step ? [{ entry, step }] : [];
           }),
     );
+  }
+
+  private track(entry: Entry): void {
+    if (watchedStepOf(entry)) this.watchedIds.set(entry.action.id, entry.action.connectionId);
+    else this.watchedIds.delete(entry.action.id);
   }
 
   private guardOf(actionId: string): ActionGuard {
@@ -407,7 +416,7 @@ export class PlacementRunner implements SlotMoveFollower {
   }
 
   private noteGuarded(): void {
-    const guarded = this.watchedSteps().length > 0;
+    const guarded = [...this.watchedIds.values()].some((seedId) => !this.removed.has(seedId));
     if (guarded === this.guardedNow) return;
     this.guardedNow = guarded;
     this.onGuarded(guarded);
@@ -532,6 +541,7 @@ export class PlacementRunner implements SlotMoveFollower {
     const entries = this.cache.get(seedId) ?? new Map<string, Entry>();
     entries.set(entry.action.id, entry);
     this.cache.set(seedId, entries);
+    this.track(entry);
     this.noteGuarded();
     return entry;
   }
@@ -540,7 +550,10 @@ export class PlacementRunner implements SlotMoveFollower {
     for (const [seedId, entries] of this.cache) {
       for (const [id, entry] of entries) {
         const ended = entry.action.endedAt;
-        if (ended !== null && now - ended >= REBALANCE_RUN_KEPT_MS) entries.delete(id);
+        if (ended !== null && now - ended >= REBALANCE_RUN_KEPT_MS) {
+          entries.delete(id);
+          this.watchedIds.delete(id);
+        }
       }
       if (entries.size === 0) this.cache.delete(seedId);
     }
@@ -569,13 +582,21 @@ export class PlacementRunner implements SlotMoveFollower {
     for (const [id, entry] of known) {
       if (entry.action.endedAt === null && !open.some((action) => action.id === id)) {
         const read = await this.store.getPlacementAction(id);
-        if (read) known.set(id, read);
-        else known.delete(id);
+        if (read) {
+          known.set(id, read);
+          this.track(read);
+        } else {
+          known.delete(id);
+          this.watchedIds.delete(id);
+        }
       }
     }
     for (const action of open) {
       const read = await this.store.getPlacementAction(action.id);
-      if (read) known.set(action.id, read);
+      if (read) {
+        known.set(action.id, read);
+        this.track(read);
+      }
     }
     if (known.size > 0) this.cache.set(seedId, known);
     else this.cache.delete(seedId);
