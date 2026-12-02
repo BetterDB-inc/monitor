@@ -105,17 +105,6 @@ export function verifyMove(input: VerifyMoveInput): PlacementVerdict {
   }
 
   const inMove = new Set([...sources, ...targets]);
-  const outside = measuredPrimaries.filter((node) => !inMove.has(node));
-  const reference = outside.length > 0 ? outside : measuredPrimaries;
-  const referenceProjected = median(reference.map((node) => projected[node]));
-  const referenceMeasured = median(reference.map((node) => window.nodeCpu[node]));
-  if (
-    Math.abs(referenceMeasured - referenceProjected) >
-    PLACEMENT_CLUSTER_MOVED_SHARE * referenceProjected
-  ) {
-    return { ...measured, verdict: 'inconclusive', worse: [], reason: 'cluster_moved' };
-  }
-
   const worse: PlacementWorseNode[] = [];
   const limit = settings.nodeCpuLimitUsecPerSecond;
   for (const node of targets) {
@@ -138,7 +127,7 @@ export function verifyMove(input: VerifyMoveInput): PlacementVerdict {
       });
     }
   }
-  for (const node of [...new Set([...sources, ...targets])]) {
+  for (const node of inMove) {
     const now = window.ping[node];
     const before = pingBefore[node] ?? null;
     if (
@@ -151,6 +140,18 @@ export function verifyMove(input: VerifyMoveInput): PlacementVerdict {
   }
 
   if (worse.length > 0) return { ...measured, verdict: 'worse', worse };
+
+  const outside = measuredPrimaries.filter((node) => !inMove.has(node));
+  const reference = outside.length > 0 ? outside : measuredPrimaries;
+  const referenceProjected = median(reference.map((node) => projected[node]));
+  const referenceMeasured = median(reference.map((node) => window.nodeCpu[node]));
+  if (
+    Math.abs(referenceMeasured - referenceProjected) >
+    PLACEMENT_CLUSTER_MOVED_SHARE * referenceProjected
+  ) {
+    return { ...measured, verdict: 'inconclusive', worse: [], reason: 'cluster_moved' };
+  }
+
   const ineffective = actualDrop < settings.verifyTolerance * projectedDrop;
   return { ...measured, verdict: ineffective ? 'ineffective' : 'pass', worse };
 }

@@ -263,6 +263,33 @@ describe('verifyMove', () => {
       expect(verdict.reason).toBe('cluster_moved');
     });
 
+    it('calls a move worse that put a target over the node CPU limit while the cluster moved', () => {
+      const verdict = verifyMove(
+        live({ samples: windowOf({ ...after, t1: 900_000, n4: 140_000, n5: 140_000 }) }),
+      );
+
+      expect(verdict.verdict).toBe('worse');
+      expect(verdict.reason).toBeUndefined();
+      expect(verdict.worse).toContainEqual({
+        nodeId: 't1',
+        rule: 'node_cpu_limit',
+        value: 900_000,
+        limit: settings.nodeCpuLimitUsecPerSecond,
+      });
+    });
+
+    it('calls a move worse that slowed a PING while the cluster moved', () => {
+      const ping = { ...pingBefore, t2: 80 };
+      const verdict = verifyMove(
+        live({ samples: windowOf({ ...after, n4: 140_000, n5: 140_000 }, ping) }),
+      );
+
+      expect(verdict.verdict).toBe('worse');
+      expect(verdict.worse).toEqual([
+        { nodeId: 't2', rule: 'ping', value: 80, limit: settings.abortLatencyMs },
+      ]);
+    });
+
     it('measures the drift on every primary when no primary is outside the move', () => {
       const three = { src: before.src, t1: before.t1, t2: before.t2 };
       const verdict = verifyMove(
