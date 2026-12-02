@@ -6,6 +6,7 @@ import { refusalOf, type Refusal } from './placement-refusal';
 import { metricsApi } from '../../api/metrics';
 import { useCanMutate } from '../../hooks/useCanMutate';
 import { useOpenHotShards } from '../../hooks/useOpenHotShards';
+import { placementActionsQueryKey } from '../../hooks/usePlacement';
 import { copyToClipboard } from '../../lib/clipboard';
 import { REBALANCE_BLOCKED, formatRatio, slotRangeLabels, shortShardId } from './anomaly-display';
 import type {
@@ -392,6 +393,7 @@ function RunDialog({
     Promise.all([
       queryClient.invalidateQueries({ queryKey: ['open-hot-shards', connectionId] }),
       queryClient.invalidateQueries({ queryKey: ['slot-rebalance-runs', connectionId] }),
+      queryClient.invalidateQueries({ queryKey: placementActionsQueryKey(connectionId) }),
     ]);
   const run = async () => {
     setSending(true);
