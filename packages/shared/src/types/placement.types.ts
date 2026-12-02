@@ -54,6 +54,17 @@ export const DEFAULT_PLACEMENT_SETTINGS: Readonly<PlacementSettings> = Object.fr
 
 export const PLACEMENT_RESOLVE_RATIO_CAP = 1.5;
 
+export const PLACEMENT_NODE_CPU_KEEP_MS = 60 * 60_000;
+
+export const PLACEMENT_MOVE_SETTLE_MS = 60_000;
+
+export const PLACEMENT_VERIFY_MAX_MINUTES =
+  (PLACEMENT_NODE_CPU_KEEP_MS - PLACEMENT_MOVE_SETTLE_MS) / 60_000;
+
+export function placementVerifyMinutes(settings: Pick<PlacementSettings, 'verifyMinutes'>): number {
+  return Math.min(settings.verifyMinutes, PLACEMENT_VERIFY_MAX_MINUTES);
+}
+
 export function defaultPlacementSettings(): PlacementSettings {
   return {
     ...DEFAULT_PLACEMENT_SETTINGS,
@@ -336,6 +347,7 @@ export interface PlacementVerdict {
   worse: PlacementWorseNode[];
   carried: PlacementCarried[];
   reason?: 'no_samples' | 'cluster_moved';
+  windowMinutes?: number;
 }
 
 export interface PlacementGateDecision {

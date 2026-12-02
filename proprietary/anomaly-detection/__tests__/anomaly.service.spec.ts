@@ -37742,6 +37742,20 @@ describe('AnomalyService', () => {
         },
       );
 
+      it('sends the verify window the verdict used, or null for a verdict stored without one', async () => {
+        await service.placementActionOutcome(
+          action({ state: 'succeeded', verdict: { ...verdict('pass'), windowMinutes: 59 } }),
+        );
+        await service.placementActionOutcome(
+          action({ id: 'action-2', state: 'succeeded', verdict: verdict('pass') }),
+        );
+
+        const sent = webhookEventsProService.dispatchPlacementActionCompleted.mock.calls.map(
+          ([data]: [{ windowMinutes: number | null }]) => data.windowMinutes,
+        );
+        expect(sent).toEqual([59, null]);
+      });
+
       it('sends completed with the worse verdict for a move kept without autoRollback', async () => {
         await service.placementActionOutcome(
           action({ state: 'succeeded', verdict: verdict('worse', WORSE) }),

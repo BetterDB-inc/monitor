@@ -129,8 +129,11 @@ function WorseNodes({
   );
 }
 
+const verifyWindowText = (verdict: PlacementVerdict) =>
+  verdict.windowMinutes === undefined ? '' : ` The window was ${verdict.windowMinutes} minutes.`;
+
 const measuredText = (verdict: PlacementVerdict) =>
-  `from ${formatRatio(verdict.nodeRatioBefore)} to ${formatRatio(verdict.measuredNodeRatio)} the median (projected ${formatRatio(verdict.projectedNodeRatio)}).`;
+  `from ${formatRatio(verdict.nodeRatioBefore)} to ${formatRatio(verdict.measuredNodeRatio)} the median (projected ${formatRatio(verdict.projectedNodeRatio)}).${verifyWindowText(verdict)}`;
 
 const WORSE_ENDS: Partial<Record<PlacementActionState, string>> = {
   rolled_back: 'Made things worse: rolled back.',
@@ -183,7 +186,7 @@ function outcome(action: PlacementAction, rollback?: PlacementAction): string {
       return `Didn't help as projected: ${action.rolledBackBy ? requested : 'not rolled back'}. ${text.charAt(0).toUpperCase()}${text.slice(1)}`;
     }
     case 'inconclusive':
-      return `${INCONCLUSIVE[verdict.reason ?? 'no_samples']}${handRolledBack}`;
+      return `${INCONCLUSIVE[verdict.reason ?? 'no_samples']}${verifyWindowText(verdict)}${handRolledBack}`;
     case 'worse':
       return `Made things worse: ${action.rolledBackBy ? requested : 'not rolled back'}.`;
   }

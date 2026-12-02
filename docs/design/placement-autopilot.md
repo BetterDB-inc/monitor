@@ -191,7 +191,7 @@ Step states: `planned → sending → running → done | failed | cancelled`.
 
 **What it measures.** `CLUSTER SLOT-STATS` charges CPU to slots, so a slot's counter moves with it and slot sums always match the projection. The failures verification is for (pinned or proxied clients, stale slot maps following `MOVED`, more client handling or replication output on the source, extra target load) show up in node CPU and latency, not slot sums. **My call:**
 
-- Wait for the move to settle: `REBALANCE_OUTCOME_SETTLE_MS` (60 s) plus the 2 settling samples. Then measure over `verifyMinutes` on **fresh samples only**: fast per-node rates after settling, never carried sustain values.
+- Wait for the move to settle: `PLACEMENT_MOVE_SETTLE_MS` (60 s) plus the 2 settling samples. Then measure over `verifyMinutes`, capped at the node CPU the monitor keeps (`PLACEMENT_NODE_CPU_KEEP_MS`, 1 h) less the settle, so 59 minutes, on **fresh samples only**: fast per-node rates after settling, never carried sustain values.
 - **Node CPU** comes from `INFO cpu` on every primary: the delta of `used_cpu_sys + used_cpu_user` over the window, in µs/s. "Before" is the same read over the `verifyMinutes` before the first step.
 - **One unit throughout: node CPU.** Node CPU includes overhead no slot accounts for (client handling, replication output, background work), so node ratios are flatter than slot ratios. The projection is made in node CPU too, never a slot-ratio projection against a node-ratio measurement:
   - `projectedNode(source) = nodeBefore(source) − Σ slot CPU moved off it`

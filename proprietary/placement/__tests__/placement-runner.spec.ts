@@ -4039,6 +4039,43 @@ describe('PlacementRunner', () => {
       expect((await stored()).state).toBe('verifying');
     });
 
+    it('caps a verifyMinutes of 120 at the 59 minutes of node CPU it keeps, and records the window', async () => {
+      await start({ verifyMinutes: 120 });
+
+      await runFor(MINUTE + 59 * MINUTE + READ_MS, PROJECTED);
+
+      const action = await stored();
+      expect(action.state).toBe('succeeded');
+      expect(action.verdict).toMatchObject({ verdict: 'pass', windowMinutes: 59 });
+    });
+
+    it('records the verifyMinutes it used when under the cap', async () => {
+      await start();
+
+      await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+      expect((await stored()).verdict).toMatchObject({ verdict: 'pass', windowMinutes: 10 });
+    });
+
+    it('ends a move judged more than an hour after it ended inconclusive with no reads, not as a pass', async () => {
+      await start({ verifyMinutes: 120 });
+
+      for (let passed = 0; passed < 2 * 60 * MINUTE + 2 * MINUTE; passed += READ_MS) {
+        now += READ_MS;
+        lastRates = PROJECTED;
+        read();
+      }
+      await one.tick();
+
+      const action = await stored();
+      expect(action.state).toBe('inconclusive');
+      expect(action.verdict).toMatchObject({
+        verdict: 'inconclusive',
+        reason: 'no_samples',
+        windowMinutes: 59,
+      });
+    });
+
     it('passes a move whose node CPU dropped as projected, and closes its event', async () => {
       await start();
 

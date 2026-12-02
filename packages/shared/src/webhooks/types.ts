@@ -483,6 +483,7 @@ export interface PlacementActionCompletedData {
   verdict: PlacementVerdictKind;
   projectedDrop: number | null;
   actualDrop: number | null;
+  windowMinutes: number | null;
   worse: PlacementWorseNode[];
   sourceShardId: string;
   moves: Array<{ targetShardId: string; targetAddr: string; slots: number }>;

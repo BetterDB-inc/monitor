@@ -16096,7 +16096,14 @@ function placementCompletedOf(
   action: PlacementAction,
 ): Pick<
   PlacementActionCompletedData,
-  'actionId' | 'kind' | 'state' | 'verdict' | 'projectedDrop' | 'actualDrop' | 'worse'
+  | 'actionId'
+  | 'kind'
+  | 'state'
+  | 'verdict'
+  | 'projectedDrop'
+  | 'actualDrop'
+  | 'windowMinutes'
+  | 'worse'
 > | null {
   const verdict = verdictOf(action);
   if (action.kind === 'rollback' || !verdict || !COMPLETED_STATES.has(action.state)) return null;
@@ -16107,6 +16114,7 @@ function placementCompletedOf(
     verdict: verdict.verdict,
     projectedDrop: verdict.projectedDrop ?? null,
     actualDrop: verdict.actualDrop ?? null,
+    windowMinutes: verdict.windowMinutes ?? null,
     worse: verdict.worse ?? [],
   };
 }

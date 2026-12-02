@@ -643,6 +643,25 @@ describe('PlacementActions', () => {
       );
     });
 
+    it('says how long a move was measured', async () => {
+      await show([], null, nodes, [
+        finished({ verdict: verdict({ windowMinutes: 59 }) }),
+        finished({
+          id: 'act-4',
+          state: 'inconclusive',
+          verdict: verdict({ verdict: 'inconclusive', reason: 'no_samples', windowMinutes: 10 }),
+        }),
+      ]);
+
+      const [passed, unjudged] = within(await finishedList()).getAllByRole('listitem');
+      expect(passed).toHaveTextContent(
+        'Helped as projected: from 3x to 1.3x the median (projected 1.2x). The window was 59 minutes.',
+      );
+      expect(unjudged).toHaveTextContent(
+        'Could not be judged: there were no node CPU reads. The window was 10 minutes.',
+      );
+    });
+
     it('says a move did not help and offers an admin to roll it back', async () => {
       api.rollbackAction.mockResolvedValue({});
       await show([], null, nodes, [

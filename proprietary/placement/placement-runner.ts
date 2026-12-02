@@ -14,6 +14,7 @@ import type {
   PlacementVerdict,
   PlacementVerdictKind,
 } from '@betterdb/shared';
+import { PLACEMENT_MOVE_SETTLE_MS, placementVerifyMinutes } from '@betterdb/shared';
 import type { StoragePort } from '@app/common/interfaces/storage-port.interface';
 import { SHARD_LOAD_SETTLE_SAMPLES, type ShardLoadSample } from '@app/cluster/shard-load';
 import type { ActivityActor, ActivityInput } from '@app/activity/activity.service';
@@ -24,7 +25,6 @@ import {
   matchesJob,
   REBALANCE_FOLLOW_MS,
   REBALANCE_JOB_LISTING_GRACE_MS,
-  REBALANCE_OUTCOME_SETTLE_MS,
   REBALANCE_RUN_KEPT_MS,
   type ConfirmedMove,
   type RebalanceCancelResult,
@@ -544,7 +544,9 @@ export class PlacementRunner implements SlotMoveFollower {
     now: number,
   ): Record<string, unknown> | null {
     const nodeCpu =
-      this.nodeCpu.get(seedId)?.rate(now - policy.settings.verifyMinutes * MINUTE_MS, now) ?? {};
+      this.nodeCpu
+        .get(seedId)
+        ?.rate(now - placementVerifyMinutes(policy.settings) * MINUTE_MS, now) ?? {};
     const measured = Object.keys(nodeCpu).length > 0;
     if (!policy.pingBaseline && !measured) return null;
     return {
@@ -1742,14 +1744,15 @@ export class PlacementRunner implements SlotMoveFollower {
     const done = steps.filter((step) => step.state === 'done');
     const ends = steps.flatMap((step) => (step.endedAt === null ? [] : [step.endedAt]));
     const lastEnd = ends.length > 0 ? Math.max(...ends) : (action.startedAt ?? action.createdAt);
-    const from = lastEnd + REBALANCE_OUTCOME_SETTLE_MS;
-    const to = from + action.settingsSnapshot.verifyMinutes * MINUTE_MS;
+    const windowMinutes = placementVerifyMinutes(action.settingsSnapshot);
+    const from = lastEnd + PLACEMENT_MOVE_SETTLE_MS;
+    const to = from + windowMinutes * MINUTE_MS;
     if (now < from) return entry;
     if (now < to) {
       await this.pingVerified(action, steps, now);
       return entry;
     }
-    const verdict = this.verdictOf(action, done, from, to);
+    const verdict = { ...this.verdictOf(action, done, from, to), windowMinutes };
     const rollBack = verdict.verdict === 'worse' && action.settingsSnapshot.autoRollback;
     const written = await this.store.transitionPlacementAction(action.id, ['verifying'], {
       state: rollBack ? 'rolling_back' : VERDICT_STATE[verdict.verdict],

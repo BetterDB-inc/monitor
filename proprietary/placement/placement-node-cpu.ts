@@ -1,6 +1,7 @@
+import { PLACEMENT_NODE_CPU_KEEP_MS } from '@betterdb/shared';
 import { nodeCpuRate } from './placement-verifier';
 
-export const NODE_CPU_KEEP_MS = 60 * 60_000;
+export const NODE_CPU_KEEP_MS = PLACEMENT_NODE_CPU_KEEP_MS;
 
 export interface NodeCpuRead {
   at: number;
