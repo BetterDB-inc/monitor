@@ -285,6 +285,40 @@ describe('MigrationCancelKind', () => {
       });
     });
 
+    it('stops verifying after 30 seconds of wall time, however slow the reads are', async () => {
+      let now = 0;
+      const { cluster } = setup();
+      const kind = new MigrationCancelKind({
+        cluster,
+        storage: { listOpenPlacementActions: jest.fn().mockResolvedValue([]) },
+        support: {
+          shared: () => ({
+            connected: true,
+            managedProvider: null,
+            agent: false,
+            memoryStorage: false,
+            signIn: true,
+          }),
+          clusterEnabled: () => true,
+          flag: () => true,
+        },
+        sleep: jest.fn(async () => {
+          now += 10_000;
+        }),
+        now: () => now,
+      });
+      cluster.readSlotMoves.mockResolvedValue({
+        report: report([{ name: 'job-1' }]),
+        nodes: [source],
+      });
+      const result = await kind.execute(migrationCancelAction(), {
+        now: () => now,
+        note: async () => undefined,
+      });
+      expect(result.verified).toBe(false);
+      expect(cluster.readSlotMoves.mock.calls.length).toBeLessThanOrEqual(5);
+    });
+
     it('sends nothing when the source is gone', async () => {
       const { kind, cluster, context } = setup();
       cluster.readSlotMoves.mockResolvedValue({ report: report([]), nodes: [] });

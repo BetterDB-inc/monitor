@@ -306,7 +306,12 @@ export class MigrationCancelKind implements ActionKindHandler {
     payload: MigrationCancelPayload,
   ): Promise<boolean | null> {
     let seen: boolean | null = null;
-    for (let waited = 0; waited < MIGRATION_CANCEL_VERIFY_MS; waited += MIGRATION_CANCEL_POLL_MS) {
+    const deadline = this.now() + MIGRATION_CANCEL_VERIFY_MS;
+    for (
+      let waited = 0;
+      waited < MIGRATION_CANCEL_VERIFY_MS && this.now() < deadline;
+      waited += MIGRATION_CANCEL_POLL_MS
+    ) {
       await this.sleep(MIGRATION_CANCEL_POLL_MS);
       try {
         const { report } = await this.deps.cluster.readSlotMoves(connectionId);

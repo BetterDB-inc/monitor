@@ -2,7 +2,9 @@ import { useEffect, useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useConnection } from '../hooks/useConnection';
+import { Feature } from '@betterdb/shared';
 import { useCanMutate } from '../hooks/useCanMutate';
+import { useLicense } from '../hooks/useLicense';
 import { useActionKinds, useActionView } from '../hooks/useActions';
 import { InboxList } from '../components/pages/actions/InboxList';
 import { HistoryTable } from '../components/pages/actions/HistoryTable';
@@ -19,6 +21,7 @@ export function Actions() {
   const { currentConnection } = useConnection();
   const connectionId = currentConnection?.id;
   const canMutate = useCanMutate();
+  const licensed = useLicense().hasFeature(Feature.ANOMALY_DETECTION);
   const requested = params.get('tab');
   const linkedId = params.get('id');
   const { data: kinds = [] } = useActionKinds(connectionId);
@@ -57,7 +60,11 @@ export function Actions() {
           Changes BetterDB proposes for this connection, from every pipeline, in one place.
         </p>
       </div>
-      {!connectionId ? null : (
+      {!licensed ? (
+        <p className="text-sm text-muted-foreground">
+          Actions need a Pro licence (the Anomaly Detection feature).
+        </p>
+      ) : !connectionId ? null : (
         <Tabs value={tab} onValueChange={setTab}>
           <TabsList>
             <TabsTrigger value="inbox">Inbox</TabsTrigger>

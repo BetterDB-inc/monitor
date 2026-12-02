@@ -286,6 +286,17 @@ export class ConfigSetKind implements ActionKindHandler {
         await record(result('skipped', null, before, before));
         continue;
       }
+      if (payload.targets && before !== entry.current) {
+        await record(
+          result(
+            'failed',
+            `The value is ${before ?? 'unreadable'} now, not ${entry.current ?? 'the value this action set'}; it changed since, so it was not set back.`,
+            before,
+            before,
+          ),
+        );
+        break;
+      }
       const set = await this.deps.cluster.callNode(action.connectionId, node, [
         'CONFIG',
         'SET',

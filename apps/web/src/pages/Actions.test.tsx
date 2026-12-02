@@ -15,14 +15,16 @@ const { api, access } = vi.hoisted(() => ({
     reject: vi.fn(),
     revert: vi.fn(),
   },
-  access: { canMutate: true },
+  access: { canMutate: true, licensed: true },
 }));
 
 vi.mock('../api/actions', () => ({ actionsApi: api }));
 vi.mock('../hooks/useConnection', () => ({
   useConnection: () => ({ currentConnection: { id: 'conn-1' } }),
 }));
-vi.mock('../hooks/useLicense', () => ({ useLicense: () => ({ hasFeature: () => true }) }));
+vi.mock('../hooks/useLicense', () => ({
+  useLicense: () => ({ hasFeature: () => access.licensed }),
+}));
 vi.mock('../hooks/useCanMutate', () => ({ useCanMutate: () => access.canMutate }));
 
 import { Actions } from './Actions';
@@ -144,6 +146,7 @@ describe('Actions page', () => {
   beforeEach(() => {
     vi.resetAllMocks();
     access.canMutate = true;
+    access.licensed = true;
     api.kinds.mockResolvedValue([kind()]);
     api.inbox.mockImplementation((_id: string, params: { open: boolean }) =>
       Promise.resolve(params.open ? page([placementItem, actionItem(view())]) : page([])),
@@ -386,6 +389,15 @@ describe('Actions page', () => {
       renderPage(`/actions?id=${encodeURIComponent(ID)}`);
       expect(await screen.findByTestId('history-detail')).toHaveTextContent('Done and verified.');
     });
+  });
+
+  it('says the page needs a licence instead of loading forever', async () => {
+    access.licensed = false;
+    renderPage();
+    expect(
+      await screen.findByText('Actions need a Pro licence (the Anomaly Detection feature).'),
+    ).toBeInTheDocument();
+    expect(api.inbox).not.toHaveBeenCalled();
   });
 
   describe('settings', () => {

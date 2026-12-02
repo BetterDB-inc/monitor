@@ -451,7 +451,9 @@ export class ActionsService {
     if (revert.revertOf === null) return;
     const changed =
       revert.state === 'succeeded' ||
-      (revert.result?.nodes ?? []).some((node) => node.status !== 'not_sent');
+      (revert.result?.nodes ?? []).some(
+        (node) => node.status === 'done' || node.status === 'maybe_sent',
+      );
     if (!changed) return;
     const originalId = revert.revertOf;
     const revertId = revert.id;

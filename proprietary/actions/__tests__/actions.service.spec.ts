@@ -384,6 +384,20 @@ describe('ActionsService', () => {
       expect(k.service.viewOf(reread, null).revertible).toBe(true);
     });
 
+    it.each(['failed', 'skipped'])(
+      'leaves the original revertible when the revert node was %s',
+      async (status) => {
+        const k = await kit();
+        revertible(k);
+        await k.storage.saveActionMode('seed', 'config_set', 'approve', 1);
+        const original = await finished(k);
+        const result = await k.service.revert('seed', original.id, adminRequest());
+        const revertId = result.status === 'reverting' ? result.revert.id : '';
+        await ended(k, revertId, 'failed', status);
+        expect((await k.storage.getAction(original.id))?.revertedBy).toBeNull();
+      },
+    );
+
     it('marks the original after a failed revert that changed a node', async () => {
       const k = await kit();
       revertible(k);
