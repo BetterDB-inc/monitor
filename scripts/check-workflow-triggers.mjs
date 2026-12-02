@@ -8,7 +8,9 @@ const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const workflowDir = join(repoRoot, '.github/workflows');
 
 const TRIGGER = /(?<![\w-])(["']?)pull_request\1\s*:/g;
-const FILTER = /(?<![\w-])(["']?)branches(-ignore)?\1\s*:/;
+const FILTER = /(?<![\w-])(["']?)branches(-ignore)?\1\s*:/g;
+const NODE_PROPERTY = /^(?:&\S+|!\S*)(?:\s+|$)/;
+const unquote = (item) => item.trim().replace(/^(["'])(.*)\1$/, '$2');
 
 function withoutComment(line) {
   let quote = null;
@@ -56,23 +58,54 @@ function blockValue(lines, lineIndex, column) {
   return body.join('\n');
 }
 
+function stripProperties(value) {
+  let rest = value;
+  while (NODE_PROPERTY.test(rest)) rest = rest.replace(NODE_PROPERTY, '');
+  return rest;
+}
+
+function listItems(value, from) {
+  const [first, ...more] = value.slice(from).split('\n');
+  const inline = stripProperties(first.trim());
+  if (inline.startsWith('[')) {
+    return inline.slice(1, inline.indexOf(']')).split(',').map(unquote).filter(Boolean);
+  }
+  if (inline !== '') return [unquote(inline.split(/[,}]/)[0])];
+  const items = [];
+  for (const line of more) {
+    if (line.trim() === '') continue;
+    if (!line.trim().startsWith('-')) break;
+    items.push(unquote(line.trim().slice(1)));
+  }
+  return items;
+}
+
+function triggerValue(text, lines, start, matchLength) {
+  const lineIndex = text.slice(0, start).split('\n').length - 1;
+  const lineStart = text.lastIndexOf('\n', start - 1) + 1;
+  const afterColon = start + matchLength;
+  const lineEnd = text.indexOf('\n', afterColon);
+  const rest = stripProperties(text.slice(afterColon, lineEnd === -1 ? text.length : lineEnd).trim());
+  if (rest.startsWith('{')) return { lineIndex, value: flowValue(text, text.indexOf('{', afterColon)) };
+  if (rest === '') return { lineIndex, value: blockValue(lines, lineIndex, start - lineStart) };
+  return { lineIndex, value: '' };
+}
+
 function branchFilters(file) {
   const text = withoutComments(readFileSync(join(workflowDir, file), 'utf8'));
   const lines = text.split('\n');
   const found = [];
   for (const match of text.matchAll(TRIGGER)) {
-    const start = match.index;
-    const lineIndex = text.slice(0, start).split('\n').length - 1;
-    const lineStart = text.lastIndexOf('\n', start - 1) + 1;
-    const afterColon = start + match[0].length;
-    const lineEnd = text.indexOf('\n', afterColon);
-    const rest = text.slice(afterColon, lineEnd === -1 ? text.length : lineEnd).trim();
-    const value = rest.startsWith('{')
-      ? flowValue(text, text.indexOf('{', afterColon))
-      : rest === ''
-        ? blockValue(lines, lineIndex, start - lineStart)
-        : rest;
-    if (FILTER.test(value)) found.push(lineIndex + 1);
+    const { lineIndex, value } = triggerValue(text, lines, match.index, match[0].length);
+    for (const filter of value.matchAll(FILTER)) {
+      if (filter[2]) {
+        found.push({ line: lineIndex + 1, problem: 'pull_request skips PRs into some base branches' });
+        continue;
+      }
+      const items = listItems(value, filter.index + filter[0].length);
+      if (items.includes('**') && !items.some((item) => item.startsWith('!'))) continue;
+      found.push({ line: lineIndex + 1, problem: 'pull_request is limited to some base branches' });
+    }
   }
   return found;
 }
@@ -81,8 +114,7 @@ const problems = readdirSync(workflowDir)
   .filter((file) => /\.ya?ml$/.test(file))
   .flatMap((file) =>
     branchFilters(file).map(
-      (line) =>
-        `.github/workflows/${file}:${line}: pull_request is limited to some base branches, so stacked PRs skip this workflow`,
+      ({ line, problem }) => `.github/workflows/${file}:${line}: ${problem}, so stacked PRs can skip this workflow`,
     ),
   );
 

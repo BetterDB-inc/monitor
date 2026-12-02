@@ -76,8 +76,5 @@ jobs:
       - name: Check the MCP telemetry off-values mirror the API's negative env values
         run: node scripts/check-env-negatives.mjs
 
-      - name: Fetch master
-        run: git fetch --no-tags origin master
-
       - name: Check @betterdb/mcp versions and that the plugin pin is published
-        run: node scripts/check-mcp-versions.mjs --check-published --base FETCH_HEAD
+        run: node scripts/check-mcp-versions.mjs --check-published --base origin/master
