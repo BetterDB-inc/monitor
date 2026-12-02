@@ -63,7 +63,7 @@ function outcomeOf(
   action: PlacementAction,
 ): Pick<
   RebalanceRunView,
-  'outcome' | 'outcomeUnavailable' | 'verdict' | 'verdictReason' | 'rolledBack'
+  'outcome' | 'outcomeUnavailable' | 'verdict' | 'verdictReason' | 'rollbackRequested'
 > {
   const stored = (action.verdict ?? {}) as StoredVerdict;
   if (stored.verdict === undefined) {
@@ -80,7 +80,7 @@ function outcomeOf(
   if (stored.verdict === 'worse') {
     return action.rolledBackBy === null
       ? { verdict: 'worse' }
-      : { verdict: 'worse', rolledBack: true };
+      : { verdict: 'worse', rollbackRequested: true };
   }
   return {
     outcome: {

@@ -158,7 +158,7 @@ describe('RebalanceRuns', () => {
         endedAt: 5_000,
         jobs: [{ ...run().jobs[0], state: 'succeeded' }],
         verdict: 'worse',
-        rolledBack: true,
+        rollbackRequested: true,
       }),
     ]);
 

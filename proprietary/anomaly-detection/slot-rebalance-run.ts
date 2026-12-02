@@ -128,7 +128,7 @@ export interface RebalanceRunView {
   outcomeUnavailable?: boolean;
   verdict?: 'pass' | 'ineffective' | 'inconclusive' | 'worse';
   verdictReason?: 'no_samples' | 'node_unlisted' | 'cluster_moved';
-  rolledBack?: boolean;
+  rollbackRequested?: boolean;
 }
 
 export interface RunJob extends RebalanceRunJob {
