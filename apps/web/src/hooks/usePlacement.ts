@@ -4,6 +4,7 @@ import {
   Feature,
   PLACEMENT_OPEN_STATES,
   type PlacementAction,
+  type PlacementActionListParams,
   type PlacementActionView,
   type PlacementActionViewPage,
   type PlacementActionState,
@@ -122,8 +123,9 @@ export function usePlacement(connectionId: string | undefined, enabled = true) {
   };
 }
 
-export async function listOpenActions(
+async function listEveryAction(
   connectionId: string,
+  params: PlacementActionListParams,
   signal?: AbortSignal,
 ): Promise<PlacementActionViewPage> {
   const items: PlacementActionView[] = [];
@@ -133,7 +135,7 @@ export async function listOpenActions(
     if (cursor) seen.add(cursor);
     const read: PlacementActionViewPage = await placementApi.listActions(
       connectionId,
-      { states: [...PLACEMENT_OPEN_STATES], ...(cursor ? { cursor } : {}) },
+      { ...params, ...(cursor ? { cursor } : {}) },
       signal,
     );
     items.push(...read.items);
@@ -141,6 +143,12 @@ export async function listOpenActions(
   } while (cursor && !seen.has(cursor));
   return { items, nextCursor: cursor };
 }
+
+export const listOpenActions = (connectionId: string, signal?: AbortSignal) =>
+  listEveryAction(connectionId, { states: [...PLACEMENT_OPEN_STATES] }, signal);
+
+export const listFinishedActions = (connectionId: string, from: number, signal?: AbortSignal) =>
+  listEveryAction(connectionId, { states: [...PLACEMENT_FINISHED_STATES], from }, signal);
 
 export function usePlacementActions(connectionId: string | undefined, enabled = true) {
   const queryClient = useQueryClient();
@@ -153,11 +161,7 @@ export function usePlacementActions(connectionId: string | undefined, enabled = 
   });
   const { data: finished } = usePolling<PlacementActionPage>({
     fetcher: (signal) =>
-      placementApi.listActions(
-        connectionId as string,
-        { states: [...PLACEMENT_FINISHED_STATES], from: Date.now() - FINISHED_SPAN_MS },
-        signal,
-      ),
+      listFinishedActions(connectionId as string, Date.now() - FINISHED_SPAN_MS, signal),
     interval: POLL_INTERVAL_MS,
     enabled: active,
     queryKey: placementFinishedQueryKey(connectionId),
