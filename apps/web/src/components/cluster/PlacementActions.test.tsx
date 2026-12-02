@@ -770,7 +770,7 @@ describe('PlacementActions', () => {
 
     it.each([
       ['no_samples', 'Could not be judged: there were no node CPU reads.'],
-      ['cluster_moved', 'Could not be judged: the load of the whole cluster changed.'],
+      ['cluster_moved', 'Could not be judged: the load of the shards outside the move changed.'],
     ] as const)('says why a move could not be judged (%s)', async (reason, text) => {
       await show([], null, nodes, [
         finished({ state: 'inconclusive', verdict: verdict({ verdict: 'inconclusive', reason }) }),

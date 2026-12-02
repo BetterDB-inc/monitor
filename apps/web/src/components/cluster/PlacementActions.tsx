@@ -144,7 +144,7 @@ const ROLLBACK_ENDS: Partial<Record<PlacementActionState, string>> = {
 
 const INCONCLUSIVE: Record<NonNullable<PlacementVerdict['reason']>, string> = {
   no_samples: 'Could not be judged: there were no node CPU reads.',
-  cluster_moved: 'Could not be judged: the load of the whole cluster changed.',
+  cluster_moved: 'Could not be judged: the load of the shards outside the move changed.',
 };
 
 const RETRYABLE_ROLLBACK: PlacementActionState[] = [
