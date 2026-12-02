@@ -1,0 +1,78 @@
+---
+title: Outcomes
+nav_order: 4.1
+---
+
+# Outcomes
+
+The **Outcomes** page lists every change BetterDB made to a database and whether it helped. It covers three kinds of change:
+
+- slot moves made by slot placement (see [Anomaly Detection](anomaly-detection.md#placement-modes))
+- cache proposals that were applied or failed to apply
+- bulk delete runs
+
+The page stores nothing of its own. It reads the history each feature already keeps, each time it is opened.
+
+## What the page shows
+
+At the top are five counts for the period: changes made, improved, no change, worse or reverted, and not measured. The improved count also shows its share of the judged changes (improved, no change, worse and reverted). The counts can cover the selected connection or all connections.
+
+Below is a table with one row per change, newest first. Each row shows when the change started, what it was, the measured result, the verdict and who approved it. The title links to the page of the feature that made the change.
+
+You can filter by period (24 hours, 7, 30 or 90 days), by kind of change and by verdict. The filters are kept in the address, so a filtered view can be shared as a link.
+
+Members see who approved a change by user ID only. Admins also see email addresses. Without sign-in, everyone sees them.
+
+## Verdicts
+
+| Verdict | Meaning |
+| --- | --- |
+| Improved | It was measured, and it helped as expected. |
+| No change | It was measured, and it did not help enough. |
+| Worse | It was measured, it made things worse, and it is still in place. |
+| Reverted | It was undone, automatically or by hand. |
+| Inconclusive | A measurement was attempted and could not be judged. |
+| Failed | The change did not complete. |
+| In progress | It is still running, or still inside its measurement window. |
+| Not measured | It completed, and this kind of change has no measurement. |
+
+## How each kind is measured
+
+**Slot moves.** After a move, the monitor measures the hot shard's node CPU against the cluster median and compares it with the projection. The result shows the ratio before, the ratio measured and the projected ratio. A move that passed is improved. A move that dropped by less than the policy's tolerance is no change. A move judged worse is worse while it stays in place, and reverted once it is rolled back. A rollback that does not complete leaves it worse. A move rolled back by hand is reverted once the rollback is done. Moves that were rejected or expired before they started are not listed.
+
+**Cache proposals.** A similarity threshold change on a semantic cache is evaluated 15 minutes after it is applied. The result shows the rate the evaluation compared: the uncertain hit rate, the distant hit rate, the near miss rate or the hit rate. An evaluation that found an improvement is improved, a degradation is worse, and anything in between is no change. Until an evaluation is recorded the change is in progress; after 60 minutes without one it is inconclusive. Tool TTL changes and invalidations are not measured. A proposal that failed to apply is failed. Pending, rejected and expired proposals are not listed.
+
+**Bulk deletes.** A run is not measured. The result shows the keys deleted out of the keys matched. A cancelled or failed run is failed.
+
+## Licence
+
+Each kind of change needs the licence feature of the page that makes it: slot moves need Anomaly Detection, cache proposals need Cache Intelligence and bulk deletes need Bulk Delete. A kind your licence does not include is not read, and the page says so. If one kind cannot be read, the page says why and still shows the others.
+
+## API
+
+Both endpoints are read-only.
+
+### `GET /api/outcomes`
+
+The changes of the connection given in the `x-connection-id` header, newest first.
+
+| Query | Meaning |
+| --- | --- |
+| `from`, `to` | The period in milliseconds since the epoch, whole numbers. `to` defaults to now and `from` to 30 days before `to`. |
+| `kind` | Comma-separated kinds: `slot_move`, `cache_threshold_adjust`, `cache_tool_ttl_adjust`, `cache_invalidate`, `bulk_delete`. |
+| `verdict` | Comma-separated verdicts: `improved`, `no_change`, `worse`, `reverted`, `inconclusive`, `failed`, `pending`, `not_measured`. |
+| `cursor` | The `nextCursor` of the previous page. |
+| `limit` | Changes per page, 50 by default, at most 200. |
+
+The answer has `items`, `nextCursor` (null on the last page), the period as `from` and `to`, and `sources`: one entry per kind of change with `available` (false when the licence lacks it), `truncated` and `error`.
+
+### `GET /api/outcomes/summary`
+
+Counts for the same period. `scope=connection` (the default) counts the connection in the `x-connection-id` header; `scope=all` counts every connection, one at a time, and needs no header. It accepts `from` and `to` as above. The answer has `total`, `byVerdict`, `byKind`, `judged`, `improvedShare` (null when nothing was judged), `connections` and `sources`.
+
+A parameter given twice, a value that is not a whole number, an unknown kind, verdict or scope, or a malformed cursor is answered with `400`.
+
+## Limits
+
+- The default period is 30 days. A period can be at most 366 days long.
+- Each kind of change returns at most 2,000 changes per connection for one request. When a kind reaches that, the page says it shows the most recent 2,000.

@@ -990,6 +990,8 @@ When one slot carries the load (`key_level`), the explanation also advises movin
 
 Observe is never blocked. When the stored mode is blocked, the cluster runs in the highest mode below it that is not, and the card says why. The verdict is computed when it is read and kept for 30 seconds. Whether a plan is shown and can be run reads the stored mode first: Observe asks no node, and Recommend checks only the reasons that block it, so a slow primary does not hold up the hot shards or the run.
 
+Every slot move that started, with its verdict after verification, is also listed on the **Outcomes** page next to cache proposals and bulk deletes. A move that was rolled back shows as reverted there. See [Outcomes](outcomes.md).
+
 #### Placement policy
 
 Each cluster also has a placement policy, stored with its mode on the seed connection. The **Edit policy** button on the **Slot placement** card opens it; a member sees it read-only. Until it is saved, every field has its default.
