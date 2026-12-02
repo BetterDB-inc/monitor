@@ -1,0 +1,51 @@
+import type {
+  Action,
+  ActionBlocker,
+  ActionCommand,
+  ActionKindSupport,
+  ActionNodeResult,
+  ActionPayload,
+  ActionResult,
+  NativeActionKind,
+} from '@betterdb/shared';
+
+export const ACTION_KINDS_REGISTRY = 'ACTION_KINDS_REGISTRY';
+
+export interface ActionDraft {
+  findingKey: string;
+  title: string;
+  reason: string;
+  nodeIds: string[];
+  commands: ActionCommand[];
+  payload: ActionPayload;
+}
+
+export interface ActionRunContext {
+  now(): number;
+  note(result: ActionNodeResult): Promise<void>;
+}
+
+export interface ActionGateChecks {
+  clusterState: boolean;
+  allNodesReachable: boolean;
+}
+
+export interface ActionKindHandler {
+  readonly kind: NativeActionKind;
+  readonly label: string;
+  readonly description: string;
+  readonly anonymousApprove: boolean;
+  readonly gateChecks: ActionGateChecks;
+
+  support(connectionId: string): Promise<ActionKindSupport>;
+  discover(connectionId: string): Promise<ActionDraft[]>;
+  validate(action: Action): Promise<ActionBlocker[]>;
+  execute(action: Action, context: ActionRunContext): Promise<ActionResult>;
+  revert(action: Action): ActionDraft | null;
+  // Folds the options an admin chose at approval into the payload.
+  withApproval?(action: Action, options: ActionApproveOptions): Action['payload'];
+}
+
+export interface ActionApproveOptions {
+  persist?: boolean;
+}

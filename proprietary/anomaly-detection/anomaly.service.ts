@@ -928,6 +928,12 @@ interface RetryAmplificationReport {
   rearm: () => void;
 }
 
+export type NodeCommandCall =
+  | { status: 'replied'; reply: unknown }
+  | { status: 'not_sent'; message: string }
+  | { status: 'reply_error'; message: string }
+  | { status: 'maybe_sent'; message: string };
+
 @Injectable()
 export class AnomalyService
   extends MultiConnectionPoller
@@ -1197,6 +1203,7 @@ export class AnomalyService
   private slotMigrationEventIds = new Map<string, Map<string, string>>();
   private stuckSlotMigrationFirstSeen = new Map<string, Map<string, number>>();
   private activeStuckSlotMigrations = new Map<string, Set<string>>();
+  private stuckSlotMigrationFindings = new Map<string, SlotMigrationFinding[]>();
   private stuckSlotMigrationEventIds = new Map<string, Map<string, string>>();
   private activeOrphanedSlots = new Map<string, Set<string>>();
   // Per-connection per-shard failover-churn windows (valkey#3996, gossip mode).
@@ -1856,6 +1863,7 @@ export class AnomalyService
     this.slotMigrationEventIds.delete(connectionId);
     this.stuckSlotMigrationFirstSeen.delete(connectionId);
     this.activeStuckSlotMigrations.delete(connectionId);
+    this.stuckSlotMigrationFindings.delete(connectionId);
     this.stuckSlotMigrationEventIds.delete(connectionId);
     this.orphanedSlotFirstSeen.delete(connectionId);
     this.activeOrphanedSlots.delete(connectionId);
@@ -10266,6 +10274,7 @@ export class AnomalyService
         timestamp,
       );
       this.slotMigrationWatch.set(connectionId, judged.watch);
+      this.stuckSlotMigrationFindings.set(connectionId, judged.stuck);
       if (judged.busy) this.slotMigrationsListed.add(connectionId);
       else this.slotMigrationsListed.delete(connectionId);
 
@@ -12779,6 +12788,47 @@ export class AnomalyService
         message: late
           ? `Could not connect to the hot shard within ${budget}ms; no cancel was sent`
           : `Could not connect to the hot shard (${errorText(err)}); no cancel was sent`,
+      };
+    }
+  }
+
+  stuckSlotMigrations(connectionId: string): SlotMigrationFinding[] {
+    return [...(this.stuckSlotMigrationFindings.get(connectionId) ?? [])];
+  }
+
+  async callNode(
+    connectionId: string,
+    node: SlotMoveNode,
+    args: readonly string[],
+  ): Promise<NodeCommandCall> {
+    const budget = AnomalyService.FANOUT_COMMAND_TIMEOUT_MS;
+    const name = args.slice(0, 2).join(' ');
+    const timedOut = `${name} did not answer within ${budget}ms`;
+    let sent = false;
+    try {
+      const reply = await this.writeShard(connectionId, node, timedOut, (client) => {
+        sent = true;
+        return client.call(args[0], ...args.slice(1));
+      });
+      return { status: 'replied', reply };
+    } catch (err) {
+      const late = err instanceof Error && err.message === timedOut;
+      if (!sent) {
+        return {
+          status: 'not_sent',
+          message: late
+            ? `Could not connect to ${node.address} within ${budget}ms; ${name} was not sent`
+            : `Could not connect to ${node.address} (${errorText(err)}); ${name} was not sent`,
+        };
+      }
+      if (err instanceof Error && err.name === 'ReplyError' && !late) {
+        return { status: 'reply_error', message: errorText(err) };
+      }
+      return {
+        status: 'maybe_sent',
+        message: late
+          ? `${timedOut}; it may still have taken effect`
+          : `The connection to ${node.address} closed after ${name} was sent (${errorText(err)}); it may still have taken effect`,
       };
     }
   }
