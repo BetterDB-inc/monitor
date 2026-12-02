@@ -12,13 +12,20 @@ const FILTER = /(?<![\w-])(["']?)branches(-ignore)?\1\s*:/g;
 const NODE_PROPERTY = /^(?:&\S+|!\S*)(?:\s+|$)/;
 const unquote = (item) => item.trim().replace(/^(["'])(.*)\1$/, '$2');
 
+function opensQuote(text, at) {
+  if (text[at] !== '"' && text[at] !== "'") return false;
+  let before = at - 1;
+  while (before >= 0 && (text[before] === ' ' || text[before] === '\t')) before--;
+  return before < 0 || '\n[{,:-?'.includes(text[before]);
+}
+
 function withoutComment(line) {
   let quote = null;
   for (let at = 0; at < line.length; at++) {
     const char = line[at];
     if (quote === '"' && char === '\\') at++;
     else if (quote && char === quote) quote = null;
-    else if (!quote && (char === '"' || char === "'")) quote = char;
+    else if (!quote && opensQuote(line, at)) quote = char;
     else if (!quote && char === '#' && (at === 0 || /\s/.test(line[at - 1]))) return line.slice(0, at);
   }
   return line;
@@ -36,7 +43,7 @@ function flowValue(text, open) {
     } else if (quote) {
       if (char === quote && quote === "'" && text[at + 1] === "'") at++;
       else if (char === quote) quote = null;
-    } else if (char === '"' || char === "'") {
+    } else if (opensQuote(text, at)) {
       quote = char;
     } else if (char === '{') {
       depth++;
