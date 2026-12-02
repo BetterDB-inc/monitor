@@ -169,6 +169,14 @@ export function trimPlan(plan: RebalancePlan, keep: number, resolveRatio: number
   };
 }
 
+function freesEnough(plan: RebalancePlan): boolean {
+  if (plan.effect !== 'headroom') return true;
+  const sourceCpu =
+    plan.projection.find((row) => row.role === 'source')?.before.cpuUsecPerSecond ?? 0;
+  const freed = plan.moves.reduce((total, move) => total + move.cpuUsecPerSecond, 0);
+  return freed >= DEFAULT_REBALANCE_POLICY.headroomShare * sourceCpu - SLACK;
+}
+
 export class PlacementProposer {
   private readonly store: PlacementProposerStore;
   private readonly now: () => number;
@@ -351,7 +359,8 @@ export class PlacementProposer {
     let keep = Math.min(plan.moves.length, jobsLeft);
     while (keep > 0 && bytesOf(keep) > bytesLeft) keep -= 1;
     if (keep === 0) return null;
-    return { plan: trimPlan(plan, keep, settings.resolveRatio), bytesPerKey };
+    const trimmed = trimPlan(plan, keep, settings.resolveRatio);
+    return trimmed === plan || freesEnough(trimmed) ? { plan: trimmed, bytesPerKey } : null;
   }
 
   private async create(

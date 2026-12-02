@@ -194,6 +194,51 @@ describe('PlacementProposer', () => {
     expect((action.plan as RebalancePlan).moves.map((each) => each.targetShardId)).toEqual(['t1']);
   });
 
+  const spread = (cpu: number): RebalancePlan => {
+    const targets = ['t1', 't2', 't3', 't4'];
+    const wide = plan('src', targets);
+    const row = (shardId: string, role: 'source' | 'target' | 'other', before: number, after: number) => ({
+      shardId,
+      nodeAddr: `${shardId}:6379`,
+      role,
+      before: { cpuUsecPerSecond: before, share: 0, ratio: 0 },
+      after: { cpuUsecPerSecond: after, share: 0, ratio: 0 },
+    });
+    return {
+      ...wide,
+      effect: 'headroom',
+      moves: wide.moves.map((each) => ({
+        ...each,
+        cpuUsecPerSecond: cpu,
+        shareOfShard: cpu / 500_000,
+      })),
+      projection: [
+        row('src', 'source', 500_000, 500_000 - 4 * cpu),
+        ...targets.map((target) => row(target, 'target', 100_000, 100_000 + cpu)),
+        row('quiet', 'other', 200_000, 200_000),
+      ],
+    };
+  };
+
+  it.each([
+    ['frees less than the headroom share of the source', 30_000, []],
+    ['frees at least the headroom share of the source', 130_000, ['t1']],
+  ])(
+    'trims a headroom plan to one move only when that move %s',
+    async (_frees, cpu, targets) => {
+      const t = setup();
+      t.plans.set('seed', [spread(cpu)]);
+      t.budget.jobsUsed = t.policy.settings.maxMigrationsPerHour - 1;
+
+      await t.proposer.proposeFor('seed');
+
+      const open = await t.open();
+      expect(
+        open.flatMap((action) => (action.plan as RebalancePlan).moves.map((each) => each.targetShardId)),
+      ).toEqual(targets);
+    },
+  );
+
   it('proposes nothing when no migration is left this hour', async () => {
     const t = setup();
     t.budget.jobsUsed = t.policy.settings.maxMigrationsPerHour;
