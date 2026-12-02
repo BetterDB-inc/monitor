@@ -50,6 +50,7 @@ import {
   inSlotRanges,
 } from '../cluster/cluster-metrics.service';
 import { ShardLoadService } from '../cluster/shard-load.service';
+import { RollingIncrease } from '../common/utils/rolling-increase';
 import {
   demotedWritesMessage,
   evaluateDemotedWrites,
@@ -222,6 +223,9 @@ interface ConnectionMetricState {
   lastCveCheckedLabel: string | null;
   instanceInfoLabels: [string, string, string] | null;
 }
+
+// slowlog.threshold counts the new slow log entries of this long.
+const SLOWLOG_ALERT_WINDOW_MS = 5 * 60 * 1000;
 
 @Injectable()
 export class PrometheusService extends MultiConnectionPoller implements OnModuleInit {
@@ -499,6 +503,8 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
   private otlpPointsAccepted: Counter;
   private otlpPointsDropped: Counter;
 
+  private readonly recentSlowlogEntries = new RollingIncrease(SLOWLOG_ALERT_WINDOW_MS);
+
   constructor(
     @Inject('STORAGE_CLIENT') private storage: StoragePort,
     connectionRegistry: ConnectionRegistry,
@@ -698,6 +704,7 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
   }
 
   protected onConnectionRemoved(connectionId: string): void {
+    this.recentSlowlogEntries.forget(connectionId);
     this.cleanupConnectionMetrics(connectionId);
     this.logger.debug(`Cleaned up metrics state for removed connection: ${connectionId}`);
   }
@@ -3770,6 +3777,18 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
     state.currentKeysizeBucketLabels = new Set();
   }
 
+  /**
+   * New slow log entries in the alert window, without BetterDB's own. SLOWLOG LEN
+   * cannot drive the alert: it is how full the log is, and it stays up until
+   * SLOWLOG RESET. Null until the slow log has been read once; what that read
+   * found is the starting point.
+   */
+  private countRecentSlowlogEntries(connectionId: string): number | null {
+    const total = this.slowLogAnalytics.getExternalEntryCount(connectionId);
+    if (total === null) return null;
+    return this.recentSlowlogEntries.record(connectionId, total, Date.now());
+  }
+
   private async updateSlowlogRawMetrics(
     connLabel: string,
     connectionId: string,
@@ -3794,9 +3813,12 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
 
       // Webhook dispatch for slowlog.threshold
       if (this.webhookEventsProService) {
+        const recent = this.countRecentSlowlogEntries(connectionId);
+        if (recent === null) return;
         this.webhookEventsProService
           .dispatchSlowlogThreshold({
-            slowlogCount: length,
+            slowlogCount: recent,
+            windowSeconds: SLOWLOG_ALERT_WINDOW_MS / 1000,
             threshold: 100,
             timestamp: Date.now(),
             instance: { host: config?.host || 'localhost', port: config?.port || 6379 },

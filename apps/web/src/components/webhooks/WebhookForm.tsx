@@ -692,7 +692,7 @@ export function WebhookForm({ webhook, onSubmit, onCancel }: WebhookFormProps) {
                     {formData.events?.includes(WebhookEventTypeEnum.SLOWLOG_THRESHOLD) && (
                       <div>
                         <label className="block text-xs text-muted-foreground mb-1">
-                          Slowlog Count
+                          New slowlog entries in 5 minutes
                         </label>
                         <input
                           type="number"

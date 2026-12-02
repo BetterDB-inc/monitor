@@ -261,7 +261,7 @@ export interface WebhookThresholds {
   memoryCriticalPercent?: number; // Default: 90
   connectionCriticalPercent?: number; // Default: 90
   complianceMemoryPercent?: number; // Default: 80
-  slowlogCount?: number; // Default: 100
+  slowlogCount?: number; // New entries in 5 minutes. Default: 100
   replicationLagSeconds?: number; // Default: 10
   latencySpikeMs?: number; // Default: 0 (baseline)
   connectionSpikeCount?: number; // Default: 0 (baseline)
@@ -433,7 +433,9 @@ export interface RetryAmplificationDetectedData {
 export interface IWebhookEventsProService {
   isEnabled(): boolean;
   dispatchSlowlogThreshold(data: {
+    /** New slow log entries in the last `windowSeconds`, without BetterDB's own. */
     slowlogCount: number;
+    windowSeconds: number;
     threshold: number;
     timestamp: number;
     instance: WebhookInstanceInfo;
