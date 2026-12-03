@@ -602,6 +602,32 @@ describe('sqlite placement policy upgrade', () => {
     });
   });
 
+  it('reads a row in Auto whose opt-in does not parse as Approve', async () => {
+    const filepath = tempDbPath();
+    const first = new SqliteAdapter({ filepath });
+    await first.initialize();
+    await first.savePlacementSettings(
+      { connectionId: 'conn-a', settings: tighter, updatedAt: 10, modeIfNew: 'recommend' },
+      0,
+    );
+    await first.close();
+    const Database = await loadBetterSqlite3();
+    const raw = new Database(filepath);
+    raw
+      .prepare(
+        "UPDATE placement_policies SET mode = 'auto', auto_opt_in = '{\"at\":\"x\"}' WHERE connection_id = 'conn-a'",
+      )
+      .run();
+    raw.close();
+
+    const again = new SqliteAdapter({ filepath });
+    await again.initialize();
+    const read = await again.getPlacementPolicy('conn-a');
+    await again.close();
+
+    expect(read).toEqual(stored('conn-a', 'approve', 10, tighter, 1));
+  });
+
   it('leaves a fresh database without policies', async () => {
     const storage = new SqliteAdapter({ filepath: tempDbPath() });
     await storage.initialize();
@@ -644,6 +670,17 @@ const postgresReachable = adapters.some(([name]) => name === 'PostgresAdapter');
     await adapter.initialize();
     return adapter;
   };
+
+  it('reads a row in Auto whose opt-in does not parse as Approve', async () => {
+    const adapter = await open();
+    await adapter.savePlacementMode({ connectionId: 'conn-raw', mode: 'auto', updatedAt: 1 });
+    await pool.query(
+      `UPDATE ${schema}.placement_policies SET auto_opt_in = '{"at":"x"}' WHERE connection_id = 'conn-raw'`,
+    );
+
+    expect((await adapter.getPlacementPolicy('conn-raw'))?.mode).toBe('approve');
+    await adapter.close();
+  });
 
   it('saves settings only while the Auto opt-in the save names is still stored', async () => {
     const adapter = await open();

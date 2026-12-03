@@ -13,6 +13,7 @@ import {
   parseTlsConfig,
   parseNodeAvailabilityZones,
   readStoredAutoOptIn,
+  readStoredPlacementMode,
   readStoredAutoDrop,
   readStoredPlacementSettings,
   PLACEMENT_OPEN_STATES,
@@ -4881,9 +4882,10 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
 
   private placementPolicyFromRow(row: Record<string, any>): PlacementPolicy {
     const { settings, invalid } = readStoredPlacementSettings(row.policy);
+    const optIn = readStoredAutoOptIn(row.auto_opt_in);
     return {
       connectionId: row.connection_id,
-      mode: row.mode,
+      mode: readStoredPlacementMode(row.mode, optIn),
       settings,
       version: Number(row.version),
       updatedAt: Number(row.updated_at),
@@ -4891,7 +4893,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       ...(row.paused_at === null || row.paused_at === undefined
         ? {}
         : { pausedAt: Number(row.paused_at) }),
-      ...autoOptInOf(readStoredAutoOptIn(row.auto_opt_in)),
+      ...autoOptInOf(optIn),
       ...autoDropOf(readStoredAutoDrop(row.auto_drop)),
     };
   }

@@ -13,6 +13,7 @@ import {
   parseTlsConfig,
   parseNodeAvailabilityZones,
   readStoredAutoOptIn,
+  readStoredPlacementMode,
   readStoredAutoDrop,
   readStoredPlacementSettings,
   PLACEMENT_OPEN_STATES,
@@ -4980,15 +4981,16 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
 
   private placementPolicyOfRow(row: PlacementPolicyRow): PlacementPolicy {
     const { settings, invalid } = readStoredPlacementSettings(row.policy);
+    const optIn = readStoredAutoOptIn(row.auto_opt_in);
     return {
       connectionId: row.connection_id,
-      mode: row.mode,
+      mode: readStoredPlacementMode(row.mode, optIn),
       settings,
       version: row.version,
       updatedAt: row.updated_at,
       ...(invalid ? { invalid } : {}),
       ...(row.paused_at === null || row.paused_at === undefined ? {} : { pausedAt: row.paused_at }),
-      ...autoOptInOf(readStoredAutoOptIn(row.auto_opt_in)),
+      ...autoOptInOf(optIn),
       ...autoDropOf(readStoredAutoDrop(row.auto_drop)),
     };
   }

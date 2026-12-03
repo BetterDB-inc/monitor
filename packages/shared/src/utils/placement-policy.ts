@@ -5,6 +5,7 @@ import {
   defaultPlacementSettings,
   type PlacementAutoDrop,
   type PlacementAutoOptIn,
+  type PlacementMode,
   type PlacementModeChangeReason,
   type PlacementMaintenanceWindow,
   type PlacementPolicyInvalid,
@@ -170,6 +171,13 @@ export function excludedShardNodeIds(
     for (const each of nodes) if (primaryIdOf(each) === primary) excluded.add(each.id);
   }
   return [...excluded];
+}
+
+export function readStoredPlacementMode(
+  mode: PlacementMode,
+  optIn: PlacementAutoOptIn | null,
+): PlacementMode {
+  return mode === 'auto' && optIn === null ? 'approve' : mode;
 }
 
 export function readStoredAutoOptIn(stored: unknown): PlacementAutoOptIn | null {
