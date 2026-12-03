@@ -232,6 +232,7 @@ export interface PlacementRunnerDeps {
   clock?: () => number;
   onGuarded?: (guarded: boolean) => void;
   onVerifying?: (verifying: boolean) => void;
+  debug?: (message: string) => void;
 }
 
 export type LoopDelayReader = 'guard' | 'verify';
@@ -540,6 +541,7 @@ export class PlacementRunner implements SlotMoveFollower {
   private readonly clock: () => number;
   private readonly onGuarded: (guarded: boolean) => void;
   private readonly onVerifying: (verifying: boolean) => void;
+  private readonly debug: (message: string) => void;
   private verifyingNow = false;
   private guardedNow = false;
   private keptVerifying = '';
@@ -586,6 +588,7 @@ export class PlacementRunner implements SlotMoveFollower {
     this.clock = deps.clock ?? (() => performance.now());
     this.onGuarded = deps.onGuarded ?? (() => {});
     this.onVerifying = deps.onVerifying ?? (() => {});
+    this.debug = deps.debug ?? (() => {});
   }
 
   private watchedSteps(): { entry: Entry; step: PlacementStep }[] {
@@ -1849,9 +1852,18 @@ export class PlacementRunner implements SlotMoveFollower {
     try {
       this.remember({ action: await this.store.createPlacementAction(rollback, steps), steps });
     } catch (err) {
-      this.warn(`Could not store the rollback of placement action ${action.id}: ${errorText(err)}`);
+      await this.rollbackNotStored(action.id, id, err);
     }
     return entry;
+  }
+
+  private async rollbackNotStored(actionId: string, id: string, err: unknown): Promise<void> {
+    const stored = await this.store.getPlacementAction(id).catch(() => null);
+    if (stored) {
+      this.debug(`Rollback ${id} of placement action ${actionId} was stored by another monitor first.`);
+      return;
+    }
+    this.warn(`Could not store the rollback of placement action ${actionId}: ${errorText(err)}`);
   }
 
   private async endUnsent(
@@ -1872,7 +1884,7 @@ export class PlacementRunner implements SlotMoveFollower {
     try {
       created = await this.store.createPlacementAction(ended, []);
     } catch (err) {
-      this.warn(`Could not store the rollback of placement action ${action.id}: ${errorText(err)}`);
+      await this.rollbackNotStored(action.id, id, err);
       return entry;
     }
     this.remember({ action: created, steps: [] });

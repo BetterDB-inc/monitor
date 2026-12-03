@@ -204,6 +204,7 @@ describe('PlacementRunner', () => {
   let onGuarded: ((guarded: boolean) => void) | null;
   let loopDelay: ((reader: string | undefined) => number | undefined) | null;
   let verifying: boolean[];
+  let debugs: string[];
 
   const runner = (on = port, monitorId?: string) => {
     const made = new PlacementRunner({
@@ -215,6 +216,7 @@ describe('PlacementRunner', () => {
       newId: () => `action-${++ids}`,
       audit: (input) => audits.push(input),
       warn: (message) => warnings.push(message),
+      debug: (message) => debugs.push(message),
       loopDelayMs: (reader) =>
         loopDelay?.(reader) ?? delays.shift() ?? (lagged.has(now) ? 150 : 0),
       onGuarded: (each) => {
@@ -248,6 +250,7 @@ describe('PlacementRunner', () => {
     onGuarded = null;
     loopDelay = null;
     verifying = [];
+    debugs = [];
   });
 
   it('raises a placement_action event for the first step and records its start for the person', async () => {
@@ -5591,6 +5594,39 @@ describe('PlacementRunner', () => {
         ]);
         expect((port.movedBack.at(-1)?.plan as RebalancePlan).moves).toEqual([]);
         expect(one.actionOpen('seed-a')).toBe(false);
+      });
+
+      it('logs at debug, not as a warning, a rollback another monitor stored first', async () => {
+        const create = store.createPlacementAction.bind(store);
+        jest.spyOn(store, 'createPlacementAction').mockImplementation(async (action, steps) => {
+          if (action.kind === 'rollback') {
+            await create({ ...action, approvedBy: { ...action.approvedBy! } }, steps);
+            throw new Error('duplicate key value violates unique constraint');
+          }
+          return create(action, steps);
+        });
+
+        await verifyWorse();
+
+        expect(warnings.filter((each) => each.includes('Could not store the rollback'))).toEqual([]);
+        expect(debugs).toEqual([
+          'Rollback action-2 of placement action action-1 was stored by another monitor first.',
+        ]);
+      });
+
+      it('warns when a rollback could not be stored and no other monitor stored it', async () => {
+        const create = store.createPlacementAction.bind(store);
+        jest.spyOn(store, 'createPlacementAction').mockImplementation(async (action, steps) => {
+          if (action.kind === 'rollback') throw new Error('storage is gone');
+          return create(action, steps);
+        });
+
+        await verifyWorse();
+
+        expect(warnings).toContain(
+          'Could not store the rollback of placement action action-1: storage is gone',
+        );
+        expect(debugs).toEqual([]);
       });
 
       it('stores a rollback that moved nothing when the connection is removed before it was stored', async () => {

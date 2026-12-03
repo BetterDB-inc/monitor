@@ -47,6 +47,7 @@ export class PlacementRunnerService
       store: storage,
       port: anomaly,
       warn: (message) => this.logger.warn(message),
+      debug: (message) => this.logger.debug(message),
       audit: (input) => void activity.record(input),
       loopDelayMs: (reader) => this.readLoopDelay(reader),
       monitorId: license ? `${license.getInstanceId()}:${hostname()}` : undefined,
