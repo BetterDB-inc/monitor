@@ -228,7 +228,8 @@ export class ActionsService {
       mode,
       effectiveMode: effective,
       selectableModes: ACTION_SETTABLE_MODES.filter(
-        (each) => actionModeRank(each) <= actionModeRank(support.maxMode),
+        (each) =>
+          actionModeRank(each) <= Math.max(actionModeRank(support.maxMode), actionModeRank(mode)),
       ),
       support,
       settingsLink: null,
@@ -278,8 +279,13 @@ export class ActionsService {
     if (mode === 'auto') {
       return { status: 'bad_mode', message: 'Auto is not available for this kind yet.' };
     }
-    const support = await handler.support(seedId);
-    if (actionModeRank(mode) > actionModeRank(support.maxMode)) {
+    // Support caps how far a mode may be raised. Lowering it is always allowed, so a kind
+    // can go from Approve to Recommend while a temporary cap holds it at Observe.
+    const { mode: current, support } = await this.effectiveMode(seedId, handler);
+    if (
+      actionModeRank(mode) > actionModeRank(support.maxMode) &&
+      actionModeRank(mode) > actionModeRank(current)
+    ) {
       const issue =
         support.issues.find(
           (each) => actionModeRank(supportIssueMaxMode(each.reason)) < actionModeRank(mode),
@@ -501,22 +507,15 @@ export class ActionsService {
     }
     if (action.revertOf !== null) return 'A revert cannot itself be reverted.';
     if (action.revertedBy !== null) return 'This action was already reverted.';
-    if (
-      !action.result?.nodes.some(
-        (node) =>
-          node.status === 'done' ||
-          ((node.status === 'maybe_sent' || node.status === 'failed') &&
-            node.before !== null &&
-            node.after === null),
-      )
-    ) {
+    const handler = this.handlers.get(action.kind);
+    const undoable = handler !== undefined && handler.revert(action) !== null;
+    if (!undoable && !action.result?.nodes.some((node) => node.status === 'done')) {
       return 'No node was changed, so there is nothing to revert.';
     }
     if (action.endedAt === null || now - action.endedAt > ACTION_REVERT_WINDOW_MS) {
       return 'The revert window of 24 hours has passed.';
     }
-    const handler = this.handlers.get(action.kind);
-    if (!handler || handler.revert(action) === null) return 'This kind of action cannot be undone.';
+    if (!undoable) return 'This kind of action cannot be undone.';
     return null;
   }
 

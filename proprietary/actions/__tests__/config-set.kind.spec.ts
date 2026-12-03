@@ -90,7 +90,11 @@ function setup(
   const notes: ActionNodeResult[] = [];
   const context = {
     now: () => 9,
-    note: async (result: ActionNodeResult) => void notes.push(result),
+    note: async (result: ActionNodeResult) => {
+      const at = notes.findIndex((each) => each.nodeId === result.nodeId);
+      if (at === -1) notes.push(result);
+      else notes[at] = result;
+    },
   };
   const payload = configSetPayload({
     nodes: ['n1', 'n2', 'n3'].map((id) => ({
@@ -317,6 +321,25 @@ describe('ConfigSetKind', () => {
       expect(result.warnings).toEqual([
         'The run stopped before every node was set, so nothing was written to the config file. The change on 10.0.0.1:6379 will be lost when that node restarts.',
       ]);
+    });
+
+    it('records that a CONFIG SET is going out before sending it, so a crash leaves the node revertible', async () => {
+      const { kind, action, notes, context } = setup({
+        script: (args) => {
+          if (args[1] === 'GET') return { status: 'replied', reply: [args[2], 'no'] };
+          throw new Error('the process died here');
+        },
+      });
+      await expect(kind.execute(action, context)).rejects.toThrow('died');
+      expect(notes).toEqual([
+        expect.objectContaining({ nodeId: 'n1', status: 'maybe_sent', before: 'no', after: null }),
+      ]);
+      const interrupted = {
+        ...action,
+        state: 'failed' as const,
+        result: { nodes: notes, verified: false, warnings: [] },
+      };
+      expect(kind.revert(interrupted)?.nodeIds).toEqual(['n1']);
     });
 
     it('says a node may have been changed when its new value could not be read back', async () => {

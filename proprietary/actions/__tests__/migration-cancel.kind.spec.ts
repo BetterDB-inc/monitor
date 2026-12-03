@@ -90,7 +90,11 @@ function setup(
   const notes: ActionNodeResult[] = [];
   const context = {
     now: () => 7,
-    note: async (result: ActionNodeResult) => void notes.push(result),
+    note: async (result: ActionNodeResult) => {
+      const at = notes.findIndex((each) => each.nodeId === result.nodeId);
+      if (at === -1) notes.push(result);
+      else notes[at] = result;
+    },
   };
   return { kind, cluster, sleep, notes, context };
 }
@@ -489,6 +493,25 @@ describe('MigrationCancelKind', () => {
       expect(result.nodes[0]).toMatchObject({ status: 'not_sent' });
       expect(result.nodes[0].message).toContain('became the source of 1 other migration(s)');
       expect(cluster.cancelSlotMigrations).not.toHaveBeenCalled();
+    });
+
+    it('records that the command is going out before sending it', async () => {
+      const { kind, cluster, notes, context } = setup();
+      cluster.readSlotMoves.mockResolvedValue({ report: report([]), nodes: [source] });
+      let seenAtSend: ActionNodeResult[] = [];
+      cluster.cancelSlotMigrations.mockImplementation(async () => {
+        seenAtSend = [...notes];
+        throw new Error('the process died here');
+      });
+      await expect(kind.execute(migrationCancelAction(), context)).rejects.toThrow('died');
+      expect(seenAtSend).toEqual([
+        expect.objectContaining({
+          nodeId: 'n1',
+          status: 'maybe_sent',
+          message: 'The command was sent; its answer is not recorded yet.',
+        }),
+      ]);
+      expect(notes).toEqual(seenAtSend);
     });
 
     it('still sends when a new migration only imports into the node', async () => {

@@ -23,6 +23,7 @@ import { ActionsService } from './actions.service';
 export const ACTION_RUN_EVERY_MS = 5_000;
 export const ACTION_FREE_LOCKS_EVERY_MS = 60_000;
 export const ACTION_MESSAGE_MAX = 500;
+export const ACTION_RUN_READ_LIMIT = 200;
 export const ACTION_END_ATTEMPTS = 3;
 export const ACTION_END_RETRY_MS = 500;
 
@@ -103,7 +104,10 @@ export class ActionRunnerService implements OnModuleInit, OnModuleDestroy {
         this.logger.warn(`Could not free orphaned action locks: ${errorText(err)}`);
       });
     }
-    const open = await this.storage.listOpenActions();
+    const { items: open } = await this.storage.listActions(null, {
+      states: ['approved', 'running'],
+      limit: ACTION_RUN_READ_LIMIT,
+    });
     for (const action of open) {
       if (
         action.state === 'running' &&
@@ -172,7 +176,9 @@ export class ActionRunnerService implements OnModuleInit, OnModuleDestroy {
     const context = {
       now: () => Date.now(),
       note: async (result: ActionNodeResult) => {
-        notes.push(result);
+        const at = notes.findIndex((each) => each.nodeId === result.nodeId);
+        if (at === -1) notes.push(result);
+        else notes[at] = result;
         const kept = await this.storage.transitionAction(started.id, ['running'], {
           state: 'running',
           result: { nodes: [...notes], verified: false, warnings: [] },

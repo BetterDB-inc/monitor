@@ -96,7 +96,7 @@ Every approval, and every attempt to run an approved action, checks on fresh rea
 
 A check that can't be read counts as failed. An approved action that is still blocked 10 minutes after its approval ends **Blocked**; one whose checks pass runs, however long it waited. A proposal that nobody decides on within 7 days expires. A rejected proposal is not proposed again for 7 days, nor is a newer proposal that replaces it (for a stuck migration: the same node with any of the same jobs).
 
-BetterDB never retries a command, and never runs two actions on the same node at once, across API instances that share a database. If an API instance stops in the middle of an action, another one finishes the record once the action has made no progress for 5 minutes, without sending anything. The action ends **Done** only when a command was recorded as sent and a fresh read shows the change in place: the stuck jobs are gone, or every node has the new value. Otherwise it ends **Failed**, including when the read fails or nothing was recorded as sent.
+Before each command goes out, BetterDB records that it is sending it, so an instance that stops before the answer still leaves that node marked **maybe sent**. BetterDB never retries a command, and never runs two actions on the same node at once, across API instances that share a database. If an API instance stops in the middle of an action, another one finishes the record once the action has made no progress for 5 minutes, without sending anything. The action ends **Done** only when a command was recorded as sent and a fresh read shows the change in place: the stuck jobs are gone, or every node has the new value. Otherwise it ends **Failed**, including when the read fails or nothing was recorded as sent.
 
 ## Requirements
 
@@ -107,6 +107,8 @@ BetterDB never retries a command, and never runs two actions on the same node at
 | Sign-in | Not needed (needed in cloud mode) | Needed |
 | Server | Valkey 9.0+ cluster | A cluster |
 | ACL | [`+cluster\|cancelslotmigrations`](minimum-acl.md#actions-cancel-a-stuck-slot-migration) | [`+config\|set`, `+config\|rewrite`](minimum-acl.md#actions-apply-a-recommended-config-change) |
+
+A mode can always be lowered. Support only limits how far it can be raised, so a kind can go from Approve to Recommend while a temporary limit holds it at Observe.
 
 With `STORAGE_TYPE=memory`, or on a connection through a read-only agent, a kind stops at Recommend. On a managed service, or when the server or ACL does not allow the command, it stops at Observe. After a refused command BetterDB tries again 10 minutes later, so a fixed ACL is picked up without a restart.
 

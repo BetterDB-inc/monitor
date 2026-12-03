@@ -18,6 +18,7 @@ import type { RunReport } from '../../anomaly-detection/slot-rebalance-run';
 import type { PlacementPrimaryRead } from '../../placement/placement-support';
 import type { SlotMoveCall, SlotMoveNode, SlotMoveRead } from '../../placement/placement-runner';
 import type { ActionDraft, ActionKindHandler, ActionRunContext } from '../action-kind';
+import { ACTION_SENDING_NOTE } from '../action-kind';
 import { judgeActionSupport, type SharedSupportFacts } from '../action-support';
 import { parseSlotRanges, RefusedCommands, SupportCache } from './kind-support';
 
@@ -337,6 +338,7 @@ export class MigrationCancelKind implements ActionKindHandler {
       await context.note(result);
       return { nodes: [result], verified: false, warnings: [] };
     }
+    await context.note(nodeResult('maybe_sent', ACTION_SENDING_NOTE));
     const call = await this.deps.cluster.cancelSlotMigrations(action.connectionId, source);
     if (call.status === 'reply_error') {
       this.refused.note(action.connectionId, MIGRATION_CANCEL_COMMAND, call.message);

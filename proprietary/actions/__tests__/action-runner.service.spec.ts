@@ -259,6 +259,59 @@ describe('ActionRunnerService', () => {
     expect(k.handlers[0].execute).not.toHaveBeenCalled();
   });
 
+  it('ends an interrupted run done when only the note before the command was stored and the change is in place', async () => {
+    const k = await kit();
+    const action = await approved(k);
+    await k.storage.transitionAction(action.id, ['approved'], {
+      state: 'running',
+      startedAt: Date.now() - ACTION_RUNNING_STALE_MS - 1,
+      result: { nodes: [node('maybe_sent')], verified: false, warnings: [] },
+    });
+    k.handlers[0].inPlace.mockResolvedValue(true);
+    await runner(k).tick();
+    expect(await k.storage.getAction(action.id)).toMatchObject({
+      state: 'succeeded',
+      message: 'Finished after a restart; the change is in place.',
+    });
+  });
+
+  it('keeps one result per node when a node is noted twice', async () => {
+    const k = await kit();
+    const action = await approved(k);
+    k.handlers[0].execute.mockImplementation(
+      async (_running: Action, context: ActionRunContext) => {
+        await context.note(node('maybe_sent'));
+        await context.note(node('done'));
+        return { nodes: [node('done')], verified: false, warnings: [] };
+      },
+    );
+    const seen: Array<ActionNodeResult[] | undefined> = [];
+    const transition = k.storage.transitionAction.bind(k.storage);
+    jest.spyOn(k.storage, 'transitionAction').mockImplementation(async (id, from, patch) => {
+      if (patch.state === 'running' && patch.result) seen.push(patch.result.nodes);
+      return transition(id, from, patch);
+    });
+    await runner(k).tick();
+    expect(seen).toEqual([[node('maybe_sent')], [node('done')]]);
+    expect((await k.storage.getAction(action.id))?.state).toBe('failed');
+  });
+
+  it('does not read proposals, which it never acts on', async () => {
+    const k = await kit();
+    await k.storage.createActionIfNoneOpen(
+      newAction('seed', 'config_set', draft('config:waiting'), 'approve', 1_000),
+    );
+    const list = jest.spyOn(k.storage, 'listActions');
+    const open = jest.spyOn(k.storage, 'listOpenActions');
+    await runner(k).tick();
+    expect(open).not.toHaveBeenCalled();
+    expect(list).toHaveBeenCalledWith(
+      null,
+      expect.objectContaining({ states: ['approved', 'running'] }),
+    );
+    expect(k.handlers[0].execute).not.toHaveBeenCalled();
+  });
+
   it('fails an interrupted run when the check throws', async () => {
     const k = await kit();
     const action = await approved(k);

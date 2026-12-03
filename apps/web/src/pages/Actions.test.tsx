@@ -247,6 +247,31 @@ describe('Actions page', () => {
       expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
     });
 
+    it('says what an approved action is waiting for', async () => {
+      const held = view({
+        state: 'approved',
+        approvedAt: Date.now(),
+        gate: {
+          allowed: false,
+          blockers: [
+            {
+              kind: 'placement_open',
+              detail: 'A slot move is proposed or running on these nodes.',
+            },
+          ],
+          warnings: [],
+          checkedAt: 1,
+        },
+      });
+      api.inbox.mockResolvedValue({ items: [actionItem(held)], nextCursor: null, openCount: 1 });
+      api.get.mockResolvedValue(held);
+      renderPage();
+      expect(await screen.findByTestId('action-held')).toHaveTextContent(
+        'A slot move is proposed or running on these nodes.',
+      );
+      expect(screen.getAllByText('Waiting to run').length).toBeGreaterThan(0);
+    });
+
     it('disables both buttons for a member', async () => {
       access.canMutate = false;
       renderPage();

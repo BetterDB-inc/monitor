@@ -17,6 +17,7 @@ import type {
   ActionKindHandler,
   ActionRunContext,
 } from '../action-kind';
+import { ACTION_SENDING_NOTE } from '../action-kind';
 import { judgeActionSupport } from '../action-support';
 import type { ActionSupportSource } from './migration-cancel.kind';
 import { RefusedCommands, SupportCache } from './kind-support';
@@ -287,7 +288,9 @@ export class ConfigSetKind implements ActionKindHandler {
     const results: ActionNodeResult[] = [];
     const warnings: string[] = [];
     const record = async (result: ActionNodeResult) => {
-      results.push(result);
+      const at = results.findIndex((each) => each.nodeId === result.nodeId);
+      if (at === -1) results.push(result);
+      else results[at] = result;
       await context.note(result);
     };
     const nodes = (await this.deps.cluster.readSlotMoves(action.connectionId)).nodes;
@@ -354,6 +357,7 @@ export class ConfigSetKind implements ActionKindHandler {
         );
         break;
       }
+      await record(result('maybe_sent', ACTION_SENDING_NOTE, before, null));
       const set = await this.deps.cluster.callNode(action.connectionId, node, [
         'CONFIG',
         'SET',

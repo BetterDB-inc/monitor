@@ -151,6 +151,15 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
             <p className="text-sm font-medium">
               {action.state === 'approved' ? 'Waiting to run' : 'Running'}
             </p>
+            {action.state === 'approved' && gate && gate.blockers.length > 0 && (
+              <div data-testid="action-held">
+                <p className="text-sm text-muted-foreground">
+                  It runs once this clears, and ends Blocked if it has not 10 minutes after the
+                  approval:
+                </p>
+                <BlockerList blockers={gate.blockers} warnings={gate.warnings} />
+              </div>
+            )}
             <NodeResults nodes={action.result?.nodes ?? []} />
           </div>
         )}

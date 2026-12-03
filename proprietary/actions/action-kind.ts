@@ -20,8 +20,12 @@ export interface ActionDraft {
   payload: ActionPayload;
 }
 
+// Recorded before a command goes out, so a process that dies before the answer leaves a trace.
+export const ACTION_SENDING_NOTE = 'The command was sent; its answer is not recorded yet.';
+
 export interface ActionRunContext {
   now(): number;
+  // Stores the latest result of a node; a later note for the same node replaces it.
   note(result: ActionNodeResult): Promise<void>;
 }
 

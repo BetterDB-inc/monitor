@@ -118,6 +118,23 @@ describe('ActionsService', () => {
       expect(await k.storage.getActionModes('seed')).toEqual([]);
     });
 
+    it('lets a mode be lowered while support caps the kind below it', async () => {
+      const k = await kit();
+      await k.service.setMode('seed', 'config_set', 'approve', adminRequest());
+      k.handlers[0].support.mockResolvedValue({
+        issues: [{ reason: 'not_connected', detail: 'Not connected.' }],
+        maxMode: 'observe',
+      });
+      const [, kind] = await k.service.kinds('seed');
+      expect(kind.selectableModes).toEqual(['observe', 'recommend', 'approve']);
+      expect(
+        await k.service.setMode('seed', 'config_set', 'recommend', adminRequest()),
+      ).toMatchObject({ mode: 'recommend', effectiveMode: 'observe' });
+      expect(
+        await k.service.setMode('seed', 'config_set', 'approve', adminRequest()),
+      ).toMatchObject({ status: 'mode_unavailable', blockedBy: 'not_connected' });
+    });
+
     it('stores a mode, records it, and expires proposals when set to Observe', async () => {
       const k = await kit();
       const request = adminRequest();
