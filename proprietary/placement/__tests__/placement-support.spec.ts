@@ -216,6 +216,42 @@ describe('judgePlacementSupport', () => {
     ).toBeUndefined();
   });
 
+  it('reports a readable primary on an old server as lasting while another cannot be read', () => {
+    const verdict = judgePlacementSupport(
+      facts({
+        primaries: [
+          { address: 'a:1', server: null, migrateSlotsCommand: null },
+          {
+            address: 'b:1',
+            server: { dbType: 'valkey' as const, version: '8.1.0' },
+            migrateSlotsCommand: true,
+          },
+        ],
+      }),
+    );
+    expect(verdict.issues[0]).toEqual({
+      reason: 'server_version',
+      detail:
+        'Slot moves need Valkey 9.0 or later on every primary: b:1 runs valkey 8.1.0. The server version could not be read on a:1.',
+    });
+  });
+
+  it('keeps the version unread while every readable primary runs Valkey 9', () => {
+    const verdict = judgePlacementSupport(
+      facts({
+        primaries: [
+          { address: 'a:1', server: null, migrateSlotsCommand: null },
+          { address: 'b:1', server: valkey9, migrateSlotsCommand: true },
+        ],
+      }),
+    );
+    expect(verdict.issues[0]).toEqual({
+      reason: 'server_version',
+      detail: 'The server version could not be read on a:1.',
+      unread: true,
+    });
+  });
+
   it('blocks Approve and Auto on acl and on the slot migration flag', () => {
     expect(blockedBy(facts({ aclDenied: true }))).toMatchObject({ recommend: null, approve: 'acl', auto: 'acl' });
     expect(blockedBy(facts({ slotMigrationFlag: false }))).toMatchObject({
