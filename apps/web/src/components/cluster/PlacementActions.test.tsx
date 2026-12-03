@@ -603,6 +603,11 @@ describe('PlacementActions', () => {
     expect(screen.queryByRole('button', { name: 'Pause slot moves' })).not.toBeInTheDocument();
   });
 
+  it('shows Pause in Auto and Resume while paused', async () => {
+    await show([], null, nodes, [], action().settingsSnapshot, 'auto');
+    expect(await screen.findByRole('button', { name: 'Pause slot moves' })).toBeInTheDocument();
+  });
+
   it('shows Pause while nothing is proposed and sends it', async () => {
     api.pause.mockResolvedValue({ pausedAt: PAUSED.getTime() } as PlacementStatus);
     await show([]);

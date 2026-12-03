@@ -3,7 +3,10 @@ import {
   DEFAULT_PLACEMENT_SETTINGS,
   PLACEMENT_RESOLVE_RATIO_CAP,
   defaultPlacementSettings,
+  type PlacementAutoDrop,
   type PlacementAutoOptIn,
+  type PlacementModeChangeReason,
+  type PlacementMaintenanceWindow,
   type PlacementPolicyInvalid,
   type PlacementSettings,
 } from '../types/placement.types';
@@ -193,6 +196,36 @@ export function readStoredAutoOptIn(stored: unknown): PlacementAutoOptIn | null 
   return { userId, email, at, policyVersion, host, port };
 }
 
+const DROP_REASONS: readonly PlacementModeChangeReason[] = [
+  'admin',
+  'host_changed',
+  'unsupported',
+  'circuit_breaker',
+  'policy_loosened',
+  'paused',
+  'foreign_job',
+];
+
+export function readStoredAutoDrop(stored: unknown): PlacementAutoDrop | null {
+  let parsed: unknown = stored;
+  if (typeof stored === 'string') {
+    try {
+      parsed = JSON.parse(stored);
+    } catch {
+      return null;
+    }
+  }
+  const value = parsed as Partial<PlacementAutoDrop> | null;
+  if (
+    !DROP_REASONS.includes(value?.reason as PlacementModeChangeReason) ||
+    typeof value?.detail !== 'string' ||
+    typeof value.at !== 'number'
+  ) {
+    return null;
+  }
+  return { reason: value.reason as PlacementModeChangeReason, detail: value.detail, at: value.at };
+}
+
 export function autoBudgetOf(
   settings: Pick<PlacementSettings, 'maxMigrationsPerHour' | 'maxBytesPerHour'>,
 ): { maxMigrationsPerHour: number; maxBytesPerHour: number } {
@@ -200,4 +233,71 @@ export function autoBudgetOf(
     maxMigrationsPerHour: Math.max(1, Math.floor(settings.maxMigrationsPerHour / 2)),
     maxBytesPerHour: Math.floor(settings.maxBytesPerHour / 2),
   };
+}
+
+const MINUTES_PER_WEEK = 7 * MINUTES_PER_DAY;
+
+type LooseningRule<K extends keyof PlacementSettings> = (
+  before: PlacementSettings[K],
+  after: PlacementSettings[K],
+) => boolean;
+
+const lowered: LooseningRule<keyof PlacementSettings> = (before, after) =>
+  (after as number) < (before as number);
+const raised: LooseningRule<keyof PlacementSettings> = (before, after) =>
+  (after as number) > (before as number);
+const entryRemoved: LooseningRule<keyof PlacementSettings> = (before, after) => {
+  const kept = new Set<unknown>(after as unknown[]);
+  return (before as unknown[]).some((entry) => !kept.has(entry));
+};
+
+function minutesCovered(windows: readonly PlacementMaintenanceWindow[]): Set<number> {
+  const covered = new Set<number>();
+  for (const window of windows) {
+    const [hours, minutes] = window.start.split(':').map(Number);
+    for (const day of window.days) {
+      const start = day * MINUTES_PER_DAY + hours * 60 + minutes;
+      for (let minute = 0; minute < window.durationMinutes; minute += 1) {
+        covered.add((start + minute) % MINUTES_PER_WEEK);
+      }
+    }
+  }
+  return covered;
+}
+
+const windowsWidened: LooseningRule<'maintenanceWindows'> = (before, after) => {
+  if (before.length === 0) return false;
+  if (after.length === 0) return true;
+  const allowed = minutesCovered(before);
+  return [...minutesCovered(after)].some((minute) => !allowed.has(minute));
+};
+
+const LOOSENING_RULES: { [K in keyof PlacementSettings]: LooseningRule<K> | null } = {
+  triggerRatio: lowered,
+  maxCpuShare: (before, after) => after !== null && (before === null || after < before),
+  maxNetworkShare: null,
+  nodeCpuLimitUsecPerSecond: raised,
+  resolveRatio: raised,
+  sustainMinutes: lowered,
+  slotCooldownDays: lowered,
+  noReturnDays: lowered,
+  maxMigrationsPerHour: raised,
+  maxBytesPerHour: raised,
+  maintenanceWindows: windowsWidened,
+  excludedShardIds: entryRemoved,
+  excludedSlots: entryRemoved,
+  abortLatencyMs: raised,
+  verifyMinutes: lowered,
+  verifyTolerance: lowered,
+  autoRollback: (before, after) => before && !after,
+};
+
+export function placementLoosens(
+  before: PlacementSettings,
+  after: PlacementSettings,
+): (keyof PlacementSettings)[] {
+  return (Object.keys(LOOSENING_RULES) as (keyof PlacementSettings)[]).filter((field) => {
+    const rule = LOOSENING_RULES[field] as LooseningRule<typeof field> | null;
+    return rule !== null && rule(before[field], after[field]);
+  });
 }

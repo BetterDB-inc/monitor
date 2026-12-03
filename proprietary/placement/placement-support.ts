@@ -105,13 +105,18 @@ const listed = (addresses: readonly string[]) => addresses.join(', ');
 
 function serverIssue(primaries: readonly PlacementPrimaryFacts[] | null): PlacementSupportIssue | null {
   if (primaries === null || primaries.length === 0) {
-    return { reason: 'server_version', detail: 'The server versions of the primaries could not be read.' };
+    return {
+      reason: 'server_version',
+      detail: 'The server versions of the primaries could not be read.',
+      unread: true,
+    };
   }
   const unread = primaries.filter((primary) => primary.server === null);
   if (unread.length > 0) {
     return {
       reason: 'server_version',
       detail: `The server version could not be read on ${listed(unread.map((p) => p.address))}.`,
+      unread: true,
     };
   }
   const servers = primaries.map((primary) => primary.server as ShardServer);
@@ -146,6 +151,7 @@ function commandIssue(primaries: readonly PlacementPrimaryFacts[] | null): Place
     detail: `CLUSTER MIGRATESLOTS is renamed, disabled or could not be checked on ${listed(
       missing.map((p) => p.address),
     )}.`,
+    ...(missing.every((primary) => primary.migrateSlotsCommand === null) ? { unread: true } : {}),
   };
 }
 

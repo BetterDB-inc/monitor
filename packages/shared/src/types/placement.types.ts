@@ -96,6 +96,20 @@ export interface PlacementPolicy {
   invalid?: PlacementPolicyInvalid;
   pausedAt?: number;
   autoOptIn?: PlacementAutoOptIn;
+  autoDrop?: PlacementAutoDrop;
+}
+
+export interface PlacementAutoDrop {
+  reason: PlacementModeChangeReason;
+  detail: string;
+  at: number;
+}
+
+export interface PlacementAutoDropWrite {
+  connectionId: string;
+  optInAt: number;
+  drop: PlacementAutoDrop;
+  updatedAt: number;
 }
 
 export interface PlacementAutoOptIn {
@@ -156,6 +170,7 @@ export interface PlacementSupportIssue {
   reason: PlacementSupportReason;
   detail: string;
   provider?: string;
+  unread?: boolean;
 }
 
 export interface PlacementModeSupport {
@@ -225,6 +240,7 @@ export interface PlacementStatus {
   policyInvalid: PlacementPolicyInvalid | null;
   pausedAt: number | null;
   autoOptIn: PlacementAutoOptIn | null;
+  autoDrop: PlacementAutoDrop | null;
   recommendations: PlacementRecommendation[];
 }
 

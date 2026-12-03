@@ -6,6 +6,7 @@ import {
   type PlacementPolicyInvalid,
   type PlacementSettings,
   type PlacementStatus,
+  type PlacementSupportReason,
 } from '@betterdb/shared';
 import { useState } from 'react';
 import { useCanMutate } from '../../hooks/useCanMutate';
@@ -89,6 +90,14 @@ function ModeSelector({
 
 function AutoState({ status }: { status: PlacementStatus }) {
   const optIn = status.autoOptIn;
+  const drop = status.autoDrop;
+  if (status.mode !== 'auto' && drop) {
+    return (
+      <p className="text-yellow-600 dark:text-yellow-500">
+        {`Auto dropped to Approve at ${clockTime(drop.at)}: ${drop.detail}`}
+      </p>
+    );
+  }
   if (status.mode === 'auto' && optIn) {
     return (
       <p className="text-muted-foreground">
@@ -167,11 +176,14 @@ function EffectiveMode({ status }: { status: PlacementStatus }) {
   );
 }
 
+const AUTO_ONLY: readonly PlacementSupportReason[] = ['tier', 'auto_flag_off'];
+
 function Support({ status }: { status: PlacementStatus }) {
-  if (status.support.issues.length === 0) return null;
+  const issues = status.support.issues.filter((issue) => !AUTO_ONLY.includes(issue.reason));
+  if (issues.length === 0) return null;
   return (
     <ul aria-label="What limits placement" className="list-disc pl-5 text-muted-foreground">
-      {status.support.issues.map((issue) => (
+      {issues.map((issue) => (
         <li key={issue.reason}>{issue.detail}</li>
       ))}
     </ul>
@@ -444,6 +456,7 @@ function ClusterPlacementCard({ connectionId }: { connectionId: string | undefin
                 onOpenChange={setPolicyOpen}
                 settings={status.settings}
                 version={status.policyVersion}
+                autoOn={status.mode === 'auto'}
                 onSave={savePolicy}
               />
             </>

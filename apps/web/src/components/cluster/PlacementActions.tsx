@@ -646,7 +646,7 @@ export function PlacementActions({
   });
   return (
     <div className="space-y-3">
-      <PauseControl connectionId={connectionId} pausedAt={pausedAt} canPause={approving} />
+      <PauseControl connectionId={connectionId} pausedAt={pausedAt} canPause={approving || mode === 'auto'} />
       {approving && !canMutate && (
         <p className="text-muted-foreground">
           Only an admin can approve, reject, cancel, roll back or pause slot moves.
