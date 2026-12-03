@@ -108,6 +108,7 @@ const sample: ShardLoadSample = {
 };
 
 interface Setup {
+  storage?: MemoryAdapter;
   configs?: Record<string, Partial<DatabaseConnectionConfig>>;
   clusterEnabled?: boolean;
   env?: Record<string, string>;
@@ -118,8 +119,8 @@ interface Setup {
 }
 
 async function setup(options: Setup = {}) {
-  const storage = new MemoryAdapter();
-  await storage.initialize();
+  const storage = options.storage ?? new MemoryAdapter();
+  if (!options.storage) await storage.initialize();
   const configs: Record<string, Partial<DatabaseConnectionConfig>> = options.configs ?? {
     seed: { id: 'seed', host: '10.0.0.1', port: 7001 },
   };
@@ -1133,7 +1134,12 @@ describe('PlacementService', () => {
         port: 7001,
       });
       expect(optIn?.at).toBeGreaterThanOrEqual(before);
-      expect(status).toMatchObject({ mode: 'auto', effectiveMode: 'auto', autoOptIn: optIn });
+      expect(status).toMatchObject({
+        mode: 'auto',
+        effectiveMode: 'auto',
+        autoOptIn: optIn,
+        autoDrop: null,
+      });
     });
 
     it('sends placement.mode.changed with reason admin', async () => {
@@ -1174,6 +1180,188 @@ describe('PlacementService', () => {
       await service.setMode('seed', 'recommend', admin);
 
       expect(webhooks.dispatchPlacementModeChanged).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('dropping Auto', () => {
+    const admin = { userId: 'u1', email: 'u1@example.com', via: 'session' as const, tokenId: null };
+    const optedIn = async (options: Setup = {}) => {
+      const t = await setup(options);
+      await t.service.setMode('seed', 'auto', admin, 'seed');
+      t.webhooks.dispatchPlacementModeChanged.mockClear();
+      t.activity.record.mockClear();
+      return t;
+    };
+    const tickOf = (runner: Awaited<ReturnType<typeof setup>>['runner']) =>
+      (runner.setProposer.mock.calls as unknown as Array<[() => Promise<void>]>)[0][0];
+    const badMove = (storage: MemoryAdapter, id: string, createdAt: number) =>
+      storage.createPlacementAction(
+        {
+          id,
+          connectionId: 'seed',
+          clusterNodes: ['a', 'b'],
+          kind: 'spread',
+          state: 'ineffective',
+          modeAtCreation: 'auto',
+          plan: {
+            sourceShardId: 'a',
+            moves: [
+              {
+                targetShardId: 'b',
+                targetAddr: 'b:7000',
+                ranges: [[0, 10]],
+                slotCount: 11,
+                keyCount: 100,
+                cpuUsecPerSecond: 1000,
+              },
+            ],
+          } as unknown as RebalancePlan,
+          settingsSnapshot: { ...DEFAULT_PLACEMENT_SETTINGS },
+          policyVersion: 0,
+          gateDecisions: [],
+          approvedBy: null,
+          proposedBy: null,
+          loadBefore: null,
+          loadProjected: null,
+          loadMeasured: null,
+          verdict: { verdict: 'ineffective' },
+          sourceShardId: 'a',
+          rollbackOf: null,
+          rolledBackBy: null,
+          createdAt,
+          approvedAt: createdAt,
+          startedAt: createdAt,
+          endedAt: createdAt + 1,
+          verifiedAt: createdAt + 1,
+          anomalyEventIds: [],
+          message: null,
+        },
+        [],
+      );
+
+    it('drops Auto to Approve when a saved policy loosens a rule', async () => {
+      const { service, storage, webhooks, activity } = await optedIn();
+
+      const saved = await service.setSettings(
+        'seed',
+        { ...DEFAULT_PLACEMENT_SETTINGS, maxMigrationsPerHour: 6, triggerRatio: 2.5 },
+        0,
+      );
+
+      expect(saved).toMatchObject({
+        mode: 'approve',
+        autoOptIn: null,
+        autoDrop: {
+          reason: 'policy_loosened',
+          detail: 'The saved policy loosens maxMigrationsPerHour.',
+        },
+      });
+      expect((await storage.getPlacementPolicy('seed'))?.settings.maxMigrationsPerHour).toBe(6);
+      expect(webhooks.dispatchPlacementModeChanged).toHaveBeenCalledWith(
+        expect.objectContaining({
+          from: 'auto',
+          to: 'approve',
+          reason: 'policy_loosened',
+          actor: { via: 'system', userId: 'system:placement', email: 'placement-autopilot' },
+          detail: 'The saved policy loosens maxMigrationsPerHour.',
+        }),
+      );
+      expect(activity.record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'placement.mode.dropped',
+          connectionId: 'seed',
+          details: {
+            from: 'auto',
+            to: 'approve',
+            reason: 'policy_loosened',
+            detail: 'The saved policy loosens maxMigrationsPerHour.',
+          },
+        }),
+      );
+    });
+
+    it('keeps Auto when a saved policy only tightens', async () => {
+      const { service, webhooks } = await optedIn();
+
+      const saved = await service.setSettings(
+        'seed',
+        { ...DEFAULT_PLACEMENT_SETTINGS, maxMigrationsPerHour: 2, triggerRatio: 2.5 },
+        0,
+      );
+
+      expect(saved).toMatchObject({ mode: 'auto', autoDrop: null });
+      expect(saved.autoOptIn).not.toBeNull();
+      expect(webhooks.dispatchPlacementModeChanged).not.toHaveBeenCalled();
+    });
+
+    it('drops when the connection host changes', async () => {
+      const { service, configs, webhooks } = await optedIn();
+      configs.seed = { ...configs.seed, host: '10.0.0.9' };
+
+      const status = await service.getStatus('seed');
+
+      expect(status).toMatchObject({
+        mode: 'approve',
+        autoOptIn: null,
+        autoDrop: {
+          reason: 'host_changed',
+          detail: 'The connection moved from 10.0.0.1:7001 to 10.0.0.9:7001.',
+        },
+      });
+      expect(webhooks.dispatchPlacementModeChanged).toHaveBeenCalledTimes(1);
+    });
+
+    it('drops when the licence lapses to Pro', async () => {
+      const t = await optedIn();
+      const lapsed = await setup({ storage: t.storage, enterprise: false });
+
+      expect(await lapsed.service.getStatus('seed')).toMatchObject({
+        mode: 'approve',
+        autoDrop: {
+          reason: 'unsupported',
+          detail: 'Auto is no longer supported: Auto needs an Enterprise licence.',
+        },
+      });
+    });
+
+    it('drops on the tick without a status read, after two bad Auto moves', async () => {
+      const { storage, runner, webhooks } = await optedIn();
+      const optIn = (await storage.getPlacementPolicy('seed'))!.autoOptIn!;
+      await badMove(storage, 'm1', optIn.at + 1);
+      await badMove(storage, 'm2', optIn.at + 2);
+
+      await tickOf(runner)();
+
+      expect((await storage.getPlacementPolicy('seed'))?.autoDrop?.reason).toBe('circuit_breaker');
+      expect(webhooks.dispatchPlacementModeChanged).toHaveBeenCalledWith(
+        expect.objectContaining({ reason: 'circuit_breaker' }),
+      );
+    });
+
+    it('two services drop once', async () => {
+      const first = await optedIn();
+      const second = await setup({ storage: first.storage, configs: first.configs });
+      first.configs.seed = { ...first.configs.seed, port: 7002 };
+
+      await Promise.all([first.service.getStatus('seed'), second.service.getStatus('seed')]);
+
+      const sent =
+        first.webhooks.dispatchPlacementModeChanged.mock.calls.length +
+        second.webhooks.dispatchPlacementModeChanged.mock.calls.length;
+      const recorded = [...first.activity.record.mock.calls, ...second.activity.record.mock.calls]
+        .map((call) => ((call as unknown[])[0] as { action: string }).action)
+        .filter((action) => action === 'placement.mode.dropped');
+      expect(sent).toBe(1);
+      expect(recorded).toHaveLength(1);
+      expect((await first.storage.getPlacementPolicy('seed'))?.mode).toBe('approve');
+    });
+
+    it('shows the last drop until an admin picks a mode again', async () => {
+      const { service, configs } = await optedIn();
+      configs.seed = { ...configs.seed, host: '10.0.0.9' };
+      await service.getStatus('seed');
+
+      expect((await service.setMode('seed', 'recommend', admin)).autoDrop).toBeNull();
     });
   });
 

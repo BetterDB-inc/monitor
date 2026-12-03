@@ -237,6 +237,7 @@ export interface PlacementStatus {
   policyInvalid: PlacementPolicyInvalid | null;
   pausedAt: number | null;
   autoOptIn: PlacementAutoOptIn | null;
+  autoDrop: PlacementAutoDrop | null;
   recommendations: PlacementRecommendation[];
 }
 

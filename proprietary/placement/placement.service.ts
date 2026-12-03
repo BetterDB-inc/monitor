@@ -19,6 +19,7 @@ import {
   PLACEMENT_DEFAULT_MODE,
   PLACEMENT_MODES,
   PLACEMENT_SETTABLE_MODES,
+  placementLoosens,
   excludedShardNodeIds,
   validatePlacementSettings,
   type PlacementAction,
@@ -77,6 +78,8 @@ import type {
 } from './placement-runner';
 import { PLACEMENT_HTTP_STATUS } from './placement-http';
 import { PlacementProposer } from './placement-proposer';
+import { autoDropReason, type AutoDrop } from './placement-auto';
+import { SYSTEM_PLACEMENT_ACTOR } from './placement-actor';
 import {
   isAclRefusal,
   judgePlacementSupport,
@@ -353,7 +356,104 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       proposed: (action) => this.anomaly.placementActionProposed(action.connectionId, action),
       warn: (message) => this.logger.warn(message),
     });
-    return () => proposer.tick();
+    return async () => {
+      await this.checkAutoClusters();
+      await proposer.tick();
+    };
+  }
+
+  private async checkAutoClusters(): Promise<void> {
+    let policies: PlacementPolicy[];
+    try {
+      policies = await this.storage.listPlacementPolicies();
+    } catch (err) {
+      this.logger.warn(
+        `Could not read the placement policies to check Auto: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return;
+    }
+    for (const policy of policies) {
+      if (policy.mode !== 'auto' || !this.registry.getConfig(policy.connectionId)) continue;
+      try {
+        await this.checkAuto(policy.connectionId, policy);
+      } catch (err) {
+        this.logger.warn(
+          `Could not check Auto on ${policy.connectionId}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+  }
+
+  private async checkAuto(
+    seedId: string,
+    policy: PlacementPolicy | null,
+  ): Promise<PlacementPolicy | null> {
+    const optIn = policy?.autoOptIn;
+    const config = this.registry.getConfig(seedId);
+    if (policy?.mode !== 'auto' || !optIn || !config) return policy;
+    const now = Date.now();
+    const support = await this.support(seedId);
+    const auto = support.modes.auto;
+    const issue = support.issues.find((each) => each.reason === auto.blockedBy);
+    const drop = autoDropReason({
+      optIn,
+      host: config.host,
+      port: config.port,
+      autoBlockedBy:
+        auto.available || !auto.blockedBy
+          ? null
+          : { reason: auto.blockedBy, detail: issue?.detail ?? auto.blockedBy },
+      recent: (await this.recentActionsOf(seedId, now)) ?? [],
+      now,
+    });
+    if (!drop) return policy;
+    return (await this.dropAuto(seedId, optIn.at, drop)) ?? this.readPolicy(seedId);
+  }
+
+  private async dropAuto(
+    seedId: string,
+    optInAt: number,
+    drop: AutoDrop,
+  ): Promise<PlacementPolicy | null> {
+    const now = Date.now();
+    const saved = await this.storage.dropPlacementAuto({
+      connectionId: seedId,
+      optInAt,
+      drop: { ...drop, at: now },
+      updatedAt: now,
+    });
+    if (!saved) return null;
+    this.advancePolicy(seedId);
+    this.policyCache.set(seedId, { at: now, policy: saved });
+    this.logger.warn(`Auto on ${seedId} dropped to Approve: ${drop.detail}`);
+    this.activity
+      ?.record({
+        actor: SYSTEM_PLACEMENT_ACTOR,
+        action: 'placement.mode.dropped',
+        statusCode: 200,
+        ip: '',
+        connectionId: seedId,
+        targetType: 'connection',
+        targetId: seedId,
+        details: { from: 'auto', to: 'approve', reason: drop.reason, detail: drop.detail },
+      })
+      .catch((err: unknown) => {
+        this.logger.warn(
+          `Could not record placement.mode.dropped: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
+    this.modeChanged(seedId, {
+      from: 'auto',
+      to: 'approve',
+      reason: drop.reason,
+      actor: {
+        via: SYSTEM_PLACEMENT_ACTOR.via,
+        userId: SYSTEM_PLACEMENT_ACTOR.userId,
+        email: SYSTEM_PLACEMENT_ACTOR.email,
+      },
+      detail: drop.detail,
+    });
+    return saved;
   }
 
   onModuleDestroy(): void {
@@ -425,7 +525,10 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
 
   async getStatus(connectionId: string): Promise<PlacementStatus> {
     const seedId = this.seedOf(connectionId);
-    return this.statusOf(seedId, this.readPolicy(seedId));
+    return this.statusOf(
+      seedId,
+      this.readPolicy(seedId).then((policy) => this.checkAuto(seedId, policy)),
+    );
   }
 
   private async statusOf(
@@ -454,6 +557,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       policyInvalid: invalid,
       pausedAt: policy?.pausedAt ?? null,
       autoOptIn: policy?.autoOptIn ?? null,
+      autoDrop: policy?.autoDrop ?? null,
       recommendations,
     };
   }
@@ -492,16 +596,27 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       version,
     );
     if (!saved) throw new PlacementPolicyConflictError();
+    const loosened =
+      current?.mode === 'auto' && current.autoOptIn && current.version === version
+        ? placementLoosens(settingsReadOf(current).settings, saved.settings)
+        : [];
+    const policy =
+      loosened.length > 0 && current?.autoOptIn
+        ? ((await this.dropAuto(seedId, current.autoOptIn.at, {
+            reason: 'policy_loosened',
+            detail: `The saved policy loosens ${loosened.join(', ')}.`,
+          })) ?? (await this.storage.getPlacementPolicy(seedId)) ?? saved)
+        : saved;
     if (expansion.problem !== null) {
       this.logger.warn(
         `The placement policy of ${seedId} was saved with the excluded shards as typed: the other nodes of each shard were not added (${expansion.problem}).`,
       );
     }
     this.advancePolicy(seedId);
-    this.policyCache.set(seedId, { at: Date.now(), policy: saved });
-    this.applyTriggerSettings(seedId, saved.settings);
+    this.policyCache.set(seedId, { at: Date.now(), policy });
+    this.applyTriggerSettings(seedId, policy.settings);
     return {
-      ...(await this.statusOf(seedId, saved)),
+      ...(await this.statusOf(seedId, policy)),
       exclusionsExpanded: expansion.problem === null,
       exclusionsExpandProblem: expansion.problem,
     };
@@ -1136,6 +1251,11 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async quarantinedOf(seedId: string, now: number): Promise<string[] | null> {
+    const actions = await this.recentActionsOf(seedId, now);
+    return actions === null ? null : quarantinedShardIds(actions, now);
+  }
+
+  private async recentActionsOf(seedId: string, now: number): Promise<PlacementAction[] | null> {
     const revision = this.runner.revisionOf(seedId);
     const cached = this.recentActions.get(seedId);
     const recent =
@@ -1148,7 +1268,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       if (this.recentActions.get(seedId) === recent) this.recentActions.delete(seedId);
       return null;
     }
-    return quarantinedShardIds(actions, now);
+    return actions;
   }
 
   private async readRecentActions(seedId: string, now: number): Promise<PlacementAction[] | null> {
