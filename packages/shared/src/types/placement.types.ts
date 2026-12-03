@@ -170,6 +170,7 @@ export interface PlacementSupportIssue {
   reason: PlacementSupportReason;
   detail: string;
   provider?: string;
+  unread?: boolean;
 }
 
 export interface PlacementModeSupport {

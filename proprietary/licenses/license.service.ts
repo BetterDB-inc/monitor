@@ -38,6 +38,8 @@ interface CachedEntitlement {
  */
 export class UnsignedEntitlementError extends Error {}
 
+export const LICENSE_VALIDATION_FAILED = 'Validation failed';
+
 @Injectable()
 export class LicenseService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(LicenseService.name);
@@ -404,7 +406,7 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
       this.logger.warn(`License validation failed: ${(error as Error).message}, remaining in Community tier`);
       this.isValidated = true;
       this.logger.log('License validation complete (fallback), isValidated=true');
-      return this.getCommunityEntitlement('Validation failed');
+      return this.getCommunityEntitlement(LICENSE_VALIDATION_FAILED);
     }
   }
 
@@ -534,7 +536,7 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
       // Downgrade to community — and UPDATE the cache/source so the read-path
       // getters (hasFeature/getLicenseTier/getLicenseInfo) reflect it. Leaving
       // the old paid cache here would serve paid features indefinitely.
-      const community = this.getCommunityEntitlement('Validation failed');
+      const community = this.getCommunityEntitlement(LICENSE_VALIDATION_FAILED);
       this.cache = { response: community, cachedAt: Date.now() };
       this.source = 'community';
       this.verifiedClaims = null;

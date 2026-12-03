@@ -182,6 +182,40 @@ describe('judgePlacementSupport', () => {
     expect(verdict.issues.map((issue) => issue.reason)).toEqual(['command_unavailable']);
   });
 
+  it('marks the reasons that come from a read that failed as unread', () => {
+    const unreadOf = (f: PlacementSupportFacts) => judgePlacementSupport(f).issues[0].unread;
+    expect(unreadOf(facts({ primaries: null }))).toBe(true);
+    expect(
+      unreadOf(facts({ primaries: [{ address: 'a:1', server: null, migrateSlotsCommand: null }] })),
+    ).toBe(true);
+    expect(
+      unreadOf(facts({ primaries: [{ address: 'a:1', server: valkey9, migrateSlotsCommand: null }] })),
+    ).toBe(true);
+  });
+
+  it('leaves a refused or missing command and an old server as lasting', () => {
+    const unreadOf = (f: PlacementSupportFacts) => judgePlacementSupport(f).issues[0].unread;
+    expect(
+      unreadOf(
+        facts({
+          primaries: [
+            { address: 'a:1', server: valkey9, migrateSlotsCommand: false },
+            { address: 'b:1', server: valkey9, migrateSlotsCommand: null },
+          ],
+        }),
+      ),
+    ).toBeUndefined();
+    expect(
+      unreadOf(
+        facts({
+          primaries: [
+            { address: 'a:1', server: { dbType: 'valkey' as const, version: '8.1.0' }, migrateSlotsCommand: true },
+          ],
+        }),
+      ),
+    ).toBeUndefined();
+  });
+
   it('blocks Approve and Auto on acl and on the slot migration flag', () => {
     expect(blockedBy(facts({ aclDenied: true }))).toMatchObject({ recommend: null, approve: 'acl', auto: 'acl' });
     expect(blockedBy(facts({ slotMigrationFlag: false }))).toMatchObject({

@@ -116,6 +116,8 @@ interface Setup {
   cloud?: boolean;
   primaries?: PlacementPrimaryRead[] | null;
   enterprise?: boolean;
+  licenceValidated?: boolean;
+  licenceError?: string;
 }
 
 async function setup(options: Setup = {}) {
@@ -180,7 +182,11 @@ async function setup(options: Setup = {}) {
     STORAGE_TYPE: 'sqlite',
     ...options.env,
   };
-  const license = { hasFeature: jest.fn(() => options.enterprise !== false) };
+  const license = {
+    hasFeature: jest.fn(() => options.enterprise !== false),
+    isValidationComplete: jest.fn(() => options.licenceValidated !== false),
+    getLicenseInfo: jest.fn(() => ({ error: options.licenceError })),
+  };
   const webhooks = { dispatchPlacementModeChanged: jest.fn(async () => {}) };
   const config = { get: jest.fn((key: string) => env[key as keyof typeof env]) };
   const prometheus = { collectsClusterSlotStats: jest.fn(() => true), shardLoadStalenessMs: 90_000 };
@@ -228,6 +234,7 @@ async function setup(options: Setup = {}) {
     runner,
     activity,
     webhooks,
+    license,
     prometheus,
     shardLoad,
     clusterMetrics,
@@ -1322,6 +1329,61 @@ describe('PlacementService', () => {
           detail: 'Auto is no longer supported: Auto needs an Enterprise licence.',
         },
       });
+    });
+
+    it('keeps Auto after a restart until the licence is validated, then drops without the feature', async () => {
+      const t = await optedIn();
+      const restarted = await setup({
+        storage: t.storage,
+        enterprise: false,
+        licenceValidated: false,
+      });
+
+      expect(await restarted.service.getStatus('seed')).toMatchObject({ mode: 'auto', autoDrop: null });
+      expect(restarted.webhooks.dispatchPlacementModeChanged).not.toHaveBeenCalled();
+
+      restarted.license.isValidationComplete.mockReturnValue(true);
+      await (restarted.runner.setProposer.mock.calls as unknown as Array<[() => Promise<void>]>)[0][0]();
+
+      expect((await t.storage.getPlacementPolicy('seed'))?.autoDrop?.reason).toBe('unsupported');
+    });
+
+    it('keeps Auto when the licence check failed and fell back to Community', async () => {
+      const t = await optedIn();
+      const fallback = await setup({
+        storage: t.storage,
+        enterprise: false,
+        licenceError: 'Validation failed',
+      });
+
+      expect(await fallback.service.getStatus('seed')).toMatchObject({ mode: 'auto' });
+    });
+
+    it('drops Auto before a loosening save, so a save that fails leaves Auto off', async () => {
+      const { service, storage, webhooks } = await optedIn();
+      jest.spyOn(storage, 'savePlacementSettings').mockRejectedValue(new Error('disk full'));
+
+      await expect(
+        service.setSettings('seed', { ...DEFAULT_PLACEMENT_SETTINGS, maxMigrationsPerHour: 6 }, 0),
+      ).rejects.toThrow('disk full');
+
+      expect(await storage.getPlacementPolicy('seed')).toMatchObject({
+        mode: 'approve',
+        autoDrop: { reason: 'policy_loosened' },
+      });
+      expect(webhooks.dispatchPlacementModeChanged).toHaveBeenCalledWith(
+        expect.objectContaining({ reason: 'policy_loosened' }),
+      );
+    });
+
+    it('keeps Auto when a loosening save is at a version that is no longer stored', async () => {
+      const { service, storage } = await optedIn();
+
+      await expect(
+        service.setSettings('seed', { ...DEFAULT_PLACEMENT_SETTINGS, maxMigrationsPerHour: 6 }, 7),
+      ).rejects.toBeInstanceOf(PlacementPolicyConflictError);
+
+      expect((await storage.getPlacementPolicy('seed'))?.mode).toBe('auto');
     });
 
     it('drops on the tick without a status read, after two bad Auto moves', async () => {

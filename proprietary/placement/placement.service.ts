@@ -8,7 +8,7 @@ import {
   Optional,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { LicenseService } from '@proprietary/licenses/license.service';
+import { LICENSE_VALIDATION_FAILED, LicenseService } from '@proprietary/licenses/license.service';
 import {
   DEFAULT_PLACEMENT_SETTINGS,
   Feature,
@@ -393,21 +393,25 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     if (policy?.mode !== 'auto' || !optIn || !config) return policy;
     const now = Date.now();
     const support = await this.support(seedId);
-    const auto = support.modes.auto;
-    const issue = support.issues.find((each) => each.reason === auto.blockedBy);
     const drop = autoDropReason({
       optIn,
       host: config.host,
       port: config.port,
-      autoBlockedBy:
-        auto.available || !auto.blockedBy
-          ? null
-          : { reason: auto.blockedBy, detail: issue?.detail ?? auto.blockedBy },
+      issues: support.issues,
+      licenceSettled: this.licenceSettled(),
       recent: (await this.recentActionsOf(seedId, now)) ?? [],
       now,
     });
     if (!drop) return policy;
     return (await this.dropAuto(seedId, optIn.at, drop)) ?? this.readPolicy(seedId);
+  }
+
+  private licenceSettled(): boolean {
+    if (!this.license) return true;
+    return (
+      this.license.isValidationComplete() &&
+      this.license.getLicenseInfo().error !== LICENSE_VALIDATION_FAILED
+    );
   }
 
   private async dropAuto(
@@ -586,37 +590,37 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     const seedId = this.seedOf(connectionId);
     const current = await this.storage.getPlacementPolicy(seedId);
     const expansion = await this.withShardNodes(seedId, validated.settings);
+    const loosened =
+      current?.mode === 'auto' && current.autoOptIn && current.version === version
+        ? placementLoosens(settingsReadOf(current).settings, expansion.settings)
+        : [];
+    const dropped =
+      loosened.length > 0 && current?.autoOptIn
+        ? await this.dropAuto(seedId, current.autoOptIn.at, {
+            reason: 'policy_loosened',
+            detail: `The saved policy loosens ${loosened.join(', ')}.`,
+          })
+        : null;
     const saved = await this.storage.savePlacementSettings(
       {
         connectionId: seedId,
         settings: expansion.settings,
         updatedAt: Date.now(),
-        modeIfNew: this.modeOf(current, seedId),
+        modeIfNew: this.modeOf(dropped ?? current, seedId),
       },
       version,
     );
     if (!saved) throw new PlacementPolicyConflictError();
-    const loosened =
-      current?.mode === 'auto' && current.autoOptIn && current.version === version
-        ? placementLoosens(settingsReadOf(current).settings, saved.settings)
-        : [];
-    const policy =
-      loosened.length > 0 && current?.autoOptIn
-        ? ((await this.dropAuto(seedId, current.autoOptIn.at, {
-            reason: 'policy_loosened',
-            detail: `The saved policy loosens ${loosened.join(', ')}.`,
-          })) ?? (await this.storage.getPlacementPolicy(seedId)) ?? saved)
-        : saved;
     if (expansion.problem !== null) {
       this.logger.warn(
         `The placement policy of ${seedId} was saved with the excluded shards as typed: the other nodes of each shard were not added (${expansion.problem}).`,
       );
     }
     this.advancePolicy(seedId);
-    this.policyCache.set(seedId, { at: Date.now(), policy });
-    this.applyTriggerSettings(seedId, policy.settings);
+    this.policyCache.set(seedId, { at: Date.now(), policy: saved });
+    this.applyTriggerSettings(seedId, saved.settings);
     return {
-      ...(await this.statusOf(seedId, policy)),
+      ...(await this.statusOf(seedId, saved)),
       exclusionsExpanded: expansion.problem === null,
       exclusionsExpandProblem: expansion.problem,
     };
