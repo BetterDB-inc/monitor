@@ -60,7 +60,6 @@ const input = (overrides: Partial<AutoDropInput> = {}): AutoDropInput => ({
   host: '10.0.0.1',
   port: 6379,
   issues: [],
-  licenceSettled: true,
   recent: [],
   now: NOW,
   ...overrides,
@@ -83,23 +82,13 @@ describe('autoDropReason', () => {
     expect(autoDropReason(input({ port: 6380 }))?.reason).toBe('host_changed');
   });
 
-  it('drops when Auto turns unsupported', () => {
-    expect(
-      autoDropReason(
-        input({ issues: [{ reason: 'tier', detail: 'Auto needs an Enterprise licence.' }] }),
-      ),
-    ).toEqual({
-      reason: 'unsupported',
-      detail: 'Auto is no longer supported: Auto needs an Enterprise licence.',
-    });
-  });
-
-  it('keeps Auto on the tier reason until the licence has been validated', () => {
-    const tier = { reason: 'tier' as const, detail: 'Auto needs an Enterprise licence.' };
-    expect(autoDropReason(input({ issues: [tier], licenceSettled: false }))).toBeNull();
-    expect(autoDropReason(input({ issues: [tier], licenceSettled: true }))?.reason).toBe(
-      'unsupported',
-    );
+  it.each([
+    ['tier', 'Auto needs an Enterprise licence.'],
+    ['auto_flag_off', 'Auto is off on this install (BETTERDB_PLACEMENT_AUTO).'],
+    ['flag_off', 'Running slot moves is off on this install (BETTERDB_SLOT_MIGRATION).'],
+    ['no_sign_in', 'Auto needs a signed-in admin; this install runs without sign-in.'],
+  ] as const)('keeps the shared opt-in on what only this monitor lacks: %s', (reason, detail) => {
+    expect(autoDropReason(input({ issues: [{ reason, detail }] }))).toBeNull();
   });
 
   it.each([
@@ -121,10 +110,7 @@ describe('autoDropReason', () => {
     ['server_version', 'A primary runs Valkey 8.1.'],
     ['command_unavailable', 'CLUSTER MIGRATESLOTS is renamed.'],
     ['acl', 'NOPERM.'],
-    ['flag_off', 'Off.'],
     ['memory_storage', 'Memory.'],
-    ['no_sign_in', 'No sign-in.'],
-    ['auto_flag_off', 'Auto off.'],
     ['provider_managed', 'Managed.'],
     ['not_cluster', 'Not a cluster.'],
     ['per_node_connections', 'Per node.'],
@@ -143,11 +129,11 @@ describe('autoDropReason', () => {
         input({
           issues: [
             { reason: 'slot_stats_off', detail: 'Per-slot load is not collected.' },
-            { reason: 'flag_off', detail: 'Off.' },
+            { reason: 'acl', detail: 'NOPERM.' },
           ],
         }),
       )?.detail,
-    ).toBe('Auto is no longer supported: Off.');
+    ).toBe('Auto is no longer supported: NOPERM.');
   });
 
   it('drops after 2 rolled-back or ineffective actions in 24 h', () => {

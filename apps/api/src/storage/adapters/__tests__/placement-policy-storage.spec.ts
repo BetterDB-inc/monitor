@@ -249,7 +249,10 @@ describe.each([
         updatedAt: 4_000,
         modeIfNew: 'recommend',
       }),
-    ).toEqual({ ...stored('conn-a', 'approve', 4_000, tighter, 1), pausedAt: 4_000 });
+    ).toEqual({
+      policy: { ...stored('conn-a', 'approve', 4_000, tighter, 1), pausedAt: 4_000 },
+      replacedPausedAt: null,
+    });
     expect(await storage.getPlacementPolicy('conn-a')).toEqual({
       ...stored('conn-a', 'approve', 4_000, tighter, 1),
       pausedAt: 4_000,
@@ -392,6 +395,25 @@ describe.each([
     expect((await storage.getPlacementPolicy('conn-a'))?.autoDrop).toBeUndefined();
   });
 
+  it('keeps the first pause time and names the pause each save replaced', async () => {
+    const pause = (pausedAt: number | null, at: number) =>
+      storage.savePlacementPause({
+        connectionId: 'conn-p',
+        pausedAt,
+        updatedAt: at,
+        modeIfNew: 'approve',
+      });
+
+    expect((await pause(1_000, 1_000)).replacedPausedAt).toBeNull();
+    expect(await pause(2_000, 2_000)).toMatchObject({
+      policy: { pausedAt: 1_000 },
+      replacedPausedAt: 1_000,
+    });
+    const resumed = await pause(null, 3_000);
+    expect(resumed.replacedPausedAt).toBe(1_000);
+    expect(resumed.policy.pausedAt).toBeUndefined();
+  });
+
   it('creates a paused row with the given mode when none is stored', async () => {
     expect(
       await storage.savePlacementPause({
@@ -400,7 +422,10 @@ describe.each([
         updatedAt: 2_000,
         modeIfNew: 'recommend',
       }),
-    ).toEqual({ ...stored('conn-b', 'recommend', 2_000), pausedAt: 2_000 });
+    ).toEqual({
+      policy: { ...stored('conn-b', 'recommend', 2_000), pausedAt: 2_000 },
+      replacedPausedAt: null,
+    });
   });
 
   it('drops the policy with its connection', async () => {
@@ -560,7 +585,10 @@ describe('sqlite placement policy upgrade', () => {
         updatedAt: 11,
         modeIfNew: 'recommend',
       }),
-    ).toEqual({ ...stored('conn-a', 'observe', 11, tighter, 1), pausedAt: 11 });
+    ).toEqual({
+      policy: { ...stored('conn-a', 'observe', 11, tighter, 1), pausedAt: 11 },
+      replacedPausedAt: null,
+    });
     await upgraded.close();
   });
 
@@ -600,6 +628,32 @@ describe('sqlite placement policy upgrade', () => {
       ...stored('conn-a', 'recommend', 10, DEFAULT_PLACEMENT_SETTINGS, 1),
       invalid: { problems: [expect.any(String)], exclusionsReadable: false },
     });
+  });
+
+  it('reads a row in Auto whose opt-in does not parse as Approve', async () => {
+    const filepath = tempDbPath();
+    const first = new SqliteAdapter({ filepath });
+    await first.initialize();
+    await first.savePlacementSettings(
+      { connectionId: 'conn-a', settings: tighter, updatedAt: 10, modeIfNew: 'recommend' },
+      0,
+    );
+    await first.close();
+    const Database = await loadBetterSqlite3();
+    const raw = new Database(filepath);
+    raw
+      .prepare(
+        "UPDATE placement_policies SET mode = 'auto', auto_opt_in = '{\"at\":\"x\"}' WHERE connection_id = 'conn-a'",
+      )
+      .run();
+    raw.close();
+
+    const again = new SqliteAdapter({ filepath });
+    await again.initialize();
+    const read = await again.getPlacementPolicy('conn-a');
+    await again.close();
+
+    expect(read).toEqual(stored('conn-a', 'approve', 10, tighter, 1));
   });
 
   it('leaves a fresh database without policies', async () => {
@@ -644,6 +698,17 @@ const postgresReachable = adapters.some(([name]) => name === 'PostgresAdapter');
     await adapter.initialize();
     return adapter;
   };
+
+  it('reads a row in Auto whose opt-in does not parse as Approve', async () => {
+    const adapter = await open();
+    await adapter.savePlacementMode({ connectionId: 'conn-raw', mode: 'auto', updatedAt: 1 });
+    await pool.query(
+      `UPDATE ${schema}.placement_policies SET auto_opt_in = '{"at":"x"}' WHERE connection_id = 'conn-raw'`,
+    );
+
+    expect((await adapter.getPlacementPolicy('conn-raw'))?.mode).toBe('approve');
+    await adapter.close();
+  });
 
   it('saves settings only while the Auto opt-in the save names is still stored', async () => {
     const adapter = await open();
@@ -748,6 +813,24 @@ const postgresReachable = adapters.some(([name]) => name === 'PostgresAdapter');
     await again.close();
   });
 
+  it('names a pause as new for only one of two pauses made at once', async () => {
+    const adapter = await open();
+    const pauses = await Promise.all(
+      [1, 2, 3, 4].map((at) =>
+        adapter.savePlacementPause({
+          connectionId: 'paused-race',
+          pausedAt: at,
+          updatedAt: at,
+          modeIfNew: 'auto',
+        }),
+      ),
+    );
+
+    expect(pauses.filter((saved) => saved.replacedPausedAt === null)).toHaveLength(1);
+    expect(new Set(pauses.map((saved) => saved.policy.pausedAt)).size).toBe(1);
+    await adapter.close();
+  });
+
   it('stores a pause on the policy row and keeps it across mode saves', async () => {
     const adapter = await open();
     await adapter.savePlacementSettings(
@@ -761,7 +844,10 @@ const postgresReachable = adapters.some(([name]) => name === 'PostgresAdapter');
         updatedAt: 4,
         modeIfNew: 'recommend',
       }),
-    ).toEqual({ ...stored('paused-c', 'approve', 4, tighter, 1), pausedAt: 4 });
+    ).toEqual({
+      policy: { ...stored('paused-c', 'approve', 4, tighter, 1), pausedAt: 4 },
+      replacedPausedAt: null,
+    });
     await adapter.savePlacementMode({ connectionId: 'paused-c', mode: 'recommend', updatedAt: 5 });
     expect((await adapter.getPlacementPolicy('paused-c'))?.pausedAt).toBe(4);
     await adapter.savePlacementPause({

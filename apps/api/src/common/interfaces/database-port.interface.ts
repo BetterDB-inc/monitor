@@ -39,6 +39,7 @@ export interface DatabaseCapabilities {
   hasConfig: boolean;
   hasVectorSearch: boolean;
   clusterEnabled?: boolean;
+  clusterProbeFailed?: boolean;
   /**
    * True when the server reported it was running in Sentinel mode at connect time
    * (INFO `server_mode`/`redis_mode`/`valkey_mode` == 'sentinel'). Optional so

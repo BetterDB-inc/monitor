@@ -46,6 +46,7 @@ import type {
   PlacementModeWrite,
   PlacementModeSaved,
   PlacementSettingsWrite,
+  PlacementPauseSaved,
   PlacementPauseWrite,
   PlacementAutoDropWrite,
   PlacementAction,
@@ -612,7 +613,7 @@ export interface PlacementActionExpect {
 }
 
 export interface PlacementCreateOptions {
-  oneAutoPerConnection?: boolean;
+  aloneOnConnection?: boolean;
 }
 
 export interface StoragePort {
@@ -893,7 +894,7 @@ export interface StoragePort {
     write: PlacementSettingsWrite,
     expectedVersion: number,
   ): Promise<PlacementPolicy | null>;
-  savePlacementPause(write: PlacementPauseWrite): Promise<PlacementPolicy>;
+  savePlacementPause(write: PlacementPauseWrite): Promise<PlacementPauseSaved>;
   dropPlacementAuto(write: PlacementAutoDropWrite): Promise<PlacementPolicy | null>;
   createPlacementAction(action: PlacementAction, steps: PlacementStep[]): Promise<PlacementAction>;
   createPlacementActionIfNoneOpen(

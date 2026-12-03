@@ -307,12 +307,34 @@ describe('PlacementCard', () => {
       );
     });
 
+    it('still says why Auto cannot be picked after it dropped', async () => {
+      const at = new Date(2026, 11, 3, 9, 5).getTime();
+      await show(
+        status({
+          mode: 'approve',
+          effectiveMode: 'approve',
+          autoDrop: { reason: 'circuit_breaker', detail: '2 slot moves made things worse.', at },
+          support: support([{ reason: 'tier', detail: 'Auto needs an Enterprise licence.' }]),
+          selectableModes: ['observe', 'recommend', 'approve'],
+        }),
+      );
+
+      const region = await card();
+      expect(region).toHaveTextContent(
+        `Auto dropped to Approve at ${clockTime(at)}: 2 slot moves made things worse.`,
+      );
+      expect(region).toHaveTextContent('Auto is unavailable: Auto needs an Enterprise licence.');
+    });
+
     it('keeps the Auto-only reasons out of the list of what limits placement', async () => {
       await show(
         status({
           support: support([
             { reason: 'tier', detail: 'Auto needs an Enterprise licence.' },
-            { reason: 'auto_flag_off', detail: 'Auto is off on this install (BETTERDB_PLACEMENT_AUTO).' },
+            {
+              reason: 'auto_flag_off',
+              detail: 'Auto is off on this install (BETTERDB_PLACEMENT_AUTO).',
+            },
           ]),
           selectableModes: ['observe', 'recommend', 'approve'],
         }),
@@ -631,7 +653,7 @@ describe('PlacementCard', () => {
       const shards = balance().shards.map((shard) =>
         shard.shardId === 'a1' ? { ...shard, autoWarmUntil: warmEnd.getTime() } : shard,
       );
-      await show(status({ mode: 'auto', balance: balance({ shards }) }));
+      await show(status({ mode: 'auto', effectiveMode: 'auto', balance: balance({ shards }) }));
 
       const bars = within(await card()).getByRole('list', { name: 'Load against the median' });
       const rows = within(bars).getAllByRole('listitem');
@@ -646,6 +668,17 @@ describe('PlacementCard', () => {
         shard.shardId === 'a1' ? { ...shard, autoWarmUntil: warmEnd.getTime() } : shard,
       );
       await show(status({ mode: 'approve', balance: balance({ shards }) }));
+
+      const bars = within(await card()).getByRole('list', { name: 'Load against the median' });
+      expect(within(bars).getAllByRole('listitem')[0]).not.toHaveTextContent('Auto warming up');
+    });
+
+    it('does not show the Auto warm-up while a cluster stored in Auto runs as Approve', async () => {
+      vi.useFakeTimers({ toFake: ['Date'], now: new Date(2026, 10, 26, 9, 0) });
+      const shards = balance().shards.map((shard) =>
+        shard.shardId === 'a1' ? { ...shard, autoWarmUntil: warmEnd.getTime() } : shard,
+      );
+      await show(status({ mode: 'auto', effectiveMode: 'approve', balance: balance({ shards }) }));
 
       const bars = within(await card()).getByRole('list', { name: 'Load against the median' });
       expect(within(bars).getAllByRole('listitem')[0]).not.toHaveTextContent('Auto warming up');
@@ -744,6 +777,35 @@ describe('PlacementCard', () => {
       'The slots or the nodes changed since this suggestion was made. A new one follows.',
     );
     expect(outdated).not.toHaveTextContent('Would run now.');
+  });
+
+  it('says why Auto holds a plan the gate lets through, in place of Would run now', async () => {
+    await show(
+      status({
+        mode: 'auto',
+        effectiveMode: 'auto',
+        recommendations: [
+          {
+            sourceShardId: 'a1',
+            targetShardIds: ['b2'],
+            gate: { allowed: true, blockers: [], warnings: [] },
+            execution: { available: true },
+            autoHold: {
+              reason: 'busy',
+              detail: 'Auto starts nothing while another action of the cluster is open.',
+              until: null,
+              at: 1,
+            },
+          },
+        ],
+      }),
+    );
+
+    const moves = within(await card()).getByRole('list', { name: 'Suggested slot moves' });
+    expect(moves).toHaveTextContent(
+      'Auto holds this plan: Auto starts nothing while another action of the cluster is open.',
+    );
+    expect(moves).not.toHaveTextContent('Would run now.');
   });
 
   it('names a running slot migration once when the run and the gate both wait for it', async () => {

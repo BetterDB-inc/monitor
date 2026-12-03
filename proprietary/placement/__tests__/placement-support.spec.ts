@@ -12,6 +12,7 @@ const valkey9 = { dbType: 'valkey' as const, version: '9.0.1' };
 function facts(overrides: Partial<PlacementSupportFacts> = {}): PlacementSupportFacts {
   return {
     clusterEnabled: true,
+    clusterUnread: false,
     managedProvider: null,
     clusterWideView: true,
     slotStats: true,
@@ -59,6 +60,19 @@ describe('judgePlacementSupport', () => {
       approve: 'not_cluster',
       auto: 'not_cluster',
     });
+  });
+
+  it('marks not_cluster unread when the cluster probe failed', () => {
+    const verdict = judgePlacementSupport(
+      facts({ clusterEnabled: false, clusterUnread: true, primaries: null }),
+    );
+    expect(verdict.issues).toEqual([
+      {
+        reason: 'not_cluster',
+        detail: 'Whether this server runs in cluster mode could not be read (INFO cluster failed).',
+        unread: true,
+      },
+    ]);
   });
 
   it.each([

@@ -121,14 +121,17 @@ export interface PlacementAutoOptIn {
   port: number;
 }
 
-export type PlacementModeChangeReason =
-  | 'admin'
-  | 'host_changed'
-  | 'unsupported'
-  | 'circuit_breaker'
-  | 'policy_loosened'
-  | 'paused'
-  | 'foreign_job';
+export const PLACEMENT_MODE_CHANGE_REASONS = [
+  'admin',
+  'host_changed',
+  'unsupported',
+  'circuit_breaker',
+  'policy_loosened',
+  'paused',
+  'foreign_job',
+] as const;
+
+export type PlacementModeChangeReason = (typeof PLACEMENT_MODE_CHANGE_REASONS)[number];
 
 export interface PlacementModeWrite
   extends Pick<PlacementPolicy, 'connectionId' | 'mode' | 'updatedAt'> {
@@ -145,6 +148,11 @@ export interface PlacementPauseWrite {
   pausedAt: number | null;
   updatedAt: number;
   modeIfNew: PlacementMode;
+}
+
+export interface PlacementPauseSaved {
+  policy: PlacementPolicy;
+  replacedPausedAt: number | null;
 }
 
 export interface PlacementSettingsWrite {
@@ -250,11 +258,27 @@ export interface PlacementStatus {
   recommendations: PlacementRecommendation[];
 }
 
+export type PlacementAutoHoldReason =
+  | 'busy'
+  | 'warming'
+  | 'unavailable'
+  | 'no_room'
+  | 'churn'
+  | 'gate';
+
+export interface PlacementAutoHold {
+  reason: PlacementAutoHoldReason;
+  detail: string;
+  until: number | null;
+  at: number;
+}
+
 export interface PlacementRecommendation {
   sourceShardId: string;
   targetShardIds: string[];
   gate: PlacementGateResult;
   execution: { available: boolean; blockedBy?: string };
+  autoHold?: PlacementAutoHold | null;
 }
 
 export type PlacementBlockerKind =

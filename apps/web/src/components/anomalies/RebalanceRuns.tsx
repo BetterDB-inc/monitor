@@ -15,6 +15,7 @@ import {
   PLACEMENT_INCONCLUSIVE,
   REBALANCE_BLOCKED,
   formatRatio,
+  runsPollMs,
   slotRangeLabels,
   shortShardId,
 } from './anomaly-display';
@@ -29,9 +30,6 @@ import {
   DialogHeader,
   DialogTitle,
 } from '../ui/dialog';
-
-const RUNNING_POLL_MS = 5000;
-const IDLE_POLL_MS = 30000;
 
 const RUN_STATE: Record<RebalanceRunState, string> = {
   running: 'Running',
@@ -186,18 +184,6 @@ function CancelRun({ run, connectionId }: { run: RebalanceRun; connectionId: str
       </Dialog>
     </>
   );
-}
-
-export function runsPollMs(runs: readonly RebalanceRun[]): number {
-  return runs.some(
-    (run) =>
-      run.state === 'running' ||
-      run.state === 'rolling_back' ||
-      run.rollback === 'running' ||
-      (run.state === 'succeeded' && !run.verdict && !run.outcome && !run.outcomeUnavailable),
-  )
-    ? RUNNING_POLL_MS
-    : IDLE_POLL_MS;
 }
 
 interface Props {

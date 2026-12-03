@@ -572,7 +572,7 @@ describe('PlacementRunner', () => {
     });
   });
 
-  it('refuses a run by hand in Auto while another Auto action of the cluster is open, on other nodes', async () => {
+  it('runs a plan by hand in Auto beside an Auto action on other nodes, as in Approve', async () => {
     const otherPlan = plan('src2', ['t3']);
     await store.createPlacementAction(
       autoActionOf('auto-1', otherPlan, now),
@@ -584,9 +584,7 @@ describe('PlacementRunner', () => {
       mode: 'auto',
     });
 
-    expect(result).toEqual({ status: 'open_action', actionId: 'auto-1', state: 'approved' });
-    expect(port.sends).toEqual([]);
-    expect((await store.listOpenPlacementActions()).map((each) => each.id)).toEqual(['auto-1']);
+    expect(result.status).toBe('started');
   });
 
   describe('with one migration left in the hour', () => {
@@ -2549,7 +2547,7 @@ describe('PlacementRunner', () => {
         await guardFor(7);
 
         expect(warnings.filter((each) => each.includes('skipped'))).toEqual([
-          'The placement guard skipped its PING rounds for 5 seconds: the event loop was held up by more than 100 ms.',
+          'The placement guard skipped its PING rounds for 5 seconds: the event loop was held up by more than 25 ms.',
         ]);
       });
 
@@ -2571,6 +2569,88 @@ describe('PlacementRunner', () => {
         expect(port.cancels).toEqual([]);
       });
 
+      it('drops a round whose PINGs were out while the event loop lagged over half the PING limit', async () => {
+        port.pings.set('t1', 200);
+        for (let second = 0; second < 8; second += 1) delays.push(0, 60);
+
+        await guardFor(8);
+
+        expect(port.cancels).toEqual([]);
+      });
+
+      it('drops a round whose timer fired later than half the PING limit', async () => {
+        port.pings.set('t1', 200);
+        for (let second = 0; second < 8; second += 1) delays.push(60, 0);
+
+        await guardFor(8);
+
+        expect(port.cancels).toEqual([]);
+      });
+
+      it('counts a round whose lag is under half the PING limit', async () => {
+        port.pings.set('t1', 200);
+        for (let second = 0; second < 8; second += 1) delays.push(20, 20);
+
+        await guardFor(6);
+
+        expect(port.cancels).toEqual(['src']);
+      });
+
+      it('times a counted round without the event-loop lag in it', async () => {
+        port.pings.set('t1', 60);
+        for (let second = 0; second < 8; second += 1) delays.push(0, 20);
+
+        await guardFor(8);
+
+        expect(port.cancels).toEqual([]);
+      });
+
+      it('does not take a stall after the PING replies off their times', async () => {
+        let stalled = false;
+        one.setGate(
+          async () => ({ allowed: true, blockers: [], warnings: [] }),
+          async () => {
+            await new Promise((resolve) => setTimeout(resolve, 5));
+            stalled = true;
+            return storedPolicy({});
+          },
+        );
+        loopDelay = (reader) => {
+          if (reader !== 'guard') return undefined;
+          const lag = stalled ? 20 : 0;
+          stalled = false;
+          return lag;
+        };
+        port.pings.set('t1', 60);
+
+        await guardFor(8);
+
+        expect(port.cancels).toEqual(['src']);
+      });
+
+      it('skips rounds on half the PING limit the policy has now', async () => {
+        one.setGate(
+          async () => ({ allowed: true, blockers: [], warnings: [] }),
+          async () => storedPolicy({ abortLatencyMs: 150 }),
+        );
+        port.pings.set('t1', 400);
+        for (let second = 0; second < 8; second += 1) delays.push(60, 60);
+
+        await guardFor(8);
+
+        expect(port.cancels).toEqual(['src']);
+      });
+
+      it('warns with the lag limit it skipped rounds on', async () => {
+        for (let second = 0; second < 12; second += 1) delays.push(30, 0);
+
+        await guardFor(12);
+
+        expect(warnings.filter((each) => each.includes('skipped'))).toEqual([
+          'The placement guard skipped its PING rounds for 5 seconds: the event loop was held up by more than 25 ms.',
+        ]);
+      });
+
       it('warns when lag leaves its counted rounds too far apart to trip on', async () => {
         port.pings.set('t1', 200);
         for (let second = 0; second < 12; second += 1) {
@@ -2581,7 +2661,7 @@ describe('PlacementRunner', () => {
 
         expect(port.cancels).toEqual([]);
         expect(warnings.filter((each) => each.includes('skipped'))).toEqual([
-          'The placement guard skipped its PING rounds for 5 seconds: the event loop was held up by more than 100 ms.',
+          'The placement guard skipped its PING rounds for 5 seconds: the event loop was held up by more than 25 ms.',
         ]);
       });
 
@@ -5122,6 +5202,23 @@ describe('PlacementRunner', () => {
       expect((await stored()).state).toBe('rolling_back');
     });
 
+    it('judges a counted verify PING round without the event-loop lag in it', async () => {
+      await start();
+      ownedBySrc([[20, 100]]);
+      port.pings.set('t1', 60);
+      let seen = port.pinged.length;
+      loopDelay = (reader) => {
+        if (reader !== 'verify') return undefined;
+        const lag = port.pinged.length > seen ? 20 : 0;
+        seen = port.pinged.length;
+        return lag;
+      };
+
+      await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+      expect((await stored()).state).toBe('succeeded');
+    });
+
     it('counts a verify PING round when the event loop lagged only before the PINGs', async () => {
       await start();
       ownedBySrc([[20, 100]]);
@@ -5202,7 +5299,6 @@ describe('PlacementRunner', () => {
             host: 'h',
             port: 1,
             issues: [],
-            licenceSettled: true,
             recent,
             now,
           });
@@ -5941,6 +6037,47 @@ describe('PlacementRunner', () => {
           };
         };
 
+        it('reads the linked rollback of a run once to list the runs', async () => {
+          await retried();
+          const linked = (await stored()).rolledBackBy;
+          jest
+            .spyOn(one as unknown as { follow: () => Promise<undefined> }, 'follow')
+            .mockResolvedValue(undefined);
+          const reads = jest.spyOn(store, 'getPlacementAction');
+
+          await one.followRuns('seed-a');
+
+          expect(reads.mock.calls.filter(([id]) => id === linked)).toHaveLength(1);
+        });
+
+        it('shows the newer retry when one is linked while the ended one is settled', async () => {
+          await retried();
+          const ended = (await stored()).rolledBackBy!;
+          const first = (await store.getPlacementAction(ended))!;
+          await store.transitionPlacementAction(ended, ['running'], { state: 'rolled_back' });
+          jest
+            .spyOn(one as unknown as { follow: () => Promise<undefined> }, 'follow')
+            .mockResolvedValue(undefined);
+          const transition = store.transitionPlacementAction.bind(store);
+          jest.spyOn(store, 'transitionPlacementAction').mockImplementation(async (...args) => {
+            if (args[0] === 'action-1' && args[3]?.rolledBackBy === ended) {
+              await store.createPlacementAction(
+                { ...first.action, id: 'action-9', state: 'approved', startedAt: null },
+                [],
+              );
+              await transition('action-1', ['rollback_blocked'], {
+                state: 'rollback_blocked',
+                rolledBackBy: 'action-9',
+              });
+            }
+            return transition(...args);
+          });
+
+          const [run] = await one.followRuns('seed-a');
+
+          expect(run).toMatchObject({ state: 'rolling_back', rollback: 'running' });
+        });
+
         it('shows a retried rollback as running on the run, not as blocked', async () => {
           await retried();
 
@@ -6105,6 +6242,28 @@ describe('PlacementRunner', () => {
         expect(await stored()).toMatchObject({ state: 'succeeded', rolledBackBy: 'action-9' });
       });
 
+      it('ends a rollback by hand on removal only once its start has linked it', async () => {
+        await passed();
+        const create = store.createPlacementAction.bind(store);
+        store.createPlacementAction = async (action, steps) => {
+          const created = await create(action, steps);
+          if (action.kind === 'rollback') {
+            port.knows = () => false;
+            await one.connectionRemoved('seed');
+          }
+          return created;
+        };
+
+        await one.rollbackAction('action-1', ACTOR, 'ui');
+        expect(await stored()).toMatchObject({ rolledBackBy: 'action-2' });
+        await one.tick();
+
+        expect((await rollback()).action).toMatchObject({
+          state: 'rollback_failed',
+          message: 'The connection was removed while this action was open.',
+        });
+      });
+
       it('ends the stored rollback quietly when linking it to its move throws', async () => {
         await passed();
         const transition = store.transitionPlacementAction.bind(store);
@@ -6205,6 +6364,30 @@ describe('PlacementRunner', () => {
         expect(done).toMatchObject({ state: 'succeeded', rollback: 'done', verdict: 'pass' });
       });
 
+      it('shows a rollback by hand made over an hour after the move until an hour after it ends', async () => {
+        const wall = jest.spyOn(Date, 'now').mockImplementation(() => now);
+        try {
+          await passed();
+          now += 2 * 60 * MINUTE;
+          expect(await one.followRuns('seed-a')).toEqual([]);
+          await one.rollbackAction('action-1', ACTOR, 'ui');
+
+          const [moving] = await one.followRuns('seed-a');
+          expect(moving).toMatchObject({ state: 'rolling_back', rollback: 'running' });
+
+          await finishRollback();
+
+          const [done] = await one.followRuns('seed-a');
+          expect(done).toMatchObject({ state: 'succeeded', rollback: 'done', verdict: 'pass' });
+          now += 59 * MINUTE;
+          expect(await one.followRuns('seed-a')).toHaveLength(1);
+          now += 2 * MINUTE;
+          expect(await one.followRuns('seed-a')).toEqual([]);
+        } finally {
+          wall.mockRestore();
+        }
+      });
+
       it('refuses to cancel a move whose rollback by hand is running and leaves the rollback running', async () => {
         await passed();
         await one.rollbackAction('action-1', ACTOR, 'ui');
@@ -6221,6 +6404,19 @@ describe('PlacementRunner', () => {
 
         expect((await rollback()).action.state).toBe('running');
         expect(port.cancels.length).toBe(cancels);
+      });
+
+      it('reads no move to cancel by source when the open rollback is of another shard', async () => {
+        await passed();
+        await one.rollbackAction('action-1', ACTOR, 'ui');
+        const two = runner(port, 'monitor-2');
+        const reads = jest.spyOn(store, 'getPlacementAction');
+
+        await expect(two.cancelSource('seed-a', 't1', ACTOR)).resolves.toEqual({
+          status: 'not_running',
+        });
+
+        expect(reads.mock.calls.filter(([id]) => id === 'action-1')).toEqual([]);
       });
 
       it('refuses to cancel by source on another monitor while a rollback by hand is running', async () => {
@@ -6531,12 +6727,13 @@ describe('PlacementRunner', () => {
       slotRange: '600-609',
     };
     let paused: Array<[string, string]>;
+    let pausedPolicy: boolean;
 
     const autoRunner = (settings: Partial<PlacementSettings> = {}) => {
       const made = runner();
       made.setGate(
         async () => ({ allowed: true, blockers: [], warnings: [] }),
-        async () => storedPolicy(settings),
+        async () => ({ ...storedPolicy(settings), paused: pausedPolicy }),
       );
       made.setAutoPause(async (seedId, jobName) => {
         paused.push([seedId, jobName]);
@@ -6578,6 +6775,7 @@ describe('PlacementRunner', () => {
 
     beforeEach(() => {
       paused = [];
+      pausedPolicy = false;
     });
 
     it('starts an Auto action approved by the system once it is launched', async () => {
@@ -6589,12 +6787,21 @@ describe('PlacementRunner', () => {
 
     it("holds a later Auto step to Auto's halved hourly budget", async () => {
       const made = autoRunner({ maxMigrationsPerHour: 2 });
-      await launchAuto(made);
+      const id = await launchAuto(made);
       await finishFirstStep(made);
 
       await made.tick();
 
       expect(port.sends).toHaveLength(1);
+      expect(
+        (await store.getPlacementAction(id))?.action.gateDecisions.at(-1)?.result.blockers,
+      ).toEqual([
+        {
+          kind: 'budget',
+          scope: 'cluster',
+          detail: 'Half of the hourly migration budget, all that Auto may use, is used up.',
+        },
+      ]);
     });
 
     it('pauses Auto when a migration job that is not ours is listed on any primary between steps', async () => {
@@ -6611,6 +6818,57 @@ describe('PlacementRunner', () => {
       expect(
         (await store.getPlacementAction(id))?.steps.map((step) => step.state),
       ).toEqual(['done', 'planned']);
+      expect((await store.getPlacementAction(id))?.action.gateDecisions.at(-1)).toMatchObject({
+        stepIndex: 1,
+        result: {
+          allowed: false,
+          blockers: [
+            {
+              kind: 'migration_running',
+              scope: 'cluster',
+              detail: 'Slot migration job theirs is not ours, so Auto is paused.',
+            },
+          ],
+        },
+      });
+    });
+
+    it('does not look for a job that is not ours again while Auto is already paused', async () => {
+      const made = autoRunner();
+      await launchAuto(made);
+      await finishFirstStep(made);
+      pausedPolicy = true;
+      port.report = { jobViews: [THEIRS], finishedJobs: [], failed: [] };
+      const recent = jest.spyOn(store, 'listPlacementActions');
+
+      await made.tick();
+
+      expect(paused).toEqual([]);
+      expect(recent).not.toHaveBeenCalled();
+    });
+
+    it('launches an Auto action without waiting for a pass already running', async () => {
+      const made = autoRunner();
+      let release = () => {};
+      const held = new Promise<void>((resolve) => (release = resolve));
+      const read = port.readSlotMoves.bind(port);
+      port.readSlotMoves = async (connectionId?: string) => {
+        await held;
+        return read(connectionId);
+      };
+      await store.createPlacementAction(
+        autoActionOf('other-1', plan('t3', ['t4']), now),
+        stepsOf('other-1', plan('t3', ['t4']), (each) => each.keyCount * 10),
+      );
+      const running = made.tick();
+      let launched = false;
+
+      const launching = launchAuto(made).then(() => (launched = true));
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(launched).toBe(true);
+      release();
+      await Promise.all([running, launching]);
     });
 
     it('pauses Auto when one is listed during a step, without cancelling', async () => {
@@ -6697,6 +6955,43 @@ describe('PlacementRunner', () => {
 
       expect(paused).toEqual([]);
       expect((await store.getPlacementAction(id))?.action.state).toBe('running');
+    });
+
+    it('stores a plan run by hand in Auto as an Approve action with the full hourly budget', async () => {
+      const settings = { ...defaultPlacementSettings(), maxMigrationsPerHour: 2 };
+      const made = autoRunner({ maxMigrationsPerHour: 2 });
+      port.plans.set('src', plan('src', ['t1', 't2']));
+      const result = await made.run('seed-a', 'src', confirmed(), ACTOR, {
+        ...POLICY,
+        mode: 'auto',
+        settings,
+      });
+      expect(result.status).toBe('started');
+      const id = (await store.listOpenPlacementActions())[0].id;
+      expect((await store.getPlacementAction(id))?.action.modeAtCreation).toBe('approve');
+      await finishFirstStep(made);
+
+      await made.tick();
+
+      expect(port.sends).toHaveLength(2);
+    });
+
+    it('does not pause Auto for a foreign job during a plan run by hand in Auto', async () => {
+      const made = autoRunner();
+      await made.run('seed-a', 'src', confirmed(), ACTOR, { ...POLICY, mode: 'auto' });
+      port.report = {
+        jobViews: [
+          { jobName: 'job-1', sourceNodeId: 'src', targetNodeId: 't1', slotRange: '0-9' },
+          THEIRS,
+        ],
+        finishedJobs: [],
+        failed: [],
+      };
+      now += 1_000;
+
+      await made.followRuns('seed-a');
+
+      expect(paused).toEqual([]);
     });
 
     it('does not pause for a foreign job while an Approve action runs', async () => {

@@ -21,6 +21,7 @@ export interface PlacementPrimaryFacts {
 
 export interface PlacementSupportFacts {
   clusterEnabled: boolean;
+  clusterUnread: boolean;
   managedProvider: string | null;
   clusterWideView: boolean;
   slotStats: boolean;
@@ -163,6 +164,15 @@ function commandIssue(primaries: readonly PlacementPrimaryFacts[] | null): Place
 }
 
 function issuesOf(facts: PlacementSupportFacts): PlacementSupportIssue[] {
+  if (facts.clusterUnread) {
+    return [
+      {
+        reason: 'not_cluster',
+        detail: 'Whether this server runs in cluster mode could not be read (INFO cluster failed).',
+        unread: true,
+      },
+    ];
+  }
   if (!facts.clusterEnabled) {
     return [{ reason: 'not_cluster', detail: 'Slot placement needs cluster mode.' }];
   }

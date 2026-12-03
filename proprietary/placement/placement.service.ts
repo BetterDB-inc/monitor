@@ -8,7 +8,7 @@ import {
   Optional,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { LICENSE_VALIDATION_FAILED, LicenseService } from '@proprietary/licenses/license.service';
+import { LicenseService } from '@proprietary/licenses/license.service';
 import {
   DEFAULT_PLACEMENT_SETTINGS,
   Feature,
@@ -78,8 +78,8 @@ import type {
 } from './placement-runner';
 import { PLACEMENT_HTTP_STATUS } from './placement-http';
 import { PlacementProposer } from './placement-proposer';
-import { autoDropReason, type AutoDrop } from './placement-auto';
-import { SYSTEM_PLACEMENT_ACTOR } from './placement-actor';
+import { PLACEMENT_BREAKER_WINDOW_MS, autoDropReason, type AutoDrop } from './placement-auto';
+import { SYSTEM_MODE_CHANGE_ACTOR, SYSTEM_PLACEMENT_ACTOR } from './placement-actor';
 import {
   isAclRefusal,
   judgePlacementSupport,
@@ -107,9 +107,15 @@ const GATE_CACHE_MS = 10_000;
 const DISPLAY_GATE_CACHE_MS = 30_000;
 const WARN_EVERY_MS = 60_000;
 
-function gateCacheKey(connectionId: string, plan: RebalancePlan, slot: 'run' | 'display'): string {
+function gateCacheKey(
+  connectionId: string,
+  plan: RebalancePlan,
+  slot: 'run' | 'display',
+  purpose: 'approve' | 'auto',
+): string {
   const key = `${connectionId}\u0000${plan.sourceShardId}`;
-  return slot === 'display' ? `${key}\u0000display` : key;
+  const slotted = slot === 'display' ? `${key}\u0000display` : key;
+  return purpose === 'auto' ? `${slotted}\u0000auto` : slotted;
 }
 
 export interface PlacementRequest {
@@ -261,6 +267,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     string,
     { at: number; key: string; shardIds: string[]; version: number; gate: PlacementGateResult }
   >();
+  private proposer: PlacementProposer | null = null;
   private readonly gateReads = new Map<
     string,
     {
@@ -381,13 +388,13 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       },
       warn: (message) => this.logger.warn(message),
     });
+    this.proposer = proposer;
     return async () => {
-      await this.checkAutoClusters();
-      await proposer.tick();
+      await proposer.tick((await this.checkAutoClusters()) ?? undefined);
     };
   }
 
-  private async checkAutoClusters(): Promise<void> {
+  private async checkAutoClusters(): Promise<PlacementPolicy[] | null> {
     let policies: PlacementPolicy[];
     try {
       policies = await this.storage.listPlacementPolicies();
@@ -395,17 +402,29 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       this.logger.warn(
         `Could not read the placement policies to check Auto: ${err instanceof Error ? err.message : String(err)}`,
       );
-      return;
+      return null;
     }
-    for (const policy of policies) {
-      if (policy.mode !== 'auto' || !this.registry.getConfig(policy.connectionId)) continue;
-      try {
-        await this.checkAuto(policy.connectionId, policy);
-      } catch (err) {
-        this.logger.warn(
-          `Could not check Auto on ${policy.connectionId}: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
+    const checked = await Promise.all(
+      policies.map((policy) =>
+        policy.mode === 'auto' && this.registry.getConfig(policy.connectionId)
+          ? this.checkedAuto(policy.connectionId, policy)
+          : policy,
+      ),
+    );
+    return checked.flatMap((policy) => (policy ? [policy] : []));
+  }
+
+  private async checkedAuto(
+    seedId: string,
+    policy: PlacementPolicy | null,
+  ): Promise<PlacementPolicy | null> {
+    try {
+      return await this.checkAuto(seedId, policy);
+    } catch (err) {
+      this.logger.warn(
+        `Could not check Auto on ${seedId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return policy;
     }
   }
 
@@ -423,7 +442,6 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       host: config.host,
       port: config.port,
       issues: support.issues,
-      licenceSettled: this.licenceSettled(),
       recent: (await this.recentActionsOf(seedId, now)) ?? [],
       now,
     });
@@ -433,10 +451,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
 
   private licenceSettled(): boolean {
     if (!this.license) return true;
-    return (
-      this.license.isValidationComplete() &&
-      this.license.getLicenseInfo().error !== LICENSE_VALIDATION_FAILED
-    );
+    return this.license.isValidationComplete() && !this.license.lastValidationFailed();
   }
 
   private async dropAuto(
@@ -475,11 +490,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       from: 'auto',
       to: 'approve',
       reason: drop.reason,
-      actor: {
-        via: SYSTEM_PLACEMENT_ACTOR.via,
-        userId: SYSTEM_PLACEMENT_ACTOR.userId,
-        email: SYSTEM_PLACEMENT_ACTOR.email,
-      },
+      actor: SYSTEM_MODE_CHANGE_ACTOR,
       detail: drop.detail,
     });
     return saved;
@@ -556,7 +567,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     const seedId = this.seedOf(connectionId);
     return this.statusOf(
       seedId,
-      this.readPolicy(seedId).then((policy) => this.checkAuto(seedId, policy)),
+      this.readPolicy(seedId).then((policy) => this.checkedAuto(seedId, policy)),
     );
   }
 
@@ -566,16 +577,17 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   ): Promise<PlacementStatus> {
     const [policy, support] = await Promise.all([policyRead, this.support(seedId)]);
     const mode = this.modeOf(policy, seedId);
+    const effectiveMode = effectiveModeOf(mode, support);
     const snapshot = settingsReadOf(policy);
     const { settings, version, invalid } = snapshot;
     const selectableModes = PLACEMENT_SETTABLE_MODES.filter((each) => support.modes[each].available);
     const recommendations =
-      mode === 'observe' ? [] : await this.recommendationsOf(seedId, snapshot);
+      mode === 'observe' ? [] : await this.recommendationsOf(seedId, snapshot, effectiveMode);
     return {
       connectionId: seedId,
       connectionName: this.connectionNameOf(seedId),
       mode,
-      effectiveMode: effectiveModeOf(mode, support),
+      effectiveMode,
       selectableModes,
       support,
       balance: placementBalance(this.freshSample(seedId), settings, (shardId) =>
@@ -594,14 +606,24 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   private async recommendationsOf(
     seedId: string,
     policy: PlacementSettingsRead,
+    effectiveMode: PlacementMode,
   ): Promise<PlacementRecommendation[]> {
+    const auto = effectiveMode === 'auto';
     const plans = this.anomaly.placementPlans(seedId);
-    const gates = await this.cachedGates(seedId, plans, policy);
+    const gates = await this.cachedGates(
+      seedId,
+      plans,
+      policy,
+      'run',
+      undefined,
+      auto ? 'auto' : 'approve',
+    );
     return plans.map((plan, index) => ({
       sourceShardId: plan.sourceShardId,
       targetShardIds: targetsOf(plan.moves),
       gate: gates[index],
       execution: plan.execution ?? { available: false },
+      autoHold: auto ? (this.proposer?.autoHoldOf(seedId, plan.sourceShardId) ?? null) : null,
     }));
   }
 
@@ -1102,9 +1124,9 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     const seedId = this.seedOf(connectionId);
     const current = await this.storage.getPlacementPolicy(seedId);
     const now = Date.now();
-    const saved = await this.storage.savePlacementPause({
+    const { policy: saved, replacedPausedAt } = await this.storage.savePlacementPause({
       connectionId: seedId,
-      pausedAt: paused ? (current?.pausedAt ?? now) : null,
+      pausedAt: paused ? now : null,
       updatedAt: now,
       modeIfNew: this.modeOf(current, seedId),
     });
@@ -1120,7 +1142,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       targetId: seedId,
       details: { pausedAt: saved.pausedAt ?? null },
     });
-    if (paused && current?.pausedAt === undefined && saved.mode === 'auto') {
+    if (paused && replacedPausedAt === null && saved.mode === 'auto') {
       const { via, userId, email } = request.actor;
       this.modeChanged(seedId, {
         from: 'auto',
@@ -1137,7 +1159,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     const current = await this.storage.getPlacementPolicy(seedId);
     if (current?.mode !== 'auto' || typeof current.pausedAt === 'number') return;
     const now = Date.now();
-    const saved = await this.storage.savePlacementPause({
+    const { policy: saved, replacedPausedAt } = await this.storage.savePlacementPause({
       connectionId: seedId,
       pausedAt: now,
       updatedAt: now,
@@ -1145,6 +1167,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     });
     this.advancePolicy(seedId);
     this.policyCache.set(seedId, { at: Date.now(), policy: saved });
+    if (replacedPausedAt !== null) return;
     this.record(
       {},
       {
@@ -1162,11 +1185,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       from: 'auto',
       to: 'auto',
       reason: 'foreign_job',
-      actor: {
-        via: 'system',
-        userId: SYSTEM_PLACEMENT_ACTOR.userId,
-        email: SYSTEM_PLACEMENT_ACTOR.email,
-      },
+      actor: SYSTEM_MODE_CHANGE_ACTOR,
       detail: `Auto paused: slot migration job ${jobName} is not ours.`,
     });
   }
@@ -1355,7 +1374,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
 
   private async readRecentActions(seedId: string, now: number): Promise<PlacementAction[] | null> {
     const actions = new Map<string, PlacementAction>();
-    const since = now - PLACEMENT_QUARANTINE_MS;
+    const since = now - Math.max(PLACEMENT_QUARANTINE_MS, PLACEMENT_BREAKER_WINDOW_MS);
     try {
       for (const params of [{ from: since }, { verifiedFrom: since }]) {
         let cursor: string | undefined;
@@ -1401,6 +1420,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     policy?: PlacementSettingsRead,
     slot: 'run' | 'display' = 'run',
     stepBytesOf?: (plan: RebalancePlan) => Promise<number[]>,
+    purpose: 'approve' | 'auto' = 'approve',
   ): Promise<PlacementGateResult[]> {
     const ttlMs = slot === 'display' ? DISPLAY_GATE_CACHE_MS : GATE_CACHE_MS;
     const now = Date.now();
@@ -1408,7 +1428,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       policy === undefined || version === policy.version;
     const known = (plan: RebalancePlan): Promise<PlacementGateResult> | null => {
       const key = this.gateKeyFor(connectionId, plan);
-      const cacheKey = gateCacheKey(connectionId, plan, slot);
+      const cacheKey = gateCacheKey(connectionId, plan, slot, purpose);
       const cached = this.gateCache.get(cacheKey);
       if (cached && cached.key === key && sameVersion(cached.version) && now - cached.at < ttlMs) {
         return Promise.resolve(cached.gate);
@@ -1430,7 +1450,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       plans.map(
         (plan, index) =>
           gates[index] ??
-          this.gateFromCluster(connectionId, plan, cluster, policy, slot, stepBytesOf),
+          this.gateFromCluster(connectionId, plan, cluster, policy, slot, stepBytesOf, purpose),
       ),
     );
   }
@@ -1442,9 +1462,10 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     policy: PlacementSettingsRead | undefined,
     slot: 'run' | 'display',
     stepBytesOf?: (plan: RebalancePlan) => Promise<number[]>,
+    purpose: 'approve' | 'auto' = 'approve',
   ): Promise<PlacementGateResult> {
     const key = this.gateKeyFor(connectionId, plan);
-    const cacheKey = gateCacheKey(connectionId, plan, slot);
+    const cacheKey = gateCacheKey(connectionId, plan, slot, purpose);
     const subject: PlacementGateSubject = {
       sourceShardId: plan.sourceShardId,
       targetShardIds: targetsOf(plan.moves),
@@ -1460,12 +1481,13 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     ])
       .then(async ([shared, used, stepBytes]) => {
         const moveBytes =
-          stepBytes.find((bytes) => placementMoveTooBig(bytes, used.settings) !== null) ??
-          stepBytes[0];
+          stepBytes.find(
+            (bytes) => placementMoveTooBig(bytes, used.settings, purpose === 'auto') !== null,
+          ) ?? stepBytes[0];
         const gate = await this.judgeGate(
           connectionId,
           { ...subject, moveBytes },
-          'approve',
+          purpose,
           shared,
           { policy: used },
         );
@@ -1665,8 +1687,11 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     const config = this.registry.getConfig(seedId);
     const client = this.registry.get(seedId);
     let clusterEnabled: boolean;
+    let clusterUnread: boolean;
     try {
-      clusterEnabled = client.getCapabilities().clusterEnabled === true;
+      const capabilities = client.getCapabilities();
+      clusterEnabled = capabilities.clusterEnabled === true;
+      clusterUnread = !clusterEnabled && capabilities.clusterProbeFailed === true;
     } catch {
       return judgeUnconnectedPlacement();
     }
@@ -1682,6 +1707,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     const managedBuild = primaries?.find((primary) => isManagedProviderBuild(primary.serverInfo));
     const support = judgePlacementSupport({
       clusterEnabled,
+      clusterUnread,
       managedProvider: managedPlacementProvider(config?.host, managedBuild?.serverInfo),
       clusterWideView: clusterWide !== false,
       slotStats:

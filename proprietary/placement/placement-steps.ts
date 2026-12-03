@@ -1,6 +1,7 @@
 import {
   PLACEMENT_OPEN_STATES,
   PLACEMENT_PROPOSAL_ENDED,
+  PLACEMENT_ROLLBACK_RETRYABLE,
   autoBudgetOf,
   type PlacementProposalEndedReason,
 } from '@betterdb/shared';
@@ -175,11 +176,17 @@ function blockedSince(action: PlacementAction, stepIndex: number, now: number): 
   return since;
 }
 
+export function placementAutoBudget(
+  action: Pick<PlacementAction, 'kind' | 'modeAtCreation'>,
+): boolean {
+  return action.modeAtCreation === 'auto' && action.kind !== 'rollback';
+}
+
 export function placementBudgetLimits(
   action: Pick<PlacementAction, 'kind' | 'modeAtCreation'>,
   settings: Pick<PlacementSettings, 'maxMigrationsPerHour' | 'maxBytesPerHour'>,
 ): { maxMigrationsPerHour: number; maxBytesPerHour: number } {
-  if (action.modeAtCreation === 'auto' && action.kind !== 'rollback') {
+  if (placementAutoBudget(action)) {
     return autoBudgetOf(settings);
   }
   return {
@@ -420,10 +427,10 @@ function viewJobState(step: PlacementStep): RebalanceJobState {
 }
 
 function viewRunState(
-  action: PlacementAction,
+  state: PlacementAction['state'],
   jobs: readonly RebalanceRunJob[],
 ): RebalanceRunState {
-  switch (action.state) {
+  switch (state) {
     case 'verifying':
     case 'succeeded':
     case 'ineffective':
@@ -455,12 +462,45 @@ const RUN_ROLLBACK: Partial<Record<PlacementAction['state'], RebalanceRunRollbac
   rollback_blocked: 'blocked',
 };
 
+export type EndState =
+  | 'failed'
+  | 'aborted'
+  | 'expired'
+  | 'rolled_back'
+  | 'rollback_blocked'
+  | 'rollback_failed';
+
+export const ROLLBACK_END: Record<EndState, EndState> = {
+  failed: 'rollback_failed',
+  aborted: 'rollback_failed',
+  expired: 'rollback_blocked',
+  rolled_back: 'rolled_back',
+  rollback_blocked: 'rollback_blocked',
+  rollback_failed: 'rollback_failed',
+};
+
+function linkedEnd(linked: PlacementAction['state']): PlacementAction['state'] {
+  const ended = (ROLLBACK_END as Partial<Record<PlacementAction['state'], EndState>>)[linked];
+  return ended ?? 'rollback_failed';
+}
+
 function runRollback(
   action: PlacementAction,
   linked: PlacementAction['state'] | undefined,
 ): RebalanceRunRollback | undefined {
-  if (linked !== undefined && PLACEMENT_OPEN_STATES.includes(linked)) return 'running';
-  return (linked === undefined ? undefined : RUN_ROLLBACK[linked]) ?? RUN_ROLLBACK[action.state];
+  if (linked === undefined) return RUN_ROLLBACK[action.state];
+  return PLACEMENT_OPEN_STATES.includes(linked) ? 'running' : RUN_ROLLBACK[linkedEnd(linked)];
+}
+
+function settledState(
+  action: PlacementAction,
+  linked: PlacementAction['state'] | undefined,
+): PlacementAction['state'] {
+  return linked !== undefined &&
+    !PLACEMENT_OPEN_STATES.includes(linked) &&
+    (action.state === 'rolling_back' || PLACEMENT_ROLLBACK_RETRYABLE.includes(action.state))
+    ? linkedEnd(linked)
+    : action.state;
 }
 
 export function actionRunView(
@@ -485,7 +525,10 @@ export function actionRunView(
     }),
   );
   const rollback = runRollback(action, linkedRollback);
-  const state = rollback === 'running' ? 'rolling_back' : viewRunState(action, jobs);
+  const state =
+    rollback === 'running'
+      ? 'rolling_back'
+      : viewRunState(settledState(action, linkedRollback), jobs);
   const stepEnds = ordered.flatMap((step) => (step.endedAt === null ? [] : [step.endedAt]));
   const endedAt =
     action.endedAt ??

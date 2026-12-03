@@ -153,6 +153,18 @@ describe('PlacementTriggers', () => {
     expect(triggers.read('seed', 'a', later, STALE_MS).autoWarmUntil).toBeNull();
   });
 
+  it('keeps Auto warming up until a whole sustain window was measured, not only passed', () => {
+    const triggers = configured();
+    const now = feed(triggers, 0, 30, 5, (minute) =>
+      minute <= 6 ? { ratio: 1, settling: true } : { ratio: 3 },
+    );
+
+    expect(triggers.read('seed', 'a', now, STALE_MS)).toMatchObject({
+      state: 'over',
+      autoWarmUntil: 36 * MINUTE,
+    });
+  });
+
   it("restarts Auto's warm-up when a slot's counters go back", () => {
     const triggers = configured();
     feed(triggers, 0, 30, 5, () => ({ ratio: 3 }));

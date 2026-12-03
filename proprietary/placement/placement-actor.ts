@@ -1,7 +1,7 @@
 import type { WorkspaceConfig } from '@app/auth/workspace-config';
 import type { RequestWithActor } from '@app/auth/guards/actor.guard';
 import type { ActivityActor } from '@app/activity/activity.service';
-import type { PlacementAction } from '@betterdb/shared';
+import type { PlacementAction, PlacementModeChangedData } from '@betterdb/shared';
 
 export const SYSTEM_PLACEMENT_ACTOR: ActivityActor = {
   userId: 'system:placement',
@@ -16,6 +16,12 @@ export const SYSTEM_APPROVER: NonNullable<PlacementAction['approvedBy']> = {
   email: SYSTEM_PLACEMENT_ACTOR.email,
   via: SYSTEM_PLACEMENT_ACTOR.via,
   tokenId: SYSTEM_PLACEMENT_ACTOR.tokenId,
+};
+
+export const SYSTEM_MODE_CHANGE_ACTOR: PlacementModeChangedData['actor'] = {
+  via: SYSTEM_PLACEMENT_ACTOR.via,
+  userId: SYSTEM_PLACEMENT_ACTOR.userId,
+  email: null,
 };
 
 export const ANONYMOUS_PLACEMENT_ACTOR: ActivityActor = {

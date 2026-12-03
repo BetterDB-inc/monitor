@@ -21,19 +21,27 @@ describe('NodeCpuHistory', () => {
     expect(history().rate(25 * SECOND, 40 * SECOND)).toEqual({});
   });
 
-  it('leaves out a node whose counter went back after a restart', () => {
+  it('leaves out the read after a restart, whose counter went back', () => {
     const kept = history();
     kept.add(40 * SECOND, { a: 1, b: 27 });
 
-    expect(kept.rate(0, 40 * SECOND)).toEqual({ b: 175_000 });
+    expect(kept.rate(0, 40 * SECOND)).toEqual({ a: 200_000, b: 175_000 });
   });
 
-  it('leaves out a node that restarted between its first and last read', () => {
+  it('adds up the reads on both sides of a restart and skips only the one across it', () => {
     const kept = history();
     kept.add(40 * SECOND, { a: 1, b: 27 });
-    kept.add(50 * SECOND, { a: 17, b: 28 });
+    kept.add(50 * SECOND, { a: 3, b: 28 });
 
-    expect(kept.rate(0, 50 * SECOND)).toEqual({ b: 160_000 });
+    expect(kept.rate(0, 50 * SECOND)).toEqual({ a: 200_000, b: 160_000 });
+  });
+
+  it('has no rate for a node whose only pair of reads spans a restart', () => {
+    const kept = new NodeCpuHistory();
+    kept.add(0, { a: 10, b: 20 });
+    kept.add(10 * SECOND, { a: 1, b: 21 });
+
+    expect(kept.rate(0, 10 * SECOND)).toEqual({ b: 100_000 });
   });
 
   it('times each node by when its own counter was read', () => {

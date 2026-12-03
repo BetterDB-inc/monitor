@@ -13,6 +13,7 @@ import {
   parseTlsConfig,
   parseNodeAvailabilityZones,
   readStoredAutoOptIn,
+  readStoredPlacementMode,
   readStoredAutoDrop,
   readStoredPlacementSettings,
   PLACEMENT_OPEN_STATES,
@@ -72,6 +73,7 @@ import type {
   PlacementModeWrite,
   PlacementModeSaved,
   PlacementSettingsWrite,
+  PlacementPauseSaved,
   PlacementPauseWrite,
   KvCacheEngineSample,
   KvCacheFootprintSnapshot,
@@ -4981,15 +4983,16 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
 
   private placementPolicyOfRow(row: PlacementPolicyRow): PlacementPolicy {
     const { settings, invalid } = readStoredPlacementSettings(row.policy);
+    const optIn = readStoredAutoOptIn(row.auto_opt_in);
     return {
       connectionId: row.connection_id,
-      mode: row.mode,
+      mode: readStoredPlacementMode(row.mode, optIn),
       settings,
       version: row.version,
       updatedAt: row.updated_at,
       ...(invalid ? { invalid } : {}),
       ...(row.paused_at === null || row.paused_at === undefined ? {} : { pausedAt: row.paused_at }),
-      ...autoOptInOf(readStoredAutoOptIn(row.auto_opt_in)),
+      ...autoOptInOf(optIn),
       ...autoDropOf(readStoredAutoDrop(row.auto_drop)),
     };
   }
@@ -5067,22 +5070,23 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     return row ? this.placementPolicyOfRow(row) : null;
   }
 
-  async savePlacementPause(write: PlacementPauseWrite): Promise<PlacementPolicy> {
-    if (!this.db) throw new Error('Database not initialized');
-    const row = this.db
-      .prepare(
+  async savePlacementPause(write: PlacementPauseWrite): Promise<PlacementPauseSaved> {
+    const db = this.db;
+    if (!db) throw new Error('Database not initialized');
+    return db.transaction((): PlacementPauseSaved => {
+      const replaced = this.readPlacementPolicy(write.connectionId);
+      db.prepare(
         `INSERT INTO placement_policies (connection_id, mode, updated_at, paused_at)
          VALUES (?, ?, ?, ?)
          ON CONFLICT(connection_id) DO UPDATE SET
-           paused_at = excluded.paused_at,
-           updated_at = excluded.updated_at
-         RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop`,
-      )
-      .get(write.connectionId, write.modeIfNew, write.updatedAt, write.pausedAt) as
-      | PlacementPolicyRow
-      | undefined;
-    if (!row) throw new Error('Placement pause was not saved');
-    return this.placementPolicyOfRow(row);
+           paused_at = CASE WHEN excluded.paused_at IS NULL THEN NULL
+                            ELSE COALESCE(paused_at, excluded.paused_at) END,
+           updated_at = excluded.updated_at`,
+      ).run(write.connectionId, write.modeIfNew, write.updatedAt, write.pausedAt);
+      const policy = this.readPlacementPolicy(write.connectionId);
+      if (!policy) throw new Error('Placement pause was not saved');
+      return { policy, replacedPausedAt: replaced?.pausedAt ?? null };
+    })();
   }
 
   async dropPlacementAuto(write: PlacementAutoDropWrite): Promise<PlacementPolicy | null> {
@@ -5128,14 +5132,14 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
            WHERE connection_id = ?
              AND state IN (${PLACEMENT_OPEN_STATES.map(() => '?').join(', ')})
              AND (source_shard_id = ?
-               OR (? = 1 AND mode_at_creation = 'auto' AND kind <> 'rollback'))
+               OR (? = 1 AND state <> 'proposed'))
            LIMIT 1`,
           )
           .get(
             action.connectionId,
             ...PLACEMENT_OPEN_STATES,
             action.sourceShardId,
-            options.oneAutoPerConnection === true ? 1 : 0,
+            options.aloneOnConnection === true ? 1 : 0,
           );
         return taken ? null : insertPlacementAction(db, stored, steps);
       })
