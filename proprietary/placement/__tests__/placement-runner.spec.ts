@@ -5162,7 +5162,7 @@ describe('PlacementRunner', () => {
         ]);
       });
 
-      it('creates no rollback and ends rollback_failed when another node owns a slot of the move now', async () => {
+      it('stores a rollback that moved nothing and ends rollback_failed when another node owns a slot of the move now', async () => {
         await start();
         ownedBySrc([[20, 100]]);
         whileRollingBack(() => {
@@ -5174,15 +5174,23 @@ describe('PlacementRunner', () => {
 
         await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
 
-        expect(await store.getPlacementAction('action-2')).toBeNull();
+        expect(await rollback()).toMatchObject({
+          action: {
+            kind: 'rollback',
+            rollbackOf: 'action-1',
+            state: 'rollback_failed',
+            message: 'Some slots moved to another node since, so none were moved back.',
+          },
+          steps: [],
+        });
         expect(await stored()).toMatchObject({
           state: 'rollback_failed',
-          rolledBackBy: null,
+          rolledBackBy: 'action-2',
           message: 'Some slots moved to another node since, so none were moved back.',
         });
       });
 
-      it('creates no rollback and ends rolled_back when every slot is back on the source', async () => {
+      it('stores a rollback that moved nothing and ends rolled_back when every slot is back on the source', async () => {
         await start();
         ownedBySrc([[20, 100]]);
         whileRollingBack(() => {
@@ -5195,12 +5203,48 @@ describe('PlacementRunner', () => {
 
         await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
 
-        expect(await store.getPlacementAction('action-2')).toBeNull();
+        expect(await rollback()).toMatchObject({
+          action: {
+            kind: 'rollback',
+            state: 'rolled_back',
+            message: 'Every slot was back on its source already.',
+          },
+          steps: [],
+        });
         expect(await stored()).toMatchObject({
           state: 'rolled_back',
-          rolledBackBy: null,
+          rolledBackBy: 'action-2',
           message: 'Every slot was back on its source already.',
         });
+      });
+
+      it('keeps the original linked to the rollback another monitor created before this one found every slot back', async () => {
+        await start();
+        ownedBySrc([[20, 100]]);
+        port.pings.set('t1', 80);
+        const other = runner(port, 'monitor-2');
+        const read = port.readSlotMoves.bind(port);
+        let racing = true;
+        port.readSlotMoves = async (connectionId?: string) => {
+          if (
+            racing &&
+            (await store.getPlacementAction('action-1'))?.action.state === 'rolling_back'
+          ) {
+            racing = false;
+            await other.tick();
+            ownedBySrc([[0, 100]]);
+            port.nodes = port.nodes.map((each) =>
+              each.id === 't1' || each.id === 't2' ? { ...each, slots: [] } : each,
+            );
+          }
+          return read(connectionId);
+        };
+
+        await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+        expect(await stored()).toMatchObject({ state: 'rolling_back', rolledBackBy: 'action-2' });
+        expect((await rollback()).action.state).not.toBe('rolled_back');
+        expect((await rollback()).steps.length).toBeGreaterThan(0);
       });
 
       it('creates no rollback while the cluster cannot be read, and creates it once it can', async () => {
