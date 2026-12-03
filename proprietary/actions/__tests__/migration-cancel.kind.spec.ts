@@ -223,6 +223,47 @@ describe('MigrationCancelKind', () => {
     });
   });
 
+  describe('a job the target lists as finished', () => {
+    const sourceStillMigrating = {
+      report: {
+        ...report([]),
+        jobViews: [
+          { jobName: 'job-1', sourceNodeId: 'n1', targetNodeId: 'n2', state: 'migrating' as const },
+        ],
+        finishedJobs: ['job-1'],
+      },
+      nodes: [],
+    };
+
+    it('still runs while the source lists it as migrating', async () => {
+      const { kind } = setup({
+        readSlotMoves: jest.fn().mockResolvedValue(sourceStillMigrating),
+      });
+      expect(await kind.validate(migrationCancelAction())).toEqual([]);
+      expect(await kind.inPlace(migrationCancelAction())).toBe(false);
+    });
+
+    it('does not run when only the target still lists its import', async () => {
+      const { kind } = setup({
+        readSlotMoves: jest.fn().mockResolvedValue({
+          report: {
+            ...report([]),
+            jobViews: [
+              {
+                jobName: 'job-1',
+                sourceNodeId: 'n1',
+                targetNodeId: 'n2',
+                state: 'importing' as const,
+              },
+            ],
+          },
+          nodes: [],
+        }),
+      });
+      expect((await kind.validate(migrationCancelAction()))[0].kind).toBe('stale');
+    });
+  });
+
   describe('inPlace', () => {
     it('is true once none of its jobs runs on the source, false while one does', async () => {
       const gone = setup({
@@ -587,6 +628,29 @@ describe('MigrationCancelKind', () => {
       expect((await redis.kind.support('seed')).issues[0].detail).toContain(
         'CLUSTER MIGRATION CANCEL',
       );
+    });
+
+    it('judges the primaries that answered, so a hung node does not switch the kind off', async () => {
+      const oneHung = setup({
+        readPlacementPrimaries: jest.fn().mockResolvedValue([
+          {
+            address: 'a:1',
+            server: { dbType: 'valkey', version: '9.0.0' },
+            migrateSlotsCommand: true,
+          },
+          { address: 'b:1', server: null, migrateSlotsCommand: null },
+        ]),
+      });
+      expect(await oneHung.kind.support('seed')).toEqual({ issues: [], maxMode: 'approve' });
+      const allHung = setup({
+        readPlacementPrimaries: jest
+          .fn()
+          .mockResolvedValue([{ address: 'b:1', server: null, migrateSlotsCommand: null }]),
+      });
+      expect((await allHung.kind.support('seed')).issues[0]).toMatchObject({
+        reason: 'server_version',
+        detail: 'The server versions of the primaries could not be read.',
+      });
     });
 
     it('allows Approve on a supported cluster', async () => {

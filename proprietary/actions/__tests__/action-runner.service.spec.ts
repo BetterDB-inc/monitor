@@ -5,7 +5,7 @@ import {
   type ActionNodeResult,
 } from '@betterdb/shared';
 import type { ActivityService } from '@app/activity/activity.service';
-import { ActionRunnerService } from '../action-runner.service';
+import { ACTION_END_ATTEMPTS, ActionRunnerService } from '../action-runner.service';
 import { newAction } from '../actions.service';
 import type { ActionRunContext } from '../action-kind';
 import { draft, kit, type Kit } from './action-test-kit';
@@ -270,6 +270,52 @@ describe('ActionRunnerService', () => {
     k.handlers[0].inPlace.mockRejectedValue(new Error('down'));
     await runner(k).tick();
     expect((await k.storage.getAction(action.id))?.state).toBe('failed');
+  });
+
+  it('keeps a verified run verified when storing its end fails once', async () => {
+    const k = await kit();
+    const action = await approved(k);
+    k.handlers[0].execute.mockResolvedValue({
+      nodes: [node('done')],
+      verified: true,
+      warnings: [],
+    });
+    const transition = k.storage.transitionAction.bind(k.storage);
+    let failures = 1;
+    jest.spyOn(k.storage, 'transitionAction').mockImplementation(async (id, from, patch) => {
+      if (patch.state === 'succeeded' && failures-- > 0) throw new Error('database is locked');
+      return transition(id, from, patch);
+    });
+    const run = runner(k);
+    run.sleep = jest.fn().mockResolvedValue(undefined);
+    await run.tick();
+    expect(await k.storage.getAction(action.id)).toMatchObject({
+      state: 'succeeded',
+      result: { verified: true },
+    });
+    expect(run.sleep).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves a run for recovery when its end cannot be stored, never recording it failed', async () => {
+    const k = await kit();
+    const action = await approved(k);
+    k.handlers[0].execute.mockResolvedValue({
+      nodes: [node('done')],
+      verified: true,
+      warnings: [],
+    });
+    const transition = k.storage.transitionAction.bind(k.storage);
+    jest.spyOn(k.storage, 'transitionAction').mockImplementation(async (id, from, patch) => {
+      if (patch.state === 'succeeded' || patch.state === 'failed') {
+        throw new Error('database is locked');
+      }
+      return transition(id, from, patch);
+    });
+    const run = runner(k);
+    run.sleep = jest.fn().mockResolvedValue(undefined);
+    await run.tick();
+    expect((await k.storage.getAction(action.id))?.state).toBe('running');
+    expect(run.sleep).toHaveBeenCalledTimes(ACTION_END_ATTEMPTS - 1);
   });
 
   it('runs an allowed action even when it was approved longer ago than the TTL', async () => {

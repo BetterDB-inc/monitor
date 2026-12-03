@@ -61,7 +61,8 @@ Slot moves keep their own policy, approvals and verification on the Cluster page
 - **Detects:** an atomic slot migration (Valkey 9.0+) that the [`slot_migration_stuck`](anomaly-detection.md#slot_migration_stuck) detector reports. Legacy `MIGRATING`/`IMPORTING` moves and Redis migrations are not handled. A migration that a slot move of BetterDB's own is running is left to that slot move.
 - **Sends:** `CLUSTER CANCELSLOTMIGRATIONS` to the source node of the migration, once.
 - **Stops it:** the migration is no longer running (the proposal expires), or the node is also the source of another running migration. `CLUSTER CANCELSLOTMIGRATIONS` cancels every migration the node is the source of, so BetterDB only sends it when each of those is one it proposed to cancel. A migration that only imports into the node is not affected and does not stop the cancel.
-- **Verifies:** it reads the node's migrations once a second for up to 30 seconds and is done when the stuck jobs are gone.
+- **Verifies:** it reads the node's migrations once a second for up to 30 seconds and is done when the stuck jobs are gone. The source node's own listing decides whether a job still runs, also when the target already lists its import as failed.
+- **A node that does not answer** does not switch the kind off. The server version is judged on the primaries that answered, since a stuck migration often has one that doesn't.
 - **Revert:** none. Start the migration again if it is still wanted.
 - **Install flag:** `BETTERDB_SLOT_MIGRATION=true`.
 - An install without sign-in may approve it, as it can already run the same command from a slot rebalance. The activity log records an anonymous actor with the request IP. In cloud mode, where workspace roles are not checked yet, it needs sign-in like the other kind.
@@ -78,7 +79,8 @@ Slot moves keep their own policy, approvals and verification on the Cluster page
   - a node that does not answer after the command was sent: BetterDB records it as **maybe sent**, never as done or failed, and stops.
 - **Writes the config file** only when you tick **Also write it to the config file (CONFIG REWRITE)** on approval. A failed `CONFIG REWRITE` is a warning, not a failure. Without it the change is lost when a node restarts.
 - **Verifies:** every node reads back the new value.
-- **Revert:** within 24 hours of the end, the **Revert** button sets each node that was changed back to the value it had before. The revert is an action of its own, goes through the same checks, and can't itself be reverted.
+- **Revert:** within 24 hours of the end, the **Revert** button sets each node that was changed back to the value it had before. A node that may have been changed (the command was sent and got no answer, or the new value could not be read back) is included: the revert reads it first and sets it back only if it holds the new value.
+- **When the nodes of the cluster change** after a proposal was made, that proposal goes stale and a new one for the current nodes replaces it. The revert is an action of its own, goes through the same checks, and can't itself be reverted.
 - **Install flag:** `BETTERDB_CONFIG_ACTIONS=true`.
 - It needs a signed-in admin. An install without sign-in can see the proposals but not approve them.
 
@@ -87,7 +89,7 @@ Slot moves keep their own policy, approvals and verification on the Cluster page
 Every approval, and every attempt to run an approved action, checks on fresh reads:
 
 - the kind's mode and the connection's support;
-- that the problem is still there (a proposal whose problem is gone expires);
+- that the problem is still there (a proposal whose problem is gone expires, and a problem a fresh check already finds gone is not proposed);
 - that no other action, generic or slot move, holds a node this action touches;
 - that no slot move is proposed or running on those nodes;
 - for config changes, that `CLUSTER INFO` reports `cluster_state:ok` and every node of the cluster can be reached.

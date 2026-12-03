@@ -12,6 +12,7 @@ import {
   type Action,
   type ActionGateResult,
   type ActionNodeResult,
+  type ActionPatch,
   type ActionResult,
 } from '@betterdb/shared';
 import type { StoragePort } from '@app/common/interfaces/storage-port.interface';
@@ -22,6 +23,8 @@ import { ActionsService } from './actions.service';
 export const ACTION_RUN_EVERY_MS = 5_000;
 export const ACTION_FREE_LOCKS_EVERY_MS = 60_000;
 export const ACTION_MESSAGE_MAX = 500;
+export const ACTION_END_ATTEMPTS = 3;
+export const ACTION_END_RETRY_MS = 500;
 
 function errorText(err: unknown): string {
   return (err instanceof Error ? err.message : String(err)).slice(0, ACTION_MESSAGE_MAX);
@@ -63,6 +66,7 @@ export class ActionRunnerService implements OnModuleInit, OnModuleDestroy {
   private ticking: Promise<void> | null = null;
   private freedAt = 0;
   private readonly runningHere = new Set<string>();
+  sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
   constructor(
     @Inject('STORAGE_CLIENT') private readonly storage: StoragePort,
@@ -177,26 +181,47 @@ export class ActionRunnerService implements OnModuleInit, OnModuleDestroy {
           throw new Error('The action is no longer running; stopped before the next node.');
       },
     };
-    let ended: Action | null;
     this.runningHere.add(started.id);
     try {
-      const result = await handler.execute(started, context);
-      ended = await this.storage.transitionAction(started.id, ['running'], {
-        state: result.verified ? 'succeeded' : 'failed',
-        result,
-        message: endMessage(result),
-      });
-    } catch (err) {
-      ended = await this.storage.transitionAction(started.id, ['running'], {
-        state: 'failed',
-        result: { nodes: notes, verified: false, warnings: [] },
-        message: errorText(err),
-      });
+      let patch: ActionPatch;
+      try {
+        const result = await handler.execute(started, context);
+        patch = {
+          state: result.verified ? 'succeeded' : 'failed',
+          result,
+          message: endMessage(result),
+        };
+      } catch (err) {
+        patch = {
+          state: 'failed',
+          result: { nodes: notes, verified: false, warnings: [] },
+          message: errorText(err),
+        };
+      }
+      const ended = await this.end(started.id, patch);
+      if (ended) await this.recordEnd(ended);
     } finally {
       this.runningHere.delete(started.id);
     }
-    if (ended) await this.recordEnd(ended);
     return true;
+  }
+
+  // A storage error here must not turn a finished run into a failed one, so the write is
+  // tried again; if it keeps failing the action stays running and recovery ends it.
+  private async end(id: string, patch: ActionPatch): Promise<Action | null> {
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        return await this.storage.transitionAction(id, ['running'], patch);
+      } catch (err) {
+        if (attempt >= ACTION_END_ATTEMPTS) {
+          this.logger.warn(
+            `Could not store the end of action ${id} (${errorText(err)}); recovery will end it.`,
+          );
+          return null;
+        }
+        await this.sleep(ACTION_END_RETRY_MS);
+      }
+    }
   }
 
   private async recordEnd(action: Action): Promise<void> {

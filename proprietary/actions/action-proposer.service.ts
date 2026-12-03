@@ -100,6 +100,13 @@ export class ActionProposerService implements OnModuleInit, OnModuleDestroy {
           ) {
             continue;
           }
+          const candidate = newAction(connectionId, handler.kind, draft, effective, now);
+          if (
+            !proposed.some((old) => old.findingKey === draft.findingKey) &&
+            (await this.alreadyGone(handler, candidate))
+          ) {
+            continue;
+          }
           for (const old of proposed) {
             if (old.findingKey === draft.findingKey || !handler.replaces?.(old, draft)) continue;
             await this.storage.transitionAction(old.id, ['proposed'], {
@@ -107,9 +114,7 @@ export class ActionProposerService implements OnModuleInit, OnModuleDestroy {
               message: 'A newer proposal for the same problem replaces this one.',
             });
           }
-          await this.storage.createActionIfNoneOpen(
-            newAction(connectionId, handler.kind, draft, effective, now),
-          );
+          await this.storage.createActionIfNoneOpen(candidate);
         }
         const present = new Set(drafts.map((draft) => draft.findingKey));
         for (const action of proposed) {
@@ -130,6 +135,13 @@ export class ActionProposerService implements OnModuleInit, OnModuleDestroy {
         message: 'Nobody decided in time.',
       });
     }
+  }
+
+  // discover reads what the detectors last saw; a fresh check keeps a problem that was
+  // just fixed from being proposed again.
+  private async alreadyGone(handler: ActionKindHandler, candidate: Action): Promise<boolean> {
+    const blockers = await handler.validate(candidate).catch(() => null);
+    return blockers?.some((blocker) => blocker.kind === 'stale') === true;
   }
 
   private async proposedOf(connectionId: string, handler: ActionKindHandler): Promise<Action[]> {

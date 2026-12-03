@@ -30,6 +30,29 @@ describe('ActionProposerService', () => {
     expect(actions[0].id).toMatch(/^act:[0-9a-f-]{36}$/);
   });
 
+  it('does not store a draft that a fresh check already finds gone', async () => {
+    const k = await kit();
+    k.handlers[0].discover.mockResolvedValue([draft('config:p')]);
+    k.handlers[0].validate.mockResolvedValue([{ kind: 'stale', detail: 'gone' }]);
+    const run = proposer(k);
+    await run.tick(1_000);
+    expect(await stored(k)).toHaveLength(0);
+    k.handlers[0].validate.mockRejectedValue(new Error('down'));
+    await run.tick(2_000);
+    expect(await stored(k)).toHaveLength(1);
+  });
+
+  it('does not check a draft again once its proposal is open', async () => {
+    const k = await kit();
+    k.handlers[0].discover.mockResolvedValue([draft('config:p')]);
+    const run = proposer(k);
+    await run.tick(1_000);
+    k.handlers[0].validate.mockClear();
+    await run.tick(2_000);
+    expect(k.handlers[0].validate).not.toHaveBeenCalled();
+    expect(await stored(k)).toHaveLength(1);
+  });
+
   it('expires a proposal when its finding disappears, but not when discover throws', async () => {
     const k = await kit();
     k.handlers[0].discover.mockResolvedValue([draft('config:p')]);

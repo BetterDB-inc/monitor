@@ -75,12 +75,17 @@ export function jobNameOf(finding: SlotMigrationFinding): string | null {
     : null;
 }
 
-// CLUSTER CANCELSLOTMIGRATIONS only stops the migrations a node is the source of.
+// CLUSTER CANCELSLOTMIGRATIONS only stops the migrations a node is the source of. The node's
+// own listing decides: a job it still lists as migrating runs, even when its target lists the
+// import as finished or failed.
 function exportsOf(report: RunReport, nodeId: string): Set<string> {
   const finished = new Set(report.finishedJobs);
   return new Set(
     report.jobViews.flatMap((view) =>
-      view.jobName !== undefined && !finished.has(view.jobName) && view.sourceNodeId === nodeId
+      view.jobName !== undefined &&
+      view.sourceNodeId === nodeId &&
+      view.state !== 'importing' &&
+      (view.state === 'migrating' || !finished.has(view.jobName))
         ? [view.jobName]
         : [],
     ),
@@ -92,20 +97,22 @@ function readCovers(report: RunReport, nodeId: string): boolean {
 }
 
 function serverIssue(primaries: PlacementPrimaryRead[] | null): ActionSupportIssue | null {
-  if (!primaries || primaries.length === 0 || primaries.some((primary) => !primary.server)) {
+  // A stuck migration often has a node that does not answer, so judge the primaries that did.
+  const read = (primaries ?? []).filter((primary) => primary.server);
+  if (read.length === 0) {
     return {
       reason: 'server_version',
       detail: 'The server versions of the primaries could not be read.',
     };
   }
-  if (primaries.every((primary) => primary.server?.dbType === 'redis')) {
+  if (read.every((primary) => primary.server?.dbType === 'redis')) {
     return {
       reason: 'server_version',
       detail:
         'Redis slot migrations are cancelled with CLUSTER MIGRATION CANCEL, which BetterDB does not send.',
     };
   }
-  const behind = primaries.filter(
+  const behind = read.filter(
     (primary) => primary.server?.dbType !== 'valkey' || atomicMigration(primary.server) !== true,
   );
   if (behind.length === 0) return null;

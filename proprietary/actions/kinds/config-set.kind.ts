@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import type {
   Action,
   ActionBlocker,
@@ -83,6 +84,23 @@ function orderOf(nodes: readonly SlotMoveNode[]): Map<string, number> {
 
 const errorText = (call: NodeCommandCall) => ('message' in call ? call.message : '');
 
+// A proposal covers the nodes the cluster had when it was made, so the node set is part of
+// what identifies it: a changed cluster gets a new proposal that replaces the old one.
+function nodesKey(nodeIds: readonly string[]): string {
+  return createHash('sha1')
+    .update([...nodeIds].sort().join(','))
+    .digest('hex')
+    .slice(0, 12);
+}
+
+// A node the action changed, or may have: the command was sent and either got no answer or
+// the new value could not be read back. Those are recorded with no value after.
+export function mayHaveChanged(node: ActionNodeResult): boolean {
+  if (node.before === null) return false;
+  if (node.status === 'done') return true;
+  return (node.status === 'maybe_sent' || node.status === 'failed') && node.after === null;
+}
+
 export class ConfigSetKind implements ActionKindHandler {
   readonly kind = 'config_set' as const;
   readonly label = 'Apply a recommended config change';
@@ -156,7 +174,7 @@ export class ConfigSetKind implements ActionKindHandler {
       };
       if (current.every((node) => node.current === fix.target)) continue;
       drafts.push({
-        findingKey: `config:${fix.parameter}`,
+        findingKey: `config:${fix.parameter}:${nodesKey(current.map((node) => node.nodeId))}`,
         title: fix.title,
         reason: fix.reason,
         nodeIds: current.map((node) => node.nodeId),
@@ -203,6 +221,15 @@ export class ConfigSetKind implements ActionKindHandler {
     } catch {
       return [{ kind: 'unknown', detail: 'Could not list the cluster nodes.' }];
     }
+    const listed = new Set(nodes.map((node) => node.id));
+    if (
+      payload.nodes.length !== listed.size ||
+      payload.nodes.some((entry) => !listed.has(entry.nodeId))
+    ) {
+      return [
+        { kind: 'stale', detail: 'The nodes of the cluster changed since this was proposed.' },
+      ];
+    }
     const values = await Promise.all(
       payload.nodes.map(async (entry) => {
         const node = nodes.find((each) => each.id === entry.nodeId);
@@ -239,6 +266,15 @@ export class ConfigSetKind implements ActionKindHandler {
 
   private targetOf(payload: ConfigSetPayload, nodeId: string): string {
     return payload.targets?.[nodeId] ?? payload.target;
+  }
+
+  replaces(existing: Action, draft: ActionDraft): boolean {
+    return (
+      existing.revertOf === null &&
+      existing.findingKey !== draft.findingKey &&
+      (existing.payload as ConfigSetPayload).parameter ===
+        (draft.payload as ConfigSetPayload).parameter
+    );
   }
 
   withApproval(action: Action, options: ActionApproveOptions): ConfigSetPayload {
@@ -330,7 +366,9 @@ export class ConfigSetKind implements ActionKindHandler {
           this.supportCache.clear(action.connectionId);
         }
         const status = set.status === 'reply_error' ? 'failed' : set.status;
-        await record(result(status, set.message, before, null));
+        await record(
+          result(status, set.message, before, set.status === 'reply_error' ? before : null),
+        );
         break;
       }
       const check = await this.deps.cluster.callNode(action.connectionId, node, [
@@ -379,6 +417,16 @@ export class ConfigSetKind implements ActionKindHandler {
       }
     }
     const changed = results.filter((each) => each.status === 'done');
+    const unsure = results.filter((each) => each.status !== 'done' && mayHaveChanged(each));
+    if (unsure.length > 0) {
+      warnings.push(
+        `${unsure
+          .map((each) => each.address)
+          .join(
+            ', ',
+          )} may have been changed too: the command was sent and the new value could not be read back. Revert sets it back if it was.`,
+      );
+    }
     if (!verified && changed.length > 0) {
       warnings.push(
         `The run stopped before every node was set, so nothing was written to the config file. The change on ${changed
@@ -394,7 +442,7 @@ export class ConfigSetKind implements ActionKindHandler {
   revert(action: Action): ActionDraft | null {
     const payload = action.payload as ConfigSetPayload;
     const restore = (action.result?.nodes ?? []).filter(
-      (node) => node.status === 'done' && node.before !== null,
+      (node) => mayHaveChanged(node) && node.before !== this.targetOf(payload, node.nodeId),
     );
     if (restore.length === 0) return null;
     const targets = Object.fromEntries(restore.map((node) => [node.nodeId, node.before as string]));
@@ -416,7 +464,7 @@ export class ConfigSetKind implements ActionKindHandler {
         nodes: restore.map((node) => ({
           nodeId: node.nodeId,
           address: node.address,
-          current: node.after,
+          current: node.after ?? this.targetOf(payload, node.nodeId),
         })),
         targets,
       },

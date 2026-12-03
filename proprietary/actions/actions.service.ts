@@ -501,7 +501,15 @@ export class ActionsService {
     }
     if (action.revertOf !== null) return 'A revert cannot itself be reverted.';
     if (action.revertedBy !== null) return 'This action was already reverted.';
-    if (!action.result?.nodes.some((node) => node.status === 'done')) {
+    if (
+      !action.result?.nodes.some(
+        (node) =>
+          node.status === 'done' ||
+          ((node.status === 'maybe_sent' || node.status === 'failed') &&
+            node.before !== null &&
+            node.after === null),
+      )
+    ) {
       return 'No node was changed, so there is nothing to revert.';
     }
     if (action.endedAt === null || now - action.endedAt > ACTION_REVERT_WINDOW_MS) {

@@ -132,7 +132,7 @@ describe('ConfigSetKind', () => {
     it('locks every node and sends only to the ones not at the target', async () => {
       const { kind } = setup({ values: { n2: 'yes' } });
       const [draft] = await kind.discover('seed');
-      expect(draft.findingKey).toBe('config:fake-param');
+      expect(draft.findingKey).toMatch(/^config:fake-param:[0-9a-f]{12}$/);
       expect(draft.nodeIds).toEqual(['n1', 'n2', 'n3']);
       expect(draft.commands.map((command) => command.nodeId)).toEqual(['n1', 'n3']);
       expect(draft.commands[0].command).toBe('CONFIG SET fake-param yes');
@@ -196,6 +196,38 @@ describe('ConfigSetKind', () => {
       const { kind, action, cluster } = setup();
       cluster.readSlotMoves.mockRejectedValue(new Error('down'));
       expect((await kind.validate(action))[0].kind).toBe('unknown');
+    });
+
+    it('is stale when the nodes of the cluster changed since it was proposed', async () => {
+      const grown = setup({
+        nodes: [
+          node('n1', 'master'),
+          node('n2', 'master'),
+          node('n3', 'replica'),
+          node('n4', 'replica'),
+        ],
+      });
+      expect(await grown.kind.validate(grown.action)).toEqual([
+        { kind: 'stale', detail: 'The nodes of the cluster changed since this was proposed.' },
+      ]);
+      const replaced = setup({
+        nodes: [node('n1', 'master'), node('n2', 'master'), node('n9', 'replica')],
+      });
+      expect((await replaced.kind.validate(replaced.action))[0].kind).toBe('stale');
+    });
+
+    it('proposes under a new key when the node set changes, and that proposal replaces the old one', async () => {
+      const before = setup();
+      const after = setup({
+        nodes: [node('n1', 'master'), node('n2', 'master'), node('n9', 'replica')],
+      });
+      const [oldDraft] = await before.kind.discover('seed');
+      const [newDraft] = await after.kind.discover('seed');
+      expect(newDraft.findingKey).not.toBe(oldDraft.findingKey);
+      const open = { ...before.action, findingKey: oldDraft.findingKey };
+      expect(before.kind.replaces(open, newDraft)).toBe(true);
+      expect(before.kind.replaces(open, oldDraft)).toBe(false);
+      expect(before.kind.replaces({ ...open, revertOf: 'act:0' }, newDraft)).toBe(false);
     });
 
     it('has no blockers of its own for a revert', async () => {
@@ -287,6 +319,39 @@ describe('ConfigSetKind', () => {
       ]);
     });
 
+    it('says a node may have been changed when its new value could not be read back', async () => {
+      const gets: Record<string, number> = {};
+      const { kind, action, context } = setup({
+        script: (args, nodeId) => {
+          if (args[1] !== 'GET') return { status: 'replied', reply: 'OK' };
+          gets[nodeId] = (gets[nodeId] ?? 0) + 1;
+          return gets[nodeId] === 1
+            ? { status: 'replied', reply: [args[2], 'no'] }
+            : { status: 'not_sent', message: 'timed out' };
+        },
+      });
+      const result = await kind.execute(action, context);
+      expect(result.nodes).toEqual([
+        expect.objectContaining({ nodeId: 'n1', status: 'failed', before: 'no', after: null }),
+      ]);
+      expect(result.warnings).toEqual([
+        '10.0.0.1:6379 may have been changed too: the command was sent and the new value could not be read back. Revert sets it back if it was.',
+      ]);
+    });
+
+    it('records the unchanged value for a node that refused the change', async () => {
+      const { kind, action, context } = setup({
+        script: (args) =>
+          args[1] === 'GET'
+            ? { status: 'replied', reply: [args[2], 'no'] }
+            : { status: 'reply_error', message: 'ERR refused' },
+      });
+      const result = await kind.execute(action, context);
+      expect(result.nodes[0]).toMatchObject({ status: 'failed', before: 'no', after: 'no' });
+      expect(result.warnings).toEqual([]);
+      expect(kind.revert({ ...action, state: 'failed', result })).toBeNull();
+    });
+
     it('records a timeout after sending as maybe_sent and stops', async () => {
       const { kind, action, sent, context } = setup({
         script: (args) =>
@@ -364,7 +429,7 @@ describe('ConfigSetKind', () => {
   });
 
   describe('revert', () => {
-    it('restores each done node to its previous value, only for done nodes', () => {
+    it('restores the nodes that were changed or may have been, and leaves out the rest', () => {
       const { kind, action } = setup();
       const at = 1;
       const draft = kind.revert({
@@ -396,9 +461,18 @@ describe('ConfigSetKind', () => {
               nodeId: 'n3',
               address: '10.0.0.3:6379',
               status: 'failed',
-              message: 'x',
+              message: 'Could not read the value back (timed out).',
               before: 'no',
               after: null,
+              at,
+            },
+            {
+              nodeId: 'n4',
+              address: '10.0.0.4:6379',
+              status: 'failed',
+              message: 'ERR refused',
+              before: 'no',
+              after: 'no',
               at,
             },
           ],
@@ -407,10 +481,39 @@ describe('ConfigSetKind', () => {
       expect(draft).toMatchObject({
         findingKey: `revert:${action.id}`,
         title: 'Revert fake-param to its previous value',
-        nodeIds: ['n1'],
-        commands: [{ nodeId: 'n1', command: 'CONFIG SET fake-param no' }],
-        payload: { targets: { n1: 'no' }, nodes: [{ nodeId: 'n1', current: 'yes' }] },
+        nodeIds: ['n1', 'n3'],
+        commands: [
+          { nodeId: 'n1', command: 'CONFIG SET fake-param no' },
+          { nodeId: 'n3', command: 'CONFIG SET fake-param no' },
+        ],
+        payload: {
+          targets: { n1: 'no', n3: 'no' },
+          nodes: [
+            { nodeId: 'n1', current: 'yes' },
+            { nodeId: 'n3', current: 'yes' },
+          ],
+        },
       });
+    });
+
+    it.each([
+      ['was changed after all', 'yes', 'done', [['n3', 'CONFIG SET fake-param no']]],
+      ['was not changed', 'no', 'skipped', []],
+    ])('reverts a node whose read-back failed when it %s', async (_name, now, status, expected) => {
+      const { kind, action, sent, context } = setup({ values: { n3: now } });
+      const revert = {
+        ...action,
+        revertOf: 'act:0',
+        nodeIds: ['n3'],
+        payload: configSetPayload({
+          nodes: [{ nodeId: 'n3', address: '10.0.0.3:6379', current: 'yes' }],
+          targets: { n3: 'no' },
+        }),
+      };
+      const result = await kind.execute(revert, context);
+      expect(result.nodes.map((each) => each.status)).toEqual([status]);
+      expect(result.verified).toBe(true);
+      expect(writes(sent)).toEqual(expected);
     });
 
     it('runs a revert with per-node targets', async () => {

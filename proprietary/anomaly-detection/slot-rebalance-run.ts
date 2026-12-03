@@ -75,6 +75,7 @@ export interface RunReport {
     targetNodeId: string;
     slotRange?: string;
     phase?: string;
+    state?: 'migrating' | 'importing';
   }>;
   finishedJobs: string[];
   cancelledJobs?: string[];
@@ -253,7 +254,13 @@ export function recheckFailure(
   const byId = new Map(nodes.map((node) => [node.id, node]));
   const source = byId.get(plan.sourceShardId);
   if (!isHealthyPrimary(source)) return 'source_unhealthy';
-  if (!owns(source, plan.moves.flatMap((move) => move.ranges))) return 'slots_moved';
+  if (
+    !owns(
+      source,
+      plan.moves.flatMap((move) => move.ranges),
+    )
+  )
+    return 'slots_moved';
   if (plan.moves.some((move) => !isHealthyPrimary(byId.get(move.targetShardId)))) {
     return 'target_unhealthy';
   }
@@ -454,7 +461,9 @@ export function cancelledFailure(
   const own = run.jobs.some(
     (job) =>
       job.state !== 'failed' &&
-      (job.jobName !== undefined ? job.jobName === failure.jobName : recent && matchesJob(run, job, entry)),
+      (job.jobName !== undefined
+        ? job.jobName === failure.jobName
+        : recent && matchesJob(run, job, entry)),
   );
   if (!own) return undefined;
   return run.cancelAcceptedAt === undefined ? 'cancel_pending' : 'cancelled';
