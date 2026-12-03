@@ -166,6 +166,18 @@ describe('placementOutcomeOf', () => {
     },
   );
 
+  it.each(['inconclusive', 'worse'] as const)(
+    'keeps the before and projected ratios when a %s verdict stores no measured ratio',
+    (kind) => {
+      const stored = verdict({ verdict: kind, actualDrop: null, measuredNodeRatio: null });
+      expect(placementOutcomeOf(action({ state: 'inconclusive', verdict: stored }))?.metric).toMatchObject({
+        before: 2.4,
+        projected: 1.3,
+        measured: null,
+      });
+    },
+  );
+
   it('has no measured ratio for a move judged worse on PING alone', () => {
     const stored = verdict({ verdict: 'worse', actualDrop: 0, measuredNodeRatio: 0 });
     expect(placementOutcomeOf(action({ state: 'rolled_back', verdict: stored }))?.metric?.measured).toBeNull();
@@ -223,7 +235,7 @@ describe('placementOutcomeOf', () => {
     ['an array', ['pass']],
     ['an unknown verdict', { verdict: 'great' }],
     ['a missing ratio', { verdict: 'pass', nodeRatioBefore: 2 }],
-    ['a non-finite ratio', { ...verdict(), measuredNodeRatio: null }],
+    ['a non-finite ratio', { ...verdict(), nodeRatioBefore: Number.POSITIVE_INFINITY }],
     ['a string ratio', { ...verdict(), projectedNodeRatio: '1.3' }],
   ])('gives no metric for %s', (_name, stored) => {
     expect(placementOutcomeOf(action({ verdict: stored }))?.metric).toBeNull();

@@ -47,26 +47,23 @@ const finite = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value);
 
 function metricOf(stored: StoredVerdict | null): OutcomeMetric | null {
-  if (
-    !stored ||
-    !finite(stored.nodeRatioBefore) ||
-    !finite(stored.projectedNodeRatio) ||
-    !finite(stored.measuredNodeRatio)
-  ) {
+  if (!stored || !finite(stored.nodeRatioBefore) || !finite(stored.projectedNodeRatio)) {
     return null;
   }
-  // The verifier stores 0 for both when it had no node CPU to measure; a verdict that
-  // carries a measured ratio keeps it, also when the verdict itself is inconclusive.
-  const unmeasured =
+  // The verifier stores no measured ratio when it had no node CPU to measure (an unjudged
+  // move, a node that left the listing, worse on PING alone). Rows from before that stored 0
+  // for the ratio and the drop. Either way the before and projected ratios are still shown.
+  const measured = finite(stored.measuredNodeRatio) ? stored.measuredNodeRatio : null;
+  const placeholder =
     (stored.verdict === 'inconclusive' || stored.verdict === 'worse') &&
-    stored.measuredNodeRatio === 0 &&
-    stored.actualDrop === 0;
+    measured === 0 &&
+    (stored.actualDrop === 0 || stored.actualDrop === null);
   return {
     label: 'Hot shard node CPU, times the median',
     unit: 'x median',
     before: stored.nodeRatioBefore,
     projected: stored.projectedNodeRatio,
-    measured: unmeasured ? null : stored.measuredNodeRatio,
+    measured: placeholder ? null : measured,
     lowerIsBetter: true,
   };
 }
