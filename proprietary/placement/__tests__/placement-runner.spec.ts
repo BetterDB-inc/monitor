@@ -4553,6 +4553,17 @@ describe('PlacementRunner', () => {
       expect(one.actionOpen('seed-a')).toBe(false);
     });
 
+    it('stores no measured load for a move a target of which had no node CPU before it', async () => {
+      const { t1: _t1, ...withoutT1 } = BEFORE;
+      await start({}, withoutT1);
+
+      await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+      const action = await stored();
+      expect(action.verdict).toMatchObject({ verdict: 'inconclusive', reason: 'no_samples' });
+      expect(action.loadMeasured).toBeNull();
+    });
+
     it('stores no measured load for a move judged worse on PING without full node CPU', async () => {
       await start({ autoRollback: false }, null);
       port.pings.set('t1', 80);

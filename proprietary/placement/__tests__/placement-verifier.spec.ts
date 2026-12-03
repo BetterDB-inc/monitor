@@ -232,6 +232,8 @@ describe('verifyMove', () => {
 
     expect(verdict.verdict).toBe('inconclusive');
     expect(verdict.reason).toBe('cluster_moved');
+    expect(verdict.actualDrop).toBeNull();
+    expect(verdict.measuredNodeRatio).toBeNull();
   });
 
   it('judges a move that shifts the median by itself instead of calling it inconclusive', () => {
@@ -710,6 +712,8 @@ describe('verifyMove', () => {
     expect(verdict.verdict).toBe('inconclusive');
     expect(verdict.reason).toBe('no_samples');
     expect(verdict.worse).toEqual([]);
+    expect(verdict.actualDrop).toBeNull();
+    expect(verdict.measuredNodeRatio).toBeNull();
   });
 
   it('cannot judge a move whose target has no CPU reading in the window', () => {

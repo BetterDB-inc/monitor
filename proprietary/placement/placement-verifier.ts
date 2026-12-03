@@ -254,7 +254,7 @@ export function verifyMove(input: VerifyMoveInput): PlacementVerdict {
   worse.push(...pinged);
 
   if (worse.length > 0) return { ...measured, verdict: 'worse', worse };
-  if (unread) return { ...measured, verdict: 'inconclusive', worse: [], reason: 'no_samples' };
+  if (unread) return unjudged;
 
   const outside = measuredPrimaries.filter((node) => !inMove.has(node));
   const reference = outside.length > 0 ? outside : measuredPrimaries;
@@ -265,7 +265,7 @@ export function verifyMove(input: VerifyMoveInput): PlacementVerdict {
     Math.abs(referenceMeasured - referenceProjected) >
     PLACEMENT_CLUSTER_MOVED_SHARE * Math.max(referenceProjected, movedCpu)
   ) {
-    return { ...measured, verdict: 'inconclusive', worse: [], reason: 'cluster_moved' };
+    return { ...unjudged, reason: 'cluster_moved' };
   }
 
   const ineffective = actualDrop < settings.verifyTolerance * projectedDrop;
