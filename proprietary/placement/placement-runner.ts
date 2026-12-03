@@ -2607,16 +2607,15 @@ export class PlacementRunner implements SlotMoveFollower {
       await Promise.all([...seeds].map((seedId) => this.readGuardSettings(seedId)));
       return this.skipRound(tick, lateLimit);
     }
-    const [replies] = await Promise.all([
+    const [{ replies, lagMs }] = await Promise.all([
       Promise.all(
         watched.map(({ entry, nodes }) => this.pingAll(entry.action.connectionId, nodes)),
-      ),
+      ).then(async (replies) => ({ replies, lagMs: await this.loopDelayMs('guard') })),
       Promise.all([...seeds].map((seedId) => this.readGuardSettings(seedId))),
     ]);
     if (this.watchedSteps().length === 0) {
       this.port.keepPingClients(this.verifiedPingNodes(this.verifyingEntries()));
     }
-    const lagMs = await this.loopDelayMs('guard');
     const lagLimit = this.guardLagLimitMs(watched);
     if (this.stopped) return [];
     if (watched.length === 0) {

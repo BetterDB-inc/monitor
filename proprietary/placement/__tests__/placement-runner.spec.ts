@@ -2560,6 +2560,29 @@ describe('PlacementRunner', () => {
         expect(port.cancels).toEqual([]);
       });
 
+      it('does not take a stall after the PING replies off their times', async () => {
+        let stalled = false;
+        one.setGate(
+          async () => ({ allowed: true, blockers: [], warnings: [] }),
+          async () => {
+            await new Promise((resolve) => setTimeout(resolve, 5));
+            stalled = true;
+            return storedPolicy({});
+          },
+        );
+        loopDelay = (reader) => {
+          if (reader !== 'guard') return undefined;
+          const lag = stalled ? 20 : 0;
+          stalled = false;
+          return lag;
+        };
+        port.pings.set('t1', 60);
+
+        await guardFor(8);
+
+        expect(port.cancels).toEqual(['src']);
+      });
+
       it('skips rounds on half the PING limit the policy has now', async () => {
         one.setGate(
           async () => ({ allowed: true, blockers: [], warnings: [] }),
