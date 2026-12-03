@@ -21,7 +21,7 @@ import {
   PLACEMENT_STEP_BLOCKED_MS,
   PLACEMENT_STEP_PAUSE_MS,
 } from '../placement-steps';
-import { SYSTEM_PLACEMENT_ACTOR } from '../placement-actor';
+import { SYSTEM_APPROVER, SYSTEM_PLACEMENT_ACTOR } from '../placement-actor';
 import { PLACEMENT_ROLLBACK_BLOCKED_MS } from '../placement-rollback';
 import { PLACEMENT_BUDGET_USED } from '../placement-gate';
 import { PLACEMENT_HTTP_STATUS, placementRefusal } from '../placement-http';
@@ -79,6 +79,35 @@ const storedPolicy = (settings: Partial<PlacementSettings> = {}) => ({
   version: 1,
   invalid: null,
   mode: 'approve' as const,
+});
+
+const autoActionOf = (id: string, autoPlan: RebalancePlan, at: number): PlacementAction => ({
+  id,
+  connectionId: 'seed',
+  clusterNodes: [autoPlan.sourceShardId, ...autoPlan.moves.map((each) => each.targetShardId)],
+  kind: 'spread',
+  state: 'approved',
+  modeAtCreation: 'auto',
+  plan: autoPlan,
+  settingsSnapshot: defaultPlacementSettings(),
+  policyVersion: 1,
+  gateDecisions: [],
+  approvedBy: SYSTEM_APPROVER,
+  proposedBy: 'monitor-1',
+  loadBefore: null,
+  loadProjected: { projectedRatio: 1.2 },
+  loadMeasured: null,
+  verdict: null,
+  sourceShardId: autoPlan.sourceShardId,
+  rollbackOf: null,
+  rolledBackBy: null,
+  createdAt: at,
+  approvedAt: at,
+  startedAt: null,
+  endedAt: null,
+  verifiedAt: null,
+  anomalyEventIds: [],
+  message: null,
 });
 
 class FakePort implements SlotMovePort {
@@ -4469,6 +4498,7 @@ describe('PlacementRunner', () => {
     const start = async (
       settings: Partial<PlacementSettings> = {},
       before: Record<string, number> | null = BEFORE,
+      mode: 'approve' | 'auto' = 'approve',
     ) => {
       port.plans.set('src', {
         ...plan('src'),
@@ -4481,10 +4511,24 @@ describe('PlacementRunner', () => {
         now -= 10 * MINUTE + READ_MS;
         await runFor(10 * MINUTE + READ_MS, before);
       }
-      await one.run('seed-a', 'src', confirmed(), ACTOR, {
-        ...POLICY,
-        settings: { ...defaultPlacementSettings(), ...settings },
-      });
+      if (mode === 'auto') {
+        const autoPlan = port.plans.get('src') ?? plan('src');
+        const steps = stepsOf('action-1', autoPlan, (each) => each.keyCount * 10);
+        ids = 1;
+        const action = await store.createPlacementAction(
+          {
+            ...autoActionOf('action-1', autoPlan, now),
+            settingsSnapshot: { ...defaultPlacementSettings(), ...settings },
+          },
+          steps,
+        );
+        await one.launchApproved(action, steps, []);
+      } else {
+        await one.run('seed-a', 'src', confirmed(), ACTOR, {
+          ...POLICY,
+          settings: { ...defaultPlacementSettings(), ...settings },
+        });
+      }
       await finishMove();
     };
 
@@ -4497,6 +4541,30 @@ describe('PlacementRunner', () => {
       expect(
         Object.fromEntries(Object.entries(nodeCpu).map(([node, cpu]) => [node, Math.round(cpu)])),
       ).toEqual(BEFORE);
+    });
+
+    it('stores the node CPU and the PING baseline before an Auto move when it launches', async () => {
+      port.plans.set('src', plan('src'));
+      one = runner(port, 'monitor-1');
+      cpuSec = {};
+      lastRates = BEFORE;
+      now -= 10 * MINUTE + READ_MS;
+      await runFor(10 * MINUTE + READ_MS, BEFORE);
+      const autoPlan = plan('src');
+      const steps = stepsOf('action-1', autoPlan, (each) => each.keyCount * 10);
+      ids = 1;
+      const action = await store.createPlacementAction(autoActionOf('action-1', autoPlan, now), steps);
+      const pings = [{ nodeId: 'src', shardId: 'src', p50Ms: 1.5 }];
+
+      await one.launchApproved(action, steps, pings);
+
+      const { nodeCpu, ...rest } = (await stored()).loadBefore as {
+        nodeCpu: Record<string, number>;
+      };
+      expect(
+        Object.fromEntries(Object.entries(nodeCpu).map(([node, cpu]) => [node, Math.round(cpu)])),
+      ).toEqual(BEFORE);
+      expect(rest).toEqual({ pings, monitorId: 'monitor-1' });
     });
 
     it('counts a change of state another monitor wrote to an action it follows', async () => {
@@ -5077,6 +5145,26 @@ describe('PlacementRunner', () => {
         port.pings.set('t1', 80);
         await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
       };
+
+      it('rolls back an Auto action that ends worse with the trigger verdict', async () => {
+        await start({}, BEFORE, 'auto');
+        ownedBySrc([[20, 100]]);
+        port.pings.set('t1', 80);
+        await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+        const original = await stored();
+        expect(original).toMatchObject({
+          state: 'rolling_back',
+          modeAtCreation: 'auto',
+          rolledBackBy: 'action-2',
+        });
+        expect(original.verdict).toMatchObject({ verdict: 'worse' });
+        expect((await rollback()).action).toMatchObject({
+          kind: 'rollback',
+          rollbackOf: 'action-1',
+          approvedBy: { source: 'system' },
+        });
+      });
 
       it('stops keeping the PING clients it verified once the move rolls back', async () => {
         await verifyWorse();
@@ -6386,6 +6474,128 @@ describe('PlacementRunner', () => {
           { stepIndex: 1, slotCpuBefore: 75_000, slotCpuNow: null },
         ],
       });
+    });
+  });
+
+  describe('in Auto', () => {
+    const THEIRS = {
+      jobName: 'theirs',
+      sourceNodeId: 't3',
+      targetNodeId: 't2',
+      slotRange: '600-609',
+    };
+    let paused: Array<[string, string]>;
+
+    const autoRunner = (settings: Partial<PlacementSettings> = {}) => {
+      const made = runner();
+      made.setGate(
+        async () => ({ allowed: true, blockers: [], warnings: [] }),
+        async () => storedPolicy(settings),
+      );
+      made.setAutoPause(async (seedId, jobName) => {
+        paused.push([seedId, jobName]);
+      });
+      return made;
+    };
+
+    const launchAuto = async (made: PlacementRunner) => {
+      const autoPlan = plan('src', ['t1', 't2']);
+      const steps = stepsOf('auto-1', autoPlan, (each) => each.keyCount * 10);
+      const action = await store.createPlacementAction(autoActionOf('auto-1', autoPlan, now), steps);
+      await made.launchApproved(action, steps, []);
+      return 'auto-1';
+    };
+
+    const finishFirstStep = async (made: PlacementRunner) => {
+      port.report = {
+        jobViews: [{ jobName: 'job-1', sourceNodeId: 'src', targetNodeId: 't1', slotRange: '0-9' }],
+        finishedJobs: [],
+        failed: [],
+      };
+      now += 1_000;
+      await made.followRuns('seed');
+      port.report = empty();
+      port.nodes = port.nodes.map((each) =>
+        each.id === 't1' ? { ...each, slots: [...each.slots, [0, 9]] } : each,
+      );
+      now += 10_000;
+      await made.followRuns('seed');
+      now += PLACEMENT_STEP_PAUSE_MS;
+    };
+
+    beforeEach(() => {
+      paused = [];
+    });
+
+    it('starts an Auto action approved by the system once it is launched', async () => {
+      const id = await launchAuto(autoRunner());
+
+      expect(port.sends).toEqual([{ source: 'src', targetNodeId: 't1', ranges: [[0, 9]] }]);
+      expect((await store.getPlacementAction(id))?.action.state).toBe('running');
+    });
+
+    it("holds a later Auto step to Auto's halved hourly budget", async () => {
+      const made = autoRunner({ maxMigrationsPerHour: 2 });
+      await launchAuto(made);
+      await finishFirstStep(made);
+
+      await made.tick();
+
+      expect(port.sends).toHaveLength(1);
+    });
+
+    it('pauses Auto when a migration job that is not ours is listed on any primary between steps', async () => {
+      const made = autoRunner();
+      const id = await launchAuto(made);
+      await finishFirstStep(made);
+      port.report = { jobViews: [THEIRS], finishedJobs: [], failed: [] };
+
+      await made.tick();
+
+      expect(paused).toEqual([['seed', 'theirs']]);
+      expect(port.sends).toHaveLength(1);
+      expect(port.cancels).toEqual([]);
+      expect(
+        (await store.getPlacementAction(id))?.steps.map((step) => step.state),
+      ).toEqual(['done', 'planned']);
+    });
+
+    it('pauses Auto when one is listed during a step, without cancelling', async () => {
+      const made = autoRunner();
+      const id = await launchAuto(made);
+      port.report = {
+        jobViews: [
+          { jobName: 'job-1', sourceNodeId: 'src', targetNodeId: 't1', slotRange: '0-9' },
+          THEIRS,
+        ],
+        finishedJobs: [],
+        failed: [],
+      };
+      now += 1_000;
+
+      await made.followRuns('seed');
+
+      expect(paused).toEqual([['seed', 'theirs']]);
+      expect(port.cancels).toEqual([]);
+      expect((await store.getPlacementAction(id))?.action.state).toBe('running');
+    });
+
+    it('does not pause for a foreign job while an Approve action runs', async () => {
+      const made = autoRunner();
+      await made.run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+      port.report = {
+        jobViews: [
+          { jobName: 'job-1', sourceNodeId: 'src', targetNodeId: 't1', slotRange: '0-9' },
+          THEIRS,
+        ],
+        finishedJobs: [],
+        failed: [],
+      };
+      now += 1_000;
+
+      await made.followRuns('seed-a');
+
+      expect(paused).toEqual([]);
     });
   });
 });

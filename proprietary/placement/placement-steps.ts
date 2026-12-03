@@ -1,6 +1,7 @@
 import {
   PLACEMENT_OPEN_STATES,
   PLACEMENT_PROPOSAL_ENDED,
+  autoBudgetOf,
   type PlacementProposalEndedReason,
 } from '@betterdb/shared';
 import type {
@@ -172,6 +173,19 @@ function blockedSince(action: PlacementAction, stepIndex: number, now: number): 
     since = decision.at;
   }
   return since;
+}
+
+export function placementBudgetLimits(
+  action: Pick<PlacementAction, 'kind' | 'modeAtCreation'>,
+  settings: Pick<PlacementSettings, 'maxMigrationsPerHour' | 'maxBytesPerHour'>,
+): { maxMigrationsPerHour: number; maxBytesPerHour: number } {
+  if (action.modeAtCreation === 'auto' && action.kind !== 'rollback') {
+    return autoBudgetOf(settings);
+  }
+  return {
+    maxMigrationsPerHour: settings.maxMigrationsPerHour,
+    maxBytesPerHour: settings.maxBytesPerHour,
+  };
 }
 
 export function nextMove(

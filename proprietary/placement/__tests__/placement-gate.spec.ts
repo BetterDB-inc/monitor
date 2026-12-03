@@ -317,6 +317,20 @@ describe('placementGate', () => {
       expect(kindsOf(result)).toEqual([expected]);
     });
 
+    it.each([
+      ['jobs', (f: PlacementGateFacts) => (f.budget.jobsUsed = 2)],
+      [
+        'bytes',
+        (f: PlacementGateFacts) => {
+          f.budget.bytesUsed = 1024 ** 3;
+          f.moveBytes = 1;
+        },
+      ],
+    ])("holds Auto to half the hourly %s that Approve may use", (_what, change) => {
+      expect(gate(facts(change), 'approve').allowed).toBe(true);
+      expect(kindsOf(gate(facts(change), 'auto'))).toEqual(['budget:cluster:']);
+    });
+
     it('lets a plan through that fits in the budget left', () => {
       expect(gate(facts((f) => (f.budget.jobsUsed = 3))).allowed).toBe(true);
     });

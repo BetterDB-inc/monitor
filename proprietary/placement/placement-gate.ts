@@ -7,7 +7,7 @@ import type {
   PlacementMaintenanceWindow,
   PlacementSettings,
 } from '@betterdb/shared';
-import { placementLatencyLimitMs } from '@betterdb/shared';
+import { autoBudgetOf, placementLatencyLimitMs } from '@betterdb/shared';
 
 export const PLACEMENT_EPOCH_WINDOW_MS = 5 * 60_000;
 export const PLACEMENT_BUDGET_USED: PlacementBlocker = {
@@ -226,16 +226,17 @@ export function placementGate(
     const kind = CLUSTER_EVENTS[event.metricType];
     if (kind) raise(kind, 'cluster', `An open ${event.metricType} event.`);
   }
-  const tooBig = placementMoveTooBig(facts.moveBytes, settings);
+  const limits = purpose === 'auto' ? autoBudgetOf(settings) : settings;
+  const tooBig = placementMoveTooBig(facts.moveBytes, limits);
   if (tooBig) {
     raise('budget', 'cluster', tooBig.detail);
-  } else if (placementBudgetSpent(facts.budget, facts.moveBytes, settings)) {
+  } else if (placementBudgetSpent(facts.budget, facts.moveBytes, limits)) {
     raise('budget', 'cluster', PLACEMENT_BUDGET_USED.detail);
-  } else if (facts.budget.jobsUsed + facts.moveCount > settings.maxMigrationsPerHour) {
+  } else if (facts.budget.jobsUsed + facts.moveCount > limits.maxMigrationsPerHour) {
     raise(
       'budget',
       'cluster',
-      `The plan's ${facts.moveCount} moves would go over the hourly migration budget, which has ${settings.maxMigrationsPerHour - facts.budget.jobsUsed} left.`,
+      `The plan's ${facts.moveCount} moves would go over the hourly migration budget, which has ${limits.maxMigrationsPerHour - facts.budget.jobsUsed} left.`,
     );
   }
   if (facts.paused) raise('paused', 'cluster', 'An admin paused slot moves.');

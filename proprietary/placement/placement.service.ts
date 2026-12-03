@@ -76,6 +76,7 @@ import type {
   PlacementRollbackResult,
 } from './placement-runner';
 import { PLACEMENT_HTTP_STATUS } from './placement-http';
+import { SYSTEM_PLACEMENT_ACTOR } from './placement-actor';
 import { PlacementProposer } from './placement-proposer';
 import {
   isAclRefusal,
@@ -311,6 +312,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       async (seedId) => this.policyReadOf(seedId, await this.cachedPolicy(seedId)),
     );
     this.runner.setProposer(this.proposerOf());
+    this.runner.setAutoPause((seedId, jobName) => this.pauseAuto(seedId, jobName));
     this.anomaly.setClusterNodesObserver((connectionId, nodes, at) => {
       this.clusterNodes.set(connectionId, nodes);
       this.observeEpochs(connectionId, nodes, at);
@@ -351,6 +353,26 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       monitorId: this.runner.monitorId,
       expire: (actionId, message) => this.runner.expireProposal(actionId, message),
       proposed: (action) => this.anomaly.placementActionProposed(action.connectionId, action),
+      launch: (action, steps, pingBaseline) =>
+        this.runner.launchApproved(action, steps, pingBaseline),
+      autoGateOf: async (seedId, plan) => {
+        const targetShardIds = [...new Set(plan.moves.map((move) => move.targetShardId))];
+        const { gate, read } = await this.gateAndRead(
+          seedId,
+          {
+            sourceShardId: plan.sourceShardId,
+            targetShardIds,
+            moveCount: plan.moves.length,
+            moves: plan.moves.map(({ targetShardId, ranges }) => ({ targetShardId, ranges })),
+          },
+          'auto',
+        );
+        return {
+          gate,
+          pingBaseline:
+            pingBaselineFrom(read.nodeFacts, [plan.sourceShardId, ...targetShardIds]) ?? [],
+        };
+      },
       warn: (message) => this.logger.warn(message),
     });
     return () => proposer.tick();
@@ -977,6 +999,44 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     return this.statusOf(seedId, saved);
   }
 
+  private async pauseAuto(seedId: string, jobName: string): Promise<void> {
+    const current = await this.storage.getPlacementPolicy(seedId);
+    if (current?.mode !== 'auto' || typeof current.pausedAt === 'number') return;
+    const now = Date.now();
+    const saved = await this.storage.savePlacementPause({
+      connectionId: seedId,
+      pausedAt: now,
+      updatedAt: now,
+      modeIfNew: 'auto',
+    });
+    this.advancePolicy(seedId);
+    this.policyCache.set(seedId, { at: Date.now(), policy: saved });
+    this.record(
+      {},
+      {
+        actor: SYSTEM_PLACEMENT_ACTOR,
+        action: 'placement.paused',
+        statusCode: 200,
+        ip: '',
+        connectionId: seedId,
+        targetType: 'connection',
+        targetId: seedId,
+        details: { pausedAt: saved.pausedAt ?? null, jobName },
+      },
+    );
+    this.modeChanged(seedId, {
+      from: 'auto',
+      to: 'auto',
+      reason: 'foreign_job',
+      actor: {
+        via: 'system',
+        userId: SYSTEM_PLACEMENT_ACTOR.userId,
+        email: SYSTEM_PLACEMENT_ACTOR.email,
+      },
+      detail: `Auto paused: slot migration job ${jobName} is not ours.`,
+    });
+  }
+
   recordFailure(request: PlacementRequest, failure: PlacementFailure): void {
     const seedId = this.clusterOf(failure.connectionId);
     this.record(request, {
@@ -1015,7 +1075,10 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
-  private record(request: PlacementRequest, input: Parameters<ActivityService['record']>[0]): void {
+  private record(
+    request: Pick<PlacementRequest, 'recorded'>,
+    input: Parameters<ActivityService['record']>[0],
+  ): void {
     if (!this.activity) return;
     request.recorded?.();
     this.activity.record(input).catch((err: unknown) => {

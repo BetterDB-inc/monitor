@@ -61,8 +61,9 @@ import {
   recoverStep,
   stepAsRun,
   stepsOf,
+  placementBudgetLimits,
 } from './placement-steps';
-import { SYSTEM_PLACEMENT_ACTOR } from './placement-actor';
+import { SYSTEM_APPROVER, SYSTEM_PLACEMENT_ACTOR } from './placement-actor';
 import { plannedMovesOf } from './placement-proposer';
 import {
   PLACEMENT_BUDGET_USED,
@@ -422,13 +423,6 @@ const HELD_PROPOSAL = {
   node: 'a node of this plan',
   then: 'so the proposal stays open. Approve it again once that action ends.',
 };
-const SYSTEM_APPROVER: NonNullable<PlacementAction['approvedBy']> = {
-  source: 'system',
-  userId: SYSTEM_PLACEMENT_ACTOR.userId,
-  email: SYSTEM_PLACEMENT_ACTOR.email,
-  via: SYSTEM_PLACEMENT_ACTOR.via,
-  tokenId: SYSTEM_PLACEMENT_ACTOR.tokenId,
-};
 const HELD_ROLLBACK = {
   node: 'a node of this move',
   then: 'so nothing was rolled back. Roll it back again once that action ends.',
@@ -575,6 +569,7 @@ export class PlacementRunner implements SlotMoveFollower {
   private stopped = false;
   private readonly unsavedEvents = new Map<string, string>();
   private proposer: (() => Promise<void>) | null = null;
+  private autoPause: ((seedId: string, jobName: string) => Promise<void>) | null = null;
   private readonly nodeCpu = new Map<string, NodeCpuHistory>();
   private readonly verifyPings = new Map<string, VerifyMoveSample[]>();
 
@@ -773,6 +768,66 @@ export class PlacementRunner implements SlotMoveFollower {
     this.gate = gate;
     this.policyOf = policyOf;
     this.guardPolicyOf = guardPolicyOf;
+  }
+
+  setAutoPause(pause: ((seedId: string, jobName: string) => Promise<void>) | null): void {
+    this.autoPause = pause;
+  }
+
+  async pauseAuto(seedId: string, jobName: string): Promise<void> {
+    if (!this.autoPause) return;
+    try {
+      await this.autoPause(seedId, jobName);
+    } catch (err) {
+      this.warn(`Could not pause Auto on ${seedId} for job ${jobName}: ${errorText(err)}`);
+    }
+  }
+
+  private async pausedOnForeignJob(entry: Entry, report: RunReport): Promise<boolean> {
+    const { action } = entry;
+    if (action.modeAtCreation !== 'auto' || action.kind === 'rollback') return false;
+    if (action.state !== 'approved' && action.state !== 'running') return false;
+    const seedId = action.connectionId;
+    const entries = this.entriesOf(seedId);
+    const steps = entries.flatMap((each) => each.steps);
+    const ours = steps.flatMap((step) => (step.job?.jobName ? [step.job.jobName] : []));
+    const foreign = report.jobViews.find(
+      (view) =>
+        view.jobName !== undefined &&
+        !ours.includes(view.jobName) &&
+        !steps.some(
+          (step) =>
+            LIVE_STEP.includes(step.state) &&
+            matchesJob(stepAsRun(step), stepAsRun(step).jobs[0], view),
+        ),
+    );
+    if (!foreign?.jobName) return false;
+    await this.pauseAuto(seedId, foreign.jobName);
+    return true;
+  }
+
+  async launchApproved(
+    action: PlacementAction,
+    steps: PlacementStep[],
+    pingBaseline: PlacementPingBaseline[],
+  ): Promise<void> {
+    const loadBefore = this.loadBeforeOf(
+      action.connectionId,
+      {
+        mode: action.modeAtCreation,
+        settings: action.settingsSnapshot,
+        version: action.policyVersion,
+        pingBaseline,
+      },
+      this.now(),
+    );
+    const stored = await this.store.transitionPlacementAction(action.id, ['approved'], {
+      state: 'approved',
+      loadBefore,
+    });
+    if (!stored) return;
+    this.remember({ action: stored, steps });
+    await this.tick();
   }
 
   setProposer(proposer: (() => Promise<void>) | null): void {
@@ -2009,6 +2064,10 @@ export class PlacementRunner implements SlotMoveFollower {
             this.port.slotMoveEnded(options.connectionId ?? seedId);
           }
         }
+        const report = read.report;
+        for (const actionId of new Set(live.map((each) => each.entry.action.id))) {
+          await this.pausedOnForeignJob(this.entryOf(seedId, actionId), report);
+        }
       } catch (err) {
         this.warn(`Could not follow the slot rebalance on ${seedId}: ${errorText(err)}`);
       }
@@ -2879,7 +2938,10 @@ export class PlacementRunner implements SlotMoveFollower {
       const policy = this.policyOf ? await this.policyOf(entry.action.connectionId) : null;
       return {
         gate: await this.gate(entry.action, step, policy ?? undefined),
-        limits: policy?.settings ?? entry.action.settingsSnapshot,
+        limits: placementBudgetLimits(
+          entry.action,
+          policy?.settings ?? entry.action.settingsSnapshot,
+        ),
       };
     } catch (err) {
       this.warn(
@@ -2921,6 +2983,7 @@ export class PlacementRunner implements SlotMoveFollower {
       await this.afterGiveBack(seedId, entry.action.id, CLUSTER_UNREADABLE.blockers, null, now);
       return;
     }
+    if (await this.pausedOnForeignJob(entry, read.report)) return;
     const next = entry.steps.find((step) => step.state === 'planned');
     const checked = next ? await this.checkStep(entry, next) : { gate: ALLOWED, limits: null };
     const { gate } = checked;

@@ -1,8 +1,10 @@
 import {
   PLACEMENT_PROPOSAL_ENDED,
   PLACEMENT_PROPOSAL_TTL_MS,
+  autoBudgetOf,
   excludedPrimaryIds,
   type PlacementAction,
+  type PlacementGateResult,
   type PlacementMode,
   type PlacementPolicyInvalid,
   type PlacementSettings,
@@ -30,6 +32,8 @@ import {
   PLACEMENT_PROPOSAL_UNMATCHED,
   stepsOf,
 } from './placement-steps';
+import { SYSTEM_APPROVER } from './placement-actor';
+import type { PlacementPingBaseline } from './placement-guard';
 
 export interface PlacementProposalPolicy {
   mode: PlacementMode;
@@ -67,6 +71,15 @@ export interface PlacementProposerDeps {
   monitorId?: string;
   expire: (actionId: string, message: string) => Promise<PlacementAction | null>;
   proposed?: (action: PlacementAction, steps: PlacementStep[]) => void;
+  launch?: (
+    action: PlacementAction,
+    steps: PlacementStep[],
+    pingBaseline: PlacementPingBaseline[],
+  ) => Promise<void>;
+  autoGateOf?: (
+    seedId: string,
+    plan: RebalancePlan,
+  ) => Promise<{ gate: PlacementGateResult; pingBaseline: PlacementPingBaseline[] }>;
   now?: () => number;
   newId?: () => string;
   warn?: (message: string) => void;
@@ -196,12 +209,18 @@ export class PlacementProposer {
 
   async tick(): Promise<void> {
     let approving: Set<string>;
+    let acting: Set<string>;
     let open: PlacementAction[];
     try {
       const policies = await this.store.listPlacementPolicies();
-      approving = new Set(
-        policies.filter((policy) => policy.mode === 'approve').map((policy) => policy.connectionId),
-      );
+      const seedsIn = (...modes: PlacementMode[]) =>
+        new Set(
+          policies
+            .filter((policy) => modes.includes(policy.mode))
+            .map((policy) => policy.connectionId),
+        );
+      approving = seedsIn('approve');
+      acting = seedsIn('approve', 'auto');
       open = await this.store.listOpenPlacementActions();
     } catch (err) {
       this.warn(`The placement proposer could not read the policies: ${errorText(err)}`);
@@ -215,7 +234,7 @@ export class PlacementProposer {
         this.warn(`The placement proposer could not expire ${action.id}: ${errorText(err)}`);
       }
     }
-    for (const seedId of approving) {
+    for (const seedId of acting) {
       if (!this.deps.knows(seedId)) continue;
       try {
         await this.proposeFor(seedId, open);
@@ -245,7 +264,7 @@ export class PlacementProposer {
       if (gone && (await this.expire(action, gone))) open.splice(open.indexOf(action), 1);
     }
     if (
-      policy.mode !== 'approve' ||
+      (policy.mode !== 'approve' && policy.mode !== 'auto') ||
       policy.paused ||
       (policy.invalid && !policy.invalid.exclusionsReadable)
     )
@@ -256,6 +275,10 @@ export class PlacementProposer {
     const wanted = eligible.filter(
       (plan) => this.deps.triggerOf(seedId, plan.sourceShardId)?.state === 'over',
     );
+    if (policy.mode === 'auto') {
+      if (busy.size === 0) await this.runAuto(seedId, wanted, policy, now);
+      return;
+    }
     let sent: { jobsUsed: number; bytesUsed: number } | null = null;
     let held: Map<string, { jobsUsed: number; bytesUsed: number }> | null = null;
     let rejected: PlacementAction[] | null = null;
@@ -278,7 +301,7 @@ export class PlacementProposer {
           bytesUsed: budget.bytesUsed + use.bytesUsed,
         };
       }
-      const sized = await this.sized(seedId, plan, policy, budget);
+      const sized = await this.sized(seedId, plan, settings, budget);
       if (!sized || (await this.churns(seedId, sized.plan, settings))) continue;
       rejected ??= await this.rejectedSince(seedId, now);
       if (rejected.some((action) => sharesMoves(sized.plan, action))) continue;
@@ -289,9 +312,38 @@ export class PlacementProposer {
         if (!(await this.expire(existing, message))) continue;
         held.delete(plan.sourceShardId);
       }
-      const steps = await this.create(seedId, sized.plan, sized.bytesPerKey, policy, now);
-      if (steps) held.set(plan.sourceShardId, useOf(steps));
+      const created = await this.create(seedId, sized.plan, sized.bytesPerKey, policy, now, false);
+      if (created) held.set(plan.sourceShardId, useOf(created.steps));
     }
+  }
+
+  private async runAuto(
+    seedId: string,
+    wanted: readonly RebalancePlan[],
+    policy: PlacementProposalPolicy,
+    now: number,
+  ): Promise<void> {
+    const { launch, autoGateOf } = this.deps;
+    if (!launch || !autoGateOf) return;
+    const { settings } = policy;
+    const limits = { ...settings, ...autoBudgetOf(settings) };
+    for (const plan of wanted) {
+      if (plan.execution?.available === false || !this.autoWarm(seedId, plan)) continue;
+      const sized = await this.sized(seedId, plan, limits, await this.deps.budgetOf(seedId));
+      if (!sized || (await this.churns(seedId, sized.plan, settings))) continue;
+      const { gate, pingBaseline } = await autoGateOf(seedId, sized.plan);
+      if (!gate.allowed) continue;
+      const created = await this.create(seedId, sized.plan, sized.bytesPerKey, policy, now, true);
+      if (created) await launch(created.action, created.steps, pingBaseline);
+      return;
+    }
+  }
+
+  private autoWarm(seedId: string, plan: RebalancePlan): boolean {
+    return [plan.sourceShardId, ...plan.moves.map((move) => move.targetShardId)].every((shardId) => {
+      const read = this.deps.triggerOf(seedId, shardId);
+      return read !== null && read.state !== 'short_history' && read.autoWarmUntil === null;
+    });
   }
 
   private planGone(
@@ -351,10 +403,9 @@ export class PlacementProposer {
   private async sized(
     seedId: string,
     plan: RebalancePlan,
-    policy: PlacementProposalPolicy,
+    settings: PlacementSettings,
     budget: { jobsUsed: number; bytesUsed: number },
   ): Promise<{ plan: RebalancePlan; bytesPerKey: number } | null> {
-    const { settings } = policy;
     const jobsLeft = settings.maxMigrationsPerHour - budget.jobsUsed;
     if (jobsLeft <= 0) return null;
     const bytesPerKey = await this.deps.bytesPerKeyOf(seedId, plan.sourceShardId);
@@ -377,7 +428,8 @@ export class PlacementProposer {
     bytesPerKey: number,
     policy: PlacementProposalPolicy,
     now: number,
-  ): Promise<PlacementStep[] | null> {
+    auto: boolean,
+  ): Promise<{ action: PlacementAction; steps: PlacementStep[] } | null> {
     const { execution, gate, ...kept } = plan;
     const id = this.newId();
     const steps = stepsOf(id, kept, (move) => Math.round(move.keyCount * bytesPerKey));
@@ -389,13 +441,13 @@ export class PlacementProposer {
         ...new Set([kept.sourceShardId, ...kept.moves.map((move) => move.targetShardId)]),
       ],
       kind: 'spread',
-      state: 'proposed',
-      modeAtCreation: 'approve',
+      state: auto ? 'approved' : 'proposed',
+      modeAtCreation: auto ? 'auto' : 'approve',
       plan: kept,
       settingsSnapshot: policy.settings,
       policyVersion: policy.version,
       gateDecisions: [],
-      approvedBy: null,
+      approvedBy: auto ? SYSTEM_APPROVER : null,
       proposedBy: this.monitorId,
       loadBefore: null,
       loadProjected: source ? { projectedRatio: source.after.ratio } : null,
@@ -405,7 +457,7 @@ export class PlacementProposer {
       rollbackOf: null,
       rolledBackBy: null,
       createdAt: now,
-      approvedAt: null,
+      approvedAt: auto ? now : null,
       startedAt: null,
       endedAt: null,
       verifiedAt: null,
@@ -414,8 +466,8 @@ export class PlacementProposer {
     };
     const created = await this.store.createPlacementActionIfNoneOpen(action, steps);
     if (!created) return null;
-    this.deps.proposed?.(created, steps);
-    return steps;
+    if (!auto) this.deps.proposed?.(created, steps);
+    return { action: created, steps };
   }
 
   private async expire(action: PlacementAction, message: string): Promise<boolean> {
