@@ -111,6 +111,7 @@ interface Setup {
   storage?: MemoryAdapter;
   configs?: Record<string, Partial<DatabaseConnectionConfig>>;
   clusterEnabled?: boolean;
+  clusterProbeFailed?: boolean;
   env?: Record<string, string>;
   signIn?: boolean;
   cloud?: boolean;
@@ -129,8 +130,13 @@ async function setup(options: Setup = {}) {
   const registry = {
     getConfig: jest.fn((id: string) => (configs[id] ? ({ name: id, ...configs[id] } as DatabaseConnectionConfig) : null)),
     get: jest.fn(() => ({
-      getCapabilities: (): { clusterEnabled: boolean; hasClusterSlotStats: boolean } => ({
+      getCapabilities: (): {
+        clusterEnabled: boolean;
+        clusterProbeFailed: boolean;
+        hasClusterSlotStats: boolean;
+      } => ({
         clusterEnabled: options.clusterEnabled ?? true,
+        clusterProbeFailed: options.clusterProbeFailed ?? false,
         hasClusterSlotStats: true,
       }),
     })),
@@ -1347,6 +1353,18 @@ describe('PlacementService', () => {
         },
       });
       expect(webhooks.dispatchPlacementModeChanged).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps Auto when the cluster probe failed at connect', async () => {
+      const t = await optedIn();
+      const probed = await setup({
+        storage: t.storage,
+        clusterEnabled: false,
+        clusterProbeFailed: true,
+      });
+
+      expect(await probed.service.getStatus('seed')).toMatchObject({ mode: 'auto', autoDrop: null });
+      expect(probed.webhooks.dispatchPlacementModeChanged).not.toHaveBeenCalled();
     });
 
     it('answers a status read with Auto kept when the drop write fails', async () => {

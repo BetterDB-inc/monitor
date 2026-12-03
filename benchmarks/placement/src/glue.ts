@@ -73,6 +73,7 @@ export function supportFacts(install: InstallFacts): PlacementSupportFacts {
   const managedBuild = primaries?.find((primary) => isManagedProviderBuild(primary.serverInfo));
   return {
     clusterEnabled: install.clusterEnabled,
+    clusterUnread: false,
     managedProvider: managedPlacementProvider(install.host, managedBuild?.serverInfo),
     clusterWideView: !install.perNodeConnections,
     slotStats: install.slotStatsTopN > 0 && install.slotStatsCommand,

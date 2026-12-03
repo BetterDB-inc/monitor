@@ -1605,8 +1605,11 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     const config = this.registry.getConfig(seedId);
     const client = this.registry.get(seedId);
     let clusterEnabled: boolean;
+    let clusterUnread: boolean;
     try {
-      clusterEnabled = client.getCapabilities().clusterEnabled === true;
+      const capabilities = client.getCapabilities();
+      clusterEnabled = capabilities.clusterEnabled === true;
+      clusterUnread = !clusterEnabled && capabilities.clusterProbeFailed === true;
     } catch {
       return judgeUnconnectedPlacement();
     }
@@ -1622,6 +1625,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     const managedBuild = primaries?.find((primary) => isManagedProviderBuild(primary.serverInfo));
     const support = judgePlacementSupport({
       clusterEnabled,
+      clusterUnread,
       managedProvider: managedPlacementProvider(config?.host, managedBuild?.serverInfo),
       clusterWideView: clusterWide !== false,
       slotStats:
