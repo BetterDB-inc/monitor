@@ -5883,6 +5883,19 @@ describe('PlacementRunner', () => {
           };
         };
 
+        it('reads the linked rollback of a run once to list the runs', async () => {
+          await retried();
+          const linked = (await stored()).rolledBackBy;
+          jest
+            .spyOn(one as unknown as { follow: () => Promise<undefined> }, 'follow')
+            .mockResolvedValue(undefined);
+          const reads = jest.spyOn(store, 'getPlacementAction');
+
+          await one.followRuns('seed-a');
+
+          expect(reads.mock.calls.filter(([id]) => id === linked)).toHaveLength(1);
+        });
+
         it('shows a retried rollback as running on the run, not as blocked', async () => {
           await retried();
 

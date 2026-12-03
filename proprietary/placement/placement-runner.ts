@@ -1773,35 +1773,50 @@ export class PlacementRunner implements SlotMoveFollower {
 
   async settledRollbacks(actions: PlacementAction[]): Promise<PlacementAction[]> {
     const settled: PlacementAction[] = [];
-    for (const action of actions) settled.push(await this.settledRollback(action));
+    for (const action of actions) {
+      settled.push(
+        PLACEMENT_ROLLBACK_RETRYABLE.includes(action.state)
+          ? (await this.settledRollback(action)).action
+          : action,
+      );
+    }
     return settled;
   }
 
-  private async settledRollback(action: PlacementAction): Promise<PlacementAction> {
-    if (
-      action.kind === 'rollback' ||
-      action.rolledBackBy === null ||
-      !PLACEMENT_ROLLBACK_RETRYABLE.includes(action.state)
-    ) {
-      return action;
+  private async settledRollback(
+    action: PlacementAction,
+  ): Promise<{ action: PlacementAction; rollback: PlacementAction | null }> {
+    if (action.kind === 'rollback' || action.rolledBackBy === null) {
+      return { action, rollback: null };
     }
-    try {
-      const rollback = await this.store.getPlacementAction(action.rolledBackBy);
-      if (
-        !rollback ||
-        rollback.action.approvedBy?.source === 'system' ||
-        !TERMINAL_ACTION.has(rollback.action.state) ||
-        rollback.action.state === action.state
-      ) {
-        return action;
-      }
-      await this.endRolledBack(rollback.action, rollback.steps);
-      return (await this.store.getPlacementAction(action.id))?.action ?? action;
-    } catch (err) {
+    const failed = (err: unknown) =>
       this.warn(
         `Could not settle the rollback of placement action ${action.id}: ${errorText(err)}`,
       );
-      return action;
+    let read: Entry | null;
+    try {
+      read = await this.store.getPlacementAction(action.rolledBackBy);
+    } catch (err) {
+      failed(err);
+      return { action, rollback: null };
+    }
+    if (!read) return { action, rollback: null };
+    const rollback = read.action;
+    if (
+      !PLACEMENT_ROLLBACK_RETRYABLE.includes(action.state) ||
+      rollback.approvedBy?.source === 'system' ||
+      !TERMINAL_ACTION.has(rollback.state) ||
+      rollback.state === action.state
+    ) {
+      return { action, rollback };
+    }
+    try {
+      await this.endRolledBack(rollback, read.steps);
+      const settled = (await this.store.getPlacementAction(action.id))?.action ?? action;
+      return { action: settled, rollback };
+    } catch (err) {
+      failed(err);
+      return { action, rollback };
     }
   }
 
@@ -2226,16 +2241,12 @@ export class PlacementRunner implements SlotMoveFollower {
     );
     const views: RebalanceRunView[] = [];
     for (const action of started) {
-      const [settled] = await this.settledRollbacks([action]);
-      const linked =
-        settled.rolledBackBy === null
-          ? null
-          : await this.store.getPlacementAction(settled.rolledBackBy);
-      if (!recent(settled.endedAt) && (!linked || !recent(linked.action.endedAt))) continue;
+      const { action: settled, rollback } = await this.settledRollback(action);
+      if (!recent(settled.endedAt) && (!rollback || !recent(rollback.endedAt))) continue;
       const entry =
         this.cache.get(seedId)?.get(action.id) ?? (await this.store.getPlacementAction(action.id));
       if (!entry) continue;
-      views.push(actionRunView(settled, entry.steps, linked?.action.state));
+      views.push(actionRunView(settled, entry.steps, rollback?.state));
     }
     return views.sort((a, b) => b.startedAt - a.startedAt);
   }
