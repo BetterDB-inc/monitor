@@ -11,7 +11,13 @@ import type {
   RebalanceRunJob,
   RebalanceRunState,
 } from '../../types/anomaly';
-import { REBALANCE_BLOCKED, formatRatio, slotRangeLabels, shortShardId } from './anomaly-display';
+import {
+  PLACEMENT_INCONCLUSIVE,
+  REBALANCE_BLOCKED,
+  formatRatio,
+  slotRangeLabels,
+  shortShardId,
+} from './anomaly-display';
 import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '../ui/card';
@@ -29,6 +35,7 @@ const IDLE_POLL_MS = 30000;
 
 const RUN_STATE: Record<RebalanceRunState, string> = {
   running: 'Running',
+  rolling_back: 'Rolling back',
   succeeded: 'Done',
   failed: 'Failed',
   cancelled: 'Cancelled',
@@ -52,14 +59,43 @@ function describeJob(job: RebalanceRunJob): string {
   return `Slots ${ranges} to ${job.targetAddr}: ${JOB_STATE[job.state]}${phase}${message}.`;
 }
 
+const SEE_ACTIONS = '. The placement actions say why, and whether it can be tried again.';
+
+const ROLLBACK_TEXT: Record<NonNullable<RebalanceRun['rollback']>, string> = {
+  running: 'moving the slots back.',
+  done: 'rolled back.',
+  failed: `the rollback failed${SEE_ACTIONS}`,
+  blocked: `the rollback was blocked${SEE_ACTIONS}`,
+};
+
+function describeRollback(run: RebalanceRun): string | null {
+  if (!run.rollback) return null;
+  const text = ROLLBACK_TEXT[run.rollback];
+  return run.verdict === 'worse'
+    ? `Made things worse; ${text}`
+    : `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
+}
+
 function describeOutcome(run: RebalanceRun): string | null {
+  const rollback = describeRollback(run);
+  if (rollback) return rollback;
   if (run.state !== 'succeeded') return null;
+  if (run.verdict === 'worse') {
+    return run.rollbackRequested
+      ? 'Made things worse; a rollback was requested.'
+      : 'Made things worse; kept because automatic rollback is off.';
+  }
+  if (run.verdict === 'inconclusive') {
+    return PLACEMENT_INCONCLUSIVE[run.verdictReason ?? 'no_samples'];
+  }
   if (run.outcomeUnavailable) return 'The load after the move could not be measured.';
   if (!run.outcome) return 'Measuring the load now that the slots have moved.';
-  return (
-    `Projected ${formatRatio(run.outcome.projectedRatio)} the median for the hot shard; ` +
-    `measured ${formatRatio(run.outcome.actualRatio)}.`
-  );
+  const ratios =
+    `projected ${formatRatio(run.outcome.projectedRatio)} the median for the hot shard; ` +
+    `measured ${formatRatio(run.outcome.actualRatio)}.`;
+  return run.verdict === 'ineffective'
+    ? `Didn't help as projected: ${ratios}`
+    : `${ratios.charAt(0).toUpperCase()}${ratios.slice(1)}`;
 }
 
 function cancelRefusal(err: unknown): string {
@@ -70,6 +106,9 @@ function cancelRefusal(err: unknown): string {
       reason?: string;
       jobName?: string;
     };
+    if (err.status === 409 && payload.reason === 'rolling_back' && payload.message) {
+      return payload.message;
+    }
     if (err.status === 409 && payload.reason === 'foreign_job') {
       return `Migration ${payload.jobName ?? 'that is listed'} on this shard was not started by BetterDB, so BetterDB did not cancel anything.`;
     }
@@ -151,6 +190,7 @@ export function RebalanceRuns({ connectionId }: Props) {
       data?.some(
         (run) =>
           run.state === 'running' ||
+          run.state === 'rolling_back' ||
           (run.state === 'succeeded' && !run.outcome && !run.outcomeUnavailable),
       )
         ? RUNNING_POLL_MS
@@ -174,7 +214,11 @@ export function RebalanceRuns({ connectionId }: Props) {
             <CardHeader>
               <CardTitle className="flex items-center gap-2 text-base">
                 {title}
-                <Badge variant={run.state === 'running' ? 'default' : 'secondary'}>
+                <Badge
+                  variant={
+                    run.state === 'running' || run.state === 'rolling_back' ? 'default' : 'secondary'
+                  }
+                >
                   {RUN_STATE[run.state]}
                 </Badge>
               </CardTitle>

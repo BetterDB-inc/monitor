@@ -10,6 +10,7 @@ import type {
   PlacementActionCancelResult,
   PlacementActionMissing,
   PlacementRejectResult,
+  PlacementRollbackResult,
 } from './placement-runner';
 import { placementProposalEndedMessage } from './placement-steps';
 
@@ -17,6 +18,7 @@ type PlacementOutcome =
   | RebalanceRunResult
   | PlacementActionCancelResult
   | PlacementRejectResult
+  | PlacementRollbackResult
   | PlacementActionMissing;
 
 type PlacementRefusal = Exclude<
@@ -35,6 +37,8 @@ export const PLACEMENT_HTTP_STATUS: Record<PlacementOutcome['status'], number> =
   not_proposed: 409,
   not_running: 409,
   foreign_job: 409,
+  cannot_roll_back: 409,
+  rolling_back: 409,
   refused: 502,
 };
 
@@ -84,6 +88,14 @@ function bodyOf(
       return { reason: 'not_running' };
     case 'foreign_job':
       return { reason: 'foreign_job', jobName: result.jobName };
+    case 'cannot_roll_back':
+      return { reason: result.reason };
+    case 'rolling_back':
+      return {
+        reason: 'rolling_back',
+        rollbackActionId: result.rollbackActionId,
+        message: `This move is being rolled back${result.rollbackActionId ? ` by placement action ${result.rollbackActionId}` : ''}, so nothing was cancelled. Cancel the rollback action itself to stop the rollback.`,
+      };
   }
 }
 

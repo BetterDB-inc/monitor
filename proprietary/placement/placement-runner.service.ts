@@ -13,11 +13,12 @@ import { ActivityService } from '@app/activity/activity.service';
 import { LicenseService } from '@proprietary/licenses/license.service';
 import { AnomalyService } from '../anomaly-detection/anomaly.service';
 import { REBALANCE_FOLLOW_MS } from '../anomaly-detection/slot-rebalance-run';
-import { PlacementRunner } from './placement-runner';
+import { PlacementRunner, type LoopDelayReader } from './placement-runner';
 import { PLACEMENT_GUARD_PING_MS } from './placement-guard';
 import { PLACEMENT_PROPOSE_EVERY_MS } from './placement-proposer';
 
 const LOOP_DELAY_RESOLUTION_MS = 20;
+const LOOP_DELAY_READERS: readonly LoopDelayReader[] = ['guard', 'verify'];
 
 @Injectable()
 export class PlacementRunnerService
@@ -29,6 +30,9 @@ export class PlacementRunnerService
   private timer: NodeJS.Timeout | null = null;
   private guardTimer: NodeJS.Timeout | null = null;
   private proposeTimer: NodeJS.Timeout | null = null;
+  private verifying = false;
+  private timing = false;
+  private readonly lagUnread: Record<LoopDelayReader, number> = { guard: 0, verify: 0 };
   private readonly loopDelay: IntervalHistogram = monitorEventLoopDelay({
     resolution: LOOP_DELAY_RESOLUTION_MS,
   });
@@ -43,40 +47,61 @@ export class PlacementRunnerService
       store: storage,
       port: anomaly,
       warn: (message) => this.logger.warn(message),
+      debug: (message) => this.logger.debug(message),
       audit: (input) => void activity.record(input),
-      loopDelayMs: () => this.readLoopDelay(),
+      loopDelayMs: (reader) => this.readLoopDelay(reader),
       monitorId: license ? `${license.getInstanceId()}:${hostname()}` : undefined,
       onGuarded: (guarded) => this.followGuarded(guarded),
+      onVerifying: (verifying) => this.followVerifying(verifying),
     });
   }
 
   private followGuarded(guarded: boolean): void {
     if (guarded && !this.guardTimer && this.live) {
-      this.loopDelay.enable();
       this.guardTimer = setInterval(() => void this.guard(), PLACEMENT_GUARD_PING_MS);
       this.guardTimer.unref?.();
+      this.timeLoop();
       return;
     }
     if (!guarded && this.guardTimer) this.stopGuard();
+  }
+
+  private followVerifying(verifying: boolean): void {
+    this.verifying = verifying;
+    this.timeLoop();
+  }
+
+  private timeLoop(): void {
+    const on = this.live && (this.guardTimer !== null || this.verifying);
+    if (on === this.timing) return;
+    this.timing = on;
+    if (on) this.loopDelay.enable();
+    else this.loopDelay.disable();
   }
 
   private stopGuard(): void {
     if (!this.guardTimer) return;
     clearInterval(this.guardTimer);
     this.guardTimer = null;
-    this.loopDelay.disable();
+    this.timeLoop();
     void this.guard();
   }
 
-  private async readLoopDelay(): Promise<number> {
+  private async readLoopDelay(reader: LoopDelayReader): Promise<number> {
     await new Promise((resolve) => setTimeout(resolve, 1));
-    const maxMs = this.loopDelay.max / 1e6;
+    const maxMs = Math.max(0, this.loopDelay.max / 1e6 - LOOP_DELAY_RESOLUTION_MS);
     this.loopDelay.reset();
-    return Math.max(0, maxMs - LOOP_DELAY_RESOLUTION_MS);
+    for (const each of LOOP_DELAY_READERS) {
+      this.lagUnread[each] = Math.max(this.lagUnread[each], maxMs);
+    }
+    const lag = this.lagUnread[reader];
+    this.lagUnread[reader] = 0;
+    return lag;
   }
 
   async onModuleInit(): Promise<void> {
     this.live = true;
+    this.timeLoop();
     this.anomaly.setSlotMoveFollower(this);
     await this.recover();
     this.timer = setInterval(() => void this.tick(), REBALANCE_FOLLOW_MS);
@@ -93,7 +118,7 @@ export class PlacementRunnerService
     if (this.guardTimer) clearInterval(this.guardTimer);
     this.guardTimer = null;
     this.proposeTimer = null;
-    this.loopDelay.disable();
+    this.timeLoop();
     this.anomaly.setSlotMoveFollower(null);
     await this.stop();
   }

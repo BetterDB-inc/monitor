@@ -7,7 +7,7 @@ import type {
   PlacementMaintenanceWindow,
   PlacementSettings,
 } from '@betterdb/shared';
-import { DEFAULT_REBALANCE_POLICY } from '../anomaly-detection/rebalance-planner';
+import { DEFAULT_REBALANCE_POLICY, type NodeMemory } from '../anomaly-detection/rebalance-planner';
 
 export const PLACEMENT_LATENCY_FLOOR_MS = 50;
 export const PLACEMENT_EPOCH_WINDOW_MS = 5 * 60_000;
@@ -71,11 +71,17 @@ export interface PlacementGateIncident {
   signals: PlacementGateSignal[];
 }
 
-/** `used_memory` and `maxmemory` from a node's `INFO memory`; `maxBytes` 0 means no limit. */
-export interface PlacementNodeMemory {
-  usedBytes: number;
-  maxBytes: number;
-}
+/** A node's `INFO memory`, as `nodeMemoryFromInfo` reads it; `maxBytes` 0 means no limit. */
+export type PlacementNodeMemory = NodeMemory;
+
+/**
+ * `allkeys-*` makes room for any write by evicting keys, which is how a cache
+ * normally runs. `noeviction` refuses writes past `maxmemory`, and so does a
+ * `volatile-*` policy once no key with a TTL is left; an unread policy counts
+ * as one that refuses.
+ */
+const evictsAnyKey = (policy: string | null | undefined) =>
+  typeof policy === 'string' && policy.startsWith('allkeys-');
 
 export interface PlacementGateMove {
   nodeId: string;
@@ -92,17 +98,18 @@ export interface PlacementGateFacts {
   persistence: Record<string, { forkRunning: boolean } | null>;
   replication: Record<string, { replicasInSync: boolean } | null>;
   pingP50Ms: Record<string, number | null>;
-  /**
-   * `INFO memory` of each node read, by node id. Optional so that facts built
-   * without it (older callers, tests) skip the memory check.
-   */
-  memory?: Record<string, PlacementNodeMemory | null>;
+  /** `INFO memory` of each node read, by node id; null or absent when it could not be read. */
+  memory: Record<string, PlacementNodeMemory | null>;
   budget: { jobsUsed: number; bytesUsed: number };
   paused: boolean;
   supported: boolean;
   sourceShardId: string;
   targetShardIds: string[];
   moveCount: number;
+  /**
+   * Estimated bytes of a step, which has one target. A whole plan passes 0: its
+   * bytes are not split per target, so the memory check counts none for it.
+   */
   moveBytes: number;
   sourceTriggerFiredAt: number | null;
   quarantinedShardIds: string[];
@@ -299,27 +306,46 @@ export function placementGate(
 
   // The planner warns `target_memory` once, when it makes the plan. A run sends its
   // steps minutes apart, and the estimate of the earlier ones can be wrong (big
-  // keys), so each step reads the target primary's memory again. Bytes it would
-  // copy are this move's estimate when it has one target (a step); a whole plan
-  // counts none, so a plan only waits for a target that is already full.
+  // keys), so each step, the first one included, reads the target primary's memory
+  // again. A whole plan counts no bytes (`moveBytes` 0), so it only waits for a
+  // target already past maxmemory, and adds no warning next to the planner's.
   const judgeTargetMemory = (primary: PlacementGateNode, shardId: string) => {
-    const memory = facts.memory?.[shardId];
-    if (!memory || memory.maxBytes <= 0) return;
-    const incoming = facts.targetShardIds.length === 1 ? Math.max(0, facts.moveBytes) : 0;
+    if (purpose === 'rollback') return;
+    const memory = facts.memory[shardId];
+    if (!memory) {
+      raise('unknown', 'target', `Could not read INFO memory on ${primary.address}.`, shardId);
+      return;
+    }
+    if (memory.maxBytes <= 0) return;
+    const incoming = Math.max(0, facts.moveBytes);
     const after = memory.usedBytes + incoming;
     const moving = incoming > 0 ? ` and about ${sizeText(incoming)} moving in` : '';
+    const counts = `${sizeText(memory.usedBytes)} used${moving}, over ${sizeText(memory.maxBytes)}`;
     if (after > memory.maxBytes) {
+      if (evictsAnyKey(memory.policy)) {
+        raise(
+          'target_memory',
+          'target',
+          `${primary.address} would go past its maxmemory and evict keys under ${memory.policy}: ${counts}.`,
+          shardId,
+          true,
+        );
+      } else {
+        raise(
+          'target_memory',
+          'target',
+          `${primary.address} would go past its maxmemory: ${counts}.`,
+          shardId,
+        );
+      }
+      return;
+    }
+    if (incoming === 0 || evictsAnyKey(memory.policy)) return;
+    if (after > PLACEMENT_TARGET_MEMORY_SHARE * memory.maxBytes) {
       raise(
         'target_memory',
         'target',
-        `${primary.address} would go past its maxmemory: ${sizeText(memory.usedBytes)} used${moving}, over ${sizeText(memory.maxBytes)}.`,
-        shardId,
-      );
-    } else if (after > PLACEMENT_TARGET_MEMORY_SHARE * memory.maxBytes) {
-      raise(
-        'target_memory',
-        'target',
-        `${primary.address} would be at ${Math.round((after / memory.maxBytes) * 100)}% of its ${sizeText(memory.maxBytes)} maxmemory: ${sizeText(memory.usedBytes)} used${moving}.`,
+        `${primary.address} would be at ${Math.floor((after / memory.maxBytes) * 100)}% of its ${sizeText(memory.maxBytes)} maxmemory: ${sizeText(memory.usedBytes)} used${moving}.`,
         shardId,
         true,
       );
@@ -357,16 +383,18 @@ export function placementGate(
       } else if (node.epochChanged === null) {
         raise('unknown', scope, `Could not tell whether ${node.address} failed over.`, node.id);
       }
+      const leaving = purpose === 'rollback' && scope === 'source';
       const persistence = facts.persistence[node.id];
       if (!persistence) {
-        raise('unknown', scope, `Could not read INFO persistence on ${node.address}.`, node.id);
+        if (!leaving)
+          raise('unknown', scope, `Could not read INFO persistence on ${node.address}.`, node.id);
       } else if (persistence.forkRunning) {
         raise('fork', scope, `${node.address} is saving to disk in a fork.`, node.id);
       }
       const ping = facts.pingP50Ms[node.id];
       const limit = Math.max(PLACEMENT_LATENCY_FLOOR_MS, settings.abortLatencyMs);
       if (ping === null || ping === undefined) {
-        raise('unknown', scope, `${node.address} did not answer PING.`, node.id);
+        if (!leaving) raise('unknown', scope, `${node.address} did not answer PING.`, node.id);
       } else if (ping > limit) {
         raise(
           'latency',
@@ -394,7 +422,14 @@ export function placementGate(
     if (primary && members.some((node) => node.role === 'replica' && !node.collected)) {
       const replication = facts.replication[shardId];
       if (!replication) {
-        raise('unknown', scope, `Could not read INFO replication on ${primary.address}.`, shardId);
+        if (!(purpose === 'rollback' && scope === 'source')) {
+          raise(
+            'unknown',
+            scope,
+            `Could not read INFO replication on ${primary.address}.`,
+            shardId,
+          );
+        }
       } else if (!replication.replicasInSync) {
         raise(
           'replication_divergence',

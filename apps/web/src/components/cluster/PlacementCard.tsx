@@ -327,7 +327,7 @@ function ClusterPlacementCard({ connectionId }: { connectionId: string | undefin
                 connectionId={connectionId}
                 pausedAt={status.pausedAt}
                 settings={status.settings}
-                approving={status.mode === 'approve'}
+                mode={status.mode}
               />
               <Button size="sm" variant="outline" onClick={() => setPolicyOpen(true)}>
                 {canMutate ? 'Edit policy' : 'View policy'}

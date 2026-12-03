@@ -4,6 +4,7 @@ import {
 } from '@betterdb/shared';
 import type {
   PlacementAction,
+  PlacementVerdict,
   PlacementGateResult,
   PlacementSettings,
   PlacementStep,
@@ -19,6 +20,7 @@ import {
   type RebalanceJobState,
   type RebalanceRun,
   type RebalanceRunJob,
+  type RebalanceRunRollback,
   type RebalanceRunState,
   type RebalanceRunView,
   type RunJob,
@@ -53,9 +55,42 @@ export type PlacementNextMove =
   | { kind: 'expire'; message: string }
   | { kind: 'fail'; message: string };
 
-export interface PlacementVerdict {
+interface StoredVerdict extends Partial<PlacementVerdict> {
   outcome?: { projectedRatio: number; actualRatio: number; measuredAt: number };
   outcomeUnavailable?: boolean;
+}
+
+function outcomeOf(
+  action: PlacementAction,
+): Pick<
+  RebalanceRunView,
+  'outcome' | 'outcomeUnavailable' | 'verdict' | 'verdictReason' | 'rollbackRequested'
+> {
+  const stored = (action.verdict ?? {}) as StoredVerdict;
+  if (stored.verdict === undefined) {
+    return { outcome: stored.outcome, outcomeUnavailable: stored.outcomeUnavailable };
+  }
+  if (action.verifiedAt === null) return { outcomeUnavailable: true };
+  if (stored.verdict === 'inconclusive') {
+    return {
+      outcomeUnavailable: true,
+      verdict: 'inconclusive',
+      verdictReason: stored.reason ?? 'no_samples',
+    };
+  }
+  if (stored.verdict === 'worse') {
+    return action.rolledBackBy === null
+      ? { verdict: 'worse' }
+      : { verdict: 'worse', rollbackRequested: true };
+  }
+  return {
+    outcome: {
+      projectedRatio: stored.projectedNodeRatio ?? 0,
+      actualRatio: stored.measuredNodeRatio ?? 0,
+      measuredAt: action.verifiedAt,
+    },
+    verdict: stored.verdict,
+  };
 }
 
 export const slotsOf = (ranges: ReadonlyArray<readonly [number, number]>) =>
@@ -141,7 +176,16 @@ function blockedSince(action: PlacementAction, stepIndex: number, now: number): 
 export function nextMove(
   action: PlacementAction,
   steps: readonly PlacementStep[],
-  facts: { gate: PlacementGateResult; nodes: readonly RunNode[] | null; now: number },
+  facts: {
+    gate: PlacementGateResult;
+    nodes: readonly RunNode[] | null;
+    now: number;
+    /**
+     * The planned step the gate was run for, when the runner went past a first
+     * step held by its own target's memory. Defaults to the first planned step.
+     */
+    stepIndex?: number;
+  },
 ): PlacementNextMove {
   const ordered = [...steps].sort((a, b) => a.index - b.index);
   if (ordered.some((step) => step.state === 'sending' || step.state === 'running')) {
@@ -150,7 +194,11 @@ export function nextMove(
   const failed = ordered.find((step) => step.state === 'failed');
   if (failed) return { kind: 'fail', message: failed.job?.message ?? 'A step failed.' };
   const done = ordered.filter((step) => step.state === 'done');
-  const next = ordered.find((step) => step.state === 'planned');
+  const planned = ordered.filter((step) => step.state === 'planned');
+  const next =
+    (facts.stepIndex === undefined
+      ? undefined
+      : planned.find((step) => step.index === facts.stepIndex)) ?? planned[0];
   if (!next) {
     return done.length > 0
       ? { kind: 'verify' }
@@ -174,7 +222,7 @@ export function nextMove(
   }
   if (!facts.gate.allowed) {
     const blocked = facts.now - blockedSince(action, next.index, facts.now);
-    if (action.state === 'approved') {
+    if (action.state === 'approved' && action.kind !== 'rollback') {
       return blocked >= PLACEMENT_APPROVED_BLOCKED_MS
         ? { kind: 'expire', message: 'The gate stayed closed for 15 minutes after approval.' }
         : { kind: 'wait', reason: 'gate' };
@@ -391,10 +439,19 @@ function viewRunState(
     case 'rejected':
     case 'rolled_back':
       return 'cancelled';
+    case 'rolling_back':
+      return 'rolling_back';
     default:
       return 'running';
   }
 }
+
+const RUN_ROLLBACK: Partial<Record<PlacementAction['state'], RebalanceRunRollback>> = {
+  rolling_back: 'running',
+  rolled_back: 'done',
+  rollback_failed: 'failed',
+  rollback_blocked: 'blocked',
+};
 
 export function actionRunView(
   action: PlacementAction,
@@ -421,7 +478,6 @@ export function actionRunView(
   const endedAt =
     action.endedAt ??
     (state !== 'running' && stepEnds.length > 0 ? Math.max(...stepEnds) : undefined);
-  const verdict = (action.verdict ?? {}) as PlacementVerdict;
   return defined({
     sourceShardId: action.sourceShardId,
     sourceAddr: source?.nodeAddr ?? '',
@@ -433,7 +489,7 @@ export function actionRunView(
     jobs,
     state,
     endedAt,
-    outcome: verdict.outcome,
-    outcomeUnavailable: verdict.outcomeUnavailable,
+    rollback: RUN_ROLLBACK[action.state],
+    ...outcomeOf(action),
   });
 }

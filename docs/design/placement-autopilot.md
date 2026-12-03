@@ -117,7 +117,7 @@ Blocked means no migration job starts (acceptance criterion 4).
 | `excluded` | Policy | The source shard is excluded |
 | `cooldown` / `no_return` | `placement_actions` history (phase 3) | Per slot. The planner drops those slots; it blocks only when nothing is left |
 | `quarantined` | A source shard whose action was rolled back in the last 24 h | Auto only. Approve shows it |
-| `target_memory` | The target primary's `INFO memory`, read with `INFO persistence`: `used_memory` plus the step's estimated bytes over `maxmemory` blocks, over 80% of it warns (the planner's `target_memory` share). The planner's warning is made once, at plan time; steps run minutes apart, so each step checks again | Per step, target primary. A plan counts no bytes, so it waits only for a target already full. Not for a rollback |
+| `target_memory` | The target primary's `INFO memory`, read with `INFO persistence`: `used_memory` less `mem_not_counted_for_evict`, plus the step's estimated bytes, over `maxmemory` blocks under `noeviction`, `volatile-*` or an unread policy, and warns under `allkeys-*`; over 80% of it warns (the planner's `target_memory` share). The planner's warning is made once, at plan time; steps run minutes apart, so each step, the first included, checks again. Unreadable `INFO memory` is `unknown` | Per step, target primary. A plan counts no bytes, so it waits only for a target already full and adds no warning. A step held only by this lets the next planned step to another target go first. Not for a rollback |
 | `outside_window` | Policy | Auto only |
 | `coverage` | A node of the source or target has no connection (`collected: false`) | Auto only; Approve warns, naming the nodes (below) |
 | `unknown` | Any read above failed or timed out, including a fresh stand-in | Blocked: a blocker we can't read is a blocker |
@@ -192,8 +192,8 @@ Step states: `planned → sending → running → done | failed | cancelled`.
 
 **What it measures.** `CLUSTER SLOT-STATS` charges CPU to slots, so a slot's counter moves with it and slot sums always match the projection. The failures verification is for (pinned or proxied clients, stale slot maps following `MOVED`, more client handling or replication output on the source, extra target load) show up in node CPU and latency, not slot sums. **My call:**
 
-- Wait for the move to settle: `REBALANCE_OUTCOME_SETTLE_MS` (60 s) plus the 2 settling samples. Then measure over `verifyMinutes` on **fresh samples only**: fast per-node rates after settling, never carried sustain values.
-- **Node CPU** comes from `INFO cpu` on every primary: the delta of `used_cpu_sys + used_cpu_user` over the window, in µs/s. "Before" is the same read over the `verifyMinutes` before the first step.
+- Wait for the move to settle: `PLACEMENT_MOVE_SETTLE_MS` (60 s) plus the 2 settling samples. Then measure over `verifyMinutes`, capped at the node CPU the monitor keeps (`PLACEMENT_NODE_CPU_KEEP_MS`, 1 h) less the settle, so 59 minutes, on **fresh samples only**: fast per-node rates after settling, never carried sustain values.
+- **Node CPU** comes from `INFO cpu` on every primary: the delta of `used_cpu_sys + used_cpu_user` over the window, in µs/s. The primaries are found through the cached cluster discovery, and each node's rate is timed by when its own reply arrived. "Before" is the same read over the `verifyMinutes` before the first step.
 - **One unit throughout: node CPU.** Node CPU includes overhead no slot accounts for (client handling, replication output, background work), so node ratios are flatter than slot ratios. The projection is made in node CPU too, never a slot-ratio projection against a node-ratio measurement:
   - `projectedNode(source) = nodeBefore(source) − Σ slot CPU moved off it`
   - `projectedNode(target) = nodeBefore(target) + Σ slot CPU moved onto it`
@@ -209,7 +209,7 @@ Step states: `planned → sending → running → done | failed | cancelled`.
     - the PING p50 of any node of the source or the targets is over `abortLatencyMs`.
   - **Ineffective** if it isn't worse but `actualDrop < verifyTolerance × projectedDrop`: the move didn't help as projected. Nothing is rolled back. It is recorded, flagged for a human, sends `placement.action.completed` with the verdict, counts toward quarantine and the circuit breaker, and its slots keep their cooldown.
   - **Pass** otherwise.
-  - **Inconclusive** when no sample comes in, or the median node CPU moved by more than 30% during the window. That is today's `outcomeUnavailable`: no rollback, flagged for a human.
+  - **Inconclusive** when the samples cover less than half of the window, or, for a move that isn't worse, the median node CPU of the primaries outside the move (neither the source nor a target) moved during the window by more than 30% of their projected median or 30% of the slot CPU the move carried, whichever is larger. With no primary outside the move, the median of every primary against its projection is used. A node of the move that left the cluster makes the move inconclusive before any other rule. The `PING` rules run next, so a move whose nodes stopped answering is judged worse even when node CPU could not be read; the CPU rules follow, and all worse rules run before the drift check, so a move that made things worse is judged worse even while the cluster moved. That is today's `outcomeUnavailable`: no rollback, flagged for a human.
 - **Explanation:** slot sums stay as the per-range "carried its load" record: the range's slot CPU on the target against its slot CPU before. A slot-sum pass with an ineffective node CPU verdict reads "the load didn't follow the slots: check for pinned clients or a proxy".
 - **On worse with `autoRollback` on** (Approve and Auto alike): create a rollback action that moves the exact ranges back.
   - The rollback skips the budget, window, cooldown and no-return checks.
@@ -219,7 +219,7 @@ Step states: `planned → sending → running → done | failed | cancelled`.
 
   **My call**, within the rule **Agreed in review**.
 - **Quarantine:** after a rollback or an ineffective verdict, the source shard is quarantined for 24 h in Auto, whatever a new plan picks: the usual cause (pinned clients, a proxy) belongs to the source. Approve shows the quarantine and lets an admin go ahead.
-- **One-click rollback:** any `succeeded` or `ineffective` action from the last 24 h whose ranges are all still owned by its targets. It goes through the same rollback path, and an admin starts it.
+- **One-click rollback:** any `succeeded` or `ineffective` action from the last 24 h, or one whose rollback ended `rollback_failed` or `rollback_blocked`, whose ranges are each still on their target or already back. Only the ranges still on their targets move back, and the rollback's plan lists only those. It goes through the same rollback path, and an admin starts it.
 
 ### 2.8 Support verdict ("not supported" for managed services)
 

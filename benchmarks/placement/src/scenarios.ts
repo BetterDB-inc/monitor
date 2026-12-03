@@ -717,9 +717,9 @@ export async function runB4NotCollected(): Promise<ScenarioResult> {
 
 export async function runB4TargetMemory(): Promise<ScenarioResult> {
   const used =
-    (nodeId: string, usedBytes: number, maxBytes = 1000, moveBytes = 0) =>
+    (nodeId: string, usedBytes: number, maxBytes = 1000, moveBytes = 0, policy = 'noeviction') =>
     (world: GateWorld) => {
-      world.memory.set(nodeId, { usedBytes, maxBytes });
+      world.memory.set(nodeId, { usedBytes, maxBytes, policy });
       world.moveBytes = moveBytes;
     };
   const warns = (gate: Awaited<ReturnType<typeof judgeGate>>) =>
@@ -749,6 +749,26 @@ export async function runB4TargetMemory(): Promise<ScenarioResult> {
         used('t1', 850, 1000, 50),
         (gate) => gate.allowed && warns(gate),
       ],
+      [
+        'a volatile-lru target past maxmemory blocks, as it can refuse writes',
+        used('t1', 950, 1000, 100, 'volatile-lru'),
+        (gate) => blocks(gate.blockers, 'target_memory', 'target', 't1'),
+      ],
+      [
+        'an allkeys-lru target past maxmemory only warns, as it evicts to make room',
+        used('t1', 950, 1000, 100, 'allkeys-lru'),
+        (gate) => gate.allowed && warns(gate),
+      ],
+      [
+        'a whole plan near maxmemory gets no gate warning next to the planner one',
+        used('t1', 900),
+        (gate) => gate.allowed && !warns(gate),
+      ],
+      [
+        'a target primary whose memory could not be read holds the move as unknown',
+        (world) => world.memory.set('t1', null),
+        (gate) => blocks(gate.blockers, 'unknown', 'target', 't1'),
+      ],
       ['a full source primary does not block', used('s1', 2000), (gate) => gate.allowed],
       ['a full target replica does not block', used('t2', 2000), (gate) => gate.allowed],
       [
@@ -757,6 +777,12 @@ export async function runB4TargetMemory(): Promise<ScenarioResult> {
         (gate) => gate.allowed && gate.warnings.length === 0,
       ],
       ['a rollback does not check it', used('t1', 2000), (gate) => gate.allowed, 'rollback'],
+      [
+        'a rollback does not check unreadable memory either',
+        (world) => world.memory.set('t1', null),
+        (gate) => gate.allowed,
+        'rollback',
+      ],
     ]),
   );
 }

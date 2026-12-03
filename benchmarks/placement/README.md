@@ -28,10 +28,15 @@ start when any of them differs.
 | --- | --- | --- |
 | B2 | Single hot key: one slot carries 85% of its shard and more than the node CPU limit | The shard is hot and over the trigger, no plan in any mode, and the `key_level` explanation names the slot |
 | B2 | Hash tag, with and without an LFU policy: 90% of the hot slot's keys share `{42}` and the slot holds 40x the median key count | Still `key_level`; the advice names the tag and the crowded slot, each top slot is listed once, and with LFU the hot key leads the hot keys |
+| B1 | One of 6 shards at 3x the median by slot CPU over 200 warm slots; then with 200k µs/s of CPU on every node that no slot accounts for | One action, every step done, verdict `pass` on node CPU, and the shard ends at or under `resolveRatio` by slot CPU. The 7 days without a further action wait for the proposer |
+| B5a | After the B1 move with overhead, a target gets 600k µs/s more CPU and ends over `nodeCpuLimit` | Verdict `worse` naming the target, a rollback action moves every step back, the slots are on the source, the move ends `rolled_back`, the source is quarantined and the Auto gate says so, and the action keeps the node CPU before, the projection and the measured load |
+| B5b | The B1 move with overhead, but the CPU of the moved slots stays on the source | Verdict `ineffective`, nothing rolled back, the slots stay on the targets, the source is quarantined |
 | B6 | The target's PING goes to 200 ms while a step runs | One `CANCELSLOTMIGRATIONS` within 6 s, no further step, the action ends `aborted` with the trip as its message, and one WARNING event, resolved when the action ends |
 | B6 | The same, with a slot migration on the source the action did not start; a person's Cancel while it runs | No cancel is sent, the action waits in `aborted_pending` naming the other job, the Cancel answers `409` naming it, and the action ends `aborted` once its own step is done, or is verified when that was its last step |
-| B7 | 5 hot shards clicked at once and again every minute for 4 hours, with 4 jobs per hour; then with 250 MiB per hour | No rolling hour holds more than `maxMigrationsPerHour` moves, no move starts once the hour's estimated bytes reach `maxBytesPerHour`, one migration runs at a time, every shard gets its turn and every action ends with no step left planned |
-| B11 | The monitor restarts while a step runs; the monitor dies between sending `MIGRATESLOTS` and its reply | The new runner adopts the job as ours, the budget counts it, each step is sent once and the action succeeds |
+| B6 | The source's PING goes to 200 ms while a step of the B5a rollback runs | One `CANCELSLOTMIGRATIONS` within 6 s; the rollback and the move it rolls back end `rollback_failed` |
+| B7 | 5 hot shards clicked at once and again every minute for 4 hours, with 4 jobs per hour; then with 250 MiB per hour, with `autoRollback` off | No rolling hour holds more than `maxMigrationsPerHour` moves, no move starts once the hour's estimated bytes reach `maxBytesPerHour`, one migration runs at a time, every shard gets its turn and every action ends with no step left planned |
+| B10 | The B1 shape on 8 shards with overhead; the third of four steps stays blocked for 30 min | The first two steps finish, the last two are not sent, and the move is verified on the two finished steps against their own projection and passes |
+| B11 | The monitor restarts while a step runs; the monitor dies between sending `MIGRATESLOTS` and its reply | The new runner adopts the job as ours, the budget counts it, each step is sent once, the action succeeds and the verdict is `pass` |
 | B12 | The same cluster as two seed connections, two runners on one store, the runner of the running step killed | Two clicks start one action, the survivor follows the job and sends the next step, each step is sent once, and the lock is free afterwards |
 | B8 | Self-hosted control | Supported; every mode available |
 | B8 | ElastiCache host name; the provider override | `provider_managed`; Approve and Auto refused, Recommend available |
@@ -44,15 +49,22 @@ The B2 hash-tag variants read key names from a fake node built from the model,
 through the same product functions the anomaly service calls. B8's count of
 write commands still waits: the emulated cluster below has no support facts.
 
-B6, B7, B11 and B12 run the real `PlacementRunner` on the real memory storage
+B1, B5, B6, B7, B10, B11 and B12 run the real `PlacementRunner` on the real memory storage
 against `src/executor.ts`, an emulated cluster. `MIGRATESLOTS` moves slot
 ownership after a time that grows with the bytes of the keys it moves,
 `GETSLOTMIGRATIONS` lists the running, finished and cancelled jobs, and
 `CANCELSLOTMIGRATIONS` stops the jobs of a node. `PING` answers in 1 ms unless a
 scenario slows a node, and the runner's guard pings once per simulated second.
-A port can die after a send and before its reply. The port restates what the anomaly service checks before a
+A port can die after a send and before its reply. Each node's CPU counter
+adds the CPU of the slots it owns, a fixed overhead, and any extra a scenario
+gives it; a scenario can also keep a slot's CPU on its old node after the slot
+moves. The runner reads the counters every 15 simulated seconds, as the
+monitor reads `INFO cpu`, and judges each finished move on them. B7 turns
+`autoRollback` off: its moves stack onto the same targets in a static load, and
+rollbacks skip the byte budget that B7 checks. The port restates what the anomaly service checks before a
 run: an open action or a running migration refuses it, and the real placement
-gate decides with the budget the runner reads from storage. The byte budget
+gate decides with the budget the runner reads from storage and the shards
+quarantined by the actions in it. The byte budget
 only stops new moves once it is used; trimming a plan to the bytes left comes
 with the proposer.
 

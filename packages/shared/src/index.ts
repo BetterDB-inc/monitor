@@ -30,6 +30,7 @@ export * from './types/metric-forecasting.types';
 export * from './types/scaling-readiness.types';
 export * from './types/placement.types';
 export * from './utils/placement-policy';
+export * from './utils/placement-rollback';
 export * from './types/session-explorer.types';
 export * from './types/kv-cache.types';
 export * from './types/telemetry';

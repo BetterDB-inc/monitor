@@ -1,5 +1,9 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import type { PlacementPolicySaved, PlacementSettings } from '@betterdb/shared';
+import {
+  PLACEMENT_VERIFY_MAX_MINUTES,
+  type PlacementPolicySaved,
+  type PlacementSettings,
+} from '@betterdb/shared';
 import { ApiError } from '../../api/client';
 import { useCanMutate } from '../../hooks/useCanMutate';
 import { Button } from '../ui/button';
@@ -73,13 +77,13 @@ const NUMBER_FIELDS: { field: NumberField; label: string; hint: string; step: st
   {
     field: 'verifyMinutes',
     label: 'Verify (minutes)',
-    hint: 'Not applied yet. How long the load is measured after a move to judge it.',
+    hint: `How long node CPU is measured after a move settles, to judge it. A window over ${PLACEMENT_VERIFY_MAX_MINUTES} minutes is capped at ${PLACEMENT_VERIFY_MAX_MINUTES}: the monitor keeps an hour of node CPU, less the minute a move settles.`,
     step: '1',
   },
   {
     field: 'verifyTolerance',
     label: 'Verify tolerance',
-    hint: 'Not applied yet. A move that drops the source CPU by less than this share of the projected drop counts as ineffective.',
+    hint: 'A move that drops the source CPU by less than this share of the projected drop counts as ineffective.',
     step: '0.05',
   },
 ];

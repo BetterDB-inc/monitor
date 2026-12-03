@@ -6,6 +6,7 @@ import {
   type PlacementGateSignal,
   type PlacementNodeMemory,
 } from './placement-gate';
+import { nodeMemoryFromInfo } from '../anomaly-detection/rebalance-planner';
 
 export const PLACEMENT_GATE_EVENT_TYPES: readonly string[] = [
   'cluster_state',
@@ -39,7 +40,7 @@ export interface PlacementNodeFacts {
   persistence: PlacementGateFacts['persistence'];
   replication: PlacementGateFacts['replication'];
   pingP50Ms: PlacementGateFacts['pingP50Ms'];
-  memory?: PlacementGateFacts['memory'];
+  memory: PlacementGateFacts['memory'];
 }
 
 export interface PlacementIncidentsRead {
@@ -167,12 +168,9 @@ export function forkOf(
   };
 }
 
+/** The target memory check's read of `INFO memory`, the same parse the planner uses. */
 export function memoryOf(memory: Record<string, string> | undefined): PlacementNodeMemory | null {
-  if (memory?.used_memory === undefined || memory.maxmemory === undefined) return null;
-  const usedBytes = Number(memory.used_memory);
-  const maxBytes = Number(memory.maxmemory);
-  if (!Number.isFinite(usedBytes) || !Number.isFinite(maxBytes)) return null;
-  return { usedBytes, maxBytes };
+  return nodeMemoryFromInfo(memory) ?? null;
 }
 
 export function replicasInSyncOf(

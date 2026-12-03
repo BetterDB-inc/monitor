@@ -5008,6 +5008,9 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       where.push(`state = ANY(${arg(params.states)}::text[])`);
     }
     if (params.startedOnly) where.push('started_at IS NOT NULL');
+    if (params.verifiedFrom !== undefined) {
+      where.push(`verified_at >= ${arg(params.verifiedFrom)}`);
+    }
     if (params.from !== undefined) where.push(`created_at >= ${arg(params.from)}`);
     if (params.to !== undefined) where.push(`created_at <= ${arg(params.to)}`);
     if (params.cursor) {
@@ -5064,6 +5067,10 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       if (length === undefined) continue;
       whereParams.push(length);
       where.push(`json_array_length(${column}::json) = $${params.length + whereParams.length}`);
+    }
+    if (expect.rolledBackBy !== undefined) {
+      whereParams.push(expect.rolledBackBy);
+      where.push(`rolled_back_by IS NOT DISTINCT FROM $${params.length + whereParams.length}`);
     }
     try {
       return await this.inTransaction(async (client) => {

@@ -9,6 +9,7 @@ import {
 } from '@betterdb/shared';
 import { ApiError } from '../api/client';
 import {
+  listFinishedActions,
   listOpenActions,
   placementActionsQueryKey,
   placementQueryKey,
@@ -200,6 +201,35 @@ describe('listOpenActions', () => {
 
     expect(mocks.listActions).toHaveBeenCalledTimes(3);
     expect(page.items).toEqual([open('a1'), open('a2'), open('a3')]);
+  });
+});
+
+describe('listFinishedActions', () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  const ended = (id: string) => ({ id }) as PlacementAction;
+
+  it('follows the cursor over the same span and joins the pages', async () => {
+    mocks.listActions
+      .mockResolvedValueOnce({ items: [ended('a1')], nextCursor: 'c1' })
+      .mockResolvedValueOnce({ items: [ended('a2')], nextCursor: null });
+
+    await expect(listFinishedActions('conn-a', 1_000)).resolves.toEqual({
+      items: [ended('a1'), ended('a2')],
+      nextCursor: null,
+    });
+    expect(mocks.listActions).toHaveBeenNthCalledWith(
+      1,
+      'conn-a',
+      expect.objectContaining({ from: 1_000, states: expect.arrayContaining(['succeeded']) }),
+      undefined,
+    );
+    expect(mocks.listActions).toHaveBeenNthCalledWith(
+      2,
+      'conn-a',
+      expect.objectContaining({ from: 1_000, cursor: 'c1' }),
+      undefined,
+    );
   });
 });
 

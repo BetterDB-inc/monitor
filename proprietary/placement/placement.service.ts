@@ -66,6 +66,8 @@ import type {
   PlacementActionCancelResult,
   PlacementApproveResult,
   PlacementRejectResult,
+  PlacementRollbackPreview,
+  PlacementRollbackResult,
 } from './placement-runner';
 import { PLACEMENT_HTTP_STATUS } from './placement-http';
 import { PlacementProposer } from './placement-proposer';
@@ -81,6 +83,7 @@ import { PlacementTriggers } from './placement-trigger';
 import { PLACEMENT_EPOCH_WINDOW_MS, placementGate, placementMoveTooBig } from './placement-gate';
 import { slotsOf } from './placement-steps';
 import { pingBaselineFrom } from './placement-guard';
+import { PLACEMENT_QUARANTINE_MS, quarantinedShardIds } from './placement-rollback';
 import {
   PlacementEpochs,
   placementGateFactsOf,
@@ -112,6 +115,7 @@ export interface PlacementFailure {
     | 'placement.action.approve'
     | 'placement.action.reject'
     | 'placement.action.cancel'
+    | 'placement.action.rollback'
     | 'placement.paused'
     | 'placement.resumed';
   statusCode: number;
@@ -228,11 +232,16 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   private readonly policyGeneration = new Map<string, number>();
   private readonly supportCache = new Map<string, { at: number; support: PlacementSupport }>();
   private readonly supportReads = new Map<string, Promise<PlacementSupport>>();
+  private readonly nodeCpuReads = new Set<string>();
   private readonly aclDenied = new Map<string, string | null>();
   private readonly triggers = new PlacementTriggers();
   private readonly policyRefreshes = new Map<string, Promise<unknown>>();
   private readonly policyReads = new Map<string, Promise<PlacementPolicy | null>>();
   private readonly epochs = new PlacementEpochs();
+  private readonly recentActions = new Map<
+    string,
+    { at: number; revision: number; read: Promise<PlacementAction[] | null> }
+  >();
   private readonly gateCache = new Map<
     string,
     { at: number; key: string; shardIds: string[]; version: number; gate: PlacementGateResult }
@@ -277,7 +286,11 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
             moveBytes: step.bytesEstimated,
             moves: [{ targetShardId: step.targetNodeId, ranges: step.ranges }],
           },
-          action.modeAtCreation === 'auto' ? 'auto' : 'approve',
+          action.kind === 'rollback'
+            ? 'rollback'
+            : action.modeAtCreation === 'auto'
+              ? 'auto'
+              : 'approve',
           { actionId: action.id, policy },
         );
       },
@@ -360,6 +373,33 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     const cached = this.policyCache.get(seedId);
     if (!cached || Date.now() - cached.at >= POLICY_CACHE_MS) this.refreshPolicy(seedId);
     this.triggers.observe(seedId, sample, this.prometheus.shardLoadStalenessMs);
+    this.readNodeCpu(seedId);
+  }
+
+  private readNodeCpu(seedId: string): void {
+    if (this.nodeCpuReads.has(seedId)) return;
+    const cached = this.policyCache.get(seedId);
+    const mode = cached ? this.modeOf(cached.policy, seedId) : PLACEMENT_DEFAULT_MODE;
+    if (mode === 'observe' && !this.runner.actionOpen(seedId)) return;
+    this.nodeCpuReads.add(seedId);
+    void this.anomaly
+      .readPrimaryCpu(seedId)
+      .then((cpuByNode) => {
+        if (!cpuByNode) return;
+        const nodes = Object.entries(cpuByNode);
+        this.runner.observeNodeCpu(
+          seedId,
+          Date.now(),
+          Object.fromEntries(nodes.map(([node, read]) => [node, read.cpuSec])),
+          Object.fromEntries(nodes.map(([node, read]) => [node, read.at])),
+        );
+      })
+      .catch((err: unknown) => {
+        this.logger.debug(
+          `Could not read the CPU of the primaries of ${seedId}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      })
+      .finally(() => this.nodeCpuReads.delete(seedId));
   }
 
   private refreshPolicy(seedId: string): void {
@@ -614,7 +654,10 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     return result;
   }
 
-  private noteRefusal(seedId: string, result: RebalanceRunResult | PlacementApproveResult): void {
+  private noteRefusal(
+    seedId: string,
+    result: RebalanceRunResult | PlacementApproveResult | PlacementRollbackResult,
+  ): void {
     if (result.status === 'refused' && result.serverReply && isAclRefusal(result.message)) {
       this.aclDenied.set(seedId, null);
       this.supportCache.delete(seedId);
@@ -627,7 +670,8 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     params: PlacementActionListParams,
   ): Promise<PlacementActionViewPage> {
     const page = await this.storage.listPlacementActions(this.seedOf(connectionId), params);
-    return { ...page, items: await this.withGates(connectionId, page.items) };
+    const items = await this.runner.settledRollbacks(page.items);
+    return { ...page, items: await this.withGates(connectionId, items) };
   }
 
   async getAction(
@@ -636,9 +680,10 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   ): Promise<{ action: PlacementActionView; steps: PlacementStep[] } | null> {
     const read = await this.readAction(connectionId, actionId);
     if (!read) return null;
+    const [settled] = await this.runner.settledRollbacks([read.action]);
     const [action] = await this.withGates(
       connectionId,
-      [read.action],
+      [settled],
       new Map([[read.action.id, read.steps]]),
     );
     return { ...read, action };
@@ -793,6 +838,29 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     return result;
   }
 
+  async previewRollback(connectionId: string, actionId: string): Promise<PlacementRollbackPreview> {
+    if (!(await this.readAction(connectionId, actionId))) return { status: 'not_found' };
+    return this.runner.previewRollback(actionId);
+  }
+
+  async rollbackAction(
+    connectionId: string,
+    actionId: string,
+    request: PlacementRequest,
+  ): Promise<PlacementRollbackResult> {
+    const read = await this.getAction(connectionId, actionId);
+    if (!read) return { status: 'not_found' };
+    const result = await this.runner.rollbackAction(actionId, request.actor, request.source);
+    this.recordAction(
+      'placement.action.rollback',
+      PLACEMENT_HTTP_STATUS[result.status],
+      read.action,
+      request,
+    );
+    this.noteRefusal(read.action.connectionId, result);
+    return result;
+  }
+
   async pause(connectionId: string, request: PlacementRequest): Promise<PlacementStatus> {
     return this.setPaused(connectionId, true, request);
   }
@@ -844,7 +912,11 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   }
 
   private recordAction(
-    name: 'placement.action.approve' | 'placement.action.reject' | 'placement.action.cancel',
+    name:
+      | 'placement.action.approve'
+      | 'placement.action.reject'
+      | 'placement.action.cancel'
+      | 'placement.action.rollback',
     statusCode: number,
     action: PlacementAction,
     request: PlacementRequest,
@@ -944,9 +1016,10 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     { now = Date.now(), policy, ...options }: PlacementGateOptions = {},
   ): Promise<PlacementGateResult> {
     const seedId = this.seedOf(connectionId);
-    const [{ settings, invalid, paused }, support] = await Promise.all([
+    const [{ settings, invalid, paused }, support, quarantined] = await Promise.all([
       policy ?? this.settingsOf(seedId),
       this.readOnlySupport(seedId),
+      this.quarantinedOf(seedId, now),
     ]);
     const churnSlots =
       subject.moves && purpose !== 'rollback'
@@ -968,15 +1041,60 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
           options.sourceTriggerFiredAt !== undefined
             ? options.sourceTriggerFiredAt
             : (this.triggerOf(seedId, subject.sourceShardId, now)?.firedAt ?? null),
-        quarantinedShardIds: [],
+        quarantinedShardIds: quarantined ?? [],
         churnSlots,
         movedShardIds: this.runner.movedShardsSince(seedId, now - PLACEMENT_EPOCH_WINDOW_MS),
         actionMoves: options.actionId ? this.runner.movesOf(seedId, options.actionId) : [],
       },
       now,
     );
-    const unreadable = invalid ? [...facts.unreadable, 'the placement policy'] : facts.unreadable;
+    const unreadable = [
+      ...facts.unreadable,
+      ...(invalid ? ['the placement policy'] : []),
+      ...(quarantined === null ? ['the recent placement actions'] : []),
+    ];
     return placementGate({ ...facts, unreadable }, settings, now, purpose);
+  }
+
+  private async quarantinedOf(seedId: string, now: number): Promise<string[] | null> {
+    const revision = this.runner.revisionOf(seedId);
+    const cached = this.recentActions.get(seedId);
+    const recent =
+      cached && cached.revision === revision && Math.abs(now - cached.at) < GATE_CACHE_MS
+        ? cached
+        : { at: now, revision, read: this.readRecentActions(seedId, now) };
+    if (recent !== cached) this.recentActions.set(seedId, recent);
+    const actions = await recent.read;
+    if (actions === null) {
+      if (this.recentActions.get(seedId) === recent) this.recentActions.delete(seedId);
+      return null;
+    }
+    return quarantinedShardIds(actions, now);
+  }
+
+  private async readRecentActions(seedId: string, now: number): Promise<PlacementAction[] | null> {
+    const actions = new Map<string, PlacementAction>();
+    const since = now - PLACEMENT_QUARANTINE_MS;
+    try {
+      for (const params of [{ from: since }, { verifiedFrom: since }]) {
+        let cursor: string | undefined;
+        do {
+          const page = await this.storage.listPlacementActions(seedId, {
+            ...params,
+            limit: 200,
+            cursor,
+          });
+          for (const action of page.items) actions.set(action.id, action);
+          cursor = page.nextCursor ?? undefined;
+        } while (cursor !== undefined);
+      }
+    } catch (err) {
+      this.logger.warn(
+        `Could not read the recent placement actions of ${seedId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return null;
+    }
+    return [...actions.values()];
   }
 
   private async churnSlots(
@@ -1231,7 +1349,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     for (const connectionId of this.epochs.seeds()) {
       if (!this.registry.getConfig(connectionId)) this.epochs.forget(connectionId);
     }
-    for (const cache of [this.gateCache, this.gateReads, this.warnedAt]) {
+    for (const cache of [this.gateCache, this.gateReads, this.warnedAt, this.recentActions]) {
       for (const cacheKey of cache.keys()) {
         if (!this.registry.getConfig(cacheKey.split('\u0000')[0])) cache.delete(cacheKey);
       }

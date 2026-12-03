@@ -10,6 +10,7 @@ import {
   type PlacementGateIncident,
   type PlacementGateSignal,
   type PlacementNodeFacts,
+  type PlacementNodeMemory,
   type PlacementNodeRead,
   PlacementEpochs,
   placementGate,
@@ -51,9 +52,12 @@ export interface GateWorld {
   jobsUsed: number;
   unreadable: Set<keyof PlacementFactsPort>;
   firedAt: number | null;
-  memory: Map<string, { usedBytes: number; maxBytes: number }>;
+  /** `INFO memory` by node id; null is a read that failed. A node not in it has no limit. */
+  memory: Map<string, PlacementNodeMemory | null>;
   moveBytes: number;
 }
+
+const NO_LIMIT: PlacementNodeMemory = { usedBytes: 0, maxBytes: 0, policy: 'noeviction' };
 
 export function quietWorld(): GateWorld {
   return {
@@ -113,11 +117,12 @@ function portOf(world: GateWorld): PlacementFactsPort {
         persistence: {},
         replication: {},
         pingP50Ms: {},
+        memory: {},
       };
-      const memory: NonNullable<PlacementNodeFacts['memory']> = {};
-      facts.memory = memory;
       for (const node of read) {
-        memory[node.id] = world.memory.get(node.id) ?? null;
+        facts.memory[node.id] = world.memory.has(node.id)
+          ? (world.memory.get(node.id) ?? null)
+          : NO_LIMIT;
         facts.persistence[node.id] = { forkRunning: world.forks.has(node.id) };
         facts.pingP50Ms[node.id] = world.pings.has(node.id)
           ? (world.pings.get(node.id) ?? null)

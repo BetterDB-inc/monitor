@@ -26,7 +26,8 @@ export type PlacementToolCall =
       moves: PlacementMove[];
     }
   | { tool: 'reject_placement_action'; instanceId: string; actionId: string }
-  | { tool: 'cancel_placement_action'; instanceId: string; actionId: string };
+  | { tool: 'cancel_placement_action'; instanceId: string; actionId: string }
+  | { tool: 'rollback_placement_action'; instanceId: string; actionId: string };
 
 export interface PlacementApi {
   request: (method: string, path: string, body?: unknown) => Promise<unknown>;
@@ -95,6 +96,8 @@ export function placementRequestOf(call: PlacementToolCall): {
       return { method: 'POST', path: `${base}/${encodeURIComponent(call.actionId)}/reject` };
     case 'cancel_placement_action':
       return { method: 'POST', path: `${base}/${encodeURIComponent(call.actionId)}/cancel` };
+    case 'rollback_placement_action':
+      return { method: 'POST', path: `${base}/${encodeURIComponent(call.actionId)}/rollback` };
   }
 }
 
@@ -109,6 +112,13 @@ function blockersText(body: unknown): string {
   return `\n${lines.join('\n')}`;
 }
 
+const ROLLBACK_REFUSED: Record<string, string> = {
+  ranges_moved: 'some of its slots moved again since, so moving them back would undo later moves',
+  too_old: 'it ended more than 24 hours ago',
+  state:
+    'only a move that succeeded, did not help, or whose rollback failed or was blocked, and that is not rolled back already, can be rolled back',
+};
+
 export function placementFailureText(call: PlacementToolCall, failure: HttpFailure): string {
   const { status, body } = failure;
   const reason = field(body, 'reason');
@@ -120,6 +130,14 @@ export function placementFailureText(call: PlacementToolCall, failure: HttpFailu
   if (status === 409 && reason === 'not_proposed') {
     const ended = typeof message === 'string' ? ` ${message}` : '';
     return `Placement action ${(call as { actionId: string }).actionId} is ${String(state)}, not proposed, so it cannot be approved or rejected.${ended}`;
+  }
+  if (
+    status === 409 &&
+    call.tool === 'rollback_placement_action' &&
+    typeof reason === 'string' &&
+    reason in ROLLBACK_REFUSED
+  ) {
+    return `Placement action ${call.actionId} cannot be rolled back: ${ROLLBACK_REFUSED[reason]}. Nothing was moved.`;
   }
   if (status === 409 && reason === 'not_running') {
     return `Placement action ${(call as { actionId: string }).actionId} is not running, so there is nothing to cancel.`;
@@ -133,7 +151,7 @@ export function placementFailureText(call: PlacementToolCall, failure: HttpFailu
     if (typeof blockedBy === 'string') {
       return `Blocked by ${blockedBy}: nothing was moved.${blockersText(body)}`;
     }
-    return `Forbidden: ${failure.message}. Approving, rejecting and cancelling need an admin when sign-in is on.`;
+    return `Forbidden: ${failure.message}. Approving, rejecting, cancelling and rolling back need an admin when sign-in is on.`;
   }
   if (status === 502) {
     return `The server refused the slot migration: ${typeof message === 'string' ? message : failure.message}`;

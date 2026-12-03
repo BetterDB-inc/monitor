@@ -33,25 +33,44 @@ const NOW = Date.UTC(2026, 11, 2, 12, 0);
 const MIB = 1024 ** 2;
 const GIB = 1024 ** 3;
 
-const infoText = (used: number, max: number) =>
+const infoText = (used: number, max: number, policy = 'noeviction', notCounted = 0) =>
   `# Persistence\r\nrdb_bgsave_in_progress:0\r\naof_rewrite_in_progress:0\r\n` +
   `# Replication\r\nrole:master\r\nconnected_slaves:0\r\n` +
   `# Memory\r\nused_memory:${used}\r\nused_memory_human:${Math.round(used / MIB)}M\r\n` +
-  `maxmemory:${max}\r\nmaxmemory_policy:allkeys-lru\r\n`;
+  `maxmemory:${max}\r\nmaxmemory_policy:${policy}\r\nmem_not_counted_for_evict:${notCounted}\r\n`;
 
 const parsed = (raw: string) =>
   InfoParser.parse(raw) as Record<string, Record<string, string> | undefined>;
 
 describe('memoryOf', () => {
-  it('reads used_memory and maxmemory from the INFO the gate already asks for', () => {
+  it('reads used_memory, maxmemory and the policy from the INFO the gate already asks for', () => {
     expect(memoryOf(parsed(infoText(3 * GIB, 4 * GIB)).memory)).toEqual({
       usedBytes: 3 * GIB,
       maxBytes: 4 * GIB,
+      policy: 'noeviction',
     });
   });
 
+  it('leaves out what Valkey leaves out of its own maxmemory check', () => {
+    // 3.9 GiB used, 0.5 GiB of it replica output and AOF buffers during a full sync.
+    expect(
+      memoryOf(parsed(infoText(3.9 * GIB, 4 * GIB, 'noeviction', 0.5 * GIB)).memory)?.usedBytes,
+    ).toBe(3.4 * GIB);
+  });
+
   it('keeps maxmemory 0, which means the node has no limit', () => {
-    expect(memoryOf(parsed(infoText(GIB, 0)).memory)).toEqual({ usedBytes: GIB, maxBytes: 0 });
+    expect(memoryOf(parsed(infoText(GIB, 0)).memory)).toMatchObject({
+      usedBytes: GIB,
+      maxBytes: 0,
+    });
+  });
+
+  it('reads a reply without maxmemory_policy or mem_not_counted_for_evict', () => {
+    expect(memoryOf({ used_memory: '10', maxmemory: '20' })).toEqual({
+      usedBytes: 10,
+      maxBytes: 20,
+      policy: null,
+    });
   });
 
   it('returns null when the section or a field is missing or not a number', () => {
@@ -73,8 +92,11 @@ function gateNode(id: string, shardId: string, port: number): PlacementGateNode 
   };
 }
 
+// Every node has no memory limit unless a test says otherwise.
+const UNLIMITED: PlacementNodeMemory = { usedBytes: 0, maxBytes: 0, policy: 'noeviction' };
+
 function facts(
-  memory: Record<string, PlacementNodeMemory | null> | undefined,
+  memory: Record<string, PlacementNodeMemory | null>,
   change: Partial<PlacementGateFacts> = {},
 ): PlacementGateFacts {
   const nodes = [
@@ -95,7 +117,7 @@ function facts(
     persistence: each({ forkRunning: false }),
     replication: { s1: { replicasInSync: true }, t1: { replicasInSync: true } },
     pingP50Ms: each(1),
-    ...(memory === undefined ? {} : { memory }),
+    memory: { ...each(UNLIMITED), ...memory },
     budget: { jobsUsed: 0, bytesUsed: 0 },
     paused: false,
     supported: true,
@@ -115,9 +137,15 @@ function facts(
 const gate = (built: PlacementGateFacts, purpose: 'approve' | 'auto' | 'rollback' = 'approve') =>
   placementGate(built, defaultPlacementSettings(), NOW, purpose);
 
+const held = (usedBytes: number, policy?: string | null): PlacementNodeMemory => ({
+  usedBytes,
+  maxBytes: 4 * GIB,
+  ...(policy === undefined ? {} : { policy }),
+});
+
 describe('placementGate target memory', () => {
   it('holds a step whose bytes would take the target primary past its maxmemory', () => {
-    const result = gate(facts({ t1: { usedBytes: 3.75 * GIB, maxBytes: 4 * GIB } }));
+    const result = gate(facts({ t1: held(3.75 * GIB, 'noeviction') }));
 
     expect(result.allowed).toBe(false);
     expect(result.blockers).toEqual([
@@ -132,12 +160,43 @@ describe('placementGate target memory', () => {
   });
 
   it('holds it in Auto as well as in Approve', () => {
-    const full = facts({ t1: { usedBytes: 3.75 * GIB, maxBytes: 4 * GIB } });
+    const full = facts({ t1: held(3.75 * GIB, 'noeviction') });
     expect(gate(full, 'auto').blockers.map((each) => each.kind)).toEqual(['target_memory']);
   });
 
+  it('holds it under a volatile policy, or one it could not read, which can refuse writes too', () => {
+    for (const policy of ['volatile-lru', 'volatile-ttl', null, undefined]) {
+      expect(gate(facts({ t1: held(3.75 * GIB, policy) })).blockers).toEqual([
+        expect.objectContaining({ kind: 'target_memory', nodeId: 't1' }),
+      ]);
+    }
+  });
+
+  it('only warns under an allkeys policy, where the target makes room by evicting', () => {
+    const result = gate(facts({ t1: held(3.9 * GIB, 'allkeys-lru') }));
+
+    expect(result.allowed).toBe(true);
+    expect(result.warnings).toEqual([
+      {
+        kind: 'target_memory',
+        scope: 'target',
+        nodeId: 't1',
+        detail:
+          '10.0.0.3:7000 would go past its maxmemory and evict keys under allkeys-lru: 3994 MiB used and about 512 MiB moving in, over 4096 MiB.',
+      },
+    ]);
+  });
+
+  it('says nothing under an allkeys policy while the step fits, as such a target runs near its limit', () => {
+    expect(gate(facts({ t1: held(3.4 * GIB, 'allkeys-lfu') }))).toEqual({
+      allowed: true,
+      blockers: [],
+      warnings: [],
+    });
+  });
+
   it(`warns, without holding, above the planner's ${PLACEMENT_TARGET_MEMORY_SHARE * 100}% share`, () => {
-    const result = gate(facts({ t1: { usedBytes: 3 * GIB, maxBytes: 4 * GIB } }));
+    const result = gate(facts({ t1: held(3 * GIB, 'noeviction') }));
 
     expect(result.allowed).toBe(true);
     expect(result.blockers).toEqual([]);
@@ -147,28 +206,50 @@ describe('placementGate target memory', () => {
         scope: 'target',
         nodeId: 't1',
         detail:
-          '10.0.0.3:7000 would be at 88% of its 4096 MiB maxmemory: 3072 MiB used and about 512 MiB moving in.',
+          '10.0.0.3:7000 would be at 87% of its 4096 MiB maxmemory: 3072 MiB used and about 512 MiB moving in.',
       },
     ]);
   });
 
+  it('rounds the share down, so a step that fits never reads as 100%', () => {
+    // 99.6% after the move.
+    const result = gate(
+      facts({ t1: { usedBytes: 9_960 - 512, maxBytes: 10_000 } }, { moveBytes: 512 }),
+    );
+    expect(result.allowed).toBe(true);
+    expect(result.warnings[0].detail).toContain('would be at 99% of');
+  });
+
   it('says nothing while the target stays under the share', () => {
-    expect(gate(facts({ t1: { usedBytes: 2 * GIB, maxBytes: 4 * GIB } }))).toEqual({
+    expect(gate(facts({ t1: held(2 * GIB, 'noeviction') }))).toEqual({
       allowed: true,
       blockers: [],
       warnings: [],
     });
   });
 
-  it('says nothing for a target without a memory limit, or whose memory was not read', () => {
-    const reads: Array<Record<string, PlacementNodeMemory | null> | undefined> = [
-      { t1: { usedBytes: 64 * GIB, maxBytes: 0 } },
-      { t1: null },
-      {},
-      undefined,
-    ];
-    for (const memory of reads) {
-      expect(gate(facts(memory))).toEqual({ allowed: true, blockers: [], warnings: [] });
+  it('says nothing for a target without a memory limit', () => {
+    expect(gate(facts({ t1: { usedBytes: 64 * GIB, maxBytes: 0 } }))).toEqual({
+      allowed: true,
+      blockers: [],
+      warnings: [],
+    });
+  });
+
+  it('holds the step as unknown when the target primary memory could not be read', () => {
+    const missing = facts({}).memory;
+    delete missing.t1;
+    for (const memory of [facts({ t1: null }).memory, missing]) {
+      const result = gate(facts({}, { memory }));
+      expect(result.allowed).toBe(false);
+      expect(result.blockers).toEqual([
+        {
+          kind: 'unknown',
+          scope: 'target',
+          nodeId: 't1',
+          detail: 'Could not read INFO memory on 10.0.0.3:7000.',
+        },
+      ]);
     }
   });
 
@@ -176,24 +257,25 @@ describe('placementGate target memory', () => {
     const result = gate(
       facts({
         s1: { usedBytes: 4 * GIB, maxBytes: 4 * GIB },
-        t2: { usedBytes: 4 * GIB, maxBytes: 4 * GIB },
+        s2: null,
+        t2: null,
         t1: { usedBytes: GIB, maxBytes: 4 * GIB },
       }),
     );
     expect(result).toEqual({ allowed: true, blockers: [], warnings: [] });
   });
 
-  it('counts no bytes for a whole plan, so only a target that is already full holds it', () => {
-    // 3 GiB used plus 1.5 GiB would overflow, but a plan's bytes are not split per target.
-    const plan = { targetShardIds: ['t1', 'u1'], moveCount: 2, moveBytes: 1.5 * GIB };
+  it('counts no bytes for a whole plan, and adds no warning next to the planner one', () => {
+    // A plan passes no bytes; 3.5 GiB used is past the 80% share, but only the planner warns about it.
+    const plan = { targetShardIds: ['t1', 'u1'], moveCount: 2, moveBytes: 0 };
 
-    expect(gate(facts({ t1: { usedBytes: 3 * GIB, maxBytes: 4 * GIB }, u1: null }, plan))).toEqual({
+    expect(gate(facts({ t1: held(3.5 * GIB, 'noeviction') }, plan))).toEqual({
       allowed: true,
       blockers: [],
       warnings: [],
     });
 
-    const full = gate(facts({ t1: { usedBytes: 4.1 * GIB, maxBytes: 4 * GIB } }, plan));
+    const full = gate(facts({ t1: held(4.1 * GIB, 'noeviction') }, plan));
     expect(full.allowed).toBe(false);
     expect(full.blockers).toEqual([
       expect.objectContaining({
@@ -204,25 +286,34 @@ describe('placementGate target memory', () => {
     ]);
   });
 
-  it('leaves a rollback alone, as it does the budget', () => {
-    const result = gate(facts({ t1: { usedBytes: 3.9 * GIB, maxBytes: 4 * GIB } }), 'rollback');
-    expect(result).toEqual({ allowed: true, blockers: [], warnings: [] });
+  it('leaves a rollback alone, as it does the budget, even when the memory could not be read', () => {
+    expect(gate(facts({ t1: held(3.9 * GIB, 'noeviction') }), 'rollback')).toEqual({
+      allowed: true,
+      blockers: [],
+      warnings: [],
+    });
+    expect(gate(facts({ t1: null }), 'rollback')).toEqual({
+      allowed: true,
+      blockers: [],
+      warnings: [],
+    });
   });
 });
 
-describe('a running slot move whose next target fills up', () => {
+describe('a slot move whose targets fill up', () => {
   const SETTINGS = defaultPlacementSettings();
   const POLICY = { mode: 'approve' as const, settings: SETTINGS, version: 1 };
   const ACTOR = { userId: 'u1', email: 'ops@example.com', via: 'session' as const, tokenId: null };
   // 100 keys per move at 50 bytes per key: each step copies about 5000 bytes.
   const STEP_BYTES = 5000;
+  const TARGETS = ['t1', 't2', 't3'];
 
-  const plan: RebalancePlan = {
+  const planOf = (targets: readonly string[]): RebalancePlan => ({
     kind: 'plan',
     action: 'spread',
     effect: 'resolves',
     sourceShardId: 'src',
-    moves: ['t1', 't2'].map((target, index) => ({
+    moves: targets.map((target, index) => ({
       targetShardId: target,
       targetAddr: `${target}:6379`,
       ranges: [[index * 10, index * 10 + 9]] as Array<[number, number]>,
@@ -246,7 +337,7 @@ describe('a running slot move whose next target fills up', () => {
     warnings: [],
     plannedAfter: [],
     support: 'valkey_atomic',
-  };
+  });
 
   const slotNode = (id: string, slots: number[][]): SlotMoveNode => ({
     id,
@@ -257,10 +348,12 @@ describe('a running slot move whose next target fills up', () => {
   });
 
   class Port implements SlotMovePort {
+    targets: readonly string[] = ['t1', 't2'];
     nodes: SlotMoveNode[] = [
       slotNode('src', [[0, 100]]),
       slotNode('t1', [[200, 300]]),
       slotNode('t2', [[400, 500]]),
+      slotNode('t3', [[600, 700]]),
     ];
     report: RunReport = { jobViews: [], finishedJobs: [], failed: [] };
     sends: string[] = [];
@@ -273,7 +366,7 @@ describe('a running slot move whose next target fills up', () => {
     async prepareSlotMove() {
       return {
         status: 'ready' as const,
-        plan,
+        plan: planOf(this.targets),
         nodes: this.nodes,
         jobsBefore: [],
         bytesPerKey: 50 as number | null,
@@ -306,6 +399,10 @@ describe('a running slot move whose next target fills up', () => {
       return `event-${action.id}`;
     }
     async placementActionEnded() {}
+    async placementActionOutcome() {}
+    slotCpuOf() {
+      return null;
+    }
     // Answer the move guard's calls too (a steady 1 ms PING), so a runner that
     // guards each step against latency runs these tests unchanged.
     async pingNode(): Promise<number | null | 'unlisted'> {
@@ -321,7 +418,7 @@ describe('a running slot move whose next target fills up', () => {
     placementOpenEvents: async () => [],
     placementIncidents: async () => ({ incidents: [], historyFrom: null }),
     readPlacementNodeFacts: async (_seedId, shardIds): Promise<PlacementNodeFacts> => {
-      const nodes = ['src', 't1', 't2'].map((id) => ({
+      const nodes = ['src', ...TARGETS].map((id) => ({
         id,
         address: `${id}:6379`,
         role: 'master' as const,
@@ -383,62 +480,220 @@ describe('a running slot move whose next target fills up', () => {
       src: infoText(1000, 0),
       t1: infoText(1000, 100_000),
       t2: infoText(1000, 100_000),
+      t3: infoText(1000, 100_000),
     };
     runner = new PlacementRunner({ store, port, now: () => now, newId: () => 'action-1' });
     runner.setGate(stepGate);
-    const moves = plan.moves.map(({ targetShardId, ranges }) => ({ targetShardId, ranges }));
-    await runner.run('seed-a', 'src', moves, ACTOR, POLICY);
-    // Step 1 lands on t1.
+  });
+
+  const start = (targets: readonly string[], policy = POLICY) => {
+    port.targets = targets;
+    const moves = planOf(targets).moves.map(({ targetShardId, ranges }) => ({
+      targetShardId,
+      ranges,
+    }));
+    return runner.run('seed-a', 'src', moves, ACTOR, policy);
+  };
+
+  // The step sent last lands on its target, and the pause after it passes.
+  const land = async (target: string) => {
+    const index = TARGETS.indexOf(target);
     port.nodes = port.nodes.map((each) =>
-      each.id === 't1' ? { ...each, slots: [...each.slots, [0, 9]] } : each,
+      each.id === target ? { ...each, slots: [...each.slots, [index * 10, index * 10 + 9]] } : each,
     );
     now += 10_000;
     await runner.followRuns('seed-a');
     now += PLACEMENT_STEP_PAUSE_MS;
-  });
+  };
 
-  const lastDecision = async () =>
-    (await store.getPlacementAction('action-1'))?.action.gateDecisions.at(-1);
+  const stored = async () => (await store.getPlacementAction('action-1'))!;
+  const lastDecision = async () => (await stored()).action.gateDecisions.at(-1);
+  const stepStates = async () => (await stored()).steps.map((step) => step.state);
 
-  it('does not send the next step while its bytes would overflow the target, and sends it once there is room', async () => {
-    expect(port.sends).toEqual(['t1']);
-    // t2 filled up since the plan was made: 96 000 of 100 000 bytes, and the step copies ~5000.
-    info.t2 = infoText(96_000, 100_000);
+  describe('the first step', () => {
+    it('is checked against its own bytes, so a one-step plan to a nearly full target is refused', async () => {
+      // 79.5% used, and the step copies about 30% more of maxmemory: ~110% after the move.
+      info.t1 = infoText(13_200, 16_600);
 
-    await runner.tick();
+      const result = await start(['t1']);
 
-    expect(port.sends).toEqual(['t1']);
-    expect(await lastDecision()).toMatchObject({
-      stepIndex: 1,
-      result: {
-        allowed: false,
+      expect(result).toEqual({
+        status: 'blocked',
+        blockedBy: 'gate',
         blockers: [
           {
             kind: 'target_memory',
             scope: 'target',
-            nodeId: 't2',
-            detail: `t2:6379 would go past its maxmemory: 96000 bytes used and about ${STEP_BYTES} bytes moving in, over 100000 bytes.`,
+            nodeId: 't1',
+            detail: `t1:6379 would go past its maxmemory: 13200 bytes used and about ${STEP_BYTES} bytes moving in, over 16600 bytes.`,
           },
         ],
-      },
+      });
+      expect(port.sends).toEqual([]);
+      expect(await store.getPlacementAction('action-1')).toBeNull();
     });
-    expect((await store.getPlacementAction('action-1'))?.steps.map((step) => step.state)).toEqual([
-      'done',
-      'planned',
-    ]);
 
-    // Memory freed: 90 000 + 5000 is under maxmemory, above 80%, so it warns and sends.
-    info.t2 = infoText(90_000, 100_000);
-    now += 60_000;
-    await runner.tick();
+    it('stores its decision first, so a warning it was sent with is on record', async () => {
+      // 9000 + ~5000 of 16 600: 84% after the move.
+      info.t1 = infoText(9_000, 16_600);
 
-    expect(port.sends).toEqual(['t1', 't2']);
-    expect(await lastDecision()).toMatchObject({
-      stepIndex: 1,
-      result: {
-        allowed: true,
-        warnings: [expect.objectContaining({ kind: 'target_memory', nodeId: 't2' })],
-      },
+      expect((await start(['t1'])).status).toBe('started');
+
+      expect(port.sends).toEqual(['t1']);
+      expect((await stored()).action.gateDecisions).toEqual([
+        {
+          at: NOW,
+          stepIndex: 0,
+          result: {
+            allowed: true,
+            blockers: [],
+            warnings: [
+              expect.objectContaining({
+                kind: 'target_memory',
+                nodeId: 't1',
+                detail: expect.stringContaining('would be at 84% of'),
+              }),
+            ],
+          },
+        },
+      ]);
+    });
+
+    it('is sent to an allkeys target past its maxmemory, with a warning that it evicts', async () => {
+      info.t1 = infoText(16_000, 16_600, 'allkeys-lru');
+
+      expect((await start(['t1'])).status).toBe('started');
+
+      expect(port.sends).toEqual(['t1']);
+      expect((await stored()).action.gateDecisions[0].result.warnings).toEqual([
+        expect.objectContaining({
+          kind: 'target_memory',
+          detail: expect.stringContaining('evict keys under allkeys-lru'),
+        }),
+      ]);
+    });
+  });
+
+  describe('a later step', () => {
+    it('does not go while its bytes would overflow the target, and goes once there is room', async () => {
+      await start(['t1', 't2']);
+      await land('t1');
+      expect(port.sends).toEqual(['t1']);
+      // t2 filled up since the plan was made: 96 000 of 100 000 bytes, and the step copies ~5000.
+      info.t2 = infoText(96_000, 100_000);
+
+      await runner.tick();
+
+      expect(port.sends).toEqual(['t1']);
+      expect(await lastDecision()).toMatchObject({
+        stepIndex: 1,
+        result: {
+          allowed: false,
+          blockers: [
+            {
+              kind: 'target_memory',
+              scope: 'target',
+              nodeId: 't2',
+              detail: `t2:6379 would go past its maxmemory: 96000 bytes used and about ${STEP_BYTES} bytes moving in, over 100000 bytes.`,
+            },
+          ],
+        },
+      });
+      expect(await stepStates()).toEqual(['done', 'planned']);
+
+      // Memory freed: 90 000 + 5000 is under maxmemory, above 80%, so it warns and sends.
+      info.t2 = infoText(90_000, 100_000);
+      now += 60_000;
+      await runner.tick();
+
+      expect(port.sends).toEqual(['t1', 't2']);
+      expect(await lastDecision()).toMatchObject({
+        stepIndex: 1,
+        result: {
+          allowed: true,
+          warnings: [expect.objectContaining({ kind: 'target_memory', nodeId: 't2' })],
+        },
+      });
+    });
+
+    it('held by a full target lets the next step to a target with room go first', async () => {
+      await start(['t1', 't2', 't3']);
+      await land('t1');
+      info.t2 = infoText(99_000, 100_000);
+
+      await runner.tick();
+
+      expect(port.sends).toEqual(['t1', 't3']);
+      expect((await stored()).action.gateDecisions.slice(1)).toEqual([
+        expect.objectContaining({
+          stepIndex: 1,
+          result: expect.objectContaining({
+            allowed: false,
+            blockers: [expect.objectContaining({ kind: 'target_memory', nodeId: 't2' })],
+          }),
+        }),
+        expect.objectContaining({
+          stepIndex: 2,
+          result: expect.objectContaining({ allowed: true }),
+        }),
+      ]);
+      expect(await stepStates()).toEqual(['done', 'planned', 'running']);
+
+      // Once t3 landed only the step to t2 is left, and it waits for room as before.
+      await land('t3');
+      await runner.tick();
+      expect(port.sends).toEqual(['t1', 't3']);
+      expect(await stepStates()).toEqual(['done', 'planned', 'done']);
+    });
+
+    it('held by a full target waits when every later target is full too', async () => {
+      await start(['t1', 't2', 't3']);
+      await land('t1');
+      info.t2 = infoText(99_000, 100_000);
+      info.t3 = infoText(99_000, 100_000);
+
+      await runner.tick();
+
+      expect(port.sends).toEqual(['t1']);
+      expect(await lastDecision()).toMatchObject({ stepIndex: 1, result: { allowed: false } });
+      expect(await stepStates()).toEqual(['done', 'planned', 'planned']);
+    });
+
+    it('keeps the warnings of a step the budget recount gave back, without restarting its wait', async () => {
+      // One step an hour: the step gate passes, the recount at the claim gives step 1 back.
+      const tight = { ...POLICY, settings: { ...SETTINGS, maxMigrationsPerHour: 1 } };
+      await start(['t1', 't2'], tight);
+      await land('t1');
+
+      await runner.tick();
+      expect(await lastDecision()).toMatchObject({
+        stepIndex: 1,
+        givenBack: true,
+        result: { allowed: false, blockers: [expect.objectContaining({ kind: 'budget' })] },
+      });
+      const decisions = (await stored()).action.gateDecisions.length;
+
+      // t2 fills to 84% after the move: the check still allows it, now with a warning.
+      info.t2 = infoText(79_000, 100_000);
+      now += 60_000;
+      await runner.tick();
+
+      expect(port.sends).toEqual(['t1']);
+      expect((await stored()).action.gateDecisions).toHaveLength(decisions);
+      expect(await lastDecision()).toMatchObject({
+        stepIndex: 1,
+        givenBack: true,
+        result: {
+          allowed: false,
+          blockers: [expect.objectContaining({ kind: 'budget' })],
+          warnings: [expect.objectContaining({ kind: 'target_memory', nodeId: 't2' })],
+        },
+      });
+
+      // The same warning on the next tick adds nothing.
+      now += 60_000;
+      await runner.tick();
+      expect((await stored()).action.gateDecisions).toHaveLength(decisions);
     });
   });
 });

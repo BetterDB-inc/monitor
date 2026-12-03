@@ -172,6 +172,8 @@ describe('AnomalyService', () => {
       dispatchRetryAmplificationDetected: jest.fn().mockResolvedValue(undefined),
       dispatchPlacementActionStarted: jest.fn().mockResolvedValue(undefined),
       dispatchPlacementActionProposed: jest.fn().mockResolvedValue(undefined),
+      dispatchPlacementActionCompleted: jest.fn().mockResolvedValue(undefined),
+      dispatchPlacementActionRolledBack: jest.fn().mockResolvedValue(undefined),
     };
 
     otelEvents = { dispatch: jest.fn() };
@@ -4494,6 +4496,7 @@ describe('AnomalyService', () => {
             evictNodeClient: jest.fn(),
             retainAddressConnections: jest.fn().mockResolvedValue(undefined),
             releaseConnection: jest.fn().mockResolvedValue(undefined),
+            keepPingClients: jest.fn(),
           };
           (service as any).clusterDiscovery = discovery;
           return { clients, discovery };
@@ -4899,6 +4902,8 @@ describe('AnomalyService', () => {
             store = new MemoryAdapter();
             await store.initialize();
             runner = new PlacementRunner({ store, port: service });
+            // PlacementService wires the step gate in production; the first step is checked too.
+            runner.setGate(async () => ({ allowed: true, blockers: [], warnings: [] }));
             service.setSlotMoveFollower(runner);
           });
           const execution = () => (rebalance() as { execution?: unknown } | undefined)?.execution;
@@ -5025,7 +5030,7 @@ describe('AnomalyService', () => {
             expect(clients.a0000000.info).toHaveBeenCalledTimes(1);
             expect(clients.a0000000.info).toHaveBeenCalledWith('persistence', 'replication', 'memory');
             expect(facts.memory).toEqual({
-              a0000000: { usedBytes: 3_000, maxBytes: 4_000 },
+              a0000000: { usedBytes: 3_000, maxBytes: 4_000, policy: null },
               b0000000: null,
             });
             expect(facts.persistence).toEqual({
@@ -5116,6 +5121,40 @@ describe('AnomalyService', () => {
             expect(discovery.keepPingClients).toHaveBeenCalledWith([
               { connectionId: 'conn-a', nodeId: 'a0000000' },
             ]);
+          });
+
+          it('reads the CPU counters of every primary for the placement verifier', async () => {
+            const cpu = (sys: string, user: string) =>
+              `# CPU\r\nused_cpu_sys:${sys}\r\nused_cpu_user:${user}\r\n`;
+            const { clients, discovery } = dialMemory({
+              a0000000: cpu('1.5', '2.5'),
+              b0000000: cpu('3', '1'),
+              c0000000: '# CPU\r\nused_cpu_sys:x\r\n',
+              d0000000: cpu('9', '9'),
+            });
+            (discovery as any).discoverNodesIsolated = jest.fn();
+            (discovery as any).discoverNodes = jest.fn(async () => [
+              ...IDS.map((id) => ({ id, role: 'master' })),
+              { id: 'd0000000', role: 'replica', masterId: 'a0000000' },
+            ]);
+
+            expect(await service.readPrimaryCpu('conn-a')).toEqual({
+              a0000000: { cpuSec: 4, at: expect.any(Number) },
+              b0000000: { cpuSec: 4, at: expect.any(Number) },
+            });
+            expect(clients.a0000000.info).toHaveBeenCalledWith('cpu');
+            expect(clients.d0000000.info).not.toHaveBeenCalled();
+            expect((discovery as any).discoverNodes).toHaveBeenCalledWith('conn-a');
+            expect((discovery as any).discoverNodesIsolated).not.toHaveBeenCalled();
+          });
+
+          it('reads no primary CPU when the cluster cannot be listed', async () => {
+            const { discovery } = dialMemory({});
+            (discovery as any).discoverNodes = jest.fn(async () => {
+              throw new Error('ECONNREFUSED');
+            });
+
+            expect(await service.readPrimaryCpu('conn-a')).toBeNull();
           });
 
           it('names the node of each open event, by address or by the connection it came from', async () => {
@@ -7409,7 +7448,7 @@ describe('AnomalyService', () => {
             slotsOf.b0000000 = [[10, 11], [100, 107]];
             clock += 5_000;
             await followRebalanceRuns('conn-a');
-            clock += 10 * 60_000;
+            clock += 11 * 60_000;
             expect(await followRebalanceRuns('conn-a')).toMatchObject([
               { outcomeUnavailable: true },
             ]);
@@ -35344,6 +35383,7 @@ describe('AnomalyService', () => {
       const store = new MemoryAdapter();
       await store.initialize();
       runner = new PlacementRunner({ store, port: service });
+      runner.setGate(async () => ({ allowed: true, blockers: [], warnings: [] }));
       service.setSlotMoveFollower(runner);
       const seedId = service.seedOf(connectionId);
       const sourceNodeId = nodeIdOf(sourceIndex);
@@ -37600,6 +37640,29 @@ describe('AnomalyService', () => {
     });
   });
 
+  describe('slot CPU of a moved range', () => {
+    it('adds up the CPU of the slots in the ranges that the target node now serves', () => {
+      const slot = (n: number, cpu: number) => ({
+        slot: n,
+        cpuUsecPerSecond: cpu,
+        networkBytesInPerSecond: 0,
+        networkBytesOutPerSecond: 0,
+        keyCount: 1,
+      });
+      const getSlots = jest.fn(() => [slot(0, 10), slot(4, 20), slot(5, 99), slot(40, 5)]);
+      (service as any).shardLoad = { getSlots };
+
+      expect(
+        service.slotCpuOf('conn-a', 'b0000000', [
+          [0, 4],
+          [40, 41],
+        ]),
+      ).toBe(35);
+      expect(getSlots).toHaveBeenCalledWith('conn-a', 'b0000000');
+      expect(service.slotCpuOf('conn-a', 'b0000000', [[100, 101]])).toBeNull();
+    });
+  });
+
   describe('placement action events', () => {
     const action = (over: Partial<PlacementAction> = {}): PlacementAction =>
       ({
@@ -37636,6 +37699,8 @@ describe('AnomalyService', () => {
         },
         sourceShardId: 'a0000000',
         anomalyEventIds: [],
+        gateDecisions: [],
+        message: null,
         ...over,
       }) as PlacementAction;
     const step = { index: 0, targetShardId: 'b0000000', ranges: [[0, 9]] } as PlacementStep;
@@ -37708,6 +37773,405 @@ describe('AnomalyService', () => {
         }),
       );
       expect(storage.saveAnomalyEvent).not.toHaveBeenCalled();
+    });
+
+    it('raises a WARNING placement_rollback event for a rollback, resolved when it ends', async () => {
+      const rollback = action({ kind: 'rollback', rollbackOf: 'action-0' });
+      const id = await service.placementActionStarted('conn-1', rollback, step);
+
+      expect(storage.saveAnomalyEvent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          id,
+          metricType: 'placement_rollback',
+          severity: 'warning',
+          resolved: false,
+          message: 'Rolling back the slot move off 10.0.0.1:6379.',
+          dedupeKey: 'placement:action-1',
+        }),
+        'conn-1',
+      );
+
+      await service.placementActionEnded({ ...rollback, state: 'rolled_back' });
+
+      expect(storage.resolveAnomaly).toHaveBeenCalledWith(id, expect.any(Number));
+    });
+
+    it('records a WARNING placement_action event when a move did not help as projected', async () => {
+      await service.placementActionOutcome(action({ state: 'ineffective' }));
+
+      type Saved = { id: string; dedupeKey?: string };
+      const saved = storage.saveAnomalyEvent.mock.calls
+        .map(([event]: [Saved]) => event)
+        .find((event: Saved) => event.dedupeKey === 'placement-verdict:action-1') as Saved;
+      expect(saved).toMatchObject({
+        metricType: 'placement_action',
+        severity: 'warning',
+        message: 'The slot move off 10.0.0.1:6379 did not lower its node CPU as projected.',
+      });
+      expect(storage.resolveAnomaly).toHaveBeenCalledWith(saved.id, expect.any(Number));
+    });
+
+    it('raises no warning and sends no webhook when an ended action is closed, even twice', async () => {
+      const worse = {
+        verdict: 'worse',
+        projectedDrop: 0.3,
+        actualDrop: 0.05,
+        nodeRatioBefore: 2,
+        projectedNodeRatio: 1.4,
+        measuredNodeRatio: 1.9,
+        worse: [{ nodeId: 'b0000000', rule: 'ping', value: 80, limit: 50 }],
+        carried: [],
+      };
+      for (const ended of [
+        action({ state: 'ineffective' }),
+        action({ state: 'rollback_blocked', verdict: worse, rolledBackBy: 'action-2' }),
+        action({ state: 'succeeded', verdict: worse }),
+      ]) {
+        await service.placementActionEnded(ended);
+        await service.placementActionEnded(ended);
+      }
+
+      expect(storage.saveAnomalyEvent).not.toHaveBeenCalled();
+      expect(webhookEventsProService.dispatchPlacementActionCompleted).not.toHaveBeenCalled();
+      expect(webhookEventsProService.dispatchPlacementActionRolledBack).not.toHaveBeenCalled();
+    });
+
+    const savedWith = (dedupeKey: string) =>
+      storage.saveAnomalyEvent.mock.calls
+        .map(([event]: [{ id: string; dedupeKey?: string }]) => event)
+        .filter((event: { dedupeKey?: string }) => event.dedupeKey === dedupeKey);
+
+    it('records a WARNING placement_rollback event for a worse move kept without autoRollback', async () => {
+      await service.placementActionOutcome(
+        action({
+          state: 'succeeded',
+          verdict: {
+            verdict: 'worse',
+            projectedDrop: 0.3,
+            actualDrop: 0.05,
+            nodeRatioBefore: 2,
+            projectedNodeRatio: 1.4,
+            measuredNodeRatio: 1.9,
+            worse: [{ nodeId: 'b0000000', rule: 'ping', value: 80, limit: 50 }],
+            carried: [],
+          },
+        }),
+      );
+
+      const [saved] = savedWith('placement-verdict:action-1');
+      expect(saved).toMatchObject({
+        metricType: 'placement_rollback',
+        severity: 'warning',
+        message: 'The slot move off 10.0.0.1:6379 made things worse and was not rolled back.',
+      });
+      expect(storage.resolveAnomaly).toHaveBeenCalledWith(saved.id, expect.any(Number));
+    });
+
+    it('records the blocked-rollback WARNING from the rollback, not again from its original', async () => {
+      const message = 'The rollback could not move every range back within 30 minutes.';
+      await service.placementActionOutcome(
+        action({
+          id: 'action-2',
+          kind: 'rollback',
+          rollbackOf: 'action-1',
+          state: 'rollback_blocked',
+          message,
+        }),
+      );
+      await service.placementActionOutcome(action({ state: 'rollback_blocked', message }));
+
+      const saved = savedWith('placement-rollback-blocked:action-1');
+      expect(saved).toHaveLength(1);
+      expect(saved[0]).toMatchObject({
+        metricType: 'placement_rollback',
+        severity: 'warning',
+        message: `The rollback of the slot move off 10.0.0.1:6379 was blocked: ${message}`,
+      });
+      expect(storage.resolveAnomaly).toHaveBeenCalledWith(saved[0].id, expect.any(Number));
+    });
+
+    it('records a WARNING placement_rollback event for a worse move whose automatic rollback moved nothing back', async () => {
+      const message = 'Some slots moved to another node since, so none were moved back.';
+      await service.placementActionOutcome(
+        action({ state: 'rollback_failed', rolledBackBy: null, message }),
+      );
+
+      const [saved] = savedWith('placement-verdict:action-1');
+      expect(saved).toMatchObject({
+        metricType: 'placement_rollback',
+        severity: 'warning',
+        message: `The rollback of the slot move off 10.0.0.1:6379 failed: ${message}`,
+      });
+    });
+
+    it('records no verdict event for a move that passed', async () => {
+      await service.placementActionOutcome(action({ state: 'succeeded' }));
+
+      expect(storage.saveAnomalyEvent).not.toHaveBeenCalled();
+    });
+
+    describe('placement verdict webhooks', () => {
+      const WORSE = [{ nodeId: 'b0000000', rule: 'ping' as const, value: 80, limit: 50 }];
+      const verdict = (kind: string, worse: unknown[] = []) => ({
+        verdict: kind,
+        projectedDrop: 0.3,
+        actualDrop: kind === 'pass' ? 0.32 : 0.05,
+        nodeRatioBefore: 2,
+        projectedNodeRatio: 1.4,
+        measuredNodeRatio: 1.9,
+        worse,
+        carried: [],
+      });
+      const moved = {
+        sourceShardId: 'a0000000',
+        moves: [
+          { targetShardId: 'b0000000', targetAddr: '10.0.0.2:6379', slots: 10 },
+          { targetShardId: 'c0000000', targetAddr: '10.0.0.3:6379', slots: 12 },
+        ],
+        slots: 22,
+        instance: { host: '10.0.0.1', port: 6379 },
+        connectionId: 'conn-1',
+      };
+
+      it.each([
+        ['succeeded', 'pass', 'The slot move off 10.0.0.1:6379 lowered its node CPU as projected.'],
+        [
+          'ineffective',
+          'ineffective',
+          'The slot move off 10.0.0.1:6379 did not lower its node CPU as projected.',
+        ],
+        ['inconclusive', 'inconclusive', 'The slot move off 10.0.0.1:6379 could not be judged.'],
+      ])(
+        'sends placement.action.completed for a move that ended %s',
+        async (state, kind, message) => {
+          await service.placementActionOutcome(
+            action({ state: state as PlacementAction['state'], verdict: verdict(kind) }),
+          );
+
+          expect(webhookEventsProService.dispatchPlacementActionCompleted).toHaveBeenCalledWith(
+            expect.objectContaining({
+              ...moved,
+              actionId: 'action-1',
+              kind: 'spread',
+              state,
+              verdict: kind,
+              projectedDrop: 0.3,
+              actualDrop: kind === 'pass' ? 0.32 : 0.05,
+              worse: [],
+              message,
+            }),
+          );
+          expect(webhookEventsProService.dispatchPlacementActionRolledBack).not.toHaveBeenCalled();
+        },
+      );
+
+      it('sends the verify window the verdict used, or null for a verdict stored without one', async () => {
+        await service.placementActionOutcome(
+          action({ state: 'succeeded', verdict: { ...verdict('pass'), windowMinutes: 59 } }),
+        );
+        await service.placementActionOutcome(
+          action({ id: 'action-2', state: 'succeeded', verdict: verdict('pass') }),
+        );
+
+        const sent = webhookEventsProService.dispatchPlacementActionCompleted.mock.calls.map(
+          ([data]: [{ windowMinutes: number | null }]) => data.windowMinutes,
+        );
+        expect(sent).toEqual([59, null]);
+      });
+
+      it('sends completed with the worse verdict for a move kept without autoRollback', async () => {
+        await service.placementActionOutcome(
+          action({ state: 'succeeded', verdict: verdict('worse', WORSE) }),
+        );
+
+        expect(webhookEventsProService.dispatchPlacementActionCompleted).toHaveBeenCalledWith(
+          expect.objectContaining({
+            verdict: 'worse',
+            worse: WORSE,
+            message: 'The slot move off 10.0.0.1:6379 made things worse and was not rolled back.',
+          }),
+        );
+      });
+
+      it.each(['failed', 'expired', 'rejected', 'aborted'])(
+        'sends no verdict webhook for a move that ended %s without one',
+        async (state) => {
+          await service.placementActionOutcome(
+            action({ state: state as PlacementAction['state'] }),
+          );
+
+          expect(webhookEventsProService.dispatchPlacementActionCompleted).not.toHaveBeenCalled();
+          expect(webhookEventsProService.dispatchPlacementActionRolledBack).not.toHaveBeenCalled();
+        },
+      );
+
+      it.each([
+        ['rolled_back', null, 'Rolled back the slot move off 10.0.0.1:6379.'],
+        [
+          'rollback_failed',
+          'The PING of 10.0.0.1:6379 is over 50 ms.',
+          'The rollback of the slot move off 10.0.0.1:6379 failed: The PING of 10.0.0.1:6379 is over 50 ms.',
+        ],
+        [
+          'rollback_blocked',
+          'The rollback could not move every range back within 30 minutes.',
+          'The rollback of the slot move off 10.0.0.1:6379 was blocked: The rollback could not move every range back within 30 minutes.',
+        ],
+      ])(
+        'sends placement.action.rolled_back for a worse move that ended %s',
+        async (state, why, message) => {
+          await service.placementActionOutcome(
+            action({
+              state: state as PlacementAction['state'],
+              verdict: verdict('worse', WORSE),
+              rolledBackBy: 'action-2',
+              message: why,
+            }),
+          );
+
+          expect(webhookEventsProService.dispatchPlacementActionRolledBack).toHaveBeenCalledWith(
+            expect.objectContaining({
+              ...moved,
+              actionId: 'action-1',
+              rollbackActionId: 'action-2',
+              state,
+              trigger: 'verdict',
+              worse: WORSE,
+              message,
+            }),
+          );
+          expect(webhookEventsProService.dispatchPlacementActionCompleted).not.toHaveBeenCalled();
+        },
+      );
+
+      it('sends rolled_back with no rollback action and no moves when the rollback moved nothing back', async () => {
+        await service.placementActionOutcome(
+          action({
+            state: 'rollback_failed',
+            verdict: verdict('worse', WORSE),
+            rolledBackBy: null,
+            message: 'Some slots moved to another node since, so none were moved back.',
+          }),
+        );
+
+        expect(webhookEventsProService.dispatchPlacementActionRolledBack).toHaveBeenCalledWith(
+          expect.objectContaining({
+            actionId: 'action-1',
+            rollbackActionId: null,
+            state: 'rollback_failed',
+            trigger: 'verdict',
+            moves: [],
+            slots: 0,
+          }),
+        );
+      });
+
+      it('sends rolled_back for a worse move with the moves its rollback made', async () => {
+        const rollback = action({
+          id: 'action-2',
+          kind: 'rollback',
+          rollbackOf: 'action-1',
+          state: 'rolled_back',
+          plan: {
+            ...(action().plan as object),
+            moves: [
+              {
+                targetShardId: 'b0000000',
+                targetAddr: '10.0.0.2:6379',
+                slotCount: 4,
+                ranges: [[6, 9]],
+              },
+            ],
+          },
+        });
+
+        await service.placementActionOutcome(
+          action({
+            state: 'rolled_back',
+            verdict: verdict('worse', WORSE),
+            rolledBackBy: 'action-2',
+          }),
+          rollback,
+        );
+
+        expect(webhookEventsProService.dispatchPlacementActionRolledBack).toHaveBeenCalledWith(
+          expect.objectContaining({
+            actionId: 'action-1',
+            rollbackActionId: 'action-2',
+            moves: [{ targetShardId: 'b0000000', targetAddr: '10.0.0.2:6379', slots: 4 }],
+            slots: 4,
+          }),
+        );
+      });
+
+      it('sends rolled_back for a rollback an admin asked for, under the move it rolled back', async () => {
+        await service.placementActionOutcome(
+          action({
+            id: 'action-2',
+            kind: 'rollback',
+            rollbackOf: 'action-1',
+            state: 'rolled_back',
+          }),
+        );
+
+        expect(webhookEventsProService.dispatchPlacementActionRolledBack).toHaveBeenCalledWith(
+          expect.objectContaining({
+            actionId: 'action-1',
+            rollbackActionId: 'action-2',
+            state: 'rolled_back',
+            trigger: 'admin',
+            worse: [],
+          }),
+        );
+      });
+
+      it('leaves the rolled_back webhook of a system rollback to the move it rolled back', async () => {
+        await service.placementActionOutcome(
+          action({
+            id: 'action-2',
+            kind: 'rollback',
+            rollbackOf: 'action-1',
+            state: 'rolled_back',
+            approvedBy: {
+              source: 'system',
+              userId: 'placement-autopilot',
+              email: null,
+              via: 'system',
+              tokenId: null,
+            } as PlacementAction['approvedBy'],
+          }),
+        );
+
+        expect(webhookEventsProService.dispatchPlacementActionRolledBack).not.toHaveBeenCalled();
+      });
+
+      it('sends rolled_back for a move the guard stopped', async () => {
+        await service.placementActionOutcome(
+          action({
+            state: 'aborted',
+            message: 'The PING of 10.0.0.2:6379 is over 50 ms.',
+            gateDecisions: [
+              {
+                at: 1,
+                stepIndex: 0,
+                result: { allowed: false, blockers: [], warnings: [] },
+                tripped: true,
+              },
+            ],
+          }),
+        );
+
+        expect(webhookEventsProService.dispatchPlacementActionRolledBack).toHaveBeenCalledWith(
+          expect.objectContaining({
+            actionId: 'action-1',
+            rollbackActionId: null,
+            state: 'aborted',
+            trigger: 'guard',
+            message:
+              'Stopped the slot move off 10.0.0.1:6379: The PING of 10.0.0.2:6379 is over 50 ms.',
+          }),
+        );
+      });
     });
 
     it('resolves the events of an action that ended', async () => {

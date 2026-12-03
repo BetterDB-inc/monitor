@@ -89,6 +89,14 @@ describe('PlacementPolicyDrawer', () => {
     }
   });
 
+  it('says that a verify window over 59 minutes is capped', () => {
+    open();
+    expect(screen.getByText(/to judge it/)).toHaveTextContent(
+      'How long node CPU is measured after a move settles, to judge it. A window over 59 minutes is capped at 59: the monitor keeps an hour of node CPU, less the minute a move settles.',
+    );
+    expect(screen.getByText(/counts as ineffective/)).not.toHaveTextContent('Not applied yet');
+  });
+
   it('saves the edited policy at the version it was opened with and closes', async () => {
     const { save, onOpenChange } = open(vi.fn().mockResolvedValue(saved(5)));
     fireEvent.change(field('Trigger ratio'), { target: { value: '2.5' } });

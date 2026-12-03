@@ -41,9 +41,13 @@ import {
   INCIDENT_LOOKBACK_MS,
   type ClusterNodeRef,
   type PlacementAction,
+  type PlacementActionCompletedData,
+  type PlacementActionRolledBackData,
   type PlacementStep,
+  type PlacementVerdict,
   type ServedClusterNodeRef,
   PLACEMENT_PROPOSAL_TTL_MS,
+  placementVerdictOf,
 } from '@betterdb/shared';
 import { AnomalySavedBus, SavedAnomaly } from '@app/common/services/anomaly-saved-bus';
 import { ClientListCache } from '@app/common/services/client-list-cache';
@@ -7893,7 +7897,7 @@ export class AnomalyService
     const persistence: PlacementNodeFacts['persistence'] = {};
     const replication: PlacementNodeFacts['replication'] = {};
     const pingP50Ms: PlacementNodeFacts['pingP50Ms'] = {};
-    const memory: NonNullable<PlacementNodeFacts['memory']> = {};
+    const memory: PlacementNodeFacts['memory'] = {};
     await Promise.all(
       read.map(async (node) => {
         const [info, ping] = await Promise.all([
@@ -7936,7 +7940,7 @@ export class AnomalyService
     connectionId: string,
     nodeId: string,
     timeoutMs: number,
-  ): Promise<number | null | 'unlisted' | 'no_slot'> {
+  ): Promise<number | null | 'unlisted' | 'no_slot' | 'not_kept' | 'in_flight'> {
     const discovery = this.clusterDiscovery;
     if (!discovery) return null;
     return discovery.pingNodeAlone(nodeId, connectionId, timeoutMs);
@@ -7944,6 +7948,37 @@ export class AnomalyService
 
   keepPingClients(nodes: ReadonlyArray<{ connectionId: string; nodeId: string }>): void {
     this.clusterDiscovery?.keepPingClients(nodes);
+  }
+
+  async readPrimaryCpu(
+    connectionId: string,
+  ): Promise<Record<string, { cpuSec: number; at: number }> | null> {
+    const discovery = this.clusterDiscovery;
+    if (!discovery || !this.dialsDataNodes(connectionId)) return null;
+    const nodes = await withTimeout(
+      discovery.discoverNodes(connectionId),
+      AnomalyService.FANOUT_COMMAND_TIMEOUT_MS,
+    ).catch((): null => null);
+    if (!nodes) return null;
+    const cpuByNode: Record<string, { cpuSec: number; at: number }> = {};
+    await Promise.all(
+      nodes
+        .filter((node) => node.role === 'master')
+        .map(async (node) => {
+          const raw = await this.readShard(
+            connectionId,
+            node.id,
+            'reading INFO cpu on the node timed out',
+            (client) => client.info('cpu'),
+          ).catch((): null => null);
+          if (raw === null) return;
+          const cpu = (InfoParser.parse(raw) as Record<string, Record<string, string> | undefined>)
+            .cpu;
+          const used = Number(cpu?.used_cpu_sys) + Number(cpu?.used_cpu_user);
+          if (Number.isFinite(used)) cpuByNode[node.id] = { cpuSec: used, at: Date.now() };
+        }),
+    );
+    return cpuByNode;
   }
 
   private async readShardInfo(
@@ -12788,6 +12823,19 @@ export class AnomalyService
     return this.shardLoad?.getLatest(connectionId) ?? null;
   }
 
+  slotCpuOf(
+    connectionId: string,
+    nodeId: string,
+    ranges: ReadonlyArray<[number, number]>,
+  ): number | null {
+    const moved = (this.shardLoad?.getSlots(connectionId, nodeId) ?? []).filter((each) =>
+      ranges.some(([start, end]) => each.slot >= start && each.slot <= end),
+    );
+    return moved.length === 0
+      ? null
+      : moved.reduce((total, each) => total + each.cpuUsecPerSecond, 0);
+  }
+
   placementActionProposed(connectionId: string, action: PlacementAction): void {
     const base = this.buildConnectionContext(connectionId);
     if (!base) return;
@@ -12819,13 +12867,16 @@ export class AnomalyService
     if (!base) return null;
     const ctx = this.clusterEventContext(base);
     const { moves, slots, sourceAddr, sentence } = placementMovesOf(action);
-    const message = `Moving ${sentence}`;
+    const rollback = action.kind === 'rollback';
+    const message = rollback
+      ? `Rolling back the slot move off ${sourceAddr ?? action.sourceShardId}.`
+      : `Moving ${sentence}`;
     const event: AnomalyEvent = {
       id: randomUUID(),
       timestamp: Date.now(),
-      metricType: MetricType.PLACEMENT_ACTION,
+      metricType: rollback ? MetricType.PLACEMENT_ROLLBACK : MetricType.PLACEMENT_ACTION,
       anomalyType: AnomalyType.SPIKE,
-      severity: AnomalySeverity.INFO,
+      severity: rollback ? AnomalySeverity.WARNING : AnomalySeverity.INFO,
       value: slots,
       baseline: 0,
       zScore: 0,
@@ -12934,6 +12985,50 @@ export class AnomalyService
     }
   }
 
+  private async placementOutcomeEvent(action: PlacementAction): Promise<string | null> {
+    const warning = placementWarningOf(action);
+    if (!warning) return null;
+    const { dedupeKey } = warning;
+    const base = this.buildConnectionContext(action.connectionId);
+    if (!base) return null;
+    const ctx = this.clusterEventContext(base);
+    const { sourceAddr } = placementMovesOf(action);
+    const off = `the slot move off ${sourceAddr ?? action.sourceShardId}`;
+    const event: AnomalyEvent = {
+      id: randomUUID(),
+      timestamp: Date.now(),
+      metricType: warning.metricType,
+      anomalyType: AnomalyType.SPIKE,
+      severity: AnomalySeverity.WARNING,
+      value: 0,
+      baseline: 0,
+      zScore: 0,
+      stdDev: 0,
+      threshold: 0,
+      message: warning.message(off),
+      dedupeKey,
+      resolved: false,
+      connectionId: ctx.connectionId,
+      nodeSubject: {
+        nodeId: action.sourceShardId,
+        ...(sourceAddr ? { address: sourceAddr } : {}),
+      },
+    };
+    this.anomalySaveHooks.set(event, () => {});
+    await this.addAnomaly(event, ctx);
+    return event.id;
+  }
+
+  async placementActionOutcome(action: PlacementAction, rollback?: PlacementAction): Promise<void> {
+    const warning = await this.placementOutcomeEvent(action);
+    if (warning !== null) await this.resolveAnomalyOutcome(warning);
+    this.placementOutcomeWebhook(
+      this.clusterIdentity?.eventConnectionOf(action.connectionId) ?? action.connectionId,
+      action,
+      rollback,
+    );
+  }
+
   async placementActionEnded(action: PlacementAction): Promise<void> {
     const keys = [`placement:${action.id}`, `placement-guard:${action.id}`];
     const ids = new Set(action.anomalyEventIds);
@@ -12956,6 +13051,61 @@ export class AnomalyService
     }
     for (const event of stored) ids.add(event.id);
     for (const id of ids) await this.resolveAnomalyOutcome(id);
+  }
+
+  private placementOutcomeWebhook(
+    connectionId: string,
+    action: PlacementAction,
+    rollback?: PlacementAction,
+  ): void {
+    const completed = placementCompletedOf(action);
+    const rolledBack = completed ? null : placementRolledBackOf(action);
+    if (!completed && !rolledBack) return;
+    const base = this.buildConnectionContext(connectionId);
+    if (!base) return;
+    const ctx = this.clusterEventContext(base);
+    const { sourceAddr } = placementMovesOf(action);
+    const movedBy =
+      rolledBack?.trigger === 'verdict'
+        ? (rollback ?? (action.rolledBackBy === null ? null : action))
+        : action;
+    const { moves, slots } = movedBy ? placementMovesOf(movedBy) : { moves: [], slots: 0 };
+    const off = `the slot move off ${sourceAddr ?? action.sourceShardId}`;
+    const shared = {
+      sourceShardId: action.sourceShardId,
+      moves,
+      slots,
+      timestamp: Date.now(),
+      instance: { host: ctx.host, port: ctx.port },
+      connectionId: ctx.connectionId,
+      ...this.servedNodeOf(ctx.connectionId, {
+        nodeId: action.sourceShardId,
+        ...(sourceAddr ? { address: sourceAddr } : {}),
+      }),
+    };
+    if (completed) {
+      this.webhookEventsProService
+        ?.dispatchPlacementActionCompleted({
+          ...completed,
+          ...shared,
+          message: `${capitalized(off)} ${COMPLETED_SENTENCE[completed.verdict]}`,
+        })
+        .catch((err) => {
+          this.logger.error('Failed to dispatch placement.action.completed webhook', err);
+        });
+      return;
+    }
+    if (!rolledBack) return;
+    const why = action.message === null ? '' : `: ${action.message}`;
+    this.webhookEventsProService
+      ?.dispatchPlacementActionRolledBack({
+        ...rolledBack,
+        ...shared,
+        message: ROLLED_BACK_SENTENCE[rolledBack.state](off, why),
+      })
+      .catch((err) => {
+        this.logger.error('Failed to dispatch placement.action.rolled_back webhook', err);
+      });
   }
 
   private async followRebalanceRunsOnPoll(
@@ -15914,6 +16064,137 @@ export class AnomalyService
       this.logger.debug(`Failed to clear incident gauges: ${err instanceof Error ? err.message : err}`);
     }
   }
+}
+
+const COMPLETED_SENTENCE: Record<PlacementVerdict['verdict'], string> = {
+  pass: 'lowered its node CPU as projected.',
+  ineffective: 'did not lower its node CPU as projected.',
+  inconclusive: 'could not be judged.',
+  worse: 'made things worse and was not rolled back.',
+};
+
+const ROLLED_BACK_SENTENCE: Record<
+  PlacementActionRolledBackData['state'],
+  (off: string, why: string) => string
+> = {
+  rolled_back: (off) => `Rolled back ${off}.`,
+  rollback_failed: (off, why) => `The rollback of ${off} failed${why || '.'}`,
+  rollback_blocked: (off, why) => `The rollback of ${off} was blocked${why || '.'}`,
+  aborted: (off, why) => `Stopped ${off}${why || '.'}`,
+};
+
+const COMPLETED_STATES = new Set<PlacementAction['state']>([
+  'succeeded',
+  'ineffective',
+  'inconclusive',
+]);
+
+const ROLLBACK_END_STATES = new Set<PlacementAction['state']>([
+  'rolled_back',
+  'rollback_failed',
+  'rollback_blocked',
+]);
+
+const capitalized = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
+
+
+function placementWarningOf(action: PlacementAction): {
+  dedupeKey: string;
+  metricType: MetricType;
+  message: (off: string) => string;
+} | null {
+  if (action.state === 'rollback_blocked') {
+    if (action.kind !== 'rollback') return null;
+    const why = action.message === null ? '' : `: ${action.message}`;
+    return {
+      dedupeKey: `placement-rollback-blocked:${action.rollbackOf ?? action.id}`,
+      metricType: MetricType.PLACEMENT_ROLLBACK,
+      message: (off) => ROLLED_BACK_SENTENCE.rollback_blocked(off, why),
+    };
+  }
+  const dedupeKey = `placement-verdict:${action.id}`;
+  if (action.state === 'rollback_failed' && action.kind !== 'rollback') {
+    const why = action.message === null ? '' : `: ${action.message}`;
+    return {
+      dedupeKey,
+      metricType: MetricType.PLACEMENT_ROLLBACK,
+      message: (off) => ROLLED_BACK_SENTENCE.rollback_failed(off, why),
+    };
+  }
+  if (action.state === 'ineffective') {
+    return {
+      dedupeKey,
+      metricType: MetricType.PLACEMENT_ACTION,
+      message: (off) => `${capitalized(off)} ${COMPLETED_SENTENCE.ineffective}`,
+    };
+  }
+  const completed = placementCompletedOf(action);
+  if (completed?.verdict !== 'worse') return null;
+  return {
+    dedupeKey,
+    metricType: MetricType.PLACEMENT_ROLLBACK,
+    message: (off) => `${capitalized(off)} ${COMPLETED_SENTENCE.worse}`,
+  };
+}
+
+function placementCompletedOf(
+  action: PlacementAction,
+): Pick<
+  PlacementActionCompletedData,
+  | 'actionId'
+  | 'kind'
+  | 'state'
+  | 'verdict'
+  | 'projectedDrop'
+  | 'actualDrop'
+  | 'windowMinutes'
+  | 'worse'
+> | null {
+  const verdict = placementVerdictOf(action);
+  if (action.kind === 'rollback' || !verdict || !COMPLETED_STATES.has(action.state)) return null;
+  return {
+    actionId: action.id,
+    kind: action.kind,
+    state: action.state as PlacementActionCompletedData['state'],
+    verdict: verdict.verdict,
+    projectedDrop: verdict.projectedDrop ?? null,
+    actualDrop: verdict.actualDrop ?? null,
+    windowMinutes: verdict.windowMinutes ?? null,
+    worse: verdict.worse ?? [],
+  };
+}
+
+function placementRolledBackOf(
+  action: PlacementAction,
+): Pick<
+  PlacementActionRolledBackData,
+  'actionId' | 'rollbackActionId' | 'state' | 'trigger' | 'worse'
+> | null {
+  const state = action.state as PlacementActionRolledBackData['state'];
+  if (action.kind === 'rollback') {
+    if (action.approvedBy?.source === 'system' || action.rollbackOf === null) return null;
+    if (!ROLLBACK_END_STATES.has(action.state)) return null;
+    return {
+      actionId: action.rollbackOf,
+      rollbackActionId: action.id,
+      state,
+      trigger: 'admin',
+      worse: [],
+    };
+  }
+  if (ROLLBACK_END_STATES.has(action.state)) {
+    return {
+      actionId: action.id,
+      rollbackActionId: action.rolledBackBy,
+      state,
+      trigger: 'verdict',
+      worse: placementVerdictOf(action)?.worse ?? [],
+    };
+  }
+  if (action.state === 'aborted' && action.gateDecisions.some((decision) => decision.tripped)) {
+    return { actionId: action.id, rollbackActionId: null, state, trigger: 'guard', worse: [] };
+  }
+  return null;
 }
 
 function placementMovesOf(action: PlacementAction): {
