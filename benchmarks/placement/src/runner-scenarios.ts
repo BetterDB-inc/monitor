@@ -1,6 +1,7 @@
 import {
   DEFAULT_PLACEMENT_SETTINGS,
   PLACEMENT_TERMINAL_STATES,
+  autoBudgetOf,
   type PlacementAction,
   type PlacementGateResult,
   type PlacementSettings,
@@ -8,6 +9,7 @@ import {
   type PlacementVerdict,
 } from '@betterdb/shared';
 import {
+  BYTES_PER_KEY,
   type Clock,
   EmulatedCluster,
   EmulatedPort,
@@ -16,17 +18,23 @@ import {
   type SentCommand,
 } from './executor';
 import { type LoadModel, evenShards } from './model';
+import { rebalancePolicyOf, rebalanceShards } from './glue';
 import {
   MemoryAdapter,
   PLACEMENT_BUDGET_WINDOW_MS,
   PLACEMENT_GUARD_PING_MS,
+  PLACEMENT_PROPOSE_EVERY_MS,
+  PlacementProposer,
   PlacementRunner,
   REBALANCE_FOLLOW_MS,
+  type RebalancePlan,
+  type RebalanceRunResult,
   nodeCpuBeforeOf,
   pingBaselineFrom,
+  planRebalances,
 } from './product';
 import type { Check, ScenarioResult } from './scenarios';
-import { simulate } from './simulate';
+import { type Simulation, simulate, simulateFrom } from './simulate';
 
 const MINUTE_MS = 60_000;
 const MIB = 1024 ** 2;
@@ -41,6 +49,19 @@ const result = (id: string, variant: string, checks: Check[]): ScenarioResult =>
   checks,
   pass: checks.every((each) => each.pass),
 });
+
+export type BenchMode = 'approve' | 'auto';
+
+export const IN_AUTO = ', in Auto';
+
+const sameBudget = (settings: PlacementSettings, mode: BenchMode): PlacementSettings =>
+  mode === 'auto'
+    ? {
+        ...settings,
+        maxMigrationsPerHour: settings.maxMigrationsPerHour * 2,
+        maxBytesPerHour: settings.maxBytesPerHour * 2,
+      }
+    : settings;
 
 export const B7_HOT_SHARDS = [0, 2, 4, 6, 8];
 
@@ -60,22 +81,41 @@ export function b7Model(): LoadModel {
   };
 }
 
+interface AutoPass {
+  offered: RebalancePlan[];
+  launched: PlacementAction | null;
+}
+
+interface Live {
+  name: string;
+  runner: PlacementRunner;
+  port: EmulatedPort;
+  proposer: PlacementProposer;
+  pass: AutoPass;
+}
+
 interface Bench {
   world: PlacementWorld;
   store: MemoryAdapter;
   clock: Clock;
-  live: Array<{ runner: PlacementRunner; port: EmulatedPort }>;
+  mode: BenchMode;
+  live: Live[];
   audits: Array<{ userId: unknown; action: string; statusCode: number }>;
+  pauses: string[];
 }
 
-async function bench(model: LoadModel, settings: PlacementSettings): Promise<Bench> {
+async function bench(
+  model: LoadModel,
+  settings: PlacementSettings,
+  mode: BenchMode = 'approve',
+): Promise<Bench> {
   const clock: Clock = { now: RUNNER_START - 6 * MINUTE_MS };
   const cluster = new EmulatedCluster(model, clock);
   const world = new PlacementWorld(cluster, simulate(model, 10), settings);
   const store = new MemoryAdapter();
   await store.initialize();
   world.store = store;
-  const created: Bench = { world, store, clock, live: [], audits: [] };
+  const created: Bench = { world, store, clock, mode, live: [], audits: [], pauses: [] };
   while (clock.now < RUNNER_START) {
     world.observeEpochs();
     clock.now += 15_000;
@@ -91,10 +131,13 @@ const HELD: PlacementGateResult = {
   warnings: [],
 };
 
+const purposeOf = (action: PlacementAction) =>
+  action.kind === 'rollback' ? 'rollback' : action.modeAtCreation === 'auto' ? 'auto' : 'approve';
+
 function addRunner(
   created: Bench,
   options: Omit<PortOptions, 'connections'> & { hold?: HoldStep },
-): { runner: PlacementRunner; port: EmulatedPort } {
+): Live {
   const port = new EmulatedPort(created.world, { ...options, connections: CONNECTIONS });
   const runner = new PlacementRunner({
     store: created.store,
@@ -119,20 +162,86 @@ function addRunner(
             1,
             action.id,
             step.bytesEstimated,
-            action.kind === 'rollback' ? 'rollback' : 'approve',
+            purposeOf(action),
           ),
     async () => ({
       settings: created.world.settings,
       version: 0,
       invalid: null,
-      mode: 'approve' as const,
+      mode: created.mode,
     }),
   );
+  if (created.mode === 'auto') {
+    runner.setAutoPause(async (_seedId, jobName) => {
+      if (created.world.paused) return;
+      created.world.paused = true;
+      created.pauses.push(jobName);
+    });
+  }
   port.runner = runner;
   created.world.runners.push(runner);
-  const entry = { runner, port };
+  const pass: AutoPass = { offered: [], launched: null };
+  const entry: Live = {
+    name: options.name,
+    runner,
+    port,
+    proposer: proposerOf(created, { name: options.name, runner, port }, pass),
+    pass,
+  };
   created.live.push(entry);
   return entry;
+}
+
+function proposerOf(
+  created: Bench,
+  live: Pick<Live, 'name' | 'runner' | 'port'>,
+  pass: AutoPass,
+): PlacementProposer {
+  const { world } = created;
+  const targetsOf = (plan: RebalancePlan) => plan.moves.map((move) => move.targetShardId);
+  return new PlacementProposer({
+    store: created.store,
+    plansOf: () => pass.offered,
+    triggerOf: (_seedId, shardId) => ({
+      state: pass.offered.some((plan) => plan.sourceShardId === shardId) ? 'over' : 'under',
+      overShare: 1,
+      coveredMs: world.settings.sustainMinutes * MINUTE_MS,
+      firedAt: null,
+      warmUntil: null,
+      autoWarmUntil: null,
+    }),
+    policyOf: async () => ({
+      mode: 'auto',
+      settings: world.settings,
+      version: 1,
+      invalid: null,
+      paused: world.paused,
+    }),
+    budgetOf: (seedId) => live.runner.budgetOf(seedId, created.clock.now),
+    bytesPerKeyOf: async () => BYTES_PER_KEY,
+    knows: () => !live.port.dead,
+    monitorId: live.name,
+    expire: async () => null,
+    launch: async (action, steps, pingBaseline) => {
+      pass.launched = action;
+      await live.runner.launchApproved(action, steps, pingBaseline);
+    },
+    autoGateOf: async (_seedId, plan) => {
+      const gate = await world.gate(
+        live.runner,
+        plan.sourceShardId,
+        targetsOf(plan),
+        plan.moves.length,
+        undefined,
+        0,
+        'auto',
+      );
+      const facts = await world.factsPort().readPlacementNodeFacts('seed', []);
+      const pingBaseline = pingBaselineFrom(facts, [plan.sourceShardId, ...targetsOf(plan)]);
+      return { gate, pingBaseline: pingBaseline ?? [] };
+    },
+    now: () => created.clock.now,
+  });
 }
 
 function killRunner(created: Bench, runner: PlacementRunner): void {
@@ -226,22 +335,89 @@ function overlapping(cluster: EmulatedCluster): number {
   ).length;
 }
 
+interface Answer {
+  status: RebalanceRunResult['status'];
+  blockedBy?: string;
+}
+
+async function autoRun(created: Bench, live: Live, plans: RebalancePlan[]): Promise<Answer> {
+  live.pass.offered = plans;
+  live.pass.launched = null;
+  try {
+    await live.proposer.proposeFor('seed', undefined, 'auto');
+  } finally {
+    live.pass.offered = [];
+  }
+  const launched = live.pass.launched as PlacementAction | null;
+  const stored = launched ? await created.store.getPlacementAction(launched.id) : null;
+  if (stored?.action.startedAt) return { status: 'started' };
+  return { status: 'blocked', blockedBy: stored?.action.message ?? 'auto_held' };
+}
+
 async function clickRun(
   created: Bench,
-  runner: PlacementRunner,
+  live: Live,
   connectionId: string,
   sourceShardId: string,
   settings: PlacementSettings,
-) {
-  const plan = await created.world.planFor(runner, sourceShardId);
+  withPing = false,
+): Promise<Answer | null> {
+  const plan = await created.world.planFor(live.runner, sourceShardId);
   if (!plan) return null;
-  return runner.run(
-    connectionId,
-    sourceShardId,
-    plan.moves.map(({ targetShardId, ranges }) => ({ targetShardId, ranges })),
-    ACTOR,
-    { mode: 'approve', settings, version: 1 },
+  if (created.mode === 'auto') {
+    const owned = plan.moves.every((move) =>
+      created.world.cluster.owns(sourceShardId, move.ranges),
+    );
+    return owned ? autoRun(created, live, [plan]) : { status: 'changed' };
+  }
+  const moves = plan.moves.map(({ targetShardId, ranges }) => ({ targetShardId, ranges }));
+  const pingBaseline = withPing
+    ? pingBaselineFrom(await created.world.factsPort().readPlacementNodeFacts('seed', []), [
+        sourceShardId,
+        ...moves.map((move) => move.targetShardId),
+      ])
+    : undefined;
+  const answer = await live.runner.run(connectionId, sourceShardId, moves, ACTOR, {
+    mode: 'approve',
+    settings,
+    version: 1,
+    ...(withPing ? { pingBaseline } : {}),
+  });
+  return answer.status === 'blocked'
+    ? { status: answer.status, blockedBy: answer.blockedBy }
+    : { status: answer.status };
+}
+
+async function finish(
+  created: Bench,
+  id: string,
+  variant: string,
+  checks: Check[],
+): Promise<ScenarioResult> {
+  if (created.mode === 'approve') return result(id, variant, checks);
+  const moves = (await actionsOf(created.store)).filter(({ action }) => action.kind !== 'rollback');
+  const foreign = new Set(
+    created.world.cluster.jobs.filter((job) => job.foreign).map((job) => job.jobName),
   );
+  return result(id, `${variant}${IN_AUTO}`, [
+    ...checks,
+    check(
+      'every move is approved by the system in Auto',
+      moves.length > 0 &&
+        moves.every(
+          ({ action }) =>
+            action.modeAtCreation === 'auto' &&
+            action.approvedBy?.source === 'system' &&
+            action.loadBefore !== null,
+        ),
+      `${moves.length} moves: ${moves.map(({ action }) => `${action.modeAtCreation} by ${action.approvedBy?.source ?? 'nobody'}${action.loadBefore === null ? ' without a load baseline' : ''}`).join(', ')}`,
+    ),
+    check(
+      'Auto pauses only on a slot migration it did not start',
+      created.pauses.every((name) => foreign.has(name)),
+      `paused on ${created.pauses.join(', ') || 'nothing'}`,
+    ),
+  ]);
 }
 
 const verdictOf = (action: PlacementAction | undefined): PlacementVerdict | null =>
@@ -278,10 +454,15 @@ export const B7_CASES: B7Case[] = [
   },
 ];
 
-export async function runB7Case(entry: B7Case): Promise<ScenarioResult> {
+export async function runB7Case(
+  entry: B7Case,
+  mode: BenchMode = 'approve',
+): Promise<ScenarioResult> {
   const model = b7Model();
-  const created = await bench(model, entry.settings);
-  const { runner } = addRunner(created, { name: 'a' });
+  const created = await bench(model, entry.settings, mode);
+  const live = addRunner(created, { name: 'a' });
+  const limits = mode === 'auto' ? autoBudgetOf(entry.settings) : entry.settings;
+  const hours = mode === 'auto' ? entry.hours * 2 : entry.hours;
   const hotShardIds = B7_HOT_SHARDS.map((index) => model.shards[index].nodeId);
   const started = new Set<string>();
   const plannedMoves = created.world.simulation.verdicts.reduce(
@@ -289,13 +470,13 @@ export async function runB7Case(entry: B7Case): Promise<ScenarioResult> {
     0,
   );
   const blockedBy = new Set<string>();
-  await runFor(created, entry.hours * 60, async (now) => {
+  await runFor(created, hours * 60, async (now) => {
     if (now % MINUTE_MS !== 0) return;
     for (const shardId of hotShardIds) {
       if (started.has(shardId)) continue;
-      const answer = await clickRun(created, runner, 'conn-a', shardId, entry.settings);
+      const answer = await clickRun(created, live, 'conn-a', shardId, entry.settings);
       if (answer?.status === 'started') started.add(shardId);
-      else if (answer?.status === 'blocked') blockedBy.add(answer.blockedBy);
+      else if (answer?.status === 'blocked') blockedBy.add(answer.blockedBy ?? '');
     }
   });
   const sent = migrations(created.world.sent);
@@ -307,22 +488,22 @@ export async function runB7Case(entry: B7Case): Promise<ScenarioResult> {
     );
     return (
       before.reduce((total, each) => total + (each.bytes ?? 0), last.bytes ?? 0) >
-      entry.settings.maxBytesPerHour
+      limits.maxBytesPerHour
     );
   });
   const actions = await actionsOf(created.store);
   const open = actions.filter(({ action }) => !TERMINAL.has(action.state));
   const stepCount = actions.reduce((total, { steps }) => total + steps.length, 0);
-  return result('B7', entry.variant, [
+  return finish(created, 'B7', entry.variant, [
     check(
-      `no rolling hour holds more than ${entry.settings.maxMigrationsPerHour} slot moves`,
-      peakJobs <= entry.settings.maxMigrationsPerHour,
-      `peak ${peakJobs} moves in an hour; ${sent.length} sent over ${entry.hours} h`,
+      `no rolling hour holds more than ${limits.maxMigrationsPerHour} slot moves`,
+      peakJobs <= limits.maxMigrationsPerHour,
+      `peak ${peakJobs} moves in an hour; ${sent.length} sent over ${hours} h`,
     ),
     check(
       'no slot move takes the estimated bytes of the hour over maxBytesPerHour',
       overCap.length === 0,
-      `peak ${(peakBytes / MIB).toFixed(0)} MiB in an hour against ${(entry.settings.maxBytesPerHour / MIB).toFixed(0)} MiB; ${overCap.length} sent over it`,
+      `peak ${(peakBytes / MIB).toFixed(0)} MiB in an hour against ${(limits.maxBytesPerHour / MIB).toFixed(0)} MiB; ${overCap.length} sent over it`,
     ),
     check(
       'one slot migration runs at a time',
@@ -351,34 +532,33 @@ export async function runB7Case(entry: B7Case): Promise<ScenarioResult> {
   ]);
 }
 
-async function startOne(created: Bench, runner: PlacementRunner, shardIndex = 0) {
+async function startOne(created: Bench, live: Live, shardIndex = 0) {
   const shardId = created.world.cluster.runNodes()[shardIndex].id;
-  const answer = await clickRun(created, runner, 'conn-a', shardId, created.world.settings);
+  const answer = await clickRun(created, live, 'conn-a', shardId, created.world.settings);
   return { shardId, answer };
 }
 
 const stepsSent = (sent: readonly SentCommand[]) => migrations(sent).length;
 
-export async function runB11(when: 'mid_run' | 'send_reply'): Promise<ScenarioResult> {
+export async function runB11(
+  when: 'mid_run' | 'send_reply',
+  mode: BenchMode = 'approve',
+): Promise<ScenarioResult> {
   const model = b7Model();
-  const created = await bench(model, DEFAULT_PLACEMENT_SETTINGS);
+  const created = await bench(model, sameBudget(DEFAULT_PLACEMENT_SETTINGS, mode), mode);
   let sends = 0;
   const first = addRunner(created, {
     name: 'before',
     killAfterSend: () => when === 'send_reply' && ++sends === 1,
   });
   await warm(created);
-  const run = first.runner
-    .run(
-      'conn-a',
-      model.shards[0].nodeId,
-      ((await created.world.planFor(first.runner, model.shards[0].nodeId))?.moves ?? []).map(
-        ({ targetShardId, ranges }) => ({ targetShardId, ranges }),
-      ),
-      ACTOR,
-      { mode: 'approve', settings: DEFAULT_PLACEMENT_SETTINGS, version: 1 },
-    )
-    .then((answer) => answer.status);
+  const run = clickRun(
+    created,
+    first,
+    'conn-a',
+    model.shards[0].nodeId,
+    DEFAULT_PLACEMENT_SETTINGS,
+  ).then((answer) => answer?.status);
   await settle();
   const [stored] = await actionsOf(created.store);
   const jobName = created.world.cluster.jobs[0]?.jobName;
@@ -402,7 +582,8 @@ export async function runB11(when: 'mid_run' | 'send_reply'): Promise<ScenarioRe
     perTarget.set(each.targetNodeId ?? '', (perTarget.get(each.targetNodeId ?? '') ?? 0) + 1);
   }
   const steps = after?.steps.length ?? 0;
-  return result(
+  return finish(
+    created,
     'B11',
     when === 'mid_run' ? 'monitor restart in the middle of a run' : 'killed between send and reply',
     [
@@ -439,17 +620,17 @@ export async function runB11(when: 'mid_run' | 'send_reply'): Promise<ScenarioRe
   );
 }
 
-export async function runB12(): Promise<ScenarioResult> {
+export async function runB12(mode: BenchMode = 'approve'): Promise<ScenarioResult> {
   const model = b7Model();
-  const created = await bench(model, DEFAULT_PLACEMENT_SETTINGS);
+  const created = await bench(model, sameBudget(DEFAULT_PLACEMENT_SETTINGS, mode), mode);
   const a = addRunner(created, { name: 'a' });
   const b = addRunner(created, { name: 'b' });
   await warm(created);
   const shardA = model.shards[0].nodeId;
   const shardB = model.shards[2].nodeId;
   const [answerA, answerB] = await Promise.all([
-    clickRun(created, a.runner, 'conn-a', shardA, DEFAULT_PLACEMENT_SETTINGS),
-    clickRun(created, b.runner, 'conn-b', shardB, DEFAULT_PLACEMENT_SETTINGS),
+    clickRun(created, a, 'conn-a', shardA, DEFAULT_PLACEMENT_SETTINGS),
+    clickRun(created, b, 'conn-b', shardB, DEFAULT_PLACEMENT_SETTINGS),
   ]);
   const startedOnce =
     [answerA?.status, answerB?.status].filter((status) => status === 'started').length === 1;
@@ -471,41 +652,46 @@ export async function runB12(): Promise<ScenarioResult> {
   const bySurvivor = sent.filter((each) => each.by === (survivor === a ? 'a' : 'b'));
   const freed = await clickRun(
     created,
-    survivor.runner,
+    survivor,
     survivor === a ? 'conn-a' : 'conn-b',
     owner === a ? shardB : shardA,
     DEFAULT_PLACEMENT_SETTINGS,
   );
   const steps = after?.steps.length ?? 0;
-  return result('B12', 'two seed connections, two runners on one store, one killed mid-step', [
-    check(
-      'two clicks on the two connections start one action',
-      startedOnce && firstSends === 1,
-      `answers ${answerA?.status ?? 'none'} and ${answerB?.status ?? 'none'}; ${firstSends} MIGRATESLOTS`,
-    ),
-    check(
-      'the step was running when its runner was killed',
-      stepRunning,
-      `step 0 ${running?.steps[0]?.state ?? 'missing'}`,
-    ),
-    check(
-      'the surviving runner follows the job, sends the next steps and ends the action',
-      after?.action.state === 'succeeded' &&
-        after.steps.every((step) => step.state === 'done') &&
-        bySurvivor.length === steps - 1,
-      `action ${after?.action.state ?? 'missing'}; ${bySurvivor.length} of ${steps - 1} later steps sent by the survivor`,
-    ),
-    check(
-      'each step is sent once',
-      sent.length === steps,
-      `${sent.length} MIGRATESLOTS for ${steps} steps`,
-    ),
-    check(
-      'the lock is released: an action on another hot shard starts afterwards',
-      freed?.status === 'started',
-      `answer ${freed?.status ?? 'none'}`,
-    ),
-  ]);
+  return finish(
+    created,
+    'B12',
+    'two seed connections, two runners on one store, one killed mid-step',
+    [
+      check(
+        'two clicks on the two connections start one action',
+        startedOnce && firstSends === 1,
+        `answers ${answerA?.status ?? 'none'} and ${answerB?.status ?? 'none'}; ${firstSends} MIGRATESLOTS`,
+      ),
+      check(
+        'the step was running when its runner was killed',
+        stepRunning,
+        `step 0 ${running?.steps[0]?.state ?? 'missing'}`,
+      ),
+      check(
+        'the surviving runner follows the job, sends the next steps and ends the action',
+        after?.action.state === 'succeeded' &&
+          after.steps.every((step) => step.state === 'done') &&
+          bySurvivor.length === steps - 1,
+        `action ${after?.action.state ?? 'missing'}; ${bySurvivor.length} of ${steps - 1} later steps sent by the survivor`,
+      ),
+      check(
+        'each step is sent once',
+        sent.length === steps,
+        `${sent.length} MIGRATESLOTS for ${steps} steps`,
+      ),
+      check(
+        'the lock is released: an action on another hot shard starts afterwards',
+        freed?.status === 'started',
+        `answer ${freed?.status ?? 'none'}`,
+      ),
+    ],
+  );
 }
 
 export type B6Variant = 'plain' | 'foreign_job' | 'manual_cancel';
@@ -518,24 +704,17 @@ const B6_VARIANTS: Record<B6Variant, string> = {
 
 const B6_SLOW_MS = 200;
 
-export async function runB6(variant: B6Variant): Promise<ScenarioResult> {
+export async function runB6(
+  variant: B6Variant,
+  mode: BenchMode = 'approve',
+): Promise<ScenarioResult> {
   const model = b7Model();
-  const created = await bench(model, DEFAULT_PLACEMENT_SETTINGS);
-  const { runner, port } = addRunner(created, { name: 'a' });
+  const created = await bench(model, sameBudget(DEFAULT_PLACEMENT_SETTINGS, mode), mode);
+  const live = addRunner(created, { name: 'a' });
+  const { runner, port } = live;
   const { cluster } = created.world;
   const source = model.shards[0];
-  const plan = await created.world.planFor(runner, source.nodeId);
-  const moves = (plan?.moves ?? []).map(({ targetShardId, ranges }) => ({ targetShardId, ranges }));
-  const facts = await created.world.factsPort().readPlacementNodeFacts('seed', []);
-  await runner.run('conn-a', source.nodeId, moves, ACTOR, {
-    mode: 'approve',
-    settings: DEFAULT_PLACEMENT_SETTINGS,
-    version: 1,
-    pingBaseline: pingBaselineFrom(facts, [
-      source.nodeId,
-      ...moves.map((move) => move.targetShardId),
-    ]),
-  });
+  await clickRun(created, live, 'conn-a', source.nodeId, DEFAULT_PLACEMENT_SETTINGS, true);
   await settle();
   await runGuarded(created, 2);
   const [started] = await actionsOf(created.store);
@@ -621,6 +800,15 @@ export async function runB6(variant: B6Variant): Promise<ScenarioResult> {
       ),
     );
   }
+  if (mode === 'auto' && variant !== 'plain') {
+    checks.push(
+      check(
+        'Auto pauses once, naming the other job',
+        created.pauses.length === 1 && created.pauses[0] === foreign,
+        `paused on ${created.pauses.join(', ') || 'nothing'}`,
+      ),
+    );
+  }
   if (variant === 'manual_cancel') {
     checks.push(
       check(
@@ -633,7 +821,7 @@ export async function runB6(variant: B6Variant): Promise<ScenarioResult> {
       ),
     );
   }
-  return result('B6', B6_VARIANTS[variant], checks);
+  return finish(created, 'B6', B6_VARIANTS[variant], checks);
 }
 
 export const B1_OVERHEAD_USEC = 200_000;
@@ -658,21 +846,20 @@ function median(values: readonly number[]): number {
   return sorted.length % 2 === 0 ? (sorted[middle - 1] + sorted[middle]) / 2 : sorted[middle];
 }
 
-async function startB1(overheadUsec: number, hold?: HoldStep, shardCount?: number) {
+async function startB1(
+  mode: BenchMode,
+  overheadUsec: number,
+  hold?: HoldStep,
+  shardCount?: number,
+) {
   const model = b1Model(shardCount);
-  const created = await bench(model, DEFAULT_PLACEMENT_SETTINGS);
+  const created = await bench(model, sameBudget(DEFAULT_PLACEMENT_SETTINGS, mode), mode);
   created.world.cluster.setCpuOverhead(overheadUsec);
   const entry = addRunner(created, { name: 'a', hold });
   await warm(created);
   const source = model.shards[0].nodeId;
   const plan = await created.world.planFor(entry.runner, source);
-  const answer = await clickRun(
-    created,
-    entry.runner,
-    'conn-a',
-    source,
-    DEFAULT_PLACEMENT_SETTINGS,
-  );
+  const answer = await clickRun(created, entry, 'conn-a', source, DEFAULT_PLACEMENT_SETTINGS);
   return { created, ...entry, source, plan, answer };
 }
 
@@ -692,8 +879,12 @@ const B1_VARIANTS: Record<B1Variant, string> = {
   overhead: 'the same with 200k us/s of CPU on every node that no slot accounts for',
 };
 
-export async function runB1(variant: B1Variant): Promise<ScenarioResult> {
+export async function runB1(
+  variant: B1Variant,
+  mode: BenchMode = 'approve',
+): Promise<ScenarioResult> {
   const { created, source, plan, answer } = await startB1(
+    mode,
     variant === 'overhead' ? B1_OVERHEAD_USEC : 0,
   );
   await runFor(created, 30);
@@ -702,7 +893,7 @@ export async function runB1(variant: B1Variant): Promise<ScenarioResult> {
   const slotCpu = created.world.cluster.slotCpuByNode();
   const ratio = slotCpu[source] / median(Object.values(slotCpu));
   const limit = DEFAULT_PLACEMENT_SETTINGS.resolveRatio;
-  return result('B1', B1_VARIANTS[variant], [
+  return finish(created, 'B1', B1_VARIANTS[variant], [
     check(
       'one Spread action starts and every step finishes',
       answer?.status === 'started' &&
@@ -727,8 +918,11 @@ const B5_EXTRA_USEC = 600_000;
 
 export type B5Variant = 'worse' | 'ineffective';
 
-export async function runB5(variant: B5Variant): Promise<ScenarioResult> {
-  const { created, runner, port, source, plan } = await startB1(B1_OVERHEAD_USEC);
+export async function runB5(
+  variant: B5Variant,
+  mode: BenchMode = 'approve',
+): Promise<ScenarioResult> {
+  const { created, runner, port, source, plan } = await startB1(mode, B1_OVERHEAD_USEC);
   const { cluster } = created.world;
   const firstTarget = plan?.moves[0]?.targetShardId ?? '';
   if (variant === 'ineffective') {
@@ -825,7 +1019,8 @@ export async function runB5(variant: B5Variant): Promise<ScenarioResult> {
       `quarantined ${quarantined.length}; auto gate ${gate.blockers.map((each) => each.kind).join(', ') || 'allowed'}`,
     ),
   );
-  return result(
+  return finish(
+    created,
     variant === 'worse' ? 'B5a' : 'B5b',
     variant === 'worse'
       ? 'a target ends over nodeCpuLimit after the move, with fixed overhead'
@@ -836,13 +1031,13 @@ export async function runB5(variant: B5Variant): Promise<ScenarioResult> {
 
 const B10_SHARDS = 8;
 
-export async function runB10(): Promise<ScenarioResult> {
+export async function runB10(mode: BenchMode = 'approve'): Promise<ScenarioResult> {
   const hold: HoldStep = (action, step) => action.kind !== 'rollback' && step.index === 2;
-  const { created, plan } = await startB1(B1_OVERHEAD_USEC, hold, B10_SHARDS);
+  const { created, plan } = await startB1(mode, B1_OVERHEAD_USEC, hold, B10_SHARDS);
   await runFor(created, 50);
   const moved = original(await actionsOf(created.store));
   const carried = verdictOf(moved?.action)?.carried.map((each) => each.stepIndex) ?? [];
-  return result('B10', 'the third of four steps stays blocked for 30 min, on 8 shards', [
+  return finish(created, 'B10', 'the third of four steps stays blocked for 30 min, on 8 shards', [
     check(
       'the plan has four steps; the first two finish and the last two are not sent',
       plan?.moves.length === 4 &&
@@ -859,8 +1054,8 @@ export async function runB10(): Promise<ScenarioResult> {
   ]);
 }
 
-export async function runB6Rollback(): Promise<ScenarioResult> {
-  const { created, source, plan } = await startB1(B1_OVERHEAD_USEC);
+export async function runB6Rollback(mode: BenchMode = 'approve'): Promise<ScenarioResult> {
+  const { created, source, plan } = await startB1(mode, B1_OVERHEAD_USEC);
   const { cluster } = created.world;
   const firstTarget = plan?.moves[0]?.targetShardId ?? '';
   let rollingAt: number | null = null;
@@ -885,7 +1080,7 @@ export async function runB6Rollback(): Promise<ScenarioResult> {
   const moved = original(all);
   const rollback = all.find(({ action }) => action.kind === 'rollback');
   const cancels = created.world.sent.filter((each) => each.command === 'CANCELSLOTMIGRATIONS');
-  return result('B6', 'the same trip in a rollback step', [
+  return finish(created, 'B6', 'the same trip in a rollback step', [
     check(
       'a rollback step was running when the source PING slowed',
       rollingAt !== null && cancelsBefore === 0,
@@ -904,15 +1099,133 @@ export async function runB6Rollback(): Promise<ScenarioResult> {
   ]);
 }
 
-export async function runRunnerScenarios(): Promise<ScenarioResult[]> {
+export const B9_HOT_SHARDS = [0, 1, 2];
+const B9_HEAT = [60_000, 50_000, 40_000];
+const B9_HOURS = 3;
+
+export function b9Model(): LoadModel {
+  const shards = evenShards(12);
+  return {
+    shards,
+    baseCpuUsecPerSlot: 60,
+    baseBytesPerSlot: 400,
+    keysPerSlot: 200,
+    hotSlots: B9_HOT_SHARDS.flatMap((index, at) =>
+      Array.from({ length: 6 }, (_, each) => ({
+        slot: shards[index].slots[0] + 100 + each * 50,
+        cpuUsecPerSecond: B9_HEAT[at],
+      })),
+    ),
+  };
+}
+
+function plansOf(simulation: Simulation, settings: PlacementSettings): RebalancePlan[] {
+  const { sample, tracker, hotShardIds } = simulation;
+  return planRebalances(
+    hotShardIds.map((hotShardId) => ({ hotShardId, slots: tracker.slotsOf(hotShardId) })),
+    rebalanceShards(sample, new Set(hotShardIds)),
+    [],
+    rebalancePolicyOf(settings),
+  ).flatMap((verdict) => (verdict.kind === 'plan' ? [verdict] : []));
+}
+
+export async function runB9(): Promise<ScenarioResult> {
+  const created = await bench(b9Model(), sameBudget(DEFAULT_PLACEMENT_SETTINGS, 'auto'), 'auto');
+  const live = addRunner(created, { name: 'a' });
+  const { cluster, settings } = created.world;
+  const order = plansOf(created.world.simulation, settings).map((plan) => plan.sourceShardId);
+  let planned = { moved: -1, plans: [] as RebalancePlan[] };
+  await warm(created);
+  await runFor(created, B9_HOURS * 60, async (now) => {
+    if (now % PLACEMENT_PROPOSE_EVERY_MS !== 0) return;
+    const moved = cluster.jobs.filter((job) => job.state === 'finished').length;
+    if (moved !== planned.moved) {
+      planned = {
+        moved,
+        plans: plansOf(
+          simulateFrom((seconds) => cluster.slotStatsAt(seconds), 10),
+          settings,
+        ),
+      };
+    }
+    if (planned.plans.length > 0) await autoRun(created, live, planned.plans);
+  });
+  const moves = (await actionsOf(created.store))
+    .filter(({ action }) => action.kind !== 'rollback')
+    .sort((a, b) => a.action.createdAt - b.action.createdAt);
+  const sources = moves.map(({ action }) => action.sourceShardId);
+  const shortId = (id: string) => `node${Number(id.slice(4))}`;
+  const overlaps = moves.filter(
+    ({ action }, index) =>
+      index > 0 &&
+      action.createdAt <
+        (moves[index - 1].action.verifiedAt ?? moves[index - 1].action.endedAt ?? Infinity),
+  );
+  const slotCpu = cluster.slotCpuByNode();
+  const nodeCpu = cluster.nodeCpuRates();
+  const medianCpu = median(Object.values(slotCpu));
+  const targets = [
+    ...new Set(moves.flatMap(({ steps }) => steps.map((step) => step.targetNodeId))),
+  ];
+  const over = targets.filter(
+    (target) =>
+      slotCpu[target] / medianCpu >= settings.triggerRatio ||
+      nodeCpu[target] >= settings.nodeCpuLimitUsecPerSecond,
+  );
+  return finish(
+    created,
+    'B9',
+    `${B9_HOT_SHARDS.length} hot shards that each, planned alone, pick the same targets`,
+    [
+      check(
+        'the actions start in planRebalances order',
+        sources.length === order.length &&
+          sources.every((source, index) => source === order[index]),
+        `planned ${order.map(shortId).join(', ')}; started ${sources.map(shortId).join(', ') || 'none'}`,
+      ),
+      check(
+        'one action runs at a time',
+        overlaps.length === 0 && overlapping(cluster) === 0,
+        `${overlaps.length} actions created while another was open; ${overlapping(cluster)} jobs overlapped another`,
+      ),
+      check(
+        'every action passes verification',
+        moves.length > 0 &&
+          moves.every(
+            ({ action }) => action.state === 'succeeded' && verdictOf(action)?.verdict === 'pass',
+          ),
+        moves.map(({ action }) => verdictText(action)).join('; ') || 'no actions',
+      ),
+      check(
+        'no target ends over the trigger line or nodeCpuLimit',
+        targets.length > 0 && over.length === 0,
+        targets
+          .map(
+            (target) =>
+              `${shortId(target)} ${(slotCpu[target] / medianCpu).toFixed(2)}x, ${Math.round(nodeCpu[target])} us/s`,
+          )
+          .join('; '),
+      ),
+    ],
+  );
+}
+
+export async function runRunnerScenarios(mode: BenchMode = 'approve'): Promise<ScenarioResult[]> {
   const results: ScenarioResult[] = [];
-  for (const variant of Object.keys(B1_VARIANTS) as B1Variant[]) results.push(await runB1(variant));
-  results.push(await runB5('worse'), await runB5('ineffective'));
-  for (const variant of Object.keys(B6_VARIANTS) as B6Variant[]) {
-    results.push(await runB6(variant));
+  for (const variant of Object.keys(B1_VARIANTS) as B1Variant[]) {
+    results.push(await runB1(variant, mode));
   }
-  results.push(await runB6Rollback());
-  for (const entry of B7_CASES) results.push(await runB7Case(entry));
-  results.push(await runB10(), await runB11('mid_run'), await runB11('send_reply'), await runB12());
+  results.push(await runB5('worse', mode), await runB5('ineffective', mode));
+  for (const variant of Object.keys(B6_VARIANTS) as B6Variant[]) {
+    results.push(await runB6(variant, mode));
+  }
+  results.push(await runB6Rollback(mode));
+  for (const entry of B7_CASES) results.push(await runB7Case(entry, mode));
+  results.push(
+    await runB10(mode),
+    await runB11('mid_run', mode),
+    await runB11('send_reply', mode),
+    await runB12(mode),
+  );
   return results;
 }

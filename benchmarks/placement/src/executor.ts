@@ -10,6 +10,7 @@ import { type LoadModel, TOTAL_SLOTS, slotCpu, slotKeys } from './model';
 import {
   type ConfirmedMove,
   type MemoryAdapter,
+  type NodeSlotStats,
   type PlacementFactsPort,
   type PlacementNodeRead,
   type PlacementRunner,
@@ -159,6 +160,22 @@ export class EmulatedCluster {
     return keys * BYTES_PER_KEY;
   }
 
+  slotStatsAt(seconds: number): NodeSlotStats[] {
+    return this.nodes.map((node) => {
+      const stats: NodeSlotStats['stats'] = {};
+      for (let slot = 0; slot < TOTAL_SLOTS; slot++) {
+        if (this.owner[slot] !== node.id) continue;
+        stats[slot] = {
+          key_count: slotKeys(this.model, slot),
+          cpu_usec: Math.round(this.slotRate[slot] * seconds),
+          network_bytes_in: Math.round(this.model.baseBytesPerSlot * seconds),
+          network_bytes_out: Math.round(this.model.baseBytesPerSlot * seconds),
+        };
+      }
+      return { nodeId: node.id, address: node.address, stats };
+    });
+  }
+
   owns(nodeId: string, ranges: ReadonlyArray<readonly [number, number]>): boolean {
     return ranges.every(([start, end]) => {
       for (let slot = start; slot <= end; slot++) if (this.owner[slot] !== nodeId) return false;
@@ -290,6 +307,7 @@ export class PlacementWorld {
   readonly sent: SentCommand[] = [];
   readonly runners: PlacementRunner[] = [];
   store: MemoryAdapter | null = null;
+  paused = false;
 
   constructor(
     readonly cluster: EmulatedCluster,
@@ -357,7 +375,7 @@ export class PlacementWorld {
       'seed',
       {
         budget: await runner.budgetOf('seed', this.now),
-        paused: false,
+        paused: this.paused,
         supported: true,
         sourceShardId,
         targetShardIds,

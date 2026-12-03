@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { hotShardAdvice, readHotShardKeys } from '../src/glue';
+import { rebalanceShards } from '../src/glue';
 import { ownerOf } from '../src/model';
-import { checkPin } from '../src/product';
+import { checkPin, planRebalances } from '../src/product';
 import {
   B2_HOT_SLOT,
   B3_CASES,
@@ -22,6 +23,7 @@ import {
   quietWorld,
 } from '../src/gate';
 import { simulate } from '../src/simulate';
+import { IN_AUTO, b9Model } from '../src/runner-scenarios';
 
 let all: ReturnType<typeof runAll> | undefined;
 const everyScenario = () => (all ??= runAll());
@@ -49,6 +51,70 @@ test('every scenario passes', async () => {
           .join('; ')}`,
     );
   assert.deepEqual(failed, []);
+});
+
+test("runs every runner scenario in Auto with the same expectations, with Auto's budgets in B7", async () => {
+  const all = await everyScenario();
+  const inAuto = all.filter(
+    (scenario) => scenario.id !== 'B9' && scenario.variant.endsWith(IN_AUTO),
+  );
+  const twins = inAuto.filter((auto) =>
+    all.some(
+      (approve) => approve.id === auto.id && `${approve.variant}${IN_AUTO}` === auto.variant,
+    ),
+  );
+  assert.equal(inAuto.length, 14);
+  assert.equal(twins.length, inAuto.length);
+  assert.deepEqual(
+    inAuto.filter((scenario) => !scenario.pass).map((scenario) => scenario.variant),
+    [],
+  );
+  assert.ok(
+    inAuto.every((scenario) =>
+      scenario.checks.some((each) => each.name === 'every move is approved by the system in Auto'),
+    ),
+  );
+  const b7 = inAuto
+    .filter((scenario) => scenario.id === 'B7')
+    .map((scenario) => scenario.checks[0].name);
+  assert.deepEqual(b7, [
+    'no rolling hour holds more than 2 slot moves',
+    'no rolling hour holds more than 5 slot moves',
+  ]);
+});
+
+test('the B9 hot shards, each planned alone, pick the same targets', () => {
+  const { sample, tracker, hotShardIds } = simulate(b9Model(), 10);
+  const targets = hotShardIds.map((hotShardId) => {
+    const [verdict] = planRebalances(
+      [{ hotShardId, slots: tracker.slotsOf(hotShardId) }],
+      rebalanceShards(sample, new Set(hotShardIds)),
+    );
+    return verdict?.kind === 'plan' ? verdict.moves.map((move) => move.targetShardId) : [];
+  });
+  assert.equal(targets.length, 3);
+  assert.ok(targets.every((each) => each.length > 0));
+  assert.ok(targets.every((each) => each.some((target) => targets[0].includes(target))));
+});
+
+test('several hot shards with overlapping targets plan in planRebalances order, run one action at a time, and no target ends over the line', async () => {
+  const b9 = (await everyScenario()).filter((scenario) => scenario.id === 'B9');
+  assert.equal(b9.length, 1);
+  assert.deepEqual(
+    b9[0].checks.map((each) => each.name),
+    [
+      'the actions start in planRebalances order',
+      'one action runs at a time',
+      'every action passes verification',
+      'no target ends over the trigger line or nodeCpuLimit',
+      'every move is approved by the system in Auto',
+      'Auto pauses only on a slot migration it did not start',
+    ],
+  );
+  assert.deepEqual(
+    b9[0].checks.filter((each) => !each.pass).map((each) => `${each.name}: ${each.detail}`),
+    [],
+  );
 });
 
 test('a hot slot under the node CPU limit is not explained as key level', () => {
