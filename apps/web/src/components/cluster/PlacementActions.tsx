@@ -79,9 +79,10 @@ function sourceAddr(plan: RebalancePlan): string {
 
 function summary(plan: RebalancePlan, action?: PlacementAction): string {
   const targets = plan.moves.map((move) => move.targetAddr).join(', ');
-  return action?.kind === 'rollback'
-    ? `Move slots back to ${sourceAddr(plan)} from ${targets}.`
-    : `Move slots from ${sourceAddr(plan)} to ${targets}.`;
+  if (action?.kind !== 'rollback') return `Move slots from ${sourceAddr(plan)} to ${targets}.`;
+  return plan.moves.length === 0
+    ? `No slots were moved back to ${sourceAddr(plan)}.`
+    : `Move slots back to ${sourceAddr(plan)} from ${targets}.`;
 }
 
 function addressOf(nodeId: string, plan: RebalancePlan, nodes: DiscoveredNode[] | null): string {

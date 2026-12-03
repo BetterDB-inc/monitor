@@ -918,6 +918,24 @@ describe('PlacementActions', () => {
       expect(within(item).queryByRole('button', { name: 'Roll back' })).not.toBeInTheDocument();
     });
 
+    it('says an automatic rollback that never started moved nothing back', async () => {
+      await show([], null, nodes, [
+        finished({
+          id: 'act-4',
+          kind: 'rollback',
+          rollbackOf: 'act-3',
+          state: 'rollback_failed',
+          verdict: null,
+          plan: { ...plan, moves: [] },
+          message: 'The rollback could not be started within 30 minutes.',
+        }),
+      ]);
+
+      const item = within(await finishedList()).getByRole('listitem');
+      expect(item).toHaveTextContent('No slots were moved back to 10.0.0.1:6379.');
+      expect(item).not.toHaveTextContent('from .');
+    });
+
     it('describes a rollback by its own action and how it ended', async () => {
       await show([], null, nodes, [
         finished({
