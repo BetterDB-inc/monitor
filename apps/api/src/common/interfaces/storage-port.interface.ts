@@ -46,6 +46,7 @@ import type {
   PlacementModeWrite,
   PlacementSettingsWrite,
   PlacementPauseWrite,
+  PlacementAutoDropWrite,
   PlacementAction,
   PlacementActionListParams,
   PlacementActionPage,
@@ -888,6 +889,7 @@ export interface StoragePort {
     expectedVersion: number,
   ): Promise<PlacementPolicy | null>;
   savePlacementPause(write: PlacementPauseWrite): Promise<PlacementPolicy>;
+  dropPlacementAuto(write: PlacementAutoDropWrite): Promise<PlacementPolicy | null>;
   createPlacementAction(action: PlacementAction, steps: PlacementStep[]): Promise<PlacementAction>;
   createPlacementActionIfNoneOpen(
     action: PlacementAction,

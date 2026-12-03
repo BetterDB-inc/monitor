@@ -3,7 +3,9 @@ import {
   DEFAULT_PLACEMENT_SETTINGS,
   PLACEMENT_RESOLVE_RATIO_CAP,
   defaultPlacementSettings,
+  type PlacementAutoDrop,
   type PlacementAutoOptIn,
+  type PlacementModeChangeReason,
   type PlacementMaintenanceWindow,
   type PlacementPolicyInvalid,
   type PlacementSettings,
@@ -192,6 +194,36 @@ export function readStoredAutoOptIn(stored: unknown): PlacementAutoOptIn | null 
   }
   const { userId, email, at, policyVersion, host, port } = value;
   return { userId, email, at, policyVersion, host, port };
+}
+
+const DROP_REASONS: readonly PlacementModeChangeReason[] = [
+  'admin',
+  'host_changed',
+  'unsupported',
+  'circuit_breaker',
+  'policy_loosened',
+  'paused',
+  'foreign_job',
+];
+
+export function readStoredAutoDrop(stored: unknown): PlacementAutoDrop | null {
+  let parsed: unknown = stored;
+  if (typeof stored === 'string') {
+    try {
+      parsed = JSON.parse(stored);
+    } catch {
+      return null;
+    }
+  }
+  const value = parsed as Partial<PlacementAutoDrop> | null;
+  if (
+    !DROP_REASONS.includes(value?.reason as PlacementModeChangeReason) ||
+    typeof value?.detail !== 'string' ||
+    typeof value.at !== 'number'
+  ) {
+    return null;
+  }
+  return { reason: value.reason as PlacementModeChangeReason, detail: value.detail, at: value.at };
 }
 
 export function autoBudgetOf(

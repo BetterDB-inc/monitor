@@ -3,6 +3,7 @@ import {
   autoBudgetOf,
   placementLoosens,
   readStoredAutoOptIn,
+  readStoredAutoDrop,
   PLACEMENT_RESOLVE_RATIO_CAP,
   defaultPlacementSettings,
   excludedPrimaryIds,
@@ -414,4 +415,20 @@ describe('placementLoosens', () => {
   it('keeps nothing loosened for the same settings', () => {
     expect(loosens({})).toEqual([]);
   });
+});
+
+describe('readStoredAutoDrop', () => {
+  const drop = { reason: 'circuit_breaker', detail: 'Two bad moves.', at: 5 };
+
+  it('reads a stored drop from JSON text or an object', () => {
+    expect(readStoredAutoDrop(JSON.stringify(drop))).toEqual(drop);
+    expect(readStoredAutoDrop({ ...drop, extra: 1 })).toEqual(drop);
+  });
+
+  it.each([null, undefined, 'not json', { ...drop, reason: 'nope' }, { ...drop, at: '5' }, { ...drop, detail: 1 }])(
+    'reads nothing from %p',
+    (stored) => {
+      expect(readStoredAutoDrop(stored)).toBeNull();
+    },
+  );
 });

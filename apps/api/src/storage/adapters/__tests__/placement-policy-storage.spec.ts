@@ -275,6 +275,68 @@ describe.each([
     expect((await storage.listPlacementPolicies())[0].autoOptIn).toEqual(optIn);
   });
 
+  it('drops Auto to Approve once, and only for the opt-in it read', async () => {
+    const optIn = { userId: 'u1', email: null, at: 2_000, policyVersion: 0, host: 'h', port: 1 };
+    const drop = { reason: 'circuit_breaker' as const, detail: 'Two bad moves.', at: 3_000 };
+    await storage.savePlacementMode({
+      connectionId: 'conn-a',
+      mode: 'auto',
+      updatedAt: 2_000,
+      autoOptIn: optIn,
+    });
+
+    expect(
+      await storage.dropPlacementAuto({ connectionId: 'conn-a', optInAt: 1_999, drop, updatedAt: 3_000 }),
+    ).toBeNull();
+    expect(
+      await storage.dropPlacementAuto({ connectionId: 'conn-a', optInAt: 2_000, drop, updatedAt: 3_000 }),
+    ).toEqual({ ...stored('conn-a', 'approve', 3_000), autoDrop: drop });
+    expect(
+      await storage.dropPlacementAuto({ connectionId: 'conn-a', optInAt: 2_000, drop, updatedAt: 4_000 }),
+    ).toBeNull();
+    expect(
+      await storage.dropPlacementAuto({ connectionId: 'conn-b', optInAt: 2_000, drop, updatedAt: 4_000 }),
+    ).toBeNull();
+    expect(await storage.getPlacementPolicy('conn-a')).toEqual({
+      ...stored('conn-a', 'approve', 3_000),
+      autoDrop: drop,
+    });
+  });
+
+  it('keeps the last drop across settings and pause saves, and clears it when a mode is picked', async () => {
+    const optIn = { userId: 'u1', email: null, at: 2_000, policyVersion: 0, host: 'h', port: 1 };
+    const drop = { reason: 'host_changed' as const, detail: 'Moved.', at: 3_000 };
+    await storage.savePlacementMode({
+      connectionId: 'conn-a',
+      mode: 'auto',
+      updatedAt: 2_000,
+      autoOptIn: optIn,
+    });
+    await storage.dropPlacementAuto({ connectionId: 'conn-a', optInAt: 2_000, drop, updatedAt: 3_000 });
+
+    await storage.savePlacementSettings(
+      { connectionId: 'conn-a', settings: tighter, updatedAt: 4_000, modeIfNew: 'recommend' },
+      0,
+    );
+    await storage.savePlacementPause({
+      connectionId: 'conn-a',
+      pausedAt: 5_000,
+      updatedAt: 5_000,
+      modeIfNew: 'recommend',
+    });
+    await storage.savePlacementMode({ connectionId: 'conn-a', mode: 'approve', updatedAt: 6_000 });
+    expect((await storage.getPlacementPolicy('conn-a'))?.autoDrop).toEqual(drop);
+    expect((await storage.listPlacementPolicies())[0].autoDrop).toEqual(drop);
+
+    await storage.savePlacementMode({
+      connectionId: 'conn-a',
+      mode: 'recommend',
+      updatedAt: 7_000,
+      autoOptIn: null,
+    });
+    expect((await storage.getPlacementPolicy('conn-a'))?.autoDrop).toBeUndefined();
+  });
+
   it('creates a paused row with the given mode when none is stored', async () => {
     expect(
       await storage.savePlacementPause({
@@ -634,6 +696,42 @@ const postgresReachable = adapters.some(([name]) => name === 'PostgresAdapter');
       autoOptIn: null,
     });
     expect((await adapter.getPlacementPolicy('auto-c'))?.autoOptIn).toBeUndefined();
+    await adapter.close();
+  });
+
+  it('drops Auto to Approve once for the opt-in it read, and clears the drop on a mode pick', async () => {
+    const adapter = await open();
+    const optIn = { userId: 'u1', email: null, at: 2, policyVersion: 0, host: 'h', port: 1 };
+    const drop = { reason: 'unsupported' as const, detail: 'No licence.', at: 3 };
+    await adapter.savePlacementMode({
+      connectionId: 'drop-c',
+      mode: 'auto',
+      updatedAt: 2,
+      autoOptIn: optIn,
+    });
+    expect(
+      await adapter.dropPlacementAuto({ connectionId: 'drop-c', optInAt: 1, drop, updatedAt: 3 }),
+    ).toBeNull();
+    expect(
+      await adapter.dropPlacementAuto({ connectionId: 'drop-c', optInAt: 2, drop, updatedAt: 3 }),
+    ).toEqual({ ...stored('drop-c', 'approve', 3), autoDrop: drop });
+    expect(
+      await adapter.dropPlacementAuto({ connectionId: 'drop-c', optInAt: 2, drop, updatedAt: 4 }),
+    ).toBeNull();
+    await adapter.savePlacementPause({
+      connectionId: 'drop-c',
+      pausedAt: 5,
+      updatedAt: 5,
+      modeIfNew: 'recommend',
+    });
+    expect((await adapter.getPlacementPolicy('drop-c'))?.autoDrop).toEqual(drop);
+    await adapter.savePlacementMode({
+      connectionId: 'drop-c',
+      mode: 'approve',
+      updatedAt: 6,
+      autoOptIn: null,
+    });
+    expect((await adapter.getPlacementPolicy('drop-c'))?.autoDrop).toBeUndefined();
     await adapter.close();
   });
 });

@@ -96,6 +96,20 @@ export interface PlacementPolicy {
   invalid?: PlacementPolicyInvalid;
   pausedAt?: number;
   autoOptIn?: PlacementAutoOptIn;
+  autoDrop?: PlacementAutoDrop;
+}
+
+export interface PlacementAutoDrop {
+  reason: PlacementModeChangeReason;
+  detail: string;
+  at: number;
+}
+
+export interface PlacementAutoDropWrite {
+  connectionId: string;
+  optInAt: number;
+  drop: PlacementAutoDrop;
+  updatedAt: number;
 }
 
 export interface PlacementAutoOptIn {
