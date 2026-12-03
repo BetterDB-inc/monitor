@@ -130,7 +130,7 @@ function WorseNodes({
 }
 
 const verifyWindowText = (verdict: PlacementVerdict) =>
-  verdict.windowMinutes === undefined ? '' : ` Measured over ${verdict.windowMinutes} minutes.`;
+  !verdict.windowMinutes ? '' : ` Measured over ${verdict.windowMinutes} minutes.`;
 
 const measuredText = (verdict: PlacementVerdict) =>
   `from ${formatRatio(verdict.nodeRatioBefore)} to ${formatRatio(verdict.measuredNodeRatio ?? 0)} the median (projected ${formatRatio(verdict.projectedNodeRatio)}).${verifyWindowText(verdict)}`;

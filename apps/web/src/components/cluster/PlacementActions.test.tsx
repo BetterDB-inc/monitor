@@ -724,6 +724,20 @@ describe('PlacementActions', () => {
       );
     });
 
+    it('leaves out how long a move was measured when nothing was', async () => {
+      await show([], null, nodes, [
+        finished({
+          id: 'act-4',
+          state: 'inconclusive',
+          verdict: verdict({ verdict: 'inconclusive', reason: 'no_samples', windowMinutes: 0 }),
+        }),
+      ]);
+
+      const item = within(await finishedList()).getByRole('listitem');
+      expect(item).toHaveTextContent('Could not be judged: too few node reads in the window.');
+      expect(item).not.toHaveTextContent('Measured over');
+    });
+
     it('says a move did not help and offers an admin to roll it back', async () => {
       api.rollbackAction.mockResolvedValue({});
       api.previewRollback.mockResolvedValue({
