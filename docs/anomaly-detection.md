@@ -995,16 +995,16 @@ When one slot carries the load (`key_level`), the explanation also advises movin
 **When Auto drops to Approve.** The monitor checks Auto on every read of the placement status and about every 30 seconds, and drops the cluster to Approve, clearing `autoOptIn`, when:
 
 - the host or port of the connection is no longer the one stored when Auto was turned on;
-- the support verdict blocks Auto for a lasting reason, for example after the licence lapses to Pro, `BETTERDB_PLACEMENT_AUTO` is turned off, or the monitor moves to in-memory storage. Reasons that can pass on their own keep Auto: `not_connected`, `slot_stats_off`, and a `server_version` or `command_unavailable` that comes from a read that failed (marked `unread: true` in `support.issues`). `tier` drops Auto only once the licence has been checked since the monitor started, and not while a failed check fell back to Community;
+- the support verdict blocks Auto for a lasting reason, for example after the licence lapses to Pro, `BETTERDB_PLACEMENT_AUTO` is turned off, or the monitor moves to in-memory storage. Reasons that can pass on their own keep Auto: `not_connected`, `slot_stats_off`, and a `server_version` or `command_unavailable` that comes from a read that failed (marked `unread: true` in `support.issues`). A primary that is read and runs a server older than Valkey 9.0 is lasting even while another primary cannot be read. `tier` drops Auto only once the licence has been checked since the monitor started, and not while a failed check fell back to Community;
 - the circuit breaker trips: 2 slot moves made since Auto was turned on were verified in the last 24 hours as `worse`, however their rollback ended, or ended `ineffective`. `inconclusive` moves, guard stops and rollbacks do not count. The count and the window are fixed;
-- a saved policy loosens a rule, by the table below, compared with the stored policy the save replaces. The mode drops first, then the policy is saved, so a save that fails or conflicts leaves Auto off. A save at a version that is no longer stored drops nothing. A save that only tightens keeps Auto. In Auto the policy drawer names the fields a save would loosen before it is saved.
+- a saved policy loosens a rule, by the table below, compared with the stored policy the save replaces. The mode drops first, then the policy is saved, so a save that fails or conflicts leaves Auto off. A save at a version that is no longer stored drops nothing. A save that loosens a rule lands only while the Auto opt-in it read is still stored, or none when it read none, so a save read before Auto was turned on, or turned on again, answers `409` and changes nothing. A save that only tightens keeps Auto. In Auto the policy drawer names the fields a save would loosen before it is saved.
 
 | Field | Loosens when |
 | --- | --- |
 | `triggerRatio`, `sustainMinutes`, `slotCooldownDays`, `noReturnDays`, `verifyMinutes`, `verifyTolerance` | lowered |
 | `nodeCpuLimitUsecPerSecond`, `resolveRatio`, `maxMigrationsPerHour`, `maxBytesPerHour`, `abortLatencyMs` | raised |
 | `maxCpuShare` | set, or lowered |
-| `maintenanceWindows` | they cover a minute of the week they did not cover before, or are emptied |
+| `maintenanceWindows` | they cover a minute of the week they did not cover before, or are emptied while they did not cover the whole week |
 | `excludedShardIds`, `excludedSlots` | an entry is removed |
 | `autoRollback` | turned off |
 | `maxNetworkShare` | never |
@@ -1024,7 +1024,7 @@ Only one monitor drops Auto when several share the storage: the drop is one writ
 - **A migration that is not ours.** While an Auto action is approved or running, a slot migration job listed on any primary that no placement action of the cluster started pauses Auto. Nothing is cancelled: the step in flight runs to its end, and the steps not sent yet wait with a `paused` blocker. The mode stays Auto. The pause is recorded as `placement.paused` under `placement-autopilot` with the job's name, and sends [`placement.mode.changed`](./webhooks.md#placementmodechanged-pro) with `reason` `foreign_job`, once per pause. An admin resumes it with **Resume**, with no name to type.
 - **Several monitors.** Monitors that share one storage share the actions, so only one of them starts each move. The storage also keeps one Auto action of a cluster open at a time across them, so two monitors acting on the same pass never both start one, even for plans that share no node. Monitors with storage of their own do not see each other's actions: turn on Auto for a cluster from one install only. If two installs run Auto on the same cluster, each sees the other's migration as one that is not ours and pauses.
 
-Observe is never blocked. When the stored mode is blocked, the cluster runs in the highest mode below it that is not, and the card says why. The verdict is computed when it is read and kept for 30 seconds. Whether a plan is shown and can be run reads the stored mode first: Observe asks no node, and Recommend checks only the reasons that block it, so a slow primary does not hold up the hot shards or the run.
+Observe is never blocked. When the stored mode is blocked, the cluster runs in the highest mode below it that is not, and the card says why. The verdict is computed when it is read and kept for 30 seconds, or until the licence check settles, so a `tier` read before the licence was checked never drops Auto. Whether a plan is shown and can be run reads the stored mode first: Observe asks no node, and Recommend checks only the reasons that block it, so a slow primary does not hold up the hot shards or the run.
 
 #### Placement policy
 

@@ -135,6 +135,11 @@ export interface PlacementModeWrite
   autoOptIn?: PlacementAutoOptIn | null;
 }
 
+export interface PlacementModeSaved {
+  policy: PlacementPolicy;
+  replacedMode: PlacementMode | null;
+}
+
 export interface PlacementPauseWrite {
   connectionId: string;
   pausedAt: number | null;
@@ -147,6 +152,7 @@ export interface PlacementSettingsWrite {
   settings: PlacementSettings;
   updatedAt: number;
   modeIfNew: PlacementMode;
+  autoOptInAt?: number | null;
 }
 
 export type PlacementSupportReason =

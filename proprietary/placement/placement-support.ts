@@ -113,10 +113,16 @@ function serverIssue(primaries: readonly PlacementPrimaryFacts[] | null): Placem
   }
   const unread = primaries.filter((primary) => primary.server === null);
   if (unread.length > 0) {
+    const unreadDetail = `The server version could not be read on ${listed(unread.map((p) => p.address))}.`;
+    const old = primaries.filter(
+      (primary) =>
+        primary.server !== null &&
+        (primary.server.dbType !== 'valkey' || atomicMigration(primary.server) !== true),
+    );
+    if (old.length === 0) return { reason: 'server_version', detail: unreadDetail, unread: true };
     return {
       reason: 'server_version',
-      detail: `The server version could not be read on ${listed(unread.map((p) => p.address))}.`,
-      unread: true,
+      detail: `${behindDetail(old)} ${unreadDetail}`,
     };
   }
   const servers = primaries.map((primary) => primary.server as ShardServer);
@@ -132,14 +138,15 @@ function serverIssue(primaries: readonly PlacementPrimaryFacts[] | null): Placem
     (primary, index) => primary.server?.dbType !== 'valkey' || atomic[index] !== true,
   );
   if (behind.length > 0) {
-    return {
-      reason: 'server_version',
-      detail: `Slot moves need Valkey 9.0 or later on every primary: ${listed(
-        behind.map((p) => `${p.address} runs ${p.server?.dbType} ${p.server?.version}`),
-      )}.`,
-    };
+    return { reason: 'server_version', detail: behindDetail(behind) };
   }
   return null;
+}
+
+function behindDetail(behind: readonly PlacementPrimaryFacts[]): string {
+  return `Slot moves need Valkey 9.0 or later on every primary: ${listed(
+    behind.map((p) => `${p.address} runs ${p.server?.dbType} ${p.server?.version}`),
+  )}.`;
 }
 
 function commandIssue(primaries: readonly PlacementPrimaryFacts[] | null): PlacementSupportIssue | null {
