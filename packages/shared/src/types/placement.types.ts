@@ -207,6 +207,8 @@ export type PlacementBlockerKind =
   | 'orphaned_slot_keys'
   | 'ghost_membership'
   | 'budget'
+  | 'export_buffer'
+  | 'export_buffer_estimate'
   | 'paused'
   | 'mode'
   | 'unsupported'
@@ -398,6 +400,20 @@ export interface PlacementStepJob {
   message?: string;
   finishedSeenAt?: number;
   unreadSince?: number;
+  /** Highest slot export buffer seen on the source while the step ran, in bytes. */
+  exportPeakBytes?: number;
+  /** client_output_buffer_limit_disconnections on the source when the step was first seen running. */
+  exportDisconnectsBefore?: number;
+  /** When a follow first saw the job leave `snapshotting`. */
+  snapshotEndedAt?: number;
+  /** From the step's start to the end of its snapshot. */
+  snapshotMs?: number;
+  /** Set on a failed step whose export link was closed for passing its buffer limit. */
+  exportOverrun?: {
+    evidence: 'counter' | 'peak';
+    hardBytes: number | null;
+    peakBytes: number | null;
+  };
 }
 
 export interface PlacementStep {

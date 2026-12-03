@@ -82,6 +82,11 @@ import { placementBalance } from './placement-balance';
 import { PlacementTriggers } from './placement-trigger';
 import { PLACEMENT_EPOCH_WINDOW_MS, placementGate, placementMoveTooBig } from './placement-gate';
 import { slotsOf } from './placement-steps';
+import {
+  exportRateOf,
+  PLACEMENT_EXPORT_OVERRUN_HOLD_MS,
+  type PlacementExportFacts,
+} from './placement-export-buffer';
 import { pingBaselineFrom } from './placement-guard';
 import { PLACEMENT_QUARANTINE_MS, quarantinedShardIds } from './placement-rollback';
 import {
@@ -241,6 +246,10 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   private readonly recentActions = new Map<
     string,
     { at: number; revision: number; read: Promise<PlacementAction[] | null> }
+  >();
+  private readonly recentSteps = new Map<
+    string,
+    { at: number; revision: number; read: Promise<PlacementStep[]> }
   >();
   private readonly gateCache = new Map<
     string,
@@ -1053,10 +1062,102 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       ...(invalid ? ['the placement policy'] : []),
       ...(quarantined === null ? ['the recent placement actions'] : []),
     ];
-    return placementGate({ ...facts, unreadable }, settings, now, purpose);
+    const exportBuffer = await this.exportBufferOf(seedId, subject, read, now);
+    return placementGate({ ...facts, unreadable, exportBuffer }, settings, now, purpose);
+  }
+
+  private async exportBufferOf(
+    seedId: string,
+    subject: PlacementGateSubject,
+    read: PlacementClusterRead,
+    now: number,
+  ): Promise<PlacementExportFacts | null> {
+    if (!subject.moves) return null;
+    const sourceId = subject.sourceShardId;
+    const sourceAddr =
+      read.nodeFacts?.nodes.find((node) => node.id === sourceId)?.address ?? sourceId;
+    const [limit, steps] = await Promise.all([
+      this.anomaly.readExportLimit(seedId, sourceId),
+      this.recentStepsOf(seedId, now),
+    ]);
+    const failed = steps
+      .filter(
+        (step) =>
+          step.job?.exportOverrun !== undefined &&
+          step.sourceNodeId === sourceId &&
+          step.endedAt !== null &&
+          step.endedAt >= now - PLACEMENT_EXPORT_OVERRUN_HOLD_MS,
+      )
+      .sort((a, b) => (b.endedAt ?? 0) - (a.endedAt ?? 0))[0];
+    const overrun = failed?.job?.exportOverrun;
+    const total = subject.moves.reduce((sum, move) => sum + slotsOf(move.ranges).length, 0);
+    return {
+      sourceAddr,
+      sourceShardId: sourceId,
+      limit,
+      rate: exportRateOf(steps),
+      overrun:
+        failed && overrun
+          ? {
+              at: failed.endedAt ?? now,
+              hardBytes: overrun.hardBytes,
+              peakBytes: overrun.peakBytes,
+            }
+          : null,
+      moves: subject.moves.map((move) => {
+        const slots = slotsOf(move.ranges).length;
+        return {
+          targetShardId: move.targetShardId,
+          slots,
+          // Several moves split the bytes by slot count; the per-step gate has exactly one move.
+          bytes:
+            subject.moves?.length === 1
+              ? (subject.moveBytes ?? 0)
+              : ((subject.moveBytes ?? 0) * slots) / Math.max(total, 1),
+          writeBytesPerSecond: this.anomaly.slotBytesInOf(seedId, sourceId, move.ranges),
+        };
+      }),
+    };
+  }
+
+  /** Steps of the newest 20 started actions of the last 24 hours; empty when they cannot be read. */
+  private async recentStepsOf(seedId: string, now: number): Promise<PlacementStep[]> {
+    const revision = this.runner.revisionOf(seedId);
+    const cached = this.recentSteps.get(seedId);
+    const recent =
+      cached && cached.revision === revision && Math.abs(now - cached.at) < GATE_CACHE_MS
+        ? cached
+        : { at: now, revision, read: this.readRecentSteps(seedId, now) };
+    if (recent !== cached) this.recentSteps.set(seedId, recent);
+    return recent.read;
+  }
+
+  private async readRecentSteps(seedId: string, now: number): Promise<PlacementStep[]> {
+    try {
+      const actions = await this.recentActionsOf(seedId, now);
+      if (actions === null) return [];
+      const newest = actions
+        .filter((action) => action.startedAt !== null)
+        .sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0))
+        .slice(0, 20);
+      const stored = await Promise.all(
+        newest.map((action) => this.storage.getPlacementAction(action.id)),
+      );
+      return stored.flatMap((each) => each?.steps ?? []);
+    } catch (err) {
+      this.logger.warn(
+        `Could not read the recent placement steps of ${seedId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return [];
+    }
   }
 
   private async quarantinedOf(seedId: string, now: number): Promise<string[] | null> {
+    const actions = await this.recentActionsOf(seedId, now);
+    return actions === null ? null : quarantinedShardIds(actions, now);
+  }
+
+  private async recentActionsOf(seedId: string, now: number): Promise<PlacementAction[] | null> {
     const revision = this.runner.revisionOf(seedId);
     const cached = this.recentActions.get(seedId);
     const recent =
@@ -1069,7 +1170,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       if (this.recentActions.get(seedId) === recent) this.recentActions.delete(seedId);
       return null;
     }
-    return quarantinedShardIds(actions, now);
+    return actions;
   }
 
   private async readRecentActions(seedId: string, now: number): Promise<PlacementAction[] | null> {

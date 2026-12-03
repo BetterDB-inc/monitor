@@ -75,6 +75,7 @@ export interface RunReport {
     targetNodeId: string;
     slotRange?: string;
     phase?: string;
+    remainingReplBytes?: number;
   }>;
   finishedJobs: string[];
   cancelledJobs?: string[];

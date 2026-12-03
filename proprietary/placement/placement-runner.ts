@@ -9,6 +9,7 @@ import type {
   PlacementPolicyInvalid,
   PlacementSettings,
   PlacementStep,
+  PlacementStepJob,
   PlacementStepPatch,
   PlacementStepState,
   PlacementVerdict,
@@ -86,6 +87,11 @@ import {
   type GuardedNode,
   type PlacementPingBaseline,
 } from './placement-guard';
+import {
+  classifyExportFailure,
+  overrunSentence,
+  type ExportBufferLimit,
+} from './placement-export-buffer';
 import { NodeCpuHistory, nodeCpuBeforeOf } from './placement-node-cpu';
 import { verifyMove, type VerifyMoveSample } from './placement-verifier';
 import {
@@ -95,6 +101,7 @@ import {
   movedBackOf,
   rollbackPlanOf,
   rollbackStepsOf,
+  sourceAddrOf,
   type PlacementRollbackRefusal,
 } from './placement-rollback';
 
@@ -159,6 +166,11 @@ export interface SlotMovePort {
   slotMoveStarted(connectionId: string): void;
   slotMoveEnded(connectionId: string): void;
   sampleOf(connectionId: string): ShardLoadSample | null;
+  readExportState?(
+    connectionId: string,
+    nodeId: string,
+  ): Promise<{ bufferBytes: number | null; disconnections: number | null } | null>;
+  readExportLimit?(connectionId: string, nodeId: string): Promise<ExportBufferLimit | null>;
   slotCpuOf(
     connectionId: string,
     nodeId: string,
@@ -1916,6 +1928,70 @@ export class PlacementRunner implements SlotMoveFollower {
     return written ? this.withStep(entry, written) : this.reread(entry);
   }
 
+  /** Keeps the source's export buffer peak on a running step and names an overrun on a failed one. */
+  private async observeExport(
+    via: string,
+    seedId: string,
+    actionId: string,
+    index: number,
+  ): Promise<void> {
+    const readState = this.port.readExportState?.bind(this.port);
+    if (!readState) return;
+    try {
+      const entry = this.entryOf(seedId, actionId);
+      const step = entry.steps.find((each) => each.index === index);
+      if (!step) return;
+      if (step.state === 'running') {
+        const read = await readState(via, step.sourceNodeId).catch(() => null);
+        if (!read) return;
+        const job = step.job ?? { state: 'running' };
+        const patch: Partial<PlacementStepJob> = {};
+        if (typeof read.bufferBytes === 'number' && read.bufferBytes > (job.exportPeakBytes ?? 0)) {
+          patch.exportPeakBytes = read.bufferBytes;
+        }
+        if (job.exportDisconnectsBefore === undefined && typeof read.disconnections === 'number') {
+          patch.exportDisconnectsBefore = read.disconnections;
+        }
+        if (Object.keys(patch).length === 0) return;
+        await this.patchStep(entry, step, { ...step, job: { ...job, ...patch } }, ['running']);
+        return;
+      }
+      const message = step.job?.message ?? '';
+      if (
+        step.state !== 'failed' ||
+        step.job?.exportOverrun !== undefined ||
+        !/^Connection lost to target/.test(message)
+      ) {
+        return;
+      }
+      const [read, limit] = await Promise.all([
+        readState(via, step.sourceNodeId).catch(() => null),
+        (this.port.readExportLimit?.(via, step.sourceNodeId) ?? Promise.resolve(null)).catch(
+          () => null,
+        ),
+      ]);
+      const overrun = classifyExportFailure({
+        disconnectsBefore: step.job?.exportDisconnectsBefore,
+        disconnectsAfter: read?.disconnections ?? null,
+        peakBytes: step.job?.exportPeakBytes,
+        limit,
+      });
+      if (!overrun || !step.job) return;
+      const sentence = overrunSentence(sourceAddrOf(entry.action), overrun);
+      await this.patchStep(
+        entry,
+        step,
+        {
+          ...step,
+          job: { ...step.job, exportOverrun: overrun, message: `${message} ${sentence}` },
+        },
+        ['failed'],
+      );
+    } catch (err) {
+      this.warn(`Could not read the slot export buffer on ${seedId}: ${errorText(err)}`);
+    }
+  }
+
   private async reportRecoveredStart(
     entry: Entry,
     before: PlacementStep,
@@ -1993,6 +2069,7 @@ export class PlacementRunner implements SlotMoveFollower {
               : followStep(latest, read.report, nodes, this.now());
           const written = await this.patchStep(current, latest, next, [latest.state]);
           await this.reportRecoveredStart(written, latest, options.connectionId ?? seedId);
+          await this.observeExport(via, seedId, entry.action.id, step.index);
           const after = written.steps.find((each) => each.index === step.index);
           if (after && !LIVE_STEP.includes(after.state)) {
             this.port.slotMoveEnded(options.connectionId ?? seedId);

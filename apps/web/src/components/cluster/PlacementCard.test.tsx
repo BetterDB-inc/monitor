@@ -582,6 +582,43 @@ describe('PlacementCard', () => {
     expect(outdated).not.toHaveTextContent('Would run now.');
   });
 
+  it('shows the detail of a slot export buffer blocker and of its estimate warning', async () => {
+    const held = {
+      kind: 'export_buffer' as const,
+      scope: 'source' as const,
+      nodeId: 'a1',
+      detail: 'Moving 100 slots off 10.0.0.1:6379 would pass the hard limit (256 MiB).',
+    };
+    const estimate = {
+      kind: 'export_buffer_estimate' as const,
+      scope: 'source' as const,
+      nodeId: 'a1',
+      detail: 'Could not read client-output-buffer-limit on 10.0.0.1:6379.',
+    };
+    await show(
+      status({
+        recommendations: [
+          {
+            sourceShardId: 'a1',
+            targetShardIds: ['b2'],
+            gate: { allowed: false, blockers: [held], warnings: [estimate] },
+            execution: { available: true },
+          },
+        ],
+      }),
+    );
+
+    const [move] = [
+      ...within(await card()).getByRole('list', { name: 'Suggested slot moves' }).children,
+    ] as HTMLElement[];
+    expect(within(move).getByRole('list', { name: 'Placement blockers' })).toHaveTextContent(
+      held.detail,
+    );
+    expect(within(move).getByRole('list', { name: 'Placement warnings' })).toHaveTextContent(
+      estimate.detail,
+    );
+  });
+
   it('names a running slot migration once when the run and the gate both wait for it', async () => {
     const migrating = {
       kind: 'migration_running' as const,

@@ -162,6 +162,7 @@ import {
 import { readPlacementPrimaryFacts } from '../placement/placement-primaries';
 import type { PlacementGateIncident, PlacementGateSignal } from '../placement/placement-gate';
 import type { PlacementIncidentsRead } from '../placement/placement-facts';
+import { exportLimitFrom, type ExportBufferLimit } from '../placement/placement-export-buffer';
 import {
   PLACEMENT_GATE_EVENT_TYPES,
   forkOf,
@@ -7932,6 +7933,68 @@ export class AnomalyService
     };
   }
 
+  private readonly exportLimitCache = new Map<
+    string,
+    { at: number; limit: ExportBufferLimit | null }
+  >();
+
+  /** The replica-class output buffer limit a slot export link is held to, as the server applies it. */
+  async readExportLimit(connectionId: string, nodeId: string): Promise<ExportBufferLimit | null> {
+    const key = `${connectionId}:${nodeId}`;
+    const cached = this.exportLimitCache.get(key);
+    if (cached && Date.now() - cached.at < 60_000) return cached.limit;
+    try {
+      const [config, replication] = await Promise.all([
+        this.readShard(connectionId, nodeId, 'CONFIG GET on the node timed out', async (client) => {
+          const raw = await client.call('CONFIG', 'GET', 'client-output-buffer-limit');
+          return MetricsParser.parseConfigGet(raw as string[])['client-output-buffer-limit'] ?? null;
+        }),
+        this.readShard(connectionId, nodeId, 'reading INFO replication timed out', (client) =>
+          client.info('replication'),
+        ),
+      ]);
+      const backlog = Number(
+        (InfoParser.parse(replication) as Record<string, Record<string, string> | undefined>)
+          .replication?.repl_backlog_size,
+      );
+      const limit = exportLimitFrom(config, Number.isFinite(backlog) ? backlog : null);
+      this.exportLimitCache.set(key, { at: Date.now(), limit });
+      return limit;
+    } catch (err) {
+      this.logger.debug(
+        `Export buffer limit read failed for ${nodeId}: ${err instanceof Error ? err.message : err}`,
+      );
+      return null;
+    }
+  }
+
+  /** The source's slot export buffer and its count of closes for passing a buffer limit. */
+  async readExportState(
+    connectionId: string,
+    nodeId: string,
+  ): Promise<{ bufferBytes: number | null; disconnections: number | null } | null> {
+    try {
+      const raw = await this.readShard(
+        connectionId,
+        nodeId,
+        'reading INFO memory and stats timed out',
+        (client) => client.info('memory', 'stats'),
+      );
+      const info = InfoParser.parse(raw) as Record<string, Record<string, string> | undefined>;
+      const number = (value: string | undefined) =>
+        value !== undefined && Number.isFinite(Number(value)) ? Number(value) : null;
+      return {
+        bufferBytes: number(info.memory?.mem_cluster_slot_export),
+        disconnections: number(info.stats?.client_output_buffer_limit_disconnections),
+      };
+    } catch (err) {
+      this.logger.debug(
+        `Export state read failed for ${nodeId}: ${err instanceof Error ? err.message : err}`,
+      );
+      return null;
+    }
+  }
+
   async pingNode(
     connectionId: string,
     nodeId: string,
@@ -12830,6 +12893,24 @@ export class AnomalyService
     return moved.length === 0
       ? null
       : moved.reduce((total, each) => total + each.cpuUsecPerSecond, 0);
+  }
+
+  /**
+   * Inbound bytes of every command on the moved slots. Reads count too, but a read's request is
+   * a key name, so on most workloads the writes dominate; this makes the forecast lean high,
+   * never low.
+   */
+  slotBytesInOf(
+    connectionId: string,
+    nodeId: string,
+    ranges: ReadonlyArray<[number, number]>,
+  ): number | null {
+    const moved = (this.shardLoad?.getSlots(connectionId, nodeId) ?? []).filter((each) =>
+      ranges.some(([start, end]) => each.slot >= start && each.slot <= end),
+    );
+    return moved.length === 0
+      ? null
+      : moved.reduce((total, each) => total + each.networkBytesInPerSecond, 0);
   }
 
   placementActionProposed(connectionId: string, action: PlacementAction): void {
