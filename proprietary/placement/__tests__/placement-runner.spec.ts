@@ -6528,12 +6528,13 @@ describe('PlacementRunner', () => {
       slotRange: '600-609',
     };
     let paused: Array<[string, string]>;
+    let pausedPolicy: boolean;
 
     const autoRunner = (settings: Partial<PlacementSettings> = {}) => {
       const made = runner();
       made.setGate(
         async () => ({ allowed: true, blockers: [], warnings: [] }),
-        async () => storedPolicy(settings),
+        async () => ({ ...storedPolicy(settings), paused: pausedPolicy }),
       );
       made.setAutoPause(async (seedId, jobName) => {
         paused.push([seedId, jobName]);
@@ -6575,6 +6576,7 @@ describe('PlacementRunner', () => {
 
     beforeEach(() => {
       paused = [];
+      pausedPolicy = false;
     });
 
     it('starts an Auto action approved by the system once it is launched', async () => {
@@ -6617,6 +6619,57 @@ describe('PlacementRunner', () => {
       expect(
         (await store.getPlacementAction(id))?.steps.map((step) => step.state),
       ).toEqual(['done', 'planned']);
+      expect((await store.getPlacementAction(id))?.action.gateDecisions.at(-1)).toMatchObject({
+        stepIndex: 1,
+        result: {
+          allowed: false,
+          blockers: [
+            {
+              kind: 'migration_running',
+              scope: 'cluster',
+              detail: 'Slot migration job theirs is not ours, so Auto is paused.',
+            },
+          ],
+        },
+      });
+    });
+
+    it('does not look for a job that is not ours again while Auto is already paused', async () => {
+      const made = autoRunner();
+      await launchAuto(made);
+      await finishFirstStep(made);
+      pausedPolicy = true;
+      port.report = { jobViews: [THEIRS], finishedJobs: [], failed: [] };
+      const recent = jest.spyOn(store, 'listPlacementActions');
+
+      await made.tick();
+
+      expect(paused).toEqual([]);
+      expect(recent).not.toHaveBeenCalled();
+    });
+
+    it('launches an Auto action without waiting for a pass already running', async () => {
+      const made = autoRunner();
+      let release = () => {};
+      const held = new Promise<void>((resolve) => (release = resolve));
+      const read = port.readSlotMoves.bind(port);
+      port.readSlotMoves = async (connectionId?: string) => {
+        await held;
+        return read(connectionId);
+      };
+      await store.createPlacementAction(
+        autoActionOf('other-1', plan('t3', ['t4']), now),
+        stepsOf('other-1', plan('t3', ['t4']), (each) => each.keyCount * 10),
+      );
+      const running = made.tick();
+      let launched = false;
+
+      const launching = launchAuto(made).then(() => (launched = true));
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(launched).toBe(true);
+      release();
+      await Promise.all([running, launching]);
     });
 
     it('pauses Auto when one is listed during a step, without cancelling', async () => {

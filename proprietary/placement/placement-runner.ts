@@ -210,6 +210,7 @@ export interface PlacementPolicyRead {
   version: number;
   invalid: PlacementPolicyInvalid | null;
   mode: PlacementMode;
+  paused?: boolean;
 }
 
 export type PlacementStepGate = (
@@ -480,20 +481,17 @@ const errorText = (err: unknown) => (err instanceof Error ? err.message : String
 const FOREIGN_RECHECK_ENDED_MS = 5 * 60_000;
 const FOREIGN_RECHECK_RECENT = 20;
 
-function foreignJobOf(steps: readonly PlacementStep[], report: RunReport): string | null {
-  const ours = steps.flatMap((step) => (step.job?.jobName ? [step.job.jobName] : []));
-  const foreign = report.jobViews.find(
-    (view) =>
-      view.jobName !== undefined &&
-      !ours.includes(view.jobName) &&
-      !steps.some(
-        (step) =>
-          LIVE_STEP.includes(step.state) &&
-          matchesJob(stepAsRun(step), stepAsRun(step).jobs[0], view),
-      ),
-  );
-  return foreign?.jobName ?? null;
-}
+const foreignJobGate = (jobName: string): PlacementGateResult => ({
+  allowed: false,
+  blockers: [
+    {
+      kind: 'migration_running',
+      scope: 'cluster',
+      detail: `Slot migration job ${jobName} is not ours, so Auto is paused.`,
+    },
+  ],
+  warnings: [],
+});
 
 const sameBlockers = (a: PlacementGateResult, b: PlacementGateResult) =>
   a.allowed === b.allowed &&
@@ -803,18 +801,31 @@ export class PlacementRunner implements SlotMoveFollower {
     }
   }
 
-  private async pausedOnForeignJob(entry: Entry, report: RunReport): Promise<boolean> {
+  private async foreignJobHold(
+    entry: Entry,
+    report: RunReport,
+  ): Promise<PlacementGateResult | null> {
     const { action } = entry;
-    if (action.modeAtCreation !== 'auto' || action.kind === 'rollback') return false;
-    if (action.state !== 'approved' && action.state !== 'running') return false;
+    if (action.modeAtCreation !== 'auto' || action.kind === 'rollback') return null;
+    if (action.state !== 'approved' && action.state !== 'running') return null;
     const seedId = action.connectionId;
+    if (await this.pausedNow(seedId)) return null;
     const cached = this.entriesOf(seedId).flatMap((each) => each.steps);
-    if (!foreignJobOf(cached, report)) return false;
+    if (!this.foreignJob(cached, report)) return null;
     const stored = await this.storedStepsOf(seedId);
-    const jobName = foreignJobOf([...cached, ...stored], report);
-    if (!jobName) return false;
+    const jobName = this.foreignJob([...cached, ...stored], report);
+    if (!jobName) return null;
     await this.pauseAuto(seedId, jobName);
-    return true;
+    return foreignJobGate(jobName);
+  }
+
+  private async pausedNow(seedId: string): Promise<boolean> {
+    if (!this.policyOf) return false;
+    try {
+      return (await this.policyOf(seedId)).paused === true;
+    } catch {
+      return false;
+    }
   }
 
   private async storedStepsOf(seedId: string): Promise<PlacementStep[]> {
@@ -846,6 +857,7 @@ export class PlacementRunner implements SlotMoveFollower {
     const read = await this.store.getPlacementAction(action.id);
     if (read?.action.state !== 'approved') return;
     this.remember({ action: read.action, steps: read.steps.length > 0 ? read.steps : steps });
+    if (this.ticking) return;
     await this.tick();
   }
 
@@ -2084,7 +2096,7 @@ export class PlacementRunner implements SlotMoveFollower {
         }
         const report = read.report;
         for (const actionId of new Set(live.map((each) => each.entry.action.id))) {
-          await this.pausedOnForeignJob(this.entryOf(seedId, actionId), report);
+          await this.foreignJobHold(this.entryOf(seedId, actionId), report);
         }
       } catch (err) {
         this.warn(`Could not follow the slot rebalance on ${seedId}: ${errorText(err)}`);
@@ -2443,7 +2455,7 @@ export class PlacementRunner implements SlotMoveFollower {
         message: 'Could not read the slot migrations on the hot shard, so no cancel was sent',
       };
     }
-    const foreign = report && this.foreignJob(entry, report, leaving);
+    const foreign = report && this.foreignJob(entry.steps, report, leaving);
     if (foreign) return { status: 'foreign_job', jobName: foreign };
     const source = read?.nodes.find((node) => node.id === leaving);
     if (!source) {
@@ -2530,14 +2542,18 @@ export class PlacementRunner implements SlotMoveFollower {
     return { status: 'cancelling', run: actionRunView(current.action, current.steps) };
   }
 
-  private foreignJob(entry: Entry, report: RunReport, sourceShardId: string): string | undefined {
-    const ours = entry.steps.flatMap((step) => (step.job?.jobName ? [step.job.jobName] : []));
+  private foreignJob(
+    steps: readonly PlacementStep[],
+    report: RunReport,
+    nodeId?: string,
+  ): string | undefined {
+    const ours = steps.flatMap((step) => (step.job?.jobName ? [step.job.jobName] : []));
     const listed = report.jobViews.find(
       (view) =>
         view.jobName !== undefined &&
-        (view.sourceNodeId === sourceShardId || view.targetNodeId === sourceShardId) &&
+        (nodeId === undefined || view.sourceNodeId === nodeId || view.targetNodeId === nodeId) &&
         !ours.includes(view.jobName) &&
-        !entry.steps.some(
+        !steps.some(
           (step) =>
             LIVE_STEP.includes(step.state) &&
             matchesJob(stepAsRun(step), stepAsRun(step).jobs[0], view),
@@ -3001,9 +3017,14 @@ export class PlacementRunner implements SlotMoveFollower {
       await this.afterGiveBack(seedId, entry.action.id, CLUSTER_UNREADABLE.blockers, null, now);
       return;
     }
-    if (await this.pausedOnForeignJob(entry, read.report)) return;
+    const foreign = await this.foreignJobHold(entry, read.report);
     const next = entry.steps.find((step) => step.state === 'planned');
-    const checked = next ? await this.checkStep(entry, next) : { gate: ALLOWED, limits: null };
+    if (foreign && !next) return;
+    const checked = foreign
+      ? { gate: foreign, limits: null }
+      : next
+        ? await this.checkStep(entry, next)
+        : { gate: ALLOWED, limits: null };
     const { gate } = checked;
     const decided = await this.recordGate(entry, next?.index ?? null, gate, now);
     const move = nextMove(decided.action, decided.steps, { gate, nodes: read.nodes, now });
