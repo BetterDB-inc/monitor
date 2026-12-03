@@ -839,7 +839,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   }
 
   async previewRollback(connectionId: string, actionId: string): Promise<PlacementRollbackPreview> {
-    if (!(await this.getAction(connectionId, actionId))) return { status: 'not_found' };
+    if (!(await this.readAction(connectionId, actionId))) return { status: 'not_found' };
     return this.runner.previewRollback(actionId);
   }
 

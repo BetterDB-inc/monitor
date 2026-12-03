@@ -2704,6 +2704,7 @@ describe('PlacementService in Approve mode', () => {
       status: 'not_found',
     });
     expect(runner.previewRollback).toHaveBeenCalledTimes(1);
+    expect(runner.settledRollbacks).not.toHaveBeenCalled();
   });
 
   it('lists and reads the actions of the cluster only', async () => {
