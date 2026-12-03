@@ -80,12 +80,15 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
 
   const gate = action.gate;
   const effective = kind?.effectiveMode;
+  // A revert runs whatever the kind's mode is, so the mode never holds its Approve button.
   const modeNote =
-    effective === 'observe'
-      ? OBSERVE_MODE_NOTE
-      : effective === 'recommend'
-        ? RECOMMEND_MODE_NOTE
-        : null;
+    action.revertOf !== null
+      ? null
+      : effective === 'observe'
+        ? OBSERVE_MODE_NOTE
+        : effective === 'recommend'
+          ? RECOMMEND_MODE_NOTE
+          : null;
   const disabledReason = !canMutate
     ? READ_ONLY_NOTE
     : modeNote

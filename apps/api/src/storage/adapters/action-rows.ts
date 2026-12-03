@@ -127,6 +127,12 @@ export function actionFromRow(row: Record<string, unknown>): Action {
     value[key] = fromColumn(kind, row[column]);
   }
   const action = value as Action;
+  if (
+    !Array.isArray(action.nodeIds) ||
+    action.nodeIds.some((nodeId) => typeof nodeId !== 'string' || nodeId === '')
+  ) {
+    throw new Error(`Action ${String(action.id)} has no readable list of node ids`);
+  }
   return {
     ...action,
     payload: parseActionPayload(action.kind, action.payload),
@@ -158,19 +164,50 @@ export function actionsFromRows(rows: readonly Record<string, unknown>[]): Actio
 
 export const ACTION_UNREADABLE_MESSAGE =
   'The stored data of this action could not be read, so it was ended.';
+export const ACTION_UNREADABLE_GRACE_MS = 15 * 60_000;
 
-// The rows a list could not read that are still open. Left open they would keep their node
-// locks and their finding for good, since nothing that lists actions would ever see them.
-export function unreadableOpenIds(rows: readonly Record<string, unknown>[]): string[] {
-  return rows.flatMap((row) => {
-    if (!isActionOpen(String(row.state) as ActionState)) return [];
-    try {
-      actionFromRow(row);
-      return [];
-    } catch {
-      return [String(row.id)];
+const unreadableSince = new Map<string, number>();
+
+export function actionRowReadable(row: Record<string, unknown>): boolean {
+  try {
+    actionFromRow(row);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface UnreadableAction {
+  id: string;
+  end: 'failed' | 'expired';
+}
+
+// Open rows this process cannot read would otherwise stay open for good: nothing that lists
+// actions sees them, so a running one keeps its node locks. They are ended, but carefully,
+// because another API version sharing the database may read and run them fine:
+//  - a running row only after it has been unreadable here for 15 minutes;
+//  - a proposed or approved row only once its own expiry time has passed.
+export function unreadableActionsToEnd(
+  rows: readonly Record<string, unknown>[],
+  now: number,
+): UnreadableAction[] {
+  const found: UnreadableAction[] = [];
+  for (const row of rows) {
+    const id = String(row.id);
+    const state = String(row.state) as ActionState;
+    if (!isActionOpen(state) || actionRowReadable(row)) {
+      unreadableSince.delete(id);
+      continue;
     }
-  });
+    const since = unreadableSince.get(id) ?? now;
+    unreadableSince.set(id, since);
+    if (state === 'running') {
+      if (now - since >= ACTION_UNREADABLE_GRACE_MS) found.push({ id, end: 'failed' });
+    } else if (Number(row.expires_at) < now) {
+      found.push({ id, end: 'expired' });
+    }
+  }
+  return found;
 }
 
 export function actionRowCursor(row: Record<string, unknown>): string {

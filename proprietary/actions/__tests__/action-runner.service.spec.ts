@@ -7,7 +7,7 @@ import {
 import type { ActivityService } from '@app/activity/activity.service';
 import { ACTION_END_ATTEMPTS, ActionRunnerService } from '../action-runner.service';
 import { newAction } from '../actions.service';
-import type { ActionRunContext } from '../action-kind';
+import { ACTION_SENDING_NOTE, type ActionRunContext } from '../action-kind';
 import { draft, kit, type Kit } from './action-test-kit';
 
 async function approved(k: Kit, findingKey = 'config:p', approvedAt = Date.now()): Promise<Action> {
@@ -259,7 +259,25 @@ describe('ActionRunnerService', () => {
     expect(k.handlers[0].execute).not.toHaveBeenCalled();
   });
 
-  it('ends an interrupted run done when only the note before the command was stored and the change is in place', async () => {
+  it('does not credit a command when only the note written before it was stored', async () => {
+    const k = await kit();
+    const action = await approved(k);
+    const sending = { ...node('maybe_sent'), message: ACTION_SENDING_NOTE };
+    await k.storage.transitionAction(action.id, ['approved'], {
+      state: 'running',
+      startedAt: Date.now() - ACTION_RUNNING_STALE_MS - 1,
+      result: { nodes: [sending], verified: false, warnings: [] },
+    });
+    k.handlers[0].inPlace.mockResolvedValue(true);
+    await runner(k).tick();
+    expect(await k.storage.getAction(action.id)).toMatchObject({
+      state: 'failed',
+      message:
+        'Interrupted by a restart while the command was going out. The change is in place, but it is not recorded whether this command did it.',
+    });
+  });
+
+  it('ends an interrupted run done when a command that got no answer left the change in place', async () => {
     const k = await kit();
     const action = await approved(k);
     await k.storage.transitionAction(action.id, ['approved'], {
@@ -269,10 +287,21 @@ describe('ActionRunnerService', () => {
     });
     k.handlers[0].inPlace.mockResolvedValue(true);
     await runner(k).tick();
-    expect(await k.storage.getAction(action.id)).toMatchObject({
-      state: 'succeeded',
-      message: 'Finished after a restart; the change is in place.',
+    expect((await k.storage.getAction(action.id))?.state).toBe('succeeded');
+  });
+
+  it('keeps going when one action cannot be handled', async () => {
+    const k = await kit();
+    const broken = await approved(k, 'config:a', Date.now() - 2);
+    const fine = await approved(k, 'config:b', Date.now() - 1);
+    const gate = k.service.gateFor.bind(k.service);
+    jest.spyOn(k.service, 'gateFor').mockImplementation(async (action, handler, options) => {
+      if (action.id === broken.id) throw new Error('boom');
+      return gate(action, handler, options);
     });
+    await runner(k).tick();
+    expect((await k.storage.getAction(fine.id))?.state).toBe('succeeded');
+    expect((await k.storage.getAction(broken.id))?.state).toBe('approved');
   });
 
   it('keeps one result per node when a node is noted twice', async () => {

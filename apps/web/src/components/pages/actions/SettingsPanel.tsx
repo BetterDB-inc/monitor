@@ -37,7 +37,7 @@ function KindRow({
   const onChange = async (mode: ActionMode) => {
     setError(null);
     try {
-      await setMode.mutateAsync({ kind: status.kind, mode });
+      await setMode.mutateAsync({ connectionId, kind: status.kind, mode });
     } catch (err) {
       setError(err);
     }

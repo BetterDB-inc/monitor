@@ -605,6 +605,29 @@ describe('ConfigSetKind', () => {
       expect(writes(sent)).toEqual([]);
     });
 
+    it('still sets back the other nodes when one was changed since', async () => {
+      const { kind, action, sent, context } = setup({ values: { n1: 'maybe', n2: 'yes' } });
+      const revert = {
+        ...action,
+        revertOf: 'act:0',
+        nodeIds: ['n1', 'n2'],
+        payload: configSetPayload({
+          nodes: [
+            { nodeId: 'n1', address: '10.0.0.1:6379', current: 'yes' },
+            { nodeId: 'n2', address: '10.0.0.2:6379', current: 'yes' },
+          ],
+          targets: { n1: 'no', n2: 'no' },
+        }),
+      };
+      const result = await kind.execute(revert, context);
+      expect(result.nodes.map((each) => [each.nodeId, each.status])).toEqual([
+        ['n1', 'failed'],
+        ['n2', 'done'],
+      ]);
+      expect(result.verified).toBe(false);
+      expect(writes(sent)).toEqual([['n2', 'CONFIG SET fake-param no']]);
+    });
+
     it('has nothing to revert when no node changed', () => {
       const { kind, action } = setup();
       expect(

@@ -260,6 +260,20 @@ export class MigrationCancelKind implements ActionKindHandler {
         },
       ];
     }
+    const unconfirmed = payload.jobNames.filter(
+      (name) =>
+        running.has(name) &&
+        this.deps.cluster.isSlotMigrationStuck(action.connectionId, name) !== true,
+    );
+    if (unconfirmed.length > 0) {
+      return [
+        {
+          kind: 'unknown',
+          nodeId: payload.sourceNodeId,
+          detail: `BetterDB has not confirmed yet that the migration ${unconfirmed.join(', ')} is still stuck.`,
+        },
+      ];
+    }
     const others = [...running].filter((name) => !payload.jobNames.includes(name));
     if (others.length > 0) {
       return [
@@ -357,6 +371,19 @@ export class MigrationCancelKind implements ActionKindHandler {
       const result = nodeResult(
         'not_sent',
         `The migration ${moving.join(', ')} is making progress again; nothing was sent.`,
+      );
+      await context.note(result);
+      return { nodes: [result], verified: false, warnings: [] };
+    }
+    // Only a job the detector positively holds as stuck is cancelled. After a restart it
+    // knows nothing about the job for a moment, and that is not a reason to send.
+    const unconfirmed = running.filter(
+      (name) => this.deps.cluster.isSlotMigrationStuck(action.connectionId, name) !== true,
+    );
+    if (unconfirmed.length > 0) {
+      const result = nodeResult(
+        'not_sent',
+        `BetterDB could not confirm that the migration ${unconfirmed.join(', ')} is still stuck; nothing was sent.`,
       );
       await context.note(result);
       return { nodes: [result], verified: false, warnings: [] };

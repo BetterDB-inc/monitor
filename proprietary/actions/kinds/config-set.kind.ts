@@ -348,7 +348,8 @@ export class ConfigSetKind implements ActionKindHandler {
             before,
           ),
         );
-        break;
+        // Each node of a revert stands alone: the others are still set back.
+        continue;
       }
       await record(result('maybe_sent', ACTION_SENDING_NOTE, before, null));
       const set = await this.deps.cluster.callNode(action.connectionId, node, [

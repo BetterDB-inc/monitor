@@ -63,7 +63,10 @@ import {
   actionRowCursor,
   actionsFromRows,
   ACTION_UNREADABLE_MESSAGE,
-  unreadableOpenIds,
+  actionRowReadable,
+  isActionOpen,
+  unreadableActionsToEnd,
+  type UnreadableAction,
   actionNodesToLock,
   actionPageLimit,
   actionPatchColumns,
@@ -5383,22 +5386,30 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       args,
     );
     const page = result.rows.slice(0, limit);
-    await this.endUnreadableActions(unreadableOpenIds(page));
+    await this.endUnreadableActions(unreadableActionsToEnd(page, Date.now()));
     return {
       items: actionsFromRows(page),
       nextCursor: result.rows.length > limit ? actionRowCursor(page[page.length - 1]) : null,
     };
   }
 
-  private async endUnreadableActions(ids: readonly string[]): Promise<void> {
-    if (!this.pool || ids.length === 0) return;
-    for (const id of ids) {
-      await this.pool.query(
-        `UPDATE actions SET state = 'failed', ended_at = COALESCE(ended_at, $1), message = $2
-         WHERE id = $3 AND state IN ('proposed', 'approved', 'running')`,
-        [Date.now(), ACTION_UNREADABLE_MESSAGE, id],
-      );
-      await this.pool.query('DELETE FROM placement_locks WHERE action_id = $1', [id]);
+  private async endUnreadableActions(entries: readonly UnreadableAction[]): Promise<void> {
+    if (!this.pool || entries.length === 0) return;
+    for (const entry of entries) {
+      await this.inTransaction(async (client) => {
+        // The row is read again under a lock: it may have ended or been rewritten since.
+        const current = await client.query('SELECT * FROM actions WHERE id = $1 FOR UPDATE', [
+          entry.id,
+        ]);
+        const row = current.rows[0] as Record<string, unknown> | undefined;
+        if (!row || !isActionOpen(row.state as ActionState) || actionRowReadable(row)) return;
+        await client.query(
+          `UPDATE actions SET state = $1, ended_at = COALESCE(ended_at, $2), message = $3
+           WHERE id = $4`,
+          [entry.end, Date.now(), ACTION_UNREADABLE_MESSAGE, entry.id],
+        );
+        await client.query('DELETE FROM placement_locks WHERE action_id = $1', [entry.id]);
+      });
     }
   }
 
@@ -5408,7 +5419,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       `SELECT * FROM actions WHERE state IN ('proposed', 'approved', 'running')
        ORDER BY created_at ASC, id ASC`,
     );
-    await this.endUnreadableActions(unreadableOpenIds(result.rows));
+    await this.endUnreadableActions(unreadableActionsToEnd(result.rows, Date.now()));
     return actionsFromRows(result.rows);
   }
 
@@ -5444,11 +5455,13 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
              ON CONFLICT (node_id) DO NOTHING`,
             [nodeIds, id, action.startedAt ?? Date.now()],
           );
-          const taken = await client.query(
-            'SELECT 1 FROM placement_locks WHERE node_id = ANY($1::text[]) AND action_id <> $2 LIMIT 1',
+          // Owning every lock is what counts: a holder that let go between the insert and
+          // this read would otherwise look like no conflict, with the node left unlocked.
+          const owned = await client.query(
+            'SELECT COUNT(*)::int AS count FROM placement_locks WHERE node_id = ANY($1::text[]) AND action_id = $2',
             [nodeIds, id],
           );
-          if ((taken.rowCount ?? 0) > 0) throw new ActionLockTaken();
+          if (Number(owned.rows[0]?.count) !== nodeIds.length) throw new ActionLockTaken();
         }
         if (ACTION_TERMINAL_STATES.includes(action.state)) {
           await client.query(

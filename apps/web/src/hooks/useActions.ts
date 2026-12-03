@@ -147,8 +147,14 @@ export function useActionMutations(connectionId: string | undefined) {
     mutationFn: ({ id }) => actionsApi.revert(connectionId as string, id),
     onSettled: settled,
   });
-  const setMode = useMutation<ActionKindStatus, Error, { kind: ActionKind; mode: ActionMode }>({
-    mutationFn: ({ kind, mode }) => actionsApi.setMode(connectionId as string, kind, mode),
+  // The connection travels with the request: a change queued while offline must still reach
+  // the connection it was made for if another one is selected before it is sent.
+  const setMode = useMutation<
+    ActionKindStatus,
+    Error,
+    { connectionId: string; kind: ActionKind; mode: ActionMode }
+  >({
+    mutationFn: ({ connectionId: target, kind, mode }) => actionsApi.setMode(target, kind, mode),
     onSettled: settled,
   });
   return { approve, reject, revert, setMode };

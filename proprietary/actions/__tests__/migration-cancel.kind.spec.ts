@@ -56,7 +56,7 @@ function setup(
 ) {
   const cluster: jest.Mocked<MigrationCancelClusterPort> = {
     stuckSlotMigrations: jest.fn().mockReturnValue([]),
-    isSlotMigrationStuck: jest.fn().mockReturnValue(null),
+    isSlotMigrationStuck: jest.fn().mockReturnValue(true),
     readSlotMoves: jest
       .fn()
       .mockResolvedValue({ report: report([{ name: 'job-1' }]), nodes: [source] }),
@@ -331,7 +331,13 @@ describe('MigrationCancelKind', () => {
         readSlotMoves: jest.fn().mockResolvedValue(running),
         isSlotMigrationStuck: jest.fn().mockReturnValue(null),
       });
-      expect(await unknown.kind.validate(migrationCancelAction())).toEqual([]);
+      expect(await unknown.kind.validate(migrationCancelAction())).toEqual([
+        {
+          kind: 'unknown',
+          nodeId: 'n1',
+          detail: 'BetterDB has not confirmed yet that the migration job-1 is still stuck.',
+        },
+      ]);
     });
 
     it('is stale when one of several stuck jobs moves again, since the cancel would stop it', async () => {
@@ -558,6 +564,19 @@ describe('MigrationCancelKind', () => {
       expect(resumed.cluster.cancelSlotMigrations).not.toHaveBeenCalled();
     });
 
+    it('sends nothing while the detector knows nothing about the job, as right after a restart', async () => {
+      const { kind, cluster, context } = setup({
+        isSlotMigrationStuck: jest.fn().mockReturnValue(null),
+      });
+      const result = await kind.execute(migrationCancelAction(), context);
+      expect(result.nodes[0]).toMatchObject({
+        status: 'not_sent',
+        message:
+          'BetterDB could not confirm that the migration job-1 is still stuck; nothing was sent.',
+      });
+      expect(cluster.cancelSlotMigrations).not.toHaveBeenCalled();
+    });
+
     it('still sends when a new migration only imports into the node', async () => {
       const { kind, cluster, context } = setup();
       cluster.readSlotMoves.mockResolvedValue({
@@ -616,7 +635,7 @@ describe('MigrationCancelKind', () => {
       let now = 5;
       const cluster = {
         stuckSlotMigrations: jest.fn().mockReturnValue([]),
-        isSlotMigrationStuck: jest.fn().mockReturnValue(null),
+        isSlotMigrationStuck: jest.fn().mockReturnValue(true),
         readSlotMoves: jest
           .fn()
           .mockResolvedValue({ report: report([{ name: 'job-1' }]), nodes: [source] }),

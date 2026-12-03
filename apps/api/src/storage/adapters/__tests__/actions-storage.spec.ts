@@ -14,6 +14,7 @@ import type { StoragePort } from '../../../common/interfaces/storage-port.interf
 import {
   ActionCursorInvalid,
   ActionLockTaken,
+  ACTION_UNREADABLE_GRACE_MS,
   actionColumns,
   actionRowCursor,
   actionsFromRows,
@@ -71,6 +72,12 @@ describe.each([
 
       const listed = await storage.listActions(null, { states: ['approved', 'running'] });
       expect(listed.items).toEqual([]);
+      // Another API version may be running it: it is left alone at first.
+      expect(await storage.getNodeLockHolders(['n1'])).toEqual({ n1: 'act:broken' });
+      const later = Date.now() + ACTION_UNREADABLE_GRACE_MS + 1;
+      const clock = jest.spyOn(Date, 'now').mockReturnValue(later);
+      await storage.listActions(null, { states: ['approved', 'running'] });
+      clock.mockRestore();
       expect(await storage.getNodeLockHolders(['n1'])).toEqual({});
       expect(
         raw.prepare('SELECT state, message FROM actions WHERE id = ?').get('act:broken'),
@@ -82,6 +89,15 @@ describe.each([
     } finally {
       await storage.close();
     }
+  });
+});
+
+describe('a stored action with a node list that is not a list', () => {
+  it('is not read, so nothing can lock on the characters of a string', () => {
+    const { columns, params } = actionColumns(action('act:odd'));
+    const row = Object.fromEntries(columns.map((column, index) => [column, params[index]]));
+    expect(actionsFromRows([{ ...row, node_ids: JSON.stringify('n1') }])).toEqual([]);
+    expect(actionsFromRows([row])).toHaveLength(1);
   });
 });
 

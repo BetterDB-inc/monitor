@@ -18,6 +18,7 @@ import {
 import type { StoragePort } from '@app/common/interfaces/storage-port.interface';
 import { ActivityService } from '@app/activity/activity.service';
 import { SYSTEM_ACTIONS_ACTOR } from './action-actor';
+import { ACTION_SENDING_NOTE } from './action-kind';
 import { ActionsService } from './actions.service';
 
 export const ACTION_RUN_EVERY_MS = 5_000;
@@ -43,10 +44,27 @@ function sameBlockers(last: ActionGateResult | undefined, gate: ActionGateResult
   );
 }
 
-const SENT_STATUSES: readonly ActionNodeResult['status'][] = ['done', 'maybe_sent', 'skipped'];
+type Sent = 'yes' | 'unsure' | 'no';
 
-function recoveryMessage(inPlace: boolean | null, sent: boolean): string {
-  if (!sent) return 'Interrupted by a restart; no command is recorded as sent.';
+// A node result written after its command returned proves the command went out. The note
+// written before a command only says it was about to: the process may have died first.
+function sentOf(action: Action): Sent {
+  const nodes = action.result?.nodes ?? [];
+  const proven = nodes.some(
+    (node) =>
+      node.status === 'done' ||
+      node.status === 'skipped' ||
+      (node.status === 'maybe_sent' && node.message !== ACTION_SENDING_NOTE),
+  );
+  if (proven) return 'yes';
+  return nodes.some((node) => node.status === 'maybe_sent') ? 'unsure' : 'no';
+}
+
+function recoveryMessage(inPlace: boolean | null, sent: Sent): string {
+  if (sent === 'no') return 'Interrupted by a restart; no command is recorded as sent.';
+  if (sent === 'unsure' && inPlace === true) {
+    return 'Interrupted by a restart while the command was going out. The change is in place, but it is not recorded whether this command did it.';
+  }
   if (inPlace === true) return 'Finished after a restart; the change is in place.';
   if (inPlace === false) return 'Interrupted by a restart; the change is not fully in place.';
   return 'Interrupted by a restart; could not confirm whether the change is in place.';
@@ -66,7 +84,6 @@ export class ActionRunnerService implements OnModuleInit, OnModuleDestroy {
   private timer: NodeJS.Timeout | null = null;
   private ticking: Promise<void> | null = null;
   private freedAt = 0;
-  private readonly runningHere = new Set<string>();
   sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
   constructor(
@@ -116,19 +133,23 @@ export class ActionRunnerService implements OnModuleInit, OnModuleDestroy {
       cursor = page.nextCursor ?? undefined;
     } while (cursor);
     for (const action of open) {
-      if (
-        action.state === 'running' &&
-        !this.runningHere.has(action.id) &&
-        lastProgressOf(action) < now - ACTION_RUNNING_STALE_MS
-      ) {
-        await this.recover(action);
+      if (action.state !== 'running' || lastProgressOf(action) >= now - ACTION_RUNNING_STALE_MS) {
+        continue;
       }
+      // One action that cannot be handled must not keep the tick from the others.
+      await this.recover(action).catch((err: unknown) =>
+        this.logger.warn(`Could not recover action ${action.id}: ${errorText(err)}`),
+      );
     }
     const approved = open
       .filter((action) => action.state === 'approved')
       .sort((a, b) => (a.approvedAt ?? a.createdAt) - (b.approvedAt ?? b.createdAt));
     for (const action of approved) {
-      if (await this.tryRun(action, now)) return;
+      const ran = await this.tryRun(action, now).catch((err: unknown) => {
+        this.logger.warn(`Could not run action ${action.id}: ${errorText(err)}`);
+        return false;
+      });
+      if (ran) return;
     }
   }
 
@@ -145,9 +166,9 @@ export class ActionRunnerService implements OnModuleInit, OnModuleDestroy {
     ) {
       return;
     }
-    const sent = (action.result?.nodes ?? []).some((node) => SENT_STATUSES.includes(node.status));
+    const sent = sentOf(action);
     const ended = await this.storage.transitionAction(action.id, ['running'], {
-      state: inPlace === true && sent ? 'succeeded' : 'failed',
+      state: inPlace === true && sent === 'yes' ? 'succeeded' : 'failed',
       message: recoveryMessage(inPlace, sent),
     });
     if (ended) await this.recordEnd(ended);
@@ -217,28 +238,23 @@ export class ActionRunnerService implements OnModuleInit, OnModuleDestroy {
           throw new Error('The action is no longer running; stopped before the next node.');
       },
     };
-    this.runningHere.add(started.id);
+    let patch: ActionPatch;
     try {
-      let patch: ActionPatch;
-      try {
-        const result = await handler.execute(started, context);
-        patch = {
-          state: result.verified ? 'succeeded' : 'failed',
-          result,
-          message: endMessage(result),
-        };
-      } catch (err) {
-        patch = {
-          state: 'failed',
-          result: { nodes: notes, verified: false, warnings: [] },
-          message: errorText(err),
-        };
-      }
-      const ended = await this.end(started.id, patch);
-      if (ended) await this.recordEnd(ended);
-    } finally {
-      this.runningHere.delete(started.id);
+      const result = await handler.execute(started, context);
+      patch = {
+        state: result.verified ? 'succeeded' : 'failed',
+        result,
+        message: endMessage(result),
+      };
+    } catch (err) {
+      patch = {
+        state: 'failed',
+        result: { nodes: notes, verified: false, warnings: [] },
+        message: errorText(err),
+      };
     }
+    const ended = await this.end(started.id, patch);
+    if (ended) await this.recordEnd(ended);
     return true;
   }
 

@@ -64,7 +64,10 @@ import {
   actionRowCursor,
   actionsFromRows,
   ACTION_UNREADABLE_MESSAGE,
-  unreadableOpenIds,
+  actionRowReadable,
+  isActionOpen,
+  unreadableActionsToEnd,
+  type UnreadableAction,
   actionNodesToLock,
   actionPageLimit,
   actionPatchColumns,
@@ -5478,25 +5481,29 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       )
       .all(...args, limit + 1) as Record<string, unknown>[];
     const page = rows.slice(0, limit);
-    this.endUnreadableActions(unreadableOpenIds(page));
+    this.endUnreadableActions(unreadableActionsToEnd(page, Date.now()));
     return {
       items: actionsFromRows(page),
       nextCursor: rows.length > limit ? actionRowCursor(page[page.length - 1]) : null,
     };
   }
 
-  private endUnreadableActions(ids: readonly string[]): void {
+  private endUnreadableActions(entries: readonly UnreadableAction[]): void {
     const db = this.db;
-    if (!db || ids.length === 0) return;
+    if (!db || entries.length === 0) return;
+    const read = db.prepare('SELECT * FROM actions WHERE id = ?');
     const end = db.prepare(
-      `UPDATE actions SET state = 'failed', ended_at = COALESCE(ended_at, ?), message = ?
+      `UPDATE actions SET state = ?, ended_at = COALESCE(ended_at, ?), message = ?
        WHERE id = ? AND state IN ('proposed', 'approved', 'running')`,
     );
     const free = db.prepare('DELETE FROM placement_locks WHERE action_id = ?');
     db.transaction(() => {
-      for (const id of ids) {
-        end.run(Date.now(), ACTION_UNREADABLE_MESSAGE, id);
-        free.run(id);
+      for (const entry of entries) {
+        // The row is read again here: it may have ended or been rewritten since it was listed.
+        const row = read.get(entry.id) as Record<string, unknown> | undefined;
+        if (!row || !isActionOpen(row.state as ActionState) || actionRowReadable(row)) continue;
+        end.run(entry.end, Date.now(), ACTION_UNREADABLE_MESSAGE, entry.id);
+        free.run(entry.id);
       }
     })();
   }
@@ -5509,7 +5516,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
          ORDER BY created_at ASC, id ASC`,
       )
       .all() as Record<string, unknown>[];
-    this.endUnreadableActions(unreadableOpenIds(rows));
+    this.endUnreadableActions(unreadableActionsToEnd(rows, Date.now()));
     return actionsFromRows(rows);
   }
 

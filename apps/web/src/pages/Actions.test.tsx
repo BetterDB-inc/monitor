@@ -212,6 +212,16 @@ describe('Actions page', () => {
       await waitFor(() => expect(api.approve).toHaveBeenCalledWith('conn-1', ID, {}));
     });
 
+    it('lets a revert be approved while its kind is in Recommend mode', async () => {
+      const revert = view({ revertOf: 'act:original' });
+      api.kinds.mockResolvedValue([kind({ mode: 'recommend', effectiveMode: 'recommend' })]);
+      api.inbox.mockResolvedValue(page([actionItem(revert)]));
+      api.get.mockResolvedValue(revert);
+      renderPage();
+      await screen.findByText('Set p to yes on every node');
+      expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled();
+    });
+
     it('disables Approve in Recommend mode with the reason', async () => {
       api.kinds.mockResolvedValue([kind({ mode: 'recommend', effectiveMode: 'recommend' })]);
       renderPage();
