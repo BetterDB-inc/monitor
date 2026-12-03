@@ -4,6 +4,7 @@ import {
   PLACEMENT_VERIFY_MAX_MINUTES,
   type PlacementPolicySaved,
   type PlacementSettings,
+  placementLoosens,
 } from '@betterdb/shared';
 import { ApiError } from '../../api/client';
 import { useCanMutate } from '../../hooks/useCanMutate';
@@ -154,14 +155,45 @@ function fieldOfError(error: string): string | null {
 
 const errorId = (index: number) => `placement-error-${index}`;
 
+const FIELD_LABELS: Record<keyof PlacementSettings, string> = {
+  ...(Object.fromEntries(
+    [...NUMBER_FIELDS, ...OPTIONAL_FIELDS].map(({ field, label }) => [field, label]),
+  ) as Record<NumberField | OptionalNumberField, string>),
+  maxBytesPerHour: 'GiB moved per hour',
+  maintenanceWindows: 'Maintenance windows',
+  excludedShardIds: 'Excluded shards',
+  excludedSlots: 'Excluded slots',
+  autoRollback: 'Roll back worse moves',
+};
+
+function AutoDropWarning({
+  settings,
+  form,
+}: {
+  settings: PlacementSettings;
+  form: PlacementPolicyForm;
+}) {
+  const result = settingsOf(form);
+  if (!result.ok) return null;
+  const loosened = placementLoosens(settings, result.settings);
+  if (loosened.length === 0) return null;
+  return (
+    <p role="status" className="text-sm text-amber-600 dark:text-amber-400">
+      {`Saving drops Auto to Approve, because it loosens: ${loosened.map((field) => FIELD_LABELS[field]).join(', ')}.`}
+    </p>
+  );
+}
+
 function PolicyForm({
   settings,
   version,
+  autoOn,
   onSave,
   onClose,
 }: {
   settings: PlacementSettings;
   version: number;
+  autoOn: boolean;
   onSave: (settings: PlacementSettings, version: number) => Promise<PlacementPolicySaved>;
   onClose: () => void;
 }) {
@@ -324,6 +356,7 @@ function PolicyForm({
             onCheckedChange={(checked) => update({ autoRollback: checked })}
           />
         </div>
+        {autoOn && <AutoDropWarning settings={settings} form={form} />}
         {notExpanded && (
           <p role="status" className="text-sm text-amber-600 dark:text-amber-400">
             {`Saved, but the shard's other nodes were not added: ${notExpanded}. A failover can move an excluded shard out of the list. Save again once the cluster answers.`}
@@ -362,12 +395,14 @@ export function PlacementPolicyDrawer({
   onOpenChange,
   settings,
   version,
+  autoOn = false,
   onSave,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   settings: PlacementSettings;
   version: number;
+  autoOn?: boolean;
   onSave: (settings: PlacementSettings, version: number) => Promise<PlacementPolicySaved>;
 }) {
   return (
@@ -387,6 +422,7 @@ export function PlacementPolicyDrawer({
           <PolicyForm
             settings={settings}
             version={version}
+            autoOn={autoOn}
             onSave={onSave}
             onClose={() => onOpenChange(false)}
           />

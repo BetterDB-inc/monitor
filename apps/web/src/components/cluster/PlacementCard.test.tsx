@@ -156,6 +156,7 @@ function status(overrides: Partial<PlacementStatus> = {}): PlacementStatus {
     policyInvalid: null,
     pausedAt: null,
     autoOptIn: null,
+    autoDrop: null,
     recommendations: [],
     ...overrides,
   };
@@ -266,6 +267,36 @@ describe('PlacementCard', () => {
       );
 
       expect(await card()).toHaveTextContent('Auto turned on by an admin at');
+    });
+
+    it('shows why Auto dropped to Approve', async () => {
+      const at = new Date(2026, 11, 3, 9, 5).getTime();
+      await show(
+        autoReady({
+          mode: 'approve',
+          effectiveMode: 'approve',
+          autoDrop: { reason: 'host_changed', detail: 'The connection moved.', at },
+        }),
+      );
+
+      expect(await card()).toHaveTextContent(
+        `Auto dropped to Approve at ${clockTime(at)}: The connection moved.`,
+      );
+    });
+
+    it('keeps the Auto-only reasons out of the list of what limits placement', async () => {
+      await show(
+        status({
+          support: support([
+            { reason: 'tier', detail: 'Auto needs an Enterprise licence.' },
+            { reason: 'auto_flag_off', detail: 'Auto is off on this install (BETTERDB_PLACEMENT_AUTO).' },
+          ]),
+          selectableModes: ['observe', 'recommend', 'approve'],
+        }),
+      );
+
+      await card();
+      expect(screen.queryByRole('list', { name: 'What limits placement' })).not.toBeInTheDocument();
     });
 
     it.each([

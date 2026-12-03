@@ -22,13 +22,14 @@ const stored: PlacementSettings = {
   excludedSlots: [100, 101, 102, 5000],
 };
 
-function open(save = vi.fn(), onOpenChange = vi.fn()) {
+function open(save = vi.fn(), onOpenChange = vi.fn(), autoOn = false) {
   render(
     <PlacementPolicyDrawer
       open
       onOpenChange={onOpenChange}
       settings={stored}
       version={4}
+      autoOn={autoOn}
       onSave={save}
     />,
   );
@@ -273,5 +274,31 @@ describe('placement policy form', () => {
       ok: false,
       errors: [expect.stringContaining('sustainMinutes'), expect.stringContaining('16380-16384')],
     });
+  });
+});
+
+describe('PlacementPolicyDrawer in Auto', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    canMutate.mockReturnValue(true);
+  });
+
+  it('warns that saving drops Auto to Approve, naming the loosened fields', () => {
+    open(vi.fn(), vi.fn(), true);
+    expect(screen.queryByText(/drops Auto to Approve/)).not.toBeInTheDocument();
+
+    fireEvent.change(field('Moves per hour'), { target: { value: '6' } });
+    fireEvent.change(field('Trigger ratio'), { target: { value: '2.5' } });
+    fireEvent.change(field('Excluded slots'), { target: { value: '100-102, 5000, 6000' } });
+
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'Saving drops Auto to Approve, because it loosens: Trigger ratio, Moves per hour.',
+    );
+  });
+
+  it('gives no warning outside Auto', () => {
+    open();
+    fireEvent.change(field('Moves per hour'), { target: { value: '6' } });
+    expect(screen.queryByText(/drops Auto to Approve/)).not.toBeInTheDocument();
   });
 });
