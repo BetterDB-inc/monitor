@@ -409,6 +409,37 @@ describe('Actions page', () => {
       await waitFor(() => expect(api.revert).toHaveBeenCalledWith('conn-1', ID));
     });
 
+    it('lists a node that may have been changed in the revert dialog', async () => {
+      const unsure = view({
+        ...done,
+        state: 'failed',
+        revertible: true,
+        result: {
+          verified: false,
+          warnings: [],
+          nodes: [
+            {
+              nodeId: 'n1',
+              address: '10.0.0.1:6379',
+              status: 'maybe_sent',
+              message: 'CONFIG SET did not answer',
+              before: 'no',
+              after: null,
+              at: 1,
+            },
+          ],
+        },
+      });
+      api.inbox.mockImplementation((_id: string, params: { open: boolean }) =>
+        Promise.resolve(page(params.open ? [] : [actionItem(unsure)])),
+      );
+      renderPage('/actions?tab=history');
+      fireEvent.click(await screen.findByRole('button', { name: 'Revert' }));
+      expect(await screen.findByTestId('revert-list')).toHaveTextContent(
+        '10.0.0.1:6379: back to no, if it was changed',
+      );
+    });
+
     it('opens the tab of a deep-linked action', async () => {
       api.get.mockResolvedValue(done);
       renderPage(`/actions?id=${encodeURIComponent(ID)}`);

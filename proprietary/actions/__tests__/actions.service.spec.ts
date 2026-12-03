@@ -135,6 +135,30 @@ describe('ActionsService', () => {
       ).toMatchObject({ status: 'mode_unavailable', blockedBy: 'not_connected' });
     });
 
+    it('ends an approved action that has not run when the kind is set to Observe, but keeps reverts', async () => {
+      const k = await kit();
+      const request = adminRequest();
+      await k.service.setMode('seed', 'config_set', 'approve', request);
+      const waiting = await propose(k, 'config:a');
+      await k.storage.transitionAction(waiting.id, ['proposed'], {
+        state: 'approved',
+        approvedAt: 1,
+      });
+      const revert = await propose(k, 'revert:act:0', { revertOf: 'act:0' });
+      const approvedRevert = await propose(k, 'revert:act:1', { revertOf: 'act:1' });
+      await k.storage.transitionAction(approvedRevert.id, ['proposed'], {
+        state: 'approved',
+        approvedAt: 1,
+      });
+      await k.service.setMode('seed', 'config_set', 'observe', request);
+      expect(await k.storage.getAction(waiting.id)).toMatchObject({
+        state: 'expired',
+        message: 'The mode was set to Observe.',
+      });
+      expect((await k.storage.getAction(revert.id))?.state).toBe('proposed');
+      expect((await k.storage.getAction(approvedRevert.id))?.state).toBe('approved');
+    });
+
     it('stores a mode, records it, and expires proposals when set to Observe', async () => {
       const k = await kit();
       const request = adminRequest();
@@ -160,11 +184,12 @@ describe('ActionsService', () => {
       expect(request.recorded).toHaveBeenCalled();
     });
 
-    it('leaves approved actions alone when the mode is lowered', async () => {
+    it('leaves approved actions alone when the mode is lowered to Recommend', async () => {
       const k = await kit();
+      await k.service.setMode('seed', 'config_set', 'approve', adminRequest());
       const action = await propose(k);
       await k.storage.transitionAction(action.id, ['proposed'], { state: 'approved' });
-      await k.service.setMode('seed', 'config_set', 'observe', adminRequest());
+      await k.service.setMode('seed', 'config_set', 'recommend', adminRequest());
       expect((await k.storage.getAction(action.id))?.state).toBe('approved');
     });
   });
@@ -433,11 +458,16 @@ describe('ActionsService', () => {
       revertible(k);
       const endedAt = Date.now() - 23 * 60 * 60_000;
       const original = await finished(k, 'succeeded', endedAt);
+      const healthy = await k.cluster.readPlacementNodeFacts();
+      k.cluster.readPlacementNodeFacts.mockResolvedValue({
+        nodes: [{ id: 'n1', state: 'failed' }],
+        clusterStateOk: true,
+      });
       const result = await k.service.revert('seed', original.id, adminRequest());
       expect(result.status).toBe('blocked');
       const revert = result.status === 'blocked' ? result.revert! : null;
       expect(revert?.expiresAt).toBe(endedAt + ACTION_REVERT_WINDOW_MS);
-      await k.storage.saveActionMode('seed', 'config_set', 'approve', 1);
+      k.cluster.readPlacementNodeFacts.mockResolvedValue(healthy);
       (k.storage as unknown as { actions: Map<string, Action> }).actions.set(revert!.id, {
         ...revert!,
         expiresAt: Date.now() - 1,
@@ -451,6 +481,11 @@ describe('ActionsService', () => {
     it('does not mark the original while its revert waits', async () => {
       const k = await kit();
       revertible(k);
+      const healthy = await k.cluster.readPlacementNodeFacts();
+      k.cluster.readPlacementNodeFacts.mockResolvedValue({
+        nodes: [{ id: 'n1', state: 'failed' }],
+        clusterStateOk: true,
+      });
       const original = await finished(k);
       const blocked = await k.service.revert('seed', original.id, adminRequest());
       expect(blocked.status).toBe('blocked');
@@ -464,7 +499,7 @@ describe('ActionsService', () => {
       const reread = (await k.storage.getAction(original.id)) as Action;
       expect(k.service.viewOf(reread, null).revertible).toBe(true);
 
-      await k.storage.saveActionMode('seed', 'config_set', 'approve', 1);
+      k.cluster.readPlacementNodeFacts.mockResolvedValue(healthy);
       const second = await k.service.revert('seed', original.id, adminRequest());
       expect(second.status).toBe('reverting');
       expect((await k.storage.getAction(original.id))?.revertedBy).toBeNull();
@@ -473,13 +508,41 @@ describe('ActionsService', () => {
     it('leaves the revert proposed and says why when the gate refuses it', async () => {
       const k = await kit();
       revertible(k);
+      k.cluster.readPlacementNodeFacts.mockResolvedValue({
+        nodes: [{ id: 'n1', state: 'failed' }],
+        clusterStateOk: true,
+      });
       const original = await finished(k);
       const result = await k.service.revert('seed', original.id, adminRequest());
       expect(result).toMatchObject({
         status: 'blocked',
-        blockedBy: 'mode',
+        blockedBy: 'unhealthy_node',
         revert: { state: 'proposed' },
       });
+    });
+
+    it.each(['recommend', 'observe'] as const)(
+      'reverts while the kind is in %s, since a revert undoes a change that already ran',
+      async (mode) => {
+        const k = await kit();
+        revertible(k);
+        const original = await finished(k);
+        await k.storage.saveActionMode('seed', 'config_set', mode, 1);
+        const result = await k.service.revert('seed', original.id, adminRequest());
+        expect(result).toMatchObject({ status: 'reverting', revert: { state: 'approved' } });
+      },
+    );
+
+    it('still refuses a revert when support blocks the kind, such as the install flag being off', async () => {
+      const k = await kit();
+      revertible(k);
+      const original = await finished(k);
+      k.handlers[0].support.mockResolvedValue({
+        issues: [{ reason: 'flag_off', detail: 'Set the flag.' }],
+        maxMode: 'recommend',
+      });
+      const result = await k.service.revert('seed', original.id, adminRequest());
+      expect(result).toMatchObject({ status: 'blocked', blockedBy: 'unsupported' });
     });
 
     it.each<[string, (k: Kit) => Promise<Action>, string]>([

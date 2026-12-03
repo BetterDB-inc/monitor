@@ -1,6 +1,6 @@
 import { Fragment, useState } from 'react';
 import { Link } from 'react-router-dom';
-import type { ActionView, InboxItem } from '@betterdb/shared';
+import { configRevertNodes, type ActionView, type InboxItem } from '@betterdb/shared';
 import {
   Table,
   TableBody,
@@ -58,9 +58,7 @@ function RevertDialog({
 }) {
   const { revert } = useActionMutations(connectionId);
   const [error, setError] = useState<unknown>(null);
-  const restore = (action.result?.nodes ?? []).filter(
-    (node) => node.status === 'done' && node.before !== null,
-  );
+  const restore = configRevertNodes(action);
   const onConfirm = async () => {
     setError(null);
     try {
@@ -81,7 +79,9 @@ function RevertDialog({
         <ul className="text-sm font-mono space-y-1" data-testid="revert-list">
           {restore.map((node) => (
             <li key={node.nodeId}>
-              {node.address}: {node.after ?? '?'} → {node.before}
+              {node.after === null
+                ? `${node.address}: back to ${node.before}, if it was changed`
+                : `${node.address}: ${node.after} → ${node.before}`}
             </li>
           ))}
         </ul>

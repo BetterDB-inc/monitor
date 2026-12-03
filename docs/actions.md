@@ -43,7 +43,7 @@ Each kind of action has its own mode on each connection.
 
 | Mode | What happens |
 | --- | --- |
-| Observe | Nothing is proposed. Setting a kind to Observe expires its open proposals. |
+| Observe | Nothing is proposed and nothing runs. Setting a kind to Observe expires its open proposals and any approved action that has not started. Reverts are kept. |
 | Recommend | Proposals are stored and shown with their exact commands. Approving is refused. This is the default. |
 | Approve | An admin can approve a proposal, and BetterDB then runs it within seconds. |
 | Auto | Not available for the two kinds below yet. |
@@ -79,7 +79,7 @@ Slot moves keep their own policy, approvals and verification on the Cluster page
   - a node that does not answer after the command was sent: BetterDB records it as **maybe sent**, never as done or failed, and stops.
 - **Writes the config file** only when you tick **Also write it to the config file (CONFIG REWRITE)** on approval. A failed `CONFIG REWRITE` is a warning, not a failure. Without it the change is lost when a node restarts.
 - **Verifies:** every node reads back the new value.
-- **Revert:** within 24 hours of the end, the **Revert** button sets each node that was changed back to the value it had before. A node that may have been changed (the command was sent and got no answer, or the new value could not be read back) is included: the revert reads it first and sets it back only if it holds the new value.
+- **Revert:** within 24 hours of the end, the **Revert** button sets each node that was changed back to the value it had before. A node that may have been changed (the command was sent and got no answer, or the new value could not be read back) is included, and the confirmation lists it: the revert reads it first and sets it back only if it holds the new value.
 - **When the nodes of the cluster change** after a proposal was made, that proposal goes stale and a new one for the current nodes replaces it. The revert is an action of its own, goes through the same checks, and can't itself be reverted.
 - **Install flag:** `BETTERDB_CONFIG_ACTIONS=true`.
 - It needs a signed-in admin. An install without sign-in can see the proposals but not approve them.
@@ -107,6 +107,8 @@ Before each command goes out, BetterDB records that it is sending it, so an inst
 | Sign-in | Not needed (needed in cloud mode) | Needed |
 | Server | Valkey 9.0+ cluster | A cluster |
 | ACL | [`+cluster\|cancelslotmigrations`](minimum-acl.md#actions-cancel-a-stuck-slot-migration) | [`+config\|set`, `+config\|rewrite`](minimum-acl.md#actions-apply-a-recommended-config-change) |
+
+A revert does not depend on the kind's mode: a change that already ran can be undone after the kind is lowered to Recommend or Observe. The other checks, such as the install flag, still apply to it.
 
 A mode can always be lowered. Support only limits how far it can be raised, so a kind can go from Approve to Recommend while a temporary limit holds it at Observe.
 

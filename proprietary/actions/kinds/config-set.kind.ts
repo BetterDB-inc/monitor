@@ -1,4 +1,5 @@
 import { createHash } from 'crypto';
+import { actionNodeMayHaveChanged, configRevertNodes } from '@betterdb/shared';
 import type {
   Action,
   ActionBlocker,
@@ -92,14 +93,6 @@ function nodesKey(nodeIds: readonly string[]): string {
     .update([...nodeIds].sort().join(','))
     .digest('hex')
     .slice(0, 12);
-}
-
-// A node the action changed, or may have: the command was sent and either got no answer or
-// the new value could not be read back. Those are recorded with no value after.
-export function mayHaveChanged(node: ActionNodeResult): boolean {
-  if (node.before === null) return false;
-  if (node.status === 'done') return true;
-  return (node.status === 'maybe_sent' || node.status === 'failed') && node.after === null;
 }
 
 export class ConfigSetKind implements ActionKindHandler {
@@ -421,7 +414,9 @@ export class ConfigSetKind implements ActionKindHandler {
       }
     }
     const changed = results.filter((each) => each.status === 'done');
-    const unsure = results.filter((each) => each.status !== 'done' && mayHaveChanged(each));
+    const unsure = results.filter(
+      (each) => each.status !== 'done' && actionNodeMayHaveChanged(each),
+    );
     if (unsure.length > 0) {
       warnings.push(
         `${unsure
@@ -445,9 +440,7 @@ export class ConfigSetKind implements ActionKindHandler {
 
   revert(action: Action): ActionDraft | null {
     const payload = action.payload as ConfigSetPayload;
-    const restore = (action.result?.nodes ?? []).filter(
-      (node) => mayHaveChanged(node) && node.before !== this.targetOf(payload, node.nodeId),
-    );
+    const restore = configRevertNodes(action);
     if (restore.length === 0) return null;
     const targets = Object.fromEntries(restore.map((node) => [node.nodeId, node.before as string]));
     return {

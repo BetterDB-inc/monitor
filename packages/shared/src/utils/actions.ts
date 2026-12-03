@@ -1,5 +1,7 @@
 import { z } from 'zod';
 import type {
+  Action,
+  ActionNodeResult,
   ActionPayload,
   ActionResult,
   ConfigSetPayload,
@@ -57,4 +59,22 @@ export function parseActionPayload(kind: NativeActionKind, value: unknown): Acti
 export function parseActionResult(value: unknown): ActionResult | null {
   if (value === null || value === undefined) return null;
   return ActionResultSchema.parse(value) as ActionResult;
+}
+
+// A node an action changed, or may have: the command was sent and either got no answer or
+// the new value could not be read back. Those are recorded with no value after.
+export function actionNodeMayHaveChanged(node: ActionNodeResult): boolean {
+  if (node.before === null) return false;
+  if (node.status === 'done') return true;
+  return (node.status === 'maybe_sent' || node.status === 'failed') && node.after === null;
+}
+
+// The nodes a revert of a config_set action sets back, each to its `before` value.
+export function configRevertNodes(action: Pick<Action, 'payload' | 'result'>): ActionNodeResult[] {
+  const payload = action.payload as ConfigSetPayload;
+  return (action.result?.nodes ?? []).filter(
+    (node) =>
+      actionNodeMayHaveChanged(node) &&
+      node.before !== (payload.targets?.[node.nodeId] ?? payload.target),
+  );
 }

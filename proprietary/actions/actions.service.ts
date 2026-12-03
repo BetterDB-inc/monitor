@@ -304,14 +304,17 @@ export class ActionsService {
   private async expireProposals(seedId: string, kind: NativeActionKind): Promise<void> {
     let cursor: string | undefined;
     do {
+      // Observe means nothing runs: an approved action still waiting on a blocker ends too.
+      // Reverts stay, so a bad change can still be undone after the kind is switched off.
       const page = await this.storage.listActions(seedId, {
-        states: ['proposed'],
+        states: ['proposed', 'approved'],
         kinds: [kind],
         cursor,
         limit: 200,
       });
       for (const action of page.items) {
-        await this.storage.transitionAction(action.id, ['proposed'], {
+        if (action.revertOf !== null) continue;
+        await this.storage.transitionAction(action.id, [action.state], {
           state: 'expired',
           message: 'The mode was set to Observe.',
         });
@@ -332,7 +335,9 @@ export class ActionsService {
     const handler = this.handlers.get(action.kind);
     const gate =
       handler && (action.state === 'proposed' || action.state === 'approved')
-        ? await this.gateFor(action, handler, { ignoreMode: action.state === 'approved' })
+        ? await this.gateFor(action, handler, {
+            ignoreMode: action.state === 'approved' || action.revertOf !== null,
+          })
         : null;
     return this.viewOf(action, gate);
   }
@@ -420,7 +425,8 @@ export class ActionsService {
       });
       return { status: 'stale', message: 'Nobody decided in time.' };
     }
-    const gate = await this.gateFor(action, handler);
+    // A revert undoes a change that already ran, so lowering the kind's mode must not block it.
+    const gate = await this.gateFor(action, handler, { ignoreMode: action.revertOf !== null });
     const gateDecisions = [...action.gateDecisions, gate];
     if (!gate.allowed) {
       const stale = gate.blockers.find((blocker) => blocker.kind === 'stale');
