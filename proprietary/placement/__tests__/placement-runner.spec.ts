@@ -572,7 +572,7 @@ describe('PlacementRunner', () => {
     });
   });
 
-  it('refuses a run by hand in Auto while another Auto action of the cluster is open, on other nodes', async () => {
+  it('runs a plan by hand in Auto beside an Auto action on other nodes, as in Approve', async () => {
     const otherPlan = plan('src2', ['t3']);
     await store.createPlacementAction(
       autoActionOf('auto-1', otherPlan, now),
@@ -584,9 +584,7 @@ describe('PlacementRunner', () => {
       mode: 'auto',
     });
 
-    expect(result).toEqual({ status: 'open_action', actionId: 'auto-1', state: 'approved' });
-    expect(port.sends).toEqual([]);
-    expect((await store.listOpenPlacementActions()).map((each) => each.id)).toEqual(['auto-1']);
+    expect(result.status).toBe('started');
   });
 
   describe('with one migration left in the hour', () => {
@@ -5202,7 +5200,6 @@ describe('PlacementRunner', () => {
             host: 'h',
             port: 1,
             issues: [],
-            licenceSettled: true,
             recent,
             now,
           });
@@ -6697,6 +6694,43 @@ describe('PlacementRunner', () => {
 
       expect(paused).toEqual([]);
       expect((await store.getPlacementAction(id))?.action.state).toBe('running');
+    });
+
+    it('stores a plan run by hand in Auto as an Approve action with the full hourly budget', async () => {
+      const settings = { ...defaultPlacementSettings(), maxMigrationsPerHour: 2 };
+      const made = autoRunner({ maxMigrationsPerHour: 2 });
+      port.plans.set('src', plan('src', ['t1', 't2']));
+      const result = await made.run('seed-a', 'src', confirmed(), ACTOR, {
+        ...POLICY,
+        mode: 'auto',
+        settings,
+      });
+      expect(result.status).toBe('started');
+      const id = (await store.listOpenPlacementActions())[0].id;
+      expect((await store.getPlacementAction(id))?.action.modeAtCreation).toBe('approve');
+      await finishFirstStep(made);
+
+      await made.tick();
+
+      expect(port.sends).toHaveLength(2);
+    });
+
+    it('does not pause Auto for a foreign job during a plan run by hand in Auto', async () => {
+      const made = autoRunner();
+      await made.run('seed-a', 'src', confirmed(), ACTOR, { ...POLICY, mode: 'auto' });
+      port.report = {
+        jobViews: [
+          { jobName: 'job-1', sourceNodeId: 'src', targetNodeId: 't1', slotRange: '0-9' },
+          THEIRS,
+        ],
+        finishedJobs: [],
+        failed: [],
+      };
+      now += 1_000;
+
+      await made.followRuns('seed-a');
+
+      expect(paused).toEqual([]);
     });
 
     it('does not pause for a foreign job while an Approve action runs', async () => {
