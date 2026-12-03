@@ -506,6 +506,16 @@ describe('PlacementProposer', () => {
       expect(t.launched.map(({ action }) => action.id)).toEqual(['p1']);
     });
 
+    it('proposes nothing for a cluster stored in Auto while only Approve is available', async () => {
+      const t = setup();
+      await t.store.savePlacementMode({ connectionId: 'seed', mode: 'auto', updatedAt: START });
+
+      await t.proposer.tick();
+
+      expect(await stored(t)).toEqual([]);
+      expect(t.proposed).toEqual([]);
+    });
+
     it('runs from tick for a cluster stored in Auto and expires its Approve proposals', async () => {
       const t = setup();
       await t.store.savePlacementMode({ connectionId: 'seed', mode: 'approve', updatedAt: START });

@@ -209,18 +209,18 @@ export class PlacementProposer {
 
   async tick(): Promise<void> {
     let approving: Set<string>;
-    let acting: Set<string>;
+    let acting: Map<string, PlacementMode>;
     let open: PlacementAction[];
     try {
       const policies = await this.store.listPlacementPolicies();
-      const seedsIn = (...modes: PlacementMode[]) =>
-        new Set(
-          policies
-            .filter((policy) => modes.includes(policy.mode))
-            .map((policy) => policy.connectionId),
-        );
-      approving = seedsIn('approve');
-      acting = seedsIn('approve', 'auto');
+      acting = new Map(
+        policies
+          .filter((policy) => policy.mode === 'approve' || policy.mode === 'auto')
+          .map((policy) => [policy.connectionId, policy.mode]),
+      );
+      approving = new Set(
+        [...acting].flatMap(([seedId, mode]) => (mode === 'approve' ? [seedId] : [])),
+      );
       open = await this.store.listOpenPlacementActions();
     } catch (err) {
       this.warn(`The placement proposer could not read the policies: ${errorText(err)}`);
@@ -234,17 +234,21 @@ export class PlacementProposer {
         this.warn(`The placement proposer could not expire ${action.id}: ${errorText(err)}`);
       }
     }
-    for (const seedId of acting) {
+    for (const [seedId, stored] of acting) {
       if (!this.deps.knows(seedId)) continue;
       try {
-        await this.proposeFor(seedId, open);
+        await this.proposeFor(seedId, open, stored);
       } catch (err) {
         this.warn(`The placement proposer failed on ${seedId}: ${errorText(err)}`);
       }
     }
   }
 
-  async proposeFor(seedId: string, listed?: readonly PlacementAction[]): Promise<void> {
+  async proposeFor(
+    seedId: string,
+    listed?: readonly PlacementAction[],
+    stored?: PlacementMode,
+  ): Promise<void> {
     const now = this.now();
     const open: PlacementAction[] = [];
     const busy = new Set<string>();
@@ -265,6 +269,7 @@ export class PlacementProposer {
     }
     if (
       (policy.mode !== 'approve' && policy.mode !== 'auto') ||
+      (stored === 'auto' && policy.mode !== 'auto') ||
       policy.paused ||
       (policy.invalid && !policy.invalid.exclusionsReadable)
     )
@@ -340,10 +345,12 @@ export class PlacementProposer {
   }
 
   private autoWarm(seedId: string, plan: RebalancePlan): boolean {
-    return [plan.sourceShardId, ...plan.moves.map((move) => move.targetShardId)].every((shardId) => {
-      const read = this.deps.triggerOf(seedId, shardId);
-      return read !== null && read.state !== 'short_history' && read.autoWarmUntil === null;
-    });
+    return [plan.sourceShardId, ...plan.moves.map((move) => move.targetShardId)].every(
+      (shardId) => {
+        const read = this.deps.triggerOf(seedId, shardId);
+        return read !== null && read.state !== 'short_history' && read.autoWarmUntil === null;
+      },
+    );
   }
 
   private planGone(
