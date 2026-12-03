@@ -67,6 +67,7 @@ import type {
   PlacementAutoDrop,
   PlacementAutoDropWrite,
   PlacementModeWrite,
+  PlacementModeSaved,
   PlacementSettingsWrite,
   PlacementPauseWrite,
   KvCacheEngineSample,
@@ -4896,26 +4897,39 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     };
   }
 
-  async savePlacementMode(write: PlacementModeWrite): Promise<PlacementPolicy> {
-    if (!this.pool) throw new Error('Database not initialized');
-    const result = await this.pool.query(
-      `INSERT INTO placement_policies (connection_id, mode, updated_at, auto_opt_in)
-       VALUES ($1, $2, $3, $4)
-       ON CONFLICT (connection_id) DO UPDATE SET
-         mode = EXCLUDED.mode,
-         updated_at = EXCLUDED.updated_at,
-         auto_opt_in = CASE WHEN $5 THEN EXCLUDED.auto_opt_in ELSE placement_policies.auto_opt_in END,
-         auto_drop = CASE WHEN $5 THEN NULL ELSE placement_policies.auto_drop END
-       RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop`,
-      [
-        write.connectionId,
-        write.mode,
-        write.updatedAt,
-        write.autoOptIn ? JSON.stringify(write.autoOptIn) : null,
-        write.autoOptIn !== undefined,
-      ],
-    );
-    return this.placementPolicyFromRow(result.rows[0]);
+  async savePlacementMode(write: PlacementModeWrite): Promise<PlacementModeSaved> {
+    return this.inTransaction(async (client) => {
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext('betterdb.placement-mode:' || current_schema() || ':' || $1))`,
+        [write.connectionId],
+      );
+      const replaced = await client.query(
+        `SELECT connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop
+         FROM placement_policies WHERE connection_id = $1 FOR UPDATE`,
+        [write.connectionId],
+      );
+      const result = await client.query(
+        `INSERT INTO placement_policies (connection_id, mode, updated_at, auto_opt_in)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (connection_id) DO UPDATE SET
+           mode = EXCLUDED.mode,
+           updated_at = EXCLUDED.updated_at,
+           auto_opt_in = CASE WHEN $5 THEN EXCLUDED.auto_opt_in ELSE placement_policies.auto_opt_in END,
+           auto_drop = CASE WHEN $5 THEN NULL ELSE placement_policies.auto_drop END
+         RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop`,
+        [
+          write.connectionId,
+          write.mode,
+          write.updatedAt,
+          write.autoOptIn ? JSON.stringify(write.autoOptIn) : null,
+          write.autoOptIn !== undefined,
+        ],
+      );
+      return {
+        policy: this.placementPolicyFromRow(result.rows[0]),
+        replacedMode: replaced.rows[0] ? this.placementPolicyFromRow(replaced.rows[0]).mode : null,
+      };
+    });
   }
 
   async savePlacementSettings(
@@ -4923,10 +4937,36 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     expectedVersion: number,
   ): Promise<PlacementPolicy | null> {
     if (!this.pool) throw new Error('Database not initialized');
+    if (write.autoOptInAt === undefined) {
+      return this.writePlacementSettings(this.pool, write, expectedVersion);
+    }
+    return this.inTransaction(async (client) => {
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext('betterdb.placement-mode:' || current_schema() || ':' || $1))`,
+        [write.connectionId],
+      );
+      const stored = await client.query(
+        `SELECT connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop
+         FROM placement_policies WHERE connection_id = $1 FOR UPDATE`,
+        [write.connectionId],
+      );
+      const at = stored.rows[0]
+        ? (this.placementPolicyFromRow(stored.rows[0]).autoOptIn?.at ?? null)
+        : null;
+      if (at !== write.autoOptInAt) return null;
+      return this.writePlacementSettings(client, write, expectedVersion);
+    });
+  }
+
+  private async writePlacementSettings(
+    db: Pool | PoolClient,
+    write: PlacementSettingsWrite,
+    expectedVersion: number,
+  ): Promise<PlacementPolicy | null> {
     const policy = JSON.stringify(write.settings);
     const result =
       expectedVersion === 0
-        ? await this.pool.query(
+        ? await db.query(
             `INSERT INTO placement_policies (connection_id, mode, policy, version, updated_at)
              VALUES ($1, $2, $3, 1, $4)
              ON CONFLICT (connection_id) DO UPDATE SET
@@ -4937,7 +4977,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
              RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop`,
             [write.connectionId, write.modeIfNew, policy, write.updatedAt],
           )
-        : await this.pool.query(
+        : await db.query(
             `UPDATE placement_policies SET policy = $1, version = version + 1, updated_at = $2
              WHERE connection_id = $3 AND version = $4
              RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop`,

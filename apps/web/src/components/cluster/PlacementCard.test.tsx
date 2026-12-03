@@ -216,7 +216,7 @@ describe('PlacementCard', () => {
         ...overrides,
       });
 
-    it('opens the Auto dialog with the policy rules and Auto\'s budgets', async () => {
+    it("opens the Auto dialog with the policy rules and Auto's budgets", async () => {
       await show(autoReady());
 
       fireEvent.click(modeButton(await card(), 'Auto'));
@@ -227,6 +227,26 @@ describe('PlacementCard', () => {
       expect(rules).toHaveTextContent('At most 1.00 GB moved an hour.');
       expect(rules).toHaveTextContent('Runs at any time: no maintenance windows set.');
       expect(setMode).not.toHaveBeenCalled();
+    });
+
+    it('says Auto runs no slot moves on its own yet, and that its rules apply once it does', async () => {
+      await show(autoReady());
+
+      fireEvent.click(modeButton(await card(), 'Auto'));
+
+      const dialog = await screen.findByRole('dialog', { name: 'Turn on Auto' });
+      expect(dialog).toHaveTextContent(
+        'In this release Auto proposes no slot moves and runs none on its own. A plan can still be run by hand, as in Recommend. Once a later release runs moves without approval, they follow these rules:',
+      );
+      expect(dialog).not.toHaveTextContent('Auto runs slot moves without approval');
+    });
+
+    it('describes the stored Auto mode by what it does in this release', async () => {
+      await show(autoReady({ mode: 'auto', effectiveMode: 'auto' }));
+
+      expect(await card()).toHaveTextContent(
+        'Proposes and runs no slot moves on its own in this release. A plan can still be run by hand.',
+      );
     });
 
     it('enables Turn on Auto only when the typed name matches the connection', async () => {

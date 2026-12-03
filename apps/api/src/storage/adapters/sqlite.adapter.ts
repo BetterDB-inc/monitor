@@ -70,6 +70,7 @@ import type {
   PlacementAutoDrop,
   PlacementAutoDropWrite,
   PlacementModeWrite,
+  PlacementModeSaved,
   PlacementSettingsWrite,
   PlacementPauseWrite,
   KvCacheEngineSample,
@@ -4993,11 +4994,13 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     };
   }
 
-  async savePlacementMode(write: PlacementModeWrite): Promise<PlacementPolicy> {
-    if (!this.db) throw new Error('Database not initialized');
+  async savePlacementMode(write: PlacementModeWrite): Promise<PlacementModeSaved> {
+    const db = this.db;
+    if (!db) throw new Error('Database not initialized');
     const optIn = write.autoOptIn ? JSON.stringify(write.autoOptIn) : null;
-    this.db
-      .prepare(
+    return db.transaction((): PlacementModeSaved => {
+      const replaced = this.readPlacementPolicy(write.connectionId);
+      db.prepare(
         `INSERT INTO placement_policies (connection_id, mode, updated_at, auto_opt_in)
          VALUES (?, ?, ?, ?)
          ON CONFLICT(connection_id) DO UPDATE SET
@@ -5005,8 +5008,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
            updated_at = excluded.updated_at,
            auto_opt_in = CASE WHEN ? THEN excluded.auto_opt_in ELSE auto_opt_in END,
            auto_drop = CASE WHEN ? THEN NULL ELSE auto_drop END`,
-      )
-      .run(
+      ).run(
         write.connectionId,
         write.mode,
         write.updatedAt,
@@ -5014,20 +5016,35 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         write.autoOptIn === undefined ? 0 : 1,
         write.autoOptIn === undefined ? 0 : 1,
       );
-    const saved = this.readPlacementPolicy(write.connectionId);
-    if (!saved) throw new Error('Placement policy was not saved');
-    return saved;
+      const policy = this.readPlacementPolicy(write.connectionId);
+      if (!policy) throw new Error('Placement policy was not saved');
+      return { policy, replacedMode: replaced?.mode ?? null };
+    })();
   }
 
   async savePlacementSettings(
     write: PlacementSettingsWrite,
     expectedVersion: number,
   ): Promise<PlacementPolicy | null> {
-    if (!this.db) throw new Error('Database not initialized');
+    const db = this.db;
+    if (!db) throw new Error('Database not initialized');
+    if (write.autoOptInAt === undefined) return this.writePlacementSettings(db, write, expectedVersion);
+    return db.transaction((): PlacementPolicy | null => {
+      const stored = this.readPlacementPolicy(write.connectionId);
+      if ((stored?.autoOptIn?.at ?? null) !== write.autoOptInAt) return null;
+      return this.writePlacementSettings(db, write, expectedVersion);
+    })();
+  }
+
+  private writePlacementSettings(
+    db: Database.Database,
+    write: PlacementSettingsWrite,
+    expectedVersion: number,
+  ): PlacementPolicy | null {
     const policy = JSON.stringify(write.settings);
     const row = (
       expectedVersion === 0
-        ? this.db
+        ? db
             .prepare(
               `INSERT INTO placement_policies (connection_id, mode, policy, version, updated_at)
                VALUES (?, ?, ?, 1, ?)
@@ -5039,7 +5056,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
                RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop`,
             )
             .get(write.connectionId, write.modeIfNew, policy, write.updatedAt)
-        : this.db
+        : db
             .prepare(
               `UPDATE placement_policies SET policy = ?, version = version + 1, updated_at = ?
                WHERE connection_id = ? AND version = ?

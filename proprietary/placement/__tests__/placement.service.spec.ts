@@ -1181,6 +1181,37 @@ describe('PlacementService', () => {
       );
     });
 
+    it('names the mode each write replaced when two admins change the mode at once', async () => {
+      const { service, storage, webhooks } = await setup();
+      await service.setMode('seed', 'approve', admin);
+      webhooks.dispatchPlacementModeChanged.mockClear();
+      const save = storage.savePlacementMode.bind(storage);
+      let autoSaved!: () => void;
+      const autoDone = new Promise<void>((resolve) => (autoSaved = resolve));
+      jest.spyOn(storage, 'savePlacementMode').mockImplementation(async (write) => {
+        if (write.mode === 'approve') await autoDone;
+        const saved = await save(write);
+        if (write.mode === 'auto') autoSaved();
+        return saved;
+      });
+
+      await Promise.all([
+        service.setMode('seed', 'approve', admin),
+        service.setMode('seed', 'auto', admin, 'seed'),
+      ]);
+
+      expect((await storage.getPlacementPolicy('seed'))?.mode).toBe('approve');
+      expect(
+        webhooks.dispatchPlacementModeChanged.mock.calls.map((call) => {
+          const [change] = call as unknown as [{ from: string; to: string }];
+          return [change.from, change.to];
+        }),
+      ).toEqual([
+        ['approve', 'auto'],
+        ['auto', 'approve'],
+      ]);
+    });
+
     it('sends no webhook when the mode stays the same', async () => {
       const { service, webhooks } = await setup();
       await service.setMode('seed', 'recommend', admin);
@@ -1350,6 +1381,39 @@ describe('PlacementService', () => {
       expect((await t.storage.getPlacementPolicy('seed'))?.autoDrop?.reason).toBe('unsupported');
     });
 
+    it('keeps Auto when the licence is validated as Enterprise between two status reads', async () => {
+      const t = await optedIn();
+      const restarted = await setup({
+        storage: t.storage,
+        enterprise: false,
+        licenceValidated: false,
+      });
+      expect(await restarted.service.getStatus('seed')).toMatchObject({ mode: 'auto' });
+
+      restarted.license.isValidationComplete.mockReturnValue(true);
+      restarted.license.hasFeature.mockReturnValue(true);
+
+      expect(await restarted.service.getStatus('seed')).toMatchObject({ mode: 'auto', autoDrop: null });
+      expect(restarted.webhooks.dispatchPlacementModeChanged).not.toHaveBeenCalled();
+    });
+
+    it('drops Auto on a status read once the licence is validated without the feature', async () => {
+      const t = await optedIn();
+      const restarted = await setup({
+        storage: t.storage,
+        enterprise: false,
+        licenceValidated: false,
+      });
+      expect(await restarted.service.getStatus('seed')).toMatchObject({ mode: 'auto' });
+
+      restarted.license.isValidationComplete.mockReturnValue(true);
+
+      expect(await restarted.service.getStatus('seed')).toMatchObject({
+        mode: 'approve',
+        autoDrop: { reason: 'unsupported' },
+      });
+    });
+
     it('keeps Auto when the licence check failed and fell back to Community', async () => {
       const t = await optedIn();
       const fallback = await setup({
@@ -1376,6 +1440,44 @@ describe('PlacementService', () => {
       expect(webhooks.dispatchPlacementModeChanged).toHaveBeenCalledWith(
         expect.objectContaining({ reason: 'policy_loosened' }),
       );
+    });
+
+    it('refuses a loosening save read in Approve when Auto was turned on before it landed', async () => {
+      const t = await setup();
+      await t.service.setMode('seed', 'approve', admin);
+      const save = t.storage.savePlacementSettings.bind(t.storage);
+      jest.spyOn(t.storage, 'savePlacementSettings').mockImplementationOnce(async (...args) => {
+        await t.service.setMode('seed', 'auto', admin, 'seed');
+        return save(...args);
+      });
+
+      await expect(
+        t.service.setSettings('seed', { ...DEFAULT_PLACEMENT_SETTINGS, maxMigrationsPerHour: 6 }, 0),
+      ).rejects.toBeInstanceOf(PlacementPolicyConflictError);
+
+      expect(await t.storage.getPlacementPolicy('seed')).toMatchObject({
+        mode: 'auto',
+        settings: { maxMigrationsPerHour: DEFAULT_PLACEMENT_SETTINGS.maxMigrationsPerHour },
+      });
+    });
+
+    it('refuses a loosening save when Auto was turned on again after it was read', async () => {
+      const { service, storage } = await optedIn();
+      const drop = storage.dropPlacementAuto.bind(storage);
+      jest.spyOn(storage, 'dropPlacementAuto').mockImplementationOnce(async (...args) => {
+        await new Promise((resolve) => setTimeout(resolve, 2));
+        await service.setMode('seed', 'auto', admin, 'seed');
+        return drop(...args);
+      });
+
+      await expect(
+        service.setSettings('seed', { ...DEFAULT_PLACEMENT_SETTINGS, maxMigrationsPerHour: 6 }, 0),
+      ).rejects.toBeInstanceOf(PlacementPolicyConflictError);
+
+      expect(await storage.getPlacementPolicy('seed')).toMatchObject({
+        mode: 'auto',
+        settings: { maxMigrationsPerHour: DEFAULT_PLACEMENT_SETTINGS.maxMigrationsPerHour },
+      });
     });
 
     it('keeps Auto when a loosening save is at a version that is no longer stored', async () => {

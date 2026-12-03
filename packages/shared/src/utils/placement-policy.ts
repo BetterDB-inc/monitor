@@ -267,8 +267,8 @@ function minutesCovered(windows: readonly PlacementMaintenanceWindow[]): Set<num
 
 const windowsWidened: LooseningRule<'maintenanceWindows'> = (before, after) => {
   if (before.length === 0) return false;
-  if (after.length === 0) return true;
   const allowed = minutesCovered(before);
+  if (after.length === 0) return allowed.size < MINUTES_PER_WEEK;
   return [...minutesCovered(after)].some((minute) => !allowed.has(minute));
 };
 
