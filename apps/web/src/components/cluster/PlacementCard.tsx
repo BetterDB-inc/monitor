@@ -347,6 +347,10 @@ function Recommendations({ status, stale }: { status: PlacementStatus; stale: bo
       <ul aria-label="Suggested slot moves" className="space-y-2">
         {status.recommendations.map((recommendation) => {
           const { execution, gate } = recommendation;
+          const autoHold =
+            recommendation.autoHold && (gate.allowed || recommendation.autoHold.reason !== 'gate')
+              ? recommendation.autoHold
+              : null;
           const waitsFor = execution.available
             ? gate.blockers
             : gate.blockers.filter((blocker) => blocker.kind !== execution.blockedBy);
@@ -361,9 +365,13 @@ function Recommendations({ status, stale }: { status: PlacementStatus; stale: bo
                     'Cannot run from this monitor.'}
                 </p>
               )}
+              {autoHold && (
+                <p className="text-muted-foreground">{`Auto holds this plan: ${autoHold.detail}`}</p>
+              )}
               {gate.allowed
                 ? execution.available &&
-                  !stale && <p className="text-muted-foreground">Would run now.</p>
+                  !stale &&
+                  !autoHold && <p className="text-muted-foreground">Would run now.</p>
                 : waitsFor.length > 0 && (
                     <>
                       <p className="text-muted-foreground">Waits for:</p>
@@ -445,7 +453,7 @@ function ClusterPlacementCard({ connectionId }: { connectionId: string | undefin
               <BalanceBars
                 balance={status.balance}
                 settings={status.settings}
-                auto={status.mode === 'auto'}
+                auto={status.effectiveMode === 'auto'}
               />
               <Recommendations status={status} stale={!!error} />
               <PlacementActions
