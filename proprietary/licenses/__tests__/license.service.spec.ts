@@ -562,6 +562,50 @@ describe('LicenseService', () => {
     });
   });
 
+  describe('lastValidationFailed', () => {
+    beforeEach(() => {
+      process.env.BETTERDB_LICENSE_KEY = 'valid-license-key-12345';
+    });
+    createServiceBeforeEach();
+
+    it('is false after a check the entitlement server answered', async () => {
+      mockFetch.mockResolvedValue(createMockResponse({ valid: true, tier: 'enterprise', expiresAt: null }));
+
+      await service.refreshLicense();
+
+      expect(service.isValidationComplete()).toBe(true);
+      expect(service.lastValidationFailed()).toBe(false);
+    });
+
+    it('is true when the check throws outside its own fallback', async () => {
+      jest.spyOn(service, 'validateLicense').mockRejectedValueOnce(new Error('boom'));
+
+      await service.refreshLicense();
+
+      expect(service.isValidationComplete()).toBe(true);
+      expect(service.lastValidationFailed()).toBe(true);
+    });
+
+    it('is true when the check falls back to Community on a failed request', async () => {
+      mockFetch.mockRejectedValue(new Error('ECONNREFUSED'));
+      process.env.LICENSE_ALLOW_UNSIGNED = 'false';
+
+      await service.refreshLicense();
+
+      expect(service.lastValidationFailed()).toBe(true);
+    });
+
+    it('is false again once a later check succeeds', async () => {
+      jest.spyOn(service, 'validateLicense').mockRejectedValueOnce(new Error('boom'));
+      await service.refreshLicense();
+      mockFetch.mockResolvedValue(createMockResponse({ valid: true, tier: 'enterprise', expiresAt: null }));
+
+      await service.refreshLicense();
+
+      expect(service.lastValidationFailed()).toBe(false);
+    });
+  });
+
   describe('ensureValidated', () => {
     createServiceBeforeEach();
 

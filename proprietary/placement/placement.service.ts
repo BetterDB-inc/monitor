@@ -8,7 +8,7 @@ import {
   Optional,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { LICENSE_VALIDATION_FAILED, LicenseService } from '@proprietary/licenses/license.service';
+import { LicenseService } from '@proprietary/licenses/license.service';
 import {
   DEFAULT_PLACEMENT_SETTINGS,
   Feature,
@@ -418,10 +418,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
 
   private licenceSettled(): boolean {
     if (!this.license) return true;
-    return (
-      this.license.isValidationComplete() &&
-      this.license.getLicenseInfo().error !== LICENSE_VALIDATION_FAILED
-    );
+    return this.license.isValidationComplete() && !this.license.lastValidationFailed();
   }
 
   private async dropAuto(

@@ -118,7 +118,7 @@ interface Setup {
   primaries?: PlacementPrimaryRead[] | null;
   enterprise?: boolean;
   licenceValidated?: boolean;
-  licenceError?: string;
+  licenceFailed?: boolean;
 }
 
 async function setup(options: Setup = {}) {
@@ -191,7 +191,7 @@ async function setup(options: Setup = {}) {
   const license = {
     hasFeature: jest.fn(() => options.enterprise !== false),
     isValidationComplete: jest.fn(() => options.licenceValidated !== false),
-    getLicenseInfo: jest.fn(() => ({ error: options.licenceError })),
+    lastValidationFailed: jest.fn(() => options.licenceFailed === true),
   };
   const webhooks = { dispatchPlacementModeChanged: jest.fn(async () => {}) };
   const config = { get: jest.fn((key: string) => env[key as keyof typeof env]) };
@@ -1434,15 +1434,18 @@ describe('PlacementService', () => {
       expect(restarted.webhooks.dispatchPlacementModeChanged).not.toHaveBeenCalled();
     });
 
-    it('keeps Auto when the licence check failed and fell back to Community', async () => {
+    it('offers Auto again once a failed licence check is followed by one that succeeds', async () => {
       const t = await optedIn();
-      const fallback = await setup({
-        storage: t.storage,
-        enterprise: false,
-        licenceError: 'Validation failed',
-      });
+      const fallback = await setup({ storage: t.storage, enterprise: false, licenceFailed: true });
+      expect(await fallback.service.getStatus('seed')).toMatchObject({ effectiveMode: 'approve' });
 
-      expect(await fallback.service.getStatus('seed')).toMatchObject({ mode: 'auto' });
+      fallback.license.lastValidationFailed.mockReturnValue(false);
+      fallback.license.hasFeature.mockReturnValue(true);
+
+      expect(await fallback.service.getStatus('seed')).toMatchObject({
+        mode: 'auto',
+        effectiveMode: 'auto',
+      });
     });
 
     it('drops Auto before a loosening save, so a save that fails leaves Auto off', async () => {
