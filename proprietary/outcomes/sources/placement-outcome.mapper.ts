@@ -1,5 +1,6 @@
 import {
   PLACEMENT_OPEN_STATES,
+  PLACEMENT_ROLLBACK_RETRYABLE,
   type OutcomeMetric,
   type OutcomeRecord,
   type OutcomeVerdict,
@@ -54,9 +55,12 @@ function metricOf(stored: StoredVerdict | null): OutcomeMetric | null {
   ) {
     return null;
   }
+  // The verifier stores 0 for both when it had no node CPU to measure; a verdict that
+  // carries a measured ratio keeps it, also when the verdict itself is inconclusive.
   const unmeasured =
-    stored.verdict === 'inconclusive' ||
-    (stored.verdict === 'worse' && stored.measuredNodeRatio === 0 && stored.actualDrop === 0);
+    (stored.verdict === 'inconclusive' || stored.verdict === 'worse') &&
+    stored.measuredNodeRatio === 0 &&
+    stored.actualDrop === 0;
   return {
     label: 'Hot shard node CPU, times the median',
     unit: 'x median',
@@ -143,13 +147,17 @@ function withRollback(
   rollback: PlacementRollbackRead | null,
   own: { verdict: OutcomeVerdict; detail: string },
 ): { verdict: OutcomeVerdict; detail: string } {
-  if (!rollback || rollback.id !== action.rolledBackBy || ROLLBACK_STATES.includes(action.state)) {
-    return own;
+  if (!rollback || rollback.id !== action.rolledBackBy) return own;
+  const open = PLACEMENT_OPEN_STATES.includes(rollback.state);
+  // A rollback retried by hand leaves the original rollback_failed or rollback_blocked until
+  // the retry ends.
+  if (ROLLBACK_STATES.includes(action.state)) {
+    return open && PLACEMENT_ROLLBACK_RETRYABLE.includes(action.state)
+      ? { verdict: 'pending', detail: 'Being rolled back.' }
+      : own;
   }
   if (rollback.state === 'rolled_back') return { verdict: 'reverted', detail: 'Rolled back.' };
-  if (PLACEMENT_OPEN_STATES.includes(rollback.state)) {
-    return { verdict: 'pending', detail: 'Being rolled back.' };
-  }
+  if (open) return { verdict: 'pending', detail: 'Being rolled back.' };
   return own;
 }
 

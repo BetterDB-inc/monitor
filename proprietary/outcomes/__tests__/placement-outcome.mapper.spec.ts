@@ -151,6 +151,21 @@ describe('placementOutcomeOf', () => {
     });
   });
 
+  it.each(['cluster_moved', 'no_samples'] as const)(
+    'keeps the measured ratio of an inconclusive verdict that has one (%s)',
+    (reason) => {
+      const stored = verdict({
+        verdict: 'inconclusive',
+        reason,
+        actualDrop: 0.9,
+        measuredNodeRatio: 1.5,
+      });
+      expect(
+        placementOutcomeOf(action({ state: 'inconclusive', verdict: stored }))?.metric?.measured,
+      ).toBe(1.5);
+    },
+  );
+
   it('has no measured ratio for a move judged worse on PING alone', () => {
     const stored = verdict({ verdict: 'worse', actualDrop: 0, measuredNodeRatio: 0 });
     expect(placementOutcomeOf(action({ state: 'rolled_back', verdict: stored }))?.metric?.measured).toBeNull();
@@ -324,6 +339,25 @@ describe('placementOutcomeOf', () => {
         });
       },
     );
+
+    it.each<PlacementActionState>(['rollback_failed', 'rollback_blocked'])(
+      'is pending while a retry of a %s rollback runs',
+      (state) => {
+        const retried = action({ state, rolledBackBy: 'r2', verdict: verdict({ verdict: 'worse' }) });
+        expect(placementOutcomeOf(retried, { id: 'r2', state: 'running' })).toMatchObject({
+          verdict: 'pending',
+          detail: 'Being rolled back.',
+          revertedBySourceId: null,
+        });
+        expect(placementOutcomeOf(retried, { id: 'r2', state: state })?.verdict).toBe('worse');
+        expect(placementOutcomeOf(retried)?.verdict).toBe('worse');
+      },
+    );
+
+    it('keeps an automatic rollback in progress pending by its own state', () => {
+      const rolling = action({ state: 'rolling_back', rolledBackBy: 'r1' });
+      expect(placementOutcomeOf(rolling, { id: 'r1', state: 'running' })?.verdict).toBe('pending');
+    });
 
     it('keeps its own verdict when the rollback was not read', () => {
       expect(placementOutcomeOf(original('ineffective'))).toMatchObject({
