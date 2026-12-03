@@ -24,6 +24,7 @@ import {
 import { SYSTEM_APPROVER, SYSTEM_PLACEMENT_ACTOR } from '../placement-actor';
 import { PLACEMENT_ROLLBACK_BLOCKED_MS } from '../placement-rollback';
 import { PLACEMENT_BUDGET_USED } from '../placement-gate';
+import { autoDropReason } from '../placement-auto';
 import { PLACEMENT_HTTP_STATUS, placementRefusal } from '../placement-http';
 
 const START = Date.UTC(2026, 10, 29, 12, 0);
@@ -5146,7 +5147,7 @@ describe('PlacementRunner', () => {
         await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
       };
 
-      it('rolls back an Auto action that ends worse with the trigger verdict', async () => {
+      it('rolls back an Auto action that ends worse with the trigger verdict and counts toward the breaker', async () => {
         await start({}, BEFORE, 'auto');
         ownedBySrc([[20, 100]]);
         port.pings.set('t1', 80);
@@ -5163,6 +5164,27 @@ describe('PlacementRunner', () => {
           kind: 'rollback',
           rollbackOf: 'action-1',
           approvedBy: { source: 'system' },
+        });
+        const drop = (recent: PlacementAction[]) =>
+          autoDropReason({
+            optIn: {
+              userId: 'u1',
+              email: 'ops@example.com',
+              at: original.createdAt,
+              policyVersion: 1,
+              host: 'h',
+              port: 1,
+            },
+            host: 'h',
+            port: 1,
+            issues: [],
+            licenceSettled: true,
+            recent,
+            now,
+          });
+        expect(drop([original, (await rollback()).action])).toBeNull();
+        expect(drop([original, { ...original, id: 'action-9' }])).toMatchObject({
+          reason: 'circuit_breaker',
         });
       });
 
