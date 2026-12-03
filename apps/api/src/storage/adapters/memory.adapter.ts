@@ -156,6 +156,7 @@ import type {
   PlacementModeWrite,
   PlacementModeSaved,
   PlacementSettingsWrite,
+  PlacementPauseSaved,
   PlacementPauseWrite,
   PlacementAutoDropWrite,
   PlacementAutoDrop,
@@ -1576,8 +1577,10 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     return structuredClone(policy);
   }
 
-  async savePlacementPause(write: PlacementPauseWrite): Promise<PlacementPolicy> {
+  async savePlacementPause(write: PlacementPauseWrite): Promise<PlacementPauseSaved> {
     const current = this.placementPolicies.get(write.connectionId);
+    const replacedPausedAt = current?.pausedAt ?? null;
+    const pausedAt = write.pausedAt === null ? null : (replacedPausedAt ?? write.pausedAt);
     const policy: PlacementPolicy = {
       connectionId: write.connectionId,
       mode: current?.mode ?? write.modeIfNew,
@@ -1585,12 +1588,12 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       version: current?.version ?? 0,
       updatedAt: write.updatedAt,
       ...(current?.invalid ? { invalid: current.invalid } : {}),
-      ...(write.pausedAt === null ? {} : { pausedAt: write.pausedAt }),
+      ...(pausedAt === null ? {} : { pausedAt }),
       ...optInOf(current?.autoOptIn),
       ...dropOf(current?.autoDrop),
     };
     this.placementPolicies.set(write.connectionId, policy);
-    return structuredClone(policy);
+    return { policy: structuredClone(policy), replacedPausedAt };
   }
 
   async dropPlacementAuto(write: PlacementAutoDropWrite): Promise<PlacementPolicy | null> {

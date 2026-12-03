@@ -307,6 +307,25 @@ describe('PlacementCard', () => {
       );
     });
 
+    it('still says why Auto cannot be picked after it dropped', async () => {
+      const at = new Date(2026, 11, 3, 9, 5).getTime();
+      await show(
+        status({
+          mode: 'approve',
+          effectiveMode: 'approve',
+          autoDrop: { reason: 'circuit_breaker', detail: '2 slot moves made things worse.', at },
+          support: support([{ reason: 'tier', detail: 'Auto needs an Enterprise licence.' }]),
+          selectableModes: ['observe', 'recommend', 'approve'],
+        }),
+      );
+
+      const region = await card();
+      expect(region).toHaveTextContent(
+        `Auto dropped to Approve at ${clockTime(at)}: 2 slot moves made things worse.`,
+      );
+      expect(region).toHaveTextContent('Auto is unavailable: Auto needs an Enterprise licence.');
+    });
+
     it('keeps the Auto-only reasons out of the list of what limits placement', async () => {
       await show(
         status({

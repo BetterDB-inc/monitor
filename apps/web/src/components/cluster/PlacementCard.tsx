@@ -90,14 +90,6 @@ function ModeSelector({
 
 function AutoState({ status }: { status: PlacementStatus }) {
   const optIn = status.autoOptIn;
-  const drop = status.autoDrop;
-  if (status.mode !== 'auto' && drop) {
-    return (
-      <p className="text-yellow-600 dark:text-yellow-500">
-        {`Auto dropped to Approve at ${clockTime(drop.at)}: ${drop.detail}`}
-      </p>
-    );
-  }
   if (status.mode === 'auto' && optIn) {
     return (
       <p className="text-muted-foreground">
@@ -105,6 +97,20 @@ function AutoState({ status }: { status: PlacementStatus }) {
       </p>
     );
   }
+  const drop = status.autoDrop;
+  return (
+    <>
+      {status.mode !== 'auto' && drop && (
+        <p className="text-yellow-600 dark:text-yellow-500">
+          {`Auto dropped to Approve at ${clockTime(drop.at)}: ${drop.detail}`}
+        </p>
+      )}
+      <AutoUnavailable status={status} />
+    </>
+  );
+}
+
+function AutoUnavailable({ status }: { status: PlacementStatus }) {
   const auto = status.support.modes.auto;
   if (auto.available) return null;
   const issue = status.support.issues.find((each) => each.reason === auto.blockedBy);

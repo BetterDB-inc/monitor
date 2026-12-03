@@ -65,6 +65,7 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
   private offlineExpiryTimer: ReturnType<typeof setInterval> | null = null;
   public validationPromise: Promise<EntitlementResponse> | null = null;
   private isValidated = false;
+  private validationThrew = false;
 
   // Signed-token state
   private source: LicenseSource = 'community';
@@ -395,6 +396,7 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
   private async validateLicenseBackground(forceOnline = false): Promise<EntitlementResponse> {
     try {
       const result = await this.validateLicense(forceOnline);
+      this.validationThrew = false;
       this.isValidated = true;
       this.logger.log('License validation complete, isValidated=true');
 
@@ -404,6 +406,7 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
       return result;
     } catch (error) {
       this.logger.warn(`License validation failed: ${(error as Error).message}, remaining in Community tier`);
+      this.validationThrew = true;
       this.isValidated = true;
       this.logger.log('License validation complete (fallback), isValidated=true');
       return this.getCommunityEntitlement(LICENSE_VALIDATION_FAILED);
@@ -864,7 +867,7 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
       info = this.getCommunityEntitlement(
         error instanceof UnsignedEntitlementError
           ? 'Entitlement server did not return a signed token — set LICENSE_ALLOW_UNSIGNED=true for legacy servers'
-          : 'Validation failed',
+          : LICENSE_VALIDATION_FAILED,
       );
     }
 
@@ -1174,6 +1177,10 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
    */
   isValidationComplete(): boolean {
     return this.isValidated;
+  }
+
+  lastValidationFailed(): boolean {
+    return this.validationThrew || this.getLicenseInfo().error === LICENSE_VALIDATION_FAILED;
   }
 
   // ─────────────────────────────────────────────────────────────

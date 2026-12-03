@@ -6,6 +6,7 @@ import {
   type PlacementAction,
   type PlacementGateResult,
   type PlacementMode,
+  type PlacementPolicy,
   type PlacementPolicyInvalid,
   type PlacementSettings,
   type PlacementStep,
@@ -208,12 +209,12 @@ export class PlacementProposer {
     return action.proposedBy === this.monitorId;
   }
 
-  async tick(): Promise<void> {
+  async tick(listed?: readonly PlacementPolicy[]): Promise<void> {
     let approving: Set<string>;
     let acting: Map<string, PlacementMode>;
     let open: PlacementAction[];
     try {
-      const policies = await this.store.listPlacementPolicies();
+      const policies = listed ?? (await this.store.listPlacementPolicies());
       acting = new Map(
         policies
           .filter((policy) => policy.mode === 'approve' || policy.mode === 'auto')

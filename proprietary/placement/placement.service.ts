@@ -8,7 +8,7 @@ import {
   Optional,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { LICENSE_VALIDATION_FAILED, LicenseService } from '@proprietary/licenses/license.service';
+import { LicenseService } from '@proprietary/licenses/license.service';
 import {
   DEFAULT_PLACEMENT_SETTINGS,
   Feature,
@@ -78,8 +78,8 @@ import type {
 } from './placement-runner';
 import { PLACEMENT_HTTP_STATUS } from './placement-http';
 import { PlacementProposer } from './placement-proposer';
-import { autoDropReason, type AutoDrop } from './placement-auto';
-import { SYSTEM_PLACEMENT_ACTOR } from './placement-actor';
+import { PLACEMENT_BREAKER_WINDOW_MS, autoDropReason, type AutoDrop } from './placement-auto';
+import { SYSTEM_MODE_CHANGE_ACTOR, SYSTEM_PLACEMENT_ACTOR } from './placement-actor';
 import {
   isAclRefusal,
   judgePlacementSupport,
@@ -382,12 +382,11 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       warn: (message) => this.logger.warn(message),
     });
     return async () => {
-      await this.checkAutoClusters();
-      await proposer.tick();
+      await proposer.tick((await this.checkAutoClusters()) ?? undefined);
     };
   }
 
-  private async checkAutoClusters(): Promise<void> {
+  private async checkAutoClusters(): Promise<PlacementPolicy[] | null> {
     let policies: PlacementPolicy[];
     try {
       policies = await this.storage.listPlacementPolicies();
@@ -395,17 +394,29 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       this.logger.warn(
         `Could not read the placement policies to check Auto: ${err instanceof Error ? err.message : String(err)}`,
       );
-      return;
+      return null;
     }
-    for (const policy of policies) {
-      if (policy.mode !== 'auto' || !this.registry.getConfig(policy.connectionId)) continue;
-      try {
-        await this.checkAuto(policy.connectionId, policy);
-      } catch (err) {
-        this.logger.warn(
-          `Could not check Auto on ${policy.connectionId}: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
+    const checked = await Promise.all(
+      policies.map((policy) =>
+        policy.mode === 'auto' && this.registry.getConfig(policy.connectionId)
+          ? this.checkedAuto(policy.connectionId, policy)
+          : policy,
+      ),
+    );
+    return checked.flatMap((policy) => (policy ? [policy] : []));
+  }
+
+  private async checkedAuto(
+    seedId: string,
+    policy: PlacementPolicy | null,
+  ): Promise<PlacementPolicy | null> {
+    try {
+      return await this.checkAuto(seedId, policy);
+    } catch (err) {
+      this.logger.warn(
+        `Could not check Auto on ${seedId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return policy;
     }
   }
 
@@ -423,7 +434,6 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       host: config.host,
       port: config.port,
       issues: support.issues,
-      licenceSettled: this.licenceSettled(),
       recent: (await this.recentActionsOf(seedId, now)) ?? [],
       now,
     });
@@ -433,10 +443,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
 
   private licenceSettled(): boolean {
     if (!this.license) return true;
-    return (
-      this.license.isValidationComplete() &&
-      this.license.getLicenseInfo().error !== LICENSE_VALIDATION_FAILED
-    );
+    return this.license.isValidationComplete() && !this.license.lastValidationFailed();
   }
 
   private async dropAuto(
@@ -475,11 +482,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       from: 'auto',
       to: 'approve',
       reason: drop.reason,
-      actor: {
-        via: SYSTEM_PLACEMENT_ACTOR.via,
-        userId: SYSTEM_PLACEMENT_ACTOR.userId,
-        email: SYSTEM_PLACEMENT_ACTOR.email,
-      },
+      actor: SYSTEM_MODE_CHANGE_ACTOR,
       detail: drop.detail,
     });
     return saved;
@@ -556,7 +559,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     const seedId = this.seedOf(connectionId);
     return this.statusOf(
       seedId,
-      this.readPolicy(seedId).then((policy) => this.checkAuto(seedId, policy)),
+      this.readPolicy(seedId).then((policy) => this.checkedAuto(seedId, policy)),
     );
   }
 
@@ -1102,9 +1105,9 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     const seedId = this.seedOf(connectionId);
     const current = await this.storage.getPlacementPolicy(seedId);
     const now = Date.now();
-    const saved = await this.storage.savePlacementPause({
+    const { policy: saved, replacedPausedAt } = await this.storage.savePlacementPause({
       connectionId: seedId,
-      pausedAt: paused ? (current?.pausedAt ?? now) : null,
+      pausedAt: paused ? now : null,
       updatedAt: now,
       modeIfNew: this.modeOf(current, seedId),
     });
@@ -1120,7 +1123,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       targetId: seedId,
       details: { pausedAt: saved.pausedAt ?? null },
     });
-    if (paused && current?.pausedAt === undefined && saved.mode === 'auto') {
+    if (paused && replacedPausedAt === null && saved.mode === 'auto') {
       const { via, userId, email } = request.actor;
       this.modeChanged(seedId, {
         from: 'auto',
@@ -1137,7 +1140,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     const current = await this.storage.getPlacementPolicy(seedId);
     if (current?.mode !== 'auto' || typeof current.pausedAt === 'number') return;
     const now = Date.now();
-    const saved = await this.storage.savePlacementPause({
+    const { policy: saved, replacedPausedAt } = await this.storage.savePlacementPause({
       connectionId: seedId,
       pausedAt: now,
       updatedAt: now,
@@ -1145,6 +1148,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     });
     this.advancePolicy(seedId);
     this.policyCache.set(seedId, { at: Date.now(), policy: saved });
+    if (replacedPausedAt !== null) return;
     this.record(
       {},
       {
@@ -1162,11 +1166,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       from: 'auto',
       to: 'auto',
       reason: 'foreign_job',
-      actor: {
-        via: 'system',
-        userId: SYSTEM_PLACEMENT_ACTOR.userId,
-        email: SYSTEM_PLACEMENT_ACTOR.email,
-      },
+      actor: SYSTEM_MODE_CHANGE_ACTOR,
       detail: `Auto paused: slot migration job ${jobName} is not ours.`,
     });
   }
@@ -1355,7 +1355,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
 
   private async readRecentActions(seedId: string, now: number): Promise<PlacementAction[] | null> {
     const actions = new Map<string, PlacementAction>();
-    const since = now - PLACEMENT_QUARANTINE_MS;
+    const since = now - Math.max(PLACEMENT_QUARANTINE_MS, PLACEMENT_BREAKER_WINDOW_MS);
     try {
       for (const params of [{ from: since }, { verifiedFrom: since }]) {
         let cursor: string | undefined;
@@ -1665,8 +1665,11 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     const config = this.registry.getConfig(seedId);
     const client = this.registry.get(seedId);
     let clusterEnabled: boolean;
+    let clusterUnread: boolean;
     try {
-      clusterEnabled = client.getCapabilities().clusterEnabled === true;
+      const capabilities = client.getCapabilities();
+      clusterEnabled = capabilities.clusterEnabled === true;
+      clusterUnread = !clusterEnabled && capabilities.clusterProbeFailed === true;
     } catch {
       return judgeUnconnectedPlacement();
     }
@@ -1682,6 +1685,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     const managedBuild = primaries?.find((primary) => isManagedProviderBuild(primary.serverInfo));
     const support = judgePlacementSupport({
       clusterEnabled,
+      clusterUnread,
       managedProvider: managedPlacementProvider(config?.host, managedBuild?.serverInfo),
       clusterWideView: clusterWide !== false,
       slotStats:

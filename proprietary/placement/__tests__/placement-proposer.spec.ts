@@ -635,6 +635,21 @@ describe('PlacementProposer', () => {
     });
   });
 
+  it('proposes from the policy list it is given without listing the policies again', async () => {
+    const t = setup();
+    const { policy } = await t.store.savePlacementMode({
+      connectionId: 'seed',
+      mode: 'approve',
+      updatedAt: START,
+    });
+    const list = jest.spyOn(t.store, 'listPlacementPolicies');
+
+    await t.proposer.tick([policy]);
+
+    expect(list).not.toHaveBeenCalled();
+    expect((await t.open()).map((action) => action.id)).toEqual(['p1']);
+  });
+
   it('expires the open proposals of a cluster that left Approve mode', async () => {
     const t = setup();
     await t.store.savePlacementMode({ connectionId: 'seed', mode: 'approve', updatedAt: START });

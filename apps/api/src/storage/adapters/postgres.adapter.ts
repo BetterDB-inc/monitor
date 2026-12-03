@@ -13,6 +13,7 @@ import {
   parseTlsConfig,
   parseNodeAvailabilityZones,
   readStoredAutoOptIn,
+  readStoredPlacementMode,
   readStoredAutoDrop,
   readStoredPlacementSettings,
   PLACEMENT_OPEN_STATES,
@@ -69,6 +70,7 @@ import type {
   PlacementModeWrite,
   PlacementModeSaved,
   PlacementSettingsWrite,
+  PlacementPauseSaved,
   PlacementPauseWrite,
   KvCacheEngineSample,
   KvCacheFootprintSnapshot,
@@ -4882,9 +4884,10 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
 
   private placementPolicyFromRow(row: Record<string, any>): PlacementPolicy {
     const { settings, invalid } = readStoredPlacementSettings(row.policy);
+    const optIn = readStoredAutoOptIn(row.auto_opt_in);
     return {
       connectionId: row.connection_id,
-      mode: row.mode,
+      mode: readStoredPlacementMode(row.mode, optIn),
       settings,
       version: Number(row.version),
       updatedAt: Number(row.updated_at),
@@ -4892,7 +4895,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       ...(row.paused_at === null || row.paused_at === undefined
         ? {}
         : { pausedAt: Number(row.paused_at) }),
-      ...autoOptInOf(readStoredAutoOptIn(row.auto_opt_in)),
+      ...autoOptInOf(optIn),
       ...autoDropOf(readStoredAutoDrop(row.auto_drop)),
     };
   }
@@ -4987,18 +4990,32 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     return row ? this.placementPolicyFromRow(row) : null;
   }
 
-  async savePlacementPause(write: PlacementPauseWrite): Promise<PlacementPolicy> {
-    if (!this.pool) throw new Error('Database not initialized');
-    const result = await this.pool.query(
-      `INSERT INTO placement_policies (connection_id, mode, updated_at, paused_at)
-       VALUES ($1, $2, $3, $4)
-       ON CONFLICT (connection_id) DO UPDATE SET
-         paused_at = EXCLUDED.paused_at,
-         updated_at = EXCLUDED.updated_at
-       RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop`,
-      [write.connectionId, write.modeIfNew, write.updatedAt, write.pausedAt],
-    );
-    return this.placementPolicyFromRow(result.rows[0]);
+  async savePlacementPause(write: PlacementPauseWrite): Promise<PlacementPauseSaved> {
+    return this.inTransaction(async (client) => {
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext('betterdb.placement-mode:' || current_schema() || ':' || $1))`,
+        [write.connectionId],
+      );
+      const replaced = await client.query(
+        `SELECT paused_at FROM placement_policies WHERE connection_id = $1 FOR UPDATE`,
+        [write.connectionId],
+      );
+      const result = await client.query(
+        `INSERT INTO placement_policies (connection_id, mode, updated_at, paused_at)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (connection_id) DO UPDATE SET
+           paused_at = CASE WHEN EXCLUDED.paused_at IS NULL THEN NULL
+                            ELSE COALESCE(placement_policies.paused_at, EXCLUDED.paused_at) END,
+           updated_at = EXCLUDED.updated_at
+         RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop`,
+        [write.connectionId, write.modeIfNew, write.updatedAt, write.pausedAt],
+      );
+      const before = replaced.rows[0]?.paused_at;
+      return {
+        policy: this.placementPolicyFromRow(result.rows[0]),
+        replacedPausedAt: before === null || before === undefined ? null : Number(before),
+      };
+    });
   }
 
   async dropPlacementAuto(write: PlacementAutoDropWrite): Promise<PlacementPolicy | null> {
