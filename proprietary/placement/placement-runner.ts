@@ -19,6 +19,7 @@ import {
   PLACEMENT_PING_TIMEOUT_MS,
   PLACEMENT_PROPOSAL_TTL_MS,
   PLACEMENT_ROLLBACK_RETRYABLE,
+  placementLatencyLimitMs,
   placementVerifyMinutes,
 } from '@betterdb/shared';
 import type { StoragePort } from '@app/common/interfaces/storage-port.interface';
@@ -2139,7 +2140,11 @@ export class PlacementRunner implements SlotMoveFollower {
           .catch((): null => null),
       ),
     );
-    if ((await this.loopDelayMs('verify')) > PLACEMENT_GUARD_LOOP_DELAY_MS) return;
+    const lagLimit = Math.min(
+      PLACEMENT_GUARD_LOOP_DELAY_MS,
+      placementLatencyLimitMs(action.settingsSnapshot) / 2,
+    );
+    if ((await this.loopDelayMs('verify')) > lagLimit) return;
     const kept = this.verifyPings.get(action.id) ?? [];
     kept.push({
       at: now,
