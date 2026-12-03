@@ -70,6 +70,7 @@ import type {
   PlacementAutoDrop,
   PlacementAutoDropWrite,
   PlacementModeWrite,
+  PlacementModeSaved,
   PlacementSettingsWrite,
   PlacementPauseWrite,
   KvCacheEngineSample,
@@ -4992,11 +4993,13 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     };
   }
 
-  async savePlacementMode(write: PlacementModeWrite): Promise<PlacementPolicy> {
-    if (!this.db) throw new Error('Database not initialized');
+  async savePlacementMode(write: PlacementModeWrite): Promise<PlacementModeSaved> {
+    const db = this.db;
+    if (!db) throw new Error('Database not initialized');
     const optIn = write.autoOptIn ? JSON.stringify(write.autoOptIn) : null;
-    this.db
-      .prepare(
+    return db.transaction((): PlacementModeSaved => {
+      const replaced = this.readPlacementPolicy(write.connectionId);
+      db.prepare(
         `INSERT INTO placement_policies (connection_id, mode, updated_at, auto_opt_in)
          VALUES (?, ?, ?, ?)
          ON CONFLICT(connection_id) DO UPDATE SET
@@ -5004,8 +5007,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
            updated_at = excluded.updated_at,
            auto_opt_in = CASE WHEN ? THEN excluded.auto_opt_in ELSE auto_opt_in END,
            auto_drop = CASE WHEN ? THEN NULL ELSE auto_drop END`,
-      )
-      .run(
+      ).run(
         write.connectionId,
         write.mode,
         write.updatedAt,
@@ -5013,9 +5015,10 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         write.autoOptIn === undefined ? 0 : 1,
         write.autoOptIn === undefined ? 0 : 1,
       );
-    const saved = this.readPlacementPolicy(write.connectionId);
-    if (!saved) throw new Error('Placement policy was not saved');
-    return saved;
+      const policy = this.readPlacementPolicy(write.connectionId);
+      if (!policy) throw new Error('Placement policy was not saved');
+      return { policy, replacedMode: replaced?.mode ?? null };
+    })();
   }
 
   async savePlacementSettings(

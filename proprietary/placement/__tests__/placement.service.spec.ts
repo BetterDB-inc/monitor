@@ -1179,6 +1179,37 @@ describe('PlacementService', () => {
       );
     });
 
+    it('names the mode each write replaced when two admins change the mode at once', async () => {
+      const { service, storage, webhooks } = await setup();
+      await service.setMode('seed', 'approve', admin);
+      webhooks.dispatchPlacementModeChanged.mockClear();
+      const save = storage.savePlacementMode.bind(storage);
+      let autoSaved!: () => void;
+      const autoDone = new Promise<void>((resolve) => (autoSaved = resolve));
+      jest.spyOn(storage, 'savePlacementMode').mockImplementation(async (write) => {
+        if (write.mode === 'approve') await autoDone;
+        const saved = await save(write);
+        if (write.mode === 'auto') autoSaved();
+        return saved;
+      });
+
+      await Promise.all([
+        service.setMode('seed', 'approve', admin),
+        service.setMode('seed', 'auto', admin, 'seed'),
+      ]);
+
+      expect((await storage.getPlacementPolicy('seed'))?.mode).toBe('approve');
+      expect(
+        webhooks.dispatchPlacementModeChanged.mock.calls.map((call) => {
+          const [change] = call as unknown as [{ from: string; to: string }];
+          return [change.from, change.to];
+        }),
+      ).toEqual([
+        ['approve', 'auto'],
+        ['auto', 'approve'],
+      ]);
+    });
+
     it('sends no webhook when the mode stays the same', async () => {
       const { service, webhooks } = await setup();
       await service.setMode('seed', 'recommend', admin);

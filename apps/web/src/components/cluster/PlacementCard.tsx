@@ -40,7 +40,7 @@ const MODE_HINTS: Record<PlacementMode, string> = {
   observe: 'Shows load and imbalance, and why a shard cannot be fixed by moving slots.',
   recommend: 'Shows a plan with the projected load. A plan runs only when an admin starts it.',
   approve: 'Runs a proposed move after an admin approves it.',
-  auto: 'Runs moves without approval when every policy rule allows it.',
+  auto: 'Proposes and runs no slot moves on its own in this release. A plan can still be run by hand.',
 };
 
 function highestSupported(status: PlacementStatus): PlacementMode {
@@ -131,7 +131,9 @@ function AutoDialog({
         <DialogHeader>
           <DialogTitle>Turn on Auto</DialogTitle>
           <DialogDescription>
-            Auto runs slot moves without approval when every rule below allows it.
+            In this release Auto proposes no slot moves and runs none on its own. A plan can still
+            be run by hand, as in Recommend. Once a later release runs moves without approval, they
+            follow these rules:
           </DialogDescription>
         </DialogHeader>
         <ul aria-label="Auto rules" className="list-disc pl-5 text-sm text-muted-foreground">

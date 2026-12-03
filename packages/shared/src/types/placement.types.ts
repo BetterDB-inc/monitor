@@ -135,6 +135,11 @@ export interface PlacementModeWrite
   autoOptIn?: PlacementAutoOptIn | null;
 }
 
+export interface PlacementModeSaved {
+  policy: PlacementPolicy;
+  replacedMode: PlacementMode | null;
+}
+
 export interface PlacementPauseWrite {
   connectionId: string;
   pausedAt: number | null;
