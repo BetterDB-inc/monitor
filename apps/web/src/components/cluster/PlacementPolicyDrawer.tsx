@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
+  PLACEMENT_LATENCY_FLOOR_MS,
   PLACEMENT_VERIFY_MAX_MINUTES,
   type PlacementPolicySaved,
   type PlacementSettings,
@@ -71,7 +72,7 @@ const NUMBER_FIELDS: { field: NumberField; label: string; hint: string; step: st
   {
     field: 'abortLatencyMs',
     label: 'Abort latency (ms)',
-    hint: 'The safety checks hold a plan back while a source or target node answers PING slower than this, 50 ms at least. Stopping a running move comes later.',
+    hint: `The safety checks hold a plan back while a source or target node answers PING slower than this, ${PLACEMENT_LATENCY_FLOOR_MS} ms at least. Stopping a running move comes later.`,
     step: '1',
   },
   {

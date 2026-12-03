@@ -367,6 +367,16 @@ describe('PlacementActions', () => {
     );
   });
 
+  it('gives the 50 ms floor as the latency limit when abortLatencyMs is below it', async () => {
+    await show([action()], null, nodes, [], { ...action().settingsSnapshot, abortLatencyMs: 20 });
+
+    const dialog = await openDialog('Approve');
+    const rules = within(dialog).getByRole('list', { name: 'Policy rules' });
+    expect(rules).toHaveTextContent(
+      'Waits or stops while a source or target node answers PING slower than 50 ms: abortLatencyMs is 20 ms, but the limit is never under 50 ms.',
+    );
+  });
+
   it('repeats the moves, warnings, unwatched nodes and policy rules before approving', async () => {
     api.approveAction.mockResolvedValue({});
     await show([action()]);

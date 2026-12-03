@@ -16,6 +16,7 @@ import type {
 } from '@betterdb/shared';
 import {
   PLACEMENT_MOVE_SETTLE_MS,
+  PLACEMENT_PING_TIMEOUT_MS,
   PLACEMENT_PROPOSAL_TTL_MS,
   PLACEMENT_ROLLBACK_RETRYABLE,
   placementVerifyMinutes,
@@ -81,7 +82,6 @@ import {
   PLACEMENT_GUARD_LOOP_DELAY_MS,
   PLACEMENT_GUARD_MAX_GAP_MS,
   pingBaselineOf,
-  PLACEMENT_GUARD_PING_TIMEOUT_MS,
   PLACEMENT_GUARD_TRIP_MS,
   type GuardedNode,
   type PlacementPingBaseline,
@@ -2135,7 +2135,7 @@ export class PlacementRunner implements SlotMoveFollower {
     const replies = await Promise.all(
       nodes.map((nodeId) =>
         this.port
-          .pingNode(action.connectionId, nodeId, PLACEMENT_GUARD_PING_TIMEOUT_MS)
+          .pingNode(action.connectionId, nodeId, PLACEMENT_PING_TIMEOUT_MS)
           .catch((): null => null),
       ),
     );
@@ -2594,7 +2594,7 @@ export class PlacementRunner implements SlotMoveFollower {
   private async readGuardSettings(seedId: string): Promise<void> {
     if (!this.guardPolicyOf) return;
     try {
-      const read = await withTimeout(this.guardPolicyOf(seedId), PLACEMENT_GUARD_PING_TIMEOUT_MS);
+      const read = await withTimeout(this.guardPolicyOf(seedId), PLACEMENT_PING_TIMEOUT_MS);
       this.guardSettings.set(seedId, read.settings);
     } catch {
       return;
@@ -2605,7 +2605,7 @@ export class PlacementRunner implements SlotMoveFollower {
     return Promise.all(
       nodes.map((node) =>
         this.port
-          .pingNode(seedId, node.nodeId, PLACEMENT_GUARD_PING_TIMEOUT_MS)
+          .pingNode(seedId, node.nodeId, PLACEMENT_PING_TIMEOUT_MS)
           .then((rtt) => ({ rtt: rtt === 'in_flight' ? null : rtt, at: this.clock() })),
       ),
     );
@@ -2652,7 +2652,7 @@ export class PlacementRunner implements SlotMoveFollower {
       const p50Ms = ownBaseline ? node.p50Ms : measured(node.nodeId, read);
       const thresholdMs =
         p50Ms === undefined
-          ? PLACEMENT_GUARD_PING_TIMEOUT_MS
+          ? PLACEMENT_PING_TIMEOUT_MS
           : guardThresholdMs(
               this.guardSettings.get(seedId) ?? entry.action.settingsSnapshot,
               p50Ms,

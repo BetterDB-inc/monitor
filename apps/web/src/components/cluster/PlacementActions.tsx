@@ -1,5 +1,7 @@
 import { useState } from 'react';
 import {
+  PLACEMENT_LATENCY_FLOOR_MS,
+  PLACEMENT_PING_TIMEOUT_MS,
   PLACEMENT_PROPOSAL_ENDED,
   PLACEMENT_PROPOSAL_TTL_MS,
   placementRollbackRefusal,
@@ -214,13 +216,15 @@ function windowText(window: PlacementMaintenanceWindow): string {
   return `${days} from ${window.start} UTC for ${window.durationMinutes} minutes`;
 }
 
-const PING_TIMEOUT_MS = 900;
-
 function latencyRule(abortLatencyMs: number): string {
   const rule = 'Waits or stops while a source or target node answers PING slower than';
-  return abortLatencyMs > PING_TIMEOUT_MS
-    ? `${rule} ${PING_TIMEOUT_MS} ms: abortLatencyMs is ${abortLatencyMs} ms, but a PING times out after ${PING_TIMEOUT_MS} ms.`
-    : `${rule} ${abortLatencyMs} ms.`;
+  if (abortLatencyMs > PLACEMENT_PING_TIMEOUT_MS) {
+    return `${rule} ${PLACEMENT_PING_TIMEOUT_MS} ms: abortLatencyMs is ${abortLatencyMs} ms, but a PING times out after ${PLACEMENT_PING_TIMEOUT_MS} ms.`;
+  }
+  if (abortLatencyMs < PLACEMENT_LATENCY_FLOOR_MS) {
+    return `${rule} ${PLACEMENT_LATENCY_FLOOR_MS} ms: abortLatencyMs is ${abortLatencyMs} ms, but the limit is never under ${PLACEMENT_LATENCY_FLOOR_MS} ms.`;
+  }
+  return `${rule} ${abortLatencyMs} ms.`;
 }
 
 function policyRules(settings: PlacementSettings): string[] {
