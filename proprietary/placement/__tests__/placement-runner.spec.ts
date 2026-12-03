@@ -6071,6 +6071,24 @@ describe('PlacementRunner', () => {
         expect(done).toMatchObject({ state: 'succeeded', rollback: 'done', verdict: 'pass' });
       });
 
+      it('refuses to cancel a move whose rollback by hand is running and leaves the rollback running', async () => {
+        await passed();
+        await one.rollbackAction('action-1', ACTOR, 'ui');
+        const cancels = port.cancels.length;
+
+        await expect(one.cancelAction('action-1', ACTOR)).resolves.toEqual({
+          status: 'rolling_back',
+          rollbackActionId: 'action-2',
+        });
+        await expect(one.cancelSource('seed-a', 'src', ACTOR)).resolves.toEqual({
+          status: 'rolling_back',
+          rollbackActionId: 'action-2',
+        });
+
+        expect((await rollback()).action.state).toBe('running');
+        expect(port.cancels.length).toBe(cancels);
+      });
+
       it('refuses when a range moved off its target since', async () => {
         await passed();
         port.nodes = port.nodes.map((each) =>

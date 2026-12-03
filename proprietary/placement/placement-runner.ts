@@ -16,6 +16,7 @@ import type {
 } from '@betterdb/shared';
 import {
   PLACEMENT_MOVE_SETTLE_MS,
+  PLACEMENT_OPEN_STATES,
   PLACEMENT_PING_TIMEOUT_MS,
   PLACEMENT_PROPOSAL_TTL_MS,
   PLACEMENT_ROLLBACK_RETRYABLE,
@@ -1260,7 +1261,10 @@ export class PlacementRunner implements SlotMoveFollower {
   async cancelAction(actionId: string, actor: ActivityActor): Promise<PlacementActionCancelResult> {
     const read = await this.store.getPlacementAction(actionId);
     if (!read) return { status: 'not_found' };
-    if (!OPEN_RUN_STATES.has(read.action.state)) return { status: 'not_running' };
+    if (!OPEN_RUN_STATES.has(read.action.state)) {
+      const open = await this.openRollbackOf([read]);
+      return open ? { status: 'rolling_back', rollbackActionId: open } : { status: 'not_running' };
+    }
     return this.cancelSource(read.action.connectionId, read.action.sourceShardId, actor, actionId);
   }
 
@@ -2270,6 +2274,16 @@ export class PlacementRunner implements SlotMoveFollower {
     );
   }
 
+  private async openRollbackOf(entries: readonly Entry[]): Promise<string | null> {
+    for (const entry of entries) {
+      const id = entry.action.rolledBackBy;
+      if (id === null) continue;
+      const read = await this.store.getPlacementAction(id);
+      if (read && PLACEMENT_OPEN_STATES.includes(read.action.state)) return id;
+    }
+    return null;
+  }
+
   private async cancelRunning(
     connectionId: string,
     sourceShardId: string,
@@ -2295,7 +2309,10 @@ export class PlacementRunner implements SlotMoveFollower {
     );
     if (!entry) {
       const rolling = entries.find((each) => each.action.state === 'rolling_back');
-      if (!rolling) return { status: 'not_running' };
+      if (!rolling) {
+        const open = await this.openRollbackOf(entries);
+        return open ? { status: 'rolling_back', rollbackActionId: open } : { status: 'not_running' };
+      }
       const id = rolling.action.rolledBackBy;
       const stored = id === null ? null : await this.store.getPlacementAction(id);
       return { status: 'rolling_back', rollbackActionId: stored ? id : null };
