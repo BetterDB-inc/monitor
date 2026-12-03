@@ -86,6 +86,11 @@ interface AutoPass {
   launched: PlacementAction | null;
 }
 
+interface AutoLaunch {
+  offered: string[];
+  sourceShardId: string;
+}
+
 interface Live {
   name: string;
   runner: PlacementRunner;
@@ -102,6 +107,8 @@ interface Bench {
   live: Live[];
   audits: Array<{ userId: unknown; action: string; statusCode: number }>;
   pauses: string[];
+  pauseRequests: string[];
+  launches: AutoLaunch[];
 }
 
 async function bench(
@@ -115,7 +122,17 @@ async function bench(
   const store = new MemoryAdapter();
   await store.initialize();
   world.store = store;
-  const created: Bench = { world, store, clock, mode, live: [], audits: [], pauses: [] };
+  const created: Bench = {
+    world,
+    store,
+    clock,
+    mode,
+    live: [],
+    audits: [],
+    pauses: [],
+    pauseRequests: [],
+    launches: [],
+  };
   while (clock.now < RUNNER_START) {
     world.observeEpochs();
     clock.now += 15_000;
@@ -173,6 +190,7 @@ function addRunner(
   );
   if (created.mode === 'auto') {
     runner.setAutoPause(async (_seedId, jobName) => {
+      created.pauseRequests.push(jobName);
       if (created.world.paused) return;
       created.world.paused = true;
       created.pauses.push(jobName);
@@ -224,6 +242,10 @@ function proposerOf(
     expire: async () => null,
     launch: async (action, steps, pingBaseline) => {
       pass.launched = action;
+      created.launches.push({
+        offered: pass.offered.map((plan) => plan.sourceShardId),
+        sourceShardId: action.sourceShardId,
+      });
       await live.runner.launchApproved(action, steps, pingBaseline);
     },
     autoGateOf: async (_seedId, plan) => {
@@ -413,11 +435,24 @@ async function finish(
       `${moves.length} moves: ${moves.map(({ action }) => `${action.modeAtCreation} by ${action.approvedBy?.source ?? 'nobody'}${action.loadBefore === null ? ' without a load baseline' : ''}`).join(', ')}`,
     ),
     check(
+      'every Auto move stores the CPU rate of its source from before it starts',
+      moves.length > 0 && moves.every(({ action }) => sourceCpuBefore(action) > 0),
+      moves
+        .map(({ action }) => `${action.sourceShardId}: ${sourceCpuBefore(action) || 'none'}`)
+        .join(', '),
+    ),
+    check(
       'Auto pauses only on a slot migration it did not start',
-      created.pauses.every((name) => foreign.has(name)),
-      `paused on ${created.pauses.join(', ') || 'nothing'}`,
+      created.pauseRequests.every((name) => foreign.has(name)),
+      `asked to pause on ${created.pauseRequests.join(', ') || 'nothing'}`,
     ),
   ]);
+}
+
+function sourceCpuBefore(action: PlacementAction): number {
+  const nodeCpu = (action.loadBefore as { nodeCpu?: Record<string, unknown> } | null)?.nodeCpu;
+  const rate = nodeCpu?.[action.sourceShardId];
+  return typeof rate === 'number' && Number.isFinite(rate) ? rate : 0;
 }
 
 const verdictOf = (action: PlacementAction | undefined): PlacementVerdict | null =>
@@ -501,7 +536,7 @@ export async function runB7Case(
       `peak ${peakJobs} moves in an hour; ${sent.length} sent over ${hours} h`,
     ),
     check(
-      'no slot move takes the estimated bytes of the hour over maxBytesPerHour',
+      `no slot move takes the estimated bytes of the hour over ${limits.maxBytesPerHour / MIB} MiB`,
       overCap.length === 0,
       `peak ${(peakBytes / MIB).toFixed(0)} MiB in an hour against ${(limits.maxBytesPerHour / MIB).toFixed(0)} MiB; ${overCap.length} sent over it`,
     ),
@@ -714,6 +749,7 @@ export async function runB6(
   const { runner, port } = live;
   const { cluster } = created.world;
   const source = model.shards[0];
+  if (mode === 'auto') await warm(created);
   await clickRun(created, live, 'conn-a', source.nodeId, DEFAULT_PLACEMENT_SETTINGS, true);
   await settle();
   await runGuarded(created, 2);
@@ -803,9 +839,12 @@ export async function runB6(
   if (mode === 'auto' && variant !== 'plain') {
     checks.push(
       check(
-        'Auto pauses once, naming the other job',
-        created.pauses.length === 1 && created.pauses[0] === foreign,
-        `paused on ${created.pauses.join(', ') || 'nothing'}`,
+        'Auto pauses once, and every pause it asks for names the other job',
+        created.pauses.length === 1 &&
+          created.pauses[0] === foreign &&
+          created.pauseRequests.length > 0 &&
+          created.pauseRequests.every((name) => name === foreign),
+        `paused on ${created.pauses.join(', ') || 'nothing'}; asked ${created.pauseRequests.length} times, on ${[...new Set(created.pauseRequests)].join(', ') || 'nothing'}`,
       ),
     );
   }
@@ -1133,7 +1172,7 @@ export async function runB9(): Promise<ScenarioResult> {
   const created = await bench(b9Model(), sameBudget(DEFAULT_PLACEMENT_SETTINGS, 'auto'), 'auto');
   const live = addRunner(created, { name: 'a' });
   const { cluster, settings } = created.world;
-  const order = plansOf(created.world.simulation, settings).map((plan) => plan.sourceShardId);
+  const hotShards = plansOf(created.world.simulation, settings).map((plan) => plan.sourceShardId);
   let planned = { moved: -1, plans: [] as RebalancePlan[] };
   await warm(created);
   await runFor(created, B9_HOURS * 60, async (now) => {
@@ -1178,10 +1217,21 @@ export async function runB9(): Promise<ScenarioResult> {
     `${B9_HOT_SHARDS.length} hot shards that each, planned alone, pick the same targets`,
     [
       check(
-        'the actions start in planRebalances order',
-        sources.length === order.length &&
-          sources.every((source, index) => source === order[index]),
-        `planned ${order.map(shortId).join(', ')}; started ${sources.map(shortId).join(', ') || 'none'}`,
+        'each action starts the first plan planRebalances offered at its launch',
+        created.launches.length === moves.length &&
+          created.launches.every((launch) => launch.sourceShardId === launch.offered[0]),
+        created.launches
+          .map(
+            (launch) =>
+              `offered ${launch.offered.map(shortId).join(', ')}, started ${shortId(launch.sourceShardId)}`,
+          )
+          .join('; ') || 'no launches',
+      ),
+      check(
+        'every hot shard starts once',
+        sources.length === hotShards.length &&
+          hotShards.every((source) => sources.filter((each) => each === source).length === 1),
+        `hot ${hotShards.map(shortId).join(', ')}; started ${sources.map(shortId).join(', ') || 'none'}`,
       ),
       check(
         'one action runs at a time',
