@@ -100,6 +100,7 @@ class FakePort implements SlotMovePort {
   endedActions: string[] = [];
   outcomes: Array<{ id: string; state: string; rollback?: string }> = [];
   movedBack: PlacementAction[] = [];
+  announced: PlacementAction[] = [];
   pings = new Map<string, number | null | 'unlisted' | 'no_slot' | 'not_kept' | 'in_flight'>();
   pinged: string[] = [];
   kept: Array<Array<{ connectionId: string; nodeId: string }>> = [];
@@ -165,6 +166,7 @@ class FakePort implements SlotMovePort {
   async placementActionOutcome(action: PlacementAction, rollback?: PlacementAction) {
     const movedBack = rollback ?? (action.kind === 'rollback' ? action : null);
     if (movedBack) this.movedBack.push(movedBack);
+    this.announced.push(action);
     this.outcomes.push({
       id: action.id,
       state: action.state,
@@ -2230,6 +2232,29 @@ describe('PlacementRunner', () => {
         message: 'Not sent: the gate stayed closed for 30 minutes.',
       });
       expect(port.sends).toHaveLength(1);
+    });
+
+    it('announces only the moves of the steps that moved once it verifies', async () => {
+      one.setGate(async () => ({
+        allowed: false,
+        blockers: [{ kind: 'budget', scope: 'cluster', message: 'Budget used.' } as never],
+        warnings: [],
+      }));
+      finishStep('t1', [[0, 9]]);
+      now += 10_000;
+      await one.followRuns('seed-a');
+      now += PLACEMENT_STEP_PAUSE_MS;
+      await one.tick();
+      now += PLACEMENT_STEP_BLOCKED_MS;
+      await one.tick();
+
+      now += 60 * MINUTE;
+      await one.tick();
+
+      expect(port.announced.map((action) => action.id)).toEqual(['action-1']);
+      expect(
+        (port.announced[0].plan as RebalancePlan).moves.map((move) => move.targetShardId),
+      ).toEqual(['t1']);
     });
 
     it('moves the action to verifying after the last step and frees its nodes', async () => {

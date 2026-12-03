@@ -93,7 +93,7 @@ import {
   PLACEMENT_ROLLBACK_BLOCKED_MS,
   movedSlotsLayout,
   rollbackRefusal,
-  movedBackOf,
+  movedOf,
   rollbackPlanOf,
   rollbackStepsOf,
   type PlacementRollbackRefusal,
@@ -1760,7 +1760,7 @@ export class PlacementRunner implements SlotMoveFollower {
     if (!ended) return this.reread(left.entry);
     await this.closeEvents(ended);
     const rollback = ended.kind === 'rollback';
-    await this.announce(rollback ? movedBackOf(ended, left.entry.steps) : ended);
+    await this.announce(rollback ? movedOf(ended, left.entry.steps) : ended);
     if (rollback) await this.endRolledBack(ended, left.entry.steps);
     return this.withAction(left.entry, ended);
   }
@@ -1818,7 +1818,7 @@ export class PlacementRunner implements SlotMoveFollower {
     const read = await this.store.getPlacementAction(ended.id);
     if (read) this.remember(read);
     await this.closeEvents(ended);
-    if (system) await this.announce(ended, movedBackOf(rollback, steps));
+    if (system) await this.announce(ended, movedOf(rollback, steps));
   }
 
   private async rollBack(entry: Entry): Promise<Entry> {
@@ -2063,7 +2063,7 @@ export class PlacementRunner implements SlotMoveFollower {
     const left = await this.cancelPlanned(this.withAction(entry, ended), NOT_SENT[final]);
     await this.closeEvents(ended);
     const rollback = ended.kind === 'rollback';
-    await this.announce(rollback ? movedBackOf(ended, left.entry.steps) : ended);
+    await this.announce(rollback ? movedOf(ended, left.entry.steps) : ended);
     if (rollback) await this.endRolledBack(ended, left.entry.steps);
     return left.entry;
   }
@@ -2132,7 +2132,7 @@ export class PlacementRunner implements SlotMoveFollower {
     this.verifyPings.delete(action.id);
     if (rollBack) return this.rollBack(this.withAction(entry, written));
     await this.closeEvents(written);
-    await this.announce(written);
+    await this.announce(movedOf(written, steps));
     return this.withAction(entry, written);
   }
 
