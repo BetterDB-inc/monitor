@@ -4969,17 +4969,21 @@ describe('PlacementRunner', () => {
       expect((await stored()).state).toBe('succeeded');
     });
 
-    it('sends no verify PINGs in a round the event loop lagged before', async () => {
+    it('counts a verify PING round when the event loop lagged only before the PINGs', async () => {
       await start();
       ownedBySrc([[20, 100]]);
       port.pings.set('t1', 80);
-      const pinged = port.pinged.length;
-      loopDelay = (reader) => (reader === 'verify' ? 150 : undefined);
+      let seen = port.pinged.length;
+      loopDelay = (reader) => {
+        if (reader !== 'verify') return undefined;
+        const lag = port.pinged.length > seen ? 0 : 150;
+        seen = port.pinged.length;
+        return lag;
+      };
 
       await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
 
-      expect(port.pinged.length).toBe(pinged);
-      expect((await stored()).state).toBe('succeeded');
+      expect((await stored()).state).toBe('rolling_back');
     });
 
     it('says when it starts and stops verifying a move', async () => {

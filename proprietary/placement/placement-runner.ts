@@ -2131,7 +2131,7 @@ export class PlacementRunner implements SlotMoveFollower {
     now: number,
   ): Promise<void> {
     const nodes = verifiedNodes(steps);
-    if ((await this.loopDelayMs('verify')) > PLACEMENT_GUARD_LOOP_DELAY_MS) return;
+    await this.loopDelayMs('verify');
     const replies = await Promise.all(
       nodes.map((nodeId) =>
         this.port
