@@ -133,7 +133,7 @@ const verifyWindowText = (verdict: PlacementVerdict) =>
   verdict.windowMinutes === undefined ? '' : ` Measured over ${verdict.windowMinutes} minutes.`;
 
 const measuredText = (verdict: PlacementVerdict) =>
-  `from ${formatRatio(verdict.nodeRatioBefore)} to ${formatRatio(verdict.measuredNodeRatio)} the median (projected ${formatRatio(verdict.projectedNodeRatio)}).${verifyWindowText(verdict)}`;
+  `from ${formatRatio(verdict.nodeRatioBefore)} to ${formatRatio(verdict.measuredNodeRatio ?? 0)} the median (projected ${formatRatio(verdict.projectedNodeRatio)}).${verifyWindowText(verdict)}`;
 
 const WORSE_ENDS: Partial<Record<PlacementActionState, string>> = {
   rolled_back: 'Made things worse: rolled back.',

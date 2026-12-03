@@ -173,8 +173,8 @@ export function verifyMove(input: VerifyMoveInput): PlacementVerdict {
   const unjudged = {
     ...base,
     verdict: 'inconclusive' as const,
-    actualDrop: 0,
-    measuredNodeRatio: 0,
+    actualDrop: null,
+    measuredNodeRatio: null,
     worse: [],
     reason: 'no_samples' as const,
   };
@@ -221,7 +221,7 @@ export function verifyMove(input: VerifyMoveInput): PlacementVerdict {
   if (measuredPrimaries.length < primaries.length || !(source in nodeBefore)) {
     const worse = [...overLimit, ...pinged];
     if (worse.length === 0) return unjudged;
-    return { ...base, verdict: 'worse', actualDrop: 0, measuredNodeRatio: 0, worse };
+    return { ...base, verdict: 'worse', actualDrop: null, measuredNodeRatio: null, worse };
   }
 
   const measuredNodeRatio = ratioTo(window.nodeCpu[source], medianMeasured);

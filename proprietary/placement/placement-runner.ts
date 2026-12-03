@@ -2082,7 +2082,7 @@ export class PlacementRunner implements SlotMoveFollower {
       verdict,
       verifiedAt: now,
       loadMeasured:
-        verdict.reason === 'no_samples' ? null : { measuredNodeRatio: verdict.measuredNodeRatio },
+        verdict.measuredNodeRatio === null ? null : { measuredNodeRatio: verdict.measuredNodeRatio },
       ...(rollBack ? { rolledBackBy: this.newId() } : {}),
     });
     if (!written) return entry;

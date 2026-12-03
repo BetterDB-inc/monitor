@@ -182,6 +182,21 @@ describe('WebhookEventsProService - placement verdict events', () => {
     );
   });
 
+  it('dispatches a null value for a drop that was not measured', async () => {
+    await service.dispatchPlacementActionCompleted({
+      ...completed,
+      state: 'succeeded',
+      verdict: 'worse',
+      actualDrop: null,
+    });
+
+    expect(webhookDispatcher.dispatchEvent).toHaveBeenCalledWith(
+      WebhookEventType.PLACEMENT_ACTION_COMPLETED,
+      expect.objectContaining({ actualDrop: null, value: null, baseline: 0.3 }),
+      'conn-7',
+    );
+  });
+
   it('dispatches a rollback with its slots as the value', async () => {
     await service.dispatchPlacementActionRolledBack(rolledBack);
 

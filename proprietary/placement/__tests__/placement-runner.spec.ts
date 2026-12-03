@@ -4550,6 +4550,21 @@ describe('PlacementRunner', () => {
       expect(one.actionOpen('seed-a')).toBe(false);
     });
 
+    it('stores no measured load for a move judged worse on PING without full node CPU', async () => {
+      await start({ autoRollback: false }, null);
+      port.pings.set('t1', 80);
+
+      await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+      const action = await stored();
+      expect(action.verdict).toMatchObject({
+        verdict: 'worse',
+        actualDrop: null,
+        measuredNodeRatio: null,
+      });
+      expect(action.loadMeasured).toBeNull();
+    });
+
     it('announces the outcome of a finished move once, from the runner whose write ended it', async () => {
       await start();
 

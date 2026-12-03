@@ -340,10 +340,10 @@ export interface PlacementCarried {
 export interface PlacementVerdict {
   verdict: PlacementVerdictKind;
   projectedDrop: number;
-  actualDrop: number;
+  actualDrop: number | null;
   nodeRatioBefore: number;
   projectedNodeRatio: number;
-  measuredNodeRatio: number;
+  measuredNodeRatio: number | null;
   worse: PlacementWorseNode[];
   carried: PlacementCarried[];
   reason?: 'no_samples' | 'cluster_moved' | 'node_unlisted';

@@ -625,6 +625,8 @@ describe('verifyMove', () => {
         limit: settings.nodeCpuLimitUsecPerSecond,
       },
     ]);
+    expect(verdict.actualDrop).toBeNull();
+    expect(verdict.measuredNodeRatio).toBeNull();
   });
 
   it('is inconclusive with no samples', () => {
@@ -634,6 +636,8 @@ describe('verifyMove', () => {
     expect(verdict.reason).toBe('no_samples');
     expect(verdict.worse).toEqual([]);
     expect(verdict.windowMinutes).toBe(0);
+    expect(verdict.actualDrop).toBeNull();
+    expect(verdict.measuredNodeRatio).toBeNull();
   });
 
   it('judges a partial action on the projection of its finished steps only', () => {
