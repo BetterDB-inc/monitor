@@ -217,6 +217,26 @@ export class ConfigSetKind implements ActionKindHandler {
     return [];
   }
 
+  async inPlace(action: Action): Promise<boolean | null> {
+    const payload = action.payload as ConfigSetPayload;
+    let nodes: SlotMoveNode[];
+    try {
+      nodes = (await this.deps.cluster.readSlotMoves(action.connectionId)).nodes;
+    } catch {
+      return null;
+    }
+    const values = await Promise.all(
+      payload.nodes.map(async (entry) => {
+        const node = nodes.find((each) => each.id === entry.nodeId);
+        return node ? this.readValue(action.connectionId, node, payload.parameter) : null;
+      }),
+    );
+    if (values.some((value) => value === null)) return null;
+    return values.every(
+      (value, index) => value === this.targetOf(payload, payload.nodes[index].nodeId),
+    );
+  }
+
   private targetOf(payload: ConfigSetPayload, nodeId: string): string {
     return payload.targets?.[nodeId] ?? payload.target;
   }

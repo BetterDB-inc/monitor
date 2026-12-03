@@ -206,17 +206,23 @@ describe('ActionRunnerService', () => {
     expect(k.handlers[0].execute).toHaveBeenCalledTimes(1);
   });
 
-  it.each([
+  it.each<[string, boolean | null, string, string]>([
+    ['in place', true, 'succeeded', 'Finished after a restart; the change is in place.'],
     [
-      'in place',
-      [{ kind: 'stale' as const, detail: 'gone' }],
-      'succeeded',
-      'Finished after a restart; the change is in place.',
+      'not in place',
+      false,
+      'failed',
+      'Interrupted by a restart; the change is not fully in place.',
     ],
-    ['not in place', [], 'failed', 'Interrupted by a restart; the change is not fully in place.'],
+    [
+      'unreadable',
+      null,
+      'failed',
+      'Interrupted by a restart; could not confirm whether the change is in place.',
+    ],
   ])(
     'recovers a stale running action whose change is %s, sending nothing',
-    async (_name, blockers, state, message) => {
+    async (_name, inPlace, state, message) => {
       const k = await kit();
       const action = await approved(k);
       await k.storage.transitionAction(action.id, ['approved'], {
@@ -224,7 +230,7 @@ describe('ActionRunnerService', () => {
         startedAt: Date.now() - ACTION_RUNNING_STALE_MS - 1,
         result: { nodes: [node('done')], verified: false, warnings: [] },
       });
-      k.handlers[0].validate.mockResolvedValue(blockers);
+      k.handlers[0].inPlace.mockResolvedValue(inPlace);
       await runner(k).tick();
       expect(await k.storage.getAction(action.id)).toMatchObject({
         state,
@@ -235,6 +241,44 @@ describe('ActionRunnerService', () => {
       expect(activityNames(k)).toEqual([['action.end', 'system:actions']]);
     },
   );
+
+  it('does not call an interrupted run done when no command was recorded, even if the problem is gone', async () => {
+    const k = await kit();
+    const action = await approved(k);
+    await k.storage.transitionAction(action.id, ['approved'], {
+      state: 'running',
+      startedAt: Date.now() - ACTION_RUNNING_STALE_MS - 1,
+    });
+    k.handlers[0].inPlace.mockResolvedValue(true);
+    k.handlers[0].validate.mockResolvedValue([{ kind: 'stale', detail: 'moving again' }]);
+    await runner(k).tick();
+    expect(await k.storage.getAction(action.id)).toMatchObject({
+      state: 'failed',
+      message: 'Interrupted by a restart; no command is recorded as sent.',
+    });
+    expect(k.handlers[0].execute).not.toHaveBeenCalled();
+  });
+
+  it('fails an interrupted run when the check throws', async () => {
+    const k = await kit();
+    const action = await approved(k);
+    await k.storage.transitionAction(action.id, ['approved'], {
+      state: 'running',
+      startedAt: Date.now() - ACTION_RUNNING_STALE_MS - 1,
+      result: { nodes: [node('done')], verified: false, warnings: [] },
+    });
+    k.handlers[0].inPlace.mockRejectedValue(new Error('down'));
+    await runner(k).tick();
+    expect((await k.storage.getAction(action.id))?.state).toBe('failed');
+  });
+
+  it('runs an allowed action even when it was approved longer ago than the TTL', async () => {
+    const k = await kit();
+    const action = await approved(k, 'config:p', Date.now() - ACTION_APPROVED_TTL_MS - 60_000);
+    await runner(k).tick();
+    expect(k.handlers[0].execute).toHaveBeenCalledTimes(1);
+    expect((await k.storage.getAction(action.id))?.state).toBe('succeeded');
+  });
 
   it('does not recover a long run that is still noting node results', async () => {
     const k = await kit();
@@ -250,7 +294,7 @@ describe('ActionRunnerService', () => {
     });
     await runner(k).tick();
     expect((await k.storage.getAction(action.id))?.state).toBe('running');
-    expect(k.handlers[0].validate).not.toHaveBeenCalled();
+    expect(k.handlers[0].inPlace).not.toHaveBeenCalled();
   });
 
   it('appends a blocked gate only when the blockers change', async () => {

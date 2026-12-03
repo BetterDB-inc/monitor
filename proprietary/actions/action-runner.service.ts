@@ -39,6 +39,15 @@ function sameBlockers(last: ActionGateResult | undefined, gate: ActionGateResult
   );
 }
 
+const SENT_STATUSES: readonly ActionNodeResult['status'][] = ['done', 'maybe_sent', 'skipped'];
+
+function recoveryMessage(inPlace: boolean | null, sent: boolean): string {
+  if (!sent) return 'Interrupted by a restart; no command is recorded as sent.';
+  if (inPlace === true) return 'Finished after a restart; the change is in place.';
+  if (inPlace === false) return 'Interrupted by a restart; the change is not fully in place.';
+  return 'Interrupted by a restart; could not confirm whether the change is in place.';
+}
+
 function endMessage(result: ActionResult): string {
   if (result.verified) return 'Done and verified.';
   const failed = result.nodes.find((node) => node.status !== 'done' && node.status !== 'skipped');
@@ -110,13 +119,11 @@ export class ActionRunnerService implements OnModuleInit, OnModuleDestroy {
 
   private async recover(action: Action): Promise<void> {
     const handler = this.actions.handler(action.kind);
-    const blockers = handler ? await handler.validate(action).catch(() => null) : null;
-    const inPlace = blockers?.some((blocker) => blocker.kind === 'stale') === true;
+    const inPlace = handler ? await handler.inPlace(action).catch((): null => null) : null;
+    const sent = (action.result?.nodes ?? []).some((node) => SENT_STATUSES.includes(node.status));
     const ended = await this.storage.transitionAction(action.id, ['running'], {
-      state: inPlace ? 'succeeded' : 'failed',
-      message: inPlace
-        ? 'Finished after a restart; the change is in place.'
-        : 'Interrupted by a restart; the change is not fully in place.',
+      state: inPlace === true && sent ? 'succeeded' : 'failed',
+      message: recoveryMessage(inPlace, sent),
     });
     if (ended) await this.recordEnd(ended);
   }
@@ -124,15 +131,6 @@ export class ActionRunnerService implements OnModuleInit, OnModuleDestroy {
   private async tryRun(action: Action, now: number): Promise<boolean> {
     const handler = this.actions.handler(action.kind);
     if (!handler) return false;
-    if ((action.approvedAt ?? action.createdAt) < now - ACTION_APPROVED_TTL_MS) {
-      const last = action.gateDecisions[action.gateDecisions.length - 1];
-      const blocked = await this.storage.transitionAction(action.id, ['approved'], {
-        state: 'blocked',
-        message: last?.blockers[0]?.detail ?? 'It stayed blocked until it timed out.',
-      });
-      if (blocked) await this.recordEnd(blocked);
-      return false;
-    }
     const gate = await this.actions.gateFor(action, handler, { ignoreMode: true });
     const gateDecisions = [...action.gateDecisions, gate];
     if (!gate.allowed) {
@@ -144,6 +142,13 @@ export class ActionRunnerService implements OnModuleInit, OnModuleDestroy {
           message: stale.detail,
         });
         if (expired) await this.recordEnd(expired);
+      } else if ((action.approvedAt ?? action.createdAt) < now - ACTION_APPROVED_TTL_MS) {
+        const blocked = await this.storage.transitionAction(action.id, ['approved'], {
+          state: 'blocked',
+          gateDecisions,
+          message: gate.blockers[0]?.detail ?? 'It stayed blocked until it timed out.',
+        });
+        if (blocked) await this.recordEnd(blocked);
       } else if (!sameBlockers(action.gateDecisions[action.gateDecisions.length - 1], gate)) {
         await this.storage.transitionAction(action.id, ['approved'], {
           state: 'approved',

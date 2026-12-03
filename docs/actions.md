@@ -60,7 +60,7 @@ Slot moves keep their own policy, approvals and verification on the Cluster page
 
 - **Detects:** an atomic slot migration (Valkey 9.0+) that the [`slot_migration_stuck`](anomaly-detection.md#slot_migration_stuck) detector reports. Legacy `MIGRATING`/`IMPORTING` moves and Redis migrations are not handled. A migration that a slot move of BetterDB's own is running is left to that slot move.
 - **Sends:** `CLUSTER CANCELSLOTMIGRATIONS` to the source node of the migration, once.
-- **Stops it:** the migration is no longer running (the proposal expires), or another migration is running on the same node. `CLUSTER CANCELSLOTMIGRATIONS` cancels every migration of the node, so BetterDB only sends it when every migration there is one it proposed to cancel.
+- **Stops it:** the migration is no longer running (the proposal expires), or the node is also the source of another running migration. `CLUSTER CANCELSLOTMIGRATIONS` cancels every migration the node is the source of, so BetterDB only sends it when each of those is one it proposed to cancel. A migration that only imports into the node is not affected and does not stop the cancel.
 - **Verifies:** it reads the node's migrations once a second for up to 30 seconds and is done when the stuck jobs are gone.
 - **Revert:** none. Start the migration again if it is still wanted.
 - **Install flag:** `BETTERDB_SLOT_MIGRATION=true`.
@@ -92,9 +92,9 @@ Every approval, and every attempt to run an approved action, checks on fresh rea
 - that no slot move is proposed or running on those nodes;
 - for config changes, that `CLUSTER INFO` reports `cluster_state:ok` and every node of the cluster can be reached.
 
-A check that can't be read counts as failed. An approved action that stays blocked for 10 minutes ends **Blocked**. A proposal that nobody decides on within 7 days expires. A rejected proposal is not proposed again for 7 days, nor is a newer proposal that replaces it (for a stuck migration: the same node with any of the same jobs).
+A check that can't be read counts as failed. An approved action that is still blocked 10 minutes after its approval ends **Blocked**; one whose checks pass runs, however long it waited. A proposal that nobody decides on within 7 days expires. A rejected proposal is not proposed again for 7 days, nor is a newer proposal that replaces it (for a stuck migration: the same node with any of the same jobs).
 
-BetterDB never retries a command, and never runs two actions on the same node at once, across API instances that share a database. If an API instance stops in the middle of an action, another one finishes the record once the action has made no progress for 5 minutes, without sending anything: it checks whether the change is in place and ends the action **Done** or **Failed**.
+BetterDB never retries a command, and never runs two actions on the same node at once, across API instances that share a database. If an API instance stops in the middle of an action, another one finishes the record once the action has made no progress for 5 minutes, without sending anything. The action ends **Done** only when a command was recorded as sent and a fresh read shows the change in place: the stuck jobs are gone, or every node has the new value. Otherwise it ends **Failed**, including when the read fails or nothing was recorded as sent.
 
 ## Requirements
 

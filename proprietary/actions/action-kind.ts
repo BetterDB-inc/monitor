@@ -41,6 +41,8 @@ export interface ActionKindHandler {
   discover(connectionId: string): Promise<ActionDraft[]>;
   validate(action: Action): Promise<ActionBlocker[]>;
   execute(action: Action, context: ActionRunContext): Promise<ActionResult>;
+  // After an interrupted run: is the change in place now? null when that can't be read.
+  inPlace(action: Action): Promise<boolean | null>;
   revert(action: Action): ActionDraft | null;
   // True when a new draft is a newer version of an open proposal for the same problem.
   replaces?(existing: Action, draft: ActionDraft): boolean;

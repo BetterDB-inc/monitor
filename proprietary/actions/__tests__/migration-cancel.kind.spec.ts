@@ -194,10 +194,10 @@ describe('MigrationCancelKind', () => {
       ]);
     });
 
-    it('refuses when another migration runs on the source', async () => {
+    it('refuses when the source is also the source of another migration', async () => {
       const { kind } = setup({
         readSlotMoves: jest.fn().mockResolvedValue({
-          report: report([{ name: 'job-1' }, { name: 'job-x', source: 'n3', target: 'n1' }]),
+          report: report([{ name: 'job-1' }, { name: 'job-x', source: 'n1', target: 'n3' }]),
           nodes: [],
         }),
       });
@@ -207,11 +207,53 @@ describe('MigrationCancelKind', () => {
           kind: 'other_jobs',
           nodeId: 'n1',
           detail:
-            'CLUSTER CANCELSLOTMIGRATIONS stops every migration on this node, and 1 other migration(s) are running there.',
+            'CLUSTER CANCELSLOTMIGRATIONS stops every migration this node is the source of, and it is the source of 1 other running migration(s).',
         },
       ]);
     });
 
+    it('passes when another migration only imports into the source, since the cancel leaves it alone', async () => {
+      const { kind } = setup({
+        readSlotMoves: jest.fn().mockResolvedValue({
+          report: report([{ name: 'job-1' }, { name: 'job-x', source: 'n3', target: 'n1' }]),
+          nodes: [],
+        }),
+      });
+      expect(await kind.validate(migrationCancelAction())).toEqual([]);
+    });
+  });
+
+  describe('inPlace', () => {
+    it('is true once none of its jobs runs on the source, false while one does', async () => {
+      const gone = setup({
+        readSlotMoves: jest
+          .fn()
+          .mockResolvedValue({ report: report([{ name: 'job-1' }], ['job-1']), nodes: [] }),
+      });
+      expect(await gone.kind.inPlace(migrationCancelAction())).toBe(true);
+      const running = setup({
+        readSlotMoves: jest
+          .fn()
+          .mockResolvedValue({ report: report([{ name: 'job-1' }]), nodes: [] }),
+        isSlotMigrationStuck: jest.fn().mockReturnValue(false),
+      });
+      expect(await running.kind.inPlace(migrationCancelAction())).toBe(false);
+    });
+
+    it('is unknown when the read fails or does not cover the source', async () => {
+      const failing = setup({ readSlotMoves: jest.fn().mockRejectedValue(new Error('down')) });
+      expect(await failing.kind.inPlace(migrationCancelAction())).toBeNull();
+      const partial = setup({
+        readSlotMoves: jest.fn().mockResolvedValue({
+          report: { ...report([{ name: 'job-1' }]), jobsReadNodeIds: ['n2'] },
+          nodes: [],
+        }),
+      });
+      expect(await partial.kind.inPlace(migrationCancelAction())).toBeNull();
+    });
+  });
+
+  describe('validate, continued', () => {
     it('is unknown when the read fails or does not cover the source', async () => {
       const failing = setup({ readSlotMoves: jest.fn().mockRejectedValue(new Error('down')) });
       expect((await failing.kind.validate(migrationCancelAction()))[0].kind).toBe('unknown');
@@ -404,8 +446,19 @@ describe('MigrationCancelKind', () => {
       });
       const result = await kind.execute(migrationCancelAction(), context);
       expect(result.nodes[0]).toMatchObject({ status: 'not_sent' });
-      expect(result.nodes[0].message).toContain('1 other migration(s) started');
+      expect(result.nodes[0].message).toContain('became the source of 1 other migration(s)');
       expect(cluster.cancelSlotMigrations).not.toHaveBeenCalled();
+    });
+
+    it('still sends when a new migration only imports into the node', async () => {
+      const { kind, cluster, context } = setup();
+      cluster.readSlotMoves.mockResolvedValue({
+        report: report([{ name: 'job-new', source: 'n3', target: 'n1' }]),
+        nodes: [source],
+      });
+      const result = await kind.execute(migrationCancelAction(), context);
+      expect(result.nodes[0]).toMatchObject({ status: 'done' });
+      expect(cluster.cancelSlotMigrations).toHaveBeenCalledTimes(1);
     });
 
     it('replaces an open proposal for the same node when its stuck jobs change', () => {

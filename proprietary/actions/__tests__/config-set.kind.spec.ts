@@ -204,6 +204,21 @@ describe('ConfigSetKind', () => {
     });
   });
 
+  describe('inPlace', () => {
+    it('is true only when every node reads the target, whatever the hazard check says', async () => {
+      const fixed = setup({ values: { n1: 'yes', n2: 'yes', n3: 'yes' } });
+      expect(await fixed.kind.inPlace(fixed.action)).toBe(true);
+      const partial = setup({ values: { n1: 'yes' }, hazards: [] });
+      expect(await partial.kind.inPlace(partial.action)).toBe(false);
+    });
+
+    it('is unknown when the nodes cannot be listed', async () => {
+      const { kind, action, cluster } = setup();
+      cluster.readSlotMoves.mockRejectedValue(new Error('down'));
+      expect(await kind.inPlace(action)).toBeNull();
+    });
+  });
+
   describe('execute', () => {
     it('sets primaries first, then replicas, in node id order, skipping nodes at the target', async () => {
       const { kind, action, sent, notes, context } = setup({ values: { n2: 'yes' } });

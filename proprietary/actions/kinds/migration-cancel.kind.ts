@@ -75,13 +75,12 @@ export function jobNameOf(finding: SlotMigrationFinding): string | null {
     : null;
 }
 
-function inProgressOn(report: RunReport, nodeId: string): Set<string> {
+// CLUSTER CANCELSLOTMIGRATIONS only stops the migrations a node is the source of.
+function exportsOf(report: RunReport, nodeId: string): Set<string> {
   const finished = new Set(report.finishedJobs);
   return new Set(
     report.jobViews.flatMap((view) =>
-      view.jobName !== undefined &&
-      !finished.has(view.jobName) &&
-      (view.sourceNodeId === nodeId || view.targetNodeId === nodeId)
+      view.jobName !== undefined && !finished.has(view.jobName) && view.sourceNodeId === nodeId
         ? [view.jobName]
         : [],
     ),
@@ -236,7 +235,7 @@ export class MigrationCancelKind implements ActionKindHandler {
         },
       ];
     }
-    const running = inProgressOn(report, payload.sourceNodeId);
+    const running = exportsOf(report, payload.sourceNodeId);
     if (!payload.jobNames.some((name) => running.has(name))) {
       return [{ kind: 'stale', detail: 'The stuck migration is no longer running.' }];
     }
@@ -259,11 +258,23 @@ export class MigrationCancelKind implements ActionKindHandler {
         {
           kind: 'other_jobs',
           nodeId: payload.sourceNodeId,
-          detail: `CLUSTER CANCELSLOTMIGRATIONS stops every migration on this node, and ${others.length} other migration(s) are running there.`,
+          detail: `CLUSTER CANCELSLOTMIGRATIONS stops every migration this node is the source of, and it is the source of ${others.length} other running migration(s).`,
         },
       ];
     }
     return [];
+  }
+
+  async inPlace(action: Action): Promise<boolean | null> {
+    const payload = action.payload as MigrationCancelPayload;
+    try {
+      const { report } = await this.deps.cluster.readSlotMoves(action.connectionId);
+      if (!readCovers(report, payload.sourceNodeId)) return null;
+      const running = exportsOf(report, payload.sourceNodeId);
+      return !payload.jobNames.some((name) => running.has(name));
+    } catch {
+      return null;
+    }
   }
 
   async execute(action: Action, context: ActionRunContext): Promise<ActionResult> {
@@ -284,7 +295,7 @@ export class MigrationCancelKind implements ActionKindHandler {
       const read = await this.deps.cluster.readSlotMoves(action.connectionId);
       source = read.nodes.find((node) => node.id === payload.sourceNodeId);
       covered = readCovers(read.report, payload.sourceNodeId);
-      others = [...inProgressOn(read.report, payload.sourceNodeId)].filter(
+      others = [...exportsOf(read.report, payload.sourceNodeId)].filter(
         (name) => !payload.jobNames.includes(name),
       );
     } catch (err) {
@@ -314,7 +325,7 @@ export class MigrationCancelKind implements ActionKindHandler {
     if (others.length > 0) {
       const result = nodeResult(
         'not_sent',
-        `${others.length} other migration(s) started on this node, and CLUSTER CANCELSLOTMIGRATIONS would stop them too; nothing was sent.`,
+        `This node became the source of ${others.length} other migration(s), and CLUSTER CANCELSLOTMIGRATIONS would stop them too; nothing was sent.`,
       );
       await context.note(result);
       return { nodes: [result], verified: false, warnings: [] };
@@ -352,7 +363,7 @@ export class MigrationCancelKind implements ActionKindHandler {
       try {
         const { report } = await this.deps.cluster.readSlotMoves(connectionId);
         if (!readCovers(report, payload.sourceNodeId)) continue;
-        const running = inProgressOn(report, payload.sourceNodeId);
+        const running = exportsOf(report, payload.sourceNodeId);
         if (!payload.jobNames.some((name) => running.has(name))) return true;
         seen = false;
       } catch {

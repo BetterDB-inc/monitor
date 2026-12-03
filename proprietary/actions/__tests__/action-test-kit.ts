@@ -20,6 +20,7 @@ export type FakeHandler = ActionKindHandler & {
   discover: jest.Mock<Promise<ActionDraft[]>, [string]>;
   validate: jest.Mock<Promise<ActionBlocker[]>, [Action]>;
   execute: jest.Mock;
+  inPlace: jest.Mock<Promise<boolean | null>, [Action]>;
   revert: jest.Mock<ActionDraft | null, [Action]>;
 };
 
@@ -38,6 +39,7 @@ export function fakeHandler(
     discover: jest.fn().mockResolvedValue([]),
     validate: jest.fn().mockResolvedValue([]),
     execute: jest.fn().mockResolvedValue(result),
+    inPlace: jest.fn().mockResolvedValue(false),
     revert: jest.fn().mockReturnValue(null),
     ...overrides,
   } as FakeHandler;
