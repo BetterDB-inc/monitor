@@ -446,7 +446,7 @@ function runRollback(
   linked: PlacementAction['state'] | undefined,
 ): RebalanceRunRollback | undefined {
   if (linked !== undefined && PLACEMENT_OPEN_STATES.includes(linked)) return 'running';
-  return RUN_ROLLBACK[action.state] ?? (linked === undefined ? undefined : RUN_ROLLBACK[linked]);
+  return (linked === undefined ? undefined : RUN_ROLLBACK[linked]) ?? RUN_ROLLBACK[action.state];
 }
 
 export function actionRunView(

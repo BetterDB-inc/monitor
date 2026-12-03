@@ -846,6 +846,22 @@ describe('actionRunView', () => {
     expect(view).toMatchObject({ state: run, rollback, verdict: 'worse' });
   });
 
+  it('shows the rollback of a blocked move as done once its linked rollback moved it back', () => {
+    const done = steps().map((each) => ({ ...each, state: 'done' as const }));
+    const view = actionRunView(
+      action({
+        state: 'rollback_blocked',
+        verdict: { verdict: 'worse', worse: [] },
+        verifiedAt: NOW,
+        rolledBackBy: 'r2',
+      }),
+      done,
+      'rolled_back',
+    );
+
+    expect(view.rollback).toBe('done');
+  });
+
   it('leaves out the rollback of a move that was not rolled back', () => {
     expect(actionRunView(action({ state: 'succeeded' }), steps()).rollback).toBeUndefined();
   });
