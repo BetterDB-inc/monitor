@@ -153,6 +153,7 @@ import type {
   PlacementPolicy,
   PlacementAutoOptIn,
   PlacementModeWrite,
+  PlacementModeSaved,
   PlacementSettingsWrite,
   PlacementPauseWrite,
   PlacementAction,
@@ -1533,7 +1534,7 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     );
   }
 
-  async savePlacementMode(write: PlacementModeWrite): Promise<PlacementPolicy> {
+  async savePlacementMode(write: PlacementModeWrite): Promise<PlacementModeSaved> {
     const current = this.placementPolicies.get(write.connectionId);
     const policy: PlacementPolicy = {
       connectionId: write.connectionId,
@@ -1545,7 +1546,7 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       ...optInOf(write.autoOptIn === undefined ? current?.autoOptIn : write.autoOptIn),
     };
     this.placementPolicies.set(write.connectionId, policy);
-    return structuredClone(policy);
+    return { policy: structuredClone(policy), replacedMode: current?.mode ?? null };
   }
 
   async savePlacementSettings(

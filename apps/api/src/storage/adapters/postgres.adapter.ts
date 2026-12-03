@@ -64,6 +64,7 @@ import type {
   PlacementPolicy,
   PlacementAutoOptIn,
   PlacementModeWrite,
+  PlacementModeSaved,
   PlacementSettingsWrite,
   PlacementPauseWrite,
   KvCacheEngineSample,
@@ -4889,25 +4890,38 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     };
   }
 
-  async savePlacementMode(write: PlacementModeWrite): Promise<PlacementPolicy> {
-    if (!this.pool) throw new Error('Database not initialized');
-    const result = await this.pool.query(
-      `INSERT INTO placement_policies (connection_id, mode, updated_at, auto_opt_in)
-       VALUES ($1, $2, $3, $4)
-       ON CONFLICT (connection_id) DO UPDATE SET
-         mode = EXCLUDED.mode,
-         updated_at = EXCLUDED.updated_at,
-         auto_opt_in = CASE WHEN $5 THEN EXCLUDED.auto_opt_in ELSE placement_policies.auto_opt_in END
-       RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in`,
-      [
-        write.connectionId,
-        write.mode,
-        write.updatedAt,
-        write.autoOptIn ? JSON.stringify(write.autoOptIn) : null,
-        write.autoOptIn !== undefined,
-      ],
-    );
-    return this.placementPolicyFromRow(result.rows[0]);
+  async savePlacementMode(write: PlacementModeWrite): Promise<PlacementModeSaved> {
+    return this.inTransaction(async (client) => {
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext('betterdb.placement-mode:' || current_schema() || ':' || $1))`,
+        [write.connectionId],
+      );
+      const replaced = await client.query(
+        `SELECT connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in
+         FROM placement_policies WHERE connection_id = $1 FOR UPDATE`,
+        [write.connectionId],
+      );
+      const result = await client.query(
+        `INSERT INTO placement_policies (connection_id, mode, updated_at, auto_opt_in)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (connection_id) DO UPDATE SET
+           mode = EXCLUDED.mode,
+           updated_at = EXCLUDED.updated_at,
+           auto_opt_in = CASE WHEN $5 THEN EXCLUDED.auto_opt_in ELSE placement_policies.auto_opt_in END
+         RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in`,
+        [
+          write.connectionId,
+          write.mode,
+          write.updatedAt,
+          write.autoOptIn ? JSON.stringify(write.autoOptIn) : null,
+          write.autoOptIn !== undefined,
+        ],
+      );
+      return {
+        policy: this.placementPolicyFromRow(result.rows[0]),
+        replacedMode: replaced.rows[0] ? this.placementPolicyFromRow(replaced.rows[0]).mode : null,
+      };
+    });
   }
 
   async savePlacementSettings(
