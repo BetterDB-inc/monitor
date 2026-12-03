@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import {
   DEFAULT_PLACEMENT_SETTINGS,
+  PLACEMENT_MODE_CHANGE_REASONS,
   PLACEMENT_RESOLVE_RATIO_CAP,
   defaultPlacementSettings,
   type PlacementAutoDrop,
@@ -204,16 +205,6 @@ export function readStoredAutoOptIn(stored: unknown): PlacementAutoOptIn | null 
   return { userId, email, at, policyVersion, host, port };
 }
 
-const DROP_REASONS: readonly PlacementModeChangeReason[] = [
-  'admin',
-  'host_changed',
-  'unsupported',
-  'circuit_breaker',
-  'policy_loosened',
-  'paused',
-  'foreign_job',
-];
-
 export function readStoredAutoDrop(stored: unknown): PlacementAutoDrop | null {
   let parsed: unknown = stored;
   if (typeof stored === 'string') {
@@ -225,7 +216,7 @@ export function readStoredAutoDrop(stored: unknown): PlacementAutoDrop | null {
   }
   const value = parsed as Partial<PlacementAutoDrop> | null;
   if (
-    !DROP_REASONS.includes(value?.reason as PlacementModeChangeReason) ||
+    !PLACEMENT_MODE_CHANGE_REASONS.includes(value?.reason as PlacementModeChangeReason) ||
     typeof value?.detail !== 'string' ||
     typeof value.at !== 'number'
   ) {

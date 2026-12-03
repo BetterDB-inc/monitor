@@ -78,7 +78,7 @@ import type {
 } from './placement-runner';
 import { PLACEMENT_HTTP_STATUS } from './placement-http';
 import { PlacementProposer } from './placement-proposer';
-import { autoDropReason, type AutoDrop } from './placement-auto';
+import { PLACEMENT_BREAKER_WINDOW_MS, autoDropReason, type AutoDrop } from './placement-auto';
 import { SYSTEM_MODE_CHANGE_ACTOR, SYSTEM_PLACEMENT_ACTOR } from './placement-actor';
 import {
   isAclRefusal,
@@ -1295,7 +1295,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
 
   private async readRecentActions(seedId: string, now: number): Promise<PlacementAction[] | null> {
     const actions = new Map<string, PlacementAction>();
-    const since = now - PLACEMENT_QUARANTINE_MS;
+    const since = now - Math.max(PLACEMENT_QUARANTINE_MS, PLACEMENT_BREAKER_WINDOW_MS);
     try {
       for (const params of [{ from: since }, { verifiedFrom: since }]) {
         let cursor: string | undefined;
