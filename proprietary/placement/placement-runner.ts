@@ -1366,6 +1366,12 @@ export class PlacementRunner implements SlotMoveFollower {
     }
   }
 
+  private async unlinkedRollback(action: PlacementAction): Promise<boolean> {
+    if (action.kind !== 'rollback' || action.rollbackOf === null) return false;
+    const original = await this.store.getPlacementAction(action.rollbackOf);
+    return original !== null && original.action.rolledBackBy !== action.id;
+  }
+
   private async endQuietly(entry: Entry, message: string): Promise<void> {
     try {
       const left = await this.cancelPlanned(entry, NOT_SENT.rollback_failed);
@@ -2044,6 +2050,10 @@ export class PlacementRunner implements SlotMoveFollower {
     state: 'aborted' | 'expired',
     message: string,
   ): Promise<Entry> {
+    if (await this.unlinkedRollback(entry.action)) {
+      await this.endQuietly(entry, ROLLBACK_UNLINKED);
+      return this.reread(entry);
+    }
     const final = rollsBack(entry.action) ? ROLLBACK_END[state] : state;
     const ended = await this.store.transitionPlacementAction(entry.action.id, ['approved'], {
       state: final,

@@ -5970,6 +5970,31 @@ describe('PlacementRunner', () => {
         expect(await stored()).toMatchObject({ state: 'succeeded', rolledBackBy: null });
       });
 
+      it('ends an unlinked rollback quietly when ending it failed during a storage outage', async () => {
+        await passed();
+        const transition = store.transitionPlacementAction.bind(store);
+        let outage = true;
+        jest.spyOn(store, 'transitionPlacementAction').mockImplementation(async (...args) => {
+          if (outage && (args[0] === 'action-1' || args[0] === 'action-2')) {
+            throw new Error('storage is gone');
+          }
+          return transition(...args);
+        });
+        const announced = port.outcomes.length;
+
+        await expect(one.rollbackAction('action-1', ACTOR, 'ui')).rejects.toThrow('storage is gone');
+        expect((await rollback()).action.state).toBe('approved');
+        outage = false;
+        warnings.length = 0;
+        now += PLACEMENT_STEP_BLOCKED_MS + MINUTE;
+        await one.tick();
+
+        expect((await rollback()).action.state).toBe('rollback_failed');
+        expect(port.outcomes.length).toBe(announced);
+        expect(warnings.filter((each) => each.includes('action-2'))).toEqual([]);
+        expect(await stored()).toMatchObject({ state: 'succeeded', rolledBackBy: null });
+      });
+
       it('sends the rollback approved by the admin and links it from the original', async () => {
         await passed();
         const sent = port.sends.length;
