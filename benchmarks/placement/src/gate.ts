@@ -55,6 +55,8 @@ export interface GateWorld {
   /** `INFO memory` by node id; null is a read that failed. A node not in it has no limit. */
   memory: Map<string, PlacementNodeMemory | null>;
   moveBytes: number;
+  /** Judge a whole plan, which sends `moveBytes` for the size check but no bytes per target. */
+  wholePlan: boolean;
 }
 
 const NO_LIMIT: PlacementNodeMemory = { usedBytes: 0, maxBytes: 0, policy: 'noeviction' };
@@ -76,6 +78,7 @@ export function quietWorld(): GateWorld {
     firedAt: GATE_FIRED_AT,
     memory: new Map(),
     moveBytes: 0,
+    wholePlan: false,
   };
 }
 
@@ -159,6 +162,7 @@ export async function judgeGate(
       targetShardIds: ['t1'],
       moveCount: 1,
       moveBytes: world.moveBytes,
+      incomingBytes: world.wholePlan ? undefined : { t1: world.moveBytes },
       sourceTriggerFiredAt: world.firedAt,
       quarantinedShardIds: [],
       churnSlots: null,

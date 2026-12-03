@@ -125,6 +125,7 @@ function facts(
     targetShardIds: ['t1'],
     moveCount: 1,
     moveBytes: 512 * MIB,
+    incomingBytes: { t1: 512 * MIB },
     sourceTriggerFiredAt: NOW - 10 * 60_000,
     quarantinedShardIds: [],
     churnSlots: null,
@@ -214,7 +215,7 @@ describe('placementGate target memory', () => {
   it('rounds the share down, so a step that fits never reads as 100%', () => {
     // 99.6% after the move.
     const result = gate(
-      facts({ t1: { usedBytes: 9_960 - 512, maxBytes: 10_000 } }, { moveBytes: 512 }),
+      facts({ t1: { usedBytes: 9_960 - 512, maxBytes: 10_000 } }, { incomingBytes: { t1: 512 } }),
     );
     expect(result.allowed).toBe(true);
     expect(result.warnings[0].detail).toContain('would be at 99% of');
@@ -266,8 +267,15 @@ describe('placementGate target memory', () => {
   });
 
   it('counts no bytes for a whole plan, and adds no warning next to the planner one', () => {
-    // A plan passes no bytes; 3.5 GiB used is past the 80% share, but only the planner warns about it.
-    const plan = { targetShardIds: ['t1', 'u1'], moveCount: 2, moveBytes: 0 };
+    // A plan sends no incomingBytes. Its moveBytes (a proposal sends one step's
+    // estimate there, for the size check) is not added to any target. 3.5 GiB used
+    // is past the 80% share, but only the planner warns about it.
+    const plan = {
+      targetShardIds: ['t1', 'u1'],
+      moveCount: 2,
+      moveBytes: 512 * MIB,
+      incomingBytes: undefined,
+    };
 
     expect(gate(facts({ t1: held(3.5 * GIB, 'noeviction') }, plan))).toEqual({
       allowed: true,
@@ -283,6 +291,40 @@ describe('placementGate target memory', () => {
         nodeId: 't1',
         detail: '10.0.0.3:7000 would go past its maxmemory: 4198 MiB used, over 4096 MiB.',
       }),
+    ]);
+  });
+
+  it('warns, without holding, for an allkeys target a whole plan finds already past maxmemory', () => {
+    const plan = { targetShardIds: ['t1', 'u1'], moveCount: 2, incomingBytes: undefined };
+    const result = gate(facts({ t1: held(4.1 * GIB, 'allkeys-lru') }, plan));
+
+    expect(result.allowed).toBe(true);
+    expect(result.warnings).toEqual([
+      expect.objectContaining({
+        kind: 'target_memory',
+        nodeId: 't1',
+        detail: expect.stringContaining('evict keys under allkeys-lru'),
+      }),
+    ]);
+  });
+
+  it('counts for each target only the bytes it receives', () => {
+    // t1 is at 3.75 GiB; the 512 MiB go to u1, so t1 is under its limit and the 80% share.
+    const result = gate(
+      facts(
+        { t1: held(3.75 * GIB, 'noeviction') },
+        { targetShardIds: ['t1', 'u1'], moveCount: 2, incomingBytes: { u1: 512 * MIB } },
+      ),
+    );
+    expect(result.blockers).toEqual([]);
+    expect(result.warnings.filter((each) => each.nodeId === 't1')).toEqual([]);
+  });
+
+  it('holds the step as unknown, rather than throwing, when no memory map was sent at all', () => {
+    const built = facts({});
+    delete (built as Partial<PlacementGateFacts>).memory;
+    expect(gate(built).blockers).toEqual([
+      expect.objectContaining({ kind: 'unknown', scope: 'target', nodeId: 't1' }),
     ]);
   });
 
@@ -461,6 +503,7 @@ describe('a slot move whose targets fill up', () => {
         targetShardIds: [step.targetNodeId],
         moveCount: 1,
         moveBytes: step.bytesEstimated,
+        incomingBytes: { [step.targetNodeId]: step.bytesEstimated },
         sourceTriggerFiredAt: null,
         quarantinedShardIds: [],
         churnSlots: null,

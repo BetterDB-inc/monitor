@@ -2344,13 +2344,23 @@ describe('PlacementService in Approve mode', () => {
 
   async function propose(
     storage: Awaited<ReturnType<typeof setup>>['storage'],
-    { id = 'p1', connectionId = 'seed', createdAt = Date.now() } = {},
+    {
+      id = 'p1',
+      connectionId = 'seed',
+      createdAt = Date.now(),
+      targets = moves,
+    }: {
+      id?: string;
+      connectionId?: string;
+      createdAt?: number;
+      targets?: typeof moves;
+    } = {},
   ): Promise<PlacementAction> {
-    const plan = proposalPlan();
+    const plan = proposalPlan(targets);
     const action: PlacementAction = {
       id,
       connectionId,
-      clusterNodes: ['a', 'b'],
+      clusterNodes: ['a', ...targets.map((move) => move.targetShardId)],
       kind: 'spread',
       state: 'proposed',
       modeAtCreation: 'approve',
@@ -2789,6 +2799,50 @@ describe('PlacementService in Approve mode', () => {
 
     expect((await t.service.listActions('seed', {})).items[0].gate).toEqual(blocked);
     expect((await t.service.getAction('seed', 'p1'))?.action.gate).toEqual(blocked);
+  });
+
+  it('adds no step bytes to a target in the memory check of a proposal it shows', async () => {
+    const t = await approving();
+    // Two targets, 1000 bytes per step. b has 9500 of 10 000 bytes: room for b's own
+    // step only if no other step's bytes are counted against it.
+    await propose(t.storage, {
+      id: 'p1',
+      targets: [
+        { targetShardId: 'b', ranges: [[0, 10]] },
+        { targetShardId: 'c', ranges: [[11, 20]] },
+      ],
+    });
+    const facts = healthyNodes();
+    facts.memory.b = { usedBytes: 9_500, maxBytes: 10_000, policy: 'noeviction' };
+    t.anomaly.readPlacementNodeFacts.mockResolvedValue(facts);
+
+    const shown = (await t.service.listActions('seed', {})).items[0].gate;
+
+    expect(shown?.allowed).toBe(true);
+    expect([...(shown?.blockers ?? []), ...(shown?.warnings ?? [])]).not.toContainEqual(
+      expect.objectContaining({ kind: 'target_memory' }),
+    );
+  });
+
+  it('counts a step bytes against its own target in the step gate', async () => {
+    const { anomaly, runner, storage } = await setup();
+    await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+    const [gate] = runner.setGate.mock.calls[0] as unknown as [PlacementStepGate];
+    const facts = healthyNodes();
+    facts.memory.b = { usedBytes: 9_500, maxBytes: 10_000, policy: 'noeviction' };
+    anomaly.readPlacementNodeFacts.mockResolvedValue(facts);
+    const action = { id: 'action-1', connectionId: 'seed', modeAtCreation: 'approve' };
+    const step = {
+      sourceNodeId: 'a',
+      targetNodeId: 'b',
+      ranges: [[0, 2]],
+      bytesEstimated: 1_000,
+    } as PlacementStep;
+
+    await expect(gate(action as PlacementAction, step)).resolves.toMatchObject({
+      allowed: false,
+      blockers: [expect.objectContaining({ kind: 'target_memory', nodeId: 'b' })],
+    });
   });
 
   it('runs the safety checks again on approval instead of reusing the listed ones', async () => {

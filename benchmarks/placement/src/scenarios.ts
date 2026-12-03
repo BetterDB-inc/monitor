@@ -765,6 +765,14 @@ export async function runB4TargetMemory(): Promise<ScenarioResult> {
         (gate) => gate.allowed && !warns(gate),
       ],
       [
+        'a whole plan adds no step bytes to a target, as a proposal shows it',
+        (world) => {
+          used('t1', 950, 1000, 100)(world);
+          world.wholePlan = true;
+        },
+        (gate) => gate.allowed && !warns(gate),
+      ],
+      [
         'a target primary whose memory could not be read holds the move as unknown',
         (world) => world.memory.set('t1', null),
         (gate) => blocks(gate.blockers, 'unknown', 'target', 't1'),

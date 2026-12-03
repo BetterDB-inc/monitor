@@ -182,6 +182,8 @@ export interface PlacementGateSubject {
   targetShardIds: readonly string[];
   moveCount: number;
   moveBytes?: number;
+  /** Bytes each target receives, for the memory check. A step sets it; a plan does not. */
+  incomingBytes?: Readonly<Record<string, number>>;
   moves?: readonly ConfirmedMove[];
 }
 
@@ -284,6 +286,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
             targetShardIds: [step.targetNodeId],
             moveCount: 1,
             moveBytes: step.bytesEstimated,
+            incomingBytes: { [step.targetNodeId]: step.bytesEstimated },
             moves: [{ targetShardId: step.targetNodeId, ranges: step.ranges }],
           },
           action.kind === 'rollback'
@@ -1037,6 +1040,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
         targetShardIds: [...subject.targetShardIds],
         moveCount: subject.moveCount,
         moveBytes: subject.moveBytes ?? 0,
+        ...(subject.incomingBytes ? { incomingBytes: { ...subject.incomingBytes } } : {}),
         sourceTriggerFiredAt:
           options.sourceTriggerFiredAt !== undefined
             ? options.sourceTriggerFiredAt

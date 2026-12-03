@@ -65,6 +65,7 @@ type PlacementGateContext = Pick<
   | 'targetShardIds'
   | 'moveCount'
   | 'moveBytes'
+  | 'incomingBytes'
   | 'sourceTriggerFiredAt'
   | 'quarantinedShardIds'
   | 'churnSlots'

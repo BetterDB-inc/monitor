@@ -106,11 +106,15 @@ export interface PlacementGateFacts {
   sourceShardId: string;
   targetShardIds: string[];
   moveCount: number;
-  /**
-   * Estimated bytes of a step, which has one target. A whole plan passes 0: its
-   * bytes are not split per target, so the memory check counts none for it.
-   */
+  /** Estimated bytes of the move, for the size and hourly byte checks. */
   moveBytes: number;
+  /**
+   * Estimated bytes each target receives, by target shard id, for the memory
+   * check. Only a step sets it. A whole plan leaves it out, as its bytes are not
+   * split per target (a proposal's `moveBytes` is one step's estimate, for the
+   * size check), so the memory check counts none for it.
+   */
+  incomingBytes?: Record<string, number>;
   sourceTriggerFiredAt: number | null;
   quarantinedShardIds: string[];
   churnSlots: { cooldown: number; noReturn: number } | null;
@@ -307,17 +311,19 @@ export function placementGate(
   // The planner warns `target_memory` once, when it makes the plan. A run sends its
   // steps minutes apart, and the estimate of the earlier ones can be wrong (big
   // keys), so each step, the first one included, reads the target primary's memory
-  // again. A whole plan counts no bytes (`moveBytes` 0), so it only waits for a
-  // target already past maxmemory, and adds no warning next to the planner's.
+  // again, with the bytes that target receives (`incomingBytes`). A whole plan
+  // counts none, so it only judges a target already past maxmemory, and adds no
+  // 80% warning next to the planner's.
   const judgeTargetMemory = (primary: PlacementGateNode, shardId: string) => {
     if (purpose === 'rollback') return;
-    const memory = facts.memory[shardId];
+    // `?.`: a caller that sends no memory map at all is held as unknown, not thrown on.
+    const memory = facts.memory?.[shardId];
     if (!memory) {
       raise('unknown', 'target', `Could not read INFO memory on ${primary.address}.`, shardId);
       return;
     }
     if (memory.maxBytes <= 0) return;
-    const incoming = Math.max(0, facts.moveBytes);
+    const incoming = Math.max(0, facts.incomingBytes?.[shardId] ?? 0);
     const after = memory.usedBytes + incoming;
     const moving = incoming > 0 ? ` and about ${sizeText(incoming)} moving in` : '';
     const counts = `${sizeText(memory.usedBytes)} used${moving}, over ${sizeText(memory.maxBytes)}`;
