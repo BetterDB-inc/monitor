@@ -1300,7 +1300,7 @@ describe('PlacementService', () => {
           from: 'auto',
           to: 'approve',
           reason: 'policy_loosened',
-          actor: { via: 'system', userId: 'system:placement', email: 'placement-autopilot' },
+          actor: { via: 'system', userId: 'system:placement', email: null },
           detail: 'The saved policy loosens maxMigrationsPerHour.',
         }),
       );

@@ -79,7 +79,7 @@ import type {
 import { PLACEMENT_HTTP_STATUS } from './placement-http';
 import { PlacementProposer } from './placement-proposer';
 import { autoDropReason, type AutoDrop } from './placement-auto';
-import { SYSTEM_PLACEMENT_ACTOR } from './placement-actor';
+import { SYSTEM_MODE_CHANGE_ACTOR, SYSTEM_PLACEMENT_ACTOR } from './placement-actor';
 import {
   isAclRefusal,
   judgePlacementSupport,
@@ -453,11 +453,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       from: 'auto',
       to: 'approve',
       reason: drop.reason,
-      actor: {
-        via: SYSTEM_PLACEMENT_ACTOR.via,
-        userId: SYSTEM_PLACEMENT_ACTOR.userId,
-        email: SYSTEM_PLACEMENT_ACTOR.email,
-      },
+      actor: SYSTEM_MODE_CHANGE_ACTOR,
       detail: drop.detail,
     });
     return saved;

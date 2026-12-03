@@ -1,12 +1,19 @@
 import type { WorkspaceConfig } from '@app/auth/workspace-config';
 import type { RequestWithActor } from '@app/auth/guards/actor.guard';
 import type { ActivityActor } from '@app/activity/activity.service';
+import type { PlacementModeChangedData } from '@betterdb/shared';
 
 export const SYSTEM_PLACEMENT_ACTOR: ActivityActor = {
   userId: 'system:placement',
   email: 'placement-autopilot',
   via: 'system',
   tokenId: null,
+};
+
+export const SYSTEM_MODE_CHANGE_ACTOR: PlacementModeChangedData['actor'] = {
+  via: SYSTEM_PLACEMENT_ACTOR.via,
+  userId: SYSTEM_PLACEMENT_ACTOR.userId,
+  email: null,
 };
 
 export const ANONYMOUS_PLACEMENT_ACTOR: ActivityActor = {
