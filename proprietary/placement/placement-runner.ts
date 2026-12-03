@@ -2988,7 +2988,8 @@ export class PlacementRunner implements SlotMoveFollower {
         if (read.action.state === 'proposed') {
           await this.expireProposal(action.id, CONNECTION_REMOVED);
         } else if (read.action.state === 'approved') {
-          await this.endUnstarted(this.remember(read), 'expired', CONNECTION_REMOVED);
+          const ending = read.action.kind === 'rollback' ? 'aborted' : 'expired';
+          await this.endUnstarted(this.remember(read), ending, CONNECTION_REMOVED);
         } else if (read.action.state === 'rolling_back') {
           await this.endRemovedRollingBack(this.remember(read));
         } else await this.end(this.remember(read), 'failed', CONNECTION_REMOVED);

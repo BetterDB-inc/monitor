@@ -5696,6 +5696,28 @@ describe('PlacementRunner', () => {
         expect(debugs).toEqual([]);
       });
 
+      it('ends a rollback still waiting on the safety checks as failed when the connection is removed', async () => {
+        await start();
+        ownedBySrc([[20, 100]]);
+        port.pings.set('t1', 80);
+        one.setGate(async () => SLOW_GATE);
+        await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+        expect((await rollback()).action.state).toBe('approved');
+        port.outcomes = [];
+
+        await one.connectionRemoved('seed');
+
+        expect((await rollback()).action).toMatchObject({
+          state: 'rollback_failed',
+          message: 'The connection was removed while this action was open.',
+        });
+        expect((await stored()).state).toBe('rollback_failed');
+        expect(port.outcomes).toEqual([
+          { id: 'action-2', state: 'rollback_failed' },
+          { id: 'action-1', state: 'rollback_failed', rollback: 'action-2' },
+        ]);
+      });
+
       it('stores a rollback that moved nothing when the connection is removed before it was stored', async () => {
         const create = store.createPlacementAction.bind(store);
         jest.spyOn(store, 'createPlacementAction').mockImplementation(async (action, steps) => {
