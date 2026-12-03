@@ -2217,22 +2217,25 @@ export class PlacementRunner implements SlotMoveFollower {
       limit: 100,
       startedOnly: true,
     });
-    const kept = page.items.filter(
+    const recent = (endedAt: number | null) =>
+      endedAt === null || now - endedAt < REBALANCE_RUN_KEPT_MS;
+    const started = page.items.filter(
       (action) =>
         action.kind === 'spread' &&
         action.startedAt !== null &&
-        (action.endedAt === null || now - action.endedAt < REBALANCE_RUN_KEPT_MS),
+        (recent(action.endedAt) || action.rolledBackBy !== null),
     );
     const views: RebalanceRunView[] = [];
-    for (const action of kept) {
-      const entry =
-        this.cache.get(seedId)?.get(action.id) ?? (await this.store.getPlacementAction(action.id));
-      if (!entry) continue;
+    for (const action of started) {
       const [settled] = await this.settledRollbacks([action]);
       const linked =
         settled.rolledBackBy === null
           ? null
           : await this.store.getPlacementAction(settled.rolledBackBy);
+      if (!recent(settled.endedAt) && (!linked || !recent(linked.action.endedAt))) continue;
+      const entry =
+        this.cache.get(seedId)?.get(action.id) ?? (await this.store.getPlacementAction(action.id));
+      if (!entry) continue;
       views.push(actionRunView(settled, entry.steps, linked?.action.state));
     }
     return views.sort((a, b) => b.startedAt - a.startedAt);

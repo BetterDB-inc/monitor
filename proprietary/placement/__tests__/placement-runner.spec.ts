@@ -6071,6 +6071,30 @@ describe('PlacementRunner', () => {
         expect(done).toMatchObject({ state: 'succeeded', rollback: 'done', verdict: 'pass' });
       });
 
+      it('shows a rollback by hand made over an hour after the move until an hour after it ends', async () => {
+        const wall = jest.spyOn(Date, 'now').mockImplementation(() => now);
+        try {
+          await passed();
+          now += 2 * 60 * MINUTE;
+          expect(await one.followRuns('seed-a')).toEqual([]);
+          await one.rollbackAction('action-1', ACTOR, 'ui');
+
+          const [moving] = await one.followRuns('seed-a');
+          expect(moving).toMatchObject({ state: 'rolling_back', rollback: 'running' });
+
+          await finishRollback();
+
+          const [done] = await one.followRuns('seed-a');
+          expect(done).toMatchObject({ state: 'succeeded', rollback: 'done', verdict: 'pass' });
+          now += 59 * MINUTE;
+          expect(await one.followRuns('seed-a')).toHaveLength(1);
+          now += 2 * MINUTE;
+          expect(await one.followRuns('seed-a')).toEqual([]);
+        } finally {
+          wall.mockRestore();
+        }
+      });
+
       it('refuses to cancel a move whose rollback by hand is running and leaves the rollback running', async () => {
         await passed();
         await one.rollbackAction('action-1', ACTOR, 'ui');
