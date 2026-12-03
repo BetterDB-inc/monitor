@@ -24,6 +24,7 @@ interface Bucket {
 
 interface ShardTrack {
   buckets: Bucket[];
+  startedAt: number;
   lastAt: number;
   firedAt: number | null;
   read: PlacementTriggerRead;
@@ -40,6 +41,7 @@ const NO_HISTORY: PlacementTriggerRead = {
   coveredMs: 0,
   firedAt: null,
   warmUntil: null,
+  autoWarmUntil: null,
 };
 
 function sameSettings(a: TriggerSettings, b: TriggerSettings): boolean {
@@ -145,7 +147,13 @@ export class PlacementTriggers {
       if (shard.sustainReset) shardTrack = undefined;
       if (shardTrack && sample.timestamp <= shardTrack.lastAt) continue;
       if (!shardTrack) {
-        shardTrack = { buckets: [], lastAt: sample.timestamp, firedAt: null, read: NO_HISTORY };
+        shardTrack = {
+          buckets: [],
+          startedAt: sample.timestamp,
+          lastAt: sample.timestamp,
+          firedAt: null,
+          read: NO_HISTORY,
+        };
         shards.set(shard.nodeId, shardTrack);
       }
       const weight = Math.min(sample.timestamp - shardTrack.lastAt, staleMs);
@@ -158,7 +166,17 @@ export class PlacementTriggers {
       prune(shardTrack.buckets, windowStart);
       const read = evaluate(shardTrack.buckets, settings, sample.timestamp);
       shardTrack.firedAt = read.state === 'over' ? (shardTrack.firedAt ?? sample.timestamp) : null;
-      shardTrack.read = { ...read, firedAt: shardTrack.firedAt };
+      const autoWarmAt = shardTrack.startedAt + sustainMs;
+      shardTrack.read = {
+        ...read,
+        firedAt: shardTrack.firedAt,
+        autoWarmUntil:
+          read.warmUntil !== null
+            ? Math.max(read.warmUntil, autoWarmAt)
+            : autoWarmAt > sample.timestamp
+              ? autoWarmAt
+              : null,
+      };
     }
     for (const [shardId, shardTrack] of [...shards]) {
       if (!present.has(shardId) && sample.timestamp - shardTrack.lastAt > sustainMs) {
@@ -171,7 +189,13 @@ export class PlacementTriggers {
     const shardTrack = this.tracks.get(seedId)?.shards.get(shardId);
     if (!shardTrack) return NO_HISTORY;
     if (now - shardTrack.lastAt > staleMs) {
-      return { ...shardTrack.read, state: 'short_history', firedAt: null, warmUntil: null };
+      return {
+        ...shardTrack.read,
+        state: 'short_history',
+        firedAt: null,
+        warmUntil: null,
+        autoWarmUntil: null,
+      };
     }
     return shardTrack.read;
   }

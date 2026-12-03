@@ -67,6 +67,7 @@ describe('PlacementTriggers', () => {
       coveredMs: 30 * MINUTE,
       firedAt: 24 * MINUTE,
       warmUntil: null,
+      autoWarmUntil: null,
     });
     expect(triggers.read('seed', 'b', now, STALE_MS)).toMatchObject({
       state: 'under',
@@ -108,6 +109,35 @@ describe('PlacementTriggers', () => {
       coveredMs: 0,
       firedAt: null,
       warmUntil: null,
+      autoWarmUntil: null,
+    });
+  });
+
+  it('reports Auto warm until the full sustain window is covered since the last reset', () => {
+    const triggers = configured();
+    const now = feed(triggers, 0, 25, 5, () => ({ ratio: 3 }));
+
+    expect(triggers.read('seed', 'a', now, STALE_MS)).toMatchObject({
+      state: 'over',
+      warmUntil: null,
+      autoWarmUntil: 30 * MINUTE,
+    });
+    const later = feed(triggers, 25 + 5 / 60, 30, 5, () => ({ ratio: 3 }));
+    expect(triggers.read('seed', 'a', later, STALE_MS).autoWarmUntil).toBeNull();
+  });
+
+  it("restarts Auto's warm-up when a slot's counters go back", () => {
+    const triggers = configured();
+    feed(triggers, 0, 30, 5, () => ({ ratio: 3 }));
+    const resetAt = 30 * MINUTE + 5_000;
+    const now = feed(triggers, resetAt / MINUTE, 60, 5, (minute) => ({
+      ratio: 3,
+      reset: minute * MINUTE === resetAt,
+    }));
+
+    expect(triggers.read('seed', 'a', now, STALE_MS)).toMatchObject({
+      state: 'over',
+      autoWarmUntil: resetAt + 30 * MINUTE,
     });
   });
 

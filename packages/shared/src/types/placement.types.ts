@@ -182,6 +182,7 @@ export interface PlacementShardBalance {
   baselineRatio: number | null;
   trigger: PlacementTriggerState;
   warmUntil: number | null;
+  autoWarmUntil: number | null;
 }
 
 export type PlacementTriggerState = 'over' | 'under' | 'short_history';
@@ -192,6 +193,7 @@ export interface PlacementTriggerRead {
   coveredMs: number;
   firedAt: number | null;
   warmUntil: number | null;
+  autoWarmUntil: number | null;
 }
 
 export interface PlacementBalance {
