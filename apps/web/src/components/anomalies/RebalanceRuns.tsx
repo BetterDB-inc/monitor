@@ -59,14 +59,13 @@ function describeJob(job: RebalanceRunJob): string {
   return `Slots ${ranges} to ${job.targetAddr}: ${JOB_STATE[job.state]}${phase}${message}.`;
 }
 
-const NOT_BACK =
-  ', so some slots may still be where this move put them. It can be retried from the placement actions.';
+const SEE_ACTIONS = '. The placement actions say why, and whether it can be tried again.';
 
 const ROLLBACK_TEXT: Record<NonNullable<RebalanceRun['rollback']>, string> = {
   running: 'moving the slots back.',
   done: 'rolled back.',
-  failed: `the rollback failed${NOT_BACK}`,
-  blocked: `the rollback was blocked${NOT_BACK}`,
+  failed: `the rollback failed${SEE_ACTIONS}`,
+  blocked: `the rollback was blocked${SEE_ACTIONS}`,
 };
 
 function describeRollback(run: RebalanceRun): string | null {

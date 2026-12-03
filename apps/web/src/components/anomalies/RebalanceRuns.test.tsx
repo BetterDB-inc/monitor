@@ -189,12 +189,12 @@ describe('RebalanceRuns', () => {
     [
       'failed',
       'failed',
-      'Made things worse; the rollback failed, so some slots may still be where this move put them. It can be retried from the placement actions.',
+      'Made things worse; the rollback failed. The placement actions say why, and whether it can be tried again.',
     ],
     [
       'blocked',
       'failed',
-      'Made things worse; the rollback was blocked, so some slots may still be where this move put them. It can be retried from the placement actions.',
+      'Made things worse; the rollback was blocked. The placement actions say why, and whether it can be tried again.',
     ],
   ] as const)('says how the rollback of a worse move ended when it is %s', async (rollback, state, text) => {
     await show([
@@ -208,7 +208,9 @@ describe('RebalanceRuns', () => {
       }),
     ]);
 
-    expect(await panel()).toHaveTextContent(text);
+    const region = await panel();
+    expect(region).toHaveTextContent(text);
+    expect(region).not.toHaveTextContent('can be retried');
   });
 
   it('says a move that was not worse was rolled back on request', async () => {
