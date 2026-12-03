@@ -28,6 +28,14 @@ describe('NodeCpuHistory', () => {
     expect(kept.rate(0, 40 * SECOND)).toEqual({ b: 175_000 });
   });
 
+  it('leaves out a node that restarted between its first and last read', () => {
+    const kept = history();
+    kept.add(40 * SECOND, { a: 1, b: 27 });
+    kept.add(50 * SECOND, { a: 17, b: 28 });
+
+    expect(kept.rate(0, 50 * SECOND)).toEqual({ b: 160_000 });
+  });
+
   it('times each node by when its own counter was read', () => {
     const kept = new NodeCpuHistory();
     kept.add(10 * SECOND, { a: 10, b: 20 }, { a: 0, b: 10 * SECOND });
