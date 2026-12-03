@@ -229,23 +229,23 @@ describe('PlacementCard', () => {
       expect(setMode).not.toHaveBeenCalled();
     });
 
-    it('says Auto runs no slot moves on its own yet, and that its rules apply once it does', async () => {
+    it('says Auto runs slot moves without approval under the rules it lists', async () => {
       await show(autoReady());
 
       fireEvent.click(modeButton(await card(), 'Auto'));
 
       const dialog = await screen.findByRole('dialog', { name: 'Turn on Auto' });
       expect(dialog).toHaveTextContent(
-        'In this release Auto proposes no slot moves and runs none on its own. A plan can still be run by hand, as in Recommend. Once a later release runs moves without approval, they follow these rules:',
+        'Auto runs slot moves without approval when every rule below allows it.',
       );
-      expect(dialog).not.toHaveTextContent('Auto runs slot moves without approval');
+      expect(dialog).not.toHaveTextContent('In this release');
     });
 
-    it('describes the stored Auto mode by what it does in this release', async () => {
+    it('describes the stored Auto mode by what it does', async () => {
       await show(autoReady({ mode: 'auto', effectiveMode: 'auto' }));
 
       expect(await card()).toHaveTextContent(
-        'Proposes and runs no slot moves on its own in this release. A plan can still be run by hand.',
+        'Runs moves without approval when every policy rule allows it.',
       );
     });
 
