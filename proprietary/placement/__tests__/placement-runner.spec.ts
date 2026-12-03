@@ -6663,6 +6663,42 @@ describe('PlacementRunner', () => {
       expect((await store.getPlacementAction(id))?.action.state).toBe('running');
     });
 
+    it('does not pause Auto for the job of a rollback another monitor ended after the report was read', async () => {
+      const made = autoRunner();
+      const id = await launchAuto(made);
+      await finishFirstStep(made);
+      const otherPlan = plan('t3', ['t4']);
+      const read = port.readSlotMoves.bind(port);
+      port.readSlotMoves = async (connectionId?: string) => {
+        await store.createPlacementAction(
+          { ...autoActionOf('other-rb', otherPlan, now), kind: 'rollback' },
+          stepsOf('other-rb', otherPlan, (each) => each.keyCount * 10),
+        );
+        await store.transitionPlacementAction('other-rb', ['approved'], {
+          state: 'running',
+          startedAt: now,
+        });
+        await store.claimPlacementStep('other-rb', 0, { jobsBefore: [], sendingAt: now });
+        await store.updatePlacementStep('other-rb', 0, ['sending'], {
+          state: 'running',
+          job: { jobName: 'theirs', state: 'running' },
+        });
+        const answer = await read(connectionId);
+        await store.updatePlacementStep('other-rb', 0, ['running'], { state: 'done' });
+        await store.transitionPlacementAction('other-rb', ['running'], {
+          state: 'succeeded',
+          endedAt: now,
+        });
+        return answer;
+      };
+      port.report = { jobViews: [THEIRS], finishedJobs: [], failed: [] };
+
+      await made.tick();
+
+      expect(paused).toEqual([]);
+      expect((await store.getPlacementAction(id))?.action.state).toBe('running');
+    });
+
     it('does not pause for a foreign job while an Approve action runs', async () => {
       const made = autoRunner();
       await made.run('seed-a', 'src', confirmed(), ACTOR, POLICY);

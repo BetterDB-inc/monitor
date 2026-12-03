@@ -475,6 +475,9 @@ const verifiedNodes = (steps: readonly PlacementStep[]): string[] => [
 
 const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
+const FOREIGN_RECHECK_ENDED_MS = 5 * 60_000;
+const FOREIGN_RECHECK_RECENT = 20;
+
 function foreignJobOf(steps: readonly PlacementStep[], report: RunReport): string | null {
   const ours = steps.flatMap((step) => (step.job?.jobName ? [step.job.jobName] : []));
   const foreign = report.jobViews.find(
@@ -813,10 +816,18 @@ export class PlacementRunner implements SlotMoveFollower {
   }
 
   private async storedStepsOf(seedId: string): Promise<PlacementStep[]> {
-    const open = (await this.store.listOpenPlacementActions()).filter(
-      (each) => each.connectionId === seedId,
-    );
-    const reads = await Promise.all(open.map((each) => this.store.getPlacementAction(each.id)));
+    const since = this.now() - FOREIGN_RECHECK_ENDED_MS;
+    const [open, recent] = await Promise.all([
+      this.store.listOpenPlacementActions(),
+      this.store.listPlacementActions(seedId, { limit: FOREIGN_RECHECK_RECENT }),
+    ]);
+    const ids = new Set([
+      ...open.filter((each) => each.connectionId === seedId).map((each) => each.id),
+      ...recent.items
+        .filter((each) => each.endedAt !== null && each.endedAt >= since)
+        .map((each) => each.id),
+    ]);
+    const reads = await Promise.all([...ids].map((id) => this.store.getPlacementAction(id)));
     return reads.flatMap((read) => read?.steps ?? []);
   }
 
