@@ -682,7 +682,7 @@ const original = (all: Array<{ action: PlacementAction; steps: PlacementStep[] }
 const verdictText = (action: PlacementAction | undefined) => {
   const verdict = verdictOf(action);
   if (!verdict || !action) return `action ${action?.state ?? 'missing'}, no verdict`;
-  return `action ${action.state}, verdict ${verdict.verdict}${verdict.reason ? ` (${verdict.reason})` : ''}: ratio ${verdict.nodeRatioBefore.toFixed(2)} before, ${verdict.projectedNodeRatio.toFixed(2)} projected, ${verdict.measuredNodeRatio.toFixed(2)} measured`;
+  return `action ${action.state}, verdict ${verdict.verdict}${verdict.reason ? ` (${verdict.reason})` : ''}: ratio ${verdict.nodeRatioBefore.toFixed(2)} before, ${verdict.projectedNodeRatio.toFixed(2)} projected, ${verdict.measuredNodeRatio?.toFixed(2) ?? 'none'} measured`;
 };
 
 export type B1Variant = 'plain' | 'overhead';
@@ -815,8 +815,9 @@ export async function runB5(variant: B5Variant): Promise<ScenarioResult> {
         verdict !== undefined &&
         verdict !== null &&
         verdict.projectedDrop > 0 &&
+        verdict.measuredNodeRatio !== null &&
         Number.isFinite(verdict.measuredNodeRatio),
-      `source ${Math.round(before[source] ?? 0)} us/s before; projected drop ${verdict?.projectedDrop.toFixed(2) ?? 'none'}, actual ${verdict?.actualDrop.toFixed(2) ?? 'none'}`,
+      `source ${Math.round(before[source] ?? 0)} us/s before; projected drop ${verdict?.projectedDrop.toFixed(2) ?? 'none'}, actual ${verdict?.actualDrop?.toFixed(2) ?? 'none'}`,
     ),
     check(
       'the source is quarantined, and Auto may not move it again',
