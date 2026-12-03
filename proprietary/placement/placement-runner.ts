@@ -2215,7 +2215,11 @@ export class PlacementRunner implements SlotMoveFollower {
         this.cache.get(seedId)?.get(action.id) ?? (await this.store.getPlacementAction(action.id));
       if (!entry) continue;
       const [settled] = await this.settledRollbacks([action]);
-      views.push(actionRunView(settled, entry.steps));
+      const linked =
+        settled.rolledBackBy === null
+          ? null
+          : await this.store.getPlacementAction(settled.rolledBackBy);
+      views.push(actionRunView(settled, entry.steps, linked?.action.state));
     }
     return views.sort((a, b) => b.startedAt - a.startedAt);
   }

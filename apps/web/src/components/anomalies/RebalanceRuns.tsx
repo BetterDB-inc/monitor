@@ -42,6 +42,16 @@ const RUN_STATE: Record<RebalanceRunState, string> = {
   unknown: 'Unknown',
 };
 
+const ROLLBACK_BADGE: Record<NonNullable<RebalanceRun['rollback']>, string> = {
+  running: 'Rolling back',
+  done: 'Rolled back',
+  failed: 'Rollback failed',
+  blocked: 'Rollback blocked',
+};
+
+const badgeOf = (run: RebalanceRun) =>
+  run.rollback ? ROLLBACK_BADGE[run.rollback] : RUN_STATE[run.state];
+
 const JOB_STATE: Record<RebalanceJobState, string> = {
   planned: 'waiting for the step before it to finish',
   starting: 'starting',
@@ -219,7 +229,7 @@ export function RebalanceRuns({ connectionId }: Props) {
                     run.state === 'running' || run.state === 'rolling_back' ? 'default' : 'secondary'
                   }
                 >
-                  {RUN_STATE[run.state]}
+                  {badgeOf(run)}
                 </Badge>
               </CardTitle>
             </CardHeader>

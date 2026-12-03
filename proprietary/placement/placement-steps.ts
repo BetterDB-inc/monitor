@@ -1,4 +1,5 @@
 import {
+  PLACEMENT_OPEN_STATES,
   PLACEMENT_PROPOSAL_ENDED,
   type PlacementProposalEndedReason,
 } from '@betterdb/shared';
@@ -440,9 +441,18 @@ const RUN_ROLLBACK: Partial<Record<PlacementAction['state'], RebalanceRunRollbac
   rollback_blocked: 'blocked',
 };
 
+function runRollback(
+  action: PlacementAction,
+  linked: PlacementAction['state'] | undefined,
+): RebalanceRunRollback | undefined {
+  if (linked !== undefined && PLACEMENT_OPEN_STATES.includes(linked)) return 'running';
+  return RUN_ROLLBACK[action.state] ?? (linked === undefined ? undefined : RUN_ROLLBACK[linked]);
+}
+
 export function actionRunView(
   action: PlacementAction,
   steps: readonly PlacementStep[],
+  linkedRollback?: PlacementAction['state'],
 ): RebalanceRunView {
   const plan = action.plan as Partial<RebalancePlan> | null;
   const source = plan?.projection?.find((row) => row.role === 'source');
@@ -460,7 +470,8 @@ export function actionRunView(
       message: step.job?.message,
     }),
   );
-  const state = viewRunState(action, jobs);
+  const rollback = runRollback(action, linkedRollback);
+  const state = rollback === 'running' ? 'rolling_back' : viewRunState(action, jobs);
   const stepEnds = ordered.flatMap((step) => (step.endedAt === null ? [] : [step.endedAt]));
   const endedAt =
     action.endedAt ??
@@ -476,7 +487,7 @@ export function actionRunView(
     jobs,
     state,
     endedAt,
-    rollback: RUN_ROLLBACK[action.state],
+    rollback,
     ...outcomeOf(action),
   });
 }

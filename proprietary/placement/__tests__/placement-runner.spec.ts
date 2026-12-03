@@ -5743,6 +5743,14 @@ describe('PlacementRunner', () => {
           };
         };
 
+        it('shows a retried rollback as running on the run, not as blocked', async () => {
+          await retried();
+
+          const [run] = await one.followRuns('seed-a');
+
+          expect(run).toMatchObject({ state: 'rolling_back', rollback: 'running' });
+        });
+
         it('links the original to its new rollback when the older one ended it meanwhile', async () => {
           await blockedThenCreating(() =>
             store.transitionPlacementAction('action-1', ['rollback_blocked'], {
@@ -5959,6 +5967,19 @@ describe('PlacementRunner', () => {
         expect((await rollback()).action.state).toBe('rolled_back');
         expect((await stored()).state).toBe('succeeded');
         expect(one.actionOpen('seed-a')).toBe(false);
+      });
+
+      it('shows the rollback by hand on the run while it runs and once it is done', async () => {
+        await passed();
+        await one.rollbackAction('action-1', ACTOR, 'ui');
+
+        const [moving] = await one.followRuns('seed-a');
+        expect(moving).toMatchObject({ state: 'rolling_back', rollback: 'running', verdict: 'pass' });
+
+        await finishRollback();
+
+        const [done] = await one.followRuns('seed-a');
+        expect(done).toMatchObject({ state: 'succeeded', rollback: 'done', verdict: 'pass' });
       });
 
       it('refuses when a range moved off its target since', async () => {

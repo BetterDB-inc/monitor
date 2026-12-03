@@ -185,18 +185,20 @@ describe('RebalanceRuns', () => {
   });
 
   it.each([
-    ['done', 'cancelled', 'Made things worse; rolled back.'],
+    ['done', 'cancelled', 'Rolled back', 'Made things worse; rolled back.'],
     [
       'failed',
       'failed',
+      'Rollback failed',
       'Made things worse; the rollback failed. The placement actions say why, and whether it can be tried again.',
     ],
     [
       'blocked',
       'failed',
+      'Rollback blocked',
       'Made things worse; the rollback was blocked. The placement actions say why, and whether it can be tried again.',
     ],
-  ] as const)('says how the rollback of a worse move ended when it is %s', async (rollback, state, text) => {
+  ] as const)('says how the rollback of a worse move ended when it is %s', async (rollback, state, badge, text) => {
     await show([
       run({
         state,
@@ -209,24 +211,51 @@ describe('RebalanceRuns', () => {
     ]);
 
     const region = await panel();
+    expect(within(region).getByText(badge)).toBeInTheDocument();
+    expect(within(region).queryByText('Cancelled')).toBeNull();
+    expect(within(region).queryByText('Failed')).toBeNull();
     expect(region).toHaveTextContent(text);
     expect(region).not.toHaveTextContent('can be retried');
   });
 
-  it('says a move that was not worse was rolled back on request', async () => {
+  const passed = { projectedRatio: 1.19, actualRatio: 1.2, measuredAt: 70_000 };
+
+  it('shows the rollback by hand of a move that helped while it runs', async () => {
     await show([
       run({
-        state: 'cancelled',
+        state: 'rolling_back',
         endedAt: 9_000,
         jobs: [{ ...run().jobs[0], state: 'succeeded' }],
+        outcome: passed,
+        verdict: 'pass',
+        rollback: 'running',
+      }),
+    ]);
+
+    const region = await panel();
+    expect(within(region).getByText('Rolling back')).toBeInTheDocument();
+    expect(region).toHaveTextContent('Moving the slots back.');
+    expect(region).not.toHaveTextContent('Projected');
+  });
+
+  it('says a move that helped was rolled back by hand', async () => {
+    await show([
+      run({
+        state: 'succeeded',
+        endedAt: 9_000,
+        jobs: [{ ...run().jobs[0], state: 'succeeded' }],
+        outcome: passed,
         verdict: 'pass',
         rollback: 'done',
       }),
     ]);
 
     const region = await panel();
+    expect(within(region).getByText('Rolled back')).toBeInTheDocument();
+    expect(within(region).queryByText('Done')).toBeNull();
     expect(region).toHaveTextContent('Rolled back.');
     expect(region).not.toHaveTextContent('worse');
+    expect(region).not.toHaveTextContent('Projected');
   });
 
   it('says a move did not help as projected', async () => {
