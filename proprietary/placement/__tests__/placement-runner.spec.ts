@@ -5561,6 +5561,55 @@ describe('PlacementRunner', () => {
         expect(run).toMatchObject({ state: 'rolling_back', rollback: 'running' });
       });
 
+      it('ends a running rollback before its move when the connection is removed', async () => {
+        await verifyWorse();
+        port.outcomes = [];
+        port.movedBack = [];
+
+        await one.connectionRemoved('seed');
+
+        expect((await rollback()).action.state).toBe('rollback_failed');
+        expect((await stored()).state).toBe('rollback_failed');
+        expect(port.outcomes).toEqual([
+          { id: 'action-2', state: 'rollback_failed' },
+          { id: 'action-1', state: 'rollback_failed', rollback: 'action-2' },
+        ]);
+        expect((port.movedBack.at(-1)?.plan as RebalancePlan).moves).toEqual([]);
+        expect(one.actionOpen('seed-a')).toBe(false);
+      });
+
+      it('stores a rollback that moved nothing when the connection is removed before it was stored', async () => {
+        const create = store.createPlacementAction.bind(store);
+        jest.spyOn(store, 'createPlacementAction').mockImplementation(async (action, steps) => {
+          if (action.kind === 'rollback' && action.state !== 'rollback_failed') {
+            throw new Error('storage is gone');
+          }
+          return create(action, steps);
+        });
+        await verifyWorse();
+        expect(await store.getPlacementAction('action-2')).toBeNull();
+        port.outcomes = [];
+        port.movedBack = [];
+
+        await one.connectionRemoved('seed');
+
+        expect((await rollback()).action).toMatchObject({
+          kind: 'rollback',
+          state: 'rollback_failed',
+          message: 'The connection was removed while this action was open.',
+        });
+        expect((await rollback()).steps).toEqual([]);
+        expect((await stored())).toMatchObject({
+          state: 'rollback_failed',
+          rolledBackBy: 'action-2',
+        });
+        expect(port.outcomes).toEqual([
+          { id: 'action-1', state: 'rollback_failed', rollback: 'action-2' },
+        ]);
+        expect((port.movedBack.at(-1)?.plan as RebalancePlan).moves).toEqual([]);
+        expect(one.actionOpen('seed-a')).toBe(false);
+      });
+
       describe('after a rollback by hand of a move whose automatic rollback was blocked', () => {
         const retried = async () => {
           await start();

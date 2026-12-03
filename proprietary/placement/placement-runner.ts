@@ -2935,13 +2935,20 @@ export class PlacementRunner implements SlotMoveFollower {
         (action) => action.connectionId === connectionId,
       );
     try {
-      for (const action of await openOf()) {
+      const open = await openOf();
+      const rollbacksFirst = [
+        ...open.filter((action) => action.kind === 'rollback'),
+        ...open.filter((action) => action.kind !== 'rollback'),
+      ];
+      for (const action of rollbacksFirst) {
         const read = await this.store.getPlacementAction(action.id);
-        if (!read) continue;
+        if (!read || TERMINAL_ACTION.has(read.action.state)) continue;
         if (read.action.state === 'proposed') {
           await this.expireProposal(action.id, CONNECTION_REMOVED);
         } else if (read.action.state === 'approved') {
           await this.endUnstarted(this.remember(read), 'expired', CONNECTION_REMOVED);
+        } else if (read.action.state === 'rolling_back') {
+          await this.endRemovedRollingBack(this.remember(read));
         } else await this.end(this.remember(read), 'failed', CONNECTION_REMOVED);
       }
       this.followedAt.delete(connectionId);
@@ -2955,6 +2962,20 @@ export class PlacementRunner implements SlotMoveFollower {
       this.warn(
         `Could not end the placement actions of removed connection ${connectionId}: ${errorText(err)}`,
       );
+    }
+  }
+
+  private async endRemovedRollingBack(entry: Entry): Promise<void> {
+    const id = entry.action.rolledBackBy;
+    if (id === null) {
+      await this.end(entry, 'failed', CONNECTION_REMOVED);
+      return;
+    }
+    const rollback = await this.store.getPlacementAction(id);
+    if (!rollback) {
+      await this.endUnsent(entry, id, 'rollback_failed', CONNECTION_REMOVED);
+    } else if (TERMINAL_ACTION.has(rollback.action.state)) {
+      await this.endRolledBack(rollback.action, rollback.steps);
     }
   }
 
