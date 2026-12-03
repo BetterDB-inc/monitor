@@ -242,7 +242,10 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   private readonly clusterNodes = new Map<string, readonly ClusterNode[]>();
   private readonly policyCache = new Map<string, { at: number; policy: PlacementPolicy | null }>();
   private readonly policyGeneration = new Map<string, number>();
-  private readonly supportCache = new Map<string, { at: number; support: PlacementSupport }>();
+  private readonly supportCache = new Map<
+    string,
+    { at: number; support: PlacementSupport; licenceSettled: boolean }
+  >();
   private readonly supportReads = new Map<string, Promise<PlacementSupport>>();
   private readonly nodeCpuReads = new Set<string>();
   private readonly aclDenied = new Map<string, string | null>();
@@ -1504,8 +1507,8 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async readOnlySupport(seedId: string): Promise<PlacementSupport> {
-    const cached = this.supportCache.get(seedId);
-    if (cached && Date.now() - cached.at < SUPPORT_CACHE_MS) return cached.support;
+    const cached = this.freshSupport(seedId);
+    if (cached) return cached;
     return this.judge(seedId, false);
   }
 
@@ -1533,8 +1536,8 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
 
   private async support(seedId: string): Promise<PlacementSupport> {
     this.forgetRemovedConnections();
-    const cached = this.supportCache.get(seedId);
-    if (cached && Date.now() - cached.at < SUPPORT_CACHE_MS) return cached.support;
+    const cached = this.freshSupport(seedId);
+    if (cached) return cached;
     const inFlight = this.supportReads.get(seedId);
     if (inFlight) return inFlight;
     const read = this.judge(seedId, true).finally(() => {
@@ -1542,6 +1545,12 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     });
     this.supportReads.set(seedId, read);
     return read;
+  }
+
+  private freshSupport(seedId: string): PlacementSupport | null {
+    const cached = this.supportCache.get(seedId);
+    if (!cached || Date.now() - cached.at >= SUPPORT_CACHE_MS) return null;
+    return cached.licenceSettled === this.licenceSettled() ? cached.support : null;
   }
 
   private forgetRemovedConnections(): void {
@@ -1589,6 +1598,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async judge(seedId: string, readPrimaries: boolean): Promise<PlacementSupport> {
+    const licenceSettled = this.licenceSettled();
     const config = this.registry.getConfig(seedId);
     const client = this.registry.get(seedId);
     let clusterEnabled: boolean;
@@ -1625,7 +1635,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       autoEntitled: this.license?.hasFeature(Feature.PLACEMENT_AUTO) === true,
     });
     if (readPrimaries && !support.issues.some((issue) => issue.reason === 'not_connected')) {
-      this.supportCache.set(seedId, { at: Date.now(), support });
+      this.supportCache.set(seedId, { at: Date.now(), support, licenceSettled });
     }
     return support;
   }

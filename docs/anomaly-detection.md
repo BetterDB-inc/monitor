@@ -1013,7 +1013,7 @@ Only one monitor drops Auto when several share the storage: the drop is one writ
 
 **Pause in Auto.** **Pause** and **Resume** show in Auto as in Approve. A pause keeps Auto and its opt-in and holds back every new slot move; **Resume** continues Auto without typing the name again. A new pause in Auto sends `placement.mode.changed` from `auto` to `auto` with reason `paused` and the admin as the actor.
 
-Observe is never blocked. When the stored mode is blocked, the cluster runs in the highest mode below it that is not, and the card says why. The verdict is computed when it is read and kept for 30 seconds. Whether a plan is shown and can be run reads the stored mode first: Observe asks no node, and Recommend checks only the reasons that block it, so a slow primary does not hold up the hot shards or the run.
+Observe is never blocked. When the stored mode is blocked, the cluster runs in the highest mode below it that is not, and the card says why. The verdict is computed when it is read and kept for 30 seconds, or until the licence check settles, so a `tier` read before the licence was checked never drops Auto. Whether a plan is shown and can be run reads the stored mode first: Observe asks no node, and Recommend checks only the reasons that block it, so a slow primary does not hold up the hot shards or the run.
 
 #### Placement policy
 

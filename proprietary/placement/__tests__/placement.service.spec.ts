@@ -1379,6 +1379,39 @@ describe('PlacementService', () => {
       expect((await t.storage.getPlacementPolicy('seed'))?.autoDrop?.reason).toBe('unsupported');
     });
 
+    it('keeps Auto when the licence is validated as Enterprise between two status reads', async () => {
+      const t = await optedIn();
+      const restarted = await setup({
+        storage: t.storage,
+        enterprise: false,
+        licenceValidated: false,
+      });
+      expect(await restarted.service.getStatus('seed')).toMatchObject({ mode: 'auto' });
+
+      restarted.license.isValidationComplete.mockReturnValue(true);
+      restarted.license.hasFeature.mockReturnValue(true);
+
+      expect(await restarted.service.getStatus('seed')).toMatchObject({ mode: 'auto', autoDrop: null });
+      expect(restarted.webhooks.dispatchPlacementModeChanged).not.toHaveBeenCalled();
+    });
+
+    it('drops Auto on a status read once the licence is validated without the feature', async () => {
+      const t = await optedIn();
+      const restarted = await setup({
+        storage: t.storage,
+        enterprise: false,
+        licenceValidated: false,
+      });
+      expect(await restarted.service.getStatus('seed')).toMatchObject({ mode: 'auto' });
+
+      restarted.license.isValidationComplete.mockReturnValue(true);
+
+      expect(await restarted.service.getStatus('seed')).toMatchObject({
+        mode: 'approve',
+        autoDrop: { reason: 'unsupported' },
+      });
+    });
+
     it('keeps Auto when the licence check failed and fell back to Community', async () => {
       const t = await optedIn();
       const fallback = await setup({
