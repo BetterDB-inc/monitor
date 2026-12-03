@@ -2285,9 +2285,10 @@ export class PlacementRunner implements SlotMoveFollower {
     );
     if (!entry) {
       const rolling = entries.find((each) => each.action.state === 'rolling_back');
-      return rolling
-        ? { status: 'rolling_back', rollbackActionId: rolling.action.rolledBackBy }
-        : { status: 'not_running' };
+      if (!rolling) return { status: 'not_running' };
+      const id = rolling.action.rolledBackBy;
+      const stored = id === null ? null : await this.store.getPlacementAction(id);
+      return { status: 'rolling_back', rollbackActionId: stored ? id : null };
     }
     const step = entry.steps.find((each) => LIVE_STEP.includes(each.state));
     if (tripped && step && step.index !== tripped.stepIndex) return { status: 'not_running' };

@@ -5621,6 +5621,23 @@ describe('PlacementRunner', () => {
         expect((await rollback()).action.state).toBe('running');
       });
 
+      it('names no rollback in the refusal while the rollback is not stored yet', async () => {
+        const read = port.readSlotMoves.bind(port);
+        port.readSlotMoves = async (connectionId?: string) => {
+          if ((await store.getPlacementAction('action-1'))?.action.state === 'rolling_back') {
+            throw new Error('cluster unreachable');
+          }
+          return read(connectionId);
+        };
+        await verifyWorse();
+        expect(await store.getPlacementAction('action-2')).toBeNull();
+
+        await expect(one.cancelAction('action-1', ACTOR)).resolves.toEqual({
+          status: 'rolling_back',
+          rollbackActionId: null,
+        });
+      });
+
       it('shows a move that is rolling back as rolling_back on the runs card', async () => {
         await verifyWorse();
 
