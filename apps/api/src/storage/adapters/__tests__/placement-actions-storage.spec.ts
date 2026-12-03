@@ -512,6 +512,69 @@ describe.each([
     expect((await storage.listOpenPlacementActions()).map((each) => each.id)).toHaveLength(1);
   });
 
+  const auto = (id: string, overrides: Partial<PlacementAction> = {}) =>
+    action(id, { state: 'approved', modeAtCreation: 'auto', ...overrides });
+  const AUTO_ONLY = { oneAutoPerConnection: true };
+
+  it('creates one of two Auto actions made together for one cluster, on nodes they do not share', async () => {
+    const results = await Promise.all([
+      storage.createPlacementActionIfNoneOpen(
+        auto('a1', { sourceShardId: 'n1', clusterNodes: ['n1', 'n2'] }),
+        [step('a1', 0)],
+        AUTO_ONLY,
+      ),
+      storage.createPlacementActionIfNoneOpen(
+        auto('a2', { sourceShardId: 'n5', clusterNodes: ['n5', 'n6'] }),
+        [step('a2', 0, { sourceNodeId: 'n5', targetNodeId: 'n6' })],
+        AUTO_ONLY,
+      ),
+    ]);
+
+    expect(results.filter((each) => each !== null)).toHaveLength(1);
+    expect((await storage.listOpenPlacementActions()).map((each) => each.id)).toHaveLength(1);
+  });
+
+  it('refuses an Auto action while another Auto action of its connection is open, not counting rollbacks or Approve actions', async () => {
+    expect(
+      await storage.createPlacementActionIfNoneOpen(
+        auto('a1', { sourceShardId: 'n1' }),
+        [],
+        AUTO_ONLY,
+      ),
+    ).toMatchObject({ id: 'a1' });
+    expect(
+      await storage.createPlacementActionIfNoneOpen(
+        auto('a2', { sourceShardId: 'n5' }),
+        [],
+        AUTO_ONLY,
+      ),
+    ).toBeNull();
+    expect(await storage.getPlacementAction('a2')).toBeNull();
+    expect(
+      await storage.createPlacementActionIfNoneOpen(action('p3', { sourceShardId: 'n7' }), []),
+    ).toMatchObject({ id: 'p3' });
+    expect(
+      await storage.createPlacementActionIfNoneOpen(
+        auto('a4', { connectionId: 'conn-b' }),
+        [],
+        AUTO_ONLY,
+      ),
+    ).toMatchObject({ id: 'a4' });
+
+    await storage.transitionPlacementAction('a1', ['approved'], { state: 'expired' });
+    await storage.createPlacementAction(
+      auto('r1', { kind: 'rollback', sourceShardId: 'n8', rollbackOf: 'a1' }),
+      [],
+    );
+    expect(
+      await storage.createPlacementActionIfNoneOpen(
+        auto('a5', { sourceShardId: 'n5' }),
+        [],
+        AUTO_ONLY,
+      ),
+    ).toMatchObject({ id: 'a5' });
+  });
+
   it('never prunes an action waiting on an abort', async () => {
     await waitOnAbort('a1', ['n1']);
 

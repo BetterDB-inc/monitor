@@ -610,6 +610,10 @@ export interface PlacementActionExpect {
   rolledBackBy?: string | null;
 }
 
+export interface PlacementCreateOptions {
+  oneAutoPerConnection?: boolean;
+}
+
 export interface StoragePort {
   initialize(): Promise<void>;
   close(): Promise<void>;
@@ -894,6 +898,7 @@ export interface StoragePort {
   createPlacementActionIfNoneOpen(
     action: PlacementAction,
     steps: PlacementStep[],
+    options?: PlacementCreateOptions,
   ): Promise<PlacementAction | null>;
   getPlacementAction(
     id: string,
