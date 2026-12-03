@@ -106,6 +106,7 @@ function balance(overrides: Partial<PlacementBalance> = {}): PlacementBalance {
         baselineRatio: 1.5,
         trigger: 'over',
         warmUntil: null,
+        autoWarmUntil: null,
       },
       {
         shardId: 'b2',
@@ -121,6 +122,7 @@ function balance(overrides: Partial<PlacementBalance> = {}): PlacementBalance {
         baselineRatio: 1,
         trigger: 'short_history',
         warmUntil: new Date(2026, 10, 26, 14, 30).getTime(),
+        autoWarmUntil: new Date(2026, 10, 26, 14, 30).getTime(),
       },
       {
         shardId: 'c3',
@@ -136,6 +138,7 @@ function balance(overrides: Partial<PlacementBalance> = {}): PlacementBalance {
         baselineRatio: null,
         trigger: 'short_history',
         warmUntil: null,
+        autoWarmUntil: null,
       },
     ],
     ...overrides,
@@ -570,6 +573,31 @@ describe('PlacementCard', () => {
       expect(rows[1]).toHaveTextContent(`Warming up until ${time}`);
       expect(rows[1]).not.toHaveTextContent(day);
       expect(rows[2]).not.toHaveTextContent('Sustained');
+    });
+
+    it('shows in Auto when a shard Approve already trusts ends its Auto warm-up', async () => {
+      vi.useFakeTimers({ toFake: ['Date'], now: new Date(2026, 10, 26, 9, 0) });
+      const shards = balance().shards.map((shard) =>
+        shard.shardId === 'a1' ? { ...shard, autoWarmUntil: warmEnd.getTime() } : shard,
+      );
+      await show(status({ mode: 'auto', balance: balance({ shards }) }));
+
+      const bars = within(await card()).getByRole('list', { name: 'Load against the median' });
+      const rows = within(bars).getAllByRole('listitem');
+      expect(rows[0]).toHaveTextContent('Sustained 3x the median');
+      expect(rows[0]).toHaveTextContent(`Auto warming up until ${time}`);
+      expect(rows[1]).not.toHaveTextContent('Auto warming up');
+    });
+
+    it('does not show the Auto warm-up outside Auto', async () => {
+      vi.useFakeTimers({ toFake: ['Date'], now: new Date(2026, 10, 26, 9, 0) });
+      const shards = balance().shards.map((shard) =>
+        shard.shardId === 'a1' ? { ...shard, autoWarmUntil: warmEnd.getTime() } : shard,
+      );
+      await show(status({ mode: 'approve', balance: balance({ shards }) }));
+
+      const bars = within(await card()).getByRole('list', { name: 'Load against the median' });
+      expect(within(bars).getAllByRole('listitem')[0]).not.toHaveTextContent('Auto warming up');
     });
 
     it('names the day when a warm-up ends on another day', async () => {

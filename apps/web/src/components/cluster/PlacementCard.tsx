@@ -180,14 +180,24 @@ function Support({ status }: { status: PlacementStatus }) {
 
 const BAR_HEADROOM = 1.25;
 
-function SustainLine({ shard }: { shard: PlacementBalance['shards'][number] }) {
+function SustainLine({
+  shard,
+  auto,
+}: {
+  shard: PlacementBalance['shards'][number];
+  auto: boolean;
+}) {
   if (shard.sustainRatio === null) return null;
   const baseline =
     shard.baselineRatio === null ? '' : `, ${formatRatio(shard.baselineRatio)} over 6 hours`;
+  const autoWarm =
+    auto && shard.autoWarmUntil !== null
+      ? `. Auto warming up until ${clockTime(shard.autoWarmUntil)}`
+      : '';
   return (
     <p className="text-xs text-muted-foreground">
       {shard.trigger !== 'short_history'
-        ? `Sustained ${formatRatio(shard.sustainRatio)} the median${baseline}`
+        ? `Sustained ${formatRatio(shard.sustainRatio)} the median${baseline}${autoWarm}`
         : shard.warmUntil === null
           ? 'Warming up'
           : `Warming up until ${clockTime(shard.warmUntil)}`}
@@ -206,9 +216,11 @@ function triggerSentence(balance: PlacementBalance, settings: PlacementSettings)
 function BalanceBars({
   balance,
   settings,
+  auto,
 }: {
   balance: PlacementBalance | null;
   settings: PlacementSettings;
+  auto: boolean;
 }) {
   if (!balance) return <p className="text-muted-foreground">No per-slot load sampled yet.</p>;
   const scale = Math.max(
@@ -252,7 +264,7 @@ function BalanceBars({
                 />
               </div>
             )}
-            <SustainLine shard={shard} />
+            <SustainLine shard={shard} auto={auto} />
           </li>
         ))}
       </ul>
@@ -412,7 +424,11 @@ function ClusterPlacementCard({ connectionId }: { connectionId: string | undefin
               <PolicyInvalid invalid={status.policyInvalid} />
               <EffectiveMode status={status} />
               <Support status={status} />
-              <BalanceBars balance={status.balance} settings={status.settings} />
+              <BalanceBars
+                balance={status.balance}
+                settings={status.settings}
+                auto={status.mode === 'auto'}
+              />
               <Recommendations status={status} stale={!!error} />
               <PlacementActions
                 connectionId={connectionId}
