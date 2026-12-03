@@ -61,12 +61,14 @@ export function parseActionResult(value: unknown): ActionResult | null {
   return ActionResultSchema.parse(value) as ActionResult;
 }
 
-// A node an action changed, or may have: the command was sent and either got no answer or
-// the new value could not be read back. Those are recorded with no value after.
+// A node an action changed, or may have. A command that was sent and got no answer, or whose
+// new value could not be read back, is recorded with no value after. A failed node whose
+// value after differs from the one before was changed, to a value the action did not expect.
 export function actionNodeMayHaveChanged(node: ActionNodeResult): boolean {
   if (node.before === null) return false;
   if (node.status === 'done') return true;
-  return (node.status === 'maybe_sent' || node.status === 'failed') && node.after === null;
+  if (node.status === 'maybe_sent') return node.after === null;
+  return node.status === 'failed' && node.after !== node.before;
 }
 
 // The nodes a revert of a config_set action sets back, each to its `before` value.

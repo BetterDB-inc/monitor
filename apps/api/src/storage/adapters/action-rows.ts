@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import {
   ACTION_ID_PREFIX,
   ACTION_OPEN_STATES,
@@ -133,9 +134,36 @@ export function actionFromRow(row: Record<string, unknown>): Action {
   };
 }
 
+const unreadable = new Set<string>();
+const rowLogger = new Logger('ActionRows');
+
+// A list must survive a row this version cannot read (an older payload, a hand edit):
+// the row is left out and reported once, and the others are returned.
+export function actionsFromRows(rows: readonly Record<string, unknown>[]): Action[] {
+  return rows.flatMap((row) => {
+    try {
+      return [actionFromRow(row)];
+    } catch (err) {
+      const id = String(row.id);
+      if (!unreadable.has(id)) {
+        unreadable.add(id);
+        rowLogger.warn(
+          `Skipping action ${id}, which could not be read: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      return [];
+    }
+  });
+}
+
+export function actionRowCursor(row: Record<string, unknown>): string {
+  return actionCursor({ createdAt: Number(row.created_at), id: String(row.id) });
+}
+
+// approved -> rejected is an admin cancelling an approved action before it runs.
 const LEGAL_MOVES: Readonly<Record<ActionState, readonly ActionState[]>> = {
   proposed: ['approved', 'rejected', 'expired'],
-  approved: ['running', 'blocked', 'expired'],
+  approved: ['running', 'blocked', 'expired', 'rejected'],
   running: ['succeeded', 'failed'],
   succeeded: [],
   failed: [],

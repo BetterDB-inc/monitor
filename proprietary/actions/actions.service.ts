@@ -150,10 +150,13 @@ function placementSupportOf(status: PlacementStatus): ActionKindSupport {
   return { issues, maxMode };
 }
 
+export const ACTION_VIEW_GATE_TTL_MS = 10_000;
+
 @Injectable()
 export class ActionsService {
   private readonly logger = new Logger(ActionsService.name);
   private readonly handlers: Map<NativeActionKind, ActionKindHandler>;
+  private readonly viewGates = new Map<string, { at: number; gate: Promise<ActionGateResult> }>();
 
   constructor(
     @Inject('STORAGE_CLIENT') private readonly storage: StoragePort,
@@ -335,11 +338,27 @@ export class ActionsService {
     const handler = this.handlers.get(action.kind);
     const gate =
       handler && (action.state === 'proposed' || action.state === 'approved')
-        ? await this.gateFor(action, handler, {
-            ignoreMode: action.state === 'approved' || action.revertOf !== null,
-          })
+        ? await this.viewGate(action, handler)
         : null;
     return this.viewOf(action, gate);
+  }
+
+  // Every open card of every viewer polls this, and a gate reads the cluster. The gate shown
+  // on a card is shared for a few seconds; approving and running always read a fresh one.
+  private viewGate(action: Action, handler: ActionKindHandler): Promise<ActionGateResult> {
+    const now = Date.now();
+    const key = `${action.id}:${action.state}`;
+    const cached = this.viewGates.get(key);
+    if (cached && now - cached.at < ACTION_VIEW_GATE_TTL_MS) return cached.gate;
+    for (const [each, entry] of this.viewGates) {
+      if (now - entry.at >= ACTION_VIEW_GATE_TTL_MS) this.viewGates.delete(each);
+    }
+    const gate = this.gateFor(action, handler, {
+      ignoreMode: action.state === 'approved' || action.revertOf !== null,
+    });
+    this.viewGates.set(key, { at: now, gate });
+    gate.catch(() => this.viewGates.delete(key));
+    return gate;
   }
 
   viewOf(action: Action, gate: ActionGateResult | null, now = Date.now()): ActionView {
@@ -484,11 +503,18 @@ export class ActionsService {
       result = { status: 'not_found' };
     } else {
       const trimmed = reason?.trim().slice(0, REJECTED_REASON_MAX) || null;
-      const rejected = await this.storage.transitionAction(id, ['proposed'], {
-        state: 'rejected',
-        rejectedReason: trimmed,
-        message: 'Rejected.',
-      });
+      // Rejecting an approved action cancels it before the runner starts it.
+      const rejected =
+        (await this.storage.transitionAction(id, ['proposed'], {
+          state: 'rejected',
+          rejectedReason: trimmed,
+          message: 'Rejected.',
+        })) ??
+        (await this.storage.transitionAction(id, ['approved'], {
+          state: 'rejected',
+          rejectedReason: trimmed,
+          message: 'Cancelled before it ran.',
+        }));
       if (rejected) {
         result = { status: 'rejected', action: rejected };
       } else {

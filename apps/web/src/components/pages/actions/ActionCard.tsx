@@ -161,6 +161,16 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
               </div>
             )}
             <NodeResults nodes={action.result?.nodes ?? []} />
+            {action.state === 'approved' && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={onReject}
+                disabled={!canMutate || reject.isPending}
+              >
+                Cancel this action
+              </Button>
+            )}
           </div>
         )}
         {action.state === 'proposed' && (

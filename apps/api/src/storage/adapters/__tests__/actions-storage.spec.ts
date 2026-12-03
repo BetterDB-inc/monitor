@@ -11,7 +11,49 @@ import { SqliteAdapter } from '../sqlite.adapter';
 import { MemoryAdapter } from '../memory.adapter';
 import { adapters, type AdapterFactory } from './anomaly-storage-adapters';
 import type { StoragePort } from '../../../common/interfaces/storage-port.interface';
-import { ActionCursorInvalid, ActionLockTaken, lostActionStart } from '../action-rows';
+import {
+  ActionCursorInvalid,
+  ActionLockTaken,
+  actionColumns,
+  actionRowCursor,
+  actionsFromRows,
+  lostActionStart,
+} from '../action-rows';
+
+describe('actionsFromRows', () => {
+  const rowOf = (value: Action): Record<string, unknown> => {
+    const { columns, params } = actionColumns(value);
+    return Object.fromEntries(columns.map((column, index) => [column, params[index]]));
+  };
+
+  it('leaves out a row it cannot read and returns the others', () => {
+    const good = rowOf(action('act:good'));
+    const bad = { ...rowOf(action('act:bad')), payload: JSON.stringify({ unexpected: true }) };
+    expect(actionsFromRows([good, bad, good]).map((each) => each.id)).toEqual([
+      'act:good',
+      'act:good',
+    ]);
+  });
+
+  it('pages from the raw row, so an unreadable last row does not break the cursor', () => {
+    const bad = { ...rowOf(action('act:bad', { createdAt: 5_000 })), payload: '{}' };
+    expect(actionRowCursor(bad)).toBe(
+      actionRowCursor(rowOf(action('act:bad', { createdAt: 5_000 }))),
+    );
+  });
+});
+
+describe('an approved action', () => {
+  it('can be rejected, which is how an admin cancels it before it runs', async () => {
+    const storage = new MemoryAdapter();
+    await storage.initialize();
+    await storage.createActionIfNoneOpen(action('act:c'));
+    await storage.transitionAction('act:c', ['proposed'], { state: 'approved', approvedAt: 1 });
+    expect(
+      (await storage.transitionAction('act:c', ['approved'], { state: 'rejected' }))?.state,
+    ).toBe('rejected');
+  });
+});
 
 describe('lostActionStart', () => {
   const busy = Object.assign(new Error('busy'), { code: 'SQLITE_BUSY' });

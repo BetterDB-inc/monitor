@@ -60,6 +60,8 @@ import {
   actionColumns,
   actionCursor,
   actionFromRow,
+  actionRowCursor,
+  actionsFromRows,
   actionNodesToLock,
   actionPageLimit,
   actionPatchColumns,
@@ -5371,10 +5373,10 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
        ORDER BY created_at DESC, id DESC LIMIT ${arg(limit + 1)}`,
       args,
     );
-    const items = result.rows.slice(0, limit).map((row) => actionFromRow(row));
+    const page = result.rows.slice(0, limit);
     return {
-      items,
-      nextCursor: result.rows.length > limit ? actionCursor(items[items.length - 1]) : null,
+      items: actionsFromRows(page),
+      nextCursor: result.rows.length > limit ? actionRowCursor(page[page.length - 1]) : null,
     };
   }
 
@@ -5384,7 +5386,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       `SELECT * FROM actions WHERE state IN ('proposed', 'approved', 'running')
        ORDER BY created_at ASC, id ASC`,
     );
-    return result.rows.map((row) => actionFromRow(row));
+    return actionsFromRows(result.rows);
   }
 
   async transitionAction(

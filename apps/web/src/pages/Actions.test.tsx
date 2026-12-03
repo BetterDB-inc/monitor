@@ -272,6 +272,15 @@ describe('Actions page', () => {
       expect(screen.getAllByText('Waiting to run').length).toBeGreaterThan(0);
     });
 
+    it('cancels an approved action before it runs', async () => {
+      const waiting = view({ state: 'approved', approvedAt: Date.now() });
+      api.inbox.mockResolvedValue({ items: [actionItem(waiting)], nextCursor: null, openCount: 1 });
+      api.get.mockResolvedValue(waiting);
+      renderPage();
+      fireEvent.click(await screen.findByRole('button', { name: 'Cancel this action' }));
+      await waitFor(() => expect(api.reject).toHaveBeenCalledWith('conn-1', ID, undefined));
+    });
+
     it('disables both buttons for a member', async () => {
       access.canMutate = false;
       renderPage();

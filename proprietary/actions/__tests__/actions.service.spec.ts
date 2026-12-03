@@ -339,6 +339,52 @@ describe('ActionsService', () => {
   });
 
   describe('reject', () => {
+    it('cancels an approved action before it runs, and not one that is running', async () => {
+      const k = await kit();
+      const action = await propose(k);
+      await k.storage.transitionAction(action.id, ['proposed'], {
+        state: 'approved',
+        approvedAt: 1,
+      });
+      expect(
+        await k.service.reject('seed', action.id, 'changed my mind', adminRequest()),
+      ).toMatchObject({
+        status: 'rejected',
+        action: {
+          state: 'rejected',
+          message: 'Cancelled before it ran.',
+          rejectedReason: 'changed my mind',
+        },
+      });
+      const running = await propose(k, 'config:b');
+      await k.storage.transitionAction(running.id, ['proposed'], {
+        state: 'approved',
+        approvedAt: 1,
+      });
+      await k.storage.transitionAction(running.id, ['approved'], {
+        state: 'running',
+        startedAt: 1,
+      });
+      expect(await k.service.reject('seed', running.id, undefined, adminRequest())).toEqual({
+        status: 'not_proposed',
+        state: 'running',
+      });
+    });
+
+    it('shares one gate read between views of the same open action', async () => {
+      const k = await kit();
+      const action = await propose(k);
+      await k.service.view('seed', action.id);
+      await k.service.view('seed', action.id);
+      expect(k.handlers[0].validate).toHaveBeenCalledTimes(1);
+      await k.storage.transitionAction(action.id, ['proposed'], {
+        state: 'approved',
+        approvedAt: 1,
+      });
+      await k.service.view('seed', action.id);
+      expect(k.handlers[0].validate).toHaveBeenCalledTimes(2);
+    });
+
     it('rejects with a trimmed reason, and refuses one that is not proposed', async () => {
       const k = await kit();
       const action = await propose(k);

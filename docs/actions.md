@@ -108,6 +108,8 @@ Before each command goes out, BetterDB records that it is sending it, so an inst
 | Server | Valkey 9.0+ cluster | A cluster |
 | ACL | [`+cluster\|cancelslotmigrations`](minimum-acl.md#actions-cancel-a-stuck-slot-migration) | [`+config\|set`, `+config\|rewrite`](minimum-acl.md#actions-apply-a-recommended-config-change) |
 
+An approved action that has not started can be cancelled with **Cancel this action** on its card. It ends **Rejected**, and like a rejected proposal it is not proposed again for 7 days. An action that is already running cannot be cancelled.
+
 A revert does not depend on the kind's mode: a change that already ran can be undone after the kind is lowered to Recommend or Observe. The other checks, such as the install flag, still apply to it.
 
 A mode can always be lowered. Support only limits how far it can be raised, so a kind can go from Approve to Recommend while a temporary limit holds it at Observe.

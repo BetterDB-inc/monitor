@@ -379,9 +379,11 @@ export class ConfigSetKind implements ActionKindHandler {
         await record(
           result(
             'failed',
-            check.status === 'replied'
-              ? 'The value did not change.'
-              : `Could not read the value back (${errorText(check)}).`,
+            check.status !== 'replied'
+              ? `Could not read the value back (${errorText(check)}).`
+              : after === before
+                ? 'The value did not change.'
+                : `The server stores ${after ?? 'no value'} for ${target}, so the change could not be confirmed.`,
             before,
             after,
           ),

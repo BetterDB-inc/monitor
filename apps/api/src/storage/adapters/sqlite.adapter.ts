@@ -61,6 +61,8 @@ import {
   actionColumns,
   actionCursor,
   actionFromRow,
+  actionRowCursor,
+  actionsFromRows,
   actionNodesToLock,
   actionPageLimit,
   actionPatchColumns,
@@ -5465,10 +5467,10 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
          ORDER BY created_at DESC, id DESC LIMIT ?`,
       )
       .all(...args, limit + 1) as Record<string, unknown>[];
-    const items = rows.slice(0, limit).map((row) => actionFromRow(row));
+    const page = rows.slice(0, limit);
     return {
-      items,
-      nextCursor: rows.length > limit ? actionCursor(items[items.length - 1]) : null,
+      items: actionsFromRows(page),
+      nextCursor: rows.length > limit ? actionRowCursor(page[page.length - 1]) : null,
     };
   }
 
@@ -5480,7 +5482,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
          ORDER BY created_at ASC, id ASC`,
       )
       .all() as Record<string, unknown>[];
-    return rows.map((row) => actionFromRow(row));
+    return actionsFromRows(rows);
   }
 
   async transitionAction(

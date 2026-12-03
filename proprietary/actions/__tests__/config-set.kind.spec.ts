@@ -362,6 +362,35 @@ describe('ConfigSetKind', () => {
       ]);
     });
 
+    it('treats a value the server stores differently as changed, so a revert sets it back', async () => {
+      const { kind, action, context } = setup({
+        script: (args, nodeId) => {
+          if (args[1] !== 'GET') {
+            stored[nodeId] = '1073741824';
+            return { status: 'replied', reply: 'OK' };
+          }
+          return { status: 'replied', reply: [args[2], stored[nodeId] ?? 'no'] };
+        },
+      });
+      const stored: Record<string, string> = {};
+      const result = await kind.execute(action, context);
+      expect(result.nodes).toEqual([
+        expect.objectContaining({
+          nodeId: 'n1',
+          status: 'failed',
+          before: 'no',
+          after: '1073741824',
+          message: 'The server stores 1073741824 for yes, so the change could not be confirmed.',
+        }),
+      ]);
+      const draft = kind.revert({ ...action, state: 'failed', result });
+      expect(draft?.nodeIds).toEqual(['n1']);
+      expect(draft?.payload).toMatchObject({
+        targets: { n1: 'no' },
+        nodes: [{ nodeId: 'n1', current: '1073741824' }],
+      });
+    });
+
     it('records the unchanged value for a node that refused the change', async () => {
       const { kind, action, context } = setup({
         script: (args) =>
