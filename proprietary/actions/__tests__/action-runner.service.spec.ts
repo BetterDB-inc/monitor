@@ -156,6 +156,12 @@ describe('ActionRunnerService', () => {
       state: 'blocked',
       message: 'Node n1 cannot be reached or is failing.',
     });
+    expect(k.activity.record).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'action.end',
+        details: expect.objectContaining({ state: 'blocked' }),
+      }),
+    );
     expect(k.handlers[0].execute).not.toHaveBeenCalled();
   });
 
@@ -168,6 +174,12 @@ describe('ActionRunnerService', () => {
       state: 'expired',
       message: 'Gone.',
     });
+    expect(k.activity.record).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'action.end',
+        details: expect.objectContaining({ state: 'expired' }),
+      }),
+    );
     expect(k.handlers[0].execute).not.toHaveBeenCalled();
   });
 

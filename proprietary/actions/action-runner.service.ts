@@ -126,10 +126,11 @@ export class ActionRunnerService implements OnModuleInit, OnModuleDestroy {
     if (!handler) return false;
     if ((action.approvedAt ?? action.createdAt) < now - ACTION_APPROVED_TTL_MS) {
       const last = action.gateDecisions[action.gateDecisions.length - 1];
-      await this.storage.transitionAction(action.id, ['approved'], {
+      const blocked = await this.storage.transitionAction(action.id, ['approved'], {
         state: 'blocked',
         message: last?.blockers[0]?.detail ?? 'It stayed blocked until it timed out.',
       });
+      if (blocked) await this.recordEnd(blocked);
       return false;
     }
     const gate = await this.actions.gateFor(action, handler, { ignoreMode: true });
@@ -137,11 +138,12 @@ export class ActionRunnerService implements OnModuleInit, OnModuleDestroy {
     if (!gate.allowed) {
       const stale = gate.blockers.find((blocker) => blocker.kind === 'stale');
       if (stale) {
-        await this.storage.transitionAction(action.id, ['approved'], {
+        const expired = await this.storage.transitionAction(action.id, ['approved'], {
           state: 'expired',
           gateDecisions,
           message: stale.detail,
         });
+        if (expired) await this.recordEnd(expired);
       } else if (!sameBlockers(action.gateDecisions[action.gateDecisions.length - 1], gate)) {
         await this.storage.transitionAction(action.id, ['approved'], {
           state: 'approved',

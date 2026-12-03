@@ -432,6 +432,17 @@ describe('MigrationCancelKind', () => {
       expect(kind.replaces(migrationCancelAction(), unrelated)).toBe(false);
     });
 
+    it('sends nothing when the migrations on the source cannot be read right before sending', async () => {
+      const { kind, cluster, context } = setup();
+      cluster.readSlotMoves.mockResolvedValue({
+        report: { ...report([{ name: 'job-1' }]), jobsReadNodeIds: ['n2'] },
+        nodes: [source],
+      });
+      const result = await kind.execute(migrationCancelAction(), context);
+      expect(result.nodes[0]).toMatchObject({ status: 'not_sent' });
+      expect(cluster.cancelSlotMigrations).not.toHaveBeenCalled();
+    });
+
     it('sends nothing when the source is gone', async () => {
       const { kind, cluster, context } = setup();
       cluster.readSlotMoves.mockResolvedValue({ report: report([]), nodes: [] });
