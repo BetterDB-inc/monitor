@@ -475,6 +475,21 @@ const verifiedNodes = (steps: readonly PlacementStep[]): string[] => [
 
 const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
+function foreignJobOf(steps: readonly PlacementStep[], report: RunReport): string | null {
+  const ours = steps.flatMap((step) => (step.job?.jobName ? [step.job.jobName] : []));
+  const foreign = report.jobViews.find(
+    (view) =>
+      view.jobName !== undefined &&
+      !ours.includes(view.jobName) &&
+      !steps.some(
+        (step) =>
+          LIVE_STEP.includes(step.state) &&
+          matchesJob(stepAsRun(step), stepAsRun(step).jobs[0], view),
+      ),
+  );
+  return foreign?.jobName ?? null;
+}
+
 const sameBlockers = (a: PlacementGateResult, b: PlacementGateResult) =>
   a.allowed === b.allowed &&
   JSON.stringify(a.blockers.map((each) => [each.kind, each.scope, each.nodeId ?? null])) ===
@@ -788,22 +803,21 @@ export class PlacementRunner implements SlotMoveFollower {
     if (action.modeAtCreation !== 'auto' || action.kind === 'rollback') return false;
     if (action.state !== 'approved' && action.state !== 'running') return false;
     const seedId = action.connectionId;
-    const entries = this.entriesOf(seedId);
-    const steps = entries.flatMap((each) => each.steps);
-    const ours = steps.flatMap((step) => (step.job?.jobName ? [step.job.jobName] : []));
-    const foreign = report.jobViews.find(
-      (view) =>
-        view.jobName !== undefined &&
-        !ours.includes(view.jobName) &&
-        !steps.some(
-          (step) =>
-            LIVE_STEP.includes(step.state) &&
-            matchesJob(stepAsRun(step), stepAsRun(step).jobs[0], view),
-        ),
-    );
-    if (!foreign?.jobName) return false;
-    await this.pauseAuto(seedId, foreign.jobName);
+    const cached = this.entriesOf(seedId).flatMap((each) => each.steps);
+    if (!foreignJobOf(cached, report)) return false;
+    const stored = await this.storedStepsOf(seedId);
+    const jobName = foreignJobOf([...cached, ...stored], report);
+    if (!jobName) return false;
+    await this.pauseAuto(seedId, jobName);
     return true;
+  }
+
+  private async storedStepsOf(seedId: string): Promise<PlacementStep[]> {
+    const open = (await this.store.listOpenPlacementActions()).filter(
+      (each) => each.connectionId === seedId,
+    );
+    const reads = await Promise.all(open.map((each) => this.store.getPlacementAction(each.id)));
+    return reads.flatMap((read) => read?.steps ?? []);
   }
 
   async launchApproved(
