@@ -20,9 +20,10 @@ interface NextOutcomePage {
   to: number;
 }
 
-function windowOf(rangeMs: number): { from: number; to: number } {
-  const to = Date.now();
-  return { from: Math.max(0, to - rangeMs), to };
+// Only the start is sent: the server ends the window at its own now, so a browser clock that
+// runs behind does not hide the newest changes. Later pages reuse the window it returns.
+function windowOf(rangeMs: number): { from: number } {
+  return { from: Math.max(0, Date.now() - rangeMs) };
 }
 
 // Records carry the approver's email for admins only, so a cached page belongs to the viewer

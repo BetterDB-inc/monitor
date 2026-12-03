@@ -184,7 +184,7 @@ describe('Outcomes page', () => {
     expect(screen.getByText('projected 1.30x')).toBeTruthy();
     expect(screen.getByText('ops@example.com')).toBeTruthy();
     expect(screen.getByText('Improved', { selector: 'div.rounded-full' })).toBeTruthy();
-    expect(screen.getByText('12,000 → 11,500 keys')).toBeTruthy();
+    expect(screen.getByText('11,500 of 12,000 keys deleted')).toBeTruthy();
     expect(screen.getByText('System')).toBeTruthy();
     expect(screen.getByText('In progress', { selector: 'div.rounded-full' })).toBeTruthy();
     expect(screen.getAllByText('—').length).toBeGreaterThan(0);
@@ -224,10 +224,11 @@ describe('Outcomes page', () => {
     const now = vi.spyOn(Date, 'now').mockReturnValue(1_000 * DAY);
     renderPage();
     await waitFor(() => expect(listOutcomes).toHaveBeenCalled());
-    expect(listOutcomes.mock.calls[0][1].to).toBe(1_000 * DAY);
+    expect(listOutcomes.mock.calls[0][1]).toMatchObject({ from: 970 * DAY });
+    expect(listOutcomes.mock.calls[0][1].to).toBeUndefined();
     now.mockReturnValue(1_001 * DAY);
     fireEvent.change(screen.getByLabelText('Period'), { target: { value: '7d' } });
-    await waitFor(() => expect(listOutcomes.mock.calls.at(-1)![1].to).toBe(1_001 * DAY));
+    await waitFor(() => expect(listOutcomes.mock.calls.at(-1)![1].from).toBe(994 * DAY));
     now.mockRestore();
   });
 
@@ -255,7 +256,9 @@ describe('Outcomes page', () => {
     await waitFor(() => expect(listOutcomes).toHaveBeenCalled());
     const [connectionId, params] = listOutcomes.mock.calls[0];
     expect(connectionId).toBe('conn-1');
-    expect(params.to - params.from).toBe(30 * DAY);
+    expect(Date.now() - params.from).toBeLessThan(30 * DAY + 60_000);
+    expect(Date.now() - params.from).toBeGreaterThanOrEqual(30 * DAY);
+    expect(params.to).toBeUndefined();
     expect(params.kinds).toBeUndefined();
     const [, summaryParams] = getOutcomeSummary.mock.calls[0];
     expect(summaryParams).toMatchObject({ scope: 'connection' });
@@ -265,7 +268,8 @@ describe('Outcomes page', () => {
     renderPage('/outcomes?range=7d&scope=all&kind=slot_move,bulk_delete&verdict=worse');
     await waitFor(() => expect(listOutcomes).toHaveBeenCalled());
     const [, params] = listOutcomes.mock.calls[0];
-    expect(params.to - params.from).toBe(7 * DAY);
+    expect(Date.now() - params.from).toBeLessThan(7 * DAY + 60_000);
+    expect(Date.now() - params.from).toBeGreaterThanOrEqual(7 * DAY);
     expect(params.kinds).toEqual(['slot_move', 'bulk_delete']);
     expect(params.verdicts).toEqual(['worse']);
     expect(getOutcomeSummary.mock.calls[0][1]).toMatchObject({ scope: 'all' });
@@ -282,7 +286,8 @@ describe('Outcomes page', () => {
 
     await waitFor(() => {
       const [, params] = listOutcomes.mock.calls.at(-1)!;
-      expect(params.to - params.from).toBe(DAY);
+      expect(Date.now() - params.from).toBeLessThan(DAY + 60_000);
+      expect(Date.now() - params.from).toBeGreaterThanOrEqual(DAY);
       expect(params.kinds).toEqual(['slot_move']);
       expect(params.verdicts).toEqual(['worse']);
     });

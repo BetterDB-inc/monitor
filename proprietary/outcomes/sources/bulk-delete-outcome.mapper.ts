@@ -38,7 +38,10 @@ export function bulkDeleteOutcomeOf(audit: StoredBulkDeleteAudit): OutcomeRecord
     sourceId: audit.id,
     connectionId: audit.connectionId,
     kind: 'bulk_delete',
-    title: `Deleted keys matching ${matchOf(audit.match)}`,
+    title:
+      audit.status === 'completed'
+        ? `Deleted keys matching ${matchOf(audit.match)}`
+        : `Bulk delete of keys matching ${matchOf(audit.match)}`,
     trigger: 'manual',
     actor: null,
     startedAt: audit.timestamp,

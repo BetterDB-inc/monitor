@@ -127,7 +127,14 @@ function ResultCell({ record }: { record: OutcomeRecord }) {
   if (!metric) return <span className="text-muted-foreground">—</span>;
   const value = (number: number | null) =>
     number === null ? '—' : formatOutcomeValue(number, metric.unit);
-  const unit = metric.unit === 'keys' ? ' keys' : '';
+  if (metric.unit === 'keys') {
+    return (
+      <div title={metric.label}>
+        {value(metric.measured)} of {value(metric.before)} keys deleted
+      </div>
+    );
+  }
+  const unit = '';
   return (
     <div title={metric.label}>
       <div>

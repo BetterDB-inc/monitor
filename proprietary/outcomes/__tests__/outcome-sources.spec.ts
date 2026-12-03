@@ -93,9 +93,9 @@ describe('PlacementOutcomeSource', () => {
     expect(storage.listPlacementActions).toHaveBeenCalledTimes(3);
     expect(read.truncated).toBe(false);
     expect(read.records.map((each) => [each.sourceId, each.verdict])).toEqual([
-      ['a1', 'improved'],
+      ['a1', 'not_measured'],
       ['a2', 'reverted'],
-      ['early', 'improved'],
+      ['early', 'not_measured'],
     ]);
   });
 

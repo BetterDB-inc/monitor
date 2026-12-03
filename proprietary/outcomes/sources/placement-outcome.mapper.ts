@@ -77,8 +77,9 @@ function reasonText(stored: StoredVerdict | null): string | null {
 
 const plural =(count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`;
 
-function titleOf(action: PlacementAction): string {
+function titleOf(action: PlacementAction, verdict: OutcomeVerdict): string {
   const shard = action.sourceShardId.slice(0, 8);
+  if (verdict === 'failed' || verdict === 'pending') return `Slot move off shard ${shard}`;
   const short = `Moved slots off shard ${shard}`;
   const plan = action.plan;
   if (typeof plan !== 'object' || plan === null) return short;
@@ -105,12 +106,17 @@ function judged(
   const message = action.message || null;
   switch (action.state) {
     case 'succeeded':
-      return stored?.verdict === 'worse'
-        ? {
-            verdict: 'worse',
-            detail: message ?? 'Made a target worse and was kept (automatic rollback is off).',
-          }
-        : { verdict: 'improved', detail: message ?? 'Node CPU dropped as projected.' };
+      if (stored?.verdict === 'worse') {
+        return {
+          verdict: 'worse',
+          detail: message ?? 'Made a target worse and was kept (automatic rollback is off).',
+        };
+      }
+      // A move stored before moves were verified has no verdict; nothing was measured for it.
+      if (!stored) {
+        return { verdict: 'not_measured', detail: message ?? 'The move finished; it was not measured.' };
+      }
+      return { verdict: 'improved', detail: message ?? 'Node CPU dropped as projected.' };
     case 'ineffective':
       return {
         verdict: 'no_change',
@@ -145,6 +151,9 @@ function withRollback(
   own: { verdict: OutcomeVerdict; detail: string },
 ): { verdict: OutcomeVerdict; detail: string } {
   if (!rollback || rollback.id !== action.rolledBackBy) return own;
+  // The original's own state can lag its rollback (the write that ends it can be missed), so
+  // a rollback that is done decides first.
+  if (rollback.state === 'rolled_back') return { verdict: 'reverted', detail: 'Rolled back.' };
   const open = PLACEMENT_OPEN_STATES.includes(rollback.state);
   // A rollback retried by hand leaves the original rollback_failed or rollback_blocked until
   // the retry ends.
@@ -153,7 +162,6 @@ function withRollback(
       ? { verdict: 'pending', detail: 'Being rolled back.' }
       : own;
   }
-  if (rollback.state === 'rolled_back') return { verdict: 'reverted', detail: 'Rolled back.' };
   if (open) return { verdict: 'pending', detail: 'Being rolled back.' };
   // The move keeps its own state when a rollback by hand ends early, but some slots may be
   // back on the source, so its verdict no longer describes what is in place.
@@ -180,7 +188,7 @@ export function placementOutcomeOf(
     sourceId: action.id,
     connectionId: action.connectionId,
     kind: 'slot_move',
-    title: titleOf(action),
+    title: titleOf(action, verdict),
     detail,
     trigger: action.modeAtCreation === 'auto' ? 'automatic' : 'approved',
     actor: action.approvedBy

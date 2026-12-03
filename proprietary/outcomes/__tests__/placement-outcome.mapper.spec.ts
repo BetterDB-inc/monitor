@@ -73,7 +73,7 @@ describe('placementOutcomeOf', () => {
     ['aborted_pending', null, 'pending', 'In progress.'],
     ['rolling_back', verdict({ verdict: 'worse' }), 'pending', 'In progress.'],
     ['succeeded', verdict(), 'improved', 'Node CPU dropped as projected.'],
-    ['succeeded', null, 'improved', 'Node CPU dropped as projected.'],
+    ['succeeded', null, 'not_measured', 'The move finished; it was not measured.'],
     [
       'succeeded',
       verdict({ verdict: 'worse' }),
@@ -371,6 +371,27 @@ describe('placementOutcomeOf', () => {
     it('keeps an automatic rollback in progress pending by its own state', () => {
       const rolling = action({ state: 'rolling_back', rolledBackBy: 'r1' });
       expect(placementOutcomeOf(rolling, { id: 'r1', state: 'running' })?.verdict).toBe('pending');
+    });
+
+    it('is reverted once the rollback is done, even if the original was left rollback_failed', () => {
+      const lagging = action({
+        state: 'rollback_failed',
+        rolledBackBy: 'r2',
+        verdict: verdict({ verdict: 'worse' }),
+      });
+      expect(placementOutcomeOf(lagging, { id: 'r2', state: 'rolled_back' })).toMatchObject({
+        verdict: 'reverted',
+        revertedBySourceId: 'r2',
+      });
+    });
+
+    it('does not title a failed or running move as moved', () => {
+      expect(placementOutcomeOf(action({ state: 'failed' }))?.title).toBe(
+        'Slot move off shard abcdef01',
+      );
+      expect(placementOutcomeOf(action({ state: 'running' }))?.title).toBe(
+        'Slot move off shard abcdef01',
+      );
     });
 
     it('keeps its own verdict when the rollback was not read', () => {
