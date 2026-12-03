@@ -111,10 +111,11 @@ export class OutcomesService {
     const connections = await this.storage.getConnections();
     const records: Pick<OutcomeRecord, 'kind' | 'verdict'>[] = [];
     const seen = new Set<string>();
+    const alreadyRead = new Set<string>();
     const failures: string[] = [];
     let sources: OutcomeSourceStatus[] | null = null;
     for (const connection of connections) {
-      const read = await this.read(connection.id, window, now);
+      const read = await this.read(connection.id, window, now, alreadyRead);
       for (const { id, kind, verdict } of read.records) {
         if (seen.has(id)) continue;
         seen.add(id);
@@ -145,14 +146,25 @@ export class OutcomesService {
     return this.license?.hasFeature(source.feature) === true;
   }
 
-  private async read(connectionId: string, window: OutcomeWindow, now: number): Promise<OutcomeRead> {
+  // `alreadyRead` spans the connections of one summary: a history that several connections
+  // share (a cluster's slot moves, stored under its seed) is read once, not once per member.
+  private async read(
+    connectionId: string,
+    window: OutcomeWindow,
+    now: number,
+    alreadyRead?: Set<string>,
+  ): Promise<OutcomeRead> {
     const available = this.sources.map((source) => this.licensed(source));
     const settled = await Promise.allSettled(
-      this.sources.map((source, index) =>
-        available[index]
-          ? source.read(connectionId, window.from, window.to, now)
-          : Promise.resolve({ records: [], truncated: false }),
-      ),
+      this.sources.map((source, index) => {
+        if (!available[index]) return Promise.resolve({ records: [], truncated: false });
+        if (alreadyRead) {
+          const key = `${source.source}:${source.storedUnder?.(connectionId) ?? connectionId}`;
+          if (alreadyRead.has(key)) return Promise.resolve({ records: [], truncated: false });
+          alreadyRead.add(key);
+        }
+        return source.read(connectionId, window.from, window.to, now);
+      }),
     );
     const failures: string[] = [];
     const records: OutcomeRecord[] = [];

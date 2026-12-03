@@ -25,12 +25,16 @@ export class PlacementOutcomeSource implements OutcomeSource {
     @Optional() private readonly registry?: ConnectionRegistry,
   ) {}
 
+  storedUnder(connectionId: string): string {
+    return this.registry?.getConfig(connectionId)?.membership?.seedId ?? connectionId;
+  }
+
   async read(connectionId: string, from: number, to: number): Promise<OutcomeSourceRead> {
     const rollbacks = new Map<string, PlacementRollbackRead>();
     const originals: PlacementAction[] = [];
     let cursor: string | undefined;
     let truncated = false;
-    const seedId = this.registry?.getConfig(connectionId)?.membership?.seedId ?? connectionId;
+    const seedId = this.storedUnder(connectionId);
     do {
       const page = await this.storage.listPlacementActions(seedId, {
         startedOnly: true,

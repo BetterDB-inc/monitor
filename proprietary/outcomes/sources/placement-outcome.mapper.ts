@@ -158,6 +158,14 @@ function withRollback(
   }
   if (rollback.state === 'rolled_back') return { verdict: 'reverted', detail: 'Rolled back.' };
   if (open) return { verdict: 'pending', detail: 'Being rolled back.' };
+  // The move keeps its own state when a rollback by hand ends early, but some slots may be
+  // back on the source, so its verdict no longer describes what is in place.
+  if (PLACEMENT_ROLLBACK_RETRYABLE.includes(rollback.state)) {
+    return {
+      verdict: 'worse',
+      detail: 'A rollback by hand did not complete; some slots may have moved back.',
+    };
+  }
   return own;
 }
 

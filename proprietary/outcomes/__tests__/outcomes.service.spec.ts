@@ -315,6 +315,27 @@ describe('OutcomesService.summary', () => {
     expect(summary).toMatchObject({ connections: 2, total: 1 });
   });
 
+  it('reads a history that several connections share once for all connections', async () => {
+    const { service, placement, cache } = setup({ connections: ['seed', 'm1', 'm2'] });
+    Object.assign(placement, { storedUnder: () => 'seed' });
+    const move = record('placement', 'p1', NOW - 1, 'slot_move', 'improved', 'seed');
+    placement.read.mockResolvedValue({ records: [move], truncated: false });
+
+    const summary = await service.summary('all', null, undefined, undefined, NOW);
+
+    expect(summary).toMatchObject({ connections: 3, total: 1 });
+    expect(placement.read).toHaveBeenCalledTimes(1);
+    expect(cache.read).toHaveBeenCalledTimes(3);
+  });
+
+  it('still reads the shared history for a single connection', async () => {
+    const { service, placement } = setup();
+    Object.assign(placement, { storedUnder: () => 'seed' });
+    await service.summary('connection', 'c1', undefined, undefined, NOW);
+    await service.summary('connection', 'c1', undefined, undefined, NOW);
+    expect(placement.read).toHaveBeenCalledTimes(2);
+  });
+
   it('reports the sources when there are no connections', async () => {
     const { service } = setup({ connections: [], features: [Feature.BULK_DELETE] });
     const summary = await service.summary('all', null, undefined, undefined, NOW);

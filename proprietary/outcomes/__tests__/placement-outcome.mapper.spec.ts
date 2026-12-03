@@ -331,12 +331,14 @@ describe('placementOutcomeOf', () => {
     });
 
     it.each<PlacementActionState>(['rollback_failed', 'rollback_blocked'])(
-      'keeps its own verdict when the rollback ended %s',
+      'is worse, and says why, when a rollback by hand ended %s',
       (state) => {
         expect(placementOutcomeOf(original('succeeded'), { id: 'r1', state })).toMatchObject({
-          verdict: 'improved',
+          verdict: 'worse',
+          detail: 'A rollback by hand did not complete; some slots may have moved back.',
           revertedBySourceId: null,
         });
+        expect(placementOutcomeOf(original('ineffective'), { id: 'r1', state })?.verdict).toBe('worse');
       },
     );
 
