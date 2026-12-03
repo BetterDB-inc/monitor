@@ -42,6 +42,7 @@ export interface InstallFacts {
   rebalanceRefusal: string | null;
   env: Record<string, string | undefined>;
   signIn: boolean;
+  enterprise: boolean;
 }
 
 export function rebalanceShards(
@@ -82,6 +83,8 @@ export function supportFacts(install: InstallFacts): PlacementSupportFacts {
     memoryStorage: String(install.env.STORAGE_TYPE ?? 'memory') === 'memory',
     signIn: install.signIn,
     cloud: isCloudModeValue(install.env.CLOUD_MODE),
+    autoFlag: String(install.env.BETTERDB_PLACEMENT_AUTO) === 'true',
+    autoEntitled: install.enterprise,
   };
 }
 
