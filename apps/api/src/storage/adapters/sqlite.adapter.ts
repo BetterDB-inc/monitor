@@ -144,6 +144,7 @@ import {
   CaptureTriggerPatch,
   CaptureTriggerStatus,
   PlacementActionExpect,
+  PlacementCreateOptions,
 } from '../../common/interfaces/storage-port.interface';
 import type {
   VectorIndexSnapshot,
@@ -5096,6 +5097,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
   async createPlacementActionIfNoneOpen(
     action: PlacementAction,
     steps: PlacementStep[],
+    options: PlacementCreateOptions = {},
   ): Promise<PlacementAction | null> {
     const db = this.db;
     if (!db) throw new Error('Database not initialized');
@@ -5106,11 +5108,18 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         const taken = db
           .prepare(
             `SELECT 1 FROM placement_actions
-           WHERE connection_id = ? AND source_shard_id = ?
+           WHERE connection_id = ?
              AND state IN (${PLACEMENT_OPEN_STATES.map(() => '?').join(', ')})
+             AND (source_shard_id = ?
+               OR (? = 1 AND mode_at_creation = 'auto' AND kind <> 'rollback'))
            LIMIT 1`,
           )
-          .get(action.connectionId, action.sourceShardId, ...PLACEMENT_OPEN_STATES);
+          .get(
+            action.connectionId,
+            ...PLACEMENT_OPEN_STATES,
+            action.sourceShardId,
+            options.oneAutoPerConnection === true ? 1 : 0,
+          );
         return taken ? null : insertPlacementAction(db, stored, steps);
       })
       .immediate();

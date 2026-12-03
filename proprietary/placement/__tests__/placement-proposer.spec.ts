@@ -506,6 +506,39 @@ describe('PlacementProposer', () => {
       expect(t.launched.map(({ action }) => action.id)).toEqual(['p1']);
     });
 
+    it('starts one Auto action when two monitors on one storage act on the same pass, on nodes their plans do not share', async () => {
+      const t = auto();
+      t.triggers.set('src2', over());
+      t.triggers.set('t3', over('under'));
+      t.triggers.set('t4', over('under'));
+      const otherLaunched: string[] = [];
+      const other = new PlacementProposer({
+        monitorId: 'monitor-2',
+        store: t.store,
+        plansOf: () => [plan('src2', ['t3', 't4'])],
+        triggerOf: (_seedId, shardId) => t.triggers.get(shardId) ?? null,
+        policyOf: async () => t.policy,
+        budgetOf: async () => t.budget,
+        bytesPerKeyOf: async () => 50,
+        knows: () => true,
+        expire: (actionId, message) => t.runner.expireProposal(actionId, message),
+        launch: async (action) => {
+          otherLaunched.push(action.id);
+        },
+        autoGateOf: async () => ({
+          gate: { allowed: true, blockers: [], warnings: [] },
+          pingBaseline: [],
+        }),
+        now: t.clock,
+        newId: () => 'q1',
+      });
+
+      await Promise.all([t.proposer.proposeFor('seed'), other.proposeFor('seed')]);
+
+      expect([...t.launched.map(({ action }) => action.id), ...otherLaunched]).toHaveLength(1);
+      expect(await stored(t)).toHaveLength(1);
+    });
+
     it('proposes nothing for a cluster stored in Auto while only Approve is available', async () => {
       const t = setup();
       await t.store.savePlacementMode({ connectionId: 'seed', mode: 'auto', updatedAt: START });

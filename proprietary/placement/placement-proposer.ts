@@ -471,7 +471,9 @@ export class PlacementProposer {
       anomalyEventIds: [],
       message: null,
     };
-    const created = await this.store.createPlacementActionIfNoneOpen(action, steps);
+    const created = await this.store.createPlacementActionIfNoneOpen(action, steps, {
+      oneAutoPerConnection: auto,
+    });
     if (!created) return null;
     if (!auto) this.deps.proposed?.(created, steps);
     return { action: created, steps };

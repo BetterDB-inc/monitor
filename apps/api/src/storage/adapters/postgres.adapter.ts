@@ -140,6 +140,7 @@ import {
   ScheduledCaptureQueryOptions,
   ScheduledCapturePatch,
   PlacementActionExpect,
+  PlacementCreateOptions,
 } from '../../common/interfaces/storage-port.interface';
 import type {
   ActorSource,
@@ -4985,19 +4986,29 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
   async createPlacementActionIfNoneOpen(
     action: PlacementAction,
     steps: PlacementStep[],
+    options: PlacementCreateOptions = {},
   ): Promise<PlacementAction | null> {
     assertPlacementSteps(action, steps);
     const stored = placementActionToCreate(action, Date.now());
+    const oneAuto = options.oneAutoPerConnection === true;
     return this.inTransaction(async (client) => {
+      if (oneAuto) {
+        await client.query(
+          `SELECT pg_advisory_xact_lock(hashtext('betterdb.placement-auto:' || current_schema() || ':' || $1))`,
+          [action.connectionId],
+        );
+      }
       await client.query(
         `SELECT pg_advisory_xact_lock(hashtext('betterdb.placement-proposal:' || current_schema() || ':' || $1 || ':' || $2))`,
         [action.connectionId, action.sourceShardId],
       );
       const taken = await client.query(
         `SELECT 1 FROM placement_actions
-         WHERE connection_id = $1 AND source_shard_id = $2 AND state = ANY($3)
+         WHERE connection_id = $1 AND state = ANY($3)
+           AND (source_shard_id = $2
+             OR ($4 AND mode_at_creation = 'auto' AND kind <> 'rollback'))
          LIMIT 1`,
-        [action.connectionId, action.sourceShardId, [...PLACEMENT_OPEN_STATES]],
+        [action.connectionId, action.sourceShardId, [...PLACEMENT_OPEN_STATES], oneAuto],
       );
       return taken.rowCount === 0 ? insertPlacementAction(client, stored, steps) : null;
     });

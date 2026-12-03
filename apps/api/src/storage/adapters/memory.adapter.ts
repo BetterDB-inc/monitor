@@ -144,6 +144,7 @@ import type {
   KvCacheSampleQuery,
   KvCacheSampleTotals,
   PlacementActionExpect,
+  PlacementCreateOptions,
 } from '../../common/interfaces/storage-port.interface';
 import type {
   ReadinessBand,
@@ -1630,12 +1631,16 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
   async createPlacementActionIfNoneOpen(
     action: PlacementAction,
     steps: PlacementStep[],
+    options: PlacementCreateOptions = {},
   ): Promise<PlacementAction | null> {
     const taken = [...this.placementActions.values()].some(
       (each) =>
         each.connectionId === action.connectionId &&
-        each.sourceShardId === action.sourceShardId &&
-        PLACEMENT_OPEN_STATES.includes(each.state),
+        PLACEMENT_OPEN_STATES.includes(each.state) &&
+        (each.sourceShardId === action.sourceShardId ||
+          (options.oneAutoPerConnection === true &&
+            each.modeAtCreation === 'auto' &&
+            each.kind !== 'rollback')),
     );
     return taken ? null : this.createPlacementAction(action, steps);
   }
