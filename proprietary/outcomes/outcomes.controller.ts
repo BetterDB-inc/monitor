@@ -55,13 +55,21 @@ function listOf<T extends string>(value: unknown, name: string, allowed: readonl
   return items as T[];
 }
 
+// `range` is a period that ends now, by the server's clock: a browser whose clock is off asks
+// for "the last 24 hours" and gets exactly that. An explicit `from` wins over it.
+function startOf(from: number | undefined, range: unknown): number | undefined {
+  const rangeMs = wholeNumber(once(range, 'range'), 'range', 1);
+  if (from !== undefined || rangeMs === undefined) return from;
+  return Math.max(0, Date.now() - rangeMs);
+}
+
 function parseListQuery(query: Record<string, unknown> | undefined): OutcomeListParams {
-  const { from, to, kind, verdict, cursor, limit } = query ?? {};
+  const { from, to, range, kind, verdict, cursor, limit } = query ?? {};
   const params: OutcomeListParams = {};
   const kinds = listOf(kind, 'kind', OUTCOME_ACTION_KINDS);
   const verdicts = listOf(verdict, 'verdict', OUTCOME_VERDICTS);
   const after = once(cursor, 'cursor');
-  const fromMs = wholeNumber(once(from, 'from'), 'from', 0);
+  const fromMs = startOf(wholeNumber(once(from, 'from'), 'from', 0), range);
   const toMs = wholeNumber(once(to, 'to'), 'to', 0);
   const pageSize = wholeNumber(once(limit, 'limit'), 'limit', 1);
   if (kinds) params.kinds = kinds;
@@ -132,9 +140,9 @@ export class OutcomesController {
     @ConnectionId() connectionId: string | undefined,
     @Query() query: Record<string, unknown>,
   ): Promise<OutcomeSummary> {
-    const { from, to, scope } = query ?? {};
+    const { from, to, range, scope } = query ?? {};
     const parsedScope = parseScope(scope);
-    const fromMs = wholeNumber(once(from, 'from'), 'from', 0);
+    const fromMs = startOf(wholeNumber(once(from, 'from'), 'from', 0), range);
     const toMs = wholeNumber(once(to, 'to'), 'to', 0);
     if (parsedScope === 'connection' && !connectionId) {
       throw new BadRequestException(

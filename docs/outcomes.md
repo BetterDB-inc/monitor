@@ -60,6 +60,7 @@ The changes of the connection given in the `x-connection-id` header, newest firs
 | --- | --- |
 | `from`, `to` | The period in milliseconds since the epoch, whole numbers. `to` defaults to now and `from` to 30 days before `to`. |
 | `kind` | Comma-separated kinds: `slot_move`, `cache_threshold_adjust`, `cache_tool_ttl_adjust`, `cache_invalidate`, `bulk_delete`. |
+| `range` | A period in milliseconds that ends now by the server's clock. Ignored when `from` is given. |
 | `verdict` | Comma-separated verdicts: `improved`, `no_change`, `worse`, `reverted`, `inconclusive`, `failed`, `pending`, `not_measured`. |
 | `cursor` | The `nextCursor` of the previous page. |
 | `limit` | Changes per page, 50 by default, at most 200. |

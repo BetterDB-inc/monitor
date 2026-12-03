@@ -6,7 +6,12 @@ import type {
   OutcomeSummaryScope,
 } from '@betterdb/shared';
 
-export interface OutcomeSummaryParams {
+// `rangeMs` asks for a period ending now by the server's clock.
+export interface OutcomeWindowParams {
+  rangeMs?: number;
+}
+
+export interface OutcomeSummaryParams extends OutcomeWindowParams {
   from?: number;
   to?: number;
   scope?: OutcomeSummaryScope;
@@ -23,12 +28,13 @@ function queryOf(entries: Array<[string, string | number | undefined]>): string 
 
 export function listOutcomes(
   connectionId: string,
-  params: OutcomeListParams = {},
+  params: OutcomeListParams & OutcomeWindowParams = {},
   signal?: AbortSignal,
 ): Promise<OutcomePage> {
   const query = queryOf([
     ['from', params.from],
     ['to', params.to],
+    ['range', params.rangeMs],
     ['kind', params.kinds?.join(',')],
     ['verdict', params.verdicts?.join(',')],
     ['cursor', params.cursor],
@@ -48,6 +54,7 @@ export function getOutcomeSummary(
   const query = queryOf([
     ['from', params.from],
     ['to', params.to],
+    ['range', params.rangeMs],
     ['scope', params.scope],
   ]);
   return fetchApi<OutcomeSummary>(`/outcomes/summary${query}`, {

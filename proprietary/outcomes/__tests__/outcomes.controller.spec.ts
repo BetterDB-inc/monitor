@@ -75,6 +75,21 @@ describe('OutcomesController.list', () => {
     });
   });
 
+  it('turns a range into a start by the server clock, and lets an explicit start win', async () => {
+    const { service, controller } = setup();
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(1_000_000);
+    await controller.list('c1', { range: '600000' }, actor('admin'));
+    expect(service.list).toHaveBeenLastCalledWith('c1', { from: 400_000 });
+    await controller.list('c1', { range: '600000', from: '10' }, actor('admin'));
+    expect(service.list).toHaveBeenLastCalledWith('c1', { from: 10 });
+    await controller.summary('c1', { range: '600000' });
+    expect(service.summary).toHaveBeenLastCalledWith('connection', 'c1', 400_000, undefined);
+    clock.mockRestore();
+    await expect(controller.list('c1', { range: 'soon' }, actor('admin'))).rejects.toMatchObject({
+      status: 400,
+    });
+  });
+
   it('passes no filters for an empty query', async () => {
     const { service, controller } = setup();
     await controller.list('c1', {}, actor('admin'));

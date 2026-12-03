@@ -11,6 +11,7 @@ import {
   type OutcomeSummary,
   type OutcomeSummaryScope,
 } from '@betterdb/shared';
+import { ConnectionRegistry } from '@app/connections/connection-registry.service';
 import type { StoragePort } from '@app/common/interfaces/storage-port.interface';
 import { LicenseService } from '@proprietary/licenses';
 import {
@@ -63,7 +64,15 @@ export class OutcomesService {
     @Inject(OUTCOME_SOURCES) private readonly sources: OutcomeSource[],
     @Inject('STORAGE_CLIENT') private readonly storage: StoragePort,
     @Optional() private readonly license?: LicenseService,
+    @Optional() private readonly registry?: ConnectionRegistry,
   ) {}
+
+  // Agent connections live only in the registry, and storage still holds auto-registered
+  // cluster members that were retired, so the registry is the list to count over.
+  private async connectionIds(): Promise<string[]> {
+    if (this.registry) return this.registry.list().map((connection) => connection.id);
+    return (await this.storage.getConnections()).map((connection) => connection.id);
+  }
 
   async list(
     connectionId: string,
@@ -108,14 +117,14 @@ export class OutcomesService {
       this.warnFailures(read.failures);
       return summarise(read.records, { ...window, scope, connections: 1 }, read.sources);
     }
-    const connections = await this.storage.getConnections();
+    const connections = await this.connectionIds();
     const records: Pick<OutcomeRecord, 'kind' | 'verdict'>[] = [];
     const seen = new Set<string>();
     const alreadyRead = new Set<string>();
     const failures: string[] = [];
     let sources: OutcomeSourceStatus[] | null = null;
-    for (const connection of connections) {
-      const read = await this.read(connection.id, window, now, alreadyRead);
+    for (const id of connections) {
+      const read = await this.read(id, window, now, alreadyRead);
       for (const { id, kind, verdict } of read.records) {
         if (seen.has(id)) continue;
         seen.add(id);

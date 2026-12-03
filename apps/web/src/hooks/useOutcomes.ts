@@ -20,10 +20,11 @@ interface NextOutcomePage {
   to: number;
 }
 
-// Only the start is sent: the server ends the window at its own now, so a browser clock that
-// runs behind does not hide the newest changes. Later pages reuse the window it returns.
-function windowOf(rangeMs: number): { from: number } {
-  return { from: Math.max(0, Date.now() - rangeMs) };
+// Only the length of the period is sent. The server sets both ends by its own clock, so a
+// browser clock that is off neither hides the newest changes nor shifts the period. Later
+// pages reuse the window the server returned.
+function windowOf(rangeMs: number): { rangeMs: number } {
+  return { rangeMs };
 }
 
 // Records carry the approver's email for admins only, so a cached page belongs to the viewer

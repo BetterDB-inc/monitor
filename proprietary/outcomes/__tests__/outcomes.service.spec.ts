@@ -336,6 +336,27 @@ describe('OutcomesService.summary', () => {
     expect(placement.read).toHaveBeenCalledTimes(2);
   });
 
+  it('counts over the registry, which has agent connections and leaves out retired members', async () => {
+    const { placement, cache, bulk, storage, license } = setup({ connections: ['stored', 'retired'] });
+    const registry = { list: () => [{ id: 'stored' }, { id: 'agent-1' }] };
+    const service = new OutcomesService(
+      [placement, cache, bulk],
+      storage as unknown as StoragePort,
+      license as unknown as LicenseService,
+      registry as unknown as ConstructorParameters<typeof OutcomesService>[3],
+    );
+    bulk.records = [
+      record('bulk_delete', 'b1', NOW - 1, 'bulk_delete', 'not_measured', 'agent-1'),
+      record('bulk_delete', 'b2', NOW - 1, 'bulk_delete', 'not_measured', 'retired'),
+    ];
+
+    const summary = await service.summary('all', null, undefined, undefined, NOW);
+
+    expect(summary).toMatchObject({ connections: 2, total: 1 });
+    expect(bulk.read.mock.calls.map(([id]) => id)).toEqual(['stored', 'agent-1']);
+    expect(storage.getConnections).not.toHaveBeenCalled();
+  });
+
   it('reports the sources when there are no connections', async () => {
     const { service } = setup({ connections: [], features: [Feature.BULK_DELETE] });
     const summary = await service.summary('all', null, undefined, undefined, NOW);
