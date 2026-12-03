@@ -1210,6 +1210,51 @@ export async function runB9(): Promise<ScenarioResult> {
   );
 }
 
+export async function runB12Disjoint(): Promise<ScenarioResult> {
+  const created = await bench(b9Model(), sameBudget(DEFAULT_PLACEMENT_SETTINGS, 'auto'), 'auto');
+  const a = addRunner(created, { name: 'a' });
+  const b = addRunner(created, { name: 'b' });
+  await warm(created);
+  const [planA, planB] = plansOf(created.world.simulation, created.world.settings);
+  const nodesOf = (plan: RebalancePlan | undefined) =>
+    plan ? [plan.sourceShardId, ...plan.moves.map((move) => move.targetShardId)] : [];
+  const shared = nodesOf(planA).filter((node) => nodesOf(planB).includes(node));
+  const [answerA, answerB] = await Promise.all([
+    autoRun(created, a, planA ? [planA] : []),
+    autoRun(created, b, planB ? [planB] : []),
+  ]);
+  const opened = await actionsOf(created.store);
+  const firstSends = stepsSent(created.world.sent);
+  const owner = answerA.status === 'started' ? a : b;
+  const other = owner === a ? b : a;
+  const otherPlan = owner === a ? planB : planA;
+  await runFor(created, 90);
+  const [first] = opened;
+  const ended = (await actionsOf(created.store)).find(
+    ({ action }) => action.id === first?.action.id,
+  );
+  const later = await autoRun(created, other, otherPlan ? [otherPlan] : []);
+  return finish(created, 'B12', 'two monitors whose plans share no node', [
+    check(
+      'the two plans share no node',
+      planA !== undefined && planB !== undefined && shared.length === 0,
+      `plans from ${planA?.sourceShardId ?? 'none'} and ${planB?.sourceShardId ?? 'none'}; shared ${shared.join(', ') || 'none'}`,
+    ),
+    check(
+      'two monitors on one store start one action on the same pass',
+      [answerA.status, answerB.status].filter((status) => status === 'started').length === 1 &&
+        opened.length === 1 &&
+        firstSends === 1,
+      `answers ${answerA.status} and ${answerB.status}; ${opened.length} actions stored; ${firstSends} MIGRATESLOTS`,
+    ),
+    check(
+      'the other plan starts once that action has ended',
+      ended !== undefined && TERMINAL.has(ended.action.state) && later.status === 'started',
+      `first action ${ended?.action.state ?? 'missing'}; then ${later.status}${later.blockedBy ? ` (${later.blockedBy})` : ''}`,
+    ),
+  ]);
+}
+
 export async function runRunnerScenarios(mode: BenchMode = 'approve'): Promise<ScenarioResult[]> {
   const results: ScenarioResult[] = [];
   for (const variant of Object.keys(B1_VARIANTS) as B1Variant[]) {

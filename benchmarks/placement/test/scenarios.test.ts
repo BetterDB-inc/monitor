@@ -117,6 +117,27 @@ test('several hot shards with overlapping targets plan in planRebalances order, 
   );
 });
 
+test('two monitors in Auto whose plans share no node still start one action', async () => {
+  const disjoint = (await everyScenario()).filter(
+    (scenario) => scenario.id === 'B12' && scenario.variant.includes('share no node'),
+  );
+  assert.equal(disjoint.length, 1);
+  assert.deepEqual(
+    disjoint[0].checks.map((each) => each.name),
+    [
+      'the two plans share no node',
+      'two monitors on one store start one action on the same pass',
+      'the other plan starts once that action has ended',
+      'every move is approved by the system in Auto',
+      'Auto pauses only on a slot migration it did not start',
+    ],
+  );
+  assert.deepEqual(
+    disjoint[0].checks.filter((each) => !each.pass).map((each) => `${each.name}: ${each.detail}`),
+    [],
+  );
+});
+
 test('a hot slot under the node CPU limit is not explained as key level', () => {
   const { verdicts } = simulate(b2Model(400_000), 10);
   assert.equal(verdicts.length, 1);
