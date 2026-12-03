@@ -15,7 +15,6 @@ export interface AutoDropInput {
   host: string;
   port: number;
   issues: readonly PlacementSupportIssue[];
-  licenceSettled: boolean;
   recent: readonly PlacementAction[];
   now: number;
 }
@@ -25,14 +24,17 @@ export interface AutoDrop {
   detail: string;
 }
 
-const TRANSIENT: ReadonlySet<PlacementSupportReason> = new Set<PlacementSupportReason>([
+const KEEPS_AUTO: ReadonlySet<PlacementSupportReason> = new Set<PlacementSupportReason>([
   'not_connected',
   'slot_stats_off',
+  'tier',
+  'auto_flag_off',
+  'flag_off',
+  'no_sign_in',
 ]);
 
-function lasting(issue: PlacementSupportIssue, licenceSettled: boolean): boolean {
-  if (issue.unread || TRANSIENT.has(issue.reason)) return false;
-  return issue.reason !== 'tier' || licenceSettled;
+function lasting(issue: PlacementSupportIssue): boolean {
+  return !issue.unread && !KEEPS_AUTO.has(issue.reason);
 }
 
 function trippedBreaker(action: PlacementAction, optIn: PlacementAutoOptIn, now: number): boolean {
@@ -44,14 +46,14 @@ function trippedBreaker(action: PlacementAction, optIn: PlacementAutoOptIn, now:
 }
 
 export function autoDropReason(input: AutoDropInput): AutoDrop | null {
-  const { optIn, host, port, issues, licenceSettled, recent, now } = input;
+  const { optIn, host, port, issues, recent, now } = input;
   if (optIn.host !== host || optIn.port !== port) {
     return {
       reason: 'host_changed',
       detail: `The connection moved from ${optIn.host}:${optIn.port} to ${host}:${port}.`,
     };
   }
-  const blocker = issues.find((issue) => lasting(issue, licenceSettled));
+  const blocker = issues.find(lasting);
   if (blocker) {
     return { reason: 'unsupported', detail: `Auto is no longer supported: ${blocker.detail}` };
   }

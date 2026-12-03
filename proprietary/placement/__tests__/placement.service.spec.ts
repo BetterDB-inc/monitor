@@ -1363,67 +1363,57 @@ describe('PlacementService', () => {
       warn.mockRestore();
     });
 
-    it('drops when the licence lapses to Pro', async () => {
+    it('keeps the shared opt-in and runs as Approve on a monitor whose licence lapses to Pro', async () => {
       const t = await optedIn();
       const lapsed = await setup({ storage: t.storage, enterprise: false });
 
       expect(await lapsed.service.getStatus('seed')).toMatchObject({
-        mode: 'approve',
-        autoDrop: {
-          reason: 'unsupported',
-          detail: 'Auto is no longer supported: Auto needs an Enterprise licence.',
-        },
+        mode: 'auto',
+        effectiveMode: 'approve',
+        autoDrop: null,
       });
+      await (lapsed.runner.setProposer.mock.calls as unknown as Array<[() => Promise<void>]>)[0][0]();
+      expect((await t.storage.getPlacementPolicy('seed'))?.autoOptIn).toBeTruthy();
+      expect(lapsed.webhooks.dispatchPlacementModeChanged).not.toHaveBeenCalled();
+      expect(await t.service.getStatus('seed')).toMatchObject({ mode: 'auto', effectiveMode: 'auto' });
     });
 
-    it('keeps Auto after a restart until the licence is validated, then drops without the feature', async () => {
+    it('keeps the shared opt-in on a monitor with BETTERDB_PLACEMENT_AUTO off', async () => {
+      const t = await optedIn();
+      const off = await setup({
+        storage: t.storage,
+        env: { BETTERDB_PLACEMENT_AUTO: 'false' },
+      });
+
+      expect(await off.service.getStatus('seed')).toMatchObject({
+        mode: 'auto',
+        effectiveMode: 'approve',
+        autoDrop: null,
+      });
+      expect((await t.storage.getPlacementPolicy('seed'))?.autoOptIn).toBeTruthy();
+    });
+
+    it('offers Auto again when the licence is validated as Enterprise between two status reads', async () => {
       const t = await optedIn();
       const restarted = await setup({
         storage: t.storage,
         enterprise: false,
         licenceValidated: false,
       });
-
-      expect(await restarted.service.getStatus('seed')).toMatchObject({ mode: 'auto', autoDrop: null });
-      expect(restarted.webhooks.dispatchPlacementModeChanged).not.toHaveBeenCalled();
-
-      restarted.license.isValidationComplete.mockReturnValue(true);
-      await (restarted.runner.setProposer.mock.calls as unknown as Array<[() => Promise<void>]>)[0][0]();
-
-      expect((await t.storage.getPlacementPolicy('seed'))?.autoDrop?.reason).toBe('unsupported');
-    });
-
-    it('keeps Auto when the licence is validated as Enterprise between two status reads', async () => {
-      const t = await optedIn();
-      const restarted = await setup({
-        storage: t.storage,
-        enterprise: false,
-        licenceValidated: false,
+      expect(await restarted.service.getStatus('seed')).toMatchObject({
+        mode: 'auto',
+        effectiveMode: 'approve',
       });
-      expect(await restarted.service.getStatus('seed')).toMatchObject({ mode: 'auto' });
 
       restarted.license.isValidationComplete.mockReturnValue(true);
       restarted.license.hasFeature.mockReturnValue(true);
 
-      expect(await restarted.service.getStatus('seed')).toMatchObject({ mode: 'auto', autoDrop: null });
-      expect(restarted.webhooks.dispatchPlacementModeChanged).not.toHaveBeenCalled();
-    });
-
-    it('drops Auto on a status read once the licence is validated without the feature', async () => {
-      const t = await optedIn();
-      const restarted = await setup({
-        storage: t.storage,
-        enterprise: false,
-        licenceValidated: false,
-      });
-      expect(await restarted.service.getStatus('seed')).toMatchObject({ mode: 'auto' });
-
-      restarted.license.isValidationComplete.mockReturnValue(true);
-
       expect(await restarted.service.getStatus('seed')).toMatchObject({
-        mode: 'approve',
-        autoDrop: { reason: 'unsupported' },
+        mode: 'auto',
+        effectiveMode: 'auto',
+        autoDrop: null,
       });
+      expect(restarted.webhooks.dispatchPlacementModeChanged).not.toHaveBeenCalled();
     });
 
     it('keeps Auto when the licence check failed and fell back to Community', async () => {

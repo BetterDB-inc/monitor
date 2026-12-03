@@ -409,7 +409,6 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       host: config.host,
       port: config.port,
       issues: support.issues,
-      licenceSettled: this.licenceSettled(),
       recent: (await this.recentActionsOf(seedId, now)) ?? [],
       now,
     });
