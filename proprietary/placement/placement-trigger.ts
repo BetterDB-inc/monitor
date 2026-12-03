@@ -141,7 +141,7 @@ export class PlacementTriggers {
     const sustainMs = settings.sustainMinutes * 60_000;
     const windowStart = sample.timestamp - sustainMs;
     const present = new Set<string>();
-    for (const shard of owning) {
+    for (const shard of sample.shards) {
       present.add(shard.nodeId);
       let shardTrack = shards.get(shard.nodeId);
       if (shard.sustainReset) shardTrack = undefined;
@@ -159,7 +159,8 @@ export class PlacementTriggers {
       const weight = Math.min(sample.timestamp - shardTrack.lastAt, staleMs);
       if (sample.timestamp - shardTrack.lastAt > staleMs) shardTrack.firedAt = null;
       if (!sample.settling && weight > 0) {
-        const over = isOver(shard, owning, sustainMedian, sustainTotal, settings);
+        const over =
+          shard.slotCount > 0 && isOver(shard, owning, sustainMedian, sustainTotal, settings);
         addSpan(shardTrack.buckets, sample.timestamp - weight, sample.timestamp, over);
       }
       shardTrack.lastAt = sample.timestamp;

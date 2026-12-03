@@ -71,11 +71,12 @@ export interface PlacementProposerDeps {
   monitorId?: string;
   expire: (actionId: string, message: string) => Promise<PlacementAction | null>;
   proposed?: (action: PlacementAction, steps: PlacementStep[]) => void;
-  launch?: (
-    action: PlacementAction,
-    steps: PlacementStep[],
+  launch?: (action: PlacementAction, steps: PlacementStep[]) => Promise<void>;
+  loadBeforeOf?: (
+    seedId: string,
+    policy: PlacementProposalPolicy,
     pingBaseline: PlacementPingBaseline[],
-  ) => Promise<void>;
+  ) => Record<string, unknown>;
   autoGateOf?: (
     seedId: string,
     plan: RebalancePlan,
@@ -317,7 +318,7 @@ export class PlacementProposer {
         if (!(await this.expire(existing, message))) continue;
         held.delete(plan.sourceShardId);
       }
-      const created = await this.create(seedId, sized.plan, sized.bytesPerKey, policy, now, false);
+      const created = await this.create(seedId, sized.plan, sized.bytesPerKey, policy, now, null);
       if (created) held.set(plan.sourceShardId, useOf(created.steps));
     }
   }
@@ -328,8 +329,8 @@ export class PlacementProposer {
     policy: PlacementProposalPolicy,
     now: number,
   ): Promise<void> {
-    const { launch, autoGateOf } = this.deps;
-    if (!launch || !autoGateOf) return;
+    const { launch, autoGateOf, loadBeforeOf } = this.deps;
+    if (!launch || !autoGateOf || !loadBeforeOf) return;
     const { settings } = policy;
     const limits = { ...settings, ...autoBudgetOf(settings) };
     for (const plan of wanted) {
@@ -338,8 +339,9 @@ export class PlacementProposer {
       if (!sized || (await this.churns(seedId, sized.plan, settings))) continue;
       const { gate, pingBaseline } = await autoGateOf(seedId, sized.plan);
       if (!gate.allowed) continue;
-      const created = await this.create(seedId, sized.plan, sized.bytesPerKey, policy, now, true);
-      if (created) await launch(created.action, created.steps, pingBaseline);
+      const loadBefore = loadBeforeOf(seedId, policy, pingBaseline);
+      const created = await this.create(seedId, sized.plan, sized.bytesPerKey, policy, now, loadBefore);
+      if (created) await launch(created.action, created.steps);
       return;
     }
   }
@@ -435,8 +437,9 @@ export class PlacementProposer {
     bytesPerKey: number,
     policy: PlacementProposalPolicy,
     now: number,
-    auto: boolean,
+    autoLoadBefore: Record<string, unknown> | null,
   ): Promise<{ action: PlacementAction; steps: PlacementStep[] } | null> {
+    const auto = autoLoadBefore !== null;
     const { execution, gate, ...kept } = plan;
     const id = this.newId();
     const steps = stepsOf(id, kept, (move) => Math.round(move.keyCount * bytesPerKey));
@@ -456,7 +459,7 @@ export class PlacementProposer {
       gateDecisions: [],
       approvedBy: auto ? SYSTEM_APPROVER : null,
       proposedBy: this.monitorId,
-      loadBefore: null,
+      loadBefore: autoLoadBefore,
       loadProjected: source ? { projectedRatio: source.after.ratio } : null,
       loadMeasured: null,
       verdict: null,

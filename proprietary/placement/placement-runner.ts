@@ -475,6 +475,9 @@ const verifiedNodes = (steps: readonly PlacementStep[]): string[] => [
 
 const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
+const FOREIGN_RECHECK_ENDED_MS = 5 * 60_000;
+const FOREIGN_RECHECK_RECENT = 20;
+
 function foreignJobOf(steps: readonly PlacementStep[], report: RunReport): string | null {
   const ours = steps.flatMap((step) => (step.job?.jobName ? [step.job.jobName] : []));
   const foreign = report.jobViews.find(
@@ -813,34 +816,34 @@ export class PlacementRunner implements SlotMoveFollower {
   }
 
   private async storedStepsOf(seedId: string): Promise<PlacementStep[]> {
-    const open = (await this.store.listOpenPlacementActions()).filter(
-      (each) => each.connectionId === seedId,
-    );
-    const reads = await Promise.all(open.map((each) => this.store.getPlacementAction(each.id)));
+    const since = this.now() - FOREIGN_RECHECK_ENDED_MS;
+    const [open, recent] = await Promise.all([
+      this.store.listOpenPlacementActions(),
+      this.store.listPlacementActions(seedId, { limit: FOREIGN_RECHECK_RECENT }),
+    ]);
+    const ids = new Set([
+      ...open.filter((each) => each.connectionId === seedId).map((each) => each.id),
+      ...recent.items
+        .filter((each) => each.endedAt !== null && each.endedAt >= since)
+        .map((each) => each.id),
+    ]);
+    const reads = await Promise.all([...ids].map((id) => this.store.getPlacementAction(id)));
     return reads.flatMap((read) => read?.steps ?? []);
   }
 
-  async launchApproved(
-    action: PlacementAction,
-    steps: PlacementStep[],
+  autoLoadBefore(
+    seedId: string,
+    settings: PlacementSettings,
+    version: number,
     pingBaseline: PlacementPingBaseline[],
-  ): Promise<void> {
-    const loadBefore = this.loadBeforeOf(
-      action.connectionId,
-      {
-        mode: action.modeAtCreation,
-        settings: action.settingsSnapshot,
-        version: action.policyVersion,
-        pingBaseline,
-      },
-      this.now(),
-    );
-    const stored = await this.store.transitionPlacementAction(action.id, ['approved'], {
-      state: 'approved',
-      loadBefore,
-    });
-    if (!stored) return;
-    this.remember({ action: stored, steps });
+  ): Record<string, unknown> {
+    return this.loadBeforeOf(seedId, { mode: 'auto', settings, version, pingBaseline }, this.now());
+  }
+
+  async launchApproved(action: PlacementAction, steps: PlacementStep[]): Promise<void> {
+    const read = await this.store.getPlacementAction(action.id);
+    if (read?.action.state !== 'approved') return;
+    this.remember({ action: read.action, steps: read.steps.length > 0 ? read.steps : steps });
     await this.tick();
   }
 
@@ -1088,11 +1091,13 @@ export class PlacementRunner implements SlotMoveFollower {
         anomalyEventIds: [],
         message: null,
       };
+      const auto = policy.mode === 'auto';
       const stored = await this.store.createPlacementActionIfNoneOpen(
         { ...action, approvedAt: this.now() },
         steps,
+        { oneAutoPerConnection: auto },
       );
-      if (!stored) return await this.openActionOf(seedId, plan.sourceShardId);
+      if (!stored) return await this.openActionOf(seedId, plan.sourceShardId, auto);
       const created = this.remember({ action: stored, steps });
       return await this.launch(created, actor, connectionId, prepared, policy.settings);
     } finally {
@@ -1100,10 +1105,19 @@ export class PlacementRunner implements SlotMoveFollower {
     }
   }
 
-  private async openActionOf(seedId: string, sourceShardId: string): Promise<RebalanceRunResult> {
-    const open = (await this.store.listOpenPlacementActions()).find(
-      (each) => each.connectionId === seedId && each.sourceShardId === sourceShardId,
+  private async openActionOf(
+    seedId: string,
+    sourceShardId: string,
+    auto = false,
+  ): Promise<RebalanceRunResult> {
+    const cluster = (await this.store.listOpenPlacementActions()).filter(
+      (each) => each.connectionId === seedId,
     );
+    const open =
+      cluster.find((each) => each.sourceShardId === sourceShardId) ??
+      (auto
+        ? cluster.find((each) => each.modeAtCreation === 'auto' && each.kind !== 'rollback')
+        : undefined);
     return open
       ? { status: 'open_action', actionId: open.id, state: open.state }
       : { status: 'blocked', blockedBy: 'migration_running' };

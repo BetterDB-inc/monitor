@@ -572,6 +572,23 @@ describe('PlacementRunner', () => {
     });
   });
 
+  it('refuses a run by hand in Auto while another Auto action of the cluster is open, on other nodes', async () => {
+    const otherPlan = plan('src2', ['t3']);
+    await store.createPlacementAction(
+      autoActionOf('auto-1', otherPlan, now),
+      stepsOf('auto-1', otherPlan, (each) => each.keyCount * 10),
+    );
+
+    const result = await runner().run('seed-a', 'src', confirmed(), ACTOR, {
+      ...POLICY,
+      mode: 'auto',
+    });
+
+    expect(result).toEqual({ status: 'open_action', actionId: 'auto-1', state: 'approved' });
+    expect(port.sends).toEqual([]);
+    expect((await store.listOpenPlacementActions()).map((each) => each.id)).toEqual(['auto-1']);
+  });
+
   describe('with one migration left in the hour', () => {
     const tight = {
       ...POLICY,
@@ -4516,14 +4533,16 @@ describe('PlacementRunner', () => {
         const autoPlan = port.plans.get('src') ?? plan('src');
         const steps = stepsOf('action-1', autoPlan, (each) => each.keyCount * 10);
         ids = 1;
+        const settingsSnapshot = { ...defaultPlacementSettings(), ...settings };
         const action = await store.createPlacementAction(
           {
             ...autoActionOf('action-1', autoPlan, now),
-            settingsSnapshot: { ...defaultPlacementSettings(), ...settings },
+            settingsSnapshot,
+            loadBefore: one.autoLoadBefore('seed', settingsSnapshot, 0, []),
           },
           steps,
         );
-        await one.launchApproved(action, steps, []);
+        await one.launchApproved(action, steps);
       } else {
         await one.run('seed-a', 'src', confirmed(), ACTOR, {
           ...POLICY,
@@ -4544,7 +4563,7 @@ describe('PlacementRunner', () => {
       ).toEqual(BEFORE);
     });
 
-    it('stores the node CPU and the PING baseline before an Auto move when it launches', async () => {
+    it('builds the node CPU and PING baseline an Auto action is stored with, and keeps it at launch', async () => {
       port.plans.set('src', plan('src'));
       one = runner(port, 'monitor-1');
       cpuSec = {};
@@ -4554,11 +4573,16 @@ describe('PlacementRunner', () => {
       const autoPlan = plan('src');
       const steps = stepsOf('action-1', autoPlan, (each) => each.keyCount * 10);
       ids = 1;
-      const action = await store.createPlacementAction(autoActionOf('action-1', autoPlan, now), steps);
       const pings = [{ nodeId: 'src', shardId: 'src', p50Ms: 1.5 }];
+      const loadBefore = one.autoLoadBefore('seed', defaultPlacementSettings(), 0, pings);
+      const action = await store.createPlacementAction(
+        { ...autoActionOf('action-1', autoPlan, now), loadBefore },
+        steps,
+      );
 
-      await one.launchApproved(action, steps, pings);
+      await one.launchApproved(action, steps);
 
+      expect((await stored()).loadBefore).toEqual(loadBefore);
       const { nodeCpu, ...rest } = (await stored()).loadBefore as {
         nodeCpu: Record<string, number>;
       };
@@ -6523,8 +6547,15 @@ describe('PlacementRunner', () => {
     const launchAuto = async (made: PlacementRunner) => {
       const autoPlan = plan('src', ['t1', 't2']);
       const steps = stepsOf('auto-1', autoPlan, (each) => each.keyCount * 10);
-      const action = await store.createPlacementAction(autoActionOf('auto-1', autoPlan, now), steps);
-      await made.launchApproved(action, steps, []);
+      const autoAction = autoActionOf('auto-1', autoPlan, now);
+      const action = await store.createPlacementAction(
+        {
+          ...autoAction,
+          loadBefore: made.autoLoadBefore('seed', autoAction.settingsSnapshot, 0, []),
+        },
+        steps,
+      );
+      await made.launchApproved(action, steps);
       return 'auto-1';
     };
 
@@ -6623,6 +6654,42 @@ describe('PlacementRunner', () => {
           job: { jobName: 'theirs', state: 'running' },
         });
         return read(connectionId);
+      };
+      port.report = { jobViews: [THEIRS], finishedJobs: [], failed: [] };
+
+      await made.tick();
+
+      expect(paused).toEqual([]);
+      expect((await store.getPlacementAction(id))?.action.state).toBe('running');
+    });
+
+    it('does not pause Auto for the job of a rollback another monitor ended after the report was read', async () => {
+      const made = autoRunner();
+      const id = await launchAuto(made);
+      await finishFirstStep(made);
+      const otherPlan = plan('t3', ['t4']);
+      const read = port.readSlotMoves.bind(port);
+      port.readSlotMoves = async (connectionId?: string) => {
+        await store.createPlacementAction(
+          { ...autoActionOf('other-rb', otherPlan, now), kind: 'rollback' },
+          stepsOf('other-rb', otherPlan, (each) => each.keyCount * 10),
+        );
+        await store.transitionPlacementAction('other-rb', ['approved'], {
+          state: 'running',
+          startedAt: now,
+        });
+        await store.claimPlacementStep('other-rb', 0, { jobsBefore: [], sendingAt: now });
+        await store.updatePlacementStep('other-rb', 0, ['sending'], {
+          state: 'running',
+          job: { jobName: 'theirs', state: 'running' },
+        });
+        const answer = await read(connectionId);
+        await store.updatePlacementStep('other-rb', 0, ['running'], { state: 'done' });
+        await store.transitionPlacementAction('other-rb', ['running'], {
+          state: 'succeeded',
+          endedAt: now,
+        });
+        return answer;
       };
       port.report = { jobViews: [THEIRS], finishedJobs: [], failed: [] };
 
