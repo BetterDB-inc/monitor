@@ -340,10 +340,10 @@ export interface PlacementCarried {
 export interface PlacementVerdict {
   verdict: PlacementVerdictKind;
   projectedDrop: number;
-  actualDrop: number;
+  actualDrop: number | null;
   nodeRatioBefore: number;
   projectedNodeRatio: number;
-  measuredNodeRatio: number;
+  measuredNodeRatio: number | null;
   worse: PlacementWorseNode[];
   carried: PlacementCarried[];
   reason?: 'no_samples' | 'cluster_moved' | 'node_unlisted';
@@ -428,6 +428,7 @@ export interface PlacementStep {
 export interface PlacementActionListParams {
   states?: PlacementActionState[];
   startedOnly?: boolean;
+  verifiedFrom?: number;
   from?: number;
   to?: number;
   cursor?: string;

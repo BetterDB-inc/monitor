@@ -152,17 +152,17 @@ describe('PlacementRunnerService', () => {
     const runner = new PlacementRunnerService(storage, {} as never, {} as never);
     const inside = runner as unknown as {
       loopDelay: { enable: () => void; disable: () => void };
-      loopDelayMs: () => number | Promise<number>;
+      loopDelayMs: (reader: string) => number | Promise<number>;
     };
     inside.loopDelay.enable();
     await new Promise((resolve) => setTimeout(resolve, 50));
-    await inside.loopDelayMs();
+    await inside.loopDelayMs('guard');
     await new Promise((resolve) => setTimeout(resolve, 50));
 
     const until = performance.now() + 150;
     while (performance.now() < until);
 
-    expect(await inside.loopDelayMs()).toBeGreaterThan(100);
+    expect(await inside.loopDelayMs('guard')).toBeGreaterThan(100);
     inside.loopDelay.disable();
   });
 
@@ -172,16 +172,70 @@ describe('PlacementRunnerService', () => {
     const runner = new PlacementRunnerService(storage, {} as never, {} as never);
     const inside = runner as unknown as {
       loopDelay: { max: number; reset: () => void };
-      loopDelayMs: () => number | Promise<number>;
+      loopDelayMs: (reader: string) => number | Promise<number>;
     };
     const reset = jest.fn();
     inside.loopDelay = { max: 95e6, reset };
 
-    expect(await inside.loopDelayMs()).toBe(75);
+    expect(await inside.loopDelayMs('guard')).toBe(75);
     expect(reset).toHaveBeenCalledTimes(1);
 
     inside.loopDelay = { max: 12e6, reset };
-    expect(await inside.loopDelayMs()).toBe(0);
+    expect(await inside.loopDelayMs('guard')).toBe(0);
+  });
+
+  it('keeps the lag one reader saw for the other until that one reads it', async () => {
+    const storage = new MemoryAdapter();
+    await storage.initialize();
+    const runner = new PlacementRunnerService(storage, {} as never, {} as never);
+    const inside = runner as unknown as {
+      loopDelay: { max: number; reset: () => void };
+      loopDelayMs: (reader: string) => number | Promise<number>;
+    };
+    inside.loopDelay = { max: 0, reset: () => (inside.loopDelay.max = 0) };
+    await inside.loopDelayMs('verify');
+
+    inside.loopDelay.max = 170e6;
+    expect(await inside.loopDelayMs('guard')).toBe(150);
+
+    expect(await inside.loopDelayMs('verify')).toBe(150);
+    expect(await inside.loopDelayMs('verify')).toBe(0);
+    expect(await inside.loopDelayMs('guard')).toBe(0);
+  });
+
+  it('runs the loop-delay histogram while a move is verified, without the guard', async () => {
+    jest.useFakeTimers();
+    const storage = new MemoryAdapter();
+    await storage.initialize();
+    const anomaly = { setSlotMoveFollower: jest.fn(), keepPingClients: jest.fn() };
+    const runner = new PlacementRunnerService(storage, anomaly as never, {} as never);
+    jest.spyOn(runner, 'recover').mockResolvedValue(undefined);
+    jest.spyOn(runner, 'tick').mockResolvedValue(undefined);
+    jest.spyOn(runner, 'propose').mockResolvedValue(undefined);
+    const guard = jest.spyOn(runner, 'guard').mockResolvedValue(undefined);
+    const histogram = (
+      runner as unknown as { loopDelay: { enable: () => boolean; disable: () => boolean } }
+    ).loopDelay;
+    const enable = jest.spyOn(histogram, 'enable');
+    const disable = jest.spyOn(histogram, 'disable');
+    const inside = runner as unknown as {
+      onGuarded: (each: boolean) => void;
+      onVerifying: (each: boolean) => void;
+    };
+    await runner.onModuleInit();
+
+    inside.onVerifying(true);
+    expect(enable).toHaveBeenCalledTimes(1);
+    jest.advanceTimersByTime(PLACEMENT_GUARD_PING_MS * 3);
+    expect(guard).not.toHaveBeenCalled();
+
+    inside.onGuarded(true);
+    inside.onGuarded(false);
+    expect(disable).not.toHaveBeenCalled();
+
+    inside.onVerifying(false);
+    expect(disable).toHaveBeenCalledTimes(1);
+    await runner.onModuleDestroy();
   });
 
   it('stores PING baselines under the instance id and host, which survive a restart', async () => {
