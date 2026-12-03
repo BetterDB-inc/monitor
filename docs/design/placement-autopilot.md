@@ -174,6 +174,7 @@ Step states: `planned → sending → running → done | failed | cancelled`.
 - Budgets (2.2) are checked before each step, from the stored steps, so a restart doesn't reset them.
 - **Guard**, while a step runs: PING round-trip time every second on every node of the source and the target, from the monitor's own node sockets. A trip needs `abortLatencyMs` to hold for 5 s. `INFO latencystats` deltas can come later.
 - **What the guard can and can't see.** PING isn't a write, so it doesn't wait on the slot write pause at the end of an atomic migration and misses the write latency clients see then. It catches a node that stops answering: a fork stall, a long command, an overloaded event loop. Valkey bounds the write pause; the latency check (2.7) and `command_p99` show its effect afterwards. The guard is not protection against the write pause.
+- **The slot export buffer.** Atomic slot migration buffers the moving slots' writes on the source until the snapshot ends, under client-output-buffer-limit replica; the gate forecasts it and holds a step that would pass it (export_buffer), and a failed step is checked for an overrun.
 - The guard also runs during the steps of a rollback action, with the same trip rule. A trip there cancels under the same foreign-job rule and ends it `rollback_failed`, with a WARNING and a webhook.
 - In Auto, seeing a job that isn't ours on any primary (before a step or during one) also pauses Auto (2.1).
 - On a trip:

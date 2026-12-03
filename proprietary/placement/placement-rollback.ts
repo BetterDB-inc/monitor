@@ -21,7 +21,7 @@ const QUARANTINING = new Set<PlacementActionState>([
   'rollback_failed',
 ]);
 
-const sourceAddrOf = (action: PlacementAction) =>
+export const sourceAddrOf = (action: PlacementAction) =>
   (action.plan as RebalancePlan | null)?.projection?.find(
     (shard) => shard.shardId === action.sourceShardId,
   )?.nodeAddr ?? action.sourceShardId;

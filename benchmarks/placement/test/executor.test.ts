@@ -54,3 +54,67 @@ test('CPU kept on a node and the per-node overhead count only from the moment th
   assert.equal(read[a], 5.5);
   assert.equal(read[b], 5.5);
 });
+
+const exporting: LoadModel = {
+  shards: evenShards(2),
+  baseCpuUsecPerSlot: 0,
+  baseBytesPerSlot: 0,
+  keysPerSlot: 1,
+  hotSlots: [
+    { slot: 0, cpuUsecPerSecond: 0, keyCount: 16_384, writeBytesPerSecond: 4 * 1024 ** 2 },
+  ],
+};
+const MIB = 1024 ** 2;
+
+function exportStarted(hardBytes: number) {
+  const clock = { now: 0 };
+  const cluster = new EmulatedCluster(exporting, clock);
+  cluster.enableExport({
+    limit: { hardBytes, softBytes: 0, softSeconds: 0 },
+    snapshotBytesPerSecond: 16 * MIB,
+  });
+  return { clock, cluster };
+}
+
+test('a slot export holds the writes of its slots while it snapshots, then replicates', () => {
+  const { clock, cluster } = exportStarted(256 * MIB);
+  const moved = cluster.migrateSlots(a, b, [[0, 0]]);
+  assert.ok(moved.ok);
+
+  clock.now = 4_000;
+  cluster.advance();
+  assert.equal(cluster.exportBufferOf(a), 16 * MIB);
+  assert.equal(cluster.report().jobViews[0].phase, 'snapshotting');
+
+  clock.now = 9_000;
+  cluster.advance();
+  assert.equal(cluster.exportBufferOf(a), 0);
+  assert.equal(cluster.report().jobViews[0].phase, 'replicating');
+});
+
+test('a slot export fails and counts a disconnection once its buffer passes the hard limit', () => {
+  const { clock, cluster } = exportStarted(32 * MIB);
+  const moved = cluster.migrateSlots(a, b, [[0, 0]]);
+  assert.ok(moved.ok);
+
+  clock.now = 8_000;
+  cluster.advance();
+
+  assert.equal(moved.job.state, 'failed');
+  assert.equal(cluster.disconnections.get(a), 1);
+  assert.ok(cluster.owns(a, [[0, 0]]));
+  assert.match(cluster.report().failed[0].message, /^Connection lost to target/);
+});
+
+test('a slot export that stays under the limit finishes and moves the slot', () => {
+  const { clock, cluster } = exportStarted(256 * MIB);
+  const moved = cluster.migrateSlots(a, b, [[0, 0]]);
+  assert.ok(moved.ok);
+
+  clock.now = moved.job.finishAt;
+  cluster.advance();
+
+  assert.equal(moved.job.state, 'finished');
+  assert.equal(cluster.disconnections.get(a), undefined);
+  assert.ok(cluster.owns(b, [[0, 0]]));
+});
