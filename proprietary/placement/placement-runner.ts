@@ -2248,7 +2248,7 @@ export class PlacementRunner implements SlotMoveFollower {
           .catch((): null => null),
       ),
     );
-    const lagMs = await this.loopDelayMs('verify');
+    const { lagMs, pingLagMs } = await this.lagAfterPings('verify');
     if (lagMs > loopLagLimitMs(action.settingsSnapshot)) return;
     const kept = this.verifyPings.get(action.id) ?? [];
     kept.push({
@@ -2262,7 +2262,7 @@ export class PlacementRunner implements SlotMoveFollower {
             rtt === 'unlisted' ||
             rtt === 'in_flight'
             ? []
-            : [[nodeId, withoutLag(rtt, lagMs)]];
+            : [[nodeId, withoutLag(rtt, pingLagMs)]];
         }),
       ),
       unlisted: nodes.filter((_, index) => replies[index] === 'unlisted'),
@@ -2687,10 +2687,10 @@ export class PlacementRunner implements SlotMoveFollower {
       await Promise.all([...seeds].map((seedId) => this.readGuardSettings(seedId)));
       return this.skipRound(tick, lateLimit);
     }
-    const [{ replies, lagMs }] = await Promise.all([
+    const [{ replies, lagMs, pingLagMs }] = await Promise.all([
       Promise.all(
         watched.map(({ entry, nodes }) => this.pingAll(entry.action.connectionId, nodes)),
-      ).then(async (replies) => ({ replies, lagMs: await this.loopDelayMs('guard') })),
+      ).then(async (replies) => ({ replies, ...(await this.lagAfterPings('guard')) })),
       Promise.all([...seeds].map((seedId) => this.readGuardSettings(seedId))),
     ]);
     if (this.watchedSteps().length === 0) {
@@ -2713,7 +2713,7 @@ export class PlacementRunner implements SlotMoveFollower {
     return watched.flatMap(({ entry, step, nodes }, index) => {
       const timed = replies[index].map((reply) => ({
         ...reply,
-        rtt: withoutLag(reply.rtt, lagMs),
+        rtt: withoutLag(reply.rtt, pingLagMs),
       }));
       const started = this.guardStep(entry, step, nodes, timed, now, tick);
       return started ? [started] : [];
@@ -2730,6 +2730,14 @@ export class PlacementRunner implements SlotMoveFollower {
     this.warn(
       `The placement guard could not PING ${blind} nodes: the node connection pool is full, so it cannot see them.`,
     );
+  }
+
+  private async lagAfterPings(
+    reader: LoopDelayReader,
+  ): Promise<{ lagMs: number; pingLagMs: number }> {
+    const repliedAt = this.clock();
+    const lagMs = await this.loopDelayMs(reader);
+    return { lagMs, pingLagMs: Math.max(0, lagMs - (this.clock() - repliedAt)) };
   }
 
   private guardLagLimitMs(watched: readonly { entry: Entry }[]): number {
