@@ -684,12 +684,28 @@ describe('verifyMove', () => {
     expect(verdict.reason).toBe('no_samples');
   });
 
-  it('cannot judge a move whose target had no CPU reading before it, even over the node CPU limit', () => {
+  it('calls a target over the node CPU limit worse when it had no CPU reading before the move', () => {
     const { t1: _t1, ...others } = nodeBefore;
 
     const verdict = verifyMove(
       input({ nodeBefore: others, samples: windowOf({ ...projected, t1: 850_000 }) }),
     );
+
+    expect(verdict.verdict).toBe('worse');
+    expect(verdict.worse).toEqual([
+      {
+        nodeId: 't1',
+        rule: 'node_cpu_limit',
+        value: 850_000,
+        limit: settings.nodeCpuLimitUsecPerSecond,
+      },
+    ]);
+  });
+
+  it('cannot judge a move whose target had no CPU reading before it and stays under the limit', () => {
+    const { t1: _t1, ...others } = nodeBefore;
+
+    const verdict = verifyMove(input({ nodeBefore: others, samples: windowOf(projected) }));
 
     expect(verdict.verdict).toBe('inconclusive');
     expect(verdict.reason).toBe('no_samples');

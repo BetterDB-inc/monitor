@@ -213,7 +213,7 @@ export function verifyMove(input: VerifyMoveInput): PlacementVerdict {
   for (const node of targets) {
     const now = window.nodeCpu[node];
     const before = nodeBefore[node];
-    if (now !== undefined && before !== undefined && now > limit && !(before > limit)) {
+    if (now !== undefined && now > limit && !(before > limit)) {
       overLimit.push({ nodeId: node, rule: 'node_cpu_limit', value: now, limit });
     }
   }
@@ -233,11 +233,11 @@ export function verifyMove(input: VerifyMoveInput): PlacementVerdict {
   for (const node of targets) {
     const now = window.nodeCpu[node];
     const before = nodeBefore[node];
+    worse.push(...overLimit.filter((each) => each.nodeId === node));
     if (now === undefined || before === undefined) {
       unread = true;
       continue;
     }
-    worse.push(...overLimit.filter((each) => each.nodeId === node));
     const ratioNow = ratioTo(now, medianMeasured);
     if (
       ratioNow > settings.triggerRatio &&
