@@ -12,6 +12,7 @@ import {
   parseMembership,
   parseTlsConfig,
   parseNodeAvailabilityZones,
+  readStoredAutoOptIn,
   readStoredPlacementSettings,
   PLACEMENT_OPEN_STATES,
   PLACEMENT_TERMINAL_STATES,
@@ -64,6 +65,7 @@ import type {
   ScalingReadinessSettings,
   PlacementPolicy,
   PlacementMode,
+  PlacementAutoOptIn,
   PlacementModeWrite,
   PlacementSettingsWrite,
   PlacementPauseWrite,
@@ -872,6 +874,7 @@ interface PlacementPolicyRow {
   version: number;
   updated_at: number;
   paused_at: number | null;
+  auto_opt_in?: string | null;
 }
 
 export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
@@ -2144,7 +2147,8 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
           policy TEXT,
           version INTEGER NOT NULL DEFAULT 0,
           updated_at INTEGER NOT NULL,
-          paused_at INTEGER
+          paused_at INTEGER,
+          auto_opt_in TEXT
         );
       `);
       const columns = new Set(
@@ -2158,6 +2162,9 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       }
       if (!columns.has('paused_at')) {
         db.exec('ALTER TABLE placement_policies ADD COLUMN paused_at INTEGER');
+      }
+      if (!columns.has('auto_opt_in')) {
+        db.exec('ALTER TABLE placement_policies ADD COLUMN auto_opt_in TEXT');
       }
       if (existedBefore || !this.tableExists('connections')) return;
       this.ensureConnectionsSchema();
@@ -4946,7 +4953,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (!this.db) throw new Error('Database not initialized');
     const rows = this.db
       .prepare(
-        'SELECT connection_id, mode, policy, version, updated_at, paused_at FROM placement_policies ORDER BY connection_id',
+        'SELECT connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in FROM placement_policies ORDER BY connection_id',
       )
       .all() as PlacementPolicyRow[];
     return rows.map((row) => this.placementPolicyOfRow(row));
@@ -4956,7 +4963,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (!this.db) throw new Error('Database not initialized');
     const row = this.db
       .prepare(
-        'SELECT connection_id, mode, policy, version, updated_at, paused_at FROM placement_policies WHERE connection_id = ?',
+        'SELECT connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in FROM placement_policies WHERE connection_id = ?',
       )
       .get(connectionId) as PlacementPolicyRow | undefined;
     return row ? this.placementPolicyOfRow(row) : null;
@@ -4972,20 +4979,29 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       updatedAt: row.updated_at,
       ...(invalid ? { invalid } : {}),
       ...(row.paused_at === null || row.paused_at === undefined ? {} : { pausedAt: row.paused_at }),
+      ...autoOptInOf(readStoredAutoOptIn(row.auto_opt_in)),
     };
   }
 
   async savePlacementMode(write: PlacementModeWrite): Promise<PlacementPolicy> {
     if (!this.db) throw new Error('Database not initialized');
+    const optIn = write.autoOptIn ? JSON.stringify(write.autoOptIn) : null;
     this.db
       .prepare(
-        `INSERT INTO placement_policies (connection_id, mode, updated_at)
-         VALUES (?, ?, ?)
+        `INSERT INTO placement_policies (connection_id, mode, updated_at, auto_opt_in)
+         VALUES (?, ?, ?, ?)
          ON CONFLICT(connection_id) DO UPDATE SET
            mode = excluded.mode,
-           updated_at = excluded.updated_at`,
+           updated_at = excluded.updated_at,
+           auto_opt_in = CASE WHEN ? THEN excluded.auto_opt_in ELSE auto_opt_in END`,
       )
-      .run(write.connectionId, write.mode, write.updatedAt);
+      .run(
+        write.connectionId,
+        write.mode,
+        write.updatedAt,
+        optIn,
+        write.autoOptIn === undefined ? 0 : 1,
+      );
     const saved = this.readPlacementPolicy(write.connectionId);
     if (!saved) throw new Error('Placement policy was not saved');
     return saved;
@@ -5008,14 +5024,14 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
                  version = 1,
                  updated_at = excluded.updated_at
                WHERE placement_policies.version = 0
-               RETURNING connection_id, mode, policy, version, updated_at, paused_at`,
+               RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in`,
             )
             .get(write.connectionId, write.modeIfNew, policy, write.updatedAt)
         : this.db
             .prepare(
               `UPDATE placement_policies SET policy = ?, version = version + 1, updated_at = ?
                WHERE connection_id = ? AND version = ?
-               RETURNING connection_id, mode, policy, version, updated_at, paused_at`,
+               RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in`,
             )
             .get(policy, write.updatedAt, write.connectionId, expectedVersion)
     ) as PlacementPolicyRow | undefined;
@@ -5031,7 +5047,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
          ON CONFLICT(connection_id) DO UPDATE SET
            paused_at = excluded.paused_at,
            updated_at = excluded.updated_at
-         RETURNING connection_id, mode, policy, version, updated_at, paused_at`,
+         RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in`,
       )
       .get(write.connectionId, write.modeIfNew, write.updatedAt, write.pausedAt) as
       | PlacementPolicyRow
@@ -8006,4 +8022,8 @@ function parseNodeSegmentsJson(raw: unknown): StoredCaptureSession['nodeSegments
   } catch {
     return undefined;
   }
+}
+
+function autoOptInOf(optIn: PlacementAutoOptIn | null): { autoOptIn?: PlacementAutoOptIn } {
+  return optIn ? { autoOptIn: optIn } : {};
 }

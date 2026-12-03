@@ -7,6 +7,7 @@ import {
   PlacementActionProposedData,
   PlacementActionCompletedData,
   PlacementActionRolledBackData,
+  PlacementModeChangedData,
   getRequiredTierForEvent,
   Tier,
 } from '@betterdb/shared';
@@ -212,6 +213,57 @@ describe('WebhookEventsProService - placement verdict events', () => {
     licenseService.getLicenseTier.mockReturnValue('community');
     await service.dispatchPlacementActionCompleted(completed);
     await service.dispatchPlacementActionRolledBack(rolledBack);
+    expect(webhookDispatcher.dispatchEvent).not.toHaveBeenCalled();
+  });
+});
+
+describe('WebhookEventsProService - dispatchPlacementModeChanged', () => {
+  let service: WebhookEventsProService;
+  let webhookDispatcher: { dispatchEvent: jest.Mock };
+  let licenseService: { getLicenseTier: jest.Mock };
+
+  const changed: PlacementModeChangedData = {
+    connectionId: 'conn-7',
+    from: 'approve',
+    to: 'auto',
+    reason: 'admin',
+    actor: { via: 'session', userId: 'u1', email: 'u1@example.com' },
+    detail: null,
+    timestamp: 1_700_000_000_000,
+    instance: { host: '10.0.0.1', port: 6379 },
+  };
+
+  beforeEach(async () => {
+    webhookDispatcher = { dispatchEvent: jest.fn().mockResolvedValue(undefined) };
+    licenseService = { getLicenseTier: jest.fn().mockReturnValue('pro') };
+    const module: TestingModule = await Test.createTestingModule({
+      providers: [
+        WebhookEventsProService,
+        { provide: WebhookDispatcherService, useValue: webhookDispatcher },
+        { provide: LicenseService, useValue: licenseService },
+      ],
+    }).compile();
+    service = module.get(WebhookEventsProService);
+  });
+
+  it('dispatches the mode change for the connection', async () => {
+    await service.dispatchPlacementModeChanged(changed);
+
+    const { connectionId, ...payload } = changed;
+    expect(webhookDispatcher.dispatchEvent).toHaveBeenCalledWith(
+      WebhookEventType.PLACEMENT_MODE_CHANGED,
+      { ...payload, metricType: 'placement_mode' },
+      connectionId,
+    );
+  });
+
+  it('is a Pro event', () => {
+    expect(getRequiredTierForEvent(WebhookEventType.PLACEMENT_MODE_CHANGED)).toBe(Tier.pro);
+  });
+
+  it('skips it without a Pro license', async () => {
+    licenseService.getLicenseTier.mockReturnValue('community');
+    await service.dispatchPlacementModeChanged(changed);
     expect(webhookDispatcher.dispatchEvent).not.toHaveBeenCalled();
   });
 });

@@ -3,6 +3,7 @@ import {
   DEFAULT_PLACEMENT_SETTINGS,
   PLACEMENT_RESOLVE_RATIO_CAP,
   defaultPlacementSettings,
+  type PlacementAutoOptIn,
   type PlacementPolicyInvalid,
   type PlacementSettings,
 } from '../types/placement.types';
@@ -166,4 +167,28 @@ export function excludedShardNodeIds(
     for (const each of nodes) if (primaryIdOf(each) === primary) excluded.add(each.id);
   }
   return [...excluded];
+}
+
+export function readStoredAutoOptIn(stored: unknown): PlacementAutoOptIn | null {
+  let parsed: unknown = stored;
+  if (typeof stored === 'string') {
+    try {
+      parsed = JSON.parse(stored);
+    } catch {
+      return null;
+    }
+  }
+  const value = parsed as Partial<PlacementAutoOptIn> | null;
+  if (
+    typeof value?.userId !== 'string' ||
+    (value.email !== null && typeof value.email !== 'string') ||
+    typeof value.at !== 'number' ||
+    typeof value.policyVersion !== 'number' ||
+    typeof value.host !== 'string' ||
+    typeof value.port !== 'number'
+  ) {
+    return null;
+  }
+  const { userId, email, at, policyVersion, host, port } = value;
+  return { userId, email, at, policyVersion, host, port };
 }

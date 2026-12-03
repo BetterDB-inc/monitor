@@ -43,6 +43,7 @@ export enum WebhookEventType {
   PLACEMENT_ACTION_PROPOSED = 'placement.action.proposed',
   PLACEMENT_ACTION_COMPLETED = 'placement.action.completed',
   PLACEMENT_ACTION_ROLLED_BACK = 'placement.action.rolled_back',
+  PLACEMENT_MODE_CHANGED = 'placement.mode.changed',
 }
 
 // Injection tokens for proprietary webhook services
@@ -92,6 +93,7 @@ export const PRO_EVENTS: WebhookEventType[] = [
   WebhookEventType.PLACEMENT_ACTION_PROPOSED,
   WebhookEventType.PLACEMENT_ACTION_COMPLETED,
   WebhookEventType.PLACEMENT_ACTION_ROLLED_BACK,
+  WebhookEventType.PLACEMENT_MODE_CHANGED,
 ];
 
 export const ENTERPRISE_EVENTS: WebhookEventType[] = [
@@ -118,6 +120,7 @@ import type {
   PlacementActionKind,
   PlacementApprover,
   PlacementMode,
+  PlacementModeChangeReason,
   PlacementVerdictKind,
   PlacementWorseNode,
 } from '../types/placement.types';
@@ -165,6 +168,7 @@ export const WEBHOOK_EVENT_TIERS: Record<WebhookEventType, Tier> = {
   [WebhookEventType.PLACEMENT_ACTION_PROPOSED]: Tier.pro,
   [WebhookEventType.PLACEMENT_ACTION_COMPLETED]: Tier.pro,
   [WebhookEventType.PLACEMENT_ACTION_ROLLED_BACK]: Tier.pro,
+  [WebhookEventType.PLACEMENT_MODE_CHANGED]: Tier.pro,
   [WebhookEventType.INFERENCE_SLA_BREACH]: Tier.pro,
   [WebhookEventType.MONITOR_TRIGGER_CREATED]: Tier.pro,
   [WebhookEventType.CVE_CRITICAL_DETECTED]: Tier.pro,
@@ -511,6 +515,17 @@ export interface PlacementActionRolledBackData {
   node?: ServedClusterNodeRef;
 }
 
+export interface PlacementModeChangedData {
+  connectionId: string;
+  from: PlacementMode;
+  to: PlacementMode;
+  reason: PlacementModeChangeReason;
+  actor: { via: string; userId: string; email: string | null };
+  detail: string | null;
+  timestamp: number;
+  instance: WebhookInstanceInfo;
+}
+
 /**
  * PRO tier webhook events service interface
  * Implemented by proprietary/webhook-pro/webhook-events-pro.service.ts
@@ -655,6 +670,8 @@ export interface IWebhookEventsProService {
   dispatchPlacementActionCompleted(data: PlacementActionCompletedData): Promise<void>;
 
   dispatchPlacementActionRolledBack(data: PlacementActionRolledBackData): Promise<void>;
+
+  dispatchPlacementModeChanged(data: PlacementModeChangedData): Promise<void>;
 
   dispatchReplicationDivergence(data: ReplicationDivergenceData): Promise<void>;
 

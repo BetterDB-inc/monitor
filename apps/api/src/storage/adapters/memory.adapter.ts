@@ -151,6 +151,7 @@ import type {
   ReadinessDimensionKey,
   ScalingReadinessSettings,
   PlacementPolicy,
+  PlacementAutoOptIn,
   PlacementModeWrite,
   PlacementSettingsWrite,
   PlacementPauseWrite,
@@ -1541,6 +1542,7 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       version: current?.version ?? 0,
       updatedAt: write.updatedAt,
       ...(current?.pausedAt !== undefined ? { pausedAt: current.pausedAt } : {}),
+      ...optInOf(write.autoOptIn === undefined ? current?.autoOptIn : write.autoOptIn),
     };
     this.placementPolicies.set(write.connectionId, policy);
     return structuredClone(policy);
@@ -1559,6 +1561,7 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       version: expectedVersion + 1,
       updatedAt: write.updatedAt,
       ...(current?.pausedAt !== undefined ? { pausedAt: current.pausedAt } : {}),
+      ...optInOf(current?.autoOptIn),
     };
     this.placementPolicies.set(write.connectionId, policy);
     return structuredClone(policy);
@@ -1574,6 +1577,7 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       updatedAt: write.updatedAt,
       ...(current?.invalid ? { invalid: current.invalid } : {}),
       ...(write.pausedAt === null ? {} : { pausedAt: write.pausedAt }),
+      ...optInOf(current?.autoOptIn),
     };
     this.placementPolicies.set(write.connectionId, policy);
     return structuredClone(policy);
@@ -3148,4 +3152,10 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
   getActivityRepository(): ActivityRepository {
     return this.activityRepo;
   }
+}
+
+function optInOf(
+  optIn: PlacementAutoOptIn | null | undefined,
+): { autoOptIn?: PlacementAutoOptIn } {
+  return optIn ? { autoOptIn: structuredClone(optIn) } : {};
 }

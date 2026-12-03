@@ -25,6 +25,8 @@ function facts(overrides: Partial<PlacementSupportFacts> = {}): PlacementSupport
     memoryStorage: false,
     signIn: true,
     cloud: false,
+    autoFlag: true,
+    autoEntitled: true,
     ...overrides,
   };
 }
@@ -223,6 +225,34 @@ describe('judgePlacementSupport', () => {
     ]);
   });
 
+  it('blocks Auto with auto_flag_off when BETTERDB_PLACEMENT_AUTO is not true', () => {
+    const f = facts({ autoFlag: false });
+    expect(blockedBy(f)).toEqual({
+      observe: null,
+      recommend: null,
+      approve: null,
+      auto: 'auto_flag_off',
+    });
+    expect(judgePlacementSupport(f).issues).toEqual([
+      {
+        reason: 'auto_flag_off',
+        detail: 'Auto is off on this install (BETTERDB_PLACEMENT_AUTO).',
+      },
+    ]);
+  });
+
+  it('blocks Auto with tier below Enterprise', () => {
+    const f = facts({ autoEntitled: false });
+    expect(blockedBy(f)).toEqual({ observe: null, recommend: null, approve: null, auto: 'tier' });
+    expect(judgePlacementSupport(f).issues).toEqual([
+      { reason: 'tier', detail: 'Auto needs an Enterprise licence.' },
+    ]);
+  });
+
+  it('offers Auto on Enterprise with both flags and sign-in', () => {
+    expect(judgePlacementSupport(facts()).modes.auto).toEqual({ available: true, blockedBy: null });
+  });
+
   it('lists every failing reason in order and picks the first that blocks each mode', () => {
     const f = facts({
       managedProvider: 'Redis Cloud',
@@ -230,6 +260,8 @@ describe('judgePlacementSupport', () => {
       memoryStorage: true,
       signIn: false,
       slotMigrationFlag: false,
+      autoFlag: false,
+      autoEntitled: false,
     });
     const verdict = judgePlacementSupport(f);
     expect(verdict.issues.map((issue) => issue.reason)).toEqual([
@@ -238,6 +270,8 @@ describe('judgePlacementSupport', () => {
       'flag_off',
       'memory_storage',
       'no_sign_in',
+      'tier',
+      'auto_flag_off',
     ]);
     expect(blockedBy(f)).toEqual({
       observe: null,

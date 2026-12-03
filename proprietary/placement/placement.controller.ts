@@ -233,6 +233,32 @@ function parseMode(body: unknown): PlacementMode | null {
   return PLACEMENT_MODES.includes(mode as PlacementMode) ? (mode as PlacementMode) : null;
 }
 
+function confirmNameOf(body: unknown): string | undefined {
+  const name = (body as { confirmName?: unknown }).confirmName;
+  return typeof name === 'string' ? name : undefined;
+}
+
+function statusShownTo(
+  request: Pick<RequestWithActor, 'actor'> | undefined,
+  status: PlacementStatus,
+): PlacementStatus {
+  if (!status.autoOptIn || request?.actor?.role === 'admin') return status;
+  return { ...status, autoOptIn: { ...status.autoOptIn, email: null } };
+}
+
+function autoEntitlementError(): HttpException {
+  return new HttpException(
+    {
+      statusCode: HttpStatus.PAYMENT_REQUIRED,
+      message: 'This feature requires a Enterprise license',
+      feature: Feature.PLACEMENT_AUTO,
+      requiredTier: 'Enterprise',
+      upgradeUrl: 'https://betterdb.com/pricing',
+    },
+    HttpStatus.PAYMENT_REQUIRED,
+  );
+}
+
 const MAX_POLICY_VERSION = 2_147_483_647;
 
 function parsePolicyBody(body: unknown): { policy: unknown; version: number } | null {
@@ -262,8 +288,11 @@ export class PlacementController {
   @RequiresFeature(Feature.ANOMALY_DETECTION)
   @ApiOperation({ summary: 'Placement mode, support verdict and per-shard balance of a cluster' })
   @ApiHeader({ name: CONNECTION_ID_HEADER, required: true, description: 'Connection ID of the cluster' })
-  getStatus(@ConnectionId({ required: true }) connectionId: string): Promise<PlacementStatus> {
-    return this.placement.getStatus(connectionId);
+  async getStatus(
+    @ConnectionId({ required: true }) connectionId: string,
+    @Req() request?: Pick<RequestWithActor, 'actor'>,
+  ): Promise<PlacementStatus> {
+    return statusShownTo(request, await this.placement.getStatus(connectionId));
   }
 
   @Put('placement/policy')
@@ -301,19 +330,33 @@ export class PlacementController {
   @Put('placement/mode')
   @UseGuards(LicenseGuard)
   @RequiresFeature(Feature.ANOMALY_DETECTION)
-  @ApiOperation({ summary: 'Set the placement mode of a cluster (Observe or Recommend)' })
+  @ApiOperation({
+    summary: 'Set the placement mode of a cluster; Auto needs confirmName, the connection name',
+  })
   @ApiHeader({ name: CONNECTION_ID_HEADER, required: true, description: 'Connection ID of the cluster' })
   async setMode(
     @ConnectionId({ required: true }) connectionId: string,
     @Body() body: unknown,
+    @Req() request?: ActionRequest,
   ): Promise<PlacementStatus> {
     const mode = parseMode(body);
     if (!mode) {
       throw new BadRequestException(`mode must be one of: ${PLACEMENT_MODES.join(', ')}`);
     }
     try {
-      return await this.placement.setMode(connectionId, mode);
+      return statusShownTo(
+        request,
+        await this.placement.setMode(
+          connectionId,
+          mode,
+          request ? placementActor(request, this.workspace) : undefined,
+          confirmNameOf(body),
+        ),
+      );
     } catch (err) {
+      if (err instanceof PlacementModeError && err.blockedBy === 'tier') {
+        throw autoEntitlementError();
+      }
       if (err instanceof PlacementModeError) {
         throw new BadRequestException({ message: err.message, blockedBy: err.blockedBy });
       }
@@ -564,10 +607,13 @@ export class McpPlacementController {
   ) {}
 
   @Get('instance/:id/placement')
-  async getStatus(@Param('id', ValidateInstanceIdPipe) id: string): Promise<PlacementStatus> {
+  async getStatus(
+    @Param('id', ValidateInstanceIdPipe) id: string,
+    @Req() request?: ActionRequest,
+  ): Promise<PlacementStatus> {
     try {
       this.registry.get(id);
-      return await this.placement.getStatus(id);
+      return statusShownTo(request, await this.placement.getStatus(id));
     } catch (error) {
       throw mapMcpError(this.logger, error, 'Failed to get placement status');
     }

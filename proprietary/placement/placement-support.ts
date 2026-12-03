@@ -31,6 +31,8 @@ export interface PlacementSupportFacts {
   memoryStorage: boolean;
   signIn: boolean;
   cloud: boolean;
+  autoFlag: boolean;
+  autoEntitled: boolean;
 }
 
 const READ_ONLY: readonly PlacementSupportReason[] = [
@@ -56,7 +58,7 @@ const BLOCKERS: Record<PlacementMode, readonly PlacementSupportReason[]> = {
   observe: [],
   recommend: READ_ONLY,
   approve: RUN_BLOCKERS,
-  auto: [...RUN_BLOCKERS, 'no_sign_in'],
+  auto: [...RUN_BLOCKERS, 'no_sign_in', 'tier', 'auto_flag_off'],
 };
 
 const CLOUD_BLOCKERS: Record<PlacementMode, readonly PlacementSupportReason[]> = {
@@ -204,6 +206,15 @@ function issuesOf(facts: PlacementSupportFacts): PlacementSupportIssue[] {
       detail: facts.cloud
         ? 'Approve and Auto need workspace roles, which cloud workspaces do not check yet.'
         : 'Auto needs a signed-in admin; this install runs without sign-in.',
+    });
+  }
+  if (!facts.autoEntitled) {
+    issues.push({ reason: 'tier', detail: 'Auto needs an Enterprise licence.' });
+  }
+  if (!facts.autoFlag) {
+    issues.push({
+      reason: 'auto_flag_off',
+      detail: 'Auto is off on this install (BETTERDB_PLACEMENT_AUTO).',
     });
   }
   return issues;

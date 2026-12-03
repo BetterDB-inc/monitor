@@ -23,7 +23,7 @@ jest.mock('@proprietary/licenses', () => ({
     }
   },
   RequiresFeature: () => () => undefined,
-  Feature: { ANOMALY_DETECTION: 'anomaly-detection' },
+  Feature: { ANOMALY_DETECTION: 'anomaly-detection', PLACEMENT_AUTO: 'placementAuto' },
 }));
 
 const status = { connectionId: 'seed', mode: 'recommend' };
@@ -48,7 +48,65 @@ describe('PlacementController', () => {
     const service = placement();
     const controller = new PlacementController(service as unknown as PlacementService);
     await expect(controller.setMode('c1', { mode: 'recommend' })).resolves.toBe(status);
-    expect(service.setMode).toHaveBeenCalledWith('c1', 'recommend');
+    expect(service.setMode).toHaveBeenCalledWith('c1', 'recommend', undefined, undefined);
+  });
+
+  it('passes the signed-in admin and the typed name to setMode', async () => {
+    const service = placement();
+    const controller = new PlacementController(service as unknown as PlacementService, {
+      enabled: true,
+    } as never);
+    const admin = {
+      userId: 'u1',
+      email: 'u1@x',
+      role: 'admin' as const,
+      isOwner: false,
+      via: 'session' as const,
+      tokenId: null,
+    };
+
+    await controller.setMode('c1', { mode: 'auto', confirmName: 'prod' }, {
+      actor: admin,
+      ip: '10.1.1.1',
+    });
+
+    expect(service.setMode).toHaveBeenCalledWith(
+      'c1',
+      'auto',
+      { userId: 'u1', email: 'u1@x', via: 'session', tokenId: null },
+      'prod',
+    );
+  });
+
+  it('answers 402 with the entitlement error when Auto needs Enterprise', async () => {
+    const service = placement();
+    service.setMode.mockRejectedValue(
+      new PlacementModeError('Auto needs an Enterprise licence.', 'tier'),
+    );
+    const controller = new PlacementController(service as unknown as PlacementService);
+    await expect(controller.setMode('c1', { mode: 'auto', confirmName: 'c1' })).rejects.toMatchObject({
+      status: 402,
+      response: {
+        statusCode: 402,
+        message: 'This feature requires a Enterprise license',
+        feature: 'placementAuto',
+        requiredTier: 'Enterprise',
+      },
+    });
+  });
+
+  it('shows who opted into Auto without the email to a member', async () => {
+    const service = placement();
+    const optIn = { userId: 'u1', email: 'u1@x', at: 1, policyVersion: 2, host: 'h', port: 1 };
+    service.getStatus.mockResolvedValue({ ...status, autoOptIn: optIn });
+    const controller = new PlacementController(service as unknown as PlacementService);
+    const member = { actor: { role: 'member' } } as never;
+    const admin = { actor: { role: 'admin' } } as never;
+
+    await expect(controller.getStatus('c1', member)).resolves.toMatchObject({
+      autoOptIn: { ...optIn, email: null },
+    });
+    await expect(controller.getStatus('c1', admin)).resolves.toMatchObject({ autoOptIn: optIn });
   });
 
   it.each([[{}], [{ mode: 'turbo' }], [null], ['recommend']])('rejects the body %j', async (body) => {
@@ -195,7 +253,12 @@ describe('PlacementController roles', () => {
     expect(read.statusCode).toBe(200);
     signedIn = actor('admin');
     expect((await putMode()).statusCode).toBe(200);
-    expect(service.setMode).toHaveBeenCalledWith('c1', 'observe');
+    expect(service.setMode).toHaveBeenCalledWith(
+      'c1',
+      'observe',
+      { userId: 'admin', email: 'admin@x', via: 'session', tokenId: null },
+      undefined,
+    );
   });
 
   it('refuses a member approving, pausing or rolling back and lets an admin', async () => {
