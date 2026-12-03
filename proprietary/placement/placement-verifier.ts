@@ -46,7 +46,11 @@ export function nodeCpuRate(
 
 const ratioTo = (value: number, of: number) => (of > 0 ? value / of : 0);
 
-function windowMedians(samples: VerifyMoveSample[], nodes: string[]) {
+function windowMedians(
+  samples: VerifyMoveSample[],
+  nodes: string[],
+  observed: VerifyMoveSample[] = samples,
+) {
   const nodeCpu: Record<string, number> = {};
   const ping: Record<string, { ms: number; failed: boolean } | null> = {};
   const unlisted = new Set<string>();
@@ -66,8 +70,9 @@ function windowMedians(samples: VerifyMoveSample[], nodes: string[]) {
             ms: median(rtt.map((value) => value ?? PLACEMENT_GUARD_PING_TIMEOUT_MS)),
             failed: failed * 2 > rtt.length,
           };
-    const gone = samples.filter((sample) => sample.unlisted?.includes(node)).length;
-    if (gone * 2 > rtt.length + gone) unlisted.add(node);
+    const heard = observed.filter((sample) => node in sample.pingP50Ms).length;
+    const gone = observed.filter((sample) => sample.unlisted?.includes(node)).length;
+    if (gone * 2 > heard + gone) unlisted.add(node);
   }
   return { nodeCpu, ping, unlisted };
 }
@@ -97,8 +102,7 @@ function pingWorse(
     const before = pingBefore[node] ?? null;
     if (
       now !== null &&
-      (now.ms > pingLimit || now.failed) &&
-      !(before !== null && before > pingLimit)
+      (now.failed || (now.ms > pingLimit && !(before !== null && before > pingLimit)))
     ) {
       worse.push({
         nodeId: node,
@@ -146,18 +150,22 @@ export function verifyMove(input: VerifyMoveInput): PlacementVerdict {
     reads.length >= PLACEMENT_VERIFY_MIN_READS &&
     measuredMs(reads, input.window) >= PLACEMENT_VERIFY_MIN_SHARE * windowMs;
   const cpuOf = (sample: VerifyMoveSample, node: string) => node in sample.nodeCpu;
-  const pingOf = (sample: VerifyMoveSample, node: string) =>
-    node in sample.pingP50Ms || (sample.unlisted?.includes(node) ?? false);
+  const pingOf = (sample: VerifyMoveSample, node: string) => node in sample.pingP50Ms;
+  const seenOf = (sample: VerifyMoveSample, node: string) =>
+    pingOf(sample, node) || (sample.unlisted?.includes(node) ?? false);
   const cpuCovered = new Set(
     nodes.filter((node) => covers(samples.filter((sample) => cpuOf(sample, node)))),
   );
   const pingCovered = new Set(
     nodes.filter((node) => covers(samples.filter((sample) => pingOf(sample, node)))),
   );
+  const seenCovered = new Set(
+    nodes.filter((node) => covers(samples.filter((sample) => seenOf(sample, node)))),
+  );
   const covered = samples.filter(
     (sample) =>
       [...cpuCovered].some((node) => cpuOf(sample, node)) ||
-      [...pingCovered].some((node) => pingOf(sample, node)),
+      [...seenCovered].some((node) => seenOf(sample, node)),
   );
   const spanMs = measuredMs(covered.length > 0 ? covered : samples, input.window);
   const windowMinutes = Math.round(spanMs / MINUTE_MS);
@@ -181,9 +189,16 @@ export function verifyMove(input: VerifyMoveInput): PlacementVerdict {
     pingP50Ms: Object.fromEntries(
       Object.entries(sample.pingP50Ms).filter(([node]) => pingCovered.has(node)),
     ),
-    unlisted: sample.unlisted?.filter((node) => pingCovered.has(node)),
   }));
-  const window = windowMedians(judged, nodes);
+  const observed = samples.map((sample) => ({
+    at: sample.at,
+    nodeCpu: {},
+    pingP50Ms: Object.fromEntries(
+      Object.entries(sample.pingP50Ms).filter(([node]) => seenCovered.has(node)),
+    ),
+    unlisted: sample.unlisted?.filter((node) => seenCovered.has(node)),
+  }));
+  const window = windowMedians(judged, nodes, observed);
   const inMove = new Set([...sources, ...targets]);
   if ([...inMove].some((node) => window.unlisted.has(node))) {
     return { ...unjudged, reason: 'node_unlisted' };
@@ -193,10 +208,20 @@ export function verifyMove(input: VerifyMoveInput): PlacementVerdict {
   const pinged = pingWorse(window, pingBefore, inMove, pingLimit);
   const measuredPrimaries = primaries.filter((node) => node in window.nodeCpu);
   const medianMeasured = median(measuredPrimaries.map((node) => window.nodeCpu[node]));
+  const limit = settings.nodeCpuLimitUsecPerSecond;
+  const overLimit: PlacementWorseNode[] = [];
+  for (const node of targets) {
+    const now = window.nodeCpu[node];
+    const before = nodeBefore[node];
+    if (now !== undefined && before !== undefined && now > limit && !(before > limit)) {
+      overLimit.push({ nodeId: node, rule: 'node_cpu_limit', value: now, limit });
+    }
+  }
 
   if (measuredPrimaries.length < primaries.length || !(source in nodeBefore)) {
-    if (pinged.length === 0) return unjudged;
-    return { ...base, verdict: 'worse', actualDrop: 0, measuredNodeRatio: 0, worse: pinged };
+    const worse = [...overLimit, ...pinged];
+    if (worse.length === 0) return unjudged;
+    return { ...base, verdict: 'worse', actualDrop: 0, measuredNodeRatio: 0, worse };
   }
 
   const measuredNodeRatio = ratioTo(window.nodeCpu[source], medianMeasured);
@@ -204,7 +229,6 @@ export function verifyMove(input: VerifyMoveInput): PlacementVerdict {
   const measured = { ...base, actualDrop, measuredNodeRatio };
 
   const worse: PlacementWorseNode[] = [];
-  const limit = settings.nodeCpuLimitUsecPerSecond;
   let unread = false;
   for (const node of targets) {
     const now = window.nodeCpu[node];
@@ -213,9 +237,7 @@ export function verifyMove(input: VerifyMoveInput): PlacementVerdict {
       unread = true;
       continue;
     }
-    if (now > limit && !(before > limit)) {
-      worse.push({ nodeId: node, rule: 'node_cpu_limit', value: now, limit });
-    }
+    worse.push(...overLimit.filter((each) => each.nodeId === node));
     const ratioNow = ratioTo(now, medianMeasured);
     if (
       ratioNow > settings.triggerRatio &&

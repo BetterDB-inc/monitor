@@ -569,6 +569,64 @@ describe('verifyMove', () => {
     ]);
   });
 
+  it('calls a move worse on PING when a node over the latency limit before the move stopped answering', () => {
+    const verdict = verifyMove(
+      input({
+        settings: { ...settings, abortLatencyMs: 50 },
+        pingBefore: { ...pingBefore, t1: 70 },
+        samples: windowOf(projected, { ...pingBefore, t1: null }),
+      }),
+    );
+
+    expect(verdict.verdict).toBe('worse');
+    expect(verdict.worse).toEqual([
+      {
+        nodeId: 't1',
+        rule: 'ping',
+        value: PLACEMENT_GUARD_PING_TIMEOUT_MS,
+        limit: 50,
+        failed: true,
+      },
+    ]);
+  });
+
+  it('does not judge a PING median on two answers while the node was unlisted in the other rounds', () => {
+    const { t1: _t1, ...others } = pingBefore;
+    const samples = [0, 2, 4, 6].map((minute) => ({
+      at: minute * 60_000,
+      nodeCpu: projected,
+      pingP50Ms: minute === 2 || minute === 4 ? others : { ...pingBefore, t1: 80 },
+      ...(minute === 2 || minute === 4 ? { unlisted: ['t1'] } : {}),
+    }));
+
+    const verdict = verifyMove(
+      input({
+        settings: { ...settings, abortLatencyMs: 50 },
+        samples,
+        window: { from: 0, to: 10 * 60_000 },
+      }),
+    );
+
+    expect(verdict.worse).toEqual([]);
+    expect(verdict.verdict).toBe('pass');
+  });
+
+  it('calls a target over the node CPU limit worse while a primary outside the move has no reading', () => {
+    const verdict = verifyMove(
+      input({ samples: windowOf({ src: 350_000, t1: 850_000, t2: 375_000 }) }),
+    );
+
+    expect(verdict.verdict).toBe('worse');
+    expect(verdict.worse).toEqual([
+      {
+        nodeId: 't1',
+        rule: 'node_cpu_limit',
+        value: 850_000,
+        limit: settings.nodeCpuLimitUsecPerSecond,
+      },
+    ]);
+  });
+
   it('is inconclusive with no samples', () => {
     const verdict = verifyMove(input({ samples: [] }));
 
