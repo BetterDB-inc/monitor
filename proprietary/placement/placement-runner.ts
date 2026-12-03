@@ -467,6 +467,9 @@ function stillLive(entry: Entry, sampled: PlacementStep): boolean {
 
 type PingReply = { rtt: Exclude<NodePing, 'in_flight'>; at: number };
 
+const withoutLag = <T extends NodePing>(rtt: T, lagMs: number): T =>
+  typeof rtt === 'number' ? (Math.max(0, rtt - lagMs) as T) : rtt;
+
 const rollsBack = (action: PlacementAction) =>
   action.kind === 'rollback' || action.state === 'rolling_back';
 
@@ -2153,7 +2156,8 @@ export class PlacementRunner implements SlotMoveFollower {
           .catch((): null => null),
       ),
     );
-    if ((await this.loopDelayMs('verify')) > loopLagLimitMs(action.settingsSnapshot)) return;
+    const lagMs = await this.loopDelayMs('verify');
+    if (lagMs > loopLagLimitMs(action.settingsSnapshot)) return;
     const kept = this.verifyPings.get(action.id) ?? [];
     kept.push({
       at: now,
@@ -2166,7 +2170,7 @@ export class PlacementRunner implements SlotMoveFollower {
             rtt === 'unlisted' ||
             rtt === 'in_flight'
             ? []
-            : [[nodeId, rtt]];
+            : [[nodeId, withoutLag(rtt, lagMs)]];
         }),
       ),
       unlisted: nodes.filter((_, index) => replies[index] === 'unlisted'),
@@ -2620,7 +2624,11 @@ export class PlacementRunner implements SlotMoveFollower {
       this.warnBlind(replies.flat(), tick);
     }
     return watched.flatMap(({ entry, step, nodes }, index) => {
-      const started = this.guardStep(entry, step, nodes, replies[index], now, tick);
+      const timed = replies[index].map((reply) => ({
+        ...reply,
+        rtt: withoutLag(reply.rtt, lagMs),
+      }));
+      const started = this.guardStep(entry, step, nodes, timed, now, tick);
       return started ? [started] : [];
     });
   }

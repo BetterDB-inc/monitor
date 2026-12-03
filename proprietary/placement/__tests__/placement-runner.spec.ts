@@ -2551,6 +2551,15 @@ describe('PlacementRunner', () => {
         expect(port.cancels).toEqual(['src']);
       });
 
+      it('times a counted round without the event-loop lag in it', async () => {
+        port.pings.set('t1', 60);
+        for (let second = 0; second < 8; second += 1) delays.push(0, 20);
+
+        await guardFor(8);
+
+        expect(port.cancels).toEqual([]);
+      });
+
       it('skips rounds on half the PING limit the policy has now', async () => {
         one.setGate(
           async () => ({ allowed: true, blockers: [], warnings: [] }),
@@ -5077,6 +5086,23 @@ describe('PlacementRunner', () => {
       await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
 
       expect((await stored()).state).toBe('rolling_back');
+    });
+
+    it('judges a counted verify PING round without the event-loop lag in it', async () => {
+      await start();
+      ownedBySrc([[20, 100]]);
+      port.pings.set('t1', 60);
+      let seen = port.pinged.length;
+      loopDelay = (reader) => {
+        if (reader !== 'verify') return undefined;
+        const lag = port.pinged.length > seen ? 20 : 0;
+        seen = port.pinged.length;
+        return lag;
+      };
+
+      await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+      expect((await stored()).state).toBe('succeeded');
     });
 
     it('counts a verify PING round when the event loop lagged only before the PINGs', async () => {
