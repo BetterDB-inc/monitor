@@ -58,6 +58,8 @@ export class PlacementRunnerService
 
   private followGuarded(guarded: boolean): void {
     if (guarded && !this.guardTimer && this.live) {
+      this.foldLoopDelay();
+      this.lagUnread.guard = 0;
       this.guardTimer = setInterval(() => void this.guard(), PLACEMENT_GUARD_PING_MS);
       this.guardTimer.unref?.();
       this.timeLoop();
@@ -87,13 +89,17 @@ export class PlacementRunnerService
     void this.guard();
   }
 
-  private async readLoopDelay(reader: LoopDelayReader): Promise<number> {
-    await new Promise((resolve) => setTimeout(resolve, 1));
+  private foldLoopDelay(): void {
     const maxMs = Math.max(0, this.loopDelay.max / 1e6 - LOOP_DELAY_RESOLUTION_MS);
     this.loopDelay.reset();
     for (const each of LOOP_DELAY_READERS) {
       this.lagUnread[each] = Math.max(this.lagUnread[each], maxMs);
     }
+  }
+
+  private async readLoopDelay(reader: LoopDelayReader): Promise<number> {
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    this.foldLoopDelay();
     const lag = this.lagUnread[reader];
     this.lagUnread[reader] = 0;
     return lag;
