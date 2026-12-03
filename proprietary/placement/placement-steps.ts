@@ -1,6 +1,7 @@
 import {
   PLACEMENT_OPEN_STATES,
   PLACEMENT_PROPOSAL_ENDED,
+  PLACEMENT_ROLLBACK_RETRYABLE,
   type PlacementProposalEndedReason,
 } from '@betterdb/shared';
 import type {
@@ -406,10 +407,10 @@ function viewJobState(step: PlacementStep): RebalanceJobState {
 }
 
 function viewRunState(
-  action: PlacementAction,
+  state: PlacementAction['state'],
   jobs: readonly RebalanceRunJob[],
 ): RebalanceRunState {
-  switch (action.state) {
+  switch (state) {
     case 'verifying':
     case 'succeeded':
     case 'ineffective':
@@ -449,6 +450,17 @@ function runRollback(
   return (linked === undefined ? undefined : RUN_ROLLBACK[linked]) ?? RUN_ROLLBACK[action.state];
 }
 
+function settledState(
+  action: PlacementAction,
+  linked: PlacementAction['state'] | undefined,
+): PlacementAction['state'] {
+  return linked !== undefined &&
+    !PLACEMENT_OPEN_STATES.includes(linked) &&
+    (action.state === 'rolling_back' || PLACEMENT_ROLLBACK_RETRYABLE.includes(action.state))
+    ? linked
+    : action.state;
+}
+
 export function actionRunView(
   action: PlacementAction,
   steps: readonly PlacementStep[],
@@ -471,7 +483,10 @@ export function actionRunView(
     }),
   );
   const rollback = runRollback(action, linkedRollback);
-  const state = rollback === 'running' ? 'rolling_back' : viewRunState(action, jobs);
+  const state =
+    rollback === 'running'
+      ? 'rolling_back'
+      : viewRunState(settledState(action, linkedRollback), jobs);
   const stepEnds = ordered.flatMap((step) => (step.endedAt === null ? [] : [step.endedAt]));
   const endedAt =
     action.endedAt ??
