@@ -1,5 +1,5 @@
 {
-  "commit": "558f342c",
+  "commit": "395710cc",
   "files": {
     "apps/api/src/cluster/shard-load.ts": "d984d27ee33c32feec820cc29e11092fa65abc3bdb21407582fd5bd54b96d2e6",
     "apps/api/src/common/utils/cloud-mode.ts": "967e14987609251d0202c74027df487178604f3c22d1c696fb536f5912304a04",
@@ -13,8 +13,8 @@
     "proprietary/anomaly-detection/slot-rebalance-run.ts": "ab86d249f047dd675af6f99e78a1cfad825181c92064d0f34ef2387c7ae844ad",
     "proprietary/placement/placement-actor.ts": "9c67d861b26de42955932316eeacc104e589335c855215b9decdfc51642ffd5d",
     "proprietary/placement/placement-balance.ts": "36a5947e51ea5840b7b0ce44806d92e4258618ea18e8b967f0e54543fcc94a12",
-    "proprietary/placement/placement-facts.ts": "20c979f17f0c8a6b437099c8e21b7aa8e38ca88a13be03115f2f21340eef5d93",
-    "proprietary/placement/placement-gate.ts": "135b64907064f7ca6205ec161cca8695583b21fe0465af01a233c88a66957e3f",
+    "proprietary/placement/placement-facts.ts": "63ac8be810eeea318eb5cca1dc725326a15227fcfedf3cdf98e426afc1f7f642",
+    "proprietary/placement/placement-gate.ts": "009980e57594388cbe64358c6d42fe6beffcdfecb36f57a01b78380e0bf7cb6c",
     "proprietary/placement/placement-guard.ts": "2f72edbc6c240661dcc43700abe776073c1f6850ec4410c834ee02378bf82e72",
     "proprietary/placement/placement-node-cpu.ts": "f6f0563b58074eb07caa1d78194762d5640cea54d461156d17c10920a57417a8",
     "proprietary/placement/placement-primaries.ts": "af1e4c2fe5a86d29a4acb9b7a374a296520f70fe8a4774af678a309af4785c25",
@@ -24,6 +24,6 @@
     "proprietary/placement/placement-support.ts": "102e43ff8a5666d0f4d29eb670d6413f58881a5566660fc70617de96371c1d2a",
     "proprietary/placement/placement-trigger.ts": "7984faae0391e1acee410ed35d091856efca2d6b2805d51e227fb73bbcf0ebcb",
     "proprietary/placement/placement-verifier.ts": "7d7234a76a071b695c01633ecf68a0086e41ebc8f025774412426753837523f3",
-    "proprietary/placement/placement.service.ts": "680ac7f34c263a124c8d4c874438f55341fb28a6c7c4ea76f075bdd7c0de317b"
+    "proprietary/placement/placement.service.ts": "54db979cbaa061206aef1b7a1b58083c91af1b3fb1dc6b74e4315710f346b2a4"
   }
 }
