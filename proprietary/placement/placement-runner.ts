@@ -2284,6 +2284,21 @@ export class PlacementRunner implements SlotMoveFollower {
     return null;
   }
 
+  private async openRollbackFrom(seedId: string, sourceShardId: string): Promise<string | null> {
+    for (const { action } of this.entriesOf(seedId)) {
+      if (action.kind !== 'rollback' || action.rollbackOf === null) continue;
+      if (!PLACEMENT_OPEN_STATES.includes(action.state)) continue;
+      const original = await this.store.getPlacementAction(action.rollbackOf);
+      if (
+        original?.action.sourceShardId === sourceShardId &&
+        original.action.rolledBackBy === action.id
+      ) {
+        return action.id;
+      }
+    }
+    return null;
+  }
+
   private async cancelRunning(
     connectionId: string,
     sourceShardId: string,
@@ -2310,7 +2325,9 @@ export class PlacementRunner implements SlotMoveFollower {
     if (!entry) {
       const rolling = entries.find((each) => each.action.state === 'rolling_back');
       if (!rolling) {
-        const open = await this.openRollbackOf(entries);
+        const open =
+          (await this.openRollbackOf(entries)) ??
+          (actionId ? null : await this.openRollbackFrom(seedId, sourceShardId));
         return open ? { status: 'rolling_back', rollbackActionId: open } : { status: 'not_running' };
       }
       const id = rolling.action.rolledBackBy;
