@@ -441,6 +441,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       mode === 'observe' ? [] : await this.recommendationsOf(seedId, snapshot);
     return {
       connectionId: seedId,
+      connectionName: this.connectionNameOf(seedId),
       mode,
       effectiveMode: effectiveModeOf(mode, support),
       selectableModes,
@@ -630,10 +631,10 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     const now = Date.now();
     let autoOptIn: PlacementAutoOptIn | null = null;
     if (mode === 'auto') {
-      if (!actor || actor.via === 'anonymous') {
+      if (actor?.via !== 'session') {
         throw new PlacementModeError(AUTO_NEEDS_ADMIN);
       }
-      if (!config || confirmName !== (config.name || seedId)) {
+      if (!config || confirmName !== this.connectionNameOf(seedId)) {
         throw new PlacementModeError(AUTO_NEEDS_NAME);
       }
       autoOptIn = {
@@ -666,6 +667,10 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       });
     }
     return this.statusOf(seedId, saved);
+  }
+
+  private connectionNameOf(seedId: string): string {
+    return this.registry.getConfig(seedId)?.name || seedId;
   }
 
   private modeChanged(

@@ -192,3 +192,12 @@ export function readStoredAutoOptIn(stored: unknown): PlacementAutoOptIn | null 
   const { userId, email, at, policyVersion, host, port } = value;
   return { userId, email, at, policyVersion, host, port };
 }
+
+export function autoBudgetOf(
+  settings: Pick<PlacementSettings, 'maxMigrationsPerHour' | 'maxBytesPerHour'>,
+): { maxMigrationsPerHour: number; maxBytesPerHour: number } {
+  return {
+    maxMigrationsPerHour: Math.max(1, Math.floor(settings.maxMigrationsPerHour / 2)),
+    maxBytesPerHour: Math.floor(settings.maxBytesPerHour / 2),
+  };
+}

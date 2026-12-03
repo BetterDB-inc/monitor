@@ -1055,6 +1055,13 @@ describe('PlacementService', () => {
   describe('turning on Auto', () => {
     const admin = { userId: 'u1', email: 'u1@example.com', via: 'session' as const, tokenId: null };
 
+    it('names the connection an admin types to turn on Auto, or its id when it has none', async () => {
+      const named = await setup({ configs: { seed: { id: 'seed', name: 'prod east', host: 'h', port: 1 } } });
+      expect((await named.service.getStatus('seed')).connectionName).toBe('prod east');
+      const unnamed = await setup({ configs: { seed: { id: 'seed', name: '', host: 'h', port: 1 } } });
+      expect((await unnamed.service.getStatus('seed')).connectionName).toBe('seed');
+    });
+
     it('refuses Auto without the connection name', async () => {
       const { service, storage } = await setup();
       await expect(service.setMode('seed', 'auto', admin)).rejects.toMatchObject({
@@ -1077,6 +1084,16 @@ describe('PlacementService', () => {
         'Auto needs a signed-in admin.',
       );
     });
+
+    it.each([['token'], ['cli'], ['system']] as const)(
+      'refuses Auto from a %s actor, so only a signed-in admin can turn it on',
+      async (via) => {
+        const { service } = await setup();
+        await expect(service.setMode('seed', 'auto', { ...admin, via }, 'seed')).rejects.toThrow(
+          'Auto needs a signed-in admin.',
+        );
+      },
+    );
 
     it('refuses Auto on an install without sign-in', async () => {
       const { service } = await setup({ signIn: false });

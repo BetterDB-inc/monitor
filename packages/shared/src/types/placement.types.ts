@@ -212,6 +212,7 @@ export const PLACEMENT_SETTABLE_MODES: readonly PlacementMode[] = [
 
 export interface PlacementStatus {
   connectionId: string;
+  connectionName: string;
   mode: PlacementMode;
   effectiveMode: PlacementMode;
   selectableModes: PlacementMode[];
