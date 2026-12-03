@@ -24,7 +24,7 @@ interface Bucket {
 
 interface ShardTrack {
   buckets: Bucket[];
-  startedAt: number;
+  measuredMs: number;
   lastAt: number;
   firedAt: number | null;
   read: PlacementTriggerRead;
@@ -149,7 +149,7 @@ export class PlacementTriggers {
       if (!shardTrack) {
         shardTrack = {
           buckets: [],
-          startedAt: sample.timestamp,
+          measuredMs: 0,
           lastAt: sample.timestamp,
           firedAt: null,
           read: NO_HISTORY,
@@ -162,12 +162,13 @@ export class PlacementTriggers {
         const over =
           shard.slotCount > 0 && isOver(shard, owning, sustainMedian, sustainTotal, settings);
         addSpan(shardTrack.buckets, sample.timestamp - weight, sample.timestamp, over);
+        shardTrack.measuredMs += weight;
       }
       shardTrack.lastAt = sample.timestamp;
       prune(shardTrack.buckets, windowStart);
       const read = evaluate(shardTrack.buckets, settings, sample.timestamp);
       shardTrack.firedAt = read.state === 'over' ? (shardTrack.firedAt ?? sample.timestamp) : null;
-      const autoWarmAt = shardTrack.startedAt + sustainMs;
+      const autoWarmAt = sample.timestamp + Math.max(0, sustainMs - shardTrack.measuredMs);
       shardTrack.read = {
         ...read,
         firedAt: shardTrack.firedAt,
