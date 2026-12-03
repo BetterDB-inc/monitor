@@ -10,6 +10,7 @@ import {
 import { ConnectionRegistry } from '@app/connections/connection-registry.service';
 import { dialsDataNodes } from '@app/connections/data-node-reach';
 import { WORKSPACE_CONFIG, type WorkspaceConfig } from '@app/auth/workspace-config';
+import { isCloudMode } from '@app/common/utils/cloud-mode';
 import { managedPlacementProvider } from '../placement/placement-support';
 
 const ISSUE_MAX_MODE: Readonly<Record<ActionSupportReason, ActionMode>> = {
@@ -136,7 +137,7 @@ export class ActionSupportReader {
       agent: !dialsDataNodes(config),
       memoryStorage: String(this.config.get('STORAGE_TYPE') ?? 'memory') === 'memory',
       signIn: this.signIn(),
-      cloud: this.workspace?.mode === 'cloud',
+      cloud: this.cloud(),
     };
   }
 
@@ -145,7 +146,11 @@ export class ActionSupportReader {
   }
 
   anonymousApproveAllowed(): boolean {
-    return this.workspace?.mode !== 'cloud';
+    return !this.cloud();
+  }
+
+  private cloud(): boolean {
+    return this.workspace?.mode === 'cloud' || isCloudMode();
   }
 
   clusterEnabled(connectionId: string): boolean | null {

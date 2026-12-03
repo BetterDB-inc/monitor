@@ -1205,6 +1205,7 @@ export class AnomalyService
   private stuckSlotMigrationFirstSeen = new Map<string, Map<string, number>>();
   private activeStuckSlotMigrations = new Map<string, Set<string>>();
   private stuckSlotMigrationFindings = new Map<string, SlotMigrationFinding[]>();
+  private stuckSlotMigrationSeen = new Map<string, Set<string>>();
   private stuckSlotMigrationEventIds = new Map<string, Map<string, string>>();
   private activeOrphanedSlots = new Map<string, Set<string>>();
   // Per-connection per-shard failover-churn windows (valkey#3996, gossip mode).
@@ -1865,6 +1866,7 @@ export class AnomalyService
     this.stuckSlotMigrationFirstSeen.delete(connectionId);
     this.activeStuckSlotMigrations.delete(connectionId);
     this.stuckSlotMigrationFindings.delete(connectionId);
+    this.stuckSlotMigrationSeen.delete(connectionId);
     this.stuckSlotMigrationEventIds.delete(connectionId);
     this.orphanedSlotFirstSeen.delete(connectionId);
     this.activeOrphanedSlots.delete(connectionId);
@@ -10275,9 +10277,19 @@ export class AnomalyService
         timestamp,
       );
       this.slotMigrationWatch.set(connectionId, judged.watch);
-      this.stuckSlotMigrationFindings.set(
+      const stillStuck = stillStuckSlotMigrations(
+        this.stuckSlotMigrationFindings.get(connectionId),
+        judged,
+      );
+      this.stuckSlotMigrationFindings.set(connectionId, stillStuck);
+      this.stuckSlotMigrationSeen.set(
         connectionId,
-        stillStuckSlotMigrations(this.stuckSlotMigrationFindings.get(connectionId), judged),
+        new Set([
+          ...stillStuck.map((finding) => finding.signature),
+          ...[...judged.held, ...judged.unseen].filter((signature) =>
+            signature.startsWith('stuck:'),
+          ),
+        ]),
       );
       if (judged.busy) this.slotMigrationsListed.add(connectionId);
       else this.slotMigrationsListed.delete(connectionId);
@@ -12798,6 +12810,11 @@ export class AnomalyService
 
   stuckSlotMigrations(connectionId: string): SlotMigrationFinding[] {
     return [...(this.stuckSlotMigrationFindings.get(connectionId) ?? [])];
+  }
+
+  stuckSlotMigrationSignatures(connectionId: string): string[] | null {
+    const signatures = this.stuckSlotMigrationSeen.get(connectionId);
+    return signatures ? [...signatures] : null;
   }
 
   async callNode(

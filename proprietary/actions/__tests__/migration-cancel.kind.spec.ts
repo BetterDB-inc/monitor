@@ -223,6 +223,27 @@ describe('MigrationCancelKind', () => {
       expect((await partial.kind.validate(migrationCancelAction()))[0].kind).toBe('unknown');
     });
 
+    it('is stale once the detector no longer sees the job as stuck', async () => {
+      const running = { report: report([{ name: 'job-1' }]), nodes: [] };
+      const resumed = setup({
+        readSlotMoves: jest.fn().mockResolvedValue(running),
+        stuckSlotMigrationSignatures: jest.fn().mockReturnValue(['stuck:job:job-9']),
+      });
+      expect(await resumed.kind.validate(migrationCancelAction())).toEqual([
+        { kind: 'stale', detail: 'The migration is making progress again.' },
+      ]);
+      const stillStuck = setup({
+        readSlotMoves: jest.fn().mockResolvedValue(running),
+        stuckSlotMigrationSignatures: jest.fn().mockReturnValue(['stuck:job:job-1']),
+      });
+      expect(await stillStuck.kind.validate(migrationCancelAction())).toEqual([]);
+      const notCheckedYet = setup({
+        readSlotMoves: jest.fn().mockResolvedValue(running),
+        stuckSlotMigrationSignatures: jest.fn().mockReturnValue(null),
+      });
+      expect(await notCheckedYet.kind.validate(migrationCancelAction())).toEqual([]);
+    });
+
     it('passes when only its own jobs run on the source', async () => {
       const { kind } = setup({
         readSlotMoves: jest

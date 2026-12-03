@@ -1,5 +1,6 @@
 import type { ActionSupportReason } from '@betterdb/shared';
 import {
+  ActionSupportReader,
   effectiveActionMode,
   judgeActionSupport,
   type KindSupportFacts,
@@ -19,6 +20,47 @@ const kind: KindSupportFacts = {
   flag: { on: true, name: 'FLAG', detail: 'Set FLAG=true.' },
   issues: [],
 };
+
+describe('ActionSupportReader in cloud mode', () => {
+  const before = process.env.CLOUD_MODE;
+  afterEach(() => {
+    if (before === undefined) delete process.env.CLOUD_MODE;
+    else process.env.CLOUD_MODE = before;
+  });
+
+  it('refuses anonymous approval and reports cloud without a workspace config', () => {
+    process.env.CLOUD_MODE = 'true';
+    const reader = new ActionSupportReader(
+      {
+        getConfig: () => ({ host: '10.0.0.1', connectionType: 'direct' }),
+        get: () => ({ isConnected: () => true }),
+      } as never,
+      { get: () => 'sqlite' } as never,
+      undefined,
+    );
+    expect(reader.anonymousApproveAllowed()).toBe(false);
+    expect(reader.shared('c1')).toMatchObject({ cloud: true, signIn: false });
+    const support = judgeActionSupport(reader.shared('c1'), {
+      anonymousApprove: true,
+      flag: { on: true, name: 'F', detail: 'x' },
+      issues: [],
+    });
+    expect(support.issues.map((issue) => issue.reason)).toEqual(['no_sign_in']);
+  });
+
+  it('allows anonymous approval when not in cloud mode', () => {
+    delete process.env.CLOUD_MODE;
+    const reader = new ActionSupportReader(
+      {} as never,
+      {} as never,
+      {
+        enabled: false,
+        mode: 'disabled',
+      } as never,
+    );
+    expect(reader.anonymousApproveAllowed()).toBe(true);
+  });
+});
 
 describe('judgeActionSupport', () => {
   it('allows Approve with no issues', () => {

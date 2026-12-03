@@ -92,7 +92,14 @@ export class ActionProposerService implements OnModuleInit, OnModuleDestroy {
       if (drafts) {
         const rejected = await this.recentlyRejected(connectionId, handler, now);
         for (const draft of drafts) {
-          if (rejected.has(draft.findingKey)) continue;
+          if (
+            rejected.some(
+              (each) =>
+                each.findingKey === draft.findingKey || handler.replaces?.(each, draft) === true,
+            )
+          ) {
+            continue;
+          }
           for (const old of proposed) {
             if (old.findingKey === draft.findingKey || !handler.replaces?.(old, draft)) continue;
             await this.storage.transitionAction(old.id, ['proposed'], {
@@ -138,19 +145,15 @@ export class ActionProposerService implements OnModuleInit, OnModuleDestroy {
     connectionId: string,
     handler: ActionKindHandler,
     now: number,
-  ): Promise<Set<string>> {
+  ): Promise<Action[]> {
     const page = await this.storage.listActions(connectionId, {
       states: ['rejected'],
       kinds: [handler.kind],
       createdFrom: now - ACTION_REJECTION_MEMORY_MS - ACTION_PROPOSAL_TTL_MS,
       limit: 200,
     });
-    return new Set(
-      page.items
-        .filter(
-          (action) => (action.endedAt ?? action.createdAt) >= now - ACTION_REJECTION_MEMORY_MS,
-        )
-        .map((action) => action.findingKey),
+    return page.items.filter(
+      (action) => (action.endedAt ?? action.createdAt) >= now - ACTION_REJECTION_MEMORY_MS,
     );
   }
 }

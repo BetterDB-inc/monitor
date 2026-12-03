@@ -28,6 +28,7 @@ export const MIGRATION_CANCEL_POLL_MS = 1_000;
 
 export interface MigrationCancelClusterPort {
   stuckSlotMigrations(connectionId: string): SlotMigrationFinding[];
+  stuckSlotMigrationSignatures?(connectionId: string): string[] | null;
   readSlotMoves(connectionId: string): Promise<SlotMoveRead>;
   cancelSlotMigrations(connectionId: string, source: SlotMoveNode): Promise<SlotMoveCall>;
   readPlacementPrimaries(connectionId: string): Promise<PlacementPrimaryRead[] | null>;
@@ -238,6 +239,13 @@ export class MigrationCancelKind implements ActionKindHandler {
     const running = inProgressOn(report, payload.sourceNodeId);
     if (!payload.jobNames.some((name) => running.has(name))) {
       return [{ kind: 'stale', detail: 'The stuck migration is no longer running.' }];
+    }
+    const stuck = this.deps.cluster.stuckSlotMigrationSignatures?.(action.connectionId) ?? null;
+    if (
+      stuck !== null &&
+      !payload.jobNames.some((name) => stuck.includes(`${STUCK_JOB_PREFIX}${name}`))
+    ) {
+      return [{ kind: 'stale', detail: 'The migration is making progress again.' }];
     }
     const others = [...running].filter((name) => !payload.jobNames.includes(name));
     if (others.length > 0) {
