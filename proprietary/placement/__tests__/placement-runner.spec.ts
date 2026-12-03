@@ -5383,6 +5383,67 @@ describe('PlacementRunner', () => {
           });
         };
 
+        const blockedThenCreating = async (change: () => Promise<unknown>) => {
+          await start();
+          ownedBySrc([[20, 100]]);
+          port.pings.set('t1', 80);
+          one.setGate(async () => SLOW_GATE);
+          await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+          await runFor(PLACEMENT_STEP_BLOCKED_MS + MINUTE, null);
+          expect((await stored()).state).toBe('rollback_blocked');
+          one.setGate(async () => ({ allowed: true, blockers: [], warnings: [] }));
+          const create = store.createPlacementAction.bind(store);
+          store.createPlacementAction = async (action, steps) => {
+            const created = await create(action, steps);
+            if (action.kind === 'rollback') await change();
+            return created;
+          };
+        };
+
+        it('links the original to its new rollback when the older one ended it meanwhile', async () => {
+          await blockedThenCreating(() =>
+            store.transitionPlacementAction('action-1', ['rollback_blocked'], {
+              state: 'rollback_failed',
+            }),
+          );
+
+          await expect(one.rollbackAction('action-1', ACTOR, 'ui')).resolves.toMatchObject({
+            status: 'started',
+          });
+          expect(await stored()).toMatchObject({
+            state: 'rollback_failed',
+            rolledBackBy: 'action-3',
+          });
+
+          await finishRollback();
+
+          expect((await stored()).state).toBe('rolled_back');
+        });
+
+        it('sends no rollback of an original another rollback took meanwhile', async () => {
+          await blockedThenCreating(() =>
+            store.transitionPlacementAction('action-1', ['rollback_blocked'], {
+              state: 'rollback_blocked',
+              rolledBackBy: 'action-9',
+            }),
+          );
+          const sent = port.sends.length;
+
+          await expect(one.rollbackAction('action-1', ACTOR, 'ui')).resolves.toEqual({
+            status: 'cannot_roll_back',
+            reason: 'state',
+          });
+
+          expect(port.sends.length).toBe(sent);
+          expect((await store.getPlacementAction('action-3'))?.action.state).toBe(
+            'rollback_failed',
+          );
+          expect(await stored()).toMatchObject({
+            state: 'rollback_blocked',
+            rolledBackBy: 'action-9',
+          });
+        });
+
         it('leaves the original to a newer rollback when an older one ends', async () => {
           await retried();
           await store.transitionPlacementAction('action-1', ['rollback_blocked'], {

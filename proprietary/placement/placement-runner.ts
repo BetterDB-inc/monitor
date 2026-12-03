@@ -318,6 +318,7 @@ const ROLLBACK_SLOTS_MOVED = 'Some slots moved to another node since, so none we
 const ROLLBACK_ALREADY_BACK = 'Every slot was back on its source already.';
 const ROLLBACK_NOT_STARTED = 'The rollback could not be started within 30 minutes.';
 const ROLLBACK_DROPPED = 'A range could not be moved back.';
+const ROLLBACK_TAKEN = 'Another rollback of this move started first, so nothing was moved back.';
 const VERDICT_STATE: Record<PlacementVerdictKind, PlacementActionState> = {
   pass: 'succeeded',
   ineffective: 'ineffective',
@@ -1321,11 +1322,12 @@ export class PlacementRunner implements SlotMoveFollower {
         action: await this.store.createPlacementAction(rollback, steps),
         steps,
       });
-      const marked = await this.store.transitionPlacementAction(actionId, [read.action.state], {
-        state: read.action.state,
-        rolledBackBy: id,
-      });
-      if (marked) this.remember({ action: marked, steps: read.steps });
+      const marked = await this.relink(read.action, id);
+      if (!marked) {
+        await this.end(created, 'failed', ROLLBACK_TAKEN);
+        return { status: 'cannot_roll_back', reason: 'state' };
+      }
+      this.remember({ action: marked, steps: read.steps });
       return await this.launch(
         created,
         actor,
@@ -1336,6 +1338,29 @@ export class PlacementRunner implements SlotMoveFollower {
     } finally {
       this.starting.delete(seedId);
     }
+  }
+
+  private async relink(original: PlacementAction, rollbackId: string) {
+    const expect =
+      original.rolledBackBy === null ? undefined : { rolledBackBy: original.rolledBackBy };
+    const link = (state: PlacementActionState) =>
+      this.store.transitionPlacementAction(
+        original.id,
+        [state],
+        { state, rolledBackBy: rollbackId },
+        expect,
+      );
+    const linked = await link(original.state);
+    if (linked || !PLACEMENT_ROLLBACK_RETRYABLE.includes(original.state)) return linked;
+    const current = (await this.store.getPlacementAction(original.id))?.action;
+    if (
+      !current ||
+      current.rolledBackBy !== original.rolledBackBy ||
+      !PLACEMENT_ROLLBACK_RETRYABLE.includes(current.state)
+    ) {
+      return null;
+    }
+    return link(current.state);
   }
 
   private async settleStart(
