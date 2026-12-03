@@ -1,5 +1,9 @@
 import type { PlacementAction, PlacementSettings, PlacementStep } from '@betterdb/shared';
-import { PLACEMENT_LATENCY_FLOOR_MS, PLACEMENT_PING_TIMEOUT_MS } from '@betterdb/shared';
+import {
+  PLACEMENT_LATENCY_FLOOR_MS,
+  PLACEMENT_PING_TIMEOUT_MS,
+  placementLatencyLimitMs,
+} from '@betterdb/shared';
 import type { PlacementNodeFacts } from './placement-facts';
 import { median } from '../latency-regression/regression-detector';
 
@@ -45,6 +49,10 @@ export function guardThresholdMs(
       ),
     ),
   );
+}
+
+export function loopLagLimitMs(settings: Pick<PlacementSettings, 'abortLatencyMs'>): number {
+  return Math.min(PLACEMENT_GUARD_LOOP_DELAY_MS, placementLatencyLimitMs(settings) / 2);
 }
 
 export function measuredBaselineMs(samples: readonly number[]): number | undefined {

@@ -20,7 +20,6 @@ import {
   PLACEMENT_PING_TIMEOUT_MS,
   PLACEMENT_PROPOSAL_TTL_MS,
   PLACEMENT_ROLLBACK_RETRYABLE,
-  placementLatencyLimitMs,
   placementVerifyMinutes,
 } from '@betterdb/shared';
 import type { StoragePort } from '@app/common/interfaces/storage-port.interface';
@@ -76,12 +75,12 @@ import {
   guardThresholdMs,
   guardTripMessage,
   guardUnlistedMessage,
+  loopLagLimitMs,
   measuredBaselineMs,
   monitorOfLoadBefore,
   PLACEMENT_GUARD_BASELINE_ROUNDS,
   PLACEMENT_GUARD_BLIND_LOG_MS,
   PingWindow,
-  PLACEMENT_GUARD_LOOP_DELAY_MS,
   PLACEMENT_GUARD_MAX_GAP_MS,
   pingBaselineOf,
   PLACEMENT_GUARD_TRIP_MS,
@@ -2154,11 +2153,7 @@ export class PlacementRunner implements SlotMoveFollower {
           .catch((): null => null),
       ),
     );
-    const lagLimit = Math.min(
-      PLACEMENT_GUARD_LOOP_DELAY_MS,
-      placementLatencyLimitMs(action.settingsSnapshot) / 2,
-    );
-    if ((await this.loopDelayMs('verify')) > lagLimit) return;
+    if ((await this.loopDelayMs('verify')) > loopLagLimitMs(action.settingsSnapshot)) return;
     const kept = this.verifyPings.get(action.id) ?? [];
     kept.push({
       at: now,
@@ -2566,7 +2561,7 @@ export class PlacementRunner implements SlotMoveFollower {
   private async guardOnce(): Promise<Promise<void>[]> {
     const now = this.now();
     const tick = this.clock();
-    const late = (await this.loopDelayMs('guard')) > PLACEMENT_GUARD_LOOP_DELAY_MS;
+    const lateMs = await this.loopDelayMs('guard');
     const watched = this.watchedSteps().map(({ entry, step }) => ({
       entry,
       step,
@@ -2591,10 +2586,14 @@ export class PlacementRunner implements SlotMoveFollower {
       guard.trip = null;
       this.tidyGuard(actionId);
     }
-    if (late && watched.length > 0) return this.skipRound(tick);
     const seeds = new Set(watched.map(({ entry }) => entry.action.connectionId));
     for (const seedId of [...this.guardSettings.keys()]) {
       if (!seeds.has(seedId)) this.guardSettings.delete(seedId);
+    }
+    const lateLimit = this.guardLagLimitMs(watched);
+    if (watched.length > 0 && lateMs > lateLimit) {
+      await Promise.all([...seeds].map((seedId) => this.readGuardSettings(seedId)));
+      return this.skipRound(tick, lateLimit);
     }
     const [replies] = await Promise.all([
       Promise.all(
@@ -2605,13 +2604,14 @@ export class PlacementRunner implements SlotMoveFollower {
     if (this.watchedSteps().length === 0) {
       this.port.keepPingClients(this.verifiedPingNodes(this.verifyingEntries()));
     }
-    const lagged = (await this.loopDelayMs('guard')) > PLACEMENT_GUARD_LOOP_DELAY_MS;
+    const lagMs = await this.loopDelayMs('guard');
+    const lagLimit = this.guardLagLimitMs(watched);
     if (this.stopped) return [];
     if (watched.length === 0) {
       this.skipping = null;
       this.countedAt = null;
-    } else if (lagged) {
-      return this.skipRound(tick);
+    } else if (lagMs > lagLimit) {
+      return this.skipRound(tick, lagLimit);
     } else {
       if (this.countedAt !== null && tick - this.countedAt <= PLACEMENT_GUARD_MAX_GAP_MS) {
         this.skipping = null;
@@ -2637,12 +2637,22 @@ export class PlacementRunner implements SlotMoveFollower {
     );
   }
 
-  private skipRound(tick: number): [] {
+  private guardLagLimitMs(watched: readonly { entry: Entry }[]): number {
+    return Math.min(
+      ...watched.map(({ entry }) =>
+        loopLagLimitMs(
+          this.guardSettings.get(entry.action.connectionId) ?? entry.action.settingsSnapshot,
+        ),
+      ),
+    );
+  }
+
+  private skipRound(tick: number, lagLimitMs: number): [] {
     if (!this.skipping) this.skipping = { since: tick, warned: false };
     if (!this.skipping.warned && tick - this.skipping.since >= PLACEMENT_GUARD_TRIP_MS) {
       this.skipping.warned = true;
       this.warn(
-        `The placement guard skipped its PING rounds for ${PLACEMENT_GUARD_TRIP_MS / 1_000} seconds: the event loop was held up by more than ${PLACEMENT_GUARD_LOOP_DELAY_MS} ms.`,
+        `The placement guard skipped its PING rounds for ${PLACEMENT_GUARD_TRIP_MS / 1_000} seconds: the event loop was held up by more than ${lagLimitMs} ms.`,
       );
     }
     return [];

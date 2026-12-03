@@ -2502,7 +2502,7 @@ describe('PlacementRunner', () => {
         await guardFor(7);
 
         expect(warnings.filter((each) => each.includes('skipped'))).toEqual([
-          'The placement guard skipped its PING rounds for 5 seconds: the event loop was held up by more than 100 ms.',
+          'The placement guard skipped its PING rounds for 5 seconds: the event loop was held up by more than 25 ms.',
         ]);
       });
 
@@ -2524,6 +2524,56 @@ describe('PlacementRunner', () => {
         expect(port.cancels).toEqual([]);
       });
 
+      it('drops a round whose PINGs were out while the event loop lagged over half the PING limit', async () => {
+        port.pings.set('t1', 200);
+        for (let second = 0; second < 8; second += 1) delays.push(0, 60);
+
+        await guardFor(8);
+
+        expect(port.cancels).toEqual([]);
+      });
+
+      it('drops a round whose timer fired later than half the PING limit', async () => {
+        port.pings.set('t1', 200);
+        for (let second = 0; second < 8; second += 1) delays.push(60, 0);
+
+        await guardFor(8);
+
+        expect(port.cancels).toEqual([]);
+      });
+
+      it('counts a round whose lag is under half the PING limit', async () => {
+        port.pings.set('t1', 200);
+        for (let second = 0; second < 8; second += 1) delays.push(20, 20);
+
+        await guardFor(6);
+
+        expect(port.cancels).toEqual(['src']);
+      });
+
+      it('skips rounds on half the PING limit the policy has now', async () => {
+        one.setGate(
+          async () => ({ allowed: true, blockers: [], warnings: [] }),
+          async () => storedPolicy({ abortLatencyMs: 150 }),
+        );
+        port.pings.set('t1', 400);
+        for (let second = 0; second < 8; second += 1) delays.push(60, 60);
+
+        await guardFor(8);
+
+        expect(port.cancels).toEqual(['src']);
+      });
+
+      it('warns with the lag limit it skipped rounds on', async () => {
+        for (let second = 0; second < 12; second += 1) delays.push(30, 0);
+
+        await guardFor(12);
+
+        expect(warnings.filter((each) => each.includes('skipped'))).toEqual([
+          'The placement guard skipped its PING rounds for 5 seconds: the event loop was held up by more than 25 ms.',
+        ]);
+      });
+
       it('warns when lag leaves its counted rounds too far apart to trip on', async () => {
         port.pings.set('t1', 200);
         for (let second = 0; second < 12; second += 1) {
@@ -2534,7 +2584,7 @@ describe('PlacementRunner', () => {
 
         expect(port.cancels).toEqual([]);
         expect(warnings.filter((each) => each.includes('skipped'))).toEqual([
-          'The placement guard skipped its PING rounds for 5 seconds: the event loop was held up by more than 100 ms.',
+          'The placement guard skipped its PING rounds for 5 seconds: the event loop was held up by more than 25 ms.',
         ]);
       });
 
