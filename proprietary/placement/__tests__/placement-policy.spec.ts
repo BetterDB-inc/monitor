@@ -408,6 +408,14 @@ describe('placementLoosens', () => {
     expect(placementLoosens({ ...base, maintenanceWindows: [] }, base)).toEqual([]);
   });
 
+  it('does not loosen when windows that already cover the whole week are emptied', () => {
+    const allWeek = {
+      ...base,
+      maintenanceWindows: [{ days: [0, 1, 2, 3, 4, 5, 6], start: '00:00', durationMinutes: 1440 }],
+    };
+    expect(placementLoosens(allWeek, { ...allWeek, maintenanceWindows: [] })).toEqual([]);
+  });
+
   it('loosens when a save loosens one field and tightens another', () => {
     expect(loosens({ triggerRatio: 1.5, maxMigrationsPerHour: 1 })).toEqual(['triggerRatio']);
   });

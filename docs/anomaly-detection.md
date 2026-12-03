@@ -1004,7 +1004,7 @@ When one slot carries the load (`key_level`), the explanation also advises movin
 | `triggerRatio`, `sustainMinutes`, `slotCooldownDays`, `noReturnDays`, `verifyMinutes`, `verifyTolerance` | lowered |
 | `nodeCpuLimitUsecPerSecond`, `resolveRatio`, `maxMigrationsPerHour`, `maxBytesPerHour`, `abortLatencyMs` | raised |
 | `maxCpuShare` | set, or lowered |
-| `maintenanceWindows` | they cover a minute of the week they did not cover before, or are emptied |
+| `maintenanceWindows` | they cover a minute of the week they did not cover before, or are emptied while they did not cover the whole week |
 | `excludedShardIds`, `excludedSlots` | an entry is removed |
 | `autoRollback` | turned off |
 | `maxNetworkShare` | never |
