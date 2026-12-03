@@ -55,8 +55,10 @@ test('every scenario passes', async () => {
 
 test("runs every runner scenario in Auto with the same expectations, with Auto's budgets in B7", async () => {
   const all = await everyScenario();
+  const autoOnly = (scenario: (typeof all)[number]) =>
+    scenario.id === 'B9' || scenario.variant.includes('share no node');
   const inAuto = all.filter(
-    (scenario) => scenario.id !== 'B9' && scenario.variant.endsWith(IN_AUTO),
+    (scenario) => !autoOnly(scenario) && scenario.variant.endsWith(IN_AUTO),
   );
   const twins = inAuto.filter((auto) =>
     all.some(
