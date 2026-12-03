@@ -5896,6 +5896,34 @@ describe('PlacementRunner', () => {
           expect(reads.mock.calls.filter(([id]) => id === linked)).toHaveLength(1);
         });
 
+        it('shows the newer retry when one is linked while the ended one is settled', async () => {
+          await retried();
+          const ended = (await stored()).rolledBackBy!;
+          const first = (await store.getPlacementAction(ended))!;
+          await store.transitionPlacementAction(ended, ['running'], { state: 'rolled_back' });
+          jest
+            .spyOn(one as unknown as { follow: () => Promise<undefined> }, 'follow')
+            .mockResolvedValue(undefined);
+          const transition = store.transitionPlacementAction.bind(store);
+          jest.spyOn(store, 'transitionPlacementAction').mockImplementation(async (...args) => {
+            if (args[0] === 'action-1' && args[3]?.rolledBackBy === ended) {
+              await store.createPlacementAction(
+                { ...first.action, id: 'action-9', state: 'approved', startedAt: null },
+                [],
+              );
+              await transition('action-1', ['rollback_blocked'], {
+                state: 'rollback_blocked',
+                rolledBackBy: 'action-9',
+              });
+            }
+            return transition(...args);
+          });
+
+          const [run] = await one.followRuns('seed-a');
+
+          expect(run).toMatchObject({ state: 'rolling_back', rollback: 'running' });
+        });
+
         it('shows a retried rollback as running on the run, not as blocked', async () => {
           await retried();
 

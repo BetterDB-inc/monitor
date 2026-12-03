@@ -1813,6 +1813,7 @@ export class PlacementRunner implements SlotMoveFollower {
     try {
       await this.endRolledBack(rollback, read.steps);
       const settled = (await this.store.getPlacementAction(action.id))?.action ?? action;
+      if (settled.rolledBackBy !== rollback.id) return this.settledRollback(settled);
       return { action: settled, rollback };
     } catch (err) {
       failed(err);
