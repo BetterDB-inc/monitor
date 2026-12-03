@@ -202,6 +202,8 @@ describe('PlacementRunner', () => {
   let delays: number[];
   let guarded: boolean[];
   let onGuarded: ((guarded: boolean) => void) | null;
+  let loopDelay: ((reader: string | undefined) => number | undefined) | null;
+  let verifying: boolean[];
 
   const runner = (on = port, monitorId?: string) => {
     const made = new PlacementRunner({
@@ -213,11 +215,13 @@ describe('PlacementRunner', () => {
       newId: () => `action-${++ids}`,
       audit: (input) => audits.push(input),
       warn: (message) => warnings.push(message),
-      loopDelayMs: () => delays.shift() ?? (lagged.has(now) ? 150 : 0),
+      loopDelayMs: (reader) =>
+        loopDelay?.(reader) ?? delays.shift() ?? (lagged.has(now) ? 150 : 0),
       onGuarded: (each) => {
         guarded.push(each);
         onGuarded?.(each);
       },
+      onVerifying: (each) => verifying.push(each),
     });
     made.setGate(async () => ({ allowed: true, blockers: [], warnings: [] }));
     return made;
@@ -242,6 +246,8 @@ describe('PlacementRunner', () => {
     delays = [];
     guarded = [];
     onGuarded = null;
+    loopDelay = null;
+    verifying = [];
   });
 
   it('raises a placement_action event for the first step and records its start for the person', async () => {
@@ -4915,6 +4921,61 @@ describe('PlacementRunner', () => {
       now += 10_000;
       await one.followRuns('seed-a');
     };
+
+    it('drops a verify PING round in which the event loop lagged after the PINGs', async () => {
+      await start();
+      ownedBySrc([[20, 100]]);
+      port.pings.set('t1', 80);
+      let seen = port.pinged.length;
+      loopDelay = (reader) => {
+        if (reader !== 'verify') return undefined;
+        const lag = port.pinged.length > seen ? 150 : 0;
+        seen = port.pinged.length;
+        return lag;
+      };
+
+      await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+      expect(port.pinged).toContain('t1');
+      expect((await stored()).state).toBe('succeeded');
+    });
+
+    it('sends no verify PINGs in a round the event loop lagged before', async () => {
+      await start();
+      ownedBySrc([[20, 100]]);
+      port.pings.set('t1', 80);
+      const pinged = port.pinged.length;
+      loopDelay = (reader) => (reader === 'verify' ? 150 : undefined);
+
+      await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+      expect(port.pinged.length).toBe(pinged);
+      expect((await stored()).state).toBe('succeeded');
+    });
+
+    it('says when it starts and stops verifying a move', async () => {
+      await start();
+      expect(verifying).toEqual([true]);
+
+      await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+      expect((await stored()).state).toBe('succeeded');
+      expect(verifying).toEqual([true, false]);
+    });
+
+    it('reads the event-loop lag of the guard apart from that of verify', async () => {
+      await start();
+      const readers = new Set<string | undefined>();
+      loopDelay = (reader) => {
+        readers.add(reader);
+        return undefined;
+      };
+
+      await runFor(2 * MINUTE, PROJECTED);
+      await one.guard();
+
+      expect(readers).toEqual(new Set(['verify', 'guard']));
+    });
 
     describe('rolling back a worse move', () => {
       const verifyWorse = async (settings: Partial<PlacementSettings> = {}) => {

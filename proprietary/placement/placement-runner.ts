@@ -227,11 +227,14 @@ export interface PlacementRunnerDeps {
   newId?: () => string;
   warn?: (message: string) => void;
   audit?: (input: ActivityInput) => void;
-  loopDelayMs?: () => number | Promise<number>;
+  loopDelayMs?: (reader: LoopDelayReader) => number | Promise<number>;
   monitorId?: string;
   clock?: () => number;
   onGuarded?: (guarded: boolean) => void;
+  onVerifying?: (verifying: boolean) => void;
 }
+
+export type LoopDelayReader = 'guard' | 'verify';
 
 export type PlacementCancelResult =
   | RebalanceCancelResult
@@ -531,10 +534,12 @@ export class PlacementRunner implements SlotMoveFollower {
   private readonly newId: () => string;
   private readonly warn: (message: string) => void;
   private readonly audit: (input: ActivityInput) => void;
-  private readonly loopDelayMs: () => number | Promise<number>;
+  private readonly loopDelayMs: (reader: LoopDelayReader) => number | Promise<number>;
   readonly monitorId: string;
   private readonly clock: () => number;
   private readonly onGuarded: (guarded: boolean) => void;
+  private readonly onVerifying: (verifying: boolean) => void;
+  private verifyingNow = false;
   private guardedNow = false;
   private keptVerifying = '';
   private gate: PlacementStepGate | null = null;
@@ -579,6 +584,7 @@ export class PlacementRunner implements SlotMoveFollower {
     this.monitorId = deps.monitorId ?? crypto.randomUUID();
     this.clock = deps.clock ?? (() => performance.now());
     this.onGuarded = deps.onGuarded ?? (() => {});
+    this.onVerifying = deps.onVerifying ?? (() => {});
   }
 
   private watchedSteps(): { entry: Entry; step: PlacementStep }[] {
@@ -2093,6 +2099,7 @@ export class PlacementRunner implements SlotMoveFollower {
     now: number,
   ): Promise<void> {
     const nodes = verifiedNodes(steps);
+    if ((await this.loopDelayMs('verify')) > PLACEMENT_GUARD_LOOP_DELAY_MS) return;
     const replies = await Promise.all(
       nodes.map((nodeId) =>
         this.port
@@ -2100,6 +2107,7 @@ export class PlacementRunner implements SlotMoveFollower {
           .catch((): null => null),
       ),
     );
+    if ((await this.loopDelayMs('verify')) > PLACEMENT_GUARD_LOOP_DELAY_MS) return;
     const kept = this.verifyPings.get(action.id) ?? [];
     kept.push({
       at: now,
@@ -2432,6 +2440,10 @@ export class PlacementRunner implements SlotMoveFollower {
   private noteVerifying(): void {
     if (this.stopped) return;
     const verifying = this.verifyingEntries();
+    if (verifying.length > 0 !== this.verifyingNow) {
+      this.verifyingNow = verifying.length > 0;
+      this.onVerifying(this.verifyingNow);
+    }
     const kept = verifying
       .map((entry) => entry.action.id)
       .sort()
@@ -2465,7 +2477,7 @@ export class PlacementRunner implements SlotMoveFollower {
   private async guardOnce(): Promise<Promise<void>[]> {
     const now = this.now();
     const tick = this.clock();
-    const late = (await this.loopDelayMs()) > PLACEMENT_GUARD_LOOP_DELAY_MS;
+    const late = (await this.loopDelayMs('guard')) > PLACEMENT_GUARD_LOOP_DELAY_MS;
     const watched = this.watchedSteps().map(({ entry, step }) => ({
       entry,
       step,
@@ -2504,7 +2516,7 @@ export class PlacementRunner implements SlotMoveFollower {
     if (this.watchedSteps().length === 0) {
       this.port.keepPingClients(this.verifiedPingNodes(this.verifyingEntries()));
     }
-    const lagged = (await this.loopDelayMs()) > PLACEMENT_GUARD_LOOP_DELAY_MS;
+    const lagged = (await this.loopDelayMs('guard')) > PLACEMENT_GUARD_LOOP_DELAY_MS;
     if (this.stopped) return [];
     if (watched.length === 0) {
       this.skipping = null;
