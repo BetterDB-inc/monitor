@@ -1564,6 +1564,22 @@ describe('PlacementService', () => {
       );
     });
 
+    it('sends one paused webhook when two admins pause Auto at once', async () => {
+      const first = await optedIn();
+      const second = await setup({ storage: first.storage, configs: first.configs });
+
+      await Promise.all([
+        first.service.pause('seed', pauseRequest),
+        second.service.pause('seed', pauseRequest),
+      ]);
+
+      const paused = [
+        ...first.webhooks.dispatchPlacementModeChanged.mock.calls,
+        ...second.webhooks.dispatchPlacementModeChanged.mock.calls,
+      ].filter((call) => ((call as unknown[])[0] as { reason: string }).reason === 'paused');
+      expect(paused).toHaveLength(1);
+    });
+
     it('Resume in Auto needs no name', async () => {
       const { service, storage } = await optedIn();
       const optIn = (await storage.getPlacementPolicy('seed'))?.autoOptIn;

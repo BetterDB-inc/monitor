@@ -147,6 +147,11 @@ export interface PlacementPauseWrite {
   modeIfNew: PlacementMode;
 }
 
+export interface PlacementPauseSaved {
+  policy: PlacementPolicy;
+  replacedPausedAt: number | null;
+}
+
 export interface PlacementSettingsWrite {
   connectionId: string;
   settings: PlacementSettings;

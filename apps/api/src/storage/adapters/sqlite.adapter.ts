@@ -73,6 +73,7 @@ import type {
   PlacementModeWrite,
   PlacementModeSaved,
   PlacementSettingsWrite,
+  PlacementPauseSaved,
   PlacementPauseWrite,
   KvCacheEngineSample,
   KvCacheFootprintSnapshot,
@@ -5068,22 +5069,23 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     return row ? this.placementPolicyOfRow(row) : null;
   }
 
-  async savePlacementPause(write: PlacementPauseWrite): Promise<PlacementPolicy> {
-    if (!this.db) throw new Error('Database not initialized');
-    const row = this.db
-      .prepare(
+  async savePlacementPause(write: PlacementPauseWrite): Promise<PlacementPauseSaved> {
+    const db = this.db;
+    if (!db) throw new Error('Database not initialized');
+    return db.transaction((): PlacementPauseSaved => {
+      const replaced = this.readPlacementPolicy(write.connectionId);
+      db.prepare(
         `INSERT INTO placement_policies (connection_id, mode, updated_at, paused_at)
          VALUES (?, ?, ?, ?)
          ON CONFLICT(connection_id) DO UPDATE SET
-           paused_at = excluded.paused_at,
-           updated_at = excluded.updated_at
-         RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop`,
-      )
-      .get(write.connectionId, write.modeIfNew, write.updatedAt, write.pausedAt) as
-      | PlacementPolicyRow
-      | undefined;
-    if (!row) throw new Error('Placement pause was not saved');
-    return this.placementPolicyOfRow(row);
+           paused_at = CASE WHEN excluded.paused_at IS NULL THEN NULL
+                            ELSE COALESCE(paused_at, excluded.paused_at) END,
+           updated_at = excluded.updated_at`,
+      ).run(write.connectionId, write.modeIfNew, write.updatedAt, write.pausedAt);
+      const policy = this.readPlacementPolicy(write.connectionId);
+      if (!policy) throw new Error('Placement pause was not saved');
+      return { policy, replacedPausedAt: replaced?.pausedAt ?? null };
+    })();
   }
 
   async dropPlacementAuto(write: PlacementAutoDropWrite): Promise<PlacementPolicy | null> {

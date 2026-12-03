@@ -1080,9 +1080,9 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     const seedId = this.seedOf(connectionId);
     const current = await this.storage.getPlacementPolicy(seedId);
     const now = Date.now();
-    const saved = await this.storage.savePlacementPause({
+    const { policy: saved, replacedPausedAt } = await this.storage.savePlacementPause({
       connectionId: seedId,
-      pausedAt: paused ? (current?.pausedAt ?? now) : null,
+      pausedAt: paused ? now : null,
       updatedAt: now,
       modeIfNew: this.modeOf(current, seedId),
     });
@@ -1098,7 +1098,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       targetId: seedId,
       details: { pausedAt: saved.pausedAt ?? null },
     });
-    if (paused && current?.pausedAt === undefined && saved.mode === 'auto') {
+    if (paused && replacedPausedAt === null && saved.mode === 'auto') {
       const { via, userId, email } = request.actor;
       this.modeChanged(seedId, {
         from: 'auto',
