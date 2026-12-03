@@ -240,14 +240,16 @@ function proposerOf(
     knows: () => !live.port.dead,
     monitorId: live.name,
     expire: async () => null,
-    launch: async (action, steps, pingBaseline) => {
+    launch: async (action, steps) => {
       pass.launched = action;
       created.launches.push({
         offered: pass.offered.map((plan) => plan.sourceShardId),
         sourceShardId: action.sourceShardId,
       });
-      await live.runner.launchApproved(action, steps, pingBaseline);
+      await live.runner.launchApproved(action, steps);
     },
+    loadBeforeOf: (seedId, policy, pingBaseline) =>
+      live.runner.autoLoadBefore(seedId, policy.settings, policy.version, pingBaseline),
     autoGateOf: async (_seedId, plan) => {
       const gate = await world.gate(
         live.runner,
