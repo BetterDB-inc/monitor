@@ -715,6 +715,86 @@ export async function runB4NotCollected(): Promise<ScenarioResult> {
   );
 }
 
+export async function runB4TargetMemory(): Promise<ScenarioResult> {
+  const used =
+    (nodeId: string, usedBytes: number, maxBytes = 1000, moveBytes = 0, policy = 'noeviction') =>
+    (world: GateWorld) => {
+      world.memory.set(nodeId, { usedBytes, maxBytes, policy });
+      world.moveBytes = moveBytes;
+    };
+  const warns = (gate: Awaited<ReturnType<typeof judgeGate>>) =>
+    gate.warnings.some((each) => each.kind === 'target_memory' && each.nodeId === 't1');
+  return result(
+    'B4',
+    'target memory',
+    await gateChecks([
+      [
+        'a step whose bytes take the target primary past maxmemory blocks',
+        used('t1', 950, 1000, 100),
+        (gate) => blocks(gate.blockers, 'target_memory', 'target', 't1'),
+      ],
+      [
+        'it blocks in Auto as well',
+        used('t1', 950, 1000, 100),
+        (gate) => blocks(gate.blockers, 'target_memory', 'target', 't1'),
+        'auto',
+      ],
+      [
+        'a target primary already past maxmemory blocks with no bytes counted',
+        used('t1', 1001),
+        (gate) => blocks(gate.blockers, 'target_memory', 'target', 't1'),
+      ],
+      [
+        'over 80% of maxmemory, still under it, only warns',
+        used('t1', 850, 1000, 50),
+        (gate) => gate.allowed && warns(gate),
+      ],
+      [
+        'a volatile-lru target past maxmemory blocks, as it can refuse writes',
+        used('t1', 950, 1000, 100, 'volatile-lru'),
+        (gate) => blocks(gate.blockers, 'target_memory', 'target', 't1'),
+      ],
+      [
+        'an allkeys-lru target past maxmemory only warns, as it evicts to make room',
+        used('t1', 950, 1000, 100, 'allkeys-lru'),
+        (gate) => gate.allowed && warns(gate),
+      ],
+      [
+        'a whole plan near maxmemory gets no gate warning next to the planner one',
+        used('t1', 900),
+        (gate) => gate.allowed && !warns(gate),
+      ],
+      [
+        'a whole plan adds no step bytes to a target, as a proposal shows it',
+        (world) => {
+          used('t1', 950, 1000, 100)(world);
+          world.wholePlan = true;
+        },
+        (gate) => gate.allowed && !warns(gate),
+      ],
+      [
+        'a target primary whose memory could not be read holds the move as unknown',
+        (world) => world.memory.set('t1', null),
+        (gate) => blocks(gate.blockers, 'unknown', 'target', 't1'),
+      ],
+      ['a full source primary does not block', used('s1', 2000), (gate) => gate.allowed],
+      ['a full target replica does not block', used('t2', 2000), (gate) => gate.allowed],
+      [
+        'a target with no maxmemory does not block',
+        used('t1', 10 ** 12, 0, 100),
+        (gate) => gate.allowed && gate.warnings.length === 0,
+      ],
+      ['a rollback does not check it', used('t1', 2000), (gate) => gate.allowed, 'rollback'],
+      [
+        'a rollback does not check unreadable memory either',
+        (world) => world.memory.set('t1', null),
+        (gate) => gate.allowed,
+        'rollback',
+      ],
+    ]),
+  );
+}
+
 export async function runB4SourceSymptom(): Promise<ScenarioResult> {
   const before = GATE_FIRED_AT - 5 * 60_000;
   const after = GATE_FIRED_AT + 5 * 60_000;
@@ -785,6 +865,7 @@ export async function runB4(): Promise<ScenarioResult[]> {
     await runB4Unknown(),
     await runB4NotCollected(),
     await runB4SourceSymptom(),
+    await runB4TargetMemory(),
   );
   return results;
 }

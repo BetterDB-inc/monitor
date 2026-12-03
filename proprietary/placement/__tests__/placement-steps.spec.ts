@@ -272,6 +272,24 @@ describe('nextMove', () => {
     ).toEqual({ kind: 'verify' });
   });
 
+  it('sends the planned step the runner checked, when it went past one held by its own target', () => {
+    const [first, second, third] = steps();
+    const done = { ...first, state: 'done' as const, endedAt: NOW - 10 * MINUTE };
+
+    expect(
+      nextMove(action(), [done, second, third], { gate: allowed, nodes, now: NOW, stepIndex: 2 }),
+    ).toEqual({ kind: 'send', step: third });
+    // A step that is no longer planned falls back to the first planned one.
+    expect(
+      nextMove(action(), [done, second, { ...third, state: 'done' as const }], {
+        gate: allowed,
+        nodes,
+        now: NOW,
+        stepIndex: 2,
+      }),
+    ).toEqual({ kind: 'send', step: second });
+  });
+
   it('counts the blocked time from the first of the latest blocked decisions', () => {
     const [first, ...rest] = steps();
     const done = { ...first, state: 'done' as const, endedAt: NOW - 50 * MINUTE };

@@ -165,6 +165,7 @@ import type { PlacementIncidentsRead } from '../placement/placement-facts';
 import {
   PLACEMENT_GATE_EVENT_TYPES,
   forkOf,
+  memoryOf,
   pingP50,
   replicasInSyncOf,
   type PlacementNodeFacts,
@@ -7896,11 +7897,12 @@ export class AnomalyService
     const persistence: PlacementNodeFacts['persistence'] = {};
     const replication: PlacementNodeFacts['replication'] = {};
     const pingP50Ms: PlacementNodeFacts['pingP50Ms'] = {};
+    const memory: PlacementNodeFacts['memory'] = {};
     await Promise.all(
       read.map(async (node) => {
         const [info, ping] = await Promise.all([
           this.readShard(connectionId, node.id, 'reading INFO on the node timed out', (client) =>
-            client.info('persistence', 'replication'),
+            client.info('persistence', 'replication', 'memory'),
           )
             .then(
               (raw) => InfoParser.parse(raw) as Record<string, Record<string, string> | undefined>,
@@ -7912,6 +7914,7 @@ export class AnomalyService
         ]);
         pingP50Ms[node.id] = ping;
         persistence[node.id] = info ? forkOf(info.persistence) : null;
+        memory[node.id] = info ? memoryOf(info.memory) : null;
         if (node.role === 'master') {
           const listed = nodes.filter(
             (each) => each.role === 'replica' && each.shardId === node.id,
@@ -7929,6 +7932,7 @@ export class AnomalyService
       persistence,
       replication,
       pingP50Ms,
+      memory,
     };
   }
 

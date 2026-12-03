@@ -479,10 +479,24 @@ const verifiedNodes = (steps: readonly PlacementStep[]): string[] => [
 
 const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
+const blockerKeys = (list: readonly PlacementBlocker[]) =>
+  JSON.stringify(list.map((each) => [each.kind, each.scope, each.nodeId ?? null]));
+
 const sameBlockers = (a: PlacementGateResult, b: PlacementGateResult) =>
-  a.allowed === b.allowed &&
-  JSON.stringify(a.blockers.map((each) => [each.kind, each.scope, each.nodeId ?? null])) ===
-    JSON.stringify(b.blockers.map((each) => [each.kind, each.scope, each.nodeId ?? null]));
+  a.allowed === b.allowed && blockerKeys(a.blockers) === blockerKeys(b.blockers);
+
+/**
+ * Same blockers and same warnings, by kind, scope and node. Details are left out:
+ * they carry live numbers (a memory share, a PING time) that change every tick.
+ */
+const sameResult = (a: PlacementGateResult, b: PlacementGateResult) =>
+  sameBlockers(a, b) && blockerKeys(a.warnings) === blockerKeys(b.warnings);
+
+/** Held by nothing but its own target's memory, which a later step to another target can go around. */
+const heldByOwnMemory = (gate: PlacementGateResult, step: PlacementStep) =>
+  !gate.allowed &&
+  gate.blockers.length > 0 &&
+  gate.blockers.every((each) => each.kind === 'target_memory' && each.nodeId === step.targetNodeId);
 
 function startFailure(result: RebalanceRunResult): string {
   switch (result.status) {
@@ -1017,8 +1031,12 @@ export class PlacementRunner implements SlotMoveFollower {
         anomalyEventIds: [],
         message: null,
       };
+      const opened = first ? await this.firstStepDecision({ action, steps }, first, now) : null;
+      if (opened && !opened.result.allowed) {
+        return { status: 'blocked', blockedBy: 'gate', blockers: opened.result.blockers };
+      }
       const stored = await this.store.createPlacementActionIfNoneOpen(
-        { ...action, approvedAt: this.now() },
+        { ...action, approvedAt: this.now(), gateDecisions: opened ? [opened] : [] },
         steps,
       );
       if (!stored) return await this.openActionOf(seedId, plan.sourceShardId);
@@ -1071,6 +1089,21 @@ export class PlacementRunner implements SlotMoveFollower {
       await this.abandon(seedId, id, `Could not start: ${errorText(err)}`);
       throw err;
     }
+  }
+
+  /**
+   * The safety checks for the first step, with its own estimated bytes, before
+   * anything is stored or approved. The plan gate in front of it counts no bytes
+   * per target, so without this a one-step plan was never checked against its own
+   * size. The decision is stored as the action's first, so its warnings are on record.
+   */
+  private async firstStepDecision(
+    entry: Entry,
+    step: PlacementStep,
+    now: number,
+  ): Promise<PlacementGateDecision> {
+    const { gate } = await this.checkStep(entry, step);
+    return { at: now, stepIndex: step.index, result: gate };
   }
 
   private async budgetBlocker(
@@ -1132,8 +1165,20 @@ export class PlacementRunner implements SlotMoveFollower {
       }
       const held = await this.heldNode(proposal, HELD_PROPOSAL);
       if (held) return { status: 'blocked', blockedBy: 'gate', blockers: [held] };
+      const first = [...read.steps].sort((a, b) => a.index - b.index)[0];
+      const opened = first
+        ? await this.firstStepDecision(
+            read,
+            { ...first, bytesEstimated: bytes[first.index] ?? first.bytesEstimated },
+            now,
+          )
+        : null;
+      if (opened && !opened.result.allowed) {
+        return { status: 'blocked', blockedBy: 'gate', blockers: opened.result.blockers };
+      }
       const approved = await this.store.transitionPlacementAction(actionId, ['proposed'], {
         state: 'approved',
+        gateDecisions: opened ? [...proposal.gateDecisions, opened] : proposal.gateDecisions,
         approvedBy: {
           source,
           userId: actor.userId,
@@ -2867,11 +2912,27 @@ export class PlacementRunner implements SlotMoveFollower {
       await this.afterGiveBack(seedId, entry.action.id, CLUSTER_UNREADABLE.blockers, null, now);
       return;
     }
-    const next = entry.steps.find((step) => step.state === 'planned');
-    const checked = next ? await this.checkStep(entry, next) : { gate: ALLOWED, limits: null };
+    const planned = entry.steps
+      .filter((step) => step.state === 'planned')
+      .sort((a, b) => a.index - b.index);
+    let next = planned[0];
+    let checked = next ? await this.checkStep(entry, next) : { gate: ALLOWED, limits: null };
+    let decided = await this.recordGate(entry, next?.index ?? null, checked.gate, now);
+    if (next && heldByOwnMemory(checked.gate, next)) {
+      const around = await this.stepAroundFullTargets(decided, planned);
+      if (around) {
+        next = around.step;
+        checked = around.checked;
+        decided = await this.recordGate(decided, next.index, checked.gate, now);
+      }
+    }
     const { gate } = checked;
-    const decided = await this.recordGate(entry, next?.index ?? null, gate, now);
-    const move = nextMove(decided.action, decided.steps, { gate, nodes: read.nodes, now });
+    const move = nextMove(decided.action, decided.steps, {
+      gate,
+      nodes: read.nodes,
+      now,
+      stepIndex: next?.index,
+    });
     switch (move.kind) {
       case 'send': {
         if (!checked.limits || move.step.index !== next?.index) return;
@@ -2885,7 +2946,14 @@ export class PlacementRunner implements SlotMoveFollower {
           retry: true,
         });
         if (sent.status === 'blocked' && sent.blockedBy === 'gate') {
-          await this.afterGiveBack(seedId, entry.action.id, sent.blockers ?? [], read.nodes, now);
+          await this.afterGiveBack(
+            seedId,
+            entry.action.id,
+            sent.blockers ?? [],
+            read.nodes,
+            now,
+            move.step.index,
+          );
         }
         return;
       }
@@ -2906,17 +2974,44 @@ export class PlacementRunner implements SlotMoveFollower {
     }
   }
 
+  /**
+   * The first planned step is held only by its own target's memory. A full target
+   * rarely clears on its own, so rather than let it run out the 30 minutes and end
+   * the action with steps to targets that have room never sent, check the later
+   * planned steps to other targets, in order, and return the first one the checks
+   * allow. A step held for any other reason stops the search: that blocker would
+   * hold the rest too. Only the step it returns gets a decision recorded.
+   */
+  private async stepAroundFullTargets(
+    entry: Entry,
+    planned: readonly PlacementStep[],
+  ): Promise<{
+    step: PlacementStep;
+    checked: { gate: PlacementGateResult; limits: PlacementBudgetLimits | null };
+  } | null> {
+    const full = new Set([planned[0].targetNodeId]);
+    for (const step of planned.slice(1)) {
+      if (full.has(step.targetNodeId)) continue;
+      const checked = await this.checkStep(entry, step);
+      if (checked.gate.allowed) return { step, checked };
+      if (!heldByOwnMemory(checked.gate, step)) return null;
+      full.add(step.targetNodeId);
+    }
+    return null;
+  }
+
   private async afterGiveBack(
     seedId: string,
     actionId: string,
     blockers: PlacementBlocker[],
     nodes: readonly SlotMoveNode[] | null,
     now: number,
+    stepIndex?: number,
   ): Promise<void> {
     const current = this.cache.get(seedId)?.get(actionId);
     if (!current) return;
     const gate = { allowed: false, blockers, warnings: [] };
-    const move = nextMove(current.action, current.steps, { gate, nodes, now });
+    const move = nextMove(current.action, current.steps, { gate, nodes, now, stepIndex });
     if (move.kind === 'verify') await this.toVerify(current, move.notSent);
     if (move.kind === 'expire') await this.end(current, 'expired', move.message);
   }
@@ -2936,17 +3031,28 @@ export class PlacementRunner implements SlotMoveFollower {
       if (state !== 'approved' && state !== 'running') return current;
       if (sampled && !stillLive(current, sampled)) return current;
       const last = gateDecisions.at(-1);
-      if (
-        last &&
-        last.stepIndex === stepIndex &&
-        (sameBlockers(last.result, gate) || (gate.allowed && last.givenBack))
-      ) {
-        return current;
+      let decisions = [...gateDecisions, decision];
+      if (last && last.stepIndex === stepIndex) {
+        // A give-back compares blockers only: send() builds it without the gate's warnings.
+        const same = flags.givenBack
+          ? sameBlockers(last.result, gate)
+          : sameResult(last.result, gate);
+        if (same) return current;
+        if (gate.allowed && last.givenBack) {
+          // An allowed check right after the budget recount gave the step back is not
+          // stored on its own: the 30-minute wait would start again on every tick that
+          // loses the race. Its warnings still go on record, on the give-back.
+          if (blockerKeys(last.result.warnings) === blockerKeys(gate.warnings)) return current;
+          decisions = [
+            ...gateDecisions.slice(0, -1),
+            { ...last, result: { ...last.result, warnings: gate.warnings } },
+          ];
+        }
       }
       const written = await this.store.transitionPlacementAction(
         current.action.id,
         [state],
-        { state, gateDecisions: [...gateDecisions, decision] },
+        { state, gateDecisions: decisions },
         { gateDecisions: gateDecisions.length },
       );
       if (written) return this.withAction(current, written);

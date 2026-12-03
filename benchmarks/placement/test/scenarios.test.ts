@@ -201,7 +201,27 @@ test('the hot shard command_p99 holds the move back only when it opened before t
 
 test('every B4 scenario is in the run', async () => {
   const variants = (await everyScenario()).filter((scenario) => scenario.id === 'B4').length;
-  assert.equal(variants, NODE_BLOCKER_CASES.length + 4);
+  assert.equal(variants, NODE_BLOCKER_CASES.length + 5);
+});
+
+test('a step that would take the target primary past maxmemory waits, one that fits goes', async () => {
+  const step = (usedBytes: number) =>
+    judgeGate(
+      worldWith((world) => {
+        world.memory.set('t1', { usedBytes, maxBytes: 1000 });
+        world.moveBytes = 100;
+      }),
+    );
+  assert.deepEqual(
+    (await step(901)).blockers.map((each) => [each.kind, each.scope, each.nodeId]),
+    [['target_memory', 'target', 't1']],
+  );
+  const fits = await step(900);
+  assert.equal(fits.allowed, true);
+  assert.deepEqual(
+    fits.warnings.map((each) => each.kind),
+    ['target_memory'],
+  );
 });
 
 function worldWith(change: (world: GateWorld) => void): GateWorld {

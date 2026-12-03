@@ -176,7 +176,16 @@ function blockedSince(action: PlacementAction, stepIndex: number, now: number): 
 export function nextMove(
   action: PlacementAction,
   steps: readonly PlacementStep[],
-  facts: { gate: PlacementGateResult; nodes: readonly RunNode[] | null; now: number },
+  facts: {
+    gate: PlacementGateResult;
+    nodes: readonly RunNode[] | null;
+    now: number;
+    /**
+     * The planned step the gate was run for, when the runner went past a first
+     * step held by its own target's memory. Defaults to the first planned step.
+     */
+    stepIndex?: number;
+  },
 ): PlacementNextMove {
   const ordered = [...steps].sort((a, b) => a.index - b.index);
   if (ordered.some((step) => step.state === 'sending' || step.state === 'running')) {
@@ -185,7 +194,11 @@ export function nextMove(
   const failed = ordered.find((step) => step.state === 'failed');
   if (failed) return { kind: 'fail', message: failed.job?.message ?? 'A step failed.' };
   const done = ordered.filter((step) => step.state === 'done');
-  const next = ordered.find((step) => step.state === 'planned');
+  const planned = ordered.filter((step) => step.state === 'planned');
+  const next =
+    (facts.stepIndex === undefined
+      ? undefined
+      : planned.find((step) => step.index === facts.stepIndex)) ?? planned[0];
   if (!next) {
     return done.length > 0
       ? { kind: 'verify' }

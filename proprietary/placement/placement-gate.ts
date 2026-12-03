@@ -7,6 +7,7 @@ import type {
   PlacementMaintenanceWindow,
   PlacementSettings,
 } from '@betterdb/shared';
+import { DEFAULT_REBALANCE_POLICY, type NodeMemory } from '../anomaly-detection/rebalance-planner';
 
 export const PLACEMENT_LATENCY_FLOOR_MS = 50;
 export const PLACEMENT_EPOCH_WINDOW_MS = 5 * 60_000;
@@ -20,6 +21,9 @@ const MIB = 1024 ** 2;
 
 const sizeText = (bytes: number) =>
   bytes >= MIB ? `${Math.round(bytes / MIB)} MiB` : `${Math.round(bytes)} bytes`;
+
+/** The share of `maxmemory` past which the planner warns `target_memory`; the gate warns at the same share. */
+export const PLACEMENT_TARGET_MEMORY_SHARE = DEFAULT_REBALANCE_POLICY.targetMemoryShare;
 
 export function placementMoveTooBig(
   bytes: number,
@@ -67,6 +71,18 @@ export interface PlacementGateIncident {
   signals: PlacementGateSignal[];
 }
 
+/** A node's `INFO memory`, as `nodeMemoryFromInfo` reads it; `maxBytes` 0 means no limit. */
+export type PlacementNodeMemory = NodeMemory;
+
+/**
+ * `allkeys-*` makes room for any write by evicting keys, which is how a cache
+ * normally runs. `noeviction` refuses writes past `maxmemory`, and so does a
+ * `volatile-*` policy once no key with a TTL is left; an unread policy counts
+ * as one that refuses.
+ */
+const evictsAnyKey = (policy: string | null | undefined) =>
+  typeof policy === 'string' && policy.startsWith('allkeys-');
+
 export interface PlacementGateMove {
   nodeId: string;
   sentAt: number;
@@ -82,13 +98,23 @@ export interface PlacementGateFacts {
   persistence: Record<string, { forkRunning: boolean } | null>;
   replication: Record<string, { replicasInSync: boolean } | null>;
   pingP50Ms: Record<string, number | null>;
+  /** `INFO memory` of each node read, by node id; null or absent when it could not be read. */
+  memory: Record<string, PlacementNodeMemory | null>;
   budget: { jobsUsed: number; bytesUsed: number };
   paused: boolean;
   supported: boolean;
   sourceShardId: string;
   targetShardIds: string[];
   moveCount: number;
+  /** Estimated bytes of the move, for the size and hourly byte checks. */
   moveBytes: number;
+  /**
+   * Estimated bytes each target receives, by target shard id, for the memory
+   * check. Only a step sets it. A whole plan leaves it out, as its bytes are not
+   * split per target (a proposal's `moveBytes` is one step's estimate, for the
+   * size check), so the memory check counts none for it.
+   */
+  incomingBytes?: Record<string, number>;
   sourceTriggerFiredAt: number | null;
   quarantinedShardIds: string[];
   churnSlots: { cooldown: number; noReturn: number } | null;
@@ -188,6 +214,7 @@ export function placementGate(
     scope: PlacementBlockerScope,
     detail: string,
     nodeId?: string,
+    asWarning = false,
   ) => {
     const blocker: PlacementBlocker = nodeId
       ? { kind, scope, nodeId, detail }
@@ -196,7 +223,9 @@ export function placementGate(
       if (!ROLLBACK_KINDS.has(kind) || (kind === 'latency' && scope === 'source')) return;
     }
     const list =
-      WARNING_ONLY.has(kind) || (AUTO_ONLY.has(kind) && purpose !== 'auto') ? warnings : blockers;
+      asWarning || WARNING_ONLY.has(kind) || (AUTO_ONLY.has(kind) && purpose !== 'auto')
+        ? warnings
+        : blockers;
     if (!list.some((each) => sameBlocker(each, blocker))) list.push(blocker);
   };
 
@@ -278,6 +307,56 @@ export function placementGate(
       raise('unknown', 'cluster', 'An open incident involves a node it does not name.');
     }
   }
+
+  // The planner warns `target_memory` once, when it makes the plan. A run sends its
+  // steps minutes apart, and the estimate of the earlier ones can be wrong (big
+  // keys), so each step, the first one included, reads the target primary's memory
+  // again, with the bytes that target receives (`incomingBytes`). A whole plan
+  // counts none, so it only judges a target already past maxmemory, and adds no
+  // 80% warning next to the planner's.
+  const judgeTargetMemory = (primary: PlacementGateNode, shardId: string) => {
+    if (purpose === 'rollback') return;
+    // `?.`: a caller that sends no memory map at all is held as unknown, not thrown on.
+    const memory = facts.memory?.[shardId];
+    if (!memory) {
+      raise('unknown', 'target', `Could not read INFO memory on ${primary.address}.`, shardId);
+      return;
+    }
+    if (memory.maxBytes <= 0) return;
+    const incoming = Math.max(0, facts.incomingBytes?.[shardId] ?? 0);
+    const after = memory.usedBytes + incoming;
+    const moving = incoming > 0 ? ` and about ${sizeText(incoming)} moving in` : '';
+    const counts = `${sizeText(memory.usedBytes)} used${moving}, over ${sizeText(memory.maxBytes)}`;
+    if (after > memory.maxBytes) {
+      if (evictsAnyKey(memory.policy)) {
+        raise(
+          'target_memory',
+          'target',
+          `${primary.address} would go past its maxmemory and evict keys under ${memory.policy}: ${counts}.`,
+          shardId,
+          true,
+        );
+      } else {
+        raise(
+          'target_memory',
+          'target',
+          `${primary.address} would go past its maxmemory: ${counts}.`,
+          shardId,
+        );
+      }
+      return;
+    }
+    if (incoming === 0 || evictsAnyKey(memory.policy)) return;
+    if (after > PLACEMENT_TARGET_MEMORY_SHARE * memory.maxBytes) {
+      raise(
+        'target_memory',
+        'target',
+        `${primary.address} would be at ${Math.floor((after / memory.maxBytes) * 100)}% of its ${sizeText(memory.maxBytes)} maxmemory: ${sizeText(memory.usedBytes)} used${moving}.`,
+        shardId,
+        true,
+      );
+    }
+  };
 
   const judgeShard = (scope: Exclude<PlacementBlockerScope, 'cluster'>, shardId: string) => {
     const members = facts.nodes.filter((node) => node.shardId === shardId);
@@ -366,6 +445,7 @@ export function placementGate(
         );
       }
     }
+    if (scope === 'target' && primary) judgeTargetMemory(primary, shardId);
     const unwatched = members.filter((node) => !node.collected);
     if (unwatched.length > 0) {
       raise(

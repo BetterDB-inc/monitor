@@ -1874,10 +1874,11 @@ describe('PlacementRunner', () => {
       await one.tick();
 
       const stored = await store.getPlacementAction('action-1');
-      expect(stored?.action.gateDecisions.map((each) => each.result.blockers[0].kind)).toEqual([
-        'latency',
-        'budget',
-      ]);
+      // The first decision is the first step's, allowed when the run started.
+      expect(stored?.action.gateDecisions[0]).toMatchObject({ stepIndex: 0, result: { allowed: true } });
+      expect(
+        stored?.action.gateDecisions.slice(1).map((each) => each.result.blockers[0].kind),
+      ).toEqual(['latency', 'budget']);
     });
 
     it('sends no cancel when the step ended before the cancel was marked', async () => {
@@ -2071,8 +2072,10 @@ describe('PlacementRunner', () => {
       expect(port.sends).toHaveLength(1);
       expect(gate).toHaveBeenCalledTimes(2);
       const stored = await store.getPlacementAction('action-1');
-      expect(stored?.action.gateDecisions).toHaveLength(1);
-      expect(stored?.action.gateDecisions[0]).toMatchObject({ stepIndex: 1, result: blocked });
+      // The first step's allowed decision from the start, then one for step 1 while it stays blocked.
+      expect(stored?.action.gateDecisions).toHaveLength(2);
+      expect(stored?.action.gateDecisions[0]).toMatchObject({ stepIndex: 0, result: { allowed: true } });
+      expect(stored?.action.gateDecisions[1]).toMatchObject({ stepIndex: 1, result: blocked });
     });
 
     it('records a budget block when a claim is given back, so the step times out', async () => {
@@ -3809,6 +3812,48 @@ describe('PlacementRunner', () => {
       expect(result).toEqual({ status: 'open_action', actionId: id, state: 'proposed' });
       expect(port.sends).toEqual([]);
       expect((await store.listOpenPlacementActions()).map((each) => each.id)).toEqual([id]);
+    });
+
+    it('checks the first step of a proposal with its own bytes before approving it', async () => {
+      const id = await propose();
+      const made = runner();
+      const full: PlacementGateResult = {
+        allowed: false,
+        blockers: [{ kind: 'target_memory', scope: 'target', nodeId: 't1', detail: 'full' }],
+        warnings: [],
+      };
+      const gate = jest.fn(async (_action: PlacementAction, step: PlacementStep) =>
+        step.index === 0 ? full : { allowed: true, blockers: [], warnings: [] },
+      );
+      made.setGate(gate);
+
+      const result = await made.approve(id, confirmed(), ACTOR, 'ui', POLICY);
+
+      expect(result).toEqual({ status: 'blocked', blockedBy: 'gate', blockers: full.blockers });
+      expect(gate).toHaveBeenCalledWith(
+        expect.objectContaining({ id }),
+        expect.objectContaining({ index: 0, bytesEstimated: expect.any(Number) }),
+        undefined,
+      );
+      expect(port.sends).toEqual([]);
+      expect((await store.getPlacementAction(id))?.action.state).toBe('proposed');
+    });
+
+    it('stores the first step decision with the approval', async () => {
+      const id = await propose();
+      const warned: PlacementGateResult = {
+        allowed: true,
+        blockers: [],
+        warnings: [{ kind: 'target_memory', scope: 'target', nodeId: 't1', detail: '85%' }],
+      };
+      const made = runner();
+      made.setGate(async () => warned);
+
+      expect((await made.approve(id, confirmed(), ACTOR, 'ui', POLICY)).status).toBe('started');
+
+      expect((await store.getPlacementAction(id))?.action.gateDecisions).toEqual([
+        { at: now, stepIndex: 0, result: warned },
+      ]);
     });
 
     it('starts an approved proposal with the moves it showed', async () => {

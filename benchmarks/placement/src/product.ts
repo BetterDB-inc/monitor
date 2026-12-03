@@ -72,6 +72,7 @@ export {
   type PlacementGateFacts,
   type PlacementGateIncident,
   type PlacementGateSignal,
+  type PlacementNodeMemory,
   PLACEMENT_EPOCH_WINDOW_MS,
   insideMaintenanceWindow,
   placementGate,
