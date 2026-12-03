@@ -89,7 +89,7 @@ Advanced monitoring events for anomaly detection and performance tracking:
 | `placement.action.started` | Slot move started | The first step of a slot move started from this monitor is sent |
 | `placement.action.completed` | Slot move verified | A finished slot move was measured: it helped, did not help as projected, could not be judged, or made things worse and was kept |
 | `placement.action.rolled_back` | Slot move rolled back | The rollback of a slot move ended, or the guard stopped a slot move |
-| `placement.mode.changed` | Placement mode changed | An admin changed the placement mode of a cluster |
+| `placement.mode.changed` | Placement mode changed | An admin changed the placement mode of a cluster, or Auto paused itself |
 
 ### Enterprise Tier
 
@@ -829,7 +829,7 @@ Fires when a rollback ends and when the guard stops a slot move. `actionId` is t
 
 #### placement.mode.changed (Pro)
 
-Fires when the stored [placement mode](./anomaly-detection.md#placement-modes) of a cluster changes. Saving the mode it already has sends nothing. `from` and `to` are the modes, and `reason` is `admin` for a change an admin made. `actor` says who made it: `via` is `session`, `token`, `cli`, `system` or `anonymous`, with the `userId` (`anonymous` without sign-in) and the `email`, `null` when none is known. `detail` is `null` for a change an admin made.
+Fires when the stored [placement mode](./anomaly-detection.md#placement-modes) of a cluster changes, and when Auto pauses itself. Saving the mode it already has sends nothing. `from` and `to` are the modes, and `reason` is `admin` for a change an admin made, or `foreign_job` when Auto paused because a slot migration it did not start is listed on the cluster: then `from` and `to` are both `auto`, and `detail` names the job. `actor` says who made it: `via` is `session`, `token`, `cli`, `system` or `anonymous`, with the `userId` (`anonymous` without sign-in) and the `email`, `null` when none is known. For `foreign_job` it is the system, `placement-autopilot`. `detail` is `null` for a change an admin made.
 
 ```json
 {
