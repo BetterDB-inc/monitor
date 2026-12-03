@@ -6224,6 +6224,19 @@ describe('PlacementRunner', () => {
         expect(port.cancels.length).toBe(cancels);
       });
 
+      it('reads no move to cancel by source when the open rollback is of another shard', async () => {
+        await passed();
+        await one.rollbackAction('action-1', ACTOR, 'ui');
+        const two = runner(port, 'monitor-2');
+        const reads = jest.spyOn(store, 'getPlacementAction');
+
+        await expect(two.cancelSource('seed-a', 't1', ACTOR)).resolves.toEqual({
+          status: 'not_running',
+        });
+
+        expect(reads.mock.calls.filter(([id]) => id === 'action-1')).toEqual([]);
+      });
+
       it('refuses to cancel by source on another monitor while a rollback by hand is running', async () => {
         await passed();
         await one.rollbackAction('action-1', ACTOR, 'ui');

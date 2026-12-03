@@ -2300,14 +2300,10 @@ export class PlacementRunner implements SlotMoveFollower {
   private async openRollbackFrom(seedId: string, sourceShardId: string): Promise<string | null> {
     for (const { action } of this.entriesOf(seedId)) {
       if (action.kind !== 'rollback' || action.rollbackOf === null) continue;
+      if (action.sourceShardId !== sourceShardId) continue;
       if (!PLACEMENT_OPEN_STATES.includes(action.state)) continue;
       const original = await this.store.getPlacementAction(action.rollbackOf);
-      if (
-        original?.action.sourceShardId === sourceShardId &&
-        original.action.rolledBackBy === action.id
-      ) {
-        return action.id;
-      }
+      if (original?.action.rolledBackBy === action.id) return action.id;
     }
     return null;
   }
