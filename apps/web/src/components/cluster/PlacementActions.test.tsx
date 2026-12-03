@@ -357,6 +357,16 @@ describe('PlacementActions', () => {
     ).toBeNull();
   });
 
+  it('gives the 900 ms PING timeout as the latency limit when abortLatencyMs is above it', async () => {
+    await show([action()], null, nodes, [], { ...action().settingsSnapshot, abortLatencyMs: 5000 });
+
+    const dialog = await openDialog('Approve');
+    const rules = within(dialog).getByRole('list', { name: 'Policy rules' });
+    expect(rules).toHaveTextContent(
+      'Waits or stops while a source or target node answers PING slower than 900 ms: abortLatencyMs is 5000 ms, but a PING times out after 900 ms.',
+    );
+  });
+
   it('repeats the moves, warnings, unwatched nodes and policy rules before approving', async () => {
     api.approveAction.mockResolvedValue({});
     await show([action()]);
@@ -714,6 +724,20 @@ describe('PlacementActions', () => {
       );
     });
 
+    it('leaves out how long a move was measured when nothing was', async () => {
+      await show([], null, nodes, [
+        finished({
+          id: 'act-4',
+          state: 'inconclusive',
+          verdict: verdict({ verdict: 'inconclusive', reason: 'no_samples', windowMinutes: 0 }),
+        }),
+      ]);
+
+      const item = within(await finishedList()).getByRole('listitem');
+      expect(item).toHaveTextContent('Could not be judged: too few node reads in the window.');
+      expect(item).not.toHaveTextContent('Measured over');
+    });
+
     it('says a move did not help and offers an admin to roll it back', async () => {
       api.rollbackAction.mockResolvedValue({});
       api.previewRollback.mockResolvedValue({
@@ -916,6 +940,24 @@ describe('PlacementActions', () => {
       const item = within(await finishedList()).getByRole('listitem');
       expect(item).toHaveTextContent(text);
       expect(within(item).queryByRole('button', { name: 'Roll back' })).not.toBeInTheDocument();
+    });
+
+    it('says an automatic rollback that never started moved nothing back', async () => {
+      await show([], null, nodes, [
+        finished({
+          id: 'act-4',
+          kind: 'rollback',
+          rollbackOf: 'act-3',
+          state: 'rollback_failed',
+          verdict: null,
+          plan: { ...plan, moves: [] },
+          message: 'The rollback could not be started within 30 minutes.',
+        }),
+      ]);
+
+      const item = within(await finishedList()).getByRole('listitem');
+      expect(item).toHaveTextContent('No slots were moved back to 10.0.0.1:6379.');
+      expect(item).not.toHaveTextContent('from .');
     });
 
     it('describes a rollback by its own action and how it ended', async () => {

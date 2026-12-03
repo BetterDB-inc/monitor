@@ -1654,6 +1654,8 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
           action.connectionId === connectionId &&
           (!params.states || params.states.includes(action.state)) &&
           (!params.startedOnly || action.startedAt !== null) &&
+          (params.verifiedFrom === undefined ||
+            (action.verifiedAt !== null && action.verifiedAt >= params.verifiedFrom)) &&
           (params.from === undefined || action.createdAt >= params.from) &&
           (params.to === undefined || action.createdAt <= params.to) &&
           (!after ||
@@ -1689,7 +1691,8 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       (expect.gateDecisions !== undefined &&
         current.gateDecisions.length !== expect.gateDecisions) ||
       (expect.anomalyEventIds !== undefined &&
-        current.anomalyEventIds.length !== expect.anomalyEventIds)
+        current.anomalyEventIds.length !== expect.anomalyEventIds) ||
+      (expect.rolledBackBy !== undefined && current.rolledBackBy !== expect.rolledBackBy)
     ) {
       return null;
     }

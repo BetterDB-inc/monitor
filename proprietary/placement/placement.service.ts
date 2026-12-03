@@ -670,7 +670,8 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     params: PlacementActionListParams,
   ): Promise<PlacementActionViewPage> {
     const page = await this.storage.listPlacementActions(this.seedOf(connectionId), params);
-    return { ...page, items: await this.withGates(connectionId, page.items) };
+    const items = await this.runner.settledRollbacks(page.items);
+    return { ...page, items: await this.withGates(connectionId, items) };
   }
 
   async getAction(
@@ -679,9 +680,10 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   ): Promise<{ action: PlacementActionView; steps: PlacementStep[] } | null> {
     const read = await this.readAction(connectionId, actionId);
     if (!read) return null;
+    const [settled] = await this.runner.settledRollbacks([read.action]);
     const [action] = await this.withGates(
       connectionId,
-      [read.action],
+      [settled],
       new Map([[read.action.id, read.steps]]),
     );
     return { ...read, action };
@@ -837,7 +839,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   }
 
   async previewRollback(connectionId: string, actionId: string): Promise<PlacementRollbackPreview> {
-    if (!(await this.getAction(connectionId, actionId))) return { status: 'not_found' };
+    if (!(await this.readAction(connectionId, actionId))) return { status: 'not_found' };
     return this.runner.previewRollback(actionId);
   }
 
@@ -1071,25 +1073,28 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async readRecentActions(seedId: string, now: number): Promise<PlacementAction[] | null> {
-    const actions: PlacementAction[] = [];
-    let cursor: string | undefined;
+    const actions = new Map<string, PlacementAction>();
+    const since = now - PLACEMENT_QUARANTINE_MS;
     try {
-      do {
-        const page = await this.storage.listPlacementActions(seedId, {
-          from: now - 2 * PLACEMENT_QUARANTINE_MS,
-          limit: 200,
-          cursor,
-        });
-        actions.push(...page.items);
-        cursor = page.nextCursor ?? undefined;
-      } while (cursor !== undefined);
+      for (const params of [{ from: since }, { verifiedFrom: since }]) {
+        let cursor: string | undefined;
+        do {
+          const page = await this.storage.listPlacementActions(seedId, {
+            ...params,
+            limit: 200,
+            cursor,
+          });
+          for (const action of page.items) actions.set(action.id, action);
+          cursor = page.nextCursor ?? undefined;
+        } while (cursor !== undefined);
+      }
     } catch (err) {
       this.logger.warn(
         `Could not read the recent placement actions of ${seedId}: ${err instanceof Error ? err.message : String(err)}`,
       );
       return null;
     }
-    return actions;
+    return [...actions.values()];
   }
 
   private async churnSlots(

@@ -5135,6 +5135,10 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       args.push(...params.states);
     }
     if (params.startedOnly) where.push('started_at IS NOT NULL');
+    if (params.verifiedFrom !== undefined) {
+      where.push('verified_at >= ?');
+      args.push(params.verifiedFrom);
+    }
     if (params.from !== undefined) {
       where.push('created_at >= ?');
       args.push(params.from);
@@ -5200,6 +5204,10 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       if (length === undefined) continue;
       where.push(`json_array_length(${column}) = ?`);
       whereParams.push(length);
+    }
+    if (expect.rolledBackBy !== undefined) {
+      where.push('rolled_back_by IS ?');
+      whereParams.push(expect.rolledBackBy);
     }
     try {
       return db.transaction(() => {

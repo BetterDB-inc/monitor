@@ -291,6 +291,46 @@ describe.each([
     expect(written).toMatchObject({ gateDecisions: [decision], anomalyEventIds: ['e1'] });
   });
 
+  it('writes an action only while it still links the expected rollback', async () => {
+    await storage.createPlacementAction(
+      action('a1', { state: 'rollback_blocked', rolledBackBy: 'r2' }),
+      [],
+    );
+
+    expect(
+      await storage.transitionPlacementAction(
+        'a1',
+        ['rollback_blocked'],
+        { state: 'rollback_failed' },
+        { rolledBackBy: 'r1' },
+      ),
+    ).toBeNull();
+    expect((await storage.getPlacementAction('a1'))?.action.state).toBe('rollback_blocked');
+
+    const written = await storage.transitionPlacementAction(
+      'a1',
+      ['rollback_blocked'],
+      { state: 'rollback_failed' },
+      { rolledBackBy: 'r2' },
+    );
+    expect(written).toMatchObject({ state: 'rollback_failed', rolledBackBy: 'r2' });
+  });
+
+  it('links a first rollback only while the action still links none', async () => {
+    await storage.createPlacementAction(action('a1', { state: 'succeeded' }), []);
+    const link = (rolledBackBy: string) =>
+      storage.transitionPlacementAction(
+        'a1',
+        ['succeeded'],
+        { state: 'succeeded', rolledBackBy },
+        { rolledBackBy: null },
+      );
+
+    expect(await link('r1')).toMatchObject({ rolledBackBy: 'r1' });
+    expect(await link('r2')).toBeNull();
+    expect((await storage.getPlacementAction('a1'))?.action.rolledBackBy).toBe('r1');
+  });
+
   const approved = (id: string, clusterNodes: string[]) =>
     storage.createPlacementAction(action(id, { state: 'approved', clusterNodes }), []);
   const start = (id: string) =>
@@ -883,6 +923,22 @@ describe.each([
       to: 103,
     });
     expect(filtered.items.map((each) => each.id)).toEqual(['a3', 'a1']);
+  });
+
+  it('lists the actions verified since a time, whenever they were created', async () => {
+    await storage.createPlacementAction(
+      action('old', { state: 'ineffective', createdAt: 100, verifiedAt: 500 }),
+      [],
+    );
+    await storage.createPlacementAction(
+      action('early', { state: 'ineffective', createdAt: 300, verifiedAt: 350 }),
+      [],
+    );
+    await storage.createPlacementAction(action('unverified', { createdAt: 400 }), []);
+
+    const page = await storage.listPlacementActions('conn-a', { verifiedFrom: 400 });
+
+    expect(page.items.map((each) => each.id)).toEqual(['old']);
   });
 
   it('lists only the actions that started when asked to', async () => {

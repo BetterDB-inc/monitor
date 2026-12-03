@@ -20,6 +20,7 @@ import {
   type RebalanceJobState,
   type RebalanceRun,
   type RebalanceRunJob,
+  type RebalanceRunRollback,
   type RebalanceRunState,
   type RebalanceRunView,
   type RunJob,
@@ -63,7 +64,7 @@ function outcomeOf(
   action: PlacementAction,
 ): Pick<
   RebalanceRunView,
-  'outcome' | 'outcomeUnavailable' | 'verdict' | 'verdictReason' | 'rolledBack'
+  'outcome' | 'outcomeUnavailable' | 'verdict' | 'verdictReason' | 'rollbackRequested'
 > {
   const stored = (action.verdict ?? {}) as StoredVerdict;
   if (stored.verdict === undefined) {
@@ -80,7 +81,7 @@ function outcomeOf(
   if (stored.verdict === 'worse') {
     return action.rolledBackBy === null
       ? { verdict: 'worse' }
-      : { verdict: 'worse', rolledBack: true };
+      : { verdict: 'worse', rollbackRequested: true };
   }
   return {
     outcome: {
@@ -425,10 +426,19 @@ function viewRunState(
     case 'rejected':
     case 'rolled_back':
       return 'cancelled';
+    case 'rolling_back':
+      return 'rolling_back';
     default:
       return 'running';
   }
 }
+
+const RUN_ROLLBACK: Partial<Record<PlacementAction['state'], RebalanceRunRollback>> = {
+  rolling_back: 'running',
+  rolled_back: 'done',
+  rollback_failed: 'failed',
+  rollback_blocked: 'blocked',
+};
 
 export function actionRunView(
   action: PlacementAction,
@@ -466,6 +476,7 @@ export function actionRunView(
     jobs,
     state,
     endedAt,
+    rollback: RUN_ROLLBACK[action.state],
     ...outcomeOf(action),
   });
 }

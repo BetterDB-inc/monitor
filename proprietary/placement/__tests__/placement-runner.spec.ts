@@ -99,6 +99,7 @@ class FakePort implements SlotMovePort {
   resolved: string[][] = [];
   endedActions: string[] = [];
   outcomes: Array<{ id: string; state: string; rollback?: string }> = [];
+  movedBack: PlacementAction[] = [];
   pings = new Map<string, number | null | 'unlisted' | 'no_slot' | 'not_kept' | 'in_flight'>();
   pinged: string[] = [];
   kept: Array<Array<{ connectionId: string; nodeId: string }>> = [];
@@ -162,6 +163,8 @@ class FakePort implements SlotMovePort {
     if (action.anomalyEventIds.length > 0) this.resolved.push(action.anomalyEventIds);
   }
   async placementActionOutcome(action: PlacementAction, rollback?: PlacementAction) {
+    const movedBack = rollback ?? (action.kind === 'rollback' ? action : null);
+    if (movedBack) this.movedBack.push(movedBack);
     this.outcomes.push({
       id: action.id,
       state: action.state,
@@ -199,6 +202,9 @@ describe('PlacementRunner', () => {
   let delays: number[];
   let guarded: boolean[];
   let onGuarded: ((guarded: boolean) => void) | null;
+  let loopDelay: ((reader: string | undefined) => number | undefined) | null;
+  let verifying: boolean[];
+  let debugs: string[];
 
   const runner = (on = port, monitorId?: string) => {
     const made = new PlacementRunner({
@@ -210,11 +216,14 @@ describe('PlacementRunner', () => {
       newId: () => `action-${++ids}`,
       audit: (input) => audits.push(input),
       warn: (message) => warnings.push(message),
-      loopDelayMs: () => delays.shift() ?? (lagged.has(now) ? 150 : 0),
+      debug: (message) => debugs.push(message),
+      loopDelayMs: (reader) =>
+        loopDelay?.(reader) ?? delays.shift() ?? (lagged.has(now) ? 150 : 0),
       onGuarded: (each) => {
         guarded.push(each);
         onGuarded?.(each);
       },
+      onVerifying: (each) => verifying.push(each),
     });
     made.setGate(async () => ({ allowed: true, blockers: [], warnings: [] }));
     return made;
@@ -239,6 +248,9 @@ describe('PlacementRunner', () => {
     delays = [];
     guarded = [];
     onGuarded = null;
+    loopDelay = null;
+    verifying = [];
+    debugs = [];
   });
 
   it('raises a placement_action event for the first step and records its start for the person', async () => {
@@ -4462,6 +4474,21 @@ describe('PlacementRunner', () => {
       ).toEqual(BEFORE);
     });
 
+    it('counts a change of state another monitor wrote to an action it follows', async () => {
+      await start();
+      const seedId = (await stored()).connectionId;
+      const before = one.revisionOf(seedId);
+      await store.transitionPlacementAction('action-1', ['verifying'], {
+        state: 'succeeded',
+        verifiedAt: now,
+      });
+
+      now += READ_MS;
+      await one.tick();
+
+      expect(one.revisionOf(seedId)).toBeGreaterThan(before);
+    });
+
     it('keeps verifying until the move settled and verifyMinutes of reads were taken', async () => {
       await start();
 
@@ -4524,6 +4551,32 @@ describe('PlacementRunner', () => {
       });
       expect(port.resolved).toEqual([['event-1']]);
       expect(one.actionOpen('seed-a')).toBe(false);
+    });
+
+    it('stores no measured load for a move a target of which had no node CPU before it', async () => {
+      const { t1: _t1, ...withoutT1 } = BEFORE;
+      await start({}, withoutT1);
+
+      await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+      const action = await stored();
+      expect(action.verdict).toMatchObject({ verdict: 'inconclusive', reason: 'no_samples' });
+      expect(action.loadMeasured).toBeNull();
+    });
+
+    it('stores no measured load for a move judged worse on PING without full node CPU', async () => {
+      await start({ autoRollback: false }, null);
+      port.pings.set('t1', 80);
+
+      await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+      const action = await stored();
+      expect(action.verdict).toMatchObject({
+        verdict: 'worse',
+        actualDrop: null,
+        measuredNodeRatio: null,
+      });
+      expect(action.loadMeasured).toBeNull();
     });
 
     it('announces the outcome of a finished move once, from the runner whose write ended it', async () => {
@@ -4618,6 +4671,21 @@ describe('PlacementRunner', () => {
         verdict: 'worse',
         worse: [{ nodeId: 't1', rule: 'ping', value: 80, limit: 50 }],
       });
+    });
+
+    it('shows a rollback another monitor requested of a kept worse move it already followed', async () => {
+      await start({ autoRollback: false });
+      port.pings.set('t1', 80);
+      await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+      expect((await one.followRuns('seed-a'))[0]).not.toHaveProperty('rollbackRequested');
+      await store.transitionPlacementAction('action-1', ['succeeded'], {
+        state: 'succeeded',
+        rolledBackBy: 'action-9',
+      });
+
+      const [run] = await one.followRuns('seed-a');
+
+      expect(run).toMatchObject({ verdict: 'worse', rollbackRequested: true });
     });
 
     it('takes no PING sample while a full pool leaves no client, so the move is not judged worse', async () => {
@@ -4883,6 +4951,65 @@ describe('PlacementRunner', () => {
       await one.followRuns('seed-a');
     };
 
+    it('drops a verify PING round in which the event loop lagged after the PINGs', async () => {
+      await start();
+      ownedBySrc([[20, 100]]);
+      port.pings.set('t1', 80);
+      let seen = port.pinged.length;
+      loopDelay = (reader) => {
+        if (reader !== 'verify') return undefined;
+        const lag = port.pinged.length > seen ? 150 : 0;
+        seen = port.pinged.length;
+        return lag;
+      };
+
+      await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+      expect(port.pinged).toContain('t1');
+      expect((await stored()).state).toBe('succeeded');
+    });
+
+    it('counts a verify PING round when the event loop lagged only before the PINGs', async () => {
+      await start();
+      ownedBySrc([[20, 100]]);
+      port.pings.set('t1', 80);
+      let seen = port.pinged.length;
+      loopDelay = (reader) => {
+        if (reader !== 'verify') return undefined;
+        const lag = port.pinged.length > seen ? 0 : 150;
+        seen = port.pinged.length;
+        return lag;
+      };
+
+      await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+      expect((await stored()).state).toBe('rolling_back');
+    });
+
+    it('says when it starts and stops verifying a move', async () => {
+      await start();
+      expect(verifying).toEqual([true]);
+
+      await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+      expect((await stored()).state).toBe('succeeded');
+      expect(verifying).toEqual([true, false]);
+    });
+
+    it('reads the event-loop lag of the guard apart from that of verify', async () => {
+      await start();
+      const readers = new Set<string | undefined>();
+      loopDelay = (reader) => {
+        readers.add(reader);
+        return undefined;
+      };
+
+      await runFor(2 * MINUTE, PROJECTED);
+      await one.guard();
+
+      expect(readers).toEqual(new Set(['verify', 'guard']));
+    });
+
     describe('rolling back a worse move', () => {
       const verifyWorse = async (settings: Partial<PlacementSettings> = {}) => {
         await start(settings);
@@ -4969,7 +5096,7 @@ describe('PlacementRunner', () => {
         await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
         expect((await rollback()).action.state).toBe('approved');
 
-        await expect(one.cancelSource('seed-a', 'src', ACTOR)).resolves.toMatchObject({
+        await expect(one.cancelAction('action-2', ACTOR)).resolves.toMatchObject({
           status: 'cancelling',
         });
 
@@ -5014,7 +5141,7 @@ describe('PlacementRunner', () => {
           return transition(id, from, patch, guard);
         };
 
-        await one.cancelSource('seed-a', 'src', ACTOR);
+        await one.cancelAction('action-2', ACTOR);
 
         expect((await rollback()).action.state).toBe('rollback_blocked');
         expect(port.outcomes).toEqual([]);
@@ -5129,7 +5256,7 @@ describe('PlacementRunner', () => {
         ]);
       });
 
-      it('creates no rollback and ends rollback_failed when another node owns a slot of the move now', async () => {
+      it('stores a rollback that moved nothing and ends rollback_failed when another node owns a slot of the move now', async () => {
         await start();
         ownedBySrc([[20, 100]]);
         whileRollingBack(() => {
@@ -5141,15 +5268,23 @@ describe('PlacementRunner', () => {
 
         await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
 
-        expect(await store.getPlacementAction('action-2')).toBeNull();
+        expect(await rollback()).toMatchObject({
+          action: {
+            kind: 'rollback',
+            rollbackOf: 'action-1',
+            state: 'rollback_failed',
+            message: 'Some slots moved to another node since, so none were moved back.',
+          },
+          steps: [],
+        });
         expect(await stored()).toMatchObject({
           state: 'rollback_failed',
-          rolledBackBy: null,
+          rolledBackBy: 'action-2',
           message: 'Some slots moved to another node since, so none were moved back.',
         });
       });
 
-      it('creates no rollback and ends rolled_back when every slot is back on the source', async () => {
+      it('stores a rollback that moved nothing and ends rolled_back when every slot is back on the source', async () => {
         await start();
         ownedBySrc([[20, 100]]);
         whileRollingBack(() => {
@@ -5162,12 +5297,48 @@ describe('PlacementRunner', () => {
 
         await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
 
-        expect(await store.getPlacementAction('action-2')).toBeNull();
+        expect(await rollback()).toMatchObject({
+          action: {
+            kind: 'rollback',
+            state: 'rolled_back',
+            message: 'Every slot was back on its source already.',
+          },
+          steps: [],
+        });
         expect(await stored()).toMatchObject({
           state: 'rolled_back',
-          rolledBackBy: null,
+          rolledBackBy: 'action-2',
           message: 'Every slot was back on its source already.',
         });
+      });
+
+      it('keeps the original linked to the rollback another monitor created before this one found every slot back', async () => {
+        await start();
+        ownedBySrc([[20, 100]]);
+        port.pings.set('t1', 80);
+        const other = runner(port, 'monitor-2');
+        const read = port.readSlotMoves.bind(port);
+        let racing = true;
+        port.readSlotMoves = async (connectionId?: string) => {
+          if (
+            racing &&
+            (await store.getPlacementAction('action-1'))?.action.state === 'rolling_back'
+          ) {
+            racing = false;
+            await other.tick();
+            ownedBySrc([[0, 100]]);
+            port.nodes = port.nodes.map((each) =>
+              each.id === 't1' || each.id === 't2' ? { ...each, slots: [] } : each,
+            );
+          }
+          return read(connectionId);
+        };
+
+        await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+        expect(await stored()).toMatchObject({ state: 'rolling_back', rolledBackBy: 'action-2' });
+        expect((await rollback()).action.state).not.toBe('rolled_back');
+        expect((await rollback()).steps.length).toBeGreaterThan(0);
       });
 
       it('creates no rollback while the cluster cannot be read, and creates it once it can', async () => {
@@ -5221,11 +5392,50 @@ describe('PlacementRunner', () => {
 
         expect(await stored()).toMatchObject({
           state: 'rollback_failed',
-          rolledBackBy: null,
+          rolledBackBy: 'action-2',
           message: 'The rollback could not be started within 30 minutes.',
         });
-        expect(await store.getPlacementAction('action-2')).toBeNull();
+        expect((await rollback()).action).toMatchObject({
+          kind: 'rollback',
+          rollbackOf: 'action-1',
+          state: 'rollback_failed',
+          message: 'The rollback could not be started within 30 minutes.',
+        });
+        expect((await rollback()).steps).toEqual([]);
         expect(one.actionOpen('seed-a')).toBe(false);
+      });
+
+      it('keeps the original linked to the rollback another monitor created while this one ran out of time', async () => {
+        await start();
+        ownedBySrc([[20, 100]]);
+        port.pings.set('t1', 80);
+        const other = runner(port, 'monitor-2');
+        const read = port.readSlotMoves.bind(port);
+        let down = true;
+        let racing = false;
+        port.readSlotMoves = async (connectionId?: string) => {
+          if ((await store.getPlacementAction('action-1'))?.action.state === 'rolling_back') {
+            if (down) throw new Error('The cluster is down.');
+            if (racing) {
+              racing = false;
+              await other.tick();
+              now += 2 * MINUTE;
+            }
+          }
+          return read(connectionId);
+        };
+        await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+        await runFor(PLACEMENT_ROLLBACK_BLOCKED_MS - MINUTE, null);
+        expect((await stored()).state).toBe('rolling_back');
+
+        down = false;
+        racing = true;
+        now += READ_MS;
+        await one.tick();
+
+        expect(await stored()).toMatchObject({ state: 'rolling_back', rolledBackBy: 'action-2' });
+        expect((await rollback()).action).toMatchObject({ kind: 'rollback' });
+        expect((await rollback()).action.state).not.toBe('rollback_failed');
       });
 
       it('announces a failed automatic rollback once when another monitor still saw it rolling back', async () => {
@@ -5239,7 +5449,7 @@ describe('PlacementRunner', () => {
           (action) => action.kind !== 'rollback',
         );
         const before = (await store.getPlacementAction('action-1'))!;
-        await one.cancelSource('seed-a', 'src', ACTOR);
+        await one.cancelAction('action-2', ACTOR);
         expect((await stored()).state).toBe('rollback_failed');
         const announced = port.outcomes.length;
         const message = (await stored()).message;
@@ -5269,7 +5479,7 @@ describe('PlacementRunner', () => {
           if (state === 'rollback_blocked') {
             await runFor(PLACEMENT_STEP_BLOCKED_MS + MINUTE, null);
           } else {
-            await one.cancelSource('seed-a', 'src', ACTOR);
+            await one.cancelAction('action-2', ACTOR);
           }
           expect((await stored()).state).toBe(state);
           one.setGate(async () => ({ allowed: true, blockers: [], warnings: [] }));
@@ -5293,6 +5503,304 @@ describe('PlacementRunner', () => {
           ]);
         },
       );
+
+      it('ends rollback_failed when the cluster read that would create the rollback ends after 30 minutes', async () => {
+        await start();
+        ownedBySrc([[20, 100]]);
+        port.pings.set('t1', 80);
+        const read = port.readSlotMoves.bind(port);
+        let slow = false;
+        port.readSlotMoves = async (connectionId?: string) => {
+          if ((await store.getPlacementAction('action-1'))?.action.state === 'rolling_back') {
+            if (!slow) throw new Error('The cluster is down.');
+            slow = false;
+            now += 2 * MINUTE;
+          }
+          return read(connectionId);
+        };
+        await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+        await runFor(PLACEMENT_ROLLBACK_BLOCKED_MS - MINUTE, null);
+        expect((await stored()).state).toBe('rolling_back');
+
+        slow = true;
+        now += READ_MS;
+        await one.tick();
+
+        expect(await stored()).toMatchObject({
+          state: 'rollback_failed',
+          rolledBackBy: 'action-2',
+          message: 'The rollback could not be started within 30 minutes.',
+        });
+        expect((await rollback()).action.state).toBe('rollback_failed');
+      });
+
+      it('announces only the ranges a cancelled rollback moved back', async () => {
+        await verifyWorse();
+        port.report = {
+          jobViews: [
+            { jobName: 'job-r1', sourceNodeId: 't1', targetNodeId: 'src', slotRange: '0-9' },
+          ],
+          finishedJobs: [],
+          failed: [],
+        };
+        now += 1_000;
+        await one.followRuns('seed-a');
+        port.report = empty();
+        ownedBySrc([
+          [0, 9],
+          [20, 100],
+        ]);
+        now += 10_000;
+        await one.followRuns('seed-a');
+        expect((await rollback()).steps.map((step) => step.state)).toEqual(['done', 'planned']);
+
+        await one.cancelAction('action-2', ACTOR);
+
+        expect((await rollback()).action.state).toBe('rollback_failed');
+        const announced = port.movedBack.at(-1)?.plan as RebalancePlan;
+        expect(announced.moves.map((move) => move.ranges)).toEqual([[[0, 9]]]);
+      });
+
+      it('refuses to cancel the source of a move that is rolling back and leaves its rollback running', async () => {
+        await verifyWorse();
+        const cancels = port.cancels.length;
+
+        await expect(one.cancelSource('seed-a', 'src', ACTOR)).resolves.toEqual({
+          status: 'rolling_back',
+          rollbackActionId: 'action-2',
+        });
+
+        expect((await rollback()).action.state).toBe('running');
+        expect((await stored()).state).toBe('rolling_back');
+        expect(port.cancels.length).toBe(cancels);
+      });
+
+      it('refuses to cancel a move that is rolling back by its id', async () => {
+        await verifyWorse();
+
+        await expect(one.cancelAction('action-1', ACTOR)).resolves.toEqual({
+          status: 'rolling_back',
+          rollbackActionId: 'action-2',
+        });
+
+        expect((await rollback()).action.state).toBe('running');
+      });
+
+      it('shows a move that is rolling back as rolling_back on the runs card', async () => {
+        await verifyWorse();
+
+        const [run] = await one.followRuns('seed-a');
+
+        expect(run).toMatchObject({ state: 'rolling_back', rollback: 'running' });
+      });
+
+      it('ends a running rollback before its move when the connection is removed', async () => {
+        await verifyWorse();
+        port.outcomes = [];
+        port.movedBack = [];
+
+        await one.connectionRemoved('seed');
+
+        expect((await rollback()).action.state).toBe('rollback_failed');
+        expect((await stored()).state).toBe('rollback_failed');
+        expect(port.outcomes).toEqual([
+          { id: 'action-2', state: 'rollback_failed' },
+          { id: 'action-1', state: 'rollback_failed', rollback: 'action-2' },
+        ]);
+        expect((port.movedBack.at(-1)?.plan as RebalancePlan).moves).toEqual([]);
+        expect(one.actionOpen('seed-a')).toBe(false);
+      });
+
+      it('logs at debug, not as a warning, a rollback another monitor stored first', async () => {
+        const create = store.createPlacementAction.bind(store);
+        jest.spyOn(store, 'createPlacementAction').mockImplementation(async (action, steps) => {
+          if (action.kind === 'rollback') {
+            await create({ ...action, approvedBy: { ...action.approvedBy! } }, steps);
+            throw new Error('duplicate key value violates unique constraint');
+          }
+          return create(action, steps);
+        });
+
+        await verifyWorse();
+
+        expect(warnings.filter((each) => each.includes('Could not store the rollback'))).toEqual([]);
+        expect(debugs).toEqual([
+          'Rollback action-2 of placement action action-1 was stored by another monitor first.',
+        ]);
+      });
+
+      it('warns when a rollback could not be stored and no other monitor stored it', async () => {
+        const create = store.createPlacementAction.bind(store);
+        jest.spyOn(store, 'createPlacementAction').mockImplementation(async (action, steps) => {
+          if (action.kind === 'rollback') throw new Error('storage is gone');
+          return create(action, steps);
+        });
+
+        await verifyWorse();
+
+        expect(warnings).toContain(
+          'Could not store the rollback of placement action action-1: storage is gone',
+        );
+        expect(debugs).toEqual([]);
+      });
+
+      it('stores a rollback that moved nothing when the connection is removed before it was stored', async () => {
+        const create = store.createPlacementAction.bind(store);
+        jest.spyOn(store, 'createPlacementAction').mockImplementation(async (action, steps) => {
+          if (action.kind === 'rollback' && action.state !== 'rollback_failed') {
+            throw new Error('storage is gone');
+          }
+          return create(action, steps);
+        });
+        await verifyWorse();
+        expect(await store.getPlacementAction('action-2')).toBeNull();
+        port.outcomes = [];
+        port.movedBack = [];
+
+        await one.connectionRemoved('seed');
+
+        expect((await rollback()).action).toMatchObject({
+          kind: 'rollback',
+          state: 'rollback_failed',
+          message: 'The connection was removed while this action was open.',
+        });
+        expect((await rollback()).steps).toEqual([]);
+        expect((await stored())).toMatchObject({
+          state: 'rollback_failed',
+          rolledBackBy: 'action-2',
+        });
+        expect(port.outcomes).toEqual([
+          { id: 'action-1', state: 'rollback_failed', rollback: 'action-2' },
+        ]);
+        expect((port.movedBack.at(-1)?.plan as RebalancePlan).moves).toEqual([]);
+        expect(one.actionOpen('seed-a')).toBe(false);
+      });
+
+      describe('after a rollback by hand of a move whose automatic rollback was blocked', () => {
+        const retried = async () => {
+          await start();
+          ownedBySrc([[20, 100]]);
+          port.pings.set('t1', 80);
+          one.setGate(async () => SLOW_GATE);
+          await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+          await runFor(PLACEMENT_STEP_BLOCKED_MS + MINUTE, null);
+          expect((await stored()).state).toBe('rollback_blocked');
+          one.setGate(async () => ({ allowed: true, blockers: [], warnings: [] }));
+          await expect(one.rollbackAction('action-1', ACTOR, 'ui')).resolves.toMatchObject({
+            status: 'started',
+          });
+        };
+
+        const blockedThenCreating = async (change: () => Promise<unknown>) => {
+          await start();
+          ownedBySrc([[20, 100]]);
+          port.pings.set('t1', 80);
+          one.setGate(async () => SLOW_GATE);
+          await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+          await runFor(PLACEMENT_STEP_BLOCKED_MS + MINUTE, null);
+          expect((await stored()).state).toBe('rollback_blocked');
+          one.setGate(async () => ({ allowed: true, blockers: [], warnings: [] }));
+          const create = store.createPlacementAction.bind(store);
+          store.createPlacementAction = async (action, steps) => {
+            const created = await create(action, steps);
+            if (action.kind === 'rollback') await change();
+            return created;
+          };
+        };
+
+        it('links the original to its new rollback when the older one ended it meanwhile', async () => {
+          await blockedThenCreating(() =>
+            store.transitionPlacementAction('action-1', ['rollback_blocked'], {
+              state: 'rollback_failed',
+            }),
+          );
+
+          await expect(one.rollbackAction('action-1', ACTOR, 'ui')).resolves.toMatchObject({
+            status: 'started',
+          });
+          expect(await stored()).toMatchObject({
+            state: 'rollback_failed',
+            rolledBackBy: 'action-3',
+          });
+
+          await finishRollback();
+
+          expect((await stored()).state).toBe('rolled_back');
+        });
+
+        it('sends no rollback of an original another rollback took meanwhile', async () => {
+          await blockedThenCreating(() =>
+            store.transitionPlacementAction('action-1', ['rollback_blocked'], {
+              state: 'rollback_blocked',
+              rolledBackBy: 'action-9',
+            }),
+          );
+          const sent = port.sends.length;
+
+          await expect(one.rollbackAction('action-1', ACTOR, 'ui')).resolves.toEqual({
+            status: 'cannot_roll_back',
+            reason: 'state',
+          });
+
+          expect(port.sends.length).toBe(sent);
+          expect((await store.getPlacementAction('action-3'))?.action.state).toBe(
+            'rollback_failed',
+          );
+          expect(await stored()).toMatchObject({
+            state: 'rollback_blocked',
+            rolledBackBy: 'action-9',
+          });
+        });
+
+        it('leaves the original to a newer rollback when an older one ends', async () => {
+          await retried();
+          await store.transitionPlacementAction('action-1', ['rollback_blocked'], {
+            state: 'rollback_blocked',
+            rolledBackBy: 'action-9',
+          });
+
+          await finishRollback();
+
+          expect((await store.getPlacementAction('action-3'))?.action.state).toBe('rolled_back');
+          expect(await stored()).toMatchObject({
+            state: 'rollback_blocked',
+            rolledBackBy: 'action-9',
+          });
+        });
+
+        it('ends the original as its rollback ended when the monitor stopped before writing it', async () => {
+          await retried();
+          const transition = store.transitionPlacementAction.bind(store);
+          const lost = jest
+            .spyOn(store, 'transitionPlacementAction')
+            .mockImplementation(async (id, ...rest) =>
+              id === 'action-1' ? null : transition(id, ...rest),
+            );
+          await finishRollback();
+          lost.mockRestore();
+          expect((await store.getPlacementAction('action-3'))?.action.state).toBe('rolled_back');
+          expect((await stored()).state).toBe('rollback_blocked');
+          const announced = port.outcomes.length;
+
+          const [settled] = await runner(port, 'monitor-2').settledRollbacks([await stored()]);
+
+          expect(settled).toMatchObject({ id: 'action-1', state: 'rolled_back' });
+          expect((await stored()).state).toBe('rolled_back');
+          expect(port.outcomes.length).toBe(announced);
+        });
+
+        it('reads no rollback for an original whose state its rollback already set', async () => {
+          await retried();
+          await finishRollback();
+          const original = await stored();
+          const other = runner(port, 'monitor-2');
+          const read = jest.spyOn(store, 'getPlacementAction');
+
+          await other.settledRollbacks([original]);
+
+          expect(read).not.toHaveBeenCalled();
+        });
+      });
 
       it('creates the rollback on a later tick when storing it failed', async () => {
         const create = store.createPlacementAction.bind(store);
@@ -5325,6 +5833,60 @@ describe('PlacementRunner', () => {
         expect((await stored()).state).toBe('succeeded');
         ownedBySrc([[20, 100]]);
       };
+
+      it('sends no rollback when another monitor linked one first', async () => {
+        await passed();
+        const create = store.createPlacementAction.bind(store);
+        store.createPlacementAction = async (action, steps) => {
+          const created = await create(action, steps);
+          if (action.kind === 'rollback') {
+            await store.transitionPlacementAction('action-1', ['succeeded'], {
+              state: 'succeeded',
+              rolledBackBy: 'action-9',
+            });
+          }
+          return created;
+        };
+        const sent = port.sends.length;
+        const announced = port.outcomes.length;
+
+        await expect(one.rollbackAction('action-1', ACTOR, 'ui')).resolves.toEqual({
+          status: 'cannot_roll_back',
+          reason: 'state',
+        });
+
+        expect(port.sends.length).toBe(sent);
+        expect(port.outcomes.length).toBe(announced);
+        expect((await rollback()).action).toMatchObject({
+          state: 'rollback_failed',
+          message: 'Another rollback of this move started first, so nothing was moved back.',
+        });
+        expect(await stored()).toMatchObject({ state: 'succeeded', rolledBackBy: 'action-9' });
+      });
+
+      it('ends the stored rollback quietly when linking it to its move throws', async () => {
+        await passed();
+        const transition = store.transitionPlacementAction.bind(store);
+        jest.spyOn(store, 'transitionPlacementAction').mockImplementation(async (...args) => {
+          if (args[0] === 'action-1' && args[2].rolledBackBy === 'action-2') {
+            throw new Error('storage is gone');
+          }
+          return transition(...args);
+        });
+        const sent = port.sends.length;
+        const announced = port.outcomes.length;
+
+        await expect(one.rollbackAction('action-1', ACTOR, 'ui')).rejects.toThrow('storage is gone');
+
+        expect(port.sends.length).toBe(sent);
+        expect(port.outcomes.length).toBe(announced);
+        expect((await rollback()).action.state).toBe('rollback_failed');
+        expect((await rollback()).steps.every((step) => step.state === 'cancelled')).toBe(true);
+        now += PLACEMENT_STEP_BLOCKED_MS + MINUTE;
+        await one.tick();
+        expect(port.outcomes.length).toBe(announced);
+        expect(await stored()).toMatchObject({ state: 'succeeded', rolledBackBy: null });
+      });
 
       it('sends the rollback approved by the admin and links it from the original', async () => {
         await passed();

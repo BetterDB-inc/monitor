@@ -109,7 +109,15 @@ export interface RebalanceRunJob {
   message?: string;
 }
 
-export type RebalanceRunState = 'running' | 'succeeded' | 'failed' | 'cancelled' | 'unknown';
+export type RebalanceRunState =
+  | 'running'
+  | 'rolling_back'
+  | 'succeeded'
+  | 'failed'
+  | 'cancelled'
+  | 'unknown';
+
+export type RebalanceRunRollback = 'running' | 'done' | 'failed' | 'blocked';
 
 export interface RebalanceRunActor {
   userId: string | null;
@@ -129,7 +137,8 @@ export interface RebalanceRunView {
   outcomeUnavailable?: boolean;
   verdict?: 'pass' | 'ineffective' | 'inconclusive' | 'worse';
   verdictReason?: 'no_samples' | 'node_unlisted' | 'cluster_moved';
-  rolledBack?: boolean;
+  rollbackRequested?: boolean;
+  rollback?: RebalanceRunRollback;
 }
 
 export interface RunJob extends RebalanceRunJob {

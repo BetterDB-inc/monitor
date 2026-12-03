@@ -79,9 +79,10 @@ function sourceAddr(plan: RebalancePlan): string {
 
 function summary(plan: RebalancePlan, action?: PlacementAction): string {
   const targets = plan.moves.map((move) => move.targetAddr).join(', ');
-  return action?.kind === 'rollback'
-    ? `Move slots back to ${sourceAddr(plan)} from ${targets}.`
-    : `Move slots from ${sourceAddr(plan)} to ${targets}.`;
+  if (action?.kind !== 'rollback') return `Move slots from ${sourceAddr(plan)} to ${targets}.`;
+  return plan.moves.length === 0
+    ? `No slots were moved back to ${sourceAddr(plan)}.`
+    : `Move slots back to ${sourceAddr(plan)} from ${targets}.`;
 }
 
 function addressOf(nodeId: string, plan: RebalancePlan, nodes: DiscoveredNode[] | null): string {
@@ -129,10 +130,10 @@ function WorseNodes({
 }
 
 const verifyWindowText = (verdict: PlacementVerdict) =>
-  verdict.windowMinutes === undefined ? '' : ` Measured over ${verdict.windowMinutes} minutes.`;
+  !verdict.windowMinutes ? '' : ` Measured over ${verdict.windowMinutes} minutes.`;
 
 const measuredText = (verdict: PlacementVerdict) =>
-  `from ${formatRatio(verdict.nodeRatioBefore)} to ${formatRatio(verdict.measuredNodeRatio)} the median (projected ${formatRatio(verdict.projectedNodeRatio)}).${verifyWindowText(verdict)}`;
+  `from ${formatRatio(verdict.nodeRatioBefore)} to ${formatRatio(verdict.measuredNodeRatio ?? 0)} the median (projected ${formatRatio(verdict.projectedNodeRatio)}).${verifyWindowText(verdict)}`;
 
 const WORSE_ENDS: Partial<Record<PlacementActionState, string>> = {
   rolled_back: 'Made things worse: rolled back.',
@@ -213,13 +214,22 @@ function windowText(window: PlacementMaintenanceWindow): string {
   return `${days} from ${window.start} UTC for ${window.durationMinutes} minutes`;
 }
 
+const PING_TIMEOUT_MS = 900;
+
+function latencyRule(abortLatencyMs: number): string {
+  const rule = 'Waits or stops while a source or target node answers PING slower than';
+  return abortLatencyMs > PING_TIMEOUT_MS
+    ? `${rule} ${PING_TIMEOUT_MS} ms: abortLatencyMs is ${abortLatencyMs} ms, but a PING times out after ${PING_TIMEOUT_MS} ms.`
+    : `${rule} ${abortLatencyMs} ms.`;
+}
+
 function policyRules(settings: PlacementSettings): string[] {
   const moves = settings.maxMigrationsPerHour;
   return [
     `Aims to bring the hot shard under ${formatRatio(settings.resolveRatio)} the median.`,
     `At most ${moves} move${moves === 1 ? '' : 's'} an hour.`,
     `At most ${formatBytes(settings.maxBytesPerHour)} moved an hour.`,
-    `Waits or stops while a source or target node answers PING slower than ${settings.abortLatencyMs} ms.`,
+    latencyRule(settings.abortLatencyMs),
     settings.maintenanceWindows.length === 0
       ? 'No maintenance windows.'
       : `Maintenance windows: ${settings.maintenanceWindows.map(windowText).join('; ')}. Outside them an approval still runs, with a warning.`,
