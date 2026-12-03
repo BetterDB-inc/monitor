@@ -93,6 +93,13 @@ export class ActionProposerService implements OnModuleInit, OnModuleDestroy {
         const rejected = await this.recentlyRejected(connectionId, handler, now);
         for (const draft of drafts) {
           if (rejected.has(draft.findingKey)) continue;
+          for (const old of proposed) {
+            if (old.findingKey === draft.findingKey || !handler.replaces?.(old, draft)) continue;
+            await this.storage.transitionAction(old.id, ['proposed'], {
+              state: 'expired',
+              message: 'A newer proposal for the same problem replaces this one.',
+            });
+          }
           await this.storage.createActionIfNoneOpen(
             newAction(connectionId, handler.kind, draft, effective, now),
           );

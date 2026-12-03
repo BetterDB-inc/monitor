@@ -319,6 +319,37 @@ describe('MigrationCancelKind', () => {
       expect(cluster.readSlotMoves.mock.calls.length).toBeLessThanOrEqual(5);
     });
 
+    it('sends nothing when another migration started on the node since the check', async () => {
+      const { kind, cluster, context } = setup();
+      cluster.readSlotMoves.mockResolvedValue({
+        report: report([{ name: 'job-1' }, { name: 'job-new' }]),
+        nodes: [source],
+      });
+      const result = await kind.execute(migrationCancelAction(), context);
+      expect(result.nodes[0]).toMatchObject({ status: 'not_sent' });
+      expect(result.nodes[0].message).toContain('1 other migration(s) started');
+      expect(cluster.cancelSlotMigrations).not.toHaveBeenCalled();
+    });
+
+    it('replaces an open proposal for the same node when its stuck jobs change', () => {
+      const { kind } = setup();
+      const draftFor = (sourceNodeId: string) => ({
+        findingKey: `stuck:${sourceNodeId}:job-1,job-2`,
+        title: 't',
+        reason: 'r',
+        nodeIds: [sourceNodeId],
+        commands: [],
+        payload: {
+          sourceNodeId,
+          sourceAddress: 'a',
+          jobNames: ['job-1', 'job-2'],
+          slotRanges: [],
+        },
+      });
+      expect(kind.replaces(migrationCancelAction(), draftFor('n1'))).toBe(true);
+      expect(kind.replaces(migrationCancelAction(), draftFor('n9'))).toBe(false);
+    });
+
     it('sends nothing when the source is gone', async () => {
       const { kind, cluster, context } = setup();
       cluster.readSlotMoves.mockResolvedValue({ report: report([]), nodes: [] });

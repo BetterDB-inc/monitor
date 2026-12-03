@@ -154,6 +154,7 @@ export class ConfigSetKind implements ActionKindHandler {
         persist: false,
         nodes: current,
       };
+      if (current.every((node) => node.current === fix.target)) continue;
       drafts.push({
         findingKey: `config:${fix.parameter}`,
         title: fix.title,
@@ -356,6 +357,16 @@ export class ConfigSetKind implements ActionKindHandler {
           'Not written to the config file. The change will be lost on restart unless you also set it in your configuration.',
         );
       }
+    }
+    const changed = results.filter((each) => each.status === 'done');
+    if (!verified && changed.length > 0) {
+      warnings.push(
+        `The run stopped before every node was set, so nothing was written to the config file. The change on ${changed
+          .map((each) => each.address)
+          .join(
+            ', ',
+          )} will be lost when ${changed.length === 1 ? 'that node restarts' : 'those nodes restart'}.`,
+      );
     }
     return { nodes: results, verified, warnings };
   }

@@ -42,6 +42,8 @@ export interface ActionKindHandler {
   validate(action: Action): Promise<ActionBlocker[]>;
   execute(action: Action, context: ActionRunContext): Promise<ActionResult>;
   revert(action: Action): ActionDraft | null;
+  // True when a new draft is a newer version of an open proposal for the same problem.
+  replaces?(existing: Action, draft: ActionDraft): boolean;
   // Folds the options an admin chose at approval into the payload.
   withApproval?(action: Action, options: ActionApproveOptions): Action['payload'];
 }

@@ -146,6 +146,11 @@ describe('ConfigSetKind', () => {
       });
     });
 
+    it('proposes nothing when every node already has the target', async () => {
+      const { kind } = setup({ values: { n1: 'yes', n2: 'yes', n3: 'yes' } });
+      expect(await kind.discover('seed')).toEqual([]);
+    });
+
     it('keeps an unreadable node with no current value and a command', async () => {
       const { kind } = setup({
         script: (args, nodeId) =>
@@ -235,6 +240,36 @@ describe('ConfigSetKind', () => {
       expect(result.nodes[0].message).toBe('The value did not change.');
       expect(result.verified).toBe(false);
       expect(writes(sent)).toEqual([['n1', 'CONFIG SET fake-param yes']]);
+    });
+
+    it('warns that changed nodes were not written to the file when the run stops part way', async () => {
+      const { kind, action, context } = setup({
+        script: (args, nodeId) => {
+          if (args[1] === 'GET') {
+            return {
+              status: 'replied',
+              reply: [args[2], nodeId === 'n1' && setOnce.n1 ? 'yes' : 'no'],
+            };
+          }
+          if (nodeId === 'n1') {
+            setOnce.n1 = true;
+            return { status: 'replied', reply: 'OK' };
+          }
+          return { status: 'reply_error', message: 'ERR refused' };
+        },
+      });
+      const setOnce: Record<string, boolean> = {};
+      const result = await kind.execute(
+        {
+          ...action,
+          payload: { ...(action.payload as object), persist: true } as typeof action.payload,
+        },
+        context,
+      );
+      expect(result.nodes.map((each) => each.status)).toEqual(['done', 'failed']);
+      expect(result.warnings).toEqual([
+        'The run stopped before every node was set, so nothing was written to the config file. The change on 10.0.0.1:6379 will be lost when that node restarts.',
+      ]);
     });
 
     it('records a timeout after sending as maybe_sent and stops', async () => {

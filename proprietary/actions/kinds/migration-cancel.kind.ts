@@ -264,9 +264,13 @@ export class MigrationCancelKind implements ActionKindHandler {
       at: context.now(),
     });
     let source: SlotMoveNode | undefined;
+    let others: string[] = [];
     try {
       const read = await this.deps.cluster.readSlotMoves(action.connectionId);
       source = read.nodes.find((node) => node.id === payload.sourceNodeId);
+      others = [...inProgressOn(read.report, payload.sourceNodeId)].filter(
+        (name) => !payload.jobNames.includes(name),
+      );
     } catch (err) {
       const result = nodeResult(
         'not_sent',
@@ -279,6 +283,14 @@ export class MigrationCancelKind implements ActionKindHandler {
       const result = nodeResult(
         'not_sent',
         'The source node is no longer in the cluster; nothing was sent.',
+      );
+      await context.note(result);
+      return { nodes: [result], verified: false, warnings: [] };
+    }
+    if (others.length > 0) {
+      const result = nodeResult(
+        'not_sent',
+        `${others.length} other migration(s) started on this node, and CLUSTER CANCELSLOTMIGRATIONS would stop them too; nothing was sent.`,
       );
       await context.note(result);
       return { nodes: [result], verified: false, warnings: [] };
@@ -328,5 +340,11 @@ export class MigrationCancelKind implements ActionKindHandler {
 
   revert(): ActionDraft | null {
     return null;
+  }
+
+  replaces(existing: Action, draft: ActionDraft): boolean {
+    const old = existing.payload as MigrationCancelPayload;
+    const next = draft.payload as MigrationCancelPayload;
+    return old.sourceNodeId === next.sourceNodeId;
   }
 }

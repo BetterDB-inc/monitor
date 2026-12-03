@@ -109,6 +109,23 @@ describe('ActionProposerService', () => {
     await expect(run.tick()).resolves.toBeUndefined();
   });
 
+  it('expires an open proposal that a newer draft replaces, then proposes the new one', async () => {
+    const k = await kit();
+    k.handlers[0].replaces = (existing, next) =>
+      existing.findingKey.startsWith('stuck:n1') && next.findingKey.startsWith('stuck:n1');
+    k.handlers[0].discover.mockResolvedValue([draft('stuck:n1:a')]);
+    const run = proposer(k);
+    await run.tick(1_000);
+    k.handlers[0].discover.mockResolvedValue([draft('stuck:n1:a,b')]);
+    await run.tick(2_000);
+    const actions = await stored(k);
+    expect(actions.find((each) => each.findingKey === 'stuck:n1:a')).toMatchObject({
+      state: 'expired',
+      message: 'A newer proposal for the same problem replaces this one.',
+    });
+    expect(actions.find((each) => each.findingKey === 'stuck:n1:a,b')?.state).toBe('proposed');
+  });
+
   it('keeps a pending revert when the finding is not among the drafts', async () => {
     const k = await kit();
     const revert = await k.storage.createActionIfNoneOpen({
