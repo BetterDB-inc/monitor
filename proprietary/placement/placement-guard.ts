@@ -1,9 +1,5 @@
 import type { PlacementAction, PlacementSettings, PlacementStep } from '@betterdb/shared';
-import {
-  PLACEMENT_LATENCY_FLOOR_MS,
-  PLACEMENT_PING_TIMEOUT_MS,
-  placementLatencyLimitMs,
-} from '@betterdb/shared';
+import { PLACEMENT_PING_TIMEOUT_MS, placementLatencyLimitMs } from '@betterdb/shared';
 import type { PlacementNodeFacts } from './placement-facts';
 import { median } from '../latency-regression/regression-detector';
 
@@ -43,8 +39,7 @@ export function guardThresholdMs(
     Math.min(
       PLACEMENT_PING_TIMEOUT_MS,
       Math.max(
-        PLACEMENT_LATENCY_FLOOR_MS,
-        settings.abortLatencyMs,
+        placementLatencyLimitMs(settings),
         PLACEMENT_GUARD_BASELINE_FACTOR * (baselineP50Ms ?? 0),
       ),
     ),

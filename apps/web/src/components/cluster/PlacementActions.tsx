@@ -1,9 +1,9 @@
 import { useState } from 'react';
 import {
-  PLACEMENT_LATENCY_FLOOR_MS,
   PLACEMENT_PING_TIMEOUT_MS,
   PLACEMENT_PROPOSAL_ENDED,
   PLACEMENT_PROPOSAL_TTL_MS,
+  placementLatencyLimitMs,
   placementRollbackRefusal,
   placementVerdictOf,
 } from '@betterdb/shared';
@@ -218,13 +218,14 @@ function windowText(window: PlacementMaintenanceWindow): string {
 
 function latencyRule(abortLatencyMs: number): string {
   const rule = 'Waits or stops while a source or target node answers PING slower than';
-  if (abortLatencyMs > PLACEMENT_PING_TIMEOUT_MS) {
+  const limit = placementLatencyLimitMs({ abortLatencyMs });
+  if (limit > PLACEMENT_PING_TIMEOUT_MS) {
     return `${rule} ${PLACEMENT_PING_TIMEOUT_MS} ms: abortLatencyMs is ${abortLatencyMs} ms, but a PING times out after ${PLACEMENT_PING_TIMEOUT_MS} ms.`;
   }
-  if (abortLatencyMs < PLACEMENT_LATENCY_FLOOR_MS) {
-    return `${rule} ${PLACEMENT_LATENCY_FLOOR_MS} ms: abortLatencyMs is ${abortLatencyMs} ms, but the limit is never under ${PLACEMENT_LATENCY_FLOOR_MS} ms.`;
+  if (limit > abortLatencyMs) {
+    return `${rule} ${limit} ms: abortLatencyMs is ${abortLatencyMs} ms, but the limit is never under ${limit} ms.`;
   }
-  return `${rule} ${abortLatencyMs} ms.`;
+  return `${rule} ${limit} ms.`;
 }
 
 function policyRules(settings: PlacementSettings): string[] {
