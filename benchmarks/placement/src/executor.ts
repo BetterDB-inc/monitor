@@ -1,13 +1,15 @@
 import type {
   PlacementAction,
+  PlacementGatePurpose,
   PlacementGateResult,
   PlacementSettings,
   PlacementStep,
 } from '@betterdb/shared';
 import { rebalancePolicyOf, rebalanceShards } from './glue';
-import { type LoadModel, TOTAL_SLOTS, slotKeys } from './model';
+import { type LoadModel, TOTAL_SLOTS, slotCpu, slotKeys } from './model';
 import {
   type ConfirmedMove,
+  type MemoryAdapter,
   type PlacementFactsPort,
   type PlacementNodeRead,
   type PlacementRunner,
@@ -23,6 +25,7 @@ import {
   jobNamesOf,
   placementGate,
   planRebalances,
+  quarantinedShardIds,
   readPlacementGateFacts,
   sameMoves,
 } from './product';
@@ -59,8 +62,14 @@ const rangeText = (ranges: ReadonlyArray<readonly [number, number]>) =>
 export class EmulatedCluster {
   readonly jobs: EmulatedJob[] = [];
   readonly pingMs = new Map<string, number>();
+  private readonly addedCpu = new Map<string, number>();
+  private readonly cpuStaysOn = new Map<number, string>();
+  private cpuOverheadUsec = 0;
   private readonly owner: string[];
   private readonly nodes: EmulatedNode[];
+  private readonly slotRate: number[];
+  private readonly cpuSec = new Map<string, number>();
+  private cpuAt: number | null = null;
   private count = 0;
 
   constructor(
@@ -77,6 +86,69 @@ export class EmulatedCluster {
       for (let slot = shard.slots[0]; slot <= shard.slots[1]; slot++)
         this.owner[slot] = shard.nodeId;
     }
+    this.slotRate = Array.from({ length: TOTAL_SLOTS }, (_, slot) => slotCpu(model, slot));
+  }
+
+  slotCpuOf(ranges: ReadonlyArray<readonly [number, number]>): number {
+    let total = 0;
+    for (const [start, end] of ranges) {
+      for (let slot = start; slot <= end; slot++) total += this.slotRate[slot];
+    }
+    return total;
+  }
+
+  slotCpuByNode(): Record<string, number> {
+    const rates: Record<string, number> = Object.fromEntries(
+      this.nodes.map((node) => [node.id, 0]),
+    );
+    for (let slot = 0; slot < TOTAL_SLOTS; slot++) rates[this.owner[slot]] += this.slotRate[slot];
+    return rates;
+  }
+
+  nodeCpuRates(): Record<string, number> {
+    const rates: Record<string, number> = Object.fromEntries(
+      this.nodes.map((node) => [node.id, this.cpuOverheadUsec + (this.addedCpu.get(node.id) ?? 0)]),
+    );
+    for (let slot = 0; slot < TOTAL_SLOTS; slot++) {
+      rates[this.cpuStaysOn.get(slot) ?? this.owner[slot]] += this.slotRate[slot];
+    }
+    return rates;
+  }
+
+  get extraCpu(): ReadonlyMap<string, number> {
+    return this.addedCpu;
+  }
+
+  setExtraCpu(nodeId: string, usecPerSecond: number): void {
+    this.accrueCpu();
+    this.addedCpu.set(nodeId, usecPerSecond);
+  }
+
+  keepCpuOn(slot: number, nodeId: string): void {
+    this.accrueCpu();
+    this.cpuStaysOn.set(slot, nodeId);
+  }
+
+  setCpuOverhead(usecPerSecond: number): void {
+    this.accrueCpu();
+    this.cpuOverheadUsec = usecPerSecond;
+  }
+
+  nodeCpuSec(): Record<string, number> {
+    this.accrueCpu();
+    this.cpuAt = this.clock.now;
+    return Object.fromEntries(this.nodes.map((node) => [node.id, this.cpuSec.get(node.id) ?? 0]));
+  }
+
+  private accrueCpu(): void {
+    const now = this.clock.now;
+    if (this.cpuAt === null || now <= this.cpuAt) return;
+    const rates = this.nodeCpuRates();
+    const seconds = (now - this.cpuAt) / 1000;
+    for (const node of this.nodes) {
+      this.cpuSec.set(node.id, (this.cpuSec.get(node.id) ?? 0) + (rates[node.id] * seconds) / 1e6);
+    }
+    this.cpuAt = now;
   }
 
   bytesOf(ranges: ReadonlyArray<readonly [number, number]>): number {
@@ -97,6 +169,7 @@ export class EmulatedCluster {
   advance(): void {
     for (const job of this.jobs) {
       if (job.state !== 'running' || job.finishAt > this.clock.now) continue;
+      this.accrueCpu();
       for (const [start, end] of job.ranges) {
         for (let slot = start; slot <= end; slot++) this.owner[slot] = job.targetNodeId;
       }
@@ -216,6 +289,7 @@ export class PlacementWorld {
   readonly epochs = new PlacementEpochs();
   readonly sent: SentCommand[] = [];
   readonly runners: PlacementRunner[] = [];
+  store: MemoryAdapter | null = null;
 
   constructor(
     readonly cluster: EmulatedCluster,
@@ -236,6 +310,17 @@ export class PlacementWorld {
       ),
     ];
     this.epochs.observe('seed', this.cluster.nodeReads(), this.now, moved);
+  }
+
+  observeNodeCpu(): void {
+    const read = this.cluster.nodeCpuSec();
+    for (const runner of this.runners) runner.observeNodeCpu('seed', this.now, read);
+  }
+
+  async quarantined(): Promise<string[]> {
+    if (!this.store) return [];
+    const page = await this.store.listPlacementActions('seed', { limit: 100 });
+    return quarantinedShardIds(page.items, this.now);
   }
 
   factsPort(): PlacementFactsPort {
@@ -264,6 +349,7 @@ export class PlacementWorld {
     moveCount: number,
     actionId?: string,
     moveBytes = 0,
+    purpose: PlacementGatePurpose = 'approve',
   ): Promise<PlacementGateResult> {
     const facts = await readPlacementGateFacts(
       this.factsPort(),
@@ -278,14 +364,14 @@ export class PlacementWorld {
         moveCount,
         moveBytes,
         sourceTriggerFiredAt: this.now - 10 * 60_000,
-        quarantinedShardIds: [],
+        quarantinedShardIds: await this.quarantined(),
         churnSlots: null,
         movedShardIds: runner.movedShardsSince('seed', this.now - PLACEMENT_EPOCH_WINDOW_MS),
         actionMoves: actionId ? runner.movesOf('seed', actionId) : [],
       },
       this.now,
     );
-    return placementGate(facts, this.settings, this.now, 'approve');
+    return placementGate(facts, this.settings, this.now, purpose);
   }
 
   async planFor(runner: PlacementRunner, sourceShardId: string): Promise<RebalancePlan | null> {
@@ -420,6 +506,14 @@ export class EmulatedPort implements SlotMovePort {
     return null;
   }
 
+  slotCpuOf(
+    _connectionId: string,
+    _nodeId: string,
+    ranges: ReadonlyArray<[number, number]>,
+  ): number | null {
+    return this.cluster.slotCpuOf(ranges);
+  }
+
   async placementActionStarted(
     _connectionId: string,
     action: PlacementAction,
@@ -432,6 +526,8 @@ export class EmulatedPort implements SlotMovePort {
   async placementActionEnded(action: PlacementAction): Promise<void> {
     this.resolved.push(action.id);
   }
+
+  async placementActionOutcome(): Promise<void> {}
 
   async pingNode(_connectionId: string, nodeId: string, timeoutMs: number): Promise<number | null> {
     if (this.dead) return this.hang();

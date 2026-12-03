@@ -646,6 +646,37 @@ describe('placementGate', () => {
       expect(kindsOf(gate(returning, 'rollback'))).toEqual(['latency:target:t1']);
     });
 
+    it('does not hold a rollback on a leaving node too slow to answer PING or INFO', () => {
+      const leaving = facts((f) => {
+        f.pingP50Ms.s1 = null;
+        f.persistence.s1 = null;
+      });
+      expect(gate(leaving, 'rollback')).toEqual({ allowed: true, blockers: [], warnings: [] });
+      const returning = facts((f) => {
+        f.pingP50Ms.t1 = null;
+        f.persistence.t1 = null;
+      });
+      expect(kindsOf(gate(returning, 'rollback'))).toEqual([
+        'unknown:target:t1',
+        'unknown:target:t1',
+      ]);
+      expect(kindsOf(gate(leaving))).toEqual(['unknown:source:s1', 'unknown:source:s1']);
+    });
+
+    it('does not hold a rollback on a leaving primary too slow to answer INFO replication', () => {
+      const leaving = facts((f) => {
+        nodeOf(f, 's2').collected = false;
+        f.replication.s1 = null;
+      });
+      expect(gate(leaving, 'rollback')).toEqual({ allowed: true, blockers: [], warnings: [] });
+      expect(kindsOf(gate(leaving))).toContain('unknown:source:s1');
+      const returning = facts((f) => {
+        nodeOf(f, 't2').collected = false;
+        f.replication.t1 = null;
+      });
+      expect(kindsOf(gate(returning, 'rollback'))).toEqual(['unknown:target:t1']);
+    });
+
     it('holds a rollback back on what it cannot read', () => {
       const built = facts((f) => {
         f.nodes = [];

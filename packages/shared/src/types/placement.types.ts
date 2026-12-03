@@ -54,6 +54,17 @@ export const DEFAULT_PLACEMENT_SETTINGS: Readonly<PlacementSettings> = Object.fr
 
 export const PLACEMENT_RESOLVE_RATIO_CAP = 1.5;
 
+export const PLACEMENT_NODE_CPU_KEEP_MS = 60 * 60_000;
+
+export const PLACEMENT_MOVE_SETTLE_MS = 60_000;
+
+export const PLACEMENT_VERIFY_MAX_MINUTES =
+  (PLACEMENT_NODE_CPU_KEEP_MS - PLACEMENT_MOVE_SETTLE_MS) / 60_000;
+
+export function placementVerifyMinutes(settings: Pick<PlacementSettings, 'verifyMinutes'>): number {
+  return Math.min(settings.verifyMinutes, PLACEMENT_VERIFY_MAX_MINUTES);
+}
+
 export function defaultPlacementSettings(): PlacementSettings {
   return {
     ...DEFAULT_PLACEMENT_SETTINGS,
@@ -310,6 +321,35 @@ export interface PlacementApprover {
   tokenId: string | null;
 }
 
+export type PlacementVerdictKind = 'pass' | 'ineffective' | 'worse' | 'inconclusive';
+
+export interface PlacementWorseNode {
+  nodeId: string;
+  rule: 'node_cpu_limit' | 'trigger_ratio' | 'ping';
+  value: number;
+  limit: number;
+  failed?: boolean;
+}
+
+export interface PlacementCarried {
+  stepIndex: number;
+  slotCpuBefore: number;
+  slotCpuNow: number | null;
+}
+
+export interface PlacementVerdict {
+  verdict: PlacementVerdictKind;
+  projectedDrop: number;
+  actualDrop: number | null;
+  nodeRatioBefore: number;
+  projectedNodeRatio: number;
+  measuredNodeRatio: number | null;
+  worse: PlacementWorseNode[];
+  carried: PlacementCarried[];
+  reason?: 'no_samples' | 'cluster_moved' | 'node_unlisted';
+  windowMinutes?: number;
+}
+
 export interface PlacementGateDecision {
   at: number;
   stepIndex: number | null;
@@ -388,6 +428,7 @@ export interface PlacementStep {
 export interface PlacementActionListParams {
   states?: PlacementActionState[];
   startedOnly?: boolean;
+  verifiedFrom?: number;
   from?: number;
   to?: number;
   cursor?: string;

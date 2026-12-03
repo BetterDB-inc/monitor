@@ -1,12 +1,20 @@
 import { useState } from 'react';
-import { PLACEMENT_PROPOSAL_ENDED, PLACEMENT_PROPOSAL_TTL_MS } from '@betterdb/shared';
+import {
+  PLACEMENT_PROPOSAL_ENDED,
+  PLACEMENT_PROPOSAL_TTL_MS,
+  placementRollbackRefusal,
+  placementVerdictOf,
+} from '@betterdb/shared';
 import type {
   PlacementAction,
   PlacementActionView,
   PlacementActionState,
   PlacementBlocker,
   PlacementMaintenanceWindow,
+  PlacementMode,
   PlacementSettings,
+  PlacementVerdict,
+  PlacementWorseNode,
 } from '@betterdb/shared';
 import { useCanMutate } from '../../hooks/useCanMutate';
 import {
@@ -14,13 +22,14 @@ import {
   usePlacementActions,
   usePlacementNodes,
   usePlacementPause,
+  usePlacementRollbackPreview,
 } from '../../hooks/usePlacement';
 import { formatBytes } from '../../lib/utils';
 import type { RebalancePlan } from '../../types/anomaly';
 import type { DiscoveredNode } from '../../types/cluster';
 import { describeMove, describeWarning } from '../anomalies/RebalanceSuggestion';
 import { refusalOf } from '../anomalies/placement-refusal';
-import { formatRatio } from '../anomalies/anomaly-display';
+import { PLACEMENT_INCONCLUSIVE, formatRatio, slotRangeLabels } from '../anomalies/anomaly-display';
 import { Button } from '../ui/button';
 import {
   Dialog,
@@ -48,6 +57,9 @@ const REFUSED: Record<string, string> = {
   not_running: 'This move is not running any more.',
   foreign_job: 'Another slot migration runs on the hot shard, so BetterDB does not cancel it.',
   ...PLACEMENT_PROPOSAL_ENDED,
+  ranges_moved: 'Some of its slots moved again since, so moving them back would undo later moves.',
+  too_old: 'It ended more than 24 hours ago.',
+  state: 'It was rolled back already, or it is not a move that can be rolled back.',
 };
 
 export function clockTime(at: number): string {
@@ -65,8 +77,119 @@ function sourceAddr(plan: RebalancePlan): string {
   return plan.projection.find((row) => row.role === 'source')?.nodeAddr ?? plan.sourceShardId;
 }
 
-function summary(plan: RebalancePlan): string {
-  return `Move slots from ${sourceAddr(plan)} to ${plan.moves.map((move) => move.targetAddr).join(', ')}.`;
+function summary(plan: RebalancePlan, action?: PlacementAction): string {
+  const targets = plan.moves.map((move) => move.targetAddr).join(', ');
+  if (action?.kind !== 'rollback') return `Move slots from ${sourceAddr(plan)} to ${targets}.`;
+  return plan.moves.length === 0
+    ? `No slots were moved back to ${sourceAddr(plan)}.`
+    : `Move slots back to ${sourceAddr(plan)} from ${targets}.`;
+}
+
+function addressOf(nodeId: string, plan: RebalancePlan, nodes: DiscoveredNode[] | null): string {
+  return (
+    plan.projection.find((row) => row.shardId === nodeId)?.nodeAddr ??
+    nodes?.find((node) => node.id === nodeId)?.address ??
+    nodeId
+  );
+}
+
+const cores = (usecPerSecond: number) => Number((usecPerSecond / 1_000_000).toFixed(2));
+
+function worseText(worse: PlacementWorseNode, address: string): string {
+  switch (worse.rule) {
+    case 'node_cpu_limit':
+      return `${address}: ${cores(worse.value)} of a core, over the ${cores(worse.limit)} limit.`;
+    case 'trigger_ratio':
+      return `${address}: ${formatRatio(worse.value)} the median, over the ${formatRatio(worse.limit)} trigger.`;
+    case 'ping':
+      return worse.failed
+        ? `${address}: did not answer PING.`
+        : `${address}: PING ${Math.round(worse.value)} ms, over ${worse.limit} ms.`;
+  }
+}
+
+function WorseNodes({
+  connectionId,
+  plan,
+  worse,
+}: {
+  connectionId: string;
+  plan: RebalancePlan;
+  worse: PlacementWorseNode[];
+}) {
+  const { nodes } = usePlacementNodes(connectionId);
+  return (
+    <ul aria-label="What got worse" className="list-disc pl-5 text-muted-foreground">
+      {worse.map((row) => (
+        <li key={`${row.nodeId} ${row.rule}`}>
+          {worseText(row, addressOf(row.nodeId, plan, nodes))}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+const verifyWindowText = (verdict: PlacementVerdict) =>
+  !verdict.windowMinutes ? '' : ` Measured over ${verdict.windowMinutes} minutes.`;
+
+const measuredText = (verdict: PlacementVerdict) =>
+  `from ${formatRatio(verdict.nodeRatioBefore)} to ${formatRatio(verdict.measuredNodeRatio ?? 0)} the median (projected ${formatRatio(verdict.projectedNodeRatio)}).${verifyWindowText(verdict)}`;
+
+const WORSE_ENDS: Partial<Record<PlacementActionState, string>> = {
+  rolled_back: 'Made things worse: rolled back.',
+  rollback_failed: 'Made things worse: the rollback failed.',
+  rollback_blocked: 'Made things worse: the rollback was blocked.',
+};
+
+const ROLLBACK_ENDS: Partial<Record<PlacementActionState, string>> = {
+  rolled_back: 'Every slot is back on its source.',
+  rollback_failed: 'The rollback failed.',
+  rollback_blocked: 'The rollback was blocked.',
+};
+
+const REQUESTED_ROLLBACK: Partial<Record<PlacementActionState, string>> = {
+  rolled_back: 'rolled back on request',
+  rollback_failed: 'the rollback on request failed',
+  rollback_blocked: 'the rollback on request was blocked',
+};
+
+function requestedRollback(rollback: PlacementAction | undefined): string {
+  if (!rollback) return 'a rollback was requested';
+  return REQUESTED_ROLLBACK[rollback.state] ?? 'rolling back on request';
+}
+
+const sentence = (text: string) => `${text.charAt(0).toUpperCase()}${text.slice(1)}.`;
+
+function outcome(action: PlacementAction, rollback?: PlacementAction): string {
+  const withMessage = (text: string) => (action.message ? `${text} ${action.message}` : text);
+  if (action.kind === 'rollback') {
+    return withMessage(ROLLBACK_ENDS[action.state] ?? `${action.state}.`);
+  }
+  const worseEnd = WORSE_ENDS[action.state];
+  if (worseEnd) return action.state === 'rolled_back' ? worseEnd : withMessage(worseEnd);
+  const verdict = placementVerdictOf(action);
+  if (!verdict) return `${action.state}.`;
+  const requested = requestedRollback(rollback);
+  switch (verdict.verdict) {
+    case 'pass':
+      return `Helped as projected: ${measuredText(verdict)}${action.rolledBackBy ? ` ${sentence(requested)}` : ''}`;
+    case 'ineffective': {
+      const text = measuredText(verdict);
+      return `Didn't help as projected: ${action.rolledBackBy ? requested : 'not rolled back'}. ${text.charAt(0).toUpperCase()}${text.slice(1)}`;
+    }
+    case 'inconclusive':
+      return `${PLACEMENT_INCONCLUSIVE[verdict.reason ?? 'no_samples']}${verifyWindowText(verdict)}`;
+    case 'worse':
+      return `Made things worse: ${action.rolledBackBy ? requested : 'not rolled back'}.`;
+  }
+}
+
+function canRollBack(
+  action: PlacementAction,
+  rollback: PlacementAction | undefined,
+  now: number,
+): boolean {
+  return placementRollbackRefusal(action, rollback?.state ?? null, now) === null;
 }
 
 function projected(action: PlacementAction, plan: RebalancePlan): string | null {
@@ -91,13 +214,22 @@ function windowText(window: PlacementMaintenanceWindow): string {
   return `${days} from ${window.start} UTC for ${window.durationMinutes} minutes`;
 }
 
+const PING_TIMEOUT_MS = 900;
+
+function latencyRule(abortLatencyMs: number): string {
+  const rule = 'Waits or stops while a source or target node answers PING slower than';
+  return abortLatencyMs > PING_TIMEOUT_MS
+    ? `${rule} ${PING_TIMEOUT_MS} ms: abortLatencyMs is ${abortLatencyMs} ms, but a PING times out after ${PING_TIMEOUT_MS} ms.`
+    : `${rule} ${abortLatencyMs} ms.`;
+}
+
 function policyRules(settings: PlacementSettings): string[] {
   const moves = settings.maxMigrationsPerHour;
   return [
     `Aims to bring the hot shard under ${formatRatio(settings.resolveRatio)} the median.`,
     `At most ${moves} move${moves === 1 ? '' : 's'} an hour.`,
     `At most ${formatBytes(settings.maxBytesPerHour)} moved an hour.`,
-    `Waits or stops while a source or target node answers PING slower than ${settings.abortLatencyMs} ms.`,
+    latencyRule(settings.abortLatencyMs),
     settings.maintenanceWindows.length === 0
       ? 'No maintenance windows.'
       : `Maintenance windows: ${settings.maintenanceWindows.map(windowText).join('; ')}. Outside them an approval still runs, with a warning.`,
@@ -282,6 +414,77 @@ function DecisionDialog({
   );
 }
 
+function describeMoveBack(move: RebalancePlan['moves'][number], plan: RebalancePlan): string {
+  const single = move.slotCount === 1;
+  return `Move slot${single ? '' : 's'} ${slotRangeLabels(move.ranges).join(', ')} from ${move.targetAddr} back to ${sourceAddr(plan)}.`;
+}
+
+function RollbackDialog({
+  connectionId,
+  action,
+  plan,
+  onConfirm,
+  onClose,
+}: {
+  connectionId: string;
+  action: PlacementAction;
+  plan: RebalancePlan;
+  onConfirm: () => Promise<unknown>;
+  onClose: () => void;
+}) {
+  const preview = usePlacementRollbackPreview(connectionId, action.id);
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const confirm = async () => {
+    setSending(true);
+    setError(null);
+    try {
+      await onConfirm();
+      onClose();
+    } catch (err) {
+      setError(refusal(err));
+    } finally {
+      setSending(false);
+    }
+  };
+  return (
+    <Dialog open onOpenChange={(next) => !sending && !next && onClose()}>
+      <DialogContent className="sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>Roll back this slot move?</DialogTitle>
+          <DialogDescription>
+            {`BetterDB moves these slots back to ${sourceAddr(plan)}. The rollback skips the hourly budget and the cooldown; the other safety checks still apply.`}
+          </DialogDescription>
+        </DialogHeader>
+        {preview.plan ? (
+          <ul aria-label="Moves" className="list-disc pl-5 text-sm">
+            {preview.plan.moves.map((move) => (
+              <li key={move.targetShardId}>{describeMoveBack(move, plan)}</li>
+            ))}
+          </ul>
+        ) : (
+          !preview.error && (
+            <p className="text-sm text-muted-foreground">Reading what moves back…</p>
+          )
+        )}
+        {(error ?? (preview.error && refusal(preview.error))) && (
+          <p role="alert" className="text-sm text-destructive">
+            {error ?? refusal(preview.error)}
+          </p>
+        )}
+        <DialogFooter>
+          <Button variant="outline" disabled={sending} onClick={onClose}>
+            Keep the slots where they are
+          </Button>
+          <Button variant="destructive" disabled={sending || !preview.plan} onClick={confirm}>
+            {sending ? 'Rolling back…' : 'Roll back'}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 function CancelDialog({
   plan,
   onConfirm,
@@ -381,21 +584,23 @@ export function PauseControl({
 
 type Open =
   | { kind: Decision; action: PlacementActionView; plan: RebalancePlan }
-  | { kind: 'cancel'; action: PlacementAction; plan: RebalancePlan };
+  | { kind: 'cancel' | 'rollback'; action: PlacementAction; plan: RebalancePlan };
 
 export function PlacementActions({
   connectionId,
   pausedAt,
   settings,
-  approving,
+  mode,
 }: {
   connectionId: string;
   pausedAt: number | null;
   settings: PlacementSettings;
-  approving: boolean;
+  mode: PlacementMode;
 }) {
+  const approving = mode === 'approve';
   const canMutate = useCanMutate();
-  const { actions, error, approve, reject, cancel } = usePlacementActions(connectionId);
+  const { actions, finished, error, approve, reject, cancel, rollBack } =
+    usePlacementActions(connectionId);
   const [open, setOpen] = useState<Open | null>(null);
   const withPlans = (actions ?? []).flatMap((action) => {
     const plan = placementPlanOf(action);
@@ -404,15 +609,25 @@ export function PlacementActions({
   const proposed = withPlans.filter(({ action }) => action.state === 'proposed');
   const runs = withPlans.filter(({ action }) => action.state !== 'proposed');
   const shown =
-    open && open.kind !== 'cancel'
+    open && (open.kind === 'approve' || open.kind === 'reject')
       ? { ...open, ...withPlans.find(({ action }) => action.id === open.action.id) }
       : null;
+  const now = Date.now();
+  const known = new Map(
+    [...(actions ?? []), ...(finished ?? [])].map((action) => [action.id, action]),
+  );
+  const rollbackOf = (action: PlacementAction) =>
+    action.rolledBackBy === null ? undefined : known.get(action.rolledBackBy);
+  const ended = (finished ?? []).flatMap((action) => {
+    const plan = placementPlanOf(action);
+    return plan ? [{ action, plan }] : [];
+  });
   return (
     <div className="space-y-3">
       <PauseControl connectionId={connectionId} pausedAt={pausedAt} canPause={approving} />
       {approving && !canMutate && (
         <p className="text-muted-foreground">
-          Only an admin can approve, reject, cancel or pause slot moves.
+          Only an admin can approve, reject, cancel, roll back or pause slot moves.
         </p>
       )}
       {!approving ? null : actions === null ? (
@@ -459,7 +674,7 @@ export function PlacementActions({
         <ul aria-label="Running slot moves" className="space-y-3">
           {runs.map(({ action, plan }) => (
             <li key={action.id} className="space-y-1">
-              <p>{summary(plan)}</p>
+              <p>{summary(plan, action)}</p>
               <p className="text-muted-foreground">{runLine(action)}</p>
               {canMutate && CANCELLABLE.includes(action.state) && (
                 <Button
@@ -474,6 +689,34 @@ export function PlacementActions({
           ))}
         </ul>
       )}
+      {ended.length > 0 && (
+        <ul aria-label="Finished slot moves" className="space-y-3">
+          {ended.map(({ action, plan }) => {
+            const worse =
+              action.kind === 'rollback' ? [] : (placementVerdictOf(action)?.worse ?? []);
+            return (
+              <li key={action.id} className="space-y-1">
+                <p>{summary(plan, action)}</p>
+                <p className="text-muted-foreground">{outcome(action, rollbackOf(action))}</p>
+                {worse.length > 0 && (
+                  <WorseNodes connectionId={connectionId} plan={plan} worse={worse} />
+                )}
+                {canMutate &&
+                  mode !== 'observe' &&
+                  canRollBack(action, rollbackOf(action), now) && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setOpen({ kind: 'rollback', action, plan })}
+                    >
+                      {action.rolledBackBy === null ? 'Roll back' : 'Roll back again'}
+                    </Button>
+                  )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
       {shown && (
         <DecisionDialog
           key={`${shown.kind} ${shown.action.id}`}
@@ -483,6 +726,16 @@ export function PlacementActions({
           decision={shown.kind}
           settings={settings}
           onConfirm={() => (shown.kind === 'approve' ? approve : reject)(shown.action)}
+          onClose={() => setOpen(null)}
+        />
+      )}
+      {open?.kind === 'rollback' && (
+        <RollbackDialog
+          key={`rollback ${open.action.id}`}
+          connectionId={connectionId}
+          action={open.action}
+          plan={open.plan}
+          onConfirm={() => rollBack(open.action)}
           onClose={() => setOpen(null)}
         />
       )}

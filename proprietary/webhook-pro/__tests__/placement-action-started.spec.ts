@@ -5,6 +5,8 @@ import {
   WebhookEventType,
   PlacementActionStartedData,
   PlacementActionProposedData,
+  PlacementActionCompletedData,
+  PlacementActionRolledBackData,
   getRequiredTierForEvent,
   Tier,
 } from '@betterdb/shared';
@@ -112,6 +114,104 @@ describe('WebhookEventsProService - dispatchPlacementActionProposed', () => {
   it('skips the event without a Pro license', async () => {
     licenseService.getLicenseTier.mockReturnValue('community');
     await service.dispatchPlacementActionProposed(data);
+    expect(webhookDispatcher.dispatchEvent).not.toHaveBeenCalled();
+  });
+});
+
+describe('WebhookEventsProService - placement verdict events', () => {
+  let service: WebhookEventsProService;
+  let webhookDispatcher: { dispatchEvent: jest.Mock };
+  let licenseService: { getLicenseTier: jest.Mock };
+
+  const moved = {
+    sourceShardId: 'a0000000',
+    moves: [{ targetShardId: 'b0000000', targetAddr: '10.0.0.2:6379', slots: 10 }],
+    slots: 10,
+    timestamp: 1_700_000_000_000,
+    instance: { host: '10.0.0.1', port: 6379 },
+    connectionId: 'conn-7',
+  };
+  const completed: PlacementActionCompletedData = {
+    ...moved,
+    actionId: 'action-1',
+    kind: 'spread',
+    state: 'ineffective',
+    verdict: 'ineffective',
+    projectedDrop: 0.3,
+    actualDrop: 0.05,
+    windowMinutes: 10,
+    worse: [],
+    message: 'The slot move off 10.0.0.1:6379 did not lower its node CPU as projected.',
+  };
+  const rolledBack: PlacementActionRolledBackData = {
+    ...moved,
+    actionId: 'action-1',
+    rollbackActionId: 'action-2',
+    state: 'rolled_back',
+    trigger: 'verdict',
+    worse: [{ nodeId: 'b0000000', rule: 'ping', value: 80, limit: 50 }],
+    message: 'Rolled back the slot move off 10.0.0.1:6379.',
+  };
+
+  beforeEach(async () => {
+    webhookDispatcher = { dispatchEvent: jest.fn().mockResolvedValue(undefined) };
+    licenseService = { getLicenseTier: jest.fn().mockReturnValue('pro') };
+    const module: TestingModule = await Test.createTestingModule({
+      providers: [
+        WebhookEventsProService,
+        { provide: WebhookDispatcherService, useValue: webhookDispatcher },
+        { provide: LicenseService, useValue: licenseService },
+      ],
+    }).compile();
+    service = module.get(WebhookEventsProService);
+  });
+
+  it('are Pro events', () => {
+    expect(getRequiredTierForEvent(WebhookEventType.PLACEMENT_ACTION_COMPLETED)).toBe(Tier.pro);
+    expect(getRequiredTierForEvent(WebhookEventType.PLACEMENT_ACTION_ROLLED_BACK)).toBe(Tier.pro);
+  });
+
+  it('dispatches the verdict of a finished move with its actual drop as the value', async () => {
+    await service.dispatchPlacementActionCompleted(completed);
+
+    const { connectionId, ...payload } = completed;
+    expect(webhookDispatcher.dispatchEvent).toHaveBeenCalledWith(
+      WebhookEventType.PLACEMENT_ACTION_COMPLETED,
+      { ...payload, metricType: 'placement_action', value: 0.05, baseline: 0.3 },
+      connectionId,
+    );
+  });
+
+  it('dispatches a null value for a drop that was not measured', async () => {
+    await service.dispatchPlacementActionCompleted({
+      ...completed,
+      state: 'succeeded',
+      verdict: 'worse',
+      actualDrop: null,
+    });
+
+    expect(webhookDispatcher.dispatchEvent).toHaveBeenCalledWith(
+      WebhookEventType.PLACEMENT_ACTION_COMPLETED,
+      expect.objectContaining({ actualDrop: null, value: null, baseline: 0.3 }),
+      'conn-7',
+    );
+  });
+
+  it('dispatches a rollback with its slots as the value', async () => {
+    await service.dispatchPlacementActionRolledBack(rolledBack);
+
+    const { connectionId, ...payload } = rolledBack;
+    expect(webhookDispatcher.dispatchEvent).toHaveBeenCalledWith(
+      WebhookEventType.PLACEMENT_ACTION_ROLLED_BACK,
+      { ...payload, metricType: 'placement_rollback', value: 10 },
+      connectionId,
+    );
+  });
+
+  it('skips both without a Pro license', async () => {
+    licenseService.getLicenseTier.mockReturnValue('community');
+    await service.dispatchPlacementActionCompleted(completed);
+    await service.dispatchPlacementActionRolledBack(rolledBack);
     expect(webhookDispatcher.dispatchEvent).not.toHaveBeenCalled();
   });
 });

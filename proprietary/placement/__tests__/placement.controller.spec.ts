@@ -198,7 +198,7 @@ describe('PlacementController roles', () => {
     expect(service.setMode).toHaveBeenCalledWith('c1', 'observe');
   });
 
-  it('refuses a member approving or pausing and lets an admin', async () => {
+  it('refuses a member approving, pausing or rolling back and lets an admin', async () => {
     const approveAction = jest.fn().mockResolvedValue({ status: 'started', run: { id: 'p1' } });
     const pauseAction = jest.fn().mockResolvedValue(status);
     Object.assign(service, { approveAction, pause: pauseAction });
@@ -215,14 +215,25 @@ describe('PlacementController roles', () => {
         url: '/anomaly/placement/pause',
         headers: { 'x-connection-id': 'c1' },
       });
+    const rollbackAction = jest.fn().mockResolvedValue({ status: 'started', run: { id: 'r1' } });
+    Object.assign(service, { rollbackAction });
+    const rollback = () =>
+      app.inject({
+        method: 'POST',
+        url: '/anomaly/placement/actions/p1/rollback',
+        headers: { 'x-connection-id': 'c1' },
+      });
     signedIn = actor('member');
     expect((await approve()).statusCode).toBe(403);
     expect((await pause()).statusCode).toBe(403);
+    expect((await rollback()).statusCode).toBe(403);
     expect(approveAction).not.toHaveBeenCalled();
     expect(pauseAction).not.toHaveBeenCalled();
+    expect(rollbackAction).not.toHaveBeenCalled();
     signedIn = actor('admin');
     expect((await approve()).statusCode).toBe(200);
     expect((await pause()).statusCode).toBe(200);
+    expect((await rollback()).statusCode).toBe(200);
   });
 });
 
@@ -257,6 +268,8 @@ describe('PlacementController actions', () => {
       approveAction: jest.fn().mockResolvedValue({ status: 'started', run: { id: 'p1' } }),
       rejectAction: jest.fn().mockResolvedValue({ status: 'rejected', action: proposal }),
       cancelAction: jest.fn().mockResolvedValue({ status: 'cancelling', run: { id: 'p1' } }),
+      rollbackAction: jest.fn().mockResolvedValue({ status: 'started', run: { id: 'r1' } }),
+      previewRollback: jest.fn().mockResolvedValue({ status: 'ready', plan: { moves: [] } }),
       pause: jest.fn().mockResolvedValue(status),
       resume: jest.fn().mockResolvedValue(status),
       recordFailure: jest.fn(),
@@ -362,6 +375,59 @@ describe('PlacementController actions', () => {
     await expect(controllerOf(service).cancel('c1', 'p1', req())).rejects.toMatchObject({
       status: 409,
       response: { reason: 'not_running' },
+    });
+  });
+
+  it('rolls back a finished action as the signed-in admin from the UI', async () => {
+    const service = actions();
+    await expect(controllerOf(service).rollback('c1', 'p1', req())).resolves.toEqual({
+      id: 'r1',
+    });
+    expect(service.rollbackAction).toHaveBeenCalledWith('c1', 'p1', {
+      actor: { userId: 'u1', email: 'ops@example.com', via: 'session', tokenId: null },
+      ip: '10.1.1.1',
+      source: 'ui',
+      recorded: expect.any(Function),
+    });
+  });
+
+  it.each([
+    [{ status: 'cannot_roll_back', reason: 'ranges_moved' }, 409, { reason: 'ranges_moved' }],
+    [{ status: 'cannot_roll_back', reason: 'too_old' }, 409, { reason: 'too_old' }],
+    [{ status: 'cannot_roll_back', reason: 'state' }, 409, { reason: 'state' }],
+    [{ status: 'not_found' }, 404, {}],
+    [
+      { status: 'blocked', blockedBy: 'gate', blockers: [{ kind: 'failover' }] },
+      403,
+      { blockedBy: 'gate', blockers: [{ kind: 'failover' }] },
+    ],
+    [{ status: 'refused', message: 'ERR busy' }, 502, { message: 'ERR busy' }],
+  ])('answers a rollback that ended %j with %i', async (result, code, response) => {
+    const service = actions();
+    service.rollbackAction.mockResolvedValue(result);
+    await expect(controllerOf(service).rollback('c1', 'p1', req())).rejects.toMatchObject({
+      status: code,
+      response: expect.objectContaining(response),
+    });
+  });
+
+  it('previews what a rollback would move back', async () => {
+    const service = actions();
+    await expect(controllerOf(service).previewRollback('c1', 'p1')).resolves.toEqual({
+      plan: { moves: [] },
+    });
+    expect(service.previewRollback).toHaveBeenCalledWith('c1', 'p1');
+  });
+
+  it.each([
+    [{ status: 'cannot_roll_back', reason: 'too_old' }, 409, { reason: 'too_old' }],
+    [{ status: 'not_found' }, 404, {}],
+  ])('answers a rollback preview that ended %j with %i', async (result, code, response) => {
+    const service = actions();
+    service.previewRollback.mockResolvedValue(result);
+    await expect(controllerOf(service).previewRollback('c1', 'p1')).rejects.toMatchObject({
+      status: code,
+      response: expect.objectContaining(response),
     });
   });
 
@@ -559,6 +625,44 @@ describe('McpPlacementController actions', () => {
         targetId: 'p1',
       },
     );
+  });
+
+  it('rolls back for the token user with the MCP source', async () => {
+    const service = {
+      rollbackAction: jest.fn().mockResolvedValue({ status: 'started', run: { id: 'r1' } }),
+    };
+    const registry = { get: jest.fn() };
+    const controller = new McpPlacementController(
+      service as unknown as PlacementService,
+      registry as never,
+      { enabled: true } as WorkspaceConfig,
+    );
+    await expect(
+      controller.rollback('c1', 'p1', { actor: tokenUser, ip: '10.2.2.2' } as never),
+    ).resolves.toEqual({ id: 'r1' });
+    expect(registry.get).toHaveBeenCalledWith('c1');
+    expect(service.rollbackAction).toHaveBeenCalledWith('c1', 'p1', {
+      actor: { userId: 'u2', email: 'agent@example.com', via: 'token', tokenId: 't1' },
+      ip: '10.2.2.2',
+      source: 'mcp',
+      recorded: expect.any(Function),
+    });
+  });
+
+  it('answers 409 with the reason to an agent rolling back a move it cannot', async () => {
+    const service = {
+      rollbackAction: jest
+        .fn()
+        .mockResolvedValue({ status: 'cannot_roll_back', reason: 'ranges_moved' }),
+      recordFailure: jest.fn(),
+    };
+    const controller = new McpPlacementController(
+      service as unknown as PlacementService,
+      { get: jest.fn() } as never,
+    );
+    await expect(
+      controller.rollback('c1', 'p1', { actor: null, ip: '' } as never),
+    ).rejects.toMatchObject({ status: 409, response: { reason: 'ranges_moved' } });
   });
 
   it('answers 409 plan_changed to an agent with stale moves', async () => {

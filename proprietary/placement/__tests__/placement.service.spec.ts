@@ -142,6 +142,9 @@ async function setup(options: Setup = {}) {
     readPlacementNodeFacts: jest.fn(async () => healthyNodes()),
     bytesPerKeyOf: jest.fn(async (): Promise<number | null> => 10),
     placementActionProposed: jest.fn(),
+    readPrimaryCpu: jest.fn(
+      async (): Promise<Record<string, { cpuSec: number; at: number }> | null> => null,
+    ),
   };
   const real = new PlacementRunner({ store: storage, port: {} as never });
   const runner = {
@@ -155,12 +158,18 @@ async function setup(options: Setup = {}) {
       noReturn: new Map<number, Set<string>>(),
     })),
     movedShardsSince: jest.fn((): string[] => []),
+    revisionOf: jest.fn((): number => 0),
+    settledRollbacks: jest.fn(async (actions: PlacementAction[]) => actions),
     movesOf: jest.fn((): Array<{ nodeId: string; sentAt: number }> => []),
     approve: jest.fn(),
     reject: jest.fn(),
     cancelAction: jest.fn(),
+    rollbackAction: jest.fn(),
+    previewRollback: jest.fn(),
     setProposer: jest.fn(),
     monitorId: 'monitor-1',
+    actionOpen: jest.fn(() => false),
+    observeNodeCpu: jest.fn(),
   };
   const activity = { record: jest.fn(async () => {}) };
   const env = { BETTERDB_SLOT_MIGRATION: 'true', STORAGE_TYPE: 'sqlite', ...options.env };
@@ -372,6 +381,66 @@ describe('PlacementService', () => {
     await settled();
 
     expect(shardLoad.setSustainMinutes).toHaveBeenLastCalledWith('seed', 30);
+  });
+
+  it('reads the CPU of the primaries on each sample outside Observe and hands it to the runner', async () => {
+    const { service, storage, anomaly, runner, listeners } = await setup();
+    await storage.savePlacementMode({ connectionId: 'seed', mode: 'approve', updatedAt: 1 });
+    await service.settingsOf('seed');
+    anomaly.readPrimaryCpu.mockResolvedValue({
+      a: { cpuSec: 12.5, at: 100 },
+      b: { cpuSec: 3, at: 200 },
+    });
+
+    for (const listener of listeners) listener.sample('seed', sample);
+    await settled();
+
+    expect(anomaly.readPrimaryCpu).toHaveBeenCalledWith('seed');
+    expect(runner.observeNodeCpu).toHaveBeenCalledWith(
+      'seed',
+      expect.any(Number),
+      { a: 12.5, b: 3 },
+      { a: 100, b: 200 },
+    );
+  });
+
+  it('reads no CPU of the primaries in Observe unless an action is open', async () => {
+    const { service, anomaly, runner, listeners } = await setup();
+    await service.settingsOf('seed');
+
+    for (const listener of listeners) listener.sample('seed', sample);
+    await settled();
+    expect(anomaly.readPrimaryCpu).not.toHaveBeenCalled();
+
+    runner.actionOpen.mockReturnValue(true);
+    for (const listener of listeners) listener.sample('seed', sample);
+    await settled();
+    expect(anomaly.readPrimaryCpu).toHaveBeenCalledTimes(1);
+  });
+
+  it('reads the CPU of the primaries once at a time, and keeps going after a failed read', async () => {
+    const { service, storage, anomaly, runner, listeners } = await setup();
+    await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+    await service.settingsOf('seed');
+    let answer: (cpu: Record<string, { cpuSec: number; at: number }> | null) => void = () =>
+      undefined;
+    anomaly.readPrimaryCpu.mockImplementationOnce(
+      () => new Promise((resolve) => (answer = resolve)),
+    );
+
+    for (const listener of listeners) listener.sample('seed', sample);
+    for (const listener of listeners) listener.sample('seed', sample);
+    expect(anomaly.readPrimaryCpu).toHaveBeenCalledTimes(1);
+    answer(null);
+    await settled();
+    expect(runner.observeNodeCpu).not.toHaveBeenCalled();
+
+    anomaly.readPrimaryCpu.mockRejectedValueOnce(new Error('ECONNRESET'));
+    for (const listener of listeners) listener.sample('seed', sample);
+    await settled();
+    for (const listener of listeners) listener.sample('seed', sample);
+    await settled();
+    expect(anomaly.readPrimaryCpu).toHaveBeenCalledTimes(3);
   });
 
   it('reads a trigger whose samples stopped longer ago than the staleness bound as short', async () => {
@@ -2594,6 +2663,50 @@ describe('PlacementService in Approve mode', () => {
     });
   });
 
+  it('rolls back an action of the cluster only and records who asked', async () => {
+    const { service, storage, runner, activity } = await approving({ configs: withMember });
+    await propose(storage, { id: 'p1' });
+    await propose(storage, { id: 'p2', connectionId: 'other' });
+    runner.rollbackAction.mockResolvedValue({ status: 'cannot_roll_back', reason: 'too_old' });
+
+    await expect(service.rollbackAction('seed', 'p1', request)).resolves.toEqual({
+      status: 'cannot_roll_back',
+      reason: 'too_old',
+    });
+    expect(runner.rollbackAction).toHaveBeenCalledWith('p1', actor, 'ui');
+    expect(activity.record).toHaveBeenCalledWith(
+      expect.objectContaining({
+        actor,
+        action: 'placement.action.rollback',
+        statusCode: 409,
+        targetType: 'placement_action',
+        targetId: 'p1',
+      }),
+    );
+    await expect(service.rollbackAction('seed', 'p2', request)).resolves.toEqual({
+      status: 'not_found',
+    });
+    expect(runner.rollbackAction).toHaveBeenCalledTimes(1);
+  });
+
+  it('previews the rollback of an action of the cluster only', async () => {
+    const { service, storage, runner } = await approving({ configs: withMember });
+    await propose(storage, { id: 'p1' });
+    await propose(storage, { id: 'p2', connectionId: 'other' });
+    runner.previewRollback.mockResolvedValue({ status: 'ready', plan: { moves: [] } });
+
+    await expect(service.previewRollback('seed', 'p1')).resolves.toEqual({
+      status: 'ready',
+      plan: { moves: [] },
+    });
+    expect(runner.previewRollback).toHaveBeenCalledWith('p1');
+    await expect(service.previewRollback('seed', 'p2')).resolves.toEqual({
+      status: 'not_found',
+    });
+    expect(runner.previewRollback).toHaveBeenCalledTimes(1);
+    expect(runner.settledRollbacks).not.toHaveBeenCalled();
+  });
+
   it('lists and reads the actions of the cluster only', async () => {
     const { service, storage } = await approving({ configs: withMember });
     await propose(storage, { id: 'p1' });
@@ -2603,6 +2716,19 @@ describe('PlacementService in Approve mode', () => {
     expect(page.items.map((action) => action.id)).toEqual(['p1']);
     expect((await service.getAction('seed', 'p1'))?.steps).toHaveLength(1);
     expect(await service.getAction('seed', 'p2')).toBeNull();
+  });
+
+  it('lists and reads each action as its rollback ended', async () => {
+    const { service, storage, runner } = await approving();
+    await propose(storage, { id: 'p1' });
+    runner.settledRollbacks.mockImplementation(async (actions: PlacementAction[]) =>
+      actions.map((action) => ({ ...action, state: 'rolled_back' as const })),
+    );
+
+    const page = await service.listActions('seed', {});
+
+    expect(page.items.map((action) => action.state)).toEqual(['rolled_back']);
+    expect((await service.getAction('seed', 'p1'))?.action.state).toBe('rolled_back');
   });
 
   it('shows the safety checks an approval of a proposed action would meet', async () => {
@@ -2853,6 +2979,120 @@ describe('PlacementService in Approve mode', () => {
     expect(anomaly.bytesPerKeyOf).toHaveBeenCalledTimes(1);
     expect(await storage.listOpenPlacementActions()).toEqual([proposal]);
     expect(anomaly.placementActionProposed).toHaveBeenCalledTimes(1);
+  });
+
+  it('gates a rollback step with the rollback purpose, so the cooldown does not hold it', async () => {
+    const { runner } = await approving();
+    const [gate] = runner.setGate.mock.calls[0] as unknown as [PlacementStepGate];
+    const step = { sourceNodeId: 'b', targetNodeId: 'a', ranges: [[0, 2]] } as PlacementStep;
+    runner.cooldownOf.mockResolvedValue({ cooldown: new Set([1]), noReturn: new Map() });
+
+    await expect(
+      gate({ connectionId: 'seed', modeAtCreation: 'approve' } as PlacementAction, step),
+    ).resolves.toMatchObject({ allowed: false });
+    await expect(
+      gate(
+        { connectionId: 'seed', modeAtCreation: 'approve', kind: 'rollback' } as PlacementAction,
+        step,
+      ),
+    ).resolves.toMatchObject({ allowed: true });
+  });
+
+  it('quarantines the source of a move found ineffective in the last 24 hours', async () => {
+    const { service, storage } = await approving();
+    const now = Date.now();
+    await propose(storage, { id: 'q1', createdAt: now - 2 * 60 * 60_000 });
+    await storage.transitionPlacementAction('q1', ['proposed'], {
+      state: 'ineffective',
+      verifiedAt: now - 60 * 60_000,
+    });
+    const subject = { sourceShardId: 'a', targetShardIds: ['b'], moveCount: 1 };
+    const quarantined = expect.objectContaining({ kind: 'quarantined', scope: 'source' });
+
+    const approve = await service.gateFor('seed', subject, 'approve', { now });
+    const auto = await service.gateFor('seed', subject, 'auto', { now });
+    const other = await service.gateFor(
+      'seed',
+      { ...subject, sourceShardId: 'b', targetShardIds: ['a'] },
+      'auto',
+      { now },
+    );
+
+    expect(approve.warnings).toContainEqual(quarantined);
+    expect(approve.blockers).not.toContainEqual(quarantined);
+    expect(auto.blockers).toContainEqual(quarantined);
+    expect(other.blockers).not.toContainEqual(quarantined);
+  });
+
+  it('quarantines the source of a move created days ago whose verdict came in the last 24 hours', async () => {
+    const { service, storage } = await approving();
+    const now = Date.now();
+    await propose(storage, { id: 'q1', createdAt: now - 50 * 60 * 60_000 });
+    await storage.transitionPlacementAction('q1', ['proposed'], {
+      state: 'ineffective',
+      verifiedAt: now - 60 * 60_000,
+    });
+    const subject = { sourceShardId: 'a', targetShardIds: ['b'], moveCount: 1 };
+
+    const auto = await service.gateFor('seed', subject, 'auto', { now });
+
+    expect(auto.blockers).toContainEqual(
+      expect.objectContaining({ kind: 'quarantined', scope: 'source' }),
+    );
+  });
+
+  it('reads the recent placement actions again only once one of them changes', async () => {
+    const { service, storage, runner } = await approving();
+    const now = Date.now();
+    await propose(storage, { id: 'q1', createdAt: now - 2 * 60 * 60_000 });
+    const listed = jest.spyOn(storage, 'listPlacementActions');
+    const subject = { sourceShardId: 'a', targetShardIds: ['b'], moveCount: 1 };
+    const quarantined = expect.objectContaining({ kind: 'quarantined', scope: 'source' });
+
+    await service.gateFor('seed', subject, 'auto', { now });
+    await storage.transitionPlacementAction('q1', ['proposed'], {
+      state: 'ineffective',
+      verifiedAt: now - 60 * 60_000,
+    });
+    const unchanged = await service.gateFor('seed', subject, 'auto', { now: now + 1000 });
+    runner.revisionOf.mockReturnValue(1);
+    const changed = await service.gateFor('seed', subject, 'auto', { now: now + 2000 });
+
+    expect(listed).toHaveBeenCalledTimes(4);
+    expect(unchanged.blockers).not.toContainEqual(quarantined);
+    expect(changed.blockers).toContainEqual(quarantined);
+  });
+
+  it('reads the recent placement actions again after ten seconds', async () => {
+    const { service, storage } = await approving();
+    const now = Date.now();
+    const listed = jest.spyOn(storage, 'listPlacementActions');
+    const subject = { sourceShardId: 'a', targetShardIds: ['b'], moveCount: 1 };
+
+    await service.gateFor('seed', subject, 'auto', { now });
+    await service.gateFor('seed', subject, 'auto', { now: now + 10_000 });
+
+    expect(listed).toHaveBeenCalledTimes(4);
+  });
+
+  it('reads the recent placement actions again after a failed read', async () => {
+    const { service, storage } = await approving();
+    const now = Date.now();
+    const listed = jest
+      .spyOn(storage, 'listPlacementActions')
+      .mockRejectedValueOnce(new Error('down'));
+    const subject = { sourceShardId: 'a', targetShardIds: ['b'], moveCount: 1 };
+
+    const failed = await service.gateFor('seed', subject, 'auto', { now });
+    const read = await service.gateFor('seed', subject, 'auto', { now: now + 1000 });
+
+    expect(listed).toHaveBeenCalledTimes(3);
+    const unread = expect.objectContaining({
+      kind: 'unknown',
+      detail: 'Could not read the recent placement actions.',
+    });
+    expect([...failed.blockers, ...failed.warnings]).toContainEqual(unread);
+    expect([...read.blockers, ...read.warnings]).not.toContainEqual(unread);
   });
 
   it('proposes nothing for a plan whose slots are in their cooldown', async () => {

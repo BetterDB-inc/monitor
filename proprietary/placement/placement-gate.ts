@@ -310,16 +310,18 @@ export function placementGate(
       } else if (node.epochChanged === null) {
         raise('unknown', scope, `Could not tell whether ${node.address} failed over.`, node.id);
       }
+      const leaving = purpose === 'rollback' && scope === 'source';
       const persistence = facts.persistence[node.id];
       if (!persistence) {
-        raise('unknown', scope, `Could not read INFO persistence on ${node.address}.`, node.id);
+        if (!leaving)
+          raise('unknown', scope, `Could not read INFO persistence on ${node.address}.`, node.id);
       } else if (persistence.forkRunning) {
         raise('fork', scope, `${node.address} is saving to disk in a fork.`, node.id);
       }
       const ping = facts.pingP50Ms[node.id];
       const limit = Math.max(PLACEMENT_LATENCY_FLOOR_MS, settings.abortLatencyMs);
       if (ping === null || ping === undefined) {
-        raise('unknown', scope, `${node.address} did not answer PING.`, node.id);
+        if (!leaving) raise('unknown', scope, `${node.address} did not answer PING.`, node.id);
       } else if (ping > limit) {
         raise(
           'latency',
@@ -347,7 +349,14 @@ export function placementGate(
     if (primary && members.some((node) => node.role === 'replica' && !node.collected)) {
       const replication = facts.replication[shardId];
       if (!replication) {
-        raise('unknown', scope, `Could not read INFO replication on ${primary.address}.`, shardId);
+        if (!(purpose === 'rollback' && scope === 'source')) {
+          raise(
+            'unknown',
+            scope,
+            `Could not read INFO replication on ${primary.address}.`,
+            shardId,
+          );
+        }
       } else if (!replication.replicasInSync) {
         raise(
           'replication_divergence',

@@ -91,6 +91,41 @@ describe('WebhookEventsProService - failing node on dedicated webhooks', () => {
         }),
     ],
     [
+      WebhookEventType.PLACEMENT_ACTION_COMPLETED,
+      (extra) =>
+        service.dispatchPlacementActionCompleted({
+          ...common,
+          actionId: 'action-1',
+          kind: 'spread',
+          state: 'succeeded',
+          verdict: 'pass',
+          projectedDrop: 1,
+          actualDrop: 1,
+          windowMinutes: 10,
+          worse: [],
+          sourceShardId: 'primA',
+          moves: [],
+          slots: 0,
+          ...extra,
+        }),
+    ],
+    [
+      WebhookEventType.PLACEMENT_ACTION_ROLLED_BACK,
+      (extra) =>
+        service.dispatchPlacementActionRolledBack({
+          ...common,
+          actionId: 'action-1',
+          rollbackActionId: 'action-2',
+          state: 'rolled_back',
+          trigger: 'admin',
+          worse: [],
+          sourceShardId: 'primA',
+          moves: [],
+          slots: 0,
+          ...extra,
+        }),
+    ],
+    [
       WebhookEventType.REPLICATION_RECOVERED,
       (extra) =>
         service.dispatchReplicationRecovered({

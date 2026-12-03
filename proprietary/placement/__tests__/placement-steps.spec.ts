@@ -733,4 +733,136 @@ describe('actionRunView', () => {
       outcome,
     });
   });
+  it('shows a node CPU verdict as the measured outcome of the run', () => {
+    const verdict = {
+      verdict: 'pass',
+      projectedDrop: 1,
+      actualDrop: 1,
+      nodeRatioBefore: 2.5,
+      projectedNodeRatio: 1.3,
+      measuredNodeRatio: 1.4,
+      worse: [],
+      carried: [],
+    };
+    const done = steps().map((each) => ({ ...each, state: 'done' as const }));
+
+    expect(
+      actionRunView(action({ state: 'succeeded', verdict, verifiedAt: NOW }), done),
+    ).toMatchObject({
+      outcome: { projectedRatio: 1.3, actualRatio: 1.4, measuredAt: NOW },
+    });
+    const unread = actionRunView(
+      action({
+        state: 'inconclusive',
+        verdict: { ...verdict, verdict: 'inconclusive', reason: 'no_samples' },
+        verifiedAt: NOW,
+      }),
+      done,
+    );
+    expect(unread.outcome).toBeUndefined();
+    expect(unread.outcomeUnavailable).toBe(true);
+  });
+
+  it.each(['node_unlisted', 'cluster_moved'] as const)(
+    'shows a move that could not be judged (%s) as unjudged, with why',
+    (reason) => {
+      const view = actionRunView(
+        action({
+          state: 'inconclusive',
+          verdict: {
+            verdict: 'inconclusive',
+            reason,
+            projectedNodeRatio: 1.3,
+            measuredNodeRatio: 2.4,
+            windowMinutes: 59,
+          },
+          verifiedAt: NOW,
+        }),
+        steps().map((each) => ({ ...each, state: 'done' as const })),
+      );
+
+      expect(view.outcome).toBeUndefined();
+      expect(view).toMatchObject({
+        outcomeUnavailable: true,
+        verdict: 'inconclusive',
+        verdictReason: reason,
+      });
+    },
+  );
+
+  it('shows a worse move that was kept as worse, without the measured ratio', () => {
+    const view = actionRunView(
+      action({
+        state: 'succeeded',
+        verdict: {
+          verdict: 'worse',
+          projectedNodeRatio: 1.3,
+          measuredNodeRatio: 0,
+          worse: [{ nodeId: 't1', rule: 'ping', value: 80, limit: 50 }],
+          windowMinutes: 59,
+        },
+        verifiedAt: NOW,
+      }),
+      steps().map((each) => ({ ...each, state: 'done' as const })),
+    );
+
+    expect(view.outcome).toBeUndefined();
+    expect(view.outcomeUnavailable).toBeUndefined();
+    expect(view.verdict).toBe('worse');
+  });
+
+  it('says a rollback was requested of a worse move once one was', () => {
+    const worse = {
+      state: 'succeeded' as const,
+      verdict: { verdict: 'worse', projectedNodeRatio: 1.3, measuredNodeRatio: 0, worse: [] },
+      verifiedAt: NOW,
+    };
+    const done = steps().map((each) => ({ ...each, state: 'done' as const }));
+
+    expect(actionRunView(action({ ...worse, rolledBackBy: 'r1' }), done)).toMatchObject({
+      verdict: 'worse',
+      rollbackRequested: true,
+    });
+    expect(actionRunView(action(worse), done).rollbackRequested).toBeUndefined();
+  });
+
+  it.each([
+    ['rolling_back', 'rolling_back', 'running'],
+    ['rolled_back', 'cancelled', 'done'],
+    ['rollback_failed', 'failed', 'failed'],
+    ['rollback_blocked', 'failed', 'blocked'],
+  ] as const)('shows a %s move as a %s run whose rollback is %s', (state, run, rollback) => {
+    const done = steps().map((each) => ({ ...each, state: 'done' as const }));
+    const view = actionRunView(
+      action({
+        state,
+        verdict: { verdict: 'worse', worse: [] },
+        verifiedAt: NOW,
+        rolledBackBy: 'r1',
+      }),
+      done,
+    );
+
+    expect(view).toMatchObject({ state: run, rollback, verdict: 'worse' });
+  });
+
+  it('leaves out the rollback of a move that was not rolled back', () => {
+    expect(actionRunView(action({ state: 'succeeded' }), steps()).rollback).toBeUndefined();
+  });
+
+  it('says a move did not help as projected next to its ratios', () => {
+    const view = actionRunView(
+      action({
+        state: 'ineffective',
+        verdict: { verdict: 'ineffective', projectedNodeRatio: 1.3, measuredNodeRatio: 2.4 },
+        verifiedAt: NOW,
+      }),
+      steps().map((each) => ({ ...each, state: 'done' as const })),
+    );
+
+    expect(view).toMatchObject({
+      outcome: { projectedRatio: 1.3, actualRatio: 2.4, measuredAt: NOW },
+      verdict: 'ineffective',
+    });
+  });
 });
