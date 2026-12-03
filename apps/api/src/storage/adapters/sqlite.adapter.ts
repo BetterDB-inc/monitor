@@ -5025,11 +5025,25 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     write: PlacementSettingsWrite,
     expectedVersion: number,
   ): Promise<PlacementPolicy | null> {
-    if (!this.db) throw new Error('Database not initialized');
+    const db = this.db;
+    if (!db) throw new Error('Database not initialized');
+    if (write.autoOptInAt === undefined) return this.writePlacementSettings(db, write, expectedVersion);
+    return db.transaction((): PlacementPolicy | null => {
+      const stored = this.readPlacementPolicy(write.connectionId);
+      if ((stored?.autoOptIn?.at ?? null) !== write.autoOptInAt) return null;
+      return this.writePlacementSettings(db, write, expectedVersion);
+    })();
+  }
+
+  private writePlacementSettings(
+    db: Database.Database,
+    write: PlacementSettingsWrite,
+    expectedVersion: number,
+  ): PlacementPolicy | null {
     const policy = JSON.stringify(write.settings);
     const row = (
       expectedVersion === 0
-        ? this.db
+        ? db
             .prepare(
               `INSERT INTO placement_policies (connection_id, mode, policy, version, updated_at)
                VALUES (?, ?, ?, 1, ?)
@@ -5041,7 +5055,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
                RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop`,
             )
             .get(write.connectionId, write.modeIfNew, policy, write.updatedAt)
-        : this.db
+        : db
             .prepare(
               `UPDATE placement_policies SET policy = ?, version = version + 1, updated_at = ?
                WHERE connection_id = ? AND version = ?

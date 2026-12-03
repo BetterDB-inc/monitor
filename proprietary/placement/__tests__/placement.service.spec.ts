@@ -1407,6 +1407,44 @@ describe('PlacementService', () => {
       );
     });
 
+    it('refuses a loosening save read in Approve when Auto was turned on before it landed', async () => {
+      const t = await setup();
+      await t.service.setMode('seed', 'approve', admin);
+      const save = t.storage.savePlacementSettings.bind(t.storage);
+      jest.spyOn(t.storage, 'savePlacementSettings').mockImplementationOnce(async (...args) => {
+        await t.service.setMode('seed', 'auto', admin, 'seed');
+        return save(...args);
+      });
+
+      await expect(
+        t.service.setSettings('seed', { ...DEFAULT_PLACEMENT_SETTINGS, maxMigrationsPerHour: 6 }, 0),
+      ).rejects.toBeInstanceOf(PlacementPolicyConflictError);
+
+      expect(await t.storage.getPlacementPolicy('seed')).toMatchObject({
+        mode: 'auto',
+        settings: { maxMigrationsPerHour: DEFAULT_PLACEMENT_SETTINGS.maxMigrationsPerHour },
+      });
+    });
+
+    it('refuses a loosening save when Auto was turned on again after it was read', async () => {
+      const { service, storage } = await optedIn();
+      const drop = storage.dropPlacementAuto.bind(storage);
+      jest.spyOn(storage, 'dropPlacementAuto').mockImplementationOnce(async (...args) => {
+        await new Promise((resolve) => setTimeout(resolve, 2));
+        await service.setMode('seed', 'auto', admin, 'seed');
+        return drop(...args);
+      });
+
+      await expect(
+        service.setSettings('seed', { ...DEFAULT_PLACEMENT_SETTINGS, maxMigrationsPerHour: 6 }, 0),
+      ).rejects.toBeInstanceOf(PlacementPolicyConflictError);
+
+      expect(await storage.getPlacementPolicy('seed')).toMatchObject({
+        mode: 'auto',
+        settings: { maxMigrationsPerHour: DEFAULT_PLACEMENT_SETTINGS.maxMigrationsPerHour },
+      });
+    });
+
     it('keeps Auto when a loosening save is at a version that is no longer stored', async () => {
       const { service, storage } = await optedIn();
 

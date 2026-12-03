@@ -134,6 +134,38 @@ describe.each([
     ).toEqual({ policy: stored('conn-a', 'recommend', 2_000), replacedMode: 'approve' });
   });
 
+  it('saves settings only while the Auto opt-in the save names is still stored', async () => {
+    const optIn = { userId: 'u1', email: null, at: 2_000, policyVersion: 0, host: 'h', port: 1 };
+    await storage.savePlacementMode({
+      connectionId: 'conn-a',
+      mode: 'auto',
+      updatedAt: 2_000,
+      autoOptIn: optIn,
+    });
+    const write = (autoOptInAt: number | null) => ({
+      connectionId: 'conn-a',
+      settings: tighter,
+      updatedAt: 3_000,
+      modeIfNew: 'recommend' as const,
+      autoOptInAt,
+    });
+
+    expect(await storage.savePlacementSettings(write(null), 0)).toBeNull();
+    expect(await storage.savePlacementSettings(write(1_000), 0)).toBeNull();
+    expect((await storage.getPlacementPolicy('conn-a'))?.version).toBe(0);
+    expect((await storage.savePlacementSettings(write(2_000), 0))?.version).toBe(1);
+
+    await storage.savePlacementMode({
+      connectionId: 'conn-a',
+      mode: 'approve',
+      updatedAt: 4_000,
+      autoOptIn: null,
+    });
+    expect(await storage.savePlacementSettings(write(2_000), 1)).toBeNull();
+    expect((await storage.savePlacementSettings(write(null), 1))?.version).toBe(2);
+    expect(await storage.savePlacementSettings(write(null), 0)).toBeNull();
+  });
+
   it('saves settings at the version it read and moves the version on', async () => {
     expect(
       await storage.savePlacementSettings(
@@ -612,6 +644,36 @@ const postgresReachable = adapters.some(([name]) => name === 'PostgresAdapter');
     await adapter.initialize();
     return adapter;
   };
+
+  it('saves settings only while the Auto opt-in the save names is still stored', async () => {
+    const adapter = await open();
+    const optIn = { userId: 'u1', email: null, at: 2_000, policyVersion: 0, host: 'h', port: 1 };
+    await adapter.savePlacementMode({
+      connectionId: 'guard-c',
+      mode: 'auto',
+      updatedAt: 2_000,
+      autoOptIn: optIn,
+    });
+    const write = (autoOptInAt: number | null) => ({
+      connectionId: 'guard-c',
+      settings: tighter,
+      updatedAt: 3_000,
+      modeIfNew: 'recommend' as const,
+      autoOptInAt,
+    });
+    expect(await adapter.savePlacementSettings(write(null), 0)).toBeNull();
+    expect((await adapter.savePlacementSettings(write(2_000), 0))?.version).toBe(1);
+    await adapter.savePlacementMode({
+      connectionId: 'guard-c',
+      mode: 'approve',
+      updatedAt: 4_000,
+      autoOptIn: null,
+    });
+    expect(await adapter.savePlacementSettings(write(2_000), 1)).toBeNull();
+    expect((await adapter.savePlacementSettings(write(null), 1))?.version).toBe(2);
+    expect(await adapter.savePlacementSettings(write(null), 0)).toBeNull();
+    await adapter.close();
+  });
 
   it('returns the mode each of two saves made at once replaced', async () => {
     const adapter = await open();

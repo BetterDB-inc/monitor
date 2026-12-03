@@ -590,10 +590,9 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     const seedId = this.seedOf(connectionId);
     const current = await this.storage.getPlacementPolicy(seedId);
     const expansion = await this.withShardNodes(seedId, validated.settings);
+    const loosens = placementLoosens(settingsReadOf(current).settings, expansion.settings);
     const loosened =
-      current?.mode === 'auto' && current.autoOptIn && current.version === version
-        ? placementLoosens(settingsReadOf(current).settings, expansion.settings)
-        : [];
+      current?.mode === 'auto' && current.autoOptIn && current.version === version ? loosens : [];
     const dropped =
       loosened.length > 0 && current?.autoOptIn
         ? await this.dropAuto(seedId, current.autoOptIn.at, {
@@ -607,6 +606,9 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
         settings: expansion.settings,
         updatedAt: Date.now(),
         modeIfNew: this.modeOf(dropped ?? current, seedId),
+        ...(loosens.length > 0
+          ? { autoOptInAt: dropped ? null : (current?.autoOptIn?.at ?? null) }
+          : {}),
       },
       version,
     );

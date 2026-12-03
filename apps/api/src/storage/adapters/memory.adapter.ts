@@ -1558,6 +1558,9 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
   ): Promise<PlacementPolicy | null> {
     const current = this.placementPolicies.get(write.connectionId);
     if ((current?.version ?? 0) !== expectedVersion) return null;
+    if (write.autoOptInAt !== undefined && (current?.autoOptIn?.at ?? null) !== write.autoOptInAt) {
+      return null;
+    }
     const policy: PlacementPolicy = {
       connectionId: write.connectionId,
       mode: current?.mode ?? write.modeIfNew,

@@ -152,6 +152,7 @@ export interface PlacementSettingsWrite {
   settings: PlacementSettings;
   updatedAt: number;
   modeIfNew: PlacementMode;
+  autoOptInAt?: number | null;
 }
 
 export type PlacementSupportReason =
