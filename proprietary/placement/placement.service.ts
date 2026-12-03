@@ -360,12 +360,11 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       warn: (message) => this.logger.warn(message),
     });
     return async () => {
-      await this.checkAutoClusters();
-      await proposer.tick();
+      await proposer.tick((await this.checkAutoClusters()) ?? undefined);
     };
   }
 
-  private async checkAutoClusters(): Promise<void> {
+  private async checkAutoClusters(): Promise<PlacementPolicy[] | null> {
     let policies: PlacementPolicy[];
     try {
       policies = await this.storage.listPlacementPolicies();
@@ -373,12 +372,16 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       this.logger.warn(
         `Could not read the placement policies to check Auto: ${err instanceof Error ? err.message : String(err)}`,
       );
-      return;
+      return null;
     }
-    for (const policy of policies) {
-      if (policy.mode !== 'auto' || !this.registry.getConfig(policy.connectionId)) continue;
-      await this.checkedAuto(policy.connectionId, policy);
-    }
+    const checked = await Promise.all(
+      policies.map((policy) =>
+        policy.mode === 'auto' && this.registry.getConfig(policy.connectionId)
+          ? this.checkedAuto(policy.connectionId, policy)
+          : policy,
+      ),
+    );
+    return checked.flatMap((policy) => (policy ? [policy] : []));
   }
 
   private async checkedAuto(

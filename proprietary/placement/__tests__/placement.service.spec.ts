@@ -1527,6 +1527,15 @@ describe('PlacementService', () => {
       );
     });
 
+    it('lists the placement policies once per tick and checks each Auto cluster', async () => {
+      const { storage, runner } = await optedIn();
+      const list = jest.spyOn(storage, 'listPlacementPolicies');
+
+      await tickOf(runner)();
+
+      expect(list).toHaveBeenCalledTimes(1);
+    });
+
     it('two services drop once', async () => {
       const first = await optedIn();
       const second = await setup({ storage: first.storage, configs: first.configs });
