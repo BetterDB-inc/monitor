@@ -5070,7 +5070,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     }
     if (expect.rolledBackBy !== undefined) {
       whereParams.push(expect.rolledBackBy);
-      where.push(`rolled_back_by = $${params.length + whereParams.length}`);
+      where.push(`rolled_back_by IS NOT DISTINCT FROM $${params.length + whereParams.length}`);
     }
     try {
       return await this.inTransaction(async (client) => {

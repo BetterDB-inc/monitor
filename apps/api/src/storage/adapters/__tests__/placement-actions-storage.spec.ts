@@ -316,6 +316,21 @@ describe.each([
     expect(written).toMatchObject({ state: 'rollback_failed', rolledBackBy: 'r2' });
   });
 
+  it('links a first rollback only while the action still links none', async () => {
+    await storage.createPlacementAction(action('a1', { state: 'succeeded' }), []);
+    const link = (rolledBackBy: string) =>
+      storage.transitionPlacementAction(
+        'a1',
+        ['succeeded'],
+        { state: 'succeeded', rolledBackBy },
+        { rolledBackBy: null },
+      );
+
+    expect(await link('r1')).toMatchObject({ rolledBackBy: 'r1' });
+    expect(await link('r2')).toBeNull();
+    expect((await storage.getPlacementAction('a1'))?.action.rolledBackBy).toBe('r1');
+  });
+
   const approved = (id: string, clusterNodes: string[]) =>
     storage.createPlacementAction(action(id, { state: 'approved', clusterNodes }), []);
   const start = (id: string) =>

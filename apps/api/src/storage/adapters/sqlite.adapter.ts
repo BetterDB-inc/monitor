@@ -5179,7 +5179,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       whereParams.push(length);
     }
     if (expect.rolledBackBy !== undefined) {
-      where.push('rolled_back_by = ?');
+      where.push('rolled_back_by IS ?');
       whereParams.push(expect.rolledBackBy);
     }
     try {

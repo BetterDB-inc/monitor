@@ -414,6 +414,13 @@ const HELD_PROPOSAL = {
   node: 'a node of this plan',
   then: 'so the proposal stays open. Approve it again once that action ends.',
 };
+const SYSTEM_APPROVER: NonNullable<PlacementAction['approvedBy']> = {
+  source: 'system',
+  userId: SYSTEM_PLACEMENT_ACTOR.userId,
+  email: SYSTEM_PLACEMENT_ACTOR.email,
+  via: SYSTEM_PLACEMENT_ACTOR.via,
+  tokenId: SYSTEM_PLACEMENT_ACTOR.tokenId,
+};
 const HELD_ROLLBACK = {
   node: 'a node of this move',
   then: 'so nothing was rolled back. Roll it back again once that action ends.',
@@ -1341,8 +1348,7 @@ export class PlacementRunner implements SlotMoveFollower {
   }
 
   private async relink(original: PlacementAction, rollbackId: string) {
-    const expect =
-      original.rolledBackBy === null ? undefined : { rolledBackBy: original.rolledBackBy };
+    const expect = { rolledBackBy: original.rolledBackBy };
     const link = (state: PlacementActionState) =>
       this.store.transitionPlacementAction(
         original.id,
@@ -1793,7 +1799,7 @@ export class PlacementRunner implements SlotMoveFollower {
     const none = { rolledBackBy: null };
     const late = () =>
       action.verifiedAt !== null && this.now() - action.verifiedAt >= PLACEMENT_ROLLBACK_BLOCKED_MS;
-    if (late()) return this.end(entry, 'failed', ROLLBACK_NOT_STARTED, none);
+    if (late()) return this.notStarted(entry, id);
     let slots: SlotMoveRead;
     try {
       slots = await this.port.readSlotMoves(seedId);
@@ -1801,7 +1807,7 @@ export class PlacementRunner implements SlotMoveFollower {
       this.warn(`Could not read the cluster to roll back ${action.id}: ${errorText(err)}`);
       return entry;
     }
-    if (late()) return this.end(entry, 'failed', ROLLBACK_NOT_STARTED, none);
+    if (late()) return this.notStarted(entry, id);
     if (!entry.steps.some((step) => step.state === 'done')) {
       return this.end(entry, 'failed', NOTHING_TO_ROLL_BACK, none);
     }
@@ -1810,25 +1816,34 @@ export class PlacementRunner implements SlotMoveFollower {
     if (layout === 'moved') return this.end(entry, 'failed', ROLLBACK_SLOTS_MOVED, none);
     if (layout === 'back') return this.end(entry, 'rolled_back', ROLLBACK_ALREADY_BACK, none);
     const steps = rollbackStepsOf(id, action, entry.steps, ownerOf);
-    const rollback = rollbackActionOf(
-      id,
-      action,
-      steps,
-      {
-        source: 'system',
-        userId: SYSTEM_PLACEMENT_ACTOR.userId,
-        email: SYSTEM_PLACEMENT_ACTOR.email,
-        via: SYSTEM_PLACEMENT_ACTOR.via,
-        tokenId: SYSTEM_PLACEMENT_ACTOR.tokenId,
-      },
-      this.now(),
-    );
+    const rollback = rollbackActionOf(id, action, steps, SYSTEM_APPROVER, this.now());
     try {
       this.remember({ action: await this.store.createPlacementAction(rollback, steps), steps });
     } catch (err) {
       this.warn(`Could not store the rollback of placement action ${action.id}: ${errorText(err)}`);
     }
     return entry;
+  }
+
+  private async notStarted(entry: Entry, id: string): Promise<Entry> {
+    const { action } = entry;
+    const now = this.now();
+    const ended: PlacementAction = {
+      ...rollbackActionOf(id, action, [], SYSTEM_APPROVER, now),
+      state: 'rollback_failed',
+      endedAt: now,
+      message: ROLLBACK_NOT_STARTED,
+    };
+    let created: PlacementAction;
+    try {
+      created = await this.store.createPlacementAction(ended, []);
+    } catch (err) {
+      this.warn(`Could not store the rollback of placement action ${action.id}: ${errorText(err)}`);
+      return entry;
+    }
+    this.remember({ action: created, steps: [] });
+    await this.endRolledBack(created, []);
+    return this.entryOf(action.connectionId, action.id);
   }
 
   private async patchStep(
@@ -2146,7 +2161,7 @@ export class PlacementRunner implements SlotMoveFollower {
       const entry =
         this.cache.get(seedId)?.get(action.id) ?? (await this.store.getPlacementAction(action.id));
       if (!entry) continue;
-      const [settled] = await this.settledRollbacks([entry.action]);
+      const [settled] = await this.settledRollbacks([action]);
       views.push(actionRunView(settled, entry.steps));
     }
     return views.sort((a, b) => b.startedAt - a.startedAt);
