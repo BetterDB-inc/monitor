@@ -1089,6 +1089,16 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       targetId: seedId,
       details: { pausedAt: saved.pausedAt ?? null },
     });
+    if (paused && current?.pausedAt === undefined && saved.mode === 'auto') {
+      const { via, userId, email } = request.actor;
+      this.modeChanged(seedId, {
+        from: 'auto',
+        to: 'auto',
+        reason: 'paused',
+        actor: { via, userId, email },
+        detail: null,
+      });
+    }
     return this.statusOf(seedId, saved);
   }
 

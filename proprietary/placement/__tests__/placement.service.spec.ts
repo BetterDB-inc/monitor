@@ -1356,6 +1356,66 @@ describe('PlacementService', () => {
       expect((await first.storage.getPlacementPolicy('seed'))?.mode).toBe('approve');
     });
 
+    const pauseRequest = { actor: admin, ip: '10.9.9.9', source: 'ui' as const };
+
+    it('Pause in Auto keeps the opt-in and blocks new actions', async () => {
+      const { service, storage } = await optedIn();
+      const optIn = (await storage.getPlacementPolicy('seed'))?.autoOptIn;
+
+      const status = await service.pause('seed', pauseRequest);
+
+      expect(status).toMatchObject({ mode: 'auto', autoOptIn: optIn, pausedAt: expect.any(Number) });
+      const gate = await service.gateFor(
+        'seed',
+        { sourceShardId: 'a', targetShardIds: ['b'], moveCount: 1 },
+        'auto',
+      );
+      expect(gate.blockers).toEqual(
+        expect.arrayContaining([expect.objectContaining({ kind: 'paused' })]),
+      );
+    });
+
+    it('Resume in Auto needs no name', async () => {
+      const { service, storage } = await optedIn();
+      const optIn = (await storage.getPlacementPolicy('seed'))?.autoOptIn;
+      await service.pause('seed', pauseRequest);
+
+      expect(await service.resume('seed', pauseRequest)).toMatchObject({
+        mode: 'auto',
+        autoOptIn: optIn,
+        pausedAt: null,
+      });
+    });
+
+    it('Pause in Auto by an admin sends placement.mode.changed with reason paused', async () => {
+      const { service, webhooks } = await optedIn();
+
+      await service.pause('seed', pauseRequest);
+      await service.pause('seed', pauseRequest);
+      await service.resume('seed', pauseRequest);
+
+      expect(webhooks.dispatchPlacementModeChanged).toHaveBeenCalledTimes(1);
+      expect(webhooks.dispatchPlacementModeChanged).toHaveBeenCalledWith(
+        expect.objectContaining({
+          from: 'auto',
+          to: 'auto',
+          reason: 'paused',
+          actor: { via: 'session', userId: 'u1', email: 'u1@example.com' },
+          detail: null,
+        }),
+      );
+    });
+
+    it('sends no mode webhook for a pause outside Auto', async () => {
+      const { service, webhooks } = await setup();
+      await service.setMode('seed', 'approve', admin);
+      webhooks.dispatchPlacementModeChanged.mockClear();
+
+      await service.pause('seed', pauseRequest);
+
+      expect(webhooks.dispatchPlacementModeChanged).not.toHaveBeenCalled();
+    });
+
     it('shows the last drop until an admin picks a mode again', async () => {
       const { service, configs } = await optedIn();
       configs.seed = { ...configs.seed, host: '10.0.0.9' };
