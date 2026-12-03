@@ -4516,14 +4516,16 @@ describe('PlacementRunner', () => {
         const autoPlan = port.plans.get('src') ?? plan('src');
         const steps = stepsOf('action-1', autoPlan, (each) => each.keyCount * 10);
         ids = 1;
+        const settingsSnapshot = { ...defaultPlacementSettings(), ...settings };
         const action = await store.createPlacementAction(
           {
             ...autoActionOf('action-1', autoPlan, now),
-            settingsSnapshot: { ...defaultPlacementSettings(), ...settings },
+            settingsSnapshot,
+            loadBefore: one.autoLoadBefore('seed', settingsSnapshot, 0, []),
           },
           steps,
         );
-        await one.launchApproved(action, steps, []);
+        await one.launchApproved(action, steps);
       } else {
         await one.run('seed-a', 'src', confirmed(), ACTOR, {
           ...POLICY,
@@ -4544,7 +4546,7 @@ describe('PlacementRunner', () => {
       ).toEqual(BEFORE);
     });
 
-    it('stores the node CPU and the PING baseline before an Auto move when it launches', async () => {
+    it('builds the node CPU and PING baseline an Auto action is stored with, and keeps it at launch', async () => {
       port.plans.set('src', plan('src'));
       one = runner(port, 'monitor-1');
       cpuSec = {};
@@ -4554,11 +4556,16 @@ describe('PlacementRunner', () => {
       const autoPlan = plan('src');
       const steps = stepsOf('action-1', autoPlan, (each) => each.keyCount * 10);
       ids = 1;
-      const action = await store.createPlacementAction(autoActionOf('action-1', autoPlan, now), steps);
       const pings = [{ nodeId: 'src', shardId: 'src', p50Ms: 1.5 }];
+      const loadBefore = one.autoLoadBefore('seed', defaultPlacementSettings(), 0, pings);
+      const action = await store.createPlacementAction(
+        { ...autoActionOf('action-1', autoPlan, now), loadBefore },
+        steps,
+      );
 
-      await one.launchApproved(action, steps, pings);
+      await one.launchApproved(action, steps);
 
+      expect((await stored()).loadBefore).toEqual(loadBefore);
       const { nodeCpu, ...rest } = (await stored()).loadBefore as {
         nodeCpu: Record<string, number>;
       };
@@ -6523,8 +6530,15 @@ describe('PlacementRunner', () => {
     const launchAuto = async (made: PlacementRunner) => {
       const autoPlan = plan('src', ['t1', 't2']);
       const steps = stepsOf('auto-1', autoPlan, (each) => each.keyCount * 10);
-      const action = await store.createPlacementAction(autoActionOf('auto-1', autoPlan, now), steps);
-      await made.launchApproved(action, steps, []);
+      const autoAction = autoActionOf('auto-1', autoPlan, now);
+      const action = await store.createPlacementAction(
+        {
+          ...autoAction,
+          loadBefore: made.autoLoadBefore('seed', autoAction.settingsSnapshot, 0, []),
+        },
+        steps,
+      );
+      await made.launchApproved(action, steps);
       return 'auto-1';
     };
 

@@ -358,8 +358,9 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       monitorId: this.runner.monitorId,
       expire: (actionId, message) => this.runner.expireProposal(actionId, message),
       proposed: (action) => this.anomaly.placementActionProposed(action.connectionId, action),
-      launch: (action, steps, pingBaseline) =>
-        this.runner.launchApproved(action, steps, pingBaseline),
+      launch: (action, steps) => this.runner.launchApproved(action, steps),
+      loadBeforeOf: (seedId, policy, pingBaseline) =>
+        this.runner.autoLoadBefore(seedId, policy.settings, policy.version, pingBaseline),
       autoGateOf: async (seedId, plan) => {
         const targetShardIds = [...new Set(plan.moves.map((move) => move.targetShardId))];
         const { gate, read } = await this.gateAndRead(

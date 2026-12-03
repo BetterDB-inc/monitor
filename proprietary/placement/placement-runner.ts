@@ -820,27 +820,19 @@ export class PlacementRunner implements SlotMoveFollower {
     return reads.flatMap((read) => read?.steps ?? []);
   }
 
-  async launchApproved(
-    action: PlacementAction,
-    steps: PlacementStep[],
+  autoLoadBefore(
+    seedId: string,
+    settings: PlacementSettings,
+    version: number,
     pingBaseline: PlacementPingBaseline[],
-  ): Promise<void> {
-    const loadBefore = this.loadBeforeOf(
-      action.connectionId,
-      {
-        mode: action.modeAtCreation,
-        settings: action.settingsSnapshot,
-        version: action.policyVersion,
-        pingBaseline,
-      },
-      this.now(),
-    );
-    const stored = await this.store.transitionPlacementAction(action.id, ['approved'], {
-      state: 'approved',
-      loadBefore,
-    });
-    if (!stored) return;
-    this.remember({ action: stored, steps });
+  ): Record<string, unknown> {
+    return this.loadBeforeOf(seedId, { mode: 'auto', settings, version, pingBaseline }, this.now());
+  }
+
+  async launchApproved(action: PlacementAction, steps: PlacementStep[]): Promise<void> {
+    const read = await this.store.getPlacementAction(action.id);
+    if (read?.action.state !== 'approved') return;
+    this.remember({ action: read.action, steps: read.steps.length > 0 ? read.steps : steps });
     await this.tick();
   }
 

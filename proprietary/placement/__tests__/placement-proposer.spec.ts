@@ -106,11 +106,7 @@ function setup() {
   const churn = { cooldown: 0, noReturn: 0 };
   const churned: Array<RebalancePlan['moves']> = [];
   const proposed: Array<{ action: PlacementAction; steps: PlacementStep[] }> = [];
-  const launched: Array<{
-    action: PlacementAction;
-    steps: PlacementStep[];
-    pingBaseline: PlacementPingBaseline[];
-  }> = [];
+  const launched: Array<{ action: PlacementAction; steps: PlacementStep[] }> = [];
   const autoGate: {
     blockers: PlacementBlocker[];
     plans: RebalancePlan[];
@@ -139,9 +135,14 @@ function setup() {
     knows: () => true,
     expire: (actionId, message) => runner.expireProposal(actionId, message),
     proposed: (action, steps) => proposed.push({ action, steps }),
-    launch: async (action, steps, pingBaseline) => {
-      launched.push({ action, steps, pingBaseline });
+    launch: async (action, steps) => {
+      launched.push({ action, steps });
     },
+    loadBeforeOf: (_seedId, _policy, pingBaseline) => ({
+      pings: pingBaseline,
+      monitorId: 'monitor-1',
+      nodeCpu: { src: 100_000 },
+    }),
     autoGateOf: async (_seedId, gated) => {
       autoGate.plans.push(gated);
       return {
@@ -423,8 +424,14 @@ describe('PlacementProposer', () => {
         (action.plan as RebalancePlan).moves.length,
       ]);
 
-    it('stores an approved action by the system in Auto and launches it', async () => {
+    it('stores an approved action by the system in Auto, with its load baseline, and launches it', async () => {
       const t = auto();
+      const inserted: Array<PlacementAction['loadBefore']> = [];
+      const create = t.store.createPlacementActionIfNoneOpen.bind(t.store);
+      jest.spyOn(t.store, 'createPlacementActionIfNoneOpen').mockImplementation(async (...args) => {
+        inserted.push(args[0].loadBefore);
+        return create(...args);
+      });
       await t.proposer.proposeFor('seed');
       const read = await t.store.getPlacementAction('p1');
       expect(read?.action).toMatchObject({
@@ -436,9 +443,14 @@ describe('PlacementProposer', () => {
         policyVersion: 3,
         sourceShardId: 'src',
       });
-      expect(
-        t.launched.map(({ action, steps, pingBaseline }) => [action.id, steps.length, pingBaseline]),
-      ).toEqual([['p1', 2, [{ nodeId: 'src', shardId: 'src', p50Ms: 1 }]]]);
+      expect(inserted).toEqual([
+        {
+          pings: [{ nodeId: 'src', shardId: 'src', p50Ms: 1 }],
+          monitorId: 'monitor-1',
+          nodeCpu: { src: 100_000 },
+        },
+      ]);
+      expect(t.launched.map(({ action, steps }) => [action.id, steps.length])).toEqual([['p1', 2]]);
       expect(t.autoGate.plans.map((gated) => gated.sourceShardId)).toEqual(['src']);
       expect(t.proposed).toEqual([]);
       expect(await t.open()).toEqual([]);
@@ -529,6 +541,7 @@ describe('PlacementProposer', () => {
           gate: { allowed: true, blockers: [], warnings: [] },
           pingBaseline: [],
         }),
+        loadBeforeOf: () => ({ pings: [], monitorId: 'monitor-2' }),
         now: t.clock,
         newId: () => 'q1',
       });

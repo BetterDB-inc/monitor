@@ -173,6 +173,7 @@ async function setup(options: Setup = {}) {
     setProposer: jest.fn(),
     setAutoPause: jest.fn(),
     launchApproved: jest.fn(async () => {}),
+    autoLoadBefore: jest.fn(() => ({ pings: [], monitorId: 'monitor-1' })),
     monitorId: 'monitor-1',
     actionOpen: jest.fn(() => false),
     observeNodeCpu: jest.fn(),
@@ -3819,11 +3820,8 @@ describe('PlacementService in Approve mode', () => {
         sourceShardId: 'a',
         approvedBy: expect.objectContaining({ source: 'system', userId: 'system:placement' }),
       });
-      expect(t.runner.launchApproved).toHaveBeenCalledWith(
-        action,
-        expect.any(Array),
-        expect.any(Array),
-      );
+      expect(action.loadBefore).toEqual({ pings: [], monitorId: 'monitor-1' });
+      expect(t.runner.launchApproved).toHaveBeenCalledWith(action, expect.any(Array));
       expect(t.anomaly.placementActionProposed).not.toHaveBeenCalled();
     });
 
