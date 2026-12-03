@@ -1349,6 +1349,20 @@ describe('PlacementService', () => {
       expect(webhooks.dispatchPlacementModeChanged).toHaveBeenCalledTimes(1);
     });
 
+    it('answers a status read with Auto kept when the drop write fails', async () => {
+      const { service, storage, configs, webhooks } = await optedIn();
+      configs.seed = { ...configs.seed, host: '10.0.0.9' };
+      jest.spyOn(storage, 'dropPlacementAuto').mockRejectedValueOnce(new Error('SQLITE_BUSY'));
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+
+      const status = await service.getStatus('seed');
+
+      expect(status).toMatchObject({ mode: 'auto', autoDrop: null });
+      expect(webhooks.dispatchPlacementModeChanged).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalledWith('Could not check Auto on seed: SQLITE_BUSY');
+      warn.mockRestore();
+    });
+
     it('drops when the licence lapses to Pro', async () => {
       const t = await optedIn();
       const lapsed = await setup({ storage: t.storage, enterprise: false });

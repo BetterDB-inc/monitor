@@ -377,13 +377,21 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     }
     for (const policy of policies) {
       if (policy.mode !== 'auto' || !this.registry.getConfig(policy.connectionId)) continue;
-      try {
-        await this.checkAuto(policy.connectionId, policy);
-      } catch (err) {
-        this.logger.warn(
-          `Could not check Auto on ${policy.connectionId}: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
+      await this.checkedAuto(policy.connectionId, policy);
+    }
+  }
+
+  private async checkedAuto(
+    seedId: string,
+    policy: PlacementPolicy | null,
+  ): Promise<PlacementPolicy | null> {
+    try {
+      return await this.checkAuto(seedId, policy);
+    } catch (err) {
+      this.logger.warn(
+        `Could not check Auto on ${seedId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return policy;
     }
   }
 
@@ -530,7 +538,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     const seedId = this.seedOf(connectionId);
     return this.statusOf(
       seedId,
-      this.readPolicy(seedId).then((policy) => this.checkAuto(seedId, policy)),
+      this.readPolicy(seedId).then((policy) => this.checkedAuto(seedId, policy)),
     );
   }
 
