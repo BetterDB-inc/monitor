@@ -27,8 +27,10 @@ export const actionKey = (connectionId: string | undefined, id: string | null) =
   id,
 ];
 
-export function inboxPollInterval(page: InboxPage | undefined): number {
-  const moving = page?.items.some((item) => item.state === 'approved' || item.state === 'running');
+export function inboxPollInterval(pages: readonly InboxPage[] | undefined): number {
+  const moving = pages?.some((page) =>
+    page.items.some((item) => item.state === 'approved' || item.state === 'running'),
+  );
   return moving ? ACTIONS_FAST_POLL_MS : ACTIONS_SLOW_POLL_MS;
 }
 
@@ -39,12 +41,18 @@ function useLicensed(): boolean {
 
 export function useActionInbox(connectionId: string | undefined, enabled = true) {
   const active = useLicensed() && enabled && !!connectionId;
-  return useQuery<InboxPage, Error>({
+  return useInfiniteQuery<InboxPage, Error>({
     queryKey: [...actionsInboxKey(connectionId), 'open'],
-    queryFn: ({ signal }) =>
-      actionsApi.inbox(connectionId as string, { open: true, limit: OPEN_LIMIT }, signal),
+    queryFn: ({ signal, pageParam }) =>
+      actionsApi.inbox(
+        connectionId as string,
+        { open: true, limit: OPEN_LIMIT, ...(pageParam ? { cursor: pageParam as string } : {}) },
+        signal,
+      ),
+    initialPageParam: null as string | null,
+    getNextPageParam: (last) => last.nextCursor,
     enabled: active,
-    refetchInterval: (query) => inboxPollInterval(query.state.data),
+    refetchInterval: (query) => inboxPollInterval(query.state.data?.pages),
   });
 }
 

@@ -296,16 +296,20 @@ export class MigrationCancelKind implements ActionKindHandler {
       after: null,
       at: context.now(),
     });
+    // The note goes first, so nothing is awaited between the last read and the command: a
+    // migration that starts on the source after that read is the only one this cannot see.
+    await context.note(nodeResult('maybe_sent', ACTION_SENDING_NOTE));
     let source: SlotMoveNode | undefined;
     let others: string[] = [];
+    let running: string[] = [];
     let covered = false;
     try {
       const read = await this.deps.cluster.readSlotMoves(action.connectionId);
       source = read.nodes.find((node) => node.id === payload.sourceNodeId);
       covered = readCovers(read.report, payload.sourceNodeId);
-      others = [...exportsOf(read.report, payload.sourceNodeId)].filter(
-        (name) => !payload.jobNames.includes(name),
-      );
+      const exports = exportsOf(read.report, payload.sourceNodeId);
+      others = [...exports].filter((name) => !payload.jobNames.includes(name));
+      running = payload.jobNames.filter((name) => exports.has(name));
     } catch (err) {
       const result = nodeResult(
         'not_sent',
@@ -338,7 +342,25 @@ export class MigrationCancelKind implements ActionKindHandler {
       await context.note(result);
       return { nodes: [result], verified: false, warnings: [] };
     }
-    await context.note(nodeResult('maybe_sent', ACTION_SENDING_NOTE));
+    if (running.length === 0) {
+      const result = nodeResult(
+        'not_sent',
+        'The stuck migration is no longer running; nothing was sent.',
+      );
+      await context.note(result);
+      return { nodes: [result], verified: false, warnings: [] };
+    }
+    const moving = running.filter(
+      (name) => this.deps.cluster.isSlotMigrationStuck(action.connectionId, name) === false,
+    );
+    if (moving.length > 0) {
+      const result = nodeResult(
+        'not_sent',
+        `The migration ${moving.join(', ')} is making progress again; nothing was sent.`,
+      );
+      await context.note(result);
+      return { nodes: [result], verified: false, warnings: [] };
+    }
     const call = await this.deps.cluster.cancelSlotMigrations(action.connectionId, source);
     if (call.status === 'reply_error') {
       this.refused.note(action.connectionId, MIGRATION_CANCEL_COMMAND, call.message);

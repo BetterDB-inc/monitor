@@ -571,10 +571,29 @@ export class ActionsService {
     return result;
   }
 
+  // A revert that succeeded but whose link to the original was never written: the original
+  // still looks revertible. Link it now instead of sending the commands a second time.
+  private async linkFinishedRevert(action: Action): Promise<boolean> {
+    if (action.revertedBy !== null) return false;
+    const { items } = await this.storage.listActions(action.connectionId, {
+      states: ['succeeded'],
+      kinds: [action.kind],
+      findingKey: `revert:${action.id}`,
+      limit: 1,
+    });
+    const revert = items.find((each) => each.revertOf === action.id);
+    if (!revert) return false;
+    await this.revertEnded(revert);
+    return true;
+  }
+
   private async revertRead(action: Action, request: ActionRequest): Promise<ActionRevertResult> {
     const now = Date.now();
     const why = this.revertBlocker(action, now);
     if (why) return { status: 'cannot_revert', why };
+    if (await this.linkFinishedRevert(action)) {
+      return { status: 'cannot_revert', why: 'This action was already reverted.' };
+    }
     const handler = this.handlers.get(action.kind) as ActionKindHandler;
     const draft = handler.revert(action) as ActionDraft;
     const created = await this.storage.createActionIfNoneOpen(revertActionOf(action, draft, now));

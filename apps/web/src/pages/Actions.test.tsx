@@ -272,6 +272,28 @@ describe('Actions page', () => {
       expect(screen.getAllByText('Waiting to run').length).toBeGreaterThan(0);
     });
 
+    it('loads the next page of the open inbox', async () => {
+      const second = view({
+        id: 'act:22222222-2222-4222-8222-222222222222',
+        title: 'Second page item',
+      });
+      api.inbox.mockImplementation((_id: string, params: { open: boolean; cursor?: string }) =>
+        Promise.resolve(
+          params.cursor
+            ? { items: [actionItem(second)], nextCursor: null, openCount: 2 }
+            : { items: [actionItem(view())], nextCursor: 'next', openCount: 2 },
+        ),
+      );
+      renderPage();
+      fireEvent.click(await screen.findByRole('button', { name: 'Load more' }));
+      expect(await screen.findByText('Second page item')).toBeInTheDocument();
+      expect(api.inbox).toHaveBeenCalledWith(
+        'conn-1',
+        expect.objectContaining({ open: true, cursor: 'next' }),
+        expect.anything(),
+      );
+    });
+
     it('cancels an approved action before it runs', async () => {
       const waiting = view({ state: 'approved', approvedAt: Date.now() });
       api.inbox.mockResolvedValue({ items: [actionItem(waiting)], nextCursor: null, openCount: 1 });

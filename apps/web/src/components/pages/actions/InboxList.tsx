@@ -1,4 +1,5 @@
 import type { ActionKindStatus, ActionView, InboxItem } from '@betterdb/shared';
+import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { useActionInbox } from '../../../hooks/useActions';
 import { ActionCard, SourceCard } from './ActionCard';
@@ -12,15 +13,17 @@ interface InboxListProps {
 }
 
 export function InboxList({ connectionId, kinds, canMutate, highlightId }: InboxListProps) {
-  const { data, error, isPending } = useActionInbox(connectionId);
+  const { data, error, isPending, hasNextPage, fetchNextPage, isFetchingNextPage } =
+    useActionInbox(connectionId);
   if (isPending) return <Skeleton className="h-32 w-full" />;
   if (error) return <p className="text-sm text-destructive">{errorMessage(error)}</p>;
-  if (!data || data.items.length === 0) {
+  const items = data?.pages.flatMap((page) => page.items) ?? [];
+  if (items.length === 0) {
     return <p className="text-sm text-muted-foreground">Nothing is waiting for a decision.</p>;
   }
   return (
     <div className="space-y-4">
-      {data.items.map((item) =>
+      {items.map((item) =>
         item.action ? (
           <ActionCard
             key={item.id}
@@ -33,6 +36,11 @@ export function InboxList({ connectionId, kinds, canMutate, highlightId }: Inbox
         ) : (
           <SourceCard key={item.id} item={item} />
         ),
+      )}
+      {hasNextPage && (
+        <Button variant="outline" onClick={() => fetchNextPage()} disabled={isFetchingNextPage}>
+          Load more
+        </Button>
       )}
     </div>
   );

@@ -104,10 +104,17 @@ export class ActionRunnerService implements OnModuleInit, OnModuleDestroy {
         this.logger.warn(`Could not free orphaned action locks: ${errorText(err)}`);
       });
     }
-    const { items: open } = await this.storage.listActions(null, {
-      states: ['approved', 'running'],
-      limit: ACTION_RUN_READ_LIMIT,
-    });
+    const open: Action[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await this.storage.listActions(null, {
+        states: ['approved', 'running'],
+        limit: ACTION_RUN_READ_LIMIT,
+        cursor,
+      });
+      open.push(...page.items);
+      cursor = page.nextCursor ?? undefined;
+    } while (cursor);
     for (const action of open) {
       if (
         action.state === 'running' &&
@@ -128,6 +135,16 @@ export class ActionRunnerService implements OnModuleInit, OnModuleDestroy {
   private async recover(action: Action): Promise<void> {
     const handler = this.actions.handler(action.kind);
     const inPlace = handler ? await handler.inPlace(action).catch((): null => null) : null;
+    // The check above takes time. A runner that was only slow may have noted progress since;
+    // its run is alive, so it is left alone.
+    const current = await this.storage.getAction(action.id);
+    if (
+      !current ||
+      current.state !== 'running' ||
+      lastProgressOf(current) !== lastProgressOf(action)
+    ) {
+      return;
+    }
     const sent = (action.result?.nodes ?? []).some((node) => SENT_STATUSES.includes(node.status));
     const ended = await this.storage.transitionAction(action.id, ['running'], {
       state: inPlace === true && sent ? 'succeeded' : 'failed',
@@ -139,6 +156,19 @@ export class ActionRunnerService implements OnModuleInit, OnModuleDestroy {
   private async tryRun(action: Action, now: number): Promise<boolean> {
     const handler = this.actions.handler(action.kind);
     if (!handler) return false;
+    // Setting a kind to Observe expires its approved actions, but an approval that was being
+    // written at that moment can slip past that sweep. Nothing starts in Observe; reverts do.
+    if (
+      action.revertOf === null &&
+      (await this.actions.storedMode(action.connectionId, handler.kind)) === 'observe'
+    ) {
+      const expired = await this.storage.transitionAction(action.id, ['approved'], {
+        state: 'expired',
+        message: 'The mode was set to Observe.',
+      });
+      if (expired) await this.recordEnd(expired);
+      return false;
+    }
     const gate = await this.actions.gateFor(action, handler, { ignoreMode: true });
     const gateDecisions = [...action.gateDecisions, gate];
     if (!gate.allowed) {
@@ -231,9 +261,21 @@ export class ActionRunnerService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async recordEnd(action: Action): Promise<void> {
-    await this.actions.revertEnded(action).catch((err: unknown) => {
-      this.logger.warn(`Could not mark the action ${action.revertOf} reverted: ${errorText(err)}`);
-    });
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        await this.actions.revertEnded(action);
+        break;
+      } catch (err) {
+        if (attempt >= ACTION_END_ATTEMPTS) {
+          // The next revert request for the original finds this revert and links it then.
+          this.logger.warn(
+            `Could not mark the action ${action.revertOf} reverted: ${errorText(err)}`,
+          );
+          break;
+        }
+        await this.sleep(ACTION_END_RETRY_MS);
+      }
+    }
     this.record(action, 'action.end', { state: action.state, message: action.message });
   }
 

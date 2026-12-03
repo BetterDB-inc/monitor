@@ -312,6 +312,63 @@ describe('ActionRunnerService', () => {
     expect(k.handlers[0].execute).not.toHaveBeenCalled();
   });
 
+  it('leaves a run alone when it noted progress while recovery was checking it', async () => {
+    const k = await kit();
+    const action = await approved(k);
+    await k.storage.transitionAction(action.id, ['approved'], {
+      state: 'running',
+      startedAt: Date.now() - ACTION_RUNNING_STALE_MS - 1,
+      result: { nodes: [node('maybe_sent')], verified: false, warnings: [] },
+    });
+    k.handlers[0].inPlace.mockImplementation(async () => {
+      await k.storage.transitionAction(action.id, ['running'], {
+        state: 'running',
+        result: { nodes: [{ ...node('done'), at: Date.now() }], verified: false, warnings: [] },
+      });
+      return true;
+    });
+    await runner(k).tick();
+    expect((await k.storage.getAction(action.id))?.state).toBe('running');
+    expect(k.activity.record).not.toHaveBeenCalled();
+  });
+
+  it('starts nothing in Observe, even an approval that slipped past the sweep, but runs a revert', async () => {
+    const k = await kit();
+    const action = await approved(k, 'config:a');
+    await k.storage.saveActionMode('seed', 'config_set', 'observe', 1);
+    await runner(k).tick();
+    expect(await k.storage.getAction(action.id)).toMatchObject({
+      state: 'expired',
+      message: 'The mode was set to Observe.',
+    });
+    expect(k.handlers[0].execute).not.toHaveBeenCalled();
+
+    const revert = await k.storage.createActionIfNoneOpen(
+      newAction('seed', 'config_set', draft('revert:act:0'), 'approve', Date.now(), 'act:0'),
+    );
+    await k.storage.transitionAction(revert!.id, ['proposed'], {
+      state: 'approved',
+      approvedAt: Date.now(),
+    });
+    await runner(k).tick();
+    expect((await k.storage.getAction(revert!.id))?.state).toBe('succeeded');
+  });
+
+  it('reads every page of approved and running actions', async () => {
+    const k = await kit();
+    const first = await approved(k, 'config:a', Date.now() - 2);
+    const list = k.storage.listActions.bind(k.storage);
+    jest
+      .spyOn(k.storage, 'listActions')
+      .mockImplementation(async (connectionId, params) =>
+        params.cursor
+          ? list(connectionId, { ...params, cursor: undefined })
+          : { items: [], nextCursor: 'next' },
+      );
+    await runner(k).tick();
+    expect((await k.storage.getAction(first.id))?.state).toBe('succeeded');
+  });
+
   it('fails an interrupted run when the check throws', async () => {
     const k = await kit();
     const action = await approved(k);

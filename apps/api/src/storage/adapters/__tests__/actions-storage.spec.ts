@@ -43,6 +43,48 @@ describe('actionsFromRows', () => {
   });
 });
 
+describe.each([
+  ['sqlite', () => new SqliteAdapter({ filepath: tempDbPath() })],
+  ['libsql', () => new SqliteAdapter({ url: `file:${tempDbPath()}` })],
+])('an action whose stored data cannot be read (%s)', (_name, make) => {
+  it('is ended and gives its node locks back, so nothing stays held behind it', async () => {
+    const storage = make();
+    await storage.initialize();
+    try {
+      await storage.createActionIfNoneOpen(action('act:broken'));
+      await storage.transitionAction('act:broken', ['proposed'], { state: 'approved' });
+      await storage.transitionAction('act:broken', ['approved'], {
+        state: 'running',
+        startedAt: 1,
+      });
+      expect(await storage.getNodeLockHolders(['n1'])).toEqual({ n1: 'act:broken' });
+      const raw = (
+        storage as unknown as {
+          db: {
+            prepare(sql: string): { run(...a: unknown[]): unknown; get(...a: unknown[]): unknown };
+          };
+        }
+      ).db;
+      raw
+        .prepare('UPDATE actions SET payload = ? WHERE id = ?')
+        .run('{"unexpected":true}', 'act:broken');
+
+      const listed = await storage.listActions(null, { states: ['approved', 'running'] });
+      expect(listed.items).toEqual([]);
+      expect(await storage.getNodeLockHolders(['n1'])).toEqual({});
+      expect(
+        raw.prepare('SELECT state, message FROM actions WHERE id = ?').get('act:broken'),
+      ).toMatchObject({
+        state: 'failed',
+        message: 'The stored data of this action could not be read, so it was ended.',
+      });
+      expect(await storage.createActionIfNoneOpen(action('act:next'))).not.toBeNull();
+    } finally {
+      await storage.close();
+    }
+  });
+});
+
 describe('an approved action', () => {
   it('can be rejected, which is how an admin cancels it before it runs', async () => {
     const storage = new MemoryAdapter();

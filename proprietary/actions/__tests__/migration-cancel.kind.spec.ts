@@ -57,7 +57,9 @@ function setup(
   const cluster: jest.Mocked<MigrationCancelClusterPort> = {
     stuckSlotMigrations: jest.fn().mockReturnValue([]),
     isSlotMigrationStuck: jest.fn().mockReturnValue(null),
-    readSlotMoves: jest.fn().mockResolvedValue({ report: report([]), nodes: [source] }),
+    readSlotMoves: jest
+      .fn()
+      .mockResolvedValue({ report: report([{ name: 'job-1' }]), nodes: [source] }),
     cancelSlotMigrations: jest.fn().mockResolvedValue({ status: 'sent' }),
     readPlacementPrimaries: jest.fn().mockResolvedValue([
       {
@@ -407,7 +409,10 @@ describe('MigrationCancelKind', () => {
       const { kind, cluster, notes, context } = setup({
         cancelSlotMigrations: jest.fn().mockResolvedValue(call),
       });
-      cluster.readSlotMoves.mockResolvedValue({ report: report([]), nodes: [source] });
+      cluster.readSlotMoves.mockResolvedValue({
+        report: report([{ name: 'job-1' }]),
+        nodes: [source],
+      });
       const result = await kind.execute(migrationCancelAction(), context);
       expect(result.nodes.map((node) => node.status)).toEqual([status]);
       expect(notes).toEqual(result.nodes);
@@ -441,7 +446,7 @@ describe('MigrationCancelKind', () => {
 
       const unread = setup();
       unread.cluster.readSlotMoves
-        .mockResolvedValueOnce({ report: report([]), nodes: [source] })
+        .mockResolvedValueOnce({ report: report([{ name: 'job-1' }]), nodes: [source] })
         .mockRejectedValue(new Error('down'));
       expect(await unread.kind.execute(migrationCancelAction(), unread.context)).toMatchObject({
         verified: false,
@@ -497,7 +502,10 @@ describe('MigrationCancelKind', () => {
 
     it('records that the command is going out before sending it', async () => {
       const { kind, cluster, notes, context } = setup();
-      cluster.readSlotMoves.mockResolvedValue({ report: report([]), nodes: [source] });
+      cluster.readSlotMoves.mockResolvedValue({
+        report: report([{ name: 'job-1' }]),
+        nodes: [source],
+      });
       let seenAtSend: ActionNodeResult[] = [];
       cluster.cancelSlotMigrations.mockImplementation(async () => {
         seenAtSend = [...notes];
@@ -514,10 +522,46 @@ describe('MigrationCancelKind', () => {
       expect(notes).toEqual(seenAtSend);
     });
 
+    it('reads the migrations after its note, so one that starts during the note stops the cancel', async () => {
+      const { kind, cluster } = setup();
+      let noted = false;
+      cluster.readSlotMoves.mockImplementation(async () => ({
+        report: report(noted ? [{ name: 'job-1' }, { name: 'job-late' }] : [{ name: 'job-1' }]),
+        nodes: [source],
+      }));
+      const result = await kind.execute(migrationCancelAction(), {
+        now: () => 7,
+        note: async () => {
+          noted = true;
+        },
+      });
+      expect(result.nodes[0]).toMatchObject({ status: 'not_sent' });
+      expect(cluster.cancelSlotMigrations).not.toHaveBeenCalled();
+    });
+
+    it('sends nothing when its job finished or moves again after the gate', async () => {
+      const finished = setup();
+      finished.cluster.readSlotMoves.mockResolvedValue({ report: report([]), nodes: [source] });
+      const gone = await finished.kind.execute(migrationCancelAction(), finished.context);
+      expect(gone.nodes[0]).toMatchObject({
+        status: 'not_sent',
+        message: 'The stuck migration is no longer running; nothing was sent.',
+      });
+      expect(finished.cluster.cancelSlotMigrations).not.toHaveBeenCalled();
+
+      const resumed = setup({ isSlotMigrationStuck: jest.fn().mockReturnValue(false) });
+      const moving = await resumed.kind.execute(migrationCancelAction(), resumed.context);
+      expect(moving.nodes[0]).toMatchObject({
+        status: 'not_sent',
+        message: 'The migration job-1 is making progress again; nothing was sent.',
+      });
+      expect(resumed.cluster.cancelSlotMigrations).not.toHaveBeenCalled();
+    });
+
     it('still sends when a new migration only imports into the node', async () => {
       const { kind, cluster, context } = setup();
       cluster.readSlotMoves.mockResolvedValue({
-        report: report([{ name: 'job-new', source: 'n3', target: 'n1' }]),
+        report: report([{ name: 'job-1' }, { name: 'job-new', source: 'n3', target: 'n1' }]),
         nodes: [source],
       });
       const result = await kind.execute(migrationCancelAction(), context);
@@ -573,7 +617,9 @@ describe('MigrationCancelKind', () => {
       const cluster = {
         stuckSlotMigrations: jest.fn().mockReturnValue([]),
         isSlotMigrationStuck: jest.fn().mockReturnValue(null),
-        readSlotMoves: jest.fn().mockResolvedValue({ report: report([]), nodes: [source] }),
+        readSlotMoves: jest
+          .fn()
+          .mockResolvedValue({ report: report([{ name: 'job-1' }]), nodes: [source] }),
         cancelSlotMigrations: jest
           .fn()
           .mockResolvedValue({ status: 'reply_error', message: 'NOPERM no' }),
@@ -617,7 +663,10 @@ describe('MigrationCancelKind', () => {
           .fn()
           .mockResolvedValue({ status: 'reply_error', message: 'NOPERM no' }),
       });
-      cluster.readSlotMoves.mockResolvedValue({ report: report([]), nodes: [source] });
+      cluster.readSlotMoves.mockResolvedValue({
+        report: report([{ name: 'job-1' }]),
+        nodes: [source],
+      });
       await kind.execute(migrationCancelAction(), context);
       const support = await kind.support('seed');
       expect(support.issues.map((issue) => issue.reason)).toEqual(['acl']);

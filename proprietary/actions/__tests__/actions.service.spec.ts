@@ -459,6 +459,26 @@ describe('ActionsService', () => {
       );
     });
 
+    it('links a finished revert whose link was never written instead of reverting twice', async () => {
+      const k = await kit();
+      revertible(k);
+      await k.storage.saveActionMode('seed', 'config_set', 'approve', 1);
+      const original = await finished(k);
+      const first = await k.service.revert('seed', original.id, adminRequest());
+      const revertId = first.status === 'reverting' ? first.revert.id : '';
+      await k.storage.transitionAction(revertId, ['approved'], { state: 'running', startedAt: 1 });
+      await k.storage.transitionAction(revertId, ['running'], { state: 'succeeded' });
+      expect((await k.storage.getAction(original.id))?.revertedBy).toBeNull();
+
+      expect(await k.service.revert('seed', original.id, adminRequest())).toEqual({
+        status: 'cannot_revert',
+        why: 'This action was already reverted.',
+      });
+      expect((await k.storage.getAction(original.id))?.revertedBy).toBe(revertId);
+      const open = await k.storage.listActions('seed', { states: ['proposed', 'approved'] });
+      expect(open.items).toEqual([]);
+    });
+
     it('leaves the original revertible when its revert sent nothing', async () => {
       const k = await kit();
       revertible(k);

@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   Body,
+  ForbiddenException,
   HttpException,
   Controller,
   Get,
@@ -32,6 +33,7 @@ import { LicenseGuard, RequiresFeature, Feature } from '@proprietary/licenses';
 import { ConnectionId, CONNECTION_ID_HEADER } from '@app/common/decorators';
 import { WORKSPACE_CONFIG, type WorkspaceConfig } from '@app/auth/workspace-config';
 import type { RequestWithActor } from '@app/auth/guards/actor.guard';
+import { READ_ONLY_MESSAGE } from '@app/auth/guards/mutation.guard';
 import { activityRecorded, markActivityRecorded } from '@app/activity/activity-actions';
 import { actionActor, type ActionRequest } from './action-actor';
 import { actionRefusal } from './action-http';
@@ -152,12 +154,20 @@ export class ActionsController {
     };
   }
 
+  // The global mutation guard is not registered in cloud mode, so the role is checked here
+  // too. An install without sign-in has no actor and keeps its anonymous workflow.
+  private requireAdmin(request: HttpRequest): void {
+    const actor = request.actor ?? null;
+    if (actor !== null && actor.role !== 'admin') throw new ForbiddenException(READ_ONLY_MESSAGE);
+  }
+
   private async recording<T>(
     request: HttpRequest,
     input: { action: string; connectionId: string; targetType: string; targetId: string },
     run: () => Promise<T>,
   ): Promise<T> {
     try {
+      this.requireAdmin(request);
       return await run();
     } catch (error) {
       if (!activityRecorded(request)) {

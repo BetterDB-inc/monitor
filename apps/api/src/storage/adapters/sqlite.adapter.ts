@@ -63,6 +63,8 @@ import {
   actionFromRow,
   actionRowCursor,
   actionsFromRows,
+  ACTION_UNREADABLE_MESSAGE,
+  unreadableOpenIds,
   actionNodesToLock,
   actionPageLimit,
   actionPatchColumns,
@@ -5476,10 +5478,27 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       )
       .all(...args, limit + 1) as Record<string, unknown>[];
     const page = rows.slice(0, limit);
+    this.endUnreadableActions(unreadableOpenIds(page));
     return {
       items: actionsFromRows(page),
       nextCursor: rows.length > limit ? actionRowCursor(page[page.length - 1]) : null,
     };
+  }
+
+  private endUnreadableActions(ids: readonly string[]): void {
+    const db = this.db;
+    if (!db || ids.length === 0) return;
+    const end = db.prepare(
+      `UPDATE actions SET state = 'failed', ended_at = COALESCE(ended_at, ?), message = ?
+       WHERE id = ? AND state IN ('proposed', 'approved', 'running')`,
+    );
+    const free = db.prepare('DELETE FROM placement_locks WHERE action_id = ?');
+    db.transaction(() => {
+      for (const id of ids) {
+        end.run(Date.now(), ACTION_UNREADABLE_MESSAGE, id);
+        free.run(id);
+      }
+    })();
   }
 
   async listOpenActions(): Promise<Action[]> {
@@ -5490,6 +5509,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
          ORDER BY created_at ASC, id ASC`,
       )
       .all() as Record<string, unknown>[];
+    this.endUnreadableActions(unreadableOpenIds(rows));
     return actionsFromRows(rows);
   }
 

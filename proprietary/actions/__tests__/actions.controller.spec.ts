@@ -213,6 +213,29 @@ describe('ActionsController', () => {
       });
     });
 
+    it('refuses a member on every write itself, since cloud mode has no mutation guard', async () => {
+      const controller = new ActionsController(actions as unknown as ActionsService);
+      const member = { actor: actor('member'), ip: '' };
+      await expect(
+        controller.setMode('seed', 'migration_cancel', { mode: 'observe' }, member),
+      ).rejects.toMatchObject({ status: 403 });
+      await expect(controller.reject('seed', ID, {}, member)).rejects.toMatchObject({
+        status: 403,
+      });
+      expect(actions.setMode).not.toHaveBeenCalled();
+      expect(actions.reject).not.toHaveBeenCalled();
+      await controller.setMode(
+        'seed',
+        'migration_cancel',
+        { mode: 'observe' },
+        {
+          actor: null,
+          ip: '',
+        },
+      );
+      expect(actions.setMode).toHaveBeenCalledTimes(1);
+    });
+
     it('hides approver emails from members and blocks their writes', async () => {
       signedIn = actor('member');
       const read = await app.inject({

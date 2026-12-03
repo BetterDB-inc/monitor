@@ -96,6 +96,8 @@ Every approval, and every attempt to run an approved action, checks on fresh rea
 
 A check that can't be read counts as failed. An approved action that is still blocked 10 minutes after its approval ends **Blocked**; one whose checks pass runs, however long it waited. A proposal that nobody decides on within 7 days expires. A rejected proposal is not proposed again for 7 days, nor is a newer proposal that replaces it (for a stuck migration: the same node with any of the same jobs).
 
+Right before it sends a cancel, BetterDB reads the node's migrations once more and sends nothing if the stuck job finished, moves again, or the node became the source of another migration. Nothing is awaited between that read and the command.
+
 Before each command goes out, BetterDB records that it is sending it, so an instance that stops before the answer still leaves that node marked **maybe sent**. BetterDB never retries a command, and never runs two actions on the same node at once, across API instances that share a database. If an API instance stops in the middle of an action, another one finishes the record once the action has made no progress for 5 minutes, without sending anything. The action ends **Done** only when a command was recorded as sent and a fresh read shows the change in place: the stuck jobs are gone, or every node has the new value. Otherwise it ends **Failed**, including when the read fails or nothing was recorded as sent.
 
 ## Requirements
@@ -109,6 +111,8 @@ Before each command goes out, BetterDB records that it is sending it, so an inst
 | ACL | [`+cluster\|cancelslotmigrations`](minimum-acl.md#actions-cancel-a-stuck-slot-migration) | [`+config\|set`, `+config\|rewrite`](minimum-acl.md#actions-apply-a-recommended-config-change) |
 
 An approved action that has not started can be cancelled with **Cancel this action** on its card. It ends **Rejected**, and like a rejected proposal it is not proposed again for 7 days. An action that is already running cannot be cancelled.
+
+Changing a mode, approving, rejecting and reverting need an admin, in cloud workspaces as well. An install without sign-in keeps the anonymous workflow described above.
 
 A revert does not depend on the kind's mode: a change that already ran can be undone after the kind is lowered to Recommend or Observe. The other checks, such as the install flag, still apply to it.
 

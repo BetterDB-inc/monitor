@@ -62,6 +62,8 @@ import {
   actionFromRow,
   actionRowCursor,
   actionsFromRows,
+  ACTION_UNREADABLE_MESSAGE,
+  unreadableOpenIds,
   actionNodesToLock,
   actionPageLimit,
   actionPatchColumns,
@@ -5381,10 +5383,23 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       args,
     );
     const page = result.rows.slice(0, limit);
+    await this.endUnreadableActions(unreadableOpenIds(page));
     return {
       items: actionsFromRows(page),
       nextCursor: result.rows.length > limit ? actionRowCursor(page[page.length - 1]) : null,
     };
+  }
+
+  private async endUnreadableActions(ids: readonly string[]): Promise<void> {
+    if (!this.pool || ids.length === 0) return;
+    for (const id of ids) {
+      await this.pool.query(
+        `UPDATE actions SET state = 'failed', ended_at = COALESCE(ended_at, $1), message = $2
+         WHERE id = $3 AND state IN ('proposed', 'approved', 'running')`,
+        [Date.now(), ACTION_UNREADABLE_MESSAGE, id],
+      );
+      await this.pool.query('DELETE FROM placement_locks WHERE action_id = $1', [id]);
+    }
   }
 
   async listOpenActions(): Promise<Action[]> {
@@ -5393,6 +5408,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       `SELECT * FROM actions WHERE state IN ('proposed', 'approved', 'running')
        ORDER BY created_at ASC, id ASC`,
     );
+    await this.endUnreadableActions(unreadableOpenIds(result.rows));
     return actionsFromRows(result.rows);
   }
 

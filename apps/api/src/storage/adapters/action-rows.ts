@@ -156,6 +156,23 @@ export function actionsFromRows(rows: readonly Record<string, unknown>[]): Actio
   });
 }
 
+export const ACTION_UNREADABLE_MESSAGE =
+  'The stored data of this action could not be read, so it was ended.';
+
+// The rows a list could not read that are still open. Left open they would keep their node
+// locks and their finding for good, since nothing that lists actions would ever see them.
+export function unreadableOpenIds(rows: readonly Record<string, unknown>[]): string[] {
+  return rows.flatMap((row) => {
+    if (!isActionOpen(String(row.state) as ActionState)) return [];
+    try {
+      actionFromRow(row);
+      return [];
+    } catch {
+      return [String(row.id)];
+    }
+  });
+}
+
 export function actionRowCursor(row: Record<string, unknown>): string {
   return actionCursor({ createdAt: Number(row.created_at), id: String(row.id) });
 }
