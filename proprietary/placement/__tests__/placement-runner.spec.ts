@@ -572,6 +572,23 @@ describe('PlacementRunner', () => {
     });
   });
 
+  it('refuses a run by hand in Auto while another Auto action of the cluster is open, on other nodes', async () => {
+    const otherPlan = plan('src2', ['t3']);
+    await store.createPlacementAction(
+      autoActionOf('auto-1', otherPlan, now),
+      stepsOf('auto-1', otherPlan, (each) => each.keyCount * 10),
+    );
+
+    const result = await runner().run('seed-a', 'src', confirmed(), ACTOR, {
+      ...POLICY,
+      mode: 'auto',
+    });
+
+    expect(result).toEqual({ status: 'open_action', actionId: 'auto-1', state: 'approved' });
+    expect(port.sends).toEqual([]);
+    expect((await store.listOpenPlacementActions()).map((each) => each.id)).toEqual(['auto-1']);
+  });
+
   describe('with one migration left in the hour', () => {
     const tight = {
       ...POLICY,

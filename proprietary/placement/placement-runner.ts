@@ -1080,11 +1080,13 @@ export class PlacementRunner implements SlotMoveFollower {
         anomalyEventIds: [],
         message: null,
       };
+      const auto = policy.mode === 'auto';
       const stored = await this.store.createPlacementActionIfNoneOpen(
         { ...action, approvedAt: this.now() },
         steps,
+        { oneAutoPerConnection: auto },
       );
-      if (!stored) return await this.openActionOf(seedId, plan.sourceShardId);
+      if (!stored) return await this.openActionOf(seedId, plan.sourceShardId, auto);
       const created = this.remember({ action: stored, steps });
       return await this.launch(created, actor, connectionId, prepared, policy.settings);
     } finally {
@@ -1092,10 +1094,19 @@ export class PlacementRunner implements SlotMoveFollower {
     }
   }
 
-  private async openActionOf(seedId: string, sourceShardId: string): Promise<RebalanceRunResult> {
-    const open = (await this.store.listOpenPlacementActions()).find(
-      (each) => each.connectionId === seedId && each.sourceShardId === sourceShardId,
+  private async openActionOf(
+    seedId: string,
+    sourceShardId: string,
+    auto = false,
+  ): Promise<RebalanceRunResult> {
+    const cluster = (await this.store.listOpenPlacementActions()).filter(
+      (each) => each.connectionId === seedId,
     );
+    const open =
+      cluster.find((each) => each.sourceShardId === sourceShardId) ??
+      (auto
+        ? cluster.find((each) => each.modeAtCreation === 'auto' && each.kind !== 'rollback')
+        : undefined);
     return open
       ? { status: 'open_action', actionId: open.id, state: open.state }
       : { status: 'blocked', blockedBy: 'migration_running' };
