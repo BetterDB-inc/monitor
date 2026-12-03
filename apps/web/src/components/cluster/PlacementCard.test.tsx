@@ -44,6 +44,7 @@ vi.mock('../anomalies/RebalanceSuggestion', () => ({
 
 import { ApiError } from '../../api/client';
 import { PlacementCard } from './PlacementCard';
+import { clockTime } from './PlacementActions';
 
 const ALL_MODES: PlacementMode[] = ['observe', 'recommend', 'approve', 'auto'];
 
@@ -67,7 +68,7 @@ function support(issues: PlacementSupportIssue[]): PlacementStatus['support'] {
     observe: [],
     recommend: RUN_BLOCKERS.slice(0, 5),
     approve: RUN_BLOCKERS,
-    auto: [...RUN_BLOCKERS, 'no_sign_in'],
+    auto: [...RUN_BLOCKERS, 'no_sign_in', 'tier', 'auto_flag_off'],
   };
   const modes = Object.fromEntries(
     ALL_MODES.map((mode) => {
@@ -144,6 +145,7 @@ function balance(overrides: Partial<PlacementBalance> = {}): PlacementBalance {
 function status(overrides: Partial<PlacementStatus> = {}): PlacementStatus {
   return {
     connectionId: 'conn-1',
+    connectionName: 'prod east',
     mode: 'recommend',
     effectiveMode: 'recommend',
     selectableModes: ['observe', 'recommend'],
@@ -153,6 +155,7 @@ function status(overrides: Partial<PlacementStatus> = {}): PlacementStatus {
     policyVersion: 3,
     policyInvalid: null,
     pausedAt: null,
+    autoOptIn: null,
     recommendations: [],
     ...overrides,
   };
@@ -198,7 +201,89 @@ describe('PlacementCard', () => {
     expect(modeButton(region, 'Observe')).toBeEnabled();
     expect(modeButton(region, 'Approve')).toBeDisabled();
     expect(modeButton(region, 'Auto')).toBeDisabled();
-    expect(region).toHaveTextContent('Auto comes in a later release.');
+    expect(region).not.toHaveTextContent('later release');
+  });
+
+  describe('Auto', () => {
+    const autoReady = (overrides: Partial<PlacementStatus> = {}) =>
+      status({
+        support: support([]),
+        selectableModes: ['observe', 'recommend', 'approve', 'auto'],
+        ...overrides,
+      });
+
+    it('opens the Auto dialog with the policy rules and Auto\'s budgets', async () => {
+      await show(autoReady());
+
+      fireEvent.click(modeButton(await card(), 'Auto'));
+
+      const dialog = await screen.findByRole('dialog', { name: 'Turn on Auto' });
+      const rules = within(dialog).getByRole('list', { name: 'Auto rules' });
+      expect(rules).toHaveTextContent('At most 2 moves an hour.');
+      expect(rules).toHaveTextContent('At most 1.00 GB moved an hour.');
+      expect(rules).toHaveTextContent('Runs at any time: no maintenance windows set.');
+      expect(setMode).not.toHaveBeenCalled();
+    });
+
+    it('enables Turn on Auto only when the typed name matches the connection', async () => {
+      setMode.mockResolvedValue(autoReady({ mode: 'auto', effectiveMode: 'auto' }));
+      await show(autoReady());
+      fireEvent.click(modeButton(await card(), 'Auto'));
+      const dialog = await screen.findByRole('dialog', { name: 'Turn on Auto' });
+      const name = within(dialog).getByLabelText('Type prod east to confirm');
+      const turnOn = within(dialog).getByRole('button', { name: 'Turn on Auto' });
+
+      expect(turnOn).toBeDisabled();
+      fireEvent.change(name, { target: { value: 'Prod east' } });
+      expect(turnOn).toBeDisabled();
+      fireEvent.change(name, { target: { value: 'prod east' } });
+      expect(turnOn).toBeEnabled();
+      fireEvent.click(turnOn);
+
+      await waitFor(() => expect(setMode).toHaveBeenCalledWith('conn-1', 'auto', 'prod east'));
+    });
+
+    it('shows who turned on Auto and when', async () => {
+      const at = new Date(2026, 11, 3, 9, 5).getTime();
+      await show(
+        autoReady({
+          mode: 'auto',
+          effectiveMode: 'auto',
+          autoOptIn: { userId: 'u1', email: 'u1@x', at, policyVersion: 3, host: 'h', port: 1 },
+        }),
+      );
+
+      expect(await card()).toHaveTextContent(`Auto turned on by u1@x at ${clockTime(at)}.`);
+    });
+
+    it('names no one to a member, who sees no email', async () => {
+      await show(
+        autoReady({
+          mode: 'auto',
+          effectiveMode: 'auto',
+          autoOptIn: { userId: 'u1', email: null, at: 1, policyVersion: 3, host: 'h', port: 1 },
+        }),
+      );
+
+      expect(await card()).toHaveTextContent('Auto turned on by an admin at');
+    });
+
+    it.each([
+      ['tier', 'Auto needs an Enterprise licence.'],
+      ['auto_flag_off', 'Auto is off on this install (BETTERDB_PLACEMENT_AUTO).'],
+      ['no_sign_in', 'Auto needs a signed-in admin; this install runs without sign-in.'],
+    ] as const)('explains why Auto is unavailable: %s', async (reason, detail) => {
+      await show(
+        status({
+          support: support([{ reason, detail }]),
+          selectableModes: ['observe', 'recommend', 'approve'],
+        }),
+      );
+
+      const region = await card();
+      expect(modeButton(region, 'Auto')).toBeDisabled();
+      expect(region).toHaveTextContent(`Auto is unavailable: ${detail}`);
+    });
   });
 
   it('offers Approve when the cluster can run it', async () => {

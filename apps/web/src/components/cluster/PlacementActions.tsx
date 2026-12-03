@@ -4,6 +4,7 @@ import {
   PLACEMENT_PING_TIMEOUT_MS,
   PLACEMENT_PROPOSAL_ENDED,
   PLACEMENT_PROPOSAL_TTL_MS,
+  autoBudgetOf,
   placementRollbackRefusal,
   placementVerdictOf,
 } from '@betterdb/shared';
@@ -227,16 +228,33 @@ function latencyRule(abortLatencyMs: number): string {
   return `${rule} ${abortLatencyMs} ms.`;
 }
 
+function budgetRules(moves: number, bytes: number): string[] {
+  return [
+    `At most ${moves} move${moves === 1 ? '' : 's'} an hour.`,
+    `At most ${formatBytes(bytes)} moved an hour.`,
+  ];
+}
+
 function policyRules(settings: PlacementSettings): string[] {
-  const moves = settings.maxMigrationsPerHour;
   return [
     `Aims to bring the hot shard under ${formatRatio(settings.resolveRatio)} the median.`,
-    `At most ${moves} move${moves === 1 ? '' : 's'} an hour.`,
-    `At most ${formatBytes(settings.maxBytesPerHour)} moved an hour.`,
+    ...budgetRules(settings.maxMigrationsPerHour, settings.maxBytesPerHour),
     latencyRule(settings.abortLatencyMs),
     settings.maintenanceWindows.length === 0
       ? 'No maintenance windows.'
       : `Maintenance windows: ${settings.maintenanceWindows.map(windowText).join('; ')}. Outside them an approval still runs, with a warning.`,
+  ];
+}
+
+export function autoRules(settings: PlacementSettings): string[] {
+  const budget = autoBudgetOf(settings);
+  return [
+    `Aims to bring the hot shard under ${formatRatio(settings.resolveRatio)} the median.`,
+    ...budgetRules(budget.maxMigrationsPerHour, budget.maxBytesPerHour),
+    latencyRule(settings.abortLatencyMs),
+    settings.maintenanceWindows.length === 0
+      ? 'Runs at any time: no maintenance windows set.'
+      : `Runs only inside the maintenance windows: ${settings.maintenanceWindows.map(windowText).join('; ')}.`,
   ];
 }
 

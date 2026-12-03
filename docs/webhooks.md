@@ -89,6 +89,7 @@ Advanced monitoring events for anomaly detection and performance tracking:
 | `placement.action.started` | Slot move started | The first step of a slot move started from this monitor is sent |
 | `placement.action.completed` | Slot move verified | A finished slot move was measured: it helped, did not help as projected, could not be judged, or made things worse and was kept |
 | `placement.action.rolled_back` | Slot move rolled back | The rollback of a slot move ended, or the guard stopped a slot move |
+| `placement.mode.changed` | Placement mode changed | An admin changed the placement mode of a cluster |
 
 ### Enterprise Tier
 
@@ -821,6 +822,23 @@ Fires when a rollback ends and when the guard stops a slot move. `actionId` is t
   ],
   "slots": 10,
   "message": "Rolled back the slot move off 10.0.0.1:6379.",
+  "timestamp": 1735691100000,
+  "instance": { "host": "valkey.example.com", "port": 6379 }
+}
+```
+
+#### placement.mode.changed (Pro)
+
+Fires when the stored [placement mode](./anomaly-detection.md#placement-modes) of a cluster changes. Saving the mode it already has sends nothing. `from` and `to` are the modes, and `reason` is `admin` for a change an admin made. `actor` says who made it: `via` is `session`, `token`, `cli`, `system` or `anonymous`, with the `userId` (`anonymous` without sign-in) and the `email`, `null` when none is known. `detail` is `null` for a change an admin made.
+
+```json
+{
+  "metricType": "placement_mode",
+  "from": "approve",
+  "to": "auto",
+  "reason": "admin",
+  "actor": { "via": "session", "userId": "2f6c1a9e-3b7d-4e8f-9a0b-1c2d3e4f5a6b", "email": "ops@example.com" },
+  "detail": null,
   "timestamp": 1735691100000,
   "instance": { "host": "valkey.example.com", "port": 6379 }
 }

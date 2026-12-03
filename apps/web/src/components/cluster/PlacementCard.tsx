@@ -16,7 +16,16 @@ import type { RebalanceExecutionBlocker } from '../../types/anomaly';
 import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '../ui/card';
-import { PlacementActions, clockTime } from './PlacementActions';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '../ui/dialog';
+import { Input } from '../ui/input';
+import { PlacementActions, autoRules, clockTime } from './PlacementActions';
 import { PlacementPolicyDrawer } from './PlacementPolicyDrawer';
 
 const MODE_LABELS: Record<PlacementMode, string> = {
@@ -32,8 +41,6 @@ const MODE_HINTS: Record<PlacementMode, string> = {
   approve: 'Runs a proposed move after an admin approves it.',
   auto: 'Runs moves without approval when every policy rule allows it.',
 };
-
-const LATER: readonly PlacementMode[] = ['auto'];
 
 function highestSupported(status: PlacementStatus): PlacementMode {
   return (
@@ -64,7 +71,7 @@ function ModeSelector({
               variant={current ? 'default' : 'outline'}
               aria-pressed={current}
               title={MODE_HINTS[mode]}
-              disabled={!canMutate || saving || (!current && !selectable) || LATER.includes(mode)}
+              disabled={!canMutate || saving || (!current && !selectable)}
               onClick={() => {
                 if (!current) onSelect(mode);
               }}
@@ -75,8 +82,76 @@ function ModeSelector({
         })}
       </div>
       <p className="text-muted-foreground">{MODE_HINTS[status.mode]}</p>
-      <p className="text-muted-foreground">Auto comes in a later release.</p>
+      <AutoState status={status} />
     </div>
+  );
+}
+
+function AutoState({ status }: { status: PlacementStatus }) {
+  const optIn = status.autoOptIn;
+  if (status.mode === 'auto' && optIn) {
+    return (
+      <p className="text-muted-foreground">
+        {`Auto turned on by ${optIn.email ?? 'an admin'} at ${clockTime(optIn.at)}.`}
+      </p>
+    );
+  }
+  const auto = status.support.modes.auto;
+  if (auto.available) return null;
+  const issue = status.support.issues.find((each) => each.reason === auto.blockedBy);
+  if (!issue) return null;
+  return <p className="text-muted-foreground">{`Auto is unavailable: ${issue.detail}`}</p>;
+}
+
+function AutoDialog({
+  status,
+  saving,
+  onClose,
+  onConfirm,
+}: {
+  status: PlacementStatus;
+  saving: boolean;
+  onClose: () => void;
+  onConfirm: (confirmName: string) => void;
+}) {
+  const [typed, setTyped] = useState('');
+  const label = `Type ${status.connectionName} to confirm`;
+  return (
+    <Dialog open onOpenChange={(next) => !saving && !next && onClose()}>
+      <DialogContent className="sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>Turn on Auto</DialogTitle>
+          <DialogDescription>
+            Auto runs slot moves without approval when every rule below allows it.
+          </DialogDescription>
+        </DialogHeader>
+        <ul aria-label="Auto rules" className="list-disc pl-5 text-sm text-muted-foreground">
+          {autoRules(status.settings).map((rule) => (
+            <li key={rule}>{rule}</li>
+          ))}
+        </ul>
+        <label className="space-y-1 text-sm">
+          <span>{label}</span>
+          <Input
+            aria-label={label}
+            autoComplete="off"
+            value={typed}
+            onChange={(event) => setTyped(event.target.value)}
+          />
+        </label>
+        <DialogFooter>
+          <Button variant="outline" disabled={saving} onClick={onClose}>
+            Keep it off
+          </Button>
+          <Button
+            disabled={saving || typed !== status.connectionName}
+            onClick={() => onConfirm(typed)}
+          >
+            Turn on Auto
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -291,6 +366,7 @@ function ClusterPlacementCard({ connectionId }: { connectionId: string | undefin
     usePlacement(connectionId);
   const canMutate = useCanMutate();
   const [policyOpen, setPolicyOpen] = useState(false);
+  const [autoOpen, setAutoOpen] = useState(false);
   if (!licensed || !connectionId) return null;
   return (
     <>
@@ -312,7 +388,22 @@ function ClusterPlacementCard({ connectionId }: { connectionId: string | undefin
           )}
           {status && (
             <>
-              <ModeSelector status={status} saving={saving} onSelect={setMode} />
+              <ModeSelector
+                status={status}
+                saving={saving}
+                onSelect={(mode) => (mode === 'auto' ? setAutoOpen(true) : setMode(mode))}
+              />
+              {autoOpen && (
+                <AutoDialog
+                  status={status}
+                  saving={saving}
+                  onClose={() => setAutoOpen(false)}
+                  onConfirm={(confirmName) => {
+                    setMode('auto', confirmName);
+                    setAutoOpen(false);
+                  }}
+                />
+              )}
               {modeError && (
                 <p role="alert" className="text-destructive">
                   {modeError.message}

@@ -98,8 +98,11 @@ export function usePlacement(connectionId: string | undefined, enabled = true) {
     reset,
     isPending,
     error: modeError,
-  } = useMutation<PlacementStatus, Error, PlacementMode>({
-    mutationFn: (mode) => placementApi.setMode(connectionId as string, mode),
+  } = useMutation<PlacementStatus, Error, { mode: PlacementMode; confirmName?: string }>({
+    mutationFn: ({ mode, confirmName }) =>
+      confirmName === undefined
+        ? placementApi.setMode(connectionId as string, mode)
+        : placementApi.setMode(connectionId as string, mode, confirmName),
     onSuccess: async (status) => {
       await queryClient.cancelQueries({ queryKey: placementQueryKey(connectionId) });
       queryClient.setQueryData(placementQueryKey(connectionId), status);
@@ -133,8 +136,8 @@ export function usePlacement(connectionId: string | undefined, enabled = true) {
     licensed,
     status: enabled && licensed && connectionId ? (data ?? undefined) : undefined,
     error,
-    setMode: (mode: PlacementMode) => {
-      if (connectionId) mutate(mode);
+    setMode: (mode: PlacementMode, confirmName?: string) => {
+      if (connectionId) mutate({ mode, confirmName });
     },
     saving: isPending,
     modeError,

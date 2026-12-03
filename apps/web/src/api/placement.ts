@@ -35,11 +35,11 @@ export const placementApi = {
       signal,
       headers: { 'x-connection-id': connectionId },
     }),
-  setMode: (connectionId: string, mode: PlacementMode) =>
+  setMode: (connectionId: string, mode: PlacementMode, confirmName?: string) =>
     fetchApi<PlacementStatus>('/anomaly/placement/mode', {
       method: 'PUT',
       headers: { 'x-connection-id': connectionId },
-      body: JSON.stringify({ mode }),
+      body: JSON.stringify(confirmName === undefined ? { mode } : { mode, confirmName }),
     }),
   setPolicy: (connectionId: string, policy: PlacementSettings, version: number) =>
     fetchApi<PlacementPolicySaved>('/anomaly/placement/policy', {
