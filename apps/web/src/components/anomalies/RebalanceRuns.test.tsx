@@ -16,7 +16,8 @@ vi.mock('../../api/metrics', async (importOriginal) => {
 vi.mock('../../hooks/useCanMutate', () => ({ useCanMutate: canMutate }));
 
 import { ApiError } from '../../api/client';
-import { RebalanceRuns, runsPollMs } from './RebalanceRuns';
+import { RebalanceRuns } from './RebalanceRuns';
+import { runsPollMs } from './anomaly-display';
 
 const SOURCE = '3f2a9c1e77aa5d0c9b1e4f6a8c2d0e1f3a5b7c9d';
 const TARGET = '9c4e1b7a2d5f8036a1c3e5f7092b4d6f8a0c2e4b';

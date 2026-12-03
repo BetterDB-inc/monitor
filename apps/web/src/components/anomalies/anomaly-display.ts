@@ -12,7 +12,7 @@ import {
   HardDrive,
   AlertOctagon,
 } from 'lucide-react';
-import type { RebalanceExecutionBlocker } from '../../types/anomaly';
+import type { RebalanceExecutionBlocker, RebalanceRun } from '../../types/anomaly';
 
 export const shortShardId = (shardId: string) => shardId.substring(0, 8);
 
@@ -20,6 +20,20 @@ export const formatRatio = (value: number) => `${Number(value.toFixed(2))}x`;
 
 export const slotRangeLabels = (ranges: ReadonlyArray<readonly [number, number]>) =>
   ranges.map(([start, end]) => (start === end ? `${start}` : `${start}-${end}`));
+
+const RUNNING_POLL_MS = 5000;
+const IDLE_POLL_MS = 30000;
+
+export function runsPollMs(runs: readonly RebalanceRun[]): number {
+  return runs.some(
+    (run) =>
+      run.state === 'running' ||
+      run.state === 'rolling_back' ||
+      (run.state === 'succeeded' && !run.verdict && !run.outcome && !run.outcomeUnavailable),
+  )
+    ? RUNNING_POLL_MS
+    : IDLE_POLL_MS;
+}
 
 export const SEVERITY_CONFIG = {
   critical: {
