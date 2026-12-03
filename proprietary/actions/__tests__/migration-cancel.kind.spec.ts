@@ -395,6 +395,45 @@ describe('MigrationCancelKind', () => {
       expect(isStuckSlotMigration(unseen.watch, 'job-other')).toBeNull();
     });
 
+    it('does not call a job stuck on the word of an event from before a restart', async () => {
+      const { judgeSlotMigrations, isStuckSlotMigration, withAdoptedSlotMigrations } =
+        await import('../../anomaly-detection/slot-migration-detector');
+      const view = (lastUpdateAt: number) => ({
+        slot: 0,
+        slotRange: '0-99',
+        sourceNodeId: 'n1',
+        sourceAddress: '10.0.0.1:6379',
+        targetNodeId: 'n2',
+        targetAddress: '10.0.0.2:6379',
+        state: 'migrating' as const,
+        phase: 'streaming',
+        lastUpdateAt,
+        jobName: 'job-x',
+      });
+      const read = (lastUpdateAt: number) => ({
+        migrations: [view(lastUpdateAt)],
+        complete: true,
+        failed: [],
+        finishedJobs: [],
+        jobViews: [view(lastUpdateAt)],
+        readNodeIds: ['n1', 'n2'],
+        jobsReadNodeIds: ['n1', 'n2'],
+        markersComplete: true,
+        ownNodeOnly: false,
+      });
+      const restarted = withAdoptedSlotMigrations(undefined, ['stuck:job:job-x']);
+      expect(isStuckSlotMigration(restarted, 'job-x')).toBeNull();
+
+      const first = judgeSlotMigrations(restarted, read(5), 1_000);
+      expect(isStuckSlotMigration(first.watch, 'job-x')).toBeNull();
+
+      const stillQuiet = judgeSlotMigrations(first.watch, read(5), 2_000);
+      expect(isStuckSlotMigration(stillQuiet.watch, 'job-x')).toBe(true);
+
+      const resumed = judgeSlotMigrations(first.watch, read(6), 2_000);
+      expect(isStuckSlotMigration(resumed.watch, 'job-x')).toBe(false);
+    });
+
     it('passes when only its own jobs run on the source', async () => {
       const { kind } = setup({
         readSlotMoves: jest

@@ -63,6 +63,9 @@ interface WatchedMove {
   targetNodeId: string;
   listedAt: number;
   stuckBefore: boolean;
+  // Held as stuck only because an event stored before a restart says so: this process has
+  // read the move once and cannot yet tell whether it moved in the meantime.
+  inherited?: boolean;
 }
 
 export interface SlotMigrationWatch {
@@ -356,6 +359,7 @@ export function judgeSlotMigrations(
       targetNodeId: move.targetNodeId,
       listedAt: now,
       stuckBefore,
+      ...(stuckBefore && !isStuck && known === undefined && adopted ? { inherited: true } : {}),
     });
     const { id, views: _views, ...shown } = move;
     running.push({ kind: 'running', signature: `running:${id}`, ...shown });
@@ -445,10 +449,13 @@ function oneLine(text: string): string {
   return flat.length > MAX_REASON_LENGTH ? `${flat.slice(0, MAX_REASON_LENGTH)}...` : flat;
 }
 
+// Whether this process has itself seen the job stuck. A job only adopted from an event stored
+// before a restart is unknown, not stuck: it may have moved again while nothing was watching,
+// and that shows only once two reads here can be compared.
 export function isStuckSlotMigration(watch: SlotMigrationWatch, jobName: string): boolean | null {
-  if (watch.adopted.has(`stuck:${JOB_MOVE}${jobName}`)) return true;
   const move = watch.moves.get(`${JOB_MOVE}${jobName}`);
-  return move ? move.stuckBefore : null;
+  if (!move || move.inherited) return null;
+  return move.stuckBefore;
 }
 
 export function stillStuckSlotMigrations(
