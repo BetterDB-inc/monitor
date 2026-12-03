@@ -188,6 +188,18 @@ function CancelRun({ run, connectionId }: { run: RebalanceRun; connectionId: str
   );
 }
 
+export function runsPollMs(runs: readonly RebalanceRun[]): number {
+  return runs.some(
+    (run) =>
+      run.state === 'running' ||
+      run.state === 'rolling_back' ||
+      run.rollback === 'running' ||
+      (run.state === 'succeeded' && !run.verdict && !run.outcome && !run.outcomeUnavailable),
+  )
+    ? RUNNING_POLL_MS
+    : IDLE_POLL_MS;
+}
+
 interface Props {
   connectionId: string | undefined;
 }
@@ -196,15 +208,7 @@ export function RebalanceRuns({ connectionId }: Props) {
   const canMutate = useCanMutate();
   const { data: runs, error } = usePolling<RebalanceRun[]>({
     fetcher: () => metricsApi.getRebalanceRuns(),
-    interval: (data) =>
-      data?.some(
-        (run) =>
-          run.state === 'running' ||
-          run.state === 'rolling_back' ||
-          (run.state === 'succeeded' && !run.outcome && !run.outcomeUnavailable),
-      )
-        ? RUNNING_POLL_MS
-        : IDLE_POLL_MS,
+    interval: (data) => runsPollMs(data ?? []),
     enabled: !!connectionId,
     queryKey: ['slot-rebalance-runs', connectionId],
   });
