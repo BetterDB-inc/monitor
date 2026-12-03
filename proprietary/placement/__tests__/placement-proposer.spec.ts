@@ -92,6 +92,7 @@ function setup() {
     ['t2', over('under')],
   ]);
   const budget = { jobsUsed: 0, bytesUsed: 0 };
+  const budgetReads = { count: 0 };
   const policy: PlacementProposalPolicy = {
     mode: 'approve',
     settings: defaultPlacementSettings(),
@@ -130,7 +131,10 @@ function setup() {
       return churn;
     },
     policyOf: async () => policy,
-    budgetOf: async () => budget,
+    budgetOf: async () => {
+      budgetReads.count += 1;
+      return budget;
+    },
     bytesPerKeyOf: async () => bytesPerKey,
     knows: () => true,
     expire: (actionId, message) => runner.expireProposal(actionId, message),
@@ -164,6 +168,7 @@ function setup() {
     plans,
     triggers,
     budget,
+    budgetReads,
     policy,
     proposed,
     launched,
@@ -550,6 +555,152 @@ describe('PlacementProposer', () => {
 
       expect([...t.launched.map(({ action }) => action.id), ...otherLaunched]).toHaveLength(1);
       expect(await stored(t)).toHaveLength(1);
+    });
+
+    it('says Auto holds a plan while a shard of it warms up, and until when', async () => {
+      const t = auto();
+      const read = t.triggers.get('t1');
+      if (!read) throw new Error('no trigger read for t1');
+      t.triggers.set('t1', { ...read, autoWarmUntil: START + 5 * MINUTE });
+
+      await t.proposer.proposeFor('seed');
+
+      expect(t.proposer.autoHoldOf('seed', 'src')).toEqual({
+        reason: 'warming',
+        detail: 'Auto waits until t1 has been measured for a whole sustainMinutes.',
+        until: START + 5 * MINUTE,
+        at: START,
+      });
+    });
+
+    it('says Auto holds a plan while a shard of it has no trigger read', async () => {
+      const t = auto();
+      t.triggers.delete('t2');
+
+      await t.proposer.proposeFor('seed');
+
+      expect(t.proposer.autoHoldOf('seed', 'src')).toMatchObject({
+        reason: 'warming',
+        detail: 'Auto waits until t2 has been measured for a whole sustainMinutes.',
+        until: null,
+      });
+    });
+
+    it('checks the warm-up of the targets left once the plan is sized to the budget', async () => {
+      const t = auto();
+      t.setSettings({ maxMigrationsPerHour: 3 });
+      const read = t.triggers.get('t2');
+      if (!read) throw new Error('no trigger read for t2');
+      t.triggers.set('t2', { ...read, autoWarmUntil: START + 5 * MINUTE });
+
+      await t.proposer.proposeFor('seed');
+
+      expect(await stored(t)).toEqual([['p1', 'approved', 1]]);
+    });
+
+    it('says Auto holds a plan the gate blocks, with the blockers', async () => {
+      const t = auto();
+      t.autoGate.blockers = [
+        { kind: 'coverage', scope: 'target', nodeId: 't1', detail: 'Node t1 is not collected.' },
+      ];
+
+      await t.proposer.proposeFor('seed');
+
+      expect(t.proposer.autoHoldOf('seed', 'src')).toEqual({
+        reason: 'gate',
+        detail: 'Node t1 is not collected.',
+        until: null,
+        at: START,
+      });
+    });
+
+    it('stops at a cluster-wide blocker and holds every plan of the pass with it', async () => {
+      const t = auto();
+      t.plans.set('seed', [plan('src'), plan('src2', ['t3', 't4'])]);
+      t.triggers.set('src2', over());
+      t.triggers.set('t3', over('under'));
+      t.triggers.set('t4', over('under'));
+      t.autoGate.blockers = [
+        { kind: 'outside_window', scope: 'cluster', detail: 'Outside every maintenance window.' },
+      ];
+
+      await t.proposer.proposeFor('seed');
+
+      expect(t.autoGate.plans.map((gated) => gated.sourceShardId)).toEqual(['src']);
+      expect(t.proposer.autoHoldOf('seed', 'src2')).toMatchObject({
+        reason: 'gate',
+        detail: 'Outside every maintenance window.',
+      });
+    });
+
+    it('reads the hourly budget once per Auto pass', async () => {
+      const t = auto();
+      t.plans.set('seed', [plan('src'), plan('src2', ['t3', 't4'])]);
+      t.triggers.set('src2', over());
+      t.triggers.set('t3', over('under'));
+      t.triggers.set('t4', over('under'));
+      t.autoGate.blockers = [
+        { kind: 'coverage', scope: 'target', nodeId: 't1', detail: 'Node t1 is not collected.' },
+      ];
+
+      await t.proposer.proposeFor('seed');
+
+      expect(t.budgetReads.count).toBe(1);
+    });
+
+    it('says Auto holds a plan while another action of the cluster is open', async () => {
+      const t = auto();
+      await t.proposer.proposeFor('seed');
+      t.plans.set('seed', [plan('src'), plan('src2', ['t3', 't4'])]);
+      t.triggers.set('src2', over());
+      t.triggers.set('t3', over('under'));
+      t.triggers.set('t4', over('under'));
+
+      t.advance(30_000);
+      await t.proposer.proposeFor('seed');
+
+      expect(t.proposer.autoHoldOf('seed', 'src2')).toMatchObject({
+        reason: 'busy',
+        detail: 'Auto starts nothing while another action of the cluster is open.',
+      });
+    });
+
+    it('says Auto holds the other plans of a pass in which it started one', async () => {
+      const t = auto();
+      t.plans.set('seed', [plan('src'), plan('src2', ['t3', 't4'])]);
+      t.triggers.set('src2', over());
+      t.triggers.set('t3', over('under'));
+      t.triggers.set('t4', over('under'));
+
+      await t.proposer.proposeFor('seed');
+
+      expect(t.proposer.autoHoldOf('seed', 'src')).toBeNull();
+      expect(t.proposer.autoHoldOf('seed', 'src2')).toMatchObject({ reason: 'busy' });
+    });
+
+    it.each([
+      ['no budget is left', 'no_room'],
+      ['the shards moved slots lately', 'churn'],
+    ] as const)('says Auto holds a plan when %s', async (_when, reason) => {
+      const t = auto();
+      if (reason === 'no_room') t.budget.jobsUsed = 4;
+      else t.churn.cooldown = 1;
+
+      await t.proposer.proposeFor('seed');
+
+      expect(t.proposer.autoHoldOf('seed', 'src')).toMatchObject({ reason });
+    });
+
+    it('forgets the Auto holds of a cluster that left Auto', async () => {
+      const t = auto();
+      t.autoGate.blockers = [{ kind: 'coverage', scope: 'cluster', detail: 'Not collected.' }];
+      await t.proposer.proposeFor('seed');
+      t.setMode('approve');
+
+      t.advance(30_000);
+      await t.proposer.proposeFor('seed');
+
+      expect(t.proposer.autoHoldOf('seed', 'src')).toBeNull();
     });
 
     it('proposes nothing for a cluster stored in Auto while only Approve is available', async () => {

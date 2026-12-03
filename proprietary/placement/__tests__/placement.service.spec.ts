@@ -318,6 +318,7 @@ describe('PlacementService', () => {
           warnings: [],
         },
         execution: { available: false, blockedBy: 'plan_outdated' },
+        autoHold: null,
       },
     ]);
     expect(anomaly.placementPlans).toHaveBeenCalledWith('seed');
@@ -3884,6 +3885,44 @@ describe('PlacementService in Approve mode', () => {
 
       expect(await t.storage.listOpenPlacementActions()).toEqual([]);
       expect(t.runner.launchApproved).not.toHaveBeenCalled();
+    });
+
+    it('says in the status why Auto holds a plan', async () => {
+      const t = await automatic();
+      await outsideEveryWindow(t);
+      await warm(t);
+
+      await tickOf(t)();
+
+      const [shown] = (await t.service.getStatus('seed')).recommendations;
+      expect(shown.autoHold).toMatchObject({
+        reason: 'gate',
+        detail: expect.stringContaining('maintenance window'),
+      });
+    });
+
+    it('shows no Auto hold on a plan while the cluster runs as Approve', async () => {
+      const t = await setup();
+      await t.service.setMode('seed', 'approve', admin, 'seed');
+      await warm(t as Awaited<ReturnType<typeof automatic>>);
+
+      await tickOf(t as Awaited<ReturnType<typeof automatic>>)();
+
+      const [shown] = (await t.service.getStatus('seed')).recommendations;
+      expect(shown.autoHold).toBeNull();
+    });
+
+    it('gates a shown plan with the Auto rules while the cluster runs in Auto', async () => {
+      const t = await automatic();
+      await outsideEveryWindow(t);
+      await warm(t);
+
+      const [shown] = (await t.service.getStatus('seed')).recommendations;
+
+      expect(shown.gate).toMatchObject({
+        allowed: false,
+        blockers: [expect.objectContaining({ kind: 'outside_window' })],
+      });
     });
 
     it('records placement.paused with the system actor and sends placement.mode.changed with reason foreign_job', async () => {

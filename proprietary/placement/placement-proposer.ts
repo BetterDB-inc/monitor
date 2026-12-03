@@ -4,6 +4,8 @@ import {
   autoBudgetOf,
   excludedPrimaryIds,
   type PlacementAction,
+  type PlacementAutoHold,
+  type PlacementAutoHoldReason,
   type PlacementGateResult,
   type PlacementMode,
   type PlacementPolicy,
@@ -190,7 +192,14 @@ function freesEnough(plan: RebalancePlan): boolean {
   return freed >= DEFAULT_REBALANCE_POLICY.headroomShare * sourceCpu - SLACK;
 }
 
+const AUTO_BUSY = 'Auto starts nothing while another action of the cluster is open.';
+const AUTO_NO_ROOM =
+  'No part of this plan that helps fits in what is left of the half of the hourly budget that Auto may use, or the key sizes of its source could not be read.';
+const AUTO_CHURN =
+  'A shard of this plan moved slots too recently for another move (cooldown or no-return rule).';
+
 export class PlacementProposer {
+  private readonly autoHolds = new Map<string, Map<string, PlacementAutoHold>>();
   private readonly store: PlacementProposerStore;
   private readonly now: () => number;
   private readonly newId: () => string;
@@ -274,8 +283,10 @@ export class PlacementProposer {
       (stored === 'auto' && policy.mode !== 'auto') ||
       policy.paused ||
       (policy.invalid && !policy.invalid.exclusionsReadable)
-    )
+    ) {
+      this.autoHolds.delete(seedId);
       return;
+    }
     const eligible = this.deps
       .plansOf(seedId)
       .filter((plan) => !busy.has(plan.sourceShardId) && !excludes(plan, settings, nodes));
@@ -283,9 +294,17 @@ export class PlacementProposer {
       (plan) => this.deps.triggerOf(seedId, plan.sourceShardId)?.state === 'over',
     );
     if (policy.mode === 'auto') {
-      if (busy.size === 0) await this.runAuto(seedId, wanted, policy, now);
+      const holds = new Map<string, PlacementAutoHold>();
+      this.autoHolds.set(seedId, holds);
+      if (busy.size === 0) await this.runAuto(seedId, wanted, policy, now, holds);
+      else {
+        for (const plan of wanted) {
+          holds.set(plan.sourceShardId, { reason: 'busy', detail: AUTO_BUSY, until: null, at: now });
+        }
+      }
       return;
     }
+    this.autoHolds.delete(seedId);
     let sent: { jobsUsed: number; bytesUsed: number } | null = null;
     let held: Map<string, { jobsUsed: number; bytesUsed: number }> | null = null;
     let rejected: PlacementAction[] | null = null;
@@ -324,36 +343,87 @@ export class PlacementProposer {
     }
   }
 
+  autoHoldOf(seedId: string, sourceShardId: string): PlacementAutoHold | null {
+    return this.autoHolds.get(seedId)?.get(sourceShardId) ?? null;
+  }
+
   private async runAuto(
     seedId: string,
     wanted: readonly RebalancePlan[],
     policy: PlacementProposalPolicy,
     now: number,
+    holds: Map<string, PlacementAutoHold>,
   ): Promise<void> {
     const { launch, autoGateOf, loadBeforeOf } = this.deps;
     if (!launch || !autoGateOf || !loadBeforeOf) return;
+    const hold = (
+      plans: readonly RebalancePlan[],
+      reason: PlacementAutoHoldReason,
+      detail: string,
+      until: number | null = null,
+    ) => {
+      for (const plan of plans) holds.set(plan.sourceShardId, { reason, detail, until, at: now });
+    };
     const { settings } = policy;
     const limits = { ...settings, ...autoBudgetOf(settings) };
-    for (const plan of wanted) {
-      if (plan.execution?.available === false || !this.autoWarm(seedId, plan)) continue;
-      const sized = await this.sized(seedId, plan, limits, await this.deps.budgetOf(seedId));
-      if (!sized || (await this.churns(seedId, sized.plan, settings))) continue;
+    const budget = await this.deps.budgetOf(seedId);
+    for (const [index, plan] of wanted.entries()) {
+      if (plan.execution?.available === false) {
+        const cause = plan.execution.blockedBy ? ` (${plan.execution.blockedBy})` : '';
+        hold([plan], 'unavailable', `This plan cannot run from the monitor${cause}.`);
+        continue;
+      }
+      const sized = await this.sized(seedId, plan, limits, budget);
+      if (!sized) {
+        hold([plan], 'no_room', AUTO_NO_ROOM);
+        continue;
+      }
+      const cold = this.coldShard(seedId, sized.plan);
+      if (cold) {
+        hold(
+          [plan],
+          'warming',
+          `Auto waits until ${cold.shardId} has been measured for a whole sustainMinutes.`,
+          cold.until,
+        );
+        continue;
+      }
+      if (await this.churns(seedId, sized.plan, settings)) {
+        hold([plan], 'churn', AUTO_CHURN);
+        continue;
+      }
       const { gate, pingBaseline } = await autoGateOf(seedId, sized.plan);
-      if (!gate.allowed) continue;
+      if (!gate.allowed) {
+        hold([plan], 'gate', gate.blockers.map((blocker) => blocker.detail).join(' '));
+        const clusterWide = gate.blockers.filter((blocker) => blocker.scope === 'cluster');
+        if (clusterWide.length === 0) continue;
+        hold(
+          wanted.slice(index + 1),
+          'gate',
+          clusterWide.map((blocker) => blocker.detail).join(' '),
+        );
+        return;
+      }
       const loadBefore = loadBeforeOf(seedId, policy, pingBaseline);
       const created = await this.create(seedId, sized.plan, sized.bytesPerKey, policy, now, loadBefore);
       if (created) await launch(created.action, created.steps);
+      else hold([plan], 'busy', AUTO_BUSY);
+      hold(wanted.slice(index + 1), 'busy', AUTO_BUSY);
       return;
     }
   }
 
-  private autoWarm(seedId: string, plan: RebalancePlan): boolean {
-    return [plan.sourceShardId, ...plan.moves.map((move) => move.targetShardId)].every(
-      (shardId) => {
-        const read = this.deps.triggerOf(seedId, shardId);
-        return read !== null && read.state !== 'short_history' && read.autoWarmUntil === null;
-      },
-    );
+  private coldShard(
+    seedId: string,
+    plan: RebalancePlan,
+  ): { shardId: string; until: number | null } | null {
+    for (const shardId of [plan.sourceShardId, ...plan.moves.map((move) => move.targetShardId)]) {
+      const read = this.deps.triggerOf(seedId, shardId);
+      if (read === null || read.state === 'short_history' || read.autoWarmUntil !== null) {
+        return { shardId, until: read?.autoWarmUntil ?? null };
+      }
+    }
+    return null;
   }
 
   private planGone(
