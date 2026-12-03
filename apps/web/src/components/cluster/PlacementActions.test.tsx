@@ -357,6 +357,16 @@ describe('PlacementActions', () => {
     ).toBeNull();
   });
 
+  it('gives the 900 ms PING timeout as the latency limit when abortLatencyMs is above it', async () => {
+    await show([action()], null, nodes, [], { ...action().settingsSnapshot, abortLatencyMs: 5000 });
+
+    const dialog = await openDialog('Approve');
+    const rules = within(dialog).getByRole('list', { name: 'Policy rules' });
+    expect(rules).toHaveTextContent(
+      'Waits or stops while a source or target node answers PING slower than 900 ms: abortLatencyMs is 5000 ms, but a PING times out after 900 ms.',
+    );
+  });
+
   it('repeats the moves, warnings, unwatched nodes and policy rules before approving', async () => {
     api.approveAction.mockResolvedValue({});
     await show([action()]);

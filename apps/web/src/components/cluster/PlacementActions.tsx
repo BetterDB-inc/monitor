@@ -214,13 +214,22 @@ function windowText(window: PlacementMaintenanceWindow): string {
   return `${days} from ${window.start} UTC for ${window.durationMinutes} minutes`;
 }
 
+const PING_TIMEOUT_MS = 900;
+
+function latencyRule(abortLatencyMs: number): string {
+  const rule = 'Waits or stops while a source or target node answers PING slower than';
+  return abortLatencyMs > PING_TIMEOUT_MS
+    ? `${rule} ${PING_TIMEOUT_MS} ms: abortLatencyMs is ${abortLatencyMs} ms, but a PING times out after ${PING_TIMEOUT_MS} ms.`
+    : `${rule} ${abortLatencyMs} ms.`;
+}
+
 function policyRules(settings: PlacementSettings): string[] {
   const moves = settings.maxMigrationsPerHour;
   return [
     `Aims to bring the hot shard under ${formatRatio(settings.resolveRatio)} the median.`,
     `At most ${moves} move${moves === 1 ? '' : 's'} an hour.`,
     `At most ${formatBytes(settings.maxBytesPerHour)} moved an hour.`,
-    `Waits or stops while a source or target node answers PING slower than ${settings.abortLatencyMs} ms.`,
+    latencyRule(settings.abortLatencyMs),
     settings.maintenanceWindows.length === 0
       ? 'No maintenance windows.'
       : `Maintenance windows: ${settings.maintenanceWindows.map(windowText).join('; ')}. Outside them an approval still runs, with a warning.`,
