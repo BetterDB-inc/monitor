@@ -866,6 +866,9 @@ describe('actionRunView', () => {
     ['rolled_back', 'cancelled', 'done'],
     ['rollback_failed', 'failed', 'failed'],
     ['rollback_blocked', 'failed', 'blocked'],
+    ['expired', 'failed', 'blocked'],
+    ['aborted', 'failed', 'failed'],
+    ['failed', 'failed', 'failed'],
   ] as const)(
     'shows a rolling_back move whose linked rollback ended %s as a %s run',
     (linked, run, rollback) => {

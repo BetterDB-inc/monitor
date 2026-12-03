@@ -442,12 +442,34 @@ const RUN_ROLLBACK: Partial<Record<PlacementAction['state'], RebalanceRunRollbac
   rollback_blocked: 'blocked',
 };
 
+export type EndState =
+  | 'failed'
+  | 'aborted'
+  | 'expired'
+  | 'rolled_back'
+  | 'rollback_blocked'
+  | 'rollback_failed';
+
+export const ROLLBACK_END: Record<EndState, EndState> = {
+  failed: 'rollback_failed',
+  aborted: 'rollback_failed',
+  expired: 'rollback_blocked',
+  rolled_back: 'rolled_back',
+  rollback_blocked: 'rollback_blocked',
+  rollback_failed: 'rollback_failed',
+};
+
+function linkedEnd(linked: PlacementAction['state']): PlacementAction['state'] {
+  const ended = (ROLLBACK_END as Partial<Record<PlacementAction['state'], EndState>>)[linked];
+  return ended ?? 'rollback_failed';
+}
+
 function runRollback(
   action: PlacementAction,
   linked: PlacementAction['state'] | undefined,
 ): RebalanceRunRollback | undefined {
-  if (linked !== undefined && PLACEMENT_OPEN_STATES.includes(linked)) return 'running';
-  return (linked === undefined ? undefined : RUN_ROLLBACK[linked]) ?? RUN_ROLLBACK[action.state];
+  if (linked === undefined) return RUN_ROLLBACK[action.state];
+  return PLACEMENT_OPEN_STATES.includes(linked) ? 'running' : RUN_ROLLBACK[linkedEnd(linked)];
 }
 
 function settledState(
@@ -457,7 +479,7 @@ function settledState(
   return linked !== undefined &&
     !PLACEMENT_OPEN_STATES.includes(linked) &&
     (action.state === 'rolling_back' || PLACEMENT_ROLLBACK_RETRYABLE.includes(action.state))
-    ? linked
+    ? linkedEnd(linked)
     : action.state;
 }
 

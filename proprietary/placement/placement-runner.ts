@@ -58,7 +58,9 @@ import {
   PLACEMENT_PROPOSAL_TIMED_OUT,
   placementProposalEndedMessage,
   recoverStep,
+  ROLLBACK_END,
   stepAsRun,
+  type EndState,
   stepsOf,
 } from './placement-steps';
 import { SYSTEM_PLACEMENT_ACTOR } from './placement-actor';
@@ -303,21 +305,6 @@ const TERMINAL_ACTION = new Set([
   'rollback_blocked',
   'rollback_failed',
 ]);
-type EndState =
-  | 'failed'
-  | 'aborted'
-  | 'expired'
-  | 'rolled_back'
-  | 'rollback_blocked'
-  | 'rollback_failed';
-const ROLLBACK_END: Record<EndState, EndState> = {
-  failed: 'rollback_failed',
-  aborted: 'rollback_failed',
-  expired: 'rollback_blocked',
-  rolled_back: 'rolled_back',
-  rollback_blocked: 'rollback_blocked',
-  rollback_failed: 'rollback_failed',
-};
 const ROLLBACK_BLOCKED = 'The rollback could not move every range back within 30 minutes.';
 const NOTHING_TO_ROLL_BACK = 'No finished step to move back.';
 const ROLLBACK_SLOTS_MOVED = 'Some slots moved to another node since, so none were moved back.';
