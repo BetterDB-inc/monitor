@@ -357,6 +357,44 @@ describe('placementGate', () => {
       ]);
     });
 
+    it('names half of maxBytesPerHour for a move too big for Auto', () => {
+      const result = gate(
+        facts((f) => (f.moveBytes = 1.5 * 1024 ** 3)),
+        'auto',
+      );
+      expect(result.blockers).toEqual([
+        {
+          kind: 'budget',
+          scope: 'cluster',
+          detail:
+            'This move would copy about 1536 MiB, more than the 1024 MiB that half of maxBytesPerHour allows in an hour in Auto.',
+        },
+      ]);
+    });
+
+    it('says the half of the hourly budget that Auto may use is used up', () => {
+      const result = gate(
+        facts((f) => (f.budget.jobsUsed = 2)),
+        'auto',
+      );
+      expect(result.blockers.map((each) => each.detail)).toEqual([
+        'Half of the hourly migration budget, all that Auto may use, is used up.',
+      ]);
+    });
+
+    it('names what is left of the half of the hourly budget that Auto may use', () => {
+      const result = gate(
+        facts((f) => {
+          f.budget.jobsUsed = 1;
+          f.moveCount = 2;
+        }),
+        'auto',
+      );
+      expect(result.blockers.map((each) => each.detail)).toEqual([
+        "The plan's 2 moves would go over half of the hourly migration budget, all that Auto may use, which has 1 left.",
+      ]);
+    });
+
     it('keeps each cause of the same kind of blocker', () => {
       const result = gate(facts((f) => f.unreadable.push('the open events', 'the open incidents')));
       expect(result.blockers.map((each) => each.detail)).toEqual([

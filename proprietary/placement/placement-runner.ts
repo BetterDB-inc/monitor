@@ -61,11 +61,13 @@ import {
   recoverStep,
   stepAsRun,
   stepsOf,
+  placementAutoBudget,
   placementBudgetLimits,
 } from './placement-steps';
 import { SYSTEM_APPROVER, SYSTEM_PLACEMENT_ACTOR } from './placement-actor';
 import { plannedMovesOf } from './placement-proposer';
 import {
+  PLACEMENT_AUTO_BUDGET_USED,
   PLACEMENT_BUDGET_USED,
   placementBudgetSpent,
   placementMoveTooBig,
@@ -1784,9 +1786,8 @@ export class PlacementRunner implements SlotMoveFollower {
       );
     };
     if (!over(before)) return null;
-    return over(before.filter((each) => each.state !== 'sending'))
-      ? PLACEMENT_BUDGET_USED
-      : BUDGET_TAKEN;
+    if (!over(before.filter((each) => each.state !== 'sending'))) return BUDGET_TAKEN;
+    return placementAutoBudget(action) ? PLACEMENT_AUTO_BUDGET_USED : PLACEMENT_BUDGET_USED;
   }
 
   private entryOf(seedId: string, actionId: string): Entry {

@@ -6586,12 +6586,21 @@ describe('PlacementRunner', () => {
 
     it("holds a later Auto step to Auto's halved hourly budget", async () => {
       const made = autoRunner({ maxMigrationsPerHour: 2 });
-      await launchAuto(made);
+      const id = await launchAuto(made);
       await finishFirstStep(made);
 
       await made.tick();
 
       expect(port.sends).toHaveLength(1);
+      expect(
+        (await store.getPlacementAction(id))?.action.gateDecisions.at(-1)?.result.blockers,
+      ).toEqual([
+        {
+          kind: 'budget',
+          scope: 'cluster',
+          detail: 'Half of the hourly migration budget, all that Auto may use, is used up.',
+        },
+      ]);
     });
 
     it('pauses Auto when a migration job that is not ours is listed on any primary between steps', async () => {

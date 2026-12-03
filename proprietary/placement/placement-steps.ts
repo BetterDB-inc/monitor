@@ -175,11 +175,17 @@ function blockedSince(action: PlacementAction, stepIndex: number, now: number): 
   return since;
 }
 
+export function placementAutoBudget(
+  action: Pick<PlacementAction, 'kind' | 'modeAtCreation'>,
+): boolean {
+  return action.modeAtCreation === 'auto' && action.kind !== 'rollback';
+}
+
 export function placementBudgetLimits(
   action: Pick<PlacementAction, 'kind' | 'modeAtCreation'>,
   settings: Pick<PlacementSettings, 'maxMigrationsPerHour' | 'maxBytesPerHour'>,
 ): { maxMigrationsPerHour: number; maxBytesPerHour: number } {
-  if (action.modeAtCreation === 'auto' && action.kind !== 'rollback') {
+  if (placementAutoBudget(action)) {
     return autoBudgetOf(settings);
   }
   return {
