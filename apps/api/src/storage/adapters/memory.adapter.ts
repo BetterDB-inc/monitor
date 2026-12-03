@@ -1645,9 +1645,7 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
         each.connectionId === action.connectionId &&
         PLACEMENT_OPEN_STATES.includes(each.state) &&
         (each.sourceShardId === action.sourceShardId ||
-          (options.oneAutoPerConnection === true &&
-            each.modeAtCreation === 'auto' &&
-            each.kind !== 'rollback')),
+          (options.aloneOnConnection === true && each.state !== 'proposed')),
     );
     return taken ? null : this.createPlacementAction(action, steps);
   }

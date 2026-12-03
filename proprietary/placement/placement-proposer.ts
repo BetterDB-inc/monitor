@@ -476,7 +476,7 @@ export class PlacementProposer {
       message: null,
     };
     const created = await this.store.createPlacementActionIfNoneOpen(action, steps, {
-      oneAutoPerConnection: auto,
+      aloneOnConnection: auto,
     });
     if (!created) return null;
     if (!auto) this.deps.proposed?.(created, steps);

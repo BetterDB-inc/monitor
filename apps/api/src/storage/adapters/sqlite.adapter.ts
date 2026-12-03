@@ -5132,14 +5132,14 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
            WHERE connection_id = ?
              AND state IN (${PLACEMENT_OPEN_STATES.map(() => '?').join(', ')})
              AND (source_shard_id = ?
-               OR (? = 1 AND mode_at_creation = 'auto' AND kind <> 'rollback'))
+               OR (? = 1 AND state <> 'proposed'))
            LIMIT 1`,
           )
           .get(
             action.connectionId,
             ...PLACEMENT_OPEN_STATES,
             action.sourceShardId,
-            options.oneAutoPerConnection === true ? 1 : 0,
+            options.aloneOnConnection === true ? 1 : 0,
           );
         return taken ? null : insertPlacementAction(db, stored, steps);
       })

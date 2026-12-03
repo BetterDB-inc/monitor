@@ -613,7 +613,7 @@ export interface PlacementActionExpect {
 }
 
 export interface PlacementCreateOptions {
-  oneAutoPerConnection?: boolean;
+  aloneOnConnection?: boolean;
 }
 
 export interface StoragePort {

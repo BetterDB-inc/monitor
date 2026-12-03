@@ -5047,9 +5047,9 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
   ): Promise<PlacementAction | null> {
     assertPlacementSteps(action, steps);
     const stored = placementActionToCreate(action, Date.now());
-    const oneAuto = options.oneAutoPerConnection === true;
+    const alone = options.aloneOnConnection === true;
     return this.inTransaction(async (client) => {
-      if (oneAuto) {
+      if (alone) {
         await client.query(
           `SELECT pg_advisory_xact_lock(hashtext('betterdb.placement-auto:' || current_schema() || ':' || $1))`,
           [action.connectionId],
@@ -5063,9 +5063,9 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         `SELECT 1 FROM placement_actions
          WHERE connection_id = $1 AND state = ANY($3)
            AND (source_shard_id = $2
-             OR ($4 AND mode_at_creation = 'auto' AND kind <> 'rollback'))
+             OR ($4 AND state <> 'proposed'))
          LIMIT 1`,
-        [action.connectionId, action.sourceShardId, [...PLACEMENT_OPEN_STATES], oneAuto],
+        [action.connectionId, action.sourceShardId, [...PLACEMENT_OPEN_STATES], alone],
       );
       return taken.rowCount === 0 ? insertPlacementAction(client, stored, steps) : null;
     });
