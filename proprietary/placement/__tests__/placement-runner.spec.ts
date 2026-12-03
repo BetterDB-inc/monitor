@@ -6047,6 +6047,28 @@ describe('PlacementRunner', () => {
         expect(await stored()).toMatchObject({ state: 'succeeded', rolledBackBy: 'action-9' });
       });
 
+      it('ends a rollback by hand on removal only once its start has linked it', async () => {
+        await passed();
+        const create = store.createPlacementAction.bind(store);
+        store.createPlacementAction = async (action, steps) => {
+          const created = await create(action, steps);
+          if (action.kind === 'rollback') {
+            port.knows = () => false;
+            await one.connectionRemoved('seed');
+          }
+          return created;
+        };
+
+        await one.rollbackAction('action-1', ACTOR, 'ui');
+        expect(await stored()).toMatchObject({ rolledBackBy: 'action-2' });
+        await one.tick();
+
+        expect((await rollback()).action).toMatchObject({
+          state: 'rollback_failed',
+          message: 'The connection was removed while this action was open.',
+        });
+      });
+
       it('ends the stored rollback quietly when linking it to its move throws', async () => {
         await passed();
         const transition = store.transitionPlacementAction.bind(store);

@@ -3037,6 +3037,7 @@ export class PlacementRunner implements SlotMoveFollower {
   }
 
   private async endRemoved(connectionId: string): Promise<void> {
+    if (this.starting.has(connectionId)) return;
     const openOf = async () =>
       (await this.store.listOpenPlacementActions()).filter(
         (action) => action.connectionId === connectionId,
