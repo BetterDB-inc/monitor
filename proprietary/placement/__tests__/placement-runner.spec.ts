@@ -2583,6 +2583,21 @@ describe('PlacementRunner', () => {
         expect(port.cancels).toEqual(['src']);
       });
 
+      it('does not take a stall that begins after the PING replies off their times', async () => {
+        let replied = 0;
+        loopDelay = (reader) => {
+          if (reader !== 'guard' || port.pinged.length === replied) return undefined;
+          replied = port.pinged.length;
+          now += 20;
+          return 20;
+        };
+        port.pings.set('t1', 60);
+
+        await guardFor(8);
+
+        expect(port.cancels).toEqual(['src']);
+      });
+
       it('skips rounds on half the PING limit the policy has now', async () => {
         one.setGate(
           async () => ({ allowed: true, blockers: [], warnings: [] }),
@@ -5126,6 +5141,24 @@ describe('PlacementRunner', () => {
       await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
 
       expect((await stored()).state).toBe('succeeded');
+    });
+
+    it('does not take a stall that begins after the verify PING replies off their times', async () => {
+      await start();
+      ownedBySrc([[20, 100]]);
+      port.pings.set('t1', 60);
+      let seen = port.pinged.length;
+      loopDelay = (reader) => {
+        if (reader !== 'verify') return undefined;
+        const lag = port.pinged.length > seen ? 20 : 0;
+        seen = port.pinged.length;
+        now += lag;
+        return lag;
+      };
+
+      await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+      expect((await stored()).state).toBe('rolling_back');
     });
 
     it('counts a verify PING round when the event loop lagged only before the PINGs', async () => {
