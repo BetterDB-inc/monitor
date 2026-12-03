@@ -826,6 +826,30 @@ describe('actionRunView', () => {
     expect(actionRunView(action(worse), done).rollbackRequested).toBeUndefined();
   });
 
+  it.each([
+    ['rolling_back', 'rolling_back', 'running'],
+    ['rolled_back', 'cancelled', 'done'],
+    ['rollback_failed', 'failed', 'failed'],
+    ['rollback_blocked', 'failed', 'blocked'],
+  ] as const)('shows a %s move as a %s run whose rollback is %s', (state, run, rollback) => {
+    const done = steps().map((each) => ({ ...each, state: 'done' as const }));
+    const view = actionRunView(
+      action({
+        state,
+        verdict: { verdict: 'worse', worse: [] },
+        verifiedAt: NOW,
+        rolledBackBy: 'r1',
+      }),
+      done,
+    );
+
+    expect(view).toMatchObject({ state: run, rollback, verdict: 'worse' });
+  });
+
+  it('leaves out the rollback of a move that was not rolled back', () => {
+    expect(actionRunView(action({ state: 'succeeded' }), steps()).rollback).toBeUndefined();
+  });
+
   it('says a move did not help as projected next to its ratios', () => {
     const view = actionRunView(
       action({

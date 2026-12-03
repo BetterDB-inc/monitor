@@ -167,6 +167,66 @@ describe('RebalanceRuns', () => {
     expect(region).not.toHaveTextContent('kept');
   });
 
+  it('shows a move that is rolling back without a cancel', async () => {
+    await show([
+      run({
+        state: 'rolling_back',
+        jobs: [{ ...run().jobs[0], state: 'succeeded' }],
+        verdict: 'worse',
+        rollbackRequested: true,
+        rollback: 'running',
+      }),
+    ]);
+
+    const region = await panel();
+    expect(within(region).getByText('Rolling back')).toBeInTheDocument();
+    expect(region).toHaveTextContent('Made things worse; moving the slots back.');
+    expect(within(region).queryByRole('button', { name: 'Cancel' })).toBeNull();
+  });
+
+  it.each([
+    ['done', 'cancelled', 'Made things worse; rolled back.'],
+    [
+      'failed',
+      'failed',
+      'Made things worse; the rollback failed, so some slots may still be where this move put them. It can be retried from the placement actions.',
+    ],
+    [
+      'blocked',
+      'failed',
+      'Made things worse; the rollback was blocked, so some slots may still be where this move put them. It can be retried from the placement actions.',
+    ],
+  ] as const)('says how the rollback of a worse move ended when it is %s', async (rollback, state, text) => {
+    await show([
+      run({
+        state,
+        endedAt: 9_000,
+        jobs: [{ ...run().jobs[0], state: 'succeeded' }],
+        verdict: 'worse',
+        rollbackRequested: true,
+        rollback,
+      }),
+    ]);
+
+    expect(await panel()).toHaveTextContent(text);
+  });
+
+  it('says a move that was not worse was rolled back on request', async () => {
+    await show([
+      run({
+        state: 'cancelled',
+        endedAt: 9_000,
+        jobs: [{ ...run().jobs[0], state: 'succeeded' }],
+        verdict: 'pass',
+        rollback: 'done',
+      }),
+    ]);
+
+    const region = await panel();
+    expect(region).toHaveTextContent('Rolled back.');
+    expect(region).not.toHaveTextContent('worse');
+  });
+
   it('says a move did not help as projected', async () => {
     await show([
       run({
@@ -252,6 +312,27 @@ describe('RebalanceRuns', () => {
     expect(await within(dialog).findByRole('alert')).toHaveTextContent(
       'The migration is no longer running.',
     );
+  });
+
+  it('says the move is rolling back when the server refuses the cancel for that', async () => {
+    cancelRebalance.mockRejectedValue(
+      new ApiError('Conflict', 409, {
+        reason: 'rolling_back',
+        rollbackActionId: 'action-2',
+        message: 'This move is being rolled back by placement action action-2, so nothing was cancelled.',
+      }),
+    );
+    await show([run()]);
+    fireEvent.click(within(await panel()).getByRole('button', { name: 'Cancel' }));
+    const dialog = await screen.findByRole('dialog');
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel the migration' }));
+
+    const alert = await within(dialog).findByRole('alert');
+    expect(alert).toHaveTextContent(
+      'This move is being rolled back by placement action action-2, so nothing was cancelled.',
+    );
+    expect(alert).not.toHaveTextContent('no longer running');
   });
 
   it('names the migration BetterDB did not start when it refuses to cancel', async () => {

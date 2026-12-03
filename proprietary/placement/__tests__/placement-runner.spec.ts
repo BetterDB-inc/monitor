@@ -5002,7 +5002,7 @@ describe('PlacementRunner', () => {
         await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
         expect((await rollback()).action.state).toBe('approved');
 
-        await expect(one.cancelSource('seed-a', 'src', ACTOR)).resolves.toMatchObject({
+        await expect(one.cancelAction('action-2', ACTOR)).resolves.toMatchObject({
           status: 'cancelling',
         });
 
@@ -5047,7 +5047,7 @@ describe('PlacementRunner', () => {
           return transition(id, from, patch, guard);
         };
 
-        await one.cancelSource('seed-a', 'src', ACTOR);
+        await one.cancelAction('action-2', ACTOR);
 
         expect((await rollback()).action.state).toBe('rollback_blocked');
         expect(port.outcomes).toEqual([]);
@@ -5355,7 +5355,7 @@ describe('PlacementRunner', () => {
           (action) => action.kind !== 'rollback',
         );
         const before = (await store.getPlacementAction('action-1'))!;
-        await one.cancelSource('seed-a', 'src', ACTOR);
+        await one.cancelAction('action-2', ACTOR);
         expect((await stored()).state).toBe('rollback_failed');
         const announced = port.outcomes.length;
         const message = (await stored()).message;
@@ -5385,7 +5385,7 @@ describe('PlacementRunner', () => {
           if (state === 'rollback_blocked') {
             await runFor(PLACEMENT_STEP_BLOCKED_MS + MINUTE, null);
           } else {
-            await one.cancelSource('seed-a', 'src', ACTOR);
+            await one.cancelAction('action-2', ACTOR);
           }
           expect((await stored()).state).toBe(state);
           one.setGate(async () => ({ allowed: true, blockers: [], warnings: [] }));
@@ -5460,11 +5460,44 @@ describe('PlacementRunner', () => {
         await one.followRuns('seed-a');
         expect((await rollback()).steps.map((step) => step.state)).toEqual(['done', 'planned']);
 
-        await one.cancelSource('seed-a', 'src', ACTOR);
+        await one.cancelAction('action-2', ACTOR);
 
         expect((await rollback()).action.state).toBe('rollback_failed');
         const announced = port.movedBack.at(-1)?.plan as RebalancePlan;
         expect(announced.moves.map((move) => move.ranges)).toEqual([[[0, 9]]]);
+      });
+
+      it('refuses to cancel the source of a move that is rolling back and leaves its rollback running', async () => {
+        await verifyWorse();
+        const cancels = port.cancels.length;
+
+        await expect(one.cancelSource('seed-a', 'src', ACTOR)).resolves.toEqual({
+          status: 'rolling_back',
+          rollbackActionId: 'action-2',
+        });
+
+        expect((await rollback()).action.state).toBe('running');
+        expect((await stored()).state).toBe('rolling_back');
+        expect(port.cancels.length).toBe(cancels);
+      });
+
+      it('refuses to cancel a move that is rolling back by its id', async () => {
+        await verifyWorse();
+
+        await expect(one.cancelAction('action-1', ACTOR)).resolves.toEqual({
+          status: 'rolling_back',
+          rollbackActionId: 'action-2',
+        });
+
+        expect((await rollback()).action.state).toBe('running');
+      });
+
+      it('shows a move that is rolling back as rolling_back on the runs card', async () => {
+        await verifyWorse();
+
+        const [run] = await one.followRuns('seed-a');
+
+        expect(run).toMatchObject({ state: 'rolling_back', rollback: 'running' });
       });
 
       describe('after a rollback by hand of a move whose automatic rollback was blocked', () => {

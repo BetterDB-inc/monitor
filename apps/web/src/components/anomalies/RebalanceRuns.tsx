@@ -35,6 +35,7 @@ const IDLE_POLL_MS = 30000;
 
 const RUN_STATE: Record<RebalanceRunState, string> = {
   running: 'Running',
+  rolling_back: 'Rolling back',
   succeeded: 'Done',
   failed: 'Failed',
   cancelled: 'Cancelled',
@@ -58,7 +59,27 @@ function describeJob(job: RebalanceRunJob): string {
   return `Slots ${ranges} to ${job.targetAddr}: ${JOB_STATE[job.state]}${phase}${message}.`;
 }
 
+const NOT_BACK =
+  ', so some slots may still be where this move put them. It can be retried from the placement actions.';
+
+const ROLLBACK_TEXT: Record<NonNullable<RebalanceRun['rollback']>, string> = {
+  running: 'moving the slots back.',
+  done: 'rolled back.',
+  failed: `the rollback failed${NOT_BACK}`,
+  blocked: `the rollback was blocked${NOT_BACK}`,
+};
+
+function describeRollback(run: RebalanceRun): string | null {
+  if (!run.rollback) return null;
+  const text = ROLLBACK_TEXT[run.rollback];
+  return run.verdict === 'worse'
+    ? `Made things worse; ${text}`
+    : `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
+}
+
 function describeOutcome(run: RebalanceRun): string | null {
+  const rollback = describeRollback(run);
+  if (rollback) return rollback;
   if (run.state !== 'succeeded') return null;
   if (run.verdict === 'worse') {
     return run.rollbackRequested
@@ -86,6 +107,9 @@ function cancelRefusal(err: unknown): string {
       reason?: string;
       jobName?: string;
     };
+    if (err.status === 409 && payload.reason === 'rolling_back' && payload.message) {
+      return payload.message;
+    }
     if (err.status === 409 && payload.reason === 'foreign_job') {
       return `Migration ${payload.jobName ?? 'that is listed'} on this shard was not started by BetterDB, so BetterDB did not cancel anything.`;
     }
@@ -167,6 +191,7 @@ export function RebalanceRuns({ connectionId }: Props) {
       data?.some(
         (run) =>
           run.state === 'running' ||
+          run.state === 'rolling_back' ||
           (run.state === 'succeeded' && !run.outcome && !run.outcomeUnavailable),
       )
         ? RUNNING_POLL_MS
@@ -190,7 +215,11 @@ export function RebalanceRuns({ connectionId }: Props) {
             <CardHeader>
               <CardTitle className="flex items-center gap-2 text-base">
                 {title}
-                <Badge variant={run.state === 'running' ? 'default' : 'secondary'}>
+                <Badge
+                  variant={
+                    run.state === 'running' || run.state === 'rolling_back' ? 'default' : 'secondary'
+                  }
+                >
                   {RUN_STATE[run.state]}
                 </Badge>
               </CardTitle>
