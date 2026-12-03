@@ -5797,6 +5797,7 @@ describe('PlacementRunner', () => {
           return created;
         };
         const sent = port.sends.length;
+        const announced = port.outcomes.length;
 
         await expect(one.rollbackAction('action-1', ACTOR, 'ui')).resolves.toEqual({
           status: 'cannot_roll_back',
@@ -5804,7 +5805,36 @@ describe('PlacementRunner', () => {
         });
 
         expect(port.sends.length).toBe(sent);
+        expect(port.outcomes.length).toBe(announced);
+        expect((await rollback()).action).toMatchObject({
+          state: 'rollback_failed',
+          message: 'Another rollback of this move started first, so nothing was moved back.',
+        });
         expect(await stored()).toMatchObject({ state: 'succeeded', rolledBackBy: 'action-9' });
+      });
+
+      it('ends the stored rollback quietly when linking it to its move throws', async () => {
+        await passed();
+        const transition = store.transitionPlacementAction.bind(store);
+        jest.spyOn(store, 'transitionPlacementAction').mockImplementation(async (...args) => {
+          if (args[0] === 'action-1' && args[2].rolledBackBy === 'action-2') {
+            throw new Error('storage is gone');
+          }
+          return transition(...args);
+        });
+        const sent = port.sends.length;
+        const announced = port.outcomes.length;
+
+        await expect(one.rollbackAction('action-1', ACTOR, 'ui')).rejects.toThrow('storage is gone');
+
+        expect(port.sends.length).toBe(sent);
+        expect(port.outcomes.length).toBe(announced);
+        expect((await rollback()).action.state).toBe('rollback_failed');
+        expect((await rollback()).steps.every((step) => step.state === 'cancelled')).toBe(true);
+        now += PLACEMENT_STEP_BLOCKED_MS + MINUTE;
+        await one.tick();
+        expect(port.outcomes.length).toBe(announced);
+        expect(await stored()).toMatchObject({ state: 'succeeded', rolledBackBy: null });
       });
 
       it('sends the rollback approved by the admin and links it from the original', async () => {

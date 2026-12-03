@@ -323,6 +323,7 @@ const ROLLBACK_ALREADY_BACK = 'Every slot was back on its source already.';
 const ROLLBACK_NOT_STARTED = 'The rollback could not be started within 30 minutes.';
 const ROLLBACK_DROPPED = 'A range could not be moved back.';
 const ROLLBACK_TAKEN = 'Another rollback of this move started first, so nothing was moved back.';
+const ROLLBACK_UNLINKED = 'The move could not be linked to this rollback, so nothing was moved back.';
 const VERDICT_STATE: Record<PlacementVerdictKind, PlacementActionState> = {
   pass: 'succeeded',
   ineffective: 'ineffective',
@@ -1337,9 +1338,15 @@ export class PlacementRunner implements SlotMoveFollower {
         action: await this.store.createPlacementAction(rollback, steps),
         steps,
       });
-      const marked = await this.relink(read.action, id);
+      let marked: PlacementAction | null;
+      try {
+        marked = await this.relink(read.action, id);
+      } catch (err) {
+        await this.endQuietly(created, ROLLBACK_UNLINKED);
+        throw err;
+      }
       if (!marked) {
-        await this.end(created, 'failed', ROLLBACK_TAKEN);
+        await this.endQuietly(created, ROLLBACK_TAKEN);
         return { status: 'cannot_roll_back', reason: 'state' };
       }
       this.remember({ action: marked, steps: read.steps });
@@ -1352,6 +1359,19 @@ export class PlacementRunner implements SlotMoveFollower {
       );
     } finally {
       this.starting.delete(seedId);
+    }
+  }
+
+  private async endQuietly(entry: Entry, message: string): Promise<void> {
+    try {
+      const left = await this.cancelPlanned(entry, NOT_SENT.rollback_failed);
+      const ended = await this.store.transitionPlacementAction(entry.action.id, ['approved'], {
+        state: 'rollback_failed',
+        message,
+      });
+      if (ended) this.remember(this.withAction(left.entry, ended));
+    } catch (err) {
+      this.warn(`Could not end unlinked rollback ${entry.action.id}: ${errorText(err)}`);
     }
   }
 
