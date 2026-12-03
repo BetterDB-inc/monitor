@@ -28,7 +28,7 @@ export const MIGRATION_CANCEL_POLL_MS = 1_000;
 
 export interface MigrationCancelClusterPort {
   stuckSlotMigrations(connectionId: string): SlotMigrationFinding[];
-  stuckSlotMigrationSignatures?(connectionId: string): string[] | null;
+  isSlotMigrationStuck(connectionId: string, jobName: string): boolean | null;
   readSlotMoves(connectionId: string): Promise<SlotMoveRead>;
   cancelSlotMigrations(connectionId: string, source: SlotMoveNode): Promise<SlotMoveCall>;
   readPlacementPrimaries(connectionId: string): Promise<PlacementPrimaryRead[] | null>;
@@ -240,12 +240,18 @@ export class MigrationCancelKind implements ActionKindHandler {
     if (!payload.jobNames.some((name) => running.has(name))) {
       return [{ kind: 'stale', detail: 'The stuck migration is no longer running.' }];
     }
-    const stuck = this.deps.cluster.stuckSlotMigrationSignatures?.(action.connectionId) ?? null;
-    if (
-      stuck !== null &&
-      !payload.jobNames.some((name) => stuck.includes(`${STUCK_JOB_PREFIX}${name}`))
-    ) {
-      return [{ kind: 'stale', detail: 'The migration is making progress again.' }];
+    const moving = payload.jobNames.filter(
+      (name) =>
+        running.has(name) &&
+        this.deps.cluster.isSlotMigrationStuck(action.connectionId, name) === false,
+    );
+    if (moving.length > 0) {
+      return [
+        {
+          kind: 'stale',
+          detail: `The migration ${moving.join(', ')} is making progress again.`,
+        },
+      ];
     }
     const others = [...running].filter((name) => !payload.jobNames.includes(name));
     if (others.length > 0) {
@@ -353,6 +359,9 @@ export class MigrationCancelKind implements ActionKindHandler {
   replaces(existing: Action, draft: ActionDraft): boolean {
     const old = existing.payload as MigrationCancelPayload;
     const next = draft.payload as MigrationCancelPayload;
-    return old.sourceNodeId === next.sourceNodeId;
+    return (
+      old.sourceNodeId === next.sourceNodeId &&
+      old.jobNames.some((name) => next.jobNames.includes(name))
+    );
   }
 }

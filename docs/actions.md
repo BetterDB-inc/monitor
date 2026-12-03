@@ -64,7 +64,8 @@ Slot moves keep their own policy, approvals and verification on the Cluster page
 - **Verifies:** it reads the node's migrations once a second for up to 30 seconds and is done when the stuck jobs are gone.
 - **Revert:** none. Start the migration again if it is still wanted.
 - **Install flag:** `BETTERDB_SLOT_MIGRATION=true`.
-- An install without sign-in may approve it, as it can already run the same command from a slot rebalance. The activity log records an anonymous actor with the request IP.
+- An install without sign-in may approve it, as it can already run the same command from a slot rebalance. The activity log records an anonymous actor with the request IP. In cloud mode, where workspace roles are not checked yet, it needs sign-in like the other kind.
+- When the stuck jobs on a node change, the open proposal for that node is replaced by one for the new set. A proposal goes stale as soon as the detector sees one of its jobs making progress again, since the command would stop that job too.
 
 ### Apply a recommended config change
 
@@ -91,7 +92,7 @@ Every approval, and every attempt to run an approved action, checks on fresh rea
 - that no slot move is proposed or running on those nodes;
 - for config changes, that `CLUSTER INFO` reports `cluster_state:ok` and every node of the cluster can be reached.
 
-A check that can't be read counts as failed. An approved action that stays blocked for 10 minutes ends **Blocked**. A proposal that nobody decides on within 7 days expires. A rejected proposal is not proposed again for 7 days.
+A check that can't be read counts as failed. An approved action that stays blocked for 10 minutes ends **Blocked**. A proposal that nobody decides on within 7 days expires. A rejected proposal is not proposed again for 7 days, nor is a newer proposal that replaces it (for a stuck migration: the same node with any of the same jobs).
 
 BetterDB never retries a command, and never runs two actions on the same node at once, across API instances that share a database. If an API instance stops in the middle of an action, another one finishes the record once the action has made no progress for 5 minutes, without sending anything: it checks whether the change is in place and ends the action **Done** or **Failed**.
 
@@ -101,7 +102,7 @@ BetterDB never retries a command, and never runs two actions on the same node at
 | --- | --- | --- |
 | Install flag | `BETTERDB_SLOT_MIGRATION=true` | `BETTERDB_CONFIG_ACTIONS=true` |
 | Storage | sqlite, turso or postgres | sqlite, turso or postgres |
-| Sign-in | Not needed | Needed |
+| Sign-in | Not needed (needed in cloud mode) | Needed |
 | Server | Valkey 9.0+ cluster | A cluster |
 | ACL | [`+cluster\|cancelslotmigrations`](minimum-acl.md#actions-cancel-a-stuck-slot-migration) | [`+config\|set`, `+config\|rewrite`](minimum-acl.md#actions-apply-a-recommended-config-change) |
 

@@ -141,6 +141,23 @@ describe('ActionProposerService', () => {
     expect((await stored(k)).filter((each) => each.state === 'proposed')).toEqual([]);
   });
 
+  it('still proposes an unrelated problem after a rejection the kind does not count as replaced', async () => {
+    const k = await kit();
+    k.handlers[0].replaces = (existing, next) =>
+      existing.findingKey === 'stuck:n1:a' && next.findingKey.includes(':a');
+    k.handlers[0].discover.mockResolvedValue([draft('stuck:n1:a')]);
+    const run = proposer(k);
+    const now = Date.now();
+    await run.tick(now);
+    const [first] = await stored(k);
+    await k.storage.transitionAction(first.id, ['proposed'], { state: 'rejected' });
+    k.handlers[0].discover.mockResolvedValue([draft('stuck:n1:z')]);
+    await run.tick(now + 1_000);
+    expect(
+      (await stored(k)).filter((each) => each.state === 'proposed').map((each) => each.findingKey),
+    ).toEqual(['stuck:n1:z']);
+  });
+
   it('keeps a pending revert when the finding is not among the drafts', async () => {
     const k = await kit();
     const revert = await k.storage.createActionIfNoneOpen({

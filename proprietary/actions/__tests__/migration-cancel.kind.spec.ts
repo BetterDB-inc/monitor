@@ -56,6 +56,7 @@ function setup(
 ) {
   const cluster: jest.Mocked<MigrationCancelClusterPort> = {
     stuckSlotMigrations: jest.fn().mockReturnValue([]),
+    isSlotMigrationStuck: jest.fn().mockReturnValue(null),
     readSlotMoves: jest.fn().mockResolvedValue({ report: report([]), nodes: [source] }),
     cancelSlotMigrations: jest.fn().mockResolvedValue({ status: 'sent' }),
     readPlacementPrimaries: jest.fn().mockResolvedValue([
@@ -227,21 +228,76 @@ describe('MigrationCancelKind', () => {
       const running = { report: report([{ name: 'job-1' }]), nodes: [] };
       const resumed = setup({
         readSlotMoves: jest.fn().mockResolvedValue(running),
-        stuckSlotMigrationSignatures: jest.fn().mockReturnValue(['stuck:job:job-9']),
+        isSlotMigrationStuck: jest.fn().mockReturnValue(false),
       });
       expect(await resumed.kind.validate(migrationCancelAction())).toEqual([
-        { kind: 'stale', detail: 'The migration is making progress again.' },
+        { kind: 'stale', detail: 'The migration job-1 is making progress again.' },
       ]);
       const stillStuck = setup({
         readSlotMoves: jest.fn().mockResolvedValue(running),
-        stuckSlotMigrationSignatures: jest.fn().mockReturnValue(['stuck:job:job-1']),
+        isSlotMigrationStuck: jest.fn().mockReturnValue(true),
       });
       expect(await stillStuck.kind.validate(migrationCancelAction())).toEqual([]);
-      const notCheckedYet = setup({
+      const unknown = setup({
         readSlotMoves: jest.fn().mockResolvedValue(running),
-        stuckSlotMigrationSignatures: jest.fn().mockReturnValue(null),
+        isSlotMigrationStuck: jest.fn().mockReturnValue(null),
       });
-      expect(await notCheckedYet.kind.validate(migrationCancelAction())).toEqual([]);
+      expect(await unknown.kind.validate(migrationCancelAction())).toEqual([]);
+    });
+
+    it('is stale when one of several stuck jobs moves again, since the cancel would stop it', async () => {
+      const { kind } = setup({
+        readSlotMoves: jest
+          .fn()
+          .mockResolvedValue({ report: report([{ name: 'a' }, { name: 'b' }]), nodes: [] }),
+        isSlotMigrationStuck: jest.fn((_id: string, name: string) => name === 'a'),
+      });
+      const action = migrationCancelAction({
+        payload: { sourceNodeId: 'n1', sourceAddress: 'a', jobNames: ['a', 'b'], slotRanges: [] },
+      });
+      expect(await kind.validate(action)).toEqual([
+        { kind: 'stale', detail: 'The migration b is making progress again.' },
+      ]);
+    });
+
+    it('reads a move that was stuck, moved again and then went unseen as not stuck', async () => {
+      const { judgeSlotMigrations, isStuckSlotMigration, ATOMIC_MIGRATION_STALL_MS } =
+        await import('../../anomaly-detection/slot-migration-detector');
+      const view = (lastUpdateAt: number) => ({
+        slot: 0,
+        slotRange: '0-99',
+        sourceNodeId: 'n1',
+        sourceAddress: '10.0.0.1:6379',
+        targetNodeId: 'n2',
+        targetAddress: '10.0.0.2:6379',
+        state: 'migrating' as const,
+        phase: 'streaming',
+        lastUpdateAt,
+        jobName: 'job-x',
+      });
+      const read = (lastUpdateAt: number, seen: boolean) => ({
+        migrations: seen ? [view(lastUpdateAt)] : [],
+        complete: seen,
+        failed: [],
+        finishedJobs: [],
+        jobViews: seen ? [view(lastUpdateAt)] : [],
+        readNodeIds: seen ? ['n1', 'n2'] : [],
+        jobsReadNodeIds: seen ? ['n1', 'n2'] : [],
+        markersComplete: seen,
+        ownNodeOnly: false,
+      });
+      const first = judgeSlotMigrations(undefined, read(1, true), 0);
+      const stuck = judgeSlotMigrations(first.watch, read(1, true), ATOMIC_MIGRATION_STALL_MS + 1);
+      expect(isStuckSlotMigration(stuck.watch, 'job-x')).toBe(true);
+      const moving = judgeSlotMigrations(stuck.watch, read(2, true), ATOMIC_MIGRATION_STALL_MS + 2);
+      expect(isStuckSlotMigration(moving.watch, 'job-x')).toBe(false);
+      const unseen = judgeSlotMigrations(
+        moving.watch,
+        read(2, false),
+        ATOMIC_MIGRATION_STALL_MS + 3,
+      );
+      expect(isStuckSlotMigration(unseen.watch, 'job-x')).not.toBe(true);
+      expect(isStuckSlotMigration(unseen.watch, 'job-other')).toBeNull();
     });
 
     it('passes when only its own jobs run on the source', async () => {
@@ -369,6 +425,11 @@ describe('MigrationCancelKind', () => {
       });
       expect(kind.replaces(migrationCancelAction(), draftFor('n1'))).toBe(true);
       expect(kind.replaces(migrationCancelAction(), draftFor('n9'))).toBe(false);
+      const unrelated = {
+        ...draftFor('n1'),
+        payload: { ...draftFor('n1').payload, jobNames: ['job-7'] },
+      };
+      expect(kind.replaces(migrationCancelAction(), unrelated)).toBe(false);
     });
 
     it('sends nothing when the source is gone', async () => {
@@ -383,6 +444,7 @@ describe('MigrationCancelKind', () => {
       let now = 5;
       const cluster = {
         stuckSlotMigrations: jest.fn().mockReturnValue([]),
+        isSlotMigrationStuck: jest.fn().mockReturnValue(null),
         readSlotMoves: jest.fn().mockResolvedValue({ report: report([]), nodes: [source] }),
         cancelSlotMigrations: jest
           .fn()

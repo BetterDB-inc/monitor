@@ -445,6 +445,12 @@ function oneLine(text: string): string {
   return flat.length > MAX_REASON_LENGTH ? `${flat.slice(0, MAX_REASON_LENGTH)}...` : flat;
 }
 
+export function isStuckSlotMigration(watch: SlotMigrationWatch, jobName: string): boolean | null {
+  if (watch.adopted.has(`stuck:${JOB_MOVE}${jobName}`)) return true;
+  const move = watch.moves.get(`${JOB_MOVE}${jobName}`);
+  return move ? move.stuckBefore : null;
+}
+
 export function stillStuckSlotMigrations(
   previous: readonly SlotMigrationFinding[] | undefined,
   judged: Pick<SlotMigrationJudgement, 'stuck' | 'held' | 'unseen'>,
