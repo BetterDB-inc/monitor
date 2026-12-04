@@ -20,6 +20,7 @@ import {
   PLACEMENT_PING_TIMEOUT_MS,
   PLACEMENT_PROPOSAL_TTL_MS,
   PLACEMENT_ROLLBACK_RETRYABLE,
+  placementLatencyLimitMs,
   placementVerifyMinutes,
 } from '@betterdb/shared';
 import type { StoragePort } from '@app/common/interfaces/storage-port.interface';
@@ -77,15 +78,12 @@ import {
   guardThresholdMs,
   guardTripMessage,
   guardUnlistedMessage,
-  loopLagLimitMs,
   measuredBaselineMs,
   monitorOfLoadBefore,
   PLACEMENT_GUARD_BASELINE_ROUNDS,
   PLACEMENT_GUARD_BLIND_LOG_MS,
   PingWindow,
-  PLACEMENT_GUARD_MAX_GAP_MS,
   pingBaselineOf,
-  PLACEMENT_GUARD_TRIP_MS,
   type GuardedNode,
   type PlacementPingBaseline,
 } from './placement-guard';
@@ -456,10 +454,8 @@ type PingReply = { rtt: Exclude<NodePing, 'in_flight'>; at: number };
 
 type LagRead = { lagMs: number; readAt: number };
 
-const withoutLag = <T extends NodePing>(rtt: T, lag: LagRead, at: number): T =>
-  typeof rtt === 'number'
-    ? (Math.max(0, rtt - Math.max(0, lag.lagMs - (lag.readAt - at))) as T)
-    : rtt;
+const lagExplains = (rtt: number, lag: LagRead, at: number, limitMs: number): boolean =>
+  rtt > limitMs && rtt - Math.max(0, lag.lagMs - (lag.readAt - at)) <= limitMs;
 
 const rollsBack = (action: PlacementAction) =>
   action.kind === 'rollback' || action.state === 'rolling_back';
@@ -562,8 +558,6 @@ export class PlacementRunner implements SlotMoveFollower {
   private readonly pings = new PingWindow();
   private readonly guards = new Map<string, ActionGuard>();
   private readonly guardEvents = new Set<Promise<void>>();
-  private skipping: { since: number; warned: boolean } | null = null;
-  private countedAt: number | null = null;
   private blindWarnedAt: number | null = null;
   private stopped = false;
   private readonly unsavedEvents = new Map<string, string>();
@@ -2165,7 +2159,7 @@ export class PlacementRunner implements SlotMoveFollower {
       ),
     );
     const lag = await this.readLag('verify');
-    if (lag.lagMs > loopLagLimitMs(action.settingsSnapshot)) return;
+    const limitMs = placementLatencyLimitMs(action.settingsSnapshot);
     const kept = this.verifyPings.get(action.id) ?? [];
     kept.push({
       at: now,
@@ -2176,9 +2170,10 @@ export class PlacementRunner implements SlotMoveFollower {
           return rtt === 'no_slot' ||
             rtt === 'not_kept' ||
             rtt === 'unlisted' ||
-            rtt === 'in_flight'
+            rtt === 'in_flight' ||
+            (rtt !== null && lagExplains(rtt, lag, at, limitMs))
             ? []
-            : [[nodeId, withoutLag(rtt, lag, at)]];
+            : [[nodeId, rtt]];
         }),
       ),
       unlisted: nodes.filter((_, index) => replies[index].rtt === 'unlisted'),
@@ -2565,7 +2560,7 @@ export class PlacementRunner implements SlotMoveFollower {
   private async guardOnce(): Promise<Promise<void>[]> {
     const now = this.now();
     const tick = this.clock();
-    const lateMs = await this.loopDelayMs('guard');
+    await this.loopDelayMs('guard');
     const watched = this.watchedSteps().map(({ entry, step }) => ({
       entry,
       step,
@@ -2594,11 +2589,6 @@ export class PlacementRunner implements SlotMoveFollower {
     for (const seedId of [...this.guardSettings.keys()]) {
       if (!seeds.has(seedId)) this.guardSettings.delete(seedId);
     }
-    const lateLimit = this.guardLagLimitMs(watched);
-    if (watched.length > 0 && lateMs > lateLimit) {
-      await Promise.all([...seeds].map((seedId) => this.readGuardSettings(seedId)));
-      return this.skipRound(tick, lateLimit);
-    }
     const [{ replies, lag }] = await Promise.all([
       Promise.all(
         watched.map(({ entry, nodes }) => this.pingAll(entry.action.connectionId, nodes)),
@@ -2608,26 +2598,10 @@ export class PlacementRunner implements SlotMoveFollower {
     if (this.watchedSteps().length === 0) {
       this.port.keepPingClients(this.verifiedPingNodes(this.verifyingEntries()));
     }
-    const lagLimit = this.guardLagLimitMs(watched);
     if (this.stopped) return [];
-    if (watched.length === 0) {
-      this.skipping = null;
-      this.countedAt = null;
-    } else if (lag.lagMs > lagLimit) {
-      return this.skipRound(tick, lagLimit);
-    } else {
-      if (this.countedAt !== null && tick - this.countedAt <= PLACEMENT_GUARD_MAX_GAP_MS) {
-        this.skipping = null;
-      }
-      this.countedAt = tick;
-      this.warnBlind(replies.flat(), tick);
-    }
+    this.warnBlind(replies.flat(), tick);
     return watched.flatMap(({ entry, step, nodes }, index) => {
-      const timed = replies[index].map((reply) => ({
-        ...reply,
-        rtt: withoutLag(reply.rtt, lag, reply.at),
-      }));
-      const started = this.guardStep(entry, step, nodes, timed, now, tick);
+      const started = this.guardStep(entry, step, nodes, replies[index], lag, now, tick);
       return started ? [started] : [];
     });
   }
@@ -2647,27 +2621,6 @@ export class PlacementRunner implements SlotMoveFollower {
   private async readLag(reader: LoopDelayReader): Promise<LagRead> {
     const lagMs = await this.loopDelayMs(reader);
     return { lagMs, readAt: this.clock() };
-  }
-
-  private guardLagLimitMs(watched: readonly { entry: Entry }[]): number {
-    return Math.min(
-      ...watched.map(({ entry }) =>
-        loopLagLimitMs(
-          this.guardSettings.get(entry.action.connectionId) ?? entry.action.settingsSnapshot,
-        ),
-      ),
-    );
-  }
-
-  private skipRound(tick: number, lagLimitMs: number): [] {
-    if (!this.skipping) this.skipping = { since: tick, warned: false };
-    if (!this.skipping.warned && tick - this.skipping.since >= PLACEMENT_GUARD_TRIP_MS) {
-      this.skipping.warned = true;
-      this.warn(
-        `The placement guard skipped its PING rounds for ${PLACEMENT_GUARD_TRIP_MS / 1_000} seconds: the event loop was held up by more than ${lagLimitMs} ms.`,
-      );
-    }
-    return [];
   }
 
   private async readGuardSettings(seedId: string): Promise<void> {
@@ -2695,6 +2648,7 @@ export class PlacementRunner implements SlotMoveFollower {
     step: PlacementStep,
     nodes: readonly GuardedNode[],
     replies: readonly PingReply[],
+    lag: LagRead,
     now: number,
     tick: number,
   ): Promise<void> | null {
@@ -2727,7 +2681,6 @@ export class PlacementRunner implements SlotMoveFollower {
       const unlisted = rtt === 'unlisted';
       if (unlisted && !primaries.includes(node.nodeId)) return;
       const read = unlisted ? null : rtt;
-      this.pings.add(key, at, read);
       const p50Ms = ownBaseline ? node.p50Ms : measured(node.nodeId, read);
       const thresholdMs =
         p50Ms === undefined
@@ -2737,6 +2690,7 @@ export class PlacementRunner implements SlotMoveFollower {
               p50Ms,
             );
       if (read === null || read > thresholdMs) allFast = false;
+      if (read === null || !lagExplains(read, lag, at, thresholdMs)) this.pings.add(key, at, read);
       if (!slow && this.pings.tripped(key, thresholdMs, since.at)) {
         slow = {
           node,

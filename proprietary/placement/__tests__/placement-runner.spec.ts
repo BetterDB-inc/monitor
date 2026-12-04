@@ -2450,43 +2450,28 @@ describe('PlacementRunner', () => {
         expect(port.cancels).toEqual(['src', 'src']);
       });
 
-      it('warns about skipped rounds on time when the wall clock steps back', async () => {
-        for (let second = 0; second < 12; second += 1) lagged.add(now + second * 1_000);
-
-        await guardFor(2);
-        wallShift = -60 * 60_000;
-        await guardFor(5);
-
-        expect(warnings.filter((each) => each.includes('skipped'))).toHaveLength(1);
-      });
-
-      it('keeps counted rounds that the wall clock brings closer apart when it steps back', async () => {
-        port.pings.set('t1', 200);
-        for (let second = 0; second < 12; second += 1) {
-          if (second % 3 !== 0) lagged.add(now + second * 1_000);
-        }
-
-        await guardFor(3);
-        wallShift = -60 * 60_000;
-        await guardFor(5);
-
-        expect(port.cancels).toEqual([]);
-        expect(warnings.filter((each) => each.includes('skipped'))).toHaveLength(1);
-      });
-
-      it('sends no PING in a round that started late', async () => {
+      it('PINGs in a round whose timer fired late', async () => {
         await guardFor(1);
         const before = port.pinged.length;
         lagged.add(now);
 
         await guardFor(1);
 
-        expect(port.pinged).toHaveLength(before);
+        expect(port.pinged.length).toBeGreaterThan(before);
       });
 
-      it('does not count a round with event-loop lag over 100 ms as slow', async () => {
+      it('counts a slow reply in a round whose timer fired late', async () => {
         port.pings.set('t1', 200);
-        for (let second = 0; second < 8; second += 1) lagged.add(now + second * 1_000);
+        for (let second = 0; second < 8; second += 1) delays.push(150, 0);
+
+        await guardFor(6);
+
+        expect(port.cancels).toEqual(['src']);
+      });
+
+      it('does not count a reply as slow when the event-loop lag could explain it', async () => {
+        port.pings.set('t1', 200);
+        for (let second = 0; second < 8; second += 1) delays.push(0, 150);
 
         await guardFor(8);
 
@@ -2494,55 +2479,26 @@ describe('PlacementRunner', () => {
         expect(port.tripped).toEqual([]);
       });
 
-      it('warns once when event-loop lag keeps the guard skipping rounds for 5 seconds', async () => {
-        for (let second = 0; second < 12; second += 1) lagged.add(now + second * 1_000);
+      it('trips on a node that stays over its threshold after the lag on a busy monitor', async () => {
+        port.pings.set('t1', 200);
+        for (let second = 0; second < 8; second += 1) delays.push(30, 30);
 
-        await guardFor(5);
+        await guardFor(6);
+
+        expect(port.cancels).toEqual(['src']);
         expect(warnings.join('\n')).not.toContain('skipped');
-        await guardFor(7);
-
-        expect(warnings.filter((each) => each.includes('skipped'))).toEqual([
-          'The placement guard skipped its PING rounds for 5 seconds: the event loop was held up by more than 25 ms.',
-        ]);
       });
 
-      it('drops a round whose timer fired late', async () => {
-        port.pings.set('t1', 200);
-        for (let second = 0; second < 8; second += 1) delays.push(150, 0);
+      it('trips on a node that times out however much the event loop lagged', async () => {
+        port.pings.set('t1', null);
+        for (let second = 0; second < 8; second += 1) delays.push(150, 150);
 
-        await guardFor(8);
+        await guardFor(6);
 
-        expect(port.cancels).toEqual([]);
+        expect(port.cancels).toEqual(['src']);
       });
 
-      it('drops a round whose PINGs were out while the event loop was held up', async () => {
-        port.pings.set('t1', 200);
-        for (let second = 0; second < 8; second += 1) delays.push(0, 150);
-
-        await guardFor(8);
-
-        expect(port.cancels).toEqual([]);
-      });
-
-      it('drops a round whose PINGs were out while the event loop lagged over half the PING limit', async () => {
-        port.pings.set('t1', 200);
-        for (let second = 0; second < 8; second += 1) delays.push(0, 60);
-
-        await guardFor(8);
-
-        expect(port.cancels).toEqual([]);
-      });
-
-      it('drops a round whose timer fired later than half the PING limit', async () => {
-        port.pings.set('t1', 200);
-        for (let second = 0; second < 8; second += 1) delays.push(60, 0);
-
-        await guardFor(8);
-
-        expect(port.cancels).toEqual([]);
-      });
-
-      it('counts a round whose lag is under half the PING limit', async () => {
+      it('counts a round whose lag is small', async () => {
         port.pings.set('t1', 200);
         for (let second = 0; second < 8; second += 1) delays.push(20, 20);
 
@@ -2551,13 +2507,28 @@ describe('PlacementRunner', () => {
         expect(port.cancels).toEqual(['src']);
       });
 
-      it('times a counted round without the event-loop lag in it', async () => {
-        port.pings.set('t1', 60);
-        for (let second = 0; second < 8; second += 1) delays.push(0, 20);
+      it('never counts a reply as in time by taking the lag off it', async () => {
+        port.pings.set('t1', 70);
+        for (let second = 0; second < 12; second += 1) delays.push(0, second % 2 === 0 ? 0 : 24);
 
-        await guardFor(8);
+        await guardFor(12);
 
+        expect(port.cancels).toEqual(['src']);
+      });
+
+      it('counts a fast reply as in time even when the event loop lagged', async () => {
+        port.pings.set('t1', 200);
+        await guardFor(3);
+        port.pings.set('t1', 1);
+        lagged.add(now);
+        await guardFor(1);
+        port.pings.set('t1', 200);
+
+        await guardFor(3);
         expect(port.cancels).toEqual([]);
+        await guardFor(3);
+
+        expect(port.cancels).toEqual(['src']);
       });
 
       it('does not take a stall after the PING replies off their times', async () => {
@@ -2583,6 +2554,7 @@ describe('PlacementRunner', () => {
         expect(port.cancels).toEqual(['src']);
       });
 
+
       it('does not take a stall that begins after the PING replies off their times', async () => {
         let replied = 0;
         loopDelay = (reader) => {
@@ -2597,6 +2569,7 @@ describe('PlacementRunner', () => {
 
         expect(port.cancels).toEqual(['src']);
       });
+
 
       it('takes off a reply only the lag that came before it', async () => {
         const ping = port.pingNode.bind(port);
@@ -2620,7 +2593,8 @@ describe('PlacementRunner', () => {
         expect(port.cancels).toEqual(['src']);
       });
 
-      it('skips rounds on half the PING limit the policy has now', async () => {
+
+      it('decides a lagged reply on the threshold the policy has now', async () => {
         one.setGate(
           async () => ({ allowed: true, blockers: [], warnings: [] }),
           async () => storedPolicy({ abortLatencyMs: 150 }),
@@ -2628,44 +2602,7 @@ describe('PlacementRunner', () => {
         port.pings.set('t1', 400);
         for (let second = 0; second < 8; second += 1) delays.push(60, 60);
 
-        await guardFor(8);
-
-        expect(port.cancels).toEqual(['src']);
-      });
-
-      it('warns with the lag limit it skipped rounds on', async () => {
-        for (let second = 0; second < 12; second += 1) delays.push(30, 0);
-
-        await guardFor(12);
-
-        expect(warnings.filter((each) => each.includes('skipped'))).toEqual([
-          'The placement guard skipped its PING rounds for 5 seconds: the event loop was held up by more than 25 ms.',
-        ]);
-      });
-
-      it('warns when lag leaves its counted rounds too far apart to trip on', async () => {
-        port.pings.set('t1', 200);
-        for (let second = 0; second < 12; second += 1) {
-          if (second % 3 !== 0) lagged.add(now + second * 1_000);
-        }
-
-        await guardFor(12);
-
-        expect(port.cancels).toEqual([]);
-        expect(warnings.filter((each) => each.includes('skipped'))).toEqual([
-          'The placement guard skipped its PING rounds for 5 seconds: the event loop was held up by more than 25 ms.',
-        ]);
-      });
-
-      it('does not count a round with event-loop lag over 100 ms as in time either', async () => {
-        port.pings.set('t1', 200);
-        await guardFor(3);
-        port.pings.set('t1', 1);
-        lagged.add(now);
-        await guardFor(1);
-        port.pings.set('t1', 200);
-
-        await guardFor(3);
+        await guardFor(7);
 
         expect(port.cancels).toEqual(['src']);
       });
@@ -5095,7 +5032,7 @@ describe('PlacementRunner', () => {
       await one.followRuns('seed-a');
     };
 
-    it('drops a verify PING round in which the event loop lagged after the PINGs', async () => {
+    it('leaves out a verify reply that the event-loop lag could explain', async () => {
       await start();
       ownedBySrc([[20, 100]]);
       port.pings.set('t1', 80);
@@ -5113,7 +5050,7 @@ describe('PlacementRunner', () => {
       expect((await stored()).state).toBe('succeeded');
     });
 
-    it('drops a verify PING round whose lag is over half the PING limit', async () => {
+    it('leaves out a verify reply that the lag could bring under the PING limit', async () => {
       await start();
       ownedBySrc([[20, 100]]);
       port.pings.set('t1', 80);
@@ -5131,7 +5068,7 @@ describe('PlacementRunner', () => {
       expect((await stored()).state).toBe('succeeded');
     });
 
-    it('counts a verify PING round whose lag is under half the PING limit', async () => {
+    it('counts a verify reply that stays over the PING limit after the lag', async () => {
       await start();
       ownedBySrc([[20, 100]]);
       port.pings.set('t1', 80);
@@ -5148,23 +5085,24 @@ describe('PlacementRunner', () => {
       expect((await stored()).state).toBe('rolling_back');
     });
 
-    it('judges a counted verify PING round without the event-loop lag in it', async () => {
+    it('never lowers the verify PING median by taking the lag off a reply', async () => {
       await start();
       ownedBySrc([[20, 100]]);
-      port.pings.set('t1', 60);
+      port.pings.set('t1', 70);
       let seen = port.pinged.length;
+      let rounds = 0;
       loopDelay = (reader) => {
         if (reader !== 'verify') return undefined;
-        const lag = port.pinged.length > seen ? 20 : 0;
+        if (port.pinged.length === seen) return 0;
         seen = port.pinged.length;
-        return lag;
+        rounds += 1;
+        return rounds % 3 === 0 ? 0 : 24;
       };
 
       await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
 
-      expect((await stored()).state).toBe('succeeded');
+      expect((await stored()).state).toBe('rolling_back');
     });
-
     it('does not take a stall that begins after the verify PING replies off their times', async () => {
       await start();
       ownedBySrc([[20, 100]]);
