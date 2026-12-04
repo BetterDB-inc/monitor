@@ -1,5 +1,5 @@
 {
-  "commit": "591a4781",
+  "commit": "8d7e9363",
   "files": {
     "apps/api/src/cluster/shard-load.ts": "d984d27ee33c32feec820cc29e11092fa65abc3bdb21407582fd5bd54b96d2e6",
     "apps/api/src/common/utils/cloud-mode.ts": "967e14987609251d0202c74027df487178604f3c22d1c696fb536f5912304a04",
@@ -24,6 +24,6 @@
     "proprietary/placement/placement-support.ts": "8b617438074d67ba474032c7119db2cd0f203bcba83760c8719a28395f14c2e5",
     "proprietary/placement/placement-trigger.ts": "fe043a7d126d5fea7b897de056bc82939b24d7e4f5d0c05dc09a56bc11b338f2",
     "proprietary/placement/placement-verifier.ts": "8739c29ea6ac7d32916d91819351cc9945dabcfc1eec172d887b2f9b349434ca",
-    "proprietary/placement/placement.service.ts": "ec7a9965099be97fa7fee56156ef71e69bac5de6718f1f3a1f3ddc4b4474edf5"
+    "proprietary/placement/placement.service.ts": "03633eb75517cac28cb5b3c2e13200ea99c3a8597e2d4ac9ff0b10a7ee68f8cb"
   }
 }
