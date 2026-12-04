@@ -168,6 +168,7 @@ import {
   ScheduledCaptureQueryOptions,
   ScheduledCapturePatch,
   PlacementActionExpect,
+  PlacementRollbackLink,
 } from '../../common/interfaces/storage-port.interface';
 import type {
   ActorSource,
@@ -5036,6 +5037,34 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     });
   }
 
+  async createPlacementRollback(
+    rollback: PlacementAction,
+    steps: PlacementStep[],
+    link: PlacementRollbackLink,
+  ): Promise<{ rollback: PlacementAction; original: PlacementAction } | null> {
+    const originalId = rollback.rollbackOf;
+    if (originalId === null) {
+      throw new Error(`Placement rollback ${rollback.id} rolls back no action`);
+    }
+    assertPlacementSteps(rollback, steps);
+    if (link.from.length === 0) return null;
+    const stored = placementActionToCreate(rollback, Date.now());
+    return this.inTransaction(async (client) => {
+      const linked = await client.query(
+        `UPDATE placement_actions SET rolled_back_by = $1
+         WHERE id = $2 AND state = ANY($3::text[])
+           AND rolled_back_by IS NOT DISTINCT FROM $4
+         RETURNING *`,
+        [rollback.id, originalId, [...link.from], link.rolledBackBy],
+      );
+      if (linked.rowCount === 0) return null;
+      return {
+        rollback: await insertPlacementAction(client, stored, steps),
+        original: placementFromRow<PlacementAction>(PLACEMENT_ACTION_COLUMNS, linked.rows[0]),
+      };
+    });
+  }
+
   async getPlacementAction(
     id: string,
   ): Promise<{ action: PlacementAction; steps: PlacementStep[] } | null> {
@@ -5075,6 +5104,9 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (params.startedOnly) where.push('started_at IS NOT NULL');
     if (params.verifiedFrom !== undefined) {
       where.push(`verified_at >= ${arg(params.verifiedFrom)}`);
+    }
+    if (params.openOrEndedFrom !== undefined) {
+      where.push(`(ended_at IS NULL OR ended_at >= ${arg(params.openOrEndedFrom)})`);
     }
     if (params.from !== undefined) where.push(`created_at >= ${arg(params.from)}`);
     if (params.to !== undefined) where.push(`created_at <= ${arg(params.to)}`);

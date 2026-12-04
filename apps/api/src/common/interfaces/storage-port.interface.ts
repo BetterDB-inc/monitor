@@ -616,6 +616,11 @@ export interface PlacementActionExpect {
   rolledBackBy?: string | null;
 }
 
+export interface PlacementRollbackLink {
+  from: readonly PlacementActionState[];
+  rolledBackBy: string | null;
+}
+
 export interface StoragePort {
   initialize(): Promise<void>;
   close(): Promise<void>;
@@ -900,6 +905,11 @@ export interface StoragePort {
     action: PlacementAction,
     steps: PlacementStep[],
   ): Promise<PlacementAction | null>;
+  createPlacementRollback(
+    rollback: PlacementAction,
+    steps: PlacementStep[],
+    link: PlacementRollbackLink,
+  ): Promise<{ rollback: PlacementAction; original: PlacementAction } | null>;
   getPlacementAction(
     id: string,
   ): Promise<{ action: PlacementAction; steps: PlacementStep[] } | null>;
