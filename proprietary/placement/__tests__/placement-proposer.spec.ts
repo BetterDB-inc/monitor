@@ -517,6 +517,19 @@ describe('PlacementProposer', () => {
       expect(await stored(t)).toEqual([['p1', 'approved', 1]]);
     });
 
+    it.each([
+      ['migrations', { maxMigrationsPerHour: 0 }],
+      ['bytes', { maxBytesPerHour: 0 }],
+    ] as const)('starts nothing in Auto when the policy allows 0 %s an hour', async (_what, settings) => {
+      const t = auto();
+      t.setSettings(settings);
+
+      await t.proposer.proposeFor('seed');
+
+      expect(await stored(t)).toEqual([]);
+      expect(t.proposer.autoHoldOf('seed', 'src')?.reason).toBe('no_room');
+    });
+
     it('starts one Auto action at a time', async () => {
       const t = auto();
       t.plans.set('seed', [plan('src'), plan('src2', ['t3', 't4'])]);
