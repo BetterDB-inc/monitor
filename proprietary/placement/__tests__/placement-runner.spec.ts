@@ -5376,8 +5376,6 @@ describe('PlacementRunner', () => {
               host: 'h',
               port: 1,
             },
-            host: 'h',
-            port: 1,
             issues: [],
             recent,
             now,
