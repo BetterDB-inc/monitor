@@ -387,6 +387,23 @@ describe('Actions page', () => {
       await waitFor(() => expect(api.reject).toHaveBeenCalledWith('conn-1', ID, undefined, true));
     });
 
+    it('forgets the stop-proposing choice when the reject form is cancelled', async () => {
+      api.inbox.mockResolvedValue(page([actionItem(drift)]));
+      api.get.mockResolvedValue(drift);
+      renderPage();
+      fireEvent.click(await screen.findByRole('button', { name: 'Reject' }));
+      fireEvent.click(
+        screen.getByRole('checkbox', { name: 'Stop proposing this for loglevel on this cluster' }),
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Reject' }));
+      expect(
+        screen.getByRole('checkbox', { name: 'Stop proposing this for loglevel on this cluster' }),
+      ).not.toBeChecked();
+      fireEvent.click(screen.getByRole('button', { name: 'Confirm reject' }));
+      await waitFor(() => expect(api.reject).toHaveBeenCalledWith('conn-1', ID, undefined));
+    });
+
     it('says what CONFIG REWRITE writes next to its checkbox', async () => {
       renderPage();
       await screen.findByText('Set p to yes on every node');

@@ -66,6 +66,9 @@ import {
 } from './inbox-sources';
 
 export const REJECTED_REASON_MAX = 500;
+// Marks a rejection that also switched the finding off; the ignore, not the rejection, then
+// keeps it from being proposed, so removing the ignore brings it back at once.
+export const ACTION_IGNORED_MESSAGE = 'Rejected, and not proposed again on this cluster.';
 
 const PLACEMENT_REASON_MAP: Partial<Record<PlacementSupportReason, ActionSupportReason>> = {
   per_node_connections: 'not_cluster',
@@ -520,12 +523,12 @@ export class ActionsService {
         (await this.storage.transitionAction(id, ['proposed'], {
           state: 'rejected',
           rejectedReason: trimmed,
-          message: 'Rejected.',
+          message: ignoreKey !== null ? ACTION_IGNORED_MESSAGE : 'Rejected.',
         })) ??
         (await this.storage.transitionAction(id, ['approved'], {
           state: 'rejected',
           rejectedReason: trimmed,
-          message: 'Cancelled before it ran.',
+          message: ignoreKey !== null ? ACTION_IGNORED_MESSAGE : 'Cancelled before it ran.',
         }));
       if (rejected) {
         result = { status: 'rejected', action: rejected };

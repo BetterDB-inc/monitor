@@ -10,7 +10,7 @@ import type { StoragePort } from '@app/common/interfaces/storage-port.interface'
 import { ConnectionRegistry } from '@app/connections/connection-registry.service';
 import { Feature } from '@proprietary/licenses';
 import type { ActionDraft, ActionKindHandler } from './action-kind';
-import { ActionsService, newAction } from './actions.service';
+import { ACTION_IGNORED_MESSAGE, ActionsService, newAction } from './actions.service';
 
 export const ACTION_PROPOSE_EVERY_MS = 60_000;
 export const ACTION_REJECTION_MEMORY_MS = 7 * 24 * 60 * 60_000;
@@ -165,7 +165,9 @@ export class ActionProposerService implements OnModuleInit, OnModuleDestroy {
       limit: 200,
     });
     const rejected = page.items.filter(
-      (action) => (action.endedAt ?? action.createdAt) >= now - ACTION_REJECTION_MEMORY_MS,
+      (action) =>
+        action.message !== ACTION_IGNORED_MESSAGE &&
+        (action.endedAt ?? action.createdAt) >= now - ACTION_REJECTION_MEMORY_MS,
     );
     return [...rejected, ...(await this.recentlyReverted(connectionId, handler, now))];
   }

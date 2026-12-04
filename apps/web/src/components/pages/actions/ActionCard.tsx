@@ -123,7 +123,9 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
       await reject.mutateAsync({
         id: action.id,
         reason: reason.trim() || undefined,
-        ...(ignore && action.ignoreKey ? { ignore: true } : {}),
+        ...(ignore && rejecting && action.state === 'proposed' && action.ignoreKey
+          ? { ignore: true }
+          : {}),
       });
       setRejecting(false);
     } catch (err) {
@@ -218,7 +220,14 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
                   >
                     Confirm reject
                   </Button>
-                  <Button variant="ghost" size="sm" onClick={() => setRejecting(false)}>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => {
+                      setRejecting(false);
+                      setIgnore(false);
+                    }}
+                  >
                     Cancel
                   </Button>
                 </div>

@@ -402,34 +402,69 @@ describe('ConfigSetKind drift discovery', () => {
       );
     });
 
-    it('starts again after a read that could not see every node', async () => {
+    it('proposes nothing on a read that could not see every node, and keeps counting', async () => {
       const { kind, clock, byId } = setup(fakeNodes(['100', '100', '0']));
       for (const minute of [0, 10]) {
         clock.now = minute * MINUTE;
         await kind.discover('seed');
       }
       byId.get('n1')!.unreadable = true;
-      clock.now = 20 * MINUTE;
-      expect(await kind.discover('seed')).toEqual([]);
-      byId.get('n1')!.unreadable = false;
       clock.now = 30 * MINUTE;
       expect(await kind.discover('seed')).toEqual([]);
-      clock.now = 60 * MINUTE;
+      byId.get('n1')!.unreadable = false;
+      clock.now = 40 * MINUTE;
       expect(await kind.discover('seed')).toHaveLength(1);
     });
 
-    it('starts again after the nodes could not be listed, and the failure reaches the proposer', async () => {
+    it('keeps counting after the nodes could not be listed, and the failure reaches the proposer', async () => {
       const { kind, clock, cluster } = setup(fakeNodes(['100', '100', '0']));
       await kind.discover('seed');
       cluster.readSlotMoves.mockRejectedValueOnce(new Error('down'));
       clock.now = 10 * MINUTE;
       await expect(kind.discover('seed')).rejects.toThrow('down');
-      for (const minute of [20, 30, 40]) {
-        clock.now = minute * MINUTE;
-        expect(await kind.discover('seed')).toEqual([]);
-      }
-      clock.now = 50 * MINUTE;
+      clock.now = 20 * MINUTE;
+      expect(await kind.discover('seed')).toEqual([]);
+      clock.now = 30 * MINUTE;
       expect(await kind.discover('seed')).toHaveLength(1);
+    });
+
+    it('measures the 30 minutes to the read that last saw the difference', async () => {
+      const { kind, clock } = setup(fakeNodes(['100', '100', '0']));
+      for (const minute of [0, 11, 22]) {
+        clock.now = minute * MINUTE;
+        await kind.discover('seed');
+      }
+      clock.now = 30 * MINUTE;
+      expect(await kind.discover('seed')).toEqual([]);
+      clock.now = 33 * MINUTE;
+      expect(await kind.discover('seed')).toHaveLength(1);
+    });
+
+    it('leaves out a difference an approved action is fixing, or one fixed since the last read', async () => {
+      const kit = setup(fakeNodes(['100', '100', '0']));
+      const [draft] = await kit.settle();
+      const taken = (state: Action['state'], endedAt: number | null) =>
+        configSetAction({
+          findingKey: draft.findingKey,
+          state,
+          endedAt,
+          payload: draft.payload,
+        });
+      kit.storage.listActions.mockResolvedValueOnce({
+        items: [taken('approved', null)],
+        nextCursor: null,
+      });
+      expect(await kit.kind.discover('seed')).toEqual([]);
+      kit.storage.listActions.mockResolvedValueOnce({
+        items: [taken('succeeded', kit.clock.now + 1)],
+        nextCursor: null,
+      });
+      expect(await kit.kind.discover('seed')).toEqual([]);
+      kit.storage.listActions.mockResolvedValueOnce({
+        items: [taken('succeeded', kit.clock.now - 1)],
+        nextCursor: null,
+      });
+      expect(await kit.kind.discover('seed')).toHaveLength(1);
     });
   });
 

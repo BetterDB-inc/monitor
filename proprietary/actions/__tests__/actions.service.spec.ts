@@ -422,7 +422,10 @@ describe('ActionsService', () => {
       const result = await k.service.reject('seed', action.id, undefined, adminRequest(), {
         ignore: true,
       });
-      expect(result).toMatchObject({ status: 'rejected', action: { state: 'rejected' } });
+      expect(result).toMatchObject({
+        status: 'rejected',
+        action: { state: 'rejected', message: 'Rejected, and not proposed again on this cluster.' },
+      });
       expect(await k.storage.listActionIgnores('seed')).toEqual([
         {
           connectionId: 'seed',

@@ -1,5 +1,6 @@
 import { ACTION_PROPOSAL_TTL_MS } from '@betterdb/shared';
 import { ActionProposerService } from '../action-proposer.service';
+import { ACTION_IGNORED_MESSAGE } from '../actions.service';
 import { draft, kit, type Kit } from './action-test-kit';
 
 function proposer(k: Kit, connections = [{ id: 'seed', isConnected: true }]) {
@@ -164,6 +165,26 @@ describe('ActionProposerService', () => {
       expect((await stored(k)).filter((each) => each.state === 'proposed')).toEqual([]);
     }
     await run.tick(now + 6 * day + 60_000);
+    expect(
+      (await stored(k)).filter((each) => each.state === 'proposed').map((each) => each.findingKey),
+    ).toEqual(['drift:p:b']);
+  });
+
+  it('leaves a rejection that switched the finding off to the ignore, so removing it brings the finding back', async () => {
+    const k = await kit();
+    k.handlers[0].replaces = (existing, next) =>
+      existing.findingKey.startsWith('drift:p:') && next.findingKey.startsWith('drift:p:');
+    k.handlers[0].discover.mockResolvedValue([draft('drift:p:a')]);
+    const run = proposer(k);
+    const now = Date.now();
+    await run.tick(now);
+    const [first] = await stored(k);
+    await k.storage.transitionAction(first.id, ['proposed'], {
+      state: 'rejected',
+      message: ACTION_IGNORED_MESSAGE,
+    });
+    k.handlers[0].discover.mockResolvedValue([draft('drift:p:b')]);
+    await run.tick(now + 1_000);
     expect(
       (await stored(k)).filter((each) => each.state === 'proposed').map((each) => each.findingKey),
     ).toEqual(['drift:p:b']);
