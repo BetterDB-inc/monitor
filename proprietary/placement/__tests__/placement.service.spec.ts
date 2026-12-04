@@ -192,6 +192,7 @@ async function setup(options: Setup = {}) {
     hasFeature: jest.fn(() => options.enterprise !== false),
     isValidationComplete: jest.fn(() => options.licenceValidated !== false),
     lastValidationFailed: jest.fn(() => options.licenceFailed === true),
+    getLicenseTier: jest.fn(() => (options.enterprise === false ? 'pro' : 'enterprise')),
   };
   const webhooks = { dispatchPlacementModeChanged: jest.fn(async () => {}) };
   const config = { get: jest.fn((key: string) => env[key as keyof typeof env]) };
@@ -1123,6 +1124,11 @@ describe('PlacementService', () => {
       });
     });
 
+    it('reports the licence tier the upgrade prompt names', async () => {
+      const { service } = await setup({ enterprise: false });
+      expect(service.licenseTier()).toBe('pro');
+    });
+
     it('refuses Auto while BETTERDB_PLACEMENT_AUTO is off', async () => {
       const { service } = await setup({ env: { BETTERDB_PLACEMENT_AUTO: 'false' } });
       expect((await service.getStatus('seed')).selectableModes).not.toContain('auto');
@@ -1190,6 +1196,18 @@ describe('PlacementService', () => {
         timestamp: expect.any(Number),
         instance: { host: '10.0.0.1', port: 7001 },
       });
+    });
+
+    it('sends a null email for a change made without sign-in', async () => {
+      const { service, webhooks } = await setup();
+
+      await service.setMode('seed', 'approve', ANONYMOUS_PLACEMENT_ACTOR);
+
+      expect(webhooks.dispatchPlacementModeChanged).toHaveBeenCalledWith(
+        expect.objectContaining({
+          actor: { via: 'anonymous', userId: 'anonymous', email: null },
+        }),
+      );
     });
 
     it('clears the opt-in when an admin moves off Auto', async () => {
