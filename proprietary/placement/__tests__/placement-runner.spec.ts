@@ -836,6 +836,27 @@ describe('PlacementRunner', () => {
     expect(warnings.join('\n')).toContain('storage down');
   });
 
+  it('sends nothing for a move whose connection was removed while it was stored', async () => {
+    const one = runner();
+    const create = store.createPlacementAction.bind(store);
+    store.createPlacementAction = async (action, steps) => {
+      const created = await create(action, steps);
+      port.knows = () => false;
+      await one.connectionRemoved('seed');
+      return created;
+    };
+
+    await expect(one.run('seed-a', 'src', confirmed(), ACTOR, POLICY)).resolves.toMatchObject({
+      status: 'refused',
+    });
+
+    expect(port.sends).toEqual([]);
+    expect((await store.getPlacementAction('action-1'))?.action).toMatchObject({
+      state: 'expired',
+      message: 'The connection was removed while this action was open.',
+    });
+  });
+
   it('ends the open actions of a removed connection on a later tick when storage failed at removal', async () => {
     const one = runner();
     await one.run('seed-a', 'src', confirmed(), ACTOR, POLICY);
@@ -6145,7 +6166,7 @@ describe('PlacementRunner', () => {
         expect(await stored()).toMatchObject({ state: 'succeeded', rolledBackBy: 'action-9' });
       });
 
-      it('ends a rollback by hand on removal only once its start has linked it', async () => {
+      it('sends nothing for a rollback by hand whose connection was removed while it was stored', async () => {
         await passed();
         const create = store.createPlacementAction.bind(store);
         store.createPlacementAction = async (action, steps) => {
@@ -6156,15 +6177,21 @@ describe('PlacementRunner', () => {
           }
           return created;
         };
+        const sent = port.sends.length;
 
-        await one.rollbackAction('action-1', ACTOR, 'ui');
+        await expect(one.rollbackAction('action-1', ACTOR, 'ui')).resolves.toMatchObject({
+          status: 'refused',
+        });
+
+        expect(port.sends.length).toBe(sent);
         expect(await stored()).toMatchObject({ rolledBackBy: 'action-2' });
-        await one.tick();
-
         expect((await rollback()).action).toMatchObject({
           state: 'rollback_failed',
           message: 'The connection was removed while this action was open.',
         });
+        await one.tick();
+        expect(port.sends.length).toBe(sent);
+        expect((await rollback()).action.state).toBe('rollback_failed');
       });
 
       it('ends the stored rollback quietly when linking it to its move throws', async () => {

@@ -1433,6 +1433,14 @@ export class PlacementRunner implements SlotMoveFollower {
   }
 
   private async start(entry: Entry): Promise<Entry | null> {
+    if (this.removed.has(entry.action.connectionId)) {
+      await this.endUnstarted(
+        entry,
+        entry.action.kind === 'rollback' ? 'aborted' : 'expired',
+        CONNECTION_REMOVED,
+      );
+      return null;
+    }
     const startedAt = this.now();
     const running = await this.store.transitionPlacementAction(entry.action.id, ['approved'], {
       state: 'running',
