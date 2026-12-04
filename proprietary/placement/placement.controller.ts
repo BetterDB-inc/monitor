@@ -246,12 +246,13 @@ function statusShownTo(
   return { ...status, autoOptIn: { ...status.autoOptIn, email: null } };
 }
 
-function autoEntitlementError(): HttpException {
+function autoEntitlementError(currentTier: string): HttpException {
   return new HttpException(
     {
       statusCode: HttpStatus.PAYMENT_REQUIRED,
-      message: 'This feature requires a Enterprise license',
+      message: 'This feature requires an Enterprise license',
       feature: Feature.PLACEMENT_AUTO,
+      currentTier,
       requiredTier: 'Enterprise',
       upgradeUrl: 'https://betterdb.com/pricing',
     },
@@ -355,7 +356,7 @@ export class PlacementController {
       );
     } catch (err) {
       if (err instanceof PlacementModeError && err.blockedBy === 'tier') {
-        throw autoEntitlementError();
+        throw autoEntitlementError(this.placement.licenseTier());
       }
       if (err instanceof PlacementModeError) {
         throw new BadRequestException({ message: err.message, blockedBy: err.blockedBy });

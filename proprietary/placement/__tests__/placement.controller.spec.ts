@@ -33,6 +33,7 @@ function placement() {
     getStatus: jest.fn().mockResolvedValue(status),
     setMode: jest.fn().mockResolvedValue(status),
     setSettings: jest.fn().mockResolvedValue(status),
+    licenseTier: jest.fn().mockReturnValue('pro'),
   };
 }
 
@@ -88,9 +89,11 @@ describe('PlacementController', () => {
       status: 402,
       response: {
         statusCode: 402,
-        message: 'This feature requires a Enterprise license',
+        message: 'This feature requires an Enterprise license',
         feature: 'placementAuto',
+        currentTier: 'pro',
         requiredTier: 'Enterprise',
+        upgradeUrl: 'https://betterdb.com/pricing',
       },
     });
   });

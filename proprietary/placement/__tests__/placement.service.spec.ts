@@ -179,7 +179,10 @@ async function setup(options: Setup = {}) {
     STORAGE_TYPE: 'sqlite',
     ...options.env,
   };
-  const license = { hasFeature: jest.fn(() => options.enterprise !== false) };
+  const license = {
+    hasFeature: jest.fn(() => options.enterprise !== false),
+    getLicenseTier: jest.fn(() => (options.enterprise === false ? 'pro' : 'enterprise')),
+  };
   const webhooks = { dispatchPlacementModeChanged: jest.fn(async () => {}) };
   const config = { get: jest.fn((key: string) => env[key as keyof typeof env]) };
   const prometheus = { collectsClusterSlotStats: jest.fn(() => true), shardLoadStalenessMs: 90_000 };
@@ -1107,6 +1110,11 @@ describe('PlacementService', () => {
       await expect(service.setMode('seed', 'auto', admin, 'seed')).rejects.toMatchObject({
         blockedBy: 'tier',
       });
+    });
+
+    it('reports the licence tier the upgrade prompt names', async () => {
+      const { service } = await setup({ enterprise: false });
+      expect(service.licenseTier()).toBe('pro');
     });
 
     it('refuses Auto while BETTERDB_PLACEMENT_AUTO is off', async () => {

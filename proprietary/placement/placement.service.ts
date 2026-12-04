@@ -697,6 +697,10 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       });
   }
 
+  licenseTier(): string {
+    return this.license?.getLicenseTier() ?? 'community';
+  }
+
   async allowsRun(connectionId: string): Promise<boolean> {
     return (await this.runningMode(this.seedOf(connectionId))) !== 'observe';
   }
