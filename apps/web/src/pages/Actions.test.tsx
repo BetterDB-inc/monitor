@@ -1,0 +1,549 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { MemoryRouter } from 'react-router-dom';
+import type { ActionKindStatus, ActionView, InboxItem, InboxPage } from '@betterdb/shared';
+import { ApiError } from '../api/client';
+
+const { api, access } = vi.hoisted(() => ({
+  api: {
+    kinds: vi.fn(),
+    setMode: vi.fn(),
+    inbox: vi.fn(),
+    get: vi.fn(),
+    approve: vi.fn(),
+    reject: vi.fn(),
+    revert: vi.fn(),
+  },
+  access: { canMutate: true, licensed: true },
+}));
+
+vi.mock('../api/actions', () => ({ actionsApi: api }));
+vi.mock('../hooks/useConnection', () => ({
+  useConnection: () => ({ currentConnection: { id: 'conn-1' } }),
+}));
+vi.mock('../hooks/useLicense', () => ({
+  useLicense: () => ({ hasFeature: () => access.licensed }),
+}));
+vi.mock('../hooks/useCanMutate', () => ({ useCanMutate: () => access.canMutate }));
+
+import { Actions } from './Actions';
+
+const ID = 'act:11111111-aaaa';
+
+function view(overrides: Partial<ActionView> = {}): ActionView {
+  return {
+    id: ID,
+    connectionId: 'conn-1',
+    kind: 'config_set',
+    state: 'proposed',
+    modeAtCreation: 'approve',
+    findingKey: 'config:p',
+    title: 'Set p to yes on every node',
+    reason: 'The hazard says so.',
+    nodeIds: ['n1', 'n2'],
+    commands: [
+      { nodeId: 'n1', address: '10.0.0.1:6379', command: 'CONFIG SET p yes' },
+      { nodeId: 'n2', address: '10.0.0.2:6379', command: 'CONFIG SET p yes' },
+    ],
+    payload: {
+      hazardId: 'h',
+      parameter: 'p',
+      target: 'yes',
+      persist: false,
+      nodes: [],
+    },
+    gateDecisions: [],
+    proposedBy: 'system',
+    approvedBy: null,
+    rejectedReason: null,
+    result: null,
+    revertOf: null,
+    revertedBy: null,
+    createdAt: Date.now() - 60_000,
+    approvedAt: null,
+    startedAt: null,
+    endedAt: null,
+    expiresAt: Date.now() + 1_000_000,
+    message: null,
+    gate: { allowed: true, blockers: [], warnings: [], checkedAt: 1 },
+    revertible: false,
+    ...overrides,
+  };
+}
+
+function actionItem(action: ActionView): InboxItem {
+  return {
+    id: `action:${action.id}`,
+    source: 'action',
+    sourceId: action.id,
+    connectionId: 'conn-1',
+    kind: action.kind,
+    kindLabel: 'Apply a recommended config change',
+    title: action.title,
+    reason: action.reason,
+    state: action.state,
+    open: ['proposed', 'approved', 'running'].includes(action.state),
+    createdAt: action.createdAt,
+    expiresAt: action.expiresAt,
+    decidable: action.state === 'proposed',
+    link: `/actions?id=${encodeURIComponent(action.id)}`,
+    action,
+  };
+}
+
+const placementItem: InboxItem = {
+  id: 'placement:p1',
+  source: 'placement',
+  sourceId: 'p1',
+  connectionId: 'conn-1',
+  kind: 'slot_move',
+  kindLabel: 'Slot move',
+  title: 'Move slots off shard abcdef12',
+  reason: null,
+  state: 'proposed',
+  open: true,
+  createdAt: Date.now() - 120_000,
+  expiresAt: null,
+  decidable: false,
+  link: '/cluster',
+  action: null,
+};
+
+function kind(overrides: Partial<ActionKindStatus> = {}): ActionKindStatus {
+  return {
+    kind: 'config_set',
+    label: 'Apply a recommended config change',
+    description: 'Sets a config parameter.',
+    backedBy: 'actions',
+    mode: 'approve',
+    effectiveMode: 'approve',
+    selectableModes: ['observe', 'recommend', 'approve'],
+    support: { issues: [], maxMode: 'approve' },
+    settingsLink: null,
+    ...overrides,
+  };
+}
+
+const page = (items: InboxItem[]): InboxPage => ({
+  items,
+  nextCursor: null,
+  openCount: items.filter((item) => item.open).length,
+});
+
+function renderPage(url = '/actions') {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={[url]}>
+        <Actions />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+describe('Actions page', () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    access.canMutate = true;
+    access.licensed = true;
+    api.kinds.mockResolvedValue([kind()]);
+    api.inbox.mockImplementation((_id: string, params: { open: boolean }) =>
+      Promise.resolve(params.open ? page([placementItem, actionItem(view())]) : page([])),
+    );
+    api.get.mockResolvedValue(view());
+    api.approve.mockResolvedValue(view({ state: 'approved' }));
+    api.reject.mockResolvedValue(view({ state: 'rejected' }));
+    api.revert.mockResolvedValue({ original: view(), revert: view() });
+    api.setMode.mockResolvedValue(kind());
+  });
+
+  describe('inbox', () => {
+    it('lists generic actions with their commands and other pipelines with a review link', async () => {
+      renderPage();
+      expect(await screen.findByText('Set p to yes on every node')).toBeInTheDocument();
+      expect(screen.getByTestId('action-commands')).toHaveTextContent(
+        /10\.0\.0\.1:6379\s+CONFIG SET p yes/,
+      );
+      expect(screen.getByText('Move slots off shard abcdef12')).toBeInTheDocument();
+      expect(screen.getByRole('link', { name: 'Review' })).toHaveAttribute('href', '/cluster');
+    });
+
+    it('says when nothing is waiting', async () => {
+      api.inbox.mockResolvedValue(page([]));
+      renderPage();
+      expect(await screen.findByText('Nothing is waiting for a decision.')).toBeInTheDocument();
+    });
+
+    it('confirms an approval with the commands and node count, sending the persist choice', async () => {
+      renderPage();
+      await screen.findByText('Set p to yes on every node');
+      fireEvent.click(screen.getByRole('checkbox'));
+      fireEvent.click(await screen.findByRole('button', { name: 'Approve' }));
+      const dialog = await screen.findByRole('dialog');
+      expect(within(dialog).getByTestId('action-commands')).toHaveTextContent('CONFIG SET p yes');
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Run on 2 nodes' }));
+      await waitFor(() =>
+        expect(api.approve).toHaveBeenCalledWith('conn-1', ID, { persist: true }),
+      );
+    });
+
+    it('sends persist false when the box is left unchecked', async () => {
+      renderPage();
+      fireEvent.click(await screen.findByRole('button', { name: 'Approve' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Run on 2 nodes' }));
+      await waitFor(() =>
+        expect(api.approve).toHaveBeenCalledWith('conn-1', ID, { persist: false }),
+      );
+    });
+
+    it('keeps the persist choice of a revert, offering no checkbox', async () => {
+      const revert = view({
+        revertOf: 'act:original',
+        payload: { ...view().payload, persist: true } as ActionView['payload'],
+      });
+      api.inbox.mockResolvedValue(page([actionItem(revert)]));
+      api.get.mockResolvedValue(revert);
+      renderPage();
+      await screen.findByText('Set p to yes on every node');
+      expect(screen.queryByRole('checkbox')).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Run on 2 nodes' }));
+      await waitFor(() => expect(api.approve).toHaveBeenCalledWith('conn-1', ID, {}));
+    });
+
+    it('lets a revert be approved while its kind is in Recommend mode', async () => {
+      const revert = view({ revertOf: 'act:original' });
+      api.kinds.mockResolvedValue([kind({ mode: 'recommend', effectiveMode: 'recommend' })]);
+      api.inbox.mockResolvedValue(page([actionItem(revert)]));
+      api.get.mockResolvedValue(revert);
+      renderPage();
+      await screen.findByText('Set p to yes on every node');
+      expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled();
+    });
+
+    it('disables Approve in Recommend mode with the reason', async () => {
+      api.kinds.mockResolvedValue([kind({ mode: 'recommend', effectiveMode: 'recommend' })]);
+      renderPage();
+      expect(
+        await screen.findByText(
+          'This kind is in Recommend mode. Change it in Settings to run actions.',
+        ),
+      ).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
+    });
+
+    it('disables Approve when the gate blocks, showing each blocker', async () => {
+      api.get.mockResolvedValue(
+        view({
+          gate: {
+            allowed: false,
+            blockers: [
+              {
+                kind: 'unhealthy_node',
+                nodeId: 'n2',
+                detail: 'Node n2 cannot be reached or is failing.',
+              },
+            ],
+            warnings: [],
+            checkedAt: 1,
+          },
+        }),
+      );
+      renderPage();
+      expect(
+        await screen.findByText('Node n2 cannot be reached or is failing.'),
+      ).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
+    });
+
+    it('says what an approved action is waiting for', async () => {
+      const held = view({
+        state: 'approved',
+        approvedAt: Date.now(),
+        gate: {
+          allowed: false,
+          blockers: [
+            {
+              kind: 'placement_open',
+              detail: 'A slot move is proposed or running on these nodes.',
+            },
+          ],
+          warnings: [],
+          checkedAt: 1,
+        },
+      });
+      api.inbox.mockResolvedValue({ items: [actionItem(held)], nextCursor: null, openCount: 1 });
+      api.get.mockResolvedValue(held);
+      renderPage();
+      expect(await screen.findByTestId('action-held')).toHaveTextContent(
+        'A slot move is proposed or running on these nodes.',
+      );
+      expect(screen.getAllByText('Waiting to run').length).toBeGreaterThan(0);
+    });
+
+    it('loads the next page of the open inbox', async () => {
+      const second = view({
+        id: 'act:22222222-2222-4222-8222-222222222222',
+        title: 'Second page item',
+      });
+      api.inbox.mockImplementation((_id: string, params: { open: boolean; cursor?: string }) =>
+        Promise.resolve(
+          params.cursor
+            ? { items: [actionItem(second)], nextCursor: null, openCount: 2 }
+            : { items: [actionItem(view())], nextCursor: 'next', openCount: 2 },
+        ),
+      );
+      renderPage();
+      fireEvent.click(await screen.findByRole('button', { name: 'Load more' }));
+      expect(await screen.findByText('Second page item')).toBeInTheDocument();
+      expect(api.inbox).toHaveBeenCalledWith(
+        'conn-1',
+        expect.objectContaining({ open: true, cursor: 'next' }),
+        expect.anything(),
+      );
+    });
+
+    it('cancels an approved action before it runs', async () => {
+      const waiting = view({ state: 'approved', approvedAt: Date.now() });
+      api.inbox.mockResolvedValue({ items: [actionItem(waiting)], nextCursor: null, openCount: 1 });
+      api.get.mockResolvedValue(waiting);
+      renderPage();
+      fireEvent.click(await screen.findByRole('button', { name: 'Cancel this action' }));
+      await waitFor(() => expect(api.reject).toHaveBeenCalledWith('conn-1', ID, undefined));
+    });
+
+    it('disables both buttons for a member', async () => {
+      access.canMutate = false;
+      renderPage();
+      await screen.findByText('Set p to yes on every node');
+      expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Reject' })).toBeDisabled();
+    });
+
+    it('shows the blockers of a refused approval in the card', async () => {
+      api.approve.mockRejectedValue(
+        new ApiError('Forbidden', 403, {
+          blockedBy: 'node_locked',
+          blockers: [
+            {
+              kind: 'node_locked',
+              nodeId: 'n1',
+              detail: 'Another action (act:x) is running on node n1.',
+            },
+          ],
+        }),
+      );
+      renderPage();
+      fireEvent.click(await screen.findByRole('button', { name: 'Approve' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Run on 2 nodes' }));
+      const refused = await screen.findByTestId('action-refused');
+      expect(refused).toHaveTextContent('Another action (act:x) is running on node n1.');
+    });
+
+    it('rejects with a reason', async () => {
+      renderPage();
+      fireEvent.click(await screen.findByRole('button', { name: 'Reject' }));
+      fireEvent.change(screen.getByLabelText('Reason for rejecting'), {
+        target: { value: 'Not today' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: 'Confirm reject' }));
+      await waitFor(() => expect(api.reject).toHaveBeenCalledWith('conn-1', ID, 'Not today'));
+    });
+
+    it('shows per-node results while an action runs', async () => {
+      const running = view({
+        state: 'running',
+        result: {
+          verified: false,
+          warnings: [],
+          nodes: [
+            {
+              nodeId: 'n1',
+              address: '10.0.0.1:6379',
+              status: 'done',
+              message: null,
+              before: 'no',
+              after: 'yes',
+              at: 1,
+            },
+          ],
+        },
+      });
+      api.inbox.mockResolvedValue(page([actionItem(running)]));
+      api.get.mockResolvedValue(running);
+      renderPage();
+      expect(await screen.findByText('Running', { selector: 'p' })).toBeInTheDocument();
+      expect(screen.getByTestId('action-node-results')).toHaveTextContent(
+        '10.0.0.1:6379: done (no → yes)',
+      );
+    });
+  });
+
+  describe('history', () => {
+    const done = view({
+      state: 'succeeded',
+      revertible: true,
+      endedAt: Date.now(),
+      message: 'Done and verified.',
+      approvedBy: {
+        source: 'ui',
+        userId: 'u1',
+        email: 'admin@example.com',
+        via: 'session',
+        tokenId: null,
+      },
+      result: {
+        verified: true,
+        warnings: ['Not written to the config file.'],
+        nodes: [
+          {
+            nodeId: 'n1',
+            address: '10.0.0.1:6379',
+            status: 'done',
+            message: null,
+            before: 'no',
+            after: 'yes',
+            at: 1,
+          },
+        ],
+      },
+    });
+
+    beforeEach(() => {
+      api.inbox.mockImplementation((_id: string, params: { open: boolean }) =>
+        Promise.resolve(params.open ? page([]) : page([actionItem(done)])),
+      );
+    });
+
+    it('lists closed items with the node counts and expands a row', async () => {
+      renderPage('/actions?tab=history');
+      expect(await screen.findByText('1 done · 0 skipped · 0 failed')).toBeInTheDocument();
+      expect(screen.getByText('admin@example.com')).toBeInTheDocument();
+      fireEvent.click(screen.getByText('Set p to yes on every node'));
+      const detail = await screen.findByTestId('history-detail');
+      expect(detail).toHaveTextContent('Not written to the config file.');
+      expect(detail).toHaveTextContent('Done and verified.');
+    });
+
+    it('filters by kind', async () => {
+      renderPage('/actions?tab=history');
+      await screen.findByText('Set p to yes on every node');
+      fireEvent.change(screen.getByLabelText('Filter by kind'), {
+        target: { value: 'config_set' },
+      });
+      await waitFor(() =>
+        expect(api.inbox).toHaveBeenCalledWith(
+          'conn-1',
+          expect.objectContaining({ open: false, kinds: ['config_set'] }),
+          expect.anything(),
+        ),
+      );
+    });
+
+    it('reverts after confirming what will be set back', async () => {
+      renderPage('/actions?tab=history');
+      fireEvent.click(await screen.findByRole('button', { name: 'Revert' }));
+      expect(await screen.findByTestId('revert-list')).toHaveTextContent('10.0.0.1:6379: yes → no');
+      const dialog = screen.getByRole('dialog');
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Revert' }));
+      await waitFor(() => expect(api.revert).toHaveBeenCalledWith('conn-1', ID));
+    });
+
+    it('lists a node that may have been changed in the revert dialog', async () => {
+      const unsure = view({
+        ...done,
+        state: 'failed',
+        revertible: true,
+        result: {
+          verified: false,
+          warnings: [],
+          nodes: [
+            {
+              nodeId: 'n1',
+              address: '10.0.0.1:6379',
+              status: 'maybe_sent',
+              message: 'CONFIG SET did not answer',
+              before: 'no',
+              after: null,
+              at: 1,
+            },
+          ],
+        },
+      });
+      api.inbox.mockImplementation((_id: string, params: { open: boolean }) =>
+        Promise.resolve(page(params.open ? [] : [actionItem(unsure)])),
+      );
+      renderPage('/actions?tab=history');
+      fireEvent.click(await screen.findByRole('button', { name: 'Revert' }));
+      expect(await screen.findByTestId('revert-list')).toHaveTextContent(
+        '10.0.0.1:6379: back to no, if it was changed',
+      );
+    });
+
+    it('opens the tab of a deep-linked action', async () => {
+      api.get.mockResolvedValue(done);
+      renderPage(`/actions?id=${encodeURIComponent(ID)}`);
+      expect(await screen.findByTestId('history-detail')).toHaveTextContent('Done and verified.');
+    });
+  });
+
+  it('says the page needs a licence instead of loading forever', async () => {
+    access.licensed = false;
+    renderPage();
+    expect(
+      await screen.findByText('Actions need a Pro licence (the Anomaly Detection feature).'),
+    ).toBeInTheDocument();
+    expect(api.inbox).not.toHaveBeenCalled();
+  });
+
+  describe('settings', () => {
+    it('shows each kind with its mode, support issues, and slot moves read-only', async () => {
+      api.kinds.mockResolvedValue([
+        kind({
+          kind: 'slot_move',
+          label: 'Slot move',
+          backedBy: 'placement',
+          mode: 'recommend',
+          settingsLink: '/cluster',
+        }),
+        kind({
+          mode: 'recommend',
+          effectiveMode: 'recommend',
+          selectableModes: ['observe', 'recommend'],
+          support: {
+            issues: [
+              {
+                reason: 'flag_off',
+                detail: 'Set BETTERDB_CONFIG_ACTIONS=true to let BetterDB change config.',
+              },
+            ],
+            maxMode: 'recommend',
+          },
+        }),
+      ]);
+      renderPage('/actions?tab=settings');
+      expect(
+        await screen.findByText('Set BETTERDB_CONFIG_ACTIONS=true to let BetterDB change config.'),
+      ).toBeInTheDocument();
+      expect(screen.getByRole('link', { name: 'Change on the Cluster page' })).toHaveAttribute(
+        'href',
+        '/cluster',
+      );
+      const select = screen.getByLabelText('Mode for Apply a recommended config change');
+      expect(within(select).queryByRole('option', { name: 'Approve' })).toBeNull();
+      fireEvent.change(select, { target: { value: 'observe' } });
+      await waitFor(() =>
+        expect(api.setMode).toHaveBeenCalledWith('conn-1', 'config_set', 'observe'),
+      );
+    });
+
+    it('does not let a member change modes', async () => {
+      access.canMutate = false;
+      renderPage('/actions?tab=settings');
+      expect(
+        await screen.findByLabelText('Mode for Apply a recommended config change'),
+      ).toBeDisabled();
+    });
+  });
+});

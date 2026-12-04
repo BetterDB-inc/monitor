@@ -108,6 +108,24 @@ Browsing keys and reading their values in the session explorer. Use the key patt
 %R~* +scan +exists +type +pttl +memory|usage +object|idletime +strlen +getrange +llen +lrange +hlen +hscan +hstrlen +hmget +hgetall +scard +sscan +smembers +zcard +zrange +xlen +xrange +json.debug|memory +json.get
 ```
 
+### Actions: cancel a stuck slot migration
+
+The `migration_cancel` action on the [Actions page](actions.md) sends `CLUSTER CANCELSLOTMIGRATIONS` to the source of a stuck atomic slot migration, only with `BETTERDB_SLOT_MIGRATION=true`. It is the same rule the slot rebalance **Cancel** uses (see the table below):
+
+```
++cluster|cancelslotmigrations
+```
+
+### Actions: apply a recommended config change
+
+The `config_set` action on the [Actions page](actions.md) sends `CONFIG SET` to every node, and `CONFIG REWRITE` when you ask for the change to be written to the config file, only with `BETTERDB_CONFIG_ACTIONS=true`:
+
+```
++config|set +config|rewrite
+```
+
+ACLs can't limit `CONFIG SET` to one parameter. This grant lets the BetterDB user change any setting on the server. Leave out `+config|rewrite` if you never tick **Also write it to the config file**.
+
 ### Migration analysis
 
 The migration analysis report on the source. Add the key sampling rules too.
@@ -153,6 +171,8 @@ Apart from `ACL LOG RESET` (see above) and `SENTINEL CONFIG SET` (see [Sentinel]
 | `SENTINEL CONFIG SET` | Nothing in BetterDB, but `+sentinel\|config` allows it (see [Sentinel](#sentinel)) |
 | `UNLINK` | Bulk delete **Execute** |
 | `CLUSTER MIGRATESLOTS`, `CLUSTER CANCELSLOTMIGRATIONS` | **Run this plan** and **Cancel** on a suggested slot rebalance, only with `BETTERDB_SLOT_MIGRATION=true` (see [Running a plan](anomaly-detection.md#running-a-plan)) |
+| `CLUSTER CANCELSLOTMIGRATIONS` | Approving a **Cancel a stuck slot migration** action, only with `BETTERDB_SLOT_MIGRATION=true` (see [Actions](actions.md)) |
+| `CONFIG SET`, `CONFIG REWRITE` | Approving or reverting an **Apply a recommended config change** action, only with `BETTERDB_CONFIG_ACTIONS=true` (see [Actions](actions.md)). `CONFIG REWRITE` only when you ask for the file to be written |
 | `HSET`, `LPUSH`, `LTRIM`, `DEL` on cache keys | Approving a semantic-cache or agent-cache proposal. `LTRIM` caps the tuning history; without it the history list keeps growing. |
 | `DEL` on memory keys | Approving an agent memory forget proposal |
 | Anything you type | The CLI terminal. Safe mode blocks dangerous commands unless `BETTERDB_UNSAFE_CLI=true`. |
