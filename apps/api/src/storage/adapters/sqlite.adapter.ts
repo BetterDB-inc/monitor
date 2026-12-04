@@ -14,6 +14,7 @@ import {
   parseNodeAvailabilityZones,
   readStoredAutoOptIn,
   readStoredPlacementMode,
+  placementAutoFieldsOf,
   readStoredAutoDrop,
   readStoredPlacementSettings,
   PLACEMENT_OPEN_STATES,
@@ -97,14 +98,13 @@ import type {
   ScalingReadinessSettings,
   PlacementPolicy,
   PlacementMode,
-  PlacementAutoOptIn,
-  PlacementAutoDrop,
   PlacementAutoDropWrite,
   PlacementModeWrite,
   PlacementModeSaved,
   PlacementSettingsWrite,
   PlacementPauseSaved,
   PlacementPauseWrite,
+  PlacementAutoPauseWrite,
   KvCacheEngineSample,
   KvCacheFootprintSnapshot,
   KvCacheModelFootprint,
@@ -5024,8 +5024,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       updatedAt: row.updated_at,
       ...(invalid ? { invalid } : {}),
       ...(row.paused_at === null || row.paused_at === undefined ? {} : { pausedAt: row.paused_at }),
-      ...autoOptInOf(optIn),
-      ...autoDropOf(readStoredAutoDrop(row.auto_drop)),
+      ...placementAutoFieldsOf(optIn, readStoredAutoDrop(row.auto_drop)),
     };
   }
 
@@ -5071,7 +5070,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       const stored = this.readPlacementPolicy(write.connectionId);
       if ((stored?.autoOptIn?.at ?? null) !== write.autoOptInAt) return null;
       return this.writePlacementSettings(db, write, expectedVersion);
-    })();
+    }).immediate();
   }
 
   private writePlacementSettings(
@@ -5121,7 +5120,20 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       const policy = this.readPlacementPolicy(write.connectionId);
       if (!policy) throw new Error('Placement pause was not saved');
       return { policy, replacedPausedAt: replaced?.pausedAt ?? null };
-    })();
+    }).immediate();
+  }
+
+  async pausePlacementAuto(write: PlacementAutoPauseWrite): Promise<PlacementPolicy | null> {
+    if (!this.db) throw new Error('Database not initialized');
+    const row = this.db
+      .prepare(
+        `UPDATE placement_policies
+         SET paused_at = ?, updated_at = ?
+         WHERE connection_id = ? AND mode = 'auto' AND paused_at IS NULL
+         RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop`,
+      )
+      .get(write.pausedAt, write.updatedAt, write.connectionId) as PlacementPolicyRow | undefined;
+    return row ? this.placementPolicyOfRow(row) : null;
   }
 
   async dropPlacementAuto(write: PlacementAutoDropWrite): Promise<PlacementPolicy | null> {
@@ -8358,10 +8370,4 @@ function parseNodeSegmentsJson(raw: unknown): StoredCaptureSession['nodeSegments
   }
 }
 
-function autoDropOf(drop: PlacementAutoDrop | null): { autoDrop?: PlacementAutoDrop } {
-  return drop ? { autoDrop: drop } : {};
-}
 
-function autoOptInOf(optIn: PlacementAutoOptIn | null): { autoOptIn?: PlacementAutoOptIn } {
-  return optIn ? { autoOptIn: optIn } : {};
-}

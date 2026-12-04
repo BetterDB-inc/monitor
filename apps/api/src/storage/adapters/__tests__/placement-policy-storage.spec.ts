@@ -403,7 +403,7 @@ describe.each([
 
   it('keeps the last drop across settings and pause saves, and clears it when a mode is picked', async () => {
     const optIn = { userId: 'u1', email: null, at: 2_000, policyVersion: 0, host: 'h', port: 1 };
-    const drop = { reason: 'host_changed' as const, detail: 'Moved.', at: 3_000 };
+    const drop = { reason: 'unsupported' as const, detail: 'Moved.', at: 3_000 };
     await storage.savePlacementMode({
       connectionId: 'conn-a',
       mode: 'auto',
@@ -433,6 +433,33 @@ describe.each([
       autoOptIn: null,
     });
     expect((await storage.getPlacementPolicy('conn-a'))?.autoDrop).toBeUndefined();
+  });
+
+  it('pauses Auto only while the stored mode is Auto and nothing paused it yet', async () => {
+    const optIn = { userId: 'u1', email: null, at: 2_000, policyVersion: 0, host: 'h', port: 1 };
+    await storage.savePlacementMode({ connectionId: 'conn-a', mode: 'approve', updatedAt: 1_000 });
+
+    expect(
+      await storage.pausePlacementAuto({ connectionId: 'conn-a', pausedAt: 1_500, updatedAt: 1_500 }),
+    ).toBeNull();
+    expect(
+      await storage.pausePlacementAuto({ connectionId: 'conn-b', pausedAt: 1_500, updatedAt: 1_500 }),
+    ).toBeNull();
+    expect(await storage.getPlacementPolicy('conn-b')).toBeNull();
+
+    await storage.savePlacementMode({
+      connectionId: 'conn-a',
+      mode: 'auto',
+      updatedAt: 2_000,
+      autoOptIn: optIn,
+    });
+    expect(
+      await storage.pausePlacementAuto({ connectionId: 'conn-a', pausedAt: 3_000, updatedAt: 3_000 }),
+    ).toEqual({ ...stored('conn-a', 'auto', 3_000), pausedAt: 3_000, autoOptIn: optIn });
+    expect(
+      await storage.pausePlacementAuto({ connectionId: 'conn-a', pausedAt: 4_000, updatedAt: 4_000 }),
+    ).toBeNull();
+    expect((await storage.getPlacementPolicy('conn-a'))?.pausedAt).toBe(3_000);
   });
 
   it('keeps the first pause time and names the pause each save replaced', async () => {
@@ -500,6 +527,78 @@ describe.each([
     ).toEqual(stored('conn-a', 'recommend', 3_000, DEFAULT_PLACEMENT_SETTINGS, 2));
     expect(readBack).not.toHaveBeenCalled();
     await storage.close();
+  });
+});
+
+describe('sqlite placement saves that read before they write', () => {
+  const optIn = { userId: 'u1', email: null, at: 2_000, policyVersion: 0, host: 'h', port: 1 };
+
+  const writeBetween = async (save: (storage: SqliteAdapter) => Promise<unknown>) => {
+    const filepath = tempDbPath();
+    const storage = new SqliteAdapter({ filepath });
+    await storage.initialize();
+    await storage.savePlacementMode({
+      connectionId: 'conn-a',
+      mode: 'auto',
+      updatedAt: 2_000,
+      autoOptIn: optIn,
+    });
+    const Database = await loadBetterSqlite3();
+    const other = new Database(filepath);
+    other.pragma('busy_timeout = 0');
+    const read = (storage as unknown as { readPlacementPolicy(id: string): unknown })
+      .readPlacementPolicy;
+    let otherWrite: unknown = null;
+    jest
+      .spyOn(storage as unknown as { readPlacementPolicy(id: string): unknown }, 'readPlacementPolicy')
+      .mockImplementationOnce(function (this: unknown, id: string) {
+        const policy = read.call(this, id);
+        try {
+          other.prepare('UPDATE placement_policies SET updated_at = 9 WHERE connection_id = ?').run(id);
+        } catch (err) {
+          otherWrite = err;
+        }
+        return policy;
+      });
+    const saved = await save(storage).then(
+      () => 'saved',
+      (err: unknown) => err,
+    );
+    other.close();
+    await storage.close();
+    return { saved, otherWrite };
+  };
+
+  it('holds the write lock from the read in a pause save', async () => {
+    const { saved, otherWrite } = await writeBetween((storage) =>
+      storage.savePlacementPause({
+        connectionId: 'conn-a',
+        pausedAt: 4_000,
+        updatedAt: 4_000,
+        modeIfNew: 'recommend',
+      }),
+    );
+
+    expect(saved).toBe('saved');
+    expect(otherWrite).toMatchObject({ code: 'SQLITE_BUSY' });
+  });
+
+  it('holds the write lock from the read in a settings save checked against the opt-in', async () => {
+    const { saved, otherWrite } = await writeBetween((storage) =>
+      storage.savePlacementSettings(
+        {
+          connectionId: 'conn-a',
+          settings: tighter,
+          updatedAt: 4_000,
+          modeIfNew: 'recommend',
+          autoOptInAt: optIn.at,
+        },
+        0,
+      ),
+    );
+
+    expect(saved).toBe('saved');
+    expect(otherWrite).toMatchObject({ code: 'SQLITE_BUSY' });
   });
 });
 
@@ -868,6 +967,30 @@ const postgresReachable = adapters.some(([name]) => name === 'PostgresAdapter');
 
     expect(pauses.filter((saved) => saved.replacedPausedAt === null)).toHaveLength(1);
     expect(new Set(pauses.map((saved) => saved.policy.pausedAt)).size).toBe(1);
+    await adapter.close();
+  });
+
+  it('pauses Auto for only one of two pauses made at once, and not after a mode change', async () => {
+    const adapter = await open();
+    const optIn = { userId: 'u1', email: null, at: 1, policyVersion: 0, host: 'h', port: 1 };
+    await adapter.savePlacementMode({
+      connectionId: 'auto-pause-race',
+      mode: 'auto',
+      updatedAt: 1,
+      autoOptIn: optIn,
+    });
+    const pauses = await Promise.all(
+      [2, 3, 4, 5].map((at) =>
+        adapter.pausePlacementAuto({ connectionId: 'auto-pause-race', pausedAt: at, updatedAt: at }),
+      ),
+    );
+    expect(pauses.filter((saved) => saved !== null)).toHaveLength(1);
+
+    await adapter.savePlacementMode({ connectionId: 'auto-left', mode: 'approve', updatedAt: 1 });
+    expect(
+      await adapter.pausePlacementAuto({ connectionId: 'auto-left', pausedAt: 2, updatedAt: 2 }),
+    ).toBeNull();
+    expect((await adapter.getPlacementPolicy('auto-left'))?.pausedAt).toBeUndefined();
     await adapter.close();
   });
 

@@ -199,7 +199,10 @@ export class PlacementTriggers {
         autoWarmUntil: null,
       };
     }
-    return shardTrack.read;
+    const { autoWarmUntil } = shardTrack.read;
+    return autoWarmUntil !== null && autoWarmUntil <= now
+      ? { ...shardTrack.read, autoWarmUntil: null }
+      : shardTrack.read;
   }
 
   reset(seedId: string): void {

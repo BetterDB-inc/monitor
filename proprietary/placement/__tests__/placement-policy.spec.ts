@@ -316,6 +316,20 @@ describe('autoBudgetOf', () => {
   });
 });
 
+describe('autoBudgetOf with no budget', () => {
+  it('allows no moves when the policy allows none', () => {
+    expect(
+      autoBudgetOf({ ...DEFAULT_PLACEMENT_SETTINGS, maxMigrationsPerHour: 0, maxBytesPerHour: 0 }),
+    ).toEqual({ maxMigrationsPerHour: 0, maxBytesPerHour: 0 });
+  });
+
+  it('keeps at least one byte when the policy allows one', () => {
+    expect(autoBudgetOf({ ...DEFAULT_PLACEMENT_SETTINGS, maxBytesPerHour: 1 })).toMatchObject({
+      maxBytesPerHour: 1,
+    });
+  });
+});
+
 describe('readStoredAutoOptIn', () => {
   const optIn = { userId: 'u1', email: null, at: 1, policyVersion: 0, host: 'h', port: 1 };
 
@@ -401,6 +415,16 @@ describe('placementLoosens', () => {
         ],
       }),
     ).toEqual([]);
+  });
+
+  it('compares windows of any length without walking their minutes', () => {
+    const huge = [{ days: [0, 1, 2, 3, 4, 5, 6], start: '00:00', durationMinutes: 14_400_000 }];
+    const started = Date.now();
+
+    expect(loosens({ maintenanceWindows: huge })).toEqual(['maintenanceWindows']);
+    expect(placementLoosens({ ...base, maintenanceWindows: huge }, base)).toEqual([]);
+    expect(placementLoosens({ ...base, maintenanceWindows: huge }, { ...base, maintenanceWindows: [] })).toEqual([]);
+    expect(Date.now() - started).toBeLessThan(100);
   });
 
   it('loosens when the windows are emptied, and tightens when the first one is set', () => {

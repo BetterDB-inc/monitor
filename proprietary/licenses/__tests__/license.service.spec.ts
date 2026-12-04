@@ -595,6 +595,17 @@ describe('LicenseService', () => {
       expect(service.lastValidationFailed()).toBe(true);
     });
 
+    it('is false again once the hourly re-validation succeeds', async () => {
+      jest.spyOn(service, 'validateLicense').mockRejectedValueOnce(new Error('boom'));
+      await service.refreshLicense();
+      expect(service.lastValidationFailed()).toBe(true);
+      mockFetch.mockResolvedValue(createMockResponse({ valid: true, tier: 'enterprise', expiresAt: null }));
+
+      await service.validateLicense(true);
+
+      expect(service.lastValidationFailed()).toBe(false);
+    });
+
     it('is false again once a later check succeeds', async () => {
       jest.spyOn(service, 'validateLicense').mockRejectedValueOnce(new Error('boom'));
       await service.refreshLicense();

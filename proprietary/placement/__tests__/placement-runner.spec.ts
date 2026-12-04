@@ -2,6 +2,7 @@ import {
   defaultPlacementSettings,
   type PlacementAction,
   type PlacementGateResult,
+  type PlacementMode,
   type PlacementSettings,
   type PlacementStep,
 } from '@betterdb/shared';
@@ -4660,6 +4661,7 @@ describe('PlacementRunner', () => {
           steps,
         );
         await one.launchApproved(action, steps);
+        await one.tick();
       } else {
         await one.run('seed-a', 'src', confirmed(), ACTOR, {
           ...POLICY,
@@ -4698,6 +4700,7 @@ describe('PlacementRunner', () => {
       );
 
       await one.launchApproved(action, steps);
+      await one.tick();
 
       expect((await stored()).loadBefore).toEqual(loadBefore);
       const { nodeCpu, ...rest } = (await stored()).loadBefore as {
@@ -5376,8 +5379,6 @@ describe('PlacementRunner', () => {
               host: 'h',
               port: 1,
             },
-            host: 'h',
-            port: 1,
             issues: [],
             recent,
             now,
@@ -6808,20 +6809,29 @@ describe('PlacementRunner', () => {
     };
     let paused: Array<[string, string]>;
     let pausedPolicy: boolean;
+    let policyMode: PlacementMode;
+    let pauseLands: boolean;
 
     const autoRunner = (settings: Partial<PlacementSettings> = {}) => {
       const made = runner();
       made.setGate(
         async () => ({ allowed: true, blockers: [], warnings: [] }),
-        async () => ({ ...storedPolicy(settings), paused: pausedPolicy }),
+        async () => ({ ...storedPolicy(settings), mode: policyMode, paused: pausedPolicy }),
       );
       made.setAutoPause(async (seedId, jobName) => {
         paused.push([seedId, jobName]);
+        return pauseLands;
       });
       return made;
     };
 
     const launchAuto = async (made: PlacementRunner) => {
+      const id = await launchOnly(made);
+      await made.tick();
+      return id;
+    };
+
+    const launchOnly = async (made: PlacementRunner) => {
       const autoPlan = plan('src', ['t1', 't2']);
       const steps = stepsOf('auto-1', autoPlan, (each) => each.keyCount * 10);
       const autoAction = autoActionOf('auto-1', autoPlan, now);
@@ -6856,7 +6866,30 @@ describe('PlacementRunner', () => {
     beforeEach(() => {
       paused = [];
       pausedPolicy = false;
+      policyMode = 'auto';
+      pauseLands = true;
     });
+
+    it.each(['approve', 'observe'] as const)(
+      'expires an Auto action that has not started once the cluster is set to %s',
+      async (mode) => {
+        policyMode = mode;
+        const made = autoRunner();
+        const autoPlan = plan('src', ['t1', 't2']);
+        await store.createPlacementAction(
+          autoActionOf('auto-1', autoPlan, now),
+          stepsOf('auto-1', autoPlan, (each) => each.keyCount * 10),
+        );
+
+        await made.tick();
+
+        expect(port.sends).toEqual([]);
+        expect((await store.getPlacementAction('auto-1'))?.action).toMatchObject({
+          state: 'expired',
+          message: 'Auto is no longer on, so this Auto move did not start.',
+        });
+      },
+    );
 
     it('starts an Auto action approved by the system once it is launched', async () => {
       const id = await launchAuto(autoRunner());
@@ -6913,6 +6946,45 @@ describe('PlacementRunner', () => {
       });
     });
 
+    it('records no Auto paused blocker when the pause did not land', async () => {
+      pauseLands = false;
+      const made = autoRunner();
+      const id = await launchAuto(made);
+      await finishFirstStep(made);
+      port.report = { jobViews: [THEIRS], finishedJobs: [], failed: [] };
+
+      await made.tick();
+
+      expect(paused).toEqual([['seed', 'theirs']]);
+      const details = (await store.getPlacementAction(id))?.action.gateDecisions.flatMap(
+        (decision) => decision.result.blockers.map((blocker) => blocker.detail),
+      );
+      expect(details).not.toContain('Slot migration job theirs is not ours, so Auto is paused.');
+    });
+
+    it('holds the next Auto step as unreadable when the check for a job that is not ours throws', async () => {
+      const made = autoRunner();
+      const id = await launchAuto(made);
+      await finishFirstStep(made);
+      port.report = { jobViews: [THEIRS], finishedJobs: [], failed: [] };
+      const list = store.listPlacementActions.bind(store);
+      jest.spyOn(store, 'listPlacementActions').mockImplementation(async (seedId, params) => {
+        if (params?.endedFrom !== undefined) throw new Error('down');
+        return list(seedId, params);
+      });
+
+      await made.tick();
+
+      expect(port.sends).toHaveLength(1);
+      expect((await store.getPlacementAction(id))?.action.gateDecisions.at(-1)).toMatchObject({
+        stepIndex: 1,
+        result: {
+          allowed: false,
+          blockers: [expect.objectContaining({ detail: 'Could not run the safety checks.' })],
+        },
+      });
+    });
+
     it('does not look for a job that is not ours again while Auto is already paused', async () => {
       const made = autoRunner();
       await launchAuto(made);
@@ -6925,6 +6997,28 @@ describe('PlacementRunner', () => {
 
       expect(paused).toEqual([]);
       expect(recent).not.toHaveBeenCalled();
+    });
+
+    it('launches an Auto action without waiting for the pass it starts', async () => {
+      const made = autoRunner();
+      let release = () => {};
+      const held = new Promise<void>((resolve) => (release = resolve));
+      const read = port.readSlotMoves.bind(port);
+      port.readSlotMoves = async (connectionId?: string) => {
+        await held;
+        return read(connectionId);
+      };
+      let launched = false;
+
+      const launching = launchOnly(made).then(() => (launched = true));
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(launched).toBe(true);
+      expect(port.sends).toEqual([]);
+      release();
+      await launching;
+      await made.tick();
+      expect(port.sends).toHaveLength(1);
     });
 
     it('launches an Auto action without waiting for a pass already running', async () => {
@@ -6943,7 +7037,7 @@ describe('PlacementRunner', () => {
       const running = made.tick();
       let launched = false;
 
-      const launching = launchAuto(made).then(() => (launched = true));
+      const launching = launchOnly(made).then(() => (launched = true));
       await new Promise((resolve) => setImmediate(resolve));
 
       expect(launched).toBe(true);

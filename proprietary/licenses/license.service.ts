@@ -396,7 +396,6 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
   private async validateLicenseBackground(forceOnline = false): Promise<EntitlementResponse> {
     try {
       const result = await this.validateLicense(forceOnline);
-      this.validationThrew = false;
       this.isValidated = true;
       this.logger.log('License validation complete, isValidated=true');
 
@@ -414,6 +413,12 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
   }
 
   async validateLicense(forceOnline = false): Promise<EntitlementResponse> {
+    const result = await this.checkEntitlement(forceOnline);
+    this.validationThrew = false;
+    return result;
+  }
+
+  private async checkEntitlement(forceOnline: boolean): Promise<EntitlementResponse> {
     this.enforceOfflineExpiry();
 
     // Offline token with no license key: the token is the sole authority —

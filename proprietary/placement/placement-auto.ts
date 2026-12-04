@@ -3,6 +3,7 @@ import {
   type PlacementAction,
   type PlacementAutoOptIn,
   type PlacementModeChangeReason,
+  type PlacementSupport,
   type PlacementSupportIssue,
   type PlacementSupportReason,
 } from '@betterdb/shared';
@@ -12,8 +13,6 @@ export const PLACEMENT_BREAKER_WINDOW_MS = 86_400_000;
 
 export interface AutoDropInput {
   optIn: PlacementAutoOptIn;
-  host: string;
-  port: number;
   issues: readonly PlacementSupportIssue[];
   recent: readonly PlacementAction[];
   now: number;
@@ -31,6 +30,8 @@ const KEEPS_AUTO: ReadonlySet<PlacementSupportReason> = new Set<PlacementSupport
   'auto_flag_off',
   'flag_off',
   'no_sign_in',
+  'acl',
+  'provider_managed',
 ]);
 
 function lasting(issue: PlacementSupportIssue): boolean {
@@ -46,13 +47,7 @@ function trippedBreaker(action: PlacementAction, optIn: PlacementAutoOptIn, now:
 }
 
 export function autoDropReason(input: AutoDropInput): AutoDrop | null {
-  const { optIn, host, port, issues, recent, now } = input;
-  if (optIn.host !== host || optIn.port !== port) {
-    return {
-      reason: 'host_changed',
-      detail: `The connection moved from ${optIn.host}:${optIn.port} to ${host}:${port}.`,
-    };
-  }
+  const { optIn, issues, recent, now } = input;
   const blocker = issues.find(lasting);
   if (blocker) {
     return { reason: 'unsupported', detail: `Auto is no longer supported: ${blocker.detail}` };
@@ -67,4 +62,23 @@ export function autoDropReason(input: AutoDropInput): AutoDrop | null {
     };
   }
   return null;
+}
+
+export function autoSupportHere(
+  support: PlacementSupport,
+  optIn: PlacementAutoOptIn | null | undefined,
+  host: string,
+  port: number,
+): PlacementSupport {
+  if (!optIn || (optIn.host === host && optIn.port === port)) return support;
+  return {
+    issues: [
+      ...support.issues,
+      {
+        reason: 'host_changed',
+        detail: `Auto was turned on for ${optIn.host}:${optIn.port}, and this monitor connects to ${host}:${port}.`,
+      },
+    ],
+    modes: { ...support.modes, auto: { available: false, blockedBy: 'host_changed' } },
+  };
 }

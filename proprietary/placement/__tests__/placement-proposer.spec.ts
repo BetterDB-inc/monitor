@@ -5,6 +5,7 @@ import {
   type PlacementAction,
   type PlacementBlocker,
   type PlacementMode,
+  type PlacementPolicy,
   type PlacementSettings,
   type PlacementStep,
   type PlacementTriggerRead,
@@ -108,6 +109,7 @@ function setup() {
   const churned: Array<RebalancePlan['moves']> = [];
   const proposed: Array<{ action: PlacementAction; steps: PlacementStep[] }> = [];
   const launched: Array<{ action: PlacementAction; steps: PlacementStep[] }> = [];
+  const recheck: { failure: string | null; plans: RebalancePlan[] } = { failure: null, plans: [] };
   const autoGate: {
     blockers: PlacementBlocker[];
     plans: RebalancePlan[];
@@ -147,6 +149,10 @@ function setup() {
       monitorId: 'monitor-1',
       nodeCpu: { src: 100_000 },
     }),
+    recheckOf: async (_seedId, checked) => {
+      recheck.plans.push(checked);
+      return recheck.failure;
+    },
     autoGateOf: async (_seedId, gated) => {
       autoGate.plans.push(gated);
       return {
@@ -172,6 +178,7 @@ function setup() {
     policy,
     proposed,
     launched,
+    recheck,
     autoGate,
     owners,
     noPlans,
@@ -547,6 +554,7 @@ describe('PlacementProposer', () => {
           pingBaseline: [],
         }),
         loadBeforeOf: () => ({ pings: [], monitorId: 'monitor-2' }),
+        recheckOf: async () => null,
         now: t.clock,
         newId: () => 'q1',
       });
@@ -556,6 +564,61 @@ describe('PlacementProposer', () => {
       expect([...t.launched.map(({ action }) => action.id), ...otherLaunched]).toHaveLength(1);
       expect(await stored(t)).toHaveLength(1);
     });
+
+    it.each([
+      ['left Auto', [{ connectionId: 'seed', mode: 'recommend' }]],
+      ['was removed', []],
+    ] as const)('forgets the Auto holds of a cluster that %s', async (_what, listed) => {
+      const t = auto();
+      t.autoGate.blockers = [{ kind: 'coverage', scope: 'cluster', detail: 'coverage' }];
+      await t.proposer.tick([{ connectionId: 'seed', mode: 'auto' } as PlacementPolicy]);
+      expect(t.proposer.autoHoldOf('seed', 'src')).not.toBeNull();
+
+      await t.proposer.tick(listed as unknown as PlacementPolicy[]);
+
+      expect(t.proposer.autoHoldOf('seed', 'src')).toBeNull();
+    });
+
+    it('starts nothing when the fresh topology no longer matches the sized plan', async () => {
+      const t = auto();
+      t.setSettings({ maxMigrationsPerHour: 3 });
+      t.recheck.failure = 'slots_moved';
+
+      await t.proposer.proposeFor('seed');
+
+      expect(t.recheck.plans.map((checked) => checked.moves.length)).toEqual([1]);
+      expect(await stored(t)).toEqual([]);
+      expect(t.launched).toEqual([]);
+      expect(t.proposer.autoHoldOf('seed', 'src')).toMatchObject({
+        reason: 'unavailable',
+        detail: 'This plan cannot run from the monitor (slots_moved).',
+      });
+    });
+
+    it.each(['aborted', 'failed', 'expired'] as const)(
+      'holds the shard for 30 minutes after its Auto action ended %s',
+      async (state) => {
+        const t = auto();
+        await t.proposer.proposeFor('seed');
+        const endedAt = START + MINUTE;
+        t.advance(MINUTE);
+        await t.store.transitionPlacementAction('p1', ['approved'], { state, endedAt });
+
+        t.advance(30_000);
+        await t.proposer.proposeFor('seed');
+
+        expect(t.launched.map(({ action }) => action.id)).toEqual(['p1']);
+        expect(t.proposer.autoHoldOf('seed', 'src')).toMatchObject({
+          reason: 'stopped',
+          detail: `Auto holds src for 30 minutes after its last Auto move ended ${state}.`,
+          until: endedAt + 30 * MINUTE,
+        });
+
+        t.advance(30 * MINUTE);
+        await t.proposer.proposeFor('seed');
+        expect(t.launched.map(({ action }) => action.id)).toEqual(['p1', 'p2']);
+      },
+    );
 
     it('says Auto holds a plan while a shard of it warms up, and until when', async () => {
       const t = auto();

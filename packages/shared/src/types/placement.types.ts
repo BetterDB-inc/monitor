@@ -123,7 +123,6 @@ export interface PlacementAutoOptIn {
 
 export const PLACEMENT_MODE_CHANGE_REASONS = [
   'admin',
-  'host_changed',
   'unsupported',
   'circuit_breaker',
   'policy_loosened',
@@ -141,6 +140,12 @@ export interface PlacementModeWrite
 export interface PlacementModeSaved {
   policy: PlacementPolicy;
   replacedMode: PlacementMode | null;
+}
+
+export interface PlacementAutoPauseWrite {
+  connectionId: string;
+  pausedAt: number;
+  updatedAt: number;
 }
 
 export interface PlacementPauseWrite {
@@ -178,7 +183,8 @@ export type PlacementSupportReason =
   | 'memory_storage'
   | 'no_sign_in'
   | 'tier'
-  | 'auto_flag_off';
+  | 'auto_flag_off'
+  | 'host_changed';
 
 export interface PlacementSupportIssue {
   reason: PlacementSupportReason;
@@ -264,7 +270,8 @@ export type PlacementAutoHoldReason =
   | 'unavailable'
   | 'no_room'
   | 'churn'
-  | 'gate';
+  | 'gate'
+  | 'stopped';
 
 export interface PlacementAutoHold {
   reason: PlacementAutoHoldReason;

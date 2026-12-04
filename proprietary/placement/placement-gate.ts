@@ -7,7 +7,7 @@ import type {
   PlacementMaintenanceWindow,
   PlacementSettings,
 } from '@betterdb/shared';
-import { autoBudgetOf, placementLatencyLimitMs } from '@betterdb/shared';
+import { autoBudgetOf, placementLatencyLimitMs, windowStartMinute } from '@betterdb/shared';
 
 export const PLACEMENT_EPOCH_WINDOW_MS = 5 * 60_000;
 export const PLACEMENT_BUDGET_USED: PlacementBlocker = {
@@ -26,12 +26,24 @@ const MIB = 1024 ** 2;
 const sizeText = (bytes: number) =>
   bytes >= MIB ? `${Math.round(bytes / MIB)} MiB` : `${Math.round(bytes)} bytes`;
 
+export function placementBudgetOf(
+  auto: boolean,
+  settings: Pick<PlacementSettings, 'maxMigrationsPerHour' | 'maxBytesPerHour'>,
+): { maxMigrationsPerHour: number; maxBytesPerHour: number } {
+  return auto
+    ? autoBudgetOf(settings)
+    : {
+        maxMigrationsPerHour: settings.maxMigrationsPerHour,
+        maxBytesPerHour: settings.maxBytesPerHour,
+      };
+}
+
 export function placementMoveTooBig(
   bytes: number,
   settings: Pick<PlacementSettings, 'maxMigrationsPerHour' | 'maxBytesPerHour'>,
   auto = false,
 ): PlacementBlocker | null {
-  const limit = auto ? autoBudgetOf(settings).maxBytesPerHour : settings.maxBytesPerHour;
+  const limit = placementBudgetOf(auto, settings).maxBytesPerHour;
   if (bytes <= limit) return null;
   return {
     kind: 'budget',
@@ -164,8 +176,7 @@ export function insideMaintenanceWindow(
   if (windows.length === 0) return true;
   const today = Math.floor(now / DAY_MS) * DAY_MS;
   return windows.some((window) => {
-    const [hours, minutes] = window.start.split(':').map(Number);
-    const offset = (hours * 60 + minutes) * 60_000;
+    const offset = windowStartMinute(window) * 60_000;
     return [today, today - DAY_MS].some((day) => {
       const start = day + offset;
       return (
@@ -236,7 +247,7 @@ export function placementGate(
     if (kind) raise(kind, 'cluster', `An open ${event.metricType} event.`);
   }
   const auto = purpose === 'auto';
-  const limits = auto ? autoBudgetOf(settings) : settings;
+  const limits = placementBudgetOf(auto, settings);
   const tooBig = placementMoveTooBig(facts.moveBytes, settings, auto);
   if (tooBig) {
     raise('budget', 'cluster', tooBig.detail);
