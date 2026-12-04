@@ -623,6 +623,11 @@ export interface PlacementCreateOptions {
   aloneOnConnection?: boolean;
 }
 
+export interface PlacementRollbackLink {
+  from: readonly PlacementActionState[];
+  rolledBackBy: string | null;
+}
+
 export interface StoragePort {
   initialize(): Promise<void>;
   close(): Promise<void>;
@@ -910,6 +915,11 @@ export interface StoragePort {
     steps: PlacementStep[],
     options?: PlacementCreateOptions,
   ): Promise<PlacementAction | null>;
+  createPlacementRollback(
+    rollback: PlacementAction,
+    steps: PlacementStep[],
+    link: PlacementRollbackLink,
+  ): Promise<{ rollback: PlacementAction; original: PlacementAction } | null>;
   getPlacementAction(
     id: string,
   ): Promise<{ action: PlacementAction; steps: PlacementStep[] } | null>;

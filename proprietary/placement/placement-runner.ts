@@ -1,5 +1,6 @@
 import type {
   PlacementAction,
+  PlacementActionPage,
   PlacementActionState,
   PlacementApprover,
   PlacementBlocker,
@@ -20,6 +21,7 @@ import {
   PLACEMENT_PING_TIMEOUT_MS,
   PLACEMENT_PROPOSAL_TTL_MS,
   PLACEMENT_ROLLBACK_RETRYABLE,
+  placementLatencyLimitMs,
   placementVerifyMinutes,
 } from '@betterdb/shared';
 import type { StoragePort } from '@app/common/interfaces/storage-port.interface';
@@ -80,15 +82,12 @@ import {
   guardThresholdMs,
   guardTripMessage,
   guardUnlistedMessage,
-  loopLagLimitMs,
   measuredBaselineMs,
   monitorOfLoadBefore,
   PLACEMENT_GUARD_BASELINE_ROUNDS,
   PLACEMENT_GUARD_BLIND_LOG_MS,
   PingWindow,
-  PLACEMENT_GUARD_MAX_GAP_MS,
   pingBaselineOf,
-  PLACEMENT_GUARD_TRIP_MS,
   type GuardedNode,
   type PlacementPingBaseline,
 } from './placement-guard';
@@ -108,6 +107,7 @@ export type PlacementRunnerStore = Pick<
   StoragePort,
   | 'createPlacementAction'
   | 'createPlacementActionIfNoneOpen'
+  | 'createPlacementRollback'
   | 'getPlacementAction'
   | 'listPlacementActions'
   | 'listOpenPlacementActions'
@@ -315,8 +315,6 @@ const ROLLBACK_SLOTS_MOVED = 'Some slots moved to another node since, so none we
 const ROLLBACK_ALREADY_BACK = 'Every slot was back on its source already.';
 const ROLLBACK_NOT_STARTED = 'The rollback could not be started within 30 minutes.';
 const ROLLBACK_DROPPED = 'A range could not be moved back.';
-const ROLLBACK_TAKEN = 'Another rollback of this move started first, so nothing was moved back.';
-const ROLLBACK_UNLINKED = 'The move could not be linked to this rollback, so nothing was moved back.';
 const VERDICT_STATE: Record<PlacementVerdictKind, PlacementActionState> = {
   pass: 'succeeded',
   ineffective: 'ineffective',
@@ -454,10 +452,8 @@ type PingReply = { rtt: Exclude<NodePing, 'in_flight'>; at: number };
 
 type LagRead = { lagMs: number; readAt: number };
 
-const withoutLag = <T extends NodePing>(rtt: T, lag: LagRead, at: number): T =>
-  typeof rtt === 'number'
-    ? (Math.max(0, rtt - Math.max(0, lag.lagMs - (lag.readAt - at))) as T)
-    : rtt;
+const lagExplains = (rtt: number, lag: LagRead, at: number, limitMs: number): boolean =>
+  rtt > limitMs && rtt - Math.max(0, lag.lagMs - (lag.readAt - at)) <= limitMs;
 
 const rollsBack = (action: PlacementAction) =>
   action.kind === 'rollback' || action.state === 'rolling_back';
@@ -575,8 +571,6 @@ export class PlacementRunner implements SlotMoveFollower {
   private readonly pings = new PingWindow();
   private readonly guards = new Map<string, ActionGuard>();
   private readonly guardEvents = new Set<Promise<void>>();
-  private skipping: { since: number; warned: boolean } | null = null;
-  private countedAt: number | null = null;
   private blindWarnedAt: number | null = null;
   private stopped = false;
   private readonly unsavedEvents = new Map<string, string>();
@@ -1370,14 +1364,16 @@ export class PlacementRunner implements SlotMoveFollower {
     return { status: 'ready', plan: rollbackPlanOf(read.action, steps) };
   }
 
+  private linkedRollbackOf(action: PlacementAction): Promise<Entry | null> {
+    if (action.kind === 'rollback' || action.rolledBackBy === null) return Promise.resolve(null);
+    return this.store.getPlacementAction(action.rolledBackBy);
+  }
+
   private async rollbackRefusalOf(
     read: Entry,
     ownerOf: (slot: number) => string | undefined,
   ): Promise<PlacementRollbackRefusal | null> {
-    const previous =
-      read.action.rolledBackBy === null
-        ? null
-        : ((await this.store.getPlacementAction(read.action.rolledBackBy))?.action.state ?? null);
+    const previous = (await this.linkedRollbackOf(read.action))?.action.state ?? null;
     return rollbackRefusal(read.action, read.steps, ownerOf, this.now(), previous);
   }
 
@@ -1425,22 +1421,15 @@ export class PlacementRunner implements SlotMoveFollower {
       if (!gate.allowed || !limits) {
         return { status: 'blocked', blockedBy: 'gate', blockers: gate.blockers };
       }
-      const created = this.remember({
-        action: await this.store.createPlacementAction(rollback, steps),
-        steps,
+      const linked = await this.store.createPlacementRollback(rollback, steps, {
+        from: PLACEMENT_ROLLBACK_RETRYABLE.includes(read.action.state)
+          ? PLACEMENT_ROLLBACK_RETRYABLE
+          : [read.action.state],
+        rolledBackBy: read.action.rolledBackBy,
       });
-      let marked: PlacementAction | null;
-      try {
-        marked = await this.relink(read.action, id);
-      } catch (err) {
-        await this.endQuietly(created, ROLLBACK_UNLINKED);
-        throw err;
-      }
-      if (!marked) {
-        await this.endQuietly(created, ROLLBACK_TAKEN);
-        return { status: 'cannot_roll_back', reason: 'state' };
-      }
-      this.remember({ action: marked, steps: read.steps });
+      if (!linked) return { status: 'cannot_roll_back', reason: 'state' };
+      const created = this.remember({ action: linked.rollback, steps });
+      this.remember({ action: linked.original, steps: read.steps });
       return await this.launch(
         created,
         actor,
@@ -1451,47 +1440,6 @@ export class PlacementRunner implements SlotMoveFollower {
     } finally {
       this.starting.delete(seedId);
     }
-  }
-
-  private async unlinkedRollback(action: PlacementAction): Promise<boolean> {
-    if (action.kind !== 'rollback' || action.rollbackOf === null) return false;
-    const original = await this.store.getPlacementAction(action.rollbackOf);
-    return original !== null && original.action.rolledBackBy !== action.id;
-  }
-
-  private async endQuietly(entry: Entry, message: string): Promise<void> {
-    try {
-      const left = await this.cancelPlanned(entry, NOT_SENT.rollback_failed);
-      const ended = await this.store.transitionPlacementAction(entry.action.id, ['approved'], {
-        state: 'rollback_failed',
-        message,
-      });
-      if (ended) this.remember(this.withAction(left.entry, ended));
-    } catch (err) {
-      this.warn(`Could not end unlinked rollback ${entry.action.id}: ${errorText(err)}`);
-    }
-  }
-
-  private async relink(original: PlacementAction, rollbackId: string) {
-    const expect = { rolledBackBy: original.rolledBackBy };
-    const link = (state: PlacementActionState) =>
-      this.store.transitionPlacementAction(
-        original.id,
-        [state],
-        { state, rolledBackBy: rollbackId },
-        expect,
-      );
-    const linked = await link(original.state);
-    if (linked || !PLACEMENT_ROLLBACK_RETRYABLE.includes(original.state)) return linked;
-    const current = (await this.store.getPlacementAction(original.id))?.action;
-    if (
-      !current ||
-      current.rolledBackBy !== original.rolledBackBy ||
-      !PLACEMENT_ROLLBACK_RETRYABLE.includes(current.state)
-    ) {
-      return null;
-    }
-    return link(current.state);
   }
 
   private async settleStart(
@@ -1527,6 +1475,14 @@ export class PlacementRunner implements SlotMoveFollower {
   }
 
   private async start(entry: Entry): Promise<Entry | null> {
+    if (this.removed.has(entry.action.connectionId)) {
+      await this.endUnstarted(
+        entry,
+        entry.action.kind === 'rollback' ? 'aborted' : 'expired',
+        CONNECTION_REMOVED,
+      );
+      return null;
+    }
     const startedAt = this.now();
     const running = await this.store.transitionPlacementAction(entry.action.id, ['approved'], {
       state: 'running',
@@ -1866,16 +1822,13 @@ export class PlacementRunner implements SlotMoveFollower {
   private async settledRollback(
     action: PlacementAction,
   ): Promise<{ action: PlacementAction; rollback: PlacementAction | null }> {
-    if (action.kind === 'rollback' || action.rolledBackBy === null) {
-      return { action, rollback: null };
-    }
     const failed = (err: unknown) =>
       this.warn(
         `Could not settle the rollback of placement action ${action.id}: ${errorText(err)}`,
       );
     let read: Entry | null;
     try {
-      read = await this.store.getPlacementAction(action.rolledBackBy);
+      read = await this.linkedRollbackOf(action);
     } catch (err) {
       failed(err);
       return { action, rollback: null };
@@ -2167,10 +2120,6 @@ export class PlacementRunner implements SlotMoveFollower {
     state: 'aborted' | 'expired',
     message: string,
   ): Promise<Entry> {
-    if (await this.unlinkedRollback(entry.action)) {
-      await this.endQuietly(entry, ROLLBACK_UNLINKED);
-      return this.reread(entry);
-    }
     const final = rollsBack(entry.action) ? ROLLBACK_END[state] : state;
     const ended = await this.store.transitionPlacementAction(entry.action.id, ['approved'], {
       state: final,
@@ -2269,7 +2218,7 @@ export class PlacementRunner implements SlotMoveFollower {
       ),
     );
     const lag = await this.readLag('verify');
-    if (lag.lagMs > loopLagLimitMs(action.settingsSnapshot)) return;
+    const limitMs = placementLatencyLimitMs(action.settingsSnapshot);
     const kept = this.verifyPings.get(action.id) ?? [];
     kept.push({
       at: now,
@@ -2280,9 +2229,10 @@ export class PlacementRunner implements SlotMoveFollower {
           return rtt === 'no_slot' ||
             rtt === 'not_kept' ||
             rtt === 'unlisted' ||
-            rtt === 'in_flight'
+            rtt === 'in_flight' ||
+            (rtt !== null && lagExplains(rtt, lag, at, limitMs))
             ? []
-            : [[nodeId, withoutLag(rtt, lag, at)]];
+            : [[nodeId, rtt]];
         }),
       ),
       unlisted: nodes.filter((_, index) => replies[index].rtt === 'unlisted'),
@@ -2324,20 +2274,21 @@ export class PlacementRunner implements SlotMoveFollower {
     await this.follow(seedId, { connectionId });
     const now = this.now();
     this.forgetOld(now);
-    const page = await this.store.listPlacementActions(seedId, {
-      limit: 100,
-      startedOnly: true,
-    });
+    const live = await this.liveActions(seedId, now - REBALANCE_RUN_KEPT_MS);
+    const moves = new Map(
+      live.filter((action) => action.kind === 'spread').map((action) => [action.id, action]),
+    );
+    for (const action of live) {
+      if (action.kind !== 'rollback' || action.rollbackOf === null) continue;
+      if (moves.has(action.rollbackOf)) continue;
+      const original = (await this.store.getPlacementAction(action.rollbackOf))?.action;
+      if (original?.kind === 'spread') moves.set(original.id, original);
+    }
     const recent = (endedAt: number | null) =>
       endedAt === null || now - endedAt < REBALANCE_RUN_KEPT_MS;
-    const started = page.items.filter(
-      (action) =>
-        action.kind === 'spread' &&
-        action.startedAt !== null &&
-        (recent(action.endedAt) || action.rolledBackBy !== null),
-    );
     const views: RebalanceRunView[] = [];
-    for (const action of started) {
+    for (const action of moves.values()) {
+      if (action.startedAt === null) continue;
       const { action: settled, rollback } = await this.settledRollback(action);
       if (!recent(settled.endedAt) && (!rollback || !recent(rollback.endedAt))) continue;
       const entry =
@@ -2346,6 +2297,21 @@ export class PlacementRunner implements SlotMoveFollower {
       views.push(actionRunView(settled, entry.steps, rollback?.state));
     }
     return views.sort((a, b) => b.startedAt - a.startedAt);
+  }
+
+  private async liveActions(seedId: string, endedFrom: number): Promise<PlacementAction[]> {
+    const actions: PlacementAction[] = [];
+    let cursor: string | null = null;
+    do {
+      const page: PlacementActionPage = await this.store.listPlacementActions(seedId, {
+        openOrEndedFrom: endedFrom,
+        limit: 200,
+        ...(cursor === null ? {} : { cursor }),
+      });
+      actions.push(...page.items);
+      cursor = page.nextCursor;
+    } while (cursor !== null);
+    return actions;
   }
 
   async cancelSource(
@@ -2386,10 +2352,8 @@ export class PlacementRunner implements SlotMoveFollower {
 
   private async openRollbackOf(entries: readonly Entry[]): Promise<string | null> {
     for (const entry of entries) {
-      const id = entry.action.rolledBackBy;
-      if (id === null) continue;
-      const read = await this.store.getPlacementAction(id);
-      if (read && PLACEMENT_OPEN_STATES.includes(read.action.state)) return id;
+      const linked = await this.linkedRollbackOf(entry.action);
+      if (linked && PLACEMENT_OPEN_STATES.includes(linked.action.state)) return linked.action.id;
     }
     return null;
   }
@@ -2436,9 +2400,11 @@ export class PlacementRunner implements SlotMoveFollower {
           (actionId ? null : await this.openRollbackFrom(seedId, sourceShardId));
         return open ? { status: 'rolling_back', rollbackActionId: open } : { status: 'not_running' };
       }
-      const id = rolling.action.rolledBackBy;
-      const stored = id === null ? null : await this.store.getPlacementAction(id);
-      return { status: 'rolling_back', rollbackActionId: stored ? id : null };
+      const linked = await this.linkedRollbackOf(rolling.action);
+      if (!linked) return { status: 'rolling_back', rollbackActionId: null };
+      return PLACEMENT_OPEN_STATES.includes(linked.action.state)
+        ? { status: 'rolling_back', rollbackActionId: linked.action.id }
+        : { status: 'not_running' };
     }
     const step = entry.steps.find((each) => LIVE_STEP.includes(each.state));
     if (tripped && step && step.index !== tripped.stepIndex) return { status: 'not_running' };
@@ -2673,7 +2639,7 @@ export class PlacementRunner implements SlotMoveFollower {
   private async guardOnce(): Promise<Promise<void>[]> {
     const now = this.now();
     const tick = this.clock();
-    const lateMs = await this.loopDelayMs('guard');
+    await this.loopDelayMs('guard');
     const watched = this.watchedSteps().map(({ entry, step }) => ({
       entry,
       step,
@@ -2702,11 +2668,6 @@ export class PlacementRunner implements SlotMoveFollower {
     for (const seedId of [...this.guardSettings.keys()]) {
       if (!seeds.has(seedId)) this.guardSettings.delete(seedId);
     }
-    const lateLimit = this.guardLagLimitMs(watched);
-    if (watched.length > 0 && lateMs > lateLimit) {
-      await Promise.all([...seeds].map((seedId) => this.readGuardSettings(seedId)));
-      return this.skipRound(tick, lateLimit);
-    }
     const [{ replies, lag }] = await Promise.all([
       Promise.all(
         watched.map(({ entry, nodes }) => this.pingAll(entry.action.connectionId, nodes)),
@@ -2716,26 +2677,10 @@ export class PlacementRunner implements SlotMoveFollower {
     if (this.watchedSteps().length === 0) {
       this.port.keepPingClients(this.verifiedPingNodes(this.verifyingEntries()));
     }
-    const lagLimit = this.guardLagLimitMs(watched);
     if (this.stopped) return [];
-    if (watched.length === 0) {
-      this.skipping = null;
-      this.countedAt = null;
-    } else if (lag.lagMs > lagLimit) {
-      return this.skipRound(tick, lagLimit);
-    } else {
-      if (this.countedAt !== null && tick - this.countedAt <= PLACEMENT_GUARD_MAX_GAP_MS) {
-        this.skipping = null;
-      }
-      this.countedAt = tick;
-      this.warnBlind(replies.flat(), tick);
-    }
+    this.warnBlind(replies.flat(), tick);
     return watched.flatMap(({ entry, step, nodes }, index) => {
-      const timed = replies[index].map((reply) => ({
-        ...reply,
-        rtt: withoutLag(reply.rtt, lag, reply.at),
-      }));
-      const started = this.guardStep(entry, step, nodes, timed, now, tick);
+      const started = this.guardStep(entry, step, nodes, replies[index], lag, now, tick);
       return started ? [started] : [];
     });
   }
@@ -2755,27 +2700,6 @@ export class PlacementRunner implements SlotMoveFollower {
   private async readLag(reader: LoopDelayReader): Promise<LagRead> {
     const lagMs = await this.loopDelayMs(reader);
     return { lagMs, readAt: this.clock() };
-  }
-
-  private guardLagLimitMs(watched: readonly { entry: Entry }[]): number {
-    return Math.min(
-      ...watched.map(({ entry }) =>
-        loopLagLimitMs(
-          this.guardSettings.get(entry.action.connectionId) ?? entry.action.settingsSnapshot,
-        ),
-      ),
-    );
-  }
-
-  private skipRound(tick: number, lagLimitMs: number): [] {
-    if (!this.skipping) this.skipping = { since: tick, warned: false };
-    if (!this.skipping.warned && tick - this.skipping.since >= PLACEMENT_GUARD_TRIP_MS) {
-      this.skipping.warned = true;
-      this.warn(
-        `The placement guard skipped its PING rounds for ${PLACEMENT_GUARD_TRIP_MS / 1_000} seconds: the event loop was held up by more than ${lagLimitMs} ms.`,
-      );
-    }
-    return [];
   }
 
   private async readGuardSettings(seedId: string): Promise<void> {
@@ -2803,6 +2727,7 @@ export class PlacementRunner implements SlotMoveFollower {
     step: PlacementStep,
     nodes: readonly GuardedNode[],
     replies: readonly PingReply[],
+    lag: LagRead,
     now: number,
     tick: number,
   ): Promise<void> | null {
@@ -2835,7 +2760,6 @@ export class PlacementRunner implements SlotMoveFollower {
       const unlisted = rtt === 'unlisted';
       if (unlisted && !primaries.includes(node.nodeId)) return;
       const read = unlisted ? null : rtt;
-      this.pings.add(key, at, read);
       const p50Ms = ownBaseline ? node.p50Ms : measured(node.nodeId, read);
       const thresholdMs =
         p50Ms === undefined
@@ -2845,6 +2769,7 @@ export class PlacementRunner implements SlotMoveFollower {
               p50Ms,
             );
       if (read === null || read > thresholdMs) allFast = false;
+      if (read === null || !lagExplains(read, lag, at, thresholdMs)) this.pings.add(key, at, read);
       if (!slow && this.pings.tripped(key, thresholdMs, since.at)) {
         slow = {
           node,

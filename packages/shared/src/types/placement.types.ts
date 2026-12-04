@@ -520,6 +520,7 @@ export interface PlacementActionListParams {
   startedOnly?: boolean;
   verifiedFrom?: number;
   endedFrom?: number;
+  openOrEndedFrom?: number;
   from?: number;
   to?: number;
   cursor?: string;
