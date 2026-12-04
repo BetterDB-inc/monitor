@@ -1,9 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { hotShardAdvice, readHotShardKeys } from '../src/glue';
-import { rebalanceShards } from '../src/glue';
 import { ownerOf } from '../src/model';
-import { checkPin, planRebalances } from '../src/product';
+import { checkPin } from '../src/product';
 import {
   B2_HOT_SLOT,
   B3_CASES,
@@ -23,7 +22,7 @@ import {
   quietWorld,
 } from '../src/gate';
 import { simulate } from '../src/simulate';
-import { IN_AUTO, b9Model } from '../src/runner-scenarios';
+import { B9_SETTINGS, IN_AUTO, b9Model, b9PlansOf, sharedTargets } from '../src/runner-scenarios';
 
 const AUTO_CHECKS = [
   'every move is approved by the system in Auto',
@@ -97,7 +96,7 @@ test("runs every runner scenario in Auto with the same expectations, with Auto's
   ]);
 });
 
-test('Auto pauses once on the other job, and every pause it asks for names that job', async () => {
+test('Auto asks to pause once, on the other job', async () => {
   const b6 = (await everyScenario()).filter(
     (scenario) =>
       scenario.id === 'B6' &&
@@ -107,28 +106,23 @@ test('Auto pauses once on the other job, and every pause it asks for names that 
   assert.equal(b6.length, 2);
   for (const scenario of b6) {
     const pause = scenario.checks.find(
-      (each) => each.name === 'Auto pauses once, and every pause it asks for names the other job',
+      (each) => each.name === 'Auto asks to pause once, on the other job',
     );
     assert.ok(pause, `${scenario.variant} has no pause check`);
     assert.ok(pause.pass, `${scenario.variant}: ${pause.detail}`);
   }
 });
 
-test('the B9 hot shards, each planned alone, pick the same targets', () => {
-  const { sample, tracker, hotShardIds } = simulate(b9Model(), 10);
-  const targets = hotShardIds.map((hotShardId) => {
-    const [verdict] = planRebalances(
-      [{ hotShardId, slots: tracker.slotsOf(hotShardId) }],
-      rebalanceShards(sample, new Set(hotShardIds)),
-    );
-    return verdict?.kind === 'plan' ? verdict.moves.map((move) => move.targetShardId) : [];
-  });
-  assert.equal(targets.length, 3);
+test('the B9 hot shards, each planned alone under the B9 policy, pick the same targets', () => {
+  const plans = b9PlansOf(simulate(b9Model(), 10), B9_SETTINGS);
+  const targets = plans.map((plan) => plan.moves.map((move) => move.targetShardId).sort());
+  assert.equal(plans.length, 3);
   assert.ok(targets[0].length > 0);
   assert.deepEqual(
-    targets.map((each) => [...each].sort()),
-    targets.map(() => [...targets[0]].sort()),
+    targets,
+    targets.map(() => targets[0]),
   );
+  assert.deepEqual(sharedTargets(plans).sort(), targets[0]);
 });
 
 test('several hot shards with overlapping targets plan in planRebalances order, run one action at a time, and no target ends over the line', async () => {
@@ -137,11 +131,13 @@ test('several hot shards with overlapping targets plan in planRebalances order, 
   assert.deepEqual(
     b9[0].checks.map((each) => each.name),
     [
+      'the first plans offered, one per hot shard, share a target',
       'each action starts the first plan planRebalances offered at its launch',
       'every hot shard starts once',
       'one action runs at a time',
       'every action passes verification',
       'no target ends over the trigger line or nodeCpuLimit',
+      'Auto holds a plan that sends moved slots straight back, for churn',
       ...AUTO_CHECKS,
     ],
   );

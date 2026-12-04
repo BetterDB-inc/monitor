@@ -56,6 +56,7 @@ export {
 export {
   PLACEMENT_BUDGET_WINDOW_MS,
   PLACEMENT_STEP_PAUSE_MS,
+  slotsOf,
 } from '../../../proprietary/placement/placement-steps';
 export { SYSTEM_PLACEMENT_ACTOR } from '../../../proprietary/placement/placement-actor';
 export {

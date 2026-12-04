@@ -6,7 +6,9 @@ import {
   type HashTagRead,
   type HotKeyRead,
   type HotKeyReader,
+  type PlacementRunner,
   type PlacementSupportFacts,
+  type RebalancePlan,
   type RebalancePolicy,
   type RebalanceShard,
   type ShardLoadSample,
@@ -23,6 +25,7 @@ import {
   placementPrimaryFacts,
   readSlotNames,
   sampleHotKeys,
+  slotsOf,
 } from './product';
 
 export interface PrimaryReply {
@@ -122,6 +125,24 @@ export function hotShardAdvice(
   read: HotShardRead,
 ): HashTagAdvice {
   return hashTagAdvice(read.hashTags, tracker.slotsOf(shardId), tracker.medianKeyCount());
+}
+
+export async function churnSlots(
+  runner: PlacementRunner,
+  seedId: string,
+  moves: RebalancePlan['moves'],
+  settings: PlacementSettings,
+  now: number,
+): Promise<{ cooldown: number; noReturn: number }> {
+  const { cooldown, noReturn } = await runner.cooldownOf(seedId, settings, now);
+  const counted = { cooldown: 0, noReturn: 0 };
+  for (const move of moves) {
+    for (const slot of slotsOf(move.ranges)) {
+      if (cooldown.has(slot)) counted.cooldown += 1;
+      else if (noReturn.get(slot)?.has(move.targetShardId)) counted.noReturn += 1;
+    }
+  }
+  return counted;
 }
 
 export function rebalancePolicyOf(settings: PlacementSettings, jobsUsed = 0): RebalancePolicy {

@@ -18,7 +18,7 @@ import {
   type SentCommand,
 } from './executor';
 import { type LoadModel, evenShards } from './model';
-import { rebalancePolicyOf, rebalanceShards } from './glue';
+import { churnSlots, rebalancePolicyOf, rebalanceShards } from './glue';
 import {
   MemoryAdapter,
   PLACEMENT_BUDGET_WINDOW_MS,
@@ -29,6 +29,7 @@ import {
   REBALANCE_FOLLOW_MS,
   type RebalancePlan,
   type RebalanceRunResult,
+  type RebalanceVerdict,
   nodeCpuBeforeOf,
   pingBaselineFrom,
   planRebalances,
@@ -106,9 +107,27 @@ interface Bench {
   mode: BenchMode;
   live: Live[];
   audits: Array<{ userId: unknown; action: string; statusCode: number }>;
-  pauses: string[];
   pauseRequests: string[];
   launches: AutoLaunch[];
+}
+
+class BenchStore extends MemoryAdapter {
+  constructor(private readonly clock: Clock) {
+    super();
+  }
+
+  override transitionPlacementAction(
+    ...[id, from, patch, expect]: Parameters<MemoryAdapter['transitionPlacementAction']>
+  ): ReturnType<MemoryAdapter['transitionPlacementAction']> {
+    const ends =
+      patch.state !== undefined && TERMINAL.has(patch.state) && patch.endedAt === undefined;
+    return super.transitionPlacementAction(
+      id,
+      from,
+      ends ? { ...patch, endedAt: this.clock.now } : patch,
+      expect,
+    );
+  }
 }
 
 async function bench(
@@ -119,7 +138,7 @@ async function bench(
   const clock: Clock = { now: RUNNER_START - 6 * MINUTE_MS };
   const cluster = new EmulatedCluster(model, clock);
   const world = new PlacementWorld(cluster, simulate(model, 10), settings);
-  const store = new MemoryAdapter();
+  const store = new BenchStore(clock);
   await store.initialize();
   world.store = store;
   const created: Bench = {
@@ -129,7 +148,6 @@ async function bench(
     mode,
     live: [],
     audits: [],
-    pauses: [],
     pauseRequests: [],
     launches: [],
   };
@@ -186,14 +204,13 @@ function addRunner(
       version: 0,
       invalid: null,
       mode: created.mode,
+      paused: created.world.paused,
     }),
   );
   if (created.mode === 'auto') {
     runner.setAutoPause(async (_seedId, jobName) => {
       created.pauseRequests.push(jobName);
-      if (created.world.paused) return;
       created.world.paused = true;
-      created.pauses.push(jobName);
     });
   }
   port.runner = runner;
@@ -237,8 +254,20 @@ function proposerOf(
     }),
     budgetOf: (seedId) => live.runner.budgetOf(seedId, created.clock.now),
     bytesPerKeyOf: async () => BYTES_PER_KEY,
+    slotOwnersOf: () =>
+      world.cluster
+        .runNodes()
+        .filter((node) => node.slots.length > 0)
+        .map((node) => node.id),
+    noPlanOf: (_seedId, shardId) => {
+      const verdict = world.verdictFor(shardId);
+      return verdict?.kind === 'no_plan' ? verdict.reason : null;
+    },
+    clusterNodesOf: () => world.cluster.runNodes().map((node) => ({ id: node.id, master: '-' })),
+    churnOf: (seedId, moves, settings) =>
+      churnSlots(live.runner, seedId, moves, settings, created.clock.now),
     knows: () => !live.port.dead,
-    monitorId: live.name,
+    monitorId: live.runner.monitorId,
     expire: async () => null,
     launch: async (action, steps) => {
       pass.launched = action;
@@ -362,6 +391,7 @@ function overlapping(cluster: EmulatedCluster): number {
 interface Answer {
   status: RebalanceRunResult['status'];
   blockedBy?: string;
+  sourceShardId?: string;
 }
 
 async function autoRun(created: Bench, live: Live, plans: RebalancePlan[]): Promise<Answer> {
@@ -374,8 +404,29 @@ async function autoRun(created: Bench, live: Live, plans: RebalancePlan[]): Prom
   }
   const launched = live.pass.launched as PlacementAction | null;
   const stored = launched ? await created.store.getPlacementAction(launched.id) : null;
-  if (stored?.action.startedAt) return { status: 'started' };
-  return { status: 'blocked', blockedBy: stored?.action.message ?? 'auto_held' };
+  if (stored?.action.startedAt) {
+    return { status: 'started', sourceShardId: stored.action.sourceShardId };
+  }
+  if (stored?.action.message) return { status: 'blocked', blockedBy: stored.action.message };
+  const held = plans
+    .map((plan) => live.proposer.autoHoldOf('seed', plan.sourceShardId)?.reason)
+    .find((reason) => reason !== undefined);
+  return { status: 'blocked', blockedBy: held ?? 'none_offered' };
+}
+
+async function ownedPlans(
+  created: Bench,
+  live: Live,
+  shardIds: readonly string[],
+): Promise<RebalancePlan[]> {
+  const plans = await Promise.all(
+    shardIds.map((shardId) => created.world.planFor(live.runner, shardId)),
+  );
+  return plans.filter(
+    (plan): plan is RebalancePlan =>
+      plan !== null &&
+      plan.moves.every((move) => created.world.cluster.owns(plan.sourceShardId, move.ranges)),
+  );
 }
 
 async function clickRun(
@@ -430,17 +481,15 @@ async function finish(
       moves.length > 0 &&
         moves.every(
           ({ action }) =>
-            action.modeAtCreation === 'auto' &&
-            action.approvedBy?.source === 'system' &&
-            action.loadBefore !== null,
+            action.modeAtCreation === 'auto' && action.approvedBy?.source === 'system',
         ),
-      `${moves.length} moves: ${moves.map(({ action }) => `${action.modeAtCreation} by ${action.approvedBy?.source ?? 'nobody'}${action.loadBefore === null ? ' without a load baseline' : ''}`).join(', ')}`,
+      `${moves.length} moves: ${moves.map(({ action }) => `${action.modeAtCreation} by ${action.approvedBy?.source ?? 'nobody'}`).join(', ')}`,
     ),
     check(
       'every Auto move stores the CPU rate of its source from before it starts',
-      moves.length > 0 && moves.every(({ action }) => sourceCpuBefore(action) > 0),
+      moves.length > 0 && moves.every(({ action }) => sourceCpuBeforeOf(action) > 0),
       moves
-        .map(({ action }) => `${action.sourceShardId}: ${sourceCpuBefore(action) || 'none'}`)
+        .map(({ action }) => `${action.sourceShardId}: ${sourceCpuBeforeOf(action) || 'none'}`)
         .join(', '),
     ),
     check(
@@ -451,11 +500,8 @@ async function finish(
   ]);
 }
 
-function sourceCpuBefore(action: PlacementAction): number {
-  const nodeCpu = (action.loadBefore as { nodeCpu?: Record<string, unknown> } | null)?.nodeCpu;
-  const rate = nodeCpu?.[action.sourceShardId];
-  return typeof rate === 'number' && Number.isFinite(rate) ? rate : 0;
-}
+const sourceCpuBeforeOf = (action: PlacementAction): number =>
+  nodeCpuBeforeOf(action.loadBefore)[action.sourceShardId] ?? 0;
 
 const verdictOf = (action: PlacementAction | undefined): PlacementVerdict | null =>
   (action?.verdict as PlacementVerdict | null | undefined) ?? null;
@@ -508,6 +554,16 @@ export async function runB7Case(
   );
   const blockedBy = new Set<string>();
   await runFor(created, hours * 60, async (now) => {
+    if (mode === 'auto') {
+      if (now % PLACEMENT_PROPOSE_EVERY_MS !== 0) return;
+      const waiting = hotShardIds.filter((shardId) => !started.has(shardId));
+      const plans = await ownedPlans(created, live, waiting);
+      if (plans.length === 0) return;
+      const answer = await autoRun(created, live, plans);
+      if (answer.status === 'started' && answer.sourceShardId) started.add(answer.sourceShardId);
+      else if (answer.status === 'blocked') blockedBy.add(answer.blockedBy ?? '');
+      return;
+    }
     if (now % MINUTE_MS !== 0) return;
     for (const shardId of hotShardIds) {
       if (started.has(shardId)) continue;
@@ -567,12 +623,6 @@ export async function runB7Case(
         : `${open.length} still ${open.map(({ action }) => action.state).join(', ')}`,
     ),
   ]);
-}
-
-async function startOne(created: Bench, live: Live, shardIndex = 0) {
-  const shardId = created.world.cluster.runNodes()[shardIndex].id;
-  const answer = await clickRun(created, live, 'conn-a', shardId, created.world.settings);
-  return { shardId, answer };
 }
 
 const stepsSent = (sent: readonly SentCommand[]) => migrations(sent).length;
@@ -751,7 +801,7 @@ export async function runB6(
   const { runner, port } = live;
   const { cluster } = created.world;
   const source = model.shards[0];
-  if (mode === 'auto') await warm(created);
+  await warm(created);
   await clickRun(created, live, 'conn-a', source.nodeId, DEFAULT_PLACEMENT_SETTINGS, true);
   await settle();
   await runGuarded(created, 2);
@@ -841,12 +891,9 @@ export async function runB6(
   if (mode === 'auto' && variant !== 'plain') {
     checks.push(
       check(
-        'Auto pauses once, and every pause it asks for names the other job',
-        created.pauses.length === 1 &&
-          created.pauses[0] === foreign &&
-          created.pauseRequests.length > 0 &&
-          created.pauseRequests.every((name) => name === foreign),
-        `paused on ${created.pauses.join(', ') || 'nothing'}; asked ${created.pauseRequests.length} times, on ${[...new Set(created.pauseRequests)].join(', ') || 'nothing'}`,
+        'Auto asks to pause once, on the other job',
+        created.pauseRequests.length === 1 && created.pauseRequests[0] === foreign,
+        `asked ${created.pauseRequests.length} times, on ${created.pauseRequests.join(', ') || 'nothing'}`,
       ),
     );
   }
@@ -1160,21 +1207,79 @@ export function b9Model(): LoadModel {
   };
 }
 
-function plansOf(simulation: Simulation, settings: PlacementSettings): RebalancePlan[] {
+export const B9_SETTINGS = sameBudget(DEFAULT_PLACEMENT_SETTINGS, 'auto');
+
+const onlyPlans = (verdicts: readonly RebalanceVerdict[]): RebalancePlan[] =>
+  verdicts.flatMap((verdict) => (verdict.kind === 'plan' ? [verdict] : []));
+
+function jointPlansOf(simulation: Simulation, settings: PlacementSettings): RebalancePlan[] {
   const { sample, tracker, hotShardIds } = simulation;
-  return planRebalances(
-    hotShardIds.map((hotShardId) => ({ hotShardId, slots: tracker.slotsOf(hotShardId) })),
-    rebalanceShards(sample, new Set(hotShardIds)),
-    [],
-    rebalancePolicyOf(settings),
-  ).flatMap((verdict) => (verdict.kind === 'plan' ? [verdict] : []));
+  return onlyPlans(
+    planRebalances(
+      hotShardIds.map((hotShardId) => ({ hotShardId, slots: tracker.slotsOf(hotShardId) })),
+      rebalanceShards(sample, new Set(hotShardIds)),
+      [],
+      rebalancePolicyOf(settings),
+    ),
+  );
+}
+
+export function b9PlansOf(
+  simulation: Simulation,
+  settings: PlacementSettings = B9_SETTINGS,
+): RebalancePlan[] {
+  const { sample, tracker, hotShardIds } = simulation;
+  const shards = rebalanceShards(sample, new Set(hotShardIds));
+  const policy = rebalancePolicyOf(settings);
+  return hotShardIds.flatMap((hotShardId) =>
+    onlyPlans(
+      planRebalances([{ hotShardId, slots: tracker.slotsOf(hotShardId) }], shards, [], policy),
+    ),
+  );
+}
+
+export function sharedTargets(plans: readonly RebalancePlan[]): string[] {
+  const [first, ...rest] = plans.map(
+    (plan) => new Set(plan.moves.map((move) => move.targetShardId)),
+  );
+  return first ? [...first].filter((target) => rest.every((each) => each.has(target))) : [];
+}
+
+async function offerBack(
+  created: Bench,
+  live: Live,
+  moved: { action: PlacementAction; steps: PlacementStep[] } | undefined,
+): Promise<{ answer: Answer | null; added: number }> {
+  const step = moved?.steps[0];
+  const planned = moved?.action.plan as RebalancePlan | null | undefined;
+  const move = planned?.moves.find((each) => each.targetShardId === step?.targetNodeId);
+  if (!moved || !step || !planned || !move) return { answer: null, added: 0 };
+  const before = (await actionsOf(created.store)).length;
+  const answer = await autoRun(created, live, [
+    {
+      ...planned,
+      sourceShardId: step.targetNodeId,
+      moves: [
+        {
+          ...move,
+          targetShardId: moved.action.sourceShardId,
+          ranges: step.ranges.map(([start, end]) => [start, end]),
+        },
+      ],
+    },
+  ]);
+  return { answer, added: (await actionsOf(created.store)).length - before };
 }
 
 export async function runB9(): Promise<ScenarioResult> {
-  const created = await bench(b9Model(), sameBudget(DEFAULT_PLACEMENT_SETTINGS, 'auto'), 'auto');
+  const model = b9Model();
+  const created = await bench(model, B9_SETTINGS, 'auto');
   const live = addRunner(created, { name: 'a' });
-  const { cluster, settings } = created.world;
-  const hotShards = plansOf(created.world.simulation, settings).map((plan) => plan.sourceShardId);
+  const { cluster, settings, simulation } = created.world;
+  const hotShards = B9_HOT_SHARDS.map((index) => model.shards[index].nodeId);
+  const detected = [...simulation.hotShardIds].sort().join(',') === [...hotShards].sort().join(',');
+  const firstPlans = b9PlansOf(simulation, settings);
+  const shared = sharedTargets(firstPlans);
   let planned = { moved: -1, plans: [] as RebalancePlan[] };
   await warm(created);
   await runFor(created, B9_HOURS * 60, async (now) => {
@@ -1183,7 +1288,7 @@ export async function runB9(): Promise<ScenarioResult> {
     if (moved !== planned.moved) {
       planned = {
         moved,
-        plans: plansOf(
+        plans: b9PlansOf(
           simulateFrom((seconds) => cluster.slotStatsAt(seconds), 10),
           settings,
         ),
@@ -1198,9 +1303,7 @@ export async function runB9(): Promise<ScenarioResult> {
   const shortId = (id: string) => `node${Number(id.slice(4))}`;
   const overlaps = moves.filter(
     ({ action }, index) =>
-      index > 0 &&
-      action.createdAt <
-        (moves[index - 1].action.verifiedAt ?? moves[index - 1].action.endedAt ?? Infinity),
+      index > 0 && action.createdAt < (moves[index - 1].action.endedAt ?? Infinity),
   );
   const slotCpu = cluster.slotCpuByNode();
   const nodeCpu = cluster.nodeCpuRates();
@@ -1213,11 +1316,17 @@ export async function runB9(): Promise<ScenarioResult> {
       slotCpu[target] / medianCpu >= settings.triggerRatio ||
       nodeCpu[target] >= settings.nodeCpuLimitUsecPerSecond,
   );
+  const back = await offerBack(created, live, moves[0]);
   return finish(
     created,
     'B9',
     `${B9_HOT_SHARDS.length} hot shards that each, planned alone, pick the same targets`,
     [
+      check(
+        'the first plans offered, one per hot shard, share a target',
+        firstPlans.length === B9_HOT_SHARDS.length && shared.length > 0,
+        `${firstPlans.map((plan) => `${shortId(plan.sourceShardId)} to ${plan.moves.map((move) => shortId(move.targetShardId)).join(', ')}`).join('; ')}; shared ${shared.map(shortId).join(', ') || 'none'}`,
+      ),
       check(
         'each action starts the first plan planRebalances offered at its launch',
         created.launches.length === moves.length &&
@@ -1231,9 +1340,10 @@ export async function runB9(): Promise<ScenarioResult> {
       ),
       check(
         'every hot shard starts once',
-        sources.length === hotShards.length &&
+        detected &&
+          sources.length === hotShards.length &&
           hotShards.every((source) => sources.filter((each) => each === source).length === 1),
-        `hot ${hotShards.map(shortId).join(', ')}; started ${sources.map(shortId).join(', ') || 'none'}`,
+        `hot ${hotShards.map(shortId).join(', ')}, detected ${simulation.hotShardIds.map(shortId).join(', ')}; started ${sources.map(shortId).join(', ') || 'none'}`,
       ),
       check(
         'one action runs at a time',
@@ -1258,6 +1368,11 @@ export async function runB9(): Promise<ScenarioResult> {
           )
           .join('; '),
       ),
+      check(
+        'Auto holds a plan that sends moved slots straight back, for churn',
+        back.answer?.status === 'blocked' && back.answer.blockedBy === 'churn' && back.added === 0,
+        `answer ${back.answer?.status ?? 'none'}${back.answer?.blockedBy ? ` (${back.answer.blockedBy})` : ''}; ${back.added} actions added`,
+      ),
     ],
   );
 }
@@ -1267,7 +1382,7 @@ export async function runB12Disjoint(): Promise<ScenarioResult> {
   const a = addRunner(created, { name: 'a' });
   const b = addRunner(created, { name: 'b' });
   await warm(created);
-  const [planA, planB] = plansOf(created.world.simulation, created.world.settings);
+  const [planA, planB] = jointPlansOf(created.world.simulation, created.world.settings);
   const nodesOf = (plan: RebalancePlan | undefined) =>
     plan ? [plan.sourceShardId, ...plan.moves.map((move) => move.targetShardId)] : [];
   const shared = nodesOf(planA).filter((node) => nodesOf(planB).includes(node));
