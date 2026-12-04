@@ -56,6 +56,7 @@ let AgentModule: any = null;
 let SelfHostedAgentModule: any = null;
 let DataRetentionModule: any = null;
 let CacheSimulatorModule: any = null;
+let OutcomesModule: any = null;
 
 try {
   // Use relative path for runtime resolution (tsconfig paths only work at compile time)
@@ -170,6 +171,14 @@ try {
   // Proprietary module not available
 }
 
+try {
+  const outcomesModule = require('../../../proprietary/outcomes/outcomes.module');
+  OutcomesModule = outcomesModule.OutcomesModule;
+  console.log('[Outcomes] Proprietary module loaded');
+} catch {
+  // Proprietary module not available
+}
+
 // Self-hosted agent connections: mirror the cloud AgentModule capability without the
 // cloud-only AgentTokensController (PersonalTokensController mints agent tokens in
 // self-hosted). Gated on workspace-enabled self-hosted: never in cloud (the cloud
@@ -279,6 +288,7 @@ const proprietaryImports = [
   SelfHostedAgentModule,
   DataRetentionModule,
   CacheSimulatorModule,
+  OutcomesModule,
 ].filter(Boolean);
 
 @Module({

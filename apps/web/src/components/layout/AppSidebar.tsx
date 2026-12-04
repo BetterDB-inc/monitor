@@ -19,7 +19,7 @@ import {
 } from '@/components/ui/sidebar.tsx';
 import { Feature, hasOwnKeyAnalytics } from '@betterdb/shared';
 import { CommunityBanner } from '@/components/layout/CommunityBanner.tsx';
-import { ExternalLink } from 'lucide-react';
+import { ClipboardCheck, ExternalLink } from 'lucide-react';
 
 interface SidebarProps {
   cloudUser: CloudUser | null;
@@ -135,6 +135,12 @@ export function AppSidebar({ cloudUser, onFeedbackClick, onShortcutsClick }: Sid
                   {actionsOpen > 99 ? '99+' : actionsOpen}
                 </span>
               )}
+            </span>
+          </NavItem>
+          <NavItem to="/outcomes" active={location.pathname === '/outcomes'}>
+            <span className="flex items-center gap-2">
+              <ClipboardCheck className="h-4 w-4" aria-hidden="true" />
+              Outcomes
             </span>
           </NavItem>
           {hasOwnKeyAnalytics(currentConnection?.membership) && (

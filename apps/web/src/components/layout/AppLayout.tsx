@@ -42,6 +42,7 @@ import { CacheSimulator } from '../../pages/CacheSimulator';
 import { CacheSimulatorGuard } from '../CacheSimulatorGuard';
 import { CacheProposals } from '../../pages/CacheProposals';
 import { Actions } from '../../pages/Actions';
+import { Outcomes } from '../../pages/Outcomes';
 import { Monitor } from '../../pages/Monitor';
 import { MonitorSession } from '../../pages/MonitorSession';
 import { IncidentByEvent } from '../../pages/IncidentByEvent';
@@ -430,6 +431,14 @@ function AppLayoutInner(): ReactElement {
                 element={
                   <NoConnectionsGuard>
                     <Actions />
+                  </NoConnectionsGuard>
+                }
+              />
+              <Route
+                path="/outcomes"
+                element={
+                  <NoConnectionsGuard>
+                    <Outcomes />
                   </NoConnectionsGuard>
                 }
               />
