@@ -33,6 +33,7 @@ import {
   nodeCpuBeforeOf,
   pingBaselineFrom,
   planRebalances,
+  recheckFailure,
 } from './product';
 import type { Check, ScenarioResult } from './scenarios';
 import { type Simulation, simulate, simulateFrom } from './simulate';
@@ -210,7 +211,9 @@ function addRunner(
   if (created.mode === 'auto') {
     runner.setAutoPause(async (_seedId, jobName) => {
       created.pauseRequests.push(jobName);
+      if (created.world.paused) return false;
       created.world.paused = true;
+      return true;
     });
   }
   port.runner = runner;
@@ -276,6 +279,7 @@ function proposerOf(
         sourceShardId: action.sourceShardId,
       });
       await live.runner.launchApproved(action, steps);
+      await live.runner.tick();
     },
     loadBeforeOf: (seedId, policy, pingBaseline) =>
       live.runner.autoLoadBefore(seedId, policy.settings, policy.version, pingBaseline),
@@ -293,6 +297,7 @@ function proposerOf(
       const pingBaseline = pingBaselineFrom(facts, [plan.sourceShardId, ...targetsOf(plan)]);
       return { gate, pingBaseline: pingBaseline ?? [] };
     },
+    recheckOf: async (_seedId, plan) => recheckFailure(plan, world.cluster.runNodes()) ?? null,
     now: () => created.clock.now,
   });
 }

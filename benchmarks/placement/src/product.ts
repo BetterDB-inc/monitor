@@ -44,6 +44,7 @@ export {
   REBALANCE_FOLLOW_MS,
   REBALANCE_JOB_LISTING_GRACE_MS,
   jobNamesOf,
+  recheckFailure,
   sameMoves,
 } from '../../../proprietary/anomaly-detection/slot-rebalance-run';
 export {
