@@ -235,7 +235,6 @@ export class PlacementProposer {
   }
 
   async tick(listed?: readonly PlacementPolicy[]): Promise<void> {
-    let approving: Set<string>;
     let acting: Map<string, PlacementMode>;
     let open: PlacementAction[];
     try {
@@ -244,9 +243,6 @@ export class PlacementProposer {
         policies
           .filter((policy) => policy.mode === 'approve' || policy.mode === 'auto')
           .map((policy) => [policy.connectionId, policy.mode]),
-      );
-      approving = new Set(
-        [...acting].flatMap(([seedId, mode]) => (mode === 'approve' ? [seedId] : [])),
       );
       open = await this.store.listOpenPlacementActions();
     } catch (err) {
@@ -257,7 +253,7 @@ export class PlacementProposer {
       if (acting.get(seedId) !== 'auto') this.autoHolds.delete(seedId);
     }
     for (const action of open) {
-      if (action.state !== 'proposed' || approving.has(action.connectionId)) continue;
+      if (action.state !== 'proposed' || acting.has(action.connectionId)) continue;
       try {
         await this.expire(action, LEFT_APPROVE);
       } catch (err) {
@@ -297,9 +293,13 @@ export class PlacementProposer {
       const gone = this.owns(action) && this.planGone(seedId, action, settings, nodes, owners);
       if (gone && (await this.expire(action, gone))) open.splice(open.indexOf(action), 1);
     }
+    if (stored === 'auto' && policy.mode === 'auto') {
+      for (const action of [...open]) {
+        if (await this.expire(action, LEFT_APPROVE)) open.splice(open.indexOf(action), 1);
+      }
+    }
     if (
       (policy.mode !== 'approve' && policy.mode !== 'auto') ||
-      (stored === 'auto' && policy.mode !== 'auto') ||
       policy.paused ||
       (policy.invalid && !policy.invalid.exclusionsReadable)
     ) {

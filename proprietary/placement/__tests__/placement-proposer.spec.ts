@@ -779,16 +779,6 @@ describe('PlacementProposer', () => {
       expect(t.proposer.autoHoldOf('seed', 'src')).toBeNull();
     });
 
-    it('proposes nothing for a cluster stored in Auto while only Approve is available', async () => {
-      const t = setup();
-      await t.store.savePlacementMode({ connectionId: 'seed', mode: 'auto', updatedAt: START });
-
-      await t.proposer.tick();
-
-      expect(await stored(t)).toEqual([]);
-      expect(t.proposed).toEqual([]);
-    });
-
     it('runs from tick for a cluster stored in Auto and expires its Approve proposals', async () => {
       const t = setup();
       await t.store.savePlacementMode({ connectionId: 'seed', mode: 'approve', updatedAt: START });
@@ -889,6 +879,88 @@ describe('PlacementProposer', () => {
     expect((await t.store.getPlacementAction('p1'))?.action.message).toBe(
       'The cluster left Approve mode.',
     );
+  });
+
+  describe('while Auto is set but the cluster runs as Approve', () => {
+    const storeAuto = (t: ReturnType<typeof setup>) =>
+      t.store.savePlacementMode({ connectionId: 'seed', mode: 'auto', updatedAt: START });
+
+    it('proposes as in Approve, for a person to approve', async () => {
+      const t = setup();
+      await storeAuto(t);
+      t.setMode('approve');
+
+      await t.proposer.tick();
+
+      expect((await t.store.getPlacementAction('p1'))?.action).toMatchObject({
+        state: 'proposed',
+        modeAtCreation: 'approve',
+        approvedBy: null,
+      });
+    });
+
+    it('keeps its proposals across passes, and while it falls back below Approve', async () => {
+      const t = setup();
+      await storeAuto(t);
+      t.setMode('approve');
+      await t.proposer.tick();
+
+      t.advance(30_000);
+      await t.proposer.tick();
+      t.setMode('recommend');
+      t.advance(30_000);
+      await t.proposer.tick();
+
+      expect((await t.open()).map((action) => action.id)).toEqual(['p1']);
+    });
+
+    it('lets Auto take over once Auto runs again', async () => {
+      const t = setup();
+      await storeAuto(t);
+      t.setMode('approve');
+      await t.proposer.tick();
+
+      t.setMode('auto');
+      t.advance(30_000);
+      await t.proposer.tick();
+
+      expect((await t.store.getPlacementAction('p1'))?.action.state).toBe('expired');
+      expect(t.launched.map(({ action }) => [action.id, action.modeAtCreation])).toEqual([
+        ['p2', 'auto'],
+      ]);
+    });
+
+    it('launches no Auto move for a hot shard whose fallback proposal is still open', async () => {
+      const t = setup();
+      await storeAuto(t);
+      t.setMode('approve');
+      await t.proposer.tick();
+      jest.spyOn(t.runner, 'expireProposal').mockResolvedValue(null);
+
+      t.setMode('auto');
+      t.advance(30_000);
+      await t.proposer.tick();
+
+      expect((await t.store.getPlacementAction('p1'))?.action.state).toBe('proposed');
+      expect(t.launched).toEqual([]);
+      expect(t.proposer.autoHoldOf('seed', 'src')?.reason).toBe('busy');
+    });
+
+    it('expires its proposals as having left Approve once Auto runs again', async () => {
+      const t = setup();
+      await storeAuto(t);
+      t.setMode('approve');
+      await t.proposer.tick();
+
+      t.setMode('auto');
+      t.advance(30_000);
+      await t.proposer.tick();
+
+      expect(await t.open()).toEqual([]);
+      expect((await t.store.getPlacementAction('p1'))?.action.message).toBe(
+        'The cluster left Approve mode.',
+      );
+    });
   });
 
   it('keeps open proposals while the stored mode is Approve but Approve is briefly unavailable', async () => {

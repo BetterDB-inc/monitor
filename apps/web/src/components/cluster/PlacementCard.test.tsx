@@ -292,6 +292,21 @@ describe('PlacementCard', () => {
       expect(await card()).toHaveTextContent('Auto turned on by an admin at');
     });
 
+    it('says plans are still proposed for an approval while Auto is set but runs as Approve', async () => {
+      const tier = { reason: 'tier' as const, detail: 'Auto needs an Enterprise licence.' };
+      await show(
+        status({
+          mode: 'auto',
+          effectiveMode: 'approve',
+          support: support([tier]),
+        }),
+      );
+
+      expect(await card()).toHaveTextContent(
+        'Auto is set, but this cluster runs as Approve: Auto needs an Enterprise licence. Until Auto can run, slot moves are proposed here and each one needs an approval.',
+      );
+    });
+
     it('shows why Auto dropped to Approve', async () => {
       const at = new Date(2026, 11, 3, 9, 5).getTime();
       await show(
