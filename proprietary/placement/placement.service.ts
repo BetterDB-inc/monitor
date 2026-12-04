@@ -773,12 +773,14 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
         port: config.port,
       };
     }
-    const { policy: saved, replacedMode } = await this.storage.savePlacementMode({
+    const written = await this.storage.savePlacementMode({
       connectionId: seedId,
       mode,
       updatedAt: now,
       autoOptIn,
     });
+    if (!written) throw new PlacementPolicyConflictError();
+    const { policy: saved, replacedMode } = written;
     const from = replacedMode ?? this.modeOf(null, seedId);
     this.advancePolicy(seedId);
     this.policyCache.delete(seedId);

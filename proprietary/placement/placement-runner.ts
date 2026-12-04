@@ -454,8 +454,12 @@ function stillLive(entry: Entry, sampled: PlacementStep): boolean {
 
 type PingReply = { rtt: Exclude<NodePing, 'in_flight'>; at: number };
 
-const withoutLag = <T extends NodePing>(rtt: T, lagMs: number): T =>
-  typeof rtt === 'number' ? (Math.max(0, rtt - lagMs) as T) : rtt;
+type LagRead = { lagMs: number; readAt: number };
+
+const withoutLag = <T extends NodePing>(rtt: T, lag: LagRead, at: number): T =>
+  typeof rtt === 'number'
+    ? (Math.max(0, rtt - Math.max(0, lag.lagMs - (lag.readAt - at))) as T)
+    : rtt;
 
 const rollsBack = (action: PlacementAction) =>
   action.kind === 'rollback' || action.state === 'rolling_back';
@@ -2156,27 +2160,28 @@ export class PlacementRunner implements SlotMoveFollower {
       nodes.map((nodeId) =>
         this.port
           .pingNode(action.connectionId, nodeId, PLACEMENT_PING_TIMEOUT_MS)
-          .catch((): null => null),
+          .catch((): null => null)
+          .then((rtt) => ({ rtt, at: this.clock() })),
       ),
     );
-    const { lagMs, pingLagMs } = await this.lagAfterPings('verify');
-    if (lagMs > loopLagLimitMs(action.settingsSnapshot)) return;
+    const lag = await this.readLag('verify');
+    if (lag.lagMs > loopLagLimitMs(action.settingsSnapshot)) return;
     const kept = this.verifyPings.get(action.id) ?? [];
     kept.push({
       at: now,
       nodeCpu: {},
       pingP50Ms: Object.fromEntries(
         nodes.flatMap((nodeId, index) => {
-          const rtt = replies[index];
+          const { rtt, at } = replies[index];
           return rtt === 'no_slot' ||
             rtt === 'not_kept' ||
             rtt === 'unlisted' ||
             rtt === 'in_flight'
             ? []
-            : [[nodeId, withoutLag(rtt, pingLagMs)]];
+            : [[nodeId, withoutLag(rtt, lag, at)]];
         }),
       ),
-      unlisted: nodes.filter((_, index) => replies[index] === 'unlisted'),
+      unlisted: nodes.filter((_, index) => replies[index].rtt === 'unlisted'),
     });
     this.verifyPings.set(action.id, kept);
   }
@@ -2594,10 +2599,10 @@ export class PlacementRunner implements SlotMoveFollower {
       await Promise.all([...seeds].map((seedId) => this.readGuardSettings(seedId)));
       return this.skipRound(tick, lateLimit);
     }
-    const [{ replies, lagMs, pingLagMs }] = await Promise.all([
+    const [{ replies, lag }] = await Promise.all([
       Promise.all(
         watched.map(({ entry, nodes }) => this.pingAll(entry.action.connectionId, nodes)),
-      ).then(async (replies) => ({ replies, ...(await this.lagAfterPings('guard')) })),
+      ).then(async (replies) => ({ replies, lag: await this.readLag('guard') })),
       Promise.all([...seeds].map((seedId) => this.readGuardSettings(seedId))),
     ]);
     if (this.watchedSteps().length === 0) {
@@ -2608,7 +2613,7 @@ export class PlacementRunner implements SlotMoveFollower {
     if (watched.length === 0) {
       this.skipping = null;
       this.countedAt = null;
-    } else if (lagMs > lagLimit) {
+    } else if (lag.lagMs > lagLimit) {
       return this.skipRound(tick, lagLimit);
     } else {
       if (this.countedAt !== null && tick - this.countedAt <= PLACEMENT_GUARD_MAX_GAP_MS) {
@@ -2620,7 +2625,7 @@ export class PlacementRunner implements SlotMoveFollower {
     return watched.flatMap(({ entry, step, nodes }, index) => {
       const timed = replies[index].map((reply) => ({
         ...reply,
-        rtt: withoutLag(reply.rtt, pingLagMs),
+        rtt: withoutLag(reply.rtt, lag, reply.at),
       }));
       const started = this.guardStep(entry, step, nodes, timed, now, tick);
       return started ? [started] : [];
@@ -2639,12 +2644,9 @@ export class PlacementRunner implements SlotMoveFollower {
     );
   }
 
-  private async lagAfterPings(
-    reader: LoopDelayReader,
-  ): Promise<{ lagMs: number; pingLagMs: number }> {
-    const repliedAt = this.clock();
+  private async readLag(reader: LoopDelayReader): Promise<LagRead> {
     const lagMs = await this.loopDelayMs(reader);
-    return { lagMs, pingLagMs: Math.max(0, lagMs - (this.clock() - repliedAt)) };
+    return { lagMs, readAt: this.clock() };
   }
 
   private guardLagLimitMs(watched: readonly { entry: Entry }[]): number {
