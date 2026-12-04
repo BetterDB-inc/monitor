@@ -5049,12 +5049,10 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     const stored = placementActionToCreate(action, Date.now());
     const alone = options.aloneOnConnection === true;
     return this.inTransaction(async (client) => {
-      if (alone) {
-        await client.query(
-          `SELECT pg_advisory_xact_lock(hashtext('betterdb.placement-auto:' || current_schema() || ':' || $1))`,
-          [action.connectionId],
-        );
-      }
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext('betterdb.placement-auto:' || current_schema() || ':' || $1))`,
+        [action.connectionId],
+      );
       await client.query(
         `SELECT pg_advisory_xact_lock(hashtext('betterdb.placement-proposal:' || current_schema() || ':' || $1 || ':' || $2))`,
         [action.connectionId, action.sourceShardId],
