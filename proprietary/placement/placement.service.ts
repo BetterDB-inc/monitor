@@ -663,7 +663,11 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
         to: mode,
         reason: 'admin',
         actor: actor
-          ? { via: actor.via, userId: actor.userId, email: actor.email }
+          ? {
+              via: actor.via,
+              userId: actor.userId,
+              email: actor.via === 'anonymous' ? null : actor.email,
+            }
           : { via: 'anonymous', userId: 'anonymous', email: null },
         detail: null,
       });

@@ -1173,6 +1173,18 @@ describe('PlacementService', () => {
       });
     });
 
+    it('sends a null email for a change made without sign-in', async () => {
+      const { service, webhooks } = await setup();
+
+      await service.setMode('seed', 'approve', ANONYMOUS_PLACEMENT_ACTOR);
+
+      expect(webhooks.dispatchPlacementModeChanged).toHaveBeenCalledWith(
+        expect.objectContaining({
+          actor: { via: 'anonymous', userId: 'anonymous', email: null },
+        }),
+      );
+    });
+
     it('clears the opt-in when an admin moves off Auto', async () => {
       const { service, storage, webhooks } = await setup();
       await service.setMode('seed', 'auto', admin, 'seed');
