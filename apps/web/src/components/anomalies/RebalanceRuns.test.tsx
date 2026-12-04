@@ -69,6 +69,28 @@ describe('RebalanceRuns', () => {
     canMutate.mockReturnValue(true);
   });
 
+  it('shows the date a run started when it did not start today', async () => {
+    const yesterday = new Date();
+    yesterday.setDate(yesterday.getDate() - 1);
+    yesterday.setHours(23, 30, 0, 0);
+    await show([run({ startedAt: yesterday.getTime() })]);
+
+    const region = await panel();
+    const day = yesterday.toLocaleDateString([], { month: 'short', day: 'numeric' });
+    const time = yesterday.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    expect(region).toHaveTextContent(`by admin@example.com at ${day}, ${time}.`);
+  });
+
+  it('shows only the time a run started when it started today', async () => {
+    const today = new Date();
+    today.setHours(0, 5, 0, 0);
+    await show([run({ startedAt: today.getTime() })]);
+
+    const region = await panel();
+    const time = today.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    expect(region).toHaveTextContent(`by admin@example.com at ${time}.`);
+  });
+
   it('shows who started a running migration and how far each job is', async () => {
     await show([run()]);
 

@@ -14,6 +14,7 @@ import type {
 import {
   PLACEMENT_INCONCLUSIVE,
   REBALANCE_BLOCKED,
+  clockTime,
   formatRatio,
   runsPollMs,
   slotRangeLabels,
@@ -226,7 +227,7 @@ export function RebalanceRuns({ connectionId }: Props) {
             <CardContent className="space-y-2 text-sm">
               <p className="text-muted-foreground">
                 Started from BetterDB by {run.startedBy.email ?? 'an admin'} at{' '}
-                {new Date(run.startedAt).toLocaleTimeString()}.
+                {clockTime(run.startedAt)}.
               </p>
               <ul className="list-disc pl-5">
                 {run.jobs.map((job) => (

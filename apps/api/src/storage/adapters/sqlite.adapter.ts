@@ -178,6 +178,7 @@ import {
   CaptureTriggerStatus,
   PlacementActionExpect,
   PlacementCreateOptions,
+  PlacementRollbackLink,
 } from '../../common/interfaces/storage-port.interface';
 import type {
   VectorIndexSnapshot,
@@ -5193,6 +5194,41 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       .immediate();
   }
 
+  async createPlacementRollback(
+    rollback: PlacementAction,
+    steps: PlacementStep[],
+    link: PlacementRollbackLink,
+  ): Promise<{ rollback: PlacementAction; original: PlacementAction } | null> {
+    const db = this.db;
+    if (!db) throw new Error('Database not initialized');
+    const originalId = rollback.rollbackOf;
+    if (originalId === null) {
+      throw new Error(`Placement rollback ${rollback.id} rolls back no action`);
+    }
+    assertPlacementSteps(rollback, steps);
+    if (link.from.length === 0) return null;
+    const stored = placementActionToCreate(rollback, Date.now());
+    return db
+      .transaction(() => {
+        const row = db
+          .prepare(
+            `UPDATE placement_actions SET rolled_back_by = ?
+             WHERE id = ? AND state IN (${link.from.map(() => '?').join(', ')})
+               AND rolled_back_by IS ?
+             RETURNING *`,
+          )
+          .get(rollback.id, originalId, ...link.from, link.rolledBackBy) as
+          | Record<string, unknown>
+          | undefined;
+        if (!row) return null;
+        return {
+          rollback: insertPlacementAction(db, stored, steps),
+          original: placementFromRow<PlacementAction>(PLACEMENT_ACTION_COLUMNS, row),
+        };
+      })
+      .immediate();
+  }
+
   async getPlacementAction(
     id: string,
   ): Promise<{ action: PlacementAction; steps: PlacementStep[] } | null> {
@@ -5234,6 +5270,10 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (params.endedFrom !== undefined) {
       where.push('ended_at >= ?');
       args.push(params.endedFrom);
+    }
+    if (params.openOrEndedFrom !== undefined) {
+      where.push('(ended_at IS NULL OR ended_at >= ?)');
+      args.push(params.openOrEndedFrom);
     }
     if (params.from !== undefined) {
       where.push('created_at >= ?');
