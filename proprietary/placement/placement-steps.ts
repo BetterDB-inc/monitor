@@ -2,7 +2,6 @@ import {
   PLACEMENT_OPEN_STATES,
   PLACEMENT_PROPOSAL_ENDED,
   PLACEMENT_ROLLBACK_RETRYABLE,
-  autoBudgetOf,
   type PlacementProposalEndedReason,
 } from '@betterdb/shared';
 import type {
@@ -15,6 +14,7 @@ import type {
   PlacementStepState,
 } from '@betterdb/shared';
 import type { RebalanceMove, RebalancePlan } from '../anomaly-detection/rebalance-planner';
+import { placementBudgetOf } from './placement-gate';
 import {
   followRun,
   matchesJob,
@@ -186,13 +186,7 @@ export function placementBudgetLimits(
   action: Pick<PlacementAction, 'kind' | 'modeAtCreation'>,
   settings: Pick<PlacementSettings, 'maxMigrationsPerHour' | 'maxBytesPerHour'>,
 ): { maxMigrationsPerHour: number; maxBytesPerHour: number } {
-  if (placementAutoBudget(action)) {
-    return autoBudgetOf(settings);
-  }
-  return {
-    maxMigrationsPerHour: settings.maxMigrationsPerHour,
-    maxBytesPerHour: settings.maxBytesPerHour,
-  };
+  return placementBudgetOf(placementAutoBudget(action), settings);
 }
 
 export function nextMove(

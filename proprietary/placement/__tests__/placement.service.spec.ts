@@ -151,6 +151,9 @@ async function setup(options: Setup = {}) {
     placementIncidents: jest.fn(async () => ({ incidents: [], historyFrom: null })),
     readPlacementNodeFacts: jest.fn(async () => healthyNodes()),
     bytesPerKeyOf: jest.fn(async (): Promise<number | null> => 10),
+    prepareSlotMove: jest.fn(
+      async (): Promise<{ status: string; reason?: string }> => ({ status: 'ready' }),
+    ),
     placementActionProposed: jest.fn(),
     readPrimaryCpu: jest.fn(
       async (): Promise<Record<string, { cpuSec: number; at: number }> | null> => null,
@@ -3895,7 +3898,7 @@ describe('PlacementService in Approve mode', () => {
     const pauseOf = (t: Awaited<ReturnType<typeof automatic>>) =>
       (
         t.runner.setAutoPause.mock.calls as unknown as Array<
-          [(seedId: string, jobName: string) => Promise<void>]
+          [(seedId: string, jobName: string) => Promise<boolean>]
         >
       )[0][0];
 
@@ -3948,6 +3951,39 @@ describe('PlacementService in Approve mode', () => {
       expect(t.anomaly.placementActionProposed).not.toHaveBeenCalled();
     });
 
+    it('counts the churn of an Auto plan once per pass', async () => {
+      const t = await automatic();
+      await warm(t);
+      t.runner.cooldownOf.mockClear();
+
+      await tickOf(t)();
+
+      expect(t.runner.launchApproved).toHaveBeenCalled();
+      expect(t.runner.cooldownOf).toHaveBeenCalledTimes(1);
+    });
+
+    it('starts nothing when the fresh topology no longer matches the plan', async () => {
+      const t = await automatic();
+      await warm(t);
+      t.anomaly.prepareSlotMove.mockResolvedValue({ status: 'changed', reason: 'slots_moved' });
+
+      await tickOf(t)();
+
+      expect(t.anomaly.prepareSlotMove).toHaveBeenCalledWith(
+        'seed',
+        'a',
+        [{ targetShardId: 'b', ranges: [[0, 10]] }],
+        { part: true },
+      );
+      expect(await t.storage.listOpenPlacementActions()).toEqual([]);
+      expect(t.runner.launchApproved).not.toHaveBeenCalled();
+      const [shown] = (await t.service.getStatus('seed')).recommendations;
+      expect(shown.autoHold).toMatchObject({
+        reason: 'unavailable',
+        detail: 'This plan cannot run from the monitor (slots_moved).',
+      });
+    });
+
     it('starts nothing while the gate with purpose auto is closed', async () => {
       const t = await automatic();
       await outsideEveryWindow(t);
@@ -3997,6 +4033,24 @@ describe('PlacementService in Approve mode', () => {
       });
     });
 
+    it('gates the part of a shown plan that fits in the Auto budget while the cluster runs in Auto', async () => {
+      const t = await automatic();
+      await t.service.setSettings(
+        'seed',
+        { ...DEFAULT_PLACEMENT_SETTINGS, maxMigrationsPerHour: 2 },
+        (await t.service.getStatus('seed')).policyVersion,
+      );
+      await warm(t);
+      t.anomaly.placementPlans.mockReturnValue([
+        proposalPlan([...moves, { targetShardId: 'c', ranges: [[11, 20]] }]),
+      ]);
+
+      const [shown] = (await t.service.getStatus('seed')).recommendations;
+
+      expect(shown.targetShardIds).toEqual(['b']);
+      expect(shown.gate.blockers.filter((blocker) => blocker.kind === 'budget')).toEqual([]);
+    });
+
     it('records placement.paused with the system actor and sends placement.mode.changed with reason foreign_job', async () => {
       const t = await automatic();
       t.webhooks.dispatchPlacementModeChanged.mockClear();
@@ -4033,8 +4087,8 @@ describe('PlacementService in Approve mode', () => {
       t.webhooks.dispatchPlacementModeChanged.mockClear();
       t.activity.record.mockClear();
 
-      await pauseOf(t)('seed', 'theirs');
-      await pauseOf(t)('seed', 'theirs');
+      await expect(pauseOf(t)('seed', 'theirs')).resolves.toBe(true);
+      await expect(pauseOf(t)('seed', 'theirs')).resolves.toBe(false);
 
       expect(t.webhooks.dispatchPlacementModeChanged).toHaveBeenCalledTimes(1);
       expect(t.activity.record).toHaveBeenCalledTimes(1);
@@ -4044,7 +4098,7 @@ describe('PlacementService in Approve mode', () => {
       const t = await automatic();
       await t.service.setMode('seed', 'approve', admin);
 
-      await pauseOf(t)('seed', 'theirs');
+      await expect(pauseOf(t)('seed', 'theirs')).resolves.toBe(false);
 
       expect((await t.storage.getPlacementPolicy('seed'))?.pausedAt).toBeUndefined();
     });

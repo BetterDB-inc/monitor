@@ -26,12 +26,24 @@ const MIB = 1024 ** 2;
 const sizeText = (bytes: number) =>
   bytes >= MIB ? `${Math.round(bytes / MIB)} MiB` : `${Math.round(bytes)} bytes`;
 
+export function placementBudgetOf(
+  auto: boolean,
+  settings: Pick<PlacementSettings, 'maxMigrationsPerHour' | 'maxBytesPerHour'>,
+): { maxMigrationsPerHour: number; maxBytesPerHour: number } {
+  return auto
+    ? autoBudgetOf(settings)
+    : {
+        maxMigrationsPerHour: settings.maxMigrationsPerHour,
+        maxBytesPerHour: settings.maxBytesPerHour,
+      };
+}
+
 export function placementMoveTooBig(
   bytes: number,
   settings: Pick<PlacementSettings, 'maxMigrationsPerHour' | 'maxBytesPerHour'>,
   auto = false,
 ): PlacementBlocker | null {
-  const limit = auto ? autoBudgetOf(settings).maxBytesPerHour : settings.maxBytesPerHour;
+  const limit = placementBudgetOf(auto, settings).maxBytesPerHour;
   if (bytes <= limit) return null;
   return {
     kind: 'budget',
@@ -235,7 +247,7 @@ export function placementGate(
     if (kind) raise(kind, 'cluster', `An open ${event.metricType} event.`);
   }
   const auto = purpose === 'auto';
-  const limits = auto ? autoBudgetOf(settings) : settings;
+  const limits = placementBudgetOf(auto, settings);
   const tooBig = placementMoveTooBig(facts.moveBytes, settings, auto);
   if (tooBig) {
     raise('budget', 'cluster', tooBig.detail);

@@ -142,6 +142,12 @@ export interface PlacementModeSaved {
   replacedMode: PlacementMode | null;
 }
 
+export interface PlacementAutoPauseWrite {
+  connectionId: string;
+  pausedAt: number;
+  updatedAt: number;
+}
+
 export interface PlacementPauseWrite {
   connectionId: string;
   pausedAt: number | null;

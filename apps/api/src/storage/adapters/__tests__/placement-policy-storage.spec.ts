@@ -435,6 +435,33 @@ describe.each([
     expect((await storage.getPlacementPolicy('conn-a'))?.autoDrop).toBeUndefined();
   });
 
+  it('pauses Auto only while the stored mode is Auto and nothing paused it yet', async () => {
+    const optIn = { userId: 'u1', email: null, at: 2_000, policyVersion: 0, host: 'h', port: 1 };
+    await storage.savePlacementMode({ connectionId: 'conn-a', mode: 'approve', updatedAt: 1_000 });
+
+    expect(
+      await storage.pausePlacementAuto({ connectionId: 'conn-a', pausedAt: 1_500, updatedAt: 1_500 }),
+    ).toBeNull();
+    expect(
+      await storage.pausePlacementAuto({ connectionId: 'conn-b', pausedAt: 1_500, updatedAt: 1_500 }),
+    ).toBeNull();
+    expect(await storage.getPlacementPolicy('conn-b')).toBeNull();
+
+    await storage.savePlacementMode({
+      connectionId: 'conn-a',
+      mode: 'auto',
+      updatedAt: 2_000,
+      autoOptIn: optIn,
+    });
+    expect(
+      await storage.pausePlacementAuto({ connectionId: 'conn-a', pausedAt: 3_000, updatedAt: 3_000 }),
+    ).toEqual({ ...stored('conn-a', 'auto', 3_000), pausedAt: 3_000, autoOptIn: optIn });
+    expect(
+      await storage.pausePlacementAuto({ connectionId: 'conn-a', pausedAt: 4_000, updatedAt: 4_000 }),
+    ).toBeNull();
+    expect((await storage.getPlacementPolicy('conn-a'))?.pausedAt).toBe(3_000);
+  });
+
   it('keeps the first pause time and names the pause each save replaced', async () => {
     const pause = (pausedAt: number | null, at: number) =>
       storage.savePlacementPause({
@@ -940,6 +967,30 @@ const postgresReachable = adapters.some(([name]) => name === 'PostgresAdapter');
 
     expect(pauses.filter((saved) => saved.replacedPausedAt === null)).toHaveLength(1);
     expect(new Set(pauses.map((saved) => saved.policy.pausedAt)).size).toBe(1);
+    await adapter.close();
+  });
+
+  it('pauses Auto for only one of two pauses made at once, and not after a mode change', async () => {
+    const adapter = await open();
+    const optIn = { userId: 'u1', email: null, at: 1, policyVersion: 0, host: 'h', port: 1 };
+    await adapter.savePlacementMode({
+      connectionId: 'auto-pause-race',
+      mode: 'auto',
+      updatedAt: 1,
+      autoOptIn: optIn,
+    });
+    const pauses = await Promise.all(
+      [2, 3, 4, 5].map((at) =>
+        adapter.pausePlacementAuto({ connectionId: 'auto-pause-race', pausedAt: at, updatedAt: at }),
+      ),
+    );
+    expect(pauses.filter((saved) => saved !== null)).toHaveLength(1);
+
+    await adapter.savePlacementMode({ connectionId: 'auto-left', mode: 'approve', updatedAt: 1 });
+    expect(
+      await adapter.pausePlacementAuto({ connectionId: 'auto-left', pausedAt: 2, updatedAt: 2 }),
+    ).toBeNull();
+    expect((await adapter.getPlacementPolicy('auto-left'))?.pausedAt).toBeUndefined();
     await adapter.close();
   });
 

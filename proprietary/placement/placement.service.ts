@@ -77,7 +77,7 @@ import type {
   PlacementRollbackResult,
 } from './placement-runner';
 import { PLACEMENT_HTTP_STATUS } from './placement-http';
-import { PlacementProposer } from './placement-proposer';
+import { PlacementProposer, type PlacementChurn } from './placement-proposer';
 import {
   PLACEMENT_BREAKER_WINDOW_MS,
   autoDropReason,
@@ -225,6 +225,7 @@ export interface PlacementGateOptions {
   actionId?: string;
   sourceTriggerFiredAt?: number | null;
   policy?: PlacementSettingsRead;
+  churn?: PlacementChurn | null;
 }
 
 export interface PlacementSettingsRead {
@@ -388,7 +389,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       launch: (action, steps) => this.runner.launchApproved(action, steps),
       loadBeforeOf: (seedId, policy, pingBaseline) =>
         this.runner.autoLoadBefore(seedId, policy.settings, policy.version, pingBaseline),
-      autoGateOf: async (seedId, plan) => {
+      autoGateOf: async (seedId, plan, churn) => {
         const targetShardIds = [...new Set(plan.moves.map((move) => move.targetShardId))];
         const { gate, read } = await this.gateAndRead(
           seedId,
@@ -399,12 +400,33 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
             moves: plan.moves.map(({ targetShardId, ranges }) => ({ targetShardId, ranges })),
           },
           'auto',
+          { churn },
         );
         return {
           gate,
           pingBaseline:
             pingBaselineFrom(read.nodeFacts, [plan.sourceShardId, ...targetShardIds]) ?? [],
         };
+      },
+      recheckOf: async (seedId, plan) => {
+        const prepared = await this.anomaly.prepareSlotMove(
+          seedId,
+          plan.sourceShardId,
+          plan.moves.map(({ targetShardId, ranges }) => ({ targetShardId, ranges })),
+          { part: true },
+        );
+        switch (prepared.status) {
+          case 'ready':
+            return null;
+          case 'changed':
+            return prepared.reason;
+          case 'blocked':
+            return prepared.blockedBy;
+          case 'refused':
+            return prepared.message;
+          default:
+            return prepared.status;
+        }
       },
       warn: (message) => this.logger.warn(message),
     });
@@ -628,7 +650,14 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     effectiveMode: PlacementMode,
   ): Promise<PlacementRecommendation[]> {
     const auto = effectiveMode === 'auto';
-    const plans = this.anomaly.placementPlans(seedId);
+    const found = this.anomaly.placementPlans(seedId);
+    const proposer = this.proposer;
+    const plans =
+      auto && proposer
+        ? await Promise.all(
+            found.map((plan) => proposer.autoPlanOf(seedId, plan, policy.settings)),
+          )
+        : found;
     const gates = await this.cachedGates(
       seedId,
       plans,
@@ -1173,19 +1202,16 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     return this.statusOf(seedId, saved);
   }
 
-  private async pauseAuto(seedId: string, jobName: string): Promise<void> {
-    const current = await this.storage.getPlacementPolicy(seedId);
-    if (current?.mode !== 'auto' || typeof current.pausedAt === 'number') return;
+  private async pauseAuto(seedId: string, jobName: string): Promise<boolean> {
     const now = Date.now();
-    const { policy: saved, replacedPausedAt } = await this.storage.savePlacementPause({
+    const saved = await this.storage.pausePlacementAuto({
       connectionId: seedId,
       pausedAt: now,
       updatedAt: now,
-      modeIfNew: 'auto',
     });
+    if (!saved) return false;
     this.advancePolicy(seedId);
     this.policyCache.set(seedId, { at: Date.now(), policy: saved });
-    if (replacedPausedAt !== null) return;
     this.record(
       {},
       {
@@ -1206,6 +1232,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       actor: SYSTEM_MODE_CHANGE_ACTOR,
       detail: `Auto paused: slot migration job ${jobName} is not ours.`,
     });
+    return true;
   }
 
   recordFailure(request: PlacementRequest, failure: PlacementFailure): void {
@@ -1326,7 +1353,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     subject: PlacementGateSubject,
     purpose: PlacementGatePurpose,
     read: PlacementClusterRead,
-    { now = Date.now(), policy, ...options }: PlacementGateOptions = {},
+    { now = Date.now(), policy, churn, ...options }: PlacementGateOptions = {},
   ): Promise<PlacementGateResult> {
     const seedId = this.seedOf(connectionId);
     const [{ settings, invalid, paused }, support, quarantined] = await Promise.all([
@@ -1336,7 +1363,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     ]);
     const churnSlots =
       subject.moves && purpose !== 'rollback'
-        ? await this.churnSlots(seedId, subject.moves, settings, now)
+        ? (churn ?? (await this.churnSlots(seedId, subject.moves, settings, now)))
         : null;
     const facts = placementGateFactsOf(
       read,

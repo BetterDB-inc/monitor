@@ -169,6 +169,7 @@ import type {
   PlacementSettingsWrite,
   PlacementPauseSaved,
   PlacementPauseWrite,
+  PlacementAutoPauseWrite,
   PlacementAutoDropWrite,
   PlacementAction,
   PlacementActionListParams,
@@ -1611,6 +1612,18 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     };
     this.placementPolicies.set(write.connectionId, policy);
     return { policy: structuredClone(policy), replacedPausedAt };
+  }
+
+  async pausePlacementAuto(write: PlacementAutoPauseWrite): Promise<PlacementPolicy | null> {
+    const current = this.placementPolicies.get(write.connectionId);
+    if (current?.mode !== 'auto' || typeof current.pausedAt === 'number') return null;
+    const policy: PlacementPolicy = {
+      ...current,
+      pausedAt: write.pausedAt,
+      updatedAt: write.updatedAt,
+    };
+    this.placementPolicies.set(write.connectionId, policy);
+    return structuredClone(policy);
   }
 
   async dropPlacementAuto(write: PlacementAutoDropWrite): Promise<PlacementPolicy | null> {

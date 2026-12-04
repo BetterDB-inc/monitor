@@ -581,7 +581,7 @@ export class PlacementRunner implements SlotMoveFollower {
   private stopped = false;
   private readonly unsavedEvents = new Map<string, string>();
   private proposer: (() => Promise<void>) | null = null;
-  private autoPause: ((seedId: string, jobName: string) => Promise<void>) | null = null;
+  private autoPause: ((seedId: string, jobName: string) => Promise<boolean>) | null = null;
   private readonly nodeCpu = new Map<string, NodeCpuHistory>();
   private readonly verifyPings = new Map<string, VerifyMoveSample[]>();
 
@@ -782,16 +782,17 @@ export class PlacementRunner implements SlotMoveFollower {
     this.guardPolicyOf = guardPolicyOf;
   }
 
-  setAutoPause(pause: ((seedId: string, jobName: string) => Promise<void>) | null): void {
+  setAutoPause(pause: ((seedId: string, jobName: string) => Promise<boolean>) | null): void {
     this.autoPause = pause;
   }
 
-  async pauseAuto(seedId: string, jobName: string): Promise<void> {
-    if (!this.autoPause) return;
+  async pauseAuto(seedId: string, jobName: string): Promise<boolean> {
+    if (!this.autoPause) return false;
     try {
-      await this.autoPause(seedId, jobName);
+      return await this.autoPause(seedId, jobName);
     } catch (err) {
       this.warn(`Could not pause Auto on ${seedId} for job ${jobName}: ${errorText(err)}`);
+      return false;
     }
   }
 
@@ -803,14 +804,13 @@ export class PlacementRunner implements SlotMoveFollower {
     if (action.modeAtCreation !== 'auto' || action.kind === 'rollback') return null;
     if (action.state !== 'approved' && action.state !== 'running') return null;
     const seedId = action.connectionId;
-    if (await this.pausedNow(seedId)) return null;
     const cached = this.entriesOf(seedId).flatMap((each) => each.steps);
     if (!this.foreignJob(cached, report)) return null;
+    if (await this.pausedNow(seedId)) return null;
     const stored = await this.storedStepsOf(seedId);
     const jobName = this.foreignJob([...cached, ...stored], report);
     if (!jobName) return null;
-    await this.pauseAuto(seedId, jobName);
-    return foreignJobGate(jobName);
+    return (await this.pauseAuto(seedId, jobName)) ? foreignJobGate(jobName) : null;
   }
 
   private async pausedNow(seedId: string): Promise<boolean> {
@@ -853,8 +853,9 @@ export class PlacementRunner implements SlotMoveFollower {
     const read = await this.store.getPlacementAction(action.id);
     if (read?.action.state !== 'approved') return;
     this.remember({ action: read.action, steps: read.steps.length > 0 ? read.steps : steps });
-    if (this.ticking) return;
-    await this.tick();
+    void this.tick().catch((err: unknown) =>
+      this.warn(`The placement runner failed after a launch: ${errorText(err)}`),
+    );
   }
 
   setProposer(proposer: (() => Promise<void>) | null): void {
@@ -3060,9 +3061,16 @@ export class PlacementRunner implements SlotMoveFollower {
       await this.afterGiveBack(seedId, entry.action.id, CLUSTER_UNREADABLE.blockers, null, now);
       return;
     }
-    const foreign = await this.foreignJobHold(entry, read.report);
+    let foreign: PlacementGateResult | null;
+    try {
+      foreign = await this.foreignJobHold(entry, read.report);
+    } catch (err) {
+      this.warn(
+        `Could not check for a slot migration that is not ours for placement action ${entry.action.id}: ${errorText(err)}`,
+      );
+      foreign = GATE_UNREADABLE;
+    }
     const next = entry.steps.find((step) => step.state === 'planned');
-    if (foreign && !next) return;
     const checked = foreign
       ? { gate: foreign, limits: null }
       : next

@@ -104,6 +104,7 @@ import type {
   PlacementSettingsWrite,
   PlacementPauseSaved,
   PlacementPauseWrite,
+  PlacementAutoPauseWrite,
   KvCacheEngineSample,
   KvCacheFootprintSnapshot,
   KvCacheModelFootprint,
@@ -5120,6 +5121,19 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       if (!policy) throw new Error('Placement pause was not saved');
       return { policy, replacedPausedAt: replaced?.pausedAt ?? null };
     }).immediate();
+  }
+
+  async pausePlacementAuto(write: PlacementAutoPauseWrite): Promise<PlacementPolicy | null> {
+    if (!this.db) throw new Error('Database not initialized');
+    const row = this.db
+      .prepare(
+        `UPDATE placement_policies
+         SET paused_at = ?, updated_at = ?
+         WHERE connection_id = ? AND mode = 'auto' AND paused_at IS NULL
+         RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop`,
+      )
+      .get(write.pausedAt, write.updatedAt, write.connectionId) as PlacementPolicyRow | undefined;
+    return row ? this.placementPolicyOfRow(row) : null;
   }
 
   async dropPlacementAuto(write: PlacementAutoDropWrite): Promise<PlacementPolicy | null> {

@@ -101,6 +101,7 @@ import type {
   PlacementSettingsWrite,
   PlacementPauseSaved,
   PlacementPauseWrite,
+  PlacementAutoPauseWrite,
   KvCacheEngineSample,
   KvCacheFootprintSnapshot,
   KvCacheModelFootprint,
@@ -5055,6 +5056,19 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     });
   }
 
+  async pausePlacementAuto(write: PlacementAutoPauseWrite): Promise<PlacementPolicy | null> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      `UPDATE placement_policies
+       SET paused_at = $1, updated_at = $2
+       WHERE connection_id = $3 AND mode = 'auto' AND paused_at IS NULL
+       RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop`,
+      [write.pausedAt, write.updatedAt, write.connectionId],
+    );
+    const row = result.rows[0];
+    return row ? this.placementPolicyFromRow(row) : null;
+  }
+
   async dropPlacementAuto(write: PlacementAutoDropWrite): Promise<PlacementPolicy | null> {
     if (!this.pool) throw new Error('Database not initialized');
     const result = await this.pool.query(
@@ -5095,10 +5109,6 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       await client.query(
         `SELECT pg_advisory_xact_lock(hashtext('betterdb.placement-auto:' || current_schema() || ':' || $1))`,
         [action.connectionId],
-      );
-      await client.query(
-        `SELECT pg_advisory_xact_lock(hashtext('betterdb.placement-proposal:' || current_schema() || ':' || $1 || ':' || $2))`,
-        [action.connectionId, action.sourceShardId],
       );
       const taken = await client.query(
         `SELECT 1 FROM placement_actions

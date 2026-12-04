@@ -1,7 +1,6 @@
 import {
   PLACEMENT_PROPOSAL_ENDED,
   PLACEMENT_PROPOSAL_TTL_MS,
-  autoBudgetOf,
   excludedPrimaryIds,
   type PlacementAction,
   type PlacementActionState,
@@ -37,6 +36,7 @@ import {
   stepsOf,
 } from './placement-steps';
 import { SYSTEM_APPROVER } from './placement-actor';
+import { placementBudgetOf } from './placement-gate';
 import type { PlacementPingBaseline } from './placement-guard';
 
 export interface PlacementProposalPolicy {
@@ -67,7 +67,7 @@ export interface PlacementProposerDeps {
     seedId: string,
     moves: RebalancePlan['moves'],
     settings: PlacementSettings,
-  ) => Promise<{ cooldown: number; noReturn: number }>;
+  ) => Promise<PlacementChurn>;
   policyOf: (seedId: string) => Promise<PlacementProposalPolicy>;
   budgetOf: (seedId: string) => Promise<{ jobsUsed: number; bytesUsed: number }>;
   bytesPerKeyOf: (seedId: string, shardId: string) => Promise<number | null>;
@@ -84,7 +84,9 @@ export interface PlacementProposerDeps {
   autoGateOf?: (
     seedId: string,
     plan: RebalancePlan,
+    churn: PlacementChurn | null,
   ) => Promise<{ gate: PlacementGateResult; pingBaseline: PlacementPingBaseline[] }>;
+  recheckOf?: (seedId: string, plan: RebalancePlan) => Promise<string | null>;
   now?: () => number;
   newId?: () => string;
   warn?: (message: string) => void;
@@ -194,6 +196,18 @@ function freesEnough(plan: RebalancePlan): boolean {
   return freed >= DEFAULT_REBALANCE_POLICY.headroomShare * sourceCpu - SLACK;
 }
 
+export interface PlacementChurn {
+  cooldown: number;
+  noReturn: number;
+}
+
+type PlacementCreatedAs =
+  | { mode: 'approve' }
+  | { mode: 'auto'; loadBefore: Record<string, unknown> };
+
+const churned = (churn: PlacementChurn | null) =>
+  churn !== null && (churn.cooldown > 0 || churn.noReturn > 0);
+
 const AUTO_BUSY = 'Auto starts nothing while another action of the cluster is open.';
 const AUTO_NO_ROOM =
   'No part of this plan that helps fits in what is left of the half of the hourly budget that Auto may use, or the key sizes of its source could not be read.';
@@ -238,6 +252,9 @@ export class PlacementProposer {
     } catch (err) {
       this.warn(`The placement proposer could not read the policies: ${errorText(err)}`);
       return;
+    }
+    for (const seedId of [...this.autoHolds.keys()]) {
+      if (acting.get(seedId) !== 'auto') this.autoHolds.delete(seedId);
     }
     for (const action of open) {
       if (action.state !== 'proposed' || approving.has(action.connectionId)) continue;
@@ -330,7 +347,7 @@ export class PlacementProposer {
         };
       }
       const sized = await this.sized(seedId, plan, settings, budget);
-      if (!sized || (await this.churns(seedId, sized.plan, settings))) continue;
+      if (!sized || churned(await this.churnOf(seedId, sized.plan, settings))) continue;
       rejected ??= await this.rejectedSince(seedId, now);
       if (rejected.some((action) => sharesMoves(sized.plan, action))) continue;
       if (existing) {
@@ -340,9 +357,26 @@ export class PlacementProposer {
         if (!(await this.expire(existing, message))) continue;
         held.delete(plan.sourceShardId);
       }
-      const created = await this.create(seedId, sized.plan, sized.bytesPerKey, policy, now, null);
+      const created = await this.create(seedId, sized.plan, sized.bytesPerKey, policy, now, {
+        mode: 'approve',
+      });
       if (created) held.set(plan.sourceShardId, useOf(created.steps));
     }
+  }
+
+  async autoPlanOf(
+    seedId: string,
+    plan: RebalancePlan,
+    settings: PlacementSettings,
+  ): Promise<RebalancePlan> {
+    const budget = await this.deps.budgetOf(seedId);
+    const sized = await this.sized(
+      seedId,
+      plan,
+      { ...settings, ...placementBudgetOf(true, settings) },
+      budget,
+    );
+    return sized?.plan ?? plan;
   }
 
   autoHoldOf(seedId: string, sourceShardId: string): PlacementAutoHold | null {
@@ -356,8 +390,8 @@ export class PlacementProposer {
     now: number,
     holds: Map<string, PlacementAutoHold>,
   ): Promise<void> {
-    const { launch, autoGateOf, loadBeforeOf } = this.deps;
-    if (!launch || !autoGateOf || !loadBeforeOf) return;
+    const { launch, autoGateOf, loadBeforeOf, recheckOf } = this.deps;
+    if (!launch || !autoGateOf || !loadBeforeOf || !recheckOf) return;
     const hold = (
       plans: readonly RebalancePlan[],
       reason: PlacementAutoHoldReason,
@@ -367,7 +401,7 @@ export class PlacementProposer {
       for (const plan of plans) holds.set(plan.sourceShardId, { reason, detail, until, at: now });
     };
     const { settings } = policy;
-    const limits = { ...settings, ...autoBudgetOf(settings) };
+    const limits = { ...settings, ...placementBudgetOf(true, settings) };
     const budget = await this.deps.budgetOf(seedId);
     const stopped = await this.autoStoppedSince(seedId, now);
     for (const [index, plan] of wanted.entries()) {
@@ -401,11 +435,12 @@ export class PlacementProposer {
         );
         continue;
       }
-      if (await this.churns(seedId, sized.plan, settings)) {
+      const churn = await this.churnOf(seedId, sized.plan, settings);
+      if (churned(churn)) {
         hold([plan], 'churn', AUTO_CHURN);
         continue;
       }
-      const { gate, pingBaseline } = await autoGateOf(seedId, sized.plan);
+      const { gate, pingBaseline } = await autoGateOf(seedId, sized.plan, churn);
       if (!gate.allowed) {
         hold([plan], 'gate', gate.blockers.map((blocker) => blocker.detail).join(' '));
         const clusterWide = gate.blockers.filter((blocker) => blocker.scope === 'cluster');
@@ -417,8 +452,16 @@ export class PlacementProposer {
         );
         return;
       }
+      const failure = await recheckOf(seedId, sized.plan);
+      if (failure !== null) {
+        hold([plan], 'unavailable', `This plan cannot run from the monitor (${failure}).`);
+        continue;
+      }
       const loadBefore = loadBeforeOf(seedId, policy, pingBaseline);
-      const created = await this.create(seedId, sized.plan, sized.bytesPerKey, policy, now, loadBefore);
+      const created = await this.create(seedId, sized.plan, sized.bytesPerKey, policy, now, {
+        mode: 'auto',
+        loadBefore,
+      });
       if (created) await launch(created.action, created.steps);
       else hold([plan], 'busy', AUTO_BUSY);
       hold(wanted.slice(index + 1), 'busy', AUTO_BUSY);
@@ -461,14 +504,12 @@ export class PlacementProposer {
       : null;
   }
 
-  private async churns(
+  private async churnOf(
     seedId: string,
     plan: RebalancePlan,
     settings: PlacementSettings,
-  ): Promise<boolean> {
-    if (!this.deps.churnOf) return false;
-    const { cooldown, noReturn } = await this.deps.churnOf(seedId, plan.moves, settings);
-    return cooldown > 0 || noReturn > 0;
+  ): Promise<PlacementChurn | null> {
+    return this.deps.churnOf ? this.deps.churnOf(seedId, plan.moves, settings) : null;
   }
 
   private async heldBy(
@@ -541,9 +582,9 @@ export class PlacementProposer {
     bytesPerKey: number,
     policy: PlacementProposalPolicy,
     now: number,
-    autoLoadBefore: Record<string, unknown> | null,
+    made: PlacementCreatedAs,
   ): Promise<{ action: PlacementAction; steps: PlacementStep[] } | null> {
-    const auto = autoLoadBefore !== null;
+    const auto = made.mode === 'auto';
     const { execution, gate, ...kept } = plan;
     const id = this.newId();
     const steps = stepsOf(id, kept, (move) => Math.round(move.keyCount * bytesPerKey));
@@ -556,14 +597,14 @@ export class PlacementProposer {
       ],
       kind: 'spread',
       state: auto ? 'approved' : 'proposed',
-      modeAtCreation: auto ? 'auto' : 'approve',
+      modeAtCreation: made.mode,
       plan: kept,
       settingsSnapshot: policy.settings,
       policyVersion: policy.version,
       gateDecisions: [],
       approvedBy: auto ? SYSTEM_APPROVER : null,
       proposedBy: this.monitorId,
-      loadBefore: autoLoadBefore,
+      loadBefore: made.mode === 'auto' ? made.loadBefore : null,
       loadProjected: source ? { projectedRatio: source.after.ratio } : null,
       loadMeasured: null,
       verdict: null,

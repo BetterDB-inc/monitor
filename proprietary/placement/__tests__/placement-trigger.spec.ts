@@ -153,6 +153,16 @@ describe('PlacementTriggers', () => {
     expect(triggers.read('seed', 'a', later, STALE_MS).autoWarmUntil).toBeNull();
   });
 
+  it('reads no Auto warm-up once its time has passed between polls', () => {
+    const triggers = configured();
+    feed(triggers, 0, 30, 5, (minute) => (minute < 29.95 ? { ratio: 3 } : null));
+
+    expect(triggers.read('seed', 'a', 30 * MINUTE - 1_000, STALE_MS).autoWarmUntil).toBe(
+      30 * MINUTE,
+    );
+    expect(triggers.read('seed', 'a', 30 * MINUTE + 1_000, STALE_MS).autoWarmUntil).toBeNull();
+  });
+
   it('keeps Auto warming up until a whole sustain window was measured, not only passed', () => {
     const triggers = configured();
     const now = feed(triggers, 0, 30, 5, (minute) =>
