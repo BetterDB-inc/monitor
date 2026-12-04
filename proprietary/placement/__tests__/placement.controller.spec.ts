@@ -122,6 +122,18 @@ describe('PlacementController', () => {
       response: { message: 'Slot placement needs cluster mode.', blockedBy: 'not_cluster' },
     });
   });
+
+  it('answers 409 when the policy changed while Auto was being turned on', async () => {
+    const service = placement();
+    service.setMode.mockRejectedValue(new PlacementPolicyConflictError());
+    const controller = new PlacementController(service as unknown as PlacementService);
+    await expect(
+      controller.setMode('c1', { mode: 'auto', confirmName: 'c1' }),
+    ).rejects.toMatchObject({
+      status: 409,
+      response: { reason: 'version_conflict' },
+    });
+  });
 });
 
 describe('PlacementController policy', () => {
