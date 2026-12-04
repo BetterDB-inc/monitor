@@ -14,6 +14,7 @@ import {
   parseNodeAvailabilityZones,
   readStoredAutoOptIn,
   readStoredPlacementMode,
+  placementAutoFieldsOf,
   readStoredAutoDrop,
   readStoredPlacementSettings,
   PLACEMENT_OPEN_STATES,
@@ -97,8 +98,6 @@ import type {
   ScalingReadinessSettings,
   PlacementPolicy,
   PlacementMode,
-  PlacementAutoOptIn,
-  PlacementAutoDrop,
   PlacementAutoDropWrite,
   PlacementModeWrite,
   PlacementModeSaved,
@@ -5023,8 +5022,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       updatedAt: row.updated_at,
       ...(invalid ? { invalid } : {}),
       ...(row.paused_at === null || row.paused_at === undefined ? {} : { pausedAt: row.paused_at }),
-      ...autoOptInOf(optIn),
-      ...autoDropOf(readStoredAutoDrop(row.auto_drop)),
+      ...placementAutoFieldsOf(optIn, readStoredAutoDrop(row.auto_drop)),
     };
   }
 
@@ -5070,7 +5068,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       const stored = this.readPlacementPolicy(write.connectionId);
       if ((stored?.autoOptIn?.at ?? null) !== write.autoOptInAt) return null;
       return this.writePlacementSettings(db, write, expectedVersion);
-    })();
+    }).immediate();
   }
 
   private writePlacementSettings(
@@ -5120,7 +5118,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       const policy = this.readPlacementPolicy(write.connectionId);
       if (!policy) throw new Error('Placement pause was not saved');
       return { policy, replacedPausedAt: replaced?.pausedAt ?? null };
-    })();
+    }).immediate();
   }
 
   async dropPlacementAuto(write: PlacementAutoDropWrite): Promise<PlacementPolicy | null> {
@@ -8345,10 +8343,4 @@ function parseNodeSegmentsJson(raw: unknown): StoredCaptureSession['nodeSegments
   }
 }
 
-function autoDropOf(drop: PlacementAutoDrop | null): { autoDrop?: PlacementAutoDrop } {
-  return drop ? { autoDrop: drop } : {};
-}
 
-function autoOptInOf(optIn: PlacementAutoOptIn | null): { autoOptIn?: PlacementAutoOptIn } {
-  return optIn ? { autoOptIn: optIn } : {};
-}

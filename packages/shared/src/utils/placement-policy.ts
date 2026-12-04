@@ -174,6 +174,16 @@ export function excludedShardNodeIds(
   return [...excluded];
 }
 
+export function placementAutoFieldsOf(
+  optIn: PlacementAutoOptIn | null | undefined,
+  drop: PlacementAutoDrop | null | undefined,
+): { autoOptIn?: PlacementAutoOptIn; autoDrop?: PlacementAutoDrop } {
+  return {
+    ...(optIn ? { autoOptIn: structuredClone(optIn) } : {}),
+    ...(drop ? { autoDrop: structuredClone(drop) } : {}),
+  };
+}
+
 export function readStoredPlacementMode(
   mode: PlacementMode,
   optIn: PlacementAutoOptIn | null,
@@ -250,25 +260,43 @@ const entryRemoved: LooseningRule<keyof PlacementSettings> = (before, after) => 
   return (before as unknown[]).some((entry) => !kept.has(entry));
 };
 
-function minutesCovered(windows: readonly PlacementMaintenanceWindow[]): Set<number> {
-  const covered = new Set<number>();
+export function windowStartMinute(window: Pick<PlacementMaintenanceWindow, 'start'>): number {
+  const [hours, minutes] = window.start.split(':').map(Number);
+  return hours * 60 + minutes;
+}
+
+type WeekSpan = [number, number];
+
+function spansCovered(windows: readonly PlacementMaintenanceWindow[]): WeekSpan[] {
+  const spans: WeekSpan[] = [];
   for (const window of windows) {
-    const [hours, minutes] = window.start.split(':').map(Number);
+    const length = Math.min(window.durationMinutes, MINUTES_PER_WEEK);
     for (const day of window.days) {
-      const start = day * MINUTES_PER_DAY + hours * 60 + minutes;
-      for (let minute = 0; minute < window.durationMinutes; minute += 1) {
-        covered.add((start + minute) % MINUTES_PER_WEEK);
-      }
+      const start = (day * MINUTES_PER_DAY + windowStartMinute(window)) % MINUTES_PER_WEEK;
+      const end = start + length;
+      if (end <= MINUTES_PER_WEEK) spans.push([start, end]);
+      else spans.push([start, MINUTES_PER_WEEK], [0, end - MINUTES_PER_WEEK]);
     }
   }
-  return covered;
+  spans.sort((a, b) => a[0] - b[0]);
+  const merged: WeekSpan[] = [];
+  for (const [start, end] of spans) {
+    const last = merged[merged.length - 1];
+    if (last && start <= last[1]) last[1] = Math.max(last[1], end);
+    else merged.push([start, end]);
+  }
+  return merged;
 }
 
 const windowsWidened: LooseningRule<'maintenanceWindows'> = (before, after) => {
   if (before.length === 0) return false;
-  const allowed = minutesCovered(before);
-  if (after.length === 0) return allowed.size < MINUTES_PER_WEEK;
-  return [...minutesCovered(after)].some((minute) => !allowed.has(minute));
+  const allowed = spansCovered(before);
+  if (after.length === 0) {
+    return allowed.reduce((total, [start, end]) => total + end - start, 0) < MINUTES_PER_WEEK;
+  }
+  return spansCovered(after).some(
+    ([start, end]) => !allowed.some(([from, to]) => from <= start && end <= to),
+  );
 };
 
 const LOOSENING_RULES: { [K in keyof PlacementSettings]: LooseningRule<K> | null } = {

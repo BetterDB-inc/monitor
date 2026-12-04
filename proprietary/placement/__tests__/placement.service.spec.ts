@@ -1318,7 +1318,7 @@ describe('PlacementService', () => {
         autoOptIn: null,
         autoDrop: {
           reason: 'policy_loosened',
-          detail: 'The saved policy loosens maxMigrationsPerHour.',
+          detail: 'A policy save that loosens maxMigrationsPerHour was started.',
         },
       });
       expect((await storage.getPlacementPolicy('seed'))?.settings.maxMigrationsPerHour).toBe(6);
@@ -1328,7 +1328,7 @@ describe('PlacementService', () => {
           to: 'approve',
           reason: 'policy_loosened',
           actor: { via: 'system', userId: 'system:placement', email: null },
-          detail: 'The saved policy loosens maxMigrationsPerHour.',
+          detail: 'A policy save that loosens maxMigrationsPerHour was started.',
         }),
       );
       expect(activity.record).toHaveBeenCalledWith(
@@ -1339,7 +1339,7 @@ describe('PlacementService', () => {
             from: 'auto',
             to: 'approve',
             reason: 'policy_loosened',
-            detail: 'The saved policy loosens maxMigrationsPerHour.',
+            detail: 'A policy save that loosens maxMigrationsPerHour was started.',
           },
         }),
       );

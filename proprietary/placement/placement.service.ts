@@ -601,13 +601,12 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     const current = await this.storage.getPlacementPolicy(seedId);
     const expansion = await this.withShardNodes(seedId, validated.settings);
     const loosens = placementLoosens(settingsReadOf(current).settings, expansion.settings);
-    const loosened =
-      current?.mode === 'auto' && current.autoOptIn && current.version === version ? loosens : [];
+    const optInAt = current?.autoOptIn?.at ?? null;
     const dropped =
-      loosened.length > 0 && current?.autoOptIn
-        ? await this.dropAuto(seedId, current.autoOptIn.at, {
+      loosens.length > 0 && optInAt !== null && current?.mode === 'auto' && current.version === version
+        ? await this.dropAuto(seedId, optInAt, {
             reason: 'policy_loosened',
-            detail: `The saved policy loosens ${loosened.join(', ')}.`,
+            detail: `A policy save that loosens ${loosens.join(', ')} was started.`,
           })
         : null;
     const saved = await this.storage.savePlacementSettings(
@@ -616,9 +615,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
         settings: expansion.settings,
         updatedAt: Date.now(),
         modeIfNew: this.modeOf(dropped ?? current, seedId),
-        ...(loosens.length > 0
-          ? { autoOptInAt: dropped ? null : (current?.autoOptIn?.at ?? null) }
-          : {}),
+        ...(loosens.length > 0 ? { autoOptInAt: dropped ? null : optInAt } : {}),
       },
       version,
     );

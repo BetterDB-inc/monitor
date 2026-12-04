@@ -503,6 +503,78 @@ describe.each([
   });
 });
 
+describe('sqlite placement saves that read before they write', () => {
+  const optIn = { userId: 'u1', email: null, at: 2_000, policyVersion: 0, host: 'h', port: 1 };
+
+  const writeBetween = async (save: (storage: SqliteAdapter) => Promise<unknown>) => {
+    const filepath = tempDbPath();
+    const storage = new SqliteAdapter({ filepath });
+    await storage.initialize();
+    await storage.savePlacementMode({
+      connectionId: 'conn-a',
+      mode: 'auto',
+      updatedAt: 2_000,
+      autoOptIn: optIn,
+    });
+    const Database = await loadBetterSqlite3();
+    const other = new Database(filepath);
+    other.pragma('busy_timeout = 0');
+    const read = (storage as unknown as { readPlacementPolicy(id: string): unknown })
+      .readPlacementPolicy;
+    let otherWrite: unknown = null;
+    jest
+      .spyOn(storage as unknown as { readPlacementPolicy(id: string): unknown }, 'readPlacementPolicy')
+      .mockImplementationOnce(function (this: unknown, id: string) {
+        const policy = read.call(this, id);
+        try {
+          other.prepare('UPDATE placement_policies SET updated_at = 9 WHERE connection_id = ?').run(id);
+        } catch (err) {
+          otherWrite = err;
+        }
+        return policy;
+      });
+    const saved = await save(storage).then(
+      () => 'saved',
+      (err: unknown) => err,
+    );
+    other.close();
+    await storage.close();
+    return { saved, otherWrite };
+  };
+
+  it('holds the write lock from the read in a pause save', async () => {
+    const { saved, otherWrite } = await writeBetween((storage) =>
+      storage.savePlacementPause({
+        connectionId: 'conn-a',
+        pausedAt: 4_000,
+        updatedAt: 4_000,
+        modeIfNew: 'recommend',
+      }),
+    );
+
+    expect(saved).toBe('saved');
+    expect(otherWrite).toMatchObject({ code: 'SQLITE_BUSY' });
+  });
+
+  it('holds the write lock from the read in a settings save checked against the opt-in', async () => {
+    const { saved, otherWrite } = await writeBetween((storage) =>
+      storage.savePlacementSettings(
+        {
+          connectionId: 'conn-a',
+          settings: tighter,
+          updatedAt: 4_000,
+          modeIfNew: 'recommend',
+          autoOptInAt: optIn.at,
+        },
+        0,
+      ),
+    );
+
+    expect(saved).toBe('saved');
+    expect(otherWrite).toMatchObject({ code: 'SQLITE_BUSY' });
+  });
+});
+
 describe('sqlite placement policy upgrade', () => {
   it('puts connections that existed before the table on recommend', async () => {
     const filepath = tempDbPath();

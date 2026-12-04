@@ -403,6 +403,16 @@ describe('placementLoosens', () => {
     ).toEqual([]);
   });
 
+  it('compares windows of any length without walking their minutes', () => {
+    const huge = [{ days: [0, 1, 2, 3, 4, 5, 6], start: '00:00', durationMinutes: 14_400_000 }];
+    const started = Date.now();
+
+    expect(loosens({ maintenanceWindows: huge })).toEqual(['maintenanceWindows']);
+    expect(placementLoosens({ ...base, maintenanceWindows: huge }, base)).toEqual([]);
+    expect(placementLoosens({ ...base, maintenanceWindows: huge }, { ...base, maintenanceWindows: [] })).toEqual([]);
+    expect(Date.now() - started).toBeLessThan(100);
+  });
+
   it('loosens when the windows are emptied, and tightens when the first one is set', () => {
     expect(loosens({ maintenanceWindows: [] })).toEqual(['maintenanceWindows']);
     expect(placementLoosens({ ...base, maintenanceWindows: [] }, base)).toEqual([]);
