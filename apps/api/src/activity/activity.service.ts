@@ -12,6 +12,7 @@ import { INVALID_CURSOR_MESSAGE } from '../common/utils/keyset-cursor';
 
 export { INVALID_CURSOR_MESSAGE };
 export const MAX_PAGE_SIZE = 100;
+const ACTION_REJECTION_MEMORY_DAYS = 7;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 export interface ActivityActor {
@@ -130,5 +131,10 @@ export class ActivityService {
       ),
     );
     return this.storage.prunePlacementActions(now - days * DAY_MS);
+  }
+
+  async pruneActions(now: number = Date.now()): Promise<number> {
+    const days = Math.max(this.config.placementActionRetentionDays, ACTION_REJECTION_MEMORY_DAYS);
+    return this.storage.pruneActions(now - days * DAY_MS);
   }
 }
