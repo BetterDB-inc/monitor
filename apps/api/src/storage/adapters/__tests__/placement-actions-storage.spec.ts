@@ -82,6 +82,32 @@ async function failStatement(storage: StoragePort, match: string, code: string):
   return false;
 }
 
+async function holdAfterInsert(
+  storage: StoragePort,
+  actionId: string,
+): Promise<{ inserted: Promise<void>; release: () => void } | null> {
+  if (!(storage instanceof PostgresAdapter)) return null;
+  await (storage as unknown as { indexBuild: Promise<void> | null }).indexBuild;
+  let release = () => {};
+  const released = new Promise<void>((resolve) => (release = resolve));
+  let reached = () => {};
+  const inserted = new Promise<void>((resolve) => (reached = resolve));
+  const query = Client.prototype.query;
+  jest.spyOn(Client.prototype, 'query').mockImplementation(async function (
+    this: Client,
+    ...args: unknown[]
+  ) {
+    const result = await (query as (...each: unknown[]) => Promise<unknown>).apply(this, args);
+    const params = Array.isArray(args[1]) ? args[1] : [];
+    if (String(args[0]).includes('INSERT INTO placement_actions') && params.includes(actionId)) {
+      reached();
+      await released;
+    }
+    return result;
+  } as never);
+  return { inserted, release };
+}
+
 async function plantLock(storage: StoragePort, nodeId: string, actionId: string): Promise<void> {
   if (storage instanceof SqliteAdapter) {
     const db = (
@@ -560,6 +586,27 @@ describe.each([
     expect(
       await storage.createPlacementActionIfNoneOpen(auto('a1', { sourceShardId: 'n1' }), [], ALONE),
     ).toBeNull();
+  });
+
+  it('refuses an Auto action made while an Approve action on another source is still being created', async () => {
+    const held = await holdAfterInsert(storage, 'm1');
+    const manual = storage.createPlacementActionIfNoneOpen(
+      action('m1', { state: 'approved', sourceShardId: 'n7' }),
+      [],
+    );
+    await held?.inserted;
+    const automatic = storage.createPlacementActionIfNoneOpen(
+      auto('a1', { sourceShardId: 'n1' }),
+      [],
+      ALONE,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    held?.release();
+
+    expect(await manual).toMatchObject({ id: 'm1' });
+    expect(await automatic).toBeNull();
+    jest.restoreAllMocks();
+    expect(await storage.getPlacementAction('a1')).toBeNull();
   });
 
   it('refuses an Auto action while an approved Approve action of its connection is open', async () => {
