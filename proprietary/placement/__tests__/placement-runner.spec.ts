@@ -5953,11 +5953,10 @@ describe('PlacementRunner', () => {
           await runFor(PLACEMENT_STEP_BLOCKED_MS + MINUTE, null);
           expect((await stored()).state).toBe('rollback_blocked');
           one.setGate(async () => ({ allowed: true, blockers: [], warnings: [] }));
-          const create = store.createPlacementAction.bind(store);
-          store.createPlacementAction = async (action, steps) => {
-            const created = await create(action, steps);
-            if (action.kind === 'rollback') await change();
-            return created;
+          const create = store.createPlacementRollback.bind(store);
+          store.createPlacementRollback = async (action, steps, link) => {
+            await change();
+            return create(action, steps, link);
           };
         };
 
@@ -6030,7 +6029,7 @@ describe('PlacementRunner', () => {
           expect((await stored()).state).toBe('rolled_back');
         });
 
-        it('sends no rollback of an original another rollback took meanwhile', async () => {
+        it('stores no rollback of an original another rollback took meanwhile', async () => {
           await blockedThenCreating(() =>
             store.transitionPlacementAction('action-1', ['rollback_blocked'], {
               state: 'rollback_blocked',
@@ -6045,9 +6044,7 @@ describe('PlacementRunner', () => {
           });
 
           expect(port.sends.length).toBe(sent);
-          expect((await store.getPlacementAction('action-3'))?.action.state).toBe(
-            'rollback_failed',
-          );
+          expect(await store.getPlacementAction('action-3')).toBeNull();
           expect(await stored()).toMatchObject({
             state: 'rollback_blocked',
             rolledBackBy: 'action-9',
@@ -6136,18 +6133,15 @@ describe('PlacementRunner', () => {
         ownedBySrc([[20, 100]]);
       };
 
-      it('sends no rollback when another monitor linked one first', async () => {
+      it('stores no rollback when another monitor linked one first', async () => {
         await passed();
-        const create = store.createPlacementAction.bind(store);
-        store.createPlacementAction = async (action, steps) => {
-          const created = await create(action, steps);
-          if (action.kind === 'rollback') {
-            await store.transitionPlacementAction('action-1', ['succeeded'], {
-              state: 'succeeded',
-              rolledBackBy: 'action-9',
-            });
-          }
-          return created;
+        const create = store.createPlacementRollback.bind(store);
+        store.createPlacementRollback = async (action, steps, link) => {
+          await store.transitionPlacementAction('action-1', ['succeeded'], {
+            state: 'succeeded',
+            rolledBackBy: 'action-9',
+          });
+          return create(action, steps, link);
         };
         const sent = port.sends.length;
         const announced = port.outcomes.length;
@@ -6159,22 +6153,17 @@ describe('PlacementRunner', () => {
 
         expect(port.sends.length).toBe(sent);
         expect(port.outcomes.length).toBe(announced);
-        expect((await rollback()).action).toMatchObject({
-          state: 'rollback_failed',
-          message: 'Another rollback of this move started first, so nothing was moved back.',
-        });
+        expect(await store.getPlacementAction('action-2')).toBeNull();
         expect(await stored()).toMatchObject({ state: 'succeeded', rolledBackBy: 'action-9' });
       });
 
       it('sends nothing for a rollback by hand whose connection was removed while it was stored', async () => {
         await passed();
-        const create = store.createPlacementAction.bind(store);
-        store.createPlacementAction = async (action, steps) => {
-          const created = await create(action, steps);
-          if (action.kind === 'rollback') {
-            port.knows = () => false;
-            await one.connectionRemoved('seed');
-          }
+        const create = store.createPlacementRollback.bind(store);
+        store.createPlacementRollback = async (action, steps, link) => {
+          const created = await create(action, steps, link);
+          port.knows = () => false;
+          await one.connectionRemoved('seed');
           return created;
         };
         const sent = port.sends.length;
@@ -6194,53 +6183,25 @@ describe('PlacementRunner', () => {
         expect((await rollback()).action.state).toBe('rollback_failed');
       });
 
-      it('ends the stored rollback quietly when linking it to its move throws', async () => {
+      it('stores no rollback and links nothing when storing it throws', async () => {
         await passed();
-        const transition = store.transitionPlacementAction.bind(store);
-        jest.spyOn(store, 'transitionPlacementAction').mockImplementation(async (...args) => {
-          if (args[0] === 'action-1' && args[2].rolledBackBy === 'action-2') {
-            throw new Error('storage is gone');
-          }
-          return transition(...args);
-        });
+        jest
+          .spyOn(store, 'createPlacementRollback')
+          .mockRejectedValueOnce(new Error('storage is gone'));
         const sent = port.sends.length;
         const announced = port.outcomes.length;
 
         await expect(one.rollbackAction('action-1', ACTOR, 'ui')).rejects.toThrow('storage is gone');
 
         expect(port.sends.length).toBe(sent);
-        expect(port.outcomes.length).toBe(announced);
-        expect((await rollback()).action.state).toBe('rollback_failed');
-        expect((await rollback()).steps.every((step) => step.state === 'cancelled')).toBe(true);
+        expect(await store.getPlacementAction('action-2')).toBeNull();
         now += PLACEMENT_STEP_BLOCKED_MS + MINUTE;
         await one.tick();
         expect(port.outcomes.length).toBe(announced);
         expect(await stored()).toMatchObject({ state: 'succeeded', rolledBackBy: null });
-      });
-
-      it('ends an unlinked rollback quietly when ending it failed during a storage outage', async () => {
-        await passed();
-        const transition = store.transitionPlacementAction.bind(store);
-        let outage = true;
-        jest.spyOn(store, 'transitionPlacementAction').mockImplementation(async (...args) => {
-          if (outage && (args[0] === 'action-1' || args[0] === 'action-2')) {
-            throw new Error('storage is gone');
-          }
-          return transition(...args);
+        await expect(one.rollbackAction('action-1', ACTOR, 'ui')).resolves.toMatchObject({
+          status: 'started',
         });
-        const announced = port.outcomes.length;
-
-        await expect(one.rollbackAction('action-1', ACTOR, 'ui')).rejects.toThrow('storage is gone');
-        expect((await rollback()).action.state).toBe('approved');
-        outage = false;
-        warnings.length = 0;
-        now += PLACEMENT_STEP_BLOCKED_MS + MINUTE;
-        await one.tick();
-
-        expect((await rollback()).action.state).toBe('rollback_failed');
-        expect(port.outcomes.length).toBe(announced);
-        expect(warnings.filter((each) => each.includes('action-2'))).toEqual([]);
-        expect(await stored()).toMatchObject({ state: 'succeeded', rolledBackBy: null });
       });
 
       it('sends the rollback approved by the admin and links it from the original', async () => {

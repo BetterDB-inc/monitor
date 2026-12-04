@@ -331,6 +331,94 @@ describe.each([
     expect((await storage.getPlacementAction('a1'))?.action.rolledBackBy).toBe('r1');
   });
 
+  const rollbackOfA1 = (id: string) =>
+    action(id, { kind: 'rollback', state: 'approved', rollbackOf: 'a1', proposedBy: null });
+
+  it('stores a rollback and links it from its move in one step', async () => {
+    await storage.createPlacementAction(action('a1', { state: 'succeeded', endedAt: 5 }), []);
+
+    const created = await storage.createPlacementRollback(rollbackOfA1('r1'), [step('r1', 0)], {
+      from: ['succeeded'],
+      rolledBackBy: null,
+    });
+
+    expect(created).toMatchObject({
+      rollback: { id: 'r1', kind: 'rollback', rollbackOf: 'a1', state: 'approved' },
+      original: { id: 'a1', state: 'succeeded', rolledBackBy: 'r1', endedAt: 5 },
+    });
+    expect(await storage.getPlacementAction('r1')).toMatchObject({
+      action: { id: 'r1', state: 'approved' },
+      steps: [step('r1', 0)],
+    });
+    expect((await storage.getPlacementAction('a1'))?.action.rolledBackBy).toBe('r1');
+  });
+
+  it('stores no rollback while its move links another one or has moved on', async () => {
+    await storage.createPlacementAction(
+      action('a1', { state: 'rollback_failed', rolledBackBy: 'r1', endedAt: 5 }),
+      [],
+    );
+
+    expect(
+      await storage.createPlacementRollback(rollbackOfA1('r2'), [], {
+        from: ['rollback_failed'],
+        rolledBackBy: null,
+      }),
+    ).toBeNull();
+    expect(
+      await storage.createPlacementRollback(rollbackOfA1('r3'), [], {
+        from: ['succeeded'],
+        rolledBackBy: 'r1',
+      }),
+    ).toBeNull();
+    expect(await storage.getPlacementAction('r2')).toBeNull();
+    expect(await storage.getPlacementAction('r3')).toBeNull();
+    expect((await storage.getPlacementAction('a1'))?.action.rolledBackBy).toBe('r1');
+
+    expect(
+      await storage.createPlacementRollback(rollbackOfA1('r4'), [], {
+        from: ['rollback_failed', 'rollback_blocked'],
+        rolledBackBy: 'r1',
+      }),
+    ).toMatchObject({ original: { state: 'rollback_failed', rolledBackBy: 'r4' } });
+  });
+
+  it('links no move when its rollback cannot be stored', async () => {
+    await storage.createPlacementAction(action('a1', { state: 'succeeded', endedAt: 5 }), []);
+    await storage.createPlacementAction(rollbackOfA1('r1'), []);
+
+    await expect(
+      storage.createPlacementRollback(rollbackOfA1('r1'), [], {
+        from: ['succeeded'],
+        rolledBackBy: null,
+      }),
+    ).rejects.toThrow();
+
+    expect((await storage.getPlacementAction('a1'))?.action.rolledBackBy).toBeNull();
+  });
+
+  it('stores one of two rollbacks of one move made together', async () => {
+    await storage.createPlacementAction(action('a1', { state: 'succeeded', endedAt: 5 }), []);
+
+    const results = await Promise.all(
+      ['r1', 'r2'].map((id) =>
+        storage.createPlacementRollback(rollbackOfA1(id), [], {
+          from: ['succeeded'],
+          rolledBackBy: null,
+        }),
+      ),
+    );
+
+    const stored = results.filter((each) => each !== null);
+    expect(stored).toHaveLength(1);
+    expect((await storage.getPlacementAction('a1'))?.action.rolledBackBy).toBe(
+      stored[0]?.rollback.id,
+    );
+    expect(
+      (await storage.listOpenPlacementActions()).filter((each) => each.kind === 'rollback'),
+    ).toHaveLength(1);
+  });
+
   const approved = (id: string, clusterNodes: string[]) =>
     storage.createPlacementAction(action(id, { state: 'approved', clusterNodes }), []);
   const start = (id: string) =>
