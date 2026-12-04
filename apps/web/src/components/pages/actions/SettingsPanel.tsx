@@ -2,7 +2,8 @@ import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import type { ActionKindStatus, ActionMode } from '@betterdb/shared';
 import { Card, CardContent } from '@/components/ui/card';
-import { useActionMutations } from '../../../hooks/useActions';
+import { Button } from '@/components/ui/button';
+import { useActionIgnores, useActionMutations } from '../../../hooks/useActions';
 import { errorMessage } from './action-text';
 
 const MODE_LABELS: Record<ActionMode, string> = {
@@ -16,6 +17,52 @@ interface SettingsPanelProps {
   connectionId: string;
   kinds: ActionKindStatus[];
   canMutate: boolean;
+}
+
+function IgnoreList({
+  connectionId,
+  kind,
+  canMutate,
+}: {
+  connectionId: string;
+  kind: string;
+  canMutate: boolean;
+}) {
+  const { data = [] } = useActionIgnores(connectionId);
+  const { removeIgnore } = useActionMutations(connectionId);
+  const [error, setError] = useState<unknown>(null);
+  const ignores = data.filter((each) => each.kind === kind);
+  if (ignores.length === 0) return null;
+  const onRemove = async (key: string) => {
+    setError(null);
+    try {
+      await removeIgnore.mutateAsync({ kind, key });
+    } catch (err) {
+      setError(err);
+    }
+  };
+  return (
+    <div className="space-y-1" data-testid={`ignores-${kind}`}>
+      <p className="text-sm font-medium">Not proposed on this cluster</p>
+      <ul className="text-sm space-y-1">
+        {ignores.map((ignore) => (
+          <li key={ignore.key} className="flex items-center gap-2">
+            <code>{ignore.label}</code>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => onRemove(ignore.key)}
+              disabled={!canMutate || removeIgnore.isPending}
+              aria-label={`Propose ${ignore.key} again`}
+            >
+              Remove
+            </Button>
+          </li>
+        ))}
+      </ul>
+      {error !== null && <p className="text-sm text-destructive">{errorMessage(error)}</p>}
+    </div>
+  );
 }
 
 function KindRow({
@@ -85,6 +132,9 @@ function KindRow({
           </p>
         ))}
         {error !== null && <p className="text-sm text-destructive">{errorMessage(error)}</p>}
+        {status.kind === 'config_set' && (
+          <IgnoreList connectionId={connectionId} kind={status.kind} canMutate={canMutate} />
+        )}
       </CardContent>
     </Card>
   );

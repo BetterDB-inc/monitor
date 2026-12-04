@@ -409,6 +409,96 @@ describe('ActionsService', () => {
     });
   });
 
+  describe('ignores', () => {
+    const ignorable = () =>
+      fakeHandler('config_set', {
+        ignoreKeyOf: (action: Action) => (action.revertOf === null ? 'p' : null),
+        ignoreLabelOf: (key: string) => `${key} (old-p)`,
+      });
+
+    it('rejects and stops proposing for good when asked, and records both', async () => {
+      const k = await kit([ignorable()]);
+      const action = await propose(k);
+      const result = await k.service.reject('seed', action.id, undefined, adminRequest(), {
+        ignore: true,
+      });
+      expect(result).toMatchObject({ status: 'rejected', action: { state: 'rejected' } });
+      expect(await k.storage.listActionIgnores('seed')).toEqual([
+        {
+          connectionId: 'seed',
+          kind: 'config_set',
+          key: 'p',
+          createdAt: expect.any(Number),
+          createdBy: 'u1',
+        },
+      ]);
+      expect(k.activity.record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'action.ignore.add',
+          statusCode: 200,
+          targetType: 'action_ignore',
+          targetId: 'config_set:p',
+        }),
+      );
+      expect(await k.service.ignores('seed')).toEqual([
+        expect.objectContaining({ key: 'p', label: 'p (old-p)' }),
+      ]);
+    });
+
+    it('refuses to stop proposing a kind that does not offer it, and leaves the proposal open', async () => {
+      const k = await kit();
+      const action = await propose(k);
+      expect(
+        await k.service.reject('seed', action.id, undefined, adminRequest(), { ignore: true }),
+      ).toEqual({
+        status: 'not_ignorable',
+        message: 'This kind of action cannot be switched off.',
+      });
+      expect((await k.storage.getAction(action.id))?.state).toBe('proposed');
+      expect(await k.storage.listActionIgnores('seed')).toEqual([]);
+    });
+
+    it('writes nothing for a plain rejection', async () => {
+      const k = await kit([ignorable()]);
+      const action = await propose(k);
+      await k.service.reject('seed', action.id, undefined, adminRequest());
+      expect(await k.storage.listActionIgnores('seed')).toEqual([]);
+    });
+
+    it('stops proposing what a finished action fixed, such as one that was reverted', async () => {
+      const k = await kit([ignorable()]);
+      const action = await finished(k);
+      expect(await k.service.ignore('seed', action.id, adminRequest())).toMatchObject({
+        status: 'ignored',
+        ignore: { key: 'p', label: 'p (old-p)' },
+      });
+      expect(await k.service.ignore('seed', 'act:missing', adminRequest())).toEqual({
+        status: 'not_found',
+      });
+    });
+
+    it('removes an ignore and records it, and says when there was none', async () => {
+      const k = await kit([ignorable()]);
+      const action = await propose(k);
+      await k.service.reject('seed', action.id, undefined, adminRequest(), { ignore: true });
+      expect(await k.service.removeIgnore('seed', 'config_set', 'p', adminRequest())).toBe(true);
+      expect(await k.storage.listActionIgnores('seed')).toEqual([]);
+      expect(await k.service.removeIgnore('seed', 'config_set', 'p', adminRequest())).toBe(false);
+      expect(k.activity.record).toHaveBeenCalledWith(
+        expect.objectContaining({ action: 'action.ignore.remove', statusCode: 404 }),
+      );
+    });
+
+    it('shows on a view what stopping would switch off', async () => {
+      const k = await kit([ignorable()]);
+      const action = await propose(k);
+      expect((await k.service.view('seed', action.id))?.ignoreKey).toBe('p');
+      const plain = await kit();
+      const other = await propose(plain);
+      expect((await plain.service.view('seed', other.id))?.ignoreKey).toBeNull();
+    });
+  });
+
   describe('revert', () => {
     function revertible(k: Kit) {
       k.handlers[0].revert.mockImplementation((action: Action) =>

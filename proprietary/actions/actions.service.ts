@@ -15,6 +15,8 @@ import {
   actionModeRank,
   type Action,
   type ActionGateResult,
+  type ActionIgnore,
+  type ActionIgnoreView,
   type ActionKind,
   type ActionKindStatus,
   type ActionKindSupport,
@@ -51,6 +53,7 @@ import { approverOf, type ActionRequest } from './action-actor';
 import {
   ACTION_HTTP_STATUS,
   type ActionApproveResult,
+  type ActionIgnoreResult,
   type ActionRefusal,
   type ActionRejectResult,
   type ActionRevertResult,
@@ -362,7 +365,12 @@ export class ActionsService {
   }
 
   viewOf(action: Action, gate: ActionGateResult | null, now = Date.now()): ActionView {
-    return { ...action, gate, revertible: this.revertBlocker(action, now) === null };
+    return {
+      ...action,
+      gate,
+      revertible: this.revertBlocker(action, now) === null,
+      ignoreKey: this.handlers.get(action.kind)?.ignoreKeyOf?.(action) ?? null,
+    };
   }
 
   async gateFor(
@@ -496,11 +504,15 @@ export class ActionsService {
     id: string,
     reason: string | undefined,
     request: ActionRequest,
+    options: { ignore?: boolean } = {},
   ): Promise<ActionRejectResult> {
     const action = await this.read(connectionId, id);
+    const ignoreKey = action && options.ignore ? this.ignoreKeyOf(action) : null;
     let result: ActionRejectResult;
     if (!action) {
       result = { status: 'not_found' };
+    } else if (options.ignore && ignoreKey === null) {
+      result = { status: 'not_ignorable', message: 'This kind of action cannot be switched off.' };
     } else {
       const trimmed = reason?.trim().slice(0, REJECTED_REASON_MAX) || null;
       // Rejecting an approved action cancels it before the runner starts it.
@@ -530,7 +542,92 @@ export class ActionsService {
       targetId: id,
       details: action ? { kind: action.kind, title: action.title } : {},
     });
+    if (result.status === 'rejected' && ignoreKey !== null) {
+      await this.addIgnore(result.action, ignoreKey, request);
+    }
     return result;
+  }
+
+  private ignoreKeyOf(action: Action): string | null {
+    return this.handlers.get(action.kind)?.ignoreKeyOf?.(action) ?? null;
+  }
+
+  private ignoreViewOf(ignore: ActionIgnore): ActionIgnoreView {
+    const label = this.handlers.get(ignore.kind)?.ignoreLabelOf?.(ignore.key) ?? ignore.key;
+    return { ...ignore, label };
+  }
+
+  private async addIgnore(
+    action: Action,
+    key: string,
+    request: ActionRequest,
+  ): Promise<ActionIgnoreView> {
+    const ignore: ActionIgnore = {
+      connectionId: action.connectionId,
+      kind: action.kind,
+      key,
+      createdAt: Date.now(),
+      createdBy: request.actor.via === 'anonymous' ? null : request.actor.userId,
+    };
+    await this.storage.addActionIgnore(ignore);
+    this.record(request, {
+      action: 'action.ignore.add',
+      statusCode: 200,
+      connectionId: action.connectionId,
+      targetType: 'action_ignore',
+      targetId: `${action.kind}:${key}`,
+      details: { kind: action.kind, key, action: action.id },
+    });
+    return this.ignoreViewOf(ignore);
+  }
+
+  // "Stop proposing this" on a change that already ran, such as one that was reverted.
+  async ignore(
+    connectionId: string,
+    id: string,
+    request: ActionRequest,
+  ): Promise<ActionIgnoreResult> {
+    const action = await this.read(connectionId, id);
+    const key = action ? this.ignoreKeyOf(action) : null;
+    if (!action || key === null) {
+      const result: ActionRefusal = action
+        ? { status: 'not_ignorable', message: 'This kind of action cannot be switched off.' }
+        : { status: 'not_found' };
+      this.record(request, {
+        action: 'action.ignore.add',
+        statusCode: ACTION_HTTP_STATUS[result.status],
+        connectionId: action?.connectionId ?? this.seedOf(connectionId),
+        targetType: 'action',
+        targetId: id,
+        details: {},
+      });
+      return result;
+    }
+    return { status: 'ignored', ignore: await this.addIgnore(action, key, request) };
+  }
+
+  async ignores(connectionId: string): Promise<ActionIgnoreView[]> {
+    const ignores = await this.storage.listActionIgnores(this.seedOf(connectionId));
+    return ignores.map((ignore) => this.ignoreViewOf(ignore));
+  }
+
+  async removeIgnore(
+    connectionId: string,
+    kind: string,
+    key: string,
+    request: ActionRequest,
+  ): Promise<boolean> {
+    const seedId = this.seedOf(connectionId);
+    const removed = await this.storage.removeActionIgnore(seedId, kind, key);
+    this.record(request, {
+      action: 'action.ignore.remove',
+      statusCode: removed ? 200 : 404,
+      connectionId: seedId,
+      targetType: 'action_ignore',
+      targetId: `${kind}:${key}`,
+      details: { kind, key },
+    });
+    return removed;
   }
 
   revertBlocker(action: Action, now: number): string | null {

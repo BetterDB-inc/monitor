@@ -14,6 +14,9 @@ const { api, access } = vi.hoisted(() => ({
     approve: vi.fn(),
     reject: vi.fn(),
     revert: vi.fn(),
+    ignores: vi.fn(),
+    ignore: vi.fn(),
+    removeIgnore: vi.fn(),
   },
   access: { canMutate: true, licensed: true },
 }));
@@ -28,6 +31,7 @@ vi.mock('../hooks/useLicense', () => ({
 vi.mock('../hooks/useCanMutate', () => ({ useCanMutate: () => access.canMutate }));
 
 import { Actions } from './Actions';
+import { PERSIST_LABEL, PERSIST_NOTE } from '../components/pages/actions/ActionCard';
 
 const ID = 'act:11111111-aaaa';
 
@@ -47,6 +51,7 @@ function view(overrides: Partial<ActionView> = {}): ActionView {
       { nodeId: 'n2', address: '10.0.0.2:6379', command: 'CONFIG SET p yes' },
     ],
     payload: {
+      source: 'hazard',
       hazardId: 'h',
       parameter: 'p',
       target: 'yes',
@@ -68,6 +73,7 @@ function view(overrides: Partial<ActionView> = {}): ActionView {
     message: null,
     gate: { allowed: true, blockers: [], warnings: [], checkedAt: 1 },
     revertible: false,
+    ignoreKey: null,
     ...overrides,
   };
 }
@@ -156,6 +162,9 @@ describe('Actions page', () => {
     api.reject.mockResolvedValue(view({ state: 'rejected' }));
     api.revert.mockResolvedValue({ original: view(), revert: view() });
     api.setMode.mockResolvedValue(kind());
+    api.ignores.mockResolvedValue([]);
+    api.ignore.mockResolvedValue({});
+    api.removeIgnore.mockResolvedValue({ removed: true });
   });
 
   describe('inbox', () => {
@@ -349,6 +358,42 @@ describe('Actions page', () => {
       });
       fireEvent.click(screen.getByRole('button', { name: 'Confirm reject' }));
       await waitFor(() => expect(api.reject).toHaveBeenCalledWith('conn-1', ID, 'Not today'));
+      expect(screen.queryByText(/Stop proposing this for/)).toBeNull();
+    });
+
+    const drift = view({
+      title: 'Set loglevel to notice on 10.0.0.3:6379',
+      findingKey: 'drift:loglevel:a:b',
+      ignoreKey: 'loglevel',
+      payload: {
+        source: 'drift',
+        parameter: 'loglevel',
+        target: 'notice',
+        persist: false,
+        nodes: [{ nodeId: 'n3', address: '10.0.0.3:6379', current: 'debug' }],
+      },
+    });
+
+    it('rejects a drift fix and stops proposing it when asked', async () => {
+      api.inbox.mockResolvedValue(page([actionItem(drift)]));
+      api.get.mockResolvedValue(drift);
+      renderPage();
+      fireEvent.click(await screen.findByRole('button', { name: 'Reject' }));
+      const stop = screen.getByRole('checkbox', {
+        name: 'Stop proposing this for loglevel on this cluster',
+      });
+      fireEvent.click(stop);
+      fireEvent.click(screen.getByRole('button', { name: 'Confirm reject' }));
+      await waitFor(() => expect(api.reject).toHaveBeenCalledWith('conn-1', ID, undefined, true));
+    });
+
+    it('says what CONFIG REWRITE writes next to its checkbox', async () => {
+      renderPage();
+      await screen.findByText('Set p to yes on every node');
+      expect(screen.getByText(PERSIST_LABEL)).toBeInTheDocument();
+      expect(screen.getByText(PERSIST_NOTE)).toBeInTheDocument();
+      expect(PERSIST_NOTE).toContain("writes the node's whole running configuration");
+      expect(PERSIST_NOTE).toContain('a Helm chart owns the configuration');
     });
 
     it('shows per-node results while an action runs', async () => {
@@ -481,6 +526,42 @@ describe('Actions page', () => {
       );
     });
 
+    it('offers to stop proposing a drift fix once it was reverted', async () => {
+      const reverted = view({
+        ...done,
+        revertible: false,
+        revertedBy: 'act:revert',
+        ignoreKey: 'loglevel',
+      });
+      api.inbox.mockImplementation((_id: string, params: { open: boolean }) =>
+        Promise.resolve(page(params.open ? [] : [actionItem(reverted)])),
+      );
+      renderPage('/actions?tab=history');
+      fireEvent.click(await screen.findByRole('button', { name: 'Stop proposing this' }));
+      await waitFor(() => expect(api.ignore).toHaveBeenCalledWith('conn-1', ID));
+    });
+
+    it('does not offer it again once the parameter is not proposed', async () => {
+      const reverted = view({ ...done, revertedBy: 'act:revert', ignoreKey: 'loglevel' });
+      api.inbox.mockImplementation((_id: string, params: { open: boolean }) =>
+        Promise.resolve(page(params.open ? [] : [actionItem(reverted)])),
+      );
+      api.ignores.mockResolvedValue([
+        {
+          connectionId: 'conn-1',
+          kind: 'config_set',
+          key: 'loglevel',
+          createdAt: 1,
+          createdBy: 'u1',
+          label: 'loglevel',
+        },
+      ]);
+      renderPage('/actions?tab=history');
+      await screen.findByText('Set p to yes on every node');
+      await waitFor(() => expect(api.ignores).toHaveBeenCalled());
+      expect(screen.queryByRole('button', { name: 'Stop proposing this' })).toBeNull();
+    });
+
     it('opens the tab of a deep-linked action', async () => {
       api.get.mockResolvedValue(done);
       renderPage(`/actions?id=${encodeURIComponent(ID)}`);
@@ -535,6 +616,31 @@ describe('Actions page', () => {
       fireEvent.change(select, { target: { value: 'observe' } });
       await waitFor(() =>
         expect(api.setMode).toHaveBeenCalledWith('conn-1', 'config_set', 'observe'),
+      );
+    });
+
+    it('lists what is not proposed on the cluster and proposes it again on Remove', async () => {
+      api.ignores.mockResolvedValue([
+        {
+          connectionId: 'conn-1',
+          kind: 'config_set',
+          key: 'commandlog-slow-execution-max-len',
+          createdAt: 1,
+          createdBy: 'u1',
+          label: 'commandlog-slow-execution-max-len (slowlog-max-len)',
+        },
+      ]);
+      renderPage('/actions?tab=settings');
+      const list = await screen.findByTestId('ignores-config_set');
+      expect(list).toHaveTextContent('Not proposed on this cluster');
+      expect(list).toHaveTextContent('commandlog-slow-execution-max-len (slowlog-max-len)');
+      fireEvent.click(within(list).getByRole('button', { name: /again/ }));
+      await waitFor(() =>
+        expect(api.removeIgnore).toHaveBeenCalledWith(
+          'conn-1',
+          'config_set',
+          'commandlog-slow-execution-max-len',
+        ),
       );
     });
 

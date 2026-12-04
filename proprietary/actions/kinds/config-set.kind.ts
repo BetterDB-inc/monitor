@@ -1,10 +1,17 @@
 import { createHash } from 'crypto';
-import { actionNodeMayHaveChanged, configRevertNodes } from '@betterdb/shared';
+import {
+  ACTION_PROPOSAL_TTL_MS,
+  actionNodeMayHaveChanged,
+  configRevertNodes,
+} from '@betterdb/shared';
 import type {
   Action,
   ActionBlocker,
+  ActionIgnore,
   ActionKindSupport,
+  ActionListParams,
   ActionNodeResult,
+  ActionPage,
   ActionResult,
   ActionSupportIssue,
   ConfigHazardFinding,
@@ -22,8 +29,25 @@ import { ACTION_SENDING_NOTE } from '../action-kind';
 import { judgeActionSupport } from '../action-support';
 import type { ActionSupportSource } from './migration-cancel.kind';
 import { RefusedCommands, SupportCache } from './kind-support';
+import {
+  configArg,
+  configServerOf,
+  driftLabelOf,
+  driftMajorityOf,
+  driftNameFor,
+  driftParameterAppliesTo,
+  driftParameterOf,
+  driftParametersFor,
+  ENCODING_THRESHOLD_NOTE,
+  sameServer,
+  type ConfigServer,
+  type DriftGroup,
+} from './config-drift';
 
 export const CONFIG_ACTIONS_FLAG = 'BETTERDB_CONFIG_ACTIONS';
+export const CONFIG_DRIFT_WAIT_MS = 30 * 60_000;
+export const CONFIG_DRIFT_READ_EVERY_MS = 10 * 60_000;
+export const CONFIG_DRIFT_HISTORY_MS = 30 * 24 * 60 * 60_000;
 
 export interface ConfigFix {
   hazardId: string;
@@ -51,12 +75,42 @@ export interface ConfigHazardSource {
   getHazards(connectionId: string): Promise<ConfigHazardFinding[]>;
 }
 
+export interface ConfigSetStorage {
+  listActions(connectionId: string, params: ActionListParams): Promise<ActionPage>;
+  listActionIgnores(connectionId: string, kind?: string): Promise<ActionIgnore[]>;
+}
+
 export interface ConfigSetDeps {
   cluster: ConfigSetClusterPort;
   hazards: ConfigHazardSource;
   support: ActionSupportSource;
+  storage: ConfigSetStorage;
   fixes?: readonly ConfigFix[];
   now?: () => number;
+  driftWaitMs?: number;
+  driftReadEveryMs?: number;
+}
+
+type ConfigRead =
+  | { status: 'value'; value: string }
+  | { status: 'absent' }
+  | { status: 'failed'; message: string };
+
+interface DriftCandidate {
+  findingKey: string;
+  key: string;
+  parameter: string;
+  group: DriftGroup;
+  target: string;
+  total: number;
+  odd: { nodeId: string; address: string; current: string }[];
+  agreeing: { nodeId: string; address: string }[];
+}
+
+interface DriftState {
+  readAt: number;
+  candidates: DriftCandidate[];
+  firstSeen: Map<string, number>;
 }
 
 export function configValueOf(reply: unknown, parameter: string): string | null {
@@ -95,11 +149,23 @@ function nodesKey(nodeIds: readonly string[]): string {
     .slice(0, 12);
 }
 
+const valueKey = (value: string) => createHash('sha1').update(value).digest('hex').slice(0, 12);
+
+const sourceOf = (payload: ConfigSetPayload) => payload.source ?? 'hazard';
+
+function listOf(items: readonly string[]): string {
+  if (items.length <= 1) return items.join('');
+  return `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`;
+}
+
+const stale = (detail: string): ActionBlocker[] => [{ kind: 'stale', detail }];
+const unknown = (detail: string): ActionBlocker[] => [{ kind: 'unknown', detail }];
+
 export class ConfigSetKind implements ActionKindHandler {
   readonly kind = 'config_set' as const;
   readonly label = 'Apply a recommended config change';
   readonly description =
-    'Sets a config parameter that a detector flags on every node of the cluster, one node at a time, and reads it back.';
+    'Sets a config parameter on the nodes of a cluster that differ from the rest, one node at a time, and reads it back.';
   readonly anonymousApprove = false;
   readonly gateChecks = { clusterState: true, allNodesReachable: true };
 
@@ -107,10 +173,15 @@ export class ConfigSetKind implements ActionKindHandler {
   private readonly refused: RefusedCommands;
   private readonly supportCache = new SupportCache<ActionKindSupport>();
   private readonly now: () => number;
+  private readonly driftWaitMs: number;
+  private readonly driftReadEveryMs: number;
+  private readonly drift = new Map<string, DriftState>();
 
   constructor(private readonly deps: ConfigSetDeps) {
     this.fixes = deps.fixes ?? CONFIG_FIXES;
     this.now = deps.now ?? Date.now;
+    this.driftWaitMs = deps.driftWaitMs ?? CONFIG_DRIFT_WAIT_MS;
+    this.driftReadEveryMs = deps.driftReadEveryMs ?? CONFIG_DRIFT_READ_EVERY_MS;
     this.refused = new RefusedCommands(this.now);
   }
 
@@ -140,6 +211,11 @@ export class ConfigSetKind implements ActionKindHandler {
   }
 
   async discover(connectionId: string): Promise<ActionDraft[]> {
+    const hazardDrafts = await this.hazardDrafts(connectionId);
+    return [...hazardDrafts, ...(await this.driftDrafts(connectionId))];
+  }
+
+  private async hazardDrafts(connectionId: string): Promise<ActionDraft[]> {
     if (this.fixes.length === 0) return [];
     const hazards = await this.deps.hazards.getHazards(connectionId);
     const fixes = this.fixes.filter((fix) =>
@@ -160,6 +236,7 @@ export class ConfigSetKind implements ActionKindHandler {
         })),
       );
       const payload: ConfigSetPayload = {
+        source: 'hazard',
         hazardId: fix.hazardId,
         parameter: fix.parameter,
         target: fix.target,
@@ -185,18 +262,185 @@ export class ConfigSetKind implements ActionKindHandler {
     return drafts;
   }
 
+  // Drift is read at most once every 10 minutes per cluster, and a difference is proposed once
+  // the reads have seen it the same way, same target and same odd nodes, for 30 minutes.
+  private async driftDrafts(connectionId: string): Promise<ActionDraft[]> {
+    const now = this.now();
+    let state = this.drift.get(connectionId);
+    if (!state || now - state.readAt >= this.driftReadEveryMs) {
+      const before = state?.firstSeen ?? new Map<string, number>();
+      const read: DriftState = { readAt: now, candidates: [], firstSeen: new Map() };
+      state = read;
+      this.drift.set(connectionId, read);
+      read.candidates = await this.readDrift(connectionId);
+      for (const candidate of read.candidates) {
+        read.firstSeen.set(candidate.findingKey, before.get(candidate.findingKey) ?? now);
+      }
+    }
+    const seen = state.firstSeen;
+    const due = state.candidates.filter(
+      (candidate) => now - (seen.get(candidate.findingKey) ?? now) >= this.driftWaitMs,
+    );
+    if (due.length === 0) return [];
+    const ignored = new Set(
+      (await this.deps.storage.listActionIgnores(connectionId, this.kind)).map((each) => each.key),
+    );
+    const wanted = due.filter((candidate) => !ignored.has(candidate.key));
+    if (wanted.length === 0) return [];
+    const fixedAt = await this.driftFixedAt(connectionId, now);
+    return wanted.map((candidate) => this.driftDraft(candidate, fixedAt.get(candidate.key)));
+  }
+
+  private async readDrift(connectionId: string): Promise<DriftCandidate[]> {
+    const { nodes } = await this.deps.cluster.readSlotMoves(connectionId);
+    if (nodes.length < 3) return [];
+    const server = sameServer(await this.serversOf(connectionId, nodes));
+    if (!server) return [];
+    const rows = driftParametersFor(server);
+    if (rows.length === 0) return [];
+    const names = rows.map((row) => driftNameFor(row, server));
+    const order = orderOf(nodes);
+    const sorted = [...nodes].sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
+    const calls = await Promise.all(
+      sorted.map((node) =>
+        this.deps.cluster.callNode(connectionId, node, ['CONFIG', 'GET', ...names]),
+      ),
+    );
+    const replies: unknown[] = [];
+    for (const call of calls) {
+      if (call.status !== 'replied') return [];
+      replies.push(call.reply);
+    }
+    const candidates: DriftCandidate[] = [];
+    rows.forEach((row, index) => {
+      const parameter = names[index];
+      const values = replies.map((reply) => configValueOf(reply, parameter));
+      if (values.some((value) => value === null)) return;
+      const target = driftMajorityOf(values as string[]);
+      if (target === null) return;
+      const odd: DriftCandidate['odd'] = [];
+      const agreeing: DriftCandidate['agreeing'] = [];
+      sorted.forEach((node, at) => {
+        const value = values[at] as string;
+        if (value === target) agreeing.push({ nodeId: node.id, address: node.address });
+        else odd.push({ nodeId: node.id, address: node.address, current: value });
+      });
+      candidates.push({
+        findingKey: `drift:${row.name}:${valueKey(target)}:${nodesKey(odd.map((each) => each.nodeId))}`,
+        key: row.name,
+        parameter,
+        group: row.group,
+        target,
+        total: sorted.length,
+        odd,
+        agreeing,
+      });
+    });
+    return candidates;
+  }
+
+  private serversOf(
+    connectionId: string,
+    nodes: readonly SlotMoveNode[],
+  ): Promise<(ConfigServer | null)[]> {
+    return Promise.all(
+      nodes.map(async (node) => {
+        const call = await this.deps.cluster.callNode(connectionId, node, ['INFO', 'server']);
+        return call.status === 'replied' && typeof call.reply === 'string'
+          ? configServerOf(call.reply)
+          : null;
+      }),
+    );
+  }
+
+  // When each parameter was last set by a drift fix that still stands, over the last 30 days.
+  private async driftFixedAt(connectionId: string, now: number): Promise<Map<string, number>> {
+    const { items } = await this.deps.storage.listActions(connectionId, {
+      states: ['succeeded'],
+      kinds: [this.kind],
+      createdFrom: now - CONFIG_DRIFT_HISTORY_MS - ACTION_PROPOSAL_TTL_MS,
+      limit: 200,
+    });
+    const fixedAt = new Map<string, number>();
+    for (const action of items) {
+      const payload = action.payload as ConfigSetPayload;
+      const ended = action.endedAt ?? action.createdAt;
+      if (sourceOf(payload) !== 'drift' || action.revertOf !== null || action.revertedBy !== null) {
+        continue;
+      }
+      if (ended < now - CONFIG_DRIFT_HISTORY_MS) continue;
+      const key = driftParameterOf(payload.parameter)?.name;
+      if (key && ended > (fixedAt.get(key) ?? 0)) fixedAt.set(key, ended);
+    }
+    return fixedAt;
+  }
+
+  private driftDraft(candidate: DriftCandidate, fixedAt: number | undefined): ActionDraft {
+    const { parameter, target, odd } = candidate;
+    const addresses = odd.map((node) => node.address);
+    const byValue = new Map<string, string[]>();
+    for (const node of odd) {
+      byValue.set(node.current, [...(byValue.get(node.current) ?? []), node.address]);
+    }
+    const reason = [
+      `${candidate.total - odd.length} of ${candidate.total} nodes have ${parameter} ${configArg(target)}.`,
+      ...[...byValue].map(
+        ([value, holders]) =>
+          `${listOf(holders)} ${holders.length === 1 ? 'has' : 'have'} ${configArg(value)}.`,
+      ),
+      ...(candidate.group === 'encoding thresholds' ? [ENCODING_THRESHOLD_NOTE] : []),
+      ...(fixedAt === undefined
+        ? []
+        : [
+            `This was set on ${new Date(fixedAt).toISOString().slice(0, 10)} and has changed back, usually because the node restarted with its old config file.`,
+          ]),
+    ].join(' ');
+    const where = addresses.length > 2 ? `${addresses.length} nodes` : listOf(addresses);
+    return {
+      findingKey: candidate.findingKey,
+      title: `Set ${parameter} to ${configArg(target)} on ${where}`,
+      reason,
+      nodeIds: odd.map((node) => node.nodeId),
+      commands: odd.map((node) => ({
+        nodeId: node.nodeId,
+        address: node.address,
+        command: `CONFIG SET ${parameter} ${configArg(target)}`,
+      })),
+      payload: {
+        source: 'drift',
+        parameter,
+        target,
+        persist: false,
+        nodes: odd.map((node) => ({ ...node })),
+        agreeing: candidate.agreeing,
+      },
+    };
+  }
+
+  private async readConfig(
+    connectionId: string,
+    node: SlotMoveNode,
+    parameter: string,
+  ): Promise<ConfigRead> {
+    const call = await this.deps.cluster.callNode(connectionId, node, ['CONFIG', 'GET', parameter]);
+    if (call.status !== 'replied') return { status: 'failed', message: errorText(call) };
+    const value = configValueOf(call.reply, parameter);
+    return value === null ? { status: 'absent' } : { status: 'value', value };
+  }
+
   private async readValue(
     connectionId: string,
     node: SlotMoveNode,
     parameter: string,
   ): Promise<string | null> {
-    const call = await this.deps.cluster.callNode(connectionId, node, ['CONFIG', 'GET', parameter]);
-    return call.status === 'replied' ? configValueOf(call.reply, parameter) : null;
+    const read = await this.readConfig(connectionId, node, parameter);
+    return read.status === 'value' ? read.value : null;
   }
 
   async validate(action: Action): Promise<ActionBlocker[]> {
     if (action.revertOf !== null) return [];
     const payload = action.payload as ConfigSetPayload;
+    if (sourceOf(payload) === 'drift') return this.validateDrift(action, payload);
     if (!this.fixes.some((fix) => fix.hazardId === payload.hazardId)) {
       return [{ kind: 'stale', detail: 'BetterDB no longer offers this config fix.' }];
     }
@@ -238,6 +482,67 @@ export class ConfigSetKind implements ActionKindHandler {
     return [];
   }
 
+  private async validateDrift(action: Action, payload: ConfigSetPayload): Promise<ActionBlocker[]> {
+    const { parameter, target } = payload;
+    const row = driftParameterOf(parameter);
+    if (!row) return stale(`BetterDB no longer offers drift fixes for ${parameter}.`);
+    let ignores: ActionIgnore[];
+    try {
+      ignores = await this.deps.storage.listActionIgnores(action.connectionId, this.kind);
+    } catch {
+      return unknown('Could not read the parameters switched off on this cluster.');
+    }
+    if (ignores.some((each) => each.key === row.name)) {
+      return stale(`Proposals for ${row.name} are switched off on this cluster.`);
+    }
+    let nodes: SlotMoveNode[];
+    try {
+      nodes = (await this.deps.cluster.readSlotMoves(action.connectionId)).nodes;
+    } catch {
+      return unknown('Could not list the cluster nodes.');
+    }
+    if (nodes.length < 3) return stale('The cluster has fewer than three nodes now.');
+    const servers = await this.serversOf(action.connectionId, nodes);
+    if (servers.some((server) => server === null)) {
+      return unknown('Could not read the server version of every node.');
+    }
+    const server = sameServer(servers);
+    if (!server) return stale('The nodes of the cluster run different server versions now.');
+    if (!driftParameterAppliesTo(row, server) || driftNameFor(row, server) !== parameter) {
+      return stale(`The server no longer knows this parameter as ${parameter}.`);
+    }
+    const reads = await Promise.all(
+      nodes.map((node) => this.readConfig(action.connectionId, node, parameter)),
+    );
+    const values = new Map<string, string>();
+    for (const [index, read] of reads.entries()) {
+      if (read.status === 'failed') return unknown(`Could not read ${parameter} on every node.`);
+      if (read.status === 'absent') {
+        return stale(`${nodes[index].address} has no parameter ${parameter}.`);
+      }
+      values.set(nodes[index].id, read.value);
+    }
+    const shown = `${parameter} ${configArg(target)}`;
+    for (const entry of payload.nodes) {
+      const value = values.get(entry.nodeId);
+      if (value === undefined) return stale(`${entry.address} is no longer in the cluster.`);
+      if (value === target) return stale(`${entry.address} already has ${shown}.`);
+      if (value !== entry.current) {
+        return stale(`${entry.address} changed ${parameter} since this was proposed.`);
+      }
+    }
+    for (const entry of payload.agreeing ?? []) {
+      if (values.get(entry.nodeId) !== target) {
+        return stale(`${entry.address} no longer has ${shown}.`);
+      }
+    }
+    const holding = [...values.values()].filter((value) => value === target).length;
+    if (holding * 3 < nodes.length * 2) {
+      return stale(`Fewer than two-thirds of the nodes have ${shown} now.`);
+    }
+    return [];
+  }
+
   async inPlace(action: Action): Promise<boolean | null> {
     const payload = action.payload as ConfigSetPayload;
     let nodes: SlotMoveNode[];
@@ -263,12 +568,23 @@ export class ConfigSetKind implements ActionKindHandler {
   }
 
   replaces(existing: Action, draft: ActionDraft): boolean {
-    return (
-      existing.revertOf === null &&
-      existing.findingKey !== draft.findingKey &&
-      (existing.payload as ConfigSetPayload).parameter ===
-        (draft.payload as ConfigSetPayload).parameter
-    );
+    if (existing.revertOf !== null || existing.findingKey === draft.findingKey) return false;
+    const old = existing.payload as ConfigSetPayload;
+    const next = draft.payload as ConfigSetPayload;
+    if (sourceOf(old) !== sourceOf(next)) return false;
+    if (sourceOf(next) === 'hazard') return old.parameter === next.parameter;
+    const key = driftParameterOf(next.parameter)?.name;
+    return key !== undefined && driftParameterOf(old.parameter)?.name === key;
+  }
+
+  ignoreKeyOf(action: Action): string | null {
+    const payload = action.payload as ConfigSetPayload;
+    if (action.revertOf !== null || sourceOf(payload) !== 'drift') return null;
+    return driftParameterOf(payload.parameter)?.name ?? null;
+  }
+
+  ignoreLabelOf(key: string): string {
+    return driftLabelOf(key);
   }
 
   withApproval(action: Action, options: ActionApproveOptions): ConfigSetPayload {
@@ -295,6 +611,9 @@ export class ConfigSetKind implements ActionKindHandler {
         (a.nodeId < b.nodeId ? -1 : a.nodeId > b.nodeId ? 1 : 0),
     );
     const done: SlotMoveNode[] = [];
+    // A revert or a drift fix sets each node from the value recorded for it, so a node that
+    // holds another value now is left alone and the others still run.
+    const perNode = payload.targets !== undefined || sourceOf(payload) === 'drift';
     for (const entry of planned) {
       const target = this.targetOf(payload, entry.nodeId);
       const result = (
@@ -318,37 +637,46 @@ export class ConfigSetKind implements ActionKindHandler {
         );
         break;
       }
-      const read = await this.deps.cluster.callNode(action.connectionId, node, [
-        'CONFIG',
-        'GET',
-        payload.parameter,
-      ]);
-      if (read.status !== 'replied') {
+      const read = await this.readConfig(action.connectionId, node, payload.parameter);
+      if (read.status === 'failed') {
         await record(
           result(
             'not_sent',
-            `Could not read ${payload.parameter} (${errorText(read)}); nothing was sent.`,
+            `Could not read ${payload.parameter} (${read.message}); nothing was sent.`,
             null,
             null,
           ),
         );
         break;
       }
-      const before = configValueOf(read.reply, payload.parameter);
+      if (read.status === 'absent') {
+        await record(
+          result(
+            'not_sent',
+            `The node has no parameter ${payload.parameter}; nothing was sent.`,
+            null,
+            null,
+          ),
+        );
+        if (perNode) continue;
+        break;
+      }
+      const before = read.value;
       if (before === target) {
         await record(result('skipped', null, before, before));
         continue;
       }
-      if (payload.targets && before !== entry.current) {
+      if (perNode && before !== entry.current) {
         await record(
           result(
             'failed',
-            `The value is ${before ?? 'unreadable'} now, not ${entry.current ?? 'the value this action set'}; it changed since, so it was not set back.`,
+            payload.targets
+              ? `The value is ${before} now, not ${entry.current ?? 'the value this action set'}; it changed since, so it was not set back.`
+              : `The value is ${before} now, not ${entry.current ?? 'the value proposed'}; it changed since this was proposed, so it was not changed.`,
             before,
             before,
           ),
         );
-        // Each node of a revert stands alone: the others are still set back.
         continue;
       }
       await record(result('maybe_sent', ACTION_SENDING_NOTE, before, null));
@@ -454,10 +782,11 @@ export class ConfigSetKind implements ActionKindHandler {
       commands: restore.map((node) => ({
         nodeId: node.nodeId,
         address: node.address,
-        command: `CONFIG SET ${payload.parameter} ${node.before}`,
+        command: `CONFIG SET ${payload.parameter} ${configArg(node.before as string)}`,
       })),
       payload: {
-        hazardId: payload.hazardId,
+        source: sourceOf(payload),
+        ...(payload.hazardId !== undefined ? { hazardId: payload.hazardId } : {}),
         parameter: payload.parameter,
         target: payload.target,
         persist: payload.persist,

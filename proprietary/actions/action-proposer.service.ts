@@ -164,8 +164,33 @@ export class ActionProposerService implements OnModuleInit, OnModuleDestroy {
       createdFrom: now - ACTION_REJECTION_MEMORY_MS - ACTION_PROPOSAL_TTL_MS,
       limit: 200,
     });
-    return page.items.filter(
+    const rejected = page.items.filter(
       (action) => (action.endedAt ?? action.createdAt) >= now - ACTION_REJECTION_MEMORY_MS,
     );
+    return [...rejected, ...(await this.recentlyReverted(connectionId, handler, now))];
+  }
+
+  // A change that was undone counts as rejected from when its revert ended.
+  private async recentlyReverted(
+    connectionId: string,
+    handler: ActionKindHandler,
+    now: number,
+  ): Promise<Action[]> {
+    const page = await this.storage.listActions(connectionId, {
+      states: ['succeeded'],
+      kinds: [handler.kind],
+      createdFrom: now - ACTION_REJECTION_MEMORY_MS - ACTION_PROPOSAL_TTL_MS,
+      limit: 200,
+    });
+    const originals = await Promise.all(
+      page.items
+        .filter(
+          (action) =>
+            action.revertOf !== null &&
+            (action.endedAt ?? action.createdAt) >= now - ACTION_REJECTION_MEMORY_MS,
+        )
+        .map((revert) => this.storage.getAction(revert.revertOf as string)),
+    );
+    return originals.filter((action): action is Action => action !== null);
   }
 }

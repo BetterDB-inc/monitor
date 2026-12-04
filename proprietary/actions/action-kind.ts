@@ -52,6 +52,9 @@ export interface ActionKindHandler {
   replaces?(existing: Action, draft: ActionDraft): boolean;
   // Folds the options an admin chose at approval into the payload.
   withApproval?(action: Action, options: ActionApproveOptions): Action['payload'];
+  // What "stop proposing this" switches off for good on the cluster; null when not offered.
+  ignoreKeyOf?(action: Action): string | null;
+  ignoreLabelOf?(key: string): string;
 }
 
 export interface ActionApproveOptions {

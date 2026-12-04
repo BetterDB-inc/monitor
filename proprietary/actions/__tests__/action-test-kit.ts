@@ -53,6 +53,7 @@ export function draft(findingKey: string, overrides: Partial<ActionDraft> = {}):
     nodeIds: ['n1', 'n2'],
     commands: [{ nodeId: 'n1', address: '10.0.0.1:6379', command: 'CONFIG SET p yes' }],
     payload: {
+      source: 'hazard',
       hazardId: 'appendfsync-always-blocking',
       parameter: 'p',
       target: 'yes',

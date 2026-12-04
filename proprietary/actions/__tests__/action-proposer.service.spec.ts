@@ -122,6 +122,53 @@ describe('ActionProposerService', () => {
     expect((await stored(k)).filter((each) => each.state === 'proposed')).toHaveLength(0);
   });
 
+  it('does not propose a change again within 7 days of a revert of it', async () => {
+    const k = await kit();
+    const day = 24 * 60 * 60_000;
+    const now = Date.now();
+    k.handlers[0].replaces = (existing, next) =>
+      existing.findingKey.startsWith('drift:p:') && next.findingKey.startsWith('drift:p:');
+    k.handlers[0].discover.mockResolvedValue([draft('drift:p:a')]);
+    const run = proposer(k);
+    await run.tick(now - 2 * day);
+    const [original] = await stored(k);
+    await k.storage.transitionAction(original.id, ['proposed'], { state: 'approved' });
+    await k.storage.transitionAction(original.id, ['approved'], { state: 'running', startedAt: 1 });
+    await k.storage.transitionAction(original.id, ['running'], { state: 'succeeded' });
+    const { newAction } = await import('../actions.service');
+    const revert = await k.storage.createActionIfNoneOpen(
+      newAction(
+        'seed',
+        'config_set',
+        draft(`revert:${original.id}`),
+        'approve',
+        now - day,
+        original.id,
+      ),
+    );
+    await k.storage.transitionAction(revert!.id, ['proposed'], { state: 'approved' });
+    await k.storage.transitionAction(revert!.id, ['approved'], { state: 'running', startedAt: 2 });
+    await k.storage.transitionAction(revert!.id, ['running'], {
+      state: 'succeeded',
+      endedAt: now - day,
+    });
+    await k.storage.transitionAction(original.id, ['succeeded'], {
+      state: 'succeeded',
+      revertedBy: revert!.id,
+    });
+
+    // The same change, and a newer version of it that would replace it.
+    for (const key of ['drift:p:a', 'drift:p:b']) {
+      k.handlers[0].discover.mockResolvedValue([draft(key)]);
+      await run.tick(now);
+      expect((await stored(k)).filter((each) => each.state === 'proposed')).toEqual([]);
+    }
+    await run.tick(now + 6 * day + 60_000);
+    expect(
+      (await stored(k)).filter((each) => each.state === 'proposed').map((each) => each.findingKey),
+    ).toEqual(['drift:p:b']);
+  });
+
   it('keeps ticking when listing the connections throws', async () => {
     const k = await kit();
     const run = new ActionProposerService(k.storage, k.service, {

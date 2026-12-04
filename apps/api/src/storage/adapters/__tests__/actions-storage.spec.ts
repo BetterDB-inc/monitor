@@ -37,6 +37,15 @@ describe('actionsFromRows', () => {
     ]);
   });
 
+  it('reads a config action stored before drift fixes as a hazard fix', () => {
+    const { source: _source, ...older } = configPayload();
+    const row = {
+      ...rowOf(action('act:old', { kind: 'config_set' })),
+      payload: JSON.stringify(older),
+    };
+    expect(actionsFromRows([row])[0].payload).toMatchObject({ source: 'hazard', hazardId: 'h' });
+  });
+
   it('pages from the raw row, so an unreadable last row does not break the cursor', () => {
     const bad = { ...rowOf(action('act:bad', { createdAt: 5_000 })), payload: '{}' };
     expect(actionRowCursor(bad)).toBe(
@@ -547,10 +556,57 @@ describe.each([
     expect(await storage.getActionModes('conn-b')).toHaveLength(1);
     expect(await storage.getNodeLockHolders(['n1'])).toEqual({});
   });
+
+  const ignore = (connectionId: string, key: string, createdAt = 1) => ({
+    connectionId,
+    kind: 'config_set' as const,
+    key,
+    createdAt,
+    createdBy: key === 'loglevel' ? null : 'u1',
+  });
+
+  it('stores what is not proposed per connection, kind and key, once', async () => {
+    await storage.addActionIgnore(ignore('conn-a', 'loglevel', 2));
+    await storage.addActionIgnore(ignore('conn-a', 'acllog-max-len', 1));
+    await storage.addActionIgnore(ignore('conn-a', 'loglevel', 9));
+    await storage.addActionIgnore(ignore('conn-b', 'loglevel'));
+    expect(await storage.listActionIgnores('conn-a')).toEqual([
+      ignore('conn-a', 'acllog-max-len', 1),
+      ignore('conn-a', 'loglevel', 2),
+    ]);
+    expect(await storage.listActionIgnores('conn-a', 'migration_cancel')).toEqual([]);
+    expect(await storage.listActionIgnores('conn-a', 'config_set')).toHaveLength(2);
+  });
+
+  it('removes one, and says whether there was one', async () => {
+    await storage.addActionIgnore(ignore('conn-a', 'loglevel'));
+    await storage.addActionIgnore(ignore('conn-b', 'loglevel'));
+    expect(await storage.removeActionIgnore('conn-a', 'config_set', 'loglevel')).toBe(true);
+    expect(await storage.removeActionIgnore('conn-a', 'config_set', 'loglevel')).toBe(false);
+    expect(await storage.listActionIgnores('conn-a')).toEqual([]);
+    expect(await storage.listActionIgnores('conn-b')).toHaveLength(1);
+  });
+
+  it('deletes what is not proposed with its connection', async () => {
+    await storage.saveConnection({
+      id: 'conn-a',
+      name: 'conn-a',
+      host: '10.0.0.1',
+      port: 7001,
+      isDefault: false,
+      createdAt: 1,
+    });
+    await storage.addActionIgnore(ignore('conn-a', 'loglevel'));
+    await storage.addActionIgnore(ignore('conn-b', 'loglevel'));
+    await storage.deleteConnection('conn-a');
+    expect(await storage.listActionIgnores('conn-a')).toEqual([]);
+    expect(await storage.listActionIgnores('conn-b')).toHaveLength(1);
+  });
 });
 
 function configPayload() {
   return {
+    source: 'hazard' as const,
     hazardId: 'h',
     parameter: 'p',
     target: 'yes',
