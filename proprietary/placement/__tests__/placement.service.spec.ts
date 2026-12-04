@@ -1401,6 +1401,25 @@ describe('PlacementService', () => {
       expect(await t.service.getStatus('seed')).toMatchObject({ mode: 'auto', effectiveMode: 'auto' });
     });
 
+    it('keeps Auto on one monitor whose connection is pointed at another cluster and back', async () => {
+      const configs = { seed: { id: 'seed', host: '10.0.0.1', port: 7001 } };
+      const t = await optedIn({ configs });
+
+      configs.seed.host = '10.0.0.5';
+      const moved = await t.service.getStatus('seed');
+      await tickOf(t.runner)();
+      configs.seed.host = '10.0.0.1';
+
+      expect(moved).toMatchObject({ mode: 'auto', effectiveMode: 'approve', autoDrop: null });
+      expect(moved.support.modes.auto.blockedBy).toBe('host_changed');
+      expect(await t.service.getStatus('seed')).toMatchObject({
+        mode: 'auto',
+        effectiveMode: 'auto',
+        autoOptIn: expect.objectContaining({ host: '10.0.0.1', port: 7001 }),
+      });
+      expect(t.webhooks.dispatchPlacementModeChanged).not.toHaveBeenCalled();
+    });
+
     it('keeps Auto when the cluster probe failed at connect', async () => {
       const t = await optedIn();
       const probed = await setup({
