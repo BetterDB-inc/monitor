@@ -44,7 +44,7 @@ vi.mock('../anomalies/RebalanceSuggestion', () => ({
 
 import { ApiError } from '../../api/client';
 import { PlacementCard } from './PlacementCard';
-import { clockTime } from './PlacementActions';
+import { clockTime } from '../anomalies/anomaly-display';
 
 const ALL_MODES: PlacementMode[] = ['observe', 'recommend', 'approve', 'auto'];
 
