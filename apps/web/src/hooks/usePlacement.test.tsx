@@ -1,13 +1,13 @@
 import type { ReactNode } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { renderHook } from '@testing-library/react';
+import { renderHook, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_PLACEMENT_SETTINGS,
   type PlacementAction,
   type PlacementStatus,
 } from '@betterdb/shared';
-import { ApiError } from '../api/client';
+import { ApiError, PaymentRequiredError } from '../api/client';
 import {
   listFinishedActions,
   listOpenActions,
@@ -19,6 +19,8 @@ import {
 } from './usePlacement';
 
 const mocks = vi.hoisted(() => ({
+  setMode: vi.fn(),
+  showUpgradePrompt: vi.fn(),
   setPolicy: vi.fn(),
   approveAction: vi.fn(),
   rejectAction: vi.fn(),
@@ -29,7 +31,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock('../api/placement', () => ({
   placementApi: {
     get: vi.fn(),
-    setMode: vi.fn(),
+    setMode: mocks.setMode,
     setPolicy: mocks.setPolicy,
     listActions: mocks.listActions,
     approveAction: mocks.approveAction,
@@ -41,6 +43,9 @@ vi.mock('../api/placement', () => ({
 }));
 vi.mock('../api/metrics', () => ({ metricsApi: { discoverClusterNodes: vi.fn() } }));
 vi.mock('./useLicense', () => ({ useLicense: () => ({ hasFeature: () => true }) }));
+vi.mock('./useUpgradePrompt', () => ({
+  useUpgradePrompt: () => ({ showUpgradePrompt: mocks.showUpgradePrompt }),
+}));
 vi.mock('./usePolling', () => ({ usePolling: () => ({ data: undefined, error: null }) }));
 
 function setup() {
@@ -82,6 +87,22 @@ describe('usePlacement', () => {
     await expect(result.current.savePolicy(DEFAULT_PLACEMENT_SETTINGS, 3)).rejects.toThrow();
 
     expect(invalidate).toHaveBeenCalledWith({ queryKey: placementQueryKey('conn-a') });
+  });
+
+  it('shows the upgrade prompt when Auto needs a licence the install does not have', async () => {
+    const refused = new PaymentRequiredError({
+      message: 'This feature requires an Enterprise license',
+      feature: 'placementAuto',
+      currentTier: 'pro',
+      requiredTier: 'Enterprise',
+      upgradeUrl: 'https://betterdb.com/pricing',
+    });
+    mocks.setMode.mockRejectedValue(refused);
+    const { result } = setup();
+
+    result.current.setMode('auto', 'conn-a');
+
+    await waitFor(() => expect(mocks.showUpgradePrompt).toHaveBeenCalledWith(refused));
   });
 
   it('leaves the placement status alone when a save fails for another reason', async () => {

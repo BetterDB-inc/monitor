@@ -44,6 +44,7 @@ import type {
   ScalingReadinessSettings,
   PlacementPolicy,
   PlacementModeWrite,
+  PlacementModeSaved,
   PlacementSettingsWrite,
   PlacementPauseWrite,
   PlacementAction,
@@ -893,7 +894,7 @@ export interface StoragePort {
 
   getPlacementPolicy(connectionId: string): Promise<PlacementPolicy | null>;
   listPlacementPolicies(): Promise<PlacementPolicy[]>;
-  savePlacementMode(write: PlacementModeWrite): Promise<PlacementPolicy>;
+  savePlacementMode(write: PlacementModeWrite): Promise<PlacementModeSaved | null>;
   savePlacementSettings(
     write: PlacementSettingsWrite,
     expectedVersion: number,

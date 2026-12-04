@@ -114,6 +114,7 @@ interface Setup {
   signIn?: boolean;
   cloud?: boolean;
   primaries?: PlacementPrimaryRead[] | null;
+  enterprise?: boolean;
 }
 
 async function setup(options: Setup = {}) {
@@ -172,7 +173,17 @@ async function setup(options: Setup = {}) {
     observeNodeCpu: jest.fn(),
   };
   const activity = { record: jest.fn(async () => {}) };
-  const env = { BETTERDB_SLOT_MIGRATION: 'true', STORAGE_TYPE: 'sqlite', ...options.env };
+  const env = {
+    BETTERDB_SLOT_MIGRATION: 'true',
+    BETTERDB_PLACEMENT_AUTO: 'true',
+    STORAGE_TYPE: 'sqlite',
+    ...options.env,
+  };
+  const license = {
+    hasFeature: jest.fn(() => options.enterprise !== false),
+    getLicenseTier: jest.fn(() => (options.enterprise === false ? 'pro' : 'enterprise')),
+  };
+  const webhooks = { dispatchPlacementModeChanged: jest.fn(async () => {}) };
   const config = { get: jest.fn((key: string) => env[key as keyof typeof env]) };
   const prometheus = { collectsClusterSlotStats: jest.fn(() => true), shardLoadStalenessMs: 90_000 };
   const listeners: ShardLoadListener[] = [];
@@ -197,6 +208,8 @@ async function setup(options: Setup = {}) {
     shardLoad as never,
     clusterMetrics as never,
     activity as never,
+    license as never,
+    webhooks as never,
   );
   service.onModuleInit();
   const feed = (
@@ -216,6 +229,7 @@ async function setup(options: Setup = {}) {
     anomaly,
     runner,
     activity,
+    webhooks,
     prometheus,
     shardLoad,
     clusterMetrics,
@@ -244,8 +258,9 @@ describe('PlacementService', () => {
     const { service } = await setup();
     const status = await service.getStatus('seed');
     expect(status).toMatchObject({ connectionId: 'seed', mode: 'observe', effectiveMode: 'observe' });
-    expect(status.selectableModes).toEqual(['observe', 'recommend', 'approve']);
+    expect(status.selectableModes).toEqual(['observe', 'recommend', 'approve', 'auto']);
     expect(status.pausedAt).toBeNull();
+    expect(status.autoOptIn).toBeNull();
   });
 
   it('reads the stored mode and the balance from the latest sample', async () => {
@@ -1040,9 +1055,219 @@ describe('PlacementService', () => {
     });
   });
 
-  it('refuses Auto in this phase', async () => {
-    const { service } = await setup();
-    await expect(service.setMode('seed', 'auto')).rejects.toThrow(PlacementModeError);
+  describe('turning on Auto', () => {
+    const admin = { userId: 'u1', email: 'u1@example.com', via: 'session' as const, tokenId: null };
+
+    it('names the connection an admin types to turn on Auto, or its id when it has none', async () => {
+      const named = await setup({ configs: { seed: { id: 'seed', name: 'prod east', host: 'h', port: 1 } } });
+      expect((await named.service.getStatus('seed')).connectionName).toBe('prod east');
+      const unnamed = await setup({ configs: { seed: { id: 'seed', name: '', host: 'h', port: 1 } } });
+      expect((await unnamed.service.getStatus('seed')).connectionName).toBe('seed');
+    });
+
+    it('refuses Auto without the connection name', async () => {
+      const { service, storage } = await setup();
+      await expect(service.setMode('seed', 'auto', admin)).rejects.toMatchObject({
+        message: 'Type the connection name to turn on Auto.',
+        blockedBy: null,
+      });
+      expect(await storage.getPlacementPolicy('seed')).toBeNull();
+    });
+
+    it('refuses Auto with a name that is not the connection name', async () => {
+      const { service } = await setup();
+      await expect(service.setMode('seed', 'auto', admin, 'Seed')).rejects.toThrow(
+        'Type the connection name to turn on Auto.',
+      );
+    });
+
+    it('refuses Auto with no signed-in admin to name', async () => {
+      const { service } = await setup();
+      await expect(service.setMode('seed', 'auto', undefined, 'seed')).rejects.toThrow(
+        'Auto needs a signed-in admin.',
+      );
+    });
+
+    it.each([['token'], ['cli'], ['system']] as const)(
+      'refuses Auto from a %s actor, so only a signed-in admin can turn it on',
+      async (via) => {
+        const { service } = await setup();
+        await expect(service.setMode('seed', 'auto', { ...admin, via }, 'seed')).rejects.toThrow(
+          'Auto needs a signed-in admin.',
+        );
+      },
+    );
+
+    it('refuses Auto on an install without sign-in', async () => {
+      const { service } = await setup({ signIn: false });
+      await expect(service.setMode('seed', 'auto', admin, 'seed')).rejects.toMatchObject({
+        blockedBy: 'no_sign_in',
+      });
+    });
+
+    it('checks the support verdict before the caller and the name', async () => {
+      const { service } = await setup({ enterprise: false });
+      const token = { ...admin, via: 'token' as const };
+
+      await expect(service.setMode('seed', 'auto', token, 'wrong')).rejects.toMatchObject({
+        blockedBy: 'tier',
+      });
+    });
+
+    it('names the first reason that blocks Auto, not_connected before tier', async () => {
+      const { service, registry } = await setup({ enterprise: false });
+      registry.get.mockReturnValue({
+        getCapabilities: () => {
+          throw new Error('Capabilities not yet detected');
+        },
+      });
+
+      await expect(service.setMode('seed', 'auto', admin, 'seed')).rejects.toMatchObject({
+        blockedBy: 'not_connected',
+      });
+    });
+
+    it('refuses Auto below Enterprise with the tier reason', async () => {
+      const { service } = await setup({ enterprise: false });
+      await expect(service.setMode('seed', 'auto', admin, 'seed')).rejects.toMatchObject({
+        blockedBy: 'tier',
+      });
+    });
+
+    it('reports the licence tier the upgrade prompt names', async () => {
+      const { service } = await setup({ enterprise: false });
+      expect(service.licenseTier()).toBe('pro');
+    });
+
+    it('refuses Auto while BETTERDB_PLACEMENT_AUTO is off', async () => {
+      const { service } = await setup({ env: { BETTERDB_PLACEMENT_AUTO: 'false' } });
+      expect((await service.getStatus('seed')).selectableModes).not.toContain('auto');
+      await expect(service.setMode('seed', 'auto', admin, 'seed')).rejects.toMatchObject({
+        blockedBy: 'auto_flag_off',
+      });
+    });
+
+    it('stores the opt-in with who, when, the policy version, host and port', async () => {
+      const { service, storage } = await setup();
+      const before = Date.now();
+
+      const status = await service.setMode('seed', 'auto', admin, 'seed');
+
+      const optIn = (await storage.getPlacementPolicy('seed'))?.autoOptIn;
+      expect(optIn).toEqual({
+        userId: 'u1',
+        email: 'u1@example.com',
+        at: expect.any(Number),
+        policyVersion: 0,
+        host: '10.0.0.1',
+        port: 7001,
+      });
+      expect(optIn?.at).toBeGreaterThanOrEqual(before);
+      expect(status).toMatchObject({ mode: 'auto', effectiveMode: 'auto', autoOptIn: optIn });
+    });
+
+    it('answers a conflict when the policy is saved after Auto read its version', async () => {
+      const { service, storage, webhooks } = await setup();
+      const read = storage.getPlacementPolicy.bind(storage);
+      jest.spyOn(storage, 'getPlacementPolicy').mockImplementationOnce(async (id) => {
+        const policy = await read(id);
+        await service.setSettings('seed', { ...DEFAULT_PLACEMENT_SETTINGS, sustainMinutes: 45 }, 0);
+        return policy;
+      });
+
+      await expect(service.setMode('seed', 'auto', admin, 'seed')).rejects.toBeInstanceOf(
+        PlacementPolicyConflictError,
+      );
+
+      const stored = await storage.getPlacementPolicy('seed');
+      expect(stored?.mode).not.toBe('auto');
+      expect(stored?.autoOptIn).toBeUndefined();
+      expect(stored?.version).toBe(1);
+      expect(webhooks.dispatchPlacementModeChanged).not.toHaveBeenCalled();
+    });
+
+    it('sends placement.mode.changed with reason admin', async () => {
+      const { service, webhooks } = await setup();
+
+      await service.setMode('seed', 'auto', admin, 'seed');
+
+      expect(webhooks.dispatchPlacementModeChanged).toHaveBeenCalledWith({
+        connectionId: 'seed',
+        from: 'observe',
+        to: 'auto',
+        reason: 'admin',
+        actor: { via: 'session', userId: 'u1', email: 'u1@example.com' },
+        detail: null,
+        timestamp: expect.any(Number),
+        instance: { host: '10.0.0.1', port: 7001 },
+      });
+    });
+
+    it('sends a null email for a change made without sign-in', async () => {
+      const { service, webhooks } = await setup();
+
+      await service.setMode('seed', 'approve', ANONYMOUS_PLACEMENT_ACTOR);
+
+      expect(webhooks.dispatchPlacementModeChanged).toHaveBeenCalledWith(
+        expect.objectContaining({
+          actor: { via: 'anonymous', userId: 'anonymous', email: null },
+        }),
+      );
+    });
+
+    it('clears the opt-in when an admin moves off Auto', async () => {
+      const { service, storage, webhooks } = await setup();
+      await service.setMode('seed', 'auto', admin, 'seed');
+
+      const status = await service.setMode('seed', 'approve', admin);
+
+      expect((await storage.getPlacementPolicy('seed'))?.autoOptIn).toBeUndefined();
+      expect(status.autoOptIn).toBeNull();
+      expect(webhooks.dispatchPlacementModeChanged).toHaveBeenLastCalledWith(
+        expect.objectContaining({ from: 'auto', to: 'approve', reason: 'admin' }),
+      );
+    });
+
+    it('names the mode each write replaced when two admins change the mode at once', async () => {
+      const { service, storage, webhooks } = await setup();
+      await service.setMode('seed', 'approve', admin);
+      webhooks.dispatchPlacementModeChanged.mockClear();
+      const save = storage.savePlacementMode.bind(storage);
+      let autoSaved!: () => void;
+      const autoDone = new Promise<void>((resolve) => (autoSaved = resolve));
+      jest.spyOn(storage, 'savePlacementMode').mockImplementation(async (write) => {
+        if (write.mode === 'approve') await autoDone;
+        const saved = await save(write);
+        if (write.mode === 'auto') autoSaved();
+        return saved;
+      });
+
+      await Promise.all([
+        service.setMode('seed', 'approve', admin),
+        service.setMode('seed', 'auto', admin, 'seed'),
+      ]);
+
+      expect((await storage.getPlacementPolicy('seed'))?.mode).toBe('approve');
+      expect(
+        webhooks.dispatchPlacementModeChanged.mock.calls.map((call) => {
+          const [change] = call as unknown as [{ from: string; to: string }];
+          return [change.from, change.to];
+        }),
+      ).toEqual([
+        ['approve', 'auto'],
+        ['auto', 'approve'],
+      ]);
+    });
+
+    it('sends no webhook when the mode stays the same', async () => {
+      const { service, webhooks } = await setup();
+      await service.setMode('seed', 'recommend', admin);
+      webhooks.dispatchPlacementModeChanged.mockClear();
+
+      await service.setMode('seed', 'recommend', admin);
+
+      expect(webhooks.dispatchPlacementModeChanged).not.toHaveBeenCalled();
+    });
   });
 
   it('refuses Recommend where the support verdict blocks it, naming the reason', async () => {

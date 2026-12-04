@@ -117,6 +117,23 @@ describe.each([
     expect(await storage.getPlacementPolicy('conn-b')).toEqual(stored('conn-b', 'observe', 1_500));
   });
 
+  it('returns the mode each save replaced, and none for a new policy', async () => {
+    expect(
+      await storage.savePlacementMode({
+        connectionId: 'conn-a',
+        mode: 'approve',
+        updatedAt: 1_000,
+      }),
+    ).toEqual({ policy: stored('conn-a', 'approve', 1_000), replacedMode: null });
+    expect(
+      await storage.savePlacementMode({
+        connectionId: 'conn-a',
+        mode: 'recommend',
+        updatedAt: 2_000,
+      }),
+    ).toEqual({ policy: stored('conn-a', 'recommend', 2_000), replacedMode: 'approve' });
+  });
+
   it('saves settings at the version it read and moves the version on', async () => {
     expect(
       await storage.savePlacementSettings(
@@ -169,7 +186,10 @@ describe.each([
         mode: 'recommend',
         updatedAt: 5_000,
       }),
-    ).toEqual(stored('conn-a', 'recommend', 5_000, tighter, 1));
+    ).toEqual({
+      policy: stored('conn-a', 'recommend', 5_000, tighter, 1),
+      replacedMode: 'observe',
+    });
     expect(await storage.getPlacementPolicy('conn-a')).toEqual(
       stored('conn-a', 'recommend', 5_000, tighter, 1),
     );
@@ -219,6 +239,103 @@ describe.each([
     expect(await storage.getPlacementPolicy('conn-a')).toEqual(
       stored('conn-a', 'recommend', 6_000, tighter, 1),
     );
+  });
+
+  it('round-trips the Auto opt-in and clears it with null', async () => {
+    const optIn = {
+      userId: 'u1',
+      email: 'u1@example.com',
+      at: 2_000,
+      policyVersion: 0,
+      host: '10.0.0.1',
+      port: 7001,
+    };
+
+    expect(
+      await storage.savePlacementMode({
+        connectionId: 'conn-a',
+        mode: 'auto',
+        updatedAt: 2_000,
+        autoOptIn: optIn,
+      }),
+    ).toEqual({
+      policy: { ...stored('conn-a', 'auto', 2_000), autoOptIn: optIn },
+      replacedMode: null,
+    });
+    expect((await storage.getPlacementPolicy('conn-a'))?.autoOptIn).toEqual(optIn);
+
+    await storage.savePlacementMode({
+      connectionId: 'conn-a',
+      mode: 'approve',
+      updatedAt: 3_000,
+      autoOptIn: null,
+    });
+    expect(await storage.getPlacementPolicy('conn-a')).toEqual(stored('conn-a', 'approve', 3_000));
+  });
+
+  it('refuses an Auto opt-in read at a policy version that is no longer stored', async () => {
+    const optIn = { userId: 'u1', email: null, at: 2_000, policyVersion: 0, host: 'h', port: 1 };
+    await storage.savePlacementSettings(
+      { connectionId: 'conn-a', settings: tighter, updatedAt: 1_000, modeIfNew: 'approve' },
+      0,
+    );
+
+    expect(
+      await storage.savePlacementMode({
+        connectionId: 'conn-a',
+        mode: 'auto',
+        updatedAt: 2_000,
+        autoOptIn: optIn,
+      }),
+    ).toBeNull();
+    expect(
+      await storage.savePlacementMode({
+        connectionId: 'conn-b',
+        mode: 'auto',
+        updatedAt: 2_000,
+        autoOptIn: { ...optIn, policyVersion: 1 },
+      }),
+    ).toBeNull();
+
+    expect(await storage.getPlacementPolicy('conn-a')).toEqual(
+      stored('conn-a', 'approve', 1_000, tighter, 1),
+    );
+    expect(await storage.getPlacementPolicy('conn-b')).toBeNull();
+    expect(
+      (
+        await storage.savePlacementMode({
+          connectionId: 'conn-a',
+          mode: 'auto',
+          updatedAt: 3_000,
+          autoOptIn: { ...optIn, policyVersion: 1 },
+        })
+      )?.policy.autoOptIn,
+    ).toEqual({ ...optIn, policyVersion: 1 });
+  });
+
+  it('keeps the Auto opt-in across settings and pause saves and a mode write without it', async () => {
+    const optIn = { userId: 'u1', email: null, at: 2_000, policyVersion: 0, host: 'h', port: 1 };
+    await storage.savePlacementMode({
+      connectionId: 'conn-a',
+      mode: 'auto',
+      updatedAt: 2_000,
+      autoOptIn: optIn,
+    });
+
+    await storage.savePlacementSettings(
+      { connectionId: 'conn-a', settings: tighter, updatedAt: 3_000, modeIfNew: 'recommend' },
+      0,
+    );
+    await storage.savePlacementPause({
+      connectionId: 'conn-a',
+      pausedAt: 4_000,
+      updatedAt: 4_000,
+      modeIfNew: 'recommend',
+    });
+    await storage.savePlacementMode({ connectionId: 'conn-a', mode: 'auto', updatedAt: 5_000 });
+
+    expect((await storage.getPlacementPolicy('conn-a'))?.autoOptIn).toEqual(optIn);
+    expect((await storage.listPlacementPolicies())[0].autoOptIn).toEqual(optIn);
   });
 
   it('creates a paused row with the given mode when none is stored', async () => {
@@ -474,6 +591,25 @@ const postgresReachable = adapters.some(([name]) => name === 'PostgresAdapter');
     return adapter;
   };
 
+  it('returns the mode each of two saves made at once replaced', async () => {
+    const adapter = await open();
+    expect(
+      (await adapter.savePlacementMode({ connectionId: 'race-c', mode: 'recommend', updatedAt: 1 }))
+        ?.replacedMode,
+    ).toBeNull();
+    const saves = await Promise.all(
+      (['approve', 'auto'] as const).map((mode) =>
+        adapter.savePlacementMode({ connectionId: 'race-c', mode, updatedAt: 2 }),
+      ),
+    );
+    const first = saves.find((each) => each?.replacedMode === 'recommend');
+    const second = saves.find((each) => each !== first);
+    expect(first).toBeDefined();
+    expect(second?.replacedMode).toBe(first?.policy.mode);
+    expect((await adapter.getPlacementPolicy('race-c'))?.mode).toBe(second?.policy.mode);
+    await adapter.close();
+  });
+
   it('puts clusters that existed before the table on recommend, once', async () => {
     await pool.query(
       'CREATE TABLE IF NOT EXISTS public.placement_policies (connection_id TEXT PRIMARY KEY, mode TEXT NOT NULL, updated_at BIGINT NOT NULL)',
@@ -553,6 +689,65 @@ const postgresReachable = adapters.some(([name]) => name === 'PostgresAdapter');
     expect(await adapter.getPlacementPolicy('paused-c')).toEqual(
       stored('paused-c', 'recommend', 6, tighter, 1),
     );
+    await adapter.close();
+  });
+
+  it('refuses an Auto opt-in read at a policy version that is no longer stored', async () => {
+    const adapter = await open();
+    const optIn = { userId: 'u1', email: null, at: 2, policyVersion: 0, host: 'h', port: 1 };
+    await adapter.savePlacementSettings(
+      { connectionId: 'stale-c', settings: tighter, updatedAt: 1, modeIfNew: 'approve' },
+      0,
+    );
+
+    expect(
+      await adapter.savePlacementMode({
+        connectionId: 'stale-c',
+        mode: 'auto',
+        updatedAt: 2,
+        autoOptIn: optIn,
+      }),
+    ).toBeNull();
+    expect(
+      await adapter.savePlacementMode({
+        connectionId: 'stale-new-c',
+        mode: 'auto',
+        updatedAt: 2,
+        autoOptIn: { ...optIn, policyVersion: 1 },
+      }),
+    ).toBeNull();
+
+    expect(await adapter.getPlacementPolicy('stale-c')).toEqual(
+      stored('stale-c', 'approve', 1, tighter, 1),
+    );
+    expect(await adapter.getPlacementPolicy('stale-new-c')).toBeNull();
+    await adapter.close();
+  });
+
+  it('stores the Auto opt-in, keeps it across saves that leave it out, and clears it', async () => {
+    const adapter = await open();
+    const optIn = { userId: 'u1', email: 'u1@x', at: 2, policyVersion: 0, host: 'h', port: 1 };
+    await adapter.savePlacementMode({
+      connectionId: 'auto-c',
+      mode: 'auto',
+      updatedAt: 2,
+      autoOptIn: optIn,
+    });
+    await adapter.savePlacementPause({
+      connectionId: 'auto-c',
+      pausedAt: 3,
+      updatedAt: 3,
+      modeIfNew: 'recommend',
+    });
+    await adapter.savePlacementMode({ connectionId: 'auto-c', mode: 'auto', updatedAt: 4 });
+    expect((await adapter.getPlacementPolicy('auto-c'))?.autoOptIn).toEqual(optIn);
+    await adapter.savePlacementMode({
+      connectionId: 'auto-c',
+      mode: 'approve',
+      updatedAt: 5,
+      autoOptIn: null,
+    });
+    expect((await adapter.getPlacementPolicy('auto-c'))?.autoOptIn).toBeUndefined();
     await adapter.close();
   });
 });

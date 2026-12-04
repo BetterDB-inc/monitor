@@ -163,7 +163,9 @@ import type {
   ReadinessDimensionKey,
   ScalingReadinessSettings,
   PlacementPolicy,
+  PlacementAutoOptIn,
   PlacementModeWrite,
+  PlacementModeSaved,
   PlacementSettingsWrite,
   PlacementPauseWrite,
   PlacementAction,
@@ -1550,8 +1552,9 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     );
   }
 
-  async savePlacementMode(write: PlacementModeWrite): Promise<PlacementPolicy> {
+  async savePlacementMode(write: PlacementModeWrite): Promise<PlacementModeSaved | null> {
     const current = this.placementPolicies.get(write.connectionId);
+    if (write.autoOptIn && (current?.version ?? 0) !== write.autoOptIn.policyVersion) return null;
     const policy: PlacementPolicy = {
       connectionId: write.connectionId,
       mode: write.mode,
@@ -1559,9 +1562,10 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       version: current?.version ?? 0,
       updatedAt: write.updatedAt,
       ...(current?.pausedAt !== undefined ? { pausedAt: current.pausedAt } : {}),
+      ...optInOf(write.autoOptIn === undefined ? current?.autoOptIn : write.autoOptIn),
     };
     this.placementPolicies.set(write.connectionId, policy);
-    return structuredClone(policy);
+    return { policy: structuredClone(policy), replacedMode: current?.mode ?? null };
   }
 
   async savePlacementSettings(
@@ -1577,6 +1581,7 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       version: expectedVersion + 1,
       updatedAt: write.updatedAt,
       ...(current?.pausedAt !== undefined ? { pausedAt: current.pausedAt } : {}),
+      ...optInOf(current?.autoOptIn),
     };
     this.placementPolicies.set(write.connectionId, policy);
     return structuredClone(policy);
@@ -1592,6 +1597,7 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       updatedAt: write.updatedAt,
       ...(current?.invalid ? { invalid: current.invalid } : {}),
       ...(write.pausedAt === null ? {} : { pausedAt: write.pausedAt }),
+      ...optInOf(current?.autoOptIn),
     };
     this.placementPolicies.set(write.connectionId, policy);
     return structuredClone(policy);
@@ -3359,4 +3365,10 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
   getActivityRepository(): ActivityRepository {
     return this.activityRepo;
   }
+}
+
+function optInOf(
+  optIn: PlacementAutoOptIn | null | undefined,
+): { autoOptIn?: PlacementAutoOptIn } {
+  return optIn ? { autoOptIn: structuredClone(optIn) } : {};
 }

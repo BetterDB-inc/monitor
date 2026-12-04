@@ -12,6 +12,7 @@ import {
   parseMembership,
   parseTlsConfig,
   parseNodeAvailabilityZones,
+  readStoredAutoOptIn,
   readStoredPlacementSettings,
   PLACEMENT_OPEN_STATES,
   PLACEMENT_TERMINAL_STATES,
@@ -91,7 +92,9 @@ import type {
   ReadinessDimension,
   ScalingReadinessSettings,
   PlacementPolicy,
+  PlacementAutoOptIn,
   PlacementModeWrite,
+  PlacementModeSaved,
   PlacementSettingsWrite,
   PlacementPauseWrite,
   KvCacheEngineSample,
@@ -1866,14 +1869,16 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
           policy TEXT,
           version INTEGER NOT NULL DEFAULT 0,
           updated_at BIGINT NOT NULL,
-          paused_at BIGINT
+          paused_at BIGINT,
+          auto_opt_in TEXT
         )
       `);
       await client.query(`
         ALTER TABLE placement_policies
           ADD COLUMN IF NOT EXISTS policy TEXT,
           ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 0,
-          ADD COLUMN IF NOT EXISTS paused_at BIGINT
+          ADD COLUMN IF NOT EXISTS paused_at BIGINT,
+          ADD COLUMN IF NOT EXISTS auto_opt_in TEXT
       `);
       if (existed.rowCount === 0) {
         await client.query(
@@ -4887,7 +4892,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
   async getPlacementPolicy(connectionId: string): Promise<PlacementPolicy | null> {
     if (!this.pool) throw new Error('Database not initialized');
     const result = await this.pool.query(
-      'SELECT connection_id, mode, policy, version, updated_at, paused_at FROM placement_policies WHERE connection_id = $1',
+      'SELECT connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in FROM placement_policies WHERE connection_id = $1',
       [connectionId],
     );
     const row = result.rows[0];
@@ -4897,7 +4902,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
   async listPlacementPolicies(): Promise<PlacementPolicy[]> {
     if (!this.pool) throw new Error('Database not initialized');
     const result = await this.pool.query(
-      'SELECT connection_id, mode, policy, version, updated_at, paused_at FROM placement_policies ORDER BY connection_id',
+      'SELECT connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in FROM placement_policies ORDER BY connection_id',
     );
     return result.rows.map((row) => this.placementPolicyFromRow(row));
   }
@@ -4914,21 +4919,49 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       ...(row.paused_at === null || row.paused_at === undefined
         ? {}
         : { pausedAt: Number(row.paused_at) }),
+      ...autoOptInOf(readStoredAutoOptIn(row.auto_opt_in)),
     };
   }
 
-  async savePlacementMode(write: PlacementModeWrite): Promise<PlacementPolicy> {
-    if (!this.pool) throw new Error('Database not initialized');
-    const result = await this.pool.query(
-      `INSERT INTO placement_policies (connection_id, mode, updated_at)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (connection_id) DO UPDATE SET
-         mode = EXCLUDED.mode,
-         updated_at = EXCLUDED.updated_at
-       RETURNING connection_id, mode, policy, version, updated_at, paused_at`,
-      [write.connectionId, write.mode, write.updatedAt],
-    );
-    return this.placementPolicyFromRow(result.rows[0]);
+  async savePlacementMode(write: PlacementModeWrite): Promise<PlacementModeSaved | null> {
+    return this.inTransaction(async (client) => {
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext('betterdb.placement-mode:' || current_schema() || ':' || $1))`,
+        [write.connectionId],
+      );
+      const replaced = await client.query(
+        `SELECT connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in
+         FROM placement_policies WHERE connection_id = $1 FOR UPDATE`,
+        [write.connectionId],
+      );
+      const optInVersion = write.autoOptIn ? write.autoOptIn.policyVersion : null;
+      if (optInVersion !== null && Number(replaced.rows[0]?.version ?? 0) !== optInVersion) {
+        return null;
+      }
+      const result = await client.query(
+        `INSERT INTO placement_policies (connection_id, mode, updated_at, auto_opt_in)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (connection_id) DO UPDATE SET
+           mode = EXCLUDED.mode,
+           updated_at = EXCLUDED.updated_at,
+           auto_opt_in = CASE WHEN $5 THEN EXCLUDED.auto_opt_in ELSE placement_policies.auto_opt_in END
+         WHERE $6::integer IS NULL OR placement_policies.version = $6::integer
+         RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in`,
+        [
+          write.connectionId,
+          write.mode,
+          write.updatedAt,
+          write.autoOptIn ? JSON.stringify(write.autoOptIn) : null,
+          write.autoOptIn !== undefined,
+          optInVersion,
+        ],
+      );
+      if (result.rows.length === 0) return null;
+      return {
+        policy: this.placementPolicyFromRow(result.rows[0]),
+        replacedMode: replaced.rows[0] ? this.placementPolicyFromRow(replaced.rows[0]).mode : null,
+      };
+    });
   }
 
   async savePlacementSettings(
@@ -4947,13 +4980,13 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
                version = 1,
                updated_at = EXCLUDED.updated_at
              WHERE placement_policies.version = 0
-             RETURNING connection_id, mode, policy, version, updated_at, paused_at`,
+             RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in`,
             [write.connectionId, write.modeIfNew, policy, write.updatedAt],
           )
         : await this.pool.query(
             `UPDATE placement_policies SET policy = $1, version = version + 1, updated_at = $2
              WHERE connection_id = $3 AND version = $4
-             RETURNING connection_id, mode, policy, version, updated_at, paused_at`,
+             RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in`,
             [policy, write.updatedAt, write.connectionId, expectedVersion],
           );
     const row = result.rows[0];
@@ -4968,7 +5001,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
        ON CONFLICT (connection_id) DO UPDATE SET
          paused_at = EXCLUDED.paused_at,
          updated_at = EXCLUDED.updated_at
-       RETURNING connection_id, mode, policy, version, updated_at, paused_at`,
+       RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in`,
       [write.connectionId, write.modeIfNew, write.updatedAt, write.pausedAt],
     );
     return this.placementPolicyFromRow(result.rows[0]);
@@ -8646,4 +8679,8 @@ function normaliseNodeSegments(raw: unknown): StoredCaptureSession['nodeSegments
   } catch {
     return undefined;
   }
+}
+
+function autoOptInOf(optIn: PlacementAutoOptIn | null): { autoOptIn?: PlacementAutoOptIn } {
+  return optIn ? { autoOptIn: optIn } : {};
 }

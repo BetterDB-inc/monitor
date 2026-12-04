@@ -1,5 +1,7 @@
 import {
   DEFAULT_PLACEMENT_SETTINGS,
+  autoBudgetOf,
+  readStoredAutoOptIn,
   PLACEMENT_RESOLVE_RATIO_CAP,
   defaultPlacementSettings,
   excludedPrimaryIds,
@@ -289,4 +291,54 @@ describe('placement policy settings', () => {
       expect(excludedPrimaryIds(['p1'], afterFailover)).not.toContain('r1');
     });
   });
+});
+
+describe('autoBudgetOf', () => {
+  it('halves the hourly moves and bytes for Auto', () => {
+    expect(
+      autoBudgetOf({
+        ...DEFAULT_PLACEMENT_SETTINGS,
+        maxMigrationsPerHour: 4,
+        maxBytesPerHour: 2 * 1024 ** 3,
+      }),
+    ).toEqual({ maxMigrationsPerHour: 2, maxBytesPerHour: 1024 ** 3 });
+  });
+
+  it('rounds the moves down and keeps at least one', () => {
+    expect(autoBudgetOf({ ...DEFAULT_PLACEMENT_SETTINGS, maxMigrationsPerHour: 3 })).toMatchObject({
+      maxMigrationsPerHour: 1,
+    });
+    expect(autoBudgetOf({ ...DEFAULT_PLACEMENT_SETTINGS, maxMigrationsPerHour: 1 })).toMatchObject({
+      maxMigrationsPerHour: 1,
+    });
+  });
+});
+
+describe('autoBudgetOf with no budget', () => {
+  it('allows no moves when the policy allows none', () => {
+    expect(
+      autoBudgetOf({ ...DEFAULT_PLACEMENT_SETTINGS, maxMigrationsPerHour: 0, maxBytesPerHour: 0 }),
+    ).toEqual({ maxMigrationsPerHour: 0, maxBytesPerHour: 0 });
+  });
+
+  it('keeps at least one byte when the policy allows one', () => {
+    expect(autoBudgetOf({ ...DEFAULT_PLACEMENT_SETTINGS, maxBytesPerHour: 1 })).toMatchObject({
+      maxBytesPerHour: 1,
+    });
+  });
+});
+
+describe('readStoredAutoOptIn', () => {
+  const optIn = { userId: 'u1', email: null, at: 1, policyVersion: 0, host: 'h', port: 1 };
+
+  it('reads a stored opt-in from JSON', () => {
+    expect(readStoredAutoOptIn(JSON.stringify(optIn))).toEqual(optIn);
+  });
+
+  it.each([['not json'], [JSON.stringify({ ...optIn, port: '1' })], [null]])(
+    'reads %j as no opt-in',
+    (stored) => {
+      expect(readStoredAutoOptIn(stored)).toBeNull();
+    },
+  );
 });

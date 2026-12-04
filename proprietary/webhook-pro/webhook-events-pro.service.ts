@@ -18,6 +18,7 @@ import {
   type PlacementActionProposedData,
   type PlacementActionCompletedData,
   type PlacementActionRolledBackData,
+  type PlacementModeChangedData,
   type ScalingReadinessLowData,
   type ServedClusterNodeRef,
   type WebhookInstanceInfo,
@@ -630,6 +631,20 @@ export class WebhookEventsProService implements OnModuleInit, IWebhookEventsProS
     await this.webhookDispatcher.dispatchEvent(
       WebhookEventType.PLACEMENT_ACTION_ROLLED_BACK,
       { ...payload, metricType: 'placement_rollback', value: data.slots },
+      connectionId,
+    );
+  }
+
+  async dispatchPlacementModeChanged(data: PlacementModeChangedData): Promise<void> {
+    if (!this.isEnabled()) {
+      this.logger.debug('Placement mode event skipped - requires PRO license');
+      return;
+    }
+
+    const { connectionId, ...payload } = data;
+    await this.webhookDispatcher.dispatchEvent(
+      WebhookEventType.PLACEMENT_MODE_CHANGED,
+      { ...payload, metricType: 'placement_mode' },
       connectionId,
     );
   }

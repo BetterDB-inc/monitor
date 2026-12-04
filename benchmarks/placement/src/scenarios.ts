@@ -258,8 +258,9 @@ function install(overrides: Partial<InstallFacts> = {}): InstallFacts {
     slotStatsCommand: true,
     primaries: [1, 2, 3].map((index) => valkeyPrimary(index)),
     rebalanceRefusal: null,
-    env: { BETTERDB_SLOT_MIGRATION: 'true', STORAGE_TYPE: 'postgres' },
+    env: { BETTERDB_SLOT_MIGRATION: 'true', BETTERDB_PLACEMENT_AUTO: 'true', STORAGE_TYPE: 'postgres' },
     signIn: true,
+    enterprise: true,
     ...overrides,
   };
 }
@@ -334,7 +335,9 @@ export const B8_CASES: SupportCase[] = [
   },
   {
     variant: 'STORAGE_TYPE=memory',
-    install: install({ env: { BETTERDB_SLOT_MIGRATION: 'true', STORAGE_TYPE: 'memory' } }),
+    install: install({
+      env: { BETTERDB_SLOT_MIGRATION: 'true', BETTERDB_PLACEMENT_AUTO: 'true', STORAGE_TYPE: 'memory' },
+    }),
     reasons: ['memory_storage'],
     available: ['observe', 'recommend'],
   },

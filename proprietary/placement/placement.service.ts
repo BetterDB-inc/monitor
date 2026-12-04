@@ -8,8 +8,14 @@ import {
   Optional,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { LicenseService } from '@proprietary/licenses/license.service';
 import {
   DEFAULT_PLACEMENT_SETTINGS,
+  Feature,
+  WEBHOOK_EVENTS_PRO_SERVICE,
+  type IWebhookEventsProService,
+  type PlacementAutoOptIn,
+  type PlacementModeChangedData,
   PLACEMENT_DEFAULT_MODE,
   PLACEMENT_MODES,
   PLACEMENT_SETTABLE_MODES,
@@ -129,6 +135,9 @@ const NOT_APPROVE_MODE: PlacementBlocker = {
   scope: 'cluster',
   detail: 'Approving needs the cluster in Approve mode.',
 };
+
+const AUTO_NEEDS_ADMIN = 'Auto needs a signed-in admin.';
+const AUTO_NEEDS_NAME = 'Type the connection name to turn on Auto.';
 
 export class PlacementModeError extends Error {
   constructor(
@@ -268,6 +277,10 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     @Optional() private readonly shardLoad?: ShardLoadService,
     @Optional() private readonly clusterMetrics?: ClusterMetricsService,
     @Optional() private readonly activity?: ActivityService,
+    @Optional() private readonly license?: LicenseService,
+    @Optional()
+    @Inject(WEBHOOK_EVENTS_PRO_SERVICE)
+    private readonly webhooks?: Pick<IWebhookEventsProService, 'dispatchPlacementModeChanged'>,
   ) {}
 
   onModuleInit(): void {
@@ -428,6 +441,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       mode === 'observe' ? [] : await this.recommendationsOf(seedId, snapshot);
     return {
       connectionId: seedId,
+      connectionName: this.connectionNameOf(seedId),
       mode,
       effectiveMode: effectiveModeOf(mode, support),
       selectableModes,
@@ -439,6 +453,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       policyVersion: version,
       policyInvalid: invalid,
       pausedAt: policy?.pausedAt ?? null,
+      autoOptIn: policy?.autoOptIn ?? null,
       recommendations,
     };
   }
@@ -595,7 +610,12 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     this.policyGeneration.set(seedId, (this.policyGeneration.get(seedId) ?? 0) + 1);
   }
 
-  async setMode(connectionId: string, mode: PlacementMode): Promise<PlacementStatus> {
+  async setMode(
+    connectionId: string,
+    mode: PlacementMode,
+    actor?: ActivityActor,
+    confirmName?: string,
+  ): Promise<PlacementStatus> {
     if (!PLACEMENT_SETTABLE_MODES.includes(mode)) {
       throw new PlacementModeError(`The ${mode} mode is not available yet`);
     }
@@ -606,10 +626,79 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       const issue = support.issues.find((each) => each.reason === state.blockedBy);
       throw new PlacementModeError(issue?.detail ?? `The ${mode} mode is not supported here`, state.blockedBy);
     }
-    await this.storage.savePlacementMode({ connectionId: seedId, mode, updatedAt: Date.now() });
+    const config = this.registry.getConfig(seedId);
+    const current = await this.storage.getPlacementPolicy(seedId);
+    const now = Date.now();
+    let autoOptIn: PlacementAutoOptIn | null = null;
+    if (mode === 'auto') {
+      if (actor?.via !== 'session') {
+        throw new PlacementModeError(AUTO_NEEDS_ADMIN);
+      }
+      if (!config || confirmName !== this.connectionNameOf(seedId)) {
+        throw new PlacementModeError(AUTO_NEEDS_NAME);
+      }
+      autoOptIn = {
+        userId: actor.userId,
+        email: actor.email,
+        at: now,
+        policyVersion: current?.version ?? 0,
+        host: config.host,
+        port: config.port,
+      };
+    }
+    const written = await this.storage.savePlacementMode({
+      connectionId: seedId,
+      mode,
+      updatedAt: now,
+      autoOptIn,
+    });
+    if (!written) throw new PlacementPolicyConflictError();
+    const { policy: saved, replacedMode } = written;
+    const from = replacedMode ?? this.modeOf(null, seedId);
     this.advancePolicy(seedId);
     this.policyCache.delete(seedId);
-    return this.getStatus(seedId);
+    if (from !== mode) {
+      this.modeChanged(seedId, {
+        from,
+        to: mode,
+        reason: 'admin',
+        actor: actor
+          ? {
+              via: actor.via,
+              userId: actor.userId,
+              email: actor.via === 'anonymous' ? null : actor.email,
+            }
+          : { via: 'anonymous', userId: 'anonymous', email: null },
+        detail: null,
+      });
+    }
+    return this.statusOf(seedId, saved);
+  }
+
+  private connectionNameOf(seedId: string): string {
+    return this.registry.getConfig(seedId)?.name || seedId;
+  }
+
+  private modeChanged(
+    seedId: string,
+    change: Omit<PlacementModeChangedData, 'connectionId' | 'timestamp' | 'instance'>,
+  ): void {
+    if (!this.webhooks) return;
+    const config = this.registry.getConfig(seedId);
+    this.webhooks
+      .dispatchPlacementModeChanged({
+        ...change,
+        connectionId: seedId,
+        timestamp: Date.now(),
+        instance: { host: config?.host ?? '', port: config?.port ?? 0 },
+      })
+      .catch((err: unknown) => {
+        this.logger.error(`Failed to dispatch placement.mode.changed for ${seedId}`, err);
+      });
+  }
+
+  licenseTier(): string {
+    return this.license?.getLicenseTier() ?? 'community';
   }
 
   async allowsRun(connectionId: string): Promise<boolean> {
@@ -1406,6 +1495,8 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       memoryStorage: this.memoryStorage(),
       signIn: this.workspace?.enabled === true,
       cloud: this.workspace?.mode === 'cloud',
+      autoFlag: String(this.config.get('BETTERDB_PLACEMENT_AUTO')) === 'true',
+      autoEntitled: this.license?.hasFeature(Feature.PLACEMENT_AUTO) === true,
     });
     if (readPrimaries && !support.issues.some((issue) => issue.reason === 'not_connected')) {
       this.supportCache.set(seedId, { at: Date.now(), support });

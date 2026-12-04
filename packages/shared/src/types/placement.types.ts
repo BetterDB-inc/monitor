@@ -95,9 +95,36 @@ export interface PlacementPolicy {
   updatedAt: number;
   invalid?: PlacementPolicyInvalid;
   pausedAt?: number;
+  autoOptIn?: PlacementAutoOptIn;
 }
 
-export type PlacementModeWrite = Pick<PlacementPolicy, 'connectionId' | 'mode' | 'updatedAt'>;
+export interface PlacementAutoOptIn {
+  userId: string;
+  email: string | null;
+  at: number;
+  policyVersion: number;
+  host: string;
+  port: number;
+}
+
+export type PlacementModeChangeReason =
+  | 'admin'
+  | 'host_changed'
+  | 'unsupported'
+  | 'circuit_breaker'
+  | 'policy_loosened'
+  | 'paused'
+  | 'foreign_job';
+
+export interface PlacementModeWrite
+  extends Pick<PlacementPolicy, 'connectionId' | 'mode' | 'updatedAt'> {
+  autoOptIn?: PlacementAutoOptIn | null;
+}
+
+export interface PlacementModeSaved {
+  policy: PlacementPolicy;
+  replacedMode: PlacementMode | null;
+}
 
 export interface PlacementPauseWrite {
   connectionId: string;
@@ -126,7 +153,9 @@ export type PlacementSupportReason =
   | 'acl'
   | 'flag_off'
   | 'memory_storage'
-  | 'no_sign_in';
+  | 'no_sign_in'
+  | 'tier'
+  | 'auto_flag_off';
 
 export interface PlacementSupportIssue {
   reason: PlacementSupportReason;
@@ -183,10 +212,12 @@ export const PLACEMENT_SETTABLE_MODES: readonly PlacementMode[] = [
   'observe',
   'recommend',
   'approve',
+  'auto',
 ];
 
 export interface PlacementStatus {
   connectionId: string;
+  connectionName: string;
   mode: PlacementMode;
   effectiveMode: PlacementMode;
   selectableModes: PlacementMode[];
@@ -196,6 +227,7 @@ export interface PlacementStatus {
   policyVersion: number;
   policyInvalid: PlacementPolicyInvalid | null;
   pausedAt: number | null;
+  autoOptIn: PlacementAutoOptIn | null;
   recommendations: PlacementRecommendation[];
 }
 
