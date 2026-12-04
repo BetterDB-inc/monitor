@@ -1124,6 +1124,28 @@ describe('PlacementService', () => {
       });
     });
 
+    it('checks the support verdict before the caller and the name', async () => {
+      const { service } = await setup({ enterprise: false });
+      const token = { ...admin, via: 'token' as const };
+
+      await expect(service.setMode('seed', 'auto', token, 'wrong')).rejects.toMatchObject({
+        blockedBy: 'tier',
+      });
+    });
+
+    it('names the first reason that blocks Auto, not_connected before tier', async () => {
+      const { service, registry } = await setup({ enterprise: false });
+      registry.get.mockReturnValue({
+        getCapabilities: () => {
+          throw new Error('Capabilities not yet detected');
+        },
+      });
+
+      await expect(service.setMode('seed', 'auto', admin, 'seed')).rejects.toMatchObject({
+        blockedBy: 'not_connected',
+      });
+    });
+
     it('refuses Auto below Enterprise with the tier reason', async () => {
       const { service } = await setup({ enterprise: false });
       await expect(service.setMode('seed', 'auto', admin, 'seed')).rejects.toMatchObject({
