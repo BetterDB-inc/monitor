@@ -14,6 +14,7 @@ import {
   type PortOptions,
   PlacementWorld,
   type SentCommand,
+  USEC_PER_REQUEST,
 } from './executor';
 import { type LoadModel, evenShards } from './model';
 import {
@@ -834,6 +835,95 @@ export async function runB5(variant: B5Variant): Promise<ScenarioResult> {
   );
 }
 
+const B5C_STALE_SHARE = 0.3;
+const B5C_REFRESH_MS = 10_000;
+
+export type B5cVariant = 'stale' | 'refreshing';
+
+/** B5c: the B1 move with overhead, clients keep sending a share of the moved slots' requests to the source as MOVED. */
+export async function runB5c(variant: B5cVariant): Promise<ScenarioResult> {
+  const { created, runner, source, plan } = await startB1(B1_OVERHEAD_USEC);
+  const { cluster } = created.world;
+  const firstTarget = plan?.moves[0]?.targetShardId ?? '';
+  const stale = variant === 'stale';
+  let movedRate = 0;
+  for (const move of plan?.moves ?? []) {
+    for (const [start, end] of move.ranges) {
+      for (let slot = start; slot <= end; slot++) {
+        cluster.staleClients(slot, source, B5C_STALE_SHARE, stale ? null : B5C_REFRESH_MS);
+        movedRate += (cluster.slotCpuOf([[slot, slot]]) / USEC_PER_REQUEST) * B5C_STALE_SHARE;
+        if (stale) cluster.keepCpuOn(slot, source);
+      }
+    }
+  }
+  await runFor(created, 30);
+  const all = await actionsOf(created.store);
+  const moved = original(all);
+  const rollback = all.find(({ action }) => action.kind === 'rollback');
+  const verdict = verdictOf(moved?.action);
+  const row = verdict?.redirects?.find((each) => each.nodeId === source);
+  const gate = await created.world.gate(runner, source, [firstTarget], 1, undefined, 0, 'auto');
+  const checks = [
+    check(
+      'the move finished and was verified',
+      (moved?.steps ?? []).length > 0 &&
+        (moved?.steps ?? []).every((step) => step.state === 'done'),
+      `steps ${moved?.steps.map((step) => step.state).join('/') ?? 'none'}`,
+    ),
+  ];
+  if (stale) {
+    checks.push(
+      check(
+        'the verdict is ineffective and nothing is rolled back',
+        verdict?.verdict === 'ineffective' &&
+          moved?.action.state === 'ineffective' &&
+          rollback === undefined,
+        `${verdictText(moved?.action)}; rollback ${rollback ? rollback.action.state : 'none'}`,
+      ),
+      check(
+        'the source row is sustained at about the stale share of the moved slots requests',
+        verdict?.explanation === 'stale_slot_maps' &&
+          row?.sustained === true &&
+          Math.abs(row.movedPerSecond - movedRate) <= 0.1 * movedRate,
+        row
+          ? `${Math.round(row.movedPerSecond)} MOVED/s against ${Math.round(movedRate)} expected, ${(row.shareOfRequests * 100).toFixed(1)}% of the source requests`
+          : 'no redirect row for the source',
+      ),
+      check(
+        'the Auto gate holds the next move as stale_clients',
+        gate.blockers.some((each) => each.kind === 'stale_clients'),
+        `auto gate ${gate.blockers.map((each) => each.kind).join(', ') || 'allowed'}`,
+      ),
+    );
+  } else {
+    checks.push(
+      check(
+        'the verdict is pass, as without redirects',
+        verdict?.verdict === 'pass' && moved?.action.state === 'succeeded',
+        verdictText(moved?.action),
+      ),
+      check(
+        'no row is sustained and there is no explanation',
+        verdict?.explanation === undefined &&
+          (verdict?.redirects ?? []).every((each) => !each.sustained),
+        `explanation ${verdict?.explanation ?? 'none'}; ${row ? `${Math.round(row.movedPerSecond)} MOVED/s above its own rate` : 'no row'}`,
+      ),
+      check(
+        'the Auto gate does not hold the next move for stale clients',
+        !gate.blockers.some((each) => each.kind === 'stale_clients'),
+        `auto gate ${gate.blockers.map((each) => each.kind).join(', ') || 'allowed'}`,
+      ),
+    );
+  }
+  return result(
+    'B5c',
+    stale
+      ? `the B1 move with overhead; ${B5C_STALE_SHARE * 100}% of the moved slots' requests keep going to the source as MOVED`
+      : 'the same with clients that refresh after the first MOVED (a burst in the first 10 s)',
+    checks,
+  );
+}
+
 const B10_SHARDS = 8;
 
 export async function runB10(): Promise<ScenarioResult> {
@@ -908,6 +998,7 @@ export async function runRunnerScenarios(): Promise<ScenarioResult[]> {
   const results: ScenarioResult[] = [];
   for (const variant of Object.keys(B1_VARIANTS) as B1Variant[]) results.push(await runB1(variant));
   results.push(await runB5('worse'), await runB5('ineffective'));
+  results.push(await runB5c('stale'), await runB5c('refreshing'));
   for (const variant of Object.keys(B6_VARIANTS) as B6Variant[]) {
     results.push(await runB6(variant));
   }

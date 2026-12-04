@@ -259,6 +259,7 @@ export type PlacementBlockerKind =
   | 'cooldown'
   | 'no_return'
   | 'quarantined'
+  | 'stale_clients'
   | 'outside_window'
   | 'coverage'
   | 'incident_history'
@@ -377,6 +378,19 @@ export interface PlacementCarried {
   slotCpuNow: number | null;
 }
 
+export interface PlacementRedirectNode {
+  nodeId: string;
+  /** MOVED replies per second above the node's own rate before the move (median over the window). */
+  movedPerSecond: number;
+  beforePerSecond: number | null;
+  commandsPerSecond: number;
+  /** movedPerSecond / (movedPerSecond + commandsPerSecond). */
+  shareOfRequests: number;
+  lastThirdPerSecond: number;
+  /** Still at least the floor at the end of the window and not falling: the clients did not follow the move. */
+  sustained: boolean;
+}
+
 export interface PlacementVerdict {
   verdict: PlacementVerdictKind;
   projectedDrop: number;
@@ -388,6 +402,8 @@ export interface PlacementVerdict {
   carried: PlacementCarried[];
   reason?: 'no_samples' | 'cluster_moved' | 'node_unlisted';
   windowMinutes?: number;
+  redirects?: PlacementRedirectNode[];
+  explanation?: 'stale_slot_maps';
 }
 
 export interface PlacementGateDecision {
