@@ -12,7 +12,7 @@ import {
   HardDrive,
   AlertOctagon,
 } from 'lucide-react';
-import type { RebalanceExecutionBlocker } from '../../types/anomaly';
+import type { RebalanceExecutionBlocker, RebalanceRun } from '../../types/anomaly';
 
 export const shortShardId = (shardId: string) => shardId.substring(0, 8);
 
@@ -20,6 +20,20 @@ export const formatRatio = (value: number) => `${Number(value.toFixed(2))}x`;
 
 export const slotRangeLabels = (ranges: ReadonlyArray<readonly [number, number]>) =>
   ranges.map(([start, end]) => (start === end ? `${start}` : `${start}-${end}`));
+
+const RUNNING_POLL_MS = 5000;
+const IDLE_POLL_MS = 30000;
+
+export function runsPollMs(runs: readonly RebalanceRun[]): number {
+  return runs.some(
+    (run) =>
+      run.state === 'running' ||
+      run.state === 'rolling_back' ||
+      (run.state === 'succeeded' && !run.verdict && !run.outcome && !run.outcomeUnavailable),
+  )
+    ? RUNNING_POLL_MS
+    : IDLE_POLL_MS;
+}
 
 export const SEVERITY_CONFIG = {
   critical: {
@@ -192,3 +206,10 @@ export const PLACEMENT_INCONCLUSIVE: Record<
   node_unlisted: 'Could not be judged: a node of the move left the cluster.',
   cluster_moved: 'Could not be judged: the load of the shards outside the move changed.',
 };
+
+export function clockTime(at: number): string {
+  const date = new Date(at);
+  const time = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  if (date.toDateString() === new Date().toDateString()) return time;
+  return `${date.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${time}`;
+}

@@ -102,15 +102,15 @@ export function rollbackPlanOf(action: PlacementAction, steps: readonly Placemen
   };
 }
 
-export function movedBackOf(
-  rollback: PlacementAction,
+export function movedOf(
+  action: PlacementAction,
   steps: readonly PlacementStep[],
 ): PlacementAction {
-  const plan = rollback.plan as RebalancePlan | null;
-  if (!plan) return rollback;
+  const plan = action.plan as RebalancePlan | null;
+  if (!plan) return action;
   const done = new Set(steps.filter((step) => step.state === 'done').map((step) => step.index));
   return {
-    ...rollback,
+    ...action,
     plan: { ...plan, moves: plan.moves.filter((_, index) => done.has(index)) },
   };
 }

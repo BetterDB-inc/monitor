@@ -7,8 +7,8 @@ import type {
   PlacementMaintenanceWindow,
   PlacementSettings,
 } from '@betterdb/shared';
+import { placementLatencyLimitMs } from '@betterdb/shared';
 
-export const PLACEMENT_LATENCY_FLOOR_MS = 50;
 export const PLACEMENT_EPOCH_WINDOW_MS = 5 * 60_000;
 export const PLACEMENT_BUDGET_USED: PlacementBlocker = {
   kind: 'budget',
@@ -319,7 +319,7 @@ export function placementGate(
         raise('fork', scope, `${node.address} is saving to disk in a fork.`, node.id);
       }
       const ping = facts.pingP50Ms[node.id];
-      const limit = Math.max(PLACEMENT_LATENCY_FLOOR_MS, settings.abortLatencyMs);
+      const limit = placementLatencyLimitMs(settings);
       if (ping === null || ping === undefined) {
         if (!leaving) raise('unknown', scope, `${node.address} did not answer PING.`, node.id);
       } else if (ping > limit) {

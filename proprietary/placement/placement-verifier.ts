@@ -4,9 +4,8 @@ import type {
   PlacementVerdict,
   PlacementWorseNode,
 } from '@betterdb/shared';
+import { PLACEMENT_PING_TIMEOUT_MS, placementLatencyLimitMs } from '@betterdb/shared';
 import { median } from '../latency-regression/regression-detector';
-import { PLACEMENT_LATENCY_FLOOR_MS } from './placement-gate';
-import { PLACEMENT_GUARD_PING_TIMEOUT_MS } from './placement-guard';
 
 export const PLACEMENT_CLUSTER_MOVED_SHARE = 0.3;
 
@@ -67,7 +66,7 @@ function windowMedians(
       rtt.length === 0
         ? null
         : {
-            ms: median(rtt.map((value) => value ?? PLACEMENT_GUARD_PING_TIMEOUT_MS)),
+            ms: median(rtt.map((value) => value ?? PLACEMENT_PING_TIMEOUT_MS)),
             failed: failed * 2 > rtt.length,
           };
     const heard = observed.filter((sample) => node in sample.pingP50Ms).length;
@@ -204,7 +203,7 @@ export function verifyMove(input: VerifyMoveInput): PlacementVerdict {
     return { ...unjudged, reason: 'node_unlisted' };
   }
 
-  const pingLimit = Math.max(PLACEMENT_LATENCY_FLOOR_MS, settings.abortLatencyMs);
+  const pingLimit = placementLatencyLimitMs(settings);
   const pinged = pingWorse(window, pingBefore, inMove, pingLimit);
   const measuredPrimaries = primaries.filter((node) => node in window.nodeCpu);
   const medianMeasured = median(measuredPrimaries.map((node) => window.nodeCpu[node]));

@@ -100,6 +100,7 @@ class FakePort implements SlotMovePort {
   endedActions: string[] = [];
   outcomes: Array<{ id: string; state: string; rollback?: string }> = [];
   movedBack: PlacementAction[] = [];
+  announced: PlacementAction[] = [];
   pings = new Map<string, number | null | 'unlisted' | 'no_slot' | 'not_kept' | 'in_flight'>();
   pinged: string[] = [];
   kept: Array<Array<{ connectionId: string; nodeId: string }>> = [];
@@ -165,6 +166,7 @@ class FakePort implements SlotMovePort {
   async placementActionOutcome(action: PlacementAction, rollback?: PlacementAction) {
     const movedBack = rollback ?? (action.kind === 'rollback' ? action : null);
     if (movedBack) this.movedBack.push(movedBack);
+    this.announced.push(action);
     this.outcomes.push({
       id: action.id,
       state: action.state,
@@ -832,6 +834,27 @@ describe('PlacementRunner', () => {
 
     await expect(one.followOnPoll('seed-a', {})).resolves.toBeUndefined();
     expect(warnings.join('\n')).toContain('storage down');
+  });
+
+  it('sends nothing for a move whose connection was removed while it was stored', async () => {
+    const one = runner();
+    const create = store.createPlacementAction.bind(store);
+    store.createPlacementAction = async (action, steps) => {
+      const created = await create(action, steps);
+      port.knows = () => false;
+      await one.connectionRemoved('seed');
+      return created;
+    };
+
+    await expect(one.run('seed-a', 'src', confirmed(), ACTOR, POLICY)).resolves.toMatchObject({
+      status: 'refused',
+    });
+
+    expect(port.sends).toEqual([]);
+    expect((await store.getPlacementAction('action-1'))?.action).toMatchObject({
+      state: 'expired',
+      message: 'The connection was removed while this action was open.',
+    });
   });
 
   it('ends the open actions of a removed connection on a later tick when storage failed at removal', async () => {
@@ -2232,6 +2255,29 @@ describe('PlacementRunner', () => {
       expect(port.sends).toHaveLength(1);
     });
 
+    it('announces only the moves of the steps that moved once it verifies', async () => {
+      one.setGate(async () => ({
+        allowed: false,
+        blockers: [{ kind: 'budget', scope: 'cluster', message: 'Budget used.' } as never],
+        warnings: [],
+      }));
+      finishStep('t1', [[0, 9]]);
+      now += 10_000;
+      await one.followRuns('seed-a');
+      now += PLACEMENT_STEP_PAUSE_MS;
+      await one.tick();
+      now += PLACEMENT_STEP_BLOCKED_MS;
+      await one.tick();
+
+      now += 60 * MINUTE;
+      await one.tick();
+
+      expect(port.announced.map((action) => action.id)).toEqual(['action-1']);
+      expect(
+        (port.announced[0].plan as RebalancePlan).moves.map((move) => move.targetShardId),
+      ).toEqual(['t1']);
+    });
+
     it('moves the action to verifying after the last step and frees its nodes', async () => {
       finishStep('t1', [[0, 9]]);
       now += 10_000;
@@ -2425,43 +2471,28 @@ describe('PlacementRunner', () => {
         expect(port.cancels).toEqual(['src', 'src']);
       });
 
-      it('warns about skipped rounds on time when the wall clock steps back', async () => {
-        for (let second = 0; second < 12; second += 1) lagged.add(now + second * 1_000);
-
-        await guardFor(2);
-        wallShift = -60 * 60_000;
-        await guardFor(5);
-
-        expect(warnings.filter((each) => each.includes('skipped'))).toHaveLength(1);
-      });
-
-      it('keeps counted rounds that the wall clock brings closer apart when it steps back', async () => {
-        port.pings.set('t1', 200);
-        for (let second = 0; second < 12; second += 1) {
-          if (second % 3 !== 0) lagged.add(now + second * 1_000);
-        }
-
-        await guardFor(3);
-        wallShift = -60 * 60_000;
-        await guardFor(5);
-
-        expect(port.cancels).toEqual([]);
-        expect(warnings.filter((each) => each.includes('skipped'))).toHaveLength(1);
-      });
-
-      it('sends no PING in a round that started late', async () => {
+      it('PINGs in a round whose timer fired late', async () => {
         await guardFor(1);
         const before = port.pinged.length;
         lagged.add(now);
 
         await guardFor(1);
 
-        expect(port.pinged).toHaveLength(before);
+        expect(port.pinged.length).toBeGreaterThan(before);
       });
 
-      it('does not count a round with event-loop lag over 100 ms as slow', async () => {
+      it('counts a slow reply in a round whose timer fired late', async () => {
         port.pings.set('t1', 200);
-        for (let second = 0; second < 8; second += 1) lagged.add(now + second * 1_000);
+        for (let second = 0; second < 8; second += 1) delays.push(150, 0);
+
+        await guardFor(6);
+
+        expect(port.cancels).toEqual(['src']);
+      });
+
+      it('does not count a reply as slow when the event-loop lag could explain it', async () => {
+        port.pings.set('t1', 200);
+        for (let second = 0; second < 8; second += 1) delays.push(0, 150);
 
         await guardFor(8);
 
@@ -2469,51 +2500,44 @@ describe('PlacementRunner', () => {
         expect(port.tripped).toEqual([]);
       });
 
-      it('warns once when event-loop lag keeps the guard skipping rounds for 5 seconds', async () => {
-        for (let second = 0; second < 12; second += 1) lagged.add(now + second * 1_000);
+      it('trips on a node that stays over its threshold after the lag on a busy monitor', async () => {
+        port.pings.set('t1', 200);
+        for (let second = 0; second < 8; second += 1) delays.push(30, 30);
 
-        await guardFor(5);
+        await guardFor(6);
+
+        expect(port.cancels).toEqual(['src']);
         expect(warnings.join('\n')).not.toContain('skipped');
-        await guardFor(7);
-
-        expect(warnings.filter((each) => each.includes('skipped'))).toEqual([
-          'The placement guard skipped its PING rounds for 5 seconds: the event loop was held up by more than 100 ms.',
-        ]);
       });
 
-      it('drops a round whose timer fired late', async () => {
-        port.pings.set('t1', 200);
-        for (let second = 0; second < 8; second += 1) delays.push(150, 0);
+      it('trips on a node that times out however much the event loop lagged', async () => {
+        port.pings.set('t1', null);
+        for (let second = 0; second < 8; second += 1) delays.push(150, 150);
 
-        await guardFor(8);
+        await guardFor(6);
 
-        expect(port.cancels).toEqual([]);
+        expect(port.cancels).toEqual(['src']);
       });
 
-      it('drops a round whose PINGs were out while the event loop was held up', async () => {
+      it('counts a round whose lag is small', async () => {
         port.pings.set('t1', 200);
-        for (let second = 0; second < 8; second += 1) delays.push(0, 150);
+        for (let second = 0; second < 8; second += 1) delays.push(20, 20);
 
-        await guardFor(8);
+        await guardFor(6);
 
-        expect(port.cancels).toEqual([]);
+        expect(port.cancels).toEqual(['src']);
       });
 
-      it('warns when lag leaves its counted rounds too far apart to trip on', async () => {
-        port.pings.set('t1', 200);
-        for (let second = 0; second < 12; second += 1) {
-          if (second % 3 !== 0) lagged.add(now + second * 1_000);
-        }
+      it('never counts a reply as in time by taking the lag off it', async () => {
+        port.pings.set('t1', 70);
+        for (let second = 0; second < 12; second += 1) delays.push(0, second % 2 === 0 ? 0 : 24);
 
         await guardFor(12);
 
-        expect(port.cancels).toEqual([]);
-        expect(warnings.filter((each) => each.includes('skipped'))).toEqual([
-          'The placement guard skipped its PING rounds for 5 seconds: the event loop was held up by more than 100 ms.',
-        ]);
+        expect(port.cancels).toEqual(['src']);
       });
 
-      it('does not count a round with event-loop lag over 100 ms as in time either', async () => {
+      it('counts a fast reply as in time even when the event loop lagged', async () => {
         port.pings.set('t1', 200);
         await guardFor(3);
         port.pings.set('t1', 1);
@@ -2522,6 +2546,84 @@ describe('PlacementRunner', () => {
         port.pings.set('t1', 200);
 
         await guardFor(3);
+        expect(port.cancels).toEqual([]);
+        await guardFor(3);
+
+        expect(port.cancels).toEqual(['src']);
+      });
+
+      it('does not take a stall after the PING replies off their times', async () => {
+        let stalled = false;
+        one.setGate(
+          async () => ({ allowed: true, blockers: [], warnings: [] }),
+          async () => {
+            await new Promise((resolve) => setTimeout(resolve, 5));
+            stalled = true;
+            return storedPolicy({});
+          },
+        );
+        loopDelay = (reader) => {
+          if (reader !== 'guard') return undefined;
+          const lag = stalled ? 20 : 0;
+          stalled = false;
+          return lag;
+        };
+        port.pings.set('t1', 60);
+
+        await guardFor(8);
+
+        expect(port.cancels).toEqual(['src']);
+      });
+
+
+      it('does not take a stall that begins after the PING replies off their times', async () => {
+        let replied = 0;
+        loopDelay = (reader) => {
+          if (reader !== 'guard' || port.pinged.length === replied) return undefined;
+          replied = port.pinged.length;
+          now += 20;
+          return 20;
+        };
+        port.pings.set('t1', 60);
+
+        await guardFor(8);
+
+        expect(port.cancels).toEqual(['src']);
+      });
+
+
+      it('takes off a reply only the lag that came before it', async () => {
+        const ping = port.pingNode.bind(port);
+        port.pingNode = async (connectionId: string, nodeId: string) => {
+          if (nodeId === 'src') {
+            await new Promise((resolve) => setImmediate(resolve));
+            now += 20;
+          }
+          return ping(connectionId, nodeId);
+        };
+        let replied = 0;
+        loopDelay = (reader) => {
+          if (reader !== 'guard' || port.pinged.length === replied) return undefined;
+          replied = port.pinged.length;
+          return 20;
+        };
+        port.pings.set('t1', 60);
+
+        await guardFor(8);
+
+        expect(port.cancels).toEqual(['src']);
+      });
+
+
+      it('decides a lagged reply on the threshold the policy has now', async () => {
+        one.setGate(
+          async () => ({ allowed: true, blockers: [], warnings: [] }),
+          async () => storedPolicy({ abortLatencyMs: 150 }),
+        );
+        port.pings.set('t1', 400);
+        for (let second = 0; second < 8; second += 1) delays.push(60, 60);
+
+        await guardFor(7);
 
         expect(port.cancels).toEqual(['src']);
       });
@@ -4951,7 +5053,7 @@ describe('PlacementRunner', () => {
       await one.followRuns('seed-a');
     };
 
-    it('drops a verify PING round in which the event loop lagged after the PINGs', async () => {
+    it('leaves out a verify reply that the event-loop lag could explain', async () => {
       await start();
       ownedBySrc([[20, 100]]);
       port.pings.set('t1', 80);
@@ -4967,6 +5069,102 @@ describe('PlacementRunner', () => {
 
       expect(port.pinged).toContain('t1');
       expect((await stored()).state).toBe('succeeded');
+    });
+
+    it('leaves out a verify reply that the lag could bring under the PING limit', async () => {
+      await start();
+      ownedBySrc([[20, 100]]);
+      port.pings.set('t1', 80);
+      let seen = port.pinged.length;
+      loopDelay = (reader) => {
+        if (reader !== 'verify') return undefined;
+        const lag = port.pinged.length > seen ? 30 : 0;
+        seen = port.pinged.length;
+        return lag;
+      };
+
+      await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+      expect(port.pinged).toContain('t1');
+      expect((await stored()).state).toBe('succeeded');
+    });
+
+    it('counts a verify reply that stays over the PING limit after the lag', async () => {
+      await start();
+      ownedBySrc([[20, 100]]);
+      port.pings.set('t1', 80);
+      let seen = port.pinged.length;
+      loopDelay = (reader) => {
+        if (reader !== 'verify') return undefined;
+        const lag = port.pinged.length > seen ? 20 : 0;
+        seen = port.pinged.length;
+        return lag;
+      };
+
+      await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+      expect((await stored()).state).toBe('rolling_back');
+    });
+
+    it('never lowers the verify PING median by taking the lag off a reply', async () => {
+      await start();
+      ownedBySrc([[20, 100]]);
+      port.pings.set('t1', 70);
+      let seen = port.pinged.length;
+      let rounds = 0;
+      loopDelay = (reader) => {
+        if (reader !== 'verify') return undefined;
+        if (port.pinged.length === seen) return 0;
+        seen = port.pinged.length;
+        rounds += 1;
+        return rounds % 3 === 0 ? 0 : 24;
+      };
+
+      await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+      expect((await stored()).state).toBe('rolling_back');
+    });
+    it('does not take a stall that begins after the verify PING replies off their times', async () => {
+      await start();
+      ownedBySrc([[20, 100]]);
+      port.pings.set('t1', 60);
+      let seen = port.pinged.length;
+      loopDelay = (reader) => {
+        if (reader !== 'verify') return undefined;
+        const lag = port.pinged.length > seen ? 20 : 0;
+        seen = port.pinged.length;
+        now += lag;
+        return lag;
+      };
+
+      await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+      expect((await stored()).state).toBe('rolling_back');
+    });
+
+    it('takes off a verify reply only the lag that came before it', async () => {
+      await start();
+      ownedBySrc([[20, 100]]);
+      port.pings.set('t1', 60);
+      const ping = port.pingNode.bind(port);
+      port.pingNode = async (connectionId: string, nodeId: string) => {
+        if (nodeId === 'src') {
+          await new Promise((resolve) => setImmediate(resolve));
+          now += 20;
+        }
+        return ping(connectionId, nodeId);
+      };
+      let seen = port.pinged.length;
+      loopDelay = (reader) => {
+        if (reader !== 'verify') return undefined;
+        const lag = port.pinged.length > seen ? 20 : 0;
+        seen = port.pinged.length;
+        return lag;
+      };
+
+      await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+      expect((await stored()).state).toBe('rolling_back');
     });
 
     it('counts a verify PING round when the event loop lagged only before the PINGs', async () => {
@@ -5586,6 +5784,39 @@ describe('PlacementRunner', () => {
         expect((await rollback()).action.state).toBe('running');
       });
 
+      it('names no finished rollback when its move has not caught up with its end', async () => {
+        await verifyWorse();
+        await store.transitionPlacementAction('action-2', ['running'], { state: 'rolled_back' });
+        const transition = store.transitionPlacementAction.bind(store);
+        jest.spyOn(store, 'transitionPlacementAction').mockImplementation(async (...args) => {
+          if (args[0] === 'action-1' && args[1].includes('rolling_back')) return null;
+          return transition(...args);
+        });
+
+        const answer = await one.cancelAction('action-1', ACTOR);
+
+        expect(answer).not.toMatchObject({ rollbackActionId: 'action-2' });
+        expect(answer).toEqual({ status: 'not_running' });
+        expect((await stored()).state).toBe('rolling_back');
+      });
+
+      it('names no rollback in the refusal while the rollback is not stored yet', async () => {
+        const read = port.readSlotMoves.bind(port);
+        port.readSlotMoves = async (connectionId?: string) => {
+          if ((await store.getPlacementAction('action-1'))?.action.state === 'rolling_back') {
+            throw new Error('cluster unreachable');
+          }
+          return read(connectionId);
+        };
+        await verifyWorse();
+        expect(await store.getPlacementAction('action-2')).toBeNull();
+
+        await expect(one.cancelAction('action-1', ACTOR)).resolves.toEqual({
+          status: 'rolling_back',
+          rollbackActionId: null,
+        });
+      });
+
       it('shows a move that is rolling back as rolling_back on the runs card', async () => {
         await verifyWorse();
 
@@ -5644,6 +5875,28 @@ describe('PlacementRunner', () => {
         expect(debugs).toEqual([]);
       });
 
+      it('ends a rollback still waiting on the safety checks as failed when the connection is removed', async () => {
+        await start();
+        ownedBySrc([[20, 100]]);
+        port.pings.set('t1', 80);
+        one.setGate(async () => SLOW_GATE);
+        await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+        expect((await rollback()).action.state).toBe('approved');
+        port.outcomes = [];
+
+        await one.connectionRemoved('seed');
+
+        expect((await rollback()).action).toMatchObject({
+          state: 'rollback_failed',
+          message: 'The connection was removed while this action was open.',
+        });
+        expect((await stored()).state).toBe('rollback_failed');
+        expect(port.outcomes).toEqual([
+          { id: 'action-2', state: 'rollback_failed' },
+          { id: 'action-1', state: 'rollback_failed', rollback: 'action-2' },
+        ]);
+      });
+
       it('stores a rollback that moved nothing when the connection is removed before it was stored', async () => {
         const create = store.createPlacementAction.bind(store);
         jest.spyOn(store, 'createPlacementAction').mockImplementation(async (action, steps) => {
@@ -5700,13 +5953,61 @@ describe('PlacementRunner', () => {
           await runFor(PLACEMENT_STEP_BLOCKED_MS + MINUTE, null);
           expect((await stored()).state).toBe('rollback_blocked');
           one.setGate(async () => ({ allowed: true, blockers: [], warnings: [] }));
-          const create = store.createPlacementAction.bind(store);
-          store.createPlacementAction = async (action, steps) => {
-            const created = await create(action, steps);
-            if (action.kind === 'rollback') await change();
-            return created;
+          const create = store.createPlacementRollback.bind(store);
+          store.createPlacementRollback = async (action, steps, link) => {
+            await change();
+            return create(action, steps, link);
           };
         };
+
+        it('reads the linked rollback of a run once to list the runs', async () => {
+          await retried();
+          const linked = (await stored()).rolledBackBy;
+          jest
+            .spyOn(one as unknown as { follow: () => Promise<undefined> }, 'follow')
+            .mockResolvedValue(undefined);
+          const reads = jest.spyOn(store, 'getPlacementAction');
+
+          await one.followRuns('seed-a');
+
+          expect(reads.mock.calls.filter(([id]) => id === linked)).toHaveLength(1);
+        });
+
+        it('shows the newer retry when one is linked while the ended one is settled', async () => {
+          await retried();
+          const ended = (await stored()).rolledBackBy!;
+          const first = (await store.getPlacementAction(ended))!;
+          await store.transitionPlacementAction(ended, ['running'], { state: 'rolled_back' });
+          jest
+            .spyOn(one as unknown as { follow: () => Promise<undefined> }, 'follow')
+            .mockResolvedValue(undefined);
+          const transition = store.transitionPlacementAction.bind(store);
+          jest.spyOn(store, 'transitionPlacementAction').mockImplementation(async (...args) => {
+            if (args[0] === 'action-1' && args[3]?.rolledBackBy === ended) {
+              await store.createPlacementAction(
+                { ...first.action, id: 'action-9', state: 'approved', startedAt: null },
+                [],
+              );
+              await transition('action-1', ['rollback_blocked'], {
+                state: 'rollback_blocked',
+                rolledBackBy: 'action-9',
+              });
+            }
+            return transition(...args);
+          });
+
+          const [run] = await one.followRuns('seed-a');
+
+          expect(run).toMatchObject({ state: 'rolling_back', rollback: 'running' });
+        });
+
+        it('shows a retried rollback as running on the run, not as blocked', async () => {
+          await retried();
+
+          const [run] = await one.followRuns('seed-a');
+
+          expect(run).toMatchObject({ state: 'rolling_back', rollback: 'running' });
+        });
 
         it('links the original to its new rollback when the older one ended it meanwhile', async () => {
           await blockedThenCreating(() =>
@@ -5728,7 +6029,7 @@ describe('PlacementRunner', () => {
           expect((await stored()).state).toBe('rolled_back');
         });
 
-        it('sends no rollback of an original another rollback took meanwhile', async () => {
+        it('stores no rollback of an original another rollback took meanwhile', async () => {
           await blockedThenCreating(() =>
             store.transitionPlacementAction('action-1', ['rollback_blocked'], {
               state: 'rollback_blocked',
@@ -5743,9 +6044,7 @@ describe('PlacementRunner', () => {
           });
 
           expect(port.sends.length).toBe(sent);
-          expect((await store.getPlacementAction('action-3'))?.action.state).toBe(
-            'rollback_failed',
-          );
+          expect(await store.getPlacementAction('action-3')).toBeNull();
           expect(await stored()).toMatchObject({
             state: 'rollback_blocked',
             rolledBackBy: 'action-9',
@@ -5834,18 +6133,15 @@ describe('PlacementRunner', () => {
         ownedBySrc([[20, 100]]);
       };
 
-      it('sends no rollback when another monitor linked one first', async () => {
+      it('stores no rollback when another monitor linked one first', async () => {
         await passed();
-        const create = store.createPlacementAction.bind(store);
-        store.createPlacementAction = async (action, steps) => {
-          const created = await create(action, steps);
-          if (action.kind === 'rollback') {
-            await store.transitionPlacementAction('action-1', ['succeeded'], {
-              state: 'succeeded',
-              rolledBackBy: 'action-9',
-            });
-          }
-          return created;
+        const create = store.createPlacementRollback.bind(store);
+        store.createPlacementRollback = async (action, steps, link) => {
+          await store.transitionPlacementAction('action-1', ['succeeded'], {
+            state: 'succeeded',
+            rolledBackBy: 'action-9',
+          });
+          return create(action, steps, link);
         };
         const sent = port.sends.length;
         const announced = port.outcomes.length;
@@ -5857,35 +6153,55 @@ describe('PlacementRunner', () => {
 
         expect(port.sends.length).toBe(sent);
         expect(port.outcomes.length).toBe(announced);
-        expect((await rollback()).action).toMatchObject({
-          state: 'rollback_failed',
-          message: 'Another rollback of this move started first, so nothing was moved back.',
-        });
+        expect(await store.getPlacementAction('action-2')).toBeNull();
         expect(await stored()).toMatchObject({ state: 'succeeded', rolledBackBy: 'action-9' });
       });
 
-      it('ends the stored rollback quietly when linking it to its move throws', async () => {
+      it('sends nothing for a rollback by hand whose connection was removed while it was stored', async () => {
         await passed();
-        const transition = store.transitionPlacementAction.bind(store);
-        jest.spyOn(store, 'transitionPlacementAction').mockImplementation(async (...args) => {
-          if (args[0] === 'action-1' && args[2].rolledBackBy === 'action-2') {
-            throw new Error('storage is gone');
-          }
-          return transition(...args);
+        const create = store.createPlacementRollback.bind(store);
+        store.createPlacementRollback = async (action, steps, link) => {
+          const created = await create(action, steps, link);
+          port.knows = () => false;
+          await one.connectionRemoved('seed');
+          return created;
+        };
+        const sent = port.sends.length;
+
+        await expect(one.rollbackAction('action-1', ACTOR, 'ui')).resolves.toMatchObject({
+          status: 'refused',
         });
+
+        expect(port.sends.length).toBe(sent);
+        expect(await stored()).toMatchObject({ rolledBackBy: 'action-2' });
+        expect((await rollback()).action).toMatchObject({
+          state: 'rollback_failed',
+          message: 'The connection was removed while this action was open.',
+        });
+        await one.tick();
+        expect(port.sends.length).toBe(sent);
+        expect((await rollback()).action.state).toBe('rollback_failed');
+      });
+
+      it('stores no rollback and links nothing when storing it throws', async () => {
+        await passed();
+        jest
+          .spyOn(store, 'createPlacementRollback')
+          .mockRejectedValueOnce(new Error('storage is gone'));
         const sent = port.sends.length;
         const announced = port.outcomes.length;
 
         await expect(one.rollbackAction('action-1', ACTOR, 'ui')).rejects.toThrow('storage is gone');
 
         expect(port.sends.length).toBe(sent);
-        expect(port.outcomes.length).toBe(announced);
-        expect((await rollback()).action.state).toBe('rollback_failed');
-        expect((await rollback()).steps.every((step) => step.state === 'cancelled')).toBe(true);
+        expect(await store.getPlacementAction('action-2')).toBeNull();
         now += PLACEMENT_STEP_BLOCKED_MS + MINUTE;
         await one.tick();
         expect(port.outcomes.length).toBe(announced);
         expect(await stored()).toMatchObject({ state: 'succeeded', rolledBackBy: null });
+        await expect(one.rollbackAction('action-1', ACTOR, 'ui')).resolves.toMatchObject({
+          status: 'started',
+        });
       });
 
       it('sends the rollback approved by the admin and links it from the original', async () => {
@@ -5924,6 +6240,138 @@ describe('PlacementRunner', () => {
         expect((await rollback()).action.state).toBe('rolled_back');
         expect((await stored()).state).toBe('succeeded');
         expect(one.actionOpen('seed-a')).toBe(false);
+      });
+
+      it('shows the rollback by hand on the run while it runs and once it is done', async () => {
+        await passed();
+        await one.rollbackAction('action-1', ACTOR, 'ui');
+
+        const [moving] = await one.followRuns('seed-a');
+        expect(moving).toMatchObject({ state: 'rolling_back', rollback: 'running', verdict: 'pass' });
+
+        await finishRollback();
+
+        const [done] = await one.followRuns('seed-a');
+        expect(done).toMatchObject({ state: 'succeeded', rollback: 'done', verdict: 'pass' });
+      });
+
+      it('shows a rollback by hand made over an hour after the move until an hour after it ends', async () => {
+        const wall = jest.spyOn(Date, 'now').mockImplementation(() => now);
+        try {
+          await passed();
+          now += 2 * 60 * MINUTE;
+          expect(await one.followRuns('seed-a')).toEqual([]);
+          await one.rollbackAction('action-1', ACTOR, 'ui');
+
+          const [moving] = await one.followRuns('seed-a');
+          expect(moving).toMatchObject({ state: 'rolling_back', rollback: 'running' });
+
+          await finishRollback();
+
+          const [done] = await one.followRuns('seed-a');
+          expect(done).toMatchObject({ state: 'succeeded', rollback: 'done', verdict: 'pass' });
+          now += 59 * MINUTE;
+          expect(await one.followRuns('seed-a')).toHaveLength(1);
+          now += 2 * MINUTE;
+          expect(await one.followRuns('seed-a')).toEqual([]);
+        } finally {
+          wall.mockRestore();
+        }
+      });
+
+      it('shows a rollback by hand of a move that more than 100 later runs pushed down the list', async () => {
+        const wall = jest.spyOn(Date, 'now').mockImplementation(() => now);
+        try {
+          await passed();
+          const move = await stored();
+          for (let index = 0; index < 100; index += 1) {
+            const at = now + index + 1;
+            await store.createPlacementAction(
+              {
+                ...move,
+                id: `later-${index}`,
+                state: 'failed',
+                createdAt: at,
+                startedAt: at,
+                endedAt: at,
+                verifiedAt: null,
+              },
+              [],
+            );
+          }
+          now += 2 * 60 * MINUTE;
+          await one.rollbackAction('action-1', ACTOR, 'ui');
+
+          const runs = await one.followRuns('seed-a');
+
+          expect(runs).toHaveLength(1);
+          expect(runs[0]).toMatchObject({ state: 'rolling_back', rollback: 'running' });
+        } finally {
+          wall.mockRestore();
+        }
+      });
+
+      it('reads no rollback of a run that is too old to show', async () => {
+        const wall = jest.spyOn(Date, 'now').mockImplementation(() => now);
+        try {
+          await passed();
+          await one.rollbackAction('action-1', ACTOR, 'ui');
+          await finishRollback();
+          now += 2 * 60 * MINUTE;
+          const reads = jest.spyOn(store, 'getPlacementAction');
+
+          expect(await one.followRuns('seed-a')).toEqual([]);
+
+          expect(reads.mock.calls.filter(([id]) => id === 'action-2')).toEqual([]);
+        } finally {
+          wall.mockRestore();
+        }
+      });
+
+      it('refuses to cancel a move whose rollback by hand is running and leaves the rollback running', async () => {
+        await passed();
+        await one.rollbackAction('action-1', ACTOR, 'ui');
+        const cancels = port.cancels.length;
+
+        await expect(one.cancelAction('action-1', ACTOR)).resolves.toEqual({
+          status: 'rolling_back',
+          rollbackActionId: 'action-2',
+        });
+        await expect(one.cancelSource('seed-a', 'src', ACTOR)).resolves.toEqual({
+          status: 'rolling_back',
+          rollbackActionId: 'action-2',
+        });
+
+        expect((await rollback()).action.state).toBe('running');
+        expect(port.cancels.length).toBe(cancels);
+      });
+
+      it('reads no move to cancel by source when the open rollback is of another shard', async () => {
+        await passed();
+        await one.rollbackAction('action-1', ACTOR, 'ui');
+        const two = runner(port, 'monitor-2');
+        const reads = jest.spyOn(store, 'getPlacementAction');
+
+        await expect(two.cancelSource('seed-a', 't1', ACTOR)).resolves.toEqual({
+          status: 'not_running',
+        });
+
+        expect(reads.mock.calls.filter(([id]) => id === 'action-1')).toEqual([]);
+      });
+
+      it('refuses to cancel by source on another monitor while a rollback by hand is running', async () => {
+        await passed();
+        await one.rollbackAction('action-1', ACTOR, 'ui');
+        const two = runner(port, 'monitor-2');
+        const cancels = port.cancels.length;
+
+        await expect(two.cancelSource('seed-a', 'src', ACTOR)).resolves.toEqual({
+          status: 'rolling_back',
+          rollbackActionId: 'action-2',
+        });
+
+        expect((await rollback()).action.state).toBe('running');
+        expect(port.cancels.length).toBe(cancels);
       });
 
       it('refuses when a range moved off its target since', async () => {

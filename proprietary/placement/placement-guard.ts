@@ -1,16 +1,14 @@
 import type { PlacementAction, PlacementSettings, PlacementStep } from '@betterdb/shared';
-import { PLACEMENT_LATENCY_FLOOR_MS } from './placement-gate';
+import { PLACEMENT_PING_TIMEOUT_MS, placementLatencyLimitMs } from '@betterdb/shared';
 import type { PlacementNodeFacts } from './placement-facts';
 import { median } from '../latency-regression/regression-detector';
 
 export const PLACEMENT_GUARD_PING_MS = 1_000;
-export const PLACEMENT_GUARD_PING_TIMEOUT_MS = 900;
 export const PLACEMENT_GUARD_TRIP_MS = 5_000;
 export const PLACEMENT_GUARD_BASELINE_FACTOR = 3;
 export const PLACEMENT_GUARD_RETRY_MAX_MS = 60_000;
 export const PLACEMENT_GUARD_MAX_GAP_MS = 2_500;
 export const PLACEMENT_GUARD_BLIND_LOG_MS = 60_000;
-export const PLACEMENT_GUARD_LOOP_DELAY_MS = 100;
 export const PLACEMENT_GUARD_BASELINE_ROUNDS = 3;
 
 const KEPT_MS = 2 * PLACEMENT_GUARD_TRIP_MS;
@@ -38,10 +36,9 @@ export function guardThresholdMs(
 ): number {
   return Math.round(
     Math.min(
-      PLACEMENT_GUARD_PING_TIMEOUT_MS,
+      PLACEMENT_PING_TIMEOUT_MS,
       Math.max(
-        PLACEMENT_LATENCY_FLOOR_MS,
-        settings.abortLatencyMs,
+        placementLatencyLimitMs(settings),
         PLACEMENT_GUARD_BASELINE_FACTOR * (baselineP50Ms ?? 0),
       ),
     ),

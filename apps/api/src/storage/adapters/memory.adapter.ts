@@ -155,6 +155,7 @@ import type {
   KvCacheSampleQuery,
   KvCacheSampleTotals,
   PlacementActionExpect,
+  PlacementRollbackLink,
 } from '../../common/interfaces/storage-port.interface';
 import type {
   ReadinessBand,
@@ -1605,6 +1606,10 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     action: PlacementAction,
     steps: PlacementStep[],
   ): Promise<PlacementAction> {
+    return this.insertPlacementAction(action, steps);
+  }
+
+  private insertPlacementAction(action: PlacementAction, steps: PlacementStep[]): PlacementAction {
     if (this.placementActions.has(action.id)) {
       throw new Error(`Placement action ${action.id} already exists`);
     }
@@ -1616,6 +1621,28 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       structuredClone(steps).sort((a, b) => a.index - b.index),
     );
     return structuredClone(stored);
+  }
+
+  async createPlacementRollback(
+    rollback: PlacementAction,
+    steps: PlacementStep[],
+    link: PlacementRollbackLink,
+  ): Promise<{ rollback: PlacementAction; original: PlacementAction } | null> {
+    if (rollback.rollbackOf === null) {
+      throw new Error(`Placement rollback ${rollback.id} rolls back no action`);
+    }
+    const current = this.placementActions.get(rollback.rollbackOf);
+    if (
+      !current ||
+      !link.from.includes(current.state) ||
+      current.rolledBackBy !== link.rolledBackBy
+    ) {
+      return null;
+    }
+    const created = this.insertPlacementAction(rollback, steps);
+    const original = { ...current, rolledBackBy: rollback.id };
+    this.placementActions.set(original.id, original);
+    return { rollback: created, original: structuredClone(original) };
   }
 
   async createPlacementActionIfNoneOpen(
@@ -1656,6 +1683,9 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
           (!params.startedOnly || action.startedAt !== null) &&
           (params.verifiedFrom === undefined ||
             (action.verifiedAt !== null && action.verifiedAt >= params.verifiedFrom)) &&
+          (params.openOrEndedFrom === undefined ||
+            action.endedAt === null ||
+            action.endedAt >= params.openOrEndedFrom) &&
           (params.from === undefined || action.createdAt >= params.from) &&
           (params.to === undefined || action.createdAt <= params.to) &&
           (!after ||

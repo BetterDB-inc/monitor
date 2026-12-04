@@ -14,7 +14,9 @@ import type {
 import {
   PLACEMENT_INCONCLUSIVE,
   REBALANCE_BLOCKED,
+  clockTime,
   formatRatio,
+  runsPollMs,
   slotRangeLabels,
   shortShardId,
 } from './anomaly-display';
@@ -30,9 +32,6 @@ import {
   DialogTitle,
 } from '../ui/dialog';
 
-const RUNNING_POLL_MS = 5000;
-const IDLE_POLL_MS = 30000;
-
 const RUN_STATE: Record<RebalanceRunState, string> = {
   running: 'Running',
   rolling_back: 'Rolling back',
@@ -41,6 +40,16 @@ const RUN_STATE: Record<RebalanceRunState, string> = {
   cancelled: 'Cancelled',
   unknown: 'Unknown',
 };
+
+const ROLLBACK_BADGE: Record<NonNullable<RebalanceRun['rollback']>, string> = {
+  running: 'Rolling back',
+  done: 'Rolled back',
+  failed: 'Rollback failed',
+  blocked: 'Rollback blocked',
+};
+
+const badgeOf = (run: RebalanceRun) =>
+  run.rollback ? ROLLBACK_BADGE[run.rollback] : RUN_STATE[run.state];
 
 const JOB_STATE: Record<RebalanceJobState, string> = {
   planned: 'waiting for the step before it to finish',
@@ -186,15 +195,7 @@ export function RebalanceRuns({ connectionId }: Props) {
   const canMutate = useCanMutate();
   const { data: runs, error } = usePolling<RebalanceRun[]>({
     fetcher: () => metricsApi.getRebalanceRuns(),
-    interval: (data) =>
-      data?.some(
-        (run) =>
-          run.state === 'running' ||
-          run.state === 'rolling_back' ||
-          (run.state === 'succeeded' && !run.outcome && !run.outcomeUnavailable),
-      )
-        ? RUNNING_POLL_MS
-        : IDLE_POLL_MS,
+    interval: (data) => runsPollMs(data ?? []),
     enabled: !!connectionId,
     queryKey: ['slot-rebalance-runs', connectionId],
   });
@@ -219,14 +220,14 @@ export function RebalanceRuns({ connectionId }: Props) {
                     run.state === 'running' || run.state === 'rolling_back' ? 'default' : 'secondary'
                   }
                 >
-                  {RUN_STATE[run.state]}
+                  {badgeOf(run)}
                 </Badge>
               </CardTitle>
             </CardHeader>
             <CardContent className="space-y-2 text-sm">
               <p className="text-muted-foreground">
                 Started from BetterDB by {run.startedBy.email ?? 'an admin'} at{' '}
-                {new Date(run.startedAt).toLocaleTimeString()}.
+                {clockTime(run.startedAt)}.
               </p>
               <ul className="list-disc pl-5">
                 {run.jobs.map((job) => (

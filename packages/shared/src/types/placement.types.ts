@@ -52,6 +52,14 @@ export const DEFAULT_PLACEMENT_SETTINGS: Readonly<PlacementSettings> = Object.fr
   autoRollback: true,
 });
 
+export const PLACEMENT_LATENCY_FLOOR_MS = 50;
+
+export const PLACEMENT_PING_TIMEOUT_MS = 900;
+
+export function placementLatencyLimitMs(settings: Pick<PlacementSettings, 'abortLatencyMs'>): number {
+  return Math.max(PLACEMENT_LATENCY_FLOOR_MS, settings.abortLatencyMs);
+}
+
 export const PLACEMENT_RESOLVE_RATIO_CAP = 1.5;
 
 export const PLACEMENT_NODE_CPU_KEEP_MS = 60 * 60_000;
@@ -429,6 +437,7 @@ export interface PlacementActionListParams {
   states?: PlacementActionState[];
   startedOnly?: boolean;
   verifiedFrom?: number;
+  openOrEndedFrom?: number;
   from?: number;
   to?: number;
   cursor?: string;

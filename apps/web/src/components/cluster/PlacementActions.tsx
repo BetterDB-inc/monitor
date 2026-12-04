@@ -1,7 +1,9 @@
 import { useState } from 'react';
 import {
+  PLACEMENT_PING_TIMEOUT_MS,
   PLACEMENT_PROPOSAL_ENDED,
   PLACEMENT_PROPOSAL_TTL_MS,
+  placementLatencyLimitMs,
   placementRollbackRefusal,
   placementVerdictOf,
 } from '@betterdb/shared';
@@ -29,7 +31,12 @@ import type { RebalancePlan } from '../../types/anomaly';
 import type { DiscoveredNode } from '../../types/cluster';
 import { describeMove, describeWarning } from '../anomalies/RebalanceSuggestion';
 import { refusalOf } from '../anomalies/placement-refusal';
-import { PLACEMENT_INCONCLUSIVE, formatRatio, slotRangeLabels } from '../anomalies/anomaly-display';
+import {
+  PLACEMENT_INCONCLUSIVE,
+  clockTime,
+  formatRatio,
+  slotRangeLabels,
+} from '../anomalies/anomaly-display';
 import { Button } from '../ui/button';
 import {
   Dialog,
@@ -61,13 +68,6 @@ const REFUSED: Record<string, string> = {
   too_old: 'It ended more than 24 hours ago.',
   state: 'It was rolled back already, or it is not a move that can be rolled back.',
 };
-
-export function clockTime(at: number): string {
-  const date = new Date(at);
-  const time = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  if (date.toDateString() === new Date().toDateString()) return time;
-  return `${date.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${time}`;
-}
 
 function refusal(err: unknown): string {
   return refusalOf(err, REFUSED).message;
@@ -214,13 +214,16 @@ function windowText(window: PlacementMaintenanceWindow): string {
   return `${days} from ${window.start} UTC for ${window.durationMinutes} minutes`;
 }
 
-const PING_TIMEOUT_MS = 900;
-
 function latencyRule(abortLatencyMs: number): string {
   const rule = 'Waits or stops while a source or target node answers PING slower than';
-  return abortLatencyMs > PING_TIMEOUT_MS
-    ? `${rule} ${PING_TIMEOUT_MS} ms: abortLatencyMs is ${abortLatencyMs} ms, but a PING times out after ${PING_TIMEOUT_MS} ms.`
-    : `${rule} ${abortLatencyMs} ms.`;
+  const limit = placementLatencyLimitMs({ abortLatencyMs });
+  if (limit > PLACEMENT_PING_TIMEOUT_MS) {
+    return `${rule} ${PLACEMENT_PING_TIMEOUT_MS} ms: abortLatencyMs is ${abortLatencyMs} ms, but a PING times out after ${PLACEMENT_PING_TIMEOUT_MS} ms.`;
+  }
+  if (limit > abortLatencyMs) {
+    return `${rule} ${limit} ms: abortLatencyMs is ${abortLatencyMs} ms, but the limit is never under ${limit} ms.`;
+  }
+  return `${rule} ${limit} ms.`;
 }
 
 function policyRules(settings: PlacementSettings): string[] {
