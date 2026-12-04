@@ -238,9 +238,10 @@ export function readStoredAutoDrop(stored: unknown): PlacementAutoDrop | null {
 export function autoBudgetOf(
   settings: Pick<PlacementSettings, 'maxMigrationsPerHour' | 'maxBytesPerHour'>,
 ): { maxMigrationsPerHour: number; maxBytesPerHour: number } {
+  const half = (limit: number) => (limit === 0 ? 0 : Math.max(1, Math.floor(limit / 2)));
   return {
-    maxMigrationsPerHour: Math.max(1, Math.floor(settings.maxMigrationsPerHour / 2)),
-    maxBytesPerHour: Math.floor(settings.maxBytesPerHour / 2),
+    maxMigrationsPerHour: half(settings.maxMigrationsPerHour),
+    maxBytesPerHour: half(settings.maxBytesPerHour),
   };
 }
 
