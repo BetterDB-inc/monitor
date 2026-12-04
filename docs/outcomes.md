@@ -38,7 +38,7 @@ Members see who approved a change by user ID only. Admins also see email address
 
 ## How each kind is measured
 
-**Slot moves.** After a move, the monitor measures the hot shard's node CPU against the cluster median and compares it with the projection. The result shows the ratio before, the ratio measured and the projected ratio. A move that passed is improved. A move stored before moves were verified has no measurement and is not measured. A move that dropped by less than the policy's tolerance is no change. A move judged worse is worse while it stays in place, and reverted once it is rolled back. A rollback that does not complete leaves it worse. A move rolled back by hand is reverted once the rollback is done, and worse if that rollback fails or is blocked, because some slots may already be back on the source. Moves that were rejected or expired before they started are not listed.
+**Slot moves.** After a move, the monitor measures the hot shard's node CPU against the cluster median and compares it with the projection. The result shows the ratio before, the ratio measured and the projected ratio. A move that passed is improved. A move that succeeded before moves were verified has no stored measurement and is not measured, unless it was rolled back since, which makes it reverted. A move that dropped by less than the policy's tolerance is no change. A move judged worse is worse while it stays in place, and reverted once it is rolled back. A rollback that does not complete leaves it worse. A move rolled back by hand is reverted once the rollback is done, and worse if that rollback fails or is blocked, because some slots may already be back on the source. Moves that were rejected or expired before they started are not listed.
 
 **Cache proposals.** A similarity threshold change on a semantic cache is evaluated 15 minutes after it is applied. The result shows the rate the evaluation compared: the uncertain hit rate, the distant hit rate, the near miss rate or the hit rate. An evaluation that found an improvement is improved, a degradation is worse, and anything in between is no change. Until an evaluation is recorded the change is in progress; after 60 minutes without one it is inconclusive. Tool TTL changes and invalidations are not measured. A proposal that failed to apply is failed. Pending, rejected and expired proposals are not listed.
 
@@ -60,7 +60,7 @@ The changes of the connection given in the `x-connection-id` header, newest firs
 | --- | --- |
 | `from`, `to` | The period in milliseconds since the epoch, whole numbers. `to` defaults to now and `from` to 30 days before `to`. |
 | `kind` | Comma-separated kinds: `slot_move`, `cache_threshold_adjust`, `cache_tool_ttl_adjust`, `cache_invalidate`, `bulk_delete`. |
-| `range` | A period in milliseconds that ends now by the server's clock. Ignored when `from` is given. |
+| `range` | A period in milliseconds that ends now by the server's clock. Ignored when `from` or `to` is given. For the next page, send the `from` and `to` of the first response with the cursor and leave `range` out, so the period does not move between pages. |
 | `verdict` | Comma-separated verdicts: `improved`, `no_change`, `worse`, `reverted`, `inconclusive`, `failed`, `pending`, `not_measured`. |
 | `cursor` | The `nextCursor` of the previous page. |
 | `limit` | Changes per page, 50 by default, at most 200. |
