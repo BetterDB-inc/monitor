@@ -78,7 +78,12 @@ import type {
 } from './placement-runner';
 import { PLACEMENT_HTTP_STATUS } from './placement-http';
 import { PlacementProposer } from './placement-proposer';
-import { PLACEMENT_BREAKER_WINDOW_MS, autoDropReason, type AutoDrop } from './placement-auto';
+import {
+  PLACEMENT_BREAKER_WINDOW_MS,
+  autoDropReason,
+  autoSupportHere,
+  type AutoDrop,
+} from './placement-auto';
 import { SYSTEM_MODE_CHANGE_ACTOR, SYSTEM_PLACEMENT_ACTOR } from './placement-actor';
 import {
   isAclRefusal,
@@ -409,8 +414,6 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     const support = await this.support(seedId);
     const drop = autoDropReason({
       optIn,
-      host: config.host,
-      port: config.port,
       issues: support.issues,
       recent: (await this.recentActionsOf(seedId, now)) ?? [],
       now,
@@ -545,11 +548,12 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     seedId: string,
     policyRead: Promise<PlacementPolicy | null> | PlacementPolicy,
   ): Promise<PlacementStatus> {
-    const [policy, support] = await Promise.all([policyRead, this.support(seedId)]);
+    const [policy, read] = await Promise.all([policyRead, this.support(seedId)]);
+    const support = this.supportHere(seedId, policy, read);
     const mode = this.modeOf(policy, seedId);
     const snapshot = settingsReadOf(policy);
     const { settings, version, invalid } = snapshot;
-    const selectableModes = PLACEMENT_SETTABLE_MODES.filter((each) => support.modes[each].available);
+    const selectableModes = PLACEMENT_SETTABLE_MODES.filter((each) => read.modes[each].available);
     const recommendations =
       mode === 'observe' ? [] : await this.recommendationsOf(seedId, snapshot);
     return {
@@ -1500,11 +1504,22 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     seedId: string,
     policy?: PlacementPolicy | null,
   ): Promise<PlacementMode> {
-    const mode = policy === undefined ? await this.storedMode(seedId) : this.modeOf(policy, seedId);
+    const stored = policy === undefined ? await this.storage.getPlacementPolicy(seedId) : policy;
+    const mode = this.modeOf(stored, seedId);
     if (mode === 'observe') return 'observe';
     const support =
       mode === 'recommend' ? await this.readOnlySupport(seedId) : await this.support(seedId);
-    return effectiveModeOf(mode, support);
+    return effectiveModeOf(mode, this.supportHere(seedId, stored, support));
+  }
+
+  private supportHere(
+    seedId: string,
+    policy: PlacementPolicy | null,
+    support: PlacementSupport,
+  ): PlacementSupport {
+    const config = this.registry.getConfig(seedId);
+    if (policy?.mode !== 'auto' || !config) return support;
+    return autoSupportHere(support, policy.autoOptIn, config.host, config.port);
   }
 
   private slotMigrationOn(): boolean {
@@ -1515,10 +1530,6 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     const cached = this.freshSupport(seedId);
     if (cached) return cached;
     return this.judge(seedId, false);
-  }
-
-  private async storedMode(seedId: string): Promise<PlacementMode> {
-    return this.modeOf(await this.storage.getPlacementPolicy(seedId), seedId);
   }
 
   private modeOf(policy: PlacementPolicy | null, seedId: string): PlacementMode {

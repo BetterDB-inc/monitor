@@ -295,12 +295,12 @@ describe('PlacementCard', () => {
         autoReady({
           mode: 'approve',
           effectiveMode: 'approve',
-          autoDrop: { reason: 'host_changed', detail: 'The connection moved.', at },
+          autoDrop: { reason: 'unsupported', detail: 'Auto is no longer supported: Memory.', at },
         }),
       );
 
       expect(await card()).toHaveTextContent(
-        `Auto dropped to Approve at ${clockTime(at)}: The connection moved.`,
+        `Auto dropped to Approve at ${clockTime(at)}: Auto is no longer supported: Memory.`,
       );
     });
 

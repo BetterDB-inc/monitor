@@ -403,7 +403,7 @@ describe.each([
 
   it('keeps the last drop across settings and pause saves, and clears it when a mode is picked', async () => {
     const optIn = { userId: 'u1', email: null, at: 2_000, policyVersion: 0, host: 'h', port: 1 };
-    const drop = { reason: 'host_changed' as const, detail: 'Moved.', at: 3_000 };
+    const drop = { reason: 'unsupported' as const, detail: 'Moved.', at: 3_000 };
     await storage.savePlacementMode({
       connectionId: 'conn-a',
       mode: 'auto',
