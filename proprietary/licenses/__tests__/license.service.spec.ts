@@ -606,6 +606,31 @@ describe('LicenseService', () => {
       expect(service.lastValidationFailed()).toBe(false);
     });
 
+    it('is false again once a license key is activated', async () => {
+      jest.spyOn(service, 'validateLicense').mockRejectedValueOnce(new Error('boom'));
+      await service.refreshLicense();
+      expect(service.lastValidationFailed()).toBe(true);
+      mockFetch.mockResolvedValue(createMockResponse({ valid: true, tier: 'enterprise', expiresAt: null }));
+
+      await service.activateLicenseKey('new-key-456');
+
+      expect(service.lastValidationFailed()).toBe(false);
+    });
+
+    it('ignores a check that throws after a newer activation', async () => {
+      const stale = createDeferred<never>();
+      jest.spyOn(service, 'validateLicense').mockImplementationOnce(() => stale.promise);
+      const refresh = service.refreshLicense();
+      await flushPromises();
+      mockFetch.mockResolvedValue(createMockResponse({ valid: true, tier: 'enterprise', expiresAt: null }));
+      await service.activateLicenseKey('new-key-456');
+
+      stale.reject(new Error('boom'));
+      await refresh;
+
+      expect(service.lastValidationFailed()).toBe(false);
+    });
+
     it('is false again once a later check succeeds', async () => {
       jest.spyOn(service, 'validateLicense').mockRejectedValueOnce(new Error('boom'));
       await service.refreshLicense();
