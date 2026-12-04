@@ -50,11 +50,13 @@ let InferenceLatencyProModule: any = null;
 let ScalingReadinessProModule: any = null;
 let KvCacheModule: any = null;
 let CacheProposalsModule: any = null;
+let ActionsModule: any = null;
 let MemoryProposalsModule: any = null;
 let AgentModule: any = null;
 let SelfHostedAgentModule: any = null;
 let DataRetentionModule: any = null;
 let CacheSimulatorModule: any = null;
+let OutcomesModule: any = null;
 
 try {
   // Use relative path for runtime resolution (tsconfig paths only work at compile time)
@@ -146,6 +148,14 @@ try {
 }
 
 try {
+  const actionsModule = require('../../../proprietary/actions/actions.module');
+  ActionsModule = actionsModule.ActionsModule;
+  console.log('[Actions] Proprietary module loaded');
+} catch {
+  // Proprietary module not available
+}
+
+try {
   const memoryProposalsModule = require('../../../proprietary/memory-proposals/memory-proposals.module');
   MemoryProposalsModule = memoryProposalsModule.MemoryProposalsModule;
   console.log('[MemoryProposals] Proprietary module loaded');
@@ -157,6 +167,14 @@ try {
   const cacheSimulatorModule = require('../../../proprietary/cache-simulator/cache-simulator.module');
   CacheSimulatorModule = cacheSimulatorModule.CacheSimulatorModule;
   console.log('[CacheSimulator] Proprietary module loaded');
+} catch {
+  // Proprietary module not available
+}
+
+try {
+  const outcomesModule = require('../../../proprietary/outcomes/outcomes.module');
+  OutcomesModule = outcomesModule.OutcomesModule;
+  console.log('[Outcomes] Proprietary module loaded');
 } catch {
   // Proprietary module not available
 }
@@ -263,12 +281,14 @@ const proprietaryImports = [
   ScalingReadinessProModule,
   KvCacheModule,
   CacheProposalsModule,
+  ActionsModule,
   MemoryProposalsModule,
   AiModule,
   AgentModule,
   SelfHostedAgentModule,
   DataRetentionModule,
   CacheSimulatorModule,
+  OutcomesModule,
 ].filter(Boolean);
 
 @Module({

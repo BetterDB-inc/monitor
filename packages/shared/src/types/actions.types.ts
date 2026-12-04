@@ -1,0 +1,232 @@
+import type { ActorVia } from './workspace';
+import type { PlacementMode } from './placement.types';
+
+export type ActionMode = PlacementMode;
+
+export type NativeActionKind = 'migration_cancel' | 'config_set';
+export type ActionKind = NativeActionKind | 'slot_move';
+
+export const NATIVE_ACTION_KINDS: readonly NativeActionKind[] = ['migration_cancel', 'config_set'];
+export const ACTION_KINDS: readonly ActionKind[] = ['slot_move', 'migration_cancel', 'config_set'];
+
+export const ACTION_MODES: readonly ActionMode[] = ['observe', 'recommend', 'approve', 'auto'];
+export const ACTION_DEFAULT_MODE: ActionMode = 'recommend';
+export const ACTION_SETTABLE_MODES: readonly ActionMode[] = ['observe', 'recommend', 'approve'];
+
+export type ActionState =
+  | 'proposed'
+  | 'approved'
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'rejected'
+  | 'expired'
+  | 'blocked';
+
+export const ACTION_OPEN_STATES: readonly ActionState[] = ['proposed', 'approved', 'running'];
+export const ACTION_TERMINAL_STATES: readonly ActionState[] = [
+  'succeeded',
+  'failed',
+  'rejected',
+  'expired',
+  'blocked',
+];
+
+export type ActionBlockerKind =
+  | 'mode'
+  | 'unsupported'
+  | 'stale'
+  | 'node_locked'
+  | 'placement_open'
+  | 'unhealthy_node'
+  | 'cluster_state'
+  | 'other_jobs'
+  | 'unknown';
+
+export interface ActionBlocker {
+  kind: ActionBlockerKind;
+  nodeId?: string;
+  detail: string;
+}
+
+export interface ActionGateResult {
+  allowed: boolean;
+  blockers: ActionBlocker[];
+  warnings: ActionBlocker[];
+  checkedAt: number;
+}
+
+export type ActionSupportReason =
+  | 'not_connected'
+  | 'not_cluster'
+  | 'provider_managed'
+  | 'server_version'
+  | 'command_unavailable'
+  | 'acl'
+  | 'flag_off'
+  | 'memory_storage'
+  | 'no_sign_in'
+  | 'agent_connection';
+
+export interface ActionSupportIssue {
+  reason: ActionSupportReason;
+  detail: string;
+}
+
+export interface ActionKindSupport {
+  issues: ActionSupportIssue[];
+  maxMode: ActionMode;
+}
+
+export interface ActionApprover {
+  source: 'ui' | 'system';
+  userId: string;
+  email: string | null;
+  via: ActorVia;
+  tokenId: string | null;
+}
+
+export interface ActionCommand {
+  nodeId: string;
+  address: string;
+  command: string;
+}
+
+export type ActionNodeStatus = 'done' | 'skipped' | 'failed' | 'not_sent' | 'maybe_sent';
+
+export interface ActionNodeResult {
+  nodeId: string;
+  address: string;
+  status: ActionNodeStatus;
+  message: string | null;
+  before: string | null;
+  after: string | null;
+  at: number;
+}
+
+export interface ActionResult {
+  nodes: ActionNodeResult[];
+  verified: boolean;
+  warnings: string[];
+}
+
+export interface MigrationCancelPayload {
+  sourceNodeId: string;
+  sourceAddress: string;
+  jobNames: string[];
+  slotRanges: [number, number][];
+}
+
+export interface ConfigSetPayload {
+  hazardId: string;
+  parameter: string;
+  target: string;
+  persist: boolean;
+  nodes: { nodeId: string; address: string; current: string | null }[];
+  targets?: Record<string, string>;
+}
+
+export type ActionPayload = MigrationCancelPayload | ConfigSetPayload;
+
+export interface Action {
+  id: string;
+  connectionId: string;
+  kind: NativeActionKind;
+  state: ActionState;
+  modeAtCreation: ActionMode;
+  findingKey: string;
+  title: string;
+  reason: string;
+  nodeIds: string[];
+  commands: ActionCommand[];
+  payload: ActionPayload;
+  gateDecisions: ActionGateResult[];
+  proposedBy: string;
+  approvedBy: ActionApprover | null;
+  rejectedReason: string | null;
+  result: ActionResult | null;
+  revertOf: string | null;
+  revertedBy: string | null;
+  createdAt: number;
+  approvedAt: number | null;
+  startedAt: number | null;
+  endedAt: number | null;
+  expiresAt: number;
+  message: string | null;
+}
+
+export interface ActionView extends Action {
+  gate: ActionGateResult | null;
+  revertible: boolean;
+}
+
+export type ActionPatch = Partial<Omit<Action, 'id' | 'connectionId' | 'kind' | 'findingKey'>> & {
+  state: ActionState;
+};
+
+export interface ActionListParams {
+  states?: ActionState[];
+  kinds?: NativeActionKind[];
+  findingKey?: string;
+  createdFrom?: number;
+  cursor?: string;
+  limit?: number;
+}
+
+export interface ActionPage {
+  items: Action[];
+  nextCursor: string | null;
+}
+
+export interface ActionKindStatus {
+  kind: ActionKind;
+  label: string;
+  description: string;
+  backedBy: 'actions' | 'placement';
+  mode: ActionMode;
+  effectiveMode: ActionMode;
+  selectableModes: ActionMode[];
+  support: ActionKindSupport;
+  settingsLink: string | null;
+}
+
+export type InboxItemSource = 'action' | 'placement' | 'cache_proposal';
+
+export interface InboxItem {
+  id: string;
+  source: InboxItemSource;
+  sourceId: string;
+  connectionId: string;
+  kind: string;
+  kindLabel: string;
+  title: string;
+  reason: string | null;
+  state: string;
+  open: boolean;
+  createdAt: number;
+  expiresAt: number | null;
+  decidable: boolean;
+  link: string;
+  action: ActionView | null;
+}
+
+export interface InboxPage {
+  items: InboxItem[];
+  nextCursor: string | null;
+  openCount: number;
+}
+
+export const ACTION_ID_PREFIX = 'act:';
+
+export const ACTION_PROPOSAL_TTL_MS = 7 * 24 * 60 * 60_000;
+export const ACTION_APPROVED_TTL_MS = 10 * 60_000;
+export const ACTION_RUNNING_STALE_MS = 5 * 60_000;
+export const ACTION_REVERT_WINDOW_MS = 24 * 60 * 60_000;
+
+export function actionModeRank(mode: ActionMode): number {
+  return ACTION_MODES.indexOf(mode);
+}
+
+export function lowerActionMode(a: ActionMode, b: ActionMode): ActionMode {
+  return actionModeRank(a) <= actionModeRank(b) ? a : b;
+}
