@@ -9,7 +9,6 @@ export const PLACEMENT_GUARD_BASELINE_FACTOR = 3;
 export const PLACEMENT_GUARD_RETRY_MAX_MS = 60_000;
 export const PLACEMENT_GUARD_MAX_GAP_MS = 2_500;
 export const PLACEMENT_GUARD_BLIND_LOG_MS = 60_000;
-export const PLACEMENT_GUARD_LOOP_DELAY_MS = 100;
 export const PLACEMENT_GUARD_BASELINE_ROUNDS = 3;
 
 const KEPT_MS = 2 * PLACEMENT_GUARD_TRIP_MS;
@@ -44,10 +43,6 @@ export function guardThresholdMs(
       ),
     ),
   );
-}
-
-export function loopLagLimitMs(settings: Pick<PlacementSettings, 'abortLatencyMs'>): number {
-  return Math.min(PLACEMENT_GUARD_LOOP_DELAY_MS, placementLatencyLimitMs(settings) / 2);
 }
 
 export function measuredBaselineMs(samples: readonly number[]): number | undefined {

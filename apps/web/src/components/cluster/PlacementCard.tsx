@@ -12,7 +12,7 @@ import { useState, type ComponentProps } from 'react';
 import { useCanMutate } from '../../hooks/useCanMutate';
 import { usePlacement, usePlacementNodes } from '../../hooks/usePlacement';
 import { RebalanceSuggestion } from '../anomalies/RebalanceSuggestion';
-import { REBALANCE_BLOCKED, formatRatio } from '../anomalies/anomaly-display';
+import { REBALANCE_BLOCKED, clockTime, formatRatio } from '../anomalies/anomaly-display';
 import type { RebalanceExecutionBlocker } from '../../types/anomaly';
 import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
@@ -26,7 +26,7 @@ import {
   DialogTitle,
 } from '../ui/dialog';
 import { Input } from '../ui/input';
-import { PlacementActions, autoRules, clockTime } from './PlacementActions';
+import { PlacementActions, autoRules } from './PlacementActions';
 import { PlacementPolicyDrawer } from './PlacementPolicyDrawer';
 
 const MODE_LABELS: Record<PlacementMode, string> = {
