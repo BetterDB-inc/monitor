@@ -46,6 +46,6 @@ const tokenProviders = createAgentTokenProviders(logger, () => {
       useExisting: AnomalyService,
     },
   ],
-  exports: [AnomalyService, ANOMALY_SERVICE, ANOMALY_EVENT_SINK],
+  exports: [AnomalyService, PlacementService, ANOMALY_SERVICE, ANOMALY_EVENT_SINK],
 })
 export class AnomalyModule {}

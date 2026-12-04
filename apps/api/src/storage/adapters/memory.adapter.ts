@@ -109,9 +109,20 @@ import {
   holdsPlacementLocks,
 } from './placement-action-rows';
 import {
+  actionCursor,
+  actionEndStamp,
+  actionPageLimit,
+  assertActionMove,
+  assertNewAction,
+  parseActionCursor,
+} from './action-rows';
+import {
   defaultPlacementSettings,
   PLACEMENT_OPEN_STATES,
   PLACEMENT_TERMINAL_STATES,
+  ACTION_ID_PREFIX,
+  ACTION_OPEN_STATES,
+  ACTION_TERMINAL_STATES,
   PROPOSAL_DEFAULT_EXPIRY_MS,
   variantPayloadSchemaFor,
   MEMORY_PROPOSAL_DEFAULT_EXPIRY_MS,
@@ -171,6 +182,12 @@ import type {
   PlacementStepClaimHeld,
   PlacementStepState,
   PlacementStepRead,
+  Action,
+  ActionListParams,
+  ActionMode,
+  ActionPage,
+  ActionPatch,
+  ActionState,
   KvCacheEngineSample,
   KvCacheFootprintSnapshot,
   KvCacheSettings,
@@ -1819,6 +1836,7 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     let freed = 0;
     for (const [nodeId, lock] of this.placementLocks) {
       const action = this.placementActions.get(lock.actionId);
+      if (lock.actionId.startsWith(ACTION_ID_PREFIX)) continue;
       if (!action || PLACEMENT_TERMINAL_STATES.includes(action.state)) {
         this.placementLocks.delete(nodeId);
         freed++;
@@ -1856,6 +1874,159 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       ) {
         this.placementActions.delete(id);
         this.placementSteps.delete(id);
+        pruned++;
+      }
+    }
+    return pruned;
+  }
+
+  private actionModes = new Map<string, { kind: string; mode: ActionMode; updatedAt: number }>();
+  private actions = new Map<string, Action>();
+
+  async getActionModes(
+    connectionId: string,
+  ): Promise<{ kind: string; mode: ActionMode; updatedAt: number }[]> {
+    return [...this.actionModes.entries()]
+      .filter(([key]) => key.startsWith(`${connectionId}\u0000`))
+      .map(([, value]) => ({ ...value }))
+      .sort((a, b) => (a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0));
+  }
+
+  async saveActionMode(
+    connectionId: string,
+    kind: string,
+    mode: ActionMode,
+    updatedAt: number,
+  ): Promise<void> {
+    this.actionModes.set(`${connectionId}\u0000${kind}`, { kind, mode, updatedAt });
+  }
+
+  async createActionIfNoneOpen(action: Action): Promise<Action | null> {
+    assertNewAction(action);
+    if (this.actions.has(action.id)) throw new Error(`Action ${action.id} already exists`);
+    const taken = [...this.actions.values()].some(
+      (each) =>
+        each.connectionId === action.connectionId &&
+        each.kind === action.kind &&
+        each.findingKey === action.findingKey &&
+        ACTION_OPEN_STATES.includes(each.state),
+    );
+    if (taken) return null;
+    this.actions.set(action.id, structuredClone(action));
+    return structuredClone(action);
+  }
+
+  async getAction(id: string): Promise<Action | null> {
+    const action = this.actions.get(id);
+    return action ? structuredClone(action) : null;
+  }
+
+  async listActions(connectionId: string | null, params: ActionListParams): Promise<ActionPage> {
+    const limit = actionPageLimit(params.limit);
+    const after = params.cursor ? parseActionCursor(params.cursor) : null;
+    const matching = [...this.actions.values()]
+      .filter(
+        (action) =>
+          (connectionId === null || action.connectionId === connectionId) &&
+          (!params.states || params.states.includes(action.state)) &&
+          (!params.kinds || params.kinds.includes(action.kind)) &&
+          (params.findingKey === undefined || action.findingKey === params.findingKey) &&
+          (params.createdFrom === undefined || action.createdAt >= params.createdFrom) &&
+          (!after ||
+            action.createdAt < after.createdAt ||
+            (action.createdAt === after.createdAt && action.id < after.id)),
+      )
+      .sort((a, b) => b.createdAt - a.createdAt || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
+    const items = matching.slice(0, limit);
+    return {
+      items: structuredClone(items),
+      nextCursor: matching.length > limit ? actionCursor(items[items.length - 1]) : null,
+    };
+  }
+
+  async listOpenActions(): Promise<Action[]> {
+    return structuredClone(
+      [...this.actions.values()]
+        .filter((action) => ACTION_OPEN_STATES.includes(action.state))
+        .sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)),
+    );
+  }
+
+  async transitionAction(
+    id: string,
+    from: readonly ActionState[],
+    patch: ActionPatch,
+  ): Promise<Action | null> {
+    assertActionMove(id, from, patch.state);
+    const current = this.actions.get(id);
+    if (!current || !from.includes(current.state)) return null;
+    const endStamp = patch.endedAt == null ? actionEndStamp(patch.state, Date.now()) : null;
+    const next: Action = {
+      ...current,
+      ...(definedOf(patch) as Partial<Action>),
+      ...(endStamp === null ? {} : { endedAt: current.endedAt ?? endStamp }),
+      id,
+      connectionId: current.connectionId,
+      kind: current.kind,
+      findingKey: current.findingKey,
+    };
+    if (next.state === 'running') {
+      const nodeIds = [...new Set(next.nodeIds)];
+      if (
+        nodeIds.length === 0 ||
+        nodeIds.some((nodeId) => {
+          const holder = this.placementLocks.get(nodeId)?.actionId;
+          return holder !== undefined && holder !== id;
+        })
+      ) {
+        return null;
+      }
+      const acquiredAt = next.startedAt ?? Date.now();
+      for (const nodeId of nodeIds) {
+        if (!this.placementLocks.has(nodeId)) {
+          this.placementLocks.set(nodeId, { actionId: id, acquiredAt });
+        }
+      }
+    }
+    this.actions.set(id, next);
+    if (ACTION_TERMINAL_STATES.includes(next.state)) {
+      for (const [nodeId, lock] of this.placementLocks) {
+        if (lock.actionId === id) this.placementLocks.delete(nodeId);
+      }
+    }
+    return structuredClone(next);
+  }
+
+  async getNodeLockHolders(nodeIds: readonly string[]): Promise<Record<string, string>> {
+    const holders: Record<string, string> = {};
+    for (const nodeId of nodeIds) {
+      const lock = this.placementLocks.get(nodeId);
+      if (lock) holders[nodeId] = lock.actionId;
+    }
+    return holders;
+  }
+
+  async freeOrphanedActionLocks(): Promise<number> {
+    let freed = 0;
+    for (const [nodeId, lock] of this.placementLocks) {
+      if (!lock.actionId.startsWith(ACTION_ID_PREFIX)) continue;
+      if (this.actions.get(lock.actionId)?.state !== 'running') {
+        this.placementLocks.delete(nodeId);
+        freed++;
+      }
+    }
+    return freed;
+  }
+
+  async pruneActions(before: number): Promise<number> {
+    let pruned = 0;
+    for (const [id, action] of this.actions) {
+      if (
+        !ACTION_OPEN_STATES.includes(action.state) &&
+        action.endedAt !== null &&
+        action.endedAt < before
+      ) {
+        this.actions.delete(id);
         pruned++;
       }
     }
@@ -2561,6 +2732,16 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
   async deleteConnection(id: string): Promise<void> {
     this.connections.delete(id);
     this.placementPolicies.delete(id);
+    for (const [actionId, action] of this.actions) {
+      if (action.connectionId !== id) continue;
+      for (const [nodeId, lock] of this.placementLocks) {
+        if (lock.actionId === actionId) this.placementLocks.delete(nodeId);
+      }
+      this.actions.delete(actionId);
+    }
+    for (const key of this.actionModes.keys()) {
+      if (key.startsWith(`${id}\u0000`)) this.actionModes.delete(key);
+    }
   }
 
   async updateConnection(id: string, updates: Partial<DatabaseConnectionConfig>): Promise<void> {
