@@ -529,7 +529,8 @@ describe('PlacementController actions', () => {
     const member = req({ ...admin, role: 'member' });
     const body = { policy: DEFAULT_PLACEMENT_SETTINGS, version: 3 };
 
-    await expect(controller.setPolicy('c1', body, member)).resolves.toMatchObject({
+    await expect(controller.setPolicy('c1', body, member)).resolves.toEqual({
+      ...saved,
       autoOptIn: { ...optIn, email: null },
     });
     await expect(controller.pause('c1', member)).resolves.toMatchObject({
