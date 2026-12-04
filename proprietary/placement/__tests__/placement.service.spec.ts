@@ -1252,6 +1252,7 @@ describe('PlacementService', () => {
   });
 
   describe('dropping Auto', () => {
+    afterEach(() => jest.restoreAllMocks());
     const admin = { userId: 'u1', email: 'u1@example.com', via: 'session' as const, tokenId: null };
     const optedIn = async (options: Setup = {}) => {
       const t = await setup(options);
@@ -1321,7 +1322,7 @@ describe('PlacementService', () => {
         autoOptIn: null,
         autoDrop: {
           reason: 'policy_loosened',
-          detail: 'The saved policy loosens maxMigrationsPerHour.',
+          detail: 'A policy save that loosens maxMigrationsPerHour was started.',
         },
       });
       expect((await storage.getPlacementPolicy('seed'))?.settings.maxMigrationsPerHour).toBe(6);
@@ -1331,7 +1332,7 @@ describe('PlacementService', () => {
           to: 'approve',
           reason: 'policy_loosened',
           actor: { via: 'system', userId: 'system:placement', email: null },
-          detail: 'The saved policy loosens maxMigrationsPerHour.',
+          detail: 'A policy save that loosens maxMigrationsPerHour was started.',
         }),
       );
       expect(activity.record).toHaveBeenCalledWith(
@@ -1342,7 +1343,7 @@ describe('PlacementService', () => {
             from: 'auto',
             to: 'approve',
             reason: 'policy_loosened',
-            detail: 'The saved policy loosens maxMigrationsPerHour.',
+            detail: 'A policy save that loosens maxMigrationsPerHour was started.',
           },
         }),
       );
@@ -1362,21 +1363,21 @@ describe('PlacementService', () => {
       expect(webhooks.dispatchPlacementModeChanged).not.toHaveBeenCalled();
     });
 
-    it('drops when the connection host changes', async () => {
-      const { service, configs, webhooks } = await optedIn();
-      configs.seed = { ...configs.seed, host: '10.0.0.9' };
-
-      const status = await service.getStatus('seed');
-
-      expect(status).toMatchObject({
-        mode: 'approve',
-        autoOptIn: null,
-        autoDrop: {
-          reason: 'host_changed',
-          detail: 'The connection moved from 10.0.0.1:7001 to 10.0.0.9:7001.',
-        },
+    it('keeps the shared opt-in and runs as Approve on a monitor that reaches the cluster at another address', async () => {
+      const t = await optedIn();
+      const other = await setup({
+        storage: t.storage,
+        configs: { seed: { id: 'seed', host: 'cluster.internal', port: 7001 } },
       });
-      expect(webhooks.dispatchPlacementModeChanged).toHaveBeenCalledTimes(1);
+
+      const status = await other.service.getStatus('seed');
+
+      expect(status).toMatchObject({ mode: 'auto', effectiveMode: 'approve', autoDrop: null });
+      expect(status.support.modes.auto.blockedBy).toBe('host_changed');
+      await tickOf(other.runner)();
+      expect((await t.storage.getPlacementPolicy('seed'))?.autoOptIn).toBeTruthy();
+      expect(other.webhooks.dispatchPlacementModeChanged).not.toHaveBeenCalled();
+      expect(await t.service.getStatus('seed')).toMatchObject({ mode: 'auto', effectiveMode: 'auto' });
     });
 
     it('keeps Auto when the cluster probe failed at connect', async () => {
@@ -1392,8 +1393,8 @@ describe('PlacementService', () => {
     });
 
     it('answers a status read with Auto kept when the drop write fails', async () => {
-      const { service, storage, configs, webhooks } = await optedIn();
-      configs.seed = { ...configs.seed, host: '10.0.0.9' };
+      const t = await optedIn();
+      const { service, storage, webhooks } = await setup({ storage: t.storage, clusterEnabled: false });
       jest.spyOn(storage, 'dropPlacementAuto').mockRejectedValueOnce(new Error('SQLITE_BUSY'));
       const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
 
@@ -1402,7 +1403,6 @@ describe('PlacementService', () => {
       expect(status).toMatchObject({ mode: 'auto', autoDrop: null });
       expect(webhooks.dispatchPlacementModeChanged).not.toHaveBeenCalled();
       expect(warn).toHaveBeenCalledWith('Could not check Auto on seed: SQLITE_BUSY');
-      warn.mockRestore();
     });
 
     it('keeps the shared opt-in and runs as Approve on a monitor whose licence lapses to Pro', async () => {
@@ -1584,15 +1584,15 @@ describe('PlacementService', () => {
 
     it('two services drop once', async () => {
       const first = await optedIn();
-      const second = await setup({ storage: first.storage, configs: first.configs });
-      first.configs.seed = { ...first.configs.seed, port: 7002 };
+      const one = await setup({ storage: first.storage, clusterEnabled: false });
+      const two = await setup({ storage: first.storage, clusterEnabled: false });
 
-      await Promise.all([first.service.getStatus('seed'), second.service.getStatus('seed')]);
+      await Promise.all([one.service.getStatus('seed'), two.service.getStatus('seed')]);
 
       const sent =
-        first.webhooks.dispatchPlacementModeChanged.mock.calls.length +
-        second.webhooks.dispatchPlacementModeChanged.mock.calls.length;
-      const recorded = [...first.activity.record.mock.calls, ...second.activity.record.mock.calls]
+        one.webhooks.dispatchPlacementModeChanged.mock.calls.length +
+        two.webhooks.dispatchPlacementModeChanged.mock.calls.length;
+      const recorded = [...one.activity.record.mock.calls, ...two.activity.record.mock.calls]
         .map((call) => ((call as unknown[])[0] as { action: string }).action)
         .filter((action) => action === 'placement.mode.dropped');
       expect(sent).toBe(1);
@@ -1677,11 +1677,12 @@ describe('PlacementService', () => {
     });
 
     it('shows the last drop until an admin picks a mode again', async () => {
-      const { service, configs } = await optedIn();
-      configs.seed = { ...configs.seed, host: '10.0.0.9' };
-      await service.getStatus('seed');
+      const t = await optedIn();
+      const off = await setup({ storage: t.storage, clusterEnabled: false });
+      expect((await off.service.getStatus('seed')).autoDrop).not.toBeNull();
+      expect((await t.service.getStatus('seed')).autoDrop).not.toBeNull();
 
-      expect((await service.setMode('seed', 'recommend', admin)).autoDrop).toBeNull();
+      expect((await t.service.setMode('seed', 'recommend', admin)).autoDrop).toBeNull();
     });
   });
 

@@ -123,7 +123,6 @@ export interface PlacementAutoOptIn {
 
 export const PLACEMENT_MODE_CHANGE_REASONS = [
   'admin',
-  'host_changed',
   'unsupported',
   'circuit_breaker',
   'policy_loosened',
@@ -178,7 +177,8 @@ export type PlacementSupportReason =
   | 'memory_storage'
   | 'no_sign_in'
   | 'tier'
-  | 'auto_flag_off';
+  | 'auto_flag_off'
+  | 'host_changed';
 
 export interface PlacementSupportIssue {
   reason: PlacementSupportReason;

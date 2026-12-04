@@ -22,15 +22,22 @@ const stored: PlacementSettings = {
   excludedSlots: [100, 101, 102, 5000],
 };
 
-function open(save = vi.fn(), onOpenChange = vi.fn(), autoOn = false) {
+function open(
+  save = vi.fn(),
+  onOpenChange = vi.fn(),
+  autoOn = false,
+  settings: PlacementSettings = stored,
+  nodes: ReadonlyArray<{ id: string; master: string }> | null = null,
+) {
   render(
     <PlacementPolicyDrawer
       open
       onOpenChange={onOpenChange}
-      settings={stored}
+      settings={settings}
       version={4}
       autoOn={autoOn}
       onSave={save}
+      nodes={nodes}
     />,
   );
   return { save, onOpenChange };
@@ -189,6 +196,17 @@ describe('PlacementPolicyDrawer', () => {
     expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled();
   });
 
+  it('refuses a window longer than a day before asking the server', async () => {
+    const { save } = open();
+    fireEvent.change(field('Maintenance windows'), { target: { value: 'Mon 02:00 1440000000' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Maintenance window 1: minutes must be from 1 to 1440',
+    );
+    expect(save).not.toHaveBeenCalled();
+  });
+
   it('refuses a line it cannot read before asking the server', async () => {
     const { save } = open();
     fireEvent.change(field('Maintenance windows'), { target: { value: 'Mon 02:00' } });
@@ -293,6 +311,24 @@ describe('PlacementPolicyDrawer in Auto', () => {
 
     expect(screen.getByRole('status')).toHaveTextContent(
       'Saving drops Auto to Approve, because it loosens: Trigger ratio, Moves per hour.',
+    );
+  });
+
+  it('compares the excluded shards as the server does, with the other nodes of each shard', () => {
+    const shard = { ...stored, excludedShardIds: ['node-a', 'node-a-r'] };
+    const nodes = [
+      { id: 'node-a', master: '-' },
+      { id: 'node-a-r', master: 'node-a' },
+      { id: 'node-b', master: '-' },
+    ];
+    open(vi.fn(), vi.fn(), true, shard, nodes);
+
+    fireEvent.change(field('Excluded shards'), { target: { value: 'node-a-r' } });
+    expect(screen.queryByText(/drops Auto to Approve/)).not.toBeInTheDocument();
+
+    fireEvent.change(field('Excluded shards'), { target: { value: 'node-b' } });
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'Saving drops Auto to Approve, because it loosens: Excluded shards.',
     );
   });
 

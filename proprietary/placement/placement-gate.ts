@@ -7,7 +7,7 @@ import type {
   PlacementMaintenanceWindow,
   PlacementSettings,
 } from '@betterdb/shared';
-import { autoBudgetOf, placementLatencyLimitMs } from '@betterdb/shared';
+import { autoBudgetOf, placementLatencyLimitMs, windowStartMinute } from '@betterdb/shared';
 
 export const PLACEMENT_EPOCH_WINDOW_MS = 5 * 60_000;
 export const PLACEMENT_BUDGET_USED: PlacementBlocker = {
@@ -164,8 +164,7 @@ export function insideMaintenanceWindow(
   if (windows.length === 0) return true;
   const today = Math.floor(now / DAY_MS) * DAY_MS;
   return windows.some((window) => {
-    const [hours, minutes] = window.start.split(':').map(Number);
-    const offset = (hours * 60 + minutes) * 60_000;
+    const offset = windowStartMinute(window) * 60_000;
     return [today, today - DAY_MS].some((day) => {
       const start = day + offset;
       return (

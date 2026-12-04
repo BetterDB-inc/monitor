@@ -4,6 +4,7 @@ import {
   PLACEMENT_VERIFY_MAX_MINUTES,
   type PlacementPolicySaved,
   type PlacementSettings,
+  excludedShardNodeIds,
   placementLoosens,
 } from '@betterdb/shared';
 import { ApiError } from '../../api/client';
@@ -166,16 +167,24 @@ const FIELD_LABELS: Record<keyof PlacementSettings, string> = {
   autoRollback: 'Roll back worse moves',
 };
 
+type ShardNodes = ReadonlyArray<{ id: string; master: string }>;
+
 function AutoDropWarning({
   settings,
   form,
+  nodes,
 }: {
   settings: PlacementSettings;
   form: PlacementPolicyForm;
+  nodes: ShardNodes | null;
 }) {
   const result = settingsOf(form);
   if (!result.ok) return null;
-  const loosened = placementLoosens(settings, result.settings);
+  const typed = result.settings;
+  const saved = nodes
+    ? { ...typed, excludedShardIds: excludedShardNodeIds(typed.excludedShardIds, nodes) }
+    : typed;
+  const loosened = placementLoosens(settings, saved);
   if (loosened.length === 0) return null;
   return (
     <p role="status" className="text-sm text-amber-600 dark:text-amber-400">
@@ -188,12 +197,14 @@ function PolicyForm({
   settings,
   version,
   autoOn,
+  nodes,
   onSave,
   onClose,
 }: {
   settings: PlacementSettings;
   version: number;
   autoOn: boolean;
+  nodes: ShardNodes | null;
   onSave: (settings: PlacementSettings, version: number) => Promise<PlacementPolicySaved>;
   onClose: () => void;
 }) {
@@ -356,7 +367,7 @@ function PolicyForm({
             onCheckedChange={(checked) => update({ autoRollback: checked })}
           />
         </div>
-        {autoOn && <AutoDropWarning settings={settings} form={form} />}
+        {autoOn && <AutoDropWarning settings={settings} form={form} nodes={nodes} />}
         {notExpanded && (
           <p role="status" className="text-sm text-amber-600 dark:text-amber-400">
             {`Saved, but the shard's other nodes were not added: ${notExpanded}. A failover can move an excluded shard out of the list. Save again once the cluster answers.`}
@@ -396,6 +407,7 @@ export function PlacementPolicyDrawer({
   settings,
   version,
   autoOn = false,
+  nodes = null,
   onSave,
 }: {
   open: boolean;
@@ -403,6 +415,7 @@ export function PlacementPolicyDrawer({
   settings: PlacementSettings;
   version: number;
   autoOn?: boolean;
+  nodes?: ShardNodes | null;
   onSave: (settings: PlacementSettings, version: number) => Promise<PlacementPolicySaved>;
 }) {
   return (
@@ -423,6 +436,7 @@ export function PlacementPolicyDrawer({
             settings={settings}
             version={version}
             autoOn={autoOn}
+            nodes={nodes}
             onSave={onSave}
             onClose={() => onOpenChange(false)}
           />

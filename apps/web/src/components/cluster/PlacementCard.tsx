@@ -8,9 +8,9 @@ import {
   type PlacementStatus,
   type PlacementSupportReason,
 } from '@betterdb/shared';
-import { useState } from 'react';
+import { useState, type ComponentProps } from 'react';
 import { useCanMutate } from '../../hooks/useCanMutate';
-import { usePlacement } from '../../hooks/usePlacement';
+import { usePlacement, usePlacementNodes } from '../../hooks/usePlacement';
 import { RebalanceSuggestion } from '../anomalies/RebalanceSuggestion';
 import { REBALANCE_BLOCKED, formatRatio } from '../anomalies/anomaly-display';
 import type { RebalanceExecutionBlocker } from '../../types/anomaly';
@@ -395,6 +395,19 @@ function Recommendations({ status, stale }: { status: PlacementStatus; stale: bo
   );
 }
 
+function ShardAwarePolicyDrawer({
+  connectionId,
+  ...props
+}: { connectionId: string } & Omit<ComponentProps<typeof PlacementPolicyDrawer>, 'nodes'>) {
+  const { nodes } = usePlacementNodes(connectionId);
+  const shardNodes =
+    nodes?.map((node) => ({
+      id: node.id,
+      master: node.role === 'replica' ? (node.masterId ?? '-') : '-',
+    })) ?? null;
+  return <PlacementPolicyDrawer {...props} nodes={shardNodes} />;
+}
+
 export function PlacementCard({ connectionId }: { connectionId: string | undefined }) {
   return <ClusterPlacementCard key={connectionId ?? ''} connectionId={connectionId} />;
 }
@@ -465,7 +478,8 @@ function ClusterPlacementCard({ connectionId }: { connectionId: string | undefin
               <Button size="sm" variant="outline" onClick={() => setPolicyOpen(true)}>
                 {canMutate ? 'Edit policy' : 'View policy'}
               </Button>
-              <PlacementPolicyDrawer
+              <ShardAwarePolicyDrawer
+                connectionId={connectionId}
                 open={policyOpen}
                 onOpenChange={setPolicyOpen}
                 settings={status.settings}

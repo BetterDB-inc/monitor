@@ -7,8 +7,10 @@ import {
   PLACEMENT_BREAKER_COUNT,
   PLACEMENT_BREAKER_WINDOW_MS,
   autoDropReason,
+  autoSupportHere,
   type AutoDropInput,
 } from '../placement-auto';
+import type { PlacementSupport } from '@betterdb/shared';
 
 const HOUR = 60 * 60_000;
 const NOW = 1_800_000_000_000;
@@ -57,8 +59,6 @@ const worse = (overrides: Partial<PlacementAction> = {}) =>
 
 const input = (overrides: Partial<AutoDropInput> = {}): AutoDropInput => ({
   optIn,
-  host: '10.0.0.1',
-  port: 6379,
   issues: [],
   recent: [],
   now: NOW,
@@ -71,19 +71,10 @@ describe('autoDropReason', () => {
     expect(PLACEMENT_BREAKER_WINDOW_MS).toBe(86_400_000);
   });
 
-  it('drops on a host change', () => {
-    expect(autoDropReason(input({ host: '10.0.0.9' }))).toEqual({
-      reason: 'host_changed',
-      detail: 'The connection moved from 10.0.0.1:6379 to 10.0.0.9:6379.',
-    });
-  });
-
-  it('drops on a port change', () => {
-    expect(autoDropReason(input({ port: 6380 }))?.reason).toBe('host_changed');
-  });
-
   it.each([
     ['tier', 'Auto needs an Enterprise licence.'],
+    ['acl', 'NOPERM.'],
+    ['provider_managed', 'Managed.'],
     ['auto_flag_off', 'Auto is off on this install (BETTERDB_PLACEMENT_AUTO).'],
     ['flag_off', 'Running slot moves is off on this install (BETTERDB_SLOT_MIGRATION).'],
     ['no_sign_in', 'Auto needs a signed-in admin; this install runs without sign-in.'],
@@ -109,9 +100,7 @@ describe('autoDropReason', () => {
   it.each([
     ['server_version', 'A primary runs Valkey 8.1.'],
     ['command_unavailable', 'CLUSTER MIGRATESLOTS is renamed.'],
-    ['acl', 'NOPERM.'],
     ['memory_storage', 'Memory.'],
-    ['provider_managed', 'Managed.'],
     ['not_cluster', 'Not a cluster.'],
     ['per_node_connections', 'Per node.'],
     ['not_dialed', 'Through an agent.'],
@@ -129,11 +118,11 @@ describe('autoDropReason', () => {
         input({
           issues: [
             { reason: 'slot_stats_off', detail: 'Per-slot load is not collected.' },
-            { reason: 'acl', detail: 'NOPERM.' },
+            { reason: 'memory_storage', detail: 'Memory.' },
           ],
         }),
       )?.detail,
-    ).toBe('Auto is no longer supported: NOPERM.');
+    ).toBe('Auto is no longer supported: Memory.');
   });
 
   it('drops after 2 rolled-back or ineffective actions in 24 h', () => {
@@ -203,5 +192,36 @@ describe('autoDropReason', () => {
 
   it('keeps Auto otherwise', () => {
     expect(autoDropReason(input({ recent: [worse(), action({ id: 'a2' })] }))).toBeNull();
+  });
+});
+
+describe('autoSupportHere', () => {
+  const open = (mode: boolean) => ({ available: mode, blockedBy: null });
+  const support: PlacementSupport = {
+    issues: [],
+    modes: { observe: open(true), recommend: open(true), approve: open(true), auto: open(true) },
+  };
+
+  it('keeps Auto on the address the opt-in was given for', () => {
+    expect(autoSupportHere(support, optIn, '10.0.0.1', 6379)).toBe(support);
+  });
+
+  it.each([
+    ['another host', '10.0.0.9', 6379],
+    ['another port', '10.0.0.1', 6380],
+  ])('holds Auto on this monitor when it reaches the cluster at %s', (_name, host, port) => {
+    expect(autoSupportHere(support, optIn, host, port)).toEqual({
+      issues: [
+        {
+          reason: 'host_changed',
+          detail: `Auto was turned on for 10.0.0.1:6379, and this monitor connects to ${host}:${port}.`,
+        },
+      ],
+      modes: { ...support.modes, auto: { available: false, blockedBy: 'host_changed' } },
+    });
+  });
+
+  it('leaves the support alone without an opt-in', () => {
+    expect(autoSupportHere(support, null, '10.0.0.9', 6379)).toBe(support);
   });
 });

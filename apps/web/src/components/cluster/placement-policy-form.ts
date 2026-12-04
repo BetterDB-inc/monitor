@@ -3,6 +3,7 @@ import type { PlacementMaintenanceWindow, PlacementSettings } from '@betterdb/sh
 export const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
 
 const GIB = 1024 ** 3;
+const MINUTES_PER_DAY = 24 * 60;
 const LAST_SLOT = 16383;
 
 export type NumberField =
@@ -112,6 +113,10 @@ function windowsOf(text: string, errors: string[]): PlacementMaintenanceWindow[]
         errors.push(
           `Maintenance window ${index + 1}: write it as days, start and minutes, for example "Mon,Tue 02:00 120"`,
         );
+        return;
+      }
+      if (durationMinutes < 1 || durationMinutes > MINUTES_PER_DAY) {
+        errors.push(`Maintenance window ${index + 1}: minutes must be from 1 to ${MINUTES_PER_DAY}`);
         return;
       }
       windows.push({ days: days as number[], start, durationMinutes });

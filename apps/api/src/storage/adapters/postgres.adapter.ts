@@ -14,6 +14,7 @@ import {
   parseNodeAvailabilityZones,
   readStoredAutoOptIn,
   readStoredPlacementMode,
+  placementAutoFieldsOf,
   readStoredAutoDrop,
   readStoredPlacementSettings,
   PLACEMENT_OPEN_STATES,
@@ -94,8 +95,6 @@ import type {
   ReadinessDimension,
   ScalingReadinessSettings,
   PlacementPolicy,
-  PlacementAutoOptIn,
-  PlacementAutoDrop,
   PlacementAutoDropWrite,
   PlacementModeWrite,
   PlacementModeSaved,
@@ -4927,8 +4926,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       ...(row.paused_at === null || row.paused_at === undefined
         ? {}
         : { pausedAt: Number(row.paused_at) }),
-      ...autoOptInOf(optIn),
-      ...autoDropOf(readStoredAutoDrop(row.auto_drop)),
+      ...placementAutoFieldsOf(optIn, readStoredAutoDrop(row.auto_drop)),
     };
   }
 
@@ -8728,10 +8726,4 @@ function normaliseNodeSegments(raw: unknown): StoredCaptureSession['nodeSegments
   }
 }
 
-function autoDropOf(drop: PlacementAutoDrop | null): { autoDrop?: PlacementAutoDrop } {
-  return drop ? { autoDrop: drop } : {};
-}
 
-function autoOptInOf(optIn: PlacementAutoOptIn | null): { autoOptIn?: PlacementAutoOptIn } {
-  return optIn ? { autoOptIn: optIn } : {};
-}
