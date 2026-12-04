@@ -433,11 +433,11 @@ describe('PlacementProposer', () => {
 
   it('proposes from the policy list it is given without listing the policies again', async () => {
     const t = setup();
-    const { policy } = await t.store.savePlacementMode({
+    const { policy } = (await t.store.savePlacementMode({
       connectionId: 'seed',
       mode: 'approve',
       updatedAt: START,
-    });
+    }))!;
     const list = jest.spyOn(t.store, 'listPlacementPolicies');
 
     await t.proposer.tick([policy]);

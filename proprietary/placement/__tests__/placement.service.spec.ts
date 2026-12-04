@@ -1523,6 +1523,28 @@ describe('PlacementService', () => {
       });
     });
 
+    it('refuses an Auto opt-in read before a loosening save dropped Auto and landed', async () => {
+      const { service, storage } = await optedIn();
+      const write = storage.savePlacementMode.bind(storage);
+      jest.spyOn(storage, 'savePlacementMode').mockImplementationOnce(async (each) => {
+        await service.setSettings('seed', { ...DEFAULT_PLACEMENT_SETTINGS, maxMigrationsPerHour: 6 }, 0);
+        return write(each);
+      });
+
+      await expect(service.setMode('seed', 'auto', admin, 'seed')).rejects.toBeInstanceOf(
+        PlacementPolicyConflictError,
+      );
+
+      const stored = await storage.getPlacementPolicy('seed');
+      expect(stored).toMatchObject({
+        mode: 'approve',
+        version: 1,
+        settings: { maxMigrationsPerHour: 6 },
+        autoDrop: { reason: 'policy_loosened' },
+      });
+      expect(stored?.autoOptIn).toBeUndefined();
+    });
+
     it('keeps Auto when a loosening save is at a version that is no longer stored', async () => {
       const { service, storage } = await optedIn();
 
