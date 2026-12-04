@@ -1680,6 +1680,19 @@ describe('PlacementService', () => {
       );
     });
 
+    it('sends a null email for a Pause in Auto made without sign-in', async () => {
+      const { service, webhooks } = await optedIn();
+
+      await service.pause('seed', { ...pauseRequest, actor: ANONYMOUS_PLACEMENT_ACTOR });
+
+      expect(webhooks.dispatchPlacementModeChanged).toHaveBeenCalledWith(
+        expect.objectContaining({
+          reason: 'paused',
+          actor: { via: 'anonymous', userId: 'anonymous', email: null },
+        }),
+      );
+    });
+
     it('sends no mode webhook for a pause outside Auto', async () => {
       const { service, webhooks } = await setup();
       await service.setMode('seed', 'approve', admin);

@@ -1118,7 +1118,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
         from: 'auto',
         to: 'auto',
         reason: 'paused',
-        actor: { via, userId, email },
+        actor: { via, userId, email: via === 'anonymous' ? null : email },
         detail: null,
       });
     }
