@@ -395,6 +395,7 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async validateLicenseBackground(forceOnline = false): Promise<EntitlementResponse> {
+    const epoch = this.stateEpoch;
     try {
       const result = await this.validateLicense(forceOnline);
       this.isValidated = true;
@@ -406,7 +407,7 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
       return result;
     } catch (error) {
       this.logger.warn(`License validation failed: ${(error as Error).message}, remaining in Community tier`);
-      this.validationThrew = true;
+      if (this.stateEpoch === epoch) this.validationThrew = true;
       this.isValidated = true;
       this.logger.log('License validation complete (fallback), isValidated=true');
       return this.getCommunityEntitlement(LICENSE_VALIDATION_FAILED);
@@ -889,6 +890,7 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
     this.source = 'online';
     this.validationPromise = Promise.resolve(info);
     this.isValidated = true;
+    this.validationThrew = false;
 
     // checkOnline skips token adoption for candidate keys — persist it now
     // that the key is committed. A token-less validation clears the previous
