@@ -1,0 +1,297 @@
+import { useState } from 'react';
+import { Link } from 'react-router-dom';
+import type { ActionKindStatus, ActionNodeResult, ActionView, InboxItem } from '@betterdb/shared';
+import { Card, CardContent } from '@/components/ui/card';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import { useActionMutations, useActionView } from '../../../hooks/useActions';
+import { formatTimeAgo } from '../../../lib/formatters';
+import { BlockerList, StateBadge } from './ActionBadges';
+import { errorMessage, nodeCountOf, refusalBlockers } from './action-text';
+
+export const RECOMMEND_MODE_NOTE =
+  'This kind is in Recommend mode. Change it in Settings to run actions.';
+export const OBSERVE_MODE_NOTE =
+  'This kind is in Observe mode. Change it in Settings to run actions.';
+export const READ_ONLY_NOTE = 'Only an admin can approve or reject actions.';
+
+export function CommandBlock({ action }: { action: Pick<ActionView, 'commands'> }) {
+  if (action.commands.length === 0) {
+    return <p className="text-sm text-muted-foreground">No command needs to be sent.</p>;
+  }
+  return (
+    <pre
+      className="text-xs font-mono bg-muted rounded p-2 overflow-x-auto"
+      data-testid="action-commands"
+    >
+      {action.commands.map((command) => `${command.address}  ${command.command}`).join('\n')}
+    </pre>
+  );
+}
+
+export function NodeResults({ nodes }: { nodes: ActionNodeResult[] }) {
+  if (nodes.length === 0) return null;
+  return (
+    <ul className="text-sm space-y-1" data-testid="action-node-results">
+      {nodes.map((node) => (
+        <li key={node.nodeId}>
+          <span className="font-mono">{node.address}</span>: {node.status.replace('_', ' ')}
+          {node.before !== null || node.after !== null
+            ? ` (${node.before ?? '?'} → ${node.after ?? '?'})`
+            : ''}
+          {node.message ? ` — ${node.message}` : ''}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+interface ActionCardProps {
+  item: InboxItem & { action: ActionView };
+  connectionId: string;
+  kind: ActionKindStatus | undefined;
+  canMutate: boolean;
+  highlighted?: boolean;
+}
+
+export function ActionCard({ item, connectionId, kind, canMutate, highlighted }: ActionCardProps) {
+  const listed = item.action;
+  const open =
+    listed.state === 'proposed' || listed.state === 'approved' || listed.state === 'running';
+  const { data: fresh } = useActionView(connectionId, listed.id, {
+    enabled: open,
+    poll: listed.state === 'proposed' ? 'slow' : 'fast',
+  });
+  const action = fresh ?? listed;
+  const { approve, reject } = useActionMutations(connectionId);
+  const [persist, setPersist] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const [rejecting, setRejecting] = useState(false);
+  const [reason, setReason] = useState('');
+  const [error, setError] = useState<unknown>(null);
+
+  const gate = action.gate;
+  const effective = kind?.effectiveMode;
+  // A revert runs whatever the kind's mode is, so the mode never holds its Approve button.
+  const modeNote =
+    action.revertOf !== null
+      ? null
+      : effective === 'observe'
+        ? OBSERVE_MODE_NOTE
+        : effective === 'recommend'
+          ? RECOMMEND_MODE_NOTE
+          : null;
+  const disabledReason = !canMutate
+    ? READ_ONLY_NOTE
+    : modeNote
+      ? modeNote
+      : gate && !gate.allowed
+        ? `Waits for: ${gate.blockers[0]?.detail ?? 'a safety check'}`
+        : null;
+  const refused = refusalBlockers(error);
+  const nodes = nodeCountOf(action);
+
+  const onApprove = async () => {
+    setError(null);
+    try {
+      await approve.mutateAsync({
+        id: action.id,
+        ...(action.kind === 'config_set' && action.revertOf === null ? { persist } : {}),
+      });
+      setConfirming(false);
+    } catch (err) {
+      setConfirming(false);
+      setError(err);
+    }
+  };
+
+  const onReject = async () => {
+    setError(null);
+    try {
+      await reject.mutateAsync({ id: action.id, reason: reason.trim() || undefined });
+      setRejecting(false);
+    } catch (err) {
+      setError(err);
+    }
+  };
+
+  return (
+    <Card id={`action-${action.id}`} className={highlighted ? 'ring-2 ring-primary' : undefined}>
+      <CardContent className="space-y-3 pt-6">
+        <div className="flex items-start justify-between gap-4">
+          <div>
+            <p className="text-xs text-muted-foreground">
+              {item.kindLabel} · waiting {formatTimeAgo(action.createdAt)}
+            </p>
+            <h3 className="font-medium">{action.title}</h3>
+          </div>
+          <StateBadge state={action.state} />
+        </div>
+        <p className="text-sm">{action.reason}</p>
+        <CommandBlock action={action} />
+        {gate && action.state === 'proposed' && (
+          <BlockerList blockers={gate.blockers} warnings={gate.warnings} />
+        )}
+        {refused && (
+          <div className="rounded border border-destructive/50 p-2" data-testid="action-refused">
+            <p className="text-sm font-medium">The approval was refused:</p>
+            <BlockerList blockers={refused} />
+          </div>
+        )}
+        {error !== null && !refused && (
+          <p className="text-sm text-destructive">{errorMessage(error)}</p>
+        )}
+        {(action.state === 'approved' || action.state === 'running') && (
+          <div className="space-y-1">
+            <p className="text-sm font-medium">
+              {action.state === 'approved' ? 'Waiting to run' : 'Running'}
+            </p>
+            {action.state === 'approved' && gate && gate.blockers.length > 0 && (
+              <div data-testid="action-held">
+                <p className="text-sm text-muted-foreground">
+                  It runs once this clears, and ends Blocked if it has not 10 minutes after the
+                  approval:
+                </p>
+                <BlockerList blockers={gate.blockers} warnings={gate.warnings} />
+              </div>
+            )}
+            <NodeResults nodes={action.result?.nodes ?? []} />
+            {action.state === 'approved' && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={onReject}
+                disabled={!canMutate || reject.isPending}
+              >
+                Cancel this action
+              </Button>
+            )}
+          </div>
+        )}
+        {action.state === 'proposed' && (
+          <>
+            {action.kind === 'config_set' && action.revertOf === null && (
+              <label className="flex items-start gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={persist}
+                  onChange={(event) => setPersist(event.target.checked)}
+                  disabled={!canMutate}
+                />
+                <span>
+                  Also write it to the config file (CONFIG REWRITE)
+                  <span className="block text-xs text-muted-foreground">
+                    Without this the change is lost when a node restarts.
+                  </span>
+                </span>
+              </label>
+            )}
+            {rejecting ? (
+              <div className="flex gap-2 items-center">
+                <Input
+                  value={reason}
+                  onChange={(event) => setReason(event.target.value)}
+                  placeholder="Reason (optional)"
+                  maxLength={500}
+                  aria-label="Reason for rejecting"
+                />
+                <Button
+                  variant="destructive"
+                  size="sm"
+                  onClick={onReject}
+                  disabled={reject.isPending}
+                >
+                  Confirm reject
+                </Button>
+                <Button variant="ghost" size="sm" onClick={() => setRejecting(false)}>
+                  Cancel
+                </Button>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2">
+                <span title={disabledReason ?? undefined}>
+                  <Button
+                    size="sm"
+                    onClick={() => setConfirming(true)}
+                    disabled={disabledReason !== null || approve.isPending}
+                  >
+                    Approve
+                  </Button>
+                </span>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setRejecting(true)}
+                  disabled={!canMutate}
+                >
+                  Reject
+                </Button>
+              </div>
+            )}
+            {disabledReason && <p className="text-xs text-muted-foreground">{disabledReason}</p>}
+          </>
+        )}
+      </CardContent>
+      <Dialog open={confirming} onOpenChange={setConfirming}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Run this action?</DialogTitle>
+            <DialogDescription>
+              BetterDB sends these commands one node at a time and stops at the first failure.
+            </DialogDescription>
+          </DialogHeader>
+          <CommandBlock action={action} />
+          {action.kind === 'config_set' && (
+            <p className="text-sm">
+              {(
+                action.revertOf === null
+                  ? persist
+                  : (action.payload as { persist?: boolean }).persist
+              )
+                ? 'It will also run CONFIG REWRITE on each changed node.'
+                : 'It will not write the config file.'}
+            </p>
+          )}
+          <DialogFooter>
+            <Button variant="ghost" onClick={() => setConfirming(false)}>
+              Cancel
+            </Button>
+            <Button onClick={onApprove} disabled={approve.isPending}>
+              Run on {nodes} node{nodes === 1 ? '' : 's'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </Card>
+  );
+}
+
+export function SourceCard({ item }: { item: InboxItem }) {
+  return (
+    <Card id={`inbox-${item.id}`}>
+      <CardContent className="space-y-2 pt-6">
+        <div className="flex items-start justify-between gap-4">
+          <div>
+            <p className="text-xs text-muted-foreground">
+              {item.kindLabel} · waiting {formatTimeAgo(item.createdAt)}
+            </p>
+            <h3 className="font-medium">{item.title}</h3>
+          </div>
+          <StateBadge state={item.state} />
+        </div>
+        {item.reason && <p className="text-sm">{item.reason}</p>}
+        <Link to={item.link} className="text-sm text-primary underline">
+          Review
+        </Link>
+      </CardContent>
+    </Card>
+  );
+}
