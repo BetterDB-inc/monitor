@@ -5072,6 +5072,9 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (params.verifiedFrom !== undefined) {
       where.push(`verified_at >= ${arg(params.verifiedFrom)}`);
     }
+    if (params.openOrEndedFrom !== undefined) {
+      where.push(`(ended_at IS NULL OR ended_at >= ${arg(params.openOrEndedFrom)})`);
+    }
     if (params.from !== undefined) where.push(`created_at >= ${arg(params.from)}`);
     if (params.to !== undefined) where.push(`created_at <= ${arg(params.to)}`);
     if (params.cursor) {

@@ -1029,6 +1029,22 @@ describe.each([
     expect(page.items.map((each) => each.id)).toEqual(['old']);
   });
 
+  it('lists the actions still open or ended since a time, whenever they were created', async () => {
+    await storage.createPlacementAction(
+      action('old', { state: 'succeeded', createdAt: 100, endedAt: 500 }),
+      [],
+    );
+    await storage.createPlacementAction(
+      action('ended', { state: 'failed', createdAt: 300, endedAt: 350 }),
+      [],
+    );
+    await storage.createPlacementAction(action('open', { state: 'approved', createdAt: 200 }), []);
+
+    const page = await storage.listPlacementActions('conn-a', { openOrEndedFrom: 400 });
+
+    expect(page.items.map((each) => each.id)).toEqual(['open', 'old']);
+  });
+
   it('lists only the actions that started when asked to', async () => {
     await storage.createPlacementAction(action('never', { state: 'expired', createdAt: 300 }), []);
     await storage.createPlacementAction(

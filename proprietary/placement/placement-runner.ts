@@ -1,5 +1,6 @@
 import type {
   PlacementAction,
+  PlacementActionPage,
   PlacementActionState,
   PlacementApprover,
   PlacementBlocker,
@@ -2169,20 +2170,21 @@ export class PlacementRunner implements SlotMoveFollower {
     await this.follow(seedId, { connectionId });
     const now = this.now();
     this.forgetOld(now);
-    const page = await this.store.listPlacementActions(seedId, {
-      limit: 100,
-      startedOnly: true,
-    });
+    const live = await this.liveActions(seedId, now - REBALANCE_RUN_KEPT_MS);
+    const moves = new Map(
+      live.filter((action) => action.kind === 'spread').map((action) => [action.id, action]),
+    );
+    for (const action of live) {
+      if (action.kind !== 'rollback' || action.rollbackOf === null) continue;
+      if (moves.has(action.rollbackOf)) continue;
+      const original = (await this.store.getPlacementAction(action.rollbackOf))?.action;
+      if (original?.kind === 'spread') moves.set(original.id, original);
+    }
     const recent = (endedAt: number | null) =>
       endedAt === null || now - endedAt < REBALANCE_RUN_KEPT_MS;
-    const started = page.items.filter(
-      (action) =>
-        action.kind === 'spread' &&
-        action.startedAt !== null &&
-        (recent(action.endedAt) || action.rolledBackBy !== null),
-    );
     const views: RebalanceRunView[] = [];
-    for (const action of started) {
+    for (const action of moves.values()) {
+      if (action.startedAt === null) continue;
       const { action: settled, rollback } = await this.settledRollback(action);
       if (!recent(settled.endedAt) && (!rollback || !recent(rollback.endedAt))) continue;
       const entry =
@@ -2191,6 +2193,21 @@ export class PlacementRunner implements SlotMoveFollower {
       views.push(actionRunView(settled, entry.steps, rollback?.state));
     }
     return views.sort((a, b) => b.startedAt - a.startedAt);
+  }
+
+  private async liveActions(seedId: string, endedFrom: number): Promise<PlacementAction[]> {
+    const actions: PlacementAction[] = [];
+    let cursor: string | null = null;
+    do {
+      const page: PlacementActionPage = await this.store.listPlacementActions(seedId, {
+        openOrEndedFrom: endedFrom,
+        limit: 200,
+        ...(cursor === null ? {} : { cursor }),
+      });
+      actions.push(...page.items);
+      cursor = page.nextCursor;
+    } while (cursor !== null);
+    return actions;
   }
 
   async cancelSource(

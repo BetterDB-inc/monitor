@@ -6279,6 +6279,55 @@ describe('PlacementRunner', () => {
         }
       });
 
+      it('shows a rollback by hand of a move that more than 100 later runs pushed down the list', async () => {
+        const wall = jest.spyOn(Date, 'now').mockImplementation(() => now);
+        try {
+          await passed();
+          const move = await stored();
+          for (let index = 0; index < 100; index += 1) {
+            const at = now + index + 1;
+            await store.createPlacementAction(
+              {
+                ...move,
+                id: `later-${index}`,
+                state: 'failed',
+                createdAt: at,
+                startedAt: at,
+                endedAt: at,
+                verifiedAt: null,
+              },
+              [],
+            );
+          }
+          now += 2 * 60 * MINUTE;
+          await one.rollbackAction('action-1', ACTOR, 'ui');
+
+          const runs = await one.followRuns('seed-a');
+
+          expect(runs).toHaveLength(1);
+          expect(runs[0]).toMatchObject({ state: 'rolling_back', rollback: 'running' });
+        } finally {
+          wall.mockRestore();
+        }
+      });
+
+      it('reads no rollback of a run that is too old to show', async () => {
+        const wall = jest.spyOn(Date, 'now').mockImplementation(() => now);
+        try {
+          await passed();
+          await one.rollbackAction('action-1', ACTOR, 'ui');
+          await finishRollback();
+          now += 2 * 60 * MINUTE;
+          const reads = jest.spyOn(store, 'getPlacementAction');
+
+          expect(await one.followRuns('seed-a')).toEqual([]);
+
+          expect(reads.mock.calls.filter(([id]) => id === 'action-2')).toEqual([]);
+        } finally {
+          wall.mockRestore();
+        }
+      });
+
       it('refuses to cancel a move whose rollback by hand is running and leaves the rollback running', async () => {
         await passed();
         await one.rollbackAction('action-1', ACTOR, 'ui');
