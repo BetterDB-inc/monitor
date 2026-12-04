@@ -1274,14 +1274,16 @@ export class PlacementRunner implements SlotMoveFollower {
     return { status: 'ready', plan: rollbackPlanOf(read.action, steps) };
   }
 
+  private linkedRollbackOf(action: PlacementAction): Promise<Entry | null> {
+    if (action.kind === 'rollback' || action.rolledBackBy === null) return Promise.resolve(null);
+    return this.store.getPlacementAction(action.rolledBackBy);
+  }
+
   private async rollbackRefusalOf(
     read: Entry,
     ownerOf: (slot: number) => string | undefined,
   ): Promise<PlacementRollbackRefusal | null> {
-    const previous =
-      read.action.rolledBackBy === null
-        ? null
-        : ((await this.store.getPlacementAction(read.action.rolledBackBy))?.action.state ?? null);
+    const previous = (await this.linkedRollbackOf(read.action))?.action.state ?? null;
     return rollbackRefusal(read.action, read.steps, ownerOf, this.now(), previous);
   }
 
@@ -1771,16 +1773,13 @@ export class PlacementRunner implements SlotMoveFollower {
   private async settledRollback(
     action: PlacementAction,
   ): Promise<{ action: PlacementAction; rollback: PlacementAction | null }> {
-    if (action.kind === 'rollback' || action.rolledBackBy === null) {
-      return { action, rollback: null };
-    }
     const failed = (err: unknown) =>
       this.warn(
         `Could not settle the rollback of placement action ${action.id}: ${errorText(err)}`,
       );
     let read: Entry | null;
     try {
-      read = await this.store.getPlacementAction(action.rolledBackBy);
+      read = await this.linkedRollbackOf(action);
     } catch (err) {
       failed(err);
       return { action, rollback: null };
@@ -2277,10 +2276,8 @@ export class PlacementRunner implements SlotMoveFollower {
 
   private async openRollbackOf(entries: readonly Entry[]): Promise<string | null> {
     for (const entry of entries) {
-      const id = entry.action.rolledBackBy;
-      if (id === null) continue;
-      const read = await this.store.getPlacementAction(id);
-      if (read && PLACEMENT_OPEN_STATES.includes(read.action.state)) return id;
+      const linked = await this.linkedRollbackOf(entry.action);
+      if (linked && PLACEMENT_OPEN_STATES.includes(linked.action.state)) return linked.action.id;
     }
     return null;
   }
@@ -2327,9 +2324,11 @@ export class PlacementRunner implements SlotMoveFollower {
           (actionId ? null : await this.openRollbackFrom(seedId, sourceShardId));
         return open ? { status: 'rolling_back', rollbackActionId: open } : { status: 'not_running' };
       }
-      const id = rolling.action.rolledBackBy;
-      const stored = id === null ? null : await this.store.getPlacementAction(id);
-      return { status: 'rolling_back', rollbackActionId: stored ? id : null };
+      const linked = await this.linkedRollbackOf(rolling.action);
+      if (!linked) return { status: 'rolling_back', rollbackActionId: null };
+      return PLACEMENT_OPEN_STATES.includes(linked.action.state)
+        ? { status: 'rolling_back', rollbackActionId: linked.action.id }
+        : { status: 'not_running' };
     }
     const step = entry.steps.find((each) => LIVE_STEP.includes(each.state));
     if (tripped && step && step.index !== tripped.stepIndex) return { status: 'not_running' };

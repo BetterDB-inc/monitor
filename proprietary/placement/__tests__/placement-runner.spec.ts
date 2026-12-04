@@ -5763,6 +5763,22 @@ describe('PlacementRunner', () => {
         expect((await rollback()).action.state).toBe('running');
       });
 
+      it('names no finished rollback when its move has not caught up with its end', async () => {
+        await verifyWorse();
+        await store.transitionPlacementAction('action-2', ['running'], { state: 'rolled_back' });
+        const transition = store.transitionPlacementAction.bind(store);
+        jest.spyOn(store, 'transitionPlacementAction').mockImplementation(async (...args) => {
+          if (args[0] === 'action-1' && args[1].includes('rolling_back')) return null;
+          return transition(...args);
+        });
+
+        const answer = await one.cancelAction('action-1', ACTOR);
+
+        expect(answer).not.toMatchObject({ rollbackActionId: 'action-2' });
+        expect(answer).toEqual({ status: 'not_running' });
+        expect((await stored()).state).toBe('rolling_back');
+      });
+
       it('names no rollback in the refusal while the rollback is not stored yet', async () => {
         const read = port.readSlotMoves.bind(port);
         port.readSlotMoves = async (connectionId?: string) => {
