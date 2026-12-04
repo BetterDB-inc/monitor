@@ -202,8 +202,10 @@ function issuesOf(facts: PlacementSupportFacts): PlacementSupportIssue[] {
       detail: 'The monitor reaches this cluster through an agent or OTLP and cannot open node connections.',
     });
   } else {
-    const server = serverIssue(facts.primaries) ?? commandIssue(facts.primaries);
+    const server = serverIssue(facts.primaries);
+    const command = commandIssue(facts.primaries);
     if (server) issues.push(server);
+    if (command && (!server || (server.unread && !command.unread))) issues.push(command);
   }
   if (facts.aclDenied) {
     issues.push({

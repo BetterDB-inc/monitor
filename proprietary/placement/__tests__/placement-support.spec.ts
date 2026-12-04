@@ -189,6 +189,21 @@ describe('judgePlacementSupport', () => {
     expect(verdict.issues[0].detail).toContain('b:2');
   });
 
+  it('keeps a definite missing MIGRATESLOTS next to a server version that could not be read', () => {
+    const verdict = judgePlacementSupport(
+      facts({
+        primaries: [
+          { address: 'a:1', server: null, migrateSlotsCommand: null },
+          { address: 'b:2', server: valkey9, migrateSlotsCommand: false },
+        ],
+      }),
+    );
+    expect(verdict.issues.map((issue) => [issue.reason, issue.unread ?? false])).toEqual([
+      ['server_version', true],
+      ['command_unavailable', false],
+    ]);
+  });
+
   it('treats an unread COMMAND INFO as command_unavailable', () => {
     const verdict = judgePlacementSupport(
       facts({ primaries: [{ address: 'a:1', server: valkey9, migrateSlotsCommand: null }] }),
