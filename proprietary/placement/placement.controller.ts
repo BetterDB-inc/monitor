@@ -360,6 +360,9 @@ export class PlacementController {
       if (err instanceof PlacementModeError) {
         throw new BadRequestException({ message: err.message, blockedBy: err.blockedBy });
       }
+      if (err instanceof PlacementPolicyConflictError) {
+        throw new ConflictException({ message: err.message, reason: 'version_conflict' });
+      }
       throw err;
     }
   }

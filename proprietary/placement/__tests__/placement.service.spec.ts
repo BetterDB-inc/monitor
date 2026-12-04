@@ -1136,6 +1136,26 @@ describe('PlacementService', () => {
       expect(status).toMatchObject({ mode: 'auto', effectiveMode: 'auto', autoOptIn: optIn });
     });
 
+    it('answers a conflict when the policy is saved after Auto read its version', async () => {
+      const { service, storage, webhooks } = await setup();
+      const read = storage.getPlacementPolicy.bind(storage);
+      jest.spyOn(storage, 'getPlacementPolicy').mockImplementationOnce(async (id) => {
+        const policy = await read(id);
+        await service.setSettings('seed', { ...DEFAULT_PLACEMENT_SETTINGS, sustainMinutes: 45 }, 0);
+        return policy;
+      });
+
+      await expect(service.setMode('seed', 'auto', admin, 'seed')).rejects.toBeInstanceOf(
+        PlacementPolicyConflictError,
+      );
+
+      const stored = await storage.getPlacementPolicy('seed');
+      expect(stored?.mode).not.toBe('auto');
+      expect(stored?.autoOptIn).toBeUndefined();
+      expect(stored?.version).toBe(1);
+      expect(webhooks.dispatchPlacementModeChanged).not.toHaveBeenCalled();
+    });
+
     it('sends placement.mode.changed with reason admin', async () => {
       const { service, webhooks } = await setup();
 

@@ -4890,7 +4890,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     };
   }
 
-  async savePlacementMode(write: PlacementModeWrite): Promise<PlacementModeSaved> {
+  async savePlacementMode(write: PlacementModeWrite): Promise<PlacementModeSaved | null> {
     return this.inTransaction(async (client) => {
       await client.query(
         `SELECT pg_advisory_xact_lock(hashtext('betterdb.placement-mode:' || current_schema() || ':' || $1))`,
@@ -4901,6 +4901,10 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
          FROM placement_policies WHERE connection_id = $1 FOR UPDATE`,
         [write.connectionId],
       );
+      const optInVersion = write.autoOptIn ? write.autoOptIn.policyVersion : null;
+      if (optInVersion !== null && Number(replaced.rows[0]?.version ?? 0) !== optInVersion) {
+        return null;
+      }
       const result = await client.query(
         `INSERT INTO placement_policies (connection_id, mode, updated_at, auto_opt_in)
          VALUES ($1, $2, $3, $4)
@@ -4908,6 +4912,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
            mode = EXCLUDED.mode,
            updated_at = EXCLUDED.updated_at,
            auto_opt_in = CASE WHEN $5 THEN EXCLUDED.auto_opt_in ELSE placement_policies.auto_opt_in END
+         WHERE $6::integer IS NULL OR placement_policies.version = $6::integer
          RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in`,
         [
           write.connectionId,
@@ -4915,8 +4920,10 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
           write.updatedAt,
           write.autoOptIn ? JSON.stringify(write.autoOptIn) : null,
           write.autoOptIn !== undefined,
+          optInVersion,
         ],
       );
+      if (result.rows.length === 0) return null;
       return {
         policy: this.placementPolicyFromRow(result.rows[0]),
         replacedMode: replaced.rows[0] ? this.placementPolicyFromRow(replaced.rows[0]).mode : null,

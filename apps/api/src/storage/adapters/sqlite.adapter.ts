@@ -4984,12 +4984,15 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     };
   }
 
-  async savePlacementMode(write: PlacementModeWrite): Promise<PlacementModeSaved> {
+  async savePlacementMode(write: PlacementModeWrite): Promise<PlacementModeSaved | null> {
     const db = this.db;
     if (!db) throw new Error('Database not initialized');
     const optIn = write.autoOptIn ? JSON.stringify(write.autoOptIn) : null;
-    return db.transaction((): PlacementModeSaved => {
+    return db.transaction((): PlacementModeSaved | null => {
       const replaced = this.readPlacementPolicy(write.connectionId);
+      if (write.autoOptIn && (replaced?.version ?? 0) !== write.autoOptIn.policyVersion) {
+        return null;
+      }
       db.prepare(
         `INSERT INTO placement_policies (connection_id, mode, updated_at, auto_opt_in)
          VALUES (?, ?, ?, ?)
@@ -5007,7 +5010,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       const policy = this.readPlacementPolicy(write.connectionId);
       if (!policy) throw new Error('Placement policy was not saved');
       return { policy, replacedMode: replaced?.mode ?? null };
-    })();
+    }).immediate();
   }
 
   async savePlacementSettings(
