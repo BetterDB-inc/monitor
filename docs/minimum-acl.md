@@ -118,13 +118,13 @@ The `migration_cancel` action on the [Actions page](actions.md) sends `CLUSTER C
 
 ### Actions: apply a recommended config change
 
-The `config_set` action on the [Actions page](actions.md) sends `CONFIG SET` to every node, and `CONFIG REWRITE` when you ask for the change to be written to the config file, only with `BETTERDB_CONFIG_ACTIONS=true`:
+The `config_set` action on the [Actions page](actions.md) reads a short list of parameters with `CONFIG GET` and the server version with `INFO server` on every node of the cluster, and sends `CONFIG SET` only to the nodes that differ from the rest, and `CONFIG REWRITE` when you tick **Also run CONFIG REWRITE**, only with `BETTERDB_CONFIG_ACTIONS=true`. The base rule set above already has `+config|get` and `+info`; add them if your user was made without them:
 
 ```
-+config|set +config|rewrite
++config|get +config|set +config|rewrite
 ```
 
-ACLs can't limit `CONFIG SET` to one parameter. This grant lets the BetterDB user change any setting on the server. Leave out `+config|rewrite` if you never tick **Also write it to the config file**.
+ACLs can't limit `CONFIG SET` to one parameter. This grant lets the BetterDB user change any setting on the server; BetterDB itself only sets the parameters listed on the [Actions page](actions.md#apply-a-recommended-config-change). Leave out `+config|rewrite` if you never tick **Also run CONFIG REWRITE**.
 
 ### Migration analysis
 
