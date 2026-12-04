@@ -1159,6 +1159,26 @@ describe('PlacementService', () => {
       });
     });
 
+    it('answers a conflict when the policy is saved after Auto read its version', async () => {
+      const { service, storage, webhooks } = await setup();
+      const read = storage.getPlacementPolicy.bind(storage);
+      jest.spyOn(storage, 'getPlacementPolicy').mockImplementationOnce(async (id) => {
+        const policy = await read(id);
+        await service.setSettings('seed', { ...DEFAULT_PLACEMENT_SETTINGS, sustainMinutes: 45 }, 0);
+        return policy;
+      });
+
+      await expect(service.setMode('seed', 'auto', admin, 'seed')).rejects.toBeInstanceOf(
+        PlacementPolicyConflictError,
+      );
+
+      const stored = await storage.getPlacementPolicy('seed');
+      expect(stored?.mode).not.toBe('auto');
+      expect(stored?.autoOptIn).toBeUndefined();
+      expect(stored?.version).toBe(1);
+      expect(webhooks.dispatchPlacementModeChanged).not.toHaveBeenCalled();
+    });
+
     it('sends placement.mode.changed with reason admin', async () => {
       const { service, webhooks } = await setup();
 
@@ -1505,6 +1525,28 @@ describe('PlacementService', () => {
         mode: 'auto',
         settings: { maxMigrationsPerHour: DEFAULT_PLACEMENT_SETTINGS.maxMigrationsPerHour },
       });
+    });
+
+    it('refuses an Auto opt-in read before a loosening save dropped Auto and landed', async () => {
+      const { service, storage } = await optedIn();
+      const write = storage.savePlacementMode.bind(storage);
+      jest.spyOn(storage, 'savePlacementMode').mockImplementationOnce(async (each) => {
+        await service.setSettings('seed', { ...DEFAULT_PLACEMENT_SETTINGS, maxMigrationsPerHour: 6 }, 0);
+        return write(each);
+      });
+
+      await expect(service.setMode('seed', 'auto', admin, 'seed')).rejects.toBeInstanceOf(
+        PlacementPolicyConflictError,
+      );
+
+      const stored = await storage.getPlacementPolicy('seed');
+      expect(stored).toMatchObject({
+        mode: 'approve',
+        version: 1,
+        settings: { maxMigrationsPerHour: 6 },
+        autoDrop: { reason: 'policy_loosened' },
+      });
+      expect(stored?.autoOptIn).toBeUndefined();
     });
 
     it('keeps Auto when a loosening save is at a version that is no longer stored', async () => {
