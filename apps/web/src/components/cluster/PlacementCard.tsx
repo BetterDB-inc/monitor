@@ -180,6 +180,9 @@ function EffectiveMode({ status }: { status: PlacementStatus }) {
     <p className="text-yellow-600 dark:text-yellow-500">
       {`${MODE_LABELS[status.mode]} is set, but this cluster runs as ${MODE_LABELS[status.effectiveMode]}`}
       {issue ? `: ${issue.detail}` : '.'}
+      {status.mode === 'auto' && status.effectiveMode === 'approve'
+        ? ' Until Auto can run, slot moves are proposed here and each one needs an approval.'
+        : null}
     </p>
   );
 }

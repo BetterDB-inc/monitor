@@ -3618,6 +3618,36 @@ describe('PlacementService in Approve mode', () => {
     expect(anomaly.placementActionProposed).toHaveBeenCalledTimes(1);
   });
 
+  it('proposes for a person to approve, and approves it as Approve, while Auto is set but a lapsed licence runs it as Approve', async () => {
+    const first = await setup();
+    await first.service.setMode('seed', 'auto', actor, 'seed');
+    const { service, storage, anomaly, runner, feed } = await setup({
+      storage: first.storage,
+      enterprise: false,
+    });
+    const now = Date.now();
+    await service.settingsOf('seed');
+    feed('seed', now - 30 * 60_000, now);
+    anomaly.placementPlans.mockReturnValue([proposalPlan()]);
+    const [[tick]] = runner.setProposer.mock.calls as unknown as Array<[() => Promise<void>]>;
+
+    await tick();
+
+    const [proposal] = await storage.listOpenPlacementActions();
+    expect(proposal).toMatchObject({ state: 'proposed', modeAtCreation: 'approve', approvedBy: null });
+    expect(anomaly.placementActionProposed).toHaveBeenCalledWith('seed', proposal);
+    runner.approve.mockResolvedValue({ status: 'started', run: { id: proposal.id } });
+    await service.approveAction('seed', proposal.id, moves, request);
+    expect(runner.approve).toHaveBeenCalledWith(
+      proposal.id,
+      moves,
+      actor,
+      'ui',
+      expect.objectContaining({ mode: 'approve' }),
+      expect.anything(),
+    );
+  });
+
   it('gates a rollback step with the rollback purpose, so the cooldown does not hold it', async () => {
     const { runner } = await approving();
     const [gate] = runner.setGate.mock.calls[0] as unknown as [PlacementStepGate];
