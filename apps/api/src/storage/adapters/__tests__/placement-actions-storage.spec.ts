@@ -697,6 +697,38 @@ describe.each([
     expect(await storage.getPlacementAction('a1')).toBeNull();
   });
 
+  it('refuses an Auto action made while a rollback linked from its move is still being created', async () => {
+    await storage.createPlacementAction(
+      action('m0', { state: 'succeeded', sourceShardId: 'n7', endedAt: 5 }),
+      [],
+    );
+    const held = await holdAfterInsert(storage, 'r1');
+    const rollback = storage.createPlacementRollback(
+      action('r1', {
+        kind: 'rollback',
+        state: 'approved',
+        sourceShardId: 'n8',
+        rollbackOf: 'm0',
+        proposedBy: null,
+      }),
+      [],
+      { from: ['succeeded'], rolledBackBy: null },
+    );
+    await held?.inserted;
+    const automatic = storage.createPlacementActionIfNoneOpen(
+      auto('a1', { sourceShardId: 'n1' }),
+      [],
+      ALONE,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    held?.release();
+
+    expect(await rollback).toMatchObject({ rollback: { id: 'r1' } });
+    expect(await automatic).toBeNull();
+    jest.restoreAllMocks();
+    expect(await storage.getPlacementAction('a1')).toBeNull();
+  });
+
   it('refuses an Auto action made while a rollback on another source is still being created', async () => {
     const held = await holdAfterInsert(storage, 'r1');
     const rollback = storage.createPlacementAction(

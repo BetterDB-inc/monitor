@@ -5136,6 +5136,10 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (link.from.length === 0) return null;
     const stored = placementActionToCreate(rollback, Date.now());
     return this.inTransaction(async (client) => {
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext('betterdb.placement-auto:' || current_schema() || ':' || $1))`,
+        [rollback.connectionId],
+      );
       const linked = await client.query(
         `UPDATE placement_actions SET rolled_back_by = $1
          WHERE id = $2 AND state = ANY($3::text[])
