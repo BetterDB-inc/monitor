@@ -2598,6 +2598,28 @@ describe('PlacementRunner', () => {
         expect(port.cancels).toEqual(['src']);
       });
 
+      it('takes off a reply only the lag that came before it', async () => {
+        const ping = port.pingNode.bind(port);
+        port.pingNode = async (connectionId: string, nodeId: string) => {
+          if (nodeId === 'src') {
+            await new Promise((resolve) => setImmediate(resolve));
+            now += 20;
+          }
+          return ping(connectionId, nodeId);
+        };
+        let replied = 0;
+        loopDelay = (reader) => {
+          if (reader !== 'guard' || port.pinged.length === replied) return undefined;
+          replied = port.pinged.length;
+          return 20;
+        };
+        port.pings.set('t1', 60);
+
+        await guardFor(8);
+
+        expect(port.cancels).toEqual(['src']);
+      });
+
       it('skips rounds on half the PING limit the policy has now', async () => {
         one.setGate(
           async () => ({ allowed: true, blockers: [], warnings: [] }),
@@ -5153,6 +5175,31 @@ describe('PlacementRunner', () => {
         const lag = port.pinged.length > seen ? 20 : 0;
         seen = port.pinged.length;
         now += lag;
+        return lag;
+      };
+
+      await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+      expect((await stored()).state).toBe('rolling_back');
+    });
+
+    it('takes off a verify reply only the lag that came before it', async () => {
+      await start();
+      ownedBySrc([[20, 100]]);
+      port.pings.set('t1', 60);
+      const ping = port.pingNode.bind(port);
+      port.pingNode = async (connectionId: string, nodeId: string) => {
+        if (nodeId === 'src') {
+          await new Promise((resolve) => setImmediate(resolve));
+          now += 20;
+        }
+        return ping(connectionId, nodeId);
+      };
+      let seen = port.pinged.length;
+      loopDelay = (reader) => {
+        if (reader !== 'verify') return undefined;
+        const lag = port.pinged.length > seen ? 20 : 0;
+        seen = port.pinged.length;
         return lag;
       };
 
