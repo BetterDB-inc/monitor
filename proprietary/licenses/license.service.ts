@@ -317,6 +317,7 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
     this.source = 'offline-token';
     this.verifiedClaims = this.offlineClaims;
     this.isValidated = true;
+    this.validationThrew = false;
     this.validationPromise = Promise.resolve(response);
     this.telemetryEnabled = false;
     this.airGapped = true;

@@ -181,15 +181,26 @@ function AutoDropWarning({
   const result = settingsOf(form);
   if (!result.ok) return null;
   const typed = result.settings;
+  const shardsPending =
+    !nodes && placementLoosens(settings, typed).includes('excludedShardIds');
   const saved = nodes
     ? { ...typed, excludedShardIds: excludedShardNodeIds(typed.excludedShardIds, nodes) }
-    : typed;
+    : { ...typed, excludedShardIds: settings.excludedShardIds };
   const loosened = placementLoosens(settings, saved);
-  if (loosened.length === 0) return null;
+  if (loosened.length === 0 && !shardsPending) return null;
   return (
-    <p role="status" className="text-sm text-amber-600 dark:text-amber-400">
-      {`Saving drops Auto to Approve, because it loosens: ${loosened.map((field) => FIELD_LABELS[field]).join(', ')}.`}
-    </p>
+    <>
+      {loosened.length > 0 && (
+        <p role="status" className="text-sm text-amber-600 dark:text-amber-400">
+          {`Saving drops Auto to Approve, because it loosens: ${loosened.map((field) => FIELD_LABELS[field]).join(', ')}.`}
+        </p>
+      )}
+      {shardsPending && (
+        <p className="text-sm text-muted-foreground">
+          Whether the excluded shards loosen the policy is checked once the cluster nodes are read.
+        </p>
+      )}
+    </>
   );
 }
 
