@@ -28,9 +28,18 @@ vi.mock('../../hooks/useLicense', () => ({
 }));
 vi.mock('./PlacementActions', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./PlacementActions')>()),
-  PlacementActions: ({ pausedAt, mode }: { pausedAt: number | null; mode: string }) => (
+  PlacementActions: ({
+    pausedAt,
+    mode,
+    storedMode,
+  }: {
+    pausedAt: number | null;
+    mode: string;
+    storedMode?: string;
+  }) => (
     <p>
-      Open slot moves{mode === 'approve' ? ' to approve' : ''}, paused at {pausedAt ?? 'none'}
+      Open slot moves{mode === 'approve' ? ' to approve' : ''}, paused at {pausedAt ?? 'none'}, set to{' '}
+      {storedMode ?? 'unknown'}
     </p>
   ),
 }));
@@ -302,6 +311,13 @@ describe('PlacementCard', () => {
       expect(await card()).toHaveTextContent(
         'Auto is set, but this cluster runs as Approve: Auto needs an Enterprise licence. Until Auto can run, slot moves are proposed here and each one needs an approval.',
       );
+    });
+
+    it('lists the proposals to approve while Auto is set but runs as Approve', async () => {
+      const tier = { reason: 'tier' as const, detail: 'Auto needs an Enterprise licence.' };
+      await show(status({ mode: 'auto', effectiveMode: 'approve', support: support([tier]) }));
+
+      expect(await card()).toHaveTextContent('Open slot moves to approve, paused at none, set to auto');
     });
 
     it('shows why Auto dropped to Approve', async () => {
