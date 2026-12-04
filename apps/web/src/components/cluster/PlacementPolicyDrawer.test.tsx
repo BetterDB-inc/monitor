@@ -332,6 +332,22 @@ describe('PlacementPolicyDrawer in Auto', () => {
     );
   });
 
+  it('holds the excluded shards as pending, not as a drop, while the shard nodes are unknown', () => {
+    const shard = { ...stored, excludedShardIds: ['node-a', 'node-a-r'] };
+    open(vi.fn(), vi.fn(), true, shard, null);
+
+    fireEvent.change(field('Excluded shards'), { target: { value: 'node-a-r' } });
+    expect(screen.queryByText(/drops Auto to Approve/)).not.toBeInTheDocument();
+    expect(
+      screen.getByText('Whether the excluded shards loosen the policy is checked once the cluster nodes are read.'),
+    ).toBeInTheDocument();
+
+    fireEvent.change(field('Moves per hour'), { target: { value: '6' } });
+    expect(screen.getByText(/drops Auto to Approve/)).toHaveTextContent(
+      'Saving drops Auto to Approve, because it loosens: Moves per hour.',
+    );
+  });
+
   it('gives no warning outside Auto', () => {
     open();
     fireEvent.change(field('Moves per hour'), { target: { value: '6' } });
