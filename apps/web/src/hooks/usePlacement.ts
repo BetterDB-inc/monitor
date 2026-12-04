@@ -14,8 +14,9 @@ import {
   type PlacementSettings,
   type PlacementStatus,
 } from '@betterdb/shared';
-import { ApiError } from '../api/client';
+import { ApiError, PaymentRequiredError } from '../api/client';
 import { placementApi, type PlacementConfirmedMove } from '../api/placement';
+import { useUpgradePrompt } from './useUpgradePrompt';
 import type { RebalancePlan, RebalanceRun } from '../types/anomaly';
 import type { DiscoveredNode } from '../types/cluster';
 import { useLicense } from './useLicense';
@@ -87,6 +88,7 @@ export function usePlacement(connectionId: string | undefined, enabled = true) {
   const { hasFeature } = useLicense();
   const licensed = hasFeature(Feature.ANOMALY_DETECTION);
   const queryClient = useQueryClient();
+  const { showUpgradePrompt } = useUpgradePrompt();
   const { data, error } = usePolling<PlacementStatus>({
     fetcher: (signal) => placementApi.get(connectionId as string, signal),
     interval: POLL_INTERVAL_MS,
@@ -107,6 +109,9 @@ export function usePlacement(connectionId: string | undefined, enabled = true) {
       await queryClient.cancelQueries({ queryKey: placementQueryKey(connectionId) });
       queryClient.setQueryData(placementQueryKey(connectionId), status);
       await queryClient.invalidateQueries({ queryKey: ['open-hot-shards', connectionId] });
+    },
+    onError: (err) => {
+      if (err instanceof PaymentRequiredError) showUpgradePrompt(err);
     },
   });
 

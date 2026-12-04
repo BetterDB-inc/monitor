@@ -282,6 +282,12 @@ export const envSchema = z
       .transform((v) => v === 'true')
       .describe('Allow admins to run a suggested slot rebalance on Valkey 9.0+ clusters'),
 
+    BETTERDB_PLACEMENT_AUTO: z
+      .string()
+      .default('false')
+      .transform((v) => v === 'true')
+      .describe('Allow admins to turn on the Auto placement mode on an Enterprise licence'),
+
     BETTERDB_CONFIG_ACTIONS: z
       .string()
       .default('false')

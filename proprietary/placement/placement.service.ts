@@ -876,7 +876,11 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
         to: mode,
         reason: 'admin',
         actor: actor
-          ? { via: actor.via, userId: actor.userId, email: actor.email }
+          ? {
+              via: actor.via,
+              userId: actor.userId,
+              email: actor.via === 'anonymous' ? null : actor.email,
+            }
           : { via: 'anonymous', userId: 'anonymous', email: null },
         detail: null,
       });
@@ -904,6 +908,10 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       .catch((err: unknown) => {
         this.logger.error(`Failed to dispatch placement.mode.changed for ${seedId}`, err);
       });
+  }
+
+  licenseTier(): string {
+    return this.license?.getLicenseTier() ?? 'community';
   }
 
   async allowsRun(connectionId: string): Promise<boolean> {
@@ -1195,7 +1203,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
         from: 'auto',
         to: 'auto',
         reason: 'paused',
-        actor: { via, userId, email },
+        actor: { via, userId, email: via === 'anonymous' ? null : email },
         detail: null,
       });
     }
