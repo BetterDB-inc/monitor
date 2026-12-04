@@ -1940,6 +1940,35 @@ describe('PlacementService', () => {
         },
       );
 
+      it.each(['approve', 'recommend'] as const)(
+        'holds a later step of an Auto action once the cluster is set to %s',
+        async (mode) => {
+          const { storage, runner } = await setup();
+          await storage.savePlacementMode({ connectionId: 'seed', mode, updatedAt: 1 });
+          const [gate, policyOf] = runner.setGate.mock.calls[0] as unknown as [
+            PlacementStepGate,
+            PlacementPolicyOf,
+          ];
+          const step = { sourceNodeId: 'a', targetNodeId: 'b', ranges: [[0, 2]] } as PlacementStep;
+          const auto = { id: 'action-1', connectionId: 'seed', modeAtCreation: 'auto' } as PlacementAction;
+          const held = {
+            allowed: false,
+            blockers: [
+              expect.objectContaining({
+                kind: 'mode',
+                detail: 'Auto is no longer on, so the steps of this Auto move that have not started are held.',
+              }),
+            ],
+          };
+
+          await expect(gate(auto, step)).resolves.toMatchObject(held);
+          await expect(gate(auto, step, await policyOf('seed'))).resolves.toMatchObject(held);
+          await expect(
+            gate({ ...auto, kind: 'rollback' } as PlacementAction, step),
+          ).resolves.not.toMatchObject(held);
+        },
+      );
+
       it('blocks a later step whose own bytes do not fit in the bytes left this hour', async () => {
         const { storage, runner } = await setup();
         await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });

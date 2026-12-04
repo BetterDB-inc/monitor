@@ -2,6 +2,7 @@ import {
   defaultPlacementSettings,
   type PlacementAction,
   type PlacementGateResult,
+  type PlacementMode,
   type PlacementSettings,
   type PlacementStep,
 } from '@betterdb/shared';
@@ -6806,12 +6807,13 @@ describe('PlacementRunner', () => {
     };
     let paused: Array<[string, string]>;
     let pausedPolicy: boolean;
+    let policyMode: PlacementMode;
 
     const autoRunner = (settings: Partial<PlacementSettings> = {}) => {
       const made = runner();
       made.setGate(
         async () => ({ allowed: true, blockers: [], warnings: [] }),
-        async () => ({ ...storedPolicy(settings), paused: pausedPolicy }),
+        async () => ({ ...storedPolicy(settings), mode: policyMode, paused: pausedPolicy }),
       );
       made.setAutoPause(async (seedId, jobName) => {
         paused.push([seedId, jobName]);
@@ -6854,7 +6856,29 @@ describe('PlacementRunner', () => {
     beforeEach(() => {
       paused = [];
       pausedPolicy = false;
+      policyMode = 'auto';
     });
+
+    it.each(['approve', 'observe'] as const)(
+      'expires an Auto action that has not started once the cluster is set to %s',
+      async (mode) => {
+        policyMode = mode;
+        const made = autoRunner();
+        const autoPlan = plan('src', ['t1', 't2']);
+        await store.createPlacementAction(
+          autoActionOf('auto-1', autoPlan, now),
+          stepsOf('auto-1', autoPlan, (each) => each.keyCount * 10),
+        );
+
+        await made.tick();
+
+        expect(port.sends).toEqual([]);
+        expect((await store.getPlacementAction('auto-1'))?.action).toMatchObject({
+          state: 'expired',
+          message: 'Auto is no longer on, so this Auto move did not start.',
+        });
+      },
+    );
 
     it('starts an Auto action approved by the system once it is launched', async () => {
       const id = await launchAuto(autoRunner());

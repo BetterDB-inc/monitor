@@ -264,7 +264,8 @@ export type PlacementAutoHoldReason =
   | 'unavailable'
   | 'no_room'
   | 'churn'
-  | 'gate';
+  | 'gate'
+  | 'stopped';
 
 export interface PlacementAutoHold {
   reason: PlacementAutoHoldReason;

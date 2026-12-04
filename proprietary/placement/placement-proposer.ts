@@ -4,6 +4,7 @@ import {
   autoBudgetOf,
   excludedPrimaryIds,
   type PlacementAction,
+  type PlacementActionState,
   type PlacementAutoHold,
   type PlacementAutoHoldReason,
   type PlacementGateResult,
@@ -97,6 +98,7 @@ const SLACK = 1e-6;
 const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 const REJECTED_HOLD_MS = 30 * 60_000;
+const AUTO_STOPPED_STATES: PlacementActionState[] = ['aborted', 'failed', 'expired'];
 const REJECTED_READ = 100;
 
 const useOf = (steps: PlacementStep[]) => ({
@@ -367,10 +369,21 @@ export class PlacementProposer {
     const { settings } = policy;
     const limits = { ...settings, ...autoBudgetOf(settings) };
     const budget = await this.deps.budgetOf(seedId);
+    const stopped = await this.autoStoppedSince(seedId, now);
     for (const [index, plan] of wanted.entries()) {
       if (plan.execution?.available === false) {
         const cause = plan.execution.blockedBy ? ` (${plan.execution.blockedBy})` : '';
         hold([plan], 'unavailable', `This plan cannot run from the monitor${cause}.`);
+        continue;
+      }
+      const ended = stopped.get(plan.sourceShardId);
+      if (ended) {
+        hold(
+          [plan],
+          'stopped',
+          `Auto holds ${plan.sourceShardId} for 30 minutes after its last Auto move ended ${ended.state}.`,
+          (ended.endedAt ?? now) + REJECTED_HOLD_MS,
+        );
         continue;
       }
       const sized = await this.sized(seedId, plan, limits, budget);
@@ -467,6 +480,26 @@ export class PlacementProposer {
       if (read) held.set(read.action.sourceShardId, useOf(read.steps));
     }
     return held;
+  }
+
+  private async autoStoppedSince(
+    seedId: string,
+    now: number,
+  ): Promise<Map<string, PlacementAction>> {
+    const page = await this.store.listPlacementActions(seedId, {
+      states: AUTO_STOPPED_STATES,
+      endedFrom: now - REJECTED_HOLD_MS,
+      limit: REJECTED_READ,
+    });
+    const stopped = new Map<string, PlacementAction>();
+    for (const action of page.items) {
+      if (action.modeAtCreation !== 'auto' || action.kind === 'rollback') continue;
+      const last = stopped.get(action.sourceShardId);
+      if (!last || (action.endedAt ?? 0) > (last.endedAt ?? 0)) {
+        stopped.set(action.sourceShardId, action);
+      }
+    }
+    return stopped;
   }
 
   private async rejectedSince(seedId: string, now: number): Promise<PlacementAction[]> {

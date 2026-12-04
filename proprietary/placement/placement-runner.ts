@@ -341,6 +341,7 @@ const KEY_SIZES_UNREADABLE: PlacementBlocker = {
   detail: 'Could not read the key sizes of the hot shard, so the bytes of each move are unknown.',
 };
 const NOT_STARTED = 'The run did not start within a minute of its approval.';
+const AUTO_OFF_NOT_STARTED = 'Auto is no longer on, so this Auto move did not start.';
 const NOT_SENT = {
   failed: 'Not sent: the action failed.',
   aborted: 'Cancelled before this step was sent.',
@@ -2145,6 +2146,17 @@ export class PlacementRunner implements SlotMoveFollower {
     return entry;
   }
 
+  private async autoTurnedOff(action: PlacementAction): Promise<boolean> {
+    if (action.modeAtCreation !== 'auto' || action.kind === 'rollback' || !this.policyOf) {
+      return false;
+    }
+    try {
+      return (await this.policyOf(action.connectionId)).mode !== 'auto';
+    } catch {
+      return false;
+    }
+  }
+
   private async expireUnstarted(entry: Entry): Promise<void> {
     await this.endUnstarted(entry, 'expired', NOT_STARTED);
   }
@@ -3018,6 +3030,10 @@ export class PlacementRunner implements SlotMoveFollower {
     if (entry.action.state === 'approved' && entry.action.approvedBy?.source !== 'system') {
       const approvedAt = entry.action.approvedAt ?? entry.action.createdAt;
       if (now - approvedAt >= PLACEMENT_APPROVED_START_MS) await this.expireUnstarted(entry);
+      return;
+    }
+    if (entry.action.state === 'approved' && (await this.autoTurnedOff(entry.action))) {
+      await this.endUnstarted(entry, 'expired', AUTO_OFF_NOT_STARTED);
       return;
     }
     const plain = nextMove(entry.action, entry.steps, { gate: ALLOWED, nodes: [], now });

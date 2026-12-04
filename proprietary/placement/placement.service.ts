@@ -174,6 +174,18 @@ const OBSERVE_MODE: PlacementGateResult = {
   warnings: [],
 };
 
+const AUTO_OFF: PlacementGateResult = {
+  allowed: false,
+  blockers: [
+    {
+      kind: 'mode',
+      scope: 'cluster',
+      detail: 'Auto is no longer on, so the steps of this Auto move that have not started are held.',
+    },
+  ],
+  warnings: [],
+};
+
 const SLOT_MIGRATION_OFF: PlacementGateResult = {
   allowed: false,
   blockers: [
@@ -308,6 +320,13 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
         if (!this.slotMigrationOn()) return SLOT_MIGRATION_OFF;
         const policy = read ?? (await this.storedPolicyOf(action.connectionId));
         if (policy.mode === 'observe') return OBSERVE_MODE;
+        const purpose =
+          action.kind === 'rollback'
+            ? 'rollback'
+            : action.modeAtCreation === 'auto'
+              ? 'auto'
+              : 'approve';
+        if (purpose === 'auto' && policy.mode !== 'auto') return AUTO_OFF;
         return this.gateFor(
           action.connectionId,
           {
@@ -317,11 +336,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
             moveBytes: step.bytesEstimated,
             moves: [{ targetShardId: step.targetNodeId, ranges: step.ranges }],
           },
-          action.kind === 'rollback'
-            ? 'rollback'
-            : action.modeAtCreation === 'auto'
-              ? 'auto'
-              : 'approve',
+          purpose,
           { actionId: action.id, policy },
         );
       },

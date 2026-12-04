@@ -557,6 +557,31 @@ describe('PlacementProposer', () => {
       expect(await stored(t)).toHaveLength(1);
     });
 
+    it.each(['aborted', 'failed', 'expired'] as const)(
+      'holds the shard for 30 minutes after its Auto action ended %s',
+      async (state) => {
+        const t = auto();
+        await t.proposer.proposeFor('seed');
+        const endedAt = START + MINUTE;
+        t.advance(MINUTE);
+        await t.store.transitionPlacementAction('p1', ['approved'], { state, endedAt });
+
+        t.advance(30_000);
+        await t.proposer.proposeFor('seed');
+
+        expect(t.launched.map(({ action }) => action.id)).toEqual(['p1']);
+        expect(t.proposer.autoHoldOf('seed', 'src')).toMatchObject({
+          reason: 'stopped',
+          detail: `Auto holds src for 30 minutes after its last Auto move ended ${state}.`,
+          until: endedAt + 30 * MINUTE,
+        });
+
+        t.advance(30 * MINUTE);
+        await t.proposer.proposeFor('seed');
+        expect(t.launched.map(({ action }) => action.id)).toEqual(['p1', 'p2']);
+      },
+    );
+
     it('says Auto holds a plan while a shard of it warms up, and until when', async () => {
       const t = auto();
       const read = t.triggers.get('t1');
