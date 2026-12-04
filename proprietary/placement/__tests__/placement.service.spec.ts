@@ -3290,6 +3290,50 @@ describe('PlacementService in Approve mode', () => {
     expect([...rollback.blockers, ...rollback.warnings]).not.toContainEqual(stale);
   });
 
+  it('holds the next step of an Auto action after a move whose clients did not follow it, not one of an Approve action', async () => {
+    const { runner, storage } = await approving();
+    const now = Date.now();
+    await propose(storage, { id: 's1', createdAt: now - 2 * 60 * 60_000 });
+    await storage.transitionPlacementAction('s1', ['proposed'], {
+      state: 'succeeded',
+      verifiedAt: now - 60 * 60_000,
+      verdict: {
+        verdict: 'pass',
+        projectedDrop: 1,
+        actualDrop: 1,
+        nodeRatioBefore: 2,
+        projectedNodeRatio: 1,
+        measuredNodeRatio: 1,
+        worse: [],
+        carried: [],
+        explanation: 'stale_slot_maps',
+        redirects: [
+          {
+            nodeId: 'a',
+            movedPerSecond: 500,
+            beforePerSecond: null,
+            commandsPerSecond: 20000,
+            shareOfRequests: 0.024,
+            lastThirdPerSecond: 500,
+            sustained: true,
+          },
+        ],
+      },
+    });
+    const [gate] = runner.setGate.mock.calls[0] as unknown as [PlacementStepGate];
+    const step = { sourceNodeId: 'a', targetNodeId: 'b', ranges: [[0, 2]] } as PlacementStep;
+    const next = (modeAtCreation: 'auto' | 'approve') =>
+      ({ connectionId: 'seed', kind: 'spread', modeAtCreation }) as PlacementAction;
+
+    const auto = await gate(next('auto'), step);
+    const approve = await gate(next('approve'), step);
+
+    expect(auto.allowed).toBe(false);
+    expect(auto.blockers).toContainEqual(expect.objectContaining({ kind: 'stale_clients' }));
+    expect(approve.allowed).toBe(true);
+    expect(approve.warnings).toContainEqual(expect.objectContaining({ kind: 'stale_clients' }));
+  });
+
   it('quarantines the source of a move found ineffective in the last 24 hours', async () => {
     const { service, storage } = await approving();
     const now = Date.now();
