@@ -238,10 +238,10 @@ function confirmNameOf(body: unknown): string | undefined {
   return typeof name === 'string' ? name : undefined;
 }
 
-function statusShownTo(
+function statusShownTo<T extends PlacementStatus>(
   request: Pick<RequestWithActor, 'actor'> | undefined,
-  status: PlacementStatus,
-): PlacementStatus {
+  status: T,
+): T {
   if (!status.autoOptIn || request?.actor?.role === 'admin') return status;
   return { ...status, autoOptIn: { ...status.autoOptIn, email: null } };
 }
@@ -308,6 +308,7 @@ export class PlacementController {
   async setPolicy(
     @ConnectionId({ required: true }) connectionId: string,
     @Body() body: unknown,
+    @Req() request?: ActionRequest,
   ): Promise<PlacementPolicySaved> {
     const parsed = parsePolicyBody(body);
     if (!parsed) {
@@ -316,7 +317,10 @@ export class PlacementController {
       );
     }
     try {
-      return await this.placement.setSettings(connectionId, parsed.policy, parsed.version);
+      return statusShownTo(
+        request,
+        await this.placement.setSettings(connectionId, parsed.policy, parsed.version),
+      );
     } catch (err) {
       if (err instanceof PlacementPolicyError) {
         throw new BadRequestException({ message: err.message, errors: err.errors });
@@ -570,7 +574,7 @@ export class PlacementController {
       placementRequest,
       connectionFailure('placement.paused', connectionId),
       () => this.placement.pause(connectionId, placementRequest),
-    );
+    ).then((status) => statusShownTo(request, status));
   }
 
   @Post('placement/resume')
@@ -594,7 +598,7 @@ export class PlacementController {
       placementRequest,
       connectionFailure('placement.resumed', connectionId),
       () => this.placement.resume(connectionId, placementRequest),
-    );
+    ).then((status) => statusShownTo(request, status));
   }
 }
 

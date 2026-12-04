@@ -518,6 +518,32 @@ describe('PlacementController actions', () => {
     expect(service.resume).toHaveBeenCalledWith('c1', request);
   });
 
+  it('shows the opt-in email only to an admin on the policy, pause and resume answers', async () => {
+    const optIn = { userId: 'u1', email: 'u1@x', at: 1, policyVersion: 2, host: 'h', port: 1 };
+    const service = actions();
+    const saved = { ...status, autoOptIn: optIn, exclusionsExpanded: false, exclusionsExpandProblem: null };
+    service.setSettings.mockResolvedValue(saved);
+    service.pause.mockResolvedValue({ ...status, autoOptIn: optIn });
+    service.resume.mockResolvedValue({ ...status, autoOptIn: optIn });
+    const controller = controllerOf(service);
+    const member = req({ ...admin, role: 'member' });
+    const body = { policy: DEFAULT_PLACEMENT_SETTINGS, version: 3 };
+
+    await expect(controller.setPolicy('c1', body, member)).resolves.toMatchObject({
+      autoOptIn: { ...optIn, email: null },
+    });
+    await expect(controller.pause('c1', member)).resolves.toMatchObject({
+      autoOptIn: { ...optIn, email: null },
+    });
+    await expect(controller.resume('c1', member)).resolves.toMatchObject({
+      autoOptIn: { ...optIn, email: null },
+    });
+    await expect(controller.setPolicy('c1', body, req())).resolves.toMatchObject({
+      autoOptIn: optIn,
+    });
+    await expect(controller.pause('c1', req())).resolves.toMatchObject({ autoOptIn: optIn });
+  });
+
   it('lists the actions by the query it was given', async () => {
     const service = actions();
     await controllerOf(service).listActions(
