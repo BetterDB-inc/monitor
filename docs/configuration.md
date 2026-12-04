@@ -264,6 +264,7 @@ The Valkey/Redis client connects to `127.0.0.1:<local-forwarded-port>` through t
 | `ANOMALY_TOPOLOGY_DIVERGENCE_MIN_POLLS` | No | `3` | Rounds in a row a disagreement must hold before it is raised, and rounds of agreement before it is closed |
 | `ANOMALY_TOPOLOGY_DIVERGENCE_INTERVAL_MS` | No | `5000` | Time between rounds (milliseconds), never shorter than the poll interval. A round runs on the poll nearest to it |
 | `BETTERDB_SLOT_MIGRATION` | No | `false` | Let admins run a suggested slot rebalance on Valkey 9.0+ clusters from the Anomalies page ([Running a plan](anomaly-detection.md#running-a-plan)), and approve cancelling a stuck slot migration on the [Actions page](actions.md). A warning is logged at startup when it is `true` |
+| `BETTERDB_PLACEMENT_AUTO` | No | `false` | Let admins turn on the Auto [placement mode](anomaly-detection.md#placement-modes) for a cluster on an Enterprise licence. While it is not `true`, Auto is blocked with `auto_flag_off` |
 | `BETTERDB_CONFIG_ACTIONS` | No | `false` | Let admins approve config changes on the [Actions page](actions.md). Without it the **Apply a recommended config change** kind stops at Recommend. It also needs durable storage and sign-in |
 
 ### Monitor Health Gate
