@@ -70,6 +70,7 @@ export function placementStatus(overrides: Partial<PlacementStatus> = {}): Place
   const available = { available: true, blockedBy: null };
   return {
     connectionId: 'seed',
+    connectionName: 'seed',
     mode: 'recommend',
     effectiveMode: 'recommend',
     selectableModes: ['observe', 'recommend', 'approve'],
@@ -87,6 +88,8 @@ export function placementStatus(overrides: Partial<PlacementStatus> = {}): Place
     policyVersion: 0,
     policyInvalid: null,
     pausedAt: null,
+    autoOptIn: null,
+    autoDrop: null,
     recommendations: [],
     ...overrides,
   };
