@@ -7037,6 +7037,98 @@ describe('PlacementRunner', () => {
       expect((await store.getPlacementAction(id))?.action.state).toBe('running');
     });
 
+    it('does not pause Auto for the job of a rollback that ends between the open and the ended reads', async () => {
+      const made = autoRunner();
+      const id = await launchAuto(made);
+      await finishFirstStep(made);
+      const otherPlan = plan('t3', ['t4']);
+      let armed = false;
+      const read = port.readSlotMoves.bind(port);
+      port.readSlotMoves = async (connectionId?: string) => {
+        await store.createPlacementAction(
+          { ...autoActionOf('other-rb', otherPlan, now), kind: 'rollback' },
+          stepsOf('other-rb', otherPlan, (each) => each.keyCount * 10),
+        );
+        await store.transitionPlacementAction('other-rb', ['approved'], {
+          state: 'running',
+          startedAt: now,
+        });
+        await store.claimPlacementStep('other-rb', 0, { jobsBefore: [], sendingAt: now });
+        await store.updatePlacementStep('other-rb', 0, ['sending'], {
+          state: 'running',
+          job: { jobName: 'theirs', state: 'running' },
+        });
+        armed = true;
+        return read(connectionId);
+      };
+      const listOpen = store.listOpenPlacementActions.bind(store);
+      jest.spyOn(store, 'listOpenPlacementActions').mockImplementation(async () => {
+        if (armed) await new Promise((resolve) => setTimeout(resolve, 0));
+        return listOpen();
+      });
+      const list = store.listPlacementActions.bind(store);
+      jest.spyOn(store, 'listPlacementActions').mockImplementation(async (...args) => {
+        const page = await list(...args);
+        if (armed) {
+          armed = false;
+          await store.updatePlacementStep('other-rb', 0, ['running'], { state: 'done' });
+          await store.transitionPlacementAction('other-rb', ['running'], {
+            state: 'succeeded',
+            endedAt: now,
+          });
+        }
+        return page;
+      });
+      port.report = { jobViews: [THEIRS], finishedJobs: [], failed: [] };
+
+      await made.tick();
+
+      expect(paused).toEqual([]);
+      expect((await store.getPlacementAction(id))?.action.state).toBe('running');
+    });
+
+    it('does not pause Auto for the job of an older rollback that ended in the last 5 minutes', async () => {
+      const made = autoRunner();
+      const id = await launchAuto(made);
+      await finishFirstStep(made);
+      const otherPlan = plan('t3', ['t4']);
+      const created = now - 60 * 60_000;
+      await store.createPlacementAction(
+        { ...autoActionOf('old-rb', otherPlan, created), kind: 'rollback' },
+        stepsOf('old-rb', otherPlan, (each) => each.keyCount * 10),
+      );
+      await store.transitionPlacementAction('old-rb', ['approved'], {
+        state: 'running',
+        startedAt: created,
+      });
+      await store.claimPlacementStep('old-rb', 0, { jobsBefore: [], sendingAt: created });
+      await store.updatePlacementStep('old-rb', 0, ['sending'], {
+        state: 'done',
+        job: { jobName: 'theirs', state: 'success' },
+      });
+      await store.transitionPlacementAction('old-rb', ['running'], {
+        state: 'succeeded',
+        endedAt: now - 60_000,
+      });
+      for (let index = 0; index < 25; index += 1) {
+        const newer = plan(`x${index}`, ['t4']);
+        await store.createPlacementAction(
+          {
+            ...autoActionOf(`newer-${index}`, newer, created + 1 + index),
+            state: 'expired',
+            endedAt: created + 2 + index,
+          },
+          stepsOf(`newer-${index}`, newer, (each) => each.keyCount * 10),
+        );
+      }
+      port.report = { jobViews: [THEIRS], finishedJobs: [], failed: [] };
+
+      await made.tick();
+
+      expect(paused).toEqual([]);
+      expect((await store.getPlacementAction(id))?.action.state).toBe('running');
+    });
+
     it('stores a plan run by hand in Auto as an Approve action with the full hourly budget', async () => {
       const settings = { ...defaultPlacementSettings(), maxMigrationsPerHour: 2 };
       const made = autoRunner({ maxMigrationsPerHour: 2 });

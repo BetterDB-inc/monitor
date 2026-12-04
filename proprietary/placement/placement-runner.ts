@@ -472,7 +472,7 @@ const verifiedNodes = (steps: readonly PlacementStep[]): string[] => [
 const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 const FOREIGN_RECHECK_ENDED_MS = 5 * 60_000;
-const FOREIGN_RECHECK_RECENT = 20;
+const FOREIGN_RECHECK_PAGE = 100;
 
 const foreignJobGate = (jobName: string): PlacementGateResult => ({
   allowed: false,
@@ -823,16 +823,18 @@ export class PlacementRunner implements SlotMoveFollower {
 
   private async storedStepsOf(seedId: string): Promise<PlacementStep[]> {
     const since = this.now() - FOREIGN_RECHECK_ENDED_MS;
-    const [open, recent] = await Promise.all([
-      this.store.listOpenPlacementActions(),
-      this.store.listPlacementActions(seedId, { limit: FOREIGN_RECHECK_RECENT }),
-    ]);
-    const ids = new Set([
-      ...open.filter((each) => each.connectionId === seedId).map((each) => each.id),
-      ...recent.items
-        .filter((each) => each.endedAt !== null && each.endedAt >= since)
-        .map((each) => each.id),
-    ]);
+    const open = await this.store.listOpenPlacementActions();
+    const ids = new Set(open.filter((each) => each.connectionId === seedId).map((each) => each.id));
+    let cursor: string | undefined;
+    do {
+      const page = await this.store.listPlacementActions(seedId, {
+        endedFrom: since,
+        limit: FOREIGN_RECHECK_PAGE,
+        ...(cursor ? { cursor } : {}),
+      });
+      for (const each of page.items) ids.add(each.id);
+      cursor = page.nextCursor ?? undefined;
+    } while (cursor);
     const reads = await Promise.all([...ids].map((id) => this.store.getPlacementAction(id)));
     return reads.flatMap((read) => read?.steps ?? []);
   }
