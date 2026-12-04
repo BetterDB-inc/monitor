@@ -434,6 +434,43 @@ describe('MigrationCancelKind', () => {
       expect(isStuckSlotMigration(resumed.watch, 'job-x')).toBe(false);
     });
 
+    it('keeps a job from before a restart unknown until two reads share a view of it', async () => {
+      const { judgeSlotMigrations, isStuckSlotMigration, withAdoptedSlotMigrations } =
+        await import('../../anomaly-detection/slot-migration-detector');
+      const read = (state: 'migrating' | 'importing', readNode: string) => {
+        const view = {
+          slot: 0,
+          slotRange: '0-99',
+          sourceNodeId: 'n1',
+          sourceAddress: '10.0.0.1:6379',
+          targetNodeId: 'n2',
+          targetAddress: '10.0.0.2:6379',
+          state,
+          phase: 'streaming',
+          lastUpdateAt: 5,
+          jobName: 'job-x',
+        };
+        return {
+          migrations: [view],
+          complete: false,
+          failed: [],
+          finishedJobs: [],
+          jobViews: [view],
+          readNodeIds: [readNode],
+          jobsReadNodeIds: [readNode],
+          markersComplete: false,
+          ownNodeOnly: false,
+        };
+      };
+      const restarted = withAdoptedSlotMigrations(undefined, ['stuck:job:job-x']);
+      const fromTarget = judgeSlotMigrations(restarted, read('importing', 'n2'), 1_000);
+      expect(isStuckSlotMigration(fromTarget.watch, 'job-x')).toBeNull();
+      const fromSource = judgeSlotMigrations(fromTarget.watch, read('migrating', 'n1'), 2_000);
+      expect(isStuckSlotMigration(fromSource.watch, 'job-x')).toBeNull();
+      const again = judgeSlotMigrations(fromSource.watch, read('migrating', 'n1'), 3_000);
+      expect(isStuckSlotMigration(again.watch, 'job-x')).toBe(true);
+    });
+
     it('passes when only its own jobs run on the source', async () => {
       const { kind } = setup({
         readSlotMoves: jest

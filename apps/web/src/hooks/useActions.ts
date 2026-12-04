@@ -127,13 +127,14 @@ export function useActionView(
 
 export function useActionMutations(connectionId: string | undefined) {
   const queryClient = useQueryClient();
-  const settled = async () => {
+  const settledFor = async (target: string | undefined) => {
     await Promise.all([
-      queryClient.invalidateQueries({ queryKey: actionsInboxKey(connectionId) }),
-      queryClient.invalidateQueries({ queryKey: actionKindsKey(connectionId) }),
-      queryClient.invalidateQueries({ queryKey: ['action', connectionId] }),
+      queryClient.invalidateQueries({ queryKey: actionsInboxKey(target) }),
+      queryClient.invalidateQueries({ queryKey: actionKindsKey(target) }),
+      queryClient.invalidateQueries({ queryKey: ['action', target] }),
     ]);
   };
+  const settled = () => settledFor(connectionId);
   const approve = useMutation<Action, Error, { id: string; persist?: boolean }>({
     mutationFn: ({ id, persist }) =>
       actionsApi.approve(connectionId as string, id, persist === undefined ? {} : { persist }),
@@ -155,7 +156,7 @@ export function useActionMutations(connectionId: string | undefined) {
     { connectionId: string; kind: ActionKind; mode: ActionMode }
   >({
     mutationFn: ({ connectionId: target, kind, mode }) => actionsApi.setMode(target, kind, mode),
-    onSettled: settled,
+    onSettled: (_data, _error, variables) => settledFor(variables.connectionId),
   });
   return { approve, reject, revert, setMode };
 }

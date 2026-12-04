@@ -166,7 +166,7 @@ export const ACTION_UNREADABLE_MESSAGE =
   'The stored data of this action could not be read, so it was ended.';
 export const ACTION_UNREADABLE_GRACE_MS = 15 * 60_000;
 
-const unreadableSince = new Map<string, number>();
+const unreadableSince = new Map<string, { state: ActionState; since: number }>();
 
 export function actionRowReadable(row: Record<string, unknown>): boolean {
   try {
@@ -185,7 +185,7 @@ export interface UnreadableAction {
 // Open rows this process cannot read would otherwise stay open for good: nothing that lists
 // actions sees them, so a running one keeps its node locks. They are ended, but carefully,
 // because another API version sharing the database may read and run them fine:
-//  - a running row only after it has been unreadable here for 15 minutes;
+//  - a running row only after it has been running and unreadable here for 15 minutes;
 //  - a proposed or approved row only once its own expiry time has passed.
 export function unreadableActionsToEnd(
   rows: readonly Record<string, unknown>[],
@@ -199,8 +199,11 @@ export function unreadableActionsToEnd(
       unreadableSince.delete(id);
       continue;
     }
-    const since = unreadableSince.get(id) ?? now;
-    unreadableSince.set(id, since);
+    // The grace of a running row counts from when it was first seen running: a row that sat
+    // unreadable as a proposal and was then started elsewhere has only just begun.
+    const seen = unreadableSince.get(id);
+    const since = seen && seen.state === state ? seen.since : now;
+    unreadableSince.set(id, { state, since });
     if (state === 'running') {
       if (now - since >= ACTION_UNREADABLE_GRACE_MS) found.push({ id, end: 'failed' });
     } else if (Number(row.expires_at) < now) {

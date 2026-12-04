@@ -9,6 +9,7 @@ import {
 import {
   ACTION_APPROVED_TTL_MS,
   ACTION_RUNNING_STALE_MS,
+  actionNodeMayHaveChanged,
   type Action,
   type ActionGateResult,
   type ActionNodeResult,
@@ -46,15 +47,17 @@ function sameBlockers(last: ActionGateResult | undefined, gate: ActionGateResult
 
 type Sent = 'yes' | 'unsure' | 'no';
 
-// A node result written after its command returned proves the command went out. The note
-// written before a command only says it was about to: the process may have died first.
+// A node result written after its command returned proves the command went out: a node that
+// is done, one whose command got no answer, or one that failed after its value changed or
+// could not be read back. A skipped node was sent nothing. The note written before a command
+// only says it was about to go: the process may have died first.
 function sentOf(action: Action): Sent {
   const nodes = action.result?.nodes ?? [];
   const proven = nodes.some(
     (node) =>
       node.status === 'done' ||
-      node.status === 'skipped' ||
-      (node.status === 'maybe_sent' && node.message !== ACTION_SENDING_NOTE),
+      (node.status === 'maybe_sent' && node.message !== ACTION_SENDING_NOTE) ||
+      (node.status === 'failed' && actionNodeMayHaveChanged(node)),
   );
   if (proven) return 'yes';
   return nodes.some((node) => node.status === 'maybe_sent') ? 'unsure' : 'no';

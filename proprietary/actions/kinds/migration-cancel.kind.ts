@@ -310,8 +310,8 @@ export class MigrationCancelKind implements ActionKindHandler {
       after: null,
       at: context.now(),
     });
-    // The note goes first, so nothing is awaited between the last read and the command: a
-    // migration that starts on the source after that read is the only one this cannot see.
+    // The note goes first, so only the connection to the node lies between the last read and
+    // the command: a migration that starts on the source in that moment cannot be seen.
     await context.note(nodeResult('maybe_sent', ACTION_SENDING_NOTE));
     let source: SlotMoveNode | undefined;
     let others: string[] = [];

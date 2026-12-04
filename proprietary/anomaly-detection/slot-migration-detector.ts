@@ -348,6 +348,13 @@ export function judgeSlotMigrations(
     const heldBefore = known?.stuckBefore === true || adopted;
     const stuckBefore =
       isStuck || ((retrying ? failing !== undefined : !known || unchanged) && heldBefore);
+    // An inherited verdict stands until this read shares a view with an earlier one. Two reads
+    // that each saw a different end of the move say nothing about whether it moved.
+    const comparable =
+      known !== undefined &&
+      Object.keys(move.views).some((view) => known.views[view] !== undefined);
+    const stillInherited =
+      (known === undefined ? adopted : known.inherited === true) && !comparable;
     listed.add(move.id);
     moves.set(move.id, {
       views,
@@ -359,7 +366,7 @@ export function judgeSlotMigrations(
       targetNodeId: move.targetNodeId,
       listedAt: now,
       stuckBefore,
-      ...(stuckBefore && !isStuck && known === undefined && adopted ? { inherited: true } : {}),
+      ...(stuckBefore && !isStuck && stillInherited ? { inherited: true } : {}),
     });
     const { id, views: _views, ...shown } = move;
     running.push({ kind: 'running', signature: `running:${id}`, ...shown });

@@ -18,6 +18,7 @@ import {
   actionColumns,
   actionRowCursor,
   actionsFromRows,
+  unreadableActionsToEnd,
   lostActionStart,
 } from '../action-rows';
 
@@ -89,6 +90,22 @@ describe.each([
     } finally {
       await storage.close();
     }
+  });
+});
+
+describe('the grace of an unreadable running action', () => {
+  it('counts from when it was first seen running, not from when it was first unreadable', () => {
+    const { columns, params } = actionColumns(action('act:grace', { expiresAt: 10 ** 15 }));
+    const row = {
+      ...Object.fromEntries(columns.map((column, index) => [column, params[index]])),
+      payload: '{"unexpected":true}',
+    };
+    expect(unreadableActionsToEnd([{ ...row, state: 'proposed' }], 1_000)).toEqual([]);
+    const later = 1_000 + ACTION_UNREADABLE_GRACE_MS * 2;
+    expect(unreadableActionsToEnd([{ ...row, state: 'running' }], later)).toEqual([]);
+    expect(
+      unreadableActionsToEnd([{ ...row, state: 'running' }], later + ACTION_UNREADABLE_GRACE_MS),
+    ).toEqual([{ id: 'act:grace', end: 'failed' }]);
   });
 });
 

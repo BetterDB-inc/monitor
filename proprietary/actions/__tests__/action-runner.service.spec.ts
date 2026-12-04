@@ -290,6 +290,45 @@ describe('ActionRunnerService', () => {
     expect((await k.storage.getAction(action.id))?.state).toBe('succeeded');
   });
 
+  it.each<[string, ActionNodeResult[], string]>([
+    [
+      'a skipped node and the note for the next',
+      [
+        { ...node('done'), nodeId: 'n0', status: 'skipped', after: 'no' },
+        { ...node('maybe_sent'), message: ACTION_SENDING_NOTE },
+      ],
+      'failed',
+    ],
+    [
+      'a node set but not read back',
+      [
+        {
+          ...node('done'),
+          status: 'failed',
+          message: 'Could not read the value back.',
+          after: null,
+        },
+      ],
+      'succeeded',
+    ],
+    [
+      'a node that refused the change',
+      [{ ...node('done'), status: 'failed', message: 'ERR refused', after: 'no' }],
+      'failed',
+    ],
+  ])('judges what was sent from %s', async (_name, nodes, state) => {
+    const k = await kit();
+    const action = await approved(k);
+    await k.storage.transitionAction(action.id, ['approved'], {
+      state: 'running',
+      startedAt: Date.now() - ACTION_RUNNING_STALE_MS - 1,
+      result: { nodes, verified: false, warnings: [] },
+    });
+    k.handlers[0].inPlace.mockResolvedValue(true);
+    await runner(k).tick();
+    expect((await k.storage.getAction(action.id))?.state).toBe(state);
+  });
+
   it('keeps going when one action cannot be handled', async () => {
     const k = await kit();
     const broken = await approved(k, 'config:a', Date.now() - 2);

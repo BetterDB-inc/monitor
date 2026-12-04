@@ -5497,6 +5497,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
        WHERE id = ? AND state IN ('proposed', 'approved', 'running')`,
     );
     const free = db.prepare('DELETE FROM placement_locks WHERE action_id = ?');
+    // Immediate, so no other writer can commit between the re-read and the update.
     db.transaction(() => {
       for (const entry of entries) {
         // The row is read again here: it may have ended or been rewritten since it was listed.
@@ -5505,7 +5506,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         end.run(entry.end, Date.now(), ACTION_UNREADABLE_MESSAGE, entry.id);
         free.run(entry.id);
       }
-    })();
+    }).immediate();
   }
 
   async listOpenActions(): Promise<Action[]> {
