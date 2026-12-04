@@ -918,7 +918,7 @@ describe('PlacementActions', () => {
           name: 'Clients that did not follow the move',
         });
         expect(list).toHaveTextContent(
-          'Clients kept sending 1240 requests/s to 10.0.0.1:6379 for slots it gave up (6.0% of its requests) through the whole window.',
+          'Clients kept sending 1240 requests/s to 10.0.0.1:6379 for slots it gave up (6.0% of its requests) through the window.',
         );
       });
 

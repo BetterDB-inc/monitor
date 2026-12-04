@@ -151,7 +151,7 @@ function StaleClients({
     >
       {rows.map((row) => (
         <li key={row.nodeId}>
-          {`Clients kept sending ${Math.round(row.movedPerSecond)} requests/s to ${addressOf(row.nodeId, plan, nodes)} for slots it gave up (${percentOf(row.shareOfRequests)} of its requests) through the whole window. Their slot maps are stale, so each of those requests takes an extra round trip and part of the load stays on the old owner. Check that the clients or the proxy refresh their cluster topology on MOVED.`}
+          {`Clients kept sending ${Math.round(row.movedPerSecond)} requests/s to ${addressOf(row.nodeId, plan, nodes)} for slots it gave up (${percentOf(row.shareOfRequests)} of its requests) through the window. Their slot maps are stale, so each of those requests takes an extra round trip and part of the load stays on the old owner. Check that the clients or the proxy refresh their cluster topology on MOVED.`}
         </li>
       ))}
     </ul>
