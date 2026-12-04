@@ -5187,6 +5187,10 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       where.push('verified_at >= ?');
       args.push(params.verifiedFrom);
     }
+    if (params.endedFrom !== undefined) {
+      where.push('ended_at >= ?');
+      args.push(params.endedFrom);
+    }
     if (params.from !== undefined) {
       where.push('created_at >= ?');
       args.push(params.from);

@@ -1676,6 +1676,8 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
           (!params.startedOnly || action.startedAt !== null) &&
           (params.verifiedFrom === undefined ||
             (action.verifiedAt !== null && action.verifiedAt >= params.verifiedFrom)) &&
+          (params.endedFrom === undefined ||
+            (action.endedAt !== null && action.endedAt >= params.endedFrom)) &&
           (params.from === undefined || action.createdAt >= params.from) &&
           (params.to === undefined || action.createdAt <= params.to) &&
           (!after ||
