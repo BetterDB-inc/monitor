@@ -31,7 +31,12 @@ import type { RebalancePlan } from '../../types/anomaly';
 import type { DiscoveredNode } from '../../types/cluster';
 import { describeMove, describeWarning } from '../anomalies/RebalanceSuggestion';
 import { refusalOf } from '../anomalies/placement-refusal';
-import { PLACEMENT_INCONCLUSIVE, formatRatio, slotRangeLabels } from '../anomalies/anomaly-display';
+import {
+  PLACEMENT_INCONCLUSIVE,
+  clockTime,
+  formatRatio,
+  slotRangeLabels,
+} from '../anomalies/anomaly-display';
 import { Button } from '../ui/button';
 import {
   Dialog,
@@ -63,13 +68,6 @@ const REFUSED: Record<string, string> = {
   too_old: 'It ended more than 24 hours ago.',
   state: 'It was rolled back already, or it is not a move that can be rolled back.',
 };
-
-export function clockTime(at: number): string {
-  const date = new Date(at);
-  const time = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  if (date.toDateString() === new Date().toDateString()) return time;
-  return `${date.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${time}`;
-}
 
 function refusal(err: unknown): string {
   return refusalOf(err, REFUSED).message;

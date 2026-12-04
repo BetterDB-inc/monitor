@@ -11,12 +11,12 @@ import { useState } from 'react';
 import { useCanMutate } from '../../hooks/useCanMutate';
 import { usePlacement } from '../../hooks/usePlacement';
 import { RebalanceSuggestion } from '../anomalies/RebalanceSuggestion';
-import { REBALANCE_BLOCKED, formatRatio } from '../anomalies/anomaly-display';
+import { REBALANCE_BLOCKED, clockTime, formatRatio } from '../anomalies/anomaly-display';
 import type { RebalanceExecutionBlocker } from '../../types/anomaly';
 import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '../ui/card';
-import { PlacementActions, clockTime } from './PlacementActions';
+import { PlacementActions } from './PlacementActions';
 import { PlacementPolicyDrawer } from './PlacementPolicyDrawer';
 
 const MODE_LABELS: Record<PlacementMode, string> = {

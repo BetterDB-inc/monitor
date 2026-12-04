@@ -206,3 +206,10 @@ export const PLACEMENT_INCONCLUSIVE: Record<
   node_unlisted: 'Could not be judged: a node of the move left the cluster.',
   cluster_moved: 'Could not be judged: the load of the shards outside the move changed.',
 };
+
+export function clockTime(at: number): string {
+  const date = new Date(at);
+  const time = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  if (date.toDateString() === new Date().toDateString()) return time;
+  return `${date.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${time}`;
+}
