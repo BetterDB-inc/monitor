@@ -609,6 +609,27 @@ describe.each([
     expect(await storage.getPlacementAction('a1')).toBeNull();
   });
 
+  it('refuses an Auto action made while a rollback on another source is still being created', async () => {
+    const held = await holdAfterInsert(storage, 'r1');
+    const rollback = storage.createPlacementAction(
+      action('r1', { kind: 'rollback', state: 'approved', sourceShardId: 'n7' }),
+      [],
+    );
+    await held?.inserted;
+    const automatic = storage.createPlacementActionIfNoneOpen(
+      auto('a1', { sourceShardId: 'n1' }),
+      [],
+      ALONE,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    held?.release();
+
+    expect(await rollback).toMatchObject({ id: 'r1' });
+    expect(await automatic).toBeNull();
+    jest.restoreAllMocks();
+    expect(await storage.getPlacementAction('a1')).toBeNull();
+  });
+
   it('refuses an Auto action while an approved Approve action of its connection is open', async () => {
     await storage.createPlacementAction(
       action('p1', { state: 'approved', sourceShardId: 'n7' }),
@@ -1210,7 +1231,11 @@ describe.each([
     await storage.updatePlacementStep('a1', 0, ['planned'], { state: 'sending', sendingAt: 1 });
 
     expect(read).not.toHaveBeenCalled();
-    expect(statements().filter((sql) => /^\s*SELECT\b/i.test(sql))).toEqual([]);
+    expect(
+      statements().filter(
+        (sql) => /^\s*SELECT\b/i.test(sql) && !sql.includes('pg_advisory_xact_lock'),
+      ),
+    ).toEqual([]);
     expect(statements().some((sql) => sql.includes('RETURNING'))).toBe(_name !== 'memory');
   });
 
