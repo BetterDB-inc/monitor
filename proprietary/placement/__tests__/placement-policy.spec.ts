@@ -314,6 +314,20 @@ describe('autoBudgetOf', () => {
   });
 });
 
+describe('autoBudgetOf with no budget', () => {
+  it('allows no moves when the policy allows none', () => {
+    expect(
+      autoBudgetOf({ ...DEFAULT_PLACEMENT_SETTINGS, maxMigrationsPerHour: 0, maxBytesPerHour: 0 }),
+    ).toEqual({ maxMigrationsPerHour: 0, maxBytesPerHour: 0 });
+  });
+
+  it('keeps at least one byte when the policy allows one', () => {
+    expect(autoBudgetOf({ ...DEFAULT_PLACEMENT_SETTINGS, maxBytesPerHour: 1 })).toMatchObject({
+      maxBytesPerHour: 1,
+    });
+  });
+});
+
 describe('readStoredAutoOptIn', () => {
   const optIn = { userId: 'u1', email: null, at: 1, policyVersion: 0, host: 'h', port: 1 };
 
