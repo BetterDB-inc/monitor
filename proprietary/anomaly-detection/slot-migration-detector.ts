@@ -63,6 +63,9 @@ interface WatchedMove {
   targetNodeId: string;
   listedAt: number;
   stuckBefore: boolean;
+  // Held as stuck only because an event stored before a restart says so: this process has
+  // read the move once and cannot yet tell whether it moved in the meantime.
+  inherited?: boolean;
 }
 
 export interface SlotMigrationWatch {
@@ -345,6 +348,13 @@ export function judgeSlotMigrations(
     const heldBefore = known?.stuckBefore === true || adopted;
     const stuckBefore =
       isStuck || ((retrying ? failing !== undefined : !known || unchanged) && heldBefore);
+    // An inherited verdict stands until this read shares a view with an earlier one. Two reads
+    // that each saw a different end of the move say nothing about whether it moved.
+    const comparable =
+      known !== undefined &&
+      Object.keys(move.views).some((view) => known.views[view] !== undefined);
+    const stillInherited =
+      (known === undefined ? adopted : known.inherited === true) && !comparable;
     listed.add(move.id);
     moves.set(move.id, {
       views,
@@ -356,6 +366,7 @@ export function judgeSlotMigrations(
       targetNodeId: move.targetNodeId,
       listedAt: now,
       stuckBefore,
+      ...(stuckBefore && !isStuck && stillInherited ? { inherited: true } : {}),
     });
     const { id, views: _views, ...shown } = move;
     running.push({ kind: 'running', signature: `running:${id}`, ...shown });
@@ -443,6 +454,27 @@ function minutes(ms: number): string {
 function oneLine(text: string): string {
   const flat = text.replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, ' ').trim();
   return flat.length > MAX_REASON_LENGTH ? `${flat.slice(0, MAX_REASON_LENGTH)}...` : flat;
+}
+
+// Whether this process has itself seen the job stuck. A job only adopted from an event stored
+// before a restart is unknown, not stuck: it may have moved again while nothing was watching,
+// and that shows only once two reads here can be compared.
+export function isStuckSlotMigration(watch: SlotMigrationWatch, jobName: string): boolean | null {
+  const move = watch.moves.get(`${JOB_MOVE}${jobName}`);
+  if (!move || move.inherited) return null;
+  return move.stuckBefore;
+}
+
+export function stillStuckSlotMigrations(
+  previous: readonly SlotMigrationFinding[] | undefined,
+  judged: Pick<SlotMigrationJudgement, 'stuck' | 'held' | 'unseen'>,
+): SlotMigrationFinding[] {
+  const kept = (previous ?? []).filter(
+    (finding) =>
+      !judged.stuck.some((each) => each.signature === finding.signature) &&
+      (judged.held.has(finding.signature) || judged.unseen.has(finding.signature)),
+  );
+  return [...judged.stuck, ...kept];
 }
 
 export function describeSlotMigration(finding: SlotMigrationFinding): string {

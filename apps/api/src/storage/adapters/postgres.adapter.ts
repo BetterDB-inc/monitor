@@ -18,8 +18,15 @@ import {
   readStoredPlacementSettings,
   PLACEMENT_OPEN_STATES,
   PLACEMENT_TERMINAL_STATES,
+  ACTION_TERMINAL_STATES,
 } from '@betterdb/shared';
 import type {
+  Action,
+  ActionListParams,
+  ActionMode,
+  ActionPage,
+  ActionPatch,
+  ActionState,
   PlacementAction,
   PlacementActionListParams,
   PlacementActionPage,
@@ -50,6 +57,29 @@ import {
   holdsPlacementLocks,
   PlacementLockTaken,
 } from './placement-action-rows';
+import {
+  ACTIONS_DDL,
+  ACTION_LOCK_PREFIX_PATTERN,
+  actionColumns,
+  actionCursor,
+  actionFromRow,
+  actionRowCursor,
+  actionsFromRows,
+  ACTION_UNREADABLE_MESSAGE,
+  actionRowReadable,
+  isActionOpen,
+  unreadableActionsToEnd,
+  type UnreadableAction,
+  actionNodesToLock,
+  actionPageLimit,
+  actionPatchColumns,
+  assertActionMove,
+  assertNewAction,
+  ActionLockTaken,
+  lostActionStart,
+  openActionTaken,
+  parseActionCursor,
+} from './action-rows';
 import type {
   StoredScalingReadinessScore,
   ScalingReadinessScoreQuery,
@@ -3036,6 +3066,8 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       );
       CREATE INDEX IF NOT EXISTS idx_placement_locks_action
         ON placement_locks(action_id);
+
+      ${ACTIONS_DDL}
     `);
   }
 
@@ -5314,7 +5346,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     const result = await this.pool.query(
       `DELETE FROM placement_locks WHERE action_id NOT IN (
          SELECT id FROM placement_actions WHERE NOT (state = ANY($1::text[]))
-       )`,
+       ) AND action_id NOT LIKE 'act:%'`,
       [PLACEMENT_TERMINAL_STATES],
     );
     return result.rowCount ?? 0;
@@ -5347,6 +5379,233 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       ]);
       return ended.rowCount ?? 0;
     });
+  }
+
+  async getActionModes(
+    connectionId: string,
+  ): Promise<{ kind: string; mode: ActionMode; updatedAt: number }[]> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      'SELECT kind, mode, updated_at FROM action_modes WHERE connection_id = $1 ORDER BY kind',
+      [connectionId],
+    );
+    return result.rows.map((row) => ({
+      kind: row.kind,
+      mode: row.mode,
+      updatedAt: Number(row.updated_at),
+    }));
+  }
+
+  async saveActionMode(
+    connectionId: string,
+    kind: string,
+    mode: ActionMode,
+    updatedAt: number,
+  ): Promise<void> {
+    if (!this.pool) throw new Error('Database not initialized');
+    await this.pool.query(
+      `INSERT INTO action_modes (connection_id, kind, mode, updated_at) VALUES ($1, $2, $3, $4)
+       ON CONFLICT (connection_id, kind) DO UPDATE SET
+         mode = EXCLUDED.mode,
+         updated_at = EXCLUDED.updated_at`,
+      [connectionId, kind, mode, updatedAt],
+    );
+  }
+
+  async createActionIfNoneOpen(action: Action): Promise<Action | null> {
+    assertNewAction(action);
+    const values = actionColumns(action);
+    try {
+      return await this.inTransaction(async (client) => {
+        await client.query(
+          `SELECT pg_advisory_xact_lock(hashtext('betterdb.action-proposal:' || current_schema() || ':' || $1 || ':' || $2 || ':' || $3))`,
+          [action.connectionId, action.kind, action.findingKey],
+        );
+        const taken = await client.query(
+          `SELECT 1 FROM actions
+           WHERE connection_id = $1 AND kind = $2 AND finding_key = $3
+             AND state IN ('proposed', 'approved', 'running')
+           LIMIT 1`,
+          [action.connectionId, action.kind, action.findingKey],
+        );
+        if ((taken.rowCount ?? 0) > 0) return null;
+        const result = await client.query(
+          `INSERT INTO actions (${values.columns.join(', ')})
+           VALUES (${values.columns.map((_, index) => `$${index + 1}`).join(', ')})
+           RETURNING *`,
+          values.params,
+        );
+        return actionFromRow(result.rows[0]);
+      });
+    } catch (error) {
+      if (openActionTaken(error)) return null;
+      throw error;
+    }
+  }
+
+  async getAction(id: string): Promise<Action | null> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query('SELECT * FROM actions WHERE id = $1', [id]);
+    return result.rowCount === 0 ? null : actionFromRow(result.rows[0]);
+  }
+
+  async listActions(connectionId: string | null, params: ActionListParams): Promise<ActionPage> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const limit = actionPageLimit(params.limit);
+    const args: unknown[] = [];
+    const where: string[] = [];
+    const arg = (value: unknown) => {
+      args.push(value);
+      return `$${args.length}`;
+    };
+    if (connectionId !== null) where.push(`connection_id = ${arg(connectionId)}`);
+    for (const [column, values] of [
+      ['state', params.states],
+      ['kind', params.kinds],
+    ] as const) {
+      if (!values) continue;
+      if (values.length === 0) return { items: [], nextCursor: null };
+      where.push(`${column} = ANY(${arg(values)}::text[])`);
+    }
+    if (params.findingKey !== undefined) where.push(`finding_key = ${arg(params.findingKey)}`);
+    if (params.createdFrom !== undefined) where.push(`created_at >= ${arg(params.createdFrom)}`);
+    if (params.cursor) {
+      const after = parseActionCursor(params.cursor);
+      const createdAt = arg(after.createdAt);
+      where.push(
+        `(created_at < ${createdAt} OR (created_at = ${createdAt} AND id < ${arg(after.id)}))`,
+      );
+    }
+    const result = await this.pool.query(
+      `SELECT * FROM actions ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+       ORDER BY created_at DESC, id DESC LIMIT ${arg(limit + 1)}`,
+      args,
+    );
+    const page = result.rows.slice(0, limit);
+    await this.endUnreadableActions(unreadableActionsToEnd(page, Date.now()));
+    return {
+      items: actionsFromRows(page),
+      nextCursor: result.rows.length > limit ? actionRowCursor(page[page.length - 1]) : null,
+    };
+  }
+
+  private async endUnreadableActions(entries: readonly UnreadableAction[]): Promise<void> {
+    if (!this.pool || entries.length === 0) return;
+    for (const entry of entries) {
+      await this.inTransaction(async (client) => {
+        // The row is read again under a lock: it may have ended or been rewritten since.
+        const current = await client.query('SELECT * FROM actions WHERE id = $1 FOR UPDATE', [
+          entry.id,
+        ]);
+        const row = current.rows[0] as Record<string, unknown> | undefined;
+        if (!row || !isActionOpen(row.state as ActionState) || actionRowReadable(row)) return;
+        await client.query(
+          `UPDATE actions SET state = $1, ended_at = COALESCE(ended_at, $2), message = $3
+           WHERE id = $4`,
+          [entry.end, Date.now(), ACTION_UNREADABLE_MESSAGE, entry.id],
+        );
+        await client.query('DELETE FROM placement_locks WHERE action_id = $1', [entry.id]);
+      });
+    }
+  }
+
+  async listOpenActions(): Promise<Action[]> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      `SELECT * FROM actions WHERE state IN ('proposed', 'approved', 'running')
+       ORDER BY created_at ASC, id ASC`,
+    );
+    await this.endUnreadableActions(unreadableActionsToEnd(result.rows, Date.now()));
+    return actionsFromRows(result.rows);
+  }
+
+  async transitionAction(
+    id: string,
+    from: readonly ActionState[],
+    patch: ActionPatch,
+  ): Promise<Action | null> {
+    assertActionMove(id, from, patch.state);
+    if (from.length === 0) return null;
+    const set = actionPatchColumns(patch, Date.now());
+    const params = [...set.params];
+    const assignments = set.columns.map((column, index) => `${column} = $${index + 1}`);
+    if (set.endStamp !== null) {
+      params.push(set.endStamp);
+      assignments.push(`ended_at = COALESCE(ended_at, $${params.length})`);
+    }
+    try {
+      return await this.inTransaction(async (client) => {
+        const result = await client.query(
+          `UPDATE actions SET ${assignments.join(', ')}
+           WHERE id = $${params.length + 1} AND state = ANY($${params.length + 2}::text[])
+           RETURNING *`,
+          [...params, id, from],
+        );
+        if (result.rowCount === 0) return null;
+        const action = actionFromRow(result.rows[0]);
+        if (action.state === 'running') {
+          const nodeIds = actionNodesToLock(action);
+          await client.query(
+            `INSERT INTO placement_locks (node_id, action_id, acquired_at)
+             SELECT node_id, $2, $3 FROM UNNEST($1::text[]) AS node_id ORDER BY node_id
+             ON CONFLICT (node_id) DO NOTHING`,
+            [nodeIds, id, action.startedAt ?? Date.now()],
+          );
+          // Owning every lock is what counts: a holder that let go between the insert and
+          // this read would otherwise look like no conflict, with the node left unlocked.
+          const owned = await client.query(
+            'SELECT COUNT(*)::int AS count FROM placement_locks WHERE node_id = ANY($1::text[]) AND action_id = $2',
+            [nodeIds, id],
+          );
+          if (Number(owned.rows[0]?.count) !== nodeIds.length) throw new ActionLockTaken();
+        }
+        if (ACTION_TERMINAL_STATES.includes(action.state)) {
+          await client.query(
+            `DELETE FROM placement_locks
+             WHERE node_id IN (
+               SELECT node_id FROM placement_locks WHERE action_id = $1 ORDER BY node_id FOR UPDATE
+             )`,
+            [id],
+          );
+        }
+        return action;
+      });
+    } catch (error) {
+      if (lostActionStart(error, patch.state, from)) return null;
+      throw error;
+    }
+  }
+
+  async getNodeLockHolders(nodeIds: readonly string[]): Promise<Record<string, string>> {
+    if (!this.pool) throw new Error('Database not initialized');
+    if (nodeIds.length === 0) return {};
+    const result = await this.pool.query(
+      'SELECT node_id, action_id FROM placement_locks WHERE node_id = ANY($1::text[])',
+      [[...nodeIds]],
+    );
+    return Object.fromEntries(result.rows.map((row) => [row.node_id, row.action_id]));
+  }
+
+  async freeOrphanedActionLocks(): Promise<number> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      `DELETE FROM placement_locks WHERE action_id LIKE $1 AND action_id NOT IN (
+         SELECT id FROM actions WHERE state = 'running'
+       )`,
+      [ACTION_LOCK_PREFIX_PATTERN],
+    );
+    return result.rowCount ?? 0;
+  }
+
+  async pruneActions(before: number): Promise<number> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      `DELETE FROM actions
+       WHERE state NOT IN ('proposed', 'approved', 'running')
+         AND ended_at IS NOT NULL AND ended_at < $1`,
+      [before],
+    );
+    return result.rowCount ?? 0;
   }
 
   private kvCacheSnapshotFromRow(r: Record<string, any>): KvCacheFootprintSnapshot {
@@ -7291,6 +7550,14 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (!this.pool) throw new Error('Database not initialized');
     await this.pool.query('DELETE FROM connections WHERE id = $1', [id]);
     await this.pool.query('DELETE FROM placement_policies WHERE connection_id = $1', [id]);
+    await this.inTransaction(async (client) => {
+      await client.query(
+        'DELETE FROM placement_locks WHERE action_id IN (SELECT id FROM actions WHERE connection_id = $1)',
+        [id],
+      );
+      await client.query('DELETE FROM actions WHERE connection_id = $1', [id]);
+      await client.query('DELETE FROM action_modes WHERE connection_id = $1', [id]);
+    });
   }
 
   async updateConnection(id: string, updates: Partial<DatabaseConnectionConfig>): Promise<void> {
