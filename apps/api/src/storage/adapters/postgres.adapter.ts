@@ -5044,7 +5044,13 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
   ): Promise<PlacementAction> {
     assertPlacementSteps(action, steps);
     const stored = placementActionToCreate(action, Date.now());
-    return this.inTransaction((client) => insertPlacementAction(client, stored, steps));
+    return this.inTransaction(async (client) => {
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext('betterdb.placement-auto:' || current_schema() || ':' || $1))`,
+        [action.connectionId],
+      );
+      return insertPlacementAction(client, stored, steps);
+    });
   }
 
   async createPlacementActionIfNoneOpen(
