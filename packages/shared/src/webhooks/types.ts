@@ -121,6 +121,7 @@ import type {
   PlacementApprover,
   PlacementMode,
   PlacementModeChangeReason,
+  PlacementRedirectNode,
   PlacementVerdictKind,
   PlacementWorseNode,
 } from '../types/placement.types';
@@ -489,6 +490,7 @@ export interface PlacementActionCompletedData {
   actualDrop: number | null;
   windowMinutes: number | null;
   worse: PlacementWorseNode[];
+  redirects?: PlacementRedirectNode[];
   sourceShardId: string;
   moves: Array<{ targetShardId: string; targetAddr: string; slots: number }>;
   slots: number;

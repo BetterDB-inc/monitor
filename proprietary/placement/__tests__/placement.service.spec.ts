@@ -144,7 +144,10 @@ async function setup(options: Setup = {}) {
     bytesPerKeyOf: jest.fn(async (): Promise<number | null> => 10),
     placementActionProposed: jest.fn(),
     readPrimaryCpu: jest.fn(
-      async (): Promise<Record<string, { cpuSec: number; at: number }> | null> => null,
+      async (): Promise<Record<
+        string,
+        { cpuSec: number; at: number; moved?: number; commands?: number }
+      > | null> => null,
     ),
   };
   const real = new PlacementRunner({ store: storage, port: {} as never });
@@ -171,6 +174,7 @@ async function setup(options: Setup = {}) {
     monitorId: 'monitor-1',
     actionOpen: jest.fn(() => false),
     observeNodeCpu: jest.fn(),
+    observeNodeRedirects: jest.fn(),
   };
   const activity = { record: jest.fn(async () => {}) };
   const env = {
@@ -417,6 +421,26 @@ describe('PlacementService', () => {
       { a: 12.5, b: 3 },
       { a: 100, b: 200 },
     );
+  });
+
+  it('hands the MOVED and command counters of the primaries to the runner when they were read', async () => {
+    const { service, storage, anomaly, runner, listeners } = await setup();
+    await storage.savePlacementMode({ connectionId: 'seed', mode: 'approve', updatedAt: 1 });
+    await service.settingsOf('seed');
+    anomaly.readPrimaryCpu.mockResolvedValue({
+      a: { cpuSec: 12.5, at: 100, moved: 40, commands: 9000 },
+      b: { cpuSec: 3, at: 200 },
+    });
+
+    for (const listener of listeners) listener.sample('seed', sample);
+    await settled();
+
+    expect(runner.observeNodeRedirects).toHaveBeenCalledWith('seed', {
+      at: expect.any(Number),
+      movedByNode: { a: 40 },
+      commandsByNode: { a: 9000 },
+      atByNode: { a: 100 },
+    });
   });
 
   it('reads no CPU of the primaries in Observe unless an action is open', async () => {
@@ -3221,6 +3245,49 @@ describe('PlacementService in Approve mode', () => {
         step,
       ),
     ).resolves.toMatchObject({ allowed: true });
+  });
+
+  it('holds Auto after a move whose clients did not follow it, and only warns in Approve', async () => {
+    const { service, storage } = await approving();
+    const now = Date.now();
+    await propose(storage, { id: 's1', createdAt: now - 2 * 60 * 60_000 });
+    await storage.transitionPlacementAction('s1', ['proposed'], {
+      state: 'succeeded',
+      verifiedAt: now - 60 * 60_000,
+      verdict: {
+        verdict: 'pass',
+        projectedDrop: 1,
+        actualDrop: 1,
+        nodeRatioBefore: 2,
+        projectedNodeRatio: 1,
+        measuredNodeRatio: 1,
+        worse: [],
+        carried: [],
+        explanation: 'stale_slot_maps',
+        redirects: [
+          {
+            nodeId: 'a',
+            movedPerSecond: 500,
+            beforePerSecond: null,
+            commandsPerSecond: 20000,
+            shareOfRequests: 0.024,
+            lastThirdPerSecond: 500,
+            sustained: true,
+          },
+        ],
+      },
+    });
+    const subject = { sourceShardId: 'a', targetShardIds: ['b'], moveCount: 1 };
+    const stale = expect.objectContaining({ kind: 'stale_clients', scope: 'cluster' });
+
+    const approve = await service.gateFor('seed', subject, 'approve', { now });
+    const auto = await service.gateFor('seed', subject, 'auto', { now });
+    const rollback = await service.gateFor('seed', subject, 'rollback', { now });
+
+    expect(approve.warnings).toContainEqual(stale);
+    expect(approve.blockers).not.toContainEqual(stale);
+    expect(auto.blockers).toContainEqual(stale);
+    expect([...rollback.blockers, ...rollback.warnings]).not.toContainEqual(stale);
   });
 
   it('quarantines the source of a move found ineffective in the last 24 hours', async () => {
