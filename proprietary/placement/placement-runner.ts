@@ -785,8 +785,7 @@ export class PlacementRunner implements SlotMoveFollower {
     try {
       return await this.autoPause(seedId, jobName);
     } catch (err) {
-      this.warn(`Could not pause Auto on ${seedId} for job ${jobName}: ${errorText(err)}`);
-      return false;
+      throw new Error(`Could not pause Auto on ${seedId} for job ${jobName}: ${errorText(err)}`);
     }
   }
 

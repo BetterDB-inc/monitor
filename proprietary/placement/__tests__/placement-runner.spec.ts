@@ -6976,6 +6976,27 @@ describe('PlacementRunner', () => {
       expect(details).not.toContain('Slot migration job theirs is not ours, so Auto is paused.');
     });
 
+    it('holds the next Auto step as unreadable when the Auto pause write throws', async () => {
+      const made = autoRunner();
+      made.setAutoPause(async () => {
+        throw new Error('down');
+      });
+      const id = await launchAuto(made);
+      await finishFirstStep(made);
+      port.report = { jobViews: [THEIRS], finishedJobs: [], failed: [] };
+
+      await made.tick();
+
+      expect(port.sends).toHaveLength(1);
+      expect((await store.getPlacementAction(id))?.action.gateDecisions.at(-1)).toMatchObject({
+        stepIndex: 1,
+        result: {
+          allowed: false,
+          blockers: [expect.objectContaining({ detail: 'Could not run the safety checks.' })],
+        },
+      });
+    });
+
     it('holds the next Auto step as unreadable when the check for a job that is not ours throws', async () => {
       const made = autoRunner();
       const id = await launchAuto(made);
