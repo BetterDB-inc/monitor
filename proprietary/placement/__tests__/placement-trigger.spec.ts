@@ -163,6 +163,15 @@ describe('PlacementTriggers', () => {
     expect(triggers.read('seed', 'a', 30 * MINUTE + 1_000, STALE_MS).autoWarmUntil).toBeNull();
   });
 
+  it('keeps Auto warming up past its deadline while the last sample was settling', () => {
+    const triggers = configured();
+    feed(triggers, 0, 30 - 5 / 60, 5, () => ({ ratio: 3 }));
+    triggers.observe('seed', sampleAt(30 * MINUTE, { ratio: 3, settling: true }), STALE_MS);
+
+    const now = 30 * MINUTE + 6_000;
+    expect(triggers.read('seed', 'a', now, STALE_MS).autoWarmUntil).toBe(now + 5_000);
+  });
+
   it('keeps Auto warming up until a whole sustain window was measured, not only passed', () => {
     const triggers = configured();
     const now = feed(triggers, 0, 30, 5, (minute) =>

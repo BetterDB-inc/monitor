@@ -26,6 +26,7 @@ interface ShardTrack {
   buckets: Bucket[];
   measuredMs: number;
   lastAt: number;
+  settling: boolean;
   firedAt: number | null;
   read: PlacementTriggerRead;
 }
@@ -151,6 +152,7 @@ export class PlacementTriggers {
           buckets: [],
           measuredMs: 0,
           lastAt: sample.timestamp,
+          settling: sample.settling,
           firedAt: null,
           read: NO_HISTORY,
         };
@@ -165,6 +167,7 @@ export class PlacementTriggers {
         shardTrack.measuredMs += weight;
       }
       shardTrack.lastAt = sample.timestamp;
+      shardTrack.settling = sample.settling;
       prune(shardTrack.buckets, windowStart);
       const read = evaluate(shardTrack.buckets, settings, sample.timestamp);
       shardTrack.firedAt = read.state === 'over' ? (shardTrack.firedAt ?? sample.timestamp) : null;
@@ -188,8 +191,9 @@ export class PlacementTriggers {
   }
 
   read(seedId: string, shardId: string, now: number, staleMs: number): PlacementTriggerRead {
-    const shardTrack = this.tracks.get(seedId)?.shards.get(shardId);
-    if (!shardTrack) return NO_HISTORY;
+    const track = this.tracks.get(seedId);
+    const shardTrack = track?.shards.get(shardId);
+    if (!track || !shardTrack) return NO_HISTORY;
     if (now - shardTrack.lastAt > staleMs) {
       return {
         ...shardTrack.read,
@@ -200,9 +204,12 @@ export class PlacementTriggers {
       };
     }
     const { autoWarmUntil } = shardTrack.read;
-    return autoWarmUntil !== null && autoWarmUntil <= now
-      ? { ...shardTrack.read, autoWarmUntil: null }
-      : shardTrack.read;
+    if (autoWarmUntil === null || autoWarmUntil > now) return shardTrack.read;
+    const measuredMs =
+      shardTrack.measuredMs +
+      (shardTrack.settling ? 0 : Math.min(now - shardTrack.lastAt, staleMs));
+    const leftMs = track.settings.sustainMinutes * 60_000 - measuredMs;
+    return { ...shardTrack.read, autoWarmUntil: leftMs > 0 ? now + leftMs : null };
   }
 
   reset(seedId: string): void {

@@ -108,6 +108,9 @@ const useOf = (steps: PlacementStep[]) => ({
   bytesUsed: steps.reduce((total, step) => total + step.bytesEstimated, 0),
 });
 
+const stepBytesOf = (plan: RebalancePlan, bytesPerKey: number): number[] =>
+  plan.moves.map((move) => Math.round(move.keyCount * bytesPerKey));
+
 export const plannedMovesOf = (action: PlacementAction): RebalancePlan['moves'] =>
   (action.plan as Partial<RebalancePlan> | null)?.moves ?? [];
 
@@ -368,7 +371,7 @@ export class PlacementProposer {
     seedId: string,
     plan: RebalancePlan,
     settings: PlacementSettings,
-  ): Promise<RebalancePlan> {
+  ): Promise<{ plan: RebalancePlan; stepBytes: number[] | null }> {
     const budget = await this.deps.budgetOf(seedId);
     const sized = await this.sized(
       seedId,
@@ -376,7 +379,9 @@ export class PlacementProposer {
       { ...settings, ...placementBudgetOf(true, settings) },
       budget,
     );
-    return sized?.plan ?? plan;
+    if (sized) return { plan: sized.plan, stepBytes: stepBytesOf(sized.plan, sized.bytesPerKey) };
+    const bytesPerKey = await this.deps.bytesPerKeyOf(seedId, plan.sourceShardId);
+    return { plan, stepBytes: bytesPerKey === null ? null : stepBytesOf(plan, bytesPerKey) };
   }
 
   autoHoldOf(seedId: string, sourceShardId: string): PlacementAutoHold | null {
@@ -527,19 +532,24 @@ export class PlacementProposer {
     seedId: string,
     now: number,
   ): Promise<Map<string, PlacementAction>> {
-    const page = await this.store.listPlacementActions(seedId, {
-      states: AUTO_STOPPED_STATES,
-      endedFrom: now - REJECTED_HOLD_MS,
-      limit: REJECTED_READ,
-    });
     const stopped = new Map<string, PlacementAction>();
-    for (const action of page.items) {
-      if (action.modeAtCreation !== 'auto' || action.kind === 'rollback') continue;
-      const last = stopped.get(action.sourceShardId);
-      if (!last || (action.endedAt ?? 0) > (last.endedAt ?? 0)) {
-        stopped.set(action.sourceShardId, action);
+    let cursor: string | undefined;
+    do {
+      const page = await this.store.listPlacementActions(seedId, {
+        states: AUTO_STOPPED_STATES,
+        endedFrom: now - REJECTED_HOLD_MS,
+        limit: REJECTED_READ,
+        cursor,
+      });
+      for (const action of page.items) {
+        if (action.modeAtCreation !== 'auto' || action.kind === 'rollback') continue;
+        const last = stopped.get(action.sourceShardId);
+        if (!last || (action.endedAt ?? 0) > (last.endedAt ?? 0)) {
+          stopped.set(action.sourceShardId, action);
+        }
       }
-    }
+      cursor = page.nextCursor ?? undefined;
+    } while (cursor !== undefined);
     return stopped;
   }
 

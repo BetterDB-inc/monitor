@@ -4285,6 +4285,29 @@ describe('PlacementRunner', () => {
       },
     );
 
+    it('holds an approval back while an Auto action of the cluster is open', async () => {
+      const id = await propose();
+      await store.createPlacementAction(
+        {
+          ...(await store.getPlacementAction(id))!.action,
+          id: 'auto-1',
+          clusterNodes: ['z9', 'z8'],
+          plan: plan('z9', ['z8']),
+          sourceShardId: 'z9',
+          state: 'approved',
+          modeAtCreation: 'auto',
+          approvedBy: null,
+        },
+        [],
+      );
+
+      expect(await runner().approve(id, confirmed(), ACTOR, 'ui', POLICY)).toEqual({
+        status: 'blocked',
+        blockedBy: 'migration_running',
+      });
+      expect((await store.getPlacementAction(id))?.action.state).toBe('proposed');
+    });
+
     it('answers that an action is no longer proposed', async () => {
       const id = await propose();
       await runner().reject(id);
@@ -6937,6 +6960,69 @@ describe('PlacementRunner', () => {
       });
     });
 
+    it('records the job that paused Auto during a step as the first blocker of the next step', async () => {
+      const made = autoRunner();
+      const policyOf = async () => ({
+        ...storedPolicy(),
+        mode: policyMode,
+        paused: pausedPolicy,
+      });
+      made.setGate(
+        async () =>
+          pausedPolicy
+            ? {
+                allowed: false,
+                blockers: [
+                  { kind: 'paused', scope: 'cluster', detail: 'An admin paused slot moves.' },
+                ],
+                warnings: [],
+              }
+            : { allowed: true, blockers: [], warnings: [] },
+        policyOf,
+      );
+      const id = await launchAuto(made);
+      port.report = {
+        jobViews: [
+          { jobName: 'job-1', sourceNodeId: 'src', targetNodeId: 't1', slotRange: '0-9' },
+          THEIRS,
+        ],
+        finishedJobs: [],
+        failed: [],
+      };
+      now += 1_000;
+      await made.followRuns('seed');
+      expect(paused).toEqual([['seed', 'theirs']]);
+      expect(port.cancels).toEqual([]);
+      expect((await store.getPlacementAction(id))?.steps.map((step) => step.state)).toEqual([
+        'running',
+        'planned',
+      ]);
+      pausedPolicy = true;
+      port.report = empty();
+      port.nodes = port.nodes.map((each) =>
+        each.id === 't1' ? { ...each, slots: [...each.slots, [0, 9]] } : each,
+      );
+      now += 10_000;
+      await made.followRuns('seed');
+      now += PLACEMENT_STEP_PAUSE_MS;
+
+      await made.tick();
+      now += 30_000;
+      await made.tick();
+
+      expect(port.sends).toHaveLength(1);
+      const decisions = (await store.getPlacementAction(id))?.action.gateDecisions.filter(
+        (decision) => decision.stepIndex === 1,
+      );
+      expect(decisions?.[0]?.result.blockers).toEqual([
+        {
+          kind: 'migration_running',
+          scope: 'cluster',
+          detail: 'Slot migration job theirs is not ours, so Auto is paused.',
+        },
+      ]);
+    });
+
     it('records no Auto paused blocker when the pause did not land', async () => {
       pauseLands = false;
       const made = autoRunner();
@@ -6951,6 +7037,27 @@ describe('PlacementRunner', () => {
         (decision) => decision.result.blockers.map((blocker) => blocker.detail),
       );
       expect(details).not.toContain('Slot migration job theirs is not ours, so Auto is paused.');
+    });
+
+    it('holds the next Auto step as unreadable when the Auto pause write throws', async () => {
+      const made = autoRunner();
+      made.setAutoPause(async () => {
+        throw new Error('down');
+      });
+      const id = await launchAuto(made);
+      await finishFirstStep(made);
+      port.report = { jobViews: [THEIRS], finishedJobs: [], failed: [] };
+
+      await made.tick();
+
+      expect(port.sends).toHaveLength(1);
+      expect((await store.getPlacementAction(id))?.action.gateDecisions.at(-1)).toMatchObject({
+        stepIndex: 1,
+        result: {
+          allowed: false,
+          blockers: [expect.objectContaining({ detail: 'Could not run the safety checks.' })],
+        },
+      });
     });
 
     it('holds the next Auto step as unreadable when the check for a job that is not ours throws', async () => {

@@ -560,6 +560,7 @@ export class PlacementRunner implements SlotMoveFollower {
   private readonly cache = new Map<string, Map<string, Entry>>();
   private readonly followedAt = new Map<string, number>();
   private readonly recentSteps = new Map<string, PlacementStep[]>();
+  private readonly foreignHolds = new Map<string, PlacementGateResult>();
   private readonly starting = new Set<string>();
   private readonly cancelsInFlight = new Map<
     string,
@@ -785,8 +786,7 @@ export class PlacementRunner implements SlotMoveFollower {
     try {
       return await this.autoPause(seedId, jobName);
     } catch (err) {
-      this.warn(`Could not pause Auto on ${seedId} for job ${jobName}: ${errorText(err)}`);
-      return false;
+      throw new Error(`Could not pause Auto on ${seedId} for job ${jobName}: ${errorText(err)}`);
     }
   }
 
@@ -1227,6 +1227,9 @@ export class PlacementRunner implements SlotMoveFollower {
       });
       if (!approved) {
         const current = await this.store.getPlacementAction(actionId);
+        if (current?.action.state === 'proposed') {
+          return { status: 'blocked', blockedBy: 'migration_running' };
+        }
         return current
           ? { status: 'not_proposed', state: current.action.state }
           : { status: 'not_found' };
@@ -2062,7 +2065,8 @@ export class PlacementRunner implements SlotMoveFollower {
         }
         const report = read.report;
         for (const actionId of new Set(live.map((each) => each.entry.action.id))) {
-          await this.foreignJobHold(this.entryOf(seedId, actionId), report);
+          const hold = await this.foreignJobHold(this.entryOf(seedId, actionId), report);
+          if (hold) this.foreignHolds.set(actionId, hold);
         }
       } catch (err) {
         this.warn(`Could not follow the slot rebalance on ${seedId}: ${errorText(err)}`);
@@ -2987,8 +2991,11 @@ export class PlacementRunner implements SlotMoveFollower {
       return;
     }
     let foreign: PlacementGateResult | null;
+    const held = this.foreignHolds.get(entry.action.id) ?? null;
+    this.foreignHolds.delete(entry.action.id);
     try {
       foreign = await this.foreignJobHold(entry, read.report);
+      if (!foreign && held && (await this.pausedNow(seedId))) foreign = held;
     } catch (err) {
       this.warn(
         `Could not check for a slot migration that is not ours for placement action ${entry.action.id}: ${errorText(err)}`,

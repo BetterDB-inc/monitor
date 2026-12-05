@@ -4153,6 +4153,29 @@ describe('PlacementService in Approve mode', () => {
       expect(shown.gate.blockers.filter((blocker) => blocker.kind === 'budget')).toEqual([]);
     });
 
+    it('blocks a shown plan whose move is bigger than the Auto byte limit while the cluster runs in Auto', async () => {
+      const t = await automatic();
+      await warm(t);
+      t.anomaly.bytesPerKeyOf.mockResolvedValue(DEFAULT_PLACEMENT_SETTINGS.maxBytesPerHour);
+
+      const [shown] = (await t.service.getStatus('seed')).recommendations;
+
+      expect(shown.gate.allowed).toBe(false);
+      expect(shown.gate.blockers).toContainEqual(
+        expect.objectContaining({ kind: 'budget', detail: expect.stringContaining('in Auto') }),
+      );
+    });
+
+    it('blocks a shown plan whose key size cannot be read while the cluster runs in Auto', async () => {
+      const t = await automatic();
+      await warm(t);
+      t.anomaly.bytesPerKeyOf.mockResolvedValue(null);
+
+      const [shown] = (await t.service.getStatus('seed')).recommendations;
+
+      expect(shown.gate.allowed).toBe(false);
+    });
+
     it('records placement.paused with the system actor and sends placement.mode.changed with reason foreign_job', async () => {
       const t = await automatic();
       t.webhooks.dispatchPlacementModeChanged.mockClear();

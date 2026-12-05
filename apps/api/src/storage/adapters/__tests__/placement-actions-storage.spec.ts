@@ -108,6 +108,32 @@ async function holdAfterInsert(
   return { inserted, release };
 }
 
+async function holdAfterUpdate(
+  storage: StoragePort,
+  actionId: string,
+): Promise<{ updated: Promise<void>; release: () => void } | null> {
+  if (!(storage instanceof PostgresAdapter)) return null;
+  await (storage as unknown as { indexBuild: Promise<void> | null }).indexBuild;
+  let release = () => {};
+  const released = new Promise<void>((resolve) => (release = resolve));
+  let reached = () => {};
+  const updated = new Promise<void>((resolve) => (reached = resolve));
+  const query = Client.prototype.query;
+  jest.spyOn(Client.prototype, 'query').mockImplementation(async function (
+    this: Client,
+    ...args: unknown[]
+  ) {
+    const result = await (query as (...each: unknown[]) => Promise<unknown>).apply(this, args);
+    const params = Array.isArray(args[1]) ? args[1] : [];
+    if (String(args[0]).includes('UPDATE placement_actions SET') && params.includes(actionId)) {
+      reached();
+      await released;
+    }
+    return result;
+  } as never);
+  return { updated, release };
+}
+
 async function plantLock(storage: StoragePort, nodeId: string, actionId: string): Promise<void> {
   if (storage instanceof SqliteAdapter) {
     const db = (
@@ -663,6 +689,49 @@ describe.each([
         ALONE,
       ),
     ).toMatchObject({ id: 'a3' });
+  });
+
+  it('refuses an Auto action made while a proposal of its connection is being approved', async () => {
+    await storage.createPlacementActionIfNoneOpen(action('p1', { sourceShardId: 'n7' }), []);
+    const held = await holdAfterUpdate(storage, 'p1');
+    const approving = storage.transitionPlacementAction('p1', ['proposed'], { state: 'approved' });
+    await held?.updated;
+    const automatic = storage.createPlacementActionIfNoneOpen(
+      auto('a1', { sourceShardId: 'n1' }),
+      [],
+      ALONE,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    held?.release();
+
+    expect(await approving).toMatchObject({ id: 'p1', state: 'approved' });
+    expect(await automatic).toBeNull();
+    jest.restoreAllMocks();
+    expect(await storage.getPlacementAction('a1')).toBeNull();
+  });
+
+  it('refuses to approve a proposal while an Auto action of its connection is open', async () => {
+    await storage.createPlacementActionIfNoneOpen(action('p1', { sourceShardId: 'n7' }), []);
+    await storage.createPlacementActionIfNoneOpen(auto('a1', { sourceShardId: 'n1' }), [], ALONE);
+    await storage.createPlacementActionIfNoneOpen(
+      action('p2', { connectionId: 'conn-b', sourceShardId: 'n7' }),
+      [],
+    );
+    await storage.createPlacementActionIfNoneOpen(
+      action('p3', { sourceShardId: 'n8' }),
+      [],
+    );
+
+    expect(
+      await storage.transitionPlacementAction('p1', ['proposed'], { state: 'approved' }),
+    ).toBeNull();
+    expect((await storage.getPlacementAction('p1'))?.action.state).toBe('proposed');
+    expect(
+      await storage.transitionPlacementAction('p2', ['proposed'], { state: 'approved' }),
+    ).toMatchObject({ state: 'approved' });
+    expect(
+      await storage.transitionPlacementAction('p3', ['proposed'], { state: 'rejected' }),
+    ).toMatchObject({ state: 'rejected' });
   });
 
   it('refuses an Auto action while a rollback of its connection is open', async () => {
