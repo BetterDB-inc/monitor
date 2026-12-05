@@ -1,4 +1,5 @@
 import { createHash } from 'crypto';
+import { Logger } from '@nestjs/common';
 import {
   ACTION_PROPOSAL_TTL_MS,
   actionNodeMayHaveChanged,
@@ -27,6 +28,7 @@ import type {
 } from '../action-kind';
 import { ACTION_SENDING_NOTE } from '../action-kind';
 import { judgeActionSupport } from '../action-support';
+import { listAllActions } from '../list-all-actions';
 import type { ActionSupportSource } from './migration-cancel.kind';
 import { RefusedCommands, SupportCache } from './kind-support';
 import {
@@ -151,6 +153,26 @@ function nodesKey(nodeIds: readonly string[]): string {
 
 const valueKey = (value: string) => createHash('sha1').update(value).digest('hex').slice(0, 12);
 
+// The odd nodes and what each holds: a node that moves to another value gets a new proposal.
+function oddKey(odd: readonly { nodeId: string; current: string }[]): string {
+  const pairs = odd
+    .map((node) => [node.nodeId, node.current])
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return valueKey(JSON.stringify(pairs));
+}
+
+const sameNodes = (a: readonly string[], b: readonly string[]) =>
+  a.length === b.length && a.every((id) => b.includes(id));
+
+// When a drift fix that still stands last set a node: the node, the value it held before and
+// the value it was set to.
+interface DriftFix {
+  endedAt: number;
+  nodeId: string;
+  before: string;
+  target: string;
+}
+
 const sourceOf = (payload: ConfigSetPayload) => payload.source ?? 'hazard';
 
 function listOf(items: readonly string[]): string {
@@ -176,6 +198,7 @@ export class ConfigSetKind implements ActionKindHandler {
   private readonly driftWaitMs: number;
   private readonly driftReadEveryMs: number;
   private readonly drift = new Map<string, DriftState>();
+  private readonly logger = new Logger(ConfigSetKind.name);
 
   constructor(private readonly deps: ConfigSetDeps) {
     this.fixes = deps.fixes ?? CONFIG_FIXES;
@@ -210,9 +233,22 @@ export class ConfigSetKind implements ActionKindHandler {
     });
   }
 
+  // A source that fails does not hide what the other found. When neither found anything the
+  // failure reaches the proposer, which then leaves the open proposals as they are.
   async discover(connectionId: string): Promise<ActionDraft[]> {
-    const hazardDrafts = await this.hazardDrafts(connectionId);
-    return [...hazardDrafts, ...(await this.driftDrafts(connectionId))];
+    const sources = await Promise.allSettled([
+      this.hazardDrafts(connectionId),
+      this.driftDrafts(connectionId),
+    ]);
+    const drafts = sources.flatMap((each) => (each.status === 'fulfilled' ? each.value : []));
+    const failed = sources.flatMap((each) => (each.status === 'rejected' ? [each.reason] : []));
+    if (failed.length > 0 && drafts.length === 0) throw failed[0];
+    for (const reason of failed) {
+      this.logger.warn(
+        `Could not look for some config fixes on ${connectionId}: ${reason instanceof Error ? reason.message : String(reason)}`,
+      );
+    }
+    return drafts;
   }
 
   private async hazardDrafts(connectionId: string): Promise<ActionDraft[]> {
@@ -296,7 +332,7 @@ export class ConfigSetKind implements ActionKindHandler {
     const history = await this.driftHistory(connectionId, now, readAt);
     return wanted
       .filter((candidate) => !history.taken.has(candidate.findingKey))
-      .map((candidate) => this.driftDraft(candidate, history.fixedAt.get(candidate.key)));
+      .map((candidate) => this.driftDraft(candidate, this.changedBackAt(candidate, history.fixes)));
   }
 
   // null when a node or its version could not be read.
@@ -337,7 +373,7 @@ export class ConfigSetKind implements ActionKindHandler {
         else odd.push({ nodeId: node.id, address: node.address, current: value });
       });
       candidates.push({
-        findingKey: `drift:${row.name}:${valueKey(target)}:${nodesKey(odd.map((each) => each.nodeId))}`,
+        findingKey: `drift:${row.name}:${valueKey(target)}:${oddKey(odd)}`,
         key: row.name,
         parameter,
         group: row.group,
@@ -364,21 +400,20 @@ export class ConfigSetKind implements ActionKindHandler {
     );
   }
 
-  // fixedAt: when each parameter was last set by a drift fix that still stands, over the last
+  // fixes: the nodes each parameter was set on by a drift fix that still stands, over the last
   // 30 days. taken: findings an approved or running action is fixing, or one fixed since the
   // last read, so they are not checked again on every tick until the next read.
   private async driftHistory(
     connectionId: string,
     now: number,
     readAt: number,
-  ): Promise<{ fixedAt: Map<string, number>; taken: Set<string> }> {
-    const { items } = await this.deps.storage.listActions(connectionId, {
+  ): Promise<{ fixes: Map<string, DriftFix[]>; taken: Set<string> }> {
+    const items = await listAllActions(this.deps.storage, connectionId, {
       states: ['approved', 'running', 'succeeded'],
       kinds: [this.kind],
       createdFrom: now - CONFIG_DRIFT_HISTORY_MS - ACTION_PROPOSAL_TTL_MS,
-      limit: 200,
     });
-    const fixedAt = new Map<string, number>();
+    const fixes = new Map<string, DriftFix[]>();
     const taken = new Set<string>();
     for (const action of items) {
       const payload = action.payload as ConfigSetPayload;
@@ -388,9 +423,32 @@ export class ConfigSetKind implements ActionKindHandler {
       if (action.state !== 'succeeded' || action.revertedBy !== null) continue;
       if (ended < now - CONFIG_DRIFT_HISTORY_MS) continue;
       const key = driftParameterOf(payload.parameter)?.name;
-      if (key && ended > (fixedAt.get(key) ?? 0)) fixedAt.set(key, ended);
+      if (!key) continue;
+      for (const node of action.result?.nodes ?? []) {
+        if (node.status !== 'done' || node.before === null) continue;
+        fixes.set(key, [
+          ...(fixes.get(key) ?? []),
+          { endedAt: ended, nodeId: node.nodeId, before: node.before, target: payload.target },
+        ]);
+      }
     }
-    return { fixedAt, taken };
+    return { fixes, taken };
+  }
+
+  // When an odd node was last set to this target from the value it holds again now: only then
+  // has it changed back.
+  private changedBackAt(
+    candidate: DriftCandidate,
+    fixes: Map<string, DriftFix[]>,
+  ): number | undefined {
+    let at: number | undefined;
+    for (const fix of fixes.get(candidate.key) ?? []) {
+      if (fix.target !== candidate.target) continue;
+      const node = candidate.odd.find((each) => each.nodeId === fix.nodeId);
+      if (node?.current !== fix.before) continue;
+      if (at === undefined || fix.endedAt > at) at = fix.endedAt;
+    }
+    return at;
   }
 
   private driftDraft(candidate: DriftCandidate, fixedAt: number | undefined): ActionDraft {
@@ -595,6 +653,24 @@ export class ConfigSetKind implements ActionKindHandler {
     return key !== undefined && driftParameterOf(old.parameter)?.name === key;
   }
 
+  // A rejected or reverted drift fix keeps quiet only the same drift: the same parameter on
+  // the same odd nodes, whatever they hold. Another node drifting on it is proposed.
+  rejectionCovers(rejected: Action, draft: ActionDraft): boolean {
+    if (rejected.findingKey === draft.findingKey) return true;
+    const old = rejected.payload as ConfigSetPayload;
+    const next = draft.payload as ConfigSetPayload;
+    if (sourceOf(next) === 'hazard' || sourceOf(old) === 'hazard') {
+      return this.replaces(rejected, draft);
+    }
+    return (
+      this.replaces(rejected, draft) &&
+      sameNodes(
+        old.nodes.map((node) => node.nodeId),
+        next.nodes.map((node) => node.nodeId),
+      )
+    );
+  }
+
   ignoreKeyOf(action: Action): string | null {
     const payload = action.payload as ConfigSetPayload;
     if (action.revertOf !== null || sourceOf(payload) !== 'drift') return null;
@@ -698,6 +774,23 @@ export class ConfigSetKind implements ActionKindHandler {
         continue;
       }
       await record(result('maybe_sent', ACTION_SENDING_NOTE, before, null));
+      // Read again after the note is stored, so a change made while it was written is not
+      // overwritten. The read and the set are still two commands.
+      const recheck = await this.readConfig(action.connectionId, node, payload.parameter);
+      if (recheck.status !== 'value' || recheck.value !== before) {
+        await record(
+          result(
+            'not_sent',
+            recheck.status === 'failed'
+              ? `Could not read ${payload.parameter} again (${recheck.message}); nothing was sent.`
+              : `The value changed to ${recheck.status === 'value' ? recheck.value : 'no value'} while the change was being recorded; nothing was sent.`,
+            before,
+            recheck.status === 'value' ? recheck.value : null,
+          ),
+        );
+        if (perNode && recheck.status !== 'failed') continue;
+        break;
+      }
       const set = await this.deps.cluster.callNode(action.connectionId, node, [
         'CONFIG',
         'SET',

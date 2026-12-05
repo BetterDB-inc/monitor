@@ -461,6 +461,40 @@ describe('ActionsService', () => {
       expect(await k.storage.listActionIgnores('seed')).toEqual([]);
     });
 
+    it('leaves the proposal open when the ignore cannot be stored, so asking again finishes both', async () => {
+      const k = await kit([ignorable()]);
+      const action = await propose(k);
+      const add = jest
+        .spyOn(k.storage, 'addActionIgnore')
+        .mockRejectedValueOnce(new Error('disk full'));
+      await expect(
+        k.service.reject('seed', action.id, undefined, adminRequest(), { ignore: true }),
+      ).rejects.toThrow('disk full');
+      expect((await k.storage.getAction(action.id))?.state).toBe('proposed');
+      add.mockRestore();
+      expect(
+        await k.service.reject('seed', action.id, undefined, adminRequest(), { ignore: true }),
+      ).toMatchObject({ status: 'rejected' });
+      expect((await k.storage.listActionIgnores('seed')).map((each) => each.key)).toEqual(['p']);
+    });
+
+    it('takes the ignore back when the action could not be rejected, but keeps one made before', async () => {
+      const k = await kit([ignorable()]);
+      const action = await propose(k);
+      await k.storage.transitionAction(action.id, ['proposed'], { state: 'approved' });
+      await k.storage.transitionAction(action.id, ['approved'], { state: 'running' });
+      expect(
+        await k.service.reject('seed', action.id, undefined, adminRequest(), { ignore: true }),
+      ).toMatchObject({ status: 'not_proposed', state: 'running' });
+      expect(await k.storage.listActionIgnores('seed')).toEqual([]);
+      expect(k.activity.record).not.toHaveBeenCalledWith(
+        expect.objectContaining({ action: 'action.ignore.add' }),
+      );
+      await k.service.ignore('seed', action.id, adminRequest());
+      await k.service.reject('seed', action.id, undefined, adminRequest(), { ignore: true });
+      expect((await k.storage.listActionIgnores('seed')).map((each) => each.key)).toEqual(['p']);
+    });
+
     it('writes nothing for a plain rejection', async () => {
       const k = await kit([ignorable()]);
       const action = await propose(k);

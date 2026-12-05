@@ -50,6 +50,9 @@ export interface ActionKindHandler {
   revert(action: Action): ActionDraft | null;
   // True when a new draft is a newer version of an open proposal for the same problem.
   replaces?(existing: Action, draft: ActionDraft): boolean;
+  // True when a recently rejected or reverted action keeps a new draft from being proposed.
+  // Without it, the same finding key or replaces decides.
+  rejectionCovers?(rejected: Action, draft: ActionDraft): boolean;
   // Folds the options an admin chose at approval into the payload.
   withApproval?(action: Action, options: ActionApproveOptions): Action['payload'];
   // What "stop proposing this" switches off for good on the cluster; null when not offered.

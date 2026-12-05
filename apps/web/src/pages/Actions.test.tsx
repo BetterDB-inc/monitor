@@ -661,6 +661,25 @@ describe('Actions page', () => {
       );
     });
 
+    it('says when the list of what is not proposed could not be loaded, and retries', async () => {
+      api.ignores.mockRejectedValueOnce(new Error('storage down'));
+      renderPage('/actions?tab=settings');
+      const failed = await screen.findByTestId('ignores-config_set-error');
+      expect(failed).toHaveTextContent('storage down');
+      api.ignores.mockResolvedValue([
+        {
+          connectionId: 'conn-1',
+          kind: 'config_set',
+          key: 'loglevel',
+          createdAt: 1,
+          createdBy: 'u1',
+          label: 'loglevel',
+        },
+      ]);
+      fireEvent.click(within(failed).getByRole('button', { name: 'Retry' }));
+      expect(await screen.findByTestId('ignores-config_set')).toHaveTextContent('loglevel');
+    });
+
     it('does not let a member change modes', async () => {
       access.canMutate = false;
       renderPage('/actions?tab=settings');

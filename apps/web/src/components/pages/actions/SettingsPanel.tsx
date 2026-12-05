@@ -28,15 +28,27 @@ function IgnoreList({
   kind: string;
   canMutate: boolean;
 }) {
-  const { data = [] } = useActionIgnores(connectionId);
+  const { data = [], error: loadError, refetch, isFetching } = useActionIgnores(connectionId);
   const { removeIgnore } = useActionMutations(connectionId);
   const [error, setError] = useState<unknown>(null);
   const ignores = data.filter((each) => each.kind === kind);
+  if (loadError && ignores.length === 0) {
+    return (
+      <div className="flex items-center gap-2 text-sm" data-testid={`ignores-${kind}-error`}>
+        <p className="text-destructive">
+          Could not load the parameters not proposed on this cluster: {errorMessage(loadError)}
+        </p>
+        <Button variant="outline" size="sm" onClick={() => refetch()} disabled={isFetching}>
+          Retry
+        </Button>
+      </div>
+    );
+  }
   if (ignores.length === 0) return null;
   const onRemove = async (key: string) => {
     setError(null);
     try {
-      await removeIgnore.mutateAsync({ kind, key });
+      await removeIgnore.mutateAsync({ connectionId, kind, key });
     } catch (err) {
       setError(err);
     }

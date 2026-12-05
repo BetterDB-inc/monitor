@@ -12,7 +12,7 @@ import {
   driftNameFor,
   driftParameterOf,
 } from '../kinds/config-drift';
-import { ConfigSetKind, type ConfigSetClusterPort } from '../kinds/config-set.kind';
+import { ConfigSetKind, type ConfigFix, type ConfigSetClusterPort } from '../kinds/config-set.kind';
 import type { ActionDraft } from '../action-kind';
 import { configSetAction } from './action-fixtures';
 
@@ -50,7 +50,10 @@ function fakeNodes(
   );
 }
 
-function setup(nodes: FakeNode[], options: { ignored?: string[]; history?: Action[] } = {}) {
+function setup(
+  nodes: FakeNode[],
+  options: { ignored?: string[]; history?: Action[]; fixes?: ConfigFix[] } = {},
+) {
   const clock = { now: 0 };
   const sent: Array<[string, string[]]> = [];
   const byId = new Map(nodes.map((each) => [each.id, each]));
@@ -106,9 +109,11 @@ function setup(nodes: FakeNode[], options: { ignored?: string[]; history?: Actio
     listActions: jest.fn().mockResolvedValue({ items: options.history ?? [], nextCursor: null }),
     listActionIgnores: jest.fn().mockResolvedValue(ignores),
   };
+  const hazards = { getHazards: jest.fn().mockResolvedValue([]) };
   const kind = new ConfigSetKind({
     cluster,
-    hazards: { getHazards: jest.fn().mockResolvedValue([]) },
+    hazards,
+    fixes: options.fixes,
     support: { shared: jest.fn(), clusterEnabled: jest.fn(), flag: jest.fn() },
     storage,
     now: () => clock.now,
@@ -139,7 +144,20 @@ function setup(nodes: FakeNode[], options: { ignored?: string[]; history?: Actio
       notes.push(result);
     },
   });
-  return { kind, cluster, storage, clock, sent, settle, gets, sets, byId, actionOf, context };
+  return {
+    kind,
+    cluster,
+    hazards,
+    storage,
+    clock,
+    sent,
+    settle,
+    gets,
+    sets,
+    byId,
+    actionOf,
+    context,
+  };
 }
 
 describe('the drift majority', () => {
@@ -485,6 +503,21 @@ describe('ConfigSetKind drift discovery', () => {
         persist: false,
         nodes: [{ nodeId: 'n3', address: '10.0.0.3:6379', current: '0' }],
       },
+      result: {
+        nodes: [
+          {
+            nodeId: 'n3',
+            address: '10.0.0.3:6379',
+            status: 'done',
+            message: null,
+            before: '0',
+            after: '100',
+            at: Date.UTC(2026, 10, 20, 9),
+          },
+        ],
+        verified: true,
+        warnings: [],
+      },
     });
     const { settle, clock } = setup(fakeNodes(['100', '100', '0']), { history: [earlier] });
     clock.now = Date.UTC(2026, 11, 4, 9);
@@ -492,6 +525,69 @@ describe('ConfigSetKind drift discovery', () => {
     expect(draft.reason).toBe(
       '2 of 3 nodes have latency-monitor-threshold 100. 10.0.0.3:6379 has 0. This was set on 2026-11-20 and has changed back, usually because the node restarted with its old config file.',
     );
+  });
+
+  it.each<[string, string[]]>([
+    ['another node', ['100', '0', '100']],
+    ['a value the node did not hold before', ['100', '100', '7']],
+  ])('does not say it changed back when the earlier fix set %s', async (_name, values) => {
+    const earlier = configSetAction({
+      state: 'succeeded',
+      endedAt: Date.UTC(2026, 10, 20, 9),
+      payload: { source: 'drift', parameter: P, target: '100', persist: false, nodes: [] },
+      result: {
+        nodes: [
+          {
+            nodeId: 'n3',
+            address: '10.0.0.3:6379',
+            status: 'done',
+            message: null,
+            before: '0',
+            after: '100',
+            at: 1,
+          },
+        ],
+        verified: true,
+        warnings: [],
+      },
+    });
+    const { settle, clock } = setup(fakeNodes(values), { history: [earlier] });
+    clock.now = Date.UTC(2026, 11, 4, 9);
+    const [draft] = await settle();
+    expect(draft.reason).not.toContain('changed back');
+  });
+
+  it('reads every page of the history', async () => {
+    const { settle, storage } = setup(fakeNodes(['100', '100', '0']));
+    storage.listActions
+      .mockResolvedValueOnce({ items: [], nextCursor: 'next' })
+      .mockResolvedValue({ items: [], nextCursor: null });
+    await settle();
+    expect(storage.listActions).toHaveBeenCalledWith(
+      'seed',
+      expect.objectContaining({ cursor: 'next' }),
+    );
+  });
+
+  it('keeps the drafts of one source when the other fails', async () => {
+    const kit = setup(fakeNodes(['100', '100', '0']), {
+      fixes: [
+        {
+          hazardId: 'h',
+          parameter: 'x',
+          target: '1',
+          scope: 'every_node',
+          title: 't',
+          reason: 'r',
+        },
+      ],
+    });
+    const [draft] = await kit.settle();
+    expect(draft).toBeDefined();
+    kit.hazards.getHazards.mockRejectedValue(new Error('hazards down'));
+    expect(await kit.kind.discover('seed')).toEqual([draft]);
+    kit.storage.listActionIgnores.mockRejectedValue(new Error('storage down'));
+    await expect(kit.kind.discover('seed')).rejects.toThrow('hazards down');
   });
 
   it.each<[string, Partial<Action>]>([
@@ -545,6 +641,37 @@ describe('ConfigSetKind drift proposals', () => {
       expect(first.kind.replaces({ ...first.action, revertOf: 'act:0' }, otherNode.draft)).toBe(
         false,
       );
+    });
+
+    it('gives an odd node that moves to another value a new key that replaces the open one', async () => {
+      const first = await proposed(['100', '100', '0', '100', '100', '100']);
+      const moved = await proposed(['100', '100', '7', '100', '100', '100']);
+      expect(moved.draft.findingKey).not.toBe(first.draft.findingKey);
+      expect(first.kind.replaces(first.action, moved.draft)).toBe(true);
+    });
+
+    it('keeps a rejection quiet only for the same parameter on the same nodes', async () => {
+      const first = await proposed(['100', '100', '0', '100', '100', '100']);
+      const moved = await proposed(['100', '100', '7', '100', '100', '100']);
+      const otherNode = await proposed(['100', '100', '0', '0', '100', '100']);
+      const otherTarget = await proposed(['5', '5', '0', '5', '5', '5']);
+      const rejected = { ...first.action, state: 'rejected' as const };
+      expect(first.kind.rejectionCovers(rejected, first.draft)).toBe(true);
+      expect(first.kind.rejectionCovers(rejected, moved.draft)).toBe(true);
+      expect(first.kind.rejectionCovers(rejected, otherTarget.draft)).toBe(true);
+      expect(first.kind.rejectionCovers(rejected, otherNode.draft)).toBe(false);
+      const hazard = configSetAction({
+        state: 'rejected',
+        payload: {
+          source: 'hazard',
+          hazardId: 'h',
+          parameter: P,
+          target: '100',
+          persist: false,
+          nodes: [],
+        },
+      });
+      expect(first.kind.rejectionCovers(hazard, first.draft)).toBe(false);
     });
 
     it('does not let a drift fix and a hazard fix on one parameter collide', async () => {
@@ -767,6 +894,35 @@ describe('ConfigSetKind drift proposals', () => {
         'The value is 42 now, not 0; it changed since this was proposed, so it was not changed.',
       );
       expect(result.verified).toBe(false);
+      expect(sets().map(([id]) => id)).toEqual(['n5']);
+    });
+
+    it('sends nothing to a node whose value changes while the send is being recorded', async () => {
+      const { kind, action, sets, byId, context } = await proposed([
+        '100',
+        '0',
+        '100',
+        '100',
+        '5',
+        '100',
+      ]);
+      const notes: ActionNodeResult[] = [];
+      const base = context(notes);
+      const result = await kind.execute(action, {
+        ...base,
+        note: async (note) => {
+          await base.note(note);
+          if (note.nodeId === 'n2' && note.status === 'maybe_sent') byId.get('n2')!.config[P] = '7';
+        },
+      });
+      expect(result.nodes.map((each) => [each.nodeId, each.status])).toEqual([
+        ['n2', 'not_sent'],
+        ['n5', 'done'],
+      ]);
+      expect(result.nodes[0].message).toBe(
+        'The value changed to 7 while the change was being recorded; nothing was sent.',
+      );
+      expect(byId.get('n2')!.config[P]).toBe('7');
       expect(sets().map(([id]) => id)).toEqual(['n5']);
     });
 

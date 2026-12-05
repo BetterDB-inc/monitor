@@ -355,7 +355,8 @@ describe('ConfigSetKind', () => {
         script: (args, nodeId) => {
           if (args[1] !== 'GET') return { status: 'replied', reply: 'OK' };
           gets[nodeId] = (gets[nodeId] ?? 0) + 1;
-          return gets[nodeId] === 1
+          // The read and the check before the set answer; the read back does not.
+          return gets[nodeId] <= 2
             ? { status: 'replied', reply: [args[2], 'no'] }
             : { status: 'not_sent', message: 'timed out' };
         },

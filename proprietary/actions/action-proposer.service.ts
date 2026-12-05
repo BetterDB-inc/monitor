@@ -11,6 +11,7 @@ import { ConnectionRegistry } from '@app/connections/connection-registry.service
 import { Feature } from '@proprietary/licenses';
 import type { ActionDraft, ActionKindHandler } from './action-kind';
 import { ACTION_IGNORED_MESSAGE, ActionsService, newAction } from './actions.service';
+import { listAllActions } from './list-all-actions';
 
 export const ACTION_PROPOSE_EVERY_MS = 60_000;
 export const ACTION_REJECTION_MEMORY_MS = 7 * 24 * 60 * 60_000;
@@ -93,9 +94,10 @@ export class ActionProposerService implements OnModuleInit, OnModuleDestroy {
         const rejected = await this.recentlyRejected(connectionId, handler, now);
         for (const draft of drafts) {
           if (
-            rejected.some(
-              (each) =>
-                each.findingKey === draft.findingKey || handler.replaces?.(each, draft) === true,
+            rejected.some((each) =>
+              handler.rejectionCovers
+                ? handler.rejectionCovers(each, draft)
+                : each.findingKey === draft.findingKey || handler.replaces?.(each, draft) === true,
             )
           ) {
             continue;
@@ -158,13 +160,12 @@ export class ActionProposerService implements OnModuleInit, OnModuleDestroy {
     handler: ActionKindHandler,
     now: number,
   ): Promise<Action[]> {
-    const page = await this.storage.listActions(connectionId, {
+    const items = await listAllActions(this.storage, connectionId, {
       states: ['rejected'],
       kinds: [handler.kind],
       createdFrom: now - ACTION_REJECTION_MEMORY_MS - ACTION_PROPOSAL_TTL_MS,
-      limit: 200,
     });
-    const rejected = page.items.filter(
+    const rejected = items.filter(
       (action) =>
         action.message !== ACTION_IGNORED_MESSAGE &&
         (action.endedAt ?? action.createdAt) >= now - ACTION_REJECTION_MEMORY_MS,
@@ -178,14 +179,13 @@ export class ActionProposerService implements OnModuleInit, OnModuleDestroy {
     handler: ActionKindHandler,
     now: number,
   ): Promise<Action[]> {
-    const page = await this.storage.listActions(connectionId, {
+    const items = await listAllActions(this.storage, connectionId, {
       states: ['succeeded'],
       kinds: [handler.kind],
       createdFrom: now - ACTION_REJECTION_MEMORY_MS - ACTION_PROPOSAL_TTL_MS,
-      limit: 200,
     });
     const originals = await Promise.all(
-      page.items
+      items
         .filter(
           (action) =>
             action.revertOf !== null &&

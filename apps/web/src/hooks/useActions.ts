@@ -166,9 +166,13 @@ export function useActionMutations(connectionId: string | undefined) {
     mutationFn: ({ id }) => actionsApi.ignore(connectionId as string, id),
     onSettled: settled,
   });
-  const removeIgnore = useMutation<{ removed: true }, Error, { kind: string; key: string }>({
-    mutationFn: ({ kind, key }) => actionsApi.removeIgnore(connectionId as string, kind, key),
-    onSettled: settled,
+  const removeIgnore = useMutation<
+    { removed: true },
+    Error,
+    { connectionId: string; kind: string; key: string }
+  >({
+    mutationFn: ({ connectionId: target, kind, key }) => actionsApi.removeIgnore(target, kind, key),
+    onSettled: (_data, _error, variables) => settledFor(variables.connectionId),
   });
   const revert = useMutation<{ original: Action; revert: Action }, Error, { id: string }>({
     mutationFn: ({ id }) => actionsApi.revert(connectionId as string, id),

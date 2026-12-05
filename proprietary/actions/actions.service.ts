@@ -512,27 +512,50 @@ export class ActionsService {
     const action = await this.read(connectionId, id);
     const ignoreKey = action && options.ignore ? this.ignoreKeyOf(action) : null;
     let result: ActionRejectResult;
+    let ignored: ActionIgnore | null = null;
     if (!action) {
       result = { status: 'not_found' };
     } else if (options.ignore && ignoreKey === null) {
       result = { status: 'not_ignorable', message: 'This kind of action cannot be switched off.' };
     } else {
       const trimmed = reason?.trim().slice(0, REJECTED_REASON_MAX) || null;
-      // Rejecting an approved action cancels it before the runner starts it.
-      const rejected =
-        (await this.storage.transitionAction(id, ['proposed'], {
-          state: 'rejected',
-          rejectedReason: trimmed,
-          message: ignoreKey !== null ? ACTION_IGNORED_MESSAGE : 'Rejected.',
-        })) ??
-        (await this.storage.transitionAction(id, ['approved'], {
-          state: 'rejected',
-          rejectedReason: trimmed,
-          message: ignoreKey !== null ? ACTION_IGNORED_MESSAGE : 'Cancelled before it ran.',
-        }));
+      // The ignore is stored before the reject, so a failed write leaves the action open to
+      // try again. It is taken back if the action could not be rejected.
+      const ignore = ignoreKey !== null ? this.ignoreOf(action, ignoreKey, request) : null;
+      const existed =
+        ignore !== null &&
+        (await this.storage.listActionIgnores(ignore.connectionId, ignore.kind)).some(
+          (each) => each.key === ignore.key,
+        );
+      if (ignore !== null) await this.storage.addActionIgnore(ignore);
+      const takeBack = async () => {
+        if (ignore !== null && !existed) {
+          await this.storage.removeActionIgnore(ignore.connectionId, ignore.kind, ignore.key);
+        }
+      };
+      let rejected: Action | null;
+      try {
+        // Rejecting an approved action cancels it before the runner starts it.
+        rejected =
+          (await this.storage.transitionAction(id, ['proposed'], {
+            state: 'rejected',
+            rejectedReason: trimmed,
+            message: ignore !== null ? ACTION_IGNORED_MESSAGE : 'Rejected.',
+          })) ??
+          (await this.storage.transitionAction(id, ['approved'], {
+            state: 'rejected',
+            rejectedReason: trimmed,
+            message: ignore !== null ? ACTION_IGNORED_MESSAGE : 'Cancelled before it ran.',
+          }));
+      } catch (err) {
+        await takeBack();
+        throw err;
+      }
       if (rejected) {
         result = { status: 'rejected', action: rejected };
+        ignored = ignore;
       } else {
+        await takeBack();
         const current = await this.storage.getAction(id);
         result = { status: 'not_proposed', state: current?.state ?? action.state };
       }
@@ -545,8 +568,8 @@ export class ActionsService {
       targetId: id,
       details: action ? { kind: action.kind, title: action.title } : {},
     });
-    if (result.status === 'rejected' && ignoreKey !== null) {
-      await this.addIgnore(result.action, ignoreKey, request);
+    if (result.status === 'rejected' && ignored !== null) {
+      this.recordIgnore(request, result.action, ignored);
     }
     return result;
   }
@@ -560,19 +583,29 @@ export class ActionsService {
     return { ...ignore, label };
   }
 
-  private async addIgnore(
-    action: Action,
-    key: string,
-    request: ActionRequest,
-  ): Promise<ActionIgnoreView> {
-    const ignore: ActionIgnore = {
+  private ignoreOf(action: Action, key: string, request: ActionRequest): ActionIgnore {
+    return {
       connectionId: action.connectionId,
       kind: action.kind,
       key,
       createdAt: Date.now(),
       createdBy: request.actor.via === 'anonymous' ? null : request.actor.userId,
     };
+  }
+
+  private async addIgnore(
+    action: Action,
+    key: string,
+    request: ActionRequest,
+  ): Promise<ActionIgnoreView> {
+    const ignore = this.ignoreOf(action, key, request);
     await this.storage.addActionIgnore(ignore);
+    this.recordIgnore(request, action, ignore);
+    return this.ignoreViewOf(ignore);
+  }
+
+  private recordIgnore(request: ActionRequest, action: Action, ignore: ActionIgnore): void {
+    const { key } = ignore;
     this.record(request, {
       action: 'action.ignore.add',
       statusCode: 200,
@@ -581,7 +614,6 @@ export class ActionsService {
       targetId: `${action.kind}:${key}`,
       details: { kind: action.kind, key, action: action.id },
     });
-    return this.ignoreViewOf(ignore);
   }
 
   // "Stop proposing this" on a change that already ran, such as one that was reverted.

@@ -1,6 +1,6 @@
 import { ACTION_PROPOSAL_TTL_MS } from '@betterdb/shared';
 import { ActionProposerService } from '../action-proposer.service';
-import { ACTION_IGNORED_MESSAGE } from '../actions.service';
+import { ACTION_IGNORED_MESSAGE, newAction } from '../actions.service';
 import { draft, kit, type Kit } from './action-test-kit';
 
 function proposer(k: Kit, connections = [{ id: 'seed', isConnected: true }]) {
@@ -168,6 +168,64 @@ describe('ActionProposerService', () => {
     expect(
       (await stored(k)).filter((each) => each.state === 'proposed').map((each) => each.findingKey),
     ).toEqual(['drift:p:b']);
+  });
+
+  it('finds a recent revert past the first page of successful actions', async () => {
+    const day = 24 * 60 * 60_000;
+    const k = await kit();
+    const run = proposer(k);
+    const now = Date.now();
+    const list = k.storage.listActions.bind(k.storage);
+    const spy = jest.spyOn(k.storage, 'listActions').mockImplementation(async (id, params) => {
+      const page = await list(id, params);
+      // The first page of successful actions holds none of the reverts.
+      if (params.states?.[0] === 'succeeded' && !params.cursor) {
+        return { items: [], nextCursor: 'more' };
+      }
+      return page;
+    });
+    const original = await k.storage.createActionIfNoneOpen(
+      newAction('seed', 'config_set', draft('drift:p:a'), 'approve', now - 2 * day),
+    );
+    const revert = await k.storage.createActionIfNoneOpen(
+      newAction(
+        'seed',
+        'config_set',
+        draft(`revert:${original!.id}`),
+        'approve',
+        now - day,
+        original!.id,
+      ),
+    );
+    for (const [id, endedAt] of [
+      [original!.id, now - 2 * day],
+      [revert!.id, now - day],
+    ] as const) {
+      await k.storage.transitionAction(id, ['proposed'], { state: 'approved' });
+      await k.storage.transitionAction(id, ['approved'], { state: 'running', startedAt: 2 });
+      await k.storage.transitionAction(id, ['running'], { state: 'succeeded', endedAt });
+    }
+    k.handlers[0].discover.mockResolvedValue([draft('drift:p:a')]);
+    await run.tick(now);
+    expect((await stored(k)).filter((each) => each.state === 'proposed')).toEqual([]);
+    expect(spy).toHaveBeenCalledWith('seed', expect.objectContaining({ cursor: 'more' }));
+  });
+
+  it('asks the kind whether a rejection covers a draft when it says', async () => {
+    const k = await kit();
+    k.handlers[0].rejectionCovers = (rejected, next) =>
+      rejected.findingKey === 'drift:p:a' && next.findingKey === 'drift:p:c';
+    k.handlers[0].discover.mockResolvedValue([draft('drift:p:a')]);
+    const run = proposer(k);
+    const now = Date.now();
+    await run.tick(now);
+    const [first] = await stored(k);
+    await k.storage.transitionAction(first.id, ['proposed'], { state: 'rejected' });
+    k.handlers[0].discover.mockResolvedValue([draft('drift:p:a'), draft('drift:p:c')]);
+    await run.tick(now + 1_000);
+    expect(
+      (await stored(k)).filter((each) => each.state === 'proposed').map((each) => each.findingKey),
+    ).toEqual(['drift:p:a']);
   });
 
   it('leaves a rejection that switched the finding off to the ignore, so removing it brings the finding back', async () => {
