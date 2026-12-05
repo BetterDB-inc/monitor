@@ -652,18 +652,28 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     const auto = effectiveMode === 'auto';
     const found = this.anomaly.placementPlans(seedId);
     const proposer = this.proposer;
-    const plans =
+    const sized =
       auto && proposer
         ? await Promise.all(
             found.map((plan) => proposer.autoPlanOf(seedId, plan, policy.settings)),
           )
-        : found;
+        : null;
+    const plans = sized ? sized.map((each) => each.plan) : found;
+    const stepBytesOf = sized
+      ? async (plan: RebalancePlan): Promise<number[]> => {
+          const stepBytes = sized[plans.indexOf(plan)]?.stepBytes ?? null;
+          if (stepBytes === null) {
+            throw new Error(`Could not read the key size of ${plan.sourceShardId}`);
+          }
+          return stepBytes;
+        }
+      : undefined;
     const gates = await this.cachedGates(
       seedId,
       plans,
       policy,
       'run',
-      undefined,
+      stepBytesOf,
       auto ? 'auto' : 'approve',
     );
     return plans.map((plan, index) => ({
