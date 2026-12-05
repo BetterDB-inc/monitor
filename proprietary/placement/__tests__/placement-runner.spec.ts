@@ -6960,6 +6960,69 @@ describe('PlacementRunner', () => {
       });
     });
 
+    it('records the job that paused Auto during a step as the first blocker of the next step', async () => {
+      const made = autoRunner();
+      const policyOf = async () => ({
+        ...storedPolicy(),
+        mode: policyMode,
+        paused: pausedPolicy,
+      });
+      made.setGate(
+        async () =>
+          pausedPolicy
+            ? {
+                allowed: false,
+                blockers: [
+                  { kind: 'paused', scope: 'cluster', detail: 'An admin paused slot moves.' },
+                ],
+                warnings: [],
+              }
+            : { allowed: true, blockers: [], warnings: [] },
+        policyOf,
+      );
+      const id = await launchAuto(made);
+      port.report = {
+        jobViews: [
+          { jobName: 'job-1', sourceNodeId: 'src', targetNodeId: 't1', slotRange: '0-9' },
+          THEIRS,
+        ],
+        finishedJobs: [],
+        failed: [],
+      };
+      now += 1_000;
+      await made.followRuns('seed');
+      expect(paused).toEqual([['seed', 'theirs']]);
+      expect(port.cancels).toEqual([]);
+      expect((await store.getPlacementAction(id))?.steps.map((step) => step.state)).toEqual([
+        'running',
+        'planned',
+      ]);
+      pausedPolicy = true;
+      port.report = empty();
+      port.nodes = port.nodes.map((each) =>
+        each.id === 't1' ? { ...each, slots: [...each.slots, [0, 9]] } : each,
+      );
+      now += 10_000;
+      await made.followRuns('seed');
+      now += PLACEMENT_STEP_PAUSE_MS;
+
+      await made.tick();
+      now += 30_000;
+      await made.tick();
+
+      expect(port.sends).toHaveLength(1);
+      const decisions = (await store.getPlacementAction(id))?.action.gateDecisions.filter(
+        (decision) => decision.stepIndex === 1,
+      );
+      expect(decisions?.[0]?.result.blockers).toEqual([
+        {
+          kind: 'migration_running',
+          scope: 'cluster',
+          detail: 'Slot migration job theirs is not ours, so Auto is paused.',
+        },
+      ]);
+    });
+
     it('records no Auto paused blocker when the pause did not land', async () => {
       pauseLands = false;
       const made = autoRunner();
