@@ -1607,7 +1607,10 @@ class SemanticCache:
             if self._default_ttl is None:
                 return
             for key in matched_keys:
-                await self._client.expire(key, self._default_ttl)
+                try:
+                    await self._client.expire(key, self._default_ttl)
+                except Exception:
+                    pass
             return
 
         if len(self._pending_usage_writes) >= MAX_PENDING_USAGE_WRITES:

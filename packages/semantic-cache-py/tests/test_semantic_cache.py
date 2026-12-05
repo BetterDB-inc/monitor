@@ -5,6 +5,7 @@ import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from valkey.exceptions import ReadOnlyError
 
 from betterdb_semantic_cache.errors import (
     EmbeddingError,
@@ -410,3 +411,15 @@ async def test_check_batch_ttl_refresh_error_keeps_hits():
 
     results = await cache.check_batch(["prompt1", "prompt2"])
     assert [r.hit for r in results] == [True, True]
+
+
+@pytest.mark.asyncio
+async def test_record_entry_usage_batch_opt_out_tolerates_expire_error():
+    """The single-hit opt-out TTL refresh is best-effort, like the batch pipeline."""
+    cache, client = _make_cache(default_ttl=3600, usage_tracking_enabled=False)
+    await cache.initialize()
+    client.expire = AsyncMock(side_effect=ReadOnlyError("write was rejected"))
+
+    await cache._record_entry_usage_batch(["key1", "key2"])
+
+    assert client.expire.await_count == 2
