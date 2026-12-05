@@ -89,6 +89,7 @@ export function placementStatus(overrides: Partial<PlacementStatus> = {}): Place
     policyInvalid: null,
     pausedAt: null,
     autoOptIn: null,
+    autoDrop: null,
     recommendations: [],
     ...overrides,
   };

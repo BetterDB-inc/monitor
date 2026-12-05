@@ -21,6 +21,7 @@ export interface PlacementPrimaryFacts {
 
 export interface PlacementSupportFacts {
   clusterEnabled: boolean;
+  clusterUnread: boolean;
   managedProvider: string | null;
   clusterWideView: boolean;
   slotStats: boolean;
@@ -105,13 +106,24 @@ const listed = (addresses: readonly string[]) => addresses.join(', ');
 
 function serverIssue(primaries: readonly PlacementPrimaryFacts[] | null): PlacementSupportIssue | null {
   if (primaries === null || primaries.length === 0) {
-    return { reason: 'server_version', detail: 'The server versions of the primaries could not be read.' };
+    return {
+      reason: 'server_version',
+      detail: 'The server versions of the primaries could not be read.',
+      unread: true,
+    };
   }
   const unread = primaries.filter((primary) => primary.server === null);
   if (unread.length > 0) {
+    const unreadDetail = `The server version could not be read on ${listed(unread.map((p) => p.address))}.`;
+    const old = primaries.filter(
+      (primary) =>
+        primary.server !== null &&
+        (primary.server.dbType !== 'valkey' || atomicMigration(primary.server) !== true),
+    );
+    if (old.length === 0) return { reason: 'server_version', detail: unreadDetail, unread: true };
     return {
       reason: 'server_version',
-      detail: `The server version could not be read on ${listed(unread.map((p) => p.address))}.`,
+      detail: `${behindDetail(old)} ${unreadDetail}`,
     };
   }
   const servers = primaries.map((primary) => primary.server as ShardServer);
@@ -127,14 +139,15 @@ function serverIssue(primaries: readonly PlacementPrimaryFacts[] | null): Placem
     (primary, index) => primary.server?.dbType !== 'valkey' || atomic[index] !== true,
   );
   if (behind.length > 0) {
-    return {
-      reason: 'server_version',
-      detail: `Slot moves need Valkey 9.0 or later on every primary: ${listed(
-        behind.map((p) => `${p.address} runs ${p.server?.dbType} ${p.server?.version}`),
-      )}.`,
-    };
+    return { reason: 'server_version', detail: behindDetail(behind) };
   }
   return null;
+}
+
+function behindDetail(behind: readonly PlacementPrimaryFacts[]): string {
+  return `Slot moves need Valkey 9.0 or later on every primary: ${listed(
+    behind.map((p) => `${p.address} runs ${p.server?.dbType} ${p.server?.version}`),
+  )}.`;
 }
 
 function commandIssue(primaries: readonly PlacementPrimaryFacts[] | null): PlacementSupportIssue | null {
@@ -146,10 +159,20 @@ function commandIssue(primaries: readonly PlacementPrimaryFacts[] | null): Place
     detail: `CLUSTER MIGRATESLOTS is renamed, disabled or could not be checked on ${listed(
       missing.map((p) => p.address),
     )}.`,
+    ...(missing.every((primary) => primary.migrateSlotsCommand === null) ? { unread: true } : {}),
   };
 }
 
 function issuesOf(facts: PlacementSupportFacts): PlacementSupportIssue[] {
+  if (facts.clusterUnread) {
+    return [
+      {
+        reason: 'not_cluster',
+        detail: 'Whether this server runs in cluster mode could not be read (INFO cluster failed).',
+        unread: true,
+      },
+    ];
+  }
   if (!facts.clusterEnabled) {
     return [{ reason: 'not_cluster', detail: 'Slot placement needs cluster mode.' }];
   }
@@ -179,8 +202,10 @@ function issuesOf(facts: PlacementSupportFacts): PlacementSupportIssue[] {
       detail: 'The monitor reaches this cluster through an agent or OTLP and cannot open node connections.',
     });
   } else {
-    const server = serverIssue(facts.primaries) ?? commandIssue(facts.primaries);
+    const server = serverIssue(facts.primaries);
+    const command = commandIssue(facts.primaries);
     if (server) issues.push(server);
+    if (command && (!server || (server.unread && !command.unread))) issues.push(command);
   }
   if (facts.aclDenied) {
     issues.push({

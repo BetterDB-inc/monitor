@@ -28,9 +28,18 @@ vi.mock('../../hooks/useLicense', () => ({
 }));
 vi.mock('./PlacementActions', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./PlacementActions')>()),
-  PlacementActions: ({ pausedAt, mode }: { pausedAt: number | null; mode: string }) => (
+  PlacementActions: ({
+    pausedAt,
+    mode,
+    storedMode,
+  }: {
+    pausedAt: number | null;
+    mode: string;
+    storedMode?: string;
+  }) => (
     <p>
-      Open slot moves{mode === 'approve' ? ' to approve' : ''}, paused at {pausedAt ?? 'none'}
+      Open slot moves{mode === 'approve' ? ' to approve' : ''}, paused at {pausedAt ?? 'none'}, set to{' '}
+      {storedMode ?? 'unknown'}
     </p>
   ),
 }));
@@ -156,6 +165,7 @@ function status(overrides: Partial<PlacementStatus> = {}): PlacementStatus {
     policyInvalid: null,
     pausedAt: null,
     autoOptIn: null,
+    autoDrop: null,
     recommendations: [],
     ...overrides,
   };
@@ -286,6 +296,77 @@ describe('PlacementCard', () => {
       );
 
       expect(await card()).toHaveTextContent('Auto turned on by an admin at');
+    });
+
+    it('says plans are still proposed for an approval while Auto is set but runs as Approve', async () => {
+      const tier = { reason: 'tier' as const, detail: 'Auto needs an Enterprise licence.' };
+      await show(
+        status({
+          mode: 'auto',
+          effectiveMode: 'approve',
+          support: support([tier]),
+        }),
+      );
+
+      expect(await card()).toHaveTextContent(
+        'Auto is set, but this cluster runs as Approve: Auto needs an Enterprise licence. Until Auto can run, slot moves are proposed here and each one needs an approval.',
+      );
+    });
+
+    it('lists the proposals to approve while Auto is set but runs as Approve', async () => {
+      const tier = { reason: 'tier' as const, detail: 'Auto needs an Enterprise licence.' };
+      await show(status({ mode: 'auto', effectiveMode: 'approve', support: support([tier]) }));
+
+      expect(await card()).toHaveTextContent('Open slot moves to approve, paused at none, set to auto');
+    });
+
+    it('shows why Auto dropped to Approve', async () => {
+      const at = new Date(2026, 11, 3, 9, 5).getTime();
+      await show(
+        autoReady({
+          mode: 'approve',
+          effectiveMode: 'approve',
+          autoDrop: { reason: 'unsupported', detail: 'Auto is no longer supported: Memory.', at },
+        }),
+      );
+
+      expect(await card()).toHaveTextContent(
+        `Auto dropped to Approve at ${clockTime(at)}: Auto is no longer supported: Memory.`,
+      );
+    });
+
+    it('still says why Auto cannot be picked after it dropped', async () => {
+      const at = new Date(2026, 11, 3, 9, 5).getTime();
+      await show(
+        status({
+          mode: 'approve',
+          effectiveMode: 'approve',
+          autoDrop: { reason: 'circuit_breaker', detail: '2 slot moves made things worse.', at },
+          support: support([{ reason: 'tier', detail: 'Auto needs an Enterprise licence.' }]),
+          selectableModes: ['observe', 'recommend', 'approve'],
+        }),
+      );
+
+      const region = await card();
+      expect(region).toHaveTextContent(
+        `Auto dropped to Approve at ${clockTime(at)}: 2 slot moves made things worse.`,
+      );
+      expect(region).toHaveTextContent('Auto is unavailable: Auto needs an Enterprise licence.');
+    });
+
+    it('keeps the Auto-only reasons out of the list of what limits placement', async () => {
+      await show(
+        status({
+          support: support([
+            { reason: 'tier', detail: 'Auto needs an Enterprise licence.' },
+            { reason: 'auto_flag_off', detail: 'Auto is off on this install (BETTERDB_PLACEMENT_AUTO).' },
+          ]),
+          selectableModes: ['observe', 'recommend', 'approve'],
+        }),
+      );
+
+      await card();
+      expect(screen.queryByRole('list', { name: 'What limits placement' })).not.toBeInTheDocument();
     });
 
     it.each([

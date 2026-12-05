@@ -96,6 +96,20 @@ export interface PlacementPolicy {
   invalid?: PlacementPolicyInvalid;
   pausedAt?: number;
   autoOptIn?: PlacementAutoOptIn;
+  autoDrop?: PlacementAutoDrop;
+}
+
+export interface PlacementAutoDrop {
+  reason: PlacementModeChangeReason;
+  detail: string;
+  at: number;
+}
+
+export interface PlacementAutoDropWrite {
+  connectionId: string;
+  optInAt: number;
+  drop: PlacementAutoDrop;
+  updatedAt: number;
 }
 
 export interface PlacementAutoOptIn {
@@ -107,14 +121,16 @@ export interface PlacementAutoOptIn {
   port: number;
 }
 
-export type PlacementModeChangeReason =
-  | 'admin'
-  | 'host_changed'
-  | 'unsupported'
-  | 'circuit_breaker'
-  | 'policy_loosened'
-  | 'paused'
-  | 'foreign_job';
+export const PLACEMENT_MODE_CHANGE_REASONS = [
+  'admin',
+  'unsupported',
+  'circuit_breaker',
+  'policy_loosened',
+  'paused',
+  'foreign_job',
+] as const;
+
+export type PlacementModeChangeReason = (typeof PLACEMENT_MODE_CHANGE_REASONS)[number];
 
 export interface PlacementModeWrite
   extends Pick<PlacementPolicy, 'connectionId' | 'mode' | 'updatedAt'> {
@@ -133,11 +149,17 @@ export interface PlacementPauseWrite {
   modeIfNew: PlacementMode;
 }
 
+export interface PlacementPauseSaved {
+  policy: PlacementPolicy;
+  replacedPausedAt: number | null;
+}
+
 export interface PlacementSettingsWrite {
   connectionId: string;
   settings: PlacementSettings;
   updatedAt: number;
   modeIfNew: PlacementMode;
+  autoOptInAt?: number | null;
 }
 
 export type PlacementSupportReason =
@@ -155,12 +177,14 @@ export type PlacementSupportReason =
   | 'memory_storage'
   | 'no_sign_in'
   | 'tier'
-  | 'auto_flag_off';
+  | 'auto_flag_off'
+  | 'host_changed';
 
 export interface PlacementSupportIssue {
   reason: PlacementSupportReason;
   detail: string;
   provider?: string;
+  unread?: boolean;
 }
 
 export interface PlacementModeSupport {
@@ -228,6 +252,7 @@ export interface PlacementStatus {
   policyInvalid: PlacementPolicyInvalid | null;
   pausedAt: number | null;
   autoOptIn: PlacementAutoOptIn | null;
+  autoDrop: PlacementAutoDrop | null;
   recommendations: PlacementRecommendation[];
 }
 

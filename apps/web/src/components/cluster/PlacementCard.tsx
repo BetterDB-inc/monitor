@@ -6,10 +6,11 @@ import {
   type PlacementPolicyInvalid,
   type PlacementSettings,
   type PlacementStatus,
+  type PlacementSupportReason,
 } from '@betterdb/shared';
-import { useState } from 'react';
+import { useState, type ComponentProps } from 'react';
 import { useCanMutate } from '../../hooks/useCanMutate';
-import { usePlacement } from '../../hooks/usePlacement';
+import { usePlacement, usePlacementNodes } from '../../hooks/usePlacement';
 import { RebalanceSuggestion } from '../anomalies/RebalanceSuggestion';
 import { REBALANCE_BLOCKED, clockTime, formatRatio } from '../anomalies/anomaly-display';
 import type { RebalanceExecutionBlocker } from '../../types/anomaly';
@@ -96,6 +97,20 @@ function AutoState({ status }: { status: PlacementStatus }) {
       </p>
     );
   }
+  const drop = status.autoDrop;
+  return (
+    <>
+      {status.mode !== 'auto' && drop && (
+        <p className="text-yellow-600 dark:text-yellow-500">
+          {`Auto dropped to Approve at ${clockTime(drop.at)}: ${drop.detail}`}
+        </p>
+      )}
+      <AutoUnavailable status={status} />
+    </>
+  );
+}
+
+function AutoUnavailable({ status }: { status: PlacementStatus }) {
   const auto = status.support.modes.auto;
   if (auto.available) return null;
   const issue = status.support.issues.find((each) => each.reason === auto.blockedBy);
@@ -165,15 +180,21 @@ function EffectiveMode({ status }: { status: PlacementStatus }) {
     <p className="text-yellow-600 dark:text-yellow-500">
       {`${MODE_LABELS[status.mode]} is set, but this cluster runs as ${MODE_LABELS[status.effectiveMode]}`}
       {issue ? `: ${issue.detail}` : '.'}
+      {status.mode === 'auto' && status.effectiveMode === 'approve'
+        ? ' Until Auto can run, slot moves are proposed here and each one needs an approval.'
+        : null}
     </p>
   );
 }
 
+const AUTO_ONLY: readonly PlacementSupportReason[] = ['tier', 'auto_flag_off'];
+
 function Support({ status }: { status: PlacementStatus }) {
-  if (status.support.issues.length === 0) return null;
+  const issues = status.support.issues.filter((issue) => !AUTO_ONLY.includes(issue.reason));
+  if (issues.length === 0) return null;
   return (
     <ul aria-label="What limits placement" className="list-disc pl-5 text-muted-foreground">
-      {status.support.issues.map((issue) => (
+      {issues.map((issue) => (
         <li key={issue.reason}>{issue.detail}</li>
       ))}
     </ul>
@@ -359,6 +380,19 @@ function Recommendations({ status, stale }: { status: PlacementStatus; stale: bo
   );
 }
 
+function ShardAwarePolicyDrawer({
+  connectionId,
+  ...props
+}: { connectionId: string } & Omit<ComponentProps<typeof PlacementPolicyDrawer>, 'nodes'>) {
+  const { nodes } = usePlacementNodes(connectionId);
+  const shardNodes =
+    nodes?.map((node) => ({
+      id: node.id,
+      master: node.role === 'replica' ? (node.masterId ?? '-') : '-',
+    })) ?? null;
+  return <PlacementPolicyDrawer {...props} nodes={shardNodes} />;
+}
+
 export function PlacementCard({ connectionId }: { connectionId: string | undefined }) {
   return <ClusterPlacementCard key={connectionId ?? ''} connectionId={connectionId} />;
 }
@@ -420,16 +454,19 @@ function ClusterPlacementCard({ connectionId }: { connectionId: string | undefin
                 connectionId={connectionId}
                 pausedAt={status.pausedAt}
                 settings={status.settings}
-                mode={status.mode}
+                mode={status.effectiveMode}
+                storedMode={status.mode}
               />
               <Button size="sm" variant="outline" onClick={() => setPolicyOpen(true)}>
                 {canMutate ? 'Edit policy' : 'View policy'}
               </Button>
-              <PlacementPolicyDrawer
+              <ShardAwarePolicyDrawer
+                connectionId={connectionId}
                 open={policyOpen}
                 onOpenChange={setPolicyOpen}
                 settings={status.settings}
                 version={status.policyVersion}
+                autoOn={status.mode === 'auto'}
                 onSave={savePolicy}
               />
             </>

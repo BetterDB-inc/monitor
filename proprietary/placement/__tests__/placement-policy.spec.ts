@@ -1,7 +1,9 @@
 import {
   DEFAULT_PLACEMENT_SETTINGS,
   autoBudgetOf,
+  placementLoosens,
   readStoredAutoOptIn,
+  readStoredAutoDrop,
   PLACEMENT_RESOLVE_RATIO_CAP,
   defaultPlacementSettings,
   excludedPrimaryIds,
@@ -339,6 +341,126 @@ describe('readStoredAutoOptIn', () => {
     'reads %j as no opt-in',
     (stored) => {
       expect(readStoredAutoOptIn(stored)).toBeNull();
+    },
+  );
+});
+
+describe('placementLoosens', () => {
+  const base: PlacementSettings = {
+    ...DEFAULT_PLACEMENT_SETTINGS,
+    maxCpuShare: 0.5,
+    maintenanceWindows: [{ days: [1], start: '02:00', durationMinutes: 60 }],
+    excludedShardIds: ['a', 'b'],
+    excludedSlots: [1, 2],
+  };
+  const loosens = (change: Partial<PlacementSettings>) =>
+    placementLoosens(base, { ...base, ...change });
+
+  it.each([
+    ['triggerRatio', { triggerRatio: 1.5 }, { triggerRatio: 3 }],
+    ['maxCpuShare', { maxCpuShare: 0.4 }, { maxCpuShare: 0.6 }],
+    ['nodeCpuLimitUsecPerSecond', { nodeCpuLimitUsecPerSecond: 900_000 }, { nodeCpuLimitUsecPerSecond: 700_000 }],
+    ['resolveRatio', { resolveRatio: 1.5 }, { resolveRatio: 1.1 }],
+    ['sustainMinutes', { sustainMinutes: 10 }, { sustainMinutes: 60 }],
+    ['slotCooldownDays', { slotCooldownDays: 1 }, { slotCooldownDays: 14 }],
+    ['noReturnDays', { noReturnDays: 1 }, { noReturnDays: 14 }],
+    ['maxMigrationsPerHour', { maxMigrationsPerHour: 6 }, { maxMigrationsPerHour: 2 }],
+    ['maxBytesPerHour', { maxBytesPerHour: 4 * 1024 ** 3 }, { maxBytesPerHour: 1024 ** 3 }],
+    ['abortLatencyMs', { abortLatencyMs: 500 }, { abortLatencyMs: 50 }],
+    ['verifyMinutes', { verifyMinutes: 5 }, { verifyMinutes: 20 }],
+    ['verifyTolerance', { verifyTolerance: 0.2 }, { verifyTolerance: 0.8 }],
+    ['autoRollback', { autoRollback: false }, { autoRollback: true }],
+  ] as const)('%s loosens one way and tightens the other', (field, looser, tighter) => {
+    expect(loosens(looser)).toEqual([field]);
+    expect(loosens(tighter)).toEqual([]);
+  });
+
+  it('loosens when a CPU share limit is set, and tightens when it is cleared', () => {
+    expect(placementLoosens({ ...base, maxCpuShare: null }, base)).toEqual(['maxCpuShare']);
+    expect(loosens({ maxCpuShare: null })).toEqual([]);
+  });
+
+  it('never loosens on the network share', () => {
+    expect(loosens({ maxNetworkShare: 0.9 })).toEqual([]);
+    expect(placementLoosens({ ...base, maxNetworkShare: 0.5 }, base)).toEqual([]);
+  });
+
+  it('loosens when an excluded shard or slot is removed, not when one is added', () => {
+    expect(loosens({ excludedShardIds: ['a'] })).toEqual(['excludedShardIds']);
+    expect(loosens({ excludedSlots: [2, 1, 3] })).toEqual([]);
+    expect(loosens({ excludedSlots: [2] })).toEqual(['excludedSlots']);
+    expect(loosens({ excludedShardIds: ['b', 'a', 'c'] })).toEqual([]);
+  });
+
+  it('loosens when the windows cover a minute they did not cover before', () => {
+    expect(
+      loosens({ maintenanceWindows: [{ days: [1], start: '02:00', durationMinutes: 61 }] }),
+    ).toEqual(['maintenanceWindows']);
+    expect(
+      loosens({ maintenanceWindows: [{ days: [2], start: '02:00', durationMinutes: 60 }] }),
+    ).toEqual(['maintenanceWindows']);
+    expect(
+      loosens({ maintenanceWindows: [{ days: [1], start: '02:30', durationMinutes: 30 }] }),
+    ).toEqual([]);
+  });
+
+  it('counts a window that runs past midnight into the next day', () => {
+    const late = { ...base, maintenanceWindows: [{ days: [6], start: '23:30', durationMinutes: 60 }] };
+    expect(
+      placementLoosens(late, {
+        ...late,
+        maintenanceWindows: [
+          { days: [6], start: '23:30', durationMinutes: 30 },
+          { days: [0], start: '00:00', durationMinutes: 30 },
+        ],
+      }),
+    ).toEqual([]);
+  });
+
+  it('compares windows of any length without walking their minutes', () => {
+    const huge = [{ days: [0, 1, 2, 3, 4, 5, 6], start: '00:00', durationMinutes: 14_400_000 }];
+    const started = Date.now();
+
+    expect(loosens({ maintenanceWindows: huge })).toEqual(['maintenanceWindows']);
+    expect(placementLoosens({ ...base, maintenanceWindows: huge }, base)).toEqual([]);
+    expect(placementLoosens({ ...base, maintenanceWindows: huge }, { ...base, maintenanceWindows: [] })).toEqual([]);
+    expect(Date.now() - started).toBeLessThan(100);
+  });
+
+  it('loosens when the windows are emptied, and tightens when the first one is set', () => {
+    expect(loosens({ maintenanceWindows: [] })).toEqual(['maintenanceWindows']);
+    expect(placementLoosens({ ...base, maintenanceWindows: [] }, base)).toEqual([]);
+  });
+
+  it('does not loosen when windows that already cover the whole week are emptied', () => {
+    const allWeek = {
+      ...base,
+      maintenanceWindows: [{ days: [0, 1, 2, 3, 4, 5, 6], start: '00:00', durationMinutes: 1440 }],
+    };
+    expect(placementLoosens(allWeek, { ...allWeek, maintenanceWindows: [] })).toEqual([]);
+  });
+
+  it('loosens when a save loosens one field and tightens another', () => {
+    expect(loosens({ triggerRatio: 1.5, maxMigrationsPerHour: 1 })).toEqual(['triggerRatio']);
+  });
+
+  it('keeps nothing loosened for the same settings', () => {
+    expect(loosens({})).toEqual([]);
+  });
+});
+
+describe('readStoredAutoDrop', () => {
+  const drop = { reason: 'circuit_breaker', detail: 'Two bad moves.', at: 5 };
+
+  it('reads a stored drop from JSON text or an object', () => {
+    expect(readStoredAutoDrop(JSON.stringify(drop))).toEqual(drop);
+    expect(readStoredAutoDrop({ ...drop, extra: 1 })).toEqual(drop);
+  });
+
+  it.each([null, undefined, 'not json', { ...drop, reason: 'nope' }, { ...drop, at: '5' }, { ...drop, detail: 1 }])(
+    'reads nothing from %p',
+    (stored) => {
+      expect(readStoredAutoDrop(stored)).toBeNull();
     },
   );
 });

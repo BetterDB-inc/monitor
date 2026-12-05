@@ -12,6 +12,7 @@ const valkey9 = { dbType: 'valkey' as const, version: '9.0.1' };
 function facts(overrides: Partial<PlacementSupportFacts> = {}): PlacementSupportFacts {
   return {
     clusterEnabled: true,
+    clusterUnread: false,
     managedProvider: null,
     clusterWideView: true,
     slotStats: true,
@@ -59,6 +60,19 @@ describe('judgePlacementSupport', () => {
       approve: 'not_cluster',
       auto: 'not_cluster',
     });
+  });
+
+  it('marks not_cluster unread when the cluster probe failed', () => {
+    const verdict = judgePlacementSupport(
+      facts({ clusterEnabled: false, clusterUnread: true, primaries: null }),
+    );
+    expect(verdict.issues).toEqual([
+      {
+        reason: 'not_cluster',
+        detail: 'Whether this server runs in cluster mode could not be read (INFO cluster failed).',
+        unread: true,
+      },
+    ]);
   });
 
   it.each([
@@ -175,11 +189,96 @@ describe('judgePlacementSupport', () => {
     expect(verdict.issues[0].detail).toContain('b:2');
   });
 
+  it('keeps a definite missing MIGRATESLOTS next to a server version that could not be read', () => {
+    const verdict = judgePlacementSupport(
+      facts({
+        primaries: [
+          { address: 'a:1', server: null, migrateSlotsCommand: null },
+          { address: 'b:2', server: valkey9, migrateSlotsCommand: false },
+        ],
+      }),
+    );
+    expect(verdict.issues.map((issue) => [issue.reason, issue.unread ?? false])).toEqual([
+      ['server_version', true],
+      ['command_unavailable', false],
+    ]);
+  });
+
   it('treats an unread COMMAND INFO as command_unavailable', () => {
     const verdict = judgePlacementSupport(
       facts({ primaries: [{ address: 'a:1', server: valkey9, migrateSlotsCommand: null }] }),
     );
     expect(verdict.issues.map((issue) => issue.reason)).toEqual(['command_unavailable']);
+  });
+
+  it('marks the reasons that come from a read that failed as unread', () => {
+    const unreadOf = (f: PlacementSupportFacts) => judgePlacementSupport(f).issues[0].unread;
+    expect(unreadOf(facts({ primaries: null }))).toBe(true);
+    expect(
+      unreadOf(facts({ primaries: [{ address: 'a:1', server: null, migrateSlotsCommand: null }] })),
+    ).toBe(true);
+    expect(
+      unreadOf(facts({ primaries: [{ address: 'a:1', server: valkey9, migrateSlotsCommand: null }] })),
+    ).toBe(true);
+  });
+
+  it('leaves a refused or missing command and an old server as lasting', () => {
+    const unreadOf = (f: PlacementSupportFacts) => judgePlacementSupport(f).issues[0].unread;
+    expect(
+      unreadOf(
+        facts({
+          primaries: [
+            { address: 'a:1', server: valkey9, migrateSlotsCommand: false },
+            { address: 'b:1', server: valkey9, migrateSlotsCommand: null },
+          ],
+        }),
+      ),
+    ).toBeUndefined();
+    expect(
+      unreadOf(
+        facts({
+          primaries: [
+            { address: 'a:1', server: { dbType: 'valkey' as const, version: '8.1.0' }, migrateSlotsCommand: true },
+          ],
+        }),
+      ),
+    ).toBeUndefined();
+  });
+
+  it('reports a readable primary on an old server as lasting while another cannot be read', () => {
+    const verdict = judgePlacementSupport(
+      facts({
+        primaries: [
+          { address: 'a:1', server: null, migrateSlotsCommand: null },
+          {
+            address: 'b:1',
+            server: { dbType: 'valkey' as const, version: '8.1.0' },
+            migrateSlotsCommand: true,
+          },
+        ],
+      }),
+    );
+    expect(verdict.issues[0]).toEqual({
+      reason: 'server_version',
+      detail:
+        'Slot moves need Valkey 9.0 or later on every primary: b:1 runs valkey 8.1.0. The server version could not be read on a:1.',
+    });
+  });
+
+  it('keeps the version unread while every readable primary runs Valkey 9', () => {
+    const verdict = judgePlacementSupport(
+      facts({
+        primaries: [
+          { address: 'a:1', server: null, migrateSlotsCommand: null },
+          { address: 'b:1', server: valkey9, migrateSlotsCommand: true },
+        ],
+      }),
+    );
+    expect(verdict.issues[0]).toEqual({
+      reason: 'server_version',
+      detail: 'The server version could not be read on a:1.',
+      unread: true,
+    });
   });
 
   it('blocks Approve and Auto on acl and on the slot migration flag', () => {

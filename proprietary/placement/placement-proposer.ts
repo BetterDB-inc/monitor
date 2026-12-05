@@ -4,6 +4,7 @@ import {
   excludedPrimaryIds,
   type PlacementAction,
   type PlacementMode,
+  type PlacementPolicy,
   type PlacementPolicyInvalid,
   type PlacementSettings,
   type PlacementStep,
@@ -194,13 +195,15 @@ export class PlacementProposer {
     return action.proposedBy === this.monitorId;
   }
 
-  async tick(): Promise<void> {
-    let approving: Set<string>;
+  async tick(listed?: readonly PlacementPolicy[]): Promise<void> {
+    let acting: Map<string, PlacementMode>;
     let open: PlacementAction[];
     try {
-      const policies = await this.store.listPlacementPolicies();
-      approving = new Set(
-        policies.filter((policy) => policy.mode === 'approve').map((policy) => policy.connectionId),
+      const policies = listed ?? (await this.store.listPlacementPolicies());
+      acting = new Map(
+        policies
+          .filter((policy) => policy.mode === 'approve' || policy.mode === 'auto')
+          .map((policy) => [policy.connectionId, policy.mode]),
       );
       open = await this.store.listOpenPlacementActions();
     } catch (err) {
@@ -208,24 +211,28 @@ export class PlacementProposer {
       return;
     }
     for (const action of open) {
-      if (action.state !== 'proposed' || approving.has(action.connectionId)) continue;
+      if (action.state !== 'proposed' || acting.has(action.connectionId)) continue;
       try {
         await this.expire(action, LEFT_APPROVE);
       } catch (err) {
         this.warn(`The placement proposer could not expire ${action.id}: ${errorText(err)}`);
       }
     }
-    for (const seedId of approving) {
+    for (const [seedId, stored] of acting) {
       if (!this.deps.knows(seedId)) continue;
       try {
-        await this.proposeFor(seedId, open);
+        await this.proposeFor(seedId, open, stored);
       } catch (err) {
         this.warn(`The placement proposer failed on ${seedId}: ${errorText(err)}`);
       }
     }
   }
 
-  async proposeFor(seedId: string, listed?: readonly PlacementAction[]): Promise<void> {
+  async proposeFor(
+    seedId: string,
+    listed?: readonly PlacementAction[],
+    stored?: PlacementMode,
+  ): Promise<void> {
     const now = this.now();
     const open: PlacementAction[] = [];
     const busy = new Set<string>();
@@ -243,6 +250,10 @@ export class PlacementProposer {
     for (const action of [...open]) {
       const gone = this.owns(action) && this.planGone(seedId, action, settings, nodes, owners);
       if (gone && (await this.expire(action, gone))) open.splice(open.indexOf(action), 1);
+    }
+    if (stored === 'auto' && policy.mode === 'auto') {
+      for (const action of open) await this.expire(action, LEFT_APPROVE);
+      return;
     }
     if (
       policy.mode !== 'approve' ||
