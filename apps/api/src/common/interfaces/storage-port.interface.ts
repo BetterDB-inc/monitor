@@ -295,10 +295,11 @@ export interface AnomalyQueryOptions {
   dedupeKeys?: string[];
 }
 
-export interface CorrelatedGroupQueryOptions extends Omit<
-  AnomalyQueryOptions,
-  'metricType' | 'resolved' | 'order' | 'after' | 'nodeAddr' | 'commands' | 'dedupeKeys'
-> {
+export interface CorrelatedGroupQueryOptions
+  extends Omit<
+    AnomalyQueryOptions,
+    'metricType' | 'resolved' | 'order' | 'after' | 'nodeAddr' | 'commands' | 'dedupeKeys'
+  > {
   patterns?: string[];
   involvingConnectionId?: string;
 }
@@ -697,18 +698,13 @@ export interface StoragePort {
   // Every raw read below is bounded by connection and a captured_at range and must be served by the
   // (connection_id, captured_at) index; none may scan the whole table.
   /** Oldest and newest captured_at for one connection, or null when it has no rows. */
-  getClientSnapshotBounds(
-    connectionId: string,
-  ): Promise<{ earliest: number; latest: number } | null>;
+  getClientSnapshotBounds(connectionId: string): Promise<{ earliest: number; latest: number } | null>;
   /**
    * Smallest captured_at among one connection's rows with captured_at > afterExclusive, or null when
    * none is newer. A single probe of the (connection_id, captured_at) index; lets the aggregator jump
    * over an empty gap (monitor downtime) instead of walking it chunk by chunk.
    */
-  getClientSnapshotNextCapturedAt(
-    connectionId: string,
-    afterExclusive: number,
-  ): Promise<number | null>;
+  getClientSnapshotNextCapturedAt(connectionId: string, afterExclusive: number): Promise<number | null>;
   /** Raw rows with captured_at > startExclusive AND captured_at <= endInclusive, grouped by (captured_at, name, user, ip), ordered by captured_at ascending. */
   getClientSnapshotGroups(
     connectionId: string,
@@ -736,10 +732,7 @@ export interface StoragePort {
     connectionId: string,
     sinceBucket: number,
   ): Promise<{ peak: number; capturedAt: number } | null>;
-  pruneOldClientAnalyticsRollups(
-    olderThanBucketStart: number,
-    connectionId?: string,
-  ): Promise<number>;
+  pruneOldClientAnalyticsRollups(olderThanBucketStart: number, connectionId?: string): Promise<number>;
   /** True once the (connection_id, captured_at) index on client_snapshots exists and is valid (always true on adapters that build it synchronously). */
   isClientSnapshotIndexReady(): Promise<boolean>;
 
@@ -869,11 +862,7 @@ export interface StoragePort {
   // Command Log Methods (Valkey-specific) - connectionId required for writes, optional filter for reads
   saveCommandLogEntries(entries: StoredCommandLogEntry[], connectionId: string): Promise<number>;
   getCommandLogEntries(options?: CommandLogQueryOptions): Promise<StoredCommandLogEntry[]>;
-  getLatestCommandLogId(
-    type: CommandLogType,
-    connectionId?: string,
-    source?: LogSource,
-  ): Promise<number | null>;
+  getLatestCommandLogId(type: CommandLogType, connectionId?: string, source?: LogSource): Promise<number | null>;
   pruneOldCommandLogEntries(cutoffTimestamp: number, connectionId?: string): Promise<number>;
   /** Whether any slow or command log entry of the connection was stored under a run id. */
   hasRunIdLogEntries(connectionId: string): Promise<boolean>;
@@ -899,14 +888,10 @@ export interface StoragePort {
   pruneOldMemorySnapshots(cutoffTimestamp: number, connectionId?: string): Promise<number>;
 
   saveScalingReadinessScore(score: StoredScalingReadinessScore): Promise<void>;
-  getScalingReadinessScores(
-    query: ScalingReadinessScoreQuery,
-  ): Promise<StoredScalingReadinessScore[]>;
+  getScalingReadinessScores(query: ScalingReadinessScoreQuery): Promise<StoredScalingReadinessScore[]>;
   pruneOldScalingReadinessScores(cutoffTimestamp: number, connectionId?: string): Promise<number>;
   getScalingReadinessSettings(connectionId: string): Promise<ScalingReadinessSettings | null>;
-  saveScalingReadinessSettings(
-    settings: ScalingReadinessSettings,
-  ): Promise<ScalingReadinessSettings>;
+  saveScalingReadinessSettings(settings: ScalingReadinessSettings): Promise<ScalingReadinessSettings>;
 
   getPlacementPolicy(connectionId: string): Promise<PlacementPolicy | null>;
   listPlacementPolicies(): Promise<PlacementPolicy[]>;
@@ -957,24 +942,13 @@ export interface StoragePort {
   prunePlacementActions(before: number): Promise<number>;
 
   // Actions
-  getActionModes(
-    connectionId: string,
-  ): Promise<{ kind: string; mode: ActionMode; updatedAt: number }[]>;
-  saveActionMode(
-    connectionId: string,
-    kind: string,
-    mode: ActionMode,
-    updatedAt: number,
-  ): Promise<void>;
+  getActionModes(connectionId: string): Promise<{ kind: string; mode: ActionMode; updatedAt: number }[]>;
+  saveActionMode(connectionId: string, kind: string, mode: ActionMode, updatedAt: number): Promise<void>;
   createActionIfNoneOpen(action: Action): Promise<Action | null>;
   getAction(id: string): Promise<Action | null>;
   listActions(connectionId: string | null, params: ActionListParams): Promise<ActionPage>;
   listOpenActions(): Promise<Action[]>;
-  transitionAction(
-    id: string,
-    from: readonly ActionState[],
-    patch: ActionPatch,
-  ): Promise<Action | null>;
+  transitionAction(id: string, from: readonly ActionState[], patch: ActionPatch): Promise<Action | null>;
   getNodeLockHolders(nodeIds: readonly string[]): Promise<Record<string, string>>;
   freeOrphanedActionLocks(): Promise<number>;
   pruneActions(before: number): Promise<number>;
@@ -985,15 +959,10 @@ export interface StoragePort {
 
   saveKvCacheFootprintSnapshot(snapshot: KvCacheFootprintSnapshot): Promise<void>;
   getKvCacheFootprintSnapshots(query: KvCacheFootprintQuery): Promise<KvCacheFootprintSnapshot[]>;
-  pruneOldKvCacheFootprintSnapshots(
-    cutoffTimestamp: number,
-    connectionId?: string,
-  ): Promise<number>;
+  pruneOldKvCacheFootprintSnapshots(cutoffTimestamp: number, connectionId?: string): Promise<number>;
   saveKvCacheEngineSamples(samples: KvCacheEngineSample[]): Promise<void>;
   getKvCacheEngineSamples(query: KvCacheSampleQuery): Promise<KvCacheEngineSample[]>;
-  getKvCacheSampleTotals(
-    query: Omit<KvCacheSampleQuery, 'limit' | 'bucketMs'>,
-  ): Promise<KvCacheSampleTotals>;
+  getKvCacheSampleTotals(query: Omit<KvCacheSampleQuery, 'limit' | 'bucketMs'>): Promise<KvCacheSampleTotals>;
   pruneOldKvCacheEngineSamples(cutoffTimestamp: number, connectionId?: string): Promise<number>;
   deleteKvCacheEngineSamples(engineId: string): Promise<void>;
   saveKvCacheEngine(engine: StoredKvCacheEngine): Promise<StoredKvCacheEngine>;
@@ -1014,9 +983,7 @@ export interface StoragePort {
     samples: Omit<StoredCommandStatsSample, 'id' | 'connectionId'>[],
     connectionId: string,
   ): Promise<number>;
-  getCommandStatsHistory(
-    options: CommandStatsHistoryQueryOptions,
-  ): Promise<StoredCommandStatsSample[]>;
+  getCommandStatsHistory(options: CommandStatsHistoryQueryOptions): Promise<StoredCommandStatsSample[]>;
   pruneOldCommandStatsSamples(cutoffTimestamp: number, connectionId?: string): Promise<number>;
 
   // Latency Stats Sample Methods (INFO latencystats) - connectionId required for writes
@@ -1024,9 +991,7 @@ export interface StoragePort {
     samples: Omit<StoredLatencyStatsSample, 'id' | 'connectionId'>[],
     connectionId: string,
   ): Promise<number>;
-  getLatencyStatsHistory(
-    options: LatencyStatsHistoryQueryOptions,
-  ): Promise<StoredLatencyStatsSample[]>;
+  getLatencyStatsHistory(options: LatencyStatsHistoryQueryOptions): Promise<StoredLatencyStatsSample[]>;
   pruneOldLatencyStatsSamples(cutoffTimestamp: number, connectionId?: string): Promise<number>;
 
   saveReplicationDivergenceWindows(
@@ -1036,10 +1001,7 @@ export interface StoragePort {
   getReplicationDivergenceWindows(
     options: ReplicationDivergenceWindowQueryOptions,
   ): Promise<StoredReplicationDivergenceWindow[]>;
-  pruneOldReplicationDivergenceWindows(
-    cutoffTimestamp: number,
-    connectionId?: string,
-  ): Promise<number>;
+  pruneOldReplicationDivergenceWindows(cutoffTimestamp: number, connectionId?: string): Promise<number>;
 
   // AI Cache/Memory Sample Methods (AI Cache & Memory observability) - connectionId required for writes
   saveAiCacheSamples(

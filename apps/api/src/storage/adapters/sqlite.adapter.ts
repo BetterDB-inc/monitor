@@ -400,14 +400,10 @@ function addKvCacheCoverageColumns(db: Database.Database): void {
 }
 
 function addDivergenceReplicaViewColumns(db: Database.Database): void {
-  const cols = db.prepare(`PRAGMA table_info(replication_divergence_windows)`).all() as {
-    name: string;
-  }[];
+  const cols = db.prepare(`PRAGMA table_info(replication_divergence_windows)`).all() as { name: string }[];
   if (cols.length === 0) return;
   if (!cols.some((c) => c.name === 'replica_gap_bytes')) {
-    db.prepare(
-      `ALTER TABLE replication_divergence_windows ADD COLUMN replica_gap_bytes REAL`,
-    ).run();
+    db.prepare(`ALTER TABLE replication_divergence_windows ADD COLUMN replica_gap_bytes REAL`).run();
   }
   if (!cols.some((c) => c.name === 'replica_view')) {
     db.prepare(`ALTER TABLE replication_divergence_windows ADD COLUMN replica_view TEXT`).run();
@@ -1216,9 +1212,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (!this.db) return;
     const db = this.db;
     for (const { table, index, columns } of LOG_RUN_ID_UNIQUE_INDEXES) {
-      const exists = db
-        .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?`)
-        .get(index);
+      const exists = db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?`).get(index);
       if (exists) continue;
       db.transaction(() => {
         db.exec(
@@ -1235,12 +1229,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (!this.db) return;
     const db = this.db;
 
-    for (const {
-      table,
-      columns,
-      indexes: indexesDdl,
-      uniqueColumns,
-    } of CONNECTION_ID_UNIQUE_REBUILDS) {
+    for (const { table, columns, indexes: indexesDdl, uniqueColumns } of CONNECTION_ID_UNIQUE_REBUILDS) {
       try {
         // PRAGMA statements return an empty result (not an error) for a missing
         // table, so check existence explicitly: a brand-new database has none of
@@ -1259,8 +1248,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
               (c) => c.name,
             ),
           );
-        const isCanonical = (cols: string[]) =>
-          uniqueColumns.every((column) => cols.includes(column));
+        const isCanonical = (cols: string[]) => uniqueColumns.every((column) => cols.includes(column));
         const hasCanonicalUnique = uniqueColumnSets.some(isCanonical);
         const hasStaleUnique = uniqueColumnSets.some((cols) => !isCanonical(cols));
         // Canonical already: exactly the canonical constraint and no leftover
@@ -2169,9 +2157,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
 
   private tableExists(name: string): boolean {
     if (!this.db) return false;
-    return !!this.db
-      .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`)
-      .get(name);
+    return !!this.db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`).get(name);
   }
 
   private ensureActivityActorVia(): void {
@@ -3524,6 +3510,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     return result.changes > 0;
   }
 
+
   async pruneOldAnomalyEvents(cutoffTimestamp: number, connectionId?: string): Promise<number> {
     if (!this.db) throw new Error('Database not initialized');
 
@@ -4534,11 +4521,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     return rows.map((row) => this.mappers.mapCommandLogEntryRow(row));
   }
 
-  async getLatestCommandLogId(
-    type: CommandLogType,
-    connectionId?: string,
-    source?: LogSource,
-  ): Promise<number | null> {
+  async getLatestCommandLogId(type: CommandLogType, connectionId?: string, source?: LogSource): Promise<number | null> {
     if (!this.db) throw new Error('Database not initialized');
 
     const conditions: string[] = [];
@@ -5040,31 +5023,29 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     const db = this.db;
     if (!db) throw new Error('Database not initialized');
     const optIn = write.autoOptIn ? JSON.stringify(write.autoOptIn) : null;
-    return db
-      .transaction((): PlacementModeSaved | null => {
-        const replaced = this.readPlacementPolicy(write.connectionId);
-        if (write.autoOptIn && (replaced?.version ?? 0) !== write.autoOptIn.policyVersion) {
-          return null;
-        }
-        db.prepare(
-          `INSERT INTO placement_policies (connection_id, mode, updated_at, auto_opt_in)
+    return db.transaction((): PlacementModeSaved | null => {
+      const replaced = this.readPlacementPolicy(write.connectionId);
+      if (write.autoOptIn && (replaced?.version ?? 0) !== write.autoOptIn.policyVersion) {
+        return null;
+      }
+      db.prepare(
+        `INSERT INTO placement_policies (connection_id, mode, updated_at, auto_opt_in)
          VALUES (?, ?, ?, ?)
          ON CONFLICT(connection_id) DO UPDATE SET
            mode = excluded.mode,
            updated_at = excluded.updated_at,
            auto_opt_in = CASE WHEN ? THEN excluded.auto_opt_in ELSE auto_opt_in END`,
-        ).run(
-          write.connectionId,
-          write.mode,
-          write.updatedAt,
-          optIn,
-          write.autoOptIn === undefined ? 0 : 1,
-        );
-        const policy = this.readPlacementPolicy(write.connectionId);
-        if (!policy) throw new Error('Placement policy was not saved');
-        return { policy, replacedMode: replaced?.mode ?? null };
-      })
-      .immediate();
+      ).run(
+        write.connectionId,
+        write.mode,
+        write.updatedAt,
+        optIn,
+        write.autoOptIn === undefined ? 0 : 1,
+      );
+      const policy = this.readPlacementPolicy(write.connectionId);
+      if (!policy) throw new Error('Placement policy was not saved');
+      return { policy, replacedMode: replaced?.mode ?? null };
+    }).immediate();
   }
 
   async savePlacementSettings(
@@ -5463,15 +5444,9 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
   ): Promise<{ kind: string; mode: ActionMode; updatedAt: number }[]> {
     if (!this.db) throw new Error('Database not initialized');
     const rows = this.db
-      .prepare(
-        'SELECT kind, mode, updated_at FROM action_modes WHERE connection_id = ? ORDER BY kind',
-      )
+      .prepare('SELECT kind, mode, updated_at FROM action_modes WHERE connection_id = ? ORDER BY kind')
       .all(connectionId) as { kind: string; mode: ActionMode; updated_at: number }[];
-    return rows.map((row) => ({
-      kind: row.kind,
-      mode: row.mode,
-      updatedAt: Number(row.updated_at),
-    }));
+    return rows.map((row) => ({ kind: row.kind, mode: row.mode, updatedAt: Number(row.updated_at) }));
   }
 
   async saveActionMode(
@@ -6471,17 +6446,13 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (!this.db) throw new Error('Database not initialized');
 
     if (connectionId) {
-      return chunkedSqliteDelete(
-        this.db,
-        'replication_divergence_windows',
-        'window_end < ? AND connection_id = ?',
-        [cutoffTimestamp, connectionId],
-      );
+      return chunkedSqliteDelete(this.db, 'replication_divergence_windows', 'window_end < ? AND connection_id = ?', [
+        cutoffTimestamp,
+        connectionId,
+      ]);
     }
 
-    return chunkedSqliteDelete(this.db, 'replication_divergence_windows', 'window_end < ?', [
-      cutoffTimestamp,
-    ]);
+    return chunkedSqliteDelete(this.db, 'replication_divergence_windows', 'window_end < ?', [cutoffTimestamp]);
   }
 
   // AI Cache/Memory Sample Methods
@@ -7330,9 +7301,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     }
     if ('nodeAvailabilityZones' in updates) {
       setClauses.push('node_availability_zones = ?');
-      params.push(
-        updates.nodeAvailabilityZones ? JSON.stringify(updates.nodeAvailabilityZones) : null,
-      );
+      params.push(updates.nodeAvailabilityZones ? JSON.stringify(updates.nodeAvailabilityZones) : null);
     }
 
     if (setClauses.length === 0) return;
