@@ -1529,6 +1529,7 @@ export class PlacementRunner implements SlotMoveFollower {
     const claimed = await this.store.claimPlacementStep(action.id, step.index, {
       jobsBefore: read.jobsBefore,
       sendingAt: this.now(),
+      requireAuto: placementAutoBudget(action),
     });
     if (!claimed) return { status: 'blocked', blockedBy: 'migration_running' };
     let current = this.withStep(entry, claimed);

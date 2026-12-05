@@ -5411,12 +5411,17 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
          SET state = 'sending', jobs_before = $1, sending_at = $2,
            claim_order = (SELECT COALESCE(MAX(claim_order), 0) + 1 FROM placement_steps)
          WHERE action_id = $3 AND step_index = $4 AND state = 'planned'
+           AND (NOT $5::boolean OR NOT EXISTS (
+             SELECT 1 FROM placement_policies p
+             JOIN placement_actions a ON a.connection_id = p.connection_id
+             WHERE a.id = placement_steps.action_id AND p.mode <> 'auto'))
          RETURNING *`,
         [
           claim.jobsBefore === null ? null : JSON.stringify(claim.jobsBefore),
           claim.sendingAt,
           actionId,
           index,
+          claim.requireAuto === true,
         ],
       );
       return result.rowCount === 0

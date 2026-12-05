@@ -548,7 +548,9 @@ export type PlacementStepPatch = Partial<
   Omit<PlacementStep, 'actionId' | 'index' | 'sourceNodeId' | 'targetNodeId'>
 >;
 
-export type PlacementStepClaim = Pick<PlacementStep, 'jobsBefore' | 'sendingAt'>;
+export type PlacementStepClaim = Pick<PlacementStep, 'jobsBefore' | 'sendingAt'> & {
+  requireAuto?: boolean;
+};
 
 export type PlacementStepClaimHeld = Pick<PlacementStep, 'claimOrder' | 'sendingAt'>;
 

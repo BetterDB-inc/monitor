@@ -1135,6 +1135,22 @@ describe.each([
     expect(since.find((each) => each.actionId === 'b1')?.claimOrder).toBe(second?.claimOrder);
   });
 
+  it('claims an Auto step only while its connection is not stored in another mode', async () => {
+    await storage.createPlacementAction(action('a1'), [step('a1', 0), step('a1', 1)]);
+    const auto = { jobsBefore: null, sendingAt: 10, requireAuto: true };
+    await storage.savePlacementMode({ connectionId: 'conn-a', mode: 'auto', updatedAt: 1 });
+
+    const first = await storage.claimPlacementStep('a1', 0, auto);
+    expect(first).toMatchObject({ state: 'sending', sendingAt: 10 });
+    expect(first).not.toHaveProperty('requireAuto');
+    await storage.savePlacementMode({ connectionId: 'conn-a', mode: 'approve', updatedAt: 2 });
+
+    expect(await storage.claimPlacementStep('a1', 1, auto)).toBeNull();
+    expect(
+      await storage.claimPlacementStep('a1', 1, { jobsBefore: null, sendingAt: 11 }),
+    ).toMatchObject({ state: 'sending', sendingAt: 11 });
+  });
+
   it('updates a claimed step only while it holds the claim it was read with', async () => {
     await storage.createPlacementAction(action('a1'), [step('a1', 0)]);
     const first = await storage.claimPlacementStep('a1', 0, { jobsBefore: null, sendingAt: 10 });

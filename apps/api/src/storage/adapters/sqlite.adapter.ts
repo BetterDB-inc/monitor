@@ -5472,6 +5472,10 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
          SET state = 'sending', jobs_before = ?, sending_at = ?,
            claim_order = (SELECT COALESCE(MAX(claim_order), 0) + 1 FROM placement_steps)
          WHERE action_id = ? AND step_index = ? AND state = 'planned'
+           AND (? = 0 OR NOT EXISTS (
+             SELECT 1 FROM placement_policies p
+             JOIN placement_actions a ON a.connection_id = p.connection_id
+             WHERE a.id = placement_steps.action_id AND p.mode <> 'auto'))
          RETURNING *`,
       )
       .get(
@@ -5479,6 +5483,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         claim.sendingAt,
         actionId,
         index,
+        claim.requireAuto ? 1 : 0,
       ) as Record<string, unknown> | undefined;
     return row ? placementFromRow(PLACEMENT_STEP_COLUMNS, row) : null;
   }
