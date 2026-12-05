@@ -633,6 +633,38 @@ describe('PlacementProposer', () => {
       },
     );
 
+    it('holds the shard after its Auto action failed behind more than a page of newer expired proposals', async () => {
+      const t = auto();
+      await t.proposer.proposeFor('seed');
+      const endedAt = START + MINUTE;
+      t.advance(MINUTE);
+      await t.store.transitionPlacementAction('p1', ['approved'], { state: 'failed', endedAt });
+      const failed = (await t.store.getPlacementAction('p1'))!.action;
+      for (let index = 0; index < 150; index += 1) {
+        await t.store.createPlacementAction(
+          {
+            ...failed,
+            id: `expired-${index}`,
+            sourceShardId: `other-${index}`,
+            modeAtCreation: 'approve',
+            state: 'expired',
+            createdAt: endedAt + index + 1,
+            endedAt: endedAt + index + 1,
+          },
+          [],
+        );
+      }
+
+      t.advance(30_000);
+      await t.proposer.proposeFor('seed');
+
+      expect(t.launched.map(({ action }) => action.id)).toEqual(['p1']);
+      expect(t.proposer.autoHoldOf('seed', 'src')).toMatchObject({
+        reason: 'stopped',
+        until: endedAt + 30 * MINUTE,
+      });
+    });
+
     it('says Auto holds a plan while a shard of it warms up, and until when', async () => {
       const t = auto();
       const read = t.triggers.get('t1');

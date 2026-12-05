@@ -532,19 +532,24 @@ export class PlacementProposer {
     seedId: string,
     now: number,
   ): Promise<Map<string, PlacementAction>> {
-    const page = await this.store.listPlacementActions(seedId, {
-      states: AUTO_STOPPED_STATES,
-      endedFrom: now - REJECTED_HOLD_MS,
-      limit: REJECTED_READ,
-    });
     const stopped = new Map<string, PlacementAction>();
-    for (const action of page.items) {
-      if (action.modeAtCreation !== 'auto' || action.kind === 'rollback') continue;
-      const last = stopped.get(action.sourceShardId);
-      if (!last || (action.endedAt ?? 0) > (last.endedAt ?? 0)) {
-        stopped.set(action.sourceShardId, action);
+    let cursor: string | undefined;
+    do {
+      const page = await this.store.listPlacementActions(seedId, {
+        states: AUTO_STOPPED_STATES,
+        endedFrom: now - REJECTED_HOLD_MS,
+        limit: REJECTED_READ,
+        cursor,
+      });
+      for (const action of page.items) {
+        if (action.modeAtCreation !== 'auto' || action.kind === 'rollback') continue;
+        const last = stopped.get(action.sourceShardId);
+        if (!last || (action.endedAt ?? 0) > (last.endedAt ?? 0)) {
+          stopped.set(action.sourceShardId, action);
+        }
       }
-    }
+      cursor = page.nextCursor ?? undefined;
+    } while (cursor !== undefined);
     return stopped;
   }
 
