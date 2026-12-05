@@ -269,7 +269,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   private readonly policyGeneration = new Map<string, number>();
   private readonly supportCache = new Map<
     string,
-    { at: number; support: PlacementSupport; licenceSettled: boolean }
+    { at: number; support: PlacementSupport; licenceSettled: boolean; autoEntitled: boolean }
   >();
   private readonly supportReads = new Map<string, Promise<PlacementSupport>>();
   private readonly nodeCpuReads = new Set<string>();
@@ -488,6 +488,10 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     });
     if (!drop) return policy;
     return (await this.dropAuto(seedId, optIn.at, drop)) ?? this.readPolicy(seedId);
+  }
+
+  private autoEntitled(): boolean {
+    return this.license?.hasFeature(Feature.PLACEMENT_AUTO) === true;
   }
 
   private licenceSettled(): boolean {
@@ -1710,7 +1714,10 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   private freshSupport(seedId: string): PlacementSupport | null {
     const cached = this.supportCache.get(seedId);
     if (!cached || Date.now() - cached.at >= SUPPORT_CACHE_MS) return null;
-    return cached.licenceSettled === this.licenceSettled() ? cached.support : null;
+    return cached.licenceSettled === this.licenceSettled() &&
+      cached.autoEntitled === this.autoEntitled()
+      ? cached.support
+      : null;
   }
 
   private forgetRemovedConnections(): void {
@@ -1759,6 +1766,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
 
   private async judge(seedId: string, readPrimaries: boolean): Promise<PlacementSupport> {
     const licenceSettled = this.licenceSettled();
+    const autoEntitled = this.autoEntitled();
     const config = this.registry.getConfig(seedId);
     const client = this.registry.get(seedId);
     let clusterEnabled: boolean;
@@ -1796,10 +1804,10 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       signIn: this.workspace?.enabled === true,
       cloud: this.workspace?.mode === 'cloud',
       autoFlag: String(this.config.get('BETTERDB_PLACEMENT_AUTO')) === 'true',
-      autoEntitled: this.license?.hasFeature(Feature.PLACEMENT_AUTO) === true,
+      autoEntitled,
     });
     if (readPrimaries && !support.issues.some((issue) => issue.reason === 'not_connected')) {
-      this.supportCache.set(seedId, { at: Date.now(), support, licenceSettled });
+      this.supportCache.set(seedId, { at: Date.now(), support, licenceSettled, autoEntitled });
     }
     return support;
   }

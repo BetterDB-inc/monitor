@@ -1482,6 +1482,18 @@ describe('PlacementService', () => {
       expect(await t.service.getStatus('seed')).toMatchObject({ mode: 'auto', effectiveMode: 'auto' });
     });
 
+    it('runs as Approve on the same monitor as soon as its licence lapses to Pro', async () => {
+      const t = await optedIn();
+      expect(await t.service.getStatus('seed')).toMatchObject({ effectiveMode: 'auto' });
+
+      t.license.hasFeature.mockReturnValue(false);
+
+      expect(await t.service.getStatus('seed')).toMatchObject({
+        mode: 'auto',
+        effectiveMode: 'approve',
+      });
+    });
+
     it('keeps the shared opt-in on a monitor with BETTERDB_PLACEMENT_AUTO off', async () => {
       const t = await optedIn();
       const off = await setup({
