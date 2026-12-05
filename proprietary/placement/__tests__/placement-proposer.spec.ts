@@ -3,7 +3,9 @@ import {
   PLACEMENT_PROPOSAL_ENDED,
   PLACEMENT_PROPOSAL_TTL_MS,
   type PlacementAction,
+  type PlacementBlocker,
   type PlacementMode,
+  type PlacementPolicy,
   type PlacementSettings,
   type PlacementStep,
   type PlacementTriggerRead,
@@ -16,6 +18,7 @@ import type {
 import { hotShardRatio } from '../../anomaly-detection/hot-shard-detector';
 import { PlacementProposer, trimPlan, type PlacementProposalPolicy } from '../placement-proposer';
 import { PlacementRunner } from '../placement-runner';
+import type { PlacementPingBaseline } from '../placement-guard';
 
 const START = Date.UTC(2026, 11, 1, 12, 0);
 const MINUTE = 60_000;
@@ -76,6 +79,7 @@ const over = (state: PlacementTriggerRead['state'] = 'over'): PlacementTriggerRe
   coveredMs: 30 * MINUTE,
   firedAt: state === 'over' ? START - MINUTE : null,
   warmUntil: null,
+  autoWarmUntil: null,
 });
 
 function setup() {
@@ -83,8 +87,13 @@ function setup() {
   let now = START;
   let ids = 0;
   const plans = new Map<string, RebalancePlan[]>([['seed', [plan()]]]);
-  const triggers = new Map<string, PlacementTriggerRead>([['src', over()]]);
+  const triggers = new Map<string, PlacementTriggerRead>([
+    ['src', over()],
+    ['t1', over('under')],
+    ['t2', over('under')],
+  ]);
   const budget = { jobsUsed: 0, bytesUsed: 0 };
+  const budgetReads = { count: 0 };
   const policy: PlacementProposalPolicy = {
     mode: 'approve',
     settings: defaultPlacementSettings(),
@@ -99,6 +108,17 @@ function setup() {
   const churn = { cooldown: 0, noReturn: 0 };
   const churned: Array<RebalancePlan['moves']> = [];
   const proposed: Array<{ action: PlacementAction; steps: PlacementStep[] }> = [];
+  const launched: Array<{ action: PlacementAction; steps: PlacementStep[] }> = [];
+  const recheck: { failure: string | null; plans: RebalancePlan[] } = { failure: null, plans: [] };
+  const autoGate: {
+    blockers: PlacementBlocker[];
+    plans: RebalancePlan[];
+    pingBaseline: PlacementPingBaseline[];
+  } = {
+    blockers: [],
+    plans: [],
+    pingBaseline: [{ nodeId: 'src', shardId: 'src', p50Ms: 1 }],
+  };
   const runner = new PlacementRunner({ store, port: {} as never, now: () => now });
   const proposer = new PlacementProposer({
     monitorId: 'monitor-1',
@@ -113,11 +133,37 @@ function setup() {
       return churn;
     },
     policyOf: async () => policy,
-    budgetOf: async () => budget,
+    budgetOf: async () => {
+      budgetReads.count += 1;
+      return budget;
+    },
     bytesPerKeyOf: async () => bytesPerKey,
     knows: () => true,
     expire: (actionId, message) => runner.expireProposal(actionId, message),
     proposed: (action, steps) => proposed.push({ action, steps }),
+    launch: async (action, steps) => {
+      launched.push({ action, steps });
+    },
+    loadBeforeOf: (_seedId, _policy, pingBaseline) => ({
+      pings: pingBaseline,
+      monitorId: 'monitor-1',
+      nodeCpu: { src: 100_000 },
+    }),
+    recheckOf: async (_seedId, checked) => {
+      recheck.plans.push(checked);
+      return recheck.failure;
+    },
+    autoGateOf: async (_seedId, gated) => {
+      autoGate.plans.push(gated);
+      return {
+        gate: {
+          allowed: autoGate.blockers.length === 0,
+          blockers: autoGate.blockers,
+          warnings: [],
+        },
+        pingBaseline: autoGate.pingBaseline,
+      };
+    },
     now: () => now,
     newId: () => `p${++ids}`,
   });
@@ -128,8 +174,12 @@ function setup() {
     plans,
     triggers,
     budget,
+    budgetReads,
     policy,
     proposed,
+    launched,
+    recheck,
+    autoGate,
     owners,
     noPlans,
     nodes,
@@ -373,6 +423,409 @@ describe('PlacementProposer', () => {
     expect(t.churned.map((moves) => moves.map((each) => each.targetShardId))).toEqual([['t1']]);
   });
 
+  describe('in Auto', () => {
+    const auto = () => {
+      const t = setup();
+      t.setMode('auto');
+      return t;
+    };
+    const stored = async (t: ReturnType<typeof setup>) =>
+      (await t.store.listOpenPlacementActions()).map((action) => [
+        action.id,
+        action.state,
+        (action.plan as RebalancePlan).moves.length,
+      ]);
+
+    it('stores an approved action by the system in Auto, with its load baseline, and launches it', async () => {
+      const t = auto();
+      const inserted: Array<PlacementAction['loadBefore']> = [];
+      const create = t.store.createPlacementActionIfNoneOpen.bind(t.store);
+      jest.spyOn(t.store, 'createPlacementActionIfNoneOpen').mockImplementation(async (...args) => {
+        inserted.push(args[0].loadBefore);
+        return create(...args);
+      });
+      await t.proposer.proposeFor('seed');
+      const read = await t.store.getPlacementAction('p1');
+      expect(read?.action).toMatchObject({
+        state: 'approved',
+        modeAtCreation: 'auto',
+        approvedBy: { source: 'system', userId: 'system:placement' },
+        approvedAt: START,
+        proposedBy: 'monitor-1',
+        policyVersion: 3,
+        sourceShardId: 'src',
+      });
+      expect(inserted).toEqual([
+        {
+          pings: [{ nodeId: 'src', shardId: 'src', p50Ms: 1 }],
+          monitorId: 'monitor-1',
+          nodeCpu: { src: 100_000 },
+        },
+      ]);
+      expect(t.launched.map(({ action, steps }) => [action.id, steps.length])).toEqual([['p1', 2]]);
+      expect(t.autoGate.plans.map((gated) => gated.sourceShardId)).toEqual(['src']);
+      expect(t.proposed).toEqual([]);
+      expect(await t.open()).toEqual([]);
+    });
+
+    it('proposes nothing in Auto while paused', async () => {
+      const t = auto();
+      t.policy.paused = true;
+      await t.proposer.proposeFor('seed');
+      expect(await stored(t)).toEqual([]);
+      expect(t.launched).toEqual([]);
+    });
+
+    it.each(['src', 't1'])(
+      'proposes nothing in Auto while warming up on %s',
+      async (shardId) => {
+        const t = auto();
+        const read = t.triggers.get(shardId);
+        if (!read) throw new Error(`no trigger read for ${shardId}`);
+        t.triggers.set(shardId, { ...read, autoWarmUntil: START + 5 * MINUTE });
+        await t.proposer.proposeFor('seed');
+        expect(await stored(t)).toEqual([]);
+        expect(t.launched).toEqual([]);
+      },
+    );
+
+    it('proposes nothing in Auto while a target has no trigger read', async () => {
+      const t = auto();
+      t.triggers.delete('t2');
+      await t.proposer.proposeFor('seed');
+      expect(await stored(t)).toEqual([]);
+    });
+
+    it.each(['coverage', 'outside_window', 'quarantined'] as const)(
+      'proposes nothing in Auto when the gate with purpose auto blocks: %s',
+      async (kind) => {
+        const t = auto();
+        t.autoGate.blockers = [{ kind, scope: 'cluster', detail: kind }];
+        await t.proposer.proposeFor('seed');
+        expect(await stored(t)).toEqual([]);
+        expect(t.launched).toEqual([]);
+      },
+    );
+
+    it.each([
+      ['migrations', { maxMigrationsPerHour: 3 }],
+      ['bytes', { maxBytesPerHour: 15_000 }],
+    ] as const)("sizes the plan to Auto's halved budget of %s", async (_what, settings) => {
+      const t = auto();
+      t.setSettings(settings);
+      await t.proposer.proposeFor('seed');
+      expect(await stored(t)).toEqual([['p1', 'approved', 1]]);
+    });
+
+    it.each([
+      ['migrations', { maxMigrationsPerHour: 0 }],
+      ['bytes', { maxBytesPerHour: 0 }],
+    ] as const)('starts nothing in Auto when the policy allows 0 %s an hour', async (_what, settings) => {
+      const t = auto();
+      t.setSettings(settings);
+
+      await t.proposer.proposeFor('seed');
+
+      expect(await stored(t)).toEqual([]);
+      expect(t.proposer.autoHoldOf('seed', 'src')?.reason).toBe('no_room');
+    });
+
+    it('starts one Auto action at a time', async () => {
+      const t = auto();
+      t.plans.set('seed', [plan('src'), plan('src2', ['t3', 't4'])]);
+      t.triggers.set('src2', over());
+      t.triggers.set('t3', over('under'));
+      t.triggers.set('t4', over('under'));
+      await t.proposer.proposeFor('seed');
+      t.advance(30_000);
+      await t.proposer.proposeFor('seed');
+      expect(await stored(t)).toEqual([['p1', 'approved', 2]]);
+      expect(t.launched.map(({ action }) => action.id)).toEqual(['p1']);
+    });
+
+    it('starts one Auto action when two monitors on one storage act on the same pass, on nodes their plans do not share', async () => {
+      const t = auto();
+      t.triggers.set('src2', over());
+      t.triggers.set('t3', over('under'));
+      t.triggers.set('t4', over('under'));
+      const otherLaunched: string[] = [];
+      const other = new PlacementProposer({
+        monitorId: 'monitor-2',
+        store: t.store,
+        plansOf: () => [plan('src2', ['t3', 't4'])],
+        triggerOf: (_seedId, shardId) => t.triggers.get(shardId) ?? null,
+        policyOf: async () => t.policy,
+        budgetOf: async () => t.budget,
+        bytesPerKeyOf: async () => 50,
+        knows: () => true,
+        expire: (actionId, message) => t.runner.expireProposal(actionId, message),
+        launch: async (action) => {
+          otherLaunched.push(action.id);
+        },
+        autoGateOf: async () => ({
+          gate: { allowed: true, blockers: [], warnings: [] },
+          pingBaseline: [],
+        }),
+        loadBeforeOf: () => ({ pings: [], monitorId: 'monitor-2' }),
+        recheckOf: async () => null,
+        now: t.clock,
+        newId: () => 'q1',
+      });
+
+      await Promise.all([t.proposer.proposeFor('seed'), other.proposeFor('seed')]);
+
+      expect([...t.launched.map(({ action }) => action.id), ...otherLaunched]).toHaveLength(1);
+      expect(await stored(t)).toHaveLength(1);
+    });
+
+    it.each([
+      ['left Auto', [{ connectionId: 'seed', mode: 'recommend' }]],
+      ['was removed', []],
+    ] as const)('forgets the Auto holds of a cluster that %s', async (_what, listed) => {
+      const t = auto();
+      t.autoGate.blockers = [{ kind: 'coverage', scope: 'cluster', detail: 'coverage' }];
+      await t.proposer.tick([{ connectionId: 'seed', mode: 'auto' } as PlacementPolicy]);
+      expect(t.proposer.autoHoldOf('seed', 'src')).not.toBeNull();
+
+      await t.proposer.tick(listed as unknown as PlacementPolicy[]);
+
+      expect(t.proposer.autoHoldOf('seed', 'src')).toBeNull();
+    });
+
+    it('starts nothing when the fresh topology no longer matches the sized plan', async () => {
+      const t = auto();
+      t.setSettings({ maxMigrationsPerHour: 3 });
+      t.recheck.failure = 'slots_moved';
+
+      await t.proposer.proposeFor('seed');
+
+      expect(t.recheck.plans.map((checked) => checked.moves.length)).toEqual([1]);
+      expect(await stored(t)).toEqual([]);
+      expect(t.launched).toEqual([]);
+      expect(t.proposer.autoHoldOf('seed', 'src')).toMatchObject({
+        reason: 'unavailable',
+        detail: 'This plan cannot run from the monitor (slots_moved).',
+      });
+    });
+
+    it.each(['aborted', 'failed', 'expired'] as const)(
+      'holds the shard for 30 minutes after its Auto action ended %s',
+      async (state) => {
+        const t = auto();
+        await t.proposer.proposeFor('seed');
+        const endedAt = START + MINUTE;
+        t.advance(MINUTE);
+        await t.store.transitionPlacementAction('p1', ['approved'], { state, endedAt });
+
+        t.advance(30_000);
+        await t.proposer.proposeFor('seed');
+
+        expect(t.launched.map(({ action }) => action.id)).toEqual(['p1']);
+        expect(t.proposer.autoHoldOf('seed', 'src')).toMatchObject({
+          reason: 'stopped',
+          detail: `Auto holds src for 30 minutes after its last Auto move ended ${state}.`,
+          until: endedAt + 30 * MINUTE,
+        });
+
+        t.advance(30 * MINUTE);
+        await t.proposer.proposeFor('seed');
+        expect(t.launched.map(({ action }) => action.id)).toEqual(['p1', 'p2']);
+      },
+    );
+
+    it('holds the shard after its Auto action failed behind more than a page of newer expired proposals', async () => {
+      const t = auto();
+      await t.proposer.proposeFor('seed');
+      const endedAt = START + MINUTE;
+      t.advance(MINUTE);
+      await t.store.transitionPlacementAction('p1', ['approved'], { state: 'failed', endedAt });
+      const failed = (await t.store.getPlacementAction('p1'))!.action;
+      for (let index = 0; index < 150; index += 1) {
+        await t.store.createPlacementAction(
+          {
+            ...failed,
+            id: `expired-${index}`,
+            sourceShardId: `other-${index}`,
+            modeAtCreation: 'approve',
+            state: 'expired',
+            createdAt: endedAt + index + 1,
+            endedAt: endedAt + index + 1,
+          },
+          [],
+        );
+      }
+
+      t.advance(30_000);
+      await t.proposer.proposeFor('seed');
+
+      expect(t.launched.map(({ action }) => action.id)).toEqual(['p1']);
+      expect(t.proposer.autoHoldOf('seed', 'src')).toMatchObject({
+        reason: 'stopped',
+        until: endedAt + 30 * MINUTE,
+      });
+    });
+
+    it('says Auto holds a plan while a shard of it warms up, and until when', async () => {
+      const t = auto();
+      const read = t.triggers.get('t1');
+      if (!read) throw new Error('no trigger read for t1');
+      t.triggers.set('t1', { ...read, autoWarmUntil: START + 5 * MINUTE });
+
+      await t.proposer.proposeFor('seed');
+
+      expect(t.proposer.autoHoldOf('seed', 'src')).toEqual({
+        reason: 'warming',
+        detail: 'Auto waits until t1 has been measured for a whole sustainMinutes.',
+        until: START + 5 * MINUTE,
+        at: START,
+      });
+    });
+
+    it('says Auto holds a plan while a shard of it has no trigger read', async () => {
+      const t = auto();
+      t.triggers.delete('t2');
+
+      await t.proposer.proposeFor('seed');
+
+      expect(t.proposer.autoHoldOf('seed', 'src')).toMatchObject({
+        reason: 'warming',
+        detail: 'Auto waits until t2 has been measured for a whole sustainMinutes.',
+        until: null,
+      });
+    });
+
+    it('checks the warm-up of the targets left once the plan is sized to the budget', async () => {
+      const t = auto();
+      t.setSettings({ maxMigrationsPerHour: 3 });
+      const read = t.triggers.get('t2');
+      if (!read) throw new Error('no trigger read for t2');
+      t.triggers.set('t2', { ...read, autoWarmUntil: START + 5 * MINUTE });
+
+      await t.proposer.proposeFor('seed');
+
+      expect(await stored(t)).toEqual([['p1', 'approved', 1]]);
+    });
+
+    it('says Auto holds a plan the gate blocks, with the blockers', async () => {
+      const t = auto();
+      t.autoGate.blockers = [
+        { kind: 'coverage', scope: 'target', nodeId: 't1', detail: 'Node t1 is not collected.' },
+      ];
+
+      await t.proposer.proposeFor('seed');
+
+      expect(t.proposer.autoHoldOf('seed', 'src')).toEqual({
+        reason: 'gate',
+        detail: 'Node t1 is not collected.',
+        until: null,
+        at: START,
+      });
+    });
+
+    it('stops at a cluster-wide blocker and holds every plan of the pass with it', async () => {
+      const t = auto();
+      t.plans.set('seed', [plan('src'), plan('src2', ['t3', 't4'])]);
+      t.triggers.set('src2', over());
+      t.triggers.set('t3', over('under'));
+      t.triggers.set('t4', over('under'));
+      t.autoGate.blockers = [
+        { kind: 'outside_window', scope: 'cluster', detail: 'Outside every maintenance window.' },
+      ];
+
+      await t.proposer.proposeFor('seed');
+
+      expect(t.autoGate.plans.map((gated) => gated.sourceShardId)).toEqual(['src']);
+      expect(t.proposer.autoHoldOf('seed', 'src2')).toMatchObject({
+        reason: 'gate',
+        detail: 'Outside every maintenance window.',
+      });
+    });
+
+    it('reads the hourly budget once per Auto pass', async () => {
+      const t = auto();
+      t.plans.set('seed', [plan('src'), plan('src2', ['t3', 't4'])]);
+      t.triggers.set('src2', over());
+      t.triggers.set('t3', over('under'));
+      t.triggers.set('t4', over('under'));
+      t.autoGate.blockers = [
+        { kind: 'coverage', scope: 'target', nodeId: 't1', detail: 'Node t1 is not collected.' },
+      ];
+
+      await t.proposer.proposeFor('seed');
+
+      expect(t.budgetReads.count).toBe(1);
+    });
+
+    it('says Auto holds a plan while another action of the cluster is open', async () => {
+      const t = auto();
+      await t.proposer.proposeFor('seed');
+      t.plans.set('seed', [plan('src'), plan('src2', ['t3', 't4'])]);
+      t.triggers.set('src2', over());
+      t.triggers.set('t3', over('under'));
+      t.triggers.set('t4', over('under'));
+
+      t.advance(30_000);
+      await t.proposer.proposeFor('seed');
+
+      expect(t.proposer.autoHoldOf('seed', 'src2')).toMatchObject({
+        reason: 'busy',
+        detail: 'Auto starts nothing while another action of the cluster is open.',
+      });
+    });
+
+    it('says Auto holds the other plans of a pass in which it started one', async () => {
+      const t = auto();
+      t.plans.set('seed', [plan('src'), plan('src2', ['t3', 't4'])]);
+      t.triggers.set('src2', over());
+      t.triggers.set('t3', over('under'));
+      t.triggers.set('t4', over('under'));
+
+      await t.proposer.proposeFor('seed');
+
+      expect(t.proposer.autoHoldOf('seed', 'src')).toBeNull();
+      expect(t.proposer.autoHoldOf('seed', 'src2')).toMatchObject({ reason: 'busy' });
+    });
+
+    it.each([
+      ['no budget is left', 'no_room'],
+      ['the shards moved slots lately', 'churn'],
+    ] as const)('says Auto holds a plan when %s', async (_when, reason) => {
+      const t = auto();
+      if (reason === 'no_room') t.budget.jobsUsed = 4;
+      else t.churn.cooldown = 1;
+
+      await t.proposer.proposeFor('seed');
+
+      expect(t.proposer.autoHoldOf('seed', 'src')).toMatchObject({ reason });
+    });
+
+    it('forgets the Auto holds of a cluster that left Auto', async () => {
+      const t = auto();
+      t.autoGate.blockers = [{ kind: 'coverage', scope: 'cluster', detail: 'Not collected.' }];
+      await t.proposer.proposeFor('seed');
+      t.setMode('approve');
+
+      t.advance(30_000);
+      await t.proposer.proposeFor('seed');
+
+      expect(t.proposer.autoHoldOf('seed', 'src')).toBeNull();
+    });
+
+    it('runs from tick for a cluster stored in Auto and expires its Approve proposals', async () => {
+      const t = setup();
+      await t.store.savePlacementMode({ connectionId: 'seed', mode: 'approve', updatedAt: START });
+      await t.proposer.tick();
+      expect((await t.open()).map((action) => action.id)).toEqual(['p1']);
+      t.setMode('auto');
+      await t.store.savePlacementMode({ connectionId: 'seed', mode: 'auto', updatedAt: START });
+      t.advance(30_000);
+      await t.proposer.tick();
+      expect((await t.store.getPlacementAction('p1'))?.action.state).toBe('expired');
+      expect(await stored(t)).toEqual([['p2', 'approved', 2]]);
+      expect(t.launched.map(({ action }) => action.id)).toEqual(['p2']);
+    });
+  });
+
   it('proposes nothing while slot moves are paused', async () => {
     const t = setup();
     t.policy.paused = true;
@@ -491,6 +944,38 @@ describe('PlacementProposer', () => {
       await t.proposer.tick();
 
       expect((await t.open()).map((action) => action.id)).toEqual(['p1']);
+    });
+
+    it('lets Auto take over once Auto runs again', async () => {
+      const t = setup();
+      await storeAuto(t);
+      t.setMode('approve');
+      await t.proposer.tick();
+
+      t.setMode('auto');
+      t.advance(30_000);
+      await t.proposer.tick();
+
+      expect((await t.store.getPlacementAction('p1'))?.action.state).toBe('expired');
+      expect(t.launched.map(({ action }) => [action.id, action.modeAtCreation])).toEqual([
+        ['p2', 'auto'],
+      ]);
+    });
+
+    it('launches no Auto move for a hot shard whose fallback proposal is still open', async () => {
+      const t = setup();
+      await storeAuto(t);
+      t.setMode('approve');
+      await t.proposer.tick();
+      jest.spyOn(t.runner, 'expireProposal').mockResolvedValue(null);
+
+      t.setMode('auto');
+      t.advance(30_000);
+      await t.proposer.tick();
+
+      expect((await t.store.getPlacementAction('p1'))?.action.state).toBe('proposed');
+      expect(t.launched).toEqual([]);
+      expect(t.proposer.autoHoldOf('seed', 'src')?.reason).toBe('busy');
     });
 
     it('expires its proposals as having left Approve once Auto runs again', async () => {

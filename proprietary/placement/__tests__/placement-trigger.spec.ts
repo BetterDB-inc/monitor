@@ -57,6 +57,39 @@ function configured(settings: TriggerSettings = DEFAULT_PLACEMENT_SETTINGS): Pla
 }
 
 describe('PlacementTriggers', () => {
+  it('warms an empty primary up like any shard, under the line and out of the median', () => {
+    const triggers = configured({
+      ...DEFAULT_PLACEMENT_SETTINGS,
+      triggerRatio: 2,
+      maxCpuShare: null,
+    });
+    const rates: Record<string, number> = { a: 300_000, b: 100_000, c: 180_000 };
+    let now = 0;
+    for (let timestamp = 0; timestamp <= 30 * MINUTE; timestamp += 15_000) {
+      const sample = sampleAt(timestamp, { ratio: 3 });
+      for (const shard of sample.shards) shard.sustainCpuUsecPerSecond = rates[shard.nodeId];
+      sample.shards.push({
+        ...sample.shards[1],
+        nodeId: 'empty',
+        address: 'empty:7000',
+        slotCount: 0,
+        measuredSlots: 0,
+        sustainCpuUsecPerSecond: 0,
+      });
+      triggers.observe('seed', sample, STALE_MS);
+      now = timestamp;
+    }
+
+    expect(triggers.read('seed', 'empty', now, STALE_MS)).toMatchObject({
+      state: 'under',
+      firedAt: null,
+      warmUntil: null,
+      autoWarmUntil: null,
+    });
+    expect(triggers.read('seed', 'a', now, STALE_MS)).toMatchObject({ state: 'under' });
+    expect(triggers.read('seed', 'b', now, STALE_MS)).toMatchObject({ state: 'under' });
+  });
+
   it.each([5, 15])('reads 30 minutes at 3x the median as over with %i s samples', (step) => {
     const triggers = configured();
     const now = feed(triggers, 0, 30, step, () => ({ ratio: 3 }));
@@ -67,6 +100,7 @@ describe('PlacementTriggers', () => {
       coveredMs: 30 * MINUTE,
       firedAt: 24 * MINUTE,
       warmUntil: null,
+      autoWarmUntil: null,
     });
     expect(triggers.read('seed', 'b', now, STALE_MS)).toMatchObject({
       state: 'under',
@@ -108,6 +142,72 @@ describe('PlacementTriggers', () => {
       coveredMs: 0,
       firedAt: null,
       warmUntil: null,
+      autoWarmUntil: null,
+    });
+  });
+
+  it('reports Auto warm until the full sustain window is covered since the last reset', () => {
+    const triggers = configured();
+    const now = feed(triggers, 0, 25, 5, () => ({ ratio: 3 }));
+
+    expect(triggers.read('seed', 'a', now, STALE_MS)).toMatchObject({
+      state: 'over',
+      warmUntil: null,
+      autoWarmUntil: 30 * MINUTE,
+    });
+    const later = feed(triggers, 25 + 5 / 60, 30, 5, () => ({ ratio: 3 }));
+    expect(triggers.read('seed', 'a', later, STALE_MS).autoWarmUntil).toBeNull();
+  });
+
+  it('keeps Auto warming up past its time until a sample records the rest', () => {
+    const triggers = configured();
+    feed(triggers, 0, 30, 5, (minute) => (minute < 29.9 ? { ratio: 3 } : null));
+
+    expect(triggers.read('seed', 'a', 30 * MINUTE - 11_000, STALE_MS).autoWarmUntil).toBe(
+      30 * MINUTE,
+    );
+    const now = 30 * MINUTE + 1_000;
+    expect(triggers.read('seed', 'a', now, STALE_MS)).toMatchObject({
+      state: 'over',
+      autoWarmUntil: now + 10_000,
+    });
+    triggers.observe('seed', sampleAt(30 * MINUTE + 5_000, { ratio: 3 }), STALE_MS);
+    expect(triggers.read('seed', 'a', 30 * MINUTE + 5_000, STALE_MS).autoWarmUntil).toBeNull();
+  });
+
+  it('keeps Auto warming up past its deadline while the last sample was settling', () => {
+    const triggers = configured();
+    feed(triggers, 0, 30 - 5 / 60, 5, () => ({ ratio: 3 }));
+    triggers.observe('seed', sampleAt(30 * MINUTE, { ratio: 3, settling: true }), STALE_MS);
+
+    const now = 30 * MINUTE + 6_000;
+    expect(triggers.read('seed', 'a', now, STALE_MS).autoWarmUntil).toBe(now + 5_000);
+  });
+
+  it('keeps Auto warming up until a whole sustain window was measured, not only passed', () => {
+    const triggers = configured();
+    const now = feed(triggers, 0, 30, 5, (minute) =>
+      minute <= 6 ? { ratio: 1, settling: true } : { ratio: 3 },
+    );
+
+    expect(triggers.read('seed', 'a', now, STALE_MS)).toMatchObject({
+      state: 'over',
+      autoWarmUntil: 36 * MINUTE,
+    });
+  });
+
+  it("restarts Auto's warm-up when a slot's counters go back", () => {
+    const triggers = configured();
+    feed(triggers, 0, 30, 5, () => ({ ratio: 3 }));
+    const resetAt = 30 * MINUTE + 5_000;
+    const now = feed(triggers, resetAt / MINUTE, 60, 5, (minute) => ({
+      ratio: 3,
+      reset: minute * MINUTE === resetAt,
+    }));
+
+    expect(triggers.read('seed', 'a', now, STALE_MS)).toMatchObject({
+      state: 'over',
+      autoWarmUntil: resetAt + 30 * MINUTE,
     });
   });
 

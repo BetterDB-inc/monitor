@@ -24,6 +24,7 @@ interface Bucket {
 
 interface ShardTrack {
   buckets: Bucket[];
+  measuredMs: number;
   lastAt: number;
   firedAt: number | null;
   read: PlacementTriggerRead;
@@ -40,6 +41,7 @@ const NO_HISTORY: PlacementTriggerRead = {
   coveredMs: 0,
   firedAt: null,
   warmUntil: null,
+  autoWarmUntil: null,
 };
 
 function sameSettings(a: TriggerSettings, b: TriggerSettings): boolean {
@@ -139,26 +141,44 @@ export class PlacementTriggers {
     const sustainMs = settings.sustainMinutes * 60_000;
     const windowStart = sample.timestamp - sustainMs;
     const present = new Set<string>();
-    for (const shard of owning) {
+    for (const shard of sample.shards) {
       present.add(shard.nodeId);
       let shardTrack = shards.get(shard.nodeId);
       if (shard.sustainReset) shardTrack = undefined;
       if (shardTrack && sample.timestamp <= shardTrack.lastAt) continue;
       if (!shardTrack) {
-        shardTrack = { buckets: [], lastAt: sample.timestamp, firedAt: null, read: NO_HISTORY };
+        shardTrack = {
+          buckets: [],
+          measuredMs: 0,
+          lastAt: sample.timestamp,
+          firedAt: null,
+          read: NO_HISTORY,
+        };
         shards.set(shard.nodeId, shardTrack);
       }
       const weight = Math.min(sample.timestamp - shardTrack.lastAt, staleMs);
       if (sample.timestamp - shardTrack.lastAt > staleMs) shardTrack.firedAt = null;
       if (!sample.settling && weight > 0) {
-        const over = isOver(shard, owning, sustainMedian, sustainTotal, settings);
+        const over =
+          shard.slotCount > 0 && isOver(shard, owning, sustainMedian, sustainTotal, settings);
         addSpan(shardTrack.buckets, sample.timestamp - weight, sample.timestamp, over);
+        shardTrack.measuredMs += weight;
       }
       shardTrack.lastAt = sample.timestamp;
       prune(shardTrack.buckets, windowStart);
       const read = evaluate(shardTrack.buckets, settings, sample.timestamp);
       shardTrack.firedAt = read.state === 'over' ? (shardTrack.firedAt ?? sample.timestamp) : null;
-      shardTrack.read = { ...read, firedAt: shardTrack.firedAt };
+      const autoWarmAt = sample.timestamp + Math.max(0, sustainMs - shardTrack.measuredMs);
+      shardTrack.read = {
+        ...read,
+        firedAt: shardTrack.firedAt,
+        autoWarmUntil:
+          read.warmUntil !== null
+            ? Math.max(read.warmUntil, autoWarmAt)
+            : autoWarmAt > sample.timestamp
+              ? autoWarmAt
+              : null,
+      };
     }
     for (const [shardId, shardTrack] of [...shards]) {
       if (!present.has(shardId) && sample.timestamp - shardTrack.lastAt > sustainMs) {
@@ -168,12 +188,22 @@ export class PlacementTriggers {
   }
 
   read(seedId: string, shardId: string, now: number, staleMs: number): PlacementTriggerRead {
-    const shardTrack = this.tracks.get(seedId)?.shards.get(shardId);
-    if (!shardTrack) return NO_HISTORY;
+    const track = this.tracks.get(seedId);
+    const shardTrack = track?.shards.get(shardId);
+    if (!track || !shardTrack) return NO_HISTORY;
     if (now - shardTrack.lastAt > staleMs) {
-      return { ...shardTrack.read, state: 'short_history', firedAt: null, warmUntil: null };
+      return {
+        ...shardTrack.read,
+        state: 'short_history',
+        firedAt: null,
+        warmUntil: null,
+        autoWarmUntil: null,
+      };
     }
-    return shardTrack.read;
+    const { autoWarmUntil } = shardTrack.read;
+    if (autoWarmUntil === null || autoWarmUntil > now) return shardTrack.read;
+    const leftMs = track.settings.sustainMinutes * 60_000 - shardTrack.measuredMs;
+    return { ...shardTrack.read, autoWarmUntil: leftMs > 0 ? now + leftMs : null };
   }
 
   reset(seedId: string): void {

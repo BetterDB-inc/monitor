@@ -401,6 +401,41 @@ describe.each([
     });
   });
 
+  it('drops Auto only at the settings version the drop names', async () => {
+    const optIn = { userId: 'u1', email: null, at: 2_000, policyVersion: 0, host: 'h', port: 1 };
+    const drop = { reason: 'policy_loosened' as const, detail: 'Looser.', at: 4_000 };
+    await storage.savePlacementMode({
+      connectionId: 'conn-a',
+      mode: 'auto',
+      updatedAt: 2_000,
+      autoOptIn: optIn,
+    });
+    await storage.savePlacementSettings(
+      { connectionId: 'conn-a', settings: tighter, updatedAt: 3_000, modeIfNew: 'auto' },
+      0,
+    );
+
+    expect(
+      await storage.dropPlacementAuto({
+        connectionId: 'conn-a',
+        optInAt: 2_000,
+        version: 0,
+        drop,
+        updatedAt: 4_000,
+      }),
+    ).toBeNull();
+    expect(await storage.getPlacementPolicy('conn-a')).toMatchObject({ mode: 'auto', version: 1 });
+    expect(
+      await storage.dropPlacementAuto({
+        connectionId: 'conn-a',
+        optInAt: 2_000,
+        version: 1,
+        drop,
+        updatedAt: 4_000,
+      }),
+    ).toMatchObject({ mode: 'approve', version: 1, autoDrop: drop });
+  });
+
   it('keeps the last drop across settings and pause saves, and clears it when a mode is picked', async () => {
     const optIn = { userId: 'u1', email: null, at: 2_000, policyVersion: 0, host: 'h', port: 1 };
     const drop = { reason: 'unsupported' as const, detail: 'Moved.', at: 3_000 };
@@ -433,6 +468,33 @@ describe.each([
       autoOptIn: null,
     });
     expect((await storage.getPlacementPolicy('conn-a'))?.autoDrop).toBeUndefined();
+  });
+
+  it('pauses Auto only while the stored mode is Auto and nothing paused it yet', async () => {
+    const optIn = { userId: 'u1', email: null, at: 2_000, policyVersion: 0, host: 'h', port: 1 };
+    await storage.savePlacementMode({ connectionId: 'conn-a', mode: 'approve', updatedAt: 1_000 });
+
+    expect(
+      await storage.pausePlacementAuto({ connectionId: 'conn-a', pausedAt: 1_500, updatedAt: 1_500 }),
+    ).toBeNull();
+    expect(
+      await storage.pausePlacementAuto({ connectionId: 'conn-b', pausedAt: 1_500, updatedAt: 1_500 }),
+    ).toBeNull();
+    expect(await storage.getPlacementPolicy('conn-b')).toBeNull();
+
+    await storage.savePlacementMode({
+      connectionId: 'conn-a',
+      mode: 'auto',
+      updatedAt: 2_000,
+      autoOptIn: optIn,
+    });
+    expect(
+      await storage.pausePlacementAuto({ connectionId: 'conn-a', pausedAt: 3_000, updatedAt: 3_000 }),
+    ).toEqual({ ...stored('conn-a', 'auto', 3_000), pausedAt: 3_000, autoOptIn: optIn });
+    expect(
+      await storage.pausePlacementAuto({ connectionId: 'conn-a', pausedAt: 4_000, updatedAt: 4_000 }),
+    ).toBeNull();
+    expect((await storage.getPlacementPolicy('conn-a'))?.pausedAt).toBe(3_000);
   });
 
   it('keeps the first pause time and names the pause each save replaced', async () => {
@@ -943,6 +1005,30 @@ const postgresReachable = adapters.some(([name]) => name === 'PostgresAdapter');
     await adapter.close();
   });
 
+  it('pauses Auto for only one of two pauses made at once, and not after a mode change', async () => {
+    const adapter = await open();
+    const optIn = { userId: 'u1', email: null, at: 1, policyVersion: 0, host: 'h', port: 1 };
+    await adapter.savePlacementMode({
+      connectionId: 'auto-pause-race',
+      mode: 'auto',
+      updatedAt: 1,
+      autoOptIn: optIn,
+    });
+    const pauses = await Promise.all(
+      [2, 3, 4, 5].map((at) =>
+        adapter.pausePlacementAuto({ connectionId: 'auto-pause-race', pausedAt: at, updatedAt: at }),
+      ),
+    );
+    expect(pauses.filter((saved) => saved !== null)).toHaveLength(1);
+
+    await adapter.savePlacementMode({ connectionId: 'auto-left', mode: 'approve', updatedAt: 1 });
+    expect(
+      await adapter.pausePlacementAuto({ connectionId: 'auto-left', pausedAt: 2, updatedAt: 2 }),
+    ).toBeNull();
+    expect((await adapter.getPlacementPolicy('auto-left'))?.pausedAt).toBeUndefined();
+    await adapter.close();
+  });
+
   it('stores a pause on the policy row and keeps it across mode saves', async () => {
     const adapter = await open();
     await adapter.savePlacementSettings(
@@ -1066,6 +1152,42 @@ const postgresReachable = adapters.some(([name]) => name === 'PostgresAdapter');
       autoOptIn: null,
     });
     expect((await adapter.getPlacementPolicy('drop-c'))?.autoDrop).toBeUndefined();
+    await adapter.close();
+  });
+
+  it('drops Auto only at the settings version the drop names', async () => {
+    const adapter = await open();
+    const optIn = { userId: 'u1', email: null, at: 2, policyVersion: 0, host: 'h', port: 1 };
+    const drop = { reason: 'policy_loosened' as const, detail: 'Looser.', at: 4 };
+    await adapter.savePlacementMode({
+      connectionId: 'drop-v',
+      mode: 'auto',
+      updatedAt: 2,
+      autoOptIn: optIn,
+    });
+    await adapter.savePlacementSettings(
+      { connectionId: 'drop-v', settings: tighter, updatedAt: 3, modeIfNew: 'auto' },
+      0,
+    );
+
+    expect(
+      await adapter.dropPlacementAuto({
+        connectionId: 'drop-v',
+        optInAt: 2,
+        version: 0,
+        drop,
+        updatedAt: 4,
+      }),
+    ).toBeNull();
+    expect(
+      await adapter.dropPlacementAuto({
+        connectionId: 'drop-v',
+        optInAt: 2,
+        version: 1,
+        drop,
+        updatedAt: 4,
+      }),
+    ).toMatchObject({ mode: 'approve', version: 1, autoDrop: drop });
     await adapter.close();
   });
 });

@@ -104,6 +104,7 @@ import type {
   PlacementSettingsWrite,
   PlacementPauseSaved,
   PlacementPauseWrite,
+  PlacementAutoPauseWrite,
   KvCacheEngineSample,
   KvCacheFootprintSnapshot,
   KvCacheModelFootprint,
@@ -176,6 +177,7 @@ import {
   CaptureTriggerPatch,
   CaptureTriggerStatus,
   PlacementActionExpect,
+  PlacementCreateOptions,
   PlacementRollbackLink,
 } from '../../common/interfaces/storage-port.interface';
 import type {
@@ -5122,6 +5124,19 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     }).immediate();
   }
 
+  async pausePlacementAuto(write: PlacementAutoPauseWrite): Promise<PlacementPolicy | null> {
+    if (!this.db) throw new Error('Database not initialized');
+    const row = this.db
+      .prepare(
+        `UPDATE placement_policies
+         SET paused_at = ?, updated_at = ?
+         WHERE connection_id = ? AND mode = 'auto' AND paused_at IS NULL
+         RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop`,
+      )
+      .get(write.pausedAt, write.updatedAt, write.connectionId) as PlacementPolicyRow | undefined;
+    return row ? this.placementPolicyOfRow(row) : null;
+  }
+
   async dropPlacementAuto(write: PlacementAutoDropWrite): Promise<PlacementPolicy | null> {
     if (!this.db) throw new Error('Database not initialized');
     const row = this.db
@@ -5129,9 +5144,17 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         `UPDATE placement_policies
          SET mode = 'approve', auto_opt_in = NULL, auto_drop = ?, updated_at = ?
          WHERE connection_id = ? AND mode = 'auto' AND json_extract(auto_opt_in, '$.at') = ?
+           AND (? IS NULL OR version = ?)
          RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop`,
       )
-      .get(JSON.stringify(write.drop), write.updatedAt, write.connectionId, write.optInAt) as
+      .get(
+        JSON.stringify(write.drop),
+        write.updatedAt,
+        write.connectionId,
+        write.optInAt,
+        write.version ?? null,
+        write.version ?? null,
+      ) as
       | PlacementPolicyRow
       | undefined;
     return row ? this.placementPolicyOfRow(row) : null;
@@ -5151,6 +5174,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
   async createPlacementActionIfNoneOpen(
     action: PlacementAction,
     steps: PlacementStep[],
+    options: PlacementCreateOptions = {},
   ): Promise<PlacementAction | null> {
     const db = this.db;
     if (!db) throw new Error('Database not initialized');
@@ -5161,11 +5185,18 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         const taken = db
           .prepare(
             `SELECT 1 FROM placement_actions
-           WHERE connection_id = ? AND source_shard_id = ?
+           WHERE connection_id = ?
              AND state IN (${PLACEMENT_OPEN_STATES.map(() => '?').join(', ')})
+             AND (source_shard_id = ?
+               OR (? = 1 AND state <> 'proposed'))
            LIMIT 1`,
           )
-          .get(action.connectionId, action.sourceShardId, ...PLACEMENT_OPEN_STATES);
+          .get(
+            action.connectionId,
+            ...PLACEMENT_OPEN_STATES,
+            action.sourceShardId,
+            options.aloneOnConnection === true ? 1 : 0,
+          );
         return taken ? null : insertPlacementAction(db, stored, steps);
       })
       .immediate();
@@ -5244,6 +5275,10 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       where.push('verified_at >= ?');
       args.push(params.verifiedFrom);
     }
+    if (params.endedFrom !== undefined) {
+      where.push('ended_at >= ?');
+      args.push(params.endedFrom);
+    }
     if (params.openOrEndedFrom !== undefined) {
       where.push('(ended_at IS NULL OR ended_at >= ?)');
       args.push(params.openOrEndedFrom);
@@ -5317,6 +5352,16 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (expect.rolledBackBy !== undefined) {
       where.push('rolled_back_by IS ?');
       whereParams.push(expect.rolledBackBy);
+    }
+    if (patch.state === 'approved') {
+      const running = PLACEMENT_OPEN_STATES.filter((state) => state !== 'proposed');
+      where.push(
+        `NOT EXISTS (SELECT 1 FROM placement_actions other
+          WHERE other.connection_id = placement_actions.connection_id
+            AND other.id <> placement_actions.id AND other.mode_at_creation = 'auto'
+            AND other.state IN (${running.map(() => '?').join(', ')}))`,
+      );
+      whereParams.push(...running);
     }
     try {
       return db.transaction(() => {
@@ -5427,6 +5472,10 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
          SET state = 'sending', jobs_before = ?, sending_at = ?,
            claim_order = (SELECT COALESCE(MAX(claim_order), 0) + 1 FROM placement_steps)
          WHERE action_id = ? AND step_index = ? AND state = 'planned'
+           AND (? = 0 OR NOT EXISTS (
+             SELECT 1 FROM placement_policies p
+             JOIN placement_actions a ON a.connection_id = p.connection_id
+             WHERE a.id = placement_steps.action_id AND p.mode <> 'auto'))
          RETURNING *`,
       )
       .get(
@@ -5434,6 +5483,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         claim.sendingAt,
         actionId,
         index,
+        claim.requireAuto ? 1 : 0,
       ) as Record<string, unknown> | undefined;
     return row ? placementFromRow(PLACEMENT_STEP_COLUMNS, row) : null;
   }

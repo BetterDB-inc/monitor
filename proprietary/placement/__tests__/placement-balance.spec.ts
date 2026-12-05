@@ -94,13 +94,21 @@ describe('placementBalance', () => {
       DEFAULT_PLACEMENT_SETTINGS,
       (shardId) =>
         shardId === 'b'
-          ? { state: 'over', overShare: 1, coveredMs: 1_800_000, firedAt: 40, warmUntil: null }
+          ? {
+              state: 'over',
+              overShare: 1,
+              coveredMs: 1_800_000,
+              firedAt: 40,
+              warmUntil: null,
+              autoWarmUntil: 120,
+            }
           : {
               state: 'short_history',
               overShare: 0,
               coveredMs: 60_000,
               firedAt: null,
               warmUntil: 99,
+              autoWarmUntil: 150,
             },
     );
     const row = (id: string) => balance?.shards.find((each) => each.shardId === id);
@@ -111,13 +119,20 @@ describe('placementBalance', () => {
       baselineRatio: 1.5,
       trigger: 'over',
       warmUntil: null,
+      autoWarmUntil: 120,
     });
-    expect(row('a')).toMatchObject({ sustainRatio: 1, trigger: 'short_history', warmUntil: 99 });
+    expect(row('a')).toMatchObject({
+      sustainRatio: 1,
+      trigger: 'short_history',
+      warmUntil: 99,
+      autoWarmUntil: 150,
+    });
     expect(row('d')).toMatchObject({
       sustainRatio: null,
       baselineRatio: null,
       trigger: 'short_history',
       warmUntil: null,
+      autoWarmUntil: null,
     });
   });
 

@@ -101,6 +101,7 @@ import type {
   PlacementSettingsWrite,
   PlacementPauseSaved,
   PlacementPauseWrite,
+  PlacementAutoPauseWrite,
   KvCacheEngineSample,
   KvCacheFootprintSnapshot,
   KvCacheModelFootprint,
@@ -172,6 +173,7 @@ import {
   ScheduledCaptureQueryOptions,
   ScheduledCapturePatch,
   PlacementActionExpect,
+  PlacementCreateOptions,
   PlacementRollbackLink,
 } from '../../common/interfaces/storage-port.interface';
 import type {
@@ -5055,14 +5057,34 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     });
   }
 
+  async pausePlacementAuto(write: PlacementAutoPauseWrite): Promise<PlacementPolicy | null> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      `UPDATE placement_policies
+       SET paused_at = $1, updated_at = $2
+       WHERE connection_id = $3 AND mode = 'auto' AND paused_at IS NULL
+       RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop`,
+      [write.pausedAt, write.updatedAt, write.connectionId],
+    );
+    const row = result.rows[0];
+    return row ? this.placementPolicyFromRow(row) : null;
+  }
+
   async dropPlacementAuto(write: PlacementAutoDropWrite): Promise<PlacementPolicy | null> {
     if (!this.pool) throw new Error('Database not initialized');
     const result = await this.pool.query(
       `UPDATE placement_policies
        SET mode = 'approve', auto_opt_in = NULL, auto_drop = $1, updated_at = $2
        WHERE connection_id = $3 AND mode = 'auto' AND auto_opt_in::jsonb->>'at' = $4::text
+         AND ($5::integer IS NULL OR version = $5::integer)
        RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop`,
-      [JSON.stringify(write.drop), write.updatedAt, write.connectionId, String(write.optInAt)],
+      [
+        JSON.stringify(write.drop),
+        write.updatedAt,
+        write.connectionId,
+        String(write.optInAt),
+        write.version ?? null,
+      ],
     );
     const row = result.rows[0];
     return row ? this.placementPolicyFromRow(row) : null;
@@ -5074,25 +5096,35 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
   ): Promise<PlacementAction> {
     assertPlacementSteps(action, steps);
     const stored = placementActionToCreate(action, Date.now());
-    return this.inTransaction((client) => insertPlacementAction(client, stored, steps));
+    return this.inTransaction(async (client) => {
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext('betterdb.placement-auto:' || current_schema() || ':' || $1))`,
+        [action.connectionId],
+      );
+      return insertPlacementAction(client, stored, steps);
+    });
   }
 
   async createPlacementActionIfNoneOpen(
     action: PlacementAction,
     steps: PlacementStep[],
+    options: PlacementCreateOptions = {},
   ): Promise<PlacementAction | null> {
     assertPlacementSteps(action, steps);
     const stored = placementActionToCreate(action, Date.now());
+    const alone = options.aloneOnConnection === true;
     return this.inTransaction(async (client) => {
       await client.query(
-        `SELECT pg_advisory_xact_lock(hashtext('betterdb.placement-proposal:' || current_schema() || ':' || $1 || ':' || $2))`,
-        [action.connectionId, action.sourceShardId],
+        `SELECT pg_advisory_xact_lock(hashtext('betterdb.placement-auto:' || current_schema() || ':' || $1))`,
+        [action.connectionId],
       );
       const taken = await client.query(
         `SELECT 1 FROM placement_actions
-         WHERE connection_id = $1 AND source_shard_id = $2 AND state = ANY($3)
+         WHERE connection_id = $1 AND state = ANY($3)
+           AND (source_shard_id = $2
+             OR ($4 AND state <> 'proposed'))
          LIMIT 1`,
-        [action.connectionId, action.sourceShardId, [...PLACEMENT_OPEN_STATES]],
+        [action.connectionId, action.sourceShardId, [...PLACEMENT_OPEN_STATES], alone],
       );
       return taken.rowCount === 0 ? insertPlacementAction(client, stored, steps) : null;
     });
@@ -5111,6 +5143,10 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (link.from.length === 0) return null;
     const stored = placementActionToCreate(rollback, Date.now());
     return this.inTransaction(async (client) => {
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext('betterdb.placement-auto:' || current_schema() || ':' || $1))`,
+        [rollback.connectionId],
+      );
       const linked = await client.query(
         `UPDATE placement_actions SET rolled_back_by = $1
          WHERE id = $2 AND state = ANY($3::text[])
@@ -5166,6 +5202,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (params.verifiedFrom !== undefined) {
       where.push(`verified_at >= ${arg(params.verifiedFrom)}`);
     }
+    if (params.endedFrom !== undefined) where.push(`ended_at >= ${arg(params.endedFrom)}`);
     if (params.openOrEndedFrom !== undefined) {
       where.push(`(ended_at IS NULL OR ended_at >= ${arg(params.openOrEndedFrom)})`);
     }
@@ -5230,8 +5267,25 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       whereParams.push(expect.rolledBackBy);
       where.push(`rolled_back_by IS NOT DISTINCT FROM $${params.length + whereParams.length}`);
     }
+    const approving = patch.state === 'approved';
+    if (approving) {
+      whereParams.push(PLACEMENT_OPEN_STATES.filter((state) => state !== 'proposed'));
+      where.push(
+        `NOT EXISTS (SELECT 1 FROM placement_actions other
+          WHERE other.connection_id = placement_actions.connection_id
+            AND other.id <> placement_actions.id AND other.mode_at_creation = 'auto'
+            AND other.state = ANY($${params.length + whereParams.length}::text[]))`,
+      );
+    }
     try {
       return await this.inTransaction(async (client) => {
+        if (approving) {
+          await client.query(
+            `SELECT pg_advisory_xact_lock(hashtext('betterdb.placement-auto:' || current_schema() || ':' || connection_id))
+             FROM placement_actions WHERE id = $1`,
+            [id],
+          );
+        }
         const result = await client.query(
           `UPDATE placement_actions SET ${assignments.join(', ')}
            WHERE ${where.join(' AND ')}
@@ -5357,12 +5411,17 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
          SET state = 'sending', jobs_before = $1, sending_at = $2,
            claim_order = (SELECT COALESCE(MAX(claim_order), 0) + 1 FROM placement_steps)
          WHERE action_id = $3 AND step_index = $4 AND state = 'planned'
+           AND (NOT $5::boolean OR NOT EXISTS (
+             SELECT 1 FROM placement_policies p
+             JOIN placement_actions a ON a.connection_id = p.connection_id
+             WHERE a.id = placement_steps.action_id AND p.mode <> 'auto'))
          RETURNING *`,
         [
           claim.jobsBefore === null ? null : JSON.stringify(claim.jobsBefore),
           claim.sendingAt,
           actionId,
           index,
+          claim.requireAuto === true,
         ],
       );
       return result.rowCount === 0

@@ -108,6 +108,7 @@ export interface PlacementAutoDrop {
 export interface PlacementAutoDropWrite {
   connectionId: string;
   optInAt: number;
+  version?: number;
   drop: PlacementAutoDrop;
   updatedAt: number;
 }
@@ -140,6 +141,12 @@ export interface PlacementModeWrite
 export interface PlacementModeSaved {
   policy: PlacementPolicy;
   replacedMode: PlacementMode | null;
+}
+
+export interface PlacementAutoPauseWrite {
+  connectionId: string;
+  pausedAt: number;
+  updatedAt: number;
 }
 
 export interface PlacementPauseWrite {
@@ -211,6 +218,7 @@ export interface PlacementShardBalance {
   baselineRatio: number | null;
   trigger: PlacementTriggerState;
   warmUntil: number | null;
+  autoWarmUntil: number | null;
 }
 
 export type PlacementTriggerState = 'over' | 'under' | 'short_history';
@@ -221,6 +229,7 @@ export interface PlacementTriggerRead {
   coveredMs: number;
   firedAt: number | null;
   warmUntil: number | null;
+  autoWarmUntil: number | null;
 }
 
 export interface PlacementBalance {
@@ -256,11 +265,28 @@ export interface PlacementStatus {
   recommendations: PlacementRecommendation[];
 }
 
+export type PlacementAutoHoldReason =
+  | 'busy'
+  | 'warming'
+  | 'unavailable'
+  | 'no_room'
+  | 'churn'
+  | 'gate'
+  | 'stopped';
+
+export interface PlacementAutoHold {
+  reason: PlacementAutoHoldReason;
+  detail: string;
+  until: number | null;
+  at: number;
+}
+
 export interface PlacementRecommendation {
   sourceShardId: string;
   targetShardIds: string[];
   gate: PlacementGateResult;
   execution: { available: boolean; blockedBy?: string };
+  autoHold?: PlacementAutoHold | null;
 }
 
 export type PlacementBlockerKind =
@@ -494,6 +520,7 @@ export interface PlacementActionListParams {
   states?: PlacementActionState[];
   startedOnly?: boolean;
   verifiedFrom?: number;
+  endedFrom?: number;
   openOrEndedFrom?: number;
   from?: number;
   to?: number;
@@ -521,7 +548,9 @@ export type PlacementStepPatch = Partial<
   Omit<PlacementStep, 'actionId' | 'index' | 'sourceNodeId' | 'targetNodeId'>
 >;
 
-export type PlacementStepClaim = Pick<PlacementStep, 'jobsBefore' | 'sendingAt'>;
+export type PlacementStepClaim = Pick<PlacementStep, 'jobsBefore' | 'sendingAt'> & {
+  requireAuto?: boolean;
+};
 
 export type PlacementStepClaimHeld = Pick<PlacementStep, 'claimOrder' | 'sendingAt'>;
 
