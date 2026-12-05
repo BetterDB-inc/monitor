@@ -272,6 +272,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     { at: number; support: PlacementSupport; licenceSettled: boolean; autoEntitled: boolean }
   >();
   private readonly supportReads = new Map<string, Promise<PlacementSupport>>();
+  private readonly autoLaunchHolds = new Map<string, string>();
   private readonly nodeCpuReads = new Set<string>();
   private readonly aclDenied = new Map<string, string | null>();
   private readonly triggers = new PlacementTriggers();
@@ -409,6 +410,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
             pingBaselineFrom(read.nodeFacts, [plan.sourceShardId, ...targetShardIds]) ?? [],
         };
       },
+      autoHeldOf: (seedId) => this.autoLaunchHolds.get(seedId) ?? null,
       recheckOf: async (seedId, plan) => {
         const prepared = await this.anomaly.prepareSlotMove(
           seedId,
@@ -477,17 +479,23 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   ): Promise<PlacementPolicy | null> {
     const optIn = policy?.autoOptIn;
     const config = this.registry.getConfig(seedId);
+    this.autoLaunchHolds.delete(seedId);
     if (policy?.mode !== 'auto' || !optIn || !config) return policy;
+    if (optIn.host !== config.host || optIn.port !== config.port) return policy;
     const now = Date.now();
     const support = await this.support(seedId);
-    const drop = autoDropReason({
-      optIn,
-      issues: support.issues,
-      recent: (await this.recentActionsOf(seedId, now)) ?? [],
-      now,
-    });
-    if (!drop) return policy;
-    return (await this.dropAuto(seedId, optIn.at, drop)) ?? this.readPolicy(seedId);
+    const recent = await this.recentActionsOf(seedId, now);
+    const drop = autoDropReason({ optIn, issues: support.issues, recent: recent ?? [], now });
+    if (!drop) {
+      if (recent === null) this.autoLaunchHolds.set(seedId, AUTO_HISTORY_UNREAD);
+      return policy;
+    }
+    try {
+      return (await this.dropAuto(seedId, optIn.at, drop)) ?? (await this.readPolicy(seedId));
+    } catch (err) {
+      this.autoLaunchHolds.set(seedId, autoDropUnsaved(drop.detail));
+      throw err;
+    }
   }
 
   private autoEntitled(): boolean {
@@ -1832,6 +1840,12 @@ function namesAPlan(rebalance: ServedHotShardDetail['rebalance']): boolean {
 function targetsOf(moves: readonly { targetShardId: string }[]): string[] {
   return [...new Set(moves.map((move) => move.targetShardId))];
 }
+
+const AUTO_HISTORY_UNREAD =
+  'Auto starts nothing on this pass: the recent placement actions could not be read to check the circuit breaker.';
+
+const autoDropUnsaved = (detail: string) =>
+  `Auto starts nothing until it is dropped to Approve, which could not be saved and is tried again on the next pass: ${detail}`;
 
 function withEmptyPrimaries(
   sample: ShardLoadSample,

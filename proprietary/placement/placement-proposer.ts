@@ -87,6 +87,7 @@ export interface PlacementProposerDeps {
     churn: PlacementChurn | null,
   ) => Promise<{ gate: PlacementGateResult; pingBaseline: PlacementPingBaseline[] }>;
   recheckOf?: (seedId: string, plan: RebalancePlan) => Promise<string | null>;
+  autoHeldOf?: (seedId: string) => string | null;
   now?: () => number;
   newId?: () => string;
   warn?: (message: string) => void;
@@ -405,6 +406,11 @@ export class PlacementProposer {
     ) => {
       for (const plan of plans) holds.set(plan.sourceShardId, { reason, detail, until, at: now });
     };
+    const held = this.deps.autoHeldOf?.(seedId) ?? null;
+    if (held !== null) {
+      hold(wanted, 'gate', held);
+      return;
+    }
     const { settings } = policy;
     const limits = { ...settings, ...placementBudgetOf(true, settings) };
     const budget = await this.deps.budgetOf(seedId);
