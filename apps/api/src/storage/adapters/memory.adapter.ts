@@ -1777,6 +1777,19 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     ) {
       return null;
     }
+    if (
+      patch.state === 'approved' &&
+      [...this.placementActions.values()].some(
+        (other) =>
+          other.id !== id &&
+          other.connectionId === current.connectionId &&
+          other.modeAtCreation === 'auto' &&
+          other.state !== 'proposed' &&
+          PLACEMENT_OPEN_STATES.includes(other.state),
+      )
+    ) {
+      return null;
+    }
     const endStamp = placementEndStamp(patch, Date.now());
     const next = {
       ...current,

@@ -5260,8 +5260,25 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       whereParams.push(expect.rolledBackBy);
       where.push(`rolled_back_by IS NOT DISTINCT FROM $${params.length + whereParams.length}`);
     }
+    const approving = patch.state === 'approved';
+    if (approving) {
+      whereParams.push(PLACEMENT_OPEN_STATES.filter((state) => state !== 'proposed'));
+      where.push(
+        `NOT EXISTS (SELECT 1 FROM placement_actions other
+          WHERE other.connection_id = placement_actions.connection_id
+            AND other.id <> placement_actions.id AND other.mode_at_creation = 'auto'
+            AND other.state = ANY($${params.length + whereParams.length}::text[]))`,
+      );
+    }
     try {
       return await this.inTransaction(async (client) => {
+        if (approving) {
+          await client.query(
+            `SELECT pg_advisory_xact_lock(hashtext('betterdb.placement-auto:' || current_schema() || ':' || connection_id))
+             FROM placement_actions WHERE id = $1`,
+            [id],
+          );
+        }
         const result = await client.query(
           `UPDATE placement_actions SET ${assignments.join(', ')}
            WHERE ${where.join(' AND ')}

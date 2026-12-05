@@ -4285,6 +4285,29 @@ describe('PlacementRunner', () => {
       },
     );
 
+    it('holds an approval back while an Auto action of the cluster is open', async () => {
+      const id = await propose();
+      await store.createPlacementAction(
+        {
+          ...(await store.getPlacementAction(id))!.action,
+          id: 'auto-1',
+          clusterNodes: ['z9', 'z8'],
+          plan: plan('z9', ['z8']),
+          sourceShardId: 'z9',
+          state: 'approved',
+          modeAtCreation: 'auto',
+          approvedBy: null,
+        },
+        [],
+      );
+
+      expect(await runner().approve(id, confirmed(), ACTOR, 'ui', POLICY)).toEqual({
+        status: 'blocked',
+        blockedBy: 'migration_running',
+      });
+      expect((await store.getPlacementAction(id))?.action.state).toBe('proposed');
+    });
+
     it('answers that an action is no longer proposed', async () => {
       const id = await propose();
       await runner().reject(id);

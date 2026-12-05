@@ -1227,6 +1227,9 @@ export class PlacementRunner implements SlotMoveFollower {
       });
       if (!approved) {
         const current = await this.store.getPlacementAction(actionId);
+        if (current?.action.state === 'proposed') {
+          return { status: 'blocked', blockedBy: 'migration_running' };
+        }
         return current
           ? { status: 'not_proposed', state: current.action.state }
           : { status: 'not_found' };
