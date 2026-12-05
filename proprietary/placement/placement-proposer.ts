@@ -213,7 +213,7 @@ const churned = (churn: PlacementChurn | null) =>
   churn !== null && (churn.cooldown > 0 || churn.noReturn > 0);
 
 const AUTO_BUSY = 'Auto starts nothing while another action of the cluster is open.';
-const AUTO_NO_ROOM =
+export const AUTO_NO_ROOM =
   'No part of this plan that helps fits in what is left of the half of the hourly budget that Auto may use, or the key sizes of its source could not be read.';
 const AUTO_CHURN =
   'A shard of this plan moved slots too recently for another move (cooldown or no-return rule).';
@@ -372,7 +372,7 @@ export class PlacementProposer {
     seedId: string,
     plan: RebalancePlan,
     settings: PlacementSettings,
-  ): Promise<{ plan: RebalancePlan; stepBytes: number[] | null }> {
+  ): Promise<{ plan: RebalancePlan; stepBytes: number[] | null; fits: boolean }> {
     const budget = await this.deps.budgetOf(seedId);
     const sized = await this.sized(
       seedId,
@@ -380,9 +380,19 @@ export class PlacementProposer {
       { ...settings, ...placementBudgetOf(true, settings) },
       budget,
     );
-    if (sized) return { plan: sized.plan, stepBytes: stepBytesOf(sized.plan, sized.bytesPerKey) };
+    if (sized) {
+      return {
+        plan: sized.plan,
+        stepBytes: stepBytesOf(sized.plan, sized.bytesPerKey),
+        fits: true,
+      };
+    }
     const bytesPerKey = await this.deps.bytesPerKeyOf(seedId, plan.sourceShardId);
-    return { plan, stepBytes: bytesPerKey === null ? null : stepBytesOf(plan, bytesPerKey) };
+    return {
+      plan,
+      stepBytes: bytesPerKey === null ? null : stepBytesOf(plan, bytesPerKey),
+      fits: false,
+    };
   }
 
   autoHoldOf(seedId: string, sourceShardId: string): PlacementAutoHold | null {

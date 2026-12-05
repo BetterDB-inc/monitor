@@ -78,7 +78,7 @@ import type {
   PlacementRollbackResult,
 } from './placement-runner';
 import { PLACEMENT_HTTP_STATUS } from './placement-http';
-import { PlacementProposer, type PlacementChurn } from './placement-proposer';
+import { AUTO_NO_ROOM, PlacementProposer, type PlacementChurn } from './placement-proposer';
 import {
   PLACEMENT_BREAKER_WINDOW_MS,
   autoDropReason,
@@ -674,7 +674,15 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     const sized =
       auto && proposer
         ? await Promise.all(
-            found.map((plan) => proposer.autoPlanOf(seedId, plan, policy.settings)),
+            found.map((plan) =>
+              proposer.autoPlanOf(seedId, plan, policy.settings).catch((err: unknown) => {
+                this.warnSparingly(
+                  `${seedId}\u0000auto-size`,
+                  `Could not size the Auto plan of ${plan.sourceShardId} on ${seedId}: ${err instanceof Error ? err.message : String(err)}`,
+                );
+                return { plan, stepBytes: null, fits: true };
+              }),
+            ),
           )
         : null;
     const plans = sized ? sized.map((each) => each.plan) : found;
@@ -698,7 +706,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     return plans.map((plan, index) => ({
       sourceShardId: plan.sourceShardId,
       targetShardIds: targetsOf(plan.moves),
-      gate: gates[index],
+      gate: sized && !sized[index].fits ? withNoRoom(gates[index]) : gates[index],
       execution: plan.execution ?? { available: false },
       autoHold: auto ? (this.proposer?.autoHoldOf(seedId, plan.sourceShardId) ?? null) : null,
     }));
@@ -1846,6 +1854,15 @@ const AUTO_HISTORY_UNREAD =
 
 const autoDropUnsaved = (detail: string) =>
   `Auto starts nothing until it is dropped to Approve, which could not be saved and is tried again on the next pass: ${detail}`;
+
+function withNoRoom(gate: PlacementGateResult): PlacementGateResult {
+  if (gate.blockers.some((blocker) => blocker.kind === 'budget')) return gate;
+  return {
+    ...gate,
+    allowed: false,
+    blockers: [{ kind: 'budget', scope: 'cluster', detail: AUTO_NO_ROOM }, ...gate.blockers],
+  };
+}
 
 function withEmptyPrimaries(
   sample: ShardLoadSample,

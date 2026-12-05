@@ -4297,6 +4297,64 @@ describe('PlacementService in Approve mode', () => {
       );
     });
 
+    it('answers a committed settings save in Auto when the budget cannot be read for the plans', async () => {
+      const t = await automatic();
+      await warm(t);
+      const { policyVersion } = await t.service.getStatus('seed');
+      t.runner.budgetOf.mockRejectedValue(new Error('down'));
+      jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+
+      const saved = await t.service.setSettings(
+        'seed',
+        { ...DEFAULT_PLACEMENT_SETTINGS, maxMigrationsPerHour: 2 },
+        policyVersion,
+      );
+
+      expect(saved.policyVersion).toBe(policyVersion + 1);
+      expect(saved.recommendations[0].gate.allowed).toBe(false);
+    });
+
+    it('blocks a shown plan of which no part that helps fits in the Auto budget', async () => {
+      const t = await automatic();
+      await t.service.setSettings(
+        'seed',
+        { ...DEFAULT_PLACEMENT_SETTINGS, maxBytesPerHour: 3000 },
+        (await t.service.getStatus('seed')).policyVersion,
+      );
+      await warm(t);
+      const plan = proposalPlan([...moves, { targetShardId: 'c', ranges: [[11, 20]] }]);
+      plan.moves[1].cpuUsecPerSecond = 400_000;
+      plan.projection = [
+        {
+          shardId: 'a',
+          nodeAddr: 'a:7000',
+          role: 'source',
+          before: { cpuUsecPerSecond: 900_000, share: 0.6, ratio: 3 },
+          after: { cpuUsecPerSecond: 499_000, share: 0.33, ratio: 1.2 },
+        },
+        {
+          shardId: 'b',
+          nodeAddr: 'b:7000',
+          role: 'target',
+          before: { cpuUsecPerSecond: 300_000, share: 0.2, ratio: 1 },
+          after: { cpuUsecPerSecond: 301_000, share: 0.2, ratio: 1 },
+        },
+        {
+          shardId: 'c',
+          nodeAddr: 'c:7000',
+          role: 'target',
+          before: { cpuUsecPerSecond: 300_000, share: 0.2, ratio: 1 },
+          after: { cpuUsecPerSecond: 700_000, share: 0.47, ratio: 1.4 },
+        },
+      ] as RebalancePlan['projection'];
+      t.anomaly.placementPlans.mockReturnValue([plan]);
+
+      const [shown] = (await t.service.getStatus('seed')).recommendations;
+
+      expect(shown.gate.allowed).toBe(false);
+      expect(shown.gate.blockers).toContainEqual(expect.objectContaining({ kind: 'budget' }));
+    });
+
     it('blocks a shown plan whose key size cannot be read while the cluster runs in Auto', async () => {
       const t = await automatic();
       await warm(t);
