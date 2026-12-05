@@ -479,23 +479,34 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   ): Promise<PlacementPolicy | null> {
     const optIn = policy?.autoOptIn;
     const config = this.registry.getConfig(seedId);
-    this.autoLaunchHolds.delete(seedId);
-    if (policy?.mode !== 'auto' || !optIn || !config) return policy;
-    if (optIn.host !== config.host || optIn.port !== config.port) return policy;
+    if (
+      policy?.mode !== 'auto' ||
+      !optIn ||
+      !config ||
+      optIn.host !== config.host ||
+      optIn.port !== config.port
+    ) {
+      this.autoLaunchHolds.delete(seedId);
+      return policy;
+    }
     const now = Date.now();
     const support = await this.support(seedId);
     const recent = await this.recentActionsOf(seedId, now);
     const drop = autoDropReason({ optIn, issues: support.issues, recent: recent ?? [], now });
     if (!drop) {
       if (recent === null) this.autoLaunchHolds.set(seedId, AUTO_HISTORY_UNREAD);
+      else this.autoLaunchHolds.delete(seedId);
       return policy;
     }
+    let dropped: PlacementPolicy | null;
     try {
-      return (await this.dropAuto(seedId, optIn.at, drop)) ?? (await this.readPolicy(seedId));
+      dropped = await this.dropAuto(seedId, optIn.at, drop);
     } catch (err) {
       this.autoLaunchHolds.set(seedId, autoDropUnsaved(drop.detail));
       throw err;
     }
+    this.autoLaunchHolds.delete(seedId);
+    return dropped ?? (await this.readPolicy(seedId));
   }
 
   private autoEntitled(): boolean {

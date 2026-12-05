@@ -4266,6 +4266,43 @@ describe('PlacementService in Approve mode', () => {
       expect(t.runner.launchApproved).not.toHaveBeenCalled();
     });
 
+    it('keeps the Auto launch hold of a failed breaker drop while a status read tries the drop again', async () => {
+      const t = await automatic();
+      await warm(t);
+      const optIn = (await t.storage.getPlacementPolicy('seed'))!.autoOptIn!;
+      await badMove(t.storage, 'm1', optIn.at + 1, 'c');
+      await badMove(t.storage, 'm2', optIn.at + 2, 'c');
+      const realDrop = t.storage.dropPlacementAuto.bind(t.storage);
+      let releaseDrop: () => void = () => undefined;
+      const drop = jest
+        .spyOn(t.storage, 'dropPlacementAuto')
+        .mockRejectedValueOnce(new Error('SQLITE_BUSY'))
+        .mockImplementationOnce(
+          (write) =>
+            new Promise((resolve) => {
+              releaseDrop = () => resolve(realDrop(write));
+            }),
+        );
+      const realOpen = t.storage.listOpenPlacementActions.bind(t.storage);
+      let status: Promise<unknown> | null = null;
+      jest.spyOn(t.storage, 'listOpenPlacementActions').mockImplementationOnce(async () => {
+        status = t.service.getStatus('seed');
+        for (let i = 0; i < 100 && drop.mock.calls.length < 2; i++) {
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+        return realOpen();
+      });
+      jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+
+      await tickOf(t)();
+
+      expect(drop).toHaveBeenCalledTimes(2);
+      expect(t.runner.launchApproved).not.toHaveBeenCalled();
+      releaseDrop();
+      await status;
+      expect((await t.storage.getPlacementPolicy('seed'))?.autoDrop?.reason).toBe('circuit_breaker');
+    });
+
     it('holds Auto launches for a pass whose action history cannot be read for the breaker', async () => {
       const t = await automatic();
       await warm(t);
