@@ -552,7 +552,7 @@ export class ActionsService {
       }
       if (rejected) {
         result = { status: 'rejected', action: rejected };
-        ignored = ignore;
+        if (inserted) ignored = ignore;
       } else {
         const current = await this.storage.getAction(id);
         if (
@@ -611,7 +611,9 @@ export class ActionsService {
       this.recordIgnore(request, action, ignore);
       return this.ignoreViewOf(ignore);
     }
-    // Already switched off: answer with who did it and when, and record nothing new.
+    // Already switched off: answer with who did it and when, and record nothing new, not even
+    // the route's own record.
+    request.recorded?.();
     const stored = (await this.storage.listActionIgnores(ignore.connectionId, ignore.kind)).find(
       (each) => each.key === key,
     );

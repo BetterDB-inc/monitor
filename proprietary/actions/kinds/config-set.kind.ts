@@ -342,8 +342,10 @@ export class ConfigSetKind implements ActionKindHandler {
     return drafts;
   }
 
-  // An action approved or running for the finding, one that ended after the read that saw it,
-  // or one that failed in the last day. One lookup by finding key, so it runs on every tick.
+  // An action approved or running for the finding, one that succeeded less than 30 minutes
+  // before the read that saw it, so the difference that came back is watched for 30 minutes
+  // of its own, or one that failed in the last day. One lookup by finding key, so it runs on
+  // every tick.
   private async taken(
     connectionId: string,
     findingKey: string,
@@ -361,7 +363,7 @@ export class ConfigSetKind implements ActionKindHandler {
       const ended = action.endedAt ?? action.createdAt;
       if (action.state === 'approved' || action.state === 'running') return true;
       if (action.state === 'failed') return ended >= now - CONFIG_DRIFT_FAILED_MS;
-      return ended >= readAt;
+      return ended > readAt - this.driftWaitMs;
     });
   }
 
@@ -635,9 +637,18 @@ export class ConfigSetKind implements ActionKindHandler {
         return stale(`${entry.address} no longer has ${shown}.`);
       }
     }
-    const holding = [...values.values()].filter((value) => value === target).length;
-    if (holding * 3 < nodes.length * 2) {
+    if (driftMajorityOf([...values.values()]) !== target) {
       return stale(`Fewer than two-thirds of the nodes have ${shown} now.`);
+    }
+    // A node that joined, or drifted, since the proposal would be left as it is.
+    const planned = new Set(payload.nodes.map((entry) => entry.nodeId));
+    for (const node of nodes) {
+      const value = values.get(node.id) as string;
+      if (value !== target && !planned.has(node.id)) {
+        return stale(
+          `${node.address} has ${parameter} ${configArg(value)}, which this does not change.`,
+        );
+      }
     }
     return [];
   }
@@ -801,6 +812,10 @@ export class ConfigSetKind implements ActionKindHandler {
       // Read again after the note is stored, so a change made while it was written is not
       // overwritten. The read and the set are still two commands.
       const recheck = await this.readConfig(action.connectionId, node, payload.parameter);
+      if (recheck.status === 'value' && recheck.value === target) {
+        await record(result('skipped', null, target, target));
+        continue;
+      }
       if (recheck.status !== 'value' || recheck.value !== before) {
         await record(
           result(

@@ -374,6 +374,11 @@ describe('ConfigSetKind drift discovery', () => {
     );
     expect(draft.reason).toContain('10.0.0.1:6379 has "".');
     expect(draft.payload).toMatchObject({ target: '50 99 99.9' });
+    const kit = setup(nodes);
+    await kit.kind.execute(kit.actionOf(draft), kit.context());
+    expect(kit.sets()).toEqual([
+      ['n1', ['CONFIG', 'SET', 'latency-tracking-info-percentiles', '50 99 99.9']],
+    ]);
   });
 
   describe('the 30-minute rule', () => {
@@ -463,7 +468,13 @@ describe('ConfigSetKind drift discovery', () => {
       ['an approved action is fixing', 'approved', () => null, false],
       ['a running action is fixing', 'running', () => null, false],
       ['an action fixed after the read, even between ticks', 'succeeded', (at) => at + 1, false],
-      ['an action fixed before the read', 'succeeded', (at) => at - 1, true],
+      [
+        'an action fixed less than 30 minutes before the read',
+        'succeeded',
+        (at) => at - 29 * MINUTE,
+        false,
+      ],
+      ['an action fixed 30 minutes before the read', 'succeeded', (at) => at - 30 * MINUTE, true],
       ['an action failed in the last day', 'failed', (at) => at - 23 * 60 * MINUTE, false],
       ['an action failed more than a day ago', 'failed', (at) => at - 25 * 60 * MINUTE, true],
     ])('when %s, proposes it: %s', async (_name, state, endedAt, proposed) => {
@@ -628,6 +639,21 @@ describe('ConfigSetKind drift discovery', () => {
       state: 'succeeded',
       endedAt: Date.UTC(2026, 10, 20, 9),
       payload: { source: 'drift', parameter: P, target: '100', persist: false, nodes: [] },
+      result: {
+        nodes: [
+          {
+            nodeId: 'n3',
+            address: '10.0.0.3:6379',
+            status: 'done',
+            message: null,
+            before: '0',
+            after: '100',
+            at: Date.UTC(2026, 10, 20, 9),
+          },
+        ],
+        verified: true,
+        warnings: [],
+      },
       ...overrides,
     });
     const { settle, clock } = setup(fakeNodes(['100', '100', '0']), { history: [earlier] });
@@ -803,6 +829,37 @@ describe('ConfigSetKind drift proposals', () => {
       ]);
     });
 
+    it('is stale when a node joined with another value, not when it joined with the target', async () => {
+      const kit = await proposed();
+      const listedWith = (value: string) => {
+        kit.byId.set('n7', {
+          id: 'n7',
+          role: 'replica',
+          server: kit.byId.get('n1')!.server,
+          config: { [P]: value },
+        });
+        kit.cluster.readSlotMoves.mockResolvedValueOnce({
+          report: { jobViews: [], finishedJobs: [], failed: [] },
+          nodes: [...kit.byId.keys()].map((id) => ({
+            id,
+            role: 'master' as const,
+            state: 'healthy' as const,
+            slots: [],
+            address: address(id),
+          })),
+        });
+      };
+      listedWith('7');
+      expect(await kit.kind.validate(kit.action)).toEqual([
+        {
+          kind: 'stale',
+          detail: '10.0.0.7:6379 has latency-monitor-threshold 7, which this does not change.',
+        },
+      ]);
+      listedWith('100');
+      expect(await kit.kind.validate(kit.action)).toEqual([]);
+    });
+
     it('is stale when an odd node left the cluster or the cluster shrank below three nodes', async () => {
       const kit = await proposed();
       const listedWithout = (ids: string[]) =>
@@ -959,6 +1016,37 @@ describe('ConfigSetKind drift proposals', () => {
         'The value changed to 7 while the change was being recorded; nothing was sent.',
       );
       expect(byId.get('n2')!.config[P]).toBe('7');
+      expect(sets().map(([id]) => id)).toEqual(['n5']);
+    });
+
+    it('counts a node set to the target while the send is being recorded as already set', async () => {
+      const { kind, action, sets, byId, context } = await proposed([
+        '100',
+        '0',
+        '100',
+        '100',
+        '5',
+        '100',
+      ]);
+      const base = context();
+      const result = await kind.execute(
+        { ...action, payload: { ...(action.payload as ConfigSetPayload), persist: true } },
+        {
+          ...base,
+          note: async (note) => {
+            await base.note(note);
+            if (note.nodeId === 'n2' && note.status === 'maybe_sent') {
+              byId.get('n2')!.config[P] = '100';
+            }
+          },
+        },
+      );
+      expect(result.nodes.map((each) => [each.nodeId, each.status])).toEqual([
+        ['n2', 'skipped'],
+        ['n5', 'done'],
+      ]);
+      expect(result.verified).toBe(true);
+      expect(result.warnings).toEqual([]);
       expect(sets().map(([id]) => id)).toEqual(['n5']);
     });
 

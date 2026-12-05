@@ -321,7 +321,9 @@ describe('Actions page', () => {
       api.get.mockResolvedValue(waiting);
       renderPage();
       fireEvent.click(await screen.findByRole('button', { name: 'Cancel this action' }));
-      await waitFor(() => expect(api.reject).toHaveBeenCalledWith('conn-1', ID, undefined));
+      await waitFor(() =>
+        expect(api.reject).toHaveBeenCalledWith('conn-1', ID, undefined, undefined),
+      );
     });
 
     it('disables both buttons for a member', async () => {
@@ -359,7 +361,9 @@ describe('Actions page', () => {
         target: { value: 'Not today' },
       });
       fireEvent.click(screen.getByRole('button', { name: 'Confirm reject' }));
-      await waitFor(() => expect(api.reject).toHaveBeenCalledWith('conn-1', ID, 'Not today'));
+      await waitFor(() =>
+        expect(api.reject).toHaveBeenCalledWith('conn-1', ID, 'Not today', undefined),
+      );
       expect(screen.queryByText(/Stop proposing this for/)).toBeNull();
     });
 
@@ -430,7 +434,9 @@ describe('Actions page', () => {
         screen.getByRole('checkbox', { name: 'Stop proposing this for loglevel on this cluster' }),
       ).not.toBeChecked();
       fireEvent.click(screen.getByRole('button', { name: 'Confirm reject' }));
-      await waitFor(() => expect(api.reject).toHaveBeenCalledWith('conn-1', ID, undefined));
+      await waitFor(() =>
+        expect(api.reject).toHaveBeenCalledWith('conn-1', ID, undefined, undefined),
+      );
     });
 
     it('says what CONFIG REWRITE writes next to its checkbox', async () => {

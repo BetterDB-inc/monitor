@@ -157,9 +157,7 @@ export function useActionMutations(connectionId: string | undefined) {
   });
   const reject = useMutation<Action, Error, { id: string; reason?: string; ignore?: boolean }>({
     mutationFn: ({ id, reason, ignore }) =>
-      ignore
-        ? actionsApi.reject(connectionId as string, id, reason, true)
-        : actionsApi.reject(connectionId as string, id, reason),
+      actionsApi.reject(connectionId as string, id, reason, ignore),
     onSettled: settled,
   });
   const ignore = useMutation<ActionIgnoreView, Error, { id: string }>({

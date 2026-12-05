@@ -556,10 +556,34 @@ describe('ActionsService', () => {
         createdAt: 1,
         createdBy: 'u2',
       });
-      expect(await k.service.ignore('seed', action.id, adminRequest())).toMatchObject({
+      const request = adminRequest();
+      expect(await k.service.ignore('seed', action.id, request)).toMatchObject({
         status: 'ignored',
         ignore: { key: 'p', createdAt: 1, createdBy: 'u2' },
       });
+      expect(k.activity.record).not.toHaveBeenCalledWith(
+        expect.objectContaining({ action: 'action.ignore.add' }),
+      );
+      // Keeps the route from recording it in the service's place.
+      expect(request.recorded).toHaveBeenCalled();
+    });
+
+    it('records no ignore on a reject when the parameter was already switched off', async () => {
+      const k = await kit([ignorable()]);
+      const action = await propose(k);
+      await k.storage.addActionIgnore({
+        connectionId: 'seed',
+        kind: 'config_set',
+        key: 'p',
+        createdAt: 1,
+        createdBy: 'u2',
+      });
+      expect(
+        await k.service.reject('seed', action.id, undefined, adminRequest(), { ignore: true }),
+      ).toMatchObject({ status: 'rejected', action: { state: 'rejected' } });
+      expect(k.activity.record).toHaveBeenCalledWith(
+        expect.objectContaining({ action: 'action.reject' }),
+      );
       expect(k.activity.record).not.toHaveBeenCalledWith(
         expect.objectContaining({ action: 'action.ignore.add' }),
       );
