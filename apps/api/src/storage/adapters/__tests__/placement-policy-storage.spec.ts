@@ -1154,4 +1154,40 @@ const postgresReachable = adapters.some(([name]) => name === 'PostgresAdapter');
     expect((await adapter.getPlacementPolicy('drop-c'))?.autoDrop).toBeUndefined();
     await adapter.close();
   });
+
+  it('drops Auto only at the settings version the drop names', async () => {
+    const adapter = await open();
+    const optIn = { userId: 'u1', email: null, at: 2, policyVersion: 0, host: 'h', port: 1 };
+    const drop = { reason: 'policy_loosened' as const, detail: 'Looser.', at: 4 };
+    await adapter.savePlacementMode({
+      connectionId: 'drop-v',
+      mode: 'auto',
+      updatedAt: 2,
+      autoOptIn: optIn,
+    });
+    await adapter.savePlacementSettings(
+      { connectionId: 'drop-v', settings: tighter, updatedAt: 3, modeIfNew: 'auto' },
+      0,
+    );
+
+    expect(
+      await adapter.dropPlacementAuto({
+        connectionId: 'drop-v',
+        optInAt: 2,
+        version: 0,
+        drop,
+        updatedAt: 4,
+      }),
+    ).toBeNull();
+    expect(
+      await adapter.dropPlacementAuto({
+        connectionId: 'drop-v',
+        optInAt: 2,
+        version: 1,
+        drop,
+        updatedAt: 4,
+      }),
+    ).toMatchObject({ mode: 'approve', version: 1, autoDrop: drop });
+    await adapter.close();
+  });
 });
