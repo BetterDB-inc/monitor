@@ -153,14 +153,20 @@ describe('PlacementTriggers', () => {
     expect(triggers.read('seed', 'a', later, STALE_MS).autoWarmUntil).toBeNull();
   });
 
-  it('reads no Auto warm-up once its time has passed between polls', () => {
+  it('keeps Auto warming up past its time until a sample records the rest', () => {
     const triggers = configured();
-    feed(triggers, 0, 30, 5, (minute) => (minute < 29.95 ? { ratio: 3 } : null));
+    feed(triggers, 0, 30, 5, (minute) => (minute < 29.9 ? { ratio: 3 } : null));
 
-    expect(triggers.read('seed', 'a', 30 * MINUTE - 1_000, STALE_MS).autoWarmUntil).toBe(
+    expect(triggers.read('seed', 'a', 30 * MINUTE - 11_000, STALE_MS).autoWarmUntil).toBe(
       30 * MINUTE,
     );
-    expect(triggers.read('seed', 'a', 30 * MINUTE + 1_000, STALE_MS).autoWarmUntil).toBeNull();
+    const now = 30 * MINUTE + 1_000;
+    expect(triggers.read('seed', 'a', now, STALE_MS)).toMatchObject({
+      state: 'over',
+      autoWarmUntil: now + 10_000,
+    });
+    triggers.observe('seed', sampleAt(30 * MINUTE + 5_000, { ratio: 3 }), STALE_MS);
+    expect(triggers.read('seed', 'a', 30 * MINUTE + 5_000, STALE_MS).autoWarmUntil).toBeNull();
   });
 
   it('keeps Auto warming up past its deadline while the last sample was settling', () => {
