@@ -58,10 +58,16 @@ function configured(settings: TriggerSettings = DEFAULT_PLACEMENT_SETTINGS): Pla
 
 describe('PlacementTriggers', () => {
   it('warms an empty primary up like any shard, under the line and out of the median', () => {
-    const triggers = configured();
+    const triggers = configured({
+      ...DEFAULT_PLACEMENT_SETTINGS,
+      triggerRatio: 2,
+      maxCpuShare: null,
+    });
+    const rates: Record<string, number> = { a: 300_000, b: 100_000, c: 180_000 };
     let now = 0;
     for (let timestamp = 0; timestamp <= 30 * MINUTE; timestamp += 15_000) {
       const sample = sampleAt(timestamp, { ratio: 3 });
+      for (const shard of sample.shards) shard.sustainCpuUsecPerSecond = rates[shard.nodeId];
       sample.shards.push({
         ...sample.shards[1],
         nodeId: 'empty',
@@ -80,7 +86,7 @@ describe('PlacementTriggers', () => {
       warmUntil: null,
       autoWarmUntil: null,
     });
-    expect(triggers.read('seed', 'a', now, STALE_MS)).toMatchObject({ state: 'over' });
+    expect(triggers.read('seed', 'a', now, STALE_MS)).toMatchObject({ state: 'under' });
     expect(triggers.read('seed', 'b', now, STALE_MS)).toMatchObject({ state: 'under' });
   });
 
