@@ -145,6 +145,23 @@ export function gossipFilter(iptables: string, id: string): string {
   return `${iptables} -I INPUT -p tcp -m string --algo bm --string ${id} -j REJECT --reject-with tcp-reset`;
 }
 
+export function listsNode(rawNodes: string, id: string): boolean {
+  return rawNodes.split('\n').some((line) => line.startsWith(`${id} `));
+}
+
+async function holdUnknown(ctx: TrialContext, id: string, nodes: NodeSpec[], holdMs: number): Promise<void> {
+  const from = ctx.recorder.now();
+  while (ctx.recorder.now() - from < holdMs) {
+    const views = await Promise.all(nodes.map((node) => command(node.hostPort, ['CLUSTER', 'NODES'])));
+    const learned = nodes.filter((_, index) => listsNode(String(views[index]), id));
+    if (learned.length > 0) {
+      const after = ((ctx.recorder.now() - from) / 1000).toFixed(1);
+      throw new Error(`${names(learned).join(', ')} learned the joiner ${after} s into the hold`);
+    }
+    await sleep(Math.min(1_000, holdMs - (ctx.recorder.now() - from)));
+  }
+}
+
 async function filteredCounts(ctx: TrialContext, nodes: NodeSpec[]): Promise<Record<string, number>> {
   const counts: Record<string, number> = {};
   for (const node of nodes) {
@@ -340,7 +357,7 @@ export function scenarios(nodeTimeoutMs: number): Scenario[] {
         await Promise.all(blocked.map((node) => rootExec(node.container, gossipFilter(ctx.iptables, ctx.ids[joiner.name]))));
         inject(ctx, [joiner], { blocked: names(blocked), via: via.name, gossipFiltered: true });
         await command(via.hostPort, ['CLUSTER', 'MEET', joiner.ip, String(VALKEY_PORT)]);
-        await sleep(LASTING_JOIN_HOLD_MS);
+        await holdUnknown(ctx, ctx.ids[joiner.name], blocked, LASTING_JOIN_HOLD_MS);
         mark(ctx, 'filtered', await filteredCounts(ctx, blocked));
         heal(ctx);
         await unblock(ctx, cut, [joiner, ...blocked]);

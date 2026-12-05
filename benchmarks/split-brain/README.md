@@ -41,7 +41,7 @@ pin, or a pin other than the current one.
 | paused-node | fault | a primary is frozen for 3 × node timeout, then resumed |
 | flapping-node | fault | a primary is cut off and reconnected 5 times, 1.5 × node timeout each way |
 | partial-join | fault | a new node meets the cluster but cannot reach half of it for 150 s |
-| partial-join-lasting | fault | as partial-join, but the nodes cut off from the new node also reset every cluster bus segment that names it, so gossip never brings it to them and it stays known to only part of the cluster for 180 s; the heal then runs `CLUSTER MEET` on them. The reset also hits about half of the healthy heartbeats to those nodes, so healthy nodes get flagged as failing during the hold |
+| partial-join-lasting | fault | as partial-join, but the nodes cut off from the new node also reset every cluster bus segment that names it, so gossip never brings it to them and it stays known to only part of the cluster for 180 s; their views are read every second, and an attempt in which one of them lists the joiner before the hold ends is dropped; the heal then runs `CLUSTER MEET` on them. The reset also hits about half of the healthy heartbeats to those nodes, so healthy nodes get flagged as failing during the hold |
 | idle | control | nothing happens |
 | manual-failover | control | `CLUSTER FAILOVER` on a replica |
 | slot-migration-atomic | control | `CLUSTER MIGRATESLOTS` of 1000 slots (about 49k keys) from each primary in turn, with the primaries' links limited to 20 Mbit/s so a move takes 6–7 s; a move that does not end as `success` drops the attempt |
