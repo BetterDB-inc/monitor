@@ -88,10 +88,35 @@ interface AutoPass {
   launched: PlacementAction | null;
 }
 
-interface AutoLaunch {
-  offered: string[];
-  sourceShardId: string;
+interface LaunchMove {
+  targetShardId: string;
+  ranges: number[][];
 }
+
+interface LaunchPlan {
+  sourceShardId: string;
+  moves: LaunchMove[];
+}
+
+interface AutoLaunch extends LaunchPlan {
+  offered: LaunchPlan[];
+}
+
+const launchMovesOf = (moves: readonly LaunchMove[]): LaunchMove[] =>
+  moves.map(({ targetShardId, ranges }) => ({
+    targetShardId,
+    ranges: ranges.map((range) => [...range]),
+  }));
+
+const launchText = (plan: LaunchPlan, shortId: (id: string) => string): string =>
+  `${shortId(plan.sourceShardId)} to ${plan.moves.map((move) => `${shortId(move.targetShardId)} ${move.ranges.map(([from, to]) => `${from}-${to}`).join(' ')}`).join(', ')}`;
+
+const startsFirstOffered = ({ offered: [first], sourceShardId, moves }: AutoLaunch): boolean =>
+  first !== undefined &&
+  sourceShardId === first.sourceShardId &&
+  moves.length > 0 &&
+  moves.length <= first.moves.length &&
+  moves.every((move, index) => JSON.stringify(move) === JSON.stringify(first.moves[index]));
 
 interface Live {
   name: string;
@@ -275,8 +300,12 @@ function proposerOf(
     launch: async (action, steps) => {
       pass.launched = action;
       created.launches.push({
-        offered: pass.offered.map((plan) => plan.sourceShardId),
+        offered: pass.offered.map((plan) => ({
+          sourceShardId: plan.sourceShardId,
+          moves: launchMovesOf(plan.moves),
+        })),
         sourceShardId: action.sourceShardId,
+        moves: launchMovesOf((action.plan as RebalancePlan).moves),
       });
       await live.runner.launchApproved(action, steps);
       await live.runner.tick();
@@ -1333,13 +1362,12 @@ export async function runB9(): Promise<ScenarioResult> {
         `${firstPlans.map((plan) => `${shortId(plan.sourceShardId)} to ${plan.moves.map((move) => shortId(move.targetShardId)).join(', ')}`).join('; ')}; shared ${shared.map(shortId).join(', ') || 'none'}`,
       ),
       check(
-        'each action starts the first plan planRebalances offered at its launch',
-        created.launches.length === moves.length &&
-          created.launches.every((launch) => launch.sourceShardId === launch.offered[0]),
+        'each action starts the first plan planRebalances offered at its launch, its targets and slots',
+        created.launches.length === moves.length && created.launches.every(startsFirstOffered),
         created.launches
           .map(
             (launch) =>
-              `offered ${launch.offered.map(shortId).join(', ')}, started ${shortId(launch.sourceShardId)}`,
+              `offered ${launch.offered.map((plan) => shortId(plan.sourceShardId)).join(', ')}, started ${launchText(launch, shortId)}${startsFirstOffered(launch) ? '' : ` instead of ${launch.offered[0] ? launchText(launch.offered[0], shortId) : 'nothing'}`}`,
           )
           .join('; ') || 'no launches',
       ),

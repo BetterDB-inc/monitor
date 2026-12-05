@@ -132,7 +132,7 @@ test('several hot shards with overlapping targets plan in planRebalances order, 
     b9[0].checks.map((each) => each.name),
     [
       'the first plans offered, one per hot shard, share a target',
-      'each action starts the first plan planRebalances offered at its launch',
+      'each action starts the first plan planRebalances offered at its launch, its targets and slots',
       'every hot shard starts once',
       'one action runs at a time',
       'every action passes verification',
