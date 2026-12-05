@@ -78,6 +78,7 @@ import {
   incidentStartOf,
   signalKey,
   mergeRuleSteps,
+  shardIdentity,
 } from './incident-timeline';
 import { getSequenceRules } from './sequence-rules';
 import './incident-sequence-rules';
@@ -10373,6 +10374,7 @@ export class AnomalyService
       resolved: false,
       connectionId,
       nodeSubject: { nodeId: finding.sourceNodeId, address: finding.sourceAddress },
+      peerNode: { nodeId: finding.targetNodeId },
     };
   }
 
@@ -10940,6 +10942,11 @@ export class AnomalyService
   private stampNode(anomaly: AnomalyEvent, connectionId: string | undefined, readBy = connectionId): void {
     const node = connectionId ? this.nodeInClusterView(anomaly, connectionId, readBy) : anomaly.node;
     if (node) anomaly.node = node;
+    if (anomaly.peerNode && !anomaly.peerNode.shardId && readBy) {
+      const directory = this.clusterNodeViews.view(this.nodeViewKeyOf(readBy))?.directory;
+      const peer = resolveNodeRef(directory, { nodeId: anomaly.peerNode.nodeId });
+      if (peer?.shardId) anomaly.peerNode = { ...anomaly.peerNode, shardId: peer.shardId };
+    }
     delete anomaly.nodeSubject;
   }
 
@@ -11855,15 +11862,28 @@ export class AnomalyService
       const seen = incident.entries.flatMap((entry) => {
         const event = this.liveEventsById.get(entry.anomalyId);
         if (!event) return [];
-        const { metricType, anomalyType, retryTrigger, connectionId, nodeAddr, timestamp } = event;
+        const {
+          metricType,
+          anomalyType,
+          severity,
+          retryTrigger,
+          connectionId,
+          nodeAddr,
+          timestamp,
+          node,
+          peerNode,
+        } = event;
         return [
           {
             metricType,
             anomalyType,
+            severity,
             ...(retryTrigger ? { retryTrigger } : {}),
             connectionId,
             ...(nodeAddr ? { nodeAddr } : {}),
             timestamp,
+            ...(node ? { node: shardIdentity(node) } : {}),
+            ...(peerNode ? { peerNode: shardIdentity(peerNode) } : {}),
           },
         ];
       });
@@ -12429,9 +12449,19 @@ export class AnomalyService
       const liveEvent = this.incidentEventsById.get(event.id);
       if (liveEvent) rememberValues(liveEvent);
     }
+    // peerNode is not stored: a stored copy replacing a live event keeps the live one's.
+    const peerOf = new Map<string, NonNullable<AnomalyEvent['peerNode']>>();
+    for (const event of [...cached, ...live]) {
+      if (event.peerNode && !peerOf.has(event.id)) peerOf.set(event.id, event.peerNode);
+    }
     const kept = stored.map((event) => {
       const values = valuesOf.get(event.id);
-      return values ? { ...event, values } : event;
+      const peerNode = event.peerNode ?? peerOf.get(event.id);
+      return {
+        ...event,
+        ...(values ? { values } : {}),
+        ...(peerNode ? { peerNode } : {}),
+      };
     });
     return [...new Map([...cached, ...kept].map((e) => [e.id, e])).values()];
   }

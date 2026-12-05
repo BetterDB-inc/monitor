@@ -174,6 +174,12 @@ export enum AnomalySeverity {
   CRITICAL = 'critical',
 }
 
+export const SEVERITY_RANK: Record<AnomalySeverity, number> = {
+  [AnomalySeverity.INFO]: 0,
+  [AnomalySeverity.WARNING]: 1,
+  [AnomalySeverity.CRITICAL]: 2,
+};
+
 export enum AnomalyType {
   SPIKE = 'spike',
   DROP = 'drop',
@@ -200,6 +206,9 @@ export enum AnomalyPattern {
   RETRY_STORM = 'retry_storm',
   BACKLOG_EXHAUSTION = 'backlog_exhaustion',
   RESHARD_DIVERGENCE_PRESSURE = 'reshard_divergence_pressure',
+  HOT_SHARD_LATENCY = 'hot_shard_latency',
+  MIGRATION_REDIRECTS = 'migration_redirects',
+  MEMBERSHIP_FAILOVER = 'membership_failover',
   UNKNOWN = 'unknown',
 }
 
@@ -266,6 +275,11 @@ export interface AnomalyEvent {
   nodeAddr?: string;
   node?: ClusterNodeRef;
   nodeSubject?: { nodeId: string; address?: string };
+  /**
+   * Another node the event is about besides `node`: the target of a slot migration.
+   * Used to match rules with `sameShard`; not stored with the event.
+   */
+  peerNode?: { nodeId: string; shardId?: string };
   dedupeKey?: string;
   commands?: string[];
   eventSequence?: number;
