@@ -12,6 +12,7 @@ import { LicenseService } from '@proprietary/licenses/license.service';
 import {
   DEFAULT_PLACEMENT_SETTINGS,
   Feature,
+  clusterNodeState,
   WEBHOOK_EVENTS_PRO_SERVICE,
   type IWebhookEventsProService,
   type PlacementAutoOptIn,
@@ -77,7 +78,7 @@ import type {
   PlacementRollbackResult,
 } from './placement-runner';
 import { PLACEMENT_HTTP_STATUS } from './placement-http';
-import { PlacementProposer, type PlacementChurn } from './placement-proposer';
+import { AUTO_NO_ROOM, PlacementProposer, type PlacementChurn } from './placement-proposer';
 import {
   PLACEMENT_BREAKER_WINDOW_MS,
   autoDropReason,
@@ -268,9 +269,10 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   private readonly policyGeneration = new Map<string, number>();
   private readonly supportCache = new Map<
     string,
-    { at: number; support: PlacementSupport; licenceSettled: boolean }
+    { at: number; support: PlacementSupport; licenceSettled: boolean; autoEntitled: boolean }
   >();
   private readonly supportReads = new Map<string, Promise<PlacementSupport>>();
+  private readonly autoLaunchHolds = new Map<string, string>();
   private readonly nodeCpuReads = new Set<string>();
   private readonly aclDenied = new Map<string, string | null>();
   private readonly triggers = new PlacementTriggers();
@@ -408,6 +410,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
             pingBaselineFrom(read.nodeFacts, [plan.sourceShardId, ...targetShardIds]) ?? [],
         };
       },
+      autoHeldOf: (seedId) => this.autoLaunchHolds.get(seedId) ?? null,
       recheckOf: async (seedId, plan) => {
         const prepared = await this.anomaly.prepareSlotMove(
           seedId,
@@ -476,17 +479,27 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   ): Promise<PlacementPolicy | null> {
     const optIn = policy?.autoOptIn;
     const config = this.registry.getConfig(seedId);
+    this.autoLaunchHolds.delete(seedId);
     if (policy?.mode !== 'auto' || !optIn || !config) return policy;
+    if (optIn.host !== config.host || optIn.port !== config.port) return policy;
     const now = Date.now();
     const support = await this.support(seedId);
-    const drop = autoDropReason({
-      optIn,
-      issues: support.issues,
-      recent: (await this.recentActionsOf(seedId, now)) ?? [],
-      now,
-    });
-    if (!drop) return policy;
-    return (await this.dropAuto(seedId, optIn.at, drop)) ?? this.readPolicy(seedId);
+    const recent = await this.recentActionsOf(seedId, now);
+    const drop = autoDropReason({ optIn, issues: support.issues, recent: recent ?? [], now });
+    if (!drop) {
+      if (recent === null) this.autoLaunchHolds.set(seedId, AUTO_HISTORY_UNREAD);
+      return policy;
+    }
+    try {
+      return (await this.dropAuto(seedId, optIn.at, drop)) ?? (await this.readPolicy(seedId));
+    } catch (err) {
+      this.autoLaunchHolds.set(seedId, autoDropUnsaved(drop.detail));
+      throw err;
+    }
+  }
+
+  private autoEntitled(): boolean {
+    return this.license?.hasFeature(Feature.PLACEMENT_AUTO) === true;
   }
 
   private licenceSettled(): boolean {
@@ -498,11 +511,13 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     seedId: string,
     optInAt: number,
     drop: AutoDrop,
+    version?: number,
   ): Promise<PlacementPolicy | null> {
     const now = Date.now();
     const saved = await this.storage.dropPlacementAuto({
       connectionId: seedId,
       optInAt,
+      ...(version !== undefined ? { version } : {}),
       drop: { ...drop, at: now },
       updatedAt: now,
     });
@@ -565,7 +580,11 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     if (!this.registry.getConfig(seedId)) return;
     const cached = this.policyCache.get(seedId);
     if (!cached || Date.now() - cached.at >= POLICY_CACHE_MS) this.refreshPolicy(seedId);
-    this.triggers.observe(seedId, sample, this.prometheus.shardLoadStalenessMs);
+    this.triggers.observe(
+      seedId,
+      withEmptyPrimaries(sample, this.clusterNodes.get(seedId)),
+      this.prometheus.shardLoadStalenessMs,
+    );
     this.readNodeCpu(seedId);
   }
 
@@ -655,7 +674,15 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     const sized =
       auto && proposer
         ? await Promise.all(
-            found.map((plan) => proposer.autoPlanOf(seedId, plan, policy.settings)),
+            found.map((plan) =>
+              proposer.autoPlanOf(seedId, plan, policy.settings).catch((err: unknown) => {
+                this.warnSparingly(
+                  `${seedId}\u0000auto-size`,
+                  `Could not size the Auto plan of ${plan.sourceShardId} on ${seedId}: ${err instanceof Error ? err.message : String(err)}`,
+                );
+                return { plan, stepBytes: null, fits: true };
+              }),
+            ),
           )
         : null;
     const plans = sized ? sized.map((each) => each.plan) : found;
@@ -679,7 +706,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     return plans.map((plan, index) => ({
       sourceShardId: plan.sourceShardId,
       targetShardIds: targetsOf(plan.moves),
-      gate: gates[index],
+      gate: sized && !sized[index].fits ? withNoRoom(gates[index]) : gates[index],
       execution: plan.execution ?? { available: false },
       autoHold: auto ? (this.proposer?.autoHoldOf(seedId, plan.sourceShardId) ?? null) : null,
     }));
@@ -699,10 +726,15 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     const optInAt = current?.autoOptIn?.at ?? null;
     const dropped =
       loosens.length > 0 && optInAt !== null && current?.mode === 'auto' && current.version === version
-        ? await this.dropAuto(seedId, optInAt, {
-            reason: 'policy_loosened',
-            detail: `A policy save that loosens ${loosens.join(', ')} was started.`,
-          })
+        ? await this.dropAuto(
+            seedId,
+            optInAt,
+            {
+              reason: 'policy_loosened',
+              detail: `A policy save that loosens ${loosens.join(', ')} was started.`,
+            },
+            version,
+          )
         : null;
     const saved = await this.storage.savePlacementSettings(
       {
@@ -1705,7 +1737,10 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   private freshSupport(seedId: string): PlacementSupport | null {
     const cached = this.supportCache.get(seedId);
     if (!cached || Date.now() - cached.at >= SUPPORT_CACHE_MS) return null;
-    return cached.licenceSettled === this.licenceSettled() ? cached.support : null;
+    return cached.licenceSettled === this.licenceSettled() &&
+      cached.autoEntitled === this.autoEntitled()
+      ? cached.support
+      : null;
   }
 
   private forgetRemovedConnections(): void {
@@ -1754,6 +1789,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
 
   private async judge(seedId: string, readPrimaries: boolean): Promise<PlacementSupport> {
     const licenceSettled = this.licenceSettled();
+    const autoEntitled = this.autoEntitled();
     const config = this.registry.getConfig(seedId);
     const client = this.registry.get(seedId);
     let clusterEnabled: boolean;
@@ -1791,10 +1827,10 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       signIn: this.workspace?.enabled === true,
       cloud: this.workspace?.mode === 'cloud',
       autoFlag: String(this.config.get('BETTERDB_PLACEMENT_AUTO')) === 'true',
-      autoEntitled: this.license?.hasFeature(Feature.PLACEMENT_AUTO) === true,
+      autoEntitled,
     });
     if (readPrimaries && !support.issues.some((issue) => issue.reason === 'not_connected')) {
-      this.supportCache.set(seedId, { at: Date.now(), support, licenceSettled });
+      this.supportCache.set(seedId, { at: Date.now(), support, licenceSettled, autoEntitled });
     }
     return support;
   }
@@ -1811,6 +1847,57 @@ function namesAPlan(rebalance: ServedHotShardDetail['rebalance']): boolean {
 
 function targetsOf(moves: readonly { targetShardId: string }[]): string[] {
   return [...new Set(moves.map((move) => move.targetShardId))];
+}
+
+const AUTO_HISTORY_UNREAD =
+  'Auto starts nothing on this pass: the recent placement actions could not be read to check the circuit breaker.';
+
+const autoDropUnsaved = (detail: string) =>
+  `Auto starts nothing until it is dropped to Approve, which could not be saved and is tried again on the next pass: ${detail}`;
+
+function withNoRoom(gate: PlacementGateResult): PlacementGateResult {
+  if (gate.blockers.some((blocker) => blocker.kind === 'budget')) return gate;
+  return {
+    ...gate,
+    allowed: false,
+    blockers: [{ kind: 'budget', scope: 'cluster', detail: AUTO_NO_ROOM }, ...gate.blockers],
+  };
+}
+
+function withEmptyPrimaries(
+  sample: ShardLoadSample,
+  nodes: readonly ClusterNode[] | undefined,
+): ShardLoadSample {
+  if (!nodes) return sample;
+  const listed = new Set(sample.shards.map((shard) => shard.nodeId));
+  const empty = nodes.filter(
+    (node) =>
+      node.flags.includes('master') &&
+      node.slots.length === 0 &&
+      !listed.has(node.id) &&
+      clusterNodeState(node.flags) === 'healthy',
+  );
+  if (empty.length === 0) return sample;
+  return {
+    ...sample,
+    shards: [
+      ...sample.shards,
+      ...empty.map((node) => ({
+        nodeId: node.id,
+        address: node.address.split('@')[0],
+        slotCount: 0,
+        measuredSlots: 0,
+        cpuUsecPerSecond: 0,
+        sustainCpuUsecPerSecond: 0,
+        baselineCpuUsecPerSecond: 0,
+        sustainReset: false,
+        networkBytesInPerSecond: 0,
+        networkBytesOutPerSecond: 0,
+        cpuShare: null,
+        networkShare: null,
+      })),
+    ],
+  };
 }
 
 function unreadableGate(): PlacementGateResult {

@@ -5144,9 +5144,17 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         `UPDATE placement_policies
          SET mode = 'approve', auto_opt_in = NULL, auto_drop = ?, updated_at = ?
          WHERE connection_id = ? AND mode = 'auto' AND json_extract(auto_opt_in, '$.at') = ?
+           AND (? IS NULL OR version = ?)
          RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop`,
       )
-      .get(JSON.stringify(write.drop), write.updatedAt, write.connectionId, write.optInAt) as
+      .get(
+        JSON.stringify(write.drop),
+        write.updatedAt,
+        write.connectionId,
+        write.optInAt,
+        write.version ?? null,
+        write.version ?? null,
+      ) as
       | PlacementPolicyRow
       | undefined;
     return row ? this.placementPolicyOfRow(row) : null;
@@ -5464,6 +5472,10 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
          SET state = 'sending', jobs_before = ?, sending_at = ?,
            claim_order = (SELECT COALESCE(MAX(claim_order), 0) + 1 FROM placement_steps)
          WHERE action_id = ? AND step_index = ? AND state = 'planned'
+           AND (? = 0 OR NOT EXISTS (
+             SELECT 1 FROM placement_policies p
+             JOIN placement_actions a ON a.connection_id = p.connection_id
+             WHERE a.id = placement_steps.action_id AND p.mode <> 'auto'))
          RETURNING *`,
       )
       .get(
@@ -5471,6 +5483,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         claim.sendingAt,
         actionId,
         index,
+        claim.requireAuto ? 1 : 0,
       ) as Record<string, unknown> | undefined;
     return row ? placementFromRow(PLACEMENT_STEP_COLUMNS, row) : null;
   }

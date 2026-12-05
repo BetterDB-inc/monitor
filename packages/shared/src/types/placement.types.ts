@@ -108,6 +108,7 @@ export interface PlacementAutoDrop {
 export interface PlacementAutoDropWrite {
   connectionId: string;
   optInAt: number;
+  version?: number;
   drop: PlacementAutoDrop;
   updatedAt: number;
 }
@@ -547,7 +548,9 @@ export type PlacementStepPatch = Partial<
   Omit<PlacementStep, 'actionId' | 'index' | 'sourceNodeId' | 'targetNodeId'>
 >;
 
-export type PlacementStepClaim = Pick<PlacementStep, 'jobsBefore' | 'sendingAt'>;
+export type PlacementStepClaim = Pick<PlacementStep, 'jobsBefore' | 'sendingAt'> & {
+  requireAuto?: boolean;
+};
 
 export type PlacementStepClaimHeld = Pick<PlacementStep, 'claimOrder' | 'sendingAt'>;
 

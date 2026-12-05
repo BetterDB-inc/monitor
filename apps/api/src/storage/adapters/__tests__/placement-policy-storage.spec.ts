@@ -401,6 +401,41 @@ describe.each([
     });
   });
 
+  it('drops Auto only at the settings version the drop names', async () => {
+    const optIn = { userId: 'u1', email: null, at: 2_000, policyVersion: 0, host: 'h', port: 1 };
+    const drop = { reason: 'policy_loosened' as const, detail: 'Looser.', at: 4_000 };
+    await storage.savePlacementMode({
+      connectionId: 'conn-a',
+      mode: 'auto',
+      updatedAt: 2_000,
+      autoOptIn: optIn,
+    });
+    await storage.savePlacementSettings(
+      { connectionId: 'conn-a', settings: tighter, updatedAt: 3_000, modeIfNew: 'auto' },
+      0,
+    );
+
+    expect(
+      await storage.dropPlacementAuto({
+        connectionId: 'conn-a',
+        optInAt: 2_000,
+        version: 0,
+        drop,
+        updatedAt: 4_000,
+      }),
+    ).toBeNull();
+    expect(await storage.getPlacementPolicy('conn-a')).toMatchObject({ mode: 'auto', version: 1 });
+    expect(
+      await storage.dropPlacementAuto({
+        connectionId: 'conn-a',
+        optInAt: 2_000,
+        version: 1,
+        drop,
+        updatedAt: 4_000,
+      }),
+    ).toMatchObject({ mode: 'approve', version: 1, autoDrop: drop });
+  });
+
   it('keeps the last drop across settings and pause saves, and clears it when a mode is picked', async () => {
     const optIn = { userId: 'u1', email: null, at: 2_000, policyVersion: 0, host: 'h', port: 1 };
     const drop = { reason: 'unsupported' as const, detail: 'Moved.', at: 3_000 };
@@ -1117,6 +1152,42 @@ const postgresReachable = adapters.some(([name]) => name === 'PostgresAdapter');
       autoOptIn: null,
     });
     expect((await adapter.getPlacementPolicy('drop-c'))?.autoDrop).toBeUndefined();
+    await adapter.close();
+  });
+
+  it('drops Auto only at the settings version the drop names', async () => {
+    const adapter = await open();
+    const optIn = { userId: 'u1', email: null, at: 2, policyVersion: 0, host: 'h', port: 1 };
+    const drop = { reason: 'policy_loosened' as const, detail: 'Looser.', at: 4 };
+    await adapter.savePlacementMode({
+      connectionId: 'drop-v',
+      mode: 'auto',
+      updatedAt: 2,
+      autoOptIn: optIn,
+    });
+    await adapter.savePlacementSettings(
+      { connectionId: 'drop-v', settings: tighter, updatedAt: 3, modeIfNew: 'auto' },
+      0,
+    );
+
+    expect(
+      await adapter.dropPlacementAuto({
+        connectionId: 'drop-v',
+        optInAt: 2,
+        version: 0,
+        drop,
+        updatedAt: 4,
+      }),
+    ).toBeNull();
+    expect(
+      await adapter.dropPlacementAuto({
+        connectionId: 'drop-v',
+        optInAt: 2,
+        version: 1,
+        drop,
+        updatedAt: 4,
+      }),
+    ).toMatchObject({ mode: 'approve', version: 1, autoDrop: drop });
     await adapter.close();
   });
 });

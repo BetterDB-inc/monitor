@@ -1630,6 +1630,7 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
   async dropPlacementAuto(write: PlacementAutoDropWrite): Promise<PlacementPolicy | null> {
     const current = this.placementPolicies.get(write.connectionId);
     if (current?.mode !== 'auto' || current.autoOptIn?.at !== write.optInAt) return null;
+    if (write.version !== undefined && current.version !== write.version) return null;
     const policy: PlacementPolicy = {
       connectionId: current.connectionId,
       mode: 'approve',
@@ -1876,10 +1877,16 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     const steps = this.placementSteps.get(actionId);
     const position = steps?.findIndex((each) => each.index === index) ?? -1;
     if (!steps || position < 0 || steps[position].state !== 'planned') return null;
+    const { requireAuto, ...written } = claim;
+    if (requireAuto) {
+      const connectionId = this.placementActions.get(actionId)?.connectionId;
+      const mode = connectionId ? this.placementPolicies.get(connectionId)?.mode : undefined;
+      if (mode !== undefined && mode !== 'auto') return null;
+    }
     this.placementClaims += 1;
     const next: PlacementStep = {
       ...steps[position],
-      ...claim,
+      ...written,
       state: 'sending',
       claimOrder: this.placementClaims,
     };

@@ -5076,8 +5076,15 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       `UPDATE placement_policies
        SET mode = 'approve', auto_opt_in = NULL, auto_drop = $1, updated_at = $2
        WHERE connection_id = $3 AND mode = 'auto' AND auto_opt_in::jsonb->>'at' = $4::text
+         AND ($5::integer IS NULL OR version = $5::integer)
        RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop`,
-      [JSON.stringify(write.drop), write.updatedAt, write.connectionId, String(write.optInAt)],
+      [
+        JSON.stringify(write.drop),
+        write.updatedAt,
+        write.connectionId,
+        String(write.optInAt),
+        write.version ?? null,
+      ],
     );
     const row = result.rows[0];
     return row ? this.placementPolicyFromRow(row) : null;
@@ -5404,12 +5411,17 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
          SET state = 'sending', jobs_before = $1, sending_at = $2,
            claim_order = (SELECT COALESCE(MAX(claim_order), 0) + 1 FROM placement_steps)
          WHERE action_id = $3 AND step_index = $4 AND state = 'planned'
+           AND (NOT $5::boolean OR NOT EXISTS (
+             SELECT 1 FROM placement_policies p
+             JOIN placement_actions a ON a.connection_id = p.connection_id
+             WHERE a.id = placement_steps.action_id AND p.mode <> 'auto'))
          RETURNING *`,
         [
           claim.jobsBefore === null ? null : JSON.stringify(claim.jobsBefore),
           claim.sendingAt,
           actionId,
           index,
+          claim.requireAuto === true,
         ],
       );
       return result.rowCount === 0
