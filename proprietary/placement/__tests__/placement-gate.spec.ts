@@ -317,6 +317,20 @@ describe('placementGate', () => {
       expect(kindsOf(result)).toEqual([expected]);
     });
 
+    it.each([
+      ['jobs', (f: PlacementGateFacts) => (f.budget.jobsUsed = 2)],
+      [
+        'bytes',
+        (f: PlacementGateFacts) => {
+          f.budget.bytesUsed = 1024 ** 3;
+          f.moveBytes = 1;
+        },
+      ],
+    ])("holds Auto to half the hourly %s that Approve may use", (_what, change) => {
+      expect(gate(facts(change), 'approve').allowed).toBe(true);
+      expect(kindsOf(gate(facts(change), 'auto'))).toEqual(['budget:cluster:']);
+    });
+
     it('lets a plan through that fits in the budget left', () => {
       expect(gate(facts((f) => (f.budget.jobsUsed = 3))).allowed).toBe(true);
     });
@@ -340,6 +354,44 @@ describe('placementGate', () => {
           detail:
             'This move would copy about 3072 MiB, more than the 2048 MiB maxBytesPerHour allows in an hour.',
         },
+      ]);
+    });
+
+    it('names half of maxBytesPerHour for a move too big for Auto', () => {
+      const result = gate(
+        facts((f) => (f.moveBytes = 1.5 * 1024 ** 3)),
+        'auto',
+      );
+      expect(result.blockers).toEqual([
+        {
+          kind: 'budget',
+          scope: 'cluster',
+          detail:
+            'This move would copy about 1536 MiB, more than the 1024 MiB that half of maxBytesPerHour allows in an hour in Auto.',
+        },
+      ]);
+    });
+
+    it('says the half of the hourly budget that Auto may use is used up', () => {
+      const result = gate(
+        facts((f) => (f.budget.jobsUsed = 2)),
+        'auto',
+      );
+      expect(result.blockers.map((each) => each.detail)).toEqual([
+        'Half of the hourly migration budget, all that Auto may use, is used up.',
+      ]);
+    });
+
+    it('names what is left of the half of the hourly budget that Auto may use', () => {
+      const result = gate(
+        facts((f) => {
+          f.budget.jobsUsed = 1;
+          f.moveCount = 2;
+        }),
+        'auto',
+      );
+      expect(result.blockers.map((each) => each.detail)).toEqual([
+        "The plan's 2 moves would go over half of the hourly migration budget, all that Auto may use, which has 1 left.",
       ]);
     });
 

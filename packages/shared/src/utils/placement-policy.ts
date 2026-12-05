@@ -1,9 +1,14 @@
 import { z } from 'zod';
 import {
   DEFAULT_PLACEMENT_SETTINGS,
+  PLACEMENT_MODE_CHANGE_REASONS,
   PLACEMENT_RESOLVE_RATIO_CAP,
   defaultPlacementSettings,
+  type PlacementAutoDrop,
   type PlacementAutoOptIn,
+  type PlacementMode,
+  type PlacementModeChangeReason,
+  type PlacementMaintenanceWindow,
   type PlacementPolicyInvalid,
   type PlacementSettings,
 } from '../types/placement.types';
@@ -169,6 +174,23 @@ export function excludedShardNodeIds(
   return [...excluded];
 }
 
+export function placementAutoFieldsOf(
+  optIn: PlacementAutoOptIn | null | undefined,
+  drop: PlacementAutoDrop | null | undefined,
+): { autoOptIn?: PlacementAutoOptIn; autoDrop?: PlacementAutoDrop } {
+  return {
+    ...(optIn ? { autoOptIn: structuredClone(optIn) } : {}),
+    ...(drop ? { autoDrop: structuredClone(drop) } : {}),
+  };
+}
+
+export function readStoredPlacementMode(
+  mode: PlacementMode,
+  optIn: PlacementAutoOptIn | null,
+): PlacementMode {
+  return mode === 'auto' && optIn === null ? 'approve' : mode;
+}
+
 export function readStoredAutoOptIn(stored: unknown): PlacementAutoOptIn | null {
   let parsed: unknown = stored;
   if (typeof stored === 'string') {
@@ -193,6 +215,26 @@ export function readStoredAutoOptIn(stored: unknown): PlacementAutoOptIn | null 
   return { userId, email, at, policyVersion, host, port };
 }
 
+export function readStoredAutoDrop(stored: unknown): PlacementAutoDrop | null {
+  let parsed: unknown = stored;
+  if (typeof stored === 'string') {
+    try {
+      parsed = JSON.parse(stored);
+    } catch {
+      return null;
+    }
+  }
+  const value = parsed as Partial<PlacementAutoDrop> | null;
+  if (
+    !PLACEMENT_MODE_CHANGE_REASONS.includes(value?.reason as PlacementModeChangeReason) ||
+    typeof value?.detail !== 'string' ||
+    typeof value.at !== 'number'
+  ) {
+    return null;
+  }
+  return { reason: value.reason as PlacementModeChangeReason, detail: value.detail, at: value.at };
+}
+
 export function autoBudgetOf(
   settings: Pick<PlacementSettings, 'maxMigrationsPerHour' | 'maxBytesPerHour'>,
 ): { maxMigrationsPerHour: number; maxBytesPerHour: number } {
@@ -201,4 +243,89 @@ export function autoBudgetOf(
     maxMigrationsPerHour: half(settings.maxMigrationsPerHour),
     maxBytesPerHour: half(settings.maxBytesPerHour),
   };
+}
+
+const MINUTES_PER_WEEK = 7 * MINUTES_PER_DAY;
+
+type LooseningRule<K extends keyof PlacementSettings> = (
+  before: PlacementSettings[K],
+  after: PlacementSettings[K],
+) => boolean;
+
+const lowered: LooseningRule<keyof PlacementSettings> = (before, after) =>
+  (after as number) < (before as number);
+const raised: LooseningRule<keyof PlacementSettings> = (before, after) =>
+  (after as number) > (before as number);
+const entryRemoved: LooseningRule<keyof PlacementSettings> = (before, after) => {
+  const kept = new Set<unknown>(after as unknown[]);
+  return (before as unknown[]).some((entry) => !kept.has(entry));
+};
+
+export function windowStartMinute(window: Pick<PlacementMaintenanceWindow, 'start'>): number {
+  const [hours, minutes] = window.start.split(':').map(Number);
+  return hours * 60 + minutes;
+}
+
+type WeekSpan = [number, number];
+
+function spansCovered(windows: readonly PlacementMaintenanceWindow[]): WeekSpan[] {
+  const spans: WeekSpan[] = [];
+  for (const window of windows) {
+    const length = Math.min(window.durationMinutes, MINUTES_PER_WEEK);
+    for (const day of window.days) {
+      const start = (day * MINUTES_PER_DAY + windowStartMinute(window)) % MINUTES_PER_WEEK;
+      const end = start + length;
+      if (end <= MINUTES_PER_WEEK) spans.push([start, end]);
+      else spans.push([start, MINUTES_PER_WEEK], [0, end - MINUTES_PER_WEEK]);
+    }
+  }
+  spans.sort((a, b) => a[0] - b[0]);
+  const merged: WeekSpan[] = [];
+  for (const [start, end] of spans) {
+    const last = merged[merged.length - 1];
+    if (last && start <= last[1]) last[1] = Math.max(last[1], end);
+    else merged.push([start, end]);
+  }
+  return merged;
+}
+
+const windowsWidened: LooseningRule<'maintenanceWindows'> = (before, after) => {
+  if (before.length === 0) return false;
+  const allowed = spansCovered(before);
+  if (after.length === 0) {
+    return allowed.reduce((total, [start, end]) => total + end - start, 0) < MINUTES_PER_WEEK;
+  }
+  return spansCovered(after).some(
+    ([start, end]) => !allowed.some(([from, to]) => from <= start && end <= to),
+  );
+};
+
+const LOOSENING_RULES: { [K in keyof PlacementSettings]: LooseningRule<K> | null } = {
+  triggerRatio: lowered,
+  maxCpuShare: (before, after) => after !== null && (before === null || after < before),
+  maxNetworkShare: null,
+  nodeCpuLimitUsecPerSecond: raised,
+  resolveRatio: raised,
+  sustainMinutes: lowered,
+  slotCooldownDays: lowered,
+  noReturnDays: lowered,
+  maxMigrationsPerHour: raised,
+  maxBytesPerHour: raised,
+  maintenanceWindows: windowsWidened,
+  excludedShardIds: entryRemoved,
+  excludedSlots: entryRemoved,
+  abortLatencyMs: raised,
+  verifyMinutes: lowered,
+  verifyTolerance: lowered,
+  autoRollback: (before, after) => before && !after,
+};
+
+export function placementLoosens(
+  before: PlacementSettings,
+  after: PlacementSettings,
+): (keyof PlacementSettings)[] {
+  return (Object.keys(LOOSENING_RULES) as (keyof PlacementSettings)[]).filter((field) => {
+    const rule = LOOSENING_RULES[field] as LooseningRule<typeof field> | null;
+    return rule !== null && rule(before[field], after[field]);
+  });
 }

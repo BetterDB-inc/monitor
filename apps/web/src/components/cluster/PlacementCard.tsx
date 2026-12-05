@@ -6,10 +6,11 @@ import {
   type PlacementPolicyInvalid,
   type PlacementSettings,
   type PlacementStatus,
+  type PlacementSupportReason,
 } from '@betterdb/shared';
-import { useState } from 'react';
+import { useState, type ComponentProps } from 'react';
 import { useCanMutate } from '../../hooks/useCanMutate';
-import { usePlacement } from '../../hooks/usePlacement';
+import { usePlacement, usePlacementNodes } from '../../hooks/usePlacement';
 import { RebalanceSuggestion } from '../anomalies/RebalanceSuggestion';
 import { REBALANCE_BLOCKED, clockTime, formatRatio } from '../anomalies/anomaly-display';
 import type { RebalanceExecutionBlocker } from '../../types/anomaly';
@@ -39,7 +40,7 @@ const MODE_HINTS: Record<PlacementMode, string> = {
   observe: 'Shows load and imbalance, and why a shard cannot be fixed by moving slots.',
   recommend: 'Shows a plan with the projected load. A plan runs only when an admin starts it.',
   approve: 'Runs a proposed move after an admin approves it.',
-  auto: 'Proposes and runs no slot moves on its own in this release. A plan can still be run by hand.',
+  auto: 'Runs moves without approval when every policy rule allows it.',
 };
 
 function highestSupported(status: PlacementStatus): PlacementMode {
@@ -96,6 +97,20 @@ function AutoState({ status }: { status: PlacementStatus }) {
       </p>
     );
   }
+  const drop = status.autoDrop;
+  return (
+    <>
+      {status.mode !== 'auto' && drop && (
+        <p className="text-yellow-600 dark:text-yellow-500">
+          {`Auto dropped to Approve at ${clockTime(drop.at)}: ${drop.detail}`}
+        </p>
+      )}
+      <AutoUnavailable status={status} />
+    </>
+  );
+}
+
+function AutoUnavailable({ status }: { status: PlacementStatus }) {
   const auto = status.support.modes.auto;
   if (auto.available) return null;
   const issue = status.support.issues.find((each) => each.reason === auto.blockedBy);
@@ -122,9 +137,7 @@ function AutoDialog({
         <DialogHeader>
           <DialogTitle>Turn on Auto</DialogTitle>
           <DialogDescription>
-            In this release Auto proposes no slot moves and runs none on its own. A plan can still
-            be run by hand, as in Recommend. Once a later release runs moves without approval, they
-            follow these rules:
+            Auto runs slot moves without approval when every rule below allows it.
           </DialogDescription>
         </DialogHeader>
         <ul aria-label="Auto rules" className="list-disc pl-5 text-sm text-muted-foreground">
@@ -165,15 +178,21 @@ function EffectiveMode({ status }: { status: PlacementStatus }) {
     <p className="text-yellow-600 dark:text-yellow-500">
       {`${MODE_LABELS[status.mode]} is set, but this cluster runs as ${MODE_LABELS[status.effectiveMode]}`}
       {issue ? `: ${issue.detail}` : '.'}
+      {status.mode === 'auto' && status.effectiveMode === 'approve'
+        ? ' Until Auto can run, slot moves are proposed here and each one needs an approval.'
+        : null}
     </p>
   );
 }
 
+const AUTO_ONLY: readonly PlacementSupportReason[] = ['tier', 'auto_flag_off'];
+
 function Support({ status }: { status: PlacementStatus }) {
-  if (status.support.issues.length === 0) return null;
+  const issues = status.support.issues.filter((issue) => !AUTO_ONLY.includes(issue.reason));
+  if (issues.length === 0) return null;
   return (
     <ul aria-label="What limits placement" className="list-disc pl-5 text-muted-foreground">
-      {status.support.issues.map((issue) => (
+      {issues.map((issue) => (
         <li key={issue.reason}>{issue.detail}</li>
       ))}
     </ul>
@@ -182,14 +201,24 @@ function Support({ status }: { status: PlacementStatus }) {
 
 const BAR_HEADROOM = 1.25;
 
-function SustainLine({ shard }: { shard: PlacementBalance['shards'][number] }) {
+function SustainLine({
+  shard,
+  auto,
+}: {
+  shard: PlacementBalance['shards'][number];
+  auto: boolean;
+}) {
   if (shard.sustainRatio === null) return null;
   const baseline =
     shard.baselineRatio === null ? '' : `, ${formatRatio(shard.baselineRatio)} over 6 hours`;
+  const autoWarm =
+    auto && shard.autoWarmUntil !== null
+      ? `. Auto warming up until ${clockTime(shard.autoWarmUntil)}`
+      : '';
   return (
     <p className="text-xs text-muted-foreground">
       {shard.trigger !== 'short_history'
-        ? `Sustained ${formatRatio(shard.sustainRatio)} the median${baseline}`
+        ? `Sustained ${formatRatio(shard.sustainRatio)} the median${baseline}${autoWarm}`
         : shard.warmUntil === null
           ? 'Warming up'
           : `Warming up until ${clockTime(shard.warmUntil)}`}
@@ -208,9 +237,11 @@ function triggerSentence(balance: PlacementBalance, settings: PlacementSettings)
 function BalanceBars({
   balance,
   settings,
+  auto,
 }: {
   balance: PlacementBalance | null;
   settings: PlacementSettings;
+  auto: boolean;
 }) {
   if (!balance) return <p className="text-muted-foreground">No per-slot load sampled yet.</p>;
   const scale = Math.max(
@@ -254,7 +285,7 @@ function BalanceBars({
                 />
               </div>
             )}
-            <SustainLine shard={shard} />
+            <SustainLine shard={shard} auto={auto} />
           </li>
         ))}
       </ul>
@@ -319,6 +350,10 @@ function Recommendations({ status, stale }: { status: PlacementStatus; stale: bo
       <ul aria-label="Suggested slot moves" className="space-y-2">
         {status.recommendations.map((recommendation) => {
           const { execution, gate } = recommendation;
+          const autoHold =
+            recommendation.autoHold && (gate.allowed || recommendation.autoHold.reason !== 'gate')
+              ? recommendation.autoHold
+              : null;
           const waitsFor = execution.available
             ? gate.blockers
             : gate.blockers.filter((blocker) => blocker.kind !== execution.blockedBy);
@@ -333,9 +368,13 @@ function Recommendations({ status, stale }: { status: PlacementStatus; stale: bo
                     'Cannot run from this monitor.'}
                 </p>
               )}
+              {autoHold && (
+                <p className="text-muted-foreground">{`Auto holds this plan: ${autoHold.detail}`}</p>
+              )}
               {gate.allowed
                 ? execution.available &&
-                  !stale && <p className="text-muted-foreground">Would run now.</p>
+                  !stale &&
+                  !autoHold && <p className="text-muted-foreground">Would run now.</p>
                 : waitsFor.length > 0 && (
                     <>
                       <p className="text-muted-foreground">Waits for:</p>
@@ -357,6 +396,19 @@ function Recommendations({ status, stale }: { status: PlacementStatus; stale: bo
       </ul>
     </>
   );
+}
+
+function ShardAwarePolicyDrawer({
+  connectionId,
+  ...props
+}: { connectionId: string } & Omit<ComponentProps<typeof PlacementPolicyDrawer>, 'nodes'>) {
+  const { nodes } = usePlacementNodes(connectionId);
+  const shardNodes =
+    nodes?.map((node) => ({
+      id: node.id,
+      master: node.role === 'replica' ? (node.masterId ?? '-') : '-',
+    })) ?? null;
+  return <PlacementPolicyDrawer {...props} nodes={shardNodes} />;
 }
 
 export function PlacementCard({ connectionId }: { connectionId: string | undefined }) {
@@ -414,22 +466,29 @@ function ClusterPlacementCard({ connectionId }: { connectionId: string | undefin
               <PolicyInvalid invalid={status.policyInvalid} />
               <EffectiveMode status={status} />
               <Support status={status} />
-              <BalanceBars balance={status.balance} settings={status.settings} />
+              <BalanceBars
+                balance={status.balance}
+                settings={status.settings}
+                auto={status.effectiveMode === 'auto'}
+              />
               <Recommendations status={status} stale={!!error} />
               <PlacementActions
                 connectionId={connectionId}
                 pausedAt={status.pausedAt}
                 settings={status.settings}
-                mode={status.mode}
+                mode={status.effectiveMode}
+                storedMode={status.mode}
               />
               <Button size="sm" variant="outline" onClick={() => setPolicyOpen(true)}>
                 {canMutate ? 'Edit policy' : 'View policy'}
               </Button>
-              <PlacementPolicyDrawer
+              <ShardAwarePolicyDrawer
+                connectionId={connectionId}
                 open={policyOpen}
                 onOpenChange={setPolicyOpen}
                 settings={status.settings}
                 version={status.policyVersion}
+                autoOn={status.mode === 'auto'}
                 onSave={savePolicy}
               />
             </>

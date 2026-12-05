@@ -64,10 +64,13 @@ import {
   stepAsRun,
   type EndState,
   stepsOf,
+  placementAutoBudget,
+  placementBudgetLimits,
 } from './placement-steps';
-import { SYSTEM_PLACEMENT_ACTOR } from './placement-actor';
+import { SYSTEM_APPROVER, SYSTEM_PLACEMENT_ACTOR } from './placement-actor';
 import { plannedMovesOf } from './placement-proposer';
 import {
+  PLACEMENT_AUTO_BUDGET_USED,
   PLACEMENT_BUDGET_USED,
   placementBudgetSpent,
   placementMoveTooBig,
@@ -208,6 +211,7 @@ export interface PlacementPolicyRead {
   version: number;
   invalid: PlacementPolicyInvalid | null;
   mode: PlacementMode;
+  paused?: boolean;
 }
 
 export type PlacementStepGate = (
@@ -335,6 +339,7 @@ const KEY_SIZES_UNREADABLE: PlacementBlocker = {
   detail: 'Could not read the key sizes of the hot shard, so the bytes of each move are unknown.',
 };
 const NOT_STARTED = 'The run did not start within a minute of its approval.';
+const AUTO_OFF_NOT_STARTED = 'Auto is no longer on, so this Auto move did not start.';
 const NOT_SENT = {
   failed: 'Not sent: the action failed.',
   aborted: 'Cancelled before this step was sent.',
@@ -406,13 +411,6 @@ const HELD_PROPOSAL = {
   node: 'a node of this plan',
   then: 'so the proposal stays open. Approve it again once that action ends.',
 };
-const SYSTEM_APPROVER: NonNullable<PlacementAction['approvedBy']> = {
-  source: 'system',
-  userId: SYSTEM_PLACEMENT_ACTOR.userId,
-  email: SYSTEM_PLACEMENT_ACTOR.email,
-  via: SYSTEM_PLACEMENT_ACTOR.via,
-  tokenId: SYSTEM_PLACEMENT_ACTOR.tokenId,
-};
 const HELD_ROLLBACK = {
   node: 'a node of this move',
   then: 'so nothing was rolled back. Roll it back again once that action ends.',
@@ -469,6 +467,21 @@ const verifiedNodes = (steps: readonly PlacementStep[]): string[] => [
 ];
 
 const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+const FOREIGN_RECHECK_ENDED_MS = 5 * 60_000;
+const FOREIGN_RECHECK_PAGE = 100;
+
+const foreignJobGate = (jobName: string): PlacementGateResult => ({
+  allowed: false,
+  blockers: [
+    {
+      kind: 'migration_running',
+      scope: 'cluster',
+      detail: `Slot migration job ${jobName} is not ours, so Auto is paused.`,
+    },
+  ],
+  warnings: [],
+});
 
 const sameBlockers = (a: PlacementGateResult, b: PlacementGateResult) =>
   a.allowed === b.allowed &&
@@ -547,6 +560,7 @@ export class PlacementRunner implements SlotMoveFollower {
   private readonly cache = new Map<string, Map<string, Entry>>();
   private readonly followedAt = new Map<string, number>();
   private readonly recentSteps = new Map<string, PlacementStep[]>();
+  private readonly foreignHolds = new Map<string, PlacementGateResult>();
   private readonly starting = new Set<string>();
   private readonly cancelsInFlight = new Map<
     string,
@@ -562,6 +576,7 @@ export class PlacementRunner implements SlotMoveFollower {
   private stopped = false;
   private readonly unsavedEvents = new Map<string, string>();
   private proposer: (() => Promise<void>) | null = null;
+  private autoPause: ((seedId: string, jobName: string) => Promise<boolean>) | null = null;
   private readonly nodeCpu = new Map<string, NodeCpuHistory>();
   private readonly verifyPings = new Map<string, VerifyMoveSample[]>();
 
@@ -760,6 +775,82 @@ export class PlacementRunner implements SlotMoveFollower {
     this.gate = gate;
     this.policyOf = policyOf;
     this.guardPolicyOf = guardPolicyOf;
+  }
+
+  setAutoPause(pause: ((seedId: string, jobName: string) => Promise<boolean>) | null): void {
+    this.autoPause = pause;
+  }
+
+  async pauseAuto(seedId: string, jobName: string): Promise<boolean> {
+    if (!this.autoPause) return false;
+    try {
+      return await this.autoPause(seedId, jobName);
+    } catch (err) {
+      throw new Error(`Could not pause Auto on ${seedId} for job ${jobName}: ${errorText(err)}`);
+    }
+  }
+
+  private async foreignJobHold(
+    entry: Entry,
+    read: RunReport,
+  ): Promise<PlacementGateResult | null> {
+    const report = { ...read, jobViews: read.jobViews.filter((view) => view.phase !== 'failed') };
+    const { action } = entry;
+    if (action.modeAtCreation !== 'auto' || action.kind === 'rollback') return null;
+    if (action.state !== 'approved' && action.state !== 'running') return null;
+    const seedId = action.connectionId;
+    const cached = this.entriesOf(seedId).flatMap((each) => each.steps);
+    if (!this.foreignJob(cached, report)) return null;
+    if (await this.pausedNow(seedId)) return null;
+    const stored = await this.storedStepsOf(seedId);
+    const jobName = this.foreignJob([...cached, ...stored], report);
+    if (!jobName) return null;
+    return (await this.pauseAuto(seedId, jobName)) ? foreignJobGate(jobName) : null;
+  }
+
+  private async pausedNow(seedId: string): Promise<boolean> {
+    if (!this.policyOf) return false;
+    try {
+      return (await this.policyOf(seedId)).paused === true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async storedStepsOf(seedId: string): Promise<PlacementStep[]> {
+    const since = this.now() - FOREIGN_RECHECK_ENDED_MS;
+    const open = await this.store.listOpenPlacementActions();
+    const ids = new Set(open.filter((each) => each.connectionId === seedId).map((each) => each.id));
+    let cursor: string | undefined;
+    do {
+      const page = await this.store.listPlacementActions(seedId, {
+        endedFrom: since,
+        limit: FOREIGN_RECHECK_PAGE,
+        ...(cursor ? { cursor } : {}),
+      });
+      for (const each of page.items) ids.add(each.id);
+      cursor = page.nextCursor ?? undefined;
+    } while (cursor);
+    const reads = await Promise.all([...ids].map((id) => this.store.getPlacementAction(id)));
+    return reads.flatMap((read) => read?.steps ?? []);
+  }
+
+  autoLoadBefore(
+    seedId: string,
+    settings: PlacementSettings,
+    version: number,
+    pingBaseline: PlacementPingBaseline[],
+  ): Record<string, unknown> {
+    return this.loadBeforeOf(seedId, { mode: 'auto', settings, version, pingBaseline }, this.now());
+  }
+
+  async launchApproved(action: PlacementAction, steps: PlacementStep[]): Promise<void> {
+    const read = await this.store.getPlacementAction(action.id);
+    if (read?.action.state !== 'approved') return;
+    this.remember({ action: read.action, steps: read.steps.length > 0 ? read.steps : steps });
+    void this.tick().catch((err: unknown) =>
+      this.warn(`The placement runner failed after a launch: ${errorText(err)}`),
+    );
   }
 
   setProposer(proposer: (() => Promise<void>) | null): void {
@@ -978,7 +1069,7 @@ export class PlacementRunner implements SlotMoveFollower {
         ],
         kind: 'spread',
         state: 'approved',
-        modeAtCreation: policy.mode,
+        modeAtCreation: policy.mode === 'auto' ? 'approve' : policy.mode,
         plan,
         settingsSnapshot: policy.settings,
         policyVersion: policy.version,
@@ -1137,6 +1228,9 @@ export class PlacementRunner implements SlotMoveFollower {
       });
       if (!approved) {
         const current = await this.store.getPlacementAction(actionId);
+        if (current?.action.state === 'proposed') {
+          return { status: 'blocked', blockedBy: 'migration_running' };
+        }
         return current
           ? { status: 'not_proposed', state: current.action.state }
           : { status: 'not_found' };
@@ -1435,6 +1529,7 @@ export class PlacementRunner implements SlotMoveFollower {
     const claimed = await this.store.claimPlacementStep(action.id, step.index, {
       jobsBefore: read.jobsBefore,
       sendingAt: this.now(),
+      requireAuto: placementAutoBudget(action),
     });
     if (!claimed) return { status: 'blocked', blockedBy: 'migration_running' };
     let current = this.withStep(entry, claimed);
@@ -1661,9 +1756,8 @@ export class PlacementRunner implements SlotMoveFollower {
       );
     };
     if (!over(before)) return null;
-    return over(before.filter((each) => each.state !== 'sending'))
-      ? PLACEMENT_BUDGET_USED
-      : BUDGET_TAKEN;
+    if (!over(before.filter((each) => each.state !== 'sending'))) return BUDGET_TAKEN;
+    return placementAutoBudget(action) ? PLACEMENT_AUTO_BUDGET_USED : PLACEMENT_BUDGET_USED;
   }
 
   private entryOf(seedId: string, actionId: string): Entry {
@@ -1971,6 +2065,11 @@ export class PlacementRunner implements SlotMoveFollower {
             this.port.slotMoveEnded(options.connectionId ?? seedId);
           }
         }
+        const report = read.report;
+        for (const actionId of new Set(live.map((each) => each.entry.action.id))) {
+          const hold = await this.foreignJobHold(this.entryOf(seedId, actionId), report);
+          if (hold) this.foreignHolds.set(actionId, hold);
+        }
       } catch (err) {
         this.warn(`Could not follow the slot rebalance on ${seedId}: ${errorText(err)}`);
       }
@@ -2005,6 +2104,17 @@ export class PlacementRunner implements SlotMoveFollower {
     if (move.kind === 'fail') return this.end(entry, 'failed', move.message);
     if (move.kind === 'verify') return this.toVerify(entry);
     return entry;
+  }
+
+  private async autoTurnedOff(action: PlacementAction): Promise<boolean> {
+    if (action.modeAtCreation !== 'auto' || action.kind === 'rollback' || !this.policyOf) {
+      return false;
+    }
+    try {
+      return (await this.policyOf(action.connectionId)).mode !== 'auto';
+    } catch {
+      return false;
+    }
   }
 
   private async expireUnstarted(entry: Entry): Promise<void> {
@@ -2334,7 +2444,7 @@ export class PlacementRunner implements SlotMoveFollower {
         message: 'Could not read the slot migrations on the hot shard, so no cancel was sent',
       };
     }
-    const foreign = report && this.foreignJob(entry, report, leaving);
+    const foreign = report && this.foreignJob(entry.steps, report, leaving);
     if (foreign) return { status: 'foreign_job', jobName: foreign };
     const source = read?.nodes.find((node) => node.id === leaving);
     if (!source) {
@@ -2421,14 +2531,18 @@ export class PlacementRunner implements SlotMoveFollower {
     return { status: 'cancelling', run: actionRunView(current.action, current.steps) };
   }
 
-  private foreignJob(entry: Entry, report: RunReport, sourceShardId: string): string | undefined {
-    const ours = entry.steps.flatMap((step) => (step.job?.jobName ? [step.job.jobName] : []));
+  private foreignJob(
+    steps: readonly PlacementStep[],
+    report: RunReport,
+    nodeId?: string,
+  ): string | undefined {
+    const ours = steps.flatMap((step) => (step.job?.jobName ? [step.job.jobName] : []));
     const listed = report.jobViews.find(
       (view) =>
         view.jobName !== undefined &&
-        (view.sourceNodeId === sourceShardId || view.targetNodeId === sourceShardId) &&
+        (nodeId === undefined || view.sourceNodeId === nodeId || view.targetNodeId === nodeId) &&
         !ours.includes(view.jobName) &&
-        !entry.steps.some(
+        !steps.some(
           (step) =>
             LIVE_STEP.includes(step.state) &&
             matchesJob(stepAsRun(step), stepAsRun(step).jobs[0], view),
@@ -2829,7 +2943,10 @@ export class PlacementRunner implements SlotMoveFollower {
       const policy = this.policyOf ? await this.policyOf(entry.action.connectionId) : null;
       return {
         gate: await this.gate(entry.action, step, policy ?? undefined),
-        limits: policy?.settings ?? entry.action.settingsSnapshot,
+        limits: placementBudgetLimits(
+          entry.action,
+          policy?.settings ?? entry.action.settingsSnapshot,
+        ),
       };
     } catch (err) {
       this.warn(
@@ -2845,6 +2962,10 @@ export class PlacementRunner implements SlotMoveFollower {
     if (entry.action.state === 'approved' && entry.action.approvedBy?.source !== 'system') {
       const approvedAt = entry.action.approvedAt ?? entry.action.createdAt;
       if (now - approvedAt >= PLACEMENT_APPROVED_START_MS) await this.expireUnstarted(entry);
+      return;
+    }
+    if (entry.action.state === 'approved' && (await this.autoTurnedOff(entry.action))) {
+      await this.endUnstarted(entry, 'expired', AUTO_OFF_NOT_STARTED);
       return;
     }
     const plain = nextMove(entry.action, entry.steps, { gate: ALLOWED, nodes: [], now });
@@ -2871,8 +2992,24 @@ export class PlacementRunner implements SlotMoveFollower {
       await this.afterGiveBack(seedId, entry.action.id, CLUSTER_UNREADABLE.blockers, null, now);
       return;
     }
+    let foreign: PlacementGateResult | null;
+    const held = this.foreignHolds.get(entry.action.id) ?? null;
+    this.foreignHolds.delete(entry.action.id);
+    try {
+      foreign = await this.foreignJobHold(entry, read.report);
+      if (!foreign && held && (await this.pausedNow(seedId))) foreign = held;
+    } catch (err) {
+      this.warn(
+        `Could not check for a slot migration that is not ours for placement action ${entry.action.id}: ${errorText(err)}`,
+      );
+      foreign = GATE_UNREADABLE;
+    }
     const next = entry.steps.find((step) => step.state === 'planned');
-    const checked = next ? await this.checkStep(entry, next) : { gate: ALLOWED, limits: null };
+    const checked = foreign
+      ? { gate: foreign, limits: null }
+      : next
+        ? await this.checkStep(entry, next)
+        : { gate: ALLOWED, limits: null };
     const { gate } = checked;
     const decided = await this.recordGate(entry, next?.index ?? null, gate, now);
     const move = nextMove(decided.action, decided.steps, { gate, nodes: read.nodes, now });

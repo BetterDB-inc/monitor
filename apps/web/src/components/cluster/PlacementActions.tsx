@@ -612,13 +612,16 @@ export function PlacementActions({
   pausedAt,
   settings,
   mode,
+  storedMode = mode,
 }: {
   connectionId: string;
   pausedAt: number | null;
   settings: PlacementSettings;
   mode: PlacementMode;
+  storedMode?: PlacementMode;
 }) {
   const approving = mode === 'approve';
+  const pausable = storedMode === 'approve' || storedMode === 'auto';
   const canMutate = useCanMutate();
   const { actions, finished, error, approve, reject, cancel, rollBack } =
     usePlacementActions(connectionId);
@@ -645,7 +648,7 @@ export function PlacementActions({
   });
   return (
     <div className="space-y-3">
-      <PauseControl connectionId={connectionId} pausedAt={pausedAt} canPause={approving} />
+      <PauseControl connectionId={connectionId} pausedAt={pausedAt} canPause={approving || pausable} />
       {approving && !canMutate && (
         <p className="text-muted-foreground">
           Only an admin can approve, reject, cancel, roll back or pause slot moves.

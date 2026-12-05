@@ -127,6 +127,7 @@ import {
   variantPayloadSchemaFor,
   MEMORY_PROPOSAL_DEFAULT_EXPIRY_MS,
   memoryForgetTargetDiscriminator,
+  placementAutoFieldsOf,
 } from '@betterdb/shared';
 import type { ClientAnalyticsRollup, ClientSnapshotGroupRow } from '@betterdb/shared';
 import {
@@ -155,6 +156,7 @@ import type {
   KvCacheSampleQuery,
   KvCacheSampleTotals,
   PlacementActionExpect,
+  PlacementCreateOptions,
   PlacementRollbackLink,
 } from '../../common/interfaces/storage-port.interface';
 import type {
@@ -163,11 +165,13 @@ import type {
   ReadinessDimensionKey,
   ScalingReadinessSettings,
   PlacementPolicy,
-  PlacementAutoOptIn,
   PlacementModeWrite,
   PlacementModeSaved,
   PlacementSettingsWrite,
+  PlacementPauseSaved,
   PlacementPauseWrite,
+  PlacementAutoPauseWrite,
+  PlacementAutoDropWrite,
   PlacementAction,
   PlacementActionListParams,
   PlacementActionPage,
@@ -1563,7 +1567,10 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       version: current?.version ?? 0,
       updatedAt: write.updatedAt,
       ...(current?.pausedAt !== undefined ? { pausedAt: current.pausedAt } : {}),
-      ...optInOf(write.autoOptIn === undefined ? current?.autoOptIn : write.autoOptIn),
+      ...placementAutoFieldsOf(
+        write.autoOptIn === undefined ? current?.autoOptIn : write.autoOptIn,
+        write.autoOptIn === undefined ? current?.autoDrop : undefined,
+      ),
     };
     this.placementPolicies.set(write.connectionId, policy);
     return { policy: structuredClone(policy), replacedMode: current?.mode ?? null };
@@ -1575,6 +1582,9 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
   ): Promise<PlacementPolicy | null> {
     const current = this.placementPolicies.get(write.connectionId);
     if ((current?.version ?? 0) !== expectedVersion) return null;
+    if (write.autoOptInAt !== undefined && (current?.autoOptIn?.at ?? null) !== write.autoOptInAt) {
+      return null;
+    }
     const policy: PlacementPolicy = {
       connectionId: write.connectionId,
       mode: current?.mode ?? write.modeIfNew,
@@ -1582,14 +1592,16 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       version: expectedVersion + 1,
       updatedAt: write.updatedAt,
       ...(current?.pausedAt !== undefined ? { pausedAt: current.pausedAt } : {}),
-      ...optInOf(current?.autoOptIn),
+      ...placementAutoFieldsOf(current?.autoOptIn, current?.autoDrop),
     };
     this.placementPolicies.set(write.connectionId, policy);
     return structuredClone(policy);
   }
 
-  async savePlacementPause(write: PlacementPauseWrite): Promise<PlacementPolicy> {
+  async savePlacementPause(write: PlacementPauseWrite): Promise<PlacementPauseSaved> {
     const current = this.placementPolicies.get(write.connectionId);
+    const replacedPausedAt = current?.pausedAt ?? null;
+    const pausedAt = write.pausedAt === null ? null : (replacedPausedAt ?? write.pausedAt);
     const policy: PlacementPolicy = {
       connectionId: write.connectionId,
       mode: current?.mode ?? write.modeIfNew,
@@ -1597,8 +1609,38 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       version: current?.version ?? 0,
       updatedAt: write.updatedAt,
       ...(current?.invalid ? { invalid: current.invalid } : {}),
-      ...(write.pausedAt === null ? {} : { pausedAt: write.pausedAt }),
-      ...optInOf(current?.autoOptIn),
+      ...(pausedAt === null ? {} : { pausedAt }),
+      ...placementAutoFieldsOf(current?.autoOptIn, current?.autoDrop),
+    };
+    this.placementPolicies.set(write.connectionId, policy);
+    return { policy: structuredClone(policy), replacedPausedAt };
+  }
+
+  async pausePlacementAuto(write: PlacementAutoPauseWrite): Promise<PlacementPolicy | null> {
+    const current = this.placementPolicies.get(write.connectionId);
+    if (current?.mode !== 'auto' || typeof current.pausedAt === 'number') return null;
+    const policy: PlacementPolicy = {
+      ...current,
+      pausedAt: write.pausedAt,
+      updatedAt: write.updatedAt,
+    };
+    this.placementPolicies.set(write.connectionId, policy);
+    return structuredClone(policy);
+  }
+
+  async dropPlacementAuto(write: PlacementAutoDropWrite): Promise<PlacementPolicy | null> {
+    const current = this.placementPolicies.get(write.connectionId);
+    if (current?.mode !== 'auto' || current.autoOptIn?.at !== write.optInAt) return null;
+    if (write.version !== undefined && current.version !== write.version) return null;
+    const policy: PlacementPolicy = {
+      connectionId: current.connectionId,
+      mode: 'approve',
+      settings: current.settings,
+      version: current.version,
+      updatedAt: write.updatedAt,
+      ...(current.invalid ? { invalid: current.invalid } : {}),
+      ...(current.pausedAt !== undefined ? { pausedAt: current.pausedAt } : {}),
+      autoDrop: structuredClone(write.drop),
     };
     this.placementPolicies.set(write.connectionId, policy);
     return structuredClone(policy);
@@ -1655,12 +1697,14 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
   async createPlacementActionIfNoneOpen(
     action: PlacementAction,
     steps: PlacementStep[],
+    options: PlacementCreateOptions = {},
   ): Promise<PlacementAction | null> {
     const taken = [...this.placementActions.values()].some(
       (each) =>
         each.connectionId === action.connectionId &&
-        each.sourceShardId === action.sourceShardId &&
-        PLACEMENT_OPEN_STATES.includes(each.state),
+        PLACEMENT_OPEN_STATES.includes(each.state) &&
+        (each.sourceShardId === action.sourceShardId ||
+          (options.aloneOnConnection === true && each.state !== 'proposed')),
     );
     return taken ? null : this.createPlacementAction(action, steps);
   }
@@ -1690,6 +1734,8 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
           (!params.startedOnly || action.startedAt !== null) &&
           (params.verifiedFrom === undefined ||
             (action.verifiedAt !== null && action.verifiedAt >= params.verifiedFrom)) &&
+          (params.endedFrom === undefined ||
+            (action.endedAt !== null && action.endedAt >= params.endedFrom)) &&
           (params.openOrEndedFrom === undefined ||
             action.endedAt === null ||
             action.endedAt >= params.openOrEndedFrom) &&
@@ -1730,6 +1776,19 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       (expect.anomalyEventIds !== undefined &&
         current.anomalyEventIds.length !== expect.anomalyEventIds) ||
       (expect.rolledBackBy !== undefined && current.rolledBackBy !== expect.rolledBackBy)
+    ) {
+      return null;
+    }
+    if (
+      patch.state === 'approved' &&
+      [...this.placementActions.values()].some(
+        (other) =>
+          other.id !== id &&
+          other.connectionId === current.connectionId &&
+          other.modeAtCreation === 'auto' &&
+          other.state !== 'proposed' &&
+          PLACEMENT_OPEN_STATES.includes(other.state),
+      )
     ) {
       return null;
     }
@@ -1819,10 +1878,16 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     const steps = this.placementSteps.get(actionId);
     const position = steps?.findIndex((each) => each.index === index) ?? -1;
     if (!steps || position < 0 || steps[position].state !== 'planned') return null;
+    const { requireAuto, ...written } = claim;
+    if (requireAuto) {
+      const connectionId = this.placementActions.get(actionId)?.connectionId;
+      const mode = connectionId ? this.placementPolicies.get(connectionId)?.mode : undefined;
+      if (mode !== undefined && mode !== 'auto') return null;
+    }
     this.placementClaims += 1;
     const next: PlacementStep = {
       ...steps[position],
-      ...claim,
+      ...written,
       state: 'sending',
       claimOrder: this.placementClaims,
     };
@@ -3391,8 +3456,4 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
   }
 }
 
-function optInOf(
-  optIn: PlacementAutoOptIn | null | undefined,
-): { autoOptIn?: PlacementAutoOptIn } {
-  return optIn ? { autoOptIn: structuredClone(optIn) } : {};
-}
+

@@ -89,7 +89,7 @@ Advanced monitoring events for anomaly detection and performance tracking:
 | `placement.action.started` | Slot move started | The first step of a slot move started from this monitor is sent |
 | `placement.action.completed` | Slot move verified | A finished slot move was measured: it helped, did not help as projected, could not be judged, or made things worse and was kept |
 | `placement.action.rolled_back` | Slot move rolled back | The rollback of a slot move ended, or the guard stopped a slot move |
-| `placement.mode.changed` | Placement mode changed | An admin changed the placement mode of a cluster |
+| `placement.mode.changed` | Placement mode changed | An admin changed the placement mode of a cluster or paused it in Auto, Auto paused itself, or the monitor dropped Auto to Approve |
 
 ### Enterprise Tier
 
@@ -829,7 +829,7 @@ Fires when a rollback ends and when the guard stops a slot move. `actionId` is t
 
 #### placement.mode.changed (Pro)
 
-Fires when the stored [placement mode](./anomaly-detection.md#placement-modes) of a cluster changes. Saving the mode it already has sends nothing. `from` and `to` are the modes, and `reason` is `admin` for a change an admin made. `actor` says who made it: `via` is `session`, `token`, `cli`, `system` or `anonymous`, with the `userId` (`anonymous` without sign-in) and the `email`, `null` when none is known. `detail` is `null` for a change an admin made.
+Fires when the stored [placement mode](./anomaly-detection.md#placement-modes) of a cluster changes, and when Auto is paused. Saving the mode it already has sends nothing, and so does a cluster stored in Auto that starts or stops running as Approve, for example on `host_changed`, a lapsed licence or `BETTERDB_PLACEMENT_AUTO` off, since its stored mode stays `auto`. `from` and `to` are the modes. `reason` is `admin` for a change an admin made, and `paused` when an admin pauses slot moves in Auto, which keeps the mode (`from` and `to` are both `auto`). A pause sends it only when slot moves were not paused already, so two pauses made at once, also on two monitors, send it once and keep the first pause time. It is `foreign_job` when Auto paused itself because a slot migration it did not start is listed on the cluster: `from` and `to` are both `auto`, the actor is the `system`, and `detail` names the job. When the monitor [drops Auto to Approve](./anomaly-detection.md#placement-modes) it is `unsupported`, `circuit_breaker` or `policy_loosened`, with the `system` actor (`userId` `system:placement`, `email` `null`) and the reason in words in `detail`; only one monitor sends it when several share the storage. `actor` says who made it: `via` is `session`, `token`, `cli`, `system` or `anonymous`, with the `userId` (`anonymous` without sign-in) and the `email`, `null` when none is known. `detail` is `null` for a change an admin made.
 
 ```json
 {

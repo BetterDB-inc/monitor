@@ -46,7 +46,10 @@ import type {
   PlacementModeWrite,
   PlacementModeSaved,
   PlacementSettingsWrite,
+  PlacementPauseSaved,
   PlacementPauseWrite,
+  PlacementAutoPauseWrite,
+  PlacementAutoDropWrite,
   PlacementAction,
   PlacementActionListParams,
   PlacementActionPage,
@@ -617,6 +620,10 @@ export interface PlacementActionExpect {
   rolledBackBy?: string | null;
 }
 
+export interface PlacementCreateOptions {
+  aloneOnConnection?: boolean;
+}
+
 export interface PlacementRollbackLink {
   from: readonly PlacementActionState[];
   rolledBackBy: string | null;
@@ -900,11 +907,14 @@ export interface StoragePort {
     write: PlacementSettingsWrite,
     expectedVersion: number,
   ): Promise<PlacementPolicy | null>;
-  savePlacementPause(write: PlacementPauseWrite): Promise<PlacementPolicy>;
+  savePlacementPause(write: PlacementPauseWrite): Promise<PlacementPauseSaved>;
+  pausePlacementAuto(write: PlacementAutoPauseWrite): Promise<PlacementPolicy | null>;
+  dropPlacementAuto(write: PlacementAutoDropWrite): Promise<PlacementPolicy | null>;
   createPlacementAction(action: PlacementAction, steps: PlacementStep[]): Promise<PlacementAction>;
   createPlacementActionIfNoneOpen(
     action: PlacementAction,
     steps: PlacementStep[],
+    options?: PlacementCreateOptions,
   ): Promise<PlacementAction | null>;
   createPlacementRollback(
     rollback: PlacementAction,

@@ -14,6 +14,7 @@ import type {
   PlacementStepState,
 } from '@betterdb/shared';
 import type { RebalanceMove, RebalancePlan } from '../anomaly-detection/rebalance-planner';
+import { placementBudgetOf } from './placement-gate';
 import {
   followRun,
   matchesJob,
@@ -173,6 +174,19 @@ function blockedSince(action: PlacementAction, stepIndex: number, now: number): 
     since = decision.at;
   }
   return since;
+}
+
+export function placementAutoBudget(
+  action: Pick<PlacementAction, 'kind' | 'modeAtCreation'>,
+): boolean {
+  return action.modeAtCreation === 'auto' && action.kind !== 'rollback';
+}
+
+export function placementBudgetLimits(
+  action: Pick<PlacementAction, 'kind' | 'modeAtCreation'>,
+  settings: Pick<PlacementSettings, 'maxMigrationsPerHour' | 'maxBytesPerHour'>,
+): { maxMigrationsPerHour: number; maxBytesPerHour: number } {
+  return placementBudgetOf(placementAutoBudget(action), settings);
 }
 
 export function nextMove(

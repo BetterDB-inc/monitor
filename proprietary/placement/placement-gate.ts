@@ -7,7 +7,7 @@ import type {
   PlacementMaintenanceWindow,
   PlacementSettings,
 } from '@betterdb/shared';
-import { placementLatencyLimitMs } from '@betterdb/shared';
+import { autoBudgetOf, placementLatencyLimitMs, windowStartMinute } from '@betterdb/shared';
 
 export const PLACEMENT_EPOCH_WINDOW_MS = 5 * 60_000;
 export const PLACEMENT_BUDGET_USED: PlacementBlocker = {
@@ -15,21 +15,42 @@ export const PLACEMENT_BUDGET_USED: PlacementBlocker = {
   scope: 'cluster',
   detail: 'The hourly migration budget is used up.',
 };
+export const PLACEMENT_AUTO_BUDGET_USED: PlacementBlocker = {
+  kind: 'budget',
+  scope: 'cluster',
+  detail: 'Half of the hourly migration budget, all that Auto may use, is used up.',
+};
 
 const MIB = 1024 ** 2;
 
 const sizeText = (bytes: number) =>
   bytes >= MIB ? `${Math.round(bytes / MIB)} MiB` : `${Math.round(bytes)} bytes`;
 
+export function placementBudgetOf(
+  auto: boolean,
+  settings: Pick<PlacementSettings, 'maxMigrationsPerHour' | 'maxBytesPerHour'>,
+): { maxMigrationsPerHour: number; maxBytesPerHour: number } {
+  return auto
+    ? autoBudgetOf(settings)
+    : {
+        maxMigrationsPerHour: settings.maxMigrationsPerHour,
+        maxBytesPerHour: settings.maxBytesPerHour,
+      };
+}
+
 export function placementMoveTooBig(
   bytes: number,
-  settings: Pick<PlacementSettings, 'maxBytesPerHour'>,
+  settings: Pick<PlacementSettings, 'maxMigrationsPerHour' | 'maxBytesPerHour'>,
+  auto = false,
 ): PlacementBlocker | null {
-  if (bytes <= settings.maxBytesPerHour) return null;
+  const limit = placementBudgetOf(auto, settings).maxBytesPerHour;
+  if (bytes <= limit) return null;
   return {
     kind: 'budget',
     scope: 'cluster',
-    detail: `This move would copy about ${sizeText(bytes)}, more than the ${sizeText(settings.maxBytesPerHour)} maxBytesPerHour allows in an hour.`,
+    detail: auto
+      ? `This move would copy about ${sizeText(bytes)}, more than the ${sizeText(limit)} that half of maxBytesPerHour allows in an hour in Auto.`
+      : `This move would copy about ${sizeText(bytes)}, more than the ${sizeText(limit)} maxBytesPerHour allows in an hour.`,
   };
 }
 
@@ -155,8 +176,7 @@ export function insideMaintenanceWindow(
   if (windows.length === 0) return true;
   const today = Math.floor(now / DAY_MS) * DAY_MS;
   return windows.some((window) => {
-    const [hours, minutes] = window.start.split(':').map(Number);
-    const offset = (hours * 60 + minutes) * 60_000;
+    const offset = windowStartMinute(window) * 60_000;
     return [today, today - DAY_MS].some((day) => {
       const start = day + offset;
       return (
@@ -226,16 +246,21 @@ export function placementGate(
     const kind = CLUSTER_EVENTS[event.metricType];
     if (kind) raise(kind, 'cluster', `An open ${event.metricType} event.`);
   }
-  const tooBig = placementMoveTooBig(facts.moveBytes, settings);
+  const auto = purpose === 'auto';
+  const limits = placementBudgetOf(auto, settings);
+  const tooBig = placementMoveTooBig(facts.moveBytes, settings, auto);
   if (tooBig) {
     raise('budget', 'cluster', tooBig.detail);
-  } else if (placementBudgetSpent(facts.budget, facts.moveBytes, settings)) {
-    raise('budget', 'cluster', PLACEMENT_BUDGET_USED.detail);
-  } else if (facts.budget.jobsUsed + facts.moveCount > settings.maxMigrationsPerHour) {
+  } else if (placementBudgetSpent(facts.budget, facts.moveBytes, limits)) {
+    raise('budget', 'cluster', (auto ? PLACEMENT_AUTO_BUDGET_USED : PLACEMENT_BUDGET_USED).detail);
+  } else if (facts.budget.jobsUsed + facts.moveCount > limits.maxMigrationsPerHour) {
+    const budget = auto
+      ? 'half of the hourly migration budget, all that Auto may use,'
+      : 'the hourly migration budget,';
     raise(
       'budget',
       'cluster',
-      `The plan's ${facts.moveCount} moves would go over the hourly migration budget, which has ${settings.maxMigrationsPerHour - facts.budget.jobsUsed} left.`,
+      `The plan's ${facts.moveCount} moves would go over ${budget} which has ${limits.maxMigrationsPerHour - facts.budget.jobsUsed} left.`,
     );
   }
   if (facts.paused) raise('paused', 'cluster', 'An admin paused slot moves.');
