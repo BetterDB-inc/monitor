@@ -368,11 +368,14 @@ export class ActionsService {
   }
 
   viewOf(action: Action, gate: ActionGateResult | null, now = Date.now()): ActionView {
+    const handler = this.handlers.get(action.kind);
+    const ignoreKey = handler?.ignoreKeyOf?.(action) ?? null;
     return {
       ...action,
       gate,
       revertible: this.revertBlocker(action, now) === null,
-      ignoreKey: this.handlers.get(action.kind)?.ignoreKeyOf?.(action) ?? null,
+      ignoreKey,
+      ignoreLabel: ignoreKey === null ? null : (handler?.ignoreLabelOf?.(ignoreKey) ?? ignoreKey),
     };
   }
 
@@ -520,18 +523,14 @@ export class ActionsService {
     } else {
       const trimmed = reason?.trim().slice(0, REJECTED_REASON_MAX) || null;
       // The ignore is stored before the reject, so a failed write leaves the action open to
-      // try again. Only the request that stored it takes it back, and only while the action
-      // is open or after it went ahead anyway: one that closed meanwhile, for instance
-      // expired because of this ignore, keeps it.
+      // try again. Only the request that stored it takes it back, and only when the action is
+      // still open or went ahead anyway.
       const ignore = ignoreKey !== null ? this.ignoreOf(action, ignoreKey, request) : null;
       const inserted = ignore !== null && (await this.storage.addActionIgnore(ignore));
-      const takeBack = async (state: ActionState | undefined) => {
-        if (!inserted || ignore === null) return;
-        if (state === 'expired' || state === 'rejected') {
-          ignored = ignore;
-          return;
+      const takeBack = async () => {
+        if (inserted && ignore !== null) {
+          await this.storage.removeActionIgnore(ignore.connectionId, ignore.kind, ignore.key);
         }
-        await this.storage.removeActionIgnore(ignore.connectionId, ignore.kind, ignore.key);
       };
       let rejected: Action | null;
       try {
@@ -548,7 +547,7 @@ export class ActionsService {
             message: ignore !== null ? ACTION_IGNORED_MESSAGE : 'Cancelled before it ran.',
           }));
       } catch (err) {
-        await takeBack(undefined);
+        await takeBack();
         throw err;
       }
       if (rejected) {
@@ -556,8 +555,19 @@ export class ActionsService {
         ignored = ignore;
       } else {
         const current = await this.storage.getAction(id);
-        await takeBack(current?.state);
-        result = { status: 'not_proposed', state: current?.state ?? action.state };
+        if (
+          ignore !== null &&
+          current &&
+          (current.state === 'expired' || current.state === 'rejected')
+        ) {
+          // It closed meanwhile, for instance expired because of this ignore. What was asked
+          // for holds: it is not proposed again, so the ignore stays and the answer says so.
+          result = { status: 'rejected', action: current };
+          if (inserted) ignored = ignore;
+        } else {
+          await takeBack();
+          result = { status: 'not_proposed', state: current?.state ?? action.state };
+        }
       }
     }
     this.record(request, {
@@ -597,9 +607,15 @@ export class ActionsService {
     request: ActionRequest,
   ): Promise<ActionIgnoreView> {
     const ignore = this.ignoreOf(action, key, request);
-    await this.storage.addActionIgnore(ignore);
-    this.recordIgnore(request, action, ignore);
-    return this.ignoreViewOf(ignore);
+    if (await this.storage.addActionIgnore(ignore)) {
+      this.recordIgnore(request, action, ignore);
+      return this.ignoreViewOf(ignore);
+    }
+    // Already switched off: answer with who did it and when, and record nothing new.
+    const stored = (await this.storage.listActionIgnores(ignore.connectionId, ignore.kind)).find(
+      (each) => each.key === key,
+    );
+    return this.ignoreViewOf(stored ?? ignore);
   }
 
   private recordIgnore(request: ActionRequest, action: Action, ignore: ActionIgnore): void {

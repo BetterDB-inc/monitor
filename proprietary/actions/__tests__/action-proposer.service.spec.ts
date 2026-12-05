@@ -1,3 +1,4 @@
+import type { Logger } from '@nestjs/common';
 import { ACTION_PROPOSAL_TTL_MS } from '@betterdb/shared';
 import { ActionProposerService } from '../action-proposer.service';
 import { ACTION_IGNORED_MESSAGE, newAction } from '../actions.service';
@@ -176,13 +177,12 @@ describe('ActionProposerService', () => {
     const run = proposer(k);
     const now = Date.now();
     const list = k.storage.listActions.bind(k.storage);
+    // The first page of successful actions holds none of the reverts; the second is the
+    // real listing.
     const spy = jest.spyOn(k.storage, 'listActions').mockImplementation(async (id, params) => {
-      const page = await list(id, params);
-      // The first page of successful actions holds none of the reverts.
-      if (params.states?.[0] === 'succeeded' && !params.cursor) {
-        return { items: [], nextCursor: 'more' };
-      }
-      return page;
+      if (params.states?.[0] !== 'succeeded') return list(id, params);
+      if (!params.cursor) return { items: [], nextCursor: 'more' };
+      return list(id, { ...params, cursor: undefined });
     });
     const original = await k.storage.createActionIfNoneOpen(
       newAction('seed', 'config_set', draft('drift:p:a'), 'approve', now - 2 * day),
@@ -206,9 +206,16 @@ describe('ActionProposerService', () => {
       await k.storage.transitionAction(id, ['running'], { state: 'succeeded', endedAt });
     }
     k.handlers[0].discover.mockResolvedValue([draft('drift:p:a')]);
+    const warn = jest.spyOn((run as unknown as { logger: Logger }).logger, 'warn');
     await run.tick(now);
+    expect(warn).not.toHaveBeenCalled();
     expect((await stored(k)).filter((each) => each.state === 'proposed')).toEqual([]);
     expect(spy).toHaveBeenCalledWith('seed', expect.objectContaining({ cursor: 'more' }));
+    // Seven days after the revert ended it is proposed again.
+    await run.tick(now + 6 * day + 60_000);
+    expect(
+      (await stored(k)).filter((each) => each.state === 'proposed').map((each) => each.findingKey),
+    ).toEqual(['drift:p:a']);
   });
 
   it('does not read the rejection history when nothing was found', async () => {

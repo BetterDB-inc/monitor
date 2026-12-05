@@ -26,6 +26,14 @@ export const PERSIST_LABEL = 'Also run CONFIG REWRITE.';
 export const PERSIST_NOTE =
   "This writes the node's whole running configuration to its config file, not only this change. It fails when the node has no config file or the file is read-only. Where an operator or a Helm chart owns the configuration, change it there instead; a restart will otherwise undo this.";
 
+// A drift fix or a revert sets each node from the value recorded for it, so it goes on past a
+// node that no longer holds that value.
+function perNodeRun(action: Pick<ActionView, 'kind' | 'payload'>): boolean {
+  if (action.kind !== 'config_set') return false;
+  const payload = action.payload as { source?: string; targets?: unknown };
+  return payload.source === 'drift' || payload.targets !== undefined;
+}
+
 export function CommandBlock({ action }: { action: Pick<ActionView, 'commands'> }) {
   if (action.commands.length === 0) {
     return <p className="text-sm text-muted-foreground">No command needs to be sent.</p>;
@@ -239,9 +247,8 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
                       onChange={(event) => setIgnore(event.target.checked)}
                     />
                     <span>
-                      Stop proposing this for{' '}
-                      <code>{(action.payload as { parameter?: string }).parameter}</code> on this
-                      cluster
+                      Stop proposing this for <code>{action.ignoreLabel ?? action.ignoreKey}</code>{' '}
+                      on this cluster
                     </span>
                   </label>
                 )}
@@ -276,7 +283,9 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
           <DialogHeader>
             <DialogTitle>Run this action?</DialogTitle>
             <DialogDescription>
-              BetterDB sends these commands one node at a time and stops at the first failure.
+              {perNodeRun(action)
+                ? 'BetterDB sends these commands one node at a time. A node whose value changed since this was proposed, or that left the cluster, is left alone and the others still run; any other failure stops the run.'
+                : 'BetterDB sends these commands one node at a time and stops at the first failure.'}
             </DialogDescription>
           </DialogHeader>
           <CommandBlock action={action} />

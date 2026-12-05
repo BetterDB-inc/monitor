@@ -50,6 +50,8 @@ export const CONFIG_ACTIONS_FLAG = 'BETTERDB_CONFIG_ACTIONS';
 export const CONFIG_DRIFT_WAIT_MS = 30 * 60_000;
 export const CONFIG_DRIFT_READ_EVERY_MS = 10 * 60_000;
 export const CONFIG_DRIFT_HISTORY_MS = 30 * 24 * 60 * 60_000;
+// A drift fix that failed is not proposed again for this long, unless the picture changes.
+export const CONFIG_DRIFT_FAILED_MS = 24 * 60 * 60_000;
 
 export interface ConfigFix {
   hazardId: string;
@@ -115,8 +117,6 @@ interface DriftState {
   firstSeen: Map<string, number>;
   // Read once per drift read, on the first tick that has something due.
   fixes?: Map<string, DriftFix[]>;
-  // Findings an action took since the read; they stay out until the next read.
-  taken: Set<string>;
 }
 
 export function configValueOf(reply: unknown, parameter: string): string | null {
@@ -311,12 +311,7 @@ export class ConfigSetKind implements ActionKindHandler {
       // A read that could not see every node proposes nothing, but does not start the
       // 30 minutes again: only a read that sees the picture change does.
       const before = state?.firstSeen ?? new Map<string, number>();
-      const read: DriftState = {
-        readAt: now,
-        candidates: [],
-        firstSeen: before,
-        taken: new Set(),
-      };
+      const read: DriftState = { readAt: now, candidates: [], firstSeen: before };
       state = read;
       this.drift.set(connectionId, read);
       const candidates = await this.readDrift(connectionId);
@@ -338,32 +333,36 @@ export class ConfigSetKind implements ActionKindHandler {
     );
     const wanted = due.filter((candidate) => !ignored.has(candidate.key));
     if (wanted.length === 0) return [];
-    let { fixes } = state;
-    if (!fixes) {
-      const history = await this.driftHistory(connectionId, now, readAt);
-      fixes = state.fixes = history.fixes;
-      for (const key of history.taken) state.taken.add(key);
-    } else {
-      for (const key of await this.openDriftKeys(connectionId)) state.taken.add(key);
+    const fixes = (state.fixes ??= await this.driftFixes(connectionId, now));
+    const drafts: ActionDraft[] = [];
+    for (const candidate of wanted) {
+      if (await this.taken(connectionId, candidate.findingKey, readAt, now)) continue;
+      drafts.push(this.driftDraft(candidate, this.changedBackAt(candidate, fixes)));
     }
-    const { taken } = state;
-    return wanted
-      .filter((candidate) => !taken.has(candidate.findingKey))
-      .map((candidate) => this.driftDraft(candidate, this.changedBackAt(candidate, fixes)));
+    return drafts;
   }
 
-  // Between reads only the actions approved or running now are looked up, not 30 days.
-  private async openDriftKeys(connectionId: string): Promise<string[]> {
-    const items = await listAllActions(this.deps.storage, connectionId, {
-      states: ['approved', 'running'],
+  // An action approved or running for the finding, one that ended after the read that saw it,
+  // or one that failed in the last day. One lookup by finding key, so it runs on every tick.
+  private async taken(
+    connectionId: string,
+    findingKey: string,
+    readAt: number,
+    now: number,
+  ): Promise<boolean> {
+    const { items } = await this.deps.storage.listActions(connectionId, {
       kinds: [this.kind],
+      findingKey,
+      states: ['approved', 'running', 'succeeded', 'failed'],
+      limit: 20,
     });
-    return items
-      .filter(
-        (action) =>
-          sourceOf(action.payload as ConfigSetPayload) === 'drift' && action.revertOf === null,
-      )
-      .map((action) => action.findingKey);
+    return items.some((action) => {
+      if (action.revertOf !== null) return false;
+      const ended = action.endedAt ?? action.createdAt;
+      if (action.state === 'approved' || action.state === 'running') return true;
+      if (action.state === 'failed') return ended >= now - CONFIG_DRIFT_FAILED_MS;
+      return ended >= readAt;
+    });
   }
 
   // null when a node or its version could not be read.
@@ -431,27 +430,20 @@ export class ConfigSetKind implements ActionKindHandler {
     );
   }
 
-  // fixes: the nodes each parameter was set on by a drift fix that still stands, over the last
-  // 30 days. taken: findings an approved or running action is fixing, or one fixed since the
-  // last read, so they are not checked again on every tick until the next read.
-  private async driftHistory(
-    connectionId: string,
-    now: number,
-    readAt: number,
-  ): Promise<{ fixes: Map<string, DriftFix[]>; taken: Set<string> }> {
+  // The nodes each parameter was set on by a drift fix that still stands, over the last 30
+  // days. Read once per drift read.
+  private async driftFixes(connectionId: string, now: number): Promise<Map<string, DriftFix[]>> {
     const items = await listAllActions(this.deps.storage, connectionId, {
-      states: ['approved', 'running', 'succeeded'],
+      states: ['succeeded'],
       kinds: [this.kind],
       createdFrom: now - CONFIG_DRIFT_HISTORY_MS - ACTION_PROPOSAL_TTL_MS,
     });
     const fixes = new Map<string, DriftFix[]>();
-    const taken = new Set<string>();
     for (const action of items) {
       const payload = action.payload as ConfigSetPayload;
       if (sourceOf(payload) !== 'drift' || action.revertOf !== null) continue;
+      if (action.revertedBy !== null) continue;
       const ended = action.endedAt ?? action.createdAt;
-      if (action.state !== 'succeeded' || ended >= readAt) taken.add(action.findingKey);
-      if (action.state !== 'succeeded' || action.revertedBy !== null) continue;
       if (ended < now - CONFIG_DRIFT_HISTORY_MS) continue;
       const key = driftParameterOf(payload.parameter)?.name;
       if (!key) continue;
@@ -463,7 +455,7 @@ export class ConfigSetKind implements ActionKindHandler {
         ]);
       }
     }
-    return { fixes, taken };
+    return fixes;
   }
 
   // When an odd node was last set to this target from the value it holds again now: only then

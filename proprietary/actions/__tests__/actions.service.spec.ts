@@ -495,13 +495,13 @@ describe('ActionsService', () => {
       expect((await k.storage.listActionIgnores('seed')).map((each) => each.key)).toEqual(['p']);
     });
 
-    it('keeps the ignore when the action closed meanwhile, as when it expired because of it', async () => {
+    it('keeps the ignore and answers success when the action closed meanwhile, as when it expired because of it', async () => {
       const k = await kit([ignorable()]);
       const action = await propose(k);
       await k.storage.transitionAction(action.id, ['proposed'], { state: 'expired' });
       expect(
         await k.service.reject('seed', action.id, undefined, adminRequest(), { ignore: true }),
-      ).toMatchObject({ status: 'not_proposed', state: 'expired' });
+      ).toMatchObject({ status: 'rejected', action: { state: 'expired' } });
       expect((await k.storage.listActionIgnores('seed')).map((each) => each.key)).toEqual(['p']);
       expect(k.activity.record).toHaveBeenCalledWith(
         expect.objectContaining({ action: 'action.ignore.add' }),
@@ -546,6 +546,25 @@ describe('ActionsService', () => {
       });
     });
 
+    it('answers with the stored ignore and records nothing when it was already switched off', async () => {
+      const k = await kit([ignorable()]);
+      const action = await finished(k);
+      await k.storage.addActionIgnore({
+        connectionId: 'seed',
+        kind: 'config_set',
+        key: 'p',
+        createdAt: 1,
+        createdBy: 'u2',
+      });
+      expect(await k.service.ignore('seed', action.id, adminRequest())).toMatchObject({
+        status: 'ignored',
+        ignore: { key: 'p', createdAt: 1, createdBy: 'u2' },
+      });
+      expect(k.activity.record).not.toHaveBeenCalledWith(
+        expect.objectContaining({ action: 'action.ignore.add' }),
+      );
+    });
+
     it('removes an ignore and records it, and says when there was none', async () => {
       const k = await kit([ignorable()]);
       const action = await propose(k);
@@ -561,10 +580,16 @@ describe('ActionsService', () => {
     it('shows on a view what stopping would switch off', async () => {
       const k = await kit([ignorable()]);
       const action = await propose(k);
-      expect((await k.service.view('seed', action.id))?.ignoreKey).toBe('p');
+      expect(await k.service.view('seed', action.id)).toMatchObject({
+        ignoreKey: 'p',
+        ignoreLabel: 'p (old-p)',
+      });
       const plain = await kit();
       const other = await propose(plain);
-      expect((await plain.service.view('seed', other.id))?.ignoreKey).toBeNull();
+      expect(await plain.service.view('seed', other.id)).toMatchObject({
+        ignoreKey: null,
+        ignoreLabel: null,
+      });
     });
   });
 

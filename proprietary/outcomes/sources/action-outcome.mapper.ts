@@ -5,6 +5,7 @@ import type {
   OutcomeRecord,
   OutcomeVerdict,
 } from '@betterdb/shared';
+import { actionNodeMayHaveChanged } from '@betterdb/shared';
 import { outcomeId } from '../outcome-source';
 
 const KINDS: Record<NativeActionKind, OutcomeActionKind> = {
@@ -16,9 +17,15 @@ const plural = (count: number, word: string) => `${count} ${word}${count === 1 ?
 
 function succeededDetail(action: Action): string {
   if (action.kind === 'migration_cancel') return 'The stuck migration stopped.';
-  const changed = (action.result?.nodes ?? []).filter((node) => node.status === 'done').length;
-  if (changed === 0) return 'Every node already had the value; nothing was changed.';
-  return `Set on ${plural(changed, 'node')}; values now match.`;
+  const nodes = action.result?.nodes ?? [];
+  // A run found in place after a restart can hold a node that was sent the command but whose
+  // answer was never stored: it counts as set.
+  const changed = nodes.filter(actionNodeMayHaveChanged).length;
+  if (changed > 0) return `Set on ${plural(changed, 'node')}; values now match.`;
+  if (nodes.length > 0 && nodes.every((node) => node.status === 'skipped')) {
+    return 'Every node already had the value; nothing was changed.';
+  }
+  return 'Values now match.';
 }
 
 function judged(action: Action): { verdict: OutcomeVerdict; detail: string } {

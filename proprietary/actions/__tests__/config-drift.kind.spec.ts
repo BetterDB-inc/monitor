@@ -1,6 +1,7 @@
 import {
   SECRET_CONFIG_PARAMETERS,
   type Action,
+  type ActionListParams,
   type ActionNodeResult,
   type ConfigSetPayload,
 } from '@betterdb/shared';
@@ -458,41 +459,32 @@ describe('ConfigSetKind drift discovery', () => {
       expect(await kind.discover('seed')).toHaveLength(1);
     });
 
-    it('leaves out a difference an approved action is fixing, or one fixed since the last read', async () => {
+    it.each<[string, Action['state'], (readAt: number) => number | null, boolean]>([
+      ['an approved action is fixing', 'approved', () => null, false],
+      ['a running action is fixing', 'running', () => null, false],
+      ['an action fixed after the read, even between ticks', 'succeeded', (at) => at + 1, false],
+      ['an action fixed before the read', 'succeeded', (at) => at - 1, true],
+      ['an action failed in the last day', 'failed', (at) => at - 23 * 60 * MINUTE, false],
+      ['an action failed more than a day ago', 'failed', (at) => at - 25 * 60 * MINUTE, true],
+    ])('when %s, proposes it: %s', async (_name, state, endedAt, proposed) => {
       const kit = setup(fakeNodes(['100', '100', '0']));
       const [draft] = await kit.settle();
-      const taken = (state: Action['state'], endedAt: number | null) =>
-        configSetAction({
-          findingKey: draft.findingKey,
-          state,
-          endedAt,
-          payload: draft.payload,
-        });
-      // Between reads only the open actions are looked up, and what they took stays out
-      // until the next read.
-      kit.storage.listActions.mockResolvedValueOnce({
-        items: [taken('approved', null)],
+      const readAt = kit.clock.now;
+      kit.storage.listActions.mockImplementation(async (_id: string, params: ActionListParams) => ({
+        items:
+          params.findingKey === draft.findingKey
+            ? [
+                configSetAction({
+                  findingKey: draft.findingKey,
+                  state,
+                  endedAt: endedAt(readAt),
+                  payload: draft.payload,
+                }),
+              ]
+            : [],
         nextCursor: null,
-      });
-      expect(await kit.kind.discover('seed')).toEqual([]);
-      expect(kit.storage.listActions).toHaveBeenLastCalledWith(
-        'seed',
-        expect.objectContaining({ states: ['approved', 'running'] }),
-      );
-      expect(await kit.kind.discover('seed')).toEqual([]);
-      // The next read looks at the history again.
-      kit.clock.now += 10 * MINUTE;
-      kit.storage.listActions.mockResolvedValueOnce({
-        items: [taken('succeeded', kit.clock.now + 1)],
-        nextCursor: null,
-      });
-      expect(await kit.kind.discover('seed')).toEqual([]);
-      kit.clock.now += 10 * MINUTE;
-      kit.storage.listActions.mockResolvedValueOnce({
-        items: [taken('succeeded', kit.clock.now - 1)],
-        nextCursor: null,
-      });
-      expect(await kit.kind.discover('seed')).toHaveLength(1);
+      }));
+      expect(await kit.kind.discover('seed')).toHaveLength(proposed ? 1 : 0);
     });
 
     it('reads the 30-day history once per read, not on every tick', async () => {

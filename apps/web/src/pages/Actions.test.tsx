@@ -74,6 +74,7 @@ function view(overrides: Partial<ActionView> = {}): ActionView {
     gate: { allowed: true, blockers: [], warnings: [], checkedAt: 1 },
     revertible: false,
     ignoreKey: null,
+    ignoreLabel: null,
     ...overrides,
   };
 }
@@ -190,6 +191,7 @@ describe('Actions page', () => {
       fireEvent.click(screen.getByRole('checkbox'));
       fireEvent.click(await screen.findByRole('button', { name: 'Approve' }));
       const dialog = await screen.findByRole('dialog');
+      expect(dialog).toHaveTextContent('stops at the first failure');
       expect(within(dialog).getByTestId('action-commands')).toHaveTextContent('CONFIG SET p yes');
       fireEvent.click(within(dialog).getByRole('button', { name: 'Run on 2 nodes' }));
       await waitFor(() =>
@@ -385,6 +387,33 @@ describe('Actions page', () => {
       fireEvent.click(stop);
       fireEvent.click(screen.getByRole('button', { name: 'Confirm reject' }));
       await waitFor(() => expect(api.reject).toHaveBeenCalledWith('conn-1', ID, undefined, true));
+    });
+
+    it('names every name an ignore covers on the stop-proposing choice', async () => {
+      const pair = {
+        ...drift,
+        ignoreKey: 'commandlog-slow-execution-max-len',
+        ignoreLabel: 'commandlog-slow-execution-max-len (slowlog-max-len)',
+      };
+      api.inbox.mockResolvedValue(page([actionItem(pair)]));
+      api.get.mockResolvedValue(pair);
+      renderPage();
+      fireEvent.click(await screen.findByRole('button', { name: 'Reject' }));
+      expect(
+        screen.getByRole('checkbox', {
+          name: 'Stop proposing this for commandlog-slow-execution-max-len (slowlog-max-len) on this cluster',
+        }),
+      ).toBeInTheDocument();
+    });
+
+    it('says a drift fix goes on past a node it leaves alone', async () => {
+      api.inbox.mockResolvedValue(page([actionItem(drift)]));
+      api.get.mockResolvedValue(drift);
+      renderPage();
+      fireEvent.click(await screen.findByRole('button', { name: 'Approve' }));
+      const dialog = await screen.findByRole('dialog');
+      expect(dialog).toHaveTextContent('is left alone and the others still run');
+      expect(dialog).not.toHaveTextContent('stops at the first failure');
     });
 
     it('forgets the stop-proposing choice when the reject form is cancelled', async () => {

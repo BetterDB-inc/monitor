@@ -93,6 +93,12 @@ describe('actionOutcomeOf', () => {
     );
   });
 
+  it('counts a node that was sent the command when the run was found in place after a restart', () => {
+    const sent = { ...node('n2', 'maybe_sent'), before: '0', after: null };
+    const result = { nodes: [sent, node('n5', 'skipped')], verified: true, warnings: [] };
+    expect(actionOutcomeOf(action({ result }))?.detail).toBe('Set on 1 node; values now match.');
+  });
+
   it('says a stuck migration stopped for a cancel', () => {
     expect(
       actionOutcomeOf(

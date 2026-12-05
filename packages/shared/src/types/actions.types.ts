@@ -177,6 +177,8 @@ export interface ActionView extends Action {
   revertible: boolean;
   // What "stop proposing this" would switch off, or null when the kind offers no such choice.
   ignoreKey: string | null;
+  // How the ignore is shown, naming every name it covers.
+  ignoreLabel: string | null;
 }
 
 export type ActionPatch = Partial<Omit<Action, 'id' | 'connectionId' | 'kind' | 'findingKey'>> & {
