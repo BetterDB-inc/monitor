@@ -7023,6 +7023,18 @@ describe('PlacementRunner', () => {
       ]);
     });
 
+    it('does not pause Auto for a failed import task that is not ours', async () => {
+      const made = autoRunner();
+      await launchAuto(made);
+      await finishFirstStep(made);
+      port.report = { jobViews: [{ ...THEIRS, phase: 'failed' }], finishedJobs: [], failed: [] };
+
+      await made.tick();
+
+      expect(paused).toEqual([]);
+      expect(port.sends).toHaveLength(2);
+    });
+
     it('records no Auto paused blocker when the pause did not land', async () => {
       pauseLands = false;
       const made = autoRunner();

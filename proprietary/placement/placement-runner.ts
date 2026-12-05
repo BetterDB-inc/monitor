@@ -792,8 +792,9 @@ export class PlacementRunner implements SlotMoveFollower {
 
   private async foreignJobHold(
     entry: Entry,
-    report: RunReport,
+    read: RunReport,
   ): Promise<PlacementGateResult | null> {
+    const report = { ...read, jobViews: read.jobViews.filter((view) => view.phase !== 'failed') };
     const { action } = entry;
     if (action.modeAtCreation !== 'auto' || action.kind === 'rollback') return null;
     if (action.state !== 'approved' && action.state !== 'running') return null;
