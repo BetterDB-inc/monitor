@@ -41,6 +41,7 @@ export interface Cell {
   late: number;
   ttd: Spread | null;
   kinds: Record<string, number>;
+  types: Record<string, number>;
   blame: { faulted: number; healthy: number; mixed: number };
   closed: Spread | null;
   closedBeforeHeal: number;
@@ -172,12 +173,12 @@ export function windowClose(events: ReplayEvent[], from: number, to: number): nu
   return last;
 }
 
-interface Outcome {
+export interface Outcome {
   seed: string;
   result: ReplayResult;
 }
 
-function cellOf(
+export function cellOf(
   outcomes: Outcome[],
   window: { from: number; to: number; healedAt: number | null },
   faulted: ReadonlySet<string>,
@@ -190,6 +191,7 @@ function cellOf(
     late: 0,
     ttd: null as Spread | null,
     kinds: {} as Record<string, number>,
+    types: {} as Record<string, number>,
     blame: { faulted: 0, healthy: 0, mixed: 0 },
     closed: null as Spread | null,
     closedBeforeHeal: 0,
@@ -222,6 +224,8 @@ function cellOf(
     ttd.push(inside[0].t - window.from);
     const kinds = [...new Set(first.flatMap((event) => event.kinds))].sort().join('+');
     cell.kinds[kinds] = (cell.kinds[kinds] ?? 0) + 1;
+    const types = [...new Set(first.map((event) => event.type))].sort().join('+');
+    cell.types[types] = (cell.types[types] ?? 0) + 1;
     if (faulted.size > 0) {
       const dissent = [...new Set(first.flatMap((event) => event.dissent))];
       const hits = dissent.filter((name) => faulted.has(name)).length;

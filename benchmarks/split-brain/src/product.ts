@@ -27,6 +27,17 @@ export {
   TopologyDivergenceMonitor,
 } from '../../../proprietary/anomaly-detection/topology-divergence-monitor';
 export {
+  type MembershipSide,
+  type PartialMembership,
+  PARTIAL_MEMBERSHIP_MIN_AGE_MS,
+  inheritedPartialMemberships,
+  membershipSides,
+  partialMembershipNodeId,
+  partiallyKnownNodes,
+  renamedPartialMemberships,
+  unclaimedByPartialMembership,
+} from '../../../proprietary/anomaly-detection/partial-membership';
+export {
   divergenceSeverity,
   outranksSeverity,
 } from '../../../proprietary/anomaly-detection/topology-divergence-report';
@@ -39,6 +50,8 @@ export const PINNED_FILES = [
   'proprietary/anomaly-detection/topology-divergence-monitor.ts',
   'proprietary/anomaly-detection/topology-observers.ts',
   'proprietary/anomaly-detection/topology-divergence-report.ts',
+  'proprietary/anomaly-detection/partial-membership.ts',
+  'proprietary/anomaly-detection/topology-targets.ts',
   'proprietary/anomaly-detection/duplicate-primary-detector.ts',
   'proprietary/anomaly-detection/types.ts',
   'proprietary/anomaly-detection/anomaly.service.ts',
