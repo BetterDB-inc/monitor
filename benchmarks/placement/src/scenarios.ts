@@ -25,7 +25,7 @@ import {
   quietWorld,
 } from './gate';
 import { simulate } from './simulate';
-import { runRunnerScenarios } from './runner-scenarios';
+import { runB9, runB12Disjoint, runRunnerScenarios } from './runner-scenarios';
 import { type PeakCase, runPeaks } from './sustain';
 
 export interface Check {
@@ -799,7 +799,10 @@ export async function runAll(): Promise<ScenarioResult[]> {
     await runB2HashTag(true),
     ...B3_CASES.map(runB3Case),
     ...(await runB4()),
-    ...(await runRunnerScenarios()),
+    ...(await runRunnerScenarios('approve')),
+    ...(await runRunnerScenarios('auto')),
+    await runB9(),
+    await runB12Disjoint(),
     ...B8_CASES.map(runB8Case),
   ];
 }

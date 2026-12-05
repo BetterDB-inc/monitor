@@ -22,6 +22,13 @@ import {
   quietWorld,
 } from '../src/gate';
 import { simulate } from '../src/simulate';
+import { B9_SETTINGS, IN_AUTO, b9Model, b9PlansOf, sharedTargets } from '../src/runner-scenarios';
+
+const AUTO_CHECKS = [
+  'every move is approved by the system in Auto',
+  'every Auto move stores the CPU rate of its source from before it starts',
+  'Auto pauses only on a slot migration it did not start',
+];
 
 let all: ReturnType<typeof runAll> | undefined;
 const everyScenario = () => (all ??= runAll());
@@ -49,6 +56,115 @@ test('every scenario passes', async () => {
           .join('; ')}`,
     );
   assert.deepEqual(failed, []);
+});
+
+test("runs every runner scenario in Auto with the same expectations, with Auto's budgets in B7", async () => {
+  const all = await everyScenario();
+  const autoOnly = (scenario: (typeof all)[number]) =>
+    scenario.id === 'B9' || scenario.variant.includes('share no node');
+  const inAuto = all.filter(
+    (scenario) => !autoOnly(scenario) && scenario.variant.endsWith(IN_AUTO),
+  );
+  const twins = inAuto.filter((auto) =>
+    all.some(
+      (approve) => approve.id === auto.id && `${approve.variant}${IN_AUTO}` === auto.variant,
+    ),
+  );
+  assert.equal(inAuto.length, 14);
+  assert.equal(twins.length, inAuto.length);
+  assert.deepEqual(
+    inAuto.filter((scenario) => !scenario.pass).map((scenario) => scenario.variant),
+    [],
+  );
+  assert.ok(
+    inAuto.every((scenario) =>
+      AUTO_CHECKS.every((name) => scenario.checks.some((each) => each.name === name)),
+    ),
+  );
+  const b7 = inAuto
+    .filter((scenario) => scenario.id === 'B7')
+    .map((scenario) => scenario.checks.slice(0, 2).map((each) => each.name));
+  assert.deepEqual(b7, [
+    [
+      'no rolling hour holds more than 2 slot moves',
+      'no slot move takes the estimated bytes of the hour over 1024 MiB',
+    ],
+    [
+      'no rolling hour holds more than 5 slot moves',
+      'no slot move takes the estimated bytes of the hour over 125 MiB',
+    ],
+  ]);
+});
+
+test('Auto asks to pause once, on the other job', async () => {
+  const b6 = (await everyScenario()).filter(
+    (scenario) =>
+      scenario.id === 'B6' &&
+      scenario.variant.endsWith(IN_AUTO) &&
+      scenario.checks.some((each) => each.name.startsWith('no cancel is sent')),
+  );
+  assert.equal(b6.length, 2);
+  for (const scenario of b6) {
+    const pause = scenario.checks.find(
+      (each) => each.name === 'Auto asks to pause once, on the other job',
+    );
+    assert.ok(pause, `${scenario.variant} has no pause check`);
+    assert.ok(pause.pass, `${scenario.variant}: ${pause.detail}`);
+  }
+});
+
+test('the B9 hot shards, each planned alone under the B9 policy, pick the same targets', () => {
+  const plans = b9PlansOf(simulate(b9Model(), 10), B9_SETTINGS);
+  const targets = plans.map((plan) => plan.moves.map((move) => move.targetShardId).sort());
+  assert.equal(plans.length, 3);
+  assert.ok(targets[0].length > 0);
+  assert.deepEqual(
+    targets,
+    targets.map(() => targets[0]),
+  );
+  assert.deepEqual(sharedTargets(plans).sort(), targets[0]);
+});
+
+test('several hot shards with overlapping targets plan in planRebalances order, run one action at a time, and no target ends over the line', async () => {
+  const b9 = (await everyScenario()).filter((scenario) => scenario.id === 'B9');
+  assert.equal(b9.length, 1);
+  assert.deepEqual(
+    b9[0].checks.map((each) => each.name),
+    [
+      'the first plans offered, one per hot shard, share a target',
+      'each action starts the first plan planRebalances offered at its launch, its targets and slots',
+      'every hot shard starts once',
+      'one action runs at a time',
+      'every action passes verification',
+      'no target ends over the trigger line or nodeCpuLimit',
+      'Auto holds a plan that sends moved slots straight back, for churn',
+      ...AUTO_CHECKS,
+    ],
+  );
+  assert.deepEqual(
+    b9[0].checks.filter((each) => !each.pass).map((each) => `${each.name}: ${each.detail}`),
+    [],
+  );
+});
+
+test('two monitors in Auto whose plans share no node still start one action', async () => {
+  const disjoint = (await everyScenario()).filter(
+    (scenario) => scenario.id === 'B12' && scenario.variant.includes('share no node'),
+  );
+  assert.equal(disjoint.length, 1);
+  assert.deepEqual(
+    disjoint[0].checks.map((each) => each.name),
+    [
+      'the two plans share no node',
+      'two monitors on one store start one action on the same pass',
+      'the other plan starts once that action has ended',
+      ...AUTO_CHECKS,
+    ],
+  );
+  assert.deepEqual(
+    disjoint[0].checks.filter((each) => !each.pass).map((each) => `${each.name}: ${each.detail}`),
+    [],
+  );
 });
 
 test('a hot slot under the node CPU limit is not explained as key level', () => {

@@ -234,6 +234,7 @@ export interface PlacementSettingsRead {
   version: number;
   invalid: PlacementPolicyInvalid | null;
   paused?: boolean;
+  autoOptIn?: PlacementAutoOptIn | null;
 }
 
 export function rebalancePolicyOf(settings: PlacementSettings, jobsUsed = 0): RebalancePolicy {
@@ -256,6 +257,7 @@ function settingsReadOf(policy: PlacementPolicy | null): PlacementSettingsRead {
     version: policy?.version ?? 0,
     invalid: policy?.invalid ?? null,
     paused: policy?.pausedAt !== undefined,
+    autoOptIn: policy?.autoOptIn ?? null,
   };
 }
 
@@ -479,23 +481,34 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   ): Promise<PlacementPolicy | null> {
     const optIn = policy?.autoOptIn;
     const config = this.registry.getConfig(seedId);
-    this.autoLaunchHolds.delete(seedId);
-    if (policy?.mode !== 'auto' || !optIn || !config) return policy;
-    if (optIn.host !== config.host || optIn.port !== config.port) return policy;
+    if (
+      policy?.mode !== 'auto' ||
+      !optIn ||
+      !config ||
+      optIn.host !== config.host ||
+      optIn.port !== config.port
+    ) {
+      this.autoLaunchHolds.delete(seedId);
+      return policy;
+    }
     const now = Date.now();
     const support = await this.support(seedId);
     const recent = await this.recentActionsOf(seedId, now);
     const drop = autoDropReason({ optIn, issues: support.issues, recent: recent ?? [], now });
     if (!drop) {
       if (recent === null) this.autoLaunchHolds.set(seedId, AUTO_HISTORY_UNREAD);
+      else this.autoLaunchHolds.delete(seedId);
       return policy;
     }
+    let dropped: PlacementPolicy | null;
     try {
-      return (await this.dropAuto(seedId, optIn.at, drop)) ?? (await this.readPolicy(seedId));
+      dropped = await this.dropAuto(seedId, optIn.at, drop);
     } catch (err) {
       this.autoLaunchHolds.set(seedId, autoDropUnsaved(drop.detail));
       throw err;
     }
+    this.autoLaunchHolds.delete(seedId);
+    return dropped ?? (await this.readPolicy(seedId));
   }
 
   private autoEntitled(): boolean {
@@ -706,7 +719,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     return plans.map((plan, index) => ({
       sourceShardId: plan.sourceShardId,
       targetShardIds: targetsOf(plan.moves),
-      gate: sized && !sized[index].fits ? withNoRoom(gates[index]) : gates[index],
+      gate: sized ? sizedGate(sized[index], gates[index]) : gates[index],
       execution: plan.execution ?? { available: false },
       autoHold: auto ? (this.proposer?.autoHoldOf(seedId, plan.sourceShardId) ?? null) : null,
     }));
@@ -1406,11 +1419,12 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     { now = Date.now(), policy, churn, ...options }: PlacementGateOptions = {},
   ): Promise<PlacementGateResult> {
     const seedId = this.seedOf(connectionId);
-    const [{ settings, invalid, paused }, support, quarantined] = await Promise.all([
+    const [{ settings, invalid, paused, autoOptIn }, support, quarantined] = await Promise.all([
       policy ?? this.settingsOf(seedId),
       this.readOnlySupport(seedId),
       this.quarantinedOf(seedId, now),
     ]);
+    const elsewhere = purpose === 'auto' ? this.autoElsewhere(seedId, autoOptIn) : null;
     const churnSlots =
       subject.moves && purpose !== 'rollback'
         ? (churn ?? (await this.churnSlots(seedId, subject.moves, settings, now)))
@@ -1443,7 +1457,25 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       ...(invalid ? ['the placement policy'] : []),
       ...(quarantined === null ? ['the recent placement actions'] : []),
     ];
-    return placementGate({ ...facts, unreadable }, settings, now, purpose);
+    const gate = placementGate({ ...facts, unreadable }, settings, now, purpose);
+    return elsewhere
+      ? { ...gate, allowed: false, blockers: [elsewhere, ...gate.blockers] }
+      : gate;
+  }
+
+  private autoElsewhere(
+    seedId: string,
+    optIn: PlacementAutoOptIn | null | undefined,
+  ): PlacementGateResult['blockers'][number] | null {
+    const config = this.registry.getConfig(seedId);
+    if (!config || !optIn || (optIn.host === config.host && optIn.port === config.port)) {
+      return null;
+    }
+    return {
+      kind: 'mode',
+      scope: 'cluster',
+      detail: `Auto was turned on for ${optIn.host}:${optIn.port}, and this monitor connects to ${config.host}:${config.port}, so it holds the Auto steps.`,
+    };
   }
 
   private async quarantinedOf(seedId: string, now: number): Promise<string[] | null> {
@@ -1854,6 +1886,14 @@ const AUTO_HISTORY_UNREAD =
 
 const autoDropUnsaved = (detail: string) =>
   `Auto starts nothing until it is dropped to Approve, which could not be saved and is tried again on the next pass: ${detail}`;
+
+function sizedGate(
+  sized: { stepBytes: number[] | null; fits: boolean },
+  gate: PlacementGateResult,
+): PlacementGateResult {
+  const read = sized.stepBytes === null ? unreadableGate() : gate;
+  return sized.fits ? read : withNoRoom(read);
+}
 
 function withNoRoom(gate: PlacementGateResult): PlacementGateResult {
   if (gate.blockers.some((blocker) => blocker.kind === 'budget')) return gate;

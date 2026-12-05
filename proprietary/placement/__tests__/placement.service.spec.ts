@@ -1001,6 +1001,7 @@ describe('PlacementService', () => {
         version: 0,
         invalid: null,
         paused: false,
+        autoOptIn: null,
       });
       await storage.savePlacementSettings(
         { connectionId: 'seed', settings: tighter, updatedAt: 2, modeIfNew: 'observe' },
@@ -1014,6 +1015,7 @@ describe('PlacementService', () => {
         version: 1,
         invalid: null,
         paused: false,
+        autoOptIn: null,
       });
     });
 
@@ -4100,6 +4102,28 @@ describe('PlacementService in Approve mode', () => {
       ).resolves.toMatchObject({ allowed: true });
     });
 
+    it('holds the Auto steps on a monitor that reaches the cluster at another address than the opt-in', async () => {
+      const t = await automatic();
+      const other = await setup({
+        storage: t.storage,
+        configs: { seed: { id: 'seed', host: 'cluster.internal', port: 7001 } },
+      });
+      const step = { sourceNodeId: 'a', targetNodeId: 'b', ranges: [[0, 2]] } as PlacementStep;
+      const auto = { id: 'action-1', connectionId: 'seed', modeAtCreation: 'auto' } as PlacementAction;
+      const elsewhere = expect.objectContaining({
+        kind: 'mode',
+        detail: expect.stringContaining('this monitor connects to cluster.internal:7001'),
+      });
+      const [otherGate] = other.runner.setGate.mock.calls[0] as unknown as [PlacementStepGate];
+      const [gate] = t.runner.setGate.mock.calls[0] as unknown as [PlacementStepGate];
+
+      await expect(otherGate(auto, step)).resolves.toMatchObject({
+        allowed: false,
+        blockers: expect.arrayContaining([elsewhere]),
+      });
+      expect((await gate(auto, step)).blockers).not.toContainEqual(elsewhere);
+    });
+
     it('stores an approved action by the system and launches it from the proposer tick', async () => {
       const t = await automatic();
       await warm(t);
@@ -4266,6 +4290,43 @@ describe('PlacementService in Approve mode', () => {
       expect(t.runner.launchApproved).not.toHaveBeenCalled();
     });
 
+    it('keeps the Auto launch hold of a failed breaker drop while a status read tries the drop again', async () => {
+      const t = await automatic();
+      await warm(t);
+      const optIn = (await t.storage.getPlacementPolicy('seed'))!.autoOptIn!;
+      await badMove(t.storage, 'm1', optIn.at + 1, 'c');
+      await badMove(t.storage, 'm2', optIn.at + 2, 'c');
+      const realDrop = t.storage.dropPlacementAuto.bind(t.storage);
+      let releaseDrop: () => void = () => undefined;
+      const drop = jest
+        .spyOn(t.storage, 'dropPlacementAuto')
+        .mockRejectedValueOnce(new Error('SQLITE_BUSY'))
+        .mockImplementationOnce(
+          (write) =>
+            new Promise((resolve) => {
+              releaseDrop = () => resolve(realDrop(write));
+            }),
+        );
+      const realOpen = t.storage.listOpenPlacementActions.bind(t.storage);
+      let status: Promise<unknown> | null = null;
+      jest.spyOn(t.storage, 'listOpenPlacementActions').mockImplementationOnce(async () => {
+        status = t.service.getStatus('seed');
+        for (let i = 0; i < 100 && drop.mock.calls.length < 2; i++) {
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+        return realOpen();
+      });
+      jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+
+      await tickOf(t)();
+
+      expect(drop).toHaveBeenCalledTimes(2);
+      expect(t.runner.launchApproved).not.toHaveBeenCalled();
+      releaseDrop();
+      await status;
+      expect((await t.storage.getPlacementPolicy('seed'))?.autoDrop?.reason).toBe('circuit_breaker');
+    });
+
     it('holds Auto launches for a pass whose action history cannot be read for the breaker', async () => {
       const t = await automatic();
       await warm(t);
@@ -4312,6 +4373,21 @@ describe('PlacementService in Approve mode', () => {
 
       expect(saved.policyVersion).toBe(policyVersion + 1);
       expect(saved.recommendations[0].gate.allowed).toBe(false);
+    });
+
+    it('shows a plan as unreadable when its Auto budget cannot be read, even with its gate cached', async () => {
+      const t = await automatic();
+      await warm(t);
+      expect((await t.service.getStatus('seed')).recommendations[0].gate.allowed).toBe(true);
+      t.runner.budgetOf.mockRejectedValueOnce(new Error('down'));
+      jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+
+      const [shown] = (await t.service.getStatus('seed')).recommendations;
+
+      expect(shown.gate.allowed).toBe(false);
+      expect(shown.gate.blockers).toContainEqual(
+        expect.objectContaining({ kind: 'unknown', detail: 'Could not run the safety checks.' }),
+      );
     });
 
     it('blocks a shown plan of which no part that helps fits in the Auto budget', async () => {
