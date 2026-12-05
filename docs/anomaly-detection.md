@@ -910,7 +910,7 @@ A plan also says whether the cluster has one command that does the move, in `sup
 
 #### Running a plan
 
-On Valkey 9.0 and later an admin can run a plan from the panel. Running is off unless the monitor is started with `BETTERDB_SLOT_MIGRATION=true`, and it is never started on its own. `rebalance.execution` on a plan says whether it can run: `{ "available": true }`, or `available: false` with the first `blockedBy` that applies, in this order:
+On Valkey 9.0 and later an admin can run a plan from the panel. Running is off unless the monitor is started with `BETTERDB_SLOT_MIGRATION=true`. Outside Auto a plan is never started on its own; in Auto the monitor starts it when every rule allows it (see **How Auto runs** under [Placement modes](#placement-modes)). `rebalance.execution` on a plan says whether it can run: `{ "available": true }`, or `available: false` with the first `blockedBy` that applies, in this order:
 
 | `blockedBy` | Meaning |
 | --- | --- |
