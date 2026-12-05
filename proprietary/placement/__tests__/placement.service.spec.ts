@@ -4153,6 +4153,33 @@ describe('PlacementService in Approve mode', () => {
       expect(shown.gate.blockers.filter((blocker) => blocker.kind === 'budget')).toEqual([]);
     });
 
+    it('warms up an empty primary of the cluster so Auto can move slots to it', async () => {
+      const t = await automatic();
+      const observe = t.anomaly.setClusterNodesObserver.mock.calls[0][0] as (
+        connectionId: string,
+        nodes: ClusterNode[],
+        at: number,
+      ) => void;
+      observe(
+        'seed',
+        [
+          { id: 'a', master: '-', flags: ['master'], slots: [[0, 10]], address: 'a:7000@17000' },
+          { id: 'empty', master: '-', flags: ['master'], slots: [], address: 'e:7000@17000' },
+          { id: 'gone', master: '-', flags: ['master', 'fail'], slots: [], address: 'g:7000@17000' },
+        ] as unknown as ClusterNode[],
+        Date.now(),
+      );
+
+      await warm(t);
+
+      expect(t.service.triggerOf('seed', 'empty')).toMatchObject({
+        state: 'under',
+        firedAt: null,
+        autoWarmUntil: null,
+      });
+      expect(t.service.triggerOf('seed', 'gone')).toMatchObject({ state: 'short_history' });
+    });
+
     it('blocks a shown plan whose move is bigger than the Auto byte limit while the cluster runs in Auto', async () => {
       const t = await automatic();
       await warm(t);

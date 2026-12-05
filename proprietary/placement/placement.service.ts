@@ -12,6 +12,7 @@ import { LicenseService } from '@proprietary/licenses/license.service';
 import {
   DEFAULT_PLACEMENT_SETTINGS,
   Feature,
+  clusterNodeState,
   WEBHOOK_EVENTS_PRO_SERVICE,
   type IWebhookEventsProService,
   type PlacementAutoOptIn,
@@ -565,7 +566,11 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     if (!this.registry.getConfig(seedId)) return;
     const cached = this.policyCache.get(seedId);
     if (!cached || Date.now() - cached.at >= POLICY_CACHE_MS) this.refreshPolicy(seedId);
-    this.triggers.observe(seedId, sample, this.prometheus.shardLoadStalenessMs);
+    this.triggers.observe(
+      seedId,
+      withEmptyPrimaries(sample, this.clusterNodes.get(seedId)),
+      this.prometheus.shardLoadStalenessMs,
+    );
     this.readNodeCpu(seedId);
   }
 
@@ -1811,6 +1816,42 @@ function namesAPlan(rebalance: ServedHotShardDetail['rebalance']): boolean {
 
 function targetsOf(moves: readonly { targetShardId: string }[]): string[] {
   return [...new Set(moves.map((move) => move.targetShardId))];
+}
+
+function withEmptyPrimaries(
+  sample: ShardLoadSample,
+  nodes: readonly ClusterNode[] | undefined,
+): ShardLoadSample {
+  if (!nodes) return sample;
+  const listed = new Set(sample.shards.map((shard) => shard.nodeId));
+  const empty = nodes.filter(
+    (node) =>
+      node.flags.includes('master') &&
+      node.slots.length === 0 &&
+      !listed.has(node.id) &&
+      clusterNodeState(node.flags) === 'healthy',
+  );
+  if (empty.length === 0) return sample;
+  return {
+    ...sample,
+    shards: [
+      ...sample.shards,
+      ...empty.map((node) => ({
+        nodeId: node.id,
+        address: node.address.split('@')[0],
+        slotCount: 0,
+        measuredSlots: 0,
+        cpuUsecPerSecond: 0,
+        sustainCpuUsecPerSecond: 0,
+        baselineCpuUsecPerSecond: 0,
+        sustainReset: false,
+        networkBytesInPerSecond: 0,
+        networkBytesOutPerSecond: 0,
+        cpuShare: null,
+        networkShare: null,
+      })),
+    ],
+  };
 }
 
 function unreadableGate(): PlacementGateResult {
