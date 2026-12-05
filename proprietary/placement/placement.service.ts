@@ -234,6 +234,7 @@ export interface PlacementSettingsRead {
   version: number;
   invalid: PlacementPolicyInvalid | null;
   paused?: boolean;
+  autoOptIn?: PlacementAutoOptIn | null;
 }
 
 export function rebalancePolicyOf(settings: PlacementSettings, jobsUsed = 0): RebalancePolicy {
@@ -256,6 +257,7 @@ function settingsReadOf(policy: PlacementPolicy | null): PlacementSettingsRead {
     version: policy?.version ?? 0,
     invalid: policy?.invalid ?? null,
     paused: policy?.pausedAt !== undefined,
+    autoOptIn: policy?.autoOptIn ?? null,
   };
 }
 
@@ -1417,11 +1419,12 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     { now = Date.now(), policy, churn, ...options }: PlacementGateOptions = {},
   ): Promise<PlacementGateResult> {
     const seedId = this.seedOf(connectionId);
-    const [{ settings, invalid, paused }, support, quarantined] = await Promise.all([
+    const [{ settings, invalid, paused, autoOptIn }, support, quarantined] = await Promise.all([
       policy ?? this.settingsOf(seedId),
       this.readOnlySupport(seedId),
       this.quarantinedOf(seedId, now),
     ]);
+    const elsewhere = purpose === 'auto' ? this.autoElsewhere(seedId, autoOptIn) : null;
     const churnSlots =
       subject.moves && purpose !== 'rollback'
         ? (churn ?? (await this.churnSlots(seedId, subject.moves, settings, now)))
@@ -1454,7 +1457,25 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       ...(invalid ? ['the placement policy'] : []),
       ...(quarantined === null ? ['the recent placement actions'] : []),
     ];
-    return placementGate({ ...facts, unreadable }, settings, now, purpose);
+    const gate = placementGate({ ...facts, unreadable }, settings, now, purpose);
+    return elsewhere
+      ? { ...gate, allowed: false, blockers: [elsewhere, ...gate.blockers] }
+      : gate;
+  }
+
+  private autoElsewhere(
+    seedId: string,
+    optIn: PlacementAutoOptIn | null | undefined,
+  ): PlacementGateResult['blockers'][number] | null {
+    const config = this.registry.getConfig(seedId);
+    if (!config || !optIn || (optIn.host === config.host && optIn.port === config.port)) {
+      return null;
+    }
+    return {
+      kind: 'mode',
+      scope: 'cluster',
+      detail: `Auto was turned on for ${optIn.host}:${optIn.port}, and this monitor connects to ${config.host}:${config.port}, so it holds the Auto steps.`,
+    };
   }
 
   private async quarantinedOf(seedId: string, now: number): Promise<string[] | null> {

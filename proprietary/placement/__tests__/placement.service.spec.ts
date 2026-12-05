@@ -1001,6 +1001,7 @@ describe('PlacementService', () => {
         version: 0,
         invalid: null,
         paused: false,
+        autoOptIn: null,
       });
       await storage.savePlacementSettings(
         { connectionId: 'seed', settings: tighter, updatedAt: 2, modeIfNew: 'observe' },
@@ -1014,6 +1015,7 @@ describe('PlacementService', () => {
         version: 1,
         invalid: null,
         paused: false,
+        autoOptIn: null,
       });
     });
 
@@ -4098,6 +4100,28 @@ describe('PlacementService in Approve mode', () => {
       await expect(
         gate({ connectionId: 'seed', modeAtCreation: 'approve' } as PlacementAction, step),
       ).resolves.toMatchObject({ allowed: true });
+    });
+
+    it('holds the Auto steps on a monitor that reaches the cluster at another address than the opt-in', async () => {
+      const t = await automatic();
+      const other = await setup({
+        storage: t.storage,
+        configs: { seed: { id: 'seed', host: 'cluster.internal', port: 7001 } },
+      });
+      const step = { sourceNodeId: 'a', targetNodeId: 'b', ranges: [[0, 2]] } as PlacementStep;
+      const auto = { id: 'action-1', connectionId: 'seed', modeAtCreation: 'auto' } as PlacementAction;
+      const elsewhere = expect.objectContaining({
+        kind: 'mode',
+        detail: expect.stringContaining('this monitor connects to cluster.internal:7001'),
+      });
+      const [otherGate] = other.runner.setGate.mock.calls[0] as unknown as [PlacementStepGate];
+      const [gate] = t.runner.setGate.mock.calls[0] as unknown as [PlacementStepGate];
+
+      await expect(otherGate(auto, step)).resolves.toMatchObject({
+        allowed: false,
+        blockers: expect.arrayContaining([elsewhere]),
+      });
+      expect((await gate(auto, step)).blockers).not.toContainEqual(elsewhere);
     });
 
     it('stores an approved action by the system and launches it from the proposer tick', async () => {
