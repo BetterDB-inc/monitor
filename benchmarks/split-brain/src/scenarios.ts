@@ -68,7 +68,6 @@ const LEGACY_SLOTS = 3_000;
 const LEGACY_SHARE = 0.55;
 const FINISHED_MIGRATION_STATES = ['success', 'failed', 'cancelled'];
 const LASTING_JOIN_HOLD_MS = 180_000;
-const FORGET_EVERY_MS = 100;
 
 export function legacySlots(owned: number): number {
   return Math.min(LEGACY_SLOTS, Math.floor(owned * LEGACY_SHARE));
@@ -142,22 +141,18 @@ async function startJoiner(ctx: TrialContext): Promise<void> {
   ctx.recorder.addNode(joiner);
 }
 
-export function listsNode(rawNodes: string, id: string): boolean {
-  return rawNodes.split('\n').some((line) => line.startsWith(`${id} `));
+export function gossipFilter(iptables: string, id: string): string {
+  return `${iptables} -I INPUT -p tcp -m string --algo bm --string ${id} -j REJECT --reject-with tcp-reset`;
 }
 
-async function keepUnknown(ctx: TrialContext, id: string, nodes: NodeSpec[], until: { done: boolean }): Promise<void> {
-  while (!until.done) {
-    await Promise.all(
-      nodes.map(async (node) => {
-        const view = await command(node.hostPort, ['CLUSTER', 'NODES']).catch(() => null);
-        if (typeof view !== 'string' || !listsNode(view, id)) return;
-        const reply = await command(node.hostPort, ['CLUSTER', 'FORGET', id]).catch((err: Error) => err.message);
-        mark(ctx, 'forget', { node: node.name, reply });
-      }),
-    );
-    await sleep(FORGET_EVERY_MS);
+async function filteredCounts(ctx: TrialContext, nodes: NodeSpec[]): Promise<Record<string, number>> {
+  const counts: Record<string, number> = {};
+  for (const node of nodes) {
+    const listing = await rootExec(node.container, `${ctx.iptables} -L INPUT -v -n -x`);
+    const rule = listing.split('\n').find((line) => line.includes('STRING match'));
+    counts[node.name] = Number(rule?.trim().split(/\s+/)[0] ?? 0);
   }
+  return counts;
 }
 
 async function keyCounts(ctx: TrialContext): Promise<Record<string, number>> {
@@ -342,16 +337,11 @@ export function scenarios(nodeTimeoutMs: number): Scenario[] {
         const via = order[order.length - 1];
         ctx.meta.minority = [joiner.name];
         const cut = await block(ctx, [joiner], blocked);
-        const forgetting = { done: false };
-        const forgotten = keepUnknown(ctx, ctx.ids[joiner.name], blocked, forgetting);
-        inject(ctx, [joiner], { blocked: names(blocked), via: via.name, forgetEveryMs: FORGET_EVERY_MS });
-        try {
-          await command(via.hostPort, ['CLUSTER', 'MEET', joiner.ip, String(VALKEY_PORT)]);
-          await sleep(LASTING_JOIN_HOLD_MS);
-        } finally {
-          forgetting.done = true;
-          await forgotten;
-        }
+        await Promise.all(blocked.map((node) => rootExec(node.container, gossipFilter(ctx.iptables, ctx.ids[joiner.name]))));
+        inject(ctx, [joiner], { blocked: names(blocked), via: via.name, gossipFiltered: true });
+        await command(via.hostPort, ['CLUSTER', 'MEET', joiner.ip, String(VALKEY_PORT)]);
+        await sleep(LASTING_JOIN_HOLD_MS);
+        mark(ctx, 'filtered', await filteredCounts(ctx, blocked));
         heal(ctx);
         await unblock(ctx, cut, [joiner, ...blocked]);
         await Promise.all(
