@@ -91,7 +91,9 @@ export class ActionProposerService implements OnModuleInit, OnModuleDestroy {
         );
       }
       if (drafts) {
-        const rejected = await this.recentlyRejected(connectionId, handler, now);
+        // Nothing found means nothing to hold back, so the history is not read.
+        const rejected =
+          drafts.length > 0 ? await this.recentlyRejected(connectionId, handler, now) : [];
         for (const draft of drafts) {
           if (
             rejected.some((each) =>

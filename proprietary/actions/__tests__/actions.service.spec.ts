@@ -495,6 +495,38 @@ describe('ActionsService', () => {
       expect((await k.storage.listActionIgnores('seed')).map((each) => each.key)).toEqual(['p']);
     });
 
+    it('keeps the ignore when the action closed meanwhile, as when it expired because of it', async () => {
+      const k = await kit([ignorable()]);
+      const action = await propose(k);
+      await k.storage.transitionAction(action.id, ['proposed'], { state: 'expired' });
+      expect(
+        await k.service.reject('seed', action.id, undefined, adminRequest(), { ignore: true }),
+      ).toMatchObject({ status: 'not_proposed', state: 'expired' });
+      expect((await k.storage.listActionIgnores('seed')).map((each) => each.key)).toEqual(['p']);
+      expect(k.activity.record).toHaveBeenCalledWith(
+        expect.objectContaining({ action: 'action.ignore.add' }),
+      );
+    });
+
+    it('does not take back an ignore another request stored', async () => {
+      const k = await kit([ignorable()]);
+      const action = await propose(k);
+      await k.storage.transitionAction(action.id, ['proposed'], { state: 'approved' });
+      await k.storage.transitionAction(action.id, ['approved'], { state: 'running' });
+      // Stored by another request just before this one.
+      await k.storage.addActionIgnore({
+        connectionId: 'seed',
+        kind: 'config_set',
+        key: 'p',
+        createdAt: 1,
+        createdBy: 'u2',
+      });
+      expect(
+        await k.service.reject('seed', action.id, undefined, adminRequest(), { ignore: true }),
+      ).toMatchObject({ status: 'not_proposed', state: 'running' });
+      expect((await k.storage.listActionIgnores('seed')).map((each) => each.key)).toEqual(['p']);
+    });
+
     it('writes nothing for a plain rejection', async () => {
       const k = await kit([ignorable()]);
       const action = await propose(k);

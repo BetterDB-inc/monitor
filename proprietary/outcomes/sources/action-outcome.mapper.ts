@@ -17,6 +17,7 @@ const plural = (count: number, word: string) => `${count} ${word}${count === 1 ?
 function succeededDetail(action: Action): string {
   if (action.kind === 'migration_cancel') return 'The stuck migration stopped.';
   const changed = (action.result?.nodes ?? []).filter((node) => node.status === 'done').length;
+  if (changed === 0) return 'Every node already had the value; nothing was changed.';
   return `Set on ${plural(changed, 'node')}; values now match.`;
 }
 

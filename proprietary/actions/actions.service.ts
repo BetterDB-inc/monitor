@@ -520,18 +520,18 @@ export class ActionsService {
     } else {
       const trimmed = reason?.trim().slice(0, REJECTED_REASON_MAX) || null;
       // The ignore is stored before the reject, so a failed write leaves the action open to
-      // try again. It is taken back if the action could not be rejected.
+      // try again. Only the request that stored it takes it back, and only while the action
+      // is open or after it went ahead anyway: one that closed meanwhile, for instance
+      // expired because of this ignore, keeps it.
       const ignore = ignoreKey !== null ? this.ignoreOf(action, ignoreKey, request) : null;
-      const existed =
-        ignore !== null &&
-        (await this.storage.listActionIgnores(ignore.connectionId, ignore.kind)).some(
-          (each) => each.key === ignore.key,
-        );
-      if (ignore !== null) await this.storage.addActionIgnore(ignore);
-      const takeBack = async () => {
-        if (ignore !== null && !existed) {
-          await this.storage.removeActionIgnore(ignore.connectionId, ignore.kind, ignore.key);
+      const inserted = ignore !== null && (await this.storage.addActionIgnore(ignore));
+      const takeBack = async (state: ActionState | undefined) => {
+        if (!inserted || ignore === null) return;
+        if (state === 'expired' || state === 'rejected') {
+          ignored = ignore;
+          return;
         }
+        await this.storage.removeActionIgnore(ignore.connectionId, ignore.kind, ignore.key);
       };
       let rejected: Action | null;
       try {
@@ -548,15 +548,15 @@ export class ActionsService {
             message: ignore !== null ? ACTION_IGNORED_MESSAGE : 'Cancelled before it ran.',
           }));
       } catch (err) {
-        await takeBack();
+        await takeBack(undefined);
         throw err;
       }
       if (rejected) {
         result = { status: 'rejected', action: rejected };
         ignored = ignore;
       } else {
-        await takeBack();
         const current = await this.storage.getAction(id);
+        await takeBack(current?.state);
         result = { status: 'not_proposed', state: current?.state ?? action.state };
       }
     }
@@ -568,9 +568,7 @@ export class ActionsService {
       targetId: id,
       details: action ? { kind: action.kind, title: action.title } : {},
     });
-    if (result.status === 'rejected' && ignored !== null) {
-      this.recordIgnore(request, result.action, ignored);
-    }
+    if (action && ignored !== null) this.recordIgnore(request, action, ignored);
     return result;
   }
 

@@ -961,9 +961,7 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
           .filter((e) => e.connectionId === caller)
           .map((e) => e.correlationId),
       );
-      filtered = filtered.filter(
-        (g) => g.connectionId === caller || involved.has(g.correlationId),
-      );
+      filtered = filtered.filter((g) => g.connectionId === caller || involved.has(g.correlationId));
     }
 
     return filtered
@@ -1039,7 +1037,8 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       )
       .sort(
         (a, b) =>
-          a.startedAt - b.startedAt || (a.anomalyId < b.anomalyId ? -1 : a.anomalyId > b.anomalyId ? 1 : 0),
+          a.startedAt - b.startedAt ||
+          (a.anomalyId < b.anomalyId ? -1 : a.anomalyId > b.anomalyId ? 1 : 0),
       )
       .map((b) => {
         const anchor = this.anomalyEvents.get(b.anomalyId);
@@ -1341,7 +1340,11 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       .slice(options.offset ?? 0, (options.offset ?? 0) + (options.limit ?? 100));
   }
 
-  async getLatestCommandLogId(type: CommandLogType, connectionId?: string, source?: LogSource): Promise<number | null> {
+  async getLatestCommandLogId(
+    type: CommandLogType,
+    connectionId?: string,
+    source?: LogSource,
+  ): Promise<number | null> {
     let entriesOfType = this.commandLogEntries.filter((e) => e.type === type);
     if (connectionId) {
       entriesOfType = entriesOfType.filter((e) => e.connectionId === connectionId);
@@ -2040,9 +2043,11 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       .sort((a, b) => a.createdAt - b.createdAt || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
   }
 
-  async addActionIgnore(ignore: ActionIgnore): Promise<void> {
+  async addActionIgnore(ignore: ActionIgnore): Promise<boolean> {
     const id = `${ignore.connectionId}\u0000${ignore.kind}\u0000${ignore.key}`;
-    if (!this.actionIgnores.has(id)) this.actionIgnores.set(id, { ...ignore });
+    if (this.actionIgnores.has(id)) return false;
+    this.actionIgnores.set(id, { ...ignore });
+    return true;
   }
 
   async removeActionIgnore(connectionId: string, kind: string, key: string): Promise<boolean> {
@@ -2425,10 +2430,14 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
   ): Promise<number> {
     const before = this.replicationDivergenceWindows.length;
     this.replicationDivergenceWindows = this.replicationDivergenceWindows.filter(
-      (w) => w.windowEnd >= cutoffTimestamp || (connectionId !== undefined && w.connectionId !== connectionId),
+      (w) =>
+        w.windowEnd >= cutoffTimestamp ||
+        (connectionId !== undefined && w.connectionId !== connectionId),
     );
     this.replicationDivergenceWindowKeys = new Set(
-      this.replicationDivergenceWindows.map((w) => this.replicationDivergenceWindowKey(w.connectionId, w)),
+      this.replicationDivergenceWindows.map((w) =>
+        this.replicationDivergenceWindowKey(w.connectionId, w),
+      ),
     );
     return before - this.replicationDivergenceWindows.length;
   }
@@ -3389,8 +3398,6 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
   }
 }
 
-function optInOf(
-  optIn: PlacementAutoOptIn | null | undefined,
-): { autoOptIn?: PlacementAutoOptIn } {
+function optInOf(optIn: PlacementAutoOptIn | null | undefined): { autoOptIn?: PlacementAutoOptIn } {
   return optIn ? { autoOptIn: structuredClone(optIn) } : {};
 }

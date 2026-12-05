@@ -86,6 +86,13 @@ describe('actionOutcomeOf', () => {
     expect(actionOutcomeOf(action({ result }))?.detail).toBe('Set on 2 nodes; values now match.');
   });
 
+  it('does not claim a change when every node already had the value', () => {
+    const result = { nodes: [node('n2', 'skipped')], verified: true, warnings: [] };
+    expect(actionOutcomeOf(action({ result }))?.detail).toBe(
+      'Every node already had the value; nothing was changed.',
+    );
+  });
+
   it('says a stuck migration stopped for a cancel', () => {
     expect(
       actionOutcomeOf(

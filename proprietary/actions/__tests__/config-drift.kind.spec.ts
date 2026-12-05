@@ -468,21 +468,46 @@ describe('ConfigSetKind drift discovery', () => {
           endedAt,
           payload: draft.payload,
         });
+      // Between reads only the open actions are looked up, and what they took stays out
+      // until the next read.
       kit.storage.listActions.mockResolvedValueOnce({
         items: [taken('approved', null)],
         nextCursor: null,
       });
       expect(await kit.kind.discover('seed')).toEqual([]);
+      expect(kit.storage.listActions).toHaveBeenLastCalledWith(
+        'seed',
+        expect.objectContaining({ states: ['approved', 'running'] }),
+      );
+      expect(await kit.kind.discover('seed')).toEqual([]);
+      // The next read looks at the history again.
+      kit.clock.now += 10 * MINUTE;
       kit.storage.listActions.mockResolvedValueOnce({
         items: [taken('succeeded', kit.clock.now + 1)],
         nextCursor: null,
       });
       expect(await kit.kind.discover('seed')).toEqual([]);
+      kit.clock.now += 10 * MINUTE;
       kit.storage.listActions.mockResolvedValueOnce({
         items: [taken('succeeded', kit.clock.now - 1)],
         nextCursor: null,
       });
       expect(await kit.kind.discover('seed')).toHaveLength(1);
+    });
+
+    it('reads the 30-day history once per read, not on every tick', async () => {
+      const kit = setup(fakeNodes(['100', '100', '0']));
+      await kit.settle();
+      const history = () =>
+        kit.storage.listActions.mock.calls.filter(([, params]) => params.createdFrom !== undefined)
+          .length;
+      const before = history();
+      await kit.kind.discover('seed');
+      await kit.kind.discover('seed');
+      expect(history()).toBe(before);
+      kit.clock.now += 10 * MINUTE;
+      await kit.kind.discover('seed');
+      expect(history()).toBe(before + 1);
     });
   });
 
@@ -895,6 +920,25 @@ describe('ConfigSetKind drift proposals', () => {
       );
       expect(result.verified).toBe(false);
       expect(sets().map(([id]) => id)).toEqual(['n5']);
+      expect(result.warnings).toContain(
+        'Not every node was set, so nothing was written to the config file. The change on 10.0.0.5:6379 will be lost when that node restarts.',
+      );
+    });
+
+    it('still sets the other nodes when one has left the cluster', async () => {
+      const kit = await proposed(['100', '0', '100', '100', '5', '100']);
+      const nodes = (await kit.cluster.readSlotMoves('seed')).nodes;
+      kit.cluster.readSlotMoves.mockResolvedValueOnce({
+        report: { jobViews: [], finishedJobs: [], failed: [] },
+        nodes: nodes.filter((each) => each.id !== 'n2'),
+      });
+      const result = await kit.kind.execute(kit.action, kit.context());
+      // A node the cluster no longer lists comes last.
+      expect(result.nodes.map((each) => [each.nodeId, each.status])).toEqual([
+        ['n5', 'done'],
+        ['n2', 'not_sent'],
+      ]);
+      expect(kit.sets().map(([id]) => id)).toEqual(['n5']);
     });
 
     it('sends nothing to a node whose value changes while the send is being recorded', async () => {

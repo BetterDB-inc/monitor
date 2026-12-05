@@ -566,10 +566,10 @@ describe.each([
   });
 
   it('stores what is not proposed per connection, kind and key, once', async () => {
-    await storage.addActionIgnore(ignore('conn-a', 'loglevel', 2));
+    expect(await storage.addActionIgnore(ignore('conn-a', 'loglevel', 2))).toBe(true);
     await storage.addActionIgnore(ignore('conn-a', 'acllog-max-len', 1));
-    await storage.addActionIgnore(ignore('conn-a', 'loglevel', 9));
-    await storage.addActionIgnore(ignore('conn-b', 'loglevel'));
+    expect(await storage.addActionIgnore(ignore('conn-a', 'loglevel', 9))).toBe(false);
+    expect(await storage.addActionIgnore(ignore('conn-b', 'loglevel'))).toBe(true);
     expect(await storage.listActionIgnores('conn-a')).toEqual([
       ignore('conn-a', 'acllog-max-len', 1),
       ignore('conn-a', 'loglevel', 2),

@@ -1270,7 +1270,10 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         ORDER BY captured_at`,
       [connectionId, since, until, skip.skipFrom, skip.skipTo],
     );
-    return result.rows.map((row) => ({ capturedAt: Number(row.captured_at), rows: Number(row.row_count) }));
+    return result.rows.map((row) => ({
+      capturedAt: Number(row.captured_at),
+      rows: Number(row.row_count),
+    }));
   }
 
   async getClientTimeSeries(
@@ -3395,7 +3398,6 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     return (result.rowCount ?? 0) > 0;
   }
 
-
   async pruneOldAnomalyEvents(cutoffTimestamp: number, connectionId?: string): Promise<number> {
     if (!this.pool) throw new Error('Database not initialized');
 
@@ -4427,7 +4429,11 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     return result.rows.map((row) => this.mappers.mapCommandLogEntryRow(row));
   }
 
-  async getLatestCommandLogId(type: CommandLogType, connectionId?: string, source?: LogSource): Promise<number | null> {
+  async getLatestCommandLogId(
+    type: CommandLogType,
+    connectionId?: string,
+    source?: LogSource,
+  ): Promise<number | null> {
     if (!this.pool) throw new Error('Database not initialized');
 
     const conditions: string[] = [];
@@ -5589,13 +5595,14 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     return result.rows.map(actionIgnoreFromRow);
   }
 
-  async addActionIgnore(ignore: ActionIgnore): Promise<void> {
+  async addActionIgnore(ignore: ActionIgnore): Promise<boolean> {
     if (!this.pool) throw new Error('Database not initialized');
-    await this.pool.query(
+    const result = await this.pool.query(
       `INSERT INTO action_ignores (connection_id, kind, ignore_key, created_at, created_by)
        VALUES ($1, $2, $3, $4, $5) ON CONFLICT (connection_id, kind, ignore_key) DO NOTHING`,
       [ignore.connectionId, ignore.kind, ignore.key, ignore.createdAt, ignore.createdBy],
     );
+    return (result.rowCount ?? 0) > 0;
   }
 
   async removeActionIgnore(connectionId: string, kind: string, key: string): Promise<boolean> {
@@ -6376,7 +6383,9 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       );
     }
 
-    return chunkedPostgresDelete(this.pool, 'replication_divergence_windows', 'window_end < $1', [cutoffTimestamp]);
+    return chunkedPostgresDelete(this.pool, 'replication_divergence_windows', 'window_end < $1', [
+      cutoffTimestamp,
+    ]);
   }
 
   // AI Cache/Memory Sample Methods
@@ -6758,7 +6767,14 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       {
         table: 'command_log_entries',
         constraint: 'command_log_entries_id_type_host_port_run_conn_key',
-        columns: ['commandlog_id', 'log_type', 'source_host', 'source_port', 'source_run_id', 'connection_id'],
+        columns: [
+          'commandlog_id',
+          'log_type',
+          'source_host',
+          'source_port',
+          'source_run_id',
+          'connection_id',
+        ],
       },
     ];
     const uniqueConstraints = `
@@ -6787,15 +6803,27 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
                WHERE a.pk > b.pk AND ${columns.map((column) => `a.${column} = b.${column}`).join(' AND ')}`,
             );
           }
-          const built = await this.ensureIndexConcurrently(client, constraint, table, columns.join(', '), {
-            unique: true,
-          });
-          if (!built) await client.query(`CREATE UNIQUE INDEX IF NOT EXISTS ${constraint} ON ${table}(${columns.join(', ')})`);
-          await client.query(`ALTER TABLE ${table} ADD CONSTRAINT ${constraint} UNIQUE USING INDEX ${constraint}`);
+          const built = await this.ensureIndexConcurrently(
+            client,
+            constraint,
+            table,
+            columns.join(', '),
+            {
+              unique: true,
+            },
+          );
+          if (!built)
+            await client.query(
+              `CREATE UNIQUE INDEX IF NOT EXISTS ${constraint} ON ${table}(${columns.join(', ')})`,
+            );
+          await client.query(
+            `ALTER TABLE ${table} ADD CONSTRAINT ${constraint} UNIQUE USING INDEX ${constraint}`,
+          );
           existing = (await client.query(uniqueConstraints, [table, columns])).rows;
         }
         for (const row of existing) {
-          if (!row.has_run_id) await client.query(`ALTER TABLE ${table} DROP CONSTRAINT ${row.conname}`);
+          if (!row.has_run_id)
+            await client.query(`ALTER TABLE ${table} DROP CONSTRAINT ${row.conname}`);
         }
       }
 
@@ -6814,7 +6842,9 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
           where: "source_run_id <> ''",
         });
         if (!built) {
-          await client.query(`CREATE UNIQUE INDEX IF NOT EXISTS ${index} ON ${table}(${columns}) WHERE source_run_id <> ''`);
+          await client.query(
+            `CREATE UNIQUE INDEX IF NOT EXISTS ${index} ON ${table}(${columns}) WHERE source_run_id <> ''`,
+          );
         }
       }
     } finally {
@@ -7053,7 +7083,9 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         );
         // The failed concurrent build may have left its own invalid index.
         await this.dropInvalidIndex(client, indexName, tableName, false);
-        await client.query(`CREATE ${unique}INDEX IF NOT EXISTS ${indexName} ON ${tableName}(${columns})${where}`);
+        await client.query(
+          `CREATE ${unique}INDEX IF NOT EXISTS ${indexName} ON ${tableName}(${columns})${where}`,
+        );
       }
     } finally {
       // A closed connection has already released its session lock.
@@ -7609,7 +7641,9 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     }
     if ('nodeAvailabilityZones' in updates) {
       setClauses.push(`node_availability_zones = $${paramIndex++}`);
-      params.push(updates.nodeAvailabilityZones ? JSON.stringify(updates.nodeAvailabilityZones) : null);
+      params.push(
+        updates.nodeAvailabilityZones ? JSON.stringify(updates.nodeAvailabilityZones) : null,
+      );
     }
 
     if (setClauses.length === 0) return;

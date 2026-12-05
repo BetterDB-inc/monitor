@@ -113,6 +113,10 @@ interface DriftState {
   readAt: number;
   candidates: DriftCandidate[];
   firstSeen: Map<string, number>;
+  // Read once per drift read, on the first tick that has something due.
+  fixes?: Map<string, DriftFix[]>;
+  // Findings an action took since the read; they stay out until the next read.
+  taken: Set<string>;
 }
 
 export function configValueOf(reply: unknown, parameter: string): string | null {
@@ -307,7 +311,12 @@ export class ConfigSetKind implements ActionKindHandler {
       // A read that could not see every node proposes nothing, but does not start the
       // 30 minutes again: only a read that sees the picture change does.
       const before = state?.firstSeen ?? new Map<string, number>();
-      const read: DriftState = { readAt: now, candidates: [], firstSeen: before };
+      const read: DriftState = {
+        readAt: now,
+        candidates: [],
+        firstSeen: before,
+        taken: new Set(),
+      };
       state = read;
       this.drift.set(connectionId, read);
       const candidates = await this.readDrift(connectionId);
@@ -329,10 +338,32 @@ export class ConfigSetKind implements ActionKindHandler {
     );
     const wanted = due.filter((candidate) => !ignored.has(candidate.key));
     if (wanted.length === 0) return [];
-    const history = await this.driftHistory(connectionId, now, readAt);
+    let { fixes } = state;
+    if (!fixes) {
+      const history = await this.driftHistory(connectionId, now, readAt);
+      fixes = state.fixes = history.fixes;
+      for (const key of history.taken) state.taken.add(key);
+    } else {
+      for (const key of await this.openDriftKeys(connectionId)) state.taken.add(key);
+    }
+    const { taken } = state;
     return wanted
-      .filter((candidate) => !history.taken.has(candidate.findingKey))
-      .map((candidate) => this.driftDraft(candidate, this.changedBackAt(candidate, history.fixes)));
+      .filter((candidate) => !taken.has(candidate.findingKey))
+      .map((candidate) => this.driftDraft(candidate, this.changedBackAt(candidate, fixes)));
+  }
+
+  // Between reads only the actions approved or running now are looked up, not 30 days.
+  private async openDriftKeys(connectionId: string): Promise<string[]> {
+    const items = await listAllActions(this.deps.storage, connectionId, {
+      states: ['approved', 'running'],
+      kinds: [this.kind],
+    });
+    return items
+      .filter(
+        (action) =>
+          sourceOf(action.payload as ConfigSetPayload) === 'drift' && action.revertOf === null,
+      )
+      .map((action) => action.findingKey);
   }
 
   // null when a node or its version could not be read.
@@ -729,6 +760,7 @@ export class ConfigSetKind implements ActionKindHandler {
         await record(
           result('not_sent', 'The node is no longer in the cluster; nothing was sent.', null, null),
         );
+        if (perNode) continue;
         break;
       }
       const read = await this.readConfig(action.connectionId, node, payload.parameter);
@@ -869,8 +901,10 @@ export class ConfigSetKind implements ActionKindHandler {
       );
     }
     if (!verified && changed.length > 0) {
+      // A per-node run goes on past a node it leaves alone, so it may not have stopped.
+      const stopped = results.length < planned.length;
       warnings.push(
-        `The run stopped before every node was set, so nothing was written to the config file. The change on ${changed
+        `${stopped ? 'The run stopped before every node was set' : 'Not every node was set'}, so nothing was written to the config file. The change on ${changed
           .map((each) => each.address)
           .join(
             ', ',

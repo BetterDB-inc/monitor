@@ -211,6 +211,17 @@ describe('ActionProposerService', () => {
     expect(spy).toHaveBeenCalledWith('seed', expect.objectContaining({ cursor: 'more' }));
   });
 
+  it('does not read the rejection history when nothing was found', async () => {
+    const k = await kit();
+    const spy = jest.spyOn(k.storage, 'listActions');
+    await proposer(k).tick(Date.now());
+    expect(spy).not.toHaveBeenCalledWith('seed', expect.objectContaining({ states: ['rejected'] }));
+    expect(spy).not.toHaveBeenCalledWith(
+      'seed',
+      expect.objectContaining({ states: ['succeeded'] }),
+    );
+  });
+
   it('asks the kind whether a rejection covers a draft when it says', async () => {
     const k = await kit();
     k.handlers[0].rejectionCovers = (rejected, next) =>
