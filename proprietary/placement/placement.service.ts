@@ -503,11 +503,13 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     seedId: string,
     optInAt: number,
     drop: AutoDrop,
+    version?: number,
   ): Promise<PlacementPolicy | null> {
     const now = Date.now();
     const saved = await this.storage.dropPlacementAuto({
       connectionId: seedId,
       optInAt,
+      ...(version !== undefined ? { version } : {}),
       drop: { ...drop, at: now },
       updatedAt: now,
     });
@@ -708,10 +710,15 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     const optInAt = current?.autoOptIn?.at ?? null;
     const dropped =
       loosens.length > 0 && optInAt !== null && current?.mode === 'auto' && current.version === version
-        ? await this.dropAuto(seedId, optInAt, {
-            reason: 'policy_loosened',
-            detail: `A policy save that loosens ${loosens.join(', ')} was started.`,
-          })
+        ? await this.dropAuto(
+            seedId,
+            optInAt,
+            {
+              reason: 'policy_loosened',
+              detail: `A policy save that loosens ${loosens.join(', ')} was started.`,
+            },
+            version,
+          )
         : null;
     const saved = await this.storage.savePlacementSettings(
       {

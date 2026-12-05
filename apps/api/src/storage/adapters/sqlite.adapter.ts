@@ -5144,9 +5144,17 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         `UPDATE placement_policies
          SET mode = 'approve', auto_opt_in = NULL, auto_drop = ?, updated_at = ?
          WHERE connection_id = ? AND mode = 'auto' AND json_extract(auto_opt_in, '$.at') = ?
+           AND (? IS NULL OR version = ?)
          RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop`,
       )
-      .get(JSON.stringify(write.drop), write.updatedAt, write.connectionId, write.optInAt) as
+      .get(
+        JSON.stringify(write.drop),
+        write.updatedAt,
+        write.connectionId,
+        write.optInAt,
+        write.version ?? null,
+        write.version ?? null,
+      ) as
       | PlacementPolicyRow
       | undefined;
     return row ? this.placementPolicyOfRow(row) : null;

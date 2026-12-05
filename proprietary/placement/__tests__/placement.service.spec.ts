@@ -1633,6 +1633,43 @@ describe('PlacementService', () => {
       expect((await storage.getPlacementPolicy('seed'))?.mode).toBe('auto');
     });
 
+    it('keeps Auto when a tightening save lands while a loosening save reads the shard nodes', async () => {
+      const { service, storage, registry, webhooks, activity } = await optedIn();
+      const client = registry.get();
+      registry.get.mockReturnValue({
+        ...client,
+        getClusterNodes: async () => {
+          await storage.savePlacementSettings(
+            {
+              connectionId: 'seed',
+              settings: { ...DEFAULT_PLACEMENT_SETTINGS, maxMigrationsPerHour: 2 },
+              updatedAt: Date.now(),
+              modeIfNew: 'auto',
+            },
+            0,
+          );
+          return [];
+        },
+      } as never);
+
+      await expect(
+        service.setSettings(
+          'seed',
+          { ...DEFAULT_PLACEMENT_SETTINGS, maxMigrationsPerHour: 6, excludedShardIds: ['c'] },
+          0,
+        ),
+      ).rejects.toBeInstanceOf(PlacementPolicyConflictError);
+
+      const stored = await storage.getPlacementPolicy('seed');
+      expect(stored).toMatchObject({ mode: 'auto', settings: { maxMigrationsPerHour: 2 } });
+      expect(stored?.autoOptIn).toBeTruthy();
+      expect(stored?.autoDrop).toBeUndefined();
+      expect(webhooks.dispatchPlacementModeChanged).not.toHaveBeenCalled();
+      expect(activity.record).not.toHaveBeenCalledWith(
+        expect.objectContaining({ action: 'placement.mode.dropped' }),
+      );
+    });
+
     it('drops on the tick without a status read, after two bad Auto moves', async () => {
       const { storage, runner, webhooks } = await optedIn();
       const optIn = (await storage.getPlacementPolicy('seed'))!.autoOptIn!;

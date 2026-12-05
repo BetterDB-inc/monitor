@@ -5076,8 +5076,15 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       `UPDATE placement_policies
        SET mode = 'approve', auto_opt_in = NULL, auto_drop = $1, updated_at = $2
        WHERE connection_id = $3 AND mode = 'auto' AND auto_opt_in::jsonb->>'at' = $4::text
+         AND ($5::integer IS NULL OR version = $5::integer)
        RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop`,
-      [JSON.stringify(write.drop), write.updatedAt, write.connectionId, String(write.optInAt)],
+      [
+        JSON.stringify(write.drop),
+        write.updatedAt,
+        write.connectionId,
+        String(write.optInAt),
+        write.version ?? null,
+      ],
     );
     const row = result.rows[0];
     return row ? this.placementPolicyFromRow(row) : null;

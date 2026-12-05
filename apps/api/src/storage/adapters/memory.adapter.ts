@@ -1630,6 +1630,7 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
   async dropPlacementAuto(write: PlacementAutoDropWrite): Promise<PlacementPolicy | null> {
     const current = this.placementPolicies.get(write.connectionId);
     if (current?.mode !== 'auto' || current.autoOptIn?.at !== write.optInAt) return null;
+    if (write.version !== undefined && current.version !== write.version) return null;
     const policy: PlacementPolicy = {
       connectionId: current.connectionId,
       mode: 'approve',

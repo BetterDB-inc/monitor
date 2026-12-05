@@ -108,6 +108,7 @@ export interface PlacementAutoDrop {
 export interface PlacementAutoDropWrite {
   connectionId: string;
   optInAt: number;
+  version?: number;
   drop: PlacementAutoDrop;
   updatedAt: number;
 }
