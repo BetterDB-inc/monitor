@@ -62,6 +62,7 @@ import type {
   PlacementStepState,
   PlacementStepRead,
   Action,
+  ActionIgnore,
   ActionListParams,
   ActionMode,
   ActionPage,
@@ -963,6 +964,10 @@ export interface StoragePort {
   getNodeLockHolders(nodeIds: readonly string[]): Promise<Record<string, string>>;
   freeOrphanedActionLocks(): Promise<number>;
   pruneActions(before: number): Promise<number>;
+  listActionIgnores(connectionId: string, kind?: string): Promise<ActionIgnore[]>;
+  // False when the ignore was already stored.
+  addActionIgnore(ignore: ActionIgnore): Promise<boolean>;
+  removeActionIgnore(connectionId: string, kind: string, key: string): Promise<boolean>;
 
   saveKvCacheFootprintSnapshot(snapshot: KvCacheFootprintSnapshot): Promise<void>;
   getKvCacheFootprintSnapshots(query: KvCacheFootprintQuery): Promise<KvCacheFootprintSnapshot[]>;

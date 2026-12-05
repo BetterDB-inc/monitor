@@ -37,6 +37,7 @@ export function migrationCancelAction(overrides: Partial<Action> = {}): Action {
 
 export function configSetPayload(overrides: Partial<ConfigSetPayload> = {}): ConfigSetPayload {
   return {
+    source: 'hazard',
     hazardId: 'appendfsync-always-blocking',
     parameter: 'fake-param',
     target: 'yes',

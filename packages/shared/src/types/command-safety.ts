@@ -171,6 +171,7 @@ export const SECRET_CONFIG_PARAMETERS: ReadonlySet<string> = new Set([
   'primaryuser',
   'tls-key-file-pass',
   'tls-client-key-file-pass',
+  'tls-alt-key-file-pass',
 ]);
 
 export const REDACTED_CONFIG_VALUE = '<redacted>';

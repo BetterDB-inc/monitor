@@ -23,6 +23,7 @@ import {
 } from '@betterdb/shared';
 import type {
   Action,
+  ActionIgnore,
   ActionListParams,
   ActionMode,
   ActionPage,
@@ -80,6 +81,7 @@ import {
   lostActionStart,
   openActionTaken,
   parseActionCursor,
+  actionIgnoreFromRow,
 } from './action-rows';
 import type {
   StoredScalingReadinessScore,
@@ -5702,6 +5704,35 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     return result.rowCount ?? 0;
   }
 
+  async listActionIgnores(connectionId: string, kind?: string): Promise<ActionIgnore[]> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      `SELECT * FROM action_ignores WHERE connection_id = $1 AND ($2::text IS NULL OR kind = $2)
+       ORDER BY created_at, ignore_key`,
+      [connectionId, kind ?? null],
+    );
+    return result.rows.map(actionIgnoreFromRow);
+  }
+
+  async addActionIgnore(ignore: ActionIgnore): Promise<boolean> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      `INSERT INTO action_ignores (connection_id, kind, ignore_key, created_at, created_by)
+       VALUES ($1, $2, $3, $4, $5) ON CONFLICT (connection_id, kind, ignore_key) DO NOTHING`,
+      [ignore.connectionId, ignore.kind, ignore.key, ignore.createdAt, ignore.createdBy],
+    );
+    return (result.rowCount ?? 0) > 0;
+  }
+
+  async removeActionIgnore(connectionId: string, kind: string, key: string): Promise<boolean> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      'DELETE FROM action_ignores WHERE connection_id = $1 AND kind = $2 AND ignore_key = $3',
+      [connectionId, kind, key],
+    );
+    return (result.rowCount ?? 0) > 0;
+  }
+
   private kvCacheSnapshotFromRow(r: Record<string, any>): KvCacheFootprintSnapshot {
     const json = <T>(v: unknown): T => (typeof v === 'string' ? JSON.parse(v) : v) as T;
     const nullableNumber = (v: unknown): number | null =>
@@ -7651,6 +7682,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       );
       await client.query('DELETE FROM actions WHERE connection_id = $1', [id]);
       await client.query('DELETE FROM action_modes WHERE connection_id = $1', [id]);
+      await client.query('DELETE FROM action_ignores WHERE connection_id = $1', [id]);
     });
   }
 

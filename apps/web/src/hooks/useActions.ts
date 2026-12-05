@@ -2,6 +2,7 @@ import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tansta
 import {
   Feature,
   type Action,
+  type ActionIgnoreView,
   type ActionKind,
   type ActionKindStatus,
   type ActionMode,
@@ -21,6 +22,10 @@ export const actionsInboxKey = (connectionId: string | undefined) => [
   connectionId,
 ];
 export const actionKindsKey = (connectionId: string | undefined) => ['action-kinds', connectionId];
+export const actionIgnoresKey = (connectionId: string | undefined) => [
+  'action-ignores',
+  connectionId,
+];
 export const actionKey = (connectionId: string | undefined, id: string | null) => [
   'action',
   connectionId,
@@ -105,6 +110,15 @@ export function useActionKinds(connectionId: string | undefined, enabled = true)
   });
 }
 
+export function useActionIgnores(connectionId: string | undefined, enabled = true) {
+  const active = useLicensed() && enabled && !!connectionId;
+  return useQuery<ActionIgnoreView[], Error>({
+    queryKey: actionIgnoresKey(connectionId),
+    queryFn: ({ signal }) => actionsApi.ignores(connectionId as string, signal),
+    enabled: active,
+  });
+}
+
 export function useActionView(
   connectionId: string | undefined,
   id: string | null,
@@ -132,6 +146,7 @@ export function useActionMutations(connectionId: string | undefined) {
       queryClient.invalidateQueries({ queryKey: actionsInboxKey(target) }),
       queryClient.invalidateQueries({ queryKey: actionKindsKey(target) }),
       queryClient.invalidateQueries({ queryKey: ['action', target] }),
+      queryClient.invalidateQueries({ queryKey: actionIgnoresKey(target) }),
     ]);
   };
   const settled = () => settledFor(connectionId);
@@ -140,9 +155,22 @@ export function useActionMutations(connectionId: string | undefined) {
       actionsApi.approve(connectionId as string, id, persist === undefined ? {} : { persist }),
     onSettled: settled,
   });
-  const reject = useMutation<Action, Error, { id: string; reason?: string }>({
-    mutationFn: ({ id, reason }) => actionsApi.reject(connectionId as string, id, reason),
+  const reject = useMutation<Action, Error, { id: string; reason?: string; ignore?: boolean }>({
+    mutationFn: ({ id, reason, ignore }) =>
+      actionsApi.reject(connectionId as string, id, reason, ignore),
     onSettled: settled,
+  });
+  const ignore = useMutation<ActionIgnoreView, Error, { id: string }>({
+    mutationFn: ({ id }) => actionsApi.ignore(connectionId as string, id),
+    onSettled: settled,
+  });
+  const removeIgnore = useMutation<
+    { removed: true },
+    Error,
+    { connectionId: string; kind: string; key: string }
+  >({
+    mutationFn: ({ connectionId: target, kind, key }) => actionsApi.removeIgnore(target, kind, key),
+    onSettled: (_data, _error, variables) => settledFor(variables.connectionId),
   });
   const revert = useMutation<{ original: Action; revert: Action }, Error, { id: string }>({
     mutationFn: ({ id }) => actionsApi.revert(connectionId as string, id),
@@ -158,5 +186,5 @@ export function useActionMutations(connectionId: string | undefined) {
     mutationFn: ({ connectionId: target, kind, mode }) => actionsApi.setMode(target, kind, mode),
     onSettled: (_data, _error, variables) => settledFor(variables.connectionId),
   });
-  return { approve, reject, revert, setMode };
+  return { approve, reject, revert, setMode, ignore, removeIgnore };
 }

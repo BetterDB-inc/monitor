@@ -5,7 +5,7 @@ import {
   NotFoundException,
   type HttpException,
 } from '@nestjs/common';
-import type { Action, ActionBlocker, ActionState } from '@betterdb/shared';
+import type { Action, ActionBlocker, ActionIgnoreView, ActionState } from '@betterdb/shared';
 
 export type ActionRefusal =
   | { status: 'not_found' }
@@ -14,10 +14,12 @@ export type ActionRefusal =
   | { status: 'stale'; message: string }
   | { status: 'cannot_revert'; why: string }
   | { status: 'bad_mode'; message: string }
-  | { status: 'mode_unavailable'; blockedBy: string; detail: string };
+  | { status: 'mode_unavailable'; blockedBy: string; detail: string }
+  | { status: 'not_ignorable'; message: string };
 
 export type ActionApproveResult = { status: 'approved'; action: Action } | ActionRefusal;
 export type ActionRejectResult = { status: 'rejected'; action: Action } | ActionRefusal;
+export type ActionIgnoreResult = { status: 'ignored'; ignore: ActionIgnoreView } | ActionRefusal;
 export type ActionRevertResult =
   | { status: 'reverting'; original: Action; revert: Action }
   | ActionRefusal;
@@ -31,6 +33,7 @@ export const ACTION_HTTP_STATUS: Record<ActionRefusal['status'] | 'ok', number> 
   cannot_revert: 409,
   bad_mode: 400,
   mode_unavailable: 409,
+  not_ignorable: 400,
 };
 
 export function actionRefusal(result: ActionRefusal, id?: string): HttpException {
@@ -53,5 +56,7 @@ export function actionRefusal(result: ActionRefusal, id?: string): HttpException
       return new BadRequestException(result.message);
     case 'mode_unavailable':
       return new ConflictException({ blockedBy: result.blockedBy, detail: result.detail });
+    case 'not_ignorable':
+      return new BadRequestException(result.message);
   }
 }

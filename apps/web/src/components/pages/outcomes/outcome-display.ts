@@ -24,12 +24,15 @@ export const OUTCOME_KIND_LABELS: Record<OutcomeActionKind, string> = {
   cache_tool_ttl_adjust: 'Cache tool TTL',
   cache_invalidate: 'Cache invalidation',
   bulk_delete: 'Bulk delete',
+  config_change: 'Config change',
+  migration_cancel: 'Migration cancel',
 };
 
 export const OUTCOME_SOURCE_LABELS: Record<OutcomeSourceKind, string> = {
   placement: 'Slot move',
   cache_proposal: 'Cache proposal',
   bulk_delete: 'Bulk delete',
+  action: 'Action',
 };
 
 export function formatOutcomeValue(value: number, unit: OutcomeMetric['unit']): string {
