@@ -719,7 +719,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     return plans.map((plan, index) => ({
       sourceShardId: plan.sourceShardId,
       targetShardIds: targetsOf(plan.moves),
-      gate: sized && !sized[index].fits ? withNoRoom(gates[index]) : gates[index],
+      gate: sized ? sizedGate(sized[index], gates[index]) : gates[index],
       execution: plan.execution ?? { available: false },
       autoHold: auto ? (this.proposer?.autoHoldOf(seedId, plan.sourceShardId) ?? null) : null,
     }));
@@ -1886,6 +1886,14 @@ const AUTO_HISTORY_UNREAD =
 
 const autoDropUnsaved = (detail: string) =>
   `Auto starts nothing until it is dropped to Approve, which could not be saved and is tried again on the next pass: ${detail}`;
+
+function sizedGate(
+  sized: { stepBytes: number[] | null; fits: boolean },
+  gate: PlacementGateResult,
+): PlacementGateResult {
+  const read = sized.stepBytes === null ? unreadableGate() : gate;
+  return sized.fits ? read : withNoRoom(read);
+}
 
 function withNoRoom(gate: PlacementGateResult): PlacementGateResult {
   if (gate.blockers.some((blocker) => blocker.kind === 'budget')) return gate;

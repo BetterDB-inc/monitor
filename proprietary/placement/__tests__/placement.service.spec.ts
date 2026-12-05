@@ -4375,6 +4375,21 @@ describe('PlacementService in Approve mode', () => {
       expect(saved.recommendations[0].gate.allowed).toBe(false);
     });
 
+    it('shows a plan as unreadable when its Auto budget cannot be read, even with its gate cached', async () => {
+      const t = await automatic();
+      await warm(t);
+      expect((await t.service.getStatus('seed')).recommendations[0].gate.allowed).toBe(true);
+      t.runner.budgetOf.mockRejectedValueOnce(new Error('down'));
+      jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+
+      const [shown] = (await t.service.getStatus('seed')).recommendations;
+
+      expect(shown.gate.allowed).toBe(false);
+      expect(shown.gate.blockers).toContainEqual(
+        expect.objectContaining({ kind: 'unknown', detail: 'Could not run the safety checks.' }),
+      );
+    });
+
     it('blocks a shown plan of which no part that helps fits in the Auto budget', async () => {
       const t = await automatic();
       await t.service.setSettings(
