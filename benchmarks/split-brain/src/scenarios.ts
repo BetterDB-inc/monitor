@@ -67,6 +67,7 @@ const ATOMIC_LINK_RATE = '20mbit';
 const LEGACY_SLOTS = 3_000;
 const LEGACY_SHARE = 0.55;
 const FINISHED_MIGRATION_STATES = ['success', 'failed', 'cancelled'];
+const LASTING_JOIN_HOLD_MS = 180_000;
 
 export function legacySlots(owned: number): number {
   return Math.min(LEGACY_SLOTS, Math.floor(owned * LEGACY_SHARE));
@@ -138,6 +139,41 @@ async function startJoiner(ctx: TrialContext): Promise<void> {
   ctx.ids[joiner.name] = String(await command(joiner.hostPort, ['CLUSTER', 'MYID']));
   ctx.meta.nodes.push({ name: joiner.name, id: ctx.ids[joiner.name], ip: joiner.ip, zone: joiner.zone, role: 'joiner' });
   ctx.recorder.addNode(joiner);
+}
+
+export function gossipFilter(iptables: string, id: string): string {
+  return `${iptables} -I INPUT -p tcp -m string --algo bm --string ${id} -j REJECT --reject-with tcp-reset`;
+}
+
+export function listsNode(rawNodes: string, id: string): boolean {
+  return rawNodes.split('\n').some((line) => line.startsWith(`${id} `));
+}
+
+async function assertUnknown(ctx: TrialContext, id: string, nodes: NodeSpec[], from: number): Promise<void> {
+  const views = await Promise.all(nodes.map((node) => command(node.hostPort, ['CLUSTER', 'NODES'])));
+  const learned = nodes.filter((_, index) => listsNode(String(views[index]), id));
+  if (learned.length === 0) return;
+  const after = ((ctx.recorder.now() - from) / 1000).toFixed(1);
+  throw new Error(`${names(learned).join(', ')} learned the joiner ${after} s into the hold`);
+}
+
+async function holdUnknown(ctx: TrialContext, id: string, nodes: NodeSpec[], holdMs: number): Promise<number> {
+  const from = ctx.recorder.now();
+  while (ctx.recorder.now() - from < holdMs) {
+    await assertUnknown(ctx, id, nodes, from);
+    await sleep(Math.min(1_000, holdMs - (ctx.recorder.now() - from)));
+  }
+  return from;
+}
+
+async function filteredCounts(ctx: TrialContext, nodes: NodeSpec[]): Promise<Record<string, number>> {
+  const counts: Record<string, number> = {};
+  for (const node of nodes) {
+    const listing = await rootExec(node.container, `${ctx.iptables} -L INPUT -v -n -x`);
+    const rule = listing.split('\n').find((line) => line.includes('STRING match'));
+    counts[node.name] = Number(rule?.trim().split(/\s+/)[0] ?? 0);
+  }
+  return counts;
 }
 
 async function keyCounts(ctx: TrialContext): Promise<Record<string, number>> {
@@ -308,6 +344,32 @@ export function scenarios(nodeTimeoutMs: number): Scenario[] {
         await sleep(150_000);
         heal(ctx);
         await unblock(ctx, cut, [joiner, ...blocked]);
+      },
+    },
+    {
+      name: 'partial-join-lasting',
+      kind: 'fault',
+      tailMs: 60_000,
+      prepare: startJoiner,
+      run: async (ctx) => {
+        const joiner = ctx.joiner as NodeSpec;
+        const order = shuffled(ctx.nodes, ctx.random);
+        const blocked = order.slice(0, Math.floor(ctx.nodes.length / 2));
+        const via = order[order.length - 1];
+        ctx.meta.minority = [joiner.name];
+        const cut = await block(ctx, [joiner], blocked);
+        await Promise.all(blocked.map((node) => rootExec(node.container, gossipFilter(ctx.iptables, ctx.ids[joiner.name]))));
+        inject(ctx, [joiner], { blocked: names(blocked), via: via.name, gossipFiltered: true });
+        await command(via.hostPort, ['CLUSTER', 'MEET', joiner.ip, String(VALKEY_PORT)]);
+        const heldFrom = await holdUnknown(ctx, ctx.ids[joiner.name], blocked, LASTING_JOIN_HOLD_MS);
+        mark(ctx, 'filtered', await filteredCounts(ctx, blocked));
+        await assertUnknown(ctx, ctx.ids[joiner.name], blocked, heldFrom);
+        heal(ctx);
+        await unblock(ctx, cut, [joiner, ...blocked]);
+        await Promise.all(
+          blocked.map((node) => command(node.hostPort, ['CLUSTER', 'MEET', joiner.ip, String(VALKEY_PORT)])),
+        );
+        mark(ctx, 'meet', { from: names(blocked) });
       },
     },
     {

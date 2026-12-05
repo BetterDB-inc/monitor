@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { shownInViews, windowClose } from '../src/collect';
+import { cellOf, shownInViews, windowClose } from '../src/collect';
 import { PINNED_FILES, pinStamp } from '../src/product';
 import type { Sample, Tick } from '../src/recorder';
 import { PreparedTrace, type ReplayEvent, noteRound, seedOnly } from '../src/replay';
@@ -100,6 +100,7 @@ test('a report refuses trials recorded with different setups', () => {
 
 const raisedAt = (t: number, signature: string, replaces = false): ReplayEvent => ({
   t,
+  type: 'topology_divergence',
   signature,
   severity: 'warning',
   kinds: ['failure_flags'],
@@ -154,4 +155,26 @@ test('a report names the product commit the trials were replayed at', () => {
   assert.throws(() => replayedProduct([at(stamp)], moved), /replayed at product commit aaaaaaaa and the pin is now bbbbbbbb/);
   assert.throws(() => replayedProduct([at(stamp), at(pinStamp(moved))], pin), /more than one product pin/);
   assert.throws(() => replayedProduct([at(stamp), at(undefined)], pin), /do not say which product commit/);
+});
+
+test('a partial join counts as detected whichever event type fired first, and the type is counted', () => {
+  const result = (events: ReplayEvent[]) => ({
+    seed: 'a',
+    result: { rounds: 0, comparable: 0, views: 0, reads: 0, bytes: 0, migrationChecks: 0, events },
+  });
+  const partial: ReplayEvent = {
+    ...raisedAt(100_000, 'partial_membership:j'),
+    type: 'partial_membership',
+    kinds: ['membership'],
+    dissent: ['j'],
+  };
+  const flags: ReplayEvent = { ...raisedAt(20_000, 'topology_divergence:j'), dissent: ['j'] };
+  const cell = cellOf(
+    [result([partial]), result([flags]), result([flags, { ...partial, t: 20_000 }]), result([])],
+    { from: 10_000, to: 160_000, healedAt: 160_000 },
+    new Set(['j']),
+  );
+  assert.equal(cell.raised, 3);
+  assert.deepEqual(cell.types, { partial_membership: 1, topology_divergence: 1, 'partial_membership+topology_divergence': 1 });
+  assert.deepEqual(cell.blame, { faulted: 3, healthy: 0, mixed: 0 });
 });

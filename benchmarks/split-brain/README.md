@@ -21,7 +21,10 @@ cluster faults and for healthy operations, depending on how many nodes it asks
 The detector modules are imported as they are. The small piece of
 `anomaly.service.ts` that turns a detector round into raised and closed events
 cannot be imported without the whole service, so it is restated in
-`src/judge.ts`. `test/judge.test.ts` replays the service's own test cases
+`src/judge.ts`. It raises both events the service raises for a round: a
+cluster view divergence (`topology_divergence`) and a partly joined node
+(`partial_membership`). Either one counts as detected, and the report says
+which one fired first. `test/judge.test.ts` replays the service's own test cases
 through it. `product-pin.json` holds the hashes of the imported files and of
 the service files the glue was restated from; replay and report refuse to run
 when any of them differs. Replay writes the pinned commit into every trial.
@@ -38,6 +41,7 @@ pin, or a pin other than the current one.
 | paused-node | fault | a primary is frozen for 3 × node timeout, then resumed |
 | flapping-node | fault | a primary is cut off and reconnected 5 times, 1.5 × node timeout each way |
 | partial-join | fault | a new node meets the cluster but cannot reach half of it for 150 s |
+| partial-join-lasting | fault | as partial-join, but the nodes cut off from the new node also reset every cluster bus segment that names it, so gossip never brings it to them and it stays known to only part of the cluster for 180 s; their views are read every second and once more just before the heal, and an attempt in which one of them lists the joiner is dropped; the heal then runs `CLUSTER MEET` on them. The reset also hits about half of the healthy heartbeats to those nodes, so healthy nodes get flagged as failing during the hold |
 | idle | control | nothing happens |
 | manual-failover | control | `CLUSTER FAILOVER` on a replica |
 | slot-migration-atomic | control | `CLUSTER MIGRATESLOTS` of 1000 slots (about 49k keys) from each primary in turn, with the primaries' links limited to 20 Mbit/s so a move takes 6–7 s; a move that does not end as `success` drops the attempt |
