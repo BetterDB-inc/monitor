@@ -829,6 +829,8 @@ export interface StoragePort {
   getWebhook(id: string): Promise<Webhook | null>;
   getWebhooksByInstance(connectionId?: string): Promise<Webhook[]>;
   getWebhooksByEvent(event: WebhookEventType, connectionId?: string): Promise<Webhook[]>;
+  /** Enabled webhooks for the event that are scoped to a connection, whichever it is. */
+  getScopedWebhooksByEvent(event: WebhookEventType): Promise<Webhook[]>;
   updateWebhook(
     id: string,
     updates: Partial<Omit<Webhook, 'id' | 'createdAt' | 'updatedAt'>>,
