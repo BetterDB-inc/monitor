@@ -149,17 +149,21 @@ export function listsNode(rawNodes: string, id: string): boolean {
   return rawNodes.split('\n').some((line) => line.startsWith(`${id} `));
 }
 
-async function holdUnknown(ctx: TrialContext, id: string, nodes: NodeSpec[], holdMs: number): Promise<void> {
+async function assertUnknown(ctx: TrialContext, id: string, nodes: NodeSpec[], from: number): Promise<void> {
+  const views = await Promise.all(nodes.map((node) => command(node.hostPort, ['CLUSTER', 'NODES'])));
+  const learned = nodes.filter((_, index) => listsNode(String(views[index]), id));
+  if (learned.length === 0) return;
+  const after = ((ctx.recorder.now() - from) / 1000).toFixed(1);
+  throw new Error(`${names(learned).join(', ')} learned the joiner ${after} s into the hold`);
+}
+
+async function holdUnknown(ctx: TrialContext, id: string, nodes: NodeSpec[], holdMs: number): Promise<number> {
   const from = ctx.recorder.now();
   while (ctx.recorder.now() - from < holdMs) {
-    const views = await Promise.all(nodes.map((node) => command(node.hostPort, ['CLUSTER', 'NODES'])));
-    const learned = nodes.filter((_, index) => listsNode(String(views[index]), id));
-    if (learned.length > 0) {
-      const after = ((ctx.recorder.now() - from) / 1000).toFixed(1);
-      throw new Error(`${names(learned).join(', ')} learned the joiner ${after} s into the hold`);
-    }
+    await assertUnknown(ctx, id, nodes, from);
     await sleep(Math.min(1_000, holdMs - (ctx.recorder.now() - from)));
   }
+  return from;
 }
 
 async function filteredCounts(ctx: TrialContext, nodes: NodeSpec[]): Promise<Record<string, number>> {
@@ -357,8 +361,9 @@ export function scenarios(nodeTimeoutMs: number): Scenario[] {
         await Promise.all(blocked.map((node) => rootExec(node.container, gossipFilter(ctx.iptables, ctx.ids[joiner.name]))));
         inject(ctx, [joiner], { blocked: names(blocked), via: via.name, gossipFiltered: true });
         await command(via.hostPort, ['CLUSTER', 'MEET', joiner.ip, String(VALKEY_PORT)]);
-        await holdUnknown(ctx, ctx.ids[joiner.name], blocked, LASTING_JOIN_HOLD_MS);
+        const heldFrom = await holdUnknown(ctx, ctx.ids[joiner.name], blocked, LASTING_JOIN_HOLD_MS);
         mark(ctx, 'filtered', await filteredCounts(ctx, blocked));
+        await assertUnknown(ctx, ctx.ids[joiner.name], blocked, heldFrom);
         heal(ctx);
         await unblock(ctx, cut, [joiner, ...blocked]);
         await Promise.all(
