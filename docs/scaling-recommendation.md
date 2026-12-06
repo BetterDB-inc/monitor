@@ -109,7 +109,9 @@ With per-slot stats on, BetterDB takes away the CPU of the pinned slots of each 
 
 Without per-slot stats this check cannot run. The recommendation then says: "BetterDB could not check whether a single key or hash tag causes this load." When the server supports per-slot stats but they are off, the page says what they would add. Turn them on with `cluster-slot-stats-enabled yes`.
 
-When per-slot stats are on but a minute has no usable per-slot reading (the load is settling after a restart, a slot move or a failover, or the poll missed it), or a read from slot placement does not answer in time, that minute holds. The section keeps the previous result, and the recommendation does not change: none opens, its target does not rise, its snooze does not end, no webhook is sent, and the 24-hour clear clock neither runs nor restarts.
+When per-slot stats are on but a minute has no usable per-slot reading (the load is settling after a restart, a slot move or a failover, or the poll missed it), or a read from slot placement does not answer in time, that minute holds. Right after the monitor starts, before the first per-slot reading, a server that supports per-slot stats holds too. The section keeps the previous result, and the recommendation does not change: none opens, its target does not rise, no `scale.recommended` webhook is sent, it does not clear, and the 24-hour clear clock neither runs nor restarts. A held minute still follows the shard count: a recommendation is marked acted on when the count grows, a change being measured is judged, and a snooze that ran out ends.
+
+A hold lasts at most 10 minutes. After that, BetterDB evaluates as if per-slot stats were off, with the note that it could not check for a hot key or hash tag, until the per-slot reading or the placement read is back.
 
 This check applies to the CPU rule only.
 
@@ -161,7 +163,7 @@ While a recommendation is open or snoozed, BetterDB watches the number of slot-o
 
 BetterDB then measures:
 
-- **Before:** the window averages at the moment the count changed.
+- **Before:** the averages the recommendation was last made on, from its stored evidence. When that has no value, the window averages at the moment the count changed.
 - **After:** a 2-hour window that starts once the slot-owning primaries and their slot counts have not changed for an hour, so no slot migration is moving them.
 
 The verdict is **improved** when no rule fires in the after window, **no change** when a rule still fires, **worse** when the average of the rule that fired rose, and **inconclusive** when the after window was not covered, when the rule that fired could not be read in it (for example no CPU reading for most of the two hours), or when the shard count did not settle within 7 days. For a recommendation made on the memory forecast, the forecast is fitted again at the end of the after window: improved only if it no longer reaches the limit. Until then it is **in progress**. No new recommendation opens while one is being measured.

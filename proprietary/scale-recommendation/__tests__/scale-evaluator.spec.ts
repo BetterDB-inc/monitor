@@ -20,6 +20,7 @@ import {
   advanceScaleRecommendation,
   clearScaleRecommendation,
   followActedOn,
+  holdScaleRecommendation,
   judgeActedOn,
   snoozeScaleRecommendation,
 } from '../scale-lifetime';
@@ -385,6 +386,43 @@ describe('the lifetime of a recommendation', () => {
     ]);
     const snoozed = snoozeScaleRecommendation(open, 30, 'later', null, NOW);
     expect(clearScaleRecommendation(snoozed, NOW).events).toEqual([]);
+  });
+
+  it('takes the load before a change from the recommendation, not the window that saw the change', () => {
+    const record = opened();
+    record.evidence = {
+      ...record.evidence,
+      cpu: { ...record.evidence.cpu, avg: 0.8 },
+      memory: { ...record.evidence.memory, avg: null },
+    };
+    const step = advanceScaleRecommendation({
+      now: NOW + MINUTE,
+      evaluation: recommended({
+        latestCompleteAt: NOW + MINUTE,
+        currentShards: 4,
+        cpu: { ...recommended().cpu, avg: 0.6 },
+        memory: { ...recommended().memory, avg: 0.4 },
+      }),
+      open: record,
+      hold: false,
+      newId,
+    });
+    expect(step.updated?.actedOn?.before).toEqual({ cpuAvg: 0.8, memoryAvg: 0.4 });
+  });
+
+  it('marks acted on and ends a snooze that ran out in a held minute, and nothing else', () => {
+    const record = snoozeScaleRecommendation(opened(), 7, null, null, NOW - 8 * 24 * HOUR);
+    const quiet = holdScaleRecommendation(
+      record,
+      recommended({ state: 'ok', latestMinuteMeasured: true }),
+      NOW,
+    );
+    expect(quiet.updated).toMatchObject({ status: 'open', snooze: null, quietMs: 0 });
+    expect(quiet.events).toEqual([]);
+    const grown = holdScaleRecommendation(record, recommended({ currentShards: 4 }), NOW);
+    expect(grown.updated?.status).toBe('acted_on');
+    const higher = holdScaleRecommendation(opened(), recommended({ targetShards: 9 }), NOW);
+    expect(higher.updated).toBeNull();
   });
 
   it('does not take a smaller count for acted on', () => {

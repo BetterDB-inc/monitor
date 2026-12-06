@@ -168,6 +168,7 @@ export interface Harness {
   addMonitor: () => ScaleRecommendationService;
   shardLoad: {
     getLatest: () => ShardLoadSample | null;
+    reportsUsage: () => boolean | null;
     getSlots: (clusterId: string, nodeId: string) => SlotLoadRate[];
   };
 }
@@ -206,7 +207,12 @@ export async function harness(model: ModelCluster, options: HarnessOptions = {})
   const registry = {
     list: () => [status],
     getConfig: (id: string) => (id === CLUSTER_ID ? { ...status, createdAt: 0 } : null),
-    get: () => ({ getCapabilities: () => ({ hasClusterSlotStats: options.slotStats === 'off' }) }),
+    // The server supports per-slot stats whenever a scenario sets them on or off.
+    get: () => ({
+      getCapabilities: () => ({
+        hasClusterSlotStats: options.slotStats !== undefined || options.slotStatsFrom !== undefined,
+      }),
+    }),
     listMembers: () => [],
   };
   const slotStatsOn = () =>
@@ -240,7 +246,11 @@ export async function harness(model: ModelCluster, options: HarnessOptions = {})
       };
     },
     reportsUsage: (): boolean | null =>
-      slotStatsOn() ? true : options.slotStats === 'off' ? false : null,
+      slotStatsOn()
+        ? true
+        : options.slotStats === 'off' || options.slotStatsFrom !== undefined
+          ? false
+          : null,
     getSlots: (_clusterId: string, nodeId: string) =>
       slotStatsOn() ? reader.slotRates(Number(nodeId.slice(5)), clock, model.shards(clock)) : [],
   };

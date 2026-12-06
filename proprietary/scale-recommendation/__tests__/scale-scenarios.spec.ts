@@ -545,3 +545,126 @@ describe('the lifetime against a disable and a lost write', () => {
     expect((await evaluationOf(h)).latestMinuteMeasured).toBe(false);
   });
 });
+
+describe('a held minute still follows the shard count, and a hold does not last', () => {
+  afterEach(() => {
+    ScaleRecommendationService.CALL_TIMEOUT_MS = 5_000;
+  });
+
+  const scaledAt = T0 + 4 * HOUR;
+  const scaled: ModelCluster = {
+    ...busy(0),
+    shards: (t) => (t < scaledAt ? 3 : 4),
+    cpu: (_node, _t, count) => (3 * 0.75) / count,
+  };
+
+  it('marks a recommendation acted on in the first minute with 4 primaries, during a 3-hour slot migration', async () => {
+    const h = await harness(scaled, {
+      slotStats: 'on',
+      settling: (t) => t >= scaledAt && t < scaledAt + 3 * HOUR,
+    });
+    await h.runUntil(scaledAt - MINUTE);
+    expect(await openOf(h)).not.toBeNull();
+    await h.runUntil(scaledAt);
+    const [actedOn] = await h.storage.listScaleRecommendations({
+      clusterId: CLUSTER_ID,
+      statuses: ['acted_on'],
+    });
+    expect(actedOn.actedOn).toMatchObject({ at: scaledAt, shardsBefore: 3, shardsAfter: 4 });
+    expect(actedOn.actedOn?.before.cpuAvg).toBeCloseTo(0.75, 5);
+    expect(h.webhooks.cleared.map((event) => event.reason)).toEqual(['acted_on']);
+    await h.runUntil(scaledAt + 7 * HOUR);
+    const [judged] = await h.storage.listScaleRecommendations({
+      clusterId: CLUSTER_ID,
+      statuses: ['acted_on'],
+    });
+    expect(judged.actedOn?.verdict).toBe('improved');
+  });
+
+  it('judges the change under a hold that does not end', async () => {
+    let holdFrom = Infinity;
+    const h = await harness(scaled, { slotStats: 'on', settling: (t) => t >= holdFrom });
+    await h.runUntil(scaledAt + 5 * MINUTE);
+    holdFrom = h.now();
+    await h.runUntil(scaledAt + 6 * HOUR);
+    const [record] = await h.storage.listScaleRecommendations({
+      clusterId: CLUSTER_ID,
+      statuses: ['acted_on'],
+    });
+    expect(record.actedOn?.verdict).not.toBe('pending');
+  });
+
+  it('removes a snooze that ran out during a hold', async () => {
+    const h = await harness(busy(0.75), { slotStats: 'on' });
+    await h.runUntil(T0 + 3 * HOUR);
+    const holdFrom = h.now();
+    await h.service.snooze(CLUSTER_ID, 7, null, null);
+    const [open] = await h.storage.listScaleRecommendations({ clusterId: CLUSTER_ID });
+    await h.storage.updateScaleRecommendation({
+      ...open,
+      snooze: { ...(open.snooze as NonNullable<typeof open.snooze>), until: holdFrom + 2 * MINUTE },
+    });
+    const held = await harness(busy(0.75), {
+      slotStats: 'on',
+      storage: h.storage,
+      start: holdFrom,
+      settling: () => true,
+    });
+    await held.runUntil(holdFrom + 5 * MINUTE);
+    expect((await openOf(held))?.snooze).toBeNull();
+    expect((await evaluationOf(held)).evaluatedAt).toBe(holdFrom);
+  });
+
+  it('holds the first minutes after a restart before the shard load has a sample', async () => {
+    const model = { ...busy(0.75), hotSlotShare: () => 0.8 };
+    const first = await harness(model, { slotStats: 'on' });
+    await first.runUntil(T0 + 4 * HOUR);
+    expect((await evaluationOf(first)).state).toBe('key_level');
+    jest.restoreAllMocks();
+    for (const usage of [true, null]) {
+      const restart = await harness(model, {
+        slotStats: 'on',
+        storage: first.storage,
+        start: T0 + 4 * HOUR,
+      });
+      jest.spyOn(restart.shardLoad, 'getLatest').mockReturnValue(null);
+      jest
+        .spyOn(restart.shardLoad as { reportsUsage: () => boolean | null }, 'reportsUsage')
+        .mockReturnValue(usage);
+      await restart.runUntil(T0 + 4 * HOUR + 3 * MINUTE);
+      expect(await openOf(restart)).toBeNull();
+      expect(restart.webhooks.recommended).toEqual([]);
+      expect((await evaluationOf(restart)).evaluatedAt).toBe(T0 + 4 * HOUR);
+      jest.restoreAllMocks();
+    }
+  });
+
+  it('stops holding after 10 minutes and recommends with the could-not-check note', async () => {
+    const model = busy(0.3);
+    const h = await harness(model, { slotStats: 'on' });
+    await h.runUntil(T0 + 3 * HOUR);
+    jest.spyOn(h.shardLoad, 'getLatest').mockReturnValue(null);
+    jest
+      .spyOn(h.shardLoad as { reportsUsage: () => boolean | null }, 'reportsUsage')
+      .mockReturnValue(null);
+    model.cpu = flat(0.9);
+    await h.runUntil(T0 + 30 * HOUR);
+    const evaluation = await evaluationOf(h);
+    expect(evaluation.evaluatedAt).toBe(T0 + 30 * HOUR);
+    expect(evaluation.state).toBe('recommended');
+    expect(evaluation.notes).toContain('hot_key_unchecked');
+  });
+
+  it('stops holding after 10 minutes of placement reads that do not answer', async () => {
+    ScaleRecommendationService.CALL_TIMEOUT_MS = 20;
+    const hangFrom = T0 + 4 * HOUR + MINUTE;
+    const h = await harness(
+      { ...busy(0.75), hotSlotShare: () => 0.8 },
+      { slotStats: 'on', policyHangs: (t) => t >= hangFrom },
+    );
+    await h.runUntil(hangFrom + 5 * MINUTE);
+    expect((await evaluationOf(h)).evaluatedAt).toBe(hangFrom - MINUTE);
+    await h.runUntil(hangFrom + 15 * MINUTE);
+    expect((await evaluationOf(h)).evaluatedAt).toBe(hangFrom + 15 * MINUTE);
+  });
+});

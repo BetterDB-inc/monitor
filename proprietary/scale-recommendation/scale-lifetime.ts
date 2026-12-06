@@ -108,43 +108,10 @@ export function advanceScaleRecommendation(input: ScaleLifetimeInput): ScaleLife
   }
 
   const record: ScaleRecommendation = structuredClone(input.open);
-  let changed = false;
-  if (record.snooze && record.snooze.until <= now) {
-    record.snooze = null;
-    changed = true;
-  }
+  const shardStep = shardCountStep(record, evaluation, now);
+  if (shardStep.actedOn) return shardStep.actedOn;
+  let changed = shardStep.changed;
   const shards = evaluation.currentShards;
-  const readable = evaluation.state !== 'not_supported' && shards > 0;
-
-  if (readable && shards > record.currentShards) {
-    record.status = 'acted_on';
-    record.closedAt = now;
-    record.updatedAt = now;
-    record.actedOn = {
-      at: now,
-      shardsBefore: record.currentShards,
-      shardsAfter: shards,
-      before: {
-        cpuAvg: evaluation.cpu.avg ?? record.evidence.cpu.avg,
-        memoryAvg: evaluation.memory.avg ?? record.evidence.memory.avg,
-      },
-      topology: evaluation.topology,
-      stableSince: now,
-      after: null,
-      verdict: 'pending',
-      verdictAt: null,
-      detail: null,
-    };
-    return {
-      created: null,
-      updated: record,
-      events: record.snooze ? [] : [{ kind: 'acted_on', record }],
-    };
-  }
-  if (readable && shards < record.currentShards) {
-    record.currentShards = shards;
-    changed = true;
-  }
 
   if (evaluation.state === 'recommended') {
     if (!fresh) return { created: null, updated: changed ? record : null, events: [] };
@@ -212,6 +179,73 @@ export function advanceScaleRecommendation(input: ScaleLifetimeInput): ScaleLife
     };
   }
   return { created: null, updated: record, events: [] };
+}
+
+// The part of a step that does not depend on the per-slot facts: a snooze that ran out,
+// and the shard count. It changes record in place.
+function shardCountStep(
+  record: ScaleRecommendation,
+  evaluation: ScaleEvaluation,
+  now: number,
+): { changed: boolean; actedOn: ScaleLifetimeStep | null } {
+  let changed = false;
+  if (record.snooze && record.snooze.until <= now) {
+    record.snooze = null;
+    changed = true;
+  }
+  const shards = evaluation.currentShards;
+  const readable = evaluation.state !== 'not_supported' && shards > 0;
+  if (readable && shards > record.currentShards) {
+    record.status = 'acted_on';
+    record.closedAt = now;
+    record.updatedAt = now;
+    record.actedOn = {
+      at: now,
+      shardsBefore: record.currentShards,
+      shardsAfter: shards,
+      // The load the recommendation was made on, not a window the change may have
+      // already reached into.
+      before: {
+        cpuAvg: record.evidence.cpu.avg ?? evaluation.cpu.avg,
+        memoryAvg: record.evidence.memory.avg ?? evaluation.memory.avg,
+      },
+      topology: evaluation.topology,
+      stableSince: now,
+      after: null,
+      verdict: 'pending',
+      verdictAt: null,
+      detail: null,
+    };
+    return {
+      changed: true,
+      actedOn: {
+        created: null,
+        updated: record,
+        events: record.snooze ? [] : [{ kind: 'acted_on', record }],
+      },
+    };
+  }
+  if (readable && shards < record.currentShards) {
+    record.currentShards = shards;
+    changed = true;
+  }
+  return { changed, actedOn: null };
+}
+
+/**
+ * The step of a held minute, when the per-slot or placement facts could not be read:
+ * only a snooze that ran out and the shard count. Nothing opens, the target does not
+ * change, nothing clears and the clear clock does not move.
+ */
+export function holdScaleRecommendation(
+  open: ScaleRecommendation,
+  evaluation: ScaleEvaluation,
+  now: number,
+): ScaleLifetimeStep {
+  const record: ScaleRecommendation = structuredClone(open);
+  const step = shardCountStep(record, evaluation, now);
+  if (step.actedOn) return step.actedOn;
+  return { created: null, updated: step.changed ? record : null, events: [] };
 }
 
 // Keeps the first target and the most recent ones, so the row does not grow without end.

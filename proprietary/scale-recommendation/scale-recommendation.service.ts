@@ -69,6 +69,7 @@ import {
   advanceScaleRecommendation,
   clearScaleRecommendation,
   followActedOn,
+  holdScaleRecommendation,
   judgeActedOn,
   snoozeScaleRecommendation,
   type ScaleLifetimeEvent,
@@ -81,6 +82,9 @@ const TOTALS_REFRESH_MS = 10 * 60_000;
 // A shard load sample older than this no longer describes the cluster.
 const SHARD_LOAD_FRESH_MS = 2 * 60_000;
 const HISTORY_LIMIT = 50;
+// A minute holds while per-slot or placement facts cannot be read, for at most this
+// long; after it the per-slot stats count as off.
+export const SCALE_HOLD_MAX_MS = 10 * 60_000;
 // A snooze, an unsnooze or a settings change that loses a write to another monitor reads
 // the record again this many times before it gives up.
 const WRITE_ATTEMPTS = 3;
@@ -146,8 +150,8 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
   // The reason last stored for a connection that is not supported, so a standalone
   // server is not written again every minute.
   private readonly unsupportedSaved = new Map<string, ScaleNotSupportedReason>();
-  // Clusters that had a usable per-slot sample since this monitor started.
-  private readonly slotStatsSeen = new Set<string>();
+  // When the current run of held minutes of a cluster started.
+  private readonly holdingSince = new Map<string, number>();
 
   constructor(
     @Inject('STORAGE_CLIENT') private readonly storage: StoragePort,
@@ -226,7 +230,7 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     for (const clusterId of this.collector?.clusters() ?? []) {
       if (!kept.has(clusterId)) this.collector?.forget(clusterId);
     }
-    for (const cache of [this.totals, this.unsupportedSaved, this.slotStatsSeen]) {
+    for (const cache of [this.totals, this.unsupportedSaved, this.holdingSince]) {
       for (const clusterId of cache.keys()) {
         if (!kept.has(clusterId)) cache.delete(clusterId);
       }
@@ -238,19 +242,25 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     try {
       const settings = await this.settingsOf(clusterId);
       const support = await this.supportOf(connection, settings);
-      let evaluation: ScaleEvaluation | null;
+      let evaluation: ScaleEvaluation;
+      let held = false;
       if (support.reason) {
         this.collector?.forget(clusterId);
+        this.holdingSince.delete(clusterId);
         evaluation = notSupportedEvaluation(clusterId, now, support.reason);
       } else {
         const observation = this.observeShardLoad(clusterId, now);
         if (support.measurable) await this.collect(clusterId, now, observation);
-        evaluation = await this.evaluate(clusterId, settings, now, observation);
+        ({ evaluation, held } = await this.evaluate(clusterId, settings, now, observation));
       }
-      // A held tick keeps the stored evaluation and changes no record.
-      if (!evaluation) {
+      // A held tick keeps the stored evaluation. It still follows the shard count.
+      if (held) {
         this.logger.debug(
           `Scaling recommendation of ${clusterId} holds this minute: per-slot or placement facts could not be read`,
+        );
+        const shardCount = evaluation;
+        await this.withLock(clusterId, () =>
+          this.advanceHeld(clusterId, shardCount, settings, now),
         );
         return;
       }
@@ -332,7 +342,6 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     const fresh =
       latest && !latest.settling && now - latest.timestamp <= SHARD_LOAD_FRESH_MS ? latest : null;
     if (fresh && shardLoad) {
-      this.slotStatsSeen.add(clusterId);
       return {
         sample: fresh,
         slots: new Map(
@@ -344,26 +353,46 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     // Per-slot stats that are on but have no usable sample this tick (settling after a
     // restart, a slot move or a failover, or a gap in the poll) are not the same as
     // per-slot stats that are off: the checks they feed cannot run, so the tick holds.
+    // Before the first poll the shard load reports nothing; the server's support for
+    // per-slot stats decides then.
     const usage = shardLoad?.reportsUsage(clusterId) ?? null;
-    const missing = usage !== false && (latest !== null || this.slotStatsSeen.has(clusterId));
+    const missing = usage === true || (usage === null && this.hasClusterSlotStats(clusterId));
     return { sample: null, slots: new Map(), missing };
   }
 
-  // Null when the tick must hold: per-slot stats are on but could not be read, or a
-  // placement read did not answer in time.
+  private hasClusterSlotStats(clusterId: string): boolean {
+    try {
+      return this.registry.get(clusterId).getCapabilities().hasClusterSlotStats === true;
+    } catch {
+      return false;
+    }
+  }
+
+  // Held when per-slot stats are on but could not be read, or a placement read did not
+  // answer in time. A hold lasts at most SCALE_HOLD_MAX_MS; after it, and in the
+  // evaluation a held tick returns for its shard count, per-slot stats count as off.
   private async evaluate(
     clusterId: string,
     settings: ScaleRecommendationSettings,
     now: number,
     observation: ShardLoadObservation,
-  ): Promise<ScaleEvaluation | null> {
-    if (observation.missing) return null;
+  ): Promise<{ evaluation: ScaleEvaluation; held: boolean }> {
     const samples = await this.storage.getClusterNodeLoadSamples({
       clusterId,
       from: now - settings.windowMinutes * 60_000,
       to: now,
     });
     const totals = settings.forecastDays === null ? [] : await this.totalsOf(clusterId, now);
+    const input = { clusterId, now, settings, samples, totals, slotMoves: NO_SLOT_MOVES };
+    const hold = () => {
+      const since = this.holdingSince.get(clusterId) ?? now;
+      this.holdingSince.set(clusterId, since);
+      return {
+        evaluation: evaluateScale({ ...input, slotStats: { state: 'off', pinned: new Map() } }),
+        held: now - since < SCALE_HOLD_MAX_MS,
+      };
+    };
+    if (observation.missing) return hold();
     let policy = DEFAULT_REBALANCE_POLICY;
     if (observation.sample && this.placement) {
       try {
@@ -372,23 +401,20 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
           'the placement policy',
         );
       } catch {
-        return null;
+        return hold();
       }
     }
-    const input = {
-      clusterId,
-      now,
-      settings,
-      samples,
-      totals,
-      slotStats: this.slotStatsOf(clusterId, observation, policy),
-      slotMoves: NO_SLOT_MOVES,
-    };
-    const first = evaluateScale(input);
+    const withSlotStats = { ...input, slotStats: this.slotStatsOf(clusterId, observation, policy) };
+    const first = evaluateScale(withSlotStats);
     // Only a rule that fired on one busy primary asks placement whether slot moves help.
-    if (!first.cpu.viaMaxOnly || first.keyLevel) return first;
-    const slotMoves = await this.slotMovesOf(clusterId, observation, policy);
-    return slotMoves ? evaluateScale({ ...input, slotMoves }) : null;
+    if (first.cpu.viaMaxOnly && !first.keyLevel) {
+      const slotMoves = await this.slotMovesOf(clusterId, observation, policy);
+      if (!slotMoves) return hold();
+      this.holdingSince.delete(clusterId);
+      return { evaluation: evaluateScale({ ...withSlotStats, slotMoves }), held: false };
+    }
+    this.holdingSince.delete(clusterId);
+    return { evaluation: first, held: false };
   }
 
   private async totalsOf(clusterId: string, now: number): Promise<ClusterLoadTotal[]> {
@@ -410,13 +436,10 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
   ): ScaleSlotStatsFacts {
     const sample = observation.sample;
     if (!sample) {
-      let supported = false;
-      try {
-        supported = this.registry.get(clusterId).getCapabilities().hasClusterSlotStats === true;
-      } catch {
-        supported = false;
-      }
-      return { state: supported ? 'off' : 'unsupported', pinned: new Map() };
+      return {
+        state: this.hasClusterSlotStats(clusterId) ? 'off' : 'unsupported',
+        pinned: new Map(),
+      };
     }
     const pinned = new Map<string, ScalePinnedSlots>();
     for (const shard of sample.shards) {
@@ -553,6 +576,29 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
       // Another monitor on the same storage opened it first; it sends the webhook.
       if (!created) return true;
     }
+    if (step.updated && !(await this.storage.updateScaleRecommendation(step.updated))) {
+      return false;
+    }
+    await this.notify(clusterId, step.events);
+    return true;
+  }
+
+  // A held minute: follow a recommendation being judged, and mark an open one acted on
+  // when the shard count grew. Nothing opens, rises or clears.
+  private async advanceHeld(
+    clusterId: string,
+    evaluation: ScaleEvaluation,
+    settings: ScaleRecommendationSettings,
+    now: number,
+  ): Promise<boolean> {
+    const pending = await this.pendingOf(clusterId);
+    if (pending) {
+      const followed = await this.follow(clusterId, pending, evaluation, settings, now);
+      if (!followed.written) return false;
+    }
+    const open = await this.openOf(clusterId);
+    if (!open) return true;
+    const step = holdScaleRecommendation(open, evaluation, now);
     if (step.updated && !(await this.storage.updateScaleRecommendation(step.updated))) {
       return false;
     }
@@ -707,13 +753,22 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
   ): Promise<void> {
     const connection = this.registry.list().find((each) => each.id === clusterId);
     if (!connection) return;
-    let evaluation: ScaleEvaluation | null;
+    let evaluation: ScaleEvaluation;
     try {
       const support = await this.supportOf(connection, settings);
-      evaluation = support.reason
-        ? notSupportedEvaluation(clusterId, now, support.reason)
-        : await this.evaluate(clusterId, settings, now, this.observeShardLoad(clusterId, now));
-      if (!evaluation) return;
+      if (support.reason) {
+        evaluation = notSupportedEvaluation(clusterId, now, support.reason);
+      } else {
+        const result = await this.evaluate(
+          clusterId,
+          settings,
+          now,
+          this.observeShardLoad(clusterId, now),
+        );
+        // A held minute is left to the next tick.
+        if (result.held) return;
+        evaluation = result.evaluation;
+      }
       await this.saveEvaluation(evaluation, true);
     } catch (error) {
       this.logger.warn(
