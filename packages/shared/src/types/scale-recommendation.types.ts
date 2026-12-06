@@ -1,0 +1,379 @@
+// Which signal produced a primary's CPU reading, best first: Valkey 9.1's active time of
+// the main thread, main-thread CPU time, whole-process CPU time. `none` when I/O threads
+// are on and the server has no active-time field, so CPU time reads near 100% while the
+// node still has room.
+export type ScaleCpuSource = 'active_time' | 'main_thread' | 'process' | 'none';
+
+export const SCALE_CPU_SOURCE_LABELS: Record<ScaleCpuSource, string> = {
+  active_time: 'Main thread active time',
+  main_thread: 'Main thread CPU time',
+  process: 'Process CPU time',
+  none: 'None',
+};
+
+// Scale in is a later step; the first version only adds shards.
+export type ScaleDirection = 'out';
+
+export type ScaleRule = 'cpu' | 'memory' | 'memory_forecast';
+
+export const SCALE_RULE_LABELS: Record<ScaleRule, string> = {
+  cpu: 'CPU',
+  memory: 'Memory',
+  memory_forecast: 'Memory forecast',
+};
+
+export type ScaleState =
+  | 'not_supported'
+  | 'collecting'
+  | 'ok'
+  | 'rebalance_first'
+  | 'key_level'
+  | 'recommended';
+
+export type ScaleNotSupportedReason =
+  | 'not_connected'
+  | 'not_cluster'
+  | 'not_cluster_wide'
+  | 'not_dialed'
+  | 'serverless'
+  | 'disabled'
+  | 'no_primaries';
+
+export const SCALE_NOT_SUPPORTED_TEXT: Record<ScaleNotSupportedReason, string> = {
+  not_connected: 'BetterDB is not connected to this database.',
+  not_cluster: 'This is not a cluster. There is no shard count to change.',
+  not_cluster_wide:
+    'This connection does not read the whole cluster. Open the seed connection of the cluster, or register the cluster with one connection.',
+  not_dialed:
+    'BetterDB cannot connect to the cluster nodes directly from this connection, so it cannot read every primary.',
+  serverless: 'ElastiCache Serverless hides its shards, so there is no shard count to recommend.',
+  disabled: 'Scaling recommendations are turned off for this cluster.',
+  no_primaries: 'No primary of this cluster owns slots.',
+};
+
+// One row per slot-owning primary per collector tick. Every row of a tick has the same
+// timestamp and the same primaryCount, the number of slot-owning primaries discovery
+// listed at that tick, so a tick with a primary missing is known to be incomplete.
+export interface ClusterNodeLoadSample {
+  clusterId: string;
+  nodeId: string;
+  shardId: string;
+  address: string;
+  timestamp: number;
+  primaryCount: number;
+  // Fraction of one core, 0 to 1, since the previous tick. Null when the source is
+  // `none`, or there was no earlier reading to compare with.
+  cpuBusy: number | null;
+  cpuSource: ScaleCpuSource;
+  usedMemory: number;
+  // 0 means no limit is set.
+  maxmemory: number;
+  maxmemoryPolicy: string;
+  evictedPerSec: number | null;
+  opsPerSec: number;
+  connectedClients: number;
+  ioThreadsActive: boolean;
+  eventLoopBusy: number | null;
+  // Command CPU on the primary's slots, from the shard load. Null without per-slot stats.
+  slotCpuUsecPerSec: number | null;
+  slotCount: number;
+}
+
+// Cluster totals of one tick, for the memory forecast over several days.
+export interface ClusterLoadTotal {
+  timestamp: number;
+  rows: number;
+  primaryCount: number;
+  usedMemory: number;
+  maxmemory: number;
+}
+
+export interface ScaleRecommendationSettings {
+  enabled: boolean;
+  cpuAvgPercent: number;
+  cpuMaxPercent: number;
+  cpuMaxAvgFloorPercent: number;
+  memoryAvgPercent: number;
+  memoryMaxPercent: number;
+  memoryMaxAvgFloorPercent: number;
+  windowMinutes: number;
+  targetPercent: number;
+  // Null turns the memory forecast off.
+  forecastDays: number | null;
+}
+
+// Google's published Memorystore guidance: scale out at 70% average, or 80% maximum
+// with 50% average, for CPU and for memory.
+export const DEFAULT_SCALE_RECOMMENDATION_SETTINGS: ScaleRecommendationSettings = {
+  enabled: true,
+  cpuAvgPercent: 70,
+  cpuMaxPercent: 80,
+  cpuMaxAvgFloorPercent: 50,
+  memoryAvgPercent: 70,
+  memoryMaxPercent: 80,
+  memoryMaxAvgFloorPercent: 50,
+  windowMinutes: 120,
+  targetPercent: 50,
+  forecastDays: 7,
+};
+
+export interface StoredScaleRecommendationSettings {
+  clusterId: string;
+  settings: ScaleRecommendationSettings;
+  updatedAt: number;
+}
+
+export interface ScaleRuleMeasure {
+  // Mean over the covered minutes of the window of the cluster average, and of the
+  // busiest primary.
+  avg: number | null;
+  max: number | null;
+  // Share of the covered minutes that were over the line.
+  overShare: number | null;
+  coveredMinutes: number;
+}
+
+export interface ScaleCpuRead extends ScaleRuleMeasure {
+  ran: boolean;
+  notRunReason: 'io_threads' | 'few_sources' | null;
+  fired: boolean;
+  // Fired only because one primary was high, with the cluster average under the line.
+  viaMaxOnly: boolean;
+}
+
+export interface ScaleMemoryForecast {
+  fired: boolean;
+  spanHours: number;
+  bytesPerDay: number;
+  totalMaxmemory: number;
+  // When the straight line reaches the total maxmemory; null when it does not grow.
+  reachesLimitAt: number | null;
+  // The fitted total at the end of the horizon, as a share of the total maxmemory.
+  projectedShare: number;
+}
+
+export interface ScaleMemoryRead extends ScaleRuleMeasure {
+  applies: boolean;
+  leftOutReason: 'eviction_policy' | 'no_maxmemory' | null;
+  fired: boolean;
+  forecast: ScaleMemoryForecast | null;
+}
+
+export type ScaleNote =
+  | 'uneven_load'
+  | 'hot_key_unchecked'
+  | 'memory_left_out'
+  | 'cpu_left_out'
+  | 'cap_applied'
+  | 'slot_stats_off';
+
+export interface ScalePrimaryRead {
+  nodeId: string;
+  shardId: string;
+  address: string;
+  // Mean over the covered minutes of the window.
+  cpuBusy: number | null;
+  cpuSource: ScaleCpuSource;
+  memoryShare: number | null;
+  usedMemory: number;
+  maxmemory: number;
+  maxmemoryPolicy: string;
+  ioThreadsActive: boolean;
+}
+
+export interface ScaleProjection {
+  cpuAvgAfter: number | null;
+  memoryAvgAfter: number | null;
+  // Command CPU per shard after the change, from per-slot stats, assuming slots are
+  // spread evenly by load.
+  commandCpuPerShardAfter: number | null;
+}
+
+export interface ScaleContext {
+  evictedPerSec: number | null;
+  opsPerSec: number;
+  connectedClients: number;
+  eventLoopBusy: number | null;
+}
+
+export type ScaleSlotStatsState = 'on' | 'off' | 'unsupported';
+
+export interface ScaleKeyLevel {
+  nodeIds: string[];
+  slots: number[];
+}
+
+export interface ScaleEvaluation {
+  clusterId: string;
+  evaluatedAt: number;
+  state: ScaleState;
+  reason: ScaleNotSupportedReason | null;
+  readyInMs: number | null;
+  coverage: number;
+  currentShards: number;
+  targetShards: number | null;
+  uncappedTarget: number | null;
+  rules: ScaleRule[];
+  cpu: ScaleCpuRead;
+  memory: ScaleMemoryRead;
+  keyLevel: ScaleKeyLevel | null;
+  rebalanceShardId: string | null;
+  notes: ScaleNote[];
+  projection: ScaleProjection | null;
+  primaries: ScalePrimaryRead[];
+  context: ScaleContext | null;
+  slotStats: ScaleSlotStatsState;
+  // The latest complete minute was over the line of the CPU or memory rule. An open
+  // recommendation stays open while minutes keep going over, even before the window
+  // fills enough for the rule to hold again.
+  latestMinuteOver: boolean;
+  // The slot-owning primaries and their slot counts at the latest complete tick; it
+  // changes while slots move, so an unchanged value means the topology is stable.
+  topology: string;
+}
+
+export type ScaleRecommendationStatus = 'open' | 'cleared' | 'acted_on';
+
+export interface ScaleTargetChange {
+  at: number;
+  from: number | null;
+  to: number;
+}
+
+export interface ScaleSnooze {
+  at: number;
+  until: number;
+  note: string | null;
+  // The target when snoozed. A higher target ends the snooze.
+  target: number;
+  by: { userId: string; email: string | null } | null;
+}
+
+export type ScaleActedOnVerdict = 'pending' | 'improved' | 'no_change' | 'worse' | 'inconclusive';
+
+export interface ScaleWindowAverages {
+  cpuAvg: number | null;
+  memoryAvg: number | null;
+}
+
+export interface ScaleActedOn {
+  at: number;
+  shardsBefore: number;
+  shardsAfter: number;
+  before: ScaleWindowAverages;
+  topology: string;
+  stableSince: number;
+  after: (ScaleWindowAverages & { from: number; to: number }) | null;
+  verdict: ScaleActedOnVerdict;
+  verdictAt: number | null;
+  detail: string | null;
+}
+
+export type ScaleEvidence = Pick<
+  ScaleEvaluation,
+  'cpu' | 'memory' | 'notes' | 'projection' | 'primaries' | 'context' | 'slotStats'
+>;
+
+export interface ScaleRecommendation {
+  id: string;
+  clusterId: string;
+  direction: ScaleDirection;
+  status: ScaleRecommendationStatus;
+  openedAt: number;
+  updatedAt: number;
+  // The last time the evaluation was `recommended` or a minute was over the line; 24
+  // hours after it the record clears.
+  lastRecommendedAt: number;
+  closedAt: number | null;
+  currentShards: number;
+  targetShards: number;
+  uncappedTarget: number;
+  rules: ScaleRule[];
+  evidence: ScaleEvidence;
+  targetHistory: ScaleTargetChange[];
+  snooze: ScaleSnooze | null;
+  actedOn: ScaleActedOn | null;
+}
+
+export interface ScaleRecommendationQuery {
+  clusterId: string;
+  statuses?: ScaleRecommendationStatus[];
+  actedOnFrom?: number;
+  actedOnTo?: number;
+  limit?: number;
+}
+
+export interface ScaleSeriesPoint {
+  timestamp: number;
+  cpuAvg: number | null;
+  cpuMax: number | null;
+  memoryAvg: number | null;
+  memoryMax: number | null;
+}
+
+// What Pro sees.
+export interface ScaleRecommendationView {
+  tier: 'pro';
+  clusterId: string;
+  connectionId: string;
+  evaluation: ScaleEvaluation | null;
+  recommendation: ScaleRecommendation | null;
+  // A recommendation that was acted on and is still being judged.
+  pendingOutcome: ScaleRecommendation | null;
+  series: ScaleSeriesPoint[];
+  settings: ScaleRecommendationSettings;
+}
+
+// What Community sees: the state, and the direction when a recommendation exists.
+export interface ScaleRecommendationCommunityView {
+  tier: 'community';
+  clusterId: string;
+  connectionId: string;
+  state: ScaleState | null;
+  reason: ScaleNotSupportedReason | null;
+  readyInMs: number | null;
+  direction: ScaleDirection | null;
+}
+
+export type ScaleRecommendationRead = ScaleRecommendationView | ScaleRecommendationCommunityView;
+
+export const SCALE_SNOOZE_DAYS = [7, 30] as const;
+export type ScaleSnoozeDays = (typeof SCALE_SNOOZE_DAYS)[number];
+export const SCALE_SNOOZE_NOTE_MAX = 500;
+
+export interface ScaleSnoozeRequest {
+  days: ScaleSnoozeDays;
+  note?: string;
+}
+
+export interface ScaleRecommendationWebhookData {
+  clusterId: string;
+  clusterName: string;
+  direction: ScaleDirection;
+  currentShards: number;
+  targetShards: number;
+  uncappedTarget: number;
+  rules: ScaleRule[];
+  cpu: { avg: number | null; max: number | null };
+  memory: { avg: number | null; max: number | null };
+  link: string;
+  message: string;
+  timestamp: number;
+  instance: { host: string; port: number };
+  connectionId: string;
+  // Connections of the cluster other than the one the event is filed under; the event
+  // is copied to the webhooks scoped to each.
+  alsoScopedTo?: readonly string[];
+}
+
+export type ScaleRecommendationClearedReason = 'cleared' | 'acted_on' | 'disabled';
+
+export interface ScaleRecommendationClearedWebhookData extends ScaleRecommendationWebhookData {
+  reason: ScaleRecommendationClearedReason;
+  shardsAfter: number | null;
+}
+
+export const SCALE_SAMPLE_RETENTION_MS = 35 * 24 * 60 * 60_000;
+export const SCALE_CLEAR_AFTER_MS = 24 * 60 * 60_000;
+export const SCALE_FORECAST_FIT_MS = 7 * 24 * 60 * 60_000;
+export const SCALE_FORECAST_MIN_SPAN_MS = 24 * 60 * 60_000;

@@ -57,6 +57,7 @@ let SelfHostedAgentModule: any = null;
 let DataRetentionModule: any = null;
 let CacheSimulatorModule: any = null;
 let OutcomesModule: any = null;
+let ScaleRecommendationModule: any = null;
 
 try {
   // Use relative path for runtime resolution (tsconfig paths only work at compile time)
@@ -179,6 +180,14 @@ try {
   // Proprietary module not available
 }
 
+try {
+  const scaleRecommendationModule = require('../../../proprietary/scale-recommendation/scale-recommendation.module');
+  ScaleRecommendationModule = scaleRecommendationModule.ScaleRecommendationModule;
+  console.log('[ScaleRecommendation] Proprietary module loaded');
+} catch {
+  // Proprietary module not available
+}
+
 // Self-hosted agent connections: mirror the cloud AgentModule capability without the
 // cloud-only AgentTokensController (PersonalTokensController mints agent tokens in
 // self-hosted). Gated on workspace-enabled self-hosted: never in cloud (the cloud
@@ -289,6 +298,7 @@ const proprietaryImports = [
   DataRetentionModule,
   CacheSimulatorModule,
   OutcomesModule,
+  ScaleRecommendationModule,
 ].filter(Boolean);
 
 @Module({

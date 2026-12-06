@@ -148,6 +148,7 @@ import { ActivityMemoryRepository } from './repositories/activity.memory.reposit
 import type { ActivityRepository } from '../../common/interfaces/activity-repository.interface';
 
 import type {
+  ClusterNodeLoadSampleQuery,
   StoredScalingReadinessScore,
   ScalingReadinessScoreQuery,
   StoredKvCacheEngine,
@@ -160,6 +161,12 @@ import type {
   PlacementRollbackLink,
 } from '../../common/interfaces/storage-port.interface';
 import type {
+  ClusterLoadTotal,
+  ClusterNodeLoadSample,
+  ScaleEvaluation,
+  ScaleRecommendation,
+  ScaleRecommendationQuery,
+  StoredScaleRecommendationSettings,
   ReadinessBand,
   ReadinessDimension,
   ReadinessDimensionKey,
@@ -211,6 +218,18 @@ function pendingProposalSubDiscriminator(p: {
     return typeof toolName === 'string' ? toolName : NULL_SUB_DISCRIMINATOR;
   }
   return null;
+}
+
+// Index of the first row at or after the timestamp, in rows sorted by timestamp.
+function firstAtOrAfter(rows: readonly { timestamp: number }[], timestamp: number): number {
+  let low = 0;
+  let high = rows.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (rows[mid].timestamp < timestamp) low = mid + 1;
+    else high = mid;
+  }
+  return low;
 }
 
 function definedOf<T extends object>(patch: T): Partial<T> {
@@ -1545,6 +1564,146 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
   ): Promise<ScalingReadinessSettings> {
     this.scalingReadinessSettings.set(settings.connectionId, { ...settings });
     return settings;
+  }
+
+  // Per cluster, ascending by timestamp: the collector writes each tick after the last.
+  private clusterNodeLoadSamples = new Map<string, ClusterNodeLoadSample[]>();
+  private scaleEvaluations = new Map<string, ScaleEvaluation>();
+  private scaleRecommendationSettings = new Map<string, StoredScaleRecommendationSettings>();
+  private scaleRecommendations = new Map<string, ScaleRecommendation>();
+
+  async saveClusterNodeLoadSamples(samples: ClusterNodeLoadSample[]): Promise<void> {
+    for (const sample of samples) {
+      const rows = this.clusterNodeLoadSamples.get(sample.clusterId) ?? [];
+      const at = firstAtOrAfter(rows, sample.timestamp);
+      let duplicate = false;
+      for (let i = at; i < rows.length && rows[i].timestamp === sample.timestamp; i++) {
+        if (rows[i].nodeId === sample.nodeId) duplicate = true;
+      }
+      if (duplicate) continue;
+      rows.splice(firstAtOrAfter(rows, sample.timestamp + 1), 0, { ...sample });
+      this.clusterNodeLoadSamples.set(sample.clusterId, rows);
+    }
+  }
+
+  private loadSamplesIn(query: ClusterNodeLoadSampleQuery): ClusterNodeLoadSample[] {
+    const rows = this.clusterNodeLoadSamples.get(query.clusterId) ?? [];
+    return rows.slice(firstAtOrAfter(rows, query.from), firstAtOrAfter(rows, query.to + 1));
+  }
+
+  async getClusterNodeLoadSamples(
+    query: ClusterNodeLoadSampleQuery,
+  ): Promise<ClusterNodeLoadSample[]> {
+    const rows = [...this.loadSamplesIn(query)].sort(
+      (a, b) => a.timestamp - b.timestamp || (a.nodeId < b.nodeId ? -1 : a.nodeId > b.nodeId ? 1 : 0),
+    );
+    return rows.slice(-(query.limit ?? 200_000)).map((row) => ({ ...row }));
+  }
+
+  async getClusterLoadTotals(query: ClusterNodeLoadSampleQuery): Promise<ClusterLoadTotal[]> {
+    const totals: ClusterLoadTotal[] = [];
+    for (const row of this.loadSamplesIn(query)) {
+      const last = totals[totals.length - 1];
+      if (last && last.timestamp === row.timestamp) {
+        last.rows += 1;
+        last.primaryCount = Math.max(last.primaryCount, row.primaryCount);
+        last.usedMemory += row.usedMemory;
+        last.maxmemory += row.maxmemory;
+      } else {
+        totals.push({
+          timestamp: row.timestamp,
+          rows: 1,
+          primaryCount: row.primaryCount,
+          usedMemory: row.usedMemory,
+          maxmemory: row.maxmemory,
+        });
+      }
+    }
+    return totals;
+  }
+
+  async pruneOldClusterNodeLoadSamples(cutoffTimestamp: number, clusterId?: string): Promise<number> {
+    let pruned = 0;
+    for (const [id, rows] of this.clusterNodeLoadSamples) {
+      if (clusterId !== undefined && id !== clusterId) continue;
+      const keepFrom = firstAtOrAfter(rows, cutoffTimestamp);
+      pruned += keepFrom;
+      if (keepFrom === rows.length) this.clusterNodeLoadSamples.delete(id);
+      else if (keepFrom > 0) this.clusterNodeLoadSamples.set(id, rows.slice(keepFrom));
+    }
+    return pruned;
+  }
+
+  async getScaleEvaluation(clusterId: string): Promise<ScaleEvaluation | null> {
+    const evaluation = this.scaleEvaluations.get(clusterId);
+    return evaluation ? structuredClone(evaluation) : null;
+  }
+
+  async saveScaleEvaluation(evaluation: ScaleEvaluation): Promise<void> {
+    this.scaleEvaluations.set(evaluation.clusterId, structuredClone(evaluation));
+  }
+
+  async getScaleRecommendationSettings(
+    clusterId: string,
+  ): Promise<StoredScaleRecommendationSettings | null> {
+    const stored = this.scaleRecommendationSettings.get(clusterId);
+    return stored ? structuredClone(stored) : null;
+  }
+
+  async saveScaleRecommendationSettings(
+    stored: StoredScaleRecommendationSettings,
+  ): Promise<StoredScaleRecommendationSettings> {
+    this.scaleRecommendationSettings.set(stored.clusterId, structuredClone(stored));
+    return stored;
+  }
+
+  async createScaleRecommendation(record: ScaleRecommendation): Promise<ScaleRecommendation | null> {
+    const taken = [...this.scaleRecommendations.values()].some(
+      (each) =>
+        each.clusterId === record.clusterId &&
+        each.direction === record.direction &&
+        each.status === 'open',
+    );
+    if (taken && record.status === 'open') return null;
+    this.scaleRecommendations.set(record.id, structuredClone(record));
+    return record;
+  }
+
+  async updateScaleRecommendation(record: ScaleRecommendation): Promise<void> {
+    if (!this.scaleRecommendations.has(record.id)) return;
+    this.scaleRecommendations.set(record.id, structuredClone(record));
+  }
+
+  async getScaleRecommendation(id: string): Promise<ScaleRecommendation | null> {
+    const record = this.scaleRecommendations.get(id);
+    return record ? structuredClone(record) : null;
+  }
+
+  async listScaleRecommendations(query: ScaleRecommendationQuery): Promise<ScaleRecommendation[]> {
+    const actedOnAt = (record: ScaleRecommendation) => record.actedOn?.at ?? null;
+    return [...this.scaleRecommendations.values()]
+      .filter((record) => {
+        if (record.clusterId !== query.clusterId) return false;
+        if (query.statuses?.length && !query.statuses.includes(record.status)) return false;
+        const at = actedOnAt(record);
+        if (query.actedOnFrom !== undefined && (at === null || at < query.actedOnFrom)) return false;
+        if (query.actedOnTo !== undefined && (at === null || at > query.actedOnTo)) return false;
+        return true;
+      })
+      .sort((a, b) => b.openedAt - a.openedAt || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0))
+      .slice(0, query.limit ?? 100)
+      .map((record) => structuredClone(record));
+  }
+
+  async pruneOldScaleRecommendations(cutoffTimestamp: number): Promise<number> {
+    let pruned = 0;
+    for (const [id, record] of this.scaleRecommendations) {
+      if (record.status !== 'open' && record.closedAt !== null && record.closedAt < cutoffTimestamp) {
+        this.scaleRecommendations.delete(id);
+        pruned++;
+      }
+    }
+    return pruned;
   }
 
   async getPlacementPolicy(connectionId: string): Promise<PlacementPolicy | null> {

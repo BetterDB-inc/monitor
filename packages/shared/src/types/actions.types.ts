@@ -190,7 +190,7 @@ export interface ActionKindStatus {
   settingsLink: string | null;
 }
 
-export type InboxItemSource = 'action' | 'placement' | 'cache_proposal';
+export type InboxItemSource = 'action' | 'placement' | 'cache_proposal' | 'scale_recommendation';
 
 export interface InboxItem {
   id: string;

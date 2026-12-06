@@ -38,6 +38,12 @@ export type {
   OtelTraceQueryOptions,
 } from '@betterdb/shared';
 import type {
+  ClusterLoadTotal,
+  ClusterNodeLoadSample,
+  ScaleEvaluation,
+  ScaleRecommendation,
+  ScaleRecommendationQuery,
+  StoredScaleRecommendationSettings,
   ReadinessBand,
   ReadinessDimension,
   ReadinessDimensionKey,
@@ -533,6 +539,13 @@ export interface ScalingReadinessScoreQuery {
   limit?: number;
 }
 
+export interface ClusterNodeLoadSampleQuery {
+  clusterId: string;
+  from: number;
+  to: number;
+  limit?: number;
+}
+
 export interface StoredKvCacheEngine {
   id: string;
   connectionId: string;
@@ -900,6 +913,28 @@ export interface StoragePort {
   pruneOldScalingReadinessScores(cutoffTimestamp: number, connectionId?: string): Promise<number>;
   getScalingReadinessSettings(connectionId: string): Promise<ScalingReadinessSettings | null>;
   saveScalingReadinessSettings(settings: ScalingReadinessSettings): Promise<ScalingReadinessSettings>;
+
+  // Scaling recommendation: the per-primary series, keyed by cluster id (the seed
+  // connection id in the first version), and the stored evaluation and recommendations.
+  saveClusterNodeLoadSamples(samples: ClusterNodeLoadSample[]): Promise<void>;
+  // Ascending by timestamp. The limit keeps the newest rows.
+  getClusterNodeLoadSamples(query: ClusterNodeLoadSampleQuery): Promise<ClusterNodeLoadSample[]>;
+  getClusterLoadTotals(query: ClusterNodeLoadSampleQuery): Promise<ClusterLoadTotal[]>;
+  pruneOldClusterNodeLoadSamples(cutoffTimestamp: number, clusterId?: string): Promise<number>;
+  getScaleEvaluation(clusterId: string): Promise<ScaleEvaluation | null>;
+  saveScaleEvaluation(evaluation: ScaleEvaluation): Promise<void>;
+  getScaleRecommendationSettings(clusterId: string): Promise<StoredScaleRecommendationSettings | null>;
+  saveScaleRecommendationSettings(
+    stored: StoredScaleRecommendationSettings,
+  ): Promise<StoredScaleRecommendationSettings>;
+  // Null when the cluster already has an open recommendation in that direction.
+  createScaleRecommendation(record: ScaleRecommendation): Promise<ScaleRecommendation | null>;
+  updateScaleRecommendation(record: ScaleRecommendation): Promise<void>;
+  getScaleRecommendation(id: string): Promise<ScaleRecommendation | null>;
+  // Newest first.
+  listScaleRecommendations(query: ScaleRecommendationQuery): Promise<ScaleRecommendation[]>;
+  // Closed recommendations whose close is older than the cutoff.
+  pruneOldScaleRecommendations(cutoffTimestamp: number): Promise<number>;
 
   getPlacementPolicy(connectionId: string): Promise<PlacementPolicy | null>;
   listPlacementPolicies(): Promise<PlacementPolicy[]>;

@@ -1,0 +1,250 @@
+import type {
+  ClusterNodeLoadSample,
+  ScaleEvaluation,
+  ScaleRecommendation,
+} from '@betterdb/shared';
+import { DEFAULT_SCALE_RECOMMENDATION_SETTINGS } from '@betterdb/shared';
+import type { StoragePort } from '../../../common/interfaces/storage-port.interface';
+import { adapters } from './anomaly-storage-adapters';
+
+const sample = (over: Partial<ClusterNodeLoadSample> = {}): ClusterNodeLoadSample => ({
+  clusterId: 'seed-a',
+  nodeId: 'n1',
+  shardId: 's1',
+  address: '10.0.0.1:6379',
+  timestamp: 60_000,
+  primaryCount: 2,
+  cpuBusy: 0.42,
+  cpuSource: 'main_thread',
+  usedMemory: 3_000_000_000,
+  maxmemory: 4_000_000_000,
+  maxmemoryPolicy: 'noeviction',
+  evictedPerSec: null,
+  opsPerSec: 1234.5,
+  connectedClients: 17,
+  ioThreadsActive: true,
+  eventLoopBusy: 0.25,
+  slotCpuUsecPerSec: null,
+  slotCount: 8192,
+  ...over,
+});
+
+const evaluation = (over: Partial<ScaleEvaluation> = {}): ScaleEvaluation => ({
+  clusterId: 'seed-a',
+  evaluatedAt: 1_000,
+  state: 'ok',
+  reason: null,
+  readyInMs: null,
+  coverage: 1,
+  currentShards: 3,
+  targetShards: null,
+  uncappedTarget: null,
+  rules: [],
+  cpu: {
+    ran: true,
+    notRunReason: null,
+    fired: false,
+    viaMaxOnly: false,
+    avg: 0.4,
+    max: 0.5,
+    overShare: 0,
+    coveredMinutes: 120,
+  },
+  memory: {
+    applies: false,
+    leftOutReason: 'eviction_policy',
+    fired: false,
+    avg: null,
+    max: null,
+    overShare: null,
+    coveredMinutes: 0,
+    forecast: null,
+  },
+  keyLevel: null,
+  rebalanceShardId: null,
+  notes: [],
+  projection: null,
+  primaries: [],
+  context: null,
+  slotStats: 'unsupported',
+  latestMinuteOver: false,
+  topology: 'n1:8192,n2:8192',
+  ...over,
+});
+
+const recommendation = (over: Partial<ScaleRecommendation> = {}): ScaleRecommendation => ({
+  id: 'rec-1',
+  clusterId: 'seed-a',
+  direction: 'out',
+  status: 'open',
+  openedAt: 1_000,
+  updatedAt: 1_000,
+  lastRecommendedAt: 1_000,
+  closedAt: null,
+  currentShards: 3,
+  targetShards: 5,
+  uncappedTarget: 5,
+  rules: ['cpu'],
+  evidence: {
+    cpu: evaluation().cpu,
+    memory: evaluation().memory,
+    notes: ['hot_key_unchecked'],
+    projection: { cpuAvgAfter: 0.45, memoryAvgAfter: null, commandCpuPerShardAfter: null },
+    primaries: [],
+    context: { evictedPerSec: null, opsPerSec: 10, connectedClients: 3, eventLoopBusy: null },
+    slotStats: 'unsupported',
+  },
+  targetHistory: [{ at: 1_000, from: null, to: 5 }],
+  snooze: null,
+  actedOn: null,
+  ...over,
+});
+
+describe.each(adapters)('%s scaling recommendation storage', (_name, make) => {
+  let storage: StoragePort;
+  let cleanup: () => Promise<void>;
+
+  beforeEach(async () => {
+    ({ storage, cleanup } = await make());
+  });
+  afterEach(async () => cleanup());
+
+  it('stores samples and reads a range ascending, one row per node and tick', async () => {
+    await storage.saveClusterNodeLoadSamples([
+      sample({ timestamp: 120_000, nodeId: 'n2' }),
+      sample({ timestamp: 120_000 }),
+      sample(),
+      sample({ clusterId: 'seed-b' }),
+    ]);
+    await storage.saveClusterNodeLoadSamples([sample()]);
+    const rows = await storage.getClusterNodeLoadSamples({ clusterId: 'seed-a', from: 0, to: 200_000 });
+    expect(rows.map((row) => [row.timestamp, row.nodeId])).toEqual([
+      [60_000, 'n1'],
+      [120_000, 'n1'],
+      [120_000, 'n2'],
+    ]);
+    expect(rows[0]).toEqual(sample());
+    const newest = await storage.getClusterNodeLoadSamples({
+      clusterId: 'seed-a',
+      from: 0,
+      to: 200_000,
+      limit: 2,
+    });
+    expect(newest.map((row) => row.timestamp)).toEqual([120_000, 120_000]);
+  });
+
+  it('sums each tick for the memory forecast', async () => {
+    await storage.saveClusterNodeLoadSamples([
+      sample({ timestamp: 60_000, nodeId: 'n1', usedMemory: 10 }),
+      sample({ timestamp: 60_000, nodeId: 'n2', usedMemory: 20 }),
+      sample({ timestamp: 120_000, nodeId: 'n1', usedMemory: 15, maxmemory: 100 }),
+    ]);
+    expect(await storage.getClusterLoadTotals({ clusterId: 'seed-a', from: 0, to: 200_000 })).toEqual([
+      { timestamp: 60_000, rows: 2, primaryCount: 2, usedMemory: 30, maxmemory: 8_000_000_000 },
+      { timestamp: 120_000, rows: 1, primaryCount: 2, usedMemory: 15, maxmemory: 100 },
+    ]);
+  });
+
+  it('prunes samples older than the cutoff, for one cluster or all', async () => {
+    await storage.saveClusterNodeLoadSamples([
+      sample({ timestamp: 1_000 }),
+      sample({ timestamp: 9_000 }),
+      sample({ clusterId: 'seed-b', timestamp: 1_000 }),
+    ]);
+    expect(await storage.pruneOldClusterNodeLoadSamples(5_000, 'seed-b')).toBe(1);
+    expect(await storage.pruneOldClusterNodeLoadSamples(5_000)).toBe(1);
+    expect(
+      await storage.getClusterNodeLoadSamples({ clusterId: 'seed-a', from: 0, to: 10_000 }),
+    ).toHaveLength(1);
+  });
+
+  it('keeps one evaluation per cluster', async () => {
+    expect(await storage.getScaleEvaluation('seed-a')).toBeNull();
+    await storage.saveScaleEvaluation(evaluation());
+    await storage.saveScaleEvaluation(evaluation({ evaluatedAt: 2_000, state: 'collecting', readyInMs: 60_000 }));
+    expect(await storage.getScaleEvaluation('seed-a')).toEqual(
+      evaluation({ evaluatedAt: 2_000, state: 'collecting', readyInMs: 60_000 }),
+    );
+  });
+
+  it('upserts settings per cluster', async () => {
+    expect(await storage.getScaleRecommendationSettings('seed-a')).toBeNull();
+    const stored = {
+      clusterId: 'seed-a',
+      settings: { ...DEFAULT_SCALE_RECOMMENDATION_SETTINGS, windowMinutes: 240, forecastDays: null },
+      updatedAt: 5,
+    };
+    await storage.saveScaleRecommendationSettings({ ...stored, updatedAt: 1 });
+    await storage.saveScaleRecommendationSettings(stored);
+    expect(await storage.getScaleRecommendationSettings('seed-a')).toEqual(stored);
+  });
+
+  it('allows one open recommendation per cluster and direction, and updates in place', async () => {
+    expect(await storage.createScaleRecommendation(recommendation())).toEqual(recommendation());
+    expect(await storage.createScaleRecommendation(recommendation({ id: 'rec-2' }))).toBeNull();
+    expect(
+      await storage.createScaleRecommendation(recommendation({ id: 'rec-3', clusterId: 'seed-b' })),
+    ).not.toBeNull();
+    const snoozed = recommendation({
+      targetShards: 6,
+      targetHistory: [
+        { at: 1_000, from: null, to: 5 },
+        { at: 2_000, from: 5, to: 6 },
+      ],
+      snooze: { at: 2_000, until: 9_000, note: 'next sprint', target: 6, by: null },
+      updatedAt: 2_000,
+    });
+    await storage.updateScaleRecommendation(snoozed);
+    expect(await storage.getScaleRecommendation('rec-1')).toEqual(snoozed);
+    await storage.updateScaleRecommendation({ ...snoozed, status: 'cleared', closedAt: 3_000 });
+    expect(await storage.createScaleRecommendation(recommendation({ id: 'rec-4', openedAt: 4_000 }))).not.toBeNull();
+  });
+
+  it('lists newest first, by status and by when it was acted on', async () => {
+    const actedOn = {
+      at: 5_000,
+      shardsBefore: 3,
+      shardsAfter: 5,
+      before: { cpuAvg: 0.75, memoryAvg: null },
+      topology: 't',
+      stableSince: 5_000,
+      after: null,
+      verdict: 'pending' as const,
+      verdictAt: null,
+      detail: null,
+    };
+    await storage.createScaleRecommendation(
+      recommendation({ id: 'old', status: 'acted_on', closedAt: 5_000, actedOn }),
+    );
+    await storage.createScaleRecommendation(recommendation({ id: 'new', openedAt: 6_000 }));
+    expect((await storage.listScaleRecommendations({ clusterId: 'seed-a' })).map((r) => r.id)).toEqual([
+      'new',
+      'old',
+    ]);
+    const acted = await storage.listScaleRecommendations({
+      clusterId: 'seed-a',
+      statuses: ['acted_on'],
+      actedOnFrom: 4_000,
+      actedOnTo: 6_000,
+    });
+    expect(acted.map((r) => r.id)).toEqual(['old']);
+    expect(acted[0].actedOn).toEqual(actedOn);
+    expect(
+      await storage.listScaleRecommendations({ clusterId: 'seed-a', actedOnFrom: 5_001 }),
+    ).toEqual([]);
+  });
+
+  it('prunes closed recommendations older than the cutoff and keeps open ones', async () => {
+    await storage.createScaleRecommendation(recommendation({ id: 'open' }));
+    await storage.createScaleRecommendation(
+      recommendation({ id: 'gone', status: 'cleared', closedAt: 1_000 }),
+    );
+    await storage.createScaleRecommendation(
+      recommendation({ id: 'kept', status: 'cleared', closedAt: 9_000 }),
+    );
+    expect(await storage.pruneOldScaleRecommendations(5_000)).toBe(1);
+    expect(
+      (await storage.listScaleRecommendations({ clusterId: 'seed-a' })).map((r) => r.id).sort(),
+    ).toEqual(['kept', 'open']);
+  });
+});

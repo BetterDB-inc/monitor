@@ -44,6 +44,8 @@ export enum WebhookEventType {
   PLACEMENT_ACTION_COMPLETED = 'placement.action.completed',
   PLACEMENT_ACTION_ROLLED_BACK = 'placement.action.rolled_back',
   PLACEMENT_MODE_CHANGED = 'placement.mode.changed',
+  SCALE_RECOMMENDED = 'scale.recommended',
+  SCALE_RECOMMENDATION_CLEARED = 'scale.recommendation_cleared',
 }
 
 // Injection tokens for proprietary webhook services
@@ -94,6 +96,8 @@ export const PRO_EVENTS: WebhookEventType[] = [
   WebhookEventType.PLACEMENT_ACTION_COMPLETED,
   WebhookEventType.PLACEMENT_ACTION_ROLLED_BACK,
   WebhookEventType.PLACEMENT_MODE_CHANGED,
+  WebhookEventType.SCALE_RECOMMENDED,
+  WebhookEventType.SCALE_RECOMMENDATION_CLEARED,
 ];
 
 export const ENTERPRISE_EVENTS: WebhookEventType[] = [
@@ -115,6 +119,10 @@ import type { CveWebhookFindingSummary } from '../types/cve';
 import type { MetricKind } from '../types/metric-forecasting.types';
 import type { KvCacheEvictionRiskData, KvCacheHitRateLowData } from '../types/kv-cache.types';
 import type { ScalingReadinessLowData } from '../types/scaling-readiness.types';
+import type {
+  ScaleRecommendationClearedWebhookData,
+  ScaleRecommendationWebhookData,
+} from '../types/scale-recommendation.types';
 import type { ServedClusterNodeRef } from '../utils/cluster-node-link';
 import type {
   PlacementActionKind,
@@ -169,6 +177,8 @@ export const WEBHOOK_EVENT_TIERS: Record<WebhookEventType, Tier> = {
   [WebhookEventType.PLACEMENT_ACTION_COMPLETED]: Tier.pro,
   [WebhookEventType.PLACEMENT_ACTION_ROLLED_BACK]: Tier.pro,
   [WebhookEventType.PLACEMENT_MODE_CHANGED]: Tier.pro,
+  [WebhookEventType.SCALE_RECOMMENDED]: Tier.pro,
+  [WebhookEventType.SCALE_RECOMMENDATION_CLEARED]: Tier.pro,
   [WebhookEventType.INFERENCE_SLA_BREACH]: Tier.pro,
   [WebhookEventType.MONITOR_TRIGGER_CREATED]: Tier.pro,
   [WebhookEventType.CVE_CRITICAL_DETECTED]: Tier.pro,
@@ -672,6 +682,10 @@ export interface IWebhookEventsProService {
   dispatchPlacementActionRolledBack(data: PlacementActionRolledBackData): Promise<void>;
 
   dispatchPlacementModeChanged(data: PlacementModeChangedData): Promise<void>;
+
+  dispatchScaleRecommended(data: ScaleRecommendationWebhookData): Promise<void>;
+
+  dispatchScaleRecommendationCleared(data: ScaleRecommendationClearedWebhookData): Promise<void>;
 
   dispatchReplicationDivergence(data: ReplicationDivergenceData): Promise<void>;
 

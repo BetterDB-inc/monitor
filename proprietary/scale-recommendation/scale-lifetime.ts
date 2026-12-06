@@ -1,0 +1,313 @@
+import {
+  SCALE_CLEAR_AFTER_MS,
+  type ScaleActedOnVerdict,
+  type ScaleEvaluation,
+  type ScaleEvidence,
+  type ScaleRecommendation,
+  type ScaleSnoozeDays,
+} from '@betterdb/shared';
+import { SCALE_MIN_COVERAGE } from './scale-evaluator';
+
+const HOUR_MS = 60 * 60_000;
+const DAY_MS = 24 * HOUR_MS;
+// The after window starts once the shard count has been stable for an hour.
+export const SCALE_SETTLE_MS = HOUR_MS;
+// An acted-on recommendation whose after window never comes is judged inconclusive.
+export const SCALE_JUDGE_DEADLINE_MS = 7 * DAY_MS;
+
+export type ScaleLifetimeEvent =
+  | { kind: 'opened'; record: ScaleRecommendation }
+  | { kind: 'target_raised'; record: ScaleRecommendation; from: number }
+  | { kind: 'cleared'; record: ScaleRecommendation }
+  | { kind: 'acted_on'; record: ScaleRecommendation };
+
+export interface ScaleLifetimeStep {
+  // A new record to insert.
+  created: ScaleRecommendation | null;
+  // The open record after this step, to write back when it changed.
+  updated: ScaleRecommendation | null;
+  // Webhooks to send. A snoozed recommendation sends nothing.
+  events: ScaleLifetimeEvent[];
+}
+
+export interface ScaleLifetimeInput {
+  now: number;
+  evaluation: ScaleEvaluation;
+  open: ScaleRecommendation | null;
+  // A recommendation acted on is still being judged: no new one opens until its after
+  // window is read, because the window still holds the load from before the change.
+  hold: boolean;
+  newId: () => string;
+}
+
+function evidenceOf(evaluation: ScaleEvaluation): ScaleEvidence {
+  return {
+    cpu: evaluation.cpu,
+    memory: evaluation.memory,
+    notes: evaluation.notes,
+    projection: evaluation.projection,
+    primaries: evaluation.primaries,
+    context: evaluation.context,
+    slotStats: evaluation.slotStats,
+  };
+}
+
+function opened(evaluation: ScaleEvaluation, now: number, id: string): ScaleRecommendation {
+  const target = evaluation.targetShards as number;
+  return {
+    id,
+    clusterId: evaluation.clusterId,
+    direction: 'out',
+    status: 'open',
+    openedAt: now,
+    updatedAt: now,
+    lastRecommendedAt: now,
+    closedAt: null,
+    currentShards: evaluation.currentShards,
+    targetShards: target,
+    uncappedTarget: evaluation.uncappedTarget ?? target,
+    rules: evaluation.rules,
+    evidence: evidenceOf(evaluation),
+    targetHistory: [{ at: now, from: null, to: target }],
+    snooze: null,
+    actedOn: null,
+  };
+}
+
+const usesMemory = (record: Pick<ScaleRecommendation, 'rules'>) =>
+  record.rules.includes('memory') || record.rules.includes('memory_forecast');
+
+/**
+ * One step of a recommendation's life, run after each evaluation: open, update in
+ * place, clear after 24 hours without a break of the condition being false, end a
+ * snooze, and mark acted on when the shard count grows.
+ */
+export function advanceScaleRecommendation(input: ScaleLifetimeInput): ScaleLifetimeStep {
+  const { now, evaluation } = input;
+  if (!input.open) {
+    if (evaluation.state !== 'recommended' || input.hold) {
+      return { created: null, updated: null, events: [] };
+    }
+    const record = opened(evaluation, now, input.newId());
+    return { created: record, updated: null, events: [{ kind: 'opened', record }] };
+  }
+
+  const record: ScaleRecommendation = structuredClone(input.open);
+  let changed = false;
+  if (record.snooze && record.snooze.until <= now) {
+    record.snooze = null;
+    changed = true;
+  }
+  const shards = evaluation.currentShards;
+  const readable = evaluation.state !== 'not_supported' && shards > 0;
+
+  if (readable && shards > record.currentShards) {
+    record.status = 'acted_on';
+    record.closedAt = now;
+    record.updatedAt = now;
+    record.actedOn = {
+      at: now,
+      shardsBefore: record.currentShards,
+      shardsAfter: shards,
+      before: {
+        cpuAvg: evaluation.cpu.avg ?? record.evidence.cpu.avg,
+        memoryAvg: evaluation.memory.avg ?? record.evidence.memory.avg,
+      },
+      topology: evaluation.topology,
+      stableSince: now,
+      after: null,
+      verdict: 'pending',
+      verdictAt: null,
+      detail: null,
+    };
+    return {
+      created: null,
+      updated: record,
+      events: record.snooze ? [] : [{ kind: 'acted_on', record }],
+    };
+  }
+  if (readable && shards < record.currentShards) {
+    record.currentShards = shards;
+    changed = true;
+  }
+
+  if (evaluation.state === 'recommended') {
+    const previous = record.targetShards;
+    const target = evaluation.targetShards as number;
+    Object.assign(record, {
+      currentShards: shards,
+      targetShards: target,
+      uncappedTarget: evaluation.uncappedTarget ?? target,
+      rules: evaluation.rules,
+      evidence: evidenceOf(evaluation),
+      lastRecommendedAt: now,
+      updatedAt: now,
+    });
+    if (target !== previous) record.targetHistory.push({ at: now, from: previous, to: target });
+    const events: ScaleLifetimeEvent[] = [];
+    if (target > previous) {
+      // The snooze ends early when the target rises above what it was when snoozed.
+      if (record.snooze && target > record.snooze.target) record.snooze = null;
+      if (!record.snooze) events.push({ kind: 'target_raised', record, from: previous });
+    }
+    return { created: null, updated: record, events };
+  }
+
+  // A minute over the line keeps the clock from running, so a load that comes back
+  // before 24 hours keeps the same recommendation while the window fills again.
+  if (evaluation.latestMinuteOver) {
+    record.lastRecommendedAt = now;
+    record.updatedAt = now;
+    return { created: null, updated: record, events: [] };
+  }
+  if (now - record.lastRecommendedAt >= SCALE_CLEAR_AFTER_MS) {
+    record.status = 'cleared';
+    record.closedAt = now;
+    record.updatedAt = now;
+    return {
+      created: null,
+      updated: record,
+      events: record.snooze ? [] : [{ kind: 'cleared', record }],
+    };
+  }
+  return { created: null, updated: changed ? record : null, events: [] };
+}
+
+/** Closes an open recommendation at once, when its cluster's setting is turned off. */
+export function clearScaleRecommendation(
+  open: ScaleRecommendation,
+  now: number,
+): { updated: ScaleRecommendation; events: ScaleLifetimeEvent[] } {
+  const record: ScaleRecommendation = {
+    ...structuredClone(open),
+    status: 'cleared',
+    closedAt: now,
+    updatedAt: now,
+  };
+  return { updated: record, events: open.snooze ? [] : [{ kind: 'cleared', record }] };
+}
+
+export function snoozeScaleRecommendation(
+  open: ScaleRecommendation,
+  days: ScaleSnoozeDays,
+  note: string | null,
+  by: { userId: string; email: string | null } | null,
+  now: number,
+): ScaleRecommendation {
+  return {
+    ...structuredClone(open),
+    updatedAt: now,
+    snooze: { at: now, until: now + days * DAY_MS, note, target: open.targetShards, by },
+  };
+}
+
+export interface ScaleFollowStep {
+  record: ScaleRecommendation;
+  changed: boolean;
+  // The after window, once it has ended: the caller evaluates it and judges.
+  due: { from: number; to: number } | null;
+}
+
+/**
+ * Follows an acted-on recommendation until its after window can be read: a 2-hour
+ * window (the evaluation window) that starts once the slot-owning primaries and their
+ * slot counts have not changed for an hour, so no slot migration is moving them.
+ */
+export function followActedOn(
+  pending: ScaleRecommendation,
+  evaluation: ScaleEvaluation,
+  windowMinutes: number,
+  now: number,
+): ScaleFollowStep {
+  const actedOn = pending.actedOn;
+  if (!actedOn || actedOn.verdict !== 'pending') return { record: pending, changed: false, due: null };
+  const record: ScaleRecommendation = structuredClone(pending);
+  const follow = record.actedOn as NonNullable<ScaleRecommendation['actedOn']>;
+  let changed = false;
+  if (
+    evaluation.state !== 'not_supported' &&
+    evaluation.topology !== '' &&
+    evaluation.topology !== follow.topology
+  ) {
+    follow.topology = evaluation.topology;
+    follow.stableSince = now;
+    if (evaluation.currentShards > follow.shardsBefore) {
+      follow.shardsAfter = evaluation.currentShards;
+    }
+    record.updatedAt = now;
+    changed = true;
+  }
+  const from = follow.stableSince + SCALE_SETTLE_MS;
+  const to = from + windowMinutes * 60_000;
+  if (now >= to) return { record, changed, due: { from, to } };
+  if (now - follow.at >= SCALE_JUDGE_DEADLINE_MS) {
+    return {
+      record: verdictOf(
+        record,
+        'inconclusive',
+        null,
+        'The shard count or slot ownership kept changing, so the load after the change could not be measured.',
+        now,
+      ),
+      changed: true,
+      due: null,
+    };
+  }
+  return { record, changed, due: null };
+}
+
+function verdictOf(
+  record: ScaleRecommendation,
+  verdict: ScaleActedOnVerdict,
+  after: NonNullable<ScaleRecommendation['actedOn']>['after'],
+  detail: string,
+  now: number,
+): ScaleRecommendation {
+  const actedOn = record.actedOn as NonNullable<ScaleRecommendation['actedOn']>;
+  return {
+    ...record,
+    updatedAt: now,
+    actedOn: { ...actedOn, after, verdict, verdictAt: now, detail },
+  };
+}
+
+const rose = (before: number | null, after: number | null): boolean =>
+  before !== null && after !== null && after > before;
+
+const percentText = (value: number | null) =>
+  value === null ? 'unknown' : `${Math.round(value * 100)}%`;
+
+/**
+ * The verdict, in the outcomes ledger's vocabulary, from an evaluation of the after
+ * window: improved when no rule fires, no_change when one still does, worse when the
+ * average of a rule that fired rose, inconclusive when the window was not covered.
+ */
+export function judgeActedOn(
+  pending: ScaleRecommendation,
+  after: ScaleEvaluation,
+  window: { from: number; to: number },
+  now: number,
+): ScaleRecommendation {
+  const actedOn = pending.actedOn as NonNullable<ScaleRecommendation['actedOn']>;
+  const measured = { cpuAvg: after.cpu.avg, memoryAvg: after.memory.avg, ...window };
+  if (after.state === 'not_supported' || after.coverage < SCALE_MIN_COVERAGE) {
+    return verdictOf(
+      pending,
+      'inconclusive',
+      measured,
+      'The two hours after the change were not covered by enough samples.',
+      now,
+    );
+  }
+  const cpuRose = pending.rules.includes('cpu') && rose(actedOn.before.cpuAvg, after.cpu.avg);
+  const memoryRose = usesMemory(pending) && rose(actedOn.before.memoryAvg, after.memory.avg);
+  const summary = `CPU average ${percentText(actedOn.before.cpuAvg)} before, ${percentText(after.cpu.avg)} after; memory average ${percentText(actedOn.before.memoryAvg)} before, ${percentText(after.memory.avg)} after.`;
+  if (cpuRose || memoryRose) {
+    return verdictOf(pending, 'worse', measured, `The load rose. ${summary}`, now);
+  }
+  const fires = after.cpu.fired || after.memory.fired || after.memory.forecast?.fired === true;
+  if (fires) {
+    return verdictOf(pending, 'no_change', measured, `A rule still fires. ${summary}`, now);
+  }
+  return verdictOf(pending, 'improved', measured, `No rule fires. ${summary}`, now);
+}
