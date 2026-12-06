@@ -47,6 +47,7 @@ function hours(over: (hour: ScaleLoadHour, index: number) => Partial<ScaleLoadHo
       shardsFirst: 5,
       shardsLast: 5,
       shardsRose: false,
+      shardsFell: false,
     };
     return { ...hour, ...over(hour, index) };
   });
@@ -88,7 +89,9 @@ const input = (over: Partial<ScaleInInput> = {}): ScaleInInput => ({
   end: END,
   floor: 3,
   memoryStorage: false,
+  retentionDays: null,
   lastIncreaseAt: null,
+  lastDecreaseAt: null,
   scaleOutActive: false,
   ...over,
 });
@@ -106,8 +109,10 @@ describe('evaluateScaleIn', () => {
       floor: 3,
       coverage: 1,
       readyInMs: null,
-      daysWithoutData: 0,
+      shortDays: 0,
+      retentionDays: null,
       lastIncreaseAt: null,
+      lastDecreaseAt: null,
       memoryFit: {
         nodeId: 'n0',
         usedMemory: 300,
@@ -127,19 +132,71 @@ describe('evaluateScaleIn', () => {
     const short = read({ hours: hours().slice(-10 * 24) });
     expect(short.blockers).toEqual(['history']);
     expect(short.coverage).toBeCloseTo(10 / 14, 10);
-    // 80% of 14 days is 16,128 minutes; 14,400 are covered.
-    expect(short.readyInMs).toBe(1_728 * MINUTE);
+    // The oldest day of the window needs 80% of its minutes, so 20 hours of the first
+    // day with data: 92 hours from the end of the last full hour.
+    expect(short.readyInMs).toBe(92 * HOUR - 30 * MINUTE);
     // Every sixth hour missing: 83% covered, with data on each day.
     expect(read({ hours: hours().filter((_hour, index) => index % 6 !== 0) }).blockers).toEqual([]);
   });
 
-  it('needs data on each of the 14 days', () => {
+  it('needs 80% of each of the 14 days covered', () => {
     const gap = read({
       hours: hours().filter((hour) => hour.from < END - 10 * DAY || hour.from >= END - 9 * DAY),
     });
     expect(gap.coverage).toBeGreaterThan(0.9);
-    expect(gap.daysWithoutData).toBe(1);
+    expect(gap.shortDays).toBe(1);
     expect(gap.blockers).toEqual(['history']);
+    // Five hours missing on one day is 79% of it.
+    const fiveHours = read({ hours: hours().filter((_hour, index) => index < 24 || index >= 29) });
+    expect(fiveHours.blockers).toEqual(['history']);
+    const fourHours = read({ hours: hours().filter((_hour, index) => index < 24 || index >= 28) });
+    expect(fourHours.blockers).toEqual([]);
+  });
+
+  it('does not recommend on 13 days and one hour, and counts down to the day it would', () => {
+    const result = read({ hours: hours().slice(-(13 * 24 + 1)) });
+    expect(result.blockers).toEqual(['history']);
+    // The first day of the window needs 20 hours: 19 more after the one it has.
+    expect(result.readyInMs).toBe(19 * HOUR - 30 * MINUTE);
+  });
+
+  it('gives the same answer for a 30-hour gap at every hour of the day', () => {
+    const answers = new Set<string>();
+    for (let shift = 0; shift < 24; shift++) {
+      const end = END + shift * HOUR;
+      const gapFrom = END - 5 * DAY;
+      const shifted = Array.from({ length: 14 * 24 }, (_, index) => ({
+        ...hours()[0],
+        from: end - 14 * DAY + index * HOUR,
+      })).filter((hour) => hour.from < gapFrom || hour.from >= gapFrom + 30 * HOUR);
+      answers.add(read({ hours: shifted, end }, { evaluatedAt: end }).blockers.join(','));
+    }
+    expect([...answers]).toEqual(['history']);
+  });
+
+  it('needs memory readable for 80% of the 14 days', () => {
+    const result = read({
+      hours: hours((hour) =>
+        hour.from >= END - HOUR ? {} : { memoryMinutes: 0, memoryAvg: null, memoryMax: null },
+      ),
+    });
+    expect(result.memory.coveredMinutes).toBe(60);
+    expect(result.blockers).toEqual(['memory_unreadable']);
+  });
+
+  it('cannot be evaluated when the retention window keeps fewer than 14 days', () => {
+    const result = read({ retentionDays: 7, hours: [] });
+    expect(result).toMatchObject({
+      recommended: false,
+      blockers: ['short_retention'],
+      retentionDays: 7,
+      readyInMs: null,
+    });
+  });
+
+  it('says there is no reading, not that history is missing, when no minute is complete', () => {
+    const result = read({}, { primaries: [], currentShards: 0 });
+    expect(result.blockers).toEqual(['no_reading']);
   });
 
   it('cannot be evaluated on memory storage', () => {
@@ -214,9 +271,12 @@ describe('evaluateScaleIn', () => {
   });
 
   it('keeps the shard count at its floor', () => {
-    expect(read({}, { currentShards: 3 }).blockers).toEqual(['floor']);
-    expect(read({}, { currentShards: 4 }).blockers).toEqual([]);
-    expect(read({ floor: 1 }, { currentShards: 2 }).blockers).not.toContain('floor');
+    const at = (count: number) => ({
+      hours: hours(() => ({ shardsFirst: count, shardsLast: count })),
+    });
+    expect(read(at(3), { currentShards: 3 }).blockers).toEqual(['floor']);
+    expect(read(at(4), { currentShards: 4 }).blockers).toEqual([]);
+    expect(read({ ...at(2), floor: 1 }, { currentShards: 2 }).blockers).not.toContain('floor');
   });
 
   it('takes one on ElastiCache and MemoryDB and three elsewhere as the floor', () => {
@@ -228,7 +288,13 @@ describe('evaluateScaleIn', () => {
 
   it('offers nothing within 14 days of a shard count increase', () => {
     const rose = read({
-      hours: hours((_hour, index) => (index === 100 ? { shardsFirst: 4, shardsRose: true } : {})),
+      hours: hours((_hour, index) =>
+        index < 100
+          ? { shardsFirst: 4, shardsLast: 4 }
+          : index === 100
+            ? { shardsFirst: 4, shardsRose: true }
+            : {},
+      ),
     });
     expect(rose.blockers).toEqual(['recent_scale_out']);
     expect(rose.lastIncreaseAt).toBe(END - 14 * DAY + 100 * HOUR);
@@ -239,6 +305,40 @@ describe('evaluateScaleIn', () => {
     expect(read({}, { currentShards: 6 }).blockers).toContain('recent_scale_out');
     expect(read({ lastIncreaseAt: END - 3 * DAY }).blockers).toEqual(['recent_scale_out']);
     expect(read({ lastIncreaseAt: END - 15 * DAY }).blockers).toEqual([]);
+  });
+
+  it('offers nothing within 14 days of a shard count decrease', () => {
+    const fell = read({
+      hours: hours((_hour, index) =>
+        index < 100
+          ? { shardsFirst: 6, shardsLast: 6 }
+          : index === 100
+            ? { shardsFirst: 6, shardsFell: true }
+            : {},
+      ),
+    });
+    expect(fell.blockers).toEqual(['recent_scale_in']);
+    expect(fell.lastDecreaseAt).toBe(END - 14 * DAY + 100 * HOUR);
+    const between = read({
+      hours: hours((_hour, index) => (index < 100 ? { shardsFirst: 6, shardsLast: 6 } : {})),
+    });
+    expect(between.lastDecreaseAt).toBe(END - 14 * DAY + 100 * HOUR);
+    expect(read({}, { currentShards: 4 }).blockers).toContain('recent_scale_in');
+    expect(read({ lastDecreaseAt: END - 3 * DAY }).blockers).toEqual(['recent_scale_in']);
+    expect(read({ lastDecreaseAt: END - 15 * DAY }).blockers).toEqual([]);
+  });
+
+  it('reads the hour in progress when it is given', () => {
+    const partial = {
+      ...hours()[0],
+      from: END,
+      minutes: 3,
+      cpuMinutes: 3,
+      cpuAvg: 0.68,
+      cpuMax: 0.68,
+    };
+    expect(read({ partial }).blockers).toEqual(['load', 'projection']);
+    expect(read().blockers).toEqual([]);
   });
 
   it('gives way to scale out', () => {
@@ -259,7 +359,28 @@ describe('evaluateScaleIn', () => {
     expect(under.blockers).toEqual([]);
   });
 
-  it('needs the data of the fullest primary to fit on the rest with 1.5 times headroom', () => {
+  it('tries every primary as the one to remove, and reports the tightest', () => {
+    const GB = 1_000_000_000;
+    const max = [10, 2, 0.5, 0.5];
+    const used = [1.1, 1.2, 0.1, 0.1];
+    const result = read(
+      {},
+      {
+        currentShards: 4,
+        primaries: max.map((size, node) =>
+          primary(node, { maxmemory: size * GB, usedMemory: used[node] * GB }),
+        ),
+      },
+    );
+    // The second primary has the most data, and its data fits on the large first one.
+    // The first primary's 1.1 GB needs 1.65 GB; the others have 1.6 GB free.
+    expect(result.memoryFit?.nodeId).toBe('n0');
+    expect(result.memoryFit?.fits).toBe(false);
+    expect(result.memoryFit?.freeOnRest).toBeCloseTo(1.6 * GB, -3);
+    expect(result.blockers).toContain('memory_fit');
+  });
+
+  it('needs the data of each primary to fit on the rest with 1.5 times headroom', () => {
     const primaries = (used: number) => [
       primary(0, { usedMemory: used, maxmemory: 10_000 }),
       ...[1, 2, 3, 4].map((node) => primary(node, { usedMemory: 250, maxmemory: 1000 })),
@@ -273,7 +394,7 @@ describe('evaluateScaleIn', () => {
 
   it('lists every rule that does not hold', () => {
     const result = read({ scaleOutActive: true, lastIncreaseAt: END - DAY }, { currentShards: 3 });
-    expect(result.blockers).toEqual(['floor', 'recent_scale_out', 'scale_out']);
+    expect(result.blockers).toEqual(['floor', 'recent_scale_out', 'recent_scale_in', 'scale_out']);
   });
 });
 
@@ -420,10 +541,11 @@ describe('the lifetime of a scale-in recommendation', () => {
 
   it('clears after 24 measured hours in which one shard fewer is not recommended', () => {
     let record = opened();
-    const notNow = scaleIn({ recommended: false, blockers: ['load'] });
+    const notNow = scaleIn({ recommended: false, blockers: ['recent_scale_out'] });
     // The scale-out evaluation sees minutes over its line; they do not keep a scale-in
     // record open.
     let events: string[] = [];
+    let at24 = 0;
     for (let minute = 1; minute <= 24 * 60 + 1; minute++) {
       const now = NOW + minute * MINUTE;
       const step = advanceScaleRecommendation({
@@ -435,10 +557,53 @@ describe('the lifetime of a scale-in recommendation', () => {
       });
       record = step.updated ?? record;
       events = step.events.map((event) => event.kind);
+      at24 = minute;
       if (record.status !== 'open') break;
     }
     expect(record.status).toBe('cleared');
+    expect(at24).toBe(24 * 60 + 1);
     expect(events).toEqual(['cleared']);
+  });
+
+  it.each(['load', 'projection', 'memory_fit', 'eviction_policy', 'no_maxmemory'] as const)(
+    'clears at once on a measured minute with %s, with its own reason',
+    (blocker) => {
+      const step = advanceScaleRecommendation({
+        now: NOW + MINUTE,
+        evaluation: at(NOW + MINUTE, {
+          scaleIn: scaleIn({ recommended: false, blockers: [blocker] }),
+        }),
+        open: opened(),
+        hold: false,
+        newId,
+      });
+      expect(step.updated).toMatchObject({ status: 'cleared', closedAt: NOW + MINUTE });
+      expect(step.events).toEqual([
+        expect.objectContaining({ kind: 'cleared', reason: 'conditions_changed' }),
+      ]);
+    },
+  );
+
+  it('clears a snoozed record at once without a webhook, and waits on a minute not measured', () => {
+    const unsafe = scaleIn({ recommended: false, blockers: ['load'] });
+    const snoozed = snoozeScaleRecommendation(opened(), 7, null, null, NOW);
+    const step = advanceScaleRecommendation({
+      now: NOW + MINUTE,
+      evaluation: at(NOW + MINUTE, { scaleIn: unsafe }),
+      open: snoozed,
+      hold: false,
+      newId,
+    });
+    expect(step.updated?.status).toBe('cleared');
+    expect(step.events).toEqual([]);
+    const unmeasured = advanceScaleRecommendation({
+      now: NOW + MINUTE,
+      evaluation: at(NOW + MINUTE, { scaleIn: unsafe, latestMinuteMeasured: false }),
+      open: opened(),
+      hold: false,
+      newId,
+    });
+    expect(unmeasured.updated).toBeNull();
   });
 
   it('restarts the clear clock on a minute in which it is recommended again', () => {
@@ -500,7 +665,12 @@ describe('the lifetime of a scale-in recommendation', () => {
     const step = droppedTo(6, {
       scaleIn: scaleIn({ recommended: false, blockers: ['recent_scale_out'], targetShards: 5 }),
     });
-    expect(step.updated).toMatchObject({ status: 'open', currentShards: 6, targetShards: 5 });
+    expect(step.updated).toMatchObject({
+      status: 'open',
+      currentShards: 6,
+      targetShards: 5,
+      uncappedTarget: 5,
+    });
   });
 
   it('judges improved while the load stays under the scale-out lines, worse when a rule fires', () => {

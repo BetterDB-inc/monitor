@@ -139,10 +139,16 @@ export function scaleInBlockerText(
   switch (blocker) {
     case 'memory_storage':
       return `Scale in needs ${SCALE_IN_HISTORY_DAYS} days of samples. With STORAGE_TYPE=memory BetterDB keeps 7 days, so scale in cannot be evaluated here. Use SQLite or PostgreSQL storage.`;
-    case 'history':
-      return read.readyInMs !== null
-        ? `Not enough history yet: scale in needs ${SCALE_IN_HISTORY_DAYS} days with 80% of the minutes covered. About ${hoursText(read.readyInMs)} to go.`
-        : `Not enough history yet: scale in needs data on each of the last ${SCALE_IN_HISTORY_DAYS} days.`;
+    case 'short_retention':
+      return `Scale in needs ${SCALE_IN_HISTORY_DAYS} days of history. This installation keeps ${read.retentionDays} ${read.retentionDays === 1 ? 'day' : 'days'}.`;
+    case 'no_reading':
+      return 'No minute of the last two hours has a reading from every primary, so scale in cannot be judged now.';
+    case 'history': {
+      const left = read.readyInMs !== null ? ` About ${hoursText(read.readyInMs)} to go.` : '';
+      return `Not enough history yet: scale in needs ${SCALE_IN_HISTORY_DAYS} days, with 80% of the minutes of each day covered.${left}`;
+    }
+    case 'memory_unreadable':
+      return `Memory cannot be read for 80% of the last ${SCALE_IN_HISTORY_DAYS} days: a primary had no maxmemory set for part of them.`;
     case 'cpu_unreadable':
       return 'CPU cannot be read on enough primaries, so BetterDB cannot tell whether one shard fewer would cope.';
     case 'eviction_policy':
@@ -153,6 +159,8 @@ export function scaleInBlockerText(
       return `The cluster is at its floor of ${read.floor} ${read.floor === 1 ? 'shard' : 'shards'}.`;
     case 'recent_scale_out':
       return `The shard count grew in the last ${SCALE_IN_HISTORY_DAYS} days${read.lastIncreaseAt ? `, on ${new Date(read.lastIncreaseAt).toLocaleDateString()}` : ''}.`;
+    case 'recent_scale_in':
+      return `The shard count went down in the last ${SCALE_IN_HISTORY_DAYS} days${read.lastDecreaseAt ? `, on ${new Date(read.lastDecreaseAt).toLocaleDateString()}` : ''}. The days before it were measured with more shards.`;
     case 'scale_out':
       return 'A recommendation to add shards is open, snoozed or being measured. Adding shards comes first.';
     case 'load':
@@ -160,7 +168,7 @@ export function scaleInBlockerText(
     case 'projection':
       return `With one shard fewer, the cluster average at the busiest hour would reach the ${targetPercent}% target.`;
     case 'memory_fit':
-      return `The data of the fullest primary would not fit on the other primaries with ${SCALE_IN_MEMORY_HEADROOM} times headroom.`;
+      return `The data of at least one primary would not fit on the other primaries with ${SCALE_IN_MEMORY_HEADROOM} times headroom.`;
   }
 }
 

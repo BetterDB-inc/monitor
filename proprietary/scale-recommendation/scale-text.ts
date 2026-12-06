@@ -50,14 +50,19 @@ export function scaleClearedMessage(
   clusterName: string,
   record: ScaleRecommendation,
   reason: ScaleRecommendationClearedReason,
+  // For `disabled`: the whole feature was turned off, not only scale in.
+  featureOff = true,
 ): string {
   if (reason === 'acted_on' && record.actedOn) {
     return `${clusterName}: the shard count went from ${record.actedOn.shardsBefore} to ${record.actedOn.shardsAfter}. BetterDB recommended this change; it was made outside BetterDB. The load after the change is measured next.`;
   }
   if (reason === 'disabled') {
-    return record.direction === 'in'
+    return record.direction === 'in' && !featureOff
       ? `${clusterName}: scale in was turned off, so the recommendation to remove a shard is cleared.`
       : `${clusterName}: scaling recommendations were turned off, so the open recommendation is cleared.`;
+  }
+  if (reason === 'conditions_changed') {
+    return `${clusterName}: the recommendation to remove a shard cleared. Removing a shard is no longer safe: the load, the projection or the memory check changed.`;
   }
   if (reason === 'scale_out') {
     return `${clusterName}: the cluster now needs more shards, so the recommendation to remove one is cleared.`;

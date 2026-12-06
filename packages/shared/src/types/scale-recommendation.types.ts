@@ -219,26 +219,41 @@ export interface ScaleLoadHour {
   cpuMax: number | null;
   memoryAvg: number | null;
   memoryMax: number | null;
-  // The shard count at the first and the last complete minute, and whether it grew in
-  // between.
+  // The shard count at the first and the last complete minute, and whether it grew or
+  // fell in between.
   shardsFirst: number;
   shardsLast: number;
   shardsRose: boolean;
+  shardsFell: boolean;
 }
 
 // Why one shard fewer is not recommended.
 export type ScaleInBlocker =
   | 'memory_storage'
+  | 'short_retention'
+  | 'no_reading'
   | 'history'
   | 'cpu_unreadable'
+  | 'memory_unreadable'
   | 'eviction_policy'
   | 'no_maxmemory'
   | 'floor'
   | 'recent_scale_out'
+  | 'recent_scale_in'
   | 'scale_out'
   | 'load'
   | 'projection'
   | 'memory_fit';
+
+// The blockers that mean one shard fewer is no longer safe. An open scale-in
+// recommendation clears at once when one of them is present.
+export const SCALE_IN_SAFETY_BLOCKERS: readonly ScaleInBlocker[] = [
+  'load',
+  'projection',
+  'memory_fit',
+  'eviction_policy',
+  'no_maxmemory',
+];
 
 export interface ScaleInMeasure {
   // Mean over the covered minutes of the 14 days of the cluster average, and of the
@@ -253,7 +268,8 @@ export interface ScaleInMeasure {
 }
 
 export interface ScaleInMemoryFit {
-  // The primary with the most used memory, taken as the one to remove.
+  // Every primary is tried as the one to remove; this is the worst case, the primary
+  // whose data has the least room on the others.
   nodeId: string;
   address: string;
   usedMemory: number;
@@ -261,6 +277,7 @@ export interface ScaleInMemoryFit {
   freeOnRest: number;
   // 1.5 times usedMemory.
   needed: number;
+  // True when the data of every primary fits on the others.
   fits: boolean;
 }
 
@@ -270,18 +287,22 @@ export interface ScaleInRead {
   // One shard fewer than now.
   targetShards: number | null;
   floor: number;
-  // Share of the 14 days covered by complete minutes, and the time until 80% is.
+  // Share of the 14 days covered by complete minutes, and the time until the 14 days and
+  // each of their days are 80% covered.
   coverage: number;
   readyInMs: number | null;
-  // Days of the 14 with no complete minute.
-  daysWithoutData: number;
+  // Days of the 14 with less than 80% of their minutes covered.
+  shortDays: number;
+  // The days of samples this installation keeps, when it is fewer than 14.
+  retentionDays: number | null;
   cpu: ScaleInMeasure;
   memory: ScaleInMeasure;
   // The cluster average at the busiest hour, spread over one shard fewer.
   projection: { cpuAvgAfter: number | null; memoryAvgAfter: number | null } | null;
   memoryFit: ScaleInMemoryFit | null;
-  // The last time the shard count grew within the 14 days.
+  // The last time the shard count grew, and fell, within the 14 days.
   lastIncreaseAt: number | null;
+  lastDecreaseAt: number | null;
 }
 
 export interface ScaleEvaluation {
@@ -467,7 +488,14 @@ export interface ScaleRecommendationWebhookData {
 }
 
 // scale_out: a scale-in recommendation cleared because the cluster now needs more shards.
-export type ScaleRecommendationClearedReason = 'cleared' | 'acted_on' | 'disabled' | 'scale_out';
+// conditions_changed: a scale-in recommendation cleared at once because removing a shard
+// is no longer safe.
+export type ScaleRecommendationClearedReason =
+  | 'cleared'
+  | 'acted_on'
+  | 'disabled'
+  | 'scale_out'
+  | 'conditions_changed';
 
 export interface ScaleRecommendationClearedWebhookData extends ScaleRecommendationWebhookData {
   reason: ScaleRecommendationClearedReason;

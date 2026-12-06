@@ -91,7 +91,7 @@ Advanced monitoring events for anomaly detection and performance tracking:
 | `placement.action.rolled_back` | Slot move rolled back | The rollback of a slot move ended, or the guard stopped a slot move |
 | `placement.mode.changed` | Placement mode changed | An admin changed the placement mode of a cluster or paused it in Auto, Auto paused itself, or the monitor dropped Auto to Approve |
 | `scale.recommended` | Scaling recommended | A cluster's [scaling recommendation](scaling-recommendation) to add shards or remove one opened, or its target shard count moved past any target it had |
-| `scale.recommendation_cleared` | Scaling recommendation cleared | A scaling recommendation cleared after 24 measured hours in which it no longer held, was acted on, was turned off, or gave way to scale out |
+| `scale.recommendation_cleared` | Scaling recommendation cleared | A scaling recommendation cleared after 24 measured hours in which it no longer held, was acted on, was turned off, gave way to scale out, or, for scale in, was no longer safe |
 
 ### Enterprise Tier
 
@@ -892,7 +892,7 @@ A recommendation to remove a shard:
 
 #### scale.recommendation_cleared (Pro)
 
-Fires when a scaling recommendation closes. `reason` is `cleared` after 24 hours of measured minutes in which the recommendation no longer held (for scale out, under the line), `acted_on` when the number of slot-owning primaries moved the recommended way (`shardsAfter` is the new count, and `currentShards` the count before), `disabled` when an admin turned the feature, or scale in, off for the cluster, and `scale_out` when a recommendation to remove a shard gave way to one to add shards. A snoozed recommendation sends nothing. The other fields and the copies to webhooks of the cluster's other connections are as for `scale.recommended`.
+Fires when a scaling recommendation closes. `reason` is `cleared` after 24 hours of measured minutes in which the recommendation no longer held (for scale out, under the line), `acted_on` when the number of slot-owning primaries moved the recommended way (`shardsAfter` is the new count, and `currentShards` the count before), `disabled` when an admin turned the feature, or scale in, off for the cluster, `scale_out` when a recommendation to remove a shard gave way to one to add shards, and `conditions_changed` when a recommendation to remove a shard cleared at once because removing it was no longer safe: the load went over the lines, the projection reached the target, the data no longer fit, an eviction policy appeared, or a primary had no `maxmemory`. A snoozed recommendation sends nothing. The other fields and the copies to webhooks of the cluster's other connections are as for `scale.recommended`.
 
 ```json
 {

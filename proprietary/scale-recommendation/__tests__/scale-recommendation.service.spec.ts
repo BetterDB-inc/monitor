@@ -138,6 +138,37 @@ describe('ScaleRecommendationService', () => {
       expect(hourReads()).toEqual([HOUR]);
     });
 
+    it('lets timers run while it reads the 14 days for the first time', async () => {
+      const { storage, tick } = await service([cluster('seed')], { storageType: 'sqlite' });
+      await turnOn(storage);
+      const read = jest.spyOn(storage, 'getClusterNodeLoadSamples');
+      const chunks = () =>
+        read.mock.calls.filter(([query]) => query.to + 1 - query.from === 6 * HOUR).length;
+      let chunksWhenTimerFired = -1;
+      setTimeout(() => {
+        chunksWhenTimerFired = chunks();
+      }, 0);
+      await tick();
+      expect(chunks()).toBe(56);
+      expect(chunksWhenTimerFired).toBeGreaterThan(0);
+      expect(chunksWhenTimerFired).toBeLessThan(56);
+    });
+
+    it('keeps the hours it read through a spell without a connection', async () => {
+      const seed = cluster('seed');
+      const { storage, tick } = await service([seed], { storageType: 'sqlite' });
+      await turnOn(storage);
+      await tick();
+      seed.isConnected = false;
+      await tick();
+      seed.isConnected = true;
+      const read = jest.spyOn(storage, 'getClusterNodeLoadSamples');
+      await tick();
+      expect(read.mock.calls.filter(([query]) => query.to + 1 - query.from === 6 * HOUR)).toEqual(
+        [],
+      );
+    });
+
     it('says on memory storage that scale in cannot be evaluated, and reads no history', async () => {
       const { storage, tick } = await service([cluster('seed')]);
       await turnOn(storage);

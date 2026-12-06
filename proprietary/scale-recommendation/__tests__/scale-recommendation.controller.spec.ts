@@ -107,6 +107,18 @@ describe('ScaleRecommendationController', () => {
       targetShards: null,
       scaleIn: { recommended: true, targetShards: 4 } as never,
     });
+    // Recommended in the evaluation, but no record is open yet: nothing to report.
+    const [out] = await storage.listScaleRecommendations({ clusterId: 'seed' });
+    await storage.updateScaleRecommendation({ ...out, status: 'cleared', closedAt: 2_000 });
+    expect(await controller.get('seed')).toMatchObject({ tier: 'community', direction: null });
+    await storage.createScaleRecommendation({
+      ...out,
+      id: 'rec-in',
+      direction: 'in',
+      currentShards: 5,
+      targetShards: 4,
+      uncappedTarget: 4,
+    });
     expect(await controller.get('seed')).toEqual({
       tier: 'community',
       clusterId: 'seed',

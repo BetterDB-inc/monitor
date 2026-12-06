@@ -35,7 +35,8 @@ export interface ModelCluster {
   shards: (t: number) => number;
   cpu: (node: number, t: number, shards: number) => number;
   memory: (node: number, t: number, shards: number) => number;
-  policy: string;
+  // The eviction policy, or the policy at a moment.
+  policy: string | ((t: number) => string);
   server: ModelServer;
   ioThreads: boolean;
   // A primary that does not answer INFO at this moment.
@@ -46,7 +47,7 @@ export interface ModelCluster {
   // The share of a primary's slot CPU on its single hottest slot; with per-slot stats.
   hotSlotShare?: (node: number) => number;
   // A primary's maxmemory in bytes; 1 GB when not set.
-  maxmemory?: (node: number) => number;
+  maxmemory?: (node: number, t: number) => number;
 }
 
 export const nodeIdOf = (node: number) => `node-${String(node).padStart(2, '0')}`;
@@ -93,7 +94,8 @@ export class ModelReader implements ScaleNodeReader {
     const shards = this.model.shards(t);
     const last = this.counters.get(node) ?? { at: t - MINUTE, cpu: 1_000, evicted: 0 };
     const busy = this.busyOf(node, t, shards);
-    const maxmemory = this.model.maxmemory?.(node) ?? MAXMEMORY;
+    const maxmemory = this.model.maxmemory?.(node, t) ?? MAXMEMORY;
+    const policy = this.model.policy;
     const seconds = (t - last.at) / 1000;
     const next = {
       at: t,
@@ -121,7 +123,7 @@ export class ModelReader implements ScaleNodeReader {
       memory: {
         used_memory: String(Math.round(this.model.memory(node, t, shards) * maxmemory)),
         maxmemory: String(maxmemory),
-        maxmemory_policy: this.model.policy,
+        maxmemory_policy: typeof policy === 'function' ? policy(t) : policy,
       },
       stats: {
         instantaneous_ops_per_sec: '1000',
@@ -191,6 +193,8 @@ export interface HarnessOptions {
   storageType?: string;
   // The cluster's host, which decides the scale-in floor of a managed service.
   host?: string;
+  // The days of history the retention window keeps; none when not set.
+  retentionDays?: number;
 }
 
 export async function harness(model: ModelCluster, options: HarnessOptions = {}): Promise<Harness> {
@@ -303,6 +307,7 @@ export async function harness(model: ModelCluster, options: HarnessOptions = {})
       },
       { get: (key: string) => (key === 'STORAGE_TYPE' ? options.storageType : undefined) } as never,
       nodeReader,
+      { getRetentionDays: () => options.retentionDays ?? null } as never,
     );
   const service = monitor(reader);
   const services = [service];

@@ -15,6 +15,7 @@ import {
   SCALE_IN_MEMORY_HEADROOM,
   SCALE_SNOOZE_DAYS,
   scaleTitle,
+  type ScaleDirection,
   type ScaleEvaluation,
   type ScaleInRead,
   type ScaleRecommendation,
@@ -250,7 +251,7 @@ function ScaleInEvidence({ read, targetPercent }: { read: ScaleInRead; targetPer
         <p>{`With one shard fewer, the cluster average at the busiest hour would be about ${percent(projection.cpuAvgAfter)} CPU and ${percent(projection.memoryAvgAfter)} memory. It must stay under the ${targetPercent}% target.`}</p>
       )}
       {fit && (
-        <p>{`The fullest primary, ${fit.address}, holds ${formatBytes(fit.usedMemory)}. The other primaries have ${formatBytes(fit.freeOnRest)} free; ${SCALE_IN_MEMORY_HEADROOM} times its data is ${formatBytes(fit.needed)}.`}</p>
+        <p>{`Memory check, tightest primary ${fit.address}: it holds ${formatBytes(fit.usedMemory)}. The other primaries have ${formatBytes(fit.freeOnRest)} free; ${SCALE_IN_MEMORY_HEADROOM} times its data is ${formatBytes(fit.needed)}.`}</p>
       )}
       <p className="text-muted-foreground">
         This assumes the load spreads evenly across the remaining shards. Only primaries are read.
@@ -326,11 +327,13 @@ function Recommended({
 }
 
 function SnoozeDialog({
+  direction,
   onClose,
   onConfirm,
   busy,
   error,
 }: {
+  direction: ScaleDirection;
   onClose: () => void;
   onConfirm: (days: ScaleSnoozeDays, note: string) => void;
   busy: boolean;
@@ -345,7 +348,9 @@ function SnoozeDialog({
           <DialogTitle>Snooze the recommendation</DialogTitle>
           <DialogDescription>
             A snoozed recommendation keeps updating, leaves the actions inbox and sends no webhook.
-            It ends early if the target shard count rises.
+            {direction === 'in'
+              ? ' It ends after the chosen number of days.'
+              : ' It ends early if the target shard count rises.'}
           </DialogDescription>
         </DialogHeader>
         <div role="group" aria-label="Snooze for" className="flex gap-2">
@@ -534,6 +539,9 @@ function ProBody({
           ? `${scaleTitle('in', record.currentShards, record.targetShards)}.`
           : stateSentence(evaluation, view.settings.windowMinutes)}
       </p>
+      {record?.direction === 'in' && evaluation && evaluation.state !== 'ok' && (
+        <p>{stateSentence(evaluation, view.settings.windowMinutes)}</p>
+      )}
       {evaluation?.state === 'key_level' && (
         <p className="text-muted-foreground">
           See the{' '}
@@ -565,9 +573,7 @@ function ProBody({
           onUnsnooze={() => hooks.unsnooze.mutate()}
         />
       )}
-      {scaleIn && record?.direction !== 'in' && (
-        <ScaleInWhyNot read={scaleIn} targetPercent={view.settings.targetPercent} />
-      )}
+      {scaleIn && <ScaleInWhyNot read={scaleIn} targetPercent={view.settings.targetPercent} />}
       {evaluation && evaluation.state !== 'not_supported' && (
         <>
           <WhyNot evaluation={evaluation} />
@@ -586,6 +592,7 @@ function ProBody({
       <History history={history} />
       {snoozeOpen && (
         <SnoozeDialog
+          direction={record?.direction ?? 'out'}
           busy={hooks.snooze.isPending}
           error={hooks.snooze.error}
           onClose={() => {
@@ -620,12 +627,11 @@ export function ScaleRecommendationCard({ connectionId }: { connectionId: string
   const hooks = useScaleRecommendation(connectionId);
   const { read, error, history } = hooks;
   if (!connectionId) return null;
+  // A recommendation to remove a shard exists once its record is open.
   const scaleIn =
-    read?.tier === 'pro'
-      ? read.recommendation?.direction === 'in' || read.evaluation?.scaleIn?.recommended === true
-      : read?.direction === 'in';
+    read?.tier === 'pro' ? read.recommendation?.direction === 'in' : read?.direction === 'in';
   const measured = read?.tier === 'pro' ? (read.evaluation?.state ?? null) : (read?.state ?? null);
-  // A recommendation to remove a shard shows as recommended while scale out has nothing to say.
+  // It shows as recommended while scale out has nothing to say.
   const state = scaleIn && measured === 'ok' ? 'recommended' : measured;
   return (
     <Card role="region" aria-label="Scaling recommendation">

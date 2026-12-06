@@ -23,8 +23,11 @@ import {
 
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
-const DAY_MS = 24 * HOUR_MS;
 const HISTORY_MINUTES = SCALE_IN_HISTORY_MS / MINUTE_MS;
+const HISTORY_HOURS = SCALE_IN_HISTORY_MS / HOUR_MS;
+// 80% of the 14 days, and 80% of each of them.
+const NEEDED_MINUTES = Math.ceil(SCALE_MIN_COVERAGE * HISTORY_MINUTES);
+const NEEDED_DAY_MINUTES = Math.ceil(SCALE_MIN_COVERAGE * 24 * 60);
 
 export interface ScaleInInput {
   // Complete hours of the series, ascending. Hours before the 14 days are ignored.
@@ -35,10 +38,16 @@ export interface ScaleInInput {
   floor: number;
   // In-memory storage keeps 7 days of samples, fewer than the 14 scale in needs.
   memoryStorage: boolean;
-  // When a scale-out recommendation was last acted on, if it was.
+  // The days of samples the retention window keeps, when it is fewer than 14.
+  retentionDays: number | null;
+  // When a scale-out and a scale-in recommendation were last acted on, if they were.
   lastIncreaseAt: number | null;
+  lastDecreaseAt: number | null;
   // A scale-out recommendation is open, snoozed or being measured.
   scaleOutActive: boolean;
+  // The hour in progress, read only while a scale-in recommendation is open, so a rise
+  // in load is seen within minutes. Opening a recommendation uses complete hours only.
+  partial?: ScaleLoadHour | null;
 }
 
 /**
@@ -65,6 +74,7 @@ export function scaleLoadHoursOf(samples: readonly ClusterNodeLoadSample[]): Sca
       shardsFirst: tick.primaryCount,
       shardsLast: tick.primaryCount,
       shardsRose: false,
+      shardsFell: false,
       cpuAvgs: [],
       cpuMaxes: [],
       memAvgs: [],
@@ -72,6 +82,7 @@ export function scaleLoadHoursOf(samples: readonly ClusterNodeLoadSample[]): Sca
     };
     hour.minutes++;
     if (tick.primaryCount > hour.shardsLast) hour.shardsRose = true;
+    if (tick.primaryCount < hour.shardsLast) hour.shardsFell = true;
     hour.shardsLast = tick.primaryCount;
     const cpu = cpuValuesOf()(tick);
     if (cpu && cpu.length > 0) {
@@ -133,38 +144,96 @@ const underLines = (measure: ScaleInMeasure): boolean =>
   measure.busiestHour.avg <= SCALE_IN_AVG_PERCENT / 100 &&
   measure.peakMax <= SCALE_IN_MAX_PERCENT / 100;
 
-// The time of the last growth of the shard count, within the hours or since the last one.
-function lastIncreaseOf(hours: readonly ScaleLoadHour[], shardsNow: number, end: number) {
+// The time the shard count last rose, or fell, within the hours or since the last one.
+function lastChangeOf(
+  hours: readonly ScaleLoadHour[],
+  shardsNow: number,
+  end: number,
+  direction: 'rose' | 'fell',
+): number | null {
+  const moved = (before: number, after: number) =>
+    direction === 'rose' ? after > before : after < before;
   let last: number | null = null;
   for (let i = 0; i < hours.length; i++) {
     const previous = hours[i - 1];
-    if (hours[i].shardsRose || (previous && hours[i].shardsFirst > previous.shardsLast)) {
+    const within = direction === 'rose' ? hours[i].shardsRose : hours[i].shardsFell;
+    if (within || (previous && moved(previous.shardsLast, hours[i].shardsFirst))) {
       last = hours[i].from;
     }
   }
   const latest = hours[hours.length - 1];
-  if (latest && shardsNow > latest.shardsLast) last = end;
+  if (latest && shardsNow > 0 && moved(latest.shardsLast, shardsNow)) last = end;
   return last;
 }
 
+// The latest of the times that fall within the 14 days.
+const latestSince = (from: number, ...times: (number | null)[]): number | null =>
+  times
+    .filter((at): at is number => at !== null && at >= from)
+    .reduce<number | null>((latest, at) => (latest === null || at > latest ? at : latest), null);
+
+// Tries every primary as the one to remove. Fits only when the data of each fits on the
+// others; reports the primary whose data has the least room.
 function memoryFitOf(evaluation: ScaleEvaluation): ScaleInMemoryFit | null {
   const primaries = evaluation.primaries;
   if (primaries.length < 2 || primaries.some((primary) => primary.maxmemory <= 0)) return null;
-  const removed = primaries.reduce((most, primary) =>
-    primary.usedMemory > most.usedMemory ? primary : most,
+  const freeOf = (primary: (typeof primaries)[number]) =>
+    Math.max(0, primary.maxmemory - primary.usedMemory);
+  const totalFree = primaries.reduce((sum, primary) => sum + freeOf(primary), 0);
+  const checks = primaries.map((primary) => {
+    const freeOnRest = totalFree - freeOf(primary);
+    const needed = SCALE_IN_MEMORY_HEADROOM * primary.usedMemory;
+    return {
+      nodeId: primary.nodeId,
+      address: primary.address,
+      usedMemory: primary.usedMemory,
+      freeOnRest,
+      needed,
+      fits: freeOnRest >= needed,
+    };
+  });
+  const worst = checks.reduce((tightest, each) =>
+    each.freeOnRest - each.needed < tightest.freeOnRest - tightest.needed ? each : tightest,
   );
-  const freeOnRest = primaries
-    .filter((primary) => primary.nodeId !== removed.nodeId)
-    .reduce((sum, primary) => sum + Math.max(0, primary.maxmemory - primary.usedMemory), 0);
-  const needed = SCALE_IN_MEMORY_HEADROOM * removed.usedMemory;
-  return {
-    nodeId: removed.nodeId,
-    address: removed.address,
-    usedMemory: removed.usedMemory,
-    freeOnRest,
-    needed,
-    fits: freeOnRest >= needed,
-  };
+  return { ...worst, fits: checks.every((each) => each.fits) };
+}
+
+// Running totals of the minutes covered in each hour of the 14 days, followed by 14 days
+// of hours to come, taken as fully covered. Entry i is the sum of the first i hours.
+function coveredPrefixOf(hours: readonly ScaleLoadHour[], from: number): number[] {
+  const slots = Array.from({ length: 2 * HISTORY_HOURS }, (_, i): number =>
+    i < HISTORY_HOURS ? 0 : 60,
+  );
+  for (const hour of hours) {
+    const slot = Math.round((hour.from - from) / HOUR_MS);
+    if (slot >= 0 && slot < HISTORY_HOURS) slots[slot] = hour.minutes;
+  }
+  const prefix = [0];
+  for (const minutes of slots) prefix.push(prefix[prefix.length - 1] + minutes);
+  return prefix;
+}
+
+// Minutes covered in each of the 14 days of the window that starts `ahead` hours later.
+function dayMinutesOf(prefix: readonly number[], ahead: number): number[] {
+  return Array.from(
+    { length: SCALE_IN_HISTORY_DAYS },
+    (_, day) => prefix[ahead + 24 * (day + 1)] - prefix[ahead + 24 * day],
+  );
+}
+
+const historyCovered = (days: readonly number[]): boolean =>
+  days.reduce((sum, minutes) => sum + minutes, 0) >= NEEDED_MINUTES &&
+  days.every((minutes) => minutes >= NEEDED_DAY_MINUTES);
+
+// The time until the 14 days, and each of their days, are 80% covered, when every minute
+// from now on is covered.
+function readyInOf(prefix: readonly number[], end: number, now: number): number {
+  for (let ahead = 1; ahead <= HISTORY_HOURS; ahead++) {
+    if (historyCovered(dayMinutesOf(prefix, ahead))) {
+      return Math.max(0, end + ahead * HOUR_MS - now);
+    }
+  }
+  return Math.max(0, end + SCALE_IN_HISTORY_MS - now);
 }
 
 /**
@@ -178,30 +247,34 @@ export function evaluateScaleIn(
 ): ScaleInRead {
   const from = input.end - SCALE_IN_HISTORY_MS;
   const hours = input.hours.filter((hour) => hour.from >= from && hour.from < input.end);
+  // The load rules of an open recommendation also read the hour in progress.
+  const loadHours = input.partial ? [...hours, input.partial] : hours;
   const shards = evaluation.currentShards;
+  const primaries = evaluation.primaries;
   const minutes = hours.reduce((sum, hour) => sum + hour.minutes, 0);
   const coverage = Math.min(1, minutes / HISTORY_MINUTES);
-  const neededMinutes = Math.ceil(SCALE_MIN_COVERAGE * HISTORY_MINUTES);
-  let daysWithoutData = 0;
-  for (let day = 0; day < SCALE_IN_HISTORY_DAYS; day++) {
-    const dayFrom = from + day * DAY_MS;
-    if (!hours.some((hour) => hour.from >= dayFrom && hour.from < dayFrom + DAY_MS)) {
-      daysWithoutData++;
-    }
-  }
-  const cpu = measureOf(hours, (hour) => ({
+  const prefix = coveredPrefixOf(hours, from);
+  const days = dayMinutesOf(prefix, 0);
+  const cpu = measureOf(loadHours, (hour) => ({
     minutes: hour.cpuMinutes,
     avg: hour.cpuAvg,
     max: hour.cpuMax,
   }));
-  const memory = measureOf(hours, (hour) => ({
+  const memory = measureOf(loadHours, (hour) => ({
     minutes: hour.memoryMinutes,
     avg: hour.memoryAvg,
     max: hour.memoryMax,
   }));
-  const lastIncreaseAt = [lastIncreaseOf(hours, shards, input.end), input.lastIncreaseAt]
-    .filter((at): at is number => at !== null && at >= from)
-    .reduce<number | null>((latest, at) => (latest === null || at > latest ? at : latest), null);
+  const lastIncreaseAt = latestSince(
+    from,
+    lastChangeOf(hours, shards, input.end, 'rose'),
+    input.lastIncreaseAt,
+  );
+  const lastDecreaseAt = latestSince(
+    from,
+    lastChangeOf(hours, shards, input.end, 'fell'),
+    input.lastDecreaseAt,
+  );
   const target = settings.targetPercent / 100;
   const after = (value: number | undefined) =>
     value === undefined || shards <= 1 ? null : (value * shards) / (shards - 1);
@@ -210,26 +283,31 @@ export function evaluateScaleIn(
       ? { cpuAvgAfter: after(cpu.busiestHour?.avg), memoryAvgAfter: after(memory.busiestHour?.avg) }
       : null;
   const memoryFit = memoryFitOf(evaluation);
-  const historyReady = !input.memoryStorage && coverage >= SCALE_MIN_COVERAGE;
+  // Like in-memory storage, a retention window under 14 days never keeps enough history.
+  const tooShort = input.memoryStorage || input.retentionDays !== null;
+  const historyReady = !tooShort && historyCovered(days);
+  const evictionPolicy = primaries.some((primary) => primary.maxmemoryPolicy !== 'noeviction');
+  const noMaxmemory = primaries.some((primary) => primary.maxmemory <= 0);
 
   const blockers: ScaleInBlocker[] = [];
   if (input.memoryStorage) blockers.push('memory_storage');
-  else if (!historyReady || daysWithoutData > 0 || evaluation.primaries.length === 0) {
-    blockers.push('history');
-  }
-  const primaries = evaluation.primaries;
+  else if (input.retentionDays !== null) blockers.push('short_retention');
+  if (primaries.length === 0) blockers.push('no_reading');
+  else if (!tooShort && !historyReady) blockers.push('history');
   if (
     primaries.length > 0 &&
-    (!evaluation.cpu.ran || (historyReady && cpu.coveredMinutes < neededMinutes))
+    (!evaluation.cpu.ran || (historyReady && cpu.coveredMinutes < NEEDED_MINUTES))
   ) {
     blockers.push('cpu_unreadable');
   }
-  if (primaries.some((primary) => primary.maxmemoryPolicy !== 'noeviction')) {
-    blockers.push('eviction_policy');
+  if (evictionPolicy) blockers.push('eviction_policy');
+  if (noMaxmemory) blockers.push('no_maxmemory');
+  if (historyReady && !evictionPolicy && !noMaxmemory && memory.coveredMinutes < NEEDED_MINUTES) {
+    blockers.push('memory_unreadable');
   }
-  if (primaries.some((primary) => primary.maxmemory <= 0)) blockers.push('no_maxmemory');
   if (shards > 0 && shards - 1 < input.floor) blockers.push('floor');
   if (lastIncreaseAt !== null) blockers.push('recent_scale_out');
+  if (lastDecreaseAt !== null) blockers.push('recent_scale_in');
   if (evaluation.state === 'recommended' || input.scaleOutActive) blockers.push('scale_out');
   if (historyReady && !(underLines(cpu) && underLines(memory))) blockers.push('load');
   if (
@@ -248,15 +326,15 @@ export function evaluateScaleIn(
     floor: input.floor,
     coverage,
     readyInMs:
-      input.memoryStorage || coverage >= SCALE_MIN_COVERAGE
-        ? null
-        : (neededMinutes - minutes) * MINUTE_MS,
-    daysWithoutData,
+      tooShort || historyReady ? null : readyInOf(prefix, input.end, evaluation.evaluatedAt),
+    shortDays: days.filter((each) => each < NEEDED_DAY_MINUTES).length,
+    retentionDays: input.memoryStorage ? null : input.retentionDays,
     cpu,
     memory,
     projection,
     memoryFit,
     lastIncreaseAt,
+    lastDecreaseAt,
   };
 }
 

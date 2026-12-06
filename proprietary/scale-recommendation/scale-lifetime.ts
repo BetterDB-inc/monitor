@@ -1,5 +1,6 @@
 import {
   SCALE_CLEAR_AFTER_MS,
+  SCALE_IN_SAFETY_BLOCKERS,
   SCALE_TARGET_HISTORY_MAX,
   type ScaleRule,
   type ScaleTargetChange,
@@ -27,7 +28,8 @@ export const SCALE_JUDGE_DEADLINE_MS = 7 * DAY_MS;
 export type ScaleLifetimeEvent =
   | { kind: 'opened'; record: ScaleRecommendation }
   | { kind: 'target_raised'; record: ScaleRecommendation; from: number }
-  | { kind: 'cleared'; record: ScaleRecommendation }
+  // A scale-in recommendation that is no longer safe clears at once, with its own reason.
+  | { kind: 'cleared'; record: ScaleRecommendation; reason?: 'conditions_changed' }
   | { kind: 'acted_on'; record: ScaleRecommendation };
 
 export interface ScaleLifetimeStep {
@@ -216,6 +218,18 @@ export function advanceScaleRecommendation(input: ScaleLifetimeInput): ScaleLife
   if (!evaluation.latestMinuteMeasured) {
     return { created: null, updated: changed ? record : null, events: [] };
   }
+  // Removing a shard is no longer safe: a scale-in recommendation clears at once.
+  if (
+    direction === 'in' &&
+    evaluation.scaleIn?.blockers.some((blocker) => SCALE_IN_SAFETY_BLOCKERS.includes(blocker))
+  ) {
+    Object.assign(record, { status: 'cleared', closedAt: now, updatedAt: now });
+    return {
+      created: null,
+      updated: record,
+      events: record.snooze ? [] : [{ kind: 'cleared', record, reason: 'conditions_changed' }],
+    };
+  }
   // A minute over the line restarts the clock, so a load that comes back keeps the
   // same recommendation while the window fills again.
   if (read.minuteHolds) {
@@ -288,7 +302,10 @@ function shardCountStep(
   if (readable && shards !== record.currentShards) {
     record.currentShards = shards;
     // Scale in removes one shard at a time, from whatever the count is now.
-    if (record.direction === 'in') record.targetShards = shards - 1;
+    if (record.direction === 'in') {
+      record.targetShards = shards - 1;
+      record.uncappedTarget = shards - 1;
+    }
     changed = true;
   }
   return { changed, actedOn: null };

@@ -274,7 +274,8 @@ describe('ScaleRecommendationCard', () => {
     floor: 3,
     coverage: 1,
     readyInMs: null,
-    daysWithoutData: 0,
+    shortDays: 0,
+    retentionDays: null,
     cpu: {
       avg: 0.3,
       max: 0.35,
@@ -299,6 +300,7 @@ describe('ScaleRecommendationCard', () => {
       fits: true,
     },
     lastIncreaseAt: null,
+    lastDecreaseAt: null,
   };
   const scaleInRecord: ScaleRecommendation = {
     ...record,
@@ -346,7 +348,7 @@ describe('ScaleRecommendationCard', () => {
     ).toBeInTheDocument();
     expect(
       within(card).getByText(
-        /The fullest primary, 10\.0\.0\.1:6379, holds 1.00 GB\. The other primaries have 4.00 GB free; 1.5 times its data is 1.50 GB\./,
+        /Memory check, tightest primary 10\.0\.0\.1:6379: it holds 1.00 GB\. The other primaries have 4.00 GB free; 1.5 times its data is 1.50 GB\./,
       ),
     ).toBeInTheDocument();
     expect(within(card).queryByText(/After the change: CPU average/)).not.toBeInTheDocument();
@@ -405,8 +407,64 @@ describe('ScaleRecommendationCard', () => {
     renderCard();
     expect(
       await screen.findByText(
-        'Not enough history yet: scale in needs 14 days with 80% of the minutes covered. About 4 days to go.',
+        'Not enough history yet: scale in needs 14 days, with 80% of the minutes of each day covered. About 4 days to go.',
       ),
+    ).toBeInTheDocument();
+  });
+
+  it('does not show a recommendation that has no open record yet', async () => {
+    get.mockResolvedValue(proView({ recommendation: null, evaluation: quietEvaluation }));
+    history.mockResolvedValue([]);
+    renderCard();
+    expect(await screen.findByText('No change needed')).toBeInTheDocument();
+    expect(screen.queryByText('Recommended')).not.toBeInTheDocument();
+  });
+
+  it('keeps the reasons and the state in view while a scale-in record is open', async () => {
+    get.mockResolvedValue(
+      proView({
+        recommendation: scaleInRecord,
+        evaluation: {
+          ...quietEvaluation,
+          state: 'collecting',
+          readyInMs: 10 * 60_000,
+          scaleIn: { ...scaleIn, recommended: false, blockers: ['recent_scale_in'], lastDecreaseAt: Date.UTC(2026, 11, 9) },
+        },
+      }),
+    );
+    history.mockResolvedValue([]);
+    renderCard();
+    expect(await screen.findByText('Remove 1 shard (5 to 4).')).toBeInTheDocument();
+    expect(screen.getByText('Collecting data. A result is ready in about 10 minutes.')).toBeInTheDocument();
+    expect(screen.getByRole('list', { name: 'Why not scale in' })).toHaveTextContent(
+      'The shard count went down in the last 14 days',
+    );
+  });
+
+  it('says what ends the snooze of a scale-in recommendation', async () => {
+    get.mockResolvedValue(proView({ evaluation: quietEvaluation, recommendation: scaleInRecord }));
+    history.mockResolvedValue([]);
+    renderCard();
+    fireEvent.click(await screen.findByRole('button', { name: 'Snooze' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog).toHaveTextContent('It ends after the chosen number of days.');
+    expect(dialog).not.toHaveTextContent('target shard count rises');
+  });
+
+  it('says when the retention window is too short for scale in', async () => {
+    get.mockResolvedValue(
+      proView({
+        recommendation: null,
+        evaluation: {
+          ...quietEvaluation,
+          scaleIn: { ...scaleIn, recommended: false, blockers: ['short_retention'], retentionDays: 7 },
+        },
+      }),
+    );
+    history.mockResolvedValue([]);
+    renderCard();
+    expect(
+      await screen.findByText('Scale in needs 14 days of history. This installation keeps 7 days.'),
     ).toBeInTheDocument();
   });
 

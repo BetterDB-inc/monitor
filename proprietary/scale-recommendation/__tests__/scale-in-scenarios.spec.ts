@@ -1,6 +1,7 @@
 import type { ScaleDirection, ScaleRecommendationStatus } from '@betterdb/shared';
 import { scaleRecommendationOutcomeOf } from '../../outcomes/sources/scale-recommendation-outcome.mapper';
 import { scaleRecommendationInboxItem } from '../../actions/inbox-sources';
+import { notSupportedEvaluation } from '../scale-evaluator';
 import {
   CLUSTER_ID,
   DAY,
@@ -58,6 +59,40 @@ const recordsOf = (
 ) =>
   h.storage.listScaleRecommendations({ clusterId: CLUSTER_ID, directions: [direction], statuses });
 
+async function openScaleIn(h: ScaleInHarness) {
+  await h.storage.createScaleRecommendation({
+    id: 'rec-in',
+    clusterId: CLUSTER_ID,
+    direction: 'in',
+    status: 'open',
+    openedAt: T0,
+    updatedAt: T0,
+    lastRecommendedAt: T0,
+    quietMs: 0,
+    quietCountedAt: null,
+    revision: 0,
+    highestTarget: 4,
+    closedAt: null,
+    currentShards: 5,
+    targetShards: 4,
+    uncappedTarget: 4,
+    rules: ['cpu', 'memory'],
+    evidence: {
+      cpu: notSupportedEvaluation(CLUSTER_ID, T0, 'no_primaries').cpu,
+      memory: notSupportedEvaluation(CLUSTER_ID, T0, 'no_primaries').memory,
+      notes: [],
+      projection: null,
+      primaries: [],
+      context: null,
+      slotStats: 'unsupported',
+      scaleIn: null,
+    },
+    targetHistory: [],
+    snooze: null,
+    actedOn: null,
+  });
+}
+
 afterEach(() => jest.restoreAllMocks());
 
 describe('scale in scenarios', () => {
@@ -76,7 +111,7 @@ describe('scale in scenarios', () => {
       blockers: [],
       targetShards: 4,
       floor: 3,
-      daysWithoutData: 0,
+      shortDays: 0,
       memoryFit: { fits: true },
     });
     expect(evaluation.scaleIn?.cpu.avg).toBeCloseTo(0.3, 5);
@@ -189,20 +224,22 @@ describe('scale in scenarios', () => {
     expect(h.webhooks.recommended).toEqual([]);
   });
 
-  it('marks it acted on when the shard count drops while open, and judges the load after', async () => {
+  it('marks it acted on when the shard count drops while open, judges it, and offers no second shard for 14 days', async () => {
+    // Six shards, 20% all day and 38% from noon to one.
     const change = FOURTEEN_DAYS + HOUR;
-    const total = 5 * 0.3;
+    const atNoon = (t: number) => Math.floor(((t - 1) % DAY) / HOUR) === 12;
+    const total = (t: number) => (atNoon(t) ? 0.38 : 0.2) * 6;
     const h = await scaleInHarness({
-      ...quiet(5),
-      shards: (t) => (t > change ? 4 : 5),
-      cpu: (_node, _t, count) => total / count,
-      memory: (_node, _t, count) => total / count,
+      ...quiet(6),
+      shards: (t) => (t > change ? 5 : 6),
+      cpu: (_node, t, count) => total(t) / count,
+      memory: (_node, _t, count) => 1.2 / count,
     });
     await h.runUntil(change);
     expect(await recordsOf(h, 'in', ['open'])).toHaveLength(1);
     await h.runUntil(change + 30 * MINUTE);
     const [actedOn] = await recordsOf(h, 'in', ['acted_on']);
-    expect(actedOn.actedOn).toMatchObject({ shardsBefore: 5, shardsAfter: 4, verdict: 'pending' });
+    expect(actedOn.actedOn).toMatchObject({ shardsBefore: 6, shardsAfter: 5, verdict: 'pending' });
     expect(h.webhooks.cleared.map((event) => [event.direction, event.reason])).toEqual([
       ['in', 'acted_on'],
     ]);
@@ -210,27 +247,89 @@ describe('scale in scenarios', () => {
     await h.runUntil(change + 4 * HOUR);
     const [judged] = await recordsOf(h, 'in', ['acted_on']);
     expect(judged.actedOn?.verdict).toBe('improved');
-    expect(judged.actedOn?.after?.cpuAvg).toBeCloseTo(0.375, 2);
+    expect(judged.actedOn?.after?.cpuAvg).toBeCloseTo(0.24, 2);
     expect(scaleRecommendationOutcomeOf(judged)).toMatchObject({
       kind: 'scale_in',
       verdict: 'improved',
-      title: 'Removed 1 shard (5 to 4)',
+      title: 'Removed 1 shard (6 to 5)',
       trigger: 'manual',
     });
-    // 37.5% over 4 shards would reach 50% over 3: no second shard is offered.
-    expect((await evaluationOf(h)).scaleIn?.blockers).toEqual(['projection']);
+    // The hours before the change were measured on six shards. Before the next noon
+    // they still read as quiet, but no second shard is offered: the count just went down.
+    await h.runUntil(FOURTEEN_DAYS + 11 * HOUR);
+    const scaleIn = (await evaluationOf(h)).scaleIn;
+    expect(scaleIn?.blockers).toContain('recent_scale_in');
+    // The first minute with five primaries.
+    expect(scaleIn?.lastDecreaseAt).toBe(change + MINUTE);
+    await h.runUntil(FOURTEEN_DAYS + 38 * HOUR);
     expect(await recordsOf(h, 'in', ['open'])).toEqual([]);
+    expect(h.webhooks.recommended).toHaveLength(1);
+    expect((await evaluationOf(h)).scaleIn?.blockers).toContain('recent_scale_in');
+  });
+
+  it('clears an open scale-in recommendation within minutes when the load rises, and does not open it again', async () => {
+    const rise = FOURTEEN_DAYS + HOUR;
+    const h = await scaleInHarness({ ...quiet(5), cpu: (_node, t) => (t > rise ? 0.68 : 0.3) });
+    await h.runUntil(rise);
+    expect(await recordsOf(h, 'in', ['open'])).toHaveLength(1);
+    await h.runUntil(rise + 3 * MINUTE);
+    const [cleared] = await recordsOf(h, 'in');
+    expect(cleared.status).toBe('cleared');
+    expect(cleared.closedAt).toBeLessThanOrEqual(rise + 3 * MINUTE);
+    expect(h.webhooks.cleared.map((event) => [event.direction, event.reason])).toEqual([
+      ['in', 'conditions_changed'],
+    ]);
+    expect(h.webhooks.cleared[0].message).toContain('no longer safe');
+    await h.runUntil(rise + 3 * HOUR);
+    expect(await recordsOf(h, 'in', ['open'])).toEqual([]);
+    expect(h.webhooks.cleared).toHaveLength(1);
+    expect(h.webhooks.recommended).toHaveLength(1);
+  });
+
+  it('clears an open scale-in recommendation at once when the data no longer fits', async () => {
+    const grow = FOURTEEN_DAYS + HOUR;
+    // One primary gets 10 GB of maxmemory and fills 4 GB of it; the rest have 0.7 GB free each.
+    const h = await scaleInHarness({
+      ...quiet(5),
+      memory: (node, t) => (node === 0 && t > grow ? 0.4 : 0.3),
+      maxmemory: (node, t) => (node === 0 && t > grow ? 10_000_000_000 : 1_000_000_000),
+    });
+    await h.runUntil(grow);
+    expect(await recordsOf(h, 'in', ['open'])).toHaveLength(1);
+    await h.runUntil(grow + 2 * MINUTE);
+    expect((await evaluationOf(h)).scaleIn?.blockers).toContain('memory_fit');
+    expect(h.webhooks.cleared.map((event) => event.reason)).toEqual(['conditions_changed']);
+  });
+
+  it('clears an open scale-in recommendation at once when an eviction policy appears', async () => {
+    const change = FOURTEEN_DAYS + HOUR;
+    const h = await scaleInHarness({
+      ...quiet(5),
+      policy: (t) => (t > change ? 'allkeys-lru' : 'noeviction'),
+    });
+    await h.runUntil(change);
+    expect(await recordsOf(h, 'in', ['open'])).toHaveLength(1);
+    await h.runUntil(change + 2 * MINUTE);
+    expect(await recordsOf(h, 'in', ['open'])).toEqual([]);
+    expect(h.webhooks.cleared.map((event) => event.reason)).toEqual(['conditions_changed']);
+  });
+
+  it('clears a snoozed scale-in recommendation when the load rises, without a webhook', async () => {
+    const rise = FOURTEEN_DAYS + HOUR;
+    const h = await scaleInHarness({ ...quiet(5), cpu: (_node, t) => (t > rise ? 0.68 : 0.3) });
+    await h.runUntil(rise);
+    await h.service.snooze(CLUSTER_ID, 7, null, null);
+    await h.runUntil(rise + 3 * MINUTE);
+    expect(await recordsOf(h, 'in', ['open'])).toEqual([]);
+    expect(h.webhooks.cleared).toEqual([]);
   });
 
   it('clears an open scale-in recommendation when scale out is recommended', async () => {
-    const rise = FOURTEEN_DAYS + HOUR;
-    const h = await scaleInHarness({
-      ...quiet(5),
-      cpu: (_node, t) => (t > rise ? 0.75 : 0.3),
-    });
-    await h.runUntil(rise);
-    expect(await recordsOf(h, 'in', ['open'])).toHaveLength(1);
-    await h.runUntil(rise + 3 * HOUR);
+    // On memory storage scale in has no history, so nothing but scale out clears the
+    // record: the rule that scale out wins is what is tested.
+    const h = await scaleInHarness({ ...quiet(5), cpu: flat(0.75) }, { storageType: 'memory' });
+    await openScaleIn(h);
+    await h.runUntil(T0 + 3 * HOUR);
     const [cleared] = await recordsOf(h, 'in');
     expect(cleared.status).toBe('cleared');
     expect(h.webhooks.cleared.map((event) => [event.direction, event.reason])).toEqual([
@@ -238,7 +337,39 @@ describe('scale in scenarios', () => {
     ]);
     const [out] = await recordsOf(h, 'out', ['open']);
     expect(out).toMatchObject({ direction: 'out', currentShards: 5 });
-    expect(h.webhooks.recommended.map((event) => event.direction)).toEqual(['in', 'out']);
+  });
+
+  it('says the whole feature was turned off when it was, and scale in when only it was', async () => {
+    for (const [off, text] of [
+      [{ enabled: false }, 'scaling recommendations were turned off'],
+      [{ scaleIn: false }, 'scale in was turned off'],
+    ] as const) {
+      const h = await scaleInHarness(quiet(5), { storageType: 'memory' });
+      await openScaleIn(h);
+      await h.runUntil(T0 + 2 * MINUTE);
+      await h.service.updateSettings(CLUSTER_ID, {
+        ...(await h.service.getSettings(CLUSTER_ID)),
+        ...off,
+      });
+      expect(h.webhooks.cleared.map((event) => [event.reason, event.message])).toEqual([
+        ['disabled', expect.stringContaining(text)],
+      ]);
+      jest.restoreAllMocks();
+    }
+  });
+
+  it('says scale in cannot be evaluated when the retention window is under 14 days', async () => {
+    const h = await scaleInHarness(quiet(5), { retentionDays: 7 });
+    const read = jest.spyOn(h.storage, 'getClusterNodeLoadSamples');
+    await h.runUntil(T0 + 3 * HOUR);
+    expect((await evaluationOf(h)).scaleIn).toMatchObject({
+      recommended: false,
+      blockers: ['short_retention'],
+      retentionDays: 7,
+      readyInMs: null,
+    });
+    // Only the scale-out window is read, never the 14 days.
+    expect(read.mock.calls.every(([query]) => query.to - query.from <= 2 * HOUR)).toBe(true);
   });
 
   it('says on memory storage that scale in cannot be evaluated', async () => {

@@ -43,6 +43,7 @@ import type { StoragePort } from '@app/common/interfaces/storage-port.interface'
 import { ConnectionRegistry } from '@app/connections/connection-registry.service';
 import { dialsDataNodes } from '@app/connections/data-node-reach';
 import { detectProvider } from '@app/monitor/provider-detector';
+import { RetentionPolicyService } from '@app/retention/retention-policy.service';
 import { ClusterDiscoveryService } from '@app/cluster/cluster-discovery.service';
 import { ClusterIdentityService } from '@app/cluster/cluster-identity.service';
 import { ClusterMetricsService } from '@app/cluster/cluster-metrics.service';
@@ -91,6 +92,7 @@ const TOTALS_REFRESH_MS = 10 * 60_000;
 const SHARD_LOAD_FRESH_MS = 2 * 60_000;
 const HISTORY_LIMIT = 50;
 const HOUR_MS = 60 * 60_000;
+const DAY_MS = 24 * HOUR_MS;
 // The 14 days scale in reads are summed into hours a few hours of samples at a time.
 const SCALE_IN_READ_CHUNK_MS = 6 * HOUR_MS;
 // A minute holds while per-slot or placement facts cannot be read, for at most this
@@ -181,6 +183,7 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     private readonly webhooks?: WebhookPort,
     @Optional() private readonly config?: ConfigService,
     @Optional() @Inject('SCALE_NODE_READER') reader?: ScaleNodeReader,
+    @Optional() private readonly retentionPolicy?: RetentionPolicyService,
   ) {
     const nodeReader = reader ?? (discovery ? new DialingNodeReader(discovery) : null);
     this.collector = nodeReader ? new ScaleCollector(nodeReader) : null;
@@ -269,7 +272,9 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
       if (support.reason) {
         this.collector?.forget(clusterId);
         this.holdingSince.delete(clusterId);
-        this.scaleInHours.delete(clusterId);
+        // The scale-in hours survive a short spell without a connection; the next read
+        // fills in only the hours that are missing.
+        if (support.reason === 'disabled' || !settings.scaleIn) this.scaleInHours.delete(clusterId);
         evaluation = notSupportedEvaluation(clusterId, now, support.reason);
       } else {
         const observation = this.observeShardLoad(clusterId, now);
@@ -458,25 +463,48 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     }
     const end = Math.floor(now / HOUR_MS) * HOUR_MS;
     const memoryStorage = this.memoryStorage();
-    const [hours, outOpen, outPending, outActedOn] = await Promise.all([
-      memoryStorage ? [] : this.scaleInHoursOf(clusterId, end),
-      this.openOf(clusterId, 'out'),
-      this.pendingOf(clusterId, 'out'),
+    const retentionDays = this.retentionPolicy?.getRetentionDays() ?? null;
+    const shortRetention =
+      retentionDays !== null && retentionDays * DAY_MS < SCALE_IN_HISTORY_MS ? retentionDays : null;
+    const actedOn = (direction: ScaleDirection) =>
       this.storage.listScaleRecommendations({
         clusterId,
-        directions: ['out'],
+        directions: [direction],
         statuses: ['acted_on'],
         actedOnFrom: now - SCALE_IN_HISTORY_MS,
         limit: 1,
-      }),
+      });
+    const tooShort = memoryStorage || shortRetention !== null;
+    const [hours, outOpen, outPending, [latestIn], outActedOn, inActedOn] = await Promise.all([
+      tooShort ? [] : this.scaleInHoursOf(clusterId, end),
+      this.openOf(clusterId, 'out'),
+      this.pendingOf(clusterId, 'out'),
+      this.storage.listScaleRecommendations({ clusterId, directions: ['in'], limit: 1 }),
+      actedOn('out'),
+      actedOn('in'),
     ]);
+    // An open recommendation also reads the hour in progress, so a rise is seen at once.
+    // So does one that cleared during this hour, so the complete hours, which do not hold
+    // the rise yet, do not open it again.
+    const watching =
+      latestIn !== undefined &&
+      (latestIn.status === 'open' || (latestIn.closedAt !== null && latestIn.closedAt >= end));
+    const partial =
+      watching && !tooShort
+        ? (scaleLoadHoursOf(
+            await this.storage.getClusterNodeLoadSamples({ clusterId, from: end, to: now }),
+          )[0] ?? null)
+        : null;
     return {
       hours,
       end,
       floor: scaleInFloorOf(connection.host),
       memoryStorage,
+      retentionDays: shortRetention,
       lastIncreaseAt: outActedOn[0]?.actedOn?.at ?? null,
+      lastDecreaseAt: inActedOn[0]?.actedOn?.at ?? null,
       scaleOutActive: outOpen !== null || outPending !== null,
+      partial,
     };
   }
 
@@ -494,6 +522,8 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
       });
       hours.push(...scaleLoadHoursOf(samples));
       through = to;
+      // A first read covers 14 days; let other work run between its parts.
+      if (through < end) await new Promise((resolve) => setImmediate(resolve));
     }
     this.scaleInHours.set(clusterId, { through, hours });
     return hours;
@@ -683,6 +713,7 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
       on: enabled && settings.scaleIn && current.in,
       hold: pending.in !== null || outActive,
       superseded: outActive,
+      featureOn: enabled,
       onNow: async () => (await enabledNow()).in,
     });
   }
@@ -697,6 +728,8 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
       hold: boolean;
       // Scale out took over from an open scale-in recommendation.
       superseded?: boolean;
+      // False when the whole feature is off, not only scale in.
+      featureOn?: boolean;
       // The setting as stored now, read again before a new record is written.
       onNow: () => Promise<boolean>;
     },
@@ -705,7 +738,9 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     if (open && (!rule.on || rule.superseded)) {
       const { updated, events } = clearScaleRecommendation(open, now);
       if (!(await this.storage.updateScaleRecommendation(updated))) return false;
-      await this.notify(clusterId, events, rule.on ? 'scale_out' : 'disabled');
+      await this.notify(clusterId, events, rule.on ? 'scale_out' : 'disabled', {
+        featureOff: rule.featureOn === false || direction === 'out',
+      });
       return true;
     }
     const step = advanceScaleRecommendation({
@@ -799,6 +834,7 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     clusterId: string,
     events: ScaleLifetimeEvent[],
     clearedReason: ScaleRecommendationClearedReason = 'cleared',
+    options: { featureOff?: boolean } = {},
   ): Promise<void> {
     if (events.length === 0 || !this.webhooks || !this.licensed()) return;
     const config = this.registry.getConfig(clusterId);
@@ -832,12 +868,12 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
             message: scaleRecommendedMessage(clusterName, record),
           });
         } else {
-          const reason = event.kind === 'acted_on' ? 'acted_on' : clearedReason;
+          const reason = event.kind === 'acted_on' ? 'acted_on' : (event.reason ?? clearedReason);
           await this.webhooks.dispatchScaleRecommendationCleared({
             ...base,
             reason,
             shardsAfter: record.actedOn?.shardsAfter ?? null,
-            message: scaleClearedMessage(clusterName, record, reason),
+            message: scaleClearedMessage(clusterName, record, reason, options.featureOff ?? true),
           });
         }
       } catch (error) {
@@ -974,7 +1010,10 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
 
   async communityView(connectionId: string): Promise<ScaleRecommendationCommunityView> {
     const clusterId = this.clusterIdOf(connectionId);
-    const evaluation = await this.storage.getScaleEvaluation(clusterId);
+    const [evaluation, scaleIn] = await Promise.all([
+      this.storage.getScaleEvaluation(clusterId),
+      this.openOf(clusterId, 'in'),
+    ]);
     return {
       tier: 'community',
       clusterId,
@@ -982,12 +1021,8 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
       state: evaluation?.state ?? null,
       reason: evaluation?.reason ?? null,
       readyInMs: evaluation?.readyInMs ?? null,
-      direction:
-        evaluation?.state === 'recommended'
-          ? 'out'
-          : evaluation?.scaleIn?.recommended
-            ? 'in'
-            : null,
+      // A scale-in recommendation exists only once its record is open.
+      direction: evaluation?.state === 'recommended' ? 'out' : scaleIn ? 'in' : null,
     };
   }
 
