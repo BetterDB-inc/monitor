@@ -719,7 +719,10 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     settings: ScaleRecommendationSettings,
     now: number,
   ): Promise<boolean> {
-    const pending = await this.followAll(clusterId, evaluation, settings, now);
+    // The verdicts need this minute to be complete: an incomplete one may hide a new
+    // primary. A settings re-evaluation is never at a collected minute, so it waits.
+    const judge = evaluation.latestCompleteAt === now;
+    const pending = await this.followAll(clusterId, evaluation, settings, now, judge);
     if (!pending) return false;
     // Read the settings again under the lock: a disable that landed during this tick
     // wins over the settings the tick started with.
@@ -767,6 +770,8 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     },
   ): Promise<boolean> {
     const open = await this.openOf(clusterId, direction);
+    // An evaluation older than the record's last write does not clear it for scale out.
+    if (open && rule.on && rule.superseded && now < open.updatedAt) return true;
     if (open && (!rule.on || rule.superseded)) {
       const reason = rule.on ? 'scale_out' : 'disabled';
       const { updated, events } = clearScaleRecommendation(open, now, reason);
@@ -1039,7 +1044,7 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     return this.retried(clusterId, async () => {
       const open = await this.openOf(clusterId);
       if (!open) throw new ScaleRecommendationNotOpen();
-      const record = { ...open, snooze: null, updatedAt: Date.now() };
+      const record = { ...open, snooze: null, updatedAt: Math.max(open.updatedAt, Date.now()) };
       if (!(await this.storage.updateScaleRecommendation(record))) return false;
       return { ...record, revision: record.revision + 1 };
     });

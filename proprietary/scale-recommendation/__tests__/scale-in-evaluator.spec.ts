@@ -681,6 +681,31 @@ describe('the lifetime of a scale-in recommendation', () => {
     });
   }
 
+  it('does not clear or follow the count from a minute older than the record', () => {
+    const record = { ...opened(), updatedAt: NOW + 2 * MINUTE };
+    const unsafe = advanceScaleRecommendation({
+      now: NOW + MINUTE,
+      evaluation: at(NOW + MINUTE, {
+        scaleIn: scaleIn({ recommended: false, blockers: ['load'] }),
+      }),
+      open: record,
+      hold: false,
+      newId,
+    });
+    expect(unsafe).toEqual({ created: null, updated: null, events: [] });
+    const grown = advanceScaleRecommendation({
+      now: NOW + MINUTE,
+      evaluation: at(NOW + MINUTE, {
+        currentShards: 6,
+        scaleIn: scaleIn({ recommended: false, blockers: ['recent_scale_out'] }),
+      }),
+      open: record,
+      hold: false,
+      newId,
+    });
+    expect(grown.updated).toBeNull();
+  });
+
   it('opens only from a minute that is itself complete', () => {
     const step = advanceScaleRecommendation({
       now: NOW,

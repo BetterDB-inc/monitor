@@ -664,4 +664,38 @@ describe('the clear clock and what may change a recommendation', () => {
     const later = recommended({ latestCompleteAt: at(2), currentShards: 4 });
     expect(holdScaleRecommendation(record, later, at(2)).updated?.status).toBe('acted_on');
   });
+
+  it('leaves the record unchanged for a complete minute older than its last write, so a later growth is still acted on', () => {
+    // A slow tick of one monitor finishes after another monitor wrote the record.
+    let record = open({ currentShards: 3, updatedAt: at(1) });
+    const older = recommended({ latestCompleteAt: NOW, currentShards: 4, targetShards: 6 });
+    const step = advanceScaleRecommendation({
+      now: NOW,
+      evaluation: older,
+      open: record,
+      hold: false,
+      newId,
+    });
+    expect(step.updated).toBeNull();
+    expect(step.events).toEqual([]);
+    if (step.updated) record = step.updated;
+    const later = advanceScaleRecommendation({
+      now: at(2),
+      evaluation: recommended({ latestCompleteAt: at(2), currentShards: 4 }),
+      open: record,
+      hold: false,
+      newId,
+    });
+    expect(later.updated?.status).toBe('acted_on');
+    expect(later.updated?.actedOn).toMatchObject({ shardsBefore: 3, shardsAfter: 4 });
+  });
+
+  it('never moves the time of the last write backward', () => {
+    const record = open({ updatedAt: at(5) });
+    expect(clearScaleRecommendation(record, NOW).updated.updatedAt).toBe(at(5));
+    expect(snoozeScaleRecommendation(record, 7, null, null, NOW).updatedAt).toBe(at(5));
+    expect(
+      holdScaleRecommendation(record, recommended({ currentShards: 4 }), NOW).updated,
+    ).toBeNull();
+  });
 });

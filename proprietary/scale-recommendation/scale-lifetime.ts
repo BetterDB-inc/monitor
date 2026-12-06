@@ -164,6 +164,9 @@ export function advanceScaleRecommendation(input: ScaleLifetimeInput): ScaleLife
     return { created: record, updated: null, events: [{ kind: 'opened', record }] };
   }
 
+  // A minute older than the record's last write (a slow tick, or another monitor) must
+  // not change it: a later growth of the shard count would then not be seen.
+  if (now < input.open.updatedAt) return { created: null, updated: null, events: [] };
   const record: ScaleRecommendation = structuredClone(input.open);
   const direction = record.direction;
   const read = readOf(evaluation, direction);
@@ -329,6 +332,7 @@ export function holdScaleRecommendation(
   evaluation: ScaleEvaluation,
   now: number,
 ): ScaleLifetimeStep {
+  if (now < open.updatedAt) return { created: null, updated: null, events: [] };
   const record: ScaleRecommendation = structuredClone(open);
   const step = shardCountStep(record, evaluation, now);
   if (step.actedOn) return step.actedOn;
@@ -351,7 +355,7 @@ export function clearScaleRecommendation(
     ...structuredClone(open),
     status: 'cleared',
     closedAt: now,
-    updatedAt: now,
+    updatedAt: Math.max(open.updatedAt, now),
     clearedReason: reason,
   };
   return { updated: record, events: open.snooze ? [] : [{ kind: 'cleared', record }] };
@@ -366,7 +370,7 @@ export function snoozeScaleRecommendation(
 ): ScaleRecommendation {
   return {
     ...structuredClone(open),
-    updatedAt: now,
+    updatedAt: Math.max(open.updatedAt, now),
     snooze: { at: now, until: now + days * DAY_MS, note, target: open.targetShards, by },
   };
 }
@@ -405,7 +409,7 @@ export function followActedOn(
     if (further(record.direction, evaluation.currentShards, follow.shardsBefore)) {
       follow.shardsAfter = evaluation.currentShards;
     }
-    record.updatedAt = now;
+    record.updatedAt = Math.max(record.updatedAt, now);
     changed = true;
   }
   const from = follow.stableSince + SCALE_SETTLE_MS;
@@ -437,7 +441,7 @@ function verdictOf(
   const actedOn = record.actedOn as NonNullable<ScaleRecommendation['actedOn']>;
   return {
     ...record,
-    updatedAt: now,
+    updatedAt: Math.max(record.updatedAt, now),
     actedOn: { ...actedOn, after, verdict, verdictAt: now, detail },
   };
 }

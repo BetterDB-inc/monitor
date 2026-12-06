@@ -268,6 +268,27 @@ describe('scale in scenarios', () => {
     expect((await evaluationOf(h)).scaleIn?.blockers).toContain('recent_scale_in');
   });
 
+  it('judges a removal only on a minute in which every primary answered', async () => {
+    const change = FOURTEEN_DAYS + HOUR;
+    // Acted on in the first minute with four primaries; the after window ends three hours
+    // after that minute.
+    const due = change + MINUTE + 3 * HOUR;
+    const total = 5 * 0.3;
+    const h = await scaleInHarness({
+      ...quiet(5),
+      shards: (t) => (t > change ? 4 : 5),
+      cpu: (_node, _t, count) => total / count,
+      memory: (_node, _t, count) => total / count,
+      down: (node, t) => node === 1 && t === due,
+    });
+    await h.runUntil(due);
+    const [waiting] = await recordsOf(h, 'in', ['acted_on']);
+    expect(waiting.actedOn?.verdict).toBe('pending');
+    await h.runUntil(due + MINUTE);
+    const [judged] = await recordsOf(h, 'in', ['acted_on']);
+    expect(judged.actedOn?.verdict).toBe('improved');
+  });
+
   it('clears an open scale-in recommendation within about 20 minutes of a lasting rise, and does not open it again', async () => {
     const rise = FOURTEEN_DAYS + HOUR;
     const h = await scaleInHarness({ ...quiet(5), cpu: (_node, t) => (t > rise ? 0.68 : 0.3) });
