@@ -628,4 +628,40 @@ describe('the clear clock and what may change a recommendation', () => {
     expect(result.latestMinuteMeasured).toBe(false);
     expect(evaluate(window2h(() => ({ cpuBusy: 0.3 }))).latestMinuteMeasured).toBe(true);
   });
+
+  it('does not open, raise or end a snooze when this minute is incomplete, even with a complete minute 60 seconds old', () => {
+    const lastMinute = recommended({ latestCompleteAt: at(-1), targetShards: 6 });
+    expect(
+      advanceScaleRecommendation({
+        now: NOW,
+        evaluation: lastMinute,
+        open: null,
+        hold: false,
+        newId,
+      }).created,
+    ).toBeNull();
+    const snoozed = open({ snooze: { at: 0, until: at(9_999), note: null, target: 5, by: null } });
+    const step = advanceScaleRecommendation({
+      now: NOW,
+      evaluation: lastMinute,
+      open: snoozed,
+      hold: false,
+      newId,
+    });
+    expect(step.events).toEqual([]);
+    expect(step.updated).toBeNull();
+  });
+
+  it('ignores a shard count observed before the record was last written', () => {
+    // Another monitor wrote the record after this observation was taken.
+    const record = open({ currentShards: 3, updatedAt: at(1) });
+    const older = recommended({ latestCompleteAt: NOW, currentShards: 4 });
+    expect(holdScaleRecommendation(record, older, NOW).updated).toBeNull();
+    expect(
+      advanceScaleRecommendation({ now: NOW, evaluation: older, open: record, hold: false, newId })
+        .updated?.status,
+    ).not.toBe('acted_on');
+    const later = recommended({ latestCompleteAt: at(2), currentShards: 4 });
+    expect(holdScaleRecommendation(record, later, at(2)).updated?.status).toBe('acted_on');
+  });
 });

@@ -165,6 +165,9 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
   private readonly unsupportedSaved = new Map<string, ScaleNotSupportedReason>();
   // When the current run of held minutes of a cluster started.
   private readonly holdingSince = new Map<string, number>();
+  // The latest minute an evaluation decided a hold for, per cluster. An evaluation that
+  // started earlier and finishes later (a settings change) must not move the hold.
+  private readonly holdDecidedAt = new Map<string, number>();
   // The hours of the last 14 days, for scale in, read once and then an hour at a time.
   // `through` is the end of the last hour read.
   private readonly scaleInHours = new Map<string, { through: number; hours: ScaleLoadHour[] }>();
@@ -254,6 +257,7 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
       this.totals,
       this.unsupportedSaved,
       this.holdingSince,
+      this.holdDecidedAt,
       this.scaleInHours,
     ]) {
       for (const clusterId of cache.keys()) {
@@ -416,13 +420,25 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     });
     const totals = settings.forecastDays === null ? [] : await this.totalsOf(clusterId, now);
     const input = { clusterId, now, settings, samples, totals, slotMoves: NO_SLOT_MOVES };
+    // False when a later evaluation already decided the hold of this cluster.
+    const current = () => {
+      const decided = this.holdDecidedAt.get(clusterId);
+      if (decided !== undefined && now < decided) return false;
+      this.holdDecidedAt.set(clusterId, now);
+      return true;
+    };
     const hold = () => {
+      const evaluation = evaluateWith({
+        ...input,
+        slotStats: { state: 'off', pinned: new Map() },
+      });
+      if (!current()) return { evaluation, held: true };
       const since = this.holdingSince.get(clusterId) ?? now;
       this.holdingSince.set(clusterId, since);
-      return {
-        evaluation: evaluateWith({ ...input, slotStats: { state: 'off', pinned: new Map() } }),
-        held: now - since < SCALE_HOLD_MAX_MS,
-      };
+      return { evaluation, held: now - since < SCALE_HOLD_MAX_MS };
+    };
+    const endHold = () => {
+      if (current()) this.holdingSince.delete(clusterId);
     };
     if (observation.missing) return hold();
     let policy = DEFAULT_REBALANCE_POLICY;
@@ -442,10 +458,10 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     if (first.cpu.viaMaxOnly && !first.keyLevel) {
       const slotMoves = await this.slotMovesOf(clusterId, observation, policy);
       if (!slotMoves) return hold();
-      this.holdingSince.delete(clusterId);
+      endHold();
       return { evaluation: evaluateWith({ ...withSlotStats, slotMoves }), held: false };
     }
-    this.holdingSince.delete(clusterId);
+    endHold();
     return { evaluation: first, held: false };
   }
 
@@ -665,12 +681,13 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     evaluation: ScaleEvaluation,
     settings: ScaleRecommendationSettings,
     now: number,
+    judge = true,
   ): Promise<Record<ScaleDirection, ScaleRecommendation | null> | false> {
     const pending: Record<ScaleDirection, ScaleRecommendation | null> = { out: null, in: null };
     for (const direction of SCALE_DIRECTIONS) {
       const record = await this.pendingOf(clusterId, direction);
       if (!record) continue;
-      const followed = await this.follow(clusterId, record, evaluation, settings, now);
+      const followed = await this.follow(clusterId, record, evaluation, settings, now, judge);
       if (!followed.written) return false;
       pending[direction] = followed.pending;
     }
@@ -772,7 +789,10 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     settings: ScaleRecommendationSettings,
     now: number,
   ): Promise<boolean> {
-    if (!(await this.followAll(clusterId, evaluation, settings, now))) return false;
+    // A minute with a primary missing may hide a new primary, so the topology it shows
+    // may be old: the verdicts wait for a complete minute.
+    const judge = evaluation.latestCompleteAt === now;
+    if (!(await this.followAll(clusterId, evaluation, settings, now, judge))) return false;
     for (const direction of SCALE_DIRECTIONS) {
       const open = await this.openOf(clusterId, direction);
       if (!open) continue;
@@ -791,10 +811,11 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     evaluation: ScaleEvaluation,
     settings: ScaleRecommendationSettings,
     now: number,
+    judge = true,
   ): Promise<{ pending: ScaleRecommendation | null; written: boolean }> {
     const step = followActedOn(pending, evaluation, settings.windowMinutes, now);
     let record = step.record;
-    if (step.due) {
+    if (step.due && judge) {
       const samples = await this.storage.getClusterNodeLoadSamples({
         clusterId,
         from: step.due.from,

@@ -649,6 +649,31 @@ describe('the lifetime of a scale-in recommendation', () => {
     });
   }
 
+  it('opens only from a minute that is itself complete', () => {
+    const step = advanceScaleRecommendation({
+      now: NOW,
+      evaluation: at(NOW - MINUTE),
+      open: null,
+      hold: false,
+      newId,
+      direction: 'in',
+    });
+    expect(step.created).toBeNull();
+  });
+
+  it('does not take a lower count observed before the record was last written', () => {
+    const record = { ...opened(), updatedAt: NOW + 2 * MINUTE };
+    const step = advanceScaleRecommendation({
+      now: NOW + MINUTE,
+      evaluation: at(NOW + MINUTE, { currentShards: 4 }),
+      open: record,
+      hold: false,
+      newId,
+    });
+    expect(step.updated?.status ?? 'open').toBe('open');
+    expect(step.events).toEqual([]);
+  });
+
   it('is acted on when the shard count goes down', () => {
     const step = droppedTo(4);
     expect(step.updated?.status).toBe('acted_on');

@@ -19,8 +19,7 @@ const DAY_MS = 24 * HOUR_MS;
 export const SCALE_SETTLE_MS = HOUR_MS;
 // Two measured minutes further apart than this have unmeasured time between them,
 // which does not count toward the clear clock. Ticks run once a minute, so only
-// consecutive ticks are credited. Opening a recommendation, raising its target and
-// ending its snooze also need a complete minute no older than this.
+// consecutive ticks are credited.
 export const QUIET_GAP_MS = 90_000;
 // An acted-on recommendation whose after window never comes is judged inconclusive.
 export const SCALE_JUDGE_DEADLINE_MS = 7 * DAY_MS;
@@ -151,9 +150,9 @@ const usesMemory = (record: Pick<ScaleRecommendation, 'rules'>) =>
  */
 export function advanceScaleRecommendation(input: ScaleLifetimeInput): ScaleLifetimeStep {
   const { now, evaluation } = input;
-  // A window whose latest complete minute is old must not open, raise or end a snooze.
-  const fresh =
-    evaluation.latestCompleteAt !== null && now - evaluation.latestCompleteAt <= QUIET_GAP_MS;
+  // Opening, raising the target and ending a snooze need this minute itself to be
+  // complete, not an earlier complete minute.
+  const fresh = evaluation.latestCompleteAt === now;
   if (!input.open) {
     const direction = input.direction ?? 'out';
     const read = readOf(evaluation, direction);
@@ -268,7 +267,9 @@ function shardCountStep(
     changed = true;
   }
   const shards = evaluation.currentShards;
-  const readable = evaluation.state !== 'not_supported' && shards > 0;
+  // An observation taken before the record was last written, by another monitor or a
+  // later tick, is older than the shard count the record holds.
+  const readable = evaluation.state !== 'not_supported' && shards > 0 && now >= record.updatedAt;
   if (readable && further(record.direction, shards, record.currentShards)) {
     record.status = 'acted_on';
     record.closedAt = now;
