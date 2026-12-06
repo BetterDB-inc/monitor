@@ -1,0 +1,541 @@
+import {
+  DEFAULT_SCALE_RECOMMENDATION_SETTINGS,
+  parseScaleRecommendationSettings,
+  storedScaleRecommendationSettings,
+  type ClusterNodeLoadSample,
+  type ScaleEvaluation,
+  type ScaleInRead,
+  type ScaleLoadHour,
+  type ScalePrimaryRead,
+  type ScaleRecommendation,
+} from '@betterdb/shared';
+import { notSupportedEvaluation } from '../scale-evaluator';
+import {
+  evaluateScaleIn,
+  scaleLoadHoursOf,
+  withScaleIn,
+  type ScaleInInput,
+} from '../scale-in-evaluator';
+import {
+  advanceScaleRecommendation,
+  followActedOn,
+  judgeActedOn,
+  snoozeScaleRecommendation,
+} from '../scale-lifetime';
+import { scaleInFloorOf } from '../scale-recommendation.service';
+
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+const END = 1_000 * HOUR;
+const NOW = END + 30 * MINUTE;
+const settings = { ...DEFAULT_SCALE_RECOMMENDATION_SETTINGS, scaleIn: true };
+
+// 14 days of full hours ending at END, every one at 30% CPU and memory on average and
+// 35% on the busiest primary, on 5 shards.
+function hours(over: (hour: ScaleLoadHour, index: number) => Partial<ScaleLoadHour> = () => ({})) {
+  return Array.from({ length: 14 * 24 }, (_, index) => {
+    const hour: ScaleLoadHour = {
+      from: END - 14 * DAY + index * HOUR,
+      minutes: 60,
+      cpuMinutes: 60,
+      memoryMinutes: 60,
+      cpuAvg: 0.3,
+      cpuMax: 0.35,
+      memoryAvg: 0.3,
+      memoryMax: 0.35,
+      shardsFirst: 5,
+      shardsLast: 5,
+      shardsRose: false,
+    };
+    return { ...hour, ...over(hour, index) };
+  });
+}
+
+const primary = (node: number, over: Partial<ScalePrimaryRead> = {}): ScalePrimaryRead => ({
+  nodeId: `n${node}`,
+  shardId: `n${node}`,
+  address: `10.0.0.${node + 1}:6379`,
+  cpuBusy: 0.3,
+  cpuSource: 'main_thread',
+  memoryShare: 0.3,
+  usedMemory: 300,
+  maxmemory: 1000,
+  maxmemoryPolicy: 'noeviction',
+  ioThreadsActive: false,
+  ...over,
+});
+
+function evaluation(over: Partial<ScaleEvaluation> = {}): ScaleEvaluation {
+  const base = notSupportedEvaluation('c', NOW, 'no_primaries');
+  return {
+    ...base,
+    state: 'ok',
+    reason: null,
+    coverage: 1,
+    currentShards: 5,
+    cpu: { ...base.cpu, ran: true, avg: 0.3, max: 0.35, coveredMinutes: 120 },
+    primaries: [0, 1, 2, 3, 4].map((node) => primary(node)),
+    topology: 'n0:1,n1:1,n2:1,n3:1,n4:1',
+    latestCompleteAt: NOW,
+    latestMinuteMeasured: true,
+    ...over,
+  };
+}
+
+const input = (over: Partial<ScaleInInput> = {}): ScaleInInput => ({
+  hours: hours(),
+  end: END,
+  floor: 3,
+  memoryStorage: false,
+  lastIncreaseAt: null,
+  scaleOutActive: false,
+  ...over,
+});
+
+const read = (over: Partial<ScaleInInput> = {}, of: Partial<ScaleEvaluation> = {}) =>
+  evaluateScaleIn(input(over), evaluation(of), settings);
+
+describe('evaluateScaleIn', () => {
+  it('recommends one shard fewer when every rule holds', () => {
+    const result = read();
+    expect(result).toMatchObject({
+      recommended: true,
+      blockers: [],
+      targetShards: 4,
+      floor: 3,
+      coverage: 1,
+      readyInMs: null,
+      daysWithoutData: 0,
+      lastIncreaseAt: null,
+      memoryFit: {
+        nodeId: 'n0',
+        usedMemory: 300,
+        freeOnRest: 2800,
+        needed: 450,
+        fits: true,
+      },
+    });
+    expect(result.cpu.avg).toBeCloseTo(0.3, 10);
+    expect(result.cpu.max).toBeCloseTo(0.35, 10);
+    expect(result.cpu.coveredMinutes).toBe(14 * 24 * 60);
+    expect(result.projection?.cpuAvgAfter).toBeCloseTo(0.375, 10);
+    expect(result.projection?.memoryAvgAfter).toBeCloseTo(0.375, 10);
+  });
+
+  it('needs 80% of the 14 days covered, and says how long is left', () => {
+    const short = read({ hours: hours().slice(-10 * 24) });
+    expect(short.blockers).toEqual(['history']);
+    expect(short.coverage).toBeCloseTo(10 / 14, 10);
+    // 80% of 14 days is 16,128 minutes; 14,400 are covered.
+    expect(short.readyInMs).toBe(1_728 * MINUTE);
+    // Every sixth hour missing: 83% covered, with data on each day.
+    expect(read({ hours: hours().filter((_hour, index) => index % 6 !== 0) }).blockers).toEqual([]);
+  });
+
+  it('needs data on each of the 14 days', () => {
+    const gap = read({
+      hours: hours().filter((hour) => hour.from < END - 10 * DAY || hour.from >= END - 9 * DAY),
+    });
+    expect(gap.coverage).toBeGreaterThan(0.9);
+    expect(gap.daysWithoutData).toBe(1);
+    expect(gap.blockers).toEqual(['history']);
+  });
+
+  it('cannot be evaluated on memory storage', () => {
+    const result = read({ memoryStorage: true, hours: [] });
+    expect(result.recommended).toBe(false);
+    expect(result.blockers).toEqual(['memory_storage']);
+    expect(result.readyInMs).toBeNull();
+  });
+
+  it('needs the CPU rule to be readable now and over the 14 days', () => {
+    const base = evaluation();
+    expect(
+      read({}, { cpu: { ...base.cpu, ran: false, notRunReason: 'io_threads' } }).blockers,
+    ).toEqual(['cpu_unreadable']);
+    const fewCpu = read({
+      hours: hours((_hour, index) =>
+        index < 4 * 24 ? { cpuMinutes: 0, cpuAvg: null, cpuMax: null } : {},
+      ),
+    });
+    expect(fewCpu.blockers).toEqual(['cpu_unreadable']);
+  });
+
+  it('offers nothing on a cluster with an eviction policy', () => {
+    const result = read(
+      {},
+      {
+        primaries: [0, 1, 2, 3, 4].map((node) =>
+          primary(node, { maxmemoryPolicy: node === 2 ? 'allkeys-lru' : 'noeviction' }),
+        ),
+      },
+    );
+    expect(result.blockers).toEqual(['eviction_policy']);
+  });
+
+  it('needs maxmemory on every primary', () => {
+    const result = read(
+      {},
+      {
+        primaries: [0, 1, 2, 3, 4].map((node) =>
+          primary(node, node === 4 ? { maxmemory: 0, memoryShare: null } : {}),
+        ),
+      },
+    );
+    expect(result.blockers).toEqual(['no_maxmemory']);
+    expect(result.memoryFit).toBeNull();
+  });
+
+  it.each([
+    ['CPU average', { cpuAvg: 0.41 }],
+    ['CPU busiest primary', { cpuMax: 0.61 }],
+    ['memory average', { memoryAvg: 0.41 }],
+    ['memory busiest primary', { memoryMax: 0.61 }],
+  ])('blocks on one hour over the %s line', (_name, busy) => {
+    const result = read({ hours: hours((_hour, index) => (index === 200 ? busy : {})) });
+    expect(result.blockers).toContain('load');
+  });
+
+  it('allows an hour exactly on the 40% and 60% lines, which the projection then blocks', () => {
+    const result = read({
+      hours: hours((_hour, index) =>
+        index === 200 ? { cpuAvg: 0.39, cpuMax: 0.6, memoryAvg: 0.4, memoryMax: 0.6 } : {},
+      ),
+    });
+    // 40% over 5 shards is 50% over 4.
+    expect(result.blockers).toEqual(['projection']);
+    expect(result.memory.busiestHour).toEqual({
+      from: END - 14 * DAY + 200 * HOUR,
+      avg: 0.4,
+      max: 0.6,
+    });
+    expect(result.cpu.peakMax).toBe(0.6);
+  });
+
+  it('keeps the shard count at its floor', () => {
+    expect(read({}, { currentShards: 3 }).blockers).toEqual(['floor']);
+    expect(read({}, { currentShards: 4 }).blockers).toEqual([]);
+    expect(read({ floor: 1 }, { currentShards: 2 }).blockers).not.toContain('floor');
+  });
+
+  it('takes one on ElastiCache and MemoryDB and three elsewhere as the floor', () => {
+    expect(scaleInFloorOf('clustercfg.orders.abc123.use1.cache.amazonaws.com')).toBe(1);
+    expect(scaleInFloorOf('clustercfg.orders.abc123.memorydb.us-east-1.amazonaws.com')).toBe(1);
+    expect(scaleInFloorOf('orders.abc.internal.memorystore.googleapis.com')).toBe(3);
+    expect(scaleInFloorOf('10.0.0.1')).toBe(3);
+  });
+
+  it('offers nothing within 14 days of a shard count increase', () => {
+    const rose = read({
+      hours: hours((_hour, index) => (index === 100 ? { shardsFirst: 4, shardsRose: true } : {})),
+    });
+    expect(rose.blockers).toEqual(['recent_scale_out']);
+    expect(rose.lastIncreaseAt).toBe(END - 14 * DAY + 100 * HOUR);
+    const between = read({
+      hours: hours((_hour, index) => (index < 100 ? { shardsFirst: 4, shardsLast: 4 } : {})),
+    });
+    expect(between.lastIncreaseAt).toBe(END - 14 * DAY + 100 * HOUR);
+    expect(read({}, { currentShards: 6 }).blockers).toContain('recent_scale_out');
+    expect(read({ lastIncreaseAt: END - 3 * DAY }).blockers).toEqual(['recent_scale_out']);
+    expect(read({ lastIncreaseAt: END - 15 * DAY }).blockers).toEqual([]);
+  });
+
+  it('gives way to scale out', () => {
+    expect(read({}, { state: 'recommended', targetShards: 6 }).blockers).toContain('scale_out');
+    expect(read({ scaleOutActive: true }).blockers).toEqual(['scale_out']);
+  });
+
+  it('needs the busiest hour, spread over one shard fewer, to stay under the target', () => {
+    // 40% over 5 shards is 50% over 4: not under the 50% target.
+    const atTarget = read({
+      hours: hours((_hour, index) => (index === 10 ? { cpuAvg: 0.4 } : {})),
+    });
+    expect(atTarget.projection?.cpuAvgAfter).toBeCloseTo(0.5, 10);
+    expect(atTarget.blockers).toEqual(['projection']);
+    const under = read({
+      hours: hours((_hour, index) => (index === 10 ? { memoryAvg: 0.39 } : {})),
+    });
+    expect(under.blockers).toEqual([]);
+  });
+
+  it('needs the data of the fullest primary to fit on the rest with 1.5 times headroom', () => {
+    const primaries = (used: number) => [
+      primary(0, { usedMemory: used, maxmemory: 10_000 }),
+      ...[1, 2, 3, 4].map((node) => primary(node, { usedMemory: 250, maxmemory: 1000 })),
+    ];
+    // 3,000 free on the rest is 1.5 times 2,000, and not 1.5 times 2,001.
+    expect(read({}, { primaries: primaries(2_000) }).blockers).toEqual([]);
+    const tight = read({}, { primaries: primaries(2_001) });
+    expect(tight.blockers).toEqual(['memory_fit']);
+    expect(tight.memoryFit).toMatchObject({ nodeId: 'n0', freeOnRest: 3_000, fits: false });
+  });
+
+  it('lists every rule that does not hold', () => {
+    const result = read({ scaleOutActive: true, lastIncreaseAt: END - DAY }, { currentShards: 3 });
+    expect(result.blockers).toEqual(['floor', 'recent_scale_out', 'scale_out']);
+  });
+});
+
+describe('scaleLoadHoursOf', () => {
+  const sample = (node: number, timestamp: number, over: Partial<ClusterNodeLoadSample> = {}) => ({
+    clusterId: 'c',
+    nodeId: `n${node}`,
+    shardId: `n${node}`,
+    address: `10.0.0.${node + 1}:6379`,
+    timestamp,
+    primaryCount: 2,
+    cpuBusy: node === 0 ? 0.2 : 0.4,
+    cpuSource: 'main_thread' as const,
+    usedMemory: node === 0 ? 100 : 300,
+    maxmemory: 1000,
+    maxmemoryPolicy: 'noeviction',
+    evictedPerSec: 0,
+    opsPerSec: 1,
+    connectedClients: 1,
+    ioThreadsActive: false,
+    eventLoopBusy: null,
+    slotCpuUsecPerSec: null,
+    slotCount: 8192,
+    ...over,
+  });
+
+  it('sums complete minutes into hours, and skips minutes with a primary missing', () => {
+    const rows = [
+      sample(0, END + MINUTE),
+      sample(1, END + MINUTE),
+      sample(0, END + 2 * MINUTE),
+      sample(0, END + HOUR + MINUTE, { primaryCount: 3 }),
+      sample(1, END + HOUR + MINUTE, { primaryCount: 3 }),
+      sample(2, END + HOUR + MINUTE, { primaryCount: 3 }),
+    ];
+    const [first, second] = scaleLoadHoursOf(rows);
+    expect(first).toMatchObject({ from: END, minutes: 1, shardsFirst: 2, shardsLast: 2 });
+    expect(first.cpuAvg).toBeCloseTo(0.3, 10);
+    expect(first.cpuMax).toBeCloseTo(0.4, 10);
+    expect(first.memoryAvg).toBeCloseTo(0.2, 10);
+    expect(first.memoryMax).toBeCloseTo(0.3, 10);
+    expect(second).toMatchObject({ from: END + HOUR, minutes: 1, shardsFirst: 3 });
+  });
+
+  it('notes a shard count that grew within the hour', () => {
+    const [hour] = scaleLoadHoursOf([
+      sample(0, END + MINUTE),
+      sample(1, END + MINUTE),
+      ...[0, 1, 2].map((node) => sample(node, END + 2 * MINUTE, { primaryCount: 3 })),
+    ]);
+    expect(hour).toMatchObject({ minutes: 2, shardsFirst: 2, shardsLast: 3, shardsRose: true });
+  });
+});
+
+describe('withScaleIn', () => {
+  it('reads scale in only when its setting is on and the cluster is supported', () => {
+    expect(withScaleIn(evaluation(), null, settings).scaleIn).toBeNull();
+    expect(
+      withScaleIn(notSupportedEvaluation('c', NOW, 'not_cluster'), input(), settings).scaleIn,
+    ).toBeNull();
+    expect(withScaleIn(evaluation(), input(), settings).scaleIn?.recommended).toBe(true);
+  });
+});
+
+describe('the scale-in setting', () => {
+  it('is off by default, and saved as a boolean', () => {
+    expect(DEFAULT_SCALE_RECOMMENDATION_SETTINGS.scaleIn).toBe(false);
+    expect(parseScaleRecommendationSettings(settings)).toEqual({ settings });
+    expect(
+      'errors' in
+        parseScaleRecommendationSettings({
+          ...DEFAULT_SCALE_RECOMMENDATION_SETTINGS,
+          scaleIn: 'yes',
+        }),
+    ).toBe(true);
+    const { scaleIn: _left, ...missing } = DEFAULT_SCALE_RECOMMENDATION_SETTINGS;
+    expect(parseScaleRecommendationSettings(missing)).toEqual({
+      errors: [expect.stringMatching(/^scaleIn:/)],
+    });
+  });
+
+  it('reads as off from settings stored without it', () => {
+    const { scaleIn: _left, ...stored } = settings;
+    expect(storedScaleRecommendationSettings(stored).scaleIn).toBe(false);
+    expect(storedScaleRecommendationSettings({ ...stored, scaleIn: true }).scaleIn).toBe(true);
+  });
+});
+
+describe('the lifetime of a scale-in recommendation', () => {
+  const newId = () => 'rec-in';
+  const scaleIn = (over: Partial<ScaleInRead> = {}): ScaleInRead => ({
+    ...read(),
+    ...over,
+  });
+  const at = (now: number, over: Partial<ScaleEvaluation> = {}) =>
+    evaluation({ latestCompleteAt: now, scaleIn: scaleIn(), ...over });
+
+  function opened(): ScaleRecommendation {
+    return advanceScaleRecommendation({
+      now: NOW,
+      evaluation: at(NOW),
+      open: null,
+      hold: false,
+      newId,
+      direction: 'in',
+    }).created as ScaleRecommendation;
+  }
+
+  it('opens in direction in with one shard fewer, and not while held', () => {
+    const record = opened();
+    expect(record).toMatchObject({
+      id: 'rec-in',
+      direction: 'in',
+      status: 'open',
+      currentShards: 5,
+      targetShards: 4,
+      uncappedTarget: 4,
+      highestTarget: 4,
+      rules: ['cpu', 'memory'],
+    });
+    expect(record.evidence.scaleIn?.recommended).toBe(true);
+    expect(
+      advanceScaleRecommendation({
+        now: NOW,
+        evaluation: at(NOW),
+        open: null,
+        hold: true,
+        newId,
+        direction: 'in',
+      }).created,
+    ).toBeNull();
+    // The scale-out state does not open a scale-in record.
+    expect(
+      advanceScaleRecommendation({
+        now: NOW,
+        evaluation: at(NOW, { scaleIn: scaleIn({ recommended: false, blockers: ['load'] }) }),
+        open: null,
+        hold: false,
+        newId,
+        direction: 'in',
+      }).created,
+    ).toBeNull();
+  });
+
+  it('clears after 24 measured hours in which one shard fewer is not recommended', () => {
+    let record = opened();
+    const notNow = scaleIn({ recommended: false, blockers: ['load'] });
+    // The scale-out evaluation sees minutes over its line; they do not keep a scale-in
+    // record open.
+    let events: string[] = [];
+    for (let minute = 1; minute <= 24 * 60 + 1; minute++) {
+      const now = NOW + minute * MINUTE;
+      const step = advanceScaleRecommendation({
+        now,
+        evaluation: at(now, { scaleIn: notNow, latestMinuteOver: true }),
+        open: record,
+        hold: false,
+        newId,
+      });
+      record = step.updated ?? record;
+      events = step.events.map((event) => event.kind);
+      if (record.status !== 'open') break;
+    }
+    expect(record.status).toBe('cleared');
+    expect(events).toEqual(['cleared']);
+  });
+
+  it('restarts the clear clock on a minute in which it is recommended again', () => {
+    const record = { ...opened(), quietMs: 23 * HOUR, quietCountedAt: NOW };
+    const step = advanceScaleRecommendation({
+      now: NOW + MINUTE,
+      evaluation: at(NOW + MINUTE),
+      open: record,
+      hold: false,
+      newId,
+    });
+    expect(step.updated).toMatchObject({ status: 'open', quietMs: 0 });
+  });
+
+  it('keeps a snooze of 7 or 30 days, and sends nothing while snoozed', () => {
+    for (const days of [7, 30] as const) {
+      const snoozed = snoozeScaleRecommendation(opened(), days, 'after the sale', null, NOW);
+      expect(snoozed.snooze).toMatchObject({ until: NOW + days * DAY, target: 4 });
+      const step = advanceScaleRecommendation({
+        now: NOW + MINUTE,
+        evaluation: at(NOW + MINUTE),
+        open: snoozed,
+        hold: false,
+        newId,
+      });
+      expect(step.updated?.snooze?.until).toBe(NOW + days * DAY);
+      expect(step.events).toEqual([]);
+    }
+  });
+
+  function droppedTo(count: number, over: Partial<ScaleEvaluation> = {}) {
+    return advanceScaleRecommendation({
+      now: NOW + MINUTE,
+      evaluation: at(NOW + MINUTE, {
+        ...over,
+        currentShards: count,
+        topology: 'n0:1,n1:1,n2:1,n3:1',
+        cpu: { ...evaluation().cpu, avg: 0.375 },
+      }),
+      open: opened(),
+      hold: false,
+      newId,
+    });
+  }
+
+  it('is acted on when the shard count goes down', () => {
+    const step = droppedTo(4);
+    expect(step.updated?.status).toBe('acted_on');
+    expect(step.updated?.actedOn).toMatchObject({
+      shardsBefore: 5,
+      shardsAfter: 4,
+      verdict: 'pending',
+      before: { cpuAvg: 0.3 },
+    });
+    expect(step.events.map((event) => event.kind)).toEqual(['acted_on']);
+  });
+
+  it('is not acted on when the shard count goes up, and keeps one shard fewer than now', () => {
+    const step = droppedTo(6, {
+      scaleIn: scaleIn({ recommended: false, blockers: ['recent_scale_out'], targetShards: 5 }),
+    });
+    expect(step.updated).toMatchObject({ status: 'open', currentShards: 6, targetShards: 5 });
+  });
+
+  it('judges improved while the load stays under the scale-out lines, worse when a rule fires', () => {
+    const acted = droppedTo(4).updated as ScaleRecommendation;
+    const due = followActedOn(
+      acted,
+      at(NOW + 4 * HOUR, { currentShards: 4, topology: 'n0:1,n1:1,n2:1,n3:1' }),
+      120,
+      NOW + 4 * HOUR,
+    );
+    expect(due.due).not.toBeNull();
+    const window = due.due as { from: number; to: number };
+    const memory = { ...evaluation().memory, applies: true, avg: 0.375, coveredMinutes: 120 };
+    const after = evaluation({ cpu: { ...evaluation().cpu, avg: 0.375 }, memory });
+    expect(judgeActedOn(due.record, after, window, NOW + 4 * HOUR).actedOn).toMatchObject({
+      verdict: 'improved',
+      detail: expect.stringContaining('The load stays under the scale-out lines.'),
+    });
+    const fired = evaluation({ cpu: { ...evaluation().cpu, avg: 0.72, fired: true }, memory });
+    expect(judgeActedOn(due.record, fired, window, NOW + 4 * HOUR).actedOn?.verdict).toBe('worse');
+    const unread = evaluation({ cpu: { ...evaluation().cpu, avg: 0.375 } });
+    expect(judgeActedOn(due.record, unread, window, NOW + 4 * HOUR).actedOn).toMatchObject({
+      verdict: 'inconclusive',
+      detail: 'The memory rule could not be read in the two hours after the change.',
+    });
+  });
+
+  it('follows a count that keeps going down as the count after', () => {
+    const acted = droppedTo(4).updated as ScaleRecommendation;
+    const step = followActedOn(
+      acted,
+      at(NOW + 2 * MINUTE, { currentShards: 3, topology: 'n0:1,n1:1,n2:1' }),
+      120,
+      NOW + 2 * MINUTE,
+    );
+    expect(step.record.actedOn).toMatchObject({ shardsAfter: 3, stableSince: NOW + 2 * MINUTE });
+  });
+});

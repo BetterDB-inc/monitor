@@ -10,7 +10,7 @@ The **Outcomes** page lists every change BetterDB made to a database and whether
 - slot moves made by slot placement (see [Anomaly Detection](anomaly-detection.md#placement-modes))
 - cache proposals that were applied or failed to apply
 - bulk delete runs
-- shard count changes that a [scaling recommendation](scaling-recommendation) asked for and that were made outside BetterDB
+- shard count changes that a [scaling recommendation](scaling-recommendation) asked for and that were made outside BetterDB, in either direction
 
 The page stores nothing of its own. It reads the history each feature already keeps, each time it is opened.
 
@@ -46,6 +46,8 @@ Members see who approved a change by user ID only. Admins also see email address
 **Bulk deletes.** A run is not measured. The result shows the keys deleted out of the keys matched. A cancelled or failed run is failed.
 
 **Shard count changes.** When the number of slot-owning primaries grows while a scaling recommendation is open, BetterDB measures the cluster average of the rule that fired (CPU, or memory) for two hours once the slots have stayed put for an hour. The result shows the average before, the projected average (`before × shards before / shards after`) and the average measured. No rule firing in that window is improved, a rule still firing is no change, a higher average is worse, and a window that could not be covered, or a shard count that did not settle within 7 days, is inconclusive. See [After the change](scaling-recommendation.md#after-the-change).
+
+When the number of slot-owning primaries drops while a recommendation to remove a shard is open, BetterDB measures the same window. The load is meant to rise, so the verdict reads differently: a window in which no scale-out rule fires is improved, one in which a scale-out rule fires is worse, and a window that could not be covered, or in which CPU or memory could not be read, is inconclusive. See [Scale in](scaling-recommendation.md#scale-in).
 
 ## Licence
 

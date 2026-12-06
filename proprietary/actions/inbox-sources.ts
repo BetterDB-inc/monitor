@@ -1,7 +1,7 @@
 import {
   PLACEMENT_OPEN_STATES,
-  scaleOutTitle,
   scaleRecommendationPath,
+  scaleTitle,
   type InboxItem,
   type PlacementAction,
   type ScaleRecommendation,
@@ -70,15 +70,19 @@ export function scaleRecommendationInboxItem(
 ): InboxItem | null {
   if (record.status === 'open' && record.snooze && record.snooze.until > now) return null;
   const rules = record.rules.map((rule) => SCALE_RULE_TEXT[rule]).join(' and ');
+  const why =
+    record.direction === 'in'
+      ? 'CPU and memory stayed low on each of the last 14 days.'
+      : `Recommended on ${rules}.`;
   return {
     id: `scale_recommendation:${record.id}`,
     source: 'scale_recommendation',
     sourceId: record.id,
     connectionId: record.clusterId,
-    kind: 'scale_out',
+    kind: record.direction === 'in' ? 'scale_in' : 'scale_out',
     kindLabel: 'Scaling recommendation',
-    title: scaleOutTitle(record.currentShards, record.targetShards),
-    reason: `Recommended on ${rules}. BetterDB does not change the shard count; see the cluster page for the evidence.`,
+    title: scaleTitle(record.direction, record.currentShards, record.targetShards),
+    reason: `${why} BetterDB does not change the shard count; see the cluster page for the evidence.`,
     state: record.status,
     open: record.status === 'open',
     createdAt: record.openedAt,

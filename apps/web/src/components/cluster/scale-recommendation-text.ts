@@ -1,8 +1,15 @@
 import {
+  SCALE_IN_AVG_PERCENT,
+  SCALE_IN_HISTORY_DAYS,
+  SCALE_IN_MAX_PERCENT,
+  SCALE_IN_MEMORY_HEADROOM,
   SCALE_NOT_SUPPORTED_TEXT,
   SCALE_RULE_LABELS,
   scaleOutTitle,
+  scaleTitle,
   type ScaleEvaluation,
+  type ScaleInBlocker,
+  type ScaleInRead,
   type ScaleNote,
   type ScaleRecommendation,
   type ScaleRecommendationCommunityView,
@@ -91,9 +98,14 @@ export function outcomeSentence(record: ScaleRecommendation): string | null {
   const actedOn = record.actedOn;
   if (!actedOn) return null;
   const change = `The shard count went from ${actedOn.shardsBefore} to ${actedOn.shardsAfter}.`;
+  if (actedOn.verdict === 'pending') {
+    return `${change} BetterDB measures the load for two hours once the slots have stayed put for an hour.`;
+  }
+  // The scale-in detail says in its own words whether the load stays under the lines.
+  if (record.direction === 'in') {
+    return `${change} ${actedOn.detail ?? 'The load after the change could not be measured.'}`;
+  }
   switch (actedOn.verdict) {
-    case 'pending':
-      return `${change} BetterDB measures the load for two hours once the slots have stayed put for an hour.`;
     case 'improved':
       return `${change} No rule fires since. ${actedOn.detail ?? ''}`.trim();
     case 'no_change':
@@ -106,9 +118,67 @@ export function outcomeSentence(record: ScaleRecommendation): string | null {
 }
 
 export function historyLine(record: ScaleRecommendation): string {
-  const title = scaleOutTitle(record.actedOn?.shardsBefore ?? record.currentShards, record.targetShards);
+  const title = scaleTitle(record.direction, record.actedOn?.shardsBefore ?? record.currentShards, record.targetShards);
   const opened = new Date(record.openedAt).toLocaleString();
   if (record.status === 'open') return `${opened}: ${title}. Open.`;
   if (record.status === 'cleared') return `${opened}: ${title}. Cleared.`;
   return `${opened}: ${title}. Acted on: ${record.actedOn?.verdict.replace('_', ' ') ?? 'pending'}.`;
+}
+
+const hoursText = (ms: number) => {
+  const hours = Math.ceil(ms / 3_600_000);
+  return hours >= 48 ? `${Math.ceil(hours / 24)} days` : `${hours} hours`;
+};
+
+/** Why one shard fewer is not offered, one sentence per rule that does not hold. */
+export function scaleInBlockerText(
+  blocker: ScaleInBlocker,
+  read: ScaleInRead,
+  targetPercent: number,
+): string {
+  switch (blocker) {
+    case 'memory_storage':
+      return `Scale in needs ${SCALE_IN_HISTORY_DAYS} days of samples. With STORAGE_TYPE=memory BetterDB keeps 7 days, so scale in cannot be evaluated here. Use SQLite or PostgreSQL storage.`;
+    case 'history':
+      return read.readyInMs !== null
+        ? `Not enough history yet: scale in needs ${SCALE_IN_HISTORY_DAYS} days with 80% of the minutes covered. About ${hoursText(read.readyInMs)} to go.`
+        : `Not enough history yet: scale in needs data on each of the last ${SCALE_IN_HISTORY_DAYS} days.`;
+    case 'cpu_unreadable':
+      return 'CPU cannot be read on enough primaries, so BetterDB cannot tell whether one shard fewer would cope.';
+    case 'eviction_policy':
+      return 'A primary has an eviction policy. A cache that evicts is full by design, so the memory check cannot be judged, and fewer shards would mean a smaller cache.';
+    case 'no_maxmemory':
+      return 'A primary has no maxmemory set, so the memory checks cannot run.';
+    case 'floor':
+      return `The cluster is at its floor of ${read.floor} ${read.floor === 1 ? 'shard' : 'shards'}.`;
+    case 'recent_scale_out':
+      return `The shard count grew in the last ${SCALE_IN_HISTORY_DAYS} days${read.lastIncreaseAt ? `, on ${new Date(read.lastIncreaseAt).toLocaleDateString()}` : ''}.`;
+    case 'scale_out':
+      return 'A recommendation to add shards is open, snoozed or being measured. Adding shards comes first.';
+    case 'load':
+      return `In at least one hour of the last ${SCALE_IN_HISTORY_DAYS} days, CPU or memory went over ${SCALE_IN_AVG_PERCENT}% on average or ${SCALE_IN_MAX_PERCENT}% on the busiest primary.`;
+    case 'projection':
+      return `With one shard fewer, the cluster average at the busiest hour would reach the ${targetPercent}% target.`;
+    case 'memory_fit':
+      return `The data of the fullest primary would not fit on the other primaries with ${SCALE_IN_MEMORY_HEADROOM} times headroom.`;
+  }
+}
+
+/** The rule scale in checks, in one sentence. */
+export const SCALE_IN_RULE = `On each of the last ${SCALE_IN_HISTORY_DAYS} days, busiest hour included, CPU and memory stayed at or under ${SCALE_IN_AVG_PERCENT}% on average and ${SCALE_IN_MAX_PERCENT}% on the busiest primary.`;
+
+/** The 14-day averages and the busiest hour of CPU and memory. */
+export function scaleInMeasureLines(read: ScaleInRead): string[] {
+  return (
+    [
+      ['CPU', read.cpu],
+      ['Memory', read.memory],
+    ] as const
+  ).map(([label, measure]) => {
+    const hour = measure.busiestHour;
+    const busiest = hour
+      ? ` Busiest hour ${new Date(hour.from).toLocaleString()}: average ${percent(hour.avg)}, busiest primary ${percent(hour.max)}.`
+      : '';
+    return `${label}: average ${percent(measure.avg)}, busiest primary ${percent(measure.max)} over ${SCALE_IN_HISTORY_DAYS} days.${busiest}`;
+  });
 }

@@ -11,7 +11,11 @@ import { randomUUID } from 'crypto';
 import {
   DEFAULT_SCALE_RECOMMENDATION_SETTINGS,
   Feature,
+  SCALE_DIRECTIONS,
   SCALE_FORECAST_FIT_MS,
+  SCALE_IN_AWS_FLOOR,
+  SCALE_IN_HISTORY_MS,
+  SCALE_IN_SELF_MANAGED_FLOOR,
   SCALE_MEMORY_SAMPLE_RETENTION_MS,
   SCALE_SAMPLE_RETENTION_MS,
   WEBHOOK_EVENTS_PRO_SERVICE,
@@ -23,7 +27,9 @@ import {
   type IWebhookEventsProService,
   type PlacementSupport,
   type PlacementSupportReason,
+  type ScaleDirection,
   type ScaleEvaluation,
+  type ScaleLoadHour,
   type ScaleNotSupportedReason,
   type ScaleRecommendation,
   type ScaleRecommendationClearedReason,
@@ -36,6 +42,7 @@ import {
 import type { StoragePort } from '@app/common/interfaces/storage-port.interface';
 import { ConnectionRegistry } from '@app/connections/connection-registry.service';
 import { dialsDataNodes } from '@app/connections/data-node-reach';
+import { detectProvider } from '@app/monitor/provider-detector';
 import { ClusterDiscoveryService } from '@app/cluster/cluster-discovery.service';
 import { ClusterIdentityService } from '@app/cluster/cluster-identity.service';
 import { ClusterMetricsService } from '@app/cluster/cluster-metrics.service';
@@ -74,6 +81,7 @@ import {
   snoozeScaleRecommendation,
   type ScaleLifetimeEvent,
 } from './scale-lifetime';
+import { scaleLoadHoursOf, withScaleIn, type ScaleInInput } from './scale-in-evaluator';
 import { scaleClearedMessage, scaleRecommendedMessage } from './scale-text';
 
 const TICK_INTERVAL_MS = 60_000;
@@ -82,6 +90,9 @@ const TOTALS_REFRESH_MS = 10 * 60_000;
 // A shard load sample older than this no longer describes the cluster.
 const SHARD_LOAD_FRESH_MS = 2 * 60_000;
 const HISTORY_LIMIT = 50;
+const HOUR_MS = 60 * 60_000;
+// The 14 days scale in reads are summed into hours a few hours of samples at a time.
+const SCALE_IN_READ_CHUNK_MS = 6 * HOUR_MS;
 // A minute holds while per-slot or placement facts cannot be read, for at most this
 // long; after it the per-slot stats count as off.
 export const SCALE_HOLD_MAX_MS = 10 * 60_000;
@@ -152,6 +163,9 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
   private readonly unsupportedSaved = new Map<string, ScaleNotSupportedReason>();
   // When the current run of held minutes of a cluster started.
   private readonly holdingSince = new Map<string, number>();
+  // The hours of the last 14 days, for scale in, read once and then an hour at a time.
+  // `through` is the end of the last hour read.
+  private readonly scaleInHours = new Map<string, { through: number; hours: ScaleLoadHour[] }>();
 
   constructor(
     @Inject('STORAGE_CLIENT') private readonly storage: StoragePort,
@@ -217,8 +231,11 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
   // In-memory storage keeps the samples in the heap, so it keeps 7 days, which still
   // covers the memory forecast; durable storage keeps 35.
   sampleRetentionMs(): number {
-    const storageType = String(this.config?.get('STORAGE_TYPE') ?? 'memory').toLowerCase();
-    return storageType === 'memory' ? SCALE_MEMORY_SAMPLE_RETENTION_MS : SCALE_SAMPLE_RETENTION_MS;
+    return this.memoryStorage() ? SCALE_MEMORY_SAMPLE_RETENTION_MS : SCALE_SAMPLE_RETENTION_MS;
+  }
+
+  private memoryStorage(): boolean {
+    return String(this.config?.get('STORAGE_TYPE') ?? 'memory').toLowerCase() === 'memory';
   }
 
   private bounded<T>(call: Promise<T>, what: string): Promise<T> {
@@ -230,7 +247,12 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     for (const clusterId of this.collector?.clusters() ?? []) {
       if (!kept.has(clusterId)) this.collector?.forget(clusterId);
     }
-    for (const cache of [this.totals, this.unsupportedSaved, this.holdingSince]) {
+    for (const cache of [
+      this.totals,
+      this.unsupportedSaved,
+      this.holdingSince,
+      this.scaleInHours,
+    ]) {
       for (const clusterId of cache.keys()) {
         if (!kept.has(clusterId)) cache.delete(clusterId);
       }
@@ -247,11 +269,12 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
       if (support.reason) {
         this.collector?.forget(clusterId);
         this.holdingSince.delete(clusterId);
+        this.scaleInHours.delete(clusterId);
         evaluation = notSupportedEvaluation(clusterId, now, support.reason);
       } else {
         const observation = this.observeShardLoad(clusterId, now);
         if (support.measurable) await this.collect(clusterId, now, observation);
-        ({ evaluation, held } = await this.evaluate(clusterId, settings, now, observation));
+        ({ evaluation, held } = await this.evaluate(connection, settings, now, observation));
       }
       // A held tick keeps the stored evaluation. It still follows the shard count.
       if (held) {
@@ -372,11 +395,15 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
   // answer in time. A hold lasts at most SCALE_HOLD_MAX_MS; after it, and in the
   // evaluation a held tick returns for its shard count, per-slot stats count as off.
   private async evaluate(
-    clusterId: string,
+    connection: Pick<ConnectionStatus, 'id' | 'host'>,
     settings: ScaleRecommendationSettings,
     now: number,
     observation: ShardLoadObservation,
   ): Promise<{ evaluation: ScaleEvaluation; held: boolean }> {
+    const clusterId = connection.id;
+    const scaleIn = await this.scaleInInputOf(connection, settings, now);
+    const evaluateWith = (input: Parameters<typeof evaluateScale>[0]) =>
+      withScaleIn(evaluateScale(input), scaleIn, settings);
     const samples = await this.storage.getClusterNodeLoadSamples({
       clusterId,
       from: now - settings.windowMinutes * 60_000,
@@ -388,7 +415,7 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
       const since = this.holdingSince.get(clusterId) ?? now;
       this.holdingSince.set(clusterId, since);
       return {
-        evaluation: evaluateScale({ ...input, slotStats: { state: 'off', pinned: new Map() } }),
+        evaluation: evaluateWith({ ...input, slotStats: { state: 'off', pinned: new Map() } }),
         held: now - since < SCALE_HOLD_MAX_MS,
       };
     };
@@ -405,16 +432,71 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
       }
     }
     const withSlotStats = { ...input, slotStats: this.slotStatsOf(clusterId, observation, policy) };
-    const first = evaluateScale(withSlotStats);
+    const first = evaluateWith(withSlotStats);
     // Only a rule that fired on one busy primary asks placement whether slot moves help.
     if (first.cpu.viaMaxOnly && !first.keyLevel) {
       const slotMoves = await this.slotMovesOf(clusterId, observation, policy);
       if (!slotMoves) return hold();
       this.holdingSince.delete(clusterId);
-      return { evaluation: evaluateScale({ ...withSlotStats, slotMoves }), held: false };
+      return { evaluation: evaluateWith({ ...withSlotStats, slotMoves }), held: false };
     }
     this.holdingSince.delete(clusterId);
     return { evaluation: first, held: false };
+  }
+
+  // What scale in reads besides the window: the hours of the last 14 days, the floor, and
+  // the scale-out records. Null when the setting is off.
+  private async scaleInInputOf(
+    connection: Pick<ConnectionStatus, 'id' | 'host'>,
+    settings: ScaleRecommendationSettings,
+    now: number,
+  ): Promise<ScaleInInput | null> {
+    const clusterId = connection.id;
+    if (!settings.scaleIn) {
+      this.scaleInHours.delete(clusterId);
+      return null;
+    }
+    const end = Math.floor(now / HOUR_MS) * HOUR_MS;
+    const memoryStorage = this.memoryStorage();
+    const [hours, outOpen, outPending, outActedOn] = await Promise.all([
+      memoryStorage ? [] : this.scaleInHoursOf(clusterId, end),
+      this.openOf(clusterId, 'out'),
+      this.pendingOf(clusterId, 'out'),
+      this.storage.listScaleRecommendations({
+        clusterId,
+        directions: ['out'],
+        statuses: ['acted_on'],
+        actedOnFrom: now - SCALE_IN_HISTORY_MS,
+        limit: 1,
+      }),
+    ]);
+    return {
+      hours,
+      end,
+      floor: scaleInFloorOf(connection.host),
+      memoryStorage,
+      lastIncreaseAt: outActedOn[0]?.actedOn?.at ?? null,
+      scaleOutActive: outOpen !== null || outPending !== null,
+    };
+  }
+
+  private async scaleInHoursOf(clusterId: string, end: number): Promise<ScaleLoadHour[]> {
+    const from = end - SCALE_IN_HISTORY_MS;
+    const cached = this.scaleInHours.get(clusterId);
+    const hours = (cached?.hours ?? []).filter((hour) => hour.from >= from);
+    let through = Math.max(cached?.through ?? from, from);
+    while (through < end) {
+      const to = Math.min(end, through + SCALE_IN_READ_CHUNK_MS);
+      const samples = await this.storage.getClusterNodeLoadSamples({
+        clusterId,
+        from: through,
+        to: to - 1,
+      });
+      hours.push(...scaleLoadHoursOf(samples));
+      through = to;
+    }
+    this.scaleInHours.set(clusterId, { through, hours });
+    return hours;
   }
 
   private async totalsOf(clusterId: string, now: number): Promise<ClusterLoadTotal[]> {
@@ -520,58 +602,122 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     return next;
   }
 
-  private async openOf(clusterId: string): Promise<ScaleRecommendation | null> {
+  // The newest open record, in one direction or either.
+  private async openOf(
+    clusterId: string,
+    direction?: ScaleDirection,
+  ): Promise<ScaleRecommendation | null> {
     const [open] = await this.storage.listScaleRecommendations({
       clusterId,
+      directions: direction ? [direction] : undefined,
       statuses: ['open'],
       limit: 1,
     });
     return open ?? null;
   }
 
-  private async pendingOf(clusterId: string): Promise<ScaleRecommendation | null> {
+  private async pendingOf(
+    clusterId: string,
+    direction?: ScaleDirection,
+  ): Promise<ScaleRecommendation | null> {
     const actedOn = await this.storage.listScaleRecommendations({
       clusterId,
+      directions: direction ? [direction] : undefined,
       statuses: ['acted_on'],
       limit: 5,
     });
     return actedOn.find((record) => record.actedOn?.verdict === 'pending') ?? null;
   }
 
-  // One step of the lifetime. Every write is conditional on the revision that was read;
-  // webhooks go out only after it succeeded. False when another writer changed a record
-  // first: nothing is sent, and the next tick does the work again.
+  // Follows the record of each direction that is being judged. False when a write lost.
+  private async followAll(
+    clusterId: string,
+    evaluation: ScaleEvaluation,
+    settings: ScaleRecommendationSettings,
+    now: number,
+  ): Promise<Record<ScaleDirection, ScaleRecommendation | null> | false> {
+    const pending: Record<ScaleDirection, ScaleRecommendation | null> = { out: null, in: null };
+    for (const direction of SCALE_DIRECTIONS) {
+      const record = await this.pendingOf(clusterId, direction);
+      if (!record) continue;
+      const followed = await this.follow(clusterId, record, evaluation, settings, now);
+      if (!followed.written) return false;
+      pending[direction] = followed.pending;
+    }
+    return pending;
+  }
+
+  // One step of the lifetime, for scale out and then scale in. Every write is
+  // conditional on the revision that was read; webhooks go out only after it succeeded.
+  // False when another writer changed a record first: nothing is sent, and the next tick
+  // does the work again.
   private async advance(
     clusterId: string,
     evaluation: ScaleEvaluation,
     settings: ScaleRecommendationSettings,
     now: number,
   ): Promise<boolean> {
-    let pending = await this.pendingOf(clusterId);
-    if (pending) {
-      const followed = await this.follow(clusterId, pending, evaluation, settings, now);
-      if (!followed.written) return false;
-      pending = followed.pending;
-    }
-    const open = await this.openOf(clusterId);
+    const pending = await this.followAll(clusterId, evaluation, settings, now);
+    if (!pending) return false;
     // Read the settings again under the lock: a disable that landed during this tick
     // wins over the settings the tick started with.
-    const enabled = settings.enabled && (await this.settingsOf(clusterId)).enabled;
-    if (open && !enabled) {
+    const enabledNow = async () => {
+      const current = await this.settingsOf(clusterId);
+      return { out: current.enabled, in: current.enabled && current.scaleIn };
+    };
+    const current = await enabledNow();
+    const enabled = settings.enabled && current.out;
+    const out = await this.advanceDirection(clusterId, 'out', evaluation, now, {
+      on: enabled,
+      hold: pending.out !== null,
+      onNow: async () => (await enabledNow()).out,
+    });
+    if (!out) return false;
+    // Scale out wins: no scale-in recommendation while one to add shards is open,
+    // snoozed or being measured, and an open one clears when scale out is recommended.
+    const outActive =
+      evaluation.state === 'recommended' ||
+      pending.out !== null ||
+      (await this.openOf(clusterId, 'out')) !== null;
+    return this.advanceDirection(clusterId, 'in', evaluation, now, {
+      on: enabled && settings.scaleIn && current.in,
+      hold: pending.in !== null || outActive,
+      superseded: outActive,
+      onNow: async () => (await enabledNow()).in,
+    });
+  }
+
+  private async advanceDirection(
+    clusterId: string,
+    direction: ScaleDirection,
+    evaluation: ScaleEvaluation,
+    now: number,
+    rule: {
+      on: boolean;
+      hold: boolean;
+      // Scale out took over from an open scale-in recommendation.
+      superseded?: boolean;
+      // The setting as stored now, read again before a new record is written.
+      onNow: () => Promise<boolean>;
+    },
+  ): Promise<boolean> {
+    const open = await this.openOf(clusterId, direction);
+    if (open && (!rule.on || rule.superseded)) {
       const { updated, events } = clearScaleRecommendation(open, now);
       if (!(await this.storage.updateScaleRecommendation(updated))) return false;
-      await this.notify(clusterId, events, 'disabled');
+      await this.notify(clusterId, events, rule.on ? 'scale_out' : 'disabled');
       return true;
     }
     const step = advanceScaleRecommendation({
       now,
       evaluation,
       open,
-      hold: pending !== null,
+      hold: rule.hold,
       newId: randomUUID,
+      direction,
     });
     if (step.created) {
-      if (!enabled || !(await this.settingsOf(clusterId)).enabled) return true;
+      if (!rule.on || !(await rule.onNow())) return true;
       const created = await this.storage.createScaleRecommendation(step.created);
       // Another monitor on the same storage opened it first; it sends the webhook.
       if (!created) return true;
@@ -583,26 +729,24 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     return true;
   }
 
-  // A held minute: follow a recommendation being judged, and mark an open one acted on
-  // when the shard count grew. Nothing opens, rises or clears.
+  // A held minute: follow the recommendations being judged, and mark an open one acted
+  // on when the shard count moved the recommended way. Nothing opens, rises or clears.
   private async advanceHeld(
     clusterId: string,
     evaluation: ScaleEvaluation,
     settings: ScaleRecommendationSettings,
     now: number,
   ): Promise<boolean> {
-    const pending = await this.pendingOf(clusterId);
-    if (pending) {
-      const followed = await this.follow(clusterId, pending, evaluation, settings, now);
-      if (!followed.written) return false;
+    if (!(await this.followAll(clusterId, evaluation, settings, now))) return false;
+    for (const direction of SCALE_DIRECTIONS) {
+      const open = await this.openOf(clusterId, direction);
+      if (!open) continue;
+      const step = holdScaleRecommendation(open, evaluation, now);
+      if (step.updated && !(await this.storage.updateScaleRecommendation(step.updated))) {
+        return false;
+      }
+      await this.notify(clusterId, step.events);
     }
-    const open = await this.openOf(clusterId);
-    if (!open) return true;
-    const step = holdScaleRecommendation(open, evaluation, now);
-    if (step.updated && !(await this.storage.updateScaleRecommendation(step.updated))) {
-      return false;
-    }
-    await this.notify(clusterId, step.events);
     return true;
   }
 
@@ -662,6 +806,8 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     const clusterName = config.name ?? `${config.host}:${config.port}`;
     for (const event of events) {
       const record = event.record;
+      // Scale in reports the averages of its 14 days, scale out those of its window.
+      const measured = (record.direction === 'in' && record.evidence.scaleIn) || record.evidence;
       const base: ScaleRecommendationWebhookData = {
         clusterId,
         clusterName,
@@ -670,8 +816,8 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
         targetShards: record.targetShards,
         uncappedTarget: record.uncappedTarget,
         rules: record.rules,
-        cpu: { avg: record.evidence.cpu.avg, max: record.evidence.cpu.max },
-        memory: { avg: record.evidence.memory.avg, max: record.evidence.memory.max },
+        cpu: { avg: measured.cpu.avg, max: measured.cpu.max },
+        memory: { avg: measured.memory.avg, max: measured.memory.max },
         link: this.linkOf(clusterId),
         message: '',
         timestamp: Date.now(),
@@ -760,7 +906,7 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
         evaluation = notSupportedEvaluation(clusterId, now, support.reason);
       } else {
         const result = await this.evaluate(
-          clusterId,
+          connection,
           settings,
           now,
           this.observeShardLoad(clusterId, now),
@@ -836,7 +982,12 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
       state: evaluation?.state ?? null,
       reason: evaluation?.reason ?? null,
       readyInMs: evaluation?.readyInMs ?? null,
-      direction: evaluation?.state === 'recommended' ? 'out' : null,
+      direction:
+        evaluation?.state === 'recommended'
+          ? 'out'
+          : evaluation?.scaleIn?.recommended
+            ? 'in'
+            : null,
     };
   }
 
@@ -871,6 +1022,15 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
       limit: HISTORY_LIMIT,
     });
   }
+}
+
+// The smallest shard count scale in may leave: one on ElastiCache and MemoryDB, which
+// allow a single shard, and three elsewhere, the open-source minimum for failover.
+export function scaleInFloorOf(host: string | undefined): number {
+  const { provider } = detectProvider({}, host);
+  return provider === 'aws-elasticache' || provider === 'aws-memorydb'
+    ? SCALE_IN_AWS_FLOOR
+    : SCALE_IN_SELF_MANAGED_FLOOR;
 }
 
 function describe(error: unknown): string {

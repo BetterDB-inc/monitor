@@ -5190,6 +5190,10 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (!this.db) throw new Error('Database not initialized');
     const where = ['cluster_id = ?'];
     const params: unknown[] = [query.clusterId];
+    if (query.directions?.length) {
+      where.push(`direction IN (${query.directions.map(() => '?').join(', ')})`);
+      params.push(...query.directions);
+    }
     if (query.statuses?.length) {
       where.push(`status IN (${query.statuses.map(() => '?').join(', ')})`);
       params.push(...query.statuses);

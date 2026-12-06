@@ -72,6 +72,7 @@ const evaluation = (over: Partial<ScaleEvaluation> = {}): ScaleEvaluation => ({
   latestMinuteMeasured: true,
   latestCompleteAt: 1_000,
   topology: 'n1:8192,n2:8192',
+  scaleIn: null,
   ...over,
 });
 
@@ -100,6 +101,7 @@ const recommendation = (over: Partial<ScaleRecommendation> = {}): ScaleRecommend
     primaries: [],
     context: { evictedPerSec: null, opsPerSec: 10, connectedClients: 3, eventLoopBusy: null },
     slotStats: 'unsupported',
+    scaleIn: null,
   },
   targetHistory: [{ at: 1_000, from: null, to: 5 }],
   snooze: null,
@@ -190,6 +192,7 @@ describe.each(adapters)('%s scaling recommendation storage', (_name, make) => {
         ...DEFAULT_SCALE_RECOMMENDATION_SETTINGS,
         windowMinutes: 240,
         forecastDays: null,
+        scaleIn: true,
       },
       updatedAt: 5,
     };
@@ -224,6 +227,39 @@ describe.each(adapters)('%s scaling recommendation storage', (_name, make) => {
     expect(
       await storage.createScaleRecommendation(recommendation({ id: 'rec-4', openedAt: 4_000 })),
     ).not.toBeNull();
+  });
+
+  it('keeps one open recommendation per direction, and lists by direction', async () => {
+    expect(await storage.createScaleRecommendation(recommendation())).not.toBeNull();
+    const scaleIn = recommendation({
+      id: 'rec-in',
+      direction: 'in',
+      openedAt: 2_000,
+      currentShards: 5,
+      targetShards: 4,
+      uncappedTarget: 4,
+      highestTarget: 4,
+      rules: ['cpu', 'memory'],
+    });
+    expect(await storage.createScaleRecommendation(scaleIn)).toEqual(scaleIn);
+    expect(
+      await storage.createScaleRecommendation({ ...scaleIn, id: 'rec-in-2', openedAt: 3_000 }),
+    ).toBeNull();
+    expect(
+      (await storage.listScaleRecommendations({ clusterId: 'seed-a' })).map((r) => r.id),
+    ).toEqual(['rec-in', 'rec-1']);
+    expect(
+      await storage.listScaleRecommendations({ clusterId: 'seed-a', directions: ['in'] }),
+    ).toEqual([scaleIn]);
+    expect(
+      (
+        await storage.listScaleRecommendations({
+          clusterId: 'seed-a',
+          directions: ['out', 'in'],
+          statuses: ['open'],
+        })
+      ).map((r) => r.id),
+    ).toEqual(['rec-in', 'rec-1']);
   });
 
   it('writes a record only at the revision it was read, and says when it did not', async () => {

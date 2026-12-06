@@ -15,7 +15,7 @@ It answers a different question from the features next to it:
 | [Cache Size Simulator](cache-size-simulator) | What node type and shard count holds this dataset in a cloud service? | Memory only, a new deployment |
 | Scaling recommendation | Does this cluster need a different shard count now? | One cluster, CPU and memory |
 
-This version only adds shards. It never recommends removing one.
+It also tells you when a cluster could run with one shard fewer. That is called [scale in](#scale-in). It is off by default and switched on per cluster.
 
 - [Where it runs](#where-it-runs)
 - [What BetterDB collects](#what-betterdb-collects)
@@ -23,6 +23,7 @@ This version only adds shards. It never recommends removing one.
 - [What the recommendation says](#what-the-recommendation-says)
 - [Lifetime](#lifetime)
 - [After the change](#after-the-change)
+- [Scale in](#scale-in)
 - [Settings](#settings)
 - [Tiers](#tiers)
 - [API](#api)
@@ -170,6 +171,47 @@ The verdict is **improved** when no rule fires in the after window, **no change*
 
 Each acted-on recommendation is listed on the [Outcomes](outcomes) page. The entry says that the change was recommended by BetterDB and made outside it.
 
+## Scale in
+
+When the **Scale in** setting is on, BetterDB also checks whether the cluster can run with one shard fewer. It is off by default, and it is set per cluster in the settings of the section.
+
+Scale in needs 14 days of samples. With `STORAGE_TYPE=memory` BetterDB keeps 7 days, so scale in cannot be evaluated there, and the section says so. Use SQLite or PostgreSQL storage.
+
+### When one shard fewer is recommended
+
+BetterDB sums the stored series into hours: for each hour, the mean over its complete minutes of the cluster average and of the busiest primary, for CPU and for memory, with the same rules for complete minutes and CPU sources as scale out. The last 14 days are the 14 days that end with the last full hour.
+
+One shard fewer is recommended when all of these hold:
+
+- **History.** At least 80% of the minutes of the 14 days are covered, and each of the 14 days has data.
+- **Load.** On every one of the 14 days, its busiest hour included, the cluster average is at most 40% and the busiest primary at most 60%, for CPU and for memory. BetterDB checks this on the highest hourly values of the 14 days: the hour with the highest cluster average, and the hour with the busiest primary.
+- **CPU can be read.** The CPU rule runs now (see [What CPU means](#what-cpu-means)), and at least 80% of the minutes of the 14 days have a CPU reading. If CPU cannot be read, BetterDB does not recommend removing a shard.
+- **No eviction policy.** Every primary has `maxmemory_policy noeviction` and a `maxmemory` above 0. A cache that evicts is full by design, so the memory check cannot be judged, and fewer shards would mean a smaller cache and a lower hit rate. On a cluster with an eviction policy BetterDB never recommends removing a shard.
+- **Projection.** The cluster average at the busiest hour, spread over one shard fewer (`average × N / (N − 1)`), stays under the target after scaling (50% by default), for CPU and for memory.
+- **Memory fits.** The free memory (`maxmemory − used_memory`) on the other primaries is at least 1.5 times the memory used on the primary to remove. BetterDB takes the primary with the most used memory as the one to remove.
+- **Floor.** One shard fewer is not below the floor: 3 shards on a self-managed cluster, the open-source minimum for failover, and 1 on ElastiCache and MemoryDB. Other managed services use 3. The provider is read from the host name, as the monitor's pre-flight check does.
+- **No recent scale out.** The shard count did not grow in the last 14 days, in the stored series or in a recommendation to add shards that was acted on.
+- **Scale out first.** No recommendation to add shards is open, snoozed or being measured, and scale out is not recommended now.
+
+The recommendation is always one shard at a time: "Remove 1 shard (5 to 4)". When it is not offered while scale in is on, the section lists each rule that does not hold.
+
+### What it says
+
+The section shows the rule, the 14-day averages of CPU and memory and their busiest hour, the projected average after removing one shard, and the memory check: the primary with the most used memory, the free memory on the others, and 1.5 times its data.
+
+### Lifetime of a scale-in recommendation
+
+It works as for scale out, mirrored:
+
+- **Open** when one shard fewer is first recommended. It is listed in the actions inbox with the kind `scale_in`, and `scale.recommended` fires with `direction: in`.
+- **Cleared** after 24 hours of measured minutes in which one shard fewer is not recommended. A minute in which it is recommended again restarts the 24 hours. `scale.recommendation_cleared` fires.
+- **Scale out wins.** When scale out is recommended, an open scale-in recommendation clears at once, with `reason: scale_out`. A cluster never has both open.
+- **Snoozed** for 7 or 30 days, as for scale out.
+- **Acted on** when the number of slot-owning primaries drops. `scale.recommendation_cleared` fires with `reason: acted_on`. If the count grows instead, the recommendation keeps one shard fewer than the new count, and clears after 24 hours, since a recent scale out blocks it.
+- **Turning scale in off** clears an open scale-in recommendation, with `reason: disabled`.
+
+After a shard is removed, BetterDB measures the same 2-hour window as for scale out, once the slots have stayed put for an hour. The load is meant to rise. The verdict is **improved** when no scale-out rule fires in that window, **worse** when one fires, and **inconclusive** when the window was not covered, CPU or memory could not be read in it, or the shard count did not settle within 7 days. No new scale-in recommendation opens while one is being measured. The change is listed on the [Outcomes](outcomes) page.
+
 ## Settings
 
 Settings are kept per cluster. Changing them needs an admin where sign-in is on; without sign-in anyone can change them, as with the placement policy.
@@ -184,17 +226,18 @@ Settings are kept per cluster. Changing them needs an admin where sign-in is on;
 | Window | 2 hours | 30 minutes to 24 hours |
 | Target after scaling | 50% | 30 to 65, below both average lines |
 | Memory forecast horizon | 7 days | 1 to 30, or off |
+| Scale in | off | on or off; see [Scale in](#scale-in) |
 
 The busiest-primary line must not be below its average line, and the floor must not be above it. The defaults follow Google's published Memorystore guidance.
 
-Changing a line or the window evaluates the stored series again at once; no history is lost. Turning the feature off for a cluster clears its open recommendation.
+Changing a line or the window evaluates the stored series again at once; no history is lost. Turning the feature off for a cluster clears its open recommendation. The lines of scale in (40% and 60%, 14 days, 1.5 times headroom) are fixed; the target after scaling applies to its projection.
 
 ## Tiers
 
 Collection and evaluation run on every tier.
 
-- **Community** sees the state, and for a recommendation only that it exists: "This cluster has a scaling recommendation. Details are available on Pro."
-- **Pro** (`scalingRecommendation`) adds the target, the evidence, the projection, the chart, the table of primaries, the history, snooze, settings, the inbox item, the two webhooks and the outcomes entry.
+- **Community** sees the state, and for a recommendation in either direction only that it exists: "This cluster has a scaling recommendation. Details are available on Pro."
+- **Pro** (`scalingRecommendation`) adds the target, the evidence, the projection, the chart, the table of primaries, the history, snooze, settings, the inbox item, the two webhooks and the outcomes entry, for scale out and scale in.
 
 ## API
 

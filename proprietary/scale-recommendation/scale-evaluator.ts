@@ -62,7 +62,7 @@ export interface ScaleEvaluationInput {
 export const NO_SLOT_STATS: ScaleSlotStatsFacts = { state: 'unsupported', pinned: new Map() };
 export const NO_SLOT_MOVES: ScaleSlotMoveFacts = { supported: false, planFor: () => false };
 
-interface Tick {
+export interface Tick {
   timestamp: number;
   primaryCount: number;
   rows: ClusterNodeLoadSample[];
@@ -84,12 +84,12 @@ interface Measure {
   viaMaxOnly: boolean;
 }
 
-const mean = (values: readonly number[]): number =>
+export const mean = (values: readonly number[]): number =>
   values.reduce((sum, value) => sum + value, 0) / values.length;
 
 // A tick is complete when every slot-owning primary discovery listed answered. Ticks
 // with a primary missing count toward neither side of the window.
-function completeTicks(
+export function completeTicks(
   samples: readonly ClusterNodeLoadSample[],
   from: number,
   to: number,
@@ -173,7 +173,7 @@ function isOver(values: number[] | null, thresholds: Thresholds): boolean {
   );
 }
 
-function cpuValuesOf(adjust?: (row: ClusterNodeLoadSample) => number) {
+export function cpuValuesOf(adjust?: (row: ClusterNodeLoadSample) => number) {
   return (tick: Tick): number[] | null => {
     const values = tick.rows
       .filter((row) => row.cpuBusy !== null)
@@ -184,7 +184,7 @@ function cpuValuesOf(adjust?: (row: ClusterNodeLoadSample) => number) {
   };
 }
 
-function memoryValuesOf(tick: Tick): number[] | null {
+export function memoryValuesOf(tick: Tick): number[] | null {
   if (tick.rows.some((row) => row.maxmemory <= 0)) return null;
   return tick.rows.map((row) => row.usedMemory / row.maxmemory);
 }
@@ -456,13 +456,14 @@ export function notSupportedEvaluation(
     latestMinuteMeasured: false,
     latestCompleteAt: null,
     topology: '',
+    scaleIn: null,
   };
 }
 
 /**
  * Decides whether a cluster needs more shards. A pure function of the stored series,
  * the settings and the per-slot and placement facts, so the benchmark can run it
- * against a model.
+ * against a model. Scale in is read on top of it, by withScaleIn.
  */
 export function evaluateScale(input: ScaleEvaluationInput): ScaleEvaluation {
   const { settings, now } = input;

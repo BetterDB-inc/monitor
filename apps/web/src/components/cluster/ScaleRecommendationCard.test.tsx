@@ -5,6 +5,7 @@ import { MemoryRouter } from 'react-router-dom';
 import {
   DEFAULT_SCALE_RECOMMENDATION_SETTINGS,
   type ScaleEvaluation,
+  type ScaleInRead,
   type ScaleRecommendation,
   type ScaleRecommendationView,
 } from '@betterdb/shared';
@@ -92,6 +93,7 @@ const evaluation: ScaleEvaluation = {
   latestMinuteMeasured: true,
   latestCompleteAt: 1_000,
   topology: 'n1:16384',
+  scaleIn: null,
 };
 
 const record: ScaleRecommendation = {
@@ -119,6 +121,7 @@ const record: ScaleRecommendation = {
     primaries: evaluation.primaries,
     context: evaluation.context,
     slotStats: 'unsupported',
+    scaleIn: null,
   },
   targetHistory: [],
   snooze: null,
@@ -262,6 +265,188 @@ describe('ScaleRecommendationCard', () => {
     history.mockResolvedValue([]);
     renderCard();
     expect(await screen.findByText(/The shard count went from 3 to 5\./)).toBeInTheDocument();
+  });
+
+  const scaleIn: ScaleInRead = {
+    recommended: true,
+    blockers: [],
+    targetShards: 4,
+    floor: 3,
+    coverage: 1,
+    readyInMs: null,
+    daysWithoutData: 0,
+    cpu: {
+      avg: 0.3,
+      max: 0.35,
+      coveredMinutes: 20_160,
+      busiestHour: { from: Date.UTC(2026, 11, 9, 14), avg: 0.34, max: 0.4 },
+      peakMax: 0.42,
+    },
+    memory: {
+      avg: 0.3,
+      max: 0.32,
+      coveredMinutes: 20_160,
+      busiestHour: { from: Date.UTC(2026, 11, 9, 14), avg: 0.31, max: 0.33 },
+      peakMax: 0.33,
+    },
+    projection: { cpuAvgAfter: 0.425, memoryAvgAfter: 0.3875 },
+    memoryFit: {
+      nodeId: 'n1',
+      address: '10.0.0.1:6379',
+      usedMemory: 1024 ** 3,
+      freeOnRest: 4 * 1024 ** 3,
+      needed: 1.5 * 1024 ** 3,
+      fits: true,
+    },
+    lastIncreaseAt: null,
+  };
+  const scaleInRecord: ScaleRecommendation = {
+    ...record,
+    id: 'rec-in',
+    direction: 'in',
+    currentShards: 5,
+    targetShards: 4,
+    uncappedTarget: 4,
+    highestTarget: 4,
+    rules: ['cpu', 'memory'],
+    evidence: { ...record.evidence, scaleIn },
+  };
+  const quietEvaluation: ScaleEvaluation = {
+    ...evaluation,
+    state: 'ok',
+    currentShards: 5,
+    targetShards: null,
+    uncappedTarget: null,
+    rules: [],
+    notes: [],
+    projection: null,
+    scaleIn,
+  };
+
+  it('shows Pro a recommendation to remove a shard with its 14 days, projection and memory fit', async () => {
+    get.mockResolvedValue(proView({ evaluation: quietEvaluation, recommendation: scaleInRecord }));
+    history.mockResolvedValue([]);
+    renderCard();
+    const card = await screen.findByRole('region', { name: 'Scaling recommendation' });
+    expect(await within(card).findByText('Remove 1 shard (5 to 4).')).toBeInTheDocument();
+    expect(within(card).getByText('Recommended')).toBeInTheDocument();
+    expect(
+      within(card).getByText(
+        'On each of the last 14 days, busiest hour included, CPU and memory stayed at or under 40% on average and 60% on the busiest primary.',
+      ),
+    ).toBeInTheDocument();
+    const days = within(card).getByRole('list', { name: 'Last 14 days' });
+    expect(days).toHaveTextContent('CPU: average 30%, busiest primary 35% over 14 days.');
+    expect(days).toHaveTextContent('Busiest hour');
+    expect(days).toHaveTextContent('average 34%, busiest primary 40%');
+    expect(
+      within(card).getByText(
+        'With one shard fewer, the cluster average at the busiest hour would be about 43% CPU and 39% memory. It must stay under the 50% target.',
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(card).getByText(
+        /The fullest primary, 10\.0\.0\.1:6379, holds 1.00 GB\. The other primaries have 4.00 GB free; 1.5 times its data is 1.50 GB\./,
+      ),
+    ).toBeInTheDocument();
+    expect(within(card).queryByText(/After the change: CPU average/)).not.toBeInTheDocument();
+    expect(within(card).getByRole('button', { name: 'Snooze' })).toBeInTheDocument();
+  });
+
+  it('says why one shard fewer is not offered while scale in is on', async () => {
+    get.mockResolvedValue(
+      proView({
+        recommendation: null,
+        evaluation: {
+          ...quietEvaluation,
+          scaleIn: {
+            ...scaleIn,
+            recommended: false,
+            blockers: [
+              'memory_storage',
+              'eviction_policy',
+              'floor',
+              'recent_scale_out',
+              'cpu_unreadable',
+            ],
+            floor: 3,
+          },
+        },
+      }),
+    );
+    history.mockResolvedValue([]);
+    renderCard();
+    const why = await screen.findByRole('list', { name: 'Why not scale in' });
+    expect(why).toHaveTextContent('With STORAGE_TYPE=memory BetterDB keeps 7 days');
+    expect(why).toHaveTextContent('A primary has an eviction policy.');
+    expect(why).toHaveTextContent('The cluster is at its floor of 3 shards.');
+    expect(why).toHaveTextContent('The shard count grew in the last 14 days');
+    expect(why).toHaveTextContent('CPU cannot be read on enough primaries');
+    expect(screen.getByText('No change needed')).toBeInTheDocument();
+  });
+
+  it('says how much history scale in still needs', async () => {
+    get.mockResolvedValue(
+      proView({
+        recommendation: null,
+        evaluation: {
+          ...quietEvaluation,
+          scaleIn: {
+            ...scaleIn,
+            recommended: false,
+            blockers: ['history'],
+            coverage: 0.5,
+            readyInMs: 4 * 86_400_000,
+          },
+        },
+      }),
+    );
+    history.mockResolvedValue([]);
+    renderCard();
+    expect(
+      await screen.findByText(
+        'Not enough history yet: scale in needs 14 days with 80% of the minutes covered. About 4 days to go.',
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it('shows Community only that a scale-in recommendation exists', async () => {
+    get.mockResolvedValue({
+      tier: 'community',
+      clusterId: 'seed',
+      connectionId: 'seed',
+      state: 'ok',
+      reason: null,
+      readyInMs: null,
+      direction: 'in',
+    });
+    renderCard();
+    expect(
+      await screen.findByText(
+        'This cluster has a scaling recommendation. Details are available on Pro.',
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByText('Recommended')).toBeInTheDocument();
+    expect(screen.queryByText(/Remove 1 shard/)).not.toBeInTheDocument();
+  });
+
+  it('turns scale in on from the settings', async () => {
+    get.mockResolvedValue(proView());
+    history.mockResolvedValue([]);
+    saveSettings.mockResolvedValue({ ...DEFAULT_SCALE_RECOMMENDATION_SETTINGS, scaleIn: true });
+    renderCard();
+    fireEvent.click(await screen.findByRole('button', { name: 'Settings' }));
+    const dialog = await screen.findByRole('dialog');
+    const toggle = within(dialog).getByRole('switch', { name: 'Scale in' });
+    expect(toggle).not.toBeChecked();
+    fireEvent.click(toggle);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
+    await waitFor(() =>
+      expect(saveSettings).toHaveBeenCalledWith('seed', {
+        ...DEFAULT_SCALE_RECOMMENDATION_SETTINGS,
+        scaleIn: true,
+      }),
+    );
   });
 
   it('shows the field errors a save returns', async () => {

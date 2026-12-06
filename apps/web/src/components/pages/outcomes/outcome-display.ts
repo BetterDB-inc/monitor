@@ -25,6 +25,7 @@ export const OUTCOME_KIND_LABELS: Record<OutcomeActionKind, string> = {
   cache_invalidate: 'Cache invalidation',
   bulk_delete: 'Bulk delete',
   scale_out: 'Shard count change',
+  scale_in: 'Shard count change',
 };
 
 export const OUTCOME_SOURCE_LABELS: Record<OutcomeSourceKind, string> = {

@@ -1,6 +1,6 @@
-import { DAY, MINUTE, T0, ModelReader, flat, shards, type ModelCluster } from './scale-model';
+import { DAY, HOUR, MINUTE, T0, ModelReader, flat, shards, type ModelCluster } from './scale-model';
 import { MemoryAdapter } from '@app/storage/adapters/memory.adapter';
-import type { ScaleRecommendation } from '@betterdb/shared';
+import { DEFAULT_SCALE_RECOMMENDATION_SETTINGS, type ScaleRecommendation } from '@betterdb/shared';
 import {
   ScaleRecommendationConflict,
   ScaleRecommendationService,
@@ -110,6 +110,50 @@ describe('ScaleRecommendationService', () => {
     const prunedDurable = jest.spyOn(durable.storage, 'pruneOldClusterNodeLoadSamples');
     await durable.tick();
     expect(prunedDurable).toHaveBeenCalledWith(T0 + MINUTE - 35 * DAY);
+  });
+
+  describe('scale in', () => {
+    const turnOn = (storage: MemoryAdapter) =>
+      storage.saveScaleRecommendationSettings({
+        clusterId: 'seed',
+        settings: { ...DEFAULT_SCALE_RECOMMENDATION_SETTINGS, scaleIn: true },
+        updatedAt: 0,
+      });
+
+    it('reads the 14 days once, then one more hour as each hour ends', async () => {
+      const { storage, tick } = await service([cluster('seed')], { storageType: 'sqlite' });
+      await turnOn(storage);
+      const read = jest.spyOn(storage, 'getClusterNodeLoadSamples');
+      const hourReads = () =>
+        read.mock.calls
+          .map(([query]) => query.to + 1 - query.from)
+          .filter((span) => span === 6 * HOUR || span === HOUR);
+      await tick();
+      // 14 days, 6 hours at a time.
+      expect(hourReads()).toHaveLength(56);
+      read.mockClear();
+      for (let minute = 2; minute < 60; minute++) await tick();
+      expect(hourReads()).toEqual([]);
+      await tick();
+      expect(hourReads()).toEqual([HOUR]);
+    });
+
+    it('says on memory storage that scale in cannot be evaluated, and reads no history', async () => {
+      const { storage, tick } = await service([cluster('seed')]);
+      await turnOn(storage);
+      const read = jest.spyOn(storage, 'getClusterNodeLoadSamples');
+      await tick();
+      expect((await storage.getScaleEvaluation('seed'))?.scaleIn).toMatchObject({
+        blockers: expect.arrayContaining(['memory_storage']),
+      });
+      expect(read.mock.calls.every(([query]) => query.to - query.from <= 2 * HOUR)).toBe(true);
+    });
+
+    it('reads nothing for scale in while it is off', async () => {
+      const { storage, tick } = await service([cluster('seed')], { storageType: 'sqlite' });
+      await tick();
+      expect((await storage.getScaleEvaluation('seed'))?.scaleIn).toBeNull();
+    });
   });
 
   describe('a snooze that races another monitor', () => {

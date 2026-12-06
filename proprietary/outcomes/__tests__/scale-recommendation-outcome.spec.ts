@@ -89,6 +89,31 @@ describe('scaleRecommendationOutcomeOf', () => {
     expect(outcome?.detail).toContain('being measured');
   });
 
+  it('records a removed shard as scale in, with the load spread over one shard fewer', () => {
+    const removed = record({
+      direction: 'in',
+      currentShards: 5,
+      targetShards: 4,
+      rules: ['cpu', 'memory'],
+      actedOn: {
+        ...record().actedOn!,
+        shardsBefore: 5,
+        shardsAfter: 4,
+        before: { cpuAvg: 0.3, memoryAvg: 0.3 },
+        after: { cpuAvg: 0.37, memoryAvg: 0.38, from: 6 * HOUR, to: 8 * HOUR },
+        detail: 'The load stays under the scale-out lines.',
+      },
+    });
+    expect(scaleRecommendationOutcomeOf(removed)).toMatchObject({
+      kind: 'scale_in',
+      title: 'Removed 1 shard (5 to 4)',
+      verdict: 'improved',
+      detail:
+        'Recommended by BetterDB and made outside it. The load stays under the scale-out lines.',
+      metric: { label: 'Cluster CPU average', before: 0.3, projected: 0.375, measured: 0.37 },
+    });
+  });
+
   it('has no outcome for a recommendation that was not acted on', () => {
     expect(scaleRecommendationOutcomeOf(record({ status: 'cleared', actedOn: null }))).toBeNull();
   });

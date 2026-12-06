@@ -1691,6 +1691,9 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     return [...this.scaleRecommendations.values()]
       .filter((record) => {
         if (record.clusterId !== query.clusterId) return false;
+        if (query.directions?.length && !query.directions.includes(record.direction)) {
+          return false;
+        }
         if (query.statuses?.length && !query.statuses.includes(record.status)) return false;
         const at = actedOnAt(record);
         if (query.actedOnFrom !== undefined && (at === null || at < query.actedOnFrom)) return false;

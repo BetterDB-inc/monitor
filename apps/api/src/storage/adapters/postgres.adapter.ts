@@ -5093,6 +5093,10 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (!this.pool) throw new Error('Database not initialized');
     const where = ['cluster_id = $1'];
     const params: unknown[] = [query.clusterId];
+    if (query.directions?.length) {
+      params.push(query.directions);
+      where.push(`direction = ANY($${params.length})`);
+    }
     if (query.statuses?.length) {
       params.push(query.statuses);
       where.push(`status = ANY($${params.length})`);

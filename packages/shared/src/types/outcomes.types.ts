@@ -17,7 +17,8 @@ export type OutcomeActionKind =
   | 'cache_tool_ttl_adjust'
   | 'cache_invalidate'
   | 'bulk_delete'
-  | 'scale_out';
+  | 'scale_out'
+  | 'scale_in';
 
 export const OUTCOME_ACTION_KINDS: readonly OutcomeActionKind[] = [
   'slot_move',
@@ -26,6 +27,7 @@ export const OUTCOME_ACTION_KINDS: readonly OutcomeActionKind[] = [
   'cache_invalidate',
   'bulk_delete',
   'scale_out',
+  'scale_in',
 ];
 
 export type OutcomeVerdict =

@@ -45,6 +45,8 @@ export interface ModelCluster {
   evictionsPerSec?: number;
   // The share of a primary's slot CPU on its single hottest slot; with per-slot stats.
   hotSlotShare?: (node: number) => number;
+  // A primary's maxmemory in bytes; 1 GB when not set.
+  maxmemory?: (node: number) => number;
 }
 
 export const nodeIdOf = (node: number) => `node-${String(node).padStart(2, '0')}`;
@@ -91,6 +93,7 @@ export class ModelReader implements ScaleNodeReader {
     const shards = this.model.shards(t);
     const last = this.counters.get(node) ?? { at: t - MINUTE, cpu: 1_000, evicted: 0 };
     const busy = this.busyOf(node, t, shards);
+    const maxmemory = this.model.maxmemory?.(node) ?? MAXMEMORY;
     const seconds = (t - last.at) / 1000;
     const next = {
       at: t,
@@ -116,8 +119,8 @@ export class ModelReader implements ScaleNodeReader {
       },
       clients: { connected_clients: '40' },
       memory: {
-        used_memory: String(Math.round(this.model.memory(node, t, shards) * MAXMEMORY)),
-        maxmemory: String(MAXMEMORY),
+        used_memory: String(Math.round(this.model.memory(node, t, shards) * maxmemory)),
+        maxmemory: String(maxmemory),
         maxmemory_policy: this.model.policy,
       },
       stats: {
@@ -184,6 +187,10 @@ export interface HarnessOptions {
   managed?: boolean;
   storage?: MemoryAdapter;
   start?: number;
+  // STORAGE_TYPE as the monitor reads it; memory when not set.
+  storageType?: string;
+  // The cluster's host, which decides the scale-in floor of a managed service.
+  host?: string;
 }
 
 export async function harness(model: ModelCluster, options: HarnessOptions = {}): Promise<Harness> {
@@ -195,7 +202,7 @@ export async function harness(model: ModelCluster, options: HarnessOptions = {})
   const status: ConnectionStatus = {
     id: CLUSTER_ID,
     name: 'orders',
-    host: '10.0.0.1',
+    host: options.host ?? '10.0.0.1',
     port: 6379,
     isConnected: true,
     capabilities: {
@@ -294,7 +301,7 @@ export async function harness(model: ModelCluster, options: HarnessOptions = {})
           webhooks.cleared.push(data);
         },
       },
-      undefined,
+      { get: (key: string) => (key === 'STORAGE_TYPE' ? options.storageType : undefined) } as never,
       nodeReader,
     );
   const service = monitor(reader);

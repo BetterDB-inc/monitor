@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import {
   DEFAULT_SCALE_RECOMMENDATION_SETTINGS,
+  type ScaleDirection,
   type ScaleRecommendationSettings,
 } from '../types/scale-recommendation.types';
 
@@ -17,6 +18,7 @@ const scaleSettingsFields = z.object({
   windowMinutes: z.number().int().min(30).max(24 * 60),
   targetPercent: percent(30, 65),
   forecastDays: z.number().int().min(1).max(30).nullable(),
+  scaleIn: z.boolean(),
 });
 
 function crossFieldProblems(settings: ScaleRecommendationSettings): string[] {
@@ -81,6 +83,22 @@ const plural = (count: number, word: string) => `${count} ${word}${count === 1 ?
 /** "Add 2 shards (3 to 5)". */
 export function scaleOutTitle(currentShards: number, targetShards: number): string {
   return `Add ${plural(targetShards - currentShards, 'shard')} (${currentShards} to ${targetShards})`;
+}
+
+/** "Remove 1 shard (5 to 4)". */
+export function scaleInTitle(currentShards: number, targetShards: number): string {
+  const removed = plural(currentShards - targetShards, 'shard');
+  return `Remove ${removed} (${currentShards} to ${targetShards})`;
+}
+
+export function scaleTitle(
+  direction: ScaleDirection,
+  currentShards: number,
+  targetShards: number,
+): string {
+  return direction === 'in'
+    ? scaleInTitle(currentShards, targetShards)
+    : scaleOutTitle(currentShards, targetShards);
 }
 
 /** The page that shows a cluster's scaling recommendation. */

@@ -4,6 +4,7 @@ import {
   type ScaleRule,
   type ScaleTargetChange,
   type ScaleActedOnVerdict,
+  type ScaleDirection,
   type ScaleEvaluation,
   type ScaleEvidence,
   type ScaleRecommendation,
@@ -46,7 +47,50 @@ export interface ScaleLifetimeInput {
   // window is read, because the window still holds the load from before the change.
   hold: boolean;
   newId: () => string;
+  // The direction a new record opens in; an open record keeps its own. Out by default.
+  direction?: ScaleDirection;
 }
+
+// What one direction of an evaluation says: out reads the state, in the scale-in read.
+interface DirectionRead {
+  recommended: boolean;
+  target: number;
+  uncappedTarget: number;
+  rules: ScaleRule[];
+  // A measured minute that restarts the clear clock even when not recommended.
+  minuteHolds: boolean;
+}
+
+function readOf(evaluation: ScaleEvaluation, direction: ScaleDirection): DirectionRead {
+  if (direction === 'in') {
+    const target = evaluation.scaleIn?.targetShards ?? evaluation.currentShards;
+    return {
+      recommended: evaluation.scaleIn?.recommended === true,
+      target,
+      uncappedTarget: target,
+      // Scale in holds on CPU and on memory together.
+      rules: ['cpu', 'memory'],
+      // A minute that is not recommended is one in which the scale-in condition does not
+      // hold, so it counts toward the clear.
+      minuteHolds: false,
+    };
+  }
+  const target = evaluation.targetShards ?? evaluation.currentShards;
+  // In rebalance first and key level the load is not one more shards would fix, so a
+  // minute over the line counts as quiet.
+  const quietState = evaluation.state === 'rebalance_first' || evaluation.state === 'key_level';
+  return {
+    recommended: evaluation.state === 'recommended',
+    target,
+    uncappedTarget: evaluation.uncappedTarget ?? target,
+    rules: evaluation.rules,
+    minuteHolds: evaluation.latestMinuteOver && !quietState,
+  };
+}
+
+// A target further from the current count: more shards out, fewer in.
+const further = (direction: ScaleDirection, target: number, than: number): boolean =>
+  direction === 'in' ? target < than : target > than;
 
 function evidenceOf(evaluation: ScaleEvaluation): ScaleEvidence {
   return {
@@ -57,15 +101,22 @@ function evidenceOf(evaluation: ScaleEvaluation): ScaleEvidence {
     primaries: evaluation.primaries,
     context: evaluation.context,
     slotStats: evaluation.slotStats,
+    scaleIn: evaluation.scaleIn,
   };
 }
 
-function opened(evaluation: ScaleEvaluation, now: number, id: string): ScaleRecommendation {
-  const target = evaluation.targetShards as number;
+function opened(
+  evaluation: ScaleEvaluation,
+  read: DirectionRead,
+  direction: ScaleDirection,
+  now: number,
+  id: string,
+): ScaleRecommendation {
+  const target = read.target;
   return {
     id,
     clusterId: evaluation.clusterId,
-    direction: 'out',
+    direction,
     status: 'open',
     openedAt: now,
     updatedAt: now,
@@ -77,8 +128,8 @@ function opened(evaluation: ScaleEvaluation, now: number, id: string): ScaleReco
     closedAt: null,
     currentShards: evaluation.currentShards,
     targetShards: target,
-    uncappedTarget: evaluation.uncappedTarget ?? target,
-    rules: evaluation.rules,
+    uncappedTarget: read.uncappedTarget,
+    rules: read.rules,
     evidence: evidenceOf(evaluation),
     targetHistory: [{ at: now, from: null, to: target }],
     snooze: null,
@@ -91,8 +142,10 @@ const usesMemory = (record: Pick<ScaleRecommendation, 'rules'>) =>
 
 /**
  * One step of a recommendation's life, run after each evaluation: open, update in
- * place, clear after 24 measured hours under the line, end a snooze, and mark acted on
- * when the shard count grows.
+ * place, clear after 24 measured hours in which its condition does not hold, end a
+ * snooze, and mark acted on when the shard count moves the recommended way. Scale out
+ * clears after 24 hours under the line, scale in after 24 hours in which one shard
+ * fewer is not recommended.
  */
 export function advanceScaleRecommendation(input: ScaleLifetimeInput): ScaleLifetimeStep {
   const { now, evaluation } = input;
@@ -100,28 +153,32 @@ export function advanceScaleRecommendation(input: ScaleLifetimeInput): ScaleLife
   const fresh =
     evaluation.latestCompleteAt !== null && now - evaluation.latestCompleteAt <= QUIET_GAP_MS;
   if (!input.open) {
-    if (evaluation.state !== 'recommended' || input.hold || !fresh) {
+    const direction = input.direction ?? 'out';
+    const read = readOf(evaluation, direction);
+    if (!read.recommended || input.hold || !fresh) {
       return { created: null, updated: null, events: [] };
     }
-    const record = opened(evaluation, now, input.newId());
+    const record = opened(evaluation, read, direction, now, input.newId());
     return { created: record, updated: null, events: [{ kind: 'opened', record }] };
   }
 
   const record: ScaleRecommendation = structuredClone(input.open);
+  const direction = record.direction;
+  const read = readOf(evaluation, direction);
   const shardStep = shardCountStep(record, evaluation, now);
   if (shardStep.actedOn) return shardStep.actedOn;
   let changed = shardStep.changed;
   const shards = evaluation.currentShards;
 
-  if (evaluation.state === 'recommended') {
+  if (read.recommended) {
     if (!fresh) return { created: null, updated: changed ? record : null, events: [] };
     const previous = record.targetShards;
-    const target = evaluation.targetShards as number;
+    const target = read.target;
     Object.assign(record, {
       currentShards: shards,
       targetShards: target,
-      uncappedTarget: evaluation.uncappedTarget ?? target,
-      rules: evaluation.rules,
+      uncappedTarget: read.uncappedTarget,
+      rules: read.rules,
       evidence: evidenceOf(evaluation),
       lastRecommendedAt: now,
       updatedAt: now,
@@ -137,13 +194,17 @@ export function advanceScaleRecommendation(input: ScaleLifetimeInput): ScaleLife
         { at: now, from: previous, to: target },
       ]);
     }
-    // The snooze ends early when the target rises above what it was when snoozed.
-    const snoozeEnded = record.snooze !== null && target > record.snooze.target;
+    // The snooze ends early when the target moves past what it was when snoozed: above
+    // it for scale out, below it for scale in.
+    const snoozeEnded = record.snooze !== null && further(direction, target, record.snooze.target);
     if (snoozeEnded) record.snooze = null;
-    // A target that swings back and forth is announced only when it passes the highest
-    // target already announced.
-    const announce = !record.snooze && (target > record.highestTarget || snoozeEnded);
-    if (announce) record.highestTarget = Math.max(record.highestTarget, target);
+    // A target that swings back and forth is announced only when it passes the furthest
+    // target already announced, kept in highestTarget (the lowest one for scale in).
+    const announce =
+      !record.snooze && (further(direction, target, record.highestTarget) || snoozeEnded);
+    if (announce && further(direction, target, record.highestTarget)) {
+      record.highestTarget = target;
+    }
     const events: ScaleLifetimeEvent[] = announce
       ? [{ kind: 'target_raised', record, from: previous }]
       : [];
@@ -156,10 +217,8 @@ export function advanceScaleRecommendation(input: ScaleLifetimeInput): ScaleLife
     return { created: null, updated: changed ? record : null, events: [] };
   }
   // A minute over the line restarts the clock, so a load that comes back keeps the
-  // same recommendation while the window fills again. In rebalance first and key level
-  // the load is not one more shards would fix, so such a minute counts as quiet.
-  const quietState = evaluation.state === 'rebalance_first' || evaluation.state === 'key_level';
-  if (evaluation.latestMinuteOver && !quietState) {
+  // same recommendation while the window fills again.
+  if (read.minuteHolds) {
     record.quietMs = 0;
     record.quietCountedAt = null;
   } else if (record.quietCountedAt === null || now - record.quietCountedAt > QUIET_GAP_MS) {
@@ -182,7 +241,8 @@ export function advanceScaleRecommendation(input: ScaleLifetimeInput): ScaleLife
 }
 
 // The part of a step that does not depend on the per-slot facts: a snooze that ran out,
-// and the shard count. It changes record in place.
+// and the shard count. A count that moved the recommended way marks the record acted
+// on; one that moved the other way is the new current count. It changes record in place.
 function shardCountStep(
   record: ScaleRecommendation,
   evaluation: ScaleEvaluation,
@@ -195,7 +255,7 @@ function shardCountStep(
   }
   const shards = evaluation.currentShards;
   const readable = evaluation.state !== 'not_supported' && shards > 0;
-  if (readable && shards > record.currentShards) {
+  if (readable && further(record.direction, shards, record.currentShards)) {
     record.status = 'acted_on';
     record.closedAt = now;
     record.updatedAt = now;
@@ -225,8 +285,10 @@ function shardCountStep(
       },
     };
   }
-  if (readable && shards < record.currentShards) {
+  if (readable && shards !== record.currentShards) {
     record.currentShards = shards;
+    // Scale in removes one shard at a time, from whatever the count is now.
+    if (record.direction === 'in') record.targetShards = shards - 1;
     changed = true;
   }
   return { changed, actedOn: null };
@@ -313,7 +375,7 @@ export function followActedOn(
   ) {
     follow.topology = evaluation.topology;
     follow.stableSince = now;
-    if (evaluation.currentShards > follow.shardsBefore) {
+    if (further(record.direction, evaluation.currentShards, follow.shardsBefore)) {
       follow.shardsAfter = evaluation.currentShards;
     }
     record.updatedAt = now;
@@ -363,7 +425,9 @@ const percentText = (value: number | null) =>
  * The verdict, in the outcomes ledger's vocabulary, from an evaluation of the after
  * window: improved when no rule fires, no_change when one still does, worse when the
  * average of a rule that fired rose, inconclusive when the window was not covered or a
- * rule that fired could not be read in it.
+ * rule that fired could not be read in it. After a shard was removed the load is meant
+ * to rise: improved when it stays under the scale-out lines, worse when a scale-out rule
+ * fires.
  */
 export function judgeActedOn(
   pending: ScaleRecommendation,
@@ -401,13 +465,24 @@ export function judgeActedOn(
       now,
     );
   }
+  const summary = `CPU average ${percentText(actedOn.before.cpuAvg)} before, ${percentText(after.cpu.avg)} after; memory average ${percentText(actedOn.before.memoryAvg)} before, ${percentText(after.memory.avg)} after.`;
+  const fires = after.cpu.fired || after.memory.fired || after.memory.forecast?.fired === true;
+  if (pending.direction === 'in') {
+    return fires
+      ? verdictOf(pending, 'worse', measured, `A scale-out rule fires. ${summary}`, now)
+      : verdictOf(
+          pending,
+          'improved',
+          measured,
+          `The load stays under the scale-out lines. ${summary}`,
+          now,
+        );
+  }
   const cpuRose = pending.rules.includes('cpu') && rose(actedOn.before.cpuAvg, after.cpu.avg);
   const memoryRose = usesMemory(pending) && rose(actedOn.before.memoryAvg, after.memory.avg);
-  const summary = `CPU average ${percentText(actedOn.before.cpuAvg)} before, ${percentText(after.cpu.avg)} after; memory average ${percentText(actedOn.before.memoryAvg)} before, ${percentText(after.memory.avg)} after.`;
   if (cpuRose || memoryRose) {
     return verdictOf(pending, 'worse', measured, `The load rose. ${summary}`, now);
   }
-  const fires = after.cpu.fired || after.memory.fired || after.memory.forecast?.fired === true;
   if (fires) {
     return verdictOf(pending, 'no_change', measured, `A rule still fires. ${summary}`, now);
   }
