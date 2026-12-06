@@ -140,12 +140,6 @@ export function matchByHost(host: string | undefined): Provider | null {
   }
   return null;
 }
-
-/** An ElastiCache Serverless endpoint, which hides its shards behind one address. */
-export function isElastiCacheServerlessHost(host: string | undefined): boolean {
-  return (host ?? '').toLowerCase().endsWith('.serverless.cache.amazonaws.com');
-}
-
 function matchByServerInfo(server: Record<string, string | undefined>): Provider | null {
   const os = (server.os ?? '').toLowerCase();
 

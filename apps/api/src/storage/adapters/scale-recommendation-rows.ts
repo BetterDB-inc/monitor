@@ -52,6 +52,10 @@ export const SCALE_RECOMMENDATION_DDL = `
     opened_at BIGINT NOT NULL,
     updated_at BIGINT NOT NULL,
     last_recommended_at BIGINT NOT NULL,
+    quiet_ms BIGINT NOT NULL,
+    quiet_counted_at BIGINT,
+    revision INTEGER NOT NULL,
+    pending_verdict INTEGER NOT NULL,
     closed_at BIGINT,
     acted_on_at BIGINT,
     current_shards INTEGER NOT NULL,
@@ -148,6 +152,10 @@ export const RECOMMENDATION_COLUMNS = [
   'opened_at',
   'updated_at',
   'last_recommended_at',
+  'quiet_ms',
+  'quiet_counted_at',
+  'revision',
+  'pending_verdict',
   'closed_at',
   'acted_on_at',
   'current_shards',
@@ -169,6 +177,11 @@ export function recommendationParams(record: ScaleRecommendation): unknown[] {
     record.openedAt,
     record.updatedAt,
     record.lastRecommendedAt,
+    record.quietMs,
+    record.quietCountedAt,
+    record.revision,
+    // Kept as a column so pruning can spare a record whose verdict is still pending.
+    record.actedOn?.verdict === 'pending' ? 1 : 0,
     record.closedAt,
     record.actedOn?.at ?? null,
     record.currentShards,
@@ -198,6 +211,9 @@ export function recommendationFromRow(row: Record<string, unknown>): ScaleRecomm
     openedAt: Number(row.opened_at),
     updatedAt: Number(row.updated_at),
     lastRecommendedAt: Number(row.last_recommended_at),
+    quietMs: Number(row.quiet_ms),
+    quietCountedAt: numberOrNull(row.quiet_counted_at),
+    revision: Number(row.revision),
     closedAt: numberOrNull(row.closed_at),
     currentShards: Number(row.current_shards),
     targetShards: Number(row.target_shards),
@@ -209,6 +225,27 @@ export function recommendationFromRow(row: Record<string, unknown>): ScaleRecomm
     actedOn: json(row.acted_on) as ScaleRecommendation['actedOn'],
   };
 }
+
+// The columns and parameters of a conditional update: every column but the id, with the
+// revision bumped, for a row that still has the revision the record was read at.
+export function recommendationUpdate(record: ScaleRecommendation): {
+  columns: string[];
+  params: unknown[];
+  id: string;
+  expectedRevision: number;
+} {
+  const params = recommendationParams({ ...record, revision: record.revision + 1 });
+  return {
+    columns: RECOMMENDATION_COLUMNS.slice(1),
+    params: params.slice(1),
+    id: record.id,
+    expectedRevision: record.revision,
+  };
+}
+
+// Closed records older than the cutoff, except one acted on whose verdict is pending.
+export const PRUNABLE_RECOMMENDATION =
+  "status <> 'open' AND pending_verdict = 0 AND closed_at IS NOT NULL AND closed_at <";
 
 export function evaluationFromColumn(value: unknown): ScaleEvaluation | null {
   try {

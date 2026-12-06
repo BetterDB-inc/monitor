@@ -1,5 +1,7 @@
 import {
   SCALE_CLEAR_AFTER_MS,
+  SCALE_TARGET_HISTORY_MAX,
+  type ScaleTargetChange,
   type ScaleActedOnVerdict,
   type ScaleEvaluation,
   type ScaleEvidence,
@@ -12,6 +14,9 @@ const HOUR_MS = 60 * 60_000;
 const DAY_MS = 24 * HOUR_MS;
 // The after window starts once the shard count has been stable for an hour.
 export const SCALE_SETTLE_MS = HOUR_MS;
+// Two measured minutes further apart than this have unmeasured time between them,
+// which does not count toward the clear clock.
+const QUIET_GAP_MS = 2 * 60_000;
 // An acted-on recommendation whose after window never comes is judged inconclusive.
 export const SCALE_JUDGE_DEADLINE_MS = 7 * DAY_MS;
 
@@ -62,6 +67,9 @@ function opened(evaluation: ScaleEvaluation, now: number, id: string): ScaleReco
     openedAt: now,
     updatedAt: now,
     lastRecommendedAt: now,
+    quietMs: 0,
+    quietCountedAt: null,
+    revision: 0,
     closedAt: null,
     currentShards: evaluation.currentShards,
     targetShards: target,
@@ -79,8 +87,8 @@ const usesMemory = (record: Pick<ScaleRecommendation, 'rules'>) =>
 
 /**
  * One step of a recommendation's life, run after each evaluation: open, update in
- * place, clear after 24 hours without a break of the condition being false, end a
- * snooze, and mark acted on when the shard count grows.
+ * place, clear after 24 measured hours under the line, end a snooze, and mark acted on
+ * when the shard count grows.
  */
 export function advanceScaleRecommendation(input: ScaleLifetimeInput): ScaleLifetimeStep {
   const { now, evaluation } = input;
@@ -133,6 +141,7 @@ export function advanceScaleRecommendation(input: ScaleLifetimeInput): ScaleLife
 
   if (evaluation.state === 'recommended') {
     const previous = record.targetShards;
+    const highest = Math.max(...record.targetHistory.map((change) => change.to), previous);
     const target = evaluation.targetShards as number;
     Object.assign(record, {
       currentShards: shards,
@@ -142,35 +151,62 @@ export function advanceScaleRecommendation(input: ScaleLifetimeInput): ScaleLife
       evidence: evidenceOf(evaluation),
       lastRecommendedAt: now,
       updatedAt: now,
+      quietMs: 0,
+      quietCountedAt: null,
     });
-    if (target !== previous) record.targetHistory.push({ at: now, from: previous, to: target });
-    const events: ScaleLifetimeEvent[] = [];
-    if (target > previous) {
-      // The snooze ends early when the target rises above what it was when snoozed.
-      if (record.snooze && target > record.snooze.target) record.snooze = null;
-      if (!record.snooze) events.push({ kind: 'target_raised', record, from: previous });
+    if (target !== previous) {
+      record.targetHistory = cappedHistory([
+        ...record.targetHistory,
+        { at: now, from: previous, to: target },
+      ]);
     }
+    // The snooze ends early when the target rises above what it was when snoozed.
+    const snoozeEnded = record.snooze !== null && target > record.snooze.target;
+    if (snoozeEnded) record.snooze = null;
+    // A target that swings back and forth is announced only when it passes the highest
+    // target the recommendation has had.
+    const events: ScaleLifetimeEvent[] =
+      !record.snooze && (target > highest || snoozeEnded)
+        ? [{ kind: 'target_raised', record, from: previous }]
+        : [];
     return { created: null, updated: record, events };
   }
 
-  // A minute over the line keeps the clock from running, so a load that comes back
-  // before 24 hours keeps the same recommendation while the window fills again.
-  if (evaluation.latestMinuteOver) {
-    record.lastRecommendedAt = now;
-    record.updatedAt = now;
-    return { created: null, updated: record, events: [] };
+  // Only measured minutes move the clock: a minute with no tick, or with a primary
+  // missing, neither counts toward the 24 hours nor restarts them.
+  if (!evaluation.latestMinuteMeasured) {
+    return { created: null, updated: changed ? record : null, events: [] };
   }
-  if (now - record.lastRecommendedAt >= SCALE_CLEAR_AFTER_MS) {
+  // A minute over the line restarts the clock, so a load that comes back keeps the
+  // same recommendation while the window fills again. In rebalance first and key level
+  // the load is not one more shards would fix, so such a minute counts as quiet.
+  const quietState = evaluation.state === 'rebalance_first' || evaluation.state === 'key_level';
+  if (evaluation.latestMinuteOver && !quietState) {
+    record.quietMs = 0;
+    record.quietCountedAt = null;
+  } else if (record.quietCountedAt === null || now - record.quietCountedAt > QUIET_GAP_MS) {
+    record.quietCountedAt = now;
+  } else if (now > record.quietCountedAt) {
+    record.quietMs += now - record.quietCountedAt;
+    record.quietCountedAt = now;
+  }
+  record.updatedAt = now;
+  if (record.quietMs >= SCALE_CLEAR_AFTER_MS) {
     record.status = 'cleared';
     record.closedAt = now;
-    record.updatedAt = now;
     return {
       created: null,
       updated: record,
       events: record.snooze ? [] : [{ kind: 'cleared', record }],
     };
   }
-  return { created: null, updated: changed ? record : null, events: [] };
+  return { created: null, updated: record, events: [] };
+}
+
+// Keeps the first target and the most recent ones, so the row does not grow without end.
+function cappedHistory(history: ScaleTargetChange[]): ScaleTargetChange[] {
+  if (history.length <= SCALE_TARGET_HISTORY_MAX + 1) return history;
+  return [history[0], ...history.slice(-SCALE_TARGET_HISTORY_MAX)];
 }
 
 /** Closes an open recommendation at once, when its cluster's setting is turned off. */
@@ -220,7 +256,8 @@ export function followActedOn(
   now: number,
 ): ScaleFollowStep {
   const actedOn = pending.actedOn;
-  if (!actedOn || actedOn.verdict !== 'pending') return { record: pending, changed: false, due: null };
+  if (!actedOn || actedOn.verdict !== 'pending')
+    return { record: pending, changed: false, due: null };
   const record: ScaleRecommendation = structuredClone(pending);
   const follow = record.actedOn as NonNullable<ScaleRecommendation['actedOn']>;
   let changed = false;

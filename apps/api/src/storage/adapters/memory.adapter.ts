@@ -1669,9 +1669,14 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     return record;
   }
 
-  async updateScaleRecommendation(record: ScaleRecommendation): Promise<void> {
-    if (!this.scaleRecommendations.has(record.id)) return;
-    this.scaleRecommendations.set(record.id, structuredClone(record));
+  async updateScaleRecommendation(record: ScaleRecommendation): Promise<boolean> {
+    const stored = this.scaleRecommendations.get(record.id);
+    if (!stored || stored.revision !== record.revision) return false;
+    this.scaleRecommendations.set(
+      record.id,
+      structuredClone({ ...record, revision: record.revision + 1 }),
+    );
+    return true;
   }
 
   async getScaleRecommendation(id: string): Promise<ScaleRecommendation | null> {
@@ -1698,7 +1703,13 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
   async pruneOldScaleRecommendations(cutoffTimestamp: number): Promise<number> {
     let pruned = 0;
     for (const [id, record] of this.scaleRecommendations) {
-      if (record.status !== 'open' && record.closedAt !== null && record.closedAt < cutoffTimestamp) {
+      const pending = record.actedOn?.verdict === 'pending';
+      if (
+        record.status !== 'open' &&
+        !pending &&
+        record.closedAt !== null &&
+        record.closedAt < cutoffTimestamp
+      ) {
         this.scaleRecommendations.delete(id);
         pruned++;
       }

@@ -1,12 +1,21 @@
-import { Inject, Injectable, Logger, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
+import {
+  Inject,
+  Injectable,
+  Logger,
+  OnModuleDestroy,
+  OnModuleInit,
+  Optional,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'crypto';
 import {
   DEFAULT_SCALE_RECOMMENDATION_SETTINGS,
   Feature,
   SCALE_FORECAST_FIT_MS,
+  SCALE_MEMORY_SAMPLE_RETENTION_MS,
   SCALE_SAMPLE_RETENTION_MS,
   WEBHOOK_EVENTS_PRO_SERVICE,
+  isElastiCacheServerlessHost,
   parseScaleRecommendationSettings,
   scaleRecommendationPath,
   type ClusterLoadTotal,
@@ -31,7 +40,7 @@ import { ClusterIdentityService } from '@app/cluster/cluster-identity.service';
 import { ClusterMetricsService } from '@app/cluster/cluster-metrics.service';
 import { ShardLoadService } from '@app/cluster/shard-load.service';
 import type { ShardLoadSample } from '@app/cluster/shard-load';
-import { isElastiCacheServerlessHost } from '@app/monitor/provider-detector';
+import { withTimeout } from '@app/common/utils/with-timeout';
 import { LicenseService } from '@proprietary/licenses';
 import { PlacementService } from '../placement/placement.service';
 import {
@@ -41,7 +50,11 @@ import {
   type RebalanceShard,
 } from '../anomaly-detection/rebalance-planner';
 import { ScaleCollector } from './scale-collector';
-import { DialingNodeReader, type ScaleNodeReader } from './scale-node-reader';
+import {
+  DialingNodeReader,
+  SCALE_INFO_TIMEOUT_MS,
+  type ScaleNodeReader,
+} from './scale-node-reader';
 import {
   NO_SLOT_MOVES,
   evaluateScale,
@@ -67,6 +80,9 @@ const TOTALS_REFRESH_MS = 10 * 60_000;
 // A shard load sample older than this no longer describes the cluster.
 const SHARD_LOAD_FRESH_MS = 2 * 60_000;
 const HISTORY_LIMIT = 50;
+// A snooze, an unsnooze or a settings change that loses a write to another monitor reads
+// the record again this many times before it gives up.
+const WRITE_ATTEMPTS = 3;
 // Placement reasons that mean moving slots cannot be done here, even though placement
 // can still show a plan: a managed service, or a server that cannot move slots.
 const SLOT_MOVE_BLOCKERS: readonly PlacementSupportReason[] = [
@@ -87,6 +103,19 @@ export class ScaleRecommendationNotOpen extends Error {
   }
 }
 
+export class ScaleRecommendationConflict extends Error {
+  constructor() {
+    super('The scaling recommendation changed while this request ran. Try again.');
+  }
+}
+
+interface ClusterSupport {
+  reason: ScaleNotSupportedReason | null;
+  // False when a check did not answer in time: this minute is not measured, and that is
+  // not a reason the cluster is unsupported.
+  measurable: boolean;
+}
+
 type WebhookPort = Pick<
   IWebhookEventsProService,
   'dispatchScaleRecommended' | 'dispatchScaleRecommendationCleared'
@@ -94,6 +123,9 @@ type WebhookPort = Pick<
 
 @Injectable()
 export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy {
+  // Every call the tick makes to a cluster, or to a service that reads one, is bounded so
+  // one cluster that hangs cannot stall the others.
+  static CALL_TIMEOUT_MS = SCALE_INFO_TIMEOUT_MS;
   private readonly logger = new Logger(ScaleRecommendationService.name);
   private interval: ReturnType<typeof setInterval> | null = null;
   private running = false;
@@ -157,13 +189,24 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
       this.forgetRemoved(clusters.map((connection) => connection.id));
       if (now - this.lastPruneAt >= PRUNE_INTERVAL_MS) {
         this.lastPruneAt = now;
-        await this.storage.pruneOldClusterNodeLoadSamples(now - SCALE_SAMPLE_RETENTION_MS);
+        await this.storage.pruneOldClusterNodeLoadSamples(now - this.sampleRetentionMs());
       }
     } catch (error) {
       this.logger.error(`Scaling recommendation tick failed: ${describe(error)}`);
     } finally {
       this.running = false;
     }
+  }
+
+  // In-memory storage keeps the samples in the heap, so it keeps 7 days, which still
+  // covers the memory forecast; durable storage keeps 35.
+  sampleRetentionMs(): number {
+    const storageType = String(this.config?.get('STORAGE_TYPE') ?? 'memory').toLowerCase();
+    return storageType === 'memory' ? SCALE_MEMORY_SAMPLE_RETENTION_MS : SCALE_SAMPLE_RETENTION_MS;
+  }
+
+  private bounded<T>(call: Promise<T>, what: string): Promise<T> {
+    return withTimeout(call, ScaleRecommendationService.CALL_TIMEOUT_MS, `${what} timed out`);
   }
 
   private forgetRemoved(present: string[]): void {
@@ -182,17 +225,24 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     const clusterId = connection.id;
     try {
       const settings = await this.settingsOf(clusterId);
-      const reason = await this.unsupportedReason(connection, settings);
+      const support = await this.supportOf(connection, settings);
       let evaluation: ScaleEvaluation;
-      if (reason) {
+      if (support.reason) {
         this.collector?.forget(clusterId);
-        evaluation = notSupportedEvaluation(clusterId, now, reason);
+        evaluation = notSupportedEvaluation(clusterId, now, support.reason);
       } else {
-        await this.collect(clusterId, now);
+        if (support.measurable) await this.collect(clusterId, now);
         evaluation = await this.evaluate(clusterId, settings, now);
       }
       await this.saveEvaluation(evaluation);
-      await this.withLock(clusterId, () => this.advance(clusterId, evaluation, settings, now));
+      const written = await this.withLock(clusterId, () =>
+        this.advance(clusterId, evaluation, settings, now),
+      );
+      if (!written) {
+        this.logger.debug(
+          `Scaling recommendation of ${clusterId} was changed by another writer; the next tick picks it up`,
+        );
+      }
     } catch (error) {
       this.logger.warn(`Scaling recommendation failed for ${clusterId}: ${describe(error)}`);
     }
@@ -206,20 +256,30 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     else this.unsupportedSaved.delete(clusterId);
   }
 
-  private async unsupportedReason(
+  private async supportOf(
     connection: Pick<ConnectionStatus, 'id' | 'host' | 'isConnected' | 'capabilities'>,
     settings: ScaleRecommendationSettings,
-  ): Promise<ScaleNotSupportedReason | null> {
-    if (!settings.enabled) return 'disabled';
-    if (!connection.isConnected) return 'not_connected';
-    if (connection.capabilities?.clusterEnabled !== true) return 'not_cluster';
-    if (isElastiCacheServerlessHost(connection.host)) return 'serverless';
+  ): Promise<ClusterSupport> {
+    const unsupported = (reason: ScaleNotSupportedReason) => ({ reason, measurable: false });
+    if (!settings.enabled) return unsupported('disabled');
+    if (!connection.isConnected) return unsupported('not_connected');
+    if (connection.capabilities?.clusterEnabled !== true) return unsupported('not_cluster');
+    if (isElastiCacheServerlessHost(connection.host)) return unsupported('serverless');
     if (!this.collector || !dialsDataNodes(this.registry.getConfig(connection.id))) {
-      return 'not_dialed';
+      return unsupported('not_dialed');
     }
-    const clusterWide = await this.clusterMetrics?.usesClusterWideSlotStats(connection.id);
-    if (clusterWide === false) return 'not_cluster_wide';
-    return null;
+    if (!this.clusterMetrics) return { reason: null, measurable: true };
+    let clusterWide: boolean | null;
+    try {
+      clusterWide = await this.bounded(
+        this.clusterMetrics.usesClusterWideSlotStats(connection.id),
+        'the cluster-wide check',
+      );
+    } catch {
+      return { reason: null, measurable: false };
+    }
+    if (clusterWide === false) return unsupported('not_cluster_wide');
+    return { reason: null, measurable: clusterWide !== null };
   }
 
   private async collect(clusterId: string, now: number): Promise<void> {
@@ -257,7 +317,15 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     });
     const totals = settings.forecastDays === null ? [] : await this.totalsOf(clusterId, now);
     const slotStats = await this.slotStatsOf(clusterId, now);
-    const input = { clusterId, now, settings, samples, totals, slotStats, slotMoves: NO_SLOT_MOVES };
+    const input = {
+      clusterId,
+      now,
+      settings,
+      samples,
+      totals,
+      slotStats,
+      slotMoves: NO_SLOT_MOVES,
+    };
     const first = evaluateScale(input);
     // Only a rule that fired on one busy primary asks placement whether slot moves help.
     if (!first.cpu.viaMaxOnly || first.keyLevel) return first;
@@ -278,7 +346,9 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
 
   private async rebalancePolicyOf(clusterId: string): Promise<RebalancePolicy> {
     if (!this.placement) return DEFAULT_REBALANCE_POLICY;
-    return this.placement.rebalancePolicyFor(clusterId).catch(() => DEFAULT_REBALANCE_POLICY);
+    return this.bounded(this.placement.rebalancePolicyFor(clusterId), 'the placement policy').catch(
+      () => DEFAULT_REBALANCE_POLICY,
+    );
   }
 
   private async slotStatsOf(clusterId: string, now: number): Promise<ScaleSlotStatsFacts> {
@@ -312,7 +382,10 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     const sample = this.freshShardLoad(clusterId, now);
     const shardLoad = this.shardLoad;
     if (!this.placement || !shardLoad || !sample) return NO_SLOT_MOVES;
-    const support = await this.placement.supportOf(clusterId).catch(() => null);
+    const support = await this.bounded(
+      this.placement.supportOf(clusterId),
+      'the placement support check',
+    ).catch(() => null);
     if (
       !support?.modes.recommend.available ||
       support.issues.some((issue) => SLOT_MOVE_BLOCKERS.includes(issue.reason))
@@ -336,7 +409,9 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
         const verdict = planRebalance(
           {
             hotShardId: nodeId,
-            shards: shards.map((shard) => (shard.shardId === nodeId ? { ...shard, hot: true } : shard)),
+            shards: shards.map((shard) =>
+              shard.shardId === nodeId ? { ...shard, hot: true } : shard,
+            ),
             slots,
           },
           policy,
@@ -377,20 +452,27 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     return actedOn.find((record) => record.actedOn?.verdict === 'pending') ?? null;
   }
 
+  // One step of the lifetime. Every write is conditional on the revision that was read;
+  // webhooks go out only after it succeeded. False when another writer changed a record
+  // first: nothing is sent, and the next tick does the work again.
   private async advance(
     clusterId: string,
     evaluation: ScaleEvaluation,
     settings: ScaleRecommendationSettings,
     now: number,
-  ): Promise<void> {
+  ): Promise<boolean> {
     let pending = await this.pendingOf(clusterId);
-    if (pending) pending = await this.follow(clusterId, pending, evaluation, settings, now);
+    if (pending) {
+      const followed = await this.follow(clusterId, pending, evaluation, settings, now);
+      if (!followed.written) return false;
+      pending = followed.pending;
+    }
     const open = await this.openOf(clusterId);
     if (open && !settings.enabled) {
       const { updated, events } = clearScaleRecommendation(open, now);
-      await this.storage.updateScaleRecommendation(updated);
+      if (!(await this.storage.updateScaleRecommendation(updated))) return false;
       await this.notify(clusterId, events, 'disabled');
-      return;
+      return true;
     }
     const step = advanceScaleRecommendation({
       now,
@@ -402,10 +484,13 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     if (step.created) {
       const created = await this.storage.createScaleRecommendation(step.created);
       // Another monitor on the same storage opened it first; it sends the webhook.
-      if (!created) return;
+      if (!created) return true;
     }
-    if (step.updated) await this.storage.updateScaleRecommendation(step.updated);
+    if (step.updated && !(await this.storage.updateScaleRecommendation(step.updated))) {
+      return false;
+    }
     await this.notify(clusterId, step.events);
+    return true;
   }
 
   private async follow(
@@ -414,7 +499,7 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     evaluation: ScaleEvaluation,
     settings: ScaleRecommendationSettings,
     now: number,
-  ): Promise<ScaleRecommendation | null> {
+  ): Promise<{ pending: ScaleRecommendation | null; written: boolean }> {
     const step = followActedOn(pending, evaluation, settings.windowMinutes, now);
     let record = step.record;
     if (step.due) {
@@ -426,7 +511,10 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
       const after = evaluateScale({
         clusterId,
         now: step.due.to,
-        settings: { ...settings, windowMinutes: Math.round((step.due.to - step.due.from) / 60_000) },
+        settings: {
+          ...settings,
+          windowMinutes: Math.round((step.due.to - step.due.from) / 60_000),
+        },
         samples,
         totals: [],
         slotStats: { state: 'unsupported', pinned: new Map() },
@@ -434,8 +522,12 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
       });
       record = judgeActedOn(record, after, step.due, now);
     }
-    if (step.changed || record !== step.record) await this.storage.updateScaleRecommendation(record);
-    return record.actedOn?.verdict === 'pending' ? record : null;
+    if (step.changed || record !== step.record) {
+      if (!(await this.storage.updateScaleRecommendation(record))) {
+        return { pending: null, written: false };
+      }
+    }
+    return { pending: record.actedOn?.verdict === 'pending' ? record : null, written: true };
   }
 
   private async notify(
@@ -482,7 +574,9 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
           });
         }
       } catch (error) {
-        this.logger.warn(`Scaling recommendation webhook failed for ${clusterId}: ${describe(error)}`);
+        this.logger.warn(
+          `Scaling recommendation webhook failed for ${clusterId}: ${describe(error)}`,
+        );
       }
     }
   }
@@ -538,16 +632,30 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
   ): Promise<void> {
     const connection = this.registry.list().find((each) => each.id === clusterId);
     if (!connection) return;
+    let evaluation: ScaleEvaluation;
     try {
-      const reason = await this.unsupportedReason(connection, settings);
-      const evaluation = reason
-        ? notSupportedEvaluation(clusterId, now, reason)
+      const support = await this.supportOf(connection, settings);
+      evaluation = support.reason
+        ? notSupportedEvaluation(clusterId, now, support.reason)
         : await this.evaluate(clusterId, settings, now);
       await this.saveEvaluation(evaluation, true);
-      await this.withLock(clusterId, () => this.advance(clusterId, evaluation, settings, now));
     } catch (error) {
-      this.logger.warn(`Scaling recommendation could not be evaluated for ${clusterId}: ${describe(error)}`);
+      this.logger.warn(
+        `Scaling recommendation could not be evaluated for ${clusterId}: ${describe(error)}`,
+      );
+      return;
     }
+    await this.retried(clusterId, () => this.advance(clusterId, evaluation, settings, now));
+  }
+
+  // Runs a read-change-write under the cluster's lock, reading again when another
+  // monitor wrote the record in between, and gives up after a few attempts.
+  private async retried<T>(clusterId: string, attempt: () => Promise<T | false>): Promise<T> {
+    for (let tries = 0; tries < WRITE_ATTEMPTS; tries++) {
+      const result = await this.withLock(clusterId, attempt);
+      if (result !== false) return result;
+    }
+    throw new ScaleRecommendationConflict();
   }
 
   async snooze(
@@ -557,23 +665,23 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     by: { userId: string; email: string | null } | null,
   ): Promise<ScaleRecommendation> {
     const clusterId = this.clusterIdOf(connectionId);
-    return this.withLock(clusterId, async () => {
+    return this.retried(clusterId, async () => {
       const open = await this.openOf(clusterId);
       if (!open) throw new ScaleRecommendationNotOpen();
       const snoozed = snoozeScaleRecommendation(open, days, note, by, Date.now());
-      await this.storage.updateScaleRecommendation(snoozed);
-      return snoozed;
+      if (!(await this.storage.updateScaleRecommendation(snoozed))) return false;
+      return { ...snoozed, revision: snoozed.revision + 1 };
     });
   }
 
   async unsnooze(connectionId: string): Promise<ScaleRecommendation> {
     const clusterId = this.clusterIdOf(connectionId);
-    return this.withLock(clusterId, async () => {
+    return this.retried(clusterId, async () => {
       const open = await this.openOf(clusterId);
       if (!open) throw new ScaleRecommendationNotOpen();
       const record = { ...open, snooze: null, updatedAt: Date.now() };
-      await this.storage.updateScaleRecommendation(record);
-      return record;
+      if (!(await this.storage.updateScaleRecommendation(record))) return false;
+      return { ...record, revision: record.revision + 1 };
     });
   }
 

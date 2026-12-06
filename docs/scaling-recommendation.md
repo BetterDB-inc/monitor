@@ -43,7 +43,7 @@ The section on the cluster page says why when a cluster is not supported. A clus
 
 - `cluster_enabled:1`;
 - a connection that reads the whole cluster: a seed connection with registered members, or a single connection whose discovery lists no other registered connection (the same rule the shard load uses);
-- every slot-owning primary answering `INFO`. A minute in which one primary does not answer is not counted, neither as over the line nor as under it.
+- every slot-owning primary answering `INFO`. A minute in which one primary does not answer is not counted, neither as over the line nor as under it. A primary the cluster flags `fail` still counts as a shard while it owns slots, so evaluation pauses until it answers again or its slots fail over.
 
 No install flag, sign-in or durable storage is needed. With `STORAGE_TYPE=memory` the history is lost on restart, and the section goes back to "Collecting data".
 
@@ -62,7 +62,7 @@ Once a minute BetterDB sends `INFO` to every slot-owning primary of each support
 | Command CPU of the primary's slots | The shard load, when per-slot stats are on |
 | Slot count | Cluster discovery |
 
-The rows are kept for 35 days. A shorter retention window, set in Settings or by `LOCAL_RETENTION_DAYS`, or the window of your BetterDB Cloud tier, applies when it is shorter. A 30-shard cluster holds about 1.5 million rows at 35 days.
+The rows are kept for 35 days on SQLite and PostgreSQL storage, and for 7 days with `STORAGE_TYPE=memory`, which holds them in memory; 7 days still covers the memory forecast. A shorter retention window, set in Settings or by `LOCAL_RETENTION_DAYS`, or the window of your BetterDB Cloud tier, applies when it is shorter. A 30-shard cluster holds about 1.5 million rows at 35 days.
 
 ### What CPU means
 
@@ -146,8 +146,8 @@ The line "No other shard has room for this load" that slot placement shows for a
 A cluster has at most one open recommendation in each direction.
 
 - **Open.** Created when the state first becomes Recommended. It is listed in the [actions inbox](actions.md#the-inbox) as a read-only item that links to the cluster page, and the `scale.recommended` webhook fires.
-- **Updated in place.** The target, evidence and notes follow the load. Each change of target is kept in the recommendation's history. When the target rises, `scale.recommended` fires again.
-- **Cleared.** When the state has been other than Recommended for 24 hours without a break. A minute over the line restarts the 24 hours, so a load that comes back keeps the same recommendation while the window fills again. A cleared recommendation stays in the history, and `scale.recommendation_cleared` fires.
+- **Updated in place.** The target, evidence and notes follow the load. Each change of target is kept in the recommendation's history (the first and the 50 most recent). When the target rises above the highest target the recommendation has had, `scale.recommended` fires again, so a target that swings back and forth does not send it each time.
+- **Cleared.** After 24 hours of measured minutes under the line. A minute over the line restarts the 24 hours, so a load that comes back keeps the same recommendation while the window fills again. In Rebalance first and Key level a minute over the line counts as under it, since more shards would not fix that load. Time that was not measured counts neither way: while the monitor is down, while it cannot connect, or while a primary does not answer, the 24 hours neither run nor restart. A cleared recommendation stays in the history, and `scale.recommendation_cleared` fires.
 - **Snoozed.** An admin can snooze a recommendation for 7 or 30 days, with an optional note. It keeps updating, shows as snoozed, leaves the inbox and sends no webhook. The snooze ends early when the target rises above the target it had when it was snoozed.
 - **Acted on.** See below.
 

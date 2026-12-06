@@ -53,7 +53,10 @@ function sample(over: Partial<ClusterNodeLoadSample> = {}): ClusterNodeLoadSampl
 }
 
 // Minutes back from NOW, three primaries each.
-function window(minutes: number, row: (node: number, minute: number) => Partial<ClusterNodeLoadSample>) {
+function window(
+  minutes: number,
+  row: (node: number, minute: number) => Partial<ClusterNodeLoadSample>,
+) {
   const rows: ClusterNodeLoadSample[] = [];
   for (let minute = minutes - 1; minute >= 0; minute--) {
     for (let node = 0; node < 3; node++) {
@@ -71,7 +74,10 @@ function window(minutes: number, row: (node: number, minute: number) => Partial<
   return rows;
 }
 
-const evaluate = (samples: ClusterNodeLoadSample[], settings = DEFAULT_SCALE_RECOMMENDATION_SETTINGS) =>
+const evaluate = (
+  samples: ClusterNodeLoadSample[],
+  settings = DEFAULT_SCALE_RECOMMENDATION_SETTINGS,
+) =>
   evaluateScale({
     clusterId: 'c',
     now: NOW,
@@ -99,9 +105,7 @@ describe('evaluateScale', () => {
 
   it('does not run the CPU rule when fewer than half of the primaries report a source', () => {
     const result = evaluate(
-      window(120, (node) =>
-        node === 0 ? { cpuBusy: 0.9 } : { cpuBusy: null, cpuSource: 'none' },
-      ),
+      window(120, (node) => (node === 0 ? { cpuBusy: 0.9 } : { cpuBusy: null, cpuSource: 'none' })),
     );
     expect(result.cpu).toMatchObject({ ran: false, notRunReason: 'few_sources' });
   });
@@ -144,14 +148,22 @@ describe('evaluateScale', () => {
   it('applies changed thresholds to the stored series', () => {
     const rows = window(120, () => ({ cpuBusy: 0.6 }));
     expect(evaluate(rows).state).toBe('ok');
-    const result = evaluate(rows, { ...DEFAULT_SCALE_RECOMMENDATION_SETTINGS, cpuAvgPercent: 55, targetPercent: 40 });
+    const result = evaluate(rows, {
+      ...DEFAULT_SCALE_RECOMMENDATION_SETTINGS,
+      cpuAvgPercent: 55,
+      targetPercent: 40,
+    });
     expect(result.state).toBe('recommended');
     // ceil(3 x 0.6 / 0.4) = 5
     expect(result.targetShards).toBe(5);
   });
 
   it('builds the chart series from complete minutes', () => {
-    const series = scaleSeriesOf(window(3, (node) => ({ cpuBusy: 0.2 * (node + 1) })), NOW, 120);
+    const series = scaleSeriesOf(
+      window(3, (node) => ({ cpuBusy: 0.2 * (node + 1) })),
+      NOW,
+      120,
+    );
     expect(series).toHaveLength(3);
     expect(series[0].cpuAvg).toBeCloseTo(0.4, 5);
     expect(series[0].cpuMax).toBeCloseTo(0.6, 5);
@@ -228,7 +240,10 @@ describe('settings', () => {
       'cpuMaxPercent: must not be below cpuAvgPercent',
       'memoryMaxAvgFloorPercent: must not be above memoryAvgPercent',
     ]);
-    expect('errors' in parseScaleRecommendationSettings({ ...DEFAULT_SCALE_RECOMMENDATION_SETTINGS, extra: 1 })).toBe(true);
+    expect(
+      'errors' in
+        parseScaleRecommendationSettings({ ...DEFAULT_SCALE_RECOMMENDATION_SETTINGS, extra: 1 }),
+    ).toBe(true);
   });
 
   it('reads stored settings field by field, with defaults for what does not read', () => {
@@ -259,15 +274,75 @@ describe('the lifetime of a recommendation', () => {
   const newId = () => 'rec-1';
 
   function opened(): ScaleRecommendation {
-    const step = advanceScaleRecommendation({ now: NOW, evaluation: recommended(), open: null, hold: false, newId });
+    const step = advanceScaleRecommendation({
+      now: NOW,
+      evaluation: recommended(),
+      open: null,
+      hold: false,
+      newId,
+    });
     return step.created as ScaleRecommendation;
   }
 
   it('opens once, and not while an acted-on recommendation is still judged', () => {
-    expect(opened()).toMatchObject({ id: 'rec-1', status: 'open', currentShards: 3, targetShards: 5 });
+    expect(opened()).toMatchObject({
+      id: 'rec-1',
+      status: 'open',
+      currentShards: 3,
+      targetShards: 5,
+    });
     expect(
-      advanceScaleRecommendation({ now: NOW, evaluation: recommended(), open: null, hold: true, newId }).created,
+      advanceScaleRecommendation({
+        now: NOW,
+        evaluation: recommended(),
+        open: null,
+        hold: true,
+        newId,
+      }).created,
     ).toBeNull();
+  });
+
+  it('announces a raised target only when it passes the highest target so far', () => {
+    let record = advanceScaleRecommendation({
+      now: NOW,
+      evaluation: recommended({ currentShards: 12, targetShards: 20, uncappedTarget: 20 }),
+      open: null,
+      hold: false,
+      newId,
+    }).created as ScaleRecommendation;
+    const raised: number[] = [];
+    [21, 20, 21, 22].forEach((target, index) => {
+      const step = advanceScaleRecommendation({
+        now: NOW + (index + 1) * MINUTE,
+        evaluation: recommended({
+          currentShards: 12,
+          targetShards: target,
+          uncappedTarget: target,
+        }),
+        open: record,
+        hold: false,
+        newId,
+      });
+      raised.push(...step.events.map((event) => event.record.targetShards));
+      record = step.updated as ScaleRecommendation;
+    });
+    expect(raised).toEqual([21, 22]);
+  });
+
+  it('keeps the first target and the most recent 50 in the history', () => {
+    let record = opened();
+    for (let index = 0; index < 120; index++) {
+      record = advanceScaleRecommendation({
+        now: NOW + (index + 1) * MINUTE,
+        evaluation: recommended({ targetShards: index % 2 === 0 ? 4 : 5 }),
+        open: record,
+        hold: false,
+        newId,
+      }).updated as ScaleRecommendation;
+    }
+    expect(record.targetHistory).toHaveLength(51);
+    expect(record.targetHistory[0]).toMatchObject({ from: null, to: 5 });
+    expect(record.targetHistory[50].at).toBe(NOW + 120 * MINUTE);
   });
 
   it('keeps a lowered target in the history without sending a webhook', () => {
@@ -296,7 +371,9 @@ describe('the lifetime of a recommendation', () => {
 
   it('clears at once when turned off, and sends nothing when snoozed', () => {
     const open = opened();
-    expect(clearScaleRecommendation(open, NOW).events.map((event) => event.kind)).toEqual(['cleared']);
+    expect(clearScaleRecommendation(open, NOW).events.map((event) => event.kind)).toEqual([
+      'cleared',
+    ]);
     const snoozed = snoozeScaleRecommendation(open, 30, 'later', null, NOW);
     expect(clearScaleRecommendation(snoozed, NOW).events).toEqual([]);
   });
@@ -316,7 +393,11 @@ describe('the lifetime of a recommendation', () => {
   function actedOn(): ScaleRecommendation {
     return advanceScaleRecommendation({
       now: NOW + MINUTE,
-      evaluation: recommended({ currentShards: 4, topology: 'a:1,b:1,c:1,d:1', cpu: { ...recommended().cpu, avg: 0.8 } }),
+      evaluation: recommended({
+        currentShards: 4,
+        topology: 'a:1,b:1,c:1,d:1',
+        cpu: { ...recommended().cpu, avg: 0.8 },
+      }),
       open: opened(),
       hold: false,
       newId,
@@ -325,7 +406,12 @@ describe('the lifetime of a recommendation', () => {
 
   it('judges inconclusive when the count does not settle within the deadline', () => {
     const record = actedOn();
-    const step = followActedOn(record, recommended({ topology: 'moving' }), 120, NOW + SCALE_JUDGE_DEADLINE_MS + MINUTE);
+    const step = followActedOn(
+      record,
+      recommended({ topology: 'moving' }),
+      120,
+      NOW + SCALE_JUDGE_DEADLINE_MS + MINUTE,
+    );
     expect(step.record.actedOn?.verdict).toBe('inconclusive');
   });
 

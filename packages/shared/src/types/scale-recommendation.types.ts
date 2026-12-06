@@ -227,6 +227,9 @@ export interface ScaleEvaluation {
   // recommendation stays open while minutes keep going over, even before the window
   // fills enough for the rule to hold again.
   latestMinuteOver: boolean;
+  // Every listed primary answered at this evaluation's own minute. Only measured
+  // minutes move the 24-hour clear clock.
+  latestMinuteMeasured: boolean;
   // The slot-owning primaries and their slot counts at the latest complete tick; it
   // changes while slots move, so an unchanged value means the topology is stable.
   topology: string;
@@ -281,9 +284,15 @@ export interface ScaleRecommendation {
   status: ScaleRecommendationStatus;
   openedAt: number;
   updatedAt: number;
-  // The last time the evaluation was `recommended` or a minute was over the line; 24
-  // hours after it the record clears.
+  // The last time the evaluation was `recommended`.
   lastRecommendedAt: number;
+  // Measured minutes under the line since the condition last held; the record clears
+  // at 24 hours. Minutes with no tick, or with a primary missing, do not count.
+  quietMs: number;
+  // The minute last added to quietMs, so each minute counts once.
+  quietCountedAt: number | null;
+  // Bumped by every write; a write that read an older revision is refused.
+  revision: number;
   closedAt: number | null;
   currentShards: number;
   targetShards: number;
@@ -374,6 +383,9 @@ export interface ScaleRecommendationClearedWebhookData extends ScaleRecommendati
 }
 
 export const SCALE_SAMPLE_RETENTION_MS = 35 * 24 * 60 * 60_000;
+// In-memory storage keeps the samples in the heap; 7 days still covers the forecast.
+export const SCALE_MEMORY_SAMPLE_RETENTION_MS = 7 * 24 * 60 * 60_000;
+export const SCALE_TARGET_HISTORY_MAX = 50;
 export const SCALE_CLEAR_AFTER_MS = 24 * 60 * 60_000;
 export const SCALE_FORECAST_FIT_MS = 7 * 24 * 60 * 60_000;
 export const SCALE_FORECAST_MIN_SPAN_MS = 24 * 60 * 60_000;

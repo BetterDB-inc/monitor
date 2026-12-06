@@ -7,7 +7,14 @@ import { ScaleRecommendationService } from '../scale-recommendation.service';
 import { notSupportedEvaluation } from '../scale-evaluator';
 
 const member = (role: 'admin' | 'member') => ({
-  actor: { userId: 'u1', email: 'a@example.com', role, isOwner: false, via: 'session' as const, tokenId: null },
+  actor: {
+    userId: 'u1',
+    email: 'a@example.com',
+    role,
+    isOwner: false,
+    via: 'session' as const,
+    tokenId: null,
+  },
 });
 
 async function setup(licensed: boolean) {
@@ -29,7 +36,9 @@ async function setup(licensed: boolean) {
     undefined,
     undefined,
     undefined,
-    { hasFeature: (feature: Feature) => licensed && feature === Feature.SCALING_RECOMMENDATION } as never,
+    {
+      hasFeature: (feature: Feature) => licensed && feature === Feature.SCALING_RECOMMENDATION,
+    } as never,
   );
   await storage.saveScaleEvaluation({
     ...notSupportedEvaluation('seed', 1_000, 'no_primaries'),
@@ -48,6 +57,9 @@ async function setup(licensed: boolean) {
     openedAt: 1_000,
     updatedAt: 1_000,
     lastRecommendedAt: 1_000,
+    quietMs: 0,
+    quietCountedAt: null,
+    revision: 0,
     closedAt: null,
     currentShards: 3,
     targetShards: 5,
@@ -98,11 +110,19 @@ describe('ScaleRecommendationController', () => {
 
   it('requires the scaling recommendation feature on every route but the state', () => {
     const reflector = new Reflector();
-    expect(reflector.get('requiredFeature', ScaleRecommendationController.prototype.get)).toBeUndefined();
-    for (const handler of ['history', 'getSettings', 'updateSettings', 'snooze', 'unsnooze'] as const) {
-      expect(reflector.get('requiredFeature', ScaleRecommendationController.prototype[handler])).toBe(
-        Feature.SCALING_RECOMMENDATION,
-      );
+    expect(
+      reflector.get('requiredFeature', ScaleRecommendationController.prototype.get),
+    ).toBeUndefined();
+    for (const handler of [
+      'history',
+      'getSettings',
+      'updateSettings',
+      'snooze',
+      'unsnooze',
+    ] as const) {
+      expect(
+        reflector.get('requiredFeature', ScaleRecommendationController.prototype[handler]),
+      ).toBe(Feature.SCALING_RECOMMENDATION);
     }
   });
 
@@ -112,7 +132,11 @@ describe('ScaleRecommendationController', () => {
       ForbiddenException,
     );
     const snoozed = await controller.snooze('seed', { days: 30, note: ' later ' }, member('admin'));
-    expect(snoozed.snooze).toMatchObject({ note: 'later', target: 5, by: { email: 'a@example.com' } });
+    expect(snoozed.snooze).toMatchObject({
+      note: 'later',
+      target: 5,
+      by: { email: 'a@example.com' },
+    });
     const [shown] = await controller.history('seed', member('member'));
     expect(shown.snooze?.by?.email).toBeNull();
     await controller.unsnooze('seed', member('admin'));
@@ -129,7 +153,9 @@ describe('ScaleRecommendationController', () => {
 
   it('refuses a snooze length other than 7 or 30 days, and a missing recommendation', async () => {
     const { controller, storage } = await setup(true);
-    await expect(controller.snooze('seed', { days: 14 })).rejects.toBeInstanceOf(BadRequestException);
+    await expect(controller.snooze('seed', { days: 14 })).rejects.toBeInstanceOf(
+      BadRequestException,
+    );
     const [open] = await storage.listScaleRecommendations({ clusterId: 'seed' });
     await storage.updateScaleRecommendation({ ...open, status: 'cleared', closedAt: 2_000 });
     await expect(controller.snooze('seed', { days: 7 })).rejects.toBeInstanceOf(NotFoundException);
@@ -138,7 +164,10 @@ describe('ScaleRecommendationController', () => {
   it('refuses settings that do not validate, with one line per field', async () => {
     const { controller } = await setup(true);
     await expect(
-      controller.updateSettings('seed', { ...DEFAULT_SCALE_RECOMMENDATION_SETTINGS, windowMinutes: 5 }),
+      controller.updateSettings('seed', {
+        ...DEFAULT_SCALE_RECOMMENDATION_SETTINGS,
+        windowMinutes: 5,
+      }),
     ).rejects.toMatchObject({
       response: { errors: [expect.stringMatching(/^windowMinutes:/)] },
     });
@@ -151,9 +180,19 @@ describe('ScaleRecommendationController', () => {
     const { controller, service, storage } = await setup(true);
     const registry = (service as unknown as { registry: { list: () => unknown[] } }).registry;
     registry.list = () => [
-      { id: 'seed', host: 'h', port: 1, name: 'seed', isConnected: true, capabilities: { clusterEnabled: true } },
+      {
+        id: 'seed',
+        host: 'h',
+        port: 1,
+        name: 'seed',
+        isConnected: true,
+        capabilities: { clusterEnabled: true },
+      },
     ];
-    await controller.updateSettings('seed', { ...DEFAULT_SCALE_RECOMMENDATION_SETTINGS, enabled: false });
+    await controller.updateSettings('seed', {
+      ...DEFAULT_SCALE_RECOMMENDATION_SETTINGS,
+      enabled: false,
+    });
     const [record] = await storage.listScaleRecommendations({ clusterId: 'seed' });
     expect(record.status).toBe('cleared');
     expect((await storage.getScaleEvaluation('seed'))?.reason).toBe('disabled');

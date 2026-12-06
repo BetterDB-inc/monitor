@@ -8,7 +8,12 @@ import type { ShardLoadSample, SlotLoadRate } from '@app/cluster/shard-load';
 import type { PlacementSupport } from '@betterdb/shared';
 import { DEFAULT_REBALANCE_POLICY } from '../../anomaly-detection/rebalance-planner';
 import { ScaleRecommendationService } from '../scale-recommendation.service';
-import type { ScaleNodeReader, ScalePrimaryNode } from '../scale-node-reader';
+import {
+  slotOwningPrimaries,
+  type ScaleNodeReader,
+  type ScalePrimaryNode,
+} from '../scale-node-reader';
+import type { DiscoveredNode } from '@app/cluster/cluster-discovery.service';
 
 // A modelled cluster for the scaling recommendation scenarios. Each primary has a CPU
 // busy fraction and a memory share as functions of time; the reader turns them into the
@@ -35,6 +40,8 @@ export interface ModelCluster {
   ioThreads: boolean;
   // A primary that does not answer INFO at this moment.
   down?: (node: number, t: number) => boolean;
+  // A primary the cluster flags `fail`: it keeps its slots and does not answer INFO.
+  failed?: (node: number, t: number) => boolean;
   evictionsPerSec?: number;
   // The share of a primary's slot CPU on its single hottest slot; with per-slot stats.
   hotSlotShare?: (node: number) => number;
@@ -59,20 +66,28 @@ export class ModelReader implements ScaleNodeReader {
     private readonly clock: () => number,
   ) {}
 
+  // Discovery's view of the cluster, through the same filter the dialing reader uses.
   async primaries(): Promise<ScalePrimaryNode[] | null> {
-    const shards = this.model.shards(this.clock());
-    return slotRangesOf(shards).map(([from, to], node) => ({
-      nodeId: nodeIdOf(node),
-      shardId: nodeIdOf(node),
-      address: addressOf(node),
-      slotCount: to - from + 1,
-    }));
+    const t = this.clock();
+    const nodes: DiscoveredNode[] = slotRangesOf(this.model.shards(t)).map(([from, to], node) => {
+      const failed = this.model.failed?.(node, t) === true;
+      return {
+        id: nodeIdOf(node),
+        address: `${addressOf(node)}@16379`,
+        role: 'master',
+        slots: [[from, to]],
+        configEpoch: 1,
+        state: failed ? 'failed' : 'healthy',
+        flags: failed ? ['master', 'fail'] : ['master'],
+      };
+    });
+    return slotOwningPrimaries(nodes);
   }
 
   async info(_clusterId: string, primary: ScalePrimaryNode) {
     const t = this.clock();
     const node = Number(primary.nodeId.slice(5));
-    if (this.model.down?.(node, t)) return null;
+    if (this.model.down?.(node, t) || this.model.failed?.(node, t)) return null;
     const shards = this.model.shards(t);
     const last = this.counters.get(node) ?? { at: t - MINUTE, cpu: 1_000, evicted: 0 };
     const busy = this.busyOf(node, t, shards);
@@ -129,7 +144,8 @@ export class ModelReader implements ScaleNodeReader {
     const count = to - from + 1;
     return Array.from({ length: count }, (_, i) => ({
       slot: from + i,
-      cpuUsecPerSecond: i === 0 ? total * hot + (total * (1 - hot)) / count : (total * (1 - hot)) / count,
+      cpuUsecPerSecond:
+        i === 0 ? total * hot + (total * (1 - hot)) / count : (total * (1 - hot)) / count,
       networkBytesInPerSecond: 0,
       networkBytesOutPerSecond: 0,
       keyCount: 100,
@@ -146,12 +162,16 @@ export interface Harness {
     cleared: ScaleRecommendationClearedWebhookData[];
   };
   now: () => number;
-  // Runs the service's tick once a minute, up to and including `until`.
+  // Runs every monitor's tick once a minute, at once, up to and including `until`.
   runUntil: (until: number) => Promise<void>;
+  // A second monitor on the same storage; its webhooks land in the same lists.
+  addMonitor: () => ScaleRecommendationService;
 }
 
 export interface HarnessOptions {
   slotStats?: 'on' | 'off';
+  // Per-slot stats from this moment on; before it they read as off.
+  slotStatsFrom?: number;
   managed?: boolean;
   storage?: MemoryAdapter;
   start?: number;
@@ -169,7 +189,11 @@ export async function harness(model: ModelCluster, options: HarnessOptions = {})
     host: '10.0.0.1',
     port: 6379,
     isConnected: true,
-    capabilities: { dbType: 'valkey', version: '9.1.0', clusterEnabled: true } as ConnectionStatus['capabilities'],
+    capabilities: {
+      dbType: 'valkey',
+      version: '9.1.0',
+      clusterEnabled: true,
+    } as ConnectionStatus['capabilities'],
   };
   const registry = {
     list: () => [status],
@@ -177,10 +201,13 @@ export async function harness(model: ModelCluster, options: HarnessOptions = {})
     get: () => ({ getCapabilities: () => ({ hasClusterSlotStats: options.slotStats === 'off' }) }),
     listMembers: () => [],
   };
-  const slotStatsOn = options.slotStats === 'on';
+  const slotStatsOn = () =>
+    options.slotStatsFrom !== undefined
+      ? clock >= options.slotStatsFrom
+      : options.slotStats === 'on';
   const shardLoad = {
     getLatest: (): ShardLoadSample | null => {
-      if (!slotStatsOn) return null;
+      if (!slotStatsOn()) return null;
       const shards = model.shards(clock);
       return {
         timestamp: clock,
@@ -205,7 +232,7 @@ export async function harness(model: ModelCluster, options: HarnessOptions = {})
       };
     },
     getSlots: (_clusterId: string, nodeId: string) =>
-      slotStatsOn ? reader.slotRates(Number(nodeId.slice(5)), clock, model.shards(clock)) : [],
+      slotStatsOn() ? reader.slotRates(Number(nodeId.slice(5)), clock, model.shards(clock)) : [],
   };
   const support: PlacementSupport = {
     issues: options.managed
@@ -213,7 +240,10 @@ export async function harness(model: ModelCluster, options: HarnessOptions = {})
       : [],
     modes: {
       observe: { available: true, blockedBy: null },
-      recommend: { available: slotStatsOn, blockedBy: slotStatsOn ? null : 'slot_stats_off' },
+      recommend: {
+        available: options.slotStats === 'on',
+        blockedBy: options.slotStats === 'on' ? null : 'slot_stats_off',
+      },
       approve: { available: false, blockedBy: 'flag_off' },
       auto: { available: false, blockedBy: 'flag_off' },
     },
@@ -223,26 +253,29 @@ export async function harness(model: ModelCluster, options: HarnessOptions = {})
     rebalancePolicyFor: async () => DEFAULT_REBALANCE_POLICY,
   };
   const webhooks: Harness['webhooks'] = { recommended: [], cleared: [] };
-  const service = new ScaleRecommendationService(
-    storage,
-    registry as never,
-    undefined,
-    { usesClusterWideSlotStats: async () => true } as never,
-    shardLoad as never,
-    placement as never,
-    undefined,
-    { hasFeature: () => true } as never,
-    {
-      dispatchScaleRecommended: async (data: ScaleRecommendationWebhookData) => {
-        webhooks.recommended.push(data);
+  const monitor = (nodeReader: ScaleNodeReader) =>
+    new ScaleRecommendationService(
+      storage,
+      registry as never,
+      undefined,
+      { usesClusterWideSlotStats: async () => true } as never,
+      shardLoad as never,
+      placement as never,
+      undefined,
+      { hasFeature: () => true } as never,
+      {
+        dispatchScaleRecommended: async (data: ScaleRecommendationWebhookData) => {
+          webhooks.recommended.push(data);
+        },
+        dispatchScaleRecommendationCleared: async (data: ScaleRecommendationClearedWebhookData) => {
+          webhooks.cleared.push(data);
+        },
       },
-      dispatchScaleRecommendationCleared: async (data: ScaleRecommendationClearedWebhookData) => {
-        webhooks.cleared.push(data);
-      },
-    },
-    undefined,
-    reader,
-  );
+      undefined,
+      nodeReader,
+    );
+  const service = monitor(reader);
+  const services = [service];
   return {
     service,
     storage,
@@ -252,18 +285,17 @@ export async function harness(model: ModelCluster, options: HarnessOptions = {})
     runUntil: async (until: number) => {
       while (clock + MINUTE <= until) {
         clock += MINUTE;
-        await service.tick(clock);
+        await Promise.all(services.map((each) => each.tick(clock)));
       }
+    },
+    addMonitor: () => {
+      const second = monitor(new ModelReader(model, () => clock));
+      services.push(second);
+      return second;
     },
   };
 }
 
-export const flat =
-  (value: number) =>
-  (): number =>
-    value;
+export const flat = (value: number) => (): number => value;
 
-export const shards =
-  (count: number) =>
-  (): number =>
-    count;
+export const shards = (count: number) => (): number => count;

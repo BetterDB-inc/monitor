@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   Body,
+  ConflictException,
   Controller,
   Delete,
   ForbiddenException,
@@ -25,6 +26,7 @@ import { ConnectionId, CONNECTION_ID_HEADER } from '@app/common/decorators';
 import type { RequestWithActor } from '@app/auth/guards/actor.guard';
 import { READ_ONLY_MESSAGE } from '@app/auth/guards/mutation.guard';
 import {
+  ScaleRecommendationConflict,
   ScaleRecommendationNotOpen,
   ScaleRecommendationService,
   ScaleSettingsError,
@@ -51,7 +53,10 @@ function parseSnooze(body: unknown): { days: ScaleSnoozeDays; note: string | nul
 }
 
 // Who snoozed a recommendation is shown to admins only, as placement shows approvers.
-function shownTo(request: HttpRequest | undefined, record: ScaleRecommendation): ScaleRecommendation {
+function shownTo(
+  request: HttpRequest | undefined,
+  record: ScaleRecommendation,
+): ScaleRecommendation {
   if (!record.snooze?.by || !request?.actor || request.actor.role === 'admin') return record;
   return { ...record, snooze: { ...record.snooze, by: { ...record.snooze.by, email: null } } };
 }
@@ -73,7 +78,11 @@ export class ScaleRecommendationController {
     summary:
       'The scaling recommendation of a cluster. Pro gets the evidence; Community the state alone.',
   })
-  @ApiHeader({ name: CONNECTION_ID_HEADER, required: true, description: 'Connection ID of the cluster' })
+  @ApiHeader({
+    name: CONNECTION_ID_HEADER,
+    required: true,
+    description: 'Connection ID of the cluster',
+  })
   async get(
     @ConnectionId({ required: true }) connectionId: string,
     @Req() request?: HttpRequest,
@@ -90,8 +99,14 @@ export class ScaleRecommendationController {
   @Get('history')
   @UseGuards(LicenseGuard)
   @RequiresFeature(Feature.SCALING_RECOMMENDATION)
-  @ApiOperation({ summary: 'Past and open scaling recommendations of a cluster, newest first (Pro)' })
-  @ApiHeader({ name: CONNECTION_ID_HEADER, required: true, description: 'Connection ID of the cluster' })
+  @ApiOperation({
+    summary: 'Past and open scaling recommendations of a cluster, newest first (Pro)',
+  })
+  @ApiHeader({
+    name: CONNECTION_ID_HEADER,
+    required: true,
+    description: 'Connection ID of the cluster',
+  })
   async history(
     @ConnectionId({ required: true }) connectionId: string,
     @Req() request?: HttpRequest,
@@ -102,7 +117,11 @@ export class ScaleRecommendationController {
   @Get('settings')
   @UseGuards(LicenseGuard)
   @RequiresFeature(Feature.SCALING_RECOMMENDATION)
-  @ApiHeader({ name: CONNECTION_ID_HEADER, required: true, description: 'Connection ID of the cluster' })
+  @ApiHeader({
+    name: CONNECTION_ID_HEADER,
+    required: true,
+    description: 'Connection ID of the cluster',
+  })
   getSettings(
     @ConnectionId({ required: true }) connectionId: string,
   ): Promise<ScaleRecommendationSettings> {
@@ -113,7 +132,11 @@ export class ScaleRecommendationController {
   @UseGuards(LicenseGuard)
   @RequiresFeature(Feature.SCALING_RECOMMENDATION)
   @ApiOperation({ summary: 'Save the scaling recommendation settings of a cluster (Pro, admin)' })
-  @ApiHeader({ name: CONNECTION_ID_HEADER, required: true, description: 'Connection ID of the cluster' })
+  @ApiHeader({
+    name: CONNECTION_ID_HEADER,
+    required: true,
+    description: 'Connection ID of the cluster',
+  })
   async updateSettings(
     @ConnectionId({ required: true }) connectionId: string,
     @Body() body: unknown,
@@ -126,6 +149,7 @@ export class ScaleRecommendationController {
       if (error instanceof ScaleSettingsError) {
         throw new BadRequestException({ message: error.message, errors: error.errors });
       }
+      if (error instanceof ScaleRecommendationConflict) throw new ConflictException(error.message);
       throw error;
     }
   }
@@ -134,7 +158,11 @@ export class ScaleRecommendationController {
   @UseGuards(LicenseGuard)
   @RequiresFeature(Feature.SCALING_RECOMMENDATION)
   @ApiOperation({ summary: 'Snooze the open scaling recommendation for 7 or 30 days (Pro, admin)' })
-  @ApiHeader({ name: CONNECTION_ID_HEADER, required: true, description: 'Connection ID of the cluster' })
+  @ApiHeader({
+    name: CONNECTION_ID_HEADER,
+    required: true,
+    description: 'Connection ID of the cluster',
+  })
   async snooze(
     @ConnectionId({ required: true }) connectionId: string,
     @Body() body: unknown,
@@ -152,6 +180,7 @@ export class ScaleRecommendationController {
       );
     } catch (error) {
       if (error instanceof ScaleRecommendationNotOpen) throw new NotFoundException(error.message);
+      if (error instanceof ScaleRecommendationConflict) throw new ConflictException(error.message);
       throw error;
     }
   }
@@ -160,7 +189,11 @@ export class ScaleRecommendationController {
   @UseGuards(LicenseGuard)
   @RequiresFeature(Feature.SCALING_RECOMMENDATION)
   @ApiOperation({ summary: 'End the snooze of the open scaling recommendation (Pro, admin)' })
-  @ApiHeader({ name: CONNECTION_ID_HEADER, required: true, description: 'Connection ID of the cluster' })
+  @ApiHeader({
+    name: CONNECTION_ID_HEADER,
+    required: true,
+    description: 'Connection ID of the cluster',
+  })
   async unsnooze(
     @ConnectionId({ required: true }) connectionId: string,
     @Req() request?: HttpRequest,
@@ -170,6 +203,7 @@ export class ScaleRecommendationController {
       return await this.service.unsnooze(connectionId);
     } catch (error) {
       if (error instanceof ScaleRecommendationNotOpen) throw new NotFoundException(error.message);
+      if (error instanceof ScaleRecommendationConflict) throw new ConflictException(error.message);
       throw error;
     }
   }

@@ -1,4 +1,7 @@
-import type { ClusterDiscoveryService, DiscoveredNode } from '@app/cluster/cluster-discovery.service';
+import type {
+  ClusterDiscoveryService,
+  DiscoveredNode,
+} from '@app/cluster/cluster-discovery.service';
 import { InfoParser } from '@app/database/parsers/info.parser';
 import { withTimeout } from '@app/common/utils/with-timeout';
 
@@ -27,16 +30,19 @@ export const SCALE_INFO_TIMEOUT_MS = 5_000;
 
 export function slotCountOf(slots: readonly number[][]): number {
   return slots.reduce(
-    (sum, range) => sum + (range.length >= 2 ? range[1] - range[0] + 1 : range.length === 1 ? 1 : 0),
+    (sum, range) =>
+      sum + (range.length >= 2 ? range[1] - range[0] + 1 : range.length === 1 ? 1 : 0),
     0,
   );
 }
 
-// Failed nodes linger in CLUSTER NODES until forgotten; like discovery's role counts,
-// a shard count leaves them out.
+// A failed primary that still owns slots stays in the list: its slots still count
+// toward the shard count, and its missing INFO leaves the minute uncovered, so the
+// evaluation pauses instead of seeing one shard fewer. After a failover the old primary
+// owns no slots and drops out on its slot count.
 export function slotOwningPrimaries(nodes: readonly DiscoveredNode[]): ScalePrimaryNode[] {
   return nodes
-    .filter((node) => node.role === 'master' && node.state !== 'failed')
+    .filter((node) => node.role === 'master')
     .map((node) => ({
       nodeId: node.id,
       shardId: node.shardId ?? node.id,
@@ -52,7 +58,10 @@ export class DialingNodeReader implements ScaleNodeReader {
 
   async primaries(clusterId: string): Promise<ScalePrimaryNode[] | null> {
     try {
-      const nodes = await withTimeout(this.discovery.discoverNodes(clusterId), SCALE_INFO_TIMEOUT_MS);
+      const nodes = await withTimeout(
+        this.discovery.discoverNodes(clusterId),
+        SCALE_INFO_TIMEOUT_MS,
+      );
       return slotOwningPrimaries(nodes);
     } catch {
       return null;

@@ -168,7 +168,9 @@ function measure(
 function isOver(values: number[] | null, thresholds: Thresholds): boolean {
   if (!values || values.length === 0) return false;
   const avg = mean(values);
-  return avg >= thresholds.avg || (Math.max(...values) >= thresholds.max && avg >= thresholds.floor);
+  return (
+    avg >= thresholds.avg || (Math.max(...values) >= thresholds.max && avg >= thresholds.floor)
+  );
 }
 
 function cpuValuesOf(adjust?: (row: ClusterNodeLoadSample) => number) {
@@ -383,7 +385,9 @@ function contextOf(latest: Tick): ScaleContext {
   };
 }
 
-export function topologyOf(rows: readonly Pick<ClusterNodeLoadSample, 'nodeId' | 'slotCount'>[]): string {
+export function topologyOf(
+  rows: readonly Pick<ClusterNodeLoadSample, 'nodeId' | 'slotCount'>[],
+): string {
   return [...rows]
     .map((row) => `${row.nodeId}:${row.slotCount}`)
     .sort()
@@ -449,6 +453,7 @@ export function notSupportedEvaluation(
     context: null,
     slotStats,
     latestMinuteOver: false,
+    latestMinuteMeasured: false,
     topology: '',
   };
 }
@@ -490,6 +495,7 @@ export function evaluateScale(input: ScaleEvaluationInput): ScaleEvaluation {
     primaries: primariesOf(latest, ticks),
     context: contextOf(latest),
     topology: topologyOf(latest.rows),
+    latestMinuteMeasured: latest.timestamp === now,
     latestMinuteOver:
       (cpu.read.ran && isOver(cpuValuesOf()(latest), cpu.thresholds)) ||
       (memory.applies &&

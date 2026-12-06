@@ -15,6 +15,9 @@ function record(over: Partial<ScaleRecommendation> = {}): ScaleRecommendation {
     openedAt: 0,
     updatedAt: 10 * HOUR,
     lastRecommendedAt: 5 * HOUR,
+    quietMs: 0,
+    quietCountedAt: null,
+    revision: 0,
     closedAt: 5 * HOUR,
     currentShards: 3,
     targetShards: 5,
@@ -71,7 +74,13 @@ describe('scaleRecommendationOutcomeOf', () => {
   it('reads memory for a memory recommendation, and is pending before the after window', () => {
     const pending = record({
       rules: ['memory_forecast'],
-      actedOn: { ...record().actedOn!, after: null, verdict: 'pending', verdictAt: null, detail: null },
+      actedOn: {
+        ...record().actedOn!,
+        after: null,
+        verdict: 'pending',
+        verdictAt: null,
+        detail: null,
+      },
     });
     const outcome = scaleRecommendationOutcomeOf(pending);
     expect(outcome?.verdict).toBe('pending');
@@ -92,7 +101,9 @@ describe('ScaleRecommendationOutcomeSource', () => {
     await storage.createScaleRecommendation(
       record({ id: 'rec-2', actedOn: { ...record().actedOn!, at: 50 * HOUR } }),
     );
-    await storage.createScaleRecommendation(record({ id: 'rec-3', status: 'cleared', actedOn: null }));
+    await storage.createScaleRecommendation(
+      record({ id: 'rec-3', status: 'cleared', actedOn: null }),
+    );
     const registry = {
       getConfig: (id: string) => (id === 'member' ? { membership: { seedId: 'seed' } } : null),
     } as unknown as ConnectionRegistry;

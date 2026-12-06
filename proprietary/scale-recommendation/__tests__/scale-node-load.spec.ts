@@ -52,11 +52,16 @@ describe('the CPU source ladder', () => {
   });
 
   it('has no source with I/O threads on and no active-time field', () => {
-    expect(cpuSourceOf(at(info({ ...process, ...main }, { io_threads_active: '1' }), 0))).toBe('none');
+    expect(cpuSourceOf(at(info({ ...process, ...main }, { io_threads_active: '1' }), 0))).toBe(
+      'none',
+    );
   });
 
   it('reads the busy fraction of one core since the previous reading', () => {
-    const before = at(info({ ...process, used_cpu_sys_main_thread: '10', used_cpu_user_main_thread: '5' }), 0);
+    const before = at(
+      info({ ...process, used_cpu_sys_main_thread: '10', used_cpu_user_main_thread: '5' }),
+      0,
+    );
     const after = at(
       info({ ...process, used_cpu_sys_main_thread: '40', used_cpu_user_main_thread: '20' }),
       60_000,
@@ -90,9 +95,10 @@ describe('the CPU source ladder', () => {
 });
 
 describe('slot-owning primaries', () => {
-  it('counts slots and leaves out replicas, failed and empty primaries', () => {
-    const node = (id: string, role: 'master' | 'replica', slots: number[][], state = 'healthy') =>
-      ({ id, address: `${id}:6379@16379`, role, slots, configEpoch: 1, state, flags: [] }) as never;
+  const node = (id: string, role: 'master' | 'replica', slots: number[][], state = 'healthy') =>
+    ({ id, address: `${id}:6379@16379`, role, slots, configEpoch: 1, state, flags: [] }) as never;
+
+  it('counts slots and leaves out replicas and primaries without slots', () => {
     expect(slotCountOf([[0, 99], [200]])).toBe(101);
     expect(
       slotOwningPrimaries([
@@ -100,11 +106,20 @@ describe('slot-owning primaries', () => {
         node('b', 'master', [[8192, 16383]]),
         node('c', 'replica', []),
         node('d', 'master', [], 'healthy'),
-        node('e', 'master', [[1, 1]], 'failed'),
+        node('e', 'master', [], 'failed'),
       ]),
     ).toEqual([
       { nodeId: 'a', shardId: 'a', address: 'a:6379', slotCount: 8192 },
       { nodeId: 'b', shardId: 'b', address: 'b:6379', slotCount: 8192 },
     ]);
+  });
+
+  it('keeps a failed primary that still owns slots, so the shard count does not drop', () => {
+    expect(
+      slotOwningPrimaries([
+        node('a', 'master', [[0, 8191]]),
+        node('b', 'master', [[8192, 16383]], 'failed'),
+      ]).map((primary) => primary.nodeId),
+    ).toEqual(['a', 'b']);
   });
 });

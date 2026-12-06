@@ -461,7 +461,7 @@ function ProBody({
       )}
       {record && evaluation?.state !== 'recommended' && (
         <p className="text-muted-foreground">
-          {`The open recommendation (${record.targetShards} shards) clears after 24 hours under the line.`}
+          {`The open recommendation (${record.targetShards} shards) clears after 24 measured hours under the line.`}
         </p>
       )}
       {pending && <p>{pending}</p>}

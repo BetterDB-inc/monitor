@@ -89,6 +89,7 @@ const evaluation: ScaleEvaluation = {
   context: { evictedPerSec: 2, opsPerSec: 1000, connectedClients: 40, eventLoopBusy: 0.5 },
   slotStats: 'unsupported',
   latestMinuteOver: true,
+  latestMinuteMeasured: true,
   topology: 'n1:16384',
 };
 
@@ -100,6 +101,9 @@ const record: ScaleRecommendation = {
   openedAt: 1,
   updatedAt: 1,
   lastRecommendedAt: 1,
+  quietMs: 0,
+  quietCountedAt: null,
+  revision: 0,
   closedAt: null,
   currentShards: 3,
   targetShards: 5,

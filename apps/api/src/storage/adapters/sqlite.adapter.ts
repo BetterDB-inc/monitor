@@ -90,6 +90,8 @@ import {
   loadSampleParams,
   recommendationFromRow,
   recommendationParams,
+  recommendationUpdate,
+  PRUNABLE_RECOMMENDATION,
   scaleRecommendationTaken,
 } from './scale-recommendation-rows';
 import { storedScaleRecommendationSettings } from '@betterdb/shared';
@@ -5151,18 +5153,17 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     }
   }
 
-  async updateScaleRecommendation(record: ScaleRecommendation): Promise<void> {
+  async updateScaleRecommendation(record: ScaleRecommendation): Promise<boolean> {
     if (!this.db) throw new Error('Database not initialized');
-    const [id, ...rest] = recommendationParams(record);
-    this.db
+    const update = recommendationUpdate(record);
+    const result = this.db
       .prepare(
         `UPDATE scale_recommendations
-         SET ${RECOMMENDATION_COLUMNS.slice(1)
-           .map((column) => `${column} = ?`)
-           .join(', ')}
-         WHERE id = ?`,
+         SET ${update.columns.map((column) => `${column} = ?`).join(', ')}
+         WHERE id = ? AND revision = ?`,
       )
-      .run(...rest, id);
+      .run(...update.params, update.id, update.expectedRevision);
+    return result.changes > 0;
   }
 
   async getScaleRecommendation(id: string): Promise<ScaleRecommendation | null> {
@@ -5203,7 +5204,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     return chunkedSqliteDelete(
       this.db,
       'scale_recommendations',
-      "status <> 'open' AND closed_at IS NOT NULL AND closed_at < ?",
+      `${PRUNABLE_RECOMMENDATION} ?`,
       [cutoffTimestamp],
     );
   }

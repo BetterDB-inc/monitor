@@ -929,11 +929,14 @@ export interface StoragePort {
   ): Promise<StoredScaleRecommendationSettings>;
   // Null when the cluster already has an open recommendation in that direction.
   createScaleRecommendation(record: ScaleRecommendation): Promise<ScaleRecommendation | null>;
-  updateScaleRecommendation(record: ScaleRecommendation): Promise<void>;
+  // Writes the record only when the stored row still has record.revision, and bumps it.
+  // False when another writer changed the row since it was read.
+  updateScaleRecommendation(record: ScaleRecommendation): Promise<boolean>;
   getScaleRecommendation(id: string): Promise<ScaleRecommendation | null>;
   // Newest first.
   listScaleRecommendations(query: ScaleRecommendationQuery): Promise<ScaleRecommendation[]>;
-  // Closed recommendations whose close is older than the cutoff.
+  // Closed recommendations whose close is older than the cutoff, except one acted on
+  // whose verdict is still pending.
   pruneOldScaleRecommendations(cutoffTimestamp: number): Promise<number>;
 
   getPlacementPolicy(connectionId: string): Promise<PlacementPolicy | null>;

@@ -67,6 +67,8 @@ import {
   loadSampleParams,
   recommendationFromRow,
   recommendationParams,
+  recommendationUpdate,
+  PRUNABLE_RECOMMENDATION,
   scaleRecommendationTaken,
 } from './scale-recommendation-rows';
 import { storedScaleRecommendationSettings } from '@betterdb/shared';
@@ -5062,17 +5064,16 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     }
   }
 
-  async updateScaleRecommendation(record: ScaleRecommendation): Promise<void> {
+  async updateScaleRecommendation(record: ScaleRecommendation): Promise<boolean> {
     if (!this.pool) throw new Error('Database not initialized');
-    const [id, ...rest] = recommendationParams(record);
-    await this.pool.query(
+    const update = recommendationUpdate(record);
+    const result = await this.pool.query(
       `UPDATE scale_recommendations
-       SET ${RECOMMENDATION_COLUMNS.slice(1)
-         .map((column, index) => `${column} = $${index + 1}`)
-         .join(', ')}
-       WHERE id = $${RECOMMENDATION_COLUMNS.length}`,
-      [...rest, id],
+       SET ${update.columns.map((column, index) => `${column} = $${index + 1}`).join(', ')}
+       WHERE id = $${update.columns.length + 1} AND revision = $${update.columns.length + 2}`,
+      [...update.params, update.id, update.expectedRevision],
     );
+    return (result.rowCount ?? 0) > 0;
   }
 
   async getScaleRecommendation(id: string): Promise<ScaleRecommendation | null> {
@@ -5111,7 +5112,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     return chunkedPostgresDelete(
       this.pool,
       'scale_recommendations',
-      "status <> 'open' AND closed_at IS NOT NULL AND closed_at < $1",
+      `${PRUNABLE_RECOMMENDATION} $1`,
       [cutoffTimestamp],
     );
   }

@@ -1,8 +1,4 @@
-import type {
-  ClusterNodeLoadSample,
-  ScaleEvaluation,
-  ScaleRecommendation,
-} from '@betterdb/shared';
+import type { ClusterNodeLoadSample, ScaleEvaluation, ScaleRecommendation } from '@betterdb/shared';
 import { DEFAULT_SCALE_RECOMMENDATION_SETTINGS } from '@betterdb/shared';
 import type { StoragePort } from '../../../common/interfaces/storage-port.interface';
 import { adapters } from './anomaly-storage-adapters';
@@ -68,6 +64,7 @@ const evaluation = (over: Partial<ScaleEvaluation> = {}): ScaleEvaluation => ({
   context: null,
   slotStats: 'unsupported',
   latestMinuteOver: false,
+  latestMinuteMeasured: true,
   topology: 'n1:8192,n2:8192',
   ...over,
 });
@@ -80,6 +77,9 @@ const recommendation = (over: Partial<ScaleRecommendation> = {}): ScaleRecommend
   openedAt: 1_000,
   updatedAt: 1_000,
   lastRecommendedAt: 1_000,
+  quietMs: 0,
+  quietCountedAt: null,
+  revision: 0,
   closedAt: null,
   currentShards: 3,
   targetShards: 5,
@@ -117,7 +117,11 @@ describe.each(adapters)('%s scaling recommendation storage', (_name, make) => {
       sample({ clusterId: 'seed-b' }),
     ]);
     await storage.saveClusterNodeLoadSamples([sample()]);
-    const rows = await storage.getClusterNodeLoadSamples({ clusterId: 'seed-a', from: 0, to: 200_000 });
+    const rows = await storage.getClusterNodeLoadSamples({
+      clusterId: 'seed-a',
+      from: 0,
+      to: 200_000,
+    });
     expect(rows.map((row) => [row.timestamp, row.nodeId])).toEqual([
       [60_000, 'n1'],
       [120_000, 'n1'],
@@ -139,7 +143,9 @@ describe.each(adapters)('%s scaling recommendation storage', (_name, make) => {
       sample({ timestamp: 60_000, nodeId: 'n2', usedMemory: 20 }),
       sample({ timestamp: 120_000, nodeId: 'n1', usedMemory: 15, maxmemory: 100 }),
     ]);
-    expect(await storage.getClusterLoadTotals({ clusterId: 'seed-a', from: 0, to: 200_000 })).toEqual([
+    expect(
+      await storage.getClusterLoadTotals({ clusterId: 'seed-a', from: 0, to: 200_000 }),
+    ).toEqual([
       { timestamp: 60_000, rows: 2, primaryCount: 2, usedMemory: 30, maxmemory: 8_000_000_000 },
       { timestamp: 120_000, rows: 1, primaryCount: 2, usedMemory: 15, maxmemory: 100 },
     ]);
@@ -161,7 +167,9 @@ describe.each(adapters)('%s scaling recommendation storage', (_name, make) => {
   it('keeps one evaluation per cluster', async () => {
     expect(await storage.getScaleEvaluation('seed-a')).toBeNull();
     await storage.saveScaleEvaluation(evaluation());
-    await storage.saveScaleEvaluation(evaluation({ evaluatedAt: 2_000, state: 'collecting', readyInMs: 60_000 }));
+    await storage.saveScaleEvaluation(
+      evaluation({ evaluatedAt: 2_000, state: 'collecting', readyInMs: 60_000 }),
+    );
     expect(await storage.getScaleEvaluation('seed-a')).toEqual(
       evaluation({ evaluatedAt: 2_000, state: 'collecting', readyInMs: 60_000 }),
     );
@@ -171,7 +179,11 @@ describe.each(adapters)('%s scaling recommendation storage', (_name, make) => {
     expect(await storage.getScaleRecommendationSettings('seed-a')).toBeNull();
     const stored = {
       clusterId: 'seed-a',
-      settings: { ...DEFAULT_SCALE_RECOMMENDATION_SETTINGS, windowMinutes: 240, forecastDays: null },
+      settings: {
+        ...DEFAULT_SCALE_RECOMMENDATION_SETTINGS,
+        windowMinutes: 240,
+        forecastDays: null,
+      },
       updatedAt: 5,
     };
     await storage.saveScaleRecommendationSettings({ ...stored, updatedAt: 1 });
@@ -194,10 +206,42 @@ describe.each(adapters)('%s scaling recommendation storage', (_name, make) => {
       snooze: { at: 2_000, until: 9_000, note: 'next sprint', target: 6, by: null },
       updatedAt: 2_000,
     });
-    await storage.updateScaleRecommendation(snoozed);
-    expect(await storage.getScaleRecommendation('rec-1')).toEqual(snoozed);
-    await storage.updateScaleRecommendation({ ...snoozed, status: 'cleared', closedAt: 3_000 });
-    expect(await storage.createScaleRecommendation(recommendation({ id: 'rec-4', openedAt: 4_000 }))).not.toBeNull();
+    expect(await storage.updateScaleRecommendation(snoozed)).toBe(true);
+    expect(await storage.getScaleRecommendation('rec-1')).toEqual({ ...snoozed, revision: 1 });
+    await storage.updateScaleRecommendation({
+      ...snoozed,
+      revision: 1,
+      status: 'cleared',
+      closedAt: 3_000,
+    });
+    expect(
+      await storage.createScaleRecommendation(recommendation({ id: 'rec-4', openedAt: 4_000 })),
+    ).not.toBeNull();
+  });
+
+  it('writes a record only at the revision it was read, and says when it did not', async () => {
+    await storage.createScaleRecommendation(recommendation());
+    const read = (await storage.getScaleRecommendation('rec-1')) as ScaleRecommendation;
+    const snooze = { at: 2_000, until: 9_000, note: null, target: 5, by: null };
+    expect(await storage.updateScaleRecommendation({ ...read, snooze })).toBe(true);
+    // A second writer that read the same revision loses: its acted-on mark is not written.
+    expect(
+      await storage.updateScaleRecommendation({ ...read, status: 'acted_on', closedAt: 3_000 }),
+    ).toBe(false);
+    const stored = await storage.getScaleRecommendation('rec-1');
+    expect(stored).toMatchObject({ status: 'open', snooze, revision: 1 });
+    expect(await storage.updateScaleRecommendation({ ...read, id: 'missing' })).toBe(false);
+    expect(
+      await storage.updateScaleRecommendation({
+        ...(stored as ScaleRecommendation),
+        quietMs: 60_000,
+      }),
+    ).toBe(true);
+    expect(await storage.getScaleRecommendation('rec-1')).toMatchObject({
+      quietMs: 60_000,
+      quietCountedAt: null,
+      revision: 2,
+    });
   });
 
   it('lists newest first, by status and by when it was acted on', async () => {
@@ -217,10 +261,9 @@ describe.each(adapters)('%s scaling recommendation storage', (_name, make) => {
       recommendation({ id: 'old', status: 'acted_on', closedAt: 5_000, actedOn }),
     );
     await storage.createScaleRecommendation(recommendation({ id: 'new', openedAt: 6_000 }));
-    expect((await storage.listScaleRecommendations({ clusterId: 'seed-a' })).map((r) => r.id)).toEqual([
-      'new',
-      'old',
-    ]);
+    expect(
+      (await storage.listScaleRecommendations({ clusterId: 'seed-a' })).map((r) => r.id),
+    ).toEqual(['new', 'old']);
     const acted = await storage.listScaleRecommendations({
       clusterId: 'seed-a',
       statuses: ['acted_on'],
@@ -234,7 +277,7 @@ describe.each(adapters)('%s scaling recommendation storage', (_name, make) => {
     ).toEqual([]);
   });
 
-  it('prunes closed recommendations older than the cutoff and keeps open ones', async () => {
+  it('prunes closed recommendations older than the cutoff, and keeps open ones and ones still being judged', async () => {
     await storage.createScaleRecommendation(recommendation({ id: 'open' }));
     await storage.createScaleRecommendation(
       recommendation({ id: 'gone', status: 'cleared', closedAt: 1_000 }),
@@ -242,9 +285,37 @@ describe.each(adapters)('%s scaling recommendation storage', (_name, make) => {
     await storage.createScaleRecommendation(
       recommendation({ id: 'kept', status: 'cleared', closedAt: 9_000 }),
     );
-    expect(await storage.pruneOldScaleRecommendations(5_000)).toBe(1);
+    const actedOn = (verdict: 'pending' | 'improved') => ({
+      at: 1_000,
+      shardsBefore: 3,
+      shardsAfter: 5,
+      before: { cpuAvg: 0.75, memoryAvg: null },
+      topology: 't',
+      stableSince: 1_000,
+      after: null,
+      verdict,
+      verdictAt: null,
+      detail: null,
+    });
+    await storage.createScaleRecommendation(
+      recommendation({
+        id: 'judging',
+        status: 'acted_on',
+        closedAt: 1_000,
+        actedOn: actedOn('pending'),
+      }),
+    );
+    await storage.createScaleRecommendation(
+      recommendation({
+        id: 'judged',
+        status: 'acted_on',
+        closedAt: 1_000,
+        actedOn: actedOn('improved'),
+      }),
+    );
+    expect(await storage.pruneOldScaleRecommendations(5_000)).toBe(2);
     expect(
       (await storage.listScaleRecommendations({ clusterId: 'seed-a' })).map((r) => r.id).sort(),
-    ).toEqual(['kept', 'open']);
+    ).toEqual(['judging', 'kept', 'open']);
   });
 });

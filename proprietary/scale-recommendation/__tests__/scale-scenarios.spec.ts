@@ -1,3 +1,4 @@
+import { MemoryAdapter } from '@app/storage/adapters/memory.adapter';
 import { scaleRecommendationOutcomeOf } from '../../outcomes/sources/scale-recommendation-outcome.mapper';
 import { scaleRecommendationInboxItem } from '../../actions/inbox-sources';
 import {
@@ -32,7 +33,10 @@ async function evaluationOf(h: Awaited<ReturnType<typeof harness>>) {
 }
 
 async function openOf(h: Awaited<ReturnType<typeof harness>>) {
-  const [open] = await h.storage.listScaleRecommendations({ clusterId: CLUSTER_ID, statuses: ['open'] });
+  const [open] = await h.storage.listScaleRecommendations({
+    clusterId: CLUSTER_ID,
+    statuses: ['open'],
+  });
   return open ?? null;
 }
 
@@ -344,5 +348,80 @@ describe('scaling recommendation scenarios', () => {
     expect(evaluation.targetShards).toBe(6);
     expect(evaluation.notes).toContain('cap_applied');
     expect(h.webhooks.recommended[0].message).toContain('needs 10 shards, more than double');
+  });
+});
+
+describe('the lifetime when the monitor or the cluster misbehaves', () => {
+  it('keeps the shard count while a primary is flagged fail, and records no change when it is back', async () => {
+    const failFrom = T0 + 3 * HOUR;
+    const failTo = failFrom + 10 * MINUTE;
+    const h = await harness({
+      ...busy(0.75),
+      failed: (node, t) => node === 1 && t > failFrom && t <= failTo,
+    });
+    await h.runUntil(failFrom);
+    const opened = await openOf(h);
+    expect(opened).toMatchObject({ currentShards: 3 });
+    await h.runUntil(failTo + HOUR);
+    const open = await openOf(h);
+    expect(open).toMatchObject({ id: opened?.id, status: 'open', currentShards: 3 });
+    expect(
+      await h.storage.listScaleRecommendations({ clusterId: CLUSTER_ID, statuses: ['acted_on'] }),
+    ).toEqual([]);
+    expect(h.webhooks.cleared).toEqual([]);
+    expect(h.webhooks.recommended).toHaveLength(1);
+    expect(scaleRecommendationOutcomeOf(open!)).toBeNull();
+  });
+
+  it('does not count a day the monitor was down toward the clear, and keeps the snooze', async () => {
+    const storage = new MemoryAdapter();
+    await storage.initialize();
+    const first = await harness(busy(0.75), { storage });
+    await first.runUntil(T0 + 3 * HOUR);
+    const snoozed = await first.service.snooze(CLUSTER_ID, 30, 'planned', null);
+    jest.restoreAllMocks();
+
+    const restart = T0 + 3 * HOUR + 25 * HOUR;
+    const h = await harness(busy(0.75), { storage, start: restart });
+    await h.runUntil(restart + 3 * HOUR);
+    const open = await openOf(h);
+    expect(open).toMatchObject({ id: snoozed.id, status: 'open' });
+    expect(open?.snooze?.note).toBe('planned');
+    expect(h.webhooks.recommended).toEqual([]);
+    expect(h.webhooks.cleared).toEqual([]);
+  });
+
+  it('does not count minutes with a primary that does not answer toward the clear', async () => {
+    const from = T0 + 3 * HOUR;
+    const h = await harness({ ...busy(0.75), down: (node, t) => node === 1 && t > from });
+    await h.runUntil(from);
+    const opened = await openOf(h);
+    await h.runUntil(from + 26 * HOUR);
+    expect((await openOf(h))?.id).toBe(opened?.id);
+    expect(h.webhooks.cleared).toEqual([]);
+  });
+
+  it('clears a recommendation 24 measured hours after the state turned key level, with the load still high', async () => {
+    const statsOn = T0 + 3 * HOUR;
+    const h = await harness({ ...busy(0.75), hotSlotShare: () => 0.8 }, { slotStatsFrom: statsOn });
+    await h.runUntil(statsOn);
+    expect(await openOf(h)).not.toBeNull();
+    await h.runUntil(statsOn + 23 * HOUR);
+    expect((await evaluationOf(h)).state).toBe('key_level');
+    expect(await openOf(h)).not.toBeNull();
+    await h.runUntil(statsOn + 25 * HOUR);
+    expect(await openOf(h)).toBeNull();
+    expect(h.webhooks.cleared.map((event) => event.reason)).toEqual(['cleared']);
+  });
+
+  it('sends one webhook per change when two monitors share the storage', async () => {
+    const rise = T0 + 4 * HOUR;
+    const h = await harness({ ...busy(0), cpu: (_node, t) => (t > rise ? 0.95 : 0.75) });
+    h.addMonitor();
+    await h.runUntil(rise + 3 * HOUR);
+    expect(h.webhooks.recommended.map((event) => event.targetShards)).toEqual([5, 6]);
+    const records = await h.storage.listScaleRecommendations({ clusterId: CLUSTER_ID });
+    expect(records).toHaveLength(1);
+    expect(records[0].targetHistory.map((change) => change.to)).toEqual([5, 6]);
   });
 });
