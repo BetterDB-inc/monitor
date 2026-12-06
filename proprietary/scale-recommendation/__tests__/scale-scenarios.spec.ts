@@ -667,4 +667,59 @@ describe('a held minute still follows the shard count, and a hold does not last'
     await h.runUntil(hangFrom + 15 * MINUTE);
     expect((await evaluationOf(h)).evaluatedAt).toBe(hangFrom + 15 * MINUTE);
   });
+
+  it('does not let a settings evaluation that started earlier restart a hold that a later tick ended', async () => {
+    const start = T0 + 3 * HOUR;
+    let settlingFrom = start;
+    let settlingTo = start + MINUTE;
+    const h = await harness(
+      { ...busy(0.75), hotSlotShare: () => 0.8 },
+      { slotStats: 'on', settling: (t) => t >= settlingFrom && t < settlingTo },
+    );
+    await h.runUntil(start - MINUTE);
+    // A settings update reads the samples while the shard load settles, and waits.
+    const read = h.storage.getClusterNodeLoadSamples.bind(h.storage);
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    jest.spyOn(h.storage, 'getClusterNodeLoadSamples').mockImplementationOnce(async (query) => {
+      await gate;
+      return read(query);
+    });
+    const settings = await h.service.getSettings(CLUSTER_ID);
+    const late = h.service.updateSettings(CLUSTER_ID, { ...settings, windowMinutes: 120 });
+    // The tick of the next minute reads a settled sample: no hold.
+    await h.runUntil(start + MINUTE);
+    release();
+    await late;
+    // A new outage starts two minutes in; it must hold for its full 10 minutes.
+    settlingFrom = start + 2 * MINUTE;
+    settlingTo = Infinity;
+    await h.runUntil(start + 11 * MINUTE);
+    expect((await evaluationOf(h)).evaluatedAt).toBe(start + MINUTE);
+  });
+
+  it('does not judge a change from an old topology while a new primary misses its first minute', async () => {
+    const dueAt = scaledAt + 3 * HOUR;
+    const h = await harness(
+      {
+        ...scaled,
+        shards: (t) => (t < scaledAt ? 3 : t < dueAt ? 4 : 5),
+        cpu: (_node, _t, count) => (3 * 0.75) / count,
+        down: (node, t) => node === 4 && t === dueAt,
+      },
+      { slotStats: 'on', settling: (t) => t === dueAt },
+    );
+    await h.runUntil(dueAt);
+    const [record] = await h.storage.listScaleRecommendations({
+      clusterId: CLUSTER_ID,
+      statuses: ['acted_on'],
+    });
+    expect(record.actedOn?.verdict).toBe('pending');
+    await h.runUntil(dueAt + MINUTE);
+    const [next] = await h.storage.listScaleRecommendations({
+      clusterId: CLUSTER_ID,
+      statuses: ['acted_on'],
+    });
+    expect(next.actedOn).toMatchObject({ verdict: 'pending', stableSince: dueAt + MINUTE });
+  });
 });

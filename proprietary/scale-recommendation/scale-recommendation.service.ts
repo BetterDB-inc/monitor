@@ -152,6 +152,9 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
   private readonly unsupportedSaved = new Map<string, ScaleNotSupportedReason>();
   // When the current run of held minutes of a cluster started.
   private readonly holdingSince = new Map<string, number>();
+  // The latest minute an evaluation decided a hold for, per cluster. An evaluation that
+  // started earlier and finishes later (a settings change) must not move the hold.
+  private readonly holdDecidedAt = new Map<string, number>();
 
   constructor(
     @Inject('STORAGE_CLIENT') private readonly storage: StoragePort,
@@ -230,7 +233,12 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     for (const clusterId of this.collector?.clusters() ?? []) {
       if (!kept.has(clusterId)) this.collector?.forget(clusterId);
     }
-    for (const cache of [this.totals, this.unsupportedSaved, this.holdingSince]) {
+    for (const cache of [
+      this.totals,
+      this.unsupportedSaved,
+      this.holdingSince,
+      this.holdDecidedAt,
+    ]) {
       for (const clusterId of cache.keys()) {
         if (!kept.has(clusterId)) cache.delete(clusterId);
       }
@@ -384,13 +392,25 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     });
     const totals = settings.forecastDays === null ? [] : await this.totalsOf(clusterId, now);
     const input = { clusterId, now, settings, samples, totals, slotMoves: NO_SLOT_MOVES };
+    // False when a later evaluation already decided the hold of this cluster.
+    const current = () => {
+      const decided = this.holdDecidedAt.get(clusterId);
+      if (decided !== undefined && now < decided) return false;
+      this.holdDecidedAt.set(clusterId, now);
+      return true;
+    };
     const hold = () => {
+      const evaluation = evaluateScale({
+        ...input,
+        slotStats: { state: 'off', pinned: new Map() },
+      });
+      if (!current()) return { evaluation, held: true };
       const since = this.holdingSince.get(clusterId) ?? now;
       this.holdingSince.set(clusterId, since);
-      return {
-        evaluation: evaluateScale({ ...input, slotStats: { state: 'off', pinned: new Map() } }),
-        held: now - since < SCALE_HOLD_MAX_MS,
-      };
+      return { evaluation, held: now - since < SCALE_HOLD_MAX_MS };
+    };
+    const endHold = () => {
+      if (current()) this.holdingSince.delete(clusterId);
     };
     if (observation.missing) return hold();
     let policy = DEFAULT_REBALANCE_POLICY;
@@ -410,10 +430,10 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     if (first.cpu.viaMaxOnly && !first.keyLevel) {
       const slotMoves = await this.slotMovesOf(clusterId, observation, policy);
       if (!slotMoves) return hold();
-      this.holdingSince.delete(clusterId);
+      endHold();
       return { evaluation: evaluateScale({ ...withSlotStats, slotMoves }), held: false };
     }
-    this.holdingSince.delete(clusterId);
+    endHold();
     return { evaluation: first, held: false };
   }
 
@@ -593,7 +613,10 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
   ): Promise<boolean> {
     const pending = await this.pendingOf(clusterId);
     if (pending) {
-      const followed = await this.follow(clusterId, pending, evaluation, settings, now);
+      // A minute with a primary missing may hide a new primary, so the topology it shows
+      // may be old: the verdict waits for a complete minute.
+      const judge = evaluation.latestCompleteAt === now;
+      const followed = await this.follow(clusterId, pending, evaluation, settings, now, judge);
       if (!followed.written) return false;
     }
     const open = await this.openOf(clusterId);
@@ -612,10 +635,11 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     evaluation: ScaleEvaluation,
     settings: ScaleRecommendationSettings,
     now: number,
+    judge = true,
   ): Promise<{ pending: ScaleRecommendation | null; written: boolean }> {
     const step = followActedOn(pending, evaluation, settings.windowMinutes, now);
     let record = step.record;
-    if (step.due) {
+    if (step.due && judge) {
       const samples = await this.storage.getClusterNodeLoadSamples({
         clusterId,
         from: step.due.from,
