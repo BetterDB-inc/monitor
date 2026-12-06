@@ -109,8 +109,8 @@ describe('slot-owning primaries', () => {
         node('e', 'master', [], 'failed'),
       ]),
     ).toEqual([
-      { nodeId: 'a', shardId: 'a', address: 'a:6379', slotCount: 8192 },
-      { nodeId: 'b', shardId: 'b', address: 'b:6379', slotCount: 8192 },
+      { nodeId: 'a', shardId: 'a', address: 'a:6379', slotCount: 8192, failed: false },
+      { nodeId: 'b', shardId: 'b', address: 'b:6379', slotCount: 8192, failed: false },
     ]);
   });
 
@@ -119,7 +119,10 @@ describe('slot-owning primaries', () => {
       slotOwningPrimaries([
         node('a', 'master', [[0, 8191]]),
         node('b', 'master', [[8192, 16383]], 'failed'),
-      ]).map((primary) => primary.nodeId),
-    ).toEqual(['a', 'b']);
+      ]).map((primary) => [primary.nodeId, primary.failed]),
+    ).toEqual([
+      ['a', false],
+      ['b', true],
+    ]);
   });
 });

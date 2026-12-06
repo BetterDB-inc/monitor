@@ -806,6 +806,7 @@ describe('ActionsService', () => {
         quietMs: 0,
         quietCountedAt: null,
         revision: 0,
+        highestTarget: 5,
         closedAt: null,
         currentShards: 3,
         targetShards: 5,

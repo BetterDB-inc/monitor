@@ -1,4 +1,5 @@
 import { MemoryAdapter } from '@app/storage/adapters/memory.adapter';
+import { ScaleRecommendationService } from '../scale-recommendation.service';
 import { scaleRecommendationOutcomeOf } from '../../outcomes/sources/scale-recommendation-outcome.mapper';
 import { scaleRecommendationInboxItem } from '../../actions/inbox-sources';
 import {
@@ -423,5 +424,124 @@ describe('the lifetime when the monitor or the cluster misbehaves', () => {
     const records = await h.storage.listScaleRecommendations({ clusterId: CLUSTER_ID });
     expect(records).toHaveLength(1);
     expect(records[0].targetHistory.map((change) => change.to)).toEqual([5, 6]);
+  });
+});
+
+describe('a minute the per-slot or placement facts cannot be read', () => {
+  afterEach(() => {
+    ScaleRecommendationService.CALL_TIMEOUT_MS = 5_000;
+  });
+
+  it('holds a key-level record: no reset of its 23 quiet hours, and it clears on time', async () => {
+    const statsOn = T0 + 3 * HOUR;
+    const settlingAt = statsOn + 23 * HOUR + MINUTE;
+    const h = await harness(
+      { ...busy(0.75), hotSlotShare: () => 0.8 },
+      { slotStatsFrom: statsOn, settling: (t) => t === settlingAt },
+    );
+    await h.runUntil(statsOn + 23 * HOUR);
+    const before = await openOf(h);
+    expect((await evaluationOf(h)).state).toBe('key_level');
+    await h.runUntil(settlingAt);
+    const held = await openOf(h);
+    expect(held?.quietMs).toBe(before?.quietMs);
+    expect((await evaluationOf(h)).state).toBe('key_level');
+    expect(h.webhooks.recommended).toHaveLength(1);
+    await h.runUntil(statsOn + 25 * HOUR);
+    expect(await openOf(h)).toBeNull();
+    expect(h.webhooks.cleared.map((event) => event.reason)).toEqual(['cleared']);
+  });
+
+  it('does not open a recommendation or send a webhook while the shard load settles', async () => {
+    const settlingAt = T0 + 4 * HOUR + MINUTE;
+    const h = await harness(
+      { ...busy(0.75), hotSlotShare: () => 0.8 },
+      { slotStats: 'on', settling: (t) => t === settlingAt },
+    );
+    await h.runUntil(T0 + 4 * HOUR);
+    expect((await evaluationOf(h)).state).toBe('key_level');
+    await h.runUntil(settlingAt);
+    expect(await openOf(h)).toBeNull();
+    expect(h.webhooks.recommended).toEqual([]);
+    expect((await evaluationOf(h)).state).toBe('key_level');
+  });
+
+  it('holds when the placement policy read does not answer in time', async () => {
+    ScaleRecommendationService.CALL_TIMEOUT_MS = 20;
+    const hangAt = T0 + 4 * HOUR + MINUTE;
+    const h = await harness(
+      { ...busy(0.75), hotSlotShare: () => 0.8 },
+      { slotStats: 'on', policyHangs: (t) => t === hangAt },
+    );
+    await h.runUntil(hangAt);
+    expect(await openOf(h)).toBeNull();
+    expect(h.webhooks.recommended).toEqual([]);
+    expect((await evaluationOf(h)).evaluatedAt).toBe(hangAt - MINUTE);
+  });
+
+  it('reads the shard load once a tick, for both checks', async () => {
+    const h = await harness(
+      { ...busy(0), shards: shards(4), cpu: (node) => (node === 0 ? 0.85 : 0.45) },
+      { slotStats: 'on' },
+    );
+    await h.runUntil(T0 + 3 * HOUR);
+    const latest = jest.spyOn(h.shardLoad, 'getLatest');
+    const slots = jest.spyOn(h.shardLoad, 'getSlots');
+    await h.runUntil(T0 + 3 * HOUR + MINUTE);
+    expect((await evaluationOf(h)).state).toBe('rebalance_first');
+    expect(latest).toHaveBeenCalledTimes(1);
+    // Once for each of the 4 primaries, at the same moment as the sample.
+    expect(slots).toHaveBeenCalledTimes(4);
+  });
+});
+
+describe('the lifetime against a disable and a lost write', () => {
+  it('does not open a recommendation that a disable landed on during the tick', async () => {
+    const h = await harness(busy(0.75));
+    await h.runUntil(T0 + 3 * HOUR - 2 * MINUTE);
+    const records = await h.storage.listScaleRecommendations({ clusterId: CLUSTER_ID });
+    for (const record of records) {
+      await h.storage.updateScaleRecommendation({ ...record, status: 'cleared', closedAt: 1 });
+    }
+    const save = h.storage.saveScaleEvaluation.bind(h.storage);
+    let once = true;
+    jest.spyOn(h.storage, 'saveScaleEvaluation').mockImplementation(async (evaluation) => {
+      if (once) {
+        once = false;
+        await h.service.updateSettings(CLUSTER_ID, {
+          ...(await h.service.getSettings(CLUSTER_ID)),
+          enabled: false,
+        });
+      }
+      return save(evaluation);
+    });
+    // The one tick the disable lands in.
+    await h.runUntil(T0 + 3 * HOUR - MINUTE);
+    expect(await openOf(h)).toBeNull();
+    expect(h.webhooks.recommended).toHaveLength(1);
+  });
+
+  it('saves the settings and answers without a conflict when the record write keeps losing', async () => {
+    const h = await harness(busy(0.75));
+    await h.runUntil(T0 + 3 * HOUR);
+    jest.spyOn(h.storage, 'updateScaleRecommendation').mockResolvedValue(false);
+    const settings = { ...(await h.service.getSettings(CLUSTER_ID)), windowMinutes: 180 };
+    await expect(h.service.updateSettings(CLUSTER_ID, settings)).resolves.toEqual(settings);
+    expect((await h.storage.getScaleRecommendationSettings(CLUSTER_ID))?.settings).toEqual(
+      settings,
+    );
+  });
+
+  it('does not sample a primary flagged fail even when its INFO answers', async () => {
+    const failAt = T0 + 3 * HOUR;
+    const h = await harness({ ...busy(0.75), failed: (node, t) => node === 1 && t === failAt });
+    await h.runUntil(failAt);
+    const rows = await h.storage.getClusterNodeLoadSamples({
+      clusterId: CLUSTER_ID,
+      from: failAt,
+      to: failAt,
+    });
+    expect(rows.map((row) => row.nodeId)).toEqual(['node-00', 'node-02']);
+    expect((await evaluationOf(h)).latestMinuteMeasured).toBe(false);
   });
 });

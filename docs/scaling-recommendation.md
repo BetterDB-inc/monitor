@@ -43,7 +43,7 @@ The section on the cluster page says why when a cluster is not supported. A clus
 
 - `cluster_enabled:1`;
 - a connection that reads the whole cluster: a seed connection with registered members, or a single connection whose discovery lists no other registered connection (the same rule the shard load uses);
-- every slot-owning primary answering `INFO`. A minute in which one primary does not answer is not counted, neither as over the line nor as under it. A primary the cluster flags `fail` still counts as a shard while it owns slots, so evaluation pauses until it answers again or its slots fail over.
+- every slot-owning primary answering `INFO`. A minute in which one primary does not answer is not counted, neither as over the line nor as under it. A primary the cluster flags `fail` still counts as a shard while it owns slots, but it is not read, even if it answers `INFO`. Evaluation pauses until the cluster no longer flags it, or its slots fail over.
 
 No install flag, sign-in or durable storage is needed. With `STORAGE_TYPE=memory` the history is lost on restart, and the section goes back to "Collecting data".
 
@@ -109,6 +109,8 @@ With per-slot stats on, BetterDB takes away the CPU of the pinned slots of each 
 
 Without per-slot stats this check cannot run. The recommendation then says: "BetterDB could not check whether a single key or hash tag causes this load." When the server supports per-slot stats but they are off, the page says what they would add. Turn them on with `cluster-slot-stats-enabled yes`.
 
+When per-slot stats are on but a minute has no usable per-slot reading (the load is settling after a restart, a slot move or a failover, or the poll missed it), or a read from slot placement does not answer in time, that minute holds. The section keeps the previous result, and the recommendation does not change: none opens, its target does not rise, its snooze does not end, no webhook is sent, and the 24-hour clear clock neither runs nor restarts.
+
 This check applies to the CPU rule only.
 
 ### Result states
@@ -145,9 +147,9 @@ The line "No other shard has room for this load" that slot placement shows for a
 
 A cluster has at most one open recommendation in each direction.
 
-- **Open.** Created when the state first becomes Recommended. It is listed in the [actions inbox](actions.md#the-inbox) as a read-only item that links to the cluster page, and the `scale.recommended` webhook fires.
+- **Open.** Created when the state first becomes Recommended, from a window whose latest complete minute is current. The same holds for raising the target and ending a snooze. It is listed in the [actions inbox](actions.md#the-inbox) as a read-only item that links to the cluster page, and the `scale.recommended` webhook fires.
 - **Updated in place.** The target, evidence and notes follow the load. Each change of target is kept in the recommendation's history (the first and the 50 most recent). When the target rises above the highest target the recommendation has had, `scale.recommended` fires again, so a target that swings back and forth does not send it each time.
-- **Cleared.** After 24 hours of measured minutes under the line. A minute over the line restarts the 24 hours, so a load that comes back keeps the same recommendation while the window fills again. In Rebalance first and Key level a minute over the line counts as under it, since more shards would not fix that load. Time that was not measured counts neither way: while the monitor is down, while it cannot connect, or while a primary does not answer, the 24 hours neither run nor restart. A cleared recommendation stays in the history, and `scale.recommendation_cleared` fires.
+- **Cleared.** After 24 hours of measured minutes under the line. A minute is measured when every primary answered in it, and a rule can be read in it: every primary has a CPU reading, or the memory rule applies. Only one-minute steps count, so a gap of two minutes or more adds nothing. A minute over the line restarts the 24 hours, so a load that comes back keeps the same recommendation while the window fills again. In Rebalance first and Key level a minute over the line counts as under it, since more shards would not fix that load. Time that was not measured counts neither way: while the monitor is down, while it cannot connect, or while a primary does not answer, the 24 hours neither run nor restart. A cleared recommendation stays in the history, and `scale.recommendation_cleared` fires.
 - **Snoozed.** An admin can snooze a recommendation for 7 or 30 days, with an optional note. It keeps updating, shows as snoozed, leaves the inbox and sends no webhook. The snooze ends early when the target rises above the target it had when it was snoozed.
 - **Acted on.** See below.
 
@@ -162,7 +164,7 @@ BetterDB then measures:
 - **Before:** the window averages at the moment the count changed.
 - **After:** a 2-hour window that starts once the slot-owning primaries and their slot counts have not changed for an hour, so no slot migration is moving them.
 
-The verdict is **improved** when no rule fires in the after window, **no change** when a rule still fires, **worse** when the average of the rule that fired rose, and **inconclusive** when the after window was not covered, or when the shard count did not settle within 7 days. Until then it is **in progress**. No new recommendation opens while one is being measured.
+The verdict is **improved** when no rule fires in the after window, **no change** when a rule still fires, **worse** when the average of the rule that fired rose, and **inconclusive** when the after window was not covered, when the rule that fired could not be read in it (for example no CPU reading for most of the two hours), or when the shard count did not settle within 7 days. For a recommendation made on the memory forecast, the forecast is fitted again at the end of the after window: improved only if it no longer reaches the limit. Until then it is **in progress**. No new recommendation opens while one is being measured.
 
 Each acted-on recommendation is listed on the [Outcomes](outcomes) page. The entry says that the change was recommended by BetterDB and made outside it.
 

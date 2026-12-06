@@ -454,6 +454,7 @@ export function notSupportedEvaluation(
     slotStats,
     latestMinuteOver: false,
     latestMinuteMeasured: false,
+    latestCompleteAt: null,
     topology: '',
   };
 }
@@ -495,7 +496,12 @@ export function evaluateScale(input: ScaleEvaluationInput): ScaleEvaluation {
     primaries: primariesOf(latest, ticks),
     context: contextOf(latest),
     topology: topologyOf(latest.rows),
-    latestMinuteMeasured: latest.timestamp === now,
+    // A minute is measured only when a rule can be read in it: a CPU reading on every
+    // primary, or the memory rule applies.
+    latestMinuteMeasured:
+      latest.timestamp === now &&
+      (latest.rows.every((row) => row.cpuBusy !== null) || memory.applies),
+    latestCompleteAt: latest.timestamp,
     latestMinuteOver:
       (cpu.read.ran && isOver(cpuValuesOf()(latest), cpu.thresholds)) ||
       (memory.applies &&

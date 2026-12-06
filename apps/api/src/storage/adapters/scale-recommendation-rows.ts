@@ -6,7 +6,9 @@ import type {
 } from '@betterdb/shared';
 
 // Shared by the sqlite and postgres adapters. JSON columns are TEXT in both, as the
-// actions tables are.
+// actions tables are. A cluster has at most one recommendation per direction that is
+// open or still being judged after it was acted on. Development databases may hold the
+// earlier index that covered open records only, so it is dropped by name.
 export const SCALE_RECOMMENDATION_DDL = `
   CREATE TABLE IF NOT EXISTS cluster_node_load_samples (
     cluster_id TEXT NOT NULL,
@@ -55,6 +57,7 @@ export const SCALE_RECOMMENDATION_DDL = `
     quiet_ms BIGINT NOT NULL,
     quiet_counted_at BIGINT,
     revision INTEGER NOT NULL,
+    highest_target INTEGER NOT NULL,
     pending_verdict INTEGER NOT NULL,
     closed_at BIGINT,
     acted_on_at BIGINT,
@@ -69,9 +72,23 @@ export const SCALE_RECOMMENDATION_DDL = `
   );
   CREATE INDEX IF NOT EXISTS idx_scale_recommendations_cluster
     ON scale_recommendations(cluster_id, opened_at);
-  CREATE UNIQUE INDEX IF NOT EXISTS idx_scale_recommendations_open
+`;
+
+// Columns a development database created before them lacks. Each adapter adds the ones
+// that are missing, then runs SCALE_RECOMMENDATION_INDEX_DDL.
+export const SCALE_RECOMMENDATION_ADDED_COLUMNS: ReadonlyArray<[string, string]> = [
+  ['quiet_ms', 'BIGINT NOT NULL DEFAULT 0'],
+  ['quiet_counted_at', 'BIGINT'],
+  ['revision', 'INTEGER NOT NULL DEFAULT 0'],
+  ['highest_target', 'INTEGER NOT NULL DEFAULT 0'],
+  ['pending_verdict', 'INTEGER NOT NULL DEFAULT 0'],
+];
+
+export const SCALE_RECOMMENDATION_INDEX_DDL = `
+  DROP INDEX IF EXISTS idx_scale_recommendations_open;
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_scale_recommendations_active
     ON scale_recommendations(cluster_id, direction)
-    WHERE status = 'open';
+    WHERE status = 'open' OR pending_verdict = 1;
 `;
 
 export const LOAD_SAMPLE_COLUMNS = [
@@ -155,6 +172,7 @@ export const RECOMMENDATION_COLUMNS = [
   'quiet_ms',
   'quiet_counted_at',
   'revision',
+  'highest_target',
   'pending_verdict',
   'closed_at',
   'acted_on_at',
@@ -180,6 +198,7 @@ export function recommendationParams(record: ScaleRecommendation): unknown[] {
     record.quietMs,
     record.quietCountedAt,
     record.revision,
+    record.highestTarget,
     // Kept as a column so pruning can spare a record whose verdict is still pending.
     record.actedOn?.verdict === 'pending' ? 1 : 0,
     record.closedAt,
@@ -214,6 +233,7 @@ export function recommendationFromRow(row: Record<string, unknown>): ScaleRecomm
     quietMs: Number(row.quiet_ms),
     quietCountedAt: numberOrNull(row.quiet_counted_at),
     revision: Number(row.revision),
+    highestTarget: Number(row.highest_target),
     closedAt: numberOrNull(row.closed_at),
     currentShards: Number(row.current_shards),
     targetShards: Number(row.target_shards),

@@ -227,9 +227,13 @@ export interface ScaleEvaluation {
   // recommendation stays open while minutes keep going over, even before the window
   // fills enough for the rule to hold again.
   latestMinuteOver: boolean;
-  // Every listed primary answered at this evaluation's own minute. Only measured
-  // minutes move the 24-hour clear clock.
+  // Every listed primary answered at this evaluation's own minute, and a rule could be
+  // read in it: every primary has a CPU reading, or the memory rule applies. Only
+  // measured minutes move the 24-hour clear clock.
   latestMinuteMeasured: boolean;
+  // The time of the latest minute in which every listed primary answered. Opening a
+  // recommendation, raising its target or ending its snooze needs a recent one.
+  latestCompleteAt: number | null;
   // The slot-owning primaries and their slot counts at the latest complete tick; it
   // changes while slots move, so an unchanged value means the topology is stable.
   topology: string;
@@ -293,6 +297,8 @@ export interface ScaleRecommendation {
   quietCountedAt: number | null;
   // Bumped by every write; a write that read an older revision is refused.
   revision: number;
+  // The highest target announced; a raised target is announced only above it.
+  highestTarget: number;
   closedAt: number | null;
   currentShards: number;
   targetShards: number;

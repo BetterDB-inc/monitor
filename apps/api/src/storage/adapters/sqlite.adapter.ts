@@ -84,7 +84,9 @@ import {
 import {
   LOAD_SAMPLE_COLUMNS,
   RECOMMENDATION_COLUMNS,
+  SCALE_RECOMMENDATION_ADDED_COLUMNS,
   SCALE_RECOMMENDATION_DDL,
+  SCALE_RECOMMENDATION_INDEX_DDL,
   evaluationFromColumn,
   loadSampleFromRow,
   loadSampleParams,
@@ -2996,6 +2998,16 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
 
       ${SCALE_RECOMMENDATION_DDL}
     `);
+
+    const scaleRecommendationCols = this.db
+      .prepare('PRAGMA table_info(scale_recommendations)')
+      .all() as { name: string }[];
+    for (const [column, type] of SCALE_RECOMMENDATION_ADDED_COLUMNS) {
+      if (!scaleRecommendationCols.some((c) => c.name === column)) {
+        this.db.exec(`ALTER TABLE scale_recommendations ADD COLUMN ${column} ${type}`);
+      }
+    }
+    this.db.exec(SCALE_RECOMMENDATION_INDEX_DDL);
 
     const placementStepCols = this.db.prepare('PRAGMA table_info(placement_steps)').all() as {
       name: string;

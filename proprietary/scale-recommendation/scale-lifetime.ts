@@ -1,6 +1,7 @@
 import {
   SCALE_CLEAR_AFTER_MS,
   SCALE_TARGET_HISTORY_MAX,
+  type ScaleRule,
   type ScaleTargetChange,
   type ScaleActedOnVerdict,
   type ScaleEvaluation,
@@ -15,8 +16,10 @@ const DAY_MS = 24 * HOUR_MS;
 // The after window starts once the shard count has been stable for an hour.
 export const SCALE_SETTLE_MS = HOUR_MS;
 // Two measured minutes further apart than this have unmeasured time between them,
-// which does not count toward the clear clock.
-const QUIET_GAP_MS = 2 * 60_000;
+// which does not count toward the clear clock. Ticks run once a minute, so only
+// consecutive ticks are credited. Opening a recommendation, raising its target and
+// ending its snooze also need a complete minute no older than this.
+export const QUIET_GAP_MS = 90_000;
 // An acted-on recommendation whose after window never comes is judged inconclusive.
 export const SCALE_JUDGE_DEADLINE_MS = 7 * DAY_MS;
 
@@ -70,6 +73,7 @@ function opened(evaluation: ScaleEvaluation, now: number, id: string): ScaleReco
     quietMs: 0,
     quietCountedAt: null,
     revision: 0,
+    highestTarget: target,
     closedAt: null,
     currentShards: evaluation.currentShards,
     targetShards: target,
@@ -92,8 +96,11 @@ const usesMemory = (record: Pick<ScaleRecommendation, 'rules'>) =>
  */
 export function advanceScaleRecommendation(input: ScaleLifetimeInput): ScaleLifetimeStep {
   const { now, evaluation } = input;
+  // A window whose latest complete minute is old must not open, raise or end a snooze.
+  const fresh =
+    evaluation.latestCompleteAt !== null && now - evaluation.latestCompleteAt <= QUIET_GAP_MS;
   if (!input.open) {
-    if (evaluation.state !== 'recommended' || input.hold) {
+    if (evaluation.state !== 'recommended' || input.hold || !fresh) {
       return { created: null, updated: null, events: [] };
     }
     const record = opened(evaluation, now, input.newId());
@@ -140,8 +147,8 @@ export function advanceScaleRecommendation(input: ScaleLifetimeInput): ScaleLife
   }
 
   if (evaluation.state === 'recommended') {
+    if (!fresh) return { created: null, updated: changed ? record : null, events: [] };
     const previous = record.targetShards;
-    const highest = Math.max(...record.targetHistory.map((change) => change.to), previous);
     const target = evaluation.targetShards as number;
     Object.assign(record, {
       currentShards: shards,
@@ -151,9 +158,12 @@ export function advanceScaleRecommendation(input: ScaleLifetimeInput): ScaleLife
       evidence: evidenceOf(evaluation),
       lastRecommendedAt: now,
       updatedAt: now,
-      quietMs: 0,
-      quietCountedAt: null,
     });
+    // Only a measured minute restarts the clear clock.
+    if (evaluation.latestMinuteMeasured) {
+      record.quietMs = 0;
+      record.quietCountedAt = null;
+    }
     if (target !== previous) {
       record.targetHistory = cappedHistory([
         ...record.targetHistory,
@@ -164,11 +174,12 @@ export function advanceScaleRecommendation(input: ScaleLifetimeInput): ScaleLife
     const snoozeEnded = record.snooze !== null && target > record.snooze.target;
     if (snoozeEnded) record.snooze = null;
     // A target that swings back and forth is announced only when it passes the highest
-    // target the recommendation has had.
-    const events: ScaleLifetimeEvent[] =
-      !record.snooze && (target > highest || snoozeEnded)
-        ? [{ kind: 'target_raised', record, from: previous }]
-        : [];
+    // target already announced.
+    const announce = !record.snooze && (target > record.highestTarget || snoozeEnded);
+    if (announce) record.highestTarget = Math.max(record.highestTarget, target);
+    const events: ScaleLifetimeEvent[] = announce
+      ? [{ kind: 'target_raised', record, from: previous }]
+      : [];
     return { created: null, updated: record, events };
   }
 
@@ -317,7 +328,8 @@ const percentText = (value: number | null) =>
 /**
  * The verdict, in the outcomes ledger's vocabulary, from an evaluation of the after
  * window: improved when no rule fires, no_change when one still does, worse when the
- * average of a rule that fired rose, inconclusive when the window was not covered.
+ * average of a rule that fired rose, inconclusive when the window was not covered or a
+ * rule that fired could not be read in it.
  */
 export function judgeActedOn(
   pending: ScaleRecommendation,
@@ -336,6 +348,25 @@ export function judgeActedOn(
       now,
     );
   }
+  const neededMinutes = SCALE_MIN_COVERAGE * ((window.to - window.from) / 60_000);
+  const readable: Record<ScaleRule, boolean> = {
+    cpu: after.cpu.ran && after.cpu.avg !== null && after.cpu.coveredMinutes >= neededMinutes,
+    memory:
+      after.memory.applies &&
+      after.memory.avg !== null &&
+      after.memory.coveredMinutes >= neededMinutes,
+    memory_forecast: after.memory.forecast !== null,
+  };
+  const unread = pending.rules.filter((rule) => !readable[rule]);
+  if (unread.length > 0) {
+    return verdictOf(
+      pending,
+      'inconclusive',
+      measured,
+      `The ${unread.map((rule) => SCALE_RULE_TEXT[rule]).join(' and ')} could not be read in the two hours after the change.`,
+      now,
+    );
+  }
   const cpuRose = pending.rules.includes('cpu') && rose(actedOn.before.cpuAvg, after.cpu.avg);
   const memoryRose = usesMemory(pending) && rose(actedOn.before.memoryAvg, after.memory.avg);
   const summary = `CPU average ${percentText(actedOn.before.cpuAvg)} before, ${percentText(after.cpu.avg)} after; memory average ${percentText(actedOn.before.memoryAvg)} before, ${percentText(after.memory.avg)} after.`;
@@ -348,3 +379,9 @@ export function judgeActedOn(
   }
   return verdictOf(pending, 'improved', measured, `No rule fires. ${summary}`, now);
 }
+
+const SCALE_RULE_TEXT: Record<ScaleRule, string> = {
+  cpu: 'CPU rule',
+  memory: 'memory rule',
+  memory_forecast: 'memory forecast',
+};

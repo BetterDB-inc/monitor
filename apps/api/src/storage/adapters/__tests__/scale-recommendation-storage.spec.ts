@@ -1,7 +1,12 @@
 import type { ClusterNodeLoadSample, ScaleEvaluation, ScaleRecommendation } from '@betterdb/shared';
 import { DEFAULT_SCALE_RECOMMENDATION_SETTINGS } from '@betterdb/shared';
 import type { StoragePort } from '../../../common/interfaces/storage-port.interface';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import { adapters } from './anomaly-storage-adapters';
+import { SqliteAdapter } from '../sqlite.adapter';
+import { loadBetterSqlite3 } from '../better-sqlite3-driver';
 
 const sample = (over: Partial<ClusterNodeLoadSample> = {}): ClusterNodeLoadSample => ({
   clusterId: 'seed-a',
@@ -65,6 +70,7 @@ const evaluation = (over: Partial<ScaleEvaluation> = {}): ScaleEvaluation => ({
   slotStats: 'unsupported',
   latestMinuteOver: false,
   latestMinuteMeasured: true,
+  latestCompleteAt: 1_000,
   topology: 'n1:8192,n2:8192',
   ...over,
 });
@@ -80,6 +86,7 @@ const recommendation = (over: Partial<ScaleRecommendation> = {}): ScaleRecommend
   quietMs: 0,
   quietCountedAt: null,
   revision: 0,
+  highestTarget: 5,
   closedAt: null,
   currentShards: 3,
   targetShards: 5,
@@ -253,9 +260,9 @@ describe.each(adapters)('%s scaling recommendation storage', (_name, make) => {
       topology: 't',
       stableSince: 5_000,
       after: null,
-      verdict: 'pending' as const,
-      verdictAt: null,
-      detail: null,
+      verdict: 'improved' as const,
+      verdictAt: 7_000,
+      detail: 'No rule fires.',
     };
     await storage.createScaleRecommendation(
       recommendation({ id: 'old', status: 'acted_on', closedAt: 5_000, actedOn }),
@@ -300,6 +307,7 @@ describe.each(adapters)('%s scaling recommendation storage', (_name, make) => {
     await storage.createScaleRecommendation(
       recommendation({
         id: 'judging',
+        clusterId: 'seed-b',
         status: 'acted_on',
         closedAt: 1_000,
         actedOn: actedOn('pending'),
@@ -316,6 +324,80 @@ describe.each(adapters)('%s scaling recommendation storage', (_name, make) => {
     expect(await storage.pruneOldScaleRecommendations(5_000)).toBe(2);
     expect(
       (await storage.listScaleRecommendations({ clusterId: 'seed-a' })).map((r) => r.id).sort(),
-    ).toEqual(['judging', 'kept', 'open']);
+    ).toEqual(['kept', 'open']);
+    expect(
+      (await storage.listScaleRecommendations({ clusterId: 'seed-b' })).map((r) => r.id),
+    ).toEqual(['judging']);
+  });
+
+  it('allows one record per cluster that is open or still being judged', async () => {
+    const pending = {
+      at: 1_000,
+      shardsBefore: 3,
+      shardsAfter: 5,
+      before: { cpuAvg: 0.75, memoryAvg: null },
+      topology: 't',
+      stableSince: 1_000,
+      after: null,
+      verdict: 'pending' as const,
+      verdictAt: null,
+      detail: null,
+    };
+    expect(
+      await storage.createScaleRecommendation(
+        recommendation({ id: 'judging', status: 'acted_on', closedAt: 1_000, actedOn: pending }),
+      ),
+    ).not.toBeNull();
+    expect(await storage.createScaleRecommendation(recommendation({ id: 'open' }))).toBeNull();
+    expect(
+      await storage.createScaleRecommendation(recommendation({ id: 'other', clusterId: 'seed-b' })),
+    ).not.toBeNull();
+    const [judging] = await storage.listScaleRecommendations({ clusterId: 'seed-a' });
+    await storage.updateScaleRecommendation({
+      ...judging,
+      actedOn: { ...pending, verdict: 'improved', verdictAt: 2_000 },
+    });
+    expect(await storage.createScaleRecommendation(recommendation({ id: 'open' }))).not.toBeNull();
+  });
+});
+
+describe('SqliteAdapter scaling recommendation upgrade', () => {
+  it('replaces the open-only index of an earlier development schema', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scale-upgrade-'));
+    const filepath = path.join(dir, 'db.sqlite');
+    try {
+      const Database = await loadBetterSqlite3();
+      const raw = new Database(filepath);
+      raw.exec(`
+        CREATE TABLE scale_recommendations (
+          id TEXT PRIMARY KEY, cluster_id TEXT NOT NULL, direction TEXT NOT NULL,
+          status TEXT NOT NULL, opened_at BIGINT NOT NULL, updated_at BIGINT NOT NULL,
+          last_recommended_at BIGINT NOT NULL, closed_at BIGINT, acted_on_at BIGINT,
+          current_shards INTEGER NOT NULL, target_shards INTEGER NOT NULL,
+          uncapped_target INTEGER NOT NULL, rules TEXT NOT NULL, evidence TEXT NOT NULL,
+          target_history TEXT NOT NULL, snooze TEXT, acted_on TEXT
+        );
+        CREATE UNIQUE INDEX idx_scale_recommendations_open
+          ON scale_recommendations(cluster_id, direction) WHERE status = 'open';
+      `);
+      raw.close();
+      const storage = new SqliteAdapter({ filepath });
+      await storage.initialize();
+      const check = new Database(filepath);
+      const indexes = (
+        check
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE tbl_name = 'scale_recommendations' AND type = 'index'",
+          )
+          .all() as { name: string }[]
+      ).map((row) => row.name);
+      check.close();
+      expect(indexes).toContain('idx_scale_recommendations_active');
+      expect(indexes).not.toContain('idx_scale_recommendations_open');
+      expect(await storage.createScaleRecommendation(recommendation())).not.toBeNull();
+      await storage.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

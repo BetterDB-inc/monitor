@@ -61,7 +61,9 @@ import {
 import {
   LOAD_SAMPLE_COLUMNS,
   RECOMMENDATION_COLUMNS,
+  SCALE_RECOMMENDATION_ADDED_COLUMNS,
   SCALE_RECOMMENDATION_DDL,
+  SCALE_RECOMMENDATION_INDEX_DDL,
   evaluationFromColumn,
   loadSampleFromRow,
   loadSampleParams,
@@ -3096,6 +3098,11 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       ${ACTIONS_DDL}
 
       ${SCALE_RECOMMENDATION_DDL}
+      ${SCALE_RECOMMENDATION_ADDED_COLUMNS.map(
+        ([column, type]) =>
+          `ALTER TABLE scale_recommendations ADD COLUMN IF NOT EXISTS ${column} ${type};`,
+      ).join('\n      ')}
+      ${SCALE_RECOMMENDATION_INDEX_DDL}
     `);
   }
 

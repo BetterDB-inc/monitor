@@ -1658,13 +1658,15 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
   }
 
   async createScaleRecommendation(record: ScaleRecommendation): Promise<ScaleRecommendation | null> {
+    // The rule of the unique index: one record per cluster and direction that is open
+    // or still being judged after it was acted on.
+    const active = (each: ScaleRecommendation) =>
+      each.status === 'open' || each.actedOn?.verdict === 'pending';
     const taken = [...this.scaleRecommendations.values()].some(
       (each) =>
-        each.clusterId === record.clusterId &&
-        each.direction === record.direction &&
-        each.status === 'open',
+        each.clusterId === record.clusterId && each.direction === record.direction && active(each),
     );
-    if (taken && record.status === 'open') return null;
+    if (taken && active(record)) return null;
     this.scaleRecommendations.set(record.id, structuredClone(record));
     return record;
   }

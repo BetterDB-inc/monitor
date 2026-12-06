@@ -266,6 +266,8 @@ function recommended(over: Partial<ScaleEvaluation> = {}): ScaleEvaluation {
     uncappedTarget: 5,
     rules: ['cpu'],
     topology: 'a:1,b:1,c:1',
+    latestCompleteAt: NOW,
+    latestMinuteMeasured: true,
     ...over,
   };
 }
@@ -315,6 +317,7 @@ describe('the lifetime of a recommendation', () => {
       const step = advanceScaleRecommendation({
         now: NOW + (index + 1) * MINUTE,
         evaluation: recommended({
+          latestCompleteAt: NOW + (index + 1) * MINUTE,
           currentShards: 12,
           targetShards: target,
           uncappedTarget: target,
@@ -334,7 +337,10 @@ describe('the lifetime of a recommendation', () => {
     for (let index = 0; index < 120; index++) {
       record = advanceScaleRecommendation({
         now: NOW + (index + 1) * MINUTE,
-        evaluation: recommended({ targetShards: index % 2 === 0 ? 4 : 5 }),
+        evaluation: recommended({
+          latestCompleteAt: NOW + (index + 1) * MINUTE,
+          targetShards: index % 2 === 0 ? 4 : 5,
+        }),
         open: record,
         hold: false,
         newId,
@@ -348,7 +354,10 @@ describe('the lifetime of a recommendation', () => {
   it('keeps a lowered target in the history without sending a webhook', () => {
     const step = advanceScaleRecommendation({
       now: NOW + MINUTE,
-      evaluation: recommended({ targetShards: 4 }),
+      evaluation: recommended({
+        latestCompleteAt: NOW + MINUTE,
+        targetShards: 4,
+      }),
       open: opened(),
       hold: false,
       newId,
@@ -381,7 +390,11 @@ describe('the lifetime of a recommendation', () => {
   it('does not take a smaller count for acted on', () => {
     const step = advanceScaleRecommendation({
       now: NOW + MINUTE,
-      evaluation: recommended({ currentShards: 2, targetShards: 3 }),
+      evaluation: recommended({
+        latestCompleteAt: NOW + MINUTE,
+        currentShards: 2,
+        targetShards: 3,
+      }),
       open: opened(),
       hold: false,
       newId,
@@ -394,6 +407,7 @@ describe('the lifetime of a recommendation', () => {
     return advanceScaleRecommendation({
       now: NOW + MINUTE,
       evaluation: recommended({
+        latestCompleteAt: NOW + MINUTE,
         currentShards: 4,
         topology: 'a:1,b:1,c:1,d:1',
         cpu: { ...recommended().cpu, avg: 0.8 },
@@ -419,12 +433,161 @@ describe('the lifetime of a recommendation', () => {
     const record = actedOn();
     const window = { from: NOW, to: NOW + 2 * HOUR };
     const after = (avg: number, fired: boolean) =>
-      recommended({ cpu: { ...recommended().cpu, ran: true, avg, fired } });
+      recommended({ cpu: { ...recommended().cpu, ran: true, avg, fired, coveredMinutes: 120 } });
     expect(judgeActedOn(record, after(0.85, true), window, NOW).actedOn?.verdict).toBe('worse');
     expect(judgeActedOn(record, after(0.72, true), window, NOW).actedOn?.verdict).toBe('no_change');
     expect(judgeActedOn(record, after(0.5, false), window, NOW).actedOn?.verdict).toBe('improved');
     expect(
       judgeActedOn(record, { ...after(0.5, false), coverage: 0.5 }, window, NOW).actedOn?.verdict,
     ).toBe('inconclusive');
+  });
+
+  it('judges inconclusive, not improved, when the rule that fired has no reading after the change', () => {
+    const record = actedOn();
+    const window = { from: NOW - 2 * HOUR, to: NOW };
+    const noCpu = evaluate(
+      window2h(() => ({ cpuBusy: null, cpuSource: 'none', ioThreadsActive: true })),
+    );
+    expect(judgeActedOn(record, noCpu, window, NOW).actedOn?.verdict).toBe('inconclusive');
+    // CPU read on only the last 30 minutes of the two hours.
+    const partial = evaluate(
+      window2h((_node, minute) =>
+        minute < 30 ? { cpuBusy: 0.9 } : { cpuBusy: null, cpuSource: 'main_thread' },
+      ),
+    );
+    expect(judgeActedOn(record, partial, window, NOW).actedOn).toMatchObject({
+      verdict: 'inconclusive',
+      detail: 'The CPU rule could not be read in the two hours after the change.',
+    });
+  });
+
+  it('re-tests the forecast for a forecast recommendation', () => {
+    const record = { ...actedOn(), rules: ['memory_forecast' as const] };
+    const window = { from: NOW - 2 * HOUR, to: NOW };
+    const growing = (perHour: number) =>
+      evaluateScale({
+        clusterId: 'c',
+        now: NOW,
+        settings: DEFAULT_SCALE_RECOMMENDATION_SETTINGS,
+        samples: window2h(() => ({ cpuBusy: 0.3 })),
+        totals: Array.from({ length: 49 }, (_, i) => ({
+          timestamp: NOW - (48 - i) * HOUR,
+          rows: 3,
+          primaryCount: 3,
+          usedMemory: 900 + perHour * i,
+          maxmemory: 3_000,
+        })),
+        slotStats: NO_SLOT_STATS,
+        slotMoves: NO_SLOT_MOVES,
+      });
+    expect(judgeActedOn(record, growing(20), window, NOW).actedOn?.verdict).toBe('no_change');
+    expect(judgeActedOn(record, growing(0), window, NOW).actedOn?.verdict).toBe('improved');
+    expect(judgeActedOn(record, evaluate(window2h(() => ({}))), window, NOW).actedOn?.verdict).toBe(
+      'inconclusive',
+    );
+  });
+});
+
+const window2h = (row: (node: number, minute: number) => Partial<ClusterNodeLoadSample>) =>
+  window(120, row);
+
+describe('the clear clock and what may change a recommendation', () => {
+  const newId = () => 'rec-1';
+  const at = (minutesAfter: number) => NOW + minutesAfter * MINUTE;
+  const open = (over: Partial<ScaleRecommendation> = {}): ScaleRecommendation => ({
+    ...(advanceScaleRecommendation({
+      now: NOW,
+      evaluation: recommended(),
+      open: null,
+      hold: false,
+      newId,
+    }).created as ScaleRecommendation),
+    ...over,
+  });
+  const quiet = (now: number, over: Partial<ScaleEvaluation> = {}): ScaleEvaluation =>
+    recommended({
+      state: 'ok',
+      targetShards: null,
+      rules: [],
+      latestCompleteAt: now,
+      latestMinuteMeasured: true,
+      latestMinuteOver: false,
+      ...over,
+    });
+
+  it('credits only consecutive one-minute ticks, not a two-minute gap', () => {
+    const record = open({ quietMs: 0, quietCountedAt: at(0) });
+    const next = (now: number) =>
+      advanceScaleRecommendation({ now, evaluation: quiet(now), open: record, hold: false, newId })
+        .updated?.quietMs;
+    expect(next(at(1))).toBe(MINUTE);
+    expect(next(at(2))).toBe(0);
+  });
+
+  it('does not reset the clock on a recommended minute that is not measured', () => {
+    const record = open({ quietMs: 23 * HOUR, quietCountedAt: at(0) });
+    const step = advanceScaleRecommendation({
+      now: at(1),
+      evaluation: recommended({ latestCompleteAt: at(1), latestMinuteMeasured: false }),
+      open: record,
+      hold: false,
+      newId,
+    });
+    expect(step.updated?.quietMs).toBe(23 * HOUR);
+  });
+
+  it('does not open, raise or end a snooze from a window whose latest complete minute is old', () => {
+    const stale = recommended({ latestCompleteAt: at(-10), targetShards: 6 });
+    expect(
+      advanceScaleRecommendation({ now: NOW, evaluation: stale, open: null, hold: false, newId })
+        .created,
+    ).toBeNull();
+    const snoozed = open({
+      snooze: { at: 0, until: at(9_999), note: null, target: 5, by: null },
+    });
+    const step = advanceScaleRecommendation({
+      now: NOW,
+      evaluation: stale,
+      open: snoozed,
+      hold: false,
+      newId,
+    });
+    expect(step.events).toEqual([]);
+    expect(step.updated).toBeNull();
+  });
+
+  it('announces a target that returns above everything after the history was capped only once', () => {
+    let record = open();
+    const step = (target: number, minutes: number) => {
+      const result = advanceScaleRecommendation({
+        now: at(minutes),
+        evaluation: recommended({ latestCompleteAt: at(minutes), targetShards: target }),
+        open: record,
+        hold: false,
+        newId,
+      });
+      record = result.updated as ScaleRecommendation;
+      return result.events.length;
+    };
+    expect(step(6, 1)).toBe(1);
+    let events = 0;
+    for (let index = 0; index < 60; index++) events += step(index % 2 ? 5 : 4, 2 + index);
+    expect(events).toBe(0);
+    expect(Math.max(...record.targetHistory.map((change) => change.to))).toBe(5);
+    expect(step(6, 100)).toBe(0);
+    expect(record.highestTarget).toBe(6);
+  });
+
+  it('counts a minute with no usable signal as not measured', () => {
+    const result = evaluate(
+      window2h(() => ({
+        cpuBusy: null,
+        cpuSource: 'none',
+        ioThreadsActive: true,
+        maxmemoryPolicy: 'allkeys-lru',
+      })),
+    );
+    expect(result.latestMinuteMeasured).toBe(false);
+    expect(evaluate(window2h(() => ({ cpuBusy: 0.3 }))).latestMinuteMeasured).toBe(true);
   });
 });

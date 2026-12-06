@@ -90,6 +90,7 @@ const evaluation: ScaleEvaluation = {
   slotStats: 'unsupported',
   latestMinuteOver: true,
   latestMinuteMeasured: true,
+  latestCompleteAt: 1_000,
   topology: 'n1:16384',
 };
 
@@ -104,6 +105,7 @@ const record: ScaleRecommendation = {
   quietMs: 0,
   quietCountedAt: null,
   revision: 0,
+  highestTarget: 5,
   closedAt: null,
   currentShards: 3,
   targetShards: 5,

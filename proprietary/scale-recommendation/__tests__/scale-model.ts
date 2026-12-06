@@ -40,7 +40,7 @@ export interface ModelCluster {
   ioThreads: boolean;
   // A primary that does not answer INFO at this moment.
   down?: (node: number, t: number) => boolean;
-  // A primary the cluster flags `fail`: it keeps its slots and does not answer INFO.
+  // A primary the cluster flags `fail`: it keeps its slots, and its INFO still answers.
   failed?: (node: number, t: number) => boolean;
   evictionsPerSec?: number;
   // The share of a primary's slot CPU on its single hottest slot; with per-slot stats.
@@ -87,7 +87,7 @@ export class ModelReader implements ScaleNodeReader {
   async info(_clusterId: string, primary: ScalePrimaryNode) {
     const t = this.clock();
     const node = Number(primary.nodeId.slice(5));
-    if (this.model.down?.(node, t) || this.model.failed?.(node, t)) return null;
+    if (this.model.down?.(node, t)) return null;
     const shards = this.model.shards(t);
     const last = this.counters.get(node) ?? { at: t - MINUTE, cpu: 1_000, evicted: 0 };
     const busy = this.busyOf(node, t, shards);
@@ -166,12 +166,20 @@ export interface Harness {
   runUntil: (until: number) => Promise<void>;
   // A second monitor on the same storage; its webhooks land in the same lists.
   addMonitor: () => ScaleRecommendationService;
+  shardLoad: {
+    getLatest: () => ShardLoadSample | null;
+    getSlots: (clusterId: string, nodeId: string) => SlotLoadRate[];
+  };
 }
 
 export interface HarnessOptions {
   slotStats?: 'on' | 'off';
   // Per-slot stats from this moment on; before it they read as off.
   slotStatsFrom?: number;
+  // The shard load is settling (after a restart, a slot move or a failover).
+  settling?: (t: number) => boolean;
+  // The placement policy read never answers.
+  policyHangs?: (t: number) => boolean;
   managed?: boolean;
   storage?: MemoryAdapter;
   start?: number;
@@ -211,7 +219,7 @@ export async function harness(model: ModelCluster, options: HarnessOptions = {})
       const shards = model.shards(clock);
       return {
         timestamp: clock,
-        settling: false,
+        settling: options.settling?.(clock) === true,
         shards: slotRangesOf(shards).map(([from, to], node) => {
           const cpu = model.cpu(node, clock, shards) * 1_000_000;
           return {
@@ -231,6 +239,8 @@ export async function harness(model: ModelCluster, options: HarnessOptions = {})
         }),
       };
     },
+    reportsUsage: (): boolean | null =>
+      slotStatsOn() ? true : options.slotStats === 'off' ? false : null,
     getSlots: (_clusterId: string, nodeId: string) =>
       slotStatsOn() ? reader.slotRates(Number(nodeId.slice(5)), clock, model.shards(clock)) : [],
   };
@@ -250,7 +260,10 @@ export async function harness(model: ModelCluster, options: HarnessOptions = {})
   };
   const placement = {
     supportOf: async () => support,
-    rebalancePolicyFor: async () => DEFAULT_REBALANCE_POLICY,
+    rebalancePolicyFor: () =>
+      options.policyHangs?.(clock)
+        ? new Promise<never>(() => undefined)
+        : Promise.resolve(DEFAULT_REBALANCE_POLICY),
   };
   const webhooks: Harness['webhooks'] = { recommended: [], cleared: [] };
   const monitor = (nodeReader: ScaleNodeReader) =>
@@ -280,6 +293,7 @@ export async function harness(model: ModelCluster, options: HarnessOptions = {})
     service,
     storage,
     reader,
+    shardLoad,
     webhooks,
     now: () => clock,
     runUntil: async (until: number) => {

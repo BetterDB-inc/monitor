@@ -1,5 +1,10 @@
 import type { ClusterNodeLoadSample } from '@betterdb/shared';
-import { cpuBusyOf, evictedPerSecOf, readScaleNode, type ScaleNodeReading } from './scale-node-load';
+import {
+  cpuBusyOf,
+  evictedPerSecOf,
+  readScaleNode,
+  type ScaleNodeReading,
+} from './scale-node-load';
 import type { ScaleNodeReader } from './scale-node-reader';
 
 export interface ScaleCollectResult {
@@ -36,7 +41,8 @@ export class ScaleCollector {
     const samples: ClusterNodeLoadSample[] = [];
     await Promise.all(
       primaries.map(async (node) => {
-        const sections = await this.reader.info(clusterId, node);
+        // A primary the cluster flags `fail` counts as not answered for this minute.
+        const sections = node.failed ? null : await this.reader.info(clusterId, node);
         if (!sections) {
           missing.push(node.address);
           const last = earlier.get(node.nodeId);

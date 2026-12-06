@@ -10,6 +10,8 @@ export interface ScalePrimaryNode {
   shardId: string;
   address: string;
   slotCount: number;
+  // The cluster flags it `fail`. It is not sampled, even when INFO answers.
+  failed: boolean;
 }
 
 type InfoSections = Record<string, Record<string, string> | undefined>;
@@ -37,7 +39,7 @@ export function slotCountOf(slots: readonly number[][]): number {
 }
 
 // A failed primary that still owns slots stays in the list: its slots still count
-// toward the shard count, and its missing INFO leaves the minute uncovered, so the
+// toward the shard count, and it is not sampled, so the minute is uncovered and the
 // evaluation pauses instead of seeing one shard fewer. After a failover the old primary
 // owns no slots and drops out on its slot count.
 export function slotOwningPrimaries(nodes: readonly DiscoveredNode[]): ScalePrimaryNode[] {
@@ -48,6 +50,7 @@ export function slotOwningPrimaries(nodes: readonly DiscoveredNode[]): ScalePrim
       shardId: node.shardId ?? node.id,
       address: node.address.split('@')[0],
       slotCount: slotCountOf(node.slots),
+      failed: node.state === 'failed',
     }))
     .filter((node) => node.slotCount > 0);
 }
