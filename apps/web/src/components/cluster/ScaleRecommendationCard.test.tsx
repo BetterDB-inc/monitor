@@ -126,6 +126,7 @@ const record: ScaleRecommendation = {
   targetHistory: [],
   snooze: null,
   actedOn: null,
+  clearedReason: null,
 };
 
 const proView = (over: Partial<ScaleRecommendationView> = {}): ScaleRecommendationView => ({
@@ -301,6 +302,7 @@ describe('ScaleRecommendationCard', () => {
     },
     lastIncreaseAt: null,
     lastDecreaseAt: null,
+    reopensAt: null,
   };
   const scaleInRecord: ScaleRecommendation = {
     ...record,
@@ -407,7 +409,7 @@ describe('ScaleRecommendationCard', () => {
     renderCard();
     expect(
       await screen.findByText(
-        'Not enough history yet: scale in needs 14 days, with 80% of the minutes of each day covered. About 4 days to go.',
+        'Not enough history yet: scale in needs the last 14 complete UTC days, with 80% of the minutes of each covered. About 4 days to go.',
       ),
     ).toBeInTheDocument();
   });
@@ -449,6 +451,26 @@ describe('ScaleRecommendationCard', () => {
     const dialog = await screen.findByRole('dialog');
     expect(dialog).toHaveTextContent('It ends after the chosen number of days.');
     expect(dialog).not.toHaveTextContent('target shard count rises');
+  });
+
+  it('says when a scale-in recommendation that cleared for safety may open again', async () => {
+    const reopensAt = Date.UTC(2026, 11, 10, 12);
+    get.mockResolvedValue(
+      proView({
+        recommendation: null,
+        evaluation: {
+          ...quietEvaluation,
+          scaleIn: { ...scaleIn, recommended: false, blockers: ['recently_cleared'], reopensAt },
+        },
+      }),
+    );
+    history.mockResolvedValue([]);
+    renderCard();
+    expect(
+      await screen.findByText(
+        `A recommendation to remove a shard cleared because removing it was no longer safe. None opens again before ${new Date(reopensAt).toLocaleString()}.`,
+      ),
+    ).toBeInTheDocument();
   });
 
   it('says when the retention window is too short for scale in', async () => {

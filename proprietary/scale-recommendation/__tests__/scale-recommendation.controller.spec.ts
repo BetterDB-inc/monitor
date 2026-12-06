@@ -79,6 +79,7 @@ async function setup(licensed: boolean) {
     targetHistory: [{ at: 1_000, from: null, to: 5 }],
     snooze: null,
     actedOn: null,
+    clearedReason: null,
   });
   return { storage, service, controller: new ScaleRecommendationController(service) };
 }

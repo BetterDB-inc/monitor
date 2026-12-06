@@ -90,6 +90,7 @@ async function openScaleIn(h: ScaleInHarness) {
     targetHistory: [],
     snooze: null,
     actedOn: null,
+    clearedReason: null,
   });
 }
 
@@ -267,15 +268,16 @@ describe('scale in scenarios', () => {
     expect((await evaluationOf(h)).scaleIn?.blockers).toContain('recent_scale_in');
   });
 
-  it('clears an open scale-in recommendation within minutes when the load rises, and does not open it again', async () => {
+  it('clears an open scale-in recommendation within about 20 minutes of a lasting rise, and does not open it again', async () => {
     const rise = FOURTEEN_DAYS + HOUR;
     const h = await scaleInHarness({ ...quiet(5), cpu: (_node, t) => (t > rise ? 0.68 : 0.3) });
     await h.runUntil(rise);
     expect(await recordsOf(h, 'in', ['open'])).toHaveLength(1);
-    await h.runUntil(rise + 3 * MINUTE);
+    // The last 60 minutes average over 40% after 16 minutes at 68%.
+    await h.runUntil(rise + 20 * MINUTE);
     const [cleared] = await recordsOf(h, 'in');
-    expect(cleared.status).toBe('cleared');
-    expect(cleared.closedAt).toBeLessThanOrEqual(rise + 3 * MINUTE);
+    expect(cleared).toMatchObject({ status: 'cleared', clearedReason: 'conditions_changed' });
+    expect(cleared.closedAt).toBeLessThanOrEqual(rise + 20 * MINUTE);
     expect(h.webhooks.cleared.map((event) => [event.direction, event.reason])).toEqual([
       ['in', 'conditions_changed'],
     ]);
@@ -283,6 +285,76 @@ describe('scale in scenarios', () => {
     await h.runUntil(rise + 3 * HOUR);
     expect(await recordsOf(h, 'in', ['open'])).toEqual([]);
     expect(h.webhooks.cleared).toHaveLength(1);
+    expect(h.webhooks.recommended).toHaveLength(1);
+  });
+
+  // A short burst does not clear an open recommendation: the last 60 minutes and the
+  // complete hours both stay under the lines.
+  it.each([
+    [
+      'a cluster average of 45% for the first minute of an hour',
+      (_node: number, t: number) => (t === FOURTEEN_DAYS + HOUR ? 0.45 : 0.3),
+    ],
+    [
+      'one primary at 65% for one minute',
+      (node: number, t: number) => (node === 0 && t === FOURTEEN_DAYS + HOUR ? 0.65 : 0.3),
+    ],
+    [
+      'one minute at 90%, four minutes into the hour',
+      (_node: number, t: number) => (t === FOURTEEN_DAYS + HOUR + 4 * MINUTE ? 0.9 : 0.3),
+    ],
+  ])('keeps an open scale-in recommendation through %s', async (_name, cpu) => {
+    const h = await scaleInHarness({ ...quiet(5), cpu });
+    await h.runUntil(FOURTEEN_DAYS + 3 * HOUR);
+    expect(await recordsOf(h, 'in', ['open'])).toHaveLength(1);
+    expect(h.webhooks.cleared).toEqual([]);
+  });
+
+  it('keeps an open scale-in recommendation through a 2-minute job at 70% every hour', async () => {
+    const h = await scaleInHarness({
+      ...quiet(5),
+      cpu: (_node, t) => (t > FOURTEEN_DAYS && t % HOUR < 2 * MINUTE ? 0.7 : 0.3),
+    });
+    await h.runUntil(FOURTEEN_DAYS + 12 * HOUR);
+    expect(await recordsOf(h, 'in', ['open'])).toHaveLength(1);
+    expect(h.webhooks.cleared).toEqual([]);
+  });
+
+  it('does not open again for 24 hours after a clear for safety, then follows the usual rules', async () => {
+    // 24 minutes at 75% across the top of an hour: each clock hour stays at 39%, but the
+    // last 60 minutes reach 48%.
+    const burst = FOURTEEN_DAYS + 2 * HOUR;
+    const h = await scaleInHarness({
+      ...quiet(5),
+      cpu: (_node, t) => (t > burst - 12 * MINUTE && t <= burst + 12 * MINUTE ? 0.75 : 0.3),
+    });
+    await h.runUntil(burst + 12 * MINUTE);
+    const [cleared] = await recordsOf(h, 'in');
+    expect(cleared).toMatchObject({ status: 'cleared', clearedReason: 'conditions_changed' });
+    const closedAt = cleared.closedAt as number;
+    await h.runUntil(closedAt + 24 * HOUR - MINUTE);
+    expect(await recordsOf(h, 'in', ['open'])).toEqual([]);
+    const scaleIn = (await evaluationOf(h)).scaleIn;
+    expect(scaleIn?.blockers).toEqual(['recently_cleared']);
+    expect(scaleIn?.reopensAt).toBe(closedAt + 24 * HOUR);
+    await h.runUntil(closedAt + 24 * HOUR + MINUTE);
+    expect(await recordsOf(h, 'in', ['open'])).toHaveLength(1);
+    expect(h.webhooks.recommended.map((event) => event.direction)).toEqual(['in', 'in']);
+    expect(h.webhooks.cleared).toHaveLength(1);
+  });
+
+  it('clears once, and stays closed, when one primary moves across the memory-fit line each minute', async () => {
+    const GB = 1_000_000_000;
+    // 1.9 GB needs 2.85 GB on the rest and does not fit; 1.8 GB needs 2.7 GB and does.
+    const h = await scaleInHarness({
+      ...quiet(5),
+      memory: (node, t) =>
+        node === 0 ? (t > FOURTEEN_DAYS && Math.floor(t / MINUTE) % 2 === 0 ? 0.19 : 0.18) : 0.3,
+      maxmemory: (node) => (node === 0 ? 10 * GB : GB),
+    });
+    await h.runUntil(FOURTEEN_DAYS + 2 * HOUR);
+    expect(await h.storage.listScaleRecommendations({ clusterId: CLUSTER_ID })).toHaveLength(1);
+    expect(h.webhooks.cleared.map((event) => event.reason)).toEqual(['conditions_changed']);
     expect(h.webhooks.recommended).toHaveLength(1);
   });
 
@@ -319,7 +391,7 @@ describe('scale in scenarios', () => {
     const h = await scaleInHarness({ ...quiet(5), cpu: (_node, t) => (t > rise ? 0.68 : 0.3) });
     await h.runUntil(rise);
     await h.service.snooze(CLUSTER_ID, 7, null, null);
-    await h.runUntil(rise + 3 * MINUTE);
+    await h.runUntil(rise + 20 * MINUTE);
     expect(await recordsOf(h, 'in', ['open'])).toEqual([]);
     expect(h.webhooks.cleared).toEqual([]);
   });

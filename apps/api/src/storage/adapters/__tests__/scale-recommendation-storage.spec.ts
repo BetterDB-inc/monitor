@@ -106,6 +106,7 @@ const recommendation = (over: Partial<ScaleRecommendation> = {}): ScaleRecommend
   targetHistory: [{ at: 1_000, from: null, to: 5 }],
   snooze: null,
   actedOn: null,
+  clearedReason: null,
   ...over,
 });
 
@@ -262,6 +263,24 @@ describe.each(adapters)('%s scaling recommendation storage', (_name, make) => {
     ).toEqual(['rec-in', 'rec-1']);
   });
 
+  it('keeps the reason a record was cleared for', async () => {
+    await storage.createScaleRecommendation(recommendation({ direction: 'in' }));
+    const read = (await storage.getScaleRecommendation('rec-1')) as ScaleRecommendation;
+    expect(read.clearedReason).toBeNull();
+    await storage.updateScaleRecommendation({
+      ...read,
+      status: 'cleared',
+      closedAt: 2_000,
+      clearedReason: 'conditions_changed',
+    });
+    const [latest] = await storage.listScaleRecommendations({
+      clusterId: 'seed-a',
+      directions: ['in'],
+      limit: 1,
+    });
+    expect(latest).toMatchObject({ status: 'cleared', clearedReason: 'conditions_changed' });
+  });
+
   it('writes a record only at the revision it was read, and says when it did not', async () => {
     await storage.createScaleRecommendation(recommendation());
     const read = (await storage.getScaleRecommendation('rec-1')) as ScaleRecommendation;
@@ -411,7 +430,9 @@ describe('SqliteAdapter scaling recommendation upgrade', () => {
           last_recommended_at BIGINT NOT NULL, closed_at BIGINT, acted_on_at BIGINT,
           current_shards INTEGER NOT NULL, target_shards INTEGER NOT NULL,
           uncapped_target INTEGER NOT NULL, rules TEXT NOT NULL, evidence TEXT NOT NULL,
-          target_history TEXT NOT NULL, snooze TEXT, acted_on TEXT
+          target_history TEXT NOT NULL, snooze TEXT, acted_on TEXT,
+          -- No database ran the schema without cleared_reason, so it is not added on upgrade.
+          cleared_reason TEXT
         );
         CREATE UNIQUE INDEX idx_scale_recommendations_open
           ON scale_recommendations(cluster_id, direction) WHERE status = 'open';

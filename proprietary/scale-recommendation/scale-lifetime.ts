@@ -135,6 +135,7 @@ function opened(
     targetHistory: [{ at: now, from: null, to: target }],
     snooze: null,
     actedOn: null,
+    clearedReason: null,
   };
 }
 
@@ -222,7 +223,12 @@ export function advanceScaleRecommendation(input: ScaleLifetimeInput): ScaleLife
     direction === 'in' &&
     evaluation.scaleIn?.blockers.some((blocker) => SCALE_IN_SAFETY_BLOCKERS.includes(blocker))
   ) {
-    Object.assign(record, { status: 'cleared', closedAt: now, updatedAt: now });
+    Object.assign(record, {
+      status: 'cleared',
+      closedAt: now,
+      updatedAt: now,
+      clearedReason: 'conditions_changed',
+    });
     return {
       created: null,
       updated: record,
@@ -244,6 +250,7 @@ export function advanceScaleRecommendation(input: ScaleLifetimeInput): ScaleLife
   if (record.quietMs >= SCALE_CLEAR_AFTER_MS) {
     record.status = 'cleared';
     record.closedAt = now;
+    record.clearedReason = 'cleared';
     return {
       created: null,
       updated: record,
@@ -338,12 +345,14 @@ function cappedHistory(history: ScaleTargetChange[]): ScaleTargetChange[] {
 export function clearScaleRecommendation(
   open: ScaleRecommendation,
   now: number,
+  reason: 'disabled' | 'scale_out' = 'disabled',
 ): { updated: ScaleRecommendation; events: ScaleLifetimeEvent[] } {
   const record: ScaleRecommendation = {
     ...structuredClone(open),
     status: 'cleared',
     closedAt: now,
     updatedAt: now,
+    clearedReason: reason,
   };
   return { updated: record, events: open.snooze ? [] : [{ kind: 'cleared', record }] };
 }

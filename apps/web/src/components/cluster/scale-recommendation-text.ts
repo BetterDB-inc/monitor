@@ -145,7 +145,7 @@ export function scaleInBlockerText(
       return 'No minute of the last two hours has a reading from every primary, so scale in cannot be judged now.';
     case 'history': {
       const left = read.readyInMs !== null ? ` About ${hoursText(read.readyInMs)} to go.` : '';
-      return `Not enough history yet: scale in needs ${SCALE_IN_HISTORY_DAYS} days, with 80% of the minutes of each day covered.${left}`;
+      return `Not enough history yet: scale in needs the last ${SCALE_IN_HISTORY_DAYS} complete UTC days, with 80% of the minutes of each covered.${left}`;
     }
     case 'memory_unreadable':
       return `Memory cannot be read for 80% of the last ${SCALE_IN_HISTORY_DAYS} days: a primary had no maxmemory set for part of them.`;
@@ -161,6 +161,8 @@ export function scaleInBlockerText(
       return `The shard count grew in the last ${SCALE_IN_HISTORY_DAYS} days${read.lastIncreaseAt ? `, on ${new Date(read.lastIncreaseAt).toLocaleDateString()}` : ''}.`;
     case 'recent_scale_in':
       return `The shard count went down in the last ${SCALE_IN_HISTORY_DAYS} days${read.lastDecreaseAt ? `, on ${new Date(read.lastDecreaseAt).toLocaleDateString()}` : ''}. The days before it were measured with more shards.`;
+    case 'recently_cleared':
+      return `A recommendation to remove a shard cleared because removing it was no longer safe. None opens again before ${read.reopensAt ? new Date(read.reopensAt).toLocaleString() : 'a day has passed'}.`;
     case 'scale_out':
       return 'A recommendation to add shards is open, snoozed or being measured. Adding shards comes first.';
     case 'load':

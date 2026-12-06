@@ -15,6 +15,8 @@ import {
   SCALE_FORECAST_FIT_MS,
   SCALE_IN_AWS_FLOOR,
   SCALE_IN_HISTORY_MS,
+  SCALE_IN_RECENT_MINUTES,
+  SCALE_IN_REOPEN_AFTER_MS,
   SCALE_IN_SELF_MANAGED_FLOOR,
   SCALE_MEMORY_SAMPLE_RETENTION_MS,
   SCALE_SAMPLE_RETENTION_MS,
@@ -82,7 +84,12 @@ import {
   snoozeScaleRecommendation,
   type ScaleLifetimeEvent,
 } from './scale-lifetime';
-import { scaleLoadHoursOf, withScaleIn, type ScaleInInput } from './scale-in-evaluator';
+import {
+  scaleInWindowFrom,
+  scaleLoadHoursOf,
+  withScaleIn,
+  type ScaleInInput,
+} from './scale-in-evaluator';
 import { scaleClearedMessage, scaleRecommendedMessage } from './scale-text';
 
 const TICK_INTERVAL_MS = 60_000;
@@ -499,17 +506,24 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
       actedOn('out'),
       actedOn('in'),
     ]);
-    // An open recommendation also reads the hour in progress, so a rise is seen at once.
-    // So does one that cleared during this hour, so the complete hours, which do not hold
-    // the rise yet, do not open it again.
-    const watching =
-      latestIn !== undefined &&
-      (latestIn.status === 'open' || (latestIn.closedAt !== null && latestIn.closedAt >= end));
-    const partial =
-      watching && !tooShort
+    // An open recommendation also reads the last 60 minutes, so a lasting rise is seen
+    // before its hour is complete.
+    const recentFrom = now - SCALE_IN_RECENT_MINUTES * 60_000;
+    const recent =
+      latestIn?.status === 'open' && !tooShort
         ? (scaleLoadHoursOf(
-            await this.storage.getClusterNodeLoadSamples({ clusterId, from: end, to: now }),
+            await this.storage.getClusterNodeLoadSamples({
+              clusterId,
+              from: recentFrom + 1,
+              to: now,
+            }),
+            () => recentFrom,
           )[0] ?? null)
+        : null;
+    // Read from storage, so it holds across a restart and with a second monitor.
+    const reopensAt =
+      latestIn?.clearedReason === 'conditions_changed' && latestIn.closedAt !== null
+        ? latestIn.closedAt + SCALE_IN_REOPEN_AFTER_MS
         : null;
     return {
       hours,
@@ -520,12 +534,13 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
       lastIncreaseAt: outActedOn[0]?.actedOn?.at ?? null,
       lastDecreaseAt: inActedOn[0]?.actedOn?.at ?? null,
       scaleOutActive: outOpen !== null || outPending !== null,
-      partial,
+      recent,
+      reopensAt: reopensAt !== null && reopensAt > now ? reopensAt : null,
     };
   }
 
   private async scaleInHoursOf(clusterId: string, end: number): Promise<ScaleLoadHour[]> {
-    const from = end - SCALE_IN_HISTORY_MS;
+    const from = scaleInWindowFrom(end);
     const cached = this.scaleInHours.get(clusterId);
     const hours = (cached?.hours ?? []).filter((hour) => hour.from >= from);
     let through = Math.max(cached?.through ?? from, from);
@@ -753,7 +768,8 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
   ): Promise<boolean> {
     const open = await this.openOf(clusterId, direction);
     if (open && (!rule.on || rule.superseded)) {
-      const { updated, events } = clearScaleRecommendation(open, now);
+      const reason = rule.on ? 'scale_out' : 'disabled';
+      const { updated, events } = clearScaleRecommendation(open, now, reason);
       if (!(await this.storage.updateScaleRecommendation(updated))) return false;
       await this.notify(clusterId, events, rule.on ? 'scale_out' : 'disabled', {
         featureOff: rule.featureOn === false || direction === 'out',

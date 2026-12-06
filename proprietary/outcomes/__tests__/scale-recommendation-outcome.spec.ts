@@ -39,6 +39,7 @@ function record(over: Partial<ScaleRecommendation> = {}): ScaleRecommendation {
       verdictAt: 8 * HOUR,
       detail: 'No rule fires.',
     },
+    clearedReason: null,
     ...over,
   };
 }

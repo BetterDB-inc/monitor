@@ -816,6 +816,7 @@ describe('ActionsService', () => {
         targetHistory: [],
         snooze: null,
         actedOn: null,
+        clearedReason: null,
       };
       await k.storage.createScaleRecommendation(record);
       const page = await k.service.inbox('seed', { open: true, kinds: ['scale_out'], limit: 50 });
@@ -863,6 +864,7 @@ describe('ActionsService', () => {
         targetHistory: [],
         snooze: null,
         actedOn: null,
+        clearedReason: null,
       });
       const page = await k.service.inbox('seed', { open: true, kinds: ['scale_in'], limit: 50 });
       expect(page.items).toEqual([

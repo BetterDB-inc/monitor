@@ -240,6 +240,7 @@ export type ScaleInBlocker =
   | 'floor'
   | 'recent_scale_out'
   | 'recent_scale_in'
+  | 'recently_cleared'
   | 'scale_out'
   | 'load'
   | 'projection'
@@ -303,6 +304,9 @@ export interface ScaleInRead {
   // The last time the shard count grew, and fell, within the 14 days.
   lastIncreaseAt: number | null;
   lastDecreaseAt: number | null;
+  // A scale-in recommendation cleared because removing a shard was no longer safe; none
+  // opens again before this time.
+  reopensAt: number | null;
 }
 
 export interface ScaleEvaluation {
@@ -413,6 +417,8 @@ export interface ScaleRecommendation {
   targetHistory: ScaleTargetChange[];
   snooze: ScaleSnooze | null;
   actedOn: ScaleActedOn | null;
+  // Why a cleared record was cleared; null while open and once acted on.
+  clearedReason: ScaleRecommendationClearedReason | null;
 }
 
 export interface ScaleRecommendationQuery {
@@ -519,6 +525,12 @@ export const SCALE_IN_HISTORY_MS = SCALE_IN_HISTORY_DAYS * 24 * 60 * 60_000;
 export const SCALE_IN_AVG_PERCENT = 40;
 export const SCALE_IN_MAX_PERCENT = 60;
 export const SCALE_IN_MEMORY_HEADROOM = 1.5;
+// An open recommendation also reads the last 60 minutes, when 48 of them are covered.
+export const SCALE_IN_RECENT_MINUTES = 60;
+export const SCALE_IN_RECENT_MIN_MINUTES = 48;
+// After a recommendation cleared because removing a shard was no longer safe, none opens
+// again for this long.
+export const SCALE_IN_REOPEN_AFTER_MS = 24 * 60 * 60_000;
 // Three primaries is the open-source minimum; ElastiCache and MemoryDB allow one.
 export const SCALE_IN_SELF_MANAGED_FLOOR = 3;
 export const SCALE_IN_AWS_FLOOR = 1;

@@ -27,7 +27,9 @@ import { scaleInFloorOf } from '../scale-recommendation.service';
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
-const END = 1_000 * HOUR;
+// The end of the last full hour is a UTC midnight, so the 14 days of hours below are the
+// 14 complete UTC days.
+const END = 1_000 * DAY;
 const NOW = END + 30 * MINUTE;
 const settings = { ...DEFAULT_SCALE_RECOMMENDATION_SETTINGS, scaleIn: true };
 
@@ -92,6 +94,7 @@ const input = (over: Partial<ScaleInInput> = {}): ScaleInInput => ({
   retentionDays: null,
   lastIncreaseAt: null,
   lastDecreaseAt: null,
+  reopensAt: null,
   scaleOutActive: false,
   ...over,
 });
@@ -132,9 +135,8 @@ describe('evaluateScaleIn', () => {
     const short = read({ hours: hours().slice(-10 * 24) });
     expect(short.blockers).toEqual(['history']);
     expect(short.coverage).toBeCloseTo(10 / 14, 10);
-    // The oldest day of the window needs 80% of its minutes, so 20 hours of the first
-    // day with data: 92 hours from the end of the last full hour.
-    expect(short.readyInMs).toBe(92 * HOUR - 30 * MINUTE);
+    // The four days without data leave the 14 complete UTC days in four days.
+    expect(short.readyInMs).toBe(4 * DAY - 30 * MINUTE);
     // Every sixth hour missing: 83% covered, with data on each day.
     expect(read({ hours: hours().filter((_hour, index) => index % 6 !== 0) }).blockers).toEqual([]);
   });
@@ -156,8 +158,8 @@ describe('evaluateScaleIn', () => {
   it('does not recommend on 13 days and one hour, and counts down to the day it would', () => {
     const result = read({ hours: hours().slice(-(13 * 24 + 1)) });
     expect(result.blockers).toEqual(['history']);
-    // The first day of the window needs 20 hours: 19 more after the one it has.
-    expect(result.readyInMs).toBe(19 * HOUR - 30 * MINUTE);
+    // The oldest of the 14 UTC days has one hour; it leaves them at the next midnight.
+    expect(result.readyInMs).toBe(DAY - 30 * MINUTE);
   });
 
   it('gives the same answer for a 30-hour gap at every hour of the day', () => {
@@ -328,17 +330,47 @@ describe('evaluateScaleIn', () => {
     expect(read({ lastDecreaseAt: END - 15 * DAY }).blockers).toEqual([]);
   });
 
-  it('reads the hour in progress when it is given', () => {
-    const partial = {
+  it('reads the last 60 minutes when 48 of them are covered', () => {
+    const recent = (minutes: number) => ({
       ...hours()[0],
-      from: END,
-      minutes: 3,
-      cpuMinutes: 3,
-      cpuAvg: 0.68,
-      cpuMax: 0.68,
-    };
-    expect(read({ partial }).blockers).toEqual(['load', 'projection']);
+      from: NOW - HOUR,
+      minutes,
+      cpuMinutes: minutes,
+      cpuAvg: 0.45,
+      cpuMax: 0.45,
+    });
+    expect(read({ recent: recent(48) }).blockers).toEqual(['load', 'projection']);
+    expect(read({ recent: recent(47) }).blockers).toEqual([]);
     expect(read().blockers).toEqual([]);
+  });
+
+  it('reads the load rules while the history is not ready', () => {
+    const short = hours((_hour, index) => (index === 330 ? { cpuAvg: 0.45 } : {})).slice(-5 * 24);
+    expect(read({ hours: short }).blockers).toEqual(['history', 'load', 'projection']);
+  });
+
+  it('does not open again before a clear for safety is a day old', () => {
+    const result = read({ reopensAt: NOW + HOUR });
+    expect(result.blockers).toEqual(['recently_cleared']);
+    expect(result.reopensAt).toBe(NOW + HOUR);
+  });
+
+  it('counts fixed UTC days, so a gap gives the same answer at every hour of the day', () => {
+    // A 5-hour gap from 02:00 to 07:00 UTC five days back leaves that day 79% covered.
+    const day = Math.floor(END / DAY) * DAY;
+    const gapFrom = day - 5 * DAY + 2 * HOUR;
+    const answers = new Set<string>();
+    for (let shift = 0; shift < 24; shift++) {
+      const end = day + shift * HOUR;
+      const shifted = Array.from({ length: 15 * 24 }, (_, index) => ({
+        ...hours()[0],
+        from: end - 15 * DAY + index * HOUR,
+      })).filter((hour) => hour.from < gapFrom || hour.from >= gapFrom + 5 * HOUR);
+      const result = read({ hours: shifted, end }, { evaluatedAt: end });
+      answers.add(`${result.blockers.join(',')} ${(result.readyInMs ?? 0) + end - day}`);
+    }
+    // Ready once the day with the gap leaves the 14 days: ten days from today's start.
+    expect([...answers]).toEqual([`history ${10 * DAY}`]);
   });
 
   it('gives way to scale out', () => {

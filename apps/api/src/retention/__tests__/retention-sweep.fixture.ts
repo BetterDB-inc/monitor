@@ -502,6 +502,7 @@ export const sweepFixtures: Record<string, SweepFixture> = {
           targetHistory: [],
           snooze: null,
           actedOn: null,
+          clearedReason: null,
         });
       }
     },
