@@ -722,4 +722,26 @@ describe('a held minute still follows the shard count, and a hold does not last'
     });
     expect(next.actedOn).toMatchObject({ verdict: 'pending', stableSince: dueAt + MINUTE });
   });
+
+  it('does not judge a change from an old topology on a minute that is not held', async () => {
+    const dueAt = scaledAt + 3 * HOUR;
+    const h = await harness({
+      ...scaled,
+      shards: (t) => (t < scaledAt ? 3 : t < dueAt ? 4 : 5),
+      cpu: (_node, _t, count) => (3 * 0.75) / count,
+      down: (node, t) => node === 4 && t === dueAt,
+    });
+    await h.runUntil(dueAt);
+    const [record] = await h.storage.listScaleRecommendations({
+      clusterId: CLUSTER_ID,
+      statuses: ['acted_on'],
+    });
+    expect(record.actedOn?.verdict).toBe('pending');
+    await h.runUntil(dueAt + MINUTE);
+    const [next] = await h.storage.listScaleRecommendations({
+      clusterId: CLUSTER_ID,
+      statuses: ['acted_on'],
+    });
+    expect(next.actedOn).toMatchObject({ verdict: 'pending', stableSince: dueAt + MINUTE });
+  });
 });

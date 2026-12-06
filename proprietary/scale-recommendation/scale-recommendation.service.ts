@@ -569,7 +569,10 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
   ): Promise<boolean> {
     let pending = await this.pendingOf(clusterId);
     if (pending) {
-      const followed = await this.follow(clusterId, pending, evaluation, settings, now);
+      // The verdict needs this minute to be complete: an incomplete one may hide a new
+      // primary. A settings re-evaluation is never at a collected minute, so it waits.
+      const judge = evaluation.latestCompleteAt === now;
+      const followed = await this.follow(clusterId, pending, evaluation, settings, now, judge);
       if (!followed.written) return false;
       pending = followed.pending;
     }
@@ -844,7 +847,7 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     return this.retried(clusterId, async () => {
       const open = await this.openOf(clusterId);
       if (!open) throw new ScaleRecommendationNotOpen();
-      const record = { ...open, snooze: null, updatedAt: Date.now() };
+      const record = { ...open, snooze: null, updatedAt: Math.max(open.updatedAt, Date.now()) };
       if (!(await this.storage.updateScaleRecommendation(record))) return false;
       return { ...record, revision: record.revision + 1 };
     });
