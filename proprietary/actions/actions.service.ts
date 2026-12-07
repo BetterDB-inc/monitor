@@ -63,6 +63,7 @@ import {
   INBOX_SOURCE_LIMIT,
   pageInbox,
   placementInboxItem,
+  scaleRecommendationInboxItem,
 } from './inbox-sources';
 
 export const REJECTED_REASON_MAX = 500;
@@ -763,12 +764,13 @@ export class ActionsService {
     const seedId = this.seedOf(connectionId);
     const now = Date.now();
     const closed = !query.open;
-    const [actions, placements, cacheProposals] = await Promise.all([
+    const [actions, placements, cacheProposals, scaling] = await Promise.all([
       this.actionItems(seedId, now, closed),
       this.hasFeature(Feature.ANOMALY_DETECTION) ? this.placementItems(seedId, closed) : [],
       this.hasFeature(Feature.CACHE_INTELLIGENCE) ? this.cacheItems(connectionId, closed) : [],
+      this.hasFeature(Feature.SCALING_RECOMMENDATION) ? this.scaleItems(seedId, now, closed) : [],
     ]);
-    const all = [...actions, ...placements, ...cacheProposals];
+    const all = [...actions, ...placements, ...cacheProposals, ...scaling];
     const wanted = all.filter(
       (item) => !query.kinds || query.kinds.length === 0 || query.kinds.includes(item.kind),
     );
@@ -832,6 +834,18 @@ export class ActionsService {
       closed ? read(['approved', 'rejected', 'applied', 'failed', 'expired']) : Promise.resolve([]),
     ]);
     return [...open, ...ended].map((proposal) => cacheProposalInboxItem(proposal));
+  }
+
+  private async scaleItems(seedId: string, now: number, closed: boolean): Promise<InboxItem[]> {
+    const records = await this.storage.listScaleRecommendations({
+      clusterId: seedId,
+      statuses: closed ? ['open', 'cleared', 'acted_on'] : ['open'],
+      limit: INBOX_SOURCE_LIMIT,
+    });
+    return records.flatMap((record) => {
+      const item = scaleRecommendationInboxItem(record, now);
+      return item ? [item] : [];
+    });
   }
 
   private async listUpTo<T>(

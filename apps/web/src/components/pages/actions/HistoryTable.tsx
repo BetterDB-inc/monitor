@@ -33,6 +33,7 @@ const KIND_FILTERS: Array<{ value: string; label: string }> = [
   { value: 'cache_threshold_adjust', label: 'Cache threshold' },
   { value: 'cache_tool_ttl_adjust', label: 'Cache tool TTL' },
   { value: 'cache_invalidate', label: 'Cache invalidation' },
+  { value: 'scale_out', label: 'Scaling recommendation' },
 ];
 
 interface HistoryTableProps {

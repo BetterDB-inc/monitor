@@ -60,6 +60,22 @@ import {
   PlacementLockTaken,
 } from './placement-action-rows';
 import {
+  LOAD_SAMPLE_COLUMNS,
+  RECOMMENDATION_COLUMNS,
+  SCALE_RECOMMENDATION_ADDED_COLUMNS,
+  SCALE_RECOMMENDATION_DDL,
+  SCALE_RECOMMENDATION_INDEX_DDL,
+  evaluationFromColumn,
+  loadSampleFromRow,
+  loadSampleParams,
+  recommendationFromRow,
+  recommendationParams,
+  recommendationUpdate,
+  PRUNABLE_RECOMMENDATION,
+  scaleRecommendationTaken,
+} from './scale-recommendation-rows';
+import { storedScaleRecommendationSettings } from '@betterdb/shared';
+import {
   ACTIONS_DDL,
   ACTION_LOCK_PREFIX_PATTERN,
   actionColumns,
@@ -84,6 +100,7 @@ import {
   actionIgnoreFromRow,
 } from './action-rows';
 import type {
+  ClusterNodeLoadSampleQuery,
   StoredScalingReadinessScore,
   ScalingReadinessScoreQuery,
   StoredKvCacheEngine,
@@ -94,6 +111,12 @@ import type {
   LogSource,
 } from '../../common/interfaces/storage-port.interface';
 import type {
+  ClusterLoadTotal,
+  ClusterNodeLoadSample,
+  ScaleEvaluation,
+  ScaleRecommendation,
+  ScaleRecommendationQuery,
+  StoredScaleRecommendationSettings,
   ReadinessDimension,
   ScalingReadinessSettings,
   PlacementPolicy,
@@ -239,6 +262,9 @@ import { ActivityPostgresRepository } from './repositories/activity.postgres.rep
 import type { ActivityRepository } from '../../common/interfaces/activity-repository.interface';
 import { encodeCveSnapshots } from './cve-snapshots.codec';
 import { readCveDataset, readCveScanResult } from './cve-storage.schema';
+
+// 18 columns a row keeps one insert well under the 65535 parameters postgres allows.
+const LOAD_SAMPLE_INSERT_BATCH = 500;
 
 /** addr with a trailing ':<digits>' port stripped; mirrors clientAddrIp(). */
 const PG_CLIENT_IP_EXPR = "regexp_replace(addr, ':[0-9]+$', '')";
@@ -3072,6 +3098,13 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         ON placement_locks(action_id);
 
       ${ACTIONS_DDL}
+
+      ${SCALE_RECOMMENDATION_DDL}
+      ${SCALE_RECOMMENDATION_ADDED_COLUMNS.map(
+        ([column, type]) =>
+          `ALTER TABLE scale_recommendations ADD COLUMN IF NOT EXISTS ${column} ${type};`,
+      ).join('\n      ')}
+      ${SCALE_RECOMMENDATION_INDEX_DDL}
     `);
   }
 
@@ -4252,6 +4285,11 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     return this.webhookRepo.getWebhooksByEvent(event, connectionId);
   }
 
+  async getScopedWebhooksByEvent(event: WebhookEventType): Promise<Webhook[]> {
+    if (!this.pool) throw new Error('Database not initialized');
+    return this.webhookRepo.getScopedWebhooksByEvent(event);
+  }
+
   async updateWebhook(
     id: string,
     updates: Partial<Omit<Webhook, 'id' | 'createdAt' | 'updatedAt'>>,
@@ -4897,6 +4935,195 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       [settings.connectionId, settings.alertEnabled, settings.alertThreshold, settings.updatedAt],
     );
     return settings;
+  }
+
+  async saveClusterNodeLoadSamples(samples: ClusterNodeLoadSample[]): Promise<void> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const columns = LOAD_SAMPLE_COLUMNS.length;
+    for (let start = 0; start < samples.length; start += LOAD_SAMPLE_INSERT_BATCH) {
+      const batch = samples.slice(start, start + LOAD_SAMPLE_INSERT_BATCH);
+      const placeholders = batch.map(
+        (_, row) =>
+          `(${LOAD_SAMPLE_COLUMNS.map((__, column) => `$${row * columns + column + 1}`).join(', ')})`,
+      );
+      await this.pool.query(
+        `INSERT INTO cluster_node_load_samples (${LOAD_SAMPLE_COLUMNS.join(', ')})
+         VALUES ${placeholders.join(', ')}
+         ON CONFLICT DO NOTHING`,
+        batch.flatMap(loadSampleParams),
+      );
+    }
+  }
+
+  async getClusterNodeLoadSamples(
+    query: ClusterNodeLoadSampleQuery,
+  ): Promise<ClusterNodeLoadSample[]> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      `SELECT * FROM (
+         SELECT * FROM cluster_node_load_samples
+         WHERE cluster_id = $1 AND timestamp >= $2 AND timestamp <= $3
+         ORDER BY timestamp DESC, node_id ASC LIMIT $4
+       ) AS recent ORDER BY timestamp ASC, node_id ASC`,
+      [query.clusterId, query.from, query.to, query.limit ?? 200_000],
+    );
+    return result.rows.map(loadSampleFromRow);
+  }
+
+  async getClusterLoadTotals(query: ClusterNodeLoadSampleQuery): Promise<ClusterLoadTotal[]> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      `SELECT timestamp, COUNT(*) AS rows_read, MAX(primary_count) AS primary_count,
+              SUM(used_memory) AS used_memory, SUM(maxmemory) AS maxmemory
+       FROM cluster_node_load_samples
+       WHERE cluster_id = $1 AND timestamp >= $2 AND timestamp <= $3
+       GROUP BY timestamp
+       ORDER BY timestamp ASC`,
+      [query.clusterId, query.from, query.to],
+    );
+    return result.rows.map((row) => ({
+      timestamp: Number(row.timestamp),
+      rows: Number(row.rows_read),
+      primaryCount: Number(row.primary_count),
+      usedMemory: Number(row.used_memory),
+      maxmemory: Number(row.maxmemory),
+    }));
+  }
+
+  async pruneOldClusterNodeLoadSamples(cutoffTimestamp: number, clusterId?: string): Promise<number> {
+    if (!this.pool) throw new Error('Database not initialized');
+    if (clusterId) {
+      return chunkedPostgresDelete(
+        this.pool,
+        'cluster_node_load_samples',
+        'timestamp < $1 AND cluster_id = $2',
+        [cutoffTimestamp, clusterId],
+      );
+    }
+    return chunkedPostgresDelete(this.pool, 'cluster_node_load_samples', 'timestamp < $1', [
+      cutoffTimestamp,
+    ]);
+  }
+
+  async getScaleEvaluation(clusterId: string): Promise<ScaleEvaluation | null> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      'SELECT evaluation FROM scale_evaluations WHERE cluster_id = $1',
+      [clusterId],
+    );
+    return result.rows.length > 0 ? evaluationFromColumn(result.rows[0].evaluation) : null;
+  }
+
+  async saveScaleEvaluation(evaluation: ScaleEvaluation): Promise<void> {
+    if (!this.pool) throw new Error('Database not initialized');
+    await this.pool.query(
+      `INSERT INTO scale_evaluations (cluster_id, evaluated_at, evaluation)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (cluster_id) DO UPDATE SET
+         evaluated_at = EXCLUDED.evaluated_at,
+         evaluation = EXCLUDED.evaluation`,
+      [evaluation.clusterId, evaluation.evaluatedAt, JSON.stringify(evaluation)],
+    );
+  }
+
+  async getScaleRecommendationSettings(
+    clusterId: string,
+  ): Promise<StoredScaleRecommendationSettings | null> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      'SELECT * FROM scale_recommendation_settings WHERE cluster_id = $1',
+      [clusterId],
+    );
+    if (result.rows.length === 0) return null;
+    const row = result.rows[0];
+    return {
+      clusterId: row.cluster_id,
+      settings: storedScaleRecommendationSettings(JSON.parse(row.settings)),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  async saveScaleRecommendationSettings(
+    stored: StoredScaleRecommendationSettings,
+  ): Promise<StoredScaleRecommendationSettings> {
+    if (!this.pool) throw new Error('Database not initialized');
+    await this.pool.query(
+      `INSERT INTO scale_recommendation_settings (cluster_id, settings, updated_at)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (cluster_id) DO UPDATE SET
+         settings = EXCLUDED.settings,
+         updated_at = EXCLUDED.updated_at`,
+      [stored.clusterId, JSON.stringify(stored.settings), stored.updatedAt],
+    );
+    return stored;
+  }
+
+  async createScaleRecommendation(record: ScaleRecommendation): Promise<ScaleRecommendation | null> {
+    if (!this.pool) throw new Error('Database not initialized');
+    try {
+      await this.pool.query(
+        `INSERT INTO scale_recommendations (${RECOMMENDATION_COLUMNS.join(', ')})
+         VALUES (${RECOMMENDATION_COLUMNS.map((_, index) => `$${index + 1}`).join(', ')})`,
+        recommendationParams(record),
+      );
+      return record;
+    } catch (error) {
+      if (scaleRecommendationTaken(error)) return null;
+      throw error;
+    }
+  }
+
+  async updateScaleRecommendation(record: ScaleRecommendation): Promise<boolean> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const update = recommendationUpdate(record);
+    const result = await this.pool.query(
+      `UPDATE scale_recommendations
+       SET ${update.columns.map((column, index) => `${column} = $${index + 1}`).join(', ')}
+       WHERE id = $${update.columns.length + 1} AND revision = $${update.columns.length + 2}`,
+      [...update.params, update.id, update.expectedRevision],
+    );
+    return (result.rowCount ?? 0) > 0;
+  }
+
+  async getScaleRecommendation(id: string): Promise<ScaleRecommendation | null> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query('SELECT * FROM scale_recommendations WHERE id = $1', [id]);
+    return result.rows.length > 0 ? recommendationFromRow(result.rows[0]) : null;
+  }
+
+  async listScaleRecommendations(query: ScaleRecommendationQuery): Promise<ScaleRecommendation[]> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const where = ['cluster_id = $1'];
+    const params: unknown[] = [query.clusterId];
+    if (query.statuses?.length) {
+      params.push(query.statuses);
+      where.push(`status = ANY($${params.length})`);
+    }
+    if (query.actedOnFrom !== undefined) {
+      params.push(query.actedOnFrom);
+      where.push(`acted_on_at >= $${params.length}`);
+    }
+    if (query.actedOnTo !== undefined) {
+      params.push(query.actedOnTo);
+      where.push(`acted_on_at <= $${params.length}`);
+    }
+    params.push(query.limit ?? 100);
+    const result = await this.pool.query(
+      `SELECT * FROM scale_recommendations WHERE ${where.join(' AND ')}
+       ORDER BY opened_at DESC, id DESC LIMIT $${params.length}`,
+      params,
+    );
+    return result.rows.map(recommendationFromRow);
+  }
+
+  async pruneOldScaleRecommendations(cutoffTimestamp: number): Promise<number> {
+    if (!this.pool) throw new Error('Database not initialized');
+    return chunkedPostgresDelete(
+      this.pool,
+      'scale_recommendations',
+      `${PRUNABLE_RECOMMENDATION} $1`,
+      [cutoffTimestamp],
+    );
   }
 
   async getPlacementPolicy(connectionId: string): Promise<PlacementPolicy | null> {

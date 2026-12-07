@@ -83,7 +83,24 @@ import {
   parseActionCursor,
   actionIgnoreFromRow,
 } from './action-rows';
+import {
+  LOAD_SAMPLE_COLUMNS,
+  RECOMMENDATION_COLUMNS,
+  SCALE_RECOMMENDATION_ADDED_COLUMNS,
+  SCALE_RECOMMENDATION_DDL,
+  SCALE_RECOMMENDATION_INDEX_DDL,
+  evaluationFromColumn,
+  loadSampleFromRow,
+  loadSampleParams,
+  recommendationFromRow,
+  recommendationParams,
+  recommendationUpdate,
+  PRUNABLE_RECOMMENDATION,
+  scaleRecommendationTaken,
+} from './scale-recommendation-rows';
+import { storedScaleRecommendationSettings } from '@betterdb/shared';
 import type {
+  ClusterNodeLoadSampleQuery,
   StoredScalingReadinessScore,
   ScalingReadinessScoreQuery,
   StoredKvCacheEngine,
@@ -94,6 +111,12 @@ import type {
   LogSource,
 } from '../../common/interfaces/storage-port.interface';
 import type {
+  ClusterLoadTotal,
+  ClusterNodeLoadSample,
+  ScaleEvaluation,
+  ScaleRecommendation,
+  ScaleRecommendationQuery,
+  StoredScaleRecommendationSettings,
   ReadinessBand,
   ReadinessDimension,
   ReadinessDimensionKey,
@@ -2974,7 +2997,19 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       ${PLACEMENT_ACTIONS_DDL}
 
       ${ACTIONS_DDL}
+
+      ${SCALE_RECOMMENDATION_DDL}
     `);
+
+    const scaleRecommendationCols = this.db
+      .prepare('PRAGMA table_info(scale_recommendations)')
+      .all() as { name: string }[];
+    for (const [column, type] of SCALE_RECOMMENDATION_ADDED_COLUMNS) {
+      if (!scaleRecommendationCols.some((c) => c.name === column)) {
+        this.db.exec(`ALTER TABLE scale_recommendations ADD COLUMN ${column} ${type}`);
+      }
+    }
+    this.db.exec(SCALE_RECOMMENDATION_INDEX_DDL);
 
     const placementStepCols = this.db.prepare('PRAGMA table_info(placement_steps)').all() as {
       name: string;
@@ -4355,6 +4390,11 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     return this.webhookRepo.getWebhooksByEvent(event, connectionId);
   }
 
+  async getScopedWebhooksByEvent(event: WebhookEventType): Promise<Webhook[]> {
+    if (!this.db) throw new Error('Database not initialized');
+    return this.webhookRepo.getScopedWebhooksByEvent(event);
+  }
+
   async updateWebhook(
     id: string,
     updates: Partial<Omit<Webhook, 'id' | 'createdAt' | 'updatedAt'>>,
@@ -4989,6 +5029,198 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         settings.updatedAt,
       );
     return settings;
+  }
+
+  async saveClusterNodeLoadSamples(samples: ClusterNodeLoadSample[]): Promise<void> {
+    if (!this.db) throw new Error('Database not initialized');
+    if (samples.length === 0) return;
+    const stmt = this.db.prepare(
+      `INSERT INTO cluster_node_load_samples (${LOAD_SAMPLE_COLUMNS.join(', ')})
+       VALUES (${LOAD_SAMPLE_COLUMNS.map(() => '?').join(', ')})
+       ON CONFLICT DO NOTHING`,
+    );
+    this.db.transaction((rows: ClusterNodeLoadSample[]) => {
+      for (const sample of rows) stmt.run(...loadSampleParams(sample));
+    })(samples);
+  }
+
+  async getClusterNodeLoadSamples(
+    query: ClusterNodeLoadSampleQuery,
+  ): Promise<ClusterNodeLoadSample[]> {
+    if (!this.db) throw new Error('Database not initialized');
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM (
+           SELECT * FROM cluster_node_load_samples
+           WHERE cluster_id = ? AND timestamp >= ? AND timestamp <= ?
+           ORDER BY timestamp DESC, node_id ASC LIMIT ?
+         ) ORDER BY timestamp ASC, node_id ASC`,
+      )
+      .all(query.clusterId, query.from, query.to, query.limit ?? 200_000) as Record<
+      string,
+      unknown
+    >[];
+    return rows.map(loadSampleFromRow);
+  }
+
+  async getClusterLoadTotals(query: ClusterNodeLoadSampleQuery): Promise<ClusterLoadTotal[]> {
+    if (!this.db) throw new Error('Database not initialized');
+    const rows = this.db
+      .prepare(
+        `SELECT timestamp, COUNT(*) AS rows_read, MAX(primary_count) AS primary_count,
+                SUM(used_memory) AS used_memory, SUM(maxmemory) AS maxmemory
+         FROM cluster_node_load_samples
+         WHERE cluster_id = ? AND timestamp >= ? AND timestamp <= ?
+         GROUP BY timestamp
+         ORDER BY timestamp ASC`,
+      )
+      .all(query.clusterId, query.from, query.to) as Record<string, unknown>[];
+    return rows.map((row) => ({
+      timestamp: Number(row.timestamp),
+      rows: Number(row.rows_read),
+      primaryCount: Number(row.primary_count),
+      usedMemory: Number(row.used_memory),
+      maxmemory: Number(row.maxmemory),
+    }));
+  }
+
+  async pruneOldClusterNodeLoadSamples(cutoffTimestamp: number, clusterId?: string): Promise<number> {
+    if (!this.db) throw new Error('Database not initialized');
+    if (clusterId) {
+      return chunkedSqliteDelete(
+        this.db,
+        'cluster_node_load_samples',
+        'timestamp < ? AND cluster_id = ?',
+        [cutoffTimestamp, clusterId],
+      );
+    }
+    return chunkedSqliteDelete(this.db, 'cluster_node_load_samples', 'timestamp < ?', [
+      cutoffTimestamp,
+    ]);
+  }
+
+  async getScaleEvaluation(clusterId: string): Promise<ScaleEvaluation | null> {
+    if (!this.db) throw new Error('Database not initialized');
+    const row = this.db
+      .prepare('SELECT evaluation FROM scale_evaluations WHERE cluster_id = ?')
+      .get(clusterId) as { evaluation: string } | undefined;
+    return row ? evaluationFromColumn(row.evaluation) : null;
+  }
+
+  async saveScaleEvaluation(evaluation: ScaleEvaluation): Promise<void> {
+    if (!this.db) throw new Error('Database not initialized');
+    this.db
+      .prepare(
+        `INSERT INTO scale_evaluations (cluster_id, evaluated_at, evaluation)
+         VALUES (?, ?, ?)
+         ON CONFLICT(cluster_id) DO UPDATE SET
+           evaluated_at = excluded.evaluated_at,
+           evaluation = excluded.evaluation`,
+      )
+      .run(evaluation.clusterId, evaluation.evaluatedAt, JSON.stringify(evaluation));
+  }
+
+  async getScaleRecommendationSettings(
+    clusterId: string,
+  ): Promise<StoredScaleRecommendationSettings | null> {
+    if (!this.db) throw new Error('Database not initialized');
+    const row = this.db
+      .prepare('SELECT * FROM scale_recommendation_settings WHERE cluster_id = ?')
+      .get(clusterId) as { cluster_id: string; settings: string; updated_at: number } | undefined;
+    if (!row) return null;
+    return {
+      clusterId: row.cluster_id,
+      settings: storedScaleRecommendationSettings(JSON.parse(row.settings)),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  async saveScaleRecommendationSettings(
+    stored: StoredScaleRecommendationSettings,
+  ): Promise<StoredScaleRecommendationSettings> {
+    if (!this.db) throw new Error('Database not initialized');
+    this.db
+      .prepare(
+        `INSERT INTO scale_recommendation_settings (cluster_id, settings, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(cluster_id) DO UPDATE SET
+           settings = excluded.settings,
+           updated_at = excluded.updated_at`,
+      )
+      .run(stored.clusterId, JSON.stringify(stored.settings), stored.updatedAt);
+    return stored;
+  }
+
+  async createScaleRecommendation(record: ScaleRecommendation): Promise<ScaleRecommendation | null> {
+    if (!this.db) throw new Error('Database not initialized');
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO scale_recommendations (${RECOMMENDATION_COLUMNS.join(', ')})
+           VALUES (${RECOMMENDATION_COLUMNS.map(() => '?').join(', ')})`,
+        )
+        .run(...recommendationParams(record));
+      return record;
+    } catch (error) {
+      if (scaleRecommendationTaken(error)) return null;
+      throw error;
+    }
+  }
+
+  async updateScaleRecommendation(record: ScaleRecommendation): Promise<boolean> {
+    if (!this.db) throw new Error('Database not initialized');
+    const update = recommendationUpdate(record);
+    const result = this.db
+      .prepare(
+        `UPDATE scale_recommendations
+         SET ${update.columns.map((column) => `${column} = ?`).join(', ')}
+         WHERE id = ? AND revision = ?`,
+      )
+      .run(...update.params, update.id, update.expectedRevision);
+    return result.changes > 0;
+  }
+
+  async getScaleRecommendation(id: string): Promise<ScaleRecommendation | null> {
+    if (!this.db) throw new Error('Database not initialized');
+    const row = this.db.prepare('SELECT * FROM scale_recommendations WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? recommendationFromRow(row) : null;
+  }
+
+  async listScaleRecommendations(query: ScaleRecommendationQuery): Promise<ScaleRecommendation[]> {
+    if (!this.db) throw new Error('Database not initialized');
+    const where = ['cluster_id = ?'];
+    const params: unknown[] = [query.clusterId];
+    if (query.statuses?.length) {
+      where.push(`status IN (${query.statuses.map(() => '?').join(', ')})`);
+      params.push(...query.statuses);
+    }
+    if (query.actedOnFrom !== undefined) {
+      where.push('acted_on_at >= ?');
+      params.push(query.actedOnFrom);
+    }
+    if (query.actedOnTo !== undefined) {
+      where.push('acted_on_at <= ?');
+      params.push(query.actedOnTo);
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM scale_recommendations WHERE ${where.join(' AND ')}
+         ORDER BY opened_at DESC, id DESC LIMIT ?`,
+      )
+      .all(...params, query.limit ?? 100) as Record<string, unknown>[];
+    return rows.map(recommendationFromRow);
+  }
+
+  async pruneOldScaleRecommendations(cutoffTimestamp: number): Promise<number> {
+    if (!this.db) throw new Error('Database not initialized');
+    return chunkedSqliteDelete(
+      this.db,
+      'scale_recommendations',
+      `${PRUNABLE_RECOMMENDATION} ?`,
+      [cutoffTimestamp],
+    );
   }
 
   async getPlacementPolicy(connectionId: string): Promise<PlacementPolicy | null> {

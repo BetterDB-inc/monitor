@@ -69,6 +69,7 @@ const CLOUD_BLOCKERS: Record<PlacementMode, readonly PlacementSupportReason[]> =
 
 const PROVIDER_NAMES: Partial<Record<Provider, string>> = {
   'aws-elasticache': 'AWS ElastiCache',
+  'aws-memorydb': 'AWS MemoryDB',
   'gcp-memorystore': 'Google Memorystore',
   'redis-cloud': 'Redis Cloud',
   upstash: 'Upstash',

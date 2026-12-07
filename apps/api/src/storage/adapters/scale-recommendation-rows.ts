@@ -1,0 +1,285 @@
+import type {
+  ClusterNodeLoadSample,
+  ScaleCpuSource,
+  ScaleEvaluation,
+  ScaleRecommendation,
+} from '@betterdb/shared';
+
+// Shared by the sqlite and postgres adapters. JSON columns are TEXT in both, as the
+// actions tables are. A cluster has at most one recommendation per direction that is
+// open or still being judged after it was acted on. Development databases may hold the
+// earlier index that covered open records only, so it is dropped by name.
+export const SCALE_RECOMMENDATION_DDL = `
+  CREATE TABLE IF NOT EXISTS cluster_node_load_samples (
+    cluster_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    shard_id TEXT NOT NULL,
+    address TEXT NOT NULL,
+    timestamp BIGINT NOT NULL,
+    primary_count INTEGER NOT NULL,
+    cpu_busy DOUBLE PRECISION,
+    cpu_source TEXT NOT NULL,
+    used_memory BIGINT NOT NULL,
+    maxmemory BIGINT NOT NULL,
+    maxmemory_policy TEXT NOT NULL,
+    evicted_per_sec DOUBLE PRECISION,
+    ops_per_sec DOUBLE PRECISION NOT NULL,
+    connected_clients INTEGER NOT NULL,
+    io_threads_active INTEGER NOT NULL,
+    event_loop_busy DOUBLE PRECISION,
+    slot_cpu_usec_per_sec DOUBLE PRECISION,
+    slot_count INTEGER NOT NULL,
+    PRIMARY KEY (cluster_id, timestamp, node_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_cluster_node_load_samples_ts
+    ON cluster_node_load_samples(timestamp);
+
+  CREATE TABLE IF NOT EXISTS scale_evaluations (
+    cluster_id TEXT PRIMARY KEY,
+    evaluated_at BIGINT NOT NULL,
+    evaluation TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS scale_recommendation_settings (
+    cluster_id TEXT PRIMARY KEY,
+    settings TEXT NOT NULL,
+    updated_at BIGINT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS scale_recommendations (
+    id TEXT PRIMARY KEY,
+    cluster_id TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    status TEXT NOT NULL,
+    opened_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL,
+    last_recommended_at BIGINT NOT NULL,
+    quiet_ms BIGINT NOT NULL,
+    quiet_counted_at BIGINT,
+    revision INTEGER NOT NULL,
+    highest_target INTEGER NOT NULL,
+    highest_shards INTEGER NOT NULL,
+    pending_verdict INTEGER NOT NULL,
+    closed_at BIGINT,
+    acted_on_at BIGINT,
+    current_shards INTEGER NOT NULL,
+    target_shards INTEGER NOT NULL,
+    uncapped_target INTEGER NOT NULL,
+    rules TEXT NOT NULL,
+    evidence TEXT NOT NULL,
+    target_history TEXT NOT NULL,
+    snooze TEXT,
+    acted_on TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_scale_recommendations_cluster
+    ON scale_recommendations(cluster_id, opened_at);
+`;
+
+// Columns a development database created before them lacks. Each adapter adds the ones
+// that are missing, then runs SCALE_RECOMMENDATION_INDEX_DDL.
+export const SCALE_RECOMMENDATION_ADDED_COLUMNS: ReadonlyArray<[string, string]> = [
+  ['quiet_ms', 'BIGINT NOT NULL DEFAULT 0'],
+  ['quiet_counted_at', 'BIGINT'],
+  ['revision', 'INTEGER NOT NULL DEFAULT 0'],
+  ['highest_target', 'INTEGER NOT NULL DEFAULT 0'],
+  ['pending_verdict', 'INTEGER NOT NULL DEFAULT 0'],
+];
+
+export const SCALE_RECOMMENDATION_INDEX_DDL = `
+  DROP INDEX IF EXISTS idx_scale_recommendations_open;
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_scale_recommendations_active
+    ON scale_recommendations(cluster_id, direction)
+    WHERE status = 'open' OR pending_verdict = 1;
+`;
+
+export const LOAD_SAMPLE_COLUMNS = [
+  'cluster_id',
+  'node_id',
+  'shard_id',
+  'address',
+  'timestamp',
+  'primary_count',
+  'cpu_busy',
+  'cpu_source',
+  'used_memory',
+  'maxmemory',
+  'maxmemory_policy',
+  'evicted_per_sec',
+  'ops_per_sec',
+  'connected_clients',
+  'io_threads_active',
+  'event_loop_busy',
+  'slot_cpu_usec_per_sec',
+  'slot_count',
+] as const;
+
+export function loadSampleParams(sample: ClusterNodeLoadSample): unknown[] {
+  return [
+    sample.clusterId,
+    sample.nodeId,
+    sample.shardId,
+    sample.address,
+    sample.timestamp,
+    sample.primaryCount,
+    sample.cpuBusy,
+    sample.cpuSource,
+    sample.usedMemory,
+    sample.maxmemory,
+    sample.maxmemoryPolicy,
+    sample.evictedPerSec,
+    sample.opsPerSec,
+    sample.connectedClients,
+    sample.ioThreadsActive ? 1 : 0,
+    sample.eventLoopBusy,
+    sample.slotCpuUsecPerSec,
+    sample.slotCount,
+  ];
+}
+
+const numberOrNull = (value: unknown): number | null =>
+  value === null || value === undefined ? null : Number(value);
+
+export function loadSampleFromRow(row: Record<string, unknown>): ClusterNodeLoadSample {
+  return {
+    clusterId: String(row.cluster_id),
+    nodeId: String(row.node_id),
+    shardId: String(row.shard_id),
+    address: String(row.address),
+    timestamp: Number(row.timestamp),
+    primaryCount: Number(row.primary_count),
+    cpuBusy: numberOrNull(row.cpu_busy),
+    cpuSource: String(row.cpu_source) as ScaleCpuSource,
+    usedMemory: Number(row.used_memory),
+    maxmemory: Number(row.maxmemory),
+    maxmemoryPolicy: String(row.maxmemory_policy),
+    evictedPerSec: numberOrNull(row.evicted_per_sec),
+    opsPerSec: Number(row.ops_per_sec),
+    connectedClients: Number(row.connected_clients),
+    ioThreadsActive: Number(row.io_threads_active) === 1 || row.io_threads_active === true,
+    eventLoopBusy: numberOrNull(row.event_loop_busy),
+    slotCpuUsecPerSec: numberOrNull(row.slot_cpu_usec_per_sec),
+    slotCount: Number(row.slot_count),
+  };
+}
+
+export const RECOMMENDATION_COLUMNS = [
+  'id',
+  'cluster_id',
+  'direction',
+  'status',
+  'opened_at',
+  'updated_at',
+  'last_recommended_at',
+  'quiet_ms',
+  'quiet_counted_at',
+  'revision',
+  'highest_target',
+  'highest_shards',
+  'pending_verdict',
+  'closed_at',
+  'acted_on_at',
+  'current_shards',
+  'target_shards',
+  'uncapped_target',
+  'rules',
+  'evidence',
+  'target_history',
+  'snooze',
+  'acted_on',
+] as const;
+
+export function recommendationParams(record: ScaleRecommendation): unknown[] {
+  return [
+    record.id,
+    record.clusterId,
+    record.direction,
+    record.status,
+    record.openedAt,
+    record.updatedAt,
+    record.lastRecommendedAt,
+    record.quietMs,
+    record.quietCountedAt,
+    record.revision,
+    record.highestTarget,
+    record.highestShards,
+    // Kept as a column so pruning can spare a record whose verdict is still pending.
+    record.actedOn?.verdict === 'pending' ? 1 : 0,
+    record.closedAt,
+    record.actedOn?.at ?? null,
+    record.currentShards,
+    record.targetShards,
+    record.uncappedTarget,
+    JSON.stringify(record.rules),
+    JSON.stringify(record.evidence),
+    JSON.stringify(record.targetHistory),
+    record.snooze ? JSON.stringify(record.snooze) : null,
+    record.actedOn ? JSON.stringify(record.actedOn) : null,
+  ];
+}
+
+const json = (value: unknown): unknown =>
+  value === null || value === undefined
+    ? null
+    : typeof value === 'string'
+      ? JSON.parse(value)
+      : value;
+
+export function recommendationFromRow(row: Record<string, unknown>): ScaleRecommendation {
+  return {
+    id: String(row.id),
+    clusterId: String(row.cluster_id),
+    direction: String(row.direction) as ScaleRecommendation['direction'],
+    status: String(row.status) as ScaleRecommendation['status'],
+    openedAt: Number(row.opened_at),
+    updatedAt: Number(row.updated_at),
+    lastRecommendedAt: Number(row.last_recommended_at),
+    quietMs: Number(row.quiet_ms),
+    quietCountedAt: numberOrNull(row.quiet_counted_at),
+    revision: Number(row.revision),
+    highestTarget: Number(row.highest_target),
+    highestShards: Number(row.highest_shards),
+    closedAt: numberOrNull(row.closed_at),
+    currentShards: Number(row.current_shards),
+    targetShards: Number(row.target_shards),
+    uncappedTarget: Number(row.uncapped_target),
+    rules: json(row.rules) as ScaleRecommendation['rules'],
+    evidence: json(row.evidence) as ScaleRecommendation['evidence'],
+    targetHistory: json(row.target_history) as ScaleRecommendation['targetHistory'],
+    snooze: json(row.snooze) as ScaleRecommendation['snooze'],
+    actedOn: json(row.acted_on) as ScaleRecommendation['actedOn'],
+  };
+}
+
+// The columns and parameters of a conditional update: every column but the id, with the
+// revision bumped, for a row that still has the revision the record was read at.
+export function recommendationUpdate(record: ScaleRecommendation): {
+  columns: string[];
+  params: unknown[];
+  id: string;
+  expectedRevision: number;
+} {
+  const params = recommendationParams({ ...record, revision: record.revision + 1 });
+  return {
+    columns: RECOMMENDATION_COLUMNS.slice(1),
+    params: params.slice(1),
+    id: record.id,
+    expectedRevision: record.revision,
+  };
+}
+
+// Closed records older than the cutoff, except one acted on whose verdict is pending.
+export const PRUNABLE_RECOMMENDATION =
+  "status <> 'open' AND pending_verdict = 0 AND closed_at IS NOT NULL AND closed_at <";
+
+export function evaluationFromColumn(value: unknown): ScaleEvaluation | null {
+  try {
+    return json(value) as ScaleEvaluation | null;
+  } catch {
+    return null;
+  }
+}
+
+export function scaleRecommendationTaken(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return code === '23505' || (typeof code === 'string' && code.startsWith('SQLITE_CONSTRAINT'));
+}

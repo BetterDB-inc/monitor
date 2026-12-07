@@ -90,6 +90,8 @@ Advanced monitoring events for anomaly detection and performance tracking:
 | `placement.action.completed` | Slot move verified | A finished slot move was measured: it helped, did not help as projected, could not be judged, or made things worse and was kept |
 | `placement.action.rolled_back` | Slot move rolled back | The rollback of a slot move ended, or the guard stopped a slot move |
 | `placement.mode.changed` | Placement mode changed | An admin changed the placement mode of a cluster or paused it in Auto, Auto paused itself, or the monitor dropped Auto to Approve |
+| `scale.recommended` | Scaling recommended | A cluster's [scaling recommendation](scaling-recommendation) opened, or its target shard count rose above any target it had |
+| `scale.recommendation_cleared` | Scaling recommendation cleared | A scaling recommendation cleared after 24 measured hours under the line, was acted on, or was turned off |
 
 ### Enterprise Tier
 
@@ -546,6 +548,8 @@ Every webhook of the cluster receives the event once:
 
 `incidentUrl` opens the incident that holds the event. It is only present when `FRONTEND_URL` is set.
 
+Some checks judge a cluster as a whole, so [one connection raises one alert for all of them](anomaly-detection.md#checks-that-run-once-per-cluster), for example two primaries that claim the same slots. As with `cluster.failover`, every webhook of the cluster receives such an alert once: global webhooks and webhooks scoped to the connection the alert is stored under receive it under that connection, and a webhook scoped to any other connection of the cluster also receives it. In that delivery `connectionId` and `instance` are the connection the webhook is scoped to. The rest is the same, including `incidentUrl` and `nodeUrl`, which open the connection the event is stored under. This applies to the `anomaly.detected` delivery only. Other anomaly alerts reach global webhooks and those of their own connection.
+
 On a cluster the payload also carries `node` and `nodeUrl` for an event that is about one node (see [Failing node on cluster alerts](#failing-node-on-cluster-alerts)).
 
 A finding on a primary that a cluster connection reads but that is not registered, such as `reshard_shard_skew` or `hot_shard`, also carries `nodeAddr`, and its `sourceHost` and `sourcePort` are that primary's address rather than the registered node's. A `topology_divergence` event carries them too when exactly one node disagrees with the rest; when several nodes stand on each side it has no `nodeAddr`, and the nodes are named in the `message` (see [topology_divergence](anomaly-detection.md#topology_divergence)). A `partial_membership` event carries the address of the node that has only partly joined; its `message` names the peers that know it, those that do not, and the `CLUSTER MEET` command to run, and its `value` is the number of peers it has a broken link with (see [partial_membership](anomaly-detection.md#partial_membership)). When no view has an address for the node, the event has no `nodeAddr`. The `message` then says so and gives no command, as it does when the address is a host name or no peer that showed the gap gave a view.
@@ -840,6 +844,52 @@ Fires when the stored [placement mode](./anomaly-detection.md#placement-modes) o
   "actor": { "via": "session", "userId": "2f6c1a9e-3b7d-4e8f-9a0b-1c2d3e4f5a6b", "email": "ops@example.com" },
   "detail": null,
   "timestamp": 1735691100000,
+  "instance": { "host": "valkey.example.com", "port": 6379 }
+}
+```
+
+#### scale.recommended (Pro)
+
+Fires when a cluster's [scaling recommendation](scaling-recommendation) opens, and again when its target shard count rises above the highest target it has had. A snoozed recommendation sends nothing, unless the rise ends the snooze. The event is filed under the cluster's seed connection and, as with a cluster-wide `anomaly.detected`, also sent to webhooks scoped to the cluster's other connections; in that copy `connectionId` is the connection the webhook is scoped to. `rules` lists the rules that fired: `cpu`, `memory` or `memory_forecast`. `cpu` and `memory` hold the measured average and busiest primary over the window, as fractions, `null` when the rule did not run. `uncappedTarget` is above `targetShards` when the load needs more than double the current count. `link` opens the cluster page, as a full address when `FRONTEND_URL` is set.
+
+```json
+{
+  "clusterId": "conn-1",
+  "clusterName": "orders",
+  "direction": "out",
+  "currentShards": 3,
+  "targetShards": 5,
+  "uncappedTarget": 5,
+  "rules": ["cpu"],
+  "cpu": { "avg": 0.76, "max": 0.83 },
+  "memory": { "avg": null, "max": null },
+  "link": "https://monitor.example.com/cluster?connection=conn-1",
+  "message": "orders: Add 2 shards (3 to 5). CPU averaged 76% across the primaries, busiest 83%.",
+  "timestamp": 1735689600000,
+  "instance": { "host": "valkey.example.com", "port": 6379 }
+}
+```
+
+#### scale.recommendation_cleared (Pro)
+
+Fires when a scaling recommendation closes. `reason` is `cleared` after 24 hours of measured minutes under the line, `acted_on` when the number of slot-owning primaries grew (`shardsAfter` is the new count, and `currentShards` the count before), and `disabled` when an admin turned the feature off for the cluster. A snoozed recommendation sends nothing. The other fields and the copies to webhooks of the cluster's other connections are as for `scale.recommended`.
+
+```json
+{
+  "clusterId": "conn-1",
+  "clusterName": "orders",
+  "direction": "out",
+  "currentShards": 3,
+  "targetShards": 5,
+  "uncappedTarget": 5,
+  "rules": ["cpu"],
+  "cpu": { "avg": 0.76, "max": 0.83 },
+  "memory": { "avg": null, "max": null },
+  "reason": "acted_on",
+  "shardsAfter": 5,
+  "link": "https://monitor.example.com/cluster?connection=conn-1",
+  "message": "orders: the shard count went from 3 to 5. BetterDB recommended this change; it was made outside BetterDB. The load after the change is measured next.",
+  "timestamp": 1735696800000,
   "instance": { "host": "valkey.example.com", "port": 6379 }
 }
 ```

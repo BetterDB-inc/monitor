@@ -78,6 +78,7 @@ import {
   incidentStartOf,
   signalKey,
   mergeRuleSteps,
+  shardIdentity,
 } from './incident-timeline';
 import { getSequenceRules } from './sequence-rules';
 import './incident-sequence-rules';
@@ -1288,6 +1289,9 @@ export class AnomalyService
   private outboxDraining = false;
   private readonly anomalyContexts = new WeakMap<AnomalyEvent, ConnectionContext>();
   private readonly eventReaders = new WeakMap<ConnectionContext, string>();
+  // Set on alerts one connection raises for its whole cluster: the other
+  // connections, whose scoped webhooks must receive them too.
+  private readonly clusterAlertAudiences = new WeakMap<AnomalyEvent, readonly string[]>();
   private readonly latchHolders = new Map<string, string>();
   private readonly anomalySaveHooks = new WeakMap<AnomalyEvent, () => void>();
   private readonly saveTails = new Map<string, Promise<void>>();
@@ -10373,6 +10377,7 @@ export class AnomalyService
       resolved: false,
       connectionId,
       nodeSubject: { nodeId: finding.sourceNodeId, address: finding.sourceAddress },
+      peerNode: { nodeId: finding.targetNodeId },
     };
   }
 
@@ -10940,6 +10945,11 @@ export class AnomalyService
   private stampNode(anomaly: AnomalyEvent, connectionId: string | undefined, readBy = connectionId): void {
     const node = connectionId ? this.nodeInClusterView(anomaly, connectionId, readBy) : anomaly.node;
     if (node) anomaly.node = node;
+    if (anomaly.peerNode && !anomaly.peerNode.shardId && readBy) {
+      const directory = this.clusterNodeViews.view(this.nodeViewKeyOf(readBy))?.directory;
+      const peer = resolveNodeRef(directory, { nodeId: anomaly.peerNode.nodeId });
+      if (peer?.shardId) anomaly.peerNode = { ...anomaly.peerNode, shardId: peer.shardId };
+    }
     delete anomaly.nodeSubject;
   }
 
@@ -11174,6 +11184,7 @@ export class AnomalyService
     this.rememberIncidentEvent(anomaly);
 
     if (ctx) this.anomalyContexts.set(anomaly, ctx);
+    this.rememberClusterAlertAudience(anomaly, ctx);
     this.countAnomaly(anomaly, this.anomalyConnectionId(anomaly));
 
     try {
@@ -11212,17 +11223,33 @@ export class AnomalyService
     return true;
   }
 
+  // Read when the alert is raised, not when it is saved: a save the outbox
+  // retries can run after the reader was removed.
+  private rememberClusterAlertAudience(anomaly: AnomalyEvent, ctx?: ConnectionContext): void {
+    const reader = ctx && this.eventReaders.get(ctx);
+    if (!reader) return;
+    const others = (this.clusterIdentity?.otherClusterConnections(reader) ?? [])
+      .map(({ connectionId }) => connectionId)
+      .filter((connectionId) => connectionId !== ctx.connectionId);
+    if (others.length > 0) this.clusterAlertAudiences.set(anomaly, others);
+  }
+
+  // The context for an alert about the whole cluster. It is a copy even when the
+  // reader files under its own id: eventReaders is what tells these alerts apart
+  // from the reader's per-connection ones, which use the original.
   private clusterEventContext(ctx: ConnectionContext): ConnectionContext {
-    const filedUnder = this.clusterIdentity?.eventConnectionOf(ctx.connectionId) ?? ctx.connectionId;
+    if (!this.clusterIdentity) return ctx;
+    const filedUnder = this.clusterIdentity.eventConnectionOf(ctx.connectionId);
     const config = filedUnder === ctx.connectionId ? null : this.connectionRegistry.getConfig(filedUnder);
-    if (!config) return ctx;
-    const filed = {
-      ...ctx,
-      connectionId: filedUnder,
-      connectionName: config.name ?? ctx.connectionName,
-      host: config.host ?? ctx.host,
-      port: config.port ?? ctx.port,
-    };
+    const filed = config
+      ? {
+          ...ctx,
+          connectionId: filedUnder,
+          connectionName: config.name ?? ctx.connectionName,
+          host: config.host ?? ctx.host,
+          port: config.port ?? ctx.port,
+        }
+      : { ...ctx };
     this.eventReaders.set(filed, ctx.connectionId);
     return filed;
   }
@@ -11409,7 +11436,11 @@ export class AnomalyService
       dedicatedHook?.();
       this.announceSaved(anomaly, { ...stored, connectionId });
       if (!dedicatedHook) {
-        this.anomalyWebhookSink?.dispatchAnomalyWebhook(this.withServedNode(stored)).catch((err) => {
+        const audience = this.clusterAlertAudiences.get(anomaly);
+        const alert: Parameters<AnomalyWebhookSink['dispatchAnomalyWebhook']> = audience
+          ? [this.withServedNode(stored), audience]
+          : [this.withServedNode(stored)];
+        this.anomalyWebhookSink?.dispatchAnomalyWebhook(...alert).catch((err) => {
           this.logger.error(`Failed to dispatch webhook for anomaly ${anomaly.id}`, err);
         });
       }
@@ -11855,15 +11886,28 @@ export class AnomalyService
       const seen = incident.entries.flatMap((entry) => {
         const event = this.liveEventsById.get(entry.anomalyId);
         if (!event) return [];
-        const { metricType, anomalyType, retryTrigger, connectionId, nodeAddr, timestamp } = event;
+        const {
+          metricType,
+          anomalyType,
+          severity,
+          retryTrigger,
+          connectionId,
+          nodeAddr,
+          timestamp,
+          node,
+          peerNode,
+        } = event;
         return [
           {
             metricType,
             anomalyType,
+            severity,
             ...(retryTrigger ? { retryTrigger } : {}),
             connectionId,
             ...(nodeAddr ? { nodeAddr } : {}),
             timestamp,
+            ...(node ? { node: shardIdentity(node) } : {}),
+            ...(peerNode ? { peerNode: shardIdentity(peerNode) } : {}),
           },
         ];
       });
@@ -12429,9 +12473,19 @@ export class AnomalyService
       const liveEvent = this.incidentEventsById.get(event.id);
       if (liveEvent) rememberValues(liveEvent);
     }
+    // peerNode is not stored: a stored copy replacing a live event keeps the live one's.
+    const peerOf = new Map<string, NonNullable<AnomalyEvent['peerNode']>>();
+    for (const event of [...cached, ...live]) {
+      if (event.peerNode && !peerOf.has(event.id)) peerOf.set(event.id, event.peerNode);
+    }
     const kept = stored.map((event) => {
       const values = valuesOf.get(event.id);
-      return values ? { ...event, values } : event;
+      const peerNode = event.peerNode ?? peerOf.get(event.id);
+      return {
+        ...event,
+        ...(values ? { values } : {}),
+        ...(peerNode ? { peerNode } : {}),
+      };
     });
     return [...new Map([...cached, ...kept].map((e) => [e.id, e])).values()];
   }

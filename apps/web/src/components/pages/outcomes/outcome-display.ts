@@ -26,6 +26,7 @@ export const OUTCOME_KIND_LABELS: Record<OutcomeActionKind, string> = {
   bulk_delete: 'Bulk delete',
   config_change: 'Config change',
   migration_cancel: 'Migration cancel',
+  scale_out: 'Shard count change',
 };
 
 export const OUTCOME_SOURCE_LABELS: Record<OutcomeSourceKind, string> = {
@@ -33,6 +34,7 @@ export const OUTCOME_SOURCE_LABELS: Record<OutcomeSourceKind, string> = {
   cache_proposal: 'Cache proposal',
   bulk_delete: 'Bulk delete',
   action: 'Action',
+  scale_recommendation: 'Scaling recommendation',
 };
 
 export function formatOutcomeValue(value: number, unit: OutcomeMetric['unit']): string {

@@ -1,10 +1,16 @@
-export type OutcomeSourceKind = 'placement' | 'cache_proposal' | 'bulk_delete' | 'action';
+export type OutcomeSourceKind =
+  | 'placement'
+  | 'cache_proposal'
+  | 'bulk_delete'
+  | 'action'
+  | 'scale_recommendation';
 
 export const OUTCOME_SOURCE_KINDS: readonly OutcomeSourceKind[] = [
   'placement',
   'cache_proposal',
   'bulk_delete',
   'action',
+  'scale_recommendation',
 ];
 
 export type OutcomeActionKind =
@@ -14,7 +20,8 @@ export type OutcomeActionKind =
   | 'cache_invalidate'
   | 'bulk_delete'
   | 'config_change'
-  | 'migration_cancel';
+  | 'migration_cancel'
+  | 'scale_out';
 
 export const OUTCOME_ACTION_KINDS: readonly OutcomeActionKind[] = [
   'slot_move',
@@ -24,6 +31,7 @@ export const OUTCOME_ACTION_KINDS: readonly OutcomeActionKind[] = [
   'bulk_delete',
   'config_change',
   'migration_cancel',
+  'scale_out',
 ];
 
 export type OutcomeVerdict =
