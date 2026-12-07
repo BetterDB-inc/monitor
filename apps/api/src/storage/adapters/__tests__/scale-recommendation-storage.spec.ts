@@ -88,6 +88,7 @@ const recommendation = (over: Partial<ScaleRecommendation> = {}): ScaleRecommend
   quietCountedAt: null,
   revision: 0,
   highestTarget: 5,
+  highestShards: 3,
   closedAt: null,
   currentShards: 3,
   targetShards: 5,
@@ -241,6 +242,7 @@ describe.each(adapters)('%s scaling recommendation storage', (_name, make) => {
       targetShards: 4,
       uncappedTarget: 4,
       highestTarget: 4,
+      highestShards: 5,
       rules: ['cpu', 'memory'],
     });
     expect(await storage.createScaleRecommendation(scaleIn)).toEqual(scaleIn);
@@ -437,8 +439,7 @@ describe('SqliteAdapter scaling recommendation upgrade', () => {
           current_shards INTEGER NOT NULL, target_shards INTEGER NOT NULL,
           uncapped_target INTEGER NOT NULL, rules TEXT NOT NULL, evidence TEXT NOT NULL,
           target_history TEXT NOT NULL, snooze TEXT, acted_on TEXT,
-          -- No database ran the schema without cleared_reason, so it is not added on upgrade.
-          cleared_reason TEXT, cleared_blockers TEXT
+          highest_shards INTEGER NOT NULL
         );
         CREATE UNIQUE INDEX idx_scale_recommendations_open
           ON scale_recommendations(cluster_id, direction) WHERE status = 'open';
@@ -454,9 +455,26 @@ describe('SqliteAdapter scaling recommendation upgrade', () => {
           )
           .all() as { name: string }[]
       ).map((row) => row.name);
+      const columns = (
+        check.prepare('PRAGMA table_info(scale_recommendations)').all() as { name: string }[]
+      ).map((row) => row.name);
       check.close();
       expect(indexes).toContain('idx_scale_recommendations_active');
       expect(indexes).not.toContain('idx_scale_recommendations_open');
+      // highest_shards shipped with scale out and has no upgrade. cleared_reason and
+      // cleared_blockers are added for a database created before scale in.
+      expect(columns).toEqual(
+        expect.arrayContaining([
+          'quiet_ms',
+          'quiet_counted_at',
+          'revision',
+          'highest_target',
+          'pending_verdict',
+          'highest_shards',
+          'cleared_reason',
+          'cleared_blockers',
+        ]),
+      );
       expect(await storage.createScaleRecommendation(recommendation())).not.toBeNull();
       await storage.close();
     } finally {

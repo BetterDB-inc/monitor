@@ -744,4 +744,44 @@ describe('a held minute still follows the shard count, and a hold does not last'
     });
     expect(next.actedOn).toMatchObject({ verdict: 'pending', stableSince: dueAt + MINUTE });
   });
+
+  it('ends a verdict that a primary down from the due minute on keeps from being judged, then opens again', async () => {
+    const dueAt = scaledAt + 3 * HOUR;
+    const deadline = scaledAt + 7 * DAY;
+    const backAt = deadline + 10 * MINUTE;
+    const h = await harness({
+      ...scaled,
+      // The load stays high after the change, so a new recommendation is due once the
+      // verdict is no longer pending.
+      cpu: () => 0.75,
+      down: (node, t) => node === 1 && t >= dueAt && t < backAt,
+    });
+    await h.runUntil(deadline - MINUTE);
+    const acted = async () =>
+      (
+        await h.storage.listScaleRecommendations({ clusterId: CLUSTER_ID, statuses: ['acted_on'] })
+      )[0];
+    expect((await acted()).actedOn?.verdict).toBe('pending');
+    await h.runUntil(deadline);
+    expect((await acted()).actedOn?.verdict).toBe('inconclusive');
+    await h.runUntil(backAt + 3 * HOUR);
+    expect(await openOf(h)).not.toBeNull();
+  }, 300_000);
+
+  it('reads every row of the window on a cluster with many primaries', async () => {
+    const h = await harness({ ...busy(0.75), shards: shards(200) });
+    await h.service.updateSettings(CLUSTER_ID, {
+      ...(await h.service.getSettings(CLUSTER_ID)),
+      windowMinutes: 30,
+    });
+    // An adapter whose default returns fewer rows than the window holds.
+    const read = h.storage.getClusterNodeLoadSamples.bind(h.storage);
+    jest
+      .spyOn(h.storage, 'getClusterNodeLoadSamples')
+      .mockImplementation((query) => read({ ...query, limit: query.limit ?? 1_000 }));
+    await h.runUntil(T0 + 35 * MINUTE);
+    const evaluation = await evaluationOf(h);
+    expect(evaluation.coverage).toBe(1);
+    expect(evaluation.state).toBe('recommended');
+  });
 });

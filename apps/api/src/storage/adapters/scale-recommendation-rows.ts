@@ -58,6 +58,7 @@ export const SCALE_RECOMMENDATION_DDL = `
     quiet_counted_at BIGINT,
     revision INTEGER NOT NULL,
     highest_target INTEGER NOT NULL,
+    highest_shards INTEGER NOT NULL,
     pending_verdict INTEGER NOT NULL,
     closed_at BIGINT,
     acted_on_at BIGINT,
@@ -84,6 +85,9 @@ export const SCALE_RECOMMENDATION_ADDED_COLUMNS: ReadonlyArray<[string, string]>
   ['revision', 'INTEGER NOT NULL DEFAULT 0'],
   ['highest_target', 'INTEGER NOT NULL DEFAULT 0'],
   ['pending_verdict', 'INTEGER NOT NULL DEFAULT 0'],
+  // Added with scale in. A database created from the scale-out release has neither.
+  ['cleared_reason', 'TEXT'],
+  ['cleared_blockers', 'TEXT'],
 ];
 
 export const SCALE_RECOMMENDATION_INDEX_DDL = `
@@ -175,6 +179,7 @@ export const RECOMMENDATION_COLUMNS = [
   'quiet_counted_at',
   'revision',
   'highest_target',
+  'highest_shards',
   'pending_verdict',
   'closed_at',
   'acted_on_at',
@@ -203,6 +208,7 @@ export function recommendationParams(record: ScaleRecommendation): unknown[] {
     record.quietCountedAt,
     record.revision,
     record.highestTarget,
+    record.highestShards,
     // Kept as a column so pruning can spare a record whose verdict is still pending.
     record.actedOn?.verdict === 'pending' ? 1 : 0,
     record.closedAt,
@@ -240,6 +246,7 @@ export function recommendationFromRow(row: Record<string, unknown>): ScaleRecomm
     quietCountedAt: numberOrNull(row.quiet_counted_at),
     revision: Number(row.revision),
     highestTarget: Number(row.highest_target),
+    highestShards: Number(row.highest_shards),
     closedAt: numberOrNull(row.closed_at),
     currentShards: Number(row.current_shards),
     targetShards: Number(row.target_shards),

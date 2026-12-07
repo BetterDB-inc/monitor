@@ -72,6 +72,7 @@ async function openScaleIn(h: ScaleInHarness) {
     quietCountedAt: null,
     revision: 0,
     highestTarget: 4,
+    highestShards: 5,
     closedAt: null,
     currentShards: 5,
     targetShards: 4,

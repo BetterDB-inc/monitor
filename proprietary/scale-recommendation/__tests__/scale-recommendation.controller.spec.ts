@@ -61,6 +61,7 @@ async function setup(licensed: boolean) {
     quietCountedAt: null,
     revision: 0,
     highestTarget: 5,
+    highestShards: 3,
     closedAt: null,
     currentShards: 3,
     targetShards: 5,

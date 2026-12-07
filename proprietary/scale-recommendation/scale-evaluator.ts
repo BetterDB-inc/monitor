@@ -322,13 +322,17 @@ function memoryRead(
 
 // With per-slot stats, take away the CPU of the pinned slots of each primary over the
 // line. When the CPU rule no longer holds, one key or hash tag explains the load.
+// When the CPU rule no longer holds without the pinned slots, but the primaries that
+// were not adjusted meet it on their own, the load is not one key: the recommendation
+// stands, and the hot slots are reported next to it.
 function keyLevelOf(
   ticks: readonly Tick[],
   settings: ScaleRecommendationSettings,
   thresholds: Thresholds,
   slotStats: ScaleSlotStatsFacts,
-): ScaleKeyLevel | null {
-  if (slotStats.state !== 'on' || slotStats.pinned.size === 0) return null;
+): { keyLevel: ScaleKeyLevel | null; hotKeys: ScaleKeyLevel | null } {
+  const none = { keyLevel: null, hotKeys: null };
+  if (slotStats.state !== 'on' || slotStats.pinned.size === 0) return none;
   const adjusted = new Set<string>();
   const adjust = (row: ClusterNodeLoadSample): number => {
     const busy = row.cpuBusy as number;
@@ -338,12 +342,21 @@ function keyLevelOf(
     return Math.max(0, busy - (pinned.share * row.slotCpuUsecPerSec) / 1_000_000);
   };
   const result = measure(ticks, cpuValuesOf(adjust), thresholds, settings.windowMinutes);
-  if (result.fired || adjusted.size === 0) return null;
+  if (result.fired || adjusted.size === 0) return none;
   const nodeIds = [...adjusted].sort();
   const slots = [
     ...new Set(nodeIds.flatMap((nodeId) => slotStats.pinned.get(nodeId)?.slots ?? [])),
   ].sort((a, b) => a - b);
-  return { nodeIds, slots };
+  const found = { nodeIds, slots };
+  const others = ticks
+    .map((tick) => {
+      const rows = tick.rows.filter((row) => !adjusted.has(row.nodeId));
+      return { ...tick, rows, primaryCount: rows.length };
+    })
+    .filter((tick) => tick.rows.length > 0);
+  if (others.length === 0) return { keyLevel: found, hotKeys: null };
+  const rest = measure(others, cpuValuesOf(), thresholds, settings.windowMinutes);
+  return rest.fired ? { keyLevel: null, hotKeys: found } : { keyLevel: found, hotKeys: null };
 }
 
 function primariesOf(latest: Tick, ticks: readonly Tick[]): ScalePrimaryRead[] {
@@ -446,6 +459,7 @@ export function notSupportedEvaluation(
     cpu: emptyCpu(),
     memory: emptyMemory(),
     keyLevel: null,
+    hotKeys: null,
     rebalanceShardId: null,
     notes: [],
     projection: null,
@@ -520,9 +534,10 @@ export function evaluateScale(input: ScaleEvaluationInput): ScaleEvaluation {
 
   let cpuOutcome: 'none' | 'recommend' | 'rebalance_first' | 'key_level' = 'none';
   let keyLevel: ScaleKeyLevel | null = null;
+  let hotKeys: ScaleKeyLevel | null = null;
   let rebalanceShardId: string | null = null;
   if (cpu.read.fired) {
-    keyLevel = keyLevelOf(ticks, settings, cpu.thresholds, input.slotStats);
+    ({ keyLevel, hotKeys } = keyLevelOf(ticks, settings, cpu.thresholds, input.slotStats));
     if (keyLevel) {
       cpuOutcome = 'key_level';
     } else if (cpu.read.viaMaxOnly) {
@@ -552,7 +567,7 @@ export function evaluateScale(input: ScaleEvaluationInput): ScaleEvaluation {
         : cpuOutcome === 'key_level'
           ? 'key_level'
           : 'ok';
-    return { ...read, state, readyInMs: null, keyLevel, rebalanceShardId };
+    return { ...read, state, readyInMs: null, keyLevel, hotKeys, rebalanceShardId };
   }
 
   const target = settings.targetPercent / 100;
@@ -569,6 +584,7 @@ export function evaluateScale(input: ScaleEvaluationInput): ScaleEvaluation {
   if (cpuOutcome === 'recommend') {
     if (cpu.read.viaMaxOnly) notes.push('uneven_load');
     if (input.slotStats.state !== 'on') notes.push('hot_key_unchecked');
+    if (hotKeys) notes.push('hot_key_present');
   }
   if (uncappedTarget > targetShards) notes.push('cap_applied');
   return {
@@ -579,6 +595,7 @@ export function evaluateScale(input: ScaleEvaluationInput): ScaleEvaluation {
     uncappedTarget,
     rules,
     keyLevel,
+    hotKeys,
     rebalanceShardId,
     notes,
     projection: projectionOf(read, latest, shards, targetShards, input.slotStats.state),

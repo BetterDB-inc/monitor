@@ -106,7 +106,7 @@ Moving slots can help when slot placement can recommend moves on the cluster, th
 
 ### A hot key or hash tag
 
-With per-slot stats on, BetterDB takes away the CPU of the pinned slots of each primary over the line (a slot that carries 20% or more of its shard's CPU, the planner's own rule). If the CPU rule no longer holds without them, the result is **Key level**: more shards would not spread a single key or hash tag, so no recommendation is made. The page names the slots.
+With per-slot stats on, BetterDB takes away the CPU of the pinned slots of each primary over the line (a slot that carries 20% or more of its shard's CPU, the planner's own rule). If the CPU rule no longer holds without them, the result is **Key level**: more shards would not spread a single key or hash tag, so no recommendation is made. The page names the slots. When the primaries without a hot slot still meet the CPU rule on their own, the load is not one key: the recommendation stands, with a note that names the hot slots.
 
 Without per-slot stats this check cannot run. The recommendation then says: "BetterDB could not check whether a single key or hash tag causes this load." When the server supports per-slot stats but they are off, the page says what they would add. Turn them on with `cluster-slot-stats-enabled yes`.
 
@@ -160,14 +160,14 @@ There is no expiry and no reject.
 
 ## After the change
 
-While a recommendation is open or snoozed, BetterDB watches the number of slot-owning primaries. When it moves the recommended way, up for a recommendation to add shards and down for one to [remove a shard](#scale-in), the recommendation is marked acted on, with the shard counts before and after, and `scale.recommendation_cleared` fires with `reason: acted_on`.
+While a recommendation is open or snoozed, BetterDB watches the number of slot-owning primaries. A recommendation to add shards is marked acted on when the count rises above the highest count seen while it is open, and one to [remove a shard](#scale-in) when the count falls below the lowest count seen. Those are the counts before and after, and `scale.recommendation_cleared` fires with `reason: acted_on`. A primary drained to no slots and then refilled on a replacement node is not a shard added, and a primary that appears briefly and then leaves is not a shard removed.
 
 BetterDB then measures:
 
 - **Before:** the averages the recommendation was last made on, from its stored evidence. When that has no value, the window averages at the moment the count changed.
 - **After:** a 2-hour window that starts once the slot-owning primaries and their slot counts have not changed for an hour, so no slot migration is moving them.
 
-For a recommendation to add shards, the verdict is **improved** when no rule fires in the after window, **no change** when a rule still fires, **worse** when the average of the rule that fired rose, and **inconclusive** when the after window was not covered, when the rule that fired could not be read in it (for example no CPU reading for most of the two hours), or when the shard count did not settle within 7 days. For a recommendation made on the memory forecast, the forecast is fitted again at the end of the after window: improved only if it no longer reaches the limit. Until then it is **in progress**. No new recommendation opens while one is being measured.
+For a recommendation to add shards, the verdict is **improved** when no rule fires in the after window, **no change** when a rule still fires, **worse** when the average of the rule that fired rose, and **inconclusive** when the after window was not covered, when the rule that fired could not be read in it (for example no CPU reading for most of the two hours), or when the change could not be judged within 7 days, for example because the shard count kept changing or a primary stayed down. For a recommendation made on the memory forecast, the forecast is fitted again at the end of the after window: improved only if it no longer reaches the limit. Until then it is **in progress**. No new recommendation opens while one is being measured.
 
 Each acted-on recommendation is listed on the [Outcomes](outcomes) page. The entry says that the change was recommended by BetterDB and made outside it.
 
@@ -210,10 +210,10 @@ It works as for scale out, mirrored:
 - **Cleared** after 24 hours of measured minutes in which one shard fewer is not recommended for any other reason, for example a recent scale out. A minute in which it is recommended again restarts the 24 hours. `scale.recommendation_cleared` fires.
 - **Scale out wins.** When scale out is recommended, an open scale-in recommendation clears at once, with `reason: scale_out`. A cluster never has both open.
 - **Snoozed** for 7 or 30 days, as for scale out. A scale-in snooze ends only when its days run out or the recommendation closes. A snoozed recommendation that clears sends no webhook.
-- **Acted on** when the number of slot-owning primaries drops. `scale.recommendation_cleared` fires with `reason: acted_on`. If the count grows instead, the recommendation keeps one shard fewer than the new count, and clears after 24 hours, since a recent scale out blocks it. After a removal, no new scale-in recommendation opens for 14 days.
+- **Acted on** when the number of slot-owning primaries falls below the lowest count seen while it is open. `scale.recommendation_cleared` fires with `reason: acted_on`. If the count grows instead, the recommendation keeps one shard fewer than the new count, and clears after 24 hours, since a recent scale out blocks it. A primary that appears briefly and then leaves is not a shard removed. After a removal, no new scale-in recommendation opens for 14 days.
 - **Turning scale in off** clears an open scale-in recommendation, with `reason: disabled`.
 
-After a shard is removed, BetterDB measures the same 2-hour window as for scale out, once the slots have stayed put for an hour. The load is meant to rise. The verdict is **improved** when no scale-out rule fires in that window, **worse** when one fires, and **inconclusive** when the window was not covered, CPU or memory could not be read in it, or the shard count did not settle within 7 days. No new scale-in recommendation opens while one is being measured. The change is listed on the [Outcomes](outcomes) page.
+After a shard is removed, BetterDB measures the same 2-hour window as for scale out, once the slots have stayed put for an hour. The load is meant to rise. The verdict is **improved** when no scale-out rule fires in that window, **worse** when one fires, and **inconclusive** when the window was not covered, CPU or memory could not be read in it, or the change could not be judged within 7 days, for example because the shard count kept changing or a primary stayed down. No new scale-in recommendation opens while one is being measured. The change is listed on the [Outcomes](outcomes) page.
 
 ## Settings
 

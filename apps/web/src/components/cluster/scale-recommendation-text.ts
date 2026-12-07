@@ -11,6 +11,7 @@ import {
   type ScaleEvaluation,
   type ScaleInBlocker,
   type ScaleInRead,
+  type ScaleKeyLevel,
   type ScaleNote,
   type ScaleRecommendation,
   type ScaleRecommendationCommunityView,
@@ -41,9 +42,15 @@ const NOTES: Record<ScaleNote, string> = {
   cap_applied: 'The load needs more than double the current shard count.',
   slot_stats_off:
     'Per-slot stats are off. With cluster-slot-stats-enabled yes, BetterDB can check for a hot key or hash tag, offer slot moves first, and project the CPU of each shard.',
+  hot_key_present:
+    'A hot key or hash tag was also found. The other primaries are over the line without it, so the recommendation stands.',
 };
 
-export function noteText(note: ScaleNote): string {
+export function noteText(note: ScaleNote, hotKeys?: ScaleKeyLevel | null): string {
+  if (note === 'hot_key_present' && hotKeys && hotKeys.slots.length > 0) {
+    const slots = hotKeys.slots.join(', ');
+    return `${NOTES[note]} Hot slot${hotKeys.slots.length === 1 ? '' : 's'}: ${slots}.`;
+  }
   return NOTES[note];
 }
 

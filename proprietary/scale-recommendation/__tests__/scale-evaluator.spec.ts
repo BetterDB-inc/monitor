@@ -131,6 +131,46 @@ describe('evaluateScale', () => {
     expect(result.cpu.fired).toBe(false);
   });
 
+  const withSlotStats = (
+    samples: ClusterNodeLoadSample[],
+    pinned: Map<string, { share: number; slots: number[] }>,
+  ) =>
+    evaluateScale({
+      clusterId: 'c',
+      now: NOW,
+      settings: DEFAULT_SCALE_RECOMMENDATION_SETTINGS,
+      samples,
+      totals: [],
+      slotStats: { state: 'on', pinned },
+      slotMoves: NO_SLOT_MOVES,
+    });
+
+  it('keeps a recommendation when one hot slot hides it but the other primaries are over the line', () => {
+    // 72% each; the hot slot of n0 carries 15 points of it.
+    const result = withSlotStats(
+      window(120, () => ({ cpuBusy: 0.72, slotCpuUsecPerSec: 750_000 })),
+      new Map([['n0', { share: 0.2, slots: [42] }]]),
+    );
+    expect(result.state).toBe('recommended');
+    expect(result.keyLevel).toBeNull();
+    expect(result.hotKeys).toEqual({ nodeIds: ['n0'], slots: [42] });
+    expect(result.notes).toContain('hot_key_present');
+  });
+
+  it('is still key level when only the primary with the hot slot is over the line', () => {
+    const result = withSlotStats(
+      window(120, (node) =>
+        node === 0
+          ? { cpuBusy: 0.85, slotCpuUsecPerSec: 850_000 }
+          : { cpuBusy: 0.45, slotCpuUsecPerSec: 450_000 },
+      ),
+      new Map([['n0', { share: 0.5, slots: [42] }]]),
+    );
+    expect(result.state).toBe('key_level');
+    expect(result.keyLevel).toEqual({ nodeIds: ['n0'], slots: [42] });
+    expect(result.notes).not.toContain('hot_key_present');
+  });
+
   it('asks placement for a plan for the busiest primary only', () => {
     const asked: string[] = [];
     const result = evaluateScale({
@@ -697,5 +737,61 @@ describe('the clear clock and what may change a recommendation', () => {
     expect(
       holdScaleRecommendation(record, recommended({ currentShards: 4 }), NOW).updated,
     ).toBeNull();
+  });
+
+  describe('the shard count while open', () => {
+    const count = (record: ScaleRecommendation, shards: number, minutes: number) =>
+      advanceScaleRecommendation({
+        now: at(minutes),
+        evaluation: recommended({
+          state: 'ok',
+          targetShards: null,
+          currentShards: shards,
+          latestCompleteAt: at(minutes),
+          latestMinuteMeasured: false,
+        }),
+        open: record,
+        hold: false,
+        newId,
+      });
+
+    it('does not take a drained primary refilled on a replacement node for a shard added', () => {
+      let record = open({ currentShards: 4, highestShards: 4 });
+      record = count(record, 3, 1).updated as ScaleRecommendation;
+      expect(record).toMatchObject({ status: 'open', currentShards: 3, highestShards: 4 });
+      const back = count(record, 4, 2);
+      expect(back.events).toEqual([]);
+      expect(back.updated).toMatchObject({ status: 'open', currentShards: 4, highestShards: 4 });
+    });
+
+    it('marks acted on above the highest count seen, from that count', () => {
+      let record = open({ currentShards: 4, highestShards: 4 });
+      record = count(record, 3, 1).updated as ScaleRecommendation;
+      const grown = count(record, 5, 2);
+      expect(grown.updated?.actedOn).toMatchObject({ shardsBefore: 4, shardsAfter: 5 });
+      expect(grown.events.map((event) => event.kind)).toEqual(['acted_on']);
+      const plain = count(open({ currentShards: 4, highestShards: 4 }), 5, 1);
+      expect(plain.updated?.actedOn).toMatchObject({ shardsBefore: 4, shardsAfter: 5 });
+    });
+  });
+
+  it('judges a change inconclusive 7 days on, even when its after window was due and never judged', () => {
+    const acted = advanceScaleRecommendation({
+      now: NOW,
+      evaluation: recommended({ latestCompleteAt: NOW, currentShards: 4 }),
+      open: open({ currentShards: 3, highestShards: 3 }),
+      hold: false,
+      newId,
+    }).updated as ScaleRecommendation;
+    const same = recommended({ currentShards: 4, topology: acted.actedOn?.topology });
+    const due = followActedOn(acted, same, 120, NOW + 4 * HOUR);
+    expect(due.due).not.toBeNull();
+    expect(due.record.actedOn?.verdict).toBe('pending');
+    const late = followActedOn(acted, same, 120, NOW + SCALE_JUDGE_DEADLINE_MS);
+    expect(late.due).toBeNull();
+    expect(late.record.actedOn).toMatchObject({
+      verdict: 'inconclusive',
+      detail: 'The load after the change could not be measured within 7 days.',
+    });
   });
 });

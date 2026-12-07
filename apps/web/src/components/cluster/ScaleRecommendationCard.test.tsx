@@ -108,6 +108,7 @@ const record: ScaleRecommendation = {
   quietCountedAt: null,
   revision: 0,
   highestTarget: 5,
+  highestShards: 3,
   closedAt: null,
   currentShards: 3,
   targetShards: 5,
@@ -195,6 +196,28 @@ describe('ScaleRecommendationCard', () => {
       'href',
       '/cache-simulator',
     );
+  });
+
+  it('names the hot slots found next to a recommendation that stands', async () => {
+    get.mockResolvedValue(
+      proView({
+        recommendation: {
+          ...record,
+          evidence: {
+            ...record.evidence,
+            notes: ['hot_key_present'],
+            hotKeys: { nodeIds: ['n1'], slots: [42] },
+          },
+        },
+      }),
+    );
+    history.mockResolvedValue([]);
+    renderCard();
+    expect(
+      await screen.findByText(
+        'A hot key or hash tag was also found. The other primaries are over the line without it, so the recommendation stands. Hot slot: 42.',
+      ),
+    ).toBeInTheDocument();
   });
 
   it('snoozes for 30 days with a note', async () => {
@@ -313,6 +336,7 @@ describe('ScaleRecommendationCard', () => {
     targetShards: 4,
     uncappedTarget: 4,
     highestTarget: 4,
+    highestShards: 5,
     rules: ['cpu', 'memory'],
     evidence: { ...record.evidence, scaleIn },
   };

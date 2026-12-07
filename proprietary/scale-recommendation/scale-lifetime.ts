@@ -102,6 +102,7 @@ function evidenceOf(evaluation: ScaleEvaluation): ScaleEvidence {
     primaries: evaluation.primaries,
     context: evaluation.context,
     slotStats: evaluation.slotStats,
+    hotKeys: evaluation.hotKeys ?? null,
     scaleIn: evaluation.scaleIn,
   };
 }
@@ -126,6 +127,7 @@ function opened(
     quietCountedAt: null,
     revision: 0,
     highestTarget: target,
+    highestShards: evaluation.currentShards,
     closedAt: null,
     currentShards: evaluation.currentShards,
     targetShards: target,
@@ -282,13 +284,19 @@ function shardCountStep(
   // An observation taken before the record was last written, by another monitor or a
   // later tick, is older than the shard count the record holds.
   const readable = evaluation.state !== 'not_supported' && shards > 0 && now >= record.updatedAt;
-  if (readable && further(record.direction, shards, record.currentShards)) {
+  // Acted on only past the extreme count seen while open. For scale out that is the
+  // highest count, so a primary drained to no slots and refilled on a replacement node
+  // is not a shard added. For scale in it is the lowest, so a primary that appears
+  // briefly and then leaves is not a shard removed.
+  if (readable && further(record.direction, shards, record.highestShards)) {
+    const before = record.highestShards;
     record.status = 'acted_on';
     record.closedAt = now;
     record.updatedAt = now;
+    record.highestShards = shards;
     record.actedOn = {
       at: now,
-      shardsBefore: record.currentShards,
+      shardsBefore: before,
       shardsAfter: shards,
       // The load the recommendation was made on, not a window the change may have
       // already reached into.
@@ -414,22 +422,24 @@ export function followActedOn(
     record.updatedAt = Math.max(record.updatedAt, now);
     changed = true;
   }
-  const from = follow.stableSince + SCALE_SETTLE_MS;
-  const to = from + windowMinutes * 60_000;
-  if (now >= to) return { record, changed, due: { from, to } };
+  // The deadline comes first: a window that is due but never judged (a primary that
+  // stays down) must not keep the verdict pending.
   if (now - follow.at >= SCALE_JUDGE_DEADLINE_MS) {
     return {
       record: verdictOf(
         record,
         'inconclusive',
         null,
-        'The shard count or slot ownership kept changing, so the load after the change could not be measured.',
+        'The load after the change could not be measured within 7 days.',
         now,
       ),
       changed: true,
       due: null,
     };
   }
+  const from = follow.stableSince + SCALE_SETTLE_MS;
+  const to = from + windowMinutes * 60_000;
+  if (now >= to) return { record, changed, due: { from, to } };
   return { record, changed, due: null };
 }
 
