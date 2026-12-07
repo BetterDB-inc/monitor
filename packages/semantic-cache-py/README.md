@@ -151,6 +151,13 @@ report = await cache.entry_analytics(EntryAnalyticsOptions(top_n=10, cold_after_
 Cost saved is independent of usage tracking. A hit still reads `cost_micros`
 from the entry and adds it to the `cost_saved_micros` stat.
 
+**Performance note:** with usage tracking on (the default), a hit is no
+longer a pure read, even without `default_ttl`: each hit writes the indexed
+`hit_count` and `last_accessed_at` hash fields in the background, and Valkey
+Search re-indexes the entry on every write. Prefer
+`UsageTrackingOptions(enabled=False)` on read replicas, or on hot caches
+where hit analytics are not needed and the write cost matters.
+
 `initialize()` does not drop an existing index. Indexes created by this
 version include `hit_count` and `last_accessed_at`. An older index is left as
 it is (no `FT.DROPINDEX`), and analytics samples it with `SCAN` until you

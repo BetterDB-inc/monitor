@@ -456,13 +456,15 @@ async def test_replica_and_permission_errors_hint_opt_out(error_type: type[Excep
 async def test_live_valkey_reloads_usage_script_and_refreshes_ttl():
     """Hit counts survive SCRIPT FLUSH, and default_ttl is applied by the reloaded script.
 
-    Uses BETTERDB_TEST_VALKEY_PORT by default. VALKEY_URL is honoured only when
-    BETTERDB_ALLOW_VALKEY_URL=1 (CI sets both to the disposable service). The test runs SCRIPT FLUSH.
+    Uses BETTERDB_TEST_VALKEY_PORT when set (explicit port takes precedence).
+    Otherwise VALKEY_URL is honoured only when BETTERDB_ALLOW_VALKEY_URL=1
+    (CI exports VALKEY_URL=redis://localhost:6379 plus the allow flag to its
+    disposable service, and never sets the port variable). The test runs SCRIPT FLUSH.
     """
     port = os.environ.get("BETTERDB_TEST_VALKEY_PORT")
     valkey_url = (
         os.environ.get("VALKEY_URL")
-        if os.environ.get("BETTERDB_ALLOW_VALKEY_URL") == "1"
+        if not port and os.environ.get("BETTERDB_ALLOW_VALKEY_URL") == "1"
         else None
     )
     if not valkey_url and not port:
@@ -473,11 +475,11 @@ async def test_live_valkey_reloads_usage_script_and_refreshes_ttl():
 
     import valkey.asyncio as valkey
 
-    if valkey_url:
-        client = valkey.from_url(valkey_url)
-    else:
+    if port:
         host = os.environ.get("BETTERDB_TEST_VALKEY_HOST", "127.0.0.1")
         client = valkey.Valkey(host=host, port=int(port))
+    else:
+        client = valkey.from_url(valkey_url)
     try:
         await client.ping()
     except Exception as exc:
@@ -528,6 +530,38 @@ async def test_drain_usage_writes_cancels_stalled_tasks_on_timeout():
 
 
 @pytest.mark.asyncio
+async def test_drain_usage_writes_waits_for_tasks_added_while_draining():
+    cache, _ = _make_analytics_cache()
+    await cache.initialize()
+
+    completed: list[bool] = []
+
+    async def _first_write() -> None:
+        await asyncio.sleep(0.1)
+
+    async def _late_arrival() -> None:
+        await asyncio.sleep(0.03)
+
+        async def _late_write() -> None:
+            await asyncio.sleep(0.15)
+            completed.append(True)
+
+        task = asyncio.create_task(_late_write())
+        cache._pending_usage_writes.add(task)
+        task.add_done_callback(cache._pending_usage_writes.discard)
+
+    first = asyncio.create_task(_first_write())
+    cache._pending_usage_writes.add(first)
+    first.add_done_callback(cache._pending_usage_writes.discard)
+    asyncio.create_task(_late_arrival())
+
+    await cache._drain_usage_writes(timeout_s=2.0)
+
+    assert completed == [True]
+    assert len(cache._pending_usage_writes) == 0
+
+
+@pytest.mark.asyncio
 async def test_record_entry_usage_batch_drops_when_backlog_at_cap():
     cache, client = _make_analytics_cache()
     await cache.initialize()
@@ -548,6 +582,33 @@ async def test_record_entry_usage_batch_drops_when_backlog_at_cap():
     finally:
         for t in list(cache._pending_usage_writes):
             t.cancel()
+        cache._pending_usage_writes.clear()
+
+
+@pytest.mark.asyncio
+async def test_record_entry_usage_batch_warns_once_per_backlog_episode():
+    cache, _client = _make_analytics_cache()
+    await cache.initialize()
+    cache._logger = MagicMock()
+
+    dummies = [asyncio.create_task(asyncio.sleep(60)) for _ in range(MAX_PENDING_USAGE_WRITES)]
+    try:
+        cache._pending_usage_writes.update(dummies)
+
+        await cache._record_entry_usage_batch(["test_analytics:entry:k1"])
+        await cache._record_entry_usage_batch(["test_analytics:entry:k2"])
+        assert cache._logger.warning.call_count == 1
+
+        # Clearing a slot accepts a write and ends the episode; refilling warns again.
+        cache._pending_usage_writes.discard(dummies[0])
+        dummies[0].cancel()
+        await cache._record_entry_usage_batch(["test_analytics:entry:k3"])
+        await cache._record_entry_usage_batch(["test_analytics:entry:k4"])
+        assert cache._logger.warning.call_count == 2
+    finally:
+        for t in list(cache._pending_usage_writes):
+            t.cancel()
+        await asyncio.gather(*list(cache._pending_usage_writes), return_exceptions=True)
         cache._pending_usage_writes.clear()
 
 
@@ -616,3 +677,41 @@ async def test_scan_fallback_escapes_name_bounds_failed_reads_and_warns():
     assert f"skipped {ENTRY_ANALYTICS_LIMIT} key(s) due to HMGET errors" in (
         cache._logger.warning.call_args.args[0]
     )
+
+
+@pytest.mark.asyncio
+async def test_scan_fallback_skips_all_none_and_duplicate_keys():
+    cache, client = _make_analytics_cache(has_usage_fields=False)
+    await cache.initialize()
+
+    client.scan = AsyncMock(
+        side_effect=[
+            (
+                0,
+                [
+                    b"test_analytics:entry:1",
+                    b"test_analytics:entry:gone",
+                    b"test_analytics:entry:1",
+                ],
+            )
+        ]
+    )
+
+    recent_ms = int(time.time() * 1000)
+    pipe = client.pipeline()
+    pipe.execute = AsyncMock(
+        return_value=[
+            [b"2", str(recent_ms).encode(), b"1000", b"cat1", b"model1"],
+            # Deleted between SCAN and HMGET: every field is None.
+            [None, None, None, None, None],
+            # Duplicate of entry:1 from SCAN; must not be counted twice.
+            [b"9", str(recent_ms).encode(), b"1000", b"cat1", b"model1"],
+        ]
+    )
+
+    result = await cache.entry_analytics(EntryAnalyticsOptions(top_n=5))
+
+    assert result.total_entries == 1
+    assert result.never_hit_count == 0
+    assert result.hit_at_least_once_count == 1
+    assert result.top_entries[0].hit_count == 2

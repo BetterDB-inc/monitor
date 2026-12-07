@@ -170,6 +170,7 @@ class SemanticCache:
         self._usage_tracking_enabled = options.usage_tracking.enabled
         self._logger = options.logger or logging.getLogger("betterdb_semantic_cache")
         self._pending_usage_writes: set[asyncio.Task[None]] = set()
+        self._usage_write_backlog_warned = False
 
         # Analytics
         self._analytics_opts: AnalyticsOptions = options.analytics
@@ -1614,11 +1615,15 @@ class SemanticCache:
             return
 
         if len(self._pending_usage_writes) >= MAX_PENDING_USAGE_WRITES:
-            self._log_warning(
-                f"@betterdb/semantic-cache '{self._name}': pending usage writes reached "
-                f"{MAX_PENDING_USAGE_WRITES}; skipping usage write for {len(matched_keys)} key(s)"
-            )
+            if not self._usage_write_backlog_warned:
+                self._usage_write_backlog_warned = True
+                self._log_warning(
+                    f"@betterdb/semantic-cache '{self._name}': pending usage writes reached "
+                    f"{MAX_PENDING_USAGE_WRITES}; skipping usage write for {len(matched_keys)} key(s)"
+                )
             return
+
+        self._usage_write_backlog_warned = False
 
         async def _run() -> None:
             try:
@@ -1634,14 +1639,31 @@ class SemanticCache:
         """Wait for every in-flight usage write started by a hit.
 
         Called by shutdown(); tests use it to observe fire-and-forget writes
-        deterministically.
+        deterministically. Loops within the overall timeout so writes started
+        while draining are waited on too. On timeout, cancels the remaining
+        tasks and awaits their cancellation so none outlive this call.
         """
-        pending = list(self._pending_usage_writes)
-        if not pending:
+        if not self._pending_usage_writes:
             return
-        _, still_pending = await asyncio.wait(pending, timeout=timeout_s)
-        for task in still_pending:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_s
+        while True:
+            pending = [t for t in self._pending_usage_writes if not t.done()]
+            # Prune finished tasks whose done callbacks have not run yet.
+            self._pending_usage_writes.intersection_update(pending)
+            if not pending:
+                return
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            await asyncio.wait(pending, timeout=remaining)
+
+        leftover = [t for t in self._pending_usage_writes if not t.done()]
+        for task in leftover:
             task.cancel()
+        if leftover:
+            await asyncio.gather(*leftover, return_exceptions=True)
+        for task in leftover:
             self._pending_usage_writes.discard(task)
 
     async def _track_entry_usage(self, matched_keys: list[str]) -> None:
@@ -1914,6 +1936,7 @@ class SemanticCache:
         limit_reached = False
         keys_examined = 0
         failed_reads = 0
+        seen_keys: set[str] = set()
 
         async def _on_keys(keys: list[str], node_client: Any) -> bool | None:
             nonlocal limit_reached, keys_examined, failed_reads
@@ -1932,9 +1955,15 @@ class SemanticCache:
             results = await pipe.execute(raise_on_error=False)
 
             for i, key in enumerate(batch):
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
                 values = results[i] if results and i < len(results) else None
                 if isinstance(values, Exception) or not values:
                     failed_reads += 1
+                    continue
+                if all(v is None for v in values):
+                    # Key deleted between SCAN and HMGET: HMGET returns all None.
                     continue
                 fields: dict[str, str] = {}
                 for j, f in enumerate(needed_fields):
