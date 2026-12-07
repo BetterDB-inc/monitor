@@ -36,12 +36,20 @@ export function readPlacementPrimaryFacts(
   nodes: readonly DiscoveredNode[],
   reader: PlacementPrimaryReader,
 ): Promise<PlacementPrimaryRead[]> {
-  // A healthy primary with no slots can still receive a move, so its modules
-  // are read too. A replica cannot, and neither can a primary that is down.
-  const primaries = nodes.filter(
-    (node) => node.role === 'master' && (node.slots.length > 0 || node.state === 'healthy'),
-  );
+  // Every primary is part of the cluster the refusal topology is compared
+  // to. A health change must not drop one from that list. A zero-slot primary
+  // is read only while it is healthy: it can receive a move, and a down one
+  // cannot. A replica cannot receive a move.
+  const primaries = nodes.filter((node) => node.role === 'master');
   return mapWithLimit(primaries, PLACEMENT_READ_CONCURRENCY, async (node) => {
+    if (node.slots.length === 0 && node.state !== 'healthy') {
+      return {
+        address: node.address,
+        server: null,
+        migrateSlotsCommand: null,
+        ownsNoSlots: true,
+      };
+    }
     if (node.slots.length === 0) {
       const blockingModules = await reader
         .modules(node.id)

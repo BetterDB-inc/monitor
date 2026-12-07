@@ -1020,17 +1020,23 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     if (result.status !== 'refused' || !result.serverReply) return;
     const module = moduleRefusalOf(result.message);
     if (module) {
-      // The primaries this refusal was decided against. A later read keeps it
-      // only while they are still the cluster. A failed read leaves no
-      // topology, and a later one must not fill that in.
-      let topology: string | null = null;
+      // Publish before the topology read. A status read that finishes while
+      // that read is in flight must already see the refusal, and must not
+      // cache a verdict from before it. The topology is filled in afterwards
+      // only while this same refusal still owns the entry.
+      const entry: { module: string; topology: string | null } = { module, topology: null };
+      this.moduleRefused.set(seedId, entry);
+      this.supportCache.delete(seedId);
+      this.supportReads.delete(seedId);
       try {
         const primaries = await this.anomaly.readPlacementPrimaries(seedId);
-        if (primaries && primaries.length > 0) topology = topologyOf(primaries);
+        if (this.moduleRefused.get(seedId) === entry && primaries && primaries.length > 0) {
+          entry.topology = topologyOf(primaries);
+        }
       } catch {
-        topology = null;
+        // A failed read leaves no topology, and a later one must not fill that in.
       }
-      this.moduleRefused.set(seedId, { module, topology });
+      return;
     } else if (isAclRefusal(result.message)) {
       this.aclDenied.set(seedId, null);
     } else {

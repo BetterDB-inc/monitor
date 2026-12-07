@@ -52,6 +52,12 @@ describe('readPlacementPrimaryFacts', () => {
         modulesBlockingMigration: ['ldap'],
         ownsNoSlots: true,
       },
+      {
+        address: 'd:7000',
+        server: null,
+        migrateSlotsCommand: null,
+        ownsNoSlots: true,
+      },
     ]);
     expect(info).toHaveBeenCalledTimes(1);
     expect(info).toHaveBeenCalledWith('a');

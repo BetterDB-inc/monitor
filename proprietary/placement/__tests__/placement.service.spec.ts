@@ -2883,6 +2883,35 @@ describe('PlacementService', () => {
       }
     });
 
+    it('records a module refusal before it reads which primaries it belongs to', async () => {
+      const { service, storage, anomaly, runner } = await setup();
+      await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+      let releaseTopology: (value: PlacementPrimaryRead[]) => void = () => undefined;
+      runner.run.mockImplementationOnce(async () => {
+        anomaly.readPlacementPrimaries.mockReturnValueOnce(
+          new Promise<PlacementPrimaryRead[]>((resolve) => {
+            releaseTopology = resolve;
+          }),
+        );
+        return { status: 'refused', message: moduleRefusal, serverReply: true };
+      });
+
+      const run = service.runRebalance('seed', 'a', moves, actor);
+      for (let i = 0; i < 50 && anomaly.readPlacementPrimaries.mock.calls.length < 1; i += 1) {
+        await settled();
+      }
+      // The topology read is in flight and the refusal is already recorded.
+      expect(anomaly.readPlacementPrimaries).toHaveBeenCalledTimes(1);
+      expect((await service.getStatus('seed')).support.modes.approve.blockedBy).toBe(
+        'module_unsupported',
+      );
+      releaseTopology(primaries());
+      await run;
+      expect((await service.getStatus('seed')).support.modes.approve.blockedBy).toBe(
+        'module_unsupported',
+      );
+    });
+
     it('keeps a refused module when a status read started before the refusal returns clean', async () => {
       const { service, storage, anomaly, runner } = await setup();
       await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
