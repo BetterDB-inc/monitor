@@ -283,6 +283,41 @@ describe('judgePlacementSupport', () => {
     });
   });
 
+  it('checks the modules of a primary that owns no slots, and not its server', () => {
+    const loaded = facts({
+      primaries: [
+        { address: 'a:1', server: valkey9, migrateSlotsCommand: true, modulesBlockingMigration: [] },
+        {
+          address: 'b:2',
+          server: null,
+          migrateSlotsCommand: null,
+          modulesBlockingMigration: ['ldap'],
+          ownsNoSlots: true,
+        },
+      ],
+    });
+    expect(judgePlacementSupport(loaded).issues).toEqual([
+      {
+        reason: 'module_unsupported',
+        detail:
+          'CLUSTER MIGRATESLOTS refuses while a module that does not declare atomic slot migration support is loaded: b:2 loads ldap.',
+      },
+    ]);
+    const clear = facts({
+      primaries: [
+        { address: 'a:1', server: valkey9, migrateSlotsCommand: true, modulesBlockingMigration: [] },
+        {
+          address: 'b:2',
+          server: null,
+          migrateSlotsCommand: null,
+          modulesBlockingMigration: [],
+          ownsNoSlots: true,
+        },
+      ],
+    });
+    expect(judgePlacementSupport(clear).issues).toEqual([]);
+  });
+
   it('blocks Approve and Auto on a loaded module that cannot migrate slots, naming it per primary', () => {
     const f = facts({
       primaries: [

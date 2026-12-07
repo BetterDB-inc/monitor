@@ -18,6 +18,10 @@ export interface PlacementPrimaryFacts {
   server: ShardServer | null;
   migrateSlotsCommand: boolean | null;
   modulesBlockingMigration?: string[] | null;
+  // A healthy primary that owns no slots. It can still be a move target, so
+  // its modules are checked. Its server and CLUSTER MIGRATESLOTS are not:
+  // those are read on the primaries that own slots.
+  ownsNoSlots?: boolean;
 }
 
 export interface PlacementSupportFacts {
@@ -119,18 +123,25 @@ export interface PlacementPrimaryRead extends PlacementPrimaryFacts {
 
 const listed = (addresses: readonly string[]) => addresses.join(', ');
 
+function versionedPrimaries(
+  primaries: readonly PlacementPrimaryFacts[] | null,
+): readonly PlacementPrimaryFacts[] | null {
+  return primaries?.filter((primary) => primary.ownsNoSlots !== true) ?? null;
+}
+
 function serverIssue(primaries: readonly PlacementPrimaryFacts[] | null): PlacementSupportIssue | null {
-  if (primaries === null || primaries.length === 0) {
+  const checked = versionedPrimaries(primaries);
+  if (checked === null || checked.length === 0) {
     return {
       reason: 'server_version',
       detail: 'The server versions of the primaries could not be read.',
       unread: true,
     };
   }
-  const unread = primaries.filter((primary) => primary.server === null);
+  const unread = checked.filter((primary) => primary.server === null);
   if (unread.length > 0) {
     const unreadDetail = `The server version could not be read on ${listed(unread.map((p) => p.address))}.`;
-    const old = primaries.filter(
+    const old = checked.filter(
       (primary) =>
         primary.server !== null &&
         (primary.server.dbType !== 'valkey' || atomicMigration(primary.server) !== true),
@@ -141,7 +152,7 @@ function serverIssue(primaries: readonly PlacementPrimaryFacts[] | null): Placem
       detail: `${behindDetail(old)} ${unreadDetail}`,
     };
   }
-  const servers = primaries.map((primary) => primary.server as ShardServer);
+  const servers = checked.map((primary) => primary.server as ShardServer);
   const atomic = servers.map((server) => atomicMigration(server));
   const allRedis = servers.every((server) => server.dbType === 'redis');
   if (allRedis && atomic.every((able) => able === true)) {
@@ -150,7 +161,7 @@ function serverIssue(primaries: readonly PlacementPrimaryFacts[] | null): Placem
       detail: 'Redis 8.4+ slot migration is shown as commands to copy; BetterDB does not run it.',
     };
   }
-  const behind = primaries.filter(
+  const behind = checked.filter(
     (primary, index) => primary.server?.dbType !== 'valkey' || atomic[index] !== true,
   );
   if (behind.length > 0) {
@@ -166,8 +177,9 @@ function behindDetail(behind: readonly PlacementPrimaryFacts[]): string {
 }
 
 function commandIssue(primaries: readonly PlacementPrimaryFacts[] | null): PlacementSupportIssue | null {
-  if (primaries === null) return null;
-  const missing = primaries.filter((primary) => primary.migrateSlotsCommand !== true);
+  const checked = versionedPrimaries(primaries);
+  if (checked === null) return null;
+  const missing = checked.filter((primary) => primary.migrateSlotsCommand !== true);
   if (missing.length === 0) return null;
   return {
     reason: 'command_unavailable',

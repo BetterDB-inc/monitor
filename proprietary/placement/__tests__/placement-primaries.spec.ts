@@ -1,13 +1,18 @@
 import type { DiscoveredNode } from '@app/cluster/cluster-discovery.service';
 import { readPlacementPrimaryFacts } from '../placement-primaries';
 
-const node = (id: string, role: DiscoveredNode['role'], slots: number[][]): DiscoveredNode => ({
+const node = (
+  id: string,
+  role: DiscoveredNode['role'],
+  slots: number[][],
+  state: DiscoveredNode['state'] = 'healthy',
+): DiscoveredNode => ({
   id,
   address: `${id}:7000`,
   role,
   slots,
   configEpoch: 1,
-  state: 'connected' as DiscoveredNode['state'],
+  state,
   flags: [],
 });
 
@@ -17,13 +22,18 @@ const modulesInfo =
   '# Modules\r\nmodule:name=ldap,ver=1,api=1,filters=0,usedby=[],using=[],options=[]\r\n';
 
 describe('readPlacementPrimaryFacts', () => {
-  it('reads every primary that owns slots, and no replica', async () => {
+  it('reads every primary that owns slots, and the modules of a healthy primary that owns none', async () => {
     const info = jest.fn(async () => valkeyInfo);
     const migrateSlotsInfo = jest.fn(async () => listedReply);
     const modules = jest.fn(async () => modulesInfo);
 
     const facts = await readPlacementPrimaryFacts(
-      [node('a', 'master', [[0, 100]]), node('b', 'master', []), node('c', 'replica', [[0, 100]])],
+      [
+        node('a', 'master', [[0, 100]]),
+        node('b', 'master', []),
+        node('c', 'replica', [[0, 100]]),
+        node('d', 'master', [], 'suspect'),
+      ],
       { info, migrateSlotsInfo, modules },
     );
 
@@ -35,10 +45,21 @@ describe('readPlacementPrimaryFacts', () => {
         modulesBlockingMigration: ['ldap'],
         serverInfo: valkeyInfo.server,
       },
+      {
+        address: 'b:7000',
+        server: null,
+        migrateSlotsCommand: null,
+        modulesBlockingMigration: ['ldap'],
+        ownsNoSlots: true,
+      },
     ]);
+    expect(info).toHaveBeenCalledTimes(1);
     expect(info).toHaveBeenCalledWith('a');
+    expect(migrateSlotsInfo).toHaveBeenCalledTimes(1);
     expect(migrateSlotsInfo).toHaveBeenCalledWith('a');
-    expect(modules).toHaveBeenCalledWith('a');
+    expect(modules).toHaveBeenCalledTimes(2);
+    expect(modules).toHaveBeenNthCalledWith(1, 'a');
+    expect(modules).toHaveBeenNthCalledWith(2, 'b');
   });
 
   it('sends INFO, COMMAND INFO and INFO modules to a primary at the same time', async () => {

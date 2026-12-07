@@ -36,8 +36,24 @@ export function readPlacementPrimaryFacts(
   nodes: readonly DiscoveredNode[],
   reader: PlacementPrimaryReader,
 ): Promise<PlacementPrimaryRead[]> {
-  const primaries = nodes.filter((node) => node.role === 'master' && node.slots.length > 0);
+  // A healthy primary with no slots can still receive a move, so its modules
+  // are read too. A replica cannot, and neither can a primary that is down.
+  const primaries = nodes.filter(
+    (node) => node.role === 'master' && (node.slots.length > 0 || node.state === 'healthy'),
+  );
   return mapWithLimit(primaries, PLACEMENT_READ_CONCURRENCY, async (node) => {
+    if (node.slots.length === 0) {
+      const blockingModules = await reader
+        .modules(node.id)
+        .then(modulesBlockingMigration, () => null);
+      return {
+        address: node.address,
+        server: null,
+        migrateSlotsCommand: null,
+        modulesBlockingMigration: blockingModules,
+        ownsNoSlots: true,
+      };
+    }
     const [info, migrateSlotsCommand, blockingModules] = await Promise.all([
       reader.info(node.id),
       reader.migrateSlotsInfo(node.id).then(migrateSlotsListed, () => null),
