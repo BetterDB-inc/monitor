@@ -46,6 +46,7 @@ start when any of them differs.
 | B8 | ElastiCache host name; the provider override | `provider_managed`; Approve and Auto refused, Recommend available |
 | B8 | Self-hosted EC2 host with Amazon Linux in the OS field | Supported; the OS field is never a managed signal |
 | B8 | `NOPERM` on a slot move; a renamed command; Valkey 8.1 | `acl`, `command_unavailable`, `server_version`; Approve and Auto refused |
+| B8 | A primary loads a module without atomic slot migration support in `INFO modules`; a slot move refused naming a module while `INFO modules` cannot be read | `module_unsupported`; Approve and Auto refused, Recommend available |
 | B8 | `METRICS_SLOT_STATS_TOP_N=0` | `slot_stats_off`; only Observe |
 | B8 | `STORAGE_TYPE=memory` | `memory_storage`; Approve and Auto refused, Recommend clean |
 

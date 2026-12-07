@@ -74,6 +74,7 @@ export const ACTION_IGNORED_MESSAGE = 'Rejected, and not proposed again on this 
 const PLACEMENT_REASON_MAP: Partial<Record<PlacementSupportReason, ActionSupportReason>> = {
   per_node_connections: 'not_cluster',
   slot_stats_off: 'command_unavailable',
+  module_unsupported: 'command_unavailable',
   not_dialed: 'agent_connection',
   copy_only: 'server_version',
 };

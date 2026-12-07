@@ -179,6 +179,7 @@ export type PlacementSupportReason =
   | 'server_version'
   | 'copy_only'
   | 'command_unavailable'
+  | 'module_unsupported'
   | 'acl'
   | 'flag_off'
   | 'memory_storage'

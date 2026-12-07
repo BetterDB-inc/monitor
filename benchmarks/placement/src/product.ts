@@ -95,6 +95,8 @@ export {
   judgePlacementSupport,
   managedPlacementProvider,
   migrateSlotsListed,
+  moduleRefusalOf,
+  modulesBlockingMigration,
 } from '../../../proprietary/placement/placement-support';
 
 const repoRoot = join(__dirname, '..', '..', '..');
