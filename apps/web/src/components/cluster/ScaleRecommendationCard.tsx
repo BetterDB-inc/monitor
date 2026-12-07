@@ -146,7 +146,9 @@ function PrimariesTable({ evaluation }: { evaluation: ScaleEvaluation }) {
             <TableCell>
               {primary.maxmemory > 0
                 ? `${percent(primary.memoryShare)} of ${formatBytes(primary.maxmemory)}`
-                : `${formatBytes(primary.usedMemory)}, no limit`}
+                : primary.usedMemory === null
+                  ? 'could not be read, no limit'
+                  : `${formatBytes(primary.usedMemory)}, no limit`}
             </TableCell>
             <TableCell>{primary.maxmemoryPolicy}</TableCell>
           </TableRow>

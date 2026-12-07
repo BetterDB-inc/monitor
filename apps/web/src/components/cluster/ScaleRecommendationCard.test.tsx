@@ -198,6 +198,24 @@ describe('ScaleRecommendationCard', () => {
     );
   });
 
+  it('says a primary with no limit whose memory could not be read is unreadable', async () => {
+    get.mockResolvedValue(
+      proView({
+        evaluation: {
+          ...evaluation,
+          primaries: [
+            { ...evaluation.primaries[0], usedMemory: null, maxmemory: 0, memoryShare: null },
+          ],
+        },
+      }),
+    );
+    history.mockResolvedValue([]);
+    renderCard();
+    expect(await screen.findByRole('table', { name: 'Primaries' })).toHaveTextContent(
+      'could not be read, no limit',
+    );
+  });
+
   it('names the hot slots found next to a recommendation that stands', async () => {
     get.mockResolvedValue(
       proView({
