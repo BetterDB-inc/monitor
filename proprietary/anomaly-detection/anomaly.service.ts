@@ -8655,6 +8655,14 @@ export class AnomalyService
     const { ctx, timestamp, round, store, open, confirmed, metricType, buildEvent, contextOf } = params;
     const eventIds = this.connectionClaims(store.eventIds, ctx.connectionId, () => new Map<string, string>());
     await this.closeTopologyEventsNow(store, ctx.connectionId, params.superseded);
+    const roleOnlySignatures = new Set(
+      [...eventIds]
+        .filter(([, eventId]) => {
+          const kinds = this.topologyDivergenceEventKinds.get(eventId);
+          return kinds?.size === 1 && kinds.has('role');
+        })
+        .map(([signature]) => signature),
+    );
     const kept = settleOpenDivergences({
       open,
       openSignatures: [...eventIds.keys()],
@@ -8663,6 +8671,7 @@ export class AnomalyService
       comparable: round.status === 'ok',
       at: round.at,
       minRounds: this.topologyDivergenceSettings.minRounds,
+      roleOnlySignatures,
     });
     await this.applyTopologyPersistenceGate({
       ctx,
@@ -8750,7 +8759,9 @@ export class AnomalyService
         // have their kinds restored (see adoptTopologyDivergenceEvents) so this still holds.
         const roleConfirmed =
           raisedKinds !== undefined && !raisedKinds.has('role') && group.disagreements.some((d) => d.kind === 'role');
-        return (!!raised && outranksSeverity(divergenceSeverity(group), raised)) || roleConfirmed;
+        const replace = (!!raised && outranksSeverity(divergenceSeverity(group), raised)) || roleConfirmed;
+        if (replace && raised) this.topologyDivergenceSeverityFloor.set(group.signature, raised);
+        return replace;
       })
       .map((group) => group.signature);
   }
@@ -9025,10 +9036,17 @@ export class AnomalyService
       this.topologyDivergenceEventSeverity.set(event.id, event.severity as AnomalySeverity);
       this.topologyDivergenceEventAt.set(event.id, event.timestamp);
       if (store === this.topologyEventStores.divergence) {
-        // Kinds are not persisted, but the message names every kind the event was raised with
-        // (divergenceMessage lists "the role of ..." for a role finding). Restoring them lets a
-        // confirmed role finding still replace an event that was raised without it after a restart.
-        this.topologyDivergenceEventKinds.set(event.id, new Set(event.message.includes('the role of') ? ['role'] : []));
+        // Kinds are not persisted, but the message names every kind the event was raised with.
+        // Restoring them lets a confirmed role finding replace an event raised without it, and
+        // preserves role-only recovery rounds after a restart.
+        const restored = new Set<string>();
+        const msg = event.message ?? '';
+        if (msg.includes('the failure state of')) restored.add('failure_flags');
+        if (msg.includes('is a member') || msg.includes('the membership of')) restored.add('membership');
+        if (msg.includes('the owner of slots')) restored.add('slot_owner');
+        if (msg.includes('the role of')) restored.add('role');
+        if (msg.includes('the config epoch of')) restored.add('config_epoch');
+        this.topologyDivergenceEventKinds.set(event.id, restored);
       }
     }
     if (eventIds.size > 0) store.eventIds.set(connectionId, eventIds);

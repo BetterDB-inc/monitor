@@ -60,7 +60,7 @@ describe('classifyClusterNodes', () => {
     ];
 
     const result = classifyClusterNodes(nodes);
-    expect(result.primaries.map((n) => n.id)).toEqual(['p1', 'p2']);
+    expect(result.primaries).toEqual([]);
     expect(result.emptyPrimaries.map((n) => n.id)).toEqual(['p3']);
   });
 });

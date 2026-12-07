@@ -35,6 +35,7 @@ export function TopologyDivergenceBanner({
         return (
           <Alert
             key={line.id}
+            role={isCritical ? 'alert' : 'status'}
             variant={isCritical ? 'destructive' : 'default'}
             className={
               isCritical ? 'border-destructive' : 'border-yellow-500 text-yellow-500'

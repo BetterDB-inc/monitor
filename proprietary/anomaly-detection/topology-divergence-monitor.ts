@@ -248,6 +248,9 @@ export class TopologyDivergenceMonitor {
         ...Object.keys(entry.gapStreaks ?? {}),
       ]),
     );
+    const trackedSubjects = tracked
+      .filter((entry) => entry.kind === 'config_epoch' || entry.kind === 'role')
+      .flatMap((entry) => entry.subjectIds);
     const selection = selectObservers({
       nodes: input.nodes,
       anchorId: self.id,
@@ -255,7 +258,7 @@ export class TopologyDivergenceMonitor {
       previous: state.sampled,
       unanswered: state.unanswered,
       frozen,
-      accused: state.accused.filter((id) => !this.backingOff(state, id, at)),
+      accused: [...new Set([...state.accused, ...trackedSubjects])].filter((id) => !this.backingOff(state, id, at)),
       nodesPerZone: input.nodesPerZone,
       randomNodes: input.randomNodes,
       maxObservers: TOPOLOGY_DIVERGENCE_MAX_OBSERVERS,

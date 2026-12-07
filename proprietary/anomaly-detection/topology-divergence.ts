@@ -195,12 +195,6 @@ function vote(votes: Map<string, string[]>, value: string, observerId: string): 
   else votes.set(value, [observerId]);
 }
 
-function roleOf(node: ClusterNode): 'master' | 'replica' | null {
-  if (node.flags.includes('master')) return 'master';
-  if (node.flags.includes('slave') || node.flags.includes('replica')) return 'replica';
-  return null;
-}
-
 function* perNodeDisagreements(indexes: ViewIndex[]): Steps<TopologyDisagreement[]> {
   const subjects = sortedUnique(indexes.flatMap((index) => [...index.known.keys()]));
   const found: TopologyDisagreement[] = [];
@@ -788,6 +782,7 @@ export function settleOpenDivergences<G extends { signature: string } = Divergen
   comparable: boolean;
   at: number;
   minRounds: number;
+  roleOnlySignatures?: ReadonlySet<string>;
 }): Set<string> {
   const { open, at } = input;
   const signatures = new Set(input.openSignatures);
@@ -819,8 +814,8 @@ export function settleOpenDivergences<G extends { signature: string } = Divergen
     }
     const disagreements = (entry.group as Partial<DivergenceGroup> | undefined)?.disagreements;
     const roleOnly =
-      (disagreements?.length ?? 0) > 0 &&
-      disagreements!.every((d) => d.kind === 'role');
+      input.roleOnlySignatures?.has(signature) ||
+      ((disagreements?.length ?? 0) > 0 && disagreements!.every((d) => d.kind === 'role'));
     const recoveryRounds = roleOnly ? ROLE_RECOVERY_ROUNDS : input.minRounds;
     entry.clean += 1;
     if (entry.clean < recoveryRounds) kept.add(signature);

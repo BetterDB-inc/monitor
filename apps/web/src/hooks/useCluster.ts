@@ -29,9 +29,9 @@ export function classifyClusterNodes(nodes: ClusterNode[] | null | undefined): {
       const hasSlots = node.slots.length > 0;
       const hasMigration =
         (node.migratingSlots?.length ?? 0) > 0 || (node.importingSlots?.length ?? 0) > 0;
-      if (hasSlots || hasMigration) {
+      if (hasSlots) {
         primaries.push(node);
-      } else {
+      } else if (!hasMigration) {
         emptyPrimaries.push(node);
       }
     } else if (node.flags.includes('slave') || node.flags.includes('replica')) {
@@ -174,7 +174,6 @@ export function useCluster() {
     primaries,
     emptyPrimaries,
     failedPrimaries,
-    masters: primaries,
     replicas,
     slotStats: slotStatsResult?.stats || null,
     slotStatsFailedNodes: slotStatsResult?.failedNodes ?? [],

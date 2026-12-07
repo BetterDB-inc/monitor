@@ -1984,24 +1984,56 @@ describe('role divergence', () => {
   it('holds an open role finding when the subject stops answering until the blind limit', () => {
     const tracker = new DivergenceTracker();
     const roleDisagreement: TopologyDisagreement = {
-      key: 'role:a',
+      key: 'role:r1',
       kind: 'role',
-      subjectIds: ['a'],
+      subjectIds: ['r1'],
       positions: [
-        { value: 'master', observers: ['a'] },
-        { value: 'replica', observers: ['b', 'c'] },
+        { value: 'primary', observers: ['p1', 'p2'] },
+        { value: 'replica', observers: ['p3', 'r1'] },
       ],
     };
 
-    tracker.observe({ at: 1000, disagreements: [roleDisagreement], unanswered: [], views: 3 });
-    expect(tracker.tracked().map((d) => d.key)).toEqual(['role:a']);
+    tracker.observe({ at: 1000, disagreements: [roleDisagreement], unanswered: [], views: 4 });
+    expect(tracker.tracked().map((d) => d.key)).toEqual(['role:r1']);
 
-    // Subject 'a' stops answering -> role disagreement is not emitted, but held within blind limit
-    tracker.observe({ at: 60_000, disagreements: [], unanswered: ['a'], views: 2 });
-    expect(tracker.tracked().map((d) => d.key)).toEqual(['role:a']);
+    // Subject 'r1' stops answering -> role disagreement is not emitted, but held within blind limit
+    // even though two sides ('p1','p2' and 'p3') still answer
+    tracker.observe({ at: 60_000, disagreements: [], unanswered: ['r1'], views: 3 });
+    expect(tracker.tracked().map((d) => d.key)).toEqual(['role:r1']);
 
     // Past TOPOLOGY_DIVERGENCE_BLIND_MS without subject answering -> dropped
-    tracker.observe({ at: 1000 + TOPOLOGY_DIVERGENCE_BLIND_MS + 1, disagreements: [], unanswered: ['a'], views: 2 });
+    tracker.observe({ at: 1000 + TOPOLOGY_DIVERGENCE_BLIND_MS + 1, disagreements: [], unanswered: ['r1'], views: 3 });
     expect(tracker.tracked()).toEqual([]);
+  });
+
+  it('requires two clean rounds for an adopted role-only event even when minRounds is 1', () => {
+    const open = new Map<string, OpenDivergence<DivergenceGroup>>();
+    const sig = 'role-only-adopted';
+
+    expect(
+      settleOpenDivergences({
+        open,
+        openSignatures: [sig],
+        confirmed: [],
+        pendingSignatures: new Set(),
+        comparable: true,
+        at: 10_000,
+        minRounds: 1,
+        roleOnlySignatures: new Set([sig]),
+      }).has(sig),
+    ).toBe(true);
+
+    expect(
+      settleOpenDivergences({
+        open,
+        openSignatures: [sig],
+        confirmed: [],
+        pendingSignatures: new Set(),
+        comparable: true,
+        at: 15_000,
+        minRounds: 1,
+        roleOnlySignatures: new Set([sig]),
+      }).has(sig),
+    ).toBe(false);
   });
 });
