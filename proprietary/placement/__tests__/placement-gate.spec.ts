@@ -678,6 +678,30 @@ describe('placementGate', () => {
       expect(kindsOf(gate(built))).toEqual([]);
     });
 
+    it('does not settle a level signal when the firing read stops inside the sustain window', () => {
+      const built = facts((f) => {
+        incident('active', [['memory_used', 't1', NOW - 180 * MINUTE]])(f);
+        f.levelFirings = [
+          { metricType: 'memory_used', nodeId: 't1', openedAt: NOW - 180 * MINUTE },
+        ];
+        f.levelCoveredFrom = NOW - 30 * MINUTE;
+      });
+      expect(kindsOf(gate(built, 'approve', settings({ sustainMinutes: 120 })))).toEqual([
+        'incident:target:t1',
+      ]);
+    });
+
+    it('settles a level signal when the capped read still covers the sustain window', () => {
+      const built = facts((f) => {
+        incident('active', [['memory_used', 't1', NOW - 180 * MINUTE]])(f);
+        f.levelFirings = [
+          { metricType: 'memory_used', nodeId: 't1', openedAt: NOW - 180 * MINUTE },
+        ];
+        f.levelCoveredFrom = NOW - 180 * MINUTE;
+      });
+      expect(kindsOf(gate(built, 'approve', settings({ sustainMinutes: 120 })))).toEqual([]);
+    });
+
     const moving =
       (...changes: Array<(f: PlacementGateFacts) => void>) =>
       (f: PlacementGateFacts) => {

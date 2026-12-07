@@ -118,6 +118,9 @@ export interface PlacementGateFacts {
   // recovered and one whose incident the blocking list no longer carries.
   // Kept for a day, the longest sustainMinutes.
   levelFirings: PlacementGateSignal[];
+  // Set when the firings were read from a scan that stopped short of the day.
+  // A level is not quiet until the read covers the whole sustain window.
+  levelCoveredFrom?: number;
   unreadable: string[];
 }
 
@@ -308,8 +311,12 @@ export function placementGate(
   // metric last opened, so a quiet window is not counted from an older entry.
   for (const signal of facts.levelFirings) noteFiring(signal);
   const settled = (signal: PlacementGateSignal) => {
+    const quietFrom = now - settings.sustainMinutes * 60_000;
+    // A capped scan can keep an older opening and drop a later one. The level
+    // is not quiet until the read covers the whole window.
+    if (facts.levelCoveredFrom != null && facts.levelCoveredFrom > quietFrom) return false;
     const last = lastFired.get(`${signal.nodeId}\u0000${signal.metricType}`);
-    return last !== undefined && now - last >= settings.sustainMinutes * 60_000;
+    return last !== undefined && last <= quietFrom;
   };
 
   const moveCaused = (signal: PlacementGateSignal) =>

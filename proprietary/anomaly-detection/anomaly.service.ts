@@ -864,12 +864,19 @@ interface PlacementIncidentMemory {
   scope: string[];
   counted: CountedPlacementIncident[];
   firings: PlacementGateSignal[];
+  // Set once every level firing back to the day has been seen. Later reads
+  // keep that and re-read only the late tail, until a capped scan opens a hole.
+  levelCoveredFrom: number | null;
+  levelScannedTo: number | null;
 }
 
 // sustainMinutes cannot be set longer than a day. A firing has to stay
 // visible for that long, including after it recovers and after the incident
 // list has stopped carrying it.
 const PLACEMENT_LEVEL_REMEMBER_MS = 24 * 60 * 60_000;
+// A firing can be saved after the read that already passed its timestamp.
+// The outbox retries for up to a minute; this covers that and a slow page.
+const PLACEMENT_LEVEL_LATE_MS = 5 * 60_000;
 
 type PlacementUnresolvedEvent = (StoredAnomalyEvent | AnomalyEvent) & { connectionId: string };
 
@@ -7773,15 +7780,49 @@ export class AnomalyService
         ? { from: Math.min(kept.from, raised.from), to: Math.max(kept.to, raised.to) }
         : (kept ?? raised);
     const dayAgo = now - PLACEMENT_LEVEL_REMEMBER_MS;
-    // The incident scan may start only an hour back. Openings older than that
-    // still decide the quiet window, for up to a day, including ones that recovered.
-    const gap = from > dayAgo ? await this.loadIncidentEvents(connectionId, dayAgo, from) : [];
-    const firings = this.placementLevelFirings(incidents, gap, earlier?.firings ?? [], dayAgo);
+    // The incident scan may start only an hour back, and a scan that hits the
+    // event cap keeps only its newest events. Openings in the part it did not
+    // keep still decide the quiet window, for up to a day, including ones that
+    // recovered. Once that day has been read, a later read does not load it
+    // again: it keeps the openings and re-reads the minutes a late write can
+    // still land in. A capped scan is a hole, so that day is read again.
+    const timelineFrom = scan.cutAt ?? from;
+    const cappedHole = scan.cutAt !== null && scan.cutAt > from;
+    const previousTo = earlier?.levelScannedTo ?? null;
+    const previouslyCovered =
+      !cappedHole &&
+      earlier?.levelCoveredFrom != null &&
+      earlier.levelCoveredFrom <= dayAgo &&
+      previousTo !== null;
+    const loadFrom = previouslyCovered
+      ? Math.max(dayAgo, previousTo - PLACEMENT_LEVEL_LATE_MS)
+      : dayAgo;
+    const gapCut: IncidentScanCut = { cutAt: null };
+    const gap =
+      loadFrom < timelineFrom
+        ? await this.loadIncidentEvents(connectionId, loadFrom, timelineFrom, gapCut)
+        : [];
+    const scannedFrom = gapCut.cutAt ?? (loadFrom < timelineFrom ? loadFrom : timelineFrom);
+    const levelCoveredFrom =
+      gapCut.cutAt !== null
+        ? gapCut.cutAt
+        : scannedFrom <= dayAgo || previouslyCovered
+          ? dayAgo
+          : scannedFrom;
+    const firings = this.placementLevelFirings(
+      incidents,
+      [...gap, ...this.cachedIncidentEvents(connectionId, dayAgo, timelineFrom)],
+      earlier?.firings ?? [],
+      dayAgo,
+    );
     return {
       incidents: {
         incidents: [...counted.map((each) => each.incident), ...loose],
         historyFrom: historyGap?.to ?? null,
         firings,
+        // Absent once the day is covered. A newer value is the oldest moment
+        // the read actually saw, and the gate must not settle past it.
+        ...(levelCoveredFrom > dayAgo ? { levelCoveredFrom } : {}),
       },
       memory: {
         since: counted.length > 0 ? Math.min(...counted.map((each) => each.startedAt)) : null,
@@ -7790,8 +7831,28 @@ export class AnomalyService
         scope,
         counted,
         firings,
+        levelCoveredFrom: levelCoveredFrom <= dayAgo ? dayAgo : null,
+        levelScannedTo: levelCoveredFrom <= dayAgo ? now : null,
       },
     };
+  }
+
+  // Events still in memory. A storage read of the late tail does not repeat
+  // the day, but a firing that has not been saved yet is in here.
+  private cachedIncidentEvents(
+    connectionId: string,
+    loadFrom: number,
+    endTime: number,
+  ): AnomalyEvent[] {
+    const scope = this.scopeFilter(connectionId);
+    const members = new Set(scope.connectionIds);
+    return [...this.recentAnomalies, ...this.persistenceOutbox.unsavedAnomalies()].filter(
+      (event) =>
+        event.timestamp >= loadFrom &&
+        event.timestamp <= endTime &&
+        (event.scopeId === scope.id ||
+          (event.connectionId !== undefined && members.has(event.connectionId))),
+    );
   }
 
   private placementLevelFirings(

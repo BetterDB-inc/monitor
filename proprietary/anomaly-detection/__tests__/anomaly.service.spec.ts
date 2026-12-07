@@ -5939,10 +5939,58 @@ describe('AnomalyService', () => {
           });
 
           it('reads a recovered firing the hour-long incident scan no longer returns', async () => {
+            const hour = 60 * 60_000;
             const openedAt = clock - 90 * 60_000;
-            const read = jest.spyOn(service as any, 'readIncidentTimelines').mockResolvedValue([]);
+            const firing = {
+              recovery: { status: 'recovered', openSignals: [] },
+              startedAt: openedAt,
+              lastEventAt: openedAt,
+              matchedPatterns: [],
+              sequenceMatches: [],
+              entries: [
+                {
+                  anomalyId: 'recovered',
+                  connectionId: 'conn-a',
+                  metricType: 'memory_used',
+                  timestamp: openedAt,
+                  recoveryState: 'recovered',
+                  node: { nodeId: 'c0000000' },
+                },
+              ],
+            };
+            const read = jest.spyOn(service as any, 'readIncidentTimelines');
+            read.mockResolvedValueOnce([firing]);
+            const starts: number[] = [];
+            storage.getAnomalyEvents.mockImplementation(async ({ startTime = 0, resolved }) => {
+              if (resolved !== false) starts.push(startTime);
+              return [];
+            });
+
+            await service.placementIncidents('conn-a');
+            starts.length = 0;
+            read.mockResolvedValueOnce([]);
+            const second = await service.placementIncidents('conn-a');
+
+            expect(read.mock.calls.map(([, from]) => from)).toEqual([
+              clock - 30 * 24 * hour,
+              clock - hour,
+            ]);
+            expect(second.incidents).toEqual([]);
+            expect(second.firings).toEqual([
+              { metricType: 'memory_used', nodeId: 'c0000000', openedAt },
+            ]);
+            expect(starts.every((start) => start > clock - 24 * hour)).toBe(true);
+          });
+
+          it('reads a level firing the capped incident scan dropped below its cut', async () => {
+            const openedAt = clock - 30 * 60_000;
+            const cutAt = clock - 10 * 60_000;
+            jest.spyOn(service as any, 'readIncidentTimelines').mockImplementation(async (...args: unknown[]) => {
+              (args[4] as { cutAt: number | null }).cutAt = cutAt;
+              return [];
+            });
             storage.getAnomalyEvents.mockImplementation(async ({ startTime = 0, endTime = Infinity }) =>
-              openedAt >= startTime && openedAt <= endTime
+              openedAt >= startTime && openedAt <= (endTime ?? Infinity)
                 ? [
                     {
                       id: 'recovered',
@@ -5956,17 +6004,31 @@ describe('AnomalyService', () => {
                 : [],
             );
 
-            await service.placementIncidents('conn-a');
-            const second = await service.placementIncidents('conn-a');
+            const read = await service.placementIncidents('conn-a');
 
-            expect(read.mock.calls.map(([, from]) => from)).toEqual([
-              clock - 30 * 24 * 60 * 60_000,
-              clock - 60 * 60_000,
-            ]);
-            expect(second.incidents).toEqual([]);
-            expect(second.firings).toEqual([
+            expect(read.firings).toEqual([
               { metricType: 'memory_used', nodeId: 'c0000000', openedAt },
             ]);
+            expect(read.levelCoveredFrom).toBeUndefined();
+          });
+
+          it('does not cover the sustain window when the level-firing read is capped too', async () => {
+            const timelineCut = clock - 10 * 60_000;
+            const gapCut = clock - 20 * 60_000;
+            jest.spyOn(service as any, 'readIncidentTimelines').mockImplementation(async (...args: unknown[]) => {
+              (args[4] as { cutAt: number | null }).cutAt = timelineCut;
+              return [];
+            });
+            jest.spyOn(service as any, 'loadIncidentEvents').mockImplementation(async (...args: unknown[]) => {
+              const strict = args[3] as { cutAt: number | null } | undefined;
+              if (strict) strict.cutAt = gapCut;
+              return [];
+            });
+
+            const read = await service.placementIncidents('conn-a');
+
+            expect(read.firings).toEqual([]);
+            expect(read.levelCoveredFrom).toBe(gapCut);
           });
 
           it('reads incidents back a month first, then to the oldest one with open signals', async () => {
