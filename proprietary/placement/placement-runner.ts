@@ -946,9 +946,10 @@ export class PlacementRunner implements SlotMoveFollower {
     );
   }
 
+  // A step is claimed as `sending` before its command goes out; a start still
+  // being prepared is not a migration (a rollback by hand gates during its own).
   stepRunning(connectionId: string): boolean {
-    const seedId = this.port.seedOf(connectionId);
-    return this.starting.has(seedId) || this.liveSteps(seedId).length > 0;
+    return this.liveSteps(this.port.seedOf(connectionId)).length > 0;
   }
 
   actionOpen(connectionId: string, countStarting = true): boolean {

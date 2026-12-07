@@ -6397,6 +6397,32 @@ describe('PlacementRunner', () => {
         expect(one.actionOpen('seed-a')).toBe(false);
       });
 
+      it('does not count its own start as a running migration in its safety checks', async () => {
+        await passed();
+        const running: boolean[] = [];
+        one.setGate(async () => {
+          running.push(one.stepRunning('seed-a'));
+          return one.stepRunning('seed-a')
+            ? {
+                allowed: false,
+                blockers: [
+                  { kind: 'migration_running', scope: 'cluster', detail: 'A slot migration is running.' },
+                ],
+                warnings: [],
+              }
+            : { allowed: true, blockers: [], warnings: [] };
+        });
+        const sent = port.sends.length;
+
+        await expect(one.rollbackAction('action-1', ACTOR, 'ui')).resolves.toMatchObject({
+          status: 'started',
+        });
+
+        expect(running).toEqual([false]);
+        expect(port.sends.length).toBe(sent + 1);
+        expect(one.stepRunning('seed-a')).toBe(true);
+      });
+
       it('shows the rollback by hand on the run while it runs and once it is done', async () => {
         await passed();
         await one.rollbackAction('action-1', ACTOR, 'ui');
