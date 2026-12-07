@@ -494,6 +494,52 @@ describe('scale in scenarios', () => {
     expect(out).toMatchObject({ direction: 'out', currentShards: 5 });
   });
 
+  it('does not open again from a minute read before another monitor cleared it for safety', async () => {
+    const h = await scaleInHarness(quiet(5));
+    await h.runUntil(FOURTEEN_DAYS + HOUR);
+    const save = h.storage.saveScaleEvaluation.bind(h.storage);
+    let once = true;
+    jest.spyOn(h.storage, 'saveScaleEvaluation').mockImplementation(async (evaluation) => {
+      if (once) {
+        once = false;
+        // Another monitor clears the record for the load, at a later minute, between this
+        // monitor's read of the minute and its write.
+        const [open] = await recordsOf(h, 'in', ['open']);
+        await h.storage.updateScaleRecommendation({
+          ...open,
+          status: 'cleared',
+          closedAt: h.now() + MINUTE,
+          updatedAt: h.now() + MINUTE,
+          clearedReason: 'conditions_changed',
+          clearedBlockers: ['load'],
+        });
+      }
+      return save(evaluation);
+    });
+    await h.runUntil(FOURTEEN_DAYS + HOUR + MINUTE);
+    expect(await recordsOf(h, 'in', ['open'])).toEqual([]);
+    expect(await recordsOf(h, 'in')).toHaveLength(1);
+  });
+
+  it('clears a scale-in record on a held minute when scale in is turned off', async () => {
+    const h = await scaleInHarness(quiet(5), {
+      storageType: 'memory',
+      slotStats: 'on',
+      settling: () => true,
+    });
+    await openScaleIn(h);
+    await h.runUntil(T0 + 2 * MINUTE);
+    await h.service.updateSettings(CLUSTER_ID, {
+      ...(await h.service.getSettings(CLUSTER_ID)),
+      scaleIn: false,
+    });
+    await h.runUntil(T0 + 3 * MINUTE);
+    expect(await recordsOf(h, 'in', ['open'])).toEqual([]);
+    expect(h.webhooks.cleared.map((event) => [event.reason, event.message])).toEqual([
+      ['disabled', expect.stringContaining('scale in was turned off')],
+    ]);
+  });
+
   it('says the whole feature was turned off when it was, and scale in when only it was', async () => {
     for (const [off, text] of [
       [{ enabled: false }, 'scaling recommendations were turned off'],

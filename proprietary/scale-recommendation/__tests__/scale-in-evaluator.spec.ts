@@ -176,6 +176,23 @@ describe('evaluateScaleIn', () => {
     expect([...answers]).toEqual(['history']);
   });
 
+  it('needs a CPU reading, and a memory reading, for 80% of each day', () => {
+    const day = (index: number) => index >= 5 * 24 && index < 6 * 24;
+    const noCpu = read({
+      hours: hours((_hour, index) =>
+        day(index) ? { cpuMinutes: 0, cpuAvg: null, cpuMax: null } : {},
+      ),
+    });
+    // 13 of 14 days is 93% of the minutes, but one day has no CPU reading.
+    expect(noCpu.blockers).toEqual(['cpu_unreadable']);
+    const noMemory = read({
+      hours: hours((_hour, index) =>
+        day(index) ? { memoryMinutes: 0, memoryAvg: null, memoryMax: null } : {},
+      ),
+    });
+    expect(noMemory.blockers).toEqual(['memory_unreadable']);
+  });
+
   it('needs memory readable for 80% of the 14 days', () => {
     const result = read({
       hours: hours((hour) =>

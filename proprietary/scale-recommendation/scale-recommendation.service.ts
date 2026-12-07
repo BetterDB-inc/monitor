@@ -418,7 +418,14 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     observation: ShardLoadObservation,
   ): Promise<{ evaluation: ScaleEvaluation; held: boolean }> {
     const clusterId = connection.id;
-    const scaleIn = await this.scaleInInputOf(connection, settings, now);
+    let scaleIn: ScaleInInput | null = null;
+    try {
+      scaleIn = await this.scaleInInputOf(connection, settings, now);
+    } catch (error) {
+      // Scale out does not depend on the scale-in history; scale in is not read this
+      // minute and its record waits for the next.
+      this.logger.warn(`Scale-in history of ${clusterId} could not be read: ${describe(error)}`);
+    }
     const evaluateWith = (input: Parameters<typeof evaluateScale>[0]) =>
       withScaleIn(evaluateScale(input), scaleIn, settings);
     const samples = await this.storage.getClusterNodeLoadSamples({
@@ -523,15 +530,7 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
           )[0] ?? null)
         : null;
     // Read from storage, so it holds across a restart and with a second monitor.
-    // A day after a memory check cleared it; 14 days after the load or the projection did,
-    // the same wait a busy complete hour causes.
-    const loadCleared = (latestIn?.clearedBlockers ?? []).some((blocker) =>
-      SCALE_IN_LOAD_BLOCKERS.includes(blocker),
-    );
-    const reopensAt =
-      latestIn?.clearedReason === 'conditions_changed' && latestIn.closedAt !== null
-        ? latestIn.closedAt + (loadCleared ? SCALE_IN_HISTORY_MS : SCALE_IN_REOPEN_AFTER_MS)
-        : null;
+    const reopensAt = latestIn ? reopensAtOf(latestIn) : null;
     return {
       hours,
       end,
@@ -751,6 +750,10 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
       evaluation.state === 'recommended' ||
       pending.out !== null ||
       (await this.openOf(clusterId, 'out')) !== null;
+    // Scale in is on but could not be read this minute: its record does not move.
+    const scaleInUnread =
+      settings.scaleIn && evaluation.state !== 'not_supported' && evaluation.scaleIn === null;
+    if (enabled && current.in && scaleInUnread) return true;
     return this.advanceDirection(clusterId, 'in', evaluation, now, {
       on: enabled && settings.scaleIn && current.in,
       hold: pending.in !== null || outActive,
@@ -798,6 +801,16 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     });
     if (step.created) {
       if (!rule.on || !(await rule.onNow())) return true;
+      if (direction === 'in') {
+        // Another monitor may have cleared a record for safety since this minute was read.
+        const [latest] = await this.storage.listScaleRecommendations({
+          clusterId,
+          directions: ['in'],
+          limit: 1,
+        });
+        const reopensAt = latest ? reopensAtOf(latest) : null;
+        if (reopensAt !== null && reopensAt > now) return true;
+      }
       const created = await this.storage.createScaleRecommendation(step.created);
       // Another monitor on the same storage opened it first; it sends the webhook.
       if (!created) return true;
@@ -824,6 +837,16 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     for (const direction of SCALE_DIRECTIONS) {
       const open = await this.openOf(clusterId, direction);
       if (!open) continue;
+      if (direction === 'in') {
+        // Turning scale in off clears its record at once, held minute or not.
+        const current = await this.settingsOf(clusterId);
+        if (!current.enabled || !current.scaleIn) {
+          const { updated, events } = clearScaleRecommendation(open, now, 'disabled');
+          if (!(await this.storage.updateScaleRecommendation(updated))) return false;
+          await this.notify(clusterId, events, 'disabled', { featureOff: !current.enabled });
+          continue;
+        }
+      }
       const step = holdScaleRecommendation(open, evaluation, now);
       if (step.updated && !(await this.storage.updateScaleRecommendation(step.updated))) {
         return false;
@@ -849,7 +872,10 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
         from: step.due.from,
         to: step.due.to,
       });
-      const totals = record.rules.includes('memory_forecast')
+      const forecast =
+        record.rules.includes('memory_forecast') ||
+        (record.direction === 'in' && settings.forecastDays !== null);
+      const totals = forecast
         ? await this.storage.getClusterLoadTotals({
             clusterId,
             from: step.due.to - SCALE_FORECAST_FIT_MS,
@@ -1115,6 +1141,17 @@ export function scaleInFloorOf(host: string | undefined): number {
   return provider === 'aws-elasticache' || provider === 'aws-memorydb'
     ? SCALE_IN_AWS_FLOOR
     : SCALE_IN_SELF_MANAGED_FLOOR;
+}
+
+// When a scale-in recommendation that cleared because removing a shard was no longer safe
+// may open again: a day after a memory check cleared it; 14 days after the load or the
+// projection did, the same wait a busy complete hour causes.
+function reopensAtOf(record: ScaleRecommendation): number | null {
+  if (record.clearedReason !== 'conditions_changed' || record.closedAt === null) return null;
+  const loadCleared = (record.clearedBlockers ?? []).some((blocker) =>
+    SCALE_IN_LOAD_BLOCKERS.includes(blocker),
+  );
+  return record.closedAt + (loadCleared ? SCALE_IN_HISTORY_MS : SCALE_IN_REOPEN_AFTER_MS);
 }
 
 function describe(error: unknown): string {

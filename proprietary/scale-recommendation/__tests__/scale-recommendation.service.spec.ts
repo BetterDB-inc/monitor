@@ -5,6 +5,7 @@ import {
   ScaleRecommendationConflict,
   ScaleRecommendationService,
 } from '../scale-recommendation.service';
+import { notSupportedEvaluation } from '../scale-evaluator';
 
 const busy: ModelCluster = {
   shards: shards(3),
@@ -178,6 +179,83 @@ describe('ScaleRecommendationService', () => {
         blockers: expect.arrayContaining(['memory_storage']),
       });
       expect(read.mock.calls.every(([query]) => query.to - query.from <= 2 * HOUR)).toBe(true);
+    });
+
+    it('evaluates scale out when the scale-in history cannot be read', async () => {
+      const { storage, tick } = await service([cluster('seed')], { storageType: 'sqlite' });
+      await turnOn(storage);
+      const read = storage.getClusterNodeLoadSamples.bind(storage);
+      jest.spyOn(storage, 'getClusterNodeLoadSamples').mockImplementation(async (query) => {
+        if (query.to + 1 - query.from === 6 * HOUR) throw new Error('read failed');
+        return read(query);
+      });
+      await tick();
+      const evaluation = await storage.getScaleEvaluation('seed');
+      expect(evaluation?.state).toBe('collecting');
+      expect(evaluation?.scaleIn).toBeNull();
+    });
+
+    it('reads the memory forecast when it judges a removal, while the forecast is on', async () => {
+      const { service: built, storage } = await service([cluster('seed')], {
+        storageType: 'sqlite',
+      });
+      const acted = T0 - 6 * HOUR;
+      const pending: ScaleRecommendation = {
+        id: 'rec-in',
+        clusterId: 'seed',
+        direction: 'in',
+        status: 'acted_on',
+        openedAt: acted - DAY,
+        updatedAt: acted,
+        lastRecommendedAt: acted,
+        quietMs: 0,
+        quietCountedAt: null,
+        revision: 0,
+        highestTarget: 4,
+        closedAt: acted,
+        currentShards: 5,
+        targetShards: 4,
+        uncappedTarget: 4,
+        rules: ['cpu', 'memory'],
+        evidence: {} as never,
+        targetHistory: [],
+        snooze: null,
+        actedOn: {
+          at: acted,
+          shardsBefore: 5,
+          shardsAfter: 4,
+          before: { cpuAvg: 0.3, memoryAvg: 0.3 },
+          topology: 't',
+          stableSince: acted,
+          after: null,
+          verdict: 'pending',
+          verdictAt: null,
+          detail: null,
+        },
+        clearedReason: null,
+        clearedBlockers: null,
+      };
+      const evaluation = {
+        ...notSupportedEvaluation('seed', T0, 'no_primaries'),
+        state: 'ok' as const,
+        reason: null,
+        currentShards: 4,
+        topology: 't',
+        latestCompleteAt: T0,
+      };
+      const totals = jest.spyOn(storage, 'getClusterLoadTotals');
+      const follow = (forecastDays: number | null) =>
+        (built as unknown as { follow: (...args: unknown[]) => Promise<unknown> }).follow(
+          'seed',
+          pending,
+          evaluation,
+          { ...DEFAULT_SCALE_RECOMMENDATION_SETTINGS, scaleIn: true, forecastDays },
+          T0,
+        );
+      await follow(null);
+      expect(totals).not.toHaveBeenCalled();
+      await follow(7);
+      expect(totals).toHaveBeenCalledTimes(1);
     });
 
     it('reads nothing for scale in while it is off', async () => {

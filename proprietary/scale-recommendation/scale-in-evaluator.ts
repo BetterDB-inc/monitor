@@ -279,9 +279,21 @@ export function evaluateScaleIn(
         : { minutes: hour.memoryMinutes, avg: hour.memoryAvg, max: hour.memoryMax };
   const cpu = measureOf(loadHours, pick('cpu'));
   const memory = measureOf(loadHours, pick('memory'));
-  // Coverage counts the complete days only.
-  const cpuCovered = measureOf(completeDays, pick('cpu')).coveredMinutes;
-  const memoryCovered = measureOf(completeDays, pick('memory')).coveredMinutes;
+  // Coverage counts the complete days only. Each day needs 80% of its minutes with a
+  // reading of CPU, and of memory, too: a day without one cannot show that measure
+  // stayed under the lines.
+  const readableEachDay = (minutesOf: (hour: ScaleLoadHour) => number) =>
+    dayMinutesOf(
+      new Map(hours.map((hour) => [hour.from, minutesOf(hour)])),
+      input.end,
+      today,
+    ).every((minutes) => minutes >= NEEDED_DAY_MINUTES);
+  const cpuCovered =
+    measureOf(completeDays, pick('cpu')).coveredMinutes >= NEEDED_MINUTES &&
+    readableEachDay((hour) => hour.cpuMinutes);
+  const memoryCovered =
+    measureOf(completeDays, pick('memory')).coveredMinutes >= NEEDED_MINUTES &&
+    readableEachDay((hour) => hour.memoryMinutes);
   const changesFrom = input.end - SCALE_IN_HISTORY_MS;
   const lastIncreaseAt = latestSince(
     changesFrom,
@@ -312,15 +324,12 @@ export function evaluateScaleIn(
   else if (input.retentionDays !== null) blockers.push('short_retention');
   if (primaries.length === 0) blockers.push('no_reading');
   else if (!tooShort && !historyReady) blockers.push('history');
-  if (
-    primaries.length > 0 &&
-    (!evaluation.cpu.ran || (historyReady && cpuCovered < NEEDED_MINUTES))
-  ) {
+  if (primaries.length > 0 && (!evaluation.cpu.ran || (historyReady && !cpuCovered))) {
     blockers.push('cpu_unreadable');
   }
   if (evictionPolicy) blockers.push('eviction_policy');
   if (noMaxmemory) blockers.push('no_maxmemory');
-  if (historyReady && !evictionPolicy && !noMaxmemory && memoryCovered < NEEDED_MINUTES) {
+  if (historyReady && !evictionPolicy && !noMaxmemory && !memoryCovered) {
     blockers.push('memory_unreadable');
   }
   if (shards > 0 && shards - 1 < input.floor) blockers.push('floor');
