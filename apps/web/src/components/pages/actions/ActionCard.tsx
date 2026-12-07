@@ -22,6 +22,17 @@ export const RECOMMEND_MODE_NOTE =
 export const OBSERVE_MODE_NOTE =
   'This kind is in Observe mode. Change it in Settings to run actions.';
 export const READ_ONLY_NOTE = 'Only an admin can approve or reject actions.';
+export const PERSIST_LABEL = 'Also run CONFIG REWRITE.';
+export const PERSIST_NOTE =
+  "This writes the node's whole running configuration to its config file, not only this change. It fails when the node has no config file or the file is read-only. Where an operator or a Helm chart owns the configuration, change it there instead; a restart will otherwise undo this.";
+
+// A drift fix or a revert sets each node from the value recorded for it, so it goes on past a
+// node that no longer holds that value.
+function perNodeRun(action: Pick<ActionView, 'kind' | 'payload'>): boolean {
+  if (action.kind !== 'config_set') return false;
+  const payload = action.payload as { source?: string; targets?: unknown };
+  return payload.source === 'drift' || payload.targets !== undefined;
+}
 
 export function CommandBlock({ action }: { action: Pick<ActionView, 'commands'> }) {
   if (action.commands.length === 0) {
@@ -76,6 +87,7 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
   const [confirming, setConfirming] = useState(false);
   const [rejecting, setRejecting] = useState(false);
   const [reason, setReason] = useState('');
+  const [ignore, setIgnore] = useState(false);
   const [error, setError] = useState<unknown>(null);
 
   const gate = action.gate;
@@ -116,7 +128,13 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
   const onReject = async () => {
     setError(null);
     try {
-      await reject.mutateAsync({ id: action.id, reason: reason.trim() || undefined });
+      await reject.mutateAsync({
+        id: action.id,
+        reason: reason.trim() || undefined,
+        ...(ignore && rejecting && action.state === 'proposed' && action.ignoreKey
+          ? { ignore: true }
+          : {}),
+      });
       setRejecting(false);
     } catch (err) {
       setError(err);
@@ -187,33 +205,53 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
                   disabled={!canMutate}
                 />
                 <span>
-                  Also write it to the config file (CONFIG REWRITE)
-                  <span className="block text-xs text-muted-foreground">
-                    Without this the change is lost when a node restarts.
-                  </span>
+                  {PERSIST_LABEL}
+                  <span className="block text-xs text-muted-foreground">{PERSIST_NOTE}</span>
                 </span>
               </label>
             )}
             {rejecting ? (
-              <div className="flex gap-2 items-center">
-                <Input
-                  value={reason}
-                  onChange={(event) => setReason(event.target.value)}
-                  placeholder="Reason (optional)"
-                  maxLength={500}
-                  aria-label="Reason for rejecting"
-                />
-                <Button
-                  variant="destructive"
-                  size="sm"
-                  onClick={onReject}
-                  disabled={reject.isPending}
-                >
-                  Confirm reject
-                </Button>
-                <Button variant="ghost" size="sm" onClick={() => setRejecting(false)}>
-                  Cancel
-                </Button>
+              <div className="space-y-2">
+                <div className="flex gap-2 items-center">
+                  <Input
+                    value={reason}
+                    onChange={(event) => setReason(event.target.value)}
+                    placeholder="Reason (optional)"
+                    maxLength={500}
+                    aria-label="Reason for rejecting"
+                  />
+                  <Button
+                    variant="destructive"
+                    size="sm"
+                    onClick={onReject}
+                    disabled={reject.isPending}
+                  >
+                    Confirm reject
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => {
+                      setRejecting(false);
+                      setIgnore(false);
+                    }}
+                  >
+                    Cancel
+                  </Button>
+                </div>
+                {action.ignoreKey && (
+                  <label className="flex items-start gap-2 text-sm">
+                    <input
+                      type="checkbox"
+                      checked={ignore}
+                      onChange={(event) => setIgnore(event.target.checked)}
+                    />
+                    <span>
+                      Stop proposing this for <code>{action.ignoreLabel ?? action.ignoreKey}</code>{' '}
+                      on this cluster
+                    </span>
+                  </label>
+                )}
               </div>
             ) : (
               <div className="flex items-center gap-2">
@@ -245,7 +283,9 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
           <DialogHeader>
             <DialogTitle>Run this action?</DialogTitle>
             <DialogDescription>
-              BetterDB sends these commands one node at a time and stops at the first failure.
+              {perNodeRun(action)
+                ? 'BetterDB sends these commands one node at a time. A node whose value changed since this was proposed, or that left the cluster, is left alone and the others still run; any other failure stops the run.'
+                : 'BetterDB sends these commands one node at a time and stops at the first failure.'}
             </DialogDescription>
           </DialogHeader>
           <CommandBlock action={action} />

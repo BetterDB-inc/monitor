@@ -1173,6 +1173,12 @@ INFO: Moving 22 slots off 10.0.0.1:6379 in 2 steps: 10 to 10.0.0.2:6379, 12 to 1
 WARNING: Stopping the slot move off 10.0.0.1:6379: PING to node 07c37dfeb235213a872192d90877d0cd55635b91 took over 50 ms for 5 seconds.
 ```
 
+### config_drift
+**What it measures**: Nodes of one replication group (a primary and its replicas, or one shard) whose value of a config parameter differs
+**Source**: `CONFIG GET` of each connection's own node, over a fixed list of 15 parameters
+
+The event and the fix on the [Actions page](actions.md#apply-a-recommended-config-change) are separate for now. The event compares the nodes of one replication group and does not say which value is right. The fix looks at the whole cluster, primaries and replicas of every shard, proposes the value at least two-thirds of the nodes hold, and covers its own list: the `commandlog-*` and `slowlog-*` thresholds and lengths, `latency-monitor-threshold`, `latency-tracking`, `latency-tracking-info-percentiles`, `acllog-max-len`, `cluster-slot-stats-enabled`, `loglevel` and the eight encoding thresholds. Parameters such as `maxmemory`, `maxmemory-policy`, `appendonly`, `save`, `timeout` and `maxclients` raise the event but are never fixed.
+
 ### topology_divergence
 **What it measures**: Whether the nodes of a cluster describe the same cluster. Several nodes are asked for their own `CLUSTER NODES` and the answers are compared
 **Why anomalies matter**: Every other cluster check reads one node's view. When a zone or a single node is cut off, the nodes on each side still answer, and each view looks consistent on its own. Only the comparison shows that they disagree

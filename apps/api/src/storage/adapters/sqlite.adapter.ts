@@ -23,6 +23,7 @@ import {
 } from '@betterdb/shared';
 import type {
   Action,
+  ActionIgnore,
   ActionListParams,
   ActionMode,
   ActionPage,
@@ -80,6 +81,7 @@ import {
   lostActionStart,
   openActionTaken,
   parseActionCursor,
+  actionIgnoreFromRow,
 } from './action-rows';
 import {
   LOAD_SAMPLE_COLUMNS,
@@ -5992,6 +5994,36 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       .run(before).changes;
   }
 
+  async listActionIgnores(connectionId: string, kind?: string): Promise<ActionIgnore[]> {
+    if (!this.db) throw new Error('Database not initialized');
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM action_ignores WHERE connection_id = ? AND (? IS NULL OR kind = ?)
+         ORDER BY created_at, ignore_key`,
+      )
+      .all(connectionId, kind ?? null, kind ?? null) as Record<string, unknown>[];
+    return rows.map(actionIgnoreFromRow);
+  }
+
+  async addActionIgnore(ignore: ActionIgnore): Promise<boolean> {
+    if (!this.db) throw new Error('Database not initialized');
+    const inserted = this.db
+      .prepare(
+        `INSERT INTO action_ignores (connection_id, kind, ignore_key, created_at, created_by)
+         VALUES (?, ?, ?, ?, ?) ON CONFLICT(connection_id, kind, ignore_key) DO NOTHING`,
+      )
+      .run(ignore.connectionId, ignore.kind, ignore.key, ignore.createdAt, ignore.createdBy);
+    return inserted.changes > 0;
+  }
+
+  async removeActionIgnore(connectionId: string, kind: string, key: string): Promise<boolean> {
+    if (!this.db) throw new Error('Database not initialized');
+    const deleted = this.db
+      .prepare('DELETE FROM action_ignores WHERE connection_id = ? AND kind = ? AND ignore_key = ?')
+      .run(connectionId, kind, key);
+    return deleted.changes > 0;
+  }
+
   private kvCacheSnapshotFromRow(r: Record<string, any>): KvCacheFootprintSnapshot {
     return {
       connectionId: r.connection_id,
@@ -7537,6 +7569,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       ).run(id);
       db.prepare('DELETE FROM actions WHERE connection_id = ?').run(id);
       db.prepare('DELETE FROM action_modes WHERE connection_id = ?').run(id);
+      db.prepare('DELETE FROM action_ignores WHERE connection_id = ?').run(id);
     })();
   }
 

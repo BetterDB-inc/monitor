@@ -40,6 +40,28 @@ function service() {
     revert: jest
       .fn()
       .mockResolvedValue({ status: 'reverting', original: approvedAction, revert: approvedAction }),
+    ignores: jest.fn().mockResolvedValue([
+      {
+        connectionId: 'c1',
+        kind: 'config_set',
+        key: 'loglevel',
+        createdAt: 1,
+        createdBy: 'u1',
+        label: 'loglevel',
+      },
+    ]),
+    ignore: jest.fn().mockResolvedValue({
+      status: 'ignored',
+      ignore: {
+        connectionId: 'c1',
+        kind: 'config_set',
+        key: 'loglevel',
+        createdAt: 1,
+        createdBy: 'u1',
+        label: 'loglevel',
+      },
+    }),
+    removeIgnore: jest.fn().mockResolvedValue(true),
     record: jest.fn(),
   };
 }
@@ -129,6 +151,7 @@ describe('ActionsController', () => {
       ['POST', `/actions/${encodeURIComponent(ID)}/approve`, { other: true }],
       ['POST', `/actions/${encodeURIComponent(ID)}/reject`, { reason: 7 }],
       ['POST', `/actions/${encodeURIComponent(ID)}/reject`, { reason: 'x'.repeat(501) }],
+      ['POST', `/actions/${encodeURIComponent(ID)}/reject`, { ignore: 'yes' }],
       ['GET', '/actions/inbox?open=maybe', undefined],
       ['GET', '/actions/inbox?limit=0', undefined],
       ['GET', '/actions/inbox?limit=201', undefined],
@@ -260,6 +283,84 @@ describe('ActionsController', () => {
         headers,
       });
       expect(admin.json().approvedBy.email).toBe('admin@example.com');
+    });
+
+    it('passes the choice to stop proposing through a rejection', async () => {
+      await app.inject({
+        method: 'POST',
+        url: `/actions/${encodeURIComponent(ID)}/reject`,
+        headers,
+        payload: { reason: 'on purpose', ignore: true },
+      });
+      expect(actions.reject).toHaveBeenCalledWith('c1', ID, 'on purpose', expect.anything(), {
+        ignore: true,
+      });
+      actions.reject.mockResolvedValueOnce({
+        status: 'not_ignorable',
+        message: 'This kind of action cannot be switched off.',
+      });
+      const refused = await app.inject({
+        method: 'POST',
+        url: `/actions/${encodeURIComponent(ID)}/reject`,
+        headers,
+        payload: { ignore: true },
+      });
+      expect(refused.statusCode).toBe(400);
+    });
+
+    it('lists, adds and removes what is not proposed, and does not read ignores as an action id', async () => {
+      const list = await app.inject({ method: 'GET', url: '/actions/ignores', headers });
+      expect(list.statusCode).toBe(200);
+      expect(list.json()).toEqual([expect.objectContaining({ key: 'loglevel' })]);
+      expect(actions.view).not.toHaveBeenCalled();
+      const added = await app.inject({
+        method: 'POST',
+        url: `/actions/${encodeURIComponent(ID)}/ignore`,
+        headers,
+      });
+      expect(added.statusCode).toBe(200);
+      expect(actions.ignore).toHaveBeenCalledWith('c1', ID, expect.anything());
+      const removed = await app.inject({
+        method: 'DELETE',
+        url: '/actions/ignores/config_set/loglevel',
+        headers,
+      });
+      expect(removed.statusCode).toBe(200);
+      expect(actions.removeIgnore).toHaveBeenCalledWith(
+        'c1',
+        'config_set',
+        'loglevel',
+        expect.anything(),
+      );
+      actions.removeIgnore.mockResolvedValueOnce(false);
+      const missing = await app.inject({
+        method: 'DELETE',
+        url: '/actions/ignores/config_set/loglevel',
+        headers,
+      });
+      expect(missing.statusCode).toBe(404);
+      expect(actions.record).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ action: 'action.ignore.remove', statusCode: 404 }),
+      );
+    });
+
+    it('blocks a member from changing what is not proposed', async () => {
+      signedIn = actor('member');
+      const removed = await app.inject({
+        method: 'DELETE',
+        url: '/actions/ignores/config_set/loglevel',
+        headers,
+      });
+      expect(removed.statusCode).toBe(403);
+      const added = await app.inject({
+        method: 'POST',
+        url: `/actions/${encodeURIComponent(ID)}/ignore`,
+        headers,
+      });
+      expect(added.statusCode).toBe(403);
+      expect(actions.removeIgnore).not.toHaveBeenCalled();
+      expect(actions.ignore).not.toHaveBeenCalled();
     });
 
     it('returns both actions on a revert', async () => {
