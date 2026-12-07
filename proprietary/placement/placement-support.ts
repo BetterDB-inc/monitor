@@ -17,6 +17,7 @@ export interface PlacementPrimaryFacts {
   address: string;
   server: ShardServer | null;
   migrateSlotsCommand: boolean | null;
+  modulesBlockingMigration?: string[] | null;
 }
 
 export interface PlacementSupportFacts {
@@ -28,6 +29,7 @@ export interface PlacementSupportFacts {
   dialsDataNodes: boolean;
   primaries: PlacementPrimaryFacts[] | null;
   aclDenied: boolean;
+  moduleRefused?: string | null;
   slotMigrationFlag: boolean;
   memoryStorage: boolean;
   signIn: boolean;
@@ -50,6 +52,7 @@ const RUN_BLOCKERS: readonly PlacementSupportReason[] = [
   'server_version',
   'copy_only',
   'command_unavailable',
+  'module_unsupported',
   'acl',
   'flag_off',
   'memory_storage',
@@ -96,6 +99,18 @@ export function managedPlacementProvider(
 
 export function migrateSlotsListed(reply: unknown): boolean {
   return Array.isArray(reply) && reply.length > 0 && Array.isArray(reply[0]) && reply[0].length > 0;
+}
+
+const ATOMIC_SLOT_MIGRATION_OPTION = 'handle-atomic-slot-migration';
+
+/** Names of the modules in an INFO modules reply that do not declare atomic slot migration support. */
+export function modulesBlockingMigration(raw: string): string[] {
+  return raw.split(/\r?\n/).flatMap((line) => {
+    if (!line.startsWith('module:')) return [];
+    const name = /(?:^module:|,)name=([^,]*)/.exec(line)?.[1];
+    const options = /,options=\[([^\]]*)\]/.exec(line)?.[1]?.split('|') ?? [];
+    return name && !options.includes(ATOMIC_SLOT_MIGRATION_OPTION) ? [name] : [];
+  });
 }
 
 export interface PlacementPrimaryRead extends PlacementPrimaryFacts {
@@ -163,6 +178,38 @@ function commandIssue(primaries: readonly PlacementPrimaryFacts[] | null): Place
   };
 }
 
+function moduleIssue(
+  primaries: readonly PlacementPrimaryFacts[] | null,
+  refused: string | null | undefined,
+): PlacementSupportIssue | null {
+  const blocking = (primaries ?? []).filter(
+    (primary) => (primary.modulesBlockingMigration?.length ?? 0) > 0,
+  );
+  if (blocking.length > 0) {
+    return {
+      reason: 'module_unsupported',
+      detail: `CLUSTER MIGRATESLOTS refuses while a module that does not declare atomic slot migration support is loaded: ${blocking
+        .map((primary) => `${primary.address} loads ${primary.modulesBlockingMigration?.join(', ')}`)
+        .join('; ')}.`,
+    };
+  }
+  if (refused) {
+    return {
+      reason: 'module_unsupported',
+      detail: `CLUSTER MIGRATESLOTS was refused because the module ${refused} does not support atomic slot migration.`,
+    };
+  }
+  const unread = (primaries ?? []).filter((primary) => primary.modulesBlockingMigration === null);
+  if (unread.length === 0) return null;
+  return {
+    reason: 'module_unsupported',
+    detail: `Whether the loaded modules support atomic slot migration could not be read on ${listed(
+      unread.map((p) => p.address),
+    )}.`,
+    unread: true,
+  };
+}
+
 function issuesOf(facts: PlacementSupportFacts): PlacementSupportIssue[] {
   if (facts.clusterUnread) {
     return [
@@ -206,6 +253,8 @@ function issuesOf(facts: PlacementSupportFacts): PlacementSupportIssue[] {
     const command = commandIssue(facts.primaries);
     if (server) issues.push(server);
     if (command && (!server || (server.unread && !command.unread))) issues.push(command);
+    const modules = server ? null : moduleIssue(facts.primaries, facts.moduleRefused);
+    if (modules) issues.push(modules);
   }
   if (facts.aclDenied) {
     issues.push({
@@ -247,6 +296,11 @@ function issuesOf(facts: PlacementSupportFacts): PlacementSupportIssue[] {
 
 export function isAclRefusal(message: string): boolean {
   return /\bNOPERM\b/i.test(message);
+}
+
+/** The module a CLUSTER MIGRATESLOTS refusal names as lacking atomic slot migration support. */
+export function moduleRefusalOf(message: string): string | null {
+  return /\bThe module (\S+) does not support atomic slot migrations\b/i.exec(message)?.[1] ?? null;
 }
 
 export function judgeUnconnectedPlacement(): PlacementSupport {

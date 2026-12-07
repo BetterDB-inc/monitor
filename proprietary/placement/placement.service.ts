@@ -88,6 +88,7 @@ import {
 import { SYSTEM_MODE_CHANGE_ACTOR, SYSTEM_PLACEMENT_ACTOR } from './placement-actor';
 import {
   isAclRefusal,
+  moduleRefusalOf,
   judgePlacementSupport,
   judgeUnconnectedPlacement,
   managedPlacementProvider,
@@ -277,6 +278,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   private readonly autoLaunchHolds = new Map<string, string>();
   private readonly nodeCpuReads = new Set<string>();
   private readonly aclDenied = new Map<string, string | null>();
+  private readonly moduleRefused = new Map<string, { module: string; topology: string | null }>();
   private readonly triggers = new PlacementTriggers();
   private readonly policyRefreshes = new Map<string, Promise<unknown>>();
   private readonly policyReads = new Map<string, Promise<PlacementPolicy | null>>();
@@ -1015,11 +1017,17 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     seedId: string,
     result: RebalanceRunResult | PlacementApproveResult | PlacementRollbackResult,
   ): void {
-    if (result.status === 'refused' && result.serverReply && isAclRefusal(result.message)) {
+    if (result.status !== 'refused' || !result.serverReply) return;
+    const module = moduleRefusalOf(result.message);
+    if (module) {
+      this.moduleRefused.set(seedId, { module, topology: null });
+    } else if (isAclRefusal(result.message)) {
       this.aclDenied.set(seedId, null);
-      this.supportCache.delete(seedId);
-      this.supportReads.delete(seedId);
+    } else {
+      return;
     }
+    this.supportCache.delete(seedId);
+    this.supportReads.delete(seedId);
   }
 
   async listActions(
@@ -1780,6 +1788,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       this.supportCache,
       this.supportReads,
       this.aclDenied,
+      this.moduleRefused,
       this.policyCache,
       this.policyGeneration,
       this.invalidWarned,
@@ -1805,10 +1814,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   private noteTopology(seedId: string, primaries: PlacementPrimaryRead[] | null): boolean {
     if (!this.aclDenied.has(seedId)) return false;
     if (!primaries || primaries.length === 0) return true;
-    const topology = primaries
-      .map((primary) => primary.address)
-      .sort()
-      .join(',');
+    const topology = topologyOf(primaries);
     const deniedAt = this.aclDenied.get(seedId);
     if (deniedAt === null) {
       this.aclDenied.set(seedId, topology);
@@ -1817,6 +1823,24 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     if (deniedAt === topology) return true;
     this.aclDenied.delete(seedId);
     return false;
+  }
+
+  private noteModules(seedId: string, primaries: PlacementPrimaryRead[] | null): string | null {
+    const refused = this.moduleRefused.get(seedId);
+    if (!refused) return null;
+    if (!primaries || primaries.length === 0) return refused.module;
+    if (primaries.every((primary) => Array.isArray(primary.modulesBlockingMigration))) {
+      this.moduleRefused.delete(seedId);
+      return null;
+    }
+    const topology = topologyOf(primaries);
+    if (refused.topology === null) {
+      this.moduleRefused.set(seedId, { ...refused, topology });
+      return refused.module;
+    }
+    if (refused.topology === topology) return refused.module;
+    this.moduleRefused.delete(seedId);
+    return null;
   }
 
   private async judge(seedId: string, readPrimaries: boolean): Promise<PlacementSupport> {
@@ -1854,6 +1878,9 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       dialsDataNodes: dialed,
       primaries,
       aclDenied: readPrimaries ? this.noteTopology(seedId, primaries) : this.aclDenied.has(seedId),
+      moduleRefused: readPrimaries
+        ? this.noteModules(seedId, primaries)
+        : (this.moduleRefused.get(seedId)?.module ?? null),
       slotMigrationFlag: this.slotMigrationOn(),
       memoryStorage: this.memoryStorage(),
       signIn: this.workspace?.enabled === true,
@@ -1875,6 +1902,13 @@ function namesAPlan(rebalance: ServedHotShardDetail['rebalance']): boolean {
     (rebalance.reason === 'covered_by_other_plan' ||
       rebalance.reason === 'conflicts_with_other_plan')
   );
+}
+
+function topologyOf(primaries: readonly PlacementPrimaryRead[]): string {
+  return primaries
+    .map((primary) => primary.address)
+    .sort()
+    .join(',');
 }
 
 function targetsOf(moves: readonly { targetShardId: string }[]): string[] {

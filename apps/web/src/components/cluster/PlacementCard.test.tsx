@@ -67,6 +67,7 @@ const RUN_BLOCKERS: PlacementSupportReason[] = [
   'server_version',
   'copy_only',
   'command_unavailable',
+  'module_unsupported',
   'acl',
   'flag_off',
   'memory_storage',
@@ -613,6 +614,22 @@ describe('PlacementCard', () => {
       .getAllByRole('listitem')
       .map((item) => item.textContent);
     expect(reasons).toEqual([FLAG_OFF.detail, memory.detail]);
+  });
+
+  it('lists a loaded module that cannot migrate slots as what stops Approve', async () => {
+    const modules: PlacementSupportIssue = {
+      reason: 'module_unsupported',
+      detail:
+        'CLUSTER MIGRATESLOTS refuses while a module that does not declare atomic slot migration support is loaded: 10.0.0.1:6379 loads ldap.',
+    };
+    await show(status({ support: support([modules]) }));
+
+    const region = await card();
+    expect(within(region).getByText('Supports up to Recommend')).toBeInTheDocument();
+    const reasons = within(within(region).getByRole('list', { name: 'What limits placement' }))
+      .getAllByRole('listitem')
+      .map((item) => item.textContent);
+    expect(reasons).toEqual([modules.detail]);
   });
 
   it('says when the stored mode cannot run and what runs instead', async () => {

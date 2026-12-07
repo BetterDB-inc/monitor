@@ -245,8 +245,12 @@ function valkeyPrimary(index: number, version = '9.0.0', os = 'Linux 6.8.0 x86_6
     address: `10.0.0.${index}:6379`,
     info: { server: { valkey_version: version, redis_version: '7.2.4', os } },
     commandInfo: [['cluster|migrateslots', -4, ['admin'], 0, 0, 0]],
+    modules: `# Modules\r\n${LUA_MODULE}\r\n`,
   };
 }
+
+const LUA_MODULE =
+  'module:name=lua,ver=1,api=1,filters=0,usedby=[],using=[],options=[handle-repl-async-load|handle-atomic-slot-migration]';
 
 function install(overrides: Partial<InstallFacts> = {}): InstallFacts {
   return {
@@ -311,6 +315,31 @@ export const B8_CASES: SupportCase[] = [
         "NOPERM User monitor has no permissions to run the 'cluster|migrateslots' command",
     }),
     reasons: ['acl'],
+    available: ['observe', 'recommend'],
+  },
+  {
+    variant: 'a module without atomic slot migration support',
+    install: install({
+      primaries: [
+        valkeyPrimary(1),
+        {
+          ...valkeyPrimary(2),
+          modules: `# Modules\r\nmodule:name=ldap,ver=16843007,api=1,filters=0,usedby=[],using=[],options=[]\r\n${LUA_MODULE}\r\n`,
+        },
+        valkeyPrimary(3),
+      ],
+    }),
+    reasons: ['module_unsupported'],
+    available: ['observe', 'recommend'],
+  },
+  {
+    variant: 'a slot move refused for a module',
+    install: install({
+      primaries: [1, 2, 3].map((index) => ({ ...valkeyPrimary(index), modules: null })),
+      rebalanceRefusal:
+        'ERR The module ldap does not support atomic slot migrations. Please ensure all modules have declared support for atomic slot migration and try again',
+    }),
+    reasons: ['module_unsupported'],
     available: ['observe', 'recommend'],
   },
   {

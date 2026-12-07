@@ -13,15 +13,18 @@ const node = (id: string, role: DiscoveredNode['role'], slots: number[][]): Disc
 
 const valkeyInfo = { server: { valkey_version: '9.0.1', redis_version: '7.2.4' } };
 const listedReply = [[['cluster|migrateslots', -4, [], 0, 0, 0]]];
+const modulesInfo =
+  '# Modules\r\nmodule:name=ldap,ver=1,api=1,filters=0,usedby=[],using=[],options=[]\r\n';
 
 describe('readPlacementPrimaryFacts', () => {
   it('reads every primary that owns slots, and no replica', async () => {
     const info = jest.fn(async () => valkeyInfo);
     const migrateSlotsInfo = jest.fn(async () => listedReply);
+    const modules = jest.fn(async () => modulesInfo);
 
     const facts = await readPlacementPrimaryFacts(
       [node('a', 'master', [[0, 100]]), node('b', 'master', []), node('c', 'replica', [[0, 100]])],
-      { info, migrateSlotsInfo },
+      { info, migrateSlotsInfo, modules },
     );
 
     expect(facts).toEqual([
@@ -29,14 +32,16 @@ describe('readPlacementPrimaryFacts', () => {
         address: 'a:7000',
         server: { dbType: 'valkey', version: '9.0.1' },
         migrateSlotsCommand: true,
+        modulesBlockingMigration: ['ldap'],
         serverInfo: valkeyInfo.server,
       },
     ]);
     expect(info).toHaveBeenCalledWith('a');
     expect(migrateSlotsInfo).toHaveBeenCalledWith('a');
+    expect(modules).toHaveBeenCalledWith('a');
   });
 
-  it('sends INFO and COMMAND INFO to a primary at the same time', async () => {
+  it('sends INFO, COMMAND INFO and INFO modules to a primary at the same time', async () => {
     const started: string[] = [];
     let release: () => void = () => undefined;
     const gate = new Promise<void>((resolve) => (release = resolve));
@@ -51,24 +56,38 @@ describe('readPlacementPrimaryFacts', () => {
         await gate;
         return listedReply;
       },
+      modules: async () => {
+        started.push('modules');
+        await gate;
+        return modulesInfo;
+      },
     });
 
     await new Promise((resolve) => setImmediate(resolve));
-    expect(started).toEqual(['info', 'command']);
+    expect(started).toEqual(['info', 'command', 'modules']);
     release();
     await read;
   });
 
-  it('leaves the command unknown when COMMAND INFO fails, and the server when INFO fails', async () => {
+  it('leaves the command, the server and the modules unknown when their reads fail', async () => {
     const facts = await readPlacementPrimaryFacts([node('a', 'master', [[0, 1]])], {
       info: async () => undefined,
       migrateSlotsInfo: async () => {
         throw new Error('timed out');
       },
+      modules: async () => {
+        throw new Error('timed out');
+      },
     });
 
     expect(facts).toEqual([
-      { address: 'a:7000', server: null, migrateSlotsCommand: null, serverInfo: undefined },
+      {
+        address: 'a:7000',
+        server: null,
+        migrateSlotsCommand: null,
+        modulesBlockingMigration: null,
+        serverInfo: undefined,
+      },
     ]);
   });
 });

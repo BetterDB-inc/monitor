@@ -4,6 +4,8 @@ import {
   judgeUnconnectedPlacement,
   managedPlacementProvider,
   migrateSlotsListed,
+  moduleRefusalOf,
+  modulesBlockingMigration,
   type PlacementSupportFacts,
 } from '../placement-support';
 
@@ -281,6 +283,119 @@ describe('judgePlacementSupport', () => {
     });
   });
 
+  it('blocks Approve and Auto on a loaded module that cannot migrate slots, naming it per primary', () => {
+    const f = facts({
+      primaries: [
+        {
+          address: 'a:1',
+          server: valkey9,
+          migrateSlotsCommand: true,
+          modulesBlockingMigration: ['ldap', 'search'],
+        },
+        { address: 'b:2', server: valkey9, migrateSlotsCommand: true, modulesBlockingMigration: [] },
+        {
+          address: 'c:3',
+          server: valkey9,
+          migrateSlotsCommand: true,
+          modulesBlockingMigration: ['ldap'],
+        },
+      ],
+    });
+    expect(judgePlacementSupport(f).issues).toEqual([
+      {
+        reason: 'module_unsupported',
+        detail:
+          'CLUSTER MIGRATESLOTS refuses while a module that does not declare atomic slot migration support is loaded: a:1 loads ldap, search; c:3 loads ldap.',
+      },
+    ]);
+    expect(blockedBy(f)).toEqual({
+      observe: null,
+      recommend: null,
+      approve: 'module_unsupported',
+      auto: 'module_unsupported',
+    });
+  });
+
+  it('finds no module reason when every module can migrate slots, or modules were not checked', () => {
+    expect(
+      judgePlacementSupport(
+        facts({
+          primaries: [
+            { address: 'a:1', server: valkey9, migrateSlotsCommand: true, modulesBlockingMigration: [] },
+          ],
+        }),
+      ).issues,
+    ).toEqual([]);
+    expect(judgePlacementSupport(facts()).issues).toEqual([]);
+  });
+
+  it('marks module_unsupported unread when the modules of a primary could not be read', () => {
+    const verdict = judgePlacementSupport(
+      facts({
+        primaries: [
+          { address: 'a:1', server: valkey9, migrateSlotsCommand: true, modulesBlockingMigration: [] },
+          { address: 'b:2', server: valkey9, migrateSlotsCommand: true, modulesBlockingMigration: null },
+        ],
+      }),
+    );
+    expect(verdict.issues).toEqual([
+      {
+        reason: 'module_unsupported',
+        detail: 'Whether the loaded modules support atomic slot migration could not be read on b:2.',
+        unread: true,
+      },
+    ]);
+  });
+
+  it('leaves the modules to server_version on a server older than Valkey 9.0', () => {
+    const verdict = judgePlacementSupport(
+      facts({
+        primaries: [
+          {
+            address: 'a:1',
+            server: { dbType: 'valkey' as const, version: '8.1.0' },
+            migrateSlotsCommand: false,
+            modulesBlockingMigration: ['search'],
+          },
+        ],
+      }),
+    );
+    expect(verdict.issues.map((issue) => issue.reason)).toEqual(['server_version']);
+  });
+
+  it('blocks Approve and Auto on a module the server named when it refused a slot move', () => {
+    const f = facts({ moduleRefused: 'ldap' });
+    expect(judgePlacementSupport(f).issues).toEqual([
+      {
+        reason: 'module_unsupported',
+        detail:
+          'CLUSTER MIGRATESLOTS was refused because the module ldap does not support atomic slot migration.',
+      },
+    ]);
+    expect(blockedBy(f)).toMatchObject({ recommend: null, approve: 'module_unsupported' });
+  });
+
+  it('lists module_unsupported after command_unavailable and before acl', () => {
+    const verdict = judgePlacementSupport(
+      facts({
+        aclDenied: true,
+        primaries: [
+          {
+            address: 'a:1',
+            server: valkey9,
+            migrateSlotsCommand: false,
+            modulesBlockingMigration: ['ldap'],
+          },
+        ],
+      }),
+    );
+    expect(verdict.issues.map((issue) => issue.reason)).toEqual([
+      'command_unavailable',
+      'module_unsupported',
+      'acl',
+    ]);
+  });
+
   it('blocks Approve and Auto on acl and on the slot migration flag', () => {
     expect(blockedBy(facts({ aclDenied: true }))).toMatchObject({ recommend: null, approve: 'acl', auto: 'acl' });
     expect(blockedBy(facts({ slotMigrationFlag: false }))).toMatchObject({
@@ -453,6 +568,40 @@ describe('isAclRefusal', () => {
       ),
     ).toBe(true);
     expect(isAclRefusal("ERR I don't know about node b0000000")).toBe(false);
+  });
+});
+
+describe('modulesBlockingMigration', () => {
+  it('names each module that does not declare atomic slot migration support', () => {
+    const raw = [
+      '# Modules',
+      'module:name=ldap,ver=16843007,api=1,filters=0,usedby=[],using=[],options=[]',
+      'module:name=bf,ver=10001,api=1,filters=0,usedby=[],using=[],options=[handle-io-errors]',
+      'module:name=search,ver=66048,api=1,filters=0,usedby=[],using=[json],options=[handle-io-errors|handle-repl-async-load|no-implicit-signal-modified]',
+      'module:name=lua,ver=1,api=1,filters=0,usedby=[],using=[],options=[handle-repl-async-load|handle-atomic-slot-migration]',
+      '',
+    ].join('\r\n');
+    expect(modulesBlockingMigration(raw)).toEqual(['ldap', 'bf', 'search']);
+  });
+
+  it('finds none when every module declares it, or no module is loaded', () => {
+    expect(
+      modulesBlockingMigration(
+        '# Modules\r\nmodule:name=lua,ver=1,api=1,filters=0,usedby=[],using=[],options=[handle-repl-async-load|handle-atomic-slot-migration]\r\n',
+      ),
+    ).toEqual([]);
+    expect(modulesBlockingMigration('# Modules\r\n')).toEqual([]);
+  });
+});
+
+describe('moduleRefusalOf', () => {
+  it('names the module of a refusal for atomic slot migration support', () => {
+    expect(
+      moduleRefusalOf(
+        'ERR The module ldap does not support atomic slot migrations. Please ensure all modules have declared support for atomic slot migration and try again',
+      ),
+    ).toBe('ldap');
+    expect(moduleRefusalOf('NOPERM User monitor has no permissions')).toBeNull();
   });
 });
 

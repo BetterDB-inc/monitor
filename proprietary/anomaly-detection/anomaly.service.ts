@@ -7578,6 +7578,10 @@ export class AnomalyService
           'reading COMMAND INFO on the shard timed out',
           (client) => client.call('COMMAND', 'INFO', 'CLUSTER|MIGRATESLOTS'),
         ),
+      modules: (nodeId) =>
+        this.readShard(connectionId, nodeId, 'reading INFO modules on the shard timed out', (client) =>
+          client.info('modules'),
+        ),
     });
   }
 
