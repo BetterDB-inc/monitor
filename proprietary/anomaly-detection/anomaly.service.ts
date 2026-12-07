@@ -8744,7 +8744,13 @@ export class AnomalyService
       .filter((group) => {
         const eventId = eventIds.get(group.signature);
         const raised = eventId ? this.topologyDivergenceEventSeverity.get(eventId) : undefined;
-        return !!raised && outranksSeverity(divergenceSeverity(group), raised);
+        const raisedKinds = eventId ? this.topologyDivergenceEventKinds.get(eventId) : undefined;
+        // A confirmed role finding replaces an open event that was raised without it, so the
+        // event and webhook text name the role disagreement. Events adopted after a restart
+        // have their kinds restored (see adoptTopologyDivergenceEvents) so this still holds.
+        const roleConfirmed =
+          raisedKinds !== undefined && !raisedKinds.has('role') && group.disagreements.some((d) => d.kind === 'role');
+        return (!!raised && outranksSeverity(divergenceSeverity(group), raised)) || roleConfirmed;
       })
       .map((group) => group.signature);
   }
@@ -9018,6 +9024,12 @@ export class AnomalyService
       this.topologyDivergenceEventOwners.set(event.id, connectionId);
       this.topologyDivergenceEventSeverity.set(event.id, event.severity as AnomalySeverity);
       this.topologyDivergenceEventAt.set(event.id, event.timestamp);
+      if (store === this.topologyEventStores.divergence) {
+        // Kinds are not persisted, but the message names every kind the event was raised with
+        // (divergenceMessage lists "the role of ..." for a role finding). Restoring them lets a
+        // confirmed role finding still replace an event that was raised without it after a restart.
+        this.topologyDivergenceEventKinds.set(event.id, new Set(event.message.includes('the role of') ? ['role'] : []));
+      }
     }
     if (eventIds.size > 0) store.eventIds.set(connectionId, eventIds);
   }

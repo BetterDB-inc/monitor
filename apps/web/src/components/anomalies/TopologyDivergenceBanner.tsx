@@ -4,67 +4,37 @@ import { AlertTriangle } from 'lucide-react';
 import { incidentEventPath } from '@betterdb/shared';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert.tsx';
 import { Button } from '@/components/ui/button';
-import { metricsApi } from '@/api/metrics';
-import type { TopologyDivergenceDetail, TopologyDivergenceReport } from '@/types/metrics';
-
-function divergenceKey(detail: TopologyDivergenceDetail): string {
-  const sides = detail.sides
-    .map((side) => side.nodes.map((n) => n.nodeId).sort().join(','))
-    .join('|');
-  const kinds = detail.disagreements
-    .map((d) => `${d.kind}:${d.subject.map((s) => s.nodeId).sort().join(',')}`)
-    .sort()
-    .join(';');
-  return `${detail.since}:${sides}:${kinds}`;
-}
-
-function formatDivergenceSummary(detail: TopologyDivergenceDetail): string {
-  const left = detail.sides[0]?.nodes.map((n) => n.address || n.nodeId.slice(0, 8)).join(', ') ?? '';
-  const right = detail.sides[1]?.nodes.map((n) => n.address || n.nodeId.slice(0, 8)).join(', ') ?? '';
-  const kinds = [...new Set(detail.disagreements.map((d) => d.kind.replace('_', ' ')))].join(', ');
-  if (left && right) {
-    return `${left} disagrees with ${right} (${kinds}).`;
-  }
-  return `Cluster nodes disagree about ${kinds || 'cluster topology'}.`;
-}
+import type { DisagreementLine } from '@/types/anomaly';
 
 export function TopologyDivergenceBanner({
-  report,
+  disagreements,
 }: {
-  report: TopologyDivergenceReport | undefined;
+  disagreements: DisagreementLine[];
 }) {
-  const [dismissed, setDismissed] = useState<Set<string>>(new Set());
+  const [snoozed, setSnoozed] = useState<Set<string>>(new Set());
 
-  const active = (report?.divergences ?? []).filter(
-    (d) => d.confirmed && d.eventId !== null && !dismissed.has(divergenceKey(d)),
+  const active = disagreements.filter(
+    (line) => line.confirmed && line.eventId !== null && !snoozed.has(line.id),
   );
 
   if (active.length === 0) return null;
 
-  const dismiss = async (detail: TopologyDivergenceDetail) => {
-    if (!detail.eventId) return;
-    try {
-      const { success } = await metricsApi.resolveAnomalyEvent(detail.eventId);
-      if (!success) return;
-    } catch {
-      return;
-    }
-    const key = divergenceKey(detail);
-    setDismissed((prev) => {
+  const snooze = (id: string) => {
+    setSnoozed((prev) => {
       const next = new Set(prev);
-      next.add(key);
+      next.add(id);
       return next;
     });
   };
 
   return (
     <div className="space-y-2">
-      {active.map((detail) => {
-        const isCritical = detail.disagreements.some((d) => d.kind === 'slot_owner');
-        const key = divergenceKey(detail);
+      {active.map((line) => {
+        const isCritical = line.severity === 'critical';
+        const at = line.eventAt ?? line.since ?? line.lastSeenAt;
         return (
           <Alert
-            key={key}
+            key={line.id}
             variant={isCritical ? 'destructive' : 'default'}
             className={
               isCritical ? 'border-destructive' : 'border-yellow-500 text-yellow-500'
@@ -73,13 +43,21 @@ export function TopologyDivergenceBanner({
             <AlertTriangle className="w-4 h-4" />
             <AlertTitle>Cluster view disagreement</AlertTitle>
             <AlertDescription>
-              <p className="font-medium">{formatDivergenceSummary(detail)}</p>
+              <p className="font-medium">{line.text}</p>
               <div className="mt-2 flex items-center gap-2">
                 <Button size="sm" variant="outline" asChild>
-                  <Link to={incidentEventPath(detail.eventId!, detail.since)}>View anomaly</Link>
+                  <Link
+                    to={incidentEventPath(
+                      line.eventId!,
+                      at,
+                      line.eventConnectionId ?? undefined,
+                    )}
+                  >
+                    View anomaly
+                  </Link>
                 </Button>
-                <Button size="sm" variant="outline" onClick={() => dismiss(detail)}>
-                  Mark resolved
+                <Button size="sm" variant="outline" onClick={() => snooze(line.id)}>
+                  Snooze
                 </Button>
               </div>
             </AlertDescription>

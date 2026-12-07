@@ -34,7 +34,6 @@ import {
 } from '../components/cluster/ClusterDisagreements';
 import { TopologyDivergenceBanner } from '../components/anomalies/TopologyDivergenceBanner';
 import { buildSlotNodeMap } from '../types/cluster';
-import type { TopologyDivergenceReport } from '../types/metrics';
 import { formatBytes, formatDurationUs } from '../lib/utils';
 
 export function ClusterDashboard() {
@@ -97,13 +96,6 @@ export function ClusterDashboard() {
     refetchKey: currentConnection?.id,
   });
   const raftOutageActive = (raftHealthEvents ?? []).some((e) => e.severity === 'critical');
-
-  const { data: topologyDivergenceReport } = usePolling<TopologyDivergenceReport>({
-    fetcher: () => metricsApi.getTopologyDivergence(),
-    interval: 5000,
-    enabled: isClusterMode,
-    refetchKey: currentConnection?.id,
-  });
 
   const [tab, setTab] = useClusterTab();
   const disagreements = useClusterDisagreements(currentConnection?.id, shouldPoll);
@@ -327,7 +319,7 @@ export function ClusterDashboard() {
 
         {/* Overview Tab */}
         <TabsContent value="overview" className="space-y-4">
-          <TopologyDivergenceBanner report={topologyDivergenceReport ?? undefined} />
+          <TopologyDivergenceBanner disagreements={openDisagreements} />
 
           {/* Raft (Cluster V2) health — self-hides in legacy gossip mode */}
           <RaftHealthPanel clusterInfo={info} outageActive={raftOutageActive} />

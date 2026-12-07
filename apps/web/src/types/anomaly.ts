@@ -405,7 +405,7 @@ export interface IncidentTimeline {
   };
 }
 
-export type DivergenceKind = 'slot_owner' | 'config_epoch' | 'failure_flags' | 'membership';
+export type DivergenceKind = 'slot_owner' | 'config_epoch' | 'failure_flags' | 'membership' | 'role';
 
 export interface DivergenceNode {
   nodeId: string;

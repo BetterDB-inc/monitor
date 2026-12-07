@@ -817,9 +817,10 @@ export function settleOpenDivergences<G extends { signature: string } = Divergen
       kept.add(signature);
       continue;
     }
+    const disagreements = (entry.group as Partial<DivergenceGroup> | undefined)?.disagreements;
     const roleOnly =
-      (entry.group?.disagreements.length ?? 0) > 0 &&
-      entry.group!.disagreements.every((d) => d.kind === 'role');
+      (disagreements?.length ?? 0) > 0 &&
+      disagreements!.every((d) => d.kind === 'role');
     const recoveryRounds = roleOnly ? ROLE_RECOVERY_ROUNDS : input.minRounds;
     entry.clean += 1;
     if (entry.clean < recoveryRounds) kept.add(signature);
