@@ -165,7 +165,8 @@ export type ScaleNote =
   | 'memory_left_out'
   | 'cpu_left_out'
   | 'cap_applied'
-  | 'slot_stats_off';
+  | 'slot_stats_off'
+  | 'hot_key_present';
 
 export interface ScalePrimaryRead {
   nodeId: string;
@@ -217,6 +218,9 @@ export interface ScaleEvaluation {
   cpu: ScaleCpuRead;
   memory: ScaleMemoryRead;
   keyLevel: ScaleKeyLevel | null;
+  // Hot slots found on some primaries while the others are over the line on their own,
+  // so the recommendation stands. Null when there are none.
+  hotKeys?: ScaleKeyLevel | null;
   rebalanceShardId: string | null;
   notes: ScaleNote[];
   projection: ScaleProjection | null;
@@ -278,7 +282,7 @@ export interface ScaleActedOn {
 
 export type ScaleEvidence = Pick<
   ScaleEvaluation,
-  'cpu' | 'memory' | 'notes' | 'projection' | 'primaries' | 'context' | 'slotStats'
+  'cpu' | 'memory' | 'notes' | 'projection' | 'primaries' | 'context' | 'slotStats' | 'hotKeys'
 >;
 
 export interface ScaleRecommendation {
@@ -299,6 +303,10 @@ export interface ScaleRecommendation {
   revision: number;
   // The highest target announced; a raised target is announced only above it.
   highestTarget: number;
+  // The highest count of slot-owning primaries seen while the recommendation is open. A
+  // count above it marks the recommendation acted on; a primary drained and refilled
+  // does not.
+  highestShards: number;
   closedAt: number | null;
   currentShards: number;
   targetShards: number;

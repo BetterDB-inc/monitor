@@ -19,6 +19,7 @@ import {
   parseScaleRecommendationSettings,
   scaleRecommendationPath,
   type ClusterLoadTotal,
+  type ClusterNodeLoadSample,
   type ConnectionStatus,
   type IWebhookEventsProService,
   type PlacementSupport,
@@ -85,6 +86,8 @@ const HISTORY_LIMIT = 50;
 // A minute holds while per-slot or placement facts cannot be read, for at most this
 // long; after it the per-slot stats count as off.
 export const SCALE_HOLD_MAX_MS = 10 * 60_000;
+// The rows the adapters return from a series read by default.
+const SAMPLE_READ_FLOOR = 200_000;
 // A snooze, an unsnooze or a settings change that loses a write to another monitor reads
 // the record again this many times before it gives up.
 const WRITE_ATTEMPTS = 3;
@@ -155,6 +158,8 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
   // The latest minute an evaluation decided a hold for, per cluster. An evaluation that
   // started earlier and finishes later (a settings change) must not move the hold.
   private readonly holdDecidedAt = new Map<string, number>();
+  // The slot-owning primaries of each cluster at its last collection.
+  private readonly knownPrimaries = new Map<string, number>();
 
   constructor(
     @Inject('STORAGE_CLIENT') private readonly storage: StoragePort,
@@ -238,6 +243,7 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
       this.unsupportedSaved,
       this.holdingSince,
       this.holdDecidedAt,
+      this.knownPrimaries,
     ]) {
       for (const clusterId of cache.keys()) {
         if (!kept.has(clusterId)) cache.delete(clusterId);
@@ -339,6 +345,7 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
         `Scaling recommendation: ${result.missing.join(', ')} of ${clusterId} did not answer INFO; this minute is not counted`,
       );
     }
+    if (result.primaryCount !== null) this.knownPrimaries.set(clusterId, result.primaryCount);
     await this.storage.saveClusterNodeLoadSamples(result.samples);
   }
 
@@ -385,11 +392,7 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     now: number,
     observation: ShardLoadObservation,
   ): Promise<{ evaluation: ScaleEvaluation; held: boolean }> {
-    const samples = await this.storage.getClusterNodeLoadSamples({
-      clusterId,
-      from: now - settings.windowMinutes * 60_000,
-      to: now,
-    });
+    const samples = await this.samplesIn(clusterId, now - settings.windowMinutes * 60_000, now);
     const totals = settings.forecastDays === null ? [] : await this.totalsOf(clusterId, now);
     const input = { clusterId, now, settings, samples, totals, slotMoves: NO_SLOT_MOVES };
     // False when a later evaluation already decided the hold of this cluster.
@@ -435,6 +438,23 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     }
     endHold();
     return { evaluation: first, held: false };
+  }
+
+  // Every row of a range. The adapters return only the newest 200,000 rows unless asked
+  // for more, which a large cluster passes within a day: the limit follows the range and
+  // the primary count, with room for a count that changed inside the range.
+  private async samplesIn(
+    clusterId: string,
+    from: number,
+    to: number,
+  ): Promise<ClusterNodeLoadSample[]> {
+    const primaries =
+      this.knownPrimaries.get(clusterId) ??
+      (await this.storage.getScaleEvaluation(clusterId))?.currentShards ??
+      0;
+    const minutes = Math.ceil((to - from) / 60_000) + 1;
+    const limit = Math.max(SAMPLE_READ_FLOOR, minutes * Math.max(primaries, 1) * 2);
+    return this.storage.getClusterNodeLoadSamples({ clusterId, from, to, limit });
   }
 
   private async totalsOf(clusterId: string, now: number): Promise<ClusterLoadTotal[]> {
@@ -643,11 +663,7 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     const step = followActedOn(pending, evaluation, settings.windowMinutes, now);
     let record = step.record;
     if (step.due && judge) {
-      const samples = await this.storage.getClusterNodeLoadSamples({
-        clusterId,
-        from: step.due.from,
-        to: step.due.to,
-      });
+      const samples = await this.samplesIn(clusterId, step.due.from, step.due.to);
       const totals = record.rules.includes('memory_forecast')
         ? await this.storage.getClusterLoadTotals({
             clusterId,
@@ -875,11 +891,7 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
       this.openOf(clusterId),
       this.pendingOf(clusterId),
     ]);
-    const samples = await this.storage.getClusterNodeLoadSamples({
-      clusterId,
-      from: now - settings.windowMinutes * 60_000,
-      to: now,
-    });
+    const samples = await this.samplesIn(clusterId, now - settings.windowMinutes * 60_000, now);
     return {
       tier: 'pro',
       clusterId,

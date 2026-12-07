@@ -493,6 +493,7 @@ export const sweepFixtures: Record<string, SweepFixture> = {
           quietCountedAt: null,
           revision: 0,
           highestTarget: 5,
+          highestShards: 3,
           closedAt,
           currentShards: 3,
           targetShards: 4,

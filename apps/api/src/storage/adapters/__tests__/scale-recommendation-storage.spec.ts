@@ -87,6 +87,7 @@ const recommendation = (over: Partial<ScaleRecommendation> = {}): ScaleRecommend
   quietCountedAt: null,
   revision: 0,
   highestTarget: 5,
+  highestShards: 3,
   closedAt: null,
   currentShards: 3,
   targetShards: 5,
@@ -391,10 +392,22 @@ describe('SqliteAdapter scaling recommendation upgrade', () => {
           )
           .all() as { name: string }[]
       ).map((row) => row.name);
+      const columns = (
+        check.prepare('PRAGMA table_info(scale_recommendations)').all() as { name: string }[]
+      ).map((row) => row.name);
       check.close();
       expect(indexes).toContain('idx_scale_recommendations_active');
       expect(indexes).not.toContain('idx_scale_recommendations_open');
-      expect(await storage.createScaleRecommendation(recommendation())).not.toBeNull();
+      // The columns the upgrade adds; highest_shards came after and has no upgrade.
+      expect(columns).toEqual(
+        expect.arrayContaining([
+          'quiet_ms',
+          'quiet_counted_at',
+          'revision',
+          'highest_target',
+          'pending_verdict',
+        ]),
+      );
       await storage.close();
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });

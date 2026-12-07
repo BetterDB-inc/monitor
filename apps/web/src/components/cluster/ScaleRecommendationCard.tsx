@@ -237,7 +237,7 @@ function Recommended({
       {notes.length > 0 && (
         <ul aria-label="Notes" className="list-disc pl-5 text-muted-foreground">
           {notes.map((note) => (
-            <li key={note}>{noteText(note)}</li>
+            <li key={note}>{noteText(note, record.evidence.hotKeys)}</li>
           ))}
         </ul>
       )}

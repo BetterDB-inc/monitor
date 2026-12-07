@@ -19,6 +19,7 @@ function record(over: Partial<ScaleRecommendation> = {}): ScaleRecommendation {
     quietCountedAt: null,
     revision: 0,
     highestTarget: 5,
+    highestShards: 3,
     closedAt: 5 * HOUR,
     currentShards: 3,
     targetShards: 5,
