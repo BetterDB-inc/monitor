@@ -7402,6 +7402,10 @@ export class AnomalyService
     );
     const shards = this.rebalanceShards(sample, nodes, findings);
     const byNode = new Map(nodes.map((node) => [node.id, node]));
+    // A primary the policy already excludes cannot become a target, so a read
+    // that does not answer must not hold the refresh. One that is not excluded
+    // is still read, so it can be taken again once its modules answer.
+    const excluded = excludedPrimaryIds(stored.excludedShardIds, nodes);
     const leftOut = await this.unreadableEmptyPrimaries(
       connectionId,
       tracked.length === 0
@@ -7409,12 +7413,12 @@ export class AnomalyService
         : shards
             .filter((shard) => {
               if (shard.slotCount !== 0 || shard.state !== 'healthy') return false;
+              if (excluded.includes(shard.shardId)) return false;
               const node = byNode.get(shard.shardId);
               return !!node && node.flags.includes('master') && node.slots.length === 0;
             })
             .map((shard) => shard.shardId),
     );
-    const excluded = excludedPrimaryIds(stored.excludedShardIds, nodes);
     const added = leftOut.filter((id) => !excluded.includes(id));
     const policy: RebalancePolicy = {
       ...stored,
@@ -8122,6 +8126,31 @@ export class AnomalyService
       );
       return 'unknown';
     }
+  }
+
+  /**
+   * True when an approved move targets a healthy empty primary whose INFO
+   * modules failed. The cached plan can still name it until the next refresh.
+   * Moves to other primaries are not affected.
+   */
+  private async moveTargetsUnreadableEmpty(
+    connectionId: string,
+    plan: Pick<RebalancePlan, 'moves'>,
+    nodes: readonly DiscoveredNode[],
+  ): Promise<boolean> {
+    const ids = [
+      ...new Set(
+        plan.moves
+          .map((move) => move.targetShardId)
+          .filter((id) => {
+            const node = nodes.find((each) => each.id === id);
+            return node?.role === 'master' && node.state === 'healthy' && node.slots.length === 0;
+          }),
+      ),
+    ];
+    if (ids.length === 0) return false;
+    const unread = await this.unreadableEmptyPrimaries(connectionId, ids);
+    return unread.length > 0;
   }
 
   /** Empty primaries whose INFO modules failed. They are left out as move targets. */
@@ -12787,8 +12816,15 @@ export class AnomalyService
         nodes.map((node) => ({ id: node.id, master: node.masterId ?? '-' })),
       ),
     });
-    const failure = recheckFailure(approved, nodes) ?? (excluded ? 'policy_excludes' : undefined);
+    let failure = recheckFailure(approved, nodes) ?? (excluded ? 'policy_excludes' : undefined);
     const source = nodes.find((node) => node.id === plan.sourceShardId);
+    if (
+      !failure &&
+      source &&
+      (await this.moveTargetsUnreadableEmpty(connectionId, approved, nodes))
+    ) {
+      failure = 'policy_excludes';
+    }
     if (failure || !source) {
       this.hotShardRebalance.get(connectionId)?.delete(signature);
       this.refusedRebalancePlans.set(plan, 'plan_outdated');

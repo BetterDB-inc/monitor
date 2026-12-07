@@ -14,6 +14,7 @@ import {
   PlacementPolicyConflictError,
   PlacementPolicyError,
   PlacementPolicyUnreadableError,
+  MODULE_REFUSAL_TOPOLOGY_MS,
   rebalancePolicyOf,
 } from '../placement.service';
 import { DEFAULT_REBALANCE_POLICY } from '../../anomaly-detection/rebalance-planner';
@@ -2960,6 +2961,49 @@ describe('PlacementService', () => {
         ]);
         jest.setSystemTime(Date.now() + 31_000);
         expect(await refusedDetail()).toContain('was refused because the module ldap');
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('does not wait out a topology read that never finishes', async () => {
+      const { service, storage, anomaly, runner } = await setup();
+      await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+      let releaseTopology: (value: PlacementPrimaryRead[]) => void = () => undefined;
+      anomaly.readPlacementPrimaries.mockReturnValueOnce(
+        new Promise<PlacementPrimaryRead[]>((resolve) => {
+          releaseTopology = resolve;
+        }),
+      );
+      runner.run.mockResolvedValue({ status: 'refused', message: moduleRefusal, serverReply: true });
+      const refused = () =>
+        (service as unknown as { moduleRefused: Map<string, { module: string; topology: string | null }> })
+          .moduleRefused.get('seed');
+
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
+      try {
+        const run = service.runRebalance('seed', 'a', moves, actor);
+        await settled();
+        await jest.advanceTimersByTimeAsync(MODULE_REFUSAL_TOPOLOGY_MS);
+        await run;
+
+        expect(refused()).toEqual({ module: 'ldap', topology: null });
+        releaseTopology(primaries());
+        await settled();
+        expect(refused()).toEqual({ module: 'ldap', topology: null });
+
+        anomaly.readPlacementPrimaries.mockResolvedValue([
+          {
+            address: '10.9.9.9:1',
+            server: valkey9,
+            migrateSlotsCommand: true,
+            modulesBlockingMigration: null,
+          },
+        ]);
+        jest.setSystemTime(Date.now() + 31_000);
+        expect((await service.getStatus('seed')).support.modes.approve.blockedBy).toBe(
+          'module_unsupported',
+        );
       } finally {
         jest.useRealTimers();
       }

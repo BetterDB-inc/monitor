@@ -4347,6 +4347,61 @@ describe('AnomalyService', () => {
         expect(targets()[0]).toBe('d0000000');
       });
 
+      it('does not read modules on an empty primary the policy already excludes', async () => {
+        spreadLoad();
+        const modules: string[] = [];
+        const held = service as unknown as {
+          clusterDiscovery: unknown;
+          rebalancePolicyResolver: unknown;
+        };
+        const previousDiscovery = held.clusterDiscovery;
+        const previousResolver = held.rebalancePolicyResolver;
+        held.clusterDiscovery = {
+          getNodeConnection: jest.fn(async (nodeId: string) => ({
+            info: jest.fn(async (section?: string) => {
+              if (section === 'modules') {
+                modules.push(nodeId);
+                if (nodeId === 'e0000000') throw new Error('timed out');
+                return '# Modules\r\n';
+              }
+              return (
+                '# Memory\r\nused_memory:1\r\nmaxmemory:0\r\n' +
+                '# Keyspace\r\ndb0:keys=1,expires=0,avg_ttl=0\r\n' +
+                '# Server\r\nredis_version:7.2.4\r\nvalkey_version:9.0.1\r\n'
+              );
+            }),
+            call: jest.fn(async () => {
+              throw new Error('unused');
+            }),
+          })),
+          evictNodeClient: jest.fn(),
+          retainAddressConnections: jest.fn().mockResolvedValue(undefined),
+          releaseConnection: jest.fn().mockResolvedValue(undefined),
+          keepPingClients: jest.fn(),
+        };
+        service.setRebalancePolicyResolver(async () => ({
+          ...DEFAULT_REBALANCE_POLICY,
+          excludedShardIds: ['d0000000'],
+        }));
+        (ctx.client.getClusterNodes as jest.Mock).mockResolvedValue([
+          ...clusterNodes(),
+          { ...clusterNodes()[1], id: 'd0000000', address: '10.0.0.4:6379@16379' },
+          { ...clusterNodes()[1], id: 'e0000000', address: '10.0.0.5:6379@16379' },
+        ]);
+
+        try {
+          await step(HOT, 6);
+
+          expect(modules.length).toBeGreaterThan(0);
+          expect(modules.every((id) => id === 'e0000000')).toBe(true);
+          expect(targets()).not.toContain('d0000000');
+          expect(targets()).not.toContain('e0000000');
+        } finally {
+          held.clusterDiscovery = previousDiscovery;
+          held.rebalancePolicyResolver = previousResolver;
+        }
+      });
+
       it('counts replicas and takes an empty primary as a target', async () => {
         spreadLoad();
         const nodes = [
@@ -6345,6 +6400,58 @@ describe('AnomalyService', () => {
               status: 'ready',
               plan: { moves: [{ targetShardId: 'c0000000' }, { targetShardId: 'b0000000' }] },
             });
+          });
+
+          it('does not approve a move onto an empty primary whose modules cannot be read', async () => {
+            enable();
+            const { calls, discovery } = await planned();
+            const isolated = (discovery as any).discoverNodesIsolated as jest.Mock;
+            const nodes = await isolated();
+            isolated.mockImplementation(async () => [
+              ...nodes,
+              {
+                id: 'd0000000',
+                address: '10.0.0.4:6379',
+                role: 'master',
+                state: 'healthy',
+                flags: ['master'],
+                slots: [],
+              },
+            ]);
+            const connect = (discovery as any).getNodeConnection.getMockImplementation();
+            const asked: string[] = [];
+            let modulesReply: string | Error = new Error('timed out');
+            (discovery as any).getNodeConnection.mockImplementation(async (nodeId: string) => {
+              if (nodeId !== 'd0000000') return connect(nodeId);
+              return {
+                info: async () => {
+                  asked.push(nodeId);
+                  if (modulesReply instanceof Error) throw modulesReply;
+                  return modulesReply;
+                },
+              };
+            });
+            const ontoEmpty = [{ targetShardId: 'd0000000', ranges: [[110, 111]] as [number, number][] }];
+            addMove(ontoEmpty[0]);
+
+            expect(
+              await service.prepareSlotMove('conn-a', 'a0000000', MOVES, { part: true }),
+            ).toMatchObject({ status: 'ready', plan: { moves: [{ targetShardId: 'b0000000' }] } });
+            expect(asked).toEqual([]);
+
+            modulesReply = '# Modules\r\nmodule:name=ldap,ver=1,options=[]\r\n';
+            expect(
+              await service.prepareSlotMove('conn-a', 'a0000000', ontoEmpty, { part: true }),
+            ).toMatchObject({ status: 'ready', plan: { moves: [{ targetShardId: 'd0000000' }] } });
+            expect(asked).toEqual(['d0000000']);
+
+            modulesReply = new Error('timed out');
+            expect(
+              await service.prepareSlotMove('conn-a', 'a0000000', [...ontoEmpty, ...MOVES], {
+                part: true,
+              }),
+            ).toMatchObject({ status: 'changed', reason: 'policy_excludes' });
+            expect(calls).toEqual([]);
           });
 
           it('checks only the approved part of the plan for exclusions', async () => {

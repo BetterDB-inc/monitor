@@ -107,6 +107,10 @@ import {
   type PlacementClusterRead,
 } from './placement-facts';
 
+// Discovery of the seed has no deadline of its own. A refusal response must not
+// wait on it: when this passes, the refusal stays published with no topology.
+export const MODULE_REFUSAL_TOPOLOGY_MS = 2_000;
+
 const SUPPORT_CACHE_MS = 30_000;
 const POLICY_CACHE_MS = 30_000;
 const SHARD_NODES_TIMEOUT_MS = 2_000;
@@ -1028,13 +1032,19 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       this.moduleRefused.set(seedId, entry);
       this.supportCache.delete(seedId);
       this.supportReads.delete(seedId);
+      // A later rejection of the read must not surface after the deadline wins.
+      const reading = this.anomaly.readPlacementPrimaries(seedId).catch(() => null);
       try {
-        const primaries = await this.anomaly.readPlacementPrimaries(seedId);
+        const primaries = await withTimeout(
+          reading,
+          MODULE_REFUSAL_TOPOLOGY_MS,
+          'reading the primaries of a module refusal timed out',
+        );
         if (this.moduleRefused.get(seedId) === entry && primaries && primaries.length > 0) {
           entry.topology = topologyOf(primaries);
         }
       } catch {
-        // A failed read leaves no topology, and a later one must not fill that in.
+        // A failed or timed-out read leaves no topology, and a later one must not fill that in.
       }
       return;
     } else if (isAclRefusal(result.message)) {
