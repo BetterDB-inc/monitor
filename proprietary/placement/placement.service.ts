@@ -88,6 +88,7 @@ import {
 import { SYSTEM_MODE_CHANGE_ACTOR, SYSTEM_PLACEMENT_ACTOR } from './placement-actor';
 import {
   isAclRefusal,
+  moduleRefusalOf,
   judgePlacementSupport,
   judgeUnconnectedPlacement,
   managedPlacementProvider,
@@ -105,6 +106,10 @@ import {
   readPlacementCluster,
   type PlacementClusterRead,
 } from './placement-facts';
+
+// Discovery of the seed has no deadline of its own. A refusal response must not
+// wait on it: when this passes, the refusal stays published with no topology.
+export const MODULE_REFUSAL_TOPOLOGY_MS = 2_000;
 
 const SUPPORT_CACHE_MS = 30_000;
 const POLICY_CACHE_MS = 30_000;
@@ -277,6 +282,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   private readonly autoLaunchHolds = new Map<string, string>();
   private readonly nodeCpuReads = new Set<string>();
   private readonly aclDenied = new Map<string, string | null>();
+  private readonly moduleRefused = new Map<string, { module: string; topology: string | null }>();
   private readonly triggers = new PlacementTriggers();
   private readonly policyRefreshes = new Map<string, Promise<unknown>>();
   private readonly policyReads = new Map<string, Promise<PlacementPolicy | null>>();
@@ -1013,19 +1019,47 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       version: policy?.version ?? 0,
       pingBaseline: pingBaselineFrom(read?.nodeFacts ?? null, [shardId, ...targetsOf(confirmed)]),
     });
-    this.noteRefusal(seedId, result);
+    await this.noteRefusal(seedId, result);
     return result;
   }
 
-  private noteRefusal(
+  private async noteRefusal(
     seedId: string,
     result: RebalanceRunResult | PlacementApproveResult | PlacementRollbackResult,
-  ): void {
-    if (result.status === 'refused' && result.serverReply && isAclRefusal(result.message)) {
-      this.aclDenied.set(seedId, null);
+  ): Promise<void> {
+    if (result.status !== 'refused' || !result.serverReply) return;
+    const module = moduleRefusalOf(result.message);
+    if (module) {
+      // Publish before the topology read. A status read that finishes while
+      // that read is in flight must already see the refusal, and must not
+      // cache a verdict from before it. The topology is filled in afterwards
+      // only while this same refusal still owns the entry.
+      const entry: { module: string; topology: string | null } = { module, topology: null };
+      this.moduleRefused.set(seedId, entry);
       this.supportCache.delete(seedId);
       this.supportReads.delete(seedId);
+      // A later rejection of the read must not surface after the deadline wins.
+      const reading = this.anomaly.readPlacementPrimaries(seedId).catch(() => null);
+      try {
+        const primaries = await withTimeout(
+          reading,
+          MODULE_REFUSAL_TOPOLOGY_MS,
+          'reading the primaries of a module refusal timed out',
+        );
+        if (this.moduleRefused.get(seedId) === entry && primaries && primaries.length > 0) {
+          entry.topology = topologyOf(primaries);
+        }
+      } catch {
+        // A failed or timed-out read leaves no topology, and a later one must not fill that in.
+      }
+      return;
+    } else if (isAclRefusal(result.message)) {
+      this.aclDenied.set(seedId, null);
+    } else {
+      return;
     }
+    this.supportCache.delete(seedId);
+    this.supportReads.delete(seedId);
   }
 
   async listActions(
@@ -1148,7 +1182,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       },
       proposal,
     );
-    this.noteRefusal(seedId, result);
+    await this.noteRefusal(seedId, result);
     return result;
   }
 
@@ -1220,7 +1254,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       read.action,
       request,
     );
-    this.noteRefusal(read.action.connectionId, result);
+    await this.noteRefusal(read.action.connectionId, result);
     return result;
   }
 
@@ -1786,6 +1820,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       this.supportCache,
       this.supportReads,
       this.aclDenied,
+      this.moduleRefused,
       this.policyCache,
       this.policyGeneration,
       this.invalidWarned,
@@ -1811,10 +1846,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   private noteTopology(seedId: string, primaries: PlacementPrimaryRead[] | null): boolean {
     if (!this.aclDenied.has(seedId)) return false;
     if (!primaries || primaries.length === 0) return true;
-    const topology = primaries
-      .map((primary) => primary.address)
-      .sort()
-      .join(',');
+    const topology = topologyOf(primaries);
     const deniedAt = this.aclDenied.get(seedId);
     if (deniedAt === null) {
       this.aclDenied.set(seedId, topology);
@@ -1825,9 +1857,40 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     return false;
   }
 
+  private noteModules(seedId: string, primaries: PlacementPrimaryRead[] | null): string | null {
+    const refused = this.moduleRefused.get(seedId);
+    if (!refused) return null;
+    if (!primaries || primaries.length === 0) return refused.module;
+    // Drop the refusal only when every checked primary reports no blocking
+    // module. A read that still names one, or that failed on a primary that
+    // owns slots, keeps it. A primary that owns no slots does not: one whose
+    // modules could not be read is left out as a target, and one that is down
+    // was not read at all. Either way a refusal stored with no topology can
+    // still clear.
+    const clean = primaries.every((primary) => {
+      const modules = primary.modulesBlockingMigration;
+      if (modules == null) return primary.ownsNoSlots === true;
+      return modules.length === 0;
+    });
+    if (clean) {
+      this.moduleRefused.delete(seedId);
+      return null;
+    }
+    // No topology was stored with the refusal. Do not attach this read's
+    // primaries to it: they may not be the ones the move was refused on.
+    if (refused.topology === null) return refused.module;
+    if (refused.topology === topologyOf(primaries)) return refused.module;
+    this.moduleRefused.delete(seedId);
+    return null;
+  }
+
   private async judge(seedId: string, readPrimaries: boolean): Promise<PlacementSupport> {
     const licenceSettled = this.licenceSettled();
     const autoEntitled = this.autoEntitled();
+    // A move can be refused while this read is in flight. The refusal stored
+    // then is newer than these primaries, so this read must not clear it or
+    // cache a verdict from before it.
+    const refusedAtStart = this.moduleRefused.get(seedId);
     const config = this.registry.getConfig(seedId);
     const client = this.registry.get(seedId);
     let clusterEnabled: boolean;
@@ -1849,6 +1912,8 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
         ])
       : [true, null];
     const managedBuild = primaries?.find((primary) => isManagedProviderBuild(primary.serverInfo));
+    const refusedNow = this.moduleRefused.get(seedId);
+    const refusalMoved = refusedNow !== refusedAtStart;
     const support = judgePlacementSupport({
       clusterEnabled,
       clusterUnread,
@@ -1860,6 +1925,10 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       dialsDataNodes: dialed,
       primaries,
       aclDenied: readPrimaries ? this.noteTopology(seedId, primaries) : this.aclDenied.has(seedId),
+      moduleRefused:
+        readPrimaries && !refusalMoved
+          ? this.noteModules(seedId, primaries)
+          : (refusedNow?.module ?? null),
       slotMigrationFlag: this.slotMigrationOn(),
       memoryStorage: this.memoryStorage(),
       signIn: this.workspace?.enabled === true,
@@ -1867,7 +1936,11 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       autoFlag: String(this.config.get('BETTERDB_PLACEMENT_AUTO')) === 'true',
       autoEntitled,
     });
-    if (readPrimaries && !support.issues.some((issue) => issue.reason === 'not_connected')) {
+    if (
+      readPrimaries &&
+      !refusalMoved &&
+      !support.issues.some((issue) => issue.reason === 'not_connected')
+    ) {
       this.supportCache.set(seedId, { at: Date.now(), support, licenceSettled, autoEntitled });
     }
     return support;
@@ -1881,6 +1954,13 @@ function namesAPlan(rebalance: ServedHotShardDetail['rebalance']): boolean {
     (rebalance.reason === 'covered_by_other_plan' ||
       rebalance.reason === 'conflicts_with_other_plan')
   );
+}
+
+function topologyOf(primaries: readonly PlacementPrimaryRead[]): string {
+  return primaries
+    .map((primary) => primary.address)
+    .sort()
+    .join(',');
 }
 
 function targetsOf(moves: readonly { targetShardId: string }[]): string[] {

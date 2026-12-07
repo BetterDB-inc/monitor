@@ -14,6 +14,7 @@ import {
   PlacementPolicyConflictError,
   PlacementPolicyError,
   PlacementPolicyUnreadableError,
+  MODULE_REFUSAL_TOPOLOGY_MS,
   rebalancePolicyOf,
 } from '../placement.service';
 import { DEFAULT_REBALANCE_POLICY } from '../../anomaly-detection/rebalance-planner';
@@ -79,6 +80,9 @@ function polledNodes(replicaEpoch: number): ClusterNode[] {
     { id: 'b2', flags: ['slave'], master: 'b', configEpoch: replicaEpoch },
   ] as unknown as ClusterNode[];
 }
+
+const moduleRefusal =
+  'ERR The module ldap does not support atomic slot migrations. Please ensure all modules have declared support for atomic slot migration and try again';
 
 function primaries(): PlacementPrimaryRead[] {
   return [
@@ -2740,6 +2744,331 @@ describe('PlacementService', () => {
       },
     );
 
+    it('records a module the server named when it refused the slot move', async () => {
+      const { service, storage, runner } = await setup();
+      await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+      runner.run.mockResolvedValue({ status: 'refused', message: moduleRefusal, serverReply: true });
+      await service.runRebalance('seed', 'a', moves, actor);
+      const status = await service.getStatus('seed');
+      expect(status.support.modes.approve.blockedBy).toBe('module_unsupported');
+      expect(status.support.issues.find((issue) => issue.reason === 'module_unsupported')?.detail).toContain(
+        'ldap',
+      );
+    });
+
+    it('drops a refused module once a read finds every module of every primary able to migrate', async () => {
+      const { service, storage, anomaly, runner } = await setup();
+      await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+      runner.run.mockResolvedValue({ status: 'refused', message: moduleRefusal, serverReply: true });
+      await service.runRebalance('seed', 'a', moves, actor);
+      expect((await service.getStatus('seed')).support.modes.approve.blockedBy).toBe(
+        'module_unsupported',
+      );
+      jest.useFakeTimers({ now: Date.now() + 31_000, doNotFake: ['nextTick', 'setImmediate'] });
+      try {
+        expect((await service.getStatus('seed')).support.modes.approve.blockedBy).toBe(
+          'module_unsupported',
+        );
+        anomaly.readPlacementPrimaries.mockResolvedValue(
+          primaries().map((primary) => ({ ...primary, modulesBlockingMigration: [] })),
+        );
+        jest.setSystemTime(Date.now() + 31_000);
+        expect(
+          (await service.getStatus('seed')).support.issues.map((issue) => issue.reason),
+        ).not.toContain('module_unsupported');
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('keeps a refused module while a primary still loads one', async () => {
+      const { service, storage, anomaly, runner } = await setup();
+      await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+      runner.run.mockResolvedValue({ status: 'refused', message: moduleRefusal, serverReply: true });
+      await service.runRebalance('seed', 'a', moves, actor);
+      jest.useFakeTimers({ now: Date.now() + 31_000, doNotFake: ['nextTick', 'setImmediate'] });
+      try {
+        anomaly.readPlacementPrimaries.mockResolvedValue(
+          primaries().map((primary, index) => ({
+            ...primary,
+            modulesBlockingMigration: index === 0 ? ['ldap'] : [],
+          })),
+        );
+        jest.setSystemTime(Date.now() + 31_000);
+        const named = await service.getStatus('seed');
+        expect(named.support.modes.approve.blockedBy).toBe('module_unsupported');
+        expect(
+          named.support.issues.find((issue) => issue.reason === 'module_unsupported')?.detail,
+        ).toContain('ldap');
+
+        anomaly.readPlacementPrimaries.mockResolvedValue(
+          primaries().map((primary) => ({ ...primary, modulesBlockingMigration: null })),
+        );
+        jest.setSystemTime(Date.now() + 31_000);
+        expect(
+          (await service.getStatus('seed')).support.issues.find(
+            (issue) => issue.reason === 'module_unsupported',
+          )?.detail,
+        ).toContain('was refused because the module ldap');
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('drops a refused module when the primaries change, even if their modules cannot be read', async () => {
+      const { service, storage, anomaly, runner } = await setup();
+      await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+      runner.run.mockResolvedValue({ status: 'refused', message: moduleRefusal, serverReply: true });
+      await service.runRebalance('seed', 'a', moves, actor);
+      jest.useFakeTimers({ now: Date.now() + 31_000, doNotFake: ['nextTick', 'setImmediate'] });
+      try {
+        anomaly.readPlacementPrimaries.mockResolvedValue([
+          ...primaries().map((primary) => ({ ...primary, modulesBlockingMigration: null })),
+          {
+            address: '10.0.0.4:7004',
+            server: valkey9,
+            migrateSlotsCommand: true,
+            modulesBlockingMigration: null,
+          },
+        ]);
+        jest.setSystemTime(Date.now() + 31_000);
+        expect(
+          (await service.getStatus('seed')).support.issues.find(
+            (issue) => issue.reason === 'module_unsupported',
+          ),
+        ).toEqual({
+          reason: 'module_unsupported',
+          detail:
+            'Whether the loaded modules support atomic slot migration could not be read on 10.0.0.1:7001, 10.0.0.2:7002, 10.0.0.3:7003, 10.0.0.4:7004.',
+          unread: true,
+        });
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('drops a refusal with no topology once the checked primaries read clean, even when an empty primary could not', async () => {
+      const { service, storage, anomaly, runner } = await setup();
+      await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+      anomaly.readPlacementPrimaries.mockRejectedValueOnce(new Error('boom'));
+      runner.run.mockResolvedValue({ status: 'refused', message: moduleRefusal, serverReply: true });
+      await service.runRebalance('seed', 'a', moves, actor);
+      jest.useFakeTimers({ now: Date.now() + 31_000, doNotFake: ['nextTick', 'setImmediate'] });
+      try {
+        anomaly.readPlacementPrimaries.mockResolvedValue([
+          ...primaries().map((primary) => ({ ...primary, modulesBlockingMigration: [] })),
+          {
+            address: '10.0.0.4:7004',
+            server: null,
+            migrateSlotsCommand: null,
+            ownsNoSlots: true,
+            modulesUnreadable: true,
+          },
+        ]);
+        jest.setSystemTime(Date.now() + 31_000);
+        expect(
+          (await service.getStatus('seed')).support.issues.map((issue) => issue.reason),
+        ).not.toContain('module_unsupported');
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('drops a refusal with no topology once the checked primaries read clean, even when an empty primary is down', async () => {
+      const { service, storage, anomaly, runner } = await setup();
+      await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+      anomaly.readPlacementPrimaries.mockRejectedValueOnce(new Error('boom'));
+      runner.run.mockResolvedValue({ status: 'refused', message: moduleRefusal, serverReply: true });
+      await service.runRebalance('seed', 'a', moves, actor);
+      jest.useFakeTimers({ now: Date.now() + 31_000, doNotFake: ['nextTick', 'setImmediate'] });
+      try {
+        anomaly.readPlacementPrimaries.mockResolvedValue([
+          ...primaries().map((primary) => ({ ...primary, modulesBlockingMigration: [] })),
+          {
+            address: '10.0.0.4:7004',
+            server: null,
+            migrateSlotsCommand: null,
+            ownsNoSlots: true,
+          },
+        ]);
+        jest.setSystemTime(Date.now() + 31_000);
+        expect(
+          (await service.getStatus('seed')).support.issues.map((issue) => issue.reason),
+        ).not.toContain('module_unsupported');
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('keeps a refused module when a primary that owns slots could not be read, beside a down empty primary', async () => {
+      const { service, storage, anomaly, runner } = await setup();
+      await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+      anomaly.readPlacementPrimaries.mockRejectedValueOnce(new Error('boom'));
+      runner.run.mockResolvedValue({ status: 'refused', message: moduleRefusal, serverReply: true });
+      await service.runRebalance('seed', 'a', moves, actor);
+      jest.useFakeTimers({ now: Date.now() + 31_000, doNotFake: ['nextTick', 'setImmediate'] });
+      try {
+        anomaly.readPlacementPrimaries.mockResolvedValue([
+          ...primaries().map((primary, index) => ({
+            ...primary,
+            modulesBlockingMigration: index === 0 ? null : [],
+          })),
+          {
+            address: '10.0.0.4:7004',
+            server: null,
+            migrateSlotsCommand: null,
+            ownsNoSlots: true,
+          },
+        ]);
+        jest.setSystemTime(Date.now() + 31_000);
+        expect((await service.getStatus('seed')).support.modes.approve.blockedBy).toBe(
+          'module_unsupported',
+        );
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('does not attach a later topology to a refusal whose primaries could not be read', async () => {
+      const { service, storage, anomaly, runner } = await setup();
+      await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+      anomaly.readPlacementPrimaries.mockRejectedValueOnce(new Error('boom'));
+      runner.run.mockResolvedValue({ status: 'refused', message: moduleRefusal, serverReply: true });
+      await service.runRebalance('seed', 'a', moves, actor);
+      jest.useFakeTimers({ now: Date.now() + 31_000, doNotFake: ['nextTick', 'setImmediate'] });
+      try {
+        const refusedDetail = async () =>
+          (await service.getStatus('seed')).support.issues.find(
+            (issue) => issue.reason === 'module_unsupported',
+          )?.detail;
+        anomaly.readPlacementPrimaries.mockResolvedValue([
+          {
+            address: '10.9.9.9:1',
+            server: valkey9,
+            migrateSlotsCommand: true,
+            modulesBlockingMigration: null,
+          },
+        ]);
+        jest.setSystemTime(Date.now() + 31_000);
+        expect(await refusedDetail()).toContain('was refused because the module ldap');
+        anomaly.readPlacementPrimaries.mockResolvedValue([
+          {
+            address: '10.8.8.8:1',
+            server: valkey9,
+            migrateSlotsCommand: true,
+            modulesBlockingMigration: null,
+          },
+        ]);
+        jest.setSystemTime(Date.now() + 31_000);
+        expect(await refusedDetail()).toContain('was refused because the module ldap');
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('does not wait out a topology read that never finishes', async () => {
+      const { service, storage, anomaly, runner } = await setup();
+      await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+      let releaseTopology: (value: PlacementPrimaryRead[]) => void = () => undefined;
+      anomaly.readPlacementPrimaries.mockReturnValueOnce(
+        new Promise<PlacementPrimaryRead[]>((resolve) => {
+          releaseTopology = resolve;
+        }),
+      );
+      runner.run.mockResolvedValue({ status: 'refused', message: moduleRefusal, serverReply: true });
+      const refused = () =>
+        (service as unknown as { moduleRefused: Map<string, { module: string; topology: string | null }> })
+          .moduleRefused.get('seed');
+
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
+      try {
+        const run = service.runRebalance('seed', 'a', moves, actor);
+        await settled();
+        await jest.advanceTimersByTimeAsync(MODULE_REFUSAL_TOPOLOGY_MS);
+        await run;
+
+        expect(refused()).toEqual({ module: 'ldap', topology: null });
+        releaseTopology(primaries());
+        await settled();
+        expect(refused()).toEqual({ module: 'ldap', topology: null });
+
+        anomaly.readPlacementPrimaries.mockResolvedValue([
+          {
+            address: '10.9.9.9:1',
+            server: valkey9,
+            migrateSlotsCommand: true,
+            modulesBlockingMigration: null,
+          },
+        ]);
+        jest.setSystemTime(Date.now() + 31_000);
+        expect((await service.getStatus('seed')).support.modes.approve.blockedBy).toBe(
+          'module_unsupported',
+        );
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('records a module refusal before it reads which primaries it belongs to', async () => {
+      const { service, storage, anomaly, runner } = await setup();
+      await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+      let releaseTopology: (value: PlacementPrimaryRead[]) => void = () => undefined;
+      runner.run.mockImplementationOnce(async () => {
+        anomaly.readPlacementPrimaries.mockReturnValueOnce(
+          new Promise<PlacementPrimaryRead[]>((resolve) => {
+            releaseTopology = resolve;
+          }),
+        );
+        return { status: 'refused', message: moduleRefusal, serverReply: true };
+      });
+
+      const run = service.runRebalance('seed', 'a', moves, actor);
+      for (let i = 0; i < 50 && anomaly.readPlacementPrimaries.mock.calls.length < 1; i += 1) {
+        await settled();
+      }
+      // The topology read is in flight and the refusal is already recorded.
+      expect(anomaly.readPlacementPrimaries).toHaveBeenCalledTimes(1);
+      expect((await service.getStatus('seed')).support.modes.approve.blockedBy).toBe(
+        'module_unsupported',
+      );
+      releaseTopology(primaries());
+      await run;
+      expect((await service.getStatus('seed')).support.modes.approve.blockedBy).toBe(
+        'module_unsupported',
+      );
+    });
+
+    it('keeps a refused module when a status read started before the refusal returns clean', async () => {
+      const { service, storage, anomaly, runner } = await setup();
+      await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+      let answerPrimaries: (value: PlacementPrimaryRead[]) => void = () => {};
+      anomaly.readPlacementPrimaries.mockReturnValueOnce(
+        new Promise<PlacementPrimaryRead[]>((resolve) => {
+          answerPrimaries = resolve;
+        }),
+      );
+      let refuse: (value: unknown) => void = () => {};
+      runner.run.mockReturnValueOnce(
+        new Promise((resolve) => {
+          refuse = resolve;
+        }),
+      );
+      const run = service.runRebalance('seed', 'a', moves, actor);
+      await settled();
+      const read = service.getStatus('seed');
+      for (let i = 0; i < 20 && anomaly.readPlacementPrimaries.mock.calls.length === 0; i += 1) {
+        await settled();
+      }
+      expect(anomaly.readPlacementPrimaries).toHaveBeenCalledTimes(1);
+      refuse({ status: 'refused', message: moduleRefusal, serverReply: true });
+      await run;
+      answerPrimaries(primaries().map((primary) => ({ ...primary, modulesBlockingMigration: [] })));
+      await read;
+      expect((await service.getStatus('seed')).support.modes.approve.blockedBy).toBe(
+        'module_unsupported',
+      );
+    });
+
     it('keeps acl until the primaries of the cluster change', async () => {
       const { service, storage, anomaly, runner } = await setup();
       await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
@@ -3225,6 +3554,18 @@ describe('PlacementService in Approve mode', () => {
     await expect(service.setMode('seed', 'approve')).rejects.toMatchObject({
       blockedBy: 'no_sign_in',
     });
+  });
+
+  it('runs the cluster as Recommend once the server refuses an approved move for a module', async () => {
+    const { service, storage, runner } = await approving();
+    await propose(storage);
+    runner.approve.mockResolvedValue({ status: 'refused', message: moduleRefusal, serverReply: true });
+
+    await service.approveAction('seed', 'p1', moves, request);
+
+    const status = await service.getStatus('seed');
+    expect(status.support.modes.approve.blockedBy).toBe('module_unsupported');
+    expect(status.effectiveMode).toBe('recommend');
   });
 
   it('starts a proposal approved with the moves it showed and records who approved it', async () => {
