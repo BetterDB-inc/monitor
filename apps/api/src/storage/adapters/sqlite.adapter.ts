@@ -3232,8 +3232,8 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         value, baseline, std_dev, z_score, threshold,
         message, correlation_id, related_metrics, replica_addr, node_addr, node, dedupe_key, commands, event_sequence,
         kind, retry_trigger, resolved, resolved_at, duration_ms,
-        source_host, source_port, connection_id, scope_id
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        source_host, source_port, connection_id, scope_id, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         correlation_id = COALESCE(excluded.correlation_id, anomaly_events.correlation_id),
         related_metrics = COALESCE(excluded.related_metrics, anomaly_events.related_metrics),
@@ -3280,6 +3280,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       event.sourcePort || null,
       connectionId,
       event.scopeId ?? null,
+      Date.now(),
     );
   }
 
@@ -3292,8 +3293,8 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         value, baseline, std_dev, z_score, threshold,
         message, correlation_id, related_metrics, replica_addr, node_addr, node, dedupe_key, commands, event_sequence,
         kind, retry_trigger, resolved, resolved_at, duration_ms,
-        source_host, source_port, connection_id, scope_id
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        source_host, source_port, connection_id, scope_id, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         correlation_id = COALESCE(excluded.correlation_id, anomaly_events.correlation_id),
         related_metrics = COALESCE(excluded.related_metrics, anomaly_events.related_metrics),
@@ -3342,6 +3343,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
           event.sourcePort || null,
           connId,
           event.scopeId ?? null,
+          Date.now(),
         );
       }
     });
@@ -3369,8 +3371,11 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       params.push(options.endTime);
     }
     if (options.savedAfter !== undefined) {
+      // The column default, and rows written before created_at was stored
+      // explicitly, are truncated to the start of the second. A cursor inside
+      // that second still has to see a row inserted later in it.
       conditions.push('created_at >= ?');
-      params.push(options.savedAfter);
+      params.push(Math.floor(options.savedAfter / 1000) * 1000);
     }
     if (options.severity) {
       conditions.push('severity = ?');

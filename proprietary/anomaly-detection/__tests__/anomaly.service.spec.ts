@@ -6035,6 +6035,46 @@ describe('AnomalyService', () => {
             expect(second.firings).toEqual([]);
           });
 
+          it('reads a recovered firing the timeline filter drops below an older scan cut', async () => {
+            const openedAt = clock - 90 * 60_000;
+            const cutAt = clock - 110 * 60_000;
+            const read = jest.spyOn(service as any, 'readIncidentTimelines');
+            read.mockResolvedValueOnce([]);
+            const first = await service.placementIncidents('conn-a');
+            expect(first.firings).toEqual([]);
+            expect(first.levelCoveredFrom).toBeUndefined();
+
+            read.mockImplementationOnce(async (...args: unknown[]) => {
+              (args[4] as { cutAt: number | null }).cutAt = cutAt;
+              return [];
+            });
+            const ends: Array<number | undefined> = [];
+            storage.getAnomalyEvents.mockImplementation(async ({ startTime = 0, endTime, resolved }) => {
+              if (resolved === false) return [];
+              ends.push(endTime);
+              return openedAt >= startTime && openedAt <= (endTime ?? Infinity)
+                ? [
+                    {
+                      id: 'recovered',
+                      connectionId: 'conn-a',
+                      metricType: 'memory_used',
+                      timestamp: openedAt,
+                      resolved: true,
+                      node: { nodeId: 'c0000000' },
+                    },
+                  ]
+                : [];
+            });
+
+            const second = await service.placementIncidents('conn-a');
+
+            expect(second.firings).toEqual([
+              { metricType: 'memory_used', nodeId: 'c0000000', openedAt },
+            ]);
+            expect(second.levelCoveredFrom).toBeUndefined();
+            expect(ends).toContain(clock - 60 * 60_000);
+          });
+
           it('reads a level firing the capped incident scan dropped below its cut', async () => {
             const openedAt = clock - 30 * 60_000;
             const cutAt = clock - 10 * 60_000;

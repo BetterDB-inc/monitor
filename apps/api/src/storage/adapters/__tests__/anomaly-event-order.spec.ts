@@ -134,5 +134,23 @@ describe.each<[string, AdapterFactory]>(adapters)(
 
       expect(rows.map((r) => r.id)).toEqual([late]);
     });
+
+    it('keeps a row inserted later in the same second as the cursor', async () => {
+      const intoSecond = Date.now() % 1000;
+      if (intoSecond > 700) {
+        await new Promise((resolve) => setTimeout(resolve, 1000 - intoSecond + 20));
+      }
+      const cursor = Date.now();
+      const id = randomUUID();
+      await storage.saveAnomalyEvent(event(id, 500), CONN);
+
+      const rows = await storage.getAnomalyEvents({
+        connectionId: CONN,
+        savedAfter: cursor,
+        order: 'asc',
+      });
+
+      expect(rows.map((r) => r.id)).toEqual([id]);
+    });
   },
 );

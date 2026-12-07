@@ -7795,6 +7795,10 @@ export class AnomalyService
     // capped scan is a hole, and so is a late-save read that stops early: the
     // day stays uncovered until that read finishes.
     const timelineFrom = scan.cutAt ?? from;
+    // The timeline keeps an incident only when it lasts until `from`. A scan
+    // cut older than that drops what it did load in between, so the firing
+    // read continues to `from`. A newer cut still stops the read there.
+    const gapEnd = Math.max(from, timelineFrom);
     const cappedHole = scan.cutAt !== null && scan.cutAt > from;
     const previousTo = earlier?.levelScannedTo ?? null;
     const previouslyCovered =
@@ -7809,10 +7813,10 @@ export class AnomalyService
         : undefined;
     const gapCut: IncidentScanCut = { cutAt: null };
     const gap =
-      loadFrom < timelineFrom
-        ? await this.loadIncidentEvents(connectionId, loadFrom, timelineFrom, gapCut, savedAfter)
+      loadFrom < gapEnd
+        ? await this.loadIncidentEvents(connectionId, loadFrom, gapEnd, gapCut, savedAfter)
         : [];
-    const scannedFrom = gapCut.cutAt ?? (loadFrom < timelineFrom ? loadFrom : timelineFrom);
+    const scannedFrom = gapCut.cutAt ?? (loadFrom < gapEnd ? loadFrom : gapEnd);
     const levelCoveredFrom =
       gapCut.cutAt !== null
         ? gapCut.cutAt
@@ -7821,7 +7825,7 @@ export class AnomalyService
           : scannedFrom;
     const firings = this.placementLevelFirings(
       incidents,
-      [...gap, ...this.cachedIncidentEvents(connectionId, dayAgo, timelineFrom)],
+      [...gap, ...this.cachedIncidentEvents(connectionId, dayAgo, gapEnd)],
       earlier?.firings ?? [],
       dayAgo,
     );
