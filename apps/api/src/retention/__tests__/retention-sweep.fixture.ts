@@ -503,6 +503,7 @@ export const sweepFixtures: Record<string, SweepFixture> = {
           snooze: null,
           actedOn: null,
           clearedReason: null,
+          clearedBlockers: null,
         });
       }
     },

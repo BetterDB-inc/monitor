@@ -47,8 +47,8 @@ export interface ScaleInInput {
   // A scale-out recommendation is open, snoozed or being measured.
   scaleOutActive: boolean;
   // The last 60 minutes as one summary, read only while a scale-in recommendation is
-  // open, so a lasting rise is seen before its hour is complete. Used when 48 of the
-  // minutes are covered. Opening a recommendation uses complete hours only.
+  // open, so a lasting rise is seen before its hour is complete. It counts for a measure
+  // when 48 of its minutes are covered. Opening a recommendation uses complete hours only.
   recent?: ScaleLoadHour | null;
   // A recommendation cleared because removing a shard was no longer safe; none opens
   // again before this time.
@@ -134,6 +134,9 @@ function measureOf(
     covered += minutes;
     avgSum += avg * minutes;
     maxSum += max * minutes;
+    // A few measured minutes do not make an hour: it can be the busiest hour only with
+    // 48 of them for this measure.
+    if (minutes < SCALE_IN_RECENT_MIN_MINUTES) continue;
     if (!busiestHour || avg > busiestHour.avg) busiestHour = { from: hour.from, avg, max };
     if (peakMax === null || max > peakMax) peakMax = max;
   }
@@ -259,11 +262,9 @@ export function evaluateScaleIn(
   const today = from + SCALE_IN_HISTORY_MS;
   const hours = input.hours.filter((hour) => hour.from >= from && hour.from < input.end);
   const completeDays = hours.filter((hour) => hour.from < today);
-  // The load rules of an open recommendation also read the last 60 minutes, when 48 of
-  // them are covered.
-  const recent =
-    input.recent && input.recent.minutes >= SCALE_IN_RECENT_MIN_MINUTES ? input.recent : null;
-  const loadHours = recent ? [...hours, recent] : hours;
+  // The load rules of an open recommendation also read the last 60 minutes. Like any
+  // hour, they count for a measure once 48 of its minutes are covered.
+  const loadHours = input.recent ? [...hours, input.recent] : hours;
   const shards = evaluation.currentShards;
   const primaries = evaluation.primaries;
   const minutes = completeDays.reduce((sum, hour) => sum + hour.minutes, 0);

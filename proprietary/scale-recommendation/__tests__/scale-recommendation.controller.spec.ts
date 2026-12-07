@@ -80,6 +80,7 @@ async function setup(licensed: boolean) {
     snooze: null,
     actedOn: null,
     clearedReason: null,
+    clearedBlockers: null,
   });
   return { storage, service, controller: new ScaleRecommendationController(service) };
 }

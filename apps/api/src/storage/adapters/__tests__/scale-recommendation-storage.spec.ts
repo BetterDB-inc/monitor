@@ -107,6 +107,7 @@ const recommendation = (over: Partial<ScaleRecommendation> = {}): ScaleRecommend
   snooze: null,
   actedOn: null,
   clearedReason: null,
+  clearedBlockers: null,
   ...over,
 });
 
@@ -263,22 +264,27 @@ describe.each(adapters)('%s scaling recommendation storage', (_name, make) => {
     ).toEqual(['rec-in', 'rec-1']);
   });
 
-  it('keeps the reason a record was cleared for', async () => {
+  it('keeps the reason a record was cleared for, and its causes', async () => {
     await storage.createScaleRecommendation(recommendation({ direction: 'in' }));
     const read = (await storage.getScaleRecommendation('rec-1')) as ScaleRecommendation;
-    expect(read.clearedReason).toBeNull();
+    expect(read).toMatchObject({ clearedReason: null, clearedBlockers: null });
     await storage.updateScaleRecommendation({
       ...read,
       status: 'cleared',
       closedAt: 2_000,
       clearedReason: 'conditions_changed',
+      clearedBlockers: ['load', 'memory_fit'],
     });
     const [latest] = await storage.listScaleRecommendations({
       clusterId: 'seed-a',
       directions: ['in'],
       limit: 1,
     });
-    expect(latest).toMatchObject({ status: 'cleared', clearedReason: 'conditions_changed' });
+    expect(latest).toMatchObject({
+      status: 'cleared',
+      clearedReason: 'conditions_changed',
+      clearedBlockers: ['load', 'memory_fit'],
+    });
   });
 
   it('writes a record only at the revision it was read, and says when it did not', async () => {
@@ -432,7 +438,7 @@ describe('SqliteAdapter scaling recommendation upgrade', () => {
           uncapped_target INTEGER NOT NULL, rules TEXT NOT NULL, evidence TEXT NOT NULL,
           target_history TEXT NOT NULL, snooze TEXT, acted_on TEXT,
           -- No database ran the schema without cleared_reason, so it is not added on upgrade.
-          cleared_reason TEXT
+          cleared_reason TEXT, cleared_blockers TEXT
         );
         CREATE UNIQUE INDEX idx_scale_recommendations_open
           ON scale_recommendations(cluster_id, direction) WHERE status = 'open';

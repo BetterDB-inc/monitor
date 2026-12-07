@@ -69,7 +69,8 @@ export const SCALE_RECOMMENDATION_DDL = `
     target_history TEXT NOT NULL,
     snooze TEXT,
     acted_on TEXT,
-    cleared_reason TEXT
+    cleared_reason TEXT,
+    cleared_blockers TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_scale_recommendations_cluster
     ON scale_recommendations(cluster_id, opened_at);
@@ -186,6 +187,7 @@ export const RECOMMENDATION_COLUMNS = [
   'snooze',
   'acted_on',
   'cleared_reason',
+  'cleared_blockers',
 ] as const;
 
 export function recommendationParams(record: ScaleRecommendation): unknown[] {
@@ -214,6 +216,7 @@ export function recommendationParams(record: ScaleRecommendation): unknown[] {
     record.snooze ? JSON.stringify(record.snooze) : null,
     record.actedOn ? JSON.stringify(record.actedOn) : null,
     record.clearedReason,
+    record.clearedBlockers ? JSON.stringify(record.clearedBlockers) : null,
   ];
 }
 
@@ -247,6 +250,7 @@ export function recommendationFromRow(row: Record<string, unknown>): ScaleRecomm
     snooze: json(row.snooze) as ScaleRecommendation['snooze'],
     actedOn: json(row.acted_on) as ScaleRecommendation['actedOn'],
     clearedReason: (row.cleared_reason ?? null) as ScaleRecommendation['clearedReason'],
+    clearedBlockers: json(row.cleared_blockers) as ScaleRecommendation['clearedBlockers'],
   };
 }
 

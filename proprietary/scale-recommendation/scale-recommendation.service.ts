@@ -16,7 +16,9 @@ import {
   SCALE_IN_AWS_FLOOR,
   SCALE_IN_HISTORY_MS,
   SCALE_IN_RECENT_MINUTES,
+  SCALE_IN_LOAD_BLOCKERS,
   SCALE_IN_REOPEN_AFTER_MS,
+  SCALE_IN_RETENTION_DAYS,
   SCALE_IN_SELF_MANAGED_FLOOR,
   SCALE_MEMORY_SAMPLE_RETENTION_MS,
   SCALE_SAMPLE_RETENTION_MS,
@@ -99,7 +101,6 @@ const TOTALS_REFRESH_MS = 10 * 60_000;
 const SHARD_LOAD_FRESH_MS = 2 * 60_000;
 const HISTORY_LIMIT = 50;
 const HOUR_MS = 60 * 60_000;
-const DAY_MS = 24 * HOUR_MS;
 // The 14 days scale in reads are summed into hours a few hours of samples at a time.
 const SCALE_IN_READ_CHUNK_MS = 6 * HOUR_MS;
 // A minute holds while per-slot or placement facts cannot be read, for at most this
@@ -487,8 +488,9 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     const end = Math.floor(now / HOUR_MS) * HOUR_MS;
     const memoryStorage = this.memoryStorage();
     const retentionDays = this.retentionPolicy?.getRetentionDays() ?? null;
+    // The 14 complete UTC days and the part of today reach back up to 15 days.
     const shortRetention =
-      retentionDays !== null && retentionDays * DAY_MS < SCALE_IN_HISTORY_MS ? retentionDays : null;
+      retentionDays !== null && retentionDays < SCALE_IN_RETENTION_DAYS ? retentionDays : null;
     const actedOn = (direction: ScaleDirection) =>
       this.storage.listScaleRecommendations({
         clusterId,
@@ -521,9 +523,14 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
           )[0] ?? null)
         : null;
     // Read from storage, so it holds across a restart and with a second monitor.
+    // A day after a memory check cleared it; 14 days after the load or the projection did,
+    // the same wait a busy complete hour causes.
+    const loadCleared = (latestIn?.clearedBlockers ?? []).some((blocker) =>
+      SCALE_IN_LOAD_BLOCKERS.includes(blocker),
+    );
     const reopensAt =
       latestIn?.clearedReason === 'conditions_changed' && latestIn.closedAt !== null
-        ? latestIn.closedAt + SCALE_IN_REOPEN_AFTER_MS
+        ? latestIn.closedAt + (loadCleared ? SCALE_IN_HISTORY_MS : SCALE_IN_REOPEN_AFTER_MS)
         : null;
     return {
       hours,

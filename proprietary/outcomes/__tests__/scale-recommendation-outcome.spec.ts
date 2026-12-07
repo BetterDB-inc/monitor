@@ -40,6 +40,7 @@ function record(over: Partial<ScaleRecommendation> = {}): ScaleRecommendation {
       detail: 'No rule fires.',
     },
     clearedReason: null,
+    clearedBlockers: null,
     ...over,
   };
 }

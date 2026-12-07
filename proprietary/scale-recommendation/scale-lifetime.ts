@@ -136,6 +136,7 @@ function opened(
     snooze: null,
     actedOn: null,
     clearedReason: null,
+    clearedBlockers: null,
   };
 }
 
@@ -222,15 +223,16 @@ export function advanceScaleRecommendation(input: ScaleLifetimeInput): ScaleLife
     return { created: null, updated: changed ? record : null, events: [] };
   }
   // Removing a shard is no longer safe: a scale-in recommendation clears at once.
-  if (
-    direction === 'in' &&
-    evaluation.scaleIn?.blockers.some((blocker) => SCALE_IN_SAFETY_BLOCKERS.includes(blocker))
-  ) {
+  const unsafe = (evaluation.scaleIn?.blockers ?? []).filter((blocker) =>
+    SCALE_IN_SAFETY_BLOCKERS.includes(blocker),
+  );
+  if (direction === 'in' && unsafe.length > 0) {
     Object.assign(record, {
       status: 'cleared',
       closedAt: now,
       updatedAt: now,
       clearedReason: 'conditions_changed',
+      clearedBlockers: unsafe,
     });
     return {
       created: null,

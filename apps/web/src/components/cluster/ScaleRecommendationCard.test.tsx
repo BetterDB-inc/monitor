@@ -127,6 +127,7 @@ const record: ScaleRecommendation = {
   snooze: null,
   actedOn: null,
   clearedReason: null,
+  clearedBlockers: null,
 };
 
 const proView = (over: Partial<ScaleRecommendationView> = {}): ScaleRecommendationView => ({
@@ -486,7 +487,7 @@ describe('ScaleRecommendationCard', () => {
     history.mockResolvedValue([]);
     renderCard();
     expect(
-      await screen.findByText('Scale in needs 14 days of history. This installation keeps 7 days.'),
+      await screen.findByText('Scale in needs 14 complete days of history, which takes up to 15 days of samples. This installation keeps 7 days.'),
     ).toBeInTheDocument();
   });
 

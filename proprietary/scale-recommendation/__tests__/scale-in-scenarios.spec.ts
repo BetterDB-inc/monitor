@@ -91,6 +91,7 @@ async function openScaleIn(h: ScaleInHarness) {
     snooze: null,
     actedOn: null,
     clearedReason: null,
+    clearedBlockers: null,
   });
 }
 
@@ -341,7 +342,7 @@ describe('scale in scenarios', () => {
     expect(h.webhooks.cleared).toEqual([]);
   });
 
-  it('does not open again for 24 hours after a clear for safety, then follows the usual rules', async () => {
+  it('does not open again for 14 days after the load cleared it', async () => {
     // 24 minutes at 75% across the top of an hour: each clock hour stays at 39%, but the
     // last 60 minutes reach 48%.
     const burst = FOURTEEN_DAYS + 2 * HOUR;
@@ -352,17 +353,78 @@ describe('scale in scenarios', () => {
     await h.runUntil(burst + 12 * MINUTE);
     const [cleared] = await recordsOf(h, 'in');
     expect(cleared).toMatchObject({ status: 'cleared', clearedReason: 'conditions_changed' });
+    expect(cleared.clearedBlockers).toContain('load');
     const closedAt = cleared.closedAt as number;
-    await h.runUntil(closedAt + 24 * HOUR - MINUTE);
+    await h.runUntil(closedAt + 24 * HOUR + MINUTE);
     expect(await recordsOf(h, 'in', ['open'])).toEqual([]);
     const scaleIn = (await evaluationOf(h)).scaleIn;
     expect(scaleIn?.blockers).toEqual(['recently_cleared']);
-    expect(scaleIn?.reopensAt).toBe(closedAt + 24 * HOUR);
-    await h.runUntil(closedAt + 24 * HOUR + MINUTE);
-    expect(await recordsOf(h, 'in', ['open'])).toHaveLength(1);
-    expect(h.webhooks.recommended.map((event) => event.direction)).toEqual(['in', 'in']);
+    expect(scaleIn?.reopensAt).toBe(closedAt + 14 * DAY);
+    expect(h.webhooks.recommended).toHaveLength(1);
     expect(h.webhooks.cleared).toHaveLength(1);
   });
+
+  it('opens and clears once, not every day, for a daily 40-minute job across the top of an hour', async () => {
+    // 55% from 01:40 to 02:20 UTC every day: each clock hour stays at 38%, but the last
+    // 60 minutes reach 47%.
+    const h = await scaleInHarness({
+      ...quiet(5),
+      cpu: (_node, t) => {
+        const since = (t - (2 * HOUR - 20 * MINUTE)) % DAY;
+        return since > 0 && since <= 40 * MINUTE ? 0.55 : 0.3;
+      },
+    });
+    await h.runUntil(FOURTEEN_DAYS + 5 * DAY);
+    const records = await recordsOf(h, 'in');
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({ status: 'cleared', clearedReason: 'conditions_changed' });
+    expect(h.webhooks.recommended).toHaveLength(1);
+    expect(h.webhooks.cleared.map((event) => event.reason)).toEqual(['conditions_changed']);
+    const scaleIn = (await evaluationOf(h)).scaleIn;
+    expect(scaleIn?.blockers).toContain('recently_cleared');
+    expect(scaleIn?.reopensAt).toBe((records[0].closedAt as number) + 14 * DAY);
+  });
+
+  it('opens again 24 hours after the memory fit cleared it', async () => {
+    const from = FOURTEEN_DAYS + HOUR;
+    const until = from + 10 * MINUTE;
+    const tight = (t: number) => t > from && t <= until;
+    // For ten minutes one primary holds 4 GB of 10, which does not fit on the rest.
+    const h = await scaleInHarness({
+      ...quiet(5),
+      memory: (node, t) => (node === 0 && tight(t) ? 0.4 : 0.3),
+      maxmemory: (node, t) => (node === 0 && tight(t) ? 10_000_000_000 : 1_000_000_000),
+    });
+    await h.runUntil(until);
+    const [cleared] = await recordsOf(h, 'in');
+    expect(cleared).toMatchObject({ status: 'cleared', clearedBlockers: ['memory_fit'] });
+    const closedAt = cleared.closedAt as number;
+    expect((await evaluationOf(h)).scaleIn?.reopensAt).toBe(closedAt + 24 * HOUR);
+    await h.runUntil(closedAt + 24 * HOUR - MINUTE);
+    expect(await recordsOf(h, 'in', ['open'])).toEqual([]);
+    await h.runUntil(closedAt + 24 * HOUR + MINUTE);
+    expect(await recordsOf(h, 'in', ['open'])).toHaveLength(1);
+  });
+
+  it.each([
+    ['4', 56 * MINUTE, false],
+    ['48', 12 * MINUTE, true],
+  ])(
+    'clears from an hour with %s measured minutes at 70% only when 48 are measured',
+    async (_count, downUntil, clears) => {
+      const hour = FOURTEEN_DAYS + 3 * HOUR;
+      // One primary does not answer from 20 minutes before the hour; then the rest of the
+      // hour runs at 70%.
+      const h = await scaleInHarness({
+        ...quiet(5),
+        cpu: (_node, t) => (t > hour + downUntil && t <= hour + HOUR ? 0.7 : 0.3),
+        down: (node, t) => node === 0 && t > hour - 20 * MINUTE && t <= hour + downUntil,
+      });
+      await h.runUntil(hour + 2 * HOUR);
+      expect(await recordsOf(h, 'in', ['open'])).toHaveLength(clears ? 0 : 1);
+      expect(h.webhooks.cleared).toHaveLength(clears ? 1 : 0);
+    },
+  );
 
   it('clears once, and stays closed, when one primary moves across the memory-fit line each minute', async () => {
     const GB = 1_000_000_000;
@@ -447,6 +509,20 @@ describe('scale in scenarios', () => {
       expect(h.webhooks.cleared.map((event) => [event.reason, event.message])).toEqual([
         ['disabled', expect.stringContaining(text)],
       ]);
+      jest.restoreAllMocks();
+    }
+  });
+
+  it('needs a retention window of 15 days, for 14 complete days and the part of today', async () => {
+    for (const [days, short] of [
+      [14, true],
+      [15, false],
+    ] as const) {
+      const h = await scaleInHarness(quiet(5), { retentionDays: days });
+      await h.runUntil(T0 + 5 * MINUTE);
+      const blockers = (await evaluationOf(h)).scaleIn?.blockers;
+      if (short) expect(blockers).toContain('short_retention');
+      else expect(blockers).not.toContain('short_retention');
       jest.restoreAllMocks();
     }
   });

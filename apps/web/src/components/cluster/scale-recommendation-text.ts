@@ -3,6 +3,7 @@ import {
   SCALE_IN_HISTORY_DAYS,
   SCALE_IN_MAX_PERCENT,
   SCALE_IN_MEMORY_HEADROOM,
+  SCALE_IN_RETENTION_DAYS,
   SCALE_NOT_SUPPORTED_TEXT,
   SCALE_RULE_LABELS,
   scaleOutTitle,
@@ -140,7 +141,7 @@ export function scaleInBlockerText(
     case 'memory_storage':
       return `Scale in needs ${SCALE_IN_HISTORY_DAYS} days of samples. With STORAGE_TYPE=memory BetterDB keeps 7 days, so scale in cannot be evaluated here. Use SQLite or PostgreSQL storage.`;
     case 'short_retention':
-      return `Scale in needs ${SCALE_IN_HISTORY_DAYS} days of history. This installation keeps ${read.retentionDays} ${read.retentionDays === 1 ? 'day' : 'days'}.`;
+      return `Scale in needs ${SCALE_IN_HISTORY_DAYS} complete days of history, which takes up to ${SCALE_IN_RETENTION_DAYS} days of samples. This installation keeps ${read.retentionDays} ${read.retentionDays === 1 ? 'day' : 'days'}.`;
     case 'no_reading':
       return 'No minute of the last two hours has a reading from every primary, so scale in cannot be judged now.';
     case 'history': {

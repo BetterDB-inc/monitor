@@ -210,6 +210,7 @@ describe('ScaleRecommendationService', () => {
       snooze: null,
       actedOn: null,
       clearedReason: null,
+      clearedBlockers: null,
     };
 
     it('reads the record again and writes on the next attempt', async () => {

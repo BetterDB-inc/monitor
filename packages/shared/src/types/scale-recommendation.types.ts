@@ -419,6 +419,8 @@ export interface ScaleRecommendation {
   actedOn: ScaleActedOn | null;
   // Why a cleared record was cleared; null while open and once acted on.
   clearedReason: ScaleRecommendationClearedReason | null;
+  // For a `conditions_changed` clear, the blockers that made removing a shard unsafe.
+  clearedBlockers: ScaleInBlocker[] | null;
 }
 
 export interface ScaleRecommendationQuery {
@@ -525,12 +527,17 @@ export const SCALE_IN_HISTORY_MS = SCALE_IN_HISTORY_DAYS * 24 * 60 * 60_000;
 export const SCALE_IN_AVG_PERCENT = 40;
 export const SCALE_IN_MAX_PERCENT = 60;
 export const SCALE_IN_MEMORY_HEADROOM = 1.5;
-// An open recommendation also reads the last 60 minutes, when 48 of them are covered.
+// An open recommendation also reads the last 60 minutes. That summary, and any hour,
+// counts for a measure's busiest hour only with 48 of its minutes covered for it.
 export const SCALE_IN_RECENT_MINUTES = 60;
 export const SCALE_IN_RECENT_MIN_MINUTES = 48;
 // After a recommendation cleared because removing a shard was no longer safe, none opens
-// again for this long.
+// again for a day when the memory checks caused it, and for 14 days when the load or the
+// projection did: the same wait a busy complete hour causes.
 export const SCALE_IN_REOPEN_AFTER_MS = 24 * 60 * 60_000;
+export const SCALE_IN_LOAD_BLOCKERS: readonly ScaleInBlocker[] = ['load', 'projection'];
+// The 14 complete UTC days and the part of today: up to 15 days of samples.
+export const SCALE_IN_RETENTION_DAYS = 15;
 // Three primaries is the open-source minimum; ElastiCache and MemoryDB allow one.
 export const SCALE_IN_SELF_MANAGED_FLOOR = 3;
 export const SCALE_IN_AWS_FLOOR = 1;
