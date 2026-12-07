@@ -12,6 +12,7 @@ import {
   rollbackPlanOf,
   rollbackRefusal,
   rollbackStepsOf,
+  stepSourceAddrOf,
 } from '../placement-rollback';
 
 const NOW = Date.UTC(2026, 11, 1, 12, 0);
@@ -394,5 +395,22 @@ describe('quarantinedShardIds', () => {
     ];
 
     expect(quarantinedShardIds(actions, NOW)).toEqual(['s1']);
+  });
+});
+
+describe('stepSourceAddrOf', () => {
+  const step = (sourceNodeId: string) => ({ ...stepsOf('a1', plan, () => 1)[0], sourceNodeId });
+
+  it('names the source of the plan by its projection', () => {
+    expect(stepSourceAddrOf(action(), step('src'))).toBe('10.0.0.1:6379');
+  });
+
+  it('names the target a rollback step exports from, not the action source', () => {
+    const rollback = action({ kind: 'rollback', sourceShardId: 'src' });
+    expect(stepSourceAddrOf(rollback, step('t2'))).toBe('10.0.0.3:6379');
+  });
+
+  it('falls back to the node id', () => {
+    expect(stepSourceAddrOf(action(), step('elsewhere'))).toBe('elsewhere');
   });
 });

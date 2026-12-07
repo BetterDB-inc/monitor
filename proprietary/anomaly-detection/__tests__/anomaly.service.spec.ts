@@ -6816,7 +6816,9 @@ describe('AnomalyService', () => {
               [source, 'conn-a', budget],
             ]);
             const lent = (discovery.getNodeConnection as jest.Mock).mock.calls.slice(shared);
-            expect(lent.map(([nodeId]) => nodeId)).toEqual(['a0000000']);
+            // Two reads are INFO of the source's slot export buffer: the baseline taken before
+            // the send and the follow's.
+            expect(lent.map(([nodeId]) => nodeId)).toEqual(['a0000000', 'a0000000', 'a0000000']);
           });
 
           it('dials the hot shard at the address the re-check read', async () => {

@@ -5,6 +5,7 @@ import {
   type PlacementGateFacts,
   type PlacementGateNode,
 } from '../placement-gate';
+import type { PlacementExportFacts } from '../placement-export-buffer';
 
 const NOW = Date.UTC(2026, 10, 25, 12, 0);
 const FIRED_AT = NOW - 10 * 60_000;
@@ -763,6 +764,50 @@ describe('placementGate', () => {
       expect(kindsOf(result)).toEqual(['topology_divergence:cluster:', 'fork:target:t1']);
       expect(result.warnings).toEqual([]);
     });
+  });
+});
+
+describe('export buffer', () => {
+  const MIB = 1024 ** 2;
+  const exportFacts = (measured: boolean): PlacementExportFacts => ({
+    sourceAddr: '10.0.0.1:7000',
+    sourceShardId: 's1',
+    limit: { hardBytes: 256 * MIB, softBytes: 64 * MIB, softSeconds: 60 },
+    rate: { bytesPerSecond: 32 * MIB, measured, steps: measured ? 3 : 0 },
+    overrun: null,
+    moves: [{ targetShardId: 't1', slots: 50, bytes: 4096 * MIB, writeBytesPerSecond: 4 * MIB }],
+  });
+  const withExport = (measured: boolean) =>
+    facts((f) => {
+      f.exportBuffer = exportFacts(measured);
+    });
+
+  it.each(['approve', 'auto', 'rollback'] as const)(
+    'blocks a measured breach for %s',
+    (purpose) => {
+      const result = gate(withExport(true), purpose);
+      expect(result.allowed).toBe(false);
+      expect(kindsOf(result)).toEqual(['export_buffer:source:s1']);
+      expect(result.warnings).toEqual([]);
+    },
+  );
+
+  it.each(['approve', 'auto', 'rollback'] as const)(
+    'only warns on an estimated breach for %s',
+    (purpose) => {
+      const result = gate(withExport(false), purpose);
+      expect(result.allowed).toBe(true);
+      expect(result.warnings.map((each) => each.kind)).toEqual(
+        purpose === 'rollback' ? [] : ['export_buffer_estimate'],
+      );
+    },
+  );
+
+  it('changes nothing when no export facts are given', () => {
+    const without = gate(facts());
+    expect(without.allowed).toBe(true);
+    expect(without.warnings).toEqual([]);
+    expect(gate(facts((f) => (f.exportBuffer = null)))).toEqual(without);
   });
 });
 

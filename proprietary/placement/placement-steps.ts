@@ -30,6 +30,7 @@ import {
   type RunNode,
   type RunReport,
 } from '../anomaly-detection/slot-rebalance-run';
+import { exportFieldsOf, timedSnapshot } from './placement-export-buffer';
 
 export const PLACEMENT_STEP_PAUSE_MS = 120_000;
 export const PLACEMENT_STEP_BLOCKED_MS = 30 * 60_000;
@@ -327,7 +328,20 @@ export function followStep(
   now: number,
 ): PlacementStep {
   if (step.state !== 'running') return step;
-  return stepFromRun(step, followRun(stepAsRun(step), report, nodes, now), now);
+  const next = stepFromRun(step, followRun(stepAsRun(step), report, nodes, now), now);
+  const listed = report.jobViews.find(
+    (view) => view.jobName !== undefined && view.jobName === next.job?.jobName,
+  );
+  const peak = Math.max(step.job?.exportPeakBytes ?? 0, listed?.remainingReplBytes ?? 0);
+  return {
+    ...next,
+    job: next.job && {
+      ...exportFieldsOf(step.job),
+      ...next.job,
+      ...(peak > 0 ? { exportPeakBytes: peak } : {}),
+      ...timedSnapshot(step, next, now),
+    },
+  };
 }
 
 export function recoverStep(
@@ -345,7 +359,12 @@ export function recoverStep(
     return {
       ...step,
       state: 'running',
-      job: defined({ jobName: listed.jobName, state: 'running', phase: listed.phase }),
+      job: defined({
+        ...exportFieldsOf(step.job),
+        jobName: listed.jobName,
+        state: 'running',
+        phase: listed.phase,
+      }),
       startedAt: step.startedAt ?? now,
     };
   }
@@ -354,7 +373,12 @@ export function recoverStep(
     return {
       ...step,
       state: 'failed',
-      job: { jobName: failed.jobName, state: 'failed', message: failed.message },
+      job: {
+        ...exportFieldsOf(step.job),
+        jobName: failed.jobName,
+        state: 'failed',
+        message: failed.message,
+      },
       endedAt: now,
     };
   }
@@ -398,7 +422,11 @@ export function recoverStep(
   return {
     ...step,
     state: 'failed',
-    job: { state: 'failed', message: 'No job found after a restart.' },
+    job: {
+      ...exportFieldsOf(step.job),
+      state: 'failed',
+      message: 'No job found after a restart.',
+    },
     endedAt: now,
   };
 }

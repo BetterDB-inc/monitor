@@ -8,6 +8,7 @@ import type {
   PlacementSettings,
 } from '@betterdb/shared';
 import { autoBudgetOf, placementLatencyLimitMs, windowStartMinute } from '@betterdb/shared';
+import { exportBufferBlockers, type PlacementExportFacts } from './placement-export-buffer';
 
 export const PLACEMENT_EPOCH_WINDOW_MS = 5 * 60_000;
 export const PLACEMENT_BUDGET_USED: PlacementBlocker = {
@@ -115,6 +116,7 @@ export interface PlacementGateFacts {
   churnSlots: { cooldown: number; noReturn: number } | null;
   actionMoves: PlacementGateMove[];
   unreadable: string[];
+  exportBuffer?: PlacementExportFacts | null;
 }
 
 const CLUSTER_EVENTS: Record<string, PlacementBlockerKind> = {
@@ -158,12 +160,13 @@ const ROLLBACK_KINDS = new Set<PlacementBlockerKind>([
   'failover',
   'fork',
   'latency',
+  'export_buffer',
   'unknown',
 ]);
 
 const AUTO_ONLY = new Set<PlacementBlockerKind>(['coverage', 'outside_window', 'quarantined']);
 
-const WARNING_ONLY = new Set<PlacementBlockerKind>(['incident_history']);
+const WARNING_ONLY = new Set<PlacementBlockerKind>(['incident_history', 'export_buffer_estimate']);
 
 const DAY_MS = 24 * 60 * 60_000;
 
@@ -262,6 +265,12 @@ export function placementGate(
       'cluster',
       `The plan's ${facts.moveCount} moves would go over ${budget} which has ${limits.maxMigrationsPerHour - facts.budget.jobsUsed} left.`,
     );
+  }
+  if (facts.exportBuffer) {
+    const judged = exportBufferBlockers(facts.exportBuffer, now);
+    for (const each of [...judged.blockers, ...judged.warnings]) {
+      raise(each.kind, each.scope, each.detail, each.nodeId);
+    }
   }
   if (facts.paused) raise('paused', 'cluster', 'An admin paused slot moves.');
   if (!facts.supported)
