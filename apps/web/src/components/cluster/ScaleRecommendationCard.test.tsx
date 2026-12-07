@@ -34,6 +34,7 @@ vi.mock('recharts', async (importOriginal) => {
 });
 
 import { ScaleRecommendationCard } from './ScaleRecommendationCard';
+import { outcomeSentence } from './scale-recommendation-text';
 
 const cpu = {
   ran: true,
@@ -310,6 +311,28 @@ describe('ScaleRecommendationCard', () => {
     expect(await screen.findByText(/The shard count went from 3 to 5\./)).toBeInTheDocument();
   });
 
+  it('names a one-hour window in the singular', () => {
+    const pending: ScaleRecommendation = {
+      ...record,
+      status: 'acted_on',
+      actedOn: {
+        at: 1,
+        shardsBefore: 3,
+        shardsAfter: 5,
+        before: { cpuAvg: 0.75, memoryAvg: null },
+        topology: 't',
+        stableSince: 1,
+        after: null,
+        verdict: 'pending',
+        verdictAt: null,
+        detail: null,
+      },
+    };
+    expect(outcomeSentence(pending, 60)).toContain('for 1 hour');
+    expect(outcomeSentence(pending, 120)).toContain('for 2 hours');
+    expect(outcomeSentence(pending, 90)).toContain('for 90 minutes');
+  });
+
   const scaleIn: ScaleInRead = {
     recommended: true,
     blockers: [],
@@ -493,7 +516,23 @@ describe('ScaleRecommendationCard', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Snooze' }));
     const dialog = await screen.findByRole('dialog');
     expect(dialog).toHaveTextContent('It ends after the chosen number of days.');
+    expect(dialog).toHaveTextContent('It ends early if the target shard count falls.');
     expect(dialog).not.toHaveTextContent('target shard count rises');
+  });
+
+  it('says a snoozed scale-in recommendation ends early when the target falls', async () => {
+    get.mockResolvedValue(
+      proView({
+        evaluation: quietEvaluation,
+        recommendation: {
+          ...scaleInRecord,
+          snooze: { at: 1, until: Date.UTC(2026, 11, 20), note: null, target: 4, by: null },
+        },
+      }),
+    );
+    history.mockResolvedValue([]);
+    renderCard();
+    expect(await screen.findByText(/It ends early if the target falls below 4/)).toBeInTheDocument();
   });
 
   it('says when a scale-in recommendation that cleared for safety may open again', async () => {

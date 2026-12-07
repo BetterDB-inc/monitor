@@ -1,8 +1,11 @@
-import type {
-  ClusterNodeLoadSample,
-  ScaleCpuSource,
-  ScaleEvaluation,
-  ScaleRecommendation,
+import {
+  SCALE_IN_HISTORY_MS,
+  SCALE_IN_LOAD_BLOCKERS,
+  SCALE_IN_REOPEN_AFTER_MS,
+  type ClusterNodeLoadSample,
+  type ScaleCpuSource,
+  type ScaleEvaluation,
+  type ScaleRecommendation,
 } from '@betterdb/shared';
 
 // Shared by the sqlite and postgres adapters. JSON columns are TEXT in both, as the
@@ -29,6 +32,9 @@ export const SCALE_RECOMMENDATION_DDL = `
     event_loop_busy DOUBLE PRECISION,
     slot_cpu_usec_per_sec DOUBLE PRECISION,
     slot_count INTEGER NOT NULL,
+    pinned_slot_share DOUBLE PRECISION,
+    used_memory_known INTEGER,
+    stored_at BIGINT,
     PRIMARY KEY (cluster_id, timestamp, node_id)
   );
   CREATE INDEX IF NOT EXISTS idx_cluster_node_load_samples_ts
@@ -90,6 +96,24 @@ export const SCALE_RECOMMENDATION_ADDED_COLUMNS: ReadonlyArray<[string, string]>
   ['cleared_blockers', 'TEXT'],
 ];
 
+// Columns a database created before this encoding lacks. used_memory_known is 1 when
+// the writer stored an unread used_memory as -1, so a zero in that row is a real empty
+// primary. stored_at is the database clock at insert, so a sample committed into an
+// hour that was already cached can be found again. pinned_slot_share is that minute's
+// own hot-slot share.
+export const LOAD_SAMPLE_ADDED_COLUMNS: ReadonlyArray<[string, string]> = [
+  ['pinned_slot_share', 'DOUBLE PRECISION'],
+  ['used_memory_known', 'INTEGER'],
+  ['stored_at', 'BIGINT'],
+];
+
+// One clock for every monitor that writes the same database. The app clock is not used:
+// two monitors do not agree on it.
+export const LOAD_SAMPLE_STORED_AT = {
+  postgres: `(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint`,
+  sqlite: `CAST((julianday('now') - 2440587.5) * 86400000.0 AS INTEGER)`,
+} as const;
+
 export const SCALE_RECOMMENDATION_INDEX_DDL = `
   DROP INDEX IF EXISTS idx_scale_recommendations_open;
   CREATE UNIQUE INDEX IF NOT EXISTS idx_scale_recommendations_active
@@ -116,6 +140,8 @@ export const LOAD_SAMPLE_COLUMNS = [
   'event_loop_busy',
   'slot_cpu_usec_per_sec',
   'slot_count',
+  'pinned_slot_share',
+  'used_memory_known',
 ] as const;
 
 export function loadSampleParams(sample: ClusterNodeLoadSample): unknown[] {
@@ -138,6 +164,9 @@ export function loadSampleParams(sample: ClusterNodeLoadSample): unknown[] {
     sample.eventLoopBusy,
     sample.slotCpuUsecPerSec,
     sample.slotCount,
+    sample.pinnedSlotShare ?? null,
+    // This writer stores an unread used_memory as -1, so a zero here is empty.
+    1,
   ];
 }
 
@@ -151,9 +180,14 @@ const UNKNOWN_USED_MEMORY = -1;
 const storedUsedMemory = (value: number | null): number =>
   value === null ? UNKNOWN_USED_MEMORY : value;
 
-const readUsedMemory = (value: unknown): number | null => {
+// A zero written before unread memory was stored as -1 can be either an empty primary
+// or a missing reading. Those rows have no used_memory_known flag and do not count as
+// measured memory. A zero from the current writer is flagged and stays zero.
+const readUsedMemory = (value: unknown, known: unknown): number | null => {
   const parsed = Number(value);
-  return parsed < 0 ? null : parsed;
+  if (!Number.isFinite(parsed) || parsed < 0) return null;
+  if (parsed === 0 && Number(known) !== 1) return null;
+  return parsed;
 };
 
 export function loadSampleFromRow(row: Record<string, unknown>): ClusterNodeLoadSample {
@@ -166,7 +200,8 @@ export function loadSampleFromRow(row: Record<string, unknown>): ClusterNodeLoad
     primaryCount: Number(row.primary_count),
     cpuBusy: numberOrNull(row.cpu_busy),
     cpuSource: String(row.cpu_source) as ScaleCpuSource,
-    usedMemory: readUsedMemory(row.used_memory),
+    usedMemory: readUsedMemory(row.used_memory, row.used_memory_known),
+    pinnedSlotShare: numberOrNull(row.pinned_slot_share),
     maxmemory: Number(row.maxmemory),
     maxmemoryPolicy: String(row.maxmemory_policy),
     evictedPerSec: numberOrNull(row.evicted_per_sec),
@@ -311,4 +346,24 @@ export function scaleRecommendationTaken(error: unknown): boolean {
 // same code as a unique-index collision, so both reads as "not written".
 export function scaleWriteConflict(): Error & { code: string } {
   return Object.assign(new Error('scale recommendation write conflict'), { code: '23505' });
+}
+
+// When a scale-in recommendation that cleared because removing a shard was no longer
+// safe may open again. Null when this record does not start that wait.
+export function scaleInReopensAt(
+  record: Pick<ScaleRecommendation, 'clearedReason' | 'clearedBlockers' | 'closedAt'>,
+): number | null {
+  if (record.clearedReason !== 'conditions_changed' || record.closedAt === null) return null;
+  const loadCleared = (record.clearedBlockers ?? []).some((blocker) =>
+    SCALE_IN_LOAD_BLOCKERS.includes(blocker),
+  );
+  return record.closedAt + (loadCleared ? SCALE_IN_HISTORY_MS : SCALE_IN_REOPEN_AFTER_MS);
+}
+
+// True when a new scale-in record would open before the latest record's cooldown ends.
+// The check belongs in the insert, which is serialized with the clear that starts the wait.
+export function scaleInCreateCooling(latest: ScaleRecommendation | null, openedAt: number): boolean {
+  if (!latest) return false;
+  const reopensAt = scaleInReopensAt(latest);
+  return reopensAt !== null && reopensAt > openedAt;
 }

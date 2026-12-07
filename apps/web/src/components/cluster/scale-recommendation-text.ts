@@ -54,8 +54,11 @@ export function noteText(note: ScaleNote, hotKeys?: ScaleKeyLevel | null): strin
   return NOTES[note];
 }
 
-const windowText = (minutesLong: number) =>
-  minutesLong % 60 === 0 ? `${minutesLong / 60} hours` : `${minutesLong} minutes`;
+const windowText = (minutesLong: number) => {
+  if (minutesLong % 60 !== 0) return `${minutesLong} minutes`;
+  const hours = minutesLong / 60;
+  return `${hours} hour${hours === 1 ? '' : 's'}`;
+};
 
 /** The state in one sentence. */
 export function stateSentence(evaluation: ScaleEvaluation | null, windowMinutes: number): string {

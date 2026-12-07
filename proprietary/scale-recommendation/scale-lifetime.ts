@@ -394,9 +394,10 @@ export interface ScaleFollowStep {
 }
 
 /**
- * Follows an acted-on recommendation until its after window can be read: a 2-hour
- * window (the evaluation window) that starts once the slot-owning primaries and their
- * slot counts have not changed for an hour, so no slot migration is moving them.
+ * Follows an acted-on recommendation until its after window can be read: a window of
+ * the configured length (two hours by default) that starts once the slot-owning
+ * primaries and their slot counts have not changed for an hour, so no slot migration
+ * is moving them.
  */
 export function followActedOn(
   pending: ScaleRecommendation,

@@ -546,6 +546,13 @@ export interface ClusterNodeLoadSampleQuery {
   limit?: number;
 }
 
+// latestStoredAt is the newest insert clock in the range. earliestTimestamp is the
+// oldest sample stored after storedAfter, so a cached hour can be read again.
+export interface ClusterNodeLoadWatermark {
+  latestStoredAt: number;
+  earliestTimestamp: number | null;
+}
+
 export interface StoredKvCacheEngine {
   id: string;
   connectionId: string;
@@ -919,6 +926,11 @@ export interface StoragePort {
   saveClusterNodeLoadSamples(samples: ClusterNodeLoadSample[]): Promise<void>;
   // Ascending by timestamp. The limit keeps the newest rows.
   getClusterNodeLoadSamples(query: ClusterNodeLoadSampleQuery): Promise<ClusterNodeLoadSample[]>;
+  // The insert clock of samples in the range, and the earliest sample stored after
+  // storedAfter. Rows written before that clock existed have no insert time.
+  clusterNodeLoadWatermark(
+    query: ClusterNodeLoadSampleQuery & { storedAfter: number },
+  ): Promise<ClusterNodeLoadWatermark>;
   getClusterLoadTotals(query: ClusterNodeLoadSampleQuery): Promise<ClusterLoadTotal[]>;
   pruneOldClusterNodeLoadSamples(cutoffTimestamp: number, clusterId?: string): Promise<number>;
   getScaleEvaluation(clusterId: string): Promise<ScaleEvaluation | null>;
@@ -930,9 +942,11 @@ export interface StoragePort {
   // Null when the cluster already has an open recommendation in that direction, or when
   // a scale-in record is opened while a scale-out record is still active.
   createScaleRecommendation(record: ScaleRecommendation): Promise<ScaleRecommendation | null>;
-  // Creates and updates in one transaction. A scale-out that is opened also clears an
-  // open scale-in the updates did not already close. applied is false when a create
-  // conflicts or an update lost its revision, and nothing is written.
+  // Creates and updates in one transaction. A scale-out that is opened clears every
+  // open scale-in the updates did not already close. A scale-in that changed after that
+  // scale-out was evaluated conflicts instead of being cleared. A scale-in create during
+  // the cooldown after a safety clear conflicts the same way. applied is false when a
+  // create conflicts or an update lost its revision, and nothing is written.
   applyScaleRecommendationWrites(write: {
     creates: ScaleRecommendation[];
     updates: ScaleRecommendation[];

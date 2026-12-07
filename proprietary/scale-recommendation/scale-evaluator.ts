@@ -190,6 +190,14 @@ export function memoryValuesOf(tick: Tick): number[] | null {
   return tick.rows.map((row) => (row.usedMemory as number) / row.maxmemory);
 }
 
+// One primary, read on its own: its share is both the average and the maximum.
+function readableMemoryOver(tick: Tick, thresholds: Thresholds): boolean {
+  return tick.rows.some((row) => {
+    if (row.usedMemory === null || row.maxmemory <= 0) return false;
+    return isOver([row.usedMemory / row.maxmemory], thresholds);
+  });
+}
+
 function cpuRead(
   latest: Tick,
   ticks: readonly Tick[],
@@ -321,8 +329,10 @@ function memoryRead(
   };
 }
 
-// With per-slot stats, take away the CPU of the pinned slots of each primary over the
-// line. When the CPU rule no longer holds, one key or hash tag explains the load.
+// With the pinned-slot share stored on each minute, take away that minute's pinned CPU
+// for each primary over the line. The current snapshot is not applied to earlier
+// minutes: a slot that becomes hot late must not erase CPU those minutes did not spend
+// on it. When the CPU rule no longer holds, one key or hash tag explains the load.
 // When the CPU rule no longer holds without the pinned slots, but the primaries that
 // were not adjusted meet it on their own, the load is not one key: the recommendation
 // stands, and the hot slots are reported next to it.
@@ -337,10 +347,12 @@ function keyLevelOf(
   const adjusted = new Set<string>();
   const adjust = (row: ClusterNodeLoadSample): number => {
     const busy = row.cpuBusy as number;
-    const pinned = slotStats.pinned.get(row.nodeId);
-    if (busy < thresholds.avg || !pinned || row.slotCpuUsecPerSec === null) return busy;
+    const share = row.pinnedSlotShare ?? null;
+    if (busy < thresholds.avg || share === null || share <= 0 || row.slotCpuUsecPerSec === null) {
+      return busy;
+    }
     adjusted.add(row.nodeId);
-    return Math.max(0, busy - (pinned.share * row.slotCpuUsecPerSec) / 1_000_000);
+    return Math.max(0, busy - (share * row.slotCpuUsecPerSec) / 1_000_000);
   };
   const result = measure(ticks, cpuValuesOf(adjust), thresholds, settings.windowMinutes);
   if (result.fired || adjusted.size === 0) return none;
@@ -476,6 +488,34 @@ export function notSupportedEvaluation(
   };
 }
 
+function minuteClock(
+  latest: Tick,
+  now: number,
+  cpu: { read: { ran: boolean }; thresholds: Thresholds },
+  memoryApplies: boolean,
+  settings: ScaleRecommendationSettings,
+): { latestMinuteMeasured: boolean; latestCompleteAt: number; latestMinuteOver: boolean } {
+  const memoryThresholds = thresholdsOf(
+    settings.memoryAvgPercent,
+    settings.memoryMaxPercent,
+    settings.memoryMaxAvgFloorPercent,
+  );
+  const memoryValues = memoryValuesOf(latest);
+  const memoryGapped = memoryApplies && memoryValues === null;
+  const cpuComplete = latest.rows.every((row) => row.cpuBusy !== null);
+  const cpuOver = cpu.read.ran && isOver(cpuValuesOf()(latest), cpu.thresholds);
+  const readableOver = memoryGapped && readableMemoryOver(latest, memoryThresholds);
+  const memoryOver = memoryApplies && (isOver(memoryValues, memoryThresholds) || readableOver);
+  const gappedOver = memoryGapped && ((cpuComplete && cpuOver) || readableOver);
+  return {
+    latestMinuteMeasured:
+      latest.timestamp === now &&
+      ((cpuComplete && !memoryGapped) || (memoryApplies && memoryValues !== null) || gappedOver),
+    latestCompleteAt: latest.timestamp,
+    latestMinuteOver: cpuOver || memoryOver,
+  };
+}
+
 /**
  * Decides whether a cluster needs more shards. A pure function of the stored series,
  * the settings and the per-slot and placement facts, so the benchmark can run it
@@ -513,23 +553,12 @@ export function evaluateScale(input: ScaleEvaluationInput): ScaleEvaluation {
     primaries: primariesOf(latest, ticks),
     context: contextOf(latest),
     topology: topologyOf(latest.rows),
-    // A minute is measured only when a rule can be read in it: a CPU reading on every
-    // primary, or the memory rule applies.
-    latestMinuteMeasured:
-      latest.timestamp === now &&
-      (latest.rows.every((row) => row.cpuBusy !== null) || memory.applies),
-    latestCompleteAt: latest.timestamp,
-    latestMinuteOver:
-      (cpu.read.ran && isOver(cpuValuesOf()(latest), cpu.thresholds)) ||
-      (memory.applies &&
-        isOver(
-          memoryValuesOf(latest),
-          thresholdsOf(
-            settings.memoryAvgPercent,
-            settings.memoryMaxPercent,
-            settings.memoryMaxAvgFloorPercent,
-          ),
-        )),
+    // A minute is measured when a rule can be read in it: a CPU reading on every
+    // primary, or the memory rule with a used memory for every primary. A minute the
+    // memory rule applies to, with a used memory missing, does not add quiet time. It
+    // is measured only when it is over, so the clock restarts: a readable primary over
+    // the memory line, or a complete CPU reading that is over the line.
+    ...minuteClock(latest, now, cpu, memory.applies, settings),
     notes,
   };
   if (coverage < SCALE_MIN_COVERAGE) return read;

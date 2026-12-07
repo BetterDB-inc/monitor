@@ -82,7 +82,9 @@ import {
   parseActionCursor,
 } from './action-rows';
 import {
+  LOAD_SAMPLE_ADDED_COLUMNS,
   LOAD_SAMPLE_COLUMNS,
+  LOAD_SAMPLE_STORED_AT,
   RECOMMENDATION_COLUMNS,
   SCALE_RECOMMENDATION_ADDED_COLUMNS,
   SCALE_RECOMMENDATION_DDL,
@@ -94,6 +96,7 @@ import {
   recommendationParams,
   recommendationUpdate,
   PRUNABLE_RECOMMENDATION,
+  scaleInCreateCooling,
   scaleRecommendationTaken,
   scaleWriteConflict,
 } from './scale-recommendation-rows';
@@ -3009,6 +3012,14 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       }
     }
     this.db.exec(SCALE_RECOMMENDATION_INDEX_DDL);
+    const loadSampleCols = this.db
+      .prepare('PRAGMA table_info(cluster_node_load_samples)')
+      .all() as { name: string }[];
+    for (const [column, type] of LOAD_SAMPLE_ADDED_COLUMNS) {
+      if (!loadSampleCols.some((c) => c.name === column)) {
+        this.db.exec(`ALTER TABLE cluster_node_load_samples ADD COLUMN ${column} ${type}`);
+      }
+    }
 
     const placementStepCols = this.db.prepare('PRAGMA table_info(placement_steps)').all() as {
       name: string;
@@ -5034,8 +5045,8 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (!this.db) throw new Error('Database not initialized');
     if (samples.length === 0) return;
     const stmt = this.db.prepare(
-      `INSERT INTO cluster_node_load_samples (${LOAD_SAMPLE_COLUMNS.join(', ')})
-       VALUES (${LOAD_SAMPLE_COLUMNS.map(() => '?').join(', ')})
+      `INSERT INTO cluster_node_load_samples (${LOAD_SAMPLE_COLUMNS.join(', ')}, stored_at)
+       VALUES (${LOAD_SAMPLE_COLUMNS.map(() => '?').join(', ')}, ${LOAD_SAMPLE_STORED_AT.sqlite})
        ON CONFLICT DO NOTHING`,
     );
     this.db.transaction((rows: ClusterNodeLoadSample[]) => {
@@ -5062,6 +5073,27 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     return rows.map(loadSampleFromRow);
   }
 
+  async clusterNodeLoadWatermark(
+    query: ClusterNodeLoadSampleQuery & { storedAfter: number },
+  ): Promise<{ latestStoredAt: number; earliestTimestamp: number | null }> {
+    if (!this.db) throw new Error('Database not initialized');
+    const row = this.db
+      .prepare(
+        `SELECT MIN(CASE WHEN stored_at > ? THEN timestamp END) AS earliest,
+                MAX(stored_at) AS latest
+         FROM cluster_node_load_samples
+         WHERE cluster_id = ? AND timestamp >= ? AND timestamp <= ?`,
+      )
+      .get(query.storedAfter, query.clusterId, query.from, query.to) as {
+      earliest: number | null;
+      latest: number | null;
+    };
+    return {
+      latestStoredAt: row.latest === null ? 0 : Number(row.latest),
+      earliestTimestamp: row.earliest === null ? null : Number(row.earliest),
+    };
+  }
+
   async getClusterLoadTotals(query: ClusterNodeLoadSampleQuery): Promise<ClusterLoadTotal[]> {
     if (!this.db) throw new Error('Database not initialized');
     const rows = this.db
@@ -5072,6 +5104,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
          WHERE cluster_id = ? AND timestamp >= ? AND timestamp <= ?
          GROUP BY timestamp
          HAVING MIN(used_memory) >= 0
+            AND SUM(CASE WHEN used_memory = 0 AND (used_memory_known IS NULL OR used_memory_known <> 1) THEN 1 ELSE 0 END) = 0
          ORDER BY timestamp ASC`,
       )
       .all(query.clusterId, query.from, query.to) as Record<string, unknown>[];
@@ -5213,6 +5246,19 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
           ) {
             throw scaleWriteConflict();
           }
+          if (record.direction === 'in' && activeOf(record)) {
+            const latest = db
+              .prepare(
+                `SELECT * FROM scale_recommendations
+                 WHERE cluster_id = ? AND direction = 'in'
+                 ORDER BY opened_at DESC, id DESC
+                 LIMIT 1`,
+              )
+              .get(record.clusterId) as Record<string, unknown> | undefined;
+            if (scaleInCreateCooling(latest ? recommendationFromRow(latest) : null, record.openedAt)) {
+              throw scaleWriteConflict();
+            }
+          }
           db.prepare(
             `INSERT INTO scale_recommendations (${RECOMMENDATION_COLUMNS.join(', ')})
              VALUES (${RECOMMENDATION_COLUMNS.map(() => '?').join(', ')})`,
@@ -5229,7 +5275,6 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
             .run(...update.params, update.id, update.expectedRevision);
           if (result.changes === 0) throw scaleWriteConflict();
         }
-        const updatedIds = new Set(write.updates.map((record) => record.id));
         const openIn = db.prepare(
           `SELECT * FROM scale_recommendations
            WHERE cluster_id = ? AND direction = 'in' AND status = 'open'`,
@@ -5238,7 +5283,10 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
           if (created.direction !== 'out' || !activeOf(created)) continue;
           for (const row of openIn.all(created.clusterId) as Record<string, unknown>[]) {
             const record = recommendationFromRow(row);
-            if (updatedIds.has(record.id)) continue;
+            // The open read is after the updates, so a record this batch closed is gone.
+            // One it left open is still cleared. One that changed after the scale-out
+            // was evaluated is not: the batch rolls back instead.
+            if (record.updatedAt > created.updatedAt) throw scaleWriteConflict();
             const next: ScaleRecommendation = {
               ...record,
               status: 'cleared',

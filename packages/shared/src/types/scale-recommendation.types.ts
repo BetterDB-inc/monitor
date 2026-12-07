@@ -79,6 +79,9 @@ export interface ClusterNodeLoadSample {
   eventLoopBusy: number | null;
   // Command CPU on the primary's slots, from the shard load. Null without per-slot stats.
   slotCpuUsecPerSec: number | null;
+  // Share of that slot CPU that sat on pinned slots during this minute. Null when this
+  // minute has no per-slot evidence. A later snapshot must not fill it in.
+  pinnedSlotShare?: number | null;
   slotCount: number;
 }
 

@@ -146,9 +146,13 @@ describe('evaluateScale', () => {
     });
 
   it('keeps a recommendation when one hot slot hides it but the other primaries are over the line', () => {
-    // 72% each; the hot slot of n0 carries 15 points of it.
+    // 72% each; the hot slot of n0 carries 15 points of it, stored on that minute.
     const result = withSlotStats(
-      window(120, () => ({ cpuBusy: 0.72, slotCpuUsecPerSec: 750_000 })),
+      window(120, (node) => ({
+        cpuBusy: 0.72,
+        slotCpuUsecPerSec: 750_000,
+        ...(node === 0 ? { pinnedSlotShare: 0.2 } : {}),
+      })),
       new Map([['n0', { share: 0.2, slots: [42] }]]),
     );
     expect(result.state).toBe('recommended');
@@ -161,7 +165,7 @@ describe('evaluateScale', () => {
     const result = withSlotStats(
       window(120, (node) =>
         node === 0
-          ? { cpuBusy: 0.85, slotCpuUsecPerSec: 850_000 }
+          ? { cpuBusy: 0.85, slotCpuUsecPerSec: 850_000, pinnedSlotShare: 0.5 }
           : { cpuBusy: 0.45, slotCpuUsecPerSec: 450_000 },
       ),
       new Map([['n0', { share: 0.5, slots: [42] }]]),
@@ -169,6 +173,19 @@ describe('evaluateScale', () => {
     expect(result.state).toBe('key_level');
     expect(result.keyLevel).toEqual({ nodeIds: ['n0'], slots: [42] });
     expect(result.notes).not.toContain('hot_key_present');
+  });
+
+  it('does not treat a hot slot recorded only on the latest minute as the cause of the window', () => {
+    const result = withSlotStats(
+      window(120, (node, minute) => ({
+        cpuBusy: 0.72,
+        slotCpuUsecPerSec: 750_000,
+        ...(minute === 0 && node === 0 ? { pinnedSlotShare: 0.2 } : {}),
+      })),
+      new Map([['n0', { share: 0.2, slots: [42] }]]),
+    );
+    expect(result.state).toBe('recommended');
+    expect(result.keyLevel).toBeNull();
   });
 
   it('asks placement for a plan for the busiest primary only', () => {
@@ -673,6 +690,49 @@ describe('the clear clock and what may change a recommendation', () => {
     );
     expect(result.latestMinuteMeasured).toBe(false);
     expect(evaluate(window2h(() => ({ cpuBusy: 0.3 }))).latestMinuteMeasured).toBe(true);
+  });
+
+  it('does not count a minute whose used memory could not be read, unless a readable primary or the CPU is over', () => {
+    const under = evaluate(window2h((node) => (node === 0 ? { usedMemory: null } : {})));
+    expect(under.latestMinuteMeasured).toBe(false);
+    expect(under.latestMinuteOver).toBe(false);
+
+    const memoryOver = evaluate(
+      window2h((node) => {
+        if (node === 0) return { usedMemory: null };
+        if (node === 1) return { usedMemory: 700 };
+        return {};
+      }),
+    );
+    expect(memoryOver.latestMinuteMeasured).toBe(true);
+    expect(memoryOver.latestMinuteOver).toBe(true);
+
+    const cpuOver = evaluate(
+      window2h((node) => ({
+        cpuBusy: 0.9,
+        ...(node === 0 ? { usedMemory: null } : {}),
+      })),
+    );
+    expect(cpuOver.latestMinuteMeasured).toBe(true);
+    expect(cpuOver.latestMinuteOver).toBe(true);
+
+    // Memory is complete, so the minute counts even though one CPU reading is missing.
+    expect(
+      evaluate(window2h((node) => (node === 0 ? { cpuBusy: null, cpuSource: 'none' } : {})))
+        .latestMinuteMeasured,
+    ).toBe(true);
+
+    // Memory does not apply. An incomplete CPU reading stays unmeasured even when the
+    // primaries that did answer are over the line.
+    expect(
+      evaluate(
+        window2h((node) =>
+          node === 0
+            ? { cpuBusy: null, cpuSource: 'none', maxmemoryPolicy: 'allkeys-lru' }
+            : { cpuBusy: 0.9, maxmemoryPolicy: 'allkeys-lru' },
+        ),
+      ).latestMinuteMeasured,
+    ).toBe(false);
   });
 
   it('does not open, raise or end a snooze when this minute is incomplete, even with a complete minute 60 seconds old', () => {

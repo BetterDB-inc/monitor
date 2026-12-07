@@ -59,7 +59,9 @@ import {
   PlacementLockTaken,
 } from './placement-action-rows';
 import {
+  LOAD_SAMPLE_ADDED_COLUMNS,
   LOAD_SAMPLE_COLUMNS,
+  LOAD_SAMPLE_STORED_AT,
   RECOMMENDATION_COLUMNS,
   SCALE_RECOMMENDATION_ADDED_COLUMNS,
   SCALE_RECOMMENDATION_DDL,
@@ -71,6 +73,7 @@ import {
   recommendationParams,
   recommendationUpdate,
   PRUNABLE_RECOMMENDATION,
+  scaleInCreateCooling,
   scaleRecommendationTaken,
   scaleWriteConflict,
 } from './scale-recommendation-rows';
@@ -3104,6 +3107,10 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
           `ALTER TABLE scale_recommendations ADD COLUMN IF NOT EXISTS ${column} ${type};`,
       ).join('\n      ')}
       ${SCALE_RECOMMENDATION_INDEX_DDL}
+      ${LOAD_SAMPLE_ADDED_COLUMNS.map(
+        ([column, type]) =>
+          `ALTER TABLE cluster_node_load_samples ADD COLUMN IF NOT EXISTS ${column} ${type};`,
+      ).join('\n      ')}
     `);
   }
 
@@ -4943,10 +4950,10 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       const batch = samples.slice(start, start + LOAD_SAMPLE_INSERT_BATCH);
       const placeholders = batch.map(
         (_, row) =>
-          `(${LOAD_SAMPLE_COLUMNS.map((__, column) => `$${row * columns + column + 1}`).join(', ')})`,
+          `(${LOAD_SAMPLE_COLUMNS.map((__, column) => `$${row * columns + column + 1}`).join(', ')}, ${LOAD_SAMPLE_STORED_AT.postgres})`,
       );
       await this.pool.query(
-        `INSERT INTO cluster_node_load_samples (${LOAD_SAMPLE_COLUMNS.join(', ')})
+        `INSERT INTO cluster_node_load_samples (${LOAD_SAMPLE_COLUMNS.join(', ')}, stored_at)
          VALUES ${placeholders.join(', ')}
          ON CONFLICT DO NOTHING`,
         batch.flatMap(loadSampleParams),
@@ -4969,6 +4976,25 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     return result.rows.map(loadSampleFromRow);
   }
 
+  async clusterNodeLoadWatermark(
+    query: ClusterNodeLoadSampleQuery & { storedAfter: number },
+  ): Promise<{ latestStoredAt: number; earliestTimestamp: number | null }> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      `SELECT MIN(CASE WHEN stored_at > $4 THEN timestamp END) AS earliest,
+              MAX(stored_at) AS latest
+       FROM cluster_node_load_samples
+       WHERE cluster_id = $1 AND timestamp >= $2 AND timestamp <= $3`,
+      [query.clusterId, query.from, query.to, query.storedAfter],
+    );
+    const row = result.rows[0] ?? {};
+    return {
+      latestStoredAt: row.latest === null || row.latest === undefined ? 0 : Number(row.latest),
+      earliestTimestamp:
+        row.earliest === null || row.earliest === undefined ? null : Number(row.earliest),
+    };
+  }
+
   async getClusterLoadTotals(query: ClusterNodeLoadSampleQuery): Promise<ClusterLoadTotal[]> {
     if (!this.pool) throw new Error('Database not initialized');
     const result = await this.pool.query(
@@ -4978,6 +5004,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
        WHERE cluster_id = $1 AND timestamp >= $2 AND timestamp <= $3
        GROUP BY timestamp
        HAVING MIN(used_memory) >= 0
+          AND SUM(CASE WHEN used_memory = 0 AND (used_memory_known IS NULL OR used_memory_known <> 1) THEN 1 ELSE 0 END) = 0
        ORDER BY timestamp ASC`,
       [query.clusterId, query.from, query.to],
     );
@@ -5138,6 +5165,17 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
             );
             if ((blocking.rowCount ?? 0) > 0) throw scaleWriteConflict();
           }
+          if (record.direction === 'in' && activeOf(record)) {
+            const latest = await client.query(
+              `SELECT * FROM scale_recommendations
+               WHERE cluster_id = $1 AND direction = 'in'
+               ORDER BY opened_at DESC, id DESC
+               LIMIT 1`,
+              [record.clusterId],
+            );
+            const stored = latest.rows[0] ? recommendationFromRow(latest.rows[0]) : null;
+            if (scaleInCreateCooling(stored, record.openedAt)) throw scaleWriteConflict();
+          }
           await client.query(
             `INSERT INTO scale_recommendations (${RECOMMENDATION_COLUMNS.join(', ')})
              VALUES (${RECOMMENDATION_COLUMNS.map((_, index) => `$${index + 1}`).join(', ')})`,
@@ -5154,7 +5192,6 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
           );
           if ((result.rowCount ?? 0) === 0) throw scaleWriteConflict();
         }
-        const updatedIds = new Set(write.updates.map((record) => record.id));
         const cleared: ScaleRecommendation[] = [];
         for (const created of write.creates) {
           if (created.direction !== 'out' || !activeOf(created)) continue;
@@ -5165,7 +5202,10 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
           );
           for (const row of openIn.rows) {
             const record = recommendationFromRow(row);
-            if (updatedIds.has(record.id)) continue;
+            // The open read is after the updates, so a record this batch closed is gone.
+            // One it left open is still cleared. One that changed after the scale-out
+            // was evaluated is not: the batch rolls back instead.
+            if (record.updatedAt > created.updatedAt) throw scaleWriteConflict();
             const next: ScaleRecommendation = {
               ...record,
               status: 'cleared',

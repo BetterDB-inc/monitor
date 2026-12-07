@@ -299,8 +299,9 @@ function Recommended({
         <p className="text-muted-foreground">
           {`Snoozed until ${new Date(record.snooze.until).toLocaleString()}`}
           {record.snooze.note ? `: ${record.snooze.note}` : '.'}
-          {record.direction === 'out' &&
-            ` It ends early if the target rises above ${record.snooze.target}.`}
+          {record.direction === 'out'
+            ? ` It ends early if the target rises above ${record.snooze.target}.`
+            : ` It ends early if the target falls below ${record.snooze.target}.`}
         </p>
       )}
       {record.direction === 'in' && record.evidence.scaleIn ? (
@@ -351,7 +352,7 @@ function SnoozeDialog({
           <DialogDescription>
             A snoozed recommendation keeps updating, leaves the actions inbox and sends no webhook.
             {direction === 'in'
-              ? ' It ends after the chosen number of days.'
+              ? ' It ends after the chosen number of days. It ends early if the target shard count falls.'
               : ' It ends early if the target shard count rises.'}
           </DialogDescription>
         </DialogHeader>

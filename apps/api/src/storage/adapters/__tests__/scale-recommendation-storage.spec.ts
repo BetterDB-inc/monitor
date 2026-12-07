@@ -26,6 +26,7 @@ const sample = (over: Partial<ClusterNodeLoadSample> = {}): ClusterNodeLoadSampl
   ioThreadsActive: true,
   eventLoopBusy: 0.25,
   slotCpuUsecPerSec: null,
+  pinnedSlotShare: null,
   slotCount: 8192,
   ...over,
 });
@@ -529,6 +530,83 @@ describe.each(adapters)('%s scaling recommendation storage', (_name, make) => {
     expect(await storage.getScaleRecommendation('rec-out')).toMatchObject({ status: 'open' });
   });
 
+  it('does not clear a scale-in record that changed after the scale-out was evaluated', async () => {
+    await storage.createScaleRecommendation(scaleInRecord({ updatedAt: 6_000 }));
+    const applied = await storage.applyScaleRecommendationWrites({
+      creates: [recommendation({ id: 'rec-out', updatedAt: 5_000 })],
+      updates: [],
+    });
+    expect(applied).toEqual({ applied: false, cleared: [] });
+    expect(await storage.getScaleRecommendation('rec-out')).toBeNull();
+    expect(await storage.getScaleRecommendation('rec-in')).toMatchObject({
+      status: 'open',
+      revision: 0,
+    });
+  });
+
+  it('clears a scale-in record the same batch left open when the scale-out is as new', async () => {
+    const scaleIn = scaleInRecord({ updatedAt: 2_000 });
+    await storage.createScaleRecommendation(scaleIn);
+    const applied = await storage.applyScaleRecommendationWrites({
+      creates: [recommendation({ id: 'rec-out', updatedAt: 5_000 })],
+      updates: [
+        {
+          ...scaleIn,
+          snooze: { at: 5_000, until: 5_000 + 7 * 86_400_000, note: null, target: 4, by: null },
+          updatedAt: 5_000,
+        },
+      ],
+    });
+    expect(applied.applied).toBe(true);
+    expect(await storage.getScaleRecommendation('rec-in')).toMatchObject({
+      status: 'cleared',
+      clearedReason: 'scale_out',
+      closedAt: 5_000,
+    });
+    expect(await storage.getScaleRecommendation('rec-out')).toMatchObject({ status: 'open' });
+  });
+
+  it('refuses a scale-in create during the cooldown after a safety clear', async () => {
+    const closedAt = 10_000;
+    const day = 24 * 60 * 60_000;
+    await storage.createScaleRecommendation(
+      scaleInRecord({
+        status: 'cleared',
+        openedAt: 1_000,
+        updatedAt: closedAt,
+        closedAt,
+        clearedReason: 'conditions_changed',
+        clearedBlockers: ['memory_fit'],
+      }),
+    );
+    const tooSoon = scaleInRecord({
+      id: 'rec-in-2',
+      status: 'open',
+      openedAt: closedAt + day - 1,
+      updatedAt: closedAt + day - 1,
+      closedAt: null,
+      clearedReason: null,
+      clearedBlockers: null,
+    });
+    expect(
+      await storage.applyScaleRecommendationWrites({ creates: [tooSoon], updates: [] }),
+    ).toEqual({ applied: false, cleared: [] });
+    expect(await storage.getScaleRecommendation('rec-in-2')).toBeNull();
+    const ready = scaleInRecord({
+      id: 'rec-in-3',
+      status: 'open',
+      openedAt: closedAt + day,
+      updatedAt: closedAt + day,
+      closedAt: null,
+      clearedReason: null,
+      clearedBlockers: null,
+    });
+    expect(
+      (await storage.applyScaleRecommendationWrites({ creates: [ready], updates: [] })).applied,
+    ).toBe(true);
+    expect(await storage.getScaleRecommendation('rec-in-3')).toMatchObject({ status: 'open' });
+  });
+
   it('keeps a used memory of zero and leaves a tick with an unread one out of the forecast', async () => {
     await storage.saveClusterNodeLoadSamples([
       sample({ timestamp: 60_000, nodeId: 'n1', usedMemory: null }),
@@ -607,6 +685,45 @@ describe('SqliteAdapter scaling recommendation upgrade', () => {
         ]),
       );
       expect(await storage.createScaleRecommendation(recommendation())).not.toBeNull();
+      await storage.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('reads a used memory of zero from before the known flag as unread', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scale-used-memory-'));
+    const filepath = path.join(dir, 'db.sqlite');
+    try {
+      const storage = new SqliteAdapter({ filepath });
+      await storage.initialize();
+      const handle = storage.getRawDatabaseHandle();
+      if (handle.kind !== 'sqlite' && handle.kind !== 'libsql') {
+        throw new Error('expected a sqlite handle');
+      }
+      handle.db
+        .prepare(
+          `INSERT INTO cluster_node_load_samples (
+             cluster_id, node_id, shard_id, address, timestamp, primary_count,
+             cpu_busy, cpu_source, used_memory, maxmemory, maxmemory_policy,
+             ops_per_sec, connected_clients, io_threads_active, slot_count
+           ) VALUES
+             ('seed-a', 'old-zero', 's1', '10.0.0.1:6379', 60000, 2, 0.1, 'main_thread', 0, 1000, 'noeviction', 1, 1, 0, 8192),
+             ('seed-a', 'old-used', 's1', '10.0.0.2:6379', 60000, 2, 0.1, 'main_thread', 40, 1000, 'noeviction', 1, 1, 0, 8192)`,
+        )
+        .run();
+      const rows = await storage.getClusterNodeLoadSamples({
+        clusterId: 'seed-a',
+        from: 0,
+        to: 200_000,
+      });
+      expect(rows.map((row) => [row.nodeId, row.usedMemory])).toEqual([
+        ['old-used', 40],
+        ['old-zero', null],
+      ]);
+      expect(
+        await storage.getClusterLoadTotals({ clusterId: 'seed-a', from: 0, to: 200_000 }),
+      ).toEqual([]);
       await storage.close();
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });

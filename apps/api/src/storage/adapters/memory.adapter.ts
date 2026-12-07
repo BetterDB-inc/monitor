@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto';
 import { KV_CACHE_SAMPLE_COUNTER_FIELDS } from './kv-cache-sample-columns';
+import { scaleInCreateCooling } from './scale-recommendation-rows';
 import type { RawDatabaseHandle, RawDatabaseHandleProvider } from '../raw-database-handle';
 import { globMatches } from '../../session-explorer/glob-match';
 import {
@@ -1568,6 +1569,10 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
 
   // Per cluster, ascending by timestamp: the collector writes each tick after the last.
   private clusterNodeLoadSamples = new Map<string, ClusterNodeLoadSample[]>();
+  // Insert clock for each row, so a sample committed into a cached hour can be found.
+  // One process is one clock; the value only rises.
+  private clusterNodeLoadStoredAt = new Map<string, number>();
+  private clusterNodeLoadStoredClock = 0;
   private scaleEvaluations = new Map<string, ScaleEvaluation>();
   private scaleRecommendationSettings = new Map<string, StoredScaleRecommendationSettings>();
   private scaleRecommendations = new Map<string, ScaleRecommendation>();
@@ -1583,7 +1588,13 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       if (duplicate) continue;
       rows.splice(firstAtOrAfter(rows, sample.timestamp + 1), 0, { ...sample });
       this.clusterNodeLoadSamples.set(sample.clusterId, rows);
+      this.clusterNodeLoadStoredClock = Math.max(Date.now(), this.clusterNodeLoadStoredClock + 1);
+      this.clusterNodeLoadStoredAt.set(this.storedAtKey(sample), this.clusterNodeLoadStoredClock);
     }
+  }
+
+  private storedAtKey(sample: { clusterId: string; timestamp: number; nodeId: string }): string {
+    return `${sample.clusterId}\0${sample.timestamp}\0${sample.nodeId}`;
   }
 
   private loadSamplesIn(query: ClusterNodeLoadSampleQuery): ClusterNodeLoadSample[] {
@@ -1598,6 +1609,24 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       (a, b) => a.timestamp - b.timestamp || (a.nodeId < b.nodeId ? -1 : a.nodeId > b.nodeId ? 1 : 0),
     );
     return rows.slice(-(query.limit ?? 200_000)).map((row) => ({ ...row }));
+  }
+
+  async clusterNodeLoadWatermark(
+    query: ClusterNodeLoadSampleQuery & { storedAfter: number },
+  ): Promise<{ latestStoredAt: number; earliestTimestamp: number | null }> {
+    let latestStoredAt = 0;
+    let earliestTimestamp: number | null = null;
+    for (const row of this.loadSamplesIn(query)) {
+      const storedAt = this.clusterNodeLoadStoredAt.get(this.storedAtKey(row)) ?? 0;
+      if (storedAt > latestStoredAt) latestStoredAt = storedAt;
+      if (
+        storedAt > query.storedAfter &&
+        (earliestTimestamp === null || row.timestamp < earliestTimestamp)
+      ) {
+        earliestTimestamp = row.timestamp;
+      }
+    }
+    return { latestStoredAt, earliestTimestamp };
   }
 
   async getClusterLoadTotals(query: ClusterNodeLoadSampleQuery): Promise<ClusterLoadTotal[]> {
@@ -1632,6 +1661,9 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       if (clusterId !== undefined && id !== clusterId) continue;
       const keepFrom = firstAtOrAfter(rows, cutoffTimestamp);
       pruned += keepFrom;
+      for (const row of rows.slice(0, keepFrom)) {
+        this.clusterNodeLoadStoredAt.delete(this.storedAtKey(row));
+      }
       if (keepFrom === rows.length) this.clusterNodeLoadSamples.delete(id);
       else if (keepFrom > 0) this.clusterNodeLoadSamples.set(id, rows.slice(keepFrom));
     }
@@ -1724,6 +1756,16 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
         ) {
           throw new Error('conflict');
         }
+        if (record.direction === 'in' && active(record)) {
+          const latest =
+            rows
+              .filter((each) => each.clusterId === record.clusterId && each.direction === 'in')
+              .sort(
+                (a, b) =>
+                  b.openedAt - a.openedAt || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0),
+              )[0] ?? null;
+          if (scaleInCreateCooling(latest, record.openedAt)) throw new Error('conflict');
+        }
         this.scaleRecommendations.set(record.id, structuredClone(record));
       }
       for (const record of write.updates) {
@@ -1734,13 +1776,15 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
           structuredClone({ ...record, revision: record.revision + 1 }),
         );
       }
-      const updatedIds = new Set(write.updates.map((record) => record.id));
       const cleared: ScaleRecommendation[] = [];
       for (const created of write.creates) {
         if (created.direction !== 'out' || !active(created)) continue;
         for (const [id, record] of this.scaleRecommendations) {
-          if (updatedIds.has(id) || record.clusterId !== created.clusterId) continue;
+          if (record.clusterId !== created.clusterId) continue;
           if (record.direction !== 'in' || record.status !== 'open') continue;
+          // A record this batch closed is no longer open. One it left open is cleared.
+          // One that changed after the scale-out was evaluated rolls the batch back.
+          if (record.updatedAt > created.updatedAt) throw new Error('conflict');
           const next: ScaleRecommendation = {
             ...structuredClone(record),
             status: 'cleared',

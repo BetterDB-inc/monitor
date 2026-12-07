@@ -34,6 +34,8 @@ export class ScaleCollector {
     clusterId: string,
     timestamp: number,
     slotCpuOf: (nodeId: string) => number | null,
+    // The pinned share measured this minute. Earlier minutes keep the share they stored.
+    pinnedShareOf: (nodeId: string) => number | null = () => null,
   ): Promise<ScaleCollectResult> {
     const primaries = await this.reader.primaries(clusterId);
     if (primaries === null) return { primaryCount: null, samples: [], missing: [] };
@@ -80,6 +82,7 @@ export class ScaleCollector {
           ioThreadsActive: reading.ioThreadsActive,
           eventLoopBusy: reading.eventLoopBusy,
           slotCpuUsecPerSec: slotCpuOf(node.nodeId),
+          pinnedSlotShare: pinnedShareOf(node.nodeId),
           slotCount: node.slotCount,
         });
       }),
