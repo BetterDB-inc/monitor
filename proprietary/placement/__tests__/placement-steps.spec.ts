@@ -992,23 +992,31 @@ describe('export buffer fields', () => {
     expect(lower.job?.exportPeakBytes).toBe(100);
   });
 
-  it('followStep stamps the snapshot on the follow that sees replicating after snapshotting', () => {
-    const snapshotting = running({ jobName: 'j1', state: 'running', phase: 'snapshotting' });
-    const still = followStep(
-      snapshotting,
-      report({ jobViews: [view('snapshotting')] }),
+  it('followStep times the snapshot from the first follow that sees it, past a wait to start', () => {
+    const follow = (from: PlacementStep, phase: string, at: number) =>
+      followStep(from, report({ jobViews: [view(phase)] }), before(), at);
+    const waiting = follow(
+      running({ jobName: 'j1', state: 'running' }),
+      'waiting-to-snapshot',
+      NOW,
+    );
+    const started = follow(waiting, 'snapshotting', NOW + 60_000);
+    const still = follow(started, 'snapshotting', NOW + 65_000);
+    const left = follow(still, 'replicating', NOW + 80_000);
+
+    expect(still.job?.snapshotStartedAt).toBe(NOW + 60_000);
+    expect(left.job).toMatchObject({ snapshotEndedAt: NOW + 80_000, snapshotMs: 20_000 });
+  });
+
+  it('followStep keeps a buffer read as empty', () => {
+    const followed = followStep(
+      running({ jobName: 'j1', state: 'running' }),
+      report({ jobViews: [view('snapshotting', 0)] }),
       before(),
       NOW,
     );
-    const left = followStep(
-      still,
-      report({ jobViews: [view('replicating')] }),
-      before(),
-      NOW + 5_000,
-    );
 
-    expect(still.job?.snapshotEndedAt).toBeUndefined();
-    expect(left.job).toMatchObject({ snapshotEndedAt: NOW + 5_000, snapshotMs: 64_000 });
+    expect(followed.job?.exportPeakBytes).toBe(0);
   });
 
   it('recoverStep keeps them too', () => {

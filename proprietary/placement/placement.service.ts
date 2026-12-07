@@ -236,6 +236,8 @@ export interface PlacementGateSubject {
   moveCount: number;
   moveBytes?: number;
   moves?: readonly ConfirmedMove[];
+  /** Bytes of each move, in `moves` order, when known; the export buffer check forecasts each move on its own. */
+  moveBytesEach?: number[];
 }
 
 export interface PlacementGateOptions {
@@ -1567,7 +1569,6 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       )
       .sort((a, b) => (b.endedAt ?? 0) - (a.endedAt ?? 0))[0];
     const overrun = failed?.job?.exportOverrun;
-    const total = subject.moves.reduce((sum, move) => sum + slotsOf(move.ranges).length, 0);
     const exportBuffer: PlacementExportFacts = {
       sourceAddr,
       sourceShardId: sourceId,
@@ -1583,19 +1584,14 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
               peakBytes: overrun.peakBytes,
             }
           : null,
-      moves: subject.moves.map((move) => {
-        const slots = slotsOf(move.ranges).length;
-        return {
-          targetShardId: move.targetShardId,
-          slots,
-          // Several moves split the bytes by slot count; the per-step gate has exactly one move.
-          bytes:
-            subject.moves?.length === 1
-              ? (subject.moveBytes ?? 0)
-              : ((subject.moveBytes ?? 0) * slots) / Math.max(total, 1),
-          writeBytesPerSecond: this.anomaly.slotBytesInOf(seedId, sourceId, move.ranges),
-        };
-      }),
+      moves: subject.moves.map((move, index) => ({
+        targetShardId: move.targetShardId,
+        slots: slotsOf(move.ranges).length,
+        bytes:
+          subject.moveBytesEach?.[index] ??
+          (subject.moves?.length === 1 ? (subject.moveBytes ?? 0) : null),
+        writeBytesPerSecond: this.anomaly.slotBytesInOf(seedId, sourceId, move.ranges),
+      })),
     };
     return { exportBuffer, historyUnreadable: history.unreadable };
   }
@@ -1832,7 +1828,12 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
           ) ?? stepBytes[0];
         const gate = await this.judgeGate(
           connectionId,
-          { ...subject, moveBytes },
+          {
+            ...subject,
+            moveBytes,
+            // `stepBytes` is in `plan.moves` order, as `subject.moves` is.
+            moveBytesEach: stepBytes.length === plan.moves.length ? stepBytes : undefined,
+          },
           purpose,
           shared,
           { policy: used },

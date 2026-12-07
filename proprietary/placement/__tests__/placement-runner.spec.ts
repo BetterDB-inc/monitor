@@ -6995,6 +6995,26 @@ describe('PlacementRunner', () => {
       return 'auto-1';
     };
 
+    it('sends nothing for an Auto action whose first step the gate holds as export_buffer', async () => {
+      const made = autoRunner();
+      const held = {
+        kind: 'export_buffer' as const,
+        scope: 'source' as const,
+        detail: 'Moving 10 slots would pass the hard limit.',
+      };
+      made.setGate(
+        async () => ({ allowed: false, blockers: [held], warnings: [] }),
+        async () => ({ ...storedPolicy(), mode: policyMode, paused: false }),
+      );
+
+      const id = await launchAuto(made);
+
+      const stored = await store.getPlacementAction(id);
+      expect(port.sends).toEqual([]);
+      expect(stored?.steps.map((step) => step.state)).toEqual(['planned', 'planned']);
+      expect(stored?.action.gateDecisions.at(-1)?.result.blockers).toEqual([held]);
+    });
+
     const finishFirstStep = async (made: PlacementRunner) => {
       port.report = {
         jobViews: [{ jobName: 'job-1', sourceNodeId: 'src', targetNodeId: 't1', slotRange: '0-9' }],
@@ -7561,6 +7581,12 @@ describe('PlacementRunner', () => {
       ],
     });
     const stored = async () => (await store.getPlacementAction('action-1'))!;
+    const NEAR = HARD / 2;
+    const grow = async () => {
+      state = { bufferBytes: NEAR, disconnections: 4 };
+      now += 5_000;
+      await one.followRuns('seed-a');
+    };
 
     beforeEach(async () => {
       state = { bufferBytes: 10, disconnections: 4 };
@@ -7598,7 +7624,19 @@ describe('PlacementRunner', () => {
       });
     });
 
+    it('leaves an unrelated counter rise alone when the buffer stayed small, and holds nothing', async () => {
+      state = { bufferBytes: 100, disconnections: 5 };
+      port.report = lost();
+      now += 5_000;
+      await one.followRuns('seed-a');
+
+      const { action, steps } = await stored();
+      expect(action).toMatchObject({ state: 'failed', message: LOST });
+      expect(steps[0].job?.exportOverrun).toBeUndefined();
+    });
+
     it('ends the action naming the buffer when the disconnect counter rose', async () => {
+      await grow();
       state = { bufferBytes: 100, disconnections: 5 };
       port.report = lost();
       now += 5_000;
@@ -7611,7 +7649,7 @@ describe('PlacementRunner', () => {
         hardBytes: HARD,
         softBytes: 64 * 1024 ** 2,
         softSeconds: 60,
-        peakBytes: 10,
+        peakBytes: NEAR,
       });
       expect(action.message).toContain(LOST);
       expect(action.message).toContain('The slot export buffer on');
@@ -7706,6 +7744,7 @@ describe('PlacementRunner', () => {
         if (patch.job?.exportChecked && failures-- > 0) throw new Error('disk full');
         return update(...args);
       });
+      await grow();
       state = { bufferBytes: 100, disconnections: 5 };
       port.report = lost();
       now += 5_000;
@@ -7738,6 +7777,7 @@ describe('PlacementRunner', () => {
     });
 
     it('names an overrun on a failure first found by recovery after a restart', async () => {
+      await grow();
       await one.stop();
       state = { bufferBytes: 100, disconnections: 5 };
       port.report = lost();

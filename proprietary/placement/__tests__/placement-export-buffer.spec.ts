@@ -349,54 +349,48 @@ describe('exportFieldsOf', () => {
 });
 
 describe('timedSnapshot', () => {
-  const before = (phase: string | undefined, over: Partial<PlacementStepJob> = {}) => ({
-    startedAt: 1_000,
-    job: { state: 'running', phase, ...over },
+  const before = (over: Partial<PlacementStepJob> = {}) => ({
+    job: { state: 'running', ...over },
   });
+  const at = (phase: string) => ({
+    state: 'running' as const,
+    job: { state: 'running', phase },
+  });
+  const done = { state: 'done' as const, job: { state: 'succeeded' } };
 
-  it('stamps the follow that sees the job leave snapshotting', () => {
-    expect(
-      timedSnapshot(
-        before('snapshotting'),
-        { state: 'running', job: { state: 'running', phase: 'replicating' } },
-        31_000,
-      ),
-    ).toEqual({ snapshotEndedAt: 31_000, snapshotMs: 30_000 });
+  it('starts the clock on the first follow that sees snapshotting, not while it waits', () => {
+    expect(timedSnapshot(before(), at('waiting-to-snapshot'), 1_000)).toEqual({});
+    expect(timedSnapshot(before(), at('snapshotting'), 61_000)).toEqual({
+      snapshotStartedAt: 61_000,
+    });
+    expect(timedSnapshot(before({ snapshotStartedAt: 61_000 }), at('replicating'), 81_000)).toEqual(
+      { snapshotEndedAt: 81_000, snapshotMs: 20_000 },
+    );
   });
 
   it('stamps a job that finished straight from snapshotting', () => {
-    expect(
-      timedSnapshot(before('snapshotting'), { state: 'done', job: { state: 'succeeded' } }, 11_000),
-    ).toEqual({ snapshotEndedAt: 11_000, snapshotMs: 10_000 });
+    expect(timedSnapshot(before({ snapshotStartedAt: 1_000 }), done, 11_000)).toEqual({
+      snapshotEndedAt: 11_000,
+      snapshotMs: 10_000,
+    });
   });
 
-  it('does not stamp while still snapshotting or on adoption', () => {
-    const stillGoing = {
-      state: 'running' as const,
-      job: { state: 'running', phase: 'snapshotting' },
-    };
-    const replicating = {
-      state: 'running' as const,
-      job: { state: 'running', phase: 'replicating' },
-    };
-    expect(timedSnapshot(before('snapshotting'), stillGoing, 5_000)).toEqual({});
-    expect(timedSnapshot(before(undefined), replicating, 5_000)).toEqual({});
-    expect(timedSnapshot(before('waiting-to-snapshot'), replicating, 5_000)).toEqual({});
+  it('never times a job first seen past the snapshot', () => {
+    expect(timedSnapshot(before(), at('replicating'), 5_000)).toEqual({});
+    expect(timedSnapshot(before(), done, 5_000)).toEqual({});
   });
 
-  it('does not stamp a phase that comes before the snapshot', () => {
-    const connecting = {
-      state: 'running' as const,
-      job: { state: 'running', phase: 'connecting' },
-    };
-    expect(timedSnapshot(before('snapshotting'), connecting, 5_000)).toEqual({});
+  it('does not stamp while still snapshotting or back before it', () => {
+    const started = before({ snapshotStartedAt: 1_000 });
+    expect(timedSnapshot(started, at('snapshotting'), 5_000)).toEqual({});
+    expect(timedSnapshot(started, at('connecting'), 5_000)).toEqual({});
   });
 
   it('never stamps twice', () => {
     expect(
       timedSnapshot(
-        before('snapshotting', { snapshotEndedAt: 2_000, snapshotMs: 1_000 }),
-        { state: 'running', job: { state: 'running', phase: 'replicating' } },
+        before({ snapshotStartedAt: 1_000, snapshotEndedAt: 2_000, snapshotMs: 1_000 }),
+        at('replicating'),
         9_000,
       ),
     ).toEqual({});
@@ -408,14 +402,36 @@ describe('classifyExportFailure', () => {
 
   it('names a risen counter', () => {
     expect(
-      classifyExportFailure({ disconnectsBefore: 2, disconnectsAfter: 3, peakBytes: 10, limit }),
+      classifyExportFailure({
+        disconnectsBefore: 2,
+        disconnectsAfter: 3,
+        peakBytes: 77 * MIB,
+        limit,
+      }),
     ).toEqual({
       evidence: 'counter',
       hardBytes: 256 * MIB,
       softBytes: 64 * MIB,
       softSeconds: 60,
-      peakBytes: 10,
+      peakBytes: 77 * MIB,
     });
+  });
+
+  const risen = (peakBytes: number | undefined, over = limit) =>
+    classifyExportFailure({ disconnectsBefore: 2, disconnectsAfter: 3, peakBytes, limit: over });
+
+  it('ignores a risen counter while the buffer stayed far from both limits', () => {
+    expect(risen(26 * MIB)).toBeNull();
+    expect(risen(0)).toBeNull();
+  });
+
+  it('takes a buffer over the soft limit as corroboration for a soft close', () => {
+    const wide = { hardBytes: 1024 * MIB, softBytes: 64 * MIB, softSeconds: 60 };
+    expect(risen(200 * MIB, wide)).toMatchObject({ evidence: 'counter' });
+  });
+
+  it('keeps the counter evidence when the buffer was never read', () => {
+    expect(risen(undefined)).toMatchObject({ evidence: 'counter', peakBytes: null });
   });
 
   it('is no overrun when the counter was read and did not move, whatever the peak', () => {
@@ -488,6 +504,10 @@ describe('overrunSentence', () => {
     });
     expect(text).toContain('passed client-output-buffer-limit replica (256 MiB)');
     expect(text).toContain('client_output_buffer_limit_disconnections rose on a:7000');
+    expect(text).toContain('could not be read to confirm');
+    expect(
+      overrunSentence('a:7000', { evidence: 'counter', hardBytes: 256 * MIB, peakBytes: 77 * MIB }),
+    ).toContain('had reached 77 MiB (the counter counts every client class');
     expect(text.endsWith('before moving these slots again.')).toBe(true);
   });
 

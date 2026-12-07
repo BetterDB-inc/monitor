@@ -1593,7 +1593,8 @@ export async function runB14(variant: B14Variant): Promise<ScenarioResult> {
         failed?.action.state === 'failed' &&
         overrun?.evidence === 'counter' &&
         (failed.action.message ?? '').includes('Connection lost to target') &&
-        (failed.action.message ?? '').includes('client_output_buffer_limit_disconnections'),
+        (failed.action.message ?? '').includes('client_output_buffer_limit_disconnections') &&
+        (failed.action.message ?? '').includes('counts every client class'),
       `action ${failed?.action.state ?? 'missing'}, evidence ${overrun?.evidence ?? 'none'}: ${failed?.action.message ?? 'no message'}`,
     ),
     check(

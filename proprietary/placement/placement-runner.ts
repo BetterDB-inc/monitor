@@ -2075,7 +2075,7 @@ export class PlacementRunner implements SlotMoveFollower {
       if (!read) return;
       const job = step.job ?? { state: 'running' };
       const patch: Partial<PlacementStepJob> = {};
-      if (typeof read.bufferBytes === 'number' && read.bufferBytes > (job.exportPeakBytes ?? 0)) {
+      if (typeof read.bufferBytes === 'number' && read.bufferBytes > (job.exportPeakBytes ?? -1)) {
         patch.exportPeakBytes = read.bufferBytes;
       }
       if (job.exportDisconnectsBefore === undefined && typeof read.disconnections === 'number') {

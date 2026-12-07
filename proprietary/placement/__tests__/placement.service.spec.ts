@@ -2,6 +2,7 @@ import { Logger } from '@nestjs/common';
 import {
   DEFAULT_PLACEMENT_SETTINGS,
   type DatabaseConnectionConfig,
+  type PlacementGateResult,
   type PlacementPolicy,
 } from '@betterdb/shared';
 import { MemoryAdapter } from '@app/storage/adapters/memory.adapter';
@@ -377,7 +378,12 @@ describe('PlacementService', () => {
         gate: {
           allowed: false,
           blockers: [expect.objectContaining({ kind: 'fork', scope: 'target', nodeId: 'c' })],
-          warnings: [],
+          warnings: ['b', 'c'].map((target) =>
+            expect.objectContaining({
+              kind: 'export_buffer_estimate',
+              detail: expect.stringContaining(`The size of the move to ${target} is not known yet`),
+            }),
+          ),
         },
         execution: { available: false, blockedBy: 'plan_outdated' },
         autoHold: null,
@@ -3494,13 +3500,13 @@ describe('PlacementService in Approve mode', () => {
 
   async function propose(
     storage: Awaited<ReturnType<typeof setup>>['storage'],
-    { id = 'p1', connectionId = 'seed', createdAt = Date.now() } = {},
+    { id = 'p1', connectionId = 'seed', createdAt = Date.now(), plan = proposalPlan() } = {},
+    stepBytes: number[] = [],
   ): Promise<PlacementAction> {
-    const plan = proposalPlan();
     const action: PlacementAction = {
       id,
       connectionId,
-      clusterNodes: ['a', 'b'],
+      clusterNodes: ['a', ...new Set(['b', ...plan.moves.map((move) => move.targetShardId)])],
       kind: 'spread',
       state: 'proposed',
       modeAtCreation: 'approve',
@@ -3527,7 +3533,7 @@ describe('PlacementService in Approve mode', () => {
     };
     return storage.createPlacementAction(
       action,
-      stepsOf(id, plan, () => 1000),
+      stepsOf(id, plan, (move) => stepBytes[plan.moves.indexOf(move)] ?? 1000),
     );
   }
 
@@ -4889,6 +4895,62 @@ describe('PlacementService in Approve mode', () => {
       state: 'failed',
       message: 'Connection lost to target.',
       exportOverrun: { evidence: 'counter', hardBytes, peakBytes: 100 * MIB },
+    });
+
+    const moves = [
+      { targetShardId: 'b', ranges: [[0, 9]] as Array<[number, number]> },
+      { targetShardId: 'c', ranges: [[10, 19]] as Array<[number, number]> },
+    ];
+    const twoMoves = { sourceShardId: 'a', targetShardIds: ['b', 'c'], moveCount: 2, moves };
+    const exportRows = (gate: PlacementGateResult) =>
+      [...gate.blockers, ...gate.warnings].filter((each) => each.kind.startsWith('export_buffer'));
+
+    it('forecasts each of several moves on its own bytes', async () => {
+      const { service, anomaly } = await approving();
+      anomaly.slotBytesInOf.mockReturnValue(4 * MIB);
+
+      const result = await service.gateFor(
+        'seed',
+        { ...twoMoves, moveBytes: 1024 * MIB, moveBytesEach: [1024 * MIB, 3072 * MIB] },
+        'auto',
+        { now: Date.now() },
+      );
+
+      const rows = exportRows(result);
+      expect(rows).toHaveLength(1);
+      expect(rows[0].detail).toContain('copies about 3072 MiB');
+    });
+
+    it('warns for each move and holds nothing when several moves have no bytes of their own', async () => {
+      const { service, anomaly } = await approving();
+      anomaly.slotBytesInOf.mockReturnValue(4 * MIB);
+
+      const result = await service.gateFor(
+        'seed',
+        { ...twoMoves, moveBytes: 4096 * MIB },
+        'auto',
+        { now: Date.now() },
+      );
+
+      expect(result.blockers.map((each) => each.kind)).not.toContain('export_buffer');
+      expect(exportRows(result).map((each) => each.detail)).toEqual(
+        ['b', 'c'].map((target) => expect.stringContaining(`The size of the move to ${target}`)),
+      );
+    });
+
+    it('passes the stored bytes of each step to the gate of a listed proposal', async () => {
+      const { service, storage, anomaly } = await approving();
+      anomaly.slotBytesInOf.mockReturnValue(4 * MIB);
+      await propose(storage, { id: 'two', plan: { ...proposalPlan(), moves } as never }, [
+        1024 * MIB,
+        3072 * MIB,
+      ]);
+
+      const [listed] = (await service.listActions('seed', {})).items;
+
+      const rows = exportRows(listed.gate!);
+      expect(rows).toHaveLength(1);
+      expect(rows[0].detail).toContain('copies about 3072 MiB');
     });
 
     it('builds the forecast from the limit, the slot traffic and the stored snapshot rate', async () => {

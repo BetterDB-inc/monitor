@@ -16,6 +16,8 @@ export const PLACEMENT_EXPORT_MIN_SNAPSHOT_MS = 10_000;
 export const PLACEMENT_EXPORT_OVERRUN_HOLD_MS = 24 * 60 * 60_000;
 /** Peak share of the hard limit at which a lost link with no counter evidence counts as an overrun. */
 export const PLACEMENT_EXPORT_LIKELY_SHARE = 0.5;
+/** A counter rise names an overrun only when the export buffer was also seen this close to a limit: the counter counts every client class. */
+export const PLACEMENT_EXPORT_COUNTER_SHARE = 0.25;
 /** Job phases before the snapshot starts (Valkey `slotMigrationJobStateToString`). */
 const BEFORE_SNAPSHOT = new Set([
   'connecting',
@@ -72,6 +74,10 @@ export interface ExportRate {
 
 type TimedStep = Pick<PlacementStep, 'bytesEstimated' | 'startedAt' | 'endedAt' | 'job'>;
 
+/**
+ * Median rate of the newest timed snapshots. Each is timed from the first follow that saw
+ * `snapshotting` to the first that saw it end; ±5 s, which the 10 s minimum keeps small.
+ */
 export function exportRateOf(steps: readonly TimedStep[]): ExportRate {
   const rates = steps
     .flatMap((step) => {
@@ -143,7 +149,8 @@ export function forecastExportBuffer(input: {
 export interface PlacementExportMove {
   targetShardId: string;
   slots: number;
-  bytes: number;
+  /** null when the plan has several moves and none of them has its own estimate. */
+  bytes: number | null;
   /** Sum of networkBytesInPerSecond of the moved slots; null when none of them is measured. */
   writeBytesPerSecond: number | null;
 }
@@ -236,6 +243,14 @@ export function exportBufferBlockers(
   }
 
   for (const move of facts.moves) {
+    if (move.bytes === null) {
+      const detail = `The size of the move to ${move.targetShardId} is not known yet, so the slot export buffer was not checked for it.`;
+      // Two moves to one target read the same, so say it once.
+      if (!warnings.some((each) => each.detail === detail)) {
+        warnings.push(row('export_buffer_estimate', detail));
+      }
+      continue;
+    }
     if (move.writeBytesPerSecond === null) {
       warnings.push(
         row(
@@ -282,6 +297,7 @@ export function exportFieldsOf(
   const {
     exportPeakBytes,
     exportDisconnectsBefore,
+    snapshotStartedAt,
     snapshotEndedAt,
     snapshotMs,
     exportOverrun,
@@ -291,6 +307,7 @@ export function exportFieldsOf(
     Object.entries({
       exportPeakBytes,
       exportDisconnectsBefore,
+      snapshotStartedAt,
       snapshotEndedAt,
       snapshotMs,
       exportOverrun,
@@ -299,19 +316,23 @@ export function exportFieldsOf(
   ) as Partial<PlacementStepJob>;
 }
 
-/** Stamps the end of the snapshot the first time a follow sees the job leave `snapshotting`. */
+/** Stamps when a follow first sees the snapshot, and its length the first time it sees the job leave it. */
 export function timedSnapshot(
-  before: Pick<PlacementStep, 'startedAt' | 'job'>,
+  before: Pick<PlacementStep, 'job'>,
   after: Pick<PlacementStep, 'state' | 'job'>,
   now: number,
-): Partial<Pick<PlacementStepJob, 'snapshotEndedAt' | 'snapshotMs'>> {
-  if (before.job?.snapshotEndedAt !== undefined || before.startedAt === null) return {};
-  if (before.job?.phase !== 'snapshotting') return {};
+): Partial<Pick<PlacementStepJob, 'snapshotStartedAt' | 'snapshotEndedAt' | 'snapshotMs'>> {
+  if (before.job?.snapshotEndedAt !== undefined) return {};
   const phase = after.job?.phase;
+  const started = before.job?.snapshotStartedAt;
+  if (started === undefined) {
+    // First sight of the snapshot starts the clock. A job first seen past it is never timed.
+    return phase === 'snapshotting' ? { snapshotStartedAt: now } : {};
+  }
   const left =
     after.state === 'done' ||
     (phase !== undefined && phase !== 'snapshotting' && !BEFORE_SNAPSHOT.has(phase));
-  return left ? { snapshotEndedAt: now, snapshotMs: now - before.startedAt } : {};
+  return left ? { snapshotEndedAt: now, snapshotMs: now - started } : {};
 }
 
 export function classifyExportFailure(input: {
@@ -330,7 +351,12 @@ export function classifyExportFailure(input: {
   const counterRead = input.disconnectsBefore !== undefined && input.disconnectsAfter !== null;
   if (counterRead) {
     // A counter that was read and did not move means the link was not closed for its buffer.
-    return input.disconnectsAfter! > input.disconnectsBefore!
+    if (input.disconnectsAfter! <= input.disconnectsBefore!) return null;
+    // It counts every client class, so also require the export buffer near a limit. A peak or a
+    // limit that was never read cannot refute it.
+    const nearHard = !!hardBytes && (peakBytes ?? 0) >= PLACEMENT_EXPORT_COUNTER_SHARE * hardBytes;
+    const overSoft = !!limits.softBytes && (peakBytes ?? 0) >= limits.softBytes;
+    return peakBytes === null || input.limit === null || nearHard || overSoft
       ? { evidence: 'counter', ...limits, peakBytes }
       : null;
   }
@@ -347,7 +373,11 @@ export function overrunSentence(
   const advice = ' Raise the replica class limit (hard and soft) before moving these slots again.';
   if (overrun.evidence === 'counter') {
     const hard = overrun.hardBytes ? ` (${sizeText(overrun.hardBytes)})` : '';
-    return `The slot export buffer on ${addr} passed client-output-buffer-limit replica${hard}: client_output_buffer_limit_disconnections rose on ${addr} while the step ran.${advice}`;
+    const tie =
+      overrun.peakBytes === null
+        ? ' (it counts every client class; the export buffer could not be read to confirm)'
+        : `, and the slot export buffer had reached ${sizeText(overrun.peakBytes)} (the counter counts every client class, so the buffer is what ties it to this move)`;
+    return `The slot export buffer on ${addr} passed client-output-buffer-limit replica${hard}: client_output_buffer_limit_disconnections rose on ${addr} while the step ran${tie}.${advice}`;
   }
   return `The slot export buffer on ${addr} reached ${sizeText(overrun.peakBytes ?? 0)} of the ${sizeText(overrun.hardBytes ?? 0)} client-output-buffer-limit replica limit before the link closed, so it most likely passed it.${advice}`;
 }

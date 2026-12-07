@@ -535,6 +535,8 @@ export class PlacementWorld {
           ? {
               at: failed.endedAt,
               hardBytes: failed.job.exportOverrun.hardBytes,
+              softBytes: failed.job.exportOverrun.softBytes,
+              softSeconds: failed.job.exportOverrun.softSeconds,
               peakBytes: failed.job.exportOverrun.peakBytes,
             }
           : null,

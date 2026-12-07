@@ -496,9 +496,11 @@ export interface PlacementStepJob {
   exportPeakBytes?: number;
   /** client_output_buffer_limit_disconnections on the source when the step was first seen running. */
   exportDisconnectsBefore?: number;
+  /** When a follow first saw the job in `snapshotting`. */
+  snapshotStartedAt?: number;
   /** When a follow first saw the job leave `snapshotting`. */
   snapshotEndedAt?: number;
-  /** From the step's start to the end of its snapshot. */
+  /** From `snapshotStartedAt` to the end of the snapshot. */
   snapshotMs?: number;
   /** Set on a failed step whose export link was closed for passing its buffer limit. */
   exportOverrun?: {

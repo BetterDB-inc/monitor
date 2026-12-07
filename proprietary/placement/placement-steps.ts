@@ -332,13 +332,16 @@ export function followStep(
   const listed = report.jobViews.find(
     (view) => view.jobName !== undefined && view.jobName === next.job?.jobName,
   );
-  const peak = Math.max(step.job?.exportPeakBytes ?? 0, listed?.remainingReplBytes ?? 0);
+  // A buffer read as empty is kept too: only a buffer never read cannot refute a counter rise.
+  const seen = [step.job?.exportPeakBytes, listed?.remainingReplBytes].filter(
+    (bytes) => bytes !== undefined,
+  );
   return {
     ...next,
     job: next.job && {
       ...exportFieldsOf(step.job),
       ...next.job,
-      ...(peak > 0 ? { exportPeakBytes: peak } : {}),
+      ...(seen.length > 0 ? { exportPeakBytes: Math.max(...seen) } : {}),
       ...timedSnapshot(step, next, now),
     },
   };

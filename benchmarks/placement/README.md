@@ -61,7 +61,7 @@ B1, B5, B6, B7, B10, B11, B12 and B14 run the real `PlacementRunner` on the real
 against `src/executor.ts`, an emulated cluster. `MIGRATESLOTS` moves slot
 ownership after a time that grows with the bytes of the keys it moves,
 `GETSLOTMIGRATIONS` lists the running, finished and cancelled jobs, and
-`CANCELSLOTMIGRATIONS` stops the jobs of a node. B14 turns on a slot export model: a job snapshots at a set rate while its source holds the writes of the moving slots in an export buffer (`mem_cluster_slot_export`), then replicates; when the buffer passes the hard limit of `client-output-buffer-limit replica` the job fails with `Connection lost to target` and the source counts a `client_output_buffer_limit_disconnections`. Only the hard limit is emulated. `PING` answers in 1 ms unless a
+`CANCELSLOTMIGRATIONS` stops the jobs of a node. B14 turns on a slot export model: a job snapshots at a set rate while its source holds the writes of the moving slots in an export buffer (`mem_cluster_slot_export`), then replicates while the buffer drains; when the buffer passes the hard limit of `client-output-buffer-limit replica` the job fails with `Connection lost to target` and the source counts a `client_output_buffer_limit_disconnections`. Only the hard limit is emulated. `PING` answers in 1 ms unless a
 scenario slows a node, and the runner's guard pings once per simulated second.
 A port can die after a send and before its reply. Each node's CPU counter
 adds the CPU of the slots it owns, a fixed overhead, and any extra a scenario
