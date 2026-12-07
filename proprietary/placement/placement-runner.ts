@@ -562,6 +562,10 @@ export class PlacementRunner implements SlotMoveFollower {
   private readonly recentSteps = new Map<string, PlacementStep[]>();
   private readonly foreignHolds = new Map<string, PlacementGateResult>();
   private readonly starting = new Set<string>();
+  // A seed the tick has been let into, until that work ends. A manual start
+  // holds `starting` for the same span. Taking either refuses the other, so
+  // the tick and a start by hand cannot both claim a step on one cluster.
+  private readonly admitted = new Set<string>();
   private readonly cancelsInFlight = new Map<
     string,
     { count: number; requestedBefore: number | null }
@@ -946,10 +950,19 @@ export class PlacementRunner implements SlotMoveFollower {
     );
   }
 
-  // A step is claimed as `sending` before its command goes out; a start still
-  // being prepared is not a migration (a rollback by hand gates during its own).
+  // A step is claimed as `sending` before its command goes out. A start still
+  // being prepared, and a tick that has only been let in, are not migrations:
+  // the side that holds the cluster gates during its own admission.
   stepRunning(connectionId: string): boolean {
     return this.liveSteps(this.port.seedOf(connectionId)).length > 0;
+  }
+
+  // One cluster admits one start at a time. The check and the mark are
+  // synchronous, so a tick cannot be let in between them.
+  private takeStart(seedId: string): boolean {
+    if (this.starting.has(seedId) || this.admitted.has(seedId)) return false;
+    this.starting.add(seedId);
+    return true;
   }
 
   actionOpen(connectionId: string, countStarting = true): boolean {
@@ -1037,8 +1050,7 @@ export class PlacementRunner implements SlotMoveFollower {
     policy: PlacementRunPolicy,
   ): Promise<RebalanceRunResult> {
     const seedId = this.port.seedOf(connectionId);
-    if (this.starting.has(seedId)) return { status: 'blocked', blockedBy: 'migration_running' };
-    this.starting.add(seedId);
+    if (!this.takeStart(seedId)) return { status: 'blocked', blockedBy: 'migration_running' };
     try {
       const prepared = await this.port.prepareSlotMove(connectionId, shardId, confirmed);
       if (prepared.status !== 'ready') return prepared;
@@ -1184,8 +1196,7 @@ export class PlacementRunner implements SlotMoveFollower {
     if (refused) return refused;
     const proposal = read.action;
     const seedId = proposal.connectionId;
-    if (this.starting.has(seedId)) return { status: 'blocked', blockedBy: 'migration_running' };
-    this.starting.add(seedId);
+    if (!this.takeStart(seedId)) return { status: 'blocked', blockedBy: 'migration_running' };
     try {
       const prepared = await this.port.prepareSlotMove(seedId, proposal.sourceShardId, confirmed, {
         part: true,
@@ -1390,8 +1401,7 @@ export class PlacementRunner implements SlotMoveFollower {
     const known = await this.store.getPlacementAction(actionId);
     if (!known) return { status: 'not_found' };
     const seedId = known.action.connectionId;
-    if (this.starting.has(seedId)) return { status: 'blocked', blockedBy: 'migration_running' };
-    this.starting.add(seedId);
+    if (!this.takeStart(seedId)) return { status: 'blocked', blockedBy: 'migration_running' };
     try {
       const read = (await this.store.getPlacementAction(actionId)) ?? known;
       let slots: SlotMoveRead;
@@ -2915,7 +2925,11 @@ export class PlacementRunner implements SlotMoveFollower {
     );
     for (const seedId of [...ended, ...seeds]) {
       if (this.stopped) return;
-      if (this.starting.has(seedId)) continue;
+      // Let in only a seed no manual start holds. The mark stays until this
+      // work ends, including the awaits before a step is claimed, so a start
+      // by hand cannot pass its gate and claim one of its own meanwhile.
+      if (this.starting.has(seedId) || this.admitted.has(seedId)) continue;
+      this.admitted.add(seedId);
       try {
         if (!seeds.includes(seedId)) {
           await this.load(seedId, open);
@@ -2930,6 +2944,8 @@ export class PlacementRunner implements SlotMoveFollower {
         }
       } catch (err) {
         this.warn(`The placement runner tick failed on ${seedId}: ${errorText(err)}`);
+      } finally {
+        this.admitted.delete(seedId);
       }
     }
     this.forgetOld(this.now());

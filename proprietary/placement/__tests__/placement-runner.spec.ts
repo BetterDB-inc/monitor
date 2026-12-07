@@ -2025,6 +2025,113 @@ describe('PlacementRunner', () => {
       expect((await store.getPlacementAction('action-1'))?.steps[1].state).toBe('planned');
     });
 
+    it('refuses a start by hand while the tick is in on the same cluster, and the tick still sends', async () => {
+      let release: () => void = () => {};
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let gates = 0;
+      let runningAtGate = true;
+      one.setGate(async () => {
+        gates += 1;
+        runningAtGate = one.stepRunning('seed-a');
+        await held;
+        return { allowed: true, blockers: [], warnings: [] };
+      });
+      await passPause();
+      const proposal = 'proposal-src';
+      const proposed = plan();
+      await store.createPlacementAction(
+        {
+          id: proposal,
+          connectionId: 'seed',
+          clusterNodes: ['src', 't1', 't2'],
+          kind: 'spread',
+          state: 'proposed',
+          modeAtCreation: 'approve',
+          plan: proposed,
+          settingsSnapshot: defaultPlacementSettings(),
+          policyVersion: 0,
+          gateDecisions: [],
+          approvedBy: null,
+          proposedBy: null,
+          loadBefore: null,
+          loadProjected: { projectedRatio: 1.2 },
+          loadMeasured: null,
+          verdict: null,
+          sourceShardId: 'src',
+          rollbackOf: null,
+          rolledBackBy: null,
+          createdAt: START,
+          approvedAt: null,
+          startedAt: null,
+          endedAt: null,
+          verifiedAt: null,
+          anomalyEventIds: [],
+          message: null,
+        },
+        stepsOf(proposal, proposed, (each) => each.keyCount * 10),
+      );
+      const ticking = one.tick();
+      for (let i = 0; i < 20 && gates === 0; i += 1) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      expect(runningAtGate).toBe(false);
+
+      await expect(one.run('seed-a', 'src', confirmed(), ACTOR, POLICY)).resolves.toEqual({
+        status: 'blocked',
+        blockedBy: 'migration_running',
+      });
+      await expect(one.approve(proposal, confirmed(), ACTOR, 'ui', POLICY)).resolves.toEqual({
+        status: 'blocked',
+        blockedBy: 'migration_running',
+      });
+      await expect(one.rollbackAction('action-1', ACTOR, 'ui')).resolves.toEqual({
+        status: 'blocked',
+        blockedBy: 'migration_running',
+      });
+
+      expect(gates).toBe(1);
+      expect((await store.getPlacementAction(proposal))?.action.state).toBe('proposed');
+      release();
+      await ticking;
+      expect(port.sends).toEqual([
+        { source: 'src', targetNodeId: 't1', ranges: [[0, 9]] },
+        { source: 'src', targetNodeId: 't2', ranges: [[10, 19]] },
+      ]);
+    });
+
+    it('sends nothing from the tick while a start by hand holds the cluster', async () => {
+      await passPause();
+      let release: () => void = () => {};
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let entered = false;
+      const prepare = port.prepareSlotMove.bind(port);
+      port.prepareSlotMove = async (connectionId, shardId) => {
+        entered = true;
+        await held;
+        return prepare(connectionId, shardId);
+      };
+      const starting = one.run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+      for (let i = 0; i < 20 && !entered; i += 1) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      expect(entered).toBe(true);
+
+      await one.tick();
+
+      expect(port.sends).toEqual([{ source: 'src', targetNodeId: 't1', ranges: [[0, 9]] }]);
+      release();
+      await starting;
+      await one.tick();
+      expect(port.sends).toEqual([
+        { source: 'src', targetNodeId: 't1', ranges: [[0, 9]] },
+        { source: 'src', targetNodeId: 't2', ranges: [[10, 19]] },
+      ]);
+    });
+
     it('names the source and each sent target of a running action from its own send', async () => {
       expect(one.movesOf('seed', 'action-1')).toEqual([
         { nodeId: 'src', sentAt: START },
