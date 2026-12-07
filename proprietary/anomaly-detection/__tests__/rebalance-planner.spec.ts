@@ -795,7 +795,7 @@ describe('describeNoPlan', () => {
   it.each([
     [
       'cluster_hot',
-      ' Rebalancing will not help: no other shard has room for this load. Consider adding a shard.',
+      ' Rebalancing will not help: no other shard has room for this load. See the scaling recommendation for this cluster.',
     ],
     ['no_target', ' No rebalance is suggested: no other primary can take slots.'],
     [

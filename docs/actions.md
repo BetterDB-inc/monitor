@@ -26,10 +26,11 @@ Actions need a Pro licence (the same feature as [Anomaly Detection](anomaly-dete
 
 The page has three tabs.
 
-- **Inbox** lists open items, oldest first. It shows three sources:
+- **Inbox** lists open items, oldest first. It shows four sources:
   - generic actions (the two kinds below), which you approve or reject on this page;
   - slot moves proposed by placement, which you review on the Cluster page;
-  - pending [cache proposals](ai-features.md), which you review on the Cache Proposals page.
+  - pending [cache proposals](ai-features.md), which you review on the Cache Proposals page;
+  - open [scaling recommendations](scaling-recommendation), which you review on the Cluster page. BetterDB does not change the shard count, so there is nothing to approve; a snoozed recommendation is left out.
 
   A generic action shows the exact commands it will send, one per node, and the result of its safety checks. Approve opens a confirmation that repeats the commands and the number of nodes. Once approved, the card shows **Waiting to run**, then **Running** with each node's result as it arrives.
 - **History** lists closed items, newest first, with a kind filter. Expand a row to see each node's result, the warnings, the message and every safety check that was run. A config change can be reverted from here.

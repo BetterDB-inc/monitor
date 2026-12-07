@@ -635,6 +635,12 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     this.policyRefreshes.set(seedId, refresh);
   }
 
+  // The support verdict alone, from the same cache getStatus reads. The scaling
+  // recommendation asks it whether slot moves can help before it recommends a shard.
+  async supportOf(connectionId: string): Promise<PlacementSupport> {
+    return this.support(this.seedOf(connectionId));
+  }
+
   async getStatus(connectionId: string): Promise<PlacementStatus> {
     const seedId = this.seedOf(connectionId);
     return this.statusOf(

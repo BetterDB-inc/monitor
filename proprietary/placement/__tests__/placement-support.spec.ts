@@ -390,6 +390,7 @@ describe('managedPlacementProvider', () => {
 
   it.each([
     ['clustercfg.prod.abc123.use1.cache.amazonaws.com', 'AWS ElastiCache'],
+    ['clustercfg.prod.abc123.memorydb.us-east-1.amazonaws.com', 'AWS MemoryDB'],
     ['10.1.2.3.internal.memorystore.googleapis.com', 'Google Memorystore'],
     ['redis-123.c1.us-east-1-2.ec2.redis-cloud.com', 'Redis Cloud'],
     ['eu1-fine-cat-123.upstash.io', 'Upstash'],

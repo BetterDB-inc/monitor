@@ -90,6 +90,8 @@ Advanced monitoring events for anomaly detection and performance tracking:
 | `placement.action.completed` | Slot move verified | A finished slot move was measured: it helped, did not help as projected, could not be judged, or made things worse and was kept |
 | `placement.action.rolled_back` | Slot move rolled back | The rollback of a slot move ended, or the guard stopped a slot move |
 | `placement.mode.changed` | Placement mode changed | An admin changed the placement mode of a cluster or paused it in Auto, Auto paused itself, or the monitor dropped Auto to Approve |
+| `scale.recommended` | Scaling recommended | A cluster's [scaling recommendation](scaling-recommendation) opened, or its target shard count rose above any target it had |
+| `scale.recommendation_cleared` | Scaling recommendation cleared | A scaling recommendation cleared after 24 measured hours under the line, was acted on, or was turned off |
 
 ### Enterprise Tier
 
@@ -842,6 +844,52 @@ Fires when the stored [placement mode](./anomaly-detection.md#placement-modes) o
   "actor": { "via": "session", "userId": "2f6c1a9e-3b7d-4e8f-9a0b-1c2d3e4f5a6b", "email": "ops@example.com" },
   "detail": null,
   "timestamp": 1735691100000,
+  "instance": { "host": "valkey.example.com", "port": 6379 }
+}
+```
+
+#### scale.recommended (Pro)
+
+Fires when a cluster's [scaling recommendation](scaling-recommendation) opens, and again when its target shard count rises above the highest target it has had. A snoozed recommendation sends nothing, unless the rise ends the snooze. The event is filed under the cluster's seed connection and, as with a cluster-wide `anomaly.detected`, also sent to webhooks scoped to the cluster's other connections; in that copy `connectionId` is the connection the webhook is scoped to. `rules` lists the rules that fired: `cpu`, `memory` or `memory_forecast`. `cpu` and `memory` hold the measured average and busiest primary over the window, as fractions, `null` when the rule did not run. `uncappedTarget` is above `targetShards` when the load needs more than double the current count. `link` opens the cluster page, as a full address when `FRONTEND_URL` is set.
+
+```json
+{
+  "clusterId": "conn-1",
+  "clusterName": "orders",
+  "direction": "out",
+  "currentShards": 3,
+  "targetShards": 5,
+  "uncappedTarget": 5,
+  "rules": ["cpu"],
+  "cpu": { "avg": 0.76, "max": 0.83 },
+  "memory": { "avg": null, "max": null },
+  "link": "https://monitor.example.com/cluster?connection=conn-1",
+  "message": "orders: Add 2 shards (3 to 5). CPU averaged 76% across the primaries, busiest 83%.",
+  "timestamp": 1735689600000,
+  "instance": { "host": "valkey.example.com", "port": 6379 }
+}
+```
+
+#### scale.recommendation_cleared (Pro)
+
+Fires when a scaling recommendation closes. `reason` is `cleared` after 24 hours of measured minutes under the line, `acted_on` when the number of slot-owning primaries grew (`shardsAfter` is the new count, and `currentShards` the count before), and `disabled` when an admin turned the feature off for the cluster. A snoozed recommendation sends nothing. The other fields and the copies to webhooks of the cluster's other connections are as for `scale.recommended`.
+
+```json
+{
+  "clusterId": "conn-1",
+  "clusterName": "orders",
+  "direction": "out",
+  "currentShards": 3,
+  "targetShards": 5,
+  "uncappedTarget": 5,
+  "rules": ["cpu"],
+  "cpu": { "avg": 0.76, "max": 0.83 },
+  "memory": { "avg": null, "max": null },
+  "reason": "acted_on",
+  "shardsAfter": 5,
+  "link": "https://monitor.example.com/cluster?connection=conn-1",
+  "message": "orders: the shard count went from 3 to 5. BetterDB recommended this change; it was made outside BetterDB. The load after the change is measured next.",
+  "timestamp": 1735696800000,
   "instance": { "host": "valkey.example.com", "port": 6379 }
 }
 ```

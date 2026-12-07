@@ -1,0 +1,172 @@
+import { DAY, MINUTE, T0, ModelReader, flat, shards, type ModelCluster } from './scale-model';
+import { MemoryAdapter } from '@app/storage/adapters/memory.adapter';
+import type { ScaleRecommendation } from '@betterdb/shared';
+import {
+  ScaleRecommendationConflict,
+  ScaleRecommendationService,
+} from '../scale-recommendation.service';
+
+const busy: ModelCluster = {
+  shards: shards(3),
+  cpu: flat(0.75),
+  memory: flat(0.3),
+  policy: 'allkeys-lru',
+  server: 'valkey-9.1',
+  ioThreads: false,
+};
+
+const cluster = (id: string, host = '10.0.0.1') => ({
+  id,
+  name: id,
+  host,
+  port: 6379,
+  isConnected: true,
+  capabilities: { dbType: 'valkey', version: '9.1.0', clusterEnabled: true },
+});
+
+async function service(
+  list: ReturnType<typeof cluster>[],
+  options: {
+    usesClusterWideSlotStats?: (id: string) => Promise<boolean | null>;
+    storageType?: string;
+    storage?: MemoryAdapter;
+  } = {},
+) {
+  let clock = T0;
+  jest.spyOn(Date, 'now').mockImplementation(() => clock);
+  const storage = options.storage ?? new MemoryAdapter();
+  if (!options.storage) await storage.initialize();
+  const built = new ScaleRecommendationService(
+    storage,
+    {
+      list: () => list,
+      getConfig: (id: string) => list.find((each) => each.id === id) ?? null,
+      get: () => ({ getCapabilities: () => ({ hasClusterSlotStats: false }) }),
+      listMembers: () => [],
+    } as never,
+    undefined,
+    {
+      usesClusterWideSlotStats: options.usesClusterWideSlotStats ?? (async () => true),
+    } as never,
+    undefined,
+    undefined,
+    undefined,
+    { hasFeature: () => true } as never,
+    undefined,
+    { get: () => options.storageType } as never,
+    new ModelReader(busy, () => clock),
+  );
+  return {
+    service: built,
+    storage,
+    tick: async () => {
+      clock += MINUTE;
+      await built.tick(clock);
+    },
+  };
+}
+
+const rowsOf = async (storage: MemoryAdapter, clusterId: string) =>
+  storage.getClusterNodeLoadSamples({ clusterId, from: 0, to: Number.MAX_SAFE_INTEGER });
+
+afterEach(() => {
+  jest.restoreAllMocks();
+  ScaleRecommendationService.CALL_TIMEOUT_MS = 5_000;
+});
+
+describe('ScaleRecommendationService', () => {
+  it('keeps collecting the other clusters while one cluster check never answers', async () => {
+    ScaleRecommendationService.CALL_TIMEOUT_MS = 20;
+    const { storage, tick } = await service([cluster('hung'), cluster('healthy')], {
+      usesClusterWideSlotStats: (id) =>
+        id === 'hung' ? new Promise<boolean>(() => undefined) : Promise.resolve(true),
+    });
+    for (let minute = 0; minute < 5; minute++) await tick();
+    expect(await rowsOf(storage, 'healthy')).toHaveLength(15);
+    expect(await rowsOf(storage, 'hung')).toEqual([]);
+    // Not answering in time leaves the minute unmeasured; it is not a reason the
+    // cluster is unsupported.
+    expect((await storage.getScaleEvaluation('hung'))?.state).toBe('collecting');
+  });
+
+  it('gives a regional ElastiCache Serverless endpoint the serverless reason', async () => {
+    const { storage, tick } = await service([
+      cluster('serverless', 'my-cache.serverless.use1.cache.amazonaws.com'),
+    ]);
+    await tick();
+    expect((await storage.getScaleEvaluation('serverless'))?.reason).toBe('serverless');
+  });
+
+  it('keeps 7 days of samples on memory storage and 35 days on durable storage', async () => {
+    const memory = await service([cluster('seed')]);
+    expect(memory.service.sampleRetentionMs()).toBe(7 * DAY);
+    const prune = jest.spyOn(memory.storage, 'pruneOldClusterNodeLoadSamples');
+    await memory.tick();
+    expect(prune).toHaveBeenCalledWith(T0 + MINUTE - 7 * DAY);
+    jest.restoreAllMocks();
+
+    const durable = await service([cluster('seed')], { storageType: 'sqlite' });
+    expect(durable.service.sampleRetentionMs()).toBe(35 * DAY);
+    const prunedDurable = jest.spyOn(durable.storage, 'pruneOldClusterNodeLoadSamples');
+    await durable.tick();
+    expect(prunedDurable).toHaveBeenCalledWith(T0 + MINUTE - 35 * DAY);
+  });
+
+  describe('a snooze that races another monitor', () => {
+    const open: ScaleRecommendation = {
+      id: 'rec-1',
+      clusterId: 'seed',
+      direction: 'out',
+      status: 'open',
+      openedAt: 1,
+      updatedAt: 1,
+      lastRecommendedAt: 1,
+      quietMs: 0,
+      quietCountedAt: null,
+      revision: 0,
+      highestTarget: 5,
+      highestShards: 3,
+      closedAt: null,
+      currentShards: 3,
+      targetShards: 5,
+      uncappedTarget: 5,
+      rules: ['cpu'],
+      evidence: {} as never,
+      targetHistory: [],
+      snooze: null,
+      actedOn: null,
+    };
+
+    it('reads the record again and writes on the next attempt', async () => {
+      const { service: built, storage } = await service([cluster('seed')]);
+      await storage.createScaleRecommendation(open);
+      const update = storage.updateScaleRecommendation.bind(storage);
+      let first = true;
+      jest.spyOn(storage, 'updateScaleRecommendation').mockImplementation(async (record) => {
+        if (first) {
+          first = false;
+          // Another monitor writes in between.
+          await update({ ...record, snooze: null, quietMs: 60_000 });
+        }
+        return update(record);
+      });
+      const snoozed = await built.snooze('seed', 7, null, null);
+      expect(snoozed.revision).toBe(2);
+      expect(await storage.getScaleRecommendation('rec-1')).toMatchObject({
+        quietMs: 60_000,
+        snooze: { target: 5 },
+        revision: 2,
+      });
+    });
+
+    it('gives up with a conflict after a few attempts', async () => {
+      const { service: built, storage } = await service([cluster('seed')]);
+      await storage.createScaleRecommendation(open);
+      jest.spyOn(storage, 'updateScaleRecommendation').mockResolvedValue(false);
+      await expect(built.snooze('seed', 7, null, null)).rejects.toBeInstanceOf(
+        ScaleRecommendationConflict,
+      );
+      expect(storage.updateScaleRecommendation).toHaveBeenCalledTimes(3);
+    });
+  });
+});

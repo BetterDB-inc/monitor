@@ -1,7 +1,10 @@
 import {
   PLACEMENT_OPEN_STATES,
+  scaleOutTitle,
+  scaleRecommendationPath,
   type InboxItem,
   type PlacementAction,
+  type ScaleRecommendation,
   type StoredCacheProposal,
 } from '@betterdb/shared';
 
@@ -50,6 +53,38 @@ export function cacheProposalInboxItem(proposal: StoredCacheProposal): InboxItem
     expiresAt: proposal.expires_at,
     decidable: false,
     link: '/cache-proposals',
+    action: null,
+  };
+}
+
+const SCALE_RULE_TEXT = {
+  cpu: 'CPU',
+  memory: 'memory',
+  memory_forecast: 'the memory forecast',
+} as const;
+
+// A snoozed recommendation drops out of the inbox until its snooze ends.
+export function scaleRecommendationInboxItem(
+  record: ScaleRecommendation,
+  now: number,
+): InboxItem | null {
+  if (record.status === 'open' && record.snooze && record.snooze.until > now) return null;
+  const rules = record.rules.map((rule) => SCALE_RULE_TEXT[rule]).join(' and ');
+  return {
+    id: `scale_recommendation:${record.id}`,
+    source: 'scale_recommendation',
+    sourceId: record.id,
+    connectionId: record.clusterId,
+    kind: 'scale_out',
+    kindLabel: 'Scaling recommendation',
+    title: scaleOutTitle(record.currentShards, record.targetShards),
+    reason: `Recommended on ${rules}. BetterDB does not change the shard count; see the cluster page for the evidence.`,
+    state: record.status,
+    open: record.status === 'open',
+    createdAt: record.openedAt,
+    expiresAt: null,
+    decidable: false,
+    link: scaleRecommendationPath(record.clusterId),
     action: null,
   };
 }

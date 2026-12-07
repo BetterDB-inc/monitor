@@ -443,6 +443,75 @@ export const sweepFixtures: Record<string, SweepFixture> = {
       ),
   },
 
+  cluster_node_load_samples: {
+    seed: async (storage, times) => {
+      await storage.saveClusterNodeLoadSamples(
+        ages(times).map((timestamp) => ({
+          clusterId: CONNECTION_ID,
+          nodeId: 'n1',
+          shardId: 'n1',
+          address: '10.0.0.1:6379',
+          timestamp,
+          primaryCount: 1,
+          cpuBusy: 0.5,
+          cpuSource: 'main_thread' as const,
+          usedMemory: 1,
+          maxmemory: 2,
+          maxmemoryPolicy: 'noeviction',
+          evictedPerSec: null,
+          opsPerSec: 1,
+          connectedClients: 1,
+          ioThreadsActive: false,
+          eventLoopBusy: null,
+          slotCpuUsecPerSec: null,
+          slotCount: 16384,
+        })),
+      );
+    },
+    remainingAtMs: async (storage) =>
+      (
+        await storage.getClusterNodeLoadSamples({
+          clusterId: CONNECTION_ID,
+          from: 0,
+          to: Number.MAX_SAFE_INTEGER,
+        })
+      ).map((row) => row.timestamp),
+  },
+
+  scale_recommendations: {
+    seed: async (storage, times) => {
+      for (const closedAt of ages(times)) {
+        await storage.createScaleRecommendation({
+          id: randomUUID(),
+          clusterId: CONNECTION_ID,
+          direction: 'out',
+          status: 'cleared',
+          openedAt: closedAt - MINUTE_MS,
+          updatedAt: closedAt,
+          lastRecommendedAt: closedAt - MINUTE_MS,
+          quietMs: 0,
+          quietCountedAt: null,
+          revision: 0,
+          highestTarget: 5,
+          highestShards: 3,
+          closedAt,
+          currentShards: 3,
+          targetShards: 4,
+          uncappedTarget: 4,
+          rules: ['cpu'],
+          evidence: {} as never,
+          targetHistory: [],
+          snooze: null,
+          actedOn: null,
+        });
+      }
+    },
+    remainingAtMs: async (storage) =>
+      (await storage.listScaleRecommendations({ clusterId: CONNECTION_ID })).map(
+        (row) => row.closedAt as number,
+      ),
+  },
+
   kv_cache_footprint_snapshots: {
     seed: async (storage, times) => {
       for (const timestamp of ages(times)) {

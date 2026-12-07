@@ -5,11 +5,12 @@ nav_order: 4.1
 
 # Outcomes
 
-The **Outcomes** page lists every change BetterDB made to a database and whether it helped. It covers three kinds of change:
+The **Outcomes** page lists every change BetterDB made to a database and whether it helped. It covers four kinds of change:
 
 - slot moves made by slot placement (see [Anomaly Detection](anomaly-detection.md#placement-modes))
 - cache proposals that were applied or failed to apply
 - bulk delete runs
+- shard count changes that a [scaling recommendation](scaling-recommendation) asked for and that were made outside BetterDB
 
 The page stores nothing of its own. It reads the history each feature already keeps, each time it is opened.
 
@@ -44,9 +45,11 @@ Members see who approved a change by user ID only. Admins also see email address
 
 **Bulk deletes.** A run is not measured. The result shows the keys deleted out of the keys matched. A cancelled or failed run is failed.
 
+**Shard count changes.** When the number of slot-owning primaries grows while a scaling recommendation is open, BetterDB measures the cluster average of the rule that fired (CPU, or memory) for two hours once the slots have stayed put for an hour. The result shows the average before, the projected average (`before × shards before / shards after`) and the average measured. No rule firing in that window is improved, a rule still firing is no change, a higher average is worse, and a window that could not be covered, or a shard count that did not settle within 7 days, is inconclusive. See [After the change](scaling-recommendation.md#after-the-change).
+
 ## Licence
 
-Each kind of change needs the licence feature of the page that makes it: slot moves need Anomaly Detection, cache proposals need Cache Intelligence and bulk deletes need Bulk Delete. A kind your licence does not include is not read, and the page says so. If one kind cannot be read, the page says why and still shows the others.
+Each kind of change needs the licence feature of the page that makes it: slot moves need Anomaly Detection, cache proposals need Cache Intelligence, bulk deletes need Bulk Delete and shard count changes need Scaling Recommendation. A kind your licence does not include is not read, and the page says so. If one kind cannot be read, the page says why and still shows the others.
 
 ## API
 

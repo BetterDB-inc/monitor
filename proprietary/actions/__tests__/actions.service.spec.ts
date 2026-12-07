@@ -793,6 +793,54 @@ describe('ActionsService', () => {
       expect(second.nextCursor).toBeNull();
     });
 
+    it('lists an open scaling recommendation as a read-only item, and leaves out a snoozed one', async () => {
+      const k = await seeded();
+      const record = {
+        id: 'rec-1',
+        clusterId: 'seed',
+        direction: 'out' as const,
+        status: 'open' as const,
+        openedAt: 400,
+        updatedAt: 400,
+        lastRecommendedAt: 400,
+        quietMs: 0,
+        quietCountedAt: null,
+        revision: 0,
+        highestTarget: 5,
+        highestShards: 3,
+        closedAt: null,
+        currentShards: 3,
+        targetShards: 5,
+        uncappedTarget: 5,
+        rules: ['cpu' as const, 'memory' as const],
+        evidence: {} as never,
+        targetHistory: [],
+        snooze: null,
+        actedOn: null,
+      };
+      await k.storage.createScaleRecommendation(record);
+      const page = await k.service.inbox('seed', { open: true, kinds: ['scale_out'], limit: 50 });
+      expect(page.items).toEqual([
+        expect.objectContaining({
+          source: 'scale_recommendation',
+          sourceId: 'rec-1',
+          kindLabel: 'Scaling recommendation',
+          title: 'Add 2 shards (3 to 5)',
+          reason: expect.stringContaining('Recommended on CPU and memory.'),
+          decidable: false,
+          link: '/cluster?connection=seed',
+          action: null,
+        }),
+      ]);
+      expect(page.openCount).toBe(4);
+      await k.storage.updateScaleRecommendation({
+        ...record,
+        snooze: { at: 500, until: Date.now() + 60_000, note: null, target: 5, by: null },
+      });
+      const snoozed = await k.service.inbox('seed', { open: true, kinds: ['scale_out'], limit: 50 });
+      expect(snoozed.items).toEqual([]);
+    });
+
     it('leaves out sources the licence does not cover', async () => {
       const k = await seeded();
       k.license.hasFeature.mockReturnValue(false);

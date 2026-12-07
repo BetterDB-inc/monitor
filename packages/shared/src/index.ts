@@ -28,6 +28,8 @@ export * from './types/vector-index-snapshots';
 export * from './types/migration';
 export * from './types/metric-forecasting.types';
 export * from './types/scaling-readiness.types';
+export * from './types/scale-recommendation.types';
+export * from './utils/scale-recommendation';
 export * from './types/placement.types';
 export * from './utils/placement-policy';
 export * from './utils/placement-rollback';
