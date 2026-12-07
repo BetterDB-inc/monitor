@@ -67,7 +67,8 @@ export interface ClusterNodeLoadSample {
   // `none`, or there was no earlier reading to compare with.
   cpuBusy: number | null;
   cpuSource: ScaleCpuSource;
-  usedMemory: number;
+  // Null when INFO had no readable used_memory. That is not an empty primary.
+  usedMemory: number | null;
   // 0 means no limit is set.
   maxmemory: number;
   maxmemoryPolicy: string;
@@ -181,7 +182,8 @@ export interface ScalePrimaryRead {
   cpuBusy: number | null;
   cpuSource: ScaleCpuSource;
   memoryShare: number | null;
-  usedMemory: number;
+  // Null when the primary's used_memory could not be read.
+  usedMemory: number | null;
   maxmemory: number;
   maxmemoryPolicy: string;
   ioThreadsActive: boolean;

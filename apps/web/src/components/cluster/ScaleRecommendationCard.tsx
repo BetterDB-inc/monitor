@@ -530,7 +530,9 @@ function ProBody({
   const [settingsOpen, setSettingsOpen] = useState(false);
   const evaluation = view.evaluation;
   const record = view.recommendation;
-  const pending = view.pendingOutcome ? outcomeSentence(view.pendingOutcome) : null;
+  const pending = view.pendingOutcome
+    ? outcomeSentence(view.pendingOutcome, view.settings.windowMinutes)
+    : null;
   const scaleIn = evaluation?.scaleIn ?? null;
   return (
     <>

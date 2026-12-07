@@ -185,8 +185,9 @@ export function cpuValuesOf(adjust?: (row: ClusterNodeLoadSample) => number) {
 }
 
 export function memoryValuesOf(tick: Tick): number[] | null {
-  if (tick.rows.some((row) => row.maxmemory <= 0)) return null;
-  return tick.rows.map((row) => row.usedMemory / row.maxmemory);
+  // A missing used_memory is not an empty primary. The minute does not count for memory.
+  if (tick.rows.some((row) => row.usedMemory === null || row.maxmemory <= 0)) return null;
+  return tick.rows.map((row) => (row.usedMemory as number) / row.maxmemory);
 }
 
 function cpuRead(
@@ -374,7 +375,8 @@ function primariesOf(latest: Tick, ticks: readonly Tick[]): ScalePrimaryRead[] {
         address: row.address,
         cpuBusy: busy.length > 0 ? mean(busy) : null,
         cpuSource: row.cpuSource,
-        memoryShare: row.maxmemory > 0 ? row.usedMemory / row.maxmemory : null,
+        memoryShare:
+          row.usedMemory !== null && row.maxmemory > 0 ? row.usedMemory / row.maxmemory : null,
         usedMemory: row.usedMemory,
         maxmemory: row.maxmemory,
         maxmemoryPolicy: row.maxmemoryPolicy,

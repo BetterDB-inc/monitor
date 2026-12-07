@@ -1601,25 +1601,29 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
   }
 
   async getClusterLoadTotals(query: ClusterNodeLoadSampleQuery): Promise<ClusterLoadTotal[]> {
-    const totals: ClusterLoadTotal[] = [];
+    const totals: (ClusterLoadTotal & { unknown: boolean })[] = [];
     for (const row of this.loadSamplesIn(query)) {
       const last = totals[totals.length - 1];
       if (last && last.timestamp === row.timestamp) {
         last.rows += 1;
         last.primaryCount = Math.max(last.primaryCount, row.primaryCount);
-        last.usedMemory += row.usedMemory;
+        last.usedMemory += row.usedMemory ?? 0;
         last.maxmemory += row.maxmemory;
+        if (row.usedMemory === null) last.unknown = true;
       } else {
         totals.push({
           timestamp: row.timestamp,
           rows: 1,
           primaryCount: row.primaryCount,
-          usedMemory: row.usedMemory,
+          usedMemory: row.usedMemory ?? 0,
           maxmemory: row.maxmemory,
+          unknown: row.usedMemory === null,
         });
       }
     }
-    return totals;
+    return totals
+      .filter((total) => !total.unknown)
+      .map(({ unknown: _unknown, ...total }) => total);
   }
 
   async pruneOldClusterNodeLoadSamples(cutoffTimestamp: number, clusterId?: string): Promise<number> {
@@ -1659,16 +1663,101 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
 
   async createScaleRecommendation(record: ScaleRecommendation): Promise<ScaleRecommendation | null> {
     // The rule of the unique index: one record per cluster and direction that is open
-    // or still being judged after it was acted on.
+    // or still being judged after it was acted on. A scale-in record also waits while a
+    // scale-out record is active, so the two cannot both be opened.
     const active = (each: ScaleRecommendation) =>
       each.status === 'open' || each.actedOn?.verdict === 'pending';
-    const taken = [...this.scaleRecommendations.values()].some(
-      (each) =>
-        each.clusterId === record.clusterId && each.direction === record.direction && active(each),
+    if (!active(record)) {
+      this.scaleRecommendations.set(record.id, structuredClone(record));
+      return record;
+    }
+    const rows = [...this.scaleRecommendations.values()];
+    const taken = rows.some(
+      (each) => each.clusterId === record.clusterId && each.direction === record.direction && active(each),
     );
-    if (taken && active(record)) return null;
+    if (taken) return null;
+    if (
+      record.direction === 'in' &&
+      rows.some((each) => each.clusterId === record.clusterId && each.direction === 'out' && active(each))
+    ) {
+      return null;
+    }
     this.scaleRecommendations.set(record.id, structuredClone(record));
     return record;
+  }
+
+  async applyScaleRecommendationWrites(write: {
+    creates: ScaleRecommendation[];
+    updates: ScaleRecommendation[];
+  }): Promise<{ applied: boolean; cleared: ScaleRecommendation[] }> {
+    const saved = new Map(
+      [...this.scaleRecommendations].map(([id, record]) => [id, structuredClone(record)]),
+    );
+    const active = (record: ScaleRecommendation) =>
+      record.status === 'open' || record.actedOn?.verdict === 'pending';
+    try {
+      for (const record of write.creates) {
+        const rows = [...this.scaleRecommendations.values()];
+        if (
+          active(record) &&
+          rows.some(
+            (each) =>
+              each.clusterId === record.clusterId &&
+              each.direction === record.direction &&
+              active(each),
+          )
+        ) {
+          throw new Error('conflict');
+        }
+        const outInBatch = write.creates.some(
+          (each) =>
+            each.clusterId === record.clusterId && each.direction === 'out' && active(each),
+        );
+        if (
+          record.direction === 'in' &&
+          active(record) &&
+          (outInBatch ||
+            rows.some(
+              (each) =>
+                each.clusterId === record.clusterId && each.direction === 'out' && active(each),
+            ))
+        ) {
+          throw new Error('conflict');
+        }
+        this.scaleRecommendations.set(record.id, structuredClone(record));
+      }
+      for (const record of write.updates) {
+        const stored = this.scaleRecommendations.get(record.id);
+        if (!stored || stored.revision !== record.revision) throw new Error('conflict');
+        this.scaleRecommendations.set(
+          record.id,
+          structuredClone({ ...record, revision: record.revision + 1 }),
+        );
+      }
+      const updatedIds = new Set(write.updates.map((record) => record.id));
+      const cleared: ScaleRecommendation[] = [];
+      for (const created of write.creates) {
+        if (created.direction !== 'out' || !active(created)) continue;
+        for (const [id, record] of this.scaleRecommendations) {
+          if (updatedIds.has(id) || record.clusterId !== created.clusterId) continue;
+          if (record.direction !== 'in' || record.status !== 'open') continue;
+          const next: ScaleRecommendation = {
+            ...structuredClone(record),
+            status: 'cleared',
+            closedAt: created.updatedAt,
+            updatedAt: Math.max(record.updatedAt, created.updatedAt),
+            revision: record.revision + 1,
+            clearedReason: 'scale_out',
+          };
+          this.scaleRecommendations.set(id, next);
+          cleared.push(structuredClone(next));
+        }
+      }
+      return { applied: true, cleared };
+    } catch {
+      this.scaleRecommendations = saved;
+      return { applied: false, cleared: [] };
+    }
   }
 
   async updateScaleRecommendation(record: ScaleRecommendation): Promise<boolean> {

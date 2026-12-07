@@ -927,8 +927,16 @@ export interface StoragePort {
   saveScaleRecommendationSettings(
     stored: StoredScaleRecommendationSettings,
   ): Promise<StoredScaleRecommendationSettings>;
-  // Null when the cluster already has an open recommendation in that direction.
+  // Null when the cluster already has an open recommendation in that direction, or when
+  // a scale-in record is opened while a scale-out record is still active.
   createScaleRecommendation(record: ScaleRecommendation): Promise<ScaleRecommendation | null>;
+  // Creates and updates in one transaction. A scale-out that is opened also clears an
+  // open scale-in the updates did not already close. applied is false when a create
+  // conflicts or an update lost its revision, and nothing is written.
+  applyScaleRecommendationWrites(write: {
+    creates: ScaleRecommendation[];
+    updates: ScaleRecommendation[];
+  }): Promise<{ applied: boolean; cleared: ScaleRecommendation[] }>;
   // Writes the record only when the stored row still has record.revision, and bumps it.
   // False when another writer changed the row since it was read.
   updateScaleRecommendation(record: ScaleRecommendation): Promise<boolean>;

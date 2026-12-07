@@ -511,7 +511,10 @@ describe('the lifetime of a recommendation', () => {
     const record = actedOn();
     const window = { from: NOW, to: NOW + 2 * HOUR };
     const after = (avg: number, fired: boolean) =>
-      recommended({ cpu: { ...recommended().cpu, ran: true, avg, fired, coveredMinutes: 120 } });
+      recommended({
+        currentShards: 4,
+        cpu: { ...recommended().cpu, ran: true, avg, fired, coveredMinutes: 120 },
+      });
     expect(judgeActedOn(record, after(0.85, true), window, NOW).actedOn?.verdict).toBe('worse');
     expect(judgeActedOn(record, after(0.72, true), window, NOW).actedOn?.verdict).toBe('no_change');
     expect(judgeActedOn(record, after(0.5, false), window, NOW).actedOn?.verdict).toBe('improved');
@@ -526,16 +529,18 @@ describe('the lifetime of a recommendation', () => {
     const noCpu = evaluate(
       window2h(() => ({ cpuBusy: null, cpuSource: 'none', ioThreadsActive: true })),
     );
-    expect(judgeActedOn(record, noCpu, window, NOW).actedOn?.verdict).toBe('inconclusive');
+    expect(judgeActedOn(record, { ...noCpu, currentShards: 4 }, window, NOW).actedOn?.verdict).toBe(
+      'inconclusive',
+    );
     // CPU read on only the last 30 minutes of the two hours.
     const partial = evaluate(
       window2h((_node, minute) =>
         minute < 30 ? { cpuBusy: 0.9 } : { cpuBusy: null, cpuSource: 'main_thread' },
       ),
     );
-    expect(judgeActedOn(record, partial, window, NOW).actedOn).toMatchObject({
+    expect(judgeActedOn(record, { ...partial, currentShards: 4 }, window, NOW).actedOn).toMatchObject({
       verdict: 'inconclusive',
-      detail: 'The CPU rule could not be read in the two hours after the change.',
+      detail: 'The CPU rule could not be read in the 120-minute window after the change.',
     });
   });
 
@@ -558,11 +563,12 @@ describe('the lifetime of a recommendation', () => {
         slotStats: NO_SLOT_STATS,
         slotMoves: NO_SLOT_MOVES,
       });
-    expect(judgeActedOn(record, growing(20), window, NOW).actedOn?.verdict).toBe('no_change');
-    expect(judgeActedOn(record, growing(0), window, NOW).actedOn?.verdict).toBe('improved');
-    expect(judgeActedOn(record, evaluate(window2h(() => ({}))), window, NOW).actedOn?.verdict).toBe(
-      'inconclusive',
-    );
+    const stayed = (evaluation: ScaleEvaluation) => ({ ...evaluation, currentShards: 4 });
+    expect(judgeActedOn(record, stayed(growing(20)), window, NOW).actedOn?.verdict).toBe('no_change');
+    expect(judgeActedOn(record, stayed(growing(0)), window, NOW).actedOn?.verdict).toBe('improved');
+    expect(
+      judgeActedOn(record, stayed(evaluate(window2h(() => ({})))), window, NOW).actedOn?.verdict,
+    ).toBe('inconclusive');
   });
 });
 

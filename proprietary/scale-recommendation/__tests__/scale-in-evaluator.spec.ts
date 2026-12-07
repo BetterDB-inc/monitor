@@ -289,6 +289,16 @@ describe('evaluateScaleIn', () => {
     expect(result.cpu.peakMax).toBe(0.6);
   });
 
+  it('does not treat an unreadable used memory as an empty primary', () => {
+    const primaries = evaluation().primaries.map((each, index) =>
+      index === 0 ? { ...each, usedMemory: null, memoryShare: null } : each,
+    );
+    const result = read({}, { primaries });
+    expect(result.memoryFit).toBeNull();
+    expect(result.blockers).toContain('memory_unreadable');
+    expect(result.recommended).toBe(false);
+  });
+
   it('keeps the shard count at its floor', () => {
     const at = (count: number) => ({
       hours: hours(() => ({ shardsFirst: count, shardsLast: count })),
@@ -324,6 +334,31 @@ describe('evaluateScaleIn', () => {
     expect(read({}, { currentShards: 6 }).blockers).toContain('recent_scale_out');
     expect(read({ lastIncreaseAt: END - 3 * DAY }).blockers).toEqual(['recent_scale_out']);
     expect(read({ lastIncreaseAt: END - 15 * DAY }).blockers).toEqual([]);
+  });
+
+  it('sees a shard count that rose and fell in the hour in progress', () => {
+    const openHour: ScaleLoadHour = {
+      from: END,
+      minutes: 60,
+      cpuMinutes: 60,
+      memoryMinutes: 60,
+      cpuAvg: 0.99,
+      cpuMax: 0.99,
+      memoryAvg: 0.99,
+      memoryMax: 0.99,
+      shardsFirst: 5,
+      shardsLast: 5,
+      shardsRose: true,
+      shardsFell: true,
+    };
+    const result = read({ openHour });
+    expect(result.blockers).toEqual(
+      expect.arrayContaining(['recent_scale_out', 'recent_scale_in']),
+    );
+    expect(result.lastIncreaseAt).toBe(END);
+    // The hour in progress is not load, so its 99% does not move the 14-day averages.
+    expect(result.cpu.avg).toBeCloseTo(0.3, 5);
+    expect(result.memory.avg).toBeCloseTo(0.3, 5);
   });
 
   it('offers nothing within 14 days of a shard count decrease', () => {
@@ -663,6 +698,48 @@ describe('the lifetime of a scale-in recommendation', () => {
       newId,
     });
     expect(unmeasured.updated).toBeNull();
+    const noMaxmemory = advanceScaleRecommendation({
+      now: NOW + MINUTE,
+      evaluation: at(NOW + MINUTE, {
+        scaleIn: scaleIn({ recommended: false, blockers: ['no_maxmemory'] }),
+        latestMinuteMeasured: false,
+      }),
+      open: opened(),
+      hold: false,
+      newId,
+    });
+    expect(noMaxmemory.updated).toMatchObject({
+      status: 'cleared',
+      clearedBlockers: ['no_maxmemory'],
+    });
+    const unreadable = advanceScaleRecommendation({
+      now: NOW + MINUTE,
+      evaluation: at(NOW + MINUTE, {
+        primaries: evaluation().primaries.map((each, index) =>
+          index === 0 ? { ...each, usedMemory: null } : each,
+        ),
+        scaleIn: scaleIn({ recommended: false, blockers: ['history'] }),
+        latestMinuteMeasured: false,
+      }),
+      open: opened(),
+      hold: false,
+      newId,
+    });
+    expect(unreadable.updated).toMatchObject({
+      status: 'cleared',
+      clearedBlockers: ['memory_unreadable'],
+    });
+    // A gap in the history is not the current primaries. It waits on the quiet clock.
+    const historyGap = advanceScaleRecommendation({
+      now: NOW + MINUTE,
+      evaluation: at(NOW + MINUTE, {
+        scaleIn: scaleIn({ recommended: false, blockers: ['memory_unreadable'] }),
+      }),
+      open: opened(),
+      hold: false,
+      newId,
+    });
+    expect(historyGap.updated?.status).toBe('open');
   });
 
   it('restarts the clear clock on a minute in which it is recommended again', () => {
@@ -779,6 +856,55 @@ describe('the lifetime of a scale-in recommendation', () => {
       currentShards: 6,
       targetShards: 5,
       uncappedTarget: 5,
+      updatedAt: NOW + MINUTE,
+    });
+  });
+
+  it('records the 14-day averages as the load from before the change', () => {
+    const record = opened();
+    record.evidence = {
+      ...record.evidence,
+      cpu: { ...record.evidence.cpu, avg: 0.9 },
+      memory: { ...record.evidence.memory, avg: 0.8 },
+      scaleIn: record.evidence.scaleIn
+        ? {
+            ...record.evidence.scaleIn,
+            cpu: { ...record.evidence.scaleIn.cpu, avg: 0.22 },
+            memory: { ...record.evidence.scaleIn.memory, avg: 0.18 },
+          }
+        : null,
+    };
+    const step = advanceScaleRecommendation({
+      now: NOW + MINUTE,
+      evaluation: at(NOW + MINUTE, {
+        currentShards: 4,
+        cpu: { ...evaluation().cpu, avg: 0.1 },
+      }),
+      open: record,
+      hold: false,
+      newId,
+    });
+    expect(step.updated?.actedOn?.before).toEqual({ cpuAvg: 0.22, memoryAvg: 0.18 });
+  });
+
+  it('judges inconclusive when the shard count is back where it started', () => {
+    const acted = droppedTo(4).updated as ScaleRecommendation;
+    const due = followActedOn(
+      acted,
+      at(NOW + 4 * HOUR, { currentShards: 4, topology: 'n0:1,n1:1,n2:1,n3:1' }),
+      120,
+      NOW + 4 * HOUR,
+    );
+    const window = due.due as { from: number; to: number };
+    const memory = { ...evaluation().memory, applies: true, avg: 0.3, coveredMinutes: 120 };
+    const restored = evaluation({
+      currentShards: 5,
+      cpu: { ...evaluation().cpu, avg: 0.3 },
+      memory,
+    });
+    expect(judgeActedOn(due.record, restored, window, NOW + 4 * HOUR).actedOn).toMatchObject({
+      verdict: 'inconclusive',
+      detail: 'The shard count is no longer past the count from before the change.',
     });
   });
 
@@ -793,17 +919,25 @@ describe('the lifetime of a scale-in recommendation', () => {
     expect(due.due).not.toBeNull();
     const window = due.due as { from: number; to: number };
     const memory = { ...evaluation().memory, applies: true, avg: 0.375, coveredMinutes: 120 };
-    const after = evaluation({ cpu: { ...evaluation().cpu, avg: 0.375 }, memory });
+    const after = evaluation({
+      currentShards: 4,
+      cpu: { ...evaluation().cpu, avg: 0.375 },
+      memory,
+    });
     expect(judgeActedOn(due.record, after, window, NOW + 4 * HOUR).actedOn).toMatchObject({
       verdict: 'improved',
       detail: expect.stringContaining('The load stays under the scale-out lines.'),
     });
-    const fired = evaluation({ cpu: { ...evaluation().cpu, avg: 0.72, fired: true }, memory });
+    const fired = evaluation({
+      currentShards: 4,
+      cpu: { ...evaluation().cpu, avg: 0.72, fired: true },
+      memory,
+    });
     expect(judgeActedOn(due.record, fired, window, NOW + 4 * HOUR).actedOn?.verdict).toBe('worse');
-    const unread = evaluation({ cpu: { ...evaluation().cpu, avg: 0.375 } });
+    const unread = evaluation({ currentShards: 4, cpu: { ...evaluation().cpu, avg: 0.375 } });
     expect(judgeActedOn(due.record, unread, window, NOW + 4 * HOUR).actedOn).toMatchObject({
       verdict: 'inconclusive',
-      detail: 'The memory rule could not be read in the two hours after the change.',
+      detail: 'The memory rule could not be read in the 120-minute window after the change.',
     });
   });
 

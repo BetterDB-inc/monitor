@@ -22,6 +22,8 @@ export interface ScaleCollectResult {
  */
 export class ScaleCollector {
   private readonly previous = new Map<string, Map<string, ScaleNodeReading>>();
+  // Slot ownership of the last discovery that answered, as node id and slot ranges.
+  private readonly ownership = new Map<string, string>();
 
   constructor(
     private readonly reader: ScaleNodeReader,
@@ -35,6 +37,13 @@ export class ScaleCollector {
   ): Promise<ScaleCollectResult> {
     const primaries = await this.reader.primaries(clusterId);
     if (primaries === null) return { primaryCount: null, samples: [], missing: [] };
+    this.ownership.set(
+      clusterId,
+      primaries
+        .map((node) => `${node.nodeId}:${node.slotsKey}`)
+        .sort()
+        .join(','),
+    );
     const earlier = this.previous.get(clusterId) ?? new Map<string, ScaleNodeReading>();
     const kept = new Map<string, ScaleNodeReading>();
     const missing: string[] = [];
@@ -80,8 +89,14 @@ export class ScaleCollector {
     return { primaryCount: primaries.length, samples, missing };
   }
 
+  // The slot ownership last discovered for the cluster. Empty until a discovery answers.
+  ownershipOf(clusterId: string): string {
+    return this.ownership.get(clusterId) ?? '';
+  }
+
   forget(clusterId: string): void {
     this.previous.delete(clusterId);
+    this.ownership.delete(clusterId);
   }
 
   clusters(): string[] {

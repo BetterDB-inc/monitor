@@ -121,7 +121,7 @@ describe('ScaleRecommendationService', () => {
         updatedAt: 0,
       });
 
-    it('reads the 14 days once, then one more hour as each hour ends', async () => {
+    it('reads the 14 days once, then the last complete hour again each minute', async () => {
       const { storage, tick } = await service([cluster('seed')], { storageType: 'sqlite' });
       await turnOn(storage);
       const read = jest.spyOn(storage, 'getClusterNodeLoadSamples');
@@ -134,9 +134,11 @@ describe('ScaleRecommendationService', () => {
       expect(hourReads()).toHaveLength(56);
       read.mockClear();
       for (let minute = 2; minute < 60; minute++) await tick();
-      expect(hourReads()).toEqual([]);
+      // The last complete hour is read again, so a sample committed into it late is seen.
+      expect(hourReads()).toEqual(Array.from({ length: 58 }, () => HOUR));
       await tick();
-      expect(hourReads()).toEqual([HOUR]);
+      // That hour once more, and the hour that just closed.
+      expect(hourReads().slice(58)).toEqual([HOUR, HOUR]);
     });
 
     it('lets timers run while it reads the 14 days for the first time', async () => {

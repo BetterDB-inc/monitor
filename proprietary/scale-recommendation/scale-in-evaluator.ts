@@ -50,6 +50,9 @@ export interface ScaleInInput {
   // open, so a lasting rise is seen before its hour is complete. It counts for a measure
   // when 48 of its minutes are covered. Opening a recommendation uses complete hours only.
   recent?: ScaleLoadHour | null;
+  // The hour in progress. It does not count as load. A shard count that rose or fell in
+  // it still starts the cooldown, including when the count has already returned.
+  openHour?: ScaleLoadHour | null;
   // A recommendation cleared because removing a shard was no longer safe; none opens
   // again before this time.
   reopensAt: number | null;
@@ -181,17 +184,22 @@ const latestSince = (from: number, ...times: (number | null)[]): number | null =
 // others; reports the primary whose data has the least room.
 function memoryFitOf(evaluation: ScaleEvaluation): ScaleInMemoryFit | null {
   const primaries = evaluation.primaries;
-  if (primaries.length < 2 || primaries.some((primary) => primary.maxmemory <= 0)) return null;
+  if (
+    primaries.length < 2 ||
+    primaries.some((primary) => primary.maxmemory <= 0 || primary.usedMemory === null)
+  ) {
+    return null;
+  }
   const freeOf = (primary: (typeof primaries)[number]) =>
-    Math.max(0, primary.maxmemory - primary.usedMemory);
+    Math.max(0, primary.maxmemory - (primary.usedMemory as number));
   const totalFree = primaries.reduce((sum, primary) => sum + freeOf(primary), 0);
   const checks = primaries.map((primary) => {
     const freeOnRest = totalFree - freeOf(primary);
-    const needed = SCALE_IN_MEMORY_HEADROOM * primary.usedMemory;
+    const needed = SCALE_IN_MEMORY_HEADROOM * (primary.usedMemory as number);
     return {
       nodeId: primary.nodeId,
       address: primary.address,
-      usedMemory: primary.usedMemory,
+      usedMemory: primary.usedMemory as number,
       freeOnRest,
       needed,
       fits: freeOnRest >= needed,
@@ -295,14 +303,17 @@ export function evaluateScaleIn(
     measureOf(completeDays, pick('memory')).coveredMinutes >= NEEDED_MINUTES &&
     readableEachDay((hour) => hour.memoryMinutes);
   const changesFrom = input.end - SCALE_IN_HISTORY_MS;
+  // The hour in progress is not a load hour. Its shard-count changes still count, so a
+  // rise and a fall before the hour closes is not invisible.
+  const shardHours = input.openHour ? [...hours, input.openHour] : hours;
   const lastIncreaseAt = latestSince(
     changesFrom,
-    lastChangeOf(hours, shards, input.end, 'rose'),
+    lastChangeOf(shardHours, shards, input.end, 'rose'),
     input.lastIncreaseAt,
   );
   const lastDecreaseAt = latestSince(
     changesFrom,
-    lastChangeOf(hours, shards, input.end, 'fell'),
+    lastChangeOf(shardHours, shards, input.end, 'fell'),
     input.lastDecreaseAt,
   );
   const target = settings.targetPercent / 100;
@@ -335,6 +346,7 @@ export function evaluateScaleIn(
   const historyReady = !tooShort && historyCovered(days);
   const evictionPolicy = primaries.some((primary) => primary.maxmemoryPolicy !== 'noeviction');
   const noMaxmemory = primaries.some((primary) => primary.maxmemory <= 0);
+  const usageUnreadable = primaries.some((primary) => primary.usedMemory === null);
 
   const blockers: ScaleInBlocker[] = [];
   if (input.memoryStorage) blockers.push('memory_storage');
@@ -346,7 +358,10 @@ export function evaluateScaleIn(
   }
   if (evictionPolicy) blockers.push('eviction_policy');
   if (noMaxmemory) blockers.push('no_maxmemory');
-  if (historyReady && !evictionPolicy && !noMaxmemory && !memoryCovered) {
+  if (
+    usageUnreadable ||
+    (historyReady && !evictionPolicy && !noMaxmemory && !memoryCovered)
+  ) {
     blockers.push('memory_unreadable');
   }
   if (shards > 0 && shards - 1 < input.floor) blockers.push('floor');

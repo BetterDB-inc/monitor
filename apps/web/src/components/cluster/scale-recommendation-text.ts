@@ -102,12 +102,12 @@ export function ruleSentences(record: Pick<ScaleRecommendation, 'rules' | 'evide
   });
 }
 
-export function outcomeSentence(record: ScaleRecommendation): string | null {
+export function outcomeSentence(record: ScaleRecommendation, windowMinutes = 120): string | null {
   const actedOn = record.actedOn;
   if (!actedOn) return null;
   const change = `The shard count went from ${actedOn.shardsBefore} to ${actedOn.shardsAfter}.`;
   if (actedOn.verdict === 'pending') {
-    return `${change} BetterDB measures the load for two hours once the slots have stayed put for an hour.`;
+    return `${change} BetterDB measures the load for ${windowText(windowMinutes)} once the slots have stayed put for an hour.`;
   }
   // The scale-in detail says in its own words whether the load stays under the lines.
   if (record.direction === 'in') {

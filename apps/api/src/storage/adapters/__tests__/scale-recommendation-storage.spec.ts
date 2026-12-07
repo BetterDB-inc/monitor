@@ -112,6 +112,20 @@ const recommendation = (over: Partial<ScaleRecommendation> = {}): ScaleRecommend
   ...over,
 });
 
+const scaleInRecord = (over: Partial<ScaleRecommendation> = {}): ScaleRecommendation =>
+  recommendation({
+    id: 'rec-in',
+    direction: 'in',
+    openedAt: 2_000,
+    currentShards: 5,
+    targetShards: 4,
+    uncappedTarget: 4,
+    highestTarget: 4,
+    highestShards: 5,
+    rules: ['cpu', 'memory'],
+    ...over,
+  });
+
 describe.each(adapters)('%s scaling recommendation storage', (_name, make) => {
   let storage: StoragePort;
   let cleanup: () => Promise<void>;
@@ -233,19 +247,9 @@ describe.each(adapters)('%s scaling recommendation storage', (_name, make) => {
   });
 
   it('keeps one open recommendation per direction, and lists by direction', async () => {
-    expect(await storage.createScaleRecommendation(recommendation())).not.toBeNull();
-    const scaleIn = recommendation({
-      id: 'rec-in',
-      direction: 'in',
-      openedAt: 2_000,
-      currentShards: 5,
-      targetShards: 4,
-      uncappedTarget: 4,
-      highestTarget: 4,
-      highestShards: 5,
-      rules: ['cpu', 'memory'],
-    });
+    const scaleIn = scaleInRecord();
     expect(await storage.createScaleRecommendation(scaleIn)).toEqual(scaleIn);
+    expect(await storage.createScaleRecommendation(recommendation())).not.toBeNull();
     expect(
       await storage.createScaleRecommendation({ ...scaleIn, id: 'rec-in-2', openedAt: 3_000 }),
     ).toBeNull();
@@ -421,6 +425,133 @@ describe.each(adapters)('%s scaling recommendation storage', (_name, make) => {
       actedOn: { ...pending, verdict: 'improved', verdictAt: 2_000 },
     });
     expect(await storage.createScaleRecommendation(recommendation({ id: 'open' }))).not.toBeNull();
+  });
+
+  it('refuses a scale-in record while a scale-out record is open or still being judged', async () => {
+    expect(await storage.createScaleRecommendation(recommendation())).not.toBeNull();
+    expect(await storage.createScaleRecommendation(scaleInRecord())).toBeNull();
+    const pending = {
+      at: 2_000,
+      shardsBefore: 3,
+      shardsAfter: 5,
+      before: { cpuAvg: 0.4, memoryAvg: null },
+      topology: 't',
+      stableSince: 2_000,
+      after: null,
+      verdict: 'pending' as const,
+      verdictAt: null,
+      detail: null,
+    };
+    expect(
+      await storage.createScaleRecommendation(
+        recommendation({
+          id: 'rec-pending',
+          clusterId: 'seed-c',
+          status: 'acted_on',
+          closedAt: 2_000,
+          actedOn: pending,
+        }),
+      ),
+    ).not.toBeNull();
+    expect(
+      await storage.createScaleRecommendation(
+        scaleInRecord({ id: 'rec-in-c', clusterId: 'seed-c' }),
+      ),
+    ).toBeNull();
+  });
+
+  it('writes a scale-out create and a scale-in clear together, or neither', async () => {
+    const scaleIn = scaleInRecord();
+    await storage.createScaleRecommendation(scaleIn);
+    const applied = await storage.applyScaleRecommendationWrites({
+      creates: [recommendation({ id: 'rec-out', updatedAt: 4_000 })],
+      updates: [
+        {
+          ...scaleIn,
+          status: 'cleared',
+          closedAt: 4_000,
+          updatedAt: 4_000,
+          clearedReason: 'scale_out',
+        },
+      ],
+    });
+    expect(applied).toEqual({ applied: true, cleared: [] });
+    expect(await storage.getScaleRecommendation('rec-in')).toMatchObject({
+      status: 'cleared',
+      revision: 1,
+    });
+    expect(await storage.getScaleRecommendation('rec-out')).toMatchObject({ status: 'open' });
+
+    await storage.createScaleRecommendation(
+      scaleInRecord({ id: 'rec-in-b', clusterId: 'seed-b' }),
+    );
+    const rolled = await storage.applyScaleRecommendationWrites({
+      creates: [recommendation({ id: 'rec-out-b', clusterId: 'seed-b' })],
+      updates: [
+        scaleInRecord({
+          id: 'rec-in-b',
+          clusterId: 'seed-b',
+          revision: 5,
+          status: 'cleared',
+          closedAt: 5_000,
+        }),
+      ],
+    });
+    expect(rolled).toEqual({ applied: false, cleared: [] });
+    expect(await storage.getScaleRecommendation('rec-out-b')).toBeNull();
+    expect(await storage.getScaleRecommendation('rec-in-b')).toMatchObject({
+      status: 'open',
+      revision: 0,
+    });
+  });
+
+  it('clears an open scale-in record when a scale-out record is opened beside it', async () => {
+    await storage.createScaleRecommendation(scaleInRecord({ updatedAt: 2_000 }));
+    const applied = await storage.applyScaleRecommendationWrites({
+      creates: [recommendation({ id: 'rec-out', updatedAt: 5_000 })],
+      updates: [],
+    });
+    expect(applied.applied).toBe(true);
+    expect(applied.cleared).toEqual([
+      expect.objectContaining({
+        id: 'rec-in',
+        status: 'cleared',
+        clearedReason: 'scale_out',
+        revision: 1,
+      }),
+    ]);
+    expect(await storage.getScaleRecommendation('rec-in')).toMatchObject({
+      status: 'cleared',
+      clearedReason: 'scale_out',
+      closedAt: 5_000,
+      revision: 1,
+    });
+    expect(await storage.getScaleRecommendation('rec-out')).toMatchObject({ status: 'open' });
+  });
+
+  it('keeps a used memory of zero and leaves a tick with an unread one out of the forecast', async () => {
+    await storage.saveClusterNodeLoadSamples([
+      sample({ timestamp: 60_000, nodeId: 'n1', usedMemory: null }),
+      sample({ timestamp: 60_000, nodeId: 'n2', usedMemory: 20 }),
+      sample({ timestamp: 120_000, nodeId: 'n1', usedMemory: 0 }),
+      sample({ timestamp: 120_000, nodeId: 'n2', usedMemory: 15 }),
+    ]);
+    const rows = await storage.getClusterNodeLoadSamples({
+      clusterId: 'seed-a',
+      from: 0,
+      to: 200_000,
+    });
+    expect(rows.map((row) => [row.timestamp, row.nodeId, row.usedMemory])).toEqual([
+      [60_000, 'n1', null],
+      [60_000, 'n2', 20],
+      [120_000, 'n1', 0],
+      [120_000, 'n2', 15],
+    ]);
+    expect(
+      await storage.getClusterLoadTotals({ clusterId: 'seed-a', from: 0, to: 200_000 }),
+    ).toEqual([
+      { timestamp: 120_000, rows: 2, primaryCount: 2, usedMemory: 15, maxmemory: 8_000_000_000 },
+    ]);
   });
 });
 

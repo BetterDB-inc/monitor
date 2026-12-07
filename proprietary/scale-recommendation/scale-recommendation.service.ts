@@ -156,6 +156,22 @@ type WebhookPort = Pick<
   'dispatchScaleRecommended' | 'dispatchScaleRecommendationCleared'
 >;
 
+interface DirectionPlan {
+  create: ScaleRecommendation | null;
+  update: ScaleRecommendation | null;
+  events: ScaleLifetimeEvent[];
+  clearedReason: ScaleRecommendationClearedReason;
+  featureOff: boolean;
+}
+
+const emptyDirectionPlan = (): DirectionPlan => ({
+  create: null,
+  update: null,
+  events: [],
+  clearedReason: 'cleared',
+  featureOff: false,
+});
+
 // The rows the adapters return from a series read by default.
 const SAMPLE_READ_FLOOR = 200_000;
 
@@ -180,7 +196,8 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
   // started earlier and finishes later (a settings change) must not move the hold.
   private readonly holdDecidedAt = new Map<string, number>();
   // The hours of the last 14 days, for scale in, read once and then an hour at a time.
-  // `through` is the end of the last hour read.
+  // `through` is the end of the last hour read. The last complete hour is read again
+  // each minute, so a sample committed into it late is not left out of the summary.
   private readonly scaleInHours = new Map<string, { through: number; hours: ScaleLoadHour[] }>();
   // The slot-owning primaries of each cluster at its last collection, so a series read
   // can ask for every row of its range.
@@ -435,7 +452,7 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
       this.logger.warn(`Scale-in history of ${clusterId} could not be read: ${describe(error)}`);
     }
     const evaluateWith = (input: Parameters<typeof evaluateScale>[0]) =>
-      withScaleIn(evaluateScale(input), scaleIn, settings);
+      this.withOwnership(clusterId, withScaleIn(evaluateScale(input), scaleIn, settings));
     const samples = await this.samplesIn(clusterId, now - settings.windowMinutes * 60_000, now);
     const totals = settings.forecastDays === null ? [] : await this.totalsOf(clusterId, now);
     const input = { clusterId, now, settings, samples, totals, slotMoves: NO_SLOT_MOVES };
@@ -484,6 +501,14 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     return { evaluation: first, held: false };
   }
 
+  // Slot counts miss two primaries that exchange slots. The discovery fingerprint is
+  // appended once both were read, so a window does not start on ownership that is still moving.
+  private withOwnership(clusterId: string, evaluation: ScaleEvaluation): ScaleEvaluation {
+    const fingerprint = this.collector?.ownershipOf(clusterId) ?? '';
+    if (fingerprint === '' || evaluation.topology === '') return evaluation;
+    return { ...evaluation, topology: `${evaluation.topology}|${fingerprint}` };
+  }
+
   // What scale in reads besides the window: the hours of the last 14 days, the floor, and
   // the scale-out records. Null when the setting is off.
   private async scaleInInputOf(
@@ -511,14 +536,19 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
         limit: 1,
       });
     const tooShort = memoryStorage || shortRetention !== null;
-    const [hours, outOpen, outPending, [latestIn], outActedOn, inActedOn] = await Promise.all([
-      tooShort ? [] : this.scaleInHoursOf(clusterId, end),
-      this.openOf(clusterId, 'out'),
-      this.pendingOf(clusterId, 'out'),
-      this.storage.listScaleRecommendations({ clusterId, directions: ['in'], limit: 1 }),
-      actedOn('out'),
-      actedOn('in'),
-    ]);
+    const [hours, openSamples, outOpen, outPending, [latestIn], outActedOn, inActedOn] =
+      await Promise.all([
+        tooShort ? [] : this.scaleInHoursOf(clusterId, end),
+        tooShort ? [] : this.samplesIn(clusterId, end, now),
+        this.openOf(clusterId, 'out'),
+        this.pendingOf(clusterId, 'out'),
+        this.storage.listScaleRecommendations({ clusterId, directions: ['in'], limit: 1 }),
+        actedOn('out'),
+        actedOn('in'),
+      ]);
+    // The hour in progress is not load. A shard count that rose and fell inside it still
+    // starts the cooldown, including when the count has already returned.
+    const openHour = scaleLoadHoursOf(openSamples).find((hour) => hour.from >= end) ?? null;
     // An open recommendation also reads the last 60 minutes, so a lasting rise is seen
     // before its hour is complete.
     const recentFrom = now - SCALE_IN_RECENT_MINUTES * 60_000;
@@ -541,6 +571,7 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
       lastDecreaseAt: inActedOn[0]?.actedOn?.at ?? null,
       scaleOutActive: outOpen !== null || outPending !== null,
       recent,
+      openHour,
       reopensAt: reopensAt !== null && reopensAt > now ? reopensAt : null,
     };
   }
@@ -548,8 +579,16 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
   private async scaleInHoursOf(clusterId: string, end: number): Promise<ScaleLoadHour[]> {
     const from = scaleInWindowFrom(end);
     const cached = this.scaleInHours.get(clusterId);
-    const hours = (cached?.hours ?? []).filter((hour) => hour.from >= from);
+    const cachedHours = (cached?.hours ?? []).filter((hour) => hour.from >= from);
     let through = Math.max(cached?.through ?? from, from);
+    // A sample can land in an hour that was already summarized. Read that hour again.
+    // Older hours stay cached. A cold cache (through at the start) reads the full window.
+    const refreshFrom = Math.max(from, through - HOUR_MS);
+    const hours = cachedHours.filter((hour) => hour.from < refreshFrom);
+    if (refreshFrom < through && refreshFrom < end) {
+      const samples = await this.samplesIn(clusterId, refreshFrom, through - 1);
+      hours.push(...scaleLoadHoursOf(samples));
+    }
     while (through < end) {
       const to = Math.min(end, through + SCALE_IN_READ_CHUNK_MS);
       const samples = await this.samplesIn(clusterId, through, to - 1);
@@ -724,10 +763,10 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     return pending;
   }
 
-  // One step of the lifetime, for scale out and then scale in. Every write is
-  // conditional on the revision that was read; webhooks go out only after it succeeded.
-  // False when another writer changed a record first: nothing is sent, and the next tick
-  // does the work again.
+  // One step of the lifetime, for scale out and then scale in. The two directions are
+  // written in one transaction, and webhooks go out only after it succeeded. False when
+  // another writer changed a record first: nothing is sent, and the next tick does the
+  // work again.
   private async advance(
     clusterId: string,
     evaluation: ScaleEvaluation,
@@ -746,37 +785,82 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
       return { out: current.enabled, in: current.enabled && current.scaleIn };
     };
     const current = await enabledNow();
+    // The tick started while the feature was off, and it is on again. This evaluation
+    // was computed disabled, so it must not open a record or clear one.
+    if (!settings.enabled && current.out) return true;
     const enabled = settings.enabled && current.out;
-    const out = await this.advanceDirection(clusterId, 'out', evaluation, now, {
+    const scaleInUnread =
+      settings.scaleIn && evaluation.state !== 'not_supported' && evaluation.scaleIn === null;
+    const outOpen = await this.openOf(clusterId, 'out');
+    const outPlan = await this.planDirection(clusterId, 'out', evaluation, now, outOpen, {
       on: enabled,
       hold: pending.out !== null,
       onNow: async () => (await enabledNow()).out,
     });
-    if (!out) return false;
     // Scale out wins: no scale-in recommendation while one to add shards is open,
     // snoozed or being measured, and an open one clears when scale out is recommended.
+    // The plan counts, because the scale-out record is not written until both directions are.
+    const outStillOpen =
+      outPlan.create !== null || (outOpen !== null && outPlan.update?.status !== 'cleared');
     const outActive =
-      evaluation.state === 'recommended' ||
-      pending.out !== null ||
-      (await this.openOf(clusterId, 'out')) !== null;
-    // Scale in is on but could not be read this minute: its record does not move.
-    const scaleInUnread =
-      settings.scaleIn && evaluation.state !== 'not_supported' && evaluation.scaleIn === null;
-    if (enabled && current.in && scaleInUnread) return true;
-    return this.advanceDirection(clusterId, 'in', evaluation, now, {
-      on: enabled && settings.scaleIn && current.in,
-      hold: pending.in !== null || outActive,
-      superseded: outActive,
-      featureOn: enabled,
-      onNow: async () => (await enabledNow()).in,
+      evaluation.state === 'recommended' || pending.out !== null || outStillOpen;
+    // Scale in could not be read this minute. Leave its record where it is, unless scale
+    // out is taking over and has to clear it.
+    const freezeIn = enabled && current.in && scaleInUnread && !outActive;
+    // Scale in was off when this evaluation was computed and is on now. That evaluation
+    // did not read scale in, so it must not open a record or clear one as disabled.
+    const skipIn = !settings.scaleIn && current.in && !outActive;
+    const inOpen = freezeIn || skipIn ? null : await this.openOf(clusterId, 'in');
+    const inPlan =
+      freezeIn || skipIn
+        ? emptyDirectionPlan()
+        : await this.planDirection(clusterId, 'in', evaluation, now, inOpen, {
+            on: enabled && current.in && (settings.scaleIn || outActive),
+            hold: pending.in !== null || outActive,
+            superseded: outActive,
+            featureOn: enabled,
+            onNow: async () => (await enabledNow()).in,
+          });
+    const creates = [outPlan.create, inPlan.create].filter(
+      (record): record is ScaleRecommendation => record !== null,
+    );
+    const updates = [outPlan.update, inPlan.update].filter(
+      (record): record is ScaleRecommendation => record !== null,
+    );
+    if (creates.length === 0 && updates.length === 0) return true;
+    const applied = await this.storage.applyScaleRecommendationWrites({ creates, updates });
+    if (!applied.applied) return false;
+    await this.notify(clusterId, outPlan.events, outPlan.clearedReason, {
+      featureOff: outPlan.featureOff,
     });
+    const planned = new Set(
+      [...outPlan.events, ...inPlan.events].map((event) => event.record.id),
+    );
+    const extra = applied.cleared.filter(
+      (record) => !planned.has(record.id) && record.snooze === null,
+    );
+    if (extra.length > 0) {
+      await this.notify(
+        clusterId,
+        extra.map((record) => ({ kind: 'cleared', record })),
+        'scale_out',
+        { featureOff: false },
+      );
+    }
+    await this.notify(clusterId, inPlan.events, inPlan.clearedReason, {
+      featureOff: inPlan.featureOff,
+    });
+    return true;
   }
 
-  private async advanceDirection(
+  // The writes and webhooks for one direction, without writing. A create is left out
+  // when the setting is off again, or a scale-in cooldown has not ended.
+  private async planDirection(
     clusterId: string,
     direction: ScaleDirection,
     evaluation: ScaleEvaluation,
     now: number,
+    open: ScaleRecommendation | null,
     rule: {
       on: boolean;
       hold: boolean;
@@ -784,21 +868,17 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
       superseded?: boolean;
       // False when the whole feature is off, not only scale in.
       featureOn?: boolean;
-      // The setting as stored now, read again before a new record is written.
+      // The setting as stored now, read again before a new record is planned.
       onNow: () => Promise<boolean>;
     },
-  ): Promise<boolean> {
-    const open = await this.openOf(clusterId, direction);
+  ): Promise<DirectionPlan> {
+    const featureOff = rule.featureOn === false || direction === 'out';
     // An evaluation older than the record's last write does not clear it for scale out.
-    if (open && rule.on && rule.superseded && now < open.updatedAt) return true;
+    if (open && rule.on && rule.superseded && now < open.updatedAt) return emptyDirectionPlan();
     if (open && (!rule.on || rule.superseded)) {
       const reason = rule.on ? 'scale_out' : 'disabled';
       const { updated, events } = clearScaleRecommendation(open, now, reason);
-      if (!(await this.storage.updateScaleRecommendation(updated))) return false;
-      await this.notify(clusterId, events, rule.on ? 'scale_out' : 'disabled', {
-        featureOff: rule.featureOn === false || direction === 'out',
-      });
-      return true;
+      return { create: null, update: updated, events, clearedReason: reason, featureOff };
     }
     const step = advanceScaleRecommendation({
       now,
@@ -808,9 +888,10 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
       newId: randomUUID,
       direction,
     });
-    if (step.created) {
-      if (!rule.on || !(await rule.onNow())) return true;
-      if (direction === 'in') {
+    let created = step.created;
+    if (created) {
+      if (!rule.on || !(await rule.onNow())) created = null;
+      else if (direction === 'in') {
         // Another monitor may have cleared a record for safety since this minute was read.
         const [latest] = await this.storage.listScaleRecommendations({
           clusterId,
@@ -818,17 +899,16 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
           limit: 1,
         });
         const reopensAt = latest ? reopensAtOf(latest) : null;
-        if (reopensAt !== null && reopensAt > now) return true;
+        if (reopensAt !== null && reopensAt > now) created = null;
       }
-      const created = await this.storage.createScaleRecommendation(step.created);
-      // Another monitor on the same storage opened it first; it sends the webhook.
-      if (!created) return true;
     }
-    if (step.updated && !(await this.storage.updateScaleRecommendation(step.updated))) {
-      return false;
-    }
-    await this.notify(clusterId, step.events);
-    return true;
+    return {
+      create: created,
+      update: step.updated,
+      events: created === null && step.created !== null ? [] : step.events,
+      clearedReason: 'cleared',
+      featureOff,
+    };
   }
 
   // A held minute: follow the recommendations being judged, and mark an open one acted

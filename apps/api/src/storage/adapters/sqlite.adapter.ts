@@ -95,6 +95,7 @@ import {
   recommendationUpdate,
   PRUNABLE_RECOMMENDATION,
   scaleRecommendationTaken,
+  scaleWriteConflict,
 } from './scale-recommendation-rows';
 import { storedScaleRecommendationSettings } from '@betterdb/shared';
 import type {
@@ -5070,6 +5071,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
          FROM cluster_node_load_samples
          WHERE cluster_id = ? AND timestamp >= ? AND timestamp <= ?
          GROUP BY timestamp
+         HAVING MIN(used_memory) >= 0
          ORDER BY timestamp ASC`,
       )
       .all(query.clusterId, query.from, query.to) as Record<string, unknown>[];
@@ -5151,16 +5153,115 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
 
   async createScaleRecommendation(record: ScaleRecommendation): Promise<ScaleRecommendation | null> {
     if (!this.db) throw new Error('Database not initialized');
+    const db = this.db;
+    const active = record.status === 'open' || record.actedOn?.verdict === 'pending';
     try {
-      this.db
-        .prepare(
+      const inserted = db.transaction(() => {
+        if (active && record.direction === 'in') {
+          const blocking = db
+            .prepare(
+              `SELECT 1 FROM scale_recommendations
+               WHERE cluster_id = ? AND direction = 'out'
+                 AND (status = 'open' OR pending_verdict = 1)
+               LIMIT 1`,
+            )
+            .get(record.clusterId);
+          if (blocking) return false;
+        }
+        db.prepare(
           `INSERT INTO scale_recommendations (${RECOMMENDATION_COLUMNS.join(', ')})
            VALUES (${RECOMMENDATION_COLUMNS.map(() => '?').join(', ')})`,
-        )
-        .run(...recommendationParams(record));
-      return record;
+        ).run(...recommendationParams(record));
+        return true;
+      })();
+      return inserted ? record : null;
     } catch (error) {
       if (scaleRecommendationTaken(error)) return null;
+      throw error;
+    }
+  }
+
+  async applyScaleRecommendationWrites(write: {
+    creates: ScaleRecommendation[];
+    updates: ScaleRecommendation[];
+  }): Promise<{ applied: boolean; cleared: ScaleRecommendation[] }> {
+    if (!this.db) throw new Error('Database not initialized');
+    const db = this.db;
+    const cleared: ScaleRecommendation[] = [];
+    const activeOf = (record: ScaleRecommendation) =>
+      record.status === 'open' || record.actedOn?.verdict === 'pending';
+    const blocking = db.prepare(
+      `SELECT 1 FROM scale_recommendations
+       WHERE cluster_id = ? AND direction = ?
+         AND (status = 'open' OR pending_verdict = 1)
+       LIMIT 1`,
+    );
+    try {
+      db.transaction(() => {
+        for (const record of write.creates) {
+          if (activeOf(record) && blocking.get(record.clusterId, record.direction)) {
+            throw scaleWriteConflict();
+          }
+          const outInBatch = write.creates.some(
+            (each) =>
+              each.clusterId === record.clusterId && each.direction === 'out' && activeOf(each),
+          );
+          if (
+            record.direction === 'in' &&
+            activeOf(record) &&
+            (outInBatch || blocking.get(record.clusterId, 'out'))
+          ) {
+            throw scaleWriteConflict();
+          }
+          db.prepare(
+            `INSERT INTO scale_recommendations (${RECOMMENDATION_COLUMNS.join(', ')})
+             VALUES (${RECOMMENDATION_COLUMNS.map(() => '?').join(', ')})`,
+          ).run(...recommendationParams(record));
+        }
+        for (const record of write.updates) {
+          const update = recommendationUpdate(record);
+          const result = db
+            .prepare(
+              `UPDATE scale_recommendations
+               SET ${update.columns.map((column) => `${column} = ?`).join(', ')}
+               WHERE id = ? AND revision = ?`,
+            )
+            .run(...update.params, update.id, update.expectedRevision);
+          if (result.changes === 0) throw scaleWriteConflict();
+        }
+        const updatedIds = new Set(write.updates.map((record) => record.id));
+        const openIn = db.prepare(
+          `SELECT * FROM scale_recommendations
+           WHERE cluster_id = ? AND direction = 'in' AND status = 'open'`,
+        );
+        for (const created of write.creates) {
+          if (created.direction !== 'out' || !activeOf(created)) continue;
+          for (const row of openIn.all(created.clusterId) as Record<string, unknown>[]) {
+            const record = recommendationFromRow(row);
+            if (updatedIds.has(record.id)) continue;
+            const next: ScaleRecommendation = {
+              ...record,
+              status: 'cleared',
+              closedAt: created.updatedAt,
+              updatedAt: Math.max(record.updatedAt, created.updatedAt),
+              clearedReason: 'scale_out',
+            };
+            const update = recommendationUpdate(next);
+            const result = db
+              .prepare(
+                `UPDATE scale_recommendations
+                 SET ${update.columns.map((column) => `${column} = ?`).join(', ')}
+                 WHERE id = ? AND revision = ?`,
+              )
+              .run(...update.params, update.id, update.expectedRevision);
+            if (result.changes === 0) throw scaleWriteConflict();
+            cleared.push({ ...next, revision: record.revision + 1 });
+          }
+        }
+      })();
+      return { applied: true, cleared };
+    } catch (error) {
+      if (scaleRecommendationTaken(error)) return { applied: false, cleared: [] };
       throw error;
     }
   }

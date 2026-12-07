@@ -128,7 +128,7 @@ export function loadSampleParams(sample: ClusterNodeLoadSample): unknown[] {
     sample.primaryCount,
     sample.cpuBusy,
     sample.cpuSource,
-    sample.usedMemory,
+    storedUsedMemory(sample.usedMemory),
     sample.maxmemory,
     sample.maxmemoryPolicy,
     sample.evictedPerSec,
@@ -144,6 +144,18 @@ export function loadSampleParams(sample: ClusterNodeLoadSample): unknown[] {
 const numberOrNull = (value: unknown): number | null =>
   value === null || value === undefined ? null : Number(value);
 
+// A stored used_memory below zero means the field could not be read. Zero is an empty
+// primary and stays zero. The column is NOT NULL, so the unread value is stored as -1.
+const UNKNOWN_USED_MEMORY = -1;
+
+const storedUsedMemory = (value: number | null): number =>
+  value === null ? UNKNOWN_USED_MEMORY : value;
+
+const readUsedMemory = (value: unknown): number | null => {
+  const parsed = Number(value);
+  return parsed < 0 ? null : parsed;
+};
+
 export function loadSampleFromRow(row: Record<string, unknown>): ClusterNodeLoadSample {
   return {
     clusterId: String(row.cluster_id),
@@ -154,7 +166,7 @@ export function loadSampleFromRow(row: Record<string, unknown>): ClusterNodeLoad
     primaryCount: Number(row.primary_count),
     cpuBusy: numberOrNull(row.cpu_busy),
     cpuSource: String(row.cpu_source) as ScaleCpuSource,
-    usedMemory: Number(row.used_memory),
+    usedMemory: readUsedMemory(row.used_memory),
     maxmemory: Number(row.maxmemory),
     maxmemoryPolicy: String(row.maxmemory_policy),
     evictedPerSec: numberOrNull(row.evicted_per_sec),
@@ -293,4 +305,10 @@ export function evaluationFromColumn(value: unknown): ScaleEvaluation | null {
 export function scaleRecommendationTaken(error: unknown): boolean {
   const code = (error as { code?: unknown } | null)?.code;
   return code === '23505' || (typeof code === 'string' && code.startsWith('SQLITE_CONSTRAINT'));
+}
+
+// A logical conflict (the other direction is active, or the revision moved) uses the
+// same code as a unique-index collision, so both reads as "not written".
+export function scaleWriteConflict(): Error & { code: string } {
+  return Object.assign(new Error('scale recommendation write conflict'), { code: '23505' });
 }

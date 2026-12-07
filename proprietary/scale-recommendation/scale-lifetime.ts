@@ -2,6 +2,7 @@ import {
   SCALE_CLEAR_AFTER_MS,
   SCALE_IN_SAFETY_BLOCKERS,
   SCALE_TARGET_HISTORY_MAX,
+  type ScaleInBlocker,
   type ScaleRule,
   type ScaleTargetChange,
   type ScaleActedOnVerdict,
@@ -219,16 +220,12 @@ export function advanceScaleRecommendation(input: ScaleLifetimeInput): ScaleLife
     return { created: null, updated: record, events };
   }
 
-  // Only measured minutes move the clock: a minute with no tick, or with a primary
-  // missing, neither counts toward the 24 hours nor restarts them.
-  if (!evaluation.latestMinuteMeasured) {
-    return { created: null, updated: changed ? record : null, events: [] };
-  }
   // Removing a shard is no longer safe: a scale-in recommendation clears at once.
-  const unsafe = (evaluation.scaleIn?.blockers ?? []).filter((blocker) =>
-    SCALE_IN_SAFETY_BLOCKERS.includes(blocker),
-  );
-  if (direction === 'in' && unsafe.length > 0) {
+  // no maxmemory and an unreadable used_memory are read from the current primaries,
+  // so they clear even when this minute has no CPU reading. The other safety blockers
+  // wait for a measured minute.
+  const unsafe = direction === 'in' ? scaleInClearBlockers(evaluation) : [];
+  if (unsafe.length > 0) {
     Object.assign(record, {
       status: 'cleared',
       closedAt: now,
@@ -241,6 +238,11 @@ export function advanceScaleRecommendation(input: ScaleLifetimeInput): ScaleLife
       updated: record,
       events: record.snooze ? [] : [{ kind: 'cleared', record, reason: 'conditions_changed' }],
     };
+  }
+  // Only measured minutes move the clock: a minute with no tick, or with a primary
+  // missing, neither counts toward the 24 hours nor restarts them.
+  if (!evaluation.latestMinuteMeasured) {
+    return { created: null, updated: changed ? record : null, events: [] };
   }
   // A minute over the line restarts the clock, so a load that comes back keeps the
   // same recommendation while the window fills again.
@@ -300,10 +302,7 @@ function shardCountStep(
       shardsAfter: shards,
       // The load the recommendation was made on, not a window the change may have
       // already reached into.
-      before: {
-        cpuAvg: record.evidence.cpu.avg ?? evaluation.cpu.avg,
-        memoryAvg: record.evidence.memory.avg ?? evaluation.memory.avg,
-      },
+      before: beforeOf(record, evaluation),
       topology: evaluation.topology,
       stableSince: now,
       after: null,
@@ -322,6 +321,8 @@ function shardCountStep(
   }
   if (readable && shards !== record.currentShards) {
     record.currentShards = shards;
+    // The count the record holds is this observation's. An older one must not replace it.
+    record.updatedAt = now;
     // Scale in removes one shard at a time, from whatever the count is now.
     if (record.direction === 'in') {
       record.targetShards = shards - 1;
@@ -480,12 +481,24 @@ export function judgeActedOn(
 ): ScaleRecommendation {
   const actedOn = pending.actedOn as NonNullable<ScaleRecommendation['actedOn']>;
   const measured = { cpuAvg: after.cpu.avg, memoryAvg: after.memory.avg, ...window };
+  const windowText = afterWindowText(window);
   if (after.state === 'not_supported' || after.coverage < SCALE_MIN_COVERAGE) {
     return verdictOf(
       pending,
       'inconclusive',
       measured,
-      'The two hours after the change were not covered by enough samples.',
+      `The ${windowText} was not covered by enough samples.`,
+      now,
+    );
+  }
+  // The count went back. Measuring the restored cluster would judge a removal, or an
+  // addition, that is no longer there.
+  if (!further(pending.direction, after.currentShards, actedOn.shardsBefore)) {
+    return verdictOf(
+      pending,
+      'inconclusive',
+      measured,
+      'The shard count is no longer past the count from before the change.',
       now,
     );
   }
@@ -504,7 +517,7 @@ export function judgeActedOn(
       pending,
       'inconclusive',
       measured,
-      `The ${unread.map((rule) => SCALE_RULE_TEXT[rule]).join(' and ')} could not be read in the two hours after the change.`,
+      `The ${unread.map((rule) => SCALE_RULE_TEXT[rule]).join(' and ')} could not be read in the ${windowText}.`,
       now,
     );
   }
@@ -537,3 +550,40 @@ const SCALE_RULE_TEXT: Record<ScaleRule, string> = {
   memory: 'memory rule',
   memory_forecast: 'memory forecast',
 };
+
+// Scale in was decided on the 14-day averages. The short window is the scale-out
+// evidence, and it is only the fallback when the scale-in read was not stored.
+function beforeOf(
+  record: ScaleRecommendation,
+  evaluation: ScaleEvaluation,
+): { cpuAvg: number | null; memoryAvg: number | null } {
+  const scaleIn = record.direction === 'in' ? record.evidence.scaleIn : null;
+  return {
+    cpuAvg: scaleIn?.cpu.avg ?? record.evidence.cpu.avg ?? evaluation.cpu.avg,
+    memoryAvg: scaleIn?.memory.avg ?? record.evidence.memory.avg ?? evaluation.memory.avg,
+  };
+}
+
+function afterWindowText(window: { from: number; to: number }): string {
+  const span = Math.max(1, Math.round((window.to - window.from) / 60_000));
+  return `${span}-minute window after the change`;
+}
+
+// Blockers that clear a scale-in recommendation on this evaluation. A measured minute
+// clears on every safety blocker. An unmeasured one clears only on what the current
+// primaries show: no maxmemory, or a used_memory that could not be read.
+function scaleInClearBlockers(evaluation: ScaleEvaluation): ScaleInBlocker[] {
+  const present = evaluation.scaleIn?.blockers ?? [];
+  const blockers = new Set<ScaleInBlocker>();
+  if (evaluation.latestMinuteMeasured) {
+    for (const blocker of present) {
+      if (SCALE_IN_SAFETY_BLOCKERS.includes(blocker)) blockers.add(blocker);
+    }
+  } else if (present.includes('no_maxmemory')) {
+    blockers.add('no_maxmemory');
+  }
+  if (evaluation.primaries.some((primary) => primary.usedMemory === null)) {
+    blockers.add('memory_unreadable');
+  }
+  return [...blockers];
+}
