@@ -147,6 +147,22 @@ test('a slot export whose writes outpace the drain fails while it replicates', (
   assert.equal(cluster.disconnections.get(a), 1);
 });
 
+test('a slot export fails when its buffer passed the limit between two advances', () => {
+  const { clock, cluster } = exportStarted(28 * MIB);
+  const moved = cluster.migrateSlots(a, b, [[0, 0]]);
+  assert.ok(moved.ok);
+
+  // 20 MiB at 5 s and 8 MiB at 10 s, but 32 MiB at 8 s.
+  clock.now = 5_000;
+  cluster.advance();
+  assert.equal(moved.job.state, 'running');
+  clock.now = 10_000;
+  cluster.advance();
+
+  assert.equal(moved.job.state, 'failed');
+  assert.equal(cluster.disconnections.get(a), 1);
+});
+
 test('a slot export drains its buffer while it replicates and finishes once it is empty', () => {
   const { clock, cluster } = exportStarted(256 * MIB);
   const moved = cluster.migrateSlots(a, b, [[0, 0]]);

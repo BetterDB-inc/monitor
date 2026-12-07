@@ -502,6 +502,8 @@ export interface PlacementStepJob {
   snapshotEndedAt?: number;
   /** From `snapshotStartedAt` to the end of the snapshot. */
   snapshotMs?: number;
+  /** The job was first seen already snapshotting or past it, so its snapshot is not timed. */
+  snapshotUntimed?: true;
   /** Set on a failed step whose export link was closed for passing its buffer limit. */
   exportOverrun?: {
     evidence: 'counter' | 'peak';

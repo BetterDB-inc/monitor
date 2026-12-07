@@ -90,6 +90,13 @@ describe('exportRateOf', () => {
     expect(rate.measured).toBe(false);
   });
 
+  it('ignores a snapshot marked as untimed', () => {
+    const step = timed(GIB, 60_000, 1000);
+    const untimed = { ...step, job: { ...step.job!, snapshotUntimed: true as const } };
+
+    expect(exportRateOf([untimed]).measured).toBe(false);
+  });
+
   it('takes the median of the newest 5 by end time', () => {
     const steps = [
       timed(100 * MIB, 100_000, 1), // 1 MiB/s, too old
@@ -253,7 +260,7 @@ describe('exportBufferBlockers', () => {
       NOW,
     );
     expect(warnings).toHaveLength(1);
-    expect(warnings[0].detail).toContain('slots moving to b');
+    expect(warnings[0].detail).toContain('slot moving to b');
     expect(blockers).toHaveLength(1);
     expect(blockers[0].detail).toContain('Moving 100 slots');
   });
@@ -317,6 +324,27 @@ describe('exportBufferBlockers', () => {
       const raised = { hardBytes: 512 * MIB, softBytes: 128 * MIB, softSeconds: 60 };
       expect(held({ overrun: noPeak, limit: raised })).toEqual([]);
       expect(held({ overrun: noPeak, limit: DEFAULT_LIMIT })).toHaveLength(1);
+    });
+
+    it('holds on unchanged limits however small the sampled peak was', () => {
+      const sampled = { ...overrun(), peakBytes: 10 * MIB };
+
+      expect(held({ overrun: sampled })).toHaveLength(1);
+    });
+
+    it('holds when the limits are raised but not past the peak with headroom', () => {
+      const limit = { hardBytes: 240 * MIB, softBytes: 128 * MIB, softSeconds: 60 };
+
+      expect(held({ limit })).toHaveLength(1);
+    });
+
+    it('holds when the limits it failed on could not be read, until both are disabled', () => {
+      const unread = { ...overrun(), hardBytes: null, softBytes: null, softSeconds: null };
+
+      expect(held({ overrun: unread })).toHaveLength(1);
+      expect(
+        held({ overrun: unread, limit: { hardBytes: 0, softBytes: 0, softSeconds: 0 } }),
+      ).toEqual([]);
     });
 
     it('holds when the limit cannot be read', () => {

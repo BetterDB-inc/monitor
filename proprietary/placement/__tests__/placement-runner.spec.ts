@@ -7791,6 +7791,90 @@ describe('PlacementRunner', () => {
       expect(steps[0].job?.exportOverrun?.evidence).toBe('counter');
     });
 
+    const deferred = <T>() => {
+      let resolve: (value: T) => void = () => {};
+      const promise = new Promise<T>((done) => {
+        resolve = done;
+      });
+      return { promise, resolve };
+    };
+    const turn = () => new Promise((resolve) => setImmediate(resolve));
+
+    it('keeps a higher peak stored while a read was pending, and reads one at a time', async () => {
+      const slow = deferred<typeof state>();
+      const read = jest.fn(() => slow.promise);
+      port.readExportState = read;
+      now += 5_000;
+      const first = one.followRuns('seed-a');
+      while (read.mock.calls.length === 0) await turn();
+
+      const report = listed('snapshotting');
+      await one.followOnPoll('seed-a', {
+        report: { ...report, jobViews: [{ ...report.jobViews[0], remainingReplBytes: 900 }] },
+      });
+      slow.resolve({ bufferBytes: 30, disconnections: 4 });
+      await first;
+
+      expect(read).toHaveBeenCalledTimes(1);
+      expect((await stored()).steps[0].job?.exportPeakBytes).toBe(900);
+    });
+
+    it('sends nothing when stopped while the baseline is being read', async () => {
+      store = new MemoryAdapter();
+      await store.initialize();
+      ids = 0;
+      const fresh = new FakePort();
+      fresh.plans.set('src', plan('src', ['t1']));
+      const slow = deferred<typeof state>();
+      const read = jest.fn(() => slow.promise);
+      fresh.readExportState = read;
+      const two = runner(fresh, 'instance-5:host-a');
+      const running = two.run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+      while (read.mock.calls.length === 0) await turn();
+
+      const stopping = two.stop();
+      slow.resolve({ bufferBytes: 0, disconnections: 4 });
+      const [answer] = await Promise.all([running, stopping]);
+
+      expect(answer.status).toBe('refused');
+      expect(fresh.sends).toEqual([]);
+      // A start by hand that is refused drops the step it gave back.
+      expect((await stored()).steps[0].state).toBe('cancelled');
+    });
+
+    it('stays open while neither the counter nor the limit can be read, then classifies', async () => {
+      state = { bufferBytes: HARD / 2, disconnections: 4 };
+      now += 5_000;
+      await one.followRuns('seed-a');
+      state = { bufferBytes: null, disconnections: null };
+      const limit = port.readExportLimit!;
+      port.readExportLimit = jest.fn(async () => null);
+      port.report = lost();
+      now += 5_000;
+      await one.followRuns('seed-a');
+      expect((await stored()).action.state).toBe('running');
+
+      port.readExportLimit = limit;
+      now += 5_000;
+      await one.followRuns('seed-a');
+
+      const { action, steps } = await stored();
+      expect(action.state).toBe('failed');
+      expect(steps[0].job?.exportOverrun?.evidence).toBe('peak');
+    });
+
+    it('classifies at once on a counter rise when only the limit cannot be read', async () => {
+      port.readExportLimit = jest.fn(async () => null);
+      state = { bufferBytes: 100, disconnections: 5 };
+      port.report = lost();
+      now += 5_000;
+      await one.followRuns('seed-a');
+
+      const { action, steps } = await stored();
+      expect(action.state).toBe('failed');
+      expect(steps[0].job?.exportOverrun).toMatchObject({ evidence: 'counter', hardBytes: null });
+    });
+
     it('refuses a run whose first step the gate holds as export_buffer, before storing or sending anything', async () => {
       store = new MemoryAdapter();
       await store.initialize();

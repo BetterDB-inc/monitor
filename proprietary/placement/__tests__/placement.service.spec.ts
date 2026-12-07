@@ -5047,6 +5047,28 @@ describe('PlacementService in Approve mode', () => {
       );
     });
 
+    it('keeps the hold of an action created before the window whose step overran inside it', async () => {
+      const { service, storage } = await approving();
+      const now = Date.now();
+      await propose(storage, { id: 'late', createdAt: now - 30 * 60 * 60_000 });
+      await storage.transitionPlacementAction('late', ['proposed'], {
+        state: 'failed',
+        startedAt: now - 29 * 60 * 60_000,
+        endedAt: now - 2 * 60 * 60_000,
+      });
+      await storage.updatePlacementStep('late', 0, ['planned'], {
+        state: 'failed',
+        job: overrun(),
+        endedAt: now - 2 * 60 * 60_000,
+      });
+
+      const result = await service.gateFor('seed', subject(), 'auto', { now });
+
+      expect(result.blockers).toContainEqual(
+        expect.objectContaining({ kind: 'export_buffer', scope: 'source', nodeId: 'a' }),
+      );
+    });
+
     it('does not hold a plan back for a history that is readable and has no overrun', async () => {
       const { service, storage } = await approving();
       const now = Date.now();
@@ -5068,7 +5090,7 @@ describe('PlacementService in Approve mode', () => {
       expect(anomaly.readExportLimit).not.toHaveBeenCalled();
     });
 
-    it('treats an unreadable history as no measured rate and no hold', async () => {
+    it('treats an unreadable history as no measured rate and an unknown hold', async () => {
       const { service, storage, anomaly } = await approving();
       const now = Date.now();
       jest.spyOn(storage, 'listPlacementActions').mockRejectedValue(new Error('down'));
@@ -5078,6 +5100,9 @@ describe('PlacementService in Approve mode', () => {
 
       expect(result.blockers.map((each) => each.kind)).not.toContain('export_buffer');
       expect(result.warnings.map((each) => each.kind)).toContain('export_buffer_estimate');
+      expect(result.blockers).toContainEqual(
+        expect.objectContaining({ kind: 'unknown', detail: 'Could not read the slot move history.' }),
+      );
     });
   });
 });

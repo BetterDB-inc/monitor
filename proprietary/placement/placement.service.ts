@@ -1629,7 +1629,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * Steps of every action of the last 24 hours that ended in a failure, so an overrun hold does not
+   * Steps of every action that ended in a failure in the last 24 hours, so an overrun hold does not
    * depend on how many newer actions there are. `unreadable` when one of them could not be read.
    */
   private async overrunsOf(
@@ -1652,14 +1652,25 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     seedId: string,
     now: number,
   ): Promise<{ steps: PlacementStep[]; unreadable: boolean }> {
-    const actions = await this.recentActionsOf(seedId, now);
-    // The unreadable action list is already reported as such by the gate.
-    if (actions === null) return { steps: [], unreadable: false };
-    const failed = actions.filter(
-      (action) =>
-        EXPORT_FAILED_STATES.has(action.state) &&
-        (action.endedAt ?? now) >= now - PLACEMENT_EXPORT_OVERRUN_HOLD_MS,
-    );
+    // By end time: a long-running or late-approved action can be older than the window.
+    const failed: PlacementAction[] = [];
+    try {
+      let cursor: string | undefined;
+      do {
+        const page = await this.storage.listPlacementActions(seedId, {
+          openOrEndedFrom: now - PLACEMENT_EXPORT_OVERRUN_HOLD_MS,
+          limit: 200,
+          cursor,
+        });
+        failed.push(...page.items.filter((action) => EXPORT_FAILED_STATES.has(action.state)));
+        cursor = page.nextCursor ?? undefined;
+      } while (cursor !== undefined);
+    } catch (err) {
+      this.logger.warn(
+        `Could not list the ended placement actions of ${seedId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return { steps: [], unreadable: true };
+    }
     const steps: PlacementStep[] = [];
     let unreadable = false;
     await Promise.all(

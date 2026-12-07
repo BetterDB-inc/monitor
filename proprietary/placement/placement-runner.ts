@@ -594,6 +594,8 @@ export class PlacementRunner implements SlotMoveFollower {
   private readonly guardEvents = new Set<Promise<void>>();
   private blindWarnedAt: number | null = null;
   private stopped = false;
+  /** Steps whose export buffer is being read, keyed by action and step index. */
+  private readonly observing = new Set<string>();
   private readonly unsavedEvents = new Map<string, string>();
   private proposer: (() => Promise<void>) | null = null;
   private autoPause: ((seedId: string, jobName: string) => Promise<boolean>) | null = null;
@@ -1620,6 +1622,11 @@ export class PlacementRunner implements SlotMoveFollower {
     }
     const baselined = await this.storeExportBaseline(current, claimed, read.connectionId);
     if (baselined !== claimed) current = this.withStep(current, baselined);
+    // stop() can finish while the baseline read is pending.
+    if (this.stopped) {
+      await giveBack();
+      return { status: 'refused', message: SHUTTING_DOWN };
+    }
     const call = await this.port.sendMigrateSlots(read.connectionId, source, {
       targetNodeId: step.targetNodeId,
       ranges: step.ranges,
@@ -2066,13 +2073,18 @@ export class PlacementRunner implements SlotMoveFollower {
     index: number,
   ): Promise<void> {
     const readState = this.port.readExportState?.bind(this.port);
-    if (!readState) return;
+    const key = `${actionId}:${index}`;
+    if (!readState || this.observing.has(key)) return;
+    this.observing.add(key);
     try {
+      const before = this.entryOf(seedId, actionId).steps.find((each) => each.index === index);
+      if (!before || before.state !== 'running') return;
+      const read = await readState(via, before.sourceNodeId).catch(() => null);
+      if (!read) return;
+      // Merge with the step as it is now: a follow may have stored a higher peak during the read.
       const entry = this.entryOf(seedId, actionId);
       const step = entry.steps.find((each) => each.index === index);
       if (!step || step.state !== 'running') return;
-      const read = await readState(via, step.sourceNodeId).catch(() => null);
-      if (!read) return;
       const job = step.job ?? { state: 'running' };
       const patch: Partial<PlacementStepJob> = {};
       if (typeof read.bufferBytes === 'number' && read.bufferBytes > (job.exportPeakBytes ?? -1)) {
@@ -2085,6 +2097,8 @@ export class PlacementRunner implements SlotMoveFollower {
       await this.patchStep(entry, step, { ...step, job: { ...job, ...patch } }, ['running']);
     } catch (err) {
       this.warn(`Could not read the slot export buffer on ${seedId}: ${errorText(err)}`);
+    } finally {
+      this.observing.delete(key);
     }
   }
 
@@ -2107,6 +2121,10 @@ export class PlacementRunner implements SlotMoveFollower {
         ),
       ]);
       if (!read) return false;
+      const counterComparable =
+        job.exportDisconnectsBefore !== undefined && typeof read.disconnections === 'number';
+      // With neither a counter nor a limit nothing can be concluded yet.
+      if (!counterComparable && limit === null) return false;
       const overrun = classifyExportFailure({
         disconnectsBefore: job.exportDisconnectsBefore,
         disconnectsAfter: read.disconnections,

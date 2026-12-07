@@ -89,6 +89,7 @@ export class EmulatedCluster {
   private cpuAt: number | null = null;
   private count = 0;
   private export: ExportModel | null = null;
+  private advancedAt = 0;
   readonly disconnections = new Map<string, number>();
 
   constructor(
@@ -177,6 +178,15 @@ export class EmulatedCluster {
     return Math.max(0, peak - (drain * (at - job.snapshotEndsAt)) / 1000);
   }
 
+  /** Highest buffer of a job between two advances: it peaks where the snapshot ends. */
+  private peakSince(job: EmulatedJob, from: number, to: number): number {
+    const points = [from, to];
+    if (job.snapshotEndsAt !== undefined && job.snapshotEndsAt > from && job.snapshotEndsAt < to) {
+      points.push(job.snapshotEndsAt);
+    }
+    return Math.max(...points.map((at) => this.bufferOf(job, at)));
+  }
+
   /** mem_cluster_slot_export of a node: what its running exports hold. */
   exportBufferOf(nodeId: string): number {
     return this.jobs
@@ -252,7 +262,8 @@ export class EmulatedCluster {
     for (const job of this.jobs) {
       if (job.state !== 'running') continue;
       if (this.export && job.snapshotEndsAt !== undefined) {
-        if (this.export.limit.hardBytes > 0 && this.bufferOf(job) >= this.export.limit.hardBytes) {
+        const { hardBytes } = this.export.limit;
+        if (hardBytes > 0 && this.peakSince(job, this.advancedAt, this.clock.now) >= hardBytes) {
           job.state = 'failed';
           this.disconnections.set(
             job.sourceNodeId,
@@ -272,6 +283,7 @@ export class EmulatedCluster {
       const target = this.nodes.find((node) => node.id === job.targetNodeId);
       if (target) target.configEpoch += 1;
     }
+    this.advancedAt = this.clock.now;
   }
 
   migrateSlots(

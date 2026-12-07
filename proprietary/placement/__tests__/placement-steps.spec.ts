@@ -1019,6 +1019,43 @@ describe('export buffer fields', () => {
     expect(followed.job?.exportPeakBytes).toBe(0);
   });
 
+  const adopting = () =>
+    step({
+      state: 'sending',
+      jobsBefore: ['old'],
+      sendingAt: NOW - 90_000,
+      job: { state: 'starting' },
+    });
+  const recovered = (from: PlacementStep, phase: string) =>
+    recoverStep(from, report({ jobViews: [view(phase)] }), before(), NOW);
+
+  it('recoverStep never times a job it first sees snapshotting', () => {
+    const adopted = recovered(adopting(), 'snapshotting');
+    const left = followStep(
+      adopted,
+      report({ jobViews: [view('replicating')] }),
+      before(),
+      NOW + 30_000,
+    );
+
+    expect(adopted.job?.snapshotUntimed).toBe(true);
+    expect(left.job?.snapshotUntimed).toBe(true);
+    expect(left.job?.snapshotStartedAt).toBeUndefined();
+    expect(left.job?.snapshotMs).toBeUndefined();
+  });
+
+  it('recoverStep times a job it adopts while it still waits to snapshot', () => {
+    expect(recovered(adopting(), 'waiting-to-snapshot').job?.snapshotUntimed).toBeUndefined();
+  });
+
+  it('recoverStep marks a running job untimed when a restart missed the start of its snapshot', () => {
+    const missed = recovered(running({ jobName: 'j1', state: 'running' }), 'snapshotting');
+    const seen = running({ jobName: 'j1', state: 'running', snapshotStartedAt: NOW - 20_000 });
+
+    expect(missed.job?.snapshotUntimed).toBe(true);
+    expect(recovered(seen, 'snapshotting')).toBe(seen);
+  });
+
   it('recoverStep keeps them too', () => {
     const adopting = step({
       state: 'sending',

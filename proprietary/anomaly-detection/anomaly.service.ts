@@ -164,6 +164,7 @@ import { readPlacementPrimaryFacts, unreadableAmong } from '../placement/placeme
 import type { PlacementGateIncident, PlacementGateSignal } from '../placement/placement-gate';
 import type { PlacementIncidentsRead } from '../placement/placement-facts';
 import { exportLimitFrom, type ExportBufferLimit } from '../placement/placement-export-buffer';
+import { slotsOf } from '../placement/placement-steps';
 import {
   PLACEMENT_GATE_EVENT_TYPES,
   forkOf,
@@ -13091,19 +13092,27 @@ export class AnomalyService
   /**
    * Inbound bytes of every command on the moved slots. Reads count too, but a read's request is
    * a key name, so on most workloads the writes dominate; this makes the forecast lean high,
-   * never low.
+   * never low. null when the sample is stale or any of the slots has no rate: rates outlive a
+   * failed CLUSTER SLOT-STATS, and a partial sum would read as quiet.
    */
   slotBytesInOf(
     connectionId: string,
     nodeId: string,
     ranges: ReadonlyArray<[number, number]>,
   ): number | null {
-    const moved = (this.shardLoad?.getSlots(connectionId, nodeId) ?? []).filter((each) =>
-      ranges.some(([start, end]) => each.slot >= start && each.slot <= end),
+    const sample = this.sampleOf(connectionId);
+    if (!sample || Date.now() - sample.timestamp > this.prometheusService.shardLoadStalenessMs) {
+      return null;
+    }
+    const rates = new Map(
+      (this.shardLoad?.getSlots(connectionId, nodeId) ?? []).map((each) => [
+        each.slot,
+        each.networkBytesInPerSecond,
+      ]),
     );
-    return moved.length === 0
-      ? null
-      : moved.reduce((total, each) => total + each.networkBytesInPerSecond, 0);
+    const wanted = slotsOf(ranges);
+    if (wanted.some((slot) => !rates.has(slot))) return null;
+    return wanted.reduce((total, slot) => total + rates.get(slot)!, 0);
   }
 
   placementActionProposed(connectionId: string, action: PlacementAction): void {

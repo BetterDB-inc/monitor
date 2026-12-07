@@ -37863,6 +37863,37 @@ describe('AnomalyService', () => {
     });
   });
 
+  describe('slot traffic of a moving range', () => {
+    const rate = (slot: number, bytesIn: number) => ({
+      slot,
+      cpuUsecPerSecond: 0,
+      networkBytesInPerSecond: bytesIn,
+      networkBytesOutPerSecond: 0,
+      keyCount: 1,
+    });
+    const measured = (ageMs: number, rates: ReturnType<typeof rate>[]) => {
+      (prometheusService as any).shardLoadStalenessMs = 60_000;
+      (service as any).shardLoad = {
+        getSlots: () => rates,
+        getLatest: () => ({ timestamp: Date.now() - ageMs, shards: [], settling: false }),
+      };
+      return service.slotBytesInOf('conn-a', 'b0000000', [[0, 1]]);
+    };
+
+    it('adds up the inbound bytes of a fresh sample, keeping an exact zero', () => {
+      expect(measured(0, [rate(0, 10), rate(1, 20), rate(2, 99)])).toBe(30);
+      expect(measured(0, [rate(0, 0), rate(1, 0)])).toBe(0);
+    });
+
+    it('says nothing for a stale sample', () => {
+      expect(measured(61_000, [rate(0, 10), rate(1, 20)])).toBeNull();
+    });
+
+    it('says nothing when one of the moving slots is not measured', () => {
+      expect(measured(0, [rate(0, 0)])).toBeNull();
+    });
+  });
+
   describe('placement action events', () => {
     const action = (over: Partial<PlacementAction> = {}): PlacementAction =>
       ({

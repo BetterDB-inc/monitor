@@ -30,7 +30,7 @@ import {
   type RunNode,
   type RunReport,
 } from '../anomaly-detection/slot-rebalance-run';
-import { exportFieldsOf, timedSnapshot } from './placement-export-buffer';
+import { BEFORE_SNAPSHOT, exportFieldsOf, timedSnapshot } from './placement-export-buffer';
 
 export const PLACEMENT_STEP_PAUSE_MS = 120_000;
 export const PLACEMENT_STEP_BLOCKED_MS = 30 * 60_000;
@@ -347,6 +347,10 @@ export function followStep(
   };
 }
 
+/** A job first seen after a restart already snapshotting or past it: its clock would start late. */
+const missedSnapshotStart = (step: PlacementStep, phase: string | undefined) =>
+  phase !== undefined && !BEFORE_SNAPSHOT.has(phase) && step.job?.snapshotStartedAt === undefined;
+
 export function recoverStep(
   step: PlacementStep,
   report: RunReport,
@@ -354,7 +358,12 @@ export function recoverStep(
   now: number,
 ): PlacementStep {
   if (step.state !== 'sending' && step.state !== 'running') return step;
-  if (step.state === 'running' && step.job?.jobName !== undefined) return step;
+  if (step.state === 'running' && step.job?.jobName !== undefined) {
+    const phase = report.jobViews.find((view) => view.jobName === step.job?.jobName)?.phase;
+    return phase !== undefined && missedSnapshotStart(step, phase)
+      ? { ...step, job: { ...step.job, snapshotUntimed: true } }
+      : step;
+  }
   const run = stepAsRun(step);
   const [job] = run.jobs;
   const listed = report.jobViews.find((entry) => matchesJob(run, job, entry));
@@ -367,6 +376,8 @@ export function recoverStep(
         jobName: listed.jobName,
         state: 'running',
         phase: listed.phase,
+        snapshotUntimed:
+          step.job?.snapshotUntimed ?? (missedSnapshotStart(step, listed.phase) || undefined),
       }),
       startedAt: step.startedAt ?? now,
     };
