@@ -865,8 +865,11 @@ interface PlacementIncidentMemory {
   counted: CountedPlacementIncident[];
   firings: PlacementGateSignal[];
   // Set once every level firing back to the day has been seen. Later reads
-  // keep that and re-read only the late tail, until a capped scan opens a hole.
+  // keep those openings and look for rows saved since levelScannedTo, until a
+  // capped scan opens a hole.
   levelCoveredFrom: number | null;
+  // App time of the last read that saw every save through the day. The next
+  // read asks for rows inserted after this, with a little slack.
   levelScannedTo: number | null;
 }
 
@@ -874,8 +877,10 @@ interface PlacementIncidentMemory {
 // visible for that long, including after it recovers and after the incident
 // list has stopped carrying it.
 const PLACEMENT_LEVEL_REMEMBER_MS = 24 * 60 * 60_000;
-// A firing can be saved after the read that already passed its timestamp.
-// The outbox retries for up to a minute; this covers that and a slow page.
+// Slack on the save-time cursor. A resolved save can stay queued for a day
+// (OUTBOX_CLOSE_MAX_AGE_MS), so the cursor is when the row was inserted, not
+// its timestamp. This only covers clock skew between the monitor and storage
+// and a page that was still being written.
 const PLACEMENT_LEVEL_LATE_MS = 5 * 60_000;
 
 type PlacementUnresolvedEvent = (StoredAnomalyEvent | AnomalyEvent) & { connectionId: string };
@@ -7783,9 +7788,12 @@ export class AnomalyService
     // The incident scan may start only an hour back, and a scan that hits the
     // event cap keeps only its newest events. Openings in the part it did not
     // keep still decide the quiet window, for up to a day, including ones that
-    // recovered. Once that day has been read, a later read does not load it
-    // again: it keeps the openings and re-reads the minutes a late write can
-    // still land in. A capped scan is a hole, so that day is read again.
+    // recovered. Once that day has been read, a later read keeps the openings.
+    // Another monitor can insert a recovered firing after that, and the firing's
+    // own time can already be outside the hour the next scan reads. The later
+    // read asks for rows saved since the last one, across the whole day. A
+    // capped scan is a hole, and so is a late-save read that stops early: the
+    // day stays uncovered until that read finishes.
     const timelineFrom = scan.cutAt ?? from;
     const cappedHole = scan.cutAt !== null && scan.cutAt > from;
     const previousTo = earlier?.levelScannedTo ?? null;
@@ -7794,13 +7802,15 @@ export class AnomalyService
       earlier?.levelCoveredFrom != null &&
       earlier.levelCoveredFrom <= dayAgo &&
       previousTo !== null;
-    const loadFrom = previouslyCovered
-      ? Math.max(dayAgo, previousTo - PLACEMENT_LEVEL_LATE_MS)
-      : dayAgo;
+    const loadFrom = dayAgo;
+    const savedAfter =
+      previouslyCovered && previousTo !== null
+        ? previousTo - PLACEMENT_LEVEL_LATE_MS
+        : undefined;
     const gapCut: IncidentScanCut = { cutAt: null };
     const gap =
       loadFrom < timelineFrom
-        ? await this.loadIncidentEvents(connectionId, loadFrom, timelineFrom, gapCut)
+        ? await this.loadIncidentEvents(connectionId, loadFrom, timelineFrom, gapCut, savedAfter)
         : [];
     const scannedFrom = gapCut.cutAt ?? (loadFrom < timelineFrom ? loadFrom : timelineFrom);
     const levelCoveredFrom =
@@ -7837,8 +7847,9 @@ export class AnomalyService
     };
   }
 
-  // Events still in memory. A storage read of the late tail does not repeat
-  // the day, but a firing that has not been saved yet is in here.
+  // Events still in memory. The storage read of a later pass only asks for
+  // rows saved since the last one, so a firing that has not been saved yet is
+  // in here.
   private cachedIncidentEvents(
     connectionId: string,
     loadFrom: number,
@@ -12547,9 +12558,16 @@ export class AnomalyService
     loadFrom: number,
     endTime: number | undefined,
     strict: IncidentReadMode = false,
+    savedAfter?: number,
   ): Promise<AnomalyEvent[]> {
     const scope = connectionId ? this.scopeFilter(connectionId) : undefined;
-    const stored = await this.storedAnomaliesInRange(scope, loadFrom, endTime, strict);
+    const stored = await this.storedAnomaliesInRange(
+      scope,
+      loadFrom,
+      endTime,
+      strict,
+      savedAfter,
+    );
     const members = new Set(scope?.connectionIds);
     const cached = [...this.recentAnomalies, ...this.persistenceOutbox.unsavedAnomalies()].filter(
       (e) =>
@@ -12606,6 +12624,7 @@ export class AnomalyService
     startTime: number,
     endTime: number | undefined,
     strict: IncidentReadMode = false,
+    savedAfter?: number,
   ): Promise<AnomalyEvent[]> {
     const events: AnomalyEvent[] = [];
     let after: AnomalyEventCursor | undefined;
@@ -12616,6 +12635,7 @@ export class AnomalyService
         scope,
         limit: INCIDENT_HISTORY_PAGE_SIZE,
         after,
+        ...(savedAfter !== undefined ? { savedAfter } : {}),
       });
       events.push(...page.map((s) => this.storedToAnomalyEvent(s)));
       if (page.length < INCIDENT_HISTORY_PAGE_SIZE) return events;

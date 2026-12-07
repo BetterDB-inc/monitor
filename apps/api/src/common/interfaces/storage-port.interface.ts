@@ -295,6 +295,8 @@ export interface AnomalyQueryOptions {
   nodeAddr?: string | null;
   commands?: string[];
   dedupeKeys?: string[];
+  /** Insert time, epoch ms. A row saved later still matches an older timestamp. */
+  savedAfter?: number;
 }
 
 export interface CorrelatedGroupQueryOptions

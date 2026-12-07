@@ -2324,6 +2324,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       CREATE INDEX IF NOT EXISTS idx_anomaly_events_correlation ON anomaly_events(correlation_id);
       CREATE INDEX IF NOT EXISTS idx_anomaly_events_unresolved ON anomaly_events(resolved, timestamp DESC) WHERE resolved = 0;
       CREATE INDEX IF NOT EXISTS idx_anomaly_events_connection_id ON anomaly_events(connection_id);
+      CREATE INDEX IF NOT EXISTS idx_anomaly_events_created_at ON anomaly_events(created_at);
 
       -- Bulk-Delete Audit Table (one row per execute run of the SCANDEL-style tool)
       CREATE TABLE IF NOT EXISTS bulk_delete_audits (
@@ -3366,6 +3367,10 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (options.endTime) {
       conditions.push('timestamp <= ?');
       params.push(options.endTime);
+    }
+    if (options.savedAfter !== undefined) {
+      conditions.push('created_at >= ?');
+      params.push(options.savedAfter);
     }
     if (options.severity) {
       conditions.push('severity = ?');

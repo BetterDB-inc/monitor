@@ -5960,14 +5960,16 @@ describe('AnomalyService', () => {
             };
             const read = jest.spyOn(service as any, 'readIncidentTimelines');
             read.mockResolvedValueOnce([firing]);
-            const starts: number[] = [];
-            storage.getAnomalyEvents.mockImplementation(async ({ startTime = 0, resolved }) => {
-              if (resolved !== false) starts.push(startTime);
-              return [];
-            });
+            const reads: { startTime: number; savedAfter?: number }[] = [];
+            storage.getAnomalyEvents.mockImplementation(
+              async ({ startTime = 0, resolved, savedAfter }) => {
+                if (resolved !== false) reads.push({ startTime, savedAfter });
+                return [];
+              },
+            );
 
             await service.placementIncidents('conn-a');
-            starts.length = 0;
+            reads.length = 0;
             read.mockResolvedValueOnce([]);
             const second = await service.placementIncidents('conn-a');
 
@@ -5979,7 +5981,58 @@ describe('AnomalyService', () => {
             expect(second.firings).toEqual([
               { metricType: 'memory_used', nodeId: 'c0000000', openedAt },
             ]);
-            expect(starts.every((start) => start > clock - 24 * hour)).toBe(true);
+            // The day's timestamps stay eligible. Only rows saved since the
+            // covering read are loaded, so the day is not scanned again.
+            expect(reads).toEqual([
+              { startTime: clock - 24 * hour, savedAfter: clock - 5 * 60_000 },
+            ]);
+          });
+
+          it('reads a recovered firing saved after the day was covered', async () => {
+            const openedAt = clock - 90 * 60_000;
+            const firing = {
+              id: 'late',
+              connectionId: 'conn-a',
+              metricType: 'memory_used',
+              timestamp: openedAt,
+              resolved: true,
+              node: { nodeId: 'c0000000' },
+            };
+            jest.spyOn(service as any, 'readIncidentTimelines').mockResolvedValue([]);
+            storage.getAnomalyEvents.mockImplementation(
+              async ({ savedAfter, startTime = 0, endTime = Infinity }) =>
+                savedAfter !== undefined &&
+                openedAt >= startTime &&
+                openedAt <= (endTime ?? Infinity)
+                  ? [firing]
+                  : [],
+            );
+
+            const first = await service.placementIncidents('conn-a');
+            const second = await service.placementIncidents('conn-a');
+
+            expect(first.firings).toEqual([]);
+            expect(first.levelCoveredFrom).toBeUndefined();
+            expect(second.firings).toEqual([
+              { metricType: 'memory_used', nodeId: 'c0000000', openedAt },
+            ]);
+            expect(second.levelCoveredFrom).toBeUndefined();
+          });
+
+          it('leaves the day uncovered when the late-save read stops early', async () => {
+            const cut = clock - 30 * 60_000;
+            jest.spyOn(service as any, 'readIncidentTimelines').mockResolvedValue([]);
+            const first = await service.placementIncidents('conn-a');
+            jest.spyOn(service as any, 'loadIncidentEvents').mockImplementation(async (...args: unknown[]) => {
+              (args[3] as { cutAt: number | null }).cutAt = cut;
+              return [];
+            });
+
+            const second = await service.placementIncidents('conn-a');
+
+            expect(first.levelCoveredFrom).toBeUndefined();
+            expect(second.levelCoveredFrom).toBe(cut);
+            expect(second.firings).toEqual([]);
           });
 
           it('reads a level firing the capped incident scan dropped below its cut', async () => {
