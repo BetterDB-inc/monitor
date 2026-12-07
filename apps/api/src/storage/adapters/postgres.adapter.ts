@@ -64,6 +64,8 @@ import {
   LOAD_SAMPLE_COLUMNS,
   LOAD_SAMPLE_COMMIT_XID,
   LOAD_SAMPLE_STORED_AT,
+  LOAD_SAMPLE_WATERMARK_POSTGRES,
+  LOAD_SAMPLE_WATERMARK_POSTGRES_SETUP,
   RECOMMENDATION_COLUMNS,
   SCALE_RECOMMENDATION_ADDED_COLUMNS,
   SCALE_RECOMMENDATION_DDL,
@@ -4959,8 +4961,14 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
           `(${LOAD_SAMPLE_COLUMNS.map((__, column) => `$${row * columns + column + 1}`).join(', ')}, ${LOAD_SAMPLE_STORED_AT.postgres}, ${LOAD_SAMPLE_COMMIT_XID.postgres})`,
       );
       await this.pool.query(
-        `INSERT INTO cluster_node_load_samples (${LOAD_SAMPLE_COLUMNS.join(', ')}, stored_at, commit_xid)
-         VALUES ${placeholders.join(', ')}
+        `WITH inserted AS (
+           INSERT INTO cluster_node_load_samples (${LOAD_SAMPLE_COLUMNS.join(', ')}, stored_at, commit_xid)
+           VALUES ${placeholders.join(', ')}
+           ON CONFLICT DO NOTHING
+           RETURNING cluster_id, timestamp, commit_xid
+         )
+         INSERT INTO cluster_node_load_commits (cluster_id, commit_key, timestamp)
+         SELECT DISTINCT cluster_id, commit_xid, timestamp FROM inserted
          ON CONFLICT DO NOTHING`,
         batch.flatMap(loadSampleParams),
       );
@@ -4988,35 +4996,33 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (!this.pool) throw new Error('Database not initialized');
     // The cursor is the oldest transaction still in progress, not the newest insert
     // clock. A row that commits later has an id at or beyond that cursor even when its
-    // clock is older, so the next read still finds its hour. Rows stored before
-    // commit_xid existed are stamped once they have been reported.
-    const result = await this.pool.query(
-      `WITH stamped AS (
-         UPDATE cluster_node_load_samples
-         SET commit_xid = 0
-         WHERE cluster_id = $1 AND timestamp >= $2 AND timestamp <= $3 AND commit_xid IS NULL
-         RETURNING 1
-       ),
-       horizon AS (
-         SELECT (pg_snapshot_xmin(pg_current_snapshot())::text)::bigint AS xmin
-       )
-       SELECT MIN(CASE
-                WHEN commit_xid IS NULL
-                  OR (commit_xid >= $4 AND commit_xid < (SELECT xmin FROM horizon))
-                THEN timestamp
-              END) AS earliest,
-              (SELECT xmin FROM horizon) AS latest,
-              (SELECT count(*) FROM stamped) AS stamped
-       FROM cluster_node_load_samples
-       WHERE cluster_id = $1 AND timestamp >= $2 AND timestamp <= $3`,
-      [query.clusterId, query.from, query.to, query.storedAfter],
-    );
-    const row = result.rows[0] ?? {};
-    return {
-      latestStoredAt: row.latest === null || row.latest === undefined ? 0 : Number(row.latest),
-      earliestTimestamp:
-        row.earliest === null || row.earliest === undefined ? null : Number(row.earliest),
-    };
+    // clock is older, so the next read still finds its hour. The read uses the commit
+    // marker written with the sample. Rows stored before commit_xid existed are stamped
+    // once they have been reported. Sequential scans are turned off so those lookups
+    // stay on their indexes.
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(LOAD_SAMPLE_WATERMARK_POSTGRES_SETUP);
+      const result = await client.query(LOAD_SAMPLE_WATERMARK_POSTGRES, [
+        query.clusterId,
+        query.from,
+        query.to,
+        query.storedAfter,
+      ]);
+      await client.query('COMMIT');
+      const row = result.rows[0] ?? {};
+      return {
+        latestStoredAt: row.latest === null || row.latest === undefined ? 0 : Number(row.latest),
+        earliestTimestamp:
+          row.earliest === null || row.earliest === undefined ? null : Number(row.earliest),
+      };
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 
   async getClusterLoadTotals(query: ClusterNodeLoadSampleQuery): Promise<ClusterLoadTotal[]> {
@@ -5043,17 +5049,16 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
 
   async pruneOldClusterNodeLoadSamples(cutoffTimestamp: number, clusterId?: string): Promise<number> {
     if (!this.pool) throw new Error('Database not initialized');
-    if (clusterId) {
-      return chunkedPostgresDelete(
-        this.pool,
-        'cluster_node_load_samples',
-        'timestamp < $1 AND cluster_id = $2',
-        [cutoffTimestamp, clusterId],
-      );
-    }
-    return chunkedPostgresDelete(this.pool, 'cluster_node_load_samples', 'timestamp < $1', [
-      cutoffTimestamp,
-    ]);
+    const where = clusterId ? 'timestamp < $1 AND cluster_id = $2' : 'timestamp < $1';
+    const params = clusterId ? [cutoffTimestamp, clusterId] : [cutoffTimestamp];
+    const removed = await chunkedPostgresDelete(
+      this.pool,
+      'cluster_node_load_samples',
+      where,
+      params,
+    );
+    await chunkedPostgresDelete(this.pool, 'cluster_node_load_commits', where, params);
+    return removed;
   }
 
   async getScaleEvaluation(clusterId: string): Promise<ScaleEvaluation | null> {

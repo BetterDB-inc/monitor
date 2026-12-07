@@ -10,6 +10,11 @@ import { adapters } from './anomaly-storage-adapters';
 import { PostgresAdapter } from '../postgres.adapter';
 import { SqliteAdapter } from '../sqlite.adapter';
 import { loadBetterSqlite3 } from '../better-sqlite3-driver';
+import {
+  LOAD_SAMPLE_WATERMARK_POSTGRES,
+  LOAD_SAMPLE_WATERMARK_POSTGRES_SETUP,
+  LOAD_SAMPLE_WATERMARK_SQLITE,
+} from '../scale-recommendation-rows';
 
 const sample = (over: Partial<ClusterNodeLoadSample> = {}): ClusterNodeLoadSample => ({
   clusterId: 'seed-a',
@@ -216,6 +221,16 @@ describe.each(adapters)('%s scaling recommendation storage', (_name, make) => {
     expect(
       await storage.getClusterNodeLoadSamples({ clusterId: 'seed-a', from: 0, to: 10_000 }),
     ).toHaveLength(1);
+    if (storage instanceof SqliteAdapter) {
+      const handle = storage.getRawDatabaseHandle();
+      if (handle.kind !== 'sqlite' && handle.kind !== 'libsql') {
+        throw new Error('expected a sqlite handle');
+      }
+      const marks = handle.db
+        .prepare('SELECT timestamp FROM cluster_node_load_commits ORDER BY timestamp')
+        .all() as { timestamp: number }[];
+      expect(marks.map((mark) => mark.timestamp)).toEqual([9_000]);
+    }
   });
 
   it('keeps one evaluation per cluster', async () => {
@@ -660,6 +675,30 @@ describe.each(adapters)('%s scaling recommendation storage', (_name, make) => {
   });
 });
 
+describe('SqliteAdapter load-sample watermark', () => {
+  it('reads the cursor from the commit marker index', async () => {
+    const storage = new SqliteAdapter({ filepath: ':memory:' });
+    await storage.initialize();
+    try {
+      const handle = storage.getRawDatabaseHandle();
+      if (handle.kind !== 'sqlite' && handle.kind !== 'libsql') {
+        throw new Error('expected a sqlite handle');
+      }
+      const plan = handle.db.prepare(`EXPLAIN QUERY PLAN ${LOAD_SAMPLE_WATERMARK_SQLITE}`).all(
+        'seed-a',
+        0,
+        0,
+        1,
+      ) as { detail: string }[];
+      expect(plan.map((row) => row.detail).join('\n')).toContain(
+        'idx_cluster_node_load_commits_cursor',
+      );
+    } finally {
+      await storage.close();
+    }
+  });
+});
+
 describe('SqliteAdapter scaling recommendation upgrade', () => {
   it('replaces the open-only index of an earlier development schema', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scale-upgrade-'));
@@ -761,6 +800,68 @@ describe('SqliteAdapter scaling recommendation upgrade', () => {
 
 const postgresEnabled = adapters.some(([name]) => name === 'PostgresAdapter');
 
+(postgresEnabled ? describe : describe.skip)('PostgresAdapter load-sample watermark', () => {
+  const dsn =
+    process.env.ANOMALY_STORAGE_POSTGRES_TEST_DSN ??
+    'postgres://betterdb:devpassword@localhost:5433/betterdb';
+
+  it('returns the horizon when nothing has been stored', async () => {
+    const schema = `scale_wm_${randomUUID().replace(/-/g, '')}`;
+    const storage = new PostgresAdapter({ connectionString: dsn, schema });
+    const pool = new Pool({ connectionString: dsn });
+    try {
+      await storage.initialize();
+      const watermark = await storage.clusterNodeLoadWatermark({
+        clusterId: 'seed-a',
+        from: 0,
+        to: 200_000,
+        storedAfter: 0,
+      });
+      expect(watermark.latestStoredAt).toBeGreaterThan(0);
+      expect(watermark.earliestTimestamp).toBeNull();
+    } finally {
+      await storage.close().catch(() => undefined);
+      try {
+        await pool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+      } finally {
+        await pool.end();
+      }
+    }
+  }, 60_000);
+
+  it('reads the cursor from the commit marker index', async () => {
+    const schema = `scale_wm_${randomUUID().replace(/-/g, '')}`;
+    const storage = new PostgresAdapter({ connectionString: dsn, schema });
+    const client = new Client({ connectionString: dsn });
+    const pool = new Pool({ connectionString: dsn });
+    try {
+      await storage.initialize();
+      await client.connect();
+      await client.query(`SET search_path TO ${schema}, public`);
+      await client.query('BEGIN');
+      await client.query(LOAD_SAMPLE_WATERMARK_POSTGRES_SETUP);
+      const explained = await client.query(
+        `EXPLAIN (COSTS OFF) ${LOAD_SAMPLE_WATERMARK_POSTGRES}`,
+        ['seed-a', 0, 200_000, 1],
+      );
+      await client.query('ROLLBACK');
+      const plan = explained.rows.map((row) => String(row['QUERY PLAN'])).join('\n');
+      expect(plan).toContain('idx_cluster_node_load_commits_cursor');
+      expect(plan).toContain('idx_cluster_node_load_samples_unstamped');
+      expect(plan).not.toMatch(/Seq Scan/);
+    } finally {
+      await client.query('ROLLBACK').catch(() => undefined);
+      await client.end().catch(() => undefined);
+      await storage.close().catch(() => undefined);
+      try {
+        await pool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+      } finally {
+        await pool.end();
+      }
+    }
+  }, 60_000);
+});
+
 (postgresEnabled ? describe : describe.skip)('PostgresAdapter load-sample commit order', () => {
   const dsn =
     process.env.ANOMALY_STORAGE_POSTGRES_TEST_DSN ??
@@ -777,16 +878,21 @@ const postgresEnabled = adapters.some(([name]) => name === 'PostgresAdapter');
       await held.query(`SET search_path TO ${schema}, public`);
       await held.query('BEGIN');
       const inserted = await held.query(
-        `INSERT INTO cluster_node_load_samples (
-           cluster_id, node_id, shard_id, address, timestamp, primary_count,
-           cpu_source, used_memory, maxmemory, maxmemory_policy,
-           ops_per_sec, connected_clients, io_threads_active, slot_count, commit_xid
-         ) VALUES (
-           'seed-a', 'late', 's1', '10.0.0.9:6379', 60000, 1,
-           'main_thread', 10, 100, 'noeviction', 1, 1, 0, 8192, (pg_current_xact_id()::text)::bigint
-         ) RETURNING commit_xid`,
+        `WITH inserted AS (
+           INSERT INTO cluster_node_load_samples (
+             cluster_id, node_id, shard_id, address, timestamp, primary_count,
+             cpu_source, used_memory, maxmemory, maxmemory_policy,
+             ops_per_sec, connected_clients, io_threads_active, slot_count, commit_xid
+           ) VALUES (
+             'seed-a', 'late', 's1', '10.0.0.9:6379', 60000, 1,
+             'main_thread', 10, 100, 'noeviction', 1, 1, 0, 8192, (pg_current_xact_id()::text)::bigint
+           ) RETURNING cluster_id, timestamp, commit_xid
+         )
+         INSERT INTO cluster_node_load_commits (cluster_id, commit_key, timestamp)
+         SELECT cluster_id, commit_xid, timestamp FROM inserted
+         RETURNING commit_key`,
       );
-      const heldXid = Number(inserted.rows[0].commit_xid);
+      const heldXid = Number(inserted.rows[0].commit_key);
       await storage.saveClusterNodeLoadSamples([sample({ timestamp: 180_000, nodeId: 'newer' })]);
       const during = await storage.clusterNodeLoadWatermark({
         clusterId: 'seed-a',

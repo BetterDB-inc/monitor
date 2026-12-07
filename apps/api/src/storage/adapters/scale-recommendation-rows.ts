@@ -41,6 +41,18 @@ export const SCALE_RECOMMENDATION_DDL = `
   CREATE INDEX IF NOT EXISTS idx_cluster_node_load_samples_ts
     ON cluster_node_load_samples(timestamp);
 
+  -- A row for each minute a commit stores, written in that same transaction.
+  -- The watermark reads this instead of the samples. A quiet minute must not
+  -- walk 14 days, and on SQLite that walk blocks the event loop. commit_key is
+  -- the inserting transaction on Postgres and the insert clock on SQLite.
+  CREATE TABLE IF NOT EXISTS cluster_node_load_commits (
+    cluster_id TEXT NOT NULL,
+    commit_key BIGINT NOT NULL,
+    timestamp BIGINT NOT NULL
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_cluster_node_load_commits_cursor
+    ON cluster_node_load_commits(cluster_id, commit_key, timestamp);
+
   CREATE TABLE IF NOT EXISTS scale_evaluations (
     cluster_id TEXT PRIMARY KEY,
     evaluated_at BIGINT NOT NULL,
@@ -104,9 +116,12 @@ export const SCALE_RECOMMENDATION_ADDED_COLUMNS: ReadonlyArray<[string, string]>
 // Columns a database created before this encoding lacks. used_memory_known is 1 when
 // the writer stored an unread used_memory as -1, so a zero in that row is a real empty
 // primary. stored_at is the database clock at insert. commit_xid is the inserting
-// transaction on Postgres. The watermark reads that id only up to the oldest
+// transaction on Postgres. The watermark reads the commit marker, not these columns.
+// On Postgres that marker is the transaction id and is read only up to the oldest
 // transaction still in progress, so a row that commits later is still found even when
-// its insert clock is older. pinned_slot_share is that minute's own hot-slot share.
+// its insert clock is older. A sample stored before commit_xid existed has a null id
+// and is stamped once it has been reported. pinned_slot_share is that minute's own
+// hot-slot share.
 export const LOAD_SAMPLE_ADDED_COLUMNS: ReadonlyArray<[string, string]> = [
   ['pinned_slot_share', 'DOUBLE PRECISION'],
   ['used_memory_known', 'INTEGER'],
@@ -130,6 +145,52 @@ export const LOAD_SAMPLE_COMMIT_XID = {
   postgres: '(pg_current_xact_id()::text)::bigint',
   sqlite: 'NULL',
 } as const;
+
+// The adapter runs this with enable_seqscan off. Statistics on a fresh database
+// would otherwise scan the marker table, and the rows with no transaction id
+// have their own partial index. Neither read walks the sample window.
+export const LOAD_SAMPLE_WATERMARK_POSTGRES_SETUP = 'SET LOCAL enable_seqscan = off';
+
+export const LOAD_SAMPLE_WATERMARK_POSTGRES = `
+WITH horizon AS (
+  SELECT (pg_snapshot_xmin(pg_current_snapshot())::text)::bigint AS xmin
+),
+stamped AS (
+  UPDATE cluster_node_load_samples
+  SET commit_xid = 0
+  WHERE cluster_id = $1
+    AND timestamp >= $2
+    AND timestamp <= $3
+    AND commit_xid IS NULL
+  RETURNING timestamp
+),
+late AS (
+  SELECT timestamp
+  FROM cluster_node_load_commits
+  WHERE cluster_id = $1
+    AND commit_key >= $4
+    AND commit_key < (SELECT xmin FROM horizon)
+    AND timestamp >= $2
+    AND timestamp <= $3
+)
+SELECT
+  (SELECT MIN(timestamp) FROM (
+     SELECT timestamp FROM stamped
+     UNION ALL
+     SELECT timestamp FROM late
+   ) found) AS earliest,
+  horizon.xmin AS latest
+FROM horizon`;
+
+// INDEXED BY keeps SQLite on the cursor. The marker table is the only thing
+// this reads, so a quiet minute does not open the samples.
+export const LOAD_SAMPLE_WATERMARK_SQLITE = `
+SELECT MIN(timestamp) AS earliest, MAX(commit_key) AS latest
+FROM cluster_node_load_commits INDEXED BY idx_cluster_node_load_commits_cursor
+WHERE cluster_id = ?
+  AND commit_key > ?
+  AND timestamp >= ?
+  AND timestamp <= ?`;
 
 export const SCALE_RECOMMENDATION_INDEX_DDL = `
   DROP INDEX IF EXISTS idx_scale_recommendations_open;

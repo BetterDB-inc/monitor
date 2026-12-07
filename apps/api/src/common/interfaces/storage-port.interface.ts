@@ -930,8 +930,9 @@ export interface StoragePort {
   // A cursor over samples in the range, and the earliest sample committed after it.
   // On Postgres the cursor is the oldest transaction still in progress, so a row that
   // commits later stays at or beyond it. On SQLite and memory it is the insert clock,
-  // which moves only once the write is visible. Rows from before the cursor existed
-  // have none.
+  // which moves only once the write is visible. Postgres and SQLite read a marker
+  // written with the sample, so a quiet minute does not scan the history. Rows from
+  // before the cursor existed have none.
   clusterNodeLoadWatermark(
     query: ClusterNodeLoadSampleQuery & { storedAfter: number },
   ): Promise<ClusterNodeLoadWatermark>;

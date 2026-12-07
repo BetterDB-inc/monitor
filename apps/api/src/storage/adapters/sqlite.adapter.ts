@@ -88,6 +88,7 @@ import {
   LOAD_SAMPLE_COLUMNS,
   LOAD_SAMPLE_COMMIT_XID,
   LOAD_SAMPLE_STORED_AT,
+  LOAD_SAMPLE_WATERMARK_SQLITE,
   RECOMMENDATION_COLUMNS,
   SCALE_RECOMMENDATION_ADDED_COLUMNS,
   SCALE_RECOMMENDATION_DDL,
@@ -5047,13 +5048,27 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
   async saveClusterNodeLoadSamples(samples: ClusterNodeLoadSample[]): Promise<void> {
     if (!this.db) throw new Error('Database not initialized');
     if (samples.length === 0) return;
-    const stmt = this.db.prepare(
+    const insert = this.db.prepare(
       `INSERT INTO cluster_node_load_samples (${LOAD_SAMPLE_COLUMNS.join(', ')}, stored_at, commit_xid)
        VALUES (${LOAD_SAMPLE_COLUMNS.map(() => '?').join(', ')}, ${LOAD_SAMPLE_STORED_AT.sqlite}, ${LOAD_SAMPLE_COMMIT_XID.sqlite})
+       ON CONFLICT DO NOTHING
+       RETURNING cluster_id, timestamp, stored_at`,
+    );
+    const mark = this.db.prepare(
+      `INSERT INTO cluster_node_load_commits (cluster_id, commit_key, timestamp)
+       VALUES (?, ?, ?)
        ON CONFLICT DO NOTHING`,
     );
     this.db.transaction((rows: ClusterNodeLoadSample[]) => {
-      for (const sample of rows) stmt.run(...loadSampleParams(sample));
+      for (const sample of rows) {
+        const stored = insert.get(...loadSampleParams(sample)) as
+          | { cluster_id: string; timestamp: number; stored_at: number | null }
+          | undefined;
+        // The marker is the cursor. A conflicting sample was stored before, so it
+        // already has one and this minute must not count as a new commit.
+        if (!stored || stored.stored_at === null) continue;
+        mark.run(stored.cluster_id, stored.stored_at, stored.timestamp);
+      }
     })(samples);
   }
 
@@ -5080,14 +5095,14 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     query: ClusterNodeLoadSampleQuery & { storedAfter: number },
   ): Promise<{ latestStoredAt: number; earliestTimestamp: number | null }> {
     if (!this.db) throw new Error('Database not initialized');
-    const row = this.db
-      .prepare(
-        `SELECT MIN(CASE WHEN stored_at > ? THEN timestamp END) AS earliest,
-                MAX(stored_at) AS latest
-         FROM cluster_node_load_samples
-         WHERE cluster_id = ? AND timestamp >= ? AND timestamp <= ?`,
-      )
-      .get(query.storedAfter, query.clusterId, query.from, query.to) as {
+    // The marker index, not the samples. SQLite runs this synchronously, so a
+    // scan of the window would block the event loop for the whole 14 days.
+    const row = this.db.prepare(LOAD_SAMPLE_WATERMARK_SQLITE).get(
+      query.clusterId,
+      query.storedAfter,
+      query.from,
+      query.to,
+    ) as {
       earliest: number | null;
       latest: number | null;
     };
@@ -5122,17 +5137,11 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
 
   async pruneOldClusterNodeLoadSamples(cutoffTimestamp: number, clusterId?: string): Promise<number> {
     if (!this.db) throw new Error('Database not initialized');
-    if (clusterId) {
-      return chunkedSqliteDelete(
-        this.db,
-        'cluster_node_load_samples',
-        'timestamp < ? AND cluster_id = ?',
-        [cutoffTimestamp, clusterId],
-      );
-    }
-    return chunkedSqliteDelete(this.db, 'cluster_node_load_samples', 'timestamp < ?', [
-      cutoffTimestamp,
-    ]);
+    const where = clusterId ? 'timestamp < ? AND cluster_id = ?' : 'timestamp < ?';
+    const params = clusterId ? [cutoffTimestamp, clusterId] : [cutoffTimestamp];
+    const removed = await chunkedSqliteDelete(this.db, 'cluster_node_load_samples', where, params);
+    await chunkedSqliteDelete(this.db, 'cluster_node_load_commits', where, params);
+    return removed;
   }
 
   async getScaleEvaluation(clusterId: string): Promise<ScaleEvaluation | null> {
