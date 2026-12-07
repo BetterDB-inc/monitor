@@ -74,6 +74,7 @@ function facts(change: (facts: PlacementGateFacts) => void = () => {}): Placemen
     quarantinedShardIds: [],
     churnSlots: null,
     actionMoves: [],
+    levelFirings: [],
     unreadable: [],
   };
   change(built);
@@ -648,6 +649,34 @@ describe('placementGate', () => {
         expect(kindsOf(gate(built, 'approve', settings({ sustainMinutes })))).toEqual(expected);
       },
     );
+
+    it('keeps a level signal that recovered inside the sustain window', () => {
+      const built = facts((f) => {
+        incident('active', [['memory_used', 't1', NOW - 2 * SUSTAIN]])(f);
+        f.levelFirings = [{ metricType: 'memory_used', nodeId: 't1', openedAt: NOW - MINUTE }];
+      });
+      expect(kindsOf(gate(built))).toEqual(['incident:target:t1']);
+    });
+
+    it('keeps a level signal whose later recovered firing is inside a longer sustain window', () => {
+      const built = facts((f) => {
+        incident('active', [['memory_used', 't1', NOW - 180 * MINUTE]])(f);
+        f.levelFirings = [{ metricType: 'memory_used', nodeId: 't1', openedAt: NOW - 90 * MINUTE }];
+      });
+      expect(kindsOf(gate(built, 'approve', settings({ sustainMinutes: 120 })))).toEqual([
+        'incident:target:t1',
+      ]);
+    });
+
+    it('settles a level signal once its recovered firing is also outside the sustain window', () => {
+      const built = facts((f) => {
+        incident('active', [['memory_used', 't1', NOW - 2 * SUSTAIN]])(f);
+        f.levelFirings = [
+          { metricType: 'memory_used', nodeId: 't1', openedAt: NOW - 2 * SUSTAIN },
+        ];
+      });
+      expect(kindsOf(gate(built))).toEqual([]);
+    });
 
     const moving =
       (...changes: Array<(f: PlacementGateFacts) => void>) =>

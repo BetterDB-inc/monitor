@@ -114,6 +114,10 @@ export interface PlacementGateFacts {
   quarantinedShardIds: string[];
   churnSlots: { cooldown: number; noReturn: number } | null;
   actionMoves: PlacementGateMove[];
+  // Latest opening of each level metric on each node, including one that has
+  // recovered and one whose incident the blocking list no longer carries.
+  // Kept for a day, the longest sustainMinutes.
+  levelFirings: PlacementGateSignal[];
   unreadable: string[];
 }
 
@@ -292,13 +296,17 @@ export function placementGate(
     scope === 'source' && SOURCE_LOAD.has(signal.metricType) && facts.sourceTriggerFiredAt !== null;
 
   const lastFired = new Map<string, number>();
+  const noteFiring = (signal: PlacementGateSignal) => {
+    if (signal.nodeId === null || !LEVEL_METRICS.has(signal.metricType)) return;
+    const key = `${signal.nodeId}\u0000${signal.metricType}`;
+    lastFired.set(key, Math.max(lastFired.get(key) ?? signal.openedAt, signal.openedAt));
+  };
   for (const incident of incidents) {
-    for (const signal of incident.signals) {
-      if (signal.nodeId === null || !LEVEL_METRICS.has(signal.metricType)) continue;
-      const key = `${signal.nodeId}\u0000${signal.metricType}`;
-      lastFired.set(key, Math.max(lastFired.get(key) ?? signal.openedAt, signal.openedAt));
-    }
+    for (const signal of incident.signals) noteFiring(signal);
   }
+  // A recovered firing is not a blocking signal. It still says when the
+  // metric last opened, so a quiet window is not counted from an older entry.
+  for (const signal of facts.levelFirings) noteFiring(signal);
   const settled = (signal: PlacementGateSignal) => {
     const last = lastFired.get(`${signal.nodeId}\u0000${signal.metricType}`);
     return last !== undefined && now - last >= settings.sustainMinutes * 60_000;

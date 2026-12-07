@@ -863,7 +863,13 @@ interface PlacementIncidentMemory {
   readAt: number;
   scope: string[];
   counted: CountedPlacementIncident[];
+  firings: PlacementGateSignal[];
 }
+
+// sustainMinutes cannot be set longer than a day. A firing has to stay
+// visible for that long, including after it recovers and after the incident
+// list has stopped carrying it.
+const PLACEMENT_LEVEL_REMEMBER_MS = 24 * 60 * 60_000;
 
 type PlacementUnresolvedEvent = (StoredAnomalyEvent | AnomalyEvent) & { connectionId: string };
 
@@ -7766,10 +7772,16 @@ export class AnomalyService
       kept && raised
         ? { from: Math.min(kept.from, raised.from), to: Math.max(kept.to, raised.to) }
         : (kept ?? raised);
+    const dayAgo = now - PLACEMENT_LEVEL_REMEMBER_MS;
+    // The incident scan may start only an hour back. Openings older than that
+    // still decide the quiet window, for up to a day, including ones that recovered.
+    const gap = from > dayAgo ? await this.loadIncidentEvents(connectionId, dayAgo, from) : [];
+    const firings = this.placementLevelFirings(incidents, gap, earlier?.firings ?? [], dayAgo);
     return {
       incidents: {
         incidents: [...counted.map((each) => each.incident), ...loose],
         historyFrom: historyGap?.to ?? null,
+        firings,
       },
       memory: {
         since: counted.length > 0 ? Math.min(...counted.map((each) => each.startedAt)) : null,
@@ -7777,8 +7789,39 @@ export class AnomalyService
         readAt: now,
         scope,
         counted,
+        firings,
       },
     };
+  }
+
+  private placementLevelFirings(
+    incidents: readonly IncidentTimeline[],
+    events: readonly AnomalyEvent[],
+    remembered: readonly PlacementGateSignal[],
+    since: number,
+  ): PlacementGateSignal[] {
+    const latest = new Map<string, PlacementGateSignal>();
+    const note = (signal: PlacementGateSignal) => {
+      if (typeof signal.openedAt !== 'number' || signal.openedAt < since) return;
+      const key = `${signal.nodeId ?? ''}\0${signal.address ?? ''}\0${signal.metricType}`;
+      const prev = latest.get(key);
+      if (!prev || signal.openedAt >= prev.openedAt) latest.set(key, signal);
+    };
+    for (const signal of remembered) note(signal);
+    for (const incident of incidents) {
+      for (const entry of incident.entries) note(this.placementSignalOf(entry));
+    }
+    for (const event of events) {
+      const connectionId = event.connectionId;
+      if (!connectionId || typeof event.timestamp !== 'number') continue;
+      note(this.placementSignalOf({ ...event, connectionId }));
+    }
+    return [...latest.values()].sort((a, b) => {
+      const metric = a.metricType.localeCompare(b.metricType);
+      if (metric !== 0) return metric;
+      const node = (a.nodeId ?? a.address ?? '').localeCompare(b.nodeId ?? b.address ?? '');
+      return node !== 0 ? node : a.openedAt - b.openedAt;
+    });
   }
 
   private countedPlacementIncident(incident: IncidentTimeline): CountedPlacementIncident {

@@ -5338,6 +5338,7 @@ describe('AnomalyService', () => {
             await expect(service.placementIncidents('conn-a')).resolves.toEqual({
               incidents: [],
               historyFrom: null,
+              firings: [],
             });
             let n = 0;
             storage.getAnomalyEvents.mockImplementation(async ({ limit, resolved }) =>
@@ -5406,8 +5407,17 @@ describe('AnomalyService', () => {
                   ],
                 },
               ],
+              firings: [
+                { metricType: 'memory_used', nodeId: 'c0000000', openedAt: clock - 3 * hour },
+              ],
             });
-            expect(resolved).toEqual({ historyFrom: null, incidents: [] });
+            expect(resolved).toEqual({
+              historyFrom: null,
+              incidents: [],
+              firings: [
+                { metricType: 'memory_used', nodeId: 'c0000000', openedAt: clock - 3 * hour },
+              ],
+            });
             expect(read.mock.calls.map(([, from]) => from)).toEqual([
               clock - 30 * 24 * hour,
               clock - 3 * hour,
@@ -5476,6 +5486,7 @@ describe('AnomalyService', () => {
             await expect(service.placementIncidents('conn-a')).resolves.toEqual({
               incidents: [],
               historyFrom: before + 60_000,
+              firings: [],
             });
           });
 
@@ -5851,6 +5862,17 @@ describe('AnomalyService', () => {
               },
             ]);
 
+            const signals = [
+              {
+                metricType: 'memory_used',
+                nodeId: null,
+                address: '10.0.0.2:6379',
+                openedAt: 7,
+              },
+              { metricType: 'memory_used', nodeId: null, openedAt: 7 },
+              { metricType: 'memory_used', nodeId: 'b0000000', openedAt: 7 },
+              { metricType: 'memory_used', nodeId: 'c0000000', openedAt: 7 },
+            ];
             await expect(service.placementIncidents('conn-a')).resolves.toEqual({
               historyFrom: null,
               incidents: [
@@ -5858,19 +5880,93 @@ describe('AnomalyService', () => {
                   recovery: 'active',
                   patterns: ['node_failover'],
                   signals: [
-                    {
-                      metricType: 'memory_used',
-                      nodeId: null,
-                      address: '10.0.0.2:6379',
-                      openedAt: 7,
-                    },
-                    { metricType: 'memory_used', nodeId: 'c0000000', openedAt: 7 },
-                    { metricType: 'memory_used', nodeId: 'b0000000', openedAt: 7 },
-                    { metricType: 'memory_used', nodeId: null, openedAt: 7 },
+                    signals[0],
+                    signals[3],
+                    signals[2],
+                    signals[1],
                   ],
                 },
               ],
+              // These openings are older than the day of firings the reader keeps.
+              firings: [],
             });
+          });
+
+          it('keeps a recovered firing for a day after the incident list has dropped it', async () => {
+            const hour = 60 * 60_000;
+            const openedAt = clock - 90 * 60_000;
+            const read = jest.spyOn(service as any, 'readIncidentTimelines');
+            read.mockResolvedValueOnce([
+              {
+                recovery: { status: 'recovered', openSignals: [] },
+                startedAt: openedAt,
+                lastEventAt: openedAt,
+                matchedPatterns: [],
+                sequenceMatches: [],
+                entries: [
+                  {
+                    anomalyId: 'recovered',
+                    connectionId: 'conn-a',
+                    metricType: 'memory_used',
+                    timestamp: openedAt,
+                    recoveryState: 'recovered',
+                    node: { nodeId: 'c0000000' },
+                  },
+                ],
+              },
+            ]);
+
+            const first = await service.placementIncidents('conn-a');
+
+            expect(first.incidents).toEqual([]);
+            expect(first.firings).toEqual([
+              { metricType: 'memory_used', nodeId: 'c0000000', openedAt },
+            ]);
+
+            clock += 30 * 60_000;
+            read.mockResolvedValueOnce([]);
+            storage.getAnomalyEvents.mockResolvedValue([]);
+            const later = await service.placementIncidents('conn-a');
+            expect(later.incidents).toEqual([]);
+            expect(later.firings).toEqual([
+              { metricType: 'memory_used', nodeId: 'c0000000', openedAt },
+            ]);
+
+            clock = openedAt + 24 * hour + 1;
+            read.mockResolvedValueOnce([]);
+            const gone = await service.placementIncidents('conn-a');
+            expect(gone.firings).toEqual([]);
+          });
+
+          it('reads a recovered firing the hour-long incident scan no longer returns', async () => {
+            const openedAt = clock - 90 * 60_000;
+            const read = jest.spyOn(service as any, 'readIncidentTimelines').mockResolvedValue([]);
+            storage.getAnomalyEvents.mockImplementation(async ({ startTime = 0, endTime = Infinity }) =>
+              openedAt >= startTime && openedAt <= endTime
+                ? [
+                    {
+                      id: 'recovered',
+                      connectionId: 'conn-a',
+                      metricType: 'memory_used',
+                      timestamp: openedAt,
+                      resolved: true,
+                      node: { nodeId: 'c0000000' },
+                    },
+                  ]
+                : [],
+            );
+
+            await service.placementIncidents('conn-a');
+            const second = await service.placementIncidents('conn-a');
+
+            expect(read.mock.calls.map(([, from]) => from)).toEqual([
+              clock - 30 * 24 * 60 * 60_000,
+              clock - 60 * 60_000,
+            ]);
+            expect(second.incidents).toEqual([]);
+            expect(second.firings).toEqual([
+              { metricType: 'memory_used', nodeId: 'c0000000', openedAt },
+            ]);
           });
 
           it('reads incidents back a month first, then to the oldest one with open signals', async () => {
