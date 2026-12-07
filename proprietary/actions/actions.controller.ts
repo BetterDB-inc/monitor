@@ -4,6 +4,7 @@ import {
   ForbiddenException,
   HttpException,
   Controller,
+  Delete,
   Get,
   HttpCode,
   HttpStatus,
@@ -23,6 +24,7 @@ import {
   ACTION_MODES,
   type Action,
   type ActionKind,
+  type ActionIgnoreView,
   type ActionKindStatus,
   type ActionMode,
   type ActionView,
@@ -112,18 +114,23 @@ function parseApprove(body: unknown): { persist?: boolean } {
   return persist === undefined ? {} : { persist };
 }
 
-function parseReject(body: unknown): string | undefined {
-  const { reason, ...rest } = bodyObject(body);
+function parseReject(body: unknown): { reason?: string; ignore?: boolean } {
+  const { reason, ignore, ...rest } = bodyObject(body);
   if (Object.keys(rest).length > 0) {
     throw new BadRequestException(`Unknown field: ${Object.keys(rest)[0]}`);
   }
-  if (reason === undefined) return undefined;
-  if (typeof reason !== 'string' || reason.length > REJECTED_REASON_MAX) {
+  if (ignore !== undefined && typeof ignore !== 'boolean') {
+    throw new BadRequestException('ignore must be true or false');
+  }
+  if (reason !== undefined && (typeof reason !== 'string' || reason.length > REJECTED_REASON_MAX)) {
     throw new BadRequestException(
       `reason must be text of at most ${REJECTED_REASON_MAX} characters`,
     );
   }
-  return reason;
+  return {
+    ...(reason !== undefined ? { reason: reason as string } : {}),
+    ...(ignore !== undefined ? { ignore } : {}),
+  };
 }
 
 function withoutEmail<T extends Action>(action: T): T {
@@ -239,6 +246,40 @@ export class ActionsController {
     }
   }
 
+  @Get('ignores')
+  @ApiOperation({ summary: 'What BetterDB no longer proposes on this cluster' })
+  @ApiHeader({ name: CONNECTION_ID_HEADER, required: true, description: 'Connection ID' })
+  ignores(@ConnectionId({ required: true }) connectionId: string): Promise<ActionIgnoreView[]> {
+    return this.actions.ignores(connectionId);
+  }
+
+  @Delete('ignores/:kind/:key')
+  @ApiOperation({ summary: 'Let BetterDB propose this again' })
+  @ApiHeader({ name: CONNECTION_ID_HEADER, required: true, description: 'Connection ID' })
+  async removeIgnore(
+    @ConnectionId({ required: true }) connectionId: string,
+    @Param('kind') kind: string,
+    @Param('key') key: string,
+    @Req() request: HttpRequest,
+  ): Promise<{ removed: true }> {
+    const target = {
+      action: 'action.ignore.remove',
+      connectionId,
+      targetType: 'action_ignore',
+      targetId: `${kind}:${key}`,
+    };
+    return this.recording(request, target, async () => {
+      const removed = await this.actions.removeIgnore(
+        connectionId,
+        parseKind(kind),
+        key,
+        this.requestOf(request),
+      );
+      if (!removed) throw new NotFoundException(`${key} is not switched off on this cluster`);
+      return { removed: true };
+    });
+  }
+
   @Get(':id')
   @ApiOperation({ summary: 'One action, with a fresh gate while it is open' })
   @ApiHeader({ name: CONNECTION_ID_HEADER, required: true, description: 'Connection ID' })
@@ -283,10 +324,38 @@ export class ActionsController {
   ): Promise<Action> {
     const target = { action: 'action.reject', connectionId, targetType: 'action', targetId: id };
     return this.recording(request, target, async () => {
-      const reason = parseReject(body);
-      const result = await this.actions.reject(connectionId, id, reason, this.requestOf(request));
+      const { reason, ignore } = parseReject(body);
+      const result = await this.actions.reject(
+        connectionId,
+        id,
+        reason,
+        this.requestOf(request),
+        ignore === undefined ? {} : { ignore },
+      );
       if (result.status !== 'rejected') throw actionRefusal(result, id);
       return result.action;
+    });
+  }
+
+  @Post(':id/ignore')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Stop proposing what this action fixed on this cluster' })
+  @ApiHeader({ name: CONNECTION_ID_HEADER, required: true, description: 'Connection ID' })
+  async ignore(
+    @ConnectionId({ required: true }) connectionId: string,
+    @Param('id') id: string,
+    @Req() request: HttpRequest,
+  ): Promise<ActionIgnoreView> {
+    const target = {
+      action: 'action.ignore.add',
+      connectionId,
+      targetType: 'action',
+      targetId: id,
+    };
+    return this.recording(request, target, async () => {
+      const result = await this.actions.ignore(connectionId, id, this.requestOf(request));
+      if (result.status !== 'ignored') throw actionRefusal(result, id);
+      return result.ignore;
     });
   }
 

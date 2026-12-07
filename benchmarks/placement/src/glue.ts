@@ -22,6 +22,8 @@ import {
   isManagedProviderBuild,
   managedPlacementProvider,
   migrateSlotsListed,
+  moduleRefusalOf,
+  modulesBlockingMigration,
   placementPrimaryFacts,
   readSlotNames,
   sampleHotKeys,
@@ -32,6 +34,8 @@ export interface PrimaryReply {
   address: string;
   info: Record<string, Record<string, string> | undefined> | null;
   commandInfo: unknown;
+  /** The INFO modules reply, or null when it could not be read. */
+  modules: string | null;
 }
 
 export interface InstallFacts {
@@ -70,6 +74,7 @@ export function supportFacts(install: InstallFacts): PlacementSupportFacts {
             reply.address,
             reply.info ?? undefined,
             migrateSlotsListed(reply.commandInfo),
+            reply.modules === null ? null : modulesBlockingMigration(reply.modules),
           ),
         )
       : null;
@@ -83,6 +88,8 @@ export function supportFacts(install: InstallFacts): PlacementSupportFacts {
     dialsDataNodes: install.dialsDataNodes,
     primaries,
     aclDenied: install.rebalanceRefusal !== null && isAclRefusal(install.rebalanceRefusal),
+    moduleRefused:
+      install.rebalanceRefusal === null ? null : moduleRefusalOf(install.rebalanceRefusal),
     slotMigrationFlag: String(install.env.BETTERDB_SLOT_MIGRATION) === 'true',
     memoryStorage: String(install.env.STORAGE_TYPE ?? 'memory') === 'memory',
     signIn: install.signIn,

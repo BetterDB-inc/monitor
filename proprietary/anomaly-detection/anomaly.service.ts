@@ -160,7 +160,7 @@ import {
   managedPlacementProvider,
   type PlacementPrimaryRead,
 } from '../placement/placement-support';
-import { readPlacementPrimaryFacts } from '../placement/placement-primaries';
+import { readPlacementPrimaryFacts, unreadableAmong } from '../placement/placement-primaries';
 import type { PlacementGateIncident, PlacementGateSignal } from '../placement/placement-gate';
 import type { PlacementIncidentsRead } from '../placement/placement-facts';
 import {
@@ -7382,16 +7382,48 @@ export class AnomalyService
       else this.holdRebalanceOnTopology(connectionId, timestamp, sample, findings, nodes);
       return;
     }
-    const policy: RebalancePolicy = {
-      ...stored,
-      excludedShardIds: excludedPrimaryIds(stored.excludedShardIds, nodes),
-    };
     const eventIds = this.hotShardEventIds.get(connectionId);
     const known = this.hotShardRebalance.get(connectionId);
+    // Which shards are tracked has to be known before the module reads. Those
+    // reads change the ownership a kept plan is compared against, and a
+    // balanced sample has no plan to compare, so the reads are skipped then.
+    // A primary that does not answer holds the check for the command timeout.
+    let migrationsChecked = false;
+    const tracked: Array<{ signature: string; shardId: string }> = [];
+    for (const finding of findings) {
+      const signature = hotShardSignature(finding.shardId);
+      const raising = this.isHotShardAboutToRaise(connectionId, sample.timestamp, finding);
+      if (!eventIds?.has(signature) && !raising) continue;
+      if (raising) migrationsChecked = true;
+      tracked.push({ signature, shardId: finding.shardId });
+    }
     const unhealthy = this.unhealthySlotOwners(sample, nodes).map(
       (node) => `${node.id}:${clusterNodeState(node.flags)}`,
     );
     const shards = this.rebalanceShards(sample, nodes, findings);
+    const byNode = new Map(nodes.map((node) => [node.id, node]));
+    // A primary the policy already excludes cannot become a target, so a read
+    // that does not answer must not hold the refresh. One that is not excluded
+    // is still read, so it can be taken again once its modules answer.
+    const excluded = excludedPrimaryIds(stored.excludedShardIds, nodes);
+    const leftOut = await this.unreadableEmptyPrimaries(
+      connectionId,
+      tracked.length === 0
+        ? []
+        : shards
+            .filter((shard) => {
+              if (shard.slotCount !== 0 || shard.state !== 'healthy') return false;
+              if (excluded.includes(shard.shardId)) return false;
+              const node = byNode.get(shard.shardId);
+              return !!node && node.flags.includes('master') && node.slots.length === 0;
+            })
+            .map((shard) => shard.shardId),
+    );
+    const added = leftOut.filter((id) => !excluded.includes(id));
+    const policy: RebalancePolicy = {
+      ...stored,
+      excludedShardIds: added.length === 0 ? excluded : [...excluded, ...added],
+    };
     const ownership = [
       ...shards.map((shard) => `${shard.shardId}:${shard.slotCount}`),
       ...unhealthy,
@@ -7413,14 +7445,7 @@ export class AnomalyService
     >();
     const due: Array<{ signature: string; shardId: string }> = [];
     const topologyBlocker = this.rebalanceTopologyBlocker(sample, nodes);
-    let migrationsChecked = false;
-    const tracked: Array<{ signature: string; shardId: string }> = [];
-    for (const finding of findings) {
-      const signature = hotShardSignature(finding.shardId);
-      const raising = this.isHotShardAboutToRaise(connectionId, sample.timestamp, finding);
-      if (!eventIds?.has(signature) && !raising) continue;
-      if (raising) migrationsChecked = true;
-      tracked.push({ signature, shardId: finding.shardId });
+    for (const { signature } of tracked) {
       const last = known?.get(signature);
       if (
         !topologyBlocker &&
@@ -7577,6 +7602,10 @@ export class AnomalyService
           nodeId,
           'reading COMMAND INFO on the shard timed out',
           (client) => client.call('COMMAND', 'INFO', 'CLUSTER|MIGRATESLOTS'),
+        ),
+      modules: (nodeId) =>
+        this.readShard(connectionId, nodeId, 'reading INFO modules on the shard timed out', (client) =>
+          client.info('modules'),
         ),
     });
   }
@@ -8097,6 +8126,49 @@ export class AnomalyService
       );
       return 'unknown';
     }
+  }
+
+  /**
+   * True when an approved move targets a healthy empty primary whose INFO
+   * modules failed. The cached plan can still name it until the next refresh.
+   * Moves to other primaries are not affected.
+   */
+  private async moveTargetsUnreadableEmpty(
+    connectionId: string,
+    plan: Pick<RebalancePlan, 'moves'>,
+    nodes: readonly DiscoveredNode[],
+  ): Promise<boolean> {
+    const ids = [
+      ...new Set(
+        plan.moves
+          .map((move) => move.targetShardId)
+          .filter((id) => {
+            const node = nodes.find((each) => each.id === id);
+            return node?.role === 'master' && node.state === 'healthy' && node.slots.length === 0;
+          }),
+      ),
+    ];
+    if (ids.length === 0) return false;
+    const unread = await this.unreadableEmptyPrimaries(connectionId, ids);
+    return unread.length > 0;
+  }
+
+  /** Empty primaries whose INFO modules failed. They are left out as move targets. */
+  private unreadableEmptyPrimaries(
+    connectionId: string,
+    nodeIds: readonly string[],
+  ): Promise<string[]> {
+    if (nodeIds.length === 0 || !this.clusterDiscovery || !this.dialsDataNodes(connectionId)) {
+      return Promise.resolve([]);
+    }
+    return unreadableAmong(nodeIds, (nodeId) =>
+      this.readShard(
+        connectionId,
+        nodeId,
+        'reading INFO modules on the shard timed out',
+        (client) => client.info('modules'),
+      ),
+    );
   }
 
   private rebalanceShards(
@@ -12744,8 +12816,15 @@ export class AnomalyService
         nodes.map((node) => ({ id: node.id, master: node.masterId ?? '-' })),
       ),
     });
-    const failure = recheckFailure(approved, nodes) ?? (excluded ? 'policy_excludes' : undefined);
+    let failure = recheckFailure(approved, nodes) ?? (excluded ? 'policy_excludes' : undefined);
     const source = nodes.find((node) => node.id === plan.sourceShardId);
+    if (
+      !failure &&
+      source &&
+      (await this.moveTargetsUnreadableEmpty(connectionId, approved, nodes))
+    ) {
+      failure = 'policy_excludes';
+    }
     if (failure || !source) {
       this.hotShardRebalance.get(connectionId)?.delete(signature);
       this.refusedRebalancePlans.set(plan, 'plan_outdated');

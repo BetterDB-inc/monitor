@@ -19,7 +19,8 @@ export const MigrationCancelPayloadSchema = z.object({
 });
 
 export const ConfigSetPayloadSchema = z.object({
-  hazardId: z.string(),
+  source: z.enum(['hazard', 'drift']).default('hazard'),
+  hazardId: z.string().optional(),
   parameter: z.string().min(1),
   target: z.string(),
   persist: z.boolean(),
@@ -30,6 +31,7 @@ export const ConfigSetPayloadSchema = z.object({
       current: z.string().nullable(),
     }),
   ),
+  agreeing: z.array(z.object({ nodeId: z.string().min(1), address: z.string() })).optional(),
   targets: z.record(z.string(), z.string()).optional(),
 });
 

@@ -37,6 +37,11 @@ const hazard = (status: ConfigHazardFinding['status']): ConfigHazardFinding => (
 
 type Script = (args: readonly string[], nodeId: string) => NodeCommandCall;
 
+const noStorage = () => ({
+  listActions: jest.fn().mockResolvedValue({ items: [], nextCursor: null }),
+  listActionIgnores: jest.fn().mockResolvedValue([]),
+});
+
 function setup(
   options: {
     values?: Record<string, string>;
@@ -84,6 +89,7 @@ function setup(
     cluster,
     hazards: { getHazards: jest.fn().mockResolvedValue(options.hazards ?? [hazard('hazard')]) },
     support,
+    storage: noStorage(),
     fixes: [FIX],
     now: () => 5,
   });
@@ -191,6 +197,7 @@ describe('ConfigSetKind', () => {
         cluster: setup().cluster,
         hazards: { getHazards: jest.fn().mockRejectedValue(new Error('down')) },
         support: { shared: jest.fn(), clusterEnabled: jest.fn(), flag: jest.fn() },
+        storage: noStorage(),
         fixes: [FIX],
       });
       expect((await failing.validate(action))[0].kind).toBe('unknown');
@@ -348,7 +355,8 @@ describe('ConfigSetKind', () => {
         script: (args, nodeId) => {
           if (args[1] !== 'GET') return { status: 'replied', reply: 'OK' };
           gets[nodeId] = (gets[nodeId] ?? 0) + 1;
-          return gets[nodeId] === 1
+          // The read and the check before the set answer; the read back does not.
+          return gets[nodeId] <= 2
             ? { status: 'replied', reply: [args[2], 'no'] }
             : { status: 'not_sent', message: 'timed out' };
         },

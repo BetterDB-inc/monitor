@@ -8,12 +8,14 @@ import { OUTCOME_SOURCES, type OutcomeSource } from './outcome-source';
 import { PlacementOutcomeSource } from './sources/placement-outcome.source';
 import { CacheProposalOutcomeSource } from './sources/cache-proposal-outcome.source';
 import { BulkDeleteOutcomeSource } from './sources/bulk-delete-outcome.source';
+import { ActionOutcomeSource } from './sources/action-outcome.source';
 import { ScaleRecommendationOutcomeSource } from './sources/scale-recommendation-outcome.source';
 
 const SOURCE_CLASSES = [
   PlacementOutcomeSource,
   CacheProposalOutcomeSource,
   BulkDeleteOutcomeSource,
+  ActionOutcomeSource,
   ScaleRecommendationOutcomeSource,
 ];
 

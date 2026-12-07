@@ -93,6 +93,10 @@ describe('autoDropReason', () => {
       'an unchecked MIGRATESLOTS',
       { reason: 'command_unavailable', detail: 'Could not be checked.', unread: true },
     ],
+    [
+      'unread modules',
+      { reason: 'module_unsupported', detail: 'Modules could not be read.', unread: true },
+    ],
   ] as const)('keeps Auto on a transient blocker: %s', (_name, issue) => {
     expect(autoDropReason(input({ issues: [issue] }))).toBeNull();
   });
@@ -100,6 +104,7 @@ describe('autoDropReason', () => {
   it.each([
     ['server_version', 'A primary runs Valkey 8.1.'],
     ['command_unavailable', 'CLUSTER MIGRATESLOTS is renamed.'],
+    ['module_unsupported', 'A primary loads ldap.'],
     ['memory_storage', 'Memory.'],
     ['not_cluster', 'Not a cluster.'],
     ['per_node_connections', 'Per node.'],

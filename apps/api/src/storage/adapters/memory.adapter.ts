@@ -192,6 +192,7 @@ import type {
   PlacementStepState,
   PlacementStepRead,
   Action,
+  ActionIgnore,
   ActionListParams,
   ActionMode,
   ActionPage,
@@ -2407,6 +2408,26 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     return pruned;
   }
 
+  private actionIgnores = new Map<string, ActionIgnore>();
+
+  async listActionIgnores(connectionId: string, kind?: string): Promise<ActionIgnore[]> {
+    return [...this.actionIgnores.values()]
+      .filter((each) => each.connectionId === connectionId && (!kind || each.kind === kind))
+      .map((each) => ({ ...each }))
+      .sort((a, b) => a.createdAt - b.createdAt || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  }
+
+  async addActionIgnore(ignore: ActionIgnore): Promise<boolean> {
+    const id = `${ignore.connectionId}\u0000${ignore.kind}\u0000${ignore.key}`;
+    if (this.actionIgnores.has(id)) return false;
+    this.actionIgnores.set(id, { ...ignore });
+    return true;
+  }
+
+  async removeActionIgnore(connectionId: string, kind: string, key: string): Promise<boolean> {
+    return this.actionIgnores.delete(`${connectionId}\u0000${kind}\u0000${key}`);
+  }
+
   private kvCacheSnapshots: KvCacheFootprintSnapshot[] = [];
   private kvCacheSamples: KvCacheEngineSample[] = [];
   private kvCacheEngines = new Map<string, StoredKvCacheEngine>();
@@ -3115,6 +3136,9 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     }
     for (const key of this.actionModes.keys()) {
       if (key.startsWith(`${id}\u0000`)) this.actionModes.delete(key);
+    }
+    for (const key of this.actionIgnores.keys()) {
+      if (key.startsWith(`${id}\u0000`)) this.actionIgnores.delete(key);
     }
   }
 

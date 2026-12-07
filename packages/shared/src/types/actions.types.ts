@@ -117,13 +117,30 @@ export interface MigrationCancelPayload {
   slotRanges: [number, number][];
 }
 
+export type ConfigSetSource = 'hazard' | 'drift';
+
 export interface ConfigSetPayload {
-  hazardId: string;
+  source: ConfigSetSource;
+  hazardId?: string;
   parameter: string;
   target: string;
   persist: boolean;
   nodes: { nodeId: string; address: string; current: string | null }[];
+  // For a drift fix: the nodes that held the target when it was proposed.
+  agreeing?: { nodeId: string; address: string }[];
   targets?: Record<string, string>;
+}
+
+export interface ActionIgnore {
+  connectionId: string;
+  kind: NativeActionKind;
+  key: string;
+  createdAt: number;
+  createdBy: string | null;
+}
+
+export interface ActionIgnoreView extends ActionIgnore {
+  label: string;
 }
 
 export type ActionPayload = MigrationCancelPayload | ConfigSetPayload;
@@ -158,6 +175,10 @@ export interface Action {
 export interface ActionView extends Action {
   gate: ActionGateResult | null;
   revertible: boolean;
+  // What "stop proposing this" would switch off, or null when the kind offers no such choice.
+  ignoreKey: string | null;
+  // How the ignore is shown, naming every name it covers.
+  ignoreLabel: string | null;
 }
 
 export type ActionPatch = Partial<Omit<Action, 'id' | 'connectionId' | 'kind' | 'findingKey'>> & {

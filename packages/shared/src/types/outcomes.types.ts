@@ -2,12 +2,14 @@ export type OutcomeSourceKind =
   | 'placement'
   | 'cache_proposal'
   | 'bulk_delete'
+  | 'action'
   | 'scale_recommendation';
 
 export const OUTCOME_SOURCE_KINDS: readonly OutcomeSourceKind[] = [
   'placement',
   'cache_proposal',
   'bulk_delete',
+  'action',
   'scale_recommendation',
 ];
 
@@ -17,6 +19,8 @@ export type OutcomeActionKind =
   | 'cache_tool_ttl_adjust'
   | 'cache_invalidate'
   | 'bulk_delete'
+  | 'config_change'
+  | 'migration_cancel'
   | 'scale_out'
   | 'scale_in';
 
@@ -26,6 +30,8 @@ export const OUTCOME_ACTION_KINDS: readonly OutcomeActionKind[] = [
   'cache_tool_ttl_adjust',
   'cache_invalidate',
   'bulk_delete',
+  'config_change',
+  'migration_cancel',
   'scale_out',
   'scale_in',
 ];

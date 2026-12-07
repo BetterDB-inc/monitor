@@ -26,6 +26,11 @@ describe('outcome display', () => {
     expect(OUTCOME_SOURCE_LABELS[source]).toBeTruthy();
   });
 
+  it('names the changes the actions inbox makes', () => {
+    expect(OUTCOME_KIND_LABELS.config_change).toBe('Config change');
+    expect(OUTCOME_KIND_LABELS.migration_cancel).toBe('Migration cancel');
+  });
+
   it('formats ratios, rates and key counts', () => {
     expect(formatOutcomeValue(2.456, 'x median')).toBe('2.46x');
     expect(formatOutcomeValue(0.1234, 'rate')).toBe('12.3%');
