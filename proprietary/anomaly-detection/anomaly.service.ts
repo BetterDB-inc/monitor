@@ -160,7 +160,7 @@ import {
   managedPlacementProvider,
   type PlacementPrimaryRead,
 } from '../placement/placement-support';
-import { readPlacementPrimaryFacts } from '../placement/placement-primaries';
+import { readPlacementPrimaryFacts, unreadableAmong } from '../placement/placement-primaries';
 import type { PlacementGateIncident, PlacementGateSignal } from '../placement/placement-gate';
 import type { PlacementIncidentsRead } from '../placement/placement-facts';
 import {
@@ -7382,16 +7382,29 @@ export class AnomalyService
       else this.holdRebalanceOnTopology(connectionId, timestamp, sample, findings, nodes);
       return;
     }
-    const policy: RebalancePolicy = {
-      ...stored,
-      excludedShardIds: excludedPrimaryIds(stored.excludedShardIds, nodes),
-    };
     const eventIds = this.hotShardEventIds.get(connectionId);
     const known = this.hotShardRebalance.get(connectionId);
     const unhealthy = this.unhealthySlotOwners(sample, nodes).map(
       (node) => `${node.id}:${clusterNodeState(node.flags)}`,
     );
     const shards = this.rebalanceShards(sample, nodes, findings);
+    const byNode = new Map(nodes.map((node) => [node.id, node]));
+    const leftOut = await this.unreadableEmptyPrimaries(
+      connectionId,
+      shards
+        .filter((shard) => {
+          if (shard.slotCount !== 0 || shard.state !== 'healthy') return false;
+          const node = byNode.get(shard.shardId);
+          return !!node && node.flags.includes('master') && node.slots.length === 0;
+        })
+        .map((shard) => shard.shardId),
+    );
+    const excluded = excludedPrimaryIds(stored.excludedShardIds, nodes);
+    const added = leftOut.filter((id) => !excluded.includes(id));
+    const policy: RebalancePolicy = {
+      ...stored,
+      excludedShardIds: added.length === 0 ? excluded : [...excluded, ...added],
+    };
     const ownership = [
       ...shards.map((shard) => `${shard.shardId}:${shard.slotCount}`),
       ...unhealthy,
@@ -8101,6 +8114,24 @@ export class AnomalyService
       );
       return 'unknown';
     }
+  }
+
+  /** Empty primaries whose INFO modules failed. They are left out as move targets. */
+  private unreadableEmptyPrimaries(
+    connectionId: string,
+    nodeIds: readonly string[],
+  ): Promise<string[]> {
+    if (nodeIds.length === 0 || !this.clusterDiscovery || !this.dialsDataNodes(connectionId)) {
+      return Promise.resolve([]);
+    }
+    return unreadableAmong(nodeIds, (nodeId) =>
+      this.readShard(
+        connectionId,
+        nodeId,
+        'reading INFO modules on the shard timed out',
+        (client) => client.info('modules'),
+      ),
+    );
   }
 
   private rebalanceShards(

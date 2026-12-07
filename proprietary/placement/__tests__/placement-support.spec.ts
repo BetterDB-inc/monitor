@@ -364,6 +364,23 @@ describe('judgePlacementSupport', () => {
     expect(judgePlacementSupport(facts()).issues).toEqual([]);
   });
 
+  it('does not block the cluster when an empty primary could not be read', () => {
+    const f = facts({
+      primaries: [
+        { address: 'a:1', server: valkey9, migrateSlotsCommand: true, modulesBlockingMigration: [] },
+        {
+          address: 'b:2',
+          server: null,
+          migrateSlotsCommand: null,
+          ownsNoSlots: true,
+          modulesUnreadable: true,
+        },
+      ],
+    });
+    expect(judgePlacementSupport(f).issues).toEqual([]);
+    expect(blockedBy(f).approve).toBeNull();
+  });
+
   it('marks module_unsupported unread when the modules of a primary could not be read', () => {
     const verdict = judgePlacementSupport(
       facts({

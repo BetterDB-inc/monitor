@@ -1845,13 +1845,16 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     const refused = this.moduleRefused.get(seedId);
     if (!refused) return null;
     if (!primaries || primaries.length === 0) return refused.module;
-    // Drop the refusal only when every primary reports no blocking module.
-    // A read that still names one, or that failed on any primary, keeps it.
-    const clean = primaries.every(
-      (primary) =>
-        Array.isArray(primary.modulesBlockingMigration) &&
-        primary.modulesBlockingMigration.length === 0,
-    );
+    // Drop the refusal only when every checked primary reports no blocking
+    // module. A read that still names one, or that failed on a primary that
+    // owns slots, keeps it. A primary that owns no slots and could not be
+    // read is left out as a target and does not keep it, so a refusal stored
+    // with no topology can still clear.
+    const clean = primaries.every((primary) => {
+      const modules = primary.modulesBlockingMigration;
+      if (modules == null) return primary.modulesUnreadable === true;
+      return modules.length === 0;
+    });
     if (clean) {
       this.moduleRefused.delete(seedId);
       return null;

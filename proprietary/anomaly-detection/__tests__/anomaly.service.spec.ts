@@ -4267,6 +4267,49 @@ describe('AnomalyService', () => {
         expect(rebalance()).toMatchObject({ kind: 'no_plan', reason: 'settling' });
       });
 
+      it('leaves an empty primary out when its modules cannot be read, and takes it once they can', async () => {
+        spreadLoad();
+        let fail = false;
+        const client = {
+          info: jest.fn(async (...args: string[]) => {
+            if (args[0] === 'modules') {
+              if (fail) throw new Error('timed out');
+              return '# Modules\r\n';
+            }
+            return (
+              '# Memory\r\nused_memory:1\r\nmaxmemory:0\r\n' +
+              '# Keyspace\r\ndb0:keys=1,expires=0,avg_ttl=0\r\n' +
+              '# Server\r\nredis_version:7.2.4\r\nvalkey_version:9.0.1\r\n'
+            );
+          }),
+          call: jest.fn(async () => {
+            throw new Error('unused');
+          }),
+        };
+        (service as any).clusterDiscovery = {
+          getNodeConnection: jest.fn(async () => client),
+          evictNodeClient: jest.fn(),
+          retainAddressConnections: jest.fn().mockResolvedValue(undefined),
+          releaseConnection: jest.fn().mockResolvedValue(undefined),
+          keepPingClients: jest.fn(),
+        };
+        (ctx.client.getClusterNodes as jest.Mock).mockResolvedValue([
+          ...clusterNodes(),
+          { ...clusterNodes()[1], id: 'd0000000', address: '10.0.0.4:6379@16379' },
+        ]);
+
+        await step(HOT, 6);
+        expect(targets()[0]).toBe('d0000000');
+
+        fail = true;
+        await step(HOT);
+        expect(targets()).not.toContain('d0000000');
+
+        fail = false;
+        await step(HOT);
+        expect(targets()[0]).toBe('d0000000');
+      });
+
       it('counts replicas and takes an empty primary as a target', async () => {
         spreadLoad();
         const nodes = [

@@ -18,6 +18,10 @@ export interface PlacementPrimaryFacts {
   server: ShardServer | null;
   migrateSlotsCommand: boolean | null;
   modulesBlockingMigration?: string[] | null;
+  // A primary that owns no slots and whose INFO modules failed. It is left
+  // out as a move target. It does not block the cluster and does not keep a
+  // module refusal.
+  modulesUnreadable?: boolean;
   // A healthy primary that owns no slots. It can still be a move target, so
   // its modules are checked. Its server and CLUSTER MIGRATESLOTS are not:
   // those are read on the primaries that own slots.
@@ -211,7 +215,11 @@ function moduleIssue(
       detail: `CLUSTER MIGRATESLOTS was refused because the module ${refused} does not support atomic slot migration.`,
     };
   }
-  const unread = (primaries ?? []).filter((primary) => primary.modulesBlockingMigration === null);
+  // A failed read on a primary that owns no slots is modulesUnreadable, not
+  // null: that primary is left out as a target and is not an unread reason.
+  const unread = (primaries ?? []).filter(
+    (primary) => primary.modulesBlockingMigration === null && primary.modulesUnreadable !== true,
+  );
   if (unread.length === 0) return null;
   return {
     reason: 'module_unsupported',
