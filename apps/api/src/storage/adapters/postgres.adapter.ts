@@ -61,6 +61,7 @@ import {
 import {
   LOAD_SAMPLE_ADDED_COLUMNS,
   LOAD_SAMPLE_COLUMNS,
+  LOAD_SAMPLE_COMMIT_XID,
   LOAD_SAMPLE_STORED_AT,
   RECOMMENDATION_COLUMNS,
   SCALE_RECOMMENDATION_ADDED_COLUMNS,
@@ -3111,6 +3112,9 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         ([column, type]) =>
           `ALTER TABLE cluster_node_load_samples ADD COLUMN IF NOT EXISTS ${column} ${type};`,
       ).join('\n      ')}
+      CREATE INDEX IF NOT EXISTS idx_cluster_node_load_samples_unstamped
+        ON cluster_node_load_samples(cluster_id, timestamp)
+        WHERE commit_xid IS NULL;
     `);
   }
 
@@ -4950,10 +4954,10 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       const batch = samples.slice(start, start + LOAD_SAMPLE_INSERT_BATCH);
       const placeholders = batch.map(
         (_, row) =>
-          `(${LOAD_SAMPLE_COLUMNS.map((__, column) => `$${row * columns + column + 1}`).join(', ')}, ${LOAD_SAMPLE_STORED_AT.postgres})`,
+          `(${LOAD_SAMPLE_COLUMNS.map((__, column) => `$${row * columns + column + 1}`).join(', ')}, ${LOAD_SAMPLE_STORED_AT.postgres}, ${LOAD_SAMPLE_COMMIT_XID.postgres})`,
       );
       await this.pool.query(
-        `INSERT INTO cluster_node_load_samples (${LOAD_SAMPLE_COLUMNS.join(', ')}, stored_at)
+        `INSERT INTO cluster_node_load_samples (${LOAD_SAMPLE_COLUMNS.join(', ')}, stored_at, commit_xid)
          VALUES ${placeholders.join(', ')}
          ON CONFLICT DO NOTHING`,
         batch.flatMap(loadSampleParams),
@@ -4980,9 +4984,27 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     query: ClusterNodeLoadSampleQuery & { storedAfter: number },
   ): Promise<{ latestStoredAt: number; earliestTimestamp: number | null }> {
     if (!this.pool) throw new Error('Database not initialized');
+    // The cursor is the oldest transaction still in progress, not the newest insert
+    // clock. A row that commits later has an id at or beyond that cursor even when its
+    // clock is older, so the next read still finds its hour. Rows stored before
+    // commit_xid existed are stamped once they have been reported.
     const result = await this.pool.query(
-      `SELECT MIN(CASE WHEN stored_at > $4 THEN timestamp END) AS earliest,
-              MAX(stored_at) AS latest
+      `WITH stamped AS (
+         UPDATE cluster_node_load_samples
+         SET commit_xid = 0
+         WHERE cluster_id = $1 AND timestamp >= $2 AND timestamp <= $3 AND commit_xid IS NULL
+         RETURNING 1
+       ),
+       horizon AS (
+         SELECT (pg_snapshot_xmin(pg_current_snapshot())::text)::bigint AS xmin
+       )
+       SELECT MIN(CASE
+                WHEN commit_xid IS NULL
+                  OR (commit_xid >= $4 AND commit_xid < (SELECT xmin FROM horizon))
+                THEN timestamp
+              END) AS earliest,
+              (SELECT xmin FROM horizon) AS latest,
+              (SELECT count(*) FROM stamped) AS stamped
        FROM cluster_node_load_samples
        WHERE cluster_id = $1 AND timestamp >= $2 AND timestamp <= $3`,
       [query.clusterId, query.from, query.to, query.storedAfter],

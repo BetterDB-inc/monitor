@@ -330,12 +330,14 @@ function memoryRead(
 }
 
 // With the pinned-slot share stored on each minute, take away that minute's pinned CPU
-// for each primary over the line. The current snapshot is not applied to earlier
-// minutes: a slot that becomes hot late must not erase CPU those minutes did not spend
-// on it. When the CPU rule no longer holds, one key or hash tag explains the load.
-// When the CPU rule no longer holds without the pinned slots, but the primaries that
-// were not adjusted meet it on their own, the load is not one key: the recommendation
-// stands, and the hot slots are reported next to it.
+// for each primary over the line that still has pinned slots now. The current snapshot
+// is not applied to earlier minutes: a slot that becomes hot late must not erase CPU
+// those minutes did not spend on it. A primary with no pinned slots now is left as it
+// is, so the result does not name it with an empty slot list. When the CPU rule no
+// longer holds, one key or hash tag explains the load. When it no longer holds without
+// the pinned slots, but the primaries that were not adjusted meet it on their own, the
+// load is not one key: the recommendation stands, and the hot slots are reported next
+// to it.
 function keyLevelOf(
   ticks: readonly Tick[],
   settings: ScaleRecommendationSettings,
@@ -348,7 +350,15 @@ function keyLevelOf(
   const adjust = (row: ClusterNodeLoadSample): number => {
     const busy = row.cpuBusy as number;
     const share = row.pinnedSlotShare ?? null;
-    if (busy < thresholds.avg || share === null || share <= 0 || row.slotCpuUsecPerSec === null) {
+    const slots = slotStats.pinned.get(row.nodeId)?.slots;
+    if (
+      busy < thresholds.avg ||
+      share === null ||
+      share <= 0 ||
+      row.slotCpuUsecPerSec === null ||
+      slots === undefined ||
+      slots.length === 0
+    ) {
       return busy;
     }
     adjusted.add(row.nodeId);

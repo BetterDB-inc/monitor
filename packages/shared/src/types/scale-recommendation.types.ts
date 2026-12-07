@@ -432,10 +432,12 @@ export interface ScaleRecommendation {
   // The highest target announced; a raised target is announced only above it.
   highestTarget: number;
   // For scale out, the highest count of slot-owning primaries seen while open. A count
-  // above it is a shard added. For scale in, the lowest count seen. A count below it is
-  // a shard removed. A primary drained and refilled, or briefly added and then gone, is
-  // not that change.
+  // above it is a shard added. For scale in, the lowest count a removal must fall
+  // below. A higher count raises it after that count has lasted an hour, so a primary
+  // that appears and leaves within the hour is not a shard removed.
   highestShards: number;
+  // When the current shard count was first seen. Null on a record stored before it.
+  countSince?: number | null;
   closedAt: number | null;
   currentShards: number;
   targetShards: number;

@@ -1,10 +1,13 @@
 import type { ClusterNodeLoadSample, ScaleEvaluation, ScaleRecommendation } from '@betterdb/shared';
 import { DEFAULT_SCALE_RECOMMENDATION_SETTINGS } from '@betterdb/shared';
 import type { StoragePort } from '../../../common/interfaces/storage-port.interface';
+import { randomUUID } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { Client, Pool } from 'pg';
 import { adapters } from './anomaly-storage-adapters';
+import { PostgresAdapter } from '../postgres.adapter';
 import { SqliteAdapter } from '../sqlite.adapter';
 import { loadBetterSqlite3 } from '../better-sqlite3-driver';
 
@@ -90,6 +93,7 @@ const recommendation = (over: Partial<ScaleRecommendation> = {}): ScaleRecommend
   revision: 0,
   highestTarget: 5,
   highestShards: 3,
+  countSince: null,
   closedAt: null,
   currentShards: 3,
   targetShards: 5,
@@ -162,6 +166,29 @@ describe.each(adapters)('%s scaling recommendation storage', (_name, make) => {
       limit: 2,
     });
     expect(newest.map((row) => row.timestamp)).toEqual([120_000, 120_000]);
+  });
+
+  it('reports a sample committed into an older minute after the cursor moved', async () => {
+    await storage.saveClusterNodeLoadSamples([sample({ timestamp: 180_000 })]);
+    const range = { clusterId: 'seed-a', from: 0, to: 200_000 };
+    const first = await storage.clusterNodeLoadWatermark({ ...range, storedAfter: 0 });
+    expect(first.earliestTimestamp).toBe(180_000);
+    expect(first.latestStoredAt).toBeGreaterThan(0);
+    const consumed = await storage.clusterNodeLoadWatermark({
+      ...range,
+      storedAfter: first.latestStoredAt,
+    });
+    expect(consumed.earliestTimestamp).toBeNull();
+    // SQLite's insert clock is a millisecond. A second write in the same millisecond
+    // would not sort after the cursor.
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    await storage.saveClusterNodeLoadSamples([sample({ timestamp: 60_000, nodeId: 'n2' })]);
+    const late = await storage.clusterNodeLoadWatermark({
+      ...range,
+      storedAfter: first.latestStoredAt,
+    });
+    expect(late.earliestTimestamp).toBe(60_000);
+    expect(late.latestStoredAt).toBeGreaterThanOrEqual(first.latestStoredAt);
   });
 
   it('sums each tick for the memory forecast', async () => {
@@ -682,6 +709,7 @@ describe('SqliteAdapter scaling recommendation upgrade', () => {
           'highest_shards',
           'cleared_reason',
           'cleared_blockers',
+          'count_since',
         ]),
       );
       expect(await storage.createScaleRecommendation(recommendation())).not.toBeNull();
@@ -729,4 +757,63 @@ describe('SqliteAdapter scaling recommendation upgrade', () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+const postgresEnabled = adapters.some(([name]) => name === 'PostgresAdapter');
+
+(postgresEnabled ? describe : describe.skip)('PostgresAdapter load-sample commit order', () => {
+  const dsn =
+    process.env.ANOMALY_STORAGE_POSTGRES_TEST_DSN ??
+    'postgres://betterdb:devpassword@localhost:5433/betterdb';
+
+  it('includes a row that commits after a newer one, though its transaction started first', async () => {
+    const schema = `scale_wm_${randomUUID().replace(/-/g, '')}`;
+    const storage = new PostgresAdapter({ connectionString: dsn, schema });
+    const held = new Client({ connectionString: dsn });
+    const pool = new Pool({ connectionString: dsn });
+    try {
+      await storage.initialize();
+      await held.connect();
+      await held.query(`SET search_path TO ${schema}, public`);
+      await held.query('BEGIN');
+      const inserted = await held.query(
+        `INSERT INTO cluster_node_load_samples (
+           cluster_id, node_id, shard_id, address, timestamp, primary_count,
+           cpu_source, used_memory, maxmemory, maxmemory_policy,
+           ops_per_sec, connected_clients, io_threads_active, slot_count, commit_xid
+         ) VALUES (
+           'seed-a', 'late', 's1', '10.0.0.9:6379', 60000, 1,
+           'main_thread', 10, 100, 'noeviction', 1, 1, 0, 8192, (pg_current_xact_id()::text)::bigint
+         ) RETURNING commit_xid`,
+      );
+      const heldXid = Number(inserted.rows[0].commit_xid);
+      await storage.saveClusterNodeLoadSamples([sample({ timestamp: 180_000, nodeId: 'newer' })]);
+      const during = await storage.clusterNodeLoadWatermark({
+        clusterId: 'seed-a',
+        from: 0,
+        to: 200_000,
+        storedAfter: 0,
+      });
+      // The open transaction is still in progress, so the cursor cannot pass it.
+      expect(during.latestStoredAt).toBeLessThanOrEqual(heldXid);
+      expect(during.earliestTimestamp).not.toBe(60_000);
+      await held.query('COMMIT');
+      const after = await storage.clusterNodeLoadWatermark({
+        clusterId: 'seed-a',
+        from: 0,
+        to: 200_000,
+        storedAfter: during.latestStoredAt,
+      });
+      expect(after.earliestTimestamp).toBe(60_000);
+    } finally {
+      await held.query('ROLLBACK').catch(() => undefined);
+      await held.end().catch(() => undefined);
+      await storage.close().catch(() => undefined);
+      try {
+        await pool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+      } finally {
+        await pool.end();
+      }
+    }
+  }, 60_000);
 });

@@ -546,8 +546,8 @@ export interface ClusterNodeLoadSampleQuery {
   limit?: number;
 }
 
-// latestStoredAt is the newest insert clock in the range. earliestTimestamp is the
-// oldest sample stored after storedAfter, so a cached hour can be read again.
+// latestStoredAt is the cursor for the next read. earliestTimestamp is the oldest
+// sample committed after that cursor, so a cached hour can be read again.
 export interface ClusterNodeLoadWatermark {
   latestStoredAt: number;
   earliestTimestamp: number | null;
@@ -926,8 +926,11 @@ export interface StoragePort {
   saveClusterNodeLoadSamples(samples: ClusterNodeLoadSample[]): Promise<void>;
   // Ascending by timestamp. The limit keeps the newest rows.
   getClusterNodeLoadSamples(query: ClusterNodeLoadSampleQuery): Promise<ClusterNodeLoadSample[]>;
-  // The insert clock of samples in the range, and the earliest sample stored after
-  // storedAfter. Rows written before that clock existed have no insert time.
+  // A cursor over samples in the range, and the earliest sample committed after it.
+  // On Postgres the cursor is the oldest transaction still in progress, so a row that
+  // commits later stays at or beyond it. On SQLite and memory it is the insert clock,
+  // which moves only once the write is visible. Rows from before the cursor existed
+  // have none.
   clusterNodeLoadWatermark(
     query: ClusterNodeLoadSampleQuery & { storedAfter: number },
   ): Promise<ClusterNodeLoadWatermark>;

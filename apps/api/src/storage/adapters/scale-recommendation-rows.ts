@@ -35,6 +35,7 @@ export const SCALE_RECOMMENDATION_DDL = `
     pinned_slot_share DOUBLE PRECISION,
     used_memory_known INTEGER,
     stored_at BIGINT,
+    commit_xid BIGINT,
     PRIMARY KEY (cluster_id, timestamp, node_id)
   );
   CREATE INDEX IF NOT EXISTS idx_cluster_node_load_samples_ts
@@ -65,6 +66,7 @@ export const SCALE_RECOMMENDATION_DDL = `
     revision INTEGER NOT NULL,
     highest_target INTEGER NOT NULL,
     highest_shards INTEGER NOT NULL,
+    count_since BIGINT,
     pending_verdict INTEGER NOT NULL,
     closed_at BIGINT,
     acted_on_at BIGINT,
@@ -94,24 +96,39 @@ export const SCALE_RECOMMENDATION_ADDED_COLUMNS: ReadonlyArray<[string, string]>
   // Added with scale in. A database created from the scale-out release has neither.
   ['cleared_reason', 'TEXT'],
   ['cleared_blockers', 'TEXT'],
+  // When the current shard count was first seen, so a scale-in baseline can rise
+  // after a higher count has lasted an hour.
+  ['count_since', 'BIGINT'],
 ];
 
 // Columns a database created before this encoding lacks. used_memory_known is 1 when
 // the writer stored an unread used_memory as -1, so a zero in that row is a real empty
-// primary. stored_at is the database clock at insert, so a sample committed into an
-// hour that was already cached can be found again. pinned_slot_share is that minute's
-// own hot-slot share.
+// primary. stored_at is the database clock at insert. commit_xid is the inserting
+// transaction on Postgres. The watermark reads that id only up to the oldest
+// transaction still in progress, so a row that commits later is still found even when
+// its insert clock is older. pinned_slot_share is that minute's own hot-slot share.
 export const LOAD_SAMPLE_ADDED_COLUMNS: ReadonlyArray<[string, string]> = [
   ['pinned_slot_share', 'DOUBLE PRECISION'],
   ['used_memory_known', 'INTEGER'],
   ['stored_at', 'BIGINT'],
+  ['commit_xid', 'BIGINT'],
 ];
 
 // One clock for every monitor that writes the same database. The app clock is not used:
-// two monitors do not agree on it.
+// two monitors do not agree on it. Postgres does not use it as the watermark: the
+// clock is the statement start, and a transaction that commits later can hold an
+// earlier clock.
 export const LOAD_SAMPLE_STORED_AT = {
   postgres: `(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint`,
   sqlite: `CAST((julianday('now') - 2440587.5) * 86400000.0 AS INTEGER)`,
+} as const;
+
+// Postgres records the inserting transaction. SQLite has one writer at a time, so the
+// insert clock is already the commit order and this column stays empty.
+export const LOAD_SAMPLE_COMMIT_XID = {
+  // xid8 has no cast to bigint. Its text is the same 64-bit id txid_current() returns.
+  postgres: '(pg_current_xact_id()::text)::bigint',
+  sqlite: 'NULL',
 } as const;
 
 export const SCALE_RECOMMENDATION_INDEX_DDL = `
@@ -227,6 +244,7 @@ export const RECOMMENDATION_COLUMNS = [
   'revision',
   'highest_target',
   'highest_shards',
+  'count_since',
   'pending_verdict',
   'closed_at',
   'acted_on_at',
@@ -256,6 +274,7 @@ export function recommendationParams(record: ScaleRecommendation): unknown[] {
     record.revision,
     record.highestTarget,
     record.highestShards,
+    record.countSince ?? null,
     // Kept as a column so pruning can spare a record whose verdict is still pending.
     record.actedOn?.verdict === 'pending' ? 1 : 0,
     record.closedAt,
@@ -294,6 +313,7 @@ export function recommendationFromRow(row: Record<string, unknown>): ScaleRecomm
     revision: Number(row.revision),
     highestTarget: Number(row.highest_target),
     highestShards: Number(row.highest_shards),
+    countSince: numberOrNull(row.count_since),
     closedAt: numberOrNull(row.closed_at),
     currentShards: Number(row.current_shards),
     targetShards: Number(row.target_shards),

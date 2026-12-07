@@ -586,8 +586,10 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     const cachedHours = (cached?.hours ?? []).filter((hour) => hour.from >= from);
     let through = Math.max(cached?.through ?? from, from);
     // A sample can be committed into an hour that was already summarized, including one
-    // older than the last hour. The insert clock finds those hours. The last complete
-    // hour is always read again. A cold cache reads the full window.
+    // older than the last hour. The storage cursor finds those hours. On Postgres the
+    // cursor stays behind any transaction that has not committed, so a late commit is
+    // still past it when its insert clock is older. The last complete hour is always
+    // read again. A cold cache reads the full window.
     const watermark = await this.storage.clusterNodeLoadWatermark({
       clusterId,
       from,

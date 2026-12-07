@@ -129,6 +129,7 @@ function opened(
     revision: 0,
     highestTarget: target,
     highestShards: evaluation.currentShards,
+    countSince: now,
     closedAt: null,
     currentShards: evaluation.currentShards,
     targetShards: target,
@@ -286,10 +287,31 @@ function shardCountStep(
   // An observation taken before the record was last written, by another monitor or a
   // later tick, is older than the shard count the record holds.
   const readable = evaluation.state !== 'not_supported' && shards > 0 && now >= record.updatedAt;
+  // A record stored before countSince starts the hour on this tick, so an increase
+  // already in place is not treated as settled immediately.
+  if (readable && record.direction === 'in' && record.countSince == null) {
+    record.countSince = now;
+    changed = true;
+  }
+  // A higher count raises the scale-in baseline once it has lasted an hour. Until then
+  // a primary that appears and leaves is not a shard removed. After that, removing a
+  // shard from the new count is.
+  if (
+    readable &&
+    record.direction === 'in' &&
+    shards > record.highestShards &&
+    shards === record.currentShards &&
+    record.countSince != null &&
+    now - record.countSince >= SCALE_SETTLE_MS
+  ) {
+    record.highestShards = shards;
+    record.updatedAt = now;
+    changed = true;
+  }
   // Acted on only past the extreme count seen while open. For scale out that is the
   // highest count, so a primary drained to no slots and refilled on a replacement node
-  // is not a shard added. For scale in it is the lowest, so a primary that appears
-  // briefly and then leaves is not a shard removed.
+  // is not a shard added. For scale in it is the baseline above, so a primary that
+  // appears and leaves within the hour is not a shard removed.
   if (readable && further(record.direction, shards, record.highestShards)) {
     const before = record.highestShards;
     record.status = 'acted_on';
@@ -323,8 +345,10 @@ function shardCountStep(
     record.currentShards = shards;
     // The count the record holds is this observation's. An older one must not replace it.
     record.updatedAt = now;
-    // Scale in removes one shard at a time, from whatever the count is now.
+    // Scale in removes one shard at a time, from whatever the count is now. The hour
+    // a higher count must last starts over with the new count.
     if (record.direction === 'in') {
+      record.countSince = now;
       record.targetShards = shards - 1;
       record.uncappedTarget = shards - 1;
     }

@@ -175,6 +175,20 @@ describe('evaluateScale', () => {
     expect(result.notes).not.toContain('hot_key_present');
   });
 
+  it('keeps the CPU recommendation when the hot primary has no pinned slot now', () => {
+    const result = withSlotStats(
+      window(120, (node) =>
+        node === 0
+          ? { cpuBusy: 0.85, slotCpuUsecPerSec: 850_000, pinnedSlotShare: 0.5 }
+          : { cpuBusy: 0.45, slotCpuUsecPerSec: 450_000 },
+      ),
+      new Map([['n1', { share: 0.5, slots: [7] }]]),
+    );
+    expect(result.keyLevel).toBeNull();
+    expect(result.hotKeys).toBeNull();
+    expect(result.state).toBe('recommended');
+  });
+
   it('does not treat a hot slot recorded only on the latest minute as the cause of the window', () => {
     const result = withSlotStats(
       window(120, (node, minute) => ({

@@ -84,6 +84,7 @@ import {
 import {
   LOAD_SAMPLE_ADDED_COLUMNS,
   LOAD_SAMPLE_COLUMNS,
+  LOAD_SAMPLE_COMMIT_XID,
   LOAD_SAMPLE_STORED_AT,
   RECOMMENDATION_COLUMNS,
   SCALE_RECOMMENDATION_ADDED_COLUMNS,
@@ -5045,8 +5046,8 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (!this.db) throw new Error('Database not initialized');
     if (samples.length === 0) return;
     const stmt = this.db.prepare(
-      `INSERT INTO cluster_node_load_samples (${LOAD_SAMPLE_COLUMNS.join(', ')}, stored_at)
-       VALUES (${LOAD_SAMPLE_COLUMNS.map(() => '?').join(', ')}, ${LOAD_SAMPLE_STORED_AT.sqlite})
+      `INSERT INTO cluster_node_load_samples (${LOAD_SAMPLE_COLUMNS.join(', ')}, stored_at, commit_xid)
+       VALUES (${LOAD_SAMPLE_COLUMNS.map(() => '?').join(', ')}, ${LOAD_SAMPLE_STORED_AT.sqlite}, ${LOAD_SAMPLE_COMMIT_XID.sqlite})
        ON CONFLICT DO NOTHING`,
     );
     this.db.transaction((rows: ClusterNodeLoadSample[]) => {

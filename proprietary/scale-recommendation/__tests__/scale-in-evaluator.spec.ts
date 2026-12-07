@@ -18,6 +18,7 @@ import {
 } from '../scale-in-evaluator';
 import {
   advanceScaleRecommendation,
+  SCALE_SETTLE_MS,
   followActedOn,
   judgeActedOn,
   snoozeScaleRecommendation,
@@ -845,6 +846,109 @@ describe('the lifetime of a scale-in recommendation', () => {
       before: { cpuAvg: 0.3 },
     });
     expect(step.events.map((event) => event.kind)).toEqual(['acted_on']);
+  });
+
+  it('moves the baseline up after a higher count lasts an hour, so the removal back is acted on', () => {
+    const blocked = {
+      scaleIn: scaleIn({ recommended: false, blockers: ['recent_scale_out'], targetShards: 5 }),
+    };
+    const grown = advanceScaleRecommendation({
+      now: NOW + MINUTE,
+      evaluation: at(NOW + MINUTE, { currentShards: 6, ...blocked }),
+      open: opened(),
+      hold: false,
+      newId,
+    });
+    expect(grown.updated).toMatchObject({
+      status: 'open',
+      currentShards: 6,
+      targetShards: 5,
+      highestShards: 5,
+    });
+    const tooSoon = advanceScaleRecommendation({
+      now: NOW + MINUTE + SCALE_SETTLE_MS - 1,
+      evaluation: at(NOW + MINUTE + SCALE_SETTLE_MS - 1, { currentShards: 6, ...blocked }),
+      open: grown.updated as ScaleRecommendation,
+      hold: false,
+      newId,
+    });
+    expect(tooSoon.updated).toMatchObject({ status: 'open', highestShards: 5, currentShards: 6 });
+    const settled = advanceScaleRecommendation({
+      now: NOW + MINUTE + SCALE_SETTLE_MS,
+      evaluation: at(NOW + MINUTE + SCALE_SETTLE_MS, { currentShards: 6, ...blocked }),
+      open: tooSoon.updated as ScaleRecommendation,
+      hold: false,
+      newId,
+    });
+    expect(settled.events).toEqual([]);
+    expect(settled.updated).toMatchObject({
+      status: 'open',
+      highestShards: 6,
+      currentShards: 6,
+      targetShards: 5,
+    });
+    const removed = advanceScaleRecommendation({
+      now: NOW + MINUTE + SCALE_SETTLE_MS + MINUTE,
+      evaluation: at(NOW + MINUTE + SCALE_SETTLE_MS + MINUTE, { currentShards: 5, ...blocked }),
+      open: settled.updated as ScaleRecommendation,
+      hold: false,
+      newId,
+    });
+    expect(removed.updated?.status).toBe('acted_on');
+    expect(removed.updated?.actedOn).toMatchObject({ shardsBefore: 6, shardsAfter: 5 });
+    expect(removed.events.map((event) => event.kind)).toEqual(['acted_on']);
+  });
+
+  it('does not treat a primary that leaves within the hour as a shard removed', () => {
+    const blocked = {
+      scaleIn: scaleIn({ recommended: false, blockers: ['recent_scale_out'], targetShards: 5 }),
+    };
+    const grown = advanceScaleRecommendation({
+      now: NOW + MINUTE,
+      evaluation: at(NOW + MINUTE, { currentShards: 6, ...blocked }),
+      open: opened(),
+      hold: false,
+      newId,
+    }).updated as ScaleRecommendation;
+    const back = advanceScaleRecommendation({
+      now: NOW + 2 * MINUTE,
+      evaluation: at(NOW + 2 * MINUTE, { currentShards: 5, ...blocked }),
+      open: grown,
+      hold: false,
+      newId,
+    });
+    expect(back.events).toEqual([]);
+    expect(back.updated).toMatchObject({
+      status: 'open',
+      currentShards: 5,
+      highestShards: 5,
+      targetShards: 4,
+    });
+  });
+
+  it('does not treat an increase already stored as settled on the first tick', () => {
+    const record = opened();
+    record.currentShards = 6;
+    record.highestShards = 5;
+    record.targetShards = 5;
+    record.countSince = null;
+    record.updatedAt = NOW;
+    const step = advanceScaleRecommendation({
+      now: NOW + SCALE_SETTLE_MS,
+      evaluation: at(NOW + SCALE_SETTLE_MS, {
+        currentShards: 6,
+        scaleIn: scaleIn({ recommended: false, blockers: ['recent_scale_out'], targetShards: 5 }),
+      }),
+      open: record,
+      hold: false,
+      newId,
+    });
+    expect(step.events).toEqual([]);
+    expect(step.updated).toMatchObject({
+      status: 'open',
+      highestShards: 5,
+      countSince: NOW + SCALE_SETTLE_MS,
+    });
   });
 
   it('is not acted on when the shard count goes up, and keeps one shard fewer than now', () => {
