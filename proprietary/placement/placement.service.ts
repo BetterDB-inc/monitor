@@ -1847,12 +1847,13 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     if (!primaries || primaries.length === 0) return refused.module;
     // Drop the refusal only when every checked primary reports no blocking
     // module. A read that still names one, or that failed on a primary that
-    // owns slots, keeps it. A primary that owns no slots and could not be
-    // read is left out as a target and does not keep it, so a refusal stored
-    // with no topology can still clear.
+    // owns slots, keeps it. A primary that owns no slots does not: one whose
+    // modules could not be read is left out as a target, and one that is down
+    // was not read at all. Either way a refusal stored with no topology can
+    // still clear.
     const clean = primaries.every((primary) => {
       const modules = primary.modulesBlockingMigration;
-      if (modules == null) return primary.modulesUnreadable === true;
+      if (modules == null) return primary.ownsNoSlots === true;
       return modules.length === 0;
     });
     if (clean) {

@@ -7384,6 +7384,19 @@ export class AnomalyService
     }
     const eventIds = this.hotShardEventIds.get(connectionId);
     const known = this.hotShardRebalance.get(connectionId);
+    // Which shards are tracked has to be known before the module reads. Those
+    // reads change the ownership a kept plan is compared against, and a
+    // balanced sample has no plan to compare, so the reads are skipped then.
+    // A primary that does not answer holds the check for the command timeout.
+    let migrationsChecked = false;
+    const tracked: Array<{ signature: string; shardId: string }> = [];
+    for (const finding of findings) {
+      const signature = hotShardSignature(finding.shardId);
+      const raising = this.isHotShardAboutToRaise(connectionId, sample.timestamp, finding);
+      if (!eventIds?.has(signature) && !raising) continue;
+      if (raising) migrationsChecked = true;
+      tracked.push({ signature, shardId: finding.shardId });
+    }
     const unhealthy = this.unhealthySlotOwners(sample, nodes).map(
       (node) => `${node.id}:${clusterNodeState(node.flags)}`,
     );
@@ -7391,13 +7404,15 @@ export class AnomalyService
     const byNode = new Map(nodes.map((node) => [node.id, node]));
     const leftOut = await this.unreadableEmptyPrimaries(
       connectionId,
-      shards
-        .filter((shard) => {
-          if (shard.slotCount !== 0 || shard.state !== 'healthy') return false;
-          const node = byNode.get(shard.shardId);
-          return !!node && node.flags.includes('master') && node.slots.length === 0;
-        })
-        .map((shard) => shard.shardId),
+      tracked.length === 0
+        ? []
+        : shards
+            .filter((shard) => {
+              if (shard.slotCount !== 0 || shard.state !== 'healthy') return false;
+              const node = byNode.get(shard.shardId);
+              return !!node && node.flags.includes('master') && node.slots.length === 0;
+            })
+            .map((shard) => shard.shardId),
     );
     const excluded = excludedPrimaryIds(stored.excludedShardIds, nodes);
     const added = leftOut.filter((id) => !excluded.includes(id));
@@ -7426,14 +7441,7 @@ export class AnomalyService
     >();
     const due: Array<{ signature: string; shardId: string }> = [];
     const topologyBlocker = this.rebalanceTopologyBlocker(sample, nodes);
-    let migrationsChecked = false;
-    const tracked: Array<{ signature: string; shardId: string }> = [];
-    for (const finding of findings) {
-      const signature = hotShardSignature(finding.shardId);
-      const raising = this.isHotShardAboutToRaise(connectionId, sample.timestamp, finding);
-      if (!eventIds?.has(signature) && !raising) continue;
-      if (raising) migrationsChecked = true;
-      tracked.push({ signature, shardId: finding.shardId });
+    for (const { signature } of tracked) {
       const last = known?.get(signature);
       if (
         !topologyBlocker &&

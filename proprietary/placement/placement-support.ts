@@ -22,9 +22,10 @@ export interface PlacementPrimaryFacts {
   // out as a move target. It does not block the cluster and does not keep a
   // module refusal.
   modulesUnreadable?: boolean;
-  // A healthy primary that owns no slots. It can still be a move target, so
-  // its modules are checked. Its server and CLUSTER MIGRATESLOTS are not:
-  // those are read on the primaries that own slots.
+  // A primary that owns no slots, healthy or down. A healthy one can be a move
+  // target, so its modules are checked. A down one is not read. Neither keeps
+  // a module refusal. Server and CLUSTER MIGRATESLOTS are read only on the
+  // primaries that own slots.
   ownsNoSlots?: boolean;
 }
 
