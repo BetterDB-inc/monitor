@@ -863,7 +863,25 @@ interface PlacementIncidentMemory {
   readAt: number;
   scope: string[];
   counted: CountedPlacementIncident[];
+  firings: PlacementGateSignal[];
+  // Set once every level firing back to the day has been seen. Later reads
+  // keep those openings and look for rows saved since levelScannedTo, until a
+  // capped scan opens a hole.
+  levelCoveredFrom: number | null;
+  // App time of the last read that saw every save through the day. The next
+  // read asks for rows inserted after this, with a little slack.
+  levelScannedTo: number | null;
 }
+
+// sustainMinutes cannot be set longer than a day. A firing has to stay
+// visible for that long, including after it recovers and after the incident
+// list has stopped carrying it.
+const PLACEMENT_LEVEL_REMEMBER_MS = 24 * 60 * 60_000;
+// Slack on the save-time cursor. A resolved save can stay queued for a day
+// (OUTBOX_CLOSE_MAX_AGE_MS), so the cursor is when the row was inserted, not
+// its timestamp. This only covers clock skew between the monitor and storage
+// and a page that was still being written.
+const PLACEMENT_LEVEL_LATE_MS = 5 * 60_000;
 
 type PlacementUnresolvedEvent = (StoredAnomalyEvent | AnomalyEvent) & { connectionId: string };
 
@@ -7795,10 +7813,59 @@ export class AnomalyService
       kept && raised
         ? { from: Math.min(kept.from, raised.from), to: Math.max(kept.to, raised.to) }
         : (kept ?? raised);
+    const dayAgo = now - PLACEMENT_LEVEL_REMEMBER_MS;
+    // The incident scan may start only an hour back, and a scan that hits the
+    // event cap keeps only its newest events. Openings in the part it did not
+    // keep still decide the quiet window, for up to a day, including ones that
+    // recovered. Once that day has been read, a later read keeps the openings.
+    // Another monitor can insert a recovered firing after that, and the firing's
+    // own time can already be outside the hour the next scan reads. The later
+    // read asks for rows saved since the last one, across the whole day. A
+    // capped scan is a hole, and so is a late-save read that stops early: the
+    // day stays uncovered until that read finishes.
+    const timelineFrom = scan.cutAt ?? from;
+    // The timeline keeps an incident only when it lasts until `from`. A scan
+    // cut older than that drops what it did load in between, so the firing
+    // read continues to `from`. A newer cut still stops the read there.
+    const gapEnd = Math.max(from, timelineFrom);
+    const cappedHole = scan.cutAt !== null && scan.cutAt > from;
+    const previousTo = earlier?.levelScannedTo ?? null;
+    const previouslyCovered =
+      !cappedHole &&
+      earlier?.levelCoveredFrom != null &&
+      earlier.levelCoveredFrom <= dayAgo &&
+      previousTo !== null;
+    const loadFrom = dayAgo;
+    const savedAfter =
+      previouslyCovered && previousTo !== null
+        ? previousTo - PLACEMENT_LEVEL_LATE_MS
+        : undefined;
+    const gapCut: IncidentScanCut = { cutAt: null };
+    const gap =
+      loadFrom < gapEnd
+        ? await this.loadIncidentEvents(connectionId, loadFrom, gapEnd, gapCut, savedAfter)
+        : [];
+    const scannedFrom = gapCut.cutAt ?? (loadFrom < gapEnd ? loadFrom : gapEnd);
+    const levelCoveredFrom =
+      gapCut.cutAt !== null
+        ? gapCut.cutAt
+        : scannedFrom <= dayAgo || previouslyCovered
+          ? dayAgo
+          : scannedFrom;
+    const firings = this.placementLevelFirings(
+      incidents,
+      [...gap, ...this.cachedIncidentEvents(connectionId, dayAgo, gapEnd)],
+      earlier?.firings ?? [],
+      dayAgo,
+    );
     return {
       incidents: {
         incidents: [...counted.map((each) => each.incident), ...loose],
         historyFrom: historyGap?.to ?? null,
+        firings,
+        // Absent once the day is covered. A newer value is the oldest moment
+        // the read actually saw, and the gate must not settle past it.
+        ...(levelCoveredFrom > dayAgo ? { levelCoveredFrom } : {}),
       },
       memory: {
         since: counted.length > 0 ? Math.min(...counted.map((each) => each.startedAt)) : null,
@@ -7806,8 +7873,60 @@ export class AnomalyService
         readAt: now,
         scope,
         counted,
+        firings,
+        levelCoveredFrom: levelCoveredFrom <= dayAgo ? dayAgo : null,
+        levelScannedTo: levelCoveredFrom <= dayAgo ? now : null,
       },
     };
+  }
+
+  // Events still in memory. The storage read of a later pass only asks for
+  // rows saved since the last one, so a firing that has not been saved yet is
+  // in here.
+  private cachedIncidentEvents(
+    connectionId: string,
+    loadFrom: number,
+    endTime: number,
+  ): AnomalyEvent[] {
+    const scope = this.scopeFilter(connectionId);
+    const members = new Set(scope.connectionIds);
+    return [...this.recentAnomalies, ...this.persistenceOutbox.unsavedAnomalies()].filter(
+      (event) =>
+        event.timestamp >= loadFrom &&
+        event.timestamp <= endTime &&
+        (event.scopeId === scope.id ||
+          (event.connectionId !== undefined && members.has(event.connectionId))),
+    );
+  }
+
+  private placementLevelFirings(
+    incidents: readonly IncidentTimeline[],
+    events: readonly AnomalyEvent[],
+    remembered: readonly PlacementGateSignal[],
+    since: number,
+  ): PlacementGateSignal[] {
+    const latest = new Map<string, PlacementGateSignal>();
+    const note = (signal: PlacementGateSignal) => {
+      if (typeof signal.openedAt !== 'number' || signal.openedAt < since) return;
+      const key = `${signal.nodeId ?? ''}\0${signal.address ?? ''}\0${signal.metricType}`;
+      const prev = latest.get(key);
+      if (!prev || signal.openedAt >= prev.openedAt) latest.set(key, signal);
+    };
+    for (const signal of remembered) note(signal);
+    for (const incident of incidents) {
+      for (const entry of incident.entries) note(this.placementSignalOf(entry));
+    }
+    for (const event of events) {
+      const connectionId = event.connectionId;
+      if (!connectionId || typeof event.timestamp !== 'number') continue;
+      note(this.placementSignalOf({ ...event, connectionId }));
+    }
+    return [...latest.values()].sort((a, b) => {
+      const metric = a.metricType.localeCompare(b.metricType);
+      if (metric !== 0) return metric;
+      const node = (a.nodeId ?? a.address ?? '').localeCompare(b.nodeId ?? b.address ?? '');
+      return node !== 0 ? node : a.openedAt - b.openedAt;
+    });
   }
 
   private countedPlacementIncident(incident: IncidentTimeline): CountedPlacementIncident {
@@ -12515,9 +12634,16 @@ export class AnomalyService
     loadFrom: number,
     endTime: number | undefined,
     strict: IncidentReadMode = false,
+    savedAfter?: number,
   ): Promise<AnomalyEvent[]> {
     const scope = connectionId ? this.scopeFilter(connectionId) : undefined;
-    const stored = await this.storedAnomaliesInRange(scope, loadFrom, endTime, strict);
+    const stored = await this.storedAnomaliesInRange(
+      scope,
+      loadFrom,
+      endTime,
+      strict,
+      savedAfter,
+    );
     const members = new Set(scope?.connectionIds);
     const cached = [...this.recentAnomalies, ...this.persistenceOutbox.unsavedAnomalies()].filter(
       (e) =>
@@ -12574,6 +12700,7 @@ export class AnomalyService
     startTime: number,
     endTime: number | undefined,
     strict: IncidentReadMode = false,
+    savedAfter?: number,
   ): Promise<AnomalyEvent[]> {
     const events: AnomalyEvent[] = [];
     let after: AnomalyEventCursor | undefined;
@@ -12584,6 +12711,7 @@ export class AnomalyService
         scope,
         limit: INCIDENT_HISTORY_PAGE_SIZE,
         after,
+        ...(savedAfter !== undefined ? { savedAfter } : {}),
       });
       events.push(...page.map((s) => this.storedToAnomalyEvent(s)));
       if (page.length < INCIDENT_HISTORY_PAGE_SIZE) return events;

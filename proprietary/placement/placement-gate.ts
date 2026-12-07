@@ -114,6 +114,13 @@ export interface PlacementGateFacts {
   quarantinedShardIds: string[];
   churnSlots: { cooldown: number; noReturn: number } | null;
   actionMoves: PlacementGateMove[];
+  // Latest opening of each level metric on each node, including one that has
+  // recovered and one whose incident the blocking list no longer carries.
+  // Kept for a day, the longest sustainMinutes.
+  levelFirings: PlacementGateSignal[];
+  // Set when the firings were read from a scan that stopped short of the day.
+  // A level is not quiet until the read covers the whole sustain window.
+  levelCoveredFrom?: number;
   unreadable: string[];
 }
 
@@ -141,6 +148,21 @@ const REPLICA_EVENTS: Record<string, PlacementBlockerKind> = {
 const SOURCE_SYMPTOMS = new Set(['command_p99', 'load_saturation', 'cpu_utilization']);
 
 const MOVE_TRAFFIC = new Set(['ops_per_sec', 'input_kbps', 'output_kbps']);
+
+// The load a hot shard carries. On the source they never block while its
+// trigger fires, however early they opened: they are the load the move is for.
+const SOURCE_LOAD = new Set([...MOVE_TRAFFIC, 'connections', 'cpu_utilization', 'load_saturation']);
+
+// Levels whose detectors judge against a baseline taken when they fired. A
+// lasting step never returns to it, so a signal of these that has not fired
+// again on its node for sustainMinutes is a new level, not an ongoing event.
+const LEVEL_METRICS = new Set([
+  ...MOVE_TRAFFIC,
+  'connections',
+  'cpu_utilization',
+  'memory_used',
+  'fragmentation_ratio',
+]);
 const INCIDENT_IGNORED = new Set([
   'cluster_state',
   'hot_shard',
@@ -273,6 +295,30 @@ export function placementGate(
     facts.sourceTriggerFiredAt !== null &&
     signal.openedAt >= facts.sourceTriggerFiredAt;
 
+  const hotLoad = (scope: PlacementBlockerScope, signal: PlacementGateSignal) =>
+    scope === 'source' && SOURCE_LOAD.has(signal.metricType) && facts.sourceTriggerFiredAt !== null;
+
+  const lastFired = new Map<string, number>();
+  const noteFiring = (signal: PlacementGateSignal) => {
+    if (signal.nodeId === null || !LEVEL_METRICS.has(signal.metricType)) return;
+    const key = `${signal.nodeId}\u0000${signal.metricType}`;
+    lastFired.set(key, Math.max(lastFired.get(key) ?? signal.openedAt, signal.openedAt));
+  };
+  for (const incident of incidents) {
+    for (const signal of incident.signals) noteFiring(signal);
+  }
+  // A recovered firing is not a blocking signal. It still says when the
+  // metric last opened, so a quiet window is not counted from an older entry.
+  for (const signal of facts.levelFirings) noteFiring(signal);
+  const settled = (signal: PlacementGateSignal) => {
+    const quietFrom = now - settings.sustainMinutes * 60_000;
+    // A capped scan can keep an older opening and drop a later one. The level
+    // is not quiet until the read covers the whole window.
+    if (facts.levelCoveredFrom != null && facts.levelCoveredFrom > quietFrom) return false;
+    const last = lastFired.get(`${signal.nodeId}\u0000${signal.metricType}`);
+    return last !== undefined && last <= quietFrom;
+  };
+
   const moveCaused = (signal: PlacementGateSignal) =>
     MOVE_TRAFFIC.has(signal.metricType) &&
     facts.actionMoves.some(
@@ -356,15 +402,16 @@ export function placementGate(
         );
       }
       for (const incident of incidents) {
+        const failover = incident.patterns.includes('node_failover');
         const signals = incident.signals.filter(
           (signal) =>
             signal.nodeId === node.id &&
             !INCIDENT_IGNORED.has(signal.metricType) &&
             !exempt(scope, signal) &&
-            (incident.patterns.includes('node_failover') || !moveCaused(signal)),
+            (failover || (!moveCaused(signal) && !hotLoad(scope, signal) && !settled(signal))),
         );
         if (signals.length === 0) continue;
-        if (incident.patterns.includes('node_failover')) {
+        if (failover) {
           raise('failover', scope, `A failover incident involves ${node.address}.`, node.id);
         }
         raise('incident', scope, `An open incident involves ${node.address}.`, node.id);

@@ -2081,6 +2081,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       CREATE INDEX IF NOT EXISTS idx_anomaly_events_correlation ON anomaly_events(correlation_id);
       CREATE INDEX IF NOT EXISTS idx_anomaly_events_unresolved ON anomaly_events(resolved, timestamp DESC) WHERE NOT resolved;
       CREATE INDEX IF NOT EXISTS idx_anomaly_events_connection_id ON anomaly_events(connection_id);
+      CREATE INDEX IF NOT EXISTS idx_anomaly_events_created_at ON anomaly_events(created_at);
 
       -- Bulk-Delete Audit Table (one row per execute run of the SCANDEL-style tool)
       CREATE TABLE IF NOT EXISTS bulk_delete_audits (
@@ -3270,6 +3271,10 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (options.endTime) {
       conditions.push(`timestamp <= $${paramIndex++}`);
       params.push(options.endTime);
+    }
+    if (options.savedAfter !== undefined) {
+      conditions.push(`created_at >= to_timestamp($${paramIndex++} / 1000.0)`);
+      params.push(options.savedAfter);
     }
     if (options.severity) {
       conditions.push(`severity = $${paramIndex++}`);

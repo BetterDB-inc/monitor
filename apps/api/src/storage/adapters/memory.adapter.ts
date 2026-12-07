@@ -245,6 +245,8 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
   /** Keyed by `${connectionId}:${bucketStart}`. */
   private clientAnalyticsRollups: Map<string, ClientAnalyticsRollup> = new Map();
   private anomalyEvents = new Map<string, StoredAnomalyEvent>();
+  /** When each anomaly row was first inserted. A rewrite keeps the original. */
+  private anomalySavedAt = new Map<string, number>();
   private bulkDeleteAudits: StoredBulkDeleteAudit[] = [];
   private correlatedGroups: StoredCorrelatedGroup[] = [];
   private incidentBoundaries: StoredIncidentBoundary[] = [];
@@ -792,6 +794,7 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     const existing = this.anomalyEvents.get(event.id);
     if (!existing) {
       this.anomalyEvents.set(event.id, event);
+      this.anomalySavedAt.set(event.id, Date.now());
       return;
     }
     this.anomalyEvents.set(event.id, {
@@ -859,6 +862,13 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       filtered = filtered.filter((e) => e.connectionId === options.connectionId);
     if (options.startTime) filtered = filtered.filter((e) => e.timestamp >= options.startTime!);
     if (options.endTime) filtered = filtered.filter((e) => e.timestamp <= options.endTime!);
+    if (options.savedAfter !== undefined) {
+      const savedAfter = options.savedAfter;
+      filtered = filtered.filter((e) => {
+        const savedAt = this.anomalySavedAt.get(e.id);
+        return savedAt === undefined || savedAt >= savedAfter;
+      });
+    }
     if (options.severity) filtered = filtered.filter((e) => e.severity === options.severity);
     if (options.metricType) filtered = filtered.filter((e) => e.metricType === options.metricType);
     if (options.resolved !== undefined)
@@ -943,7 +953,10 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     const before = this.anomalyEvents.size;
     for (const event of this.anomalyEvents.values()) {
       if (event.timestamp >= cutoffTimestamp) continue;
-      if (!connectionId || event.connectionId === connectionId) this.anomalyEvents.delete(event.id);
+      if (!connectionId || event.connectionId === connectionId) {
+        this.anomalyEvents.delete(event.id);
+        this.anomalySavedAt.delete(event.id);
+      }
     }
     return before - this.anomalyEvents.size;
   }
