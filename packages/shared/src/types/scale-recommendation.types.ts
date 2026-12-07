@@ -299,7 +299,13 @@ export interface ScaleInRead {
   cpu: ScaleInMeasure;
   memory: ScaleInMeasure;
   // The cluster average at the busiest hour, spread over one shard fewer.
-  projection: { cpuAvgAfter: number | null; memoryAvgAfter: number | null } | null;
+  // The busiest primary is its highest hourly value, spread the same way.
+  projection: {
+    cpuAvgAfter: number | null;
+    memoryAvgAfter: number | null;
+    cpuMaxAfter: number | null;
+    memoryMaxAfter: number | null;
+  } | null;
   memoryFit: ScaleInMemoryFit | null;
   // The last time the shard count grew, and fell, within the 14 days.
   lastIncreaseAt: number | null;

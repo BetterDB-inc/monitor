@@ -248,7 +248,7 @@ function ScaleInEvidence({ read, targetPercent }: { read: ScaleInRead; targetPer
         ))}
       </ul>
       {projection && (
-        <p>{`With one shard fewer, the cluster average at the busiest hour would be about ${percent(projection.cpuAvgAfter)} CPU and ${percent(projection.memoryAvgAfter)} memory. It must stay under the ${targetPercent}% target.`}</p>
+        <p>{`With one shard fewer, the cluster average at the busiest hour would be about ${percent(projection.cpuAvgAfter)} CPU and ${percent(projection.memoryAvgAfter)} memory, and the busiest primary about ${percent(projection.cpuMaxAfter)} CPU and ${percent(projection.memoryMaxAfter)} memory. The average must stay under the ${targetPercent}% target, and neither may reach the scale-out lines.`}</p>
       )}
       {fit && (
         <p>{`Memory check, tightest primary ${fit.address}: it holds ${formatBytes(fit.usedMemory)}. The other primaries have ${formatBytes(fit.freeOnRest)} free; ${SCALE_IN_MEMORY_HEADROOM} times its data is ${formatBytes(fit.needed)}.`}</p>

@@ -429,6 +429,16 @@ describe('evaluateScaleIn', () => {
     expect(result.blockers).toContain('memory_fit');
   });
 
+  it("does not offer a removal that this cluster's scale-out lines would undo", () => {
+    // Average 35% and busiest primary 58%: over 4 shards, 44% and 72.5%.
+    const load = { hours: hours(() => ({ cpuAvg: 0.35, cpuMax: 0.58 })) };
+    const low = { ...settings, cpuAvgPercent: 55, cpuMaxPercent: 55, cpuMaxAvgFloorPercent: 30 };
+    const blocked = evaluateScaleIn(input(load), evaluation(), low);
+    expect(blocked.blockers).toEqual(['projection']);
+    expect(blocked.projection?.cpuMaxAfter).toBeCloseTo(0.725, 10);
+    expect(evaluateScaleIn(input(load), evaluation(), settings).blockers).toEqual([]);
+  });
+
   it('needs the data of each primary to fit on the rest with 1.5 times headroom', () => {
     const primaries = (used: number) => [
       primary(0, { usedMemory: used, maxmemory: 10_000 }),

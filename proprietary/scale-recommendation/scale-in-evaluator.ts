@@ -310,8 +310,25 @@ export function evaluateScaleIn(
     value === undefined || shards <= 1 ? null : (value * shards) / (shards - 1);
   const projection =
     shards > 1
-      ? { cpuAvgAfter: after(cpu.busiestHour?.avg), memoryAvgAfter: after(memory.busiestHour?.avg) }
+      ? {
+          cpuAvgAfter: after(cpu.busiestHour?.avg),
+          memoryAvgAfter: after(memory.busiestHour?.avg),
+          cpuMaxAfter: after(cpu.peakMax ?? undefined),
+          memoryMaxAfter: after(memory.peakMax ?? undefined),
+        }
       : null;
+  // The load after the change must not meet the cluster's own scale-out line, or scale
+  // out would undo the removal: the average line, or the busiest-primary line with the
+  // average at its floor.
+  const meetsScaleOut = (
+    avg: number | null,
+    max: number | null,
+    avgLine: number,
+    maxLine: number,
+    floor: number,
+  ) =>
+    avg !== null &&
+    (avg >= avgLine / 100 || (max !== null && max >= maxLine / 100 && avg >= floor / 100));
   const memoryFit = memoryFitOf(evaluation);
   // Like in-memory storage, a retention window under 14 days never keeps enough history.
   const tooShort = input.memoryStorage || input.retentionDays !== null;
@@ -343,7 +360,21 @@ export function evaluateScaleIn(
   if (
     projection &&
     ((projection.cpuAvgAfter !== null && projection.cpuAvgAfter >= target) ||
-      (projection.memoryAvgAfter !== null && projection.memoryAvgAfter >= target))
+      (projection.memoryAvgAfter !== null && projection.memoryAvgAfter >= target) ||
+      meetsScaleOut(
+        projection.cpuAvgAfter,
+        projection.cpuMaxAfter,
+        settings.cpuAvgPercent,
+        settings.cpuMaxPercent,
+        settings.cpuMaxAvgFloorPercent,
+      ) ||
+      meetsScaleOut(
+        projection.memoryAvgAfter,
+        projection.memoryMaxAfter,
+        settings.memoryAvgPercent,
+        settings.memoryMaxPercent,
+        settings.memoryMaxAvgFloorPercent,
+      ))
   ) {
     blockers.push('projection');
   }

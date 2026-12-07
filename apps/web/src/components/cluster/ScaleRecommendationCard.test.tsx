@@ -292,7 +292,7 @@ describe('ScaleRecommendationCard', () => {
       busiestHour: { from: Date.UTC(2026, 11, 9, 14), avg: 0.31, max: 0.33 },
       peakMax: 0.33,
     },
-    projection: { cpuAvgAfter: 0.425, memoryAvgAfter: 0.3875 },
+    projection: { cpuAvgAfter: 0.425, memoryAvgAfter: 0.3875, cpuMaxAfter: 0.525, memoryMaxAfter: 0.4125 },
     memoryFit: {
       nodeId: 'n1',
       address: '10.0.0.1:6379',
@@ -346,7 +346,7 @@ describe('ScaleRecommendationCard', () => {
     expect(days).toHaveTextContent('average 34%, busiest primary 40%');
     expect(
       within(card).getByText(
-        'With one shard fewer, the cluster average at the busiest hour would be about 43% CPU and 39% memory. It must stay under the 50% target.',
+        'With one shard fewer, the cluster average at the busiest hour would be about 43% CPU and 39% memory, and the busiest primary about 53% CPU and 41% memory. The average must stay under the 50% target, and neither may reach the scale-out lines.',
       ),
     ).toBeInTheDocument();
     expect(

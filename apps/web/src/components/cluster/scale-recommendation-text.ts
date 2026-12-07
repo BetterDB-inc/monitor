@@ -169,7 +169,7 @@ export function scaleInBlockerText(
     case 'load':
       return `In at least one hour of the last ${SCALE_IN_HISTORY_DAYS} days, CPU or memory went over ${SCALE_IN_AVG_PERCENT}% on average or ${SCALE_IN_MAX_PERCENT}% on the busiest primary.`;
     case 'projection':
-      return `With one shard fewer, the cluster average at the busiest hour would reach the ${targetPercent}% target.`;
+      return `With one shard fewer, the cluster average at the busiest hour would reach the ${targetPercent}% target, or the load would reach this cluster's scale-out lines.`;
     case 'memory_fit':
       return `The data of at least one primary would not fit on the other primaries with ${SCALE_IN_MEMORY_HEADROOM} times headroom.`;
   }
