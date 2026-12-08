@@ -2305,9 +2305,7 @@ export class PlacementRunner implements SlotMoveFollower {
     const redirects = judgeRedirects({
       sources: [...new Set(done.map((step) => step.sourceNodeId))],
       before: redirectsBeforeOf(action.loadBefore),
-      samples: (this.redirects.get(seedId)?.samples(from, to) ?? []).slice(
-        SHARD_LOAD_SETTLE_SAMPLES,
-      ),
+      samples: this.redirects.get(seedId)?.samples(from, to) ?? [],
       window: { from, to },
     });
     if (!redirects) return verdict;

@@ -25,6 +25,8 @@ export interface RedirectRead {
 
 export interface RedirectSample {
   at: number;
+  /** When the interval each node's rates are averaged over started; it ends at the read. */
+  fromByNode: Record<string, number>;
   movedPerSecond: Record<string, number>;
   commandsPerSecond: Record<string, number>;
 }
@@ -87,6 +89,7 @@ export class NodeRedirectHistory {
     const previous = new Map<string, { at: number; moved: number; commands: number }>();
     const samples: RedirectSample[] = [];
     for (const read of this.reads.filter((each) => each.at >= fromMs && each.at <= toMs)) {
+      const fromByNode: Record<string, number> = {};
       const movedPerSecond: Record<string, number> = {};
       const commandsPerSecond: Record<string, number> = {};
       for (const [node, moved] of Object.entries(read.movedByNode)) {
@@ -98,6 +101,7 @@ export class NodeRedirectHistory {
           const m = perSecond({ at: before.at, n: before.moved }, { at, n: moved });
           const c = perSecond({ at: before.at, n: before.commands }, { at, n: commands });
           if (m !== null && c !== null) {
+            fromByNode[node] = before.at;
             movedPerSecond[node] = m;
             commandsPerSecond[node] = c;
           }
@@ -105,7 +109,7 @@ export class NodeRedirectHistory {
         previous.set(node, { at, moved, commands });
       }
       if (Object.keys(movedPerSecond).length > 0) {
-        samples.push({ at: read.at, movedPerSecond, commandsPerSecond });
+        samples.push({ at: read.at, fromByNode, movedPerSecond, commandsPerSecond });
       }
     }
     return samples;
@@ -145,7 +149,9 @@ export function judgeRedirects(input: {
       Math.max(0, sample.movedPerSecond[nodeId] - (before ?? 0));
     const movedPerSecond = median(reads.map(excess));
     const head = reads.filter((sample) => sample.at < from + third).map(excess);
-    const tail = reads.filter((sample) => sample.at >= to - third).map(excess);
+    // Only intervals inside the last third: one that spans a gap in the reads averages in redirects
+    // from before it.
+    const tail = reads.filter((sample) => sample.fromByNode[nodeId] >= to - third).map(excess);
     const firstThirdPerSecond = head.length > 0 ? median(head) : null;
     const lastThirdPerSecond = tail.length > 0 ? median(tail) : null;
     const commandsPerSecond = median(reads.map((sample) => sample.commandsPerSecond[nodeId] ?? 0));

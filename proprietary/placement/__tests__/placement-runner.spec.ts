@@ -5074,6 +5074,28 @@ describe('PlacementRunner', () => {
         });
       });
 
+      it('marks a constant stale rate over the shortest window, read every 10 seconds', async () => {
+        redirectRates = STALE;
+        await start({ verifyMinutes: 1 });
+        for (let passed = 0; passed <= 2 * MINUTE; passed += 10_000) {
+          now += 10_000;
+          movedCount.src += 5_000;
+          commandCount.src += 200_000;
+          one.observeNodeRedirects('seed', {
+            at: now,
+            movedByNode: { ...movedCount },
+            commandsByNode: { ...commandCount },
+            atByNode: {},
+          });
+          await one.tick();
+        }
+
+        expect((await stored()).verdict).toMatchObject({
+          explanation: 'stale_slot_maps',
+          redirects: [{ nodeId: 'src', sustained: true }],
+        });
+      });
+
       it('adds no key to the verdict when no redirects were read', async () => {
         await start();
 

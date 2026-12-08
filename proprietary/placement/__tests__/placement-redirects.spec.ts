@@ -152,6 +152,7 @@ describe('judgeRedirects', () => {
     for (let at = every; at <= window.to; at += every) {
       samples.push({
         at,
+        fromByNode: { [node]: at - every },
         movedPerSecond: { [node]: moved(at) },
         commandsPerSecond: { [node]: commands },
       });
@@ -239,6 +240,33 @@ describe('judgeRedirects', () => {
     expect(rows![0]).toMatchObject({ movedPerSecond: 500, lastThirdPerSecond, sustained: false });
   });
 
+  it('does not take an interval that started before the last third as a read of it', () => {
+    const history = new NodeRedirectHistory();
+    const add = (at: number, moved: number) =>
+      history.add({
+        at,
+        movedByNode: { a: moved },
+        commandsByNode: { a: (at / SEC) * 1000 },
+        atByNode: {},
+      });
+    for (let at = 0; at <= 6 * MIN; at += 10 * SEC) add(at, (at / SEC) * 500);
+    // The clients refresh at 6:40, and the reads between 6:00 and 10:00 fail.
+    add(10 * MIN, 400 * 500);
+
+    const rows = judgeRedirects({
+      sources: ['a'],
+      before: { a: 0 },
+      samples: history.samples(window.from, window.to),
+      window,
+    });
+
+    expect(rows![0]).toMatchObject({
+      movedPerSecond: 500,
+      lastThirdPerSecond: null,
+      sustained: false,
+    });
+  });
+
   it('needs the redirects to be at least 1% of the requests', () => {
     const rows = judgeRedirects({
       sources: ['a'],
@@ -266,6 +294,7 @@ describe('judgeRedirects', () => {
     const merged = samples.reduce<RedirectSample[]>((all, sample) => {
       const same = all.find((each) => each.at === sample.at);
       if (!same) return [...all, sample];
+      Object.assign(same.fromByNode, sample.fromByNode);
       Object.assign(same.movedPerSecond, sample.movedPerSecond);
       Object.assign(same.commandsPerSecond, sample.commandsPerSecond);
       return all;

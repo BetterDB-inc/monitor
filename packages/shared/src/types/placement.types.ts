@@ -439,7 +439,7 @@ export interface PlacementRedirectNode {
   commandsPerSecond: number;
   /** movedPerSecond / (movedPerSecond + beforePerSecond + commandsPerSecond). */
   shareOfRequests: number;
-  /** null when the node was not read in the last third of the window. */
+  /** null without two reads in a row of the node inside the last third of the window. */
   lastThirdPerSecond: number | null;
   /** Still at least the floor at the end of the window and not falling: the clients did not follow the move. */
   sustained: boolean;
