@@ -267,6 +267,32 @@ describe('judgeRedirects', () => {
     });
   });
 
+  it.each([
+    ['before the window', 1000, false],
+    ['at the start of the window', 0, true],
+  ])('judges a first interval that starts %s', (_, early, sustained) => {
+    const history = new NodeRedirectHistory();
+    const moved = [0, 4500, 9100, 11_400, 13_700, 16_000];
+    [0, 10, 30, 40, 50, 60].forEach((second, index) =>
+      history.add({
+        at: second * SEC,
+        movedByNode: { a: moved[index] },
+        commandsByNode: { a: second * 1000 },
+        atByNode: { a: second * SEC - early },
+      }),
+    );
+    const short = { from: 0, to: MIN };
+
+    const rows = judgeRedirects({
+      sources: ['a'],
+      before: { a: 0 },
+      samples: history.samples(short.from, short.to),
+      window: short,
+    });
+
+    expect(rows![0]).toMatchObject({ lastThirdPerSecond: 230, sustained });
+  });
+
   it('needs the redirects to be at least 1% of the requests', () => {
     const rows = judgeRedirects({
       sources: ['a'],

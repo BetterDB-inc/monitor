@@ -148,9 +148,11 @@ export function judgeRedirects(input: {
     const excess = (sample: RedirectSample) =>
       Math.max(0, sample.movedPerSecond[nodeId] - (before ?? 0));
     const movedPerSecond = median(reads.map(excess));
-    const head = reads.filter((sample) => sample.at < from + third).map(excess);
-    // Only intervals inside the last third: one that spans a gap in the reads averages in redirects
-    // from before it.
+    // Only intervals inside each third: a node is read a little before its batch, and an interval can
+    // span a gap in the reads, so one that starts earlier averages in redirects from before the third.
+    const head = reads
+      .filter((sample) => sample.fromByNode[nodeId] >= from && sample.at < from + third)
+      .map(excess);
     const tail = reads.filter((sample) => sample.fromByNode[nodeId] >= to - third).map(excess);
     const firstThirdPerSecond = head.length > 0 ? median(head) : null;
     const lastThirdPerSecond = tail.length > 0 ? median(tail) : null;
