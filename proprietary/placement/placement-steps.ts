@@ -321,6 +321,17 @@ function stepFromRun(step: PlacementStep, run: RebalanceRun, now: number): Place
   };
 }
 
+/** The source's view of the step's job: the target lists it as an import, with its own phases. */
+export function exportViewOf(step: Pick<PlacementStep, 'job' | 'sourceNodeId'>, report: RunReport) {
+  const jobName = step.job?.jobName;
+  if (jobName === undefined) return undefined;
+  const views = report.jobViews.filter((view) => view.jobName === jobName);
+  return (
+    views.find((view) => view.state === 'migrating') ??
+    views.find((view) => view.state === undefined && view.sourceNodeId === step.sourceNodeId)
+  );
+}
+
 export function followStep(
   step: PlacementStep,
   report: RunReport,
@@ -329,11 +340,9 @@ export function followStep(
 ): PlacementStep {
   if (step.state !== 'running') return step;
   const next = stepFromRun(step, followRun(stepAsRun(step), report, nodes, now), now);
-  const listed = report.jobViews.find(
-    (view) => view.jobName !== undefined && view.jobName === next.job?.jobName,
-  );
+  const exportView = exportViewOf(next, report);
   // A buffer read as empty is kept too: only a buffer never read cannot refute a counter rise.
-  const seen = [step.job?.exportPeakBytes, listed?.remainingReplBytes].filter(
+  const seen = [step.job?.exportPeakBytes, exportView?.remainingReplBytes].filter(
     (bytes) => bytes !== undefined,
   );
   return {
@@ -342,14 +351,16 @@ export function followStep(
       ...exportFieldsOf(step.job),
       ...next.job,
       ...(seen.length > 0 ? { exportPeakBytes: Math.max(...seen) } : {}),
-      ...timedSnapshot(step, next, now),
+      ...timedSnapshot(step, exportView?.phase, next.state, now),
     },
   };
 }
 
-/** A job first seen after a restart already snapshotting or past it: its clock would start late. */
-const missedSnapshotStart = (step: PlacementStep, phase: string | undefined) =>
-  phase !== undefined && !BEFORE_SNAPSHOT.has(phase) && step.job?.snapshotStartedAt === undefined;
+/** What a recovery can say about the snapshot's start: only an earlier phase brackets it. */
+const snapshotStartOf = (phase: string | undefined, now: number) =>
+  phase !== undefined && BEFORE_SNAPSHOT.has(phase)
+    ? { snapshotStartAfter: now }
+    : { snapshotUntimed: true as const };
 
 export function recoverStep(
   step: PlacementStep,
@@ -358,11 +369,20 @@ export function recoverStep(
   now: number,
 ): PlacementStep {
   if (step.state !== 'sending' && step.state !== 'running') return step;
-  if (step.state === 'running' && step.job?.jobName !== undefined) {
-    const phase = report.jobViews.find((view) => view.jobName === step.job?.jobName)?.phase;
-    return phase !== undefined && missedSnapshotStart(step, phase)
-      ? { ...step, job: { ...step.job, snapshotUntimed: true } }
-      : step;
+  if (step.state === 'running') {
+    const clockSettled =
+      step.job?.snapshotUntimed !== undefined || step.job?.snapshotStartedAt !== undefined;
+    const seen = clockSettled
+      ? step
+      : {
+          ...step,
+          job: {
+            ...(step.job ?? { state: 'starting' as const }),
+            ...snapshotStartOf(exportViewOf(step, report)?.phase, now),
+          },
+        };
+    if (step.job?.jobName !== undefined) return seen;
+    step = seen;
   }
   const run = stepAsRun(step);
   const [job] = run.jobs;
@@ -376,8 +396,13 @@ export function recoverStep(
         jobName: listed.jobName,
         state: 'running',
         phase: listed.phase,
-        snapshotUntimed:
-          step.job?.snapshotUntimed ?? (missedSnapshotStart(step, listed.phase) || undefined),
+        ...(step.job?.snapshotStartedAt === undefined && !step.job?.snapshotUntimed
+          ? snapshotStartOf(
+              exportViewOf({ ...step, job: { state: 'running', jobName: listed.jobName } }, report)
+                ?.phase,
+              now,
+            )
+          : {}),
       }),
       startedAt: step.startedAt ?? now,
     };

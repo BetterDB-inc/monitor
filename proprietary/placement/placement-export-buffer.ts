@@ -10,7 +10,7 @@ export const PLACEMENT_EXPORT_RATE_ASSUMED = 32 * MIB;
 export const PLACEMENT_EXPORT_HEADROOM = 0.8;
 /** Timed snapshots the rate is the median of, newest first. */
 export const PLACEMENT_EXPORT_RATE_STEPS = 5;
-/** Snapshots shorter than this are not timed: the 5 s follow cannot time them closely. */
+/** Snapshots shorter than this are not used for the rate: the 5 s follow cannot time them closely. */
 export const PLACEMENT_EXPORT_MIN_SNAPSHOT_MS = 10_000;
 /** How long a step that failed on its export buffer holds moves off the same source. */
 export const PLACEMENT_EXPORT_OVERRUN_HOLD_MS = 24 * 60 * 60_000;
@@ -75,8 +75,8 @@ export interface ExportRate {
 type TimedStep = Pick<PlacementStep, 'bytesEstimated' | 'startedAt' | 'endedAt' | 'job'>;
 
 /**
- * Median rate of the newest timed snapshots. Each is timed from the first follow that saw
- * `snapshotting` to the first that saw it end; ±5 s, which the 10 s minimum keeps small.
+ * Median rate of the newest timed snapshots. Each runs from the last read before the snapshot to the
+ * first read after it, so the 5 s tick can only make the rate low, which makes the gate cautious.
  */
 export function exportRateOf(steps: readonly TimedStep[]): ExportRate {
   const rates = steps
@@ -124,7 +124,9 @@ export function forecastExportBuffer(input: {
   const drain = rate.bytesPerSecond - write;
   const neverDrains = write > 0 && drain <= 0;
   let secondsOverSoft = 0;
-  if (limit.softBytes > 0 && write > 0 && peakBytes >= limit.softBytes) {
+  // Writes faster than the snapshot rate pass any soft limit in the end, whatever this peak.
+  const outgrows = write > rate.bytesPerSecond;
+  if (limit.softBytes > 0 && write > 0 && (outgrows || peakBytes >= limit.softBytes)) {
     const crossesAt = limit.softBytes / write;
     secondsOverSoft = neverDrains
       ? Infinity
@@ -165,8 +167,8 @@ export interface PlacementExportOverrun {
 }
 
 /**
- * Whether the limits were raised since the failure. The stored peak is a 5 s sample the real buffer
- * may have passed, so it can keep a hold but never lift one on unchanged limits.
+ * Whether the limits changed since the failure so that each one clears the buffer the step was seen
+ * to reach. Unchanged limits never lift a hold: the sampled peak may be under the real one.
  */
 export function overrunLifted(
   overrun: PlacementExportOverrun,
@@ -174,25 +176,28 @@ export function overrunLifted(
 ): boolean {
   if (limit === null) return false;
   if (limit.hardBytes === 0 && limit.softBytes === 0) return true;
-  // Limits that could not be read at the failure cannot be seen to have been raised.
-  if (overrun.hardBytes === null && (overrun.softBytes ?? null) === null) return false;
-  // Every limit that was active at the failure must now be disabled or higher.
-  const raised = (now: number, then: number | null | undefined) =>
-    then === null || then === undefined || then === 0 || now === 0 || now > then;
-  const softSecondsOnly =
-    overrun.softSeconds != null &&
-    limit.softSeconds > overrun.softSeconds &&
-    limit.softBytes >= (overrun.softBytes ?? 0);
+  // Failed limits unknown: nothing to compare a change against.
+  if (overrun.hardBytes == null && overrun.softBytes == null) return false;
+  const softSecondsBefore = overrun.softSeconds ?? limit.softSeconds;
   const changed =
-    raised(limit.hardBytes, overrun.hardBytes) &&
-    (raised(limit.softBytes, overrun.softBytes) || softSecondsOnly) &&
-    (limit.hardBytes !== overrun.hardBytes ||
-      limit.softBytes !== overrun.softBytes ||
-      limit.softSeconds !== overrun.softSeconds);
+    limit.hardBytes !== (overrun.hardBytes ?? limit.hardBytes) ||
+    limit.softBytes !== (overrun.softBytes ?? limit.softBytes) ||
+    limit.softSeconds !== softSecondsBefore;
   if (!changed) return false;
-  if (overrun.peakBytes === null) return true;
-  const clears = (bytes: number) =>
-    bytes === 0 || bytes > overrun.peakBytes! / PLACEMENT_EXPORT_HEADROOM;
+  const raised = (now: number, then: number | null | undefined) =>
+    then == null || now === 0 || (then !== 0 && now > then);
+  const lowered = (now: number, then: number | null | undefined) =>
+    !raised(now, then) && now !== then;
+  if (lowered(limit.hardBytes, overrun.hardBytes) || lowered(limit.softBytes, overrun.softBytes)) {
+    return false;
+  }
+  if (limit.softBytes > 0 && limit.softSeconds < softSecondsBefore) return false;
+  const peak = overrun.peakBytes;
+  if (peak === null) {
+    // No evidence to clear: every limit must be raised or disabled.
+    return raised(limit.hardBytes, overrun.hardBytes) && raised(limit.softBytes, overrun.softBytes);
+  }
+  const clears = (bytes: number) => bytes === 0 || bytes > peak / PLACEMENT_EXPORT_HEADROOM;
   return clears(limit.hardBytes) && clears(limit.softBytes);
 }
 
@@ -203,6 +208,8 @@ export interface PlacementExportFacts {
   /** null when CONFIG GET or INFO replication could not be read. */
   limit: ExportBufferLimit | null;
   rate: ExportRate;
+  /** Shard-wide write stream of the source (master_repl_offset per second); null until measured. */
+  sourceWriteBytesPerSecond: number | null;
   moves: PlacementExportMove[];
   overrun: PlacementExportOverrun | null;
 }
@@ -230,7 +237,7 @@ export function exportBufferBlockers(
     blockers.push(
       row(
         'export_buffer',
-        `A step off ${sourceAddr} failed ${agoText(now - overrun.at)} when its slot export buffer passed client-output-buffer-limit replica${limitText}. Moves off ${sourceAddr} wait until the replica class limits are raised above the ones it failed on and above the buffer it was seen to reach, or both are 0, or until ${new Date(overrun.at + PLACEMENT_EXPORT_OVERRUN_HOLD_MS).toISOString()}.`,
+        `A step off ${sourceAddr} failed ${agoText(now - overrun.at)} when its slot export buffer passed client-output-buffer-limit replica${limitText}. Moves off ${sourceAddr} wait until the replica class limits are changed so that each one clears the buffer the step was seen to reach, with 20% headroom, or both are 0, or until ${new Date(overrun.at + PLACEMENT_EXPORT_OVERRUN_HOLD_MS).toISOString()}.`,
       ),
     );
   }
@@ -263,13 +270,23 @@ export function exportBufferBlockers(
       );
       continue;
     }
+    // Both bound the moving slots' writes from above: their inbound bytes include reads, and the
+    // replication stream covers every slot of the shard.
+    const stream = facts.sourceWriteBytesPerSecond;
     const forecast = forecastExportBuffer({
       stepBytes: move.bytes,
-      writeBytesPerSecond: move.writeBytesPerSecond,
+      writeBytesPerSecond:
+        stream === null ? move.writeBytesPerSecond : Math.min(move.writeBytesPerSecond, stream),
       limit,
       rate,
     });
     if (forecast.breach === 'none') continue;
+    // Ingress alone may be all reads, so it never holds a step.
+    const measured = rate.measured && stream !== null;
+    const streamNote =
+      rate.measured && stream === null
+        ? ` The write stream of ${sourceAddr} is not measured yet, so the slots' inbound bytes, which include reads, stand in for their writes.`
+        : '';
     const rateNote = rate.measured
       ? ' (measured on this cluster)'
       : ` (at an assumed ${sizeText(PLACEMENT_EXPORT_RATE_ASSUMED)}/s: no snapshot on this cluster has been timed yet)`;
@@ -284,9 +301,9 @@ export function exportBufferBlockers(
     const advice = never
       ? `Those slots take writes faster than this cluster's snapshot rate (${sizeText(rate.bytesPerSecond)}/s), so no limit or smaller step would let the move finish: it can run once the writes to these slots drop below that rate.`
       : `Raise the replica class limit (hard and soft) to at least ${sizeText(forecast.neededBytes)}, or move fewer slots.`;
-    const detail = `Moving ${move.slots} slots off ${sourceAddr} copies about ${sizeText(move.bytes)} in a snapshot of about ${durationText(forecast.snapshotSeconds)}${rateNote}, while those slots take ${sizeText(forecast.writeBytesPerSecond)}/s of writes. Valkey holds those writes in the slot export buffer until the snapshot ends, so ${reach}, past the ${limitName} of client-output-buffer-limit replica (${sizeText(limitBytes)}), and Valkey would close the link and fail the move. ${advice}`;
-    (rate.measured ? blockers : warnings).push(
-      row(rate.measured ? 'export_buffer' : 'export_buffer_estimate', detail),
+    const detail = `Moving ${move.slots} slots off ${sourceAddr} copies about ${sizeText(move.bytes)} in a snapshot of about ${durationText(forecast.snapshotSeconds)}${rateNote}, while those slots take ${sizeText(forecast.writeBytesPerSecond)}/s of writes. Valkey holds those writes in the slot export buffer until the snapshot ends, so ${reach}, past the ${limitName} of client-output-buffer-limit replica (${sizeText(limitBytes)}), and Valkey would close the link and fail the move. ${advice}${streamNote}`;
+    (measured ? blockers : warnings).push(
+      row(measured ? 'export_buffer' : 'export_buffer_estimate', detail),
     );
   }
   return { blockers, warnings };
@@ -300,10 +317,13 @@ export function exportFieldsOf(
   const {
     exportPeakBytes,
     exportDisconnectsBefore,
+    snapshotStartAfter,
     snapshotStartedAt,
     snapshotEndedAt,
     snapshotMs,
     snapshotUntimed,
+    exportDisconnectsAfter,
+    exportFailureSeenAt,
     exportOverrun,
     exportChecked,
   } = job;
@@ -311,35 +331,70 @@ export function exportFieldsOf(
     Object.entries({
       exportPeakBytes,
       exportDisconnectsBefore,
+      snapshotStartAfter,
       snapshotStartedAt,
       snapshotEndedAt,
       snapshotMs,
       snapshotUntimed,
+      exportDisconnectsAfter,
+      exportFailureSeenAt,
       exportOverrun,
       exportChecked,
     }).filter(([, value]) => value !== undefined),
   ) as Partial<PlacementStepJob>;
 }
 
-/** Stamps when a follow first sees the snapshot, and its length the first time it sees the job leave it. */
-export function timedSnapshot(
-  before: Pick<PlacementStep, 'job'>,
-  after: Pick<PlacementStep, 'state' | 'job'>,
-  now: number,
-): Partial<Pick<PlacementStepJob, 'snapshotStartedAt' | 'snapshotEndedAt' | 'snapshotMs'>> {
-  if (before.job?.snapshotUntimed || before.job?.snapshotEndedAt !== undefined) return {};
-  const phase = after.job?.phase;
-  const started = before.job?.snapshotStartedAt;
-  if (started === undefined) {
-    // First sight of the snapshot starts the clock. A job first seen past it is never timed.
-    return phase === 'snapshotting' ? { snapshotStartedAt: now } : {};
-  }
-  const left =
-    after.state === 'done' ||
-    (phase !== undefined && phase !== 'snapshotting' && !BEFORE_SNAPSHOT.has(phase));
-  return left ? { snapshotEndedAt: now, snapshotMs: now - started } : {};
+/** Export fields set on `latest` survive a write built from an older copy, and the peak never drops. */
+export function mergeExportFields(
+  latest: PlacementStepJob | null | undefined,
+  next: PlacementStepJob,
+): PlacementStepJob {
+  const merged = { ...next, ...exportFieldsOf(latest), ...exportFieldsOf(next) };
+  const peaks = [latest?.exportPeakBytes, next.exportPeakBytes].filter(
+    (bytes) => bytes !== undefined,
+  );
+  return peaks.length > 0 ? { ...merged, exportPeakBytes: Math.max(...peaks) } : merged;
 }
 
+/**
+ * Times a snapshot on the source's export phases, from the last read before it started to the first
+ * read after it ended, so the result is never shorter than the snapshot. A start or an end that was
+ * not seen leaves the step untimed.
+ */
+export function timedSnapshot(
+  before: Pick<PlacementStep, 'job'>,
+  exportPhase: string | undefined,
+  stepState: PlacementStep['state'],
+  now: number,
+): Partial<PlacementStepJob> {
+  if (before.job?.snapshotUntimed || before.job?.snapshotEndedAt !== undefined) return {};
+  const started = before.job?.snapshotStartedAt;
+  const past =
+    exportPhase !== undefined &&
+    exportPhase !== 'snapshotting' &&
+    !BEFORE_SNAPSHOT.has(exportPhase);
+  if (started === undefined) {
+    if (exportPhase !== undefined && BEFORE_SNAPSHOT.has(exportPhase)) {
+      return { snapshotStartAfter: now };
+    }
+    if (exportPhase === 'snapshotting') {
+      const after = before.job?.snapshotStartAfter;
+      return after === undefined ? { snapshotUntimed: true } : { snapshotStartedAt: after };
+    }
+    return past || stepState !== 'running' ? { snapshotUntimed: true } : {};
+  }
+  if (past) return { snapshotEndedAt: now, snapshotMs: now - started };
+  // Gone from `snapshotting` with no later phase seen, as in the wait for slot ownership.
+  return stepState !== 'running' ? { snapshotUntimed: true } : {};
+}
+
+/**
+ * Whether a lost link was an export buffer overrun. The counter evidence covers only the window from
+ * before the send to the first read after the failure. `counter` is a rise in it with the buffer at
+ * a quarter of the hard limit or over the soft limit, or never read. `unconfirmed` is a rise the
+ * sampled buffer does not back: the counter counts every client class and the buffer is read every
+ * 5 s. `peak` is for a window that cannot be compared. Only `counter` and `peak` hold the source.
+ */
 export function classifyExportFailure(input: {
   disconnectsBefore: number | undefined;
   disconnectsAfter: number | null;
@@ -361,9 +416,9 @@ export function classifyExportFailure(input: {
     // limit that was never read cannot refute it.
     const nearHard = !!hardBytes && (peakBytes ?? 0) >= PLACEMENT_EXPORT_COUNTER_SHARE * hardBytes;
     const overSoft = !!limits.softBytes && (peakBytes ?? 0) >= limits.softBytes;
-    return peakBytes === null || input.limit === null || nearHard || overSoft
-      ? { evidence: 'counter', ...limits, peakBytes }
-      : null;
+    const tied = peakBytes === null || input.limit === null || nearHard || overSoft;
+    // A 5 s sample can miss the peak, so a rise the buffer does not back is said, and holds nothing.
+    return { evidence: tied ? 'counter' : 'unconfirmed', ...limits, peakBytes };
   }
   if (hardBytes && peakBytes !== null && peakBytes >= PLACEMENT_EXPORT_LIKELY_SHARE * hardBytes) {
     return { evidence: 'peak', ...limits, peakBytes };
@@ -375,6 +430,9 @@ export function overrunSentence(
   addr: string,
   overrun: NonNullable<PlacementStepJob['exportOverrun']>,
 ): string {
+  if (overrun.evidence === 'unconfirmed') {
+    return `client_output_buffer_limit_disconnections rose on ${addr} during the step, but its export buffer was seen to reach only ${sizeText(overrun.peakBytes ?? 0)}, so the close can't be tied to this move (the counter counts every client class, and the buffer is sampled every 5 s).`;
+  }
   const advice = ' Raise the replica class limit (hard and soft) before moving these slots again.';
   if (overrun.evidence === 'counter') {
     const hard = overrun.hardBytes ? ` (${sizeText(overrun.hardBytes)})` : '';

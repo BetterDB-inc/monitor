@@ -1505,6 +1505,8 @@ async function startB14(limit: typeof B14_LIMIT) {
   const entry = addRunner(created, { name: 'a' });
   await warm(created);
   const source = model.shards[0].nodeId;
+  // The first read of the write stream: a rate needs a second one.
+  created.world.cluster.replicationRateOf(source);
   const plan = await created.world.planFor(entry.runner, source);
   const moves = (plan?.moves ?? []).map(({ targetShardId, ranges }) => ({ targetShardId, ranges }));
   return { created, ...entry, source, plan, moves };
@@ -1547,7 +1549,23 @@ export async function runB14(variant: B14Variant): Promise<ScenarioResult> {
     const step = after?.steps[0];
     const held = after?.action.gateDecisions.at(-1);
     const heldBlockers = held?.result.blockers ?? [];
+    cluster.serveReadsOnly();
+    const reads = await created.world.gate(
+      runner,
+      source,
+      moves.map((move) => move.targetShardId),
+      moves.length,
+      undefined,
+      0,
+      'approve',
+      moves,
+    );
     return result('B14', B14_VARIANTS[variant], [
+      check(
+        'ingress that is all reads, with a still write stream, holds nothing',
+        !reads.blockers.some((each) => each.kind === 'export_buffer'),
+        `blockers ${reads.blockers.map((each) => each.kind).join(', ') || 'none'}`,
+      ),
       check(
         'the first step finishes under the raised limit and its snapshot is timed',
         first?.status === 'started' &&

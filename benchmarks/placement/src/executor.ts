@@ -90,6 +90,8 @@ export class EmulatedCluster {
   private count = 0;
   private export: ExportModel | null = null;
   private advancedAt = 0;
+  private readonly streamReadAt = new Map<string, number>();
+  private readsOnly = false;
   readonly disconnections = new Map<string, number>();
 
   constructor(
@@ -158,6 +160,24 @@ export class EmulatedCluster {
 
   get exportLimit(): ExportBufferLimit | null {
     return this.export?.limit ?? null;
+  }
+
+  /** The slots keep their inbound bytes, but none of them is a write. */
+  serveReadsOnly(): void {
+    this.readsOnly = true;
+  }
+
+  /** The node's master_repl_offset rate: null until two reads at least 10 s apart. */
+  replicationRateOf(nodeId: string): number | null {
+    const first = this.streamReadAt.get(nodeId);
+    if (first === undefined) this.streamReadAt.set(nodeId, this.clock.now);
+    if (first === undefined || this.clock.now - first < 10_000) return null;
+    if (this.readsOnly) return 0;
+    let total = 0;
+    for (let slot = 0; slot < TOTAL_SLOTS; slot++) {
+      if (this.owner[slot] === nodeId) total += slotWrites(this.model, slot);
+    }
+    return total;
   }
 
   writesOf(ranges: ReadonlyArray<readonly [number, number]>): number {
@@ -530,6 +550,8 @@ export class PlacementWorld {
       .filter(
         (step) =>
           step.job?.exportOverrun !== undefined &&
+          (step.job.exportOverrun.evidence === 'counter' ||
+            step.job.exportOverrun.evidence === 'peak') &&
           step.sourceNodeId === sourceShardId &&
           step.endedAt !== null &&
           step.endedAt >= this.now - PLACEMENT_EXPORT_OVERRUN_HOLD_MS,
@@ -541,6 +563,7 @@ export class PlacementWorld {
       sourceAddr: address,
       sourceShardId,
       limit,
+      sourceWriteBytesPerSecond: this.cluster.replicationRateOf(sourceShardId),
       rate: exportRateOf(steps),
       overrun:
         failed?.job?.exportOverrun && failed.endedAt !== null

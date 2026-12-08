@@ -37894,6 +37894,48 @@ describe('AnomalyService', () => {
     });
   });
 
+  describe('write stream of a source', () => {
+    const MIB = 1024 ** 2;
+    let clock: jest.SpyInstance;
+    let now: number;
+    let info: { offset: number; backlog: 0 | 1 };
+
+    beforeEach(() => {
+      now = 1_000_000;
+      info = { offset: 0, backlog: 1 };
+      clock = jest.spyOn(Date, 'now').mockImplementation(() => now);
+      (service as any).readShard = jest.fn(
+        async () =>
+          `# Replication\r\nmaster_repl_offset:${info.offset}\r\nrepl_backlog_active:${info.backlog}\r\n`,
+      );
+    });
+    afterEach(() => clock.mockRestore());
+
+    const read = (afterMs: number, offset: number) => {
+      now += afterMs;
+      info.offset = offset;
+      return service.readReplicationRate('conn-a', 'node-a');
+    };
+
+    it('is the offset growth between two reads at least 10 s apart', async () => {
+      await expect(read(0, 0)).resolves.toBeNull();
+      await expect(read(15_000, 150 * MIB)).resolves.toBe(10 * MIB);
+      await expect(read(5_000, 900 * MIB)).resolves.toBe(10 * MIB);
+    });
+
+    it('says nothing for an offset that went back or a reading over 5 minutes old', async () => {
+      await read(0, 100);
+      await expect(read(15_000, 50)).resolves.toBeNull();
+      await expect(read(6 * 60_000, 500)).resolves.toBeNull();
+    });
+
+    it('says nothing for a node with no backlog, whose offset stands still', async () => {
+      info.backlog = 0;
+      await read(0, 0);
+      await expect(read(15_000, 0)).resolves.toBeNull();
+    });
+  });
+
   describe('placement action events', () => {
     const action = (over: Partial<PlacementAction> = {}): PlacementAction =>
       ({

@@ -9,6 +9,7 @@ import {
   exportLimitFrom,
   exportRateOf,
   forecastExportBuffer,
+  mergeExportFields,
   overrunSentence,
   timedSnapshot,
   type ExportBufferLimit,
@@ -184,6 +185,14 @@ describe('forecastExportBuffer', () => {
     expect(result.breach).toBe('soft');
   });
 
+  it('breaches a soft limit alone when the writes outrun the snapshot, however low the peak', () => {
+    const limit = { hardBytes: 0, softBytes: 64 * MIB, softSeconds: 60 };
+
+    expect(forecast(32 * MIB, 40 * MIB, limit).breach).toBe('soft');
+    // As fast as the snapshot: the buffer stops growing, under the soft limit.
+    expect(forecast(32 * MIB, 32 * MIB, limit).breach).toBe('none');
+  });
+
   it('never breaches with no limits', () => {
     const limit = { hardBytes: 0, softBytes: 0, softSeconds: 0 };
     expect(forecast(8 * GIB, 100 * MIB, limit).breach).toBe('none');
@@ -196,6 +205,7 @@ describe('exportBufferBlockers', () => {
     sourceShardId: 'a',
     limit: DEFAULT_LIMIT,
     rate: RATE,
+    sourceWriteBytesPerSecond: 100 * MIB,
     overrun: null,
     moves: [{ targetShardId: 'b', slots: 100, bytes: 4 * GIB, writeBytesPerSecond: 4 * MIB }],
     ...over,
@@ -213,6 +223,47 @@ describe('exportBufferBlockers', () => {
     );
     expect(blockers[0].detail).toContain('at least 641 MiB');
   });
+
+  const ingress = (mibPerSecond: number) => ({
+    moves: [
+      { targetShardId: 'b', slots: 100, bytes: 4 * GIB, writeBytesPerSecond: mibPerSecond * MIB },
+    ],
+  });
+
+  it('holds nothing for ingress with a still write stream: it is all reads', () => {
+    const answer = exportBufferBlockers(
+      facts({ ...ingress(8), sourceWriteBytesPerSecond: 0 }),
+      NOW,
+    );
+
+    expect(answer).toEqual({ blockers: [], warnings: [] });
+  });
+
+  it('only warns on ingress while the write stream is not measured', () => {
+    const { blockers, warnings } = exportBufferBlockers(
+      facts({ ...ingress(8), sourceWriteBytesPerSecond: null }),
+      NOW,
+    );
+
+    expect(blockers).toEqual([]);
+    expect(warnings[0].kind).toBe('export_buffer_estimate');
+    expect(warnings[0].detail).toContain('The write stream of a:7000 is not measured yet');
+  });
+
+  it.each([
+    [4, 6, 'take 4 MiB/s of writes'],
+    [4, 3, 'take 3 MiB/s of writes'],
+  ])(
+    'forecasts on the smaller of %i MiB/s ingress and a %i MiB/s stream',
+    (slots, stream, said) => {
+      const { blockers } = exportBufferBlockers(
+        facts({ ...ingress(slots), sourceWriteBytesPerSecond: stream * MIB }),
+        NOW,
+      );
+
+      expect(blockers[0].detail).toContain(said);
+    },
+  );
 
   it('only warns on a breach at the assumed rate', () => {
     const { blockers, warnings } = exportBufferBlockers(facts({ rate: ASSUMED }), NOW);
@@ -347,6 +398,45 @@ describe('exportBufferBlockers', () => {
       ).toEqual([]);
     });
 
+    it('holds with neither the failed limits nor a peak, whatever the limits read now', () => {
+      const bare = { at: NOW - 60_000, hardBytes: null, peakBytes: null };
+
+      expect(held({ overrun: bare })).toHaveLength(1);
+      expect(
+        held({ overrun: bare, limit: { hardBytes: 0, softBytes: 0, softSeconds: 0 } }),
+      ).toEqual([]);
+    });
+
+    it('lifts when a raised soft limit and the unchanged hard limit both clear the peak', () => {
+      const failed = { ...overrun(), peakBytes: 80 * MIB };
+
+      expect(held({ overrun: failed, limit: { ...DEFAULT_LIMIT, softBytes: 128 * MIB } })).toEqual(
+        [],
+      );
+      expect(
+        held({ overrun: failed, limit: { ...DEFAULT_LIMIT, softBytes: 90 * MIB } }),
+      ).toHaveLength(1);
+    });
+
+    it('holds when anything was lowered, even if the rest clears the peak', () => {
+      const failed = { ...overrun(), peakBytes: 10 * MIB };
+
+      expect(
+        held({ overrun: failed, limit: { ...DEFAULT_LIMIT, hardBytes: 128 * MIB } }),
+      ).toHaveLength(1);
+      expect(held({ overrun: failed, limit: { ...DEFAULT_LIMIT, softSeconds: 1 } })).toHaveLength(
+        1,
+      );
+    });
+
+    it('without a peak, holds when only the soft limit is raised', () => {
+      const noPeak = { ...overrun(), peakBytes: null };
+
+      expect(
+        held({ overrun: noPeak, limit: { ...DEFAULT_LIMIT, softBytes: 128 * MIB } }),
+      ).toHaveLength(1);
+    });
+
     it('holds when the limit cannot be read', () => {
       const { blockers, warnings } = exportBufferBlockers(
         facts({ ...quiet, overrun: overrun(), limit: null }),
@@ -380,48 +470,86 @@ describe('timedSnapshot', () => {
   const before = (over: Partial<PlacementStepJob> = {}) => ({
     job: { state: 'running', ...over },
   });
-  const at = (phase: string) => ({
-    state: 'running' as const,
-    job: { state: 'running', phase },
-  });
-  const done = { state: 'done' as const, job: { state: 'succeeded' } };
+  const running = (job: ReturnType<typeof before>, phase: string | undefined, now: number) =>
+    timedSnapshot(job, phase, 'running', now);
 
-  it('starts the clock on the first follow that sees snapshotting, not while it waits', () => {
-    expect(timedSnapshot(before(), at('waiting-to-snapshot'), 1_000)).toEqual({});
-    expect(timedSnapshot(before(), at('snapshotting'), 61_000)).toEqual({
-      snapshotStartedAt: 61_000,
+  it('starts the clock at the last read before the snapshot', () => {
+    expect(running(before(), 'waiting-to-snapshot', 5_000)).toEqual({ snapshotStartAfter: 5_000 });
+    expect(running(before({ snapshotStartAfter: 5_000 }), 'snapshotting', 10_000)).toEqual({
+      snapshotStartedAt: 5_000,
     });
-    expect(timedSnapshot(before({ snapshotStartedAt: 61_000 }), at('replicating'), 81_000)).toEqual(
-      { snapshotEndedAt: 81_000, snapshotMs: 20_000 },
-    );
-  });
-
-  it('stamps a job that finished straight from snapshotting', () => {
-    expect(timedSnapshot(before({ snapshotStartedAt: 1_000 }), done, 11_000)).toEqual({
-      snapshotEndedAt: 11_000,
-      snapshotMs: 10_000,
+    expect(running(before({ snapshotStartedAt: 5_000 }), 'replicating', 45_000)).toEqual({
+      snapshotEndedAt: 45_000,
+      snapshotMs: 40_000,
     });
   });
 
-  it('never times a job first seen past the snapshot', () => {
-    expect(timedSnapshot(before(), at('replicating'), 5_000)).toEqual({});
-    expect(timedSnapshot(before(), done, 5_000)).toEqual({});
+  it('never times a snapshot whose start was not seen', () => {
+    expect(running(before(), 'snapshotting', 5_000)).toEqual({ snapshotUntimed: true });
+    expect(running(before(), 'replicating', 5_000)).toEqual({ snapshotUntimed: true });
+    expect(timedSnapshot(before(), undefined, 'done', 5_000)).toEqual({ snapshotUntimed: true });
+  });
+
+  it('never times a job that vanished from snapshotting, as in the wait for slot ownership', () => {
+    const started = before({ snapshotStartedAt: 1_000 });
+
+    expect(running(started, undefined, 11_000)).toEqual({});
+    expect(timedSnapshot(started, undefined, 'done', 21_000)).toEqual({ snapshotUntimed: true });
   });
 
   it('does not stamp while still snapshotting or back before it', () => {
     const started = before({ snapshotStartedAt: 1_000 });
-    expect(timedSnapshot(started, at('snapshotting'), 5_000)).toEqual({});
-    expect(timedSnapshot(started, at('connecting'), 5_000)).toEqual({});
+
+    expect(running(started, 'snapshotting', 5_000)).toEqual({});
+    expect(running(started, 'connecting', 5_000)).toEqual({});
   });
 
   it('never stamps twice', () => {
-    expect(
-      timedSnapshot(
-        before({ snapshotStartedAt: 1_000, snapshotEndedAt: 2_000, snapshotMs: 1_000 }),
-        at('replicating'),
-        9_000,
-      ),
-    ).toEqual({});
+    const timed = before({ snapshotStartedAt: 1_000, snapshotEndedAt: 2_000, snapshotMs: 1_000 });
+
+    expect(running(timed, 'replicating', 9_000)).toEqual({});
+  });
+
+  it('is never shorter than the snapshot, wherever it falls between 5 s follows', () => {
+    for (let seed = 0; seed < 200; seed += 1) {
+      const start = 1 + ((seed * 7_919) % 20_000);
+      const end = start + 5_000 + ((seed * 104_729) % 60_000);
+      let job: PlacementStepJob = { state: 'running', snapshotStartAfter: 0 };
+      for (let now = 5_000; now <= end + 5_000; now += 5_000) {
+        const phase =
+          now < start ? 'waiting-to-snapshot' : now < end ? 'snapshotting' : 'replicating';
+        job = { ...job, ...timedSnapshot({ job }, phase, 'running', now) };
+      }
+
+      expect(job.snapshotMs).toBeGreaterThanOrEqual(end - start);
+    }
+  });
+});
+
+describe('mergeExportFields', () => {
+  it('keeps the higher peak and every field already set', () => {
+    const latest: PlacementStepJob = {
+      state: 'running',
+      exportPeakBytes: 900,
+      exportDisconnectsBefore: 4,
+      snapshotUntimed: true,
+    };
+
+    expect(mergeExportFields(latest, { state: 'failed', exportPeakBytes: 30 })).toEqual({
+      state: 'failed',
+      exportPeakBytes: 900,
+      exportDisconnectsBefore: 4,
+      snapshotUntimed: true,
+    });
+  });
+
+  it('takes a field the new write sets', () => {
+    const merged = mergeExportFields(
+      { state: 'failed' },
+      { state: 'failed', exportChecked: true, exportPeakBytes: 5 },
+    );
+
+    expect(merged).toMatchObject({ exportChecked: true, exportPeakBytes: 5 });
   });
 });
 
@@ -448,9 +576,9 @@ describe('classifyExportFailure', () => {
   const risen = (peakBytes: number | undefined, over = limit) =>
     classifyExportFailure({ disconnectsBefore: 2, disconnectsAfter: 3, peakBytes, limit: over });
 
-  it('ignores a risen counter while the buffer stayed far from both limits', () => {
-    expect(risen(26 * MIB)).toBeNull();
-    expect(risen(0)).toBeNull();
+  it('leaves a risen counter unconfirmed while the buffer stayed far from both limits', () => {
+    expect(risen(26 * MIB)).toMatchObject({ evidence: 'unconfirmed' });
+    expect(risen(0)).toMatchObject({ evidence: 'unconfirmed', peakBytes: 0 });
   });
 
   it('takes a buffer over the soft limit as corroboration for a soft close', () => {

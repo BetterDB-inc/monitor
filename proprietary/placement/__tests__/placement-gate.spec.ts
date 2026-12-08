@@ -775,6 +775,7 @@ describe('export buffer', () => {
     limit: { hardBytes: 256 * MIB, softBytes: 64 * MIB, softSeconds: 60 },
     rate: { bytesPerSecond: 32 * MIB, measured, steps: measured ? 3 : 0 },
     overrun: null,
+    sourceWriteBytesPerSecond: 100 * MIB,
     moves: [{ targetShardId: 't1', slots: 50, bytes: 4096 * MIB, writeBytesPerSecond: 4 * MIB }],
   });
   const withExport = (measured: boolean) =>

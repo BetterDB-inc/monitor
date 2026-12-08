@@ -496,17 +496,26 @@ export interface PlacementStepJob {
   exportPeakBytes?: number;
   /** client_output_buffer_limit_disconnections on the source when the step was first seen running. */
   exportDisconnectsBefore?: number;
-  /** When a follow first saw the job in `snapshotting`. */
+  /** The latest time the snapshot had not started: the send, or a follow that saw an earlier phase. */
+  snapshotStartAfter?: number;
+  /** `snapshotStartAfter` as it was when a follow first saw `snapshotting`. */
   snapshotStartedAt?: number;
-  /** When a follow first saw the job leave `snapshotting`. */
+  /** When a follow first saw the export past `snapshotting`. */
   snapshotEndedAt?: number;
-  /** From `snapshotStartedAt` to the end of the snapshot. */
+  /** From `snapshotStartedAt` to `snapshotEndedAt`. */
   snapshotMs?: number;
-  /** The job was first seen already snapshotting or past it, so its snapshot is not timed. */
+  /** The start or the end of the snapshot was not seen, so it is not timed. */
   snapshotUntimed?: true;
-  /** Set on a failed step whose export link was closed for passing its buffer limit. */
+  /** The disconnect counter as first read after the step failed; later reads are not used. */
+  exportDisconnectsAfter?: number;
+  /** When the failed step was first checked for an export buffer overrun. */
+  exportFailureSeenAt?: number;
+  /**
+   * Set on a failed step whose export link was closed for passing its buffer limit. `unconfirmed`
+   * when the counter rose but the buffer was not seen near a limit, which holds nothing.
+   */
   exportOverrun?: {
-    evidence: 'counter' | 'peak';
+    evidence: 'counter' | 'peak' | 'unconfirmed';
     hardBytes: number | null;
     softBytes?: number | null;
     softSeconds?: number | null;

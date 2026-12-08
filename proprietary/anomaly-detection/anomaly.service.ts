@@ -8012,6 +8012,50 @@ export class AnomalyService
     }
   }
 
+  private readonly replOffsets = new Map<
+    string,
+    { at: number; offset: number; rate: number | null }
+  >();
+
+  /**
+   * Bytes per second the node adds to its replication stream, which is its write stream, between
+   * two reads at least 10 s and at most 5 min apart. null until then, and for a node with no
+   * backlog: its offset stands still whatever is written.
+   */
+  async readReplicationRate(connectionId: string, nodeId: string): Promise<number | null> {
+    const key = `${connectionId}:${nodeId}`;
+    const prior = this.replOffsets.get(key);
+    if (prior && Date.now() - prior.at < 10_000) return prior.rate;
+    try {
+      const raw = await this.readShard(
+        connectionId,
+        nodeId,
+        'reading INFO replication timed out',
+        (client) => client.info('replication'),
+      );
+      const replication = (
+        InfoParser.parse(raw) as Record<string, Record<string, string> | undefined>
+      ).replication;
+      const offset = Number(replication?.master_repl_offset);
+      if (replication?.repl_backlog_active !== '1' || !Number.isFinite(offset)) {
+        this.replOffsets.delete(key);
+        return null;
+      }
+      const at = Date.now();
+      const rate =
+        prior && at - prior.at <= 5 * 60_000 && offset >= prior.offset
+          ? ((offset - prior.offset) * 1000) / (at - prior.at)
+          : null;
+      this.replOffsets.set(key, { at, offset, rate });
+      return rate;
+    } catch (err) {
+      this.logger.debug(
+        `Replication offset read failed for ${nodeId}: ${err instanceof Error ? err.message : err}`,
+      );
+      return null;
+    }
+  }
+
   /** The source's slot export buffer and its count of closes for passing a buffer limit. */
   async readExportState(
     connectionId: string,

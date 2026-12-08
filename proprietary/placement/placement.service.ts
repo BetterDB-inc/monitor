@@ -1554,8 +1554,9 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     const sourceId = subject.sourceShardId;
     const sourceAddr =
       read.nodeFacts?.nodes.find((node) => node.id === sourceId)?.address ?? sourceId;
-    const [limit, rateSteps, history] = await Promise.all([
+    const [limit, writeStream, rateSteps, history] = await Promise.all([
       this.anomaly.readExportLimit(seedId, sourceId),
+      this.anomaly.readReplicationRate(seedId, sourceId),
       this.rateStepsOf(seedId, now),
       this.overrunsOf(seedId, now),
     ]);
@@ -1563,6 +1564,8 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       .filter(
         (step) =>
           step.job?.exportOverrun !== undefined &&
+          (step.job.exportOverrun.evidence === 'counter' ||
+            step.job.exportOverrun.evidence === 'peak') &&
           step.sourceNodeId === sourceId &&
           step.endedAt !== null &&
           step.endedAt >= now - PLACEMENT_EXPORT_OVERRUN_HOLD_MS,
@@ -1573,6 +1576,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       sourceAddr,
       sourceShardId: sourceId,
       limit,
+      sourceWriteBytesPerSecond: writeStream,
       rate: exportRateOf(rateSteps),
       overrun:
         failed && overrun

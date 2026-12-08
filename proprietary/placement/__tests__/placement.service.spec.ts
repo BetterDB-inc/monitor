@@ -163,6 +163,7 @@ async function setup(options: Setup = {}) {
         softSeconds: 60,
       }),
     ),
+    readReplicationRate: jest.fn(async (): Promise<number | null> => 100 * 1024 ** 2),
     slotBytesInOf: jest.fn((): number | null => 0),
     bytesPerKeyOf: jest.fn(async (): Promise<number | null> => 10),
     prepareSlotMove: jest.fn(
@@ -4974,6 +4975,26 @@ describe('PlacementService in Approve mode', () => {
       expect(held[0].detail).toContain('(measured on this cluster)');
     });
 
+    it('holds no rollback on ingress while the source write stream is not measured', async () => {
+      const { service, storage, anomaly } = await approving();
+      const now = Date.now();
+      await stepped(storage, 'timed', now, {
+        state: 'done',
+        job: { state: 'succeeded', snapshotMs: 40_000 },
+      });
+      anomaly.slotBytesInOf.mockReturnValue(40 * MIB);
+      anomaly.readReplicationRate.mockResolvedValue(null);
+
+      const result = await service.gateFor(
+        'seed',
+        { ...subject(), moveBytes: 4096 * MIB },
+        'rollback',
+        { now },
+      );
+
+      expect(result.blockers.map((each) => each.kind)).not.toContain('export_buffer');
+    });
+
     it('holds a move off the source of a step that failed on its export buffer', async () => {
       const { service, storage } = await approving();
       const now = Date.now();
@@ -4987,6 +5008,19 @@ describe('PlacementService in Approve mode', () => {
         expect.objectContaining({ kind: 'export_buffer', scope: 'source', nodeId: 'a' }),
       );
       expect(other.blockers.map((each) => each.kind)).not.toContain('export_buffer');
+    });
+
+    it('holds nothing for a close that could not be tied to the move', async () => {
+      const { service, storage } = await approving();
+      const now = Date.now();
+      const job = overrun()!;
+      await stepped(storage, 'failed', now, {
+        job: { ...job, exportOverrun: { ...job.exportOverrun!, evidence: 'unconfirmed' } },
+      });
+
+      const result = await service.gateFor('seed', subject(), 'auto', { now });
+
+      expect(result.blockers.map((each) => each.kind)).not.toContain('export_buffer');
     });
 
     it('lifts the hold once the hard limit is raised', async () => {

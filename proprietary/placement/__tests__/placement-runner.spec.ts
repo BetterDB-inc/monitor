@@ -7624,15 +7624,17 @@ describe('PlacementRunner', () => {
       });
     });
 
-    it('leaves an unrelated counter rise alone when the buffer stayed small, and holds nothing', async () => {
+    it('says a counter rise cannot be tied to the move when the buffer stayed small', async () => {
       state = { bufferBytes: 100, disconnections: 5 };
       port.report = lost();
       now += 5_000;
       await one.followRuns('seed-a');
 
       const { action, steps } = await stored();
-      expect(action).toMatchObject({ state: 'failed', message: LOST });
-      expect(steps[0].job?.exportOverrun).toBeUndefined();
+      expect(action.state).toBe('failed');
+      expect(steps[0].job?.exportOverrun).toMatchObject({ evidence: 'unconfirmed' });
+      expect(action.message).toContain("the close can't be tied to this move");
+      expect(action.message).not.toContain('Raise the replica class limit');
     });
 
     it('ends the action naming the buffer when the disconnect counter rose', async () => {
@@ -7765,6 +7767,7 @@ describe('PlacementRunner', () => {
       port.readExportState = jest.fn(async () => {
         throw new Error('INFO timed out');
       });
+      port.readExportLimit = jest.fn(async () => null);
       port.report = lost();
       now += 5_000;
       await one.followRuns('seed-a');
@@ -7799,6 +7802,66 @@ describe('PlacementRunner', () => {
       return { promise, resolve };
     };
     const turn = () => new Promise((resolve) => setImmediate(resolve));
+
+    it('bounds the snapshot start of a step it sends by the send', async () => {
+      const [step] = (await stored()).steps;
+
+      expect(step.job?.snapshotStartedAt).toBe(step.sendingAt);
+    });
+
+    it('keeps the higher peak when a slower write of a lower one is still pending', async () => {
+      const update = store.updatePlacementStep.bind(store);
+      let release: () => void = () => {};
+      const pending = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let held = false;
+      jest.spyOn(store, 'updatePlacementStep').mockImplementation(async (...args) => {
+        const patch = args[3] as { job?: { exportPeakBytes?: number } };
+        if (patch.job?.exportPeakBytes === 30) {
+          held = true;
+          await pending;
+        }
+        return update(...args);
+      });
+      state = { bufferBytes: 30, disconnections: 4 };
+      now += 5_000;
+      const first = one.followRuns('seed-a');
+      while (!held) await new Promise((resolve) => setImmediate(resolve));
+
+      const report = listed('snapshotting');
+      const second = one.followOnPoll('seed-a', {
+        report: { ...report, jobViews: [{ ...report.jobViews[0], remainingReplBytes: 900 }] },
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      release();
+      await Promise.all([first, second]);
+
+      expect((await stored()).steps[0].job?.exportPeakBytes).toBe(900);
+    });
+
+    it('queues writes of one step in call order without blocking another', async () => {
+      const order: string[] = [];
+      let release: () => void = () => {};
+      const pending = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      jest.spyOn(store, 'updatePlacementStep').mockImplementation(async (id, _index, _from, patch) => {
+        const name = (patch as { job: { message: string } }).job.message;
+        if (name === 'first') await pending;
+        order.push(`${id}:${name}`);
+        return null;
+      });
+      const write = (id: string, message: string) =>
+        (one as any).writeStep(id, 0, ['running'], { job: { state: 'running', message } });
+
+      const queued = [write('x', 'first'), write('x', 'second')];
+      await write('y', 'other');
+      release();
+      await Promise.all(queued);
+
+      expect(order).toEqual(['y:other', 'x:first', 'x:second']);
+    });
 
     it('keeps a higher peak stored while a read was pending, and reads one at a time', async () => {
       const slow = deferred<typeof state>();
@@ -7861,6 +7924,48 @@ describe('PlacementRunner', () => {
       const { action, steps } = await stored();
       expect(action.state).toBe('failed');
       expect(steps[0].job?.exportOverrun?.evidence).toBe('peak');
+    });
+
+    it('takes no counter evidence from a read after the first one failed', async () => {
+      const limit = port.readExportLimit!;
+      port.readExportLimit = jest.fn(async () => null);
+      state = null;
+      port.report = lost();
+      now += 5_000;
+      await one.followRuns('seed-a');
+      expect((await stored()).action.state).toBe('running');
+
+      port.readExportLimit = limit;
+      state = { bufferBytes: 100, disconnections: 9 };
+      now += 5_000;
+      await one.followRuns('seed-a');
+
+      const { action, steps } = await stored();
+      expect(action).toMatchObject({ state: 'failed', message: LOST });
+      expect(steps[0].job?.exportOverrun).toBeUndefined();
+    });
+
+    it('keeps the counter as first read after the failure when the check is retried', async () => {
+      const update = store.updatePlacementStep.bind(store);
+      let failures = 1;
+      jest.spyOn(store, 'updatePlacementStep').mockImplementation(async (...args) => {
+        const patch = args[3] as { job?: { exportChecked?: boolean } };
+        if (patch.job?.exportChecked && failures-- > 0) throw new Error('disk full');
+        return update(...args);
+      });
+      port.report = lost();
+      now += 5_000;
+      await one.followRuns('seed-a');
+      expect((await stored()).action.state).toBe('running');
+
+      state = { bufferBytes: 100, disconnections: 9 };
+      now += 5_000;
+      await one.followRuns('seed-a');
+
+      const { action, steps } = await stored();
+      expect(action).toMatchObject({ state: 'failed', message: LOST });
+      expect(steps[0].job).toMatchObject({ exportDisconnectsAfter: 4, exportChecked: true });
+      expect(steps[0].job?.exportOverrun).toBeUndefined();
     });
 
     it('classifies at once on a counter rise when only the limit cannot be read', async () => {
