@@ -1728,12 +1728,12 @@ export class AnomalyService
 
   private resolveSpikeConfig(metric: MetricType): Required<SpikeDetectorConfig> {
     if (metric in DETECTOR_DEFAULTS) {
-      return toSpikeDetectorConfig(
-        resolveDetectorConfig(metric as unknown as ApiMetricType, this.detectorOverrides),
-      );
-    }
-    if (metric === MetricType.CPU_UTILIZATION) {
-      return { ...DEFAULT_SPIKE_CONFIG, detectDrops: true };
+      return {
+        ...toSpikeDetectorConfig(
+          resolveDetectorConfig(metric as unknown as ApiMetricType, this.detectorOverrides),
+        ),
+        detectDrops: metric === MetricType.CPU_UTILIZATION,
+      };
     }
     return DEFAULT_SPIKE_CONFIG;
   }

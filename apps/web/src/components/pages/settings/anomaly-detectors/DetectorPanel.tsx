@@ -36,7 +36,14 @@ interface DetectorPanelProps {
   onOpenChange: (open: boolean) => void;
 }
 
-type TextField = 'warningZScore' | 'criticalZScore' | 'consecutiveRequired' | 'cooldownSeconds';
+type TextField =
+  | 'warningZScore'
+  | 'criticalZScore'
+  | 'consecutiveRequired'
+  | 'cooldownSeconds'
+  | 'minAbsoluteChange'
+  | 'minRelativeChangePercent'
+  | 'minStdDev';
 type AbsoluteKey = 'warningAbsolute' | 'criticalAbsolute';
 
 function expectedResolved(
@@ -125,6 +132,11 @@ export function DetectorPanel({
   const defaultText = (key: TextField): string => {
     if (key === 'cooldownSeconds') {
       return defaults.cooldownMs === undefined ? '' : String(defaults.cooldownMs / 1000);
+    }
+    if (key === 'minRelativeChangePercent') {
+      return defaults.minRelativeChange === undefined
+        ? ''
+        : String(Number((defaults.minRelativeChange * 100).toPrecision(12)));
     }
     const value = defaults[key];
     return value === undefined ? '' : String(value);
@@ -241,6 +253,18 @@ export function DetectorPanel({
           {absoluteField('criticalAbsolute', 'Critical above')}
           {textField('consecutiveRequired', 'Consecutive breaches', '1–20', '1')}
           {textField('cooldownSeconds', 'Cooldown (seconds)', '1–3600', '1')}
+        </div>
+        <div className="space-y-2">
+          <h4 className="text-sm font-medium">Noise floors</h4>
+          <p className="text-xs text-muted-foreground">
+            A z-score finding is raised only when the change clears every floor. Absolute thresholds
+            are not affected. 0 turns a floor off.
+          </p>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+            {textField('minAbsoluteChange', 'Minimum change', `≥ 0, ${METRIC_UNITS[metric]}`, 'any')}
+            {textField('minRelativeChangePercent', 'Minimum relative change (%)', '0–1000, of the baseline', 'any')}
+            {textField('minStdDev', 'Minimum standard deviation', `≥ 0, ${METRIC_UNITS[metric]}`, 'any')}
+          </div>
         </div>
         {error && <p className="text-sm text-destructive">{error}</p>}
         <div className="flex gap-2">

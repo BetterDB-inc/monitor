@@ -5,6 +5,9 @@ export interface AnomalyDetectorConfigEntry {
   criticalAbsolute?: number;
   consecutiveRequired?: number;
   cooldownMs?: number;
+  minAbsoluteChange?: number;
+  minRelativeChange?: number;
+  minStdDev?: number;
 }
 
 /** Persisted per-metric detector threshold overrides (partial fields only). */
@@ -25,6 +28,7 @@ export const ANOMALY_DETECTOR_METRICS = [
   'keyspace_misses',
   'fragmentation_ratio',
   'error_replies',
+  'cpu_utilization',
 ] as const;
 export type AnomalyDetectorMetric = (typeof ANOMALY_DETECTOR_METRICS)[number];
 

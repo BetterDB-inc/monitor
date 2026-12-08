@@ -613,15 +613,23 @@ describe('AnomalyService', () => {
       expect(slowlogEvents()).toHaveLength(0);
     });
 
-    it('raises one critical slowlog_last_id when the external count rises by 2', async () => {
+    it('does not raise slowlog_last_id when the external count rises by 2', async () => {
       slowLogAnalytics.getExternalEntryCount.mockReturnValue(0);
       for (let i = 0; i < 30; i++) await poll();
       slowLogAnalytics.getExternalEntryCount.mockReturnValue(2);
       await poll();
+      expect(slowlogEvents()).toHaveLength(0);
+    });
+
+    it('raises one critical slowlog_last_id when the external count rises by 5', async () => {
+      slowLogAnalytics.getExternalEntryCount.mockReturnValue(0);
+      for (let i = 0; i < 30; i++) await poll();
+      slowLogAnalytics.getExternalEntryCount.mockReturnValue(5);
+      await poll();
       const events = slowlogEvents();
       expect(events).toHaveLength(1);
       expect(events[0].severity).toBe(AnomalySeverity.CRITICAL);
-      expect(events[0].value).toBe(2);
+      expect(events[0].value).toBe(5);
     });
   });
 
@@ -993,13 +1001,27 @@ describe('AnomalyService', () => {
       expect(config.detectDrops).toBe(true);
     });
 
-    it('CPU detector uses DEFAULT_SPIKE_CONFIG thresholds, not connections', async () => {
-      const { DEFAULT_SPIKE_CONFIG } = await import('@app/anomaly/anomaly.types');
+    it('CPU detector uses its own defaults with the CPU noise floors, not connections', async () => {
+      const { DETECTOR_DEFAULTS } = await import('@app/anomaly/anomaly.types');
       await poll();
       const detectors: Map<MetricType, any> = (service as any).detectors.get('conn-1');
       const config = detectors.get(MetricType.CPU_UTILIZATION).getConfig();
-      expect(config.warningZScore).toBe(DEFAULT_SPIKE_CONFIG.warningZScore);
-      expect(config.criticalZScore).toBe(DEFAULT_SPIKE_CONFIG.criticalZScore);
+      expect(config.warningZScore).toBe(DETECTOR_DEFAULTS.cpu_utilization.warningZScore);
+      expect(config.criticalZScore).toBe(DETECTOR_DEFAULTS.cpu_utilization.criticalZScore);
+      expect(config.minAbsoluteChange).toBe(10);
+      expect(config.minStdDev).toBe(1);
+      expect(config.detectDrops).toBe(true);
+    });
+
+    it('hot-reloads a CPU override and keeps drop detection on', async () => {
+      await poll();
+      service.reloadDetectorConfig({
+        cpu_utilization: { warningZScore: 2.5, minAbsoluteChange: 25 },
+      });
+      const detectors: Map<MetricType, any> = (service as any).detectors.get('conn-1');
+      const config = detectors.get(MetricType.CPU_UTILIZATION).getConfig();
+      expect(config.warningZScore).toBe(2.5);
+      expect(config.minAbsoluteChange).toBe(25);
       expect(config.detectDrops).toBe(true);
     });
   });
@@ -21218,7 +21240,7 @@ describe('AnomalyService', () => {
         await poll(externalCtx);
       }
       for (let i = 30; i < 33; i++) {
-        push(with_(base(i), 'used_memory', '5000000'));
+        push(with_(base(i), 'used_memory', '50000000'));
         await poll(externalCtx);
       }
       const memoryEvents = storage.saveAnomalyEvent.mock.calls.filter(
