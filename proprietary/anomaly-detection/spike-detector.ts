@@ -87,7 +87,7 @@ export class SpikeDetector {
 
     // Skip drops if not configured to detect them
     if (isDrop && !countsAsDrop && !exceedsAbsolute) {
-      if (this.options.absoluteBelowMean) {
+      if (this.options.absoluteBelowMean || !this.clearsNoiseFloors(change, mean)) {
         this.consecutiveCounts.delete(this.metricType);
       }
       return null;

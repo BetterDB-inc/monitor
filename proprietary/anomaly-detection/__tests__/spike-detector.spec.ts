@@ -757,6 +757,46 @@ describe('SpikeDetector', () => {
       expect(detector.detect(buffer, 110, 5_000)).not.toBeNull();
     });
 
+    it.each([
+      ['minimum change', { minAbsoluteChange: 5 }],
+      ['minimum relative change', { minRelativeChange: 0.05 }],
+    ])('resets the run on a below-floor drop with drops off (%s)', (_, floor) => {
+      const buffer = new MetricBuffer(MetricType.CONNECTIONS, 100, MIN_SAMPLES);
+      for (let i = 0; i < 30; i++) buffer.addSample(100 + (i % 2), i * 1000);
+      const detector = new SpikeDetector(MetricType.CONNECTIONS, {
+        warningZScore: 2,
+        criticalZScore: 3,
+        consecutiveRequired: 3,
+        cooldownMs: 0,
+        ...floor,
+      });
+
+      expect(detector.detect(buffer, 120, 1_000)).toBeNull();
+      expect(detector.detect(buffer, 99, 2_000)).toBeNull();
+      expect(detector.detect(buffer, 120, 3_000)).toBeNull();
+      expect(detector.detect(buffer, 120, 4_000)).toBeNull();
+      expect(detector.detect(buffer, 120, 5_000)!.severity).toBe(AnomalySeverity.CRITICAL);
+    });
+
+    it('keeps a below-mean absolute breach in the run when it fails a floor', () => {
+      const buffer = new MetricBuffer(MetricType.CONNECTIONS, 100, MIN_SAMPLES);
+      for (let i = 0; i < 30; i++) buffer.addSample(100 + (i % 2), i * 1000);
+      const detector = new SpikeDetector(
+        MetricType.CONNECTIONS,
+        {
+          warningThreshold: 90,
+          consecutiveRequired: 3,
+          cooldownMs: 0,
+          minAbsoluteChange: 5,
+        },
+        { absoluteBelowMean: true },
+      );
+
+      expect(detector.detect(buffer, 120, 1_000)).toBeNull();
+      expect(detector.detect(buffer, 99, 2_000)).toBeNull();
+      expect(detector.detect(buffer, 120, 3_000)).not.toBeNull();
+    });
+
     it('applies the relative floor against the mean', () => {
       const buffer = new MetricBuffer(MetricType.CONNECTIONS, 100, MIN_SAMPLES);
       for (let i = 0; i < 30; i++) buffer.addSample(100 + (i % 2), i * 1000);
