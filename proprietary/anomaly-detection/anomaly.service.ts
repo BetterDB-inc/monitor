@@ -1753,6 +1753,7 @@ export class AnomalyService
         new SpikeDetector(metricType, this.resolveSpikeConfig(metricType), {
           minValue: COUNTER_RATE_MIN_PER_SEC.get(metricType),
           absoluteBelowMean: COUNTER_RATE_METRICS.has(metricType),
+          thresholdSetsSeverity: metricType === MetricType.FRAGMENTATION_RATIO,
         }),
       );
     }

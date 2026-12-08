@@ -994,6 +994,16 @@ describe('AnomalyService', () => {
       expect(detectors.has(MetricType.CPU_UTILIZATION)).toBe(true);
     });
 
+    it('lets only the fragmentation_ratio threshold set the severity', async () => {
+      await poll();
+      const detectors: Map<MetricType, any> = (service as any).detectors.get('conn-1');
+      const setsSeverity = (metric: MetricType) =>
+        detectors.get(metric).options.thresholdSetsSeverity;
+      expect(setsSeverity(MetricType.FRAGMENTATION_RATIO)).toBe(true);
+      expect(setsSeverity(MetricType.ACL_DENIED)).toBe(false);
+      expect(setsSeverity(MetricType.CONNECTIONS)).toBe(false);
+    });
+
     it('CPU detector has detectDrops enabled', async () => {
       await poll();
       const detectors: Map<MetricType, any> = (service as any).detectors.get('conn-1');

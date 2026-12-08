@@ -120,7 +120,7 @@ An anomaly is triggered when:
 **Severity determination**:
 - **WARNING**: Z ≥ 2.0 (or warning threshold)
 - **CRITICAL**: Z ≥ 3.0 (or critical threshold)
-- When a value crosses an absolute threshold, that threshold sets the severity, even if the z-score alone would rate it higher. A `fragmentation_ratio` jump to 1.6 is a WARNING "above threshold" (warning threshold 1.5), not a z-score CRITICAL.
+- When both fire, the higher severity wins, and a tie is reported as the absolute threshold. `fragmentation_ratio` is the exception: once it crosses an absolute threshold, that threshold sets the severity even if the z-score alone would rate it higher. A `fragmentation_ratio` jump to 1.6 is a WARNING "above threshold" (warning threshold 1.5), not a z-score CRITICAL, while an `acl_denied` burst from 0 to 40/s stays a z-score CRITICAL.
 
 **Noise floors**: a z-score only measures how unusual a change is, not how large it is. On a nearly constant metric the standard deviation is tiny, so a meaningless change (fragmentation ratio 1.01 → 1.02, CPU 1.7% → 2.5% of a core, one slowlog entry) scores a high Z. Each metric therefore has three noise floors. A z-score finding must clear the two change floors, and the standard-deviation floor caps how large the z-score can get:
 

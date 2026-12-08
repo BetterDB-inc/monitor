@@ -13,6 +13,7 @@ export interface SpikeDetectorOptions {
   minValue?: number;
   zScoreCritical?: boolean;
   absoluteBelowMean?: boolean;
+  thresholdSetsSeverity?: boolean;
 }
 
 interface ConsecutiveCounter {
@@ -36,6 +37,7 @@ export class SpikeDetector {
       minValue: options.minValue ?? Number.NEGATIVE_INFINITY,
       zScoreCritical: options.zScoreCritical ?? true,
       absoluteBelowMean: options.absoluteBelowMean ?? false,
+      thresholdSetsSeverity: options.thresholdSetsSeverity ?? false,
     };
     // Set defaults
     this.config = {
@@ -117,7 +119,12 @@ export class SpikeDetector {
       absThreshold = this.config.warningThreshold;
     }
 
-    const byThreshold = absSeverity !== null;
+    const byThreshold =
+      absSeverity !== null &&
+      (this.options.thresholdSetsSeverity ||
+        zSeverity === null ||
+        absSeverity === AnomalySeverity.CRITICAL ||
+        zSeverity === AnomalySeverity.WARNING);
     const severity = byThreshold ? absSeverity : zSeverity;
     const threshold = byThreshold ? absThreshold : zThreshold;
 

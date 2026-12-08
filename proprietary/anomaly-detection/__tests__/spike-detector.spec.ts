@@ -320,17 +320,38 @@ describe('SpikeDetector', () => {
       expect(result!.message).toContain('above threshold. Value: 500, Threshold: 400 ');
     });
 
-    it('lets an absolute WARNING outrank a z-score CRITICAL', () => {
+    it('keeps a z-score CRITICAL over an absolute WARNING by default', () => {
+      const buffer = new MetricBuffer(MetricType.ACL_DENIED, 100, MIN_SAMPLES);
+      const detector = new SpikeDetector(
+        MetricType.ACL_DENIED,
+        toSpikeDetectorConfig(DETECTOR_DEFAULTS[ApiMetricType.acl_denied]),
+        { absoluteBelowMean: true },
+      );
+      for (let i = 0; i < 30; i++) buffer.addSample(0, i * 1000);
+      buffer.addSample(40, 30_000);
+      const results = [30_000, 31_000, 32_000].map((t) => detector.detect(buffer, 40, t));
+      const result = results.find((r) => r !== null);
+
+      expect(result!.severity).toBe(AnomalySeverity.CRITICAL);
+      expect(result!.message).toContain('acl_denied spike detected');
+    });
+
+    it('lets an absolute WARNING outrank a z-score CRITICAL when the threshold sets the severity', () => {
       const buffer = new MetricBuffer(MetricType.CONNECTIONS, 100, MIN_SAMPLES);
-      const detector = new SpikeDetector(MetricType.CONNECTIONS, {
+      const config = {
         warningThreshold: 150,
         criticalThreshold: 1000,
         consecutiveRequired: 1,
         cooldownMs: 0,
-      });
+      };
       for (let i = 0; i < 30; i++) buffer.addSample(100 + (i % 2), i * 1000);
-      const result = detector.detect(buffer, 200, 50000);
 
+      const byZScore = new SpikeDetector(MetricType.CONNECTIONS, config).detect(buffer, 200, 50000);
+      const result = new SpikeDetector(MetricType.CONNECTIONS, config, {
+        thresholdSetsSeverity: true,
+      }).detect(buffer, 200, 50000);
+
+      expect(byZScore!.severity).toBe(AnomalySeverity.CRITICAL);
       expect(result!.zScore).toBeGreaterThan(3);
       expect(result!.severity).toBe(AnomalySeverity.WARNING);
       expect(result!.threshold).toBe(150);
@@ -679,6 +700,7 @@ describe('SpikeDetector', () => {
       const detector = new SpikeDetector(
         MetricType.FRAGMENTATION_RATIO,
         defaultsFor(ApiMetricType.fragmentation_ratio),
+        { thresholdSetsSeverity: true },
       );
       const results = feed(detector, flatFragmentationBuffer(), 1.6, 5);
       expect(results.slice(0, 4)).toEqual([null, null, null, null]);
