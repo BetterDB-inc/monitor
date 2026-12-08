@@ -4998,8 +4998,8 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     // The cursor is the oldest transaction still in progress, not the newest insert
     // clock. A row that commits later has an id at or beyond that cursor even when its
     // clock is older, so the next read still finds its hour. The read uses the commit
-    // marker written with the sample. Rows stored before commit_xid existed are stamped
-    // once they have been reported. Sequential scans are turned off so those lookups
+    // marker written with the sample. Stamping a legacy row also writes a marker so
+    // other monitors can refresh that hour. Sequential scans are turned off so those lookups
     // stay on their indexes.
     const client = await this.pool.connect();
     try {

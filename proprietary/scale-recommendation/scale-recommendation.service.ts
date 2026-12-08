@@ -960,7 +960,8 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
   }
 
   // A held minute: follow the recommendations being judged, and mark an open one acted
-  // on when the shard count moved the recommended way. Nothing opens, rises or clears.
+  // on when the shard count moved the recommended way. Clear for disabled settings
+  // or unsafe current memory without counting the held minute toward quiet time.
   private async advanceHeld(
     clusterId: string,
     evaluation: ScaleEvaluation,
@@ -997,7 +998,6 @@ export class ScaleRecommendationService implements OnModuleInit, OnModuleDestroy
     if (!record) return 'cleared';
     const current = await this.settingsOf(clusterId);
     if (current.enabled && current.scaleIn) return 'enabled';
-    if (now < record.updatedAt) return 'cleared';
     const { updated, events } = clearScaleRecommendation(record, now, 'disabled');
     const { applied } = await this.storage.applyScaleRecommendationWrites({
       creates: [],

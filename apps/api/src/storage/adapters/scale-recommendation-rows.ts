@@ -125,8 +125,8 @@ export const SCALE_RECOMMENDATION_ADDED_COLUMNS: ReadonlyArray<[string, string]>
 // On Postgres that marker is the transaction id and is read only up to the oldest
 // transaction still in progress, so a row that commits later is still found even when
 // its insert clock is older. A sample stored before commit_xid existed has a null id
-// and is stamped once it has been reported. pinned_slot_share is that minute's own
-// hot-slot share.
+// and is stamped with a durable marker when first reported. pinned_slot_share is
+// that minute's own hot-slot share.
 export const LOAD_SAMPLE_ADDED_COLUMNS: ReadonlyArray<[string, string]> = [
   ['pinned_slot_share', 'DOUBLE PRECISION'],
   ['pinned_slots', 'TEXT'],
@@ -162,12 +162,17 @@ WITH horizon AS (
 ),
 stamped AS (
   UPDATE cluster_node_load_samples
-  SET commit_xid = 0
+  SET commit_xid = ${LOAD_SAMPLE_COMMIT_XID.postgres}
   WHERE cluster_id = $1
     AND timestamp >= $2
     AND timestamp <= $3
     AND commit_xid IS NULL
-  RETURNING timestamp
+  RETURNING cluster_id, commit_xid, timestamp
+),
+marked AS (
+  INSERT INTO cluster_node_load_commits (cluster_id, commit_key, timestamp)
+  SELECT DISTINCT cluster_id, commit_xid, timestamp FROM stamped
+  ON CONFLICT DO NOTHING
 ),
 late AS (
   SELECT timestamp

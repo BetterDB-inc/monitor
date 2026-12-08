@@ -719,15 +719,22 @@ describe('the clear clock and what may change a recommendation', () => {
     expect(evaluate(window2h(() => ({ cpuBusy: 0.3 }))).latestMinuteMeasured).toBe(true);
   });
 
-  it('does not count a minute whose used memory could not be read, unless a readable primary or the CPU is over', () => {
+  it('does not count a minute with unreadable memory unless the cluster can be shown to be over', () => {
     const under = evaluate(window2h((node) => (node === 0 ? { usedMemory: null } : {})));
     expect(under.latestMinuteMeasured).toBe(false);
     expect(under.latestMinuteOver).toBe(false);
 
+    const uncertain = evaluate(
+      window2h((node) => ({ usedMemory: [null, 750, 50][node] })),
+    );
+    expect(uncertain.latestMinuteMeasured).toBe(false);
+    expect(uncertain.latestMinuteOver).toBe(false);
+
     const memoryOver = evaluate(
       window2h((node) => {
         if (node === 0) return { usedMemory: null };
-        if (node === 1) return { usedMemory: 700 };
+        if (node === 1) return { usedMemory: 950 };
+        if (node === 2) return { usedMemory: 600 };
         return {};
       }),
     );

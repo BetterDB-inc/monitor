@@ -20,6 +20,7 @@ import {
   advanceScaleRecommendation,
   SCALE_SETTLE_MS,
   followActedOn,
+  holdScaleRecommendation,
   judgeActedOn,
   snoozeScaleRecommendation,
 } from '../scale-lifetime';
@@ -687,6 +688,35 @@ describe('the lifetime of a scale-in recommendation', () => {
       ]);
     },
   );
+
+  it.each([
+    [{ maxmemory: 0 }, 'no_maxmemory'],
+    [{ usedMemory: null }, 'memory_unreadable'],
+  ] as const)('clears held scale in for current memory fault %s', (primaryPatch, blocker) => {
+    const now = NOW + MINUTE;
+    const record = { ...opened(), quietMs: MINUTE, quietCountedAt: NOW };
+    const held = at(now, {
+      latestMinuteMeasured: false,
+      primaries: evaluation().primaries.map((node, index) =>
+        index === 0 ? { ...node, ...primaryPatch } : node,
+      ),
+    });
+    const result = holdScaleRecommendation(record, held, now);
+
+    expect(result.created).toBeNull();
+    expect(result.updated).toMatchObject({
+      status: 'cleared',
+      clearedReason: 'conditions_changed',
+      clearedBlockers: [blocker],
+      quietMs: MINUTE,
+      quietCountedAt: NOW,
+    });
+    expect(result.events).toMatchObject([{ kind: 'cleared', reason: 'conditions_changed' }]);
+
+    const stale = holdScaleRecommendation(record, { ...held, latestCompleteAt: NOW }, now);
+    expect(stale.updated?.status ?? record.status).toBe('open');
+    expect(stale.events).toEqual([]);
+  });
 
   it('clears a snoozed record at once without a webhook, and waits on a minute not measured', () => {
     const unsafe = scaleIn({ recommended: false, blockers: ['load'] });

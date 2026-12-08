@@ -436,18 +436,22 @@ describe('ScaleRecommendationService', () => {
       await storage.saveScaleRecommendationSettings({ clusterId: 'seed', settings: enabled, updatedAt: 0 });
       await storage.createScaleRecommendation({ ...open, id: 'scale-in', direction: 'in' });
       await storage.createScaleRecommendation(open);
+      const later = Date.now() + MINUTE;
       const evaluator = built as unknown as {
         evaluate: () => Promise<{ evaluation: ScaleEvaluation; held: boolean }>;
       };
-      jest.spyOn(evaluator, 'evaluate').mockResolvedValue({
-        evaluation: notSupportedEvaluation('seed', T0, 'no_primaries'),
-        held: true,
+      jest.spyOn(evaluator, 'evaluate').mockImplementation(async () => {
+        const record = await storage.getScaleRecommendation('scale-in');
+        if (!record) throw new Error('expected an open scale-in record');
+        await storage.updateScaleRecommendation({ ...record, updatedAt: later });
+        return { evaluation: notSupportedEvaluation('seed', T0, 'no_primaries'), held: true };
       });
 
       await built.updateSettings('seed', { ...enabled, scaleIn: false });
 
       expect(await storage.getScaleRecommendation('scale-in')).toMatchObject({
-        status: 'cleared', clearedReason: 'disabled', revision: 1,
+        status: 'cleared', clearedReason: 'disabled', revision: 2,
+        updatedAt: later, closedAt: later,
       });
       expect(await storage.getScaleRecommendation(open.id)).toMatchObject({ status: 'open' });
     });

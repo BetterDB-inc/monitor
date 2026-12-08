@@ -190,12 +190,15 @@ export function memoryValuesOf(tick: Tick): number[] | null {
   return tick.rows.map((row) => (row.usedMemory as number) / row.maxmemory);
 }
 
-// One primary, read on its own: its share is both the average and the maximum.
+// Unread primaries contribute zero only to the lower bound. If that still crosses
+// a cluster-wide line, the missing readings cannot make the minute quiet.
 function readableMemoryOver(tick: Tick, thresholds: Thresholds): boolean {
-  return tick.rows.some((row) => {
-    if (row.usedMemory === null || row.maxmemory <= 0) return false;
-    return isOver([row.usedMemory / row.maxmemory], thresholds);
-  });
+  return isOver(
+    tick.rows.map((row) =>
+      row.usedMemory === null || row.maxmemory <= 0 ? 0 : row.usedMemory / row.maxmemory,
+    ),
+    thresholds,
+  );
 }
 
 function cpuRead(

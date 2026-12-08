@@ -226,20 +226,7 @@ export function advanceScaleRecommendation(input: ScaleLifetimeInput): ScaleLife
   // so they clear even when this minute has no CPU reading. The other safety blockers
   // wait for a measured minute.
   const unsafe = direction === 'in' ? scaleInClearBlockers(evaluation) : [];
-  if (unsafe.length > 0) {
-    Object.assign(record, {
-      status: 'cleared',
-      closedAt: now,
-      updatedAt: now,
-      clearedReason: 'conditions_changed',
-      clearedBlockers: unsafe,
-    });
-    return {
-      created: null,
-      updated: record,
-      events: record.snooze ? [] : [{ kind: 'cleared', record, reason: 'conditions_changed' }],
-    };
-  }
+  if (unsafe.length > 0) return clearUnsafeScaleIn(record, now, unsafe);
   // Only measured minutes move the clock: a minute with no tick, or with a primary
   // missing, neither counts toward the 24 hours nor restarts them.
   if (!evaluation.latestMinuteMeasured) {
@@ -367,8 +354,8 @@ function shardCountStep(
 
 /**
  * The step of a held minute, when the per-slot or placement facts could not be read:
- * only a snooze that ran out and the shard count. Nothing opens, the target does not
- * change, nothing clears and the clear clock does not move.
+ * current memory can still make an open scale-in unsafe. Otherwise follow the
+ * shard count and snooze without opening a recommendation or moving its quiet clock.
  */
 export function holdScaleRecommendation(
   open: ScaleRecommendation,
@@ -379,6 +366,10 @@ export function holdScaleRecommendation(
   const record: ScaleRecommendation = structuredClone(open);
   const step = shardCountStep(record, evaluation, now);
   if (step.actedOn) return step.actedOn;
+  if (record.direction === 'in' && evaluation.latestCompleteAt === now) {
+    const unsafe = currentScaleInMemoryBlockers(evaluation);
+    if (unsafe.length > 0) return clearUnsafeScaleIn(record, now, unsafe);
+  }
   return { created: null, updated: step.changed ? record : null, events: [] };
 }
 
@@ -394,11 +385,12 @@ export function clearScaleRecommendation(
   now: number,
   reason: 'disabled' | 'scale_out' = 'disabled',
 ): { updated: ScaleRecommendation; events: ScaleLifetimeEvent[] } {
+  const closedAt = Math.max(open.updatedAt, now);
   const record: ScaleRecommendation = {
     ...structuredClone(open),
     status: 'cleared',
-    closedAt: now,
-    updatedAt: Math.max(open.updatedAt, now),
+    closedAt,
+    updatedAt: closedAt,
     clearedReason: reason,
   };
   return { updated: record, events: open.snooze ? [] : [{ kind: 'cleared', record }] };
@@ -602,6 +594,32 @@ function afterWindowText(window: { from: number; to: number }): string {
   return `${span}-minute window after the change`;
 }
 
+function clearUnsafeScaleIn(
+  record: ScaleRecommendation,
+  now: number,
+  unsafe: ScaleInBlocker[],
+): ScaleLifetimeStep {
+  Object.assign(record, {
+    status: 'cleared',
+    closedAt: now,
+    updatedAt: now,
+    clearedReason: 'conditions_changed',
+    clearedBlockers: unsafe,
+  });
+  return {
+    created: null,
+    updated: record,
+    events: record.snooze ? [] : [{ kind: 'cleared', record, reason: 'conditions_changed' }],
+  };
+}
+
+function currentScaleInMemoryBlockers(evaluation: ScaleEvaluation): ScaleInBlocker[] {
+  const blockers: ScaleInBlocker[] = [];
+  if (evaluation.primaries.some((primary) => primary.maxmemory <= 0)) blockers.push('no_maxmemory');
+  if (evaluation.primaries.some((primary) => primary.usedMemory === null)) blockers.push('memory_unreadable');
+  return blockers;
+}
+
 // Blockers that clear a scale-in recommendation on this evaluation. A measured minute
 // clears on every safety blocker. An unmeasured one clears only on what the current
 // primaries show: no maxmemory, or a used_memory that could not be read.
@@ -615,8 +633,6 @@ function scaleInClearBlockers(evaluation: ScaleEvaluation): ScaleInBlocker[] {
   } else if (present.includes('no_maxmemory')) {
     blockers.add('no_maxmemory');
   }
-  if (evaluation.primaries.some((primary) => primary.usedMemory === null)) {
-    blockers.add('memory_unreadable');
-  }
+  for (const blocker of currentScaleInMemoryBlockers(evaluation)) blockers.add(blocker);
   return [...blockers];
 }

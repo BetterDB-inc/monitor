@@ -852,6 +852,44 @@ const postgresEnabled = adapters.some(([name]) => name === 'PostgresAdapter');
     process.env.ANOMALY_STORAGE_POSTGRES_TEST_DSN ??
     'postgres://betterdb:devpassword@localhost:5433/betterdb';
 
+  it('reports a late legacy row to two readers that had consumed the same horizon', async () => {
+    const schema = `scale_wm_${randomUUID().replace(/-/g, '')}`;
+    const storage = new PostgresAdapter({ connectionString: dsn, schema });
+    const other = new PostgresAdapter({ connectionString: dsn, schema });
+    const pool = new Pool({ connectionString: dsn });
+    const query = { clusterId: 'seed-a', from: 0, to: 200_000, storedAfter: 0 };
+    try {
+      await storage.initialize();
+      await other.initialize();
+      const baseline = await other.clusterNodeLoadWatermark(query);
+      await pool.query(
+        `INSERT INTO "${schema}".cluster_node_load_samples (
+           cluster_id, node_id, shard_id, address, timestamp, primary_count,
+           cpu_source, used_memory, maxmemory, maxmemory_policy,
+           ops_per_sec, connected_clients, io_threads_active, slot_count
+         ) VALUES (
+           'seed-a', 'legacy', 's1', '10.0.0.9:6379', 60000, 1,
+           'main_thread', 10, 100, 'noeviction', 1, 1, 0, 8192
+         )`,
+      );
+      const next = { ...query, storedAfter: baseline.latestStoredAt };
+      expect((await storage.clusterNodeLoadWatermark(next)).earliestTimestamp).toBe(60_000);
+      const reported = await waitForMarker(() => other.clusterNodeLoadWatermark(next), 60_000);
+      expect(reported.earliestTimestamp).toBe(60_000);
+      expect((await other.clusterNodeLoadWatermark({
+        ...next, storedAfter: reported.latestStoredAt,
+      })).earliestTimestamp).toBeNull();
+    } finally {
+      await storage.close().catch(() => undefined);
+      await other.close().catch(() => undefined);
+      try {
+        await pool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+      } finally {
+        await pool.end();
+      }
+    }
+  }, 60_000);
+
   it('returns the horizon when nothing has been stored', async () => {
     const schema = `scale_wm_${randomUUID().replace(/-/g, '')}`;
     const storage = new PostgresAdapter({ connectionString: dsn, schema });
