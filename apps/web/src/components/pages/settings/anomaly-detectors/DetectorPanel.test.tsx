@@ -228,6 +228,22 @@ describe('DetectorPanel', () => {
     );
   });
 
+  it('ties a floor validation error to its input', () => {
+    renderPanel();
+    const input = screen.getByLabelText('Minimum change');
+    expect(input).not.toHaveAttribute('aria-describedby');
+    fireEvent.change(input, { target: { value: '-1' } });
+    expect(input).toHaveAttribute('aria-invalid', 'true');
+    expect(input).toHaveAccessibleDescription('Must be 0 or more');
+  });
+
+  it('ties an absolute threshold validation error to its input', () => {
+    renderPanel({ metric: 'acl_denied', defaults: aclDenied, resolved: aclDenied });
+    const input = screen.getByLabelText('Warning above');
+    fireEvent.change(input, { target: { value: '0' } });
+    expect(input).toHaveAccessibleDescription('Must be greater than 0, or turn this threshold off');
+  });
+
   it('shows the cpu_utilization unit', () => {
     renderPanel({ metric: 'cpu_utilization' });
     expect(screen.getByText('Unit: % of one core')).toBeInTheDocument();
