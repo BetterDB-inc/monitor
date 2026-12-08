@@ -320,6 +320,23 @@ describe('SpikeDetector', () => {
       expect(result!.message).toContain('above threshold. Value: 500, Threshold: 400 ');
     });
 
+    it('lets an absolute WARNING outrank a z-score CRITICAL', () => {
+      const buffer = new MetricBuffer(MetricType.CONNECTIONS, 100, MIN_SAMPLES);
+      const detector = new SpikeDetector(MetricType.CONNECTIONS, {
+        warningThreshold: 150,
+        criticalThreshold: 1000,
+        consecutiveRequired: 1,
+        cooldownMs: 0,
+      });
+      for (let i = 0; i < 30; i++) buffer.addSample(100 + (i % 2), i * 1000);
+      const result = detector.detect(buffer, 200, 50000);
+
+      expect(result!.zScore).toBeGreaterThan(3);
+      expect(result!.severity).toBe(AnomalySeverity.WARNING);
+      expect(result!.threshold).toBe(150);
+      expect(result!.message).toContain('connections above threshold. Value: 200, Threshold: 150 ');
+    });
+
     describe('zScoreCritical', () => {
       const quietBuffer = () => {
         const buffer = new MetricBuffer(MetricType.ERROR_REPLIES, 100, MIN_SAMPLES);
@@ -658,15 +675,16 @@ describe('SpikeDetector', () => {
       expect(results[4]!.message).toContain('fragmentation_ratio spike detected');
     });
 
-    it('still raises a real fragmentation_ratio jump with the default floors', () => {
+    it('raises a real fragmentation_ratio jump as a WARNING from the absolute threshold', () => {
       const detector = new SpikeDetector(
         MetricType.FRAGMENTATION_RATIO,
         defaultsFor(ApiMetricType.fragmentation_ratio),
       );
       const results = feed(detector, flatFragmentationBuffer(), 1.6, 5);
       expect(results.slice(0, 4)).toEqual([null, null, null, null]);
-      expect(results[4]!.severity).toBe(AnomalySeverity.CRITICAL);
-      expect(results[4]!.message).toContain('fragmentation_ratio spike detected');
+      expect(Math.abs(results[4]!.zScore)).toBeGreaterThan(3);
+      expect(results[4]!.severity).toBe(AnomalySeverity.WARNING);
+      expect(results[4]!.message).toContain('fragmentation_ratio above threshold');
     });
 
     it('never gates the absolute threshold path', () => {

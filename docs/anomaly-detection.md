@@ -120,6 +120,7 @@ An anomaly is triggered when:
 **Severity determination**:
 - **WARNING**: Z ≥ 2.0 (or warning threshold)
 - **CRITICAL**: Z ≥ 3.0 (or critical threshold)
+- When a value crosses an absolute threshold, that threshold sets the severity, even if the z-score alone would rate it higher. A `fragmentation_ratio` jump to 1.6 is a WARNING "above threshold" (warning threshold 1.5), not a z-score CRITICAL.
 
 **Noise floors**: a z-score only measures how unusual a change is, not how large it is. On a nearly constant metric the standard deviation is tiny, so a meaningless change (fragmentation ratio 1.01 → 1.02, CPU 1.7% → 2.5% of a core, one slowlog entry) scores a high Z. Each metric therefore has three noise floors. A z-score finding must clear the two change floors, and the standard-deviation floor caps how large the z-score can get:
 
@@ -127,7 +128,7 @@ An anomaly is triggered when:
 - `minAbsoluteChange`: `|value - mean|` must be at least this, in the metric's unit.
 - `minRelativeChange`: `|value - mean| / |mean|` must be at least this fraction (0.05 = 5%). It is skipped when the mean is 0.
 
-A sample that fails a change floor gets no z-score severity. If no absolute threshold applies either, it counts as normal and resets the consecutive count. The floors never gate absolute thresholds: a sample over an absolute threshold still counts toward the run even when it fails a floor, so `fragmentation_ratio` ≥ 1.5 still fires. As before, `fragmentation_ratio` does not detect drops, so its absolute threshold fires only when the value is at or above its baseline: a drop from about 2.0 to 1.6 does not fire it. The event's `stdDev` and `zScore` are the values after the floor. Setting a floor to `0` turns it off; setting all three to `0` restores the behaviour from before the floors.
+A sample that fails a change floor gets no z-score severity. If no absolute threshold applies either, it counts as normal and resets the consecutive count. The floors never gate absolute thresholds: a sample over an absolute threshold still counts toward the run even when it fails a floor, so `fragmentation_ratio` ≥ 1.5 still fires as a WARNING. As before, `fragmentation_ratio` does not detect drops, so its absolute threshold fires only when the value is at or above its baseline: a drop from about 2.0 to 1.6 does not fire it. The event's `stdDev` and `zScore` are the values after the floor. Setting a floor to `0` turns it off; setting all three to `0` restores the behaviour from before the floors.
 
 ### 4. Correlation of Related Anomalies
 

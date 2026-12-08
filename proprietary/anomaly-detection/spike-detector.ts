@@ -117,11 +117,7 @@ export class SpikeDetector {
       absThreshold = this.config.warningThreshold;
     }
 
-    const byThreshold =
-      absSeverity !== null &&
-      (zSeverity === null ||
-        absSeverity === AnomalySeverity.CRITICAL ||
-        zSeverity === AnomalySeverity.WARNING);
+    const byThreshold = absSeverity !== null;
     const severity = byThreshold ? absSeverity : zSeverity;
     const threshold = byThreshold ? absThreshold : zThreshold;
 
