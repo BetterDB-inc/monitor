@@ -1,8 +1,13 @@
-import type {
-  ClusterNodeLoadSample,
-  ScaleCpuSource,
-  ScaleEvaluation,
-  ScaleRecommendation,
+import {
+  DEFAULT_SCALE_RECOMMENDATION_SETTINGS,
+  SCALE_IN_HISTORY_MS,
+  SCALE_IN_LOAD_BLOCKERS,
+  SCALE_IN_REOPEN_AFTER_MS,
+  type ClusterNodeLoadSample,
+  type ScaleCpuSource,
+  type ScaleEvaluation,
+  type ScaleRecommendation,
+  type ScaleRecommendationSettings,
 } from '@betterdb/shared';
 
 // Shared by the sqlite and postgres adapters. JSON columns are TEXT in both, as the
@@ -29,10 +34,29 @@ export const SCALE_RECOMMENDATION_DDL = `
     event_loop_busy DOUBLE PRECISION,
     slot_cpu_usec_per_sec DOUBLE PRECISION,
     slot_count INTEGER NOT NULL,
+    pinned_slot_share DOUBLE PRECISION,
+    pinned_slots TEXT,
+    used_memory_known INTEGER,
+    stored_at BIGINT,
+    commit_xid BIGINT,
     PRIMARY KEY (cluster_id, timestamp, node_id)
   );
   CREATE INDEX IF NOT EXISTS idx_cluster_node_load_samples_ts
     ON cluster_node_load_samples(timestamp);
+
+  -- A row for each minute a commit stores, written in that same transaction.
+  -- The watermark reads this instead of the samples. A quiet minute must not
+  -- walk 14 days, and on SQLite that walk blocks the event loop. commit_key is
+  -- the inserting transaction on Postgres and a write-transaction sequence on SQLite.
+  CREATE TABLE IF NOT EXISTS cluster_node_load_commits (
+    cluster_id TEXT NOT NULL,
+    commit_key BIGINT NOT NULL,
+    timestamp BIGINT NOT NULL
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_cluster_node_load_commits_cursor
+    ON cluster_node_load_commits(cluster_id, commit_key, timestamp);
+  CREATE INDEX IF NOT EXISTS idx_cluster_node_load_commits_ts
+    ON cluster_node_load_commits(timestamp);
 
   CREATE TABLE IF NOT EXISTS scale_evaluations (
     cluster_id TEXT PRIMARY KEY,
@@ -59,6 +83,7 @@ export const SCALE_RECOMMENDATION_DDL = `
     revision INTEGER NOT NULL,
     highest_target INTEGER NOT NULL,
     highest_shards INTEGER NOT NULL,
+    count_since BIGINT,
     pending_verdict INTEGER NOT NULL,
     closed_at BIGINT,
     acted_on_at BIGINT,
@@ -69,7 +94,9 @@ export const SCALE_RECOMMENDATION_DDL = `
     evidence TEXT NOT NULL,
     target_history TEXT NOT NULL,
     snooze TEXT,
-    acted_on TEXT
+    acted_on TEXT,
+    cleared_reason TEXT,
+    cleared_blockers TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_scale_recommendations_cluster
     ON scale_recommendations(cluster_id, opened_at);
@@ -83,7 +110,97 @@ export const SCALE_RECOMMENDATION_ADDED_COLUMNS: ReadonlyArray<[string, string]>
   ['revision', 'INTEGER NOT NULL DEFAULT 0'],
   ['highest_target', 'INTEGER NOT NULL DEFAULT 0'],
   ['pending_verdict', 'INTEGER NOT NULL DEFAULT 0'],
+  // Added with scale in. A database created from the scale-out release has neither.
+  ['cleared_reason', 'TEXT'],
+  ['cleared_blockers', 'TEXT'],
+  // When the current shard count was first seen, so a scale-in baseline can rise
+  // after a higher count has lasted an hour.
+  ['count_since', 'BIGINT'],
 ];
+
+// Columns a database created before this encoding lacks. used_memory_known is 1 when
+// the writer stored an unread used_memory as -1, so a zero in that row is a real empty
+// primary. stored_at is the database clock at insert. commit_xid is the inserting
+// transaction on Postgres. The watermark reads the commit marker, not these columns.
+// On Postgres that marker is the transaction id and is read only up to the oldest
+// transaction still in progress, so a row that commits later is still found even when
+// its insert clock is older. A sample stored before commit_xid existed has a null id
+// and is stamped with a durable marker when first reported. pinned_slot_share is
+// that minute's own hot-slot share.
+export const LOAD_SAMPLE_ADDED_COLUMNS: ReadonlyArray<[string, string]> = [
+  ['pinned_slot_share', 'DOUBLE PRECISION'],
+  ['pinned_slots', 'TEXT'],
+  ['used_memory_known', 'INTEGER'],
+  ['stored_at', 'BIGINT'],
+  ['commit_xid', 'BIGINT'],
+];
+
+// One clock for every monitor that writes the same database. The app clock is not used:
+// two monitors do not agree on it. Postgres does not use it as the watermark: the
+// clock is the statement start, and a transaction that commits later can hold an
+// earlier clock.
+export const LOAD_SAMPLE_STORED_AT = {
+  postgres: `(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint`,
+  sqlite: `CAST((julianday('now') - 2440587.5) * 86400000.0 AS INTEGER)`,
+} as const;
+
+// Postgres records the inserting transaction. SQLite uses its own commit sequence.
+export const LOAD_SAMPLE_COMMIT_XID = {
+  // xid8 has no cast to bigint. Its text is the same 64-bit id txid_current() returns.
+  postgres: '(pg_current_xact_id()::text)::bigint',
+  sqlite: 'NULL',
+} as const;
+
+// The adapter runs this with enable_seqscan off. Statistics on a fresh database
+// would otherwise scan the marker table, and the rows with no transaction id
+// have their own partial index. Neither read walks the sample window.
+export const LOAD_SAMPLE_WATERMARK_POSTGRES_SETUP = 'SET LOCAL enable_seqscan = off';
+
+export const LOAD_SAMPLE_WATERMARK_POSTGRES = `
+WITH horizon AS (
+  SELECT (pg_snapshot_xmin(pg_current_snapshot())::text)::bigint AS xmin
+),
+stamped AS (
+  UPDATE cluster_node_load_samples
+  SET commit_xid = ${LOAD_SAMPLE_COMMIT_XID.postgres}
+  WHERE cluster_id = $1
+    AND timestamp >= $2
+    AND timestamp <= $3
+    AND commit_xid IS NULL
+  RETURNING cluster_id, commit_xid, timestamp
+),
+marked AS (
+  INSERT INTO cluster_node_load_commits (cluster_id, commit_key, timestamp)
+  SELECT DISTINCT cluster_id, commit_xid, timestamp FROM stamped
+  ON CONFLICT DO NOTHING
+),
+late AS (
+  SELECT timestamp
+  FROM cluster_node_load_commits
+  WHERE cluster_id = $1
+    AND commit_key >= $4
+    AND commit_key < (SELECT xmin FROM horizon)
+    AND timestamp >= $2
+    AND timestamp <= $3
+)
+SELECT
+  (SELECT MIN(timestamp) FROM (
+     SELECT timestamp FROM stamped
+     UNION ALL
+     SELECT timestamp FROM late
+   ) found) AS earliest,
+  horizon.xmin AS latest
+FROM horizon`;
+
+// INDEXED BY keeps SQLite on the cursor. The marker table is the only thing
+// this reads, so a quiet minute does not open the samples.
+export const LOAD_SAMPLE_WATERMARK_SQLITE = `
+SELECT MIN(timestamp) AS earliest, MAX(commit_key) AS latest
+FROM cluster_node_load_commits INDEXED BY idx_cluster_node_load_commits_cursor
+WHERE cluster_id = ?
+  AND commit_key > ?
+  AND timestamp >= ?
+  AND timestamp <= ?`;
 
 export const SCALE_RECOMMENDATION_INDEX_DDL = `
   DROP INDEX IF EXISTS idx_scale_recommendations_open;
@@ -111,6 +228,9 @@ export const LOAD_SAMPLE_COLUMNS = [
   'event_loop_busy',
   'slot_cpu_usec_per_sec',
   'slot_count',
+  'pinned_slot_share',
+  'pinned_slots',
+  'used_memory_known',
 ] as const;
 
 export function loadSampleParams(sample: ClusterNodeLoadSample): unknown[] {
@@ -123,7 +243,7 @@ export function loadSampleParams(sample: ClusterNodeLoadSample): unknown[] {
     sample.primaryCount,
     sample.cpuBusy,
     sample.cpuSource,
-    sample.usedMemory,
+    storedUsedMemory(sample.usedMemory),
     sample.maxmemory,
     sample.maxmemoryPolicy,
     sample.evictedPerSec,
@@ -133,11 +253,32 @@ export function loadSampleParams(sample: ClusterNodeLoadSample): unknown[] {
     sample.eventLoopBusy,
     sample.slotCpuUsecPerSec,
     sample.slotCount,
+    sample.pinnedSlotShare ?? null,
+    sample.pinnedSlots ? JSON.stringify(sample.pinnedSlots) : null,
+    // This writer stores an unread used_memory as -1, so a zero here is empty.
+    1,
   ];
 }
 
 const numberOrNull = (value: unknown): number | null =>
   value === null || value === undefined ? null : Number(value);
+
+// A stored used_memory below zero means the field could not be read. Zero is an empty
+// primary and stays zero. The column is NOT NULL, so the unread value is stored as -1.
+const UNKNOWN_USED_MEMORY = -1;
+
+const storedUsedMemory = (value: number | null): number =>
+  value === null ? UNKNOWN_USED_MEMORY : value;
+
+// A zero written before unread memory was stored as -1 can be either an empty primary
+// or a missing reading. Those rows have no used_memory_known flag and do not count as
+// measured memory. A zero from the current writer is flagged and stays zero.
+const readUsedMemory = (value: unknown, known: unknown): number | null => {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed < 0) return null;
+  if (parsed === 0 && Number(known) !== 1) return null;
+  return parsed;
+};
 
 export function loadSampleFromRow(row: Record<string, unknown>): ClusterNodeLoadSample {
   return {
@@ -149,7 +290,9 @@ export function loadSampleFromRow(row: Record<string, unknown>): ClusterNodeLoad
     primaryCount: Number(row.primary_count),
     cpuBusy: numberOrNull(row.cpu_busy),
     cpuSource: String(row.cpu_source) as ScaleCpuSource,
-    usedMemory: Number(row.used_memory),
+    usedMemory: readUsedMemory(row.used_memory, row.used_memory_known),
+    pinnedSlotShare: numberOrNull(row.pinned_slot_share),
+    ...(row.pinned_slots == null ? {} : { pinnedSlots: json(row.pinned_slots) as number[] }),
     maxmemory: Number(row.maxmemory),
     maxmemoryPolicy: String(row.maxmemory_policy),
     evictedPerSec: numberOrNull(row.evicted_per_sec),
@@ -175,6 +318,7 @@ export const RECOMMENDATION_COLUMNS = [
   'revision',
   'highest_target',
   'highest_shards',
+  'count_since',
   'pending_verdict',
   'closed_at',
   'acted_on_at',
@@ -186,6 +330,8 @@ export const RECOMMENDATION_COLUMNS = [
   'target_history',
   'snooze',
   'acted_on',
+  'cleared_reason',
+  'cleared_blockers',
 ] as const;
 
 export function recommendationParams(record: ScaleRecommendation): unknown[] {
@@ -202,6 +348,7 @@ export function recommendationParams(record: ScaleRecommendation): unknown[] {
     record.revision,
     record.highestTarget,
     record.highestShards,
+    record.countSince ?? null,
     // Kept as a column so pruning can spare a record whose verdict is still pending.
     record.actedOn?.verdict === 'pending' ? 1 : 0,
     record.closedAt,
@@ -214,6 +361,8 @@ export function recommendationParams(record: ScaleRecommendation): unknown[] {
     JSON.stringify(record.targetHistory),
     record.snooze ? JSON.stringify(record.snooze) : null,
     record.actedOn ? JSON.stringify(record.actedOn) : null,
+    record.clearedReason,
+    record.clearedBlockers ? JSON.stringify(record.clearedBlockers) : null,
   ];
 }
 
@@ -238,15 +387,18 @@ export function recommendationFromRow(row: Record<string, unknown>): ScaleRecomm
     revision: Number(row.revision),
     highestTarget: Number(row.highest_target),
     highestShards: Number(row.highest_shards),
+    countSince: numberOrNull(row.count_since),
     closedAt: numberOrNull(row.closed_at),
     currentShards: Number(row.current_shards),
     targetShards: Number(row.target_shards),
     uncappedTarget: Number(row.uncapped_target),
     rules: json(row.rules) as ScaleRecommendation['rules'],
-    evidence: json(row.evidence) as ScaleRecommendation['evidence'],
+    evidence: withScaleInDefault(json(row.evidence) as ScaleRecommendation['evidence']),
     targetHistory: json(row.target_history) as ScaleRecommendation['targetHistory'],
     snooze: json(row.snooze) as ScaleRecommendation['snooze'],
     actedOn: json(row.acted_on) as ScaleRecommendation['actedOn'],
+    clearedReason: (row.cleared_reason ?? null) as ScaleRecommendation['clearedReason'],
+    clearedBlockers: json(row.cleared_blockers) as ScaleRecommendation['clearedBlockers'],
   };
 }
 
@@ -271,15 +423,54 @@ export function recommendationUpdate(record: ScaleRecommendation): {
 export const PRUNABLE_RECOMMENDATION =
   "status <> 'open' AND pending_verdict = 0 AND closed_at IS NOT NULL AND closed_at <";
 
+function withScaleInDefault<T extends Pick<ScaleEvaluation, 'scaleIn'>>(value: T): T {
+  return { ...value, scaleIn: value.scaleIn ?? null };
+}
+
 export function evaluationFromColumn(value: unknown): ScaleEvaluation | null {
   try {
-    return json(value) as ScaleEvaluation | null;
+    const evaluation = json(value) as ScaleEvaluation | null;
+    return evaluation ? withScaleInDefault(evaluation) : null;
   } catch {
     return null;
   }
 }
 
+export function matchesScaleRecommendationSettings(
+  stored: ScaleRecommendationSettings | null | undefined,
+  expected: Pick<ScaleRecommendationSettings, 'enabled' | 'scaleIn'>,
+): boolean {
+  const { enabled, scaleIn } = stored ?? DEFAULT_SCALE_RECOMMENDATION_SETTINGS;
+  return enabled === expected.enabled && scaleIn === expected.scaleIn;
+}
+
 export function scaleRecommendationTaken(error: unknown): boolean {
   const code = (error as { code?: unknown } | null)?.code;
   return code === '23505' || (typeof code === 'string' && code.startsWith('SQLITE_CONSTRAINT'));
+}
+
+// A logical conflict (the other direction is active, or the revision moved) uses the
+// same code as a unique-index collision, so both reads as "not written".
+export function scaleWriteConflict(): Error & { code: string } {
+  return Object.assign(new Error('scale recommendation write conflict'), { code: '23505' });
+}
+
+// When a scale-in recommendation that cleared because removing a shard was no longer
+// safe may open again. Null when this record does not start that wait.
+export function scaleInReopensAt(
+  record: Pick<ScaleRecommendation, 'clearedReason' | 'clearedBlockers' | 'closedAt'>,
+): number | null {
+  if (record.clearedReason !== 'conditions_changed' || record.closedAt === null) return null;
+  const loadCleared = (record.clearedBlockers ?? []).some((blocker) =>
+    SCALE_IN_LOAD_BLOCKERS.includes(blocker),
+  );
+  return record.closedAt + (loadCleared ? SCALE_IN_HISTORY_MS : SCALE_IN_REOPEN_AFTER_MS);
+}
+
+// True when a new scale-in record would open before the latest record's cooldown ends.
+// The check belongs in the insert, which is serialized with the clear that starts the wait.
+export function scaleInCreateCooling(latest: ScaleRecommendation | null, openedAt: number): boolean {
+  if (!latest) return false;
+  const reopensAt = scaleInReopensAt(latest);
+  return reopensAt !== null && reopensAt > openedAt;
 }

@@ -60,7 +60,12 @@ import {
   PlacementLockTaken,
 } from './placement-action-rows';
 import {
+  LOAD_SAMPLE_ADDED_COLUMNS,
   LOAD_SAMPLE_COLUMNS,
+  LOAD_SAMPLE_COMMIT_XID,
+  LOAD_SAMPLE_STORED_AT,
+  LOAD_SAMPLE_WATERMARK_POSTGRES,
+  LOAD_SAMPLE_WATERMARK_POSTGRES_SETUP,
   RECOMMENDATION_COLUMNS,
   SCALE_RECOMMENDATION_ADDED_COLUMNS,
   SCALE_RECOMMENDATION_DDL,
@@ -72,7 +77,10 @@ import {
   recommendationParams,
   recommendationUpdate,
   PRUNABLE_RECOMMENDATION,
+  scaleInCreateCooling,
+  matchesScaleRecommendationSettings,
   scaleRecommendationTaken,
+  scaleWriteConflict,
 } from './scale-recommendation-rows';
 import { storedScaleRecommendationSettings } from '@betterdb/shared';
 import {
@@ -3106,6 +3114,13 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
           `ALTER TABLE scale_recommendations ADD COLUMN IF NOT EXISTS ${column} ${type};`,
       ).join('\n      ')}
       ${SCALE_RECOMMENDATION_INDEX_DDL}
+      ${LOAD_SAMPLE_ADDED_COLUMNS.map(
+        ([column, type]) =>
+          `ALTER TABLE cluster_node_load_samples ADD COLUMN IF NOT EXISTS ${column} ${type};`,
+      ).join('\n      ')}
+      CREATE INDEX IF NOT EXISTS idx_cluster_node_load_samples_unstamped
+        ON cluster_node_load_samples(cluster_id, timestamp)
+        WHERE commit_xid IS NULL;
     `);
   }
 
@@ -4949,11 +4964,17 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       const batch = samples.slice(start, start + LOAD_SAMPLE_INSERT_BATCH);
       const placeholders = batch.map(
         (_, row) =>
-          `(${LOAD_SAMPLE_COLUMNS.map((__, column) => `$${row * columns + column + 1}`).join(', ')})`,
+          `(${LOAD_SAMPLE_COLUMNS.map((__, column) => `$${row * columns + column + 1}`).join(', ')}, ${LOAD_SAMPLE_STORED_AT.postgres}, ${LOAD_SAMPLE_COMMIT_XID.postgres})`,
       );
       await this.pool.query(
-        `INSERT INTO cluster_node_load_samples (${LOAD_SAMPLE_COLUMNS.join(', ')})
-         VALUES ${placeholders.join(', ')}
+        `WITH inserted AS (
+           INSERT INTO cluster_node_load_samples (${LOAD_SAMPLE_COLUMNS.join(', ')}, stored_at, commit_xid)
+           VALUES ${placeholders.join(', ')}
+           ON CONFLICT DO NOTHING
+           RETURNING cluster_id, timestamp, commit_xid
+         )
+         INSERT INTO cluster_node_load_commits (cluster_id, commit_key, timestamp)
+         SELECT DISTINCT cluster_id, commit_xid, timestamp FROM inserted
          ON CONFLICT DO NOTHING`,
         batch.flatMap(loadSampleParams),
       );
@@ -4975,6 +4996,41 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     return result.rows.map(loadSampleFromRow);
   }
 
+  async clusterNodeLoadWatermark(
+    query: ClusterNodeLoadSampleQuery & { storedAfter: number },
+  ): Promise<{ latestStoredAt: number; earliestTimestamp: number | null }> {
+    if (!this.pool) throw new Error('Database not initialized');
+    // The cursor is the oldest transaction still in progress, not the newest insert
+    // clock. A row that commits later has an id at or beyond that cursor even when its
+    // clock is older, so the next read still finds its hour. The read uses the commit
+    // marker written with the sample. Stamping a legacy row also writes a marker so
+    // other monitors can refresh that hour. Sequential scans are turned off so those lookups
+    // stay on their indexes.
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(LOAD_SAMPLE_WATERMARK_POSTGRES_SETUP);
+      const result = await client.query(LOAD_SAMPLE_WATERMARK_POSTGRES, [
+        query.clusterId,
+        query.from,
+        query.to,
+        query.storedAfter,
+      ]);
+      await client.query('COMMIT');
+      const row = result.rows[0] ?? {};
+      return {
+        latestStoredAt: row.latest === null || row.latest === undefined ? 0 : Number(row.latest),
+        earliestTimestamp:
+          row.earliest === null || row.earliest === undefined ? null : Number(row.earliest),
+      };
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
   async getClusterLoadTotals(query: ClusterNodeLoadSampleQuery): Promise<ClusterLoadTotal[]> {
     if (!this.pool) throw new Error('Database not initialized');
     const result = await this.pool.query(
@@ -4983,6 +5039,8 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
        FROM cluster_node_load_samples
        WHERE cluster_id = $1 AND timestamp >= $2 AND timestamp <= $3
        GROUP BY timestamp
+       HAVING MIN(used_memory) >= 0
+          AND SUM(CASE WHEN used_memory = 0 AND (used_memory_known IS NULL OR used_memory_known <> 1) THEN 1 ELSE 0 END) = 0
        ORDER BY timestamp ASC`,
       [query.clusterId, query.from, query.to],
     );
@@ -4997,17 +5055,16 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
 
   async pruneOldClusterNodeLoadSamples(cutoffTimestamp: number, clusterId?: string): Promise<number> {
     if (!this.pool) throw new Error('Database not initialized');
-    if (clusterId) {
-      return chunkedPostgresDelete(
-        this.pool,
-        'cluster_node_load_samples',
-        'timestamp < $1 AND cluster_id = $2',
-        [cutoffTimestamp, clusterId],
-      );
-    }
-    return chunkedPostgresDelete(this.pool, 'cluster_node_load_samples', 'timestamp < $1', [
-      cutoffTimestamp,
-    ]);
+    const where = clusterId ? 'timestamp < $1 AND cluster_id = $2' : 'timestamp < $1';
+    const params = clusterId ? [cutoffTimestamp, clusterId] : [cutoffTimestamp];
+    const removed = await chunkedPostgresDelete(
+      this.pool,
+      'cluster_node_load_samples',
+      where,
+      params,
+    );
+    await chunkedPostgresDelete(this.pool, 'cluster_node_load_commits', where, params);
+    return removed;
   }
 
   async getScaleEvaluation(clusterId: string): Promise<ScaleEvaluation | null> {
@@ -5052,28 +5109,171 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     stored: StoredScaleRecommendationSettings,
   ): Promise<StoredScaleRecommendationSettings> {
     if (!this.pool) throw new Error('Database not initialized');
-    await this.pool.query(
-      `INSERT INTO scale_recommendation_settings (cluster_id, settings, updated_at)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (cluster_id) DO UPDATE SET
-         settings = EXCLUDED.settings,
-         updated_at = EXCLUDED.updated_at`,
-      [stored.clusterId, JSON.stringify(stored.settings), stored.updatedAt],
-    );
+    await this.inTransaction(async (client) => {
+      await this.lockScaleRecommendations(client, [stored.clusterId]);
+      await client.query(
+        `INSERT INTO scale_recommendation_settings (cluster_id, settings, updated_at)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (cluster_id) DO UPDATE SET
+           settings = EXCLUDED.settings,
+           updated_at = EXCLUDED.updated_at`,
+        [stored.clusterId, JSON.stringify(stored.settings), stored.updatedAt],
+      );
+    });
     return stored;
+  }
+
+  // Serializes the scale-recommendation writes of one cluster. Two monitors can otherwise
+  // both see no scale-out row and both insert a scale-in row.
+  private async lockScaleRecommendations(client: PoolClient, clusterIds: readonly string[]): Promise<void> {
+    for (const clusterId of [...new Set(clusterIds)].sort()) {
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext('betterdb.scale-recommendation:' || current_schema() || ':' || $1)::bigint)`,
+        [clusterId],
+      );
+    }
   }
 
   async createScaleRecommendation(record: ScaleRecommendation): Promise<ScaleRecommendation | null> {
     if (!this.pool) throw new Error('Database not initialized');
+    const active = record.status === 'open' || record.actedOn?.verdict === 'pending';
     try {
-      await this.pool.query(
-        `INSERT INTO scale_recommendations (${RECOMMENDATION_COLUMNS.join(', ')})
-         VALUES (${RECOMMENDATION_COLUMNS.map((_, index) => `$${index + 1}`).join(', ')})`,
-        recommendationParams(record),
-      );
-      return record;
+      const inserted = await this.inTransaction(async (client) => {
+        await this.lockScaleRecommendations(client, [record.clusterId]);
+        if (active && record.direction === 'in') {
+          const blocking = await client.query(
+            `SELECT 1 FROM scale_recommendations
+             WHERE cluster_id = $1 AND direction = 'out'
+               AND (status = 'open' OR pending_verdict = 1)
+             LIMIT 1`,
+            [record.clusterId],
+          );
+          if ((blocking.rowCount ?? 0) > 0) return false;
+        }
+        await client.query(
+          `INSERT INTO scale_recommendations (${RECOMMENDATION_COLUMNS.join(', ')})
+           VALUES (${RECOMMENDATION_COLUMNS.map((_, index) => `$${index + 1}`).join(', ')})`,
+          recommendationParams(record),
+        );
+        return true;
+      });
+      return inserted ? record : null;
     } catch (error) {
       if (scaleRecommendationTaken(error)) return null;
+      throw error;
+    }
+  }
+
+  async applyScaleRecommendationWrites(
+    write: Parameters<StoragePort['applyScaleRecommendationWrites']>[0],
+  ): Promise<{ applied: boolean; cleared: ScaleRecommendation[] }> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const activeOf = (record: ScaleRecommendation) =>
+      record.status === 'open' || record.actedOn?.verdict === 'pending';
+    try {
+      return await this.inTransaction(async (client) => {
+        const expected = write.expectedSettings;
+        const clusterIds = [...write.creates, ...write.updates].map((record) => record.clusterId);
+        if (expected) clusterIds.push(expected.clusterId);
+        await this.lockScaleRecommendations(client, clusterIds);
+        if (expected) {
+          const stored = await client.query(
+            'SELECT settings FROM scale_recommendation_settings WHERE cluster_id = $1',
+            [expected.clusterId],
+          );
+          const row = stored.rows[0];
+          const settings = row ? storedScaleRecommendationSettings(JSON.parse(row.settings)) : null;
+          if (!matchesScaleRecommendationSettings(settings, expected)) throw scaleWriteConflict();
+        }
+        for (const record of write.creates) {
+          if (activeOf(record)) {
+            const same = await client.query(
+              `SELECT 1 FROM scale_recommendations
+               WHERE cluster_id = $1 AND direction = $2
+                 AND (status = 'open' OR pending_verdict = 1)
+               LIMIT 1`,
+              [record.clusterId, record.direction],
+            );
+            if ((same.rowCount ?? 0) > 0) throw scaleWriteConflict();
+          }
+          const outInBatch = write.creates.some(
+            (each) =>
+              each.clusterId === record.clusterId && each.direction === 'out' && activeOf(each),
+          );
+          if (record.direction === 'in' && activeOf(record) && outInBatch) throw scaleWriteConflict();
+          if (record.direction === 'in' && activeOf(record)) {
+            const blocking = await client.query(
+              `SELECT 1 FROM scale_recommendations
+               WHERE cluster_id = $1 AND direction = 'out'
+                 AND (status = 'open' OR pending_verdict = 1)
+               LIMIT 1`,
+              [record.clusterId],
+            );
+            if ((blocking.rowCount ?? 0) > 0) throw scaleWriteConflict();
+          }
+          if (record.direction === 'in' && activeOf(record)) {
+            const latest = await client.query(
+              `SELECT * FROM scale_recommendations
+               WHERE cluster_id = $1 AND direction = 'in'
+               ORDER BY opened_at DESC, id DESC
+               LIMIT 1`,
+              [record.clusterId],
+            );
+            const stored = latest.rows[0] ? recommendationFromRow(latest.rows[0]) : null;
+            if (scaleInCreateCooling(stored, record.openedAt)) throw scaleWriteConflict();
+          }
+          await client.query(
+            `INSERT INTO scale_recommendations (${RECOMMENDATION_COLUMNS.join(', ')})
+             VALUES (${RECOMMENDATION_COLUMNS.map((_, index) => `$${index + 1}`).join(', ')})`,
+            recommendationParams(record),
+          );
+        }
+        for (const record of write.updates) {
+          const update = recommendationUpdate(record);
+          const result = await client.query(
+            `UPDATE scale_recommendations
+             SET ${update.columns.map((column, index) => `${column} = $${index + 1}`).join(', ')}
+             WHERE id = $${update.columns.length + 1} AND revision = $${update.columns.length + 2}`,
+            [...update.params, update.id, update.expectedRevision],
+          );
+          if ((result.rowCount ?? 0) === 0) throw scaleWriteConflict();
+        }
+        const cleared: ScaleRecommendation[] = [];
+        for (const created of write.creates) {
+          if (created.direction !== 'out' || !activeOf(created)) continue;
+          const openIn = await client.query(
+            `SELECT * FROM scale_recommendations
+             WHERE cluster_id = $1 AND direction = 'in' AND status = 'open'`,
+            [created.clusterId],
+          );
+          for (const row of openIn.rows) {
+            const record = recommendationFromRow(row);
+            // The open read is after the updates, so a record this batch closed is gone.
+            // One it left open is still cleared. One that changed after the scale-out
+            // was evaluated is not: the batch rolls back instead.
+            if (record.updatedAt > created.updatedAt) throw scaleWriteConflict();
+            const next: ScaleRecommendation = {
+              ...record,
+              status: 'cleared',
+              closedAt: created.updatedAt,
+              updatedAt: Math.max(record.updatedAt, created.updatedAt),
+              clearedReason: 'scale_out',
+            };
+            const update = recommendationUpdate(next);
+            const result = await client.query(
+              `UPDATE scale_recommendations
+               SET ${update.columns.map((column, index) => `${column} = $${index + 1}`).join(', ')}
+               WHERE id = $${update.columns.length + 1} AND revision = $${update.columns.length + 2}`,
+              [...update.params, update.id, update.expectedRevision],
+            );
+            if ((result.rowCount ?? 0) === 0) throw scaleWriteConflict();
+            cleared.push({ ...next, revision: record.revision + 1 });
+          }
+        }
+        return { applied: true, cleared };
+      });
+    } catch (error) {
+      if (scaleRecommendationTaken(error)) return { applied: false, cleared: [] };
       throw error;
     }
   }
@@ -5100,6 +5300,10 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (!this.pool) throw new Error('Database not initialized');
     const where = ['cluster_id = $1'];
     const params: unknown[] = [query.clusterId];
+    if (query.directions?.length) {
+      params.push(query.directions);
+      where.push(`direction = ANY($${params.length})`);
+    }
     if (query.statuses?.length) {
       params.push(query.statuses);
       where.push(`status = ANY($${params.length})`);
