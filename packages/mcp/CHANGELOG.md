@@ -5,6 +5,41 @@ All notable changes to `@betterdb/mcp` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.0] - 2026-12-08
+
+Needs BetterDB Monitor 0.58.0 or later for the new tools; older monitors answer
+them with `404`.
+
+### Added
+
+- `list_placement_actions`: the slot-move actions of a cluster, newest first,
+  with their state (`proposed`, `approved`, `running`, `verifying`,
+  `succeeded`, `ineffective`, `rolled_back` and the others), plan, verdict
+  and who approved them. Filter by state and creation time, and page with
+  `cursor` and `limit`. *(Pro)*
+- `approve_placement_action`: approve a proposed slot move in Approve mode
+  and start it. Pass `moves` exactly as `plan.moves` shows them; if the plan
+  changed since it was read, nothing moves and the tool returns
+  `plan_changed`. Needs an admin token when sign-in is on. *(Pro)*
+- `reject_placement_action`: reject a proposed slot move. For 30 minutes no
+  plan is proposed that sends any of its slots to the same target. *(Pro)*
+- `cancel_placement_action`: cancel the slot migrations of a running
+  placement action. Slots already moved stay where they are. *(Pro)*
+- `rollback_placement_action`: move the slots of a finished placement action
+  back to their source, within 24 hours of the move or of a failed or blocked
+  rollback. *(Pro)*
+
+### Changed
+
+- `get_placement_status` describes the Approve and Auto modes and the new
+  fields: `connectionName`, `autoOptIn`, `autoDrop`, `autoWarmUntil`,
+  `autoHold` and `pausedAt`. It also lists the new support reasons
+  `module_unsupported`, `tier`, `auto_flag_off` and `host_changed`. A status
+  read can drop a cluster from Auto to Approve when its opt-in no longer
+  holds.
+- Errors from the monitor now carry the server's own message, such as the
+  reason a slot move waits or was refused, instead of only the status code.
+
 ## [1.7.0] - 2026-11-30
 
 ### Added

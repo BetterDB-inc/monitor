@@ -6,10 +6,10 @@ type: application
 # apps/api/package.json, all set by `node scripts/bump-version.mjs <X.Y.Z>`
 # and checked on every PR by scripts/check-chart-version.sh. Pushing tag
 # v<X.Y.Z> publishes the chart once both images are on Docker Hub.
-version: 0.57.0
+version: 0.58.0
 # Monitor release the chart defaults to. The default image tag is
 # "<appVersion>-no-ai" (the standard image); see values.yaml image.tag.
-appVersion: "0.57.0"
+appVersion: "0.58.0"
 icon: https://docs.betterdb.com/assets/images/favicon.svg
 keywords:
   - valkey
@@ -36,9 +36,9 @@ annotations:
       url: https://github.com/BetterDB-inc/monitor
   artifacthub.io/images: |
     - name: monitor
-      image: betterdb/monitor:0.57.0-no-ai
+      image: betterdb/monitor:0.58.0-no-ai
     - name: monitor-ai
-      image: betterdb/monitor:0.57.0
+      image: betterdb/monitor:0.58.0
   # PGP provenance: the chart is signed in CI; this points Artifact Hub at the
   # public key so it verifies the .prov and shows the Signed badge.
   artifacthub.io/signKey: |
