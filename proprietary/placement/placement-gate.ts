@@ -8,6 +8,7 @@ import type {
   PlacementSettings,
 } from '@betterdb/shared';
 import { autoBudgetOf, placementLatencyLimitMs, windowStartMinute } from '@betterdb/shared';
+import type { StaleClients } from './placement-redirects';
 
 export const PLACEMENT_EPOCH_WINDOW_MS = 5 * 60_000;
 export const PLACEMENT_BUDGET_USED: PlacementBlocker = {
@@ -112,6 +113,7 @@ export interface PlacementGateFacts {
   moveBytes: number;
   sourceTriggerFiredAt: number | null;
   quarantinedShardIds: string[];
+  staleClients?: StaleClients | null;
   churnSlots: { cooldown: number; noReturn: number } | null;
   actionMoves: PlacementGateMove[];
   // Latest opening of each level metric on each node, including one that has
@@ -183,7 +185,12 @@ const ROLLBACK_KINDS = new Set<PlacementBlockerKind>([
   'unknown',
 ]);
 
-const AUTO_ONLY = new Set<PlacementBlockerKind>(['coverage', 'outside_window', 'quarantined']);
+const AUTO_ONLY = new Set<PlacementBlockerKind>([
+  'coverage',
+  'outside_window',
+  'quarantined',
+  'stale_clients',
+]);
 
 const WARNING_ONLY = new Set<PlacementBlockerKind>(['incident_history']);
 
@@ -471,6 +478,14 @@ export function placementGate(
   }
   if (facts.quarantinedShardIds.includes(facts.sourceShardId)) {
     raise('quarantined', 'source', 'A move off this shard was rolled back in the last 24 hours.');
+  }
+  if (facts.staleClients) {
+    const row = facts.staleClients.rows[0];
+    raise(
+      'stale_clients',
+      'cluster',
+      `After the slot move verified at ${new Date(facts.staleClients.verifiedAt).toISOString()}, clients kept sending ${Math.round(row.movedPerSecond)} requests/s to ${name(row.nodeId)} for slots it gave up: they did not refresh their slot map, so another move would redirect more of their traffic.`,
+    );
   }
   if (!insideMaintenanceWindow(settings.maintenanceWindows, now)) {
     raise('outside_window', 'cluster', 'Outside every maintenance window.');

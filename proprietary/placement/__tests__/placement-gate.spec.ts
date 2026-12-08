@@ -72,6 +72,7 @@ function facts(change: (facts: PlacementGateFacts) => void = () => {}): Placemen
     moveBytes: 0,
     sourceTriggerFiredAt: FIRED_AT,
     quarantinedShardIds: [],
+    staleClients: null,
     churnSlots: null,
     actionMoves: [],
     levelFirings: [],
@@ -803,6 +804,29 @@ describe('placementGate', () => {
       ['coverage', facts((f) => (nodeOf(f, 't2').collected = false)), settings(), 'coverage'],
       ['quarantined', facts((f) => (f.quarantinedShardIds = ['s1'])), settings(), 'quarantined'],
       ['outside_window', facts(), outsideWindow, 'outside_window'],
+      [
+        'stale_clients',
+        facts(
+          (f) =>
+            (f.staleClients = {
+              actionId: 'action-1',
+              verifiedAt: NOW - 60_000,
+              rows: [
+                {
+                  nodeId: 't1',
+                  movedPerSecond: 1240.4,
+                  beforePerSecond: null,
+                  commandsPerSecond: 19_000,
+                  shareOfRequests: 0.06,
+                  lastThirdPerSecond: 1200,
+                  sustained: true,
+                },
+              ],
+            }),
+        ),
+        settings(),
+        'stale_clients',
+      ],
     ];
 
     it.each(autoOnly)('blocks %s in auto and warns in approve', (_, built, policy, kind) => {
@@ -902,6 +926,21 @@ describe('placementGate', () => {
         f.budget.jobsUsed = 99;
         f.paused = true;
         f.quarantinedShardIds = ['s1'];
+        f.staleClients = {
+          actionId: 'action-1',
+          verifiedAt: NOW - 60_000,
+          rows: [
+            {
+              nodeId: 't1',
+              movedPerSecond: 500,
+              beforePerSecond: null,
+              commandsPerSecond: 20_000,
+              shareOfRequests: 0.02,
+              lastThirdPerSecond: 500,
+              sustained: true,
+            },
+          ],
+        };
         f.churnSlots = { cooldown: 3, noReturn: 3 };
         f.openEvents.push(
           { metricType: 'ghost_membership', nodeId: null, openedAt: NOW },

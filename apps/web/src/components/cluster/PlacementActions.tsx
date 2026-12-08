@@ -130,6 +130,34 @@ function WorseNodes({
   );
 }
 
+const percentOf = (share: number) => `${(share * 100).toFixed(share < 0.1 ? 1 : 0)}%`;
+
+function StaleClients({
+  verdict,
+  plan,
+  connectionId,
+}: {
+  verdict: PlacementVerdict;
+  plan: RebalancePlan;
+  connectionId: string;
+}) {
+  const rows = verdict.redirects?.filter((row) => row.sustained) ?? [];
+  const { nodes } = usePlacementNodes(connectionId);
+  if (rows.length === 0) return null;
+  return (
+    <ul
+      aria-label="Clients that did not follow the move"
+      className="list-disc pl-5 text-muted-foreground"
+    >
+      {rows.map((row) => (
+        <li key={row.nodeId}>
+          {`Clients kept sending ${Math.round(row.movedPerSecond)} requests/s to ${addressOf(row.nodeId, plan, nodes)} for slots it gave up (${percentOf(row.shareOfRequests)} of its requests) through the window. Their slot maps are stale, so each of those requests takes an extra round trip and part of the load stays on the old owner. Check that the clients or the proxy refresh their cluster topology on MOVED.`}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 const verifyWindowText = (verdict: PlacementVerdict) =>
   !verdict.windowMinutes ? '' : ` Measured over ${verdict.windowMinutes} minutes.`;
 
@@ -725,6 +753,12 @@ export function PlacementActions({
                 {worse.length > 0 && (
                   <WorseNodes connectionId={connectionId} plan={plan} worse={worse} />
                 )}
+                {(() => {
+                  const verdict = placementVerdictOf(action);
+                  return verdict ? (
+                    <StaleClients verdict={verdict} plan={plan} connectionId={connectionId} />
+                  ) : null;
+                })()}
                 {canMutate &&
                   mode !== 'observe' &&
                   canRollBack(action, rollbackOf(action), now) && (

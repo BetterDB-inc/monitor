@@ -92,6 +92,12 @@ import {
   type PlacementPingBaseline,
 } from './placement-guard';
 import { NodeCpuHistory, nodeCpuBeforeOf } from './placement-node-cpu';
+import {
+  NodeRedirectHistory,
+  judgeRedirects,
+  redirectsBeforeOf,
+  type RedirectRead,
+} from './placement-redirects';
 import { verifyMove, type VerifyMoveSample } from './placement-verifier';
 import {
   PLACEMENT_ROLLBACK_BLOCKED_MS,
@@ -582,6 +588,7 @@ export class PlacementRunner implements SlotMoveFollower {
   private proposer: (() => Promise<void>) | null = null;
   private autoPause: ((seedId: string, jobName: string) => Promise<boolean>) | null = null;
   private readonly nodeCpu = new Map<string, NodeCpuHistory>();
+  private readonly redirects = new Map<string, NodeRedirectHistory>();
   private readonly verifyPings = new Map<string, VerifyMoveSample[]>();
 
   constructor(deps: PlacementRunnerDeps) {
@@ -647,6 +654,12 @@ export class PlacementRunner implements SlotMoveFollower {
     this.nodeCpu.set(seedId, history);
   }
 
+  observeNodeRedirects(seedId: string, read: RedirectRead): void {
+    const history = this.redirects.get(seedId) ?? new NodeRedirectHistory();
+    history.add(read);
+    this.redirects.set(seedId, history);
+  }
+
   private loadBeforeOf(
     seedId: string,
     policy: PlacementRunPolicy,
@@ -656,10 +669,15 @@ export class PlacementRunner implements SlotMoveFollower {
       this.nodeCpu
         .get(seedId)
         ?.rate(now - placementVerifyMinutes(policy.settings) * MINUTE_MS, now) ?? {};
+    const redirects =
+      this.redirects
+        .get(seedId)
+        ?.rate(now - placementVerifyMinutes(policy.settings) * MINUTE_MS, now) ?? {};
     return {
       pings: policy.pingBaseline ?? [],
       monitorId: this.monitorId,
       ...(Object.keys(nodeCpu).length > 0 ? { nodeCpu } : {}),
+      ...(Object.keys(redirects).length > 0 ? { redirects } : {}),
     };
   }
 
@@ -2268,7 +2286,7 @@ export class PlacementRunner implements SlotMoveFollower {
       .slice(SHARD_LOAD_SETTLE_SAMPLES)
       .map((sample) => ({ ...sample, pingP50Ms: {} }));
     const pings = this.verifyPings.get(action.id) ?? [];
-    return verifyMove({
+    const verdict = verifyMove({
       nodeBefore: nodeCpuBeforeOf(action.loadBefore),
       pingBefore: Object.fromEntries(
         pingBaselineOf(action.loadBefore).map((row) => [row.nodeId, row.p50Ms]),
@@ -2284,6 +2302,22 @@ export class PlacementRunner implements SlotMoveFollower {
       settings: action.settingsSnapshot,
       window: { from, to },
     });
+    const redirects = judgeRedirects({
+      sources: [...new Set(done.map((step) => step.sourceNodeId))],
+      before: redirectsBeforeOf(action.loadBefore),
+      samples: (this.redirects.get(seedId)?.samples(from, to) ?? []).slice(
+        SHARD_LOAD_SETTLE_SAMPLES,
+      ),
+      window: { from, to },
+    });
+    if (!redirects) return verdict;
+    return {
+      ...verdict,
+      redirects,
+      ...(redirects.some((row) => row.sustained)
+        ? { explanation: 'stale_slot_maps' as const }
+        : {}),
+    };
   }
 
   async followRuns(connectionId: string): Promise<RebalanceRunView[]> {
@@ -3146,6 +3180,7 @@ export class PlacementRunner implements SlotMoveFollower {
       this.followedAt.delete(connectionId);
       this.recentSteps.delete(connectionId);
       this.nodeCpu.delete(connectionId);
+      this.redirects.delete(connectionId);
       if ((await openOf()).length === 0) {
         this.removed.delete(connectionId);
         this.noteGuarded();

@@ -4681,8 +4681,28 @@ describe('PlacementRunner', () => {
         cpuSec[node] = (cpuSec[node] ?? 0) + (rate * READ_MS) / 1_000_000_000;
       }
       one.observeNodeCpu('seed', now, { ...cpuSec });
+      if (redirectRates) {
+        for (const [node, rate] of Object.entries(redirectRates)) {
+          movedCount[node] = (movedCount[node] ?? 0) + (rate(now) * READ_MS) / 1_000;
+          commandCount[node] = (commandCount[node] ?? 0) + (20_000 * READ_MS) / 1_000;
+        }
+        one.observeNodeRedirects('seed', {
+          at: now,
+          movedByNode: { ...movedCount },
+          commandsByNode: { ...commandCount },
+          atByNode: {},
+        });
+      }
     };
     let lastRates: Record<string, number> = BEFORE;
+    let redirectRates: Record<string, (at: number) => number> | null = null;
+    let movedCount: Record<string, number> = {};
+    let commandCount: Record<string, number> = {};
+    beforeEach(() => {
+      redirectRates = null;
+      movedCount = {};
+      commandCount = {};
+    });
 
     const runFor = async (ms: number, rates: Record<string, number> | null) => {
       for (let passed = 0; passed < ms; passed += READ_MS) {
@@ -4972,6 +4992,97 @@ describe('PlacementRunner', () => {
       expect(action.verdict).toMatchObject({ verdict: 'ineffective' });
       expect(port.resolved).toEqual([['event-1']]);
       expect(await store.getPlacementAction('action-2')).toBeNull();
+    });
+
+    describe('MOVED replies', () => {
+      let staleFrom = Infinity;
+      const STALE = { src: (at: number) => (at >= staleFrom ? 500 : 0) };
+      beforeEach(() => {
+        staleFrom = Infinity;
+      });
+
+      it('stores the MOVED rate of every primary over verifyMinutes before the move', async () => {
+        redirectRates = { src: () => 30, t1: () => 0 };
+
+        await start();
+
+        const { redirects } = (await stored()).loadBefore as { redirects: Record<string, number> };
+        expect(redirects.src).toBeCloseTo(30);
+        expect(redirects.t1).toBeCloseTo(0);
+      });
+
+      it('stores no redirects before the move when none were read', async () => {
+        await start();
+
+        expect((await stored()).loadBefore).not.toHaveProperty('redirects');
+      });
+
+      it('records a stale rate on the source of a pass without changing the verdict or the state', async () => {
+        redirectRates = STALE;
+        await start();
+        staleFrom = now;
+
+        await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+        const stale = await stored();
+        expect(stale.state).toBe('succeeded');
+        expect(stale.verdict).toMatchObject({
+          verdict: 'pass',
+          worse: [],
+          explanation: 'stale_slot_maps',
+          redirects: [{ nodeId: 'src', sustained: true }],
+        });
+        const { redirects, explanation, ...rest } = stale.verdict as unknown as Record<
+          string,
+          unknown
+        >;
+        expect(redirects).toHaveLength(1);
+        expect(explanation).toBe('stale_slot_maps');
+        expect(rest.measuredNodeRatio).toBeCloseTo(350 / 237.5);
+        expect(stale.loadMeasured).toEqual({ measuredNodeRatio: rest.measuredNodeRatio });
+      });
+
+      it('keeps an ineffective move ineffective, and rolls nothing back', async () => {
+        redirectRates = STALE;
+        await start();
+        staleFrom = now;
+
+        await runFor(MINUTE + 10 * MINUTE + READ_MS, { ...PROJECTED, src: 500_000 });
+
+        const action = await stored();
+        expect(action.state).toBe('ineffective');
+        expect(action.verdict).toMatchObject({
+          verdict: 'ineffective',
+          explanation: 'stale_slot_maps',
+        });
+        expect(await store.getPlacementAction('action-2')).toBeNull();
+      });
+
+      it('still rolls back a worse move, with the rows on its verdict', async () => {
+        redirectRates = STALE;
+        await start();
+        staleFrom = now;
+        port.pings.set('t1', 80);
+
+        await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+        const action = await stored();
+        expect(['rolling_back', 'rolled_back']).toContain(action.state);
+        expect(action.verdict).toMatchObject({
+          verdict: 'worse',
+          redirects: [{ nodeId: 'src', sustained: true }],
+        });
+      });
+
+      it('adds no key to the verdict when no redirects were read', async () => {
+        await start();
+
+        await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+        const verdict = (await stored()).verdict as object;
+        expect(verdict).not.toHaveProperty('redirects');
+        expect(verdict).not.toHaveProperty('explanation');
+      });
     });
 
     it('ends a move inconclusive when no node CPU was read', async () => {
