@@ -471,7 +471,7 @@ describe('timedSnapshot', () => {
     job: { state: 'running', ...over },
   });
   const running = (job: ReturnType<typeof before>, phase: string | undefined, now: number) =>
-    timedSnapshot(job, phase, 'running', now);
+    timedSnapshot(job, phase, 'running', now, now);
 
   it('starts the clock at the last read before the snapshot', () => {
     expect(running(before(), 'waiting-to-snapshot', 5_000)).toEqual({ snapshotStartAfter: 5_000 });
@@ -487,14 +487,18 @@ describe('timedSnapshot', () => {
   it('never times a snapshot whose start was not seen', () => {
     expect(running(before(), 'snapshotting', 5_000)).toEqual({ snapshotUntimed: true });
     expect(running(before(), 'replicating', 5_000)).toEqual({ snapshotUntimed: true });
-    expect(timedSnapshot(before(), undefined, 'done', 5_000)).toEqual({ snapshotUntimed: true });
+    expect(timedSnapshot(before(), undefined, 'done', 5_000, 5_000)).toEqual({
+      snapshotUntimed: true,
+    });
   });
 
   it('never times a job that vanished from snapshotting, as in the wait for slot ownership', () => {
     const started = before({ snapshotStartedAt: 1_000 });
 
     expect(running(started, undefined, 11_000)).toEqual({});
-    expect(timedSnapshot(started, undefined, 'done', 21_000)).toEqual({ snapshotUntimed: true });
+    expect(timedSnapshot(started, undefined, 'done', 21_000, 21_000)).toEqual({
+      snapshotUntimed: true,
+    });
   });
 
   it('does not stamp while still snapshotting or back before it', () => {
@@ -510,7 +514,7 @@ describe('timedSnapshot', () => {
     expect(running(timed, 'replicating', 9_000)).toEqual({});
   });
 
-  it('is never shorter than the snapshot, wherever it falls between 5 s follows', () => {
+  it('is never shorter than the snapshot, wherever it falls between 5 s follows of reads up to 4 s old', () => {
     for (let seed = 0; seed < 200; seed += 1) {
       const start = 1 + ((seed * 7_919) % 20_000);
       const end = start + 5_000 + ((seed * 104_729) % 60_000);
@@ -518,7 +522,8 @@ describe('timedSnapshot', () => {
       for (let now = 5_000; now <= end + 5_000; now += 5_000) {
         const phase =
           now < start ? 'waiting-to-snapshot' : now < end ? 'snapshotting' : 'replicating';
-        job = { ...job, ...timedSnapshot({ job }, phase, 'running', now) };
+        const handledAt = now + (seed % 5) * 1_000;
+        job = { ...job, ...timedSnapshot({ job }, phase, 'running', handledAt, now) };
       }
 
       expect(job.snapshotMs).toBeGreaterThanOrEqual(end - start);

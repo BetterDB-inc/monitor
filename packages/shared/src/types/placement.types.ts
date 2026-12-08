@@ -496,7 +496,7 @@ export interface PlacementStepJob {
   exportPeakBytes?: number;
   /** client_output_buffer_limit_disconnections on the source when the step was first seen running. */
   exportDisconnectsBefore?: number;
-  /** The latest time the snapshot had not started: the send, or a follow that saw an earlier phase. */
+  /** The latest time the snapshot had not started: the send, or the start of a read that saw an earlier phase. */
   snapshotStartAfter?: number;
   /** `snapshotStartAfter` as it was when a follow first saw `snapshotting`. */
   snapshotStartedAt?: number;

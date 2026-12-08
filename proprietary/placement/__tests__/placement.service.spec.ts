@@ -4939,6 +4939,26 @@ describe('PlacementService in Approve mode', () => {
       );
     });
 
+    it.each([
+      [undefined, 1],
+      [0, 0],
+    ])('for a single move of %s bytes gives %i size warnings', async (moveBytes, count) => {
+      const { service, anomaly } = await approving();
+      anomaly.slotBytesInOf.mockReturnValue(4 * MIB);
+
+      const result = await service.gateFor('seed', { ...subject(), moveBytes }, 'approve', {
+        now: Date.now(),
+      });
+
+      expect(result.blockers.map((each) => each.kind)).not.toContain('export_buffer');
+      const rows = exportRows(result);
+      expect(rows).toHaveLength(count);
+      for (const row of rows) {
+        expect(row).toMatchObject({ kind: 'export_buffer_estimate' });
+        expect(row.detail).toContain('The size of the move to b is not known yet');
+      }
+    });
+
     it('passes the stored bytes of each step to the gate of a listed proposal', async () => {
       const { service, storage, anomaly } = await approving();
       anomaly.slotBytesInOf.mockReturnValue(4 * MIB);

@@ -332,11 +332,13 @@ export function exportViewOf(step: Pick<PlacementStep, 'job' | 'sourceNodeId'>, 
   );
 }
 
+/** `readFrom` is when the read of `report` was started, at or before anything it shows. */
 export function followStep(
   step: PlacementStep,
   report: RunReport,
   nodes: readonly RunNode[],
   now: number,
+  readFrom: number = now,
 ): PlacementStep {
   if (step.state !== 'running') return step;
   const next = stepFromRun(step, followRun(stepAsRun(step), report, nodes, now), now);
@@ -351,42 +353,48 @@ export function followStep(
       ...exportFieldsOf(step.job),
       ...next.job,
       ...(seen.length > 0 ? { exportPeakBytes: Math.max(...seen) } : {}),
-      ...timedSnapshot(step, exportView?.phase, next.state, now),
+      ...timedSnapshot(step, exportView?.phase, next.state, now, readFrom),
     },
   };
 }
 
 /** What a recovery can say about the snapshot's start: only an earlier phase brackets it. */
-const snapshotStartOf = (phase: string | undefined, now: number) =>
-  phase !== undefined && BEFORE_SNAPSHOT.has(phase)
-    ? { snapshotStartAfter: now }
-    : { snapshotUntimed: true as const };
+function snapshotStartOf(
+  step: PlacementStep,
+  jobName: string | undefined,
+  report: RunReport,
+  readFrom: number,
+): Partial<PlacementStepJob> {
+  if (step.job?.snapshotUntimed || step.job?.snapshotStartedAt !== undefined) return {};
+  const phase = exportViewOf({ ...step, job: { state: 'running', jobName } }, report)?.phase;
+  return phase !== undefined && BEFORE_SNAPSHOT.has(phase)
+    ? { snapshotStartAfter: Math.max(step.job?.snapshotStartAfter ?? 0, readFrom) }
+    : { snapshotUntimed: true };
+}
 
 export function recoverStep(
   step: PlacementStep,
   report: RunReport,
   nodes: readonly RunNode[],
   now: number,
+  readFrom: number = now,
 ): PlacementStep {
   if (step.state !== 'sending' && step.state !== 'running') return step;
-  if (step.state === 'running') {
-    const clockSettled =
-      step.job?.snapshotUntimed !== undefined || step.job?.snapshotStartedAt !== undefined;
-    const seen = clockSettled
-      ? step
-      : {
-          ...step,
-          job: {
-            ...(step.job ?? { state: 'starting' as const }),
-            ...snapshotStartOf(exportViewOf(step, report)?.phase, now),
-          },
-        };
-    if (step.job?.jobName !== undefined) return seen;
-    step = seen;
-  }
   const run = stepAsRun(step);
   const [job] = run.jobs;
-  const listed = report.jobViews.find((entry) => matchesJob(run, job, entry));
+  const known = step.job?.jobName;
+  // A step just sent has no job name until its first follow: match its job before judging the clock.
+  const listed =
+    step.state === 'running' && known !== undefined
+      ? undefined
+      : report.jobViews.find((entry) => matchesJob(run, job, entry));
+  const start = snapshotStartOf(step, known ?? listed?.jobName, report, readFrom);
+  if (step.state === 'running') {
+    if (Object.keys(start).length > 0) {
+      step = { ...step, job: { ...(step.job ?? { state: 'starting' }), ...start } };
+    }
+    if (known !== undefined) return step;
+  }
   if (listed?.jobName !== undefined) {
     return {
       ...step,
@@ -396,13 +404,7 @@ export function recoverStep(
         jobName: listed.jobName,
         state: 'running',
         phase: listed.phase,
-        ...(step.job?.snapshotStartedAt === undefined && !step.job?.snapshotUntimed
-          ? snapshotStartOf(
-              exportViewOf({ ...step, job: { state: 'running', jobName: listed.jobName } }, report)
-                ?.phase,
-              now,
-            )
-          : {}),
+        ...start,
       }),
       startedAt: step.startedAt ?? now,
     };

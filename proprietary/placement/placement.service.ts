@@ -1593,7 +1593,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
         slots: slotsOf(move.ranges).length,
         bytes:
           subject.moveBytesEach?.[index] ??
-          (subject.moves?.length === 1 ? (subject.moveBytes ?? 0) : null),
+          (subject.moves?.length === 1 ? (subject.moveBytes ?? null) : null),
         writeBytesPerSecond: this.anomaly.slotBytesInOf(seedId, sourceId, move.ranges),
       })),
     };

@@ -7809,6 +7809,35 @@ describe('PlacementRunner', () => {
       expect(step.job?.snapshotStartedAt).toBe(step.sendingAt);
     });
 
+    it('starts the snapshot clock when a slow or handed-over read was started', async () => {
+      store = new MemoryAdapter();
+      await store.initialize();
+      ids = 0;
+      const fresh = new FakePort();
+      fresh.plans.set('src', plan('src', ['t1']));
+      const two = runner(fresh, 'instance-6:host-a');
+      await two.run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+      const startAfter = async () => (await stored()).steps[0].job?.snapshotStartAfter;
+
+      now += 5_000;
+      const readAt = now;
+      const waiting = listed('waiting-to-snapshot');
+      fresh.readSlotMoves = async () => {
+        now += 4_000;
+        return { report: waiting, nodes: fresh.nodes };
+      };
+      await two.followRuns('seed-a');
+      expect(await startAfter()).toBe(readAt);
+
+      now += 5_000;
+      await two.followOnPoll('seed-a', {
+        report: waiting,
+        reportReadFrom: now - 3_000,
+        nodes: fresh.nodes,
+      });
+      expect(await startAfter()).toBe(now - 3_000);
+    });
+
     it('keeps the higher peak when a slower write of a lower one is still pending', async () => {
       const update = store.updatePlacementStep.bind(store);
       let release: () => void = () => {};

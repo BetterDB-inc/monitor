@@ -1090,6 +1090,59 @@ describe('export buffer fields', () => {
     expect(recovered(seen, 'snapshotting')).toBe(seen);
   });
 
+  it('followStep starts the clock when the read of a waiting view was started', () => {
+    const follow = (from: PlacementStep, phase: string, at: number, readFrom: number) =>
+      followStep(from, report({ jobViews: [view(phase)] }), before(), at, readFrom);
+    const sent = running({ jobName: 'j1', state: 'running', snapshotStartAfter: NOW - 5_000 });
+    // Read at 0 s and handled at 4 s; the snapshot runs from 1 s to 21 s.
+    const waiting = follow(sent, 'waiting-to-snapshot', NOW + 4_000, NOW);
+    const started = follow(waiting, 'snapshotting', NOW + 6_000, NOW + 5_000);
+    const left = follow(started, 'replicating', NOW + 22_000, NOW + 21_000);
+
+    expect(left.job?.snapshotMs).toBe(22_000);
+  });
+
+  it('never moves the start back for a read older than the send', () => {
+    const sent = running({ jobName: 'j1', state: 'running', snapshotStartAfter: NOW - 1_000 });
+    const stale = report({ jobViews: [view('waiting-to-snapshot')] });
+
+    expect(followStep(sent, stale, before(), NOW, NOW - 9_000).job?.snapshotStartAfter).toBe(
+      NOW - 1_000,
+    );
+    expect(recoverStep(sent, stale, before(), NOW, NOW - 9_000).job?.snapshotStartAfter).toBe(
+      NOW - 1_000,
+    );
+  });
+
+  it('recoverStep keeps the clock of a running step it finds by its slots, still waiting', () => {
+    const unnamed = running({ state: 'starting', snapshotStartAfter: NOW - 60_000 });
+    const adopted = recoverStep(
+      unnamed,
+      report({ jobViews: [exporting('waiting-to-snapshot')] }),
+      before(),
+      NOW,
+      NOW - 2_000,
+    );
+    const follow = (from: PlacementStep, phase: string, at: number) =>
+      followStep(from, report({ jobViews: [exporting(phase)] }), before(), at);
+    const left = follow(follow(adopted, 'snapshotting', NOW + 5_000), 'replicating', NOW + 30_000);
+
+    expect(adopted.job).toMatchObject({ jobName: 'j1', snapshotStartAfter: NOW - 2_000 });
+    expect(left.job?.snapshotMs).toBe(32_000);
+  });
+
+  it.each([
+    ['already snapshotting', [exporting('snapshotting')]],
+    ['listed only by its target', [importing('waiting-to-snapshot')]],
+    ['not listed', []],
+  ])('recoverStep leaves an unnamed running step untimed when its job is %s', (_, jobViews) => {
+    const unnamed = running({ state: 'starting', snapshotStartAfter: NOW - 60_000 });
+
+    expect(recoverStep(unnamed, report({ jobViews }), before(), NOW).job?.snapshotUntimed).toBe(
+      true,
+    );
+  });
+
   it('recoverStep never times a running job it finds no view of', () => {
     const lost = recoverStep(
       running({ jobName: 'j1', state: 'running', snapshotStartAfter: NOW - 60_000 }),

@@ -167,11 +167,11 @@ export class EmulatedCluster {
     this.readsOnly = true;
   }
 
-  /** The node's master_repl_offset rate: null until two reads at least 10 s apart. */
+  /** The node's master_repl_offset rate: null until two reads at least 30 s apart. */
   replicationRateOf(nodeId: string): number | null {
     const first = this.streamReadAt.get(nodeId);
     if (first === undefined) this.streamReadAt.set(nodeId, this.clock.now);
-    if (first === undefined || this.clock.now - first < 10_000) return null;
+    if (first === undefined || this.clock.now - first < 30_000) return null;
     if (this.readsOnly) return 0;
     let total = 0;
     for (let slot = 0; slot < TOTAL_SLOTS; slot++) {

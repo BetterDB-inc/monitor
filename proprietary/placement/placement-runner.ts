@@ -206,7 +206,7 @@ export interface SlotMovePort {
 export interface SlotMoveFollower {
   followOnPoll(
     connectionId: string,
-    read: { report?: RunReport; nodes?: readonly RunNode[] },
+    read: { report?: RunReport; reportReadFrom?: number; nodes?: readonly RunNode[] },
   ): Promise<void>;
   followIsDue(connectionId: string, now: number): boolean;
   followsWithOwnRead(connectionId: string): boolean;
@@ -2233,7 +2233,7 @@ export class PlacementRunner implements SlotMoveFollower {
 
   async followOnPoll(
     connectionId: string,
-    read: { report?: RunReport; nodes?: readonly RunNode[] },
+    read: { report?: RunReport; reportReadFrom?: number; nodes?: readonly RunNode[] },
   ): Promise<void> {
     const seedId = this.port.seedOf(connectionId);
     if (this.liveSteps(seedId).length === 0) return;
@@ -2242,6 +2242,7 @@ export class PlacementRunner implements SlotMoveFollower {
       await this.follow(seedId, {
         connectionId,
         report: read.report,
+        reportReadFrom: read.reportReadFrom,
         nodes: settling ? undefined : read.nodes,
       });
     } catch (err) {
@@ -2254,6 +2255,8 @@ export class PlacementRunner implements SlotMoveFollower {
     options: {
       connectionId?: string;
       report?: RunReport;
+      /** When the read of `report` was started. */
+      reportReadFrom?: number;
       nodes?: readonly RunNode[];
       force?: boolean;
       fallback?: boolean;
@@ -2277,6 +2280,8 @@ export class PlacementRunner implements SlotMoveFollower {
       this.followedAt.set(seedId, now);
       try {
         const via = options.connectionId ?? seedId;
+        // The views of a report can be as old as the start of its read.
+        const readFrom = options.report ? (options.reportReadFrom ?? now) : this.now();
         if (options.report && options.nodes) {
           read = { report: options.report, nodes: [] };
         } else if (options.report) {
@@ -2292,9 +2297,9 @@ export class PlacementRunner implements SlotMoveFollower {
           const next =
             latest.state === 'sending'
               ? now - (latest.sendingAt ?? now) >= REBALANCE_JOB_LISTING_GRACE_MS
-                ? recoverStep(latest, read.report, nodes, now)
+                ? recoverStep(latest, read.report, nodes, now, readFrom)
                 : latest
-              : followStep(latest, read.report, nodes, this.now());
+              : followStep(latest, read.report, nodes, this.now(), readFrom);
           const written = await this.patchStep(current, latest, next, [latest.state]);
           await this.reportRecoveredStart(written, latest, options.connectionId ?? seedId);
           await this.observeExport(via, seedId, entry.action.id, step.index);
@@ -3436,13 +3441,14 @@ export class PlacementRunner implements SlotMoveFollower {
             now - (step.sendingAt ?? 0) >= REBALANCE_JOB_LISTING_GRACE_MS,
         );
         if (pending.length === 0) continue;
+        const readFrom = this.now();
         const read = await this.port.readSlotMoves(seedId);
         for (const { entry, step } of pending) {
           const current = this.entryOf(seedId, entry.action.id);
           const written = await this.patchStep(
             current,
             step,
-            recoverStep(step, read.report, read.nodes, now),
+            recoverStep(step, read.report, read.nodes, now, readFrom),
             [step.state],
           );
           await this.reportRecoveredStart(written, step, seedId);

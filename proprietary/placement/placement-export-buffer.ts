@@ -1,6 +1,7 @@
 import type { PlacementBlocker, PlacementStep, PlacementStepJob } from '@betterdb/shared';
 import { median } from '../latency-regression/regression-detector';
 import { parseSlaveOutputBufferLimit } from '../anomaly-detection/cob-pressure-detector';
+import { SHARD_LOAD_SMOOTHING_MS } from '@app/cluster/shard-load';
 
 const MIB = 1024 ** 2;
 
@@ -95,6 +96,39 @@ export function exportRateOf(steps: readonly TimedStep[]): ExportRate {
   return rates.length === 0
     ? { bytesPerSecond: PLACEMENT_EXPORT_RATE_ASSUMED, measured: false, steps: 0 }
     : { bytesPerSecond: median(rates), measured: true, steps: rates.length };
+}
+
+export interface WriteStream {
+  /** First read of this unbroken series. */
+  since: number;
+  at: number;
+  offset: number;
+  /** Smoothed sum, short of the rate by the weight the series does not cover yet. */
+  smoothed: number;
+}
+
+/**
+ * Adds a read of master_repl_offset, smoothed with the time constant of the slot rates it is
+ * compared with. A gap longer than that constant, or an offset that went back, starts over.
+ */
+export function observeWriteStream(
+  prior: WriteStream | null,
+  offset: number,
+  at: number,
+): WriteStream {
+  if (!prior || at - prior.at > SHARD_LOAD_SMOOTHING_MS || offset < prior.offset) {
+    return { since: at, at, offset, smoothed: 0 };
+  }
+  if (at <= prior.at) return prior;
+  const rate = ((offset - prior.offset) * 1000) / (at - prior.at);
+  const weight = 1 - Math.exp(-(at - prior.at) / SHARD_LOAD_SMOOTHING_MS);
+  return { ...prior, at, offset, smoothed: prior.smoothed + weight * (rate - prior.smoothed) };
+}
+
+/** Bytes per second of the stream; null until the series covers the slot rates' time constant. */
+export function writeStreamRate(stream: WriteStream | null): number | null {
+  if (!stream || stream.at - stream.since < SHARD_LOAD_SMOOTHING_MS) return null;
+  return stream.smoothed / (1 - Math.exp(-(stream.at - stream.since) / SHARD_LOAD_SMOOTHING_MS));
 }
 
 export type ExportBreach = 'none' | 'soft' | 'hard';
@@ -208,7 +242,7 @@ export interface PlacementExportFacts {
   /** null when CONFIG GET or INFO replication could not be read. */
   limit: ExportBufferLimit | null;
   rate: ExportRate;
-  /** Shard-wide write stream of the source (master_repl_offset per second); null until measured. */
+  /** Shard-wide write stream of the source, smoothed as the slot rates are; null until measured. */
   sourceWriteBytesPerSecond: number | null;
   moves: PlacementExportMove[];
   overrun: PlacementExportOverrun | null;
@@ -357,15 +391,17 @@ export function mergeExportFields(
 }
 
 /**
- * Times a snapshot on the source's export phases, from the last read before it started to the first
- * read after it ended, so the result is never shorter than the snapshot. A start or an end that was
- * not seen leaves the step untimed.
+ * Times a snapshot on the source's export phases, from the start of the last read before it started
+ * to when the first read after it ended was handled, so the result is never shorter than the
+ * snapshot. A start or an end that was not seen leaves the step untimed. `readFrom` is when the
+ * read of `exportPhase` was started: the phase can be that old by `now`.
  */
 export function timedSnapshot(
   before: Pick<PlacementStep, 'job'>,
   exportPhase: string | undefined,
   stepState: PlacementStep['state'],
   now: number,
+  readFrom: number,
 ): Partial<PlacementStepJob> {
   if (before.job?.snapshotUntimed || before.job?.snapshotEndedAt !== undefined) return {};
   const started = before.job?.snapshotStartedAt;
@@ -375,7 +411,7 @@ export function timedSnapshot(
     !BEFORE_SNAPSHOT.has(exportPhase);
   if (started === undefined) {
     if (exportPhase !== undefined && BEFORE_SNAPSHOT.has(exportPhase)) {
-      return { snapshotStartAfter: now };
+      return { snapshotStartAfter: Math.max(before.job?.snapshotStartAfter ?? 0, readFrom) };
     }
     if (exportPhase === 'snapshotting') {
       const after = before.job?.snapshotStartAfter;

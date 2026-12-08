@@ -163,7 +163,13 @@ import {
 import { readPlacementPrimaryFacts, unreadableAmong } from '../placement/placement-primaries';
 import type { PlacementGateIncident, PlacementGateSignal } from '../placement/placement-gate';
 import type { PlacementIncidentsRead } from '../placement/placement-facts';
-import { exportLimitFrom, type ExportBufferLimit } from '../placement/placement-export-buffer';
+import {
+  exportLimitFrom,
+  observeWriteStream,
+  writeStreamRate,
+  type ExportBufferLimit,
+  type WriteStream,
+} from '../placement/placement-export-buffer';
 import { slotsOf } from '../placement/placement-steps';
 import {
   PLACEMENT_GATE_EVENT_TYPES,
@@ -731,6 +737,9 @@ const SEED_RETRY_MAX_MS = 5 * 60_000;
 const OPEN_EVENTS_MAX_RETRY_MS = 60_000;
 const GUARD_EVENT_SAVE_ATTEMPTS = 3;
 const GUARD_EVENT_SAVE_RETRY_MS = 500;
+/** How often the polls read the write stream of a watched node, and how long after its last use. */
+const WRITE_STREAM_POLL_MS = 10_000;
+const WRITE_STREAM_WATCH_MS = 10 * 60_000;
 
 const ADOPTED_METRICS: MetricType[] = [
   MetricType.CLIENT_SATURATION,
@@ -1827,6 +1836,9 @@ export class AnomalyService
     this.placementIncidentReads.delete(connectionId);
     this.placementIncidentsReading.delete(connectionId);
     this.slotMigrationReadOnPoll.delete(connectionId);
+    for (const [key, watched] of this.writeStreams) {
+      if (watched.connectionId === connectionId) this.writeStreams.delete(key);
+    }
     this.hotKeyNoteLogged.delete(connectionId);
     this.forgetNodeWriteP99(connectionId);
     this.reshardWriteP99.delete(connectionId);
@@ -8012,48 +8024,85 @@ export class AnomalyService
     }
   }
 
-  private readonly replOffsets = new Map<
+  private readonly writeStreams = new Map<
     string,
-    { at: number; offset: number; rate: number | null }
+    {
+      connectionId: string;
+      nodeId: string;
+      askedAt: number;
+      readAt: number;
+      stream: WriteStream | null;
+      reading: Promise<void> | null;
+    }
   >();
 
   /**
-   * Bytes per second the node adds to its replication stream, which is its write stream, between
-   * two reads at least 10 s and at most 5 min apart. null until then, and for a node with no
-   * backlog: its offset stands still whatever is written.
+   * Bytes per second the node adds to its replication stream, which is its write stream, smoothed
+   * as the slot rates are. The first call starts the series and the polls keep it going for 10
+   * minutes after the last call. null until the series covers 30 s, after a gap, and for a node with
+   * no backlog: its offset stands still whatever is written.
    */
   async readReplicationRate(connectionId: string, nodeId: string): Promise<number | null> {
     const key = `${connectionId}:${nodeId}`;
-    const prior = this.replOffsets.get(key);
-    if (prior && Date.now() - prior.at < 10_000) return prior.rate;
-    try {
-      const raw = await this.readShard(
-        connectionId,
-        nodeId,
-        'reading INFO replication timed out',
-        (client) => client.info('replication'),
-      );
-      const replication = (
-        InfoParser.parse(raw) as Record<string, Record<string, string> | undefined>
-      ).replication;
-      const offset = Number(replication?.master_repl_offset);
-      if (replication?.repl_backlog_active !== '1' || !Number.isFinite(offset)) {
-        this.replOffsets.delete(key);
-        return null;
-      }
-      const at = Date.now();
-      const rate =
-        prior && at - prior.at <= 5 * 60_000 && offset >= prior.offset
-          ? ((offset - prior.offset) * 1000) / (at - prior.at)
-          : null;
-      this.replOffsets.set(key, { at, offset, rate });
-      return rate;
-    } catch (err) {
-      this.logger.debug(
-        `Replication offset read failed for ${nodeId}: ${err instanceof Error ? err.message : err}`,
-      );
-      return null;
+    const askedAt = Date.now();
+    const watched = this.writeStreams.get(key) ?? {
+      connectionId,
+      nodeId,
+      askedAt,
+      readAt: 0,
+      stream: null,
+      reading: null,
+    };
+    watched.askedAt = askedAt;
+    this.writeStreams.set(key, watched);
+    if (!watched.stream || askedAt - watched.stream.at >= 1_000) await this.readWriteStream(watched);
+    // A failed read leaves the last one, which says nothing about now once it is old.
+    const { stream } = watched;
+    return stream && Date.now() - stream.at <= WRITE_STREAM_POLL_MS ? writeStreamRate(stream) : null;
+  }
+
+  private pollWriteStreams(connectionId: string): void {
+    const now = Date.now();
+    for (const [key, watched] of this.writeStreams) {
+      if (watched.connectionId !== connectionId) continue;
+      if (now - watched.askedAt > WRITE_STREAM_WATCH_MS) this.writeStreams.delete(key);
+      else if (now - watched.readAt >= WRITE_STREAM_POLL_MS) void this.readWriteStream(watched);
     }
+  }
+
+  private readWriteStream(watched: {
+    connectionId: string;
+    nodeId: string;
+    readAt: number;
+    stream: WriteStream | null;
+    reading: Promise<void> | null;
+  }): Promise<void> {
+    watched.reading ??= (async () => {
+      watched.readAt = Date.now();
+      try {
+        const raw = await this.readShard(
+          watched.connectionId,
+          watched.nodeId,
+          'reading INFO replication timed out',
+          (client) => client.info('replication'),
+        );
+        const replication = (
+          InfoParser.parse(raw) as Record<string, Record<string, string> | undefined>
+        ).replication;
+        const offset = Number(replication?.master_repl_offset);
+        watched.stream =
+          replication?.repl_backlog_active === '1' && Number.isFinite(offset)
+            ? observeWriteStream(watched.stream, offset, Date.now())
+            : null;
+      } catch (err) {
+        this.logger.debug(
+          `Replication offset read failed for ${watched.nodeId}: ${err instanceof Error ? err.message : err}`,
+        );
+      } finally {
+        watched.reading = null;
+      }
+    })();
+    return watched.reading;
   }
 
   /** The source's slot export buffer and its count of closes for passing a buffer limit. */
@@ -13436,10 +13485,13 @@ export class AnomalyService
     timestamp: number,
     nodes: readonly ClusterNode[] | undefined,
   ): Promise<void> {
+    this.pollWriteStreams(connectionId);
     const read = this.slotMigrationReadOnPoll.get(connectionId);
     this.slotMigrationReadOnPoll.delete(connectionId);
     await this.slotMoveFollower?.followOnPoll(connectionId, {
       report: read?.timestamp === timestamp ? read.report : undefined,
+      // The poll takes its timestamp before it reads.
+      reportReadFrom: timestamp,
       nodes: nodes ? runNodesOf(nodes) : undefined,
     });
   }
