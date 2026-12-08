@@ -955,6 +955,7 @@ export interface StoragePort {
   applyScaleRecommendationWrites(write: {
     creates: ScaleRecommendation[];
     updates: ScaleRecommendation[];
+    expectedSettings?: { clusterId: string; enabled: boolean; scaleIn: boolean };
   }): Promise<{ applied: boolean; cleared: ScaleRecommendation[] }>;
   // Writes the record only when the stored row still has record.revision, and bumps it.
   // False when another writer changed the row since it was read.

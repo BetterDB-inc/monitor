@@ -151,7 +151,7 @@ describe('evaluateScale', () => {
       window(120, (node) => ({
         cpuBusy: 0.72,
         slotCpuUsecPerSec: 750_000,
-        ...(node === 0 ? { pinnedSlotShare: 0.2 } : {}),
+        ...(node === 0 ? { pinnedSlotShare: 0.2, pinnedSlots: [42] } : {}),
       })),
       new Map([['n0', { share: 0.2, slots: [42] }]]),
     );
@@ -165,7 +165,7 @@ describe('evaluateScale', () => {
     const result = withSlotStats(
       window(120, (node) =>
         node === 0
-          ? { cpuBusy: 0.85, slotCpuUsecPerSec: 850_000, pinnedSlotShare: 0.5 }
+          ? { cpuBusy: 0.85, slotCpuUsecPerSec: 850_000, pinnedSlotShare: 0.5, pinnedSlots: [42] }
           : { cpuBusy: 0.45, slotCpuUsecPerSec: 450_000 },
       ),
       new Map([['n0', { share: 0.5, slots: [42] }]]),
@@ -179,7 +179,7 @@ describe('evaluateScale', () => {
     const result = withSlotStats(
       window(120, (node) =>
         node === 0
-          ? { cpuBusy: 0.85, slotCpuUsecPerSec: 850_000, pinnedSlotShare: 0.5 }
+          ? { cpuBusy: 0.85, slotCpuUsecPerSec: 850_000, pinnedSlotShare: 0.5, pinnedSlots: [42] }
           : { cpuBusy: 0.45, slotCpuUsecPerSec: 450_000 },
       ),
       new Map([['n1', { share: 0.5, slots: [7] }]]),
@@ -189,12 +189,25 @@ describe('evaluateScale', () => {
     expect(result.state).toBe('recommended');
   });
 
+  it('does not subtract an older hot slot when the same primary has a different pinned slot now', () => {
+    const result = withSlotStats(
+      window(120, (node, minute) => node === 0
+        ? { cpuBusy: 0.85, slotCpuUsecPerSec: 850_000, pinnedSlotShare: 0.5,
+            pinnedSlots: [minute === 0 ? 7 : 42] }
+        : { cpuBusy: 0.45 }),
+      new Map([['n0', { share: 0.5, slots: [7] }]]),
+    );
+
+    expect(result.state).toBe('recommended');
+    expect(result.keyLevel).toBeNull();
+  });
+
   it('does not treat a hot slot recorded only on the latest minute as the cause of the window', () => {
     const result = withSlotStats(
       window(120, (node, minute) => ({
         cpuBusy: 0.72,
         slotCpuUsecPerSec: 750_000,
-        ...(minute === 0 && node === 0 ? { pinnedSlotShare: 0.2 } : {}),
+        ...(minute === 0 && node === 0 ? { pinnedSlotShare: 0.2, pinnedSlots: [42] } : {}),
       })),
       new Map([['n0', { share: 0.2, slots: [42] }]]),
     );

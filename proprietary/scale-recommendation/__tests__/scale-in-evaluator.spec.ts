@@ -104,6 +104,13 @@ const read = (over: Partial<ScaleInInput> = {}, of: Partial<ScaleEvaluation> = {
   evaluateScaleIn(input(over), evaluation(of), settings);
 
 describe('evaluateScaleIn', () => {
+  it('requires a current CPU reading from every primary', () => {
+    const primaries = [0, 1, 2, 3, 4].map((node) =>
+      primary(node, { latestCpuMeasured: node !== 4 }),
+    );
+    expect(read({}, { primaries }).blockers).toContain('cpu_unreadable');
+  });
+
   it('recommends one shard fewer when every rule holds', () => {
     const result = read();
     expect(result).toMatchObject({
@@ -164,12 +171,13 @@ describe('evaluateScaleIn', () => {
   });
 
   it('gives the same answer for a 30-hour gap at every hour of the day', () => {
+    const [defaultHour] = hours();
     const answers = new Set<string>();
     for (let shift = 0; shift < 24; shift++) {
       const end = END + shift * HOUR;
       const gapFrom = END - 5 * DAY;
       const shifted = Array.from({ length: 14 * 24 }, (_, index) => ({
-        ...hours()[0],
+        ...defaultHour,
         from: end - 14 * DAY + index * HOUR,
       })).filter((hour) => hour.from < gapFrom || hour.from >= gapFrom + 30 * HOUR);
       answers.add(read({ hours: shifted, end }, { evaluatedAt: end }).blockers.join(','));
@@ -412,11 +420,12 @@ describe('evaluateScaleIn', () => {
     // A 5-hour gap from 02:00 to 07:00 UTC five days back leaves that day 79% covered.
     const day = Math.floor(END / DAY) * DAY;
     const gapFrom = day - 5 * DAY + 2 * HOUR;
+    const [defaultHour] = hours();
     const answers = new Set<string>();
     for (let shift = 0; shift < 24; shift++) {
       const end = day + shift * HOUR;
       const shifted = Array.from({ length: 15 * 24 }, (_, index) => ({
-        ...hours()[0],
+        ...defaultHour,
         from: end - 15 * DAY + index * HOUR,
       })).filter((hour) => hour.from < gapFrom || hour.from >= gapFrom + 5 * HOUR);
       const result = read({ hours: shifted, end }, { evaluatedAt: end });
@@ -864,6 +873,7 @@ describe('the lifetime of a scale-in recommendation', () => {
       currentShards: 6,
       targetShards: 5,
       highestShards: 5,
+      targetHistory: expect.arrayContaining([{ at: NOW + MINUTE, from: 4, to: 5 }]),
     });
     const tooSoon = advanceScaleRecommendation({
       now: NOW + MINUTE + SCALE_SETTLE_MS - 1,
@@ -873,6 +883,18 @@ describe('the lifetime of a scale-in recommendation', () => {
       newId,
     });
     expect(tooSoon.updated).toMatchObject({ status: 'open', highestShards: 5, currentShards: 6 });
+    const incomplete = advanceScaleRecommendation({
+      now: NOW + MINUTE + SCALE_SETTLE_MS,
+      evaluation: at(NOW + MINUTE + SCALE_SETTLE_MS, {
+        currentShards: 6,
+        latestCompleteAt: NOW + SCALE_SETTLE_MS,
+        ...blocked,
+      }),
+      open: tooSoon.updated as ScaleRecommendation,
+      hold: false,
+      newId,
+    });
+    expect(incomplete.updated?.highestShards ?? tooSoon.updated?.highestShards).toBe(5);
     const settled = advanceScaleRecommendation({
       now: NOW + MINUTE + SCALE_SETTLE_MS,
       evaluation: at(NOW + MINUTE + SCALE_SETTLE_MS, { currentShards: 6, ...blocked }),

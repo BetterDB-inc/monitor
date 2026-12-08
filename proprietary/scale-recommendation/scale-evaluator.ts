@@ -347,29 +347,31 @@ function keyLevelOf(
   const none = { keyLevel: null, hotKeys: null };
   if (slotStats.state !== 'on' || slotStats.pinned.size === 0) return none;
   const adjusted = new Set<string>();
+  const accountedSlots = new Set<number>();
   const adjust = (row: ClusterNodeLoadSample): number => {
     const busy = row.cpuBusy as number;
     const share = row.pinnedSlotShare ?? null;
     const slots = slotStats.pinned.get(row.nodeId)?.slots;
+    const measuredSlots = row.pinnedSlots;
     if (
       busy < thresholds.avg ||
       share === null ||
       share <= 0 ||
       row.slotCpuUsecPerSec === null ||
-      slots === undefined ||
-      slots.length === 0
+      !slots?.length ||
+      !measuredSlots?.length ||
+      !measuredSlots.every((slot) => slots.includes(slot))
     ) {
       return busy;
     }
     adjusted.add(row.nodeId);
+    for (const slot of measuredSlots) accountedSlots.add(slot);
     return Math.max(0, busy - (share * row.slotCpuUsecPerSec) / 1_000_000);
   };
   const result = measure(ticks, cpuValuesOf(adjust), thresholds, settings.windowMinutes);
   if (result.fired || adjusted.size === 0) return none;
   const nodeIds = [...adjusted].sort();
-  const slots = [
-    ...new Set(nodeIds.flatMap((nodeId) => slotStats.pinned.get(nodeId)?.slots ?? [])),
-  ].sort((a, b) => a - b);
+  const slots = [...accountedSlots].sort((a, b) => a - b);
   const found = { nodeIds, slots };
   const others = ticks
     .map((tick) => {
@@ -396,6 +398,7 @@ function primariesOf(latest: Tick, ticks: readonly Tick[]): ScalePrimaryRead[] {
         shardId: row.shardId,
         address: row.address,
         cpuBusy: busy.length > 0 ? mean(busy) : null,
+        latestCpuMeasured: row.cpuBusy !== null,
         cpuSource: row.cpuSource,
         memoryShare:
           row.usedMemory !== null && row.maxmemory > 0 ? row.usedMemory / row.maxmemory : null,

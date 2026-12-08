@@ -97,7 +97,7 @@ export function scaleLoadHoursOf(
     if (tick.primaryCount > hour.shardsLast) hour.shardsRose = true;
     if (tick.primaryCount < hour.shardsLast) hour.shardsFell = true;
     hour.shardsLast = tick.primaryCount;
-    const cpu = cpuValuesOf()(tick);
+    const cpu = tick.rows.every((row) => row.cpuBusy !== null) ? cpuValuesOf()(tick) : null;
     if (cpu && cpu.length > 0) {
       hour.cpuAvgs.push(mean(cpu));
       hour.cpuMaxes.push(Math.max(...cpu));
@@ -353,7 +353,10 @@ export function evaluateScaleIn(
   else if (input.retentionDays !== null) blockers.push('short_retention');
   if (primaries.length === 0) blockers.push('no_reading');
   else if (!tooShort && !historyReady) blockers.push('history');
-  if (primaries.length > 0 && (!evaluation.cpu.ran || (historyReady && !cpuCovered))) {
+  const cpuUnreadable = primaries.some(
+    (primary) => primary.latestCpuMeasured === false || primary.cpuSource === 'none' || primary.cpuBusy === null,
+  );
+  if (primaries.length > 0 && (cpuUnreadable || !evaluation.cpu.ran || (historyReady && !cpuCovered))) {
     blockers.push('cpu_unreadable');
   }
   if (evictionPolicy) blockers.push('eviction_policy');

@@ -82,6 +82,7 @@ export interface ClusterNodeLoadSample {
   // Share of that slot CPU that sat on pinned slots during this minute. Null when this
   // minute has no per-slot evidence. A later snapshot must not fill it in.
   pinnedSlotShare?: number | null;
+  pinnedSlots?: number[];
   slotCount: number;
 }
 
@@ -183,6 +184,8 @@ export interface ScalePrimaryRead {
   address: string;
   // Mean over the covered minutes of the window.
   cpuBusy: number | null;
+  // Whether the latest complete minute contributed a reading for this primary.
+  latestCpuMeasured?: boolean;
   cpuSource: ScaleCpuSource;
   memoryShare: number | null;
   // Null when the primary's used_memory could not be read.

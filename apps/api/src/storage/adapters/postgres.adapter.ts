@@ -78,6 +78,7 @@ import {
   recommendationUpdate,
   PRUNABLE_RECOMMENDATION,
   scaleInCreateCooling,
+  matchesScaleRecommendationSettings,
   scaleRecommendationTaken,
   scaleWriteConflict,
 } from './scale-recommendation-rows';
@@ -5103,14 +5104,17 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     stored: StoredScaleRecommendationSettings,
   ): Promise<StoredScaleRecommendationSettings> {
     if (!this.pool) throw new Error('Database not initialized');
-    await this.pool.query(
-      `INSERT INTO scale_recommendation_settings (cluster_id, settings, updated_at)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (cluster_id) DO UPDATE SET
-         settings = EXCLUDED.settings,
-         updated_at = EXCLUDED.updated_at`,
-      [stored.clusterId, JSON.stringify(stored.settings), stored.updatedAt],
-    );
+    await this.inTransaction(async (client) => {
+      await this.lockScaleRecommendations(client, [stored.clusterId]);
+      await client.query(
+        `INSERT INTO scale_recommendation_settings (cluster_id, settings, updated_at)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (cluster_id) DO UPDATE SET
+           settings = EXCLUDED.settings,
+           updated_at = EXCLUDED.updated_at`,
+        [stored.clusterId, JSON.stringify(stored.settings), stored.updatedAt],
+      );
+    });
     return stored;
   }
 
@@ -5155,19 +5159,27 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     }
   }
 
-  async applyScaleRecommendationWrites(write: {
-    creates: ScaleRecommendation[];
-    updates: ScaleRecommendation[];
-  }): Promise<{ applied: boolean; cleared: ScaleRecommendation[] }> {
+  async applyScaleRecommendationWrites(
+    write: Parameters<StoragePort['applyScaleRecommendationWrites']>[0],
+  ): Promise<{ applied: boolean; cleared: ScaleRecommendation[] }> {
     if (!this.pool) throw new Error('Database not initialized');
     const activeOf = (record: ScaleRecommendation) =>
       record.status === 'open' || record.actedOn?.verdict === 'pending';
     try {
       return await this.inTransaction(async (client) => {
-        await this.lockScaleRecommendations(
-          client,
-          [...write.creates, ...write.updates].map((record) => record.clusterId),
-        );
+        const expected = write.expectedSettings;
+        const clusterIds = [...write.creates, ...write.updates].map((record) => record.clusterId);
+        if (expected) clusterIds.push(expected.clusterId);
+        await this.lockScaleRecommendations(client, clusterIds);
+        if (expected) {
+          const stored = await client.query(
+            'SELECT settings FROM scale_recommendation_settings WHERE cluster_id = $1',
+            [expected.clusterId],
+          );
+          const row = stored.rows[0];
+          const settings = row ? storedScaleRecommendationSettings(JSON.parse(row.settings)) : null;
+          if (!matchesScaleRecommendationSettings(settings, expected)) throw scaleWriteConflict();
+        }
         for (const record of write.creates) {
           if (activeOf(record)) {
             const same = await client.query(

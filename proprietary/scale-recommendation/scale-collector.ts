@@ -5,6 +5,7 @@ import {
   readScaleNode,
   type ScaleNodeReading,
 } from './scale-node-load';
+import type { ScalePinnedSlots } from './scale-evaluator';
 import type { ScaleNodeReader } from './scale-node-reader';
 
 export interface ScaleCollectResult {
@@ -34,8 +35,8 @@ export class ScaleCollector {
     clusterId: string,
     timestamp: number,
     slotCpuOf: (nodeId: string) => number | null,
-    // The pinned share measured this minute. Earlier minutes keep the share they stored.
-    pinnedShareOf: (nodeId: string) => number | null = () => null,
+    // The slot identities and share measured together in this minute.
+    pinnedOf: (nodeId: string) => ScalePinnedSlots | null = () => null,
   ): Promise<ScaleCollectResult> {
     const primaries = await this.reader.primaries(clusterId);
     if (primaries === null) return { primaryCount: null, samples: [], missing: [] };
@@ -64,6 +65,7 @@ export class ScaleCollector {
         const before = earlier.get(node.nodeId) ?? null;
         const cpu = cpuBusyOf(before, reading);
         kept.set(node.nodeId, reading);
+        const pinned = pinnedOf(node.nodeId);
         samples.push({
           clusterId,
           nodeId: node.nodeId,
@@ -82,7 +84,8 @@ export class ScaleCollector {
           ioThreadsActive: reading.ioThreadsActive,
           eventLoopBusy: reading.eventLoopBusy,
           slotCpuUsecPerSec: slotCpuOf(node.nodeId),
-          pinnedSlotShare: pinnedShareOf(node.nodeId),
+          pinnedSlotShare: pinned?.share ?? null,
+          ...(pinned ? { pinnedSlots: pinned.slots } : {}),
           slotCount: node.slotCount,
         });
       }),

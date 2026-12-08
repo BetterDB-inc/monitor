@@ -1,6 +1,6 @@
 import { randomUUID } from 'crypto';
 import { KV_CACHE_SAMPLE_COUNTER_FIELDS } from './kv-cache-sample-columns';
-import { scaleInCreateCooling } from './scale-recommendation-rows';
+import { matchesScaleRecommendationSettings, scaleInCreateCooling } from './scale-recommendation-rows';
 import type { RawDatabaseHandle, RawDatabaseHandleProvider } from '../raw-database-handle';
 import { globMatches } from '../../session-explorer/glob-match';
 import {
@@ -1719,10 +1719,13 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     return record;
   }
 
-  async applyScaleRecommendationWrites(write: {
-    creates: ScaleRecommendation[];
-    updates: ScaleRecommendation[];
-  }): Promise<{ applied: boolean; cleared: ScaleRecommendation[] }> {
+  async applyScaleRecommendationWrites(
+    write: Parameters<StoragePort['applyScaleRecommendationWrites']>[0],
+  ): Promise<{ applied: boolean; cleared: ScaleRecommendation[] }> {
+    const expected = write.expectedSettings;
+    if (expected && !matchesScaleRecommendationSettings(this.scaleRecommendationSettings.get(expected.clusterId)?.settings, expected)) {
+      return { applied: false, cleared: [] };
+    }
     const saved = new Map(
       [...this.scaleRecommendations].map(([id, record]) => [id, structuredClone(record)]),
     );
@@ -1730,6 +1733,7 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       record.status === 'open' || record.actedOn?.verdict === 'pending';
     try {
       for (const record of write.creates) {
+        if (this.scaleRecommendations.has(record.id)) throw new Error('conflict');
         const rows = [...this.scaleRecommendations.values()];
         if (
           active(record) &&

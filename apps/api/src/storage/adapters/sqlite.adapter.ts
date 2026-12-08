@@ -101,6 +101,7 @@ import {
   recommendationUpdate,
   PRUNABLE_RECOMMENDATION,
   scaleInCreateCooling,
+  matchesScaleRecommendationSettings,
   scaleRecommendationTaken,
   scaleWriteConflict,
 } from './scale-recommendation-rows';
@@ -3005,6 +3006,13 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       ${ACTIONS_DDL}
 
       ${SCALE_RECOMMENDATION_DDL}
+      CREATE TABLE IF NOT EXISTS cluster_node_load_commit_sequence (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        last_key INTEGER NOT NULL
+      );
+      INSERT INTO cluster_node_load_commit_sequence (id, last_key)
+      SELECT 1, (SELECT COALESCE(MAX(commit_key), 0) FROM cluster_node_load_commits)
+      WHERE NOT EXISTS (SELECT 1 FROM cluster_node_load_commit_sequence WHERE id = 1);
     `);
 
     const scaleRecommendationCols = this.db
@@ -5052,24 +5060,27 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       `INSERT INTO cluster_node_load_samples (${LOAD_SAMPLE_COLUMNS.join(', ')}, stored_at, commit_xid)
        VALUES (${LOAD_SAMPLE_COLUMNS.map(() => '?').join(', ')}, ${LOAD_SAMPLE_STORED_AT.sqlite}, ${LOAD_SAMPLE_COMMIT_XID.sqlite})
        ON CONFLICT DO NOTHING
-       RETURNING cluster_id, timestamp, stored_at`,
+       RETURNING cluster_id, timestamp`,
     );
     const mark = this.db.prepare(
       `INSERT INTO cluster_node_load_commits (cluster_id, commit_key, timestamp)
        VALUES (?, ?, ?)
        ON CONFLICT DO NOTHING`,
     );
+    const nextKey = this.db.prepare(
+      'UPDATE cluster_node_load_commit_sequence SET last_key = last_key + 1 WHERE id = 1 RETURNING last_key',
+    );
     this.db.transaction((rows: ClusterNodeLoadSample[]) => {
+      let key: number | undefined;
       for (const sample of rows) {
         const stored = insert.get(...loadSampleParams(sample)) as
-          | { cluster_id: string; timestamp: number; stored_at: number | null }
+          | { cluster_id: string; timestamp: number }
           | undefined;
-        // The marker is the cursor. A conflicting sample was stored before, so it
-        // already has one and this minute must not count as a new commit.
-        if (!stored || stored.stored_at === null) continue;
-        mark.run(stored.cluster_id, stored.stored_at, stored.timestamp);
+        if (!stored) continue;
+        key ??= (nextKey.get() as { last_key: number }).last_key;
+        mark.run(stored.cluster_id, key, stored.timestamp);
       }
-    })(samples);
+    }).immediate(samples);
   }
 
   async getClusterNodeLoadSamples(
@@ -5218,7 +5229,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
            VALUES (${RECOMMENDATION_COLUMNS.map(() => '?').join(', ')})`,
         ).run(...recommendationParams(record));
         return true;
-      })();
+      }).immediate();
       return inserted ? record : null;
     } catch (error) {
       if (scaleRecommendationTaken(error)) return null;
@@ -5226,10 +5237,9 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     }
   }
 
-  async applyScaleRecommendationWrites(write: {
-    creates: ScaleRecommendation[];
-    updates: ScaleRecommendation[];
-  }): Promise<{ applied: boolean; cleared: ScaleRecommendation[] }> {
+  async applyScaleRecommendationWrites(
+    write: Parameters<StoragePort['applyScaleRecommendationWrites']>[0],
+  ): Promise<{ applied: boolean; cleared: ScaleRecommendation[] }> {
     if (!this.db) throw new Error('Database not initialized');
     const db = this.db;
     const cleared: ScaleRecommendation[] = [];
@@ -5243,6 +5253,13 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     );
     try {
       db.transaction(() => {
+        const expected = write.expectedSettings;
+        if (expected) {
+          const row = db.prepare('SELECT settings FROM scale_recommendation_settings WHERE cluster_id = ?')
+            .get(expected.clusterId) as { settings: string } | undefined;
+          const settings = row ? storedScaleRecommendationSettings(JSON.parse(row.settings)) : null;
+          if (!matchesScaleRecommendationSettings(settings, expected)) throw scaleWriteConflict();
+        }
         for (const record of write.creates) {
           if (activeOf(record) && blocking.get(record.clusterId, record.direction)) {
             throw scaleWriteConflict();
@@ -5318,7 +5335,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
             cleared.push({ ...next, revision: record.revision + 1 });
           }
         }
-      })();
+      }).immediate();
       return { applied: true, cleared };
     } catch (error) {
       if (scaleRecommendationTaken(error)) return { applied: false, cleared: [] };

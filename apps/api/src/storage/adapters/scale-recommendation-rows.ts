@@ -1,4 +1,5 @@
 import {
+  DEFAULT_SCALE_RECOMMENDATION_SETTINGS,
   SCALE_IN_HISTORY_MS,
   SCALE_IN_LOAD_BLOCKERS,
   SCALE_IN_REOPEN_AFTER_MS,
@@ -6,6 +7,7 @@ import {
   type ScaleCpuSource,
   type ScaleEvaluation,
   type ScaleRecommendation,
+  type ScaleRecommendationSettings,
 } from '@betterdb/shared';
 
 // Shared by the sqlite and postgres adapters. JSON columns are TEXT in both, as the
@@ -33,6 +35,7 @@ export const SCALE_RECOMMENDATION_DDL = `
     slot_cpu_usec_per_sec DOUBLE PRECISION,
     slot_count INTEGER NOT NULL,
     pinned_slot_share DOUBLE PRECISION,
+    pinned_slots TEXT,
     used_memory_known INTEGER,
     stored_at BIGINT,
     commit_xid BIGINT,
@@ -44,7 +47,7 @@ export const SCALE_RECOMMENDATION_DDL = `
   -- A row for each minute a commit stores, written in that same transaction.
   -- The watermark reads this instead of the samples. A quiet minute must not
   -- walk 14 days, and on SQLite that walk blocks the event loop. commit_key is
-  -- the inserting transaction on Postgres and the insert clock on SQLite.
+  -- the inserting transaction on Postgres and a write-transaction sequence on SQLite.
   CREATE TABLE IF NOT EXISTS cluster_node_load_commits (
     cluster_id TEXT NOT NULL,
     commit_key BIGINT NOT NULL,
@@ -52,6 +55,8 @@ export const SCALE_RECOMMENDATION_DDL = `
   );
   CREATE UNIQUE INDEX IF NOT EXISTS idx_cluster_node_load_commits_cursor
     ON cluster_node_load_commits(cluster_id, commit_key, timestamp);
+  CREATE INDEX IF NOT EXISTS idx_cluster_node_load_commits_ts
+    ON cluster_node_load_commits(timestamp);
 
   CREATE TABLE IF NOT EXISTS scale_evaluations (
     cluster_id TEXT PRIMARY KEY,
@@ -124,6 +129,7 @@ export const SCALE_RECOMMENDATION_ADDED_COLUMNS: ReadonlyArray<[string, string]>
 // hot-slot share.
 export const LOAD_SAMPLE_ADDED_COLUMNS: ReadonlyArray<[string, string]> = [
   ['pinned_slot_share', 'DOUBLE PRECISION'],
+  ['pinned_slots', 'TEXT'],
   ['used_memory_known', 'INTEGER'],
   ['stored_at', 'BIGINT'],
   ['commit_xid', 'BIGINT'],
@@ -138,8 +144,7 @@ export const LOAD_SAMPLE_STORED_AT = {
   sqlite: `CAST((julianday('now') - 2440587.5) * 86400000.0 AS INTEGER)`,
 } as const;
 
-// Postgres records the inserting transaction. SQLite has one writer at a time, so the
-// insert clock is already the commit order and this column stays empty.
+// Postgres records the inserting transaction. SQLite uses its own commit sequence.
 export const LOAD_SAMPLE_COMMIT_XID = {
   // xid8 has no cast to bigint. Its text is the same 64-bit id txid_current() returns.
   postgres: '(pg_current_xact_id()::text)::bigint',
@@ -219,6 +224,7 @@ export const LOAD_SAMPLE_COLUMNS = [
   'slot_cpu_usec_per_sec',
   'slot_count',
   'pinned_slot_share',
+  'pinned_slots',
   'used_memory_known',
 ] as const;
 
@@ -243,6 +249,7 @@ export function loadSampleParams(sample: ClusterNodeLoadSample): unknown[] {
     sample.slotCpuUsecPerSec,
     sample.slotCount,
     sample.pinnedSlotShare ?? null,
+    sample.pinnedSlots ? JSON.stringify(sample.pinnedSlots) : null,
     // This writer stores an unread used_memory as -1, so a zero here is empty.
     1,
   ];
@@ -280,6 +287,7 @@ export function loadSampleFromRow(row: Record<string, unknown>): ClusterNodeLoad
     cpuSource: String(row.cpu_source) as ScaleCpuSource,
     usedMemory: readUsedMemory(row.used_memory, row.used_memory_known),
     pinnedSlotShare: numberOrNull(row.pinned_slot_share),
+    ...(row.pinned_slots == null ? {} : { pinnedSlots: json(row.pinned_slots) as number[] }),
     maxmemory: Number(row.maxmemory),
     maxmemoryPolicy: String(row.maxmemory_policy),
     evictedPerSec: numberOrNull(row.evicted_per_sec),
@@ -380,7 +388,7 @@ export function recommendationFromRow(row: Record<string, unknown>): ScaleRecomm
     targetShards: Number(row.target_shards),
     uncappedTarget: Number(row.uncapped_target),
     rules: json(row.rules) as ScaleRecommendation['rules'],
-    evidence: json(row.evidence) as ScaleRecommendation['evidence'],
+    evidence: withScaleInDefault(json(row.evidence) as ScaleRecommendation['evidence']),
     targetHistory: json(row.target_history) as ScaleRecommendation['targetHistory'],
     snooze: json(row.snooze) as ScaleRecommendation['snooze'],
     actedOn: json(row.acted_on) as ScaleRecommendation['actedOn'],
@@ -410,12 +418,25 @@ export function recommendationUpdate(record: ScaleRecommendation): {
 export const PRUNABLE_RECOMMENDATION =
   "status <> 'open' AND pending_verdict = 0 AND closed_at IS NOT NULL AND closed_at <";
 
+function withScaleInDefault<T extends Pick<ScaleEvaluation, 'scaleIn'>>(value: T): T {
+  return { ...value, scaleIn: value.scaleIn ?? null };
+}
+
 export function evaluationFromColumn(value: unknown): ScaleEvaluation | null {
   try {
-    return json(value) as ScaleEvaluation | null;
+    const evaluation = json(value) as ScaleEvaluation | null;
+    return evaluation ? withScaleInDefault(evaluation) : null;
   } catch {
     return null;
   }
+}
+
+export function matchesScaleRecommendationSettings(
+  stored: ScaleRecommendationSettings | null | undefined,
+  expected: Pick<ScaleRecommendationSettings, 'enabled' | 'scaleIn'>,
+): boolean {
+  const { enabled, scaleIn } = stored ?? DEFAULT_SCALE_RECOMMENDATION_SETTINGS;
+  return enabled === expected.enabled && scaleIn === expected.scaleIn;
 }
 
 export function scaleRecommendationTaken(error: unknown): boolean {

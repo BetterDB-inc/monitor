@@ -136,6 +136,20 @@ const scaleInRecord = (over: Partial<ScaleRecommendation> = {}): ScaleRecommenda
     ...over,
   });
 
+// A transaction in another schema can hold the Postgres visibility horizon open.
+async function waitForMarker(
+  read: () => ReturnType<StoragePort['clusterNodeLoadWatermark']>,
+  timestamp: number,
+) {
+  const deadline = Date.now() + 5_000;
+  let result = await read();
+  while (result.earliestTimestamp !== timestamp && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    result = await read();
+  }
+  return result;
+}
+
 describe.each(adapters)('%s scaling recommendation storage', (_name, make) => {
   let storage: StoragePort;
   let cleanup: () => Promise<void>;
@@ -176,7 +190,10 @@ describe.each(adapters)('%s scaling recommendation storage', (_name, make) => {
   it('reports a sample committed into an older minute after the cursor moved', async () => {
     await storage.saveClusterNodeLoadSamples([sample({ timestamp: 180_000 })]);
     const range = { clusterId: 'seed-a', from: 0, to: 200_000 };
-    const first = await storage.clusterNodeLoadWatermark({ ...range, storedAfter: 0 });
+    const first = await waitForMarker(
+      () => storage.clusterNodeLoadWatermark({ ...range, storedAfter: 0 }),
+      180_000,
+    );
     expect(first.earliestTimestamp).toBe(180_000);
     expect(first.latestStoredAt).toBeGreaterThan(0);
     const consumed = await storage.clusterNodeLoadWatermark({
@@ -184,14 +201,14 @@ describe.each(adapters)('%s scaling recommendation storage', (_name, make) => {
       storedAfter: first.latestStoredAt,
     });
     expect(consumed.earliestTimestamp).toBeNull();
-    // SQLite's insert clock is a millisecond. A second write in the same millisecond
-    // would not sort after the cursor.
-    await new Promise((resolve) => setTimeout(resolve, 15));
     await storage.saveClusterNodeLoadSamples([sample({ timestamp: 60_000, nodeId: 'n2' })]);
-    const late = await storage.clusterNodeLoadWatermark({
-      ...range,
-      storedAfter: first.latestStoredAt,
-    });
+    const late = await waitForMarker(
+      () => storage.clusterNodeLoadWatermark({ ...range, storedAfter: first.latestStoredAt }),
+      60_000,
+    );
+    if (storage instanceof SqliteAdapter) {
+      expect(late.latestStoredAt).toBe(first.latestStoredAt + 1);
+    }
     expect(late.earliestTimestamp).toBe(60_000);
     expect(late.latestStoredAt).toBeGreaterThanOrEqual(first.latestStoredAt);
   });
@@ -546,6 +563,36 @@ describe.each(adapters)('%s scaling recommendation storage', (_name, make) => {
       status: 'open',
       revision: 0,
     });
+  });
+
+  it('rejects a batch that reuses a cleared recommendation id', async () => {
+    const cleared = recommendation({ status: 'cleared', closedAt: 2_000 });
+    await storage.createScaleRecommendation(cleared);
+
+    expect(await storage.applyScaleRecommendationWrites({
+      creates: [recommendation({ id: 'other', clusterId: 'seed-b' }), recommendation()],
+      updates: [],
+    })).toEqual({ applied: false, cleared: [] });
+    expect(await storage.getScaleRecommendation('other')).toBeNull();
+    expect(await storage.getScaleRecommendation(cleared.id)).toEqual(cleared);
+  });
+
+  it('rejects a disabled clear after scale in is re-enabled', async () => {
+    const open = scaleInRecord();
+    await storage.createScaleRecommendation(open);
+    await storage.saveScaleRecommendationSettings({
+      clusterId: open.clusterId,
+      settings: { ...DEFAULT_SCALE_RECOMMENDATION_SETTINGS, scaleIn: true },
+      updatedAt: 3_000,
+    });
+    const answer = await storage.applyScaleRecommendationWrites({
+      creates: [],
+      updates: [{ ...open, status: 'cleared', clearedReason: 'disabled', closedAt: 4_000 }],
+      expectedSettings: { clusterId: open.clusterId, enabled: true, scaleIn: false },
+    });
+
+    expect(answer).toEqual({ applied: false, cleared: [] });
+    expect(await storage.getScaleRecommendation(open.id)).toEqual(open);
   });
 
   it('clears an open scale-in record when a scale-out record is opened beside it', async () => {
@@ -904,12 +951,15 @@ const postgresEnabled = adapters.some(([name]) => name === 'PostgresAdapter');
       expect(during.latestStoredAt).toBeLessThanOrEqual(heldXid);
       expect(during.earliestTimestamp).not.toBe(60_000);
       await held.query('COMMIT');
-      const after = await storage.clusterNodeLoadWatermark({
-        clusterId: 'seed-a',
-        from: 0,
-        to: 200_000,
-        storedAfter: during.latestStoredAt,
-      });
+      const after = await waitForMarker(
+        () => storage.clusterNodeLoadWatermark({
+          clusterId: 'seed-a',
+          from: 0,
+          to: 200_000,
+          storedAfter: during.latestStoredAt,
+        }),
+        60_000,
+      );
       expect(after.earliestTimestamp).toBe(60_000);
     } finally {
       await held.query('ROLLBACK').catch(() => undefined);

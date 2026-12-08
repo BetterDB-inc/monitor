@@ -299,6 +299,7 @@ function shardCountStep(
   if (
     readable &&
     record.direction === 'in' &&
+    evaluation.latestCompleteAt === now &&
     shards > record.highestShards &&
     shards === record.currentShards &&
     record.countSince != null &&
@@ -349,8 +350,15 @@ function shardCountStep(
     // a higher count must last starts over with the new count.
     if (record.direction === 'in') {
       record.countSince = now;
+      const previous = record.targetShards;
       record.targetShards = shards - 1;
       record.uncappedTarget = shards - 1;
+      if (record.targetShards !== previous) {
+        record.targetHistory = cappedHistory([
+          ...record.targetHistory,
+          { at: now, from: previous, to: record.targetShards },
+        ]);
+      }
     }
     changed = true;
   }

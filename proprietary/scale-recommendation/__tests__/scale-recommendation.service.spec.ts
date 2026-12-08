@@ -187,6 +187,32 @@ describe('ScaleRecommendationService', () => {
       ).toBe(true);
     });
 
+    it('rebuilds the missing day for a call behind a newer midnight cache', async () => {
+      const { storage, service: monitor } = await service([cluster('seed')], { storageType: 'sqlite' });
+      const readHours = (end: number) => monitor['scaleInHoursOf']('seed', end);
+      await readHours(T0 + DAY);
+      const samples = jest.spyOn(storage, 'getClusterNodeLoadSamples');
+      await readHours(T0);
+
+      expect(Math.min(...samples.mock.calls.map(([query]) => query.from))).toBe(T0 - 14 * DAY);
+      expect(Math.max(...samples.mock.calls.map(([query]) => query.to))).toBe(T0 - 1);
+      expect(samples.mock.calls.every(([query]) => query.to + 1 - query.from <= 6 * HOUR)).toBe(true);
+    });
+
+    it('repairs late history in bounded chunks', async () => {
+      const { storage, service: monitor } = await service([cluster('seed')], { storageType: 'sqlite' });
+      const readHours = () => monitor['scaleInHoursOf']('seed', T0);
+      await readHours();
+      jest.spyOn(storage, 'clusterNodeLoadWatermark').mockResolvedValue({
+        latestStoredAt: 1, earliestTimestamp: T0 - 13 * DAY,
+      });
+      const samples = jest.spyOn(storage, 'getClusterNodeLoadSamples');
+      await readHours();
+
+      expect(samples.mock.calls[0]?.[0].from).toBe(T0 - 13 * DAY);
+      expect(samples.mock.calls.every(([query]) => query.to + 1 - query.from <= 6 * HOUR)).toBe(true);
+    });
+
     it('keeps the hours it read through a spell without a connection', async () => {
       const seed = cluster('seed');
       const { storage, tick } = await service([seed], { storageType: 'sqlite' });
@@ -291,75 +317,84 @@ describe('ScaleRecommendationService', () => {
       expect(totals).toHaveBeenCalledTimes(1);
     });
 
-    it('opens a scale-out recommendation when the scale-in verdict cannot be read', async () => {
-      const { service: built, storage } = await service([cluster('seed')], {
-        storageType: 'sqlite',
-      });
-      const now = T0 + MINUTE;
-      const acted = T0 - 5 * HOUR;
-      const pending: ScaleRecommendation = {
-        id: 'rec-in',
-        clusterId: 'seed',
-        direction: 'in',
-        status: 'acted_on',
-        openedAt: acted - DAY,
-        updatedAt: acted,
-        lastRecommendedAt: acted,
-        quietMs: 0,
-        quietCountedAt: null,
-        revision: 0,
-        highestTarget: 4,
-        highestShards: 5,
-        closedAt: acted,
-        currentShards: 5,
-        targetShards: 4,
-        uncappedTarget: 4,
-        rules: ['cpu', 'memory'],
-        evidence: {} as never,
-        targetHistory: [],
-        snooze: null,
-        actedOn: {
-          at: acted,
-          shardsBefore: 5,
-          shardsAfter: 4,
-          before: { cpuAvg: 0.3, memoryAvg: 0.3 },
+    it.each(['window', 'pending lookup'])(
+      'opens scale out when the scale-in verdict %s cannot be read',
+      async (failure) => {
+        const { service: built, storage } = await service([cluster('seed')], {
+          storageType: 'sqlite',
+        });
+        const now = T0 + MINUTE;
+        const acted = T0 - 5 * HOUR;
+        const pending: ScaleRecommendation = {
+          id: 'rec-in',
+          clusterId: 'seed',
+          direction: 'in',
+          status: 'acted_on',
+          openedAt: acted - DAY,
+          updatedAt: acted,
+          lastRecommendedAt: acted,
+          quietMs: 0,
+          quietCountedAt: null,
+          revision: 0,
+          highestTarget: 4,
+          highestShards: 5,
+          closedAt: acted,
+          currentShards: 5,
+          targetShards: 4,
+          uncappedTarget: 4,
+          rules: ['cpu', 'memory'],
+          evidence: {} as never,
+          targetHistory: [],
+          snooze: null,
+          actedOn: {
+            at: acted,
+            shardsBefore: 5,
+            shardsAfter: 4,
+            before: { cpuAvg: 0.3, memoryAvg: 0.3 },
+            topology: 't',
+            stableSince: acted,
+            after: null,
+            verdict: 'pending',
+            verdictAt: null,
+            detail: null,
+          },
+          clearedReason: null,
+          clearedBlockers: null,
+        };
+        expect(await storage.createScaleRecommendation(pending)).not.toBeNull();
+        const evaluation: ScaleEvaluation = {
+          ...notSupportedEvaluation('seed', now, 'no_primaries'),
+          state: 'recommended',
+          reason: null,
+          currentShards: 3,
+          targetShards: 5,
+          uncappedTarget: 5,
+          rules: ['cpu'],
           topology: 't',
-          stableSince: acted,
-          after: null,
-          verdict: 'pending',
-          verdictAt: null,
-          detail: null,
-        },
-        clearedReason: null,
-        clearedBlockers: null,
-      };
-      expect(await storage.createScaleRecommendation(pending)).not.toBeNull();
-      const evaluation: ScaleEvaluation = {
-        ...notSupportedEvaluation('seed', now, 'no_primaries'),
-        state: 'recommended',
-        reason: null,
-        currentShards: 3,
-        targetShards: 5,
-        uncappedTarget: 5,
-        rules: ['cpu'],
-        topology: 't',
-        latestCompleteAt: now,
-        coverage: 1,
-      };
-      const read = jest
-        .spyOn(storage, 'getClusterNodeLoadSamples')
-        .mockRejectedValue(new Error('due window unread'));
-      const advanced = await (
-        built as unknown as { advance: (...args: unknown[]) => Promise<boolean> }
-      ).advance('seed', evaluation, DEFAULT_SCALE_RECOMMENDATION_SETTINGS, now);
-      expect(advanced).toBe(true);
-      expect(read).toHaveBeenCalled();
-      const records = await storage.listScaleRecommendations({ clusterId: 'seed' });
-      expect(records.find((record) => record.direction === 'out')).toMatchObject({
-        status: 'open',
-      });
-      expect(records.find((record) => record.id === 'rec-in')?.actedOn?.verdict).toBe('pending');
-    });
+          latestCompleteAt: now,
+          coverage: 1,
+        };
+        const list = storage.listScaleRecommendations.bind(storage);
+        const read = failure === 'window'
+          ? jest.spyOn(storage, 'getClusterNodeLoadSamples').mockRejectedValue(new Error('due window unread'))
+          : jest.spyOn(storage, 'listScaleRecommendations').mockImplementation((query) => {
+              if (query.directions?.[0] === 'in' && query.statuses?.[0] === 'acted_on') {
+                return Promise.reject(new Error('scale-in pending unread'));
+              }
+              return list(query);
+            });
+        const advanced = await (
+          built as unknown as { advance: (...args: unknown[]) => Promise<boolean> }
+        ).advance('seed', evaluation, DEFAULT_SCALE_RECOMMENDATION_SETTINGS, now);
+        expect(advanced).toBe(true);
+        expect(read).toHaveBeenCalled();
+        const records = await storage.listScaleRecommendations({ clusterId: 'seed' });
+        expect(records.find((record) => record.direction === 'out')).toMatchObject({
+          status: 'open',
+        });
+        expect(records.find((record) => record.id === 'rec-in')?.actedOn?.verdict).toBe('pending');
+      },
+    );
 
     it('reads nothing for scale in while it is off', async () => {
       const { storage, tick } = await service([cluster('seed')], { storageType: 'sqlite' });
@@ -394,6 +429,28 @@ describe('ScaleRecommendationService', () => {
       clearedReason: null,
       clearedBlockers: null,
     };
+
+    it('clears only scale in when a settings reevaluation is held', async () => {
+      const { service: built, storage } = await service([cluster('seed')]);
+      const enabled = { ...DEFAULT_SCALE_RECOMMENDATION_SETTINGS, scaleIn: true };
+      await storage.saveScaleRecommendationSettings({ clusterId: 'seed', settings: enabled, updatedAt: 0 });
+      await storage.createScaleRecommendation({ ...open, id: 'scale-in', direction: 'in' });
+      await storage.createScaleRecommendation(open);
+      const evaluator = built as unknown as {
+        evaluate: () => Promise<{ evaluation: ScaleEvaluation; held: boolean }>;
+      };
+      jest.spyOn(evaluator, 'evaluate').mockResolvedValue({
+        evaluation: notSupportedEvaluation('seed', T0, 'no_primaries'),
+        held: true,
+      });
+
+      await built.updateSettings('seed', { ...enabled, scaleIn: false });
+
+      expect(await storage.getScaleRecommendation('scale-in')).toMatchObject({
+        status: 'cleared', clearedReason: 'disabled', revision: 1,
+      });
+      expect(await storage.getScaleRecommendation(open.id)).toMatchObject({ status: 'open' });
+    });
 
     it('reads the record again and writes on the next attempt', async () => {
       const { service: built, storage } = await service([cluster('seed')]);
