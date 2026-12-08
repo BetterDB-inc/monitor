@@ -10,7 +10,7 @@ All numbers are for product commit `3f0eb62b`, Valkey 9.1.3, 6 nodes and a node 
 
 2. **The Stage 1 results hold at the new pin.** Both partitions were raised by every setting from outside (100% [89–100]) and by none from the seed's side of the cut (0% [0–11], sections 1 and 4). Killed primary, paused node and flapping node were never raised. The partial join gave k=2 78% [72–83], k=3 90% [83–96], zone 1 89% [82–96], and 100% [89–100] for k=4, k=5, zone 2 and all nodes. Stage 1 had 79%, 90%, 89% and 100%. Against zone 1, k=4, k=5, zone 2 and all nodes are 10.6 points [4.4, 17.8] higher and k=3 is a tie (section 12).
 
-3. **Each round of persistence still costs 5 s.** With zone 1, N = 2 raised 5.0 s sooner than N = 3 and N = 5 10.0 s later on both partitions and the partial join, at the same raise rate in every trial (section 12). Events closed a median of 7.9 s, 13 s and 23 s after the heal at N = 2, 3 and 5 (section 8).
+3. **Each round of persistence still costs 5 s on the partitions and the partial join.** With zone 1, N = 2 raised 5.0 s sooner than N = 3 and N = 5 10.0 s later on both partitions and the partial join, at the same raise rate in every trial (section 12). On the lasting partial join the steps were 12.4 s [7.0, 18.9] sooner and 17.1 s [10.1, 25.1] later. Events closed a median of 7.9 s, 13 s and 23 s after the heal at N = 2, 3 and 5 (section 8).
 
 4. **The lasting partial join was raised, but mostly as a failure-flag dispute.** The joiner stayed unknown to the three cut-off nodes for the whole 180 s hold (section 2: 180 differing samples in a row in every trial). zone 1 raised 95% [90–99] at a median of 66 s [41 s–91 s], and all nodes 100% [89–100] at 33 s [26 s–46 s] (sections 1 and 3). At zone 1 the first event was `topology_divergence` over failure flags in 73% of raised replays, `partial_membership` in 19%, and both in the same round in 8% (section 7). The failure flags can come from the packet filter that keeps the joiner unknown: it also resets heartbeats between healthy nodes (see the README). No run separates the filter from the joiner. Counting membership alone after 90 s, zone 1 raised 95% [90–99] at 94 s [93 s–94 s] (section 10). Against zone 1, all nodes is 5.0 points [1.1, 10.0] higher and 18.8 s [11.8, 26.7] sooner; k=3 is a tie (section 12).
 
@@ -37,9 +37,9 @@ Recording quality (section 13): 5 lanes ran at once. 5 attempts were dropped bec
 ## How to read the tables
 
 - **k=1 … k=5**: the product setting `randomNodes` with zones hidden from the detector. It is the size of the sample including the seed node, so k=1 asks no extra node unless the seed itself accuses someone.
-- **k=1 cannot be set in the product.** `ANOMALY_TOPOLOGY_DIVERGENCE_RANDOM_NODES` accepts 2 or more and the service raises a lower value to 2. k=1 is in the tables as the lower bound of coverage, not as a setting to choose; k=2 is the smallest sample a user can set.
+- **k=1 cannot be set in the product.** `ANOMALY_TOPOLOGY_DIVERGENCE_RANDOM_NODES` accepts 2 or more: startup validation rejects a lower value and the service does not start. k=1 is in the tables as the lower bound of coverage, not as a setting to choose; k=2 is the smallest sample a user can set.
 - **zone 1, zone 2**: the product setting `nodesPerZone` with `randomNodes` 3 and zones known. **zone 1 with N = 3 is what ships today.**
-- **all**: every node is asked every round, up to the detector's limit of 12 observers per round. With 5 other nodes the limit is not reached.
+- **all**: every node in the seed's own view is asked every round, up to the detector's limit of 12 observers per round. A seed cannot ask a node it does not know, so in the lasting partial join "all" from a cut-off seed does not reach the joiner. With 6 nodes, the seed included, or 7 once a seed knows the joiner in the join scenarios, the limit is not reached.
 - **N**: rounds a disagreement must last before an event is raised (`minRounds`).
 - A cell such as `97% [91–100]` is the mean over trials of the share of replays that raised an event, with a 95% interval. The interval is a bootstrap over trials, widened for rare outcomes: the upper end is at least the Wilson upper bound for the number of trials in which any replay raised, multiplied by the mean share of replays that raised in those trials, and the lower end is the mirror image for the trials in which any replay missed. When no trial raised at all the interval is the plain Wilson interval for 0 of n, so none of 30 gives [0–11]; when every replay of every trial raised it is the plain Wilson interval for n of n, so 30 of 30 gives [89–100]. When every trial raised in part, as in a cell such as `57% [54–60]`, the bootstrap decides.
 - In the control tables a cell such as `1/30 [1–17], 0% of replays` is the number of trials in which at least one replay raised an event, with its Wilson interval, then the share of all replays that raised.
@@ -362,9 +362,9 @@ These are different signals from the ones above. They read only the seed node's 
 
 ## 11. Cost per round
 
-N = 3. A round runs every 5 s. The seed node's own view is already read by the normal poll and is not counted as an extra read.
+N = 3. A round runs every 5 s. The seed node's own view is already read by the normal poll and is not counted as an extra read. The fault columns average over the whole recording of each fault scenario, including the baseline before the injection and the tail after the heal, not over the fault window alone.
 
-| coverage | views compared per round (idle) | extra CLUSTER NODES reads per round (idle) | reply bytes per round (idle) | extra reads per minute (idle) | views per round (faults) | extra reads per round (faults) | migration checks per round (faults) |
+| coverage | views compared per round (idle) | extra CLUSTER NODES reads per round (idle) | reply bytes per round (idle) | extra reads per minute (idle) | views per round (fault recordings) | extra reads per round (fault recordings) | migration checks per round (fault recordings) |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | k=1 (cannot be set) | 1.00 | 0.00 | 0.0 KB | 0 | 1.85 | 0.87 | 0.014 |
 | k=2 | 2.00 | 1.00 | 0.7 KB | 12 | 2.87 | 1.90 | 0.016 |

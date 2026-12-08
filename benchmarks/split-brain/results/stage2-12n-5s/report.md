@@ -14,7 +14,7 @@ All numbers are for product commit `3f0eb62b`, Valkey 9.1.3, 12 nodes (6 primari
 
 4. **At 12 nodes the lasting partial join was raised as `partial_membership`.** zone 1 raised 87% [83–91] at 94 s [94 s–95 s], and its first event was `partial_membership` in 84% of raised replays (sections 1, 3 and 7). At 6 nodes the same coverage was raised mostly as failure flags, at 66 s. zone 2 and all nodes raised 100% [99–100] and 100% [89–100]. Against zone 1 they were 13.0 points [9.4, 16.7] and 13.3 points [9.5, 17.2] higher, and 9.8 s and 18.5 s sooner (section 12). k=2 raised 69% [66–72] and k=1, which cannot be set, 25% [20–30].
 
-5. **Each round of persistence costs 5 s.** With zone 1, N = 2 was 5.0 s sooner and N = 5 10.0 s later on both partitions and the partial join, with the same raise rate in every trial (section 12). Events closed 8–9 s, 13–14 s and 23–24 s after the heal at N = 2, 3 and 5 (section 8).
+5. **Each round of persistence costs 5 s on the partitions and the partial join.** With zone 1, N = 2 was 5.0 s sooner and N = 5 10.0 s later on both partitions and the partial join, with the same raise rate in every trial (section 12). On the lasting partial join N = 2 was 8.9 s [4.1, 14.6] sooner and N = 5 3.1 s [0.4, 6.9] later. Events closed 8–9 s, 13–14 s and 23–24 s after the heal at N = 2, 3 and 5 (section 8).
 
 6. **Killed primary, paused node and flapping node were never raised.** Their views never differed at two rounds in a row (section 2).
 
@@ -39,9 +39,9 @@ Recording quality (section 13): 4 lanes ran at once. 4 attempts were dropped bec
 ## How to read the tables
 
 - **k=1 … k=5**: the product setting `randomNodes` with zones hidden from the detector. It is the size of the sample including the seed node, so k=1 asks no extra node unless the seed itself accuses someone.
-- **k=1 cannot be set in the product.** `ANOMALY_TOPOLOGY_DIVERGENCE_RANDOM_NODES` accepts 2 or more and the service raises a lower value to 2. k=1 is in the tables as the lower bound of coverage, not as a setting to choose; k=2 is the smallest sample a user can set.
+- **k=1 cannot be set in the product.** `ANOMALY_TOPOLOGY_DIVERGENCE_RANDOM_NODES` accepts 2 or more: startup validation rejects a lower value and the service does not start. k=1 is in the tables as the lower bound of coverage, not as a setting to choose; k=2 is the smallest sample a user can set.
 - **zone 1, zone 2**: the product setting `nodesPerZone` with `randomNodes` 3 and zones known. **zone 1 with N = 3 is what ships today.**
-- **all**: every node is asked every round, up to the detector's limit of 12 observers per round. With 11 other nodes the limit is not reached.
+- **all**: every node in the seed's own view is asked every round, up to the detector's limit of 12 observers per round. A seed cannot ask a node it does not know, so in the lasting partial join "all" from a cut-off seed does not reach the joiner. With 12 nodes, the seed included, the limit is not exceeded. A seed that knows the joiner in the join scenarios sees 13, so there "all" is a sample of 12.
 - **N**: rounds a disagreement must last before an event is raised (`minRounds`).
 - A cell such as `97% [91–100]` is the mean over trials of the share of replays that raised an event, with a 95% interval. The interval is a bootstrap over trials, widened for rare outcomes: the upper end is at least the Wilson upper bound for the number of trials in which any replay raised, multiplied by the mean share of replays that raised in those trials, and the lower end is the mirror image for the trials in which any replay missed. When no trial raised at all the interval is the plain Wilson interval for 0 of n, so none of 30 gives [0–11]; when every replay of every trial raised it is the plain Wilson interval for n of n, so 30 of 30 gives [89–100]. When every trial raised in part, as in a cell such as `57% [54–60]`, the bootstrap decides.
 - In the control tables a cell such as `1/30 [1–17], 0% of replays` is the number of trials in which at least one replay raised an event, with its Wilson interval, then the share of all replays that raised.
@@ -364,9 +364,9 @@ These are different signals from the ones above. They read only the seed node's 
 
 ## 11. Cost per round
 
-N = 3. A round runs every 5 s. The seed node's own view is already read by the normal poll and is not counted as an extra read.
+N = 3. A round runs every 5 s. The seed node's own view is already read by the normal poll and is not counted as an extra read. The fault columns average over the whole recording of each fault scenario, including the baseline before the injection and the tail after the heal, not over the fault window alone.
 
-| coverage | views compared per round (idle) | extra CLUSTER NODES reads per round (idle) | reply bytes per round (idle) | extra reads per minute (idle) | views per round (faults) | extra reads per round (faults) | migration checks per round (faults) |
+| coverage | views compared per round (idle) | extra CLUSTER NODES reads per round (idle) | reply bytes per round (idle) | extra reads per minute (idle) | views per round (fault recordings) | extra reads per round (fault recordings) | migration checks per round (fault recordings) |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | k=1 (cannot be set) | 1.00 | 0.00 | 0.0 KB | 0 | 2.35 | 1.38 | 0.034 |
 | k=2 | 2.00 | 1.00 | 1.5 KB | 12 | 3.48 | 2.50 | 0.038 |

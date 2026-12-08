@@ -10,7 +10,7 @@ All numbers are for product commit `3f0eb62b`, Valkey 9.1.3, 12 nodes (6 primari
 
 4. **At 12 nodes the lasting partial join was raised as `partial_membership`.** zone 1 raised 87% [83–91] at 94 s [94 s–95 s], and its first event was `partial_membership` in 84% of raised replays (sections 1, 3 and 7). At 6 nodes the same coverage was raised mostly as failure flags, at 66 s. zone 2 and all nodes raised 100% [99–100] and 100% [89–100]. Against zone 1 they were 13.0 points [9.4, 16.7] and 13.3 points [9.5, 17.2] higher, and 9.8 s and 18.5 s sooner (section 12). k=2 raised 69% [66–72] and k=1, which cannot be set, 25% [20–30].
 
-5. **Each round of persistence costs 5 s.** With zone 1, N = 2 was 5.0 s sooner and N = 5 10.0 s later on both partitions and the partial join, with the same raise rate in every trial (section 12). Events closed 8–9 s, 13–14 s and 23–24 s after the heal at N = 2, 3 and 5 (section 8).
+5. **Each round of persistence costs 5 s on the partitions and the partial join.** With zone 1, N = 2 was 5.0 s sooner and N = 5 10.0 s later on both partitions and the partial join, with the same raise rate in every trial (section 12). On the lasting partial join N = 2 was 8.9 s [4.1, 14.6] sooner and N = 5 3.1 s [0.4, 6.9] later. Events closed 8–9 s, 13–14 s and 23–24 s after the heal at N = 2, 3 and 5 (section 8).
 
 6. **Killed primary, paused node and flapping node were never raised.** Their views never differed at two rounds in a row (section 2).
 
