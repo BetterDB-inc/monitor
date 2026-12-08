@@ -757,7 +757,7 @@ describe('SpikeDetector', () => {
       expect(detector.detect(buffer, 110, 5_000)).not.toBeNull();
     });
 
-    it('applies the relative floor against the mean and skips it on a zero mean', () => {
+    it('applies the relative floor against the mean', () => {
       const buffer = new MetricBuffer(MetricType.CONNECTIONS, 100, MIN_SAMPLES);
       for (let i = 0; i < 30; i++) buffer.addSample(100 + (i % 2), i * 1000);
       const relative = new SpikeDetector(MetricType.CONNECTIONS, {
@@ -767,16 +767,20 @@ describe('SpikeDetector', () => {
       });
       expect(relative.detect(buffer, 110, 1_000)).toBeNull();
       expect(relative.detect(buffer, 130, 2_000)).not.toBeNull();
+    });
 
+    it('lets any change over a zero mean clear the relative floor', () => {
       const zeros = new MetricBuffer(MetricType.BLOCKED_CLIENTS, 100, MIN_SAMPLES);
       for (let i = 0; i < 30; i++) zeros.addSample(0, i * 1000);
-      zeros.addSample(4, 30_000);
       const onZeroMean = new SpikeDetector(MetricType.BLOCKED_CLIENTS, {
         consecutiveRequired: 1,
         cooldownMs: 0,
-        minRelativeChange: 0.5,
+        minRelativeChange: 10,
+        minStdDev: 0.5,
       });
-      expect(onZeroMean.detect(zeros, 4, 30_000)).not.toBeNull();
+      expect(zeros.getMean()).toBe(0);
+      expect(onZeroMean.detect(zeros, 0, 30_000)).toBeNull();
+      expect(onZeroMean.detect(zeros, 4, 31_000)).not.toBeNull();
     });
 
     it('applies the floors to drops', () => {

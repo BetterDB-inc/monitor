@@ -184,7 +184,7 @@ export class SpikeDetector {
   private clearsNoiseFloors(change: number, mean: number): boolean {
     const size = Math.abs(change);
     if (size < this.config.minAbsoluteChange) return false;
-    return mean === 0 || size / Math.abs(mean) >= this.config.minRelativeChange;
+    return size / Math.abs(mean) >= this.config.minRelativeChange;
   }
 
   private generateMessage(
