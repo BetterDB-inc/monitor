@@ -9,13 +9,23 @@ import { CLUSTER_TOTAL_SLOTS, type ClusterHealth } from '../types/cluster';
 export function classifyClusterNodes(nodes: ClusterNode[] | null | undefined): {
   primaries: ClusterNode[];
   emptyPrimaries: ClusterNode[];
+  migratingPrimaries: ClusterNode[];
   failedPrimaries: ClusterNode[];
   replicas: ClusterNode[];
 } {
-  if (!nodes) return { primaries: [], emptyPrimaries: [], failedPrimaries: [], replicas: [] };
+  if (!nodes) {
+    return {
+      primaries: [],
+      emptyPrimaries: [],
+      migratingPrimaries: [],
+      failedPrimaries: [],
+      replicas: [],
+    };
+  }
 
   const primaries: ClusterNode[] = [];
   const emptyPrimaries: ClusterNode[] = [];
+  const migratingPrimaries: ClusterNode[] = [];
   const failedPrimaries: ClusterNode[] = [];
   const replicas: ClusterNode[] = [];
 
@@ -31,7 +41,9 @@ export function classifyClusterNodes(nodes: ClusterNode[] | null | undefined): {
         (node.migratingSlots?.length ?? 0) > 0 || (node.importingSlots?.length ?? 0) > 0;
       if (hasSlots) {
         primaries.push(node);
-      } else if (!hasMigration) {
+      } else if (hasMigration) {
+        migratingPrimaries.push(node);
+      } else {
         emptyPrimaries.push(node);
       }
     } else if (node.flags.includes('slave') || node.flags.includes('replica')) {
@@ -39,7 +51,7 @@ export function classifyClusterNodes(nodes: ClusterNode[] | null | undefined): {
     }
   }
 
-  return { primaries, emptyPrimaries, failedPrimaries, replicas };
+  return { primaries, emptyPrimaries, migratingPrimaries, failedPrimaries, replicas };
 }
 
 export function useCluster() {

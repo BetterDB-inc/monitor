@@ -103,8 +103,9 @@ export function ClusterTopologyGraph({ nodes, nodeStats, viewToggle }: ClusterTo
     const centerX = width / 2;
     const centerY = height / 2;
 
-    const { primaries, emptyPrimaries, failedPrimaries, replicas } = classifyClusterNodes(nodes);
-    const masters = primaries;
+    const { primaries, emptyPrimaries, migratingPrimaries, failedPrimaries, replicas } =
+      classifyClusterNodes(nodes);
+    const masters = [...primaries, ...migratingPrimaries];
     const offRingMasters = [...emptyPrimaries, ...failedPrimaries];
 
     // Map masterId -> index for circular placement

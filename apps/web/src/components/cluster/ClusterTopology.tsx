@@ -23,7 +23,8 @@ export function ClusterTopology({ nodes, nodeStats }: ClusterTopologyProps) {
 
   // Organize nodes by master-replica relationships
   const { topology, emptyMasters, failedMasters } = useMemo(() => {
-    const { primaries, emptyPrimaries, failedPrimaries, replicas } = classifyClusterNodes(nodes);
+    const { primaries, emptyPrimaries, migratingPrimaries, failedPrimaries, replicas } =
+      classifyClusterNodes(nodes);
     const replicaMap = new Map<string, ClusterNode[]>();
 
     for (const node of replicas) {
@@ -41,7 +42,7 @@ export function ClusterTopology({ nodes, nodeStats }: ClusterTopologyProps) {
       }));
 
     return {
-      topology: withReplicas(primaries),
+      topology: withReplicas([...primaries, ...migratingPrimaries]),
       emptyMasters: withReplicas(emptyPrimaries),
       failedMasters: withReplicas(failedPrimaries),
     };

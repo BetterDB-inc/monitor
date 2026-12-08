@@ -52,7 +52,7 @@ describe('classifyClusterNodes', () => {
     expect(result.failedPrimaries.map((n) => n.id)).toEqual(['p2', 'p3', 'p4', 'p5']);
   });
 
-  it('excludes slotless masters with migrating or importing slots from emptyPrimaries', () => {
+  it('separates slotless masters with migrating or importing slots from emptyPrimaries', () => {
     const nodes: ClusterNode[] = [
       makeNode('p1', ['master'], [], { importingSlots: [{ slot: 5, sourceNodeId: 'p0' }] }),
       makeNode('p2', ['master'], [], { migratingSlots: [{ slot: 6, targetNodeId: 'p0' }] }),
@@ -61,6 +61,7 @@ describe('classifyClusterNodes', () => {
 
     const result = classifyClusterNodes(nodes);
     expect(result.primaries).toEqual([]);
+    expect(result.migratingPrimaries.map((n) => n.id)).toEqual(['p1', 'p2']);
     expect(result.emptyPrimaries.map((n) => n.id)).toEqual(['p3']);
   });
 });

@@ -2036,4 +2036,80 @@ describe('role divergence', () => {
       }).has(sig),
     ).toBe(false);
   });
+
+  it('uses current group kinds instead of stale roleOnlySignatures when a role-only event gains config_epoch', () => {
+    const sig = 'topology_divergence:role-then-mixed';
+    const open = new Map<string, OpenDivergence<DivergenceGroup>>();
+    const mixedGroup: DivergenceGroup = {
+      signature: sig,
+      dissent: ['a'],
+      others: ['b', 'c'],
+      disagreements: [
+        {
+          key: 'role:a',
+          kind: 'role',
+          subjectIds: ['a'],
+          positions: [
+            { value: 'primary', observers: ['a'] },
+            { value: 'replica', observers: ['b', 'c'] },
+          ],
+          firstSeenAt: 0,
+          lastSeenAt: 10_000,
+          rounds: 3,
+        },
+        {
+          key: 'config_epoch:a',
+          kind: 'config_epoch',
+          subjectIds: ['a'],
+          positions: [
+            { value: '1', observers: ['a'] },
+            { value: '2', observers: ['b', 'c'] },
+          ],
+          firstSeenAt: 5_000,
+          lastSeenAt: 10_000,
+          rounds: 2,
+        },
+      ],
+    };
+
+    settleOpenDivergences({
+      open,
+      openSignatures: [sig],
+      confirmed: [mixedGroup],
+      pendingSignatures: new Set(),
+      comparable: true,
+      at: 10_000,
+      minRounds: 3,
+      roleOnlySignatures: new Set([sig]),
+    });
+
+    // Two clean rounds should keep the mixed group open when minRounds=3, even though roleOnlySignatures still has sig.
+    for (const at of [15_000, 20_000]) {
+      expect(
+        settleOpenDivergences({
+          open,
+          openSignatures: [sig],
+          confirmed: [],
+          pendingSignatures: new Set(),
+          comparable: true,
+          at,
+          minRounds: 3,
+          roleOnlySignatures: new Set([sig]),
+        }).has(sig),
+      ).toBe(true);
+    }
+
+    expect(
+      settleOpenDivergences({
+        open,
+        openSignatures: [sig],
+        confirmed: [],
+        pendingSignatures: new Set(),
+        comparable: true,
+        at: 25_000,
+        minRounds: 3,
+        roleOnlySignatures: new Set([sig]),
+      }).has(sig),
+    ).toBe(false);
+  });
 });
