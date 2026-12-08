@@ -127,7 +127,7 @@ An anomaly is triggered when:
 - `minAbsoluteChange`: `|value - mean|` must be at least this, in the metric's unit.
 - `minRelativeChange`: `|value - mean| / |mean|` must be at least this fraction (0.05 = 5%). It is skipped when the mean is 0.
 
-A sample that fails a change floor counts as normal and resets the consecutive count. The floors never gate absolute thresholds, so `fragmentation_ratio` ≥ 1.5 still fires. The event's `stdDev` and `zScore` are the values after the floor. Setting a floor to `0` turns it off; setting all three to `0` restores the behaviour from before the floors.
+A sample that fails a change floor gets no z-score severity. If no absolute threshold applies either, it counts as normal and resets the consecutive count. The floors never gate absolute thresholds: a sample over an absolute threshold still counts toward the run even when it fails a floor, so `fragmentation_ratio` ≥ 1.5 still fires. The event's `stdDev` and `zScore` are the values after the floor. Setting a floor to `0` turns it off; setting all three to `0` restores the behaviour from before the floors.
 
 ### 4. Correlation of Related Anomalies
 
