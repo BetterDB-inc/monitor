@@ -928,7 +928,7 @@ describe('PlacementActions', () => {
         sustained: true,
       };
 
-      it('says which node kept getting requests for slots it gave up', async () => {
+      it('says which node answers more MOVED than before the move', async () => {
         await show([], null, nodes, [
           finished({ verdict: verdict({ verdict: 'pass', redirects: [row] }) }),
         ]);
@@ -937,7 +937,7 @@ describe('PlacementActions', () => {
           name: 'Clients that did not follow the move',
         });
         expect(list).toHaveTextContent(
-          'Clients kept sending 1240 requests/s to 10.0.0.1:6379 for slots it gave up (6.0% of its requests) through the window.',
+          '10.0.0.1:6379 answered 1240 MOVED/s above its rate before the move (6.0% of its requests).',
         );
       });
 

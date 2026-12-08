@@ -16509,7 +16509,7 @@ function staleClientsSentence(
   const row = redirects?.find((each) => each.sustained);
   if (!row) return '';
   const node = row.nodeId === action.sourceShardId ? (sourceAddr ?? row.nodeId) : row.nodeId;
-  return ` Clients kept sending ${Math.round(row.movedPerSecond)} requests/s for the moved slots to ${node}: their slot maps are stale.`;
+  return ` ${node} answered ${Math.round(row.movedPerSecond)} MOVED/s above its rate before the move: the slot maps of some clients are stale.`;
 }
 
 function placementRolledBackOf(

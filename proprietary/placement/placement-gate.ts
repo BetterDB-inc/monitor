@@ -484,7 +484,7 @@ export function placementGate(
     raise(
       'stale_clients',
       'cluster',
-      `After the slot move verified at ${new Date(facts.staleClients.verifiedAt).toISOString()}, clients kept sending ${Math.round(row.movedPerSecond)} requests/s to ${name(row.nodeId)} for slots it gave up: they did not refresh their slot map, so another move would redirect more of their traffic.`,
+      `After the slot move verified at ${new Date(facts.staleClients.verifiedAt).toISOString()}, ${name(row.nodeId)} answered ${Math.round(row.movedPerSecond)} MOVED/s above its rate before the move: clients did not refresh their slot map, so another move would redirect more of their traffic.`,
     );
   }
   if (!insideMaintenanceWindow(settings.maintenanceWindows, now)) {

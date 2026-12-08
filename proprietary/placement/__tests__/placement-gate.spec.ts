@@ -815,7 +815,7 @@ describe('placementGate', () => {
                 {
                   nodeId: 't1',
                   movedPerSecond: 1240.4,
-                  beforePerSecond: null,
+                  beforePerSecond: 0,
                   commandsPerSecond: 19_000,
                   shareOfRequests: 0.06,
                   lastThirdPerSecond: 1200,
@@ -933,7 +933,7 @@ describe('placementGate', () => {
             {
               nodeId: 't1',
               movedPerSecond: 500,
-              beforePerSecond: null,
+              beforePerSecond: 0,
               commandsPerSecond: 20_000,
               shareOfRequests: 0.02,
               lastThirdPerSecond: 500,

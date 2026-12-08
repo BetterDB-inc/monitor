@@ -434,11 +434,13 @@ export interface PlacementRedirectNode {
   nodeId: string;
   /** MOVED replies per second above the node's own rate before the move (median over the window). */
   movedPerSecond: number;
+  /** null when the node was not read before the move: movedPerSecond is then its whole rate, and the row is never sustained. */
   beforePerSecond: number | null;
   commandsPerSecond: number;
-  /** movedPerSecond / (movedPerSecond + commandsPerSecond). */
+  /** movedPerSecond / (movedPerSecond + beforePerSecond + commandsPerSecond). */
   shareOfRequests: number;
-  lastThirdPerSecond: number;
+  /** null when the node was not read in the last third of the window. */
+  lastThirdPerSecond: number | null;
   /** Still at least the floor at the end of the window and not falling: the clients did not follow the move. */
   sustained: boolean;
 }

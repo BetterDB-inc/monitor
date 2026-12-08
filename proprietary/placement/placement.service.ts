@@ -100,7 +100,7 @@ import { PLACEMENT_EPOCH_WINDOW_MS, placementGate, placementMoveTooBig } from '.
 import { slotsOf } from './placement-steps';
 import { pingBaselineFrom } from './placement-guard';
 import { PLACEMENT_QUARANTINE_MS, quarantinedShardIds } from './placement-rollback';
-import { staleClientsOf } from './placement-redirects';
+import { PLACEMENT_STALE_CLIENTS_MS, staleClientsOf } from './placement-redirects';
 import {
   PlacementEpochs,
   placementGateFactsOf,
@@ -1553,7 +1553,9 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
 
   private async readRecentActions(seedId: string, now: number): Promise<PlacementAction[] | null> {
     const actions = new Map<string, PlacementAction>();
-    const since = now - Math.max(PLACEMENT_QUARANTINE_MS, PLACEMENT_BREAKER_WINDOW_MS);
+    const since =
+      now -
+      Math.max(PLACEMENT_QUARANTINE_MS, PLACEMENT_STALE_CLIENTS_MS, PLACEMENT_BREAKER_WINDOW_MS);
     try {
       for (const params of [{ from: since }, { verifiedFrom: since }]) {
         let cursor: string | undefined;

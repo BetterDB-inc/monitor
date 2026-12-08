@@ -146,10 +146,10 @@ export function judgeRedirects(input: {
     const movedPerSecond = median(reads.map(excess));
     const head = reads.filter((sample) => sample.at < from + third).map(excess);
     const tail = reads.filter((sample) => sample.at >= to - third).map(excess);
-    const firstThird = head.length > 0 ? median(head) : movedPerSecond;
-    const lastThirdPerSecond = tail.length > 0 ? median(tail) : movedPerSecond;
+    const firstThirdPerSecond = head.length > 0 ? median(head) : null;
+    const lastThirdPerSecond = tail.length > 0 ? median(tail) : null;
     const commandsPerSecond = median(reads.map((sample) => sample.commandsPerSecond[nodeId] ?? 0));
-    const total = movedPerSecond + commandsPerSecond;
+    const total = movedPerSecond + (before ?? 0) + commandsPerSecond;
     const shareOfRequests = total > 0 ? movedPerSecond / total : 0;
     rows.push({
       nodeId,
@@ -158,11 +158,16 @@ export function judgeRedirects(input: {
       commandsPerSecond,
       shareOfRequests,
       lastThirdPerSecond,
+      // Without a rate from before the move, redirects the node always answered cannot be told
+      // from new ones; without reads at both ends of the window, neither can a falling rate.
       sustained:
+        before !== null &&
+        firstThirdPerSecond !== null &&
+        lastThirdPerSecond !== null &&
         movedPerSecond >= PLACEMENT_REDIRECT_MIN_PER_SEC &&
         lastThirdPerSecond >= PLACEMENT_REDIRECT_MIN_PER_SEC &&
         shareOfRequests >= PLACEMENT_REDIRECT_MIN_SHARE &&
-        lastThirdPerSecond >= PLACEMENT_REDIRECT_DECAY * firstThird,
+        lastThirdPerSecond >= PLACEMENT_REDIRECT_DECAY * firstThirdPerSecond,
     });
   }
   return rows.length > 0 ? rows : null;

@@ -38453,7 +38453,7 @@ describe('AnomalyService', () => {
           {
             nodeId: 'a0000000',
             movedPerSecond: 1240.4,
-            beforePerSecond: null,
+            beforePerSecond: 0,
             commandsPerSecond: 19000,
             shareOfRequests: 0.06,
             lastThirdPerSecond: 1200,
@@ -38476,7 +38476,7 @@ describe('AnomalyService', () => {
           );
         expect(stale.redirects).toEqual(redirects);
         expect(stale.message).toBe(
-          'The slot move off 10.0.0.1:6379 lowered its node CPU as projected. Clients kept sending 1240 requests/s for the moved slots to 10.0.0.1:6379: their slot maps are stale.',
+          'The slot move off 10.0.0.1:6379 lowered its node CPU as projected. 10.0.0.1:6379 answered 1240 MOVED/s above its rate before the move: the slot maps of some clients are stale.',
         );
         expect(plain).not.toHaveProperty('redirects');
         expect(plain.message).not.toContain('slot maps');

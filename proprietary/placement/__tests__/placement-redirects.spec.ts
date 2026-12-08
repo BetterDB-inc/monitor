@@ -162,13 +162,13 @@ describe('judgeRedirects', () => {
   it('marks a flat stale rate on the source as sustained', () => {
     const rows = judgeRedirects({
       sources: ['a'],
-      before: {},
+      before: { a: 0 },
       samples: samplesOf(() => 500, 20_000),
       window,
     });
 
     expect(rows).toHaveLength(1);
-    expect(rows![0]).toMatchObject({ nodeId: 'a', sustained: true, beforePerSecond: null });
+    expect(rows![0]).toMatchObject({ nodeId: 'a', sustained: true, beforePerSecond: 0 });
     expect(rows![0].movedPerSecond).toBeCloseTo(500);
     expect(rows![0].shareOfRequests).toBeCloseTo(500 / 20_500);
   });
@@ -176,7 +176,7 @@ describe('judgeRedirects', () => {
   it('does not mark clients that refreshed their slot map', () => {
     const rows = judgeRedirects({
       sources: ['a'],
-      before: {},
+      before: { a: 0 },
       samples: samplesOf((at) => (at <= MIN ? 3000 : 0), 20_000),
       window,
     });
@@ -195,10 +195,54 @@ describe('judgeRedirects', () => {
     expect(rows![0]).toMatchObject({ movedPerSecond: 0, beforePerSecond: 30, sustained: false });
   });
 
-  it('needs the redirects to be at least 1% of the requests', () => {
+  it('counts only the increase over the rate before the move, as a share of all the requests', () => {
+    const rows = judgeRedirects({
+      sources: ['a'],
+      before: { a: 1000 },
+      samples: samplesOf(() => 1500, 8500),
+      window,
+    });
+
+    expect(rows![0]).toMatchObject({ movedPerSecond: 500, beforePerSecond: 1000, sustained: true });
+    expect(rows![0].shareOfRequests).toBeCloseTo(0.05);
+  });
+
+  it('keeps the row of a node without a rate from before the move, but never marks it', () => {
     const rows = judgeRedirects({
       sources: ['a'],
       before: {},
+      samples: samplesOf(() => 500, 20_000),
+      window,
+    });
+
+    expect(rows).toHaveLength(1);
+    expect(rows![0]).toMatchObject({
+      movedPerSecond: 500,
+      beforePerSecond: null,
+      lastThirdPerSecond: 500,
+      sustained: false,
+    });
+  });
+
+  it.each([
+    ['last', (at: number) => at <= 6.5 * MIN, null],
+    ['first', (at: number) => at >= 3.5 * MIN, 500],
+  ])('does not mark a node without a read in the %s third', (_, read, lastThirdPerSecond) => {
+    const rows = judgeRedirects({
+      sources: ['a'],
+      before: { a: 0 },
+      samples: samplesOf(() => 500, 20_000).filter((sample) => read(sample.at)),
+      window,
+    });
+
+    expect(rows).toHaveLength(1);
+    expect(rows![0]).toMatchObject({ movedPerSecond: 500, lastThirdPerSecond, sustained: false });
+  });
+
+  it('needs the redirects to be at least 1% of the requests', () => {
+    const rows = judgeRedirects({
+      sources: ['a'],
+      before: { a: 0 },
       samples: samplesOf(() => 25, 5000),
       window,
     });
@@ -211,8 +255,8 @@ describe('judgeRedirects', () => {
     const few = samplesOf(() => 500, 20_000, 'a', 3 * MIN).slice(0, 2);
     const early = samplesOf(() => 500, 20_000).filter((sample) => sample.at <= 2 * MIN);
 
-    expect(judgeRedirects({ sources: ['a'], before: {}, samples: few, window })).toBeNull();
-    expect(judgeRedirects({ sources: ['a'], before: {}, samples: early, window })).toBeNull();
+    expect(judgeRedirects({ sources: ['a'], before: { a: 0 }, samples: few, window })).toBeNull();
+    expect(judgeRedirects({ sources: ['a'], before: { a: 0 }, samples: early, window })).toBeNull();
   });
 
   it('gives one row per source, and omits one that was not read', () => {
@@ -227,7 +271,12 @@ describe('judgeRedirects', () => {
       return all;
     }, []);
 
-    const rows = judgeRedirects({ sources: ['a', 'b', 'c'], before: {}, samples: merged, window });
+    const rows = judgeRedirects({
+      sources: ['a', 'b', 'c'],
+      before: { a: 0, b: 0 },
+      samples: merged,
+      window,
+    });
 
     expect(rows!.map((row) => [row.nodeId, row.sustained])).toEqual([
       ['a', true],
@@ -262,7 +311,7 @@ describe('staleClientsOf', () => {
   const row = (sustained: boolean) => ({
     nodeId: 'a',
     movedPerSecond: 500,
-    beforePerSecond: null,
+    beforePerSecond: 0,
     commandsPerSecond: 20_000,
     shareOfRequests: 0.02,
     lastThirdPerSecond: 500,
