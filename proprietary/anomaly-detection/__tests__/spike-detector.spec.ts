@@ -664,7 +664,9 @@ describe('SpikeDetector', () => {
         defaultsFor(ApiMetricType.fragmentation_ratio),
       );
       const results = feed(detector, flatFragmentationBuffer(), 1.6, 5);
-      expect(results[4]).not.toBeNull();
+      expect(results.slice(0, 4)).toEqual([null, null, null, null]);
+      expect(results[4]!.severity).toBe(AnomalySeverity.CRITICAL);
+      expect(results[4]!.message).toContain('fragmentation_ratio spike detected');
     });
 
     it('never gates the absolute threshold path', () => {
