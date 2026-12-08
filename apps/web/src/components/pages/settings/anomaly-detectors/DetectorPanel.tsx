@@ -281,8 +281,10 @@ export function DetectorPanel({
         <div className="space-y-2">
           <h4 className="text-sm font-medium">Noise floors</h4>
           <p className="text-xs text-muted-foreground">
-            A z-score finding is raised only when the change clears every floor. Absolute thresholds
-            are not affected. 0 turns a floor off.
+            A z-score finding is raised only when the change from the baseline is at least the minimum
+            change and the minimum relative change. The z-score is measured against the standard
+            deviation or the minimum standard deviation, whichever is larger. Absolute thresholds are
+            not affected. 0 turns a floor off.
           </p>
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
             {textField('minAbsoluteChange', 'Minimum change', `≥ 0, ${METRIC_UNITS[metric]}`, 'any')}

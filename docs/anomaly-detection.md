@@ -121,13 +121,13 @@ An anomaly is triggered when:
 - **WARNING**: Z ≥ 2.0 (or warning threshold)
 - **CRITICAL**: Z ≥ 3.0 (or critical threshold)
 
-**Noise floors**: a z-score only measures how unusual a change is, not how large it is. On a nearly constant metric the standard deviation is tiny, so a meaningless change (fragmentation ratio 1.01 → 1.02, CPU 1.7% → 2.5% of a core, one slowlog entry) scores a high Z. Each metric therefore has three floors that a z-score finding must also clear:
+**Noise floors**: a z-score only measures how unusual a change is, not how large it is. On a nearly constant metric the standard deviation is tiny, so a meaningless change (fragmentation ratio 1.01 → 1.02, CPU 1.7% → 2.5% of a core, one slowlog entry) scores a high Z. Each metric therefore has three noise floors. A z-score finding must clear the two change floors, and the standard-deviation floor caps how large the z-score can get:
 
 - `minStdDev`: Z is computed as `(value - mean) / max(stddev, minStdDev)`.
 - `minAbsoluteChange`: `|value - mean|` must be at least this, in the metric's unit.
 - `minRelativeChange`: `|value - mean| / |mean|` must be at least this fraction (0.05 = 5%). It is skipped when the mean is 0.
 
-A sample that fails a floor counts as normal and resets the consecutive count. The floors never gate absolute thresholds, so `fragmentation_ratio` ≥ 1.5 still fires. The event's `stdDev` and `zScore` are the values after the floor. Setting a floor to `0` turns it off; setting all three to `0` restores the behaviour from before the floors.
+A sample that fails a change floor counts as normal and resets the consecutive count. The floors never gate absolute thresholds, so `fragmentation_ratio` ≥ 1.5 still fires. The event's `stdDev` and `zScore` are the values after the floor. Setting a floor to `0` turns it off; setting all three to `0` restores the behaviour from before the floors.
 
 ### 4. Correlation of Related Anomalies
 
