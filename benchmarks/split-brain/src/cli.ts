@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { collectAll, collectChunk } from './collect-run';
 import { HostWatch } from './host';
 import { inspect } from './inspect';
-import { assertPinned, writePin } from './product';
+import { resultsPin, writePin } from './product';
 import { buildReport } from './report';
 import { buildImage, down, run } from './run';
 
@@ -64,7 +64,7 @@ async function main(): Promise<void> {
       const report = buildReport({
         title: flag('title', 'Split-brain detection by node coverage: Stage 1 (6 nodes)'),
         trialsFile: join(root, 'results', name, 'trials.jsonl.gz'),
-        pin: assertPinned(),
+        pin: resultsPin(join(root, 'results', name)),
         findingsFile: join(root, 'results', name, 'findings.md'),
         limitationsFile: join(root, 'results', name, 'limitations.md'),
       });
