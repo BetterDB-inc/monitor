@@ -922,6 +922,23 @@ describe('SpikeDetector', () => {
       expect(fired.some((i) => i >= start)).toBe(true);
     });
 
+    const opsFloors = { minAbsoluteChange: 100, minRelativeChange: 0.5 };
+
+    it('fires on a smaller second step that clears the noise floors', () => {
+      const values = [
+        ...idle,
+        ...Array.from({ length: 10 }, () => 340),
+        ...Array.from({ length: 120 }, () => 600),
+      ];
+      const fired = fireIndexes(values, opsFloors);
+      expect(fired[0]).toBe(302);
+      expect(fired.some((i) => i >= 310)).toBe(true);
+    });
+
+    it('fires once on a ramp that stays inside the noise floors', () => {
+      expect(fireIndexes([...idle, ...ramp], opsFloors)).toEqual([302]);
+    });
+
     it('a one-sample jump inside the level shift keeps the cooldown', () => {
       const blip = [...ramp];
       blip[3] = 1000;
