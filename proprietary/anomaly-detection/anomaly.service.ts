@@ -78,6 +78,7 @@ import {
   incidentStartOf,
   signalKey,
   mergeRuleSteps,
+  shardIdentity,
 } from './incident-timeline';
 import { getSequenceRules } from './sequence-rules';
 import './incident-sequence-rules';
@@ -159,7 +160,8 @@ import {
   managedPlacementProvider,
   type PlacementPrimaryRead,
 } from '../placement/placement-support';
-import { readPlacementPrimaryFacts } from '../placement/placement-primaries';
+import { readPlacementPrimaryFacts, unreadableAmong } from '../placement/placement-primaries';
+import { movedCountOf } from '../placement/placement-redirects';
 import type { PlacementGateIncident, PlacementGateSignal } from '../placement/placement-gate';
 import type { PlacementIncidentsRead } from '../placement/placement-facts';
 import {
@@ -862,7 +864,25 @@ interface PlacementIncidentMemory {
   readAt: number;
   scope: string[];
   counted: CountedPlacementIncident[];
+  firings: PlacementGateSignal[];
+  // Set once every level firing back to the day has been seen. Later reads
+  // keep those openings and look for rows saved since levelScannedTo, until a
+  // capped scan opens a hole.
+  levelCoveredFrom: number | null;
+  // App time of the last read that saw every save through the day. The next
+  // read asks for rows inserted after this, with a little slack.
+  levelScannedTo: number | null;
 }
+
+// sustainMinutes cannot be set longer than a day. A firing has to stay
+// visible for that long, including after it recovers and after the incident
+// list has stopped carrying it.
+const PLACEMENT_LEVEL_REMEMBER_MS = 24 * 60 * 60_000;
+// Slack on the save-time cursor. A resolved save can stay queued for a day
+// (OUTBOX_CLOSE_MAX_AGE_MS), so the cursor is when the row was inserted, not
+// its timestamp. This only covers clock skew between the monitor and storage
+// and a page that was still being written.
+const PLACEMENT_LEVEL_LATE_MS = 5 * 60_000;
 
 type PlacementUnresolvedEvent = (StoredAnomalyEvent | AnomalyEvent) & { connectionId: string };
 
@@ -1288,6 +1308,9 @@ export class AnomalyService
   private outboxDraining = false;
   private readonly anomalyContexts = new WeakMap<AnomalyEvent, ConnectionContext>();
   private readonly eventReaders = new WeakMap<ConnectionContext, string>();
+  // Set on alerts one connection raises for its whole cluster: the other
+  // connections, whose scoped webhooks must receive them too.
+  private readonly clusterAlertAudiences = new WeakMap<AnomalyEvent, readonly string[]>();
   private readonly latchHolders = new Map<string, string>();
   private readonly anomalySaveHooks = new WeakMap<AnomalyEvent, () => void>();
   private readonly saveTails = new Map<string, Promise<void>>();
@@ -1706,12 +1729,12 @@ export class AnomalyService
 
   private resolveSpikeConfig(metric: MetricType): Required<SpikeDetectorConfig> {
     if (metric in DETECTOR_DEFAULTS) {
-      return toSpikeDetectorConfig(
-        resolveDetectorConfig(metric as unknown as ApiMetricType, this.detectorOverrides),
-      );
-    }
-    if (metric === MetricType.CPU_UTILIZATION) {
-      return { ...DEFAULT_SPIKE_CONFIG, detectDrops: true };
+      return {
+        ...toSpikeDetectorConfig(
+          resolveDetectorConfig(metric as unknown as ApiMetricType, this.detectorOverrides),
+        ),
+        detectDrops: metric === MetricType.CPU_UTILIZATION,
+      };
     }
     return DEFAULT_SPIKE_CONFIG;
   }
@@ -1731,6 +1754,7 @@ export class AnomalyService
         new SpikeDetector(metricType, this.resolveSpikeConfig(metricType), {
           minValue: COUNTER_RATE_MIN_PER_SEC.get(metricType),
           absoluteBelowMean: COUNTER_RATE_METRICS.has(metricType),
+          thresholdSetsSeverity: metricType === MetricType.FRAGMENTATION_RATIO,
         }),
       );
     }
@@ -7378,16 +7402,48 @@ export class AnomalyService
       else this.holdRebalanceOnTopology(connectionId, timestamp, sample, findings, nodes);
       return;
     }
-    const policy: RebalancePolicy = {
-      ...stored,
-      excludedShardIds: excludedPrimaryIds(stored.excludedShardIds, nodes),
-    };
     const eventIds = this.hotShardEventIds.get(connectionId);
     const known = this.hotShardRebalance.get(connectionId);
+    // Which shards are tracked has to be known before the module reads. Those
+    // reads change the ownership a kept plan is compared against, and a
+    // balanced sample has no plan to compare, so the reads are skipped then.
+    // A primary that does not answer holds the check for the command timeout.
+    let migrationsChecked = false;
+    const tracked: Array<{ signature: string; shardId: string }> = [];
+    for (const finding of findings) {
+      const signature = hotShardSignature(finding.shardId);
+      const raising = this.isHotShardAboutToRaise(connectionId, sample.timestamp, finding);
+      if (!eventIds?.has(signature) && !raising) continue;
+      if (raising) migrationsChecked = true;
+      tracked.push({ signature, shardId: finding.shardId });
+    }
     const unhealthy = this.unhealthySlotOwners(sample, nodes).map(
       (node) => `${node.id}:${clusterNodeState(node.flags)}`,
     );
     const shards = this.rebalanceShards(sample, nodes, findings);
+    const byNode = new Map(nodes.map((node) => [node.id, node]));
+    // A primary the policy already excludes cannot become a target, so a read
+    // that does not answer must not hold the refresh. One that is not excluded
+    // is still read, so it can be taken again once its modules answer.
+    const excluded = excludedPrimaryIds(stored.excludedShardIds, nodes);
+    const leftOut = await this.unreadableEmptyPrimaries(
+      connectionId,
+      tracked.length === 0
+        ? []
+        : shards
+            .filter((shard) => {
+              if (shard.slotCount !== 0 || shard.state !== 'healthy') return false;
+              if (excluded.includes(shard.shardId)) return false;
+              const node = byNode.get(shard.shardId);
+              return !!node && node.flags.includes('master') && node.slots.length === 0;
+            })
+            .map((shard) => shard.shardId),
+    );
+    const added = leftOut.filter((id) => !excluded.includes(id));
+    const policy: RebalancePolicy = {
+      ...stored,
+      excludedShardIds: added.length === 0 ? excluded : [...excluded, ...added],
+    };
     const ownership = [
       ...shards.map((shard) => `${shard.shardId}:${shard.slotCount}`),
       ...unhealthy,
@@ -7409,14 +7465,7 @@ export class AnomalyService
     >();
     const due: Array<{ signature: string; shardId: string }> = [];
     const topologyBlocker = this.rebalanceTopologyBlocker(sample, nodes);
-    let migrationsChecked = false;
-    const tracked: Array<{ signature: string; shardId: string }> = [];
-    for (const finding of findings) {
-      const signature = hotShardSignature(finding.shardId);
-      const raising = this.isHotShardAboutToRaise(connectionId, sample.timestamp, finding);
-      if (!eventIds?.has(signature) && !raising) continue;
-      if (raising) migrationsChecked = true;
-      tracked.push({ signature, shardId: finding.shardId });
+    for (const { signature } of tracked) {
       const last = known?.get(signature);
       if (
         !topologyBlocker &&
@@ -7573,6 +7622,10 @@ export class AnomalyService
           nodeId,
           'reading COMMAND INFO on the shard timed out',
           (client) => client.call('COMMAND', 'INFO', 'CLUSTER|MIGRATESLOTS'),
+        ),
+      modules: (nodeId) =>
+        this.readShard(connectionId, nodeId, 'reading INFO modules on the shard timed out', (client) =>
+          client.info('modules'),
         ),
     });
   }
@@ -7762,10 +7815,59 @@ export class AnomalyService
       kept && raised
         ? { from: Math.min(kept.from, raised.from), to: Math.max(kept.to, raised.to) }
         : (kept ?? raised);
+    const dayAgo = now - PLACEMENT_LEVEL_REMEMBER_MS;
+    // The incident scan may start only an hour back, and a scan that hits the
+    // event cap keeps only its newest events. Openings in the part it did not
+    // keep still decide the quiet window, for up to a day, including ones that
+    // recovered. Once that day has been read, a later read keeps the openings.
+    // Another monitor can insert a recovered firing after that, and the firing's
+    // own time can already be outside the hour the next scan reads. The later
+    // read asks for rows saved since the last one, across the whole day. A
+    // capped scan is a hole, and so is a late-save read that stops early: the
+    // day stays uncovered until that read finishes.
+    const timelineFrom = scan.cutAt ?? from;
+    // The timeline keeps an incident only when it lasts until `from`. A scan
+    // cut older than that drops what it did load in between, so the firing
+    // read continues to `from`. A newer cut still stops the read there.
+    const gapEnd = Math.max(from, timelineFrom);
+    const cappedHole = scan.cutAt !== null && scan.cutAt > from;
+    const previousTo = earlier?.levelScannedTo ?? null;
+    const previouslyCovered =
+      !cappedHole &&
+      earlier?.levelCoveredFrom != null &&
+      earlier.levelCoveredFrom <= dayAgo &&
+      previousTo !== null;
+    const loadFrom = dayAgo;
+    const savedAfter =
+      previouslyCovered && previousTo !== null
+        ? previousTo - PLACEMENT_LEVEL_LATE_MS
+        : undefined;
+    const gapCut: IncidentScanCut = { cutAt: null };
+    const gap =
+      loadFrom < gapEnd
+        ? await this.loadIncidentEvents(connectionId, loadFrom, gapEnd, gapCut, savedAfter)
+        : [];
+    const scannedFrom = gapCut.cutAt ?? (loadFrom < gapEnd ? loadFrom : gapEnd);
+    const levelCoveredFrom =
+      gapCut.cutAt !== null
+        ? gapCut.cutAt
+        : scannedFrom <= dayAgo || previouslyCovered
+          ? dayAgo
+          : scannedFrom;
+    const firings = this.placementLevelFirings(
+      incidents,
+      [...gap, ...this.cachedIncidentEvents(connectionId, dayAgo, gapEnd)],
+      earlier?.firings ?? [],
+      dayAgo,
+    );
     return {
       incidents: {
         incidents: [...counted.map((each) => each.incident), ...loose],
         historyFrom: historyGap?.to ?? null,
+        firings,
+        // Absent once the day is covered. A newer value is the oldest moment
+        // the read actually saw, and the gate must not settle past it.
+        ...(levelCoveredFrom > dayAgo ? { levelCoveredFrom } : {}),
       },
       memory: {
         since: counted.length > 0 ? Math.min(...counted.map((each) => each.startedAt)) : null,
@@ -7773,8 +7875,60 @@ export class AnomalyService
         readAt: now,
         scope,
         counted,
+        firings,
+        levelCoveredFrom: levelCoveredFrom <= dayAgo ? dayAgo : null,
+        levelScannedTo: levelCoveredFrom <= dayAgo ? now : null,
       },
     };
+  }
+
+  // Events still in memory. The storage read of a later pass only asks for
+  // rows saved since the last one, so a firing that has not been saved yet is
+  // in here.
+  private cachedIncidentEvents(
+    connectionId: string,
+    loadFrom: number,
+    endTime: number,
+  ): AnomalyEvent[] {
+    const scope = this.scopeFilter(connectionId);
+    const members = new Set(scope.connectionIds);
+    return [...this.recentAnomalies, ...this.persistenceOutbox.unsavedAnomalies()].filter(
+      (event) =>
+        event.timestamp >= loadFrom &&
+        event.timestamp <= endTime &&
+        (event.scopeId === scope.id ||
+          (event.connectionId !== undefined && members.has(event.connectionId))),
+    );
+  }
+
+  private placementLevelFirings(
+    incidents: readonly IncidentTimeline[],
+    events: readonly AnomalyEvent[],
+    remembered: readonly PlacementGateSignal[],
+    since: number,
+  ): PlacementGateSignal[] {
+    const latest = new Map<string, PlacementGateSignal>();
+    const note = (signal: PlacementGateSignal) => {
+      if (typeof signal.openedAt !== 'number' || signal.openedAt < since) return;
+      const key = `${signal.nodeId ?? ''}\0${signal.address ?? ''}\0${signal.metricType}`;
+      const prev = latest.get(key);
+      if (!prev || signal.openedAt >= prev.openedAt) latest.set(key, signal);
+    };
+    for (const signal of remembered) note(signal);
+    for (const incident of incidents) {
+      for (const entry of incident.entries) note(this.placementSignalOf(entry));
+    }
+    for (const event of events) {
+      const connectionId = event.connectionId;
+      if (!connectionId || typeof event.timestamp !== 'number') continue;
+      note(this.placementSignalOf({ ...event, connectionId }));
+    }
+    return [...latest.values()].sort((a, b) => {
+      const metric = a.metricType.localeCompare(b.metricType);
+      if (metric !== 0) return metric;
+      const node = (a.nodeId ?? a.address ?? '').localeCompare(b.nodeId ?? b.address ?? '');
+      return node !== 0 ? node : a.openedAt - b.openedAt;
+    });
   }
 
   private countedPlacementIncident(incident: IncidentTimeline): CountedPlacementIncident {
@@ -7958,7 +8112,10 @@ export class AnomalyService
 
   async readPrimaryCpu(
     connectionId: string,
-  ): Promise<Record<string, { cpuSec: number; at: number }> | null> {
+  ): Promise<Record<
+    string,
+    { cpuSec: number; at: number; moved?: number; commands?: number }
+  > | null> {
     const discovery = this.clusterDiscovery;
     if (!discovery || !this.dialsDataNodes(connectionId)) return null;
     const nodes = await withTimeout(
@@ -7966,7 +8123,10 @@ export class AnomalyService
       AnomalyService.FANOUT_COMMAND_TIMEOUT_MS,
     ).catch((): null => null);
     if (!nodes) return null;
-    const cpuByNode: Record<string, { cpuSec: number; at: number }> = {};
+    const cpuByNode: Record<
+      string,
+      { cpuSec: number; at: number; moved?: number; commands?: number }
+    > = {};
     await Promise.all(
       nodes
         .filter((node) => node.role === 'master')
@@ -7974,14 +8134,25 @@ export class AnomalyService
           const raw = await this.readShard(
             connectionId,
             node.id,
-            'reading INFO cpu on the node timed out',
-            (client) => client.info('cpu'),
+            'reading INFO on the node timed out',
+            (client) => client.info('cpu', 'stats', 'errorstats'),
           ).catch((): null => null);
           if (raw === null) return;
-          const cpu = (InfoParser.parse(raw) as Record<string, Record<string, string> | undefined>)
-            .cpu;
+          const parsed = InfoParser.parse(raw) as Record<
+            string,
+            Record<string, string> | undefined
+          >;
+          const cpu = parsed.cpu;
           const used = Number(cpu?.used_cpu_sys) + Number(cpu?.used_cpu_user);
-          if (Number.isFinite(used)) cpuByNode[node.id] = { cpuSec: used, at: Date.now() };
+          if (!Number.isFinite(used)) return;
+          const stats = parsed.stats;
+          const commands = Number(stats?.total_commands_processed);
+          const moved = movedCountOf(parsed.errorstats, stats !== undefined);
+          cpuByNode[node.id] = {
+            cpuSec: used,
+            at: Date.now(),
+            ...(moved !== null && Number.isFinite(commands) ? { moved, commands } : {}),
+          };
         }),
     );
     return cpuByNode;
@@ -8093,6 +8264,49 @@ export class AnomalyService
       );
       return 'unknown';
     }
+  }
+
+  /**
+   * True when an approved move targets a healthy empty primary whose INFO
+   * modules failed. The cached plan can still name it until the next refresh.
+   * Moves to other primaries are not affected.
+   */
+  private async moveTargetsUnreadableEmpty(
+    connectionId: string,
+    plan: Pick<RebalancePlan, 'moves'>,
+    nodes: readonly DiscoveredNode[],
+  ): Promise<boolean> {
+    const ids = [
+      ...new Set(
+        plan.moves
+          .map((move) => move.targetShardId)
+          .filter((id) => {
+            const node = nodes.find((each) => each.id === id);
+            return node?.role === 'master' && node.state === 'healthy' && node.slots.length === 0;
+          }),
+      ),
+    ];
+    if (ids.length === 0) return false;
+    const unread = await this.unreadableEmptyPrimaries(connectionId, ids);
+    return unread.length > 0;
+  }
+
+  /** Empty primaries whose INFO modules failed. They are left out as move targets. */
+  private unreadableEmptyPrimaries(
+    connectionId: string,
+    nodeIds: readonly string[],
+  ): Promise<string[]> {
+    if (nodeIds.length === 0 || !this.clusterDiscovery || !this.dialsDataNodes(connectionId)) {
+      return Promise.resolve([]);
+    }
+    return unreadableAmong(nodeIds, (nodeId) =>
+      this.readShard(
+        connectionId,
+        nodeId,
+        'reading INFO modules on the shard timed out',
+        (client) => client.info('modules'),
+      ),
+    );
   }
 
   private rebalanceShards(
@@ -10373,6 +10587,7 @@ export class AnomalyService
       resolved: false,
       connectionId,
       nodeSubject: { nodeId: finding.sourceNodeId, address: finding.sourceAddress },
+      peerNode: { nodeId: finding.targetNodeId },
     };
   }
 
@@ -10940,6 +11155,11 @@ export class AnomalyService
   private stampNode(anomaly: AnomalyEvent, connectionId: string | undefined, readBy = connectionId): void {
     const node = connectionId ? this.nodeInClusterView(anomaly, connectionId, readBy) : anomaly.node;
     if (node) anomaly.node = node;
+    if (anomaly.peerNode && !anomaly.peerNode.shardId && readBy) {
+      const directory = this.clusterNodeViews.view(this.nodeViewKeyOf(readBy))?.directory;
+      const peer = resolveNodeRef(directory, { nodeId: anomaly.peerNode.nodeId });
+      if (peer?.shardId) anomaly.peerNode = { ...anomaly.peerNode, shardId: peer.shardId };
+    }
     delete anomaly.nodeSubject;
   }
 
@@ -11174,6 +11394,7 @@ export class AnomalyService
     this.rememberIncidentEvent(anomaly);
 
     if (ctx) this.anomalyContexts.set(anomaly, ctx);
+    this.rememberClusterAlertAudience(anomaly, ctx);
     this.countAnomaly(anomaly, this.anomalyConnectionId(anomaly));
 
     try {
@@ -11212,17 +11433,33 @@ export class AnomalyService
     return true;
   }
 
+  // Read when the alert is raised, not when it is saved: a save the outbox
+  // retries can run after the reader was removed.
+  private rememberClusterAlertAudience(anomaly: AnomalyEvent, ctx?: ConnectionContext): void {
+    const reader = ctx && this.eventReaders.get(ctx);
+    if (!reader) return;
+    const others = (this.clusterIdentity?.otherClusterConnections(reader) ?? [])
+      .map(({ connectionId }) => connectionId)
+      .filter((connectionId) => connectionId !== ctx.connectionId);
+    if (others.length > 0) this.clusterAlertAudiences.set(anomaly, others);
+  }
+
+  // The context for an alert about the whole cluster. It is a copy even when the
+  // reader files under its own id: eventReaders is what tells these alerts apart
+  // from the reader's per-connection ones, which use the original.
   private clusterEventContext(ctx: ConnectionContext): ConnectionContext {
-    const filedUnder = this.clusterIdentity?.eventConnectionOf(ctx.connectionId) ?? ctx.connectionId;
+    if (!this.clusterIdentity) return ctx;
+    const filedUnder = this.clusterIdentity.eventConnectionOf(ctx.connectionId);
     const config = filedUnder === ctx.connectionId ? null : this.connectionRegistry.getConfig(filedUnder);
-    if (!config) return ctx;
-    const filed = {
-      ...ctx,
-      connectionId: filedUnder,
-      connectionName: config.name ?? ctx.connectionName,
-      host: config.host ?? ctx.host,
-      port: config.port ?? ctx.port,
-    };
+    const filed = config
+      ? {
+          ...ctx,
+          connectionId: filedUnder,
+          connectionName: config.name ?? ctx.connectionName,
+          host: config.host ?? ctx.host,
+          port: config.port ?? ctx.port,
+        }
+      : { ...ctx };
     this.eventReaders.set(filed, ctx.connectionId);
     return filed;
   }
@@ -11409,7 +11646,11 @@ export class AnomalyService
       dedicatedHook?.();
       this.announceSaved(anomaly, { ...stored, connectionId });
       if (!dedicatedHook) {
-        this.anomalyWebhookSink?.dispatchAnomalyWebhook(this.withServedNode(stored)).catch((err) => {
+        const audience = this.clusterAlertAudiences.get(anomaly);
+        const alert: Parameters<AnomalyWebhookSink['dispatchAnomalyWebhook']> = audience
+          ? [this.withServedNode(stored), audience]
+          : [this.withServedNode(stored)];
+        this.anomalyWebhookSink?.dispatchAnomalyWebhook(...alert).catch((err) => {
           this.logger.error(`Failed to dispatch webhook for anomaly ${anomaly.id}`, err);
         });
       }
@@ -11855,15 +12096,28 @@ export class AnomalyService
       const seen = incident.entries.flatMap((entry) => {
         const event = this.liveEventsById.get(entry.anomalyId);
         if (!event) return [];
-        const { metricType, anomalyType, retryTrigger, connectionId, nodeAddr, timestamp } = event;
+        const {
+          metricType,
+          anomalyType,
+          severity,
+          retryTrigger,
+          connectionId,
+          nodeAddr,
+          timestamp,
+          node,
+          peerNode,
+        } = event;
         return [
           {
             metricType,
             anomalyType,
+            severity,
             ...(retryTrigger ? { retryTrigger } : {}),
             connectionId,
             ...(nodeAddr ? { nodeAddr } : {}),
             timestamp,
+            ...(node ? { node: shardIdentity(node) } : {}),
+            ...(peerNode ? { peerNode: shardIdentity(peerNode) } : {}),
           },
         ];
       });
@@ -12399,9 +12653,16 @@ export class AnomalyService
     loadFrom: number,
     endTime: number | undefined,
     strict: IncidentReadMode = false,
+    savedAfter?: number,
   ): Promise<AnomalyEvent[]> {
     const scope = connectionId ? this.scopeFilter(connectionId) : undefined;
-    const stored = await this.storedAnomaliesInRange(scope, loadFrom, endTime, strict);
+    const stored = await this.storedAnomaliesInRange(
+      scope,
+      loadFrom,
+      endTime,
+      strict,
+      savedAfter,
+    );
     const members = new Set(scope?.connectionIds);
     const cached = [...this.recentAnomalies, ...this.persistenceOutbox.unsavedAnomalies()].filter(
       (e) =>
@@ -12429,9 +12690,19 @@ export class AnomalyService
       const liveEvent = this.incidentEventsById.get(event.id);
       if (liveEvent) rememberValues(liveEvent);
     }
+    // peerNode is not stored: a stored copy replacing a live event keeps the live one's.
+    const peerOf = new Map<string, NonNullable<AnomalyEvent['peerNode']>>();
+    for (const event of [...cached, ...live]) {
+      if (event.peerNode && !peerOf.has(event.id)) peerOf.set(event.id, event.peerNode);
+    }
     const kept = stored.map((event) => {
       const values = valuesOf.get(event.id);
-      return values ? { ...event, values } : event;
+      const peerNode = event.peerNode ?? peerOf.get(event.id);
+      return {
+        ...event,
+        ...(values ? { values } : {}),
+        ...(peerNode ? { peerNode } : {}),
+      };
     });
     return [...new Map([...cached, ...kept].map((e) => [e.id, e])).values()];
   }
@@ -12448,6 +12719,7 @@ export class AnomalyService
     startTime: number,
     endTime: number | undefined,
     strict: IncidentReadMode = false,
+    savedAfter?: number,
   ): Promise<AnomalyEvent[]> {
     const events: AnomalyEvent[] = [];
     let after: AnomalyEventCursor | undefined;
@@ -12458,6 +12730,7 @@ export class AnomalyService
         scope,
         limit: INCIDENT_HISTORY_PAGE_SIZE,
         after,
+        ...(savedAfter !== undefined ? { savedAfter } : {}),
       });
       events.push(...page.map((s) => this.storedToAnomalyEvent(s)));
       if (page.length < INCIDENT_HISTORY_PAGE_SIZE) return events;
@@ -12690,8 +12963,15 @@ export class AnomalyService
         nodes.map((node) => ({ id: node.id, master: node.masterId ?? '-' })),
       ),
     });
-    const failure = recheckFailure(approved, nodes) ?? (excluded ? 'policy_excludes' : undefined);
+    let failure = recheckFailure(approved, nodes) ?? (excluded ? 'policy_excludes' : undefined);
     const source = nodes.find((node) => node.id === plan.sourceShardId);
+    if (
+      !failure &&
+      source &&
+      (await this.moveTargetsUnreadableEmpty(connectionId, approved, nodes))
+    ) {
+      failure = 'policy_excludes';
+    }
     if (failure || !source) {
       this.hotShardRebalance.get(connectionId)?.delete(signature);
       this.refusedRebalancePlans.set(plan, 'plan_outdated');
@@ -13144,7 +13424,7 @@ export class AnomalyService
         ?.dispatchPlacementActionCompleted({
           ...completed,
           ...shared,
-          message: `${capitalized(off)} ${COMPLETED_SENTENCE[completed.verdict]}`,
+          message: `${capitalized(off)} ${COMPLETED_SENTENCE[completed.verdict]}${staleClientsSentence(completed.redirects, action, sourceAddr)}`,
         })
         .catch((err) => {
           this.logger.error('Failed to dispatch placement.action.completed webhook', err);
@@ -16205,6 +16485,7 @@ function placementCompletedOf(
   | 'actualDrop'
   | 'windowMinutes'
   | 'worse'
+  | 'redirects'
 > | null {
   const verdict = placementVerdictOf(action);
   if (action.kind === 'rollback' || !verdict || !COMPLETED_STATES.has(action.state)) return null;
@@ -16217,7 +16498,19 @@ function placementCompletedOf(
     actualDrop: verdict.actualDrop ?? null,
     windowMinutes: verdict.windowMinutes ?? null,
     worse: verdict.worse ?? [],
+    ...(verdict.redirects ? { redirects: verdict.redirects } : {}),
   };
+}
+
+function staleClientsSentence(
+  redirects: PlacementActionCompletedData['redirects'],
+  action: PlacementAction,
+  sourceAddr: string | undefined,
+): string {
+  const row = redirects?.find((each) => each.sustained);
+  if (!row) return '';
+  const node = row.nodeId === action.sourceShardId ? (sourceAddr ?? row.nodeId) : row.nodeId;
+  return ` ${node} answered ${Math.round(row.movedPerSecond)} MOVED/s above its rate before the move: the slot maps of some clients are stale.`;
 }
 
 function placementRolledBackOf(

@@ -19,7 +19,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
-import { useActionHistory, useActionMutations } from '../../../hooks/useActions';
+import { useActionHistory, useActionIgnores, useActionMutations } from '../../../hooks/useActions';
 import { formatTimeAgo } from '../../../lib/formatters';
 import { NodeResults } from './ActionCard';
 import { BlockerList, StateBadge } from './ActionBadges';
@@ -33,6 +33,8 @@ const KIND_FILTERS: Array<{ value: string; label: string }> = [
   { value: 'cache_threshold_adjust', label: 'Cache threshold' },
   { value: 'cache_tool_ttl_adjust', label: 'Cache tool TTL' },
   { value: 'cache_invalidate', label: 'Cache invalidation' },
+  { value: 'scale_out', label: 'Scaling recommendation: add shards' },
+  { value: 'scale_in', label: 'Scaling recommendation: remove a shard' },
 ];
 
 interface HistoryTableProps {
@@ -102,8 +104,38 @@ function RevertDialog({
   );
 }
 
+function StopProposing({ action, connectionId }: { action: ActionView; connectionId: string }) {
+  const { ignore } = useActionMutations(connectionId);
+  const [error, setError] = useState<unknown>(null);
+  const onClick = async () => {
+    setError(null);
+    try {
+      await ignore.mutateAsync({ id: action.id });
+    } catch (err) {
+      setError(err);
+    }
+  };
+  return (
+    <>
+      <Button
+        size="sm"
+        variant="outline"
+        disabled={ignore.isPending}
+        onClick={(event) => {
+          event.stopPropagation();
+          void onClick();
+        }}
+      >
+        Stop proposing this
+      </Button>
+      {error !== null && <p className="text-xs text-destructive">{errorMessage(error)}</p>}
+    </>
+  );
+}
+
 export function HistoryTable({ connectionId, canMutate, highlightId }: HistoryTableProps) {
   const [kind, setKind] = useState('all');
+  const { data: ignores = [] } = useActionIgnores(connectionId);
   const [expanded, setExpanded] = useState<string | null>(() =>
     highlightId ? `action:${highlightId}` : null,
   );
@@ -186,6 +218,13 @@ export function HistoryTable({ connectionId, canMutate, highlightId }: HistoryTa
                           Revert
                         </Button>
                       )}
+                      {action &&
+                        canMutate &&
+                        action.revertedBy !== null &&
+                        action.ignoreKey !== null &&
+                        !ignores.some(
+                          (each) => each.kind === action.kind && each.key === action.ignoreKey,
+                        ) && <StopProposing action={action} connectionId={connectionId} />}
                       {!action && (
                         <Link
                           to={item.link}

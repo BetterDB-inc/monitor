@@ -15,6 +15,7 @@
 
 export type Provider =
   | 'aws-elasticache'
+  | 'aws-memorydb'
   | 'gcp-memorystore'
   | 'redis-cloud'
   | 'upstash'
@@ -33,6 +34,7 @@ const GENERIC_MANAGED_NOTICE =
 
 const RESTRICTIONS: Record<Provider, string[]> = {
   'aws-elasticache': [GENERIC_MANAGED_NOTICE],
+  'aws-memorydb': [GENERIC_MANAGED_NOTICE],
   'gcp-memorystore': [GENERIC_MANAGED_NOTICE],
   'redis-cloud': [GENERIC_MANAGED_NOTICE],
   upstash: [GENERIC_MANAGED_NOTICE],
@@ -54,9 +56,18 @@ const HOST_SUFFIXES: Array<{ suffix: string; provider: Provider }> = [
   { suffix: '.upstash.io', provider: 'upstash' },
 ];
 
+// MemoryDB endpoints carry the region inside the host name, as in
+// clustercfg.my-cluster.abc123.memorydb.us-east-1.amazonaws.com, so they need a
+// pattern rather than a fixed suffix.
+const HOST_PATTERNS: Array<{ pattern: RegExp; provider: Provider }> = [
+  { pattern: /\.memorydb\.[a-z0-9-]+\.amazonaws\.com(\.cn)?$/, provider: 'aws-memorydb' },
+];
+
 const PROVIDER_OVERRIDE_ALIASES: Record<string, Provider> = {
   elasticache: 'aws-elasticache',
   'aws-elasticache': 'aws-elasticache',
+  memorydb: 'aws-memorydb',
+  'aws-memorydb': 'aws-memorydb',
   memorystore: 'gcp-memorystore',
   'gcp-memorystore': 'gcp-memorystore',
   'redis-cloud': 'redis-cloud',
@@ -122,9 +133,13 @@ export function matchByHost(host: string | undefined): Provider | null {
       return provider;
     }
   }
+  for (const { pattern, provider } of HOST_PATTERNS) {
+    if (pattern.test(lower)) {
+      return provider;
+    }
+  }
   return null;
 }
-
 function matchByServerInfo(server: Record<string, string | undefined>): Provider | null {
   const os = (server.os ?? '').toLowerCase();
 

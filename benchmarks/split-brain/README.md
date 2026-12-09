@@ -26,10 +26,13 @@ cluster view divergence (`topology_divergence`) and a partly joined node
 (`partial_membership`). Either one counts as detected, and the report says
 which one fired first. `test/judge.test.ts` replays the service's own test cases
 through it. `product-pin.json` holds the hashes of the imported files and of
-the service files the glue was restated from; replay and report refuse to run
-when any of them differs. Replay writes the pinned commit into every trial.
-Report prints that commit, and refuses trials that carry no pin, more than one
-pin, or a pin other than the current one.
+the service files the glue was restated from; replay refuses to run when any
+of them differs. Replay writes the pinned commit into every trial and copies
+the pin into the results folder as `product-pin.json`. Report checks the trials
+against that copy, not against the working tree, so a results set can be
+reported again after the product moves on. It prints the commit, and refuses
+trials that carry no pin, more than one pin, or a pin other than the set's own.
+A results set without its own copy is checked against the current pin.
 
 ## Scenarios
 
@@ -94,6 +97,20 @@ pnpm test
   service, run `pnpm test`, then `pnpm bench pin <commit>` (it refuses when
   the working tree differs from that commit in a pinned file), then `replay`
   and `report` again. The recordings stay valid.
+- To replay a results set at its own pin after the product has moved on, check
+  out the bench in a separate worktree, restore the pinned files and the pin
+  from that set, then replay:
+
+  ```bash
+  git worktree add ../bench-at-pin HEAD
+  cd ../bench-at-pin
+  git checkout <commit from results/<name>/product-pin.json> -- <the files it lists>
+  cp benchmarks/split-brain/results/<name>/product-pin.json benchmarks/split-brain/product-pin.json
+  ```
+
+  Install the dependencies there as in any checkout. Replay then checks the
+  restored files against that pin and refuses to run if any differs. If the bench no longer type-checks against the restored files,
+  use the bench from the commit that added the results set instead of `HEAD`.
 
 ## Layout
 
@@ -108,3 +125,4 @@ pnpm test
 | `src/stats.ts`, `src/report.ts` | intervals and the report tables |
 | `results/<stage>/trials.jsonl.gz` | per-trial outcomes the report is built from |
 | `results/<stage>/findings.md`, `limitations.md` | the hand-written parts of the report |
+| `results/<stage>/product-pin.json` | the pin the trials were replayed at |

@@ -29,7 +29,7 @@ import { ConfigSetKind } from './kinds/config-set.kind';
         hazards: ConfigHazardService,
       ): ActionKindHandler[] => [
         new MigrationCancelKind({ cluster: anomaly, storage, support }),
-        new ConfigSetKind({ cluster: anomaly, hazards, support }),
+        new ConfigSetKind({ cluster: anomaly, hazards, support, storage }),
       ],
       inject: [AnomalyService, 'STORAGE_CLIENT', ActionSupportReader, ConfigHazardService],
     },

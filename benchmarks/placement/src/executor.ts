@@ -30,11 +30,14 @@ import {
   quarantinedShardIds,
   readPlacementGateFacts,
   sameMoves,
+  staleClientsOf,
 } from './product';
 import type { Simulation } from './simulate';
 
 export const BYTES_PER_KEY = 8 * 1024;
 export const BYTES_PER_SECOND = 1024 ** 2;
+/** CPU time one request takes, to turn the CPU of a slot into its request rate. */
+export const USEC_PER_REQUEST = 50;
 
 export interface EmulatedJob {
   jobName: string;
@@ -72,6 +75,14 @@ export class EmulatedCluster {
   private readonly slotRate: number[];
   private readonly cpuSec = new Map<string, number>();
   private cpuAt: number | null = null;
+  private readonly staleSlots = new Map<
+    number,
+    { nodeId: string; share: number; refreshMs: number | null }
+  >();
+  private readonly movedAt = new Map<number, number>();
+  private readonly movedCount = new Map<string, number>();
+  private readonly commandCount = new Map<string, number>();
+  private countersAt: number | null = null;
   private count = 0;
 
   constructor(
@@ -129,6 +140,49 @@ export class EmulatedCluster {
   keepCpuOn(slot: number, nodeId: string): void {
     this.accrueCpu();
     this.cpuStaysOn.set(slot, nodeId);
+  }
+
+  /**
+   * Clients that keep sending `share` of the requests of a slot to the node that owned it,
+   * after the slot moved: for good, or only for `refreshMs` when they refresh their slot map.
+   */
+  staleClients(slot: number, nodeId: string, share: number, refreshMs: number | null = null): void {
+    this.accrueCounters();
+    this.staleSlots.set(slot, { nodeId, share, refreshMs });
+  }
+
+  /** Cumulative `errorstat_MOVED` and `total_commands_processed` of every node, as `INFO` shows them. */
+  nodeRedirectCounters(): { moved: Record<string, number>; commands: Record<string, number> } {
+    this.accrueCounters();
+    this.countersAt = this.clock.now;
+    const read = (counts: Map<string, number>) =>
+      Object.fromEntries(this.nodes.map((node) => [node.id, Math.floor(counts.get(node.id) ?? 0)]));
+    return { moved: read(this.movedCount), commands: read(this.commandCount) };
+  }
+
+  private accrueCounters(): void {
+    const now = this.clock.now;
+    if (this.countersAt === null || now <= this.countersAt) return;
+    const from = this.countersAt;
+    const seconds = (now - from) / 1000;
+    for (let slot = 0; slot < TOTAL_SLOTS; slot++) {
+      const requests = this.slotRate[slot] / USEC_PER_REQUEST;
+      const owner = this.owner[slot];
+      this.commandCount.set(owner, (this.commandCount.get(owner) ?? 0) + requests * seconds);
+      const stale = this.staleSlots.get(slot);
+      const movedAt = this.movedAt.get(slot);
+      if (!stale || movedAt === undefined || owner === stale.nodeId) continue;
+      const redirectedFrom = Math.max(from, movedAt);
+      const redirectedTo =
+        stale.refreshMs === null ? now : Math.min(now, movedAt + stale.refreshMs);
+      if (redirectedTo <= redirectedFrom) continue;
+      this.movedCount.set(
+        stale.nodeId,
+        (this.movedCount.get(stale.nodeId) ?? 0) +
+          (stale.share * requests * (redirectedTo - redirectedFrom)) / 1000,
+      );
+    }
+    this.countersAt = now;
   }
 
   setCpuOverhead(usecPerSecond: number): void {
@@ -194,8 +248,12 @@ export class EmulatedCluster {
     for (const job of this.jobs) {
       if (job.state !== 'running' || job.finishAt > this.clock.now) continue;
       this.accrueCpu();
+      this.accrueCounters();
       for (const [start, end] of job.ranges) {
-        for (let slot = start; slot <= end; slot++) this.owner[slot] = job.targetNodeId;
+        for (let slot = start; slot <= end; slot++) {
+          this.owner[slot] = job.targetNodeId;
+          this.movedAt.set(slot, this.clock.now);
+        }
       }
       job.state = 'finished';
       const target = this.nodes.find((node) => node.id === job.targetNodeId);
@@ -340,12 +398,27 @@ export class PlacementWorld {
   observeNodeCpu(): void {
     const read = this.cluster.nodeCpuSec();
     for (const runner of this.runners) runner.observeNodeCpu('seed', this.now, read);
+    const { moved, commands } = this.cluster.nodeRedirectCounters();
+    for (const runner of this.runners) {
+      runner.observeNodeRedirects('seed', {
+        at: this.now,
+        movedByNode: moved,
+        commandsByNode: commands,
+        atByNode: {},
+      });
+    }
   }
 
   async quarantined(): Promise<string[]> {
     if (!this.store) return [];
     const page = await this.store.listPlacementActions('seed', { limit: 100 });
     return quarantinedShardIds(page.items, this.now);
+  }
+
+  async staleClients() {
+    if (!this.store) return null;
+    const page = await this.store.listPlacementActions('seed', { limit: 100 });
+    return staleClientsOf(page.items, this.now);
   }
 
   factsPort(): PlacementFactsPort {
@@ -396,7 +469,12 @@ export class PlacementWorld {
       },
       this.now,
     );
-    return placementGate(facts, this.settings, this.now, purpose);
+    return placementGate(
+      { ...facts, staleClients: await this.staleClients() },
+      this.settings,
+      this.now,
+      purpose,
+    );
   }
 
   async planFor(runner: PlacementRunner, sourceShardId: string): Promise<RebalancePlan | null> {

@@ -38,6 +38,18 @@ describe('actionFor', () => {
     }
   });
 
+  it('names stopping and resuming proposals, with the action or the parameter as the target', () => {
+    expect(actionFor('POST', '/api/actions/:id/ignore')).toBe('action.ignore.add');
+    expect(actionFor('DELETE', '/actions/ignores/:kind/:key')).toBe('action.ignore.remove');
+    expect(targetFor('action.ignore.add', { id: 'act:1' }, {}, null)).toEqual({
+      type: 'action',
+      id: 'act:1',
+    });
+    expect(
+      targetFor('action.ignore.remove', { kind: 'config_set', key: 'loglevel' }, {}, null),
+    ).toEqual({ type: 'action_ignore', id: 'loglevel' });
+  });
+
   it('names a placement mode change with the cluster as the target', () => {
     expect(actionFor('PUT', '/api/anomaly/placement/mode')).toBe('placement.mode');
     expect(

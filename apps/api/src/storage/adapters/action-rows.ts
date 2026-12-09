@@ -6,6 +6,7 @@ import {
   parseActionPayload,
   parseActionResult,
   type Action,
+  type ActionIgnore,
   type ActionPatch,
   type ActionState,
 } from '@betterdb/shared';
@@ -55,7 +56,27 @@ export const ACTIONS_DDL = `
   CREATE UNIQUE INDEX IF NOT EXISTS idx_actions_open_finding
     ON actions(connection_id, kind, finding_key)
     WHERE state IN ('proposed', 'approved', 'running');
+
+  CREATE TABLE IF NOT EXISTS action_ignores (
+    connection_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    ignore_key TEXT NOT NULL,
+    created_at BIGINT NOT NULL,
+    created_by TEXT,
+    PRIMARY KEY (connection_id, kind, ignore_key)
+  );
 `;
+
+export function actionIgnoreFromRow(row: Record<string, unknown>): ActionIgnore {
+  return {
+    connectionId: String(row.connection_id),
+    kind: String(row.kind) as ActionIgnore['kind'],
+    key: String(row.ignore_key),
+    createdAt: Number(row.created_at),
+    createdBy:
+      row.created_by === null || row.created_by === undefined ? null : String(row.created_by),
+  };
+}
 
 type ColumnKind = 'text' | 'nullableText' | 'json' | 'number' | 'nullableNumber';
 

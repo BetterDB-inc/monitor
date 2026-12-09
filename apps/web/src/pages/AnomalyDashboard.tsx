@@ -67,6 +67,7 @@ interface AnomalyEvent {
   severity: 'info' | 'warning' | 'critical';
   value: number;
   baseline: number;
+  stdDev: number;
   zScore: number;
   message: string;
   correlationId?: string;
@@ -657,7 +658,7 @@ export function AnomalyDashboard() {
                                         Capture next
                                       </Button>
                                     )}
-                                    <ThresholdsLink metricType={anomaly.metricType} />
+                                    <ThresholdsLink event={anomaly} />
                                   </div>
                                 </div>
                               ))}
@@ -740,7 +741,7 @@ export function AnomalyDashboard() {
                               Capture next
                             </Button>
                           )}
-                          <ThresholdsLink metricType={event.metricType} />
+                          <ThresholdsLink event={event} />
                         </div>
                       </div>
                     );
