@@ -257,6 +257,11 @@ export function isRetryTrigger(value: unknown): value is RetryAmplificationTrigg
   return typeof value === 'string' && RETRY_AMPLIFICATION_TRIGGERS.has(value);
 }
 
+export interface FleetEventFilter {
+  includeMembers?: boolean;
+  episodeId?: string;
+}
+
 export interface AnomalyEvent {
   id: string;
   timestamp: number;

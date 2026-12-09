@@ -6,6 +6,7 @@ import { ConfigService } from '@nestjs/config';
 import {
   StoragePort,
   AnomalyEventCursor,
+  AnomalyQueryOptions,
   AnomalyScopeFilter,
   StoredIncidentBoundary,
   StoredAnomalyEvent,
@@ -611,6 +612,7 @@ import {
   COUNTER_RATE_METRICS,
   COUNTER_RATE_MIN_PER_SEC,
   AnomalyEvent,
+  FleetEventFilter,
   CorrelatedAnomalyGroup,
   AnomalySeverity,
   AnomalyType,
@@ -13835,6 +13837,10 @@ export class AnomalyService
       commands: s.commands,
       eventSequence: s.eventSequence,
       ...(isRetryTrigger(s.retryTrigger) ? { retryTrigger: s.retryTrigger } : {}),
+      ...(s.fleetEpisodeId ? { fleetEpisodeId: s.fleetEpisodeId } : {}),
+      ...(s.clusterWide
+        ? { clusterWide: true, affectedConnections: s.affectedConnections, scopeConnections: s.scopeConnections }
+        : {}),
       kind: s.kind,
       resolved: s.resolved,
       resolvedAt: s.resolvedAt,
@@ -13851,6 +13857,7 @@ export class AnomalyService
     limit = 100,
     connectionId?: string,
     activeOnly = false,
+    fleet: FleetEventFilter = {},
   ): Promise<ServedAnomalyEvent[]> {
     const events = await this.readRecentAnomalies(
       startTime,
@@ -13858,10 +13865,19 @@ export class AnomalyService
       severity,
       metricType,
       limit,
-      connectionId,
+      fleet.episodeId ? undefined : connectionId,
       activeOnly,
+      this.fleetQueryOf(connectionId, fleet),
     );
     return events.map((event) => this.withServedNode(event));
+  }
+
+  private fleetQueryOf(
+    connectionId: string | undefined,
+    fleet: FleetEventFilter,
+  ): Pick<AnomalyQueryOptions, 'excludeFleetMembers' | 'fleetEpisodeId'> {
+    if (fleet.episodeId) return { fleetEpisodeId: fleet.episodeId };
+    return !connectionId && !fleet.includeMembers ? { excludeFleetMembers: true } : {};
   }
 
   private servedNode(node: ClusterNodeRef, eventConnectionId: string | undefined): ServedClusterNodeRef {
@@ -13916,7 +13932,13 @@ export class AnomalyService
     limit: number,
     connectionId: string | undefined,
     activeOnly: boolean,
+    fleetQuery: Pick<AnomalyQueryOptions, 'excludeFleetMembers' | 'fleetEpisodeId'>,
   ): Promise<AnomalyEvent[]> {
+    const inFleetQuery = (e: AnomalyEvent) =>
+      (!fleetQuery.excludeFleetMembers || !e.fleetEpisodeId) &&
+      (!fleetQuery.fleetEpisodeId ||
+        e.id === fleetQuery.fleetEpisodeId ||
+        e.fleetEpisodeId === fleetQuery.fleetEpisodeId);
     // Active-incident feed (e.g. the data-loss banner): return every UNRESOLVED
     // event of any age. Must query durable storage — the in-memory cache is
     // capped and lost on restart, and a lingering open incident can be older
@@ -13930,6 +13952,7 @@ export class AnomalyService
         resolved: false,
         limit,
         connectionId,
+        ...fleetQuery,
       });
       const storedEvents = stored.map((s) => this.storedToAnomalyEvent(s));
 
@@ -13945,7 +13968,8 @@ export class AnomalyService
           (!connectionId || e.connectionId === connectionId) &&
           (!metricType || e.metricType === metricType) &&
           (!severity || e.severity === severity) &&
-          (!endTime || e.timestamp <= endTime),
+          (!endTime || e.timestamp <= endTime) &&
+          inFleetQuery(e),
       );
 
       return [...storedEvents, ...inMemory]
@@ -13960,6 +13984,7 @@ export class AnomalyService
       metricType: metricType as string,
       limit,
       connectionId,
+      ...fleetQuery,
     });
     const storedEvents = stored.map((s) => this.storedToAnomalyEvent(s));
 
@@ -13977,7 +14002,8 @@ export class AnomalyService
           (!metricType || e.metricType === metricType) &&
           (!severity || e.severity === severity) &&
           (!endTime || e.timestamp <= endTime) &&
-          (!startTime || e.timestamp >= startTime),
+          (!startTime || e.timestamp >= startTime) &&
+          inFleetQuery(e),
       );
       return [...storedEvents, ...cached].sort((a, b) => b.timestamp - a.timestamp).slice(0, limit);
     }

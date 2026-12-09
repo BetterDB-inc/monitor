@@ -591,3 +591,20 @@ describe('AnomalyController slot rebalance cancel', () => {
     expect(runner.cancelSource).not.toHaveBeenCalled();
   });
 });
+
+describe('AnomalyController cluster-wide episodes', () => {
+  const service = { getRecentAnomalies: jest.fn().mockResolvedValue([]) };
+  const controller = new AnomalyController(service as unknown as AnomalyService, passThrough, {} as never);
+
+  beforeEach(() => service.getRecentAnomalies.mockClear());
+
+  it('hides episode members by default', async () => {
+    await controller.getEvents();
+    expect(service.getRecentAnomalies.mock.calls[0][7]).toEqual({ includeMembers: false, episodeId: undefined });
+  });
+
+  it('passes includeFleetMembers and fleetEpisodeId through', async () => {
+    await controller.getEvents(undefined, undefined, undefined, undefined, undefined, undefined, 'true', 'lead');
+    expect(service.getRecentAnomalies.mock.calls[0][7]).toEqual({ includeMembers: true, episodeId: 'lead' });
+  });
+});

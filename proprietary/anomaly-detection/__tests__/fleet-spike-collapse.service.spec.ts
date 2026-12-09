@@ -6,6 +6,8 @@ import { SlowLogAnalyticsService } from '@app/slowlog-analytics/slowlog-analytic
 import { CommandLogAnalyticsService } from '@app/commandlog-analytics/commandlog-analytics.service';
 import { ConnectionRegistry } from '@app/connections/connection-registry.service';
 import type { ConnectionContext } from '@app/common/services/multi-connection-poller';
+import { MemoryAdapter } from '@app/storage/adapters/memory.adapter';
+import type { StoredAnomalyEvent } from '@app/common/interfaces/storage-port.interface';
 import { AnomalyService } from '../anomaly.service';
 import {
   ANOMALY_WEBHOOK_SINK,
@@ -211,5 +213,89 @@ describe('AnomalyService: cluster-wide spike collapse', () => {
     await settle();
     expect(dispatch).toHaveBeenCalledTimes(1);
     expect(dispatch.mock.calls[0][0].message).toContain('on 3 of 4 nodes');
+  });
+});
+
+describe('AnomalyService: reading cluster-wide episodes', () => {
+  let service: AnomalyService;
+  let storage: MemoryAdapter;
+
+  const row = (id: string, connectionId: string, extra: Partial<StoredAnomalyEvent> = {}): StoredAnomalyEvent => ({
+    id,
+    timestamp: Date.now() - 1000,
+    metricType: MetricType.OPS_PER_SEC,
+    anomalyType: AnomalyType.SPIKE,
+    severity: AnomalySeverity.WARNING,
+    value: 400,
+    baseline: 100,
+    stdDev: 50,
+    zScore: 6,
+    threshold: 2,
+    message: id,
+    resolved: false,
+    connectionId,
+    ...extra,
+  });
+
+  beforeEach(async () => {
+    storage = new MemoryAdapter();
+    await storage.initialize();
+    const module = await Test.createTestingModule({
+      providers: [
+        AnomalyService,
+        { provide: ConnectionRegistry, useValue: anyMethod() },
+        { provide: 'STORAGE_CLIENT', useValue: storage },
+        { provide: ConfigService, useValue: { get: jest.fn((_key: string, fallback?: unknown) => fallback) } },
+        { provide: PrometheusService, useValue: anyMethod() },
+        {
+          provide: SettingsService,
+          useValue: {
+            getCachedSettings: jest.fn().mockReturnValue({
+              anomalyPollIntervalMs: 1000,
+              anomalyCacheTtlMs: 300000,
+              anomalyPrometheusIntervalMs: 30000,
+            }),
+          },
+        },
+        { provide: SlowLogAnalyticsService, useValue: anyMethod() },
+        { provide: CommandLogAnalyticsService, useValue: anyMethod() },
+        { provide: ANOMALY_WEBHOOK_SINK, useValue: anyMethod() },
+      ],
+    }).compile();
+    service = module.get(AnomalyService);
+    for (const [id, connectionId, extra] of [
+      ['lead', 'n0', { clusterWide: true, affectedConnections: 3, scopeConnections: 4 }],
+      ['m1', 'n1', { fleetEpisodeId: 'lead' }],
+      ['solo', 'n3', {}],
+    ] as const) {
+      await storage.saveAnomalyEvent(row(id, connectionId, extra), connectionId);
+    }
+    (service as any).recentAnomalies.push({ ...row('m2', 'n2'), fleetEpisodeId: 'lead' });
+  });
+
+  const ids = async (connectionId?: string, fleet?: { includeMembers?: boolean; episodeId?: string }) =>
+    (await service.getRecentAnomalies(undefined, undefined, undefined, undefined, 100, connectionId, false, fleet))
+      .map((e) => e.id)
+      .sort();
+
+  it('the unfiltered list hides members', async () => {
+    expect(await ids()).toEqual(['lead', 'solo']);
+  });
+
+  it('includeMembers shows them', async () => {
+    expect(await ids(undefined, { includeMembers: true })).toEqual(['lead', 'm1', 'm2', 'solo']);
+  });
+
+  it('a connection-filtered list keeps its own member row', async () => {
+    expect(await ids('n1')).toEqual(['m1']);
+  });
+
+  it('an episode id returns the leader and members from other connections', async () => {
+    expect(await ids('n3', { episodeId: 'lead' })).toEqual(['lead', 'm1', 'm2']);
+  });
+
+  it('a stored leader keeps its cluster-wide fields', async () => {
+    const [lead] = await service.getRecentAnomalies(undefined, undefined, undefined, undefined, 100, 'n0');
+    expect(lead).toEqual(expect.objectContaining({ clusterWide: true, affectedConnections: 3, scopeConnections: 4 }));
   });
 });

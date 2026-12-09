@@ -87,6 +87,8 @@ export class AnomalyController {
     @Query('startTime') startTime?: string,
     @Query('endTime') endTime?: string,
     @Query('activeOnly') activeOnly?: string,
+    @Query('includeFleetMembers') includeFleetMembers?: string,
+    @Query('fleetEpisodeId') fleetEpisodeId?: string,
   ): Promise<AnomalyEvent[]> {
     const parsedLimit = limit ? parseInt(limit, 10) : 100;
     const { parsedStartTime, parsedEndTime } = parseTimeRange(startTime, endTime);
@@ -110,6 +112,7 @@ export class AnomalyController {
       parsedLimit,
       connectionId,
       wantActiveOnly,
+      { includeMembers: includeFleetMembers === 'true', episodeId: fleetEpisodeId || undefined },
     );
   }
 
