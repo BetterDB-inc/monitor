@@ -787,5 +787,65 @@ describe('a slot move whose targets fill up', () => {
       await runner.tick();
       expect((await stored()).action.gateDecisions).toHaveLength(decisions);
     });
+
+    it('sends one step at a time when two monitors pick different steps around a full target', async () => {
+      await start(['t1', 't2', 't3']);
+      await land('t1');
+      expect(port.sends).toEqual(['t1']);
+      const other = new PlacementRunner({ store, port, now: () => now, newId: () => 'action-9' });
+      // The other monitor sees t2 with room and picks step 1, while this one, which saw
+      // t2 full, claims step 2 first.
+      let claimed = false;
+      other.setGate(async (action, step) => {
+        const read = await stepGate(action, step);
+        if (!claimed) {
+          claimed = true;
+          await store.claimPlacementStep('action-1', 2, { jobsBefore: [], sendingAt: now });
+        }
+        return read;
+      });
+
+      await other.tick();
+
+      expect(claimed).toBe(true);
+      expect(port.sends).toEqual(['t1']);
+      expect(await stepStates()).toEqual(['done', 'planned', 'sending']);
+      // Sequencing is not a blocker: nothing recorded for step 1 held it back.
+      const own = (await stored()).action.gateDecisions.filter((each) => each.stepIndex === 1);
+      expect(own.every((each) => each.result.allowed && !each.givenBack)).toBe(true);
+    });
+
+    it('lets only one of two monitors send when both pick the same step at once', async () => {
+      await start(['t1', 't2']);
+      await land('t1');
+      const other = new PlacementRunner({ store, port, now: () => now, newId: () => 'action-9' });
+      other.setGate(stepGate);
+
+      await Promise.all([runner.tick(), other.tick()]);
+
+      expect(port.sends).toEqual(['t1', 't2']);
+    });
+
+    it('times out a step the budget keeps giving back while another step is held by memory', async () => {
+      // One step an hour: the recount gives step 2 back every time, while t2 is full.
+      const tight = { ...POLICY, settings: { ...SETTINGS, maxMigrationsPerHour: 1 } };
+      await start(['t1', 't2', 't3'], tight);
+      await land('t1');
+      info.t2 = infoText(99_000, 100_000);
+
+      for (let minute = 0; minute < 28; minute += 1) {
+        now += 60_000;
+        await runner.tick();
+      }
+      expect((await stored()).action.state).toBe('running');
+      for (let minute = 0; minute < 3; minute += 1) {
+        now += 60_000;
+        await runner.tick();
+      }
+
+      expect(port.sends).toEqual(['t1']);
+      expect((await stored()).action.state).toBe('verifying');
+      expect((await stored()).action.gateDecisions.length).toBeLessThanOrEqual(6);
+    });
   });
 });

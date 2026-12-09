@@ -64,6 +64,7 @@ import {
   stepAsRun,
   type EndState,
   stepsOf,
+  ownGateDecisions,
   placementAutoBudget,
   placementBudgetLimits,
 } from './placement-steps';
@@ -92,6 +93,12 @@ import {
   type PlacementPingBaseline,
 } from './placement-guard';
 import { NodeCpuHistory, nodeCpuBeforeOf } from './placement-node-cpu';
+import {
+  NodeRedirectHistory,
+  judgeRedirects,
+  redirectsBeforeOf,
+  type RedirectRead,
+} from './placement-redirects';
 import { verifyMove, type VerifyMoveSample } from './placement-verifier';
 import {
   PLACEMENT_ROLLBACK_BLOCKED_MS,
@@ -596,6 +603,7 @@ export class PlacementRunner implements SlotMoveFollower {
   private proposer: (() => Promise<void>) | null = null;
   private autoPause: ((seedId: string, jobName: string) => Promise<boolean>) | null = null;
   private readonly nodeCpu = new Map<string, NodeCpuHistory>();
+  private readonly redirects = new Map<string, NodeRedirectHistory>();
   private readonly verifyPings = new Map<string, VerifyMoveSample[]>();
 
   constructor(deps: PlacementRunnerDeps) {
@@ -661,6 +669,12 @@ export class PlacementRunner implements SlotMoveFollower {
     this.nodeCpu.set(seedId, history);
   }
 
+  observeNodeRedirects(seedId: string, read: RedirectRead): void {
+    const history = this.redirects.get(seedId) ?? new NodeRedirectHistory();
+    history.add(read);
+    this.redirects.set(seedId, history);
+  }
+
   private loadBeforeOf(
     seedId: string,
     policy: PlacementRunPolicy,
@@ -670,10 +684,15 @@ export class PlacementRunner implements SlotMoveFollower {
       this.nodeCpu
         .get(seedId)
         ?.rate(now - placementVerifyMinutes(policy.settings) * MINUTE_MS, now) ?? {};
+    const redirects =
+      this.redirects
+        .get(seedId)
+        ?.rate(now - placementVerifyMinutes(policy.settings) * MINUTE_MS, now) ?? {};
     return {
       pings: policy.pingBaseline ?? [],
       monitorId: this.monitorId,
       ...(Object.keys(nodeCpu).length > 0 ? { nodeCpu } : {}),
+      ...(Object.keys(redirects).length > 0 ? { redirects } : {}),
     };
   }
 
@@ -1617,6 +1636,22 @@ export class PlacementRunner implements SlotMoveFollower {
         return { status: 'blocked', blockedBy: 'gate', blockers: [overBudget] };
       }
       const fresh = await this.store.getPlacementAction(action.id);
+      // A monitor can skip past a step held by a full target, so two monitors can
+      // claim different steps of one action. The claim order breaks the tie: a claim
+      // gives itself back when another step is running, or was claimed before it.
+      const sibling = fresh?.steps.find(
+        (each) =>
+          each.index !== step.index &&
+          (each.state === 'running' ||
+            (each.state === 'sending' &&
+              (each.claimOrder === null ||
+                claimed.claimOrder === null ||
+                each.claimOrder < claimed.claimOrder))),
+      );
+      if (sibling) {
+        await giveBack();
+        return { status: 'blocked', blockedBy: 'migration_running' };
+      }
       const asked = fresh?.steps.find((each) => each.index === step.index);
       if (fresh && asked && asked.cancelRequestedAt !== null) {
         const dropped = await this.store.updatePlacementStep(action.id, step.index, ['sending'], {
@@ -2313,7 +2348,7 @@ export class PlacementRunner implements SlotMoveFollower {
       .slice(SHARD_LOAD_SETTLE_SAMPLES)
       .map((sample) => ({ ...sample, pingP50Ms: {} }));
     const pings = this.verifyPings.get(action.id) ?? [];
-    return verifyMove({
+    const verdict = verifyMove({
       nodeBefore: nodeCpuBeforeOf(action.loadBefore),
       pingBefore: Object.fromEntries(
         pingBaselineOf(action.loadBefore).map((row) => [row.nodeId, row.p50Ms]),
@@ -2329,6 +2364,20 @@ export class PlacementRunner implements SlotMoveFollower {
       settings: action.settingsSnapshot,
       window: { from, to },
     });
+    const redirects = judgeRedirects({
+      sources: [...new Set(done.map((step) => step.sourceNodeId))],
+      before: redirectsBeforeOf(action.loadBefore),
+      samples: this.redirects.get(seedId)?.samples(from, to) ?? [],
+      window: { from, to },
+    });
+    if (!redirects) return verdict;
+    return {
+      ...verdict,
+      redirects,
+      ...(redirects.some((row) => row.sustained)
+        ? { explanation: 'stale_slot_maps' as const }
+        : {}),
+    };
   }
 
   async followRuns(connectionId: string): Promise<RebalanceRunView[]> {
@@ -3188,9 +3237,11 @@ export class PlacementRunner implements SlotMoveFollower {
       const { state, gateDecisions } = current.action;
       if (state !== 'approved' && state !== 'running') return current;
       if (sampled && !stillLive(current, sampled)) return current;
-      const last = gateDecisions.at(-1);
+      // Once a run goes past a held step, decisions of other steps come between this
+      // step's own, so compare with its own last one.
+      const last = ownGateDecisions(gateDecisions, stepIndex)[0];
       let decisions = [...gateDecisions, decision];
-      if (last && last.stepIndex === stepIndex) {
+      if (last) {
         // A give-back compares blockers only: send() builds it without the gate's warnings.
         const same = flags.givenBack
           ? sameBlockers(last.result, gate)
@@ -3201,10 +3252,10 @@ export class PlacementRunner implements SlotMoveFollower {
           // stored on its own: the 30-minute wait would start again on every tick that
           // loses the race. Its warnings still go on record, on the give-back.
           if (blockerKeys(last.result.warnings) === blockerKeys(gate.warnings)) return current;
-          decisions = [
-            ...gateDecisions.slice(0, -1),
-            { ...last, result: { ...last.result, warnings: gate.warnings } },
-          ];
+          const at = gateDecisions.lastIndexOf(last);
+          decisions = gateDecisions.map((each, index) =>
+            index === at ? { ...last, result: { ...last.result, warnings: gate.warnings } } : each,
+          );
         }
       }
       const written = await this.store.transitionPlacementAction(
@@ -3252,6 +3303,7 @@ export class PlacementRunner implements SlotMoveFollower {
       this.followedAt.delete(connectionId);
       this.recentSteps.delete(connectionId);
       this.nodeCpu.delete(connectionId);
+      this.redirects.delete(connectionId);
       if ((await openOf()).length === 0) {
         this.removed.delete(connectionId);
         this.noteGuarded();

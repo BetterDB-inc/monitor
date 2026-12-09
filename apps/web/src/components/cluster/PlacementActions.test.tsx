@@ -917,6 +917,53 @@ describe('PlacementActions', () => {
       ).toEqual(['10.0.0.1:6379: did not answer PING.']);
     });
 
+    describe('clients that did not follow the move', () => {
+      const row = {
+        nodeId: SOURCE,
+        movedPerSecond: 1240.4,
+        beforePerSecond: 0,
+        commandsPerSecond: 19_000,
+        shareOfRequests: 0.06,
+        lastThirdPerSecond: 1200,
+        sustained: true,
+      };
+
+      it('says which node answers more MOVED than before the move', async () => {
+        await show([], null, nodes, [
+          finished({ verdict: verdict({ verdict: 'pass', redirects: [row] }) }),
+        ]);
+
+        const list = within(await finishedItem()).getByRole('list', {
+          name: 'Clients that did not follow the move',
+        });
+        expect(list).toHaveTextContent(
+          '10.0.0.1:6379 answered 1240 MOVED/s above its rate before the move (6.0% of its requests).',
+        );
+      });
+
+      it('says nothing for a row that was not sustained', async () => {
+        await show([], null, nodes, [
+          finished({
+            verdict: verdict({ verdict: 'pass', redirects: [{ ...row, sustained: false }] }),
+          }),
+        ]);
+
+        await finishedItem();
+        expect(
+          screen.queryByRole('list', { name: 'Clients that did not follow the move' }),
+        ).not.toBeInTheDocument();
+      });
+
+      it('says nothing for a verdict without redirects', async () => {
+        await show([], null, nodes, [finished()]);
+
+        await finishedItem();
+        expect(
+          screen.queryByRole('list', { name: 'Clients that did not follow the move' }),
+        ).not.toBeInTheDocument();
+      });
+    });
+
     it.each([
       ['rolled_back', 'Made things worse: rolled back.', null],
       [

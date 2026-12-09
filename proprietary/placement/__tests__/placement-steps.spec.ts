@@ -1,6 +1,7 @@
 import {
   defaultPlacementSettings,
   type PlacementAction,
+  type PlacementGateDecision,
   type PlacementGateResult,
   type PlacementStep,
 } from '@betterdb/shared';
@@ -296,6 +297,43 @@ describe('nextMove', () => {
     const decisions = [
       { at: NOW - 45 * MINUTE, stepIndex: 1, result: blocked },
       { at: NOW - 40 * MINUTE, stepIndex: 1, result: allowed },
+      { at: NOW - 20 * MINUTE, stepIndex: 1, result: blocked },
+    ];
+
+    expect(
+      nextMove(action({ gateDecisions: decisions }), [done, ...rest], {
+        gate: blocked,
+        nodes,
+        now: NOW,
+      }),
+    ).toEqual({ kind: 'wait', reason: 'gate' });
+  });
+
+  it("counts a step's blocked time from its own decisions when other steps' decisions come between", () => {
+    const [first, ...rest] = steps();
+    const done = { ...first, state: 'done' as const, endedAt: NOW - 50 * MINUTE };
+    const givenBack = { allowed: false, blockers: blocked.blockers, warnings: [] };
+    // Step 1 is held by its target's memory; step 2 goes ahead and the budget recount keeps giving it back.
+    const decisions = [31, 30, 29, 28].flatMap((minutes): PlacementGateDecision[] => [
+      { at: NOW - minutes * MINUTE, stepIndex: 1, result: blocked },
+      { at: NOW - minutes * MINUTE, stepIndex: 2, result: givenBack, givenBack: true },
+    ]);
+
+    expect(
+      nextMove(action({ gateDecisions: decisions }), [done, ...rest], {
+        gate: blocked,
+        nodes,
+        now: NOW,
+      }),
+    ).toEqual({ kind: 'verify' });
+  });
+
+  it('starts the wait of a held step over once another step was let go ahead', () => {
+    const [first, ...rest] = steps();
+    const done = { ...first, state: 'done' as const, endedAt: NOW - 50 * MINUTE };
+    const decisions = [
+      { at: NOW - 45 * MINUTE, stepIndex: 1, result: blocked },
+      { at: NOW - 40 * MINUTE, stepIndex: 2, result: allowed },
       { at: NOW - 20 * MINUTE, stepIndex: 1, result: blocked },
     ];
 

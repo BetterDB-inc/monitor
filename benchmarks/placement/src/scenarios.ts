@@ -1,3 +1,4 @@
+import { DEFAULT_PLACEMENT_SETTINGS } from '@betterdb/shared';
 import {
   type InstallFacts,
   type PrimaryReply,
@@ -871,9 +872,26 @@ export async function runB4SourceSymptom(): Promise<ScenarioResult> {
         (gate) => gate.allowed,
       ],
       [
-        'an incident of cpu_utilization on the hot shard before the trigger blocks',
+        'an incident of cpu_utilization on the hot shard before the trigger does not block',
         inIncident('s1', 'cpu_utilization', before),
+        (gate) => gate.allowed,
+      ],
+      [
+        'an incident of cpu_utilization on the hot shard blocks while the trigger has not fired',
+        (world) => {
+          inIncident('s1', 'cpu_utilization', GATE_NOW)(world);
+          world.firedAt = null;
+        },
         (gate) => blocks(gate.blockers, 'incident', 'source', 's1'),
+      ],
+      [
+        'an incident of memory_used on the target stops blocking after sustainMinutes without another',
+        inIncident(
+          't1',
+          'memory_used',
+          GATE_NOW - DEFAULT_PLACEMENT_SETTINGS.sustainMinutes * 60_000,
+        ),
+        (gate) => gate.allowed,
       ],
       [
         'an incident of load_saturation on the target blocks',

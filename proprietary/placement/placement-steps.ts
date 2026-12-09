@@ -6,6 +6,7 @@ import {
 } from '@betterdb/shared';
 import type {
   PlacementAction,
+  PlacementGateDecision,
   PlacementVerdict,
   PlacementGateResult,
   PlacementSettings,
@@ -166,11 +167,35 @@ export function cooldownSlots(
   return { cooldown, noReturn };
 }
 
+/**
+ * The gate decisions of one step, newest first. Decisions of other steps come
+ * between them once a run goes past a step held by its target's memory: a step
+ * the budget recount gave back leaves them alone, and so does its allowed check.
+ * A step that was let go ahead ends the list, as it starts that step's wait over.
+ */
+export function ownGateDecisions(
+  decisions: readonly PlacementGateDecision[],
+  stepIndex: number | null,
+): PlacementGateDecision[] {
+  const own: PlacementGateDecision[] = [];
+  const givenBack = new Set<number | null>();
+  for (let i = decisions.length - 1; i >= 0; i--) {
+    const decision = decisions[i];
+    if (decision.stepIndex === stepIndex) {
+      own.push(decision);
+    } else if (decision.givenBack) {
+      givenBack.add(decision.stepIndex);
+    } else if (decision.result.allowed && !givenBack.has(decision.stepIndex)) {
+      break;
+    }
+  }
+  return own;
+}
+
 function blockedSince(action: PlacementAction, stepIndex: number, now: number): number {
   let since = now;
-  for (let i = action.gateDecisions.length - 1; i >= 0; i--) {
-    const decision = action.gateDecisions[i];
-    if (decision.result.allowed || decision.stepIndex !== stepIndex) break;
+  for (const decision of ownGateDecisions(action.gateDecisions, stepIndex)) {
+    if (decision.result.allowed) break;
     since = decision.at;
   }
   return since;
