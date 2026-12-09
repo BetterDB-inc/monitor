@@ -68,27 +68,39 @@ export class WebhookAnomalyIntegrationService implements AnomalyWebhookSink {
 
       // Dispatch specific spike events for connection and latency metrics
       if (anomaly.metricType === 'connections' && anomaly.anomalyType === 'spike') {
-        await this.webhookProService.dispatchConnectionSpike({
+        const spike = {
           currentConnections: anomaly.value,
           baseline: anomaly.baseline,
           threshold: anomaly.threshold,
           timestamp: anomaly.timestamp,
           instance: { host: anomaly.sourceHost || 'unknown', port: anomaly.sourcePort || 0 },
           connectionId: anomaly.connectionId,
-        });
+        };
+        await Promise.all([
+          this.webhookProService.dispatchConnectionSpike(spike),
+          alsoScopedTo.length > 0
+            ? this.webhookProService.dispatchSpikeCopies('connection.spike', spike, alsoScopedTo)
+            : undefined,
+        ]);
         this.logger.debug(`Dispatched connection.spike for anomaly ${anomaly.id}`);
       }
 
       // Latency spike = drop in ops_per_sec (fewer operations = higher latency per operation)
       if (anomaly.metricType === 'ops_per_sec' && anomaly.anomalyType === 'drop') {
-        await this.webhookProService.dispatchLatencySpike({
+        const spike = {
           currentLatency: anomaly.baseline > 0 ? anomaly.baseline / anomaly.value : 0,
           baseline: 1.0, // Normalized baseline
           threshold: anomaly.threshold,
           timestamp: anomaly.timestamp,
           instance: { host: anomaly.sourceHost || 'unknown', port: anomaly.sourcePort || 0 },
           connectionId: anomaly.connectionId,
-        });
+        };
+        await Promise.all([
+          this.webhookProService.dispatchLatencySpike(spike),
+          alsoScopedTo.length > 0
+            ? this.webhookProService.dispatchSpikeCopies('latency.spike', spike, alsoScopedTo)
+            : undefined,
+        ]);
         this.logger.debug(`Dispatched latency.spike for anomaly ${anomaly.id}`);
       }
 

@@ -18,6 +18,8 @@ describe('WebhookAnomalyIntegrationService', () => {
       dispatchAnomalySequenceDetected: jest.fn(),
       dispatchLatencySpike: jest.fn(),
       dispatchConnectionSpike: jest.fn(),
+      dispatchAnomalyDetectedCopies: jest.fn(),
+      dispatchSpikeCopies: jest.fn(),
     } as any;
 
     storageClient = {
@@ -208,6 +210,53 @@ describe('WebhookAnomalyIntegrationService', () => {
         timestamp: anomaly.timestamp,
         instance: { host: 'localhost', port: 6379 },
       });
+    });
+  });
+
+  describe('typed spike copies for the rest of a cluster-wide spike', () => {
+    const base = {
+      id: 'leader',
+      timestamp: 1_000,
+      severity: 'warning',
+      value: 150,
+      baseline: 50,
+      stdDev: 20,
+      zScore: 5,
+      threshold: 3,
+      message: 'spike',
+      resolved: false,
+      sourceHost: 'n1',
+      sourcePort: 6379,
+      connectionId: 'n1',
+    } as const;
+
+    it('copies connection.spike to the other nodes', async () => {
+      await service.dispatchAnomalyWebhook(
+        { ...base, metricType: 'connections', anomalyType: 'spike' },
+        ['n2', 'n3'],
+      );
+      expect(webhookProService.dispatchSpikeCopies).toHaveBeenCalledWith(
+        'connection.spike',
+        expect.objectContaining({ currentConnections: 150, instance: { host: 'n1', port: 6379 } }),
+        ['n2', 'n3'],
+      );
+    });
+
+    it('copies latency.spike to the other nodes', async () => {
+      await service.dispatchAnomalyWebhook(
+        { ...base, metricType: 'ops_per_sec', anomalyType: 'drop', value: 25 },
+        ['n2'],
+      );
+      expect(webhookProService.dispatchSpikeCopies).toHaveBeenCalledWith(
+        'latency.spike',
+        expect.objectContaining({ currentLatency: 2 }),
+        ['n2'],
+      );
+    });
+
+    it('sends no copies for a single-node spike', async () => {
+      await service.dispatchAnomalyWebhook({ ...base, metricType: 'connections', anomalyType: 'spike' });
+      expect(webhookProService.dispatchSpikeCopies).not.toHaveBeenCalled();
     });
   });
 

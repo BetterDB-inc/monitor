@@ -212,7 +212,7 @@ describe('FleetSpikeCollapser', () => {
     expect(leader.message).toContain('on 4 of 6 nodes');
   });
 
-  it('flush saves held findings', () => {
+  it('flush sends the findings of a per-node episode on their own', () => {
     const c = make();
     nodes(4).forEach((id) => c.offer(spike(id)));
     c.flush();
@@ -220,6 +220,33 @@ describe('FleetSpikeCollapser', () => {
     expect(emitted.every((e) => e.notify)).toBe(true);
     jest.advanceTimersByTime(WINDOW);
     expect(emitted).toHaveLength(4);
+  });
+
+  it('flush sends one alert for a cluster-wide episode', () => {
+    polled = 4;
+    const c = make();
+    nodes(4).forEach((id) => c.offer(spike(id)));
+    c.flush();
+    expect(emitted).toHaveLength(4);
+    expect(emitted.filter((e) => e.notify)).toHaveLength(1);
+    expect(emitted.find((e) => e.notify)!.anomaly.clusterWide).toBe(true);
+  });
+
+  it('ordinary findings fold into the hold while an escalation is open', () => {
+    const c = make();
+    nodes(7).forEach((id) => c.offer(spike(id)));
+    jest.advanceTimersByTime(WINDOW);
+    const leader = emitted.find((e) => e.notify)!.anomaly;
+    emitted = [];
+    jest.advanceTimersByTime(60_000);
+    c.offer(spike('c7', { severity: AnomalySeverity.CRITICAL }));
+    c.offer(spike('c8'));
+    c.offer(spike('c9'));
+    jest.advanceTimersByTime(WINDOW);
+    expect(emitted.filter((e) => e.notify).map((e) => e.anomaly.connectionId)).toEqual(['c7']);
+    const folded = emitted.filter((e) => !e.notify);
+    expect(folded.map((e) => e.anomaly.connectionId)).toEqual(['c8', 'c9']);
+    expect(folded.every((e) => e.anomaly.fleetEpisodeId === leader.id)).toBe(true);
   });
 
   it('spike and drop are separate episodes', () => {
