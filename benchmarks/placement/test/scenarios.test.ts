@@ -70,7 +70,7 @@ test("runs every runner scenario in Auto with the same expectations, with Auto's
       (approve) => approve.id === auto.id && `${approve.variant}${IN_AUTO}` === auto.variant,
     ),
   );
-  assert.equal(inAuto.length, 14);
+  assert.equal(inAuto.length, 16);
   assert.equal(twins.length, inAuto.length);
   assert.deepEqual(
     inAuto.filter((scenario) => !scenario.pass).map((scenario) => scenario.variant),

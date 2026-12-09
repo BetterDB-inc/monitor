@@ -231,7 +231,7 @@ export const NODE_BLOCKER_CASES: NodeBlockerCase[] = [
       world.incidents.push({
         recovery: 'active',
         patterns: [],
-        signals: [{ metricType: 'memory_used', nodeId, openedAt: GATE_NOW - 30 * MINUTE_MS }],
+        signals: [{ metricType: 'memory_used', nodeId, openedAt: GATE_NOW - 5 * MINUTE_MS }],
       }),
   },
   {

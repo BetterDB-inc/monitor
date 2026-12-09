@@ -496,7 +496,7 @@ describe('PlacementProposer', () => {
       expect(await stored(t)).toEqual([]);
     });
 
-    it.each(['coverage', 'outside_window', 'quarantined'] as const)(
+    it.each(['coverage', 'outside_window', 'quarantined', 'stale_clients'] as const)(
       'proposes nothing in Auto when the gate with purpose auto blocks: %s',
       async (kind) => {
         const t = auto();

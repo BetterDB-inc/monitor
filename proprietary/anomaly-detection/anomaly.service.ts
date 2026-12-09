@@ -161,6 +161,7 @@ import {
   type PlacementPrimaryRead,
 } from '../placement/placement-support';
 import { readPlacementPrimaryFacts, unreadableAmong } from '../placement/placement-primaries';
+import { movedCountOf } from '../placement/placement-redirects';
 import type { PlacementGateIncident, PlacementGateSignal } from '../placement/placement-gate';
 import type { PlacementIncidentsRead } from '../placement/placement-facts';
 import {
@@ -8111,7 +8112,10 @@ export class AnomalyService
 
   async readPrimaryCpu(
     connectionId: string,
-  ): Promise<Record<string, { cpuSec: number; at: number }> | null> {
+  ): Promise<Record<
+    string,
+    { cpuSec: number; at: number; moved?: number; commands?: number }
+  > | null> {
     const discovery = this.clusterDiscovery;
     if (!discovery || !this.dialsDataNodes(connectionId)) return null;
     const nodes = await withTimeout(
@@ -8119,7 +8123,10 @@ export class AnomalyService
       AnomalyService.FANOUT_COMMAND_TIMEOUT_MS,
     ).catch((): null => null);
     if (!nodes) return null;
-    const cpuByNode: Record<string, { cpuSec: number; at: number }> = {};
+    const cpuByNode: Record<
+      string,
+      { cpuSec: number; at: number; moved?: number; commands?: number }
+    > = {};
     await Promise.all(
       nodes
         .filter((node) => node.role === 'master')
@@ -8127,14 +8134,25 @@ export class AnomalyService
           const raw = await this.readShard(
             connectionId,
             node.id,
-            'reading INFO cpu on the node timed out',
-            (client) => client.info('cpu'),
+            'reading INFO on the node timed out',
+            (client) => client.info('cpu', 'stats', 'errorstats'),
           ).catch((): null => null);
           if (raw === null) return;
-          const cpu = (InfoParser.parse(raw) as Record<string, Record<string, string> | undefined>)
-            .cpu;
+          const parsed = InfoParser.parse(raw) as Record<
+            string,
+            Record<string, string> | undefined
+          >;
+          const cpu = parsed.cpu;
           const used = Number(cpu?.used_cpu_sys) + Number(cpu?.used_cpu_user);
-          if (Number.isFinite(used)) cpuByNode[node.id] = { cpuSec: used, at: Date.now() };
+          if (!Number.isFinite(used)) return;
+          const stats = parsed.stats;
+          const commands = Number(stats?.total_commands_processed);
+          const moved = movedCountOf(parsed.errorstats, stats !== undefined);
+          cpuByNode[node.id] = {
+            cpuSec: used,
+            at: Date.now(),
+            ...(moved !== null && Number.isFinite(commands) ? { moved, commands } : {}),
+          };
         }),
     );
     return cpuByNode;
@@ -13406,7 +13424,7 @@ export class AnomalyService
         ?.dispatchPlacementActionCompleted({
           ...completed,
           ...shared,
-          message: `${capitalized(off)} ${COMPLETED_SENTENCE[completed.verdict]}`,
+          message: `${capitalized(off)} ${COMPLETED_SENTENCE[completed.verdict]}${staleClientsSentence(completed.redirects, action, sourceAddr)}`,
         })
         .catch((err) => {
           this.logger.error('Failed to dispatch placement.action.completed webhook', err);
@@ -16467,6 +16485,7 @@ function placementCompletedOf(
   | 'actualDrop'
   | 'windowMinutes'
   | 'worse'
+  | 'redirects'
 > | null {
   const verdict = placementVerdictOf(action);
   if (action.kind === 'rollback' || !verdict || !COMPLETED_STATES.has(action.state)) return null;
@@ -16479,7 +16498,19 @@ function placementCompletedOf(
     actualDrop: verdict.actualDrop ?? null,
     windowMinutes: verdict.windowMinutes ?? null,
     worse: verdict.worse ?? [],
+    ...(verdict.redirects ? { redirects: verdict.redirects } : {}),
   };
+}
+
+function staleClientsSentence(
+  redirects: PlacementActionCompletedData['redirects'],
+  action: PlacementAction,
+  sourceAddr: string | undefined,
+): string {
+  const row = redirects?.find((each) => each.sustained);
+  if (!row) return '';
+  const node = row.nodeId === action.sourceShardId ? (sourceAddr ?? row.nodeId) : row.nodeId;
+  return ` ${node} answered ${Math.round(row.movedPerSecond)} MOVED/s above its rate before the move: the slot maps of some clients are stale.`;
 }
 
 function placementRolledBackOf(

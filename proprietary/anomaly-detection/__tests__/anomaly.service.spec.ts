@@ -5265,10 +5265,30 @@ describe('AnomalyService', () => {
               a0000000: { cpuSec: 4, at: expect.any(Number) },
               b0000000: { cpuSec: 4, at: expect.any(Number) },
             });
-            expect(clients.a0000000.info).toHaveBeenCalledWith('cpu');
+            expect(clients.a0000000.info).toHaveBeenCalledWith('cpu', 'stats', 'errorstats');
             expect(clients.d0000000.info).not.toHaveBeenCalled();
             expect((discovery as any).discoverNodes).toHaveBeenCalledWith('conn-a');
             expect((discovery as any).discoverNodesIsolated).not.toHaveBeenCalled();
+          });
+
+          it('reads MOVED replies and commands with the CPU, and none without a stats section', async () => {
+            const cpu = '# CPU\r\nused_cpu_sys:1\r\nused_cpu_user:1\r\n';
+            const stats = (commands: string) =>
+              '# Stats\r\ntotal_commands_processed:' + commands + '\r\n';
+            const { discovery } = dialMemory({
+              a0000000: cpu + stats('5000') + '# Errorstats\r\nerrorstat_MOVED:count=12\r\n',
+              b0000000: cpu + stats('70'),
+              c0000000: cpu,
+            });
+            (discovery as any).discoverNodes = jest.fn(async () =>
+              ['a0000000', 'b0000000', 'c0000000'].map((id) => ({ id, role: 'master' })),
+            );
+
+            expect(await service.readPrimaryCpu('conn-a')).toEqual({
+              a0000000: { cpuSec: 2, at: expect.any(Number), moved: 12, commands: 5000 },
+              b0000000: { cpuSec: 2, at: expect.any(Number), moved: 0, commands: 70 },
+              c0000000: { cpuSec: 2, at: expect.any(Number) },
+            });
           });
 
           it('reads no primary CPU when the cluster cannot be listed', async () => {
@@ -38458,6 +38478,40 @@ describe('AnomalyService', () => {
           ([data]: [{ windowMinutes: number | null }]) => data.windowMinutes,
         );
         expect(sent).toEqual([59, null]);
+      });
+
+      it('sends the redirect rows and says when clients did not follow the move', async () => {
+        const redirects = [
+          {
+            nodeId: 'a0000000',
+            movedPerSecond: 1240.4,
+            beforePerSecond: 0,
+            commandsPerSecond: 19000,
+            shareOfRequests: 0.06,
+            lastThirdPerSecond: 1200,
+            sustained: true,
+          },
+        ];
+        await service.placementActionOutcome(
+          action({
+            state: 'succeeded',
+            verdict: { ...verdict('pass'), redirects, explanation: 'stale_slot_maps' },
+          }),
+        );
+        await service.placementActionOutcome(
+          action({ id: 'action-2', state: 'succeeded', verdict: verdict('pass') }),
+        );
+
+        const [stale, plain] =
+          webhookEventsProService.dispatchPlacementActionCompleted.mock.calls.map(
+            ([data]: [{ message: string; redirects?: unknown }]) => data,
+          );
+        expect(stale.redirects).toEqual(redirects);
+        expect(stale.message).toBe(
+          'The slot move off 10.0.0.1:6379 lowered its node CPU as projected. 10.0.0.1:6379 answered 1240 MOVED/s above its rate before the move: the slot maps of some clients are stale.',
+        );
+        expect(plain).not.toHaveProperty('redirects');
+        expect(plain.message).not.toContain('slot maps');
       });
 
       it('sends completed with the worse verdict for a move kept without autoRollback', async () => {
