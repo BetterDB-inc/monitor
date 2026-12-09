@@ -30,6 +30,9 @@ describe('readScaleNode', () => {
       eventLoopBusy: 0.5,
       ioThreadsActive: false,
     });
+    const unread = info({ used_cpu_sys: '1', used_cpu_user: '1' });
+    delete unread.memory.used_memory;
+    expect(at(unread, 0).usedMemory).toBeNull();
   });
 });
 
@@ -109,8 +112,22 @@ describe('slot-owning primaries', () => {
         node('e', 'master', [], 'failed'),
       ]),
     ).toEqual([
-      { nodeId: 'a', shardId: 'a', address: 'a:6379', slotCount: 8192, failed: false },
-      { nodeId: 'b', shardId: 'b', address: 'b:6379', slotCount: 8192, failed: false },
+      {
+        nodeId: 'a',
+        shardId: 'a',
+        address: 'a:6379',
+        slotCount: 8192,
+        failed: false,
+        slotsKey: '0-8191',
+      },
+      {
+        nodeId: 'b',
+        shardId: 'b',
+        address: 'b:6379',
+        slotCount: 8192,
+        failed: false,
+        slotsKey: '8192-16383',
+      },
     ]);
   });
 

@@ -11,7 +11,8 @@ export interface ScaleNodeReading {
   processCpu: number | null;
   ioThreadsActive: boolean;
   evictedKeys: number | null;
-  usedMemory: number;
+  // Null when INFO did not carry a readable used_memory.
+  usedMemory: number | null;
   maxmemory: number;
   maxmemoryPolicy: string;
   opsPerSec: number;
@@ -49,7 +50,7 @@ export function readScaleNode(sections: InfoSections, at: number): ScaleNodeRead
     processCpu: sumOrNull(num('used_cpu_sys'), num('used_cpu_user')),
     ioThreadsActive: field(sections, 'io_threads_active') === '1',
     evictedKeys: num('evicted_keys'),
-    usedMemory: num('used_memory') ?? 0,
+    usedMemory: num('used_memory'),
     maxmemory: num('maxmemory') ?? 0,
     maxmemoryPolicy: field(sections, 'maxmemory_policy') ?? 'unknown',
     opsPerSec: num('instantaneous_ops_per_sec') ?? 0,

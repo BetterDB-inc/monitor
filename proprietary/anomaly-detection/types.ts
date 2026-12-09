@@ -350,6 +350,9 @@ export interface SpikeDetectorConfig {
   consecutiveRequired?: number;
   cooldownMs?: number;
   detectDrops?: boolean;
+  minAbsoluteChange?: number;
+  minRelativeChange?: number;
+  minStdDev?: number;
 }
 
 export interface AnomalySummary {

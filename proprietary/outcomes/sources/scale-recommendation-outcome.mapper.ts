@@ -39,19 +39,20 @@ function metricOf(record: ScaleRecommendation): OutcomeMetric | null {
 /**
  * A recommendation that was acted on: the shard count was changed outside BetterDB, in
  * the direction BetterDB recommended, and the load after it is judged against before.
+ * The projected value is the load spread over the new count, in either direction.
  */
 export function scaleRecommendationOutcomeOf(record: ScaleRecommendation): OutcomeRecord | null {
   const actedOn = record.actedOn;
   if (record.status !== 'acted_on' || !actedOn) return null;
-  const added = actedOn.shardsAfter - actedOn.shardsBefore;
+  const changed = Math.abs(actedOn.shardsAfter - actedOn.shardsBefore);
   const verdict = VERDICTS[actedOn.verdict] ?? 'inconclusive';
   return {
     id: outcomeId('scale_recommendation', record.id),
     source: 'scale_recommendation',
     sourceId: record.id,
     connectionId: record.clusterId,
-    kind: 'scale_out',
-    title: `Added ${plural(added, 'shard')} (${actedOn.shardsBefore} to ${actedOn.shardsAfter})`,
+    kind: record.direction === 'in' ? 'scale_in' : 'scale_out',
+    title: `${record.direction === 'in' ? 'Removed' : 'Added'} ${plural(changed, 'shard')} (${actedOn.shardsBefore} to ${actedOn.shardsAfter})`,
     detail: `Recommended by BetterDB and made outside it. ${actedOn.detail ?? 'The load after the change is being measured.'}`,
     trigger: 'manual',
     actor: null,

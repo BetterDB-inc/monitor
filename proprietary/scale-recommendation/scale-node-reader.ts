@@ -10,6 +10,8 @@ export interface ScalePrimaryNode {
   shardId: string;
   address: string;
   slotCount: number;
+  // The slot ranges, in a form that does not depend on the order discovery returned.
+  slotsKey: string;
   // The cluster flags it `fail`. It is not sampled, even when INFO answers.
   failed: boolean;
 }
@@ -29,6 +31,14 @@ export interface ScaleNodeReader {
 }
 
 export const SCALE_INFO_TIMEOUT_MS = 5_000;
+
+// Sorted range text, so the same ownership reads the same when discovery reorders it.
+export function slotsKeyOf(slots: readonly number[][]): string {
+  return slots
+    .map((range) => range.join('-'))
+    .sort()
+    .join('+');
+}
 
 export function slotCountOf(slots: readonly number[][]): number {
   return slots.reduce(
@@ -50,6 +60,7 @@ export function slotOwningPrimaries(nodes: readonly DiscoveredNode[]): ScalePrim
       shardId: node.shardId ?? node.id,
       address: node.address.split('@')[0],
       slotCount: slotCountOf(node.slots),
+      slotsKey: slotsKeyOf(node.slots),
       failed: node.state === 'failed',
     }))
     .filter((node) => node.slotCount > 0);

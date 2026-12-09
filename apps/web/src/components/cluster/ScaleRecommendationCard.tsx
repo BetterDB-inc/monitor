@@ -12,8 +12,12 @@ import {
 } from 'recharts';
 import {
   SCALE_CPU_SOURCE_LABELS,
+  SCALE_IN_MEMORY_HEADROOM,
   SCALE_SNOOZE_DAYS,
+  scaleTitle,
+  type ScaleDirection,
   type ScaleEvaluation,
+  type ScaleInRead,
   type ScaleRecommendation,
   type ScaleRecommendationSettings,
   type ScaleRecommendationView,
@@ -39,6 +43,7 @@ import { Input } from '../ui/input';
 import { Switch } from '../ui/switch';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../ui/table';
 import {
+  SCALE_IN_RULE,
   STATE_LABELS,
   communitySentence,
   historyLine,
@@ -46,6 +51,8 @@ import {
   outcomeSentence,
   percent,
   ruleSentences,
+  scaleInBlockerText,
+  scaleInMeasureLines,
   stateSentence,
 } from './scale-recommendation-text';
 
@@ -139,7 +146,9 @@ function PrimariesTable({ evaluation }: { evaluation: ScaleEvaluation }) {
             <TableCell>
               {primary.maxmemory > 0
                 ? `${percent(primary.memoryShare)} of ${formatBytes(primary.maxmemory)}`
-                : `${formatBytes(primary.usedMemory)}, no limit`}
+                : primary.usedMemory === null
+                  ? 'could not be read, no limit'
+                  : `${formatBytes(primary.usedMemory)}, no limit`}
             </TableCell>
             <TableCell>{primary.maxmemoryPolicy}</TableCell>
           </TableRow>
@@ -184,33 +193,17 @@ function WhyNot({ evaluation }: { evaluation: ScaleEvaluation }) {
   );
 }
 
-function Recommended({
-  view,
+function ScaleOutEvidence({
   record,
-  canMutate,
-  onSnooze,
-  onUnsnooze,
-  busy,
+  windowMinutes,
 }: {
-  view: ScaleRecommendationView;
   record: ScaleRecommendation;
-  canMutate: boolean;
-  onSnooze: () => void;
-  onUnsnooze: () => void;
-  busy: boolean;
+  windowMinutes: number;
 }) {
   const projection = record.evidence.projection;
-  const windowMinutes = view.settings.windowMinutes;
   const notes = record.evidence.notes.filter((note) => note !== 'slot_stats_off');
   return (
-    <div className="space-y-2">
-      {record.snooze && (
-        <p className="text-muted-foreground">
-          {`Snoozed until ${new Date(record.snooze.until).toLocaleString()}`}
-          {record.snooze.note ? `: ${record.snooze.note}` : '.'}
-          {` It ends early if the target rises above ${record.snooze.target}.`}
-        </p>
-      )}
+    <>
       <ul aria-label="Why" className="list-disc pl-5">
         {ruleSentences(record, windowMinutes).map((line) => (
           <li key={line}>{line}</li>
@@ -230,9 +223,9 @@ function Recommended({
       )}
       <p className="text-muted-foreground">
         This assumes the load spreads evenly across shards. CPU that is not command execution
-        (replication, persistence, client handling) does not shrink with more shards. Only
-        primaries are read, so reads served by replicas are not counted. BetterDB does not
-        change the shard count.
+        (replication, persistence, client handling) does not shrink with more shards. Only primaries
+        are read, so reads served by replicas are not counted. BetterDB does not change the shard
+        count.
       </p>
       {notes.length > 0 && (
         <ul aria-label="Notes" className="list-disc pl-5 text-muted-foreground">
@@ -240,6 +233,84 @@ function Recommended({
             <li key={note}>{noteText(note, record.evidence.hotKeys)}</li>
           ))}
         </ul>
+      )}
+    </>
+  );
+}
+
+function ScaleInEvidence({ read, targetPercent }: { read: ScaleInRead; targetPercent: number }) {
+  const projection = read.projection;
+  const fit = read.memoryFit;
+  return (
+    <>
+      <p>{SCALE_IN_RULE}</p>
+      <ul aria-label="Last 14 days" className="list-disc pl-5">
+        {scaleInMeasureLines(read).map((line) => (
+          <li key={line}>{line}</li>
+        ))}
+      </ul>
+      {projection && (
+        <p>{`With one shard fewer, the cluster average at the busiest hour would be about ${percent(projection.cpuAvgAfter)} CPU and ${percent(projection.memoryAvgAfter)} memory, and the busiest primary about ${percent(projection.cpuMaxAfter)} CPU and ${percent(projection.memoryMaxAfter)} memory. The average must stay under the ${targetPercent}% target, and neither may reach the scale-out lines.`}</p>
+      )}
+      {fit && (
+        <p>{`Memory check, tightest primary ${fit.address}: it holds ${formatBytes(fit.usedMemory)}. The other primaries have ${formatBytes(fit.freeOnRest)} free; ${SCALE_IN_MEMORY_HEADROOM} times its data is ${formatBytes(fit.needed)}.`}</p>
+      )}
+      <p className="text-muted-foreground">
+        This assumes the load spreads evenly across the remaining shards. Only primaries are read.
+        Remove one shard at a time. BetterDB does not change the shard count.
+      </p>
+    </>
+  );
+}
+
+// Why one shard fewer is not offered, while scale in is on.
+function ScaleInWhyNot({ read, targetPercent }: { read: ScaleInRead; targetPercent: number }) {
+  if (read.recommended) return null;
+  return (
+    <div className="space-y-1">
+      <p>Scale in: one shard fewer is not recommended.</p>
+      <ul aria-label="Why not scale in" className="list-disc pl-5 text-muted-foreground">
+        {read.blockers.map((blocker) => (
+          <li key={blocker}>{scaleInBlockerText(blocker, read, targetPercent)}</li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function Recommended({
+  view,
+  record,
+  canMutate,
+  onSnooze,
+  onUnsnooze,
+  busy,
+}: {
+  view: ScaleRecommendationView;
+  record: ScaleRecommendation;
+  canMutate: boolean;
+  onSnooze: () => void;
+  onUnsnooze: () => void;
+  busy: boolean;
+}) {
+  return (
+    <div className="space-y-2">
+      {record.snooze && (
+        <p className="text-muted-foreground">
+          {`Snoozed until ${new Date(record.snooze.until).toLocaleString()}`}
+          {record.snooze.note ? `: ${record.snooze.note}` : '.'}
+          {record.direction === 'out'
+            ? ` It ends early if the target rises above ${record.snooze.target}.`
+            : ` It ends early if the target falls below ${record.snooze.target}.`}
+        </p>
+      )}
+      {record.direction === 'in' && record.evidence.scaleIn ? (
+        <ScaleInEvidence
+          read={record.evidence.scaleIn}
+          targetPercent={view.settings.targetPercent}
+        />
+      ) : (
+        <ScaleOutEvidence record={record} windowMinutes={view.settings.windowMinutes} />
       )}
       {canMutate && (
         <div className="flex gap-2">
@@ -259,11 +330,13 @@ function Recommended({
 }
 
 function SnoozeDialog({
+  direction,
   onClose,
   onConfirm,
   busy,
   error,
 }: {
+  direction: ScaleDirection;
   onClose: () => void;
   onConfirm: (days: ScaleSnoozeDays, note: string) => void;
   busy: boolean;
@@ -278,7 +351,9 @@ function SnoozeDialog({
           <DialogTitle>Snooze the recommendation</DialogTitle>
           <DialogDescription>
             A snoozed recommendation keeps updating, leaves the actions inbox and sends no webhook.
-            It ends early if the target shard count rises.
+            {direction === 'in'
+              ? ' It ends after the chosen number of days. It ends early if the target shard count falls.'
+              : ' It ends early if the target shard count rises.'}
           </DialogDescription>
         </DialogHeader>
         <div role="group" aria-label="Snooze for" className="flex gap-2">
@@ -316,7 +391,7 @@ function SnoozeDialog({
   );
 }
 
-type NumberKey = Exclude<keyof ScaleRecommendationSettings, 'enabled' | 'forecastDays'>;
+type NumberKey = Exclude<keyof ScaleRecommendationSettings, 'enabled' | 'forecastDays' | 'scaleIn'>;
 
 const SETTING_FIELDS: { key: NumberKey; label: string; hint: string }[] = [
   { key: 'cpuAvgPercent', label: 'CPU average (%)', hint: '30 to 95' },
@@ -349,9 +424,11 @@ function SettingsDialog({
     forecastDays: settings.forecastDays === null ? '' : String(settings.forecastDays),
   }));
   const [enabled, setEnabled] = useState(settings.enabled);
+  const [scaleIn, setScaleIn] = useState(settings.scaleIn);
   const save = () =>
     onSave({
       enabled,
+      scaleIn,
       ...(Object.fromEntries(SETTING_FIELDS.map(({ key }) => [key, Number(form[key])])) as Record<
         NumberKey,
         number
@@ -397,6 +474,16 @@ function SettingsDialog({
             <span className="text-xs text-muted-foreground">1 to 30, empty for off</span>
           </label>
         </div>
+        <label className="flex items-start gap-2 text-sm">
+          <Switch checked={scaleIn} disabled={!canMutate} onCheckedChange={setScaleIn} aria-label="Scale in" />
+          <span>
+            Scale in
+            <span className="block text-xs text-muted-foreground">
+              Recommend removing one shard when CPU and memory stay low for 14 days. Needs SQLite or
+              PostgreSQL storage. Off by default.
+            </span>
+          </span>
+        </label>
         {error && (
           <p role="alert" className="text-sm text-destructive">
             {errorText(error)}
@@ -446,10 +533,20 @@ function ProBody({
   const [settingsOpen, setSettingsOpen] = useState(false);
   const evaluation = view.evaluation;
   const record = view.recommendation;
-  const pending = view.pendingOutcome ? outcomeSentence(view.pendingOutcome) : null;
+  const pending = view.pendingOutcome
+    ? outcomeSentence(view.pendingOutcome, view.settings.windowMinutes)
+    : null;
+  const scaleIn = evaluation?.scaleIn ?? null;
   return (
     <>
-      <p>{stateSentence(evaluation, view.settings.windowMinutes)}</p>
+      <p>
+        {record?.direction === 'in'
+          ? `${scaleTitle('in', record.currentShards, record.targetShards)}.`
+          : stateSentence(evaluation, view.settings.windowMinutes)}
+      </p>
+      {record?.direction === 'in' && evaluation && evaluation.state !== 'ok' && (
+        <p>{stateSentence(evaluation, view.settings.windowMinutes)}</p>
+      )}
       {evaluation?.state === 'key_level' && (
         <p className="text-muted-foreground">
           See the{' '}
@@ -459,9 +556,15 @@ function ProBody({
           .
         </p>
       )}
-      {record && evaluation?.state !== 'recommended' && (
+      {record?.direction === 'out' && evaluation?.state !== 'recommended' && (
         <p className="text-muted-foreground">
           {`The open recommendation (${record.targetShards} shards) clears after 24 measured hours under the line.`}
+        </p>
+      )}
+      {record?.direction === 'in' && scaleIn && !scaleIn.recommended && (
+        <p className="text-muted-foreground">
+          The open recommendation clears after 24 measured hours in which one shard fewer is not
+          recommended.
         </p>
       )}
       {pending && <p>{pending}</p>}
@@ -475,6 +578,7 @@ function ProBody({
           onUnsnooze={() => hooks.unsnooze.mutate()}
         />
       )}
+      {scaleIn && <ScaleInWhyNot read={scaleIn} targetPercent={view.settings.targetPercent} />}
       {evaluation && evaluation.state !== 'not_supported' && (
         <>
           <WhyNot evaluation={evaluation} />
@@ -493,6 +597,7 @@ function ProBody({
       <History history={history} />
       {snoozeOpen && (
         <SnoozeDialog
+          direction={record?.direction ?? 'out'}
           busy={hooks.snooze.isPending}
           error={hooks.snooze.error}
           onClose={() => {
@@ -527,7 +632,12 @@ export function ScaleRecommendationCard({ connectionId }: { connectionId: string
   const hooks = useScaleRecommendation(connectionId);
   const { read, error, history } = hooks;
   if (!connectionId) return null;
-  const state = read?.tier === 'pro' ? (read.evaluation?.state ?? null) : (read?.state ?? null);
+  // A recommendation to remove a shard exists once its record is open.
+  const scaleIn =
+    read?.tier === 'pro' ? read.recommendation?.direction === 'in' : read?.direction === 'in';
+  const measured = read?.tier === 'pro' ? (read.evaluation?.state ?? null) : (read?.state ?? null);
+  // It shows as recommended while scale out has nothing to say.
+  const state = scaleIn && measured === 'ok' ? 'recommended' : measured;
   return (
     <Card role="region" aria-label="Scaling recommendation">
       <CardHeader>

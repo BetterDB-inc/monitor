@@ -146,9 +146,13 @@ describe('evaluateScale', () => {
     });
 
   it('keeps a recommendation when one hot slot hides it but the other primaries are over the line', () => {
-    // 72% each; the hot slot of n0 carries 15 points of it.
+    // 72% each; the hot slot of n0 carries 15 points of it, stored on that minute.
     const result = withSlotStats(
-      window(120, () => ({ cpuBusy: 0.72, slotCpuUsecPerSec: 750_000 })),
+      window(120, (node) => ({
+        cpuBusy: 0.72,
+        slotCpuUsecPerSec: 750_000,
+        ...(node === 0 ? { pinnedSlotShare: 0.2, pinnedSlots: [42] } : {}),
+      })),
       new Map([['n0', { share: 0.2, slots: [42] }]]),
     );
     expect(result.state).toBe('recommended');
@@ -161,7 +165,7 @@ describe('evaluateScale', () => {
     const result = withSlotStats(
       window(120, (node) =>
         node === 0
-          ? { cpuBusy: 0.85, slotCpuUsecPerSec: 850_000 }
+          ? { cpuBusy: 0.85, slotCpuUsecPerSec: 850_000, pinnedSlotShare: 0.5, pinnedSlots: [42] }
           : { cpuBusy: 0.45, slotCpuUsecPerSec: 450_000 },
       ),
       new Map([['n0', { share: 0.5, slots: [42] }]]),
@@ -169,6 +173,46 @@ describe('evaluateScale', () => {
     expect(result.state).toBe('key_level');
     expect(result.keyLevel).toEqual({ nodeIds: ['n0'], slots: [42] });
     expect(result.notes).not.toContain('hot_key_present');
+  });
+
+  it('keeps the CPU recommendation when the hot primary has no pinned slot now', () => {
+    const result = withSlotStats(
+      window(120, (node) =>
+        node === 0
+          ? { cpuBusy: 0.85, slotCpuUsecPerSec: 850_000, pinnedSlotShare: 0.5, pinnedSlots: [42] }
+          : { cpuBusy: 0.45, slotCpuUsecPerSec: 450_000 },
+      ),
+      new Map([['n1', { share: 0.5, slots: [7] }]]),
+    );
+    expect(result.keyLevel).toBeNull();
+    expect(result.hotKeys).toBeNull();
+    expect(result.state).toBe('recommended');
+  });
+
+  it('does not subtract an older hot slot when the same primary has a different pinned slot now', () => {
+    const result = withSlotStats(
+      window(120, (node, minute) => node === 0
+        ? { cpuBusy: 0.85, slotCpuUsecPerSec: 850_000, pinnedSlotShare: 0.5,
+            pinnedSlots: [minute === 0 ? 7 : 42] }
+        : { cpuBusy: 0.45 }),
+      new Map([['n0', { share: 0.5, slots: [7] }]]),
+    );
+
+    expect(result.state).toBe('recommended');
+    expect(result.keyLevel).toBeNull();
+  });
+
+  it('does not treat a hot slot recorded only on the latest minute as the cause of the window', () => {
+    const result = withSlotStats(
+      window(120, (node, minute) => ({
+        cpuBusy: 0.72,
+        slotCpuUsecPerSec: 750_000,
+        ...(minute === 0 && node === 0 ? { pinnedSlotShare: 0.2, pinnedSlots: [42] } : {}),
+      })),
+      new Map([['n0', { share: 0.2, slots: [42] }]]),
+    );
+    expect(result.state).toBe('recommended');
+    expect(result.keyLevel).toBeNull();
   });
 
   it('asks placement for a plan for the busiest primary only', () => {
@@ -511,7 +555,10 @@ describe('the lifetime of a recommendation', () => {
     const record = actedOn();
     const window = { from: NOW, to: NOW + 2 * HOUR };
     const after = (avg: number, fired: boolean) =>
-      recommended({ cpu: { ...recommended().cpu, ran: true, avg, fired, coveredMinutes: 120 } });
+      recommended({
+        currentShards: 4,
+        cpu: { ...recommended().cpu, ran: true, avg, fired, coveredMinutes: 120 },
+      });
     expect(judgeActedOn(record, after(0.85, true), window, NOW).actedOn?.verdict).toBe('worse');
     expect(judgeActedOn(record, after(0.72, true), window, NOW).actedOn?.verdict).toBe('no_change');
     expect(judgeActedOn(record, after(0.5, false), window, NOW).actedOn?.verdict).toBe('improved');
@@ -526,16 +573,18 @@ describe('the lifetime of a recommendation', () => {
     const noCpu = evaluate(
       window2h(() => ({ cpuBusy: null, cpuSource: 'none', ioThreadsActive: true })),
     );
-    expect(judgeActedOn(record, noCpu, window, NOW).actedOn?.verdict).toBe('inconclusive');
+    expect(judgeActedOn(record, { ...noCpu, currentShards: 4 }, window, NOW).actedOn?.verdict).toBe(
+      'inconclusive',
+    );
     // CPU read on only the last 30 minutes of the two hours.
     const partial = evaluate(
       window2h((_node, minute) =>
         minute < 30 ? { cpuBusy: 0.9 } : { cpuBusy: null, cpuSource: 'main_thread' },
       ),
     );
-    expect(judgeActedOn(record, partial, window, NOW).actedOn).toMatchObject({
+    expect(judgeActedOn(record, { ...partial, currentShards: 4 }, window, NOW).actedOn).toMatchObject({
       verdict: 'inconclusive',
-      detail: 'The CPU rule could not be read in the two hours after the change.',
+      detail: 'The CPU rule could not be read in the 120-minute window after the change.',
     });
   });
 
@@ -558,11 +607,12 @@ describe('the lifetime of a recommendation', () => {
         slotStats: NO_SLOT_STATS,
         slotMoves: NO_SLOT_MOVES,
       });
-    expect(judgeActedOn(record, growing(20), window, NOW).actedOn?.verdict).toBe('no_change');
-    expect(judgeActedOn(record, growing(0), window, NOW).actedOn?.verdict).toBe('improved');
-    expect(judgeActedOn(record, evaluate(window2h(() => ({}))), window, NOW).actedOn?.verdict).toBe(
-      'inconclusive',
-    );
+    const stayed = (evaluation: ScaleEvaluation) => ({ ...evaluation, currentShards: 4 });
+    expect(judgeActedOn(record, stayed(growing(20)), window, NOW).actedOn?.verdict).toBe('no_change');
+    expect(judgeActedOn(record, stayed(growing(0)), window, NOW).actedOn?.verdict).toBe('improved');
+    expect(
+      judgeActedOn(record, stayed(evaluate(window2h(() => ({})))), window, NOW).actedOn?.verdict,
+    ).toBe('inconclusive');
   });
 });
 
@@ -667,6 +717,56 @@ describe('the clear clock and what may change a recommendation', () => {
     );
     expect(result.latestMinuteMeasured).toBe(false);
     expect(evaluate(window2h(() => ({ cpuBusy: 0.3 }))).latestMinuteMeasured).toBe(true);
+  });
+
+  it('does not count a minute with unreadable memory unless the cluster can be shown to be over', () => {
+    const under = evaluate(window2h((node) => (node === 0 ? { usedMemory: null } : {})));
+    expect(under.latestMinuteMeasured).toBe(false);
+    expect(under.latestMinuteOver).toBe(false);
+
+    const uncertain = evaluate(
+      window2h((node) => ({ usedMemory: [null, 750, 50][node] })),
+    );
+    expect(uncertain.latestMinuteMeasured).toBe(false);
+    expect(uncertain.latestMinuteOver).toBe(false);
+
+    const memoryOver = evaluate(
+      window2h((node) => {
+        if (node === 0) return { usedMemory: null };
+        if (node === 1) return { usedMemory: 950 };
+        if (node === 2) return { usedMemory: 600 };
+        return {};
+      }),
+    );
+    expect(memoryOver.latestMinuteMeasured).toBe(true);
+    expect(memoryOver.latestMinuteOver).toBe(true);
+
+    const cpuOver = evaluate(
+      window2h((node) => ({
+        cpuBusy: 0.9,
+        ...(node === 0 ? { usedMemory: null } : {}),
+      })),
+    );
+    expect(cpuOver.latestMinuteMeasured).toBe(true);
+    expect(cpuOver.latestMinuteOver).toBe(true);
+
+    // Memory is complete, so the minute counts even though one CPU reading is missing.
+    expect(
+      evaluate(window2h((node) => (node === 0 ? { cpuBusy: null, cpuSource: 'none' } : {})))
+        .latestMinuteMeasured,
+    ).toBe(true);
+
+    // Memory does not apply. An incomplete CPU reading stays unmeasured even when the
+    // primaries that did answer are over the line.
+    expect(
+      evaluate(
+        window2h((node) =>
+          node === 0
+            ? { cpuBusy: null, cpuSource: 'none', maxmemoryPolicy: 'allkeys-lru' }
+            : { cpuBusy: 0.9, maxmemoryPolicy: 'allkeys-lru' },
+        ),
+      ).latestMinuteMeasured,
+    ).toBe(false);
   });
 
   it('does not open, raise or end a snooze when this minute is incomplete, even with a complete minute 60 seconds old', () => {

@@ -1025,6 +1025,8 @@ describe('ActionsService', () => {
         targetHistory: [],
         snooze: null,
         actedOn: null,
+        clearedReason: null,
+        clearedBlockers: null,
       };
       await k.storage.createScaleRecommendation(record);
       const page = await k.service.inbox('seed', { open: true, kinds: ['scale_out'], limit: 50 });
@@ -1047,6 +1049,47 @@ describe('ActionsService', () => {
       });
       const snoozed = await k.service.inbox('seed', { open: true, kinds: ['scale_out'], limit: 50 });
       expect(snoozed.items).toEqual([]);
+    });
+
+    it('lists an open scale-in recommendation under its own kind', async () => {
+      const k = await seeded();
+      await k.storage.createScaleRecommendation({
+        id: 'rec-in',
+        clusterId: 'seed',
+        direction: 'in',
+        status: 'open',
+        openedAt: 400,
+        updatedAt: 400,
+        lastRecommendedAt: 400,
+        quietMs: 0,
+        quietCountedAt: null,
+        revision: 0,
+        highestTarget: 4,
+        highestShards: 5,
+        closedAt: null,
+        currentShards: 5,
+        targetShards: 4,
+        uncappedTarget: 4,
+        rules: ['cpu', 'memory'],
+        evidence: {} as never,
+        targetHistory: [],
+        snooze: null,
+        actedOn: null,
+        clearedReason: null,
+        clearedBlockers: null,
+      });
+      const page = await k.service.inbox('seed', { open: true, kinds: ['scale_in'], limit: 50 });
+      expect(page.items).toEqual([
+        expect.objectContaining({
+          source: 'scale_recommendation',
+          sourceId: 'rec-in',
+          kind: 'scale_in',
+          title: 'Remove 1 shard (5 to 4)',
+          reason: expect.stringContaining('CPU and memory stayed low on each of the last 14 days.'),
+          decidable: false,
+          action: null,
+        }),
+      ]);
     });
 
     it('leaves out sources the licence does not cover', async () => {

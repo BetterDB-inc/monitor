@@ -35,7 +35,8 @@ export interface ModelCluster {
   shards: (t: number) => number;
   cpu: (node: number, t: number, shards: number) => number;
   memory: (node: number, t: number, shards: number) => number;
-  policy: string;
+  // The eviction policy, or the policy at a moment.
+  policy: string | ((t: number) => string);
   server: ModelServer;
   ioThreads: boolean;
   // A primary that does not answer INFO at this moment.
@@ -45,6 +46,8 @@ export interface ModelCluster {
   evictionsPerSec?: number;
   // The share of a primary's slot CPU on its single hottest slot; with per-slot stats.
   hotSlotShare?: (node: number) => number;
+  // A primary's maxmemory in bytes; 1 GB when not set.
+  maxmemory?: (node: number, t: number) => number;
 }
 
 export const nodeIdOf = (node: number) => `node-${String(node).padStart(2, '0')}`;
@@ -91,6 +94,8 @@ export class ModelReader implements ScaleNodeReader {
     const shards = this.model.shards(t);
     const last = this.counters.get(node) ?? { at: t - MINUTE, cpu: 1_000, evicted: 0 };
     const busy = this.busyOf(node, t, shards);
+    const maxmemory = this.model.maxmemory?.(node, t) ?? MAXMEMORY;
+    const policy = this.model.policy;
     const seconds = (t - last.at) / 1000;
     const next = {
       at: t,
@@ -116,9 +121,9 @@ export class ModelReader implements ScaleNodeReader {
       },
       clients: { connected_clients: '40' },
       memory: {
-        used_memory: String(Math.round(this.model.memory(node, t, shards) * MAXMEMORY)),
-        maxmemory: String(MAXMEMORY),
-        maxmemory_policy: this.model.policy,
+        used_memory: String(Math.round(this.model.memory(node, t, shards) * maxmemory)),
+        maxmemory: String(maxmemory),
+        maxmemory_policy: typeof policy === 'function' ? policy(t) : policy,
       },
       stats: {
         instantaneous_ops_per_sec: '1000',
@@ -164,6 +169,10 @@ export interface Harness {
   now: () => number;
   // Runs every monitor's tick once a minute, at once, up to and including `until`.
   runUntil: (until: number) => Promise<void>;
+  // Collects every minute up to and including `until` without evaluating it: the same
+  // reader, collector and sample writes as a tick, but no evaluation, lifetime or
+  // webhook. For quiet stretches only, where a tick would change nothing but the samples.
+  seedUntil: (until: number) => Promise<void>;
   // A second monitor on the same storage; its webhooks land in the same lists.
   addMonitor: () => ScaleRecommendationService;
   shardLoad: {
@@ -171,6 +180,12 @@ export interface Harness {
     reportsUsage: () => boolean | null;
     getSlots: (clusterId: string, nodeId: string) => SlotLoadRate[];
   };
+}
+
+// The service's own per-minute collection, which seedUntil runs without the evaluation.
+interface CollectingService {
+  observeShardLoad(clusterId: string, now: number): unknown;
+  collect(clusterId: string, now: number, observation: unknown): Promise<void>;
 }
 
 export interface HarnessOptions {
@@ -184,6 +199,12 @@ export interface HarnessOptions {
   managed?: boolean;
   storage?: MemoryAdapter;
   start?: number;
+  // STORAGE_TYPE as the monitor reads it; memory when not set.
+  storageType?: string;
+  // The cluster's host, which decides the scale-in floor of a managed service.
+  host?: string;
+  // The days of history the retention window keeps; none when not set.
+  retentionDays?: number;
 }
 
 export async function harness(model: ModelCluster, options: HarnessOptions = {}): Promise<Harness> {
@@ -195,7 +216,7 @@ export async function harness(model: ModelCluster, options: HarnessOptions = {})
   const status: ConnectionStatus = {
     id: CLUSTER_ID,
     name: 'orders',
-    host: '10.0.0.1',
+    host: options.host ?? '10.0.0.1',
     port: 6379,
     isConnected: true,
     capabilities: {
@@ -294,8 +315,9 @@ export async function harness(model: ModelCluster, options: HarnessOptions = {})
           webhooks.cleared.push(data);
         },
       },
-      undefined,
+      { get: (key: string) => (key === 'STORAGE_TYPE' ? options.storageType : undefined) } as never,
       nodeReader,
+      { getRetentionDays: () => options.retentionDays ?? null } as never,
     );
   const service = monitor(reader);
   const services = [service];
@@ -310,6 +332,30 @@ export async function harness(model: ModelCluster, options: HarnessOptions = {})
       while (clock + MINUTE <= until) {
         clock += MINUTE;
         await Promise.all(services.map((each) => each.tick(clock)));
+      }
+    },
+    seedUntil: async (until: number) => {
+      // A tick reacts to a shard count change, and a turned-off monitor collects nothing,
+      // so a stretch with either has to be ticked through instead.
+      if (!(await service.getSettings(CLUSTER_ID)).enabled) {
+        throw new Error('seedUntil: scaling recommendations are off, so a tick would not collect');
+      }
+      const shardsBefore = model.shards(clock);
+      while (clock + MINUTE <= until) {
+        clock += MINUTE;
+        if (model.shards(clock) !== shardsBefore) {
+          throw new Error(
+            `seedUntil: the shard count changes at T0 + ${(clock - T0) / MINUTE} minutes; tick through it`,
+          );
+        }
+        for (const each of services) {
+          const collecting = each as unknown as CollectingService;
+          await collecting.collect(
+            CLUSTER_ID,
+            clock,
+            collecting.observeShardLoad(CLUSTER_ID, clock),
+          );
+        }
       }
     },
     addMonitor: () => {

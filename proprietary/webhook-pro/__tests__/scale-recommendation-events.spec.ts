@@ -83,6 +83,29 @@ describe('WebhookEventsProService - scaling recommendation events', () => {
     );
   });
 
+  it('carries the direction of a scale-in recommendation, and the scale-out reason it cleared on', async () => {
+    const scaleIn: ScaleRecommendationClearedWebhookData = {
+      ...data,
+      direction: 'in',
+      currentShards: 5,
+      targetShards: 4,
+      uncappedTarget: 4,
+      rules: ['cpu', 'memory'],
+      cpu: { avg: 0.3, max: 0.35 },
+      memory: { avg: 0.3, max: 0.35 },
+      reason: 'scale_out',
+      shardsAfter: null,
+      message:
+        'orders: the cluster now needs more shards, so the recommendation to remove one is cleared.',
+    };
+    await service.dispatchScaleRecommendationCleared(scaleIn);
+    expect(webhookDispatcher.dispatchEvent).toHaveBeenCalledWith(
+      WebhookEventType.SCALE_RECOMMENDATION_CLEARED,
+      expect.objectContaining({ direction: 'in', targetShards: 4, reason: 'scale_out' }),
+      'seed',
+    );
+  });
+
   it('sends nothing on Community', async () => {
     licenseService.getLicenseTier.mockReturnValue('community');
     await service.dispatchScaleRecommended(data);
