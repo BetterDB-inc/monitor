@@ -11,8 +11,10 @@ export const SCALE_CPU_SOURCE_LABELS: Record<ScaleCpuSource, string> = {
   none: 'None',
 };
 
-// Scale in is a later step; the first version only adds shards.
-export type ScaleDirection = 'out';
+// Out adds shards. In removes one shard, and only when the cluster's scale-in setting is on.
+export type ScaleDirection = 'out' | 'in';
+
+export const SCALE_DIRECTIONS: readonly ScaleDirection[] = ['out', 'in'];
 
 export type ScaleRule = 'cpu' | 'memory' | 'memory_forecast';
 
@@ -65,7 +67,8 @@ export interface ClusterNodeLoadSample {
   // `none`, or there was no earlier reading to compare with.
   cpuBusy: number | null;
   cpuSource: ScaleCpuSource;
-  usedMemory: number;
+  // Null when INFO had no readable used_memory. That is not an empty primary.
+  usedMemory: number | null;
   // 0 means no limit is set.
   maxmemory: number;
   maxmemoryPolicy: string;
@@ -76,6 +79,10 @@ export interface ClusterNodeLoadSample {
   eventLoopBusy: number | null;
   // Command CPU on the primary's slots, from the shard load. Null without per-slot stats.
   slotCpuUsecPerSec: number | null;
+  // Share of that slot CPU that sat on pinned slots during this minute. Null when this
+  // minute has no per-slot evidence. A later snapshot must not fill it in.
+  pinnedSlotShare?: number | null;
+  pinnedSlots?: number[];
   slotCount: number;
 }
 
@@ -100,6 +107,8 @@ export interface ScaleRecommendationSettings {
   targetPercent: number;
   // Null turns the memory forecast off.
   forecastDays: number | null;
+  // Recommend removing one shard when the cluster stays quiet for 14 days.
+  scaleIn: boolean;
 }
 
 // Google's published Memorystore guidance: scale out at 70% average, or 80% maximum
@@ -115,6 +124,7 @@ export const DEFAULT_SCALE_RECOMMENDATION_SETTINGS: ScaleRecommendationSettings 
   windowMinutes: 120,
   targetPercent: 50,
   forecastDays: 7,
+  scaleIn: false,
 };
 
 export interface StoredScaleRecommendationSettings {
@@ -174,9 +184,12 @@ export interface ScalePrimaryRead {
   address: string;
   // Mean over the covered minutes of the window.
   cpuBusy: number | null;
+  // Whether the latest complete minute contributed a reading for this primary.
+  latestCpuMeasured?: boolean;
   cpuSource: ScaleCpuSource;
   memoryShare: number | null;
-  usedMemory: number;
+  // Null when the primary's used_memory could not be read.
+  usedMemory: number | null;
   maxmemory: number;
   maxmemoryPolicy: string;
   ioThreadsActive: boolean;
@@ -202,6 +215,113 @@ export type ScaleSlotStatsState = 'on' | 'off' | 'unsupported';
 export interface ScaleKeyLevel {
   nodeIds: string[];
   slots: number[];
+}
+
+// One complete hour of the series, for scale in: the mean over its complete minutes of
+// the cluster average and of the busiest primary, for CPU and for memory.
+export interface ScaleLoadHour {
+  from: number;
+  minutes: number;
+  cpuMinutes: number;
+  memoryMinutes: number;
+  cpuAvg: number | null;
+  cpuMax: number | null;
+  memoryAvg: number | null;
+  memoryMax: number | null;
+  // The shard count at the first and the last complete minute, and whether it grew or
+  // fell in between.
+  shardsFirst: number;
+  shardsLast: number;
+  shardsRose: boolean;
+  shardsFell: boolean;
+}
+
+// Why one shard fewer is not recommended.
+export type ScaleInBlocker =
+  | 'memory_storage'
+  | 'short_retention'
+  | 'no_reading'
+  | 'history'
+  | 'cpu_unreadable'
+  | 'memory_unreadable'
+  | 'eviction_policy'
+  | 'no_maxmemory'
+  | 'floor'
+  | 'recent_scale_out'
+  | 'recent_scale_in'
+  | 'recently_cleared'
+  | 'scale_out'
+  | 'load'
+  | 'projection'
+  | 'memory_fit';
+
+// The blockers that mean one shard fewer is no longer safe. An open scale-in
+// recommendation clears at once when one of them is present.
+export const SCALE_IN_SAFETY_BLOCKERS: readonly ScaleInBlocker[] = [
+  'load',
+  'projection',
+  'memory_fit',
+  'eviction_policy',
+  'no_maxmemory',
+];
+
+export interface ScaleInMeasure {
+  // Mean over the covered minutes of the 14 days of the cluster average, and of the
+  // busiest primary.
+  avg: number | null;
+  max: number | null;
+  coveredMinutes: number;
+  // The hour with the highest cluster average.
+  busiestHour: { from: number; avg: number; max: number } | null;
+  // The highest busiest-primary value of any hour.
+  peakMax: number | null;
+}
+
+export interface ScaleInMemoryFit {
+  // Every primary is tried as the one to remove; this is the worst case, the primary
+  // whose data has the least room on the others.
+  nodeId: string;
+  address: string;
+  usedMemory: number;
+  // maxmemory minus used_memory, summed over the other primaries.
+  freeOnRest: number;
+  // 1.5 times usedMemory.
+  needed: number;
+  // True when the data of every primary fits on the others.
+  fits: boolean;
+}
+
+export interface ScaleInRead {
+  recommended: boolean;
+  blockers: ScaleInBlocker[];
+  // One shard fewer than now.
+  targetShards: number | null;
+  floor: number;
+  // Share of the 14 days covered by complete minutes, and the time until the 14 days and
+  // each of their days are 80% covered.
+  coverage: number;
+  readyInMs: number | null;
+  // Days of the 14 with less than 80% of their minutes covered.
+  shortDays: number;
+  // The days of samples this installation keeps, when it is fewer than 14.
+  retentionDays: number | null;
+  cpu: ScaleInMeasure;
+  memory: ScaleInMeasure;
+  // The cluster average at the busiest hour, spread over one shard fewer.
+  // The busiest primary is its highest hourly value, spread the same way.
+  projection: {
+    cpuAvgAfter: number | null;
+    memoryAvgAfter: number | null;
+    cpuMaxAfter: number | null;
+    memoryMaxAfter: number | null;
+  } | null;
+  memoryFit: ScaleInMemoryFit | null;
+  // The last time the shard count grew, and fell, within the 14 days.
+  lastIncreaseAt: number | null;
+  lastDecreaseAt: number | null;
+  // A scale-in recommendation cleared because removing a shard was no longer safe; none
+  // opens again before this time.
+  reopensAt: number | null;
 }
 
 export interface ScaleEvaluation {
@@ -241,6 +361,9 @@ export interface ScaleEvaluation {
   // The slot-owning primaries and their slot counts at the latest complete tick; it
   // changes while slots move, so an unchanged value means the topology is stable.
   topology: string;
+  // Whether one shard can be removed. Null when scale in is off or the cluster is not
+  // supported.
+  scaleIn: ScaleInRead | null;
 }
 
 export type ScaleRecommendationStatus = 'open' | 'cleared' | 'acted_on';
@@ -282,7 +405,15 @@ export interface ScaleActedOn {
 
 export type ScaleEvidence = Pick<
   ScaleEvaluation,
-  'cpu' | 'memory' | 'notes' | 'projection' | 'primaries' | 'context' | 'slotStats' | 'hotKeys'
+  | 'cpu'
+  | 'memory'
+  | 'notes'
+  | 'projection'
+  | 'primaries'
+  | 'context'
+  | 'slotStats'
+  | 'hotKeys'
+  | 'scaleIn'
 >;
 
 export interface ScaleRecommendation {
@@ -303,10 +434,13 @@ export interface ScaleRecommendation {
   revision: number;
   // The highest target announced; a raised target is announced only above it.
   highestTarget: number;
-  // The highest count of slot-owning primaries seen while the recommendation is open. A
-  // count above it marks the recommendation acted on; a primary drained and refilled
-  // does not.
+  // For scale out, the highest count of slot-owning primaries seen while open. A count
+  // above it is a shard added. For scale in, the lowest count a removal must fall
+  // below. A higher count raises it after that count has lasted an hour, so a primary
+  // that appears and leaves within the hour is not a shard removed.
   highestShards: number;
+  // When the current shard count was first seen. Null on a record stored before it.
+  countSince?: number | null;
   closedAt: number | null;
   currentShards: number;
   targetShards: number;
@@ -316,10 +450,15 @@ export interface ScaleRecommendation {
   targetHistory: ScaleTargetChange[];
   snooze: ScaleSnooze | null;
   actedOn: ScaleActedOn | null;
+  // Why a cleared record was cleared; null while open and once acted on.
+  clearedReason: ScaleRecommendationClearedReason | null;
+  // For a `conditions_changed` clear, the blockers that made removing a shard unsafe.
+  clearedBlockers: ScaleInBlocker[] | null;
 }
 
 export interface ScaleRecommendationQuery {
   clusterId: string;
+  directions?: ScaleDirection[];
   statuses?: ScaleRecommendationStatus[];
   actedOnFrom?: number;
   actedOnTo?: number;
@@ -389,7 +528,15 @@ export interface ScaleRecommendationWebhookData {
   alsoScopedTo?: readonly string[];
 }
 
-export type ScaleRecommendationClearedReason = 'cleared' | 'acted_on' | 'disabled';
+// scale_out: a scale-in recommendation cleared because the cluster now needs more shards.
+// conditions_changed: a scale-in recommendation cleared at once because removing a shard
+// is no longer safe.
+export type ScaleRecommendationClearedReason =
+  | 'cleared'
+  | 'acted_on'
+  | 'disabled'
+  | 'scale_out'
+  | 'conditions_changed';
 
 export interface ScaleRecommendationClearedWebhookData extends ScaleRecommendationWebhookData {
   reason: ScaleRecommendationClearedReason;
@@ -403,3 +550,27 @@ export const SCALE_TARGET_HISTORY_MAX = 50;
 export const SCALE_CLEAR_AFTER_MS = 24 * 60 * 60_000;
 export const SCALE_FORECAST_FIT_MS = 7 * 24 * 60 * 60_000;
 export const SCALE_FORECAST_MIN_SPAN_MS = 24 * 60 * 60_000;
+
+// Scale in, as fixed by the spec: 14 days of history at 80% coverage, and on every one
+// of them, busiest hour included, at most 40% average and 60% on the busiest primary,
+// for CPU and for memory. The data of the removed shard must fit on the rest with 1.5
+// times headroom.
+export const SCALE_IN_HISTORY_DAYS = 14;
+export const SCALE_IN_HISTORY_MS = SCALE_IN_HISTORY_DAYS * 24 * 60 * 60_000;
+export const SCALE_IN_AVG_PERCENT = 40;
+export const SCALE_IN_MAX_PERCENT = 60;
+export const SCALE_IN_MEMORY_HEADROOM = 1.5;
+// An open recommendation also reads the last 60 minutes. That summary, and any hour,
+// counts for a measure's busiest hour only with 48 of its minutes covered for it.
+export const SCALE_IN_RECENT_MINUTES = 60;
+export const SCALE_IN_RECENT_MIN_MINUTES = 48;
+// After a recommendation cleared because removing a shard was no longer safe, none opens
+// again for a day when the memory checks caused it, and for 14 days when the load or the
+// projection did: the same wait a busy complete hour causes.
+export const SCALE_IN_REOPEN_AFTER_MS = 24 * 60 * 60_000;
+export const SCALE_IN_LOAD_BLOCKERS: readonly ScaleInBlocker[] = ['load', 'projection'];
+// The 14 complete UTC days and the part of today: up to 15 days of samples.
+export const SCALE_IN_RETENTION_DAYS = 15;
+// Three primaries is the open-source minimum; ElastiCache and MemoryDB allow one.
+export const SCALE_IN_SELF_MANAGED_FLOOR = 3;
+export const SCALE_IN_AWS_FLOOR = 1;
