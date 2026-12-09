@@ -809,6 +809,10 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       eventSequence: existing.eventSequence ?? event.eventSequence,
       kind: existing.kind ?? event.kind,
       retryTrigger: existing.retryTrigger ?? event.retryTrigger,
+      fleetEpisodeId: existing.fleetEpisodeId ?? event.fleetEpisodeId,
+      clusterWide: existing.clusterWide ?? event.clusterWide,
+      affectedConnections: existing.affectedConnections ?? event.affectedConnections,
+      scopeConnections: existing.scopeConnections ?? event.scopeConnections,
       resolved: existing.resolved || event.resolved,
       resolvedAt: existing.resolvedAt ?? event.resolvedAt,
       durationMs: existing.durationMs ?? event.durationMs,
@@ -888,6 +892,11 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (options.dedupeKeys) {
       const keys = new Set(options.dedupeKeys);
       filtered = filtered.filter((e) => e.dedupeKey !== undefined && keys.has(e.dedupeKey));
+    }
+    if (options.excludeFleetMembers) filtered = filtered.filter((e) => !e.fleetEpisodeId);
+    if (options.fleetEpisodeId) {
+      const episode = options.fleetEpisodeId;
+      filtered = filtered.filter((e) => e.id === episode || e.fleetEpisodeId === episode);
     }
 
     const direction = options.order === 'asc' ? 1 : -1;

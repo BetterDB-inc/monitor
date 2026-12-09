@@ -11021,6 +11021,14 @@ export class AnomalyService
       eventSequence: anomaly.eventSequence,
       kind: anomaly.kind,
       ...(anomaly.retryTrigger ? { retryTrigger: anomaly.retryTrigger } : {}),
+      ...(anomaly.fleetEpisodeId ? { fleetEpisodeId: anomaly.fleetEpisodeId } : {}),
+      ...(anomaly.clusterWide
+        ? {
+            clusterWide: true,
+            affectedConnections: anomaly.affectedConnections,
+            scopeConnections: anomaly.scopeConnections,
+          }
+        : {}),
       resolved: anomaly.resolved || false,
       resolvedAt: anomaly.resolvedAt,
       durationMs:
