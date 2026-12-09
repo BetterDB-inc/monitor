@@ -4686,10 +4686,11 @@ describe('PlacementRunner', () => {
           movedCount[node] = (movedCount[node] ?? 0) + (rate(now) * READ_MS) / 1_000;
           commandCount[node] = (commandCount[node] ?? 0) + (20_000 * READ_MS) / 1_000;
         }
+        const readable = (entry: [string, number]) => !unreadable(entry[0], now);
         one.observeNodeRedirects('seed', {
           at: now,
-          movedByNode: { ...movedCount },
-          commandsByNode: { ...commandCount },
+          movedByNode: Object.fromEntries(Object.entries(movedCount).filter(readable)),
+          commandsByNode: Object.fromEntries(Object.entries(commandCount).filter(readable)),
           atByNode: {},
         });
       }
@@ -4698,7 +4699,10 @@ describe('PlacementRunner', () => {
     let redirectRates: Record<string, (at: number) => number> | null = null;
     let movedCount: Record<string, number> = {};
     let commandCount: Record<string, number> = {};
+    /** A node whose INFO read failed at that time: its counters are not in the read. */
+    let unreadable: (node: string, at: number) => boolean = () => false;
     beforeEach(() => {
+      unreadable = () => false;
       redirectRates = null;
       movedCount = {};
       commandCount = {};
@@ -5040,6 +5044,27 @@ describe('PlacementRunner', () => {
         expect(explanation).toBe('stale_slot_maps');
         expect(rest.measuredNodeRatio).toBeCloseTo(350 / 237.5);
         expect(stale.loadMeasured).toEqual({ measuredNodeRatio: rest.measuredNodeRatio });
+      });
+
+      it('takes no rate from before the move from two early reads, and holds nothing', async () => {
+        // The source already answered 500 MOVED/s before the move, but only its first two reads
+        // of the 10 minutes before it succeeded.
+        redirectRates = { src: () => 500 };
+        const moveAt = now;
+        unreadable = (node, at) =>
+          node === 'src' && at > moveAt - 10 * MINUTE + 2 * READ_MS && at <= moveAt;
+        await start();
+        expect((await stored()).loadBefore).not.toHaveProperty('redirects.src');
+
+        await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+        const action = await stored();
+        expect(action.state).toBe('succeeded');
+        expect(action.verdict).toMatchObject({
+          verdict: 'pass',
+          redirects: [{ nodeId: 'src', beforePerSecond: null, sustained: false }],
+        });
+        expect(action.verdict).not.toHaveProperty('explanation');
       });
 
       it('keeps an ineffective move ineffective, and rolls nothing back', async () => {

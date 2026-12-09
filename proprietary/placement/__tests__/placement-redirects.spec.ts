@@ -137,6 +137,34 @@ describe('NodeRedirectHistory', () => {
 
     expect(history.rate(0, 40 * SEC).a).toBeCloseTo(10);
   });
+
+  it('gives no rate for a node read only at the start of the window', () => {
+    const history = new NodeRedirectHistory();
+    const read = (at: number, moved: Record<string, number>) =>
+      history.add({
+        at,
+        movedByNode: moved,
+        commandsByNode: Object.fromEntries(Object.keys(moved).map((node) => [node, 0])),
+        atByNode: {},
+      });
+    // a: two reads 10 s apart, then unreadable for the rest of the 10 minutes. b: every 10 s.
+    read(0, { a: 0, b: 0 });
+    read(10 * SEC, { a: 0, b: 300 });
+    for (let at = 20 * SEC; at <= 10 * MIN; at += 10 * SEC) read(at, { b: (at / SEC) * 30 });
+
+    const rates = history.rate(0, 10 * MIN);
+    expect(rates).not.toHaveProperty('a');
+    expect(rates.b).toBeCloseTo(30);
+  });
+
+  it('gives no rate for a node whose reads stop before the last third', () => {
+    const history = new NodeRedirectHistory();
+    for (let at = 0; at <= 6 * MIN; at += 10 * SEC) {
+      history.add({ at, movedByNode: { a: at / SEC }, commandsByNode: { a: 0 }, atByNode: {} });
+    }
+
+    expect(history.rate(0, 10 * MIN)).not.toHaveProperty('a');
+  });
 });
 
 describe('judgeRedirects', () => {

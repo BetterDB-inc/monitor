@@ -61,7 +61,13 @@ export class NodeRedirectHistory {
     if (stale > 0) this.reads.splice(0, stale);
   }
 
-  /** MOVED per second per node over [from, to]; an interval where a counter went back (restart, CONFIG RESETSTAT) is skipped. */
+  /**
+   * MOVED per second per node over [from, to]; an interval where a counter went back (restart,
+   * CONFIG RESETSTAT) is skipped. A node is left out unless its measured intervals cover at least
+   * half the window, with at least 3 reads, and one of them ends in the last third: two early reads
+   * of a node that was then unreadable are no rate for the whole window. A node left out has no
+   * rate from before the move, so its row is kept but never sustained.
+   */
   rate(fromMs: number, toMs: number): Record<string, number> {
     const within = this.reads.filter((read) => read.at >= fromMs && read.at <= toMs);
     const rates: Record<string, number> = {};
@@ -70,6 +76,8 @@ export class NodeRedirectHistory {
       const reads = within.filter((read) => node in read.movedByNode);
       let count = 0;
       let ms = 0;
+      let counted = 0;
+      let lastAt = -Infinity;
       for (let i = 1; i < reads.length; i += 1) {
         const a = {
           at: reads[i - 1].atByNode[node] ?? reads[i - 1].at,
@@ -79,8 +87,15 @@ export class NodeRedirectHistory {
         if (b.n < a.n || b.at <= a.at) continue;
         count += b.n - a.n;
         ms += b.at - a.at;
+        counted += 1;
+        lastAt = b.at;
       }
-      if (ms > 0) rates[node] = (count * 1000) / ms;
+      const span = toMs - fromMs;
+      const covered =
+        ms >= PLACEMENT_VERIFY_MIN_SHARE * span &&
+        counted + 1 >= PLACEMENT_VERIFY_MIN_READS &&
+        lastAt >= toMs - span / 3;
+      if (ms > 0 && covered) rates[node] = (count * 1000) / ms;
     }
     return rates;
   }
