@@ -105,16 +105,21 @@ pnpm test
   git worktree add ../bench-at-pin HEAD
   cd ../bench-at-pin
   git checkout <commit from results/<name>/product-pin.json> -- <the files it lists>
-  cp benchmarks/split-brain/results/<name>/product-pin.json benchmarks/split-brain/product-pin.json
+  cp <original checkout>/benchmarks/split-brain/results/<name>/product-pin.json benchmarks/split-brain/product-pin.json
   ln -s <original checkout>/benchmarks/split-brain/runs benchmarks/split-brain/runs
   ```
 
   `runs/` is not in git, so the new worktree has no recordings until they are
-  linked or copied in; the results folder holds outcomes, not recordings.
+  linked or copied in; the results folder holds outcomes, not recordings. The
+  pin is copied from the original checkout too, in case the set is not
+  committed yet.
   Install the dependencies there as in any checkout. Replay then checks the
-  restored files against that pin and refuses to run if any differs. If the
-  bench no longer type-checks against the restored files, use the bench from
-  the commit that added the results set instead of `HEAD`.
+  restored files against that pin and refuses to run if any differs. Use the
+  bench from the commit that added the results set instead of `HEAD` when the
+  set's pin lists other files than `PINNED_FILES` in `src/product.ts` (the
+  Stage 1 pin does: it predates `partial-membership.ts` and
+  `topology-targets.ts`, so the current bench refuses it), or when the bench no
+  longer type-checks against the restored files.
 
 ## Layout
 
