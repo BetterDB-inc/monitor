@@ -82,6 +82,58 @@ async function failStatement(storage: StoragePort, match: string, code: string):
   return false;
 }
 
+async function holdAfterInsert(
+  storage: StoragePort,
+  actionId: string,
+): Promise<{ inserted: Promise<void>; release: () => void } | null> {
+  if (!(storage instanceof PostgresAdapter)) return null;
+  await (storage as unknown as { indexBuild: Promise<void> | null }).indexBuild;
+  let release = () => {};
+  const released = new Promise<void>((resolve) => (release = resolve));
+  let reached = () => {};
+  const inserted = new Promise<void>((resolve) => (reached = resolve));
+  const query = Client.prototype.query;
+  jest.spyOn(Client.prototype, 'query').mockImplementation(async function (
+    this: Client,
+    ...args: unknown[]
+  ) {
+    const result = await (query as (...each: unknown[]) => Promise<unknown>).apply(this, args);
+    const params = Array.isArray(args[1]) ? args[1] : [];
+    if (String(args[0]).includes('INSERT INTO placement_actions') && params.includes(actionId)) {
+      reached();
+      await released;
+    }
+    return result;
+  } as never);
+  return { inserted, release };
+}
+
+async function holdAfterUpdate(
+  storage: StoragePort,
+  actionId: string,
+): Promise<{ updated: Promise<void>; release: () => void } | null> {
+  if (!(storage instanceof PostgresAdapter)) return null;
+  await (storage as unknown as { indexBuild: Promise<void> | null }).indexBuild;
+  let release = () => {};
+  const released = new Promise<void>((resolve) => (release = resolve));
+  let reached = () => {};
+  const updated = new Promise<void>((resolve) => (reached = resolve));
+  const query = Client.prototype.query;
+  jest.spyOn(Client.prototype, 'query').mockImplementation(async function (
+    this: Client,
+    ...args: unknown[]
+  ) {
+    const result = await (query as (...each: unknown[]) => Promise<unknown>).apply(this, args);
+    const params = Array.isArray(args[1]) ? args[1] : [];
+    if (String(args[0]).includes('UPDATE placement_actions SET') && params.includes(actionId)) {
+      reached();
+      await released;
+    }
+    return result;
+  } as never);
+  return { updated, release };
+}
+
 async function plantLock(storage: StoragePort, nodeId: string, actionId: string): Promise<void> {
   if (storage instanceof SqliteAdapter) {
     const db = (
@@ -331,6 +383,94 @@ describe.each([
     expect((await storage.getPlacementAction('a1'))?.action.rolledBackBy).toBe('r1');
   });
 
+  const rollbackOfA1 = (id: string) =>
+    action(id, { kind: 'rollback', state: 'approved', rollbackOf: 'a1', proposedBy: null });
+
+  it('stores a rollback and links it from its move in one step', async () => {
+    await storage.createPlacementAction(action('a1', { state: 'succeeded', endedAt: 5 }), []);
+
+    const created = await storage.createPlacementRollback(rollbackOfA1('r1'), [step('r1', 0)], {
+      from: ['succeeded'],
+      rolledBackBy: null,
+    });
+
+    expect(created).toMatchObject({
+      rollback: { id: 'r1', kind: 'rollback', rollbackOf: 'a1', state: 'approved' },
+      original: { id: 'a1', state: 'succeeded', rolledBackBy: 'r1', endedAt: 5 },
+    });
+    expect(await storage.getPlacementAction('r1')).toMatchObject({
+      action: { id: 'r1', state: 'approved' },
+      steps: [step('r1', 0)],
+    });
+    expect((await storage.getPlacementAction('a1'))?.action.rolledBackBy).toBe('r1');
+  });
+
+  it('stores no rollback while its move links another one or has moved on', async () => {
+    await storage.createPlacementAction(
+      action('a1', { state: 'rollback_failed', rolledBackBy: 'r1', endedAt: 5 }),
+      [],
+    );
+
+    expect(
+      await storage.createPlacementRollback(rollbackOfA1('r2'), [], {
+        from: ['rollback_failed'],
+        rolledBackBy: null,
+      }),
+    ).toBeNull();
+    expect(
+      await storage.createPlacementRollback(rollbackOfA1('r3'), [], {
+        from: ['succeeded'],
+        rolledBackBy: 'r1',
+      }),
+    ).toBeNull();
+    expect(await storage.getPlacementAction('r2')).toBeNull();
+    expect(await storage.getPlacementAction('r3')).toBeNull();
+    expect((await storage.getPlacementAction('a1'))?.action.rolledBackBy).toBe('r1');
+
+    expect(
+      await storage.createPlacementRollback(rollbackOfA1('r4'), [], {
+        from: ['rollback_failed', 'rollback_blocked'],
+        rolledBackBy: 'r1',
+      }),
+    ).toMatchObject({ original: { state: 'rollback_failed', rolledBackBy: 'r4' } });
+  });
+
+  it('links no move when its rollback cannot be stored', async () => {
+    await storage.createPlacementAction(action('a1', { state: 'succeeded', endedAt: 5 }), []);
+    await storage.createPlacementAction(rollbackOfA1('r1'), []);
+
+    await expect(
+      storage.createPlacementRollback(rollbackOfA1('r1'), [], {
+        from: ['succeeded'],
+        rolledBackBy: null,
+      }),
+    ).rejects.toThrow();
+
+    expect((await storage.getPlacementAction('a1'))?.action.rolledBackBy).toBeNull();
+  });
+
+  it('stores one of two rollbacks of one move made together', async () => {
+    await storage.createPlacementAction(action('a1', { state: 'succeeded', endedAt: 5 }), []);
+
+    const results = await Promise.all(
+      ['r1', 'r2'].map((id) =>
+        storage.createPlacementRollback(rollbackOfA1(id), [], {
+          from: ['succeeded'],
+          rolledBackBy: null,
+        }),
+      ),
+    );
+
+    const stored = results.filter((each) => each !== null);
+    expect(stored).toHaveLength(1);
+    expect((await storage.getPlacementAction('a1'))?.action.rolledBackBy).toBe(
+      stored[0]?.rollback.id,
+    );
+    expect(
+      (await storage.listOpenPlacementActions()).filter((each) => each.kind === 'rollback'),
+    ).toHaveLength(1);
+  });
+
   const approved = (id: string, clusterNodes: string[]) =>
     storage.createPlacementAction(action(id, { state: 'approved', clusterNodes }), []);
   const start = (id: string) =>
@@ -512,6 +652,192 @@ describe.each([
     expect((await storage.listOpenPlacementActions()).map((each) => each.id)).toHaveLength(1);
   });
 
+  const auto = (id: string, overrides: Partial<PlacementAction> = {}) =>
+    action(id, { state: 'approved', modeAtCreation: 'auto', ...overrides });
+  const ALONE = { aloneOnConnection: true };
+
+  it('creates one of two Auto actions made together for one cluster, on nodes they do not share', async () => {
+    const results = await Promise.all([
+      storage.createPlacementActionIfNoneOpen(
+        auto('a1', { sourceShardId: 'n1', clusterNodes: ['n1', 'n2'] }),
+        [step('a1', 0)],
+        ALONE,
+      ),
+      storage.createPlacementActionIfNoneOpen(
+        auto('a2', { sourceShardId: 'n5', clusterNodes: ['n5', 'n6'] }),
+        [step('a2', 0, { sourceNodeId: 'n5', targetNodeId: 'n6' })],
+        ALONE,
+      ),
+    ]);
+
+    expect(results.filter((each) => each !== null)).toHaveLength(1);
+    expect((await storage.listOpenPlacementActions()).map((each) => each.id)).toHaveLength(1);
+  });
+
+  it('refuses an Auto action while another Auto action of its connection is open', async () => {
+    expect(
+      await storage.createPlacementActionIfNoneOpen(auto('a1', { sourceShardId: 'n1' }), [], ALONE),
+    ).toMatchObject({ id: 'a1' });
+    expect(
+      await storage.createPlacementActionIfNoneOpen(auto('a2', { sourceShardId: 'n5' }), [], ALONE),
+    ).toBeNull();
+    expect(await storage.getPlacementAction('a2')).toBeNull();
+    expect(
+      await storage.createPlacementActionIfNoneOpen(
+        auto('a3', { connectionId: 'conn-b' }),
+        [],
+        ALONE,
+      ),
+    ).toMatchObject({ id: 'a3' });
+  });
+
+  it('refuses an Auto action made while a proposal of its connection is being approved', async () => {
+    await storage.createPlacementActionIfNoneOpen(action('p1', { sourceShardId: 'n7' }), []);
+    const held = await holdAfterUpdate(storage, 'p1');
+    const approving = storage.transitionPlacementAction('p1', ['proposed'], { state: 'approved' });
+    await held?.updated;
+    const automatic = storage.createPlacementActionIfNoneOpen(
+      auto('a1', { sourceShardId: 'n1' }),
+      [],
+      ALONE,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    held?.release();
+
+    expect(await approving).toMatchObject({ id: 'p1', state: 'approved' });
+    expect(await automatic).toBeNull();
+    jest.restoreAllMocks();
+    expect(await storage.getPlacementAction('a1')).toBeNull();
+  });
+
+  it('refuses to approve a proposal while an Auto action of its connection is open', async () => {
+    await storage.createPlacementActionIfNoneOpen(action('p1', { sourceShardId: 'n7' }), []);
+    await storage.createPlacementActionIfNoneOpen(auto('a1', { sourceShardId: 'n1' }), [], ALONE);
+    await storage.createPlacementActionIfNoneOpen(
+      action('p2', { connectionId: 'conn-b', sourceShardId: 'n7' }),
+      [],
+    );
+    await storage.createPlacementActionIfNoneOpen(
+      action('p3', { sourceShardId: 'n8' }),
+      [],
+    );
+
+    expect(
+      await storage.transitionPlacementAction('p1', ['proposed'], { state: 'approved' }),
+    ).toBeNull();
+    expect((await storage.getPlacementAction('p1'))?.action.state).toBe('proposed');
+    expect(
+      await storage.transitionPlacementAction('p2', ['proposed'], { state: 'approved' }),
+    ).toMatchObject({ state: 'approved' });
+    expect(
+      await storage.transitionPlacementAction('p3', ['proposed'], { state: 'rejected' }),
+    ).toMatchObject({ state: 'rejected' });
+  });
+
+  it('refuses an Auto action while a rollback of its connection is open', async () => {
+    await storage.createPlacementAction(
+      action('r1', { kind: 'rollback', state: 'approved', sourceShardId: 'n8', rollbackOf: 'x' }),
+      [],
+    );
+
+    expect(
+      await storage.createPlacementActionIfNoneOpen(auto('a1', { sourceShardId: 'n1' }), [], ALONE),
+    ).toBeNull();
+  });
+
+  it('refuses an Auto action made while an Approve action on another source is still being created', async () => {
+    const held = await holdAfterInsert(storage, 'm1');
+    const manual = storage.createPlacementActionIfNoneOpen(
+      action('m1', { state: 'approved', sourceShardId: 'n7' }),
+      [],
+    );
+    await held?.inserted;
+    const automatic = storage.createPlacementActionIfNoneOpen(
+      auto('a1', { sourceShardId: 'n1' }),
+      [],
+      ALONE,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    held?.release();
+
+    expect(await manual).toMatchObject({ id: 'm1' });
+    expect(await automatic).toBeNull();
+    jest.restoreAllMocks();
+    expect(await storage.getPlacementAction('a1')).toBeNull();
+  });
+
+  it('refuses an Auto action made while a rollback linked from its move is still being created', async () => {
+    await storage.createPlacementAction(
+      action('m0', { state: 'succeeded', sourceShardId: 'n7', endedAt: 5 }),
+      [],
+    );
+    const held = await holdAfterInsert(storage, 'r1');
+    const rollback = storage.createPlacementRollback(
+      action('r1', {
+        kind: 'rollback',
+        state: 'approved',
+        sourceShardId: 'n8',
+        rollbackOf: 'm0',
+        proposedBy: null,
+      }),
+      [],
+      { from: ['succeeded'], rolledBackBy: null },
+    );
+    await held?.inserted;
+    const automatic = storage.createPlacementActionIfNoneOpen(
+      auto('a1', { sourceShardId: 'n1' }),
+      [],
+      ALONE,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    held?.release();
+
+    expect(await rollback).toMatchObject({ rollback: { id: 'r1' } });
+    expect(await automatic).toBeNull();
+    jest.restoreAllMocks();
+    expect(await storage.getPlacementAction('a1')).toBeNull();
+  });
+
+  it('refuses an Auto action made while a rollback on another source is still being created', async () => {
+    const held = await holdAfterInsert(storage, 'r1');
+    const rollback = storage.createPlacementAction(
+      action('r1', { kind: 'rollback', state: 'approved', sourceShardId: 'n7' }),
+      [],
+    );
+    await held?.inserted;
+    const automatic = storage.createPlacementActionIfNoneOpen(
+      auto('a1', { sourceShardId: 'n1' }),
+      [],
+      ALONE,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    held?.release();
+
+    expect(await rollback).toMatchObject({ id: 'r1' });
+    expect(await automatic).toBeNull();
+    jest.restoreAllMocks();
+    expect(await storage.getPlacementAction('a1')).toBeNull();
+  });
+
+  it('refuses an Auto action while an approved Approve action of its connection is open', async () => {
+    await storage.createPlacementAction(
+      action('p1', { state: 'approved', sourceShardId: 'n7' }),
+      [],
+    );
+
+    expect(
+      await storage.createPlacementActionIfNoneOpen(auto('a1', { sourceShardId: 'n1' }), [], ALONE),
+    ).toBeNull();
+  });
+
+  it('creates an Auto action beside a proposal of its connection on another source', async () => {
+    await storage.createPlacementAction(action('p1', { sourceShardId: 'n7' }), []);
+
+    expect(
+      await storage.createPlacementActionIfNoneOpen(auto('a1', { sourceShardId: 'n1' }), [], ALONE),
+    ).toMatchObject({ id: 'a1' });
+  });
+
   it('never prunes an action waiting on an abort', async () => {
     await waitOnAbort('a1', ['n1']);
 
@@ -532,6 +858,17 @@ describe.each([
     await approved('blocked', ['n1']);
     expect(await start('next')).toMatchObject({ state: 'running' });
     expect(await start('blocked')).toBeNull();
+  });
+
+  it('leaves the locks of generic actions alone, and generic cleanup leaves its locks alone', async () => {
+    await approved('open', ['n1']);
+    await start('open');
+    await plantLock(storage, 'n2', 'act:generic');
+
+    expect(await storage.freeOrphanedPlacementLocks()).toBe(0);
+    expect(await storage.getNodeLockHolders(['n1', 'n2'])).toEqual({ n1: 'open', n2: 'act:generic' });
+    expect(await storage.freeOrphanedActionLocks()).toBe(1);
+    expect(await storage.getNodeLockHolders(['n1', 'n2'])).toEqual({ n1: 'open' });
   });
 
   it.each(['running', 'verifying', 'rolling_back', 'aborted_pending'] as const)(
@@ -798,6 +1135,22 @@ describe.each([
     expect(since.find((each) => each.actionId === 'b1')?.claimOrder).toBe(second?.claimOrder);
   });
 
+  it('claims an Auto step only while its connection is not stored in another mode', async () => {
+    await storage.createPlacementAction(action('a1'), [step('a1', 0), step('a1', 1)]);
+    const auto = { jobsBefore: null, sendingAt: 10, requireAuto: true };
+    await storage.savePlacementMode({ connectionId: 'conn-a', mode: 'auto', updatedAt: 1 });
+
+    const first = await storage.claimPlacementStep('a1', 0, auto);
+    expect(first).toMatchObject({ state: 'sending', sendingAt: 10 });
+    expect(first).not.toHaveProperty('requireAuto');
+    await storage.savePlacementMode({ connectionId: 'conn-a', mode: 'approve', updatedAt: 2 });
+
+    expect(await storage.claimPlacementStep('a1', 1, auto)).toBeNull();
+    expect(
+      await storage.claimPlacementStep('a1', 1, { jobsBefore: null, sendingAt: 11 }),
+    ).toMatchObject({ state: 'sending', sendingAt: 11 });
+  });
+
   it('updates a claimed step only while it holds the claim it was read with', async () => {
     await storage.createPlacementAction(action('a1'), [step('a1', 0)]);
     const first = await storage.claimPlacementStep('a1', 0, { jobsBefore: null, sendingAt: 10 });
@@ -928,6 +1281,42 @@ describe.each([
     const page = await storage.listPlacementActions('conn-a', { verifiedFrom: 400 });
 
     expect(page.items.map((each) => each.id)).toEqual(['old']);
+  });
+
+  it('lists the actions that ended since a time, whenever they were created', async () => {
+    await storage.createPlacementAction(
+      action('old', { state: 'succeeded', createdAt: 100, endedAt: 500 }),
+      [],
+    );
+    await storage.createPlacementAction(
+      action('early', { state: 'expired', createdAt: 300, endedAt: 350 }),
+      [],
+    );
+    await storage.createPlacementAction(
+      action('edge', { state: 'rolled_back', createdAt: 350, endedAt: 400 }),
+      [],
+    );
+    await storage.createPlacementAction(action('open', { createdAt: 450 }), []);
+
+    const page = await storage.listPlacementActions('conn-a', { endedFrom: 400 });
+
+    expect(page.items.map((each) => each.id)).toEqual(['edge', 'old']);
+  });
+
+  it('lists the actions still open or ended since a time, whenever they were created', async () => {
+    await storage.createPlacementAction(
+      action('old', { state: 'succeeded', createdAt: 100, endedAt: 500 }),
+      [],
+    );
+    await storage.createPlacementAction(
+      action('ended', { state: 'failed', createdAt: 300, endedAt: 350 }),
+      [],
+    );
+    await storage.createPlacementAction(action('open', { state: 'approved', createdAt: 200 }), []);
+
+    const page = await storage.listPlacementActions('conn-a', { openOrEndedFrom: 400 });
+
+    expect(page.items.map((each) => each.id)).toEqual(['open', 'old']);
   });
 
   it('lists only the actions that started when asked to', async () => {
@@ -1074,7 +1463,11 @@ describe.each([
     await storage.updatePlacementStep('a1', 0, ['planned'], { state: 'sending', sendingAt: 1 });
 
     expect(read).not.toHaveBeenCalled();
-    expect(statements().filter((sql) => /^\s*SELECT\b/i.test(sql))).toEqual([]);
+    expect(
+      statements().filter(
+        (sql) => /^\s*SELECT\b/i.test(sql) && !sql.includes('pg_advisory_xact_lock'),
+      ),
+    ).toEqual([]);
     expect(statements().some((sql) => sql.includes('RETURNING'))).toBe(_name !== 'memory');
   });
 

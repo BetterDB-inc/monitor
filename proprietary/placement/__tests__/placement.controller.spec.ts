@@ -23,7 +23,7 @@ jest.mock('@proprietary/licenses', () => ({
     }
   },
   RequiresFeature: () => () => undefined,
-  Feature: { ANOMALY_DETECTION: 'anomaly-detection' },
+  Feature: { ANOMALY_DETECTION: 'anomaly-detection', PLACEMENT_AUTO: 'placementAuto' },
 }));
 
 const status = { connectionId: 'seed', mode: 'recommend' };
@@ -33,6 +33,7 @@ function placement() {
     getStatus: jest.fn().mockResolvedValue(status),
     setMode: jest.fn().mockResolvedValue(status),
     setSettings: jest.fn().mockResolvedValue(status),
+    licenseTier: jest.fn().mockReturnValue('pro'),
   };
 }
 
@@ -48,7 +49,67 @@ describe('PlacementController', () => {
     const service = placement();
     const controller = new PlacementController(service as unknown as PlacementService);
     await expect(controller.setMode('c1', { mode: 'recommend' })).resolves.toBe(status);
-    expect(service.setMode).toHaveBeenCalledWith('c1', 'recommend');
+    expect(service.setMode).toHaveBeenCalledWith('c1', 'recommend', undefined, undefined);
+  });
+
+  it('passes the signed-in admin and the typed name to setMode', async () => {
+    const service = placement();
+    const controller = new PlacementController(service as unknown as PlacementService, {
+      enabled: true,
+    } as never);
+    const admin = {
+      userId: 'u1',
+      email: 'u1@x',
+      role: 'admin' as const,
+      isOwner: false,
+      via: 'session' as const,
+      tokenId: null,
+    };
+
+    await controller.setMode('c1', { mode: 'auto', confirmName: 'prod' }, {
+      actor: admin,
+      ip: '10.1.1.1',
+    });
+
+    expect(service.setMode).toHaveBeenCalledWith(
+      'c1',
+      'auto',
+      { userId: 'u1', email: 'u1@x', via: 'session', tokenId: null },
+      'prod',
+    );
+  });
+
+  it('answers 402 with the entitlement error when Auto needs Enterprise', async () => {
+    const service = placement();
+    service.setMode.mockRejectedValue(
+      new PlacementModeError('Auto needs an Enterprise licence.', 'tier'),
+    );
+    const controller = new PlacementController(service as unknown as PlacementService);
+    await expect(controller.setMode('c1', { mode: 'auto', confirmName: 'c1' })).rejects.toMatchObject({
+      status: 402,
+      response: {
+        statusCode: 402,
+        message: 'This feature requires an Enterprise license',
+        feature: 'placementAuto',
+        currentTier: 'pro',
+        requiredTier: 'Enterprise',
+        upgradeUrl: 'https://betterdb.com/pricing',
+      },
+    });
+  });
+
+  it('shows who opted into Auto without the email to a member', async () => {
+    const service = placement();
+    const optIn = { userId: 'u1', email: 'u1@x', at: 1, policyVersion: 2, host: 'h', port: 1 };
+    service.getStatus.mockResolvedValue({ ...status, autoOptIn: optIn });
+    const controller = new PlacementController(service as unknown as PlacementService);
+    const member = { actor: { role: 'member' } } as never;
+    const admin = { actor: { role: 'admin' } } as never;
+
+    await expect(controller.getStatus('c1', member)).resolves.toMatchObject({
+      autoOptIn: { ...optIn, email: null },
+    });
+    await expect(controller.getStatus('c1', admin)).resolves.toMatchObject({ autoOptIn: optIn });
   });
 
   it.each([[{}], [{ mode: 'turbo' }], [null], ['recommend']])('rejects the body %j', async (body) => {
@@ -62,6 +123,18 @@ describe('PlacementController', () => {
     const controller = new PlacementController(service as unknown as PlacementService);
     await expect(controller.setMode('c1', { mode: 'recommend' })).rejects.toMatchObject({
       response: { message: 'Slot placement needs cluster mode.', blockedBy: 'not_cluster' },
+    });
+  });
+
+  it('answers 409 when the policy changed while Auto was being turned on', async () => {
+    const service = placement();
+    service.setMode.mockRejectedValue(new PlacementPolicyConflictError());
+    const controller = new PlacementController(service as unknown as PlacementService);
+    await expect(
+      controller.setMode('c1', { mode: 'auto', confirmName: 'c1' }),
+    ).rejects.toMatchObject({
+      status: 409,
+      response: { reason: 'version_conflict' },
     });
   });
 });
@@ -195,7 +268,12 @@ describe('PlacementController roles', () => {
     expect(read.statusCode).toBe(200);
     signedIn = actor('admin');
     expect((await putMode()).statusCode).toBe(200);
-    expect(service.setMode).toHaveBeenCalledWith('c1', 'observe');
+    expect(service.setMode).toHaveBeenCalledWith(
+      'c1',
+      'observe',
+      { userId: 'admin', email: 'admin@x', via: 'session', tokenId: null },
+      undefined,
+    );
   });
 
   it('refuses a member approving, pausing or rolling back and lets an admin', async () => {
@@ -438,6 +516,33 @@ describe('PlacementController actions', () => {
     const request = expect.objectContaining({ ip: '10.1.1.1', source: 'ui' });
     expect(service.pause).toHaveBeenCalledWith('c1', request);
     expect(service.resume).toHaveBeenCalledWith('c1', request);
+  });
+
+  it('shows the opt-in email only to an admin on the policy, pause and resume answers', async () => {
+    const optIn = { userId: 'u1', email: 'u1@x', at: 1, policyVersion: 2, host: 'h', port: 1 };
+    const service = actions();
+    const saved = { ...status, autoOptIn: optIn, exclusionsExpanded: false, exclusionsExpandProblem: null };
+    service.setSettings.mockResolvedValue(saved);
+    service.pause.mockResolvedValue({ ...status, autoOptIn: optIn });
+    service.resume.mockResolvedValue({ ...status, autoOptIn: optIn });
+    const controller = controllerOf(service);
+    const member = req({ ...admin, role: 'member' });
+    const body = { policy: DEFAULT_PLACEMENT_SETTINGS, version: 3 };
+
+    await expect(controller.setPolicy('c1', body, member)).resolves.toEqual({
+      ...saved,
+      autoOptIn: { ...optIn, email: null },
+    });
+    await expect(controller.pause('c1', member)).resolves.toMatchObject({
+      autoOptIn: { ...optIn, email: null },
+    });
+    await expect(controller.resume('c1', member)).resolves.toMatchObject({
+      autoOptIn: { ...optIn, email: null },
+    });
+    await expect(controller.setPolicy('c1', body, req())).resolves.toMatchObject({
+      autoOptIn: optIn,
+    });
+    await expect(controller.pause('c1', req())).resolves.toMatchObject({ autoOptIn: optIn });
   });
 
   it('lists the actions by the query it was given', async () => {

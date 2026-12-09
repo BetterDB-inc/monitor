@@ -40,6 +40,7 @@ export function placementBalance(
       baselineRatio: owns ? hotShardRatio(shard.baselineCpuUsecPerSecond, baselineMedian) : null,
       trigger: trigger?.state ?? 'short_history',
       warmUntil: trigger?.warmUntil ?? null,
+      autoWarmUntil: trigger?.autoWarmUntil ?? null,
     };
   });
   shards.sort((a, b) => (b.ratio ?? -1) - (a.ratio ?? -1));

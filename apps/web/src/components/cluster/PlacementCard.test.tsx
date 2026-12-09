@@ -28,9 +28,18 @@ vi.mock('../../hooks/useLicense', () => ({
 }));
 vi.mock('./PlacementActions', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./PlacementActions')>()),
-  PlacementActions: ({ pausedAt, mode }: { pausedAt: number | null; mode: string }) => (
+  PlacementActions: ({
+    pausedAt,
+    mode,
+    storedMode,
+  }: {
+    pausedAt: number | null;
+    mode: string;
+    storedMode?: string;
+  }) => (
     <p>
-      Open slot moves{mode === 'approve' ? ' to approve' : ''}, paused at {pausedAt ?? 'none'}
+      Open slot moves{mode === 'approve' ? ' to approve' : ''}, paused at {pausedAt ?? 'none'}, set to{' '}
+      {storedMode ?? 'unknown'}
     </p>
   ),
 }));
@@ -44,6 +53,7 @@ vi.mock('../anomalies/RebalanceSuggestion', () => ({
 
 import { ApiError } from '../../api/client';
 import { PlacementCard } from './PlacementCard';
+import { clockTime } from '../anomalies/anomaly-display';
 
 const ALL_MODES: PlacementMode[] = ['observe', 'recommend', 'approve', 'auto'];
 
@@ -57,6 +67,7 @@ const RUN_BLOCKERS: PlacementSupportReason[] = [
   'server_version',
   'copy_only',
   'command_unavailable',
+  'module_unsupported',
   'acl',
   'flag_off',
   'memory_storage',
@@ -67,7 +78,7 @@ function support(issues: PlacementSupportIssue[]): PlacementStatus['support'] {
     observe: [],
     recommend: RUN_BLOCKERS.slice(0, 5),
     approve: RUN_BLOCKERS,
-    auto: [...RUN_BLOCKERS, 'no_sign_in'],
+    auto: [...RUN_BLOCKERS, 'no_sign_in', 'tier', 'auto_flag_off'],
   };
   const modes = Object.fromEntries(
     ALL_MODES.map((mode) => {
@@ -105,6 +116,7 @@ function balance(overrides: Partial<PlacementBalance> = {}): PlacementBalance {
         baselineRatio: 1.5,
         trigger: 'over',
         warmUntil: null,
+        autoWarmUntil: null,
       },
       {
         shardId: 'b2',
@@ -120,6 +132,7 @@ function balance(overrides: Partial<PlacementBalance> = {}): PlacementBalance {
         baselineRatio: 1,
         trigger: 'short_history',
         warmUntil: new Date(2026, 10, 26, 14, 30).getTime(),
+        autoWarmUntil: new Date(2026, 10, 26, 14, 30).getTime(),
       },
       {
         shardId: 'c3',
@@ -135,6 +148,7 @@ function balance(overrides: Partial<PlacementBalance> = {}): PlacementBalance {
         baselineRatio: null,
         trigger: 'short_history',
         warmUntil: null,
+        autoWarmUntil: null,
       },
     ],
     ...overrides,
@@ -144,6 +158,7 @@ function balance(overrides: Partial<PlacementBalance> = {}): PlacementBalance {
 function status(overrides: Partial<PlacementStatus> = {}): PlacementStatus {
   return {
     connectionId: 'conn-1',
+    connectionName: 'prod east',
     mode: 'recommend',
     effectiveMode: 'recommend',
     selectableModes: ['observe', 'recommend'],
@@ -153,6 +168,8 @@ function status(overrides: Partial<PlacementStatus> = {}): PlacementStatus {
     policyVersion: 3,
     policyInvalid: null,
     pausedAt: null,
+    autoOptIn: null,
+    autoDrop: null,
     recommendations: [],
     ...overrides,
   };
@@ -198,7 +215,183 @@ describe('PlacementCard', () => {
     expect(modeButton(region, 'Observe')).toBeEnabled();
     expect(modeButton(region, 'Approve')).toBeDisabled();
     expect(modeButton(region, 'Auto')).toBeDisabled();
-    expect(region).toHaveTextContent('Auto comes in a later release.');
+    expect(region).not.toHaveTextContent('later release');
+  });
+
+  describe('Auto', () => {
+    const autoReady = (overrides: Partial<PlacementStatus> = {}) =>
+      status({
+        support: support([]),
+        selectableModes: ['observe', 'recommend', 'approve', 'auto'],
+        ...overrides,
+      });
+
+    it("opens the Auto dialog with the policy rules and Auto's budgets", async () => {
+      await show(autoReady());
+
+      fireEvent.click(modeButton(await card(), 'Auto'));
+
+      const dialog = await screen.findByRole('dialog', { name: 'Turn on Auto' });
+      const rules = within(dialog).getByRole('list', { name: 'Auto rules' });
+      expect(rules).toHaveTextContent('At most 2 moves an hour.');
+      expect(rules).toHaveTextContent('At most 1.00 GB moved an hour.');
+      expect(rules).toHaveTextContent('Runs at any time: no maintenance windows set.');
+      expect(setMode).not.toHaveBeenCalled();
+    });
+
+    it('says Auto runs slot moves without approval under the rules it lists', async () => {
+      await show(autoReady());
+
+      fireEvent.click(modeButton(await card(), 'Auto'));
+
+      const dialog = await screen.findByRole('dialog', { name: 'Turn on Auto' });
+      expect(dialog).toHaveTextContent(
+        'Auto runs slot moves without approval when every rule below allows it.',
+      );
+      expect(dialog).not.toHaveTextContent('In this release');
+    });
+
+    it('describes the stored Auto mode by what it does', async () => {
+      await show(autoReady({ mode: 'auto', effectiveMode: 'auto' }));
+
+      expect(await card()).toHaveTextContent(
+        'Runs moves without approval when every policy rule allows it.',
+      );
+    });
+
+    it('enables Turn on Auto only when the typed name matches the connection', async () => {
+      setMode.mockResolvedValue(autoReady({ mode: 'auto', effectiveMode: 'auto' }));
+      await show(autoReady());
+      fireEvent.click(modeButton(await card(), 'Auto'));
+      const dialog = await screen.findByRole('dialog', { name: 'Turn on Auto' });
+      const name = within(dialog).getByLabelText('Type prod east to confirm');
+      const turnOn = within(dialog).getByRole('button', { name: 'Turn on Auto' });
+
+      expect(turnOn).toBeDisabled();
+      fireEvent.change(name, { target: { value: 'Prod east' } });
+      expect(turnOn).toBeDisabled();
+      fireEvent.change(name, { target: { value: 'prod east' } });
+      expect(turnOn).toBeEnabled();
+      fireEvent.click(turnOn);
+
+      await waitFor(() => expect(setMode).toHaveBeenCalledWith('conn-1', 'auto', 'prod east'));
+    });
+
+    it('shows who turned on Auto and when', async () => {
+      const at = new Date(2026, 11, 3, 9, 5).getTime();
+      await show(
+        autoReady({
+          mode: 'auto',
+          effectiveMode: 'auto',
+          autoOptIn: { userId: 'u1', email: 'u1@x', at, policyVersion: 3, host: 'h', port: 1 },
+        }),
+      );
+
+      expect(await card()).toHaveTextContent(`Auto turned on by u1@x at ${clockTime(at)}.`);
+    });
+
+    it('names no one to a member, who sees no email', async () => {
+      await show(
+        autoReady({
+          mode: 'auto',
+          effectiveMode: 'auto',
+          autoOptIn: { userId: 'u1', email: null, at: 1, policyVersion: 3, host: 'h', port: 1 },
+        }),
+      );
+
+      expect(await card()).toHaveTextContent('Auto turned on by an admin at');
+    });
+
+    it('says plans are still proposed for an approval while Auto is set but runs as Approve', async () => {
+      const tier = { reason: 'tier' as const, detail: 'Auto needs an Enterprise licence.' };
+      await show(
+        status({
+          mode: 'auto',
+          effectiveMode: 'approve',
+          support: support([tier]),
+        }),
+      );
+
+      expect(await card()).toHaveTextContent(
+        'Auto is set, but this cluster runs as Approve: Auto needs an Enterprise licence. Until Auto can run, slot moves are proposed here and each one needs an approval.',
+      );
+    });
+
+    it('lists the proposals to approve while Auto is set but runs as Approve', async () => {
+      const tier = { reason: 'tier' as const, detail: 'Auto needs an Enterprise licence.' };
+      await show(status({ mode: 'auto', effectiveMode: 'approve', support: support([tier]) }));
+
+      expect(await card()).toHaveTextContent('Open slot moves to approve, paused at none, set to auto');
+    });
+
+    it('shows why Auto dropped to Approve', async () => {
+      const at = new Date(2026, 11, 3, 9, 5).getTime();
+      await show(
+        autoReady({
+          mode: 'approve',
+          effectiveMode: 'approve',
+          autoDrop: { reason: 'unsupported', detail: 'Auto is no longer supported: Memory.', at },
+        }),
+      );
+
+      expect(await card()).toHaveTextContent(
+        `Auto dropped to Approve at ${clockTime(at)}: Auto is no longer supported: Memory.`,
+      );
+    });
+
+    it('still says why Auto cannot be picked after it dropped', async () => {
+      const at = new Date(2026, 11, 3, 9, 5).getTime();
+      await show(
+        status({
+          mode: 'approve',
+          effectiveMode: 'approve',
+          autoDrop: { reason: 'circuit_breaker', detail: '2 slot moves made things worse.', at },
+          support: support([{ reason: 'tier', detail: 'Auto needs an Enterprise licence.' }]),
+          selectableModes: ['observe', 'recommend', 'approve'],
+        }),
+      );
+
+      const region = await card();
+      expect(region).toHaveTextContent(
+        `Auto dropped to Approve at ${clockTime(at)}: 2 slot moves made things worse.`,
+      );
+      expect(region).toHaveTextContent('Auto is unavailable: Auto needs an Enterprise licence.');
+    });
+
+    it('keeps the Auto-only reasons out of the list of what limits placement', async () => {
+      await show(
+        status({
+          support: support([
+            { reason: 'tier', detail: 'Auto needs an Enterprise licence.' },
+            {
+              reason: 'auto_flag_off',
+              detail: 'Auto is off on this install (BETTERDB_PLACEMENT_AUTO).',
+            },
+          ]),
+          selectableModes: ['observe', 'recommend', 'approve'],
+        }),
+      );
+
+      await card();
+      expect(screen.queryByRole('list', { name: 'What limits placement' })).not.toBeInTheDocument();
+    });
+
+    it.each([
+      ['tier', 'Auto needs an Enterprise licence.'],
+      ['auto_flag_off', 'Auto is off on this install (BETTERDB_PLACEMENT_AUTO).'],
+      ['no_sign_in', 'Auto needs a signed-in admin; this install runs without sign-in.'],
+    ] as const)('explains why Auto is unavailable: %s', async (reason, detail) => {
+      await show(
+        status({
+          support: support([{ reason, detail }]),
+          selectableModes: ['observe', 'recommend', 'approve'],
+        }),
+      );
+
+      const region = await card();
+      expect(modeButton(region, 'Auto')).toBeDisabled();
+      expect(region).toHaveTextContent(`Auto is unavailable: ${detail}`);
+    });
   });
 
   it('offers Approve when the cluster can run it', async () => {
@@ -423,6 +616,22 @@ describe('PlacementCard', () => {
     expect(reasons).toEqual([FLAG_OFF.detail, memory.detail]);
   });
 
+  it('lists a loaded module that cannot migrate slots as what stops Approve', async () => {
+    const modules: PlacementSupportIssue = {
+      reason: 'module_unsupported',
+      detail:
+        'CLUSTER MIGRATESLOTS refuses while a module that does not declare atomic slot migration support is loaded: 10.0.0.1:6379 loads ldap.',
+    };
+    await show(status({ support: support([modules]) }));
+
+    const region = await card();
+    expect(within(region).getByText('Supports up to Recommend')).toBeInTheDocument();
+    const reasons = within(within(region).getByRole('list', { name: 'What limits placement' }))
+      .getAllByRole('listitem')
+      .map((item) => item.textContent);
+    expect(reasons).toEqual([modules.detail]);
+  });
+
   it('says when the stored mode cannot run and what runs instead', async () => {
     const slotStats: PlacementSupportIssue = {
       reason: 'slot_stats_off',
@@ -485,6 +694,42 @@ describe('PlacementCard', () => {
       expect(rows[1]).toHaveTextContent(`Warming up until ${time}`);
       expect(rows[1]).not.toHaveTextContent(day);
       expect(rows[2]).not.toHaveTextContent('Sustained');
+    });
+
+    it('shows in Auto when a shard Approve already trusts ends its Auto warm-up', async () => {
+      vi.useFakeTimers({ toFake: ['Date'], now: new Date(2026, 10, 26, 9, 0) });
+      const shards = balance().shards.map((shard) =>
+        shard.shardId === 'a1' ? { ...shard, autoWarmUntil: warmEnd.getTime() } : shard,
+      );
+      await show(status({ mode: 'auto', effectiveMode: 'auto', balance: balance({ shards }) }));
+
+      const bars = within(await card()).getByRole('list', { name: 'Load against the median' });
+      const rows = within(bars).getAllByRole('listitem');
+      expect(rows[0]).toHaveTextContent('Sustained 3x the median');
+      expect(rows[0]).toHaveTextContent(`Auto warming up until ${time}`);
+      expect(rows[1]).not.toHaveTextContent('Auto warming up');
+    });
+
+    it('does not show the Auto warm-up outside Auto', async () => {
+      vi.useFakeTimers({ toFake: ['Date'], now: new Date(2026, 10, 26, 9, 0) });
+      const shards = balance().shards.map((shard) =>
+        shard.shardId === 'a1' ? { ...shard, autoWarmUntil: warmEnd.getTime() } : shard,
+      );
+      await show(status({ mode: 'approve', balance: balance({ shards }) }));
+
+      const bars = within(await card()).getByRole('list', { name: 'Load against the median' });
+      expect(within(bars).getAllByRole('listitem')[0]).not.toHaveTextContent('Auto warming up');
+    });
+
+    it('does not show the Auto warm-up while a cluster stored in Auto runs as Approve', async () => {
+      vi.useFakeTimers({ toFake: ['Date'], now: new Date(2026, 10, 26, 9, 0) });
+      const shards = balance().shards.map((shard) =>
+        shard.shardId === 'a1' ? { ...shard, autoWarmUntil: warmEnd.getTime() } : shard,
+      );
+      await show(status({ mode: 'auto', effectiveMode: 'approve', balance: balance({ shards }) }));
+
+      const bars = within(await card()).getByRole('list', { name: 'Load against the median' });
+      expect(within(bars).getAllByRole('listitem')[0]).not.toHaveTextContent('Auto warming up');
     });
 
     it('names the day when a warm-up ends on another day', async () => {
@@ -580,6 +825,35 @@ describe('PlacementCard', () => {
       'The slots or the nodes changed since this suggestion was made. A new one follows.',
     );
     expect(outdated).not.toHaveTextContent('Would run now.');
+  });
+
+  it('says why Auto holds a plan the gate lets through, in place of Would run now', async () => {
+    await show(
+      status({
+        mode: 'auto',
+        effectiveMode: 'auto',
+        recommendations: [
+          {
+            sourceShardId: 'a1',
+            targetShardIds: ['b2'],
+            gate: { allowed: true, blockers: [], warnings: [] },
+            execution: { available: true },
+            autoHold: {
+              reason: 'busy',
+              detail: 'Auto starts nothing while another action of the cluster is open.',
+              until: null,
+              at: 1,
+            },
+          },
+        ],
+      }),
+    );
+
+    const moves = within(await card()).getByRole('list', { name: 'Suggested slot moves' });
+    expect(moves).toHaveTextContent(
+      'Auto holds this plan: Auto starts nothing while another action of the cluster is open.',
+    );
+    expect(moves).not.toHaveTextContent('Would run now.');
   });
 
   it('names a running slot migration once when the run and the gate both wait for it', async () => {

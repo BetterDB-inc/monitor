@@ -10,10 +10,12 @@ import { type LoadModel, TOTAL_SLOTS, slotCpu, slotKeys } from './model';
 import {
   type ConfirmedMove,
   type MemoryAdapter,
+  type NodeSlotStats,
   type PlacementFactsPort,
   type PlacementNodeRead,
   type PlacementRunner,
   type RebalancePlan,
+  type RebalanceVerdict,
   type RunReport,
   type SlotMoveCall,
   type SlotMoveNode,
@@ -159,6 +161,28 @@ export class EmulatedCluster {
     return keys * BYTES_PER_KEY;
   }
 
+  slotStatsAt(seconds: number): NodeSlotStats[] {
+    const byOwner = new Map<string, NodeSlotStats['stats']>(
+      this.nodes.map((node) => [node.id, {}]),
+    );
+    const bytes = Math.round(this.model.baseBytesPerSlot * seconds);
+    for (let slot = 0; slot < TOTAL_SLOTS; slot++) {
+      const stats = byOwner.get(this.owner[slot]);
+      if (!stats) continue;
+      stats[slot] = {
+        key_count: slotKeys(this.model, slot),
+        cpu_usec: Math.round(this.slotRate[slot] * seconds),
+        network_bytes_in: bytes,
+        network_bytes_out: bytes,
+      };
+    }
+    return this.nodes.map((node) => ({
+      nodeId: node.id,
+      address: node.address,
+      stats: byOwner.get(node.id) ?? {},
+    }));
+  }
+
   owns(nodeId: string, ranges: ReadonlyArray<readonly [number, number]>): boolean {
     return ranges.every(([start, end]) => {
       for (let slot = start; slot <= end; slot++) if (this.owner[slot] !== nodeId) return false;
@@ -290,6 +314,7 @@ export class PlacementWorld {
   readonly sent: SentCommand[] = [];
   readonly runners: PlacementRunner[] = [];
   store: MemoryAdapter | null = null;
+  paused = false;
 
   constructor(
     readonly cluster: EmulatedCluster,
@@ -358,7 +383,7 @@ export class PlacementWorld {
       'seed',
       {
         budget: await runner.budgetOf('seed', this.now),
-        paused: false,
+        paused: this.paused,
         supported: true,
         sourceShardId,
         targetShardIds,
@@ -377,6 +402,11 @@ export class PlacementWorld {
 
   async planFor(runner: PlacementRunner, sourceShardId: string): Promise<RebalancePlan | null> {
     const { jobsUsed } = await runner.budgetOf('seed', this.now);
+    const verdict = this.verdictFor(sourceShardId, jobsUsed);
+    return verdict?.kind === 'plan' ? verdict : null;
+  }
+
+  verdictFor(sourceShardId: string, jobsUsed = 0): RebalanceVerdict | null {
     const { sample, tracker, hotShardIds } = this.simulation;
     const [verdict] = planRebalances(
       [{ hotShardId: sourceShardId, slots: tracker.slotsOf(sourceShardId) }],
@@ -384,7 +414,7 @@ export class PlacementWorld {
       [],
       rebalancePolicyOf(this.settings, jobsUsed),
     );
-    return verdict?.kind === 'plan' ? verdict : null;
+    return verdict ?? null;
   }
 }
 

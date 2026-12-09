@@ -203,6 +203,44 @@ describe('PlacementRunnerService', () => {
     expect(await inside.loopDelayMs('guard')).toBe(0);
   });
 
+  it('starts the guard without a lag from before it started', async () => {
+    jest.useFakeTimers();
+    const storage = new MemoryAdapter();
+    await storage.initialize();
+    const anomaly = { setSlotMoveFollower: jest.fn(), keepPingClients: jest.fn() };
+    const runner = new PlacementRunnerService(storage, anomaly as never, {} as never);
+    jest.spyOn(runner, 'recover').mockResolvedValue(undefined);
+    jest.spyOn(runner, 'tick').mockResolvedValue(undefined);
+    jest.spyOn(runner, 'propose').mockResolvedValue(undefined);
+    jest.spyOn(runner, 'guard').mockResolvedValue(undefined);
+    const inside = runner as unknown as {
+      loopDelay: { max: number; reset: () => void; enable: () => void; disable: () => void };
+      loopDelayMs: (reader: string) => number | Promise<number>;
+      onGuarded: (each: boolean) => void;
+    };
+    inside.loopDelay = {
+      max: 0,
+      reset: () => (inside.loopDelay.max = 0),
+      enable: () => undefined,
+      disable: () => undefined,
+    };
+    await runner.onModuleInit();
+    const read = (reader: string) => {
+      const lag = inside.loopDelayMs(reader);
+      jest.advanceTimersByTime(1);
+      return lag;
+    };
+
+    inside.loopDelay.max = 170e6;
+    await read('verify');
+    inside.loopDelay.max = 120e6;
+    inside.onGuarded(true);
+
+    expect(await read('guard')).toBe(0);
+    expect(await read('verify')).toBe(100);
+    await runner.onModuleDestroy();
+  });
+
   it('runs the loop-delay histogram while a move is verified, without the guard', async () => {
     jest.useFakeTimers();
     const storage = new MemoryAdapter();

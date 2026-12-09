@@ -24,7 +24,10 @@ export class WebhookAnomalyIntegrationService implements AnomalyWebhookSink {
   /**
    * Dispatch webhook for an anomaly event
    */
-  async dispatchAnomalyWebhook(anomaly: StoredAnomalyEvent): Promise<void> {
+  async dispatchAnomalyWebhook(
+    anomaly: StoredAnomalyEvent,
+    alsoScopedTo: readonly string[] = [],
+  ): Promise<void> {
     try {
       const data = {
         anomalyId: anomaly.id,
@@ -47,8 +50,14 @@ export class WebhookAnomalyIntegrationService implements AnomalyWebhookSink {
         ...this.nodeLink(anomaly.node, anomaly.connectionId),
       };
 
-      // Always dispatch the generic anomaly.detected event
-      await this.webhookProService.dispatchAnomalyDetected(data);
+      // Always dispatch the generic anomaly.detected event. A slow receiver of
+      // one delivery must not hold back the copies, so they go out together.
+      await Promise.all([
+        this.webhookProService.dispatchAnomalyDetected(data),
+        alsoScopedTo.length > 0
+          ? this.webhookProService.dispatchAnomalyDetectedCopies(data, alsoScopedTo)
+          : undefined,
+      ]);
 
       // Dispatch specific spike events for connection and latency metrics
       if (anomaly.metricType === 'connections' && anomaly.anomalyType === 'spike') {

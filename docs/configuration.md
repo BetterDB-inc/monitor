@@ -263,7 +263,9 @@ The Valkey/Redis client connects to `127.0.0.1:<local-forwarded-port>` through t
 | `ANOMALY_TOPOLOGY_DIVERGENCE_RANDOM_NODES` | No | `3` | Nodes asked among those without a zone, and the smallest sample |
 | `ANOMALY_TOPOLOGY_DIVERGENCE_MIN_POLLS` | No | `3` | Rounds in a row a disagreement must hold before it is raised, and rounds of agreement before it is closed |
 | `ANOMALY_TOPOLOGY_DIVERGENCE_INTERVAL_MS` | No | `5000` | Time between rounds (milliseconds), never shorter than the poll interval. A round runs on the poll nearest to it |
-| `BETTERDB_SLOT_MIGRATION` | No | `false` | Let admins run a suggested slot rebalance on Valkey 9.0+ clusters from the Anomalies page ([Running a plan](anomaly-detection.md#running-a-plan)). A warning is logged at startup when it is `true` |
+| `BETTERDB_SLOT_MIGRATION` | No | `false` | Let admins run a suggested slot rebalance on Valkey 9.0+ clusters from the Anomalies page ([Running a plan](anomaly-detection.md#running-a-plan)), and approve cancelling a stuck slot migration on the [Actions page](actions.md). A warning is logged at startup when it is `true` |
+| `BETTERDB_PLACEMENT_AUTO` | No | `false` | Let admins turn on the Auto [placement mode](anomaly-detection.md#placement-modes) for a cluster on an Enterprise licence. While it is not `true`, Auto is blocked with `auto_flag_off` |
+| `BETTERDB_CONFIG_ACTIONS` | No | `false` | Let admins approve config changes on the [Actions page](actions.md). Without it the **Apply a recommended config change** kind stops at Recommend. It also needs durable storage and sign-in |
 
 ### Monitor Health Gate
 
@@ -276,6 +278,14 @@ These thresholds decide when anomaly-triggered and scheduled MONITOR captures ar
 | `MONITOR_RECENT_FAILOVER_WINDOW_MS` | No       | `120000`   | Skip when a replication role change occurred within this window (milliseconds)                                                                         |
 | `MONITOR_REPLICATION_LAG_BYTES`     | No       | `10485760` | Skip when the furthest-behind replica's acked offset is at least this many bytes from the primary offset                                               |
 | `MONITOR_REPLICA_IO_STALE_SEC`      | No       | `30`       | Skip when `master_last_io_seconds_ago` on a replica, or a replica's `lag` on a primary, is greater than this; keep it above `repl-ping-replica-period` |
+
+### Monitor Capture Limits
+
+| Variable                               | Required | Default                                                    | Description                                                                                                                                                                                                                                                                                                                                                                                                      |
+| -------------------------------------- | -------- | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `MONITOR_CAPTURE_RECONCILE_ON_STARTUP` | No       | `true` on `sqlite`/`memory`, `false` on `postgres`/`turso` | On startup, mark every capture session still `running` that this process does not own as `failed` (`api_restart`). Off by default on storage several API instances can share, because one instance cannot tell a peer's live capture from an orphan; the periodic sweep still fails rows older than the maximum capture duration plus two minutes. Set `true` only when a single API instance uses the database. |
+| `MONITOR_MAX_BYTE_CAP`                 | No       | `524288000`                                                | Largest `byteCap` a capture request may ask for (500 MB). Larger values are rejected with `400`.                                                                                                                                                                                                                                                                                                                 |
+| `MONITOR_MAX_LINE_CAP`                 | No       | `50000000`                                                 | Largest `lineCap` a capture request may ask for. Larger values are rejected with `400`.                                                                                                                                                                                                                                                                                                                          |
 
 ### Prometheus Metrics
 

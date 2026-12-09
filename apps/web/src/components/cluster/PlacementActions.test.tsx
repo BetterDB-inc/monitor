@@ -183,6 +183,7 @@ async function show(
   finished: PlacementAction[] = [],
   settings: PlacementSettings = action().settingsSnapshot,
   mode: PlacementMode = 'approve',
+  storedMode?: PlacementMode,
 ) {
   api.listActions.mockImplementation(async (_id: string, params: PlacementActionListParams) => ({
     items: params.states?.includes('proposed') ? items : finished,
@@ -192,7 +193,13 @@ async function show(
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={client}>
-      <PlacementActions connectionId="conn-1" pausedAt={pausedAt} settings={settings} mode={mode} />
+      <PlacementActions
+        connectionId="conn-1"
+        pausedAt={pausedAt}
+        settings={settings}
+        mode={mode}
+        storedMode={storedMode}
+      />
     </QueryClientProvider>,
   );
   await act(async () => {
@@ -364,6 +371,16 @@ describe('PlacementActions', () => {
     const rules = within(dialog).getByRole('list', { name: 'Policy rules' });
     expect(rules).toHaveTextContent(
       'Waits or stops while a source or target node answers PING slower than 900 ms: abortLatencyMs is 5000 ms, but a PING times out after 900 ms.',
+    );
+  });
+
+  it('gives the 50 ms floor as the latency limit when abortLatencyMs is below it', async () => {
+    await show([action()], null, nodes, [], { ...action().settingsSnapshot, abortLatencyMs: 20 });
+
+    const dialog = await openDialog('Approve');
+    const rules = within(dialog).getByRole('list', { name: 'Policy rules' });
+    expect(rules).toHaveTextContent(
+      'Waits or stops while a source or target node answers PING slower than 50 ms: abortLatencyMs is 20 ms, but the limit is never under 50 ms.',
     );
   });
 
@@ -591,6 +608,18 @@ describe('PlacementActions', () => {
 
     await waitFor(() => expect(api.listActions).toHaveBeenCalled());
     expect(screen.queryByRole('button', { name: 'Pause slot moves' })).not.toBeInTheDocument();
+  });
+
+  it('keeps Pause for a cluster set to Approve that runs below it', async () => {
+    await show([action()], null, nodes, [], action().settingsSnapshot, 'recommend', 'approve');
+
+    expect(await screen.findByRole('button', { name: 'Pause slot moves' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument();
+  });
+
+  it('shows Pause in Auto and Resume while paused', async () => {
+    await show([], null, nodes, [], action().settingsSnapshot, 'auto');
+    expect(await screen.findByRole('button', { name: 'Pause slot moves' })).toBeInTheDocument();
   });
 
   it('shows Pause while nothing is proposed and sends it', async () => {

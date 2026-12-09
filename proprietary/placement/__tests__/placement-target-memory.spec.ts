@@ -27,7 +27,8 @@ import {
   type SlotMoveNode,
   type SlotMovePort,
 } from '../placement-runner';
-import { PLACEMENT_STEP_PAUSE_MS } from '../placement-steps';
+import { SYSTEM_APPROVER } from '../placement-actor';
+import { PLACEMENT_STEP_PAUSE_MS, stepsOf } from '../placement-steps';
 
 const NOW = Date.UTC(2026, 11, 2, 12, 0);
 const MIB = 1024 ** 2;
@@ -112,6 +113,7 @@ function facts(
     clusterStateOk: true,
     migrations: 'none',
     openEvents: [],
+    levelFirings: [],
     incidents: [],
     incidentHistoryFrom: null,
     persistence: each({ forkRunning: false }),
@@ -574,6 +576,53 @@ describe('a slot move whose targets fill up', () => {
       });
       expect(port.sends).toEqual([]);
       expect(await store.getPlacementAction('action-1')).toBeNull();
+    });
+
+    it('is held in Auto too: a launched one-step plan to a nearly full target sends nothing', async () => {
+      info.t1 = infoText(13_200, 16_600);
+      port.targets = ['t1'];
+      const autoPlan = planOf(['t1']);
+      const steps = stepsOf('action-1', autoPlan, (each) => each.keyCount * 50);
+      const action = await store.createPlacementAction(
+        {
+          id: 'action-1',
+          connectionId: 'seed-a',
+          clusterNodes: ['src', 't1'],
+          kind: 'spread',
+          state: 'approved',
+          modeAtCreation: 'auto',
+          plan: autoPlan,
+          settingsSnapshot: SETTINGS,
+          policyVersion: 1,
+          gateDecisions: [],
+          approvedBy: SYSTEM_APPROVER,
+          proposedBy: 'monitor-1',
+          loadBefore: null,
+          loadProjected: { projectedRatio: 1.2 },
+          loadMeasured: null,
+          verdict: null,
+          sourceShardId: 'src',
+          rollbackOf: null,
+          rolledBackBy: null,
+          createdAt: NOW,
+          approvedAt: NOW,
+          startedAt: null,
+          endedAt: null,
+          verifiedAt: null,
+          anomalyEventIds: [],
+          message: null,
+        },
+        steps,
+      );
+
+      await runner.launchApproved(action, steps);
+      await runner.tick();
+
+      expect(port.sends).toEqual([]);
+      expect((await lastDecision())?.result.blockers.map((each) => each.kind)).toEqual([
+        'target_memory',
+      ]);
+      expect((await stored()).action.state).toBe('approved');
     });
 
     it('stores its decision first, so a warning it was sent with is on record', async () => {

@@ -46,6 +46,12 @@ export interface PlacementNodeFacts {
 export interface PlacementIncidentsRead {
   incidents: PlacementGateIncident[];
   historyFrom: number | null;
+  // Latest opening per node and metric, including recovered ones. Absent on a
+  // read that only supplied the blocking incidents.
+  firings?: PlacementGateSignal[];
+  // Set when a capped read did not see level firings back through the day.
+  // The gate does not call a level quiet past this moment.
+  levelCoveredFrom?: number;
 }
 
 export interface PlacementFactsPort {
@@ -296,6 +302,10 @@ export function placementGateFactsOf(
       signals: withNodeIds(incident.signals, reads),
     })),
     incidentHistoryFrom: incidents?.historyFrom ?? null,
+    levelFirings: withNodeIds(incidents?.firings ?? [], reads),
+    ...(incidents?.levelCoveredFrom != null
+      ? { levelCoveredFrom: incidents.levelCoveredFrom }
+      : {}),
     persistence: nodeFacts?.persistence ?? {},
     replication: nodeFacts?.replication ?? {},
     pingP50Ms: nodeFacts?.pingP50Ms ?? {},

@@ -18,7 +18,10 @@ import {
   type PlacementActionProposedData,
   type PlacementActionCompletedData,
   type PlacementActionRolledBackData,
+  type PlacementModeChangedData,
   type ScalingReadinessLowData,
+  type ScaleRecommendationClearedWebhookData,
+  type ScaleRecommendationWebhookData,
   type ServedClusterNodeRef,
   type WebhookInstanceInfo,
 } from '@betterdb/shared';
@@ -632,6 +635,51 @@ export class WebhookEventsProService implements OnModuleInit, IWebhookEventsProS
       { ...payload, metricType: 'placement_rollback', value: data.slots },
       connectionId,
     );
+  }
+
+  async dispatchPlacementModeChanged(data: PlacementModeChangedData): Promise<void> {
+    if (!this.isEnabled()) {
+      this.logger.debug('Placement mode event skipped - requires PRO license');
+      return;
+    }
+
+    const { connectionId, ...payload } = data;
+    await this.webhookDispatcher.dispatchEvent(
+      WebhookEventType.PLACEMENT_MODE_CHANGED,
+      { ...payload, metricType: 'placement_mode' },
+      connectionId,
+    );
+  }
+
+  async dispatchScaleRecommended(data: ScaleRecommendationWebhookData): Promise<void> {
+    if (!this.isEnabled()) {
+      this.logger.debug('Scaling recommendation event skipped - requires PRO license');
+      return;
+    }
+    await this.dispatchScaleEvent(WebhookEventType.SCALE_RECOMMENDED, data);
+  }
+
+  async dispatchScaleRecommendationCleared(
+    data: ScaleRecommendationClearedWebhookData,
+  ): Promise<void> {
+    if (!this.isEnabled()) {
+      this.logger.debug('Scaling recommendation cleared event skipped - requires PRO license');
+      return;
+    }
+    await this.dispatchScaleEvent(WebhookEventType.SCALE_RECOMMENDATION_CLEARED, data);
+  }
+
+  // Filed under the cluster's seed connection, and copied to the webhooks scoped to its
+  // other connections, as cluster-wide anomaly events are.
+  private async dispatchScaleEvent(
+    event: WebhookEventType,
+    data: ScaleRecommendationWebhookData,
+  ): Promise<void> {
+    const { connectionId, alsoScopedTo, ...payload } = data;
+    await Promise.all([
+      this.webhookDispatcher.dispatchEvent(event, payload, connectionId),
+      this.webhookDispatcher.dispatchScopedCopies(event, payload, alsoScopedTo ?? []),
+    ]);
   }
 
   async dispatchReplicationDivergence(data: ReplicationDivergenceData): Promise<void> {

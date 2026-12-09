@@ -12,11 +12,23 @@ import {
   parseMembership,
   parseTlsConfig,
   parseNodeAvailabilityZones,
+  readStoredAutoOptIn,
+  readStoredPlacementMode,
+  placementAutoFieldsOf,
+  readStoredAutoDrop,
   readStoredPlacementSettings,
   PLACEMENT_OPEN_STATES,
   PLACEMENT_TERMINAL_STATES,
+  ACTION_TERMINAL_STATES,
 } from '@betterdb/shared';
 import type {
+  Action,
+  ActionIgnore,
+  ActionListParams,
+  ActionMode,
+  ActionPage,
+  ActionPatch,
+  ActionState,
   PlacementAction,
   PlacementActionListParams,
   PlacementActionPage,
@@ -47,7 +59,55 @@ import {
   holdsPlacementLocks,
   PlacementLockTaken,
 } from './placement-action-rows';
+import {
+  ACTIONS_DDL,
+  ACTION_LOCK_PREFIX_PATTERN,
+  ActionLockTaken,
+  actionColumns,
+  actionCursor,
+  actionFromRow,
+  actionRowCursor,
+  actionsFromRows,
+  ACTION_UNREADABLE_MESSAGE,
+  actionRowReadable,
+  isActionOpen,
+  unreadableActionsToEnd,
+  type UnreadableAction,
+  actionNodesToLock,
+  actionPageLimit,
+  actionPatchColumns,
+  assertActionMove,
+  assertNewAction,
+  lostActionStart,
+  openActionTaken,
+  parseActionCursor,
+  actionIgnoreFromRow,
+} from './action-rows';
+import {
+  LOAD_SAMPLE_ADDED_COLUMNS,
+  LOAD_SAMPLE_COLUMNS,
+  LOAD_SAMPLE_COMMIT_XID,
+  LOAD_SAMPLE_STORED_AT,
+  LOAD_SAMPLE_WATERMARK_SQLITE,
+  RECOMMENDATION_COLUMNS,
+  SCALE_RECOMMENDATION_ADDED_COLUMNS,
+  SCALE_RECOMMENDATION_DDL,
+  SCALE_RECOMMENDATION_INDEX_DDL,
+  evaluationFromColumn,
+  loadSampleFromRow,
+  loadSampleParams,
+  recommendationFromRow,
+  recommendationParams,
+  recommendationUpdate,
+  PRUNABLE_RECOMMENDATION,
+  scaleInCreateCooling,
+  matchesScaleRecommendationSettings,
+  scaleRecommendationTaken,
+  scaleWriteConflict,
+} from './scale-recommendation-rows';
+import { storedScaleRecommendationSettings } from '@betterdb/shared';
 import type {
+  ClusterNodeLoadSampleQuery,
   StoredScalingReadinessScore,
   ScalingReadinessScoreQuery,
   StoredKvCacheEngine,
@@ -57,16 +117,27 @@ import type {
   KvCacheSampleTotals,
   LogSource,
 } from '../../common/interfaces/storage-port.interface';
+import { foldChunkStatRows } from './capture-chunk-stats';
 import type {
+  ClusterLoadTotal,
+  ClusterNodeLoadSample,
+  ScaleEvaluation,
+  ScaleRecommendation,
+  ScaleRecommendationQuery,
+  StoredScaleRecommendationSettings,
   ReadinessBand,
   ReadinessDimension,
   ReadinessDimensionKey,
   ScalingReadinessSettings,
   PlacementPolicy,
   PlacementMode,
+  PlacementAutoDropWrite,
   PlacementModeWrite,
+  PlacementModeSaved,
   PlacementSettingsWrite,
+  PlacementPauseSaved,
   PlacementPauseWrite,
+  PlacementAutoPauseWrite,
   KvCacheEngineSample,
   KvCacheFootprintSnapshot,
   KvCacheModelFootprint,
@@ -131,6 +202,8 @@ import {
   CaptureSessionQueryOptions,
   StoredCaptureChunk,
   CaptureSessionPatch,
+  CaptureChunkStats,
+  UpdateCaptureSessionOptions,
   StoredCaptureTrigger,
   StoredScheduledCapture,
   ScheduledCaptureQueryOptions,
@@ -139,6 +212,8 @@ import {
   CaptureTriggerPatch,
   CaptureTriggerStatus,
   PlacementActionExpect,
+  PlacementCreateOptions,
+  PlacementRollbackLink,
 } from '../../common/interfaces/storage-port.interface';
 import type {
   VectorIndexSnapshot,
@@ -872,6 +947,8 @@ interface PlacementPolicyRow {
   version: number;
   updated_at: number;
   paused_at: number | null;
+  auto_opt_in?: string | null;
+  auto_drop?: string | null;
 }
 
 export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
@@ -2144,7 +2221,9 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
           policy TEXT,
           version INTEGER NOT NULL DEFAULT 0,
           updated_at INTEGER NOT NULL,
-          paused_at INTEGER
+          paused_at INTEGER,
+          auto_opt_in TEXT,
+          auto_drop TEXT
         );
       `);
       const columns = new Set(
@@ -2158,6 +2237,12 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       }
       if (!columns.has('paused_at')) {
         db.exec('ALTER TABLE placement_policies ADD COLUMN paused_at INTEGER');
+      }
+      if (!columns.has('auto_opt_in')) {
+        db.exec('ALTER TABLE placement_policies ADD COLUMN auto_opt_in TEXT');
+      }
+      if (!columns.has('auto_drop')) {
+        db.exec('ALTER TABLE placement_policies ADD COLUMN auto_drop TEXT');
       }
       if (existedBefore || !this.tableExists('connections')) return;
       this.ensureConnectionsSchema();
@@ -2274,6 +2359,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       CREATE INDEX IF NOT EXISTS idx_anomaly_events_correlation ON anomaly_events(correlation_id);
       CREATE INDEX IF NOT EXISTS idx_anomaly_events_unresolved ON anomaly_events(resolved, timestamp DESC) WHERE resolved = 0;
       CREATE INDEX IF NOT EXISTS idx_anomaly_events_connection_id ON anomaly_events(connection_id);
+      CREATE INDEX IF NOT EXISTS idx_anomaly_events_created_at ON anomaly_events(created_at);
 
       -- Bulk-Delete Audit Table (one row per execute run of the SCANDEL-style tool)
       CREATE TABLE IF NOT EXISTS bulk_delete_audits (
@@ -2920,7 +3006,36 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       ${ACTIVITY_EVENTS_INDEXES}
 
       ${PLACEMENT_ACTIONS_DDL}
+
+      ${ACTIONS_DDL}
+
+      ${SCALE_RECOMMENDATION_DDL}
+      CREATE TABLE IF NOT EXISTS cluster_node_load_commit_sequence (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        last_key INTEGER NOT NULL
+      );
+      INSERT INTO cluster_node_load_commit_sequence (id, last_key)
+      SELECT 1, (SELECT COALESCE(MAX(commit_key), 0) FROM cluster_node_load_commits)
+      WHERE NOT EXISTS (SELECT 1 FROM cluster_node_load_commit_sequence WHERE id = 1);
     `);
+
+    const scaleRecommendationCols = this.db
+      .prepare('PRAGMA table_info(scale_recommendations)')
+      .all() as { name: string }[];
+    for (const [column, type] of SCALE_RECOMMENDATION_ADDED_COLUMNS) {
+      if (!scaleRecommendationCols.some((c) => c.name === column)) {
+        this.db.exec(`ALTER TABLE scale_recommendations ADD COLUMN ${column} ${type}`);
+      }
+    }
+    this.db.exec(SCALE_RECOMMENDATION_INDEX_DDL);
+    const loadSampleCols = this.db
+      .prepare('PRAGMA table_info(cluster_node_load_samples)')
+      .all() as { name: string }[];
+    for (const [column, type] of LOAD_SAMPLE_ADDED_COLUMNS) {
+      if (!loadSampleCols.some((c) => c.name === column)) {
+        this.db.exec(`ALTER TABLE cluster_node_load_samples ADD COLUMN ${column} ${type}`);
+      }
+    }
 
     const placementStepCols = this.db.prepare('PRAGMA table_info(placement_steps)').all() as {
       name: string;
@@ -3179,8 +3294,8 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         value, baseline, std_dev, z_score, threshold,
         message, correlation_id, related_metrics, replica_addr, node_addr, node, dedupe_key, commands, event_sequence,
         kind, retry_trigger, resolved, resolved_at, duration_ms,
-        source_host, source_port, connection_id, scope_id
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        source_host, source_port, connection_id, scope_id, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         correlation_id = COALESCE(excluded.correlation_id, anomaly_events.correlation_id),
         related_metrics = COALESCE(excluded.related_metrics, anomaly_events.related_metrics),
@@ -3227,6 +3342,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       event.sourcePort || null,
       connectionId,
       event.scopeId ?? null,
+      Date.now(),
     );
   }
 
@@ -3239,8 +3355,8 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         value, baseline, std_dev, z_score, threshold,
         message, correlation_id, related_metrics, replica_addr, node_addr, node, dedupe_key, commands, event_sequence,
         kind, retry_trigger, resolved, resolved_at, duration_ms,
-        source_host, source_port, connection_id, scope_id
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        source_host, source_port, connection_id, scope_id, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         correlation_id = COALESCE(excluded.correlation_id, anomaly_events.correlation_id),
         related_metrics = COALESCE(excluded.related_metrics, anomaly_events.related_metrics),
@@ -3289,6 +3405,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
           event.sourcePort || null,
           connId,
           event.scopeId ?? null,
+          Date.now(),
         );
       }
     });
@@ -3314,6 +3431,13 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (options.endTime) {
       conditions.push('timestamp <= ?');
       params.push(options.endTime);
+    }
+    if (options.savedAfter !== undefined) {
+      // The column default, and rows written before created_at was stored
+      // explicitly, are truncated to the start of the second. A cursor inside
+      // that second still has to see a row inserted later in it.
+      conditions.push('created_at >= ?');
+      params.push(Math.floor(options.savedAfter / 1000) * 1000);
     }
     if (options.severity) {
       conditions.push('severity = ?');
@@ -4301,6 +4425,11 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     return this.webhookRepo.getWebhooksByEvent(event, connectionId);
   }
 
+  async getScopedWebhooksByEvent(event: WebhookEventType): Promise<Webhook[]> {
+    if (!this.db) throw new Error('Database not initialized');
+    return this.webhookRepo.getScopedWebhooksByEvent(event);
+  }
+
   async updateWebhook(
     id: string,
     updates: Partial<Omit<Webhook, 'id' | 'createdAt' | 'updatedAt'>>,
@@ -4937,6 +5066,356 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     return settings;
   }
 
+  async saveClusterNodeLoadSamples(samples: ClusterNodeLoadSample[]): Promise<void> {
+    if (!this.db) throw new Error('Database not initialized');
+    if (samples.length === 0) return;
+    const insert = this.db.prepare(
+      `INSERT INTO cluster_node_load_samples (${LOAD_SAMPLE_COLUMNS.join(', ')}, stored_at, commit_xid)
+       VALUES (${LOAD_SAMPLE_COLUMNS.map(() => '?').join(', ')}, ${LOAD_SAMPLE_STORED_AT.sqlite}, ${LOAD_SAMPLE_COMMIT_XID.sqlite})
+       ON CONFLICT DO NOTHING
+       RETURNING cluster_id, timestamp`,
+    );
+    const mark = this.db.prepare(
+      `INSERT INTO cluster_node_load_commits (cluster_id, commit_key, timestamp)
+       VALUES (?, ?, ?)
+       ON CONFLICT DO NOTHING`,
+    );
+    const nextKey = this.db.prepare(
+      'UPDATE cluster_node_load_commit_sequence SET last_key = last_key + 1 WHERE id = 1 RETURNING last_key',
+    );
+    this.db.transaction((rows: ClusterNodeLoadSample[]) => {
+      let key: number | undefined;
+      for (const sample of rows) {
+        const stored = insert.get(...loadSampleParams(sample)) as
+          | { cluster_id: string; timestamp: number }
+          | undefined;
+        if (!stored) continue;
+        key ??= (nextKey.get() as { last_key: number }).last_key;
+        mark.run(stored.cluster_id, key, stored.timestamp);
+      }
+    }).immediate(samples);
+  }
+
+  async getClusterNodeLoadSamples(
+    query: ClusterNodeLoadSampleQuery,
+  ): Promise<ClusterNodeLoadSample[]> {
+    if (!this.db) throw new Error('Database not initialized');
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM (
+           SELECT * FROM cluster_node_load_samples
+           WHERE cluster_id = ? AND timestamp >= ? AND timestamp <= ?
+           ORDER BY timestamp DESC, node_id ASC LIMIT ?
+         ) ORDER BY timestamp ASC, node_id ASC`,
+      )
+      .all(query.clusterId, query.from, query.to, query.limit ?? 200_000) as Record<
+      string,
+      unknown
+    >[];
+    return rows.map(loadSampleFromRow);
+  }
+
+  async clusterNodeLoadWatermark(
+    query: ClusterNodeLoadSampleQuery & { storedAfter: number },
+  ): Promise<{ latestStoredAt: number; earliestTimestamp: number | null }> {
+    if (!this.db) throw new Error('Database not initialized');
+    // The marker index, not the samples. SQLite runs this synchronously, so a
+    // scan of the window would block the event loop for the whole 14 days.
+    const row = this.db.prepare(LOAD_SAMPLE_WATERMARK_SQLITE).get(
+      query.clusterId,
+      query.storedAfter,
+      query.from,
+      query.to,
+    ) as {
+      earliest: number | null;
+      latest: number | null;
+    };
+    return {
+      latestStoredAt: row.latest === null ? 0 : Number(row.latest),
+      earliestTimestamp: row.earliest === null ? null : Number(row.earliest),
+    };
+  }
+
+  async getClusterLoadTotals(query: ClusterNodeLoadSampleQuery): Promise<ClusterLoadTotal[]> {
+    if (!this.db) throw new Error('Database not initialized');
+    const rows = this.db
+      .prepare(
+        `SELECT timestamp, COUNT(*) AS rows_read, MAX(primary_count) AS primary_count,
+                SUM(used_memory) AS used_memory, SUM(maxmemory) AS maxmemory
+         FROM cluster_node_load_samples
+         WHERE cluster_id = ? AND timestamp >= ? AND timestamp <= ?
+         GROUP BY timestamp
+         HAVING MIN(used_memory) >= 0
+            AND SUM(CASE WHEN used_memory = 0 AND (used_memory_known IS NULL OR used_memory_known <> 1) THEN 1 ELSE 0 END) = 0
+         ORDER BY timestamp ASC`,
+      )
+      .all(query.clusterId, query.from, query.to) as Record<string, unknown>[];
+    return rows.map((row) => ({
+      timestamp: Number(row.timestamp),
+      rows: Number(row.rows_read),
+      primaryCount: Number(row.primary_count),
+      usedMemory: Number(row.used_memory),
+      maxmemory: Number(row.maxmemory),
+    }));
+  }
+
+  async pruneOldClusterNodeLoadSamples(cutoffTimestamp: number, clusterId?: string): Promise<number> {
+    if (!this.db) throw new Error('Database not initialized');
+    const where = clusterId ? 'timestamp < ? AND cluster_id = ?' : 'timestamp < ?';
+    const params = clusterId ? [cutoffTimestamp, clusterId] : [cutoffTimestamp];
+    const removed = await chunkedSqliteDelete(this.db, 'cluster_node_load_samples', where, params);
+    await chunkedSqliteDelete(this.db, 'cluster_node_load_commits', where, params);
+    return removed;
+  }
+
+  async getScaleEvaluation(clusterId: string): Promise<ScaleEvaluation | null> {
+    if (!this.db) throw new Error('Database not initialized');
+    const row = this.db
+      .prepare('SELECT evaluation FROM scale_evaluations WHERE cluster_id = ?')
+      .get(clusterId) as { evaluation: string } | undefined;
+    return row ? evaluationFromColumn(row.evaluation) : null;
+  }
+
+  async saveScaleEvaluation(evaluation: ScaleEvaluation): Promise<void> {
+    if (!this.db) throw new Error('Database not initialized');
+    this.db
+      .prepare(
+        `INSERT INTO scale_evaluations (cluster_id, evaluated_at, evaluation)
+         VALUES (?, ?, ?)
+         ON CONFLICT(cluster_id) DO UPDATE SET
+           evaluated_at = excluded.evaluated_at,
+           evaluation = excluded.evaluation`,
+      )
+      .run(evaluation.clusterId, evaluation.evaluatedAt, JSON.stringify(evaluation));
+  }
+
+  async getScaleRecommendationSettings(
+    clusterId: string,
+  ): Promise<StoredScaleRecommendationSettings | null> {
+    if (!this.db) throw new Error('Database not initialized');
+    const row = this.db
+      .prepare('SELECT * FROM scale_recommendation_settings WHERE cluster_id = ?')
+      .get(clusterId) as { cluster_id: string; settings: string; updated_at: number } | undefined;
+    if (!row) return null;
+    return {
+      clusterId: row.cluster_id,
+      settings: storedScaleRecommendationSettings(JSON.parse(row.settings)),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  async saveScaleRecommendationSettings(
+    stored: StoredScaleRecommendationSettings,
+  ): Promise<StoredScaleRecommendationSettings> {
+    if (!this.db) throw new Error('Database not initialized');
+    this.db
+      .prepare(
+        `INSERT INTO scale_recommendation_settings (cluster_id, settings, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(cluster_id) DO UPDATE SET
+           settings = excluded.settings,
+           updated_at = excluded.updated_at`,
+      )
+      .run(stored.clusterId, JSON.stringify(stored.settings), stored.updatedAt);
+    return stored;
+  }
+
+  async createScaleRecommendation(record: ScaleRecommendation): Promise<ScaleRecommendation | null> {
+    if (!this.db) throw new Error('Database not initialized');
+    const db = this.db;
+    const active = record.status === 'open' || record.actedOn?.verdict === 'pending';
+    try {
+      const inserted = db.transaction(() => {
+        if (active && record.direction === 'in') {
+          const blocking = db
+            .prepare(
+              `SELECT 1 FROM scale_recommendations
+               WHERE cluster_id = ? AND direction = 'out'
+                 AND (status = 'open' OR pending_verdict = 1)
+               LIMIT 1`,
+            )
+            .get(record.clusterId);
+          if (blocking) return false;
+        }
+        db.prepare(
+          `INSERT INTO scale_recommendations (${RECOMMENDATION_COLUMNS.join(', ')})
+           VALUES (${RECOMMENDATION_COLUMNS.map(() => '?').join(', ')})`,
+        ).run(...recommendationParams(record));
+        return true;
+      }).immediate();
+      return inserted ? record : null;
+    } catch (error) {
+      if (scaleRecommendationTaken(error)) return null;
+      throw error;
+    }
+  }
+
+  async applyScaleRecommendationWrites(
+    write: Parameters<StoragePort['applyScaleRecommendationWrites']>[0],
+  ): Promise<{ applied: boolean; cleared: ScaleRecommendation[] }> {
+    if (!this.db) throw new Error('Database not initialized');
+    const db = this.db;
+    const cleared: ScaleRecommendation[] = [];
+    const activeOf = (record: ScaleRecommendation) =>
+      record.status === 'open' || record.actedOn?.verdict === 'pending';
+    const blocking = db.prepare(
+      `SELECT 1 FROM scale_recommendations
+       WHERE cluster_id = ? AND direction = ?
+         AND (status = 'open' OR pending_verdict = 1)
+       LIMIT 1`,
+    );
+    try {
+      db.transaction(() => {
+        const expected = write.expectedSettings;
+        if (expected) {
+          const row = db.prepare('SELECT settings FROM scale_recommendation_settings WHERE cluster_id = ?')
+            .get(expected.clusterId) as { settings: string } | undefined;
+          const settings = row ? storedScaleRecommendationSettings(JSON.parse(row.settings)) : null;
+          if (!matchesScaleRecommendationSettings(settings, expected)) throw scaleWriteConflict();
+        }
+        for (const record of write.creates) {
+          if (activeOf(record) && blocking.get(record.clusterId, record.direction)) {
+            throw scaleWriteConflict();
+          }
+          const outInBatch = write.creates.some(
+            (each) =>
+              each.clusterId === record.clusterId && each.direction === 'out' && activeOf(each),
+          );
+          if (
+            record.direction === 'in' &&
+            activeOf(record) &&
+            (outInBatch || blocking.get(record.clusterId, 'out'))
+          ) {
+            throw scaleWriteConflict();
+          }
+          if (record.direction === 'in' && activeOf(record)) {
+            const latest = db
+              .prepare(
+                `SELECT * FROM scale_recommendations
+                 WHERE cluster_id = ? AND direction = 'in'
+                 ORDER BY opened_at DESC, id DESC
+                 LIMIT 1`,
+              )
+              .get(record.clusterId) as Record<string, unknown> | undefined;
+            if (scaleInCreateCooling(latest ? recommendationFromRow(latest) : null, record.openedAt)) {
+              throw scaleWriteConflict();
+            }
+          }
+          db.prepare(
+            `INSERT INTO scale_recommendations (${RECOMMENDATION_COLUMNS.join(', ')})
+             VALUES (${RECOMMENDATION_COLUMNS.map(() => '?').join(', ')})`,
+          ).run(...recommendationParams(record));
+        }
+        for (const record of write.updates) {
+          const update = recommendationUpdate(record);
+          const result = db
+            .prepare(
+              `UPDATE scale_recommendations
+               SET ${update.columns.map((column) => `${column} = ?`).join(', ')}
+               WHERE id = ? AND revision = ?`,
+            )
+            .run(...update.params, update.id, update.expectedRevision);
+          if (result.changes === 0) throw scaleWriteConflict();
+        }
+        const openIn = db.prepare(
+          `SELECT * FROM scale_recommendations
+           WHERE cluster_id = ? AND direction = 'in' AND status = 'open'`,
+        );
+        for (const created of write.creates) {
+          if (created.direction !== 'out' || !activeOf(created)) continue;
+          for (const row of openIn.all(created.clusterId) as Record<string, unknown>[]) {
+            const record = recommendationFromRow(row);
+            // The open read is after the updates, so a record this batch closed is gone.
+            // One it left open is still cleared. One that changed after the scale-out
+            // was evaluated is not: the batch rolls back instead.
+            if (record.updatedAt > created.updatedAt) throw scaleWriteConflict();
+            const next: ScaleRecommendation = {
+              ...record,
+              status: 'cleared',
+              closedAt: created.updatedAt,
+              updatedAt: Math.max(record.updatedAt, created.updatedAt),
+              clearedReason: 'scale_out',
+            };
+            const update = recommendationUpdate(next);
+            const result = db
+              .prepare(
+                `UPDATE scale_recommendations
+                 SET ${update.columns.map((column) => `${column} = ?`).join(', ')}
+                 WHERE id = ? AND revision = ?`,
+              )
+              .run(...update.params, update.id, update.expectedRevision);
+            if (result.changes === 0) throw scaleWriteConflict();
+            cleared.push({ ...next, revision: record.revision + 1 });
+          }
+        }
+      }).immediate();
+      return { applied: true, cleared };
+    } catch (error) {
+      if (scaleRecommendationTaken(error)) return { applied: false, cleared: [] };
+      throw error;
+    }
+  }
+
+  async updateScaleRecommendation(record: ScaleRecommendation): Promise<boolean> {
+    if (!this.db) throw new Error('Database not initialized');
+    const update = recommendationUpdate(record);
+    const result = this.db
+      .prepare(
+        `UPDATE scale_recommendations
+         SET ${update.columns.map((column) => `${column} = ?`).join(', ')}
+         WHERE id = ? AND revision = ?`,
+      )
+      .run(...update.params, update.id, update.expectedRevision);
+    return result.changes > 0;
+  }
+
+  async getScaleRecommendation(id: string): Promise<ScaleRecommendation | null> {
+    if (!this.db) throw new Error('Database not initialized');
+    const row = this.db.prepare('SELECT * FROM scale_recommendations WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? recommendationFromRow(row) : null;
+  }
+
+  async listScaleRecommendations(query: ScaleRecommendationQuery): Promise<ScaleRecommendation[]> {
+    if (!this.db) throw new Error('Database not initialized');
+    const where = ['cluster_id = ?'];
+    const params: unknown[] = [query.clusterId];
+    if (query.directions?.length) {
+      where.push(`direction IN (${query.directions.map(() => '?').join(', ')})`);
+      params.push(...query.directions);
+    }
+    if (query.statuses?.length) {
+      where.push(`status IN (${query.statuses.map(() => '?').join(', ')})`);
+      params.push(...query.statuses);
+    }
+    if (query.actedOnFrom !== undefined) {
+      where.push('acted_on_at >= ?');
+      params.push(query.actedOnFrom);
+    }
+    if (query.actedOnTo !== undefined) {
+      where.push('acted_on_at <= ?');
+      params.push(query.actedOnTo);
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM scale_recommendations WHERE ${where.join(' AND ')}
+         ORDER BY opened_at DESC, id DESC LIMIT ?`,
+      )
+      .all(...params, query.limit ?? 100) as Record<string, unknown>[];
+    return rows.map(recommendationFromRow);
+  }
+
+  async pruneOldScaleRecommendations(cutoffTimestamp: number): Promise<number> {
+    if (!this.db) throw new Error('Database not initialized');
+    return chunkedSqliteDelete(
+      this.db,
+      'scale_recommendations',
+      `${PRUNABLE_RECOMMENDATION} ?`,
+      [cutoffTimestamp],
+    );
+  }
+
   async getPlacementPolicy(connectionId: string): Promise<PlacementPolicy | null> {
     if (!this.db) throw new Error('Database not initialized');
     return this.readPlacementPolicy(connectionId);
@@ -4946,7 +5425,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (!this.db) throw new Error('Database not initialized');
     const rows = this.db
       .prepare(
-        'SELECT connection_id, mode, policy, version, updated_at, paused_at FROM placement_policies ORDER BY connection_id',
+        'SELECT connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop FROM placement_policies ORDER BY connection_id',
       )
       .all() as PlacementPolicyRow[];
     return rows.map((row) => this.placementPolicyOfRow(row));
@@ -4956,7 +5435,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (!this.db) throw new Error('Database not initialized');
     const row = this.db
       .prepare(
-        'SELECT connection_id, mode, policy, version, updated_at, paused_at FROM placement_policies WHERE connection_id = ?',
+        'SELECT connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop FROM placement_policies WHERE connection_id = ?',
       )
       .get(connectionId) as PlacementPolicyRow | undefined;
     return row ? this.placementPolicyOfRow(row) : null;
@@ -4964,42 +5443,73 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
 
   private placementPolicyOfRow(row: PlacementPolicyRow): PlacementPolicy {
     const { settings, invalid } = readStoredPlacementSettings(row.policy);
+    const optIn = readStoredAutoOptIn(row.auto_opt_in);
     return {
       connectionId: row.connection_id,
-      mode: row.mode,
+      mode: readStoredPlacementMode(row.mode, optIn),
       settings,
       version: row.version,
       updatedAt: row.updated_at,
       ...(invalid ? { invalid } : {}),
       ...(row.paused_at === null || row.paused_at === undefined ? {} : { pausedAt: row.paused_at }),
+      ...placementAutoFieldsOf(optIn, readStoredAutoDrop(row.auto_drop)),
     };
   }
 
-  async savePlacementMode(write: PlacementModeWrite): Promise<PlacementPolicy> {
-    if (!this.db) throw new Error('Database not initialized');
-    this.db
-      .prepare(
-        `INSERT INTO placement_policies (connection_id, mode, updated_at)
-         VALUES (?, ?, ?)
+  async savePlacementMode(write: PlacementModeWrite): Promise<PlacementModeSaved | null> {
+    const db = this.db;
+    if (!db) throw new Error('Database not initialized');
+    const optIn = write.autoOptIn ? JSON.stringify(write.autoOptIn) : null;
+    return db.transaction((): PlacementModeSaved | null => {
+      const replaced = this.readPlacementPolicy(write.connectionId);
+      if (write.autoOptIn && (replaced?.version ?? 0) !== write.autoOptIn.policyVersion) {
+        return null;
+      }
+      db.prepare(
+        `INSERT INTO placement_policies (connection_id, mode, updated_at, auto_opt_in)
+         VALUES (?, ?, ?, ?)
          ON CONFLICT(connection_id) DO UPDATE SET
            mode = excluded.mode,
-           updated_at = excluded.updated_at`,
-      )
-      .run(write.connectionId, write.mode, write.updatedAt);
-    const saved = this.readPlacementPolicy(write.connectionId);
-    if (!saved) throw new Error('Placement policy was not saved');
-    return saved;
+           updated_at = excluded.updated_at,
+           auto_opt_in = CASE WHEN ? THEN excluded.auto_opt_in ELSE auto_opt_in END,
+           auto_drop = CASE WHEN ? THEN NULL ELSE auto_drop END`,
+      ).run(
+        write.connectionId,
+        write.mode,
+        write.updatedAt,
+        optIn,
+        write.autoOptIn === undefined ? 0 : 1,
+        write.autoOptIn === undefined ? 0 : 1,
+      );
+      const policy = this.readPlacementPolicy(write.connectionId);
+      if (!policy) throw new Error('Placement policy was not saved');
+      return { policy, replacedMode: replaced?.mode ?? null };
+    }).immediate();
   }
 
   async savePlacementSettings(
     write: PlacementSettingsWrite,
     expectedVersion: number,
   ): Promise<PlacementPolicy | null> {
-    if (!this.db) throw new Error('Database not initialized');
+    const db = this.db;
+    if (!db) throw new Error('Database not initialized');
+    if (write.autoOptInAt === undefined) return this.writePlacementSettings(db, write, expectedVersion);
+    return db.transaction((): PlacementPolicy | null => {
+      const stored = this.readPlacementPolicy(write.connectionId);
+      if ((stored?.autoOptIn?.at ?? null) !== write.autoOptInAt) return null;
+      return this.writePlacementSettings(db, write, expectedVersion);
+    }).immediate();
+  }
+
+  private writePlacementSettings(
+    db: Database.Database,
+    write: PlacementSettingsWrite,
+    expectedVersion: number,
+  ): PlacementPolicy | null {
     const policy = JSON.stringify(write.settings);
     const row = (
       expectedVersion === 0
-        ? this.db
+        ? db
             .prepare(
               `INSERT INTO placement_policies (connection_id, mode, policy, version, updated_at)
                VALUES (?, ?, ?, 1, ?)
@@ -5008,36 +5518,73 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
                  version = 1,
                  updated_at = excluded.updated_at
                WHERE placement_policies.version = 0
-               RETURNING connection_id, mode, policy, version, updated_at, paused_at`,
+               RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop`,
             )
             .get(write.connectionId, write.modeIfNew, policy, write.updatedAt)
-        : this.db
+        : db
             .prepare(
               `UPDATE placement_policies SET policy = ?, version = version + 1, updated_at = ?
                WHERE connection_id = ? AND version = ?
-               RETURNING connection_id, mode, policy, version, updated_at, paused_at`,
+               RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop`,
             )
             .get(policy, write.updatedAt, write.connectionId, expectedVersion)
     ) as PlacementPolicyRow | undefined;
     return row ? this.placementPolicyOfRow(row) : null;
   }
 
-  async savePlacementPause(write: PlacementPauseWrite): Promise<PlacementPolicy> {
-    if (!this.db) throw new Error('Database not initialized');
-    const row = this.db
-      .prepare(
+  async savePlacementPause(write: PlacementPauseWrite): Promise<PlacementPauseSaved> {
+    const db = this.db;
+    if (!db) throw new Error('Database not initialized');
+    return db.transaction((): PlacementPauseSaved => {
+      const replaced = this.readPlacementPolicy(write.connectionId);
+      db.prepare(
         `INSERT INTO placement_policies (connection_id, mode, updated_at, paused_at)
          VALUES (?, ?, ?, ?)
          ON CONFLICT(connection_id) DO UPDATE SET
-           paused_at = excluded.paused_at,
-           updated_at = excluded.updated_at
-         RETURNING connection_id, mode, policy, version, updated_at, paused_at`,
+           paused_at = CASE WHEN excluded.paused_at IS NULL THEN NULL
+                            ELSE COALESCE(paused_at, excluded.paused_at) END,
+           updated_at = excluded.updated_at`,
+      ).run(write.connectionId, write.modeIfNew, write.updatedAt, write.pausedAt);
+      const policy = this.readPlacementPolicy(write.connectionId);
+      if (!policy) throw new Error('Placement pause was not saved');
+      return { policy, replacedPausedAt: replaced?.pausedAt ?? null };
+    }).immediate();
+  }
+
+  async pausePlacementAuto(write: PlacementAutoPauseWrite): Promise<PlacementPolicy | null> {
+    if (!this.db) throw new Error('Database not initialized');
+    const row = this.db
+      .prepare(
+        `UPDATE placement_policies
+         SET paused_at = ?, updated_at = ?
+         WHERE connection_id = ? AND mode = 'auto' AND paused_at IS NULL
+         RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop`,
       )
-      .get(write.connectionId, write.modeIfNew, write.updatedAt, write.pausedAt) as
+      .get(write.pausedAt, write.updatedAt, write.connectionId) as PlacementPolicyRow | undefined;
+    return row ? this.placementPolicyOfRow(row) : null;
+  }
+
+  async dropPlacementAuto(write: PlacementAutoDropWrite): Promise<PlacementPolicy | null> {
+    if (!this.db) throw new Error('Database not initialized');
+    const row = this.db
+      .prepare(
+        `UPDATE placement_policies
+         SET mode = 'approve', auto_opt_in = NULL, auto_drop = ?, updated_at = ?
+         WHERE connection_id = ? AND mode = 'auto' AND json_extract(auto_opt_in, '$.at') = ?
+           AND (? IS NULL OR version = ?)
+         RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop`,
+      )
+      .get(
+        JSON.stringify(write.drop),
+        write.updatedAt,
+        write.connectionId,
+        write.optInAt,
+        write.version ?? null,
+        write.version ?? null,
+      ) as
       | PlacementPolicyRow
       | undefined;
-    if (!row) throw new Error('Placement pause was not saved');
-    return this.placementPolicyOfRow(row);
+    return row ? this.placementPolicyOfRow(row) : null;
   }
 
   async createPlacementAction(
@@ -5054,6 +5601,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
   async createPlacementActionIfNoneOpen(
     action: PlacementAction,
     steps: PlacementStep[],
+    options: PlacementCreateOptions = {},
   ): Promise<PlacementAction | null> {
     const db = this.db;
     if (!db) throw new Error('Database not initialized');
@@ -5064,12 +5612,54 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         const taken = db
           .prepare(
             `SELECT 1 FROM placement_actions
-           WHERE connection_id = ? AND source_shard_id = ?
+           WHERE connection_id = ?
              AND state IN (${PLACEMENT_OPEN_STATES.map(() => '?').join(', ')})
+             AND (source_shard_id = ?
+               OR (? = 1 AND state <> 'proposed'))
            LIMIT 1`,
           )
-          .get(action.connectionId, action.sourceShardId, ...PLACEMENT_OPEN_STATES);
+          .get(
+            action.connectionId,
+            ...PLACEMENT_OPEN_STATES,
+            action.sourceShardId,
+            options.aloneOnConnection === true ? 1 : 0,
+          );
         return taken ? null : insertPlacementAction(db, stored, steps);
+      })
+      .immediate();
+  }
+
+  async createPlacementRollback(
+    rollback: PlacementAction,
+    steps: PlacementStep[],
+    link: PlacementRollbackLink,
+  ): Promise<{ rollback: PlacementAction; original: PlacementAction } | null> {
+    const db = this.db;
+    if (!db) throw new Error('Database not initialized');
+    const originalId = rollback.rollbackOf;
+    if (originalId === null) {
+      throw new Error(`Placement rollback ${rollback.id} rolls back no action`);
+    }
+    assertPlacementSteps(rollback, steps);
+    if (link.from.length === 0) return null;
+    const stored = placementActionToCreate(rollback, Date.now());
+    return db
+      .transaction(() => {
+        const row = db
+          .prepare(
+            `UPDATE placement_actions SET rolled_back_by = ?
+             WHERE id = ? AND state IN (${link.from.map(() => '?').join(', ')})
+               AND rolled_back_by IS ?
+             RETURNING *`,
+          )
+          .get(rollback.id, originalId, ...link.from, link.rolledBackBy) as
+          | Record<string, unknown>
+          | undefined;
+        if (!row) return null;
+        return {
+          rollback: insertPlacementAction(db, stored, steps),
+          original: placementFromRow<PlacementAction>(PLACEMENT_ACTION_COLUMNS, row),
+        };
       })
       .immediate();
   }
@@ -5111,6 +5701,14 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (params.verifiedFrom !== undefined) {
       where.push('verified_at >= ?');
       args.push(params.verifiedFrom);
+    }
+    if (params.endedFrom !== undefined) {
+      where.push('ended_at >= ?');
+      args.push(params.endedFrom);
+    }
+    if (params.openOrEndedFrom !== undefined) {
+      where.push('(ended_at IS NULL OR ended_at >= ?)');
+      args.push(params.openOrEndedFrom);
     }
     if (params.from !== undefined) {
       where.push('created_at >= ?');
@@ -5181,6 +5779,16 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (expect.rolledBackBy !== undefined) {
       where.push('rolled_back_by IS ?');
       whereParams.push(expect.rolledBackBy);
+    }
+    if (patch.state === 'approved') {
+      const running = PLACEMENT_OPEN_STATES.filter((state) => state !== 'proposed');
+      where.push(
+        `NOT EXISTS (SELECT 1 FROM placement_actions other
+          WHERE other.connection_id = placement_actions.connection_id
+            AND other.id <> placement_actions.id AND other.mode_at_creation = 'auto'
+            AND other.state IN (${running.map(() => '?').join(', ')}))`,
+      );
+      whereParams.push(...running);
     }
     try {
       return db.transaction(() => {
@@ -5291,6 +5899,10 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
          SET state = 'sending', jobs_before = ?, sending_at = ?,
            claim_order = (SELECT COALESCE(MAX(claim_order), 0) + 1 FROM placement_steps)
          WHERE action_id = ? AND step_index = ? AND state = 'planned'
+           AND (? = 0 OR NOT EXISTS (
+             SELECT 1 FROM placement_policies p
+             JOIN placement_actions a ON a.connection_id = p.connection_id
+             WHERE a.id = placement_steps.action_id AND p.mode <> 'auto'))
          RETURNING *`,
       )
       .get(
@@ -5298,6 +5910,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         claim.sendingAt,
         actionId,
         index,
+        claim.requireAuto ? 1 : 0,
       ) as Record<string, unknown> | undefined;
     return row ? placementFromRow(PLACEMENT_STEP_COLUMNS, row) : null;
   }
@@ -5308,7 +5921,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       .prepare(
         `DELETE FROM placement_locks WHERE action_id NOT IN (
            SELECT id FROM placement_actions WHERE state NOT IN (${TERMINAL_PLACEHOLDERS})
-         )`,
+         ) AND action_id NOT LIKE 'act:%'`,
       )
       .run(...PLACEMENT_TERMINAL_STATES).changes;
   }
@@ -5341,6 +5954,267 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         .prepare(`DELETE FROM placement_actions WHERE id IN (${ended})`)
         .run(...PLACEMENT_TERMINAL_STATES, before).changes;
     })();
+  }
+
+  async getActionModes(
+    connectionId: string,
+  ): Promise<{ kind: string; mode: ActionMode; updatedAt: number }[]> {
+    if (!this.db) throw new Error('Database not initialized');
+    const rows = this.db
+      .prepare('SELECT kind, mode, updated_at FROM action_modes WHERE connection_id = ? ORDER BY kind')
+      .all(connectionId) as { kind: string; mode: ActionMode; updated_at: number }[];
+    return rows.map((row) => ({ kind: row.kind, mode: row.mode, updatedAt: Number(row.updated_at) }));
+  }
+
+  async saveActionMode(
+    connectionId: string,
+    kind: string,
+    mode: ActionMode,
+    updatedAt: number,
+  ): Promise<void> {
+    if (!this.db) throw new Error('Database not initialized');
+    this.db
+      .prepare(
+        `INSERT INTO action_modes (connection_id, kind, mode, updated_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(connection_id, kind) DO UPDATE SET
+           mode = excluded.mode,
+           updated_at = excluded.updated_at`,
+      )
+      .run(connectionId, kind, mode, updatedAt);
+  }
+
+  async createActionIfNoneOpen(action: Action): Promise<Action | null> {
+    const db = this.db;
+    if (!db) throw new Error('Database not initialized');
+    assertNewAction(action);
+    const values = actionColumns(action);
+    try {
+      return db
+        .transaction(() => {
+          const taken = db
+            .prepare(
+              `SELECT 1 FROM actions
+               WHERE connection_id = ? AND kind = ? AND finding_key = ?
+                 AND state IN ('proposed', 'approved', 'running')
+               LIMIT 1`,
+            )
+            .get(action.connectionId, action.kind, action.findingKey);
+          if (taken) return null;
+          const row = db
+            .prepare(
+              `INSERT INTO actions (${values.columns.join(', ')})
+               VALUES (${values.columns.map(() => '?').join(', ')})
+               RETURNING *`,
+            )
+            .get(...values.params) as Record<string, unknown>;
+          return actionFromRow(row);
+        })
+        .immediate();
+    } catch (error) {
+      if (openActionTaken(error)) return null;
+      throw error;
+    }
+  }
+
+  async getAction(id: string): Promise<Action | null> {
+    if (!this.db) throw new Error('Database not initialized');
+    const row = this.db.prepare('SELECT * FROM actions WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? actionFromRow(row) : null;
+  }
+
+  async listActions(connectionId: string | null, params: ActionListParams): Promise<ActionPage> {
+    if (!this.db) throw new Error('Database not initialized');
+    const limit = actionPageLimit(params.limit);
+    const where: string[] = [];
+    const args: unknown[] = [];
+    if (connectionId !== null) {
+      where.push('connection_id = ?');
+      args.push(connectionId);
+    }
+    for (const [column, values] of [
+      ['state', params.states],
+      ['kind', params.kinds],
+    ] as const) {
+      if (!values) continue;
+      if (values.length === 0) return { items: [], nextCursor: null };
+      where.push(`${column} IN (${values.map(() => '?').join(', ')})`);
+      args.push(...values);
+    }
+    if (params.findingKey !== undefined) {
+      where.push('finding_key = ?');
+      args.push(params.findingKey);
+    }
+    if (params.createdFrom !== undefined) {
+      where.push('created_at >= ?');
+      args.push(params.createdFrom);
+    }
+    if (params.cursor) {
+      const after = parseActionCursor(params.cursor);
+      where.push('(created_at < ? OR (created_at = ? AND id < ?))');
+      args.push(after.createdAt, after.createdAt, after.id);
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM actions ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+         ORDER BY created_at DESC, id DESC LIMIT ?`,
+      )
+      .all(...args, limit + 1) as Record<string, unknown>[];
+    const page = rows.slice(0, limit);
+    this.endUnreadableActions(unreadableActionsToEnd(page, Date.now()));
+    return {
+      items: actionsFromRows(page),
+      nextCursor: rows.length > limit ? actionRowCursor(page[page.length - 1]) : null,
+    };
+  }
+
+  private endUnreadableActions(entries: readonly UnreadableAction[]): void {
+    const db = this.db;
+    if (!db || entries.length === 0) return;
+    const read = db.prepare('SELECT * FROM actions WHERE id = ?');
+    const end = db.prepare(
+      `UPDATE actions SET state = ?, ended_at = COALESCE(ended_at, ?), message = ?
+       WHERE id = ? AND state IN ('proposed', 'approved', 'running')`,
+    );
+    const free = db.prepare('DELETE FROM placement_locks WHERE action_id = ?');
+    // Immediate, so no other writer can commit between the re-read and the update.
+    db.transaction(() => {
+      for (const entry of entries) {
+        // The row is read again here: it may have ended or been rewritten since it was listed.
+        const row = read.get(entry.id) as Record<string, unknown> | undefined;
+        if (!row || !isActionOpen(row.state as ActionState) || actionRowReadable(row)) continue;
+        end.run(entry.end, Date.now(), ACTION_UNREADABLE_MESSAGE, entry.id);
+        free.run(entry.id);
+      }
+    }).immediate();
+  }
+
+  async listOpenActions(): Promise<Action[]> {
+    if (!this.db) throw new Error('Database not initialized');
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM actions WHERE state IN ('proposed', 'approved', 'running')
+         ORDER BY created_at ASC, id ASC`,
+      )
+      .all() as Record<string, unknown>[];
+    this.endUnreadableActions(unreadableActionsToEnd(rows, Date.now()));
+    return actionsFromRows(rows);
+  }
+
+  async transitionAction(
+    id: string,
+    from: readonly ActionState[],
+    patch: ActionPatch,
+  ): Promise<Action | null> {
+    const db = this.db;
+    if (!db) throw new Error('Database not initialized');
+    assertActionMove(id, from, patch.state);
+    if (from.length === 0) return null;
+    const set = actionPatchColumns(patch, Date.now());
+    const params = [...set.params];
+    const assignments = set.columns.map((column) => `${column} = ?`);
+    if (set.endStamp !== null) {
+      params.push(set.endStamp);
+      assignments.push('ended_at = COALESCE(ended_at, ?)');
+    }
+    try {
+      return db.transaction(() => {
+        const row = db
+          .prepare(
+            `UPDATE actions SET ${assignments.join(', ')}
+             WHERE id = ? AND state IN (${from.map(() => '?').join(', ')})
+             RETURNING *`,
+          )
+          .get(...params, id, ...from) as Record<string, unknown> | undefined;
+        if (!row) return null;
+        const action = actionFromRow(row);
+        if (action.state === 'running') {
+          const acquiredAt = action.startedAt ?? Date.now();
+          const take = db.prepare(
+            `INSERT INTO placement_locks (node_id, action_id, acquired_at) VALUES (?, ?, ?)
+             ON CONFLICT(node_id) DO NOTHING`,
+          );
+          const holderOf = db.prepare('SELECT action_id FROM placement_locks WHERE node_id = ?');
+          for (const nodeId of actionNodesToLock(action)) {
+            take.run(nodeId, id, acquiredAt);
+            const holder = holderOf.get(nodeId) as { action_id: string };
+            if (holder.action_id !== id) throw new ActionLockTaken();
+          }
+        }
+        if (ACTION_TERMINAL_STATES.includes(action.state)) {
+          db.prepare('DELETE FROM placement_locks WHERE action_id = ?').run(id);
+        }
+        return action;
+      })();
+    } catch (error) {
+      if (lostActionStart(error, patch.state, from)) return null;
+      throw error;
+    }
+  }
+
+  async getNodeLockHolders(nodeIds: readonly string[]): Promise<Record<string, string>> {
+    if (!this.db) throw new Error('Database not initialized');
+    if (nodeIds.length === 0) return {};
+    const rows = this.db
+      .prepare(
+        `SELECT node_id, action_id FROM placement_locks
+         WHERE node_id IN (${nodeIds.map(() => '?').join(', ')})`,
+      )
+      .all(...nodeIds) as { node_id: string; action_id: string }[];
+    return Object.fromEntries(rows.map((row) => [row.node_id, row.action_id]));
+  }
+
+  async freeOrphanedActionLocks(): Promise<number> {
+    if (!this.db) throw new Error('Database not initialized');
+    return this.db
+      .prepare(
+        `DELETE FROM placement_locks WHERE action_id LIKE ? AND action_id NOT IN (
+           SELECT id FROM actions WHERE state = 'running'
+         )`,
+      )
+      .run(ACTION_LOCK_PREFIX_PATTERN).changes;
+  }
+
+  async pruneActions(before: number): Promise<number> {
+    if (!this.db) throw new Error('Database not initialized');
+    return this.db
+      .prepare(
+        `DELETE FROM actions
+         WHERE state NOT IN ('proposed', 'approved', 'running')
+           AND ended_at IS NOT NULL AND ended_at < ?`,
+      )
+      .run(before).changes;
+  }
+
+  async listActionIgnores(connectionId: string, kind?: string): Promise<ActionIgnore[]> {
+    if (!this.db) throw new Error('Database not initialized');
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM action_ignores WHERE connection_id = ? AND (? IS NULL OR kind = ?)
+         ORDER BY created_at, ignore_key`,
+      )
+      .all(connectionId, kind ?? null, kind ?? null) as Record<string, unknown>[];
+    return rows.map(actionIgnoreFromRow);
+  }
+
+  async addActionIgnore(ignore: ActionIgnore): Promise<boolean> {
+    if (!this.db) throw new Error('Database not initialized');
+    const inserted = this.db
+      .prepare(
+        `INSERT INTO action_ignores (connection_id, kind, ignore_key, created_at, created_by)
+         VALUES (?, ?, ?, ?, ?) ON CONFLICT(connection_id, kind, ignore_key) DO NOTHING`,
+      )
+      .run(ignore.connectionId, ignore.kind, ignore.key, ignore.createdAt, ignore.createdBy);
+    return inserted.changes > 0;
+  }
+
+  async removeActionIgnore(connectionId: string, kind: string, key: string): Promise<boolean> {
+    if (!this.db) throw new Error('Database not initialized');
+    const deleted = this.db
+      .prepare('DELETE FROM action_ignores WHERE connection_id = ? AND kind = ? AND ignore_key = ?')
+      .run(connectionId, kind, key);
+    return deleted.changes > 0;
   }
 
   private kvCacheSnapshotFromRow(r: Record<string, any>): KvCacheFootprintSnapshot {
@@ -6881,6 +7755,15 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
 
     this.db.prepare('DELETE FROM connections WHERE id = ?').run(id);
     this.db.prepare('DELETE FROM placement_policies WHERE connection_id = ?').run(id);
+    const db = this.db;
+    db.transaction(() => {
+      db.prepare(
+        'DELETE FROM placement_locks WHERE action_id IN (SELECT id FROM actions WHERE connection_id = ?)',
+      ).run(id);
+      db.prepare('DELETE FROM actions WHERE connection_id = ?').run(id);
+      db.prepare('DELETE FROM action_modes WHERE connection_id = ?').run(id);
+      db.prepare('DELETE FROM action_ignores WHERE connection_id = ?').run(id);
+    })();
   }
 
   async updateConnection(id: string, updates: Partial<DatabaseConnectionConfig>): Promise<void> {
@@ -7635,7 +8518,11 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     };
   }
 
-  async updateCaptureSession(id: string, patch: CaptureSessionPatch): Promise<boolean> {
+  async updateCaptureSession(
+    id: string,
+    patch: CaptureSessionPatch,
+    options: UpdateCaptureSessionOptions = {},
+  ): Promise<boolean> {
     if (!this.db) throw new Error('Database not initialized');
 
     const sets: string[] = [];
@@ -7672,8 +8559,13 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (sets.length === 0) return false;
 
     params.push(id);
+    let where = 'id = ?';
+    if (options.ifStatus !== undefined) {
+      where += ' AND status = ?';
+      params.push(options.ifStatus);
+    }
     const result = this.db
-      .prepare(`UPDATE capture_sessions SET ${sets.join(', ')} WHERE id = ?`)
+      .prepare(`UPDATE capture_sessions SET ${sets.join(', ')} WHERE ${where}`)
       .run(...params);
     return result.changes > 0;
   }
@@ -7718,6 +8610,36 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       lastTs: row.last_ts as number,
       nodeId: (row.node_id as string | null) ?? undefined,
     }));
+  }
+
+  async getCaptureChunkStats(sessionId: string): Promise<CaptureChunkStats | null> {
+    if (!this.db) throw new Error('Database not initialized');
+    // length() of a BLOB is its byte length; + COUNT(*) restores the newline the
+    // writer counts for the last line of each chunk (see CaptureChunkTotals).
+    const rows = this.db
+      .prepare(
+        `SELECT node_id,
+                MAX(last_ts) AS last_ts,
+                SUM(length(bytes)) + COUNT(*) AS byte_count,
+                SUM(line_count) AS line_count
+           FROM capture_chunks
+          WHERE session_id = ?
+          GROUP BY node_id`,
+      )
+      .all(sessionId) as Array<{
+      node_id: string | null;
+      last_ts: number;
+      byte_count: number;
+      line_count: number;
+    }>;
+    return foldChunkStatRows(
+      rows.map((r) => ({
+        nodeId: r.node_id,
+        lastTs: Number(r.last_ts),
+        byteCount: Number(r.byte_count),
+        lineCount: Number(r.line_count),
+      })),
+    );
   }
 
   async saveCaptureTrigger(trigger: StoredCaptureTrigger): Promise<string> {
@@ -8007,3 +8929,5 @@ function parseNodeSegmentsJson(raw: unknown): StoredCaptureSession['nodeSegments
     return undefined;
   }
 }
+
+

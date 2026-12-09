@@ -13,6 +13,7 @@ export interface SpikeDetectorOptions {
   minValue?: number;
   zScoreCritical?: boolean;
   absoluteBelowMean?: boolean;
+  thresholdSetsSeverity?: boolean;
 }
 
 interface ConsecutiveCounter {
@@ -36,6 +37,7 @@ export class SpikeDetector {
       minValue: options.minValue ?? Number.NEGATIVE_INFINITY,
       zScoreCritical: options.zScoreCritical ?? true,
       absoluteBelowMean: options.absoluteBelowMean ?? false,
+      thresholdSetsSeverity: options.thresholdSetsSeverity ?? false,
     };
     // Set defaults
     this.config = {
@@ -46,6 +48,9 @@ export class SpikeDetector {
       consecutiveRequired: config.consecutiveRequired ?? 3,
       cooldownMs: config.cooldownMs ?? 60000, // 1 minute default
       detectDrops: config.detectDrops ?? false,
+      minAbsoluteChange: config.minAbsoluteChange ?? 0,
+      minRelativeChange: config.minRelativeChange ?? 0,
+      minStdDev: config.minStdDev ?? 0,
     };
   }
 
@@ -65,8 +70,9 @@ export class SpikeDetector {
     }
 
     const mean = buffer.getMean();
-    const stdDev = buffer.getStdDev();
-    const zScore = buffer.getZScore(currentValue);
+    const stdDev = Math.max(buffer.getStdDev(), this.config.minStdDev);
+    const change = currentValue - mean;
+    const zScore = stdDev === 0 ? 0 : change / stdDev;
 
     // Determine if this is a spike or drop
     const isDrop = zScore < 0;
@@ -83,13 +89,14 @@ export class SpikeDetector {
 
     // Skip drops if not configured to detect them
     if (isDrop && !countsAsDrop && !exceedsAbsolute) {
-      if (this.options.absoluteBelowMean) {
+      if (this.options.absoluteBelowMean || !this.clearsNoiseFloors(change, mean)) {
         this.consecutiveCounts.delete(this.metricType);
       }
       return null;
     }
 
-    const absZScore = isDrop && !countsAsDrop ? 0 : Math.abs(zScore);
+    const absZScore =
+      (isDrop && !countsAsDrop) || !this.clearsNoiseFloors(change, mean) ? 0 : Math.abs(zScore);
 
     // Check Z-score thresholds
     let zSeverity: AnomalySeverity | null = null;
@@ -114,7 +121,8 @@ export class SpikeDetector {
 
     const byThreshold =
       absSeverity !== null &&
-      (zSeverity === null ||
+      (this.options.thresholdSetsSeverity ||
+        zSeverity === null ||
         absSeverity === AnomalySeverity.CRITICAL ||
         zSeverity === AnomalySeverity.WARNING);
     const severity = byThreshold ? absSeverity : zSeverity;
@@ -176,6 +184,12 @@ export class SpikeDetector {
     };
   }
 
+  private clearsNoiseFloors(change: number, mean: number): boolean {
+    const size = Math.abs(change);
+    if (size < this.config.minAbsoluteChange) return false;
+    return size / Math.abs(mean) >= this.config.minRelativeChange;
+  }
+
   private generateMessage(
     type: AnomalyType,
     byThreshold: boolean,
@@ -216,6 +230,7 @@ export class SpikeDetector {
   }
 
   private unit(): string {
+    if (this.metricType === MetricType.CPU_UTILIZATION) return '%';
     return COUNTER_RATE_METRICS.has(this.metricType) ? '/s' : '';
   }
 
@@ -232,11 +247,14 @@ export class SpikeDetector {
       return value.toFixed(2);
     }
 
+    if (this.metricType === MetricType.CPU_UTILIZATION) {
+      return value.toFixed(1);
+    }
+
     if (value >= 1e6) return `${(value / 1e6).toFixed(2)}M`;
     if (value >= 1e3) return `${(value / 1e3).toFixed(2)}K`;
 
-    // A per-second rate of a rare event (e.g. one denial per 5s poll) is fractional.
-    if (COUNTER_RATE_METRICS.has(this.metricType) && value < 10) {
+    if (value < 10) {
       return String(Number(value.toFixed(2)));
     }
 

@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto';
 import { KV_CACHE_SAMPLE_COUNTER_FIELDS } from './kv-cache-sample-columns';
+import { matchesScaleRecommendationSettings, scaleInCreateCooling } from './scale-recommendation-rows';
 import type { RawDatabaseHandle, RawDatabaseHandleProvider } from '../raw-database-handle';
 import { globMatches } from '../../session-explorer/glob-match';
 import {
@@ -67,6 +68,8 @@ import {
   CaptureSessionQueryOptions,
   StoredCaptureChunk,
   CaptureSessionPatch,
+  CaptureChunkStats,
+  UpdateCaptureSessionOptions,
   StoredCaptureTrigger,
   CaptureTriggerQueryOptions,
   CaptureTriggerPatch,
@@ -109,13 +112,25 @@ import {
   holdsPlacementLocks,
 } from './placement-action-rows';
 import {
+  actionCursor,
+  actionEndStamp,
+  actionPageLimit,
+  assertActionMove,
+  assertNewAction,
+  parseActionCursor,
+} from './action-rows';
+import {
   defaultPlacementSettings,
   PLACEMENT_OPEN_STATES,
   PLACEMENT_TERMINAL_STATES,
+  ACTION_ID_PREFIX,
+  ACTION_OPEN_STATES,
+  ACTION_TERMINAL_STATES,
   PROPOSAL_DEFAULT_EXPIRY_MS,
   variantPayloadSchemaFor,
   MEMORY_PROPOSAL_DEFAULT_EXPIRY_MS,
   memoryForgetTargetDiscriminator,
+  placementAutoFieldsOf,
 } from '@betterdb/shared';
 import type { ClientAnalyticsRollup, ClientSnapshotGroupRow } from '@betterdb/shared';
 import {
@@ -136,6 +151,7 @@ import { ActivityMemoryRepository } from './repositories/activity.memory.reposit
 import type { ActivityRepository } from '../../common/interfaces/activity-repository.interface';
 
 import type {
+  ClusterNodeLoadSampleQuery,
   StoredScalingReadinessScore,
   ScalingReadinessScoreQuery,
   StoredKvCacheEngine,
@@ -144,16 +160,28 @@ import type {
   KvCacheSampleQuery,
   KvCacheSampleTotals,
   PlacementActionExpect,
+  PlacementCreateOptions,
+  PlacementRollbackLink,
 } from '../../common/interfaces/storage-port.interface';
 import type {
+  ClusterLoadTotal,
+  ClusterNodeLoadSample,
+  ScaleEvaluation,
+  ScaleRecommendation,
+  ScaleRecommendationQuery,
+  StoredScaleRecommendationSettings,
   ReadinessBand,
   ReadinessDimension,
   ReadinessDimensionKey,
   ScalingReadinessSettings,
   PlacementPolicy,
   PlacementModeWrite,
+  PlacementModeSaved,
   PlacementSettingsWrite,
+  PlacementPauseSaved,
   PlacementPauseWrite,
+  PlacementAutoPauseWrite,
+  PlacementAutoDropWrite,
   PlacementAction,
   PlacementActionListParams,
   PlacementActionPage,
@@ -165,6 +193,13 @@ import type {
   PlacementStepClaimHeld,
   PlacementStepState,
   PlacementStepRead,
+  Action,
+  ActionIgnore,
+  ActionListParams,
+  ActionMode,
+  ActionPage,
+  ActionPatch,
+  ActionState,
   KvCacheEngineSample,
   KvCacheFootprintSnapshot,
   KvCacheSettings,
@@ -189,6 +224,18 @@ function pendingProposalSubDiscriminator(p: {
   return null;
 }
 
+// Index of the first row at or after the timestamp, in rows sorted by timestamp.
+function firstAtOrAfter(rows: readonly { timestamp: number }[], timestamp: number): number {
+  let low = 0;
+  let high = rows.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (rows[mid].timestamp < timestamp) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
 function definedOf<T extends object>(patch: T): Partial<T> {
   return Object.fromEntries(
     Object.entries(structuredClone(patch)).filter(([, value]) => value !== undefined),
@@ -201,6 +248,8 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
   /** Keyed by `${connectionId}:${bucketStart}`. */
   private clientAnalyticsRollups: Map<string, ClientAnalyticsRollup> = new Map();
   private anomalyEvents = new Map<string, StoredAnomalyEvent>();
+  /** When each anomaly row was first inserted. A rewrite keeps the original. */
+  private anomalySavedAt = new Map<string, number>();
   private bulkDeleteAudits: StoredBulkDeleteAudit[] = [];
   private correlatedGroups: StoredCorrelatedGroup[] = [];
   private incidentBoundaries: StoredIncidentBoundary[] = [];
@@ -748,6 +797,7 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     const existing = this.anomalyEvents.get(event.id);
     if (!existing) {
       this.anomalyEvents.set(event.id, event);
+      this.anomalySavedAt.set(event.id, Date.now());
       return;
     }
     this.anomalyEvents.set(event.id, {
@@ -815,6 +865,13 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       filtered = filtered.filter((e) => e.connectionId === options.connectionId);
     if (options.startTime) filtered = filtered.filter((e) => e.timestamp >= options.startTime!);
     if (options.endTime) filtered = filtered.filter((e) => e.timestamp <= options.endTime!);
+    if (options.savedAfter !== undefined) {
+      const savedAfter = options.savedAfter;
+      filtered = filtered.filter((e) => {
+        const savedAt = this.anomalySavedAt.get(e.id);
+        return savedAt === undefined || savedAt >= savedAfter;
+      });
+    }
     if (options.severity) filtered = filtered.filter((e) => e.severity === options.severity);
     if (options.metricType) filtered = filtered.filter((e) => e.metricType === options.metricType);
     if (options.resolved !== undefined)
@@ -899,7 +956,10 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     const before = this.anomalyEvents.size;
     for (const event of this.anomalyEvents.values()) {
       if (event.timestamp >= cutoffTimestamp) continue;
-      if (!connectionId || event.connectionId === connectionId) this.anomalyEvents.delete(event.id);
+      if (!connectionId || event.connectionId === connectionId) {
+        this.anomalyEvents.delete(event.id);
+        this.anomalySavedAt.delete(event.id);
+      }
     }
     return before - this.anomalyEvents.size;
   }
@@ -1196,6 +1256,10 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
 
   async getWebhooksByEvent(event: WebhookEventType, connectionId?: string): Promise<Webhook[]> {
     return this.webhookRepo.getWebhooksByEvent(event, connectionId);
+  }
+
+  async getScopedWebhooksByEvent(event: WebhookEventType): Promise<Webhook[]> {
+    return this.webhookRepo.getScopedWebhooksByEvent(event);
   }
 
   async updateWebhook(
@@ -1519,6 +1583,306 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     return settings;
   }
 
+  // Per cluster, ascending by timestamp: the collector writes each tick after the last.
+  private clusterNodeLoadSamples = new Map<string, ClusterNodeLoadSample[]>();
+  // Per cluster, every insert in order, with the insert clock, so a sample committed into
+  // a cached hour can be found without scanning the window: the clock only rises, so the
+  // inserts after a mark are a suffix. One process is one clock.
+  private clusterNodeLoadInserts = new Map<string, { storedAt: number; timestamp: number }[]>();
+  private clusterNodeLoadStoredClock = 0;
+  private scaleEvaluations = new Map<string, ScaleEvaluation>();
+  private scaleRecommendationSettings = new Map<string, StoredScaleRecommendationSettings>();
+  private scaleRecommendations = new Map<string, ScaleRecommendation>();
+
+  async saveClusterNodeLoadSamples(samples: ClusterNodeLoadSample[]): Promise<void> {
+    for (const sample of samples) {
+      const rows = this.clusterNodeLoadSamples.get(sample.clusterId) ?? [];
+      const at = firstAtOrAfter(rows, sample.timestamp);
+      let duplicate = false;
+      for (let i = at; i < rows.length && rows[i].timestamp === sample.timestamp; i++) {
+        if (rows[i].nodeId === sample.nodeId) duplicate = true;
+      }
+      if (duplicate) continue;
+      rows.splice(firstAtOrAfter(rows, sample.timestamp + 1), 0, { ...sample });
+      this.clusterNodeLoadSamples.set(sample.clusterId, rows);
+      this.clusterNodeLoadStoredClock = Math.max(Date.now(), this.clusterNodeLoadStoredClock + 1);
+      const inserts = this.clusterNodeLoadInserts.get(sample.clusterId) ?? [];
+      inserts.push({ storedAt: this.clusterNodeLoadStoredClock, timestamp: sample.timestamp });
+      this.clusterNodeLoadInserts.set(sample.clusterId, inserts);
+    }
+  }
+
+  private loadSamplesIn(query: ClusterNodeLoadSampleQuery): ClusterNodeLoadSample[] {
+    const rows = this.clusterNodeLoadSamples.get(query.clusterId) ?? [];
+    return rows.slice(firstAtOrAfter(rows, query.from), firstAtOrAfter(rows, query.to + 1));
+  }
+
+  async getClusterNodeLoadSamples(
+    query: ClusterNodeLoadSampleQuery,
+  ): Promise<ClusterNodeLoadSample[]> {
+    const rows = [...this.loadSamplesIn(query)].sort(
+      (a, b) => a.timestamp - b.timestamp || (a.nodeId < b.nodeId ? -1 : a.nodeId > b.nodeId ? 1 : 0),
+    );
+    return rows.slice(-(query.limit ?? 200_000)).map((row) => ({ ...row }));
+  }
+
+  async clusterNodeLoadWatermark(
+    query: ClusterNodeLoadSampleQuery & { storedAfter: number },
+  ): Promise<{ latestStoredAt: number; earliestTimestamp: number | null }> {
+    // Called every minute over the whole scale-in window, so it reads from the newest
+    // insert back: the latest insert in range comes first, and only the inserts after
+    // storedAfter can carry the earliest new timestamp.
+    const inserts = this.clusterNodeLoadInserts.get(query.clusterId) ?? [];
+    let latestStoredAt = 0;
+    let earliestTimestamp: number | null = null;
+    for (let i = inserts.length - 1; i >= 0; i--) {
+      const { storedAt, timestamp } = inserts[i];
+      if (storedAt <= query.storedAfter && latestStoredAt > 0) break;
+      if (timestamp < query.from || timestamp > query.to) continue;
+      if (latestStoredAt === 0) latestStoredAt = storedAt;
+      if (
+        storedAt > query.storedAfter &&
+        (earliestTimestamp === null || timestamp < earliestTimestamp)
+      ) {
+        earliestTimestamp = timestamp;
+      }
+    }
+    return { latestStoredAt, earliestTimestamp };
+  }
+
+  async getClusterLoadTotals(query: ClusterNodeLoadSampleQuery): Promise<ClusterLoadTotal[]> {
+    const totals: (ClusterLoadTotal & { unknown: boolean })[] = [];
+    for (const row of this.loadSamplesIn(query)) {
+      const last = totals[totals.length - 1];
+      if (last && last.timestamp === row.timestamp) {
+        last.rows += 1;
+        last.primaryCount = Math.max(last.primaryCount, row.primaryCount);
+        last.usedMemory += row.usedMemory ?? 0;
+        last.maxmemory += row.maxmemory;
+        if (row.usedMemory === null) last.unknown = true;
+      } else {
+        totals.push({
+          timestamp: row.timestamp,
+          rows: 1,
+          primaryCount: row.primaryCount,
+          usedMemory: row.usedMemory ?? 0,
+          maxmemory: row.maxmemory,
+          unknown: row.usedMemory === null,
+        });
+      }
+    }
+    return totals
+      .filter((total) => !total.unknown)
+      .map(({ unknown: _unknown, ...total }) => total);
+  }
+
+  async pruneOldClusterNodeLoadSamples(cutoffTimestamp: number, clusterId?: string): Promise<number> {
+    let pruned = 0;
+    for (const [id, rows] of this.clusterNodeLoadSamples) {
+      if (clusterId !== undefined && id !== clusterId) continue;
+      const keepFrom = firstAtOrAfter(rows, cutoffTimestamp);
+      pruned += keepFrom;
+      if (keepFrom > 0) {
+        const inserts = this.clusterNodeLoadInserts.get(id) ?? [];
+        const kept = inserts.filter((insert) => insert.timestamp >= cutoffTimestamp);
+        if (kept.length > 0) this.clusterNodeLoadInserts.set(id, kept);
+        else this.clusterNodeLoadInserts.delete(id);
+      }
+      if (keepFrom === rows.length) this.clusterNodeLoadSamples.delete(id);
+      else if (keepFrom > 0) this.clusterNodeLoadSamples.set(id, rows.slice(keepFrom));
+    }
+    return pruned;
+  }
+
+  async getScaleEvaluation(clusterId: string): Promise<ScaleEvaluation | null> {
+    const evaluation = this.scaleEvaluations.get(clusterId);
+    return evaluation ? structuredClone(evaluation) : null;
+  }
+
+  async saveScaleEvaluation(evaluation: ScaleEvaluation): Promise<void> {
+    this.scaleEvaluations.set(evaluation.clusterId, structuredClone(evaluation));
+  }
+
+  async getScaleRecommendationSettings(
+    clusterId: string,
+  ): Promise<StoredScaleRecommendationSettings | null> {
+    const stored = this.scaleRecommendationSettings.get(clusterId);
+    return stored ? structuredClone(stored) : null;
+  }
+
+  async saveScaleRecommendationSettings(
+    stored: StoredScaleRecommendationSettings,
+  ): Promise<StoredScaleRecommendationSettings> {
+    this.scaleRecommendationSettings.set(stored.clusterId, structuredClone(stored));
+    return stored;
+  }
+
+  async createScaleRecommendation(record: ScaleRecommendation): Promise<ScaleRecommendation | null> {
+    // The rule of the unique index: one record per cluster and direction that is open
+    // or still being judged after it was acted on. A scale-in record also waits while a
+    // scale-out record is active, so the two cannot both be opened.
+    const active = (each: ScaleRecommendation) =>
+      each.status === 'open' || each.actedOn?.verdict === 'pending';
+    if (!active(record)) {
+      this.scaleRecommendations.set(record.id, structuredClone(record));
+      return record;
+    }
+    const rows = [...this.scaleRecommendations.values()];
+    const taken = rows.some(
+      (each) => each.clusterId === record.clusterId && each.direction === record.direction && active(each),
+    );
+    if (taken) return null;
+    if (
+      record.direction === 'in' &&
+      rows.some((each) => each.clusterId === record.clusterId && each.direction === 'out' && active(each))
+    ) {
+      return null;
+    }
+    this.scaleRecommendations.set(record.id, structuredClone(record));
+    return record;
+  }
+
+  async applyScaleRecommendationWrites(
+    write: Parameters<StoragePort['applyScaleRecommendationWrites']>[0],
+  ): Promise<{ applied: boolean; cleared: ScaleRecommendation[] }> {
+    const expected = write.expectedSettings;
+    if (expected && !matchesScaleRecommendationSettings(this.scaleRecommendationSettings.get(expected.clusterId)?.settings, expected)) {
+      return { applied: false, cleared: [] };
+    }
+    const saved = new Map(
+      [...this.scaleRecommendations].map(([id, record]) => [id, structuredClone(record)]),
+    );
+    const active = (record: ScaleRecommendation) =>
+      record.status === 'open' || record.actedOn?.verdict === 'pending';
+    try {
+      for (const record of write.creates) {
+        if (this.scaleRecommendations.has(record.id)) throw new Error('conflict');
+        const rows = [...this.scaleRecommendations.values()];
+        if (
+          active(record) &&
+          rows.some(
+            (each) =>
+              each.clusterId === record.clusterId &&
+              each.direction === record.direction &&
+              active(each),
+          )
+        ) {
+          throw new Error('conflict');
+        }
+        const outInBatch = write.creates.some(
+          (each) =>
+            each.clusterId === record.clusterId && each.direction === 'out' && active(each),
+        );
+        if (
+          record.direction === 'in' &&
+          active(record) &&
+          (outInBatch ||
+            rows.some(
+              (each) =>
+                each.clusterId === record.clusterId && each.direction === 'out' && active(each),
+            ))
+        ) {
+          throw new Error('conflict');
+        }
+        if (record.direction === 'in' && active(record)) {
+          const latest =
+            rows
+              .filter((each) => each.clusterId === record.clusterId && each.direction === 'in')
+              .sort(
+                (a, b) =>
+                  b.openedAt - a.openedAt || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0),
+              )[0] ?? null;
+          if (scaleInCreateCooling(latest, record.openedAt)) throw new Error('conflict');
+        }
+        this.scaleRecommendations.set(record.id, structuredClone(record));
+      }
+      for (const record of write.updates) {
+        const stored = this.scaleRecommendations.get(record.id);
+        if (!stored || stored.revision !== record.revision) throw new Error('conflict');
+        this.scaleRecommendations.set(
+          record.id,
+          structuredClone({ ...record, revision: record.revision + 1 }),
+        );
+      }
+      const cleared: ScaleRecommendation[] = [];
+      for (const created of write.creates) {
+        if (created.direction !== 'out' || !active(created)) continue;
+        for (const [id, record] of this.scaleRecommendations) {
+          if (record.clusterId !== created.clusterId) continue;
+          if (record.direction !== 'in' || record.status !== 'open') continue;
+          // A record this batch closed is no longer open. One it left open is cleared.
+          // One that changed after the scale-out was evaluated rolls the batch back.
+          if (record.updatedAt > created.updatedAt) throw new Error('conflict');
+          const next: ScaleRecommendation = {
+            ...structuredClone(record),
+            status: 'cleared',
+            closedAt: created.updatedAt,
+            updatedAt: Math.max(record.updatedAt, created.updatedAt),
+            revision: record.revision + 1,
+            clearedReason: 'scale_out',
+          };
+          this.scaleRecommendations.set(id, next);
+          cleared.push(structuredClone(next));
+        }
+      }
+      return { applied: true, cleared };
+    } catch {
+      this.scaleRecommendations = saved;
+      return { applied: false, cleared: [] };
+    }
+  }
+
+  async updateScaleRecommendation(record: ScaleRecommendation): Promise<boolean> {
+    const stored = this.scaleRecommendations.get(record.id);
+    if (!stored || stored.revision !== record.revision) return false;
+    this.scaleRecommendations.set(
+      record.id,
+      structuredClone({ ...record, revision: record.revision + 1 }),
+    );
+    return true;
+  }
+
+  async getScaleRecommendation(id: string): Promise<ScaleRecommendation | null> {
+    const record = this.scaleRecommendations.get(id);
+    return record ? structuredClone(record) : null;
+  }
+
+  async listScaleRecommendations(query: ScaleRecommendationQuery): Promise<ScaleRecommendation[]> {
+    const actedOnAt = (record: ScaleRecommendation) => record.actedOn?.at ?? null;
+    return [...this.scaleRecommendations.values()]
+      .filter((record) => {
+        if (record.clusterId !== query.clusterId) return false;
+        if (query.directions?.length && !query.directions.includes(record.direction)) {
+          return false;
+        }
+        if (query.statuses?.length && !query.statuses.includes(record.status)) return false;
+        const at = actedOnAt(record);
+        if (query.actedOnFrom !== undefined && (at === null || at < query.actedOnFrom)) return false;
+        if (query.actedOnTo !== undefined && (at === null || at > query.actedOnTo)) return false;
+        return true;
+      })
+      .sort((a, b) => b.openedAt - a.openedAt || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0))
+      .slice(0, query.limit ?? 100)
+      .map((record) => structuredClone(record));
+  }
+
+  async pruneOldScaleRecommendations(cutoffTimestamp: number): Promise<number> {
+    let pruned = 0;
+    for (const [id, record] of this.scaleRecommendations) {
+      const pending = record.actedOn?.verdict === 'pending';
+      if (
+        record.status !== 'open' &&
+        !pending &&
+        record.closedAt !== null &&
+        record.closedAt < cutoffTimestamp
+      ) {
+        this.scaleRecommendations.delete(id);
+        pruned++;
+      }
+    }
+    return pruned;
+  }
+
   async getPlacementPolicy(connectionId: string): Promise<PlacementPolicy | null> {
     const policy = this.placementPolicies.get(connectionId);
     return policy ? structuredClone(policy) : null;
@@ -1532,8 +1896,9 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     );
   }
 
-  async savePlacementMode(write: PlacementModeWrite): Promise<PlacementPolicy> {
+  async savePlacementMode(write: PlacementModeWrite): Promise<PlacementModeSaved | null> {
     const current = this.placementPolicies.get(write.connectionId);
+    if (write.autoOptIn && (current?.version ?? 0) !== write.autoOptIn.policyVersion) return null;
     const policy: PlacementPolicy = {
       connectionId: write.connectionId,
       mode: write.mode,
@@ -1541,9 +1906,13 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       version: current?.version ?? 0,
       updatedAt: write.updatedAt,
       ...(current?.pausedAt !== undefined ? { pausedAt: current.pausedAt } : {}),
+      ...placementAutoFieldsOf(
+        write.autoOptIn === undefined ? current?.autoOptIn : write.autoOptIn,
+        write.autoOptIn === undefined ? current?.autoDrop : undefined,
+      ),
     };
     this.placementPolicies.set(write.connectionId, policy);
-    return structuredClone(policy);
+    return { policy: structuredClone(policy), replacedMode: current?.mode ?? null };
   }
 
   async savePlacementSettings(
@@ -1552,6 +1921,9 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
   ): Promise<PlacementPolicy | null> {
     const current = this.placementPolicies.get(write.connectionId);
     if ((current?.version ?? 0) !== expectedVersion) return null;
+    if (write.autoOptInAt !== undefined && (current?.autoOptIn?.at ?? null) !== write.autoOptInAt) {
+      return null;
+    }
     const policy: PlacementPolicy = {
       connectionId: write.connectionId,
       mode: current?.mode ?? write.modeIfNew,
@@ -1559,13 +1931,16 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       version: expectedVersion + 1,
       updatedAt: write.updatedAt,
       ...(current?.pausedAt !== undefined ? { pausedAt: current.pausedAt } : {}),
+      ...placementAutoFieldsOf(current?.autoOptIn, current?.autoDrop),
     };
     this.placementPolicies.set(write.connectionId, policy);
     return structuredClone(policy);
   }
 
-  async savePlacementPause(write: PlacementPauseWrite): Promise<PlacementPolicy> {
+  async savePlacementPause(write: PlacementPauseWrite): Promise<PlacementPauseSaved> {
     const current = this.placementPolicies.get(write.connectionId);
+    const replacedPausedAt = current?.pausedAt ?? null;
+    const pausedAt = write.pausedAt === null ? null : (replacedPausedAt ?? write.pausedAt);
     const policy: PlacementPolicy = {
       connectionId: write.connectionId,
       mode: current?.mode ?? write.modeIfNew,
@@ -1573,7 +1948,38 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       version: current?.version ?? 0,
       updatedAt: write.updatedAt,
       ...(current?.invalid ? { invalid: current.invalid } : {}),
-      ...(write.pausedAt === null ? {} : { pausedAt: write.pausedAt }),
+      ...(pausedAt === null ? {} : { pausedAt }),
+      ...placementAutoFieldsOf(current?.autoOptIn, current?.autoDrop),
+    };
+    this.placementPolicies.set(write.connectionId, policy);
+    return { policy: structuredClone(policy), replacedPausedAt };
+  }
+
+  async pausePlacementAuto(write: PlacementAutoPauseWrite): Promise<PlacementPolicy | null> {
+    const current = this.placementPolicies.get(write.connectionId);
+    if (current?.mode !== 'auto' || typeof current.pausedAt === 'number') return null;
+    const policy: PlacementPolicy = {
+      ...current,
+      pausedAt: write.pausedAt,
+      updatedAt: write.updatedAt,
+    };
+    this.placementPolicies.set(write.connectionId, policy);
+    return structuredClone(policy);
+  }
+
+  async dropPlacementAuto(write: PlacementAutoDropWrite): Promise<PlacementPolicy | null> {
+    const current = this.placementPolicies.get(write.connectionId);
+    if (current?.mode !== 'auto' || current.autoOptIn?.at !== write.optInAt) return null;
+    if (write.version !== undefined && current.version !== write.version) return null;
+    const policy: PlacementPolicy = {
+      connectionId: current.connectionId,
+      mode: 'approve',
+      settings: current.settings,
+      version: current.version,
+      updatedAt: write.updatedAt,
+      ...(current.invalid ? { invalid: current.invalid } : {}),
+      ...(current.pausedAt !== undefined ? { pausedAt: current.pausedAt } : {}),
+      autoDrop: structuredClone(write.drop),
     };
     this.placementPolicies.set(write.connectionId, policy);
     return structuredClone(policy);
@@ -1588,6 +1994,10 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     action: PlacementAction,
     steps: PlacementStep[],
   ): Promise<PlacementAction> {
+    return this.insertPlacementAction(action, steps);
+  }
+
+  private insertPlacementAction(action: PlacementAction, steps: PlacementStep[]): PlacementAction {
     if (this.placementActions.has(action.id)) {
       throw new Error(`Placement action ${action.id} already exists`);
     }
@@ -1601,15 +2011,39 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     return structuredClone(stored);
   }
 
+  async createPlacementRollback(
+    rollback: PlacementAction,
+    steps: PlacementStep[],
+    link: PlacementRollbackLink,
+  ): Promise<{ rollback: PlacementAction; original: PlacementAction } | null> {
+    if (rollback.rollbackOf === null) {
+      throw new Error(`Placement rollback ${rollback.id} rolls back no action`);
+    }
+    const current = this.placementActions.get(rollback.rollbackOf);
+    if (
+      !current ||
+      !link.from.includes(current.state) ||
+      current.rolledBackBy !== link.rolledBackBy
+    ) {
+      return null;
+    }
+    const created = this.insertPlacementAction(rollback, steps);
+    const original = { ...current, rolledBackBy: rollback.id };
+    this.placementActions.set(original.id, original);
+    return { rollback: created, original: structuredClone(original) };
+  }
+
   async createPlacementActionIfNoneOpen(
     action: PlacementAction,
     steps: PlacementStep[],
+    options: PlacementCreateOptions = {},
   ): Promise<PlacementAction | null> {
     const taken = [...this.placementActions.values()].some(
       (each) =>
         each.connectionId === action.connectionId &&
-        each.sourceShardId === action.sourceShardId &&
-        PLACEMENT_OPEN_STATES.includes(each.state),
+        PLACEMENT_OPEN_STATES.includes(each.state) &&
+        (each.sourceShardId === action.sourceShardId ||
+          (options.aloneOnConnection === true && each.state !== 'proposed')),
     );
     return taken ? null : this.createPlacementAction(action, steps);
   }
@@ -1639,6 +2073,11 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
           (!params.startedOnly || action.startedAt !== null) &&
           (params.verifiedFrom === undefined ||
             (action.verifiedAt !== null && action.verifiedAt >= params.verifiedFrom)) &&
+          (params.endedFrom === undefined ||
+            (action.endedAt !== null && action.endedAt >= params.endedFrom)) &&
+          (params.openOrEndedFrom === undefined ||
+            action.endedAt === null ||
+            action.endedAt >= params.openOrEndedFrom) &&
           (params.from === undefined || action.createdAt >= params.from) &&
           (params.to === undefined || action.createdAt <= params.to) &&
           (!after ||
@@ -1676,6 +2115,19 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       (expect.anomalyEventIds !== undefined &&
         current.anomalyEventIds.length !== expect.anomalyEventIds) ||
       (expect.rolledBackBy !== undefined && current.rolledBackBy !== expect.rolledBackBy)
+    ) {
+      return null;
+    }
+    if (
+      patch.state === 'approved' &&
+      [...this.placementActions.values()].some(
+        (other) =>
+          other.id !== id &&
+          other.connectionId === current.connectionId &&
+          other.modeAtCreation === 'auto' &&
+          other.state !== 'proposed' &&
+          PLACEMENT_OPEN_STATES.includes(other.state),
+      )
     ) {
       return null;
     }
@@ -1765,10 +2217,16 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     const steps = this.placementSteps.get(actionId);
     const position = steps?.findIndex((each) => each.index === index) ?? -1;
     if (!steps || position < 0 || steps[position].state !== 'planned') return null;
+    const { requireAuto, ...written } = claim;
+    if (requireAuto) {
+      const connectionId = this.placementActions.get(actionId)?.connectionId;
+      const mode = connectionId ? this.placementPolicies.get(connectionId)?.mode : undefined;
+      if (mode !== undefined && mode !== 'auto') return null;
+    }
     this.placementClaims += 1;
     const next: PlacementStep = {
       ...steps[position],
-      ...claim,
+      ...written,
       state: 'sending',
       claimOrder: this.placementClaims,
     };
@@ -1780,6 +2238,7 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     let freed = 0;
     for (const [nodeId, lock] of this.placementLocks) {
       const action = this.placementActions.get(lock.actionId);
+      if (lock.actionId.startsWith(ACTION_ID_PREFIX)) continue;
       if (!action || PLACEMENT_TERMINAL_STATES.includes(action.state)) {
         this.placementLocks.delete(nodeId);
         freed++;
@@ -1821,6 +2280,179 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       }
     }
     return pruned;
+  }
+
+  private actionModes = new Map<string, { kind: string; mode: ActionMode; updatedAt: number }>();
+  private actions = new Map<string, Action>();
+
+  async getActionModes(
+    connectionId: string,
+  ): Promise<{ kind: string; mode: ActionMode; updatedAt: number }[]> {
+    return [...this.actionModes.entries()]
+      .filter(([key]) => key.startsWith(`${connectionId}\u0000`))
+      .map(([, value]) => ({ ...value }))
+      .sort((a, b) => (a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0));
+  }
+
+  async saveActionMode(
+    connectionId: string,
+    kind: string,
+    mode: ActionMode,
+    updatedAt: number,
+  ): Promise<void> {
+    this.actionModes.set(`${connectionId}\u0000${kind}`, { kind, mode, updatedAt });
+  }
+
+  async createActionIfNoneOpen(action: Action): Promise<Action | null> {
+    assertNewAction(action);
+    if (this.actions.has(action.id)) throw new Error(`Action ${action.id} already exists`);
+    const taken = [...this.actions.values()].some(
+      (each) =>
+        each.connectionId === action.connectionId &&
+        each.kind === action.kind &&
+        each.findingKey === action.findingKey &&
+        ACTION_OPEN_STATES.includes(each.state),
+    );
+    if (taken) return null;
+    this.actions.set(action.id, structuredClone(action));
+    return structuredClone(action);
+  }
+
+  async getAction(id: string): Promise<Action | null> {
+    const action = this.actions.get(id);
+    return action ? structuredClone(action) : null;
+  }
+
+  async listActions(connectionId: string | null, params: ActionListParams): Promise<ActionPage> {
+    const limit = actionPageLimit(params.limit);
+    const after = params.cursor ? parseActionCursor(params.cursor) : null;
+    const matching = [...this.actions.values()]
+      .filter(
+        (action) =>
+          (connectionId === null || action.connectionId === connectionId) &&
+          (!params.states || params.states.includes(action.state)) &&
+          (!params.kinds || params.kinds.includes(action.kind)) &&
+          (params.findingKey === undefined || action.findingKey === params.findingKey) &&
+          (params.createdFrom === undefined || action.createdAt >= params.createdFrom) &&
+          (!after ||
+            action.createdAt < after.createdAt ||
+            (action.createdAt === after.createdAt && action.id < after.id)),
+      )
+      .sort((a, b) => b.createdAt - a.createdAt || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
+    const items = matching.slice(0, limit);
+    return {
+      items: structuredClone(items),
+      nextCursor: matching.length > limit ? actionCursor(items[items.length - 1]) : null,
+    };
+  }
+
+  async listOpenActions(): Promise<Action[]> {
+    return structuredClone(
+      [...this.actions.values()]
+        .filter((action) => ACTION_OPEN_STATES.includes(action.state))
+        .sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)),
+    );
+  }
+
+  async transitionAction(
+    id: string,
+    from: readonly ActionState[],
+    patch: ActionPatch,
+  ): Promise<Action | null> {
+    assertActionMove(id, from, patch.state);
+    const current = this.actions.get(id);
+    if (!current || !from.includes(current.state)) return null;
+    const endStamp = patch.endedAt == null ? actionEndStamp(patch.state, Date.now()) : null;
+    const next: Action = {
+      ...current,
+      ...(definedOf(patch) as Partial<Action>),
+      ...(endStamp === null ? {} : { endedAt: current.endedAt ?? endStamp }),
+      id,
+      connectionId: current.connectionId,
+      kind: current.kind,
+      findingKey: current.findingKey,
+    };
+    if (next.state === 'running') {
+      const nodeIds = [...new Set(next.nodeIds)];
+      if (
+        nodeIds.length === 0 ||
+        nodeIds.some((nodeId) => {
+          const holder = this.placementLocks.get(nodeId)?.actionId;
+          return holder !== undefined && holder !== id;
+        })
+      ) {
+        return null;
+      }
+      const acquiredAt = next.startedAt ?? Date.now();
+      for (const nodeId of nodeIds) {
+        if (!this.placementLocks.has(nodeId)) {
+          this.placementLocks.set(nodeId, { actionId: id, acquiredAt });
+        }
+      }
+    }
+    this.actions.set(id, next);
+    if (ACTION_TERMINAL_STATES.includes(next.state)) {
+      for (const [nodeId, lock] of this.placementLocks) {
+        if (lock.actionId === id) this.placementLocks.delete(nodeId);
+      }
+    }
+    return structuredClone(next);
+  }
+
+  async getNodeLockHolders(nodeIds: readonly string[]): Promise<Record<string, string>> {
+    const holders: Record<string, string> = {};
+    for (const nodeId of nodeIds) {
+      const lock = this.placementLocks.get(nodeId);
+      if (lock) holders[nodeId] = lock.actionId;
+    }
+    return holders;
+  }
+
+  async freeOrphanedActionLocks(): Promise<number> {
+    let freed = 0;
+    for (const [nodeId, lock] of this.placementLocks) {
+      if (!lock.actionId.startsWith(ACTION_ID_PREFIX)) continue;
+      if (this.actions.get(lock.actionId)?.state !== 'running') {
+        this.placementLocks.delete(nodeId);
+        freed++;
+      }
+    }
+    return freed;
+  }
+
+  async pruneActions(before: number): Promise<number> {
+    let pruned = 0;
+    for (const [id, action] of this.actions) {
+      if (
+        !ACTION_OPEN_STATES.includes(action.state) &&
+        action.endedAt !== null &&
+        action.endedAt < before
+      ) {
+        this.actions.delete(id);
+        pruned++;
+      }
+    }
+    return pruned;
+  }
+
+  private actionIgnores = new Map<string, ActionIgnore>();
+
+  async listActionIgnores(connectionId: string, kind?: string): Promise<ActionIgnore[]> {
+    return [...this.actionIgnores.values()]
+      .filter((each) => each.connectionId === connectionId && (!kind || each.kind === kind))
+      .map((each) => ({ ...each }))
+      .sort((a, b) => a.createdAt - b.createdAt || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  }
+
+  async addActionIgnore(ignore: ActionIgnore): Promise<boolean> {
+    const id = `${ignore.connectionId}\u0000${ignore.kind}\u0000${ignore.key}`;
+    if (this.actionIgnores.has(id)) return false;
+    this.actionIgnores.set(id, { ...ignore });
+    return true;
+  }
+
+  async removeActionIgnore(connectionId: string, kind: string, key: string): Promise<boolean> {
+    return this.actionIgnores.delete(`${connectionId}\u0000${kind}\u0000${key}`);
   }
 
   private kvCacheSnapshots: KvCacheFootprintSnapshot[] = [];
@@ -2522,6 +3154,19 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
   async deleteConnection(id: string): Promise<void> {
     this.connections.delete(id);
     this.placementPolicies.delete(id);
+    for (const [actionId, action] of this.actions) {
+      if (action.connectionId !== id) continue;
+      for (const [nodeId, lock] of this.placementLocks) {
+        if (lock.actionId === actionId) this.placementLocks.delete(nodeId);
+      }
+      this.actions.delete(actionId);
+    }
+    for (const key of this.actionModes.keys()) {
+      if (key.startsWith(`${id}\u0000`)) this.actionModes.delete(key);
+    }
+    for (const key of this.actionIgnores.keys()) {
+      if (key.startsWith(`${id}\u0000`)) this.actionIgnores.delete(key);
+    }
   }
 
   async updateConnection(id: string, updates: Partial<DatabaseConnectionConfig>): Promise<void> {
@@ -2966,9 +3611,14 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     return session ? { ...session } : null;
   }
 
-  async updateCaptureSession(id: string, patch: CaptureSessionPatch): Promise<boolean> {
+  async updateCaptureSession(
+    id: string,
+    patch: CaptureSessionPatch,
+    options: UpdateCaptureSessionOptions = {},
+  ): Promise<boolean> {
     const session = this.captureSessions.get(id);
     if (!session) return false;
+    if (options.ifStatus !== undefined && session.status !== options.ifStatus) return false;
     if (patch.status !== undefined) session.status = patch.status;
     if (patch.endedAt !== undefined) session.endedAt = patch.endedAt;
     if (patch.durationMs !== undefined) session.durationMs = patch.durationMs;
@@ -2989,6 +3639,25 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       .filter((c) => c.sessionId === sessionId)
       .sort((a, b) => a.chunkIndex - b.chunkIndex)
       .map((c) => ({ ...c, bytes: Buffer.from(c.bytes) }));
+  }
+
+  async getCaptureChunkStats(sessionId: string): Promise<CaptureChunkStats | null> {
+    let overall: CaptureChunkStats | null = null;
+    for (const c of this.captureChunks) {
+      if (c.sessionId !== sessionId) continue;
+      const bytes = c.bytes.length + 1;
+      overall ??= { lastTs: c.lastTs, byteCount: 0, lineCount: 0, byNode: {} };
+      overall.lastTs = Math.max(overall.lastTs, c.lastTs);
+      overall.byteCount += bytes;
+      overall.lineCount += c.lineCount;
+      if (c.nodeId) {
+        const n = (overall.byNode[c.nodeId] ??= { lastTs: c.lastTs, byteCount: 0, lineCount: 0 });
+        n.lastTs = Math.max(n.lastTs, c.lastTs);
+        n.byteCount += bytes;
+        n.lineCount += c.lineCount;
+      }
+    }
+    return overall;
   }
 
   async getCaptureSessions(
@@ -3149,3 +3818,5 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     return this.activityRepo;
   }
 }
+
+

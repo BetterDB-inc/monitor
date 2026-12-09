@@ -779,12 +779,14 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
     }
 
     let clusterEnabled = false;
+    let clusterProbeFailed = false;
     try {
       const clusterInfo = await this.getInfo(['cluster']);
       clusterEnabled =
         (clusterInfo.cluster as Record<string, unknown> | undefined)?.cluster_enabled === '1';
     } catch {
       clusterEnabled = false;
+      clusterProbeFailed = true;
     }
 
     this.capabilities = {
@@ -799,6 +801,7 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
       hasConfig,
       hasVectorSearch,
       clusterEnabled,
+      clusterProbeFailed,
       // Non-Sentinel path: a Sentinel connection returns early above with
       // isSentinel: true, so reaching here means this is not a Sentinel.
       isSentinel: false,

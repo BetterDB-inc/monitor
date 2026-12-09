@@ -35,18 +35,23 @@ export class NodeCpuHistory {
   }
 
   rate(fromMs: number, toMs: number): Record<string, number> {
-    const first = new Map<string, { at: number; cpuSec: number }>();
-    const last = new Map<string, { at: number; cpuSec: number }>();
+    const previous = new Map<string, { at: number; cpuSec: number }>();
+    const spent = new Map<string, { at: number; cpuSec: number }>();
     for (const read of this.within(fromMs, toMs)) {
       for (const [node, cpuSec] of Object.entries(read.cpuSecByNode)) {
         const at = read.atByNode[node] ?? read.at;
-        if (!first.has(node)) first.set(node, { at, cpuSec });
-        last.set(node, { at, cpuSec });
+        const before = previous.get(node);
+        previous.set(node, { at, cpuSec });
+        if (!before || nodeCpuRate(before, { at, cpuSec }) === null) continue;
+        const sum = spent.get(node) ?? { at: 0, cpuSec: 0 };
+        sum.at += at - before.at;
+        sum.cpuSec += cpuSec - before.cpuSec;
+        spent.set(node, sum);
       }
     }
     const rates: Record<string, number> = {};
-    for (const [node, start] of first) {
-      const rate = nodeCpuRate(start, last.get(node)!);
+    for (const [node, sum] of spent) {
+      const rate = nodeCpuRate({ at: 0, cpuSec: 0 }, sum);
       if (rate !== null) rates[node] = rate;
     }
     return rates;

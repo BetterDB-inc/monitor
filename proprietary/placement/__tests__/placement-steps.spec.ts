@@ -864,6 +864,64 @@ describe('actionRunView', () => {
     expect(view).toMatchObject({ state: run, rollback, verdict: 'worse' });
   });
 
+  it('shows the rollback of a blocked move as done once its linked rollback moved it back', () => {
+    const done = steps().map((each) => ({ ...each, state: 'done' as const }));
+    const view = actionRunView(
+      action({
+        state: 'rollback_blocked',
+        verdict: { verdict: 'worse', worse: [] },
+        verifiedAt: NOW,
+        rolledBackBy: 'r2',
+      }),
+      done,
+      'rolled_back',
+    );
+
+    expect(view).toMatchObject({ state: 'cancelled', rollback: 'done' });
+  });
+
+  it.each([
+    ['rolled_back', 'cancelled', 'done'],
+    ['rollback_failed', 'failed', 'failed'],
+    ['rollback_blocked', 'failed', 'blocked'],
+    ['expired', 'failed', 'blocked'],
+    ['aborted', 'failed', 'failed'],
+    ['failed', 'failed', 'failed'],
+  ] as const)(
+    'shows a rolling_back move whose linked rollback ended %s as a %s run',
+    (linked, run, rollback) => {
+      const done = steps().map((each) => ({ ...each, state: 'done' as const }));
+      const view = actionRunView(
+        action({
+          state: 'rolling_back',
+          verdict: { verdict: 'worse', worse: [] },
+          verifiedAt: NOW,
+          rolledBackBy: 'r1',
+        }),
+        done,
+        linked,
+      );
+
+      expect(view).toMatchObject({ state: run, rollback, verdict: 'worse' });
+    },
+  );
+
+  it('keeps the state of a move that passed once its rollback by hand ended', () => {
+    const done = steps().map((each) => ({ ...each, state: 'done' as const }));
+    const view = actionRunView(
+      action({
+        state: 'succeeded',
+        verdict: { verdict: 'pass', worse: [] },
+        verifiedAt: NOW,
+        rolledBackBy: 'r1',
+      }),
+      done,
+      'rolled_back',
+    );
+
+    expect(view).toMatchObject({ state: 'succeeded', rollback: 'done' });
+  });
+
   it('leaves out the rollback of a move that was not rolled back', () => {
     expect(actionRunView(action({ state: 'succeeded' }), steps()).rollback).toBeUndefined();
   });

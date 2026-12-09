@@ -1,7 +1,10 @@
 import { useState } from 'react';
 import {
+  PLACEMENT_PING_TIMEOUT_MS,
   PLACEMENT_PROPOSAL_ENDED,
   PLACEMENT_PROPOSAL_TTL_MS,
+  autoBudgetOf,
+  placementLatencyLimitMs,
   placementRollbackRefusal,
   placementVerdictOf,
 } from '@betterdb/shared';
@@ -29,7 +32,12 @@ import type { RebalancePlan } from '../../types/anomaly';
 import type { DiscoveredNode } from '../../types/cluster';
 import { describeMove, describeWarning } from '../anomalies/RebalanceSuggestion';
 import { refusalOf } from '../anomalies/placement-refusal';
-import { PLACEMENT_INCONCLUSIVE, formatRatio, slotRangeLabels } from '../anomalies/anomaly-display';
+import {
+  PLACEMENT_INCONCLUSIVE,
+  clockTime,
+  formatRatio,
+  slotRangeLabels,
+} from '../anomalies/anomaly-display';
 import { Button } from '../ui/button';
 import {
   Dialog,
@@ -61,13 +69,6 @@ const REFUSED: Record<string, string> = {
   too_old: 'It ended more than 24 hours ago.',
   state: 'It was rolled back already, or it is not a move that can be rolled back.',
 };
-
-export function clockTime(at: number): string {
-  const date = new Date(at);
-  const time = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  if (date.toDateString() === new Date().toDateString()) return time;
-  return `${date.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${time}`;
-}
 
 function refusal(err: unknown): string {
   return refusalOf(err, REFUSED).message;
@@ -214,25 +215,45 @@ function windowText(window: PlacementMaintenanceWindow): string {
   return `${days} from ${window.start} UTC for ${window.durationMinutes} minutes`;
 }
 
-const PING_TIMEOUT_MS = 900;
-
 function latencyRule(abortLatencyMs: number): string {
   const rule = 'Waits or stops while a source or target node answers PING slower than';
-  return abortLatencyMs > PING_TIMEOUT_MS
-    ? `${rule} ${PING_TIMEOUT_MS} ms: abortLatencyMs is ${abortLatencyMs} ms, but a PING times out after ${PING_TIMEOUT_MS} ms.`
-    : `${rule} ${abortLatencyMs} ms.`;
+  const limit = placementLatencyLimitMs({ abortLatencyMs });
+  if (limit > PLACEMENT_PING_TIMEOUT_MS) {
+    return `${rule} ${PLACEMENT_PING_TIMEOUT_MS} ms: abortLatencyMs is ${abortLatencyMs} ms, but a PING times out after ${PLACEMENT_PING_TIMEOUT_MS} ms.`;
+  }
+  if (limit > abortLatencyMs) {
+    return `${rule} ${limit} ms: abortLatencyMs is ${abortLatencyMs} ms, but the limit is never under ${limit} ms.`;
+  }
+  return `${rule} ${limit} ms.`;
+}
+
+function budgetRules(moves: number, bytes: number): string[] {
+  return [
+    `At most ${moves} move${moves === 1 ? '' : 's'} an hour.`,
+    `At most ${formatBytes(bytes)} moved an hour.`,
+  ];
 }
 
 function policyRules(settings: PlacementSettings): string[] {
-  const moves = settings.maxMigrationsPerHour;
   return [
     `Aims to bring the hot shard under ${formatRatio(settings.resolveRatio)} the median.`,
-    `At most ${moves} move${moves === 1 ? '' : 's'} an hour.`,
-    `At most ${formatBytes(settings.maxBytesPerHour)} moved an hour.`,
+    ...budgetRules(settings.maxMigrationsPerHour, settings.maxBytesPerHour),
     latencyRule(settings.abortLatencyMs),
     settings.maintenanceWindows.length === 0
       ? 'No maintenance windows.'
       : `Maintenance windows: ${settings.maintenanceWindows.map(windowText).join('; ')}. Outside them an approval still runs, with a warning.`,
+  ];
+}
+
+export function autoRules(settings: PlacementSettings): string[] {
+  const budget = autoBudgetOf(settings);
+  return [
+    `Aims to bring the hot shard under ${formatRatio(settings.resolveRatio)} the median.`,
+    ...budgetRules(budget.maxMigrationsPerHour, budget.maxBytesPerHour),
+    latencyRule(settings.abortLatencyMs),
+    settings.maintenanceWindows.length === 0
+      ? 'Runs at any time: no maintenance windows set.'
+      : `Runs only inside the maintenance windows: ${settings.maintenanceWindows.map(windowText).join('; ')}.`,
   ];
 }
 
@@ -591,13 +612,16 @@ export function PlacementActions({
   pausedAt,
   settings,
   mode,
+  storedMode = mode,
 }: {
   connectionId: string;
   pausedAt: number | null;
   settings: PlacementSettings;
   mode: PlacementMode;
+  storedMode?: PlacementMode;
 }) {
   const approving = mode === 'approve';
+  const pausable = storedMode === 'approve' || storedMode === 'auto';
   const canMutate = useCanMutate();
   const { actions, finished, error, approve, reject, cancel, rollBack } =
     usePlacementActions(connectionId);
@@ -624,7 +648,7 @@ export function PlacementActions({
   });
   return (
     <div className="space-y-3">
-      <PauseControl connectionId={connectionId} pausedAt={pausedAt} canPause={approving} />
+      <PauseControl connectionId={connectionId} pausedAt={pausedAt} canPause={approving || pausable} />
       {approving && !canMutate && (
         <p className="text-muted-foreground">
           Only an admin can approve, reject, cancel, roll back or pause slot moves.

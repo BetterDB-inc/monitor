@@ -1017,7 +1017,7 @@ function describeKeyLevel(
 
 const NO_PLAN_SENTENCES: Partial<Record<RebalanceNoPlanReason, string>> = {
   cluster_hot:
-    ' Rebalancing will not help: no other shard has room for this load. Consider adding a shard.',
+    ' Rebalancing will not help: no other shard has room for this load. See the scaling recommendation for this cluster.',
   no_target: ' No rebalance is suggested: no other primary can take slots.',
   too_many_targets:
     ' No rebalance is suggested: this load would have to be spread over too many shards.',

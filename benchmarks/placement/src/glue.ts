@@ -6,7 +6,9 @@ import {
   type HashTagRead,
   type HotKeyRead,
   type HotKeyReader,
+  type PlacementRunner,
   type PlacementSupportFacts,
+  type RebalancePlan,
   type RebalancePolicy,
   type RebalanceShard,
   type ShardLoadSample,
@@ -20,15 +22,20 @@ import {
   isManagedProviderBuild,
   managedPlacementProvider,
   migrateSlotsListed,
+  moduleRefusalOf,
+  modulesBlockingMigration,
   placementPrimaryFacts,
   readSlotNames,
   sampleHotKeys,
+  slotsOf,
 } from './product';
 
 export interface PrimaryReply {
   address: string;
   info: Record<string, Record<string, string> | undefined> | null;
   commandInfo: unknown;
+  /** The INFO modules reply, or null when it could not be read. */
+  modules: string | null;
 }
 
 export interface InstallFacts {
@@ -42,6 +49,7 @@ export interface InstallFacts {
   rebalanceRefusal: string | null;
   env: Record<string, string | undefined>;
   signIn: boolean;
+  enterprise: boolean;
 }
 
 export function rebalanceShards(
@@ -66,22 +74,28 @@ export function supportFacts(install: InstallFacts): PlacementSupportFacts {
             reply.address,
             reply.info ?? undefined,
             migrateSlotsListed(reply.commandInfo),
+            reply.modules === null ? null : modulesBlockingMigration(reply.modules),
           ),
         )
       : null;
   const managedBuild = primaries?.find((primary) => isManagedProviderBuild(primary.serverInfo));
   return {
     clusterEnabled: install.clusterEnabled,
+    clusterUnread: false,
     managedProvider: managedPlacementProvider(install.host, managedBuild?.serverInfo),
     clusterWideView: !install.perNodeConnections,
     slotStats: install.slotStatsTopN > 0 && install.slotStatsCommand,
     dialsDataNodes: install.dialsDataNodes,
     primaries,
     aclDenied: install.rebalanceRefusal !== null && isAclRefusal(install.rebalanceRefusal),
+    moduleRefused:
+      install.rebalanceRefusal === null ? null : moduleRefusalOf(install.rebalanceRefusal),
     slotMigrationFlag: String(install.env.BETTERDB_SLOT_MIGRATION) === 'true',
     memoryStorage: String(install.env.STORAGE_TYPE ?? 'memory') === 'memory',
     signIn: install.signIn,
     cloud: isCloudModeValue(install.env.CLOUD_MODE),
+    autoFlag: String(install.env.BETTERDB_PLACEMENT_AUTO) === 'true',
+    autoEntitled: install.enterprise,
   };
 }
 
@@ -118,6 +132,24 @@ export function hotShardAdvice(
   read: HotShardRead,
 ): HashTagAdvice {
   return hashTagAdvice(read.hashTags, tracker.slotsOf(shardId), tracker.medianKeyCount());
+}
+
+export async function churnSlots(
+  runner: PlacementRunner,
+  seedId: string,
+  moves: RebalancePlan['moves'],
+  settings: PlacementSettings,
+  now: number,
+): Promise<{ cooldown: number; noReturn: number }> {
+  const { cooldown, noReturn } = await runner.cooldownOf(seedId, settings, now);
+  const counted = { cooldown: 0, noReturn: 0 };
+  for (const move of moves) {
+    for (const slot of slotsOf(move.ranges)) {
+      if (cooldown.has(slot)) counted.cooldown += 1;
+      else if (noReturn.get(slot)?.has(move.targetShardId)) counted.noReturn += 1;
+    }
+  }
+  return counted;
 }
 
 export function rebalancePolicyOf(settings: PlacementSettings, jobsUsed = 0): RebalancePolicy {

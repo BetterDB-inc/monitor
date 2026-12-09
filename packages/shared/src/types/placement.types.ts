@@ -52,6 +52,14 @@ export const DEFAULT_PLACEMENT_SETTINGS: Readonly<PlacementSettings> = Object.fr
   autoRollback: true,
 });
 
+export const PLACEMENT_LATENCY_FLOOR_MS = 50;
+
+export const PLACEMENT_PING_TIMEOUT_MS = 900;
+
+export function placementLatencyLimitMs(settings: Pick<PlacementSettings, 'abortLatencyMs'>): number {
+  return Math.max(PLACEMENT_LATENCY_FLOOR_MS, settings.abortLatencyMs);
+}
+
 export const PLACEMENT_RESOLVE_RATIO_CAP = 1.5;
 
 export const PLACEMENT_NODE_CPU_KEEP_MS = 60 * 60_000;
@@ -87,9 +95,59 @@ export interface PlacementPolicy {
   updatedAt: number;
   invalid?: PlacementPolicyInvalid;
   pausedAt?: number;
+  autoOptIn?: PlacementAutoOptIn;
+  autoDrop?: PlacementAutoDrop;
 }
 
-export type PlacementModeWrite = Pick<PlacementPolicy, 'connectionId' | 'mode' | 'updatedAt'>;
+export interface PlacementAutoDrop {
+  reason: PlacementModeChangeReason;
+  detail: string;
+  at: number;
+}
+
+export interface PlacementAutoDropWrite {
+  connectionId: string;
+  optInAt: number;
+  version?: number;
+  drop: PlacementAutoDrop;
+  updatedAt: number;
+}
+
+export interface PlacementAutoOptIn {
+  userId: string;
+  email: string | null;
+  at: number;
+  policyVersion: number;
+  host: string;
+  port: number;
+}
+
+export const PLACEMENT_MODE_CHANGE_REASONS = [
+  'admin',
+  'unsupported',
+  'circuit_breaker',
+  'policy_loosened',
+  'paused',
+  'foreign_job',
+] as const;
+
+export type PlacementModeChangeReason = (typeof PLACEMENT_MODE_CHANGE_REASONS)[number];
+
+export interface PlacementModeWrite
+  extends Pick<PlacementPolicy, 'connectionId' | 'mode' | 'updatedAt'> {
+  autoOptIn?: PlacementAutoOptIn | null;
+}
+
+export interface PlacementModeSaved {
+  policy: PlacementPolicy;
+  replacedMode: PlacementMode | null;
+}
+
+export interface PlacementAutoPauseWrite {
+  connectionId: string;
+  pausedAt: number;
+  updatedAt: number;
+}
 
 export interface PlacementPauseWrite {
   connectionId: string;
@@ -98,11 +156,17 @@ export interface PlacementPauseWrite {
   modeIfNew: PlacementMode;
 }
 
+export interface PlacementPauseSaved {
+  policy: PlacementPolicy;
+  replacedPausedAt: number | null;
+}
+
 export interface PlacementSettingsWrite {
   connectionId: string;
   settings: PlacementSettings;
   updatedAt: number;
   modeIfNew: PlacementMode;
+  autoOptInAt?: number | null;
 }
 
 export type PlacementSupportReason =
@@ -115,15 +179,20 @@ export type PlacementSupportReason =
   | 'server_version'
   | 'copy_only'
   | 'command_unavailable'
+  | 'module_unsupported'
   | 'acl'
   | 'flag_off'
   | 'memory_storage'
-  | 'no_sign_in';
+  | 'no_sign_in'
+  | 'tier'
+  | 'auto_flag_off'
+  | 'host_changed';
 
 export interface PlacementSupportIssue {
   reason: PlacementSupportReason;
   detail: string;
   provider?: string;
+  unread?: boolean;
 }
 
 export interface PlacementModeSupport {
@@ -150,6 +219,7 @@ export interface PlacementShardBalance {
   baselineRatio: number | null;
   trigger: PlacementTriggerState;
   warmUntil: number | null;
+  autoWarmUntil: number | null;
 }
 
 export type PlacementTriggerState = 'over' | 'under' | 'short_history';
@@ -160,6 +230,7 @@ export interface PlacementTriggerRead {
   coveredMs: number;
   firedAt: number | null;
   warmUntil: number | null;
+  autoWarmUntil: number | null;
 }
 
 export interface PlacementBalance {
@@ -175,10 +246,12 @@ export const PLACEMENT_SETTABLE_MODES: readonly PlacementMode[] = [
   'observe',
   'recommend',
   'approve',
+  'auto',
 ];
 
 export interface PlacementStatus {
   connectionId: string;
+  connectionName: string;
   mode: PlacementMode;
   effectiveMode: PlacementMode;
   selectableModes: PlacementMode[];
@@ -188,7 +261,25 @@ export interface PlacementStatus {
   policyVersion: number;
   policyInvalid: PlacementPolicyInvalid | null;
   pausedAt: number | null;
+  autoOptIn: PlacementAutoOptIn | null;
+  autoDrop: PlacementAutoDrop | null;
   recommendations: PlacementRecommendation[];
+}
+
+export type PlacementAutoHoldReason =
+  | 'busy'
+  | 'warming'
+  | 'unavailable'
+  | 'no_room'
+  | 'churn'
+  | 'gate'
+  | 'stopped';
+
+export interface PlacementAutoHold {
+  reason: PlacementAutoHoldReason;
+  detail: string;
+  until: number | null;
+  at: number;
 }
 
 export interface PlacementRecommendation {
@@ -196,6 +287,7 @@ export interface PlacementRecommendation {
   targetShardIds: string[];
   gate: PlacementGateResult;
   execution: { available: boolean; blockedBy?: string };
+  autoHold?: PlacementAutoHold | null;
 }
 
 export type PlacementBlockerKind =
@@ -430,6 +522,8 @@ export interface PlacementActionListParams {
   states?: PlacementActionState[];
   startedOnly?: boolean;
   verifiedFrom?: number;
+  endedFrom?: number;
+  openOrEndedFrom?: number;
   from?: number;
   to?: number;
   cursor?: string;
@@ -456,7 +550,9 @@ export type PlacementStepPatch = Partial<
   Omit<PlacementStep, 'actionId' | 'index' | 'sourceNodeId' | 'targetNodeId'>
 >;
 
-export type PlacementStepClaim = Pick<PlacementStep, 'jobsBefore' | 'sendingAt'>;
+export type PlacementStepClaim = Pick<PlacementStep, 'jobsBefore' | 'sendingAt'> & {
+  requireAuto?: boolean;
+};
 
 export type PlacementStepClaimHeld = Pick<PlacementStep, 'claimOrder' | 'sendingAt'>;
 

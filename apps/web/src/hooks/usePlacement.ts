@@ -14,8 +14,9 @@ import {
   type PlacementSettings,
   type PlacementStatus,
 } from '@betterdb/shared';
-import { ApiError } from '../api/client';
+import { ApiError, PaymentRequiredError } from '../api/client';
 import { placementApi, type PlacementConfirmedMove } from '../api/placement';
+import { useUpgradePrompt } from './useUpgradePrompt';
 import type { RebalancePlan, RebalanceRun } from '../types/anomaly';
 import type { DiscoveredNode } from '../types/cluster';
 import { useLicense } from './useLicense';
@@ -87,6 +88,7 @@ export function usePlacement(connectionId: string | undefined, enabled = true) {
   const { hasFeature } = useLicense();
   const licensed = hasFeature(Feature.ANOMALY_DETECTION);
   const queryClient = useQueryClient();
+  const { showUpgradePrompt } = useUpgradePrompt();
   const { data, error } = usePolling<PlacementStatus>({
     fetcher: (signal) => placementApi.get(connectionId as string, signal),
     interval: POLL_INTERVAL_MS,
@@ -98,12 +100,18 @@ export function usePlacement(connectionId: string | undefined, enabled = true) {
     reset,
     isPending,
     error: modeError,
-  } = useMutation<PlacementStatus, Error, PlacementMode>({
-    mutationFn: (mode) => placementApi.setMode(connectionId as string, mode),
+  } = useMutation<PlacementStatus, Error, { mode: PlacementMode; confirmName?: string }>({
+    mutationFn: ({ mode, confirmName }) =>
+      confirmName === undefined
+        ? placementApi.setMode(connectionId as string, mode)
+        : placementApi.setMode(connectionId as string, mode, confirmName),
     onSuccess: async (status) => {
       await queryClient.cancelQueries({ queryKey: placementQueryKey(connectionId) });
       queryClient.setQueryData(placementQueryKey(connectionId), status);
       await queryClient.invalidateQueries({ queryKey: ['open-hot-shards', connectionId] });
+    },
+    onError: (err) => {
+      if (err instanceof PaymentRequiredError) showUpgradePrompt(err);
     },
   });
 
@@ -133,8 +141,8 @@ export function usePlacement(connectionId: string | undefined, enabled = true) {
     licensed,
     status: enabled && licensed && connectionId ? (data ?? undefined) : undefined,
     error,
-    setMode: (mode: PlacementMode) => {
-      if (connectionId) mutate(mode);
+    setMode: (mode: PlacementMode, confirmName?: string) => {
+      if (connectionId) mutate({ mode, confirmName });
     },
     saving: isPending,
     modeError,

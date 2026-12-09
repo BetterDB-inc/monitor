@@ -7,6 +7,7 @@ import {
   AnomalySeverity,
   MetricType,
   RecommendationValue,
+  SEVERITY_RANK,
   mergeRecommendationValues,
 } from './types';
 import { SequenceRule, fills, leadOf, opensAt } from './sequence-rules';
@@ -71,13 +72,51 @@ export interface IncidentTimeline {
   };
 }
 
-export type RuleStepEvent = Pick<AnomalyEvent, 'metricType' | 'connectionId' | 'nodeAddr' | 'timestamp'> &
-  Partial<Pick<AnomalyEvent, 'anomalyType' | 'retryTrigger'>>;
+export type ShardIdentity = { nodeId: string; shardId?: string };
 
-type EventSource = Pick<AnomalyEvent, 'connectionId' | 'nodeAddr'>;
+export type RuleStepEvent = Pick<AnomalyEvent, 'metricType' | 'connectionId' | 'nodeAddr' | 'timestamp'> &
+  Partial<Pick<AnomalyEvent, 'anomalyType' | 'retryTrigger' | 'severity'>> & {
+    node?: ShardIdentity;
+    peerNode?: ShardIdentity;
+  };
+
+type ShardSource = { node?: ShardIdentity; peerNode?: ShardIdentity };
+type EventSource = Pick<AnomalyEvent, 'connectionId' | 'nodeAddr'> & ShardSource;
+
+export const shardIdentity = (node: ShardIdentity): ShardIdentity =>
+  node.shardId ? { nodeId: node.nodeId, shardId: node.shardId } : { nodeId: node.nodeId };
+
+function shardKeysOf(event: ShardSource): Set<string> {
+  const keys = new Set<string>();
+  for (const node of [event.node, event.peerNode]) {
+    if (!node) continue;
+    keys.add(`node:${node.nodeId}`);
+    if (node.shardId) keys.add(`shard:${node.shardId}`);
+  }
+  return keys;
+}
+
+/**
+ * Two events are on one shard when they share a node or a shard id. A slot migration counts its
+ * target as well as its source. An event whose node is not known is on no shard.
+ */
+export function sameShard(a: ShardSource, b: ShardSource): boolean {
+  const keys = shardKeysOf(a);
+  if (keys.size === 0) return false;
+  for (const key of shardKeysOf(b)) if (keys.has(key)) return true;
+  return false;
+}
 
 export function sameSource(a: EventSource, b: EventSource): boolean {
   return a.connectionId === b.connectionId && (a.nodeAddr ?? '') === (b.nodeAddr ?? '');
+}
+
+export function sourceMatches(
+  rule: Pick<SequenceRule, 'sameConnection' | 'sameShard'>,
+  a: EventSource,
+  b: EventSource,
+): boolean {
+  return (!rule.sameConnection || sameSource(a, b)) && (!rule.sameShard || sameShard(a, b));
 }
 
 function sourceKey(event: EventSource): string {
@@ -154,12 +193,6 @@ export const RESOLVER_BACKED_METRICS: ReadonlySet<MetricType> = new Set([
   MetricType.SLOT_MIGRATION_STUCK,
 ]);
 
-const SEVERITY_RANK: Record<AnomalySeverity, number> = {
-  [AnomalySeverity.INFO]: 0,
-  [AnomalySeverity.WARNING]: 1,
-  [AnomalySeverity.CRITICAL]: 2,
-};
-
 export function maxSeverity(severities: AnomalySeverity[]): AnomalySeverity {
   return severities.reduce(
     (max, s) => (SEVERITY_RANK[s] > SEVERITY_RANK[max] ? s : max),
@@ -173,7 +206,10 @@ export function mergeRuleSteps(
 ): RuleStepEvent[] {
   const steps = new Map<string, RuleStepEvent>();
   for (const step of [...known, ...seen]) {
-    steps.set(`${step.metricType}\u0000${sourceKey(step)}\u0000${step.timestamp}`, step);
+    // Severity is part of the key: one poll can raise a warning and a critical event of one metric.
+    const key = `${step.metricType}\u0000${sourceKey(step)}\u0000${step.timestamp}`;
+    const nodes = `${step.node?.nodeId ?? ''}\u0001${step.peerNode?.nodeId ?? ''}`;
+    steps.set(`${key}\u0000${step.severity ?? ''}\u0000${nodes}`, step);
   }
   return [...steps.values()].sort((a, b) => a.timestamp - b.timestamp);
 }
@@ -214,7 +250,7 @@ export function matchSequence<E extends RuleStepEvent>(
       (e) =>
         !matched.includes(e) &&
         fills(rule, step, e) &&
-        (!rule.sameConnection || sameSource(e, first)) &&
+        sourceMatches(rule, e, first) &&
         e.timestamp >= reached - lead &&
         Math.max(reached, e.timestamp) - Math.min(earliest, e.timestamp) <= rule.maxSpanMs,
     );
@@ -240,7 +276,7 @@ export function matchSequence<E extends RuleStepEvent>(
       (e) =>
         !matched.includes(e) &&
         fills(rule, rule.optionalMetrics, e) &&
-        (!rule.sameConnection || sameSource(e, first)) &&
+        sourceMatches(rule, e, first) &&
         Math.abs(e.timestamp - first.timestamp) <= rule.maxSpanMs,
     );
     return [...matched, ...optional];
@@ -256,14 +292,13 @@ export function reachesStep(
 ): boolean {
   const candidates = earlier
     .filter(
-      (e) =>
-        e.timestamp <= event.timestamp &&
-        (!rule.sameConnection || sameSource(e, event)),
+      (e) => e.timestamp <= event.timestamp && sourceMatches({ sameConnection: rule.sameConnection }, e, event),
     )
     .sort((a, b) => a.timestamp - b.timestamp);
   return candidates.some((first) => {
     const opened = opensAt(rule, first);
     if (opened === null || opened >= stepIndex) return false;
+    if (!sourceMatches({ sameShard: rule.sameShard }, first, event)) return false;
     if (event.timestamp - first.timestamp > rule.maxSpanMs) return false;
     const used: RuleStepEvent[] = [first];
     let reached = first.timestamp;
@@ -274,6 +309,7 @@ export function reachesStep(
         (e) =>
           !used.includes(e) &&
           fills(rule, rule.steps[i], e) &&
+          sourceMatches({ sameShard: rule.sameShard }, e, first) &&
           e.timestamp >= reached - lead &&
           event.timestamp - Math.min(earliest, e.timestamp) <= rule.maxSpanMs,
       );
@@ -291,10 +327,20 @@ export function matchedBefore(
   event: RuleStepEvent,
   rule: SequenceRule,
 ): boolean {
+  // The shard is checked against the first step, not each earlier event against this one: a
+  // migration from A to B takes errors on B and a retry on A, which are not on one shard.
   const pool = earlier.filter(
-    (e) => e.timestamp <= event.timestamp && (!rule.sameConnection || sameSource(e, event)),
+    (e) => e.timestamp <= event.timestamp && sourceMatches({ sameConnection: rule.sameConnection }, e, event),
   );
-  return matchSequence(pool, rule, (matched) => event.timestamp - matched[0].timestamp <= rule.maxSpanMs) !== null;
+  return (
+    matchSequence(
+      pool,
+      rule,
+      (matched) =>
+        event.timestamp - matched[0].timestamp <= rule.maxSpanMs &&
+        sourceMatches({ sameShard: rule.sameShard }, matched[0], event),
+    ) !== null
+  );
 }
 
 export function precedesLeadStep(
@@ -309,7 +355,7 @@ export function precedesLeadStep(
       earlier.some(
         (e) =>
           fills(rule, step, e) &&
-          (!rule.sameConnection || sameSource(e, event)) &&
+          sourceMatches(rule, e, event) &&
           e.timestamp <= event.timestamp &&
           event.timestamp - e.timestamp <= lead,
       )
@@ -677,7 +723,9 @@ export class IncidentTimelineBuilder {
       if (!sequence.includes(entry.metricType)) sequence.push(entry.metricType);
     }
 
-    type Candidate = IncidentTimelineEntry & Pick<RuleStepEvent, 'anomalyType' | 'retryTrigger'>;
+    // A dropped step may have no stored severity, and a rule's minimum must see that.
+    type Candidate = Omit<IncidentTimelineEntry, 'severity' | 'node'> &
+      Pick<RuleStepEvent, 'anomalyType' | 'retryTrigger' | 'severity' | 'node' | 'peerNode'>;
     const dropped = prefix.map(
       (step): Candidate => ({
         anomalyId: '',
@@ -687,7 +735,9 @@ export class IncidentTimelineBuilder {
         ...(step.nodeAddr ? { nodeAddr: step.nodeAddr } : {}),
         ...(step.anomalyType ? { anomalyType: step.anomalyType } : {}),
         ...(step.retryTrigger ? { retryTrigger: step.retryTrigger } : {}),
-        severity: AnomalySeverity.INFO,
+        ...(step.severity ? { severity: step.severity } : {}),
+        ...(step.node ? { node: step.node } : {}),
+        ...(step.peerNode ? { peerNode: step.peerNode } : {}),
         message: '',
         recoveredAt: null,
         recoveryState: 'open',
@@ -698,6 +748,7 @@ export class IncidentTimelineBuilder {
         ...entry,
         anomalyType: events[i].anomalyType,
         ...(events[i].retryTrigger ? { retryTrigger: events[i].retryTrigger } : {}),
+        ...(events[i].peerNode ? { peerNode: events[i].peerNode } : {}),
       }),
     );
     const candidates = [...dropped, ...typed].sort((a, b) => a.timestamp - b.timestamp);
@@ -719,7 +770,7 @@ export class IncidentTimelineBuilder {
             })),
             diagnosis: rule.diagnosis,
             recommendations: rule.recommendations,
-            severity: maxSeverity(live.map((e) => e.severity)),
+            severity: maxSeverity(live.map((e) => e.severity ?? AnomalySeverity.INFO)),
           },
         });
       }
@@ -728,8 +779,9 @@ export class IncidentTimelineBuilder {
       const required = requiredOf(rule, matched);
       return found.some(
         (other) =>
-          other.rule.supersedes?.includes(match.pattern) &&
-          requiredOf(other.rule, other.matched).some((e) => required.includes(e)),
+          other.rule.supersedesInIncident?.includes(match.pattern) ||
+          (other.rule.supersedes?.includes(match.pattern) &&
+            requiredOf(other.rule, other.matched).some((e) => required.includes(e))),
       );
     };
     const sequenceMatches: IncidentSequenceMatch[] = [];

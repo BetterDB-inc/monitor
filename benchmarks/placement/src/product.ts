@@ -44,6 +44,7 @@ export {
   REBALANCE_FOLLOW_MS,
   REBALANCE_JOB_LISTING_GRACE_MS,
   jobNamesOf,
+  recheckFailure,
   sameMoves,
 } from '../../../proprietary/anomaly-detection/slot-rebalance-run';
 export {
@@ -56,8 +57,13 @@ export {
 export {
   PLACEMENT_BUDGET_WINDOW_MS,
   PLACEMENT_STEP_PAUSE_MS,
+  slotsOf,
 } from '../../../proprietary/placement/placement-steps';
 export { SYSTEM_PLACEMENT_ACTOR } from '../../../proprietary/placement/placement-actor';
+export {
+  PLACEMENT_PROPOSE_EVERY_MS,
+  PlacementProposer,
+} from '../../../proprietary/placement/placement-proposer';
 export { quarantinedShardIds } from '../../../proprietary/placement/placement-rollback';
 export { nodeCpuBeforeOf } from '../../../proprietary/placement/placement-node-cpu';
 export {
@@ -90,6 +96,8 @@ export {
   judgePlacementSupport,
   managedPlacementProvider,
   migrateSlotsListed,
+  moduleRefusalOf,
+  modulesBlockingMigration,
 } from '../../../proprietary/placement/placement-support';
 
 const repoRoot = join(__dirname, '..', '..', '..');
@@ -113,6 +121,7 @@ export const PINNED_FILES = [
   'proprietary/placement/placement-guard.ts',
   'proprietary/placement/placement-node-cpu.ts',
   'proprietary/placement/placement-primaries.ts',
+  'proprietary/placement/placement-proposer.ts',
   'proprietary/placement/placement-rollback.ts',
   'proprietary/placement/placement-runner.ts',
   'proprietary/placement/placement-steps.ts',

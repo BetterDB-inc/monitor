@@ -14,6 +14,7 @@ import {
   PlacementPolicyConflictError,
   PlacementPolicyError,
   PlacementPolicyUnreadableError,
+  MODULE_REFUSAL_TOPOLOGY_MS,
   rebalancePolicyOf,
 } from '../placement.service';
 import { DEFAULT_REBALANCE_POLICY } from '../../anomaly-detection/rebalance-planner';
@@ -29,7 +30,7 @@ import {
 } from '../placement-runner';
 import type { PlacementAction, PlacementStep } from '@betterdb/shared';
 import { stepsOf } from '../placement-steps';
-import { ANONYMOUS_PLACEMENT_ACTOR } from '../placement-actor';
+import { ANONYMOUS_PLACEMENT_ACTOR, SYSTEM_PLACEMENT_ACTOR } from '../placement-actor';
 
 const valkey9 = { dbType: 'valkey' as const, version: '9.0.0' };
 
@@ -81,6 +82,9 @@ function polledNodes(replicaEpoch: number): ClusterNode[] {
   ] as unknown as ClusterNode[];
 }
 
+const moduleRefusal =
+  'ERR The module ldap does not support atomic slot migrations. Please ensure all modules have declared support for atomic slot migration and try again';
+
 function primaries(): PlacementPrimaryRead[] {
   return [
     { address: '10.0.0.1:7001', server: valkey9, migrateSlotsCommand: true },
@@ -109,25 +113,35 @@ const sample: ShardLoadSample = {
 };
 
 interface Setup {
+  storage?: MemoryAdapter;
   configs?: Record<string, Partial<DatabaseConnectionConfig>>;
   clusterEnabled?: boolean;
+  clusterProbeFailed?: boolean;
   env?: Record<string, string>;
   signIn?: boolean;
   cloud?: boolean;
   primaries?: PlacementPrimaryRead[] | null;
+  enterprise?: boolean;
+  licenceValidated?: boolean;
+  licenceFailed?: boolean;
 }
 
 async function setup(options: Setup = {}) {
-  const storage = new MemoryAdapter();
-  await storage.initialize();
+  const storage = options.storage ?? new MemoryAdapter();
+  if (!options.storage) await storage.initialize();
   const configs: Record<string, Partial<DatabaseConnectionConfig>> = options.configs ?? {
     seed: { id: 'seed', host: '10.0.0.1', port: 7001 },
   };
   const registry = {
     getConfig: jest.fn((id: string) => (configs[id] ? ({ name: id, ...configs[id] } as DatabaseConnectionConfig) : null)),
     get: jest.fn(() => ({
-      getCapabilities: (): { clusterEnabled: boolean; hasClusterSlotStats: boolean } => ({
+      getCapabilities: (): {
+        clusterEnabled: boolean;
+        clusterProbeFailed: boolean;
+        hasClusterSlotStats: boolean;
+      } => ({
         clusterEnabled: options.clusterEnabled ?? true,
+        clusterProbeFailed: options.clusterProbeFailed ?? false,
         hasClusterSlotStats: true,
       }),
     })),
@@ -142,6 +156,9 @@ async function setup(options: Setup = {}) {
     placementIncidents: jest.fn(async () => ({ incidents: [], historyFrom: null })),
     readPlacementNodeFacts: jest.fn(async () => healthyNodes()),
     bytesPerKeyOf: jest.fn(async (): Promise<number | null> => 10),
+    prepareSlotMove: jest.fn(
+      async (): Promise<{ status: string; reason?: string }> => ({ status: 'ready' }),
+    ),
     placementActionProposed: jest.fn(),
     readPrimaryCpu: jest.fn(
       async (): Promise<Record<string, { cpuSec: number; at: number }> | null> => null,
@@ -168,12 +185,27 @@ async function setup(options: Setup = {}) {
     rollbackAction: jest.fn(),
     previewRollback: jest.fn(),
     setProposer: jest.fn(),
+    setAutoPause: jest.fn(),
+    launchApproved: jest.fn(async () => {}),
+    autoLoadBefore: jest.fn(() => ({ pings: [], monitorId: 'monitor-1' })),
     monitorId: 'monitor-1',
     actionOpen: jest.fn(() => false),
     observeNodeCpu: jest.fn(),
   };
   const activity = { record: jest.fn(async () => {}) };
-  const env = { BETTERDB_SLOT_MIGRATION: 'true', STORAGE_TYPE: 'sqlite', ...options.env };
+  const env = {
+    BETTERDB_SLOT_MIGRATION: 'true',
+    BETTERDB_PLACEMENT_AUTO: 'true',
+    STORAGE_TYPE: 'sqlite',
+    ...options.env,
+  };
+  const license = {
+    hasFeature: jest.fn(() => options.enterprise !== false),
+    isValidationComplete: jest.fn(() => options.licenceValidated !== false),
+    lastValidationFailed: jest.fn(() => options.licenceFailed === true),
+    getLicenseTier: jest.fn(() => (options.enterprise === false ? 'pro' : 'enterprise')),
+  };
+  const webhooks = { dispatchPlacementModeChanged: jest.fn(async () => {}) };
   const config = { get: jest.fn((key: string) => env[key as keyof typeof env]) };
   const prometheus = { collectsClusterSlotStats: jest.fn(() => true), shardLoadStalenessMs: 90_000 };
   const listeners: ShardLoadListener[] = [];
@@ -198,6 +230,8 @@ async function setup(options: Setup = {}) {
     shardLoad as never,
     clusterMetrics as never,
     activity as never,
+    license as never,
+    webhooks as never,
   );
   service.onModuleInit();
   const feed = (
@@ -217,6 +251,8 @@ async function setup(options: Setup = {}) {
     anomaly,
     runner,
     activity,
+    webhooks,
+    license,
     prometheus,
     shardLoad,
     clusterMetrics,
@@ -240,13 +276,59 @@ async function settled(): Promise<void> {
   await new Promise((done) => setImmediate(done));
 }
 
+const badMove = (storage: MemoryAdapter, id: string, createdAt: number, source = 'a') =>
+  storage.createPlacementAction(
+    {
+      id,
+      connectionId: 'seed',
+      clusterNodes: [source, 'b'],
+      kind: 'spread',
+      state: 'ineffective',
+      modeAtCreation: 'auto',
+      plan: {
+        sourceShardId: source,
+        moves: [
+          {
+            targetShardId: 'b',
+            targetAddr: 'b:7000',
+            ranges: [[0, 10]],
+            slotCount: 11,
+            keyCount: 100,
+            cpuUsecPerSecond: 1000,
+          },
+        ],
+      } as unknown as RebalancePlan,
+      settingsSnapshot: { ...DEFAULT_PLACEMENT_SETTINGS },
+      policyVersion: 0,
+      gateDecisions: [],
+      approvedBy: null,
+      proposedBy: null,
+      loadBefore: null,
+      loadProjected: null,
+      loadMeasured: null,
+      verdict: { verdict: 'ineffective' },
+      sourceShardId: source,
+      rollbackOf: null,
+      rolledBackBy: null,
+      createdAt,
+      approvedAt: createdAt,
+      startedAt: createdAt,
+      endedAt: createdAt + 1,
+      verifiedAt: createdAt + 1,
+      anomalyEventIds: [],
+      message: null,
+    },
+    [],
+  );
+
 describe('PlacementService', () => {
   it('starts a connection with no stored policy in Observe', async () => {
     const { service } = await setup();
     const status = await service.getStatus('seed');
     expect(status).toMatchObject({ connectionId: 'seed', mode: 'observe', effectiveMode: 'observe' });
-    expect(status.selectableModes).toEqual(['observe', 'recommend', 'approve']);
+    expect(status.selectableModes).toEqual(['observe', 'recommend', 'approve', 'auto']);
     expect(status.pausedAt).toBeNull();
+    expect(status.autoOptIn).toBeNull();
   });
 
   it('reads the stored mode and the balance from the latest sample', async () => {
@@ -290,6 +372,7 @@ describe('PlacementService', () => {
           warnings: [],
         },
         execution: { available: false, blockedBy: 'plan_outdated' },
+        autoHold: null,
       },
     ]);
     expect(anomaly.placementPlans).toHaveBeenCalledWith('seed');
@@ -923,6 +1006,7 @@ describe('PlacementService', () => {
         version: 0,
         invalid: null,
         paused: false,
+        autoOptIn: null,
       });
       await storage.savePlacementSettings(
         { connectionId: 'seed', settings: tighter, updatedAt: 2, modeIfNew: 'observe' },
@@ -936,6 +1020,7 @@ describe('PlacementService', () => {
         version: 1,
         invalid: null,
         paused: false,
+        autoOptIn: null,
       });
     });
 
@@ -1041,9 +1126,712 @@ describe('PlacementService', () => {
     });
   });
 
-  it('refuses Auto in this phase', async () => {
-    const { service } = await setup();
-    await expect(service.setMode('seed', 'auto')).rejects.toThrow(PlacementModeError);
+  describe('turning on Auto', () => {
+    const admin = { userId: 'u1', email: 'u1@example.com', via: 'session' as const, tokenId: null };
+
+    it('names the connection an admin types to turn on Auto, or its id when it has none', async () => {
+      const named = await setup({ configs: { seed: { id: 'seed', name: 'prod east', host: 'h', port: 1 } } });
+      expect((await named.service.getStatus('seed')).connectionName).toBe('prod east');
+      const unnamed = await setup({ configs: { seed: { id: 'seed', name: '', host: 'h', port: 1 } } });
+      expect((await unnamed.service.getStatus('seed')).connectionName).toBe('seed');
+    });
+
+    it('refuses Auto without the connection name', async () => {
+      const { service, storage } = await setup();
+      await expect(service.setMode('seed', 'auto', admin)).rejects.toMatchObject({
+        message: 'Type the connection name to turn on Auto.',
+        blockedBy: null,
+      });
+      expect(await storage.getPlacementPolicy('seed')).toBeNull();
+    });
+
+    it('refuses Auto with a name that is not the connection name', async () => {
+      const { service } = await setup();
+      await expect(service.setMode('seed', 'auto', admin, 'Seed')).rejects.toThrow(
+        'Type the connection name to turn on Auto.',
+      );
+    });
+
+    it('refuses Auto with no signed-in admin to name', async () => {
+      const { service } = await setup();
+      await expect(service.setMode('seed', 'auto', undefined, 'seed')).rejects.toThrow(
+        'Auto needs a signed-in admin.',
+      );
+    });
+
+    it.each([['token'], ['cli'], ['system']] as const)(
+      'refuses Auto from a %s actor, so only a signed-in admin can turn it on',
+      async (via) => {
+        const { service } = await setup();
+        await expect(service.setMode('seed', 'auto', { ...admin, via }, 'seed')).rejects.toThrow(
+          'Auto needs a signed-in admin.',
+        );
+      },
+    );
+
+    it('refuses Auto on an install without sign-in', async () => {
+      const { service } = await setup({ signIn: false });
+      await expect(service.setMode('seed', 'auto', admin, 'seed')).rejects.toMatchObject({
+        blockedBy: 'no_sign_in',
+      });
+    });
+
+    it('checks the support verdict before the caller and the name', async () => {
+      const { service } = await setup({ enterprise: false });
+      const token = { ...admin, via: 'token' as const };
+
+      await expect(service.setMode('seed', 'auto', token, 'wrong')).rejects.toMatchObject({
+        blockedBy: 'tier',
+      });
+    });
+
+    it('names the first reason that blocks Auto, not_connected before tier', async () => {
+      const { service, registry } = await setup({ enterprise: false });
+      registry.get.mockReturnValue({
+        getCapabilities: () => {
+          throw new Error('Capabilities not yet detected');
+        },
+      });
+
+      await expect(service.setMode('seed', 'auto', admin, 'seed')).rejects.toMatchObject({
+        blockedBy: 'not_connected',
+      });
+    });
+
+    it('refuses Auto below Enterprise with the tier reason', async () => {
+      const { service } = await setup({ enterprise: false });
+      await expect(service.setMode('seed', 'auto', admin, 'seed')).rejects.toMatchObject({
+        blockedBy: 'tier',
+      });
+    });
+
+    it('reports the licence tier the upgrade prompt names', async () => {
+      const { service } = await setup({ enterprise: false });
+      expect(service.licenseTier()).toBe('pro');
+    });
+
+    it('refuses Auto while BETTERDB_PLACEMENT_AUTO is off', async () => {
+      const { service } = await setup({ env: { BETTERDB_PLACEMENT_AUTO: 'false' } });
+      expect((await service.getStatus('seed')).selectableModes).not.toContain('auto');
+      await expect(service.setMode('seed', 'auto', admin, 'seed')).rejects.toMatchObject({
+        blockedBy: 'auto_flag_off',
+      });
+    });
+
+    it('stores the opt-in with who, when, the policy version, host and port', async () => {
+      const { service, storage } = await setup();
+      const before = Date.now();
+
+      const status = await service.setMode('seed', 'auto', admin, 'seed');
+
+      const optIn = (await storage.getPlacementPolicy('seed'))?.autoOptIn;
+      expect(optIn).toEqual({
+        userId: 'u1',
+        email: 'u1@example.com',
+        at: expect.any(Number),
+        policyVersion: 0,
+        host: '10.0.0.1',
+        port: 7001,
+      });
+      expect(optIn?.at).toBeGreaterThanOrEqual(before);
+      expect(status).toMatchObject({
+        mode: 'auto',
+        effectiveMode: 'auto',
+        autoOptIn: optIn,
+        autoDrop: null,
+      });
+    });
+
+    it('answers a conflict when the policy is saved after Auto read its version', async () => {
+      const { service, storage, webhooks } = await setup();
+      const read = storage.getPlacementPolicy.bind(storage);
+      jest.spyOn(storage, 'getPlacementPolicy').mockImplementationOnce(async (id) => {
+        const policy = await read(id);
+        await service.setSettings('seed', { ...DEFAULT_PLACEMENT_SETTINGS, sustainMinutes: 45 }, 0);
+        return policy;
+      });
+
+      await expect(service.setMode('seed', 'auto', admin, 'seed')).rejects.toBeInstanceOf(
+        PlacementPolicyConflictError,
+      );
+
+      const stored = await storage.getPlacementPolicy('seed');
+      expect(stored?.mode).not.toBe('auto');
+      expect(stored?.autoOptIn).toBeUndefined();
+      expect(stored?.version).toBe(1);
+      expect(webhooks.dispatchPlacementModeChanged).not.toHaveBeenCalled();
+    });
+
+    it('sends placement.mode.changed with reason admin', async () => {
+      const { service, webhooks } = await setup();
+
+      await service.setMode('seed', 'auto', admin, 'seed');
+
+      expect(webhooks.dispatchPlacementModeChanged).toHaveBeenCalledWith({
+        connectionId: 'seed',
+        from: 'observe',
+        to: 'auto',
+        reason: 'admin',
+        actor: { via: 'session', userId: 'u1', email: 'u1@example.com' },
+        detail: null,
+        timestamp: expect.any(Number),
+        instance: { host: '10.0.0.1', port: 7001 },
+      });
+    });
+
+    it('sends a null email for a change made without sign-in', async () => {
+      const { service, webhooks } = await setup();
+
+      await service.setMode('seed', 'approve', ANONYMOUS_PLACEMENT_ACTOR);
+
+      expect(webhooks.dispatchPlacementModeChanged).toHaveBeenCalledWith(
+        expect.objectContaining({
+          actor: { via: 'anonymous', userId: 'anonymous', email: null },
+        }),
+      );
+    });
+
+    it('clears the opt-in when an admin moves off Auto', async () => {
+      const { service, storage, webhooks } = await setup();
+      await service.setMode('seed', 'auto', admin, 'seed');
+
+      const status = await service.setMode('seed', 'approve', admin);
+
+      expect((await storage.getPlacementPolicy('seed'))?.autoOptIn).toBeUndefined();
+      expect(status.autoOptIn).toBeNull();
+      expect(webhooks.dispatchPlacementModeChanged).toHaveBeenLastCalledWith(
+        expect.objectContaining({ from: 'auto', to: 'approve', reason: 'admin' }),
+      );
+    });
+
+    it('names the mode each write replaced when two admins change the mode at once', async () => {
+      const { service, storage, webhooks } = await setup();
+      await service.setMode('seed', 'approve', admin);
+      webhooks.dispatchPlacementModeChanged.mockClear();
+      const save = storage.savePlacementMode.bind(storage);
+      let autoSaved!: () => void;
+      const autoDone = new Promise<void>((resolve) => (autoSaved = resolve));
+      jest.spyOn(storage, 'savePlacementMode').mockImplementation(async (write) => {
+        if (write.mode === 'approve') await autoDone;
+        const saved = await save(write);
+        if (write.mode === 'auto') autoSaved();
+        return saved;
+      });
+
+      await Promise.all([
+        service.setMode('seed', 'approve', admin),
+        service.setMode('seed', 'auto', admin, 'seed'),
+      ]);
+
+      expect((await storage.getPlacementPolicy('seed'))?.mode).toBe('approve');
+      expect(
+        webhooks.dispatchPlacementModeChanged.mock.calls.map((call) => {
+          const [change] = call as unknown as [{ from: string; to: string }];
+          return [change.from, change.to];
+        }),
+      ).toEqual([
+        ['approve', 'auto'],
+        ['auto', 'approve'],
+      ]);
+    });
+
+    it('sends no webhook when the mode stays the same', async () => {
+      const { service, webhooks } = await setup();
+      await service.setMode('seed', 'recommend', admin);
+      webhooks.dispatchPlacementModeChanged.mockClear();
+
+      await service.setMode('seed', 'recommend', admin);
+
+      expect(webhooks.dispatchPlacementModeChanged).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('dropping Auto', () => {
+    afterEach(() => jest.restoreAllMocks());
+    const admin = { userId: 'u1', email: 'u1@example.com', via: 'session' as const, tokenId: null };
+    const optedIn = async (options: Setup = {}) => {
+      const t = await setup(options);
+      await t.service.setMode('seed', 'auto', admin, 'seed');
+      t.webhooks.dispatchPlacementModeChanged.mockClear();
+      t.activity.record.mockClear();
+      return t;
+    };
+    const tickOf = (runner: Awaited<ReturnType<typeof setup>>['runner']) =>
+      (runner.setProposer.mock.calls as unknown as Array<[() => Promise<void>]>)[0][0];
+    it('drops Auto to Approve when a saved policy loosens a rule', async () => {
+      const { service, storage, webhooks, activity } = await optedIn();
+
+      const saved = await service.setSettings(
+        'seed',
+        { ...DEFAULT_PLACEMENT_SETTINGS, maxMigrationsPerHour: 6, triggerRatio: 2.5 },
+        0,
+      );
+
+      expect(saved).toMatchObject({
+        mode: 'approve',
+        autoOptIn: null,
+        autoDrop: {
+          reason: 'policy_loosened',
+          detail: 'A policy save that loosens maxMigrationsPerHour was started.',
+        },
+      });
+      expect((await storage.getPlacementPolicy('seed'))?.settings.maxMigrationsPerHour).toBe(6);
+      expect(webhooks.dispatchPlacementModeChanged).toHaveBeenCalledWith(
+        expect.objectContaining({
+          from: 'auto',
+          to: 'approve',
+          reason: 'policy_loosened',
+          actor: { via: 'system', userId: 'system:placement', email: null },
+          detail: 'A policy save that loosens maxMigrationsPerHour was started.',
+        }),
+      );
+      expect(activity.record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'placement.mode.dropped',
+          connectionId: 'seed',
+          details: {
+            from: 'auto',
+            to: 'approve',
+            reason: 'policy_loosened',
+            detail: 'A policy save that loosens maxMigrationsPerHour was started.',
+          },
+        }),
+      );
+    });
+
+    it('keeps Auto when a saved policy only tightens', async () => {
+      const { service, webhooks } = await optedIn();
+
+      const saved = await service.setSettings(
+        'seed',
+        { ...DEFAULT_PLACEMENT_SETTINGS, maxMigrationsPerHour: 2, triggerRatio: 2.5 },
+        0,
+      );
+
+      expect(saved).toMatchObject({ mode: 'auto', autoDrop: null });
+      expect(saved.autoOptIn).not.toBeNull();
+      expect(webhooks.dispatchPlacementModeChanged).not.toHaveBeenCalled();
+    });
+
+    it('keeps the shared opt-in and runs as Approve on a monitor that reaches the cluster at another address', async () => {
+      const t = await optedIn();
+      const other = await setup({
+        storage: t.storage,
+        configs: { seed: { id: 'seed', host: 'cluster.internal', port: 7001 } },
+      });
+
+      const status = await other.service.getStatus('seed');
+
+      expect(status).toMatchObject({ mode: 'auto', effectiveMode: 'approve', autoDrop: null });
+      expect(status.support.modes.auto.blockedBy).toBe('host_changed');
+      await tickOf(other.runner)();
+      expect((await t.storage.getPlacementPolicy('seed'))?.autoOptIn).toBeTruthy();
+      expect(other.webhooks.dispatchPlacementModeChanged).not.toHaveBeenCalled();
+      expect(await t.service.getStatus('seed')).toMatchObject({ mode: 'auto', effectiveMode: 'auto' });
+    });
+
+    it('keeps Auto on one monitor whose connection is pointed at another cluster and back', async () => {
+      const configs = { seed: { id: 'seed', host: '10.0.0.1', port: 7001 } };
+      const t = await optedIn({ configs });
+
+      configs.seed.host = '10.0.0.5';
+      const moved = await t.service.getStatus('seed');
+      await tickOf(t.runner)();
+      configs.seed.host = '10.0.0.1';
+
+      expect(moved).toMatchObject({ mode: 'auto', effectiveMode: 'approve', autoDrop: null });
+      expect(moved.support.modes.auto.blockedBy).toBe('host_changed');
+      expect(await t.service.getStatus('seed')).toMatchObject({
+        mode: 'auto',
+        effectiveMode: 'auto',
+        autoOptIn: expect.objectContaining({ host: '10.0.0.1', port: 7001 }),
+      });
+      expect(t.webhooks.dispatchPlacementModeChanged).not.toHaveBeenCalled();
+    });
+
+    it('keeps Auto when the cluster probe failed at connect', async () => {
+      const t = await optedIn();
+      const probed = await setup({
+        storage: t.storage,
+        clusterEnabled: false,
+        clusterProbeFailed: true,
+      });
+
+      expect(await probed.service.getStatus('seed')).toMatchObject({ mode: 'auto', autoDrop: null });
+      expect(probed.webhooks.dispatchPlacementModeChanged).not.toHaveBeenCalled();
+    });
+
+    it('answers a status read with Auto kept when the drop write fails', async () => {
+      const t = await optedIn();
+      const { service, storage, webhooks } = await setup({ storage: t.storage, clusterEnabled: false });
+      jest.spyOn(storage, 'dropPlacementAuto').mockRejectedValueOnce(new Error('SQLITE_BUSY'));
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+
+      const status = await service.getStatus('seed');
+
+      expect(status).toMatchObject({ mode: 'auto', autoDrop: null });
+      expect(webhooks.dispatchPlacementModeChanged).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalledWith('Could not check Auto on seed: SQLITE_BUSY');
+    });
+
+    it('keeps the shared opt-in and runs as Approve on a monitor whose licence lapses to Pro', async () => {
+      const t = await optedIn();
+      const lapsed = await setup({ storage: t.storage, enterprise: false });
+
+      expect(await lapsed.service.getStatus('seed')).toMatchObject({
+        mode: 'auto',
+        effectiveMode: 'approve',
+        autoDrop: null,
+      });
+      await (lapsed.runner.setProposer.mock.calls as unknown as Array<[() => Promise<void>]>)[0][0]();
+      expect((await t.storage.getPlacementPolicy('seed'))?.autoOptIn).toBeTruthy();
+      expect(lapsed.webhooks.dispatchPlacementModeChanged).not.toHaveBeenCalled();
+      expect(await t.service.getStatus('seed')).toMatchObject({ mode: 'auto', effectiveMode: 'auto' });
+    });
+
+    it('runs as Approve on the same monitor as soon as its licence lapses to Pro', async () => {
+      const t = await optedIn();
+      expect(await t.service.getStatus('seed')).toMatchObject({ effectiveMode: 'auto' });
+
+      t.license.hasFeature.mockReturnValue(false);
+
+      expect(await t.service.getStatus('seed')).toMatchObject({
+        mode: 'auto',
+        effectiveMode: 'approve',
+      });
+    });
+
+    it('keeps the shared opt-in on a monitor with BETTERDB_PLACEMENT_AUTO off', async () => {
+      const t = await optedIn();
+      const off = await setup({
+        storage: t.storage,
+        env: { BETTERDB_PLACEMENT_AUTO: 'false' },
+      });
+
+      expect(await off.service.getStatus('seed')).toMatchObject({
+        mode: 'auto',
+        effectiveMode: 'approve',
+        autoDrop: null,
+      });
+      expect((await t.storage.getPlacementPolicy('seed'))?.autoOptIn).toBeTruthy();
+    });
+
+    it('offers Auto again when the licence is validated as Enterprise between two status reads', async () => {
+      const t = await optedIn();
+      const restarted = await setup({
+        storage: t.storage,
+        enterprise: false,
+        licenceValidated: false,
+      });
+      expect(await restarted.service.getStatus('seed')).toMatchObject({
+        mode: 'auto',
+        effectiveMode: 'approve',
+      });
+
+      restarted.license.isValidationComplete.mockReturnValue(true);
+      restarted.license.hasFeature.mockReturnValue(true);
+
+      expect(await restarted.service.getStatus('seed')).toMatchObject({
+        mode: 'auto',
+        effectiveMode: 'auto',
+        autoDrop: null,
+      });
+      expect(restarted.webhooks.dispatchPlacementModeChanged).not.toHaveBeenCalled();
+    });
+
+    it('offers Auto again once a failed licence check is followed by one that succeeds', async () => {
+      const t = await optedIn();
+      const fallback = await setup({ storage: t.storage, enterprise: false, licenceFailed: true });
+      expect(await fallback.service.getStatus('seed')).toMatchObject({ effectiveMode: 'approve' });
+
+      fallback.license.lastValidationFailed.mockReturnValue(false);
+      fallback.license.hasFeature.mockReturnValue(true);
+
+      expect(await fallback.service.getStatus('seed')).toMatchObject({
+        mode: 'auto',
+        effectiveMode: 'auto',
+      });
+    });
+
+    it('drops Auto before a loosening save, so a save that fails leaves Auto off', async () => {
+      const { service, storage, webhooks } = await optedIn();
+      jest.spyOn(storage, 'savePlacementSettings').mockRejectedValue(new Error('disk full'));
+
+      await expect(
+        service.setSettings('seed', { ...DEFAULT_PLACEMENT_SETTINGS, maxMigrationsPerHour: 6 }, 0),
+      ).rejects.toThrow('disk full');
+
+      expect(await storage.getPlacementPolicy('seed')).toMatchObject({
+        mode: 'approve',
+        autoDrop: { reason: 'policy_loosened' },
+      });
+      expect(webhooks.dispatchPlacementModeChanged).toHaveBeenCalledWith(
+        expect.objectContaining({ reason: 'policy_loosened' }),
+      );
+    });
+
+    it('refuses a loosening save read in Approve when Auto was turned on before it landed', async () => {
+      const t = await setup();
+      await t.service.setMode('seed', 'approve', admin);
+      const save = t.storage.savePlacementSettings.bind(t.storage);
+      jest.spyOn(t.storage, 'savePlacementSettings').mockImplementationOnce(async (...args) => {
+        await t.service.setMode('seed', 'auto', admin, 'seed');
+        return save(...args);
+      });
+
+      await expect(
+        t.service.setSettings('seed', { ...DEFAULT_PLACEMENT_SETTINGS, maxMigrationsPerHour: 6 }, 0),
+      ).rejects.toBeInstanceOf(PlacementPolicyConflictError);
+
+      expect(await t.storage.getPlacementPolicy('seed')).toMatchObject({
+        mode: 'auto',
+        settings: { maxMigrationsPerHour: DEFAULT_PLACEMENT_SETTINGS.maxMigrationsPerHour },
+      });
+    });
+
+    it('refuses a loosening save when Auto was turned on again after it was read', async () => {
+      const { service, storage } = await optedIn();
+      const drop = storage.dropPlacementAuto.bind(storage);
+      jest.spyOn(storage, 'dropPlacementAuto').mockImplementationOnce(async (...args) => {
+        await new Promise((resolve) => setTimeout(resolve, 2));
+        await service.setMode('seed', 'auto', admin, 'seed');
+        return drop(...args);
+      });
+
+      await expect(
+        service.setSettings('seed', { ...DEFAULT_PLACEMENT_SETTINGS, maxMigrationsPerHour: 6 }, 0),
+      ).rejects.toBeInstanceOf(PlacementPolicyConflictError);
+
+      expect(await storage.getPlacementPolicy('seed')).toMatchObject({
+        mode: 'auto',
+        settings: { maxMigrationsPerHour: DEFAULT_PLACEMENT_SETTINGS.maxMigrationsPerHour },
+      });
+    });
+
+    it('refuses an Auto opt-in read before a loosening save dropped Auto and landed', async () => {
+      const { service, storage } = await optedIn();
+      const write = storage.savePlacementMode.bind(storage);
+      jest.spyOn(storage, 'savePlacementMode').mockImplementationOnce(async (each) => {
+        await service.setSettings('seed', { ...DEFAULT_PLACEMENT_SETTINGS, maxMigrationsPerHour: 6 }, 0);
+        return write(each);
+      });
+
+      await expect(service.setMode('seed', 'auto', admin, 'seed')).rejects.toBeInstanceOf(
+        PlacementPolicyConflictError,
+      );
+
+      const stored = await storage.getPlacementPolicy('seed');
+      expect(stored).toMatchObject({
+        mode: 'approve',
+        version: 1,
+        settings: { maxMigrationsPerHour: 6 },
+        autoDrop: { reason: 'policy_loosened' },
+      });
+      expect(stored?.autoOptIn).toBeUndefined();
+    });
+
+    it('keeps Auto when a loosening save is at a version that is no longer stored', async () => {
+      const { service, storage } = await optedIn();
+
+      await expect(
+        service.setSettings('seed', { ...DEFAULT_PLACEMENT_SETTINGS, maxMigrationsPerHour: 6 }, 7),
+      ).rejects.toBeInstanceOf(PlacementPolicyConflictError);
+
+      expect((await storage.getPlacementPolicy('seed'))?.mode).toBe('auto');
+    });
+
+    it('keeps Auto when a tightening save lands while a loosening save reads the shard nodes', async () => {
+      const { service, storage, registry, webhooks, activity } = await optedIn();
+      const client = registry.get();
+      registry.get.mockReturnValue({
+        ...client,
+        getClusterNodes: async () => {
+          await storage.savePlacementSettings(
+            {
+              connectionId: 'seed',
+              settings: { ...DEFAULT_PLACEMENT_SETTINGS, maxMigrationsPerHour: 2 },
+              updatedAt: Date.now(),
+              modeIfNew: 'auto',
+            },
+            0,
+          );
+          return [];
+        },
+      } as never);
+
+      await expect(
+        service.setSettings(
+          'seed',
+          { ...DEFAULT_PLACEMENT_SETTINGS, maxMigrationsPerHour: 6, excludedShardIds: ['c'] },
+          0,
+        ),
+      ).rejects.toBeInstanceOf(PlacementPolicyConflictError);
+
+      const stored = await storage.getPlacementPolicy('seed');
+      expect(stored).toMatchObject({ mode: 'auto', settings: { maxMigrationsPerHour: 2 } });
+      expect(stored?.autoOptIn).toBeTruthy();
+      expect(stored?.autoDrop).toBeUndefined();
+      expect(webhooks.dispatchPlacementModeChanged).not.toHaveBeenCalled();
+      expect(activity.record).not.toHaveBeenCalledWith(
+        expect.objectContaining({ action: 'placement.mode.dropped' }),
+      );
+    });
+
+    it('keeps the shared opt-in on a monitor pointed at another endpoint that is not a cluster', async () => {
+      const t = await optedIn();
+      const moved = await setup({
+        storage: t.storage,
+        clusterEnabled: false,
+        configs: { seed: { id: 'seed', host: '10.0.0.9', port: 6379 } },
+      });
+
+      await tickOf(moved.runner)();
+      await moved.service.getStatus('seed');
+
+      const stored = await t.storage.getPlacementPolicy('seed');
+      expect(stored).toMatchObject({ mode: 'auto' });
+      expect(stored?.autoOptIn).toMatchObject({ host: '10.0.0.1', port: 7001 });
+      expect(moved.webhooks.dispatchPlacementModeChanged).not.toHaveBeenCalled();
+    });
+
+    it('drops on the tick without a status read, after two bad Auto moves', async () => {
+      const { storage, runner, webhooks } = await optedIn();
+      const optIn = (await storage.getPlacementPolicy('seed'))!.autoOptIn!;
+      await badMove(storage, 'm1', optIn.at + 1);
+      await badMove(storage, 'm2', optIn.at + 2);
+
+      await tickOf(runner)();
+
+      expect((await storage.getPlacementPolicy('seed'))?.autoDrop?.reason).toBe('circuit_breaker');
+      expect(webhooks.dispatchPlacementModeChanged).toHaveBeenCalledWith(
+        expect.objectContaining({ reason: 'circuit_breaker' }),
+      );
+    });
+
+    it('lists the placement policies once per tick and checks each Auto cluster', async () => {
+      const { storage, runner } = await optedIn();
+      const list = jest.spyOn(storage, 'listPlacementPolicies');
+
+      await tickOf(runner)();
+
+      expect(list).toHaveBeenCalledTimes(1);
+    });
+
+    it('two services drop once', async () => {
+      const first = await optedIn();
+      const one = await setup({ storage: first.storage, clusterEnabled: false });
+      const two = await setup({ storage: first.storage, clusterEnabled: false });
+
+      await Promise.all([one.service.getStatus('seed'), two.service.getStatus('seed')]);
+
+      const sent =
+        one.webhooks.dispatchPlacementModeChanged.mock.calls.length +
+        two.webhooks.dispatchPlacementModeChanged.mock.calls.length;
+      const recorded = [...one.activity.record.mock.calls, ...two.activity.record.mock.calls]
+        .map((call) => ((call as unknown[])[0] as { action: string }).action)
+        .filter((action) => action === 'placement.mode.dropped');
+      expect(sent).toBe(1);
+      expect(recorded).toHaveLength(1);
+      expect((await first.storage.getPlacementPolicy('seed'))?.mode).toBe('approve');
+    });
+
+    const pauseRequest = { actor: admin, ip: '10.9.9.9', source: 'ui' as const };
+
+    it('Pause in Auto keeps the opt-in and blocks new actions', async () => {
+      const { service, storage } = await optedIn();
+      const optIn = (await storage.getPlacementPolicy('seed'))?.autoOptIn;
+
+      const status = await service.pause('seed', pauseRequest);
+
+      expect(status).toMatchObject({ mode: 'auto', autoOptIn: optIn, pausedAt: expect.any(Number) });
+      const gate = await service.gateFor(
+        'seed',
+        { sourceShardId: 'a', targetShardIds: ['b'], moveCount: 1 },
+        'auto',
+      );
+      expect(gate.blockers).toEqual(
+        expect.arrayContaining([expect.objectContaining({ kind: 'paused' })]),
+      );
+    });
+
+    it('sends one paused webhook when two admins pause Auto at once', async () => {
+      const first = await optedIn();
+      const second = await setup({ storage: first.storage, configs: first.configs });
+
+      await Promise.all([
+        first.service.pause('seed', pauseRequest),
+        second.service.pause('seed', pauseRequest),
+      ]);
+
+      const paused = [
+        ...first.webhooks.dispatchPlacementModeChanged.mock.calls,
+        ...second.webhooks.dispatchPlacementModeChanged.mock.calls,
+      ].filter((call) => ((call as unknown[])[0] as { reason: string }).reason === 'paused');
+      expect(paused).toHaveLength(1);
+    });
+
+    it('Resume in Auto needs no name', async () => {
+      const { service, storage } = await optedIn();
+      const optIn = (await storage.getPlacementPolicy('seed'))?.autoOptIn;
+      await service.pause('seed', pauseRequest);
+
+      expect(await service.resume('seed', pauseRequest)).toMatchObject({
+        mode: 'auto',
+        autoOptIn: optIn,
+        pausedAt: null,
+      });
+    });
+
+    it('Pause in Auto by an admin sends placement.mode.changed with reason paused', async () => {
+      const { service, webhooks } = await optedIn();
+
+      await service.pause('seed', pauseRequest);
+      await service.pause('seed', pauseRequest);
+      await service.resume('seed', pauseRequest);
+
+      expect(webhooks.dispatchPlacementModeChanged).toHaveBeenCalledTimes(1);
+      expect(webhooks.dispatchPlacementModeChanged).toHaveBeenCalledWith(
+        expect.objectContaining({
+          from: 'auto',
+          to: 'auto',
+          reason: 'paused',
+          actor: { via: 'session', userId: 'u1', email: 'u1@example.com' },
+          detail: null,
+        }),
+      );
+    });
+
+    it('sends a null email for a Pause in Auto made without sign-in', async () => {
+      const { service, webhooks } = await optedIn();
+
+      await service.pause('seed', { ...pauseRequest, actor: ANONYMOUS_PLACEMENT_ACTOR });
+
+      expect(webhooks.dispatchPlacementModeChanged).toHaveBeenCalledWith(
+        expect.objectContaining({
+          reason: 'paused',
+          actor: { via: 'anonymous', userId: 'anonymous', email: null },
+        }),
+      );
+    });
+
+    it('sends no mode webhook for a pause outside Auto', async () => {
+      const { service, webhooks } = await setup();
+      await service.setMode('seed', 'approve', admin);
+      webhooks.dispatchPlacementModeChanged.mockClear();
+
+      await service.pause('seed', pauseRequest);
+
+      expect(webhooks.dispatchPlacementModeChanged).not.toHaveBeenCalled();
+    });
+
+    it('shows the last drop until an admin picks a mode again', async () => {
+      const t = await optedIn();
+      const off = await setup({ storage: t.storage, clusterEnabled: false });
+      expect((await off.service.getStatus('seed')).autoDrop).not.toBeNull();
+      expect((await t.service.getStatus('seed')).autoDrop).not.toBeNull();
+
+      expect((await t.service.setMode('seed', 'recommend', admin)).autoDrop).toBeNull();
+    });
   });
 
   it('refuses Recommend where the support verdict blocks it, naming the reason', async () => {
@@ -1297,6 +2085,35 @@ describe('PlacementService', () => {
 
           await expect(gate(action, step)).resolves.toMatchObject(stopped);
           await expect(gate(action, step, await policyOf('seed'))).resolves.toMatchObject(stopped);
+        },
+      );
+
+      it.each(['approve', 'recommend'] as const)(
+        'holds a later step of an Auto action once the cluster is set to %s',
+        async (mode) => {
+          const { storage, runner } = await setup();
+          await storage.savePlacementMode({ connectionId: 'seed', mode, updatedAt: 1 });
+          const [gate, policyOf] = runner.setGate.mock.calls[0] as unknown as [
+            PlacementStepGate,
+            PlacementPolicyOf,
+          ];
+          const step = { sourceNodeId: 'a', targetNodeId: 'b', ranges: [[0, 2]] } as PlacementStep;
+          const auto = { id: 'action-1', connectionId: 'seed', modeAtCreation: 'auto' } as PlacementAction;
+          const held = {
+            allowed: false,
+            blockers: [
+              expect.objectContaining({
+                kind: 'mode',
+                detail: 'Auto is no longer on, so the steps of this Auto move that have not started are held.',
+              }),
+            ],
+          };
+
+          await expect(gate(auto, step)).resolves.toMatchObject(held);
+          await expect(gate(auto, step, await policyOf('seed'))).resolves.toMatchObject(held);
+          await expect(
+            gate({ ...auto, kind: 'rollback' } as PlacementAction, step),
+          ).resolves.not.toMatchObject(held);
         },
       );
 
@@ -1928,6 +2745,331 @@ describe('PlacementService', () => {
       },
     );
 
+    it('records a module the server named when it refused the slot move', async () => {
+      const { service, storage, runner } = await setup();
+      await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+      runner.run.mockResolvedValue({ status: 'refused', message: moduleRefusal, serverReply: true });
+      await service.runRebalance('seed', 'a', moves, actor);
+      const status = await service.getStatus('seed');
+      expect(status.support.modes.approve.blockedBy).toBe('module_unsupported');
+      expect(status.support.issues.find((issue) => issue.reason === 'module_unsupported')?.detail).toContain(
+        'ldap',
+      );
+    });
+
+    it('drops a refused module once a read finds every module of every primary able to migrate', async () => {
+      const { service, storage, anomaly, runner } = await setup();
+      await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+      runner.run.mockResolvedValue({ status: 'refused', message: moduleRefusal, serverReply: true });
+      await service.runRebalance('seed', 'a', moves, actor);
+      expect((await service.getStatus('seed')).support.modes.approve.blockedBy).toBe(
+        'module_unsupported',
+      );
+      jest.useFakeTimers({ now: Date.now() + 31_000, doNotFake: ['nextTick', 'setImmediate'] });
+      try {
+        expect((await service.getStatus('seed')).support.modes.approve.blockedBy).toBe(
+          'module_unsupported',
+        );
+        anomaly.readPlacementPrimaries.mockResolvedValue(
+          primaries().map((primary) => ({ ...primary, modulesBlockingMigration: [] })),
+        );
+        jest.setSystemTime(Date.now() + 31_000);
+        expect(
+          (await service.getStatus('seed')).support.issues.map((issue) => issue.reason),
+        ).not.toContain('module_unsupported');
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('keeps a refused module while a primary still loads one', async () => {
+      const { service, storage, anomaly, runner } = await setup();
+      await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+      runner.run.mockResolvedValue({ status: 'refused', message: moduleRefusal, serverReply: true });
+      await service.runRebalance('seed', 'a', moves, actor);
+      jest.useFakeTimers({ now: Date.now() + 31_000, doNotFake: ['nextTick', 'setImmediate'] });
+      try {
+        anomaly.readPlacementPrimaries.mockResolvedValue(
+          primaries().map((primary, index) => ({
+            ...primary,
+            modulesBlockingMigration: index === 0 ? ['ldap'] : [],
+          })),
+        );
+        jest.setSystemTime(Date.now() + 31_000);
+        const named = await service.getStatus('seed');
+        expect(named.support.modes.approve.blockedBy).toBe('module_unsupported');
+        expect(
+          named.support.issues.find((issue) => issue.reason === 'module_unsupported')?.detail,
+        ).toContain('ldap');
+
+        anomaly.readPlacementPrimaries.mockResolvedValue(
+          primaries().map((primary) => ({ ...primary, modulesBlockingMigration: null })),
+        );
+        jest.setSystemTime(Date.now() + 31_000);
+        expect(
+          (await service.getStatus('seed')).support.issues.find(
+            (issue) => issue.reason === 'module_unsupported',
+          )?.detail,
+        ).toContain('was refused because the module ldap');
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('drops a refused module when the primaries change, even if their modules cannot be read', async () => {
+      const { service, storage, anomaly, runner } = await setup();
+      await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+      runner.run.mockResolvedValue({ status: 'refused', message: moduleRefusal, serverReply: true });
+      await service.runRebalance('seed', 'a', moves, actor);
+      jest.useFakeTimers({ now: Date.now() + 31_000, doNotFake: ['nextTick', 'setImmediate'] });
+      try {
+        anomaly.readPlacementPrimaries.mockResolvedValue([
+          ...primaries().map((primary) => ({ ...primary, modulesBlockingMigration: null })),
+          {
+            address: '10.0.0.4:7004',
+            server: valkey9,
+            migrateSlotsCommand: true,
+            modulesBlockingMigration: null,
+          },
+        ]);
+        jest.setSystemTime(Date.now() + 31_000);
+        expect(
+          (await service.getStatus('seed')).support.issues.find(
+            (issue) => issue.reason === 'module_unsupported',
+          ),
+        ).toEqual({
+          reason: 'module_unsupported',
+          detail:
+            'Whether the loaded modules support atomic slot migration could not be read on 10.0.0.1:7001, 10.0.0.2:7002, 10.0.0.3:7003, 10.0.0.4:7004.',
+          unread: true,
+        });
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('drops a refusal with no topology once the checked primaries read clean, even when an empty primary could not', async () => {
+      const { service, storage, anomaly, runner } = await setup();
+      await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+      anomaly.readPlacementPrimaries.mockRejectedValueOnce(new Error('boom'));
+      runner.run.mockResolvedValue({ status: 'refused', message: moduleRefusal, serverReply: true });
+      await service.runRebalance('seed', 'a', moves, actor);
+      jest.useFakeTimers({ now: Date.now() + 31_000, doNotFake: ['nextTick', 'setImmediate'] });
+      try {
+        anomaly.readPlacementPrimaries.mockResolvedValue([
+          ...primaries().map((primary) => ({ ...primary, modulesBlockingMigration: [] })),
+          {
+            address: '10.0.0.4:7004',
+            server: null,
+            migrateSlotsCommand: null,
+            ownsNoSlots: true,
+            modulesUnreadable: true,
+          },
+        ]);
+        jest.setSystemTime(Date.now() + 31_000);
+        expect(
+          (await service.getStatus('seed')).support.issues.map((issue) => issue.reason),
+        ).not.toContain('module_unsupported');
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('drops a refusal with no topology once the checked primaries read clean, even when an empty primary is down', async () => {
+      const { service, storage, anomaly, runner } = await setup();
+      await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+      anomaly.readPlacementPrimaries.mockRejectedValueOnce(new Error('boom'));
+      runner.run.mockResolvedValue({ status: 'refused', message: moduleRefusal, serverReply: true });
+      await service.runRebalance('seed', 'a', moves, actor);
+      jest.useFakeTimers({ now: Date.now() + 31_000, doNotFake: ['nextTick', 'setImmediate'] });
+      try {
+        anomaly.readPlacementPrimaries.mockResolvedValue([
+          ...primaries().map((primary) => ({ ...primary, modulesBlockingMigration: [] })),
+          {
+            address: '10.0.0.4:7004',
+            server: null,
+            migrateSlotsCommand: null,
+            ownsNoSlots: true,
+          },
+        ]);
+        jest.setSystemTime(Date.now() + 31_000);
+        expect(
+          (await service.getStatus('seed')).support.issues.map((issue) => issue.reason),
+        ).not.toContain('module_unsupported');
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('keeps a refused module when a primary that owns slots could not be read, beside a down empty primary', async () => {
+      const { service, storage, anomaly, runner } = await setup();
+      await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+      anomaly.readPlacementPrimaries.mockRejectedValueOnce(new Error('boom'));
+      runner.run.mockResolvedValue({ status: 'refused', message: moduleRefusal, serverReply: true });
+      await service.runRebalance('seed', 'a', moves, actor);
+      jest.useFakeTimers({ now: Date.now() + 31_000, doNotFake: ['nextTick', 'setImmediate'] });
+      try {
+        anomaly.readPlacementPrimaries.mockResolvedValue([
+          ...primaries().map((primary, index) => ({
+            ...primary,
+            modulesBlockingMigration: index === 0 ? null : [],
+          })),
+          {
+            address: '10.0.0.4:7004',
+            server: null,
+            migrateSlotsCommand: null,
+            ownsNoSlots: true,
+          },
+        ]);
+        jest.setSystemTime(Date.now() + 31_000);
+        expect((await service.getStatus('seed')).support.modes.approve.blockedBy).toBe(
+          'module_unsupported',
+        );
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('does not attach a later topology to a refusal whose primaries could not be read', async () => {
+      const { service, storage, anomaly, runner } = await setup();
+      await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+      anomaly.readPlacementPrimaries.mockRejectedValueOnce(new Error('boom'));
+      runner.run.mockResolvedValue({ status: 'refused', message: moduleRefusal, serverReply: true });
+      await service.runRebalance('seed', 'a', moves, actor);
+      jest.useFakeTimers({ now: Date.now() + 31_000, doNotFake: ['nextTick', 'setImmediate'] });
+      try {
+        const refusedDetail = async () =>
+          (await service.getStatus('seed')).support.issues.find(
+            (issue) => issue.reason === 'module_unsupported',
+          )?.detail;
+        anomaly.readPlacementPrimaries.mockResolvedValue([
+          {
+            address: '10.9.9.9:1',
+            server: valkey9,
+            migrateSlotsCommand: true,
+            modulesBlockingMigration: null,
+          },
+        ]);
+        jest.setSystemTime(Date.now() + 31_000);
+        expect(await refusedDetail()).toContain('was refused because the module ldap');
+        anomaly.readPlacementPrimaries.mockResolvedValue([
+          {
+            address: '10.8.8.8:1',
+            server: valkey9,
+            migrateSlotsCommand: true,
+            modulesBlockingMigration: null,
+          },
+        ]);
+        jest.setSystemTime(Date.now() + 31_000);
+        expect(await refusedDetail()).toContain('was refused because the module ldap');
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('does not wait out a topology read that never finishes', async () => {
+      const { service, storage, anomaly, runner } = await setup();
+      await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+      let releaseTopology: (value: PlacementPrimaryRead[]) => void = () => undefined;
+      anomaly.readPlacementPrimaries.mockReturnValueOnce(
+        new Promise<PlacementPrimaryRead[]>((resolve) => {
+          releaseTopology = resolve;
+        }),
+      );
+      runner.run.mockResolvedValue({ status: 'refused', message: moduleRefusal, serverReply: true });
+      const refused = () =>
+        (service as unknown as { moduleRefused: Map<string, { module: string; topology: string | null }> })
+          .moduleRefused.get('seed');
+
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
+      try {
+        const run = service.runRebalance('seed', 'a', moves, actor);
+        await settled();
+        await jest.advanceTimersByTimeAsync(MODULE_REFUSAL_TOPOLOGY_MS);
+        await run;
+
+        expect(refused()).toEqual({ module: 'ldap', topology: null });
+        releaseTopology(primaries());
+        await settled();
+        expect(refused()).toEqual({ module: 'ldap', topology: null });
+
+        anomaly.readPlacementPrimaries.mockResolvedValue([
+          {
+            address: '10.9.9.9:1',
+            server: valkey9,
+            migrateSlotsCommand: true,
+            modulesBlockingMigration: null,
+          },
+        ]);
+        jest.setSystemTime(Date.now() + 31_000);
+        expect((await service.getStatus('seed')).support.modes.approve.blockedBy).toBe(
+          'module_unsupported',
+        );
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('records a module refusal before it reads which primaries it belongs to', async () => {
+      const { service, storage, anomaly, runner } = await setup();
+      await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+      let releaseTopology: (value: PlacementPrimaryRead[]) => void = () => undefined;
+      runner.run.mockImplementationOnce(async () => {
+        anomaly.readPlacementPrimaries.mockReturnValueOnce(
+          new Promise<PlacementPrimaryRead[]>((resolve) => {
+            releaseTopology = resolve;
+          }),
+        );
+        return { status: 'refused', message: moduleRefusal, serverReply: true };
+      });
+
+      const run = service.runRebalance('seed', 'a', moves, actor);
+      for (let i = 0; i < 50 && anomaly.readPlacementPrimaries.mock.calls.length < 1; i += 1) {
+        await settled();
+      }
+      // The topology read is in flight and the refusal is already recorded.
+      expect(anomaly.readPlacementPrimaries).toHaveBeenCalledTimes(1);
+      expect((await service.getStatus('seed')).support.modes.approve.blockedBy).toBe(
+        'module_unsupported',
+      );
+      releaseTopology(primaries());
+      await run;
+      expect((await service.getStatus('seed')).support.modes.approve.blockedBy).toBe(
+        'module_unsupported',
+      );
+    });
+
+    it('keeps a refused module when a status read started before the refusal returns clean', async () => {
+      const { service, storage, anomaly, runner } = await setup();
+      await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+      let answerPrimaries: (value: PlacementPrimaryRead[]) => void = () => {};
+      anomaly.readPlacementPrimaries.mockReturnValueOnce(
+        new Promise<PlacementPrimaryRead[]>((resolve) => {
+          answerPrimaries = resolve;
+        }),
+      );
+      let refuse: (value: unknown) => void = () => {};
+      runner.run.mockReturnValueOnce(
+        new Promise((resolve) => {
+          refuse = resolve;
+        }),
+      );
+      const run = service.runRebalance('seed', 'a', moves, actor);
+      await settled();
+      const read = service.getStatus('seed');
+      for (let i = 0; i < 20 && anomaly.readPlacementPrimaries.mock.calls.length === 0; i += 1) {
+        await settled();
+      }
+      expect(anomaly.readPlacementPrimaries).toHaveBeenCalledTimes(1);
+      refuse({ status: 'refused', message: moduleRefusal, serverReply: true });
+      await run;
+      answerPrimaries(primaries().map((primary) => ({ ...primary, modulesBlockingMigration: [] })));
+      await read;
+      expect((await service.getStatus('seed')).support.modes.approve.blockedBy).toBe(
+        'module_unsupported',
+      );
+    });
+
     it('keeps acl until the primaries of the cluster change', async () => {
       const { service, storage, anomaly, runner } = await setup();
       await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
@@ -2423,6 +3565,18 @@ describe('PlacementService in Approve mode', () => {
     await expect(service.setMode('seed', 'approve')).rejects.toMatchObject({
       blockedBy: 'no_sign_in',
     });
+  });
+
+  it('runs the cluster as Recommend once the server refuses an approved move for a module', async () => {
+    const { service, storage, runner } = await approving();
+    await propose(storage);
+    runner.approve.mockResolvedValue({ status: 'refused', message: moduleRefusal, serverReply: true });
+
+    await service.approveAction('seed', 'p1', moves, request);
+
+    const status = await service.getStatus('seed');
+    expect(status.support.modes.approve.blockedBy).toBe('module_unsupported');
+    expect(status.effectiveMode).toBe('recommend');
   });
 
   it('starts a proposal approved with the moves it showed and records who approved it', async () => {
@@ -3036,6 +4190,36 @@ describe('PlacementService in Approve mode', () => {
     expect(anomaly.placementActionProposed).toHaveBeenCalledTimes(1);
   });
 
+  it('proposes for a person to approve, and approves it as Approve, while Auto is set but a lapsed licence runs it as Approve', async () => {
+    const first = await setup();
+    await first.service.setMode('seed', 'auto', actor, 'seed');
+    const { service, storage, anomaly, runner, feed } = await setup({
+      storage: first.storage,
+      enterprise: false,
+    });
+    const now = Date.now();
+    await service.settingsOf('seed');
+    feed('seed', now - 30 * 60_000, now);
+    anomaly.placementPlans.mockReturnValue([proposalPlan()]);
+    const [[tick]] = runner.setProposer.mock.calls as unknown as Array<[() => Promise<void>]>;
+
+    await tick();
+
+    const [proposal] = await storage.listOpenPlacementActions();
+    expect(proposal).toMatchObject({ state: 'proposed', modeAtCreation: 'approve', approvedBy: null });
+    expect(anomaly.placementActionProposed).toHaveBeenCalledWith('seed', proposal);
+    runner.approve.mockResolvedValue({ status: 'started', run: { id: proposal.id } });
+    await service.approveAction('seed', proposal.id, moves, request);
+    expect(runner.approve).toHaveBeenCalledWith(
+      proposal.id,
+      moves,
+      actor,
+      'ui',
+      expect.objectContaining({ mode: 'approve' }),
+      expect.anything(),
+    );
+  });
+
   it('gates a rollback step with the rollback purpose, so the cooldown does not hold it', async () => {
     const { runner } = await approving();
     const [gate] = runner.setGate.mock.calls[0] as unknown as [PlacementStepGate];
@@ -3255,6 +4439,465 @@ describe('PlacementService in Approve mode', () => {
     expect((await storage.getPlacementAction(proposal.id))?.action).toMatchObject({
       state: 'expired',
       message: 'No current plan includes these moves.',
+    });
+  });
+
+  describe('in Auto', () => {
+    const admin = { userId: 'u1', email: 'u1@example.com', via: 'session' as const, tokenId: null };
+
+    async function automatic(options: Setup = {}) {
+      const t = await setup(options);
+      await t.service.setMode('seed', 'auto', admin, 'seed');
+      return t;
+    }
+
+    async function warm(t: Awaited<ReturnType<typeof automatic>>) {
+      const now = Date.now();
+      await t.service.settingsOf('seed');
+      t.feed('seed', now - 31 * 60_000, now);
+      t.anomaly.placementPlans.mockReturnValue([proposalPlan()]);
+    }
+
+    const tickOf = (t: Awaited<ReturnType<typeof automatic>>) =>
+      (t.runner.setProposer.mock.calls as unknown as Array<[() => Promise<void>]>)[0][0];
+
+    const pauseOf = (t: Awaited<ReturnType<typeof automatic>>) =>
+      (
+        t.runner.setAutoPause.mock.calls as unknown as Array<
+          [(seedId: string, jobName: string) => Promise<boolean>]
+        >
+      )[0][0];
+
+    const outsideEveryWindow = async (t: Awaited<ReturnType<typeof automatic>>) => {
+      const later = new Date(Date.now() + 12 * 60 * 60_000);
+      const start = `${String(later.getUTCHours()).padStart(2, '0')}:00`;
+      await t.service.setSettings(
+        'seed',
+        {
+          ...DEFAULT_PLACEMENT_SETTINGS,
+          maintenanceWindows: [{ days: [0, 1, 2, 3, 4, 5, 6], start, durationMinutes: 60 }],
+        },
+        (await t.service.getStatus('seed')).policyVersion,
+      );
+    };
+
+    it('gates each step of an Auto action with purpose auto', async () => {
+      const t = await automatic();
+      await outsideEveryWindow(t);
+      const [gate] = t.runner.setGate.mock.calls[0] as unknown as [PlacementStepGate];
+      const step = { sourceNodeId: 'a', targetNodeId: 'b', ranges: [[0, 2]] } as PlacementStep;
+
+      await expect(
+        gate({ connectionId: 'seed', modeAtCreation: 'auto' } as PlacementAction, step),
+      ).resolves.toMatchObject({
+        allowed: false,
+        blockers: [expect.objectContaining({ kind: 'outside_window' })],
+      });
+      await expect(
+        gate({ connectionId: 'seed', modeAtCreation: 'approve' } as PlacementAction, step),
+      ).resolves.toMatchObject({ allowed: true });
+    });
+
+    it('holds the Auto steps on a monitor that reaches the cluster at another address than the opt-in', async () => {
+      const t = await automatic();
+      const other = await setup({
+        storage: t.storage,
+        configs: { seed: { id: 'seed', host: 'cluster.internal', port: 7001 } },
+      });
+      const step = { sourceNodeId: 'a', targetNodeId: 'b', ranges: [[0, 2]] } as PlacementStep;
+      const auto = { id: 'action-1', connectionId: 'seed', modeAtCreation: 'auto' } as PlacementAction;
+      const elsewhere = expect.objectContaining({
+        kind: 'mode',
+        detail: expect.stringContaining('this monitor connects to cluster.internal:7001'),
+      });
+      const [otherGate] = other.runner.setGate.mock.calls[0] as unknown as [PlacementStepGate];
+      const [gate] = t.runner.setGate.mock.calls[0] as unknown as [PlacementStepGate];
+
+      await expect(otherGate(auto, step)).resolves.toMatchObject({
+        allowed: false,
+        blockers: expect.arrayContaining([elsewhere]),
+      });
+      expect((await gate(auto, step)).blockers).not.toContainEqual(elsewhere);
+    });
+
+    it('stores an approved action by the system and launches it from the proposer tick', async () => {
+      const t = await automatic();
+      await warm(t);
+
+      await tickOf(t)();
+
+      const [action] = await t.storage.listOpenPlacementActions();
+      expect(action).toMatchObject({
+        connectionId: 'seed',
+        state: 'approved',
+        modeAtCreation: 'auto',
+        sourceShardId: 'a',
+        approvedBy: expect.objectContaining({ source: 'system', userId: 'system:placement' }),
+      });
+      expect(action.loadBefore).toEqual({ pings: [], monitorId: 'monitor-1' });
+      expect(t.runner.launchApproved).toHaveBeenCalledWith(action, expect.any(Array));
+      expect(t.anomaly.placementActionProposed).not.toHaveBeenCalled();
+    });
+
+    it('counts the churn of an Auto plan once per pass', async () => {
+      const t = await automatic();
+      await warm(t);
+      t.runner.cooldownOf.mockClear();
+
+      await tickOf(t)();
+
+      expect(t.runner.launchApproved).toHaveBeenCalled();
+      expect(t.runner.cooldownOf).toHaveBeenCalledTimes(1);
+    });
+
+    it('starts nothing when the fresh topology no longer matches the plan', async () => {
+      const t = await automatic();
+      await warm(t);
+      t.anomaly.prepareSlotMove.mockResolvedValue({ status: 'changed', reason: 'slots_moved' });
+
+      await tickOf(t)();
+
+      expect(t.anomaly.prepareSlotMove).toHaveBeenCalledWith(
+        'seed',
+        'a',
+        [{ targetShardId: 'b', ranges: [[0, 10]] }],
+        { part: true },
+      );
+      expect(await t.storage.listOpenPlacementActions()).toEqual([]);
+      expect(t.runner.launchApproved).not.toHaveBeenCalled();
+      const [shown] = (await t.service.getStatus('seed')).recommendations;
+      expect(shown.autoHold).toMatchObject({
+        reason: 'unavailable',
+        detail: 'This plan cannot run from the monitor (slots_moved).',
+      });
+    });
+
+    it('starts nothing while the gate with purpose auto is closed', async () => {
+      const t = await automatic();
+      await outsideEveryWindow(t);
+      await warm(t);
+
+      await tickOf(t)();
+
+      expect(await t.storage.listOpenPlacementActions()).toEqual([]);
+      expect(t.runner.launchApproved).not.toHaveBeenCalled();
+    });
+
+    it('says in the status why Auto holds a plan', async () => {
+      const t = await automatic();
+      await outsideEveryWindow(t);
+      await warm(t);
+
+      await tickOf(t)();
+
+      const [shown] = (await t.service.getStatus('seed')).recommendations;
+      expect(shown.autoHold).toMatchObject({
+        reason: 'gate',
+        detail: expect.stringContaining('maintenance window'),
+      });
+    });
+
+    it('shows no Auto hold on a plan while the cluster runs as Approve', async () => {
+      const t = await setup();
+      await t.service.setMode('seed', 'approve', admin, 'seed');
+      await warm(t as Awaited<ReturnType<typeof automatic>>);
+
+      await tickOf(t as Awaited<ReturnType<typeof automatic>>)();
+
+      const [shown] = (await t.service.getStatus('seed')).recommendations;
+      expect(shown.autoHold).toBeNull();
+    });
+
+    it('gates a shown plan with the Auto rules while the cluster runs in Auto', async () => {
+      const t = await automatic();
+      await outsideEveryWindow(t);
+      await warm(t);
+
+      const [shown] = (await t.service.getStatus('seed')).recommendations;
+
+      expect(shown.gate).toMatchObject({
+        allowed: false,
+        blockers: [expect.objectContaining({ kind: 'outside_window' })],
+      });
+    });
+
+    it('gates the part of a shown plan that fits in the Auto budget while the cluster runs in Auto', async () => {
+      const t = await automatic();
+      await t.service.setSettings(
+        'seed',
+        { ...DEFAULT_PLACEMENT_SETTINGS, maxMigrationsPerHour: 2 },
+        (await t.service.getStatus('seed')).policyVersion,
+      );
+      await warm(t);
+      t.anomaly.placementPlans.mockReturnValue([
+        proposalPlan([...moves, { targetShardId: 'c', ranges: [[11, 20]] }]),
+      ]);
+
+      const [shown] = (await t.service.getStatus('seed')).recommendations;
+
+      expect(shown.targetShardIds).toEqual(['b']);
+      expect(shown.gate.blockers.filter((blocker) => blocker.kind === 'budget')).toEqual([]);
+    });
+
+    it('warms up an empty primary of the cluster so Auto can move slots to it', async () => {
+      const t = await automatic();
+      const observe = t.anomaly.setClusterNodesObserver.mock.calls[0][0] as (
+        connectionId: string,
+        nodes: ClusterNode[],
+        at: number,
+      ) => void;
+      observe(
+        'seed',
+        [
+          { id: 'a', master: '-', flags: ['master'], slots: [[0, 10]], address: 'a:7000@17000' },
+          { id: 'empty', master: '-', flags: ['master'], slots: [], address: 'e:7000@17000' },
+          { id: 'gone', master: '-', flags: ['master', 'fail'], slots: [], address: 'g:7000@17000' },
+        ] as unknown as ClusterNode[],
+        Date.now(),
+      );
+
+      await warm(t);
+
+      expect(t.service.triggerOf('seed', 'empty')).toMatchObject({
+        state: 'under',
+        firedAt: null,
+        autoWarmUntil: null,
+      });
+      expect(t.service.triggerOf('seed', 'gone')).toMatchObject({ state: 'short_history' });
+    });
+
+    it('holds Auto launches while the drop the breaker asks for cannot be written, and tries it again', async () => {
+      const t = await automatic();
+      await warm(t);
+      const optIn = (await t.storage.getPlacementPolicy('seed'))!.autoOptIn!;
+      await badMove(t.storage, 'm1', optIn.at + 1, 'c');
+      await badMove(t.storage, 'm2', optIn.at + 2, 'c');
+      jest.spyOn(t.storage, 'dropPlacementAuto').mockRejectedValueOnce(new Error('SQLITE_BUSY'));
+      jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+
+      await tickOf(t)();
+
+      expect(t.runner.launchApproved).not.toHaveBeenCalled();
+      expect((await t.storage.getPlacementPolicy('seed'))?.mode).toBe('auto');
+
+      await tickOf(t)();
+
+      expect((await t.storage.getPlacementPolicy('seed'))?.autoDrop?.reason).toBe('circuit_breaker');
+      expect(t.runner.launchApproved).not.toHaveBeenCalled();
+    });
+
+    it('keeps the Auto launch hold of a failed breaker drop while a status read tries the drop again', async () => {
+      const t = await automatic();
+      await warm(t);
+      const optIn = (await t.storage.getPlacementPolicy('seed'))!.autoOptIn!;
+      await badMove(t.storage, 'm1', optIn.at + 1, 'c');
+      await badMove(t.storage, 'm2', optIn.at + 2, 'c');
+      const realDrop = t.storage.dropPlacementAuto.bind(t.storage);
+      let releaseDrop: () => void = () => undefined;
+      const drop = jest
+        .spyOn(t.storage, 'dropPlacementAuto')
+        .mockRejectedValueOnce(new Error('SQLITE_BUSY'))
+        .mockImplementationOnce(
+          (write) =>
+            new Promise((resolve) => {
+              releaseDrop = () => resolve(realDrop(write));
+            }),
+        );
+      const realOpen = t.storage.listOpenPlacementActions.bind(t.storage);
+      let status: Promise<unknown> | null = null;
+      jest.spyOn(t.storage, 'listOpenPlacementActions').mockImplementationOnce(async () => {
+        status = t.service.getStatus('seed');
+        for (let i = 0; i < 100 && drop.mock.calls.length < 2; i++) {
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+        return realOpen();
+      });
+      jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+
+      await tickOf(t)();
+
+      expect(drop).toHaveBeenCalledTimes(2);
+      expect(t.runner.launchApproved).not.toHaveBeenCalled();
+      releaseDrop();
+      await status;
+      expect((await t.storage.getPlacementPolicy('seed'))?.autoDrop?.reason).toBe('circuit_breaker');
+    });
+
+    it('holds Auto launches for a pass whose action history cannot be read for the breaker', async () => {
+      const t = await automatic();
+      await warm(t);
+      jest.spyOn(t.storage, 'listPlacementActions').mockRejectedValueOnce(new Error('down'));
+      jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+
+      await tickOf(t)();
+
+      expect(t.runner.launchApproved).not.toHaveBeenCalled();
+      expect((await t.service.getStatus('seed')).recommendations[0].autoHold).toMatchObject({
+        reason: 'gate',
+      });
+
+      await tickOf(t)();
+
+      expect(t.runner.launchApproved).toHaveBeenCalled();
+    });
+
+    it('blocks a shown plan whose move is bigger than the Auto byte limit while the cluster runs in Auto', async () => {
+      const t = await automatic();
+      await warm(t);
+      t.anomaly.bytesPerKeyOf.mockResolvedValue(DEFAULT_PLACEMENT_SETTINGS.maxBytesPerHour);
+
+      const [shown] = (await t.service.getStatus('seed')).recommendations;
+
+      expect(shown.gate.allowed).toBe(false);
+      expect(shown.gate.blockers).toContainEqual(
+        expect.objectContaining({ kind: 'budget', detail: expect.stringContaining('in Auto') }),
+      );
+    });
+
+    it('answers a committed settings save in Auto when the budget cannot be read for the plans', async () => {
+      const t = await automatic();
+      await warm(t);
+      const { policyVersion } = await t.service.getStatus('seed');
+      t.runner.budgetOf.mockRejectedValue(new Error('down'));
+      jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+
+      const saved = await t.service.setSettings(
+        'seed',
+        { ...DEFAULT_PLACEMENT_SETTINGS, maxMigrationsPerHour: 2 },
+        policyVersion,
+      );
+
+      expect(saved.policyVersion).toBe(policyVersion + 1);
+      expect(saved.recommendations[0].gate.allowed).toBe(false);
+    });
+
+    it('shows a plan as unreadable when its Auto budget cannot be read, even with its gate cached', async () => {
+      const t = await automatic();
+      await warm(t);
+      expect((await t.service.getStatus('seed')).recommendations[0].gate.allowed).toBe(true);
+      t.runner.budgetOf.mockRejectedValueOnce(new Error('down'));
+      jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+
+      const [shown] = (await t.service.getStatus('seed')).recommendations;
+
+      expect(shown.gate.allowed).toBe(false);
+      expect(shown.gate.blockers).toContainEqual(
+        expect.objectContaining({ kind: 'unknown', detail: 'Could not run the safety checks.' }),
+      );
+    });
+
+    it('blocks a shown plan of which no part that helps fits in the Auto budget', async () => {
+      const t = await automatic();
+      await t.service.setSettings(
+        'seed',
+        { ...DEFAULT_PLACEMENT_SETTINGS, maxBytesPerHour: 3000 },
+        (await t.service.getStatus('seed')).policyVersion,
+      );
+      await warm(t);
+      const plan = proposalPlan([...moves, { targetShardId: 'c', ranges: [[11, 20]] }]);
+      plan.moves[1].cpuUsecPerSecond = 400_000;
+      plan.projection = [
+        {
+          shardId: 'a',
+          nodeAddr: 'a:7000',
+          role: 'source',
+          before: { cpuUsecPerSecond: 900_000, share: 0.6, ratio: 3 },
+          after: { cpuUsecPerSecond: 499_000, share: 0.33, ratio: 1.2 },
+        },
+        {
+          shardId: 'b',
+          nodeAddr: 'b:7000',
+          role: 'target',
+          before: { cpuUsecPerSecond: 300_000, share: 0.2, ratio: 1 },
+          after: { cpuUsecPerSecond: 301_000, share: 0.2, ratio: 1 },
+        },
+        {
+          shardId: 'c',
+          nodeAddr: 'c:7000',
+          role: 'target',
+          before: { cpuUsecPerSecond: 300_000, share: 0.2, ratio: 1 },
+          after: { cpuUsecPerSecond: 700_000, share: 0.47, ratio: 1.4 },
+        },
+      ] as RebalancePlan['projection'];
+      t.anomaly.placementPlans.mockReturnValue([plan]);
+
+      const [shown] = (await t.service.getStatus('seed')).recommendations;
+
+      expect(shown.gate.allowed).toBe(false);
+      expect(shown.gate.blockers).toContainEqual(expect.objectContaining({ kind: 'budget' }));
+    });
+
+    it('blocks a shown plan whose key size cannot be read while the cluster runs in Auto', async () => {
+      const t = await automatic();
+      await warm(t);
+      t.anomaly.bytesPerKeyOf.mockResolvedValue(null);
+
+      const [shown] = (await t.service.getStatus('seed')).recommendations;
+
+      expect(shown.gate.allowed).toBe(false);
+    });
+
+    it('records placement.paused with the system actor and sends placement.mode.changed with reason foreign_job', async () => {
+      const t = await automatic();
+      t.webhooks.dispatchPlacementModeChanged.mockClear();
+
+      await pauseOf(t)('seed', 'theirs');
+
+      const pausedAt = (await t.storage.getPlacementPolicy('seed'))?.pausedAt;
+      expect(pausedAt).toEqual(expect.any(Number));
+      expect((await t.storage.getPlacementPolicy('seed'))?.mode).toBe('auto');
+      expect(t.activity.record).toHaveBeenLastCalledWith({
+        actor: SYSTEM_PLACEMENT_ACTOR,
+        action: 'placement.paused',
+        statusCode: 200,
+        ip: '',
+        connectionId: 'seed',
+        targetType: 'connection',
+        targetId: 'seed',
+        details: { pausedAt, jobName: 'theirs' },
+      });
+      expect(t.webhooks.dispatchPlacementModeChanged).toHaveBeenCalledWith({
+        connectionId: 'seed',
+        from: 'auto',
+        to: 'auto',
+        reason: 'foreign_job',
+        actor: { via: 'system', userId: 'system:placement', email: null },
+        detail: 'Auto paused: slot migration job theirs is not ours.',
+        timestamp: expect.any(Number),
+        instance: { host: '10.0.0.1', port: 7001 },
+      });
+    });
+
+    it('pauses once while the same foreign job stays listed', async () => {
+      const t = await automatic();
+      t.webhooks.dispatchPlacementModeChanged.mockClear();
+      t.activity.record.mockClear();
+
+      await expect(pauseOf(t)('seed', 'theirs')).resolves.toBe(true);
+      await expect(pauseOf(t)('seed', 'theirs')).resolves.toBe(false);
+
+      expect(t.webhooks.dispatchPlacementModeChanged).toHaveBeenCalledTimes(1);
+      expect(t.activity.record).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not pause a cluster that left Auto', async () => {
+      const t = await automatic();
+      await t.service.setMode('seed', 'approve', admin);
+
+      await expect(pauseOf(t)('seed', 'theirs')).resolves.toBe(false);
+
+      expect((await t.storage.getPlacementPolicy('seed'))?.pausedAt).toBeUndefined();
+    });
+
+    it('takes no new Auto action once paused', async () => {
+      const t = await automatic();
+      await warm(t);
+      await pauseOf(t)('seed', 'theirs');
+
+      await tickOf(t)();
+
+      expect(await t.storage.listOpenPlacementActions()).toEqual([]);
+      expect(t.runner.launchApproved).not.toHaveBeenCalled();
     });
   });
 });

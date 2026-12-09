@@ -1,5 +1,5 @@
 import { defaultPlacementSettings } from '@betterdb/shared';
-import { PLACEMENT_GUARD_PING_TIMEOUT_MS } from '../placement-guard';
+import { PLACEMENT_PING_TIMEOUT_MS } from '@betterdb/shared';
 import { nodeCpuRate, verifyMove, type VerifyMoveInput } from '../placement-verifier';
 
 const settings = defaultPlacementSettings();
@@ -151,13 +151,13 @@ describe('verifyMove', () => {
       {
         nodeId: 'src',
         rule: 'ping',
-        value: PLACEMENT_GUARD_PING_TIMEOUT_MS,
+        value: PLACEMENT_PING_TIMEOUT_MS,
         limit: 50,
         failed: true,
       },
     ]);
     expect(JSON.parse(JSON.stringify(verdict.worse))[0].value).toBe(
-      PLACEMENT_GUARD_PING_TIMEOUT_MS,
+      PLACEMENT_PING_TIMEOUT_MS,
     );
   });
 
@@ -433,7 +433,7 @@ describe('verifyMove', () => {
       {
         nodeId: 'src',
         rule: 'ping',
-        value: PLACEMENT_GUARD_PING_TIMEOUT_MS,
+        value: PLACEMENT_PING_TIMEOUT_MS,
         limit: 50,
         failed: true,
       },
@@ -564,7 +564,7 @@ describe('verifyMove', () => {
       {
         nodeId: 't1',
         rule: 'ping',
-        value: PLACEMENT_GUARD_PING_TIMEOUT_MS,
+        value: PLACEMENT_PING_TIMEOUT_MS,
         limit: 2_000,
         failed: true,
       },
@@ -585,7 +585,7 @@ describe('verifyMove', () => {
       {
         nodeId: 't1',
         rule: 'ping',
-        value: PLACEMENT_GUARD_PING_TIMEOUT_MS,
+        value: PLACEMENT_PING_TIMEOUT_MS,
         limit: 50,
         failed: true,
       },

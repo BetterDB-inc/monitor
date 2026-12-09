@@ -7,14 +7,19 @@ import type {
   PlacementMaintenanceWindow,
   PlacementSettings,
 } from '@betterdb/shared';
+import { autoBudgetOf, placementLatencyLimitMs, windowStartMinute } from '@betterdb/shared';
 import { DEFAULT_REBALANCE_POLICY, type NodeMemory } from '../anomaly-detection/rebalance-planner';
 
-export const PLACEMENT_LATENCY_FLOOR_MS = 50;
 export const PLACEMENT_EPOCH_WINDOW_MS = 5 * 60_000;
 export const PLACEMENT_BUDGET_USED: PlacementBlocker = {
   kind: 'budget',
   scope: 'cluster',
   detail: 'The hourly migration budget is used up.',
+};
+export const PLACEMENT_AUTO_BUDGET_USED: PlacementBlocker = {
+  kind: 'budget',
+  scope: 'cluster',
+  detail: 'Half of the hourly migration budget, all that Auto may use, is used up.',
 };
 
 const MIB = 1024 ** 2;
@@ -25,15 +30,31 @@ const sizeText = (bytes: number) =>
 /** The share of `maxmemory` past which the planner warns `target_memory`; the gate warns at the same share. */
 export const PLACEMENT_TARGET_MEMORY_SHARE = DEFAULT_REBALANCE_POLICY.targetMemoryShare;
 
+export function placementBudgetOf(
+  auto: boolean,
+  settings: Pick<PlacementSettings, 'maxMigrationsPerHour' | 'maxBytesPerHour'>,
+): { maxMigrationsPerHour: number; maxBytesPerHour: number } {
+  return auto
+    ? autoBudgetOf(settings)
+    : {
+        maxMigrationsPerHour: settings.maxMigrationsPerHour,
+        maxBytesPerHour: settings.maxBytesPerHour,
+      };
+}
+
 export function placementMoveTooBig(
   bytes: number,
-  settings: Pick<PlacementSettings, 'maxBytesPerHour'>,
+  settings: Pick<PlacementSettings, 'maxMigrationsPerHour' | 'maxBytesPerHour'>,
+  auto = false,
 ): PlacementBlocker | null {
-  if (bytes <= settings.maxBytesPerHour) return null;
+  const limit = placementBudgetOf(auto, settings).maxBytesPerHour;
+  if (bytes <= limit) return null;
   return {
     kind: 'budget',
     scope: 'cluster',
-    detail: `This move would copy about ${sizeText(bytes)}, more than the ${sizeText(settings.maxBytesPerHour)} maxBytesPerHour allows in an hour.`,
+    detail: auto
+      ? `This move would copy about ${sizeText(bytes)}, more than the ${sizeText(limit)} that half of maxBytesPerHour allows in an hour in Auto.`
+      : `This move would copy about ${sizeText(bytes)}, more than the ${sizeText(limit)} maxBytesPerHour allows in an hour.`,
   };
 }
 
@@ -119,6 +140,13 @@ export interface PlacementGateFacts {
   quarantinedShardIds: string[];
   churnSlots: { cooldown: number; noReturn: number } | null;
   actionMoves: PlacementGateMove[];
+  // Latest opening of each level metric on each node, including one that has
+  // recovered and one whose incident the blocking list no longer carries.
+  // Kept for a day, the longest sustainMinutes.
+  levelFirings: PlacementGateSignal[];
+  // Set when the firings were read from a scan that stopped short of the day.
+  // A level is not quiet until the read covers the whole sustain window.
+  levelCoveredFrom?: number;
   unreadable: string[];
 }
 
@@ -146,6 +174,21 @@ const REPLICA_EVENTS: Record<string, PlacementBlockerKind> = {
 const SOURCE_SYMPTOMS = new Set(['command_p99', 'load_saturation', 'cpu_utilization']);
 
 const MOVE_TRAFFIC = new Set(['ops_per_sec', 'input_kbps', 'output_kbps']);
+
+// The load a hot shard carries. On the source they never block while its
+// trigger fires, however early they opened: they are the load the move is for.
+const SOURCE_LOAD = new Set([...MOVE_TRAFFIC, 'connections', 'cpu_utilization', 'load_saturation']);
+
+// Levels whose detectors judge against a baseline taken when they fired. A
+// lasting step never returns to it, so a signal of these that has not fired
+// again on its node for sustainMinutes is a new level, not an ongoing event.
+const LEVEL_METRICS = new Set([
+  ...MOVE_TRAFFIC,
+  'connections',
+  'cpu_utilization',
+  'memory_used',
+  'fragmentation_ratio',
+]);
 const INCIDENT_IGNORED = new Set([
   'cluster_state',
   'hot_shard',
@@ -181,8 +224,7 @@ export function insideMaintenanceWindow(
   if (windows.length === 0) return true;
   const today = Math.floor(now / DAY_MS) * DAY_MS;
   return windows.some((window) => {
-    const [hours, minutes] = window.start.split(':').map(Number);
-    const offset = (hours * 60 + minutes) * 60_000;
+    const offset = windowStartMinute(window) * 60_000;
     return [today, today - DAY_MS].some((day) => {
       const start = day + offset;
       return (
@@ -255,16 +297,21 @@ export function placementGate(
     const kind = CLUSTER_EVENTS[event.metricType];
     if (kind) raise(kind, 'cluster', `An open ${event.metricType} event.`);
   }
-  const tooBig = placementMoveTooBig(facts.moveBytes, settings);
+  const auto = purpose === 'auto';
+  const limits = placementBudgetOf(auto, settings);
+  const tooBig = placementMoveTooBig(facts.moveBytes, settings, auto);
   if (tooBig) {
     raise('budget', 'cluster', tooBig.detail);
-  } else if (placementBudgetSpent(facts.budget, facts.moveBytes, settings)) {
-    raise('budget', 'cluster', PLACEMENT_BUDGET_USED.detail);
-  } else if (facts.budget.jobsUsed + facts.moveCount > settings.maxMigrationsPerHour) {
+  } else if (placementBudgetSpent(facts.budget, facts.moveBytes, limits)) {
+    raise('budget', 'cluster', (auto ? PLACEMENT_AUTO_BUDGET_USED : PLACEMENT_BUDGET_USED).detail);
+  } else if (facts.budget.jobsUsed + facts.moveCount > limits.maxMigrationsPerHour) {
+    const budget = auto
+      ? 'half of the hourly migration budget, all that Auto may use,'
+      : 'the hourly migration budget,';
     raise(
       'budget',
       'cluster',
-      `The plan's ${facts.moveCount} moves would go over the hourly migration budget, which has ${settings.maxMigrationsPerHour - facts.budget.jobsUsed} left.`,
+      `The plan's ${facts.moveCount} moves would go over ${budget} which has ${limits.maxMigrationsPerHour - facts.budget.jobsUsed} left.`,
     );
   }
   if (facts.paused) raise('paused', 'cluster', 'An admin paused slot moves.');
@@ -276,6 +323,30 @@ export function placementGate(
     SOURCE_SYMPTOMS.has(signal.metricType) &&
     facts.sourceTriggerFiredAt !== null &&
     signal.openedAt >= facts.sourceTriggerFiredAt;
+
+  const hotLoad = (scope: PlacementBlockerScope, signal: PlacementGateSignal) =>
+    scope === 'source' && SOURCE_LOAD.has(signal.metricType) && facts.sourceTriggerFiredAt !== null;
+
+  const lastFired = new Map<string, number>();
+  const noteFiring = (signal: PlacementGateSignal) => {
+    if (signal.nodeId === null || !LEVEL_METRICS.has(signal.metricType)) return;
+    const key = `${signal.nodeId}\u0000${signal.metricType}`;
+    lastFired.set(key, Math.max(lastFired.get(key) ?? signal.openedAt, signal.openedAt));
+  };
+  for (const incident of incidents) {
+    for (const signal of incident.signals) noteFiring(signal);
+  }
+  // A recovered firing is not a blocking signal. It still says when the
+  // metric last opened, so a quiet window is not counted from an older entry.
+  for (const signal of facts.levelFirings) noteFiring(signal);
+  const settled = (signal: PlacementGateSignal) => {
+    const quietFrom = now - settings.sustainMinutes * 60_000;
+    // A capped scan can keep an older opening and drop a later one. The level
+    // is not quiet until the read covers the whole window.
+    if (facts.levelCoveredFrom != null && facts.levelCoveredFrom > quietFrom) return false;
+    const last = lastFired.get(`${signal.nodeId}\u0000${signal.metricType}`);
+    return last !== undefined && last <= quietFrom;
+  };
 
   const moveCaused = (signal: PlacementGateSignal) =>
     MOVE_TRAFFIC.has(signal.metricType) &&
@@ -398,7 +469,7 @@ export function placementGate(
         raise('fork', scope, `${node.address} is saving to disk in a fork.`, node.id);
       }
       const ping = facts.pingP50Ms[node.id];
-      const limit = Math.max(PLACEMENT_LATENCY_FLOOR_MS, settings.abortLatencyMs);
+      const limit = placementLatencyLimitMs(settings);
       if (ping === null || ping === undefined) {
         if (!leaving) raise('unknown', scope, `${node.address} did not answer PING.`, node.id);
       } else if (ping > limit) {
@@ -410,15 +481,16 @@ export function placementGate(
         );
       }
       for (const incident of incidents) {
+        const failover = incident.patterns.includes('node_failover');
         const signals = incident.signals.filter(
           (signal) =>
             signal.nodeId === node.id &&
             !INCIDENT_IGNORED.has(signal.metricType) &&
             !exempt(scope, signal) &&
-            (incident.patterns.includes('node_failover') || !moveCaused(signal)),
+            (failover || (!moveCaused(signal) && !hotLoad(scope, signal) && !settled(signal))),
         );
         if (signals.length === 0) continue;
-        if (incident.patterns.includes('node_failover')) {
+        if (failover) {
           raise('failover', scope, `A failover incident involves ${node.address}.`, node.id);
         }
         raise('incident', scope, `An open incident involves ${node.address}.`, node.id);

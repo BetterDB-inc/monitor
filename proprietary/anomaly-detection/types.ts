@@ -174,6 +174,12 @@ export enum AnomalySeverity {
   CRITICAL = 'critical',
 }
 
+export const SEVERITY_RANK: Record<AnomalySeverity, number> = {
+  [AnomalySeverity.INFO]: 0,
+  [AnomalySeverity.WARNING]: 1,
+  [AnomalySeverity.CRITICAL]: 2,
+};
+
 export enum AnomalyType {
   SPIKE = 'spike',
   DROP = 'drop',
@@ -200,6 +206,9 @@ export enum AnomalyPattern {
   RETRY_STORM = 'retry_storm',
   BACKLOG_EXHAUSTION = 'backlog_exhaustion',
   RESHARD_DIVERGENCE_PRESSURE = 'reshard_divergence_pressure',
+  HOT_SHARD_LATENCY = 'hot_shard_latency',
+  MIGRATION_REDIRECTS = 'migration_redirects',
+  MEMBERSHIP_FAILOVER = 'membership_failover',
   UNKNOWN = 'unknown',
 }
 
@@ -266,6 +275,11 @@ export interface AnomalyEvent {
   nodeAddr?: string;
   node?: ClusterNodeRef;
   nodeSubject?: { nodeId: string; address?: string };
+  /**
+   * Another node the event is about besides `node`: the target of a slot migration.
+   * Used to match rules with `sameShard`; not stored with the event.
+   */
+  peerNode?: { nodeId: string; shardId?: string };
   dedupeKey?: string;
   commands?: string[];
   eventSequence?: number;
@@ -336,6 +350,9 @@ export interface SpikeDetectorConfig {
   consecutiveRequired?: number;
   cooldownMs?: number;
   detectDrops?: boolean;
+  minAbsoluteChange?: number;
+  minRelativeChange?: number;
+  minStdDev?: number;
 }
 
 export interface AnomalySummary {
@@ -439,7 +456,11 @@ export interface AnomalyEventSink {
 export const ANOMALY_WEBHOOK_SINK = 'ANOMALY_WEBHOOK_SINK';
 
 export interface AnomalyWebhookSink {
-  dispatchAnomalyWebhook(anomaly: StoredAnomalyEvent): Promise<void>;
+  /**
+   * `alsoScopedTo` lists the other connections of the cluster for an alert that
+   * one connection raises for all of them. Their scoped webhooks receive it too.
+   */
+  dispatchAnomalyWebhook(anomaly: StoredAnomalyEvent, alsoScopedTo?: readonly string[]): Promise<void>;
   dispatchSequenceWebhook(group: CorrelatedAnomalyGroup): Promise<void>;
 }
 

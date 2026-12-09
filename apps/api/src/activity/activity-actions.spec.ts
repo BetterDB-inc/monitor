@@ -24,9 +24,37 @@ describe('actionFor', () => {
     });
   });
 
+  it('names the generic action routes with the kind or the action as the target', () => {
+    expect(actionFor('PUT', '/api/actions/kinds/:kind/mode')).toBe('action.mode');
+    expect(actionFor('POST', '/actions/:id/approve')).toBe('action.approve');
+    expect(actionFor('POST', '/actions/:id/reject')).toBe('action.reject');
+    expect(actionFor('POST', '/actions/:id/revert')).toBe('action.revert');
+    expect(targetFor('action.mode', { kind: 'config_set' }, { mode: 'approve' }, null)).toEqual({
+      type: 'action_kind',
+      id: 'config_set',
+    });
+    for (const name of ['action.approve', 'action.reject', 'action.revert']) {
+      expect(targetFor(name, { id: 'act:1' }, {}, null)).toEqual({ type: 'action', id: 'act:1' });
+    }
+  });
+
+  it('names stopping and resuming proposals, with the action or the parameter as the target', () => {
+    expect(actionFor('POST', '/api/actions/:id/ignore')).toBe('action.ignore.add');
+    expect(actionFor('DELETE', '/actions/ignores/:kind/:key')).toBe('action.ignore.remove');
+    expect(targetFor('action.ignore.add', { id: 'act:1' }, {}, null)).toEqual({
+      type: 'action',
+      id: 'act:1',
+    });
+    expect(
+      targetFor('action.ignore.remove', { kind: 'config_set', key: 'loglevel' }, {}, null),
+    ).toEqual({ type: 'action_ignore', id: 'loglevel' });
+  });
+
   it('names a placement mode change with the cluster as the target', () => {
     expect(actionFor('PUT', '/api/anomaly/placement/mode')).toBe('placement.mode');
-    expect(targetFor('placement.mode', {}, { mode: 'recommend' }, { connectionId: 'seed' })).toEqual({
+    expect(
+      targetFor('placement.mode', {}, { mode: 'recommend' }, { connectionId: 'seed' }),
+    ).toEqual({
       type: 'connection',
       id: 'seed',
     });

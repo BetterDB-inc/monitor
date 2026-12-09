@@ -17,6 +17,7 @@ vi.mock('../../hooks/useCanMutate', () => ({ useCanMutate: canMutate }));
 
 import { ApiError } from '../../api/client';
 import { RebalanceRuns } from './RebalanceRuns';
+import { runsPollMs } from './anomaly-display';
 
 const SOURCE = '3f2a9c1e77aa5d0c9b1e4f6a8c2d0e1f3a5b7c9d';
 const TARGET = '9c4e1b7a2d5f8036a1c3e5f7092b4d6f8a0c2e4b';
@@ -66,6 +67,28 @@ describe('RebalanceRuns', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     canMutate.mockReturnValue(true);
+  });
+
+  it('shows the date a run started when it did not start today', async () => {
+    const yesterday = new Date();
+    yesterday.setDate(yesterday.getDate() - 1);
+    yesterday.setHours(23, 30, 0, 0);
+    await show([run({ startedAt: yesterday.getTime() })]);
+
+    const region = await panel();
+    const day = yesterday.toLocaleDateString([], { month: 'short', day: 'numeric' });
+    const time = yesterday.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    expect(region).toHaveTextContent(`by admin@example.com at ${day}, ${time}.`);
+  });
+
+  it('shows only the time a run started when it started today', async () => {
+    const today = new Date();
+    today.setHours(0, 5, 0, 0);
+    await show([run({ startedAt: today.getTime() })]);
+
+    const region = await panel();
+    const time = today.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    expect(region).toHaveTextContent(`by admin@example.com at ${time}.`);
   });
 
   it('shows who started a running migration and how far each job is', async () => {
@@ -185,18 +208,20 @@ describe('RebalanceRuns', () => {
   });
 
   it.each([
-    ['done', 'cancelled', 'Made things worse; rolled back.'],
+    ['done', 'cancelled', 'Rolled back', 'Made things worse; rolled back.'],
     [
       'failed',
       'failed',
+      'Rollback failed',
       'Made things worse; the rollback failed. The placement actions say why, and whether it can be tried again.',
     ],
     [
       'blocked',
       'failed',
+      'Rollback blocked',
       'Made things worse; the rollback was blocked. The placement actions say why, and whether it can be tried again.',
     ],
-  ] as const)('says how the rollback of a worse move ended when it is %s', async (rollback, state, text) => {
+  ] as const)('says how the rollback of a worse move ended when it is %s', async (rollback, state, badge, text) => {
     await show([
       run({
         state,
@@ -209,24 +234,51 @@ describe('RebalanceRuns', () => {
     ]);
 
     const region = await panel();
+    expect(within(region).getByText(badge)).toBeInTheDocument();
+    expect(within(region).queryByText('Cancelled')).toBeNull();
+    expect(within(region).queryByText('Failed')).toBeNull();
     expect(region).toHaveTextContent(text);
     expect(region).not.toHaveTextContent('can be retried');
   });
 
-  it('says a move that was not worse was rolled back on request', async () => {
+  const passed = { projectedRatio: 1.19, actualRatio: 1.2, measuredAt: 70_000 };
+
+  it('shows the rollback by hand of a move that helped while it runs', async () => {
     await show([
       run({
-        state: 'cancelled',
+        state: 'rolling_back',
         endedAt: 9_000,
         jobs: [{ ...run().jobs[0], state: 'succeeded' }],
+        outcome: passed,
+        verdict: 'pass',
+        rollback: 'running',
+      }),
+    ]);
+
+    const region = await panel();
+    expect(within(region).getByText('Rolling back')).toBeInTheDocument();
+    expect(region).toHaveTextContent('Moving the slots back.');
+    expect(region).not.toHaveTextContent('Projected');
+  });
+
+  it('says a move that helped was rolled back by hand', async () => {
+    await show([
+      run({
+        state: 'succeeded',
+        endedAt: 9_000,
+        jobs: [{ ...run().jobs[0], state: 'succeeded' }],
+        outcome: passed,
         verdict: 'pass',
         rollback: 'done',
       }),
     ]);
 
     const region = await panel();
+    expect(within(region).getByText('Rolled back')).toBeInTheDocument();
+    expect(within(region).queryByText('Done')).toBeNull();
     expect(region).toHaveTextContent('Rolled back.');
     expect(region).not.toHaveTextContent('worse');
+    expect(region).not.toHaveTextContent('Projected');
   });
 
   it('says a move did not help as projected', async () => {
@@ -372,5 +424,23 @@ describe('RebalanceRuns', () => {
     await show([run()]);
 
     expect(within(await panel()).queryByRole('button', { name: 'Cancel' })).toBeNull();
+  });
+
+  describe('how often it reads the runs', () => {
+    const ended = { endedAt: 5_000, jobs: [{ ...run().jobs[0], state: 'succeeded' as const }] };
+
+    it('reads every 5 seconds while a move is measured after it moved', () => {
+      expect(runsPollMs([run({ state: 'succeeded', ...ended })])).toBe(5000);
+    });
+
+    it('reads every 30 seconds once a worse move is kept with automatic rollback off', () => {
+      expect(runsPollMs([run({ state: 'succeeded', ...ended, verdict: 'worse' })])).toBe(30000);
+    });
+
+    it('reads every 5 seconds while a rollback runs', () => {
+      expect(
+        runsPollMs([run({ state: 'rolling_back', ...ended, verdict: 'pass', rollback: 'running' })]),
+      ).toBe(5000);
+    });
   });
 });

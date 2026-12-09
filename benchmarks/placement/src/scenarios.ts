@@ -25,7 +25,7 @@ import {
   quietWorld,
 } from './gate';
 import { simulate } from './simulate';
-import { runRunnerScenarios } from './runner-scenarios';
+import { runB9, runB12Disjoint, runRunnerScenarios } from './runner-scenarios';
 import { type PeakCase, runPeaks } from './sustain';
 
 export interface Check {
@@ -245,8 +245,12 @@ function valkeyPrimary(index: number, version = '9.0.0', os = 'Linux 6.8.0 x86_6
     address: `10.0.0.${index}:6379`,
     info: { server: { valkey_version: version, redis_version: '7.2.4', os } },
     commandInfo: [['cluster|migrateslots', -4, ['admin'], 0, 0, 0]],
+    modules: `# Modules\r\n${LUA_MODULE}\r\n`,
   };
 }
+
+const LUA_MODULE =
+  'module:name=lua,ver=1,api=1,filters=0,usedby=[],using=[],options=[handle-repl-async-load|handle-atomic-slot-migration]';
 
 function install(overrides: Partial<InstallFacts> = {}): InstallFacts {
   return {
@@ -258,8 +262,9 @@ function install(overrides: Partial<InstallFacts> = {}): InstallFacts {
     slotStatsCommand: true,
     primaries: [1, 2, 3].map((index) => valkeyPrimary(index)),
     rebalanceRefusal: null,
-    env: { BETTERDB_SLOT_MIGRATION: 'true', STORAGE_TYPE: 'postgres' },
+    env: { BETTERDB_SLOT_MIGRATION: 'true', BETTERDB_PLACEMENT_AUTO: 'true', STORAGE_TYPE: 'postgres' },
     signIn: true,
+    enterprise: true,
     ...overrides,
   };
 }
@@ -313,6 +318,31 @@ export const B8_CASES: SupportCase[] = [
     available: ['observe', 'recommend'],
   },
   {
+    variant: 'a module without atomic slot migration support',
+    install: install({
+      primaries: [
+        valkeyPrimary(1),
+        {
+          ...valkeyPrimary(2),
+          modules: `# Modules\r\nmodule:name=ldap,ver=16843007,api=1,filters=0,usedby=[],using=[],options=[]\r\n${LUA_MODULE}\r\n`,
+        },
+        valkeyPrimary(3),
+      ],
+    }),
+    reasons: ['module_unsupported'],
+    available: ['observe', 'recommend'],
+  },
+  {
+    variant: 'a slot move refused for a module',
+    install: install({
+      primaries: [1, 2, 3].map((index) => ({ ...valkeyPrimary(index), modules: null })),
+      rebalanceRefusal:
+        'ERR The module ldap does not support atomic slot migrations. Please ensure all modules have declared support for atomic slot migration and try again',
+    }),
+    reasons: ['module_unsupported'],
+    available: ['observe', 'recommend'],
+  },
+  {
     variant: 'renamed command',
     install: install({
       primaries: [valkeyPrimary(1), { ...valkeyPrimary(2), commandInfo: [null] }, valkeyPrimary(3)],
@@ -334,7 +364,9 @@ export const B8_CASES: SupportCase[] = [
   },
   {
     variant: 'STORAGE_TYPE=memory',
-    install: install({ env: { BETTERDB_SLOT_MIGRATION: 'true', STORAGE_TYPE: 'memory' } }),
+    install: install({
+      env: { BETTERDB_SLOT_MIGRATION: 'true', BETTERDB_PLACEMENT_AUTO: 'true', STORAGE_TYPE: 'memory' },
+    }),
     reasons: ['memory_storage'],
     available: ['observe', 'recommend'],
   },
@@ -877,7 +909,10 @@ export async function runAll(): Promise<ScenarioResult[]> {
     await runB2HashTag(true),
     ...B3_CASES.map(runB3Case),
     ...(await runB4()),
-    ...(await runRunnerScenarios()),
+    ...(await runRunnerScenarios('approve')),
+    ...(await runRunnerScenarios('auto')),
+    await runB9(),
+    await runB12Disjoint(),
     ...B8_CASES.map(runB8Case),
   ];
 }
