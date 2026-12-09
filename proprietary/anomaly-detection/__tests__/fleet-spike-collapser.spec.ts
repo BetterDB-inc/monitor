@@ -29,7 +29,9 @@ function spike(
 }
 
 describe('FleetSpikeCollapser', () => {
-  let emitted: Array<{ anomaly: AnomalyEvent; notify: boolean }>;
+  let emitted: Array<{ anomaly: AnomalyEvent; notify: boolean; audience?: string[] }>;
+  let pollInterval: number;
+  let polledSince: number | undefined;
   let registered: number;
   let polled: number;
   let scopes: Record<string, string>;
@@ -40,9 +42,13 @@ describe('FleetSpikeCollapser', () => {
       now: () => Date.now(),
       scopeOf: (id) => scopes[id] ?? 's',
       registeredInScope: () => registered,
-      polledInScope: () => polled,
+      polledInScope: (_scope, since) => {
+        polledSince = since;
+        return polled;
+      },
+      pollIntervalMs: () => pollInterval,
       floorOf: () => floor,
-      emit: (anomaly, notify) => emitted.push({ anomaly, notify }),
+      emit: (anomaly, notify, audience) => emitted.push({ anomaly, notify, audience }),
     };
     return new FleetSpikeCollapser(
       { windowMs, minFraction: 0.5, minNodes: 3, holdMs: HOLD },
@@ -58,6 +64,8 @@ describe('FleetSpikeCollapser', () => {
     polled = 10;
     scopes = {};
     floor = 0;
+    pollInterval = 1000;
+    polledSince = undefined;
   });
 
   afterEach(() => jest.useRealTimers());
@@ -223,5 +231,54 @@ describe('FleetSpikeCollapser', () => {
     jest.advanceTimersByTime(WINDOW);
     expect(emitted).toHaveLength(4);
     expect(emitted.every((e) => e.notify)).toBe(true);
+  });
+
+  it('a finding offered after flush is sent at once', () => {
+    const c = make();
+    c.flush();
+    c.offer(spike('c1'));
+    expect(emitted).toEqual([expect.objectContaining({ notify: true })]);
+  });
+
+  describe('a drop episode hold', () => {
+    const drop = (id: string, value: number) => spike(id, { anomalyType: AnomalyType.DROP, value });
+
+    function openDropHold(): FleetSpikeCollapser {
+      floor = 50;
+      const c = make();
+      nodes(5).forEach((id) => c.offer(drop(id, 300)));
+      jest.advanceTimersByTime(WINDOW);
+      emitted = [];
+      return c;
+    }
+
+    it('does not absorb a deeper drop', () => {
+      const c = openDropHold();
+      c.offer(drop('c1', 100));
+      expect(emitted).toHaveLength(0);
+    });
+
+    it('absorbs a drop no deeper than the floor', () => {
+      const c = openDropHold();
+      c.offer(drop('c1', 280));
+      expect(emitted).toEqual([expect.objectContaining({ notify: false })]);
+    });
+  });
+
+  it('counts nodes polled up to one poll interval before the first finding', () => {
+    pollInterval = 30_000;
+    const c = make();
+    nodes(3).forEach((id) => c.offer(spike(id)));
+    jest.advanceTimersByTime(WINDOW);
+    expect(polledSince).toBe(1_000_000 - 30_000);
+  });
+
+  it("sends the leader's alert to the members' connections too", () => {
+    polled = 4;
+    const c = make();
+    ['c0', 'c1', 'c2', 'c2'].forEach((id) => c.offer(spike(id)));
+    jest.advanceTimersByTime(WINDOW);
+    const leader = emitted.find((e) => e.notify)!;
+    expect(leader.audience?.sort()).toEqual(['c0', 'c1', 'c2'].filter((id) => id !== leader.anomaly.connectionId));
   });
 });

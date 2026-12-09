@@ -1,4 +1,4 @@
-import { AnomalyEvent, MetricType, SEVERITY_RANK } from './types';
+import { AnomalyEvent, AnomalyType, MetricType, SEVERITY_RANK } from './types';
 
 export interface FleetSpikeOptions {
   windowMs: number;
@@ -12,8 +12,9 @@ export interface FleetSpikeDeps {
   scopeOf(connectionId: string): string;
   registeredInScope(scope: string): number;
   polledInScope(scope: string, since: number): number;
+  pollIntervalMs(): number;
   floorOf(metricType: MetricType): number;
-  emit(anomaly: AnomalyEvent, notify: boolean): void;
+  emit(anomaly: AnomalyEvent, notify: boolean, audience?: string[]): void;
 }
 
 interface Episode {
@@ -26,13 +27,14 @@ interface Episode {
 interface Hold {
   leaderId: string;
   severityRank: number;
-  maxValue: number;
+  extremeValue: number;
   until: number;
 }
 
 export class FleetSpikeCollapser {
   private readonly episodes = new Map<string, Episode>();
   private readonly holds = new Map<string, Hold>();
+  private closed = false;
 
   constructor(
     private readonly options: FleetSpikeOptions,
@@ -41,7 +43,11 @@ export class FleetSpikeCollapser {
 
   offer(anomaly: AnomalyEvent): void {
     const scope = this.deps.scopeOf(anomaly.connectionId ?? '');
-    if (this.options.windowMs <= 0 || this.deps.registeredInScope(scope) < this.options.minNodes) {
+    if (
+      this.closed ||
+      this.options.windowMs <= 0 ||
+      this.deps.registeredInScope(scope) < this.options.minNodes
+    ) {
       this.deps.emit(anomaly, true);
       return;
     }
@@ -63,6 +69,7 @@ export class FleetSpikeCollapser {
   }
 
   flush(): void {
+    this.closed = true;
     for (const [key, episode] of [...this.episodes]) {
       clearTimeout(episode.timer);
       this.episodes.delete(key);
@@ -81,7 +88,10 @@ export class FleetSpikeCollapser {
   private escalates(anomaly: AnomalyEvent, hold: Hold): boolean {
     if (SEVERITY_RANK[anomaly.severity] > hold.severityRank) return true;
     const floor = this.deps.floorOf(anomaly.metricType);
-    return floor > 0 && anomaly.value > hold.maxValue + floor;
+    if (floor <= 0) return false;
+    return anomaly.anomalyType === AnomalyType.DROP
+      ? anomaly.value < hold.extremeValue - floor
+      : anomaly.value > hold.extremeValue + floor;
   }
 
   private close(key: string): void {
@@ -90,7 +100,10 @@ export class FleetSpikeCollapser {
     this.episodes.delete(key);
     const participants = this.firstPerConnection(episode.findings);
     const affected = participants.length;
-    const inScope = Math.max(affected, this.deps.polledInScope(episode.scope, episode.start));
+    const inScope = Math.max(
+      affected,
+      this.deps.polledInScope(episode.scope, episode.start - this.deps.pollIntervalMs()),
+    );
     const clusterWide =
       affected >= this.options.minNodes && affected / inScope >= this.options.minFraction;
     if (!clusterWide) {
@@ -109,7 +122,10 @@ export class FleetSpikeCollapser {
     leader.affectedConnections = affected;
     leader.scopeConnections = inScope;
     leader.message = `${leader.metricType} ${leader.anomalyType} on ${affected} of ${inScope} nodes (cluster-wide). Example: ${example}`;
-    this.deps.emit(leader, true);
+    const audience = participants
+      .map((finding) => finding.connectionId)
+      .filter((id): id is string => id !== undefined && id !== leader.connectionId);
+    this.deps.emit(leader, true, audience);
     episode.findings
       .filter((finding) => finding !== leader)
       .forEach((finding) => {
@@ -119,7 +135,9 @@ export class FleetSpikeCollapser {
     this.holds.set(key, {
       leaderId: leader.id,
       severityRank: SEVERITY_RANK[leader.severity],
-      maxValue: Math.max(...episode.findings.map((finding) => finding.value)),
+      extremeValue: (leader.anomalyType === AnomalyType.DROP ? Math.min : Math.max)(
+        ...episode.findings.map((finding) => finding.value),
+      ),
       until: this.deps.now() + this.options.holdMs,
     });
   }

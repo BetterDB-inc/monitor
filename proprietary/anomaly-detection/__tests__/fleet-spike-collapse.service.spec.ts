@@ -205,6 +205,26 @@ describe('AnomalyService: cluster-wide spike collapse', () => {
     expect(dispatch).toHaveBeenCalledTimes(3);
   });
 
+  it('a finding raised while shutting down is still saved', async () => {
+    await build(NODES);
+    markPolled(NODES);
+    await service.onModuleDestroy();
+    await offer('n1');
+    expect(saveAnomalyEvent).toHaveBeenCalledTimes(1);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+  });
+
+  it("the cluster-wide alert also reaches webhooks scoped to the members' connections", async () => {
+    await build(NODES);
+    markPolled(['n0', 'n1', 'n2', 'n3', 'n4', 'n5']);
+    ['n1', 'n2', 'n3'].forEach((id) => void offer(id));
+    await jest.advanceTimersByTimeAsync(10_000);
+    await settle();
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    const [alert, audience] = dispatch.mock.calls[0];
+    expect([alert.connectionId, ...audience].sort()).toEqual(['n1', 'n2', 'n3']);
+  });
+
   it('a node that stopped polling is not counted', async () => {
     await build(NODES);
     markPolled(NODES.slice(0, 4));
