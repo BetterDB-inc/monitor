@@ -29,6 +29,7 @@ export interface AnomalyEvent {
   clusterWide?: boolean;
   affectedConnections?: number;
   scopeConnections?: number;
+  fleetJoinedLate?: boolean;
 }
 
 export interface CorrelatedAnomalyGroup {

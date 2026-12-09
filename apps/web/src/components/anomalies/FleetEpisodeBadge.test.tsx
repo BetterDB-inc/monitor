@@ -74,7 +74,7 @@ describe('FleetEpisodeBadge', () => {
   it('lists nodes that joined during the hold apart from the counted ones', async () => {
     const t = 1_700_000_000_000;
     getAnomalyEvents.mockResolvedValue([
-      event({ id: 'late', connectionId: 'conn-3', fleetEpisodeId: 'lead-1', timestamp: t + 60_000 }),
+      event({ id: 'late', connectionId: 'conn-3', fleetEpisodeId: 'lead-1', fleetJoinedLate: true, timestamp: t - 5_000 }),
       event({ id: 'lead-1', connectionId: 'conn-1', clusterWide: true, timestamp: t }),
       event({ id: 'm1', connectionId: 'conn-2', fleetEpisodeId: 'lead-1', timestamp: t + 1_000 }),
     ]);

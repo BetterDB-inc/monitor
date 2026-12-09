@@ -11,16 +11,27 @@ import type { AnomalyEvent } from '@/types/anomaly';
 const EPISODE_LOOKBACK_MS = 60_000;
 const EPISODE_LIMIT = 1000;
 
+const connectionKey = (e: AnomalyEvent) => e.connectionId ?? e.id;
+
 function firstPerConnection(events: AnomalyEvent[]): AnomalyEvent[] {
   const seen = new Set<string>();
   return [...events]
     .sort((a, b) => a.timestamp - b.timestamp)
     .filter((e) => {
-      const key = e.connectionId ?? e.id;
+      const key = connectionKey(e);
       if (seen.has(key)) return false;
       seen.add(key);
       return true;
     });
+}
+
+function splitMembers(events: AnomalyEvent[]): { original: AnomalyEvent[]; late: AnomalyEvent[] } {
+  const original = firstPerConnection(events.filter((e) => !e.fleetJoinedLate));
+  const originalKeys = new Set(original.map(connectionKey));
+  const late = firstPerConnection(
+    events.filter((e) => e.fleetJoinedLate && !originalKeys.has(connectionKey(e))),
+  );
+  return { original, late };
 }
 
 type EpisodeEvent = Pick<
@@ -50,8 +61,7 @@ export function FleetEpisodeBadge({ event }: { event: EpisodeEvent }) {
   const nameOf = (connectionId?: string) =>
     connections.find((c) => c.id === connectionId)?.name ?? connectionId ?? 'unknown';
   const Chevron = open ? ChevronDown : ChevronRight;
-  const members = episode.data ? firstPerConnection(episode.data) : [];
-  const counted = event.affectedConnections ?? members.length;
+  const { original, late } = splitMembers(episode.data ?? []);
   const renderMember = (member: AnomalyEvent) =>
     member.node ? (
       <NodeLink key={member.id} node={member.node} connectionId={member.connectionId} />
@@ -76,11 +86,11 @@ export function FleetEpisodeBadge({ event }: { event: EpisodeEvent }) {
         <span className="basis-full flex flex-col gap-1 pl-4">
           {episode.isLoading && <span>Loading affected nodes…</span>}
           {episode.isError && <span>Could not load the affected nodes.</span>}
-          {members.slice(0, counted).map(renderMember)}
-          {members.length > counted && (
+          {original.map(renderMember)}
+          {late.length > 0 && (
             <>
               <span className="text-muted-foreground">Joined after the alert:</span>
-              {members.slice(counted).map(renderMember)}
+              {late.map(renderMember)}
             </>
           )}
         </span>
