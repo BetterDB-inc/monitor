@@ -886,4 +886,34 @@ describe('SpikeDetector', () => {
       expect(detector.detect(buffer, 6.5, 1_000)!.message).toContain('Value: 6.5, Baseline: 1.13 ');
     });
   });
+
+  describe('level shift re-baseline', () => {
+    function fireIndexes(values: number[], config: Record<string, number> = {}): number[] {
+      const buffer = new MetricBuffer(MetricType.OPS_PER_SEC);
+      const detector = new SpikeDetector(MetricType.OPS_PER_SEC, config);
+      const fired: number[] = [];
+      values.forEach((value, i) => {
+        buffer.addSample(value, i * 1000);
+        if (detector.detect(buffer, value, i * 1000)) fired.push(i);
+      });
+      return fired;
+    }
+
+    const idle = Array.from({ length: 300 }, () => 13);
+    const ramp = Array.from({ length: 240 }, (_, i) => 340 + 1.5 * i);
+
+    it('fires once on a level shift ramp', () => {
+      expect(fireIndexes([...idle, ...ramp])).toEqual([302]);
+    });
+
+    it('still fires on a second, larger move after re-baselining', () => {
+      const fired = fireIndexes([...idle, ...ramp.slice(0, 100), ...Array.from({ length: 60 }, () => 3000)]);
+      expect(fired[0]).toBe(302);
+      expect(fired.some((i) => i >= 400)).toBe(true);
+    });
+
+    it("levelShiftSamples 0 keeps today's behaviour", () => {
+      expect(fireIndexes([...idle, ...ramp], { levelShiftSamples: 0 })).toEqual([302, 364]);
+    });
+  });
 });

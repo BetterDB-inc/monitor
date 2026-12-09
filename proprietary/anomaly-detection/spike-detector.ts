@@ -7,6 +7,7 @@ import {
   AnomalyType,
   SpikeDetectorConfig,
   COUNTER_RATE_METRICS,
+  DEFAULT_LEVEL_SHIFT_SAMPLES,
 } from './types';
 
 export interface SpikeDetectorOptions {
@@ -26,6 +27,7 @@ export class SpikeDetector {
   private config: Required<SpikeDetectorConfig>;
   private consecutiveCounts = new Map<MetricType, ConsecutiveCounter>();
   private lastAlertTime = new Map<MetricType, number>();
+  private levelShift: { direction: 1 | -1; count: number } | null = null;
   private readonly options: Required<SpikeDetectorOptions>;
 
   constructor(
@@ -51,17 +53,21 @@ export class SpikeDetector {
       minAbsoluteChange: config.minAbsoluteChange ?? 0,
       minRelativeChange: config.minRelativeChange ?? 0,
       minStdDev: config.minStdDev ?? 0,
+      levelShiftSamples: config.levelShiftSamples ?? DEFAULT_LEVEL_SHIFT_SAMPLES,
     };
   }
 
   resetRun(): void {
     this.consecutiveCounts.delete(this.metricType);
+    this.levelShift = null;
   }
 
   detect(buffer: MetricBuffer, currentValue: number, timestamp: number): AnomalyEvent | null {
     if (!buffer.isReady()) {
       return null;
     }
+
+    this.trackLevelShift(buffer, currentValue);
 
     // Check cooldown
     const lastAlert = this.lastAlertTime.get(this.metricType);
@@ -156,6 +162,7 @@ export class SpikeDetector {
     // Create anomaly event
     this.lastAlertTime.set(this.metricType, timestamp);
     this.consecutiveCounts.delete(this.metricType); // Reset after alert
+    this.levelShift = { direction: zScore < 0 ? -1 : 1, count: 0 };
 
     const anomalyType = countsAsDrop && !byThreshold ? AnomalyType.DROP : AnomalyType.SPIKE;
     const message = this.generateMessage(
@@ -182,6 +189,28 @@ export class SpikeDetector {
       message,
       resolved: false,
     };
+  }
+
+  private trackLevelShift(buffer: MetricBuffer, currentValue: number): void {
+    const shift = this.levelShift;
+    if (!shift || this.config.levelShiftSamples <= 0) return;
+    const mean = buffer.getMean();
+    const stdDev = Math.max(buffer.getStdDev(), this.config.minStdDev);
+    const change = currentValue - mean;
+    const zScore = stdDev === 0 ? 0 : change / stdDev;
+    const holds =
+      Math.sign(zScore) === shift.direction &&
+      Math.abs(zScore) >= this.config.warningZScore &&
+      this.clearsNoiseFloors(change, mean);
+    if (!holds) {
+      this.levelShift = null;
+      return;
+    }
+    shift.count++;
+    if (shift.count >= this.config.levelShiftSamples) {
+      buffer.keepLatest(this.config.levelShiftSamples);
+      this.levelShift = null;
+    }
   }
 
   private clearsNoiseFloors(change: number, mean: number): boolean {
