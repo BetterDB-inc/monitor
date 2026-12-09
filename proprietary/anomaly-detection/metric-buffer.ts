@@ -90,4 +90,12 @@ export class MetricBuffer {
   clear(): void {
     this.samples = [];
   }
+
+  keepLatest(count: number): void {
+    if (count <= 0) {
+      this.clear();
+      return;
+    }
+    this.samples = this.samples.slice(-count);
+  }
 }
