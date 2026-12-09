@@ -17,6 +17,15 @@ export interface SpikeDetectorOptions {
   thresholdSetsSeverity?: boolean;
 }
 
+interface LevelShift {
+  direction: 1 | -1;
+  count: number;
+  sum: number;
+  sumSquares: number;
+}
+
+const MIN_LEVEL_SAMPLES = 10;
+
 interface ConsecutiveCounter {
   count: number;
   lastValue: number;
@@ -27,7 +36,8 @@ export class SpikeDetector {
   private config: Required<SpikeDetectorConfig>;
   private consecutiveCounts = new Map<MetricType, ConsecutiveCounter>();
   private lastAlertTime = new Map<MetricType, number>();
-  private levelShift: { direction: 1 | -1; count: number } | null = null;
+  private levelShift: LevelShift | null = null;
+  private cooldownWaived = false;
   private readonly options: Required<SpikeDetectorOptions>;
 
   constructor(
@@ -71,7 +81,8 @@ export class SpikeDetector {
 
     // Check cooldown
     const lastAlert = this.lastAlertTime.get(this.metricType);
-    if (lastAlert && timestamp - lastAlert < this.config.cooldownMs) {
+    const inCooldown = !!lastAlert && timestamp - lastAlert < this.config.cooldownMs;
+    if (inCooldown && !this.cooldownWaived) {
       return null;
     }
 
@@ -113,6 +124,10 @@ export class SpikeDetector {
     } else if (absZScore >= this.config.warningZScore) {
       zSeverity = AnomalySeverity.WARNING;
       zThreshold = this.config.warningZScore;
+    }
+
+    if (inCooldown && zSeverity === null) {
+      return null;
     }
 
     let absSeverity: AnomalySeverity | null = null;
@@ -161,9 +176,12 @@ export class SpikeDetector {
 
     // Create anomaly event
     this.lastAlertTime.set(this.metricType, timestamp);
+    this.cooldownWaived = false;
     this.consecutiveCounts.delete(this.metricType); // Reset after alert
     const direction = zScore < 0 ? -1 : 1;
-    if (this.levelShift?.direction !== direction) this.levelShift = { direction, count: 0 };
+    if (this.levelShift?.direction !== direction) {
+      this.levelShift = { direction, count: 0, sum: 0, sumSquares: 0 };
+    }
 
     const anomalyType = countsAsDrop && !byThreshold ? AnomalyType.DROP : AnomalyType.SPIKE;
     const message = this.generateMessage(
@@ -207,12 +225,29 @@ export class SpikeDetector {
       this.levelShift = null;
       return;
     }
+    if (this.movesBeyondLevel(shift, currentValue)) {
+      this.cooldownWaived = true;
+      this.levelShift = null;
+      return;
+    }
     shift.count++;
+    shift.sum += currentValue;
+    shift.sumSquares += currentValue * currentValue;
     if (shift.count >= this.config.levelShiftSamples) {
       buffer.keepLatest(this.config.levelShiftSamples);
-      this.lastAlertTime.delete(this.metricType);
+      this.cooldownWaived = true;
       this.levelShift = null;
     }
+  }
+
+  private movesBeyondLevel(shift: LevelShift, currentValue: number): boolean {
+    if (shift.count < MIN_LEVEL_SAMPLES) return false;
+    const level = shift.sum / shift.count;
+    const variance = Math.max(shift.sumSquares / shift.count - level * level, 0);
+    const spread = Math.max(Math.sqrt(variance), this.config.minStdDev);
+    const change = currentValue - level;
+    if (Math.sign(change) !== shift.direction || !this.clearsNoiseFloors(change, level)) return false;
+    return spread === 0 || Math.abs(change) / spread >= this.config.warningZScore;
   }
 
   private clearsNoiseFloors(change: number, mean: number): boolean {

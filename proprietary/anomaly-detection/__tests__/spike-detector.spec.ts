@@ -912,7 +912,7 @@ describe('SpikeDetector', () => {
       expect(fired.some((i) => i >= 400)).toBe(true);
     });
 
-    it.each([335, 345])('fires on a larger move that starts at %i, inside the first cooldown', (start) => {
+    it.each([325, 335, 345])('fires on a larger move that starts at %i, inside the first cooldown', (start) => {
       const fired = fireIndexes([
         ...idle,
         ...ramp.slice(0, start - 300),
@@ -920,6 +920,24 @@ describe('SpikeDetector', () => {
       ]);
       expect(fired[0]).toBe(302);
       expect(fired.some((i) => i >= start)).toBe(true);
+    });
+
+    it('keeps the cooldown for an absolute breach that has not moved since the alert', () => {
+      const buffer = new MetricBuffer(MetricType.FRAGMENTATION_RATIO);
+      const detector = new SpikeDetector(
+        MetricType.FRAGMENTATION_RATIO,
+        { warningThreshold: 1.5, criticalThreshold: 2.0, cooldownMs: 120_000 },
+        { thresholdSetsSeverity: true },
+      );
+      const fired: number[] = [];
+      [...Array.from({ length: 300 }, () => 1.0), ...Array.from({ length: 200 }, () => 3.5)].forEach(
+        (value, i) => {
+          buffer.addSample(value, i * 1000);
+          if (detector.detect(buffer, value, i * 1000)) fired.push(i);
+        },
+      );
+      expect(fired[0]).toBe(302);
+      expect(fired[1] - fired[0]).toBeGreaterThanOrEqual(120);
     });
 
     describe('when the cooldown ends before levelShiftSamples polls', () => {
