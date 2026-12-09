@@ -22,6 +22,8 @@ interface LevelShift {
   count: number;
   sum: number;
   sumSquares: number;
+  baseline: number;
+  alertValue: number;
 }
 
 const MIN_LEVEL_SAMPLES = 10;
@@ -127,6 +129,7 @@ export class SpikeDetector {
     }
 
     if (inCooldown && zSeverity === null) {
+      this.consecutiveCounts.delete(this.metricType);
       return null;
     }
 
@@ -180,7 +183,7 @@ export class SpikeDetector {
     this.consecutiveCounts.delete(this.metricType); // Reset after alert
     const direction = zScore < 0 ? -1 : 1;
     if (this.levelShift?.direction !== direction) {
-      this.levelShift = { direction, count: 0, sum: 0, sumSquares: 0 };
+      this.levelShift = { direction, count: 0, sum: 0, sumSquares: 0, baseline: mean, alertValue: currentValue };
     }
 
     const anomalyType = countsAsDrop && !byThreshold ? AnomalyType.DROP : AnomalyType.SPIKE;
@@ -241,6 +244,17 @@ export class SpikeDetector {
   }
 
   private movesBeyondLevel(shift: LevelShift, currentValue: number): boolean {
+    return this.outgrowsFirstMove(shift, currentValue) || this.leavesLevelSpread(shift, currentValue);
+  }
+
+  private outgrowsFirstMove(shift: LevelShift, currentValue: number): boolean {
+    const level = shift.count > 0 ? shift.sum / shift.count : shift.alertValue;
+    const change = currentValue - level;
+    if (Math.sign(change) !== shift.direction || !this.clearsNoiseFloors(change, level)) return false;
+    return Math.abs(change) >= Math.abs(level - shift.baseline);
+  }
+
+  private leavesLevelSpread(shift: LevelShift, currentValue: number): boolean {
     if (shift.count < MIN_LEVEL_SAMPLES) return false;
     const level = shift.sum / shift.count;
     const variance = Math.max(shift.sumSquares / shift.count - level * level, 0);
