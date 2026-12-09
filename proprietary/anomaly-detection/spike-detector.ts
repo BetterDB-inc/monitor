@@ -40,6 +40,7 @@ export class SpikeDetector {
   private lastAlertTime = new Map<MetricType, number>();
   private levelShift: LevelShift | null = null;
   private cooldownWaived = false;
+  private pendingStep: LevelShift | null = null;
   private readonly options: Required<SpikeDetectorOptions>;
 
   constructor(
@@ -72,6 +73,10 @@ export class SpikeDetector {
   resetRun(): void {
     this.consecutiveCounts.delete(this.metricType);
     this.levelShift = null;
+    if (this.pendingStep) {
+      this.cooldownWaived = false;
+      this.pendingStep = null;
+    }
   }
 
   detect(buffer: MetricBuffer, currentValue: number, timestamp: number): AnomalyEvent | null {
@@ -180,6 +185,7 @@ export class SpikeDetector {
     // Create anomaly event
     this.lastAlertTime.set(this.metricType, timestamp);
     this.cooldownWaived = false;
+    this.pendingStep = null;
     this.consecutiveCounts.delete(this.metricType); // Reset after alert
     const direction = zScore < 0 ? -1 : 1;
     if (this.levelShift?.direction !== direction) {
@@ -214,6 +220,13 @@ export class SpikeDetector {
   }
 
   private trackLevelShift(buffer: MetricBuffer, currentValue: number): void {
+    if (this.pendingStep) {
+      if (this.movesBeyondLevel(this.pendingStep, currentValue)) return;
+      this.cooldownWaived = false;
+      this.consecutiveCounts.delete(this.metricType);
+      this.levelShift = this.pendingStep;
+      this.pendingStep = null;
+    }
     const shift = this.levelShift;
     if (!shift || this.config.levelShiftSamples <= 0) return;
     const mean = buffer.getMean();
@@ -230,6 +243,7 @@ export class SpikeDetector {
     }
     if (this.movesBeyondLevel(shift, currentValue)) {
       this.cooldownWaived = true;
+      this.pendingStep = shift;
       this.levelShift = null;
       return;
     }
