@@ -1314,7 +1314,7 @@ export class AnomalyService
   // connections, whose scoped webhooks must receive them too.
   private readonly clusterAlertAudiences = new WeakMap<AnomalyEvent, readonly string[]>();
   private readonly latchHolders = new Map<string, string>();
-  private readonly anomalySaveHooks = new WeakMap<AnomalyEvent, () => void>();
+  private readonly anomalySaveHooks = new WeakMap<AnomalyEvent, (stored: StoredAnomalyEvent) => void>();
   private readonly lastPolledAt = new Map<string, number>();
   private readonly spikeContexts = new WeakMap<AnomalyEvent, ConnectionContext>();
   private readonly spikeSaves = new WeakMap<AnomalyEvent, Promise<void>>();
@@ -11437,8 +11437,16 @@ export class AnomalyService
   }
 
   private emitSpikeAnomaly(anomaly: AnomalyEvent, notify: boolean, audience: string[] = []): void {
-    if (!notify) this.anomalySaveHooks.set(anomaly, () => undefined);
-    if (audience.length > 0) this.clusterAlertAudiences.set(anomaly, audience);
+    if (!notify) {
+      this.anomalySaveHooks.set(anomaly, (stored) => {
+        if (audience.length === 0) return;
+        this.anomalyWebhookSink?.dispatchScopedAnomalyWebhook(stored, audience).catch((err) => {
+          this.logger.error(`Failed to dispatch webhook for anomaly ${anomaly.id}`, err);
+        });
+      });
+    } else if (audience.length > 0) {
+      this.clusterAlertAudiences.set(anomaly, audience);
+    }
     const save = this.addAnomaly(anomaly, this.spikeContexts.get(anomaly)).catch((err) => {
       this.logger.error(`Failed to save spike anomaly ${anomaly.id}`, err);
     });
@@ -11687,7 +11695,7 @@ export class AnomalyService
     this.releaseLatch(anomaly);
     if (firstSave) {
       const dedicatedHook = this.anomalySaveHooks.get(anomaly);
-      dedicatedHook?.();
+      dedicatedHook?.(this.withServedNode(stored));
       this.announceSaved(anomaly, { ...stored, connectionId });
       if (!dedicatedHook) {
         const audience = this.clusterAlertAudiences.get(anomaly);

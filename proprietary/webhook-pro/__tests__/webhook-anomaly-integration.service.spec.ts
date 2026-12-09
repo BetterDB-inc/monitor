@@ -254,6 +254,24 @@ describe('WebhookAnomalyIntegrationService', () => {
       );
     });
 
+    it('a scoped alert reaches only the scoped webhooks of the given nodes', async () => {
+      await service.dispatchScopedAnomalyWebhook(
+        { ...base, metricType: 'connections', anomalyType: 'spike', connectionId: 'n6' },
+        ['n6'],
+      );
+      expect(webhookProService.dispatchAnomalyDetected).not.toHaveBeenCalled();
+      expect(webhookProService.dispatchConnectionSpike).not.toHaveBeenCalled();
+      expect(webhookProService.dispatchAnomalyDetectedCopies).toHaveBeenCalledWith(
+        expect.objectContaining({ anomalyId: 'leader' }),
+        ['n6'],
+      );
+      expect(webhookProService.dispatchSpikeCopies).toHaveBeenCalledWith(
+        'connection.spike',
+        expect.objectContaining({ currentConnections: 150 }),
+        ['n6'],
+      );
+    });
+
     it('sends no copies for a single-node spike', async () => {
       await service.dispatchAnomalyWebhook({ ...base, metricType: 'connections', anomalyType: 'spike' });
       expect(webhookProService.dispatchSpikeCopies).not.toHaveBeenCalled();

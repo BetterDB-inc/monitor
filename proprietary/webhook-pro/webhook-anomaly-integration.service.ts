@@ -28,6 +28,21 @@ export class WebhookAnomalyIntegrationService implements AnomalyWebhookSink {
     anomaly: StoredAnomalyEvent,
     alsoScopedTo: readonly string[] = [],
   ): Promise<void> {
+    await this.deliver(anomaly, alsoScopedTo, true);
+  }
+
+  async dispatchScopedAnomalyWebhook(
+    anomaly: StoredAnomalyEvent,
+    connectionIds: readonly string[],
+  ): Promise<void> {
+    await this.deliver(anomaly, connectionIds, false);
+  }
+
+  private async deliver(
+    anomaly: StoredAnomalyEvent,
+    alsoScopedTo: readonly string[],
+    toStoredConnection: boolean,
+  ): Promise<void> {
     try {
       const data = {
         anomalyId: anomaly.id,
@@ -60,7 +75,7 @@ export class WebhookAnomalyIntegrationService implements AnomalyWebhookSink {
       // Always dispatch the generic anomaly.detected event. A slow receiver of
       // one delivery must not hold back the copies, so they go out together.
       await Promise.all([
-        this.webhookProService.dispatchAnomalyDetected(data),
+        toStoredConnection ? this.webhookProService.dispatchAnomalyDetected(data) : undefined,
         alsoScopedTo.length > 0
           ? this.webhookProService.dispatchAnomalyDetectedCopies(data, alsoScopedTo)
           : undefined,
@@ -77,7 +92,7 @@ export class WebhookAnomalyIntegrationService implements AnomalyWebhookSink {
           connectionId: anomaly.connectionId,
         };
         await Promise.all([
-          this.webhookProService.dispatchConnectionSpike(spike),
+          toStoredConnection ? this.webhookProService.dispatchConnectionSpike(spike) : undefined,
           alsoScopedTo.length > 0
             ? this.webhookProService.dispatchSpikeCopies('connection.spike', spike, alsoScopedTo)
             : undefined,
@@ -96,7 +111,7 @@ export class WebhookAnomalyIntegrationService implements AnomalyWebhookSink {
           connectionId: anomaly.connectionId,
         };
         await Promise.all([
-          this.webhookProService.dispatchLatencySpike(spike),
+          toStoredConnection ? this.webhookProService.dispatchLatencySpike(spike) : undefined,
           alsoScopedTo.length > 0
             ? this.webhookProService.dispatchSpikeCopies('latency.spike', spike, alsoScopedTo)
             : undefined,
