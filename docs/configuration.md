@@ -251,6 +251,10 @@ The Valkey/Redis client connects to `127.0.0.1:<local-forwarded-port>` through t
 | ---------------------------------------- | -------- | --------- | -------------------------------------------------------------------------------------------------------------------------------------- |
 | `ANOMALY_DETECTION_ENABLED`              | No       | `true`    | Enable anomaly detection features (Pro tier required)                                                                                 |
 | `ANOMALY_POLL_INTERVAL_MS`               | No       | `1000`    | Anomaly detection polling interval (milliseconds)                                                                                     |
+| `ANOMALY_FLEET_WINDOW_MS`                | No       | `10000`   | How long spike findings in a cluster are held to see if most nodes moved together (milliseconds; `0` turns this off)                  |
+| `ANOMALY_FLEET_MIN_FRACTION`             | No       | `0.5`     | Share of the cluster's polling nodes that must spike together for one cluster-wide finding                                            |
+| `ANOMALY_FLEET_MIN_NODES`                | No       | `3`       | Fewest nodes that must spike together for one cluster-wide finding                                                                    |
+| `ANOMALY_FLEET_HOLD_MS`                  | No       | `300000`  | After a cluster-wide finding, how long repeats of the same spike are folded into it (milliseconds)                                    |
 | `ANOMALY_CACHE_TTL_MS`                   | No       | `3600000` | Anomaly detection cache TTL (milliseconds)                                                                                            |
 | `ANOMALY_PROMETHEUS_INTERVAL_MS`         | No       | `30000`   | Prometheus summary update interval (milliseconds)                                                                                     |
 | `ANOMALY_SLOWLOG_IGNORE_OWN_CLIENTS`     | No       | `true`    | Leave BetterDB's own clients (`BetterDB-Monitor`, `BetterDB-Agent`, `BetterDB-CLI`, and `-` suffixes) out of slowlog anomaly counts. `BetterDB-Migration-*` still counts |
