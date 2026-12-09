@@ -1102,6 +1102,53 @@ describe.each([
     expect(await storage.updatePlacementStep('a1', 5, null, { keysMoved: 1 })).toBeNull();
   });
 
+  it('stores the export buffer fields of a step job and reads them back equal', async () => {
+    await storage.createPlacementAction(action('a1'), [step('a1', 0, { state: 'running' })]);
+    const job = {
+      jobName: 'job-1',
+      state: 'failed',
+      phase: 'snapshotting',
+      message: 'Connection lost to target.',
+      exportPeakBytes: 123_456_789,
+      exportDisconnectsBefore: 4,
+      exportDisconnectsAfter: 5,
+      exportFailureSeenAt: 1_700_000_001_000,
+      snapshotStartAfter: 1_699_999_958_000,
+      snapshotStartedAt: 1_699_999_958_000,
+      snapshotEndedAt: 1_700_000_000_000,
+      snapshotMs: 42_000,
+      exportOverrun: {
+        evidence: 'counter' as const,
+        hardBytes: 268_435_456,
+        peakBytes: null,
+      },
+    };
+
+    await storage.updatePlacementStep('a1', 0, ['running'], { state: 'failed', job });
+
+    expect((await storage.getPlacementAction('a1'))?.steps[0].job).toEqual(job);
+  });
+
+  it('stores an untimed snapshot and an unconfirmed overrun of a step job', async () => {
+    await storage.createPlacementAction(action('a1'), [step('a1', 0, { state: 'running' })]);
+    const job = {
+      jobName: 'job-1',
+      state: 'failed',
+      snapshotUntimed: true as const,
+      exportOverrun: {
+        evidence: 'unconfirmed' as const,
+        hardBytes: 268_435_456,
+        softBytes: 67_108_864,
+        softSeconds: 60,
+        peakBytes: 1_048_576,
+      },
+    };
+
+    await storage.updatePlacementStep('a1', 0, ['running'], { state: 'failed', job });
+
+    expect((await storage.getPlacementAction('a1'))?.steps[0].job).toEqual(job);
+  });
+
   it('stores when a cancel of a step may have been sent', async () => {
     await storage.createPlacementAction(action('a1'), [step('a1', 0, { state: 'running' })]);
 

@@ -42,6 +42,9 @@ start when any of them differs.
 | B12 | The same cluster as two seed connections, two runners on one store, the runner of the running step killed | Two clicks start one action, the survivor follows the job and sends the next step, each step is sent once, and the lock is free afterwards |
 | B12, in Auto | Two monitors on one store, each offered a plan on its own connection, and the two plans share no node | One action starts on the pass, and the other plan starts once it has ended |
 | Every runner scenario, in Auto | B1, B5, B6, B7, B10, B11 and B12 again, each move offered to the real `PlacementProposer`, with twice the Approve budget so Auto's half matches it (B7 keeps Auto's own) | The same expectations, and every move is approved by the system, stores the CPU rate of its source from before it starts, and Auto asks to pause only on a slot migration it did not start; B6 with the other job asks to pause once, on that job |
+| B14 | A hot shard whose moving slots take 8.6 MiB/s of writes; 256/64/60 limits; no step timed yet | The plan carries an `export_buffer_estimate` warning; the first step fails; the action ends `failed` naming the export buffer from the disconnect counter; the next proposal off that source is held as `export_buffer` |
+| B14 | The same, after the limit is raised to 1 GiB | The hold lifts, the move completes, its snapshot is timed, and the next forecast is measured |
+| B14 | A timed rate on the cluster and a step whose forecast passes the hard limit | Held as `export_buffer`; no `MIGRATESLOTS` is sent |
 | B8 | Self-hosted control | Supported; every mode available |
 | B8 | ElastiCache host name; the provider override | `provider_managed`; Approve and Auto refused, Recommend available |
 | B8 | Self-hosted EC2 host with Amazon Linux in the OS field | Supported; the OS field is never a managed signal |
@@ -54,11 +57,11 @@ The B2 hash-tag variants read key names from a fake node built from the model,
 through the same product functions the anomaly service calls. B8's count of
 write commands still waits: the emulated cluster below has no support facts.
 
-B1, B5, B6, B7, B10, B11 and B12 run the real `PlacementRunner` on the real memory storage
+B1, B5, B6, B7, B10, B11, B12 and B14 run the real `PlacementRunner` on the real memory storage
 against `src/executor.ts`, an emulated cluster. `MIGRATESLOTS` moves slot
 ownership after a time that grows with the bytes of the keys it moves,
 `GETSLOTMIGRATIONS` lists the running, finished and cancelled jobs, and
-`CANCELSLOTMIGRATIONS` stops the jobs of a node. `PING` answers in 1 ms unless a
+`CANCELSLOTMIGRATIONS` stops the jobs of a node. B14 turns on a slot export model: a job snapshots at a set rate while its source holds the writes of the moving slots in an export buffer (`mem_cluster_slot_export`), then replicates while the buffer drains; when the buffer passes the hard limit of `client-output-buffer-limit replica` the job fails with `Connection lost to target` and the source counts a `client_output_buffer_limit_disconnections`. Only the hard limit is emulated. `PING` answers in 1 ms unless a
 scenario slows a node, and the runner's guard pings once per simulated second.
 A port can die after a send and before its reply. Each node's CPU counter
 adds the CPU of the slots it owns, a fixed overhead, and any extra a scenario

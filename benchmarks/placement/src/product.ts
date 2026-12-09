@@ -70,6 +70,12 @@ export {
   PLACEMENT_GUARD_PING_MS,
   pingBaselineFrom,
 } from '../../../proprietary/placement/placement-guard';
+export {
+  type ExportBufferLimit,
+  type PlacementExportFacts,
+  PLACEMENT_EXPORT_OVERRUN_HOLD_MS,
+  exportRateOf,
+} from '../../../proprietary/placement/placement-export-buffer';
 export { MemoryAdapter } from '../../../apps/api/src/storage/adapters/memory.adapter';
 export { placementBalance } from '../../../proprietary/placement/placement-balance';
 export { PlacementTriggers } from '../../../proprietary/placement/placement-trigger';
@@ -115,6 +121,7 @@ export const PINNED_FILES = [
   'proprietary/anomaly-detection/slot-rebalance-run.ts',
   'proprietary/placement/placement-actor.ts',
   'proprietary/placement/placement-balance.ts',
+  'proprietary/placement/placement-export-buffer.ts',
   'proprietary/placement/placement-facts.ts',
   'proprietary/placement/placement-gate.ts',
   'proprietary/placement/placement-guard.ts',

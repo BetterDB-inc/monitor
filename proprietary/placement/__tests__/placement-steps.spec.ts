@@ -658,7 +658,11 @@ describe('recoverStep', () => {
       job: { state: 'starting' },
     });
 
-    expect(recoverStep(running, report(), before(), NOW)).toBe(running);
+    // Still waiting for the job, but a restart has lost sight of when its snapshot starts.
+    expect(recoverStep(running, report(), before(), NOW)).toEqual({
+      ...running,
+      job: { state: 'starting', snapshotUntimed: true },
+    });
     expect(recoverStep(running, report(), before(), NOW + 50_000)).toMatchObject({
       state: 'failed',
       job: { message: 'No job found after a restart.' },
@@ -922,5 +926,274 @@ describe('actionRunView', () => {
       outcome: { projectedRatio: 1.3, actualRatio: 2.4, measuredAt: NOW },
       verdict: 'ineffective',
     });
+  });
+});
+
+describe('export buffer fields', () => {
+  const exportFields = {
+    exportPeakBytes: 50_000_000,
+    exportDisconnectsBefore: 3,
+    snapshotEndedAt: NOW - 1_000,
+    snapshotMs: 40_000,
+    exportOverrun: { evidence: 'counter' as const, hardBytes: 268_435_456, peakBytes: 1 },
+  };
+  const running = (job: PlacementStep['job']) =>
+    step({
+      state: 'running',
+      jobsBefore: [],
+      sendingAt: NOW - 60_000,
+      startedAt: NOW - 59_000,
+      job,
+    });
+  const view = (phase: string, remainingReplBytes?: number) => ({
+    jobName: 'j1',
+    sourceNodeId: 'src',
+    targetNodeId: 't1',
+    slotRange: '0-9',
+    phase,
+    ...(remainingReplBytes === undefined ? {} : { remainingReplBytes }),
+  });
+
+  it('followStep keeps every export field across a follow that rebuilds the job', () => {
+    const followed = followStep(
+      running({ jobName: 'j1', state: 'running', phase: 'replicating', ...exportFields }),
+      report({ jobViews: [view('replicating')] }),
+      before(),
+      NOW,
+    );
+
+    expect(followed.state).toBe('running');
+    expect(followed.job).toMatchObject(exportFields);
+  });
+
+  it('followStep keeps the export fields when the step ends', () => {
+    const failed = followStep(
+      running({ jobName: 'j1', state: 'running', ...exportFields }),
+      report({ failed: [{ jobName: 'j1', message: 'Connection lost to target.' }] }),
+      before(),
+      NOW,
+    );
+
+    expect(failed).toMatchObject({ state: 'failed', job: exportFields });
+  });
+
+  it('followStep takes the larger of the stored peak and the listed remaining bytes', () => {
+    const job = { jobName: 'j1', state: 'running', phase: 'snapshotting', exportPeakBytes: 100 };
+    const higher = followStep(
+      running(job),
+      report({ jobViews: [view('snapshotting', 900)] }),
+      before(),
+      NOW,
+    );
+    const lower = followStep(
+      running(job),
+      report({ jobViews: [view('snapshotting', 50)] }),
+      before(),
+      NOW,
+    );
+
+    expect(higher.job?.exportPeakBytes).toBe(900);
+    expect(lower.job?.exportPeakBytes).toBe(100);
+  });
+
+  it('followStep times the snapshot from the last read before it, past a wait to start', () => {
+    const follow = (from: PlacementStep, phase: string, at: number) =>
+      followStep(from, report({ jobViews: [view(phase)] }), before(), at);
+    const waiting = follow(
+      running({ jobName: 'j1', state: 'running' }),
+      'waiting-to-snapshot',
+      NOW,
+    );
+    const waited = follow(waiting, 'waiting-to-snapshot', NOW + 55_000);
+    const started = follow(waited, 'snapshotting', NOW + 60_000);
+    const still = follow(started, 'snapshotting', NOW + 65_000);
+    const left = follow(still, 'replicating', NOW + 80_000);
+
+    expect(still.job?.snapshotStartedAt).toBe(NOW + 55_000);
+    expect(left.job).toMatchObject({ snapshotEndedAt: NOW + 80_000, snapshotMs: 25_000 });
+  });
+
+  const exporting = (phase: string) => ({ ...view(phase), state: 'migrating' as const });
+  const importing = (phase: string) => ({
+    ...view(phase, 900),
+    state: 'importing' as const,
+  });
+
+  it.each(['export first', 'import first'])(
+    'followStep times the snapshot from the source view, listed %s',
+    (order) => {
+      const follow = (from: PlacementStep, source: string, target: string, at: number) => {
+        const views = [exporting(source), importing(target)];
+        if (order === 'import first') views.reverse();
+        return followStep(from, report({ jobViews: views }), before(), at);
+      };
+      const started = follow(
+        running({ jobName: 'j1', state: 'running', snapshotStartAfter: NOW - 5_000 }),
+        'snapshotting',
+        'receiving-snapshot',
+        NOW,
+      );
+      const still = follow(started, 'snapshotting', 'receiving-snapshot', NOW + 30_000);
+      const left = follow(still, 'replicating', 'receiving-snapshot', NOW + 40_000);
+
+      expect(still.job?.snapshotMs).toBeUndefined();
+      expect(left.job).toMatchObject({ snapshotStartedAt: NOW - 5_000, snapshotMs: 45_000 });
+      expect(left.job?.exportPeakBytes).toBeUndefined();
+    },
+  );
+
+  it('followStep keeps a buffer read as empty', () => {
+    const followed = followStep(
+      running({ jobName: 'j1', state: 'running' }),
+      report({ jobViews: [view('snapshotting', 0)] }),
+      before(),
+      NOW,
+    );
+
+    expect(followed.job?.exportPeakBytes).toBe(0);
+  });
+
+  const adopting = () =>
+    step({
+      state: 'sending',
+      jobsBefore: ['old'],
+      sendingAt: NOW - 90_000,
+      job: { state: 'starting' },
+    });
+  const recovered = (from: PlacementStep, phase: string) =>
+    recoverStep(from, report({ jobViews: [view(phase)] }), before(), NOW);
+
+  it('recoverStep never times a job it first sees snapshotting', () => {
+    const adopted = recovered(adopting(), 'snapshotting');
+    const left = followStep(
+      adopted,
+      report({ jobViews: [view('replicating')] }),
+      before(),
+      NOW + 30_000,
+    );
+
+    expect(adopted.job?.snapshotUntimed).toBe(true);
+    expect(left.job?.snapshotUntimed).toBe(true);
+    expect(left.job?.snapshotStartedAt).toBeUndefined();
+    expect(left.job?.snapshotMs).toBeUndefined();
+  });
+
+  it('recoverStep times a job it adopts while it still waits to snapshot', () => {
+    expect(recovered(adopting(), 'waiting-to-snapshot').job?.snapshotUntimed).toBeUndefined();
+  });
+
+  it('recoverStep marks a running job untimed when a restart missed the start of its snapshot', () => {
+    const missed = recovered(running({ jobName: 'j1', state: 'running' }), 'snapshotting');
+    const seen = running({ jobName: 'j1', state: 'running', snapshotStartedAt: NOW - 20_000 });
+
+    expect(missed.job?.snapshotUntimed).toBe(true);
+    expect(recovered(seen, 'snapshotting')).toBe(seen);
+  });
+
+  it('followStep starts the clock when the read of a waiting view was started', () => {
+    const follow = (from: PlacementStep, phase: string, at: number, readFrom: number) =>
+      followStep(from, report({ jobViews: [view(phase)] }), before(), at, readFrom);
+    const sent = running({ jobName: 'j1', state: 'running', snapshotStartAfter: NOW - 5_000 });
+    // Read at 0 s and handled at 4 s; the snapshot runs from 1 s to 21 s.
+    const waiting = follow(sent, 'waiting-to-snapshot', NOW + 4_000, NOW);
+    const started = follow(waiting, 'snapshotting', NOW + 6_000, NOW + 5_000);
+    const left = follow(started, 'replicating', NOW + 22_000, NOW + 21_000);
+
+    expect(left.job?.snapshotMs).toBe(22_000);
+  });
+
+  it('never moves the start back for a read older than the send', () => {
+    const sent = running({ jobName: 'j1', state: 'running', snapshotStartAfter: NOW - 1_000 });
+    const stale = report({ jobViews: [view('waiting-to-snapshot')] });
+
+    expect(followStep(sent, stale, before(), NOW, NOW - 9_000).job?.snapshotStartAfter).toBe(
+      NOW - 1_000,
+    );
+    expect(recoverStep(sent, stale, before(), NOW, NOW - 9_000).job?.snapshotStartAfter).toBe(
+      NOW - 1_000,
+    );
+  });
+
+  it('recoverStep keeps the clock of a running step it finds by its slots, still waiting', () => {
+    const unnamed = running({ state: 'starting', snapshotStartAfter: NOW - 60_000 });
+    const adopted = recoverStep(
+      unnamed,
+      report({ jobViews: [exporting('waiting-to-snapshot')] }),
+      before(),
+      NOW,
+      NOW - 2_000,
+    );
+    const follow = (from: PlacementStep, phase: string, at: number) =>
+      followStep(from, report({ jobViews: [exporting(phase)] }), before(), at);
+    const left = follow(follow(adopted, 'snapshotting', NOW + 5_000), 'replicating', NOW + 30_000);
+
+    expect(adopted.job).toMatchObject({ jobName: 'j1', snapshotStartAfter: NOW - 2_000 });
+    expect(left.job?.snapshotMs).toBe(32_000);
+  });
+
+  it.each([
+    ['already snapshotting', [exporting('snapshotting')]],
+    ['listed only by its target', [importing('waiting-to-snapshot')]],
+    ['not listed', []],
+  ])('recoverStep leaves an unnamed running step untimed when its job is %s', (_, jobViews) => {
+    const unnamed = running({ state: 'starting', snapshotStartAfter: NOW - 60_000 });
+
+    expect(recoverStep(unnamed, report({ jobViews }), before(), NOW).job?.snapshotUntimed).toBe(
+      true,
+    );
+  });
+
+  it('recoverStep never times a running job it finds no view of', () => {
+    const lost = recoverStep(
+      running({ jobName: 'j1', state: 'running', snapshotStartAfter: NOW - 60_000 }),
+      report(),
+      before(),
+      NOW,
+    );
+    const later = followStep(
+      lost,
+      report({ jobViews: [view('snapshotting')] }),
+      before(),
+      NOW + 30_000,
+    );
+
+    expect(lost.job?.snapshotUntimed).toBe(true);
+    expect(later.job?.snapshotStartedAt).toBeUndefined();
+  });
+
+  it('recoverStep keeps them too', () => {
+    const adopting = step({
+      state: 'sending',
+      jobsBefore: ['old'],
+      sendingAt: NOW - 90_000,
+      job: { state: 'starting', ...exportFields },
+    });
+    const adopted = recoverStep(
+      adopting,
+      report({ jobViews: [view('snapshotting')] }),
+      before(),
+      NOW,
+    );
+    const failed = recoverStep(
+      adopting,
+      report({
+        failed: [
+          {
+            jobName: 'j9',
+            message: 'x',
+            sourceNodeId: 'src',
+            targetNodeId: 't1',
+            slotRange: '0-9',
+          },
+        ],
+      }),
+      before(),
+      NOW,
+    );
+    const lost = recoverStep(adopting, report(), before(), NOW);
+
+    expect(adopted).toMatchObject({ state: 'running', job: exportFields });
+    expect(failed).toMatchObject({ state: 'failed', job: exportFields });
+    expect(lost).toMatchObject({ state: 'failed', job: exportFields });
   });
 });

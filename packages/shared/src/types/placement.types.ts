@@ -299,6 +299,9 @@ export type PlacementBlockerKind =
   | 'orphaned_slot_keys'
   | 'ghost_membership'
   | 'budget'
+  | 'export_buffer'
+  | 'export_buffer_estimate'
+  | 'export_buffer_warming'
   | 'paused'
   | 'mode'
   | 'unsupported'
@@ -490,6 +493,37 @@ export interface PlacementStepJob {
   message?: string;
   finishedSeenAt?: number;
   unreadSince?: number;
+  /** Highest slot export buffer seen on the source while the step ran, in bytes. */
+  exportPeakBytes?: number;
+  /** client_output_buffer_limit_disconnections on the source when the step was first seen running. */
+  exportDisconnectsBefore?: number;
+  /** The latest time the snapshot had not started: the send, or the start of a read that saw an earlier phase. */
+  snapshotStartAfter?: number;
+  /** `snapshotStartAfter` as it was when a follow first saw `snapshotting`. */
+  snapshotStartedAt?: number;
+  /** When a follow first saw the export past `snapshotting`. */
+  snapshotEndedAt?: number;
+  /** From `snapshotStartedAt` to `snapshotEndedAt`. */
+  snapshotMs?: number;
+  /** The start or the end of the snapshot was not seen, so it is not timed. */
+  snapshotUntimed?: true;
+  /** The disconnect counter as first read after the step failed; later reads are not used. */
+  exportDisconnectsAfter?: number;
+  /** When the failed step was first checked for an export buffer overrun. */
+  exportFailureSeenAt?: number;
+  /**
+   * Set on a failed step whose export link was closed for passing its buffer limit. `unconfirmed`
+   * when the counter rose but the buffer was not seen near a limit, which holds nothing.
+   */
+  exportOverrun?: {
+    evidence: 'counter' | 'peak' | 'unconfirmed';
+    hardBytes: number | null;
+    softBytes?: number | null;
+    softSeconds?: number | null;
+    peakBytes: number | null;
+  };
+  /** Set once a failed step was checked for an export buffer overrun, whether or not it found one. */
+  exportChecked?: true;
 }
 
 export interface PlacementStep {

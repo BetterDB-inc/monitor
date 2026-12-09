@@ -10,6 +10,7 @@ import type {
   PlacementPolicyInvalid,
   PlacementSettings,
   PlacementStep,
+  PlacementStepJob,
   PlacementStepPatch,
   PlacementStepState,
   PlacementVerdict,
@@ -91,6 +92,13 @@ import {
   type GuardedNode,
   type PlacementPingBaseline,
 } from './placement-guard';
+import {
+  classifyExportFailure,
+  exportFieldsOf,
+  mergeExportFields,
+  overrunSentence,
+  type ExportBufferLimit,
+} from './placement-export-buffer';
 import { NodeCpuHistory, nodeCpuBeforeOf } from './placement-node-cpu';
 import { verifyMove, type VerifyMoveSample } from './placement-verifier';
 import {
@@ -100,8 +108,12 @@ import {
   movedOf,
   rollbackPlanOf,
   rollbackStepsOf,
+  stepSourceAddrOf,
   type PlacementRollbackRefusal,
 } from './placement-rollback';
+
+/** How long an action waits for a failed export check before it ends with the plain message. */
+const EXPORT_CLASSIFY_RETRY_MS = 2 * 60_000;
 
 export type PlacementRunnerStore = Pick<
   StoragePort,
@@ -165,6 +177,11 @@ export interface SlotMovePort {
   slotMoveStarted(connectionId: string): void;
   slotMoveEnded(connectionId: string): void;
   sampleOf(connectionId: string): ShardLoadSample | null;
+  readExportState?(
+    connectionId: string,
+    nodeId: string,
+  ): Promise<{ bufferBytes: number | null; disconnections: number | null } | null>;
+  readExportLimit?(connectionId: string, nodeId: string): Promise<ExportBufferLimit | null>;
   slotCpuOf(
     connectionId: string,
     nodeId: string,
@@ -189,7 +206,7 @@ export interface SlotMovePort {
 export interface SlotMoveFollower {
   followOnPoll(
     connectionId: string,
-    read: { report?: RunReport; nodes?: readonly RunNode[] },
+    read: { report?: RunReport; reportReadFrom?: number; nodes?: readonly RunNode[] },
   ): Promise<void>;
   followIsDue(connectionId: string, now: number): boolean;
   followsWithOwnRead(connectionId: string): boolean;
@@ -533,6 +550,12 @@ function planOf(plan: RebalancePlan): RebalancePlan {
   return rest;
 }
 
+/** The export fields of a step just sent: its snapshot cannot have started before the send. */
+const sentFieldsOf = (step: PlacementStep): Partial<PlacementStepJob> => ({
+  ...exportFieldsOf(step.job),
+  ...(step.sendingAt === null ? {} : { snapshotStartAfter: step.sendingAt }),
+});
+
 export class PlacementRunner implements SlotMoveFollower {
   private readonly store: PlacementRunnerStore;
   private readonly port: SlotMovePort;
@@ -578,6 +601,9 @@ export class PlacementRunner implements SlotMoveFollower {
   private readonly guardEvents = new Set<Promise<void>>();
   private blindWarnedAt: number | null = null;
   private stopped = false;
+  /** Steps whose export buffer is being read, keyed by action and step index. */
+  private readonly observing = new Set<string>();
+  private readonly stepWrites = new Map<string, Promise<void>>();
   private readonly unsavedEvents = new Map<string, string>();
   private proposer: (() => Promise<void>) | null = null;
   private autoPause: ((seedId: string, jobName: string) => Promise<boolean>) | null = null;
@@ -1110,6 +1136,8 @@ export class PlacementRunner implements SlotMoveFollower {
         anomalyEventIds: [],
         message: null,
       };
+      const refused = steps[0] ? await this.firstStepBlockers(action, steps[0]) : null;
+      if (refused) return { status: 'blocked', blockedBy: 'gate', blockers: refused };
       const stored = await this.store.createPlacementActionIfNoneOpen(
         { ...action, approvedAt: this.now() },
         steps,
@@ -1224,6 +1252,14 @@ export class PlacementRunner implements SlotMoveFollower {
       }
       const held = await this.heldNode(proposal, HELD_PROPOSAL);
       if (held) return { status: 'blocked', blockedBy: 'gate', blockers: [held] };
+      const firstStep = read.steps.find((step) => step.index === 0);
+      const refused = firstStep
+        ? await this.firstStepBlockers(proposal, {
+            ...firstStep,
+            bytesEstimated: bytes[0] ?? firstStep.bytesEstimated,
+          })
+        : null;
+      if (refused) return { status: 'blocked', blockedBy: 'gate', blockers: refused };
       const approved = await this.store.transitionPlacementAction(actionId, ['proposed'], {
         state: 'approved',
         approvedBy: {
@@ -1253,7 +1289,7 @@ export class PlacementRunner implements SlotMoveFollower {
         const written =
           bytesEstimated === step.bytesEstimated
             ? step
-            : await this.store.updatePlacementStep(actionId, step.index, ['planned'], {
+            : await this.writeStep(actionId, step.index, ['planned'], {
                 bytesEstimated,
               });
         steps.push(written ?? step);
@@ -1545,7 +1581,7 @@ export class PlacementRunner implements SlotMoveFollower {
     if (!claimed) return { status: 'blocked', blockedBy: 'migration_running' };
     let current = this.withStep(entry, claimed);
     const giveBack = async () => {
-      const back = await this.store.updatePlacementStep(
+      const back = await this.writeStep(
         action.id,
         step.index,
         ['sending'],
@@ -1574,7 +1610,7 @@ export class PlacementRunner implements SlotMoveFollower {
       const fresh = await this.store.getPlacementAction(action.id);
       const asked = fresh?.steps.find((each) => each.index === step.index);
       if (fresh && asked && asked.cancelRequestedAt !== null) {
-        const dropped = await this.store.updatePlacementStep(action.id, step.index, ['sending'], {
+        const dropped = await this.writeStep(action.id, step.index, ['sending'], {
           state: 'cancelled',
           sendingAt: null,
           job: { state: 'cancelled', message: NOT_SENT.aborted },
@@ -1592,12 +1628,19 @@ export class PlacementRunner implements SlotMoveFollower {
       await giveBack().catch(() => undefined);
       throw err;
     }
+    const baselined = await this.storeExportBaseline(current, claimed, read.connectionId);
+    if (baselined !== claimed) current = this.withStep(current, baselined);
+    // stop() can finish while the baseline read is pending.
+    if (this.stopped) {
+      await giveBack();
+      return { status: 'refused', message: SHUTTING_DOWN };
+    }
     const call = await this.port.sendMigrateSlots(read.connectionId, source, {
       targetNodeId: step.targetNodeId,
       ranges: step.ranges,
     });
     try {
-      return await this.afterSend(current, claimed, actor, read, source, call, view);
+      return await this.afterSend(current, baselined, actor, read, source, call, view);
     } catch (err) {
       this.warn(
         `Could not store the send of step ${step.index} of placement action ${action.id}: ${errorText(err)}`,
@@ -1610,6 +1653,42 @@ export class PlacementRunner implements SlotMoveFollower {
         message: call.message,
         ...(call.status === 'reply_error' ? { serverReply: true } : {}),
       };
+    }
+  }
+
+  /**
+   * Reads the source's disconnect counter before MIGRATESLOTS goes out, so a link closed before the
+   * first follow still shows as a rise. A failed or slow read never holds the send back.
+   */
+  private async storeExportBaseline(
+    entry: Entry,
+    step: PlacementStep,
+    connectionId: string,
+  ): Promise<PlacementStep> {
+    if (!this.port.readExportState) return step;
+    try {
+      const read = await this.port
+        .readExportState(connectionId, step.sourceNodeId)
+        .catch(() => null);
+      if (!read || typeof read.disconnections !== 'number') return step;
+      const written = await this.writeStep(
+        entry.action.id,
+        step.index,
+        ['sending'],
+        {
+          job: {
+            ...(step.job ?? { state: 'starting' }),
+            exportDisconnectsBefore: read.disconnections,
+          },
+        },
+        { claimOrder: step.claimOrder, sendingAt: step.sendingAt },
+      );
+      return written ?? step;
+    } catch (err) {
+      this.warn(
+        `Could not store the export buffer baseline of step ${step.index} of placement action ${entry.action.id}: ${errorText(err)}`,
+      );
+      return step;
     }
   }
 
@@ -1642,7 +1721,7 @@ export class PlacementRunner implements SlotMoveFollower {
       },
     );
     if (call.status === 'not_sent' && read.retry) {
-      const back = await this.store.updatePlacementStep(action.id, step.index, ['sending'], {
+      const back = await this.writeStep(action.id, step.index, ['sending'], {
         state: 'planned',
         sendingAt: null,
         jobsBefore: null,
@@ -1652,7 +1731,7 @@ export class PlacementRunner implements SlotMoveFollower {
       return { status: 'refused', message: call.message };
     }
     if (call.status === 'not_sent') {
-      const reset = await this.store.updatePlacementStep(action.id, step.index, ['sending'], {
+      const reset = await this.writeStep(action.id, step.index, ['sending'], {
         state: 'cancelled',
         sendingAt: null,
         job: { state: 'cancelled', message: call.message },
@@ -1666,7 +1745,7 @@ export class PlacementRunner implements SlotMoveFollower {
       if (action.kind !== 'rollback') {
         this.port.refusePlan(read.connectionId, step.sourceNodeId, plannedMovesOf(action));
       }
-      const failed = await this.store.updatePlacementStep(action.id, step.index, ['sending'], {
+      const failed = await this.writeStep(action.id, step.index, ['sending'], {
         state: 'failed',
         job: { state: 'failed', message: call.message },
         endedAt: now,
@@ -1677,14 +1756,14 @@ export class PlacementRunner implements SlotMoveFollower {
     }
     this.port.slotMoveStarted(read.connectionId);
     this.followedAt.delete(seedId);
-    const running = await this.store
-      .updatePlacementStep(action.id, step.index, ['sending'], {
+    const running = await this
+      .writeStep(action.id, step.index, ['sending'], {
         state: 'running',
         startedAt: now,
         job:
           call.status === 'maybe_sent'
-            ? { state: 'starting', message: call.message }
-            : { state: 'starting' },
+            ? { ...sentFieldsOf(step), state: 'starting', message: call.message }
+            : { ...sentFieldsOf(step), state: 'starting' },
       })
       .catch((err: unknown) => {
         this.warn(
@@ -1726,7 +1805,7 @@ export class PlacementRunner implements SlotMoveFollower {
     let current = entry;
     if (call.status === 'sent' || call.status === 'maybe_sent') {
       if (step.cancelAcceptedAt === null) {
-        const accepted = await this.store.updatePlacementStep(
+        const accepted = await this.writeStep(
           entry.action.id,
           step.index,
           LIVE_STEP,
@@ -1786,7 +1865,7 @@ export class PlacementRunner implements SlotMoveFollower {
     step: PlacementStep,
     message: string,
   ): Promise<{ entry: Entry; dropped: boolean }> {
-    const dropped = await this.store.updatePlacementStep(entry.action.id, step.index, ['planned'], {
+    const dropped = await this.writeStep(entry.action.id, step.index, ['planned'], {
       state: 'cancelled',
       job: { state: 'cancelled', message },
       endedAt: this.now(),
@@ -1982,7 +2061,7 @@ export class PlacementRunner implements SlotMoveFollower {
     if (next.endedAt !== step.endedAt) patch.endedAt = next.endedAt;
     if (next.startedAt !== step.startedAt) patch.startedAt = next.startedAt;
     if (Object.keys(patch).length === 0) return entry;
-    const written = await this.store.updatePlacementStep(
+    const written = await this.writeStep(
       entry.action.id,
       step.index,
       from,
@@ -1992,6 +2071,162 @@ export class PlacementRunner implements SlotMoveFollower {
         : undefined,
     );
     return written ? this.withStep(entry, written) : this.reread(entry);
+  }
+
+  /**
+   * Every write to a step, one at a time per step and merged with the step as last written, so a
+   * slower write built from an older copy cannot lower the export peak or drop an export field.
+   */
+  private writeStep(
+    ...[actionId, index, from, patch, guard]: Parameters<
+      PlacementRunner['store']['updatePlacementStep']
+    >
+  ): Promise<PlacementStep | null> {
+    const key = `${actionId}:${index}`;
+    const write = async () => {
+      const entry = [...this.cache.values()].map((each) => each.get(actionId)).find(Boolean);
+      const latest = entry?.steps.find((each) => each.index === index);
+      const merged =
+        patch.job && patch.state !== 'planned'
+          ? { ...patch, job: mergeExportFields(latest?.job, patch.job) }
+          : patch;
+      const written = await this.store.updatePlacementStep(actionId, index, from, merged, guard);
+      if (written && entry) this.withStep(entry, written);
+      return written;
+    };
+    const earlier = this.stepWrites.get(key);
+    const run = earlier ? earlier.then(write) : write();
+    const settled = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.stepWrites.set(key, settled);
+    void settled.then(() => {
+      if (this.stepWrites.get(key) === settled) this.stepWrites.delete(key);
+    });
+    return run;
+  }
+
+  /** Keeps the source's export buffer peak and disconnect baseline on a running step. */
+  private async observeExport(
+    via: string,
+    seedId: string,
+    actionId: string,
+    index: number,
+  ): Promise<void> {
+    const readState = this.port.readExportState?.bind(this.port);
+    const key = `${actionId}:${index}`;
+    if (!readState || this.observing.has(key)) return;
+    this.observing.add(key);
+    try {
+      const before = this.entryOf(seedId, actionId).steps.find((each) => each.index === index);
+      if (!before || before.state !== 'running') return;
+      const read = await readState(via, before.sourceNodeId).catch(() => null);
+      if (!read) return;
+      // Merge with the step as it is now: a follow may have stored a higher peak during the read.
+      const entry = this.entryOf(seedId, actionId);
+      const step = entry.steps.find((each) => each.index === index);
+      if (!step || step.state !== 'running') return;
+      const job = step.job ?? { state: 'running' };
+      const patch: Partial<PlacementStepJob> = {};
+      if (typeof read.bufferBytes === 'number' && read.bufferBytes > (job.exportPeakBytes ?? -1)) {
+        patch.exportPeakBytes = read.bufferBytes;
+      }
+      if (job.exportDisconnectsBefore === undefined && typeof read.disconnections === 'number') {
+        patch.exportDisconnectsBefore = read.disconnections;
+      }
+      if (Object.keys(patch).length === 0) return;
+      await this.patchStep(entry, step, { ...step, job: { ...job, ...patch } }, ['running']);
+    } catch (err) {
+      this.warn(`Could not read the slot export buffer on ${seedId}: ${errorText(err)}`);
+    } finally {
+      this.observing.delete(key);
+    }
+  }
+
+  /**
+   * Names an export buffer overrun on a failed step whose link was lost. The disconnect counter is
+   * read once, on the first try: a later rise could be any client's. Returns false when the limit
+   * could not decide it or a write failed, so the caller can try again before the action ends.
+   */
+  private async classifyFailed(
+    entry: Entry,
+    step: PlacementStep,
+    final = false,
+  ): Promise<boolean> {
+    const job = step.job;
+    const readState = this.port.readExportState?.bind(this.port);
+    if (!readState || !job || job.exportChecked || job.exportOverrun !== undefined) return true;
+    const message = job.message ?? '';
+    if (step.state !== 'failed' || !/^Connection lost to target/.test(message)) return true;
+    const via = entry.action.connectionId;
+    try {
+      const first = job.exportFailureSeenAt === undefined;
+      const [read, limit] = await Promise.all([
+        first ? readState(via, step.sourceNodeId).catch(() => null) : Promise.resolve(null),
+        (this.port.readExportLimit?.(via, step.sourceNodeId) ?? Promise.resolve(null)).catch(
+          () => null,
+        ),
+      ]);
+      let current = entry;
+      let marked = job;
+      if (first) {
+        const after = read?.disconnections;
+        marked = {
+          ...job,
+          exportFailureSeenAt: this.now(),
+          ...(typeof after === 'number' ? { exportDisconnectsAfter: after } : {}),
+        };
+        current = await this.patchStep(entry, step, { ...step, job: marked }, ['failed']);
+      }
+      const disconnectsAfter = marked.exportDisconnectsAfter ?? null;
+      const counterComparable =
+        marked.exportDisconnectsBefore !== undefined && disconnectsAfter !== null;
+      // With neither a counter nor a limit nothing can be concluded yet.
+      if (!counterComparable && limit === null) return false;
+      // A counter rise needs the limit to be tied to this move. The first counter sample is kept
+      // above; only the limit is read again, until the retry window ends. Then it stays unconfirmed.
+      const rose = counterComparable && disconnectsAfter > marked.exportDisconnectsBefore!;
+      if (rose && limit === null && !final) return false;
+      const overrun = classifyExportFailure({
+        disconnectsBefore: marked.exportDisconnectsBefore,
+        disconnectsAfter,
+        peakBytes: marked.exportPeakBytes,
+        limit,
+      });
+      const checked: PlacementStepJob = overrun
+        ? {
+            ...marked,
+            exportChecked: true,
+            exportOverrun: overrun,
+            message: `${message} ${overrunSentence(stepSourceAddrOf(entry.action, step), overrun)}`,
+          }
+        : { ...marked, exportChecked: true };
+      await this.patchStep(current, { ...step, job: marked }, { ...step, job: checked }, [
+        'failed',
+      ]);
+      return true;
+    } catch (err) {
+      this.warn(
+        `Could not check step ${step.index} of placement action ${entry.action.id} for an export buffer overrun: ${errorText(err)}`,
+      );
+      return false;
+    }
+  }
+
+  /** Classifies every failed step before the action ends; 'retry' keeps it open for a later follow. */
+  private async classifyFailedSteps(entry: Entry): Promise<Entry | 'retry'> {
+    const { action } = entry;
+    for (const step of entry.steps) {
+      if (step.state !== 'failed') continue;
+      const current = this.entryOf(action.connectionId, action.id);
+      const latest = current.steps.find((each) => each.index === step.index) ?? step;
+      const age = this.now() - (latest.endedAt ?? this.now());
+      const final = age >= EXPORT_CLASSIFY_RETRY_MS;
+      if (await this.classifyFailed(current, latest, final)) continue;
+      if (!final) return 'retry';
+    }
+    return this.entryOf(action.connectionId, action.id);
   }
 
   private async reportRecoveredStart(
@@ -2007,7 +2242,7 @@ export class PlacementRunner implements SlotMoveFollower {
 
   async followOnPoll(
     connectionId: string,
-    read: { report?: RunReport; nodes?: readonly RunNode[] },
+    read: { report?: RunReport; reportReadFrom?: number; nodes?: readonly RunNode[] },
   ): Promise<void> {
     const seedId = this.port.seedOf(connectionId);
     if (this.liveSteps(seedId).length === 0) return;
@@ -2016,6 +2251,7 @@ export class PlacementRunner implements SlotMoveFollower {
       await this.follow(seedId, {
         connectionId,
         report: read.report,
+        reportReadFrom: read.reportReadFrom,
         nodes: settling ? undefined : read.nodes,
       });
     } catch (err) {
@@ -2028,6 +2264,8 @@ export class PlacementRunner implements SlotMoveFollower {
     options: {
       connectionId?: string;
       report?: RunReport;
+      /** When the read of `report` was started. */
+      reportReadFrom?: number;
       nodes?: readonly RunNode[];
       force?: boolean;
       fallback?: boolean;
@@ -2051,6 +2289,8 @@ export class PlacementRunner implements SlotMoveFollower {
       this.followedAt.set(seedId, now);
       try {
         const via = options.connectionId ?? seedId;
+        // The views of a report can be as old as the start of its read.
+        const readFrom = options.report ? (options.reportReadFrom ?? now) : this.now();
         if (options.report && options.nodes) {
           read = { report: options.report, nodes: [] };
         } else if (options.report) {
@@ -2066,11 +2306,12 @@ export class PlacementRunner implements SlotMoveFollower {
           const next =
             latest.state === 'sending'
               ? now - (latest.sendingAt ?? now) >= REBALANCE_JOB_LISTING_GRACE_MS
-                ? recoverStep(latest, read.report, nodes, now)
+                ? recoverStep(latest, read.report, nodes, now, readFrom)
                 : latest
-              : followStep(latest, read.report, nodes, this.now());
+              : followStep(latest, read.report, nodes, this.now(), readFrom);
           const written = await this.patchStep(current, latest, next, [latest.state]);
           await this.reportRecoveredStart(written, latest, options.connectionId ?? seedId);
+          await this.observeExport(via, seedId, entry.action.id, step.index);
           const after = written.steps.find((each) => each.index === step.index);
           if (after && !LIVE_STEP.includes(after.state)) {
             this.port.slotMoveEnded(options.connectionId ?? seedId);
@@ -2098,6 +2339,9 @@ export class PlacementRunner implements SlotMoveFollower {
     if (action.state === 'rolling_back') return this.rollBack(entry);
     if (action.state !== 'running' && action.state !== 'aborted_pending') return entry;
     if (steps.some((step) => LIVE_STEP.includes(step.state))) return entry;
+    const checked = await this.classifyFailedSteps(entry);
+    if (checked === 'retry') return entry;
+    if (checked !== entry) return this.settle(checked, sample);
     if (action.state === 'aborted_pending') {
       if (steps.every((step) => step.state === 'done')) return this.toVerify(entry);
       return this.end(entry, 'aborted', endMessage(entry));
@@ -2471,7 +2715,7 @@ export class PlacementRunner implements SlotMoveFollower {
     inFlight.count += 1;
     this.cancelsInFlight.set(key, inFlight);
     try {
-      const marked = await this.store.updatePlacementStep(key, step.index, LIVE_STEP, {
+      const marked = await this.writeStep(key, step.index, LIVE_STEP, {
         cancelRequestedAt: this.now(),
         ...(earlier
           ? {}
@@ -2512,7 +2756,7 @@ export class PlacementRunner implements SlotMoveFollower {
     const same = now !== undefined && now.cancelAcceptedAt === null;
     if (call.status === 'maybe_sent') {
       if (same && LIVE_STEP.includes(now.state) && !(guarded && now.cancelMaybeSentAt !== null)) {
-        const marked = await this.store.updatePlacementStep(
+        const marked = await this.writeStep(
           key,
           index,
           LIVE_STEP,
@@ -2525,7 +2769,7 @@ export class PlacementRunner implements SlotMoveFollower {
     }
     if (call.status !== 'sent') {
       if (inFlight.count === 1 && same) {
-        const restored = await this.store.updatePlacementStep(key, index, null, {
+        const restored = await this.writeStep(key, index, null, {
           cancelRequestedAt: inFlight.requestedBefore,
         });
         if (restored) this.withStep(current, restored);
@@ -2533,7 +2777,7 @@ export class PlacementRunner implements SlotMoveFollower {
       return { status: 'refused', message: call.message };
     }
     if (same && LIVE_STEP.includes(now.state)) {
-      const accepted = await this.store.updatePlacementStep(key, index, LIVE_STEP, {
+      const accepted = await this.writeStep(key, index, LIVE_STEP, {
         cancelAcceptedAt: this.now(),
       });
       if (accepted) current = this.withStep(current, accepted);
@@ -2951,6 +3195,19 @@ export class PlacementRunner implements SlotMoveFollower {
     this.forgetOld(this.now());
   }
 
+  /**
+   * The per-step gate on the first step, before anything is stored or sent, so it is judged on its
+   * own bytes like every later step. null when it is allowed, or when no gate is set.
+   */
+  private async firstStepBlockers(
+    action: PlacementAction,
+    step: PlacementStep,
+  ): Promise<PlacementBlocker[] | null> {
+    if (!this.gate) return null;
+    const { gate } = await this.checkStep({ action, steps: [step] }, step);
+    return gate.allowed ? null : gate.blockers;
+  }
+
   private async checkStep(
     entry: Entry,
     step: PlacementStep,
@@ -3193,13 +3450,14 @@ export class PlacementRunner implements SlotMoveFollower {
             now - (step.sendingAt ?? 0) >= REBALANCE_JOB_LISTING_GRACE_MS,
         );
         if (pending.length === 0) continue;
+        const readFrom = this.now();
         const read = await this.port.readSlotMoves(seedId);
         for (const { entry, step } of pending) {
           const current = this.entryOf(seedId, entry.action.id);
           const written = await this.patchStep(
             current,
             step,
-            recoverStep(step, read.report, read.nodes, now),
+            recoverStep(step, read.report, read.nodes, now, readFrom),
             [step.state],
           );
           await this.reportRecoveredStart(written, step, seedId);

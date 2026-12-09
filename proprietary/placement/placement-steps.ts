@@ -30,6 +30,7 @@ import {
   type RunNode,
   type RunReport,
 } from '../anomaly-detection/slot-rebalance-run';
+import { BEFORE_SNAPSHOT, exportFieldsOf, timedSnapshot } from './placement-export-buffer';
 
 export const PLACEMENT_STEP_PAUSE_MS = 120_000;
 export const PLACEMENT_STEP_BLOCKED_MS = 30 * 60_000;
@@ -320,14 +321,55 @@ function stepFromRun(step: PlacementStep, run: RebalanceRun, now: number): Place
   };
 }
 
+/** The source's view of the step's job: the target lists it as an import, with its own phases. */
+export function exportViewOf(step: Pick<PlacementStep, 'job' | 'sourceNodeId'>, report: RunReport) {
+  const jobName = step.job?.jobName;
+  if (jobName === undefined) return undefined;
+  const views = report.jobViews.filter((view) => view.jobName === jobName);
+  return (
+    views.find((view) => view.state === 'migrating') ??
+    views.find((view) => view.state === undefined && view.sourceNodeId === step.sourceNodeId)
+  );
+}
+
+/** `readFrom` is when the read of `report` was started, at or before anything it shows. */
 export function followStep(
   step: PlacementStep,
   report: RunReport,
   nodes: readonly RunNode[],
   now: number,
+  readFrom: number = now,
 ): PlacementStep {
   if (step.state !== 'running') return step;
-  return stepFromRun(step, followRun(stepAsRun(step), report, nodes, now), now);
+  const next = stepFromRun(step, followRun(stepAsRun(step), report, nodes, now), now);
+  const exportView = exportViewOf(next, report);
+  // A buffer read as empty is kept too: only a buffer never read cannot refute a counter rise.
+  const seen = [step.job?.exportPeakBytes, exportView?.remainingReplBytes].filter(
+    (bytes) => bytes !== undefined,
+  );
+  return {
+    ...next,
+    job: next.job && {
+      ...exportFieldsOf(step.job),
+      ...next.job,
+      ...(seen.length > 0 ? { exportPeakBytes: Math.max(...seen) } : {}),
+      ...timedSnapshot(step, exportView?.phase, next.state, now, readFrom),
+    },
+  };
+}
+
+/** What a recovery can say about the snapshot's start: only an earlier phase brackets it. */
+function snapshotStartOf(
+  step: PlacementStep,
+  jobName: string | undefined,
+  report: RunReport,
+  readFrom: number,
+): Partial<PlacementStepJob> {
+  if (step.job?.snapshotUntimed || step.job?.snapshotStartedAt !== undefined) return {};
+  const phase = exportViewOf({ ...step, job: { state: 'running', jobName } }, report)?.phase;
+  return phase !== undefined && BEFORE_SNAPSHOT.has(phase)
+    ? { snapshotStartAfter: Math.max(step.job?.snapshotStartAfter ?? 0, readFrom) }
+    : { snapshotUntimed: true };
 }
 
 export function recoverStep(
@@ -335,17 +377,35 @@ export function recoverStep(
   report: RunReport,
   nodes: readonly RunNode[],
   now: number,
+  readFrom: number = now,
 ): PlacementStep {
   if (step.state !== 'sending' && step.state !== 'running') return step;
-  if (step.state === 'running' && step.job?.jobName !== undefined) return step;
   const run = stepAsRun(step);
   const [job] = run.jobs;
-  const listed = report.jobViews.find((entry) => matchesJob(run, job, entry));
+  const known = step.job?.jobName;
+  // A step just sent has no job name until its first follow: match its job before judging the clock.
+  const listed =
+    step.state === 'running' && known !== undefined
+      ? undefined
+      : report.jobViews.find((entry) => matchesJob(run, job, entry));
+  const start = snapshotStartOf(step, known ?? listed?.jobName, report, readFrom);
+  if (step.state === 'running') {
+    if (Object.keys(start).length > 0) {
+      step = { ...step, job: { ...(step.job ?? { state: 'starting' }), ...start } };
+    }
+    if (known !== undefined) return step;
+  }
   if (listed?.jobName !== undefined) {
     return {
       ...step,
       state: 'running',
-      job: defined({ jobName: listed.jobName, state: 'running', phase: listed.phase }),
+      job: defined({
+        ...exportFieldsOf(step.job),
+        jobName: listed.jobName,
+        state: 'running',
+        phase: listed.phase,
+        ...start,
+      }),
       startedAt: step.startedAt ?? now,
     };
   }
@@ -354,7 +414,12 @@ export function recoverStep(
     return {
       ...step,
       state: 'failed',
-      job: { jobName: failed.jobName, state: 'failed', message: failed.message },
+      job: {
+        ...exportFieldsOf(step.job),
+        jobName: failed.jobName,
+        state: 'failed',
+        message: failed.message,
+      },
       endedAt: now,
     };
   }
@@ -398,7 +463,11 @@ export function recoverStep(
   return {
     ...step,
     state: 'failed',
-    job: { state: 'failed', message: 'No job found after a restart.' },
+    job: {
+      ...exportFieldsOf(step.job),
+      state: 'failed',
+      message: 'No job found after a restart.',
+    },
     endedAt: now,
   };
 }

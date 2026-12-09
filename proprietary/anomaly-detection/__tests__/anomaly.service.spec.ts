@@ -7099,7 +7099,9 @@ describe('AnomalyService', () => {
               [source, 'conn-a', budget],
             ]);
             const lent = (discovery.getNodeConnection as jest.Mock).mock.calls.slice(shared);
-            expect(lent.map(([nodeId]) => nodeId)).toEqual(['a0000000']);
+            // Two reads are INFO of the source's slot export buffer: the baseline taken before
+            // the send and the follow's.
+            expect(lent.map(([nodeId]) => nodeId)).toEqual(['a0000000', 'a0000000', 'a0000000']);
           });
 
           it('dials the hot shard at the address the re-check read', async () => {
@@ -38141,6 +38143,131 @@ describe('AnomalyService', () => {
       ).toBe(35);
       expect(getSlots).toHaveBeenCalledWith('conn-a', 'b0000000');
       expect(service.slotCpuOf('conn-a', 'b0000000', [[100, 101]])).toBeNull();
+    });
+  });
+
+  describe('slot traffic of a moving range', () => {
+    const rate = (slot: number, bytesIn: number) => ({
+      slot,
+      cpuUsecPerSecond: 0,
+      networkBytesInPerSecond: bytesIn,
+      networkBytesOutPerSecond: 0,
+      keyCount: 1,
+    });
+    const measured = (ageMs: number, rates: ReturnType<typeof rate>[]) => {
+      (prometheusService as any).shardLoadStalenessMs = 60_000;
+      (service as any).shardLoad = {
+        getSlots: () => rates,
+        getLatest: () => ({ timestamp: Date.now() - ageMs, shards: [], settling: false }),
+      };
+      return service.slotBytesInOf('conn-a', 'b0000000', [[0, 1]]);
+    };
+
+    it('adds up the inbound bytes of a fresh sample, keeping an exact zero', () => {
+      expect(measured(0, [rate(0, 10), rate(1, 20), rate(2, 99)])).toBe(30);
+      expect(measured(0, [rate(0, 0), rate(1, 0)])).toBe(0);
+    });
+
+    it('says nothing for a stale sample', () => {
+      expect(measured(61_000, [rate(0, 10), rate(1, 20)])).toBeNull();
+    });
+
+    it('says nothing when one of the moving slots is not measured', () => {
+      expect(measured(0, [rate(0, 0)])).toBeNull();
+    });
+  });
+
+  describe('write stream of a source', () => {
+    const MIB = 1024 ** 2;
+    let clock: jest.SpyInstance;
+    let now: number;
+    let info: { offset: number; backlog: 0 | 1 };
+
+    beforeEach(() => {
+      now = 1_000_000;
+      info = { offset: 0, backlog: 1 };
+      clock = jest.spyOn(Date, 'now').mockImplementation(() => now);
+      (service as any).readShard = jest.fn(
+        async () =>
+          `# Replication\r\nmaster_repl_offset:${info.offset}\r\nrepl_backlog_active:${info.backlog}\r\n`,
+      );
+    });
+    afterEach(() => clock.mockRestore());
+
+    const read = (afterMs: number, offset: number) => {
+      now += afterMs;
+      info.offset = offset;
+      return service.readReplicationRate('conn-a', 'node-a');
+    };
+
+    const poll = async (afterMs: number, offset: number) => {
+      now += afterMs;
+      info.offset = offset;
+      (service as any).pollWriteStreams('conn-a');
+      await new Promise((resolve) => setImmediate(resolve));
+    };
+
+    it('is the offset growth once the polls cover 30 s', async () => {
+      await expect(read(0, 0)).resolves.toBeNull();
+      await poll(10_000, 100 * MIB);
+      await poll(10_000, 200 * MIB);
+      await expect(read(9_000, 290 * MIB)).resolves.toBeNull();
+      await expect(read(1_000, 300 * MIB)).resolves.toBeCloseTo(10 * MIB, 0);
+    });
+
+    it('follows writes that began 30 s ago as closely as the slot rates do', async () => {
+      await read(0, 0);
+      for (let i = 0; i < 21; i += 1) await poll(10_000, 0);
+      await poll(10_000, 40 * MIB);
+      await poll(10_000, 80 * MIB);
+
+      const rate = await read(10_000, 120 * MIB);
+
+      const slotRate = 4 * MIB * (1 - Math.exp(-1));
+      expect(rate).toBeGreaterThanOrEqual(slotRate);
+      expect(rate).toBeLessThan(1.01 * slotRate);
+    });
+
+    it('says nothing after a gap, rather than an average over it', async () => {
+      await read(0, 0);
+      await expect(read(240_000, 120 * MIB)).resolves.toBeNull();
+    });
+
+    it('says nothing for an offset that went back', async () => {
+      await read(0, 100);
+      await expect(read(30_000, 200)).resolves.not.toBeNull();
+      await expect(read(10_000, 50)).resolves.toBeNull();
+    });
+
+    it('says nothing when the newest read failed and the last one is old', async () => {
+      await read(0, 0);
+      await read(30_000, 100);
+      (service as any).readShard.mockRejectedValue(new Error('down'));
+      await expect(read(5_000, 200)).resolves.not.toBeNull();
+      await expect(read(6_000, 300)).resolves.toBeNull();
+    });
+
+    it('polls only nodes a check asked about, until 10 minutes after the last one', async () => {
+      const reads = (service as any).readShard as jest.Mock;
+      await poll(0, 0);
+      expect(reads).not.toHaveBeenCalled();
+
+      await read(0, 0);
+      await poll(5_000, 0);
+      expect(reads).toHaveBeenCalledTimes(1);
+      await poll(5_000, 0);
+      expect(reads).toHaveBeenCalledTimes(2);
+      await poll(10 * 60_000, 0);
+      expect(reads).toHaveBeenCalledTimes(2);
+    });
+
+    it('says nothing for a node with no backlog, whose offset stands still', async () => {
+      info.backlog = 0;
+      await read(0, 0);
+      await expect(read(30_000, 0)).resolves.toBeNull();
+      const reads = ((service as any).readShard as jest.Mock).mock.calls.length;
+      await poll(1_000, 0);
+      expect((service as any).readShard).toHaveBeenCalledTimes(reads);
     });
   });
 
