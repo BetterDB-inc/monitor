@@ -8,6 +8,7 @@ import {
   SpikeDetectorConfig,
   COUNTER_RATE_METRICS,
   DEFAULT_LEVEL_SHIFT_SAMPLES,
+  MetricSample,
 } from './types';
 
 export interface SpikeDetectorOptions {
@@ -22,6 +23,7 @@ interface LevelShift {
   count: number;
   sum: number;
   sumSquares: number;
+  rejected: Set<MetricSample>;
   baseline: number;
   alertValue: number;
 }
@@ -189,7 +191,7 @@ export class SpikeDetector {
     this.consecutiveCounts.delete(this.metricType); // Reset after alert
     const direction = zScore < 0 ? -1 : 1;
     if (this.levelShift?.direction !== direction) {
-      this.levelShift = { direction, count: 0, sum: 0, sumSquares: 0, baseline: mean, alertValue: currentValue };
+      this.levelShift = { direction, count: 0, sum: 0, sumSquares: 0, rejected: new Set(), baseline: mean, alertValue: currentValue };
     }
 
     const anomalyType = countsAsDrop && !byThreshold ? AnomalyType.DROP : AnomalyType.SPIKE;
@@ -221,7 +223,10 @@ export class SpikeDetector {
 
   private trackLevelShift(buffer: MetricBuffer, currentValue: number): void {
     if (this.pendingStep) {
-      if (this.movesBeyondLevel(this.pendingStep, currentValue)) return;
+      if (this.movesBeyondLevel(this.pendingStep, currentValue)) {
+        this.holdLatest(buffer, this.pendingStep);
+        return;
+      }
       this.cooldownWaived = false;
       this.consecutiveCounts.delete(this.metricType);
       this.levelShift = this.pendingStep;
@@ -243,6 +248,7 @@ export class SpikeDetector {
     }
     if (this.movesBeyondLevel(shift, currentValue)) {
       this.cooldownWaived = true;
+      this.holdLatest(buffer, shift);
       this.pendingStep = shift;
       this.levelShift = null;
       return;
@@ -251,10 +257,15 @@ export class SpikeDetector {
     shift.sum += currentValue;
     shift.sumSquares += currentValue * currentValue;
     if (shift.count >= this.config.levelShiftSamples) {
-      buffer.keepLatest(this.config.levelShiftSamples);
+      buffer.keepLatest(this.config.levelShiftSamples, shift.rejected);
       this.cooldownWaived = true;
       this.levelShift = null;
     }
+  }
+
+  private holdLatest(buffer: MetricBuffer, shift: LevelShift): void {
+    const latest = buffer.getSamples().at(-1);
+    if (latest) shift.rejected.add(latest);
   }
 
   private movesBeyondLevel(shift: LevelShift, currentValue: number): boolean {
