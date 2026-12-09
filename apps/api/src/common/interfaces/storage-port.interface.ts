@@ -211,6 +211,7 @@ export interface StoredAnomalyEvent {
   clusterWide?: boolean;
   affectedConnections?: number;
   scopeConnections?: number;
+  fleetJoinedLate?: boolean;
   resolved: boolean;
   resolvedAt?: number;
   durationMs?: number;

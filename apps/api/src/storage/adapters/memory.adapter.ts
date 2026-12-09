@@ -814,6 +814,7 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       clusterWide: existing.clusterWide ?? event.clusterWide,
       affectedConnections: existing.affectedConnections ?? event.affectedConnections,
       scopeConnections: existing.scopeConnections ?? event.scopeConnections,
+      fleetJoinedLate: existing.fleetJoinedLate ?? event.fleetJoinedLate,
       resolved: existing.resolved || event.resolved,
       resolvedAt: existing.resolvedAt ?? event.resolvedAt,
       durationMs: existing.durationMs ?? event.durationMs,

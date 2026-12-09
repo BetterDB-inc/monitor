@@ -1137,6 +1137,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       ['cluster_wide', 'INTEGER'],
       ['affected_connections', 'INTEGER'],
       ['scope_connections', 'INTEGER'],
+      ['fleet_joined_late', 'INTEGER'],
     ]) {
       if (!anomalyEventInfo.some((col) => col.name === column)) {
         this.db.exec(`ALTER TABLE anomaly_events ADD COLUMN ${column} ${type}`);
@@ -2358,6 +2359,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         cluster_wide INTEGER,
         affected_connections INTEGER,
         scope_connections INTEGER,
+        fleet_joined_late INTEGER,
         resolved INTEGER DEFAULT 0,
         resolved_at INTEGER,
         duration_ms INTEGER,
@@ -3307,10 +3309,10 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         id, timestamp, metric_type, anomaly_type, severity,
         value, baseline, std_dev, z_score, threshold,
         message, correlation_id, related_metrics, replica_addr, node_addr, node, dedupe_key, commands, event_sequence,
-        kind, retry_trigger, fleet_episode_id, cluster_wide, affected_connections, scope_connections,
+        kind, retry_trigger, fleet_episode_id, cluster_wide, affected_connections, scope_connections, fleet_joined_late,
         resolved, resolved_at, duration_ms,
         source_host, source_port, connection_id, scope_id, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         correlation_id = COALESCE(excluded.correlation_id, anomaly_events.correlation_id),
         related_metrics = COALESCE(excluded.related_metrics, anomaly_events.related_metrics),
@@ -3327,6 +3329,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         cluster_wide = COALESCE(anomaly_events.cluster_wide, excluded.cluster_wide),
         affected_connections = COALESCE(anomaly_events.affected_connections, excluded.affected_connections),
         scope_connections = COALESCE(anomaly_events.scope_connections, excluded.scope_connections),
+        fleet_joined_late = COALESCE(anomaly_events.fleet_joined_late, excluded.fleet_joined_late),
         resolved = MAX(anomaly_events.resolved, excluded.resolved),
         resolved_at = COALESCE(anomaly_events.resolved_at, excluded.resolved_at),
         duration_ms = COALESCE(anomaly_events.duration_ms, excluded.duration_ms)
@@ -3358,6 +3361,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       event.clusterWide === undefined ? null : event.clusterWide ? 1 : 0,
       event.affectedConnections ?? null,
       event.scopeConnections ?? null,
+      event.fleetJoinedLate === undefined ? null : event.fleetJoinedLate ? 1 : 0,
       event.resolved ? 1 : 0,
       event.resolvedAt || null,
       event.durationMs || null,
@@ -3377,10 +3381,10 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         id, timestamp, metric_type, anomaly_type, severity,
         value, baseline, std_dev, z_score, threshold,
         message, correlation_id, related_metrics, replica_addr, node_addr, node, dedupe_key, commands, event_sequence,
-        kind, retry_trigger, fleet_episode_id, cluster_wide, affected_connections, scope_connections,
+        kind, retry_trigger, fleet_episode_id, cluster_wide, affected_connections, scope_connections, fleet_joined_late,
         resolved, resolved_at, duration_ms,
         source_host, source_port, connection_id, scope_id, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         correlation_id = COALESCE(excluded.correlation_id, anomaly_events.correlation_id),
         related_metrics = COALESCE(excluded.related_metrics, anomaly_events.related_metrics),
@@ -3397,6 +3401,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         cluster_wide = COALESCE(anomaly_events.cluster_wide, excluded.cluster_wide),
         affected_connections = COALESCE(anomaly_events.affected_connections, excluded.affected_connections),
         scope_connections = COALESCE(anomaly_events.scope_connections, excluded.scope_connections),
+        fleet_joined_late = COALESCE(anomaly_events.fleet_joined_late, excluded.fleet_joined_late),
         resolved = MAX(anomaly_events.resolved, excluded.resolved),
         resolved_at = COALESCE(anomaly_events.resolved_at, excluded.resolved_at),
         duration_ms = COALESCE(anomaly_events.duration_ms, excluded.duration_ms)
@@ -3430,6 +3435,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
           event.clusterWide === undefined ? null : event.clusterWide ? 1 : 0,
           event.affectedConnections ?? null,
           event.scopeConnections ?? null,
+          event.fleetJoinedLate === undefined ? null : event.fleetJoinedLate ? 1 : 0,
           event.resolved ? 1 : 0,
           event.resolvedAt || null,
           event.durationMs || null,

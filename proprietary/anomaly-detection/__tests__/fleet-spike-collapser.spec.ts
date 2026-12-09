@@ -147,6 +147,14 @@ describe('FleetSpikeCollapser', () => {
       ['c3', false, undefined],
     ]);
     expect(emitted.every((e) => e.anomaly.fleetEpisodeId === leader.id)).toBe(true);
+    expect(emitted.every((e) => e.anomaly.fleetJoinedLate === true)).toBe(true);
+  });
+
+  it('members of the alert itself are not marked as joining late', () => {
+    const c = make();
+    nodes(5).forEach((id) => c.offer(spike(id)));
+    jest.advanceTimersByTime(WINDOW);
+    expect(emitted.some((e) => e.anomaly.fleetJoinedLate)).toBe(false);
   });
 
   it('escalation is not absorbed', () => {

@@ -36,7 +36,10 @@ async function seedEpisode(store: StoragePort): Promise<void> {
     'c0',
   );
   await store.saveAnomalyEvent(event('m1', { fleetEpisodeId: 'lead', connectionId: 'c1' }), 'c1');
-  await store.saveAnomalyEvent(event('m2', { fleetEpisodeId: 'lead', connectionId: 'c2' }), 'c2');
+  await store.saveAnomalyEvent(
+    event('m2', { fleetEpisodeId: 'lead', fleetJoinedLate: true, connectionId: 'c2' }),
+    'c2',
+  );
   await store.saveAnomalyEvent(event('solo', { connectionId: 'c3' }), 'c3');
 }
 
@@ -76,6 +79,8 @@ describe.each([
     expect(lead.scopeConnections).toBe(4);
     expect(lead.fleetEpisodeId).toBeUndefined();
     expect(rows.find((r) => r.id === 'm1')!.fleetEpisodeId).toBe('lead');
+    expect(rows.find((r) => r.id === 'm1')!.fleetJoinedLate).toBeUndefined();
+    expect(rows.find((r) => r.id === 'm2')!.fleetJoinedLate).toBe(true);
     expect(rows.find((r) => r.id === 'solo')!.clusterWide).toBeFalsy();
   });
 
@@ -98,7 +103,7 @@ describe('SqliteAdapter fleet episode columns on an old database', () => {
       await first.close();
       const db = new Database(dbPath);
       db.exec('DROP INDEX idx_anomaly_events_fleet_episode');
-      for (const col of ['fleet_episode_id', 'cluster_wide', 'affected_connections', 'scope_connections']) {
+      for (const col of ['fleet_episode_id', 'cluster_wide', 'affected_connections', 'scope_connections', 'fleet_joined_late']) {
         db.exec(`ALTER TABLE anomaly_events DROP COLUMN ${col}`);
       }
       db.close();

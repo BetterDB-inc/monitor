@@ -11051,6 +11051,7 @@ export class AnomalyService
       kind: anomaly.kind,
       ...(anomaly.retryTrigger ? { retryTrigger: anomaly.retryTrigger } : {}),
       ...(anomaly.fleetEpisodeId ? { fleetEpisodeId: anomaly.fleetEpisodeId } : {}),
+      ...(anomaly.fleetJoinedLate ? { fleetJoinedLate: true } : {}),
       ...(anomaly.clusterWide
         ? {
             clusterWide: true,
@@ -13848,6 +13849,7 @@ export class AnomalyService
       eventSequence: s.eventSequence,
       ...(isRetryTrigger(s.retryTrigger) ? { retryTrigger: s.retryTrigger } : {}),
       ...(s.fleetEpisodeId ? { fleetEpisodeId: s.fleetEpisodeId } : {}),
+      ...(s.fleetJoinedLate ? { fleetJoinedLate: true } : {}),
       ...(s.clusterWide
         ? { clusterWide: true, affectedConnections: s.affectedConnections, scopeConnections: s.scopeConnections }
         : {}),

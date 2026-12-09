@@ -467,11 +467,11 @@ async function insertPlacementAction(
 const ANOMALY_EVENT_COLUMNS = `id, timestamp, metric_type, anomaly_type, severity,
         value, baseline, std_dev, z_score, threshold,
         message, correlation_id, related_metrics, replica_addr, node_addr, node, dedupe_key, commands, event_sequence,
-        kind, retry_trigger, fleet_episode_id, cluster_wide, affected_connections, scope_connections,
+        kind, retry_trigger, fleet_episode_id, cluster_wide, affected_connections, scope_connections, fleet_joined_late,
         resolved, resolved_at, duration_ms,
         source_host, source_port, connection_id, scope_id`;
 
-const ANOMALY_EVENT_WIDTH = 32;
+const ANOMALY_EVENT_WIDTH = 33;
 
 const ANOMALY_EVENT_ON_CONFLICT = `ON CONFLICT (id) DO UPDATE SET
         correlation_id = COALESCE(EXCLUDED.correlation_id, anomaly_events.correlation_id),
@@ -489,6 +489,7 @@ const ANOMALY_EVENT_ON_CONFLICT = `ON CONFLICT (id) DO UPDATE SET
         cluster_wide = COALESCE(anomaly_events.cluster_wide, EXCLUDED.cluster_wide),
         affected_connections = COALESCE(anomaly_events.affected_connections, EXCLUDED.affected_connections),
         scope_connections = COALESCE(anomaly_events.scope_connections, EXCLUDED.scope_connections),
+        fleet_joined_late = COALESCE(anomaly_events.fleet_joined_late, EXCLUDED.fleet_joined_late),
         resolved = anomaly_events.resolved OR EXCLUDED.resolved,
         resolved_at = COALESCE(anomaly_events.resolved_at, EXCLUDED.resolved_at),
         duration_ms = COALESCE(anomaly_events.duration_ms, EXCLUDED.duration_ms)`;
@@ -532,6 +533,7 @@ function anomalyEventParams(event: StoredAnomalyEvent, connectionId: string): un
     event.clusterWide ?? null,
     event.affectedConnections ?? null,
     event.scopeConnections ?? null,
+    event.fleetJoinedLate ?? null,
     event.resolved,
     event.resolvedAt || null,
     event.durationMs || null,
@@ -2095,6 +2097,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       ALTER TABLE anomaly_events ADD COLUMN IF NOT EXISTS cluster_wide BOOLEAN;
       ALTER TABLE anomaly_events ADD COLUMN IF NOT EXISTS affected_connections INTEGER;
       ALTER TABLE anomaly_events ADD COLUMN IF NOT EXISTS scope_connections INTEGER;
+      ALTER TABLE anomaly_events ADD COLUMN IF NOT EXISTS fleet_joined_late BOOLEAN;
       CREATE INDEX IF NOT EXISTS idx_anomaly_events_fleet_episode ON anomaly_events(fleet_episode_id);
 
       CREATE INDEX IF NOT EXISTS idx_anomaly_events_timestamp ON anomaly_events(timestamp DESC);
@@ -3364,7 +3367,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         id, timestamp, metric_type, anomaly_type, severity,
         value, baseline, std_dev, z_score, threshold,
         message, correlation_id, related_metrics, replica_addr, node_addr, node, dedupe_key, commands, event_sequence,
-        kind, retry_trigger, fleet_episode_id, cluster_wide, affected_connections, scope_connections,
+        kind, retry_trigger, fleet_episode_id, cluster_wide, affected_connections, scope_connections, fleet_joined_late,
         resolved, resolved_at, duration_ms,
         source_host, source_port, connection_id, scope_id
       FROM anomaly_events
@@ -3611,7 +3614,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         id, timestamp, metric_type, anomaly_type, severity,
         value, baseline, std_dev, z_score, threshold,
         message, correlation_id, related_metrics, replica_addr, node_addr, node, dedupe_key, commands, event_sequence,
-        kind, retry_trigger, fleet_episode_id, cluster_wide, affected_connections, scope_connections,
+        kind, retry_trigger, fleet_episode_id, cluster_wide, affected_connections, scope_connections, fleet_joined_late,
         resolved, resolved_at, duration_ms,
         source_host, source_port, connection_id, scope_id
       FROM (

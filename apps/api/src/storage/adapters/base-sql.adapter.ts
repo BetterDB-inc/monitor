@@ -228,6 +228,7 @@ export class RowMappers {
       ...(row.cluster_wide == null ? {} : { clusterWide: this.dialect.fromBoolean(row.cluster_wide) }),
       ...(row.affected_connections == null ? {} : { affectedConnections: Number(row.affected_connections) }),
       ...(row.scope_connections == null ? {} : { scopeConnections: Number(row.scope_connections) }),
+      ...(row.fleet_joined_late == null ? {} : { fleetJoinedLate: this.dialect.fromBoolean(row.fleet_joined_late) }),
       commands: row.commands ? this.dialect.fromArray(row.commands) : undefined,
       eventSequence: row.event_sequence == null ? undefined : Number(row.event_sequence),
       resolved: this.dialect.fromBoolean(row.resolved),
