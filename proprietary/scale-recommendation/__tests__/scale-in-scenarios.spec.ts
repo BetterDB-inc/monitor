@@ -20,6 +20,10 @@ import {
 // minutes. Storage reads as SQLite, since in-memory storage keeps too few days for scale
 // in. The memory forecast is off: it plays no part in scale in, and its 7-day reads
 // would slow a 14-day run.
+//
+// The quiet days are seeded: every minute is collected into storage as a tick would,
+// but only the stretch a scenario is about, from an hour before the 14 days complete,
+// runs the full tick. Ticking all 20,000 minutes of every scenario took over 15 minutes.
 
 jest.setTimeout(120_000);
 
@@ -33,6 +37,8 @@ const quiet = (count: number): ModelCluster => ({
 });
 
 const FOURTEEN_DAYS = T0 + 14 * DAY;
+// Where full ticks start in a scenario whose first 14 days are quiet.
+const TICKED_FROM = FOURTEEN_DAYS - HOUR;
 
 async function scaleInHarness(model: ModelCluster, options: HarnessOptions = {}, on = true) {
   const h = await harness(model, { storageType: 'sqlite', ...options });
@@ -102,10 +108,12 @@ describe('scale in scenarios', () => {
   it('recommends one shard fewer after 14 quiet days, and not before', async () => {
     const h = await scaleInHarness(quiet(5));
     // The first of the 14 days has no data yet.
+    await h.seedUntil(FOURTEEN_DAYS - DAY - HOUR);
     await h.runUntil(FOURTEEN_DAYS - DAY);
     expect((await evaluationOf(h)).scaleIn?.blockers).toEqual(['history']);
     expect(await recordsOf(h, 'in')).toEqual([]);
 
+    await h.seedUntil(TICKED_FROM);
     await h.runUntil(FOURTEEN_DAYS);
     const evaluation = await evaluationOf(h);
     expect(evaluation.state).toBe('ok');
@@ -147,6 +155,10 @@ describe('scale in scenarios', () => {
       ...quiet(5),
       cpu: (_node, t) => (t > busyFrom && t <= busyFrom + HOUR ? 0.7 : 0.3),
     });
+    // The busy hour is ticked, so scale out sees it as it would.
+    await h.seedUntil(busyFrom - HOUR);
+    await h.runUntil(busyFrom + 2 * HOUR);
+    await h.seedUntil(TICKED_FROM);
     await h.runUntil(FOURTEEN_DAYS + HOUR);
     const scaleIn = (await evaluationOf(h)).scaleIn;
     // 70% at the busiest hour is over the 40% line, and over 5 shards spread over 4 it
@@ -160,6 +172,7 @@ describe('scale in scenarios', () => {
 
   it('recommends nothing on a cluster with an eviction policy, and says why', async () => {
     const h = await scaleInHarness({ ...quiet(5), policy: 'allkeys-lru' });
+    await h.seedUntil(TICKED_FROM);
     await h.runUntil(FOURTEEN_DAYS + HOUR);
     expect((await evaluationOf(h)).scaleIn?.blockers).toEqual(['eviction_policy']);
     expect(await recordsOf(h, 'in')).toEqual([]);
@@ -167,6 +180,7 @@ describe('scale in scenarios', () => {
 
   it('recommends nothing at the floor of 3 shards', async () => {
     const h = await scaleInHarness(quiet(3));
+    await h.seedUntil(TICKED_FROM);
     await h.runUntil(FOURTEEN_DAYS + HOUR);
     const scaleIn = (await evaluationOf(h)).scaleIn;
     expect(scaleIn?.floor).toBe(3);
@@ -179,6 +193,7 @@ describe('scale in scenarios', () => {
       { ...quiet(2), cpu: flat(0.2), memory: flat(0.2) },
       { host: 'clustercfg.orders.abc123.use1.cache.amazonaws.com' },
     );
+    await h.seedUntil(TICKED_FROM);
     await h.runUntil(FOURTEEN_DAYS);
     expect((await evaluationOf(h)).scaleIn).toMatchObject({
       floor: 1,
@@ -192,6 +207,10 @@ describe('scale in scenarios', () => {
       ...quiet(5),
       shards: (t) => (t <= T0 + 4 * DAY ? 4 : 5),
     });
+    // The increase is ticked, so it is recorded as a tick would.
+    await h.seedUntil(T0 + 4 * DAY - HOUR);
+    await h.runUntil(T0 + 4 * DAY + HOUR);
+    await h.seedUntil(TICKED_FROM);
     await h.runUntil(FOURTEEN_DAYS + HOUR);
     const scaleIn = (await evaluationOf(h)).scaleIn;
     expect(scaleIn?.blockers).toEqual(['recent_scale_out']);
@@ -206,6 +225,7 @@ describe('scale in scenarios', () => {
       memory: (node) => (node === 0 ? 0.4 : 0.2),
       maxmemory: (node) => (node === 0 ? 10_000_000_000 : 1_000_000_000),
     });
+    await h.seedUntil(TICKED_FROM);
     await h.runUntil(FOURTEEN_DAYS + HOUR);
     const scaleIn = (await evaluationOf(h)).scaleIn;
     expect(scaleIn?.blockers).toEqual(['memory_fit']);
@@ -221,6 +241,7 @@ describe('scale in scenarios', () => {
 
   it('recommends nothing with the setting off', async () => {
     const h = await scaleInHarness(quiet(5), {}, false);
+    await h.seedUntil(TICKED_FROM);
     await h.runUntil(FOURTEEN_DAYS + HOUR);
     expect((await evaluationOf(h)).scaleIn).toBeNull();
     expect(await h.storage.listScaleRecommendations({ clusterId: CLUSTER_ID })).toEqual([]);
@@ -238,6 +259,7 @@ describe('scale in scenarios', () => {
       cpu: (_node, t, count) => total(t) / count,
       memory: (_node, _t, count) => 1.2 / count,
     });
+    await h.seedUntil(TICKED_FROM);
     await h.runUntil(change);
     expect(await recordsOf(h, 'in', ['open'])).toHaveLength(1);
     await h.runUntil(change + 30 * MINUTE);
@@ -283,6 +305,7 @@ describe('scale in scenarios', () => {
       memory: (_node, _t, count) => total / count,
       down: (node, t) => node === 1 && t === due,
     });
+    await h.seedUntil(TICKED_FROM);
     await h.runUntil(due);
     const [waiting] = await recordsOf(h, 'in', ['acted_on']);
     expect(waiting.actedOn?.verdict).toBe('pending');
@@ -294,6 +317,7 @@ describe('scale in scenarios', () => {
   it('clears an open scale-in recommendation within about 20 minutes of a lasting rise, and does not open it again', async () => {
     const rise = FOURTEEN_DAYS + HOUR;
     const h = await scaleInHarness({ ...quiet(5), cpu: (_node, t) => (t > rise ? 0.68 : 0.3) });
+    await h.seedUntil(TICKED_FROM);
     await h.runUntil(rise);
     expect(await recordsOf(h, 'in', ['open'])).toHaveLength(1);
     // The last 60 minutes average over 40% after 16 minutes at 68%.
@@ -328,6 +352,7 @@ describe('scale in scenarios', () => {
     ],
   ])('keeps an open scale-in recommendation through %s', async (_name, cpu) => {
     const h = await scaleInHarness({ ...quiet(5), cpu });
+    await h.seedUntil(TICKED_FROM);
     await h.runUntil(FOURTEEN_DAYS + 3 * HOUR);
     expect(await recordsOf(h, 'in', ['open'])).toHaveLength(1);
     expect(h.webhooks.cleared).toEqual([]);
@@ -338,6 +363,7 @@ describe('scale in scenarios', () => {
       ...quiet(5),
       cpu: (_node, t) => (t > FOURTEEN_DAYS && t % HOUR < 2 * MINUTE ? 0.7 : 0.3),
     });
+    await h.seedUntil(TICKED_FROM);
     await h.runUntil(FOURTEEN_DAYS + 12 * HOUR);
     expect(await recordsOf(h, 'in', ['open'])).toHaveLength(1);
     expect(h.webhooks.cleared).toEqual([]);
@@ -351,6 +377,7 @@ describe('scale in scenarios', () => {
       ...quiet(5),
       cpu: (_node, t) => (t > burst - 12 * MINUTE && t <= burst + 12 * MINUTE ? 0.75 : 0.3),
     });
+    await h.seedUntil(TICKED_FROM);
     await h.runUntil(burst + 12 * MINUTE);
     const [cleared] = await recordsOf(h, 'in');
     expect(cleared).toMatchObject({ status: 'cleared', clearedReason: 'conditions_changed' });
@@ -375,6 +402,7 @@ describe('scale in scenarios', () => {
         return since > 0 && since <= 40 * MINUTE ? 0.55 : 0.3;
       },
     });
+    await h.seedUntil(TICKED_FROM);
     await h.runUntil(FOURTEEN_DAYS + 5 * DAY);
     const records = await recordsOf(h, 'in');
     expect(records).toHaveLength(1);
@@ -396,6 +424,7 @@ describe('scale in scenarios', () => {
       memory: (node, t) => (node === 0 && tight(t) ? 0.4 : 0.3),
       maxmemory: (node, t) => (node === 0 && tight(t) ? 10_000_000_000 : 1_000_000_000),
     });
+    await h.seedUntil(TICKED_FROM);
     await h.runUntil(until);
     const [cleared] = await recordsOf(h, 'in');
     expect(cleared).toMatchObject({ status: 'cleared', clearedBlockers: ['memory_fit'] });
@@ -421,6 +450,7 @@ describe('scale in scenarios', () => {
         cpu: (_node, t) => (t > hour + downUntil && t <= hour + HOUR ? 0.7 : 0.3),
         down: (node, t) => node === 0 && t > hour - 20 * MINUTE && t <= hour + downUntil,
       });
+      await h.seedUntil(TICKED_FROM);
       await h.runUntil(hour + 2 * HOUR);
       expect(await recordsOf(h, 'in', ['open'])).toHaveLength(clears ? 0 : 1);
       expect(h.webhooks.cleared).toHaveLength(clears ? 1 : 0);
@@ -436,6 +466,7 @@ describe('scale in scenarios', () => {
         node === 0 ? (t > FOURTEEN_DAYS && Math.floor(t / MINUTE) % 2 === 0 ? 0.19 : 0.18) : 0.3,
       maxmemory: (node) => (node === 0 ? 10 * GB : GB),
     });
+    await h.seedUntil(TICKED_FROM);
     await h.runUntil(FOURTEEN_DAYS + 2 * HOUR);
     expect(await h.storage.listScaleRecommendations({ clusterId: CLUSTER_ID })).toHaveLength(1);
     expect(h.webhooks.cleared.map((event) => event.reason)).toEqual(['conditions_changed']);
@@ -450,6 +481,7 @@ describe('scale in scenarios', () => {
       memory: (node, t) => (node === 0 && t > grow ? 0.4 : 0.3),
       maxmemory: (node, t) => (node === 0 && t > grow ? 10_000_000_000 : 1_000_000_000),
     });
+    await h.seedUntil(TICKED_FROM);
     await h.runUntil(grow);
     expect(await recordsOf(h, 'in', ['open'])).toHaveLength(1);
     await h.runUntil(grow + 2 * MINUTE);
@@ -463,6 +495,7 @@ describe('scale in scenarios', () => {
       ...quiet(5),
       policy: (t) => (t > change ? 'allkeys-lru' : 'noeviction'),
     });
+    await h.seedUntil(TICKED_FROM);
     await h.runUntil(change);
     expect(await recordsOf(h, 'in', ['open'])).toHaveLength(1);
     await h.runUntil(change + 2 * MINUTE);
@@ -473,6 +506,7 @@ describe('scale in scenarios', () => {
   it('clears a snoozed scale-in recommendation when the load rises, without a webhook', async () => {
     const rise = FOURTEEN_DAYS + HOUR;
     const h = await scaleInHarness({ ...quiet(5), cpu: (_node, t) => (t > rise ? 0.68 : 0.3) });
+    await h.seedUntil(TICKED_FROM);
     await h.runUntil(rise);
     await h.service.snooze(CLUSTER_ID, 7, null, null);
     await h.runUntil(rise + 20 * MINUTE);
@@ -497,6 +531,7 @@ describe('scale in scenarios', () => {
 
   it('does not open again from a minute read before another monitor cleared it for safety', async () => {
     const h = await scaleInHarness(quiet(5));
+    await h.seedUntil(TICKED_FROM);
     await h.runUntil(FOURTEEN_DAYS + HOUR);
     const save = h.storage.saveScaleEvaluation.bind(h.storage);
     let once = true;

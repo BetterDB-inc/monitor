@@ -169,6 +169,10 @@ export interface Harness {
   now: () => number;
   // Runs every monitor's tick once a minute, at once, up to and including `until`.
   runUntil: (until: number) => Promise<void>;
+  // Collects every minute up to and including `until` without evaluating it: the same
+  // reader, collector and sample writes as a tick, but no evaluation, lifetime or
+  // webhook. For quiet stretches only, where a tick would change nothing but the samples.
+  seedUntil: (until: number) => Promise<void>;
   // A second monitor on the same storage; its webhooks land in the same lists.
   addMonitor: () => ScaleRecommendationService;
   shardLoad: {
@@ -176,6 +180,12 @@ export interface Harness {
     reportsUsage: () => boolean | null;
     getSlots: (clusterId: string, nodeId: string) => SlotLoadRate[];
   };
+}
+
+// The service's own per-minute collection, which seedUntil runs without the evaluation.
+interface CollectingService {
+  observeShardLoad(clusterId: string, now: number): unknown;
+  collect(clusterId: string, now: number, observation: unknown): Promise<void>;
 }
 
 export interface HarnessOptions {
@@ -322,6 +332,30 @@ export async function harness(model: ModelCluster, options: HarnessOptions = {})
       while (clock + MINUTE <= until) {
         clock += MINUTE;
         await Promise.all(services.map((each) => each.tick(clock)));
+      }
+    },
+    seedUntil: async (until: number) => {
+      // A tick reacts to a shard count change, and a turned-off monitor collects nothing,
+      // so a stretch with either has to be ticked through instead.
+      if (!(await service.getSettings(CLUSTER_ID)).enabled) {
+        throw new Error('seedUntil: scaling recommendations are off, so a tick would not collect');
+      }
+      const shardsBefore = model.shards(clock);
+      while (clock + MINUTE <= until) {
+        clock += MINUTE;
+        if (model.shards(clock) !== shardsBefore) {
+          throw new Error(
+            `seedUntil: the shard count changes at T0 + ${(clock - T0) / MINUTE} minutes; tick through it`,
+          );
+        }
+        for (const each of services) {
+          const collecting = each as unknown as CollectingService;
+          await collecting.collect(
+            CLUSTER_ID,
+            clock,
+            collecting.observeShardLoad(CLUSTER_ID, clock),
+          );
+        }
       }
     },
     addMonitor: () => {
