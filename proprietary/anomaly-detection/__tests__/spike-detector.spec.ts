@@ -912,6 +912,16 @@ describe('SpikeDetector', () => {
       expect(fired.some((i) => i >= 400)).toBe(true);
     });
 
+    it.each([335, 345])('fires on a larger move that starts at %i, inside the first cooldown', (start) => {
+      const fired = fireIndexes([
+        ...idle,
+        ...ramp.slice(0, start - 300),
+        ...Array.from({ length: 120 }, () => 3000),
+      ]);
+      expect(fired[0]).toBe(302);
+      expect(fired.some((i) => i >= start)).toBe(true);
+    });
+
     it("levelShiftSamples 0 keeps today's behaviour", () => {
       expect(fireIndexes([...idle, ...ramp], { levelShiftSamples: 0 })).toEqual([302, 364]);
     });

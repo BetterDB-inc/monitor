@@ -209,6 +209,7 @@ export class SpikeDetector {
     shift.count++;
     if (shift.count >= this.config.levelShiftSamples) {
       buffer.keepLatest(this.config.levelShiftSamples);
+      this.lastAlertTime.delete(this.metricType);
       this.levelShift = null;
     }
   }

@@ -1516,8 +1516,9 @@ export class AnomalyService
         registeredInScope: (scope) => this.connectionsInScope(scope).length,
         polledInScope: (scope, since) =>
           this.connectionsInScope(scope).filter((id) => (this.lastPolledAt.get(id) ?? 0) >= since).length,
+        pollIntervalMs: () => this.getIntervalMs(),
         floorOf: (metric) => this.resolveSpikeConfig(metric).minAbsoluteChange ?? 0,
-        emit: (anomaly, notify) => this.emitSpikeAnomaly(anomaly, notify),
+        emit: (anomaly, notify, audience) => this.emitSpikeAnomaly(anomaly, notify, audience),
       },
     );
 
@@ -11435,8 +11436,9 @@ export class AnomalyService
     await this.spikeSaves.get(anomaly);
   }
 
-  private emitSpikeAnomaly(anomaly: AnomalyEvent, notify: boolean): void {
+  private emitSpikeAnomaly(anomaly: AnomalyEvent, notify: boolean, audience: string[] = []): void {
     if (!notify) this.anomalySaveHooks.set(anomaly, () => undefined);
+    if (audience.length > 0) this.clusterAlertAudiences.set(anomaly, audience);
     const save = this.addAnomaly(anomaly, this.spikeContexts.get(anomaly)).catch((err) => {
       this.logger.error(`Failed to save spike anomaly ${anomaly.id}`, err);
     });
