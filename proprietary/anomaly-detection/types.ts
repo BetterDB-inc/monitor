@@ -288,6 +288,10 @@ export interface AnomalyEvent {
   resolvedAt?: number;
   connectionId?: string;
   scopeId?: string;
+  fleetEpisodeId?: string;
+  clusterWide?: boolean;
+  affectedConnections?: number;
+  scopeConnections?: number;
   /**
    * Set only by synthetic-event constructors (e.g.
    * createControlPlaneSaturationEvent) to mark an event that represents a
