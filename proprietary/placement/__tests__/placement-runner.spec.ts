@@ -7997,16 +7997,48 @@ describe('PlacementRunner', () => {
       expect(steps[0].job?.exportOverrun).toBeUndefined();
     });
 
-    it('classifies at once on a counter rise when only the limit cannot be read', async () => {
+    it('reads the limit again on a counter rise, keeping the first counter sample', async () => {
+      const limit = port.readExportLimit!;
       port.readExportLimit = jest.fn(async () => null);
       state = { bufferBytes: 100, disconnections: 5 };
       port.report = lost();
       now += 5_000;
       await one.followRuns('seed-a');
+      expect((await stored()).action.state).toBe('running');
+      expect((await stored()).steps[0].job).toMatchObject({ exportDisconnectsAfter: 5 });
+
+      // An unrelated disconnect after the first sample is not used.
+      port.readExportLimit = limit;
+      state = { bufferBytes: 100, disconnections: 9 };
+      now += 5_000;
+      await one.followRuns('seed-a');
 
       const { action, steps } = await stored();
       expect(action.state).toBe('failed');
-      expect(steps[0].job?.exportOverrun).toMatchObject({ evidence: 'counter', hardBytes: null });
+      expect(steps[0].job).toMatchObject({ exportDisconnectsAfter: 5 });
+      // A 100-byte peak does not back the rise against a limit that was read.
+      expect(steps[0].job?.exportOverrun?.evidence).toBe('unconfirmed');
+      expect(steps[0].job?.exportOverrun?.hardBytes).not.toBeNull();
+    });
+
+    it('leaves a counter rise unconfirmed when the limit stays unreadable for the retry window', async () => {
+      port.readExportLimit = jest.fn(async () => null);
+      state = { bufferBytes: 100, disconnections: 5 };
+      port.report = lost();
+      now += 5_000;
+      await one.followRuns('seed-a');
+      expect((await stored()).action.state).toBe('running');
+
+      now += 2 * 60_000;
+      await one.followRuns('seed-a');
+
+      const { action, steps } = await stored();
+      expect(action.state).toBe('failed');
+      expect(steps[0].job?.exportOverrun).toMatchObject({
+        evidence: 'unconfirmed',
+        hardBytes: null,
+      });
+      expect(action.message).toContain('client-output-buffer-limit could not be read');
     });
 
     it('refuses a run whose first step the gate holds as export_buffer, before storing or sending anything', async () => {

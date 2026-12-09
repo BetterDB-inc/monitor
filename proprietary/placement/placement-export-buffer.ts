@@ -336,9 +336,18 @@ export function exportBufferBlockers(
       ? `Those slots take writes faster than this cluster's snapshot rate (${sizeText(rate.bytesPerSecond)}/s), so no limit or smaller step would let the move finish: it can run once the writes to these slots drop below that rate.`
       : `Raise the replica class limit (hard and soft) to at least ${sizeText(forecast.neededBytes)}, or move fewer slots.`;
     const detail = `Moving ${move.slots} slots off ${sourceAddr} copies about ${sizeText(move.bytes)} in a snapshot of about ${durationText(forecast.snapshotSeconds)}${rateNote}, while those slots take ${sizeText(forecast.writeBytesPerSecond)}/s of writes. Valkey holds those writes in the slot export buffer until the snapshot ends, so ${reach}, past the ${limitName} of client-output-buffer-limit replica (${sizeText(limitBytes)}), and Valkey would close the link and fail the move. ${advice}${streamNote}`;
-    (measured ? blockers : warnings).push(
-      row(measured ? 'export_buffer' : 'export_buffer_estimate', detail),
-    );
+    if (measured) blockers.push(row('export_buffer', detail));
+    // The snapshot rate is measured and only the write stream is missing: Auto waits for it (the
+    // gate holds this kind for Auto only), so a step that would fail is not launched before the
+    // stream has 30 s of reads. Approve and run keep it as a warning.
+    else if (rate.measured) {
+      warnings.push(
+        row(
+          'export_buffer_warming',
+          `${detail} Auto waits until the write stream has been read for 30 s.`,
+        ),
+      );
+    } else warnings.push(row('export_buffer_estimate', detail));
   }
   return { blockers, warnings };
 }
@@ -427,8 +436,9 @@ export function timedSnapshot(
 /**
  * Whether a lost link was an export buffer overrun. The counter evidence covers only the window from
  * before the send to the first read after the failure. `counter` is a rise in it with the buffer at
- * a quarter of the hard limit or over the soft limit, or never read. `unconfirmed` is a rise the
- * sampled buffer does not back: the counter counts every client class and the buffer is read every
+ * a quarter of the hard limit or over the soft limit, or never read, against a limit that was read.
+ * `unconfirmed` is a rise the sampled buffer does not back, or one with no limit to compare it to:
+ * the counter counts every client class and the buffer is read every
  * 5 s. `peak` is for a window that cannot be compared. Only `counter` and `peak` hold the source.
  */
 export function classifyExportFailure(input: {
@@ -452,7 +462,9 @@ export function classifyExportFailure(input: {
     // limit that was never read cannot refute it.
     const nearHard = !!hardBytes && (peakBytes ?? 0) >= PLACEMENT_EXPORT_COUNTER_SHARE * hardBytes;
     const overSoft = !!limits.softBytes && (peakBytes ?? 0) >= limits.softBytes;
-    const tied = peakBytes === null || input.limit === null || nearHard || overSoft;
+    // Without the limit the peak cannot be compared with anything, and a hold recorded without
+    // limits could never be lifted by raising them, so such a rise stays unconfirmed.
+    const tied = input.limit !== null && (peakBytes === null || nearHard || overSoft);
     // A 5 s sample can miss the peak, so a rise the buffer does not back is said, and holds nothing.
     return { evidence: tied ? 'counter' : 'unconfirmed', ...limits, peakBytes };
   }
@@ -466,6 +478,9 @@ export function overrunSentence(
   addr: string,
   overrun: NonNullable<PlacementStepJob['exportOverrun']>,
 ): string {
+  if (overrun.evidence === 'unconfirmed' && overrun.hardBytes === null && !overrun.softBytes) {
+    return `client_output_buffer_limit_disconnections rose on ${addr} during the step, but client-output-buffer-limit could not be read, so the close can't be tied to this move (the counter counts every client class).`;
+  }
   if (overrun.evidence === 'unconfirmed') {
     return `client_output_buffer_limit_disconnections rose on ${addr} during the step, but its export buffer was seen to reach only ${sizeText(overrun.peakBytes ?? 0)}, so the close can't be tied to this move (the counter counts every client class, and the buffer is sampled every 5 s).`;
   }

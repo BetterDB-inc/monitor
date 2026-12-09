@@ -301,6 +301,7 @@ export type PlacementBlockerKind =
   | 'budget'
   | 'export_buffer'
   | 'export_buffer_estimate'
+  | 'export_buffer_warming'
   | 'paused'
   | 'mode'
   | 'unsupported'

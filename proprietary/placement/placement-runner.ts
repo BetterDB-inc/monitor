@@ -2149,7 +2149,11 @@ export class PlacementRunner implements SlotMoveFollower {
    * read once, on the first try: a later rise could be any client's. Returns false when the limit
    * could not decide it or a write failed, so the caller can try again before the action ends.
    */
-  private async classifyFailed(entry: Entry, step: PlacementStep): Promise<boolean> {
+  private async classifyFailed(
+    entry: Entry,
+    step: PlacementStep,
+    final = false,
+  ): Promise<boolean> {
     const job = step.job;
     const readState = this.port.readExportState?.bind(this.port);
     if (!readState || !job || job.exportChecked || job.exportOverrun !== undefined) return true;
@@ -2180,6 +2184,10 @@ export class PlacementRunner implements SlotMoveFollower {
         marked.exportDisconnectsBefore !== undefined && disconnectsAfter !== null;
       // With neither a counter nor a limit nothing can be concluded yet.
       if (!counterComparable && limit === null) return false;
+      // A counter rise needs the limit to be tied to this move. The first counter sample is kept
+      // above; only the limit is read again, until the retry window ends. Then it stays unconfirmed.
+      const rose = counterComparable && disconnectsAfter > marked.exportDisconnectsBefore!;
+      if (rose && limit === null && !final) return false;
       const overrun = classifyExportFailure({
         disconnectsBefore: marked.exportDisconnectsBefore,
         disconnectsAfter,
@@ -2213,9 +2221,10 @@ export class PlacementRunner implements SlotMoveFollower {
       if (step.state !== 'failed') continue;
       const current = this.entryOf(action.connectionId, action.id);
       const latest = current.steps.find((each) => each.index === step.index) ?? step;
-      if (await this.classifyFailed(current, latest)) continue;
       const age = this.now() - (latest.endedAt ?? this.now());
-      if (age < EXPORT_CLASSIFY_RETRY_MS) return 'retry';
+      const final = age >= EXPORT_CLASSIFY_RETRY_MS;
+      if (await this.classifyFailed(current, latest, final)) continue;
+      if (!final) return 'retry';
     }
     return this.entryOf(action.connectionId, action.id);
   }

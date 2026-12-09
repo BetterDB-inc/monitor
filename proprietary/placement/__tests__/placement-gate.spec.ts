@@ -804,6 +804,19 @@ describe('export buffer', () => {
     },
   );
 
+  it('holds Auto, and only warns Approve, while the write stream is not measured yet', () => {
+    const warming = facts((f) => {
+      f.exportBuffer = { ...exportFacts(true), sourceWriteBytesPerSecond: null };
+    });
+    const auto = gate(warming, 'auto');
+    expect(auto.allowed).toBe(false);
+    expect(kindsOf(auto)).toEqual(['export_buffer_warming:source:s1']);
+    const approve = gate(warming, 'approve');
+    expect(approve.allowed).toBe(true);
+    expect(approve.warnings.map((each) => each.kind)).toEqual(['export_buffer_warming']);
+    expect(gate(warming, 'rollback').allowed).toBe(true);
+  });
+
   it('changes nothing when no export facts are given', () => {
     const without = gate(facts());
     expect(without.allowed).toBe(true);

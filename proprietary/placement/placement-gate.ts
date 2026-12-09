@@ -164,7 +164,14 @@ const ROLLBACK_KINDS = new Set<PlacementBlockerKind>([
   'unknown',
 ]);
 
-const AUTO_ONLY = new Set<PlacementBlockerKind>(['coverage', 'outside_window', 'quarantined']);
+// export_buffer_warming: a forecast on a measured snapshot rate breaches, but the source's write
+// stream is not measured yet. Auto waits for it; an admin may still approve.
+const AUTO_ONLY = new Set<PlacementBlockerKind>([
+  'coverage',
+  'outside_window',
+  'quarantined',
+  'export_buffer_warming',
+]);
 
 const WARNING_ONLY = new Set<PlacementBlockerKind>(['incident_history', 'export_buffer_estimate']);
 

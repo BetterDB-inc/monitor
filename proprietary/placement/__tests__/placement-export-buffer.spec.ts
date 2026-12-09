@@ -246,8 +246,11 @@ describe('exportBufferBlockers', () => {
     );
 
     expect(blockers).toEqual([]);
-    expect(warnings[0].kind).toBe('export_buffer_estimate');
+    expect(warnings[0].kind).toBe('export_buffer_warming');
     expect(warnings[0].detail).toContain('The write stream of a:7000 is not measured yet');
+    expect(warnings[0].detail).toContain(
+      'Auto waits until the write stream has been read for 30 s.',
+    );
   });
 
   it.each([
@@ -633,7 +636,18 @@ describe('classifyExportFailure', () => {
         peakBytes: undefined,
         limit: null,
       }),
-    ).toMatchObject({ evidence: 'counter', hardBytes: null });
+    ).toMatchObject({ evidence: 'unconfirmed', hardBytes: null });
+  });
+
+  it('leaves a counter rise unconfirmed when the limit could not be read, whatever the peak', () => {
+    expect(
+      classifyExportFailure({
+        disconnectsBefore: 4,
+        disconnectsAfter: 5,
+        peakBytes: 1 * MIB,
+        limit: null,
+      }),
+    ).toMatchObject({ evidence: 'unconfirmed', hardBytes: null, peakBytes: 1 * MIB });
   });
 
   it('uses the peak when the counter before was never read', () => {
