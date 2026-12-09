@@ -132,6 +132,23 @@ describe('FleetSpikeCollapser', () => {
     expect(emitted[0].anomaly.fleetEpisodeId).toBe(leader.id);
   });
 
+  it('a node outside the alert notifies its own webhooks once during the hold', () => {
+    const c = make();
+    nodes(5).forEach((id) => c.offer(spike(id)));
+    jest.advanceTimersByTime(WINDOW);
+    const leader = emitted.find((e) => e.notify)!.anomaly;
+    emitted = [];
+    c.offer(spike('c5', { value: 300 }));
+    c.offer(spike('c5', { value: 300 }));
+    c.offer(spike('c3'));
+    expect(emitted.map((e) => [e.anomaly.connectionId, e.notify, e.audience])).toEqual([
+      ['c5', false, ['c5']],
+      ['c5', false, undefined],
+      ['c3', false, undefined],
+    ]);
+    expect(emitted.every((e) => e.anomaly.fleetEpisodeId === leader.id)).toBe(true);
+  });
+
   it('escalation is not absorbed', () => {
     const c = make();
     nodes(5).forEach((id) => c.offer(spike(id)));

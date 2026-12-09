@@ -50,6 +50,7 @@ function spike(connectionId: string): AnomalyEvent {
 describe('AnomalyService: cluster-wide spike collapse', () => {
   let service: AnomalyService;
   let dispatch: jest.Mock;
+  let dispatchScoped: jest.Mock;
   let saveAnomalyEvent: jest.Mock;
   let env: Record<string, string>;
   let ids: string[];
@@ -85,6 +86,7 @@ describe('AnomalyService: cluster-wide spike collapse', () => {
     };
     saveAnomalyEvent = jest.fn().mockResolvedValue(undefined);
     dispatch = jest.fn().mockResolvedValue(undefined);
+    dispatchScoped = jest.fn().mockResolvedValue(undefined);
     const module = await Test.createTestingModule({
       providers: [
         AnomalyService,
@@ -128,7 +130,11 @@ describe('AnomalyService: cluster-wide spike collapse', () => {
         },
         {
           provide: ANOMALY_WEBHOOK_SINK,
-          useValue: { dispatchAnomalyWebhook: dispatch, dispatchSequenceWebhook: jest.fn() },
+          useValue: {
+            dispatchAnomalyWebhook: dispatch,
+            dispatchScopedAnomalyWebhook: dispatchScoped,
+            dispatchSequenceWebhook: jest.fn(),
+          },
         },
       ],
     }).compile();
@@ -233,6 +239,21 @@ describe('AnomalyService: cluster-wide spike collapse', () => {
     expect(dispatch).toHaveBeenCalledTimes(1);
     const [alert, audience] = dispatch.mock.calls[0];
     expect([alert.connectionId, ...audience].sort()).toEqual(['n1', 'n2', 'n3']);
+  });
+
+  it('a node outside the alert gets its own scoped webhook during the hold', async () => {
+    await build(NODES);
+    markPolled(['n0', 'n1', 'n2', 'n3', 'n4', 'n5']);
+    ['n1', 'n2', 'n3'].forEach((id) => void offer(id));
+    await jest.advanceTimersByTimeAsync(10_000);
+    await settle();
+    await offer('n4');
+    await settle();
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(dispatchScoped).toHaveBeenCalledTimes(1);
+    const [finding, audience] = dispatchScoped.mock.calls[0];
+    expect(finding.connectionId).toBe('n4');
+    expect(audience).toEqual(['n4']);
   });
 
   it('a node that stopped polling is not counted', async () => {

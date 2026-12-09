@@ -26,6 +26,7 @@ interface Episode {
 
 interface Hold {
   leaderId: string;
+  notified: Set<string>;
   severityRank: number;
   extremeValue: number;
   until: number;
@@ -55,7 +56,13 @@ export class FleetSpikeCollapser {
     const hold = this.activeHold(key);
     if (hold && !this.escalates(anomaly, hold)) {
       anomaly.fleetEpisodeId = hold.leaderId;
-      this.deps.emit(anomaly, false);
+      const connectionId = anomaly.connectionId;
+      if (connectionId === undefined || hold.notified.has(connectionId)) {
+        this.deps.emit(anomaly, false);
+        return;
+      }
+      hold.notified.add(connectionId);
+      this.deps.emit(anomaly, false, [connectionId]);
       return;
     }
     const open = this.episodes.get(key);
@@ -133,6 +140,7 @@ export class FleetSpikeCollapser {
       });
     this.holds.set(key, {
       leaderId: leader.id,
+      notified: new Set([leader.connectionId, ...audience].filter((id): id is string => id !== undefined)),
       severityRank: SEVERITY_RANK[leader.severity],
       extremeValue: (leader.anomalyType === AnomalyType.DROP ? Math.min : Math.max)(
         ...episode.findings.map((finding) => finding.value),

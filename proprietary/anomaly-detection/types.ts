@@ -473,6 +473,8 @@ export interface AnomalyWebhookSink {
    * one connection raises for all of them. Their scoped webhooks receive it too.
    */
   dispatchAnomalyWebhook(anomaly: StoredAnomalyEvent, alsoScopedTo?: readonly string[]): Promise<void>;
+  /** Sends the alert only to the webhooks scoped to these connections. */
+  dispatchScopedAnomalyWebhook(anomaly: StoredAnomalyEvent, connectionIds: readonly string[]): Promise<void>;
   dispatchSequenceWebhook(group: CorrelatedAnomalyGroup): Promise<void>;
 }
 
