@@ -162,7 +162,8 @@ export class SpikeDetector {
     // Create anomaly event
     this.lastAlertTime.set(this.metricType, timestamp);
     this.consecutiveCounts.delete(this.metricType); // Reset after alert
-    this.levelShift = { direction: zScore < 0 ? -1 : 1, count: 0 };
+    const direction = zScore < 0 ? -1 : 1;
+    if (this.levelShift?.direction !== direction) this.levelShift = { direction, count: 0 };
 
     const anomalyType = countsAsDrop && !byThreshold ? AnomalyType.DROP : AnomalyType.SPIKE;
     const message = this.generateMessage(

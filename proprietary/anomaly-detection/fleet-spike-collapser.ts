@@ -52,15 +52,15 @@ export class FleetSpikeCollapser {
       return;
     }
     const key = `${scope}\u0000${anomaly.metricType}\u0000${anomaly.anomalyType}`;
-    const open = this.episodes.get(key);
-    if (open) {
-      open.findings.push(anomaly);
-      return;
-    }
     const hold = this.activeHold(key);
     if (hold && !this.escalates(anomaly, hold)) {
       anomaly.fleetEpisodeId = hold.leaderId;
       this.deps.emit(anomaly, false);
+      return;
+    }
+    const open = this.episodes.get(key);
+    if (open) {
+      open.findings.push(anomaly);
       return;
     }
     const timer = setTimeout(() => this.close(key), this.options.windowMs);
@@ -72,8 +72,7 @@ export class FleetSpikeCollapser {
     this.closed = true;
     for (const [key, episode] of [...this.episodes]) {
       clearTimeout(episode.timer);
-      this.episodes.delete(key);
-      episode.findings.forEach((finding) => this.deps.emit(finding, true));
+      this.close(key);
     }
   }
 

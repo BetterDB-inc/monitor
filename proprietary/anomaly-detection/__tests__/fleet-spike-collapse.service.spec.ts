@@ -205,6 +205,16 @@ describe('AnomalyService: cluster-wide spike collapse', () => {
     expect(dispatch).toHaveBeenCalledTimes(3);
   });
 
+  it('shutdown sends one alert for a cluster-wide episode', async () => {
+    await build(NODES);
+    markPolled(['n0', 'n1', 'n2', 'n3', 'n4', 'n5']);
+    ['n1', 'n2', 'n3'].forEach((id) => void offer(id));
+    await settle();
+    await service.onModuleDestroy();
+    expect(saveAnomalyEvent).toHaveBeenCalledTimes(3);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+  });
+
   it('a finding raised while shutting down is still saved', async () => {
     await build(NODES);
     markPolled(NODES);

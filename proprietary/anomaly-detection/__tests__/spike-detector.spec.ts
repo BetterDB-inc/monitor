@@ -888,13 +888,13 @@ describe('SpikeDetector', () => {
   });
 
   describe('level shift re-baseline', () => {
-    function fireIndexes(values: number[], config: Record<string, number> = {}): number[] {
+    function fireIndexes(values: number[], config: Record<string, number> = {}, pollMs = 1000): number[] {
       const buffer = new MetricBuffer(MetricType.OPS_PER_SEC);
       const detector = new SpikeDetector(MetricType.OPS_PER_SEC, config);
       const fired: number[] = [];
       values.forEach((value, i) => {
-        buffer.addSample(value, i * 1000);
-        if (detector.detect(buffer, value, i * 1000)) fired.push(i);
+        buffer.addSample(value, i * pollMs);
+        if (detector.detect(buffer, value, i * pollMs)) fired.push(i);
       });
       return fired;
     }
@@ -920,6 +920,21 @@ describe('SpikeDetector', () => {
       ]);
       expect(fired[0]).toBe(302);
       expect(fired.some((i) => i >= start)).toBe(true);
+    });
+
+    describe('when the cooldown ends before levelShiftSamples polls', () => {
+      const shift = [...idle, ...Array.from({ length: 120 }, () => 340)];
+
+      it.each([
+        ['a 3 s poll', {}, 3000],
+        ['a 20 s cooldown', { cooldownMs: 20_000 }, 1000],
+        ['a 1.1 s poll and 30 s cooldown', { cooldownMs: 30_000 }, 1100],
+      ])('re-baselines with %s', (_label, config, pollMs) => {
+        const fired = fireIndexes(shift, config, pollMs);
+        const unchanged = fireIndexes(shift, { ...config, levelShiftSamples: 0 }, pollMs);
+        expect(fired.length).toBeLessThan(unchanged.length);
+        expect(fired.every((i) => i < 300 + 2 + 30)).toBe(true);
+      });
     });
 
     it("levelShiftSamples 0 keeps today's behaviour", () => {
