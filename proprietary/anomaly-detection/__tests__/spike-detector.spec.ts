@@ -912,7 +912,7 @@ describe('SpikeDetector', () => {
       expect(fired.some((i) => i >= 400)).toBe(true);
     });
 
-    it.each([325, 335, 345])('fires on a larger move that starts at %i, inside the first cooldown', (start) => {
+    it.each([303, 305, 310, 325, 335, 345])('fires on a larger move that starts at %i, inside the first cooldown', (start) => {
       const fired = fireIndexes([
         ...idle,
         ...ramp.slice(0, start - 300),
@@ -920,6 +920,13 @@ describe('SpikeDetector', () => {
       ]);
       expect(fired[0]).toBe(302);
       expect(fired.some((i) => i >= start)).toBe(true);
+    });
+
+    it('a normal sample after the re-baseline restarts the consecutive count', () => {
+      const fired = fireIndexes([...idle, ...ramp.slice(0, 33), 1000, 400, 1000, 1000, 1000]);
+      expect(fired[0]).toBe(302);
+      expect(fired).not.toContain(336);
+      expect(fired).toContain(337);
     });
 
     it('keeps the cooldown for an absolute breach that has not moved since the alert', () => {
