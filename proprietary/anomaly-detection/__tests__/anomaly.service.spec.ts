@@ -36893,6 +36893,132 @@ describe('AnomalyService', () => {
       expect(stuckReplicaEvents()).toHaveLength(1);
     });
 
+    describe('failure domain risk', () => {
+      const MINUTE = 60_000;
+      const replica = (id: string, host: string, master: string) =>
+        cnode(id, host, ['slave'], { master });
+      // B was promoted onto the host of C, and its former primary came back as a replica on .2.
+      const CROWDED = [
+        NODE_A,
+        cnode('nodeB2222222', '10.0.0.3', ['master'], {
+          slots: [[5461, 10922]],
+          address: '10.0.0.3:6380@16380',
+        }),
+        NODE_C,
+        replica('nodeBBBBBBBB', '10.0.0.2', 'nodeB2222222'),
+      ];
+      const SPREAD = [
+        NODE_A,
+        NODE_B,
+        NODE_C,
+        cnode('nodeB2222222', '10.0.0.3', ['slave'], {
+          master: 'nodeBBBBBBBB',
+          address: '10.0.0.3:6380@16380',
+        }),
+      ];
+      const open = () => eventsOf(MetricType.FAILURE_DOMAIN_RISK).filter((event) => !event.resolved);
+
+      it('raises one warning for the cluster once the layout has lasted 10 minutes', async () => {
+        topology = CROWDED;
+        await pollAll();
+        await pollAfter(9 * MINUTE);
+        expect(open()).toEqual([]);
+
+        await pollAfter(MINUTE);
+        await pollAfter(MINUTE);
+
+        const [event, ...others] = open();
+        expect(others).toEqual([]);
+        expect(event).toMatchObject({
+          connectionId: SEED,
+          severity: AnomalySeverity.WARNING,
+          value: 2,
+          threshold: 1,
+          dedupeKey: 'quorum|host|10.0.0.3',
+        });
+        expect(event.node).toBeUndefined();
+        expect(event.message).toContain('Run CLUSTER FAILOVER on 10.0.0.2:6379');
+      });
+
+      it('resolves it once the primaries are spread again', async () => {
+        topology = CROWDED;
+        await pollAll();
+        await pollAfter(10 * MINUTE);
+        expect(open()).toHaveLength(1);
+
+        topology = SPREAD;
+        await pollAfter(MINUTE);
+
+        expect(open()).toEqual([]);
+      });
+
+      it('keeps the clock and the event while a node is only suspected', async () => {
+        topology = CROWDED;
+        await pollAll();
+        topology = CROWDED.map((node, index) =>
+          index === 0 ? { ...node, flags: ['master', 'fail?'] } : node,
+        );
+        await pollAfter(5 * MINUTE);
+        topology = CROWDED;
+        await pollAfter(5 * MINUTE);
+
+        expect(open()).toHaveLength(1);
+      });
+
+      it('names the primary of a shard whose copies share a host', async () => {
+        topology = [
+          ...HEALTHY,
+          cnode('replicaA2222', '10.0.0.1', ['slave'], {
+            master: NODE_A.id,
+            address: '10.0.0.1:6380@16380',
+          }),
+        ];
+        await pollAll();
+        await pollAfter(10 * MINUTE);
+
+        expect(open()).toHaveLength(1);
+        expect(open()[0].node).toMatchObject({ nodeId: NODE_A.id });
+      });
+
+      it('takes over the event a previous run left open, and closes one that is gone', async () => {
+        const stored = (id: string, dedupeKey: string) => ({
+          id,
+          timestamp: now - 60 * MINUTE,
+          metricType: MetricType.FAILURE_DOMAIN_RISK,
+          connectionId: SEED,
+          resolved: false,
+          dedupeKey,
+        });
+        const rows = [stored('kept', 'quorum|host|10.0.0.3'), stored('gone', 'quorum|host|10.0.0.9')];
+        storage.getAnomalyEvents.mockImplementation(async (query: { metricType?: string }) =>
+          query.metricType === MetricType.FAILURE_DOMAIN_RISK ? rows.filter((row) => !row.resolved) : [],
+        );
+        storage.resolveAnomaly.mockImplementation(async (id: string) => {
+          const row = rows.find((each) => each.id === id);
+          if (row) row.resolved = true;
+          return row !== undefined;
+        });
+        topology = CROWDED;
+        await pollAll();
+        await pollAfter(11 * MINUTE);
+
+        expect(open()).toEqual([]);
+        expect(rows.map((row) => [row.id, row.resolved])).toEqual([
+          ['kept', false],
+          ['gone', true],
+        ]);
+      });
+
+      it('does nothing when it is turned off', async () => {
+        (service as any).failureDomainEnabled = false;
+        topology = CROWDED;
+        await pollAll();
+        await pollAfter(10 * MINUTE);
+
+        expect(open()).toEqual([]);
+      });
+    });
+
     it('raises one hostname warning for the cluster', async () => {
       topology = STALE_HOSTNAME;
       await pollAll();

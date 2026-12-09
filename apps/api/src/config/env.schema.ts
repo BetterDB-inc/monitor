@@ -212,6 +212,10 @@ export const envSchema = z
     ANOMALY_POLL_INTERVAL_MS: z.coerce.number().int().min(100).default(1000),
     ANOMALY_CACHE_TTL_MS: z.coerce.number().int().min(1000).default(3600000),
     ANOMALY_PROMETHEUS_INTERVAL_MS: z.coerce.number().int().min(1000).default(30000),
+    ANOMALY_FAILURE_DOMAIN_ENABLED: z
+      .string()
+      .default('true')
+      .transform((v) => !isNegativeEnvValue(v)),
     ANOMALY_TOPOLOGY_DIVERGENCE_ENABLED: z
       .string()
       .default('true')

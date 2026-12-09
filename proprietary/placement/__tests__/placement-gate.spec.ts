@@ -422,6 +422,22 @@ describe('placementGate', () => {
     });
   });
 
+  it.each([null, 's1', 't1'])(
+    'is not held back by a failure domain risk, which is about the layout (node %s)',
+    (nodeId) => {
+      const open = facts((f) => {
+        f.incidents = [
+          {
+            recovery: 'active',
+            patterns: [],
+            signals: [{ metricType: 'failure_domain_risk', nodeId, openedAt: NOW }],
+          },
+        ];
+      });
+      expect(gate(open, 'auto').allowed).toBe(true);
+    },
+  );
+
   describe('a hot source and its own symptoms', () => {
     const symptom =
       (metricType: string, nodeId: string, openedAt: number) => (f: PlacementGateFacts) =>

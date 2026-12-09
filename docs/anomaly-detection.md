@@ -532,6 +532,7 @@ A cluster can have several connections: the seed and the nodes registered from i
 - ghost members
 - a node that was forgotten and joined again
 - failover churn
+- a host or zone whose loss would take the cluster or a shard with it (`failure_domain_risk`)
 - slot state left on a replica (`replica_slot_state`)
 
 **Which connection reads.** A connection that can dial the other nodes goes before one that cannot. Among those, a connection you added goes before an automatically registered node, so the seed reads while it is connected. Between two connections of the same kind, the one with the lower id reads. A connection that takes the role from a reader that is still reading starts on its next poll, so the checks run at most once on the poll of the change: when the new reader polls before the old one on that poll, neither runs them, and they run again on the next poll.
@@ -626,6 +627,7 @@ Which node each event type names:
 | `hostname_staleness` | The node whose announced hostname is stale |
 | `ghost_membership` | Ghost entry: the live node at the endpoint the ghost entries point to. A ghost id is not a node, so the ghost ids stay in the message. Forget and rejoin: the node that rejoined after `CLUSTER FORGET` |
 | `failover_churn` | The primary that owns the shard now |
+| `failure_domain_risk` | The primary of the shard whose copies are all in one place. None when the risk is the quorum of the cluster |
 | `slot_migration`, `slot_migration_stuck` | The source node of the migration |
 | `placement_action`, `placement_rollback` | The hot shard the action moves slots off |
 | `config_drift`, `acl_drift` | A drift between nodes: the first node the event lists, which is the connection the event is filed under. The event compares the nodes and does not say which one is wrong, so this node may hold the value the others share; the message lists every node with its value. An ACL reload: the node whose ruleset changed |
@@ -850,6 +852,30 @@ The CRITICAL is raised at 5 seconds instead of 30 when no replica is attached at
 The detector is not held back during a planned rolling update, because that is when the window appears. If no connection observes the shard for 5 minutes, its open events are closed; for a primary read in rotation by a cluster or Sentinel connection the limit is 3 sweeps when that is longer, so an alert is not closed while its primary waits its turn. They are also closed when the last connection that observed the shard is removed. The expected replica count is kept, so a connection added in its place still alerts when the replicas are already gone.
 
 The thresholds are set with `ANOMALY_PRIMARY_NO_REPLICA_WARN_MS` and `ANOMALY_PRIMARY_NO_REPLICA_CRIT_MS`. Set one to `0` to turn that level off, or both to turn the detector off. The early CRITICAL for persistence being off is raised at the WARNING threshold, so with that threshold at `0` it is off too and the CRITICAL waits for its own threshold.
+
+### failure_domain_risk
+**What it measures**: Whether losing one host or one availability zone would take the whole cluster down, or every copy of a shard, on a cluster that could be laid out to survive it
+**Why anomalies matter**: A failover needs the votes of a majority of the primaries that own slots. On three machines with three primaries, two primaries on one machine are enough to lose the cluster with it: the one left has one vote of the two it needs, so nothing fails over, although every shard still has a live replica. Clusters are set up spread out and drift from it. Each failover moves a primary to where its replica is, and nothing moves it back. The cluster looks healthy the whole time
+**Typical baseline**: No host or zone holds more primaries than the cluster can lose, and no shard has all its copies in one place
+**Source**: `CLUSTER NODES`, with the zones from `CLUSTER SHARDS` (Valkey 9.1+) or from the [zone map of the connection](valkey-features.md#setting-zones-yourself)
+**Detection method**: State-based detector (not z-score based), on gossip clusters, once per cluster. It raises a WARNING after the layout has lasted 10 minutes, so a rolling restart does not raise it, and resolves it on the first read in which the layout is gone. It finds two things:
+
+- **Quorum.** A host or zone runs more primaries than `N - (floor(N / 2) + 1)`, with `N` the primaries that own slots. The message names the replicas to run `CLUSTER FAILOVER` on. It picks one per primary over the limit, on a host or zone that has room for another primary, so the advice never moves the problem. BetterDB does not run it.
+- **Shard.** A primary and every replica of it are on the same host or in the same zone.
+
+```
+WARNING: Losing host 10.0.0.2 would take the whole cluster down. It runs 2 of the 3 primaries (10.0.0.2:6379 and 10.0.0.2:6380), and the 1 left could not elect replacements: a failover needs 2 votes. A layout like this is usually left behind by a failover. Run CLUSTER FAILOVER on 10.0.0.1:6382 (replica of 10.0.0.2:6379) to spread them.
+```
+
+What it does not report:
+
+- A layout that the hosts and zones of the cluster cannot avoid. Two zones can never survive the loss of either one, so the quorum of a cluster in two zones is not reported; a third zone would fix that. A cluster on one host, or in one zone, is not judged at that level at all.
+- The zone when one of its hosts is already reported for the same thing.
+- A shard without replicas.
+
+A host is the address in `CLUSTER NODES`. In Kubernetes every pod has an address of its own, so pods on one machine cannot be told from pods on different ones, and only the zones are judged. Zones are judged when every node has one. Loopback addresses count as a cluster on a developer's machine and are left out.
+
+While a node is suspected (`fail?`) or joining, the check waits, and what is open stays open. A node that is down (`fail`) counts as gone, with the host it was the last node on. Open events are taken over after a restart of the monitor. This event never holds back a slot move: it is about the layout, which a slot move does not change. Turn it off with `ANOMALY_FAILURE_DOMAIN_ENABLED=false`.
 
 ### hot_shard
 **What it measures**: CPU time per second on the slots of each shard, compared with the other shards of the cluster
