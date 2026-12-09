@@ -199,6 +199,56 @@ describe('DetectorPanel', () => {
     expect(screen.getByText('default 2')).toBeInTheDocument();
   });
 
+  it('saves the noise floors from their own section', async () => {
+    const fragmentation: AnomalyDetectorConfigEntry = {
+      warningZScore: 2,
+      criticalZScore: 3,
+      warningAbsolute: 1.5,
+      criticalAbsolute: 2,
+      consecutiveRequired: 5,
+      cooldownMs: 120000,
+      minAbsoluteChange: 0.1,
+      minRelativeChange: 0.05,
+      minStdDev: 0.02,
+    };
+    renderPanel({ metric: 'fragmentation_ratio', defaults: fragmentation, resolved: fragmentation });
+    expect(screen.getByText('Noise floors')).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Minimum change'), { target: { value: '0' } });
+    fireEvent.change(screen.getByLabelText('Minimum relative change (%)'), {
+      target: { value: '0' },
+    });
+    fireEvent.change(screen.getByLabelText('Minimum standard deviation'), {
+      target: { value: '0' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() =>
+      expect(api.updateAnomalyDetectors).toHaveBeenCalledWith({
+        fragmentation_ratio: { minAbsoluteChange: 0, minRelativeChange: 0, minStdDev: 0 },
+      }),
+    );
+  });
+
+  it('ties a floor validation error to its input', () => {
+    renderPanel();
+    const input = screen.getByLabelText('Minimum change');
+    expect(input).not.toHaveAttribute('aria-describedby');
+    fireEvent.change(input, { target: { value: '-1' } });
+    expect(input).toHaveAttribute('aria-invalid', 'true');
+    expect(input).toHaveAccessibleDescription('Must be 0 or more');
+  });
+
+  it('ties an absolute threshold validation error to its input', () => {
+    renderPanel({ metric: 'acl_denied', defaults: aclDenied, resolved: aclDenied });
+    const input = screen.getByLabelText('Warning above');
+    fireEvent.change(input, { target: { value: '0' } });
+    expect(input).toHaveAccessibleDescription('Must be greater than 0, or turn this threshold off');
+  });
+
+  it('shows the cpu_utilization unit', () => {
+    renderPanel({ metric: 'cpu_utilization' });
+    expect(screen.getByText('Unit: % of one core')).toBeInTheDocument();
+  });
+
   it('calls onOpenChange when the header is clicked', () => {
     const { props } = renderPanel({ open: false });
     fireEvent.click(screen.getByRole('button', { name: /connections/ }));

@@ -120,6 +120,15 @@ An anomaly is triggered when:
 **Severity determination**:
 - **WARNING**: Z ≥ 2.0 (or warning threshold)
 - **CRITICAL**: Z ≥ 3.0 (or critical threshold)
+- When both fire, the higher severity wins, and a tie is reported as the absolute threshold. `fragmentation_ratio` is the exception: once it crosses an absolute threshold, that threshold sets the severity even if the z-score alone would rate it higher. A `fragmentation_ratio` jump to 1.6 is a WARNING "above threshold" (warning threshold 1.5), not a z-score CRITICAL, while an `acl_denied` burst from 0 to 40/s stays a z-score CRITICAL.
+
+**Noise floors**: a z-score only measures how unusual a change is, not how large it is. On a nearly constant metric the standard deviation is tiny, so a meaningless change (fragmentation ratio 1.01 → 1.02, CPU 1.7% → 2.5% of a core, one slowlog entry) scores a high Z. Each metric therefore has three noise floors. A z-score finding must clear the two change floors, and the standard-deviation floor caps how large the z-score can get:
+
+- `minStdDev`: Z is computed as `(value - mean) / max(stddev, minStdDev)`.
+- `minAbsoluteChange`: `|value - mean|` must be at least this, in the metric's unit.
+- `minRelativeChange`: `|value - mean| / |mean|` must be at least this fraction (0.05 = 5%). It is skipped when the mean is 0.
+
+A sample that fails a change floor gets no z-score severity. If no absolute threshold applies either, it counts as normal and resets the consecutive count. The floors never gate absolute thresholds: a sample over an absolute threshold still counts toward the run even when it fails a floor, so `fragmentation_ratio` ≥ 1.5 still fires as a WARNING. As before, `fragmentation_ratio` does not detect drops, so its absolute threshold fires only when the value is at or above its baseline: a drop from about 2.0 to 1.6 does not fire it. The event's `stdDev` and `zScore` are the values after the floor. Setting a floor to `0` turns it off; setting all three to `0` restores the behaviour from before the floors.
 
 ### 4. Correlation of Related Anomalies
 
@@ -685,6 +694,25 @@ Some metrics have custom thresholds beyond Z-score:
 | `evicted_keys` | - | - | 2 | 30s |
 | `fragmentation_ratio` | 1.5 | 2.0 | 5 | 120s |
 | `error_replies` | 200/s | 2000/s | 2 | 60s |
+| `cpu_utilization` | - | - | 3 | 60s |
+
+Default noise floors (see [Spike/Drop Detection](#3-spikedrop-detection)):
+
+| Metric | `minAbsoluteChange` | `minRelativeChange` | `minStdDev` |
+|--------|---------------------|---------------------|-------------|
+| `fragmentation_ratio` | 0.1 | 0.05 | 0.02 |
+| `cpu_utilization` | 10 (percentage points of one core) | 0 | 1 |
+| `memory_used` | 16 MiB | 0.05 | 0 |
+| `connections` | 5 | 0.2 | 1 |
+| `ops_per_sec` | 100 | 0.5 | 0 |
+| `input_kbps`, `output_kbps` | 10 | 0.5 | 0 |
+| `slowlog_last_id` | 3 new entries | 0 | 0.5 |
+| `keyspace_misses` | 50/s | 0.5 | 0 |
+| `evicted_keys` | 10/s | 0 | 0 |
+| `blocked_clients` | 2 | 0 | 0 |
+| `acl_denied`, `error_replies` | 0 | 0 | 0 |
+
+`cpu_utilization` is printed in percent of one core with one decimal, for example `Value: 40.0%, Baseline: 1.5%`. Other values below 10 are printed with up to two decimals.
 
 `acl_denied`, `evicted_keys` and `keyspace_misses` read lifetime counters from `INFO stats`, so the detectors see the per-second rate since the previous poll, and absolute thresholds apply to that rate. A z-score spike below a per-second floor (`acl_denied` 1/s, `evicted_keys` 10/s, `keyspace_misses` 50/s) is ignored, so an occasional eviction or denial on an otherwise quiet server does not alert; absolute thresholds still apply below the floor. The first poll of a connection only records the counter. A counter that goes backwards (server restart, `CONFIG RESETSTAT`), or a change in the server's `run_id` (the connection now reaches a different server process, for example after a failover behind a Service), is treated as a reset: that poll adds no sample and the next poll measures from the new value. Absolute threshold overrides saved before this change keep their numbers but now mean events per second; BetterDB logs a warning at startup when any exist for these metrics.
 
@@ -1336,11 +1364,11 @@ curl -b cookies.txt -c cookies.txt -X PUT http://localhost:3001/api/settings \
 
 #### From the UI
 
-**Settings → Anomaly Detection → Detector thresholds** lists every metric with its effective values. A filled dot marks a metric with a stored override, and customized values are shown in bold. Expand a metric to edit it: each field shows the built-in default as a placeholder, and an empty field means "use the default". Use the switch next to an absolute threshold to turn it on or off. **Save** sends only the fields you changed. **Reset to defaults** on a metric clears its override, and **Reset all to defaults** clears every override. These thresholds save on their own, separately from the page's **Save Changes** button. The panel applies the same validation as the API (ranges, warning below critical) and shows server errors inline. Anomaly events link to the matching metric's panel. Requires a license with anomaly detection.
+**Settings → Anomaly Detection → Detector thresholds** lists every metric with its effective values. A filled dot marks a metric with a stored override, and customized values are shown in bold. Expand a metric to edit it: each field shows the built-in default as a placeholder, and an empty field means "use the default". Use the switch next to an absolute threshold to turn it on or off. The **Noise floors** section holds the three floors; the relative floor is entered in percent. **Save** sends only the fields you changed. **Reset to defaults** on a metric clears its override, and **Reset all to defaults** clears every override. These thresholds save on their own, separately from the page's **Save Changes** button. The panel applies the same validation as the API (ranges, warning below critical) and shows server errors inline. Anomaly events link to the matching metric's panel. Requires a license with anomaly detection.
 
 #### From the API
 
-Tune Z-score, absolute, consecutive-sample, and cooldown thresholds per metric at runtime (no restart). Partial PATCH bodies only override the fields you send.
+Tune Z-score, absolute, noise-floor, consecutive-sample, and cooldown thresholds per metric at runtime (no restart). Partial PATCH bodies only override the fields you send.
 
 ```bash
 # View defaults, stored overrides, and fully resolved config
@@ -1364,10 +1392,21 @@ In `overrides`, a disabled absolute threshold is shown as `0` (the same value PA
 | `criticalAbsolute` | Absolute value threshold for CRITICAL, must be > 0. `0` is reserved: it disables the check. |
 | `consecutiveRequired` | Consecutive samples above threshold before alerting (1–20) |
 | `cooldownMs` | Minimum ms between alerts for the same metric (1000–3600000) |
+| `minAbsoluteChange` | A z-score finding needs `\|value - mean\|` at least this large, in the metric's unit (≥ 0, `0` = off) |
+| `minRelativeChange` | A z-score finding needs `\|value - mean\| / \|mean\|` at least this fraction, 0.05 = 5% (0–10, `0` = off, skipped when the mean is 0) |
+| `minStdDev` | Z is computed against `max(stddev, minStdDev)`, in the metric's unit (≥ 0, `0` = off) |
 
 To disable an absolute threshold, send `0`. `null` is rejected with 400 for every field; omit a field to leave it unchanged.
 
-**Metrics**: `connections`, `ops_per_sec`, `memory_used`, `input_kbps`, `output_kbps`, `slowlog_last_id`, `acl_denied`, `evicted_keys`, `blocked_clients`, `keyspace_misses`, `fragmentation_ratio`.
+**Metrics**: `connections`, `ops_per_sec`, `memory_used`, `input_kbps`, `output_kbps`, `slowlog_last_id`, `acl_denied`, `evicted_keys`, `blocked_clients`, `keyspace_misses`, `fragmentation_ratio`, `error_replies`, `cpu_utilization`. `cpu_utilization` always detects drops as well as spikes.
+
+To restore the behaviour from before the noise floors for one metric, set all three floors to `0`:
+
+```bash
+curl -b cookies.txt -c cookies.txt -X PATCH http://localhost:3001/api/settings/anomaly/detectors \
+  -H "Content-Type: application/json" \
+  -d '{"fragmentation_ratio": {"minAbsoluteChange": 0, "minRelativeChange": 0, "minStdDev": 0}}'
+```
 
 `replication_role` is detected via state-diff (not z-score) and is not tunable through this API.
 

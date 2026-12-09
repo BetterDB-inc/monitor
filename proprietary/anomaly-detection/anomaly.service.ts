@@ -1729,12 +1729,12 @@ export class AnomalyService
 
   private resolveSpikeConfig(metric: MetricType): Required<SpikeDetectorConfig> {
     if (metric in DETECTOR_DEFAULTS) {
-      return toSpikeDetectorConfig(
-        resolveDetectorConfig(metric as unknown as ApiMetricType, this.detectorOverrides),
-      );
-    }
-    if (metric === MetricType.CPU_UTILIZATION) {
-      return { ...DEFAULT_SPIKE_CONFIG, detectDrops: true };
+      return {
+        ...toSpikeDetectorConfig(
+          resolveDetectorConfig(metric as unknown as ApiMetricType, this.detectorOverrides),
+        ),
+        detectDrops: metric === MetricType.CPU_UTILIZATION,
+      };
     }
     return DEFAULT_SPIKE_CONFIG;
   }
@@ -1754,6 +1754,7 @@ export class AnomalyService
         new SpikeDetector(metricType, this.resolveSpikeConfig(metricType), {
           minValue: COUNTER_RATE_MIN_PER_SEC.get(metricType),
           absoluteBelowMean: COUNTER_RATE_METRICS.has(metricType),
+          thresholdSetsSeverity: metricType === MetricType.FRAGMENTATION_RATIO,
         }),
       );
     }
