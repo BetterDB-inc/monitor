@@ -928,6 +928,14 @@ describe('SpikeDetector', () => {
       expect(fireIndexes([...idle, ...blip])).toEqual([302]);
     });
 
+    it('a rejected blip stays out of the new baseline', () => {
+      const level = ramp.slice(0, 34);
+      level[25] = 1000;
+      const fired = fireIndexes([...idle, ...level, ...Array.from({ length: 60 }, () => 489.5)]);
+      expect(fired[0]).toBe(302);
+      expect(fired.some((i) => i >= 334)).toBe(true);
+    });
+
     it('a normal sample after the re-baseline restarts the consecutive count', () => {
       const fired = fireIndexes([...idle, ...ramp.slice(0, 33), 1000, 400, 1000, 1000, 1000]);
       expect(fired[0]).toBe(302);
