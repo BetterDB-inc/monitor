@@ -1583,9 +1583,10 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
 
   // Per cluster, ascending by timestamp: the collector writes each tick after the last.
   private clusterNodeLoadSamples = new Map<string, ClusterNodeLoadSample[]>();
-  // Insert clock for each row, so a sample committed into a cached hour can be found.
-  // One process is one clock; the value only rises.
-  private clusterNodeLoadStoredAt = new Map<string, number>();
+  // Per cluster, every insert in order, with the insert clock, so a sample committed into
+  // a cached hour can be found without scanning the window: the clock only rises, so the
+  // inserts after a mark are a suffix. One process is one clock.
+  private clusterNodeLoadInserts = new Map<string, { storedAt: number; timestamp: number }[]>();
   private clusterNodeLoadStoredClock = 0;
   private scaleEvaluations = new Map<string, ScaleEvaluation>();
   private scaleRecommendationSettings = new Map<string, StoredScaleRecommendationSettings>();
@@ -1603,12 +1604,10 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       rows.splice(firstAtOrAfter(rows, sample.timestamp + 1), 0, { ...sample });
       this.clusterNodeLoadSamples.set(sample.clusterId, rows);
       this.clusterNodeLoadStoredClock = Math.max(Date.now(), this.clusterNodeLoadStoredClock + 1);
-      this.clusterNodeLoadStoredAt.set(this.storedAtKey(sample), this.clusterNodeLoadStoredClock);
+      const inserts = this.clusterNodeLoadInserts.get(sample.clusterId) ?? [];
+      inserts.push({ storedAt: this.clusterNodeLoadStoredClock, timestamp: sample.timestamp });
+      this.clusterNodeLoadInserts.set(sample.clusterId, inserts);
     }
-  }
-
-  private storedAtKey(sample: { clusterId: string; timestamp: number; nodeId: string }): string {
-    return `${sample.clusterId}\0${sample.timestamp}\0${sample.nodeId}`;
   }
 
   private loadSamplesIn(query: ClusterNodeLoadSampleQuery): ClusterNodeLoadSample[] {
@@ -1628,16 +1627,22 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
   async clusterNodeLoadWatermark(
     query: ClusterNodeLoadSampleQuery & { storedAfter: number },
   ): Promise<{ latestStoredAt: number; earliestTimestamp: number | null }> {
+    // Called every minute over the whole scale-in window, so it reads from the newest
+    // insert back: the latest insert in range comes first, and only the inserts after
+    // storedAfter can carry the earliest new timestamp.
+    const inserts = this.clusterNodeLoadInserts.get(query.clusterId) ?? [];
     let latestStoredAt = 0;
     let earliestTimestamp: number | null = null;
-    for (const row of this.loadSamplesIn(query)) {
-      const storedAt = this.clusterNodeLoadStoredAt.get(this.storedAtKey(row)) ?? 0;
-      if (storedAt > latestStoredAt) latestStoredAt = storedAt;
+    for (let i = inserts.length - 1; i >= 0; i--) {
+      const { storedAt, timestamp } = inserts[i];
+      if (storedAt <= query.storedAfter && latestStoredAt > 0) break;
+      if (timestamp < query.from || timestamp > query.to) continue;
+      if (latestStoredAt === 0) latestStoredAt = storedAt;
       if (
         storedAt > query.storedAfter &&
-        (earliestTimestamp === null || row.timestamp < earliestTimestamp)
+        (earliestTimestamp === null || timestamp < earliestTimestamp)
       ) {
-        earliestTimestamp = row.timestamp;
+        earliestTimestamp = timestamp;
       }
     }
     return { latestStoredAt, earliestTimestamp };
@@ -1675,8 +1680,11 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       if (clusterId !== undefined && id !== clusterId) continue;
       const keepFrom = firstAtOrAfter(rows, cutoffTimestamp);
       pruned += keepFrom;
-      for (const row of rows.slice(0, keepFrom)) {
-        this.clusterNodeLoadStoredAt.delete(this.storedAtKey(row));
+      if (keepFrom > 0) {
+        const inserts = this.clusterNodeLoadInserts.get(id) ?? [];
+        const kept = inserts.filter((insert) => insert.timestamp >= cutoffTimestamp);
+        if (kept.length > 0) this.clusterNodeLoadInserts.set(id, kept);
+        else this.clusterNodeLoadInserts.delete(id);
       }
       if (keepFrom === rows.length) this.clusterNodeLoadSamples.delete(id);
       else if (keepFrom > 0) this.clusterNodeLoadSamples.set(id, rows.slice(keepFrom));
