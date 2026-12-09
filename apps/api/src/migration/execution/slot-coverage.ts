@@ -58,6 +58,33 @@ export function slotOwners(nodesRaw: string): Map<number, SourceNodeAddress> {
 }
 
 /**
+ * Every slot a primary is assigned in one node's view, a failed primary's too. These are
+ * the slots a copy owes: one whose owner fails without a replica must end as unread.
+ */
+export function assignedSlots(nodesRaw: string): Set<number> {
+  const assigned = new Set<number>();
+  for (const node of MetricsParser.parseClusterNodes(nodesRaw)) {
+    if (!node.flags.includes('master')) continue;
+    for (const [from, to] of node.slots) {
+      for (let slot = from; slot <= to; slot++) assigned.add(slot);
+    }
+  }
+  return assigned;
+}
+
+/** The address of every node in one node's view, replicas included, to read the topology from. */
+export function nodeAddresses(nodesRaw: string): SourceNodeAddress[] {
+  const addresses: SourceNodeAddress[] = [];
+  for (const node of MetricsParser.parseClusterNodes(nodesRaw)) {
+    if (node.flags.includes('noaddr')) continue;
+    const { host, port } = parseNodeAddress(node.address);
+    if (!host || Number.isNaN(port)) continue;
+    addresses.push(node.hostname ? { host, port, hostname: node.hostname } : { host, port });
+  }
+  return addresses;
+}
+
+/**
  * Which slots a per-node SCAN of a cluster has really covered.
  *
  * SCAN returns every key that is on the node for the whole iteration. So a slot is

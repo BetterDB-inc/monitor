@@ -19,6 +19,7 @@ const mockNodes = new Map<string, FakeNode>();
 const mockTarget = new Map<string, string>();
 const mockOpened: string[] = [];
 let mockOnScan: (host: string, cursor: string) => void = () => undefined;
+let mockOnDbsize: (host: string) => void = () => undefined;
 let mockTypeError: ((host: string, key: string) => string | undefined) | undefined;
 
 const mockSlot = (key: string) => calculateSlot(key);
@@ -81,7 +82,10 @@ jest.mock('iovalkey', () => {
         if (node().down) throw new Error('Connection is closed.');
         return mockNodesRaw(opts.host);
       },
-      dbsize: async () => node().keys.size,
+      dbsize: async () => {
+        mockOnDbsize(opts.host);
+        return node().keys.size;
+      },
       scan: async (cursor: string) => {
         mockOnScan(opts.host, cursor);
         if (node().down) throw new Error('Connection is closed.');
@@ -196,6 +200,7 @@ beforeEach(() => {
   mockTarget.clear();
   mockOpened.length = 0;
   mockOnScan = () => undefined;
+  mockOnDbsize = () => undefined;
   mockTypeError = undefined;
   for (const host of ['a', 'b', 'c']) addNode(host);
   for (const [index, key] of KEYS.entries()) {
@@ -287,6 +292,31 @@ describe('a command-mode copy while the source cluster changes', () => {
     });
 
     await expect(run(job)).rejects.toThrow(`${lost} slots kept moving or could not be read`);
+  });
+
+  it('fails when a primary dies without a replica before its scan starts', async () => {
+    const job = makeJob();
+    const lost = nodeOf('c').slots.size;
+    // After the clients are open and before the slot owners are read: the others see it as failed.
+    mockOnDbsize = (host) => {
+      if (host === 'c') nodeOf('c').down = true;
+    };
+    await expect(run(job)).rejects.toThrow(`${lost} slots kept moving or could not be read`);
+  });
+
+  it('finds the promoted replicas when every primary fails over during its own scan', async () => {
+    const job = makeJob();
+    for (const host of ['a2', 'b2', 'c2']) addNode(host, 'slave');
+    const failed = new Set<string>();
+    mockOnScan = (host, cursor) => {
+      if (cursor === '0' || failed.has(host) || !['a', 'b', 'c'].includes(host)) return;
+      failed.add(host);
+      failOver(host, `${host}2`);
+      nodeOf(host).down = true;
+    };
+    await run(job);
+    expect(mockTarget.size).toBe(24);
+    expect(job).toMatchObject({ keysTransferred: 24, keysSkipped: 0, progress: 100 });
   });
 
   it('counts a key whose type could not be read as skipped, not as expired', async () => {

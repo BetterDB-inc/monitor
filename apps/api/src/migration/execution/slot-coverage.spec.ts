@@ -1,6 +1,8 @@
 import {
   SlotCoverage,
   SlotTally,
+  assignedSlots,
+  nodeAddresses,
   notServedHere,
   ownServedSlots,
   slotOwners,
@@ -54,6 +56,25 @@ describe('slotOwners', () => {
       [0, { host: '10.0.0.1', port: 6379 }],
       [1, { host: '10.0.0.2', port: 6379, hostname: 'b.internal' }],
       [3, { host: '10.0.0.4', port: 6379 }],
+    ]);
+  });
+});
+
+describe('assignedSlots and nodeAddresses', () => {
+  const raw = [
+    'a 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0',
+    'c 10.0.0.3:6379@16379 master,fail - 0 0 3 connected 2-3',
+    'e 10.0.0.5:6379@16379,e.internal slave a 0 0 1 connected',
+    'f :0@0 master,noaddr - 0 0 4 connected',
+  ].join('\n');
+  it('keeps the slots of a failed primary', () => {
+    expect([...assignedSlots(raw)]).toEqual([0, 2, 3]);
+  });
+  it('lists every node with an address, replicas included', () => {
+    expect(nodeAddresses(raw)).toEqual([
+      { host: '10.0.0.1', port: 6379 },
+      { host: '10.0.0.3', port: 6379 },
+      { host: '10.0.0.5', port: 6379, hostname: 'e.internal' },
     ]);
   });
 });

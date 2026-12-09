@@ -9,6 +9,8 @@ import { parseNodeAddress } from '../function-presence';
 import {
   SlotCoverage,
   SlotTally,
+  assignedSlots,
+  nodeAddresses,
   notServedHere,
   ownServedSlots,
   slotOwners,
@@ -80,6 +82,44 @@ export async function runCommandMigration(opts: CommandMigrationOptions): Promis
     sourceNodes.push(node);
     return node;
   };
+  // Every node the copy has seen, replicas too. When none of the open clients answers
+  // (each primary failed over during its own scan), the topology is read from one of these.
+  const knownNodes = new Map<string, SourceNodeAddress>();
+  const learnNodes = (nodesRaw: string) => {
+    for (const address of nodeAddresses(nodesRaw)) knownNodes.set(nodeName(address.host, address.port), address);
+  };
+  const dropNode = (node: SourceNode) => {
+    node.client.disconnect();
+    const index = sourceNodes.findIndex((known) => known.client === node.client);
+    if (index >= 0) sourceNodes.splice(index, 1);
+  };
+  /** The slot owners now, from an open client or else from any node seen so far. */
+  const currentOwners = async (): Promise<Map<number, SourceNodeAddress>> => {
+    for (const node of [...sourceNodes]) {
+      try {
+        const nodesRaw = (await node.client.call('CLUSTER', 'NODES')) as string;
+        learnNodes(nodesRaw);
+        return slotOwners(nodesRaw);
+      } catch {
+        // Try the next one.
+      }
+    }
+    for (const [name, address] of knownNodes) {
+      if (sourceNodes.some((node) => node.name === name)) continue;
+      let node: SourceNode | undefined;
+      try {
+        node = await openSourceNode(address);
+        const nodesRaw = (await node.client.call('CLUSTER', 'NODES')) as string;
+        learnNodes(nodesRaw);
+        return slotOwners(nodesRaw);
+      } catch {
+        if (node) dropNode(node);
+      }
+    }
+    throw new Error('No node of the source cluster answered, so its slot owners could not be read');
+  };
+  // The slots the copy owes, from the first view of the cluster.
+  let expected = new Set<number>();
 
   try {
     if (job.tunnelError !== undefined) return;
@@ -94,6 +134,8 @@ export async function runCommandMigration(opts: CommandMigrationOptions): Promis
         // and stops iovalkey's reconnect loop.
         await discoveryClient.connect();
         const nodesRaw = await discoveryClient.call('CLUSTER', 'NODES') as string;
+        learnNodes(nodesRaw);
+        expected = assignedSlots(nodesRaw);
         const masters = parseClusterMasters(nodesRaw);
         log(job, maxLogLines, `Cluster mode: ${masters.length} master(s) detected`);
         for (const master of masters) await openSourceNode(master);
@@ -260,8 +302,7 @@ export async function runCommandMigration(opts: CommandMigrationOptions): Promis
       } catch (err: unknown) {
         coverage.abandon(name);
         // Stop its reconnect loop. A later read opens a new client if it owns slots again.
-        client.disconnect();
-        sourceNodes.splice(sourceNodes.findIndex((node) => node.client === client), 1);
+        dropNode({ name, client });
         if (isCancelled(job)) return false;
         // A node that crashed: its slots stay uncovered, and are read from the
         // replica that takes over. The job fails if none does.
@@ -274,7 +315,7 @@ export async function runCommandMigration(opts: CommandMigrationOptions): Promis
       if (!(await copyNode(sourceClients[0], '', null))) return;
     } else {
       const firstNodes = [...sourceNodes];
-      const expected = new Set((await readOwners(firstNodes)).keys());
+      for (const slot of (await currentOwners()).keys()) expected.add(slot);
       for (let nodeIdx = 0; nodeIdx < firstNodes.length; nodeIdx++) {
         if (isCancelled(job)) return;
         if (firstNodes.length > 1) {
@@ -286,7 +327,7 @@ export async function runCommandMigration(opts: CommandMigrationOptions): Promis
       const copiedAgain = new Set<number>();
       for (let attempt = 1; ; attempt++) {
         if (isCancelled(job)) return;
-        const owners = await readOwners(sourceNodes);
+        const owners = await currentOwners();
         const missing = coverage.uncovered(new Set([...expected, ...owners.keys()]));
         if (missing.size === 0) break;
         if (attempt > MAX_CATCH_UPS) {
@@ -309,7 +350,7 @@ export async function runCommandMigration(opts: CommandMigrationOptions): Promis
         job.keysTransferred -= before.transferred;
         for (const slot of missing) copiedAgain.add(slot);
 
-        for (const owner of ownersOf(missing, await readOwners(sourceNodes))) {
+        for (const owner of ownersOf(missing, await currentOwners())) {
           const name = nodeName(owner.host, owner.port);
           try {
             const node = sourceNodes.find((known) => known.name === name) ?? (await openSourceNode(owner));
@@ -380,19 +421,6 @@ const slotsText = (count: number) => `${count.toLocaleString()} slot${count === 
 
 async function servedBy(client: Valkey): Promise<Set<number>> {
   return ownServedSlots((await client.call('CLUSTER', 'NODES')) as string);
-}
-
-/** The slot owners as the first node that answers sees them. */
-async function readOwners(nodes: readonly SourceNode[]): Promise<Map<number, SourceNodeAddress>> {
-  let failure: unknown;
-  for (const { client } of nodes) {
-    try {
-      return slotOwners((await client.call('CLUSTER', 'NODES')) as string);
-    } catch (err: unknown) {
-      failure = err;
-    }
-  }
-  throw failure ?? new Error('No source node to read the cluster topology from');
 }
 
 /** The distinct owners of some slots. */
