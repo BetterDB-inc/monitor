@@ -264,8 +264,14 @@ export class SpikeDetector {
   }
 
   private holdLatest(buffer: MetricBuffer, shift: LevelShift): void {
-    const latest = buffer.getSamples().at(-1);
+    const samples = buffer.getSamples();
+    const latest = samples.at(-1);
     if (latest) shift.rejected.add(latest);
+    if (shift.rejected.size <= samples.length) return;
+    const live = new Set(samples);
+    for (const sample of shift.rejected) {
+      if (!live.has(sample)) shift.rejected.delete(sample);
+    }
   }
 
   private movesBeyondLevel(shift: LevelShift, currentValue: number): boolean {

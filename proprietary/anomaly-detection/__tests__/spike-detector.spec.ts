@@ -936,6 +936,24 @@ describe('SpikeDetector', () => {
       expect(fired.some((i) => i >= 334)).toBe(true);
     });
 
+    it('holds no more step samples than the buffer keeps', () => {
+      const buffer = new MetricBuffer(MetricType.CONNECTIONS);
+      const detector = new SpikeDetector(MetricType.CONNECTIONS, { minAbsoluteChange: 0, minRelativeChange: 0 });
+      const values = [
+        ...Array.from({ length: 300 }, (_, i) => (i % 2 === 0 ? 0 : 100)),
+        ...Array.from({ length: 13 }, () => 164),
+        ...Array.from({ length: 900 }, () => 166),
+      ];
+      values.forEach((value, i) => {
+        buffer.addSample(value, i * 1000);
+        detector.detect(buffer, value, i * 1000);
+      });
+      const internals = detector as unknown as Record<string, { rejected: Set<unknown> } | null>;
+      const held = internals.pendingStep?.rejected.size ?? internals.levelShift?.rejected.size ?? 0;
+      expect(held).toBeGreaterThan(0);
+      expect(held).toBeLessThanOrEqual(buffer.getSampleCount());
+    });
+
     it('a normal sample after the re-baseline restarts the consecutive count', () => {
       const fired = fireIndexes([...idle, ...ramp.slice(0, 33), 1000, 400, 1000, 1000, 1000]);
       expect(fired[0]).toBe(302);
