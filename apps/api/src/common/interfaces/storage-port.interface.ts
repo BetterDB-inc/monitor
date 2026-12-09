@@ -555,6 +555,13 @@ export interface ClusterNodeLoadSampleQuery {
   limit?: number;
 }
 
+// latestStoredAt is the cursor for the next read. earliestTimestamp is the oldest
+// sample committed after that cursor, so a cached hour can be read again.
+export interface ClusterNodeLoadWatermark {
+  latestStoredAt: number;
+  earliestTimestamp: number | null;
+}
+
 export interface StoredKvCacheEngine {
   id: string;
   connectionId: string;
@@ -928,6 +935,15 @@ export interface StoragePort {
   saveClusterNodeLoadSamples(samples: ClusterNodeLoadSample[]): Promise<void>;
   // Ascending by timestamp. The limit keeps the newest rows.
   getClusterNodeLoadSamples(query: ClusterNodeLoadSampleQuery): Promise<ClusterNodeLoadSample[]>;
+  // A cursor over samples in the range, and the earliest sample committed after it.
+  // On Postgres the cursor is the oldest transaction still in progress, so a row that
+  // commits later stays at or beyond it. On SQLite and memory it is the insert clock,
+  // which moves only once the write is visible. Postgres and SQLite read a marker
+  // written with the sample, so a quiet minute does not scan the history. Rows from
+  // before the cursor existed have none.
+  clusterNodeLoadWatermark(
+    query: ClusterNodeLoadSampleQuery & { storedAfter: number },
+  ): Promise<ClusterNodeLoadWatermark>;
   getClusterLoadTotals(query: ClusterNodeLoadSampleQuery): Promise<ClusterLoadTotal[]>;
   pruneOldClusterNodeLoadSamples(cutoffTimestamp: number, clusterId?: string): Promise<number>;
   getScaleEvaluation(clusterId: string): Promise<ScaleEvaluation | null>;
@@ -936,8 +952,19 @@ export interface StoragePort {
   saveScaleRecommendationSettings(
     stored: StoredScaleRecommendationSettings,
   ): Promise<StoredScaleRecommendationSettings>;
-  // Null when the cluster already has an open recommendation in that direction.
+  // Null when the cluster already has an open recommendation in that direction, or when
+  // a scale-in record is opened while a scale-out record is still active.
   createScaleRecommendation(record: ScaleRecommendation): Promise<ScaleRecommendation | null>;
+  // Creates and updates in one transaction. A scale-out that is opened clears every
+  // open scale-in the updates did not already close. A scale-in that changed after that
+  // scale-out was evaluated conflicts instead of being cleared. A scale-in create during
+  // the cooldown after a safety clear conflicts the same way. applied is false when a
+  // create conflicts or an update lost its revision, and nothing is written.
+  applyScaleRecommendationWrites(write: {
+    creates: ScaleRecommendation[];
+    updates: ScaleRecommendation[];
+    expectedSettings?: { clusterId: string; enabled: boolean; scaleIn: boolean };
+  }): Promise<{ applied: boolean; cleared: ScaleRecommendation[] }>;
   // Writes the record only when the stored row still has record.revision, and bumps it.
   // False when another writer changed the row since it was read.
   updateScaleRecommendation(record: ScaleRecommendation): Promise<boolean>;

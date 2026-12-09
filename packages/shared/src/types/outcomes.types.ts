@@ -21,7 +21,8 @@ export type OutcomeActionKind =
   | 'bulk_delete'
   | 'config_change'
   | 'migration_cancel'
-  | 'scale_out';
+  | 'scale_out'
+  | 'scale_in';
 
 export const OUTCOME_ACTION_KINDS: readonly OutcomeActionKind[] = [
   'slot_move',
@@ -32,6 +33,7 @@ export const OUTCOME_ACTION_KINDS: readonly OutcomeActionKind[] = [
   'config_change',
   'migration_cancel',
   'scale_out',
+  'scale_in',
 ];
 
 export type OutcomeVerdict =
