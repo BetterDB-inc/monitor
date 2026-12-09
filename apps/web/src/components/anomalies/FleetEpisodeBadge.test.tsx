@@ -71,6 +71,22 @@ describe('FleetEpisodeBadge', () => {
     expect(getAnomalyEvents).toHaveBeenCalledWith(expect.objectContaining({ fleetEpisodeId: 'lead-1' }));
   });
 
+  it('lists nodes that joined during the hold apart from the counted ones', async () => {
+    const t = 1_700_000_000_000;
+    getAnomalyEvents.mockResolvedValue([
+      event({ id: 'late', connectionId: 'conn-3', fleetEpisodeId: 'lead-1', timestamp: t + 60_000 }),
+      event({ id: 'lead-1', connectionId: 'conn-1', clusterWide: true, timestamp: t }),
+      event({ id: 'm1', connectionId: 'conn-2', fleetEpisodeId: 'lead-1', timestamp: t + 1_000 }),
+    ]);
+    show(
+      event({ id: 'lead-1', connectionId: 'conn-1', clusterWide: true, affectedConnections: 2, scopeConnections: 3 }),
+    );
+    fireEvent.click(screen.getByRole('button', { name: /2 of 3 nodes/ }));
+    const later = await screen.findByText('Joined after the alert:');
+    expect(later.compareDocumentPosition(screen.getByText('cache-node-2'))).toBe(Node.DOCUMENT_POSITION_PRECEDING);
+    expect(later.compareDocumentPosition(screen.getByText('conn-3'))).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+  });
+
   it('marks a member of a cluster-wide finding', () => {
     show(event({ fleetEpisodeId: 'lead-1' }));
     expect(screen.getByText('part of a cluster-wide spike')).toBeTruthy();

@@ -50,6 +50,16 @@ export function FleetEpisodeBadge({ event }: { event: EpisodeEvent }) {
   const nameOf = (connectionId?: string) =>
     connections.find((c) => c.id === connectionId)?.name ?? connectionId ?? 'unknown';
   const Chevron = open ? ChevronDown : ChevronRight;
+  const members = episode.data ? firstPerConnection(episode.data) : [];
+  const counted = event.affectedConnections ?? members.length;
+  const renderMember = (member: AnomalyEvent) =>
+    member.node ? (
+      <NodeLink key={member.id} node={member.node} connectionId={member.connectionId} />
+    ) : (
+      <span key={member.id} className="font-mono">
+        {nameOf(member.connectionId)}
+      </span>
+    );
 
   return (
     <>
@@ -66,16 +76,13 @@ export function FleetEpisodeBadge({ event }: { event: EpisodeEvent }) {
         <span className="basis-full flex flex-col gap-1 pl-4">
           {episode.isLoading && <span>Loading affected nodes…</span>}
           {episode.isError && <span>Could not load the affected nodes.</span>}
-          {episode.data &&
-            firstPerConnection(episode.data).map((member) =>
-              member.node ? (
-                <NodeLink key={member.id} node={member.node} connectionId={member.connectionId} />
-              ) : (
-                <span key={member.id} className="font-mono">
-                  {nameOf(member.connectionId)}
-                </span>
-              ),
-            )}
+          {members.slice(0, counted).map(renderMember)}
+          {members.length > counted && (
+            <>
+              <span className="text-muted-foreground">Joined after the alert:</span>
+              {members.slice(counted).map(renderMember)}
+            </>
+          )}
         </span>
       )}
     </>
