@@ -419,10 +419,14 @@ export const metricsApi = {
     startTime?: number;
     endTime?: number;
     activeOnly?: boolean;
+    includeFleetMembers?: boolean;
+    fleetEpisodeId?: string;
   }) => {
     const query = new URLSearchParams();
     if (params?.limit) query.append('limit', params.limit.toString());
     if (params?.metricType) query.append('metricType', params.metricType);
+    if (params?.includeFleetMembers) query.append('includeFleetMembers', 'true');
+    if (params?.fleetEpisodeId) query.append('fleetEpisodeId', params.fleetEpisodeId);
     if (params?.startTime) query.append('startTime', params.startTime.toString());
     if (params?.endTime) query.append('endTime', params.endTime.toString());
     // Request open incidents of any age (bypasses the server's default 24h
