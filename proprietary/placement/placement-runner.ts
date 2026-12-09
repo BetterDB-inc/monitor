@@ -65,6 +65,7 @@ import {
   type EndState,
   stepsOf,
   ownGateDecisions,
+  PLACEMENT_STEP_PAUSE_MS,
   placementAutoBudget,
   placementBudgetLimits,
 } from './placement-steps';
@@ -1638,11 +1639,17 @@ export class PlacementRunner implements SlotMoveFollower {
       const fresh = await this.store.getPlacementAction(action.id);
       // A monitor can skip past a step held by a full target, so two monitors can
       // claim different steps of one action. The claim order breaks the tie: a claim
-      // gives itself back when another step is running, or was claimed before it.
+      // gives itself back when another step is running, or was claimed before it. It
+      // also gives itself back inside the pause after another step finished, as the pause
+      // `nextMove` checked came from a snapshot taken before the claim.
+      const claimedAt = this.now();
       const sibling = fresh?.steps.find(
         (each) =>
           each.index !== step.index &&
-          (each.state === 'running' ||
+          ((each.state === 'done' &&
+            each.endedAt !== null &&
+            claimedAt - each.endedAt < PLACEMENT_STEP_PAUSE_MS) ||
+            each.state === 'running' ||
             (each.state === 'sending' &&
               (each.claimOrder === null ||
                 claimed.claimOrder === null ||
@@ -3152,6 +3159,19 @@ export class PlacementRunner implements SlotMoveFollower {
           limits: checked.limits,
           retry: true,
         });
+        if (sent.status === 'started') {
+          // The send went out: record the check it went on, even right after a give-back
+          // of the same step, so a step held by its target's memory counts its wait from here.
+          await this.recordGate(
+            this.entryOf(seedId, entry.action.id),
+            move.step.index,
+            checked.gate,
+            now,
+            {},
+            null,
+            true,
+          );
+        }
         if (sent.status === 'blocked' && sent.blockedBy === 'gate') {
           await this.afterGiveBack(
             seedId,
@@ -3230,6 +3250,7 @@ export class PlacementRunner implements SlotMoveFollower {
     now: number,
     flags: Pick<PlacementGateDecision, 'givenBack' | 'tripped'> = {},
     sampled: PlacementStep | null = null,
+    sentNow = false,
   ): Promise<Entry> {
     const decision: PlacementGateDecision = { at: now, stepIndex, result: gate, ...flags };
     let current = entry;
@@ -3247,7 +3268,7 @@ export class PlacementRunner implements SlotMoveFollower {
           ? sameBlockers(last.result, gate)
           : sameResult(last.result, gate);
         if (same) return current;
-        if (gate.allowed && last.givenBack) {
+        if (gate.allowed && last.givenBack && !sentNow) {
           // An allowed check right after the budget recount gave the step back is not
           // stored on its own: the 30-minute wait would start again on every tick that
           // loses the race. Its warnings still go on record, on the give-back.

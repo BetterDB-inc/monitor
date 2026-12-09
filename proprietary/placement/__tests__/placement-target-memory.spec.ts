@@ -815,6 +815,44 @@ describe('a slot move whose targets fill up', () => {
       expect(own.every((each) => each.result.allowed && !each.givenBack)).toBe(true);
     });
 
+    it('keeps the pause after a step ended when a monitor claims another one after that', async () => {
+      await start(['t1', 't2', 't3']);
+      await land('t1');
+      const other = new PlacementRunner({ store, port, now: () => now, newId: () => 'action-9' });
+      other.setGate(stepGate);
+      // The other monitor decided on step 1 while t2 had room; before its claim lands,
+      // this one sends step 2 around the full t2 and that step lands.
+      let raced = false;
+      const claim = store.claimPlacementStep.bind(store);
+      store.claimPlacementStep = async (...args) => {
+        if (!raced) {
+          raced = true;
+          info.t2 = infoText(99_000, 100_000);
+          await runner.tick();
+          port.nodes = port.nodes.map((each) =>
+            each.id === 't3' ? { ...each, slots: [...each.slots, [20, 29]] } : each,
+          );
+          now += 10_000;
+          await runner.followRuns('seed-a');
+          info.t2 = infoText(1_000, 100_000);
+        }
+        return claim(...args);
+      };
+
+      await other.tick();
+
+      expect(raced).toBe(true);
+      expect(await stepStates()).toEqual(['done', 'planned', 'done']);
+      expect(port.sends).toEqual(['t1', 't3']);
+      const own = (await stored()).action.gateDecisions.filter((each) => each.stepIndex === 1);
+      expect(own.some((each) => each.givenBack)).toBe(false);
+
+      now += PLACEMENT_STEP_PAUSE_MS;
+      await other.tick();
+
+      expect(port.sends).toEqual(['t1', 't3', 't2']);
+    });
+
     it('lets only one of two monitors send when both pick the same step at once', async () => {
       await start(['t1', 't2']);
       await land('t1');
@@ -824,6 +862,46 @@ describe('a slot move whose targets fill up', () => {
       await Promise.all([runner.tick(), other.tick()]);
 
       expect(port.sends).toEqual(['t1', 't2']);
+    });
+
+    it('counts the wait of a held step again from the send of the step that went first', async () => {
+      await start(['t1', 't2', 't3']);
+      await land('t1');
+      info.t2 = infoText(99_000, 100_000);
+      const startedAt = now;
+      // The budget recount gives step 2 back until minute 29, then lets it through.
+      const internals = runner as unknown as {
+        overBudget: (...args: unknown[]) => Promise<unknown>;
+      };
+      const real = internals.overBudget.bind(runner);
+      internals.overBudget = async (...args) =>
+        now < startedAt + 29 * 60_000
+          ? { kind: 'budget', scope: 'cluster', detail: 'The budget is taken.' }
+          : real(...args);
+      const minute = async () => {
+        now += 60_000;
+        await runner.tick();
+      };
+
+      await runner.tick();
+      while (port.sends.length < 2) await minute();
+      const sentAt = now;
+      expect(sentAt - startedAt).toBeGreaterThanOrEqual(29 * 60_000);
+      port.nodes = port.nodes.map((each) =>
+        each.id === 't3' ? { ...each, slots: [...each.slots, [20, 29]] } : each,
+      );
+      now += 10_000;
+      await runner.followRuns('seed-a');
+
+      // 31 minutes in, 2 after the send: step 1 has not waited 30 minutes since step 2 went.
+      while (now < startedAt + 31 * 60_000) await minute();
+      expect((await stored()).action.state).toBe('running');
+      while (now < sentAt + 28 * 60_000) await minute();
+      expect((await stored()).action.state).toBe('running');
+      while (now < sentAt + 34 * 60_000) await minute();
+
+      expect(port.sends).toEqual(['t1', 't3']);
+      expect((await stored()).action.state).toBe('verifying');
     });
 
     it('times out a step the budget keeps giving back while another step is held by memory', async () => {
