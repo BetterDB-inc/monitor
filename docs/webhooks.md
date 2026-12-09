@@ -90,6 +90,8 @@ Advanced monitoring events for anomaly detection and performance tracking:
 | `placement.action.completed` | Slot move verified | A finished slot move was measured: it helped, did not help as projected, could not be judged, or made things worse and was kept |
 | `placement.action.rolled_back` | Slot move rolled back | The rollback of a slot move ended, or the guard stopped a slot move |
 | `placement.mode.changed` | Placement mode changed | An admin changed the placement mode of a cluster or paused it in Auto, Auto paused itself, or the monitor dropped Auto to Approve |
+| `scale.recommended` | Scaling recommended | A cluster's [scaling recommendation](scaling-recommendation) to add shards or remove one opened, or its target shard count moved past any target it had |
+| `scale.recommendation_cleared` | Scaling recommendation cleared | A scaling recommendation cleared after 24 measured hours in which it no longer held, was acted on, was turned off, gave way to scale out, or, for scale in, was no longer safe |
 
 ### Enterprise Tier
 
@@ -546,6 +548,8 @@ Every webhook of the cluster receives the event once:
 
 `incidentUrl` opens the incident that holds the event. It is only present when `FRONTEND_URL` is set.
 
+Some checks judge a cluster as a whole, so [one connection raises one alert for all of them](anomaly-detection.md#checks-that-run-once-per-cluster), for example two primaries that claim the same slots. As with `cluster.failover`, every webhook of the cluster receives such an alert once: global webhooks and webhooks scoped to the connection the alert is stored under receive it under that connection, and a webhook scoped to any other connection of the cluster also receives it. In that delivery `connectionId` and `instance` are the connection the webhook is scoped to. The rest is the same, including `incidentUrl` and `nodeUrl`, which open the connection the event is stored under. This applies to the `anomaly.detected` delivery only. Other anomaly alerts reach global webhooks and those of their own connection.
+
 On a cluster the payload also carries `node` and `nodeUrl` for an event that is about one node (see [Failing node on cluster alerts](#failing-node-on-cluster-alerts)).
 
 A finding on a primary that a cluster connection reads but that is not registered, such as `reshard_shard_skew` or `hot_shard`, also carries `nodeAddr`, and its `sourceHost` and `sourcePort` are that primary's address rather than the registered node's. A `topology_divergence` event carries them too when exactly one node disagrees with the rest; when several nodes stand on each side it has no `nodeAddr`, and the nodes are named in the `message` (see [topology_divergence](anomaly-detection.md#topology_divergence)). A `partial_membership` event carries the address of the node that has only partly joined; its `message` names the peers that know it, those that do not, and the `CLUSTER MEET` command to run, and its `value` is the number of peers it has a broken link with (see [partial_membership](anomaly-detection.md#partial_membership)). When no view has an address for the node, the event has no `nodeAddr`. The `message` then says so and gives no command, as it does when the address is a host name or no peer that showed the gap gave a view.
@@ -777,7 +781,7 @@ Fires when the first step of a slot move started from this monitor is sent. A mo
 
 #### placement.action.completed (Pro)
 
-Fires when a finished slot move has been measured on node CPU over `verifyMinutes`, at most 59 minutes (see [Verifying a slot move](./anomaly-detection.md#approving-a-slot-move)). `verdict` is `pass` when the CPU of the hot shard's node dropped as projected, `ineffective` when it dropped by less than `verifyTolerance` (0.5 by default) of what was projected, `inconclusive` when reads were missing (no node CPU for the hot shard's node or a target before the move or during the window, or a primary that had node CPU before the move with too few reads in the window, and neither the node CPU limit nor a `PING` rule broken, with `reason` `no_samples`), when a node of the move was no longer listed in the cluster in most of its `PING` rounds (`node_unlisted`, judged before any other rule, since slots cannot be moved back off a node that left), or when the median CPU of the primaries that neither gave nor took slots ended further from where it was before the move than 30% of that median or 30% of the slot CPU the move carried, whichever is larger (of every primary, against the projection, when the move involved them all), and `worse` when a node got worse and the policy does not roll back (`autoRollback` off). A node that got worse makes the move `worse` even when the rest of the cluster moved, and a target over the node CPU limit or a `PING` rule makes it `worse` even when the node CPU of another primary could not be read, or that target had none from before the move. Each node's CPU and `PING` are judged only on that node's own reads, and only when they cover at least half of the window with at least 3 reads. A `pass` ends the move `succeeded`, and so does a `worse` verdict kept because `autoRollback` is off; `ineffective` and `inconclusive` end it in the state of that name. `worse` lists each node with the rule it broke (`node_cpu_limit`, `trigger_ratio` or `ping`), its `value` and the `limit`. For `ping` the limit is `max(50, abortLatencyMs)` ms, as in the safety checks; a node whose `PING`s mostly failed during the window breaks it whatever the limit, and carries `"failed": true`, with `value` set to the 900 ms `PING` timeout. `state` is how the action ended. `projectedDrop` and `actualDrop` are how much the move was projected to lower, and lowered, the CPU of the hot shard's node as a multiple of the median CPU of the primaries; `actualDrop` is also `value` and `projectedDrop` is `baseline`. `actualDrop` and `value` are `null` when the drop was not measured: for an `inconclusive` verdict, and for a `worse` one judged on the node CPU limit or a `PING` rule while the node CPU of a primary could not be compared. `windowMinutes` is the number of minutes the reads actually covered, within a window of `verifyMinutes` capped at 59 because the monitor keeps an hour of node CPU; it is `null` for a verdict stored without it. A move judged after its reads were dropped, for example when no monitor followed it for an hour, is `inconclusive`. A move rolled back for a `worse` verdict sends [`placement.action.rolled_back`](#placementactionrolled_back-pro) instead. `moves` and `slots` count only the steps that moved slots; a step that was never sent, for example because the gate stayed closed for 30 minutes, is left out. `node` names the hot shard's node. Only the monitor whose write ended the action sends it, once; when that monitor stops between that write and the send, it is not sent.
+Fires when a finished slot move has been measured on node CPU over `verifyMinutes`, at most 59 minutes (see [Verifying a slot move](./anomaly-detection.md#approving-a-slot-move)). `verdict` is `pass` when the CPU of the hot shard's node dropped as projected, `ineffective` when it dropped by less than `verifyTolerance` (0.5 by default) of what was projected, `inconclusive` when reads were missing (no node CPU for the hot shard's node or a target before the move or during the window, or a primary that had node CPU before the move with too few reads in the window, and neither the node CPU limit nor a `PING` rule broken, with `reason` `no_samples`), when a node of the move was no longer listed in the cluster in most of its `PING` rounds (`node_unlisted`, judged before any other rule, since slots cannot be moved back off a node that left), or when the median CPU of the primaries that neither gave nor took slots ended further from where it was before the move than 30% of that median or 30% of the slot CPU the move carried, whichever is larger (of every primary, against the projection, when the move involved them all), and `worse` when a node got worse and the policy does not roll back (`autoRollback` off). A node that got worse makes the move `worse` even when the rest of the cluster moved, and a target over the node CPU limit or a `PING` rule makes it `worse` even when the node CPU of another primary could not be read, or that target had none from before the move. Each node's CPU and `PING` are judged only on that node's own reads, and only when they cover at least half of the window with at least 3 reads. A `pass` ends the move `succeeded`, and so does a `worse` verdict kept because `autoRollback` is off; `ineffective` and `inconclusive` end it in the state of that name. `worse` lists each node with the rule it broke (`node_cpu_limit`, `trigger_ratio` or `ping`), its `value` and the `limit`. For `ping` the limit is `max(50, abortLatencyMs)` ms, as in the safety checks; a node whose `PING`s mostly failed during the window breaks it whatever the limit, and carries `"failed": true`, with `value` set to the 900 ms `PING` timeout. `state` is how the action ended. `projectedDrop` and `actualDrop` are how much the move was projected to lower, and lowered, the CPU of the hot shard's node as a multiple of the median CPU of the primaries; `actualDrop` is also `value` and `projectedDrop` is `baseline`. `actualDrop` and `value` are `null` when the drop was not measured: for an `inconclusive` verdict, and for a `worse` one judged on the node CPU limit or a `PING` rule while the node CPU of a primary could not be compared. `windowMinutes` is the number of minutes the reads actually covered, within a window of `verifyMinutes` capped at 59 because the monitor keeps an hour of node CPU; it is `null` for a verdict stored without it. A move judged after its reads were dropped, for example when no monitor followed it for an hour, is `inconclusive`. A move rolled back for a `worse` verdict sends [`placement.action.rolled_back`](#placementactionrolled_back-pro) instead. `moves` and `slots` count only the steps that moved slots; a step that was never sent, for example because the gate stayed closed for 30 minutes, is left out. `redirects` is present when `MOVED` replies were measured on the nodes that gave up slots: one row per node with `movedPerSecond` (the median over the window, above the node's own rate before the move), `beforePerSecond` (`null` when the node was not read before the move, or its reads then covered less than half of the window, numbered fewer than 3 or stopped before its last third; `movedPerSecond` is then its whole rate), `commandsPerSecond`, `shareOfRequests` (`movedPerSecond` as a share of all the node's requests, redirected ones included), `lastThirdPerSecond` (`null` without two reads in a row inside the last third of the window) and `sustained`, which is `true` when the increase was still there at the end of the window (the slot maps of some clients are stale); the `message` then says so. It is never `true` without a rate from before the move, or without a rate measured inside both the first and the last third of the window. It does not change `verdict`. `node` names the hot shard's node. Only the monitor whose write ended the action sends it, once; when that monitor stops between that write and the send, it is not sent.
 
 ```json
 {
@@ -840,6 +844,72 @@ Fires when the stored [placement mode](./anomaly-detection.md#placement-modes) o
   "actor": { "via": "session", "userId": "2f6c1a9e-3b7d-4e8f-9a0b-1c2d3e4f5a6b", "email": "ops@example.com" },
   "detail": null,
   "timestamp": 1735691100000,
+  "instance": { "host": "valkey.example.com", "port": 6379 }
+}
+```
+
+#### scale.recommended (Pro)
+
+Fires when a cluster's [scaling recommendation](scaling-recommendation) opens, and again when its target shard count rises above the highest target it has had. A snoozed recommendation sends nothing, unless the rise ends the snooze. The event is filed under the cluster's seed connection and, as with a cluster-wide `anomaly.detected`, also sent to webhooks scoped to the cluster's other connections; in that copy `connectionId` is the connection the webhook is scoped to. `direction` is `out` for a recommendation to add shards and `in` for one to [remove a shard](scaling-recommendation.md#scale-in). `rules` lists the rules that fired: `cpu`, `memory` or `memory_forecast`; a scale-in recommendation always lists `cpu` and `memory`. `cpu` and `memory` hold the measured average and busiest primary, as fractions, `null` when the rule did not run: over the window for scale out, over the last 14 days for scale in. `uncappedTarget` is above `targetShards` when the load needs more than double the current count. `link` opens the cluster page, as a full address when `FRONTEND_URL` is set.
+
+```json
+{
+  "clusterId": "conn-1",
+  "clusterName": "orders",
+  "direction": "out",
+  "currentShards": 3,
+  "targetShards": 5,
+  "uncappedTarget": 5,
+  "rules": ["cpu"],
+  "cpu": { "avg": 0.76, "max": 0.83 },
+  "memory": { "avg": null, "max": null },
+  "link": "https://monitor.example.com/cluster?connection=conn-1",
+  "message": "orders: Add 2 shards (3 to 5). CPU averaged 76% across the primaries, busiest 83%.",
+  "timestamp": 1735689600000,
+  "instance": { "host": "valkey.example.com", "port": 6379 }
+}
+```
+
+A recommendation to remove a shard:
+
+```json
+{
+  "clusterId": "conn-1",
+  "clusterName": "orders",
+  "direction": "in",
+  "currentShards": 5,
+  "targetShards": 4,
+  "uncappedTarget": 4,
+  "rules": ["cpu", "memory"],
+  "cpu": { "avg": 0.3, "max": 0.35 },
+  "memory": { "avg": 0.28, "max": 0.31 },
+  "link": "https://monitor.example.com/cluster?connection=conn-1",
+  "message": "orders: Remove 1 shard (5 to 4). On each of the last 14 days, busiest hour included, CPU and memory stayed at or under 40% on average and 60% on the busiest primary. CPU averaged 30%, memory 28%.",
+  "timestamp": 1735689600000,
+  "instance": { "host": "valkey.example.com", "port": 6379 }
+}
+```
+
+#### scale.recommendation_cleared (Pro)
+
+Fires when a scaling recommendation closes. `reason` is `cleared` after 24 hours of measured minutes in which the recommendation no longer held (for scale out, under the line), `acted_on` when the number of slot-owning primaries moved the recommended way (`shardsAfter` is the new count, and `currentShards` the count before), `disabled` when an admin turned the feature, or scale in, off for the cluster, `scale_out` when a recommendation to remove a shard gave way to one to add shards, and `conditions_changed` when a recommendation to remove a shard cleared at once because removing it was no longer safe: the load went over the lines, the projection reached the target, the data no longer fit, an eviction policy appeared, or a primary had no `maxmemory`. After a `conditions_changed` clear, no `scale.recommended` with `direction: in` is sent for 14 days when the load or the projection caused it, and for 24 hours when only the memory checks did, since no scale-in recommendation opens in that time. A snoozed recommendation sends nothing. The other fields and the copies to webhooks of the cluster's other connections are as for `scale.recommended`.
+
+```json
+{
+  "clusterId": "conn-1",
+  "clusterName": "orders",
+  "direction": "out",
+  "currentShards": 3,
+  "targetShards": 5,
+  "uncappedTarget": 5,
+  "rules": ["cpu"],
+  "cpu": { "avg": 0.76, "max": 0.83 },
+  "memory": { "avg": null, "max": null },
+  "reason": "acted_on",
+  "shardsAfter": 5,
+  "link": "https://monitor.example.com/cluster?connection=conn-1",
+  "message": "orders: the shard count went from 3 to 5. BetterDB recommended this change; it was made outside BetterDB. The load after the change is measured next.",
+  "timestamp": 1735696800000,
   "instance": { "host": "valkey.example.com", "port": 6379 }
 }
 ```

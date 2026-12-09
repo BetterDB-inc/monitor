@@ -5,11 +5,13 @@ nav_order: 4.1
 
 # Outcomes
 
-The **Outcomes** page lists every change BetterDB made to a database and whether it helped. It covers three kinds of change:
+The **Outcomes** page lists every change BetterDB made to a database and whether it helped. It covers five kinds of change:
 
 - slot moves made by slot placement (see [Anomaly Detection](anomaly-detection.md#placement-modes))
 - cache proposals that were applied or failed to apply
 - bulk delete runs
+- config changes and cancelled slot migrations from the [Actions page](actions.md)
+- shard count changes that a [scaling recommendation](scaling-recommendation) asked for and that were made outside BetterDB, in either direction
 
 The page stores nothing of its own. It reads the history each feature already keeps, each time it is opened.
 
@@ -44,9 +46,15 @@ Members see who approved a change by user ID only. Admins also see email address
 
 **Bulk deletes.** A run is not measured. The result shows the keys deleted out of the keys matched. A cancelled or failed run is failed.
 
+**Actions.** A config change and the cancel of a stuck slot migration are not measured. A config change that succeeded says on how many nodes it was set and that the values now match; a cancel says the stuck migration stopped. Neither is ever counted as improved. An action that is still running is in progress, one that failed is failed with its message, and one whose revert ran is reverted. A revert is not listed on its own, and proposals that were rejected or expired before they started are not listed. The title links to the action on the Actions page.
+
+**Shard count changes.** When the number of slot-owning primaries grows while a scaling recommendation is open, BetterDB measures the cluster average of the rule that fired (CPU, or memory) for two hours once the slots have stayed put for an hour. The result shows the average before, the projected average (`before × shards before / shards after`) and the average measured. No rule firing in that window is improved, a rule still firing is no change, a higher average is worse, and a window that could not be covered, or a change that could not be judged within 7 days, is inconclusive. See [After the change](scaling-recommendation.md#after-the-change).
+
+When the number of slot-owning primaries drops while a recommendation to remove a shard is open, BetterDB measures the same window. The load is meant to rise, so the verdict reads differently: a window in which no scale-out rule fires is improved, one in which a scale-out rule fires is worse, and a window that could not be covered, in which CPU or memory could not be read, or that could not be judged within 7 days, is inconclusive. See [Scale in](scaling-recommendation.md#scale-in).
+
 ## Licence
 
-Each kind of change needs the licence feature of the page that makes it: slot moves need Anomaly Detection, cache proposals need Cache Intelligence and bulk deletes need Bulk Delete. A kind your licence does not include is not read, and the page says so. If one kind cannot be read, the page says why and still shows the others.
+Each kind of change needs the licence feature of the page that makes it: slot moves and actions need Anomaly Detection, cache proposals need Cache Intelligence, bulk deletes need Bulk Delete, and shard count changes need Scaling Recommendation. A kind your licence does not include is not read, and the page says so. If one kind cannot be read, the page says why and still shows the others.
 
 ## API
 
@@ -59,7 +67,7 @@ The changes of the connection given in the `x-connection-id` header, newest firs
 | Query | Meaning |
 | --- | --- |
 | `from`, `to` | The period in milliseconds since the epoch, whole numbers. `to` defaults to now and `from` to 30 days before `to`. |
-| `kind` | Comma-separated kinds: `slot_move`, `cache_threshold_adjust`, `cache_tool_ttl_adjust`, `cache_invalidate`, `bulk_delete`. |
+| `kind` | Comma-separated kinds: `slot_move`, `cache_threshold_adjust`, `cache_tool_ttl_adjust`, `cache_invalidate`, `bulk_delete`, `config_change`, `migration_cancel`, `scale_out`, `scale_in`. |
 | `range` | A period in milliseconds that ends now by the server's clock. Ignored when `from` or `to` is given. For the next page, send the `from` and `to` of the first response with the cursor and leave `range` out, so the period does not move between pages. |
 | `verdict` | Comma-separated verdicts: `improved`, `no_change`, `worse`, `reverted`, `inconclusive`, `failed`, `pending`, `not_measured`. |
 | `cursor` | The `nextCursor` of the previous page. |

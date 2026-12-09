@@ -1,6 +1,11 @@
 import { SpikeDetector } from '../spike-detector';
 import { MetricBuffer } from '../metric-buffer';
 import { MetricType, AnomalySeverity, AnomalyType } from '../types';
+import {
+  DETECTOR_DEFAULTS,
+  MetricType as ApiMetricType,
+  toSpikeDetectorConfig,
+} from '@app/anomaly/anomaly.types';
 
 /**
  * Helper: fill a buffer with `count` samples of `value` so it passes isReady().
@@ -315,6 +320,44 @@ describe('SpikeDetector', () => {
       expect(result!.message).toContain('above threshold. Value: 500, Threshold: 400 ');
     });
 
+    it('keeps a z-score CRITICAL over an absolute WARNING by default', () => {
+      const buffer = new MetricBuffer(MetricType.ACL_DENIED, 100, MIN_SAMPLES);
+      const detector = new SpikeDetector(
+        MetricType.ACL_DENIED,
+        toSpikeDetectorConfig(DETECTOR_DEFAULTS[ApiMetricType.acl_denied]),
+        { absoluteBelowMean: true },
+      );
+      for (let i = 0; i < 30; i++) buffer.addSample(0, i * 1000);
+      buffer.addSample(40, 30_000);
+      const results = [30_000, 31_000, 32_000].map((t) => detector.detect(buffer, 40, t));
+      const result = results.find((r) => r !== null);
+
+      expect(result!.severity).toBe(AnomalySeverity.CRITICAL);
+      expect(result!.message).toContain('acl_denied spike detected');
+    });
+
+    it('lets an absolute WARNING outrank a z-score CRITICAL when the threshold sets the severity', () => {
+      const buffer = new MetricBuffer(MetricType.CONNECTIONS, 100, MIN_SAMPLES);
+      const config = {
+        warningThreshold: 150,
+        criticalThreshold: 1000,
+        consecutiveRequired: 1,
+        cooldownMs: 0,
+      };
+      for (let i = 0; i < 30; i++) buffer.addSample(100 + (i % 2), i * 1000);
+
+      const byZScore = new SpikeDetector(MetricType.CONNECTIONS, config).detect(buffer, 200, 50000);
+      const result = new SpikeDetector(MetricType.CONNECTIONS, config, {
+        thresholdSetsSeverity: true,
+      }).detect(buffer, 200, 50000);
+
+      expect(byZScore!.severity).toBe(AnomalySeverity.CRITICAL);
+      expect(result!.zScore).toBeGreaterThan(3);
+      expect(result!.severity).toBe(AnomalySeverity.WARNING);
+      expect(result!.threshold).toBe(150);
+      expect(result!.message).toContain('connections above threshold. Value: 200, Threshold: 150 ');
+    });
+
     describe('zScoreCritical', () => {
       const quietBuffer = () => {
         const buffer = new MetricBuffer(MetricType.ERROR_REPLIES, 100, MIN_SAMPLES);
@@ -611,6 +654,236 @@ describe('SpikeDetector', () => {
       detector.updateConfig({ ...detector.getConfig(), warningZScore: 2.2, detectDrops: false });
       expect(detector.getConfig().detectDrops).toBe(true);
       expect(detector.getConfig().warningZScore).toBe(2.2);
+    });
+  });
+  describe('noise floors', () => {
+    const defaultsFor = (metric: ApiMetricType) => toSpikeDetectorConfig(DETECTOR_DEFAULTS[metric]);
+
+    function flatFragmentationBuffer(): MetricBuffer {
+      const buffer = new MetricBuffer(MetricType.FRAGMENTATION_RATIO, 300, 30);
+      for (let i = 0; i < 300; i++) buffer.addSample(i % 2 ? 1.001 : 1.0, i * 1000);
+      return buffer;
+    }
+
+    function feed(detector: SpikeDetector, buffer: MetricBuffer, value: number, polls: number) {
+      const results = [];
+      for (let t = 0; t < polls; t++) {
+        const timestamp = 300_000 + t * 1000;
+        buffer.addSample(value, timestamp);
+        results.push(detector.detect(buffer, value, timestamp));
+      }
+      return results;
+    }
+
+    it('ignores a fragmentation_ratio move from 1.00 to 1.02 with the default floors', () => {
+      const detector = new SpikeDetector(
+        MetricType.FRAGMENTATION_RATIO,
+        defaultsFor(ApiMetricType.fragmentation_ratio),
+      );
+      expect(feed(detector, flatFragmentationBuffer(), 1.02, 5)).toEqual([null, null, null, null, null]);
+    });
+
+    it('raises the old fragmentation_ratio finding when every floor is set to 0', () => {
+      const detector = new SpikeDetector(MetricType.FRAGMENTATION_RATIO, {
+        ...defaultsFor(ApiMetricType.fragmentation_ratio),
+        minAbsoluteChange: 0,
+        minRelativeChange: 0,
+        minStdDev: 0,
+      });
+      const results = feed(detector, flatFragmentationBuffer(), 1.02, 5);
+      expect(results.slice(0, 4)).toEqual([null, null, null, null]);
+      expect(results[4]!.severity).toBe(AnomalySeverity.CRITICAL);
+      expect(results[4]!.message).toContain('fragmentation_ratio spike detected');
+    });
+
+    it('raises a real fragmentation_ratio jump as a WARNING from the absolute threshold', () => {
+      const detector = new SpikeDetector(
+        MetricType.FRAGMENTATION_RATIO,
+        defaultsFor(ApiMetricType.fragmentation_ratio),
+        { thresholdSetsSeverity: true },
+      );
+      const results = feed(detector, flatFragmentationBuffer(), 1.6, 5);
+      expect(results.slice(0, 4)).toEqual([null, null, null, null]);
+      expect(Math.abs(results[4]!.zScore)).toBeGreaterThan(3);
+      expect(results[4]!.severity).toBe(AnomalySeverity.WARNING);
+      expect(results[4]!.message).toContain('fragmentation_ratio above threshold');
+    });
+
+    it('never gates the absolute threshold path', () => {
+      const detector = new SpikeDetector(MetricType.FRAGMENTATION_RATIO, {
+        ...defaultsFor(ApiMetricType.fragmentation_ratio),
+        minAbsoluteChange: 10,
+      });
+      const results = feed(detector, flatFragmentationBuffer(), 1.6, 5);
+      expect(results.slice(0, 4)).toEqual([null, null, null, null]);
+      expect(results[4]!.severity).toBe(AnomalySeverity.WARNING);
+      expect(results[4]!.message).toContain('fragmentation_ratio above threshold');
+    });
+
+    function zeroSlowlogBuffer(): MetricBuffer {
+      const buffer = new MetricBuffer(MetricType.SLOWLOG_LAST_ID, 300, 30);
+      for (let i = 0; i < 299; i++) buffer.addSample(0, i * 1000);
+      return buffer;
+    }
+
+    it('ignores a single new slowlog entry', () => {
+      const detector = new SpikeDetector(
+        MetricType.SLOWLOG_LAST_ID,
+        defaultsFor(ApiMetricType.slowlog_last_id),
+      );
+      const buffer = zeroSlowlogBuffer();
+      buffer.addSample(1, 299_000);
+      expect(detector.detect(buffer, 1, 299_000)).toBeNull();
+    });
+
+    it('raises five new slowlog entries with z measured against the stddev floor', () => {
+      const detector = new SpikeDetector(
+        MetricType.SLOWLOG_LAST_ID,
+        defaultsFor(ApiMetricType.slowlog_last_id),
+      );
+      const buffer = zeroSlowlogBuffer();
+      buffer.addSample(5, 299_000);
+      const mean = buffer.getMean();
+      const usedStdDev = Math.max(buffer.getStdDev(), 0.5);
+
+      const result = detector.detect(buffer, 5, 299_000);
+
+      expect(result!.severity).toBe(AnomalySeverity.CRITICAL);
+      expect(result!.stdDev).toBe(usedStdDev);
+      expect(result!.zScore).toBeCloseTo((5 - mean) / usedStdDev, 10);
+      expect(result!.message).toContain(`Z-score: ${((5 - mean) / usedStdDev).toFixed(2)}`);
+    });
+
+    function quietCpuBuffer(): MetricBuffer {
+      const buffer = new MetricBuffer(MetricType.CPU_UTILIZATION, 300, 30);
+      for (let i = 0; i < 300; i++) buffer.addSample(1.5 + (i % 2 ? 0.1 : -0.1), i * 1000);
+      return buffer;
+    }
+
+    it('ignores cpu_utilization moving under a tenth of a core', () => {
+      const detector = new SpikeDetector(MetricType.CPU_UTILIZATION, {
+        ...defaultsFor(ApiMetricType.cpu_utilization),
+        detectDrops: true,
+      });
+      expect(feed(detector, quietCpuBuffer(), 2.2, 3)).toEqual([null, null, null]);
+    });
+
+    it('raises cpu_utilization at 40% and prints it as a percentage', () => {
+      const detector = new SpikeDetector(MetricType.CPU_UTILIZATION, {
+        ...defaultsFor(ApiMetricType.cpu_utilization),
+        detectDrops: true,
+      });
+      const results = feed(detector, quietCpuBuffer(), 40, 3);
+      expect(results[2]!.severity).toBe(AnomalySeverity.CRITICAL);
+      expect(results[2]!.message).toContain('Value: 40.0%, Baseline: ');
+      expect(results[2]!.message).toMatch(/Baseline: \d+\.\d%/);
+    });
+
+    it('resets the consecutive run when a sample fails a floor', () => {
+      const buffer = new MetricBuffer(MetricType.CONNECTIONS, 100, MIN_SAMPLES);
+      for (let i = 0; i < 30; i++) buffer.addSample(100 + (i % 2), i * 1000);
+      const detector = new SpikeDetector(MetricType.CONNECTIONS, {
+        warningZScore: 2,
+        criticalZScore: 3,
+        consecutiveRequired: 3,
+        cooldownMs: 0,
+        minAbsoluteChange: 5,
+      });
+
+      expect(detector.detect(buffer, 110, 1_000)).toBeNull();
+      expect(detector.detect(buffer, 103, 2_000)).toBeNull();
+      expect(detector.detect(buffer, 110, 3_000)).toBeNull();
+      expect(detector.detect(buffer, 110, 4_000)).toBeNull();
+      expect(detector.detect(buffer, 110, 5_000)).not.toBeNull();
+    });
+
+    it.each([
+      ['minimum change', { minAbsoluteChange: 5 }],
+      ['minimum relative change', { minRelativeChange: 0.05 }],
+    ])('resets the run on a below-floor drop with drops off (%s)', (_, floor) => {
+      const buffer = new MetricBuffer(MetricType.CONNECTIONS, 100, MIN_SAMPLES);
+      for (let i = 0; i < 30; i++) buffer.addSample(100 + (i % 2), i * 1000);
+      const detector = new SpikeDetector(MetricType.CONNECTIONS, {
+        warningZScore: 2,
+        criticalZScore: 3,
+        consecutiveRequired: 3,
+        cooldownMs: 0,
+        ...floor,
+      });
+
+      expect(detector.detect(buffer, 120, 1_000)).toBeNull();
+      expect(detector.detect(buffer, 99, 2_000)).toBeNull();
+      expect(detector.detect(buffer, 120, 3_000)).toBeNull();
+      expect(detector.detect(buffer, 120, 4_000)).toBeNull();
+      expect(detector.detect(buffer, 120, 5_000)!.severity).toBe(AnomalySeverity.CRITICAL);
+    });
+
+    it('keeps a below-mean absolute breach in the run when it fails a floor', () => {
+      const buffer = new MetricBuffer(MetricType.CONNECTIONS, 100, MIN_SAMPLES);
+      for (let i = 0; i < 30; i++) buffer.addSample(100 + (i % 2), i * 1000);
+      const detector = new SpikeDetector(
+        MetricType.CONNECTIONS,
+        {
+          warningThreshold: 90,
+          consecutiveRequired: 3,
+          cooldownMs: 0,
+          minAbsoluteChange: 5,
+        },
+        { absoluteBelowMean: true },
+      );
+
+      expect(detector.detect(buffer, 120, 1_000)).toBeNull();
+      expect(detector.detect(buffer, 99, 2_000)).toBeNull();
+      expect(detector.detect(buffer, 120, 3_000)).not.toBeNull();
+    });
+
+    it('applies the relative floor against the mean', () => {
+      const buffer = new MetricBuffer(MetricType.CONNECTIONS, 100, MIN_SAMPLES);
+      for (let i = 0; i < 30; i++) buffer.addSample(100 + (i % 2), i * 1000);
+      const relative = new SpikeDetector(MetricType.CONNECTIONS, {
+        consecutiveRequired: 1,
+        cooldownMs: 0,
+        minRelativeChange: 0.2,
+      });
+      expect(relative.detect(buffer, 110, 1_000)).toBeNull();
+      expect(relative.detect(buffer, 130, 2_000)).not.toBeNull();
+    });
+
+    it('lets any change over a zero mean clear the relative floor', () => {
+      const zeros = new MetricBuffer(MetricType.BLOCKED_CLIENTS, 100, MIN_SAMPLES);
+      for (let i = 0; i < 30; i++) zeros.addSample(0, i * 1000);
+      const onZeroMean = new SpikeDetector(MetricType.BLOCKED_CLIENTS, {
+        consecutiveRequired: 1,
+        cooldownMs: 0,
+        minRelativeChange: 10,
+        minStdDev: 0.5,
+      });
+      expect(zeros.getMean()).toBe(0);
+      expect(onZeroMean.detect(zeros, 0, 30_000)).toBeNull();
+      expect(onZeroMean.detect(zeros, 4, 31_000)).not.toBeNull();
+    });
+
+    it('applies the floors to drops', () => {
+      const buffer = new MetricBuffer(MetricType.CPU_UTILIZATION, 100, MIN_SAMPLES);
+      for (let i = 0; i < 30; i++) buffer.addSample(50 + (i % 2), i * 1000);
+      const detector = new SpikeDetector(MetricType.CPU_UTILIZATION, {
+        detectDrops: true,
+        consecutiveRequired: 1,
+        cooldownMs: 0,
+        minAbsoluteChange: 10,
+      });
+      expect(detector.detect(buffer, 45, 1_000)).toBeNull();
+      expect(detector.detect(buffer, 20, 2_000)!.anomalyType).toBe(AnomalyType.DROP);
+    });
+
+    it('prints small values with up to two decimals', () => {
+      const buffer = new MetricBuffer(MetricType.BLOCKED_CLIENTS, 100, MIN_SAMPLES);
+      for (let i = 0; i < 30; i++) buffer.addSample(1 + (i % 2) * 0.25, i * 1000);
+      const detector = new SpikeDetector(MetricType.BLOCKED_CLIENTS, {
+        consecutiveRequired: 1,
+        cooldownMs: 0,
+      });
+      expect(detector.detect(buffer, 6.5, 1_000)!.message).toContain('Value: 6.5, Baseline: 1.13 ');
     });
   });
 });

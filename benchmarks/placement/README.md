@@ -31,6 +31,8 @@ start when any of them differs.
 | B1 | One of 6 shards at 3x the median by slot CPU over 200 warm slots; then with 200k µs/s of CPU on every node that no slot accounts for | One action, every step done, verdict `pass` on node CPU, and the shard ends at or under `resolveRatio` by slot CPU. The 7 days without a further action wait for the proposer |
 | B5a | After the B1 move with overhead, a target gets 600k µs/s more CPU and ends over `nodeCpuLimit` | Verdict `worse` naming the target, a rollback action moves every step back, the slots are on the source, the move ends `rolled_back`, the source is quarantined and the Auto gate says so, and the action keeps the node CPU before, the projection and the measured load |
 | B5b | The B1 move with overhead, but the CPU of the moved slots stays on the source | Verdict `ineffective`, nothing rolled back, the slots stay on the targets, the source is quarantined |
+| B5c | The B1 move with overhead; 30% of the moved slots' requests keep going to the source as `MOVED` | Verdict `ineffective`, nothing rolled back, `explanation` `stale_slot_maps` with the source's row `sustained` at about 30% of the moved slots' request rate, and the Auto gate holds the next move as `stale_clients` |
+| B5c | The same with clients that refresh after the first `MOVED` (a burst in the first 10 s) | No row `sustained`, no `explanation`, verdict as B1 |
 | B6 | The target's PING goes to 200 ms while a step runs | One `CANCELSLOTMIGRATIONS` within 6 s, no further step, the action ends `aborted` with the trip as its message, and one WARNING event, resolved when the action ends |
 | B6 | The same, with a slot migration on the source the action did not start; a person's Cancel while it runs | No cancel is sent, the action waits in `aborted_pending` naming the other job, the Cancel answers `409` naming it, and the action ends `aborted` once its own step is done, or is verified when that was its last step |
 | B6 | The source's PING goes to 200 ms while a step of the B5a rollback runs | One `CANCELSLOTMIGRATIONS` within 6 s; the rollback and the move it rolls back end `rollback_failed` |
@@ -41,11 +43,12 @@ start when any of them differs.
 | B11 | The monitor restarts while a step runs; the monitor dies between sending `MIGRATESLOTS` and its reply | The new runner adopts the job as ours, the budget counts it, each step is sent once, the action succeeds and the verdict is `pass` |
 | B12 | The same cluster as two seed connections, two runners on one store, the runner of the running step killed | Two clicks start one action, the survivor follows the job and sends the next step, each step is sent once, and the lock is free afterwards |
 | B12, in Auto | Two monitors on one store, each offered a plan on its own connection, and the two plans share no node | One action starts on the pass, and the other plan starts once it has ended |
-| Every runner scenario, in Auto | B1, B5, B6, B7, B10, B11 and B12 again, each move offered to the real `PlacementProposer`, with twice the Approve budget so Auto's half matches it (B7 keeps Auto's own) | The same expectations, and every move is approved by the system, stores the CPU rate of its source from before it starts, and Auto asks to pause only on a slot migration it did not start; B6 with the other job asks to pause once, on that job |
+| Every runner scenario, in Auto | B1, B5, B5c, B6, B7, B10, B11 and B12 again, each move offered to the real `PlacementProposer`, with twice the Approve budget so Auto's half matches it (B7 keeps Auto's own) | The same expectations, and every move is approved by the system, stores the CPU rate of its source from before it starts, and Auto asks to pause only on a slot migration it did not start; B6 with the other job asks to pause once, on that job |
 | B8 | Self-hosted control | Supported; every mode available |
 | B8 | ElastiCache host name; the provider override | `provider_managed`; Approve and Auto refused, Recommend available |
 | B8 | Self-hosted EC2 host with Amazon Linux in the OS field | Supported; the OS field is never a managed signal |
 | B8 | `NOPERM` on a slot move; a renamed command; Valkey 8.1 | `acl`, `command_unavailable`, `server_version`; Approve and Auto refused |
+| B8 | A primary loads a module without atomic slot migration support in `INFO modules`; a slot move refused naming a module while `INFO modules` cannot be read | `module_unsupported`; Approve and Auto refused, Recommend available |
 | B8 | `METRICS_SLOT_STATS_TOP_N=0` | `slot_stats_off`; only Observe |
 | B8 | `STORAGE_TYPE=memory` | `memory_storage`; Approve and Auto refused, Recommend clean |
 
@@ -53,7 +56,7 @@ The B2 hash-tag variants read key names from a fake node built from the model,
 through the same product functions the anomaly service calls. B8's count of
 write commands still waits: the emulated cluster below has no support facts.
 
-B1, B5, B6, B7, B10, B11 and B12 run the real `PlacementRunner` on the real memory storage
+B1, B5, B5c, B6, B7, B10, B11 and B12 run the real `PlacementRunner` on the real memory storage
 against `src/executor.ts`, an emulated cluster. `MIGRATESLOTS` moves slot
 ownership after a time that grows with the bytes of the keys it moves,
 `GETSLOTMIGRATIONS` lists the running, finished and cancelled jobs, and
@@ -62,8 +65,11 @@ scenario slows a node, and the runner's guard pings once per simulated second.
 A port can die after a send and before its reply. Each node's CPU counter
 adds the CPU of the slots it owns, a fixed overhead, and any extra a scenario
 gives it; a scenario can also keep a slot's CPU on its old node after the slot
-moves. The runner reads the counters every 15 simulated seconds, as the
-monitor reads `INFO cpu`, and judges each finished move on them. B7 turns
+moves. Each node also counts its commands and the `MOVED` replies of clients
+that keep sending a share of a moved slot's requests to its old owner (for good,
+or only for a few seconds once they refresh). The runner reads the counters every
+15 simulated seconds, as the monitor reads `INFO cpu stats errorstats`, and judges
+each finished move on them. B7 turns
 `autoRollback` off: its moves stack onto the same targets in a static load, and
 rollbacks skip the byte budget that B7 checks. The port restates what the anomaly service checks before a
 run: an open action or a running migration refuses it, and the real placement

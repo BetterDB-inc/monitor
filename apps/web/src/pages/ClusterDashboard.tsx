@@ -27,6 +27,7 @@ import { ReplicationLag } from '../components/cluster/ReplicationLag';
 import { SlotMigrations } from '../components/cluster/SlotMigrations';
 import { RaftHealthPanel } from '../components/cluster/RaftHealthPanel';
 import { PlacementCard } from '../components/cluster/PlacementCard';
+import { ScaleRecommendationCard } from '../components/cluster/ScaleRecommendationCard';
 import {
   ClusterDisagreements,
   ClusterDisagreementsLoading,
@@ -321,6 +322,8 @@ export function ClusterDashboard() {
           </div>
 
           <PlacementCard connectionId={currentConnection?.id} />
+
+          <ScaleRecommendationCard connectionId={currentConnection?.id} />
 
           {/* Top Slots */}
           <Card>

@@ -1,6 +1,11 @@
 import {
+  ACTION_APPROVED_TTL_MS,
+  ACTION_PROPOSAL_TTL_MS,
   defaultPlacementSettings,
+  Feature,
   OUTCOME_SOURCE_CAP,
+  type Action,
+  type ActionListParams,
   PROPOSAL_DEFAULT_EXPIRY_MS,
   type PlacementAction,
   type PlacementActionListParams,
@@ -14,6 +19,8 @@ import type { ConnectionRegistry } from '@app/connections/connection-registry.se
 import { PlacementOutcomeSource } from '../sources/placement-outcome.source';
 import { CacheProposalOutcomeSource } from '../sources/cache-proposal-outcome.source';
 import { BulkDeleteOutcomeSource } from '../sources/bulk-delete-outcome.source';
+import { ActionOutcomeSource } from '../sources/action-outcome.source';
+import { OutcomesModule } from '../outcomes.module';
 
 const NOW = Date.UTC(2026, 11, 1, 12, 0);
 const HOUR = 60 * 60_000;
@@ -259,5 +266,116 @@ describe('BulkDeleteOutcomeSource', () => {
 
     expect(read.records).toHaveLength(OUTCOME_SOURCE_CAP);
     expect(read.truncated).toBe(true);
+  });
+});
+
+function genericAction(id: string, overrides: Partial<Action> = {}): Action {
+  return {
+    id,
+    connectionId: 'seed',
+    kind: 'config_set',
+    state: 'succeeded',
+    modeAtCreation: 'approve',
+    findingKey: `drift:loglevel:${id}`,
+    title: `Set loglevel to notice (${id})`,
+    reason: 'Because.',
+    nodeIds: ['n1'],
+    commands: [],
+    payload: {
+      source: 'drift',
+      parameter: 'loglevel',
+      target: 'notice',
+      persist: false,
+      nodes: [],
+    },
+    gateDecisions: [],
+    proposedBy: 'system',
+    approvedBy: null,
+    rejectedReason: null,
+    result: { nodes: [], verified: true, warnings: [] },
+    revertOf: null,
+    revertedBy: null,
+    createdAt: NOW - 2 * HOUR,
+    approvedAt: NOW - 2 * HOUR,
+    startedAt: NOW - HOUR,
+    endedAt: NOW - HOUR,
+    expiresAt: NOW + DAY,
+    message: null,
+    ...overrides,
+  };
+}
+
+function actionStorage(actions: Action[], pageSize = 2) {
+  const listActions = jest.fn(async (_connectionId: string, params: ActionListParams) => {
+    const start = params.cursor ? Number(params.cursor) : 0;
+    const items = actions.slice(start, start + pageSize);
+    const next = start + pageSize;
+    return { items, nextCursor: next < actions.length ? String(next) : null };
+  });
+  return { listActions };
+}
+
+describe('ActionOutcomeSource', () => {
+  it('reads from the earliest an action started in the window could have been proposed', async () => {
+    const storage = actionStorage([]);
+    const source = new ActionOutcomeSource(storage as unknown as StoragePort);
+    await source.read('seed', NOW - DAY, NOW);
+    expect(storage.listActions).toHaveBeenCalledWith('seed', {
+      createdFrom: NOW - DAY - ACTION_PROPOSAL_TTL_MS - ACTION_APPROVED_TTL_MS,
+      cursor: undefined,
+      limit: 200,
+    });
+  });
+
+  it('follows every page, keeps actions started in the window and leaves out reverts', async () => {
+    const storage = actionStorage([
+      genericAction('late', { startedAt: NOW + HOUR }),
+      genericAction('a1', { revertedBy: 'r1' }),
+      genericAction('r1', { revertOf: 'a1' }),
+      genericAction('never', { state: 'rejected', startedAt: null }),
+      genericAction('before', { startedAt: NOW - 2 * DAY }),
+      genericAction('a2', { state: 'running', endedAt: null }),
+    ]);
+    const source = new ActionOutcomeSource(storage as unknown as StoragePort);
+
+    const read = await source.read('seed', NOW - DAY, NOW);
+
+    expect(storage.listActions).toHaveBeenCalledTimes(3);
+    expect(read.truncated).toBe(false);
+    expect(read.records.map((each) => [each.sourceId, each.verdict])).toEqual([
+      ['a1', 'reverted'],
+      ['a2', 'pending'],
+    ]);
+  });
+
+  it('reads the actions of a cluster member from its seed', async () => {
+    const storage = actionStorage([]);
+    const registry = { getConfig: jest.fn(() => ({ membership: { seedId: 'seed' } })) };
+    const source = new ActionOutcomeSource(
+      storage as unknown as StoragePort,
+      registry as unknown as ConnectionRegistry,
+    );
+    expect(source.storedUnder('member')).toBe('seed');
+    await source.read('member', NOW - DAY, NOW);
+    expect(storage.listActions.mock.calls[0][0]).toBe('seed');
+  });
+
+  it('stops at the cap and says it was truncated', async () => {
+    const actions = Array.from({ length: OUTCOME_SOURCE_CAP + 5 }, (_, index) =>
+      genericAction(`a${index}`, { startedAt: NOW - index }),
+    );
+    const source = new ActionOutcomeSource(actionStorage(actions, 200) as unknown as StoragePort);
+
+    const read = await source.read('seed', NOW - DAY, NOW);
+
+    expect(read.records).toHaveLength(OUTCOME_SOURCE_CAP);
+    expect(read.truncated).toBe(true);
+  });
+
+  it('is a source of the outcomes module, under the anomaly detection feature', () => {
+    const providers = Reflect.getMetadata('providers', OutcomesModule) as unknown[];
+    expect(providers).toContain(ActionOutcomeSource);
+    const source = new ActionOutcomeSource(actionStorage([]) as unknown as StoragePort);
+    expect([source.source, source.feature]).toEqual(['action', Feature.ANOMALY_DETECTION]);
   });
 });

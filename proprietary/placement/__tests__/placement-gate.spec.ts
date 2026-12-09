@@ -72,8 +72,10 @@ function facts(change: (facts: PlacementGateFacts) => void = () => {}): Placemen
     moveBytes: 0,
     sourceTriggerFiredAt: FIRED_AT,
     quarantinedShardIds: [],
+    staleClients: null,
     churnSlots: null,
     actionMoves: [],
+    levelFirings: [],
     unreadable: [],
   };
   change(built);
@@ -486,9 +488,9 @@ describe('placementGate', () => {
         [],
       ],
       [
-        'an exempt symptom from before the trigger',
+        'load on the source from before the trigger, while the trigger fires',
         incident('active', [['cpu_utilization', 's1', FIRED_AT - 1]]),
-        ['incident:source:s1'],
+        [],
       ],
       [
         'an exempt symptom and another signal',
@@ -544,6 +546,161 @@ describe('placementGate', () => {
       ],
     ])('reads an incident with %s', (_, change, expected) => {
       expect(kindsOf(gate(facts(change)))).toEqual(expected);
+    });
+
+    const MINUTE = 60_000;
+    const SUSTAIN = settings().sustainMinutes * MINUTE;
+
+    it.each([
+      [
+        'the load that set off the trigger, opened before it fired',
+        incident('active', [
+          ['ops_per_sec', 's1', FIRED_AT - SUSTAIN - MINUTE],
+          ['output_kbps', 's1', FIRED_AT - SUSTAIN - MINUTE],
+          ['connections', 's1', FIRED_AT - SUSTAIN - MINUTE],
+          ['cpu_utilization', 's1', FIRED_AT - SUSTAIN],
+        ]),
+        [],
+      ],
+      [
+        'load on the source that is still opening new signals',
+        incident('active', [
+          ['ops_per_sec', 's1', NOW - MINUTE],
+          ['load_saturation', 's1', NOW],
+          ['input_kbps', 's1', NOW],
+        ]),
+        [],
+      ],
+      [
+        'command_p99 on the source from before the trigger',
+        incident('active', [['command_p99', 's1', FIRED_AT - 1]]),
+        ['incident:source:s1'],
+      ],
+    ])('lets a firing hot source through with %s', (_, change, expected) => {
+      expect(kindsOf(gate(facts(change)))).toEqual(expected);
+    });
+
+    it('blocks load on the source that is still moving when the trigger has not fired', () => {
+      const built = facts((f) => {
+        incident('active', [['ops_per_sec', 's1', NOW - MINUTE]])(f);
+        f.sourceTriggerFiredAt = null;
+      });
+      expect(kindsOf(gate(built))).toEqual(['incident:source:s1']);
+    });
+
+    it.each([
+      [
+        'a connections step the monitor itself caused, quiet for the sustain window',
+        incident('active', [
+          ['connections', 't1', NOW - SUSTAIN],
+          ['connections', 's1', NOW - SUSTAIN - MINUTE],
+        ]),
+        [],
+      ],
+      [
+        'tiny memory and fragmentation shifts on an idle target, long quiet',
+        incident('active', [
+          ['memory_used', 't1', NOW - 2 * SUSTAIN],
+          ['fragmentation_ratio', 't1', NOW - SUSTAIN - 1],
+          ['memory_used', 't2', NOW - SUSTAIN],
+        ]),
+        [],
+      ],
+      [
+        'a level signal that fired again inside the sustain window',
+        incident('active', [
+          ['memory_used', 't1', NOW - 2 * SUSTAIN],
+          ['memory_used', 't1', NOW - MINUTE],
+        ]),
+        ['incident:target:t1'],
+      ],
+      [
+        'a level signal that fired again in another incident',
+        (f: PlacementGateFacts) => {
+          incident('degraded', [['fragmentation_ratio', 't1', NOW - 2 * SUSTAIN]])(f);
+          incident('active', [['fragmentation_ratio', 't1', NOW - MINUTE]])(f);
+        },
+        ['incident:target:t1'],
+      ],
+      [
+        'a long quiet signal that is not a level of load or memory',
+        incident('degraded', [
+          ['slowlog_last_id', 't1', NOW - 4 * SUSTAIN],
+          ['error_replies', 's1', NOW - 4 * SUSTAIN],
+          ['evicted_keys', 't2', NOW - 4 * SUSTAIN],
+        ]),
+        ['incident:source:s1', 'incident:target:t1', 'incident:target:t2'],
+      ],
+      [
+        'a quiet level signal in a failover incident',
+        incident('active', [['connections', 't1', NOW - 2 * SUSTAIN]], ['node_failover']),
+        ['failover:target:t1', 'incident:target:t1'],
+      ],
+    ])('reads an incident with %s', (_, change, expected) => {
+      expect(kindsOf(gate(facts(change)))).toEqual(expected);
+    });
+
+    it.each([
+      [5, []],
+      [10, ['incident:target:t1']],
+    ])(
+      'judges a level signal as settled against a sustain window of %i minutes',
+      (sustainMinutes, expected) => {
+        const built = facts(incident('active', [['connections', 't1', NOW - 6 * MINUTE]]));
+        expect(kindsOf(gate(built, 'approve', settings({ sustainMinutes })))).toEqual(expected);
+      },
+    );
+
+    it('keeps a level signal that recovered inside the sustain window', () => {
+      const built = facts((f) => {
+        incident('active', [['memory_used', 't1', NOW - 2 * SUSTAIN]])(f);
+        f.levelFirings = [{ metricType: 'memory_used', nodeId: 't1', openedAt: NOW - MINUTE }];
+      });
+      expect(kindsOf(gate(built))).toEqual(['incident:target:t1']);
+    });
+
+    it('keeps a level signal whose later recovered firing is inside a longer sustain window', () => {
+      const built = facts((f) => {
+        incident('active', [['memory_used', 't1', NOW - 180 * MINUTE]])(f);
+        f.levelFirings = [{ metricType: 'memory_used', nodeId: 't1', openedAt: NOW - 90 * MINUTE }];
+      });
+      expect(kindsOf(gate(built, 'approve', settings({ sustainMinutes: 120 })))).toEqual([
+        'incident:target:t1',
+      ]);
+    });
+
+    it('settles a level signal once its recovered firing is also outside the sustain window', () => {
+      const built = facts((f) => {
+        incident('active', [['memory_used', 't1', NOW - 2 * SUSTAIN]])(f);
+        f.levelFirings = [
+          { metricType: 'memory_used', nodeId: 't1', openedAt: NOW - 2 * SUSTAIN },
+        ];
+      });
+      expect(kindsOf(gate(built))).toEqual([]);
+    });
+
+    it('does not settle a level signal when the firing read stops inside the sustain window', () => {
+      const built = facts((f) => {
+        incident('active', [['memory_used', 't1', NOW - 180 * MINUTE]])(f);
+        f.levelFirings = [
+          { metricType: 'memory_used', nodeId: 't1', openedAt: NOW - 180 * MINUTE },
+        ];
+        f.levelCoveredFrom = NOW - 30 * MINUTE;
+      });
+      expect(kindsOf(gate(built, 'approve', settings({ sustainMinutes: 120 })))).toEqual([
+        'incident:target:t1',
+      ]);
+    });
+
+    it('settles a level signal when the capped read still covers the sustain window', () => {
+      const built = facts((f) => {
+        incident('active', [['memory_used', 't1', NOW - 180 * MINUTE]])(f);
+        f.levelFirings = [
+          { metricType: 'memory_used', nodeId: 't1', openedAt: NOW - 180 * MINUTE },
+        ];
+        f.levelCoveredFrom = NOW - 180 * MINUTE;
+      });
+      expect(kindsOf(gate(built, 'approve', settings({ sustainMinutes: 120 })))).toEqual([]);
     });
 
     const moving =
@@ -647,6 +804,29 @@ describe('placementGate', () => {
       ['coverage', facts((f) => (nodeOf(f, 't2').collected = false)), settings(), 'coverage'],
       ['quarantined', facts((f) => (f.quarantinedShardIds = ['s1'])), settings(), 'quarantined'],
       ['outside_window', facts(), outsideWindow, 'outside_window'],
+      [
+        'stale_clients',
+        facts(
+          (f) =>
+            (f.staleClients = {
+              actionId: 'action-1',
+              verifiedAt: NOW - 60_000,
+              rows: [
+                {
+                  nodeId: 't1',
+                  movedPerSecond: 1240.4,
+                  beforePerSecond: 0,
+                  commandsPerSecond: 19_000,
+                  shareOfRequests: 0.06,
+                  lastThirdPerSecond: 1200,
+                  sustained: true,
+                },
+              ],
+            }),
+        ),
+        settings(),
+        'stale_clients',
+      ],
     ];
 
     it.each(autoOnly)('blocks %s in auto and warns in approve', (_, built, policy, kind) => {
@@ -746,6 +926,21 @@ describe('placementGate', () => {
         f.budget.jobsUsed = 99;
         f.paused = true;
         f.quarantinedShardIds = ['s1'];
+        f.staleClients = {
+          actionId: 'action-1',
+          verifiedAt: NOW - 60_000,
+          rows: [
+            {
+              nodeId: 't1',
+              movedPerSecond: 500,
+              beforePerSecond: 0,
+              commandsPerSecond: 20_000,
+              shareOfRequests: 0.02,
+              lastThirdPerSecond: 500,
+              sustained: true,
+            },
+          ],
+        };
         f.churnSlots = { cooldown: 3, noReturn: 3 };
         f.openEvents.push(
           { metricType: 'ghost_membership', nodeId: null, openedAt: NOW },

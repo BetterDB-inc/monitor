@@ -613,15 +613,23 @@ describe('AnomalyService', () => {
       expect(slowlogEvents()).toHaveLength(0);
     });
 
-    it('raises one critical slowlog_last_id when the external count rises by 2', async () => {
+    it('does not raise slowlog_last_id when the external count rises by 2', async () => {
       slowLogAnalytics.getExternalEntryCount.mockReturnValue(0);
       for (let i = 0; i < 30; i++) await poll();
       slowLogAnalytics.getExternalEntryCount.mockReturnValue(2);
       await poll();
+      expect(slowlogEvents()).toHaveLength(0);
+    });
+
+    it('raises one critical slowlog_last_id when the external count rises by 5', async () => {
+      slowLogAnalytics.getExternalEntryCount.mockReturnValue(0);
+      for (let i = 0; i < 30; i++) await poll();
+      slowLogAnalytics.getExternalEntryCount.mockReturnValue(5);
+      await poll();
       const events = slowlogEvents();
       expect(events).toHaveLength(1);
       expect(events[0].severity).toBe(AnomalySeverity.CRITICAL);
-      expect(events[0].value).toBe(2);
+      expect(events[0].value).toBe(5);
     });
   });
 
@@ -986,6 +994,16 @@ describe('AnomalyService', () => {
       expect(detectors.has(MetricType.CPU_UTILIZATION)).toBe(true);
     });
 
+    it('lets only the fragmentation_ratio threshold set the severity', async () => {
+      await poll();
+      const detectors: Map<MetricType, any> = (service as any).detectors.get('conn-1');
+      const setsSeverity = (metric: MetricType) =>
+        detectors.get(metric).options.thresholdSetsSeverity;
+      expect(setsSeverity(MetricType.FRAGMENTATION_RATIO)).toBe(true);
+      expect(setsSeverity(MetricType.ACL_DENIED)).toBe(false);
+      expect(setsSeverity(MetricType.CONNECTIONS)).toBe(false);
+    });
+
     it('CPU detector has detectDrops enabled', async () => {
       await poll();
       const detectors: Map<MetricType, any> = (service as any).detectors.get('conn-1');
@@ -993,13 +1011,27 @@ describe('AnomalyService', () => {
       expect(config.detectDrops).toBe(true);
     });
 
-    it('CPU detector uses DEFAULT_SPIKE_CONFIG thresholds, not connections', async () => {
-      const { DEFAULT_SPIKE_CONFIG } = await import('@app/anomaly/anomaly.types');
+    it('CPU detector uses its own defaults with the CPU noise floors, not connections', async () => {
+      const { DETECTOR_DEFAULTS } = await import('@app/anomaly/anomaly.types');
       await poll();
       const detectors: Map<MetricType, any> = (service as any).detectors.get('conn-1');
       const config = detectors.get(MetricType.CPU_UTILIZATION).getConfig();
-      expect(config.warningZScore).toBe(DEFAULT_SPIKE_CONFIG.warningZScore);
-      expect(config.criticalZScore).toBe(DEFAULT_SPIKE_CONFIG.criticalZScore);
+      expect(config.warningZScore).toBe(DETECTOR_DEFAULTS.cpu_utilization.warningZScore);
+      expect(config.criticalZScore).toBe(DETECTOR_DEFAULTS.cpu_utilization.criticalZScore);
+      expect(config.minAbsoluteChange).toBe(10);
+      expect(config.minStdDev).toBe(1);
+      expect(config.detectDrops).toBe(true);
+    });
+
+    it('hot-reloads a CPU override and keeps drop detection on', async () => {
+      await poll();
+      service.reloadDetectorConfig({
+        cpu_utilization: { warningZScore: 2.5, minAbsoluteChange: 25 },
+      });
+      const detectors: Map<MetricType, any> = (service as any).detectors.get('conn-1');
+      const config = detectors.get(MetricType.CPU_UTILIZATION).getConfig();
+      expect(config.warningZScore).toBe(2.5);
+      expect(config.minAbsoluteChange).toBe(25);
       expect(config.detectDrops).toBe(true);
     });
   });
@@ -4267,6 +4299,141 @@ describe('AnomalyService', () => {
         expect(rebalance()).toMatchObject({ kind: 'no_plan', reason: 'settling' });
       });
 
+      it('does not read modules on an empty primary until a hot shard is tracked', async () => {
+        spreadLoad();
+        const modules = jest.fn(async () => '# Modules\r\n');
+        const client = {
+          info: jest.fn(async (section?: string) => {
+            if (section === 'modules') return modules();
+            return (
+              '# Memory\r\nused_memory:1\r\nmaxmemory:0\r\n' +
+              '# Keyspace\r\ndb0:keys=1,expires=0,avg_ttl=0\r\n' +
+              '# Server\r\nredis_version:7.2.4\r\nvalkey_version:9.0.1\r\n'
+            );
+          }),
+          call: jest.fn(async () => {
+            throw new Error('unused');
+          }),
+        };
+        (service as any).clusterDiscovery = {
+          getNodeConnection: jest.fn(async () => client),
+          evictNodeClient: jest.fn(),
+          retainAddressConnections: jest.fn().mockResolvedValue(undefined),
+          releaseConnection: jest.fn().mockResolvedValue(undefined),
+          keepPingClients: jest.fn(),
+        };
+        (ctx.client.getClusterNodes as jest.Mock).mockResolvedValue([
+          ...clusterNodes(),
+          { ...clusterNodes()[1], id: 'd0000000', address: '10.0.0.4:6379@16379' },
+        ]);
+
+        await step(EVEN, 6);
+        expect(hotEvents()).toHaveLength(0);
+        expect(modules).not.toHaveBeenCalled();
+
+        await step(HOT, 6);
+        expect(modules).toHaveBeenCalled();
+        expect(targets()[0]).toBe('d0000000');
+      });
+
+      it('leaves an empty primary out when its modules cannot be read, and takes it once they can', async () => {
+        spreadLoad();
+        let fail = false;
+        const client = {
+          info: jest.fn(async (...args: string[]) => {
+            if (args[0] === 'modules') {
+              if (fail) throw new Error('timed out');
+              return '# Modules\r\n';
+            }
+            return (
+              '# Memory\r\nused_memory:1\r\nmaxmemory:0\r\n' +
+              '# Keyspace\r\ndb0:keys=1,expires=0,avg_ttl=0\r\n' +
+              '# Server\r\nredis_version:7.2.4\r\nvalkey_version:9.0.1\r\n'
+            );
+          }),
+          call: jest.fn(async () => {
+            throw new Error('unused');
+          }),
+        };
+        (service as any).clusterDiscovery = {
+          getNodeConnection: jest.fn(async () => client),
+          evictNodeClient: jest.fn(),
+          retainAddressConnections: jest.fn().mockResolvedValue(undefined),
+          releaseConnection: jest.fn().mockResolvedValue(undefined),
+          keepPingClients: jest.fn(),
+        };
+        (ctx.client.getClusterNodes as jest.Mock).mockResolvedValue([
+          ...clusterNodes(),
+          { ...clusterNodes()[1], id: 'd0000000', address: '10.0.0.4:6379@16379' },
+        ]);
+
+        await step(HOT, 6);
+        expect(targets()[0]).toBe('d0000000');
+
+        fail = true;
+        await step(HOT);
+        expect(targets()).not.toContain('d0000000');
+
+        fail = false;
+        await step(HOT);
+        expect(targets()[0]).toBe('d0000000');
+      });
+
+      it('does not read modules on an empty primary the policy already excludes', async () => {
+        spreadLoad();
+        const modules: string[] = [];
+        const held = service as unknown as {
+          clusterDiscovery: unknown;
+          rebalancePolicyResolver: unknown;
+        };
+        const previousDiscovery = held.clusterDiscovery;
+        const previousResolver = held.rebalancePolicyResolver;
+        held.clusterDiscovery = {
+          getNodeConnection: jest.fn(async (nodeId: string) => ({
+            info: jest.fn(async (section?: string) => {
+              if (section === 'modules') {
+                modules.push(nodeId);
+                if (nodeId === 'e0000000') throw new Error('timed out');
+                return '# Modules\r\n';
+              }
+              return (
+                '# Memory\r\nused_memory:1\r\nmaxmemory:0\r\n' +
+                '# Keyspace\r\ndb0:keys=1,expires=0,avg_ttl=0\r\n' +
+                '# Server\r\nredis_version:7.2.4\r\nvalkey_version:9.0.1\r\n'
+              );
+            }),
+            call: jest.fn(async () => {
+              throw new Error('unused');
+            }),
+          })),
+          evictNodeClient: jest.fn(),
+          retainAddressConnections: jest.fn().mockResolvedValue(undefined),
+          releaseConnection: jest.fn().mockResolvedValue(undefined),
+          keepPingClients: jest.fn(),
+        };
+        service.setRebalancePolicyResolver(async () => ({
+          ...DEFAULT_REBALANCE_POLICY,
+          excludedShardIds: ['d0000000'],
+        }));
+        (ctx.client.getClusterNodes as jest.Mock).mockResolvedValue([
+          ...clusterNodes(),
+          { ...clusterNodes()[1], id: 'd0000000', address: '10.0.0.4:6379@16379' },
+          { ...clusterNodes()[1], id: 'e0000000', address: '10.0.0.5:6379@16379' },
+        ]);
+
+        try {
+          await step(HOT, 6);
+
+          expect(modules.length).toBeGreaterThan(0);
+          expect(modules.every((id) => id === 'e0000000')).toBe(true);
+          expect(targets()).not.toContain('d0000000');
+          expect(targets()).not.toContain('e0000000');
+        } finally {
+          held.clusterDiscovery = previousDiscovery;
+          held.rebalancePolicyResolver = previousResolver;
+        }
+      });
+
       it('counts replicas and takes an empty primary as a target', async () => {
         spreadLoad();
         const nodes = [
@@ -5098,10 +5265,30 @@ describe('AnomalyService', () => {
               a0000000: { cpuSec: 4, at: expect.any(Number) },
               b0000000: { cpuSec: 4, at: expect.any(Number) },
             });
-            expect(clients.a0000000.info).toHaveBeenCalledWith('cpu');
+            expect(clients.a0000000.info).toHaveBeenCalledWith('cpu', 'stats', 'errorstats');
             expect(clients.d0000000.info).not.toHaveBeenCalled();
             expect((discovery as any).discoverNodes).toHaveBeenCalledWith('conn-a');
             expect((discovery as any).discoverNodesIsolated).not.toHaveBeenCalled();
+          });
+
+          it('reads MOVED replies and commands with the CPU, and none without a stats section', async () => {
+            const cpu = '# CPU\r\nused_cpu_sys:1\r\nused_cpu_user:1\r\n';
+            const stats = (commands: string) =>
+              '# Stats\r\ntotal_commands_processed:' + commands + '\r\n';
+            const { discovery } = dialMemory({
+              a0000000: cpu + stats('5000') + '# Errorstats\r\nerrorstat_MOVED:count=12\r\n',
+              b0000000: cpu + stats('70'),
+              c0000000: cpu,
+            });
+            (discovery as any).discoverNodes = jest.fn(async () =>
+              ['a0000000', 'b0000000', 'c0000000'].map((id) => ({ id, role: 'master' })),
+            );
+
+            expect(await service.readPrimaryCpu('conn-a')).toEqual({
+              a0000000: { cpuSec: 2, at: expect.any(Number), moved: 12, commands: 5000 },
+              b0000000: { cpuSec: 2, at: expect.any(Number), moved: 0, commands: 70 },
+              c0000000: { cpuSec: 2, at: expect.any(Number) },
+            });
           });
 
           it('reads no primary CPU when the cluster cannot be listed', async () => {
@@ -5338,6 +5525,7 @@ describe('AnomalyService', () => {
             await expect(service.placementIncidents('conn-a')).resolves.toEqual({
               incidents: [],
               historyFrom: null,
+              firings: [],
             });
             let n = 0;
             storage.getAnomalyEvents.mockImplementation(async ({ limit, resolved }) =>
@@ -5406,8 +5594,17 @@ describe('AnomalyService', () => {
                   ],
                 },
               ],
+              firings: [
+                { metricType: 'memory_used', nodeId: 'c0000000', openedAt: clock - 3 * hour },
+              ],
             });
-            expect(resolved).toEqual({ historyFrom: null, incidents: [] });
+            expect(resolved).toEqual({
+              historyFrom: null,
+              incidents: [],
+              firings: [
+                { metricType: 'memory_used', nodeId: 'c0000000', openedAt: clock - 3 * hour },
+              ],
+            });
             expect(read.mock.calls.map(([, from]) => from)).toEqual([
               clock - 30 * 24 * hour,
               clock - 3 * hour,
@@ -5476,6 +5673,7 @@ describe('AnomalyService', () => {
             await expect(service.placementIncidents('conn-a')).resolves.toEqual({
               incidents: [],
               historyFrom: before + 60_000,
+              firings: [],
             });
           });
 
@@ -5851,6 +6049,17 @@ describe('AnomalyService', () => {
               },
             ]);
 
+            const signals = [
+              {
+                metricType: 'memory_used',
+                nodeId: null,
+                address: '10.0.0.2:6379',
+                openedAt: 7,
+              },
+              { metricType: 'memory_used', nodeId: null, openedAt: 7 },
+              { metricType: 'memory_used', nodeId: 'b0000000', openedAt: 7 },
+              { metricType: 'memory_used', nodeId: 'c0000000', openedAt: 7 },
+            ];
             await expect(service.placementIncidents('conn-a')).resolves.toEqual({
               historyFrom: null,
               incidents: [
@@ -5858,19 +6067,248 @@ describe('AnomalyService', () => {
                   recovery: 'active',
                   patterns: ['node_failover'],
                   signals: [
-                    {
-                      metricType: 'memory_used',
-                      nodeId: null,
-                      address: '10.0.0.2:6379',
-                      openedAt: 7,
-                    },
-                    { metricType: 'memory_used', nodeId: 'c0000000', openedAt: 7 },
-                    { metricType: 'memory_used', nodeId: 'b0000000', openedAt: 7 },
-                    { metricType: 'memory_used', nodeId: null, openedAt: 7 },
+                    signals[0],
+                    signals[3],
+                    signals[2],
+                    signals[1],
                   ],
                 },
               ],
+              // These openings are older than the day of firings the reader keeps.
+              firings: [],
             });
+          });
+
+          it('keeps a recovered firing for a day after the incident list has dropped it', async () => {
+            const hour = 60 * 60_000;
+            const openedAt = clock - 90 * 60_000;
+            const read = jest.spyOn(service as any, 'readIncidentTimelines');
+            read.mockResolvedValueOnce([
+              {
+                recovery: { status: 'recovered', openSignals: [] },
+                startedAt: openedAt,
+                lastEventAt: openedAt,
+                matchedPatterns: [],
+                sequenceMatches: [],
+                entries: [
+                  {
+                    anomalyId: 'recovered',
+                    connectionId: 'conn-a',
+                    metricType: 'memory_used',
+                    timestamp: openedAt,
+                    recoveryState: 'recovered',
+                    node: { nodeId: 'c0000000' },
+                  },
+                ],
+              },
+            ]);
+
+            const first = await service.placementIncidents('conn-a');
+
+            expect(first.incidents).toEqual([]);
+            expect(first.firings).toEqual([
+              { metricType: 'memory_used', nodeId: 'c0000000', openedAt },
+            ]);
+
+            clock += 30 * 60_000;
+            read.mockResolvedValueOnce([]);
+            storage.getAnomalyEvents.mockResolvedValue([]);
+            const later = await service.placementIncidents('conn-a');
+            expect(later.incidents).toEqual([]);
+            expect(later.firings).toEqual([
+              { metricType: 'memory_used', nodeId: 'c0000000', openedAt },
+            ]);
+
+            clock = openedAt + 24 * hour + 1;
+            read.mockResolvedValueOnce([]);
+            const gone = await service.placementIncidents('conn-a');
+            expect(gone.firings).toEqual([]);
+          });
+
+          it('reads a recovered firing the hour-long incident scan no longer returns', async () => {
+            const hour = 60 * 60_000;
+            const openedAt = clock - 90 * 60_000;
+            const firing = {
+              recovery: { status: 'recovered', openSignals: [] },
+              startedAt: openedAt,
+              lastEventAt: openedAt,
+              matchedPatterns: [],
+              sequenceMatches: [],
+              entries: [
+                {
+                  anomalyId: 'recovered',
+                  connectionId: 'conn-a',
+                  metricType: 'memory_used',
+                  timestamp: openedAt,
+                  recoveryState: 'recovered',
+                  node: { nodeId: 'c0000000' },
+                },
+              ],
+            };
+            const read = jest.spyOn(service as any, 'readIncidentTimelines');
+            read.mockResolvedValueOnce([firing]);
+            const reads: { startTime: number; savedAfter?: number }[] = [];
+            storage.getAnomalyEvents.mockImplementation(
+              async ({ startTime = 0, resolved, savedAfter }) => {
+                if (resolved !== false) reads.push({ startTime, savedAfter });
+                return [];
+              },
+            );
+
+            await service.placementIncidents('conn-a');
+            reads.length = 0;
+            read.mockResolvedValueOnce([]);
+            const second = await service.placementIncidents('conn-a');
+
+            expect(read.mock.calls.map(([, from]) => from)).toEqual([
+              clock - 30 * 24 * hour,
+              clock - hour,
+            ]);
+            expect(second.incidents).toEqual([]);
+            expect(second.firings).toEqual([
+              { metricType: 'memory_used', nodeId: 'c0000000', openedAt },
+            ]);
+            // The day's timestamps stay eligible. Only rows saved since the
+            // covering read are loaded, so the day is not scanned again.
+            expect(reads).toEqual([
+              { startTime: clock - 24 * hour, savedAfter: clock - 5 * 60_000 },
+            ]);
+          });
+
+          it('reads a recovered firing saved after the day was covered', async () => {
+            const openedAt = clock - 90 * 60_000;
+            const firing = {
+              id: 'late',
+              connectionId: 'conn-a',
+              metricType: 'memory_used',
+              timestamp: openedAt,
+              resolved: true,
+              node: { nodeId: 'c0000000' },
+            };
+            jest.spyOn(service as any, 'readIncidentTimelines').mockResolvedValue([]);
+            storage.getAnomalyEvents.mockImplementation(
+              async ({ savedAfter, startTime = 0, endTime = Infinity }) =>
+                savedAfter !== undefined &&
+                openedAt >= startTime &&
+                openedAt <= (endTime ?? Infinity)
+                  ? [firing]
+                  : [],
+            );
+
+            const first = await service.placementIncidents('conn-a');
+            const second = await service.placementIncidents('conn-a');
+
+            expect(first.firings).toEqual([]);
+            expect(first.levelCoveredFrom).toBeUndefined();
+            expect(second.firings).toEqual([
+              { metricType: 'memory_used', nodeId: 'c0000000', openedAt },
+            ]);
+            expect(second.levelCoveredFrom).toBeUndefined();
+          });
+
+          it('leaves the day uncovered when the late-save read stops early', async () => {
+            const cut = clock - 30 * 60_000;
+            jest.spyOn(service as any, 'readIncidentTimelines').mockResolvedValue([]);
+            const first = await service.placementIncidents('conn-a');
+            jest.spyOn(service as any, 'loadIncidentEvents').mockImplementation(async (...args: unknown[]) => {
+              (args[3] as { cutAt: number | null }).cutAt = cut;
+              return [];
+            });
+
+            const second = await service.placementIncidents('conn-a');
+
+            expect(first.levelCoveredFrom).toBeUndefined();
+            expect(second.levelCoveredFrom).toBe(cut);
+            expect(second.firings).toEqual([]);
+          });
+
+          it('reads a recovered firing the timeline filter drops below an older scan cut', async () => {
+            const openedAt = clock - 90 * 60_000;
+            const cutAt = clock - 110 * 60_000;
+            const read = jest.spyOn(service as any, 'readIncidentTimelines');
+            read.mockResolvedValueOnce([]);
+            const first = await service.placementIncidents('conn-a');
+            expect(first.firings).toEqual([]);
+            expect(first.levelCoveredFrom).toBeUndefined();
+
+            read.mockImplementationOnce(async (...args: unknown[]) => {
+              (args[4] as { cutAt: number | null }).cutAt = cutAt;
+              return [];
+            });
+            const ends: Array<number | undefined> = [];
+            storage.getAnomalyEvents.mockImplementation(async ({ startTime = 0, endTime, resolved }) => {
+              if (resolved === false) return [];
+              ends.push(endTime);
+              return openedAt >= startTime && openedAt <= (endTime ?? Infinity)
+                ? [
+                    {
+                      id: 'recovered',
+                      connectionId: 'conn-a',
+                      metricType: 'memory_used',
+                      timestamp: openedAt,
+                      resolved: true,
+                      node: { nodeId: 'c0000000' },
+                    },
+                  ]
+                : [];
+            });
+
+            const second = await service.placementIncidents('conn-a');
+
+            expect(second.firings).toEqual([
+              { metricType: 'memory_used', nodeId: 'c0000000', openedAt },
+            ]);
+            expect(second.levelCoveredFrom).toBeUndefined();
+            expect(ends).toContain(clock - 60 * 60_000);
+          });
+
+          it('reads a level firing the capped incident scan dropped below its cut', async () => {
+            const openedAt = clock - 30 * 60_000;
+            const cutAt = clock - 10 * 60_000;
+            jest.spyOn(service as any, 'readIncidentTimelines').mockImplementation(async (...args: unknown[]) => {
+              (args[4] as { cutAt: number | null }).cutAt = cutAt;
+              return [];
+            });
+            storage.getAnomalyEvents.mockImplementation(async ({ startTime = 0, endTime = Infinity }) =>
+              openedAt >= startTime && openedAt <= (endTime ?? Infinity)
+                ? [
+                    {
+                      id: 'recovered',
+                      connectionId: 'conn-a',
+                      metricType: 'memory_used',
+                      timestamp: openedAt,
+                      resolved: true,
+                      node: { nodeId: 'c0000000' },
+                    },
+                  ]
+                : [],
+            );
+
+            const read = await service.placementIncidents('conn-a');
+
+            expect(read.firings).toEqual([
+              { metricType: 'memory_used', nodeId: 'c0000000', openedAt },
+            ]);
+            expect(read.levelCoveredFrom).toBeUndefined();
+          });
+
+          it('does not cover the sustain window when the level-firing read is capped too', async () => {
+            const timelineCut = clock - 10 * 60_000;
+            const gapCut = clock - 20 * 60_000;
+            jest.spyOn(service as any, 'readIncidentTimelines').mockImplementation(async (...args: unknown[]) => {
+              (args[4] as { cutAt: number | null }).cutAt = timelineCut;
+              return [];
+            });
+            jest.spyOn(service as any, 'loadIncidentEvents').mockImplementation(async (...args: unknown[]) => {
+              const strict = args[3] as { cutAt: number | null } | undefined;
+              if (strict) strict.cutAt = gapCut;
+              return [];
+            });
+
+            const read = await service.placementIncidents('conn-a');
+
+            expect(read.firings).toEqual([]);
+            expect(read.levelCoveredFrom).toBe(gapCut);
           });
 
           it('reads incidents back a month first, then to the oldest one with open signals', async () => {
@@ -6265,6 +6703,58 @@ describe('AnomalyService', () => {
               status: 'ready',
               plan: { moves: [{ targetShardId: 'c0000000' }, { targetShardId: 'b0000000' }] },
             });
+          });
+
+          it('does not approve a move onto an empty primary whose modules cannot be read', async () => {
+            enable();
+            const { calls, discovery } = await planned();
+            const isolated = (discovery as any).discoverNodesIsolated as jest.Mock;
+            const nodes = await isolated();
+            isolated.mockImplementation(async () => [
+              ...nodes,
+              {
+                id: 'd0000000',
+                address: '10.0.0.4:6379',
+                role: 'master',
+                state: 'healthy',
+                flags: ['master'],
+                slots: [],
+              },
+            ]);
+            const connect = (discovery as any).getNodeConnection.getMockImplementation();
+            const asked: string[] = [];
+            let modulesReply: string | Error = new Error('timed out');
+            (discovery as any).getNodeConnection.mockImplementation(async (nodeId: string) => {
+              if (nodeId !== 'd0000000') return connect(nodeId);
+              return {
+                info: async () => {
+                  asked.push(nodeId);
+                  if (modulesReply instanceof Error) throw modulesReply;
+                  return modulesReply;
+                },
+              };
+            });
+            const ontoEmpty = [{ targetShardId: 'd0000000', ranges: [[110, 111]] as [number, number][] }];
+            addMove(ontoEmpty[0]);
+
+            expect(
+              await service.prepareSlotMove('conn-a', 'a0000000', MOVES, { part: true }),
+            ).toMatchObject({ status: 'ready', plan: { moves: [{ targetShardId: 'b0000000' }] } });
+            expect(asked).toEqual([]);
+
+            modulesReply = '# Modules\r\nmodule:name=ldap,ver=1,options=[]\r\n';
+            expect(
+              await service.prepareSlotMove('conn-a', 'a0000000', ontoEmpty, { part: true }),
+            ).toMatchObject({ status: 'ready', plan: { moves: [{ targetShardId: 'd0000000' }] } });
+            expect(asked).toEqual(['d0000000']);
+
+            modulesReply = new Error('timed out');
+            expect(
+              await service.prepareSlotMove('conn-a', 'a0000000', [...ontoEmpty, ...MOVES], {
+                part: true,
+              }),
+            ).toMatchObject({ status: 'changed', reason: 'policy_excludes' });
+            expect(calls).toEqual([]);
           });
 
           it('checks only the approved part of the plan for exclusions', async () => {
@@ -7612,6 +8102,13 @@ describe('AnomalyService', () => {
       await after(0);
 
       expect(running()[0].node).toEqual({ nodeId: B.id, address: B.address, role: 'primary' });
+    });
+
+    it('keeps the target of a migration as the peer node of its event', async () => {
+      see([job()]);
+      await after(0);
+
+      expect(running()[0].peerNode).toMatchObject({ nodeId: B.id });
     });
 
     it('opens an info entry for a running migration and closes it when the job ends', async () => {
@@ -20773,7 +21270,7 @@ describe('AnomalyService', () => {
         await poll(externalCtx);
       }
       for (let i = 30; i < 33; i++) {
-        push(with_(base(i), 'used_memory', '5000000'));
+        push(with_(base(i), 'used_memory', '50000000'));
         await poll(externalCtx);
       }
       const memoryEvents = storage.saveAnomalyEvent.mock.calls.filter(
@@ -21766,18 +22263,67 @@ describe('AnomalyService', () => {
             {
               metricType: MetricType.MEMORY_USED,
               anomalyType: AnomalyType.SPIKE,
+              severity: AnomalySeverity.WARNING,
               connectionId: 'conn-1',
               timestamp: now - 2 * MIN,
             },
             {
               metricType: MetricType.CONNECTIONS,
               anomalyType: AnomalyType.DROP,
+              severity: AnomalySeverity.WARNING,
               connectionId: 'conn-1',
               timestamp: now - MIN,
             },
           ]),
         }),
       ]);
+    });
+
+    it('remembers the node and peer node of a step on its boundary', async () => {
+      const now = Date.now();
+      const ctx = { connectionId: 'conn-1', host: 'h', port: 6379 };
+      const node = { nodeId: 'n1', address: '10.0.0.1:6379', role: 'primary' as const, shardId: 's1' };
+      await (service as any).addAnomaly(
+        anomaly({
+          id: 'migration',
+          timestamp: now - MIN,
+          metricType: MetricType.SLOT_MIGRATION,
+          node,
+          peerNode: { nodeId: 'n2', shardId: 's2' },
+        }),
+        ctx,
+      );
+
+      await (service as any).tickIncidentTimelines(now);
+
+      expect((service as any).liveBoundaries[0].members).toEqual([
+        expect.objectContaining({
+          metricType: MetricType.SLOT_MIGRATION,
+          node: { nodeId: 'n1', shardId: 's1' },
+          peerNode: { nodeId: 'n2', shardId: 's2' },
+        }),
+      ]);
+    });
+
+    it('keeps the peer node of a live event when its stored copy is read back without one', async () => {
+      const now = Date.now();
+      const ctx = { connectionId: 'conn-1', host: 'h', port: 6379 };
+      const live = anomaly({
+        id: 'migration',
+        timestamp: now - MIN,
+        metricType: MetricType.SLOT_MIGRATION,
+        node: { nodeId: 'n1', address: '10.0.0.1:6379', role: 'primary' as const },
+        peerNode: { nodeId: 'n2' },
+      });
+      await (service as any).addAnomaly(live, ctx);
+      const { peerNode: _dropped, ...stored } = live;
+      storage.getAnomalyEvents.mockImplementation(async ({ offset }: { offset?: number }) =>
+        offset ? [] : [stored],
+      );
+
+      const events: any[] = await (service as any).loadIncidentEvents('conn-1', now - 10 * MIN, undefined);
+
+      expect(events.find((e) => e.id === 'migration').peerNode).toEqual({ nodeId: 'n2' });
     });
 
     it('stores each live incident start once and keeps it across a restart', async () => {
@@ -37932,6 +38478,40 @@ describe('AnomalyService', () => {
           ([data]: [{ windowMinutes: number | null }]) => data.windowMinutes,
         );
         expect(sent).toEqual([59, null]);
+      });
+
+      it('sends the redirect rows and says when clients did not follow the move', async () => {
+        const redirects = [
+          {
+            nodeId: 'a0000000',
+            movedPerSecond: 1240.4,
+            beforePerSecond: 0,
+            commandsPerSecond: 19000,
+            shareOfRequests: 0.06,
+            lastThirdPerSecond: 1200,
+            sustained: true,
+          },
+        ];
+        await service.placementActionOutcome(
+          action({
+            state: 'succeeded',
+            verdict: { ...verdict('pass'), redirects, explanation: 'stale_slot_maps' },
+          }),
+        );
+        await service.placementActionOutcome(
+          action({ id: 'action-2', state: 'succeeded', verdict: verdict('pass') }),
+        );
+
+        const [stale, plain] =
+          webhookEventsProService.dispatchPlacementActionCompleted.mock.calls.map(
+            ([data]: [{ message: string; redirects?: unknown }]) => data,
+          );
+        expect(stale.redirects).toEqual(redirects);
+        expect(stale.message).toBe(
+          'The slot move off 10.0.0.1:6379 lowered its node CPU as projected. 10.0.0.1:6379 answered 1240 MOVED/s above its rate before the move: the slot maps of some clients are stale.',
+        );
+        expect(plain).not.toHaveProperty('redirects');
+        expect(plain.message).not.toContain('slot maps');
       });
 
       it('sends completed with the worse verdict for a move kept without autoRollback', async () => {

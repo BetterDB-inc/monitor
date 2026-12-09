@@ -17,8 +17,18 @@ describe('outcome display', () => {
     expect(OUTCOME_KIND_LABELS[kind]).toBeTruthy();
   });
 
+  it('tells shards added from shards removed', () => {
+    expect(OUTCOME_KIND_LABELS.scale_out).toBe('Shards added');
+    expect(OUTCOME_KIND_LABELS.scale_in).toBe('Shards removed');
+  });
+
   it.each(OUTCOME_SOURCE_KINDS)('labels the source %s', (source) => {
     expect(OUTCOME_SOURCE_LABELS[source]).toBeTruthy();
+  });
+
+  it('names the changes the actions inbox makes', () => {
+    expect(OUTCOME_KIND_LABELS.config_change).toBe('Config change');
+    expect(OUTCOME_KIND_LABELS.migration_cancel).toBe('Migration cancel');
   });
 
   it('formats ratios, rates and key counts', () => {

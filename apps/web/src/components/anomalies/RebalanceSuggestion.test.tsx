@@ -1093,7 +1093,7 @@ describe('RebalanceSuggestion', () => {
   });
 
   it.each([
-    ['cluster_hot', 'No other shard has room for this load. Consider adding a shard.'],
+    ['cluster_hot', 'No other shard has room for this load. See the scaling recommendation for this cluster.'],
     [
       'too_many_targets',
       'This load would have to be spread over too many shards for one suggestion.',

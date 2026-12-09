@@ -4,13 +4,31 @@ import { useCanMutate } from '../../hooks/useCanMutate';
 import { useLicense } from '../../hooks/useLicense';
 import { Button } from '../ui/button';
 
-export function ThresholdsLink({ metricType }: { metricType: string }) {
+interface ThresholdsLinkEvent {
+  metricType: string;
+  baseline: number;
+  stdDev: number;
+  zScore: number;
+}
+
+function isControlPlaneSaturation(event: ThresholdsLinkEvent): boolean {
+  return (
+    event.metricType === 'cpu_utilization' &&
+    event.baseline === 0 &&
+    event.stdDev === 0 &&
+    event.zScore === 0
+  );
+}
+
+export function ThresholdsLink({ event }: { event: ThresholdsLinkEvent }) {
   const canMutate = useCanMutate();
   const { hasFeature } = useLicense();
+  const { metricType } = event;
   if (
     canMutate === false ||
     !hasFeature(Feature.ANOMALY_DETECTION) ||
-    !(ANOMALY_DETECTOR_METRICS as readonly string[]).includes(metricType)
+    !(ANOMALY_DETECTOR_METRICS as readonly string[]).includes(metricType) ||
+    isControlPlaneSaturation(event)
   ) {
     return null;
   }

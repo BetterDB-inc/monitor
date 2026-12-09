@@ -409,6 +409,214 @@ describe('ActionsService', () => {
     });
   });
 
+  describe('ignores', () => {
+    const ignorable = () =>
+      fakeHandler('config_set', {
+        ignoreKeyOf: (action: Action) => (action.revertOf === null ? 'p' : null),
+        ignoreLabelOf: (key: string) => `${key} (old-p)`,
+      });
+
+    it('rejects and stops proposing for good when asked, and records both', async () => {
+      const k = await kit([ignorable()]);
+      const action = await propose(k);
+      const result = await k.service.reject('seed', action.id, undefined, adminRequest(), {
+        ignore: true,
+      });
+      expect(result).toMatchObject({
+        status: 'rejected',
+        action: { state: 'rejected', message: 'Rejected, and not proposed again on this cluster.' },
+      });
+      expect(await k.storage.listActionIgnores('seed')).toEqual([
+        {
+          connectionId: 'seed',
+          kind: 'config_set',
+          key: 'p',
+          createdAt: expect.any(Number),
+          createdBy: 'u1',
+        },
+      ]);
+      expect(k.activity.record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'action.ignore.add',
+          statusCode: 200,
+          targetType: 'action_ignore',
+          targetId: 'config_set:p',
+        }),
+      );
+      expect(await k.service.ignores('seed')).toEqual([
+        expect.objectContaining({ key: 'p', label: 'p (old-p)' }),
+      ]);
+    });
+
+    it('refuses to stop proposing a kind that does not offer it, and leaves the proposal open', async () => {
+      const k = await kit();
+      const action = await propose(k);
+      expect(
+        await k.service.reject('seed', action.id, undefined, adminRequest(), { ignore: true }),
+      ).toEqual({
+        status: 'not_ignorable',
+        message: 'This kind of action cannot be switched off.',
+      });
+      expect((await k.storage.getAction(action.id))?.state).toBe('proposed');
+      expect(await k.storage.listActionIgnores('seed')).toEqual([]);
+    });
+
+    it('leaves the proposal open when the ignore cannot be stored, so asking again finishes both', async () => {
+      const k = await kit([ignorable()]);
+      const action = await propose(k);
+      const add = jest
+        .spyOn(k.storage, 'addActionIgnore')
+        .mockRejectedValueOnce(new Error('disk full'));
+      await expect(
+        k.service.reject('seed', action.id, undefined, adminRequest(), { ignore: true }),
+      ).rejects.toThrow('disk full');
+      expect((await k.storage.getAction(action.id))?.state).toBe('proposed');
+      add.mockRestore();
+      expect(
+        await k.service.reject('seed', action.id, undefined, adminRequest(), { ignore: true }),
+      ).toMatchObject({ status: 'rejected' });
+      expect((await k.storage.listActionIgnores('seed')).map((each) => each.key)).toEqual(['p']);
+    });
+
+    it('takes the ignore back when the action could not be rejected, but keeps one made before', async () => {
+      const k = await kit([ignorable()]);
+      const action = await propose(k);
+      await k.storage.transitionAction(action.id, ['proposed'], { state: 'approved' });
+      await k.storage.transitionAction(action.id, ['approved'], { state: 'running' });
+      expect(
+        await k.service.reject('seed', action.id, undefined, adminRequest(), { ignore: true }),
+      ).toMatchObject({ status: 'not_proposed', state: 'running' });
+      expect(await k.storage.listActionIgnores('seed')).toEqual([]);
+      expect(k.activity.record).not.toHaveBeenCalledWith(
+        expect.objectContaining({ action: 'action.ignore.add' }),
+      );
+      await k.service.ignore('seed', action.id, adminRequest());
+      await k.service.reject('seed', action.id, undefined, adminRequest(), { ignore: true });
+      expect((await k.storage.listActionIgnores('seed')).map((each) => each.key)).toEqual(['p']);
+    });
+
+    it('keeps the ignore and answers success when the action closed meanwhile, as when it expired because of it', async () => {
+      const k = await kit([ignorable()]);
+      const action = await propose(k);
+      await k.storage.transitionAction(action.id, ['proposed'], { state: 'expired' });
+      expect(
+        await k.service.reject('seed', action.id, undefined, adminRequest(), { ignore: true }),
+      ).toMatchObject({ status: 'rejected', action: { state: 'expired' } });
+      expect((await k.storage.listActionIgnores('seed')).map((each) => each.key)).toEqual(['p']);
+      expect(k.activity.record).toHaveBeenCalledWith(
+        expect.objectContaining({ action: 'action.ignore.add' }),
+      );
+    });
+
+    it('does not take back an ignore another request stored', async () => {
+      const k = await kit([ignorable()]);
+      const action = await propose(k);
+      await k.storage.transitionAction(action.id, ['proposed'], { state: 'approved' });
+      await k.storage.transitionAction(action.id, ['approved'], { state: 'running' });
+      // Stored by another request just before this one.
+      await k.storage.addActionIgnore({
+        connectionId: 'seed',
+        kind: 'config_set',
+        key: 'p',
+        createdAt: 1,
+        createdBy: 'u2',
+      });
+      expect(
+        await k.service.reject('seed', action.id, undefined, adminRequest(), { ignore: true }),
+      ).toMatchObject({ status: 'not_proposed', state: 'running' });
+      expect((await k.storage.listActionIgnores('seed')).map((each) => each.key)).toEqual(['p']);
+    });
+
+    it('writes nothing for a plain rejection', async () => {
+      const k = await kit([ignorable()]);
+      const action = await propose(k);
+      await k.service.reject('seed', action.id, undefined, adminRequest());
+      expect(await k.storage.listActionIgnores('seed')).toEqual([]);
+    });
+
+    it('stops proposing what a finished action fixed, such as one that was reverted', async () => {
+      const k = await kit([ignorable()]);
+      const action = await finished(k);
+      expect(await k.service.ignore('seed', action.id, adminRequest())).toMatchObject({
+        status: 'ignored',
+        ignore: { key: 'p', label: 'p (old-p)' },
+      });
+      expect(await k.service.ignore('seed', 'act:missing', adminRequest())).toEqual({
+        status: 'not_found',
+      });
+    });
+
+    it('answers with the stored ignore and records nothing when it was already switched off', async () => {
+      const k = await kit([ignorable()]);
+      const action = await finished(k);
+      await k.storage.addActionIgnore({
+        connectionId: 'seed',
+        kind: 'config_set',
+        key: 'p',
+        createdAt: 1,
+        createdBy: 'u2',
+      });
+      const request = adminRequest();
+      expect(await k.service.ignore('seed', action.id, request)).toMatchObject({
+        status: 'ignored',
+        ignore: { key: 'p', createdAt: 1, createdBy: 'u2' },
+      });
+      expect(k.activity.record).not.toHaveBeenCalledWith(
+        expect.objectContaining({ action: 'action.ignore.add' }),
+      );
+      // Keeps the route from recording it in the service's place.
+      expect(request.recorded).toHaveBeenCalled();
+    });
+
+    it('records no ignore on a reject when the parameter was already switched off', async () => {
+      const k = await kit([ignorable()]);
+      const action = await propose(k);
+      await k.storage.addActionIgnore({
+        connectionId: 'seed',
+        kind: 'config_set',
+        key: 'p',
+        createdAt: 1,
+        createdBy: 'u2',
+      });
+      expect(
+        await k.service.reject('seed', action.id, undefined, adminRequest(), { ignore: true }),
+      ).toMatchObject({ status: 'rejected', action: { state: 'rejected' } });
+      expect(k.activity.record).toHaveBeenCalledWith(
+        expect.objectContaining({ action: 'action.reject' }),
+      );
+      expect(k.activity.record).not.toHaveBeenCalledWith(
+        expect.objectContaining({ action: 'action.ignore.add' }),
+      );
+    });
+
+    it('removes an ignore and records it, and says when there was none', async () => {
+      const k = await kit([ignorable()]);
+      const action = await propose(k);
+      await k.service.reject('seed', action.id, undefined, adminRequest(), { ignore: true });
+      expect(await k.service.removeIgnore('seed', 'config_set', 'p', adminRequest())).toBe(true);
+      expect(await k.storage.listActionIgnores('seed')).toEqual([]);
+      expect(await k.service.removeIgnore('seed', 'config_set', 'p', adminRequest())).toBe(false);
+      expect(k.activity.record).toHaveBeenCalledWith(
+        expect.objectContaining({ action: 'action.ignore.remove', statusCode: 404 }),
+      );
+    });
+
+    it('shows on a view what stopping would switch off', async () => {
+      const k = await kit([ignorable()]);
+      const action = await propose(k);
+      expect(await k.service.view('seed', action.id)).toMatchObject({
+        ignoreKey: 'p',
+        ignoreLabel: 'p (old-p)',
+      });
+      const plain = await kit();
+      const other = await propose(plain);
+      expect(await plain.service.view('seed', other.id)).toMatchObject({
+        ignoreKey: null,
+        ignoreLabel: null,
+      });
+    });
+  });
+
   describe('revert', () => {
     function revertible(k: Kit) {
       k.handlers[0].revert.mockImplementation((action: Action) =>
@@ -791,6 +999,97 @@ describe('ActionsService', () => {
       });
       expect(second.items.map((item) => item.source)).toEqual(['action']);
       expect(second.nextCursor).toBeNull();
+    });
+
+    it('lists an open scaling recommendation as a read-only item, and leaves out a snoozed one', async () => {
+      const k = await seeded();
+      const record = {
+        id: 'rec-1',
+        clusterId: 'seed',
+        direction: 'out' as const,
+        status: 'open' as const,
+        openedAt: 400,
+        updatedAt: 400,
+        lastRecommendedAt: 400,
+        quietMs: 0,
+        quietCountedAt: null,
+        revision: 0,
+        highestTarget: 5,
+        highestShards: 3,
+        closedAt: null,
+        currentShards: 3,
+        targetShards: 5,
+        uncappedTarget: 5,
+        rules: ['cpu' as const, 'memory' as const],
+        evidence: {} as never,
+        targetHistory: [],
+        snooze: null,
+        actedOn: null,
+        clearedReason: null,
+        clearedBlockers: null,
+      };
+      await k.storage.createScaleRecommendation(record);
+      const page = await k.service.inbox('seed', { open: true, kinds: ['scale_out'], limit: 50 });
+      expect(page.items).toEqual([
+        expect.objectContaining({
+          source: 'scale_recommendation',
+          sourceId: 'rec-1',
+          kindLabel: 'Scaling recommendation',
+          title: 'Add 2 shards (3 to 5)',
+          reason: expect.stringContaining('Recommended on CPU and memory.'),
+          decidable: false,
+          link: '/cluster?connection=seed',
+          action: null,
+        }),
+      ]);
+      expect(page.openCount).toBe(4);
+      await k.storage.updateScaleRecommendation({
+        ...record,
+        snooze: { at: 500, until: Date.now() + 60_000, note: null, target: 5, by: null },
+      });
+      const snoozed = await k.service.inbox('seed', { open: true, kinds: ['scale_out'], limit: 50 });
+      expect(snoozed.items).toEqual([]);
+    });
+
+    it('lists an open scale-in recommendation under its own kind', async () => {
+      const k = await seeded();
+      await k.storage.createScaleRecommendation({
+        id: 'rec-in',
+        clusterId: 'seed',
+        direction: 'in',
+        status: 'open',
+        openedAt: 400,
+        updatedAt: 400,
+        lastRecommendedAt: 400,
+        quietMs: 0,
+        quietCountedAt: null,
+        revision: 0,
+        highestTarget: 4,
+        highestShards: 5,
+        closedAt: null,
+        currentShards: 5,
+        targetShards: 4,
+        uncappedTarget: 4,
+        rules: ['cpu', 'memory'],
+        evidence: {} as never,
+        targetHistory: [],
+        snooze: null,
+        actedOn: null,
+        clearedReason: null,
+        clearedBlockers: null,
+      });
+      const page = await k.service.inbox('seed', { open: true, kinds: ['scale_in'], limit: 50 });
+      expect(page.items).toEqual([
+        expect.objectContaining({
+          source: 'scale_recommendation',
+          sourceId: 'rec-in',
+          kind: 'scale_in',
+          title: 'Remove 1 shard (5 to 4)',
+          reason: expect.stringContaining('CPU and memory stayed low on each of the last 14 days.'),
+          decidable: false,
+          action: null,
+        }),
+      ]);
     });
 
     it('leaves out sources the licence does not cover', async () => {

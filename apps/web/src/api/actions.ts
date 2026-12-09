@@ -1,6 +1,7 @@
 import { fetchApi } from './client';
 import type {
   Action,
+  ActionIgnoreView,
   ActionKind,
   ActionKindStatus,
   ActionMode,
@@ -54,12 +55,27 @@ export const actionsApi = {
       headers: { 'x-connection-id': connectionId },
       body: JSON.stringify(options),
     }),
-  reject: (connectionId: string, id: string, reason?: string) =>
+  reject: (connectionId: string, id: string, reason?: string, ignore?: boolean) =>
     fetchApi<Action>(`${actionPath(id)}/reject`, {
       method: 'POST',
       headers: { 'x-connection-id': connectionId },
-      body: JSON.stringify(reason ? { reason } : {}),
+      body: JSON.stringify({ ...(reason ? { reason } : {}), ...(ignore ? { ignore: true } : {}) }),
     }),
+  ignores: (connectionId: string, signal?: AbortSignal) =>
+    fetchApi<ActionIgnoreView[]>('/actions/ignores', {
+      signal,
+      headers: { 'x-connection-id': connectionId },
+    }),
+  ignore: (connectionId: string, id: string) =>
+    fetchApi<ActionIgnoreView>(`${actionPath(id)}/ignore`, {
+      method: 'POST',
+      headers: { 'x-connection-id': connectionId },
+    }),
+  removeIgnore: (connectionId: string, kind: string, key: string) =>
+    fetchApi<{ removed: true }>(
+      `/actions/ignores/${encodeURIComponent(kind)}/${encodeURIComponent(key)}`,
+      { method: 'DELETE', headers: { 'x-connection-id': connectionId } },
+    ),
   revert: (connectionId: string, id: string) =>
     fetchApi<{ original: Action; revert: Action }>(`${actionPath(id)}/revert`, {
       method: 'POST',

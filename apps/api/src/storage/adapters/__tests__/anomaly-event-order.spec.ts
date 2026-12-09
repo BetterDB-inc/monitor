@@ -83,3 +83,74 @@ describe.each<[string, AdapterFactory]>(adapters)(
     });
   },
 );
+
+describe.each<[string, AdapterFactory]>(adapters)(
+  'getAnomalyEvents savedAfter (%s)',
+  (name, makeAdapter) => {
+    let storage: StoragePort;
+    let cleanup: () => Promise<void>;
+    const CONN = 'conn-a';
+
+    const event = (id: string, timestamp: number): StoredAnomalyEvent => ({
+      id,
+      timestamp,
+      metricType: 'connections',
+      anomalyType: 'spike',
+      severity: 'warning',
+      value: 1,
+      baseline: 0,
+      stdDev: 0,
+      zScore: 0,
+      threshold: 0,
+      message: 'm',
+      resolved: false,
+      connectionId: CONN,
+    });
+
+    beforeEach(async () => {
+      ({ storage, cleanup } = await makeAdapter());
+    });
+
+    afterEach(async () => {
+      await cleanup();
+    });
+
+    it('keeps a row inserted after the cursor when its timestamp is older', async () => {
+      const pause = () =>
+        new Promise((resolve) => setTimeout(resolve, name === 'SqliteAdapter' ? 1200 : 50));
+      const early = randomUUID();
+      const late = randomUUID();
+      await storage.saveAnomalyEvent(event(early, 1_000), CONN);
+      await pause();
+      const cursor = Date.now();
+      await pause();
+      await storage.saveAnomalyEvent(event(late, 500), CONN);
+
+      const rows = await storage.getAnomalyEvents({
+        connectionId: CONN,
+        savedAfter: cursor,
+        order: 'asc',
+      });
+
+      expect(rows.map((r) => r.id)).toEqual([late]);
+    });
+
+    it('keeps a row inserted later in the same second as the cursor', async () => {
+      const intoSecond = Date.now() % 1000;
+      if (intoSecond > 700) {
+        await new Promise((resolve) => setTimeout(resolve, 1000 - intoSecond + 20));
+      }
+      const cursor = Date.now();
+      const id = randomUUID();
+      await storage.saveAnomalyEvent(event(id, 500), CONN);
+
+      const rows = await storage.getAnomalyEvents({
+        connectionId: CONN,
+        savedAfter: cursor,
+        order: 'asc',
+      });
+
+      expect(rows.map((r) => r.id)).toEqual([id]);
+    });
+  },
+);

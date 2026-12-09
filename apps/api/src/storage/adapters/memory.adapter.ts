@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto';
 import { KV_CACHE_SAMPLE_COUNTER_FIELDS } from './kv-cache-sample-columns';
+import { matchesScaleRecommendationSettings, scaleInCreateCooling } from './scale-recommendation-rows';
 import type { RawDatabaseHandle, RawDatabaseHandleProvider } from '../raw-database-handle';
 import { globMatches } from '../../session-explorer/glob-match';
 import {
@@ -67,6 +68,8 @@ import {
   CaptureSessionQueryOptions,
   StoredCaptureChunk,
   CaptureSessionPatch,
+  CaptureChunkStats,
+  UpdateCaptureSessionOptions,
   StoredCaptureTrigger,
   CaptureTriggerQueryOptions,
   CaptureTriggerPatch,
@@ -148,6 +151,7 @@ import { ActivityMemoryRepository } from './repositories/activity.memory.reposit
 import type { ActivityRepository } from '../../common/interfaces/activity-repository.interface';
 
 import type {
+  ClusterNodeLoadSampleQuery,
   StoredScalingReadinessScore,
   ScalingReadinessScoreQuery,
   StoredKvCacheEngine,
@@ -160,6 +164,12 @@ import type {
   PlacementRollbackLink,
 } from '../../common/interfaces/storage-port.interface';
 import type {
+  ClusterLoadTotal,
+  ClusterNodeLoadSample,
+  ScaleEvaluation,
+  ScaleRecommendation,
+  ScaleRecommendationQuery,
+  StoredScaleRecommendationSettings,
   ReadinessBand,
   ReadinessDimension,
   ReadinessDimensionKey,
@@ -184,6 +194,7 @@ import type {
   PlacementStepState,
   PlacementStepRead,
   Action,
+  ActionIgnore,
   ActionListParams,
   ActionMode,
   ActionPage,
@@ -213,6 +224,18 @@ function pendingProposalSubDiscriminator(p: {
   return null;
 }
 
+// Index of the first row at or after the timestamp, in rows sorted by timestamp.
+function firstAtOrAfter(rows: readonly { timestamp: number }[], timestamp: number): number {
+  let low = 0;
+  let high = rows.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (rows[mid].timestamp < timestamp) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
 function definedOf<T extends object>(patch: T): Partial<T> {
   return Object.fromEntries(
     Object.entries(structuredClone(patch)).filter(([, value]) => value !== undefined),
@@ -225,6 +248,8 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
   /** Keyed by `${connectionId}:${bucketStart}`. */
   private clientAnalyticsRollups: Map<string, ClientAnalyticsRollup> = new Map();
   private anomalyEvents = new Map<string, StoredAnomalyEvent>();
+  /** When each anomaly row was first inserted. A rewrite keeps the original. */
+  private anomalySavedAt = new Map<string, number>();
   private bulkDeleteAudits: StoredBulkDeleteAudit[] = [];
   private correlatedGroups: StoredCorrelatedGroup[] = [];
   private incidentBoundaries: StoredIncidentBoundary[] = [];
@@ -772,6 +797,7 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     const existing = this.anomalyEvents.get(event.id);
     if (!existing) {
       this.anomalyEvents.set(event.id, event);
+      this.anomalySavedAt.set(event.id, Date.now());
       return;
     }
     this.anomalyEvents.set(event.id, {
@@ -839,6 +865,13 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       filtered = filtered.filter((e) => e.connectionId === options.connectionId);
     if (options.startTime) filtered = filtered.filter((e) => e.timestamp >= options.startTime!);
     if (options.endTime) filtered = filtered.filter((e) => e.timestamp <= options.endTime!);
+    if (options.savedAfter !== undefined) {
+      const savedAfter = options.savedAfter;
+      filtered = filtered.filter((e) => {
+        const savedAt = this.anomalySavedAt.get(e.id);
+        return savedAt === undefined || savedAt >= savedAfter;
+      });
+    }
     if (options.severity) filtered = filtered.filter((e) => e.severity === options.severity);
     if (options.metricType) filtered = filtered.filter((e) => e.metricType === options.metricType);
     if (options.resolved !== undefined)
@@ -923,7 +956,10 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     const before = this.anomalyEvents.size;
     for (const event of this.anomalyEvents.values()) {
       if (event.timestamp >= cutoffTimestamp) continue;
-      if (!connectionId || event.connectionId === connectionId) this.anomalyEvents.delete(event.id);
+      if (!connectionId || event.connectionId === connectionId) {
+        this.anomalyEvents.delete(event.id);
+        this.anomalySavedAt.delete(event.id);
+      }
     }
     return before - this.anomalyEvents.size;
   }
@@ -1220,6 +1256,10 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
 
   async getWebhooksByEvent(event: WebhookEventType, connectionId?: string): Promise<Webhook[]> {
     return this.webhookRepo.getWebhooksByEvent(event, connectionId);
+  }
+
+  async getScopedWebhooksByEvent(event: WebhookEventType): Promise<Webhook[]> {
+    return this.webhookRepo.getScopedWebhooksByEvent(event);
   }
 
   async updateWebhook(
@@ -1541,6 +1581,306 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
   ): Promise<ScalingReadinessSettings> {
     this.scalingReadinessSettings.set(settings.connectionId, { ...settings });
     return settings;
+  }
+
+  // Per cluster, ascending by timestamp: the collector writes each tick after the last.
+  private clusterNodeLoadSamples = new Map<string, ClusterNodeLoadSample[]>();
+  // Per cluster, every insert in order, with the insert clock, so a sample committed into
+  // a cached hour can be found without scanning the window: the clock only rises, so the
+  // inserts after a mark are a suffix. One process is one clock.
+  private clusterNodeLoadInserts = new Map<string, { storedAt: number; timestamp: number }[]>();
+  private clusterNodeLoadStoredClock = 0;
+  private scaleEvaluations = new Map<string, ScaleEvaluation>();
+  private scaleRecommendationSettings = new Map<string, StoredScaleRecommendationSettings>();
+  private scaleRecommendations = new Map<string, ScaleRecommendation>();
+
+  async saveClusterNodeLoadSamples(samples: ClusterNodeLoadSample[]): Promise<void> {
+    for (const sample of samples) {
+      const rows = this.clusterNodeLoadSamples.get(sample.clusterId) ?? [];
+      const at = firstAtOrAfter(rows, sample.timestamp);
+      let duplicate = false;
+      for (let i = at; i < rows.length && rows[i].timestamp === sample.timestamp; i++) {
+        if (rows[i].nodeId === sample.nodeId) duplicate = true;
+      }
+      if (duplicate) continue;
+      rows.splice(firstAtOrAfter(rows, sample.timestamp + 1), 0, { ...sample });
+      this.clusterNodeLoadSamples.set(sample.clusterId, rows);
+      this.clusterNodeLoadStoredClock = Math.max(Date.now(), this.clusterNodeLoadStoredClock + 1);
+      const inserts = this.clusterNodeLoadInserts.get(sample.clusterId) ?? [];
+      inserts.push({ storedAt: this.clusterNodeLoadStoredClock, timestamp: sample.timestamp });
+      this.clusterNodeLoadInserts.set(sample.clusterId, inserts);
+    }
+  }
+
+  private loadSamplesIn(query: ClusterNodeLoadSampleQuery): ClusterNodeLoadSample[] {
+    const rows = this.clusterNodeLoadSamples.get(query.clusterId) ?? [];
+    return rows.slice(firstAtOrAfter(rows, query.from), firstAtOrAfter(rows, query.to + 1));
+  }
+
+  async getClusterNodeLoadSamples(
+    query: ClusterNodeLoadSampleQuery,
+  ): Promise<ClusterNodeLoadSample[]> {
+    const rows = [...this.loadSamplesIn(query)].sort(
+      (a, b) => a.timestamp - b.timestamp || (a.nodeId < b.nodeId ? -1 : a.nodeId > b.nodeId ? 1 : 0),
+    );
+    return rows.slice(-(query.limit ?? 200_000)).map((row) => ({ ...row }));
+  }
+
+  async clusterNodeLoadWatermark(
+    query: ClusterNodeLoadSampleQuery & { storedAfter: number },
+  ): Promise<{ latestStoredAt: number; earliestTimestamp: number | null }> {
+    // Called every minute over the whole scale-in window, so it reads from the newest
+    // insert back: the latest insert in range comes first, and only the inserts after
+    // storedAfter can carry the earliest new timestamp.
+    const inserts = this.clusterNodeLoadInserts.get(query.clusterId) ?? [];
+    let latestStoredAt = 0;
+    let earliestTimestamp: number | null = null;
+    for (let i = inserts.length - 1; i >= 0; i--) {
+      const { storedAt, timestamp } = inserts[i];
+      if (storedAt <= query.storedAfter && latestStoredAt > 0) break;
+      if (timestamp < query.from || timestamp > query.to) continue;
+      if (latestStoredAt === 0) latestStoredAt = storedAt;
+      if (
+        storedAt > query.storedAfter &&
+        (earliestTimestamp === null || timestamp < earliestTimestamp)
+      ) {
+        earliestTimestamp = timestamp;
+      }
+    }
+    return { latestStoredAt, earliestTimestamp };
+  }
+
+  async getClusterLoadTotals(query: ClusterNodeLoadSampleQuery): Promise<ClusterLoadTotal[]> {
+    const totals: (ClusterLoadTotal & { unknown: boolean })[] = [];
+    for (const row of this.loadSamplesIn(query)) {
+      const last = totals[totals.length - 1];
+      if (last && last.timestamp === row.timestamp) {
+        last.rows += 1;
+        last.primaryCount = Math.max(last.primaryCount, row.primaryCount);
+        last.usedMemory += row.usedMemory ?? 0;
+        last.maxmemory += row.maxmemory;
+        if (row.usedMemory === null) last.unknown = true;
+      } else {
+        totals.push({
+          timestamp: row.timestamp,
+          rows: 1,
+          primaryCount: row.primaryCount,
+          usedMemory: row.usedMemory ?? 0,
+          maxmemory: row.maxmemory,
+          unknown: row.usedMemory === null,
+        });
+      }
+    }
+    return totals
+      .filter((total) => !total.unknown)
+      .map(({ unknown: _unknown, ...total }) => total);
+  }
+
+  async pruneOldClusterNodeLoadSamples(cutoffTimestamp: number, clusterId?: string): Promise<number> {
+    let pruned = 0;
+    for (const [id, rows] of this.clusterNodeLoadSamples) {
+      if (clusterId !== undefined && id !== clusterId) continue;
+      const keepFrom = firstAtOrAfter(rows, cutoffTimestamp);
+      pruned += keepFrom;
+      if (keepFrom > 0) {
+        const inserts = this.clusterNodeLoadInserts.get(id) ?? [];
+        const kept = inserts.filter((insert) => insert.timestamp >= cutoffTimestamp);
+        if (kept.length > 0) this.clusterNodeLoadInserts.set(id, kept);
+        else this.clusterNodeLoadInserts.delete(id);
+      }
+      if (keepFrom === rows.length) this.clusterNodeLoadSamples.delete(id);
+      else if (keepFrom > 0) this.clusterNodeLoadSamples.set(id, rows.slice(keepFrom));
+    }
+    return pruned;
+  }
+
+  async getScaleEvaluation(clusterId: string): Promise<ScaleEvaluation | null> {
+    const evaluation = this.scaleEvaluations.get(clusterId);
+    return evaluation ? structuredClone(evaluation) : null;
+  }
+
+  async saveScaleEvaluation(evaluation: ScaleEvaluation): Promise<void> {
+    this.scaleEvaluations.set(evaluation.clusterId, structuredClone(evaluation));
+  }
+
+  async getScaleRecommendationSettings(
+    clusterId: string,
+  ): Promise<StoredScaleRecommendationSettings | null> {
+    const stored = this.scaleRecommendationSettings.get(clusterId);
+    return stored ? structuredClone(stored) : null;
+  }
+
+  async saveScaleRecommendationSettings(
+    stored: StoredScaleRecommendationSettings,
+  ): Promise<StoredScaleRecommendationSettings> {
+    this.scaleRecommendationSettings.set(stored.clusterId, structuredClone(stored));
+    return stored;
+  }
+
+  async createScaleRecommendation(record: ScaleRecommendation): Promise<ScaleRecommendation | null> {
+    // The rule of the unique index: one record per cluster and direction that is open
+    // or still being judged after it was acted on. A scale-in record also waits while a
+    // scale-out record is active, so the two cannot both be opened.
+    const active = (each: ScaleRecommendation) =>
+      each.status === 'open' || each.actedOn?.verdict === 'pending';
+    if (!active(record)) {
+      this.scaleRecommendations.set(record.id, structuredClone(record));
+      return record;
+    }
+    const rows = [...this.scaleRecommendations.values()];
+    const taken = rows.some(
+      (each) => each.clusterId === record.clusterId && each.direction === record.direction && active(each),
+    );
+    if (taken) return null;
+    if (
+      record.direction === 'in' &&
+      rows.some((each) => each.clusterId === record.clusterId && each.direction === 'out' && active(each))
+    ) {
+      return null;
+    }
+    this.scaleRecommendations.set(record.id, structuredClone(record));
+    return record;
+  }
+
+  async applyScaleRecommendationWrites(
+    write: Parameters<StoragePort['applyScaleRecommendationWrites']>[0],
+  ): Promise<{ applied: boolean; cleared: ScaleRecommendation[] }> {
+    const expected = write.expectedSettings;
+    if (expected && !matchesScaleRecommendationSettings(this.scaleRecommendationSettings.get(expected.clusterId)?.settings, expected)) {
+      return { applied: false, cleared: [] };
+    }
+    const saved = new Map(
+      [...this.scaleRecommendations].map(([id, record]) => [id, structuredClone(record)]),
+    );
+    const active = (record: ScaleRecommendation) =>
+      record.status === 'open' || record.actedOn?.verdict === 'pending';
+    try {
+      for (const record of write.creates) {
+        if (this.scaleRecommendations.has(record.id)) throw new Error('conflict');
+        const rows = [...this.scaleRecommendations.values()];
+        if (
+          active(record) &&
+          rows.some(
+            (each) =>
+              each.clusterId === record.clusterId &&
+              each.direction === record.direction &&
+              active(each),
+          )
+        ) {
+          throw new Error('conflict');
+        }
+        const outInBatch = write.creates.some(
+          (each) =>
+            each.clusterId === record.clusterId && each.direction === 'out' && active(each),
+        );
+        if (
+          record.direction === 'in' &&
+          active(record) &&
+          (outInBatch ||
+            rows.some(
+              (each) =>
+                each.clusterId === record.clusterId && each.direction === 'out' && active(each),
+            ))
+        ) {
+          throw new Error('conflict');
+        }
+        if (record.direction === 'in' && active(record)) {
+          const latest =
+            rows
+              .filter((each) => each.clusterId === record.clusterId && each.direction === 'in')
+              .sort(
+                (a, b) =>
+                  b.openedAt - a.openedAt || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0),
+              )[0] ?? null;
+          if (scaleInCreateCooling(latest, record.openedAt)) throw new Error('conflict');
+        }
+        this.scaleRecommendations.set(record.id, structuredClone(record));
+      }
+      for (const record of write.updates) {
+        const stored = this.scaleRecommendations.get(record.id);
+        if (!stored || stored.revision !== record.revision) throw new Error('conflict');
+        this.scaleRecommendations.set(
+          record.id,
+          structuredClone({ ...record, revision: record.revision + 1 }),
+        );
+      }
+      const cleared: ScaleRecommendation[] = [];
+      for (const created of write.creates) {
+        if (created.direction !== 'out' || !active(created)) continue;
+        for (const [id, record] of this.scaleRecommendations) {
+          if (record.clusterId !== created.clusterId) continue;
+          if (record.direction !== 'in' || record.status !== 'open') continue;
+          // A record this batch closed is no longer open. One it left open is cleared.
+          // One that changed after the scale-out was evaluated rolls the batch back.
+          if (record.updatedAt > created.updatedAt) throw new Error('conflict');
+          const next: ScaleRecommendation = {
+            ...structuredClone(record),
+            status: 'cleared',
+            closedAt: created.updatedAt,
+            updatedAt: Math.max(record.updatedAt, created.updatedAt),
+            revision: record.revision + 1,
+            clearedReason: 'scale_out',
+          };
+          this.scaleRecommendations.set(id, next);
+          cleared.push(structuredClone(next));
+        }
+      }
+      return { applied: true, cleared };
+    } catch {
+      this.scaleRecommendations = saved;
+      return { applied: false, cleared: [] };
+    }
+  }
+
+  async updateScaleRecommendation(record: ScaleRecommendation): Promise<boolean> {
+    const stored = this.scaleRecommendations.get(record.id);
+    if (!stored || stored.revision !== record.revision) return false;
+    this.scaleRecommendations.set(
+      record.id,
+      structuredClone({ ...record, revision: record.revision + 1 }),
+    );
+    return true;
+  }
+
+  async getScaleRecommendation(id: string): Promise<ScaleRecommendation | null> {
+    const record = this.scaleRecommendations.get(id);
+    return record ? structuredClone(record) : null;
+  }
+
+  async listScaleRecommendations(query: ScaleRecommendationQuery): Promise<ScaleRecommendation[]> {
+    const actedOnAt = (record: ScaleRecommendation) => record.actedOn?.at ?? null;
+    return [...this.scaleRecommendations.values()]
+      .filter((record) => {
+        if (record.clusterId !== query.clusterId) return false;
+        if (query.directions?.length && !query.directions.includes(record.direction)) {
+          return false;
+        }
+        if (query.statuses?.length && !query.statuses.includes(record.status)) return false;
+        const at = actedOnAt(record);
+        if (query.actedOnFrom !== undefined && (at === null || at < query.actedOnFrom)) return false;
+        if (query.actedOnTo !== undefined && (at === null || at > query.actedOnTo)) return false;
+        return true;
+      })
+      .sort((a, b) => b.openedAt - a.openedAt || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0))
+      .slice(0, query.limit ?? 100)
+      .map((record) => structuredClone(record));
+  }
+
+  async pruneOldScaleRecommendations(cutoffTimestamp: number): Promise<number> {
+    let pruned = 0;
+    for (const [id, record] of this.scaleRecommendations) {
+      const pending = record.actedOn?.verdict === 'pending';
+      if (
+        record.status !== 'open' &&
+        !pending &&
+        record.closedAt !== null &&
+        record.closedAt < cutoffTimestamp
+      ) {
+        this.scaleRecommendations.delete(id);
+        pruned++;
+      }
+    }
+    return pruned;
   }
 
   async getPlacementPolicy(connectionId: string): Promise<PlacementPolicy | null> {
@@ -2093,6 +2433,26 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       }
     }
     return pruned;
+  }
+
+  private actionIgnores = new Map<string, ActionIgnore>();
+
+  async listActionIgnores(connectionId: string, kind?: string): Promise<ActionIgnore[]> {
+    return [...this.actionIgnores.values()]
+      .filter((each) => each.connectionId === connectionId && (!kind || each.kind === kind))
+      .map((each) => ({ ...each }))
+      .sort((a, b) => a.createdAt - b.createdAt || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  }
+
+  async addActionIgnore(ignore: ActionIgnore): Promise<boolean> {
+    const id = `${ignore.connectionId}\u0000${ignore.kind}\u0000${ignore.key}`;
+    if (this.actionIgnores.has(id)) return false;
+    this.actionIgnores.set(id, { ...ignore });
+    return true;
+  }
+
+  async removeActionIgnore(connectionId: string, kind: string, key: string): Promise<boolean> {
+    return this.actionIgnores.delete(`${connectionId}\u0000${kind}\u0000${key}`);
   }
 
   private kvCacheSnapshots: KvCacheFootprintSnapshot[] = [];
@@ -2804,6 +3164,9 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     for (const key of this.actionModes.keys()) {
       if (key.startsWith(`${id}\u0000`)) this.actionModes.delete(key);
     }
+    for (const key of this.actionIgnores.keys()) {
+      if (key.startsWith(`${id}\u0000`)) this.actionIgnores.delete(key);
+    }
   }
 
   async updateConnection(id: string, updates: Partial<DatabaseConnectionConfig>): Promise<void> {
@@ -3248,9 +3611,14 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     return session ? { ...session } : null;
   }
 
-  async updateCaptureSession(id: string, patch: CaptureSessionPatch): Promise<boolean> {
+  async updateCaptureSession(
+    id: string,
+    patch: CaptureSessionPatch,
+    options: UpdateCaptureSessionOptions = {},
+  ): Promise<boolean> {
     const session = this.captureSessions.get(id);
     if (!session) return false;
+    if (options.ifStatus !== undefined && session.status !== options.ifStatus) return false;
     if (patch.status !== undefined) session.status = patch.status;
     if (patch.endedAt !== undefined) session.endedAt = patch.endedAt;
     if (patch.durationMs !== undefined) session.durationMs = patch.durationMs;
@@ -3271,6 +3639,25 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       .filter((c) => c.sessionId === sessionId)
       .sort((a, b) => a.chunkIndex - b.chunkIndex)
       .map((c) => ({ ...c, bytes: Buffer.from(c.bytes) }));
+  }
+
+  async getCaptureChunkStats(sessionId: string): Promise<CaptureChunkStats | null> {
+    let overall: CaptureChunkStats | null = null;
+    for (const c of this.captureChunks) {
+      if (c.sessionId !== sessionId) continue;
+      const bytes = c.bytes.length + 1;
+      overall ??= { lastTs: c.lastTs, byteCount: 0, lineCount: 0, byNode: {} };
+      overall.lastTs = Math.max(overall.lastTs, c.lastTs);
+      overall.byteCount += bytes;
+      overall.lineCount += c.lineCount;
+      if (c.nodeId) {
+        const n = (overall.byNode[c.nodeId] ??= { lastTs: c.lastTs, byteCount: 0, lineCount: 0 });
+        n.lastTs = Math.max(n.lastTs, c.lastTs);
+        n.byteCount += bytes;
+        n.lineCount += c.lineCount;
+      }
+    }
+    return overall;
   }
 
   async getCaptureSessions(

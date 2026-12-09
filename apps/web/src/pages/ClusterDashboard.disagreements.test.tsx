@@ -63,6 +63,9 @@ vi.mock('../components/cluster/ReplicationLag', () => ({ ReplicationLag: () => n
 vi.mock('../components/cluster/SlotMigrations', () => ({ SlotMigrations: () => null }));
 vi.mock('../components/cluster/RaftHealthPanel', () => ({ RaftHealthPanel: () => null }));
 vi.mock('../components/cluster/PlacementCard', () => ({ PlacementCard: () => null }));
+vi.mock('../components/cluster/ScaleRecommendationCard', () => ({
+  ScaleRecommendationCard: () => null,
+}));
 
 import { ClusterDashboard } from './ClusterDashboard';
 
