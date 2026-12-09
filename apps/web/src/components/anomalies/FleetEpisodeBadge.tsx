@@ -52,7 +52,7 @@ export function FleetEpisodeBadge({ event }: { event: EpisodeEvent }) {
   const Chevron = open ? ChevronDown : ChevronRight;
 
   return (
-    <span className="inline-flex flex-col gap-1">
+    <>
       <button
         type="button"
         aria-expanded={open}
@@ -63,7 +63,7 @@ export function FleetEpisodeBadge({ event }: { event: EpisodeEvent }) {
         {event.affectedConnections} of {event.scopeConnections} nodes
       </button>
       {open && (
-        <span className="flex flex-col gap-1 pl-4">
+        <span className="basis-full flex flex-col gap-1 pl-4">
           {episode.isLoading && <span>Loading affected nodes…</span>}
           {episode.isError && <span>Could not load the affected nodes.</span>}
           {episode.data &&
@@ -78,6 +78,6 @@ export function FleetEpisodeBadge({ event }: { event: EpisodeEvent }) {
             )}
         </span>
       )}
-    </span>
+    </>
   );
 }
