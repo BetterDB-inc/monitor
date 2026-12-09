@@ -297,6 +297,7 @@ export interface AnomalyEvent {
   clusterWide?: boolean;
   affectedConnections?: number;
   scopeConnections?: number;
+  fleetJoinedLate?: boolean;
   /**
    * Set only by synthetic-event constructors (e.g.
    * createControlPlaneSaturationEvent) to mark an event that represents a

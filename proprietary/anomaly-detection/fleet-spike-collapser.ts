@@ -56,6 +56,7 @@ export class FleetSpikeCollapser {
     const hold = this.activeHold(key);
     if (hold && !this.escalates(anomaly, hold)) {
       anomaly.fleetEpisodeId = hold.leaderId;
+      anomaly.fleetJoinedLate = true;
       const connectionId = anomaly.connectionId;
       if (connectionId === undefined || hold.notified.has(connectionId)) {
         this.deps.emit(anomaly, false);
