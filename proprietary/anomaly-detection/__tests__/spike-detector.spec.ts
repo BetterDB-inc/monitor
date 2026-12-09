@@ -922,6 +922,12 @@ describe('SpikeDetector', () => {
       expect(fired.some((i) => i >= start)).toBe(true);
     });
 
+    it('a one-sample jump inside the level shift keeps the cooldown', () => {
+      const blip = [...ramp];
+      blip[3] = 1000;
+      expect(fireIndexes([...idle, ...blip])).toEqual([302]);
+    });
+
     it('a normal sample after the re-baseline restarts the consecutive count', () => {
       const fired = fireIndexes([...idle, ...ramp.slice(0, 33), 1000, 400, 1000, 1000, 1000]);
       expect(fired[0]).toBe(302);
