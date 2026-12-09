@@ -275,14 +275,18 @@ export class SpikeDetector {
   }
 
   private movesBeyondLevel(shift: LevelShift, currentValue: number): boolean {
-    return this.outgrowsFirstMove(shift, currentValue) || this.leavesLevelSpread(shift, currentValue);
+    return this.stepsFromLevel(shift, currentValue) || this.leavesLevelSpread(shift, currentValue);
   }
 
-  private outgrowsFirstMove(shift: LevelShift, currentValue: number): boolean {
+  private stepsFromLevel(shift: LevelShift, currentValue: number): boolean {
     const level = shift.count > 0 ? shift.sum / shift.count : shift.alertValue;
     const change = currentValue - level;
     if (Math.sign(change) !== shift.direction || !this.clearsNoiseFloors(change, level)) return false;
-    return Math.abs(change) >= Math.abs(level - shift.baseline);
+    return this.hasNoiseFloors() || Math.abs(change) >= Math.abs(level - shift.baseline);
+  }
+
+  private hasNoiseFloors(): boolean {
+    return this.config.minAbsoluteChange > 0 || this.config.minRelativeChange > 0;
   }
 
   private leavesLevelSpread(shift: LevelShift, currentValue: number): boolean {
