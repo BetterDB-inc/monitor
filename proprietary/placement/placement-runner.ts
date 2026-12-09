@@ -182,7 +182,17 @@ export interface SlotMovePort {
     step: PlacementStep,
   ): Promise<string | null>;
   placementActionEnded(action: PlacementAction): Promise<void>;
-  placementActionOutcome(action: PlacementAction, rollback?: PlacementAction): Promise<void>;
+  /**
+   * The end of an action, sent once by the runner whose write ended it. `stoppedSteps`
+   * is set only when end() ended an action that raised its placement_action event (so
+   * placement.action.started may have gone out), with every step as it ended. The
+   * port decides which webhook, if any, that end sends.
+   */
+  placementActionOutcome(
+    action: PlacementAction,
+    rollback?: PlacementAction,
+    stoppedSteps?: readonly PlacementStep[],
+  ): Promise<void>;
   pingNode(connectionId: string, nodeId: string, timeoutMs: number): Promise<NodePing>;
   keepPingClients(nodes: ReadonlyArray<{ connectionId: string; nodeId: string }>): void;
   placementGuardTripped(
@@ -427,7 +437,9 @@ const HOLDING: Partial<Record<PlacementActionState, string>> = {
   rolling_back: 'rolling back',
   aborted_pending: 'stopping',
 };
-const CANCELLED = 'Cancelled.';
+// The message of an action an admin cancelled. Exported so the stopped webhook
+// can tell an admin cancel from a reason worth repeating.
+export const PLACEMENT_CANCELLED = 'Cancelled.';
 const START_STATUS: Record<SlotMoveCall['status'], number> = {
   sent: 200,
   maybe_sent: 202,
@@ -509,7 +521,7 @@ const lastTrip = (action: PlacementAction): PlacementGateDecision | undefined =>
   action.gateDecisions.filter((decision) => decision.tripped).at(-1);
 
 const abortMessage = (action: PlacementAction): string =>
-  lastTrip(action)?.result.blockers[0]?.detail ?? CANCELLED;
+  lastTrip(action)?.result.blockers[0]?.detail ?? PLACEMENT_CANCELLED;
 
 const pendingEndMessage = ({ action, steps }: Entry): string | null =>
   steps.some((step) => step.cancelAcceptedAt !== null) ? abortMessage(action) : null;
@@ -752,6 +764,18 @@ export class PlacementRunner implements SlotMoveFollower {
     return current;
   }
 
+  // Whether this action raised its placement_action event, the one that sends
+  // placement.action.started: stored on the action, or held here because the store
+  // write after it failed. A step recovered from sending has no startedAt, so the
+  // steps cannot tell. Read it before closeEvents, which forgets the held id.
+  private startRaised(action: PlacementAction): boolean {
+    return (
+      action.anomalyEventIds.length > 0 ||
+      this.unsavedEvents.has(action.id) ||
+      this.closing.get(action.id) !== undefined
+    );
+  }
+
   private async closeEvents(action: PlacementAction): Promise<void> {
     const unsaved = this.unsavedEvents.get(action.id) ?? this.closing.get(action.id);
     this.unsavedEvents.delete(action.id);
@@ -768,9 +792,15 @@ export class PlacementRunner implements SlotMoveFollower {
     }
   }
 
-  private async announce(action: PlacementAction, rollback?: PlacementAction): Promise<void> {
+  private async announce(
+    action: PlacementAction,
+    rollback?: PlacementAction,
+    stoppedSteps?: readonly PlacementStep[],
+  ): Promise<void> {
     try {
-      await this.port.placementActionOutcome(action, rollback);
+      await (stoppedSteps
+        ? this.port.placementActionOutcome(action, rollback, stoppedSteps)
+        : this.port.placementActionOutcome(action, rollback));
     } catch (err) {
       this.warn(`Could not announce the end of placement action ${action.id}: ${errorText(err)}`);
     }
@@ -1599,7 +1629,7 @@ export class PlacementRunner implements SlotMoveFollower {
           endedAt: this.now(),
         });
         if (dropped) current = this.withStep(this.remember(fresh), dropped);
-        await this.end(current, 'aborted', CANCELLED);
+        await this.end(current, 'aborted', PLACEMENT_CANCELLED);
         return { status: 'refused', message: NOT_SENT.aborted };
       }
       if (this.stopped) {
@@ -1834,9 +1864,11 @@ export class PlacementRunner implements SlotMoveFollower {
       { ...patch, state: final, ...(message === null ? {} : { message }) },
     );
     if (!ended) return this.reread(left.entry);
+    const started = this.startRaised(ended);
     await this.closeEvents(ended);
     const rollback = ended.kind === 'rollback';
-    await this.announce(rollback ? movedOf(ended, left.entry.steps) : ended);
+    if (rollback) await this.announce(movedOf(ended, left.entry.steps));
+    else await this.announce(ended, undefined, started ? left.entry.steps : undefined);
     if (rollback) await this.endRolledBack(ended, left.entry.steps);
     return this.withAction(left.entry, ended);
   }

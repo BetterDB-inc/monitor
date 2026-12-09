@@ -1185,7 +1185,7 @@ BetterDB never cancels or restarts a migration.
 **What it measures**: A slot move started from this monitor, from the first step that is sent until the action ends
 **Why it matters**: It puts the move on the timeline, so a latency or load event that happens while slots move can be read next to it
 **Source**: The stored placement action
-**Detection method**: Not a detector. An INFO event opens when the first step of the action is sent and resolves when the action ends, however it ended. A step the server refuses opens none. The event sends `placement.action.started` instead of `anomaly.detected` (see [Webhooks](webhooks.md)). Open incidents with this entry do not hold back a slot move.
+**Detection method**: Not a detector. An INFO event opens when the first step of the action is sent and resolves when the action ends, however it ended. A step the server refuses opens none. The event sends `placement.action.started` instead of `anomaly.detected` (see [Webhooks](webhooks.md)). When the action then fails, is cancelled by an admin or expires before every step finished, `placement.action.stopped` says how far it got; a guard stop sends `placement.action.rolled_back` instead. Open incidents with this entry do not hold back a slot move.
 
 ```
 INFO: Moving 22 slots off 10.0.0.1:6379 in 2 steps: 10 to 10.0.0.2:6379, 12 to 10.0.0.3:6379.
