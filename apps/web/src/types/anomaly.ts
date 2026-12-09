@@ -254,6 +254,7 @@ export type RebalanceRunState =
   | 'unknown';
 
 export interface RebalanceRun {
+  actionId?: string;
   sourceShardId: string;
   sourceAddr: string;
   startedBy: { userId: string | null; email: string | null };

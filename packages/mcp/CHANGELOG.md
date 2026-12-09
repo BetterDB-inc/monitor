@@ -5,6 +5,27 @@ All notable changes to `@betterdb/mcp` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.0] - Unreleased
+
+Needs a BetterDB Monitor that serves the new routes; on an older monitor the
+tools say the monitor predates them instead of reporting a missing instance.
+
+### Added
+
+- `get_topology_divergence`: the last round of cluster view sampling in
+  detail, with the two sides of each disagreement and the nodes only part of
+  the cluster knows about. Node lists are capped at 25 and other lists at 50
+  entries, with the full counts. *(Pro)*
+- `get_slot_migrations`: the slot migrations in progress on a cluster, asked
+  of every primary. `complete` is false when some of them could not be read.
+- `get_rebalance_runs`: the slot rebalances of a cluster that are running or
+  ended in the last hour, or whose rollback is open or ended in the last hour,
+  also after a monitor restart, with the state of each move, the projected and
+  measured load, the verdict, the rollback and the `actionId` to pass to
+  `cancel_placement_action` or `rollback_placement_action`. The tool itself is
+  read-only: it reads nothing from the cluster, writes nothing and does not
+  share the email of the person who started a run. *(Pro)*
+
 ## [1.8.0] - 2026-12-08
 
 Needs BetterDB Monitor 0.58.0 or later for the new tools; older monitors answer

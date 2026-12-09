@@ -681,6 +681,7 @@ describe('actionRunView', () => {
     ]);
 
     expect(view).toEqual({
+      actionId: 'a1',
       sourceShardId: 'src',
       sourceAddr: '10.0.0.1:6379',
       startedBy: { userId: 'u1', email: 'ops@example.com' },
