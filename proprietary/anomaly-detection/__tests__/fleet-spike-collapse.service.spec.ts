@@ -1,0 +1,215 @@
+import { Test } from '@nestjs/testing';
+import { ConfigService } from '@nestjs/config';
+import { PrometheusService } from '@app/prometheus/prometheus.service';
+import { SettingsService } from '@app/settings/settings.service';
+import { SlowLogAnalyticsService } from '@app/slowlog-analytics/slowlog-analytics.service';
+import { CommandLogAnalyticsService } from '@app/commandlog-analytics/commandlog-analytics.service';
+import { ConnectionRegistry } from '@app/connections/connection-registry.service';
+import type { ConnectionContext } from '@app/common/services/multi-connection-poller';
+import { AnomalyService } from '../anomaly.service';
+import {
+  ANOMALY_WEBHOOK_SINK,
+  AnomalyEvent,
+  AnomalySeverity,
+  AnomalyType,
+  MetricType,
+} from '../types';
+
+const SEED = 'n0';
+const NODES = Array.from({ length: 10 }, (_, i) => `n${i}`);
+
+const anyMethod = (): unknown => {
+  const calls: Record<string | symbol, jest.Mock> = {};
+  return new Proxy(calls, {
+    get: (target, key) => (key === 'then' ? undefined : (target[key] ??= jest.fn())),
+  });
+};
+
+let seq = 0;
+function spike(connectionId: string): AnomalyEvent {
+  seq += 1;
+  return {
+    id: `spike-${seq}`,
+    timestamp: Date.now(),
+    metricType: MetricType.OPS_PER_SEC,
+    anomalyType: AnomalyType.SPIKE,
+    severity: AnomalySeverity.WARNING,
+    value: 400,
+    baseline: 100,
+    stdDev: 50,
+    zScore: 6,
+    threshold: 2,
+    message: `ops_per_sec spike on ${connectionId}`,
+    resolved: false,
+    connectionId,
+  };
+}
+
+describe('AnomalyService: cluster-wide spike collapse', () => {
+  let service: AnomalyService;
+  let dispatch: jest.Mock;
+  let saveAnomalyEvent: jest.Mock;
+  let env: Record<string, string>;
+  let ids: string[];
+
+  const ctx = (connectionId: string) =>
+    ({ connectionId, connectionName: connectionId, host: '10.0.0.1', port: 6379 }) as unknown as ConnectionContext;
+
+  async function build(connectionIds: string[], clustered = true): Promise<void> {
+    ids = connectionIds;
+    const membership = (id: string) =>
+      clustered && id !== SEED ? { membership: { seedId: SEED, nodeId: id, origin: 'auto', source: 'cluster' } } : {};
+    const registry = {
+      list: jest.fn(() => ids.map((id) => ({ id, host: '10.0.0.1', port: 6379 }))),
+      get: jest.fn(),
+      getConfig: jest.fn((id: string) =>
+        ids.includes(id) ? { id, host: '10.0.0.1', port: 6379, name: id, ...membership(id) } : null,
+      ),
+      getDefaultId: jest.fn().mockReturnValue(null),
+      isAutoRegistered: jest.fn().mockReturnValue(false),
+      listMembers: jest.fn((id: string) =>
+        clustered && id === SEED ? ids.filter((other) => other !== SEED).map((other) => ({ id: other })) : [],
+      ),
+      sentinelDataNodeCredentials: jest.fn().mockReturnValue(null),
+      findIdByHostPort: jest.fn().mockReturnValue(null),
+      isListed: jest.fn().mockReturnValue(true),
+      getNodeAvailabilityZones: jest.fn().mockReturnValue(undefined),
+      noteObservedNodeId: jest.fn(),
+      getObservedNodeId: jest.fn(),
+      noteOutsideCluster: jest.fn(),
+      isOutsideCluster: jest.fn().mockReturnValue(false),
+      isRegisteredClient: jest.fn().mockReturnValue(true),
+      findIdObservingNode: jest.fn().mockReturnValue(null),
+    };
+    saveAnomalyEvent = jest.fn().mockResolvedValue(undefined);
+    dispatch = jest.fn().mockResolvedValue(undefined);
+    const module = await Test.createTestingModule({
+      providers: [
+        AnomalyService,
+        { provide: ConnectionRegistry, useValue: registry },
+        {
+          provide: 'STORAGE_CLIENT',
+          useValue: {
+            saveAnomalyEvent,
+            getAnomalyEvents: jest.fn().mockResolvedValue([]),
+            getAclEntries: jest.fn().mockResolvedValue([]),
+            resolveAnomaly: jest.fn().mockResolvedValue(true),
+            saveCorrelatedGroup: jest.fn().mockResolvedValue(undefined),
+            getCorrelatedGroups: jest.fn().mockResolvedValue([]),
+          },
+        },
+        {
+          provide: ConfigService,
+          useValue: { get: jest.fn((key: string, fallback?: unknown) => env[key] ?? fallback) },
+        },
+        { provide: PrometheusService, useValue: anyMethod() },
+        {
+          provide: SettingsService,
+          useValue: {
+            getCachedSettings: jest.fn().mockReturnValue({
+              anomalyPollIntervalMs: 1000,
+              anomalyCacheTtlMs: 300000,
+              anomalyPrometheusIntervalMs: 30000,
+            }),
+          },
+        },
+        {
+          provide: SlowLogAnalyticsService,
+          useValue: {
+            getLastSeenId: jest.fn().mockReturnValue(null),
+            getExternalEntryCount: jest.fn().mockReturnValue(null),
+          },
+        },
+        {
+          provide: CommandLogAnalyticsService,
+          useValue: { getCachedEntries: jest.fn().mockReturnValue([]) },
+        },
+        {
+          provide: ANOMALY_WEBHOOK_SINK,
+          useValue: { dispatchAnomalyWebhook: dispatch, dispatchSequenceWebhook: jest.fn() },
+        },
+      ],
+    }).compile();
+    service = module.get(AnomalyService);
+    for (const level of ['log', 'warn', 'error', 'debug'] as const) {
+      jest.spyOn(service['logger'], level).mockImplementation(() => undefined);
+    }
+  }
+
+  const markPolled = (connectionIds: string[]) =>
+    connectionIds.forEach((id) => (service as any).lastPolledAt.set(id, Date.now()));
+  const offer = (id: string) => (service as any).addSpikeAnomaly(spike(id), ctx(id));
+  const settle = async () => {
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+  };
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+    jest.setSystemTime(1_700_000_000_000);
+    env = {};
+  });
+
+  afterEach(() => jest.useRealTimers());
+
+  it('ten nodes spiking produce one webhook', async () => {
+    await build(NODES);
+    markPolled(NODES);
+    NODES.forEach((id) => void offer(id));
+    await settle();
+    expect(dispatch).not.toHaveBeenCalled();
+    await jest.advanceTimersByTimeAsync(10_000);
+    await settle();
+    expect(saveAnomalyEvent).toHaveBeenCalledTimes(10);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(dispatch.mock.calls[0][0]).toEqual(
+      expect.objectContaining({ clusterWide: true, affectedConnections: 10, scopeConnections: 10 }),
+    );
+    const members = saveAnomalyEvent.mock.calls.map(([row]) => row).filter((row) => row.fleetEpisodeId);
+    expect(members).toHaveLength(9);
+  });
+
+  it('two nodes produce two webhooks', async () => {
+    await build(NODES);
+    markPolled(NODES);
+    void offer('n1');
+    void offer('n2');
+    await jest.advanceTimersByTimeAsync(10_000);
+    await settle();
+    expect(dispatch).toHaveBeenCalledTimes(2);
+  });
+
+  it('ANOMALY_FLEET_WINDOW_MS=0 dispatches immediately', async () => {
+    env.ANOMALY_FLEET_WINDOW_MS = '0';
+    await build(NODES);
+    markPolled(NODES);
+    await offer('n1');
+    expect(dispatch).toHaveBeenCalledTimes(1);
+  });
+
+  it('a standalone connection dispatches immediately', async () => {
+    await build(['solo'], false);
+    await offer('solo');
+    expect(dispatch).toHaveBeenCalledTimes(1);
+  });
+
+  it('shutdown saves held findings', async () => {
+    await build(NODES);
+    markPolled(NODES);
+    ['n1', 'n2', 'n3'].forEach((id) => void offer(id));
+    await settle();
+    expect(saveAnomalyEvent).not.toHaveBeenCalled();
+    await service.onModuleDestroy();
+    expect(saveAnomalyEvent).toHaveBeenCalledTimes(3);
+    expect(dispatch).toHaveBeenCalledTimes(3);
+  });
+
+  it('a node that stopped polling is not counted', async () => {
+    await build(NODES);
+    markPolled(NODES.slice(0, 4));
+    ['n0', 'n1', 'n2'].forEach((id) => void offer(id));
+    await jest.advanceTimersByTimeAsync(10_000);
+    await settle();
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(dispatch.mock.calls[0][0].message).toContain('on 3 of 4 nodes');
+  });
+});

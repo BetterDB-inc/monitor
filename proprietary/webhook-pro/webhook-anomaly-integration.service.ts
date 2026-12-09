@@ -45,6 +45,13 @@ export class WebhookAnomalyIntegrationService implements AnomalyWebhookSink {
         sourcePort: anomaly.sourcePort,
         nodeAddr: anomaly.nodeAddr,
         connectionId: anomaly.connectionId,
+        ...(anomaly.clusterWide
+          ? {
+              clusterWide: true,
+              affectedConnections: anomaly.affectedConnections,
+              scopeConnections: anomaly.scopeConnections,
+            }
+          : {}),
         ...this.incidentLink(anomaly.id, anomaly.timestamp, anomaly.connectionId),
         ...(anomaly.node ? { node: anomaly.node } : {}),
         ...this.nodeLink(anomaly.node, anomaly.connectionId),

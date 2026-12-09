@@ -54,6 +54,7 @@ import { ClientListCache } from '@app/common/services/client-list-cache';
 import { rearmLevel } from './rearm-level';
 import { ConnectionRegistry } from '@app/connections/connection-registry.service';
 import { MetricBuffer } from './metric-buffer';
+import { FleetSpikeCollapser } from './fleet-spike-collapser';
 import { SpikeDetector } from './spike-detector';
 import { Correlator } from './correlator';
 import {
@@ -1312,6 +1313,11 @@ export class AnomalyService
   private readonly clusterAlertAudiences = new WeakMap<AnomalyEvent, readonly string[]>();
   private readonly latchHolders = new Map<string, string>();
   private readonly anomalySaveHooks = new WeakMap<AnomalyEvent, () => void>();
+  private readonly lastPolledAt = new Map<string, number>();
+  private readonly spikeContexts = new WeakMap<AnomalyEvent, ConnectionContext>();
+  private readonly spikeSaves = new WeakMap<AnomalyEvent, Promise<void>>();
+  private readonly pendingSpikeSaves = new Set<Promise<void>>();
+  private readonly fleetSpikes: FleetSpikeCollapser;
   private readonly saveTails = new Map<string, Promise<void>>();
   private readonly anomalyLatches = new WeakMap<AnomalyEvent, string>();
   private cobLimitCache = new Map<string, SlaveOutputBufferLimit>();
@@ -1495,6 +1501,23 @@ export class AnomalyService
       this.correlationScopeOf(anomaly.connectionId),
     );
     this.metricExtractors = this.initializeMetricExtractors();
+    this.fleetSpikes = new FleetSpikeCollapser(
+      {
+        windowMs: this.numberEnv('ANOMALY_FLEET_WINDOW_MS', 10_000),
+        minFraction: this.numberEnv('ANOMALY_FLEET_MIN_FRACTION', 0.5),
+        minNodes: this.numberEnv('ANOMALY_FLEET_MIN_NODES', 3),
+        holdMs: this.numberEnv('ANOMALY_FLEET_HOLD_MS', 300_000),
+      },
+      {
+        now: () => Date.now(),
+        scopeOf: (connectionId) => this.correlationScopeOf(connectionId),
+        registeredInScope: (scope) => this.connectionsInScope(scope).length,
+        polledInScope: (scope, since) =>
+          this.connectionsInScope(scope).filter((id) => (this.lastPolledAt.get(id) ?? 0) >= since).length,
+        floorOf: (metric) => this.resolveSpikeConfig(metric).minAbsoluteChange ?? 0,
+        emit: (anomaly, notify) => this.emitSpikeAnomaly(anomaly, notify),
+      },
+    );
 
     // Validated and defaulted by the Zod env schema (env.schema.ts), so a typo
     // fails startup instead of silently falling back here.
@@ -1607,6 +1630,8 @@ export class AnomalyService
   }
 
   async onModuleDestroy(): Promise<void> {
+    this.fleetSpikes.flush();
+    await Promise.allSettled([...this.pendingSpikeSaves]);
     await super.onModuleDestroy();
     this.stopFollowingClusterJoins?.();
     this.stopFollowingClusterJoins = undefined;
@@ -2070,6 +2095,7 @@ export class AnomalyService
       const info = this.convertInfoToRecord(infoResponse);
       const sentinelMode = isSentinelMode(info);
       const timestamp = Date.now();
+      this.lastPolledAt.set(ctx.connectionId, timestamp);
       const clusterKeyUnknown = !this.connectionClusterKeys.has(ctx.connectionId);
       if (info['cluster_enabled'] === '1') {
         this.clusterNodeViews.rememberOwnRole(ctx.connectionId, nodeRoleOfInfo(info['role']), timestamp);
@@ -2126,7 +2152,7 @@ export class AnomalyService
         if (anomaly) {
           anomaly.connectionId = ctx.connectionId;
           this.logger.warn(`Anomaly detected for ${ctx.connectionName}: ${anomaly.message}`);
-          await this.addAnomaly(anomaly, ctx);
+          await this.addSpikeAnomaly(anomaly, ctx);
         }
       }
 
@@ -2154,7 +2180,7 @@ export class AnomalyService
               if (anomaly) {
                 anomaly.connectionId = ctx.connectionId;
                 this.logger.warn(`Anomaly detected for ${ctx.connectionName}: ${anomaly.message}`);
-                await this.addAnomaly(anomaly, ctx);
+                await this.addSpikeAnomaly(anomaly, ctx);
               }
             }
           }
@@ -2195,7 +2221,7 @@ export class AnomalyService
         if (anomaly) {
           anomaly.connectionId = ctx.connectionId;
           this.logger.warn(`Anomaly detected for ${ctx.connectionName}: ${anomaly.message}`);
-          await this.addAnomaly(anomaly, ctx);
+          await this.addSpikeAnomaly(anomaly, ctx);
         }
       }
 
@@ -2237,7 +2263,7 @@ export class AnomalyService
           this.logger.warn(
             `Anomaly detected for ${ctx.connectionName}: ${rejectedAnomaly.message}`,
           );
-          await this.addAnomaly(rejectedAnomaly, ctx);
+          await this.addSpikeAnomaly(rejectedAnomaly, ctx);
         }
       }
 
@@ -2291,7 +2317,7 @@ export class AnomalyService
             evictedAnomaly.severity,
           );
           this.logger.warn(`Anomaly detected for ${ctx.connectionName}: ${evictedAnomaly.message}`);
-          await this.addAnomaly(evictedAnomaly, ctx);
+          await this.addSpikeAnomaly(evictedAnomaly, ctx);
         }
       }
 
@@ -2940,7 +2966,7 @@ export class AnomalyService
       `(baseline ${anomaly.baseline.toFixed(1)}/s) while connected_clients does not grow ` +
       `(now ${sample.connectedClients}) — clients are reconnecting instead of reusing connections`;
     this.logger.warn(`Anomaly detected for ${ctx.connectionName}: ${anomaly.message}`);
-    await this.addAnomaly(anomaly, ctx);
+    await this.addSpikeAnomaly(anomaly, ctx);
   }
 
   getConnectionChurnSample(connectionId: string): ConnectionChurnSample | undefined {
@@ -5000,7 +5026,7 @@ export class AnomalyService
       anomaly.message = `${anomaly.message} — ${breakdown}`;
     }
     this.logger.warn(`Anomaly detected for ${ctx.connectionName}: ${anomaly.message}`);
-    await this.addAnomaly(anomaly, ctx);
+    await this.addSpikeAnomaly(anomaly, ctx);
   }
 
   /**
@@ -11398,6 +11424,30 @@ export class AnomalyService
         onDrop?.();
       });
     }
+  }
+
+  private async addSpikeAnomaly(anomaly: AnomalyEvent, ctx: ConnectionContext): Promise<void> {
+    anomaly.connectionId ??= ctx.connectionId;
+    this.spikeContexts.set(anomaly, ctx);
+    this.fleetSpikes.offer(anomaly);
+    await this.spikeSaves.get(anomaly);
+  }
+
+  private emitSpikeAnomaly(anomaly: AnomalyEvent, notify: boolean): void {
+    if (!notify) this.anomalySaveHooks.set(anomaly, () => undefined);
+    const save = this.addAnomaly(anomaly, this.spikeContexts.get(anomaly)).catch((err) => {
+      this.logger.error(`Failed to save spike anomaly ${anomaly.id}`, err);
+    });
+    this.spikeSaves.set(anomaly, save);
+    this.pendingSpikeSaves.add(save);
+    void save.finally(() => this.pendingSpikeSaves.delete(save));
+  }
+
+  private connectionsInScope(scope: string): string[] {
+    return this.connectionRegistry
+      .list()
+      .map(({ id }) => id)
+      .filter((id) => this.correlationScopeOf(id) === scope);
   }
 
   private async addLatchedAnomaly(

@@ -524,6 +524,16 @@ A node's divergence, backlog coverage, resync escalation, fork memory and output
 
 Each command to a primary gets 2 seconds of its own. One that does not answer in time drops that primary's connection once the poll's other commands on it have answered or timed out, so the next poll starts on a fresh one instead of queueing behind it. A primary that cannot be reached is backed off and logged as unreachable; none of the checks above run on it until it answers again. Z-score metrics and the other state-based detectors run only on registered connections. Register a node to get them. A primary whose replication ID matches a registered primary is treated as that connection and skipped, so a node Sentinel reports by IP is not checked twice when it is registered by hostname. The skip lasts while that connection is connected and polling; once it disconnects, or goes three poll intervals (at least 30 seconds) without a poll, the fan-out checks the primary again.
 
+## Spikes on most of a cluster
+
+When load arrives on a cluster, or traffic moves on every node at once, each node's own z-score detectors fire for the same metric at the same moment. To keep that to one alert, spike and drop findings from connections of one cluster are held for `ANOMALY_FLEET_WINDOW_MS` (default 10 s) before they are saved and sent:
+
+- If at least `ANOMALY_FLEET_MIN_NODES` nodes (default 3), and at least `ANOMALY_FLEET_MIN_FRACTION` (default half) of the cluster's nodes that polled in that window, fired the same metric in the same direction, BetterDB saves one cluster-wide finding, for example `ops_per_sec spike on 32 of 37 nodes (cluster-wide)`, and sends one webhook for it. Its payload has `clusterWide: true`, `affectedConnections` and `scopeConnections`. The other nodes' findings are saved as members of it, with `fleetEpisodeId` set to its id, and send no webhook.
+- Otherwise every node's finding is saved and sent on its own, as before, so a change on one node or one shard still alerts per node.
+- For `ANOMALY_FLEET_HOLD_MS` (default 5 minutes) after a cluster-wide finding, later findings for the same metric and direction on that cluster are saved as members without a webhook. A finding with a higher severity, or a value above the episode's highest by more than the metric's `minAbsoluteChange` floor, starts a new window instead.
+
+Connections that are not part of a cluster, and clusters with fewer registered connections than `ANOMALY_FLEET_MIN_NODES`, are not held. Set `ANOMALY_FLEET_WINDOW_MS=0` to turn this off. State-based detectors (failover, topology, replication, hot shards, slow log) are not held.
+
 ## Checks that run once per cluster
 
 A cluster can have several connections: the seed and the nodes registered from it, or connections you added yourself. Each of them reads `CLUSTER NODES` and sees the same cluster. The checks below judge the cluster as a whole, so they run on one of those connections, the reader, and raise one alert per cluster instead of one per connection:
