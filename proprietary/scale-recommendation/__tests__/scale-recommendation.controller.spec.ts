@@ -75,10 +75,13 @@ async function setup(licensed: boolean) {
       primaries: [],
       context: null,
       slotStats: 'unsupported',
+      scaleIn: null,
     },
     targetHistory: [{ at: 1_000, from: null, to: 5 }],
     snooze: null,
     actedOn: null,
+    clearedReason: null,
+    clearedBlockers: null,
   });
   return { storage, service, controller: new ScaleRecommendationController(service) };
 }
@@ -95,6 +98,38 @@ describe('ScaleRecommendationController', () => {
       reason: null,
       readyInMs: null,
       direction: 'out',
+    });
+  });
+
+  it('shows Community the direction of a scale-in recommendation, and nothing more', async () => {
+    const { controller, storage } = await setup(false);
+    const evaluation = await storage.getScaleEvaluation('seed');
+    await storage.saveScaleEvaluation({
+      ...evaluation!,
+      state: 'ok',
+      targetShards: null,
+      scaleIn: { recommended: true, targetShards: 4 } as never,
+    });
+    // Recommended in the evaluation, but no record is open yet: nothing to report.
+    const [out] = await storage.listScaleRecommendations({ clusterId: 'seed' });
+    await storage.updateScaleRecommendation({ ...out, status: 'cleared', closedAt: 2_000 });
+    expect(await controller.get('seed')).toMatchObject({ tier: 'community', direction: null });
+    await storage.createScaleRecommendation({
+      ...out,
+      id: 'rec-in',
+      direction: 'in',
+      currentShards: 5,
+      targetShards: 4,
+      uncappedTarget: 4,
+    });
+    expect(await controller.get('seed')).toEqual({
+      tier: 'community',
+      clusterId: 'seed',
+      connectionId: 'seed',
+      state: 'ok',
+      reason: null,
+      readyInMs: null,
+      direction: 'in',
     });
   });
 
@@ -176,6 +211,17 @@ describe('ScaleRecommendationController', () => {
     await expect(
       controller.updateSettings('seed', DEFAULT_SCALE_RECOMMENDATION_SETTINGS, member('member')),
     ).rejects.toBeInstanceOf(ForbiddenException);
+  });
+
+  it('lets only an admin turn scale in on', async () => {
+    const { controller } = await setup(true);
+    const on = { ...DEFAULT_SCALE_RECOMMENDATION_SETTINGS, scaleIn: true };
+    await expect(controller.updateSettings('seed', on, member('member'))).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
+    expect((await controller.getSettings('seed')).scaleIn).toBe(false);
+    await expect(controller.updateSettings('seed', on, member('admin'))).resolves.toEqual(on);
+    expect(await controller.getSettings('member-1')).toEqual(on);
   });
 
   it('clears the open recommendation when the setting is turned off', async () => {

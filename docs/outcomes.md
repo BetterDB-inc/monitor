@@ -11,7 +11,7 @@ The **Outcomes** page lists every change BetterDB made to a database and whether
 - cache proposals that were applied or failed to apply
 - bulk delete runs
 - config changes and cancelled slot migrations from the [Actions page](actions.md)
-- shard count changes that a [scaling recommendation](scaling-recommendation) asked for and that were made outside BetterDB
+- shard count changes that a [scaling recommendation](scaling-recommendation) asked for and that were made outside BetterDB, in either direction
 
 The page stores nothing of its own. It reads the history each feature already keeps, each time it is opened.
 
@@ -48,7 +48,9 @@ Members see who approved a change by user ID only. Admins also see email address
 
 **Actions.** A config change and the cancel of a stuck slot migration are not measured. A config change that succeeded says on how many nodes it was set and that the values now match; a cancel says the stuck migration stopped. Neither is ever counted as improved. An action that is still running is in progress, one that failed is failed with its message, and one whose revert ran is reverted. A revert is not listed on its own, and proposals that were rejected or expired before they started are not listed. The title links to the action on the Actions page.
 
-**Shard count changes.** When the number of slot-owning primaries grows while a scaling recommendation is open, BetterDB measures the cluster average of the rule that fired (CPU, or memory) for two hours once the slots have stayed put for an hour. The result shows the average before, the projected average (`before × shards before / shards after`) and the average measured. No rule firing in that window is improved, a rule still firing is no change, a higher average is worse, and a window that could not be covered, or a shard count that did not settle within 7 days, is inconclusive. See [After the change](scaling-recommendation.md#after-the-change).
+**Shard count changes.** When the number of slot-owning primaries grows while a scaling recommendation is open, BetterDB measures the cluster average of the rule that fired (CPU, or memory) for two hours once the slots have stayed put for an hour. The result shows the average before, the projected average (`before × shards before / shards after`) and the average measured. No rule firing in that window is improved, a rule still firing is no change, a higher average is worse, and a window that could not be covered, or a change that could not be judged within 7 days, is inconclusive. See [After the change](scaling-recommendation.md#after-the-change).
+
+When the number of slot-owning primaries drops while a recommendation to remove a shard is open, BetterDB measures the same window. The load is meant to rise, so the verdict reads differently: a window in which no scale-out rule fires is improved, one in which a scale-out rule fires is worse, and a window that could not be covered, in which CPU or memory could not be read, or that could not be judged within 7 days, is inconclusive. See [Scale in](scaling-recommendation.md#scale-in).
 
 ## Licence
 
@@ -65,7 +67,7 @@ The changes of the connection given in the `x-connection-id` header, newest firs
 | Query | Meaning |
 | --- | --- |
 | `from`, `to` | The period in milliseconds since the epoch, whole numbers. `to` defaults to now and `from` to 30 days before `to`. |
-| `kind` | Comma-separated kinds: `slot_move`, `cache_threshold_adjust`, `cache_tool_ttl_adjust`, `cache_invalidate`, `bulk_delete`, `config_change`, `migration_cancel`, `scale_out`. |
+| `kind` | Comma-separated kinds: `slot_move`, `cache_threshold_adjust`, `cache_tool_ttl_adjust`, `cache_invalidate`, `bulk_delete`, `config_change`, `migration_cancel`, `scale_out`, `scale_in`. |
 | `range` | A period in milliseconds that ends now by the server's clock. Ignored when `from` or `to` is given. For the next page, send the `from` and `to` of the first response with the cursor and leave `range` out, so the period does not move between pages. |
 | `verdict` | Comma-separated verdicts: `improved`, `no_change`, `worse`, `reverted`, `inconclusive`, `failed`, `pending`, `not_measured`. |
 | `cursor` | The `nextCursor` of the previous page. |
