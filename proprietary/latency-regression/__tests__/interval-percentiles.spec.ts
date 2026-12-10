@@ -1,13 +1,16 @@
 import type { StoredLatencyHistogram } from '@app/common/interfaces/storage-port.interface';
 import {
+  IntervalPooler,
+  MAX_POOL_SPAN_MS,
   MIN_INTERVAL_CALLS,
+  MIN_POOLED_CALLS,
   callsPerMinute,
   diffSnapshots,
   intervalP99,
-  intervalPoints,
   versionAt,
   versionTimeline,
 } from '../interval-percentiles';
+import type { IntervalDistribution } from '../interval-percentiles';
 
 const MINUTE = 60_000;
 const T0 = 1_700_000_000_000;
@@ -121,15 +124,14 @@ describe('intervalP99', () => {
   });
 });
 
-describe('intervalPoints', () => {
+describe('diffSnapshots distributions', () => {
   it('lower-cases command names and keeps the cmd|sub form', () => {
     const before = snap(T0, { 'CLIENT|LIST': { calls: 0, histogram: {} } });
-    const after = snap(T0 + MINUTE, {
-      'CLIENT|LIST': { calls: 100, histogram: { '256': 100 } },
-    });
-    const points = intervalPoints(before, after);
-    expect(points).toHaveLength(1);
-    expect(points[0]).toMatchObject({
+    const after = snap(T0 + MINUTE, { 'CLIENT|LIST': { calls: 100, histogram: { '256': 100 } } });
+    const { distributions, reset } = diffSnapshots(before, after);
+    expect(reset).toBe(false);
+    expect(distributions).toHaveLength(1);
+    expect(distributions[0]).toMatchObject({
       command: 'client|list',
       calls: 100,
       startedAt: T0,
@@ -137,23 +139,55 @@ describe('intervalPoints', () => {
     });
   });
 
-  it('drops commands that reset, skips new commands, and keeps the rest', () => {
+  it('skips a new command without treating the pair as reset', () => {
+    const before = snap(T0, { get: { calls: 1000, histogram: { '256': 1000 } } });
+    const after = snap(T0 + MINUTE, {
+      get: { calls: 1500, histogram: { '256': 1500 } },
+      hget: { calls: 500, histogram: { '256': 500 } },
+    });
+    const diff = diffSnapshots(before, after);
+    expect(diff.reset).toBe(false);
+    expect(diff.distributions.map((d) => d.command)).toEqual(['get']);
+  });
+
+  it('drops the whole pair when any command reset', () => {
     const before = snap(T0, {
       get: { calls: 1000, histogram: { '256': 1000 } },
       set: { calls: 5000, histogram: { '256': 5000 } },
     });
     const after = snap(T0 + MINUTE, {
       get: { calls: 1500, histogram: { '256': 1500 } },
-      set: { calls: 10, histogram: { '256': 10 } }, // reset
-      hget: { calls: 500, histogram: { '256': 500 } }, // no prior snapshot
+      set: { calls: 10, histogram: { '256': 10 } },
     });
-    expect(intervalPoints(before, after).map((p) => p.command)).toEqual(['get']);
+    expect(diffSnapshots(before, after)).toEqual({ distributions: [], volumes: [], reset: true });
+  });
+
+  it('catches a reset command whose small prior counts pass the per-command checks', () => {
+    // Review example: get alone looks valid and would give an ~885us P99 (real P99 ~1us).
+    const before = snap(T0, {
+      get: { calls: 1900, histogram: { '1': 1900 } },
+      set: { calls: 5000, histogram: { '256': 5000 } },
+    });
+    const after = snap(T0 + MINUTE, {
+      get: { calls: 2005, histogram: { '1': 2000, '1024': 2005 } },
+      set: { calls: 10, histogram: { '256': 10 } },
+    });
+    expect(diffSnapshots(before, after).reset).toBe(true);
+  });
+
+  it('treats a vanished command as a reset', () => {
+    const before = snap(T0, {
+      get: { calls: 1000, histogram: { '256': 1000 } },
+      set: { calls: 5000, histogram: { '256': 5000 } },
+    });
+    const after = snap(T0 + MINUTE, { get: { calls: 1200, histogram: { '256': 1200 } } });
+    expect(diffSnapshots(before, after).reset).toBe(true);
   });
 
   it('returns nothing when snapshots are not in time order', () => {
     const a = snap(T0, { get: { calls: 0, histogram: {} } });
     const b = snap(T0, { get: { calls: 100, histogram: { '256': 100 } } });
-    expect(intervalPoints(a, b)).toEqual([]);
+    expect(diffSnapshots(a, b)).toEqual({ distributions: [], volumes: [], reset: false });
   });
 });
 
@@ -254,24 +288,24 @@ describe('intervalP99 gapped buckets and late resets', () => {
 });
 
 describe('diffSnapshots volumes', () => {
-  it('records volume for quiet intervals that produce no P99 point', () => {
+  it('records volume for quiet intervals', () => {
     const a = snap(T0, { get: { calls: 100, histogram: { '256': 100 } } });
     const b = snap(T0 + MINUTE, { get: { calls: 105, histogram: { '256': 105 } } });
-    const { points, volumes } = diffSnapshots(a, b);
-    expect(points).toEqual([]);
+    const { distributions, volumes } = diffSnapshots(a, b);
+    expect(distributions).toHaveLength(1);
     expect(volumes).toEqual([{ command: 'get', calls: 5, startedAt: T0, capturedAt: T0 + MINUTE }]);
   });
 
   it('skips volume on reset', () => {
     const a = snap(T0, { get: { calls: 1000, histogram: { '256': 1000 } } });
     const b = snap(T0 + MINUTE, { get: { calls: 10, histogram: { '256': 10 } } });
-    expect(diffSnapshots(a, b).volumes).toEqual([]);
+    expect(diffSnapshots(a, b)).toMatchObject({ volumes: [], reset: true });
   });
 
   it('skips volume when a hidden reset leaves an impossible distribution', () => {
     const a = snap(T0, { get: { calls: 100, histogram: { '8192': 50, '65536': 100 } } });
     const b = snap(T0 + MINUTE, { get: { calls: 200, histogram: { '8192': 160, '65536': 200 } } });
-    expect(diffSnapshots(a, b)).toEqual({ points: [], volumes: [] });
+    expect(diffSnapshots(a, b)).toEqual({ distributions: [], volumes: [], reset: true });
   });
 
   it('averages alternating 100 and 0 calls per minute to 50/min', () => {
@@ -283,6 +317,109 @@ describe('diffSnapshots volumes', () => {
     }
     const volumes = snaps.slice(1).flatMap((s, i) => diffSnapshots(snaps[i], s).volumes);
     expect(callsPerMinute(volumes, T0, T0 + 10 * MINUTE).get('get')).toBeCloseTo(50, 6);
+  });
+});
+
+describe('IntervalPooler', () => {
+  /** One minute ending at T0 + (i + 1) minutes: `slow` calls in (2048, 4096], the rest in (128, 256]. */
+  const dist = (i: number, calls: number, slow = 0, command = 'get'): IntervalDistribution => ({
+    command,
+    calls,
+    series: [
+      [256, calls - slow],
+      [4096, calls],
+    ],
+    startedAt: T0 + i * MINUTE,
+    capturedAt: T0 + (i + 1) * MINUTE,
+  });
+
+  it('emits one sample per interval when each interval has enough calls', () => {
+    const pooler = new IntervalPooler('forward');
+    for (let i = 0; i < 3; i++) {
+      const p = pooler.add(dist(i, MIN_POOLED_CALLS), '8.1.0');
+      expect(p).toMatchObject({
+        calls: MIN_POOLED_CALLS,
+        startedAt: T0 + i * MINUTE,
+        capturedAt: T0 + (i + 1) * MINUTE,
+        serverVersion: '8.1.0',
+      });
+    }
+  });
+
+  it('pools quiet intervals until they hold MIN_POOLED_CALLS calls', () => {
+    const pooler = new IntervalPooler('forward');
+    for (let i = 0; i < 8; i++) expect(pooler.add(dist(i, 120), '8.1.0')).toBeNull();
+    const p = pooler.add(dist(8, 120), '8.1.0')!;
+    expect(p).toMatchObject({ calls: 1080, startedAt: T0, capturedAt: T0 + 9 * MINUTE });
+    expect(pooler.pendingCalls('get')).toBe(0);
+  });
+
+  it('sees a slow pooled minute', () => {
+    const pooler = new IntervalPooler('forward');
+    for (let i = 0; i < 8; i++) pooler.add(dist(i, 120), '8.1.0');
+    const p = pooler.add(dist(8, 120, 120), '8.1.0')!; // 120 of 1080 calls slow (11%)
+    expect(p.p99Us).toBeGreaterThan(2048);
+    expect(p.p99Us).toBeLessThanOrEqual(4096);
+  });
+
+  it('does not flag a stationary 0.5% slow tail at 70 calls/min (review R11)', () => {
+    // Every 200th call is slow. Per-minute P99s (the old 20-call floor) land on the slow call
+    // whenever a minute contains one; pooled P99s never do.
+    const perMinute = new IntervalPooler('forward', MIN_INTERVAL_CALLS);
+    const pooled = new IntervalPooler('forward');
+    let callNo = 0;
+    const perMinuteP99: number[] = [];
+    const pooledP99: number[] = [];
+    for (let i = 0; i < 1440; i++) {
+      let slow = 0;
+      for (let c = 0; c < 70; c++) if (++callNo % 200 === 0) slow++;
+      const a = perMinute.add(dist(i, 70, slow), '8.1.0');
+      const b = pooled.add(dist(i, 70, slow), '8.1.0');
+      if (a) perMinuteP99.push(a.p99Us);
+      if (b) pooledP99.push(b.p99Us);
+    }
+    expect(perMinuteP99.filter((p) => p > 2048).length).toBeGreaterThan(100);
+    expect(pooledP99.length).toBeGreaterThan(80);
+    expect(Math.max(...pooledP99)).toBeLessThanOrEqual(256);
+  });
+
+  it('starts a new pool on a server version change', () => {
+    const pooler = new IntervalPooler('forward');
+    for (let i = 0; i < 5; i++) pooler.add(dist(i, 120), '8.1.0');
+    pooler.add(dist(5, 120), '9.0.0');
+    expect(pooler.pendingCalls('get')).toBe(120);
+  });
+
+  it('starts a new pool after a gap between intervals', () => {
+    const pooler = new IntervalPooler('forward');
+    for (let i = 0; i < 5; i++) pooler.add(dist(i, 120), '8.1.0');
+    pooler.add(dist(7, 120), '8.1.0'); // intervals 5 and 6 were dropped (reset pair)
+    expect(pooler.pendingCalls('get')).toBe(120);
+  });
+
+  it('drops the oldest intervals once a pool spans MAX_POOL_SPAN_MS', () => {
+    const pooler = new IntervalPooler('forward');
+    for (let i = 0; i < 100; i++) expect(pooler.add(dist(i, 10), '8.1.0')).toBeNull();
+    expect(pooler.pendingCalls('get')).toBe((MAX_POOL_SPAN_MS / MINUTE) * 10);
+  });
+
+  it('pools backwards from the newest interval', () => {
+    const pooler = new IntervalPooler('backward');
+    const emitted = [];
+    for (let i = 17; i >= 0; i--) {
+      const p = pooler.add(dist(i, 120), '8.1.0');
+      if (p) emitted.push(p);
+    }
+    expect(emitted).toHaveLength(2);
+    expect(emitted[0]).toMatchObject({ capturedAt: T0 + 18 * MINUTE, startedAt: T0 + 9 * MINUTE });
+    expect(emitted[1]).toMatchObject({ capturedAt: T0 + 9 * MINUTE, startedAt: T0 });
+  });
+
+  it('clear() drops every open pool', () => {
+    const pooler = new IntervalPooler('forward');
+    pooler.add(dist(0, 120), '8.1.0');
+    pooler.clear();
+    expect(pooler.pendingCalls('get')).toBe(0);
   });
 });
 

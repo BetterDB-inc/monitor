@@ -5,24 +5,38 @@ import type { StoredLatencyHistogram } from '@app/common/interfaces/storage-port
  *
  * `histogram_usec` buckets (powers of two, in microseconds) hold CUMULATIVE call counts since
  * server start (or the last CONFIG RESETSTAT), so subtracting two consecutive snapshots gives the
- * real distribution of the calls made in between. Pure functions, no I/O.
+ * real distribution of the calls made in between. The detector does not judge one interval on its
+ * own: IntervalPooler adds consecutive intervals of a command together until they hold
+ * MIN_POOLED_CALLS calls, so the P99 is not just the slowest call or two. Pure functions, no I/O.
  */
 
+/** Floor for intervalP99(), the single-interval helper. The detector path pools instead. */
 export const MIN_INTERVAL_CALLS = 20;
+/**
+ * Calls one detector sample must cover. Below ~100 calls the P99 is the interval's max, below
+ * ~200 the second-largest, so a 0.5% slow tail at 60-80 calls/min fires several times a day. At
+ * 1000 calls the P99 sits between the 10th and 11th slowest call.
+ */
+export const MIN_POOLED_CALLS = 1000;
+/** A pool that cannot reach MIN_POOLED_CALLS within this span drops its oldest intervals. */
+export const MAX_POOL_SPAN_MS = 30 * 60_000;
 export const PERCENTILE = 0.99;
 
 export interface IntervalPoint {
   command: string;
   p99Us: number;
   calls: number;
+  /** Start of the first pooled interval. */
   startedAt: number;
-  /** End of the interval = the later snapshot's timestamp. */
+  /** End of the last pooled interval = that interval's later snapshot timestamp. */
   capturedAt: number;
+  /** Server version of every pooled interval (a pool never spans a version change). */
+  serverVersion: string;
 }
 
 /**
- * Call volume of one command over one interval, recorded whether or not the interval had enough
- * calls for a P99. Volume gating must see idle and quiet minutes too, or the rate is inflated.
+ * Call volume of one command over one interval, recorded whether or not the interval ends up in
+ * a sample. Volume gating must see idle and quiet minutes too, or the rate is inflated.
  */
 export interface IntervalVolume {
   command: string;
@@ -31,10 +45,26 @@ export interface IntervalVolume {
   capturedAt: number;
 }
 
-type CommandHistogram = { calls: number; histogram: Record<string, number> };
+/** Ascending by bucket upper bound; counts are cumulative (calls at or below the bound). */
+export type Cumulative = Array<[bucketUs: number, count: number]>;
 
-/** Ascending by bucket upper bound. */
-type Cumulative = Array<[bucketUs: number, count: number]>;
+/** The calls one command made between two consecutive snapshots. */
+export interface IntervalDistribution {
+  command: string;
+  calls: number;
+  series: Cumulative;
+  startedAt: number;
+  capturedAt: number;
+}
+
+export interface SnapshotDiff {
+  distributions: IntervalDistribution[];
+  volumes: IntervalVolume[];
+  /** True when the pair straddles a counter reset: nothing from it is usable. */
+  reset: boolean;
+}
+
+type CommandHistogram = { calls: number; histogram: Record<string, number> };
 
 function cumulative(histogram: Record<string, number>): Cumulative {
   return Object.entries(histogram)
@@ -83,13 +113,24 @@ function intervalDistribution(
   return { calls, series };
 }
 
+/** Sum of several cumulative series over the union of their buckets. */
+function mergeSeries(parts: ReadonlyArray<{ series: Cumulative }>): Cumulative {
+  const buckets = [...new Set(parts.flatMap((p) => p.series.map(([b]) => b)))].sort(
+    (a, b) => a - b,
+  );
+  return buckets.map(
+    (b) => [b, parts.reduce((sum, p) => sum + countAt(p.series, b), 0)] as [number, number],
+  );
+}
+
 /**
- * P99 of an interval distribution. Bucket `b` holds the calls in (b/2, b], so the estimate is
- * interpolated geometrically between b/2 and b. It must not start from the previous *emitted*
- * bucket: Valkey only emits buckets whose count ever grew, and a new regression usually lands
- * several octaves above the node's historical maximum with nothing emitted in between.
- * `lowerCount` stays correct across such gaps: no calls fall between the previous emitted bucket
- * and b/2, so the cumulative count at b/2 equals the previous emitted bucket's count.
+ * P99 of a distribution. Bucket `b` holds the calls in (b/2, b], so the estimate is interpolated
+ * geometrically between b/2 and b. It must not start from the previous *emitted* bucket: Valkey
+ * only emits buckets whose count ever grew, and a new regression usually lands several octaves
+ * above the node's historical maximum with nothing emitted in between. `lowerCount` stays correct
+ * across such gaps: no calls fall between the previous emitted bucket and b/2, so the cumulative
+ * count at b/2 equals the previous emitted bucket's count. Merged series keep this property: the
+ * union holds every bucket any of the pooled intervals emitted.
  */
 function p99Of(dist: { calls: number; series: Cumulative }): number | null {
   const target = PERCENTILE * dist.calls;
@@ -106,7 +147,7 @@ function p99Of(dist: { calls: number; series: Cumulative }): number | null {
   return null; // buckets don't reach 99%: malformed snapshot
 }
 
-/** Interval P99 for one command, or null when the interval is unusable. */
+/** P99 of a single interval, or null when it is unusable. Single-interval helper; see IntervalPooler. */
 export function intervalP99(
   before: CommandHistogram | undefined,
   after: CommandHistogram,
@@ -119,22 +160,30 @@ export function intervalP99(
 }
 
 /**
- * All commands between two consecutive snapshots of one connection: P99 points for intervals
- * with at least MIN_INTERVAL_CALLS calls, and a volume entry for every interval without a
- * detected reset.
+ * Every command's interval between two consecutive snapshots of one connection. Resets are
+ * judged per PAIR, not per command: a command whose counts were small before a reset can pass
+ * every per-command check (e.g. {1900, {1:1900}} -> {2005, {1:2000, 1024:2005}} yields an 885us
+ * P99 when the real one is ~1us), but in the same pair the busier commands do go backwards. So if
+ * any command went backwards or vanished, nothing from the pair is used.
  */
 export function diffSnapshots(
   before: StoredLatencyHistogram,
   after: StoredLatencyHistogram,
-): { points: IntervalPoint[]; volumes: IntervalVolume[] } {
-  const points: IntervalPoint[] = [];
+): SnapshotDiff {
+  const empty = (reset: boolean): SnapshotDiff => ({ distributions: [], volumes: [], reset });
+  if (after.timestamp <= before.timestamp) return empty(false);
+  // LATENCY HISTOGRAM keeps every command ever called until a restart or CONFIG RESETSTAT, so a
+  // command that disappears means the counters were reset.
+  for (const command of Object.keys(before.data)) {
+    if (!(command in after.data)) return empty(true);
+  }
+  const distributions: IntervalDistribution[] = [];
   const volumes: IntervalVolume[] = [];
-  if (after.timestamp <= before.timestamp) return { points, volumes };
   for (const [command, data] of Object.entries(after.data)) {
     const prior = before.data[command];
     if (!prior) continue; // new command: no baseline yet
     const dist = intervalDistribution(prior, data);
-    if (!dist) continue; // reset for this command
+    if (!dist) return empty(true);
     const name = command.toLowerCase();
     volumes.push({
       command: name,
@@ -142,31 +191,92 @@ export function diffSnapshots(
       startedAt: before.timestamp,
       capturedAt: after.timestamp,
     });
-    if (dist.calls < MIN_INTERVAL_CALLS) continue;
-    const p99Us = p99Of(dist);
-    if (p99Us === null) continue;
-    points.push({
+    distributions.push({
       command: name,
-      p99Us,
       calls: dist.calls,
+      series: dist.series,
       startedAt: before.timestamp,
       capturedAt: after.timestamp,
     });
   }
-  return { points, volumes };
+  return { distributions, volumes, reset: false };
 }
 
-/** P99 points only. Kept for callers and specs that don't need volumes. */
-export function intervalPoints(
-  before: StoredLatencyHistogram,
-  after: StoredLatencyHistogram,
-): IntervalPoint[] {
-  return diffSnapshots(before, after).points;
+type PoolPart = IntervalDistribution & { serverVersion: string };
+
+/**
+ * Adds consecutive intervals of each command together until they hold `minCalls` calls, then
+ * emits one sample and starts over (tumbling, not sliding: a sliding window would repeat one
+ * burst in many consecutive samples and satisfy the consecutive-samples rule on its own).
+ *
+ * 'forward' takes intervals oldest-first (the per-poll path). 'backward' takes them newest-first
+ * (the 24h backfill, which pages newest-first and diffs each pair as it goes). A pool restarts on
+ * a gap between intervals or a server version change, and drops its far end once it spans more
+ * than `maxSpanMs`, so a slow command never mixes latency from hours apart.
+ */
+export class IntervalPooler {
+  private readonly pools = new Map<string, PoolPart[]>();
+
+  constructor(
+    private readonly direction: 'forward' | 'backward',
+    private readonly minCalls: number = MIN_POOLED_CALLS,
+    private readonly maxSpanMs: number = MAX_POOL_SPAN_MS,
+  ) {}
+
+  /** Drops every open pool, e.g. after a snapshot pair that straddles a reset. */
+  clear(): void {
+    this.pools.clear();
+  }
+
+  /** Calls waiting in `command`'s open pool. */
+  pendingCalls(command: string): number {
+    return (this.pools.get(command) ?? []).reduce((sum, p) => sum + p.calls, 0);
+  }
+
+  add(dist: IntervalDistribution, serverVersion: string): IntervalPoint | null {
+    const forward = this.direction === 'forward';
+    let parts = this.pools.get(dist.command);
+    if (parts) {
+      const edge = forward ? parts[parts.length - 1] : parts[0];
+      const contiguous = forward
+        ? edge.capturedAt === dist.startedAt
+        : edge.startedAt === dist.capturedAt;
+      if (!contiguous || edge.serverVersion !== serverVersion) parts = undefined;
+    }
+    const part: PoolPart = { ...dist, serverVersion };
+    if (!parts) parts = [part];
+    else if (forward) parts.push(part);
+    else parts.unshift(part);
+    // Drop the end the pool is growing away from.
+    while (
+      parts.length > 1 &&
+      parts[parts.length - 1].capturedAt - parts[0].startedAt > this.maxSpanMs
+    ) {
+      if (forward) parts.shift();
+      else parts.pop();
+    }
+    const calls = parts.reduce((sum, p) => sum + p.calls, 0);
+    if (calls < this.minCalls) {
+      this.pools.set(dist.command, parts);
+      return null;
+    }
+    this.pools.delete(dist.command);
+    const p99Us = p99Of({ calls, series: mergeSeries(parts) });
+    if (p99Us === null) return null;
+    return {
+      command: dist.command,
+      p99Us,
+      calls,
+      startedAt: parts[0].startedAt,
+      capturedAt: parts[parts.length - 1].capturedAt,
+      serverVersion,
+    };
+  }
 }
 
 /**
  * Calls per minute per command over the observations inside [from, to]. Pass IntervalVolume[]
- * (every interval), not IntervalPoint[]: points skip quiet minutes and inflate the rate.
+ * (every interval), not samples: samples skip quiet minutes and inflate the rate.
  */
 export function callsPerMinute(
   observations: ReadonlyArray<{
