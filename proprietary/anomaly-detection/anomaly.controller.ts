@@ -116,6 +116,13 @@ export class AnomalyController {
     );
   }
 
+  @Get('fleet-episodes/:episodeId/members')
+  @UseGuards(LicenseGuard)
+  @RequiresFeature(Feature.ANOMALY_DETECTION)
+  getFleetEpisodeMembers(@Param('episodeId') episodeId: string): Promise<AnomalyEvent[]> {
+    return this.anomalyService.getFleetEpisodeMembers(episodeId);
+  }
+
   @Get('groups')
   @UseGuards(LicenseGuard)
   @RequiresFeature(Feature.ANOMALY_DETECTION)

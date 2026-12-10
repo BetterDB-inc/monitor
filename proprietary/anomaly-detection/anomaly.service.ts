@@ -683,6 +683,7 @@ interface ConnectionPersistenceState {
 }
 
 const INCIDENT_REBUILD_INTERVAL_MS = 30_000;
+const FLEET_MEMBER_PAGE_SIZE = 500;
 const MB = 1024 * 1024;
 
 function movesSlots(node: ClusterNode | undefined): boolean {
@@ -13882,6 +13883,34 @@ export class AnomalyService
       this.fleetQueryOf(connectionId, fleet),
     );
     return events.map((event) => this.withServedNode(event));
+  }
+
+  async getFleetEpisodeMembers(episodeId: string): Promise<ServedAnomalyEvent[]> {
+    const inEpisode = (e: AnomalyEvent) => e.id === episodeId || e.fleetEpisodeId === episodeId;
+    const firsts = new Map<string, AnomalyEvent>();
+    const keep = (event: AnomalyEvent) => {
+      const key = `${event.fleetJoinedLate === true}:${event.connectionId ?? event.id}`;
+      const kept = firsts.get(key);
+      if (!kept || event.timestamp < kept.timestamp) firsts.set(key, event);
+    };
+    let after: AnomalyEventCursor | undefined;
+    for (;;) {
+      const page = await this.storage.getAnomalyEvents({
+        fleetEpisodeId: episodeId,
+        order: 'asc',
+        limit: FLEET_MEMBER_PAGE_SIZE,
+        after,
+      });
+      page.forEach((stored) => keep(this.storedToAnomalyEvent(stored)));
+      if (page.length < FLEET_MEMBER_PAGE_SIZE) break;
+      after = page[page.length - 1];
+    }
+    this.recentAnomalies.filter(inEpisode).forEach(keep);
+    const members = [...firsts.values()].sort((a, b) => a.timestamp - b.timestamp);
+    const original = new Set(members.filter((e) => !e.fleetJoinedLate).map((e) => e.connectionId ?? e.id));
+    return members
+      .filter((e) => !e.fleetJoinedLate || !original.has(e.connectionId ?? e.id))
+      .map((event) => this.withServedNode(event));
   }
 
   private fleetQueryOf(
