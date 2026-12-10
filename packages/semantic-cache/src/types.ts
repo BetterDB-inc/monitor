@@ -23,10 +23,10 @@ export interface UsageTrackingOptions {
    * `defaultTtl` set that matches the cost of the sliding-TTL `EXPIRE` hits
    * already paid; without `defaultTtl` it turns a pure-read hit into a write.
    *
-   * Set to `false` to make hits pure reads again (pre-0.14.0 behaviour):
+   * Set to `false` to make hits pure reads again (pre-0.15.0 behaviour):
    * - no usage script is sent on a hit;
    * - if `defaultTtl` is set, the sliding TTL is still refreshed with a plain
-   *   per-key `EXPIRE`, exactly as before 0.14.0;
+   *   per-key `EXPIRE`, exactly as before 0.15.0;
    * - if `defaultTtl` is not set, a hit performs no write at all.
    *
    * Disable this when hits are served from read replicas (the script fails
@@ -477,7 +477,7 @@ export interface EntrySummary {
 export interface EntryAnalyticsResult {
   /**
    * Number of entries examined. Exact on the FT.SEARCH path; on the SCAN
-   * fallback (indexes created before 0.14.0) this is capped at 10,000 — check
+   * fallback (indexes created before 0.15.0) this is capped at 10,000 — check
    * `sampled` to tell the two apart.
    */
   totalEntries: number;

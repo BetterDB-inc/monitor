@@ -1,5 +1,5 @@
 /**
- * `usageTracking: { enabled: false }` restores pre-0.14.0 hits: no usage
+ * `usageTracking: { enabled: false }` restores pre-0.15.0 hits: no usage
  * `EVAL`, and only a plain per-key `EXPIRE` when `defaultTtl` is set. The
  * default (option omitted) must keep tracking.
  */

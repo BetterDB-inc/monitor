@@ -1434,7 +1434,7 @@ export class SemanticCache {
    * SORTBY hit_count DESC with LIMIT 0 topN. For an older index it falls back
    * to a SCAN + pipelined HMGET of 5 fields (sampled, max 10,000) — correct but
    * slower. Rebuild the index non-destructively to enable the fast path (see
-   * "Upgrading an index created before 0.14.0" in the README).
+   * "Upgrading an index created before 0.15.0" in the README).
    *
    * On a legacy index, stats reflect a sample of up to 10,000 entries in
    * implementation-defined scan order — totalEntries is the sample size, not
@@ -1980,7 +1980,7 @@ export class SemanticCache {
     // Counts are complements of the positive sets, so a hash that lacks the
     // field counts toward never-hit/cold rather than being invisible. A
     // numeric range never matches a missing field, so entries written before
-    // 0.14.0 (no hit_count / last_accessed_at until their first hit after an
+    // 0.15.0 (no hit_count / last_accessed_at until their first hit after an
     // upgrade) fall outside `@hit_count:[1 +inf]` and `@last_accessed_at:
     // [cutoff +inf]`; `total - matched` therefore counts them as never-hit and
     // cold — the same as the SCAN fallback — until their first hit populates
@@ -2056,7 +2056,9 @@ export class SemanticCache {
       'model',
     ] as const;
     const summaries: EntrySummary[] = [];
-    const pattern = `${this.entryPrefix}*`;
+    // Glob-escape the name (as flush() does) so a cache named `app?` can't
+    // count another cache's `appX:entry:*` keys in the sample.
+    const pattern = `${escapeGlobPattern(this.name)}:entry:*`;
     let limitReached = false;
     await clusterScan(this.client, pattern, async (keys, nodeClient) => {
       if (limitReached) return false;
@@ -2117,7 +2119,7 @@ export class SemanticCache {
   /**
    * Hit-path bookkeeping for every matched key.
    *
-   * - `usageTracking.enabled: false` — pre-0.14.0 behaviour: no usage write;
+   * - `usageTracking.enabled: false` — pre-0.15.0 behaviour: no usage write;
    *   when `defaultTtl` is set, one awaited single-key `EXPIRE` per hit whose
    *   errors propagate to the caller exactly as on master.
    * - Tracking on (default) — the usage write is started but **not awaited**,
@@ -2175,7 +2177,7 @@ export class SemanticCache {
    * one usage write costs on the order of 1–2.5 ms of server time on
    * valkey-bundle 9.1, versus ~70 µs on an unindexed hash. With `defaultTtl`
    * set this is the same cost the sliding-TTL `EXPIRE` already paid before
-   * 0.14.0 (Valkey Search re-indexes on `EXPIRE` too). Without `defaultTtl`,
+   * 0.15.0 (Valkey Search re-indexes on `EXPIRE` too). Without `defaultTtl`,
    * hits used to be pure reads and now cost a server-side write: under high
    * hit QPS that occupies the main thread and raises latency for other
    * commands. Set `usageTracking: { enabled: false }` to restore pure-read

@@ -398,7 +398,7 @@ do not record `hit_count` / `last_accessed_at` yet, so they count as never-hit
 and cold. Parity is tracked in
 [#541](https://github.com/BetterDB-inc/monitor/issues/541).
 
-#### Upgrading an index created before 0.14.0
+#### Upgrading an index created before 0.15.0
 
 Drop the index **without** `DD` and re-initialize. Valkey Search does not
 delete documents on `FT.DROPINDEX`, so every cached entry and embedding stays
@@ -447,7 +447,7 @@ valkey-bundle 9.1 one usage write costs roughly 1–2.5 ms of server time,
 versus ~70 µs on an unindexed hash, and a burst of tracked hits delays other
 commands on the same server while it runs.
 
-- **With `defaultTtl` set** this is cost-neutral: before 0.14.0 every hit
+- **With `defaultTtl` set** this is cost-neutral: before 0.15.0 every hit
   already sent an `EXPIRE`, which Valkey Search re-indexes the same way. The
   usage script replaces that `EXPIRE`.
 - **Without `defaultTtl`** a hit used to be a pure read and is now a server-side
@@ -469,7 +469,7 @@ const cache = new SemanticCache({
 ```
 
 With tracking disabled, a hit sends no usage script. If `defaultTtl` is set, the
-sliding TTL is still refreshed with a plain `EXPIRE` (the pre-0.14.0
+sliding TTL is still refreshed with a plain `EXPIRE` (the pre-0.15.0
 behaviour). Otherwise a hit performs no write at all. `entryAnalytics()` still
 works, but counters stop advancing.
 
@@ -478,7 +478,7 @@ Disable it when:
 - **You read from replicas.** The usage script is a write and fails with
   `READONLY` on a replica. The hit is still returned, but every batch logs a warning and no
   counters are recorded. (Note that `EXPIRE` with `defaultTtl` is also a write
-  and fails on a replica the same way it did before 0.14.0.)
+  and fails on a replica the same way it did before 0.15.0.)
 - **Scripting is blocked** by your server, proxy, or ACL.
 - **You have no `defaultTtl` and high hit QPS**, and the per-hit re-index cost
   described above is unacceptable.
