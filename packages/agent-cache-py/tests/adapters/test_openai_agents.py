@@ -627,8 +627,11 @@ async def test_stream_incomplete_is_not_stored():
 )
 async def test_stream_non_function_tool_items_are_not_stored(item_type):
     cache = _make_cache()
+    # A real text answer next to the tool item: if the tool exclusion regressed, the
+    # answer gate alone would no longer stop the store and this test would fail.
+    text_item = _make_text_response("answer").output[0]
     response = SimpleNamespace(
-        output=[SimpleNamespace(type=item_type, id="item_1")],
+        output=[SimpleNamespace(type=item_type, id="item_1"), text_item],
         usage=SimpleNamespace(input_tokens=3, output_tokens=4),
     )
     base = _StreamingFakeModel([_completed_event(response)])
@@ -1545,3 +1548,101 @@ async def test_plain_text_entry_is_still_a_hit_on_both_paths():
         CachedModel(stream_base, cache).stream_response(None, "prompt", None, **_DEFAULT_KWARGS),
     )
     assert stream_base.stream_calls == 0
+
+
+# ---------------------------------------------------------------------------
+# CodeRabbit round: reasoning effort in key, fail-open lookup, close errors
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_reasoning_effort_is_part_of_cache_key():
+    from agents import ModelSettings
+    from openai.types.shared import Reasoning
+
+    from betterdb_agent_cache.utils import llm_cache_hash
+
+    async def key(effort):
+        return llm_cache_hash(await prepare_params(
+            None, "hi", "m", ModelSettings(reasoning=Reasoning(effort=effort)),
+        ))
+
+    assert await key("low") != await key("high")
+    assert await key("low") == await key("low")
+
+
+@pytest.mark.asyncio
+async def test_stream_reasoning_effort_change_misses():
+    from agents import ModelSettings
+    from openai.types.shared import Reasoning
+
+    cache = _make_cache()
+    low = ModelSettings(reasoning=Reasoning(effort="low"))
+    high = ModelSettings(reasoning=Reasoning(effort="high"))
+    await cache.llm.store_multipart(
+        await prepare_params(None, "p", "fake-model", low), [{"type": "text", "text": "low"}],
+    )
+    base = _StreamingFakeModel([_completed_event(_make_text_response("high"))])
+    await _drain(CachedModel(base, cache).stream_response(None, "p", high, **_DEFAULT_KWARGS))
+    assert base.stream_calls == 1  # high effort must not replay the low answer
+
+
+def _break_lookup(cache):
+    async def boom(*_a, **_k):
+        raise ValkeyCommandError("GET", ConnectionError("valkey down"))
+    cache.llm.check = boom
+
+
+@pytest.mark.asyncio
+async def test_stream_lookup_failure_falls_through_to_model():
+    cache = _make_cache()
+    _break_lookup(cache)
+    events = [_completed_event(_make_text_response("live"))]
+    base = _StreamingFakeModel(events)
+    received = await _drain(
+        CachedModel(base, cache).stream_response(None, "p", None, **_DEFAULT_KWARGS),
+    )
+    assert base.stream_calls == 1
+    assert received == events
+
+
+@pytest.mark.asyncio
+async def test_get_response_lookup_failure_falls_through_to_model():
+    cache = _make_cache()
+    _break_lookup(cache)
+    base = _StreamingFakeModel(events=[])
+    await CachedModel(base, cache).get_response(None, "p", None, **_DEFAULT_KWARGS)
+    assert base.get_response_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_lookup_cancellation_still_propagates():
+    cache = _make_cache()
+
+    async def cancelled(*_a, **_k):
+        raise asyncio.CancelledError
+    cache.llm.check = cancelled
+    with pytest.raises(asyncio.CancelledError):
+        await _drain(CachedModel(_StreamingFakeModel(events=[]), cache).stream_response(
+            None, "p", None, **_DEFAULT_KWARGS))
+
+
+@pytest.mark.asyncio
+async def test_upstream_error_survives_close_failure():
+    class _Upstream:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise RuntimeError("upstream broke")
+
+        async def aclose(self):
+            raise OSError("close broke")
+
+    class _Model(_StreamingFakeModel):
+        def stream_response(self, *a, **k):
+            return _Upstream()
+
+    with pytest.raises(RuntimeError, match="upstream broke"):
+        await _drain(CachedModel(_Model(events=[]), _make_cache()).stream_response(
+            None, "p", None, **_DEFAULT_KWARGS))
