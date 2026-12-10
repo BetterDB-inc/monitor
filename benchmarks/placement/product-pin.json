@@ -1,11 +1,11 @@
 {
-  "commit": "64051ebe",
+  "commit": "9b6af5a4",
   "files": {
     "apps/api/src/cluster/shard-load.ts": "d984d27ee33c32feec820cc29e11092fa65abc3bdb21407582fd5bd54b96d2e6",
     "apps/api/src/common/utils/cloud-mode.ts": "967e14987609251d0202c74027df487178604f3c22d1c696fb536f5912304a04",
     "apps/api/src/monitor/provider-detector.ts": "fea9a3b00aad82d6abcf19046cf422505462686a72b94e869afb1717370ae3b5",
     "apps/api/src/prometheus/staleness.ts": "da9f3cccff7370b469e9385c5b7deabdbf33d5ac3e5b1f346b7f2eeaea25e5e2",
-    "apps/api/src/storage/adapters/memory.adapter.ts": "e4d02296045e305db88b173bae0f42fa57faf768f0d18512f5f50320acb8aef8",
+    "apps/api/src/storage/adapters/memory.adapter.ts": "a900799b436a41534ff07794bf90669205e60cfd1c791c956d6d0405d580c767",
     "proprietary/anomaly-detection/hash-tag-advisor.ts": "a1c3c7d6d9a7add396116dc48abc8ffa9961fa901582b2a954846e392ad70eee",
     "proprietary/anomaly-detection/hot-shard-detector.ts": "5c91cb8368740c9fbd983f3ebb0cedf3e571aa2dfe12076de01aa547f64d2900",
     "proprietary/anomaly-detection/hot-shard-keys.ts": "165eefe9930b1a83b1e2ce4babf242010625620495c6d2784d771a3eee24c394",
@@ -14,7 +14,7 @@
     "proprietary/placement/placement-actor.ts": "a5f99608223b3e873fb7297ffdc3463491220153091b021448677dbc5a799dc3",
     "proprietary/placement/placement-balance.ts": "b9ac473f744ff33e7661179c1a66f045f77c6f652662d7ed1a31f0e3d2237239",
     "proprietary/placement/placement-facts.ts": "cd78cf41d862980eb925a8674e753d15e1d073d724dd13564aecb31a0448c110",
-    "proprietary/placement/placement-gate.ts": "c3e1ff4a09fdb41bc3066a814cf57bd9a8d6cf5c9204278618840c8cf574b1ec",
+    "proprietary/placement/placement-gate.ts": "086517b1ad07339aec14c9ec54f53ef2d987c94ce306b8868fdbed30ce8c6ed8",
     "proprietary/placement/placement-guard.ts": "2341c983368b7a7193d02ef3361a7e19a8bbb15ffd8025b39442dd072069a4f7",
     "proprietary/placement/placement-node-cpu.ts": "c7f7b6ffbb5c33731233358eff5e4fe672c40ee376a8fdaef6785ce526b11cec",
     "proprietary/placement/placement-primaries.ts": "e5efc043455c3d7a9ecd3891216ef4c74e28e4b9b595e2e086d68aea6dbb2b0b",
