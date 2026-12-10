@@ -41,7 +41,7 @@ function makeAnalyticsMockClient() {
         // `total − matched`, so a hash missing the field counts as never-hit/cold.
         if (filter === ALL_ENTRIES) return [String(TOTAL_ENTRIES)];
         if (filter === '@hit_count:[1 +inf]') return [String(TOTAL_ENTRIES - NEVER_HIT_COUNT)];
-        if (filter.startsWith('@last_accessed_at:'))
+        if (filter.includes('@last_accessed_at:'))
           return [String(TOTAL_ENTRIES - COLD_ENTRY_COUNT)];
         return ['0'];
       }
@@ -140,9 +140,11 @@ describe('entryAnalytics', () => {
     expect(countCalls.some((c) => c[2] === HIT_AT_LEAST_ONCE)).toBe(true);
     // Asserted here, not inside the mock: a failed expect() in the mock would
     // only surface as a rejected FT.SEARCH, which entryAnalytics() swallows.
-    const coldCall = countCalls.find((c) => String(c[2]).startsWith('@last_accessed_at:'));
+    // Warm requires a recorded hit, so a never-hit entry (last_accessed_at 0)
+    // stays cold even when the cutoff falls before the Unix epoch.
+    const coldCall = countCalls.find((c) => String(c[2]).includes('@last_accessed_at:'));
     expect(coldCall).toBeDefined();
-    expect(coldCall![2]).toMatch(/^@last_accessed_at:\[\d+ \+inf\]$/);
+    expect(coldCall![2]).toMatch(/^@hit_count:\[1 \+inf\] @last_accessed_at:\[-?\d+ \+inf\]$/);
 
     const topCalls = client.call.mock.calls.filter(
       (c) => c[0] === 'FT.SEARCH' && c.includes('SORTBY'),
@@ -153,6 +155,31 @@ describe('entryAnalytics', () => {
     expect(topCalls[0]).toContain('LIMIT');
     expect(topCalls[0][topCalls[0].indexOf('LIMIT') + 2]).toBe('2');
     expect(result.sampled).toBe(false);
+  });
+
+  it('keeps never-hit entries cold when the cutoff falls before the Unix epoch', async () => {
+    const client = makeAnalyticsMockClient();
+    const cache = new SemanticCache({
+      client: client as unknown as Valkey,
+      embedFn: vi.fn(async () => [0.5, 0.5]),
+      name: 'test_entry_analytics_epoch',
+      embeddingCache: { enabled: false },
+      discovery: { enabled: false },
+      configRefresh: { enabled: false },
+    });
+    await cache.initialize();
+
+    // ~82 years back: the cutoff is negative, so `@last_accessed_at:[cutoff +inf]`
+    // alone would also match never-hit entries stored with last_accessed_at 0.
+    await cache.entryAnalytics({ topN: 0, coldAfterDays: 30_000 });
+
+    const warmCall = client.call.mock.calls.find(
+      (c) => c[0] === 'FT.SEARCH' && String(c[2]).includes('@last_accessed_at:'),
+    );
+    expect(warmCall).toBeDefined();
+    const [, cutoff] = /@last_accessed_at:\[(-?\d+) /.exec(String(warmCall![2]))!;
+    expect(Number(cutoff)).toBeLessThan(0);
+    expect(String(warmCall![2]).startsWith(`${HIT_AT_LEAST_ONCE} `)).toBe(true);
   });
 
   it('never sends a bare `*` query (Valkey Search rejects it without KNN)', async () => {
@@ -439,7 +466,7 @@ describe('entryAnalytics (complement counts include pre-upgrade entries)', () =>
         if (isCountOnly) {
           if (filter === ALL_ENTRIES) return [String(TOTAL)];
           if (filter === '@hit_count:[1 +inf]') return [String(HIT_AT_LEAST_ONCE)];
-          if (filter.startsWith('@last_accessed_at:')) return [String(WARM)];
+          if (filter.includes('@last_accessed_at:')) return [String(WARM)];
           return ['0'];
         }
         return ['0']; // no top entries materialized

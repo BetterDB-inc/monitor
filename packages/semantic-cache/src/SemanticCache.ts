@@ -69,6 +69,11 @@ const ENTRY_ANALYTICS_TOP_N_MAX = 10000;
  * after FT.SEARCH is a no-op. Single-key, so it is cluster-safe and keeps the
  * per-key routing in {@link SemanticCache.recordEntryUsageBatch}.
  *
+ * `last_accessed_at` only moves forward. Hit writes are fire-and-forget and,
+ * on a cluster, sent in chunks, so an older batch can land after a newer hit
+ * on the same key; every hit still increments `hit_count`, but an older
+ * timestamp never overwrites a newer one.
+ *
  * KEYS[1] = entry key. ARGV[1] = last_accessed_at (epoch ms). ARGV[2] = TTL
  * seconds, or '' to leave the existing expiry untouched. Returns 1 if the
  * entry was touched, 0 if it was already gone.
@@ -76,7 +81,10 @@ const ENTRY_ANALYTICS_TOP_N_MAX = 10000;
 const RECORD_USAGE_LUA = `
 if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
 redis.call('HINCRBY', KEYS[1], 'hit_count', 1)
-redis.call('HSET', KEYS[1], 'last_accessed_at', ARGV[1])
+local prev = tonumber(redis.call('HGET', KEYS[1], 'last_accessed_at')) or 0
+if tonumber(ARGV[1]) > prev then
+  redis.call('HSET', KEYS[1], 'last_accessed_at', ARGV[1])
+end
 if ARGV[2] ~= '' then redis.call('EXPIRE', KEYS[1], ARGV[2]) end
 return 1`;
 
@@ -1988,10 +1996,13 @@ export class SemanticCache {
     const [totalEntries, hitAtLeastOnceCount, warmCount] = await Promise.all([
       countOf(ALL_ENTRIES_QUERY),
       countOf(HIT_AT_LEAST_ONCE_QUERY),
-      // Warm = accessed at or after the cutoff. Cold is its complement
-      // (strictly older than the cutoff, or missing the field), matching the
-      // scan path's `< coldCutoff`: an entry at exactly `coldCutoff` is warm.
-      countOf(`@last_accessed_at:[${coldCutoff} +inf]`),
+      // Warm = hit at least once AND accessed at or after the cutoff. Cold is
+      // its complement (never hit, strictly older than the cutoff, or missing
+      // the fields), matching the scan path's `hitCount === 0 || < coldCutoff`:
+      // an entry at exactly `coldCutoff` is warm. The hit_count clause keeps a
+      // never-hit entry (last_accessed_at 0) cold even when coldAfterDays puts
+      // the cutoff before the Unix epoch.
+      countOf(`${HIT_AT_LEAST_ONCE_QUERY} @last_accessed_at:[${coldCutoff} +inf]`),
     ]);
     const neverHitCount = Math.max(0, totalEntries - hitAtLeastOnceCount);
     const coldEntryCount = Math.max(0, totalEntries - warmCount);

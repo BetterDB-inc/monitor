@@ -11,7 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Per-entry hit analytics** — every entry now tracks `hit_count` and
   `last_accessed_at`, updated on each cache hit by a single-key Lua script
-  guarded by `EXISTS`, so a hit never recreates a deleted or expired entry. New
+  guarded by `EXISTS`, so a hit never recreates a deleted or expired entry.
+  `last_accessed_at` only moves forward, so a delayed write from an older hit
+  never overwrites a newer timestamp (every hit still increments `hit_count`).
+  Never-hit entries always count as cold, even when `coldAfterDays` puts the
+  cutoff before the Unix epoch. New
   `entryAnalytics()` method reports total / never-hit / cold entry counts and
   the hottest entries (entries hit at least once).
   When the index includes usage fields, counts use server-side `FT.SEARCH`

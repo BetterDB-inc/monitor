@@ -20,7 +20,8 @@ function makeClient(existing: Set<string>) {
     const h = hashes.get(key);
     if (!h) return 0;
     h.hit_count = String(Number(h.hit_count) + 1);
-    h.last_accessed_at = now;
+    // last_accessed_at only moves forward, as in the script.
+    if (Number(now) > Number(h.last_accessed_at)) h.last_accessed_at = now;
     if (ttl !== '') ttls.set(key, Number(ttl));
     return 1;
   };
