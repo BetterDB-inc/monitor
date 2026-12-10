@@ -257,6 +257,11 @@ export function isRetryTrigger(value: unknown): value is RetryAmplificationTrigg
   return typeof value === 'string' && RETRY_AMPLIFICATION_TRIGGERS.has(value);
 }
 
+export interface FleetEventFilter {
+  includeMembers?: boolean;
+  episodeId?: string;
+}
+
 export interface AnomalyEvent {
   id: string;
   timestamp: number;
@@ -288,6 +293,11 @@ export interface AnomalyEvent {
   resolvedAt?: number;
   connectionId?: string;
   scopeId?: string;
+  fleetEpisodeId?: string;
+  clusterWide?: boolean;
+  affectedConnections?: number;
+  scopeConnections?: number;
+  fleetJoinedLate?: boolean;
   /**
    * Set only by synthetic-event constructors (e.g.
    * createControlPlaneSaturationEvent) to mark an event that represents a
@@ -342,6 +352,8 @@ export interface BufferStats {
   isReady: boolean;
 }
 
+export const DEFAULT_LEVEL_SHIFT_SAMPLES = 30;
+
 export interface SpikeDetectorConfig {
   warningZScore?: number;
   criticalZScore?: number;
@@ -353,6 +365,7 @@ export interface SpikeDetectorConfig {
   minAbsoluteChange?: number;
   minRelativeChange?: number;
   minStdDev?: number;
+  levelShiftSamples?: number;
 }
 
 export interface AnomalySummary {
@@ -461,6 +474,8 @@ export interface AnomalyWebhookSink {
    * one connection raises for all of them. Their scoped webhooks receive it too.
    */
   dispatchAnomalyWebhook(anomaly: StoredAnomalyEvent, alsoScopedTo?: readonly string[]): Promise<void>;
+  /** Sends the alert only to the webhooks scoped to these connections. */
+  dispatchScopedAnomalyWebhook(anomaly: StoredAnomalyEvent, connectionIds: readonly string[]): Promise<void>;
   dispatchSequenceWebhook(group: CorrelatedAnomalyGroup): Promise<void>;
 }
 

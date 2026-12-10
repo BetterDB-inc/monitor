@@ -28,6 +28,21 @@ export class WebhookAnomalyIntegrationService implements AnomalyWebhookSink {
     anomaly: StoredAnomalyEvent,
     alsoScopedTo: readonly string[] = [],
   ): Promise<void> {
+    await this.deliver(anomaly, alsoScopedTo, true);
+  }
+
+  async dispatchScopedAnomalyWebhook(
+    anomaly: StoredAnomalyEvent,
+    connectionIds: readonly string[],
+  ): Promise<void> {
+    await this.deliver(anomaly, connectionIds, false);
+  }
+
+  private async deliver(
+    anomaly: StoredAnomalyEvent,
+    alsoScopedTo: readonly string[],
+    toStoredConnection: boolean,
+  ): Promise<void> {
     try {
       const data = {
         anomalyId: anomaly.id,
@@ -45,6 +60,13 @@ export class WebhookAnomalyIntegrationService implements AnomalyWebhookSink {
         sourcePort: anomaly.sourcePort,
         nodeAddr: anomaly.nodeAddr,
         connectionId: anomaly.connectionId,
+        ...(anomaly.clusterWide
+          ? {
+              clusterWide: true,
+              affectedConnections: anomaly.affectedConnections,
+              scopeConnections: anomaly.scopeConnections,
+            }
+          : {}),
         ...this.incidentLink(anomaly.id, anomaly.timestamp, anomaly.connectionId),
         ...(anomaly.node ? { node: anomaly.node } : {}),
         ...this.nodeLink(anomaly.node, anomaly.connectionId),
@@ -53,7 +75,7 @@ export class WebhookAnomalyIntegrationService implements AnomalyWebhookSink {
       // Always dispatch the generic anomaly.detected event. A slow receiver of
       // one delivery must not hold back the copies, so they go out together.
       await Promise.all([
-        this.webhookProService.dispatchAnomalyDetected(data),
+        toStoredConnection ? this.webhookProService.dispatchAnomalyDetected(data) : undefined,
         alsoScopedTo.length > 0
           ? this.webhookProService.dispatchAnomalyDetectedCopies(data, alsoScopedTo)
           : undefined,
@@ -61,27 +83,39 @@ export class WebhookAnomalyIntegrationService implements AnomalyWebhookSink {
 
       // Dispatch specific spike events for connection and latency metrics
       if (anomaly.metricType === 'connections' && anomaly.anomalyType === 'spike') {
-        await this.webhookProService.dispatchConnectionSpike({
+        const spike = {
           currentConnections: anomaly.value,
           baseline: anomaly.baseline,
           threshold: anomaly.threshold,
           timestamp: anomaly.timestamp,
           instance: { host: anomaly.sourceHost || 'unknown', port: anomaly.sourcePort || 0 },
           connectionId: anomaly.connectionId,
-        });
+        };
+        await Promise.all([
+          toStoredConnection ? this.webhookProService.dispatchConnectionSpike(spike) : undefined,
+          alsoScopedTo.length > 0
+            ? this.webhookProService.dispatchSpikeCopies('connection.spike', spike, alsoScopedTo)
+            : undefined,
+        ]);
         this.logger.debug(`Dispatched connection.spike for anomaly ${anomaly.id}`);
       }
 
       // Latency spike = drop in ops_per_sec (fewer operations = higher latency per operation)
       if (anomaly.metricType === 'ops_per_sec' && anomaly.anomalyType === 'drop') {
-        await this.webhookProService.dispatchLatencySpike({
+        const spike = {
           currentLatency: anomaly.baseline > 0 ? anomaly.baseline / anomaly.value : 0,
           baseline: 1.0, // Normalized baseline
           threshold: anomaly.threshold,
           timestamp: anomaly.timestamp,
           instance: { host: anomaly.sourceHost || 'unknown', port: anomaly.sourcePort || 0 },
           connectionId: anomaly.connectionId,
-        });
+        };
+        await Promise.all([
+          toStoredConnection ? this.webhookProService.dispatchLatencySpike(spike) : undefined,
+          alsoScopedTo.length > 0
+            ? this.webhookProService.dispatchSpikeCopies('latency.spike', spike, alsoScopedTo)
+            : undefined,
+        ]);
         this.logger.debug(`Dispatched latency.spike for anomaly ${anomaly.id}`);
       }
 

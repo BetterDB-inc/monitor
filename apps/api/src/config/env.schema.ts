@@ -234,6 +234,10 @@ export const envSchema = z
     ANOMALY_POLL_INTERVAL_MS: z.coerce.number().int().min(100).default(1000),
     ANOMALY_CACHE_TTL_MS: z.coerce.number().int().min(1000).default(3600000),
     ANOMALY_PROMETHEUS_INTERVAL_MS: z.coerce.number().int().min(1000).default(30000),
+    ANOMALY_FLEET_WINDOW_MS: z.coerce.number().int().min(0).default(10000),
+    ANOMALY_FLEET_MIN_FRACTION: z.coerce.number().gt(0).max(1).default(0.5),
+    ANOMALY_FLEET_MIN_NODES: z.coerce.number().int().min(2).default(3),
+    ANOMALY_FLEET_HOLD_MS: z.coerce.number().int().min(0).default(300000),
     ANOMALY_TOPOLOGY_DIVERGENCE_ENABLED: z
       .string()
       .default('true')

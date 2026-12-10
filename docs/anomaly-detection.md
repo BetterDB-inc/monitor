@@ -130,6 +130,8 @@ An anomaly is triggered when:
 
 A sample that fails a change floor gets no z-score severity. If no absolute threshold applies either, it counts as normal and resets the consecutive count. The floors never gate absolute thresholds: a sample over an absolute threshold still counts toward the run even when it fails a floor, so `fragmentation_ratio` ≥ 1.5 still fires as a WARNING. As before, `fragmentation_ratio` does not detect drops, so its absolute threshold fires only when the value is at or above its baseline: a drop from about 2.0 to 1.6 does not fire it. The event's `stdDev` and `zScore` are the values after the floor. Setting a floor to `0` turns it off; setting all three to `0` restores the behaviour from before the floors.
 
+**Level shifts**: when a metric moves to a new level and stays there, the 5-minute baseline takes 5 minutes to catch up, and until then the detector would fire again every cooldown. After a detector fires, it counts the polls that would still score as unusual in the same direction. After 30 in a row (30 s at the default 1 s poll), it drops the older samples and keeps only the last 30, so the new level becomes the baseline and the same shift is reported once. A later move away from the new level is detected as usual.
+
 ### 4. Correlation of Related Anomalies
 
 Every 5 seconds, the correlator examines recent anomalies and groups them by:
@@ -521,6 +523,17 @@ Events from these primaries carry `nodeAddr`. Same-connection sequence rules (`b
 A node's divergence, backlog coverage, resync escalation, fork memory and output-buffer events close when it leaves the topology, is claimed by another connection, or is registered as its own connection, and when the seed is removed. Retry amplification alerts are not closed this way; they stay open, as they do on the seed. Open backlog coverage, resync escalation, fork memory and output-buffer events are picked up again per node after a restart, so a node that is still at risk does not raise a duplicate, and the events of a node that did not come back are closed. An output-buffer event is picked up for the replica it was raised on, and a picked-up resync-loop event keeps its 5 minute cooldown. Events of a node whose seed is removed before they are picked up are closed too.
 
 Each command to a primary gets 2 seconds of its own. One that does not answer in time drops that primary's connection once the poll's other commands on it have answered or timed out, so the next poll starts on a fresh one instead of queueing behind it. A primary that cannot be reached is backed off and logged as unreachable; none of the checks above run on it until it answers again. Z-score metrics and the other state-based detectors run only on registered connections. Register a node to get them. A primary whose replication ID matches a registered primary is treated as that connection and skipped, so a node Sentinel reports by IP is not checked twice when it is registered by hostname. The skip lasts while that connection is connected and polling; once it disconnects, or goes three poll intervals (at least 30 seconds) without a poll, the fan-out checks the primary again.
+
+## Spikes on most of a cluster
+
+When load arrives on a cluster, or traffic moves on every node at once, each node's own z-score detectors fire for the same metric at the same moment. To keep that to one alert, spike and drop findings from connections of one cluster are held for `ANOMALY_FLEET_WINDOW_MS` (default 10 s) before they are saved and sent:
+
+- If at least `ANOMALY_FLEET_MIN_NODES` nodes (default 3), and at least `ANOMALY_FLEET_MIN_FRACTION` (default half) of the cluster's nodes that polled in that window, fired the same metric in the same direction, BetterDB saves one cluster-wide finding, for example `ops_per_sec spike on 32 of 37 nodes (cluster-wide)`, and sends one webhook for it, which also reaches webhooks scoped to any of the affected nodes. A `connection.spike` or `latency.spike` webhook it sends reaches them the same way. Its payload has `clusterWide: true`, `affectedConnections` and `scopeConnections`. The other nodes' findings are saved as members of it, with `fleetEpisodeId` set to its id, and send no webhook.
+- Otherwise every node's finding is saved and sent on its own, as before, so a change on one node or one shard still alerts per node.
+- For `ANOMALY_FLEET_HOLD_MS` (default 5 minutes) after a cluster-wide finding, later findings for the same metric and direction on that cluster are saved as members without a webhook. A finding with a higher severity, or one that moved further than the episode's furthest value (higher for a spike, lower for a drop) by more than the metric's `minAbsoluteChange` floor, starts a new window instead. Other findings keep being saved as members while that window is open. A node that was not part of the cluster-wide alert sends its first finding of the hold to the webhooks scoped to it alone.
+- On shutdown, findings still held are saved at once, and a cluster-wide one still sends a single webhook.
+
+Connections that are not part of a cluster, and clusters with fewer registered connections than `ANOMALY_FLEET_MIN_NODES`, are not held. Set `ANOMALY_FLEET_WINDOW_MS=0` to turn this off. State-based detectors (failover, topology, replication, hot shards, slow log) are not held.
 
 ## Checks that run once per cluster
 

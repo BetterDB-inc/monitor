@@ -78,6 +78,19 @@ export class WebhookProService implements OnModuleInit {
     );
   }
 
+  async dispatchSpikeCopies(
+    event: 'connection.spike' | 'latency.spike',
+    data: { connectionId?: string } & Record<string, unknown>,
+    connectionIds: readonly string[],
+  ): Promise<void> {
+    const { connectionId: _storedUnder, ...eventData } = data;
+    await this.dispatcherService.dispatchScopedCopies(
+      event as WebhookEventType,
+      eventData,
+      connectionIds,
+    );
+  }
+
   async dispatchAnomalySequenceDetected(data: AnomalySequenceAlert): Promise<void> {
     const { connectionId, ...eventData } = data;
     await this.dispatcherService.dispatchEvent(
