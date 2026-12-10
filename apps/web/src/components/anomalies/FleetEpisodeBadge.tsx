@@ -8,9 +8,6 @@ import { NodeLink } from '@/components/cluster/NodeLink';
 import { cn } from '@/lib/utils';
 import type { AnomalyEvent } from '@/types/anomaly';
 
-const EPISODE_LOOKBACK_MS = 60_000;
-const EPISODE_LIMIT = 1000;
-
 const connectionKey = (e: AnomalyEvent) => e.connectionId ?? e.id;
 
 function firstPerConnection(events: AnomalyEvent[]): AnomalyEvent[] {
@@ -44,12 +41,7 @@ export function FleetEpisodeBadge({ event }: { event: EpisodeEvent }) {
   const { connections } = useConnection();
   const episode = useQuery({
     queryKey: ['anomaly-fleet-episode', event.id],
-    queryFn: () =>
-      metricsApi.getAnomalyEvents({
-        fleetEpisodeId: event.id,
-        startTime: event.timestamp - EPISODE_LOOKBACK_MS,
-        limit: EPISODE_LIMIT,
-      }),
+    queryFn: () => metricsApi.getFleetEpisodeMembers(event.id),
     enabled: open && event.clusterWide === true,
   });
 

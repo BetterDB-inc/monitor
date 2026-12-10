@@ -4,9 +4,9 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
 import type { AnomalyEvent } from '@/types/anomaly';
 
-const getAnomalyEvents = vi.hoisted(() => vi.fn());
+const getFleetEpisodeMembers = vi.hoisted(() => vi.fn());
 
-vi.mock('@/api/metrics', () => ({ metricsApi: { getAnomalyEvents } }));
+vi.mock('@/api/metrics', () => ({ metricsApi: { getFleetEpisodeMembers } }));
 vi.mock('@/hooks/useConnection', () => ({
   useConnection: () => ({
     connections: [
@@ -48,7 +48,7 @@ function show(e: AnomalyEvent) {
 }
 
 describe('FleetEpisodeBadge', () => {
-  beforeEach(() => getAnomalyEvents.mockReset());
+  beforeEach(() => getFleetEpisodeMembers.mockReset());
 
   it('shows how many nodes a cluster-wide finding covers', () => {
     show(event({ id: 'lead-1', clusterWide: true, affectedConnections: 10, scopeConnections: 12 }));
@@ -56,7 +56,7 @@ describe('FleetEpisodeBadge', () => {
   });
 
   it('lists the affected nodes when expanded', async () => {
-    getAnomalyEvents.mockResolvedValue([
+    getFleetEpisodeMembers.mockResolvedValue([
       event({ id: 'lead-1', connectionId: 'conn-1', clusterWide: true }),
       event({ id: 'm1', connectionId: 'conn-2', fleetEpisodeId: 'lead-1' }),
       event({ id: 'm2', connectionId: 'conn-2', fleetEpisodeId: 'lead-1' }),
@@ -68,12 +68,12 @@ describe('FleetEpisodeBadge', () => {
     expect(await screen.findByText('cache-node-2')).toBeTruthy();
     expect(screen.getByText('cache-node-1')).toBeTruthy();
     expect(screen.getAllByText('cache-node-2')).toHaveLength(1);
-    expect(getAnomalyEvents).toHaveBeenCalledWith(expect.objectContaining({ fleetEpisodeId: 'lead-1' }));
+    expect(getFleetEpisodeMembers).toHaveBeenCalledWith('lead-1');
   });
 
   it('lists nodes that joined during the hold apart from the counted ones', async () => {
     const t = 1_700_000_000_000;
-    getAnomalyEvents.mockResolvedValue([
+    getFleetEpisodeMembers.mockResolvedValue([
       event({ id: 'late', connectionId: 'conn-3', fleetEpisodeId: 'lead-1', fleetJoinedLate: true, timestamp: t - 5_000 }),
       event({ id: 'lead-1', connectionId: 'conn-1', clusterWide: true, timestamp: t }),
       event({ id: 'm1', connectionId: 'conn-2', fleetEpisodeId: 'lead-1', timestamp: t + 1_000 }),

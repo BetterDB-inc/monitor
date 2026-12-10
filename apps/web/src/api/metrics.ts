@@ -437,6 +437,9 @@ export const metricsApi = {
     return fetchApi<AnomalyEvent[]>(`/anomaly/events${queryString ? `?${queryString}` : ''}`);
   },
 
+  getFleetEpisodeMembers: (episodeId: string) =>
+    fetchApi<AnomalyEvent[]>(`/anomaly/fleet-episodes/${encodeURIComponent(episodeId)}/members`),
+
   getAnomalyGroups: (params?: {
     limit?: number;
     pattern?: string;
