@@ -130,6 +130,8 @@ An anomaly is triggered when:
 
 A sample that fails a change floor gets no z-score severity. If no absolute threshold applies either, it counts as normal and resets the consecutive count. The floors never gate absolute thresholds: a sample over an absolute threshold still counts toward the run even when it fails a floor, so `fragmentation_ratio` ≥ 1.5 still fires as a WARNING. As before, `fragmentation_ratio` does not detect drops, so its absolute threshold fires only when the value is at or above its baseline: a drop from about 2.0 to 1.6 does not fire it. The event's `stdDev` and `zScore` are the values after the floor. Setting a floor to `0` turns it off; setting all three to `0` restores the behaviour from before the floors.
 
+**Level shifts**: when a metric moves to a new level and stays there, the 5-minute baseline takes 5 minutes to catch up, and until then the detector would fire again every cooldown. After a detector fires, it counts the polls that would still score as unusual in the same direction. After 30 in a row (30 s at the default 1 s poll), it drops the older samples and keeps only the last 30, so the new level becomes the baseline and the same shift is reported once. A later move away from the new level is detected as usual.
+
 ### 4. Correlation of Related Anomalies
 
 Every 5 seconds, the correlator examines recent anomalies and groups them by:

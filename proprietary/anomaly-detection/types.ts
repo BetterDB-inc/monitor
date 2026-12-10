@@ -342,6 +342,8 @@ export interface BufferStats {
   isReady: boolean;
 }
 
+export const DEFAULT_LEVEL_SHIFT_SAMPLES = 30;
+
 export interface SpikeDetectorConfig {
   warningZScore?: number;
   criticalZScore?: number;
@@ -353,6 +355,7 @@ export interface SpikeDetectorConfig {
   minAbsoluteChange?: number;
   minRelativeChange?: number;
   minStdDev?: number;
+  levelShiftSamples?: number;
 }
 
 export interface AnomalySummary {
