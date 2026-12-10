@@ -593,7 +593,10 @@ describe('AnomalyController slot rebalance cancel', () => {
 });
 
 describe('AnomalyController cluster-wide episodes', () => {
-  const service = { getRecentAnomalies: jest.fn().mockResolvedValue([]) };
+  const service = {
+    getRecentAnomalies: jest.fn().mockResolvedValue([]),
+    getFleetEpisodeMembers: jest.fn().mockResolvedValue([{ id: 'lead' }]),
+  };
   const controller = new AnomalyController(service as unknown as AnomalyService, passThrough, {} as never);
 
   beforeEach(() => service.getRecentAnomalies.mockClear());
@@ -606,5 +609,10 @@ describe('AnomalyController cluster-wide episodes', () => {
   it('passes includeFleetMembers and fleetEpisodeId through', async () => {
     await controller.getEvents(undefined, undefined, undefined, undefined, undefined, undefined, 'true', 'lead');
     expect(service.getRecentAnomalies.mock.calls[0][7]).toEqual({ includeMembers: true, episodeId: 'lead' });
+  });
+
+  it('lists the members of one episode', async () => {
+    await expect(controller.getFleetEpisodeMembers('lead')).resolves.toEqual([{ id: 'lead' }]);
+    expect(service.getFleetEpisodeMembers).toHaveBeenCalledWith('lead');
   });
 });

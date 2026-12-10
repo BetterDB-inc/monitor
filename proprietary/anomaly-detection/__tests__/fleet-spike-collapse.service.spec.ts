@@ -345,6 +345,32 @@ describe('AnomalyService: reading cluster-wide episodes', () => {
     expect(await ids('n3', { episodeId: 'lead' })).toEqual(['lead', 'm1', 'm2']);
   });
 
+  describe('episode members', () => {
+    const members = async () =>
+      (await service.getFleetEpisodeMembers('lead')).map((e) => `${e.connectionId}:${e.id}`).sort();
+
+    it('lists the first finding of each node', async () => {
+      expect(await members()).toEqual(['n0:lead', 'n1:m1', 'n2:m2']);
+    });
+
+    it('keeps an original member older than a minute and past a thousand later findings', async () => {
+      const now = Date.now();
+      await storage.saveAnomalyEvent(row('old', 'n5', { fleetEpisodeId: 'lead', timestamp: now - 10 * 60_000 }), 'n5');
+      for (let i = 0; i < 1200; i++) {
+        await storage.saveAnomalyEvent(row(`r${i}`, 'n4', { fleetEpisodeId: 'lead', timestamp: now + i }), 'n4');
+      }
+      expect(await members()).toEqual(['n0:lead', 'n1:m1', 'n2:m2', 'n4:r0', 'n5:old']);
+    });
+
+    it('lists a late node once and drops late rows from original nodes', async () => {
+      const late = { fleetEpisodeId: 'lead', fleetJoinedLate: true };
+      await storage.saveAnomalyEvent(row('late1', 'n1', { ...late, timestamp: Date.now() }), 'n1');
+      await storage.saveAnomalyEvent(row('late6', 'n6', { ...late, timestamp: Date.now() }), 'n6');
+      await storage.saveAnomalyEvent(row('late6b', 'n6', { ...late, timestamp: Date.now() + 1 }), 'n6');
+      expect(await members()).toEqual(['n0:lead', 'n1:m1', 'n2:m2', 'n6:late6']);
+    });
+  });
+
   it('a stored leader keeps its cluster-wide fields', async () => {
     const [lead] = await service.getRecentAnomalies(undefined, undefined, undefined, undefined, 100, 'n0');
     expect(lead).toEqual(expect.objectContaining({ clusterWide: true, affectedConnections: 3, scopeConnections: 4 }));
