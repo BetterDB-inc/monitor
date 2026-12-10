@@ -23035,6 +23035,7 @@ describe('AnomalyService', () => {
             MetricType.RESHARD_SHARD_SKEW,
             MetricType.HOT_SHARD,
             MetricType.PRIMARY_WITHOUT_REPLICAS,
+            MetricType.FAILURE_DOMAIN_RISK,
             MetricType.TOPOLOGY_DIVERGENCE,
             MetricType.PARTIAL_MEMBERSHIP,
             MetricType.REPLICA_SLOT_STATE,
@@ -37007,6 +37008,145 @@ describe('AnomalyService', () => {
           ['kept', false],
           ['gone', true],
         ]);
+      });
+
+      describe('with zones only from CLUSTER SHARDS', () => {
+        // One primary per host, but A and B share z1: losing z1 takes two of three primaries.
+        const ZONES: Record<string, string> = {
+          [NODE_A.id]: 'z1',
+          [NODE_B.id]: 'z1',
+          [NODE_C.id]: 'z2',
+          replicaA3333: 'z3',
+        };
+        const ZONED = [...HEALTHY, replica('replicaA3333', '10.0.0.4', NODE_A.id)];
+        const shards = () =>
+          [
+            { slots: [[0, 5460]], nodes: [{ id: NODE_A.id, role: 'master' }, { id: 'replicaA3333', role: 'replica' }] },
+            { slots: [[5461, 10922]], nodes: [{ id: NODE_B.id, role: 'master' }] },
+            { slots: [[10923, 16383]], nodes: [{ id: NODE_C.id, role: 'master' }] },
+          ].map((shard) => ({
+            ...shard,
+            nodes: shard.nodes.map((node) => ({ ...node, availabilityZone: ZONES[node.id] })),
+          }));
+        let shardsFail: boolean;
+        const zoneEvents = () => eventsOf(MetricType.FAILURE_DOMAIN_RISK).filter((e) => e.dedupeKey === 'quorum|zone|z1');
+
+        beforeEach(() => {
+          shardsFail = false;
+          for (const ctx of Object.values(ctxs)) {
+            (ctx.client as any).getClusterShards = jest.fn(async () => {
+              if (shardsFail) throw new Error('CLUSTER SHARDS timed out');
+              return shards();
+            });
+          }
+          topology = ZONED;
+        });
+
+        it('keeps an open zone warning open through a failed CLUSTER SHARDS read', async () => {
+          await pollAll();
+          await pollAfter(10 * MINUTE);
+          expect(zoneEvents().filter((e) => !e.resolved)).toHaveLength(1);
+
+          shardsFail = true;
+          await pollAfter(MINUTE);
+          shardsFail = false;
+          await pollAfter(MINUTE);
+          await pollAfter(10 * MINUTE);
+
+          const events = zoneEvents();
+          expect(events).toHaveLength(1);
+          expect(events[0].resolved).toBe(false);
+        });
+
+        it('keeps the clock of a zone layout that is not reported yet', async () => {
+          await pollAll();
+          await pollAfter(5 * MINUTE);
+          shardsFail = true;
+          await pollAfter(MINUTE);
+          shardsFail = false;
+          await pollAfter(4 * MINUTE);
+
+          expect(zoneEvents().filter((e) => !e.resolved)).toHaveLength(1);
+        });
+
+        it('resolves the zone warning once the zones are read again and the layout is gone', async () => {
+          await pollAll();
+          await pollAfter(10 * MINUTE);
+          shardsFail = true;
+          await pollAfter(MINUTE);
+          shardsFail = false;
+          ZONES[NODE_B.id] = 'z3';
+          try {
+            await pollAfter(MINUTE);
+          } finally {
+            ZONES[NODE_B.id] = 'z1';
+          }
+
+          expect(zoneEvents().filter((e) => !e.resolved)).toEqual([]);
+        });
+      });
+
+      describe('with two connections added by hand', () => {
+        beforeEach(() => {
+          configs['conn-b'] = { id: 'conn-b' };
+        });
+
+        it('takes over an event a previous run filed under the other connection', async () => {
+          const rows = [
+            {
+              id: 'filed-under-b',
+              timestamp: now - 60 * MINUTE,
+              metricType: MetricType.FAILURE_DOMAIN_RISK,
+              connectionId: 'conn-b',
+              resolved: false,
+              dedupeKey: 'quorum|host|10.0.0.3',
+            },
+          ];
+          storage.getAnomalyEvents.mockImplementation(
+            async (query: { metricType?: string; connectionId?: string }) =>
+              query.metricType === MetricType.FAILURE_DOMAIN_RISK
+                ? rows.filter((row) => !row.resolved && row.connectionId === query.connectionId)
+                : [],
+          );
+          storage.resolveAnomaly.mockImplementation(async (id: string) => {
+            const row = rows.find((each) => each.id === id);
+            if (row) row.resolved = true;
+            return row !== undefined;
+          });
+          topology = CROWDED;
+
+          await pollAll();
+          await pollAfter(11 * MINUTE);
+          expect(open()).toEqual([]);
+          expect(rows[0].resolved).toBe(false);
+
+          topology = SPREAD;
+          await pollAfter(MINUTE);
+          expect(rows[0].resolved).toBe(true);
+        });
+
+        it('finds its event under the connection it was filed under after the reader changes', async () => {
+          topology = CROWDED;
+          await pollAll();
+          await pollAfter(10 * MINUTE);
+          const [filed] = open();
+          expect(filed.connectionId).toBe(SEED);
+          storage.getAnomalyEvents.mockImplementation(
+            async (query: { metricType?: string; connectionId?: string; resolved?: boolean }) =>
+              query.metricType === MetricType.FAILURE_DOMAIN_RISK && query.connectionId === SEED && !query.resolved
+                ? [{ ...filed, resolved: false }]
+                : [],
+          );
+
+          // The seed stops answering, conn-b takes over reading, and the event leaves the ring.
+          unreadable.add(SEED);
+          await pollAfter(5 * MINUTE);
+          (service as any).recentAnomalies = [];
+          await pollAfter(MINUTE);
+          await pollAfter(MINUTE);
+
+          expect(open()).toEqual([]);
+        });
       });
 
       it('does nothing when it is turned off', async () => {

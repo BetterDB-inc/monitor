@@ -2,6 +2,7 @@ import type { ClusterNode } from '@app/common/types/metrics.types';
 import {
   describeFailureDomainRisk,
   detectFailureDomainRisks,
+  failureDomainLevelOf,
   failureDomainSignature,
   type FailureDomainRisk,
 } from '../failure-domain-detector';
@@ -35,6 +36,8 @@ const risks = (nodes: ClusterNode[]): FailureDomainRisk[] => {
 };
 
 const signatures = (nodes: ClusterNode[]) => risks(nodes).map(failureDomainSignature);
+const quorumSignatures = (nodes: ClusterNode[]) =>
+  signatures(nodes).filter((signature) => signature.startsWith('quorum|'));
 
 // Three machines, each with one primary and the replica of the next one's.
 const SPREAD = cluster(
@@ -166,10 +169,86 @@ describe('detectFailureDomainRisks', () => {
       expect(signatures(nodes)).toEqual(['quorum|zone|z1']);
     });
 
-    it('is quiet when one node has no zone', () => {
+    it('is quiet when one node has no zone, and says the zones were not known', () => {
       const nodes = pods(['z1', 'z1', 'z2', 'z2', 'z3', 'z3'], ['n0', 'n1', 'n2']);
       delete nodes[5].availabilityZone;
-      expect(risks(nodes)).toEqual([]);
+      expect(detectFailureDomainRisks(nodes)).toEqual({
+        state: 'read',
+        risks: [],
+        zonesKnown: false,
+      });
+    });
+    it('says the zones were known when every node has one', () => {
+      const nodes = pods(['z1', 'z2', 'z3', 'z1', 'z2', 'z3'], ['n0', 'n1', 'n2']);
+      const read = detectFailureDomainRisks(nodes);
+      expect(read).toMatchObject({ state: 'read', zonesKnown: true });
+    });
+    it('does not promote a replica into a zone that would then be the next one over', () => {
+      // Two of three primaries on h1 in z1. a has a replica in z2, which already holds c, and
+      // one in z3. Promoting the z2 one fixes the host and moves the zone risk to z2.
+      const nodes = cluster(
+        ['a', 'h1', 'master', 'z1'],
+        ['b', 'h1', 'master', 'z1'],
+        ['c', 'h2', 'master', 'z2'],
+        ['a2', 'h3', 'a', 'z2'],
+        ['a3', 'h4', 'a', 'z3'],
+        ['b2', 'h2', 'b', 'z2'],
+        ['c2', 'h4', 'c', 'z3'],
+      );
+      const [risk, ...others] = risks(nodes);
+      expect(risk).toMatchObject({
+        kind: 'quorum',
+        level: 'host',
+        domain: 'h1',
+        failovers: [{ replica: { id: 'a3' }, primary: { id: 'a' } }],
+        failoversSuffice: true,
+      });
+      // The promotion takes a primary out of z1 as well, so the host warning says it all.
+      expect(others).toEqual([]);
+    });
+    it('keeps the zone warning when the host advice stays inside the zone', () => {
+      // The only replica of a is on h3, also in z1: promoting it fixes h1, not z1.
+      const nodes = cluster(
+        ['a', 'h1', 'master', 'z1'],
+        ['b', 'h1', 'master', 'z1'],
+        ['c', 'h2', 'master', 'z2'],
+        ['a2', 'h3', 'a', 'z1'],
+        ['b2', 'h2', 'b', 'z2'],
+        ['c2', 'h4', 'c', 'z3'],
+      );
+      expect(quorumSignatures(nodes)).toEqual(['quorum|host|h1', 'quorum|zone|z1']);
+      const [host] = risks(nodes);
+      expect(host).toMatchObject({ failovers: [{ replica: { id: 'a2' } }] });
+    });
+    it('keeps the zone warning when the host advice fixes too little of the zone', () => {
+      // Five primaries: three on H1 and one on H2, all in z1, and one on H3 in z2. Fixing H1
+      // with the replica on H2 leaves four primaries in z1, where two is the most.
+      const nodes = cluster(
+        ['p1', 'H1', 'master', 'z1'],
+        ['p2', 'H1', 'master', 'z1'],
+        ['p3', 'H1', 'master', 'z1'],
+        ['p4', 'H2', 'master', 'z1'],
+        ['p5', 'H3', 'master', 'z2'],
+        ['r1', 'H2', 'p1', 'z1'],
+        ['r5', 'H4', 'p5', 'z3'],
+      );
+      expect(quorumSignatures(nodes)).toEqual(['quorum|host|H1', 'quorum|zone|z1']);
+    });
+    it('asks for a replica in another zone when the copies of a shard share host and zone', () => {
+      const nodes = cluster(
+        ['a', 'h1', 'master', 'z1'],
+        ['b', 'h2', 'master', 'z2'],
+        ['c', 'h3', 'master', 'z3'],
+        ['a2', 'h1', 'a', 'z1'],
+        ['b2', 'h3', 'b', 'z3'],
+        ['c2', 'h2', 'c', 'z2'],
+      );
+      const [risk, ...others] = risks(nodes);
+      expect(others).toEqual([]);
+      expect(risk).toMatchObject({ kind: 'shard', level: 'host', spreadTo: 'zone' });
+      expect(describeFailureDomainRisk(risk)).toMatch(
+        /Give the shard a replica on another zone\.$/,
+      );
     });
 
     it('says a risk once, on the host, when the host is inside the zone', () => {
@@ -246,5 +325,15 @@ describe('detectFailureDomainRisks', () => {
     const before = cluster(['a', 'h1', 'master'], ['a2', 'h1', 'a'], ['b', 'h2', 'master']);
     const after = cluster(['a2', 'h1', 'master'], ['a', 'h1', 'a2'], ['b', 'h2', 'master']);
     expect(signatures(before)).toEqual(signatures(after));
+  });
+});
+describe('failureDomainLevelOf', () => {
+  it.each([
+    ['quorum|host|10.0.0.2', 'host'],
+    ['quorum|zone|z1', 'zone'],
+    ['shard|zone|a,a2', 'zone'],
+    ['something else', undefined],
+  ])('reads the level of %s', (signature, level) => {
+    expect(failureDomainLevelOf(signature)).toBe(level);
   });
 });

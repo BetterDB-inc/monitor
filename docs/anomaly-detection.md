@@ -860,7 +860,7 @@ The thresholds are set with `ANOMALY_PRIMARY_NO_REPLICA_WARN_MS` and `ANOMALY_PR
 **Source**: `CLUSTER NODES`, with the zones from `CLUSTER SHARDS` (Valkey 9.1+) or from the [zone map of the connection](valkey-features.md#setting-zones-yourself)
 **Detection method**: State-based detector (not z-score based), on gossip clusters, once per cluster. It raises a WARNING after the layout has lasted 10 minutes, so a rolling restart does not raise it, and resolves it on the first read in which the layout is gone. It finds two things:
 
-- **Quorum.** A host or zone runs more primaries than `N - (floor(N / 2) + 1)`, with `N` the primaries that own slots. The message names the replicas to run `CLUSTER FAILOVER` on. It picks one per primary over the limit, on a host or zone that has room for another primary, so the advice never moves the problem. BetterDB does not run it.
+- **Quorum.** A host or zone runs more primaries than `N - (floor(N / 2) + 1)`, with `N` the primaries that own slots. The message names the replicas to run `CLUSTER FAILOVER` on. It picks one per primary over the limit, on a host or zone that has room for another primary, so the advice never moves the problem. When the zones are known, the advice for a host also never takes a zone past its limit, and it prefers a replica that takes a primary out of a crowded zone; the advice for a zone keeps the hosts within theirs. BetterDB does not run it.
 - **Shard.** A primary and every replica of it are on the same host or in the same zone.
 
 ```
@@ -870,12 +870,12 @@ WARNING: Losing host 10.0.0.2 would take the whole cluster down. It runs 2 of th
 What it does not report:
 
 - A layout that the hosts and zones of the cluster cannot avoid. Two zones can never survive the loss of either one, so the quorum of a cluster in two zones is not reported; a third zone would fix that. A cluster on one host, or in one zone, is not judged at that level at all.
-- The zone when one of its hosts is already reported for the same thing.
+- The zone when one of its hosts is already reported for the same thing and the advice for that host brings the zone within its limit too. When it does not, both are reported. A shard whose copies share a host and a zone is reported once, on the host, and the advice asks for a replica in another zone.
 - A shard without replicas.
 
 A host is the address in `CLUSTER NODES`. In Kubernetes every pod has an address of its own, so pods on one machine cannot be told from pods on different ones, and only the zones are judged. Zones are judged when every node has one. Loopback addresses count as a cluster on a developer's machine and are left out.
 
-While a node is suspected (`fail?`) or joining, the check waits, and what is open stays open. A node that is down (`fail`) counts as gone, with the host it was the last node on. Open events are taken over after a restart of the monitor. This event never holds back a slot move: it is about the layout, which a slot move does not change. Turn it off with `ANOMALY_FAILURE_DOMAIN_ENABLED=false`.
+While a node is suspected (`fail?`) or joining, the check waits, and what is open stays open. When `CLUSTER SHARDS` fails and the zone map does not give every node a zone, nothing is known about the zones on that poll: open zone events stay open and their 10 minutes keep running until the zones are read again. A node that loses its zone while `CLUSTER SHARDS` answers counts as a zone layout that is gone. A node that is down (`fail`) counts as gone, with the host it was the last node on. Open events are taken over after a restart of the monitor, from every connection of the cluster, so an event filed under a connection you added by hand is found when another one reads. An event stays with the connection it was filed under when another connection takes over reading. This event never holds back a slot move: it is about the layout, which a slot move does not change. Turn it off with `ANOMALY_FAILURE_DOMAIN_ENABLED=false`.
 
 ### hot_shard
 **What it measures**: CPU time per second on the slots of each shard, compared with the other shards of the cluster
