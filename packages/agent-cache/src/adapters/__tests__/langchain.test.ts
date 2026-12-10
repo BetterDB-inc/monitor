@@ -4,7 +4,13 @@ import {
   type BaseChatModelCallOptions,
 } from '@langchain/core/language_models/chat_models';
 import type { BaseMessage } from '@langchain/core/messages';
-import { AIMessage, AIMessageChunk, HumanMessage, ToolMessage } from '@langchain/core/messages';
+import {
+  AIMessage,
+  AIMessageChunk,
+  HumanMessage,
+  SystemMessage,
+  ToolMessage,
+} from '@langchain/core/messages';
 import { ChatGenerationChunk, type ChatResult } from '@langchain/core/outputs';
 import { tool } from '@langchain/core/tools';
 import { z } from 'zod';
@@ -721,7 +727,6 @@ describe('CachedChatModel cache key covers all invocation params', () => {
     ['top_k', 5],
     ['frequency_penalty', 0.5],
     ['presence_penalty', 0.5],
-    ['n', 2],
     ['stop_sequences', ['END']],
   ])('%s changes the cache key', async (name, value) => {
     const base = await keyFor(() => {});
@@ -1334,5 +1339,288 @@ describe('CachedChatModel constructor-level callbacks', () => {
 
     // Only the wrapper's own run; the wrapped model's child run is not reported to it.
     expect(starts).toEqual([undefined]);
+  });
+});
+
+// ── Review fixes (round 3): effective tools, message names, multiple generations ──
+
+describe('CachedChatModel keys on the effective provider tools and tool_choice', () => {
+  let CachedChatModel: typeof import('../langchain').CachedChatModel;
+  beforeEach(async () => {
+    ({ CachedChatModel } = await import('../langchain'));
+  });
+
+  /** Key for one call on a wrapped model configured like `new ChatOpenAI({ modelKwargs })`. */
+  const keyWithModelKwargs = async (
+    modelKwargs: Record<string, unknown>,
+    bound?: unknown[],
+  ): Promise<LlmCacheParams | undefined> => {
+    const cache = createMockAgentCache();
+    missAll(cache);
+    const inner = new ParamsFakeChatModel({});
+    inner.constructorParams = { ...inner.constructorParams, ...modelKwargs };
+    const model = new CachedChatModel({ model: inner, cache });
+    await (bound ? model.bindTools(bound) : model).invoke([new HumanMessage('x')]);
+    return (cache.llm.check as ReturnType<typeof vi.fn>).mock.calls[0]?.[0];
+  };
+
+  it('different provider-configured tool sets get different keys', async () => {
+    const none = await keyWithModelKwargs({});
+    const weather = await keyWithModelKwargs({ tools: [weatherTool] });
+    const search = await keyWithModelKwargs({ tools: [searchTool] });
+    expect(llmCacheHash(weather!)).not.toBe(llmCacheHash(none!));
+    expect(llmCacheHash(weather!)).not.toBe(llmCacheHash(search!));
+    expect(weather!.providerParams?.tools).toEqual([
+      {
+        type: 'function',
+        function: {
+          name: 'get_weather',
+          description: 'Get weather for a city',
+          parameters: { type: 'object', properties: { city: { type: 'string' } } },
+        },
+      },
+    ]);
+  });
+
+  it('provider-configured tools are keyed alongside bound tools, not merged into them', async () => {
+    const boundOnly = await keyWithModelKwargs({}, [weatherTool]);
+    const both = await keyWithModelKwargs({ tools: [searchTool] }, [weatherTool]);
+    expect(both!.tools).toEqual(boundOnly!.tools);
+    expect(llmCacheHash(both!)).not.toBe(llmCacheHash(boundOnly!));
+  });
+
+  it('different provider-configured tool_choice values get different keys', async () => {
+    const auto = await keyWithModelKwargs({ tools: [weatherTool], tool_choice: 'auto' });
+    const forced = await keyWithModelKwargs({
+      tools: [weatherTool],
+      tool_choice: { type: 'function', function: { name: 'get_weather' } },
+    });
+    expect(auto!.toolChoice).toBe('auto');
+    expect(llmCacheHash(auto!)).not.toBe(llmCacheHash(forced!));
+  });
+
+  it('a provider-configured tool_choice overrides the call option in the key', async () => {
+    const cache = createMockAgentCache();
+    missAll(cache);
+    const inner = new ParamsFakeChatModel({});
+    // Like ChatOpenAI: modelKwargs are spread after the call-option tool_choice.
+    inner.invocationParams = (options?: Record<string, unknown>) => {
+      const { tools: _t, callbacks: _c, signal: _s, ...rest } = options ?? {};
+      return { ...inner.constructorParams, ...rest, tool_choice: 'none' };
+    };
+    const model = new CachedChatModel({ model: inner, cache }).bindTools([weatherTool], {
+      tool_choice: 'any',
+    } as never);
+    await model.invoke([new HumanMessage('x')]);
+    expect(checkCall(cache, 0).toolChoice).toBe('none');
+  });
+
+  it('bypasses the cache when provider-configured tools cannot be keyed', async () => {
+    const cache = createMockAgentCache();
+    missAll(cache);
+    const inner = new ParamsFakeChatModel({});
+    inner.constructorParams = {
+      ...inner.constructorParams,
+      tools: [{ type: 'web_search_20250305', name: 'web_search' }],
+    };
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const out = await new CachedChatModel({ model: inner, cache }).invoke([new HumanMessage('x')]);
+      expect(out.content).toBe('cached-response');
+      expect(cache.llm.check).not.toHaveBeenCalled();
+      expect(cache.llm.store).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('bypasses the cache when the wrapped model invocationParams() throws', async () => {
+    const cache = createMockAgentCache();
+    missAll(cache);
+    const inner = new ParamsFakeChatModel({});
+    // Throw only on the wrapper's read (the first call per request); LangChain also
+    // calls invocationParams() inside the wrapped model's own run for tracing.
+    let armed = false;
+    const original = inner.invocationParams.bind(inner);
+    inner.invocationParams = (options?: Record<string, unknown>) => {
+      if (armed) {
+        armed = false;
+        throw new Error('boom');
+      }
+      return original(options);
+    };
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const model = new CachedChatModel({ model: inner, cache });
+      armed = true;
+      await model.invoke([new HumanMessage('x')]);
+      armed = true;
+      const chunks = [];
+      for await (const c of await model.stream([new HumanMessage('x')])) chunks.push(c);
+      expect(chunks.length).toBeGreaterThan(0);
+      expect(cache.llm.check).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('models without provider-configured tools keep their existing key', async () => {
+    const params = await keyWithModelKwargs({});
+    expect(params!.providerParams).toBeUndefined();
+    expect(params!.toolChoice).toBeUndefined();
+  });
+});
+
+describe('CachedChatModel keys on message names', () => {
+  let CachedChatModel: typeof import('../langchain').CachedChatModel;
+  beforeEach(async () => {
+    ({ CachedChatModel } = await import('../langchain'));
+  });
+
+  const keyOf = async (messages: BaseMessage[]): Promise<LlmCacheParams> => {
+    const cache = createMockAgentCache();
+    missAll(cache);
+    await new CachedChatModel({ model: new FakeChatModel({}), cache }).invoke(messages);
+    return checkCall(cache, 0);
+  };
+
+  it('identical text from two named speakers gets different keys', async () => {
+    const alice = await keyOf([new HumanMessage({ content: 'hi', name: 'alice' })]);
+    const bob = await keyOf([new HumanMessage({ content: 'hi', name: 'bob' })]);
+    expect(alice.messages[0]).toEqual({ role: 'user', content: 'hi', name: 'alice' });
+    expect(llmCacheHash(alice)).not.toBe(llmCacheHash(bob));
+  });
+
+  it('keys names on system and assistant messages, including array content', async () => {
+    const base = [
+      new SystemMessage({ content: 'sys', name: 'policy_a' }),
+      new HumanMessage({ content: [{ type: 'text', text: 'q' }], name: 'alice' }),
+      new AIMessage({ content: 'a', name: 'agent_1' }),
+      new HumanMessage('next'),
+    ];
+    const params = await keyOf(base);
+    expect(params.messages.map((m) => m.name)).toEqual(['policy_a', 'alice', 'agent_1', undefined]);
+
+    const renamed = await keyOf([
+      new SystemMessage({ content: 'sys', name: 'policy_b' }),
+      ...base.slice(1),
+    ]);
+    expect(llmCacheHash(renamed)).not.toBe(llmCacheHash(params));
+  });
+
+  it('an unnamed message keys exactly as before (no name field)', async () => {
+    const params = await keyOf([new HumanMessage('hi')]);
+    expect(params.messages[0]).toEqual({ role: 'user', content: 'hi' });
+  });
+
+  it('a named response replays with its name, so turn 2 keys identically after a hit', async () => {
+    const cache = createRealCache();
+    const inner = new FakeChatModel({});
+    inner.response = new AIMessage({ content: 'answer', name: 'agent_1' });
+    const model = new CachedChatModel({ model: inner, cache });
+    const turn1 = [new HumanMessage('q')];
+
+    const live = (await model.invoke(turn1)) as AIMessage;
+    const replayed = (await model.invoke(turn1)) as AIMessage;
+    expect(inner.callCount).toBe(1);
+    expect(replayed.name).toBe('agent_1');
+
+    await model.invoke([...turn1, live, new HumanMessage('q2')]);
+    await model.invoke([...turn1, replayed, new HumanMessage('q2')]);
+    const checks = (cache.llm.check as ReturnType<typeof vi.fn>).mock.calls;
+    expect(llmCacheHash(checks[3][0])).toBe(llmCacheHash(checks[2][0]));
+    expect(inner.callCount).toBe(2);
+  });
+});
+
+describe('CachedChatModel preserves multiple generations', () => {
+  let CachedChatModel: typeof import('../langchain').CachedChatModel;
+  beforeEach(async () => {
+    ({ CachedChatModel } = await import('../langchain'));
+  });
+
+  /** Like ChatOpenAI with n: 2 — _generate returns two generations. */
+  class TwoGenerationModel extends ParamsFakeChatModel {
+    async _generate(
+      _messages: BaseMessage[],
+      options: this['ParsedCallOptions'],
+    ): Promise<ChatResult> {
+      this.callCount += 1;
+      this.toolsAtGenerate = options.tools;
+      return {
+        generations: [
+          { text: 'first', message: new AIMessage('first') },
+          { text: 'second', message: new AIMessage('second') },
+        ],
+        llmOutput: { tokenUsage: { promptTokens: 3, completionTokens: 4, totalTokens: 7 } },
+      };
+    }
+
+    _combineLLMOutput(...outputs: Array<Record<string, unknown> | undefined>): Record<string, unknown> {
+      return outputs[0] ?? {};
+    }
+  }
+
+  it('returns every generation from generate() on a cold cache and does not store them', async () => {
+    const cache = createRealCache();
+    const inner = new TwoGenerationModel({});
+    const model = new CachedChatModel({ model: inner, cache });
+
+    const first = await model.generate([[new HumanMessage('x')]]);
+    expect(first.generations[0].map((g) => g.text)).toEqual(['first', 'second']);
+    expect(cache.llm.store).not.toHaveBeenCalled();
+    expect(cache.llm.storeMultipart).not.toHaveBeenCalled();
+
+    const second = await model.generate([[new HumanMessage('x')]]);
+    expect(second.generations[0].map((g) => g.text)).toEqual(['first', 'second']);
+    expect(inner.callCount).toBe(2);
+  });
+
+  it('passes the wrapped model llmOutput through on a miss', async () => {
+    const cache = createMockAgentCache();
+    missAll(cache);
+    const model = new CachedChatModel({ model: new TwoGenerationModel({}), cache });
+    const result = await model.generate([[new HumanMessage('x')]]);
+    expect(result.llmOutput).toMatchObject({
+      tokenUsage: { promptTokens: 3, completionTokens: 4, totalTokens: 7 },
+    });
+  });
+
+  it('with tools bound, a multi-generation result is not stored and tools still reach the model', async () => {
+    const cache = createMockAgentCache();
+    missAll(cache);
+    const inner = new TwoGenerationModel({});
+    const model = new CachedChatModel({ model: inner, cache }).bindTools([langChainStyleTool]);
+    const out = await model.invoke([new HumanMessage('x')]);
+    expect(out.content).toBe('first');
+    expect(cache.llm.check).toHaveBeenCalledTimes(1);
+    expect(cache.llm.store).not.toHaveBeenCalled();
+    expect(cache.llm.storeMultipart).not.toHaveBeenCalled();
+    expect(inner.toolsAtGenerate).toEqual(toProviderWireFormat([langChainStyleTool]));
+  });
+
+  it('bypasses the cache when the request asks for n > 1', async () => {
+    const cache = createMockAgentCache();
+    missAll(cache);
+    const inner = new TwoGenerationModel({});
+    inner.constructorParams = { ...inner.constructorParams, n: 2 };
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const result = await new CachedChatModel({ model: inner, cache }).generate([[new HumanMessage('x')]]);
+      expect(result.generations[0]).toHaveLength(2);
+      expect(cache.llm.check).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('n: 1 is still cached', async () => {
+    const cache = createRealCache();
+    const inner = new ParamsFakeChatModel({});
+    inner.constructorParams = { ...inner.constructorParams, n: 1 };
+    const model = new CachedChatModel({ model: inner, cache });
+    await model.invoke([new HumanMessage('x')]);
+    await model.invoke([new HumanMessage('x')]);
+    expect(inner.callCount).toBe(1);
   });
 });

@@ -326,10 +326,13 @@ await withTools.invoke(messages); // keys on messages + bound tools
 `CachedChatModel` implements `bindTools` via `withConfig()` — the same mechanism
 `ChatOpenAI` uses internally. What it keys on and what it replays:
 
-- **Key.** Messages, bound tools (normalized via `convertToOpenAITool`, so Zod tools
-  key on JSON Schema; Anthropic-native `{ name, input_schema }` tools are accepted;
-  `strict` is keyed), `tool_choice`, and the wrapped model's full `invocationParams()`
-  minus transport/runtime keys (`stream`, `stream_options`, `signal`, `timeout`).
+- **Key.** Messages (including each message's `name`), bound tools (normalized via
+  `convertToOpenAITool`, so Zod tools key on JSON Schema; Anthropic-native
+  `{ name, input_schema }` tools are accepted; `strict` is keyed), the effective
+  `tool_choice`, and the wrapped model's full `invocationParams()` minus
+  transport/runtime keys (`stream`, `stream_options`, `signal`, `timeout`). Tools and
+  `tool_choice` configured on the wrapped model itself (e.g. `ChatOpenAI` `modelKwargs`)
+  are keyed too; if those tools can't be converted, the call bypasses the cache.
   `response_format`, `reasoning_effort`, `stop` / `stop_sequences` and `prompt_cache_key`
   map onto the same fields the OpenAI and Anthropic adapters use; everything else
   (`parallel_tool_calls`, `top_k`, `thinking`, `max_completion_tokens`, …) is keyed
@@ -549,6 +552,7 @@ Awaits the in-flight discovery registration. Rejects with `AgentCacheUsageError`
 - **LangChain `BetterDBLlmCache` (`cache=`):** tool-schema drift is not reflected in the cache key — LangChain's `BaseCache` interface only exposes `(prompt, llm_string)` to the cache layer. Use `CachedChatModel` (model-level wrapper) when bound tools must be keyed; see the LangChain section above.
 - **`CachedChatModel` cache hits carry no token usage.** `LlmCacheResult` does not expose stored token counts, so a rebuilt `AIMessage` has no `usage_metadata`. Cost accounting on hits is handled by the cache's own stats, not by the message.
 - **`CachedChatModel` unconvertible tools:** if any bound tool cannot be converted to a JSON-schema cache key (e.g. provider built-in or server tools), caching is skipped for that call (it goes straight to the wrapped model) rather than keying on fewer tools than the model receives. A warning is logged once per process.
+- **`CachedChatModel` caches one response per key.** Requests for several completions (`n > 1`) bypass the cache, and a wrapped model that returns more than one generation has all of them returned but none stored.
 - **`CachedChatModel` content it cannot replay faithfully is not cached.** Responses whose content holds parts other than text, thinking and tool use (e.g. citations, server-tool results) are returned normally but not stored, since a lossy replay could break the next turn.
 - **LangGraph `list()` memory usage:** The `list()` method loads all checkpoint data for a thread into memory before filtering and applying the limit. For typical agent deployments with hundreds of checkpoints per thread, this is acceptable. For threads with thousands of large checkpoints, this causes memory pressure even when requesting `limit: 1`. If you have millions of checkpoints per thread, consider using `langgraph-checkpoint-redis` with Redis 8+ instead.
 - **Session `getAll()`:** SCAN-based. Fine for dozens of fields, consider Redis HASH if you have thousands per thread.

@@ -15,7 +15,12 @@ import {
 import { ChatGenerationChunk, type ChatResult, type ChatGeneration, type Generation } from '@langchain/core/outputs';
 import { convertToOpenAITool } from '@langchain/core/utils/function_calling';
 import { JsonOutputKeyToolsParser } from '@langchain/core/output_parsers/openai_tools';
-import { RunnablePassthrough, RunnableSequence } from '@langchain/core/runnables';
+import {
+  RunnableBinding,
+  RunnablePassthrough,
+  RunnableSequence,
+  ensureConfig,
+} from '@langchain/core/runnables';
 import { toJsonSchema } from '@langchain/core/utils/json_schema';
 import { getSchemaDescription, isInteropZodSchema } from '@langchain/core/utils/types';
 import { concat } from '@langchain/core/utils/stream';
@@ -137,10 +142,12 @@ export interface CachedChatModelCallOptions extends BaseChatModelCallOptions {
 }
 
 /**
- * invocationParams() keys that are never part of the cache key:
+ * invocationParams() keys that are never part of the cache key as-is:
  * - stream / stream_options: transport only, so invoke() and stream() share entries
- * - tools / tool_choice / strict: keyed separately (canonical JSON Schema with per-tool
- *   `strict`, plus the call-option tool_choice)
+ * - tools / tool_choice: keyed explicitly in buildCacheKey() — bound tools as canonical
+ *   JSON Schema, provider-configured tools (e.g. ChatOpenAI `modelKwargs.tools`) under
+ *   `providerParams.tools`, and the effective tool_choice as `toolChoice`
+ * - strict: keyed per tool
  * - model / model_name / modelName: keyed as `model` (and overridable via `modelName`)
  * - signal / timeout / callbacks / promptIndex: per-request runtime plumbing, not
  *   request semantics (BaseChatModel adds promptIndex to the parsed call options)
@@ -163,7 +170,15 @@ const INVOCATION_PARAMS_DENYLIST = new Set([
 /** Anthropic rejects a forced tool_choice while extended thinking is on. */
 const THINKING_ON = new Set(['enabled', 'adaptive']);
 
-let warnedUncacheableTools = false;
+/**
+ * invocationParams() keys that ask the provider for more than one completion.
+ * This adapter caches a single response, so such requests bypass the cache.
+ */
+const GENERATION_COUNT_KEYS = ['n', 'candidateCount', 'candidate_count'];
+
+type BypassReason = 'tools' | 'provider-tools' | 'invocation-params' | 'multi-generation';
+
+const warnedBypass = new Set<BypassReason>();
 
 function modelNameOf(model: BaseChatModel): string {
   const m = model as BaseChatModel & { modelName?: string; model?: string };
@@ -310,19 +325,26 @@ function convertMessage(
     for (const tc of toolCallsOf(am)) {
       blocks.push({ type: 'tool_call', id: tc.id ?? '', name: tc.name, args: tc.args });
     }
-    return { role: 'assistant', content: blocks };
+    return { role: 'assistant', content: blocks, ...nameOf(am) };
   }
 
+  // `name` is sent to the provider (e.g. ChatOpenAI forwards it on user, assistant and
+  // system messages), so two speakers with identical text must not share an entry.
   if (typeof m.content === 'string') {
-    return { role, content: m.content };
+    return { role, content: m.content, ...nameOf(m) };
   }
 
   if (Array.isArray(m.content)) {
     const blocks = m.content.map(convertPart);
-    return { role, content: blocks.length > 0 ? blocks : '' };
+    return { role, content: blocks.length > 0 ? blocks : '', ...nameOf(m) };
   }
 
-  return { role, content: String(m.content ?? '') };
+  return { role, content: String(m.content ?? ''), ...nameOf(m) };
+}
+
+/** `{ name }` when the message carries a non-empty name, otherwise nothing (keys stay unchanged). */
+function nameOf(m: BaseMessage): { name?: string } {
+  return typeof m.name === 'string' && m.name !== '' ? { name: m.name } : {};
 }
 
 type LlmCacheTool = NonNullable<LlmCacheParams['tools']>[number];
@@ -464,6 +486,8 @@ interface MessageSnapshotMeta {
   additional_kwargs?: Record<string, unknown>;
   response_metadata?: Record<string, unknown>;
   invalid_tool_calls?: Array<{ id?: string; name?: string; args?: string; error?: string }>;
+  /** The message `name`, restored on a hit so the next turn keys identically. */
+  name?: string;
 }
 
 interface MessageSnapshot {
@@ -551,6 +575,7 @@ function snapshotMessage(msg: AIMessage): MessageSnapshot | null {
     contentShape: isArray ? 'array' : 'string',
   };
   if (toolUseIds.length > 0) meta.toolUseIds = toolUseIds;
+  if (typeof msg.name === 'string' && msg.name !== '') meta.name = msg.name;
   const additional = toJsonSafe(msg.additional_kwargs);
   if (isNonEmptyObject(additional)) meta.additional_kwargs = additional;
   const responseMeta = toJsonSafe(msg.response_metadata);
@@ -580,6 +605,7 @@ interface RebuiltFields {
   invalidToolCalls: NonNullable<MessageSnapshotMeta['invalid_tool_calls']>;
   additional_kwargs?: Record<string, unknown>;
   response_metadata?: Record<string, unknown>;
+  name?: string;
 }
 
 /** Rebuild the AIMessage fields from a cache hit; null when the entry is unusable. */
@@ -634,6 +660,7 @@ function rebuildFields(cached: LlmCacheResult): RebuiltFields | null {
     invalidToolCalls: meta?.invalid_tool_calls ?? [],
     ...(meta?.additional_kwargs !== undefined ? { additional_kwargs: meta.additional_kwargs } : {}),
     ...(meta?.response_metadata !== undefined ? { response_metadata: meta.response_metadata } : {}),
+    ...(meta?.name !== undefined ? { name: meta.name } : {}),
   };
 }
 
@@ -646,6 +673,7 @@ function rebuildGeneration(cached: LlmCacheResult): ChatGeneration | null {
     invalid_tool_calls: f.invalidToolCalls as AIMessage['invalid_tool_calls'],
     ...(f.additional_kwargs !== undefined ? { additional_kwargs: f.additional_kwargs } : {}),
     ...(f.response_metadata !== undefined ? { response_metadata: f.response_metadata } : {}),
+    ...(f.name !== undefined ? { name: f.name } : {}),
   });
   return { text: f.text, message };
 }
@@ -673,6 +701,7 @@ function rebuildChunk(cached: LlmCacheResult): ChatGenerationChunk | null {
     ...(toolCallChunks.length > 0 ? { tool_call_chunks: toolCallChunks } : {}),
     ...(f.additional_kwargs !== undefined ? { additional_kwargs: f.additional_kwargs } : {}),
     ...(f.response_metadata !== undefined ? { response_metadata: f.response_metadata } : {}),
+    ...(f.name !== undefined ? { name: f.name } : {}),
   });
   if (f.invalidToolCalls.length > 0) {
     message.invalid_tool_calls = f.invalidToolCalls as AIMessageChunk['invalid_tool_calls'];
@@ -724,6 +753,19 @@ export class CachedChatModel extends BaseChatModel<CachedChatModelCallOptions> {
     } catch {
       return super.getLsParams(options);
     }
+  }
+
+  /**
+   * Combine llmOutput the way the wrapped model does (e.g. ChatOpenAI sums
+   * tokenUsage), so generate() on the wrapper reports the wrapped model's
+   * llmOutput on a miss. Hits carry no llmOutput.
+   */
+  _combineLLMOutput(...llmOutputs: Array<Record<string, unknown> | undefined>): Record<string, unknown> | undefined {
+    const inner = this.inner as BaseChatModel & {
+      _combineLLMOutput?: (...o: Array<Record<string, unknown> | undefined>) => Record<string, unknown> | undefined;
+    };
+    if (typeof inner?._combineLLMOutput === 'function') return inner._combineLLMOutput(...llmOutputs);
+    return undefined;
   }
 
   /**
@@ -823,17 +865,13 @@ export class CachedChatModel extends BaseChatModel<CachedChatModelCallOptions> {
     // The wrapped model's run is traced as a child of this one.
     const innerOptions = { ...restOptions, callbacks: childCallbacksOf(runManager) };
 
-    const { tools: convertedTools, complete } = convertTools(tools, options.strict);
-    if (!complete) {
-      // The key can't represent every bound tool: pass through uncached.
-      warnUncacheableTools();
-      const result = (await this.bindInner(tools, bindToolsKwargs).invoke(
-        messages,
-        innerOptions as never,
-      )) as AIMessage;
-      return { generations: [{ text: textOf(result), message: result }] };
+    const plan = this.buildCacheKey(messages, tools, options.strict, restOptions);
+    if ('bypass' in plan) {
+      // The key can't represent this request faithfully: pass through uncached.
+      warnBypass(plan.bypass);
+      return this.generateInner(messages, tools, bindToolsKwargs, innerOptions);
     }
-    const params = this.toParams(messages, convertedTools, restOptions);
+    const { params } = plan;
 
     try {
       const cached = await this.agentCache.llm.check(params);
@@ -845,17 +883,20 @@ export class CachedChatModel extends BaseChatModel<CachedChatModelCallOptions> {
       // never let a cache read break inference
     }
 
-    const innerModel = this.bindInner(tools, bindToolsKwargs);
-    const result = (await innerModel.invoke(messages, innerOptions as never)) as AIMessage;
+    const result = await this.generateInner(messages, tools, bindToolsKwargs, innerOptions);
 
-    try {
-      await this.persist(params, result);
-    } catch {
-      // fail-open: caching must never break the call
+    // The cache holds one response per key. A result with several generations
+    // (e.g. a provider `n` set some way the key can't see) is returned whole and
+    // not stored, so a later hit can never collapse it to a single generation.
+    if (result.generations.length === 1) {
+      try {
+        await this.persist(params, result.generations[0].message as AIMessage);
+      } catch {
+        // fail-open: caching must never break the call
+      }
     }
 
-    const generation: ChatGeneration = { text: textOf(result), message: result };
-    return { generations: [generation] };
+    return result;
   }
 
   /**
@@ -878,10 +919,10 @@ export class CachedChatModel extends BaseChatModel<CachedChatModelCallOptions> {
   ): AsyncGenerator<ChatGenerationChunk> {
     const { tools, bindToolsKwargs, restOptions } = this.splitOptions(options);
     const innerOptions = { ...restOptions, callbacks: childCallbacksOf(runManager) };
-    const { tools: convertedTools, complete } = convertTools(tools, options.strict);
-    if (!complete) {
-      // The key can't represent every bound tool: pass through uncached.
-      warnUncacheableTools();
+    const plan = this.buildCacheKey(messages, tools, options.strict, restOptions);
+    if ('bypass' in plan) {
+      // The key can't represent this request faithfully: pass through uncached.
+      warnBypass(plan.bypass);
       for await (const chunk of await this.bindInner(tools, bindToolsKwargs).stream(
         messages,
         innerOptions as never,
@@ -891,7 +932,7 @@ export class CachedChatModel extends BaseChatModel<CachedChatModelCallOptions> {
       }
       return;
     }
-    const params = this.toParams(messages, convertedTools, restOptions);
+    const { params } = plan;
 
     // ── hit: replay, skip the model ────────────────────────────────────────
     try {
@@ -945,19 +986,57 @@ export class CachedChatModel extends BaseChatModel<CachedChatModelCallOptions> {
     return { tools, bindToolsKwargs, restOptions };
   }
 
-  private toParams(
+  /**
+   * Build the cache key for a request, or say why the request must bypass the
+   * cache because the key could not represent it faithfully.
+   *
+   * The key covers what the provider actually receives, not just what was passed
+   * to the wrapper:
+   * - bound tools (bindTools), as canonical JSON Schema with per-tool `strict`;
+   * - tools configured on the wrapped model itself (ChatOpenAI `modelKwargs.tools`,
+   *   ChatAnthropic `invocationKwargs.tools`, …), which invocationParams() reports
+   *   even though no call option carries them. They go under `providerParams.tools`
+   *   so they never collide with bound tools; if they can't be converted, bypass;
+   * - the effective tool_choice: invocationParams().tool_choice (which reflects a
+   *   provider-configured override and the provider's own formatting), falling back
+   *   to the call option for models whose invocationParams() does not report it;
+   * - every other invocation param (see INVOCATION_PARAMS_DENYLIST).
+   *
+   * Requests for more than one completion (n > 1) bypass: one entry holds one response.
+   */
+  private buildCacheKey(
     messages: BaseMessage[],
-    converted: LlmCacheParams['tools'] | undefined,
+    boundTools: unknown[] | undefined,
+    strict: boolean | undefined,
     callOptions: Record<string, unknown>,
-  ): LlmCacheParams {
+  ): { params: LlmCacheParams } | { bypass: BypassReason } {
+    const { tools: convertedTools, complete } = convertTools(boundTools, strict);
+    if (!complete) return { bypass: 'tools' };
+
+    const inv = this.readInvocationParams(callOptions);
+    if (inv === null) return { bypass: 'invocation-params' };
+
+    for (const k of GENERATION_COUNT_KEYS) {
+      if (typeof inv[k] === 'number' && (inv[k] as number) > 1) return { bypass: 'multi-generation' };
+    }
+
+    let providerTools: LlmCacheParams['tools'] | undefined;
+    if (inv.tools != null && !(Array.isArray(inv.tools) && inv.tools.length === 0)) {
+      if (!Array.isArray(inv.tools)) return { bypass: 'provider-tools' };
+      const converted = convertTools(inv.tools);
+      if (!converted.complete || !converted.tools) return { bypass: 'provider-tools' };
+      providerTools = converted.tools;
+    }
+
     const params: LlmCacheParams = {
       model: this.modelNameOverride ?? modelNameOf(this.inner),
       messages: messages.map(convertMessage),
     };
 
-    if (converted && converted.length > 0) params.tools = converted;
+    if (convertedTools && convertedTools.length > 0) params.tools = convertedTools;
 
-    if (callOptions.tool_choice !== undefined) params.toolChoice = callOptions.tool_choice;
+    const toolChoice = inv.tool_choice ?? callOptions.tool_choice;
+    if (toolChoice !== undefined && toolChoice !== null) params.toolChoice = toolChoice;
 
     // Key on the wrapped model's full invocation params (constructor settings
     // merged with call options), minus transport/runtime keys. Params with a
@@ -966,7 +1045,7 @@ export class CachedChatModel extends BaseChatModel<CachedChatModelCallOptions> {
     // providerParams so e.g. response_format, parallel_tool_calls, top_k,
     // thinking and max_completion_tokens all separate entries.
     const rest: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(this.readInvocationParams(callOptions))) {
+    for (const [k, v] of Object.entries(inv)) {
       if (v === undefined || v === null || INVOCATION_PARAMS_DENYLIST.has(k)) continue;
       rest[k] = v;
     }
@@ -997,28 +1076,64 @@ export class CachedChatModel extends BaseChatModel<CachedChatModelCallOptions> {
     if (typeof rest.reasoning_effort === 'string') params.reasoningEffort = take('reasoning_effort') as string;
     if (typeof rest.prompt_cache_key === 'string') params.promptCacheKey = take('prompt_cache_key') as string;
 
+    if (providerTools) rest.tools = providerTools;
+
     const providerParams = toJsonSafe(rest);
     if (isNonEmptyObject(providerParams)) params.providerParams = providerParams;
 
-    return params;
+    return { params };
   }
 
-  /** Best-effort read of the wrapped model's invocation params. Never throws. */
-  private readInvocationParams(callOptions: Record<string, unknown>): Record<string, unknown> {
+  /**
+   * The wrapped model's invocation params, or null when it has an
+   * invocationParams() that throws: then the effective request (including any
+   * provider-configured tools) is unknown, and the caller bypasses the cache.
+   */
+  private readInvocationParams(callOptions: Record<string, unknown>): Record<string, unknown> | null {
+    const inner = this.inner as BaseChatModel & {
+      invocationParams?: (opts?: unknown) => unknown;
+    };
+    if (typeof inner.invocationParams !== 'function') return {};
     try {
-      const inner = this.inner as BaseChatModel & {
-        invocationParams?: (opts?: unknown) => unknown;
-      };
-      const inv = inner.invocationParams?.(callOptions);
+      const inv = inner.invocationParams(callOptions);
       return inv && typeof inv === 'object' ? (inv as Record<string, unknown>) : {};
     } catch {
-      return {};
+      return null;
     }
   }
 
   private thinkingEnabled(): boolean {
-    const thinking = this.readInvocationParams({}).thinking as { type?: unknown } | undefined;
+    const thinking = this.readInvocationParams({})?.thinking as { type?: unknown } | undefined;
     return typeof thinking?.type === 'string' && THINKING_ON.has(thinking.type);
+  }
+
+  /**
+   * Call the wrapped model and return its full ChatResult — every generation and
+   * its llmOutput — rather than the single message invoke() returns.
+   *
+   * The tools are bound exactly as for invoke() (bindInner), then the binding is
+   * unwrapped the way RunnableBinding.invoke() does it (_mergeConfig of its
+   * config and kwargs onto the call options) and generate() is called on the
+   * model underneath. A binding that doesn't end in a chat model (an unusual
+   * bindTools implementation) falls back to invoke(), i.e. one generation.
+   */
+  private async generateInner(
+    messages: BaseMessage[],
+    tools: unknown[] | undefined,
+    kwargs: Record<string, unknown> | undefined,
+    innerOptions: Record<string, unknown>,
+  ): Promise<ChatResult> {
+    const runnable = this.bindInner(tools, kwargs);
+    const target = await resolveGenerateTarget(runnable, innerOptions);
+    if (target) {
+      const res = await target.model.generate([messages], target.options as never);
+      return {
+        generations: (res.generations[0] ?? []) as ChatGeneration[],
+        ...(res.llmOutput !== undefined ? { llmOutput: res.llmOutput } : {}),
+      };
+    }
+    const message = (await runnable.invoke(messages, innerOptions as never)) as AIMessage;
+    return { generations: [{ text: textOf(message), message }] };
   }
 
   /**
@@ -1142,12 +1257,49 @@ class LocalTokenRelay extends BaseCallbackHandler {
   }
 }
 
-function warnUncacheableTools(): void {
-  if (warnedUncacheableTools) return;
-  warnedUncacheableTools = true;
+const BYPASS_MESSAGES: Record<BypassReason, string> = {
+  tools:
+    'a bound tool could not be converted to a JSON-schema cache key (e.g. a provider ' +
+    'built-in or server tool), so calls with it bypass the cache.',
+  'provider-tools':
+    'the wrapped model is configured with tools (e.g. ChatOpenAI modelKwargs.tools) that ' +
+    'could not be converted to a JSON-schema cache key, so its calls bypass the cache.',
+  'invocation-params':
+    "the wrapped model's invocationParams() threw, so the request it sends is unknown and " +
+    'its calls bypass the cache.',
+  'multi-generation':
+    'the request asks for more than one completion (e.g. n > 1); the cache holds one ' +
+    'response per key, so such calls bypass the cache.',
+};
+
+function warnBypass(reason: BypassReason): void {
+  if (warnedBypass.has(reason)) return;
+  warnedBypass.add(reason);
   console.warn(
-    '[@betterdb/agent-cache] CachedChatModel: a bound tool could not be converted to a ' +
-      'JSON-schema cache key (e.g. a provider built-in or server tool), so calls with it ' +
-      'bypass the cache. This warning is shown once per process.',
+    `[@betterdb/agent-cache] CachedChatModel: ${BYPASS_MESSAGES[reason]} ` +
+      'This warning is shown once per process.',
   );
+}
+
+/**
+ * Unwrap (possibly nested) RunnableBindings down to the chat model, merging each
+ * binding's config and kwargs onto the options exactly as RunnableBinding.invoke()
+ * does. Returns null when the chain does not end in something with generate().
+ */
+async function resolveGenerateTarget(
+  runnable: unknown,
+  options: Record<string, unknown>,
+): Promise<{ model: BaseChatModel; options: Record<string, unknown> } | null> {
+  let current: unknown = runnable;
+  let opts: Record<string, unknown> = options;
+  while (RunnableBinding.isRunnableBinding(current)) {
+    const binding = current as RunnableBinding<unknown, unknown>;
+    opts = (await binding._mergeConfig(ensureConfig(opts as never), binding.kwargs)) as Record<string, unknown>;
+    current = binding.bound;
+  }
+  const model = current as Partial<BaseChatModel> | null;
+  if (model && typeof model.generate === 'function' && typeof model._generate === 'function') {
+    return { model: model as BaseChatModel, options: opts };
+  }
+  return null;
 }
