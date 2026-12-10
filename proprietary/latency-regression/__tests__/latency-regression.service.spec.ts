@@ -343,6 +343,21 @@ describe('LatencyRegressionService', () => {
       });
     }
 
+    /** One minute of `calls` calls: `slow` of them in (2048, 4096], the rest in (128, 256]. */
+    function addMixedMinute(calls: number, slow: number) {
+      cumulativeCalls += calls;
+      for (const b of BUCKETS) {
+        if (b >= 4096) cumulative[b] += calls;
+        else cumulative[b] += calls - slow;
+      }
+      histograms.push({
+        id: `h${histograms.length}`,
+        timestamp: now,
+        connectionId: 'conn-1',
+        data: { hmget: { calls: cumulativeCalls, histogram: { ...cumulative } } },
+      });
+    }
+
     beforeEach(() => {
       histograms = [];
       cumulativeCalls = 0;
@@ -371,7 +386,7 @@ describe('LatencyRegressionService', () => {
       const service = await makeService();
       for (let i = 0; i < 60; i++) await pollMinute(service, 256);
       expect(storage.saveAnomalyEvent).not.toHaveBeenCalled();
-      // The first poll has one snapshot (no interval yet) and uses the cumulative path; later polls don't.
+      // The first polls run cumulative (one snapshot, then BASIS_SWITCH_POLLS polls before switching); later polls don't.
       storage.getCommandStatsHistory.mockClear();
       for (let i = 0; i < 6; i++) await pollMinute(service, 4096);
 
@@ -386,6 +401,33 @@ describe('LatencyRegressionService', () => {
       const queried = storage.getCommandStatsHistory.mock.calls.map((c: any[]) => c[0].command);
       expect(queried).not.toContain('hmget');
     });
+
+    it.each([
+      [80, 1],
+      [80, 7],
+      [80, 42],
+      [60, 1],
+    ])(
+      'raises nothing over 24h on a stationary 0.5%% slow tail at %i calls/min (seed %i) (review R14)',
+      async (rate, seed) => {
+        const service = await makeService();
+        let s = seed;
+        const rand = () => (s = (s * 48271) % 2147483647) / 2147483647;
+        for (let m = 0; m < 1440; m++) {
+          let slow = 0;
+          for (let c = 0; c < rate; c++) if (rand() < 0.005) slow++;
+          now += MINUTE;
+          samples.push(mkSample(200, '8.1.0'));
+          addMixedMinute(rate, slow);
+          await (service as any).pollConnection(ctx());
+        }
+        // Judged on pooled interval samples (not the cumulative fallback) the whole time.
+        expect((service as any).basisLogged.get('conn-1')).toBe('interval');
+        expect(storage.saveAnomalyEvent).not.toHaveBeenCalled();
+        expect(webhook.dispatchLatencyRegressionDetected).not.toHaveBeenCalled();
+      },
+      120_000,
+    );
 
     it('backfills 24h in pages of 240 snapshots, then reads only newer snapshots', async () => {
       const service = await makeService();
@@ -462,7 +504,7 @@ describe('LatencyRegressionService', () => {
       );
     });
 
-    /** One minute under the 20-call minimum: a snapshot is written but yields no P99 point. */
+    /** A quiet minute (5 calls): a snapshot is written, its calls wait in the pool. */
     async function pollQuietMinute(service: LatencyRegressionService) {
       now += MINUTE;
       samples.push(mkSample(200, '8.1.0'));
