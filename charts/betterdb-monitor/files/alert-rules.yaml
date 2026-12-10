@@ -14,7 +14,11 @@
 # increment, so a new label set first appears already at 1 and increase()
 # alone reports 0 for it. The `(m unless m offset W) or increase(m[W])` form
 # counts a series that was absent W ago at its current value, so the first
-# event after a monitor restart (or the first of its kind) still alerts.
+# event of a new label set alerts, including the first after a monitor
+# restart when it comes more than W after the restart. Missed case: a label
+# set that stood at 1 before the restart and gets its first new event within
+# W of it reads an unchanged 1 on both sides (the old sample is inside the
+# offset, and increase() sees no decrease to call a reset), so it stays quiet.
 #
 # The chart ships a byte-identical copy at
 # charts/betterdb-monitor/files/alert-rules.yaml. Edit this file, then run
