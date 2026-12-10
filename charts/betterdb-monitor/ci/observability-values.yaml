@@ -1,5 +1,5 @@
-# Renders every optional Prometheus Operator / Grafana object. Used by
-# .github/workflows/helm-chart-ci.yml; not a recommended production config.
+# Renders every optional Prometheus Operator / Grafana object. Linted, rendered
+# and validated by .github/workflows/chart-tests.yml; not a production config.
 db:
   host: valkey.default.svc.cluster.local
   password: ci-password
