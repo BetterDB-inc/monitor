@@ -433,9 +433,9 @@ export interface LatencyRegressionDetectedData {
   commands: LatencyRegressionCommand[];
   topologyRefreshCorrelated: boolean;
   /**
-   * 'interval': P99s from LATENCY HISTOGRAM deltas, pooled per command until a sample holds at least
-   * 1000 calls. 'cumulative': INFO
-   * latencystats values since server start (no usable histogram data). Defaults to 'cumulative'.
+   * 'interval': P99s from LATENCY HISTOGRAM deltas, pooled per command until a sample holds at
+   * least 1000 calls. 'cumulative': INFO latencystats values since server start (no usable
+   * histogram data). Defaults to 'cumulative'.
    */
   basis?: 'interval' | 'cumulative';
   /** Current value of prefetch-batch-max-size on Valkey 9+, null if unreadable. */
