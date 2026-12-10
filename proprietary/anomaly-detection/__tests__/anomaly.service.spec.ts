@@ -68,7 +68,7 @@ import { DETECTOR_DEFAULTS } from '@app/anomaly/anomaly.types';
 import { OtelEventDispatcherService } from '@app/otel-telemetry/otel-event-dispatcher.service';
 import { MemoryAdapter } from '@app/storage/adapters/memory.adapter';
 import { defaultPlacementSettings } from '@betterdb/shared';
-import { PlacementRunner } from '../../placement/placement-runner';
+import { PLACEMENT_CANCELLED, PlacementRunner } from '../../placement/placement-runner';
 import { SYSTEM_PLACEMENT_ACTOR } from '../../placement/placement-actor';
 import { actionRunView, stepAsRun } from '../../placement/placement-steps';
 import type { ConfirmedMove } from '../slot-rebalance-run';
@@ -174,6 +174,7 @@ describe('AnomalyService', () => {
       dispatchPlacementActionProposed: jest.fn().mockResolvedValue(undefined),
       dispatchPlacementActionCompleted: jest.fn().mockResolvedValue(undefined),
       dispatchPlacementActionRolledBack: jest.fn().mockResolvedValue(undefined),
+      dispatchPlacementActionStopped: jest.fn().mockResolvedValue(undefined),
     };
 
     otelEvents = { dispatch: jest.fn() };
@@ -38706,6 +38707,231 @@ describe('AnomalyService', () => {
               'Stopped the slot move off 10.0.0.1:6379: The PING of 10.0.0.2:6379 is over 50 ms.',
           }),
         );
+      });
+    });
+
+    describe('placement.action.stopped', () => {
+      const stepOf = (over: Partial<PlacementStep>): PlacementStep =>
+        ({
+          index: 0,
+          state: 'done',
+          targetShardId: 'b0000000',
+          targetAddr: '10.0.0.2:6379',
+          ranges: [[0, 9]],
+          job: { state: 'succeeded' },
+          startedAt: 1_000,
+          ...over,
+        }) as PlacementStep;
+      const secondStep = (over: Partial<PlacementStep>): PlacementStep =>
+        stepOf({
+          index: 1,
+          targetShardId: 'c0000000',
+          targetAddr: '10.0.0.3:6379',
+          ranges: [[10, 21]],
+          ...over,
+        });
+      const stopped = () =>
+        (webhookEventsProService.dispatchPlacementActionStopped as jest.Mock).mock.calls.map(
+          ([data]) => data,
+        );
+      const connectionGone = () => {
+        const registry = (service as any).connectionRegistry;
+        registry.list.mockReturnValue([]);
+        registry.get.mockImplementation(() => {
+          throw new Error('Connection not found');
+        });
+      };
+
+      it('says how far a failed move got, step by step', async () => {
+        await service.placementActionOutcome(
+          action({
+            state: 'failed',
+            message: 'ERR Target node is busy',
+            startedAt: 1_000,
+            endedAt: 5_000,
+          }),
+          undefined,
+          [
+            secondStep({
+              state: 'failed',
+              job: { state: 'failed', message: 'ERR Target node is busy' },
+            }),
+            stepOf({}),
+          ],
+        );
+
+        expect(stopped()).toEqual([
+          {
+            actionId: 'action-1',
+            kind: 'spread',
+            mode: 'approve',
+            approvedBy: 'ui',
+            state: 'failed',
+            reason: 'ERR Target node is busy',
+            sourceShardId: 'a0000000',
+            moves: [
+              { targetShardId: 'b0000000', targetAddr: '10.0.0.2:6379', slots: 10, state: 'done' },
+              {
+                targetShardId: 'c0000000',
+                targetAddr: '10.0.0.3:6379',
+                slots: 12,
+                state: 'failed',
+                message: 'ERR Target node is busy',
+              },
+            ],
+            slots: 22,
+            slotsMoved: 10,
+            message:
+              'Slot move off 10.0.0.1:6379 failed after moving 10 of 22 slots: 10 to 10.0.0.2:6379 moved, 12 to 10.0.0.3:6379 failed. ERR Target node is busy',
+            startedAt: 1_000,
+            timestamp: 5_000,
+            instance: { host: '10.0.0.1', port: 6379 },
+            connectionId: 'conn-1',
+          },
+        ]);
+        expect(webhookEventsProService.dispatchPlacementActionRolledBack).not.toHaveBeenCalled();
+        expect(webhookEventsProService.dispatchPlacementActionCompleted).not.toHaveBeenCalled();
+        expect(anomalyWebhookSink.dispatchAnomalyWebhook).not.toHaveBeenCalled();
+      });
+
+      it('tells a step cancelled while it ran from one that was never sent, and does not repeat the cancel', async () => {
+        await service.placementActionOutcome(
+          action({ state: 'aborted', message: PLACEMENT_CANCELLED, endedAt: 5_000 }),
+          undefined,
+          [
+            stepOf({}),
+            secondStep({
+              state: 'cancelled',
+              startedAt: null,
+              job: { state: 'cancelled', message: 'Cancelled before this step was sent.' },
+            }),
+          ],
+        );
+        await service.placementActionOutcome(
+          action({ id: 'action-2', state: 'aborted', message: PLACEMENT_CANCELLED, endedAt: 6_000 }),
+          undefined,
+          [stepOf({ state: 'cancelled', job: { state: 'cancelled' } })],
+        );
+
+        expect(stopped().map((data) => [data.state, data.slotsMoved, data.message])).toEqual([
+          [
+            'aborted',
+            10,
+            'Slot move off 10.0.0.1:6379 was cancelled after moving 10 of 22 slots: 10 to 10.0.0.2:6379 moved, 12 to 10.0.0.3:6379 not sent.',
+          ],
+          [
+            'aborted',
+            0,
+            'Slot move off 10.0.0.1:6379 was cancelled after moving 0 of 10 slots: 10 to 10.0.0.2:6379 cancelled.',
+          ],
+        ]);
+      });
+
+      it('says a running step may still move, and a sending step may have been sent', async () => {
+        await service.placementActionOutcome(
+          action({
+            state: 'failed',
+            message: 'The connection was removed while this action was open.',
+            endedAt: 5_000,
+          }),
+          undefined,
+          [
+            stepOf({ state: 'running', job: { state: 'running', jobName: 'job-1' } }),
+            secondStep({ state: 'sending', startedAt: null, job: null }),
+          ],
+        );
+
+        expect(stopped()[0].message).toBe(
+          'Slot move off 10.0.0.1:6379 failed after moving 0 of 22 slots: 10 to 10.0.0.2:6379 still running, 12 to 10.0.0.3:6379 may have been sent. The connection was removed while this action was open.',
+        );
+        expect(stopped()[0].moves.map((move: { state: string }) => move.state)).toEqual([
+          'running',
+          'sending',
+        ]);
+      });
+
+      it('sends nothing without steps, for an open or verified action, or for a rollback', async () => {
+        await service.placementActionOutcome(action({ state: 'failed' }));
+        for (const state of ['running', 'verifying', 'succeeded'] as const) {
+          await service.placementActionOutcome(action({ state }), undefined, [stepOf({})]);
+        }
+        await service.placementActionOutcome(
+          action({ kind: 'rollback', rollbackOf: 'action-0', state: 'failed' }),
+          undefined,
+          [stepOf({ state: 'failed' })],
+        );
+
+        expect(stopped()).toEqual([]);
+      });
+
+      it('sends nothing when every step finished, as when the connection is removed during verification', async () => {
+        await service.placementActionOutcome(
+          action({
+            state: 'failed',
+            message: 'The connection was removed while this action was open.',
+          }),
+          undefined,
+          [stepOf({}), secondStep({})],
+        );
+
+        expect(stopped()).toEqual([]);
+      });
+
+      it('leaves a guard abort to placement.action.rolled_back', async () => {
+        await service.placementActionOutcome(
+          action({
+            state: 'aborted',
+            message: 'The PING of 10.0.0.2:6379 is over 50 ms.',
+            gateDecisions: [
+              {
+                at: 1,
+                stepIndex: 1,
+                result: { allowed: false, blockers: [], warnings: [] },
+                tripped: true,
+              },
+            ],
+          }),
+          undefined,
+          [stepOf({}), secondStep({ state: 'cancelled' })],
+        );
+
+        expect(stopped()).toEqual([]);
+        expect(webhookEventsProService.dispatchPlacementActionRolledBack).toHaveBeenCalledWith(
+          expect.objectContaining({ actionId: 'action-1', trigger: 'guard' }),
+        );
+      });
+
+      it('names the hot shard when the connection was removed before the action ended', async () => {
+        connectionGone();
+
+        await service.placementActionOutcome(
+          action({ state: 'failed', message: 'The connection was removed while this action was open.' }),
+          undefined,
+          [stepOf({ state: 'running', job: { state: 'running', jobName: 'job-1' } })],
+        );
+
+        expect(stopped()).toHaveLength(1);
+        expect(stopped()[0]).toMatchObject({
+          actionId: 'action-1',
+          state: 'failed',
+          instance: { host: '10.0.0.1', port: 6379 },
+          connectionId: 'conn-1',
+        });
+      });
+
+      it('sends nothing when the connection is gone and the plan names no source address', async () => {
+        connectionGone();
+
+        await service.placementActionOutcome(
+          action({
+            state: 'failed',
+            plan: { sourceShardId: 'a0000000', moves: [], projection: [] } as never,
+          }),
+          undefined,
+          [stepOf({ state: 'failed' })],
+        );
+
+        expect(stopped()).toEqual([]);
       });
     });
 

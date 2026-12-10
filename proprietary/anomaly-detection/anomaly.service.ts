@@ -44,6 +44,7 @@ import {
   type PlacementAction,
   type PlacementActionCompletedData,
   type PlacementActionRolledBackData,
+  type PlacementActionStoppedData,
   type PlacementStep,
   type PlacementVerdict,
   type ServedClusterNodeRef,
@@ -194,6 +195,7 @@ import type {
   SlotMovePrepared,
   SlotMoveRead,
 } from '../placement/placement-runner';
+import { PLACEMENT_CANCELLED } from '../placement/placement-runner';
 import { isManagedProviderBuild } from '@app/monitor/provider-detector';
 import {
   BACKLOG_COVERAGE_CRITICAL_SEC,
@@ -338,6 +340,7 @@ import {
   type TopologyDisagreement,
   type TrackedDisagreement,
   confirmedDisagreements,
+  countSlots,
   groupDivergences,
   isKnownMember,
   migrationTouchesSlots,
@@ -13427,13 +13430,18 @@ export class AnomalyService
     return event.id;
   }
 
-  async placementActionOutcome(action: PlacementAction, rollback?: PlacementAction): Promise<void> {
+  async placementActionOutcome(
+    action: PlacementAction,
+    rollback?: PlacementAction,
+    stoppedSteps?: readonly PlacementStep[],
+  ): Promise<void> {
     const warning = await this.placementOutcomeEvent(action);
     if (warning !== null) await this.resolveAnomalyOutcome(warning);
     this.placementOutcomeWebhook(
       this.clusterIdentity?.eventConnectionOf(action.connectionId) ?? action.connectionId,
       action,
       rollback,
+      stoppedSteps,
     );
   }
 
@@ -13461,14 +13469,22 @@ export class AnomalyService
     for (const id of ids) await this.resolveAnomalyOutcome(id);
   }
 
+  // Decides the one webhook a terminal action sends: completed for a verified move,
+  // rolled_back for a rollback or a guard abort, stopped for a started move that
+  // ended failed, aborted by an admin or expired before every step finished.
   private placementOutcomeWebhook(
     connectionId: string,
     action: PlacementAction,
     rollback?: PlacementAction,
+    stoppedSteps?: readonly PlacementStep[],
   ): void {
     const completed = placementCompletedOf(action);
     const rolledBack = completed ? null : placementRolledBackOf(action);
-    if (!completed && !rolledBack) return;
+    if (!completed && !rolledBack) {
+      const stopped = placementStoppedOf(action, stoppedSteps);
+      if (stopped) this.placementStoppedWebhook(connectionId, action, stopped);
+      return;
+    }
     const base = this.buildConnectionContext(connectionId);
     if (!base) return;
     const ctx = this.clusterEventContext(base);
@@ -13513,6 +13529,44 @@ export class AnomalyService
       })
       .catch((err) => {
         this.logger.error('Failed to dispatch placement.action.rolled_back webhook', err);
+      });
+  }
+
+  private placementStoppedWebhook(
+    connectionId: string,
+    action: PlacementAction,
+    stopped: Omit<PlacementActionStoppedData, 'timestamp' | 'instance' | 'connectionId' | 'node'>,
+  ): void {
+    const { sourceAddr } = placementMovesOf(action);
+    // The registry drops a removed connection before the runner ends its open
+    // actions, so then name the hot shard, which the plan stored at its start.
+    const base = this.buildConnectionContext(connectionId);
+    const fromSource = sourceAddr ? splitHostPort(sourceAddr) : null;
+    const where = base
+      ? this.clusterEventContext(base)
+      : fromSource
+        ? { ...fromSource, connectionId }
+        : null;
+    if (!where) {
+      this.logger.warn(
+        `Could not send placement.action.stopped for ${action.id}: the connection is gone and the plan names no source address`,
+      );
+      return;
+    }
+    this.webhookEventsProService
+      ?.dispatchPlacementActionStopped({
+        ...stopped,
+        timestamp: action.endedAt ?? Date.now(),
+        instance: { host: where.host, port: where.port },
+        connectionId: where.connectionId,
+        // Resolved now, not at the start, so `collected` describes the cluster as it is.
+        ...this.servedNodeOf(where.connectionId, {
+          nodeId: action.sourceShardId,
+          ...(sourceAddr ? { address: sourceAddr } : {}),
+        }),
+      })
+      .catch((err) => {
+        this.logger.error('Failed to dispatch placement.action.stopped webhook', err);
       });
   }
 
@@ -16669,6 +16723,67 @@ function placementRolledBackOf(
     return { actionId: action.id, rollbackActionId: null, state, trigger: 'guard', worse: [] };
   }
   return null;
+}
+
+const STOPPED_VERB = { failed: 'failed', aborted: 'was cancelled', expired: 'expired' } as const;
+
+// A step's end, as the stopped message says it. A step still running when its
+// action ended (the connection was removed) may yet move its slots; one still in
+// sending may or may not have reached the server.
+function stoppedOutcomeOf(step: PlacementStep): string {
+  if (step.state === 'done') return 'moved';
+  if (step.state === 'failed') return 'failed';
+  if (step.state === 'running') return 'still running';
+  if (step.state === 'sending') return 'may have been sent';
+  return step.startedAt !== null ? 'cancelled' : 'not sent';
+}
+
+function placementStoppedOf(
+  action: PlacementAction,
+  stoppedSteps: readonly PlacementStep[] | undefined,
+): Omit<PlacementActionStoppedData, 'timestamp' | 'instance' | 'connectionId' | 'node'> | null {
+  if (!stoppedSteps || stoppedSteps.length === 0 || action.kind === 'rollback') return null;
+  if (action.state !== 'failed' && action.state !== 'aborted' && action.state !== 'expired') {
+    return null;
+  }
+  // Every step finished: the move did not stop partway, it ended during
+  // verification (for example when its connection was removed).
+  if (stoppedSteps.every((step) => step.state === 'done')) return null;
+  const state = action.state;
+  const { sourceAddr } = placementMovesOf(action);
+  const ordered = [...stoppedSteps].sort((a, b) => a.index - b.index);
+  const moves = ordered.map((step) => ({
+    targetShardId: step.targetShardId,
+    targetAddr: step.targetAddr,
+    slots: countSlots(step.ranges),
+    state: step.state,
+    ...(step.job?.message ? { message: step.job.message } : {}),
+  }));
+  const slots = moves.reduce((total, move) => total + move.slots, 0);
+  const slotsMoved = moves
+    .filter((move) => move.state === 'done')
+    .reduce((total, move) => total + move.slots, 0);
+  const stepsText = ordered
+    .map((step, index) => `${moves[index].slots} to ${step.targetAddr} ${stoppedOutcomeOf(step)}`)
+    .join(', ');
+  const reason =
+    action.message && action.message !== PLACEMENT_CANCELLED ? ` ${action.message}` : '';
+  return {
+    actionId: action.id,
+    kind: action.kind,
+    mode: action.modeAtCreation,
+    approvedBy: action.approvedBy?.source ?? null,
+    state,
+    reason: action.message,
+    sourceShardId: action.sourceShardId,
+    moves,
+    slots,
+    slotsMoved,
+    message:
+      `Slot move off ${sourceAddr ?? action.sourceShardId} ${STOPPED_VERB[state]} after moving ` +
+      `${slotsMoved} of ${slots} slots: ${stepsText}.${reason}`,
+    startedAt: action.startedAt,
+  };
 }
 
 function placementMovesOf(action: PlacementAction): {

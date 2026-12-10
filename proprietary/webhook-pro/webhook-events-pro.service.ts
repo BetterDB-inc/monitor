@@ -18,6 +18,7 @@ import {
   type PlacementActionProposedData,
   type PlacementActionCompletedData,
   type PlacementActionRolledBackData,
+  type PlacementActionStoppedData,
   type PlacementModeChangedData,
   type ScalingReadinessLowData,
   type ScaleRecommendationClearedWebhookData,
@@ -633,6 +634,20 @@ export class WebhookEventsProService implements OnModuleInit, IWebhookEventsProS
     await this.webhookDispatcher.dispatchEvent(
       WebhookEventType.PLACEMENT_ACTION_ROLLED_BACK,
       { ...payload, metricType: 'placement_rollback', value: data.slots },
+      connectionId,
+    );
+  }
+
+  async dispatchPlacementActionStopped(data: PlacementActionStoppedData): Promise<void> {
+    if (!this.isEnabled()) {
+      this.logger.debug('Placement action event skipped - requires PRO license');
+      return;
+    }
+
+    const { connectionId, ...payload } = data;
+    await this.webhookDispatcher.dispatchEvent(
+      WebhookEventType.PLACEMENT_ACTION_STOPPED,
+      { ...payload, metricType: 'placement_action', value: data.slotsMoved },
       connectionId,
     );
   }
