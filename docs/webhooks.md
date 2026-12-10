@@ -1436,7 +1436,7 @@ A window has:
 
 Semantics:
 
-- **Conditions that outlive the window still page.** When an opening event (`instance.down`, `writes.rejected`, `failover.started`) was silenced and its recovery (`instance.up`, `writes.recovered`, `failover.completed`) has not arrived by the time the window ends, the opener is sent then, with `data.replayedAfterMaintenance: true` and `data.maintenanceWindow: { id, name, endedAt }`. If the recovery happened inside the window, nothing is sent. This list is kept in memory, so a held-back opener is lost if BetterDB restarts before the window ends.
+- **Conditions that outlive the window still page.** When an opening event (`instance.down`, `writes.rejected`, `failover.started`) was silenced and its recovery (`instance.up`, `writes.recovered`, `failover.completed`) has not arrived by the time the window ends, the opener is sent then, with `data.replayedAfterMaintenance: true` and `data.maintenanceWindow: { id, name, endedAt }`. If the recovery happened inside the window, nothing is sent.
 - **Incidents opened before the window can still close.** A recovery event whose opener was sent before the window started (for example `instance.up` after an `instance.down` that already paged) is always sent, so the PagerDuty incident or chat thread it belongs to is resolved. A recovery whose opener was itself silenced is silenced too. This holds even when the opener is re-sent inside the window (for example an escalated `writes.rejected`). An opener counts as sent once at least one webhook accepted it.
 - **Threshold alerts re-evaluate after the window.** For `memory.critical`, `connection.critical` and the other threshold events, no fired state is recorded while the window is active (recoveries are still processed), so a breach that is still there when the window ends alerts on the next poll.
 - **Fail open.** Windows are cached in memory and reloaded every 30 seconds (so a window created on another replica applies within 30 seconds). If windows cannot be loaded at startup, nothing is suppressed. If a later reload fails, the last loaded copy stays in effect until the next successful reload (every 30 seconds) or until each window's own end, so a window ended on another replica may keep silencing alerts on this one until then.
@@ -1444,6 +1444,10 @@ Semantics:
 - Webhook alerts only. OTLP event export and the Prometheus endpoint are unaffected, so dashboards still show what happened during the window.
 - Creating, changing, ending and deleting windows are admin actions (read-only members cannot pause alerts) and appear in the workspace activity log as `maintenance_window.create`, `.update`, `.end` and `.delete`.
 - Windows that ended before the retention cutoff are pruned with the rest of the monitoring history.
+- **Restarts.** After a restart BetterDB rebuilds which alerts are open from the delivery log, so held-back alerts are still replayed and recoveries of alerts paged before the window are still sent. This relies on delivery history, so it holds as long as the relevant deliveries are within your retention period. Until the window list loads after a restart, held-back alerts are kept, not replayed.
+- **Delivery log.** Each silenced alert leaves a `suppressed` delivery naming the window. `GET /webhooks/:id/deliveries?status=suppressed` lists only those. If the row can't be written, the event is retried through the storage buffer like any other delivery (see [Storage Failures Before Delivery](#storage-failures-before-delivery)).
+- **Webhook health.** Suppressed deliveries don't count toward webhook health, so a long window never auto-disables a webhook.
+- **Limits.** At most 100 scheduled or active windows. This is a soft limit: two creates racing at the limit can both succeed.
 
 In the UI, open **Webhooks → Maintenance windows → Schedule maintenance**, pick this connection or all connections, a start (now or later), a duration, and optionally the events to silence. Active windows show a banner with **End now**.
 
@@ -1589,7 +1593,7 @@ Sends a test payload to verify connectivity. Uses the first subscribed event typ
 ### Get Webhook Deliveries
 
 ```bash
-GET /api/webhooks/{id}/deliveries?limit=50&offset=0
+GET /api/webhooks/{id}/deliveries?limit=50&offset=0&status=suppressed   # status is optional
 ```
 
 **Response:**

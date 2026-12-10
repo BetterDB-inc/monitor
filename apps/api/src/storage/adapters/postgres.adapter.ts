@@ -195,6 +195,7 @@ import {
   Webhook,
   WebhookDelivery,
   WebhookEventType,
+  DeliveryStatus,
   StoredCaptureSession,
   CaptureSessionQueryOptions,
   StoredCaptureChunk,
@@ -4391,9 +4392,10 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     webhookId: string,
     limit: number = 50,
     offset: number = 0,
+    status?: DeliveryStatus,
   ): Promise<WebhookDelivery[]> {
     if (!this.pool) throw new Error('Database not initialized');
-    return this.webhookRepo.getDeliveriesByWebhook(webhookId, limit, offset);
+    return this.webhookRepo.getDeliveriesByWebhook(webhookId, limit, offset, status);
   }
 
   async updateDelivery(
@@ -4412,9 +4414,9 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     return this.webhookRepo.getRetriableDeliveries(limit, connectionId);
   }
 
-  async getDeliveriesForEventsSince(events: WebhookEventType[], since: number): Promise<WebhookDelivery[]> {
+  async getLatestLifecycleDeliveries(events: WebhookEventType[]): Promise<WebhookDelivery[]> {
     if (!this.pool) throw new Error('Database not initialized');
-    return this.webhookRepo.getDeliveriesForEventsSince(events, since);
+    return this.webhookRepo.getLatestLifecycleDeliveries(events);
   }
 
   async pruneOldDeliveries(cutoffTimestamp: number, connectionId?: string): Promise<number> {

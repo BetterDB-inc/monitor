@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import { createServer, type Server } from 'http';
 import type { AddressInfo } from 'net';
 import { ConfigService } from '@nestjs/config';
@@ -107,6 +108,29 @@ describe('WebhookDispatcherService with maintenance windows', () => {
       connectionId: 'conn-1',
     });
     expect(delivery.completedAt).toBe(now);
+  });
+
+  it('retries a suppressed row through the storage buffer when its write fails', async () => {
+    const window = await openWindow();
+    const evaluate = jest.spyOn(maintenance, 'evaluate');
+    jest.spyOn(storage, 'createDelivery').mockRejectedValueOnce(new Error('storage down'));
+    jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+
+    await expect(
+      dispatcher.dispatchEvent(WebhookEventType.INSTANCE_DOWN, { message: 'down' }, 'conn-1'),
+    ).resolves.toBe(true);
+    expect(await deliveries()).toHaveLength(0);
+
+    await (dispatcher as unknown as { flushStorageRetryBuffer(): Promise<void> }).flushStorageRetryBuffer();
+
+    expect(evaluate).toHaveBeenCalledTimes(1);
+    expect(received).toHaveLength(0);
+    const rows = await deliveries();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      status: DeliveryStatus.SUPPRESSED,
+      responseBody: `Suppressed by maintenance window "Upgrade" (${window.id})`,
+    });
   });
 
   it('only silences the events and connection the window lists', async () => {

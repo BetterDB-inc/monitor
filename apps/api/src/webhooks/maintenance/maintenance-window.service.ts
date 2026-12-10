@@ -40,6 +40,13 @@ export const MAINTENANCE_REPLAY_INTERVAL_MS = 15_000;
 /** A window may start this far in the past (clock skew between the browser and the server). */
 const START_SKEW_MS = 5 * 60_000;
 
+/** Delivery statuses that mean at least one receiver took (or is still taking) the alert. */
+const ACCEPTED_STATUSES: ReadonlySet<DeliveryStatus> = new Set([
+  DeliveryStatus.SUCCESS,
+  DeliveryStatus.RETRYING,
+  DeliveryStatus.PENDING,
+]);
+
 /** Ended windows returned by list() when no state filter is given. */
 const RECENT_ENDED_LIMIT = 20;
 
@@ -94,7 +101,7 @@ export class MaintenanceWindowService implements OnModuleInit, OnModuleDestroy {
 
   async onModuleInit(): Promise<void> {
     await this.refresh();
-    await this.rebuildLifecycleState(Date.now());
+    await this.rebuildLifecycleState();
     this.refreshTimer = setInterval(() => void this.refresh(), MAINTENANCE_REFRESH_INTERVAL_MS);
     this.refreshTimer.unref?.();
     this.replayTimer = setInterval(() => void this.replayEnded(), MAINTENANCE_REPLAY_INTERVAL_MS);
@@ -207,6 +214,11 @@ export class MaintenanceWindowService implements OnModuleInit, OnModuleDestroy {
   /** Send silenced openers whose window has ended and that no other window still covers. */
   async replayEnded(now: number = Date.now()): Promise<number> {
     if (this.replayHandler === null || this.pendingOpens.size === 0) return 0;
+    // Until the window list has loaded we can't tell whether a restored
+    // opener's window is still active (windowFromDelivery falls back to a
+    // synthetic, already-ended window). Holding is safe: nothing new is
+    // suppressed while unloaded (fail-open), and the next refresh unblocks it.
+    if (!this.loaded) return 0;
     let replayed = 0;
     for (const [key, pending] of [...this.pendingOpens]) {
       const current = this.windows.find((window) => window.id === pending.window.id) ?? pending.window;
@@ -368,38 +380,70 @@ export class MaintenanceWindowService implements OnModuleInit, OnModuleDestroy {
 
   /**
    * Restore pendingOpens / deliveredOpens from stored deliveries after a
-   * restart. The last lifecycle event per (opener, connection) wins. On
-   * failure resolvers are not suppressed until the next restart.
+   * restart. Storage returns only the newest row per (connection, event,
+   * status class), so there is no time bound and no truncation. Per opener:
+   * - delivered when its newest accepted send is newer than its newest resolver;
+   * - pending (held for replay) when its newest suppressed row is newer than
+   *   its newest resolver.
+   * Both can hold at once (paged before the window, escalated re-send
+   * suppressed inside it): the live path keeps the delivered mark then, and so
+   * does this. Bounded only by delivery retention. On failure resolvers are
+   * never suppressed until the next restart.
    */
-  private async rebuildLifecycleState(now: number): Promise<void> {
+  private async rebuildLifecycleState(): Promise<void> {
     const events = [
       ...(Object.keys(WEBHOOK_RESOLVING_EVENT) as WebhookEventType[]),
-      ...Object.values(WEBHOOK_RESOLVING_EVENT),
-    ] as WebhookEventType[];
-    const since = now - MAX_MAINTENANCE_WINDOW_MS - 60 * 60 * 1000;
+      ...(Object.values(WEBHOOK_RESOLVING_EVENT) as WebhookEventType[]),
+    ];
+    interface Latest {
+      accepted?: WebhookDelivery;
+      suppressed?: WebhookDelivery;
+      resolvedAt: number;
+    }
     try {
-      const deliveries = await this.storage.getDeliveriesForEventsSince(events, since);
-      for (const d of deliveries) {
+      const rows = await this.storage.getLatestLifecycleDeliveries(events);
+      const byKey = new Map<string, Latest>();
+      const entry = (key: string): Latest => {
+        let held = byKey.get(key);
+        if (held === undefined) {
+          held = { resolvedAt: Number.NEGATIVE_INFINITY };
+          byKey.set(key, held);
+        }
+        return held;
+      };
+
+      for (const d of rows) {
         const closedOpener = openingEventFor(d.eventType);
         if (closedOpener !== undefined) {
-          const key = pendingKey(closedOpener, d.connectionId);
-          this.deliveredOpens.delete(key);
-          this.pendingOpens.delete(key);
+          const held = entry(pendingKey(closedOpener, d.connectionId));
+          held.resolvedAt = Math.max(held.resolvedAt, d.createdAt);
           continue;
         }
         if (resolvingEventFor(d.eventType) === undefined) continue;
-        const key = pendingKey(d.eventType, d.connectionId);
+        const held = entry(pendingKey(d.eventType, d.connectionId));
         if (d.status === DeliveryStatus.SUPPRESSED) {
-          this.deliveredOpens.delete(key);
-          this.pendingOpens.set(key, {
-            event: d.eventType,
-            data: d.payload.data ?? {},
-            connectionId: d.connectionId,
-            window: this.windowFromDelivery(d),
-          });
-        } else if (d.status !== DeliveryStatus.DEAD_LETTER && d.status !== DeliveryStatus.FAILED) {
-          this.pendingOpens.delete(key);
+          if (held.suppressed === undefined || d.createdAt > held.suppressed.createdAt) {
+            held.suppressed = d;
+          }
+        } else if (ACCEPTED_STATUSES.has(d.status)) {
+          if (held.accepted === undefined || d.createdAt > held.accepted.createdAt) {
+            held.accepted = d;
+          }
+        }
+      }
+
+      for (const [key, held] of byKey) {
+        if (held.accepted !== undefined && held.accepted.createdAt > held.resolvedAt) {
           this.deliveredOpens.add(key);
+        }
+        const suppressed = held.suppressed;
+        if (suppressed !== undefined && suppressed.createdAt > held.resolvedAt) {
+          this.pendingOpens.set(key, {
+            event: suppressed.eventType,
+            data: suppressed.payload.data ?? {},
+            connectionId: suppressed.connectionId,
+            window: this.windowFromDelivery(suppressed),
+          });
         }
       }
     } catch (error) {
@@ -412,8 +456,8 @@ export class MaintenanceWindowService implements OnModuleInit, OnModuleDestroy {
 
   /**
    * The window named in a SUPPRESSED delivery's responseBody, from the loaded
-   * copy. A window that no longer exists is treated as ended at the delivery's
-   * time so the opener is replayed.
+   * copy. A window that no longer exists once the list has loaded is treated
+   * as ended at the delivery's time so the opener is replayed.
    */
   private windowFromDelivery(delivery: WebhookDelivery): MaintenanceWindow {
     const id = /\(([^()]+)\)$/.exec(delivery.responseBody ?? '')?.[1] ?? '';

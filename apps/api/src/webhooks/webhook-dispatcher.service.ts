@@ -387,10 +387,11 @@ export class WebhookDispatcherService implements OnModuleDestroy {
       this.logger.log(
         `Suppressed ${eventType} for ${targets.length} webhook(s): maintenance window "${suppressedBy.name}" (${suppressedBy.id})`,
       );
-      await Promise.allSettled(
+      const recorded = await Promise.all(
         targets.map((webhook) => this.recordSuppressedDelivery(webhook, event, suppressedBy)),
       );
-      return { storageUnavailable: false, terminalFailure: false };
+      // Only the webhooks whose row failed stay pending; the buffer retries just those.
+      return { storageUnavailable: recorded.includes(false), terminalFailure: false };
     }
 
     this.logger.log(
@@ -464,19 +465,23 @@ export class WebhookDispatcherService implements OnModuleDestroy {
   }
 
   /**
-   * Leave a SUPPRESSED row in the delivery log instead of sending, so the
-   * log answers "why was nobody paged?". Best effort: the alert is not sent
-   * either way, so a storage failure here is only logged.
+   * Leave a SUPPRESSED row in the delivery log instead of sending, so the log
+   * answers "why was nobody paged?" and the row can be retried by hand.
+   * Returns false when storage failed: the webhook stays in pendingWebhookIds
+   * and the event goes through the storage retry buffer, with the same
+   * maintenance decision. Never throws.
    */
   private async recordSuppressedDelivery(
     webhook: Webhook,
     event: PendingEvent,
     window: MaintenanceWindow,
-  ): Promise<void> {
-    event.pendingWebhookIds?.delete(webhook.id);
-    if (!webhook.enabled) return;
-    const payload = this.getOrCreatePayload(webhook.id, event);
+  ): Promise<boolean> {
+    if (!webhook.enabled) {
+      event.pendingWebhookIds?.delete(webhook.id);
+      return true;
+    }
     try {
+      const payload = this.getOrCreatePayload(webhook.id, event);
       await this.storageClient.createDelivery({
         webhookId: webhook.id,
         eventType: event.eventType,
@@ -487,10 +492,13 @@ export class WebhookDispatcherService implements OnModuleDestroy {
         completedAt: Date.now(),
         connectionId: event.connectionId,
       });
+      event.pendingWebhookIds?.delete(webhook.id);
+      return true;
     } catch (error) {
-      this.logger.error(
-        `Failed to record suppressed ${event.eventType} delivery for webhook ${webhook.id} (connection ${event.connectionId ?? 'none'}, window ${window.id}): ${error instanceof Error ? error.message : String(error)}`,
+      this.logger.warn(
+        `Failed to record suppressed ${event.eventType} delivery for webhook ${webhook.id} (connection ${event.connectionId ?? 'none'}, window ${window.id}); will retry: ${error instanceof Error ? error.message : String(error)}`,
       );
+      return false;
     }
   }
 

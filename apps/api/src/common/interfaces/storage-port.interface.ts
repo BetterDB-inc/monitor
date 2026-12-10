@@ -38,6 +38,7 @@ export type {
   OtelTraceQueryOptions,
 } from '@betterdb/shared';
 import type {
+  DeliveryStatus,
   ClusterLoadTotal,
   ClusterNodeLoadSample,
   ScaleEvaluation,
@@ -897,6 +898,7 @@ export interface StoragePort {
     webhookId: string,
     limit?: number,
     offset?: number,
+    status?: DeliveryStatus,
   ): Promise<WebhookDelivery[]>;
   updateDelivery(
     id: string,
@@ -904,8 +906,13 @@ export interface StoragePort {
   ): Promise<boolean>;
   getRetriableDeliveries(limit?: number, connectionId?: string): Promise<WebhookDelivery[]>;
   pruneOldDeliveries(cutoffTimestamp: number, connectionId?: string): Promise<number>;
-  /** Deliveries for the given events created at or after `since` (epoch ms), oldest first. */
-  getDeliveriesForEventsSince(events: WebhookEventType[], since: number): Promise<WebhookDelivery[]>;
+  /**
+   * For maintenance-window lifecycle rebuild: the newest delivery per
+   * (connection_id, event_type, status class) for the given events, where the
+   * class is 'suppressed', 'accepted' (success | retrying | pending) or 'other'.
+   * No time bound and no row cap: the result is at most connections × events × 3.
+   */
+  getLatestLifecycleDeliveries(events: WebhookEventType[]): Promise<WebhookDelivery[]>;
 
   // Bulk-Delete Audit Methods - one row per execute run
   saveBulkDeleteAudit(record: StoredBulkDeleteAudit): Promise<string>;

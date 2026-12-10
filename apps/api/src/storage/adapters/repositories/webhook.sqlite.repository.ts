@@ -5,6 +5,7 @@ import {
   Webhook,
   WebhookDelivery,
   WebhookEventType,
+  DeliveryStatus,
 } from '../../../common/interfaces/storage-port.interface';
 import { WebhookPayloadFormat } from '@betterdb/shared';
 import { RowMappers } from '../base-sql.adapter';
@@ -248,12 +249,16 @@ export class WebhookSqliteRepository {
     webhookId: string,
     limit: number = 50,
     offset: number = 0,
+    status?: DeliveryStatus,
   ): Promise<WebhookDelivery[]> {
+    const statusClause = status !== undefined ? ' AND status = ?' : '';
+    const args: unknown[] =
+      status !== undefined ? [webhookId, status, limit, offset] : [webhookId, limit, offset];
     const rows = this.db
       .prepare(
-        'SELECT * FROM webhook_deliveries WHERE webhook_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?',
+        `SELECT * FROM webhook_deliveries WHERE webhook_id = ?${statusClause} ORDER BY created_at DESC LIMIT ? OFFSET ?`,
       )
-      .all(webhookId, limit, offset) as unknown[];
+      .all(...args) as unknown[];
 
     return rows.map((row) => this.mappers.mapDeliveryRow(row));
   }
@@ -336,20 +341,26 @@ export class WebhookSqliteRepository {
     return rows.map((row) => this.mappers.mapDeliveryRow(row));
   }
 
-  async getDeliveriesForEventsSince(
-    events: WebhookEventType[],
-    since: number,
-  ): Promise<WebhookDelivery[]> {
+  async getLatestLifecycleDeliveries(events: WebhookEventType[]): Promise<WebhookDelivery[]> {
     if (events.length === 0) return [];
     const placeholders = events.map(() => '?').join(', ');
     const rows = this.db
       .prepare(
-        `SELECT * FROM webhook_deliveries
-         WHERE event_type IN (${placeholders}) AND created_at >= ?
-         ORDER BY created_at ASC
-         LIMIT 10000`,
+        `SELECT * FROM (
+           SELECT d.*, ROW_NUMBER() OVER (
+             PARTITION BY d.connection_id, d.event_type,
+               CASE
+                 WHEN d.status = 'suppressed' THEN 1
+                 WHEN d.status IN ('success', 'retrying', 'pending') THEN 2
+                 ELSE 3
+               END
+             ORDER BY d.created_at DESC, d.id DESC
+           ) AS lifecycle_rank
+           FROM webhook_deliveries d
+           WHERE d.event_type IN (${placeholders})
+         ) WHERE lifecycle_rank = 1`,
       )
-      .all(...events, since) as unknown[];
+      .all(...events) as unknown[];
     return rows.map((row) => this.mappers.mapDeliveryRow(row));
   }
 

@@ -45,7 +45,7 @@ function describeQuery(
   open: () => Promise<StoragePort>,
   describeFn: jest.Describe = describe,
 ): void {
-  describeFn(`getDeliveriesForEventsSince (${name})`, () => {
+  describeFn(`getLatestLifecycleDeliveries and status filter (${name})`, () => {
     let storage: StoragePort;
     let webhookId: string;
 
@@ -77,27 +77,84 @@ function describeQuery(
         connectionId,
       });
 
-    it('returns only the requested events at or after `since`, oldest first', async () => {
-      const before = Date.now() - 1000;
+    it('returns the newest row per connection, event and status class', async () => {
+      await record(WebhookEventType.INSTANCE_DOWN, DeliveryStatus.SUCCESS, 'conn-1');
+      await pause();
+      await record(WebhookEventType.INSTANCE_DOWN, DeliveryStatus.SUCCESS, 'conn-1');
+      await pause();
       await record(WebhookEventType.INSTANCE_DOWN, DeliveryStatus.SUPPRESSED, 'conn-1');
       await pause();
-      await record(WebhookEventType.MEMORY_CRITICAL, DeliveryStatus.SUCCESS, 'conn-1');
+      await record(WebhookEventType.INSTANCE_DOWN, DeliveryStatus.FAILED, 'conn-1');
       await pause();
-      await record(WebhookEventType.INSTANCE_UP, DeliveryStatus.SUCCESS, 'conn-1');
+      await record(WebhookEventType.INSTANCE_DOWN, DeliveryStatus.SUCCESS, 'conn-2');
+      await record(WebhookEventType.MEMORY_CRITICAL, DeliveryStatus.SUCCESS, 'conn-1');
 
-      const found = await storage.getDeliveriesForEventsSince(
-        [WebhookEventType.INSTANCE_DOWN, WebhookEventType.INSTANCE_UP],
-        before,
-      );
-      expect(found.map((d) => [d.eventType, d.status, d.connectionId])).toEqual([
-        [WebhookEventType.INSTANCE_DOWN, DeliveryStatus.SUPPRESSED, 'conn-1'],
-        [WebhookEventType.INSTANCE_UP, DeliveryStatus.SUCCESS, 'conn-1'],
+      const rows = await storage.getLatestLifecycleDeliveries([
+        WebhookEventType.INSTANCE_DOWN,
+        WebhookEventType.INSTANCE_UP,
       ]);
-      expect(found[0].payload.data).toEqual({ n: 1 });
-      expect(found[0].createdAt).toBeLessThanOrEqual(found[1].createdAt);
+      expect(rows.map((d) => `${d.connectionId}|${d.eventType}|${d.status}`).sort()).toEqual([
+        'conn-1|instance.down|failed',
+        'conn-1|instance.down|success',
+        'conn-1|instance.down|suppressed',
+        'conn-2|instance.down|success',
+      ]);
+      expect(rows[0].payload.data).toEqual({ n: 1 });
 
-      expect(await storage.getDeliveriesForEventsSince([WebhookEventType.INSTANCE_DOWN], Date.now() + 60_000)).toEqual([]);
-      expect(await storage.getDeliveriesForEventsSince([], before)).toEqual([]);
+      const accepted = rows.filter(
+        (d) => d.connectionId === 'conn-1' && d.status === DeliveryStatus.SUCCESS,
+      );
+      expect(accepted).toHaveLength(1);
+      const newestSuccess = (await storage.getDeliveriesByWebhook(webhookId, 100))
+        .filter(
+          (d) =>
+            d.connectionId === 'conn-1' &&
+            d.eventType === WebhookEventType.INSTANCE_DOWN &&
+            d.status === DeliveryStatus.SUCCESS,
+        )
+        .sort((x, y) => y.createdAt - x.createdAt)[0];
+      expect(accepted[0].id).toBe(newestSuccess.id);
+    });
+
+    it('treats pending and retrying as the accepted class', async () => {
+      await record(WebhookEventType.INSTANCE_DOWN, DeliveryStatus.RETRYING, 'conn-1');
+      await pause();
+      await record(WebhookEventType.INSTANCE_DOWN, DeliveryStatus.PENDING, 'conn-1');
+      const rows = await storage.getLatestLifecycleDeliveries([WebhookEventType.INSTANCE_DOWN]);
+      expect(rows.map((d) => d.status)).toEqual([DeliveryStatus.PENDING]);
+    });
+
+    it('is not capped: old rows are still found behind many newer ones', async () => {
+      await record(WebhookEventType.INSTANCE_DOWN, DeliveryStatus.SUCCESS, 'conn-old');
+      for (let i = 0; i < 50; i++) {
+        await record(WebhookEventType.INSTANCE_UP, DeliveryStatus.SUCCESS, `conn-${i}`);
+      }
+      const rows = await storage.getLatestLifecycleDeliveries([
+        WebhookEventType.INSTANCE_DOWN,
+        WebhookEventType.INSTANCE_UP,
+      ]);
+      expect(rows).toHaveLength(51);
+      expect(rows.some((d) => d.connectionId === 'conn-old')).toBe(true);
+    });
+
+    it('returns nothing for an empty event list', async () => {
+      await record(WebhookEventType.INSTANCE_DOWN, DeliveryStatus.SUCCESS, 'conn-1');
+      expect(await storage.getLatestLifecycleDeliveries([])).toEqual([]);
+    });
+
+    it('filters deliveries by status before paging', async () => {
+      await record(WebhookEventType.INSTANCE_DOWN, DeliveryStatus.SUCCESS, 'conn-1');
+      await pause();
+      await record(WebhookEventType.INSTANCE_DOWN, DeliveryStatus.SUPPRESSED, 'conn-1');
+      await pause();
+      await record(WebhookEventType.INSTANCE_DOWN, DeliveryStatus.SUPPRESSED, 'conn-1');
+      const page = await storage.getDeliveriesByWebhook(webhookId, 1, 0, DeliveryStatus.SUPPRESSED);
+      expect(page).toHaveLength(1);
+      expect(page[0].status).toBe(DeliveryStatus.SUPPRESSED);
+      expect(
+        await storage.getDeliveriesByWebhook(webhookId, 10, 0, DeliveryStatus.SUPPRESSED),
+      ).toHaveLength(2);
+      expect(await storage.getDeliveriesByWebhook(webhookId, 10, 0)).toHaveLength(3);
     });
   });
 }

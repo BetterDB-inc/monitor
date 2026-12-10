@@ -477,6 +477,51 @@ describe('MaintenanceWindowService', () => {
       expect(restarted.evaluate(up, {}, 'conn-1', NOW)).toBeNull();
     });
 
+    it('keeps the delivered mark when an escalated opener was suppressed after it paged', async () => {
+      await record(down, DeliveryStatus.SUCCESS, NOW - 2);
+      const created = await create();
+      await record(down, DeliveryStatus.SUPPRESSED, NOW - 1, suppressedBody(created.id));
+      await restart();
+      expect(restarted.pendingReplayCount()).toBe(1);
+      // the recovery must go out so the incident opened before the window can close
+      expect(restarted.evaluate(up, {}, 'conn-1', NOW)).toBeNull();
+      expect(restarted.pendingReplayCount()).toBe(0);
+    });
+
+    it('sends the resolver of an opener delivered more than 7 days before the restart', async () => {
+      await record(down, DeliveryStatus.SUCCESS, NOW - 8 * 24 * HOUR);
+      await create();
+      await restart();
+      expect(restarted.evaluate(up, {}, 'conn-1', NOW)).toBeNull();
+    });
+
+    it('forgets an opener whose resolver is newer', async () => {
+      await record(down, DeliveryStatus.SUCCESS, NOW - 3);
+      await record(up, DeliveryStatus.SUCCESS, NOW - 2);
+      await create();
+      await restart();
+      expect(restarted.evaluate(up, {}, 'conn-1', NOW)?.id).toBeDefined();
+    });
+
+    it('holds a restored opener while the window list cannot be loaded, then replays after the window ends', async () => {
+      const created = await create();
+      await record(down, DeliveryStatus.SUPPRESSED, NOW, suppressedBody(created.id));
+      const list = jest
+        .spyOn(storage.getMaintenanceWindowRepository(), 'list')
+        .mockRejectedValue(new Error('db down'));
+      jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+      await restart();
+
+      expect(restarted.pendingReplayCount()).toBe(1);
+      expect(await restarted.replayEnded(NOW + 60_000)).toBe(0);
+      expect(replay).not.toHaveBeenCalled();
+
+      list.mockRestore();
+      await restarted.refresh();
+      expect(await restarted.replayEnded(NOW + 60_000)).toBe(0);
+      expect(await restarted.replayEnded(NOW + HOUR)).toBe(1);
+    });
+
     it('replays on the first tick an opener whose window ended during downtime', async () => {
       const created = await create();
       await record(down, DeliveryStatus.SUPPRESSED, NOW, suppressedBody(created.id));
@@ -486,7 +531,7 @@ describe('MaintenanceWindowService', () => {
 
     it('does not suppress resolvers, and warns, when the rebuild query fails', async () => {
       await create();
-      jest.spyOn(storage, 'getDeliveriesForEventsSince').mockRejectedValue(new Error('db down'));
+      jest.spyOn(storage, 'getLatestLifecycleDeliveries').mockRejectedValue(new Error('db down'));
       const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
       await restart();
       expect(restarted.evaluate(up, {}, 'conn-1', NOW)).toBeNull();
