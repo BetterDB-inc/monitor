@@ -1017,6 +1017,127 @@ def test_every_concrete_model_method_is_forwarded():
 
 
 # ---------------------------------------------------------------------------
+# agents >= 0.25: get_default_model_settings / _get_request_settings forwarding
+# ---------------------------------------------------------------------------
+
+
+def test_get_default_model_settings_is_forwarded():
+    sentinel = object()
+
+    class _DefaultsModel(_StreamingFakeModel):
+        def get_default_model_settings(self):
+            return sentinel
+
+    wrapped = CachedModel(_DefaultsModel(events=[]), _make_cache())
+    assert wrapped.get_default_model_settings() is sentinel
+
+
+def test_get_default_model_settings_without_wrapped_impl_returns_none():
+    class _Bare:
+        model = "fake-model"
+
+    assert CachedModel(_Bare(), _make_cache()).get_default_model_settings() is None
+
+
+def test_get_request_settings_is_forwarded_with_all_kwargs():
+    sentinel = object()
+    seen: list[tuple] = []
+
+    class _AdjustingModel(_StreamingFakeModel):
+        def _get_request_settings(self, settings, *, prompt, has_tools, implicit_fields):
+            seen.append((settings, prompt, has_tools, implicit_fields))
+            return sentinel
+
+    settings, prompt = object(), object()
+    wrapped = CachedModel(_AdjustingModel(events=[]), _make_cache())
+    out = wrapped._get_request_settings(
+        settings, prompt=prompt, has_tools=True, implicit_fields={"reasoning"},
+    )
+    assert out is sentinel
+    assert seen == [(settings, prompt, True, {"reasoning"})]
+
+
+def test_get_request_settings_without_wrapped_impl_returns_settings_unchanged():
+    class _Bare:
+        model = "fake-model"
+
+    settings = object()
+    out = CachedModel(_Bare(), _make_cache())._get_request_settings(
+        settings, prompt=None, has_tools=False, implicit_fields={"reasoning"},
+    )
+    assert out is settings  # same no-op as the SDK base implementation
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [True, False])
+async def test_runner_uses_wrapped_model_settings_hooks(streamed):
+    """The real Runner must reach the wrapped model's settings hooks through CachedModel,
+    and the adjusted settings must be what the wrapped model receives on a miss."""
+    from agents.models.interface import Model
+
+    if not hasattr(Model, "_get_request_settings"):
+        pytest.skip("settings hooks were added in openai-agents 0.25")
+
+    from agents import Agent, ModelSettings, RunConfig, Runner
+    from openai.types.shared import Reasoning
+
+    calls: dict[str, int] = {"defaults": 0, "request": 0}
+
+    class _HookedModel(_StreamingFakeModel):
+        def __init__(self) -> None:
+            super().__init__(events=[])
+            self.received: list = []
+
+        def get_retry_advice(self, request):
+            return None
+
+        def get_default_model_settings(self):
+            calls["defaults"] += 1
+            return ModelSettings(temperature=0.123, reasoning=Reasoning(effort="low"))
+
+        def _get_request_settings(self, settings, *, prompt, has_tools, implicit_fields):
+            calls["request"] += 1
+            return settings.resolve(ModelSettings(top_p=0.456))
+
+        async def get_response(self, system_instructions, input, model_settings, *a, **kw):
+            self.received.append(model_settings)
+            raise RuntimeError("stop after recording settings")
+
+        async def stream_response(self, system_instructions, input, model_settings, *a, **kw):
+            self.received.append(model_settings)
+            raise RuntimeError("stop after recording settings")
+            yield  # pragma: no cover - makes this an async generator
+
+    base = _HookedModel()
+
+    class _Provider:
+        def get_model(self, name):
+            return base
+
+    run_config = RunConfig(
+        model_provider=CachedModelProvider(_Provider(), _make_cache()),
+        tracing_disabled=True,
+    )
+    agent = Agent(name="A", model="custom/fake")  # namespaced name -> model defaults hook
+
+    if streamed:
+        run = Runner.run_streamed(agent, "hi", run_config=run_config)
+        with pytest.raises(RuntimeError, match="stop after recording"):
+            async for _ in run.stream_events():
+                pass
+    else:
+        with pytest.raises(RuntimeError, match="stop after recording"):
+            await Runner.run(agent, "hi", run_config=run_config)
+
+    assert calls["defaults"] >= 1, "Runner must reach the wrapped get_default_model_settings"
+    assert calls["request"] >= 1, "Runner must reach the wrapped _get_request_settings"
+    assert base.received, "wrapped model was not called on a miss"
+    settings = base.received[0]
+    assert settings.temperature == 0.123  # from the wrapped defaults hook
+    assert settings.top_p == 0.456  # from the wrapped request-settings hook
+
+
+# ---------------------------------------------------------------------------
 # Fix 3: a streamed hit counts zero requests
 # ---------------------------------------------------------------------------
 
