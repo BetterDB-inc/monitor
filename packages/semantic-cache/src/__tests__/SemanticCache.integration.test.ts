@@ -517,13 +517,16 @@ describe('SemanticCache integration', () => {
     it('entryAnalytics counts never-hit entries as cold when the cutoff is before the epoch', async () => {
       if (skip) return;
       const name = `betterdb_epoch_${Date.now()}`;
+      const logger = { warn: vi.fn() };
       const c = new SemanticCache({
         name,
         client,
         embedFn: fakeEmbed,
         defaultThreshold: 0.5,
+        logger,
         telemetry: { registry: new Registry() },
       });
+      const scanSpy = vi.spyOn(client, 'scan');
       try {
         await c.initialize();
         await c.store('epoch hot prompt', 'h');
@@ -532,13 +535,21 @@ describe('SemanticCache integration', () => {
         expect((await c.check('epoch hot prompt')).hit).toBe(true);
         await c._drainUsageWrites();
         await new Promise((r) => setTimeout(r, 800)); // index the usage write
+        scanSpy.mockClear();
         // ~82 years back puts the cutoff before 1970.
         const a = await c.entryAnalytics({ coldAfterDays: 30_000 });
+        // A rejected two-clause query would fall back to SCAN, which returns
+        // the same counts for 2 entries, so assert the fast path really ran.
+        expect(
+          logger.warn.mock.calls.filter(([m]) => String(m).includes('falling back')),
+        ).toEqual([]);
+        expect(scanSpy).not.toHaveBeenCalled();
         expect(a.sampled).toBe(false);
         expect(a.totalEntries).toBe(2);
         expect(a.neverHitCount).toBe(1);
         expect(a.coldEntryCount).toBe(1);
       } finally {
+        scanSpy.mockRestore();
         await c.flush();
       }
     });
