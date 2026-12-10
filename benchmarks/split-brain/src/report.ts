@@ -399,6 +399,15 @@ function variantTable(results: Results): string {
   return table(['scenario', 'coverage', 'what is counted', ...MIN_ROUNDS.map((n) => `N = ${n}`)], rows);
 }
 
+function allCoverageLimit(observers: number): string {
+  const max = TOPOLOGY_DIVERGENCE_MAX_OBSERVERS;
+  const known = observers + 1;
+  if (known > max) return `With ${known} nodes, the seed included, the limit is reached, so "all" is a sample of ${max}.`;
+  if (known + 1 > max)
+    return `With ${known} nodes, the seed included, the limit is not exceeded. A seed that knows the joiner in the join scenarios sees ${known + 1}, so there "all" is a sample of ${max}.`;
+  return `With ${known} nodes, the seed included, or ${known + 1} once a seed knows the joiner in the join scenarios, the limit is not reached.`;
+}
+
 function costTable(results: Results): string {
   const perRound = (scenarios: string[], strategy: string, pick: (cell: Cell) => number) => {
     const cells = scenarios.flatMap((scenario) => results.cells(scenario, { strategy, minRounds: DEFAULT_ROUNDS }));
@@ -426,9 +435,9 @@ function costTable(results: Results): string {
       'extra CLUSTER NODES reads per round (idle)',
       'reply bytes per round (idle)',
       'extra reads per minute (idle)',
-      'views per round (faults)',
-      'extra reads per round (faults)',
-      'migration checks per round (faults)',
+      'views per round (fault recordings)',
+      'extra reads per round (fault recordings)',
+      'migration checks per round (fault recordings)',
     ],
     rows,
   );
@@ -561,9 +570,9 @@ export function buildReport(input: {
     '## How to read the tables',
     [
       '- **k=1 … k=5**: the product setting `randomNodes` with zones hidden from the detector. It is the size of the sample including the seed node, so k=1 asks no extra node unless the seed itself accuses someone.',
-      `- **k=1 cannot be set in the product.** \`ANOMALY_TOPOLOGY_DIVERGENCE_RANDOM_NODES\` accepts ${MIN_RANDOM_NODES} or more and the service raises a lower value to ${MIN_RANDOM_NODES}. k=1 is in the tables as the lower bound of coverage, not as a setting to choose; k=${MIN_RANDOM_NODES} is the smallest sample a user can set.`,
+      `- **k=1 cannot be set in the product.** \`ANOMALY_TOPOLOGY_DIVERGENCE_RANDOM_NODES\` accepts ${MIN_RANDOM_NODES} or more: startup validation rejects a lower value and the service does not start. k=1 is in the tables as the lower bound of coverage, not as a setting to choose; k=${MIN_RANDOM_NODES} is the smallest sample a user can set.`,
       '- **zone 1, zone 2**: the product setting `nodesPerZone` with `randomNodes` 3 and zones known. **zone 1 with N = 3 is what ships today.**',
-      `- **all**: every node is asked every round, up to the detector's limit of ${TOPOLOGY_DIVERGENCE_MAX_OBSERVERS} observers per round. ${observers > TOPOLOGY_DIVERGENCE_MAX_OBSERVERS ? `With ${observers} other nodes the limit is reached, so "all" is a sample of ${TOPOLOGY_DIVERGENCE_MAX_OBSERVERS}.` : `With ${observers} other nodes the limit is not reached.`}`,
+      `- **all**: every node in the seed's own view is asked every round, up to the detector's limit of ${TOPOLOGY_DIVERGENCE_MAX_OBSERVERS} observers per round. A seed cannot ask a node it does not know, so in the lasting partial join "all" from a cut-off seed does not reach the joiner. ${allCoverageLimit(observers)}`,
       '- **N**: rounds a disagreement must last before an event is raised (`minRounds`).',
       '- A cell such as `97% [91–100]` is the mean over trials of the share of replays that raised an event, with a 95% interval. The interval is a bootstrap over trials, widened for rare outcomes: the upper end is at least the Wilson upper bound for the number of trials in which any replay raised, multiplied by the mean share of replays that raised in those trials, and the lower end is the mirror image for the trials in which any replay missed. When no trial raised at all the interval is the plain Wilson interval for 0 of n, so none of 30 gives [0–11]; when every replay of every trial raised it is the plain Wilson interval for n of n, so 30 of 30 gives [89–100]. When every trial raised in part, as in a cell such as `57% [54–60]`, the bootstrap decides.',
       '- In the control tables a cell such as `1/30 [1–17], 0% of replays` is the number of trials in which at least one replay raised an event, with its Wilson interval, then the share of all replays that raised.',
@@ -603,7 +612,7 @@ export function buildReport(input: {
     '"as-shipped" is the pinned product: a membership gap explained by a partly joined node raises `partial_membership` after 90 s, and any other membership gap counts toward `topology_divergence` after 60 s. "membership-only-90s" counts only membership disagreements, with a 90 s wait for both events. "without-membership" ignores membership disagreements, so neither event comes from one. Each cell is the raise rate, whichever event fired, and the time to the first event.',
     variantTable(results),
     '## 11. Cost per round',
-    'N = 3. A round runs every 5 s. The seed node\'s own view is already read by the normal poll and is not counted as an extra read.',
+    'N = 3. A round runs every 5 s. The seed node\'s own view is already read by the normal poll and is not counted as an extra read. The fault columns average over the whole recording of each fault scenario, including the baseline before the injection and the tail after the heal, not over the fault window alone.',
     costTable(results),
     '## 12. Paired comparisons with what ships today',
     'Each row compares one setting with zone 1, N = 3 on the same recordings. "tie" means the 95% interval of the difference includes zero. The time difference uses only the trials in which both settings raised an event; their number is in brackets.',
