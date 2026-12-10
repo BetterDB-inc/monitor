@@ -1,4 +1,7 @@
-import type { SpikeDetectorConfig } from '@proprietary/anomaly-detection/types';
+import {
+  DEFAULT_LEVEL_SHIFT_SAMPLES,
+  type SpikeDetectorConfig,
+} from '@proprietary/anomaly-detection/types';
 import { ANOMALY_DETECTOR_METRICS, AnomalyDetectorMetric } from '@betterdb/shared';
 
 export enum MetricType {
@@ -13,6 +16,8 @@ export enum MetricType {
   blocked_clients = 'blocked_clients',
   keyspace_misses = 'keyspace_misses',
   fragmentation_ratio = 'fragmentation_ratio',
+  error_replies = 'error_replies',
+  cpu_utilization = 'cpu_utilization',
 }
 
 export interface DetectorConfig {
@@ -22,6 +27,9 @@ export interface DetectorConfig {
   criticalAbsolute?: number;
   consecutiveRequired?: number;
   cooldownMs?: number;
+  minAbsoluteChange?: number;
+  minRelativeChange?: number;
+  minStdDev?: number;
 }
 
 export type DetectorConfigMap = Partial<Record<MetricType, DetectorConfig>>;
@@ -43,6 +51,9 @@ export const FINITE_FIELDS = [
   'criticalZScore',
   'consecutiveRequired',
   'cooldownMs',
+  'minAbsoluteChange',
+  'minRelativeChange',
+  'minStdDev',
 ] as const;
 
 /**
@@ -101,25 +112,39 @@ const zScoreDefaults = {
   criticalAbsolute: NO_ABSOLUTE,
   consecutiveRequired: 3,
   cooldownMs: 60_000,
+  minAbsoluteChange: 0,
+  minRelativeChange: 0,
+  minStdDev: 0,
 } satisfies Required<DetectorConfig>;
+
+const MIB = 1024 * 1024;
 
 /** Defaults mirror hardcoded thresholds in proprietary/anomaly-detection/anomaly.service.ts */
 export const DETECTOR_DEFAULTS: Record<MetricType, Required<DetectorConfig>> = {
-  [MetricType.connections]: { ...zScoreDefaults },
-  [MetricType.ops_per_sec]: { ...zScoreDefaults },
+  [MetricType.connections]: {
+    ...zScoreDefaults,
+    minAbsoluteChange: 5,
+    minRelativeChange: 0.2,
+    minStdDev: 1,
+  },
+  [MetricType.ops_per_sec]: { ...zScoreDefaults, minAbsoluteChange: 100, minRelativeChange: 0.5 },
   [MetricType.memory_used]: {
     ...zScoreDefaults,
     warningZScore: 2.5,
     criticalZScore: 3.5,
+    minAbsoluteChange: 16 * MIB,
+    minRelativeChange: 0.05,
   },
-  [MetricType.input_kbps]: { ...zScoreDefaults },
-  [MetricType.output_kbps]: { ...zScoreDefaults },
+  [MetricType.input_kbps]: { ...zScoreDefaults, minAbsoluteChange: 10, minRelativeChange: 0.5 },
+  [MetricType.output_kbps]: { ...zScoreDefaults, minAbsoluteChange: 10, minRelativeChange: 0.5 },
   [MetricType.slowlog_last_id]: {
     ...zScoreDefaults,
     warningZScore: 1.5,
     criticalZScore: 2.5,
     consecutiveRequired: 1,
     cooldownMs: 30_000,
+    minAbsoluteChange: 3,
+    minStdDev: 0.5,
   },
   [MetricType.acl_denied]: {
     ...zScoreDefaults,
@@ -134,16 +159,33 @@ export const DETECTOR_DEFAULTS: Record<MetricType, Required<DetectorConfig>> = {
     ...zScoreDefaults,
     consecutiveRequired: 2,
     cooldownMs: 30_000,
+    minAbsoluteChange: 10,
   },
-  [MetricType.blocked_clients]: { ...zScoreDefaults },
-  [MetricType.keyspace_misses]: { ...zScoreDefaults },
+  [MetricType.blocked_clients]: { ...zScoreDefaults, minAbsoluteChange: 2 },
+  [MetricType.keyspace_misses]: {
+    ...zScoreDefaults,
+    minAbsoluteChange: 50,
+    minRelativeChange: 0.5,
+  },
   [MetricType.fragmentation_ratio]: {
     ...zScoreDefaults,
     warningAbsolute: 1.5,
     criticalAbsolute: 2.0,
     consecutiveRequired: 5,
     cooldownMs: 120_000,
+    minAbsoluteChange: 0.1,
+    minRelativeChange: 0.05,
+    minStdDev: 0.02,
   },
+  [MetricType.error_replies]: {
+    ...zScoreDefaults,
+    warningZScore: 3,
+    criticalZScore: 5,
+    warningAbsolute: 200,
+    criticalAbsolute: 2000,
+    consecutiveRequired: 2,
+  },
+  [MetricType.cpu_utilization]: { ...zScoreDefaults, minAbsoluteChange: 10, minStdDev: 1 },
 };
 
 export function resolveDetectorConfig(
@@ -171,6 +213,9 @@ export function toApiDetectorConfig(config: Required<DetectorConfig>): DetectorC
     criticalZScore: config.criticalZScore,
     consecutiveRequired: config.consecutiveRequired,
     cooldownMs: config.cooldownMs,
+    minAbsoluteChange: config.minAbsoluteChange,
+    minRelativeChange: config.minRelativeChange,
+    minStdDev: config.minStdDev,
   };
   if (Number.isFinite(config.warningAbsolute)) out.warningAbsolute = config.warningAbsolute;
   if (Number.isFinite(config.criticalAbsolute)) out.criticalAbsolute = config.criticalAbsolute;
@@ -210,10 +255,14 @@ export function toSpikeDetectorConfig(
     consecutiveRequired: config.consecutiveRequired,
     cooldownMs: config.cooldownMs,
     detectDrops: false,
+    minAbsoluteChange: config.minAbsoluteChange,
+    minRelativeChange: config.minRelativeChange,
+    minStdDev: config.minStdDev,
+    levelShiftSamples: DEFAULT_LEVEL_SHIFT_SAMPLES,
   };
 }
 
-/** Generic z-score defaults for metrics without API config (e.g. cpu_utilization). */
+/** Generic z-score defaults for metrics without API config. */
 export const DEFAULT_SPIKE_CONFIG: Required<SpikeDetectorConfig> =
   toSpikeDetectorConfig(zScoreDefaults);
 

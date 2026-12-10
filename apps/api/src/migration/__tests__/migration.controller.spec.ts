@@ -18,6 +18,7 @@ describe('MigrationController', () => {
       startExecution: jest.fn().mockResolvedValue({ id: 'exec-1', status: 'pending' }),
       getExecution: jest.fn().mockReturnValue({ id: 'exec-1', status: 'running' }),
       stopExecution: jest.fn().mockReturnValue(true),
+      completeExecution: jest.fn().mockReturnValue({ status: 'completing', cutover: null }),
     };
 
     validationService = {
@@ -100,6 +101,73 @@ describe('MigrationController', () => {
         }),
       ).rejects.toThrow(BadRequestException);
     });
+
+    it('should reject a request with neither a target connection nor a target profile', async () => {
+      await expect(
+        controller.startAnalysis({ sourceConnectionId: 'conn-1' }),
+      ).rejects.toThrow('Exactly one of targetConnectionId or targetProfile is required');
+      expect(migrationService.startAnalysis).not.toHaveBeenCalled();
+    });
+
+    it('should reject a request with both a target connection and a target profile', async () => {
+      await expect(
+        controller.startAnalysis({
+          sourceConnectionId: 'conn-1',
+          targetConnectionId: 'conn-2',
+          targetProfile: 'elasticache_serverless',
+        }),
+      ).rejects.toThrow('Exactly one of targetConnectionId or targetProfile is required');
+      expect(migrationService.startAnalysis).not.toHaveBeenCalled();
+    });
+
+    it('should reject an unknown target profile', async () => {
+      await expect(
+        controller.startAnalysis({
+          sourceConnectionId: 'conn-1',
+          targetProfile: 'memorystore' as never,
+        }),
+      ).rejects.toThrow(BadRequestException);
+      expect(migrationService.startAnalysis).not.toHaveBeenCalled();
+    });
+
+    it('should accept a standalone ElastiCache Serverless check', async () => {
+      const result = await controller.startAnalysis({
+        sourceConnectionId: 'conn-1',
+        targetProfile: 'elasticache_serverless',
+      });
+
+      expect(result).toEqual({ id: 'job-1', status: 'pending' });
+      expect(migrationService.startAnalysis).toHaveBeenCalledWith({
+        sourceConnectionId: 'conn-1',
+        targetProfile: 'elasticache_serverless',
+      });
+    });
+
+    it('should drop an empty targetConnectionId sent alongside a target profile', async () => {
+      await controller.startAnalysis({
+        sourceConnectionId: 'conn-1',
+        targetConnectionId: '',
+        targetProfile: 'elasticache_serverless',
+      });
+
+      expect(migrationService.startAnalysis).toHaveBeenCalledWith({
+        sourceConnectionId: 'conn-1',
+        targetProfile: 'elasticache_serverless',
+      });
+    });
+
+    it('should drop a null targetProfile sent alongside a target connection', async () => {
+      await controller.startAnalysis({
+        sourceConnectionId: 'conn-1',
+        targetConnectionId: 'conn-2',
+        targetProfile: null as never,
+      });
+
+      expect(migrationService.startAnalysis).toHaveBeenCalledWith({
+        sourceConnectionId: 'conn-1',
+        targetConnectionId: 'conn-2',
+      });
+    });
   });
 
   describe('GET /analysis/:id', () => {
@@ -166,6 +234,33 @@ describe('MigrationController', () => {
           targetConnectionId: 'conn-2',
         }),
       ).rejects.toThrow(BadRequestException);
+    });
+  });
+
+  describe('POST /execution/:id/complete', () => {
+    it('passes force and the default timeout to the service', () => {
+      controller.completeExecution('exec-1', {});
+      expect(executionService.completeExecution).toHaveBeenCalledWith('exec-1', { force: false, timeoutSeconds: 300 });
+    });
+
+    it('passes force: true and a custom timeout through', () => {
+      controller.completeExecution('exec-1', { force: true, timeoutSeconds: 60 });
+      expect(executionService.completeExecution).toHaveBeenCalledWith('exec-1', { force: true, timeoutSeconds: 60 });
+    });
+
+    it('accepts a missing body', () => {
+      controller.completeExecution('exec-1', undefined as any);
+      expect(executionService.completeExecution).toHaveBeenCalledWith('exec-1', { force: false, timeoutSeconds: 300 });
+    });
+
+    it('rejects an out-of-range timeout with 400', () => {
+      expect(() => controller.completeExecution('exec-1', { timeoutSeconds: 5 })).toThrow(BadRequestException);
+    });
+
+    it('rejects a non-boolean force with 400', () => {
+      expect(() => controller.completeExecution('exec-1', { force: 'yes' as unknown as boolean })).toThrow(
+        BadRequestException,
+      );
     });
   });
 

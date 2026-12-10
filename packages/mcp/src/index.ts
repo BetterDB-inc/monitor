@@ -2,10 +2,22 @@
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createRequire } from 'node:module';
 import { z } from 'zod';
 import { TTL_SECONDS_MAX, TTL_SECONDS_MIN } from './constants.js';
-import { initTelemetry, trackToolCall, stopTelemetry } from './telemetry.js';
+import {
+  initTelemetry,
+  trackToolCall,
+  stopTelemetry,
+  flushTelemetry,
+  dropTelemetry,
+  type TelemetryEvent,
+} from './telemetry.js';
+import type { MonitorTarget } from './monitor-target.js';
+import { MonitorSession, isSameMonitor } from './session.js';
+import { runPlacementTool, type PlacementApi } from './placement-actions.js';
+import { httpErrorOf } from './http-error.js';
 
 const require = createRequire(import.meta.url);
 const packageJson = require('../package.json') as { version: string };
@@ -16,6 +28,7 @@ const args = process.argv.slice(2);
 const AUTOSTART = args.includes('--autostart');
 const PERSIST = args.includes('--persist');
 const STOP = args.includes('--stop');
+const MONITOR_TOOLS = !args.includes('--no-monitor-tools');
 
 function getArgValue(flag: string, fallback: string): string {
   const i = args.indexOf(flag);
@@ -47,26 +60,30 @@ if (STOP) {
   process.exit(0);
 }
 
-let BETTERDB_URL = (process.env.BETTERDB_URL || 'http://localhost:3001').replace(/\/+$/, '');
-const BETTERDB_TOKEN = process.env.BETTERDB_TOKEN;
-const BETTERDB_INSTANCE_ID = process.env.BETTERDB_INSTANCE_ID || null;
-
-let activeInstanceId: string | null = BETTERDB_INSTANCE_ID;
-
-// Auto-detect whether the API lives at /api/* (production) or /* (local dev).
-// Probe once on first request, then cache the result.
-let detectedPrefix: string | null = null;
 const API_PREFIXES = ['/api', ''];
+const session = new MonitorSession(process.env);
 
-async function rawFetch(prefix: string, path: string): Promise<Response> {
-  const url = `${BETTERDB_URL}${prefix}${path}`;
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-  };
-  if (BETTERDB_TOKEN) {
-    headers['Authorization'] = `Bearer ${BETTERDB_TOKEN}`;
+function authHeaders(to: MonitorTarget, json: boolean): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (json) {
+    headers['Content-Type'] = 'application/json';
   }
-  return fetch(url, { headers, signal: AbortSignal.timeout(30_000) });
+  if (to.token) {
+    headers['Authorization'] = `Bearer ${to.token}`;
+  }
+  return headers;
+}
+
+async function rawFetch(
+  to: MonitorTarget,
+  prefix: string,
+  path: string,
+  timeoutMs: number,
+): Promise<Response> {
+  return fetch(`${to.url}${prefix}${path}`, {
+    headers: authHeaders(to, true),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
 }
 
 function isJsonResponse(res: Response): boolean {
@@ -74,18 +91,29 @@ function isJsonResponse(res: Response): boolean {
   return ct.includes('application/json');
 }
 
-async function detectPrefix(): Promise<string> {
+const PREFIX_RETRY_MS = 10_000;
+const prefixRetryAt = new WeakMap<MonitorTarget, number>();
+
+async function detectPrefix(to: MonitorTarget, timeoutMs: number): Promise<string> {
+  const retryAt = prefixRetryAt.get(to) ?? 0;
+  if (retryAt > Date.now()) {
+    const seconds = Math.ceil((retryAt - Date.now()) / 1000);
+    throw new Error(`Cannot reach BetterDB at ${to.url}; retrying in ${seconds}s`);
+  }
   for (const prefix of API_PREFIXES) {
     try {
-      const res = await rawFetch(prefix, '/mcp/instances');
+      const res = await rawFetch(to, prefix, '/mcp/instances', timeoutMs);
       if (res.ok && isJsonResponse(res)) {
+        to.prefix = prefix;
         return prefix;
       }
-    } catch {
-      // network error — try next prefix
+    } catch (err) {
+      prefixRetryAt.set(to, Date.now() + PREFIX_RETRY_MS);
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new Error(`Cannot reach BetterDB at ${to.url}: ${reason}`);
     }
   }
-  // Fall back to /api if detection fails entirely
+  to.prefix = '/api';
   return '/api';
 }
 
@@ -93,28 +121,35 @@ class ApiHttpError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    readonly body?: unknown,
   ) {
     super(message);
   }
 }
 
+function sendTelemetry(to: MonitorTarget, events: TelemetryEvent[]): Promise<unknown> {
+  return requestTo(to, 'POST', '/mcp/telemetry', { events }, 5_000);
+}
+
+const callTargets = new AsyncLocalStorage<MonitorTarget>();
+
 async function apiRequest(method: string, path: string, body?: unknown): Promise<unknown> {
-  if (detectedPrefix === null) {
-    detectedPrefix = await detectPrefix();
-  }
-  const url = `${BETTERDB_URL}${detectedPrefix}${path}`;
-  const headers: Record<string, string> = {};
-  if (body !== undefined) {
-    headers['Content-Type'] = 'application/json';
-  }
-  if (BETTERDB_TOKEN) {
-    headers['Authorization'] = `Bearer ${BETTERDB_TOKEN}`;
-  }
-  const res = await fetch(url, {
+  return requestTo(callTargets.getStore() ?? session.target, method, path, body);
+}
+
+async function requestTo(
+  to: MonitorTarget,
+  method: string,
+  path: string,
+  body?: unknown,
+  timeoutMs = 30_000,
+): Promise<unknown> {
+  const prefix = to.prefix ?? (await detectPrefix(to, timeoutMs));
+  const res = await fetch(`${to.url}${prefix}${path}`, {
     method,
-    headers,
+    headers: authHeaders(to, body !== undefined),
     body: body !== undefined ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(30_000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
 
   if (res.status === 402) {
@@ -129,16 +164,8 @@ async function apiRequest(method: string, path: string, body?: unknown): Promise
   }
 
   if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    let message = `Request failed with status ${res.status}`;
-    try {
-      const parsed = JSON.parse(errText);
-      if (parsed.error) message = String(parsed.error);
-      else if (parsed.message) message = String(parsed.message);
-    } catch {
-      if (errText) message = errText;
-    }
-    throw new ApiHttpError(message, res.status);
+    const { message, body: parsed } = httpErrorOf(res.status, await res.text().catch(() => ''));
+    throw new ApiHttpError(message, res.status, parsed);
   }
 
   const text = await res.text();
@@ -183,10 +210,37 @@ function unavailableResult(
   };
 }
 
+function instanceNotFoundResult(instanceId: string): {
+  content: Array<{ type: 'text'; text: string }>;
+  isError: true;
+} {
+  return {
+    content: [
+      {
+        type: 'text' as const,
+        text: `Instance '${instanceId}' not found. Use list_instances to see available instances.`,
+      },
+    ],
+    isError: true,
+  };
+}
+
+async function unavailableOrNotFoundResult(
+  instanceId: string,
+  feature: string,
+): Promise<ReturnType<typeof unavailableResult> | ReturnType<typeof instanceNotFoundResult>> {
+  const { instances } = (await apiFetch('/mcp/instances')) as {
+    instances: Array<{ id: string }>;
+  };
+  return instances.some((inst) => inst.id === instanceId)
+    ? unavailableResult(feature)
+    : instanceNotFoundResult(instanceId);
+}
+
 const INSTANCE_ID_RE = /^[a-zA-Z0-9_-]+$/;
 
 function resolveInstanceId(overrideId?: string): string {
-  const id = overrideId || activeInstanceId;
+  const id = overrideId || session.instanceId;
   if (!id) {
     throw new Error('No instance selected. Call list_instances then select_instance first.');
   }
@@ -198,12 +252,17 @@ function resolveInstanceId(overrideId?: string): string {
 
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 
-async function withTelemetry(toolName: string, fn: () => Promise<ToolResult>): Promise<ToolResult> {
+async function withTelemetry(
+  toolName: string,
+  fn: () => Promise<ToolResult>,
+  credit: 'call' | 'switched' = 'call',
+): Promise<ToolResult> {
+  const callTarget = session.target;
   const start = Date.now();
   let success = true;
   let error: string | undefined;
   try {
-    const result = await fn();
+    const result = await callTargets.run(callTarget, fn);
     if (result.isError) {
       success = false;
       error = result.content[0]?.text?.slice(0, 200);
@@ -214,7 +273,8 @@ async function withTelemetry(toolName: string, fn: () => Promise<ToolResult>): P
     error = (err instanceof Error ? err.message : String(err)).slice(0, 200);
     throw err;
   } finally {
-    trackToolCall({ toolName, success, durationMs: Date.now() - start, error });
+    const creditTarget = credit === 'switched' ? session.target : callTarget;
+    trackToolCall(creditTarget, { toolName, success, durationMs: Date.now() - start, error });
   }
 }
 
@@ -229,6 +289,7 @@ server.tool(
   {},
   async () =>
     withTelemetry('list_instances', async () => {
+      const selectedId = session.instanceId;
       const data = (await apiFetch('/mcp/instances')) as {
         instances: Array<{
           id: string;
@@ -239,7 +300,7 @@ server.tool(
         }>;
       };
       const lines = data.instances.map((inst) => {
-        const active = inst.id === activeInstanceId ? ' [ACTIVE]' : '';
+        const active = inst.id === selectedId ? ' [ACTIVE]' : '';
         const status = inst.isConnected ? 'connected' : 'disconnected';
         return `${inst.id} - ${inst.name} (${status})${inst.isDefault ? ' [default]' : ''}${active}`;
       });
@@ -265,17 +326,20 @@ server.tool(
       };
       const found = data.instances.find((inst) => inst.id === instanceId);
       if (!found) {
+        return instanceNotFoundResult(instanceId);
+      }
+      if (session.target !== callTargets.getStore()) {
         return {
           content: [
             {
               type: 'text' as const,
-              text: `Instance '${instanceId}' not found. Use list_instances to see available instances.`,
+              text: 'The monitor changed while selecting the instance. Call list_instances again.',
             },
           ],
           isError: true,
         };
       }
-      activeInstanceId = instanceId;
+      session.instanceId = instanceId;
       return {
         content: [
           { type: 'text' as const, text: `Selected instance: ${found.name} (${instanceId})` },
@@ -632,7 +696,7 @@ server.tool(
 
 server.tool(
   'get_anomalies',
-  'Get anomaly detection events from persisted storage. BetterDB continuously runs Z-score analysis on memory, hit rate, CPU, and other metrics — this returns the detected anomalies. Use to investigate what triggered an alert or correlate with an incident.',
+  'Get anomaly detection events from persisted storage. BetterDB continuously runs Z-score analysis on memory, hit rate, CPU, and other metrics — this returns the detected anomalies. On a cluster an event that is about one node names it in `node` (`nodeId`, `address`, `role`, plus `shardId` and `availabilityZone` when known, and `collected`: false when no connection of the monitor points at that node, so its own metrics are not gathered; `connectionId` names the connection that collects it). Use to investigate what triggered an alert or correlate with an incident.',
   {
     limit: z.number().optional().describe('Max events to return'),
     metricType: z.string().optional().describe('Filter by metric type'),
@@ -657,6 +721,226 @@ server.tool(
       }
       return {
         content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }],
+      };
+    }),
+);
+
+server.tool(
+  'get_retry_amplification',
+  'Get the live retry-amplification detector state: whether its baseline is armed, whether a candidate or amplifying episode is open (load per client rising with latency, errors or churn while the client count stays flat), the last episode and its trigger, and the clients whose command rate or reconnects grew most. On a cluster or Sentinel group, `nodes` holds the same state for each other primary it reads. Use when an incident looks like a self-sustaining retry storm rather than real traffic growth.',
+  {
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+  },
+  async ({ instanceId }) =>
+    withTelemetry('get_retry_amplification', async () => {
+      const id = resolveInstanceId(instanceId);
+      let data: unknown;
+      try {
+        data = await apiFetch(`/mcp/instance/${id}/anomalies/retry-amplification`);
+      } catch (err) {
+        if (err instanceof ApiHttpError && err.status === 404) {
+          return unavailableOrNotFoundResult(id, 'Anomaly detection');
+        }
+        throw err;
+      }
+      if (isLicenseError(data)) {
+        return { content: [{ type: 'text' as const, text: licenseErrorResult(data) }] };
+      }
+      return {
+        content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }],
+      };
+    }),
+);
+
+server.tool(
+  'get_hot_shards',
+  'Get the hot shards open on a cluster right now: each shard that has carried at least twice the median CPU for a minute, with its load, top slots, hot keys when they can be read, and a rebalance suggestion unless the cluster runs in Observe (see `get_placement_status`): Observe leaves out every plan and every `covered_by_other_plan` or `conflicts_with_other_plan` verdict, so `rebalance` is then missing or a `no_plan` that says why moving slots will not help. Each hot shard names its primary in `node` (`nodeId`, `address`, `role`, plus `shardId` and `availabilityZone` when known, and `collected`: false when no connection of the monitor points at that node, so its own metrics are not gathered; `connectionId` names the connection that collects it). `rebalance.kind` is `plan` (slot ranges to move to named target shards, the projected load of every shard before and after, warnings such as a target short on memory or replicas, and in `commands` the command an operator can run for the move when `support` is `valkey_atomic` or `redis_atomic`) or `no_plan` with a `reason`: `key_level` (one or a few slots carry the load, so moving slots will not help), `cluster_hot` (the other shards together have no room), `too_many_targets` (there is room, but not within the 4 shards one suggestion may use), `covered_by_other_plan` (the plan for another hot shard, listed in `coveredBy`, already brings this one near the median: apply that plan first), `conflicts_with_other_plan` (no plan for this shard fits next to the plans for the hot shards listed in `conflictsWith`: apply those first), `no_target`, `source_excluded` (the placement policy excludes the hot shard), `policy_unreadable` (the excluded shards or slots of the stored policy cannot be read), `unhealthy_node`, `migration_running`, `settling` or `slots_scattered`. `advice.hashTags` names shared hash tags and crowded slots, because moving a slot does not split the keys in it: `tags` lists each top slot whose sampled keys share one hash tag (at least half of them and at least 2 keys), with its `slot`, `tag` and `share`, and `keyCountOutliers` lists the slots of the shard that hold at least `keyCountOutlierFactor` times the `medianKeyCount` of the cluster slots and at least 1000 keys (`medianKeyCount` is null until the key counts are measured). The tags are read without an LFU policy; `note` says why they could not be read. The suggestion is read-only: nothing is moved. An empty list means no hot shard event is open; it does not prove the cluster is balanced: a shard must stay hot for a minute first, and the per-slot load must be measured (`cluster-slot-stats-enabled yes` on every primary, on a connection that reaches each node). Use when a cluster looks unbalanced or a hot_shard anomaly is open.',
+  {
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+  },
+  async ({ instanceId }) =>
+    withTelemetry('get_hot_shards', async () => {
+      const id = resolveInstanceId(instanceId);
+      let data: unknown;
+      try {
+        data = await apiFetch(`/mcp/instance/${id}/anomalies/hot-shards`);
+      } catch (err) {
+        if (err instanceof ApiHttpError && err.status === 404) {
+          return unavailableOrNotFoundResult(id, 'Anomaly detection');
+        }
+        throw err;
+      }
+      if (isLicenseError(data)) {
+        return { content: [{ type: 'text' as const, text: licenseErrorResult(data) }] };
+      }
+      return {
+        content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }],
+      };
+    }),
+);
+
+server.tool(
+  'get_placement_status',
+  'Get the slot placement state of a cluster: `mode` is the stored placement mode (`observe` shows load only: `get_hot_shards` then leaves out every slot-move plan, its commands and the verdicts that point at the plan of another shard, and keeps only the verdicts that say why moving slots will not help; `recommend` also shows the suggested slot moves; `approve` also proposes a slot move for each shard whose trigger fires, for an admin to approve with `approve_placement_action`; `auto` starts that slot move itself, approved by the system, when every Auto rule allows it), `effectiveMode` is the mode in force once the support verdict is applied, and `selectableModes` lists the modes an admin can pick now. `support.issues` lists every reason the cluster cannot take slot moves, in order, each with a `reason` (`not_connected`, `not_cluster`, `provider_managed` with `provider`, `per_node_connections`, `slot_stats_off`, `not_dialed`, `server_version`, `copy_only`, `command_unavailable`, `module_unsupported` when a loaded module does not declare atomic slot migration support, when `INFO modules` could not be read on a primary that owns slots, or when a slot move was refused naming a module and that refusal is still kept (a failed read or a kept refusal does not mean a blocking module is known to be loaded now). This check runs only after the server check passes, including for `copy_only`, so a `server_version` or `copy_only` reason leaves it out. A primary that owns no slots and whose modules could not be read is left out as a move target, an approval does not send a move there, and it does not add this reason, `acl`, `flag_off`, `memory_storage`, `no_sign_in`, `tier` when Auto needs an Enterprise licence, `auto_flag_off` when BETTERDB_PLACEMENT_AUTO is not `true`, `host_changed` when Auto was turned on for another host or port than this monitor connects to, so this monitor runs the cluster as Approve), a `detail` in words, and `unread: true` when the reason comes from a read that failed and may pass on its own; `support.modes` says per mode whether it is available and which reason blocks it. `balance` has the CPU per second of each shard, its `ratio` to the median shard, and `overTrigger` when it is at or over `triggerRatio` (2 by default), with `resolveRatio` (1.25 by default) as the line a move aims under. Each shard also has `sustainRatio` (its sustained load, averaged over about a third of `sustainMinutes`, to the median), `baselineRatio` (its 6-hour baseline to the median), `trigger` (`over` once the sustained load stayed over the trigger, or over `maxCpuShare`, for 90% of the last `sustainMinutes`; `under`; or `short_history` while less than 80% of that time is measured, after a primary restart or a change to the trigger settings, and once polls stop) and `warmUntil` for a shard that is warming up, null when the end is not known, and `autoWarmUntil`, the time before which Auto does not act on the shard: a whole `sustainMinutes` of samples must have been measured since the trigger started tracking it after its last reset (a primary restart, slot counters going back, or a change to the trigger settings), not counting samples taken while slots settle, and at least 80% of the last window must be measured as for `warmUntil`; it is null once a sample has recorded that much measured time, it moves on while a sample has not yet, and it is also null when it is not known, so a null `autoWarmUntil` does not mean ready while `trigger` is `short_history`; in Approve mode a firing trigger proposes a slot move (see `list_placement_actions`), in Auto it starts one when the source and every target are warm (`trigger` is not `short_history` and `autoWarmUntil` is null) and the `gate` with the Auto rules (also `coverage`, `outside_window`, `quarantined` and `stale_clients`, and half the hourly budget) allows it, in the other modes it moves no slots. It is null until the per-slot load has been sampled, and nothing is flagged while slots settle. `settings` is the placement policy of the cluster and `policyVersion` its saved version (0 until one is saved), and `pausedAt` when slot moves were paused, by an admin or by Auto itself when it found a slot migration that is not ours (null when they are not paused); `triggerRatio` sets `overTrigger` on the card, resolve ratio, the node CPU limit and the excluded shards and slots shape the suggested moves now, sustain minutes and the CPU share limit shape the trigger, `maxMigrationsPerHour`, `maxBytesPerHour`, `abortLatencyMs` and `maintenanceWindows` feed the `gate` safety checks, each step of a run also checks `slotCooldownDays` and `noReturnDays`, a finished move is verified over `verifyMinutes` with `verifyTolerance` and rolled back when it made the load worse while `autoRollback` is on, and `maxNetworkShare` is only checked and stored. `policyInvalid` is null, or lists in `problems` the stored fields that did not validate and now read as their defaults; when `exclusionsReadable` is false the excluded shards and slots could not be read, so no slot moves are suggested until an admin saves the policy again; an invalid policy also holds every slot move back with an `unknown` blocker. `recommendations` lists each slot-move plan held now, with its `sourceShardId`, `targetShardIds` and `gate`: `allowed`, the `blockers` that hold the move back (each with `kind`, `scope`, `nodeId` and `detail`) and the `warnings`, and `execution`: `available` false with `blockedBy` when the plan cannot run from the monitor at all (`flag_off`, `plan_outdated`, `server_refused`, `unsupported_server` and the like); while `effectiveMode` is `auto` the plan is first cut to the part that fits in half of the hourly budget, as Auto would run it, `targetShardIds` and the `gate` are those of that part, the `gate` is checked with the Auto rules; when no part that helps fits, `targetShardIds` stay those of the whole plan and the `gate` gets a `budget` blocker, so Auto runs none of those targets; and `autoHold` says why Auto did not start the plan on its last pass: a `reason` (`busy`, `warming` with the time `until`, `unavailable` also when a fresh read of the cluster just before the start no longer matches the plan, `no_room`, `churn`, `gate`, `stopped` for 30 minutes after an Auto move of that shard ended `aborted`, `failed` or `expired`), a `detail` in words and the time `at`, null outside Auto and when Auto held nothing back; it is empty in Observe. `connectionId` is the connection that owns the mode: a node registered under a cluster answers with its seed, and `connectionName` is its name, the one an admin types to turn on Auto. `autoOptIn` is null unless an admin turned on Auto: then it has the `userId`, `email` (null for a member), `at`, the `policyVersion` at that time, and the `host` and `port` of the cluster. `autoDrop` is null, or why the monitor last dropped Auto to Approve: a `reason` (`unsupported`, `circuit_breaker`, `policy_loosened`), a `detail` in words and the time `at`; it stays until an admin picks a mode again. This tool never moves slots, but a read can drop Auto to Approve when it finds a reason above, and then sends `placement.mode.changed`. Use to tell why no rebalance is suggested or offered, or how even the load is across shards.',
+  {
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+  },
+  async ({ instanceId }) =>
+    withTelemetry('get_placement_status', async () => {
+      const id = resolveInstanceId(instanceId);
+      let data: unknown;
+      try {
+        data = await apiFetch(`/mcp/instance/${id}/placement`);
+      } catch (err) {
+        if (err instanceof ApiHttpError && err.status === 404) {
+          return unavailableOrNotFoundResult(id, 'Anomaly detection');
+        }
+        throw err;
+      }
+      if (isLicenseError(data)) {
+        return { content: [{ type: 'text' as const, text: licenseErrorResult(data) }] };
+      }
+      return {
+        content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }],
+      };
+    }),
+);
+
+const placementApi: PlacementApi = {
+  request: apiRequest,
+  unavailable: (instanceId) => unavailableOrNotFoundResult(instanceId, 'Slot placement'),
+};
+
+const rangesSchema = z
+  .array(z.tuple([z.number().int().min(0).max(16383), z.number().int().min(0).max(16383)]))
+  .min(1);
+
+server.tool(
+  'list_placement_actions',
+  'List the slot-move actions of a cluster, newest first: each with its `id`, `state` (`proposed` waits for an admin to approve it in Approve mode and expires 30 minutes after `createdAt` or once the plan changes; then `approved`, `running`, `verifying`, `succeeded`, `rejected`, `expired`, `aborted`, `failed` and the like), `plan` (the slot `moves`, each with `targetShardId` and `ranges`, the `projection` of the load of every shard before and after, and the `warnings`), `settingsSnapshot` (the placement policy it was made under), `approvedBy` (who approved it and from where: `source` is `ui`, `mcp` or `system`; `email` is null unless you are an admin), `loadProjected`, `message`, and on a `proposed` action `gate` (the safety checks an approval would meet now: `allowed`, `blockers` and `warnings`; the approval runs them again). Filter with `state` (one or more states), `from` and `to` (Unix ms on `createdAt`), and page with `limit` and the `nextCursor` of the last page. Read-only. Use to find a proposal to approve, or to see what slot moves ran on a cluster.',
+  {
+    state: z
+      .array(z.string())
+      .optional()
+      .describe('Only actions in these states, e.g. ["proposed"]'),
+    from: z.number().int().min(0).optional().describe('Created at or after (Unix ms)'),
+    to: z.number().int().min(0).optional().describe('Created at or before (Unix ms)'),
+    cursor: z.string().optional().describe('`nextCursor` of the last page'),
+    limit: z.number().int().min(1).optional().describe('Actions per page'),
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+  },
+  async ({ instanceId, ...filters }) =>
+    withTelemetry('list_placement_actions', () =>
+      runPlacementTool(placementApi, {
+        tool: 'list_placement_actions',
+        instanceId: resolveInstanceId(instanceId),
+        ...filters,
+      }),
+    ),
+);
+
+server.tool(
+  'approve_placement_action',
+  "Approve a proposed slot move on a cluster in Approve mode, and start it. Pass `moves` exactly as the proposal shows them in `plan.moves` (each `targetShardId` with its `ranges`): if the plan changed since you read it, nothing moves and you get `plan_changed`, so read it again with `list_placement_actions`. A proposal older than 30 minutes is not approved: it is marked `expired` and you get `not_proposed`. The safety gate runs again before anything moves; a blocked move lists its blockers (outside the maintenance window, a node unhealthy, the hourly budget spent, slot moves paused and the like) and nothing moves. Approving needs an admin token when sign-in is on, and it is recorded with your token's user and `source: mcp`. This moves data between shards: confirm with the user before you call it.",
+  {
+    action_id: z.string().min(1).describe('The `id` of the proposed action'),
+    moves: z
+      .array(z.object({ targetShardId: z.string().min(1), ranges: rangesSchema }))
+      .min(1)
+      .describe('The moves of the proposal, exactly as `plan.moves` lists them'),
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+  },
+  async ({ action_id, moves, instanceId }) =>
+    withTelemetry('approve_placement_action', () =>
+      runPlacementTool(placementApi, {
+        tool: 'approve_placement_action',
+        instanceId: resolveInstanceId(instanceId),
+        actionId: action_id,
+        moves,
+      }),
+    ),
+);
+
+server.tool(
+  'reject_placement_action',
+  "Reject a proposed slot move. Nothing moves, and for 30 minutes no plan is proposed that sends any of its slots to the same target. Needs an admin token when sign-in is on, and it is recorded with your token's user.",
+  {
+    action_id: z.string().min(1).describe('The `id` of the proposed action'),
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+  },
+  async ({ action_id, instanceId }) =>
+    withTelemetry('reject_placement_action', () =>
+      runPlacementTool(placementApi, {
+        tool: 'reject_placement_action',
+        instanceId: resolveInstanceId(instanceId),
+        actionId: action_id,
+      }),
+    ),
+);
+
+server.tool(
+  'cancel_placement_action',
+  'Cancel the slot migrations of a running placement action. Slots already moved stay where they are; the migration that is running stops and the steps not started are dropped. Needs an admin token when sign-in is on.',
+  {
+    action_id: z.string().min(1).describe('The `id` of the running action'),
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+  },
+  async ({ action_id, instanceId }) =>
+    withTelemetry('cancel_placement_action', () =>
+      runPlacementTool(placementApi, {
+        tool: 'cancel_placement_action',
+        instanceId: resolveInstanceId(instanceId),
+        actionId: action_id,
+      }),
+    ),
+);
+
+server.tool(
+  'rollback_placement_action',
+  'Move the slots of a finished placement action back to the shard they came from. Allowed for an action that `succeeded`, was `ineffective`, or whose rollback ended `rollback_failed` or `rollback_blocked`, within 24 hours of its end, also again after such a rollback, while each slot it moved is still on its target or already back on its source; only the slots still on their targets move back. It answers why not and moves nothing when another shard now owns one of those slots or every slot is back already. The rollback is a new action of kind `rollback` that runs through the same safety checks and is followed like any other; its source shard is held from automatic moves for 24 hours. It answers blocked and stores nothing while another open action holds a node of the move; when another monitor takes such a node at the same moment, the rollback is stored and ends `rollback_blocked`. Needs an admin token when sign-in is on.',
+  {
+    action_id: z.string().min(1).describe('The `id` of the finished action to roll back'),
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+  },
+  async ({ action_id, instanceId }) =>
+    withTelemetry('rollback_placement_action', () =>
+      runPlacementTool(placementApi, {
+        tool: 'rollback_placement_action',
+        instanceId: resolveInstanceId(instanceId),
+        actionId: action_id,
+      }),
+    ),
+);
+
+server.tool(
+  'get_topology_disagreements',
+  'Get where the nodes of a cluster disagree about the cluster, summarised for large clusters. `disagreements` has one line per disagreement with the number of views on each side, for example "Slots 0-5460: owned by A in 9 views, by B in 3 views" or "node X: fail? in 2 views, ok in 9 views" (a round asks at most 12 nodes, so the counts never go above 12, whatever the size of the cluster): `kind` is `slot_owner`, `config_epoch`, `failure_flags` or `membership`, `positions` lists each side with its `count` and the nodes that hold it, `subjects` the nodes it is about, `confirmed` and `eventId` tell whether an anomaly event is open for it (`eventType` says which: `topology_divergence`, or `partial_membership` for a line about a node that has only partly joined), `resolvedByHand` is true when its event was resolved by hand and it has not been raised again (it then has no `eventId`), and `text` is the same line in words. Lines that differ only in the node they are about are merged into one. A line with `stale: true` was not seen in the last round because the nodes that hold one of its sides did not answer: it has no `positions` and no counts and `lastSeenAt` says when it was last seen. A stale line whose event is still open keeps `confirmed: true` and its `eventId`; one without an open event was neither confirmed nor cleared. `open` is true for every line of the last round and for a stale line with an open event; read `open` to tell what is in dispute now. On a merged line `count` is the views per node, and a side lists every node that holds it for at least one node of the line, with their number in `observerCount`. `shards` lists the disputed shards, those an open line touches, with their `disagreementIds` (lines that are not open are in `staleDisagreementIds`), and `shardTotals` counts all of them by state (`disputed`, `undisputed`, `notCompared`); pass `shards: "all"` for one line per shard, which is large on a big cluster. Node lists are capped at 25, the counts are exact. The counts are over the views that answered in the last round, not over every node: read `coverage` (`nodes` in the cluster, `asked`, `answered`, `complete`, `unanswered`) before concluding anything. An empty `disagreements` list means only that the views that answered agree with each other, not that the nodes that did not answer or were not asked do; it covers the whole cluster only when `complete` is true. `status` is `not_sampled` before the first round or on a cluster that is not sampled, and `insufficient_views` when fewer than two nodes answered. `fullCheck` is the last check that set out to ask every node once, which a user starts from the Cluster page: `state` is `none`, `running` (`asked` of `total` nodes so far) or `done`, and when done `summary` has the same shape as above with counts over every node that answered ("497 vs 3"). A check that is `done` may still have asked fewer than `total` nodes, when it ran out of time, or have nodes that did not answer: read `summary.coverage.complete` here too. Its lines have `tracked: false` and no `since` or `rounds`: it is a one-off snapshot taken at `finishedAt`, kept for 10 minutes, so prefer it over the sampled counts only while it is recent (`now` is the clock of the server to measure `finishedAt` against). `lastFailure` is set when the last check broke before it finished; `summary` is then from the check before it. This tool cannot start a full check. Read-only. Use when a cluster looks split, a topology_divergence or partial_membership anomaly is open, or to check which nodes see a node as failing.',
+  {
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+    shards: z
+      .enum(['disputed', 'all'])
+      .optional()
+      .describe('Which shard lines to return: `disputed` (default) or `all`'),
+  },
+  async ({ instanceId, shards }) =>
+    withTelemetry('get_topology_disagreements', async () => {
+      const id = resolveInstanceId(instanceId);
+      const query = shards === 'all' ? '?shards=all' : '';
+      let data: unknown;
+      try {
+        data = await apiFetch(`/mcp/instance/${id}/anomalies/topology-disagreements${query}`);
+      } catch (err) {
+        if (err instanceof ApiHttpError && err.status === 404) {
+          return unavailableOrNotFoundResult(id, 'Anomaly detection');
+        }
+        throw err;
+      }
+      if (isLicenseError(data)) {
+        return { content: [{ type: 'text' as const, text: licenseErrorResult(data) }] };
+      }
+      const text = shards === 'all' ? JSON.stringify(data) : JSON.stringify(data, null, 2);
+      return {
+        content: [{ type: 'text' as const, text }],
       };
     }),
 );
@@ -713,7 +997,7 @@ server.tool(
 
 server.tool(
   'get_cluster_nodes',
-  'Discover all nodes in the Valkey cluster — role (master/replica), address, health status, and slot ranges. Returns an error message if this instance is not running in cluster mode.',
+  'Discover all nodes in the Valkey cluster — role (master/replica), address, state, and slot ranges. Each node has a state: failed when its peers agreed it is down (the fail flag), suspect when they only suspect it (fail?, PFAIL) or it is not a full member yet (handshake, noaddr), and healthy otherwise. The healthy boolean is deprecated: it is true only when state is healthy, use state instead. On Valkey 9.1+ each node also carries shardId, and availabilityZone when the node has one configured. On older versions availabilityZone comes from the zone map set on the connection, if any. `collected` is true when a connection of the monitor points at the node (its address or announced hostname) and is not known to read another node there, or the node is the one this instance reads; `connectionId` then names that connection. A node that is not collected has no connection of its own: its slow log, client list and stored metrics are not gathered. Cluster-wide checks can still raise events about it. Returns an error message if this instance is not running in cluster mode.',
   { instanceId: z.string().optional().describe('Optional instance ID override') },
   async ({ instanceId }) =>
     withTelemetry('get_cluster_nodes', async () => {
@@ -759,7 +1043,7 @@ server.tool(
 
 server.tool(
   'get_slot_stats',
-  "Get per-slot key counts and CPU usage (Valkey 8.0+ only). Use orderBy='cpu-usec' to find hot slots, or 'key-count' to find the most populated slots. Returns an error message if not supported.",
+  "Get per-slot key counts and CPU usage (Valkey 8.0+ only). Use orderBy='cpu-usec' to find hot slots, or 'key-count' to find the most populated slots. Returns { slots, failedNodes }; failedNodes lists cluster primaries that did not answer, whose slots are missing. Returns an error message if not supported.",
   {
     orderBy: z
       .enum(['key-count', 'cpu-usec'])
@@ -829,47 +1113,50 @@ server.tool(
 
 // --- Monitor lifecycle tools ---
 
-server.tool(
-  'start_monitor',
-  'Start the BetterDB monitor as a persistent background process. If already running, returns the existing URL. The monitor persists across MCP sessions and must be stopped explicitly with stop_monitor.',
-  {
-    port: z
-      .number()
-      .int()
-      .min(1)
-      .max(65535)
-      .default(3001)
-      .describe('Port for the monitor API (default 3001)'),
-    storage: z
-      .enum(['sqlite', 'memory'])
-      .default('sqlite')
-      .describe('Storage backend (default sqlite)'),
-  },
-  async ({ port, storage }) =>
-    withTelemetry('start_monitor', async () => {
-      try {
-        const { startMonitor } = await import('./autostart.js');
-        const result = await startMonitor({ persist: true, port, storage });
-        BETTERDB_URL = result.url;
-        process.env.BETTERDB_URL = result.url;
-        detectedPrefix = null;
-        const status = result.alreadyRunning ? 'Monitor already running' : 'Monitor started';
-        return {
-          content: [{ type: 'text' as const, text: `${status} at ${result.url}` }],
-        };
-      } catch (err) {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: `Failed to start monitor: ${err instanceof Error ? err.message : String(err)}`,
-            },
-          ],
-          isError: true,
-        };
-      }
-    }),
-);
+if (MONITOR_TOOLS) {
+  server.tool(
+    'start_monitor',
+    'Start the BetterDB monitor as a persistent background process. If already running, returns the existing URL. The monitor persists across MCP sessions and must be stopped explicitly with stop_monitor.',
+    {
+      port: z
+        .number()
+        .int()
+        .min(1)
+        .max(65535)
+        .default(3001)
+        .describe('Port for the monitor API (default 3001)'),
+      storage: z
+        .enum(['sqlite', 'memory'])
+        .default('sqlite')
+        .describe('Storage backend (default sqlite)'),
+    },
+    async ({ port, storage }) =>
+      withTelemetry('start_monitor', async () => {
+        try {
+          const { startMonitor } = await import('./autostart.js');
+          const result = await startMonitor({ persist: true, port, storage });
+          session.switchTo(result.url, true);
+          const status = result.alreadyRunning ? 'Monitor already running' : 'Monitor started';
+          const note = result.owned
+            ? ''
+            : ' It was not started by this server, so stop_monitor will not stop it.';
+          return {
+            content: [{ type: 'text' as const, text: `${status} at ${result.url}.${note}` }],
+          };
+        } catch (err) {
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: `Failed to start monitor: ${err instanceof Error ? err.message : String(err)}`,
+              },
+            ],
+            isError: true,
+          };
+        }
+      }, 'switched'),
+  );
+}
 
 const CACHE_NAME_DESC =
   "Cache name as registered in __betterdb:caches (e.g. 'betterdb_scache_prod').";
@@ -1565,31 +1852,42 @@ function formatProposalText(data: {
   };
 }
 
-server.tool(
-  'stop_monitor',
-  'Stop a persistent BetterDB monitor process that was previously started with start_monitor or --autostart --persist.',
-  {},
-  async () =>
-    withTelemetry('stop_monitor', async () => {
-      try {
-        const { stopMonitor } = await import('./autostart.js');
-        const result = await stopMonitor();
-        return {
-          content: [{ type: 'text' as const, text: result.message }],
-        };
-      } catch (err) {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: `Failed to stop monitor: ${err instanceof Error ? err.message : String(err)}`,
-            },
-          ],
-          isError: true,
-        };
-      }
-    }),
-);
+if (MONITOR_TOOLS) {
+  server.tool(
+    'stop_monitor',
+    'Stop a persistent BetterDB monitor process that was previously started with start_monitor or --autostart --persist.',
+    {},
+    async () =>
+      withTelemetry('stop_monitor', async () => {
+        try {
+          const { stopMonitor } = await import('./autostart.js');
+          await flushTelemetry(session.target);
+          const result = await stopMonitor();
+          let text = result.message;
+          const stopped = result.identified ? session.restoreAfterStop() : null;
+          if (stopped) {
+            dropTelemetry(stopped);
+            text += ` Switched back to ${session.target.url}.`;
+          } else if (result.identified && result.url && isSameMonitor(session.target.url, result.url)) {
+            text += ` This session still points at ${session.target.url}, which is no longer running. Call start_monitor before using other tools.`;
+          }
+          return {
+            content: [{ type: 'text' as const, text }],
+          };
+        } catch (err) {
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: `Failed to stop monitor: ${err instanceof Error ? err.message : String(err)}`,
+              },
+            ],
+            isError: true,
+          };
+        }
+      }, 'switched'),
+  );
+}
 
 // --- Memory tools ---
 server.tool(
@@ -1989,6 +2287,65 @@ server.tool(
 );
 
 server.tool(
+  'get_incident_timeline',
+  'Get anomaly incidents as ordered timelines. Anomalies on one instance or topology that follow each other closely are grouped into one incident, in the order they happened, with any matched multi-step sequence pattern and a recovery status (active, recovering, recovered, degraded when signals stay open long after the incident went quiet, or unknown when recovery can no longer be measured, with those metrics in recovery.unknownSignals). An entry that is about one cluster node names it in `node` (`nodeId`, `address`, `role`, plus `shardId` and `availabilityZone` when known, and `collected`: false when no connection of the monitor points at that node, so its own metrics are not gathered; `connectionId` names the connection that collects it). A sequence match can carry `values`: the settings its recommendations name, each with the current value and a target computed from the instance (setting, current, target, unit, and nodeAddr when the value is for one node). A hard output-buffer target includes the soft limit when that buffer is already past it. Use to answer "what happened, in what order, and has it recovered".',
+  {
+    limit: z.number().optional().describe('Max incidents to return, newest first (default 20)'),
+    startTime: z.number().optional().describe('Start time (Unix timestamp ms, default 24h ago)'),
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+  },
+  async ({ limit, startTime, instanceId }) =>
+    withTelemetry('get_incident_timeline', async () => {
+      const id = resolveInstanceId(instanceId);
+      const qs = buildQuery({ limit, startTime });
+      let data: unknown;
+      try {
+        data = await apiFetch(`/mcp/instance/${id}/history/incidents${qs}`);
+      } catch (err) {
+        if (err instanceof ApiHttpError && err.status === 404) {
+          return unavailableResult('Anomaly detection');
+        }
+        throw err;
+      }
+      if (isLicenseError(data)) {
+        return { content: [{ type: 'text' as const, text: licenseErrorResult(data) }] };
+      }
+      return { content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }] };
+    }),
+);
+
+server.tool(
+  'get_replication_divergence',
+  'Get replication divergence for a primary: the per-replica offset gap series (bytes behind as the primary sees it, write rate, seconds behind, `replicaGapBytes` as the replica reports it with `replicaView` saying whether it could be read (`ok`, `unreachable`, `replid_mismatch`, `not_replica`, or null when it was not sampled), live alert level, `behind` when it lags under the alert thresholds or has an event left open by a restart, or `unobserved` when the replica is not connected) and the divergence events from the anomaly store; `eventsUnavailable: true` means the events could not be read, not that there are none. Use when a replica is falling behind under write load, to see whether the gap is growing, at a ceiling, or not closing after the burst, and whether the replica agrees with the primary on how far behind it is. Companion to get_anomalies.',
+  {
+    limit: z.number().optional().describe('Max divergence events to return (default 100)'),
+    startTime: z
+      .number()
+      .optional()
+      .describe('Start time (Unix timestamp ms; default 1h ago for the gap series, 24h ago for events)'),
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+  },
+  async ({ limit, startTime, instanceId }) =>
+    withTelemetry('get_replication_divergence', async () => {
+      const id = resolveInstanceId(instanceId);
+      const qs = buildQuery({ limit, startTime });
+      let data: unknown;
+      try {
+        data = await apiFetch(`/mcp/instance/${id}/history/replication-divergence${qs}`);
+      } catch (err) {
+        if (err instanceof ApiHttpError && err.status === 404) {
+          return unavailableOrNotFoundResult(id, 'Replication divergence detection');
+        }
+        throw err;
+      }
+      if (isLicenseError(data)) {
+        return { content: [{ type: 'text' as const, text: licenseErrorResult(data) }] };
+      }
+      return { content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }] };
+    }),
+);
+
+server.tool(
   'get_largest_keys',
   'Get the largest keys from key analytics snapshots, ranked by measured memory usage. Coverage note: snapshots track the biggest collections by element count, so a memory-heavy key with few elements may not be tracked. Companion to get_hot_keys, which ranks by access frequency. Use to find memory hogs, bloated hashes/sets, or candidates for TTL/eviction. Requires BetterDB Pro (keyAnalytics).',
   {
@@ -2059,21 +2416,6 @@ server.tool(
 );
 
 try {
-  if (AUTOSTART) {
-    const { startMonitor } = await import('./autostart.js');
-    const result = await startMonitor({
-      persist: PERSIST,
-      port: MONITOR_PORT,
-      storage: MONITOR_STORAGE,
-    });
-    // Always update URL/prefix to target the monitor (whether freshly started or already running)
-    BETTERDB_URL = result.url;
-    process.env.BETTERDB_URL = result.url;
-    detectedPrefix = null;
-  }
-
-  initTelemetry(apiRequest);
-
   let shuttingDown = false;
   const shutdown = async () => {
     if (shuttingDown) return;
@@ -2084,6 +2426,18 @@ try {
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
   process.stdin.on('end', shutdown);
+
+  if (AUTOSTART) {
+    const { startMonitor } = await import('./autostart.js');
+    const result = await startMonitor({
+      persist: PERSIST,
+      port: MONITOR_PORT,
+      storage: MONITOR_STORAGE,
+    });
+    session.switchTo(result.url, true);
+  }
+
+  initTelemetry(sendTelemetry);
 
   const transport = new StdioServerTransport();
   await server.connect(transport);

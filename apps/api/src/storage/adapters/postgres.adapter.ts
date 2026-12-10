@@ -1,30 +1,162 @@
-import { Pool, PoolClient, PoolConfig } from 'pg';
+import { Client, ClientBase, ClientConfig, Pool, PoolClient, PoolConfig } from 'pg';
+import { KV_CACHE_SAMPLE_COUNTER_COLUMNS } from './kv-cache-sample-columns';
 import { isTrueFlag } from '../../config/env-normalize';
 import { chunkedPostgresDelete } from './postgres-chunked-delete';
-import {
-  otelSpanCap,
-  otelSpanCapCheckInterval,
-  otelSpanLowWaterMark,
-} from '../otel-span-cap';
+import { LOG_RUN_ID_UNIQUE_INDEXES } from './log-run-id-indexes';
+import { POSTGRES_LEGACY_ANOMALY_BACKFILL } from './anomaly-kind-backfill';
+import { toIncidentBoundary } from './incident-boundary-row';
+import { otelSpanCap, otelSpanCapCheckInterval, otelSpanLowWaterMark } from '../otel-span-cap';
 import { randomUUID } from 'crypto';
-import { parseSshTunnel, parseMembership } from '@betterdb/shared';
+import {
+  parseSshTunnel,
+  parseMembership,
+  parseTlsConfig,
+  parseNodeAvailabilityZones,
+  readStoredAutoOptIn,
+  readStoredPlacementMode,
+  placementAutoFieldsOf,
+  readStoredAutoDrop,
+  readStoredPlacementSettings,
+  PLACEMENT_OPEN_STATES,
+  PLACEMENT_TERMINAL_STATES,
+  ACTION_TERMINAL_STATES,
+} from '@betterdb/shared';
 import type {
+  Action,
+  ActionIgnore,
+  ActionListParams,
+  ActionMode,
+  ActionPage,
+  ActionPatch,
+  ActionState,
+  PlacementAction,
+  PlacementActionListParams,
+  PlacementActionPage,
+  PlacementActionPatch,
+  PlacementActionState,
+  PlacementStep,
+  PlacementStepPatch,
+  PlacementStepClaim,
+  PlacementStepClaimHeld,
+  PlacementStepState,
+  PlacementStepRead,
+} from '@betterdb/shared';
+import {
+  assertPlacementSteps,
+  PLACEMENT_ACTION_COLUMNS,
+  PLACEMENT_STEP_COLUMNS,
+  parsePlacementCursor,
+  placementColumns,
+  placementCursor,
+  placementFromRow,
+  placementStepReadOf,
+  placementPageLimit,
+  lostPlacementStart,
+  placementActionToCreate,
+  placementNodesToLock,
+  placementPatchColumns,
+  assertPlacementMove,
+  holdsPlacementLocks,
+  PlacementLockTaken,
+} from './placement-action-rows';
+import {
+  LOAD_SAMPLE_ADDED_COLUMNS,
+  LOAD_SAMPLE_COLUMNS,
+  LOAD_SAMPLE_COMMIT_XID,
+  LOAD_SAMPLE_STORED_AT,
+  LOAD_SAMPLE_WATERMARK_POSTGRES,
+  LOAD_SAMPLE_WATERMARK_POSTGRES_SETUP,
+  RECOMMENDATION_COLUMNS,
+  SCALE_RECOMMENDATION_ADDED_COLUMNS,
+  SCALE_RECOMMENDATION_DDL,
+  SCALE_RECOMMENDATION_INDEX_DDL,
+  evaluationFromColumn,
+  loadSampleFromRow,
+  loadSampleParams,
+  recommendationFromRow,
+  recommendationParams,
+  recommendationUpdate,
+  PRUNABLE_RECOMMENDATION,
+  scaleInCreateCooling,
+  matchesScaleRecommendationSettings,
+  scaleRecommendationTaken,
+  scaleWriteConflict,
+} from './scale-recommendation-rows';
+import { storedScaleRecommendationSettings } from '@betterdb/shared';
+import {
+  ACTIONS_DDL,
+  ACTION_LOCK_PREFIX_PATTERN,
+  actionColumns,
+  actionCursor,
+  actionFromRow,
+  actionRowCursor,
+  actionsFromRows,
+  ACTION_UNREADABLE_MESSAGE,
+  actionRowReadable,
+  isActionOpen,
+  unreadableActionsToEnd,
+  type UnreadableAction,
+  actionNodesToLock,
+  actionPageLimit,
+  actionPatchColumns,
+  assertActionMove,
+  assertNewAction,
+  ActionLockTaken,
+  lostActionStart,
+  openActionTaken,
+  parseActionCursor,
+  actionIgnoreFromRow,
+} from './action-rows';
+import type {
+  ClusterNodeLoadSampleQuery,
   StoredScalingReadinessScore,
   ScalingReadinessScoreQuery,
+  StoredKvCacheEngine,
+  KvCacheRangeQuery,
+  KvCacheFootprintQuery,
+  KvCacheSampleQuery,
+  KvCacheSampleTotals,
+  LogSource,
 } from '../../common/interfaces/storage-port.interface';
+import { foldChunkStatRows } from './capture-chunk-stats';
 import type {
+  ClusterLoadTotal,
+  ClusterNodeLoadSample,
+  ScaleEvaluation,
+  ScaleRecommendation,
+  ScaleRecommendationQuery,
+  StoredScaleRecommendationSettings,
   ReadinessDimension,
   ScalingReadinessSettings,
+  PlacementPolicy,
+  PlacementAutoDropWrite,
+  PlacementModeWrite,
+  PlacementModeSaved,
+  PlacementSettingsWrite,
+  PlacementPauseSaved,
+  PlacementPauseWrite,
+  PlacementAutoPauseWrite,
+  KvCacheEngineSample,
+  KvCacheFootprintSnapshot,
+  KvCacheModelFootprint,
+  KvCacheSettings,
+  SessionNamespace,
 } from '@betterdb/shared';
 import type { RawDatabaseHandle, RawDatabaseHandleProvider } from '../raw-database-handle';
 import {
   AnomalyQueryOptions,
+  IncidentBoundaryQuery,
+  StoredIncidentBoundary,
+  CorrelatedGroupQueryOptions,
   AnomalyStats,
   AppSettings,
   AuditQueryOptions,
   AuditStats,
   ClientAnalyticsStats,
   ClientSnapshotQueryOptions,
+  ClientCaptureReadBounds,
+  ClientCaptureRowCount,
+  ClientCaptureSummary,
   ClientTimeSeriesPoint,
   CommandLogQueryOptions,
   CommandLogType,
@@ -47,6 +179,8 @@ import {
   StoredCommandLogEntry,
   StoredCommandStatsSample,
   StoredLatencyStatsSample,
+  StoredReplicationDivergenceWindow,
+  ReplicationDivergenceWindowQueryOptions,
   LatencyStatsHistoryQueryOptions,
   StoredAiCacheSample,
   AiCacheHistoryQueryOptions,
@@ -65,12 +199,18 @@ import {
   CaptureSessionQueryOptions,
   StoredCaptureChunk,
   CaptureSessionPatch,
+  CaptureChunkStats,
+  UpdateCaptureSessionOptions,
   StoredCaptureTrigger,
   CaptureTriggerQueryOptions,
   CaptureTriggerPatch,
+  CaptureTriggerStatus,
   StoredScheduledCapture,
   ScheduledCaptureQueryOptions,
   ScheduledCapturePatch,
+  PlacementActionExpect,
+  PlacementCreateOptions,
+  PlacementRollbackLink,
 } from '../../common/interfaces/storage-port.interface';
 import type {
   ActorSource,
@@ -116,6 +256,15 @@ import type {
   TokenType,
 } from '@betterdb/shared';
 import { PostgresDialect, RowMappers } from './base-sql.adapter';
+import type { ClientAnalyticsRollup, ClientSnapshotGroupRow } from '@betterdb/shared';
+import {
+  CLIENT_REOPEN_TOLERANCE_MS,
+  clientAddrIp,
+  clientCaptureSummaryFromSql,
+  foldClientAnalyticsStats,
+  mapClientAnalyticsRollupRow,
+  type ClientCaptureSqlRow,
+} from './client-analytics-stats';
 import { WebhookPostgresRepository } from './repositories/webhook.postgres.repository';
 import { SlowLogPostgresRepository } from './repositories/slowlog.postgres.repository';
 import { InvitationPostgresRepository } from './repositories/invitation.postgres.repository';
@@ -125,6 +274,12 @@ import type { ActivityRepository } from '../../common/interfaces/activity-reposi
 import { encodeCveSnapshots } from './cve-snapshots.codec';
 import { readCveDataset, readCveScanResult } from './cve-storage.schema';
 
+// 18 columns a row keeps one insert well under the 65535 parameters postgres allows.
+const LOAD_SAMPLE_INSERT_BATCH = 500;
+
+/** addr with a trailing ':<digits>' port stripped; mirrors clientAddrIp(). */
+const PG_CLIENT_IP_EXPR = "regexp_replace(addr, ':[0-9]+$', '')";
+
 // Domain-specific repositories (webhooks, slowlog extracted). Remaining domains to extract:
 // ACL, anomaly, commandlog, latency, memory, hotkeys, settings,
 // agent-tokens, metric-forecasts, client-snapshots, key-patterns, vector-index-snapshots.
@@ -132,7 +287,44 @@ import { readCveDataset, readCveScanResult } from './cve-storage.schema';
 export interface PostgresAdapterConfig {
   connectionString: string;
   schema?: string; // PostgreSQL schema for tenant isolation
+  /**
+   * How long the background analytics index build waits before re-checking
+   * when another session holds its advisory lock. Defaults to
+   * ANALYTICS_INDEX_LOCK_RETRY_MS; tests shorten it.
+   */
+  indexLockRetryMs?: number;
+  /**
+   * How long initialize() waits for the schema-setup lock before failing.
+   * Defaults to SCHEMA_SETUP_LOCK_DEADLINE_MS; tests shorten it.
+   */
+  schemaLockWaitMs?: number;
 }
+
+/** Default wait between re-checks while another session holds an analytics index build lock. */
+export const ANALYTICS_INDEX_LOCK_RETRY_MS = 30_000;
+
+/**
+ * Session advisory lock serialising schema setup (initialize) with the
+ * background index builds, per schema: advisory locks are database-wide, so
+ * the key includes current_schema() and per-tenant schemas in one database do
+ * not block each other.
+ */
+const SCHEMA_SETUP_LOCK_SQL = `SELECT key, pg_try_advisory_lock(key) AS locked FROM (
+  SELECT hashtext('betterdb.schema-setup:' || current_schema()) AS key
+) k`;
+/** Poll interval while another session holds the schema-setup lock. */
+const SCHEMA_SETUP_LOCK_POLL_MS = 100;
+/** Log a line this often while waiting for the schema-setup lock. */
+const SCHEMA_SETUP_LOCK_LOG_MS = 30_000;
+/**
+ * Upper bound on initialize()'s wait for the schema-setup lock. A replica that
+ * starts while another session builds an analytics index on a large table
+ * waits for that build; this turns an indefinite wait into a startup error
+ * the orchestrator can retry. The background builder's own wait is unbounded.
+ */
+export const SCHEMA_SETUP_LOCK_DEADLINE_MS = 10 * 60_000;
+const BACKEND_EXIT_POLL_MS = 50;
+const BACKEND_EXIT_DEADLINE_MS = 5_000;
 
 type PgNumeric = string | number;
 type PgJsonb<T> = T | string;
@@ -241,9 +433,140 @@ function populatedDbsCte(where: string): string {
   `;
 }
 
+async function insertPlacementRow(
+  client: PoolClient,
+  table: string,
+  values: { columns: string[]; params: unknown[] },
+): Promise<Record<string, unknown>> {
+  const result = await client.query(
+    `INSERT INTO ${table} (${values.columns.join(', ')})
+     VALUES (${values.columns.map((_, index) => `$${index + 1}`).join(', ')})
+     RETURNING *`,
+    values.params,
+  );
+  return result.rows[0];
+}
+
+async function insertPlacementAction(
+  client: PoolClient,
+  action: PlacementAction,
+  steps: readonly PlacementStep[],
+): Promise<PlacementAction> {
+  const row = await insertPlacementRow(
+    client,
+    'placement_actions',
+    placementColumns(PLACEMENT_ACTION_COLUMNS, action),
+  );
+  for (const step of steps) {
+    await insertPlacementRow(
+      client,
+      'placement_steps',
+      placementColumns(PLACEMENT_STEP_COLUMNS, step),
+    );
+  }
+  return placementFromRow(PLACEMENT_ACTION_COLUMNS, row);
+}
+
+const ANOMALY_EVENT_COLUMNS = `id, timestamp, metric_type, anomaly_type, severity,
+        value, baseline, std_dev, z_score, threshold,
+        message, correlation_id, related_metrics, replica_addr, node_addr, node, dedupe_key, commands, event_sequence,
+        kind, retry_trigger, fleet_episode_id, cluster_wide, affected_connections, scope_connections, fleet_joined_late,
+        resolved, resolved_at, duration_ms,
+        source_host, source_port, connection_id, scope_id`;
+
+const ANOMALY_EVENT_WIDTH = 33;
+
+const ANOMALY_EVENT_ON_CONFLICT = `ON CONFLICT (id) DO UPDATE SET
+        correlation_id = COALESCE(EXCLUDED.correlation_id, anomaly_events.correlation_id),
+        related_metrics = COALESCE(EXCLUDED.related_metrics, anomaly_events.related_metrics),
+        scope_id = COALESCE(anomaly_events.scope_id, EXCLUDED.scope_id),
+        replica_addr = COALESCE(EXCLUDED.replica_addr, anomaly_events.replica_addr),
+        node_addr = COALESCE(EXCLUDED.node_addr, anomaly_events.node_addr),
+        node = COALESCE(anomaly_events.node, EXCLUDED.node),
+        dedupe_key = COALESCE(EXCLUDED.dedupe_key, anomaly_events.dedupe_key),
+        commands = COALESCE(anomaly_events.commands, EXCLUDED.commands),
+        event_sequence = COALESCE(anomaly_events.event_sequence, EXCLUDED.event_sequence),
+        kind = COALESCE(anomaly_events.kind, EXCLUDED.kind),
+        retry_trigger = COALESCE(anomaly_events.retry_trigger, EXCLUDED.retry_trigger),
+        fleet_episode_id = COALESCE(anomaly_events.fleet_episode_id, EXCLUDED.fleet_episode_id),
+        cluster_wide = COALESCE(anomaly_events.cluster_wide, EXCLUDED.cluster_wide),
+        affected_connections = COALESCE(anomaly_events.affected_connections, EXCLUDED.affected_connections),
+        scope_connections = COALESCE(anomaly_events.scope_connections, EXCLUDED.scope_connections),
+        fleet_joined_late = COALESCE(anomaly_events.fleet_joined_late, EXCLUDED.fleet_joined_late),
+        resolved = anomaly_events.resolved OR EXCLUDED.resolved,
+        resolved_at = COALESCE(anomaly_events.resolved_at, EXCLUDED.resolved_at),
+        duration_ms = COALESCE(anomaly_events.duration_ms, EXCLUDED.duration_ms)`;
+
+function anomalyEventUpsert(rows: number): string {
+  const values = Array.from(
+    { length: rows },
+    (_, row) =>
+      `(${Array.from({ length: ANOMALY_EVENT_WIDTH }, (_, column) => `$${row * ANOMALY_EVENT_WIDTH + column + 1}`).join(', ')})`,
+  );
+  return `INSERT INTO anomaly_events (${ANOMALY_EVENT_COLUMNS}) VALUES ${values.join(', ')}
+      ${ANOMALY_EVENT_ON_CONFLICT}`;
+}
+
+const ANOMALY_EVENT_UPSERT = anomalyEventUpsert(1);
+
+function anomalyEventParams(event: StoredAnomalyEvent, connectionId: string): unknown[] {
+  return [
+    event.id,
+    event.timestamp,
+    event.metricType,
+    event.anomalyType,
+    event.severity,
+    event.value,
+    event.baseline,
+    event.stdDev,
+    event.zScore,
+    event.threshold,
+    event.message,
+    event.correlationId || null,
+    event.relatedMetrics ?? null,
+    event.replicaAddr ?? null,
+    event.nodeAddr ?? null,
+    event.node ? JSON.stringify(event.node) : null,
+    event.dedupeKey ?? null,
+    event.commands ?? null,
+    event.eventSequence ?? null,
+    event.kind ?? null,
+    event.retryTrigger ?? null,
+    event.fleetEpisodeId ?? null,
+    event.clusterWide ?? null,
+    event.affectedConnections ?? null,
+    event.scopeConnections ?? null,
+    event.fleetJoinedLate ?? null,
+    event.resolved,
+    event.resolvedAt || null,
+    event.durationMs || null,
+    event.sourceHost || null,
+    event.sourcePort || null,
+    connectionId,
+    event.scopeId ?? null,
+  ];
+}
+
 export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
   private pool: Pool | null = null;
   private ready: boolean = false;
+  /** Connection settings shared by the pool and the dedicated index-build client. */
+  private clientConfig: ClientConfig | null = null;
+  /**
+   * Dedicated (non-pooled) connection running the background analytics index
+   * builds, and the build itself. close() ends the connection instead of
+   * waiting for a build that can take minutes; see ensureAnalyticsIndexes.
+   */
+  private indexBuildClient: Client | null = null;
+  /** Backend pid of indexBuildClient, so close() can cancel its server-side build. */
+  private indexBuildPid: number | null = null;
+  private indexBuild: Promise<void> | null = null;
+  /** True while indexBuild is in flight; a second initialize() then reuses it. */
+  private indexBuildRunning = false;
+  /** Pending wait between lock re-checks in ensureAnalyticsIndexes; close() cuts it short. */
+  private indexRetryTimer: NodeJS.Timeout | null = null;
+  private indexRetryWake: (() => void) | null = null;
+  private closing = false;
   private readonly mappers = new RowMappers(PostgresDialect);
   private webhookRepo!: WebhookPostgresRepository;
   private slowlogRepo!: SlowLogPostgresRepository;
@@ -392,6 +715,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         };
       }
 
+      this.clientConfig = { ...poolConfig };
       this.pool = new Pool(poolConfig);
 
       const schemaName = this.config.schema;
@@ -429,12 +753,57 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       // Issue #9: Restore explanatory comments for migration order
       // Run migrations FIRST to add connection_id to existing tables.
       // This must happen before createSchema() which creates indexes on connection_id.
-      await this.migrateConnectionId();
-      await this.createSchema();
-      await this.ensureOtelIngestedIndex();
-      await this.backfillMemoryProposalDiscriminators();
+      //
+      // All of it runs under the schema-setup lock (see acquireSchemaSetupLock):
+      // createSchema's multi-statement batch is one transaction holding
+      // AccessExclusive locks, and a CONCURRENTLY build of another session
+      // (another replica, or this adapter's own background build) running
+      // alongside it deadlocks with it. The checked-out client only holds the
+      // mutex; the work itself goes through the pool.
+      const lockClient = await this.pool.connect();
+      try {
+        const lockKey = await this.acquireSchemaSetupLock(lockClient, {
+          purpose: 'schema setup',
+          deadlineMs: this.config.schemaLockWaitMs ?? SCHEMA_SETUP_LOCK_DEADLINE_MS,
+        });
+        try {
+          await this.migrateConnectionId();
+          await this.createSchema();
+          await this.ensurePlacementPolicies();
+          await this.ensureActivityActorVia();
+          if (!(await this.hasAnomalyKindColumn())) await this.addAnomalyKindColumn();
+          await this.ensureOtelIngestedIndex();
+          await this.migrateLogSourceKeys();
+          await this.backfillMemoryProposalDiscriminators();
+        } finally {
+          await lockClient.query('SELECT pg_advisory_unlock($1)', [lockKey]);
+        }
+      } finally {
+        lockClient.release();
+      }
 
       this.ready = true;
+
+      // Deliberately not awaited: on a large client_snapshots / acl_audit table
+      // the concurrent build takes minutes and startup must not wait for it.
+      // Readers that need the index check isClientSnapshotIndexReady().
+      // A second initialize() on this adapter reuses the build in flight.
+      if (!this.indexBuildRunning) {
+        this.indexBuildRunning = true;
+        this.indexBuild = this.ensureAnalyticsIndexes()
+          .catch((error: unknown) => {
+            // close() ending the build connection is expected, not a failure.
+            if (this.closing) return;
+            console.warn(
+              `Building the background indexes failed: ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+            );
+          })
+          .finally(() => {
+            this.indexBuildRunning = false;
+          });
+      }
 
       if (schemaName) {
         console.log(`PostgreSQL initialized with schema: ${schemaName}`);
@@ -493,10 +862,51 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
   }
 
   async close(): Promise<void> {
+    this.closing = true;
+    // Never wait for a background index build: end its dedicated connection
+    // (pg destroys the socket when a query is active). An interrupted
+    // CONCURRENTLY build leaves an INVALID index, which the next startup
+    // drops and rebuilds (dropInvalidIndex).
+    if (this.indexRetryTimer) {
+      clearTimeout(this.indexRetryTimer);
+      this.indexRetryTimer = null;
+    }
+    const wake = this.indexRetryWake;
+    this.indexRetryWake = null;
+    wake?.();
+    const buildClient = this.indexBuildClient;
+    const buildPid = this.indexBuildPid;
+    this.indexBuildClient = null;
+    this.indexBuildPid = null;
+    this.indexBuild = null;
+    if (buildClient) {
+      // Ending the connection alone leaves a running CREATE INDEX CONCURRENTLY
+      // going on the server (it does not notice the closed socket until it
+      // finishes), still holding its locks and blocking the next startup.
+      // Cancel it first; the INVALID index it leaves is rebuilt on next start.
+      if (buildPid !== null && this.pool) {
+        await this.pool.query('SELECT pg_cancel_backend($1)', [buildPid]).catch(() => undefined);
+      }
+      await buildClient.end().catch(() => undefined);
+      if (buildPid !== null && this.pool) {
+        await this.waitForBackendExit(buildPid);
+      }
+    }
     if (this.pool) {
       await this.pool.end();
       this.pool = null;
       this.ready = false;
+    }
+  }
+
+  private async waitForBackendExit(pid: number): Promise<void> {
+    const deadline = Date.now() + BACKEND_EXIT_DEADLINE_MS;
+    while (this.pool && Date.now() < deadline) {
+      const result = await this.pool
+        .query('SELECT 1 FROM pg_stat_activity WHERE pid = $1', [pid])
+        .catch(() => null);
+      if (result?.rowCount === 0) return;
+      await new Promise((resolve) => setTimeout(resolve, BACKEND_EXIT_POLL_MS));
     }
   }
 
@@ -690,19 +1100,21 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     };
   }
 
-  async pruneOldEntries(olderThanTimestamp: number, connectionId?: string): Promise<number> {
+  async pruneOldEntries(olderThanSeconds: number, connectionId?: string): Promise<number> {
     if (!this.pool) {
       throw new Error('Database not initialized');
     }
 
     if (connectionId) {
-      return chunkedPostgresDelete(this.pool, 'acl_audit', 'captured_at < $1 AND connection_id = $2', [
-        olderThanTimestamp,
-        connectionId,
-      ]);
+      return chunkedPostgresDelete(
+        this.pool,
+        'acl_audit',
+        'captured_at < $1 AND connection_id = $2',
+        [olderThanSeconds, connectionId],
+      );
     }
 
-    return chunkedPostgresDelete(this.pool, 'acl_audit', 'captured_at < $1', [olderThanTimestamp]);
+    return chunkedPostgresDelete(this.pool, 'acl_audit', 'captured_at < $1', [olderThanSeconds]);
   }
 
   async saveClientSnapshot(clients: StoredClientSnapshot[], connectionId: string): Promise<number> {
@@ -821,6 +1233,100 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     return result.rows.map((row) => this.mappers.mapClientRow(row));
   }
 
+  // One statement over idx_client_connection_captured, as in the SQLite
+  // adapter: `bounded` reads the range as two index ranges around the skipped
+  // captures and stops after maxRows + 1 rows, past which only a 'truncated'
+  // row comes back; a connection is a (client_id, addr) and its opening, the
+  // earliest opening estimate within CLIENT_REOPEN_TOLERANCE_MS of each row;
+  // the second window gives each connection the name and user of its newest
+  // row in the range, then the rows are grouped per capture and (name, user,
+  // ip), each (client_id, addr) once, and per connection.
+  async getClientCaptureSummary(
+    connectionId: string,
+    since: number,
+    until: number,
+    bounds: ClientCaptureReadBounds,
+  ): Promise<ClientCaptureSummary> {
+    if (!this.pool) {
+      throw new Error('Database not initialized');
+    }
+    const result = await this.pool.query<ClientCaptureSqlRow>(
+      `WITH bounded AS (
+         SELECT id, captured_at, client_id, addr, age, name, user_name
+           FROM client_snapshots
+          WHERE connection_id = $1 AND captured_at >= $2 AND captured_at < $4 AND captured_at <= $3
+            AND COALESCE(flags, '') !~ '[SM]'
+         UNION ALL
+         SELECT id, captured_at, client_id, addr, age, name, user_name
+           FROM client_snapshots
+          WHERE connection_id = $1 AND captured_at >= GREATEST($4::bigint, $5::bigint)
+            AND captured_at >= $2 AND captured_at <= $3
+            AND COALESCE(flags, '') !~ '[SM]'
+          LIMIT $6::bigint + 1
+       ), readings AS (
+         SELECT id, captured_at, client_id, addr, age, name, user_name,
+                MIN(captured_at - age::bigint * 1000) OVER (
+                  PARTITION BY client_id, addr ORDER BY captured_at - age::bigint * 1000
+                  RANGE BETWEEN ${CLIENT_REOPEN_TOLERANCE_MS}::bigint PRECEDING
+                    AND ${CLIENT_REOPEN_TOLERANCE_MS}::bigint FOLLOWING
+                ) AS opened_at
+           FROM bounded
+          WHERE (SELECT COUNT(*) FROM bounded) <= $6::bigint
+       ), resolved AS (
+         SELECT captured_at, client_id, addr, age, opened_at,
+                FIRST_VALUE(COALESCE(name, '')) OVER w AS name,
+                FIRST_VALUE(COALESCE(user_name, '')) OVER w AS user_name,
+                ${PG_CLIENT_IP_EXPR} AS ip
+           FROM readings
+         WINDOW w AS (PARTITION BY client_id, addr, opened_at ORDER BY captured_at DESC, id DESC)
+       )
+       SELECT 'group' AS kind, captured_at, NULL AS client_id, NULL AS addr, name, user_name, ip,
+              COUNT(DISTINCT client_id || ' ' || addr) AS count, MAX(age) AS oldest_age,
+              MAX(CASE WHEN client_id ~ '^[0-9]+$' THEN client_id::bigint END) AS max_client_id,
+              NULL::bigint AS opened_at
+         FROM resolved
+        GROUP BY captured_at, name, user_name, ip
+       UNION ALL
+       SELECT 'connection', MIN(captured_at), client_id, addr, name, user_name, ip,
+              NULL, NULL, NULL, opened_at
+         FROM resolved
+        GROUP BY client_id, addr, opened_at, name, user_name, ip
+       UNION ALL
+       SELECT 'truncated', NULL, NULL, NULL, '', '', '', NULL, NULL, NULL, NULL
+        WHERE (SELECT COUNT(*) FROM bounded) > $6::bigint`,
+      [connectionId, since, until, bounds.skipFrom, bounds.skipTo, bounds.maxRows],
+    );
+    return clientCaptureSummaryFromSql(result.rows);
+  }
+
+  // The same two index ranges as getClientCaptureSummary, counted per capture
+  // from idx_client_connection_captured alone.
+  async getClientCaptureRowCounts(
+    connectionId: string,
+    since: number,
+    until: number,
+    skip: Pick<ClientCaptureReadBounds, 'skipFrom' | 'skipTo'>,
+  ): Promise<ClientCaptureRowCount[]> {
+    if (!this.pool) {
+      throw new Error('Database not initialized');
+    }
+    const result = await this.pool.query(
+      `SELECT captured_at, COUNT(*) AS row_count
+         FROM client_snapshots
+        WHERE connection_id = $1 AND captured_at >= $2 AND captured_at < $4 AND captured_at <= $3
+        GROUP BY captured_at
+       UNION ALL
+       SELECT captured_at, COUNT(*)
+         FROM client_snapshots
+        WHERE connection_id = $1 AND captured_at >= GREATEST($4::bigint, $5::bigint)
+          AND captured_at >= $2 AND captured_at <= $3
+        GROUP BY captured_at
+        ORDER BY captured_at`,
+      [connectionId, since, until, skip.skipFrom, skip.skipTo],
+    );
+    return result.rows.map((row) => ({ capturedAt: Number(row.captured_at), rows: Number(row.row_count) }));
+  }
+
   async getClientTimeSeries(
     startTime: number,
     endTime: number,
@@ -877,7 +1383,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       if (row.user_name) {
         point.byUser[row.user_name] = (point.byUser[row.user_name] || 0) + 1;
       }
-      const ip = row.addr.split(':')[0];
+      const ip = clientAddrIp(row.addr);
       point.byAddr[ip] = (point.byAddr[ip] || 0) + 1;
     }
 
@@ -914,207 +1420,31 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
-    // Get latest timestamp
-    const latestResult = await this.pool.query(
-      `SELECT MAX(captured_at) as latest FROM client_snapshots ${whereClause}`,
-      params,
-    );
-    const latestTimestamp = latestResult.rows[0].latest;
+    // pg returns BIGINT / COUNT / SUM as strings; every numeric is parsed below.
+    const [groupsResult, ipsResult] = await Promise.all([
+      this.pool.query(
+        `SELECT captured_at, COALESCE(user_name, '') AS user_name, COALESCE(name, '') AS name,
+                COUNT(*) AS count, SUM(age) AS age_sum
+           FROM client_snapshots ${whereClause}
+          GROUP BY captured_at, COALESCE(user_name, ''), COALESCE(name, '')`,
+        params,
+      ),
+      this.pool.query(
+        `SELECT COUNT(DISTINCT ${PG_CLIENT_IP_EXPR}) AS count FROM client_snapshots ${whereClause}`,
+        params,
+      ),
+    ]);
 
-    const currentConditions = latestTimestamp
-      ? [...conditions, `captured_at = $${paramIndex++}`]
-      : conditions;
-    const currentParams = latestTimestamp ? [...params, latestTimestamp] : params;
-    const currentWhereClause =
-      currentConditions.length > 0 ? `WHERE ${currentConditions.join(' AND ')}` : '';
-
-    const currentConnectionsResult = await this.pool.query(
-      `SELECT COUNT(*) as count FROM client_snapshots ${currentWhereClause}`,
-      currentParams,
-    );
-
-    const peakResult = await this.pool.query(
-      `
-      SELECT captured_at, COUNT(*) as count
-      FROM client_snapshots ${whereClause}
-      GROUP BY captured_at
-      ORDER BY count DESC
-      LIMIT 1
-    `,
-      params,
-    );
-
-    const uniqueStatsResult = await this.pool.query(
-      `
-      SELECT
-        COUNT(DISTINCT name) as unique_names,
-        COUNT(DISTINCT user_name) as unique_users,
-        COUNT(DISTINCT SPLIT_PART(addr, ':', 1)) as unique_ips
-      FROM client_snapshots ${whereClause}
-    `,
-      params,
-    );
-
-    // Connections by name
-    const byNameResult = await this.pool.query(
-      `
-      SELECT name, COUNT(*) as total, AVG(age) as avg_age
-      FROM client_snapshots ${whereClause}
-      GROUP BY name
-    `,
-      params,
-    );
-
-    const connectionsByName: Record<string, { current: number; peak: number; avgAge: number }> = {};
-
-    for (const row of byNameResult.rows) {
-      if (row.name) {
-        const namePeakParams = [...params, row.name];
-        const namePeakResult = await this.pool.query(
-          `
-          SELECT COUNT(*) as count
-          FROM client_snapshots
-          WHERE name = $${params.length + 1} ${whereClause ? 'AND ' + whereClause.substring(6) : ''}
-          GROUP BY captured_at
-          ORDER BY count DESC
-          LIMIT 1
-        `,
-          namePeakParams,
-        );
-
-        const nameCurrentParams = [...currentParams, row.name];
-        const nameCurrentResult = await this.pool.query(
-          `
-          SELECT COUNT(*) as count
-          FROM client_snapshots
-          WHERE name = $${currentParams.length + 1} ${currentWhereClause ? 'AND ' + currentWhereClause.substring(6) : ''}
-        `,
-          nameCurrentParams,
-        );
-
-        connectionsByName[row.name] = {
-          current: parseInt(nameCurrentResult.rows[0]?.count || '0'),
-          peak: parseInt(namePeakResult.rows[0]?.count || '0'),
-          avgAge: parseFloat(row.avg_age),
-        };
-      }
-    }
-
-    // Connections by user
-    const byUserResult = await this.pool.query(
-      `SELECT user_name, COUNT(*) as total FROM client_snapshots ${whereClause} GROUP BY user_name`,
-      params,
-    );
-
-    const connectionsByUser: Record<string, { current: number; peak: number }> = {};
-
-    for (const row of byUserResult.rows) {
-      if (row.user_name) {
-        const userPeakParams = [...params, row.user_name];
-        const userPeakResult = await this.pool.query(
-          `
-          SELECT COUNT(*) as count
-          FROM client_snapshots
-          WHERE user_name = $${params.length + 1} ${whereClause ? 'AND ' + whereClause.substring(6) : ''}
-          GROUP BY captured_at
-          ORDER BY count DESC
-          LIMIT 1
-        `,
-          userPeakParams,
-        );
-
-        const userCurrentParams = [...currentParams, row.user_name];
-        const userCurrentResult = await this.pool.query(
-          `
-          SELECT COUNT(*) as count
-          FROM client_snapshots
-          WHERE user_name = $${currentParams.length + 1} ${currentWhereClause ? 'AND ' + currentWhereClause.substring(6) : ''}
-        `,
-          userCurrentParams,
-        );
-
-        connectionsByUser[row.user_name] = {
-          current: parseInt(userCurrentResult.rows[0]?.count || '0'),
-          peak: parseInt(userPeakResult.rows[0]?.count || '0'),
-        };
-      }
-    }
-
-    // Connections by user and name
-    const byUserAndNameResult = await this.pool.query(
-      `
-      SELECT user_name, name, COUNT(*) as total, AVG(age) as avg_age
-      FROM client_snapshots ${whereClause}
-      GROUP BY user_name, name
-    `,
-      params,
-    );
-
-    const connectionsByUserAndName: Record<
-      string,
-      { user: string; name: string; current: number; peak: number; avgAge: number }
-    > = {};
-
-    for (const row of byUserAndNameResult.rows) {
-      const key = `${row.user_name}:${row.name}`;
-
-      const combinedPeakParams = [...params, row.user_name, row.name];
-      const combinedPeakResult = await this.pool.query(
-        `
-        SELECT COUNT(*) as count
-        FROM client_snapshots
-        WHERE user_name = $${params.length + 1} AND name = $${params.length + 2} ${whereClause ? 'AND ' + whereClause.substring(6) : ''}
-        GROUP BY captured_at
-        ORDER BY count DESC
-        LIMIT 1
-      `,
-        combinedPeakParams,
-      );
-
-      const combinedCurrentParams = [...currentParams, row.user_name, row.name];
-      const combinedCurrentResult = await this.pool.query(
-        `
-        SELECT COUNT(*) as count
-        FROM client_snapshots
-        WHERE user_name = $${currentParams.length + 1} AND name = $${currentParams.length + 2} ${currentWhereClause ? 'AND ' + currentWhereClause.substring(6) : ''}
-      `,
-        combinedCurrentParams,
-      );
-
-      connectionsByUserAndName[key] = {
+    return foldClientAnalyticsStats(
+      groupsResult.rows.map((row) => ({
+        capturedAt: Number(row.captured_at),
         user: row.user_name,
         name: row.name,
-        current: parseInt(combinedCurrentResult.rows[0]?.count || '0'),
-        peak: parseInt(combinedPeakResult.rows[0]?.count || '0'),
-        avgAge: parseFloat(row.avg_age),
-      };
-    }
-
-    const timeRangeResult = await this.pool.query(
-      `SELECT MIN(captured_at) as earliest, MAX(captured_at) as latest FROM client_snapshots ${whereClause}`,
-      params,
+        count: Number(row.count),
+        ageSum: Number(row.age_sum ?? 0),
+      })),
+      Number(ipsResult.rows[0]?.count ?? 0),
     );
-
-    const timeRange =
-      timeRangeResult.rows[0].earliest !== null && timeRangeResult.rows[0].latest !== null
-        ? {
-            earliest: parseInt(timeRangeResult.rows[0].earliest),
-            latest: parseInt(timeRangeResult.rows[0].latest),
-          }
-        : null;
-
-    return {
-      currentConnections: parseInt(currentConnectionsResult.rows[0].count),
-      peakConnections: parseInt(peakResult.rows[0]?.count || '0'),
-      peakTimestamp: parseInt(peakResult.rows[0]?.captured_at || '0'),
-      uniqueClientNames: parseInt(uniqueStatsResult.rows[0].unique_names),
-      uniqueUsers: parseInt(uniqueStatsResult.rows[0].unique_users),
-      uniqueIps: parseInt(uniqueStatsResult.rows[0].unique_ips),
-      connectionsByName,
-      connectionsByUser,
-      connectionsByUserAndName,
-      timeRange,
-    };
   }
 
   async getClientConnectionHistory(
@@ -1182,13 +1512,273 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     }
 
     if (connectionId) {
-      return chunkedPostgresDelete(this.pool, 'client_snapshots', 'captured_at < $1 AND connection_id = $2', [
-        olderThanTimestamp,
-        connectionId,
-      ]);
+      return chunkedPostgresDelete(
+        this.pool,
+        'client_snapshots',
+        'captured_at < $1 AND connection_id = $2',
+        [olderThanTimestamp, connectionId],
+      );
     }
 
-    return chunkedPostgresDelete(this.pool, 'client_snapshots', 'captured_at < $1', [olderThanTimestamp]);
+    return chunkedPostgresDelete(this.pool, 'client_snapshots', 'captured_at < $1', [
+      olderThanTimestamp,
+    ]);
+  }
+
+  async getClientSnapshotBounds(
+    connectionId: string,
+  ): Promise<{ earliest: number; latest: number } | null> {
+    if (!this.pool) {
+      throw new Error('Database not initialized');
+    }
+    const result = await this.pool.query(
+      `SELECT MIN(captured_at) AS earliest, MAX(captured_at) AS latest
+         FROM client_snapshots WHERE connection_id = $1`,
+      [connectionId],
+    );
+    const row = result.rows[0];
+    if (!row || row.earliest === null || row.latest === null) {
+      return null;
+    }
+    return { earliest: Number(row.earliest), latest: Number(row.latest) };
+  }
+
+  async getClientSnapshotNextCapturedAt(
+    connectionId: string,
+    afterExclusive: number,
+  ): Promise<number | null> {
+    if (!this.pool) {
+      throw new Error('Database not initialized');
+    }
+    // MIN over a (connection_id, captured_at) range: an index-only probe of idx_client_connection_captured.
+    const result = await this.pool.query(
+      `SELECT MIN(captured_at) AS next FROM client_snapshots WHERE connection_id = $1 AND captured_at > $2`,
+      [connectionId, afterExclusive],
+    );
+    const next = result.rows[0]?.next;
+    return next === null || next === undefined ? null : Number(next);
+  }
+
+  async getClientSnapshotGroups(
+    connectionId: string,
+    startExclusive: number,
+    endInclusive: number,
+  ): Promise<ClientSnapshotGroupRow[]> {
+    if (!this.pool) {
+      throw new Error('Database not initialized');
+    }
+    // Ties within one captured_at are ordered byte-wise (COLLATE "C") so the
+    // order matches SQLite's BINARY collation and the memory adapter.
+    const result = await this.pool.query(
+      `SELECT * FROM (
+         SELECT captured_at, COALESCE(name, '') AS name, COALESCE(user_name, '') AS user_name,
+                ${PG_CLIENT_IP_EXPR} AS ip, COUNT(*) AS count, SUM(age) AS age_sum
+           FROM client_snapshots
+          WHERE connection_id = $1 AND captured_at > $2 AND captured_at <= $3
+          GROUP BY captured_at, COALESCE(name, ''), COALESCE(user_name, ''), ${PG_CLIENT_IP_EXPR}
+       ) g
+       ORDER BY captured_at ASC, name COLLATE "C", user_name COLLATE "C", ip COLLATE "C"`,
+      [connectionId, startExclusive, endInclusive],
+    );
+    return result.rows.map((row) => ({
+      capturedAt: Number(row.captured_at),
+      name: row.name,
+      user: row.user_name,
+      ip: row.ip,
+      count: Number(row.count),
+      ageSum: Number(row.age_sum ?? 0),
+    }));
+  }
+
+  async upsertClientAnalyticsRollups(rollups: ClientAnalyticsRollup[]): Promise<void> {
+    if (!this.pool) {
+      throw new Error('Database not initialized');
+    }
+    if (rollups.length === 0) {
+      return;
+    }
+    // A multi-row ON CONFLICT DO UPDATE rejects two rows with the same key, so
+    // keep the last occurrence of each key (what a row-by-row upsert would leave).
+    const unique = new Map<string, ClientAnalyticsRollup>();
+    for (const rollup of rollups) {
+      unique.set(`${rollup.connectionId}:${rollup.bucketStart}`, rollup);
+    }
+    const rows = Array.from(unique.values());
+    const COLUMNS = 14;
+    const CHUNK = 1000; // 14k params per statement, well under pg's 65535 limit
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      for (let offset = 0; offset < rows.length; offset += CHUNK) {
+        const chunk = rows.slice(offset, offset + CHUNK);
+        const values: string[] = [];
+        const params: unknown[] = [];
+        chunk.forEach((r, i) => {
+          const b = i * COLUMNS;
+          values.push(
+            `($${b + 1}, $${b + 2}, $${b + 3}, $${b + 4}, $${b + 5}, $${b + 6}, $${b + 7}, $${b + 8}, $${b + 9}, ` +
+              `$${b + 10}::jsonb, $${b + 11}::jsonb, $${b + 12}::jsonb, $${b + 13}::jsonb, $${b + 14})`,
+          );
+          // JSON is stringified explicitly: pg would serialise a JS array
+          // (ips) as a Postgres array literal, not JSON.
+          params.push(
+            r.connectionId,
+            r.bucketStart,
+            r.firstCapturedAt,
+            r.lastCapturedAt,
+            r.batchCount,
+            r.rowCount,
+            r.lastConnections,
+            r.peakConnections,
+            r.peakCapturedAt,
+            JSON.stringify(r.byName),
+            JSON.stringify(r.byUser),
+            JSON.stringify(r.byUserAndName),
+            JSON.stringify(r.ips),
+            r.updatedAt,
+          );
+        });
+        await client.query(
+          `INSERT INTO client_analytics_rollups (
+             connection_id, bucket_start, first_captured_at, last_captured_at, batch_count, row_count,
+             last_connections, peak_connections, peak_captured_at, by_name, by_user, by_user_name, ips,
+             updated_at
+           ) VALUES ${values.join(', ')}
+           ON CONFLICT (connection_id, bucket_start) DO UPDATE SET
+             first_captured_at = EXCLUDED.first_captured_at,
+             last_captured_at = EXCLUDED.last_captured_at,
+             batch_count = EXCLUDED.batch_count,
+             row_count = EXCLUDED.row_count,
+             last_connections = EXCLUDED.last_connections,
+             peak_connections = EXCLUDED.peak_connections,
+             peak_captured_at = EXCLUDED.peak_captured_at,
+             by_name = EXCLUDED.by_name,
+             by_user = EXCLUDED.by_user,
+             by_user_name = EXCLUDED.by_user_name,
+             ips = EXCLUDED.ips,
+             updated_at = EXCLUDED.updated_at`,
+          params,
+        );
+      }
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async getClientAnalyticsRollups(
+    startBucket: number,
+    endBucket: number,
+    connectionId?: string,
+  ): Promise<ClientAnalyticsRollup[]> {
+    if (!this.pool) {
+      throw new Error('Database not initialized');
+    }
+    const params: (string | number)[] = [startBucket, endBucket];
+    let where = 'bucket_start >= $1 AND bucket_start <= $2';
+    if (connectionId) {
+      where += ' AND connection_id = $3';
+      params.push(connectionId);
+    }
+    const result = await this.pool.query(
+      `SELECT * FROM client_analytics_rollups WHERE ${where}
+        ORDER BY bucket_start ASC, connection_id COLLATE "C" ASC`,
+      params,
+    );
+    return result.rows.map((row) => mapClientAnalyticsRollupRow(row, PostgresDialect));
+  }
+
+  async getClientAnalyticsRollupWatermark(connectionId: string): Promise<number | null> {
+    if (!this.pool) {
+      throw new Error('Database not initialized');
+    }
+    const result = await this.pool.query(
+      'SELECT MAX(last_captured_at) AS v FROM client_analytics_rollups WHERE connection_id = $1',
+      [connectionId],
+    );
+    const v = result.rows[0]?.v;
+    return v === null || v === undefined ? null : Number(v);
+  }
+
+  async getClientAnalyticsRollupFloor(connectionId: string): Promise<number | null> {
+    if (!this.pool) {
+      throw new Error('Database not initialized');
+    }
+    const result = await this.pool.query(
+      'SELECT MIN(bucket_start) AS v FROM client_analytics_rollups WHERE connection_id = $1',
+      [connectionId],
+    );
+    const v = result.rows[0]?.v;
+    return v === null || v === undefined ? null : Number(v);
+  }
+
+  async getClientAnalyticsRollupPeak(
+    connectionId: string,
+    sinceBucket: number,
+  ): Promise<{ peak: number; capturedAt: number } | null> {
+    if (!this.pool) {
+      throw new Error('Database not initialized');
+    }
+    const result = await this.pool.query(
+      `SELECT peak_connections, peak_captured_at FROM client_analytics_rollups
+        WHERE connection_id = $1 AND bucket_start >= $2
+        ORDER BY peak_connections DESC, peak_captured_at ASC
+        LIMIT 1`,
+      [connectionId, sinceBucket],
+    );
+    const row = result.rows[0];
+    return row
+      ? { peak: Number(row.peak_connections), capturedAt: Number(row.peak_captured_at) }
+      : null;
+  }
+
+  async pruneOldClientAnalyticsRollups(
+    olderThanBucketStart: number,
+    connectionId?: string,
+  ): Promise<number> {
+    if (!this.pool) {
+      throw new Error('Database not initialized');
+    }
+    if (connectionId) {
+      return chunkedPostgresDelete(
+        this.pool,
+        'client_analytics_rollups',
+        'bucket_start < $1 AND connection_id = $2',
+        [olderThanBucketStart, connectionId],
+      );
+    }
+    return chunkedPostgresDelete(this.pool, 'client_analytics_rollups', 'bucket_start < $1', [
+      olderThanBucketStart,
+    ]);
+  }
+
+  async isClientSnapshotIndexReady(): Promise<boolean> {
+    if (!this.pool) {
+      return false;
+    }
+    return this.isIndexValid(this.pool, 'idx_client_connection_captured', 'client_snapshots');
+  }
+
+  /** Whether `indexName` exists on `tableName` and is VALID (a usable, finished build). */
+  private async isIndexValid(
+    queryable: Pick<ClientBase, 'query'>,
+    indexName: string,
+    tableName: string,
+  ): Promise<boolean> {
+    // Resolved through the table itself (search_path), so a per-tenant schema
+    // never reads another schema's index of the same name.
+    const result = await queryable.query(
+      `SELECT i.indisvalid AS valid
+         FROM pg_index i
+         JOIN pg_class c ON c.oid = i.indexrelid
+        WHERE i.indrelid = $1::regclass
+          AND c.relname = $2`,
+      [tableName, indexName],
+    );
+    return result.rows[0]?.valid === true;
   }
 
   /**
@@ -1200,6 +1790,33 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
    * one target cannot have all of them keyed, so the first keeps the
    * discriminator and the rest stay NULL, outside the partial index.
    */
+  private async hasAnomalyKindColumn(): Promise<boolean> {
+    if (!this.pool) return false;
+    const { rows } = await this.pool.query(
+      `SELECT 1 FROM information_schema.columns
+       WHERE table_schema = current_schema() AND table_name = 'anomaly_events' AND column_name = 'kind'`,
+    );
+    return rows.length > 0;
+  }
+
+  private async addAnomalyKindColumn(): Promise<void> {
+    if (!this.pool) return;
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('ALTER TABLE anomaly_events ADD COLUMN IF NOT EXISTS kind TEXT');
+      for (const sql of POSTGRES_LEGACY_ANOMALY_BACKFILL) {
+        await client.query(sql);
+      }
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
   private async backfillMemoryProposalDiscriminators(): Promise<void> {
     if (!this.pool) {
       return;
@@ -1248,6 +1865,88 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
           `already duplicates of another pending row, or an unparseable payload.`,
       );
     }
+  }
+
+  private async ensureActivityActorVia(): Promise<void> {
+    if (!this.pool) return;
+    const unvalidated = await this.inTransaction(async (client) => {
+      const checks = await client.query(
+        `SELECT quote_ident(c.conname) AS name, c.convalidated AS validated,
+           pg_get_constraintdef(c.oid) AS def
+         FROM pg_constraint c
+         JOIN pg_class t ON c.conrelid = t.oid
+         JOIN pg_namespace n ON n.oid = t.relnamespace
+         WHERE t.relname = 'activity_events' AND n.nspname = current_schema() AND c.contype = 'c'`,
+      );
+      const viaChecks = checks.rows.filter((row) => String(row.def).includes('actor_via'));
+      const current = viaChecks.find((row) => String(row.def).includes("'anonymous'"));
+      if (current) return current.validated ? null : String(current.name);
+      for (const row of viaChecks) {
+        await client.query(`ALTER TABLE activity_events DROP CONSTRAINT ${row.name}`);
+      }
+      await client.query(
+        `ALTER TABLE activity_events ADD CONSTRAINT activity_events_actor_via_check
+         CHECK (actor_via IN ('session', 'token', 'cli', 'system', 'anonymous')) NOT VALID`,
+      );
+      return 'activity_events_actor_via_check';
+    });
+    if (unvalidated !== null) {
+      await this.pool.query(`ALTER TABLE activity_events VALIDATE CONSTRAINT ${unvalidated}`);
+    }
+  }
+
+  private async inTransaction<T>(work: (client: PoolClient) => Promise<T>): Promise<T> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const result = await work(client);
+      await client.query('COMMIT');
+      return result;
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  private async ensurePlacementPolicies(): Promise<void> {
+    if (!this.pool) return;
+    await this.inTransaction(async (client) => {
+      const existed = await client.query(
+        `SELECT 1 FROM information_schema.tables
+         WHERE table_schema = current_schema() AND table_name = 'placement_policies'`,
+      );
+      await client.query(`
+        CREATE TABLE IF NOT EXISTS placement_policies (
+          connection_id TEXT PRIMARY KEY,
+          mode TEXT NOT NULL,
+          policy TEXT,
+          version INTEGER NOT NULL DEFAULT 0,
+          updated_at BIGINT NOT NULL,
+          paused_at BIGINT,
+          auto_opt_in TEXT,
+          auto_drop TEXT
+        )
+      `);
+      await client.query(`
+        ALTER TABLE placement_policies
+          ADD COLUMN IF NOT EXISTS policy TEXT,
+          ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 0,
+          ADD COLUMN IF NOT EXISTS paused_at BIGINT,
+          ADD COLUMN IF NOT EXISTS auto_opt_in TEXT,
+          ADD COLUMN IF NOT EXISTS auto_drop TEXT
+      `);
+      if (existed.rowCount === 0) {
+        await client.query(
+          `INSERT INTO placement_policies (connection_id, mode, updated_at)
+           SELECT id, 'recommend', $1 FROM connections WHERE membership IS NULL
+           ON CONFLICT (connection_id) DO NOTHING`,
+          [Date.now()],
+        );
+      }
+    });
   }
 
   private async createSchema(): Promise<void> {
@@ -1341,6 +2040,30 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       CREATE INDEX IF NOT EXISTS idx_client_cmd ON client_snapshots(cmd);
       CREATE INDEX IF NOT EXISTS idx_client_captured_at_cmd ON client_snapshots(captured_at, cmd);
       CREATE INDEX IF NOT EXISTS idx_client_connection_id ON client_snapshots(connection_id);
+      -- idx_client_connection_captured (and idx_acl_connection_captured) are
+      -- built separately, CONCURRENTLY, after startup — see
+      -- ensureAnalyticsIndexes(). These tables reach tens of millions of rows.
+
+      -- One row per connection per fixed 5-minute bucket, folded from
+      -- client_snapshots by the background rollup aggregator.
+      CREATE TABLE IF NOT EXISTS client_analytics_rollups (
+        connection_id TEXT NOT NULL,
+        bucket_start BIGINT NOT NULL,
+        first_captured_at BIGINT NOT NULL,
+        last_captured_at BIGINT NOT NULL,
+        batch_count INTEGER NOT NULL,
+        row_count INTEGER NOT NULL,
+        last_connections INTEGER NOT NULL,
+        peak_connections INTEGER NOT NULL,
+        peak_captured_at BIGINT NOT NULL,
+        by_name JSONB NOT NULL,
+        by_user JSONB NOT NULL,
+        by_user_name JSONB NOT NULL,
+        ips JSONB NOT NULL,
+        updated_at BIGINT NOT NULL,
+        PRIMARY KEY (connection_id, bucket_start)
+      );
+      CREATE INDEX IF NOT EXISTS idx_client_rollups_bucket ON client_analytics_rollups(bucket_start);
 
       -- Anomaly Events Table
       CREATE TABLE IF NOT EXISTS anomaly_events (
@@ -1366,12 +2089,27 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         created_at TIMESTAMPTZ DEFAULT NOW()
       );
 
+      ALTER TABLE anomaly_events ADD COLUMN IF NOT EXISTS replica_addr TEXT;
+      ALTER TABLE anomaly_events ADD COLUMN IF NOT EXISTS node_addr TEXT;
+      ALTER TABLE anomaly_events ADD COLUMN IF NOT EXISTS node TEXT;
+      ALTER TABLE anomaly_events ADD COLUMN IF NOT EXISTS dedupe_key TEXT;
+      ALTER TABLE anomaly_events ADD COLUMN IF NOT EXISTS commands TEXT[];
+      ALTER TABLE anomaly_events ADD COLUMN IF NOT EXISTS event_sequence BIGINT;
+      ALTER TABLE anomaly_events ADD COLUMN IF NOT EXISTS retry_trigger TEXT;
+      ALTER TABLE anomaly_events ADD COLUMN IF NOT EXISTS fleet_episode_id TEXT;
+      ALTER TABLE anomaly_events ADD COLUMN IF NOT EXISTS cluster_wide BOOLEAN;
+      ALTER TABLE anomaly_events ADD COLUMN IF NOT EXISTS affected_connections INTEGER;
+      ALTER TABLE anomaly_events ADD COLUMN IF NOT EXISTS scope_connections INTEGER;
+      ALTER TABLE anomaly_events ADD COLUMN IF NOT EXISTS fleet_joined_late BOOLEAN;
+      CREATE INDEX IF NOT EXISTS idx_anomaly_events_fleet_episode ON anomaly_events(fleet_episode_id);
+
       CREATE INDEX IF NOT EXISTS idx_anomaly_events_timestamp ON anomaly_events(timestamp DESC);
       CREATE INDEX IF NOT EXISTS idx_anomaly_events_severity ON anomaly_events(severity, timestamp DESC);
       CREATE INDEX IF NOT EXISTS idx_anomaly_events_metric ON anomaly_events(metric_type, timestamp DESC);
       CREATE INDEX IF NOT EXISTS idx_anomaly_events_correlation ON anomaly_events(correlation_id);
       CREATE INDEX IF NOT EXISTS idx_anomaly_events_unresolved ON anomaly_events(resolved, timestamp DESC) WHERE NOT resolved;
       CREATE INDEX IF NOT EXISTS idx_anomaly_events_connection_id ON anomaly_events(connection_id);
+      CREATE INDEX IF NOT EXISTS idx_anomaly_events_created_at ON anomaly_events(created_at);
 
       -- Bulk-Delete Audit Table (one row per execute run of the SCANDEL-style tool)
       CREATE TABLE IF NOT EXISTS bulk_delete_audits (
@@ -1413,6 +2151,18 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         connection_id TEXT NOT NULL DEFAULT 'env-default',
         created_at TIMESTAMPTZ DEFAULT NOW()
       );
+
+      ALTER TABLE correlated_anomaly_groups ADD COLUMN IF NOT EXISTS anomaly_ids TEXT[];
+      CREATE TABLE IF NOT EXISTS incident_boundaries (
+        scope_id TEXT NOT NULL,
+        started_at BIGINT NOT NULL,
+        anomaly_id TEXT NOT NULL,
+        PRIMARY KEY (scope_id, started_at, anomaly_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_incident_boundaries_started_at ON incident_boundaries(started_at);
+
+      ALTER TABLE correlated_anomaly_groups ADD COLUMN IF NOT EXISTS scope_id TEXT;
+      ALTER TABLE anomaly_events ADD COLUMN IF NOT EXISTS scope_id TEXT;
 
       CREATE INDEX IF NOT EXISTS idx_correlated_groups_timestamp ON correlated_anomaly_groups(timestamp DESC);
       CREATE INDEX IF NOT EXISTS idx_correlated_groups_pattern ON correlated_anomaly_groups(pattern, timestamp DESC);
@@ -1532,6 +2282,95 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         updated_at BIGINT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS kv_cache_engines (
+        id TEXT PRIMARY KEY,
+        connection_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        source TEXT NOT NULL,
+        scrape_url TEXT,
+        scrape_auth_header TEXT,
+        scrape_auth_encrypted BOOLEAN NOT NULL DEFAULT FALSE,
+        otlp_engine_id TEXT,
+        enabled BOOLEAN NOT NULL DEFAULT TRUE,
+        created_at BIGINT NOT NULL,
+        last_seen_at BIGINT,
+        last_error TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_kv_cache_engines_conn ON kv_cache_engines(connection_id);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_kv_cache_engines_otlp ON kv_cache_engines(otlp_engine_id);
+
+      CREATE TABLE IF NOT EXISTS kv_cache_engine_samples (
+        id BIGSERIAL PRIMARY KEY,
+        engine_id TEXT NOT NULL,
+        connection_id TEXT NOT NULL,
+        model_name TEXT NOT NULL,
+        timestamp BIGINT NOT NULL,
+        requested_tokens DOUBLE PRECISION NOT NULL,
+        hit_tokens DOUBLE PRECISION NOT NULL,
+        lookup_tokens DOUBLE PRECISION NOT NULL,
+        lookup_hits DOUBLE PRECISION NOT NULL,
+        remote_read_bytes DOUBLE PRECISION NOT NULL,
+        remote_write_bytes DOUBLE PRECISION NOT NULL,
+        remote_read_requests DOUBLE PRECISION NOT NULL,
+        remote_write_requests DOUBLE PRECISION NOT NULL,
+        remote_ping_errors DOUBLE PRECISION NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_kv_cache_samples_conn_ts ON kv_cache_engine_samples(connection_id, timestamp);
+      CREATE INDEX IF NOT EXISTS idx_kv_cache_samples_engine_ts ON kv_cache_engine_samples(engine_id, timestamp);
+      CREATE INDEX IF NOT EXISTS idx_kv_cache_samples_ts ON kv_cache_engine_samples(timestamp);
+
+      CREATE TABLE IF NOT EXISTS kv_cache_footprint_snapshots (
+        id BIGSERIAL PRIMARY KEY,
+        connection_id TEXT NOT NULL,
+        timestamp BIGINT NOT NULL,
+        detected BOOLEAN NOT NULL,
+        layout TEXT,
+        scanned_keys BIGINT NOT NULL,
+        matched_keys BIGINT NOT NULL,
+        sampled_keys BIGINT NOT NULL,
+        scan_complete BOOLEAN NOT NULL,
+        primaries_scanned INTEGER NOT NULL DEFAULT 1,
+        primaries_total INTEGER,
+        chunks_est DOUBLE PRECISION NOT NULL,
+        bytes_est DOUBLE PRECISION,
+        used_memory DOUBLE PRECISION NOT NULL,
+        maxmemory DOUBLE PRECISION NOT NULL,
+        maxmemory_policy TEXT NOT NULL,
+        lmcache_memory_share DOUBLE PRECISION,
+        no_ttl_ratio DOUBLE PRECISION,
+        orphan_ratio DOUBLE PRECISION,
+        evicted_keys_delta DOUBLE PRECISION,
+        evicted_keys_interval_ms BIGINT,
+        other_dbs JSONB NOT NULL,
+        per_model JSONB NOT NULL
+      );
+      ALTER TABLE kv_cache_footprint_snapshots ADD COLUMN IF NOT EXISTS primaries_scanned INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE kv_cache_footprint_snapshots ADD COLUMN IF NOT EXISTS primaries_total INTEGER;
+      ALTER TABLE kv_cache_footprint_snapshots ADD COLUMN IF NOT EXISTS evicted_keys_interval_ms BIGINT;
+      CREATE INDEX IF NOT EXISTS idx_kv_cache_footprint_conn_ts ON kv_cache_footprint_snapshots(connection_id, timestamp);
+      CREATE INDEX IF NOT EXISTS idx_kv_cache_footprint_ts ON kv_cache_footprint_snapshots(timestamp);
+
+      CREATE TABLE IF NOT EXISTS kv_cache_settings (
+        connection_id TEXT PRIMARY KEY,
+        hit_rate_alert_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+        hit_rate_threshold DOUBLE PRECISION NOT NULL DEFAULT 0.2,
+        eviction_alert_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+        updated_at BIGINT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS session_explorer_namespaces (
+        id TEXT PRIMARY KEY,
+        connection_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        pattern TEXT NOT NULL,
+        preset TEXT NOT NULL,
+        custom_schema JSONB,
+        oversize_threshold_bytes BIGINT NOT NULL DEFAULT 1048576,
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_session_explorer_namespaces_conn
+        ON session_explorer_namespaces(connection_id);
+
       CREATE TABLE IF NOT EXISTS webhooks (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
         name VARCHAR(255) NOT NULL,
@@ -1591,8 +2430,9 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         captured_at BIGINT NOT NULL,
         source_host TEXT NOT NULL,
         source_port INTEGER NOT NULL,
+        source_run_id TEXT NOT NULL DEFAULT '',
         connection_id TEXT NOT NULL DEFAULT 'env-default',
-        UNIQUE(slowlog_id, source_host, source_port, connection_id)
+        UNIQUE(slowlog_id, source_host, source_port, source_run_id, connection_id)
       );
 
       CREATE INDEX IF NOT EXISTS idx_slowlog_timestamp ON slow_log_entries(timestamp DESC);
@@ -1602,43 +2442,13 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       CREATE INDEX IF NOT EXISTS idx_slowlog_captured_at ON slow_log_entries(captured_at DESC);
       CREATE INDEX IF NOT EXISTS idx_slowlog_connection_id ON slow_log_entries(connection_id);
 
-      -- Drop old unique constraint without connection_id if it exists
-      DO $$
-      BEGIN
-        ALTER TABLE slow_log_entries
-        DROP CONSTRAINT IF EXISTS slow_log_entries_slowlog_id_source_host_source_port_key;
-      EXCEPTION WHEN undefined_object THEN
-        -- Constraint doesn't exist, ignore
-      END $$;
-
-      -- Add unique constraint if missing (for tables created before this constraint was added)
-      DO $$
-      BEGIN
-        IF NOT EXISTS (
-          SELECT 1 FROM pg_constraint c
-          JOIN pg_class t ON c.conrelid = t.oid
-          WHERE t.relname = 'slow_log_entries'
-            AND c.contype = 'u'
-            AND c.conkey @> ARRAY(
-              SELECT attnum FROM pg_attribute
-              WHERE attrelid = t.oid AND attname IN ('slowlog_id', 'source_host', 'source_port', 'connection_id')
-            )
-        ) THEN
-          -- Remove duplicates first (keep the one with highest pk)
-          DELETE FROM slow_log_entries a USING slow_log_entries b
-          WHERE a.pk < b.pk
-            AND a.slowlog_id = b.slowlog_id
-            AND a.source_host = b.source_host
-            AND a.source_port = b.source_port
-            AND a.connection_id = b.connection_id;
-
-          ALTER TABLE slow_log_entries
-          ADD CONSTRAINT slow_log_entries_slowlog_id_source_host_source_port_conn_key
-          UNIQUE (slowlog_id, source_host, source_port, connection_id);
-        END IF;
-      EXCEPTION WHEN duplicate_object THEN
-        -- Constraint already exists, ignore
-      END $$;
+      -- Log IDs are per server process: source_run_id (INFO server run_id) joins
+      -- the unique key, so the same id from two processes behind one address
+      -- (a restart, a reused pod IP) is kept. Legacy rows keep source_run_id = ''.
+      -- The widened key and the lookup indexes are built CONCURRENTLY after this
+      -- batch, and the narrower legacy keys dropped, see migrateLogSourceKeys()
+      -- and ensureAnalyticsIndexes().
+      ALTER TABLE slow_log_entries ADD COLUMN IF NOT EXISTS source_run_id TEXT NOT NULL DEFAULT '';
 
       -- Command Log Entries Table (Valkey-specific)
       CREATE TABLE IF NOT EXISTS command_log_entries (
@@ -1653,8 +2463,9 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         captured_at BIGINT NOT NULL,
         source_host TEXT NOT NULL,
         source_port INTEGER NOT NULL,
+        source_run_id TEXT NOT NULL DEFAULT '',
         connection_id TEXT NOT NULL DEFAULT 'env-default',
-        UNIQUE(commandlog_id, log_type, source_host, source_port, connection_id)
+        UNIQUE(commandlog_id, log_type, source_host, source_port, source_run_id, connection_id)
       );
 
       CREATE INDEX IF NOT EXISTS idx_commandlog_timestamp ON command_log_entries(timestamp DESC);
@@ -1664,44 +2475,8 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       CREATE INDEX IF NOT EXISTS idx_commandlog_captured_at ON command_log_entries(captured_at DESC);
       CREATE INDEX IF NOT EXISTS idx_commandlog_connection_id ON command_log_entries(connection_id);
 
-      -- Drop old unique constraint without connection_id if it exists
-      DO $$
-      BEGIN
-        ALTER TABLE command_log_entries
-        DROP CONSTRAINT IF EXISTS command_log_entries_commandlog_id_log_type_source_host_sour_key;
-      EXCEPTION WHEN undefined_object THEN
-        -- Constraint doesn't exist, ignore
-      END $$;
-
-      -- Add unique constraint if missing (for tables created before this constraint was added)
-      DO $$
-      BEGIN
-        IF NOT EXISTS (
-          SELECT 1 FROM pg_constraint c
-          JOIN pg_class t ON c.conrelid = t.oid
-          WHERE t.relname = 'command_log_entries'
-            AND c.contype = 'u'
-            AND c.conkey @> ARRAY(
-              SELECT attnum FROM pg_attribute
-              WHERE attrelid = t.oid AND attname IN ('commandlog_id', 'log_type', 'source_host', 'source_port', 'connection_id')
-            )
-        ) THEN
-          -- Remove duplicates first (keep the one with highest pk)
-          DELETE FROM command_log_entries a USING command_log_entries b
-          WHERE a.pk < b.pk
-            AND a.commandlog_id = b.commandlog_id
-            AND a.log_type = b.log_type
-            AND a.source_host = b.source_host
-            AND a.source_port = b.source_port
-            AND a.connection_id = b.connection_id;
-
-          ALTER TABLE command_log_entries
-          ADD CONSTRAINT command_log_entries_cmdlog_id_type_host_port_conn_key
-          UNIQUE (commandlog_id, log_type, source_host, source_port, connection_id);
-        END IF;
-      EXCEPTION WHEN duplicate_object THEN
-        -- Constraint already exists, ignore
-      END $$;
+      -- See slow_log_entries: the widened key is built by migrateLogSourceKeys().
+      ALTER TABLE command_log_entries ADD COLUMN IF NOT EXISTS source_run_id TEXT NOT NULL DEFAULT '';
 
       -- Latency Snapshots Table
       CREATE TABLE IF NOT EXISTS latency_snapshots (
@@ -1786,6 +2561,26 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         ON latency_stats_samples(connection_id, captured_at);
       CREATE INDEX IF NOT EXISTS idx_latstat_captured_at_global
         ON latency_stats_samples(captured_at);
+
+      CREATE TABLE IF NOT EXISTS replication_divergence_windows (
+        id UUID PRIMARY KEY,
+        connection_id TEXT NOT NULL,
+        replica_addr TEXT NOT NULL,
+        window_start BIGINT NOT NULL,
+        window_end BIGINT NOT NULL,
+        gap_bytes DOUBLE PRECISION NOT NULL,
+        bytes_per_sec DOUBLE PRECISION,
+        seconds_behind DOUBLE PRECISION
+      );
+      ALTER TABLE replication_divergence_windows ADD COLUMN IF NOT EXISTS replica_gap_bytes DOUBLE PRECISION;
+      ALTER TABLE replication_divergence_windows ADD COLUMN IF NOT EXISTS replica_view TEXT;
+
+      CREATE INDEX IF NOT EXISTS idx_repl_div_replica_end
+        ON replication_divergence_windows(connection_id, replica_addr, window_end);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_repl_div_window
+        ON replication_divergence_windows(connection_id, replica_addr, window_start, window_end);
+      CREATE INDEX IF NOT EXISTS idx_repl_div_end
+        ON replication_divergence_windows(window_end);
 
       CREATE TABLE IF NOT EXISTS ai_cache_samples (
         id UUID PRIMARY KEY,
@@ -1968,9 +2763,13 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
 
       ALTER TABLE connections ADD COLUMN IF NOT EXISTS auto_register_nodes BOOLEAN;
       ALTER TABLE connections ADD COLUMN IF NOT EXISTS membership TEXT;
+      ALTER TABLE connections ADD COLUMN IF NOT EXISTS node_availability_zones TEXT;
       ALTER TABLE connections ADD COLUMN IF NOT EXISTS node_username TEXT;
       ALTER TABLE connections ADD COLUMN IF NOT EXISTS node_password TEXT;
       ALTER TABLE connections ADD COLUMN IF NOT EXISTS node_password_encrypted BOOLEAN;
+      -- Migration: custom CA / client certificate material and auth mode (mTLS).
+      ALTER TABLE connections ADD COLUMN IF NOT EXISTS tls_config TEXT;
+      ALTER TABLE connections ADD COLUMN IF NOT EXISTS auth_mode TEXT;
 
       CREATE INDEX IF NOT EXISTS idx_connections_is_default ON connections(is_default);
 
@@ -2236,7 +3035,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         occurred_at BIGINT NOT NULL,
         actor_user_id TEXT NOT NULL,
         actor_email TEXT NOT NULL,
-        actor_via VARCHAR(20) NOT NULL CHECK (actor_via IN ('session', 'token', 'cli')),
+        actor_via VARCHAR(20) NOT NULL CHECK (actor_via IN ('session', 'token', 'cli', 'system', 'anonymous')),
         token_id TEXT,
         action TEXT NOT NULL,
         target_type TEXT,
@@ -2253,6 +3052,95 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         ON activity_events(actor_user_id, occurred_at);
       CREATE INDEX IF NOT EXISTS idx_activity_events_connection
         ON activity_events(connection_id, occurred_at);
+
+      CREATE TABLE IF NOT EXISTS placement_actions (
+        id TEXT PRIMARY KEY,
+        connection_id TEXT NOT NULL,
+        cluster_nodes TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        state TEXT NOT NULL,
+        mode_at_creation TEXT NOT NULL,
+        plan TEXT,
+        policy_snapshot TEXT NOT NULL,
+        policy_version INTEGER NOT NULL,
+        gate_decisions TEXT NOT NULL,
+        approved_by TEXT,
+        proposed_by TEXT,
+        load_before TEXT,
+        load_projected TEXT,
+        load_measured TEXT,
+        verdict TEXT,
+        source_shard_id TEXT NOT NULL,
+        rollback_of TEXT,
+        rolled_back_by TEXT,
+        created_at BIGINT NOT NULL,
+        approved_at BIGINT,
+        started_at BIGINT,
+        ended_at BIGINT,
+        verified_at BIGINT,
+        anomaly_event_ids TEXT NOT NULL,
+        message TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_placement_actions_connection
+        ON placement_actions(connection_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_placement_actions_source_shard
+        ON placement_actions(source_shard_id);
+      CREATE INDEX IF NOT EXISTS idx_placement_actions_state
+        ON placement_actions(state);
+
+      CREATE TABLE IF NOT EXISTS placement_steps (
+        action_id TEXT NOT NULL,
+        step_index INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        source_node_id TEXT NOT NULL,
+        target_node_id TEXT NOT NULL,
+        target_shard_id TEXT NOT NULL,
+        target_addr TEXT NOT NULL,
+        ranges TEXT NOT NULL,
+        jobs_before TEXT,
+        job TEXT,
+        cancel_requested_at BIGINT,
+        cancel_accepted_at BIGINT,
+        cancel_maybe_sent_at BIGINT,
+        failed_before_cancel TEXT,
+        bytes_estimated DOUBLE PRECISION NOT NULL,
+        keys_moved BIGINT NOT NULL,
+        slots_moved INTEGER NOT NULL,
+        slot_cpu_before DOUBLE PRECISION NOT NULL,
+        sending_at BIGINT,
+        claim_order BIGINT,
+        started_at BIGINT,
+        ended_at BIGINT,
+        PRIMARY KEY (action_id, step_index)
+      );
+
+      ALTER TABLE placement_steps ADD COLUMN IF NOT EXISTS claim_order BIGINT;
+      ALTER TABLE placement_actions ADD COLUMN IF NOT EXISTS proposed_by TEXT;
+      ALTER TABLE placement_steps ADD COLUMN IF NOT EXISTS cancel_maybe_sent_at BIGINT;
+
+      CREATE TABLE IF NOT EXISTS placement_locks (
+        node_id TEXT PRIMARY KEY,
+        action_id TEXT NOT NULL,
+        acquired_at BIGINT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_placement_locks_action
+        ON placement_locks(action_id);
+
+      ${ACTIONS_DDL}
+
+      ${SCALE_RECOMMENDATION_DDL}
+      ${SCALE_RECOMMENDATION_ADDED_COLUMNS.map(
+        ([column, type]) =>
+          `ALTER TABLE scale_recommendations ADD COLUMN IF NOT EXISTS ${column} ${type};`,
+      ).join('\n      ')}
+      ${SCALE_RECOMMENDATION_INDEX_DDL}
+      ${LOAD_SAMPLE_ADDED_COLUMNS.map(
+        ([column, type]) =>
+          `ALTER TABLE cluster_node_load_samples ADD COLUMN IF NOT EXISTS ${column} ${type};`,
+      ).join('\n      ')}
+      CREATE INDEX IF NOT EXISTS idx_cluster_node_load_samples_unstamped
+        ON cluster_node_load_samples(cluster_id, timestamp)
+        WHERE commit_xid IS NULL;
     `);
   }
 
@@ -2362,99 +3250,39 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
 
   async saveAnomalyEvent(event: StoredAnomalyEvent, connectionId: string): Promise<string> {
     if (!this.pool) throw new Error('Database not initialized');
-
-    await this.pool.query(
-      `INSERT INTO anomaly_events (
-        id, timestamp, metric_type, anomaly_type, severity,
-        value, baseline, std_dev, z_score, threshold,
-        message, correlation_id, related_metrics,
-        resolved, resolved_at, duration_ms,
-        source_host, source_port, connection_id
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
-      ON CONFLICT (id) DO UPDATE SET
-        correlation_id = COALESCE(EXCLUDED.correlation_id, anomaly_events.correlation_id),
-        related_metrics = COALESCE(EXCLUDED.related_metrics, anomaly_events.related_metrics),
-        resolved = EXCLUDED.resolved,
-        resolved_at = EXCLUDED.resolved_at,
-        duration_ms = EXCLUDED.duration_ms`,
-      [
-        event.id,
-        event.timestamp,
-        event.metricType,
-        event.anomalyType,
-        event.severity,
-        event.value,
-        event.baseline,
-        event.stdDev,
-        event.zScore,
-        event.threshold,
-        event.message,
-        event.correlationId || null,
-        event.relatedMetrics || [],
-        event.resolved,
-        event.resolvedAt || null,
-        event.durationMs || null,
-        event.sourceHost || null,
-        event.sourcePort || null,
-        connectionId,
-      ],
-    );
-
+    await this.pool.query(ANOMALY_EVENT_UPSERT, anomalyEventParams(event, connectionId));
     return event.id;
+  }
+
+  async saveAnomalyEventIfNoneOpen(
+    event: StoredAnomalyEvent,
+    connectionId: string,
+  ): Promise<boolean> {
+    const dedupeKey = event.dedupeKey;
+    return this.inTransaction(async (client) => {
+      if (dedupeKey !== undefined) {
+        await client.query(
+          `SELECT pg_advisory_xact_lock(hashtext('betterdb.anomaly-open:' || current_schema() || ':' || $1 || ':' || $2))`,
+          [connectionId, dedupeKey],
+        );
+        const open = await client.query(
+          `SELECT 1 FROM anomaly_events
+           WHERE connection_id = $1 AND dedupe_key = $2 AND resolved = false
+           LIMIT 1`,
+          [connectionId, dedupeKey],
+        );
+        if ((open.rowCount ?? 0) > 0) return false;
+      }
+      await client.query(ANOMALY_EVENT_UPSERT, anomalyEventParams(event, connectionId));
+      return true;
+    });
   }
 
   async saveAnomalyEvents(events: StoredAnomalyEvent[], connectionId: string): Promise<number> {
     if (!this.pool || events.length === 0) return 0;
-
-    const values: any[] = [];
-    const placeholders: string[] = [];
-    let paramIndex = 1;
-
-    for (const event of events) {
-      placeholders.push(`(
-        $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++},
-        $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++},
-        $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++},
-        $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}
-      )`);
-      values.push(
-        event.id,
-        event.timestamp,
-        event.metricType,
-        event.anomalyType,
-        event.severity,
-        event.value,
-        event.baseline,
-        event.stdDev,
-        event.zScore,
-        event.threshold,
-        event.message,
-        event.correlationId || null,
-        event.relatedMetrics || [],
-        event.resolved,
-        event.resolvedAt || null,
-        event.durationMs || null,
-        event.sourceHost || null,
-        event.sourcePort || null,
-        connectionId,
-      );
-    }
-
     const result = await this.pool.query(
-      `INSERT INTO anomaly_events (
-        id, timestamp, metric_type, anomaly_type, severity,
-        value, baseline, std_dev, z_score, threshold,
-        message, correlation_id, related_metrics,
-        resolved, resolved_at, duration_ms,
-        source_host, source_port, connection_id
-      ) VALUES ${placeholders.join(', ')}
-      ON CONFLICT (id) DO UPDATE SET
-        correlation_id = COALESCE(EXCLUDED.correlation_id, anomaly_events.correlation_id),
-        related_metrics = COALESCE(EXCLUDED.related_metrics, anomaly_events.related_metrics),
-        resolved = EXCLUDED.resolved,
-        resolved_at = EXCLUDED.resolved_at,
-        duration_ms = EXCLUDED.duration_ms`,
-      values,
+      anomalyEventUpsert(events.length),
+      events.flatMap((event) => anomalyEventParams(event, connectionId)),
     );
 
     return result.rowCount ?? 0;
@@ -2479,6 +3307,10 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       conditions.push(`timestamp <= $${paramIndex++}`);
       params.push(options.endTime);
     }
+    if (options.savedAfter !== undefined) {
+      conditions.push(`created_at >= to_timestamp($${paramIndex++} / 1000.0)`);
+      params.push(options.savedAfter);
+    }
     if (options.severity) {
       conditions.push(`severity = $${paramIndex++}`);
       params.push(options.severity);
@@ -2491,6 +3323,43 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       conditions.push(`resolved = $${paramIndex++}`);
       params.push(options.resolved);
     }
+    if (options.scope) {
+      conditions.push(`(scope_id = $${paramIndex++} OR connection_id = ANY($${paramIndex++}))`);
+      params.push(options.scope.id, options.scope.connectionIds);
+    }
+    if (options.nodeAddr) {
+      conditions.push(`node_addr = $${paramIndex++}`);
+      params.push(options.nodeAddr);
+    } else if (options.nodeAddr !== undefined) {
+      conditions.push("(node_addr IS NULL OR node_addr = '')");
+    }
+    if (options.commands?.length) {
+      conditions.push(`commands = $${paramIndex++}::text[]`);
+      params.push(options.commands);
+    } else if (options.commands !== undefined) {
+      conditions.push('(commands IS NULL OR cardinality(commands) = 0)');
+    }
+    if (options.dedupeKeys) {
+      conditions.push(`dedupe_key = ANY($${paramIndex++}::text[])`);
+      params.push(options.dedupeKeys);
+    }
+    if (options.excludeFleetMembers) {
+      conditions.push('fleet_episode_id IS NULL');
+    }
+    if (options.fleetEpisodeId) {
+      const episode = paramIndex++;
+      conditions.push(`(id::text = $${episode} OR fleet_episode_id = $${episode})`);
+      params.push(options.fleetEpisodeId);
+    }
+    const direction = options.order === 'asc' ? 'ASC' : 'DESC';
+    if (options.after) {
+      const past = direction === 'ASC' ? '>' : '<';
+      const time = paramIndex++;
+      conditions.push(
+        `(timestamp ${past} $${time} OR (timestamp = $${time} AND id ${past} $${paramIndex++}))`,
+      );
+      params.push(options.after.timestamp, options.after.id);
+    }
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
     const limit = options.limit ?? 100;
@@ -2500,12 +3369,13 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       `SELECT
         id, timestamp, metric_type, anomaly_type, severity,
         value, baseline, std_dev, z_score, threshold,
-        message, correlation_id, related_metrics,
+        message, correlation_id, related_metrics, replica_addr, node_addr, node, dedupe_key, commands, event_sequence,
+        kind, retry_trigger, fleet_episode_id, cluster_wide, affected_connections, scope_connections, fleet_joined_late,
         resolved, resolved_at, duration_ms,
-        source_host, source_port, connection_id
+        source_host, source_port, connection_id, scope_id
       FROM anomaly_events
       ${whereClause}
-      ORDER BY timestamp DESC
+      ORDER BY timestamp ${direction}, id ${direction}
       LIMIT $${paramIndex++} OFFSET $${paramIndex++}`,
       [...params, limit, offset],
     );
@@ -2603,15 +3473,29 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     const existing = await this.pool.query('SELECT 1 FROM anomaly_events WHERE id = $1', [id]);
     return (existing.rowCount ?? 0) > 0;
   }
+  async resolveOpenAnomaly(id: string, resolvedAt: number): Promise<boolean> {
+    if (!this.pool) throw new Error('Database not initialized');
+
+    const result = await this.pool.query(
+      `UPDATE anomaly_events
+       SET resolved = true, resolved_at = $2, duration_ms = $2 - timestamp
+       WHERE id = $1 AND resolved = false`,
+      [id, resolvedAt],
+    );
+    return (result.rowCount ?? 0) > 0;
+  }
+
 
   async pruneOldAnomalyEvents(cutoffTimestamp: number, connectionId?: string): Promise<number> {
     if (!this.pool) throw new Error('Database not initialized');
 
     if (connectionId) {
-      return chunkedPostgresDelete(this.pool, 'anomaly_events', 'timestamp < $1 AND connection_id = $2', [
-        cutoffTimestamp,
-        connectionId,
-      ]);
+      return chunkedPostgresDelete(
+        this.pool,
+        'anomaly_events',
+        'timestamp < $1 AND connection_id = $2',
+        [cutoffTimestamp, connectionId],
+      );
     }
 
     return chunkedPostgresDelete(this.pool, 'anomaly_events', 'timestamp < $1', [cutoffTimestamp]);
@@ -2624,12 +3508,14 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       `INSERT INTO correlated_anomaly_groups (
         correlation_id, timestamp, pattern, severity,
         diagnosis, recommendations, anomaly_count, metric_types,
-        source_host, source_port, connection_id
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+        source_host, source_port, connection_id, anomaly_ids, scope_id
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
       ON CONFLICT (correlation_id) DO UPDATE SET
         diagnosis = EXCLUDED.diagnosis,
         recommendations = EXCLUDED.recommendations,
-        anomaly_count = EXCLUDED.anomaly_count`,
+        anomaly_count = EXCLUDED.anomaly_count,
+        anomaly_ids = COALESCE(EXCLUDED.anomaly_ids, correlated_anomaly_groups.anomaly_ids),
+        scope_id = COALESCE(correlated_anomaly_groups.scope_id, EXCLUDED.scope_id)`,
       [
         group.correlationId,
         group.timestamp,
@@ -2642,13 +3528,17 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         group.sourceHost || null,
         group.sourcePort || null,
         connectionId,
+        group.anomalyIds ?? null,
+        group.scopeId ?? null,
       ],
     );
 
     return group.correlationId;
   }
 
-  async getCorrelatedGroups(options: AnomalyQueryOptions = {}): Promise<StoredCorrelatedGroup[]> {
+  async getCorrelatedGroups(
+    options: CorrelatedGroupQueryOptions = {},
+  ): Promise<StoredCorrelatedGroup[]> {
     if (!this.pool) throw new Error('Database not initialized');
 
     const conditions: string[] = [];
@@ -2675,6 +3565,23 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       conditions.push(`pattern = $${paramIndex++}`);
       params.push(options.pattern);
     }
+    if (options.scope) {
+      conditions.push(`(scope_id = $${paramIndex++} OR connection_id = ANY($${paramIndex++}))`);
+      params.push(options.scope.id, options.scope.connectionIds);
+    }
+    if (options.patterns) {
+      conditions.push(`pattern = ANY($${paramIndex++})`);
+      params.push(options.patterns);
+    }
+    if (options.involvingConnectionId) {
+      const caller = paramIndex++;
+      conditions.push(`(connection_id = $${caller} OR EXISTS (
+        SELECT 1 FROM anomaly_events member
+        WHERE member.correlation_id = correlated_anomaly_groups.correlation_id
+          AND member.connection_id = $${caller}
+      ))`);
+      params.push(options.involvingConnectionId);
+    }
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
     const limit = options.limit ?? 50;
@@ -2684,10 +3591,10 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       `SELECT
         correlation_id, timestamp, pattern, severity,
         diagnosis, recommendations, anomaly_count, metric_types,
-        source_host, source_port, connection_id
+        source_host, source_port, connection_id, anomaly_ids, scope_id
       FROM correlated_anomaly_groups
       ${whereClause}
-      ORDER BY timestamp DESC
+      ORDER BY timestamp DESC, correlation_id DESC
       LIMIT $${paramIndex++} OFFSET $${paramIndex++}`,
       [...params, limit, offset],
     );
@@ -2695,17 +3602,110 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     return result.rows.map((row) => this.mappers.mapCorrelatedGroupRow(row));
   }
 
+  async getCorrelatedGroupMembers(
+    correlationIds: string[],
+    anomalyIds: string[],
+    maxPerGroup: number,
+    maxRows: number,
+  ): Promise<StoredAnomalyEvent[]> {
+    if (!this.pool) throw new Error('Database not initialized');
+    if (correlationIds.length === 0 && anomalyIds.length === 0) return [];
+
+    const isUuid = (id: string) => /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id);
+    const result = await this.pool.query(
+      `SELECT
+        id, timestamp, metric_type, anomaly_type, severity,
+        value, baseline, std_dev, z_score, threshold,
+        message, correlation_id, related_metrics, replica_addr, node_addr, node, dedupe_key, commands, event_sequence,
+        kind, retry_trigger, fleet_episode_id, cluster_wide, affected_connections, scope_connections, fleet_joined_late,
+        resolved, resolved_at, duration_ms,
+        source_host, source_port, connection_id, scope_id
+      FROM (
+        SELECT *, ROW_NUMBER() OVER (
+          PARTITION BY COALESCE(correlation_id::text, id::text) ORDER BY timestamp DESC, id DESC
+        ) AS group_rank
+        FROM anomaly_events
+        WHERE correlation_id = ANY($1::uuid[]) OR id = ANY($2::uuid[])
+      ) ranked
+      WHERE group_rank <= $3
+      ORDER BY timestamp DESC, id DESC
+      LIMIT $4`,
+      [correlationIds, anomalyIds.filter(isUuid), maxPerGroup, maxRows],
+    );
+
+    return result.rows.map((row) => this.mappers.mapAnomalyEventRow(row)).reverse();
+  }
+
+  async saveIncidentBoundaries(boundaries: StoredIncidentBoundary[]): Promise<number> {
+    if (!this.pool) throw new Error('Database not initialized');
+    if (boundaries.length === 0) return 0;
+
+    const result = await this.pool.query(
+      `INSERT INTO incident_boundaries (scope_id, started_at, anomaly_id)
+       SELECT * FROM UNNEST($1::text[], $2::bigint[], $3::text[])
+       ON CONFLICT DO NOTHING`,
+      [
+        boundaries.map((b) => b.scopeId),
+        boundaries.map((b) => b.startedAt),
+        boundaries.map((b) => b.anomalyId),
+      ],
+    );
+    return result.rowCount ?? 0;
+  }
+
+  async getIncidentBoundaries(query: IncidentBoundaryQuery): Promise<StoredIncidentBoundary[]> {
+    if (!this.pool) throw new Error('Database not initialized');
+    if (query.scopeIds?.length === 0) return [];
+
+    const result = await this.pool.query(
+      `SELECT boundary.scope_id, boundary.started_at, boundary.anomaly_id,
+              e.metric_type, e.connection_id
+       FROM (
+         SELECT scope_id, started_at, anomaly_id FROM incident_boundaries
+         WHERE ($1::text[] IS NULL OR scope_id = ANY($1))
+           AND started_at >= $2
+           AND ($3::bigint IS NULL OR started_at <= $3)
+         UNION ALL
+         SELECT b.scope_id, b.started_at, b.anomaly_id
+         FROM incident_boundaries b
+         JOIN (
+           SELECT scope_id, MAX(started_at) AS started_at FROM incident_boundaries
+           WHERE ($1::text[] IS NULL OR scope_id = ANY($1)) AND started_at < $2
+           GROUP BY scope_id
+         ) latest ON b.scope_id = latest.scope_id AND b.started_at = latest.started_at
+       ) boundary
+       LEFT JOIN anomaly_events e ON e.id = CASE
+         WHEN boundary.anomaly_id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+         THEN boundary.anomaly_id::uuid
+       END
+       ORDER BY boundary.started_at ASC, boundary.anomaly_id ASC`,
+      [query.scopeIds ?? null, query.startTime, query.endTime ?? null],
+    );
+    return result.rows.map(toIncidentBoundary);
+  }
+
+  async pruneOldIncidentBoundaries(cutoffTimestamp: number): Promise<number> {
+    if (!this.pool) throw new Error('Database not initialized');
+    return chunkedPostgresDelete(this.pool, 'incident_boundaries', 'started_at < $1', [
+      cutoffTimestamp,
+    ]);
+  }
+
   async pruneOldCorrelatedGroups(cutoffTimestamp: number, connectionId?: string): Promise<number> {
     if (!this.pool) throw new Error('Database not initialized');
 
     if (connectionId) {
-      return chunkedPostgresDelete(this.pool, 'correlated_anomaly_groups', 'timestamp < $1 AND connection_id = $2', [
-        cutoffTimestamp,
-        connectionId,
-      ]);
+      return chunkedPostgresDelete(
+        this.pool,
+        'correlated_anomaly_groups',
+        'timestamp < $1 AND connection_id = $2',
+        [cutoffTimestamp, connectionId],
+      );
     }
 
-    return chunkedPostgresDelete(this.pool, 'correlated_anomaly_groups', 'timestamp < $1', [cutoffTimestamp]);
+    return chunkedPostgresDelete(this.pool, 'correlated_anomaly_groups', 'timestamp < $1', [
+      cutoffTimestamp,
+    ]);
   }
 
   async saveKeyPatternSnapshots(
@@ -3044,13 +4044,17 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (!this.pool) throw new Error('Database not initialized');
 
     if (connectionId) {
-      return chunkedPostgresDelete(this.pool, 'key_pattern_snapshots', 'timestamp < $1 AND connection_id = $2', [
-        cutoffTimestamp,
-        connectionId,
-      ]);
+      return chunkedPostgresDelete(
+        this.pool,
+        'key_pattern_snapshots',
+        'timestamp < $1 AND connection_id = $2',
+        [cutoffTimestamp, connectionId],
+      );
     }
 
-    return chunkedPostgresDelete(this.pool, 'key_pattern_snapshots', 'timestamp < $1', [cutoffTimestamp]);
+    return chunkedPostgresDelete(this.pool, 'key_pattern_snapshots', 'timestamp < $1', [
+      cutoffTimestamp,
+    ]);
   }
 
   async saveHotKeys(entries: HotKeyEntry[], connectionId: string): Promise<number> {
@@ -3222,10 +4226,12 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (!this.pool) throw new Error('Database not initialized');
 
     if (connectionId) {
-      return chunkedPostgresDelete(this.pool, 'hot_key_stats', 'captured_at < $1 AND connection_id = $2', [
-        cutoffTimestamp,
-        connectionId,
-      ]);
+      return chunkedPostgresDelete(
+        this.pool,
+        'hot_key_stats',
+        'captured_at < $1 AND connection_id = $2',
+        [cutoffTimestamp, connectionId],
+      );
     }
 
     return chunkedPostgresDelete(this.pool, 'hot_key_stats', 'captured_at < $1', [cutoffTimestamp]);
@@ -3329,6 +4335,11 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     return this.webhookRepo.getWebhooksByEvent(event, connectionId);
   }
 
+  async getScopedWebhooksByEvent(event: WebhookEventType): Promise<Webhook[]> {
+    if (!this.pool) throw new Error('Database not initialized');
+    return this.webhookRepo.getScopedWebhooksByEvent(event);
+  }
+
   async updateWebhook(
     id: string,
     updates: Partial<Omit<Webhook, 'id' | 'createdAt' | 'updatedAt'>>,
@@ -3395,9 +4406,9 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     return this.slowlogRepo.getSlowLogEntries(options);
   }
 
-  async getLatestSlowLogId(connectionId?: string): Promise<number | null> {
+  async getLatestSlowLogId(connectionId?: string, source?: LogSource): Promise<number | null> {
     if (!this.pool) throw new Error('Database not initialized');
-    return this.slowlogRepo.getLatestSlowLogId(connectionId);
+    return this.slowlogRepo.getLatestSlowLogId(connectionId, source);
   }
 
   async pruneOldSlowLogEntries(cutoffTimestamp: number, connectionId?: string): Promise<number> {
@@ -3420,7 +4431,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       placeholders.push(`(
         $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++},
         $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++},
-        $${paramIndex++}, $${paramIndex++}, $${paramIndex++}
+        $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}
       )`);
       values.push(
         entry.id,
@@ -3433,6 +4444,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         entry.capturedAt,
         entry.sourceHost,
         entry.sourcePort,
+        entry.sourceRunId ?? '',
         connectionId,
       );
     }
@@ -3440,9 +4452,9 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     const query = `
       INSERT INTO command_log_entries (
         commandlog_id, timestamp, duration, command,
-        client_address, client_name, log_type, captured_at, source_host, source_port, connection_id
+        client_address, client_name, log_type, captured_at, source_host, source_port, source_run_id, connection_id
       ) VALUES ${placeholders.join(', ')}
-      ON CONFLICT (commandlog_id, log_type, source_host, source_port, connection_id) DO NOTHING
+      ON CONFLICT DO NOTHING
     `;
 
     const result = await this.pool.query(query, values);
@@ -3500,7 +4512,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     const result = await this.pool.query(
       `SELECT
         commandlog_id, timestamp, duration, command,
-        client_address, client_name, log_type, captured_at, source_host, source_port, connection_id
+        client_address, client_name, log_type, captured_at, source_host, source_port, source_run_id, connection_id
       FROM command_log_entries
       ${whereClause}
       ${orderBy}
@@ -3511,38 +4523,58 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     return result.rows.map((row) => this.mappers.mapCommandLogEntryRow(row));
   }
 
-  async getLatestCommandLogId(type: CommandLogType, connectionId?: string): Promise<number | null> {
+  async getLatestCommandLogId(type: CommandLogType, connectionId?: string, source?: LogSource): Promise<number | null> {
     if (!this.pool) throw new Error('Database not initialized');
 
-    if (connectionId) {
-      const result = await this.pool.query(
-        'SELECT MAX(commandlog_id) as max_id FROM command_log_entries WHERE log_type = $1 AND connection_id = $2',
-        [type, connectionId],
-      );
-      const maxId = result.rows[0]?.max_id;
-      return maxId !== null && maxId !== undefined ? Number(maxId) : null;
+    const conditions: string[] = [];
+    const params: unknown[] = [];
+    const add = (sql: string, value: unknown) => {
+      params.push(value);
+      conditions.push(sql.replace('?', `$${params.length}`));
+    };
+    add('log_type = ?', type);
+    if (connectionId) add('connection_id = ?', connectionId);
+    if (source) {
+      add('source_run_id = ?', source.runId ?? '');
+      if (!source.runId) {
+        add('source_host = ?', source.host);
+        add('source_port = ?', source.port);
+      }
     }
-
+    const where = conditions.length > 0 ? ` WHERE ${conditions.join(' AND ')}` : '';
     const result = await this.pool.query(
-      'SELECT MAX(commandlog_id) as max_id FROM command_log_entries WHERE log_type = $1',
-      [type],
+      `SELECT MAX(commandlog_id) as max_id FROM command_log_entries${where}`,
+      params,
     );
-
     const maxId = result.rows[0]?.max_id;
     return maxId !== null && maxId !== undefined ? Number(maxId) : null;
+  }
+
+  async hasRunIdLogEntries(connectionId: string): Promise<boolean> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      `SELECT EXISTS (SELECT 1 FROM slow_log_entries WHERE connection_id = $1 AND source_run_id <> '')
+           OR EXISTS (SELECT 1 FROM command_log_entries WHERE connection_id = $1 AND source_run_id <> '') AS found`,
+      [connectionId],
+    );
+    return result.rows[0]?.found === true;
   }
 
   async pruneOldCommandLogEntries(cutoffTimestamp: number, connectionId?: string): Promise<number> {
     if (!this.pool) throw new Error('Database not initialized');
 
     if (connectionId) {
-      return chunkedPostgresDelete(this.pool, 'command_log_entries', 'captured_at < $1 AND connection_id = $2', [
-        cutoffTimestamp,
-        connectionId,
-      ]);
+      return chunkedPostgresDelete(
+        this.pool,
+        'command_log_entries',
+        'captured_at < $1 AND connection_id = $2',
+        [cutoffTimestamp, connectionId],
+      );
     }
 
-    return chunkedPostgresDelete(this.pool, 'command_log_entries', 'captured_at < $1', [cutoffTimestamp]);
+    return chunkedPostgresDelete(this.pool, 'command_log_entries', 'captured_at < $1', [
+      cutoffTimestamp,
+    ]);
   }
 
   // Latency Snapshot Methods
@@ -3630,13 +4662,17 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (!this.pool) throw new Error('Database not initialized');
 
     if (connectionId) {
-      return chunkedPostgresDelete(this.pool, 'latency_snapshots', 'timestamp < $1 AND connection_id = $2', [
-        cutoffTimestamp,
-        connectionId,
-      ]);
+      return chunkedPostgresDelete(
+        this.pool,
+        'latency_snapshots',
+        'timestamp < $1 AND connection_id = $2',
+        [cutoffTimestamp, connectionId],
+      );
     }
 
-    return chunkedPostgresDelete(this.pool, 'latency_snapshots', 'timestamp < $1', [cutoffTimestamp]);
+    return chunkedPostgresDelete(this.pool, 'latency_snapshots', 'timestamp < $1', [
+      cutoffTimestamp,
+    ]);
   }
 
   // Latency Histogram Methods
@@ -3704,13 +4740,17 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (!this.pool) throw new Error('Database not initialized');
 
     if (connectionId) {
-      return chunkedPostgresDelete(this.pool, 'latency_histograms', 'timestamp < $1 AND connection_id = $2', [
-        cutoffTimestamp,
-        connectionId,
-      ]);
+      return chunkedPostgresDelete(
+        this.pool,
+        'latency_histograms',
+        'timestamp < $1 AND connection_id = $2',
+        [cutoffTimestamp, connectionId],
+      );
     }
 
-    return chunkedPostgresDelete(this.pool, 'latency_histograms', 'timestamp < $1', [cutoffTimestamp]);
+    return chunkedPostgresDelete(this.pool, 'latency_histograms', 'timestamp < $1', [
+      cutoffTimestamp,
+    ]);
   }
 
   // Memory Snapshot Methods
@@ -3832,13 +4872,17 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (!this.pool) throw new Error('Database not initialized');
 
     if (connectionId) {
-      return chunkedPostgresDelete(this.pool, 'memory_snapshots', 'timestamp < $1 AND connection_id = $2', [
-        cutoffTimestamp,
-        connectionId,
-      ]);
+      return chunkedPostgresDelete(
+        this.pool,
+        'memory_snapshots',
+        'timestamp < $1 AND connection_id = $2',
+        [cutoffTimestamp, connectionId],
+      );
     }
 
-    return chunkedPostgresDelete(this.pool, 'memory_snapshots', 'timestamp < $1', [cutoffTimestamp]);
+    return chunkedPostgresDelete(this.pool, 'memory_snapshots', 'timestamp < $1', [
+      cutoffTimestamp,
+    ]);
   }
 
   async saveScalingReadinessScore(score: StoredScalingReadinessScore): Promise<void> {
@@ -3943,6 +4987,1684 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     return settings;
   }
 
+  async saveClusterNodeLoadSamples(samples: ClusterNodeLoadSample[]): Promise<void> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const columns = LOAD_SAMPLE_COLUMNS.length;
+    for (let start = 0; start < samples.length; start += LOAD_SAMPLE_INSERT_BATCH) {
+      const batch = samples.slice(start, start + LOAD_SAMPLE_INSERT_BATCH);
+      const placeholders = batch.map(
+        (_, row) =>
+          `(${LOAD_SAMPLE_COLUMNS.map((__, column) => `$${row * columns + column + 1}`).join(', ')}, ${LOAD_SAMPLE_STORED_AT.postgres}, ${LOAD_SAMPLE_COMMIT_XID.postgres})`,
+      );
+      await this.pool.query(
+        `WITH inserted AS (
+           INSERT INTO cluster_node_load_samples (${LOAD_SAMPLE_COLUMNS.join(', ')}, stored_at, commit_xid)
+           VALUES ${placeholders.join(', ')}
+           ON CONFLICT DO NOTHING
+           RETURNING cluster_id, timestamp, commit_xid
+         )
+         INSERT INTO cluster_node_load_commits (cluster_id, commit_key, timestamp)
+         SELECT DISTINCT cluster_id, commit_xid, timestamp FROM inserted
+         ON CONFLICT DO NOTHING`,
+        batch.flatMap(loadSampleParams),
+      );
+    }
+  }
+
+  async getClusterNodeLoadSamples(
+    query: ClusterNodeLoadSampleQuery,
+  ): Promise<ClusterNodeLoadSample[]> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      `SELECT * FROM (
+         SELECT * FROM cluster_node_load_samples
+         WHERE cluster_id = $1 AND timestamp >= $2 AND timestamp <= $3
+         ORDER BY timestamp DESC, node_id ASC LIMIT $4
+       ) AS recent ORDER BY timestamp ASC, node_id ASC`,
+      [query.clusterId, query.from, query.to, query.limit ?? 200_000],
+    );
+    return result.rows.map(loadSampleFromRow);
+  }
+
+  async clusterNodeLoadWatermark(
+    query: ClusterNodeLoadSampleQuery & { storedAfter: number },
+  ): Promise<{ latestStoredAt: number; earliestTimestamp: number | null }> {
+    if (!this.pool) throw new Error('Database not initialized');
+    // The cursor is the oldest transaction still in progress, not the newest insert
+    // clock. A row that commits later has an id at or beyond that cursor even when its
+    // clock is older, so the next read still finds its hour. The read uses the commit
+    // marker written with the sample. Stamping a legacy row also writes a marker so
+    // other monitors can refresh that hour. Sequential scans are turned off so those lookups
+    // stay on their indexes.
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(LOAD_SAMPLE_WATERMARK_POSTGRES_SETUP);
+      const result = await client.query(LOAD_SAMPLE_WATERMARK_POSTGRES, [
+        query.clusterId,
+        query.from,
+        query.to,
+        query.storedAfter,
+      ]);
+      await client.query('COMMIT');
+      const row = result.rows[0] ?? {};
+      return {
+        latestStoredAt: row.latest === null || row.latest === undefined ? 0 : Number(row.latest),
+        earliestTimestamp:
+          row.earliest === null || row.earliest === undefined ? null : Number(row.earliest),
+      };
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async getClusterLoadTotals(query: ClusterNodeLoadSampleQuery): Promise<ClusterLoadTotal[]> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      `SELECT timestamp, COUNT(*) AS rows_read, MAX(primary_count) AS primary_count,
+              SUM(used_memory) AS used_memory, SUM(maxmemory) AS maxmemory
+       FROM cluster_node_load_samples
+       WHERE cluster_id = $1 AND timestamp >= $2 AND timestamp <= $3
+       GROUP BY timestamp
+       HAVING MIN(used_memory) >= 0
+          AND SUM(CASE WHEN used_memory = 0 AND (used_memory_known IS NULL OR used_memory_known <> 1) THEN 1 ELSE 0 END) = 0
+       ORDER BY timestamp ASC`,
+      [query.clusterId, query.from, query.to],
+    );
+    return result.rows.map((row) => ({
+      timestamp: Number(row.timestamp),
+      rows: Number(row.rows_read),
+      primaryCount: Number(row.primary_count),
+      usedMemory: Number(row.used_memory),
+      maxmemory: Number(row.maxmemory),
+    }));
+  }
+
+  async pruneOldClusterNodeLoadSamples(cutoffTimestamp: number, clusterId?: string): Promise<number> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const where = clusterId ? 'timestamp < $1 AND cluster_id = $2' : 'timestamp < $1';
+    const params = clusterId ? [cutoffTimestamp, clusterId] : [cutoffTimestamp];
+    const removed = await chunkedPostgresDelete(
+      this.pool,
+      'cluster_node_load_samples',
+      where,
+      params,
+    );
+    await chunkedPostgresDelete(this.pool, 'cluster_node_load_commits', where, params);
+    return removed;
+  }
+
+  async getScaleEvaluation(clusterId: string): Promise<ScaleEvaluation | null> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      'SELECT evaluation FROM scale_evaluations WHERE cluster_id = $1',
+      [clusterId],
+    );
+    return result.rows.length > 0 ? evaluationFromColumn(result.rows[0].evaluation) : null;
+  }
+
+  async saveScaleEvaluation(evaluation: ScaleEvaluation): Promise<void> {
+    if (!this.pool) throw new Error('Database not initialized');
+    await this.pool.query(
+      `INSERT INTO scale_evaluations (cluster_id, evaluated_at, evaluation)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (cluster_id) DO UPDATE SET
+         evaluated_at = EXCLUDED.evaluated_at,
+         evaluation = EXCLUDED.evaluation`,
+      [evaluation.clusterId, evaluation.evaluatedAt, JSON.stringify(evaluation)],
+    );
+  }
+
+  async getScaleRecommendationSettings(
+    clusterId: string,
+  ): Promise<StoredScaleRecommendationSettings | null> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      'SELECT * FROM scale_recommendation_settings WHERE cluster_id = $1',
+      [clusterId],
+    );
+    if (result.rows.length === 0) return null;
+    const row = result.rows[0];
+    return {
+      clusterId: row.cluster_id,
+      settings: storedScaleRecommendationSettings(JSON.parse(row.settings)),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  async saveScaleRecommendationSettings(
+    stored: StoredScaleRecommendationSettings,
+  ): Promise<StoredScaleRecommendationSettings> {
+    if (!this.pool) throw new Error('Database not initialized');
+    await this.inTransaction(async (client) => {
+      await this.lockScaleRecommendations(client, [stored.clusterId]);
+      await client.query(
+        `INSERT INTO scale_recommendation_settings (cluster_id, settings, updated_at)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (cluster_id) DO UPDATE SET
+           settings = EXCLUDED.settings,
+           updated_at = EXCLUDED.updated_at`,
+        [stored.clusterId, JSON.stringify(stored.settings), stored.updatedAt],
+      );
+    });
+    return stored;
+  }
+
+  // Serializes the scale-recommendation writes of one cluster. Two monitors can otherwise
+  // both see no scale-out row and both insert a scale-in row.
+  private async lockScaleRecommendations(client: PoolClient, clusterIds: readonly string[]): Promise<void> {
+    for (const clusterId of [...new Set(clusterIds)].sort()) {
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext('betterdb.scale-recommendation:' || current_schema() || ':' || $1)::bigint)`,
+        [clusterId],
+      );
+    }
+  }
+
+  async createScaleRecommendation(record: ScaleRecommendation): Promise<ScaleRecommendation | null> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const active = record.status === 'open' || record.actedOn?.verdict === 'pending';
+    try {
+      const inserted = await this.inTransaction(async (client) => {
+        await this.lockScaleRecommendations(client, [record.clusterId]);
+        if (active && record.direction === 'in') {
+          const blocking = await client.query(
+            `SELECT 1 FROM scale_recommendations
+             WHERE cluster_id = $1 AND direction = 'out'
+               AND (status = 'open' OR pending_verdict = 1)
+             LIMIT 1`,
+            [record.clusterId],
+          );
+          if ((blocking.rowCount ?? 0) > 0) return false;
+        }
+        await client.query(
+          `INSERT INTO scale_recommendations (${RECOMMENDATION_COLUMNS.join(', ')})
+           VALUES (${RECOMMENDATION_COLUMNS.map((_, index) => `$${index + 1}`).join(', ')})`,
+          recommendationParams(record),
+        );
+        return true;
+      });
+      return inserted ? record : null;
+    } catch (error) {
+      if (scaleRecommendationTaken(error)) return null;
+      throw error;
+    }
+  }
+
+  async applyScaleRecommendationWrites(
+    write: Parameters<StoragePort['applyScaleRecommendationWrites']>[0],
+  ): Promise<{ applied: boolean; cleared: ScaleRecommendation[] }> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const activeOf = (record: ScaleRecommendation) =>
+      record.status === 'open' || record.actedOn?.verdict === 'pending';
+    try {
+      return await this.inTransaction(async (client) => {
+        const expected = write.expectedSettings;
+        const clusterIds = [...write.creates, ...write.updates].map((record) => record.clusterId);
+        if (expected) clusterIds.push(expected.clusterId);
+        await this.lockScaleRecommendations(client, clusterIds);
+        if (expected) {
+          const stored = await client.query(
+            'SELECT settings FROM scale_recommendation_settings WHERE cluster_id = $1',
+            [expected.clusterId],
+          );
+          const row = stored.rows[0];
+          const settings = row ? storedScaleRecommendationSettings(JSON.parse(row.settings)) : null;
+          if (!matchesScaleRecommendationSettings(settings, expected)) throw scaleWriteConflict();
+        }
+        for (const record of write.creates) {
+          if (activeOf(record)) {
+            const same = await client.query(
+              `SELECT 1 FROM scale_recommendations
+               WHERE cluster_id = $1 AND direction = $2
+                 AND (status = 'open' OR pending_verdict = 1)
+               LIMIT 1`,
+              [record.clusterId, record.direction],
+            );
+            if ((same.rowCount ?? 0) > 0) throw scaleWriteConflict();
+          }
+          const outInBatch = write.creates.some(
+            (each) =>
+              each.clusterId === record.clusterId && each.direction === 'out' && activeOf(each),
+          );
+          if (record.direction === 'in' && activeOf(record) && outInBatch) throw scaleWriteConflict();
+          if (record.direction === 'in' && activeOf(record)) {
+            const blocking = await client.query(
+              `SELECT 1 FROM scale_recommendations
+               WHERE cluster_id = $1 AND direction = 'out'
+                 AND (status = 'open' OR pending_verdict = 1)
+               LIMIT 1`,
+              [record.clusterId],
+            );
+            if ((blocking.rowCount ?? 0) > 0) throw scaleWriteConflict();
+          }
+          if (record.direction === 'in' && activeOf(record)) {
+            const latest = await client.query(
+              `SELECT * FROM scale_recommendations
+               WHERE cluster_id = $1 AND direction = 'in'
+               ORDER BY opened_at DESC, id DESC
+               LIMIT 1`,
+              [record.clusterId],
+            );
+            const stored = latest.rows[0] ? recommendationFromRow(latest.rows[0]) : null;
+            if (scaleInCreateCooling(stored, record.openedAt)) throw scaleWriteConflict();
+          }
+          await client.query(
+            `INSERT INTO scale_recommendations (${RECOMMENDATION_COLUMNS.join(', ')})
+             VALUES (${RECOMMENDATION_COLUMNS.map((_, index) => `$${index + 1}`).join(', ')})`,
+            recommendationParams(record),
+          );
+        }
+        for (const record of write.updates) {
+          const update = recommendationUpdate(record);
+          const result = await client.query(
+            `UPDATE scale_recommendations
+             SET ${update.columns.map((column, index) => `${column} = $${index + 1}`).join(', ')}
+             WHERE id = $${update.columns.length + 1} AND revision = $${update.columns.length + 2}`,
+            [...update.params, update.id, update.expectedRevision],
+          );
+          if ((result.rowCount ?? 0) === 0) throw scaleWriteConflict();
+        }
+        const cleared: ScaleRecommendation[] = [];
+        for (const created of write.creates) {
+          if (created.direction !== 'out' || !activeOf(created)) continue;
+          const openIn = await client.query(
+            `SELECT * FROM scale_recommendations
+             WHERE cluster_id = $1 AND direction = 'in' AND status = 'open'`,
+            [created.clusterId],
+          );
+          for (const row of openIn.rows) {
+            const record = recommendationFromRow(row);
+            // The open read is after the updates, so a record this batch closed is gone.
+            // One it left open is still cleared. One that changed after the scale-out
+            // was evaluated is not: the batch rolls back instead.
+            if (record.updatedAt > created.updatedAt) throw scaleWriteConflict();
+            const next: ScaleRecommendation = {
+              ...record,
+              status: 'cleared',
+              closedAt: created.updatedAt,
+              updatedAt: Math.max(record.updatedAt, created.updatedAt),
+              clearedReason: 'scale_out',
+            };
+            const update = recommendationUpdate(next);
+            const result = await client.query(
+              `UPDATE scale_recommendations
+               SET ${update.columns.map((column, index) => `${column} = $${index + 1}`).join(', ')}
+               WHERE id = $${update.columns.length + 1} AND revision = $${update.columns.length + 2}`,
+              [...update.params, update.id, update.expectedRevision],
+            );
+            if ((result.rowCount ?? 0) === 0) throw scaleWriteConflict();
+            cleared.push({ ...next, revision: record.revision + 1 });
+          }
+        }
+        return { applied: true, cleared };
+      });
+    } catch (error) {
+      if (scaleRecommendationTaken(error)) return { applied: false, cleared: [] };
+      throw error;
+    }
+  }
+
+  async updateScaleRecommendation(record: ScaleRecommendation): Promise<boolean> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const update = recommendationUpdate(record);
+    const result = await this.pool.query(
+      `UPDATE scale_recommendations
+       SET ${update.columns.map((column, index) => `${column} = $${index + 1}`).join(', ')}
+       WHERE id = $${update.columns.length + 1} AND revision = $${update.columns.length + 2}`,
+      [...update.params, update.id, update.expectedRevision],
+    );
+    return (result.rowCount ?? 0) > 0;
+  }
+
+  async getScaleRecommendation(id: string): Promise<ScaleRecommendation | null> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query('SELECT * FROM scale_recommendations WHERE id = $1', [id]);
+    return result.rows.length > 0 ? recommendationFromRow(result.rows[0]) : null;
+  }
+
+  async listScaleRecommendations(query: ScaleRecommendationQuery): Promise<ScaleRecommendation[]> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const where = ['cluster_id = $1'];
+    const params: unknown[] = [query.clusterId];
+    if (query.directions?.length) {
+      params.push(query.directions);
+      where.push(`direction = ANY($${params.length})`);
+    }
+    if (query.statuses?.length) {
+      params.push(query.statuses);
+      where.push(`status = ANY($${params.length})`);
+    }
+    if (query.actedOnFrom !== undefined) {
+      params.push(query.actedOnFrom);
+      where.push(`acted_on_at >= $${params.length}`);
+    }
+    if (query.actedOnTo !== undefined) {
+      params.push(query.actedOnTo);
+      where.push(`acted_on_at <= $${params.length}`);
+    }
+    params.push(query.limit ?? 100);
+    const result = await this.pool.query(
+      `SELECT * FROM scale_recommendations WHERE ${where.join(' AND ')}
+       ORDER BY opened_at DESC, id DESC LIMIT $${params.length}`,
+      params,
+    );
+    return result.rows.map(recommendationFromRow);
+  }
+
+  async pruneOldScaleRecommendations(cutoffTimestamp: number): Promise<number> {
+    if (!this.pool) throw new Error('Database not initialized');
+    return chunkedPostgresDelete(
+      this.pool,
+      'scale_recommendations',
+      `${PRUNABLE_RECOMMENDATION} $1`,
+      [cutoffTimestamp],
+    );
+  }
+
+  async getPlacementPolicy(connectionId: string): Promise<PlacementPolicy | null> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      'SELECT connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop FROM placement_policies WHERE connection_id = $1',
+      [connectionId],
+    );
+    const row = result.rows[0];
+    return row ? this.placementPolicyFromRow(row) : null;
+  }
+
+  async listPlacementPolicies(): Promise<PlacementPolicy[]> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      'SELECT connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop FROM placement_policies ORDER BY connection_id',
+    );
+    return result.rows.map((row) => this.placementPolicyFromRow(row));
+  }
+
+  private placementPolicyFromRow(row: Record<string, any>): PlacementPolicy {
+    const { settings, invalid } = readStoredPlacementSettings(row.policy);
+    const optIn = readStoredAutoOptIn(row.auto_opt_in);
+    return {
+      connectionId: row.connection_id,
+      mode: readStoredPlacementMode(row.mode, optIn),
+      settings,
+      version: Number(row.version),
+      updatedAt: Number(row.updated_at),
+      ...(invalid ? { invalid } : {}),
+      ...(row.paused_at === null || row.paused_at === undefined
+        ? {}
+        : { pausedAt: Number(row.paused_at) }),
+      ...placementAutoFieldsOf(optIn, readStoredAutoDrop(row.auto_drop)),
+    };
+  }
+
+  async savePlacementMode(write: PlacementModeWrite): Promise<PlacementModeSaved | null> {
+    return this.inTransaction(async (client) => {
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext('betterdb.placement-mode:' || current_schema() || ':' || $1))`,
+        [write.connectionId],
+      );
+      const replaced = await client.query(
+        `SELECT connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop
+         FROM placement_policies WHERE connection_id = $1 FOR UPDATE`,
+        [write.connectionId],
+      );
+      const optInVersion = write.autoOptIn ? write.autoOptIn.policyVersion : null;
+      if (optInVersion !== null && Number(replaced.rows[0]?.version ?? 0) !== optInVersion) {
+        return null;
+      }
+      const result = await client.query(
+        `INSERT INTO placement_policies (connection_id, mode, updated_at, auto_opt_in)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (connection_id) DO UPDATE SET
+           mode = EXCLUDED.mode,
+           updated_at = EXCLUDED.updated_at,
+           auto_opt_in = CASE WHEN $5 THEN EXCLUDED.auto_opt_in ELSE placement_policies.auto_opt_in END,
+           auto_drop = CASE WHEN $5 THEN NULL ELSE placement_policies.auto_drop END
+         WHERE $6::integer IS NULL OR placement_policies.version = $6::integer
+         RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop`,
+        [
+          write.connectionId,
+          write.mode,
+          write.updatedAt,
+          write.autoOptIn ? JSON.stringify(write.autoOptIn) : null,
+          write.autoOptIn !== undefined,
+          optInVersion,
+        ],
+      );
+      if (result.rows.length === 0) return null;
+      return {
+        policy: this.placementPolicyFromRow(result.rows[0]),
+        replacedMode: replaced.rows[0] ? this.placementPolicyFromRow(replaced.rows[0]).mode : null,
+      };
+    });
+  }
+
+  async savePlacementSettings(
+    write: PlacementSettingsWrite,
+    expectedVersion: number,
+  ): Promise<PlacementPolicy | null> {
+    if (!this.pool) throw new Error('Database not initialized');
+    if (write.autoOptInAt === undefined) {
+      return this.writePlacementSettings(this.pool, write, expectedVersion);
+    }
+    return this.inTransaction(async (client) => {
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext('betterdb.placement-mode:' || current_schema() || ':' || $1))`,
+        [write.connectionId],
+      );
+      const stored = await client.query(
+        `SELECT connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop
+         FROM placement_policies WHERE connection_id = $1 FOR UPDATE`,
+        [write.connectionId],
+      );
+      const at = stored.rows[0]
+        ? (this.placementPolicyFromRow(stored.rows[0]).autoOptIn?.at ?? null)
+        : null;
+      if (at !== write.autoOptInAt) return null;
+      return this.writePlacementSettings(client, write, expectedVersion);
+    });
+  }
+
+  private async writePlacementSettings(
+    db: Pool | PoolClient,
+    write: PlacementSettingsWrite,
+    expectedVersion: number,
+  ): Promise<PlacementPolicy | null> {
+    const policy = JSON.stringify(write.settings);
+    const result =
+      expectedVersion === 0
+        ? await db.query(
+            `INSERT INTO placement_policies (connection_id, mode, policy, version, updated_at)
+             VALUES ($1, $2, $3, 1, $4)
+             ON CONFLICT (connection_id) DO UPDATE SET
+               policy = EXCLUDED.policy,
+               version = 1,
+               updated_at = EXCLUDED.updated_at
+             WHERE placement_policies.version = 0
+             RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop`,
+            [write.connectionId, write.modeIfNew, policy, write.updatedAt],
+          )
+        : await db.query(
+            `UPDATE placement_policies SET policy = $1, version = version + 1, updated_at = $2
+             WHERE connection_id = $3 AND version = $4
+             RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop`,
+            [policy, write.updatedAt, write.connectionId, expectedVersion],
+          );
+    const row = result.rows[0];
+    return row ? this.placementPolicyFromRow(row) : null;
+  }
+
+  async savePlacementPause(write: PlacementPauseWrite): Promise<PlacementPauseSaved> {
+    return this.inTransaction(async (client) => {
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext('betterdb.placement-mode:' || current_schema() || ':' || $1))`,
+        [write.connectionId],
+      );
+      const replaced = await client.query(
+        `SELECT paused_at FROM placement_policies WHERE connection_id = $1 FOR UPDATE`,
+        [write.connectionId],
+      );
+      const result = await client.query(
+        `INSERT INTO placement_policies (connection_id, mode, updated_at, paused_at)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (connection_id) DO UPDATE SET
+           paused_at = CASE WHEN EXCLUDED.paused_at IS NULL THEN NULL
+                            ELSE COALESCE(placement_policies.paused_at, EXCLUDED.paused_at) END,
+           updated_at = EXCLUDED.updated_at
+         RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop`,
+        [write.connectionId, write.modeIfNew, write.updatedAt, write.pausedAt],
+      );
+      const before = replaced.rows[0]?.paused_at;
+      return {
+        policy: this.placementPolicyFromRow(result.rows[0]),
+        replacedPausedAt: before === null || before === undefined ? null : Number(before),
+      };
+    });
+  }
+
+  async pausePlacementAuto(write: PlacementAutoPauseWrite): Promise<PlacementPolicy | null> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      `UPDATE placement_policies
+       SET paused_at = $1, updated_at = $2
+       WHERE connection_id = $3 AND mode = 'auto' AND paused_at IS NULL
+       RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop`,
+      [write.pausedAt, write.updatedAt, write.connectionId],
+    );
+    const row = result.rows[0];
+    return row ? this.placementPolicyFromRow(row) : null;
+  }
+
+  async dropPlacementAuto(write: PlacementAutoDropWrite): Promise<PlacementPolicy | null> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      `UPDATE placement_policies
+       SET mode = 'approve', auto_opt_in = NULL, auto_drop = $1, updated_at = $2
+       WHERE connection_id = $3 AND mode = 'auto' AND auto_opt_in::jsonb->>'at' = $4::text
+         AND ($5::integer IS NULL OR version = $5::integer)
+       RETURNING connection_id, mode, policy, version, updated_at, paused_at, auto_opt_in, auto_drop`,
+      [
+        JSON.stringify(write.drop),
+        write.updatedAt,
+        write.connectionId,
+        String(write.optInAt),
+        write.version ?? null,
+      ],
+    );
+    const row = result.rows[0];
+    return row ? this.placementPolicyFromRow(row) : null;
+  }
+
+  async createPlacementAction(
+    action: PlacementAction,
+    steps: PlacementStep[],
+  ): Promise<PlacementAction> {
+    assertPlacementSteps(action, steps);
+    const stored = placementActionToCreate(action, Date.now());
+    return this.inTransaction(async (client) => {
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext('betterdb.placement-auto:' || current_schema() || ':' || $1))`,
+        [action.connectionId],
+      );
+      return insertPlacementAction(client, stored, steps);
+    });
+  }
+
+  async createPlacementActionIfNoneOpen(
+    action: PlacementAction,
+    steps: PlacementStep[],
+    options: PlacementCreateOptions = {},
+  ): Promise<PlacementAction | null> {
+    assertPlacementSteps(action, steps);
+    const stored = placementActionToCreate(action, Date.now());
+    const alone = options.aloneOnConnection === true;
+    return this.inTransaction(async (client) => {
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext('betterdb.placement-auto:' || current_schema() || ':' || $1))`,
+        [action.connectionId],
+      );
+      const taken = await client.query(
+        `SELECT 1 FROM placement_actions
+         WHERE connection_id = $1 AND state = ANY($3)
+           AND (source_shard_id = $2
+             OR ($4 AND state <> 'proposed'))
+         LIMIT 1`,
+        [action.connectionId, action.sourceShardId, [...PLACEMENT_OPEN_STATES], alone],
+      );
+      return taken.rowCount === 0 ? insertPlacementAction(client, stored, steps) : null;
+    });
+  }
+
+  async createPlacementRollback(
+    rollback: PlacementAction,
+    steps: PlacementStep[],
+    link: PlacementRollbackLink,
+  ): Promise<{ rollback: PlacementAction; original: PlacementAction } | null> {
+    const originalId = rollback.rollbackOf;
+    if (originalId === null) {
+      throw new Error(`Placement rollback ${rollback.id} rolls back no action`);
+    }
+    assertPlacementSteps(rollback, steps);
+    if (link.from.length === 0) return null;
+    const stored = placementActionToCreate(rollback, Date.now());
+    return this.inTransaction(async (client) => {
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext('betterdb.placement-auto:' || current_schema() || ':' || $1))`,
+        [rollback.connectionId],
+      );
+      const linked = await client.query(
+        `UPDATE placement_actions SET rolled_back_by = $1
+         WHERE id = $2 AND state = ANY($3::text[])
+           AND rolled_back_by IS NOT DISTINCT FROM $4
+         RETURNING *`,
+        [rollback.id, originalId, [...link.from], link.rolledBackBy],
+      );
+      if (linked.rowCount === 0) return null;
+      return {
+        rollback: await insertPlacementAction(client, stored, steps),
+        original: placementFromRow<PlacementAction>(PLACEMENT_ACTION_COLUMNS, linked.rows[0]),
+      };
+    });
+  }
+
+  async getPlacementAction(
+    id: string,
+  ): Promise<{ action: PlacementAction; steps: PlacementStep[] } | null> {
+    return this.inTransaction(async (client) => {
+      await client.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      const action = await client.query('SELECT * FROM placement_actions WHERE id = $1', [id]);
+      if (action.rowCount === 0) return null;
+      const steps = await client.query(
+        'SELECT * FROM placement_steps WHERE action_id = $1 ORDER BY step_index ASC',
+        [id],
+      );
+      return {
+        action: placementFromRow<PlacementAction>(PLACEMENT_ACTION_COLUMNS, action.rows[0]),
+        steps: steps.rows.map((row) =>
+          placementFromRow<PlacementStep>(PLACEMENT_STEP_COLUMNS, row),
+        ),
+      };
+    });
+  }
+
+  async listPlacementActions(
+    connectionId: string,
+    params: PlacementActionListParams,
+  ): Promise<PlacementActionPage> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const limit = placementPageLimit(params.limit);
+    const args: unknown[] = [connectionId];
+    const where = ['connection_id = $1'];
+    const arg = (value: unknown) => {
+      args.push(value);
+      return `$${args.length}`;
+    };
+    if (params.states) {
+      if (params.states.length === 0) return { items: [], nextCursor: null };
+      where.push(`state = ANY(${arg(params.states)}::text[])`);
+    }
+    if (params.startedOnly) where.push('started_at IS NOT NULL');
+    if (params.verifiedFrom !== undefined) {
+      where.push(`verified_at >= ${arg(params.verifiedFrom)}`);
+    }
+    if (params.endedFrom !== undefined) where.push(`ended_at >= ${arg(params.endedFrom)}`);
+    if (params.openOrEndedFrom !== undefined) {
+      where.push(`(ended_at IS NULL OR ended_at >= ${arg(params.openOrEndedFrom)})`);
+    }
+    if (params.from !== undefined) where.push(`created_at >= ${arg(params.from)}`);
+    if (params.to !== undefined) where.push(`created_at <= ${arg(params.to)}`);
+    if (params.cursor) {
+      const after = parsePlacementCursor(params.cursor);
+      const createdAt = arg(after.createdAt);
+      where.push(
+        `(created_at < ${createdAt} OR (created_at = ${createdAt} AND id < ${arg(after.id)}))`,
+      );
+    }
+    const result = await this.pool.query(
+      `SELECT * FROM placement_actions WHERE ${where.join(' AND ')}
+       ORDER BY created_at DESC, id DESC LIMIT ${arg(limit + 1)}`,
+      args,
+    );
+    const items = result.rows
+      .slice(0, limit)
+      .map((row) => placementFromRow(PLACEMENT_ACTION_COLUMNS, row));
+    return {
+      items,
+      nextCursor: result.rows.length > limit ? placementCursor(items[items.length - 1]) : null,
+    };
+  }
+
+  async listOpenPlacementActions(): Promise<PlacementAction[]> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      `SELECT * FROM placement_actions WHERE NOT (state = ANY($1::text[])) ORDER BY created_at ASC`,
+      [PLACEMENT_TERMINAL_STATES],
+    );
+    return result.rows.map((row) => placementFromRow(PLACEMENT_ACTION_COLUMNS, row));
+  }
+
+  async transitionPlacementAction(
+    id: string,
+    from: readonly PlacementActionState[],
+    patch: PlacementActionPatch,
+    expect: PlacementActionExpect = {},
+  ): Promise<PlacementAction | null> {
+    assertPlacementMove(id, from, patch.state);
+    if (from.length === 0) return null;
+    const set = placementPatchColumns(patch, Date.now());
+    const params = [...set.params];
+    const assignments = set.columns.map((column, index) => `${column} = $${index + 1}`);
+    if (set.endStamp !== null) {
+      params.push(set.endStamp);
+      assignments.push(`ended_at = COALESCE(ended_at, $${params.length})`);
+    }
+    const where = [`id = $${params.length + 1}`, `state = ANY($${params.length + 2}::text[])`];
+    const whereParams: unknown[] = [id, from];
+    for (const [column, length] of [
+      ['gate_decisions', expect.gateDecisions],
+      ['anomaly_event_ids', expect.anomalyEventIds],
+    ] as const) {
+      if (length === undefined) continue;
+      whereParams.push(length);
+      where.push(`json_array_length(${column}::json) = $${params.length + whereParams.length}`);
+    }
+    if (expect.rolledBackBy !== undefined) {
+      whereParams.push(expect.rolledBackBy);
+      where.push(`rolled_back_by IS NOT DISTINCT FROM $${params.length + whereParams.length}`);
+    }
+    const approving = patch.state === 'approved';
+    if (approving) {
+      whereParams.push(PLACEMENT_OPEN_STATES.filter((state) => state !== 'proposed'));
+      where.push(
+        `NOT EXISTS (SELECT 1 FROM placement_actions other
+          WHERE other.connection_id = placement_actions.connection_id
+            AND other.id <> placement_actions.id AND other.mode_at_creation = 'auto'
+            AND other.state = ANY($${params.length + whereParams.length}::text[]))`,
+      );
+    }
+    try {
+      return await this.inTransaction(async (client) => {
+        if (approving) {
+          await client.query(
+            `SELECT pg_advisory_xact_lock(hashtext('betterdb.placement-auto:' || current_schema() || ':' || connection_id))
+             FROM placement_actions WHERE id = $1`,
+            [id],
+          );
+        }
+        const result = await client.query(
+          `UPDATE placement_actions SET ${assignments.join(', ')}
+           WHERE ${where.join(' AND ')}
+           RETURNING *`,
+          [...params, ...whereParams],
+        );
+        if (result.rowCount === 0) return null;
+        const action = placementFromRow<PlacementAction>(PLACEMENT_ACTION_COLUMNS, result.rows[0]);
+        if (action.state === 'running') {
+          const nodeIds = placementNodesToLock(action);
+          const rolledBack =
+            action.kind !== 'rollback' || action.rollbackOf === null
+              ? null
+              : await client.query('SELECT state FROM placement_actions WHERE id = $1 FOR UPDATE', [
+                  action.rollbackOf,
+                ]);
+          const handedFrom =
+            rolledBack?.rows[0]?.state === 'rolling_back' ? action.rollbackOf : null;
+          await client.query(
+            `INSERT INTO placement_locks (node_id, action_id, acquired_at)
+             SELECT node_id, $2, $3 FROM UNNEST($1::text[]) AS node_id ORDER BY node_id
+             ON CONFLICT (node_id) DO UPDATE SET action_id = EXCLUDED.action_id
+             WHERE placement_locks.action_id = $4::text`,
+            [nodeIds, id, action.startedAt ?? Date.now(), handedFrom],
+          );
+          const taken = await client.query(
+            'SELECT 1 FROM placement_locks WHERE node_id = ANY($1::text[]) AND action_id <> $2 LIMIT 1',
+            [nodeIds, id],
+          );
+          if ((taken.rowCount ?? 0) > 0) throw new PlacementLockTaken();
+        }
+        if (PLACEMENT_TERMINAL_STATES.includes(action.state)) {
+          const original =
+            action.kind !== 'rollback' || action.rollbackOf === null
+              ? null
+              : await client.query('SELECT * FROM placement_actions WHERE id = $1 FOR UPDATE', [
+                  action.rollbackOf,
+                ]);
+          if (original && holdsPlacementLocks(original.rows[0]?.state)) {
+            const { clusterNodes } = placementFromRow<PlacementAction>(
+              PLACEMENT_ACTION_COLUMNS,
+              original.rows[0],
+            );
+            await client.query(
+              'SELECT node_id FROM placement_locks WHERE action_id = $1 ORDER BY node_id FOR UPDATE',
+              [id],
+            );
+            await client.query(
+              `UPDATE placement_locks SET action_id = $2
+               WHERE node_id IN (
+                 SELECT node_id FROM placement_locks
+                 WHERE action_id = $1 AND node_id = ANY($3::text[])
+                 ORDER BY node_id FOR UPDATE
+               )`,
+              [id, action.rollbackOf, clusterNodes],
+            );
+          }
+          await client.query(
+            `DELETE FROM placement_locks
+             WHERE node_id IN (
+               SELECT node_id FROM placement_locks WHERE action_id = $1 ORDER BY node_id FOR UPDATE
+             )`,
+            [id],
+          );
+        }
+        return action;
+      });
+    } catch (error) {
+      if (lostPlacementStart(error, patch.state)) return null;
+      throw error;
+    }
+  }
+
+  async updatePlacementStep(
+    actionId: string,
+    index: number,
+    from: readonly PlacementStepState[] | null,
+    patch: PlacementStepPatch,
+    claim?: PlacementStepClaimHeld,
+  ): Promise<PlacementStep | null> {
+    if (!this.pool) throw new Error('Database not initialized');
+    if (from && from.length === 0) return null;
+    const set = placementColumns<PlacementStep>(PLACEMENT_STEP_COLUMNS, patch, [
+      'actionId',
+      'index',
+      'sourceNodeId',
+      'targetNodeId',
+    ]);
+    const args: unknown[] = [...set.params, actionId, index];
+    const assignments = set.columns.length
+      ? set.columns.map((column, position) => `${column} = $${position + 1}`).join(', ')
+      : 'state = state';
+    let stateCheck = '';
+    if (from) {
+      args.push(from);
+      stateCheck = ` AND state = ANY($${args.length}::text[])`;
+    }
+    let claimCheck = '';
+    if (claim) {
+      args.push(claim.claimOrder, claim.sendingAt);
+      claimCheck = ` AND claim_order IS NOT DISTINCT FROM $${args.length - 1}::bigint AND sending_at IS NOT DISTINCT FROM $${args.length}::bigint`;
+    }
+    const result = await this.pool.query(
+      `UPDATE placement_steps SET ${assignments}
+       WHERE action_id = $${set.params.length + 1} AND step_index = $${set.params.length + 2}${stateCheck}${claimCheck}
+       RETURNING *`,
+      args,
+    );
+    return result.rowCount === 0 ? null : placementFromRow(PLACEMENT_STEP_COLUMNS, result.rows[0]);
+  }
+
+  async claimPlacementStep(
+    actionId: string,
+    index: number,
+    claim: PlacementStepClaim,
+  ): Promise<PlacementStep | null> {
+    return this.inTransaction(async (client) => {
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext('betterdb.placement-claim:' || current_schema()))`,
+      );
+      const result = await client.query(
+        `UPDATE placement_steps
+         SET state = 'sending', jobs_before = $1, sending_at = $2,
+           claim_order = (SELECT COALESCE(MAX(claim_order), 0) + 1 FROM placement_steps)
+         WHERE action_id = $3 AND step_index = $4 AND state = 'planned'
+           AND (NOT $5::boolean OR NOT EXISTS (
+             SELECT 1 FROM placement_policies p
+             JOIN placement_actions a ON a.connection_id = p.connection_id
+             WHERE a.id = placement_steps.action_id AND p.mode <> 'auto'))
+         RETURNING *`,
+        [
+          claim.jobsBefore === null ? null : JSON.stringify(claim.jobsBefore),
+          claim.sendingAt,
+          actionId,
+          index,
+          claim.requireAuto === true,
+        ],
+      );
+      return result.rowCount === 0
+        ? null
+        : placementFromRow(PLACEMENT_STEP_COLUMNS, result.rows[0]);
+    });
+  }
+
+  async freeOrphanedPlacementLocks(): Promise<number> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      `DELETE FROM placement_locks WHERE action_id NOT IN (
+         SELECT id FROM placement_actions WHERE NOT (state = ANY($1::text[]))
+       ) AND action_id NOT LIKE 'act:%'`,
+      [PLACEMENT_TERMINAL_STATES],
+    );
+    return result.rowCount ?? 0;
+  }
+
+  async placementStepsSince(connectionId: string, since: number): Promise<PlacementStepRead[]> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      `SELECT s.*, a.source_shard_id AS action_source_shard_id FROM placement_steps s
+       JOIN placement_actions a ON a.id = s.action_id
+       WHERE a.connection_id = $1 AND s.sending_at IS NOT NULL
+         AND (s.sending_at >= $2 OR s.ended_at IS NULL OR s.ended_at >= $2)
+       ORDER BY s.action_id, s.step_index`,
+      [connectionId, since],
+    );
+    return result.rows.map((row) => placementStepReadOf(row));
+  }
+
+  async prunePlacementActions(before: number): Promise<number> {
+    return this.inTransaction(async (client) => {
+      const ended = await client.query(
+        `DELETE FROM placement_actions
+         WHERE state = ANY($1::text[]) AND ended_at IS NOT NULL AND ended_at < $2
+         RETURNING id`,
+        [PLACEMENT_TERMINAL_STATES, before],
+      );
+      if (ended.rowCount === 0) return 0;
+      await client.query('DELETE FROM placement_steps WHERE action_id = ANY($1::text[])', [
+        ended.rows.map((row) => row.id),
+      ]);
+      return ended.rowCount ?? 0;
+    });
+  }
+
+  async getActionModes(
+    connectionId: string,
+  ): Promise<{ kind: string; mode: ActionMode; updatedAt: number }[]> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      'SELECT kind, mode, updated_at FROM action_modes WHERE connection_id = $1 ORDER BY kind',
+      [connectionId],
+    );
+    return result.rows.map((row) => ({
+      kind: row.kind,
+      mode: row.mode,
+      updatedAt: Number(row.updated_at),
+    }));
+  }
+
+  async saveActionMode(
+    connectionId: string,
+    kind: string,
+    mode: ActionMode,
+    updatedAt: number,
+  ): Promise<void> {
+    if (!this.pool) throw new Error('Database not initialized');
+    await this.pool.query(
+      `INSERT INTO action_modes (connection_id, kind, mode, updated_at) VALUES ($1, $2, $3, $4)
+       ON CONFLICT (connection_id, kind) DO UPDATE SET
+         mode = EXCLUDED.mode,
+         updated_at = EXCLUDED.updated_at`,
+      [connectionId, kind, mode, updatedAt],
+    );
+  }
+
+  async createActionIfNoneOpen(action: Action): Promise<Action | null> {
+    assertNewAction(action);
+    const values = actionColumns(action);
+    try {
+      return await this.inTransaction(async (client) => {
+        await client.query(
+          `SELECT pg_advisory_xact_lock(hashtext('betterdb.action-proposal:' || current_schema() || ':' || $1 || ':' || $2 || ':' || $3))`,
+          [action.connectionId, action.kind, action.findingKey],
+        );
+        const taken = await client.query(
+          `SELECT 1 FROM actions
+           WHERE connection_id = $1 AND kind = $2 AND finding_key = $3
+             AND state IN ('proposed', 'approved', 'running')
+           LIMIT 1`,
+          [action.connectionId, action.kind, action.findingKey],
+        );
+        if ((taken.rowCount ?? 0) > 0) return null;
+        const result = await client.query(
+          `INSERT INTO actions (${values.columns.join(', ')})
+           VALUES (${values.columns.map((_, index) => `$${index + 1}`).join(', ')})
+           RETURNING *`,
+          values.params,
+        );
+        return actionFromRow(result.rows[0]);
+      });
+    } catch (error) {
+      if (openActionTaken(error)) return null;
+      throw error;
+    }
+  }
+
+  async getAction(id: string): Promise<Action | null> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query('SELECT * FROM actions WHERE id = $1', [id]);
+    return result.rowCount === 0 ? null : actionFromRow(result.rows[0]);
+  }
+
+  async listActions(connectionId: string | null, params: ActionListParams): Promise<ActionPage> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const limit = actionPageLimit(params.limit);
+    const args: unknown[] = [];
+    const where: string[] = [];
+    const arg = (value: unknown) => {
+      args.push(value);
+      return `$${args.length}`;
+    };
+    if (connectionId !== null) where.push(`connection_id = ${arg(connectionId)}`);
+    for (const [column, values] of [
+      ['state', params.states],
+      ['kind', params.kinds],
+    ] as const) {
+      if (!values) continue;
+      if (values.length === 0) return { items: [], nextCursor: null };
+      where.push(`${column} = ANY(${arg(values)}::text[])`);
+    }
+    if (params.findingKey !== undefined) where.push(`finding_key = ${arg(params.findingKey)}`);
+    if (params.createdFrom !== undefined) where.push(`created_at >= ${arg(params.createdFrom)}`);
+    if (params.cursor) {
+      const after = parseActionCursor(params.cursor);
+      const createdAt = arg(after.createdAt);
+      where.push(
+        `(created_at < ${createdAt} OR (created_at = ${createdAt} AND id < ${arg(after.id)}))`,
+      );
+    }
+    const result = await this.pool.query(
+      `SELECT * FROM actions ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+       ORDER BY created_at DESC, id DESC LIMIT ${arg(limit + 1)}`,
+      args,
+    );
+    const page = result.rows.slice(0, limit);
+    await this.endUnreadableActions(unreadableActionsToEnd(page, Date.now()));
+    return {
+      items: actionsFromRows(page),
+      nextCursor: result.rows.length > limit ? actionRowCursor(page[page.length - 1]) : null,
+    };
+  }
+
+  private async endUnreadableActions(entries: readonly UnreadableAction[]): Promise<void> {
+    if (!this.pool || entries.length === 0) return;
+    for (const entry of entries) {
+      await this.inTransaction(async (client) => {
+        // The row is read again under a lock: it may have ended or been rewritten since.
+        const current = await client.query('SELECT * FROM actions WHERE id = $1 FOR UPDATE', [
+          entry.id,
+        ]);
+        const row = current.rows[0] as Record<string, unknown> | undefined;
+        if (!row || !isActionOpen(row.state as ActionState) || actionRowReadable(row)) return;
+        await client.query(
+          `UPDATE actions SET state = $1, ended_at = COALESCE(ended_at, $2), message = $3
+           WHERE id = $4`,
+          [entry.end, Date.now(), ACTION_UNREADABLE_MESSAGE, entry.id],
+        );
+        await client.query('DELETE FROM placement_locks WHERE action_id = $1', [entry.id]);
+      });
+    }
+  }
+
+  async listOpenActions(): Promise<Action[]> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      `SELECT * FROM actions WHERE state IN ('proposed', 'approved', 'running')
+       ORDER BY created_at ASC, id ASC`,
+    );
+    await this.endUnreadableActions(unreadableActionsToEnd(result.rows, Date.now()));
+    return actionsFromRows(result.rows);
+  }
+
+  async transitionAction(
+    id: string,
+    from: readonly ActionState[],
+    patch: ActionPatch,
+  ): Promise<Action | null> {
+    assertActionMove(id, from, patch.state);
+    if (from.length === 0) return null;
+    const set = actionPatchColumns(patch, Date.now());
+    const params = [...set.params];
+    const assignments = set.columns.map((column, index) => `${column} = $${index + 1}`);
+    if (set.endStamp !== null) {
+      params.push(set.endStamp);
+      assignments.push(`ended_at = COALESCE(ended_at, $${params.length})`);
+    }
+    try {
+      return await this.inTransaction(async (client) => {
+        const result = await client.query(
+          `UPDATE actions SET ${assignments.join(', ')}
+           WHERE id = $${params.length + 1} AND state = ANY($${params.length + 2}::text[])
+           RETURNING *`,
+          [...params, id, from],
+        );
+        if (result.rowCount === 0) return null;
+        const action = actionFromRow(result.rows[0]);
+        if (action.state === 'running') {
+          const nodeIds = actionNodesToLock(action);
+          await client.query(
+            `INSERT INTO placement_locks (node_id, action_id, acquired_at)
+             SELECT node_id, $2, $3 FROM UNNEST($1::text[]) AS node_id ORDER BY node_id
+             ON CONFLICT (node_id) DO NOTHING`,
+            [nodeIds, id, action.startedAt ?? Date.now()],
+          );
+          // Owning every lock is what counts: a holder that let go between the insert and
+          // this read would otherwise look like no conflict, with the node left unlocked.
+          const owned = await client.query(
+            'SELECT COUNT(*)::int AS count FROM placement_locks WHERE node_id = ANY($1::text[]) AND action_id = $2',
+            [nodeIds, id],
+          );
+          if (Number(owned.rows[0]?.count) !== nodeIds.length) throw new ActionLockTaken();
+        }
+        if (ACTION_TERMINAL_STATES.includes(action.state)) {
+          await client.query(
+            `DELETE FROM placement_locks
+             WHERE node_id IN (
+               SELECT node_id FROM placement_locks WHERE action_id = $1 ORDER BY node_id FOR UPDATE
+             )`,
+            [id],
+          );
+        }
+        return action;
+      });
+    } catch (error) {
+      if (lostActionStart(error, patch.state, from)) return null;
+      throw error;
+    }
+  }
+
+  async getNodeLockHolders(nodeIds: readonly string[]): Promise<Record<string, string>> {
+    if (!this.pool) throw new Error('Database not initialized');
+    if (nodeIds.length === 0) return {};
+    const result = await this.pool.query(
+      'SELECT node_id, action_id FROM placement_locks WHERE node_id = ANY($1::text[])',
+      [[...nodeIds]],
+    );
+    return Object.fromEntries(result.rows.map((row) => [row.node_id, row.action_id]));
+  }
+
+  async freeOrphanedActionLocks(): Promise<number> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      `DELETE FROM placement_locks WHERE action_id LIKE $1 AND action_id NOT IN (
+         SELECT id FROM actions WHERE state = 'running'
+       )`,
+      [ACTION_LOCK_PREFIX_PATTERN],
+    );
+    return result.rowCount ?? 0;
+  }
+
+  async pruneActions(before: number): Promise<number> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      `DELETE FROM actions
+       WHERE state NOT IN ('proposed', 'approved', 'running')
+         AND ended_at IS NOT NULL AND ended_at < $1`,
+      [before],
+    );
+    return result.rowCount ?? 0;
+  }
+
+  async listActionIgnores(connectionId: string, kind?: string): Promise<ActionIgnore[]> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      `SELECT * FROM action_ignores WHERE connection_id = $1 AND ($2::text IS NULL OR kind = $2)
+       ORDER BY created_at, ignore_key`,
+      [connectionId, kind ?? null],
+    );
+    return result.rows.map(actionIgnoreFromRow);
+  }
+
+  async addActionIgnore(ignore: ActionIgnore): Promise<boolean> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      `INSERT INTO action_ignores (connection_id, kind, ignore_key, created_at, created_by)
+       VALUES ($1, $2, $3, $4, $5) ON CONFLICT (connection_id, kind, ignore_key) DO NOTHING`,
+      [ignore.connectionId, ignore.kind, ignore.key, ignore.createdAt, ignore.createdBy],
+    );
+    return (result.rowCount ?? 0) > 0;
+  }
+
+  async removeActionIgnore(connectionId: string, kind: string, key: string): Promise<boolean> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      'DELETE FROM action_ignores WHERE connection_id = $1 AND kind = $2 AND ignore_key = $3',
+      [connectionId, kind, key],
+    );
+    return (result.rowCount ?? 0) > 0;
+  }
+
+  private kvCacheSnapshotFromRow(r: Record<string, any>): KvCacheFootprintSnapshot {
+    const json = <T>(v: unknown): T => (typeof v === 'string' ? JSON.parse(v) : v) as T;
+    const nullableNumber = (v: unknown): number | null =>
+      v === null || v === undefined ? null : Number(v);
+    return {
+      connectionId: r.connection_id,
+      timestamp: Number(r.timestamp),
+      detected: r.detected,
+      layout: r.layout,
+      scannedKeys: Number(r.scanned_keys),
+      matchedKeys: Number(r.matched_keys),
+      sampledKeys: Number(r.sampled_keys),
+      scanComplete: r.scan_complete,
+      primariesScanned: Number(r.primaries_scanned),
+      primariesTotal: nullableNumber(r.primaries_total),
+      chunksEst: Number(r.chunks_est),
+      bytesEst: nullableNumber(r.bytes_est),
+      usedMemory: Number(r.used_memory),
+      maxmemory: Number(r.maxmemory),
+      maxmemoryPolicy: r.maxmemory_policy,
+      lmcacheMemoryShare: nullableNumber(r.lmcache_memory_share),
+      noTtlRatio: nullableNumber(r.no_ttl_ratio),
+      orphanRatio: nullableNumber(r.orphan_ratio),
+      evictedKeysDelta: nullableNumber(r.evicted_keys_delta),
+      evictedKeysIntervalMs: nullableNumber(r.evicted_keys_interval_ms),
+      otherDbs: json<number[]>(r.other_dbs),
+      perModel: json<KvCacheModelFootprint[]>(r.per_model),
+    };
+  }
+
+  private kvCacheSampleFromRow(r: Record<string, any>): KvCacheEngineSample {
+    return {
+      engineId: r.engine_id,
+      connectionId: r.connection_id,
+      modelName: r.model_name,
+      timestamp: Number(r.timestamp),
+      requestedTokens: Number(r.requested_tokens),
+      hitTokens: Number(r.hit_tokens),
+      lookupTokens: Number(r.lookup_tokens),
+      lookupHits: Number(r.lookup_hits),
+      remoteReadBytes: Number(r.remote_read_bytes),
+      remoteWriteBytes: Number(r.remote_write_bytes),
+      remoteReadRequests: Number(r.remote_read_requests),
+      remoteWriteRequests: Number(r.remote_write_requests),
+      remotePingErrors: Number(r.remote_ping_errors),
+    };
+  }
+
+  private kvCacheEngineFromRow(r: Record<string, any>): StoredKvCacheEngine {
+    return {
+      id: r.id,
+      connectionId: r.connection_id,
+      name: r.name,
+      source: r.source,
+      scrapeUrl: r.scrape_url,
+      scrapeAuthHeader: r.scrape_auth_header,
+      scrapeAuthEncrypted: r.scrape_auth_encrypted,
+      otlpEngineId: r.otlp_engine_id,
+      enabled: r.enabled,
+      createdAt: Number(r.created_at),
+      lastSeenAt: r.last_seen_at === null ? null : Number(r.last_seen_at),
+      lastError: r.last_error,
+    };
+  }
+
+  async saveKvCacheFootprintSnapshot(s: KvCacheFootprintSnapshot): Promise<void> {
+    if (!this.pool) throw new Error('Database not initialized');
+    await this.pool.query(
+      `INSERT INTO kv_cache_footprint_snapshots
+        (connection_id, timestamp, detected, layout, scanned_keys, matched_keys, sampled_keys,
+         scan_complete, primaries_scanned, primaries_total, chunks_est, bytes_est, used_memory, maxmemory,
+         maxmemory_policy, lmcache_memory_share, no_ttl_ratio, orphan_ratio, evicted_keys_delta, evicted_keys_interval_ms,
+         other_dbs, per_model)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)`,
+      [
+        s.connectionId,
+        s.timestamp,
+        s.detected,
+        s.layout,
+        s.scannedKeys,
+        s.matchedKeys,
+        s.sampledKeys,
+        s.scanComplete,
+        s.primariesScanned,
+        s.primariesTotal,
+        s.chunksEst,
+        s.bytesEst,
+        s.usedMemory,
+        s.maxmemory,
+        s.maxmemoryPolicy,
+        s.lmcacheMemoryShare,
+        s.noTtlRatio,
+        s.orphanRatio,
+        s.evictedKeysDelta,
+        s.evictedKeysIntervalMs,
+        JSON.stringify(s.otherDbs),
+        JSON.stringify(s.perModel),
+      ],
+    );
+  }
+
+  async getKvCacheFootprintSnapshots(
+    query: KvCacheFootprintQuery,
+  ): Promise<KvCacheFootprintSnapshot[]> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const params = [
+      query.connectionId,
+      query.from ?? 0,
+      query.to ?? Number.MAX_SAFE_INTEGER,
+      query.limit ?? 2000,
+    ];
+    const result = query.bucketMs
+      ? await this.pool.query(
+          `SELECT * FROM (
+             SELECT * FROM (
+               SELECT *, ROW_NUMBER() OVER (
+                 PARTITION BY (timestamp - $2::bigint) / $5::bigint ORDER BY timestamp DESC, id DESC
+               ) AS bucket_rank
+               FROM kv_cache_footprint_snapshots
+               WHERE connection_id = $1 AND timestamp >= $2 AND timestamp <= $3
+             ) AS ranked WHERE bucket_rank = 1
+             ORDER BY timestamp DESC, id DESC LIMIT $4
+           ) AS recent ORDER BY timestamp ASC, id ASC`,
+          [...params, Math.ceil(query.bucketMs)],
+        )
+      : await this.pool.query(
+          `SELECT * FROM (
+             SELECT * FROM kv_cache_footprint_snapshots
+             WHERE connection_id = $1 AND timestamp >= $2 AND timestamp <= $3
+             ORDER BY timestamp DESC, id DESC LIMIT $4
+           ) AS recent ORDER BY timestamp ASC, id ASC`,
+          params,
+        );
+    return result.rows.map((r) => this.kvCacheSnapshotFromRow(r));
+  }
+
+  async pruneOldKvCacheFootprintSnapshots(
+    cutoffTimestamp: number,
+    connectionId?: string,
+  ): Promise<number> {
+    if (!this.pool) throw new Error('Database not initialized');
+    if (connectionId) {
+      return chunkedPostgresDelete(
+        this.pool,
+        'kv_cache_footprint_snapshots',
+        'timestamp < $1 AND connection_id = $2',
+        [cutoffTimestamp, connectionId],
+      );
+    }
+    return chunkedPostgresDelete(this.pool, 'kv_cache_footprint_snapshots', 'timestamp < $1', [
+      cutoffTimestamp,
+    ]);
+  }
+
+  async saveKvCacheEngineSamples(samples: KvCacheEngineSample[]): Promise<void> {
+    if (!this.pool) throw new Error('Database not initialized');
+    if (samples.length === 0) return;
+    const columns = 13;
+    for (let offset = 0; offset < samples.length; offset += 500) {
+      const chunk = samples.slice(offset, offset + 500);
+      const values: unknown[] = [];
+      const placeholders = chunk.map((s, i) => {
+        values.push(
+          s.engineId,
+          s.connectionId,
+          s.modelName,
+          s.timestamp,
+          s.requestedTokens,
+          s.hitTokens,
+          s.lookupTokens,
+          s.lookupHits,
+          s.remoteReadBytes,
+          s.remoteWriteBytes,
+          s.remoteReadRequests,
+          s.remoteWriteRequests,
+          s.remotePingErrors,
+        );
+        const base = i * columns;
+        return `(${Array.from({ length: columns }, (_, c) => `$${base + c + 1}`).join(', ')})`;
+      });
+      await this.pool.query(
+        `INSERT INTO kv_cache_engine_samples
+          (engine_id, connection_id, model_name, timestamp, requested_tokens, hit_tokens, lookup_tokens,
+           lookup_hits, remote_read_bytes, remote_write_bytes, remote_read_requests, remote_write_requests,
+           remote_ping_errors)
+         VALUES ${placeholders.join(', ')}`,
+        values,
+      );
+    }
+  }
+
+  async getKvCacheEngineSamples(query: KvCacheSampleQuery): Promise<KvCacheEngineSample[]> {
+    if (!this.pool) throw new Error('Database not initialized');
+    if (query.bucketMs)
+      return this.getBucketedKvCacheEngineSamples(query, Math.ceil(query.bucketMs));
+    const { where, params } = this.kvCacheSampleFilter(query);
+    params.push(query.limit ?? 50_000);
+    const result = await this.pool.query(
+      `SELECT * FROM (
+         SELECT * FROM kv_cache_engine_samples WHERE ${where.join(' AND ')}
+         ORDER BY timestamp DESC, id DESC LIMIT $${params.length}
+       ) AS recent ORDER BY timestamp ASC, id ASC`,
+      params,
+    );
+    return result.rows.map((r) => this.kvCacheSampleFromRow(r));
+  }
+
+  private async getBucketedKvCacheEngineSamples(
+    query: KvCacheSampleQuery,
+    bucketMs: number,
+  ): Promise<KvCacheEngineSample[]> {
+    const { where, params } = this.kvCacheSampleFilter(query);
+    params.push(bucketMs);
+    const bucket = `$${params.length}::bigint`;
+    params.push(query.limit ?? 50_000);
+    const sums = KV_CACHE_SAMPLE_COUNTER_COLUMNS.map(
+      (column) => `SUM(${column}) AS ${column}`,
+    ).join(', ');
+    const result = await this.pool!.query(
+      `SELECT * FROM (
+         SELECT engine_id, connection_id, model_name, (timestamp / ${bucket}) * ${bucket} AS bucket_ts, ${sums}
+         FROM kv_cache_engine_samples WHERE ${where.join(' AND ')}
+         GROUP BY engine_id, connection_id, model_name, bucket_ts
+         ORDER BY bucket_ts DESC, engine_id DESC, model_name DESC LIMIT $${params.length}
+       ) AS recent ORDER BY bucket_ts ASC, engine_id ASC, model_name ASC`,
+      params,
+    );
+    return result.rows.map((r) => this.kvCacheSampleFromRow({ ...r, timestamp: r.bucket_ts }));
+  }
+
+  async getKvCacheSampleTotals(
+    query: Omit<KvCacheSampleQuery, 'limit' | 'bucketMs'>,
+  ): Promise<KvCacheSampleTotals> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const { where, params } = this.kvCacheSampleFilter(query);
+    const result = await this.pool.query(
+      `SELECT COALESCE(SUM(requested_tokens), 0) AS requested, COALESCE(SUM(hit_tokens), 0) AS hit
+       FROM kv_cache_engine_samples WHERE ${where.join(' AND ')}`,
+      params,
+    );
+    return {
+      requestedTokens: Number(result.rows[0].requested),
+      hitTokens: Number(result.rows[0].hit),
+    };
+  }
+
+  private kvCacheSampleFilter(query: Omit<KvCacheSampleQuery, 'limit' | 'bucketMs'>): {
+    where: string[];
+    params: unknown[];
+  } {
+    const params: unknown[] = [
+      query.connectionId,
+      query.from ?? 0,
+      query.to ?? Number.MAX_SAFE_INTEGER,
+    ];
+    const where = ['connection_id = $1', 'timestamp >= $2', 'timestamp <= $3'];
+    if (query.engineId !== undefined) {
+      params.push(query.engineId);
+      where.push(`engine_id = $${params.length}`);
+    }
+    if (query.modelName !== undefined) {
+      params.push(query.modelName);
+      where.push(`model_name = $${params.length}`);
+    }
+    return { where, params };
+  }
+
+  async pruneOldKvCacheEngineSamples(
+    cutoffTimestamp: number,
+    connectionId?: string,
+  ): Promise<number> {
+    if (!this.pool) throw new Error('Database not initialized');
+    if (connectionId) {
+      return chunkedPostgresDelete(
+        this.pool,
+        'kv_cache_engine_samples',
+        'timestamp < $1 AND connection_id = $2',
+        [cutoffTimestamp, connectionId],
+      );
+    }
+    return chunkedPostgresDelete(this.pool, 'kv_cache_engine_samples', 'timestamp < $1', [
+      cutoffTimestamp,
+    ]);
+  }
+
+  async deleteKvCacheEngineSamples(engineId: string): Promise<void> {
+    if (!this.pool) throw new Error('Database not initialized');
+    await chunkedPostgresDelete(this.pool, 'kv_cache_engine_samples', 'engine_id = $1', [engineId]);
+  }
+
+  async saveKvCacheEngine(e: StoredKvCacheEngine): Promise<StoredKvCacheEngine> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      `INSERT INTO kv_cache_engines
+        (id, connection_id, name, source, scrape_url, scrape_auth_header, scrape_auth_encrypted,
+         otlp_engine_id, enabled, created_at, last_seen_at, last_error)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+       ON CONFLICT (id) DO UPDATE SET
+         name = EXCLUDED.name,
+         scrape_url = EXCLUDED.scrape_url,
+         scrape_auth_header = EXCLUDED.scrape_auth_header,
+         scrape_auth_encrypted = EXCLUDED.scrape_auth_encrypted,
+         otlp_engine_id = EXCLUDED.otlp_engine_id,
+         enabled = EXCLUDED.enabled,
+         last_seen_at = EXCLUDED.last_seen_at,
+         last_error = EXCLUDED.last_error
+       RETURNING *`,
+      [
+        e.id,
+        e.connectionId,
+        e.name,
+        e.source,
+        e.scrapeUrl,
+        e.scrapeAuthHeader,
+        e.scrapeAuthEncrypted,
+        e.otlpEngineId,
+        e.enabled,
+        e.createdAt,
+        e.lastSeenAt,
+        e.lastError,
+      ],
+    );
+    return this.kvCacheEngineFromRow(result.rows[0]);
+  }
+
+  async getKvCacheEngines(connectionId?: string): Promise<StoredKvCacheEngine[]> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result =
+      connectionId === undefined
+        ? await this.pool.query('SELECT * FROM kv_cache_engines ORDER BY created_at ASC')
+        : await this.pool.query(
+            'SELECT * FROM kv_cache_engines WHERE connection_id = $1 ORDER BY created_at ASC',
+            [connectionId],
+          );
+    return result.rows.map((r) => this.kvCacheEngineFromRow(r));
+  }
+
+  async getKvCacheEngine(id: string): Promise<StoredKvCacheEngine | null> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query('SELECT * FROM kv_cache_engines WHERE id = $1', [id]);
+    return result.rows.length === 0 ? null : this.kvCacheEngineFromRow(result.rows[0]);
+  }
+
+  async deleteKvCacheEngine(id: string): Promise<boolean> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query('DELETE FROM kv_cache_engines WHERE id = $1', [id]);
+    return (result.rowCount ?? 0) > 0;
+  }
+
+  async getKvCacheSettings(connectionId: string): Promise<KvCacheSettings | null> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      'SELECT * FROM kv_cache_settings WHERE connection_id = $1',
+      [connectionId],
+    );
+    if (result.rows.length === 0) return null;
+    const row = result.rows[0];
+    return {
+      connectionId: row.connection_id,
+      hitRateAlertEnabled: row.hit_rate_alert_enabled,
+      hitRateThreshold: Number(row.hit_rate_threshold),
+      evictionAlertEnabled: row.eviction_alert_enabled,
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  async saveKvCacheSettings(settings: KvCacheSettings): Promise<KvCacheSettings> {
+    if (!this.pool) throw new Error('Database not initialized');
+    await this.pool.query(
+      `INSERT INTO kv_cache_settings (connection_id, hit_rate_alert_enabled, hit_rate_threshold, eviction_alert_enabled, updated_at)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (connection_id) DO UPDATE SET
+         hit_rate_alert_enabled = EXCLUDED.hit_rate_alert_enabled,
+         hit_rate_threshold = EXCLUDED.hit_rate_threshold,
+         eviction_alert_enabled = EXCLUDED.eviction_alert_enabled,
+         updated_at = EXCLUDED.updated_at`,
+      [
+        settings.connectionId,
+        settings.hitRateAlertEnabled,
+        settings.hitRateThreshold,
+        settings.evictionAlertEnabled,
+        settings.updatedAt,
+      ],
+    );
+    return settings;
+  }
+
+  async deleteKvCacheConnectionData(connectionId: string): Promise<void> {
+    if (!this.pool) throw new Error('Database not initialized');
+    for (const table of [
+      'kv_cache_footprint_snapshots',
+      'kv_cache_engine_samples',
+      'kv_cache_engines',
+      'kv_cache_settings',
+    ]) {
+      await chunkedPostgresDelete(this.pool, table, 'connection_id = $1', [connectionId]);
+    }
+  }
+
+  private mapSessionNamespaceRow(row: any): SessionNamespace {
+    return {
+      id: row.id,
+      connectionId: row.connection_id,
+      name: row.name,
+      pattern: row.pattern,
+      preset: row.preset,
+      customSchema: row.custom_schema ?? null,
+      oversizeThresholdBytes: Number(row.oversize_threshold_bytes),
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  async listSessionNamespaces(connectionId: string): Promise<SessionNamespace[]> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      'SELECT * FROM session_explorer_namespaces WHERE connection_id = $1 ORDER BY created_at ASC, id ASC',
+      [connectionId],
+    );
+    return result.rows.map((row) => this.mapSessionNamespaceRow(row));
+  }
+
+  async getSessionNamespace(connectionId: string, id: string): Promise<SessionNamespace | null> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      'SELECT * FROM session_explorer_namespaces WHERE connection_id = $1 AND id = $2',
+      [connectionId, id],
+    );
+    return result.rows.length > 0 ? this.mapSessionNamespaceRow(result.rows[0]) : null;
+  }
+
+  async saveSessionNamespace(ns: SessionNamespace): Promise<SessionNamespace> {
+    if (!this.pool) throw new Error('Database not initialized');
+    await this.pool.query(
+      `INSERT INTO session_explorer_namespaces
+         (id, connection_id, name, pattern, preset, custom_schema, oversize_threshold_bytes, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+       ON CONFLICT (id) DO UPDATE SET
+         name = EXCLUDED.name,
+         pattern = EXCLUDED.pattern,
+         preset = EXCLUDED.preset,
+         custom_schema = EXCLUDED.custom_schema,
+         oversize_threshold_bytes = EXCLUDED.oversize_threshold_bytes,
+         updated_at = EXCLUDED.updated_at
+       WHERE session_explorer_namespaces.connection_id = EXCLUDED.connection_id`,
+      [
+        ns.id,
+        ns.connectionId,
+        ns.name,
+        ns.pattern,
+        ns.preset,
+        ns.customSchema ? JSON.stringify(ns.customSchema) : null,
+        ns.oversizeThresholdBytes,
+        ns.createdAt,
+        ns.updatedAt,
+      ],
+    );
+    const saved = await this.getSessionNamespace(ns.connectionId, ns.id);
+    if (!saved) throw new Error('Session namespace id belongs to another connection');
+    return saved;
+  }
+
+  async deleteSessionNamespace(connectionId: string, id: string): Promise<boolean> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      'DELETE FROM session_explorer_namespaces WHERE connection_id = $1 AND id = $2',
+      [connectionId, id],
+    );
+    return (result.rowCount ?? 0) > 0;
+  }
+
   // Command Stats Sample Methods
   async saveCommandStatsSamples(
     samples: Omit<StoredCommandStatsSample, 'id' | 'connectionId'>[],
@@ -4032,13 +6754,17 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (!this.pool) throw new Error('Database not initialized');
 
     if (connectionId) {
-      return chunkedPostgresDelete(this.pool, 'command_stats_samples', 'captured_at < $1 AND connection_id = $2', [
-        cutoffTimestamp,
-        connectionId,
-      ]);
+      return chunkedPostgresDelete(
+        this.pool,
+        'command_stats_samples',
+        'captured_at < $1 AND connection_id = $2',
+        [cutoffTimestamp, connectionId],
+      );
     }
 
-    return chunkedPostgresDelete(this.pool, 'command_stats_samples', 'captured_at < $1', [cutoffTimestamp]);
+    return chunkedPostgresDelete(this.pool, 'command_stats_samples', 'captured_at < $1', [
+      cutoffTimestamp,
+    ]);
   }
 
   // Latency Stats Sample Methods (INFO latencystats)
@@ -4130,13 +6856,114 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (!this.pool) throw new Error('Database not initialized');
 
     if (connectionId) {
-      return chunkedPostgresDelete(this.pool, 'latency_stats_samples', 'captured_at < $1 AND connection_id = $2', [
-        cutoffTimestamp,
-        connectionId,
-      ]);
+      return chunkedPostgresDelete(
+        this.pool,
+        'latency_stats_samples',
+        'captured_at < $1 AND connection_id = $2',
+        [cutoffTimestamp, connectionId],
+      );
     }
 
-    return chunkedPostgresDelete(this.pool, 'latency_stats_samples', 'captured_at < $1', [cutoffTimestamp]);
+    return chunkedPostgresDelete(this.pool, 'latency_stats_samples', 'captured_at < $1', [
+      cutoffTimestamp,
+    ]);
+  }
+
+  async saveReplicationDivergenceWindows(
+    windows: Omit<StoredReplicationDivergenceWindow, 'id' | 'connectionId'>[],
+    connectionId: string,
+  ): Promise<number> {
+    if (!this.pool) throw new Error('Database not initialized');
+    if (windows.length === 0) return 0;
+
+    const values: unknown[] = [];
+    const placeholders: string[] = [];
+    for (const w of windows) {
+      const base = values.length;
+      placeholders.push(`(${Array.from({ length: 10 }, (_, i) => `$${base + i + 1}`).join(', ')})`);
+      values.push(
+        randomUUID(),
+        connectionId,
+        w.replicaAddr,
+        w.windowStart,
+        w.windowEnd,
+        w.gapBytes,
+        w.bytesPerSec,
+        w.secondsBehind,
+        w.replicaGapBytes,
+        w.replicaView,
+      );
+    }
+
+    const result = await this.pool.query(
+      `INSERT INTO replication_divergence_windows
+         (id, connection_id, replica_addr, window_start, window_end, gap_bytes, bytes_per_sec, seconds_behind,
+          replica_gap_bytes, replica_view)
+       VALUES ${placeholders.join(', ')}
+       ON CONFLICT (connection_id, replica_addr, window_start, window_end) DO NOTHING`,
+      values,
+    );
+    return result.rowCount ?? 0;
+  }
+
+  async getReplicationDivergenceWindows(
+    options: ReplicationDivergenceWindowQueryOptions,
+  ): Promise<StoredReplicationDivergenceWindow[]> {
+    if (!this.pool) throw new Error('Database not initialized');
+
+    const params: (string | number)[] = [options.connectionId];
+    let replicaFilter = '';
+    if (options.replicaAddr) {
+      params.push(options.replicaAddr);
+      replicaFilter = `AND replica_addr = $${params.length}`;
+    }
+    params.push(options.startTime, options.endTime, options.limit ?? 10_000);
+    const startIdx = params.length - 2;
+
+    const result = await this.pool.query(
+      `SELECT id, connection_id, replica_addr, window_start, window_end, gap_bytes, bytes_per_sec, seconds_behind,
+              replica_gap_bytes, replica_view
+       FROM (
+         SELECT *, ROW_NUMBER() OVER (PARTITION BY replica_addr ORDER BY window_end DESC) AS rn
+         FROM replication_divergence_windows
+         WHERE connection_id = $1 ${replicaFilter} AND window_end >= $${startIdx} AND window_end <= $${startIdx + 1}
+       ) ranked
+       WHERE rn <= $${startIdx + 2}
+       ORDER BY window_end ASC`,
+      params,
+    );
+    const rows = result.rows;
+
+    return rows.map((row: any) => ({
+      id: row.id,
+      connectionId: row.connection_id,
+      replicaAddr: row.replica_addr,
+      windowStart: Number(row.window_start),
+      windowEnd: Number(row.window_end),
+      gapBytes: Number(row.gap_bytes),
+      bytesPerSec: row.bytes_per_sec === null ? null : Number(row.bytes_per_sec),
+      secondsBehind: row.seconds_behind === null ? null : Number(row.seconds_behind),
+      replicaGapBytes: row.replica_gap_bytes === null ? null : Number(row.replica_gap_bytes),
+      replicaView: row.replica_view ?? null,
+    }));
+  }
+
+  async pruneOldReplicationDivergenceWindows(
+    cutoffTimestamp: number,
+    connectionId?: string,
+  ): Promise<number> {
+    if (!this.pool) throw new Error('Database not initialized');
+
+    if (connectionId) {
+      return chunkedPostgresDelete(
+        this.pool,
+        'replication_divergence_windows',
+        'window_end < $1 AND connection_id = $2',
+        [cutoffTimestamp, connectionId],
+      );
+    }
+
+    return chunkedPostgresDelete(this.pool, 'replication_divergence_windows', 'window_end < $1', [cutoffTimestamp]);
   }
 
   // AI Cache/Memory Sample Methods
@@ -4185,9 +7012,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     return result.rowCount ?? 0;
   }
 
-  async getAiCacheHistory(
-    options: AiCacheHistoryQueryOptions,
-  ): Promise<StoredAiCacheSample[]> {
+  async getAiCacheHistory(options: AiCacheHistoryQueryOptions): Promise<StoredAiCacheSample[]> {
     if (!this.pool) throw new Error('Database not initialized');
 
     const filters: string[] = [];
@@ -4249,20 +7074,21 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     }));
   }
 
-  async pruneOldAiCacheSamples(
-    cutoffTimestamp: number,
-    connectionId?: string,
-  ): Promise<number> {
+  async pruneOldAiCacheSamples(cutoffTimestamp: number, connectionId?: string): Promise<number> {
     if (!this.pool) throw new Error('Database not initialized');
 
     if (connectionId) {
-      return chunkedPostgresDelete(this.pool, 'ai_cache_samples', 'timestamp < $1 AND connection_id = $2', [
-        cutoffTimestamp,
-        connectionId,
-      ]);
+      return chunkedPostgresDelete(
+        this.pool,
+        'ai_cache_samples',
+        'timestamp < $1 AND connection_id = $2',
+        [cutoffTimestamp, connectionId],
+      );
     }
 
-    return chunkedPostgresDelete(this.pool, 'ai_cache_samples', 'timestamp < $1', [cutoffTimestamp]);
+    return chunkedPostgresDelete(this.pool, 'ai_cache_samples', 'timestamp < $1', [
+      cutoffTimestamp,
+    ]);
   }
 
   // OTLP Trace Methods
@@ -4478,63 +7304,393 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
    */
   private async ensureOtelIngestedIndex(): Promise<void> {
     if (!this.pool) return;
+    // Awaited at startup, before close() can run, so a pooled client is fine.
     const client = await this.pool.connect();
     try {
-      // Keyed on this schema's otel_spans table, not a constant: advisory locks
-      // are database-wide, so with per-tenant schemas in one database a shared
-      // key would let tenant A's build make tenant B skip its own.
-      const lock = await client.query(
-        `SELECT key, pg_try_advisory_lock(key) AS locked FROM (
-           SELECT hashtext('betterdb.idx_otel_ingested:' || 'otel_spans'::regclass::oid) AS key
-         ) k`,
-      );
-      if (!lock.rows[0]?.locked) return;
-      const lockKey: number = lock.rows[0].key;
-      try {
-        try {
-          await this.dropInvalidOtelIngestedIndex(client, true);
-          await client.query(
-            'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_otel_ingested ON otel_spans(ingested_at)',
-          );
-        } catch (error) {
-          console.warn(
-            `CONCURRENT build of idx_otel_ingested failed, falling back to a blocking build: ${
-              error instanceof Error ? error.message : String(error)
-            }`,
-          );
-          // The failed concurrent build may have left its own invalid index.
-          await this.dropInvalidOtelIngestedIndex(client, false);
-          await client.query(
-            'CREATE INDEX IF NOT EXISTS idx_otel_ingested ON otel_spans(ingested_at)',
-          );
+      await this.ensureIndexConcurrently(client, 'idx_otel_ingested', 'otel_spans', 'ingested_at');
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * Move the slow/command log tables to their run-id keys without blocking
+   * writers on a large table: the widened unique key is built CONCURRENTLY and
+   * attached as a constraint, and only then are the narrower constraints (which
+   * would reject the same id from another process) dropped. A table without any
+   * unique key is deduplicated on the new key first. Rows with a run id
+   * also get a partial unique index on (id, run id), so one process read through
+   * two addresses is stored once; rows duplicated that way are collapsed first.
+   * Only this schema's constraints are considered.
+   *
+   * If a CONCURRENTLY build fails, the build falls back to a blocking one that
+   * holds a SHARE lock, so log inserts from other replicas wait until it ends.
+   * That wait is not bounded on purpose: a build given up on a timeout would
+   * leave the tables on their old keys until the next start, storing one
+   * process's entries again under each address it is read through.
+   *
+   * The constraints dropped below are the ones the previous version's inserts
+   * name. Stop that version before this one starts. Leaving it running makes
+   * every slow log and command log insert fail until it is replaced. See
+   * docs/updating.md.
+   */
+  private async migrateLogSourceKeys(): Promise<void> {
+    if (!this.pool) return;
+    const tables = [
+      {
+        table: 'slow_log_entries',
+        constraint: 'slow_log_entries_id_host_port_run_conn_key',
+        columns: ['slowlog_id', 'source_host', 'source_port', 'source_run_id', 'connection_id'],
+      },
+      {
+        table: 'command_log_entries',
+        constraint: 'command_log_entries_id_type_host_port_run_conn_key',
+        columns: ['commandlog_id', 'log_type', 'source_host', 'source_port', 'source_run_id', 'connection_id'],
+      },
+    ];
+    const uniqueConstraints = `
+      SELECT c.conname, c.conkey @> ARRAY(
+               SELECT attnum FROM pg_attribute WHERE attrelid = t.oid AND attname = ANY($2::text[])
+             ) AS covers,
+             c.conkey @> ARRAY(
+               SELECT attnum FROM pg_attribute WHERE attrelid = t.oid AND attname = 'source_run_id'
+             ) AS has_run_id
+      FROM pg_constraint c
+      JOIN pg_class t ON c.conrelid = t.oid
+      JOIN pg_namespace n ON n.oid = t.relnamespace
+      WHERE t.relname = $1 AND n.nspname = current_schema() AND c.contype = 'u'`;
+
+    const client = await this.pool.connect();
+    try {
+      for (const { table, constraint, columns } of tables) {
+        let existing = (await client.query(uniqueConstraints, [table, columns])).rows;
+        if (!existing.some((row) => row.covers)) {
+          // Any unique key these tables had is narrower than the new one, so
+          // only a table with none at all (created before the first) can hold
+          // rows the new key rejects; keep the first copy of each.
+          if (existing.length === 0) {
+            await client.query(
+              `DELETE FROM ${table} a USING ${table} b
+               WHERE a.pk > b.pk AND ${columns.map((column) => `a.${column} = b.${column}`).join(' AND ')}`,
+            );
+          }
+          const built = await this.ensureIndexConcurrently(client, constraint, table, columns.join(', '), {
+            unique: true,
+          });
+          if (!built) await client.query(`CREATE UNIQUE INDEX IF NOT EXISTS ${constraint} ON ${table}(${columns.join(', ')})`);
+          await client.query(`ALTER TABLE ${table} ADD CONSTRAINT ${constraint} UNIQUE USING INDEX ${constraint}`);
+          existing = (await client.query(uniqueConstraints, [table, columns])).rows;
         }
-      } finally {
-        await client.query('SELECT pg_advisory_unlock($1)', [lockKey]);
+        for (const row of existing) {
+          if (!row.has_run_id) await client.query(`ALTER TABLE ${table} DROP CONSTRAINT ${row.conname}`);
+        }
+      }
+
+      for (const { table, index, columns } of LOG_RUN_ID_UNIQUE_INDEXES) {
+        if (await this.isIndexValid(client, index, table)) continue;
+        await client.query(
+          `DELETE FROM ${table} a USING ${table} b
+           WHERE a.source_run_id <> '' AND a.pk > b.pk
+             AND ${columns
+               .split(', ')
+               .map((column) => `a.${column} = b.${column}`)
+               .join(' AND ')}`,
+        );
+        const built = await this.ensureIndexConcurrently(client, index, table, columns, {
+          unique: true,
+          where: "source_run_id <> ''",
+        });
+        if (!built) {
+          await client.query(`CREATE UNIQUE INDEX IF NOT EXISTS ${index} ON ${table}(${columns}) WHERE source_run_id <> ''`);
+        }
       }
     } finally {
       client.release();
     }
   }
 
-  /** Drop idx_otel_ingested if it exists but is INVALID (see ensureOtelIngestedIndex). */
-  private async dropInvalidOtelIngestedIndex(
-    client: PoolClient,
+  /**
+   * A connection outside the pool with the pool's settings (connection
+   * string, SSL) and, like the pool's on-connect hook, the schema's
+   * search_path. Used for builds close() must be able to cut short: pool.end()
+   * waits for every checked-out client, so a pooled build would hang shutdown.
+   */
+  private async openDedicatedClient(): Promise<Client> {
+    if (!this.clientConfig) throw new Error('Database not initialized');
+    const client = new Client(this.clientConfig);
+    // An error on an idle dedicated connection must not crash the process.
+    client.on('error', (err: unknown) => {
+      if (!this.closing) {
+        console.warn(
+          `Index build connection error: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    });
+    await client.connect();
+    const schemaName = this.config.schema;
+    if (schemaName) {
+      try {
+        await client.query(`SET search_path TO ${schemaName}, public`);
+      } catch (error) {
+        await client.end().catch(() => undefined);
+        throw error;
+      }
+    }
+    return client;
+  }
+
+  /**
+   * Build the (connection_id, captured_at) indexes every bounded client
+   * analytics and audit read relies on, and the anomaly correlation scope
+   * indexes. Called fire-and-forget from
+   * initialize(): on a multi-million-row table the build takes minutes, and
+   * CONCURRENTLY keeps writers flowing while it runs. Until it completes,
+   * isClientSnapshotIndexReady() reports false.
+   *
+   * When another session holds an index's build lock this does not give up:
+   * during a rolling update that holder may be an old pod terminated
+   * mid-build, leaving the index INVALID with nobody left to rebuild it. So
+   * it waits (indexLockRetryMs), then finishes if the index has turned valid
+   * and otherwise tries the lock again, until it builds the index or close()
+   * is called.
+   */
+  private async ensureAnalyticsIndexes(): Promise<void> {
+    const indexes: Array<[string, string, string]> = [
+      ['idx_client_connection_captured', 'client_snapshots', 'connection_id, captured_at'],
+      ['idx_acl_connection_captured', 'acl_audit', 'connection_id, captured_at'],
+      ['idx_anomaly_events_scope', 'anomaly_events', 'scope_id, timestamp DESC'],
+      ['idx_correlated_groups_scope', 'correlated_anomaly_groups', 'scope_id, timestamp DESC'],
+      [
+        'idx_slowlog_connection_source',
+        'slow_log_entries',
+        'connection_id, source_run_id, source_host, source_port, slowlog_id',
+      ],
+      [
+        'idx_commandlog_connection_source',
+        'command_log_entries',
+        'log_type, connection_id, source_run_id, source_host, source_port, commandlog_id',
+      ],
+    ];
+    if (this.closing) return;
+    // A dedicated connection, not a pooled one, so close() can end it
+    // without waiting for the build (see close()).
+    const client = await this.openDedicatedClient();
+    let pid: number | null;
+    try {
+      const result = await client.query('SELECT pg_backend_pid() AS pid');
+      pid = result.rows[0]?.pid ?? null;
+    } catch (error) {
+      await client.end().catch(() => undefined);
+      throw error;
+    }
+    if (this.closing) {
+      await client.end().catch(() => undefined);
+      return;
+    }
+    this.indexBuildClient = client;
+    this.indexBuildPid = pid;
+    try {
+      for (const [indexName, tableName, columns] of indexes) {
+        const started = Date.now();
+        console.log(`Ensuring index ${indexName} on ${tableName}(${columns})`);
+        let waiting = false;
+        for (;;) {
+          if (this.closing) return;
+          // Never overlap a schema transaction (see initialize); released right
+          // after the attempt so the retry wait below does not hold it.
+          const schemaLockKey = await this.acquireSchemaSetupLock(client, {
+            purpose: `index build ${indexName}`,
+          });
+          let built: boolean;
+          try {
+            if (this.closing) return;
+            built = await this.ensureIndexConcurrently(client, indexName, tableName, columns);
+          } finally {
+            // A closed connection has already released its session lock.
+            if (!this.closing) await client.query('SELECT pg_advisory_unlock($1)', [schemaLockKey]);
+          }
+          if (built) {
+            console.log(`Index ${indexName} ready after ${Date.now() - started}ms`);
+            break;
+          }
+          if (!waiting) {
+            waiting = true;
+            console.log(
+              `Index ${indexName} is being built by another instance; re-checking every ${this.indexLockRetryMs()}ms`,
+            );
+          }
+          await this.waitForIndexLockRetry();
+          if (this.closing) return;
+          if (await this.isIndexValid(client, indexName, tableName)) {
+            console.log(
+              `Index ${indexName} was built by another instance; ready after ${Date.now() - started}ms`,
+            );
+            break;
+          }
+        }
+      }
+    } finally {
+      if (this.indexBuildClient === client) {
+        this.indexBuildClient = null;
+        this.indexBuildPid = null;
+        await client.end().catch(() => undefined);
+      }
+    }
+  }
+
+  /**
+   * Take the schema-setup advisory lock (SCHEMA_SETUP_LOCK_SQL) on `client`'s
+   * session and return its key; the caller unlocks it on the same client.
+   *
+   * Polls pg_try_advisory_lock rather than blocking in pg_advisory_lock: a
+   * session blocked in pg_advisory_lock sits inside a statement with an open
+   * snapshot, and CREATE INDEX CONCURRENTLY run by the lock holder waits for
+   * every older snapshot to end, so the two would deadlock. Each try returns
+   * at once, so the holder's build is never left waiting on a waiter.
+   * Rejects once close() has been called (or ended the connection), and, when
+   * a deadline is given, once the wait exceeds it. Logs every
+   * SCHEMA_SETUP_LOCK_LOG_MS while waiting so a replica stuck behind another
+   * session's index build says so instead of sitting silently unready.
+   */
+  private async acquireSchemaSetupLock(
+    client: ClientBase,
+    options: { purpose: string; deadlineMs?: number },
+  ): Promise<number> {
+    const started = Date.now();
+    let lastLog = started;
+    for (;;) {
+      const result = await client.query(SCHEMA_SETUP_LOCK_SQL);
+      if (result.rows[0]?.locked) return result.rows[0].key;
+      if (this.closing) throw new Error('PostgreSQL adapter is closing');
+      const now = Date.now();
+      if (options.deadlineMs !== undefined && now - started >= options.deadlineMs) {
+        throw new Error(
+          `Timed out after ${Math.round((now - started) / 1000)}s waiting for the schema-setup lock ` +
+            `(${options.purpose}): another session is still running schema setup or an analytics ` +
+            `index build on this schema. Startup can be retried once it finishes.`,
+        );
+      }
+      if (now - lastLog >= SCHEMA_SETUP_LOCK_LOG_MS) {
+        lastLog = now;
+        console.log(
+          `Waiting ${Math.round((now - started) / 1000)}s for the schema-setup lock (${options.purpose}): ` +
+            'another session is running schema setup or an analytics index build',
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, SCHEMA_SETUP_LOCK_POLL_MS));
+    }
+  }
+
+  /**
+   * Build `indexName ON tableName(columns)` CONCURRENTLY, outside
+   * createSchema's transactional batch. CONCURRENTLY cannot run inside a
+   * transaction block, so it runs here as its own autocommit statement; in
+   * exchange it does not hold a write lock while it builds, which on an
+   * already-large table would otherwise stall writers at startup. Best-effort:
+   * if the concurrent build fails, fall back to a plain blocking build so the
+   * index is guaranteed present; read correctness outweighs the one-time lock.
+   *
+   * A concurrent build that fails partway (or whose process dies mid-build)
+   * leaves an INVALID index under the name, and IF NOT EXISTS would then skip
+   * it on this and every later boot, leaving the reads it serves on full
+   * scans. So an invalid index is dropped before each build. An index that is
+   * still being built concurrently also reads as invalid, so only one replica
+   * per schema builds at a time (session advisory lock); a replica that finds
+   * the lock held returns false, and its caller decides whether to wait and
+   * retry (ensureAnalyticsIndexes) or skip (ensureOtelIngestedIndex).
+   *
+   * Identifiers are trusted constants from this file, never user input.
+   * Runs on the caller's connection (the session advisory lock is bound to
+   * it). Returns false when another session held the lock and nothing was done.
+   */
+  private async ensureIndexConcurrently(
+    client: ClientBase,
+    indexName: string,
+    tableName: string,
+    columns: string,
+    options: { unique?: boolean; where?: string } = {},
+  ): Promise<boolean> {
+    // Keyed on this schema's table oid, not a constant: advisory locks are
+    // database-wide, so with per-tenant schemas in one database a shared key
+    // would let tenant A's build make tenant B skip its own.
+    const lock = await client.query(
+      `SELECT key, pg_try_advisory_lock(key) AS locked FROM (
+         SELECT hashtext($1::text || $2::regclass::oid) AS key
+       ) k`,
+      [`betterdb.${indexName}:`, tableName],
+    );
+    if (!lock.rows[0]?.locked) return false;
+    const lockKey: number = lock.rows[0].key;
+    const unique = options.unique ? 'UNIQUE ' : '';
+    const where = options.where ? ` WHERE ${options.where}` : '';
+    try {
+      try {
+        await this.dropInvalidIndex(client, indexName, tableName, true);
+        await client.query(
+          `CREATE ${unique}INDEX CONCURRENTLY IF NOT EXISTS ${indexName} ON ${tableName}(${columns})${where}`,
+        );
+      } catch (error) {
+        // close() ended the connection: nothing to fall back on.
+        if (this.closing) throw error;
+        console.warn(
+          `CONCURRENT build of ${indexName} failed, falling back to a blocking build, which takes a ` +
+            `SHARE lock on ${tableName} (blocking its writes) for the build's duration: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+        );
+        // The failed concurrent build may have left its own invalid index.
+        await this.dropInvalidIndex(client, indexName, tableName, false);
+        await client.query(`CREATE ${unique}INDEX IF NOT EXISTS ${indexName} ON ${tableName}(${columns})${where}`);
+      }
+    } finally {
+      // A closed connection has already released its session lock.
+      if (!this.closing) await client.query('SELECT pg_advisory_unlock($1)', [lockKey]);
+    }
+    return true;
+  }
+
+  private indexLockRetryMs(): number {
+    return this.config.indexLockRetryMs ?? ANALYTICS_INDEX_LOCK_RETRY_MS;
+  }
+
+  /** Sleep indexLockRetryMs, resolving early when close() is called. */
+  private waitForIndexLockRetry(): Promise<void> {
+    if (this.closing) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = () => {
+        if (this.indexRetryTimer) clearTimeout(this.indexRetryTimer);
+        this.indexRetryTimer = null;
+        this.indexRetryWake = null;
+        resolve();
+      };
+      this.indexRetryWake = done;
+      this.indexRetryTimer = setTimeout(done, this.indexLockRetryMs());
+      this.indexRetryTimer.unref?.();
+    });
+  }
+
+  /** Drop `indexName` on `tableName` if it exists but is INVALID (see ensureIndexConcurrently). */
+  private async dropInvalidIndex(
+    client: ClientBase,
+    indexName: string,
+    tableName: string,
     concurrently: boolean,
   ): Promise<void> {
-    // Resolve the index through otel_spans itself, so with a per-tenant schema
-    // this never looks at (or drops) another schema's index of the same name.
+    // Resolve the index through its table, so with a per-tenant schema this
+    // never looks at (or drops) another schema's index of the same name.
     const result = await client.query(
       `SELECT quote_ident(n.nspname) AS schema_name, i.indisvalid AS valid
          FROM pg_index i
          JOIN pg_class c ON c.oid = i.indexrelid
          JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE i.indrelid = 'otel_spans'::regclass AND c.relname = 'idx_otel_ingested'`,
+        WHERE i.indrelid = $1::regclass AND c.relname = $2`,
+      [tableName, indexName],
     );
     const row = result.rows[0];
     if (!row || row.valid) return;
-    console.warn('idx_otel_ingested is INVALID (an earlier build was interrupted); rebuilding it');
+    console.warn(`${indexName} is INVALID (an earlier build was interrupted); rebuilding it`);
     await client.query(
-      `DROP INDEX ${concurrently ? 'CONCURRENTLY ' : ''}IF EXISTS ${row.schema_name}.idx_otel_ingested`,
+      `DROP INDEX ${concurrently ? 'CONCURRENTLY ' : ''}IF EXISTS ${row.schema_name}.${indexName}`,
     );
   }
 
@@ -4701,13 +7857,17 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (!this.pool) throw new Error('Database not initialized');
 
     if (connectionId) {
-      return chunkedPostgresDelete(this.pool, 'vector_index_snapshots', 'timestamp < $1 AND connection_id = $2', [
-        cutoffTimestamp,
-        connectionId,
-      ]);
+      return chunkedPostgresDelete(
+        this.pool,
+        'vector_index_snapshots',
+        'timestamp < $1 AND connection_id = $2',
+        [cutoffTimestamp, connectionId],
+      );
     }
 
-    return chunkedPostgresDelete(this.pool, 'vector_index_snapshots', 'timestamp < $1', [cutoffTimestamp]);
+    return chunkedPostgresDelete(this.pool, 'vector_index_snapshots', 'timestamp < $1', [
+      cutoffTimestamp,
+    ]);
   }
 
   // CVE Inspection Methods
@@ -4851,8 +8011,8 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
 
     await this.pool.query(
       `
-      INSERT INTO connections (id, name, host, port, username, password, password_encrypted, node_username, node_password, node_password_encrypted, db_index, tls, ssh_tunnel, connection_type, auto_register_nodes, membership, is_default, created_at, updated_at)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+      INSERT INTO connections (id, name, host, port, username, password, password_encrypted, node_username, node_password, node_password_encrypted, db_index, tls, tls_config, auth_mode, ssh_tunnel, connection_type, auto_register_nodes, membership, node_availability_zones, is_default, created_at, updated_at)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
       ON CONFLICT(id) DO UPDATE SET
         name = EXCLUDED.name,
         host = EXCLUDED.host,
@@ -4865,10 +8025,13 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         node_password_encrypted = EXCLUDED.node_password_encrypted,
         db_index = EXCLUDED.db_index,
         tls = EXCLUDED.tls,
+        tls_config = EXCLUDED.tls_config,
+        auth_mode = EXCLUDED.auth_mode,
         ssh_tunnel = EXCLUDED.ssh_tunnel,
         connection_type = EXCLUDED.connection_type,
         auto_register_nodes = EXCLUDED.auto_register_nodes,
         membership = EXCLUDED.membership,
+        node_availability_zones = EXCLUDED.node_availability_zones,
         is_default = EXCLUDED.is_default,
         updated_at = EXCLUDED.updated_at
     `,
@@ -4885,10 +8048,13 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         config.nodePassword ? config.nodePasswordEncrypted === true : null,
         config.dbIndex || 0,
         config.tls || false,
+        config.tlsConfig ? JSON.stringify(config.tlsConfig) : null,
+        config.authMode ?? null,
         config.sshTunnel ? JSON.stringify(config.sshTunnel) : null,
         config.connectionType ?? null,
         config.autoRegisterNodes ?? null,
         config.membership ? JSON.stringify(config.membership) : null,
+        config.nodeAvailabilityZones ? JSON.stringify(config.nodeAvailabilityZones) : null,
         config.isDefault || false,
         config.createdAt,
         config.updatedAt || null,
@@ -4914,6 +8080,8 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       nodePasswordEncrypted: row.node_password_encrypted === true ? true : undefined,
       dbIndex: row.db_index,
       tls: row.tls,
+      tlsConfig: parseTlsConfig(row.tls_config),
+      authMode: row.auth_mode === 'certificate' ? 'certificate' : undefined,
       sshTunnel: parseSshTunnel(row.ssh_tunnel),
       connectionType: row.connection_type === 'external' ? 'external' : 'direct',
       autoRegisterNodes:
@@ -4921,6 +8089,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
           ? undefined
           : row.auto_register_nodes,
       membership: parseMembership(row.membership),
+      nodeAvailabilityZones: parseNodeAvailabilityZones(row.node_availability_zones),
       isDefault: row.is_default,
       createdAt: Number(row.created_at),
       updatedAt: row.updated_at ? Number(row.updated_at) : undefined,
@@ -4947,6 +8116,8 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       nodePasswordEncrypted: row.node_password_encrypted === true ? true : undefined,
       dbIndex: row.db_index,
       tls: row.tls,
+      tlsConfig: parseTlsConfig(row.tls_config),
+      authMode: row.auth_mode === 'certificate' ? 'certificate' : undefined,
       sshTunnel: parseSshTunnel(row.ssh_tunnel),
       connectionType: row.connection_type === 'external' ? 'external' : 'direct',
       autoRegisterNodes:
@@ -4954,6 +8125,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
           ? undefined
           : row.auto_register_nodes,
       membership: parseMembership(row.membership),
+      nodeAvailabilityZones: parseNodeAvailabilityZones(row.node_availability_zones),
       isDefault: row.is_default,
       createdAt: Number(row.created_at),
       updatedAt: row.updated_at ? Number(row.updated_at) : undefined,
@@ -4963,6 +8135,16 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
   async deleteConnection(id: string): Promise<void> {
     if (!this.pool) throw new Error('Database not initialized');
     await this.pool.query('DELETE FROM connections WHERE id = $1', [id]);
+    await this.pool.query('DELETE FROM placement_policies WHERE connection_id = $1', [id]);
+    await this.inTransaction(async (client) => {
+      await client.query(
+        'DELETE FROM placement_locks WHERE action_id IN (SELECT id FROM actions WHERE connection_id = $1)',
+        [id],
+      );
+      await client.query('DELETE FROM actions WHERE connection_id = $1', [id]);
+      await client.query('DELETE FROM action_modes WHERE connection_id = $1', [id]);
+      await client.query('DELETE FROM action_ignores WHERE connection_id = $1', [id]);
+    });
   }
 
   async updateConnection(id: string, updates: Partial<DatabaseConnectionConfig>): Promise<void> {
@@ -5011,6 +8193,10 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     if ('membership' in updates) {
       setClauses.push(`membership = $${paramIndex++}`);
       params.push(updates.membership ? JSON.stringify(updates.membership) : null);
+    }
+    if ('nodeAvailabilityZones' in updates) {
+      setClauses.push(`node_availability_zones = $${paramIndex++}`);
+      params.push(updates.nodeAvailabilityZones ? JSON.stringify(updates.nodeAvailabilityZones) : null);
     }
 
     if (setClauses.length === 0) return;
@@ -5616,10 +8802,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     return result.rows[0]?.count ?? 0;
   }
 
-  async saveCaptureSession(
-    session: StoredCaptureSession,
-    connectionId: string,
-  ): Promise<string> {
+  async saveCaptureSession(session: StoredCaptureSession, connectionId: string): Promise<string> {
     if (!this.pool) throw new Error('Database not initialized');
 
     await this.pool.query(
@@ -5655,10 +8838,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
   async getCaptureSession(id: string): Promise<StoredCaptureSession | null> {
     if (!this.pool) throw new Error('Database not initialized');
 
-    const result = await this.pool.query(
-      'SELECT * FROM capture_sessions WHERE id = $1',
-      [id],
-    );
+    const result = await this.pool.query('SELECT * FROM capture_sessions WHERE id = $1', [id]);
 
     return result.rows.length > 0 ? this.mapCaptureSessionRow(result.rows[0]) : null;
   }
@@ -5706,7 +8886,8 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
   }
 
   private mapCaptureSessionRow(row: Record<string, unknown>): StoredCaptureSession {
-    const toNumber = (v: unknown): number => (typeof v === 'string' ? parseInt(v, 10) : (v as number));
+    const toNumber = (v: unknown): number =>
+      typeof v === 'string' ? parseInt(v, 10) : (v as number);
     const toOptionalNumber = (v: unknown): number | undefined => {
       if (v === null || v === undefined) return undefined;
       return toNumber(v);
@@ -5732,7 +8913,11 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     };
   }
 
-  async updateCaptureSession(id: string, patch: CaptureSessionPatch): Promise<boolean> {
+  async updateCaptureSession(
+    id: string,
+    patch: CaptureSessionPatch,
+    options: UpdateCaptureSessionOptions = {},
+  ): Promise<boolean> {
     if (!this.pool) throw new Error('Database not initialized');
 
     const sets: string[] = [];
@@ -5770,8 +8955,13 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (sets.length === 0) return false;
 
     params.push(id);
+    let where = `id = $${p++}`;
+    if (options.ifStatus !== undefined) {
+      where += ` AND status = $${p++}`;
+      params.push(options.ifStatus);
+    }
     const result = await this.pool.query(
-      `UPDATE capture_sessions SET ${sets.join(', ')} WHERE id = $${p}`,
+      `UPDATE capture_sessions SET ${sets.join(', ')} WHERE ${where}`,
       params,
     );
     return (result.rowCount ?? 0) > 0;
@@ -5820,7 +9010,11 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     return trigger.id;
   }
 
-  async updateCaptureTrigger(id: string, patch: CaptureTriggerPatch): Promise<boolean> {
+  async updateCaptureTrigger(
+    id: string,
+    patch: CaptureTriggerPatch,
+    fromStatuses?: readonly CaptureTriggerStatus[],
+  ): Promise<boolean> {
     if (!this.pool) throw new Error('Database not initialized');
     const sets: string[] = [];
     const params: unknown[] = [];
@@ -5843,8 +9037,13 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     }
     if (sets.length === 0) return false;
     params.push(id);
+    let where = `id = $${p++}`;
+    if (fromStatuses) {
+      where += ` AND status = ANY($${p}::text[])`;
+      params.push([...fromStatuses]);
+    }
     const result = await this.pool.query(
-      `UPDATE capture_triggers SET ${sets.join(', ')} WHERE id = $${p}`,
+      `UPDATE capture_triggers SET ${sets.join(', ')} WHERE ${where}`,
       params,
     );
     return (result.rowCount ?? 0) > 0;
@@ -6073,7 +9272,8 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       [sessionId],
     );
 
-    const toNumber = (v: unknown): number => (typeof v === 'string' ? parseInt(v, 10) : (v as number));
+    const toNumber = (v: unknown): number =>
+      typeof v === 'string' ? parseInt(v, 10) : (v as number);
 
     return result.rows.map((row) => ({
       sessionId: row.session_id as string,
@@ -6084,6 +9284,31 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       lastTs: toNumber(row.last_ts),
       nodeId: (row.node_id as string | null) ?? undefined,
     }));
+  }
+
+  async getCaptureChunkStats(sessionId: string): Promise<CaptureChunkStats | null> {
+    if (!this.pool) throw new Error('Database not initialized');
+    // octet_length() reads the stored length, not the bytes; + COUNT(*) restores
+    // the newline the writer counts for the last line of each chunk.
+    const result = await this.pool.query(
+      `SELECT node_id,
+              MAX(last_ts) AS last_ts,
+              SUM(octet_length(bytes)) + COUNT(*) AS byte_count,
+              SUM(line_count) AS line_count
+         FROM capture_chunks
+        WHERE session_id = $1
+        GROUP BY node_id`,
+      [sessionId],
+    );
+    // BIGINT / NUMERIC come back as strings from node-postgres.
+    return foldChunkStatRows(
+      result.rows.map((r) => ({
+        nodeId: (r.node_id as string | null) ?? null,
+        lastTs: Number(r.last_ts),
+        byteCount: Number(r.byte_count),
+        lineCount: Number(r.line_count),
+      })),
+    );
   }
 
   getInvitationRepository(): InvitationRepository {
@@ -6107,3 +9332,5 @@ function normaliseNodeSegments(raw: unknown): StoredCaptureSession['nodeSegments
     return undefined;
   }
 }
+
+

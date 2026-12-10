@@ -1,7 +1,10 @@
-import { Controller, Get, Delete, Query, Param, HttpException, HttpStatus, UseGuards } from '@nestjs/common';
+import { Controller, Get, Delete, Query, Param, HttpException, HttpStatus, UseGuards, Res } from '@nestjs/common';
+import type { FastifyReply } from 'fastify';
 import { ApiTags, ApiOperation, ApiResponse, ApiQuery, ApiParam, ApiHeader } from '@nestjs/swagger';
-import { MetricsService } from './metrics.service';
+import { MetricsService, SLOT_STATS_FAILED_NODES_HEADER } from './metrics.service';
 import { ClusterDiscoveryService, DiscoveredNode } from '../cluster/cluster-discovery.service';
+import { withHealthy } from '../cluster/node-health-response';
+import type { NodeCollection } from '../cluster/node-collection';
 import { ClusterMetricsService, NodeStats, ClusterSlowlogEntry, ClusterClientEntry, ClusterCommandlogEntry, SlotMigration } from '../cluster/cluster-metrics.service';
 import { ConnectionId } from '../common/decorators';
 import { Roles } from '../auth/guards/roles.decorator';
@@ -54,6 +57,16 @@ import {
   SlotMigrationDto,
 } from '../common/dto/metrics.dto';
 
+/**
+ * Error for a failed state-changing call. The original error travels as the
+ * cause, so AgentReadOnlyFilter can answer 403 for a read-only agent
+ * connection's refusal instead of this 500.
+ */
+function mutationFailure(prefix: string, error: unknown, status = HttpStatus.INTERNAL_SERVER_ERROR): HttpException {
+  const message = error instanceof Error ? error.message : 'Unknown error';
+  return new HttpException(`${prefix}: ${message}`, status, { cause: error });
+}
+
 @ApiTags('metrics')
 @Controller('metrics')
 @UseGuards(LiveConnectionGuard)
@@ -91,7 +104,12 @@ export class MetricsController {
   @ApiOperation({ summary: 'Get slowlog entries', description: 'Retrieve slowlog entries from Valkey/Redis' })
   @ApiHeader({ name: 'x-connection-id', required: false, description: 'Connection ID to target' })
   @ApiQuery({ name: 'count', required: false, description: 'Number of entries to return' })
-  @ApiQuery({ name: 'excludeMonitor', required: false, description: 'Set to true to exclude BetterDB-Monitor commands' })
+  @ApiQuery({
+    name: 'excludeMonitor',
+    required: false,
+    description:
+      'Set to true to exclude BetterDB monitor, agent, and CLI commands, including suffixed client names',
+  })
   @ApiQuery({ name: 'startTime', required: false, description: 'Filter entries after this Unix timestamp (seconds)' })
   @ApiQuery({ name: 'endTime', required: false, description: 'Filter entries before this Unix timestamp (seconds)' })
   @ApiResponse({ status: 200, description: 'Slowlog entries retrieved successfully', type: [SlowLogEntryDto] })
@@ -144,10 +162,7 @@ export class MetricsController {
       await this.metricsService.resetSlowLog(connectionId);
       return { success: true };
     } catch (error) {
-      throw new HttpException(
-        `Failed to reset slowlog: ${error instanceof Error ? error.message : 'Unknown error'}`,
-        HttpStatus.INTERNAL_SERVER_ERROR,
-      );
+      throw mutationFailure('Failed to reset slowlog', error);
     }
   }
 
@@ -247,10 +262,7 @@ export class MetricsController {
       const status = error instanceof Error && error.message.includes('not supported')
         ? HttpStatus.NOT_IMPLEMENTED
         : HttpStatus.INTERNAL_SERVER_ERROR;
-      throw new HttpException(
-        `Failed to reset commandlog: ${error instanceof Error ? error.message : 'Unknown error'}`,
-        status,
-      );
+      throw mutationFailure('Failed to reset commandlog', error, status);
     }
   }
 
@@ -376,10 +388,7 @@ export class MetricsController {
       await this.metricsService.resetLatencyEvents(eventName, connectionId);
       return { success: true };
     } catch (error) {
-      throw new HttpException(
-        `Failed to reset latency events: ${error instanceof Error ? error.message : 'Unknown error'}`,
-        HttpStatus.INTERNAL_SERVER_ERROR,
-      );
+      throw mutationFailure('Failed to reset latency events', error);
     }
   }
 
@@ -486,10 +495,7 @@ export class MetricsController {
       const killed = await this.metricsService.killClient(filters, connectionId);
       return { killed };
     } catch (error) {
-      throw new HttpException(
-        `Failed to kill client: ${error instanceof Error ? error.message : 'Unknown error'}`,
-        HttpStatus.INTERNAL_SERVER_ERROR,
-      );
+      throw mutationFailure('Failed to kill client', error);
     }
   }
 
@@ -532,10 +538,7 @@ export class MetricsController {
       const status = error instanceof Error && error.message.includes('not supported')
         ? HttpStatus.NOT_IMPLEMENTED
         : HttpStatus.INTERNAL_SERVER_ERROR;
-      throw new HttpException(
-        `Failed to reset ACL log: ${error instanceof Error ? error.message : 'Unknown error'}`,
-        status,
-      );
+      throw mutationFailure('Failed to reset ACL log', error, status);
     }
   }
 
@@ -592,18 +595,35 @@ export class MetricsController {
   @ApiHeader({ name: 'x-connection-id', required: false, description: 'Connection ID to target' })
   @ApiQuery({ name: 'orderBy', required: false, enum: ['key-count', 'cpu-usec'], description: 'Sort order' })
   @ApiQuery({ name: 'limit', required: false, description: 'Maximum number of slots to return' })
-  @ApiResponse({ status: 200, description: 'Cluster slot stats retrieved successfully', schema: { type: 'object' } })
+  @ApiResponse({
+    status: 200,
+    description:
+      'Cluster slot stats retrieved successfully. When some slot-owning primaries did not answer, their ' +
+      `addresses are listed, comma-separated, in the ${SLOT_STATS_FAILED_NODES_HEADER} header and their slots are missing.`,
+    schema: { type: 'object' },
+  })
+  @ApiResponse({ status: 400, description: 'Invalid limit parameter' })
   @ApiResponse({ status: 501, description: 'Cluster slot stats not supported' })
   @ApiResponse({ status: 500, description: 'Failed to get cluster slot stats' })
   async getClusterSlotStats(
     @Query('orderBy') orderBy?: string,
     @Query('limit') limit?: string,
     @ConnectionId() connectionId?: string,
+    @Res({ passthrough: true }) reply?: FastifyReply,
   ): Promise<SlotStats> {
+    if (limit && (!/^\d+$/.test(limit) || parseInt(limit, 10) < 1)) {
+      throw new HttpException('Invalid limit parameter: must be a positive whole number', HttpStatus.BAD_REQUEST);
+    }
+    const parsedLimit = limit ? parseInt(limit, 10) : undefined;
     try {
       const parsedOrderBy = orderBy as 'key-count' | 'cpu-usec' | undefined;
-      const parsedLimit = limit ? parseInt(limit, 10) : undefined;
-      return await this.metricsService.getClusterSlotStats(parsedOrderBy, parsedLimit, connectionId);
+      const { stats, failedNodes } = await this.metricsService.getClusterSlotStatsResult(
+        parsedOrderBy,
+        parsedLimit,
+        connectionId,
+      );
+      if (failedNodes.length > 0) reply?.header(SLOT_STATS_FAILED_NODES_HEADER, failedNodes.join(','));
+      return stats;
     } catch (error) {
       const status = error instanceof Error && error.message.includes('not supported')
         ? HttpStatus.NOT_IMPLEMENTED
@@ -699,9 +719,11 @@ export class MetricsController {
   @ApiHeader({ name: 'x-connection-id', required: false, description: 'Connection ID to target' })
   @ApiResponse({ status: 200, description: 'Cluster nodes discovered successfully', type: [DiscoveredNodeDto] })
   @ApiResponse({ status: 500, description: 'Failed to discover cluster nodes' })
-  async discoverClusterNodes(@ConnectionId() connectionId?: string): Promise<DiscoveredNode[]> {
+  async discoverClusterNodes(
+    @ConnectionId() connectionId?: string,
+  ): Promise<Array<DiscoveredNode & NodeCollection & { healthy: boolean }>> {
     try {
-      return await this.clusterDiscoveryService.discoverNodes(connectionId);
+      return (await this.clusterDiscoveryService.discoverNodesWithCollection(connectionId)).map(withHealthy);
     } catch (error) {
       throw new HttpException(
         `Failed to discover cluster nodes: ${error instanceof Error ? error.message : 'Unknown error'}`,
@@ -847,7 +869,7 @@ export class MetricsController {
   @ApiResponse({ status: 500, description: 'Failed to get slot migrations' })
   async getSlotMigrations(@ConnectionId() connectionId?: string): Promise<SlotMigration[]> {
     try {
-      return await this.clusterMetricsService.getSlotMigrations();
+      return await this.clusterMetricsService.getSlotMigrations(connectionId);
     } catch (error) {
       throw new HttpException(
         `Failed to get slot migrations: ${error instanceof Error ? error.message : 'Unknown error'}`,

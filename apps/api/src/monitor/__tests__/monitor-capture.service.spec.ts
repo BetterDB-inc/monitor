@@ -1,4 +1,4 @@
-import { ConflictException } from '@nestjs/common';
+import { BadRequestException, ConflictException } from '@nestjs/common';
 import { WebhookEventType } from '@betterdb/shared';
 import { EventEmitter } from 'events';
 import { MemoryAdapter } from '../../storage/adapters/memory.adapter';
@@ -7,6 +7,7 @@ import type { ConnectionRegistry } from '../../connections/connection-registry.s
 import type { WebhookDispatcherService } from '../../webhooks/webhook-dispatcher.service';
 import { MonitorSource } from '../capture-writer';
 import { MonitorCaptureService } from '../monitor-capture.service';
+import { CaptureSessionReconciler } from '../capture-session-reconciler';
 
 class FakeSource extends EventEmitter implements MonitorSource {
   stopped = false;
@@ -39,7 +40,7 @@ function makeDispatcher(): FakeDispatcher {
   return fake;
 }
 
-function makeService(): {
+function makeService(reconciler?: Partial<CaptureSessionReconciler>): {
   service: MonitorCaptureService;
   storage: MemoryAdapter;
   source: FakeSource;
@@ -58,6 +59,7 @@ function makeService(): {
     registry,
     dispatcher as unknown as WebhookDispatcherService,
     cluster as unknown as ClusterDiscoveryService,
+    (reconciler ?? new CaptureSessionReconciler(storage)) as CaptureSessionReconciler,
   );
   const source = new FakeSource();
   service.setMonitorSourceFactory(async () => source);
@@ -65,6 +67,102 @@ function makeService(): {
 }
 
 describe('MonitorCaptureService', () => {
+  describe('input bounds', () => {
+    it.each([15 * 60_000 + 1, 0, -5, NaN, '30000' as unknown as number, 499, 1.5])(
+      'rejects durationMs %p with 400',
+      async (durationMs) => {
+        const { service } = makeService();
+        await expect(
+          service.startSession({ connectionId: CONNECTION_ID, durationMs }),
+        ).rejects.toBeInstanceOf(BadRequestException);
+      },
+    );
+
+    it('accepts the minimum duration', async () => {
+      const { service } = makeService();
+      const session = await service.startSession({ connectionId: CONNECTION_ID, durationMs: 500 });
+      await service.stopSession(session.id);
+    });
+
+    it.each([
+      ['byteCap', 0],
+      ['byteCap', 1e12],
+      ['byteCap', -1],
+      ['lineCap', 0],
+      ['lineCap', 1e12],
+      ['lineCap', '5' as unknown as number],
+    ])('rejects %s %p with 400', async (field, value) => {
+      const { service } = makeService();
+      await expect(
+        service.startSession({ connectionId: CONNECTION_ID, [field]: value }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+    });
+
+    it('passes in-range caps through to the session', async () => {
+      const { service } = makeService();
+      const session = await service.startSession({
+        connectionId: CONNECTION_ID,
+        byteCap: 1024,
+        lineCap: 100,
+      });
+      expect(session).toMatchObject({ byteCap: 1024, lineCap: 100 });
+      await service.stopSession(session.id);
+    });
+  });
+
+  describe('startup reconciliation', () => {
+    it('resolves whenReady() only after startup reconciliation, then starts the sweep', async () => {
+      let finish!: () => void;
+      const reconciler = {
+        reconcileOnStartup: jest.fn(() => new Promise<void>((r) => (finish = r))),
+        startSweep: jest.fn(),
+        stopSweep: jest.fn(),
+      };
+      const { service } = makeService(reconciler);
+      let ready = false;
+      void service.whenReady().then(() => (ready = true));
+
+      const init = service.onModuleInit();
+      await Promise.resolve();
+      expect(ready).toBe(false);
+      expect(reconciler.startSweep).not.toHaveBeenCalled();
+
+      finish();
+      await init;
+      await Promise.resolve();
+      expect(ready).toBe(true);
+      expect(reconciler.startSweep).toHaveBeenCalled();
+      service.onModuleDestroy();
+      expect(reconciler.stopSweep).toHaveBeenCalled();
+    });
+
+    it('does not treat a session that is still starting as an orphan', async () => {
+      const { service, storage } = makeService();
+      let release!: (s: FakeSource) => void;
+      service.setMonitorSourceFactory(() => new Promise<FakeSource>((r) => (release = r)));
+      const reconciler = new CaptureSessionReconciler(storage);
+      const isOwned = (id: string) =>
+        (service as unknown as { isOwned(id: string): boolean }).isOwned(id);
+
+      const starting = service.startSession({ connectionId: CONNECTION_ID });
+      let rows = await storage.getCaptureSessions({ status: 'running' });
+      for (let i = 0; i < 20 && rows.length === 0; i++) {
+        await new Promise((r) => setImmediate(r));
+        rows = await storage.getCaptureSessions({ status: 'running' });
+      }
+      expect(rows).toHaveLength(1);
+      expect(isOwned(rows[0].id)).toBe(true);
+
+      expect(await reconciler.reconcile('stale', isOwned, () => true)).toBe(0);
+
+      release(new FakeSource());
+      const session = await starting;
+      expect(isOwned(session.id)).toBe(true);
+      await service.stopSession(session.id);
+      expect(isOwned(session.id)).toBe(false);
+    });
+  });
+
   describe('startSession', () => {
     it('inserts the session row with status="running" and registers an active session', async () => {
       const { service, storage } = makeService();
@@ -100,6 +198,156 @@ describe('MonitorCaptureService', () => {
       await service.stopSession((await service.listSessions())[0].id);
     });
 
+    it('lets only one of two concurrent starts open MONITOR', async () => {
+      const { service, source } = makeService();
+      const openMonitor = jest.fn().mockResolvedValue(source);
+      service.setMonitorSourceFactory(openMonitor);
+
+      const [first, second] = await Promise.allSettled([
+        service.startSession({ connectionId: CONNECTION_ID }),
+        service.startSession({ connectionId: CONNECTION_ID }),
+      ]);
+
+      expect(first.status).toBe('fulfilled');
+      expect(second).toMatchObject({ status: 'rejected', reason: expect.any(ConflictException) });
+      expect(openMonitor).toHaveBeenCalledTimes(1);
+      await service.stopSession((await service.listSessions())[0].id);
+    });
+
+    it('reports the connection as busy while a session is starting', async () => {
+      const { service, source } = makeService();
+      let finishOpening: (value: MonitorSource) => void = () => undefined;
+      service.setMonitorSourceFactory(
+        () => new Promise<MonitorSource>((resolve) => (finishOpening = resolve)),
+      );
+
+      const starting = service.startSession({ connectionId: CONNECTION_ID });
+      expect(service.hasActiveSessionOn(CONNECTION_ID)).toBe(true);
+      await new Promise((resolve) => setImmediate(resolve));
+      finishOpening(source);
+      const session = await starting;
+
+      expect(service.hasActiveSessionOn(CONNECTION_ID)).toBe(true);
+      await service.stopSession(session.id);
+      expect(service.hasActiveSessionOn(CONNECTION_ID)).toBe(false);
+    });
+
+    it('frees the connection when MONITOR fails to open', async () => {
+      const { service, source } = makeService();
+      service.setMonitorSourceFactory(async () => {
+        throw new Error('NOPERM');
+      });
+      await expect(service.startSession({ connectionId: CONNECTION_ID })).rejects.toThrow('NOPERM');
+      expect(service.hasActiveSessionOn(CONNECTION_ID)).toBe(false);
+
+      service.setMonitorSourceFactory(async () => source);
+      const session = await service.startSession({ connectionId: CONNECTION_ID });
+      await service.stopSession(session.id);
+    });
+
+    describe('when a start step hangs', () => {
+      beforeEach(() => jest.useFakeTimers());
+      afterEach(() => jest.useRealTimers());
+
+      async function expectStartToTimeOut(service: MonitorCaptureService): Promise<void> {
+        const start = service.startSession({ connectionId: CONNECTION_ID });
+        const failure = expect(start).rejects.toThrow('timed out');
+        await jest.advanceTimersByTimeAsync(10_000);
+        await failure;
+      }
+
+      it('falls back to the supplied id when resolving the target node hangs', async () => {
+        const { service, storage, cluster } = makeService();
+        cluster.discoverNodes.mockReturnValueOnce(new Promise(() => undefined));
+
+        const start = service.startSession({ connectionId: CONNECTION_ID, targetNodeId: 'node-a' });
+        await jest.advanceTimersByTimeAsync(10_000);
+        const session = await start;
+
+        expect((await storage.getCaptureSession(session.id))?.targetNode).toBe('node-a');
+        await service.stopSession(session.id);
+      });
+
+      it('falls back to a single node when resolving fan-out nodes hangs', async () => {
+        const { service, storage, cluster } = makeService();
+        cluster.discoverNodes.mockReturnValueOnce(new Promise(() => undefined));
+
+        const start = service.startSession({ connectionId: CONNECTION_ID, fanOut: true });
+        await jest.advanceTimersByTimeAsync(10_000);
+        const session = await start;
+
+        expect((await storage.getCaptureSession(session.id))?.nodeSegments).toBeUndefined();
+        await service.stopSession(session.id);
+      });
+
+      it('reports the MONITOR error when marking the row failed hangs', async () => {
+        const { service, storage } = makeService();
+        service.setMonitorSourceFactory(() => Promise.reject(new Error('NOPERM monitor')));
+        jest.spyOn(storage, 'updateCaptureSession').mockReturnValue(new Promise(() => undefined));
+
+        const start = service.startSession({ connectionId: CONNECTION_ID });
+        const failure = expect(start).rejects.toThrow('NOPERM monitor');
+        await jest.advanceTimersByTimeAsync(10_000);
+        await failure;
+      });
+
+      it('frees the connection when saving the row hangs', async () => {
+        const { service, storage } = makeService();
+        jest.spyOn(storage, 'saveCaptureSession').mockReturnValue(new Promise(() => undefined));
+
+        await expectStartToTimeOut(service);
+
+        expect(service.hasActiveSessionOn(CONNECTION_ID)).toBe(false);
+      });
+
+      it('fails a row saved after the start gave up', async () => {
+        const { service, storage } = makeService();
+        const save = storage.saveCaptureSession.bind(storage);
+        let finishSave: () => void = () => undefined;
+        jest.spyOn(storage, 'saveCaptureSession').mockImplementation(async (session, id) => {
+          await new Promise<void>((resolve) => {
+            finishSave = resolve;
+          });
+          return save(session, id);
+        });
+
+        await expectStartToTimeOut(service);
+        finishSave();
+        await jest.advanceTimersByTimeAsync(0);
+
+        const [row] = await storage.getCaptureSessions({ connectionId: CONNECTION_ID });
+        expect(row.status).toBe('failed');
+      });
+
+      it('frees the connection when opening MONITOR hangs', async () => {
+        const { service, storage } = makeService();
+        service.setMonitorSourceFactory(() => new Promise(() => undefined));
+
+        await expectStartToTimeOut(service);
+
+        expect(service.hasActiveSessionOn(CONNECTION_ID)).toBe(false);
+        const [row] = await storage.getCaptureSessions({ connectionId: CONNECTION_ID });
+        expect(row.status).toBe('failed');
+      });
+
+      it('stops a MONITOR source that opens after the start gave up', async () => {
+        const { service, source } = makeService();
+        let open: (opened: MonitorSource) => void = () => undefined;
+        service.setMonitorSourceFactory(
+          () =>
+            new Promise((resolve) => {
+              open = resolve;
+            }),
+        );
+
+        await expectStartToTimeOut(service);
+        open(source);
+        await jest.advanceTimersByTimeAsync(0);
+
+        expect(source.stopped).toBe(true);
+      });
+    });
+
     it('allows a new session on the same connection after the previous one ends', async () => {
       const { service } = makeService();
       const first = await service.startSession({ connectionId: CONNECTION_ID });
@@ -116,8 +364,8 @@ describe('MonitorCaptureService', () => {
     it('records target_node when a cluster node id is supplied', async () => {
       const { service, storage, cluster } = makeService();
       cluster.discoverNodes.mockResolvedValueOnce([
-        { id: 'node-a', address: 'cluster-1:6379', role: 'master', slots: [], healthy: true },
-        { id: 'node-b', address: 'cluster-2:6379', role: 'master', slots: [], healthy: true },
+        { id: 'node-a', address: 'cluster-1:6379', role: 'master', slots: [], state: 'healthy' },
+        { id: 'node-b', address: 'cluster-2:6379', role: 'master', slots: [], state: 'healthy' },
       ]);
       const session = await service.startSession({
         connectionId: CONNECTION_ID,
@@ -178,6 +426,7 @@ describe('MonitorCaptureService', () => {
         registry,
         dispatcher as unknown as WebhookDispatcherService,
         cluster as unknown as ClusterDiscoveryService,
+        new CaptureSessionReconciler(storage),
       );
       service.setMonitorSourceFactory(async () => {
         throw new Error('NOPERM monitor not allowed');
@@ -239,17 +488,36 @@ describe('MonitorCaptureService', () => {
   });
 
   describe('fan-out', () => {
-    function configureCluster(cluster: { discoverNodes: jest.Mock }, nodes: Array<{ id: string; address: string; role?: 'master' | 'replica'; healthy?: boolean }>) {
+    function configureCluster(cluster: { discoverNodes: jest.Mock }, nodes: Array<{ id: string; address: string; role?: 'master' | 'replica'; state?: 'healthy' | 'suspect' | 'failed' }>) {
       cluster.discoverNodes.mockResolvedValue(
         nodes.map((n) => ({
           id: n.id,
           address: n.address,
           role: n.role ?? 'master',
           slots: [],
-          healthy: n.healthy ?? true,
+          state: n.state ?? 'healthy',
         })),
       );
     }
+
+    it('captures on a primary its peers only suspect, and skips one they agreed has failed', async () => {
+      const { service, cluster } = makeService();
+      configureCluster(cluster, [
+        { id: 'A', address: 'h1:6379' },
+        { id: 'B', address: 'h2:6379', state: 'suspect' },
+        { id: 'C', address: 'h3:6379', state: 'failed' },
+      ]);
+      const opened: string[] = [];
+      service.setMonitorSourceFactory(async (_connId, nodeId) => {
+        if (nodeId) opened.push(nodeId);
+        return new FakeSource();
+      });
+
+      const session = await service.startSession({ connectionId: CONNECTION_ID, fanOut: true });
+
+      expect(opened).toEqual(['A', 'B']);
+      await service.stopSession(session.id);
+    });
 
     it('opens one writer per primary, attributes each chunk to a node, and aggregates segments on terminate', async () => {
       const { service, storage, cluster } = makeService();
@@ -366,6 +634,28 @@ describe('MonitorCaptureService', () => {
       expect(persisted?.status).toBe('failed');
     });
 
+    it('persists an open failure while the capture runs, so a crash keeps the cause', async () => {
+      const { service, storage, cluster } = makeService();
+      configureCluster(cluster, [
+        { id: 'A', address: 'h1:6379' },
+        { id: 'B', address: 'h2:6379' },
+      ]);
+      service.setMonitorSourceFactory(async (_connId, nodeId) => {
+        if (nodeId === 'B') throw new Error('NOPERM');
+        return new FakeSource();
+      });
+
+      const session = await service.startSession({ connectionId: CONNECTION_ID, fanOut: true });
+      await new Promise((r) => setImmediate(r));
+
+      const running = await storage.getCaptureSession(session.id);
+      expect(running?.status).toBe('running');
+      const b = running?.nodeSegments?.find((seg) => seg.nodeId === 'B');
+      expect(b).toMatchObject({ status: 'failed', terminationReason: 'monitor_open_failed: NOPERM' });
+      expect(running?.nodeSegments?.find((seg) => seg.nodeId === 'A')?.status).toBe('running');
+      await service.stopSession(session.id);
+    });
+
     it('falls back to a single-node start when the connection is not a cluster', async () => {
       const { service, storage } = makeService();
       // discoverNodes returns [] for non-cluster
@@ -468,6 +758,7 @@ describe('MonitorCaptureService', () => {
         registry,
         dispatcher as unknown as WebhookDispatcherService,
         cluster as unknown as ClusterDiscoveryService,
+        new CaptureSessionReconciler(storage),
       );
       service.setMonitorSourceFactory(async () => {
         throw new Error('boom');

@@ -1,0 +1,143 @@
+import type { Action, ActionNodeResult } from '@betterdb/shared';
+import { actionOutcomeOf } from '../sources/action-outcome.mapper';
+
+const NOW = Date.UTC(2026, 11, 1, 12, 0);
+
+const node = (nodeId: string, status: ActionNodeResult['status']): ActionNodeResult => ({
+  nodeId,
+  address: `10.0.0.${nodeId.slice(1)}:6379`,
+  status,
+  message: null,
+  before: '0',
+  after: '100',
+  at: NOW,
+});
+
+function action(overrides: Partial<Action> = {}): Action {
+  return {
+    id: 'act:1',
+    connectionId: 'seed',
+    kind: 'config_set',
+    state: 'succeeded',
+    modeAtCreation: 'approve',
+    findingKey: 'drift:latency-monitor-threshold:a:b',
+    title: 'Set latency-monitor-threshold to 100 on 10.0.0.3:6379',
+    reason: '2 of 3 nodes have latency-monitor-threshold 100.',
+    nodeIds: ['n3'],
+    commands: [],
+    payload: {
+      source: 'drift',
+      parameter: 'latency-monitor-threshold',
+      target: '100',
+      persist: false,
+      nodes: [{ nodeId: 'n3', address: '10.0.0.3:6379', current: '0' }],
+    },
+    gateDecisions: [],
+    proposedBy: 'system',
+    approvedBy: {
+      source: 'ui',
+      userId: 'u1',
+      email: 'admin@example.com',
+      via: 'session',
+      tokenId: null,
+    },
+    rejectedReason: null,
+    result: { nodes: [node('n3', 'done')], verified: true, warnings: [] },
+    revertOf: null,
+    revertedBy: null,
+    createdAt: NOW - 120_000,
+    approvedAt: NOW - 90_000,
+    startedAt: NOW - 60_000,
+    endedAt: NOW - 30_000,
+    expiresAt: NOW + 1_000_000,
+    message: 'Done and verified.',
+    ...overrides,
+  };
+}
+
+describe('actionOutcomeOf', () => {
+  it('maps every field of a config change that ran, never as improved', () => {
+    expect(actionOutcomeOf(action())).toEqual({
+      id: 'action:act:1',
+      source: 'action',
+      sourceId: 'act:1',
+      connectionId: 'seed',
+      kind: 'config_change',
+      title: 'Set latency-monitor-threshold to 100 on 10.0.0.3:6379',
+      detail: 'Set on 1 node; values now match.',
+      trigger: 'approved',
+      actor: { userId: 'u1', email: 'admin@example.com', via: 'session' },
+      startedAt: NOW - 60_000,
+      endedAt: NOW - 30_000,
+      verifiedAt: NOW - 30_000,
+      verdict: 'not_measured',
+      metric: null,
+      revertedBySourceId: null,
+      link: '/actions?id=act%3A1',
+    });
+  });
+
+  it('counts the nodes that were set', () => {
+    const result = {
+      nodes: [node('n2', 'done'), node('n5', 'done'), node('n6', 'skipped')],
+      verified: true,
+      warnings: [],
+    };
+    expect(actionOutcomeOf(action({ result }))?.detail).toBe('Set on 2 nodes; values now match.');
+  });
+
+  it('does not claim a change when every node already had the value', () => {
+    const result = { nodes: [node('n2', 'skipped')], verified: true, warnings: [] };
+    expect(actionOutcomeOf(action({ result }))?.detail).toBe(
+      'Every node already had the value; nothing was changed.',
+    );
+  });
+
+  it('counts a node that was sent the command when the run was found in place after a restart', () => {
+    const sent = { ...node('n2', 'maybe_sent'), before: '0', after: null };
+    const result = { nodes: [sent, node('n5', 'skipped')], verified: true, warnings: [] };
+    expect(actionOutcomeOf(action({ result }))?.detail).toBe('Set on 1 node; values now match.');
+  });
+
+  it('says a stuck migration stopped for a cancel', () => {
+    expect(
+      actionOutcomeOf(
+        action({
+          kind: 'migration_cancel',
+          payload: { sourceNodeId: 'n1', sourceAddress: 'a', jobNames: ['j'], slotRanges: [] },
+        }),
+      ),
+    ).toMatchObject({
+      kind: 'migration_cancel',
+      verdict: 'not_measured',
+      detail: 'The stuck migration stopped.',
+    });
+  });
+
+  it('is pending while it runs and failed with its message when it failed', () => {
+    expect(
+      actionOutcomeOf(action({ state: 'running', endedAt: null, message: null })),
+    ).toMatchObject({
+      verdict: 'pending',
+      detail: 'In progress.',
+      verifiedAt: null,
+    });
+    expect(
+      actionOutcomeOf(action({ state: 'failed', message: '10.0.0.3:6379: ERR refused' })),
+    ).toMatchObject({ verdict: 'failed', detail: '10.0.0.3:6379: ERR refused', verifiedAt: null });
+  });
+
+  it('is reverted once its revert ran', () => {
+    expect(actionOutcomeOf(action({ revertedBy: 'act:2' }))).toMatchObject({
+      verdict: 'reverted',
+      detail: 'Reverted.',
+      revertedBySourceId: 'act:2',
+    });
+  });
+
+  it('leaves out actions that never started, and reverts', () => {
+    expect(actionOutcomeOf(action({ state: 'rejected', startedAt: null }))).toBeNull();
+    expect(actionOutcomeOf(action({ state: 'expired', startedAt: null }))).toBeNull();
+    expect(actionOutcomeOf(action({ revertOf: 'act:0' }))).toBeNull();
+  });
+});

@@ -1,6 +1,25 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { WebhookDispatcherService } from '@app/webhooks/webhook-dispatcher.service';
-import type { WebhookEventType } from '@betterdb/shared';
+import { WebhookEventType, type ClusterNodeRef } from '@betterdb/shared';
+import type { RecommendationValue } from '../anomaly-detection/types';
+
+export interface AnomalySequenceAlert {
+  correlationId: string;
+  pattern: string;
+  severity: string;
+  diagnosis: string;
+  recommendations: string[];
+  values?: RecommendationValue[];
+  anomalyIds: string[];
+  metricTypes: string[];
+  anomalyId: string;
+  timestamp: number;
+  message: string;
+  incidentUrl?: string;
+  nodes?: ClusterNodeRef[];
+  nodeUrl?: string;
+  connectionId?: string;
+}
 
 /**
  * Webhook Pro Service - Handles advanced webhook features for Pro+ tiers
@@ -34,10 +53,51 @@ export class WebhookProService implements OnModuleInit {
     threshold: number;
     message: string;
     timestamp: number;
+    node?: ClusterNodeRef;
+    nodeUrl?: string;
     connectionId?: string;
   }): Promise<void> {
     const { connectionId, ...eventData } = data;
     await this.dispatcherService.dispatchEvent('anomaly.detected' as WebhookEventType, eventData, connectionId);
+  }
+
+  /**
+   * Copies of an anomaly.detected event for the webhooks scoped to the other
+   * connections of the cluster it is about. dispatchAnomalyDetected sends the
+   * event itself, to global webhooks and those of the connection it is stored under.
+   */
+  async dispatchAnomalyDetectedCopies(
+    data: Parameters<WebhookProService['dispatchAnomalyDetected']>[0],
+    connectionIds: readonly string[],
+  ): Promise<void> {
+    const { connectionId: _storedUnder, ...eventData } = data;
+    await this.dispatcherService.dispatchScopedCopies(
+      'anomaly.detected' as WebhookEventType,
+      eventData,
+      connectionIds,
+    );
+  }
+
+  async dispatchSpikeCopies(
+    event: 'connection.spike' | 'latency.spike',
+    data: { connectionId?: string } & Record<string, unknown>,
+    connectionIds: readonly string[],
+  ): Promise<void> {
+    const { connectionId: _storedUnder, ...eventData } = data;
+    await this.dispatcherService.dispatchScopedCopies(
+      event as WebhookEventType,
+      eventData,
+      connectionIds,
+    );
+  }
+
+  async dispatchAnomalySequenceDetected(data: AnomalySequenceAlert): Promise<void> {
+    const { connectionId, ...eventData } = data;
+    await this.dispatcherService.dispatchEvent(
+      WebhookEventType.ANOMALY_SEQUENCE_DETECTED,
+      eventData,
+      connectionId,
+    );
   }
 
   /**

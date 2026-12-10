@@ -21,6 +21,9 @@ import { StoragePort } from '../common/interfaces/storage-port.interface';
 import { WebhooksService } from './webhooks.service';
 import { ConnectionRegistry } from '../connections/connection-registry.service';
 import { formatWebhookBody } from './webhook-payload-formatter';
+import { assertConnectableIpLiteral, BlockedAddressError, guardedLookup } from '../common/utils/outbound-url-guard';
+import { pinnedRequest } from '../common/utils/pinned-request';
+import { webhookNetworkPolicy } from './webhook-network-policy';
 
 interface AlertState {
   fired: boolean;
@@ -28,7 +31,7 @@ interface AlertState {
   value: number;
 }
 
-interface PendingEvent {
+interface PendingEvent extends DispatchFilter {
   sequence: number;
   eventType: WebhookEventType;
   data: Record<string, unknown>;
@@ -37,6 +40,18 @@ interface PendingEvent {
   payloads: Map<string, WebhookPayload>;
   pendingWebhookIds: Set<string> | null;
   unconfirmedWebhookIds: Set<string>;
+  /** Set on a fan-out that has not looked up its webhooks yet; see dispatchScopedCopies. */
+  expand?: () => Promise<ExpandedEvent[]>;
+}
+
+interface ExpandedEvent {
+  event: PendingEvent;
+  webhooks: Webhook[];
+}
+
+export interface DispatchFilter {
+  skip?: (webhook: Webhook) => boolean;
+  onDelivered?: (webhookId: string) => void;
 }
 
 const STORAGE_UNAVAILABLE = 'storage-unavailable' as const;
@@ -51,6 +66,7 @@ export class WebhookDispatcherService implements OnModuleDestroy {
   private storageRetryBuffer: PendingEvent[] = [];
   private inFlightEvent: PendingEvent | null = null;
   private readonly inFlightDirectDispatches = new Set<Promise<boolean>>();
+  private readonly blockedWebhookIds = new Set<string>();
   private nextEventSequence = 0;
   private flushing = false;
   private flushTimer: NodeJS.Timeout | null = null;
@@ -94,6 +110,11 @@ export class WebhookDispatcherService implements OnModuleDestroy {
 
   // Track alert states with LRU cache to prevent memory leak
   private alertStates: LRUCache<string, AlertState>;
+  private readonly pendingLookups = new Map<string, { count: number; generation: number }>();
+  private readonly retryingDeliveries = new LRUCache<string, () => void>({
+    max: this.ALERT_STATE_MAX,
+    ttl: this.ALERT_STATE_CACHE_TTL_MS,
+  });
 
   // Instance context
   private readonly sourceHost: string;
@@ -117,6 +138,8 @@ export class WebhookDispatcherService implements OnModuleDestroy {
     this.sourceHost = this.configService.get<string>('database.host', 'localhost');
     this.sourcePort = this.configService.get<number>('database.port', 6379);
     this.appBaseUrl = this.configService.get<string>('FRONTEND_URL');
+    // Build the allowlist at startup so the cloud-mode warning is logged then.
+    webhookNetworkPolicy();
   }
 
   // ConfigService hands back the raw env string (no validation in ConfigModule),
@@ -180,9 +203,81 @@ export class WebhookDispatcherService implements OnModuleDestroy {
     eventType: WebhookEventType,
     data: Record<string, unknown>,
     connectionId?: string,
+    filter?: DispatchFilter,
   ): Promise<boolean> {
     const enrichedData = connectionId ? { ...data, connectionId } : data;
-    return this.dispatchPendingEvent(this.createPendingEvent(eventType, enrichedData, connectionId));
+    const skip = filter?.skip;
+    if (!skip) {
+      return this.dispatchPendingEvent(
+        this.createPendingEvent(eventType, enrichedData, connectionId, undefined, filter),
+      );
+    }
+    let webhooks: Webhook[];
+    try {
+      webhooks = await this.webhooksService.getWebhooksByEvent(eventType, connectionId);
+    } catch (error) {
+      this.logger.error(`Failed to look up webhooks for event ${eventType}:`, error);
+      return this.bufferEvent(
+        this.createPendingEvent(eventType, enrichedData, connectionId, undefined, filter),
+      );
+    }
+    const targets = webhooks.filter((webhook) => !skip(webhook));
+    if (targets.length === 0) return true;
+    return this.dispatchPendingEvent(
+      this.createPendingEvent(
+        eventType,
+        enrichedData,
+        connectionId,
+        targets.map((webhook) => webhook.id),
+        filter,
+      ),
+      targets,
+    );
+  }
+
+  /**
+   * Send an event to the webhooks scoped to any of these connections, each as that
+   * connection's own event. Global webhooks are left to dispatchEvent. It costs one
+   * webhook lookup however many connections there are, and if that lookup fails the
+   * retry buffer holds one entry for the whole fan-out, so a large cluster cannot
+   * push other events out of the buffer.
+   * @returns the same as dispatchEvent
+   */
+  async dispatchScopedCopies(
+    eventType: WebhookEventType,
+    data: Record<string, unknown>,
+    connectionIds: readonly string[],
+  ): Promise<boolean> {
+    if (connectionIds.length === 0) return true;
+    const wanted = new Set(connectionIds);
+    const fanOut = this.createPendingEvent(eventType, data);
+    fanOut.expand = async () => {
+      const scoped = await this.webhooksService.getScopedWebhooksByEvent(eventType);
+      const byConnection = new Map<string, Webhook[]>();
+      for (const webhook of scoped) {
+        if (!webhook.connectionId || !wanted.has(webhook.connectionId)) continue;
+        const held = byConnection.get(webhook.connectionId);
+        if (held) held.push(webhook);
+        else byConnection.set(webhook.connectionId, [webhook]);
+      }
+      return [...byConnection].map(([connectionId, webhooks]) => ({
+        webhooks,
+        event: {
+          ...this.createPendingEvent(
+            eventType,
+            { ...data, connectionId },
+            connectionId,
+            webhooks.map((webhook) => webhook.id),
+            // A retried copy is looked up again by connection, which also returns
+            // global webhooks and any webhook moved off this connection since.
+            { skip: (webhook) => webhook.connectionId !== connectionId },
+          ),
+          sequence: fanOut.sequence,
+          timestamp: fanOut.timestamp,
+        },
+      }));
+    };
+    return this.dispatchPendingEvent(fanOut);
   }
 
   private createPendingEvent(
@@ -190,6 +285,7 @@ export class WebhookDispatcherService implements OnModuleDestroy {
     data: Record<string, unknown>,
     connectionId?: string,
     targetWebhookIds?: string[],
+    filter?: DispatchFilter,
   ): PendingEvent {
     return {
       sequence: this.nextEventSequence++,
@@ -200,6 +296,8 @@ export class WebhookDispatcherService implements OnModuleDestroy {
       payloads: new Map(),
       pendingWebhookIds: targetWebhookIds ? new Set(targetWebhookIds) : null,
       unconfirmedWebhookIds: new Set(),
+      skip: filter?.skip,
+      onDelivered: filter?.onDelivered,
     };
   }
 
@@ -233,6 +331,9 @@ export class WebhookDispatcherService implements OnModuleDestroy {
     knownWebhooks?: Webhook[],
   ): Promise<{ storageUnavailable: boolean; terminalFailure: boolean }> {
     const { eventType, connectionId } = event;
+    if (event.expand) {
+      return this.deliverExpanded(eventType, event.expand);
+    }
     let webhooks: Webhook[];
     if (knownWebhooks) {
       webhooks = knownWebhooks;
@@ -246,7 +347,9 @@ export class WebhookDispatcherService implements OnModuleDestroy {
     }
 
     const pending = event.pendingWebhookIds;
-    const targets = pending ? webhooks.filter((webhook) => pending.has(webhook.id)) : webhooks;
+    const targets = webhooks.filter(
+      (webhook) => (!pending || pending.has(webhook.id)) && !event.skip?.(webhook),
+    );
     event.pendingWebhookIds = new Set(targets.map((webhook) => webhook.id));
 
     if (targets.length === 0) {
@@ -283,6 +386,24 @@ export class WebhookDispatcherService implements OnModuleDestroy {
     }
 
     return { storageUnavailable, terminalFailure: failed.length > 0 };
+  }
+
+  private async deliverExpanded(
+    eventType: WebhookEventType,
+    expand: () => Promise<ExpandedEvent[]>,
+  ): Promise<{ storageUnavailable: boolean; terminalFailure: boolean }> {
+    let copies: ExpandedEvent[];
+    try {
+      copies = await expand();
+    } catch (error) {
+      this.logger.error(`Failed to look up scoped webhooks for event ${eventType}:`, error);
+      return { storageUnavailable: true, terminalFailure: false };
+    }
+    // From here each copy buffers itself if storage fails.
+    const delivered = await Promise.all(
+      copies.map(({ event, webhooks }) => this.deliverDirectly(event, webhooks)),
+    );
+    return { storageUnavailable: false, terminalFailure: delivered.includes(false) };
   }
 
   private bufferEvent(event: PendingEvent): boolean {
@@ -412,6 +533,21 @@ export class WebhookDispatcherService implements OnModuleDestroy {
     return false;
   }
 
+  isThresholdAlertActive(alertKeyPrefix: string, connectionId: string, webhookId: string): boolean {
+    return this.alertStates.has(`${alertKeyPrefix}:${connectionId}:${webhookId}`);
+  }
+
+  clearThresholdAlertPerWebhook(alertKeyPrefix: string, connectionId: string): void {
+    const generationKey = `${alertKeyPrefix}:${connectionId}`;
+    const pending = this.pendingLookups.get(generationKey);
+    if (pending) pending.generation += 1;
+    const connectionPrefix = `${generationKey}:`;
+    const keys = [...this.alertStates.keys()].filter((key) => key.startsWith(connectionPrefix));
+    for (const key of keys) {
+      this.alertStates.delete(key);
+    }
+  }
+
   /**
    * Dispatch threshold-based alert (e.g., memory.critical, connection.critical)
    * Uses global threshold - consider using dispatchThresholdAlertPerWebhook for per-webhook thresholds
@@ -448,6 +584,24 @@ export class WebhookDispatcherService implements OnModuleDestroy {
    * @param data Event data payload
    * @param connectionId Optional connection ID to filter webhooks and include in payload
    */
+  private trackLookup(alertKeyPrefix: string, connectionId?: string): () => boolean {
+    if (!connectionId) return () => true;
+    const key = `${alertKeyPrefix}:${connectionId}`;
+    const pending = this.pendingLookups.get(key) ?? { count: 0, generation: 0 };
+    pending.count += 1;
+    this.pendingLookups.set(key, pending);
+    const generation = pending.generation;
+    let settled = false;
+    return () => {
+      if (!settled) {
+        settled = true;
+        pending.count -= 1;
+        if (pending.count === 0) this.pendingLookups.delete(key);
+      }
+      return pending.generation === generation;
+    };
+  }
+
   async dispatchThresholdAlertPerWebhook(
     eventType: WebhookEventType,
     alertKeyPrefix: string,
@@ -456,11 +610,16 @@ export class WebhookDispatcherService implements OnModuleDestroy {
     isAbove: boolean,
     data: Record<string, unknown> | ((threshold: number) => Record<string, unknown>),
     connectionId?: string,
+    filter?: DispatchFilter,
   ): Promise<boolean> {
     let firedAny = false;
+    const settleLookup = this.trackLookup(alertKeyPrefix, connectionId);
     try {
       // Get webhooks subscribed to this event, filtered by connectionId
       const webhooks = await this.webhooksService.getWebhooksByEvent(eventType, connectionId);
+      if (!settleLookup()) {
+        return false;
+      }
 
       if (webhooks.length === 0) {
         this.logger.debug(
@@ -491,6 +650,12 @@ export class WebhookDispatcherService implements OnModuleDestroy {
               alertConfig.hysteresisFactor,
             )
           ) {
+            if (filter?.skip?.(webhook)) {
+              this.logger.debug(
+                `Threshold alert ${eventType} for webhook ${webhook.id} skipped: already alerted`,
+              );
+              return;
+            }
             this.logger.log(
               `Threshold alert triggered for webhook ${webhook.id}: ${eventType} (${currentValue} ${isAbove ? '>=' : '<='} ${threshold})`,
             );
@@ -505,8 +670,17 @@ export class WebhookDispatcherService implements OnModuleDestroy {
               ...(connectionId && { connectionId }),
             };
 
+            const firedState = this.alertStates.peek(alertKey);
+            const onDelivered = filter?.onDelivered;
             await this.dispatchPendingEvent(
-              this.createPendingEvent(eventType, enrichedData, connectionId, [webhook.id]),
+              this.createPendingEvent(eventType, enrichedData, connectionId, [webhook.id], {
+                skip: filter?.skip,
+                onDelivered:
+                  onDelivered &&
+                  ((webhookId) => {
+                    if (this.alertStates.peek(alertKey) === firedState) onDelivered(webhookId);
+                  }),
+              }),
               [webhook],
             );
           }
@@ -514,6 +688,8 @@ export class WebhookDispatcherService implements OnModuleDestroy {
       );
     } catch (error) {
       this.logger.error(`Failed to dispatch per-webhook threshold alert ${eventType}:`, error);
+    } finally {
+      settleLookup();
     }
     return firedAny;
   }
@@ -590,7 +766,13 @@ export class WebhookDispatcherService implements OnModuleDestroy {
     if (deliveryId === null) {
       return null;
     }
-    return this.sendWebhook(webhook, deliveryId, payload);
+    const status = await this.sendWebhook(webhook, deliveryId, payload);
+    const onDelivered = event.onDelivered;
+    if (status === DeliveryStatus.SUCCESS) onDelivered?.(webhook.id);
+    if (status === DeliveryStatus.RETRYING && onDelivered) {
+      this.retryingDeliveries.set(deliveryId, () => onDelivered(webhook.id));
+    }
+    return status;
   }
 
   private getOrCreatePayload(webhookId: string, event: PendingEvent): WebhookPayload {
@@ -646,6 +828,18 @@ export class WebhookDispatcherService implements OnModuleDestroy {
     return delivery.id;
   }
 
+  // Guarded in production, and in every environment once a private-network
+  // allowlist is set, so delivery enforces what create and update accepted.
+  private async post(url: string, headers: Record<string, string>, body: string, signal: AbortSignal): Promise<Response> {
+    const privateNetworkPolicy = webhookNetworkPolicy();
+    if (!privateNetworkPolicy && process.env.NODE_ENV !== 'production') {
+      return pinnedRequest(url, { method: 'POST', headers, body, signal });
+    }
+    const guard = { label: 'webhook URL', privateNetworkPolicy };
+    assertConnectableIpLiteral(url, guard);
+    return pinnedRequest(url, { method: 'POST', headers, body, signal, lookup: guardedLookup(guard) });
+  }
+
   /**
    * Send webhook HTTP request
    * @returns The status for this attempt (SUCCESS only on 2xx).
@@ -694,12 +888,7 @@ export class WebhookDispatcherService implements OnModuleDestroy {
       const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
       try {
-        const response = await fetch(webhook.url, {
-          method: 'POST',
-          headers,
-          body: payloadString,
-          signal: controller.signal,
-        });
+        const response = await this.post(webhook.url, headers, payloadString, controller.signal);
 
         clearTimeout(timeoutId);
 
@@ -709,7 +898,13 @@ export class WebhookDispatcherService implements OnModuleDestroy {
         // Consider 2xx as success
         if (response.ok) {
           status = DeliveryStatus.SUCCESS;
+          this.blockedWebhookIds.delete(webhook.id);
           this.logger.log(`Webhook delivered successfully: ${webhook.id} -> ${webhook.url}`);
+        } else if (statusCode >= 300 && statusCode < 400) {
+          status = DeliveryStatus.FAILED;
+          this.logger.warn(
+            `Webhook delivery redirect not followed (HTTP ${statusCode}): ${webhook.id} -> ${webhook.url}`,
+          );
         } else if (statusCode >= 400 && statusCode < 500) {
           // 4xx errors are client errors - don't retry
           status = DeliveryStatus.FAILED;
@@ -727,7 +922,15 @@ export class WebhookDispatcherService implements OnModuleDestroy {
         clearTimeout(timeoutId);
 
         // Handle specific errors
-        if (fetchError instanceof Error && fetchError.name === 'AbortError') {
+        if (fetchError instanceof BlockedAddressError) {
+          status = DeliveryStatus.FAILED;
+          responseBody = fetchError.message;
+          // Every delivery is recorded as failed; warn once per webhook, not once per delivery.
+          if (!this.blockedWebhookIds.has(webhook.id)) {
+            this.blockedWebhookIds.add(webhook.id);
+            this.logger.warn(`Webhook delivery blocked: ${webhook.id} -> ${webhook.url}`);
+          }
+        } else if (fetchError instanceof Error && fetchError.name === 'AbortError') {
           status = DeliveryStatus.RETRYING;
           responseBody = 'Request timeout';
           this.logger.warn(`Webhook delivery timeout: ${webhook.id} -> ${webhook.url}`);
@@ -755,6 +958,11 @@ export class WebhookDispatcherService implements OnModuleDestroy {
       durationMs,
     });
 
+    if (status !== DeliveryStatus.RETRYING) {
+      const onDelivered = this.retryingDeliveries.get(deliveryId);
+      this.retryingDeliveries.delete(deliveryId);
+      if (status === DeliveryStatus.SUCCESS) onDelivered?.();
+    }
     return status;
   }
 
@@ -884,12 +1092,7 @@ export class WebhookDispatcherService implements OnModuleDestroy {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
-      const response = await fetch(webhook.url, {
-        method: 'POST',
-        headers,
-        body: payloadString,
-        signal: controller.signal,
-      });
+      const response = await this.post(webhook.url, headers, payloadString, controller.signal);
 
       clearTimeout(timeoutId);
 

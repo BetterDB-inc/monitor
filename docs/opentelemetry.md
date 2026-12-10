@@ -170,9 +170,12 @@ A connection is scanned as soon as its version first arrives or changes, and aga
 | `already_polled`          | The resolved host:port is a connection BetterDB already polls directly (not registered as OTLP push).                                                                                                |
 | `unsupported_type`        | The point is a histogram, exponential histogram, or summary.                                                                                                                                         |
 | `unsupported_temporality` | The point is a sum with delta (not cumulative) temporality.                                                                                                                                          |
+| `unknown_engine`          | An LMCache metric whose `betterdb.lmcache.engine` resource attribute matches no linked engine (also: the engine is disabled, or KV cache monitoring isn't licensed). See [KV Cache Monitoring](kv-cache-monitoring). |
 | `unmapped_metric`         | The metric name or its attributes don't match anything in the table above.                                                                                                                           |
 | `invalid_value`           | The point has no value, or its value isn't a finite number.                                                                                                                                          |
 | `cardinality_limit`       | The point would add a new `keyspace` or `commandstats` entry beyond the per-connection cap (256 databases, 1024 commands). Entries whose values have all gone stale free their slot.                 |
+
+LMCache metrics (resources carrying `betterdb.lmcache.engine`) follow different rules: only sums are accepted, so gauges are also dropped as `unsupported_type`, and delta sums are accepted alongside cumulative ones rather than dropped as `unsupported_temporality`. See [KV Cache Monitoring](kv-cache-monitoring).
 
 **Staleness.** `OTEL_METRICS_STALE_AFTER_MS` (default 5 minutes) sets how long a pushed point stays valid. Set it well above the exporter's push interval (at least 2x); a window shorter than the interval makes health flap down and up between pushes, so values under 60000 are rejected at startup. Once every field has gone stale with no fresh push (a `keyspace` or `commandstats` entry only counts while its `keys` or `calls` value is fresh), the connection shows as disconnected and health fires an instance-down event. Staleness counts from when Monitor received a point, so a collector whose clock runs behind does not age data out early. A point's own timestamp only decides which of two values for the same field is newer (a point stamped ahead of Monitor's clock is treated as received now). After a BetterDB restart, a connection stays disconnected until the next push arrives — nothing is lost, since prior history is kept in storage.
 
@@ -240,6 +243,9 @@ Monitor sends one OTLP request per node plus one for the monitor each interval, 
 | `betterdb_keyspace_misses_total` | `valkey.keyspace.misses` | `{miss}` |
 | `betterdb_evicted_keys_total` | `valkey.keys.evicted` | `{key}` |
 | `betterdb_expired_keys_total` | `valkey.keys.expired` | `{event}` |
+| `betterdb_rejected_connections_total` | `valkey.connections.rejected` | `{connection}` |
+| `betterdb_net_input_bytes_total` | `valkey.net.input` | `By` |
+| `betterdb_net_output_bytes_total` | `valkey.net.output` | `By` |
 | `betterdb_db_keys` | `valkey.db.keys` | `{key}` |
 | `betterdb_db_keys_expiring` | `valkey.db.expires` | `{key}` |
 | `betterdb_db_avg_ttl_seconds` | `valkey.db.avg_ttl` | `ms` |
@@ -266,6 +272,10 @@ Monitor sends one OTLP request per node plus one for the monitor each interval, 
 | `betterdb_instantaneous_output_kbps` | `betterdb.net.output_rate` | `KiBy/s` |
 | `betterdb_pubsub_channels` | `betterdb.pubsub.channels` | `{channel}` |
 | `betterdb_pubsub_patterns` | `betterdb.pubsub.patterns` | `{pattern}` |
+| `betterdb_sync_full_total` | `betterdb.replication.sync.full` | `{sync}` |
+| `betterdb_sync_partial_ok_total` | `betterdb.replication.sync.partial_ok` | `{sync}` |
+| `betterdb_sync_partial_err_total` | `betterdb.replication.sync.partial_err` | `{sync}` |
+| `betterdb_error_replies_total` | `betterdb.error_replies` | `{reply}` |
 | `betterdb_key_pattern_memory_bytes` | `betterdb.key_pattern.memory.total` | `By` |
 | `betterdb_key_pattern_avg_memory_bytes` | `betterdb.key_pattern.memory.avg` | `By` |
 | `betterdb_key_pattern_max_memory_bytes` | `betterdb.key_pattern.memory.max` | `By` |
@@ -283,9 +293,15 @@ Monitor sends one OTLP request per node plus one for the monitor each interval, 
 | `betterdb_cluster_size` | `betterdb.cluster.size` | `{node}` |
 | `betterdb_cluster_stats_messages_crc_mismatch` | `betterdb.cluster.messages_crc_mismatch` | `{message}` |
 | `betterdb_cluster_slot_keys` | `betterdb.cluster.slot.keys` | `{key}` |
-| `betterdb_cluster_slot_expires` | `betterdb.cluster.slot.expires` | `{key}` |
-| `betterdb_cluster_slot_reads_total` | `betterdb.cluster.slot.reads` | `{read}` |
-| `betterdb_cluster_slot_writes_total` | `betterdb.cluster.slot.writes` | `{write}` |
+| `betterdb_cluster_slot_cpu_usec_total` | `betterdb.cluster.slot.cpu.time` | `us` |
+| `betterdb_cluster_slot_network_bytes_in_total` | `betterdb.cluster.slot.network.io` (`network.io.direction=receive`) | `By` |
+| `betterdb_cluster_slot_network_bytes_out_total` | `betterdb.cluster.slot.network.io` (`network.io.direction=transmit`) | `By` |
+| `betterdb_cluster_shard_cpu_usec_per_second` | `betterdb.cluster.shard.cpu.rate` | `us/s` |
+| `betterdb_cluster_shard_network_bytes_in_per_second` | `betterdb.cluster.shard.network.io.rate` (`network.io.direction=receive`) | `By/s` |
+| `betterdb_cluster_shard_network_bytes_out_per_second` | `betterdb.cluster.shard.network.io.rate` (`network.io.direction=transmit`) | `By/s` |
+| `betterdb_cluster_shard_cpu_share` | `betterdb.cluster.shard.cpu.share` | `1` |
+| `betterdb_cluster_shard_network_share` | `betterdb.cluster.shard.network.share` | `1` |
+| `betterdb_cluster_shard_slots` | `betterdb.cluster.shard.slots` | `{slot}` |
 | `betterdb_commandstats_latency_us` | `betterdb.cmd.latency_avg` | `us` |
 | `betterdb_slowlog_length` | `betterdb.slowlog.length` | `{entry}` |
 | `betterdb_slowlog_last_id` | `betterdb.slowlog.last_id` | `{id}` |
@@ -296,6 +312,7 @@ Monitor sends one OTLP request per node plus one for the monitor each interval, 
 | `betterdb_commandlog_large_reply` | `betterdb.commandlog.large_reply` | `{entry}` |
 | `betterdb_commandlog_large_request_by_pattern` | `betterdb.commandlog.large_request_by_pattern` | `{entry}` |
 | `betterdb_commandlog_large_reply_by_pattern` | `betterdb.commandlog.large_reply_by_pattern` | `{entry}` |
+| `betterdb_log_capture_lost_entries_total` | `betterdb.log_capture.lost_entries` | `{entry}` |
 | `betterdb_acl_denied` | `betterdb.acl.denied` | `{event}` |
 | `betterdb_acl_denied_by_reason` | `betterdb.acl.denied_by_reason` | `{event}` |
 | `betterdb_acl_denied_by_user` | `betterdb.acl.denied_by_user` | `{event}` |
@@ -325,10 +342,25 @@ Monitor sends one OTLP request per node plus one for the monitor each interval, 
 | `betterdb_anomaly_buffer_ready` | `betterdb.anomaly.buffer.ready` | `1` |
 | `betterdb_anomaly_buffer_mean` | `betterdb.anomaly.buffer.mean` | — |
 | `betterdb_anomaly_buffer_stddev` | `betterdb.anomaly.buffer.stddev` | — |
+| `betterdb_replication_gap_bytes` | `betterdb.replication.gap` | `By` |
+| `betterdb_replication_seconds_behind` | `betterdb.replication.seconds_behind` | `s` |
+| `betterdb_replication_divergence_level` | `betterdb.replication.divergence_level` | `1` |
+| `betterdb_replication_write_rate_bytes_per_second` | `betterdb.replication.write_rate` | `By/s` |
+| `betterdb_replication_backlog_coverage_seconds` | `betterdb.replication.backlog_coverage` | `s` |
+| `betterdb_connections_received_per_second` | `betterdb.connections.received_rate` | `{connection}/s` |
+| `betterdb_connection_churn_per_op` | `betterdb.connections.churn_per_op` | `{connection}/{operation}` |
+| `betterdb_retry_amplification_state` | `betterdb.anomaly.retry_amplification_state` | `1` |
+| `betterdb_anomaly_fanout_primaries` | `betterdb.anomaly.fanout_primaries` | `{primary}` |
+| `betterdb_anomaly_fanout_gap` | `betterdb.anomaly.fanout_gap` | `1` |
+| `betterdb_anomaly_fanout_sweep_seconds` | `betterdb.anomaly.fanout_sweep` | `s` |
+| `betterdb_incident_active` | `betterdb.anomaly.incidents_active` | `{incident}` |
 | `betterdb_metric_forecast_time_to_limit_seconds` | `betterdb.forecast.time_to_limit` | `s` |
 | `betterdb_cve_findings` | `betterdb.cve.findings` | `{finding}` |
 | `betterdb_cve_kev` | `betterdb.cve.kev` | `{finding}` |
 | `betterdb_cve_dataset_stale` | `betterdb.cve.dataset_stale` | `1` |
+| `betterdb_kv_cache_hit_rate` | `betterdb.kv_cache.hit_rate` | `1` |
+| `betterdb_kv_cache_chunks` | `betterdb.kv_cache.chunks` | `{chunk}` |
+| `betterdb_kv_cache_bytes` | `betterdb.kv_cache.bytes` | `By` |
 | `betterdb_otlp_metric_points_accepted_total` | `betterdb.otlp.metric_points.accepted` | `{point}` |
 | `betterdb_otlp_metric_points_dropped_total` | `betterdb.otlp.metric_points.dropped` | `{point}` |
 

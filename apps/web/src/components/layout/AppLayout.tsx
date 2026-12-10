@@ -10,6 +10,8 @@ import { NoConnectionsGuard } from '../NoConnectionsGuard';
 import { OPEN_ADD_CONNECTION_EVENT } from '../../lib/addConnectionIntent';
 import { LiveConnectionGuard } from '../LiveConnectionGuard';
 import { VectorSearchGuard } from '../VectorSearchGuard';
+import { KvCacheGuard } from '../KvCacheGuard';
+import { KvCache } from '../../pages/KvCache';
 import { CliPanel } from '../CliPanel';
 import { Dashboard } from '../../pages/Dashboard';
 import { Fleet } from '../../pages/Fleet';
@@ -35,9 +37,16 @@ import { VectorAi } from '../../pages/VectorAi';
 import { InferenceLatency } from '../../pages/InferenceLatency';
 import { MetricForecasting } from '../../pages/MetricForecasting';
 import { ScalingReadiness } from '../../pages/ScalingReadiness';
+import { SessionExplorer } from '../../pages/SessionExplorer';
+import { CacheSimulator } from '../../pages/CacheSimulator';
+import { CacheSimulatorGuard } from '../CacheSimulatorGuard';
 import { CacheProposals } from '../../pages/CacheProposals';
+import { Actions } from '../../pages/Actions';
+import { Outcomes } from '../../pages/Outcomes';
 import { Monitor } from '../../pages/Monitor';
 import { MonitorSession } from '../../pages/MonitorSession';
+import { IncidentByEvent } from '../../pages/IncidentByEvent';
+import { IncidentDetail } from '../../pages/IncidentDetail';
 import { Security } from '../../pages/Security';
 
 import { useAuth } from '../../contexts/AuthContext';
@@ -208,6 +217,22 @@ function AppLayoutInner(): ReactElement {
                 }
               />
               <Route
+                path="/anomalies/incidents/by-event/:anomalyId"
+                element={
+                  <NoConnectionsGuard>
+                    <IncidentByEvent />
+                  </NoConnectionsGuard>
+                }
+              />
+              <Route
+                path="/anomalies/incidents/:incidentId"
+                element={
+                  <NoConnectionsGuard>
+                    <IncidentDetail />
+                  </NoConnectionsGuard>
+                }
+              />
+              <Route
                 path="/key-analytics"
                 element={
                   <NoConnectionsGuard>
@@ -314,6 +339,40 @@ function AppLayoutInner(): ReactElement {
                 }
               />
               <Route
+                path="/kv-cache"
+                element={
+                  <NoConnectionsGuard>
+                    <LiveConnectionGuard>
+                      <KvCacheGuard>
+                        <KvCache />
+                      </KvCacheGuard>
+                    </LiveConnectionGuard>
+                  </NoConnectionsGuard>
+                }
+              />
+              <Route
+                path="/session-explorer"
+                element={
+                  <NoConnectionsGuard>
+                    <LiveConnectionGuard>
+                      <SessionExplorer />
+                    </LiveConnectionGuard>
+                  </NoConnectionsGuard>
+                }
+              />
+              <Route
+                path="/cache-simulator"
+                element={
+                  <NoConnectionsGuard>
+                    <LiveConnectionGuard>
+                      <CacheSimulatorGuard>
+                        <CacheSimulator />
+                      </CacheSimulatorGuard>
+                    </LiveConnectionGuard>
+                  </NoConnectionsGuard>
+                }
+              />
+              <Route
                 path="/security"
                 element={
                   <NoConnectionsGuard>
@@ -364,6 +423,22 @@ function AppLayoutInner(): ReactElement {
                 element={
                   <NoConnectionsGuard>
                     <CacheProposals />
+                  </NoConnectionsGuard>
+                }
+              />
+              <Route
+                path="/actions"
+                element={
+                  <NoConnectionsGuard>
+                    <Actions />
+                  </NoConnectionsGuard>
+                }
+              />
+              <Route
+                path="/outcomes"
+                element={
+                  <NoConnectionsGuard>
+                    <Outcomes />
                   </NoConnectionsGuard>
                 }
               />

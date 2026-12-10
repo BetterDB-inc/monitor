@@ -7,20 +7,24 @@ on:
         description: 'Branch to test'
         required: false
         type: string
-        default: 'main'
+        default: ''
   pull_request:
-    branches:
-      - master
+    types: [opened, synchronize, reopened, edited]
     paths:
       - 'apps/api/**'
       - 'packages/**'
       - 'proprietary/**'
       - 'apps/web/**'
+      - 'docs/minimum-acl.md'
       - 'pnpm-lock.yaml'
       - 'package.json'
       - 'pnpm-workspace.yaml'
       - '.github/workflows/api-tests.yml'
       - 'scripts/ci-test-matrix.mjs'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || format('{0}:{1}', github.ref, inputs.branch) }}
+  cancel-in-progress: true
 
 jobs:
   test-matrix:
@@ -36,7 +40,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.branch || github.ref }}
+          ref: ${{ inputs.branch || github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -81,7 +85,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.branch || github.ref }}
+          ref: ${{ inputs.branch || github.sha }}
           persist-credentials: false
 
       - uses: pnpm/action-setup@v4
@@ -126,11 +130,12 @@ jobs:
 
     env:
       VALKEY_URL: redis://localhost:6379
+      BETTERDB_ALLOW_VALKEY_URL: '1'
 
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.branch || github.ref }}
+          ref: ${{ inputs.branch || github.sha }}
           persist-credentials: false
 
       - uses: actions/setup-python@v5
@@ -161,7 +166,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.branch || github.ref }}
+          ref: ${{ inputs.branch || github.sha }}
           persist-credentials: false
 
       - uses: pnpm/action-setup@v4
@@ -219,7 +224,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.branch || github.ref }}
+          ref: ${{ inputs.branch || github.sha }}
           persist-credentials: false
 
       - uses: pnpm/action-setup@v4
@@ -240,6 +245,8 @@ jobs:
 
       - name: Run API tests
         working-directory: apps/api
+        env:
+          KV_CACHE_IT_VALKEY_PORT: '6390'
         run: pnpm test
 
       - name: Run entitlement unit tests
@@ -267,7 +274,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.branch || github.ref }}
+          ref: ${{ inputs.branch || github.sha }}
           persist-credentials: false
 
       - uses: pnpm/action-setup@v4
@@ -296,7 +303,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.branch || github.ref }}
+          ref: ${{ inputs.branch || github.sha }}
           persist-credentials: false
 
       - uses: actions/setup-python@v5

@@ -28,13 +28,13 @@ import { SlowLogAnalyticsService } from '../slowlog-analytics/slowlog-analytics.
 import { CommandLogAnalyticsService } from '../commandlog-analytics/commandlog-analytics.service';
 import { HealthService } from '../health/health.service';
 import { DatabasePort } from '../common/interfaces/database-port.interface';
-import { InfoResponse } from '../common/types/metrics.types';
+import { InfoResponse, SlotStats } from '../common/types/metrics.types';
 import {
   MultiConnectionPoller,
   ConnectionContext,
 } from '../common/services/multi-connection-poller';
 import { MetricForecastingService } from '../metric-forecasting/metric-forecasting.service';
-import { ALL_METRIC_KINDS } from '@betterdb/shared';
+import { ALL_METRIC_KINDS, type KvCacheModelFootprint } from '@betterdb/shared';
 import { isCveEnabled } from '../cve/cve.constants';
 import { OtelEventDispatcherService } from '../otel-telemetry/otel-event-dispatcher.service';
 import {
@@ -42,8 +42,23 @@ import {
   snapshotTopology,
   TopologyDiff,
   TopologySnapshot,
+  unclaimedFailovers,
 } from '../cluster/topology-diff';
-import { ClusterMetricsService } from '../cluster/cluster-metrics.service';
+import {
+  ClusterMetricsService,
+  ClusterSlotStatsResult,
+  NODE_COMMAND_TIMEOUT_MS,
+  inSlotRanges,
+} from '../cluster/cluster-metrics.service';
+import { ShardLoadService } from '../cluster/shard-load.service';
+import {
+  ClusterIdentityService,
+  FailoverSignature,
+  followerSignature,
+  outageSignature,
+  promotionSignature,
+  recoverySightingSignature,
+} from '../cluster/cluster-identity.service';
 import {
   demotedWritesMessage,
   evaluateDemotedWrites,
@@ -69,14 +84,20 @@ import {
   resolveSlotStatsTopN,
 } from './export-profile';
 import { DropReason } from '../external-metrics/otlp-metrics-types';
+import { ClientAnalyticsRollupService } from '../client-analytics/client-analytics-rollup.service';
+import { AuditStatsCacheService } from '../audit/audit-stats-cache.service';
 import {
   createWriteRejectionState,
   evaluateWriteRejection,
   type WriteRejectionState,
 } from '../monitor/write-rejection';
+import { isReplicaRole } from '../database/parsers/replication-info.parser';
 
 /** How long a CONFIG GET of the BGSAVE stop-writes settings stays fresh. */
 const RDB_STOPS_WRITES_TTL_MS = 5 * 60_000;
+
+/** Minimum gap between "storage refresh outran the tick" warnings per connection. */
+const STORAGE_REFRESH_WARN_INTERVAL_MS = 5 * 60_000;
 
 /**
  * Ceiling on the demoted-node read, clamped down to the poll interval when that
@@ -84,20 +105,68 @@ const RDB_STOPS_WRITES_TTL_MS = 5 * 60_000;
  * is answering at all.
  */
 const DEMOTED_NODE_READ_TIMEOUT_MS = 2_000;
+const TOPOLOGY_READS = 'prometheus';
 
-const SWEEP_EXCLUSIONS: ReadonlySet<string> = new Set([
-  POLL_STALE_METRIC,
+// Least of the pass left for the slot-stats fan-out to start at all, or half
+// the pass when that is shorter, so a short poll interval still collects.
+const SLOT_STATS_MIN_BUDGET_MS = 1_000;
+// Export the biggest slots and the busiest ones: a hot slot is usually a few
+// heavily used keys, which a key-count ranking alone misses.
+const SLOT_STATS_RANKING = ['key-count', 'cpu-usec'] as const;
+
+const ANOMALY_SERIES: ReadonlySet<string> = new Set([
   'betterdb_anomaly_events_current',
   'betterdb_anomaly_by_severity',
   'betterdb_anomaly_by_metric',
   'betterdb_correlated_groups_by_severity',
   'betterdb_correlated_groups_by_pattern',
+  'betterdb_incident_active',
 ]);
+const SWEEP_EXCLUSIONS: ReadonlySet<string> = new Set([POLL_STALE_METRIC, ...ANOMALY_SERIES]);
 const NO_EXCLUSIONS: ReadonlySet<string> = new Set();
+
+const FANOUT_STATES = [
+  ['checked', 'checked'],
+  ['unreachable', 'unreachable'],
+  ['auth_failed', 'authFailed'],
+  ['skipped', 'skipped'],
+  ['not_dialed', 'notDialed'],
+] as const;
+
+type FanoutCounts = Record<(typeof FANOUT_STATES)[number][1], number>;
+
+/** Reasons that need no fan-out gap series: nothing is wrong. */
+const FANOUT_NO_GAP: ReadonlySet<string> = new Set(['not_applicable']);
+
+/**
+ * Connection id for anomaly events, correlated groups and incidents that
+ * belong to no connection. It doubles as their `connection` label value: an
+ * empty value, which Prometheus treats as the label being absent, so these
+ * series never collide with a connection's `host:port`.
+ */
+export const NO_CONNECTION_ID = '';
+
+export interface AnomalySummaryCounts {
+  bySeverity: Record<string, number>;
+  byMetric: Record<string, number>;
+  byPattern: Record<string, number>;
+  groupsBySeverity: Record<string, number>;
+  unresolvedBySeverity: Record<string, number>;
+}
+
+const ANOMALY_SEVERITIES = ['info', 'warning', 'critical'] as const;
+
+interface IncidentCount {
+  pattern: string;
+  status: string;
+  count: number;
+}
 
 // Per-connection state for tracking previous values and stale labels
 interface ConnectionMetricState {
   previousClusterState: string | null;
+  clusterRecoverySeenAt?: number;
+  clusterFailureSeenAt?: number;
   previousSlotsFail: number;
   previousCrcMismatch: number | null;
   previousTopology: TopologySnapshot | null;
@@ -107,6 +176,9 @@ interface ConnectionMetricState {
   rdbStopsWrites: { value: boolean | null; fetchedAt: number } | null;
   currentKeyspaceDbLabels: Set<string>;
   currentClusterSlotLabels: Set<string>;
+  /** When each exported slot was last answered for, so a failing owner's series age out. */
+  clusterSlotSeenAt: Map<string, number>;
+  currentShardLabels: Map<string, string>;
   // Key-size metric labels (per-connection). Per-key and keysize-bucket label
   // tuples are stored JSON-encoded so a single set tracks the full tuple
   // (key names may contain any delimiter character).
@@ -144,13 +216,13 @@ interface ConnectionMetricState {
   currentSlowlogPatternLabels: Set<string>;
   currentCommandlogRequestPatternLabels: Set<string>;
   currentCommandlogReplyPatternLabels: Set<string>;
-  // Anomaly detection labels (per-connection)
-  currentAnomalyMetricLabels: Set<string>;
-  currentCorrelatedPatternLabels: Set<string>;
   // Vector index labels (per-connection)
   currentVectorIndexLabels: Set<string>;
   // Replication output-buffer pressure labels (per-connection)
   currentReplBufferReplicaLabels: Set<string>;
+  signalReplicaLabelsByNode: Map<string, Set<string>>;
+  signalNodes: Set<string>;
+  signalConnLabel: string | null;
   // Commandstats labels (per-connection)
   currentCommandStatsLabels: Set<string>;
   // Inference latency labels (per-connection)
@@ -187,6 +259,37 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
 
   // Per-connection state tracking
   private perConnectionState = new Map<string, ConnectionMetricState>();
+  // When the current INFO pass of each connection is abandoned by its bound.
+  private passDeadlines = new Map<string, number>();
+  // Seeds whose cluster-wide slot-stats fan-out is running. Their members
+  // export no slot series of their own meanwhile.
+  private slotStatsFanOuts = new Set<string>();
+  // Metric-type and pattern labels last published per anomaly summary label.
+  // Keyed by label rather than connection id, so connections that share a
+  // host:port share one summary instead of overwriting each other.
+  private readonly anomalySummaryLabels = new Map<
+    string,
+    { metrics: Set<string>; patterns: Set<string> }
+  >();
+  // Pattern and status pairs last published per incident label, keyed like
+  // anomalySummaryLabels.
+  private readonly incidentLabels = new Map<string, Set<string>>();
+  // The label each connection's anomaly-detection series were last published
+  // under. The freshness tracker only knows connections this service polls
+  // itself; the anomaly service also covers Sentinels, so this is what lets
+  // cleanupConnectionMetrics find their summary and incident series.
+  private readonly anomalyLabels = new Map<string, string>();
+  // The anomaly and correlated group counter series published per connection
+  // label, keyed by their labels. Counters have no removal by
+  // partial labels, and the label sweep only removes gauges, so this is what
+  // lets cleanupConnectionMetrics drop them.
+  private readonly anomalyCounterSeries = new Map<
+    string,
+    Map<string, { counter: Counter; labels: LabelValues<string> }>
+  >();
+  // The label and metric types the anomaly buffer gauges were last published under.
+  private anomalyBufferLabel: string | null = null;
+  private anomalyBufferMetrics = new Set<string>();
 
   private static readonly CVE_METRICS_REFRESH_MS = 60_000;
 
@@ -209,6 +312,15 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
   private updateMetricsInFlight = new Map<string, Promise<number>>();
   private healthChecksInFlight = new Map<string, Promise<void>>();
   private infoReadsInFlight = new Map<string, Promise<InfoResponse>>();
+  // Per-connection in-flight storage-phase refreshes. Kept apart from the INFO
+  // entry so a slow storage read can never delay the next INFO (and with it the
+  // freshness stamp behind betterdb_poll_stale). Joined, never stacked.
+  private storageRefreshInFlight = new Map<string, Promise<void>>();
+  // Per-connection storage epoch, retired ONLY by connection removal/cleanup —
+  // never by an INFO pass — so concurrent INFO passes cannot make storage
+  // passes drop each other's writes.
+  private storageEpochs = new Map<string, number>();
+  private lastStorageRefreshWarnAt = new Map<string, number>();
 
   // Per-connection pass epoch. Removing a connection or abandoning a pass at
   // its bound retires the epoch, so a reply that lands afterwards is dropped
@@ -237,6 +349,8 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
   private commandlogLargeRequestByPattern: Gauge;
   private commandlogLargeReplyByPattern: Gauge;
 
+  private logCaptureLostEntries: Gauge;
+
   // Standard INFO Metrics - Server
   private uptimeInSeconds: Gauge;
   private instanceInfo: Gauge;
@@ -264,6 +378,13 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
   private keyspaceMissesTotal: Gauge;
   private evictedKeysTotal: Gauge;
   private expiredKeysTotal: Gauge;
+  private rejectedConnectionsTotal: Gauge;
+  private syncFullTotal: Gauge;
+  private syncPartialOkTotal: Gauge;
+  private syncPartialErrTotal: Gauge;
+  private netInputBytesTotal: Gauge;
+  private netOutputBytesTotal: Gauge;
+  private errorRepliesTotal: Gauge;
   private pubsubChannels: Gauge;
   private pubsubPatterns: Gauge;
 
@@ -298,9 +419,15 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
 
   // Cluster Slot Metrics (Valkey 8.0+ specific)
   private clusterSlotKeys: Gauge;
-  private clusterSlotExpires: Gauge;
-  private clusterSlotReadsTotal: Gauge;
-  private clusterSlotWritesTotal: Gauge;
+  private clusterSlotCpuUsecTotal: Gauge;
+  private clusterSlotNetworkBytesInTotal: Gauge;
+  private clusterSlotNetworkBytesOutTotal: Gauge;
+  private clusterShardCpuUsecPerSecond: Gauge;
+  private clusterShardNetworkBytesInPerSecond: Gauge;
+  private clusterShardNetworkBytesOutPerSecond: Gauge;
+  private clusterShardCpuShare: Gauge;
+  private clusterShardNetworkShare: Gauge;
+  private clusterShardSlots: Gauge;
 
   // Key Size Metrics (from key analytics runs and INFO keysizes)
   private keyPatternMemoryBytes: Gauge;
@@ -354,6 +481,20 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
   private anomalyDetectionBufferReady: Gauge;
   private anomalyDetectionBufferMean: Gauge;
   private anomalyDetectionBufferStdDev: Gauge;
+  private replicationGapBytes: Gauge;
+  private replicationSecondsBehind: Gauge;
+  private replicationDivergenceLevel: Gauge;
+  private replicationWriteRate: Gauge;
+  private replicationBacklogCoverage: Gauge;
+  private connectionsReceivedPerSecond: Gauge;
+  private connectionChurnPerOp: Gauge;
+  private retryAmplificationState: Gauge;
+  private anomalyFanoutPrimaries: Gauge;
+  private anomalyFanoutGap: Gauge;
+  private anomalyFanoutSweep: Gauge;
+  // Reason exported under betterdb_anomaly_fanout_gap, by connection label.
+  private fanoutGapReasons = new Map<string, string>();
+  private incidentActive: Gauge;
 
   // Metric Forecasting
   private metricForecastTimeToLimitSeconds: Gauge;
@@ -362,6 +503,11 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
   private cveFindings: Gauge;
   private cveKev: Gauge;
   private cveDatasetStale: Gauge;
+
+  private kvCacheHitRate: Gauge;
+  private kvCacheChunks: Gauge;
+  private kvCacheBytes: Gauge;
+  private readonly kvCacheSeries = new Map<string, { label: string; models: Set<string>; rates: Set<string> }>();
 
   // OTLP Ingest Metrics
   private otlpPointsAccepted: Counter;
@@ -388,6 +534,14 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
     private readonly otelEvents?: OtelEventDispatcherService,
     @Optional()
     private readonly clusterMetricsService?: ClusterMetricsService,
+    @Optional()
+    private readonly clientAnalyticsRollup?: ClientAnalyticsRollupService,
+    @Optional()
+    private readonly auditStatsCache?: AuditStatsCacheService,
+    @Optional()
+    private readonly shardLoadService?: ShardLoadService,
+    @Optional()
+    private readonly clusterIdentity?: ClusterIdentityService,
   ) {
     super(connectionRegistry);
     this.pollIntervalMs = Number(
@@ -454,10 +608,14 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
     // connection before the next tick, so stacking a second full bound here
     // would push healthy connections past their own staleness bound.
     const deadline = Date.now() + this.pollIntervalMs;
+    // A refresh already running before this tick has overrun a previous tick:
+    // it is joined by the INFO pass but not waited on again, so persistently
+    // slow storage cannot stretch the INFO cadence.
+    const carriedOver = this.storageRefreshInFlight.get(ctx.connectionId);
     try {
-      // The shared in-flight entry covers both the INFO phase and the
-      // storage phase, so a concurrent scrape joins the whole pass rather
-      // than racing the storage reads after the INFO phase settles.
+      // The in-flight entry covers the INFO phase only; a concurrent scrape
+      // joins it. Its completion kicks off the (separately coalesced) storage
+      // refresh, which this tick then waits on within its remaining budget.
       await this.updateMetricsForConnection(ctx.connectionId);
 
       // Trigger health check on successful metrics update - may fire instance.up webhook if recovered
@@ -466,6 +624,48 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
       // Trigger health check on failure - may fire instance.down webhook
       await this.pingHealth(ctx.connectionId, deadline);
       throw error; // Re-throw so base class logs the error
+    }
+    // Outside the try: a slow storage phase is not a connection failure and
+    // must never take the health "failure" path INFO errors take.
+    await this.awaitStorageRefresh(ctx.connectionId, deadline, carriedOver);
+  }
+
+  /**
+   * Wait for the connection's storage refresh up to the tick deadline. On
+   * timeout the refresh keeps running and the next tick joins it.
+   */
+  private async awaitStorageRefresh(
+    connectionId: string,
+    deadline: number,
+    carriedOver: Promise<void> | undefined,
+  ): Promise<void> {
+    const refresh = this.storageRefreshInFlight.get(connectionId);
+    if (refresh === undefined || refresh === carriedOver) {
+      return;
+    }
+    const budgetMs = deadline - Date.now();
+    if (budgetMs <= 0) {
+      return;
+    }
+    let timer: NodeJS.Timeout | undefined;
+    const timedOut = await Promise.race([
+      refresh.then(() => false),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(true), budgetMs);
+      }),
+    ]);
+    clearTimeout(timer);
+    if (!timedOut) {
+      return;
+    }
+    const now = Date.now();
+    const lastWarned = this.lastStorageRefreshWarnAt.get(connectionId);
+    if (lastWarned === undefined || now - lastWarned >= STORAGE_REFRESH_WARN_INTERVAL_MS) {
+      this.lastStorageRefreshWarnAt.set(connectionId, now);
+      this.logger.warn(
+        `Storage-based metrics refresh for ${connectionId} is still running at the end of the ` +
+          `${this.pollIntervalMs}ms poll tick; INFO metrics are unaffected and the refresh is joined next tick`,
+      );
     }
   }
 
@@ -519,12 +719,59 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
   }
 
   private getConnectionLabel(connectionId: string): string | null {
+    // The registry resolves an empty id to the default connection, which would
+    // file connection-less series under that connection's label.
+    if (connectionId === NO_CONNECTION_ID) {
+      return NO_CONNECTION_ID;
+    }
     try {
       const config = this.connectionRegistry.getConfig(connectionId);
       return config ? `${config.host}:${config.port}` : null;
     } catch {
       return null;
     }
+  }
+
+  /**
+   * Label for an anomaly-detection series. Unlike getConnectionLabel it
+   * resolves only connections the registry still lists, so a retired member or
+   * a deleted connection cannot bring its series back after
+   * cleanupConnectionMetrics removed them, and it remembers the label so that
+   * cleanup can find the series of a connection this service never polled.
+   */
+  private getAnomalyConnectionLabel(connectionId: string): string | null {
+    if (connectionId === NO_CONNECTION_ID) {
+      return NO_CONNECTION_ID;
+    }
+    if (!this.connectionRegistry.isListed(connectionId)) {
+      return null;
+    }
+    const connLabel = this.getConnectionLabel(connectionId);
+    if (connLabel !== null) {
+      this.anomalyLabels.set(connectionId, connLabel);
+    }
+    return connLabel;
+  }
+
+  /**
+   * Whether a connection the registry still lists owns the label. A connection
+   * added and deleted between two polls of this service never reaches
+   * cleanupConnectionMetrics, so its entry is pruned here instead of letting it
+   * claim the label for every later connection on the same host:port.
+   */
+  private hasAnomalyLabel(connLabel: string): boolean {
+    let found = false;
+    for (const [connectionId, label] of this.anomalyLabels) {
+      if (label !== connLabel) {
+        continue;
+      }
+      if (this.connectionRegistry.isListed(connectionId)) {
+        found = true;
+      } else {
+        this.anomalyLabels.delete(connectionId);
+      }
+    }
+    return found;
   }
 
   /**
@@ -548,6 +795,8 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
         rdbStopsWrites: null,
         currentKeyspaceDbLabels: new Set(),
         currentClusterSlotLabels: new Set(),
+        clusterSlotSeenAt: new Map(),
+        currentShardLabels: new Map(),
         // Key-size metric labels
         currentKeyPatternLabels: new Set(),
         currentKeyDetailLabels: new Set(),
@@ -570,13 +819,13 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
         currentSlowlogPatternLabels: new Set(),
         currentCommandlogRequestPatternLabels: new Set(),
         currentCommandlogReplyPatternLabels: new Set(),
-        // Anomaly detection labels
-        currentAnomalyMetricLabels: new Set(),
-        currentCorrelatedPatternLabels: new Set(),
         // Vector index labels
         currentVectorIndexLabels: new Set(),
         // Replication output-buffer pressure labels
         currentReplBufferReplicaLabels: new Set(),
+        signalReplicaLabelsByNode: new Map(),
+        signalNodes: new Set(),
+        signalConnLabel: null,
         // Commandstats labels
         currentCommandStatsLabels: new Set(),
         // Inference latency labels
@@ -694,6 +943,12 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
       ['pattern'],
     );
 
+    this.logCaptureLostEntries = this.createGauge(
+      'log_capture_lost_entries_total',
+      'Slow log and command log entries BetterDB never read, dropped by the server or outside the newest 128 a poll reads, since BetterDB started',
+      ['log'],
+    );
+
     // Standard INFO - Server (per connection)
     this.uptimeInSeconds = this.createGauge('uptime_in_seconds', 'Server uptime in seconds');
     this.instanceInfo = this.createGauge('instance_info', 'Instance information (always 1)', [
@@ -761,6 +1016,34 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
     this.keyspaceMissesTotal = this.createGauge('keyspace_misses_total', 'Total keyspace misses');
     this.evictedKeysTotal = this.createGauge('evicted_keys_total', 'Total evicted keys');
     this.expiredKeysTotal = this.createGauge('expired_keys_total', 'Total expired keys');
+    this.rejectedConnectionsTotal = this.createGauge(
+      'rejected_connections_total',
+      'Connections rejected because maxclients was reached',
+    );
+    this.syncFullTotal = this.createGauge(
+      'sync_full_total',
+      'Full resynchronizations this node has served to replicas',
+    );
+    this.syncPartialOkTotal = this.createGauge(
+      'sync_partial_ok_total',
+      'Partial resynchronization requests this node accepted',
+    );
+    this.syncPartialErrTotal = this.createGauge(
+      'sync_partial_err_total',
+      'Partial resynchronization requests this node denied (each forces a full sync)',
+    );
+    this.netInputBytesTotal = this.createGauge(
+      'net_input_bytes_total',
+      'Total bytes read from the network',
+    );
+    this.netOutputBytesTotal = this.createGauge(
+      'net_output_bytes_total',
+      'Total bytes written to the network',
+    );
+    this.errorRepliesTotal = this.createGauge(
+      'error_replies_total',
+      'Total error replies sent to clients (Redis 6.2+ / Valkey)',
+    );
     this.pubsubChannels = this.createGauge('pubsub_channels', 'Number of pub/sub channels');
     this.pubsubPatterns = this.createGauge('pubsub_patterns', 'Number of pub/sub patterns');
 
@@ -834,20 +1117,54 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
 
     // Cluster Slot Metrics (Valkey 8.0+) - per connection, per slot
     this.clusterSlotKeys = this.createGauge('cluster_slot_keys', 'Keys in cluster slot', ['slot']);
-    this.clusterSlotExpires = this.createGauge(
-      'cluster_slot_expires',
-      'Expiring keys in cluster slot',
+    // The usage counters are cumulative on the owning node and only exist
+    // with cluster-slot-stats-enabled; rate() them to find a hot slot.
+    this.clusterSlotCpuUsecTotal = this.createGauge(
+      'cluster_slot_cpu_usec_total',
+      'CPU time spent on the cluster slot in microseconds (requires cluster-slot-stats-enabled)',
       ['slot'],
     );
-    this.clusterSlotReadsTotal = this.createGauge(
-      'cluster_slot_reads_total',
-      'Total reads for cluster slot',
+    this.clusterSlotNetworkBytesInTotal = this.createGauge(
+      'cluster_slot_network_bytes_in_total',
+      'Bytes received for the cluster slot (requires cluster-slot-stats-enabled)',
       ['slot'],
     );
-    this.clusterSlotWritesTotal = this.createGauge(
-      'cluster_slot_writes_total',
-      'Total writes for cluster slot',
+    this.clusterSlotNetworkBytesOutTotal = this.createGauge(
+      'cluster_slot_network_bytes_out_total',
+      'Bytes sent for the cluster slot (requires cluster-slot-stats-enabled)',
       ['slot'],
+    );
+
+    const shardLabels = ['node', 'node_id'];
+    this.clusterShardCpuUsecPerSecond = this.createGauge(
+      'cluster_shard_cpu_usec_per_second',
+      'Smoothed CPU microseconds per second spent on the slots of the shard (requires cluster-slot-stats-enabled)',
+      shardLabels,
+    );
+    this.clusterShardNetworkBytesInPerSecond = this.createGauge(
+      'cluster_shard_network_bytes_in_per_second',
+      'Smoothed bytes per second received for the slots of the shard (requires cluster-slot-stats-enabled)',
+      shardLabels,
+    );
+    this.clusterShardNetworkBytesOutPerSecond = this.createGauge(
+      'cluster_shard_network_bytes_out_per_second',
+      'Smoothed bytes per second sent for the slots of the shard, to clients and once per replica for replication (requires cluster-slot-stats-enabled)',
+      shardLabels,
+    );
+    this.clusterShardCpuShare = this.createGauge(
+      'cluster_shard_cpu_share',
+      'Share of the cluster-wide per-slot CPU rate that the shard takes, from 0 to 1, held at its last value while slot counters settle',
+      shardLabels,
+    );
+    this.clusterShardNetworkShare = this.createGauge(
+      'cluster_shard_network_share',
+      'Share of the cluster-wide per-slot network rate, in plus out, that the shard takes, from 0 to 1. Bytes out count replication once per replica, so this is not client load alone',
+      shardLabels,
+    );
+    this.clusterShardSlots = this.createGauge(
+      'cluster_shard_slots',
+      'Slots the shard owns, as counted for its load',
+      shardLabels,
     );
 
     // Key Size Metrics (per connection). Pattern/per-key series come from the
@@ -1048,6 +1365,66 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
       ['metric_type'],
     );
 
+    this.replicationGapBytes = this.createGauge(
+      'replication_gap_bytes',
+      'Replica offset gap behind its primary in the latest closed divergence window',
+      ['node', 'replica'],
+    );
+    this.replicationSecondsBehind = this.createGauge(
+      'replication_seconds_behind',
+      'Estimated seconds the replica trails its primary in the latest closed divergence window',
+      ['node', 'replica'],
+    );
+    this.replicationDivergenceLevel = this.createGauge(
+      'replication_divergence_level',
+      'Replication divergence level per replica: 0 none, 1 warning, 2 critical',
+      ['node', 'replica'],
+    );
+    this.replicationWriteRate = this.createGauge(
+      'replication_write_rate_bytes_per_second',
+      'Smoothed replication stream write rate of the primary in bytes per second',
+      ['node'],
+    );
+    this.replicationBacklogCoverage = this.createGauge(
+      'replication_backlog_coverage_seconds',
+      'Seconds of writes the replication backlog holds at the current write rate',
+      ['node'],
+    );
+    this.connectionsReceivedPerSecond = this.createGauge(
+      'connections_received_per_second',
+      'New client connections accepted per second',
+      ['node'],
+    );
+    this.connectionChurnPerOp = this.createGauge(
+      'connection_churn_per_op',
+      'New client connections per command processed',
+      ['node'],
+    );
+    this.retryAmplificationState = this.createGauge(
+      'retry_amplification_state',
+      'Retry amplification classification: 0 none, 1 candidate, 2 amplifying',
+      ['node'],
+    );
+    this.anomalyFanoutPrimaries = this.createGauge(
+      'anomaly_fanout_primaries',
+      'Primaries the anomaly fan-out checked, could not reach, was refused by, has not read yet, or does not dial, in the latest cycle',
+      ['state'],
+    );
+    this.anomalyFanoutSweep = this.createGauge(
+      'anomaly_fanout_sweep_seconds',
+      'Seconds the anomaly fan-out of a connection takes to read every primary once',
+    );
+    this.anomalyFanoutGap = this.createGauge(
+      'anomaly_fanout_gap',
+      'Why the anomaly fan-out of a cluster or Sentinel connection dialed no primary in the latest cycle (1 for the current reason)',
+      ['reason'],
+    );
+    this.incidentActive = this.createGauge(
+      'incident_active',
+      'Open incidents per connection, by matched pattern and recovery status',
+      ['pattern', 'status'],
+    );
+
     // Metric Forecasting
     this.metricForecastTimeToLimitSeconds = this.createGauge(
       'metric_forecast_time_to_limit_seconds',
@@ -1069,6 +1446,20 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
       'cve_dataset_stale',
       'Whether the CVE scan is partial or sources are missing: 1 stale, 0 ok',
     );
+
+    this.kvCacheHitRate = this.createGauge(
+      'kv_cache_hit_rate',
+      'LMCache token hit rate over the last 15 minutes',
+      ['connection_id', 'engine', 'model'],
+    );
+    this.kvCacheChunks = this.createGauge('kv_cache_chunks', 'Estimated LMCache chunks stored', [
+      'connection_id',
+      'model',
+    ]);
+    this.kvCacheBytes = this.createGauge('kv_cache_bytes', 'Estimated bytes held by LMCache keys', [
+      'connection_id',
+      'model',
+    ]);
 
     // OTLP Ingest Metrics
     this.otlpPointsAccepted = new Counter({
@@ -1109,14 +1500,15 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
     const connections = this.connectionRegistry.list();
     const connectedConnections = connections.filter((c) => c.isConnected && !this.isSentinelConnection(c.id));
 
-    // Update both INFO-based and storage-based metrics for all connections.
+    // Refresh INFO-based metrics for all connections; the scrape awaits only
+    // the INFO phase and serves whatever storage-fed gauges the registry holds.
     // Connections refresh concurrently so a wedged node costs the pass one
     // bounded read instead of one per connection.
     await Promise.allSettled(
       connectedConnections.map(async (conn) => {
         try {
-          // One coalesced entry covers INFO + storage; a poll already in
-          // flight for this connection is joined rather than duplicated.
+          // A poll already in flight for this connection is joined rather
+          // than duplicated.
           await this.updateMetricsForConnection(conn.id);
         } catch (error) {
           this.logger.warn(
@@ -1132,9 +1524,9 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
    */
   private async updateStorageBasedMetricsForConnection(
     connectionId: string,
-    epoch: number = this.currentEpoch(connectionId),
+    epoch: number = this.currentStorageEpoch(connectionId),
   ): Promise<void> {
-    if (this.isSuperseded(connectionId, epoch)) {
+    if (this.isStorageSuperseded(connectionId, epoch)) {
       return;
     }
     if (this.freshness.isStale(connectionId, Date.now())) {
@@ -1147,22 +1539,31 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
     }
     const state = this.getConnectionState(connectionId);
 
+    // Besides the storage epoch, every step re-checks that the per-connection
+    // state object and label are still the ones this pass started with (the
+    // same identity checks updateCveMetrics applies), so a pass that outlives
+    // a removal + re-add cannot write into the replacement's state.
+    const stillOwned = (): boolean =>
+      !this.isStorageSuperseded(connectionId, epoch) &&
+      this.perConnectionState.get(connectionId) === state &&
+      this.getConnectionLabel(connectionId) === connLabel;
+
     if (this.isExternalConnection(connectionId)) {
       this.removeLiveAnalyticsSeries(connLabel, state);
     } else {
       await this.updateAclMetrics(connectionId, connLabel, state, epoch);
-      if (this.isSuperseded(connectionId, epoch)) return;
+      if (!stillOwned()) return;
       await this.updateClientMetrics(connectionId, connLabel, state, epoch);
-      if (this.isSuperseded(connectionId, epoch)) return;
+      if (!stillOwned()) return;
       await this.updateKeyAnalyticsMetrics(connectionId, connLabel, state, epoch);
-      if (this.isSuperseded(connectionId, epoch)) return;
+      if (!stillOwned()) return;
     }
     await this.updateSlowlogMetrics(connectionId, connLabel, state);
-    if (this.isSuperseded(connectionId, epoch)) return;
+    if (!stillOwned()) return;
     await this.updateCommandlogMetrics(connectionId, connLabel, state);
-    if (this.isSuperseded(connectionId, epoch)) return;
+    if (!stillOwned()) return;
     await this.updateMetricForecastMetrics(connectionId, connLabel, epoch);
-    if (this.isSuperseded(connectionId, epoch)) return;
+    if (!stillOwned()) return;
     await this.updateCveMetrics(connectionId, connLabel);
   }
 
@@ -1297,10 +1698,88 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
     }
   }
 
+  setKvCacheFootprint(connectionId: string, perModel: KvCacheModelFootprint[]): void {
+    const series = this.kvCacheSeriesFor(connectionId);
+    if (!series) return;
+    const totals = new Map<string, { chunks: number; bytes: number | null }>();
+    for (const entry of perModel) {
+      const total = totals.get(entry.model) ?? { chunks: 0, bytes: 0 };
+      total.chunks += entry.chunksEst;
+      total.bytes = total.bytes === null || entry.bytesEst === null ? null : total.bytes + entry.bytesEst;
+      totals.set(entry.model, total);
+    }
+    for (const model of series.models) {
+      if (!totals.has(model)) {
+        this.kvCacheChunks.remove(series.label, connectionId, model);
+        this.kvCacheBytes.remove(series.label, connectionId, model);
+      }
+    }
+    for (const [model, total] of totals) {
+      this.kvCacheChunks.labels(series.label, connectionId, model).set(total.chunks);
+      if (total.bytes === null) this.kvCacheBytes.remove(series.label, connectionId, model);
+      else this.kvCacheBytes.labels(series.label, connectionId, model).set(total.bytes);
+    }
+    series.models = new Set(totals.keys());
+  }
+
+  setKvCacheHitRates(
+    connectionId: string,
+    rates: Array<{ engine: string; model: string; hitRate: number }>,
+  ): void {
+    const series = this.kvCacheSeriesFor(connectionId);
+    if (!series) return;
+    const next = new Set(rates.map((rate) => `${rate.engine}\u0000${rate.model}`));
+    for (const key of series.rates) {
+      if (!next.has(key)) {
+        const [engine, model] = key.split('\u0000');
+        this.kvCacheHitRate.remove(series.label, connectionId, engine, model);
+      }
+    }
+    for (const rate of rates) {
+      this.kvCacheHitRate.labels(series.label, connectionId, rate.engine, rate.model).set(rate.hitRate);
+    }
+    series.rates = next;
+  }
+
+  clearAllKvCache(): void {
+    for (const connectionId of [...this.kvCacheSeries.keys()]) this.clearKvCache(connectionId);
+  }
+
+  clearKvCache(connectionId: string): void {
+    const series = this.kvCacheSeries.get(connectionId);
+    if (!series) return;
+    this.kvCacheSeries.delete(connectionId);
+    for (const model of series.models) {
+      this.kvCacheChunks.remove(series.label, connectionId, model);
+      this.kvCacheBytes.remove(series.label, connectionId, model);
+    }
+    for (const key of series.rates) {
+      const [engine, model] = key.split('\u0000');
+      this.kvCacheHitRate.remove(series.label, connectionId, engine, model);
+    }
+  }
+
+  private kvCacheSeriesFor(
+    connectionId: string,
+  ): { label: string; models: Set<string>; rates: Set<string> } | null {
+    const label = this.getConnectionLabel(connectionId);
+    if (label === null) return null;
+    const existing = this.kvCacheSeries.get(connectionId);
+    if (existing && existing.label !== label) {
+      this.clearKvCache(connectionId);
+    }
+    let series = this.kvCacheSeries.get(connectionId);
+    if (!series) {
+      series = { label, models: new Set(), rates: new Set() };
+      this.kvCacheSeries.set(connectionId, series);
+    }
+    return series;
+  }
+
   private async updateMetricForecastMetrics(
     connectionId: string,
     connLabel: string,
-    epoch: number = this.currentEpoch(connectionId),
+    epoch: number = this.currentStorageEpoch(connectionId),
   ): Promise<void> {
     if (!this.metricForecastingService) return;
 
@@ -1309,7 +1788,7 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
     for (const metricKind of ALL_METRIC_KINDS) {
       try {
         const settings = await this.storage.getMetricForecastSettings(connectionId, metricKind);
-        if (this.isSuperseded(connectionId, epoch)) {
+        if (this.isStorageSuperseded(connectionId, epoch)) {
           return;
         }
         if (!settings || !settings.enabled) {
@@ -1318,7 +1797,7 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
         }
 
         const forecast = await this.metricForecastingService.getForecast(connectionId, metricKind);
-        if (this.isSuperseded(connectionId, epoch)) {
+        if (this.isStorageSuperseded(connectionId, epoch)) {
           return;
         }
         if (forecast.ceiling === null || !forecast.enabled) {
@@ -1345,22 +1824,23 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
   }
 
   /**
-   * Run — and coalesce — a full metrics pass for ONE connection: the INFO
-   * phase followed by the storage phase, under a single in-flight entry.
+   * Run — and coalesce — the INFO phase of a metrics pass for ONE connection,
+   * then start (without awaiting) the connection's storage refresh.
    *
    * Two independent entry points reach here — the background poller
-   * (pollConnection) and the /metrics scrape (updateMetrics). Coalescing both
-   * phases onto one promise closes two distinct races:
-   *   - Concurrent INFO: a poll and a scrape running getClusterInfo() at once,
-   *     where an older response completing last would move
-   *     state.previousCrcMismatch backward and re-emit the same
-   *     cluster.bus.corruption delta on the next poll.
-   *   - Mid-storage retirement: when callers ran the storage phase themselves
-   *     (outside the tracked promise), a scraper at a cadence <= pollIntervalMs
-   *     whose storage reads outran the gap would start a new pass that retires
-   *     the running pass's epoch mid-storage, and the two would supersede each
-   *     other forever. Folding storage inside the entry keeps retireEpoch
-   *     unreachable while any phase of the pass is still running.
+   * (pollConnection) and the /metrics scrape (updateMetrics). Coalescing the
+   * INFO phase onto one promise closes the concurrent-INFO race: a poll and a
+   * scrape running getClusterInfo() at once, where an older response
+   * completing last would move state.previousCrcMismatch backward and re-emit
+   * the same cluster.bus.corruption delta on the next poll.
+   *
+   * The storage phase runs outside this entry, under its own coalesced
+   * in-flight promise (startStorageRefresh) and its own epoch that only
+   * connection removal retires. That closes the mid-storage-retirement race
+   * (a new INFO pass retiring a running storage pass's epoch so that passes
+   * drop each other's writes forever) without letting a slow storage read hold
+   * the INFO entry: the next INFO can always start on time, so the freshness
+   * stamp — and betterdb_poll_stale — depends on INFO replies alone.
    */
   private updateMetricsForConnection(connectionId: string): Promise<number> {
     const existing = this.updateMetricsInFlight.get(connectionId);
@@ -1371,31 +1851,67 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
     // this pass is abandoned cannot write metrics behind a newer pass.
     this.retireEpoch(connectionId);
     const epoch = this.currentEpoch(connectionId);
+    // Captured now: a removal during the INFO phase must stop this pass from
+    // starting storage work for the (possibly re-added) connection.
+    const storageEpoch = this.currentStorageEpoch(connectionId);
+    this.passDeadlines.set(connectionId, Date.now() + this.pollIntervalMs);
     const run: Promise<number> = (async () => {
-      // The timeout bounds the INFO phase ONLY: a hung INFO releases the
-      // in-flight entry when the bound expires (otherwise the entry would
-      // outlive every later pass and no connection would ever be re-read). The
-      // storage phase is deliberately left unbounded by this race — the base
-      // poller already waits for every connection before the next tick, and
-      // each storage read carries its own supersede/freshness guards.
+      // A hung INFO releases the in-flight entry when the bound expires
+      // (otherwise the entry would outlive every later pass and no connection
+      // would ever be re-read).
       await this.readWithTimeout(
         this.runUpdateMetricsForConnection(connectionId, epoch),
         this.pollIntervalMs,
         `INFO update for ${connectionId}`,
       );
-      await this.updateStorageBasedMetricsForConnection(connectionId, epoch);
+      if (!this.isStorageSuperseded(connectionId, storageEpoch)) {
+        void this.startStorageRefresh(connectionId);
+      }
       return epoch;
     })().finally(() => {
-      // Compare-and-delete: only clear the entry once the FULL pass settles and
-      // only if it is still ours. If the connection was removed
-      // (cleanupConnectionMetrics) or re-added with a fresh in-flight update
-      // while this one ran, we must not evict that newer entry.
+      // Compare-and-delete: only clear the entry if it is still ours. If the
+      // connection was removed (cleanupConnectionMetrics) or re-added with a
+      // fresh in-flight update while this one ran, we must not evict that
+      // newer entry.
       if (this.updateMetricsInFlight.get(connectionId) === run) {
         this.updateMetricsInFlight.delete(connectionId);
       }
     });
     this.updateMetricsInFlight.set(connectionId, run);
     return run;
+  }
+
+  /**
+   * Start the storage-based metrics refresh for a connection, or join the one
+   * already running (refreshes never stack). The returned promise never
+   * rejects.
+   */
+  private startStorageRefresh(connectionId: string): Promise<void> {
+    const existing = this.storageRefreshInFlight.get(connectionId);
+    if (existing !== undefined) {
+      return existing;
+    }
+    const storageEpoch = this.currentStorageEpoch(connectionId);
+    const run: Promise<void> = (async () => {
+      try {
+        await this.updateStorageBasedMetricsForConnection(connectionId, storageEpoch);
+      } catch (error) {
+        this.logger.warn(
+          `Storage-based metrics refresh failed for ${connectionId}: ${error instanceof Error ? error.message : error}`,
+        );
+      }
+    })().finally(() => {
+      if (this.storageRefreshInFlight.get(connectionId) === run) {
+        this.storageRefreshInFlight.delete(connectionId);
+      }
+    });
+    this.storageRefreshInFlight.set(connectionId, run);
+    return run;
+  }
+
+  /** Test hook: wait for every storage refresh currently in flight to settle. */
+  async flushStorageRefreshes(): Promise<void> {
+    await Promise.allSettled([...this.storageRefreshInFlight.values()]);
   }
 
   private readInfo(connectionId: string, client: DatabasePort): Promise<InfoResponse> {
@@ -1422,8 +1938,35 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
     this.connectionEpochs.set(connectionId, this.currentEpoch(connectionId) + 1);
   }
 
+  private claimFailover(
+    connectionId: string,
+    signature: FailoverSignature,
+    stateChangedAt?: number,
+  ): boolean {
+    const identity = this.clusterIdentity;
+    if (!identity) return true;
+    return identity.claimFailover(
+      identity.clusterKeyOf(connectionId),
+      signature,
+      Date.now(),
+      stateChangedAt,
+    );
+  }
+
   private isSuperseded(connectionId: string, epoch: number): boolean {
     return this.currentEpoch(connectionId) !== epoch;
+  }
+
+  private currentStorageEpoch(connectionId: string): number {
+    return this.storageEpochs.get(connectionId) ?? 0;
+  }
+
+  private retireStorageEpoch(connectionId: string): void {
+    this.storageEpochs.set(connectionId, this.currentStorageEpoch(connectionId) + 1);
+  }
+
+  private isStorageSuperseded(connectionId: string, epoch: number): boolean {
+    return this.currentStorageEpoch(connectionId) !== epoch;
   }
 
   private async runUpdateMetricsForConnection(
@@ -1763,8 +2306,22 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
     set(this.keyspaceMissesTotal, stats.keyspace_misses);
     set(this.evictedKeysTotal, stats.evicted_keys);
     set(this.expiredKeysTotal, stats.expired_keys);
+    set(this.rejectedConnectionsTotal, stats.rejected_connections);
+    set(this.syncFullTotal, stats.sync_full);
+    set(this.syncPartialOkTotal, stats.sync_partial_ok);
+    set(this.syncPartialErrTotal, stats.sync_partial_err);
+    set(this.netInputBytesTotal, stats.total_net_input_bytes);
+    set(this.netOutputBytesTotal, stats.total_net_output_bytes);
     set(this.pubsubChannels, stats.pubsub_channels);
     set(this.pubsubPatterns, stats.pubsub_patterns);
+    // total_error_replies only exists on Redis 6.2+ and Valkey. An older server
+    // omits it, and reporting 0 there would read as "no errors" rather than
+    // "not reported", so it is removed when absent even for live connections.
+    this.setOrRemove(
+      this.errorRepliesTotal,
+      connLabel,
+      this.readInfoNumber(stats.total_error_replies, false),
+    );
   }
 
   private updateCpuMetrics(info: InfoResponse, connLabel: string, absentAsZero: boolean): void {
@@ -1944,7 +2501,12 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
   ): void {
     const replication = info.replication;
     const role = replication?.role;
-    const isReplica = role === 'slave' || role === 'replica';
+    const isReplica = isReplicaRole(role);
+    this.webhookEventsProService?.observeReplication(
+      connectionId,
+      replication as Record<string, string | undefined> | undefined,
+      { host: config?.host || 'localhost', port: config?.port || 6379 },
+    );
 
     if (replication === undefined || role === undefined) {
       this.masterLinkUp.remove(connLabel);
@@ -1960,6 +2522,7 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
     }
 
     if (role !== 'master' && !isReplica) {
+      this.webhookEventsProService?.clearReplicationLag(connectionId);
       this.clearRoleSpecificReplicationSeries(connLabel);
       if (!absentAsZero) {
         this.replicationOffset.remove(connLabel);
@@ -1968,6 +2531,7 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
     }
 
     if (role === 'master') {
+      this.webhookEventsProService?.clearReplicationLag(connectionId);
       this.masterLinkUp.remove(connLabel);
       this.masterLastIoSecondsAgo.remove(connLabel);
       this.setInfoGauge(
@@ -2019,6 +2583,8 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
           .catch((err) => {
             this.logger.error('Failed to dispatch replication.lag webhook', err);
           });
+      } else if (masterLinkStatus !== undefined && masterLinkStatus !== 'up') {
+        this.webhookEventsProService?.clearReplicationLag(connectionId);
       }
     }
   }
@@ -2110,12 +2676,13 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
     this.clusterEnabled.labels(connLabel).set(clusterEnabled ? 1 : 0);
 
     if (!clusterEnabled) {
-      this.clearSlotSeries(connLabel, state);
+      this.clusterIdentity?.forget(connectionId);
+      this.clearSlotSeries(connectionId, connLabel, state);
       return;
     }
 
     if (!this.runtimeCapabilityTracker.isAvailable(connectionId, 'canClusterInfo')) {
-      this.clearSlotSeries(connLabel, state);
+      this.clearSlotSeries(connectionId, connLabel, state);
       return;
     }
 
@@ -2228,13 +2795,18 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
       // load and during rolling upgrades (valkey#4340). Diff the topology too.
       let topology: TopologySnapshot | null = null;
       let topologyDiff: TopologyDiff | null = null;
-      let topologyReasons: string[] = [];
-      let changedNodes: Array<{ nodeId: string; reason: string; from: string; to: string }> = [];
+      const hasTurn =
+        this.clusterIdentity?.takeTopologyRead(connectionId, TOPOLOGY_READS, Date.now()) ?? true;
       try {
-        topology = snapshotTopology(await client.getClusterNodes());
-        topologyDiff = diffClusterTopology(state.previousTopology, topology);
-        topologyReasons = topologyDiff.reasons;
-        changedNodes = topologyDiff.changedNodes;
+        if (hasTurn || state.previousTopology === null) {
+          const nodes = await client.getClusterNodes();
+          if (this.isSuperseded(connectionId, epoch)) {
+            return;
+          }
+          this.clusterIdentity?.observe(connectionId, nodes);
+          topology = snapshotTopology(nodes);
+          topologyDiff = diffClusterTopology(state.previousTopology, topology);
+        }
       } catch (err) {
         // CLUSTER NODES can be denied or fail independently of CLUSTER INFO.
         // Losing the topology signal must not take metric scraping down with
@@ -2253,17 +2825,37 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
       // trips the CLUSTER INFO edges and churns the topology at the same time,
       // and two events for one failover would double-page.
       const reasons: string[] = [];
-      if (stateChanged) {
-        reasons.push('cluster_state');
+      if (
+        (stateChanged || newSlotFailures) &&
+        this.claimFailover(connectionId, outageSignature(), state.clusterRecoverySeenAt)
+      ) {
+        if (stateChanged) reasons.push('cluster_state');
+        if (newSlotFailures) reasons.push('slot_failures');
       }
-      if (newSlotFailures) {
-        reasons.push('slot_failures');
-      }
-      reasons.push(...topologyReasons);
+      const unreported =
+        topology !== null && topologyDiff !== null
+          ? unclaimedFailovers(topologyDiff, topology, (primaryId, configEpoch, promoted) =>
+              this.claimFailover(
+                connectionId,
+                promoted
+                  ? promotionSignature(primaryId, configEpoch)
+                  : followerSignature(primaryId, configEpoch),
+              ),
+            )
+          : null;
+      const changedNodes = unreported?.changedNodes ?? [];
+      reasons.push(...(unreported?.reasons ?? []));
 
       // Advance the baseline before the dispatches, the way the CRC edge does:
       // a pass abandoned at its bound mid-dispatch has already emitted the
       // event, and leaving the edge uncommitted would page again next poll.
+      if (previousClusterState === 'fail' && clusterState === 'ok') {
+        this.claimFailover(connectionId, recoverySightingSignature(), state.clusterFailureSeenAt);
+        state.clusterRecoverySeenAt = Date.now();
+      }
+      if (stateChanged) {
+        state.clusterFailureSeenAt = Date.now();
+      }
       state.previousClusterState = clusterState;
       state.previousSlotsFail = slotsFail;
       if (topology !== null) {
@@ -2276,6 +2868,13 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
       pruneDemotionWatch(state.demotionWatch, topology, demotionCheckedAt);
 
       if (reasons.length > 0) {
+        const filedUnder = this.clusterIdentity?.eventConnectionOf(connectionId) ?? connectionId;
+        const filedConfig =
+          filedUnder === connectionId ? config : this.connectionRegistry.getConfig(filedUnder);
+        const instance = {
+          host: filedConfig?.host || 'localhost',
+          port: filedConfig?.port || 6379,
+        };
         // OTLP mirror is decoupled from the Pro webhook gate (the dispatcher
         // no-ops unless OTEL_* is set).
         try {
@@ -2291,7 +2890,7 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
               reasons: reasons.join(','),
               ...(changedNodes.length > 0 ? { changedNodes: JSON.stringify(changedNodes) } : {}),
             },
-            connectionId,
+            filedUnder,
           );
         } catch (err) {
           this.logger.error('Failed to dispatch cluster.failover OTLP event', err);
@@ -2308,8 +2907,9 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
               slotsFailed: slotsFail,
               knownNodes: parseInt(clusterInfo.cluster_known_nodes) || 0,
               timestamp: Date.now(),
-              instance: { host: config?.host || 'localhost', port: config?.port || 6379 },
-              connectionId,
+              instance,
+              connectionId: filedUnder,
+              alsoScopedTo: this.clusterIdentity?.otherClusterConnections(connectionId),
             });
           } catch (err) {
             this.logger.error('Failed to dispatch cluster.failover webhook', err);
@@ -2330,8 +2930,9 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
         'canClusterInfo',
         error instanceof Error ? error : String(error),
       );
-      if (disabled && !this.isSuperseded(connectionId, epoch)) {
-        this.clearSlotSeries(connLabel, state);
+      if (!this.isSuperseded(connectionId, epoch)) {
+        if (disabled) this.clearSlotSeries(connectionId, connLabel, state);
+        else this.exportShardLoad(connectionId, connLabel, state, Date.now());
       }
       this.logger.error(`Failed to update cluster metrics for ${connLabel}`, error);
     }
@@ -2344,38 +2945,124 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
     state: ConnectionMetricState,
     epoch: number,
   ): Promise<void> {
+    await this.readSlotStats(client, connectionId, connLabel, state, epoch);
+    if (!this.isSuperseded(connectionId, epoch)) {
+      this.exportShardLoad(connectionId, connLabel, state, Date.now());
+    }
+  }
+
+  get shardLoadStalenessMs(): number {
+    return this.stalenessMs;
+  }
+
+  collectsClusterSlotStats(connectionId: string, client: DatabasePort): boolean {
+    return (
+      this.slotStatsTopN > 0 &&
+      client.getCapabilities().hasClusterSlotStats &&
+      this.runtimeCapabilityTracker.isAvailable(connectionId, 'canClusterSlotStats')
+    );
+  }
+
+  private async readSlotStats(
+    client: DatabasePort,
+    connectionId: string,
+    connLabel: string,
+    state: ConnectionMetricState,
+    epoch: number,
+  ): Promise<void> {
     if (this.isSuperseded(connectionId, epoch)) {
       return;
     }
     if (this.slotStatsTopN === 0) {
       return;
     }
+    if (!this.collectsClusterSlotStats(connectionId, client)) {
+      this.clearSlotSeries(connectionId, connLabel, state);
+      return;
+    }
+    // Its seed exports the whole cluster, this node's slots included; a second
+    // copy here would count them twice in any sum across connections. Skip
+    // while that seed's fan-out runs or it holds series fresher than the
+    // staleness bound. A seed without slot stats holds none, nor does one that
+    // is down or keeps running out of pass time once its series are older than
+    // that; clearing here then would drop the slots from Prometheus entirely.
     if (
-      !client.getCapabilities().hasClusterSlotStats ||
-      !this.runtimeCapabilityTracker.isAvailable(connectionId, 'canClusterSlotStats')
+      client.getCapabilities().clusterEnabled &&
+      this.clusterMetricsService?.coveredBySeed(connectionId) &&
+      this.seedHoldsSlotStats(connectionId)
     ) {
-      this.clearSlotSeries(connLabel, state);
+      this.clearSlotSeries(connectionId, connLabel, state);
       return;
     }
 
     try {
-      const slotStats = await client.getClusterSlotStats('key-count', this.slotStatsTopN);
+      let result: ClusterSlotStatsResult;
+      const clusterWide =
+        client.getCapabilities().clusterEnabled && this.clusterMetricsService
+          ? await this.clusterMetricsService.usesClusterWideSlotStats(connectionId)
+          : false;
+      if (clusterWide && this.clusterMetricsService) {
+        // The fan-out must finish inside this pass, or a later pass retires the
+        // epoch and every primary's answer is thrown away.
+        const now = Date.now();
+        const remainingMs = (this.passDeadlines.get(connectionId) ?? Infinity) - now;
+        // Too little left for a node round trip: keep last pass's series rather
+        // than expire every primary on a deadline it never had a chance to meet,
+        // until they are older than the staleness bound.
+        if (remainingMs < Math.min(SLOT_STATS_MIN_BUDGET_MS, Math.floor(this.pollIntervalMs / 2))) {
+          this.dropExpiredSlotSeries(connLabel, state, now);
+          return;
+        }
+        this.slotStatsFanOuts.add(connectionId);
+        try {
+          result = await this.clusterMetricsService.getClusterSlotStatsResult(
+            SLOT_STATS_RANKING,
+            this.slotStatsTopN,
+            connectionId,
+            Math.min(NODE_COMMAND_TIMEOUT_MS, remainingMs),
+            Math.min(NODE_COMMAND_TIMEOUT_MS, this.pollIntervalMs),
+          );
+        } finally {
+          this.slotStatsFanOuts.delete(connectionId);
+        }
+      } else {
+        if (clusterWide === false) this.shardLoadService?.forget(connectionId);
+        result = {
+          stats: await this.readOwnTopSlots(client),
+          failedNodes: [],
+          failedSlotRanges: [],
+        };
+      }
+      const { stats: slotStats, failedSlotRanges } = result;
       if (this.isSuperseded(connectionId, epoch)) {
         return;
       }
 
       const newSlotLabels = new Set<string>();
+      const now = Date.now();
+      if (result.nodeStats !== undefined && result.failedNodes.length === 0) {
+        this.shardLoadService?.record(connectionId, result.nodeStats, now);
+      }
       for (const [slot, stats] of Object.entries(slotStats)) {
         newSlotLabels.add(slot);
+        state.clusterSlotSeenAt.set(slot, now);
         this.clusterSlotKeys.labels(connLabel, slot).set(stats.key_count || 0);
-        this.clusterSlotExpires.labels(connLabel, slot).set(stats.expires_count || 0);
-        this.clusterSlotReadsTotal.labels(connLabel, slot).set(stats.total_reads || 0);
-        this.clusterSlotWritesTotal.labels(connLabel, slot).set(stats.total_writes || 0);
+        this.setSlotCounter(this.clusterSlotCpuUsecTotal, connLabel, slot, stats.cpu_usec);
+        this.setSlotCounter(this.clusterSlotNetworkBytesInTotal, connLabel, slot, stats.network_bytes_in);
+        this.setSlotCounter(this.clusterSlotNetworkBytesOutTotal, connLabel, slot, stats.network_bytes_out);
       }
 
+      // A primary that did not answer is missing from this result; keep the
+      // series its slots exported last time instead of dropping them, until
+      // they are older than the staleness bound.
       for (const staleSlot of state.currentClusterSlotLabels) {
-        if (!newSlotLabels.has(staleSlot)) {
+        if (newSlotLabels.has(staleSlot)) continue;
+        const seenAt = state.clusterSlotSeenAt.get(staleSlot) ?? 0;
+        if (inSlotRanges(Number(staleSlot), failedSlotRanges) && now - seenAt <= this.stalenessMs) {
+          newSlotLabels.add(staleSlot);
+        } else {
           this.removeSlotSeries(connLabel, staleSlot);
+          state.clusterSlotSeenAt.delete(staleSlot);
         }
       }
 
@@ -2386,36 +3073,127 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
         'canClusterSlotStats',
         slotStatsError instanceof Error ? slotStatsError : String(slotStatsError),
       );
-      if (disabled && !this.isSuperseded(connectionId, epoch)) {
-        this.clearSlotSeries(connLabel, state);
+      if (!this.isSuperseded(connectionId, epoch)) {
+        // A fan-out that keeps throwing (discovery timing out) never reaches
+        // the success path, so the series it last wrote would stay at their
+        // old values. Age them out the same way a pass that never starts does,
+        // or once they pass the staleness bound the members export too and
+        // every sum counts the slots twice.
+        if (disabled) this.clearSlotSeries(connectionId, connLabel, state);
+        else this.dropExpiredSlotSeries(connLabel, state, Date.now());
       }
       this.logger.error(`Failed to update cluster slot stats for ${connLabel}`, slotStatsError);
     }
   }
 
-  private clearSlotSeries(connLabel: string, state: ConnectionMetricState): void {
+  /**
+   * This node's own top slots by key count plus, when it tracks usage, by CPU.
+   * ORDERBY cpu-usec is an error without cluster-slot-stats-enabled, so only
+   * ask once the key-count read carried the counters.
+   */
+  private async readOwnTopSlots(client: DatabasePort): Promise<SlotStats> {
+    const byKeys = await client.getClusterSlotStats('key-count', this.slotStatsTopN);
+    const tracksUsage = Object.values(byKeys).some((row) => row.cpu_usec !== undefined);
+    return tracksUsage
+      ? { ...byKeys, ...(await client.getClusterSlotStats('cpu-usec', this.slotStatsTopN)) }
+      : byKeys;
+  }
+
+  private setSlotCounter(gauge: Gauge, connLabel: string, slot: string, value: number | undefined): void {
+    if (value === undefined) {
+      gauge.remove(connLabel, slot);
+    } else {
+      gauge.labels(connLabel, slot).set(value);
+    }
+  }
+
+  /** Remove slot series last seen longer ago than the staleness bound. */
+  private dropExpiredSlotSeries(connLabel: string, state: ConnectionMetricState, now: number): void {
+    for (const slot of [...state.currentClusterSlotLabels]) {
+      if (now - (state.clusterSlotSeenAt.get(slot) ?? 0) <= this.stalenessMs) continue;
+      this.removeSlotSeries(connLabel, slot);
+      state.clusterSlotSeenAt.delete(slot);
+      state.currentClusterSlotLabels.delete(slot);
+    }
+  }
+
+  /**
+   * The member's seed is reading the cluster's slot stats now, or holds slot
+   * series read within the staleness bound.
+   */
+  private seedHoldsSlotStats(connectionId: string): boolean {
+    const membership = this.connectionRegistry.getConfig(connectionId)?.membership;
+    if (membership?.seedId === undefined || membership.retiredAt !== undefined) return false;
+    if (this.slotStatsFanOuts.has(membership.seedId)) return true;
+    const now = Date.now();
+    const seenAt = this.perConnectionState.get(membership.seedId)?.clusterSlotSeenAt.values() ?? [];
+    for (const at of seenAt) {
+      if (now - at <= this.stalenessMs) return true;
+    }
+    return false;
+  }
+
+  private clearSlotSeries(connectionId: string, connLabel: string, state: ConnectionMetricState): void {
     for (const slot of state.currentClusterSlotLabels) {
       this.removeSlotSeries(connLabel, slot);
     }
     state.currentClusterSlotLabels = new Set();
+    state.clusterSlotSeenAt.clear();
+    this.shardLoadService?.forget(connectionId);
+    this.exportShardLoad(connectionId, connLabel, state, Date.now());
+  }
+
+  private exportShardLoad(
+    connectionId: string,
+    connLabel: string,
+    state: ConnectionMetricState,
+    now: number,
+  ): void {
+    const sample = this.shardLoadService?.getLatest(connectionId) ?? null;
+    const shards = sample !== null && now - sample.timestamp <= this.stalenessMs ? sample.shards : [];
+    const labels = new Map<string, string>();
+    for (const shard of shards) {
+      const series = [connLabel, shard.address, shard.nodeId] as const;
+      labels.set(shard.nodeId, shard.address);
+      this.clusterShardCpuUsecPerSecond.labels(...series).set(shard.cpuUsecPerSecond);
+      this.clusterShardNetworkBytesInPerSecond.labels(...series).set(shard.networkBytesInPerSecond);
+      this.clusterShardNetworkBytesOutPerSecond.labels(...series).set(shard.networkBytesOutPerSecond);
+      if (shard.cpuShare !== null) this.clusterShardCpuShare.labels(...series).set(shard.cpuShare);
+      if (shard.networkShare !== null) {
+        this.clusterShardNetworkShare.labels(...series).set(shard.networkShare);
+      }
+      this.clusterShardSlots.labels(...series).set(shard.slotCount);
+    }
+    for (const [nodeId, address] of state.currentShardLabels) {
+      if (labels.get(nodeId) === address) continue;
+      this.clusterShardCpuUsecPerSecond.remove(connLabel, address, nodeId);
+      this.clusterShardNetworkBytesInPerSecond.remove(connLabel, address, nodeId);
+      this.clusterShardNetworkBytesOutPerSecond.remove(connLabel, address, nodeId);
+      this.clusterShardCpuShare.remove(connLabel, address, nodeId);
+      this.clusterShardNetworkShare.remove(connLabel, address, nodeId);
+      this.clusterShardSlots.remove(connLabel, address, nodeId);
+    }
+    state.currentShardLabels = labels;
   }
 
   private removeSlotSeries(connLabel: string, slot: string): void {
     this.clusterSlotKeys.remove(connLabel, slot);
-    this.clusterSlotExpires.remove(connLabel, slot);
-    this.clusterSlotReadsTotal.remove(connLabel, slot);
-    this.clusterSlotWritesTotal.remove(connLabel, slot);
+    this.clusterSlotCpuUsecTotal.remove(connLabel, slot);
+    this.clusterSlotNetworkBytesInTotal.remove(connLabel, slot);
+    this.clusterSlotNetworkBytesOutTotal.remove(connLabel, slot);
   }
 
   private async updateAclMetrics(
     connectionId: string,
     connLabel: string,
     state: ConnectionMetricState,
-    epoch: number = this.currentEpoch(connectionId),
+    epoch: number = this.currentStorageEpoch(connectionId),
   ): Promise<void> {
     try {
-      const stats = await this.storage.getAuditStats(undefined, undefined, connectionId);
-      if (this.isSuperseded(connectionId, epoch)) {
+      // Computed by the AuditService poller; the scrape never aggregates the
+      // ACL table. Nothing cached yet: leave the series and label state alone.
+      const stats = this.auditStatsCache?.get(connectionId) ?? null;
+      if (stats === null || this.isStorageSuperseded(connectionId, epoch)) {
         return;
       }
 
@@ -2456,11 +3234,13 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
     connectionId: string,
     connLabel: string,
     state: ConnectionMetricState,
-    epoch: number = this.currentEpoch(connectionId),
+    epoch: number = this.currentStorageEpoch(connectionId),
   ): Promise<void> {
     try {
-      const stats = await this.storage.getClientAnalyticsStats(undefined, undefined, connectionId);
-      if (this.isSuperseded(connectionId, epoch)) {
+      // The rollup aggregator's in-memory window; the scrape never aggregates
+      // client_snapshots. Nothing aggregated yet: leave gauges and state alone.
+      const stats = this.clientAnalyticsRollup?.getLatestStats(connectionId) ?? null;
+      if (stats === null || this.isStorageSuperseded(connectionId, epoch)) {
         return;
       }
 
@@ -2505,6 +3285,8 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
     state: ConnectionMetricState,
   ): Promise<void> {
     try {
+      this.exportLostLogEntries(connLabel, this.slowLogAnalytics.getLostEntries(connectionId));
+
       const analysis = this.slowLogAnalytics.getCachedAnalysis(connectionId);
 
       if (!analysis) {
@@ -2535,6 +3317,12 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
     }
   }
 
+  private exportLostLogEntries(connLabel: string, lost: ReadonlyMap<string, number>): void {
+    for (const [log, count] of lost) {
+      this.logCaptureLostEntries.labels(connLabel, log).set(count);
+    }
+  }
+
   private async updateCommandlogMetrics(
     connectionId: string,
     connLabel: string,
@@ -2544,6 +3332,8 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
       if (!this.commandLogAnalytics.hasCommandLogSupport(connectionId)) {
         return;
       }
+
+      this.exportLostLogEntries(connLabel, this.commandLogAnalytics.getLostEntries(connectionId));
 
       const newRequestPatternLabels = new Set<string>();
       const newReplyPatternLabels = new Set<string>();
@@ -2665,7 +3455,7 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
           startTime,
           limit: 1,
         });
-        if (this.isSuperseded(connectionId, epoch)) {
+        if (this.isStorageSuperseded(connectionId, epoch)) {
           // Superseded: nothing written. Leave the refresh throttle unstamped
           // so the superseding pass (or next tick) refreshes immediately.
           return;
@@ -2705,7 +3495,7 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
               signalTypes: ['cardinality'],
               limit: 1,
             });
-            if (this.isSuperseded(connectionId, epoch)) {
+            if (this.isStorageSuperseded(connectionId, epoch)) {
               return;
             }
             keyDetailsCurrent =
@@ -2731,7 +3521,7 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
                 endTime: latestTimestamp,
                 limit: KEY_ANALYTICS_FETCH_CAP,
               });
-        if (this.isSuperseded(connectionId, epoch)) {
+        if (this.isStorageSuperseded(connectionId, epoch)) {
           return;
         }
         // Decorate-sort-undecorate: coerce totalMemoryBytes once per row rather
@@ -2795,7 +3585,7 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
           signalTypes: ['cardinality'],
           limit: KEY_ANALYTICS_FETCH_CAP,
         });
-        if (this.isSuperseded(connectionId, epoch)) {
+        if (this.isStorageSuperseded(connectionId, epoch)) {
           return;
         }
         // The Postgres adapter surfaces BIGINT columns as strings, so coerce
@@ -3266,7 +4056,18 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
     for (const label of stale) {
       this.pollStale.labels(label).set(1);
     }
+    this.dropExpiredShardLoad(Date.now());
     await this.removeSeriesForLabels(stale, SWEEP_EXCLUSIONS);
+  }
+
+  private dropExpiredShardLoad(now: number): void {
+    for (const [connectionId, state] of this.perConnectionState) {
+      if (state.currentShardLabels.size === 0) continue;
+      const sample = this.shardLoadService?.getLatest(connectionId) ?? null;
+      if (sample !== null && now - sample.timestamp <= this.stalenessMs) continue;
+      const connLabel = this.getConnectionLabel(connectionId);
+      if (connLabel !== null) this.exportShardLoad(connectionId, connLabel, state, now);
+    }
   }
 
   private async removeSeriesForLabels(
@@ -3372,6 +4173,267 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
       }
     }
     state.currentReplBufferReplicaLabels = currentLabels;
+  }
+
+  updateReplicationSignals(
+    connectionId: string,
+    node: string,
+    signals: {
+      replicas: ReadonlyArray<{
+        replica: string;
+        gapBytes: number | null;
+        secondsBehind: number | null;
+        level: number;
+      }>;
+      writeRateBytesPerSecond: number | null;
+      backlogCoverageSeconds: number | null;
+    },
+  ): void {
+    const connLabel = this.getConnectionLabel(connectionId);
+    if (connLabel === null) {
+      return;
+    }
+    const state = this.getConnectionState(connectionId);
+    state.signalNodes.add(node);
+    state.signalConnLabel = connLabel;
+    const currentLabels = new Set<string>();
+
+    for (const entry of signals.replicas) {
+      currentLabels.add(entry.replica);
+      this.replicationDivergenceLevel.labels(connLabel, node, entry.replica).set(entry.level);
+      this.setSignalOrRemove(
+        this.replicationGapBytes,
+        [connLabel, node, entry.replica],
+        entry.gapBytes,
+      );
+      this.setSignalOrRemove(
+        this.replicationSecondsBehind,
+        [connLabel, node, entry.replica],
+        entry.secondsBehind,
+      );
+    }
+
+    for (const staleLabel of state.signalReplicaLabelsByNode.get(node) ?? []) {
+      if (!currentLabels.has(staleLabel)) {
+        this.removeReplicaSignals(connLabel, node, staleLabel);
+      }
+    }
+    state.signalReplicaLabelsByNode.set(node, currentLabels);
+
+    this.setSignalOrRemove(
+      this.replicationWriteRate,
+      [connLabel, node],
+      signals.writeRateBytesPerSecond,
+    );
+    this.setSignalOrRemove(
+      this.replicationBacklogCoverage,
+      [connLabel, node],
+      signals.backlogCoverageSeconds,
+    );
+  }
+
+  updateRetrySignals(
+    connectionId: string,
+    node: string,
+    signals: {
+      connectsPerSecond: number | null;
+      churnPerOp: number | null;
+      retryState: number;
+    },
+  ): void {
+    const connLabel = this.getConnectionLabel(connectionId);
+    if (connLabel === null) {
+      return;
+    }
+    const state = this.getConnectionState(connectionId);
+    state.signalNodes.add(node);
+    state.signalConnLabel = connLabel;
+    this.setSignalOrRemove(
+      this.connectionsReceivedPerSecond,
+      [connLabel, node],
+      signals.connectsPerSecond,
+    );
+    this.setSignalOrRemove(this.connectionChurnPerOp, [connLabel, node], signals.churnPerOp);
+    this.retryAmplificationState.labels(connLabel, node).set(signals.retryState);
+  }
+
+  clearNodeSignals(connectionId: string, node: string): void {
+    const state = this.perConnectionState.get(connectionId);
+    if (state === undefined || !state.signalNodes.has(node)) {
+      return;
+    }
+    const connLabel = this.getConnectionLabel(connectionId);
+    state.signalNodes.delete(node);
+    const replicas = state.signalReplicaLabelsByNode.get(node) ?? new Set<string>();
+    state.signalReplicaLabelsByNode.delete(node);
+    if (connLabel === null) {
+      return;
+    }
+    for (const replica of replicas) {
+      this.removeReplicaSignals(connLabel, node, replica);
+    }
+    this.replicationWriteRate.remove(connLabel, node);
+    this.replicationBacklogCoverage.remove(connLabel, node);
+    this.removeRetrySignals(connLabel, node);
+  }
+
+  clearRetrySignals(connectionId: string, node: string): void {
+    const connLabel = this.getConnectionLabel(connectionId);
+    if (connLabel !== null) {
+      this.removeRetrySignals(connLabel, node);
+    }
+  }
+
+  private removeRetrySignals(connLabel: string, node: string): void {
+    this.connectionsReceivedPerSecond.remove(connLabel, node);
+    this.connectionChurnPerOp.remove(connLabel, node);
+    this.retryAmplificationState.remove(connLabel, node);
+  }
+
+  /**
+   * Latest per-node fan-out outcome of a connection. `null` removes the series:
+   * the connection has no other primaries to reach (standalone, replica,
+   * external), or its coverage went stale because it is no longer polled. A
+   * cluster or Sentinel connection keeps one series per state, so a topology
+   * it does not dial shows up under `not_dialed` rather than as absent.
+   */
+  updateFanoutCoverage(
+    connectionId: string,
+    coverage: (FanoutCounts & { reason?: string | null }) | null,
+  ): void {
+    const connLabel = this.getConnectionLabel(connectionId);
+    if (connLabel === null) {
+      return;
+    }
+    if (coverage === null) {
+      for (const [fanoutState] of FANOUT_STATES) {
+        this.anomalyFanoutPrimaries.remove(connLabel, fanoutState);
+      }
+      this.setFanoutGap(connLabel, null);
+      return;
+    }
+    const state = this.getConnectionState(connectionId);
+    state.signalConnLabel = connLabel;
+    for (const [fanoutState, key] of FANOUT_STATES) {
+      this.anomalyFanoutPrimaries.labels(connLabel, fanoutState).set(coverage[key]);
+    }
+    this.setFanoutGap(connLabel, coverage.reason ?? null);
+  }
+
+  /**
+   * How long the anomaly fan-out of a connection takes to read every primary
+   * once. `null` removes the series: the connection reads no primaries.
+   */
+  updateFanoutSweep(connectionId: string, sweepMs: number | null): void {
+    const connLabel = this.getConnectionLabel(connectionId);
+    if (connLabel === null) {
+      return;
+    }
+    if (sweepMs === null) {
+      this.anomalyFanoutSweep.remove(connLabel);
+      return;
+    }
+    this.getConnectionState(connectionId).signalConnLabel = connLabel;
+    this.anomalyFanoutSweep.labels(connLabel).set(sweepMs / 1000);
+  }
+
+  /**
+   * One series for the reason the fan-out dialed nothing, so `topology_unreadable`
+   * and full coverage (`covered_elsewhere`, `no_targets`), which all export zero
+   * counts, can be told apart. Absent while the fan-out reads its primaries.
+   */
+  private setFanoutGap(connLabel: string, reason: string | null): void {
+    const previous = this.fanoutGapReasons.get(connLabel);
+    const next = reason !== null && !FANOUT_NO_GAP.has(reason) ? reason : null;
+    if (previous !== undefined && previous !== next) {
+      this.anomalyFanoutGap.remove(connLabel, previous);
+      this.fanoutGapReasons.delete(connLabel);
+    }
+    if (next === null) return;
+    this.anomalyFanoutGap.labels(connLabel, next).set(1);
+    this.fanoutGapReasons.set(connLabel, next);
+  }
+
+  /**
+   * Publishes `betterdb_incident_active` from every open incident. An incident
+   * counts once under each label its connections resolve to, so connections
+   * that share a host:port count a shared incident once. Labels missing from
+   * this call lose their series.
+   */
+  updateActiveIncidents(
+    incidents: ReadonlyArray<{
+      connectionIds: readonly string[];
+      patterns: readonly string[];
+      status: string;
+    }>,
+  ): void {
+    const byLabel = new Map<string, Map<string, IncidentCount>>();
+    for (const incident of incidents) {
+      const connectionIds =
+        incident.connectionIds.length > 0 ? incident.connectionIds : [NO_CONNECTION_ID];
+      const labels = new Set<string>();
+      for (const connectionId of connectionIds) {
+        const connLabel = this.getAnomalyConnectionLabel(connectionId);
+        if (connLabel !== null) {
+          labels.add(connLabel);
+        }
+      }
+      const patterns = new Set(incident.patterns.length > 0 ? incident.patterns : ['none']);
+      for (const connLabel of labels) {
+        const counts = byLabel.get(connLabel) ?? new Map<string, IncidentCount>();
+        for (const pattern of patterns) {
+          const key = JSON.stringify([pattern, incident.status]);
+          const entry: IncidentCount = counts.get(key) ?? {
+            pattern,
+            status: incident.status,
+            count: 0,
+          };
+          entry.count++;
+          counts.set(key, entry);
+        }
+        byLabel.set(connLabel, counts);
+      }
+    }
+
+    for (const [connLabel, counts] of byLabel) {
+      for (const entry of counts.values()) {
+        this.incidentActive.labels(connLabel, entry.pattern, entry.status).set(entry.count);
+      }
+      this.removeStaleIncidentLabels(connLabel, new Set(counts.keys()));
+    }
+    for (const connLabel of [...this.incidentLabels.keys()]) {
+      if (!byLabel.has(connLabel)) {
+        this.removeStaleIncidentLabels(connLabel, new Set());
+      }
+    }
+  }
+
+  private removeStaleIncidentLabels(connLabel: string, currentLabels: Set<string>): void {
+    for (const staleLabel of this.incidentLabels.get(connLabel) ?? []) {
+      if (!currentLabels.has(staleLabel)) {
+        const [pattern, status] = JSON.parse(staleLabel) as [string, string];
+        this.incidentActive.remove(connLabel, pattern, status);
+      }
+    }
+    if (currentLabels.size > 0) {
+      this.incidentLabels.set(connLabel, currentLabels);
+    } else {
+      this.incidentLabels.delete(connLabel);
+    }
+  }
+
+  private removeReplicaSignals(connLabel: string, node: string, replica: string): void {
+    this.replicationGapBytes.remove(connLabel, node, replica);
+    this.replicationSecondsBehind.remove(connLabel, node, replica);
+    this.replicationDivergenceLevel.remove(connLabel, node, replica);
+  }
+
+  private setSignalOrRemove(gauge: Gauge, labels: string[], value: number | null): void {
+    if (value === null || !Number.isFinite(value)) {
+      gauge.remove(...labels);
+    } else {
+      gauge.labels(...labels).set(value);
+    }
   }
 
   updateCommandstatsMetrics(
@@ -3482,11 +4544,11 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
     anomalyType: string,
     connectionId?: string,
   ): void {
-    const connLabel = connectionId ? this.getConnectionLabel(connectionId) : 'unknown';
+    const connLabel = this.getAnomalyConnectionLabel(connectionId ?? NO_CONNECTION_ID);
     if (connLabel === null) {
       return;
     }
-    this.anomalyEventsTotal.inc({
+    this.incrementAnomalyCounter(this.anomalyEventsTotal, {
       connection: connLabel,
       severity,
       metric_type: metricType,
@@ -3495,32 +4557,72 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
   }
 
   incrementCorrelatedGroup(pattern: string, severity: string, connectionId?: string): void {
-    const connLabel = connectionId ? this.getConnectionLabel(connectionId) : 'unknown';
+    const connLabel = this.getAnomalyConnectionLabel(connectionId ?? NO_CONNECTION_ID);
     if (connLabel === null) {
       return;
     }
-    this.correlatedGroupsTotal.inc({ connection: connLabel, pattern, severity });
+    this.incrementAnomalyCounter(this.correlatedGroupsTotal, {
+      connection: connLabel,
+      pattern,
+      severity,
+    });
   }
 
-  updateAnomalySummary(
-    summary: {
-      bySeverity: Record<string, number>;
-      byMetric: Record<string, number>;
-      byPattern: Record<string, number>;
-      groupsBySeverity: Record<string, number>;
-      unresolvedBySeverity: Record<string, number>;
-    },
-    connectionId?: string,
+  private incrementAnomalyCounter(
+    counter: Counter,
+    labels: LabelValues<string> & { connection: string },
   ): void {
-    const effectiveConnectionId =
-      connectionId || this.connectionRegistry.getDefaultId() || 'unknown';
-    const connLabel = this.getConnectionLabel(effectiveConnectionId);
-    if (connLabel === null) {
-      return;
+    counter.inc(labels);
+    let series = this.anomalyCounterSeries.get(labels.connection);
+    if (series === undefined) {
+      series = new Map();
+      this.anomalyCounterSeries.set(labels.connection, series);
     }
-    const state = this.getConnectionState(effectiveConnectionId);
+    // The two counters have different label names, so the labels alone are unique.
+    const key = JSON.stringify(labels);
+    if (!series.has(key)) {
+      series.set(key, { counter, labels });
+    }
+  }
 
-    for (const sev of ['info', 'warning', 'critical']) {
+  private removeAnomalyCounters(connLabel: string): void {
+    for (const { counter, labels } of this.anomalyCounterSeries.get(connLabel)?.values() ?? []) {
+      counter.remove(labels);
+    }
+    this.anomalyCounterSeries.delete(connLabel);
+  }
+
+  /**
+   * Publishes the anomaly summary gauges for every connection in
+   * `byConnection` and removes the series of every label that was published
+   * last time but is missing now (a connection that stopped being polled, was
+   * retired or deleted, or connection-less events that aged out). Connections
+   * that resolve to the same host:port are summed into one summary; each
+   * correlated group belongs to one connection, so that sum counts it once.
+   * Retired and deleted connections are dropped here even if passed.
+   */
+  updateAnomalySummaries(byConnection: ReadonlyMap<string, AnomalySummaryCounts>): void {
+    const byLabel = new Map<string, AnomalySummaryCounts>();
+    for (const [connectionId, summary] of byConnection) {
+      const connLabel = this.getAnomalyConnectionLabel(connectionId);
+      if (connLabel === null) {
+        continue;
+      }
+      const merged = byLabel.get(connLabel);
+      byLabel.set(connLabel, merged ? addAnomalySummaries(merged, summary) : summary);
+    }
+    for (const [connLabel, summary] of byLabel) {
+      this.setAnomalySummary(connLabel, summary);
+    }
+    for (const connLabel of [...this.anomalySummaryLabels.keys()]) {
+      if (!byLabel.has(connLabel)) {
+        this.removeAnomalySummary(connLabel);
+      }
+    }
+  }
+
+  private setAnomalySummary(connLabel: string, summary: AnomalySummaryCounts): void {
+    for (const sev of ANOMALY_SEVERITIES) {
       this.anomalyBySeverity.labels(connLabel, sev).set(summary.bySeverity[sev] ?? 0);
       this.anomalyEventsCurrent.labels(connLabel, sev).set(summary.unresolvedBySeverity[sev] ?? 0);
       this.correlatedGroupsBySeverity
@@ -3528,49 +4630,79 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
         .set(summary.groupsBySeverity[sev] ?? 0);
     }
 
-    const newMetricLabels = new Set<string>();
-    const newPatternLabels = new Set<string>();
-
+    const metrics = new Set(Object.keys(summary.byMetric));
+    const patterns = new Set(Object.keys(summary.byPattern));
     for (const [metric, count] of Object.entries(summary.byMetric)) {
-      newMetricLabels.add(metric);
       this.anomalyByMetric.labels(connLabel, metric).set(count);
     }
     for (const [pattern, count] of Object.entries(summary.byPattern)) {
-      newPatternLabels.add(pattern);
       this.correlatedGroupsByPattern.labels(connLabel, pattern).set(count);
     }
 
-    // Clean up stale labels for this connection
-    for (const staleMetric of state.currentAnomalyMetricLabels) {
-      if (!newMetricLabels.has(staleMetric)) {
-        this.anomalyByMetric.labels(connLabel, staleMetric).set(0);
+    const previous = this.anomalySummaryLabels.get(connLabel);
+    for (const staleMetric of previous?.metrics ?? []) {
+      if (!metrics.has(staleMetric)) {
+        this.anomalyByMetric.remove(connLabel, staleMetric);
       }
     }
-    for (const stalePattern of state.currentCorrelatedPatternLabels) {
-      if (!newPatternLabels.has(stalePattern)) {
-        this.correlatedGroupsByPattern.labels(connLabel, stalePattern).set(0);
+    for (const stalePattern of previous?.patterns ?? []) {
+      if (!patterns.has(stalePattern)) {
+        this.correlatedGroupsByPattern.remove(connLabel, stalePattern);
       }
     }
-
-    state.currentAnomalyMetricLabels = newMetricLabels;
-    state.currentCorrelatedPatternLabels = newPatternLabels;
+    this.anomalySummaryLabels.set(connLabel, { metrics, patterns });
   }
 
+  private removeAnomalySummary(connLabel: string): void {
+    for (const sev of ANOMALY_SEVERITIES) {
+      this.anomalyBySeverity.remove(connLabel, sev);
+      this.anomalyEventsCurrent.remove(connLabel, sev);
+      this.correlatedGroupsBySeverity.remove(connLabel, sev);
+    }
+    const previous = this.anomalySummaryLabels.get(connLabel);
+    for (const metric of previous?.metrics ?? []) {
+      this.anomalyByMetric.remove(connLabel, metric);
+    }
+    for (const pattern of previous?.patterns ?? []) {
+      this.correlatedGroupsByPattern.remove(connLabel, pattern);
+    }
+    this.anomalySummaryLabels.delete(connLabel);
+  }
+
+  /**
+   * Publishes the anomaly baseline buffers of one connection, normally the
+   * default one. Series left from an earlier call, under another label or for
+   * a metric type no longer reported, are removed; `null` removes them all.
+   */
   updateAnomalyBufferStats(
     buffers: Array<{ metricType: string; mean: number; stdDev: number; ready: boolean }>,
-    connectionId?: string,
+    connectionId: string | null,
   ): void {
-    const effectiveConnectionId =
-      connectionId || this.connectionRegistry.getDefaultId() || 'unknown';
-    const connLabel = this.getConnectionLabel(effectiveConnectionId);
-    if (connLabel === null) {
-      return;
+    const connLabel =
+      connectionId === null || connectionId === NO_CONNECTION_ID
+        ? null
+        : this.getAnomalyConnectionLabel(connectionId);
+    const metrics = new Set<string>();
+    if (connLabel !== null) {
+      for (const buf of buffers) {
+        metrics.add(buf.metricType);
+        this.anomalyDetectionBufferReady.labels(connLabel, buf.metricType).set(buf.ready ? 1 : 0);
+        this.anomalyDetectionBufferMean.labels(connLabel, buf.metricType).set(buf.mean);
+        this.anomalyDetectionBufferStdDev.labels(connLabel, buf.metricType).set(buf.stdDev);
+      }
     }
-    for (const buf of buffers) {
-      this.anomalyDetectionBufferReady.labels(connLabel, buf.metricType).set(buf.ready ? 1 : 0);
-      this.anomalyDetectionBufferMean.labels(connLabel, buf.metricType).set(buf.mean);
-      this.anomalyDetectionBufferStdDev.labels(connLabel, buf.metricType).set(buf.stdDev);
+    if (this.anomalyBufferLabel !== null) {
+      for (const metric of this.anomalyBufferMetrics) {
+        if (this.anomalyBufferLabel === connLabel && metrics.has(metric)) {
+          continue;
+        }
+        this.anomalyDetectionBufferReady.remove(this.anomalyBufferLabel, metric);
+        this.anomalyDetectionBufferMean.remove(this.anomalyBufferLabel, metric);
+        this.anomalyDetectionBufferStdDev.remove(this.anomalyBufferLabel, metric);
+      }
     }
+    this.anomalyBufferLabel = connLabel;
+    this.anomalyBufferMetrics = metrics;
   }
 
   /**
@@ -3582,15 +4714,36 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
     if (cveLabel !== null) {
       this.removeCveSeries(cveLabel);
     }
+    this.clearKvCache(connectionId);
     this.perConnectionState.delete(connectionId);
+    this.passDeadlines.delete(connectionId);
+    this.shardLoadService?.remove(connectionId);
+    this.webhookEventsProService?.clearReplicationLag(connectionId);
+    this.webhookEventsProService?.forgetReplication(connectionId);
     // Drop any in-flight metric update so a reused connection ID cannot join
     // stale work. The promise itself still settles; its compare-and-delete
     // finally then no-ops because the entry is already gone.
     this.updateMetricsInFlight.delete(connectionId);
     this.healthChecksInFlight.delete(connectionId);
     this.infoReadsInFlight.delete(connectionId);
+    this.storageRefreshInFlight.delete(connectionId);
+    this.lastStorageRefreshWarnAt.delete(connectionId);
     this.retireEpoch(connectionId);
-    const label = this.freshness.forget(connectionId);
+    this.retireStorageEpoch(connectionId);
+    // Drop the anomaly summary, incident and anomaly counter series now rather
+    // than at the anomaly service's next summary cycle, unless a connection
+    // that stays shares the label and therefore the series.
+    let anomalyLabel = this.anomalyLabels.get(connectionId);
+    this.anomalyLabels.delete(connectionId);
+    if (anomalyLabel !== undefined && this.hasAnomalyLabel(anomalyLabel)) {
+      anomalyLabel = undefined;
+    }
+    if (anomalyLabel !== undefined) {
+      this.removeAnomalySummary(anomalyLabel);
+      this.removeStaleIncidentLabels(anomalyLabel, new Set());
+      this.removeAnomalyCounters(anomalyLabel);
+    }
+    const label = this.freshness.forget(connectionId) ?? state?.signalConnLabel ?? anomalyLabel;
     if (label !== undefined) {
       this.releaseLabel(label);
     }
@@ -3614,7 +4767,10 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
   }
 
   private dropSeriesForRemovedLabel(label: string): void {
-    this.removeSeriesForLabels(new Set([label]), NO_EXCLUSIONS).catch((error) => {
+    // A listed connection this service does not poll (a Sentinel, or one not
+    // polled yet) can still own the anomaly series under the label.
+    const excluded = this.hasAnomalyLabel(label) ? ANOMALY_SERIES : NO_EXCLUSIONS;
+    this.removeSeriesForLabels(new Set([label]), excluded).catch((error) => {
       this.logger.warn(
         `Failed to remove series for ${label}: ${error instanceof Error ? error.message : error}`,
       );
@@ -3627,6 +4783,23 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
     if (bytes >= 1e3) return `${(bytes / 1e3).toFixed(2)} KB`;
     return `${bytes} B`;
   }
+}
+
+function addAnomalySummaries(a: AnomalySummaryCounts, b: AnomalySummaryCounts): AnomalySummaryCounts {
+  const add = (x: Record<string, number>, y: Record<string, number>): Record<string, number> => {
+    const sum = { ...x };
+    for (const [key, value] of Object.entries(y)) {
+      sum[key] = (sum[key] ?? 0) + value;
+    }
+    return sum;
+  };
+  return {
+    bySeverity: add(a.bySeverity, b.bySeverity),
+    byMetric: add(a.byMetric, b.byMetric),
+    byPattern: add(a.byPattern, b.byPattern),
+    groupsBySeverity: add(a.groupsBySeverity, b.groupsBySeverity),
+    unresolvedBySeverity: add(a.unresolvedBySeverity, b.unresolvedBySeverity),
+  };
 }
 
 function parseMemoryField(raw: string | number | undefined): number | undefined {

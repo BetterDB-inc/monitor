@@ -27,6 +27,7 @@ import { WorkspaceAuthModule } from './auth/workspace-auth.module';
 import { McpModule } from './mcp/mcp.module';
 import { MetricForecastingModule } from './metric-forecasting/metric-forecasting.module';
 import { ScalingReadinessModule } from './scaling-readiness/scaling-readiness.module';
+import { SessionExplorerModule } from './session-explorer/session-explorer.module';
 import { InferenceLatencyModule } from './inference-latency/inference-latency.module';
 import { CliModule } from './cli/cli.module';
 import { PosthogProxyModule } from './posthog-proxy/posthog-proxy.module';
@@ -47,11 +48,16 @@ let LatencyRegressionModule: any = null;
 let WebhookProModule: any = null;
 let InferenceLatencyProModule: any = null;
 let ScalingReadinessProModule: any = null;
+let KvCacheModule: any = null;
 let CacheProposalsModule: any = null;
+let ActionsModule: any = null;
 let MemoryProposalsModule: any = null;
 let AgentModule: any = null;
 let SelfHostedAgentModule: any = null;
 let DataRetentionModule: any = null;
+let CacheSimulatorModule: any = null;
+let OutcomesModule: any = null;
+let ScaleRecommendationModule: any = null;
 
 try {
   // Use relative path for runtime resolution (tsconfig paths only work at compile time)
@@ -127,6 +133,14 @@ try {
 }
 
 try {
+  const kvCacheModule = require('../../../proprietary/kv-cache/kv-cache.module');
+  KvCacheModule = kvCacheModule.KvCacheModule;
+  console.log('[KvCache] Proprietary module loaded');
+} catch {
+  // Proprietary module not available
+}
+
+try {
   const cacheProposalsModule = require('../../../proprietary/cache-proposals/cache-proposals.module');
   CacheProposalsModule = cacheProposalsModule.CacheProposalsModule;
   console.log('[CacheProposals] Proprietary module loaded');
@@ -135,9 +149,41 @@ try {
 }
 
 try {
+  const actionsModule = require('../../../proprietary/actions/actions.module');
+  ActionsModule = actionsModule.ActionsModule;
+  console.log('[Actions] Proprietary module loaded');
+} catch {
+  // Proprietary module not available
+}
+
+try {
   const memoryProposalsModule = require('../../../proprietary/memory-proposals/memory-proposals.module');
   MemoryProposalsModule = memoryProposalsModule.MemoryProposalsModule;
   console.log('[MemoryProposals] Proprietary module loaded');
+} catch {
+  // Proprietary module not available
+}
+
+try {
+  const cacheSimulatorModule = require('../../../proprietary/cache-simulator/cache-simulator.module');
+  CacheSimulatorModule = cacheSimulatorModule.CacheSimulatorModule;
+  console.log('[CacheSimulator] Proprietary module loaded');
+} catch {
+  // Proprietary module not available
+}
+
+try {
+  const outcomesModule = require('../../../proprietary/outcomes/outcomes.module');
+  OutcomesModule = outcomesModule.OutcomesModule;
+  console.log('[Outcomes] Proprietary module loaded');
+} catch {
+  // Proprietary module not available
+}
+
+try {
+  const scaleRecommendationModule = require('../../../proprietary/scale-recommendation/scale-recommendation.module');
+  ScaleRecommendationModule = scaleRecommendationModule.ScaleRecommendationModule;
+  console.log('[ScaleRecommendation] Proprietary module loaded');
 } catch {
   // Proprietary module not available
 }
@@ -223,6 +269,7 @@ const baseImports = [
   MigrationModule,
   MetricForecastingModule,
   ScalingReadinessModule,
+  SessionExplorerModule,
   InferenceLatencyModule,
   CliModule,
   PosthogProxyModule,
@@ -241,12 +288,17 @@ const proprietaryImports = [
   WebhookProModule,
   InferenceLatencyProModule,
   ScalingReadinessProModule,
+  KvCacheModule,
   CacheProposalsModule,
+  ActionsModule,
   MemoryProposalsModule,
   AiModule,
   AgentModule,
   SelfHostedAgentModule,
   DataRetentionModule,
+  CacheSimulatorModule,
+  OutcomesModule,
+  ScaleRecommendationModule,
 ].filter(Boolean);
 
 @Module({

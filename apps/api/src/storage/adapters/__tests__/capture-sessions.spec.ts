@@ -137,6 +137,107 @@ describe.each([
     expect(await storage.updateCaptureSession(randomUUID(), { status: 'completed' })).toBe(false);
   });
 
+  describe('updateCaptureTrigger from an expected status', () => {
+    const trigger = (status: 'configured' | 'cancelled') => ({
+      id: randomUUID(),
+      connectionId: CONNECTION_ID,
+      metricType: 'connections',
+      anomalyType: 'spike',
+      expiresAt: 1_700_000_100_000,
+      createdAt: 1_700_000_000_000,
+      status,
+    });
+
+    it('applies when the status is one of those expected', async () => {
+      const stored = trigger('configured');
+      await storage.saveCaptureTrigger(stored);
+
+      const updated = await storage.updateCaptureTrigger(stored.id, { status: 'fired' }, [
+        'configured',
+        'queued',
+      ]);
+
+      expect(updated).toBe(true);
+      expect((await storage.getCaptureTrigger(stored.id))?.status).toBe('fired');
+    });
+
+    it('leaves a row in any other status alone', async () => {
+      const stored = trigger('cancelled');
+      await storage.saveCaptureTrigger(stored);
+
+      const updated = await storage.updateCaptureTrigger(stored.id, { status: 'fired' }, [
+        'configured',
+        'queued',
+      ]);
+
+      expect(updated).toBe(false);
+      expect((await storage.getCaptureTrigger(stored.id))?.status).toBe('cancelled');
+    });
+  });
+
+  it('getCaptureChunkStats returns max last_ts and writer-equivalent totals per node', async () => {
+    const session = makeSession({ status: 'running' });
+    await storage.saveCaptureSession(session, CONNECTION_ID);
+    expect(await storage.getCaptureChunkStats(session.id)).toBeNull();
+
+    // A 2-line chunk 'ab\ncd' is 5 bytes; the writer counts (2+1)+(2+1) = 6.
+    const two = { sessionId: session.id, bytes: Buffer.from('ab\ncd'), lineCount: 2 };
+    const one = { sessionId: session.id, bytes: Buffer.from('xyz'), lineCount: 1 };
+    await storage.saveCaptureChunk({ ...two, chunkIndex: 0, firstTs: 1, lastTs: 10, nodeId: 'a' });
+    await storage.saveCaptureChunk({ ...one, chunkIndex: 1, firstTs: 11, lastTs: 30, nodeId: 'a' });
+    await storage.saveCaptureChunk({ ...one, chunkIndex: 2, firstTs: 2, lastTs: 20, nodeId: 'b' });
+
+    expect(await storage.getCaptureChunkStats(session.id)).toEqual({
+      lastTs: 30,
+      byteCount: 6 + 4 + 4,
+      lineCount: 4,
+      byNode: {
+        a: { lastTs: 30, byteCount: 10, lineCount: 3 },
+        b: { lastTs: 20, byteCount: 4, lineCount: 1 },
+      },
+    });
+  });
+
+  it('getCaptureChunkStats counts chunks without a node id in the overall totals only', async () => {
+    const session = makeSession({ status: 'running' });
+    await storage.saveCaptureSession(session, CONNECTION_ID);
+    await storage.saveCaptureChunk({
+      sessionId: session.id,
+      chunkIndex: 0,
+      bytes: Buffer.from('x'),
+      lineCount: 1,
+      firstTs: 1,
+      lastTs: 50,
+    });
+    expect(await storage.getCaptureChunkStats(session.id)).toEqual({
+      lastTs: 50,
+      byteCount: 2,
+      lineCount: 1,
+      byNode: {},
+    });
+  });
+
+  it('updateCaptureSession with ifStatus only writes while the status matches', async () => {
+    const session = makeSession({ status: 'running' });
+    await storage.saveCaptureSession(session, CONNECTION_ID);
+
+    await storage.updateCaptureSession(session.id, { status: 'completed', endedAt: 900 });
+    const applied = await storage.updateCaptureSession(
+      session.id,
+      { status: 'failed', terminationReason: 'api_restart' },
+      { ifStatus: 'running' },
+    );
+
+    expect(applied).toBe(false);
+    expect(await storage.getCaptureSession(session.id)).toMatchObject({
+      status: 'completed',
+      endedAt: 900,
+    });
+    expect(
+      await storage.updateCaptureSession(session.id, { lineCount: 3 }, { ifStatus: 'completed' }),
+    ).toBe(true);
+  });
+
   it('saveCaptureChunk + getCaptureChunks round-trip preserves bytes and order', async () => {
     const session = makeSession();
     await storage.saveCaptureSession(session, CONNECTION_ID);

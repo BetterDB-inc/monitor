@@ -9,26 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Embedding model change detection** — `initialize()` now compares the
-  embedding model recorded in the discovery marker against the model this
-  process embeds with, and refuses to serve a cache built in a different
-  vector space. Controlled by the new `onEmbeddingModelChange` option:
-  `'throw'` (default), `'warn'`, or `'flush'`.
-- **Described embedders** — every `create*Embed()` helper now returns a
-  `DescribedEmbedFn` carrying provider, model, and the options that change
-  the vector space. `describeEmbedder()`, `embedderFingerprint()`, and
-  `getEmbedderDescriptor()` are exported so a hand-rolled `embedFn` can opt
-  in. Detection is inactive for an undescribed embedder, which warns once.
-- **`embedding_model` / `embedding_descriptor`** on the discovery marker,
-  omitted when the embedder is undescribed.
-- Optional `logger` option (default: `console`) for the operational warnings
-  above. Pass `{ warn: () => {} }` to silence them.
-- **Judge cancellation via AbortSignal** — the `judgeFn` input now includes a
-  `signal: AbortSignal`. The cache creates an `AbortController` per judge
-  invocation and aborts it when `timeoutMs` elapses. Forward `signal` to your
-  LLM client (`fetch`, OpenAI/Anthropic SDKs) to cancel the in-flight request on
-  timeout instead of letting it run to completion and consume API quota. A
-  `judgeFn` that ignores `signal` behaves exactly as before.
 - **Per-entry hit analytics** — every entry now tracks `hit_count` and
   `last_accessed_at`, updated on each cache hit by a single-key Lua script
   guarded by `EXISTS`, so a hit never recreates a deleted or expired entry. New
@@ -40,35 +20,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `topEntries` uses `@hit_count:[1 +inf] SORTBY hit_count DESC LIMIT 0 topN`.
   Older indexes fall back to `SCAN` + pipelined `HMGET` (5 fields only),
   stopping at 10,000 entries; `sampled: true` on the result marks a capped
-  sample. New `entry_analytics` capability on the discovery marker.
+  sample. The fallback glob-escapes the cache name in its `SCAN MATCH`
+  pattern (as `flush()` does since 0.14.0), so a cache named `app?` never
+  counts another cache's `appX:entry:*` keys. New `entry_analytics`
+  capability on the discovery marker.
   `EntryAnalyticsOptions`, `EntryAnalyticsResult`, and `EntrySummary`
   exported from the package root.
 - `usageTracking: { enabled?: boolean }` option (default `true`). Set
   `enabled: false` to make cache hits pure reads again: no usage script is
   sent, and the sliding TTL is refreshed with a plain `EXPIRE` only when
-  `defaultTtl` is set (the pre-0.14.0 behaviour). Use it when serving hits from
+  `defaultTtl` is set (the pre-0.15.0 behaviour). Use it when serving hits from
   read replicas (where the script fails with `READONLY`), when scripting is
   blocked, or to avoid per-hit write load. `UsageTrackingOptions` is exported
   from the package root and the `@betterdb/ai` facade.
 
 ### Changed
 
-- **BREAKING (behaviour): changing the embedding model now fails at startup.**
-  An operator who swaps embedding model on upgrade previously got silent
-  corruption — every `check()` scored against vectors from an incomparable
-  space. They now get an `EmbeddingModelChangedError` from `initialize()`
-  naming both models. Set `onEmbeddingModelChange: 'warn'` to restore the old
-  behaviour, or `'flush'` to discard the cache and start clean. Caches
-  written before this release record no model, so upgrading on its own warns
-  once and adopts; it does not throw.
-- The embedding cache is now namespaced by embedder identity
-  (`{name}:embed:{tag}:{hash}`). Existing embedding-cache entries are not
-  read after upgrade and expire on their own TTL; cached *responses* are
-  untouched.
-- `JudgeOptions.timeoutMs` JSDoc updated to describe the abort behavior.
-- Additive, not breaking for judges that ignore `signal`. Code that calls
-  `judgeFn` directly (e.g. custom tests) must now supply `signal`, since the
-  type field is required.
 - Cache hits now send a usage-tracking write even when `defaultTtl` is not
   configured (one pipeline per matched key on cluster). Previously such a hit
   was a pure read. The write is a single-key script sent as `EVALSHA` (retried
@@ -109,10 +76,84 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   count as never-hit and cold on both paths: the `FT.SEARCH` counts are
   complements (`total − hit-at-least-once`, `total − warm`), so a hash missing
   the field is counted exactly as the `SCAN` fallback counts it.
-  See the README section "Upgrading an index created before 0.14.0".
+  See the README section "Upgrading an index created before 0.15.0".
 
   **Warning:** `flush()` deletes every cached entry and embedding — only use
   it if you are fine with a cold cache.
+
+## [0.14.0] - 2026-10-30
+
+### Added
+
+- **Judge cancellation via AbortSignal** — the `judgeFn` input now includes a
+  `signal: AbortSignal`. The cache creates an `AbortController` per judge
+  invocation and aborts it when `timeoutMs` elapses. Forward `signal` to your
+  LLM client (`fetch`, OpenAI/Anthropic SDKs) to cancel the in-flight request on
+  timeout instead of letting it run to completion and consume API quota. A
+  `judgeFn` that ignores `signal` behaves exactly as before.
+
+### Changed
+
+- `JudgeOptions.timeoutMs` JSDoc updated to describe the abort behavior.
+- Additive, not breaking for judges that ignore `signal`. Code that calls
+  `judgeFn` directly (e.g. custom tests) must now supply `signal`, since the
+  type field is required.
+
+### Fixed
+
+- **`flush()` could delete another cache's keys.** The cache name was put into
+  the `SCAN MATCH` pattern unescaped, so a cache named e.g. `app?` also matched
+  and deleted `appX:*` keys, and a name containing `[` could miss its own keys.
+  The name is now glob-escaped in the pattern; key names and the index prefix
+  are unchanged.
+
+## [0.13.0] - 2026-08-31
+
+### Added
+
+- **Embedding model change detection** — `initialize()` now compares the
+  embedding model recorded in the discovery marker against the model this
+  process embeds with, and refuses to serve a cache built in a different
+  vector space. Controlled by the new `onEmbeddingModelChange` option:
+  `'throw'` (default), `'warn'`, or `'flush'`.
+- **Described embedders** — every `create*Embed()` helper now returns a
+  `DescribedEmbedFn` carrying provider, model, and the options that change
+  the vector space. `describeEmbedder()`, `embedderFingerprint()`, and
+  `getEmbedderDescriptor()` are exported so a hand-rolled `embedFn` can opt
+  in. Detection is inactive for an undescribed embedder, which warns once.
+- **`embedding_model` / `embedding_descriptor`** on the discovery marker,
+  omitted when the embedder is undescribed.
+- Optional `logger` option (default: `console`) for the operational warnings
+  above. Pass `{ warn: () => {} }` to silence them.
+
+### Changed
+
+- **BREAKING (behaviour): changing the embedding model now fails at startup.**
+  An operator who swaps embedding model on upgrade previously got silent
+  corruption — every `check()` scored against vectors from an incomparable
+  space. They now get an `EmbeddingModelChangedError` from `initialize()`
+  naming both models. Set `onEmbeddingModelChange: 'warn'` to restore the old
+  behaviour, or `'flush'` to discard the cache and start clean. Caches
+  written before this release record no model, so upgrading on its own warns
+  once and adopts; it does not throw.
+- The embedding cache is now namespaced by embedder identity
+  (`{name}:embed:{tag}:{hash}`). Existing embedding-cache entries are not
+  read after upgrade and expire on their own TTL; cached *responses* are
+  untouched.
+
+### Fixed
+
+- The `embed/google` subpath is now exported, so
+  `@betterdb/semantic-cache/embed/google` imports resolve (#408).
+
+## [0.12.0] - 2026-07-23
+
+### Fixed
+
+- **Telemetry delivery.** Events carry a user agent so they are no longer
+  filtered as bot traffic, and frozen serverless runtimes (AWS Lambda, GCP
+  Cloud Functions, Azure Functions) deliver events without a `waitUntil`.
+  The release build fails if the telemetry key was not injected (#320).
 
 ## [0.11.0] - 2026-07-12
 

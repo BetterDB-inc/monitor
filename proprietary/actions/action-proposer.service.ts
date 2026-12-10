@@ -1,0 +1,200 @@
+import {
+  Inject,
+  Injectable,
+  Logger,
+  type OnModuleDestroy,
+  type OnModuleInit,
+} from '@nestjs/common';
+import { ACTION_PROPOSAL_TTL_MS, type Action } from '@betterdb/shared';
+import type { StoragePort } from '@app/common/interfaces/storage-port.interface';
+import { ConnectionRegistry } from '@app/connections/connection-registry.service';
+import { Feature } from '@proprietary/licenses';
+import type { ActionDraft, ActionKindHandler } from './action-kind';
+import { ACTION_IGNORED_MESSAGE, ActionsService, newAction } from './actions.service';
+import { listAllActions } from './list-all-actions';
+
+export const ACTION_PROPOSE_EVERY_MS = 60_000;
+export const ACTION_REJECTION_MEMORY_MS = 7 * 24 * 60 * 60_000;
+
+export interface LiveConnections {
+  list(): Array<{ id: string; isConnected: boolean }>;
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+@Injectable()
+export class ActionProposerService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(ActionProposerService.name);
+  private timer: NodeJS.Timeout | null = null;
+  private ticking: Promise<void> | null = null;
+
+  constructor(
+    @Inject('STORAGE_CLIENT') private readonly storage: StoragePort,
+    private readonly actions: ActionsService,
+    @Inject(ConnectionRegistry) private readonly connections: LiveConnections,
+  ) {}
+
+  onModuleInit(): void {
+    if (process.env.NODE_ENV === 'test') return;
+    this.timer = setInterval(() => void this.tick(), ACTION_PROPOSE_EVERY_MS);
+    this.timer.unref?.();
+  }
+
+  onModuleDestroy(): void {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+  }
+
+  tick(now: number = Date.now()): Promise<void> {
+    if (this.ticking) return this.ticking;
+    const ticking = this.tickOnce(now)
+      .catch((err: unknown) => this.logger.warn(`Action proposer tick failed: ${errorText(err)}`))
+      .finally(() => {
+        this.ticking = null;
+      });
+    this.ticking = ticking;
+    return ticking;
+  }
+
+  private async tickOnce(now: number): Promise<void> {
+    if (!this.actions.hasFeature(Feature.ANOMALY_DETECTION)) return;
+    const seeds = this.connections
+      .list()
+      .filter((connection) => connection.isConnected)
+      .map((connection) => connection.id)
+      .filter((id) => this.actions.seedOf(id) === id);
+    for (const connectionId of seeds) {
+      for (const handler of this.actions.handlerList()) {
+        try {
+          await this.proposeFor(connectionId, handler, now);
+        } catch (err) {
+          this.logger.warn(
+            `Could not propose ${handler.kind} actions for ${connectionId}: ${errorText(err)}`,
+          );
+        }
+      }
+    }
+  }
+
+  private async proposeFor(connectionId: string, handler: ActionKindHandler, now: number) {
+    const { effective } = await this.actions.effectiveMode(connectionId, handler);
+    const proposed = await this.proposedOf(connectionId, handler);
+    if (effective !== 'observe') {
+      let drafts: ActionDraft[] | null = null;
+      try {
+        drafts = await handler.discover(connectionId);
+      } catch (err) {
+        this.logger.warn(
+          `Could not look for ${handler.kind} problems on ${connectionId}: ${errorText(err)}`,
+        );
+      }
+      if (drafts) {
+        // Nothing found means nothing to hold back, so the history is not read.
+        const rejected =
+          drafts.length > 0 ? await this.recentlyRejected(connectionId, handler, now) : [];
+        for (const draft of drafts) {
+          if (
+            rejected.some((each) =>
+              handler.rejectionCovers
+                ? handler.rejectionCovers(each, draft)
+                : each.findingKey === draft.findingKey || handler.replaces?.(each, draft) === true,
+            )
+          ) {
+            continue;
+          }
+          const candidate = newAction(connectionId, handler.kind, draft, effective, now);
+          if (
+            !proposed.some((old) => old.findingKey === draft.findingKey) &&
+            (await this.alreadyGone(handler, candidate))
+          ) {
+            continue;
+          }
+          for (const old of proposed) {
+            if (old.findingKey === draft.findingKey || !handler.replaces?.(old, draft)) continue;
+            await this.storage.transitionAction(old.id, ['proposed'], {
+              state: 'expired',
+              message: 'A newer proposal for the same problem replaces this one.',
+            });
+          }
+          await this.storage.createActionIfNoneOpen(candidate);
+        }
+        const present = new Set(drafts.map((draft) => draft.findingKey));
+        for (const action of proposed) {
+          if (action.revertOf !== null || present.has(action.findingKey)) continue;
+          const blockers = await handler.validate(action).catch(() => null);
+          if (!blockers?.some((blocker) => blocker.kind === 'stale')) continue;
+          await this.storage.transitionAction(action.id, ['proposed'], {
+            state: 'expired',
+            message: 'The problem is no longer present.',
+          });
+        }
+      }
+    }
+    for (const action of proposed) {
+      if (action.expiresAt > now) continue;
+      await this.storage.transitionAction(action.id, ['proposed'], {
+        state: 'expired',
+        message: 'Nobody decided in time.',
+      });
+    }
+  }
+
+  // discover reads what the detectors last saw; a fresh check keeps a problem that was
+  // just fixed from being proposed again.
+  private async alreadyGone(handler: ActionKindHandler, candidate: Action): Promise<boolean> {
+    const blockers = await handler.validate(candidate).catch(() => null);
+    return blockers?.some((blocker) => blocker.kind === 'stale') === true;
+  }
+
+  private async proposedOf(connectionId: string, handler: ActionKindHandler): Promise<Action[]> {
+    const page = await this.storage.listActions(connectionId, {
+      states: ['proposed'],
+      kinds: [handler.kind],
+      limit: 200,
+    });
+    return page.items;
+  }
+
+  private async recentlyRejected(
+    connectionId: string,
+    handler: ActionKindHandler,
+    now: number,
+  ): Promise<Action[]> {
+    const items = await listAllActions(this.storage, connectionId, {
+      states: ['rejected'],
+      kinds: [handler.kind],
+      createdFrom: now - ACTION_REJECTION_MEMORY_MS - ACTION_PROPOSAL_TTL_MS,
+    });
+    const rejected = items.filter(
+      (action) =>
+        action.message !== ACTION_IGNORED_MESSAGE &&
+        (action.endedAt ?? action.createdAt) >= now - ACTION_REJECTION_MEMORY_MS,
+    );
+    return [...rejected, ...(await this.recentlyReverted(connectionId, handler, now))];
+  }
+
+  // A change that was undone counts as rejected from when its revert ended.
+  private async recentlyReverted(
+    connectionId: string,
+    handler: ActionKindHandler,
+    now: number,
+  ): Promise<Action[]> {
+    const items = await listAllActions(this.storage, connectionId, {
+      states: ['succeeded'],
+      kinds: [handler.kind],
+      createdFrom: now - ACTION_REJECTION_MEMORY_MS - ACTION_PROPOSAL_TTL_MS,
+    });
+    const originals = await Promise.all(
+      items
+        .filter(
+          (action) =>
+            action.revertOf !== null &&
+            (action.endedAt ?? action.createdAt) >= now - ACTION_REJECTION_MEMORY_MS,
+        )
+        .map((revert) => this.storage.getAction(revert.revertOf as string)),
+    );
+    return originals.filter((action): action is Action => action !== null);
+  }
+}

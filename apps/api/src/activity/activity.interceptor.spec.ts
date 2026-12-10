@@ -4,9 +4,12 @@ import {
   Controller,
   Delete,
   ExecutionContext,
+  ForbiddenException,
   Get,
+  NotFoundException,
   HttpCode,
   Injectable,
+  Param,
   Post,
   Req,
   Res,
@@ -18,6 +21,7 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { Actor } from '@betterdb/shared';
 import type { RequestWithActor } from '../auth/guards/actor.guard';
 import { AllowMembers } from '../auth/guards/roles.decorator';
+import { markActivityRecorded } from './activity-actions';
 import { ActivityInterceptor } from './activity.interceptor';
 import { ActivityService } from './activity.service';
 
@@ -74,6 +78,45 @@ class ConnectionsStubController {
   }
 }
 
+@Controller('anomaly')
+class AnomalyStubController {
+  @Post('hot-shards/:shardId/rebalance')
+  run(@Param('shardId') shardId: string): { sourceShardId: string } {
+    if (shardId === 'blocked') throw new ForbiddenException({ blockedBy: 'flag_off' });
+    return { sourceShardId: shardId };
+  }
+
+  @Post('slot-rebalance/cancel')
+  @HttpCode(200)
+  cancel(): { state: string } {
+    return { state: 'running' };
+  }
+
+  @Post('placement/actions/:id/approve')
+  @HttpCode(200)
+  approve(@Param('id') id: string, @Req() req: FastifyRequest): { id: string } {
+    if (id === 'missing') throw new NotFoundException();
+    markActivityRecorded(req);
+    return { id };
+  }
+
+  @Post('placement/pause')
+  @HttpCode(200)
+  pause(): { connectionId: string } {
+    return { connectionId: 'seed' };
+  }
+}
+
+@Controller('mcp')
+class McpStubController {
+  @Post('instance/:id/placement/actions/:actionId/reject')
+  @HttpCode(200)
+  reject(@Req() req: FastifyRequest): { id: string } {
+    markActivityRecorded(req);
+    throw new ConflictException({ reason: 'not_proposed' });
+  }
+}
+
 @Controller('auth')
 class AuthStubController {
   @Post('sign-in/email')
@@ -89,7 +132,12 @@ describe('ActivityInterceptor', () => {
   beforeAll(async () => {
     record = jest.fn().mockResolvedValue(undefined);
     const moduleRef = await Test.createTestingModule({
-      controllers: [ConnectionsStubController, AuthStubController],
+      controllers: [
+        ConnectionsStubController,
+        AnomalyStubController,
+        AuthStubController,
+        McpStubController,
+      ],
       providers: [
         { provide: ActivityService, useValue: { record } },
         { provide: APP_GUARD, useClass: HeaderActorGuard },
@@ -171,6 +219,51 @@ describe('ActivityInterceptor', () => {
     );
   });
 
+  it('records a slot rebalance run and cancel against the source shard', async () => {
+    await app.inject({
+      method: 'POST',
+      url: '/api/anomaly/hot-shards/a0000000/rebalance',
+      headers: { 'x-test-actor': 'admin', 'x-connection-id': 'conn-9' },
+      payload: { moves: [] },
+    });
+    await app.inject({
+      method: 'POST',
+      url: '/api/anomaly/slot-rebalance/cancel',
+      headers: { 'x-test-actor': 'admin', 'x-connection-id': 'conn-9' },
+      payload: { sourceShardId: 'a0000000' },
+    });
+    await settle();
+    expect(record.mock.calls.map(([entry]) => entry)).toEqual([
+      expect.objectContaining({
+        action: 'slot_rebalance.run',
+        statusCode: 201,
+        connectionId: 'conn-9',
+        targetType: 'shard',
+        targetId: 'a0000000',
+      }),
+      expect.objectContaining({
+        action: 'slot_rebalance.cancel',
+        statusCode: 200,
+        targetType: 'shard',
+        targetId: 'a0000000',
+      }),
+    ]);
+  });
+
+  it('records a 403 that the route itself answers', async () => {
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/anomaly/hot-shards/blocked/rebalance',
+      headers: { 'x-test-actor': 'admin' },
+      payload: { moves: [] },
+    });
+    expect(response.statusCode).toBe(403);
+    await settle();
+    expect(record).toHaveBeenCalledWith(
+      expect.objectContaining({ action: 'slot_rebalance.run', statusCode: 403, targetId: 'blocked' }),
+    );
+  });
+
   it('reads the status from the reply when the handler sent it directly', async () => {
     await app.inject({
       method: 'POST',
@@ -182,6 +275,52 @@ describe('ActivityInterceptor', () => {
     expect(record).toHaveBeenCalledWith(
       expect.objectContaining({ action: 'POST /connections/raw', statusCode: 202 }),
     );
+  });
+
+  it('leaves a request whose row the service wrote, whatever its outcome', async () => {
+    const approved = await app.inject({
+      method: 'POST',
+      url: '/api/anomaly/placement/actions/p1/approve',
+      headers: { 'x-test-actor': 'admin' },
+      payload: {},
+    });
+    const rejected = await app.inject({
+      method: 'POST',
+      url: '/api/mcp/instance/seed/placement/actions/p1/reject',
+      headers: { 'x-test-actor': 'admin' },
+      payload: {},
+    });
+    expect([approved.statusCode, rejected.statusCode]).toEqual([200, 409]);
+    await settle();
+    expect(record).not.toHaveBeenCalled();
+  });
+
+  it('records a placement request the service did not record', async () => {
+    const missing = await app.inject({
+      method: 'POST',
+      url: '/api/anomaly/placement/actions/missing/approve',
+      headers: { 'x-test-actor': 'admin' },
+      payload: {},
+    });
+    const paused = await app.inject({
+      method: 'POST',
+      url: '/api/anomaly/placement/pause',
+      headers: { 'x-test-actor': 'admin' },
+      payload: {},
+    });
+    expect([missing.statusCode, paused.statusCode]).toEqual([404, 200]);
+    await settle();
+    expect(
+      record.mock.calls.map(([input]) => [
+        input.action,
+        input.statusCode,
+        input.targetType,
+        input.targetId,
+      ]),
+    ).toEqual([
+      ['placement.action.approve', 404, 'placement_action', 'missing'],
+      ['placement.paused', 200, 'connection', 'seed'],
+    ]);
   });
 
   it('skips reads, anonymous requests and public paths', async () => {

@@ -8,9 +8,17 @@ import {
 import { SettingsService } from '../settings/settings.service';
 import { SlowLogPatternAnalysis } from '../common/types/metrics.types';
 import { analyzeSlowLogPatterns } from '../metrics/slowlog-analyzer';
-import { MultiConnectionPoller, ConnectionContext } from '../common/services/multi-connection-poller';
+import {
+  MultiConnectionPoller,
+  ConnectionContext,
+  describeLogSource,
+  LogSourceTracker,
+} from '../common/services/multi-connection-poller';
 import { ConnectionRegistry } from '../connections/connection-registry.service';
+import { isBetterDbClientName } from '../common/utils/own-clients';
+import { csvList } from '../common/utils/csv-list';
 import { RuntimeCapabilityTracker } from '../connections/runtime-capability-tracker.service';
+import { LogGapTracker, SLOWLOG_CAPTURE } from '../common/services/log-gap-tracker';
 
 @Injectable()
 export class SlowLogAnalyticsService extends MultiConnectionPoller implements OnModuleInit {
@@ -18,6 +26,24 @@ export class SlowLogAnalyticsService extends MultiConnectionPoller implements On
 
   // Per-connection state tracking
   private lastSeenIds = new Map<string, number | null>();
+  // New slowlog entries that anomaly detection should count. Own clients and
+  // the configured prefixes/commands are stored, but they do not move this.
+  // Entries logged but never read are estimated from the gap tracker's count.
+  // Absent means this connection has not completed a poll yet. It keeps
+  // running when the log source moves, so the difference of two readings is
+  // never taken across two sources.
+  private externalEntryCounts = new Map<string, number>();
+  // Connections whose log source moved. Their next completed poll adds
+  // nothing: what it reads may have been logged before the move.
+  private readonly baselineDue = new Set<string>();
+  private readonly ignoreOwnClients: boolean;
+  private readonly ignoreClientPrefixes: readonly string[];
+  private readonly ignoreCommands: ReadonlySet<string>;
+  // Server process each connection's lastSeenId belongs to. Slowlog IDs are per
+  // process, so when a connection lands on another one the tracker restarts
+  // from that process's own last stored ID.
+  private readonly logSources: LogSourceTracker;
+  private readonly gaps = new LogGapTracker();
 
   // Per-connection cache for Prometheus metrics
   private cachedEntries = new Map<string, SlowLogEntry[]>();
@@ -34,6 +60,13 @@ export class SlowLogAnalyticsService extends MultiConnectionPoller implements On
     private readonly runtimeCapabilityTracker: RuntimeCapabilityTracker,
   ) {
     super(connectionRegistry);
+    this.logSources = new LogSourceTracker((id) => this.storage.hasRunIdLogEntries(id));
+    // Read once. A per-workspace setting can come later if someone asks for it.
+    this.ignoreOwnClients = (process.env.ANOMALY_SLOWLOG_IGNORE_OWN_CLIENTS ?? 'true') !== 'false';
+    this.ignoreClientPrefixes = csvList(process.env.ANOMALY_SLOWLOG_IGNORE_CLIENT_PREFIXES);
+    this.ignoreCommands = new Set(
+      csvList(process.env.ANOMALY_SLOWLOG_IGNORE_COMMANDS).map((command) => command.toLowerCase()),
+    );
   }
 
   protected getIntervalMs(): number {
@@ -51,15 +84,39 @@ export class SlowLogAnalyticsService extends MultiConnectionPoller implements On
     }
 
     try {
+      const read = await this.logSources.read(ctx);
+      if (!read) {
+        this.logger.debug(`Slow log source for ${ctx.connectionName} is unknown; skipping this poll`);
+        return;
+      }
+      const { source } = read;
+      const moved = this.logSources.track(ctx.connectionId, read);
+      if (moved.changed) {
+        if (moved.previous !== undefined) {
+          this.logger.log(
+            `Slow log source for ${ctx.connectionName} moved from ${moved.previous} to ${describeLogSource(source)}`,
+          );
+          this.baselineDue.add(ctx.connectionId);
+        }
+        this.lastSeenIds.delete(ctx.connectionId);
+        this.gaps.sourceChanged(ctx.connectionId);
+      }
+
       // Initialize lastSeenId from storage if not already set
       if (!this.lastSeenIds.has(ctx.connectionId)) {
-        const lastId = await this.storage.getLatestSlowLogId(ctx.connectionId);
+        const lastId = await this.storage.getLatestSlowLogId(ctx.connectionId, source);
         this.lastSeenIds.set(ctx.connectionId, lastId);
         this.logger.debug(`Initialized lastSeenId for ${ctx.connectionName}: ${lastId}`);
       }
 
       // Fetch slow log from Valkey/Redis (up to 128 entries)
       const entries = await ctx.client.getSlowLog(128);
+      // A reconnect during the awaits above moves the socket to another
+      // process; its entries must not be stored under this source.
+      if (!(await this.logSources.unchanged(ctx, read))) {
+        this.logger.debug(`Slow log source for ${ctx.connectionName} changed during the read; skipping this poll`);
+        return;
+      }
       const now = Date.now();
       const lastSeenId = this.lastSeenIds.get(ctx.connectionId) ?? null;
 
@@ -68,24 +125,26 @@ export class SlowLogAnalyticsService extends MultiConnectionPoller implements On
       this.cachedAnalysis.set(ctx.connectionId, analyzeSlowLogPatterns(entries));
       this.lastCacheUpdate.set(ctx.connectionId, now);
 
-      // Detect ID wraparound (e.g., after SLOWLOG RESET)
-      if (entries.length > 0 && lastSeenId !== null) {
+      if (this.gaps.idsRestarted(ctx.connectionId, SLOWLOG_CAPTURE, entries, lastSeenId)) {
         const maxIdInBatch = Math.max(...entries.map(e => e.id));
-        if (maxIdInBatch < lastSeenId) {
-          this.logger.warn(
-            `Slowlog ID wraparound detected for ${ctx.connectionName} (lastSeenId: ${lastSeenId}, maxIdInBatch: ${maxIdInBatch}). Resetting tracker.`
-          );
-          this.lastSeenIds.set(ctx.connectionId, null);
-        }
+        this.logger.warn(
+          `Slowlog ID wraparound detected for ${ctx.connectionName} (lastSeenId: ${lastSeenId}, maxIdInBatch: ${maxIdInBatch}). Resetting tracker.`
+        );
+        this.lastSeenIds.set(ctx.connectionId, null);
       }
 
       // Filter out entries we've already seen
-      const currentLastSeenId = this.lastSeenIds.get(ctx.connectionId);
+      const currentLastSeenId = this.lastSeenIds.get(ctx.connectionId) ?? null;
       const newEntries = currentLastSeenId !== null
-        ? entries.filter(e => e.id > currentLastSeenId!)
+        ? entries.filter(e => e.id > currentLastSeenId)
         : entries;
 
       if (newEntries.length === 0) {
+        this.gaps.completePoll(ctx.connectionId, SLOWLOG_CAPTURE, entries, currentLastSeenId);
+        if (!this.externalEntryCounts.has(ctx.connectionId)) {
+          this.externalEntryCounts.set(ctx.connectionId, 0);
+        }
+        this.baselineDue.delete(ctx.connectionId);
         this.logger.debug(`No new slow log entries to save for ${ctx.connectionName}`);
         return;
       }
@@ -99,12 +158,19 @@ export class SlowLogAnalyticsService extends MultiConnectionPoller implements On
         clientAddress: e.clientAddress || '',
         clientName: e.clientName || '',
         capturedAt: now,
-        sourceHost: ctx.host,
-        sourcePort: ctx.port,
+        sourceHost: source.host,
+        sourcePort: source.port,
+        sourceRunId: source.runId,
         connectionId: ctx.connectionId,
       }));
 
       const saved = await this.storage.saveSlowLogEntries(storedEntries, ctx.connectionId);
+      const missed = this.gaps.completePoll(ctx.connectionId, SLOWLOG_CAPTURE, entries, currentLastSeenId);
+      if (missed > 0) {
+        this.logger.warn(
+          `Slow log of ${ctx.connectionName}: ${missed} entries after id ${currentLastSeenId} were never read (dropped by the server, or more than 128 logged between two polls)`
+        );
+      }
 
       // Update lastSeenId to the highest ID we've seen
       const maxId = Math.max(...newEntries.map(e => e.id));
@@ -112,6 +178,21 @@ export class SlowLogAnalyticsService extends MultiConnectionPoller implements On
       if (storedLastSeenId === null || storedLastSeenId === undefined || maxId > storedLastSeenId) {
         this.lastSeenIds.set(ctx.connectionId, maxId);
       }
+
+      // The entries that were never read have no known client. They are
+      // assumed to have the same mix as the ones read: a burst is then not
+      // capped at the fetch size, and a burst of ignored entries still adds
+      // nothing.
+      const externalRead = newEntries.filter((entry) => !this.isIgnoredSlowlogEntry(entry)).length;
+      const externalMissed = Math.round((missed * externalRead) / newEntries.length);
+      // Published only after the save: a failed first poll, or a failed first
+      // poll after a move, must still be that poll when it is retried.
+      const baseline = this.baselineDue.delete(ctx.connectionId);
+      const previous = this.externalEntryCounts.get(ctx.connectionId) ?? 0;
+      this.externalEntryCounts.set(
+        ctx.connectionId,
+        baseline ? previous : previous + externalRead + externalMissed,
+      );
 
       this.logger.debug(`Saved ${saved} new slow log entries for ${ctx.connectionName} (lastSeenId: ${this.lastSeenIds.get(ctx.connectionId)})`);
     } catch (error) {
@@ -126,6 +207,10 @@ export class SlowLogAnalyticsService extends MultiConnectionPoller implements On
 
   protected onConnectionRemoved(connectionId: string): void {
     this.lastSeenIds.delete(connectionId);
+    this.externalEntryCounts.delete(connectionId);
+    this.baselineDue.delete(connectionId);
+    this.logSources.forget(connectionId);
+    this.gaps.forget(connectionId);
     this.cachedEntries.delete(connectionId);
     this.cachedAnalysis.delete(connectionId);
     this.lastCacheUpdate.delete(connectionId);
@@ -190,6 +275,10 @@ export class SlowLogAnalyticsService extends MultiConnectionPoller implements On
     return client.getSlowLogLength();
   }
 
+  getLostEntries(connectionId: string): ReadonlyMap<string, number> {
+    return this.gaps.lostEntries(connectionId);
+  }
+
   getLastSeenId(connectionId?: string): number | null {
     if (connectionId) {
       return this.lastSeenIds.get(connectionId) ?? null;
@@ -200,5 +289,31 @@ export class SlowLogAnalyticsService extends MultiConnectionPoller implements On
       return this.lastSeenIds.get(defaultId) ?? null;
     }
     return null;
+  }
+
+  /**
+   * Cumulative count of new slowlog entries that anomaly detection counts.
+   * Null until the first completed poll for this connection. It does not
+   * restart when the log source moves.
+   */
+  getExternalEntryCount(connectionId?: string): number | null {
+    const id = connectionId || this.connectionRegistry.getDefaultId();
+    if (!id || !this.externalEntryCounts.has(id)) return null;
+    return this.externalEntryCounts.get(id) ?? null;
+  }
+
+  private isIgnoredSlowlogEntry(entry: SlowLogEntry): boolean {
+    const name = entry.clientName ?? '';
+    if (this.ignoreOwnClients && isBetterDbClientName(name)) return true;
+    if (name && this.ignoreClientPrefixes.some((prefix) => name.startsWith(prefix))) return true;
+    if (this.ignoreCommands.size === 0) return false;
+    // `get` matches GET with any arguments; `cluster|slot-stats` matches only
+    // that subcommand.
+    const [cmd, sub] = (entry.command ?? []).slice(0, 2).map((part) => part.toLowerCase());
+    if (!cmd) return false;
+    return (
+      this.ignoreCommands.has(cmd) ||
+      (sub !== undefined && this.ignoreCommands.has(`${cmd}|${sub}`))
+    );
   }
 }
