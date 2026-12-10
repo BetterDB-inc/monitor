@@ -229,6 +229,11 @@ export interface StoredAnomalyEvent {
   eventSequence?: number;
   kind?: AnomalyKind;
   retryTrigger?: string;
+  fleetEpisodeId?: string;
+  clusterWide?: boolean;
+  affectedConnections?: number;
+  scopeConnections?: number;
+  fleetJoinedLate?: boolean;
   resolved: boolean;
   resolvedAt?: number;
   durationMs?: number;
@@ -324,6 +329,8 @@ export interface AnomalyQueryOptions {
   nodeAddr?: string | null;
   commands?: string[];
   dedupeKeys?: string[];
+  excludeFleetMembers?: boolean;
+  fleetEpisodeId?: string;
   /** Insert time, epoch ms. A row saved later still matches an older timestamp. */
   savedAfter?: number;
 }

@@ -87,6 +87,8 @@ export class AnomalyController {
     @Query('startTime') startTime?: string,
     @Query('endTime') endTime?: string,
     @Query('activeOnly') activeOnly?: string,
+    @Query('includeFleetMembers') includeFleetMembers?: string,
+    @Query('fleetEpisodeId') fleetEpisodeId?: string,
   ): Promise<AnomalyEvent[]> {
     const parsedLimit = limit ? parseInt(limit, 10) : 100;
     const { parsedStartTime, parsedEndTime } = parseTimeRange(startTime, endTime);
@@ -110,7 +112,15 @@ export class AnomalyController {
       parsedLimit,
       connectionId,
       wantActiveOnly,
+      { includeMembers: includeFleetMembers === 'true', episodeId: fleetEpisodeId || undefined },
     );
+  }
+
+  @Get('fleet-episodes/:episodeId/members')
+  @UseGuards(LicenseGuard)
+  @RequiresFeature(Feature.ANOMALY_DETECTION)
+  getFleetEpisodeMembers(@Param('episodeId') episodeId: string): Promise<AnomalyEvent[]> {
+    return this.anomalyService.getFleetEpisodeMembers(episodeId);
   }
 
   @Get('groups')
