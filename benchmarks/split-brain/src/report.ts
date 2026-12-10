@@ -284,12 +284,21 @@ function firstEventTable(results: Results, scenarios: string[]): string {
       const total = (pick: (cell: Cell) => number) => cells.reduce((sum, cell) => sum + pick(cell), 0);
       const raised = total((cell) => cell.raised);
       const replays = total((cell) => cell.replays);
-      const kinds = new Map<string, number>();
-      for (const cell of cells) {
-        for (const [kind, count] of Object.entries(cell.kinds)) kinds.set(kind, (kinds.get(kind) ?? 0) + count);
-      }
       const blamed = total((cell) => cell.blame.faulted + cell.blame.healthy + cell.blame.mixed);
       const share = (count: number, of: number) => (of === 0 ? '–' : percent(count / of));
+      const tally = (pick: (cell: Cell) => Record<string, number> | undefined) => {
+        const counts = new Map<string, number>();
+        for (const cell of cells) {
+          for (const [name, count] of Object.entries(pick(cell) ?? {})) counts.set(name, (counts.get(name) ?? 0) + count);
+        }
+        return (
+          [...counts.entries()]
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 3)
+            .map(([name, count]) => `${name.replace(/_/g, ' ')} ${share(count, raised)}`)
+            .join(', ') || '–'
+        );
+      };
       rows.push([
         scenario,
         STRATEGY_LABELS[strategy],
@@ -297,16 +306,22 @@ function firstEventTable(results: Results, scenarios: string[]): string {
         share(total((cell) => cell.critical), raised),
         share(total((cell) => cell.late), replays),
         share(total((cell) => cell.blame.faulted), blamed),
-        [...kinds.entries()]
-          .sort((a, b) => b[1] - a[1])
-          .slice(0, 3)
-          .map(([kind, count]) => `${kind.replace(/_/g, ' ')} ${share(count, raised)}`)
-          .join(', ') || '–',
+        tally((cell) => cell.types),
+        tally((cell) => cell.kinds),
       ]);
     }
   }
   return table(
-    ['scenario', 'coverage', 'raised', 'critical (of raised)', 'only after the window', 'dissenters all on the faulted side', 'what the first event disputes'],
+    [
+      'scenario',
+      'coverage',
+      'raised',
+      'critical (of raised)',
+      'only after the window',
+      'dissenters all on the faulted side',
+      'first event type',
+      'what the first event disputes',
+    ],
     rows,
   );
 }
@@ -575,7 +590,7 @@ export function buildReport(input: {
     'Views and events side by side. A view difference means the views of two answering nodes differed at some sampled second (flags, primary, config epoch or slots, read once a second without the detector). "At any setting" covers every coverage, every N and, for the clean join, every join variant. Controls cut no link, so they are replayed with the monitor outside only. An event in a trial with identical views did not come from a disagreement the one-second samples could see.',
     controlViewsTable(results, controls),
     '## 7. What the first event says',
-    'N = 3. "Only after the window" counts replays whose first event came after the fault was healed.',
+    'N = 3. "Only after the window" counts replays whose first event came after the fault was healed. "First event type" says which event fired first: a cluster view divergence (`topology_divergence`) or a partly joined node (`partial_membership`). Either one counts as raised.',
     firstEventTable(results, [...faults, ...controls]),
     '## 8. Faults: time from the heal until the events close',
     'zone 1. Replays that raised an event inside the fault window. The time runs from the heal to the moment the events raised in the window are closed, together with any event raised while one of them was still open, because the cluster can regroup a dispute into a new event while it heals. An event that replaced an earlier one with a higher severity counts as the same event. Events raised before the window, or after those events closed, are not counted. Replays whose events all closed before the heal are counted in their own column and are not in the times.',
@@ -585,7 +600,7 @@ export function buildReport(input: {
       `${SILENT_TICKS} or more samples in a row, which the product reports as a connection problem, not as a split.`,
     seedOnlyTable(results),
     '## 10. Joining nodes: what is counted',
-    '"as-shipped" counts every kind of disagreement with a 60 s wait on membership. "membership-only-90s" counts only membership disagreements after 90 s. "without-membership" ignores membership disagreements. Each cell is the raise rate and the time to the first event.',
+    '"as-shipped" is the pinned product: a membership gap explained by a partly joined node raises `partial_membership` after 90 s, and any other membership gap counts toward `topology_divergence` after 60 s. "membership-only-90s" counts only membership disagreements, with a 90 s wait for both events. "without-membership" ignores membership disagreements, so neither event comes from one. Each cell is the raise rate, whichever event fired, and the time to the first event.',
     variantTable(results),
     '## 11. Cost per round',
     'N = 3. A round runs every 5 s. The seed node\'s own view is already read by the normal poll and is not counted as an extra read.',

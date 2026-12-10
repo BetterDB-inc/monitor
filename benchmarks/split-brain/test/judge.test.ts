@@ -1,18 +1,22 @@
 import assert from 'node:assert/strict';
 import { beforeEach, describe, test } from 'node:test';
-import { Judge, type JudgedRound, type RaisedEvent, parseSlotMigrationJobs } from '../src/judge';
+import { Judge, type JudgeOptions, type JudgedRound, type RaisedEvent, parseSlotMigrationJobs } from '../src/judge';
 import { type ClusterNode, MetricsParser, TopologyDivergenceMonitor } from '../src/product';
 
-const PRIMARIES: Record<string, { host: string; epoch: number; slots: string }> = {
+const MEMBERS: Record<string, { host: string; epoch: number; slots: string }> = {
   a: { host: '10.0.0.1', epoch: 1, slots: '0-5460' },
   b: { host: '10.0.0.2', epoch: 2, slots: '5461-10922' },
   c: { host: '10.0.0.3', epoch: 3, slots: '10923-16383' },
+  n: { host: '10.0.0.7', epoch: 0, slots: '' },
 };
+const PRIMARIES = ['a', 'b', 'c'];
+const EVERYONE = [...PRIMARIES, 'n'];
 type LinePatch = { flags?: string; epoch?: number; slots?: string };
 
-function rawView(myself: string, patch: Record<string, LinePatch> = {}): string {
-  return Object.entries(PRIMARIES)
-    .map(([id, node]) => {
+function rawView(myself: string, patch: Record<string, LinePatch> = {}, known: string[] = PRIMARIES): string {
+  return known
+    .map((id) => {
+      const node = MEMBERS[id];
       const flags = `${id === myself ? 'myself,' : ''}${patch[id]?.flags ?? 'master'}`;
       const epoch = patch[id]?.epoch ?? node.epoch;
       const slots = patch[id]?.slots ?? node.slots;
@@ -23,7 +27,8 @@ function rawView(myself: string, patch: Record<string, LinePatch> = {}): string 
 
 class Rig {
   now = 1_000_000;
-  views: Record<string, Record<string, LinePatch>> = { a: {}, b: {}, c: {} };
+  views: Record<string, Record<string, LinePatch>> = { a: {}, b: {}, c: {}, n: {} };
+  knows: Record<string, string[]> = { a: PRIMARIES, b: PRIMARIES, c: PRIMARIES, n: EVERYONE };
   migrations: Record<string, unknown> = {};
   silent = new Set<string>();
   reads: string[] = [];
@@ -31,12 +36,13 @@ class Rig {
   open: string[] = [];
   last: JudgedRound | null = null;
   status = '';
-  readonly options = { minRounds: 3, nodeTimeoutMs: 15_000, membershipMinAgeMs: 60_000 };
+  readonly options: JudgeOptions = { minRounds: 3, nodeTimeoutMs: 15_000, membershipMinAgeMs: 60_000 };
+  randomNodes = 3;
   private readonly monitor = new TopologyDivergenceMonitor();
   private readonly judge = new Judge(this.monitor, this.options);
 
   private view(id: string): ClusterNode[] {
-    return MetricsParser.parseClusterNodes(rawView(id, this.views[id]));
+    return MetricsParser.parseClusterNodes(rawView(id, this.views[id], this.knows[id]));
   }
 
   async poll(): Promise<void> {
@@ -47,7 +53,7 @@ class Rig {
       at: this.now,
       intervalMs: 5_000,
       nodesPerZone: 1,
-      randomNodes: 3,
+      randomNodes: this.randomNodes,
       canRead: true,
       readView: async (node) => {
         this.reads.push(node.id);
@@ -111,6 +117,7 @@ describe('restated service glue against the service spec cases', () => {
     assert.equal(rig.events.length, 1);
     assert.equal(rig.events[0].severity, 'warning');
     assert.equal(rig.events[0].signature, 'topology_divergence:b');
+    assert.equal(rig.events[0].type, 'topology_divergence');
     assert.deepEqual(rig.events[0].kinds, ['config_epoch']);
     await rig.rounds(4);
     assert.equal(rig.events.length, 1);
@@ -204,5 +211,73 @@ describe('restated service glue against the service spec cases', () => {
     await rig.rounds(3);
     assert.equal(rig.events.length, 0);
     assert.equal(rig.status, 'insufficient_views');
+  });
+
+  describe('a node only part of the cluster knows', () => {
+    beforeEach(() => {
+      rig.randomNodes = 4;
+      rig.knows.a = EVERYONE;
+    });
+
+    const partial = () => rig.events.filter((event) => event.type === 'partial_membership');
+
+    test('raises one partial membership warning once the node has stayed half known for 90 seconds', async () => {
+      await rig.rounds(18);
+      assert.equal(rig.events.length, 0);
+      await rig.rounds(1);
+      assert.equal(rig.events.length, 1);
+      assert.deepEqual(
+        {
+          type: rig.events[0].type,
+          signature: rig.events[0].signature,
+          severity: rig.events[0].severity,
+          kinds: rig.events[0].kinds,
+          dissent: rig.events[0].dissent,
+        },
+        {
+          type: 'partial_membership',
+          signature: 'partial_membership:n',
+          severity: 'warning',
+          kinds: ['membership'],
+          dissent: ['n'],
+        },
+      );
+      await rig.rounds(4);
+      assert.equal(rig.events.length, 1);
+    });
+
+    test('keeps the node out of the cluster view divergence event', async () => {
+      await rig.rounds(25);
+      assert.deepEqual(
+        rig.events.map((event) => event.type),
+        ['partial_membership'],
+      );
+      assert.deepEqual(rig.open, ['partial_membership:n']);
+    });
+
+    test('raises nothing for a node that is known everywhere before the threshold', async () => {
+      await rig.rounds(10);
+      rig.knows.b = EVERYONE;
+      rig.knows.c = EVERYONE;
+      await rig.rounds(20);
+      assert.equal(rig.events.length, 0);
+    });
+
+    test('closes the event after every view has known the node for the configured rounds', async () => {
+      await rig.rounds(19);
+      rig.knows.b = EVERYONE;
+      rig.knows.c = EVERYONE;
+      await rig.rounds(2);
+      assert.deepEqual(rig.open, ['partial_membership:n']);
+      await rig.rounds(1);
+      assert.deepEqual(rig.open, []);
+      assert.equal(partial().length, 1);
+    });
+
+    test('counts the node after a shorter wait when asked to', async () => {
+      rig.options.partialMinAgeMs = 30_000;
+      await rig.rounds(7);
+      assert.equal(partial().length, 1);
+    });
   });
 });

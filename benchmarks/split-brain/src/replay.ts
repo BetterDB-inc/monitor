@@ -1,5 +1,5 @@
 import { TICK_MS, hashSeed, mulberry32 } from './config';
-import { Judge, type MigrationReader, parseSlotMigrationJobs } from './judge';
+import { type EventType, Judge, type JudgedMonitor, type MigrationReader, parseSlotMigrationJobs } from './judge';
 import {
   type ClusterNode,
   type DivergenceKind,
@@ -64,6 +64,7 @@ export interface ReplayParams {
 
 export interface ReplayEvent {
   t: number;
+  type: EventType;
   signature: string;
   severity: string;
   kinds: DivergenceKind[];
@@ -165,10 +166,14 @@ async function replayOnce(
     mulberry32(hashSeed(trace.meta.trial, strategy.name, vantage, seed, params.phase, params.draw)),
   );
   let restarted = false;
-  const restartable = {
-    restart: (clusterKey: string, key: string) => {
+  const restartable: JudgedMonitor = {
+    restart: (clusterKey, key) => {
       restarted = true;
       monitor.restart(clusterKey, key);
+    },
+    recount: (round, keys) => {
+      restarted = true;
+      monitor.recount(round, keys);
     },
   };
   const judges = settings.map(
@@ -236,6 +241,7 @@ async function replayOnce(
         t,
         judged.raised.map((event) => ({
           t,
+          type: event.type,
           signature: event.signature,
           severity: event.severity,
           kinds: event.kinds,

@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 export type { ClusterNode } from '../../../apps/api/src/common/types/metrics.types';
@@ -27,6 +27,17 @@ export {
   TopologyDivergenceMonitor,
 } from '../../../proprietary/anomaly-detection/topology-divergence-monitor';
 export {
+  type MembershipSide,
+  type PartialMembership,
+  PARTIAL_MEMBERSHIP_MIN_AGE_MS,
+  inheritedPartialMemberships,
+  membershipSides,
+  partialMembershipNodeId,
+  partiallyKnownNodes,
+  renamedPartialMemberships,
+  unclaimedByPartialMembership,
+} from '../../../proprietary/anomaly-detection/partial-membership';
+export {
   divergenceSeverity,
   outranksSeverity,
 } from '../../../proprietary/anomaly-detection/topology-divergence-report';
@@ -39,6 +50,8 @@ export const PINNED_FILES = [
   'proprietary/anomaly-detection/topology-divergence-monitor.ts',
   'proprietary/anomaly-detection/topology-observers.ts',
   'proprietary/anomaly-detection/topology-divergence-report.ts',
+  'proprietary/anomaly-detection/partial-membership.ts',
+  'proprietary/anomaly-detection/topology-targets.ts',
   'proprietary/anomaly-detection/duplicate-primary-detector.ts',
   'proprietary/anomaly-detection/types.ts',
   'proprietary/anomaly-detection/anomaly.service.ts',
@@ -60,7 +73,9 @@ export interface ProductStamp {
 }
 
 export function pinStamp(pin: ProductPin): ProductStamp {
-  const listed = PINNED_FILES.map((file) => `${file} ${pin.files[file]}`).join('\n');
+  const listed = Object.entries(pin.files)
+    .map(([file, hash]) => `${file} ${hash}`)
+    .join('\n');
   return { commit: pin.commit, files: createHash('sha256').update(listed).digest('hex').slice(0, 16) };
 }
 
@@ -84,8 +99,23 @@ export function writePin(commit: string): ProductPin {
   return pin;
 }
 
+export const RESULTS_PIN_FILE = 'product-pin.json';
+
+function readPin(file: string): ProductPin {
+  return JSON.parse(readFileSync(file, 'utf8')) as ProductPin;
+}
+
+export function writeResultsPin(outDir: string, pin: ProductPin): void {
+  writeFileSync(join(outDir, RESULTS_PIN_FILE), `${JSON.stringify(pin, null, 2)}\n`);
+}
+
+export function resultsPin(resultsDir: string): ProductPin {
+  const file = join(resultsDir, RESULTS_PIN_FILE);
+  return existsSync(file) ? readPin(file) : assertPinned();
+}
+
 export function assertPinned(): ProductPin {
-  const pin = JSON.parse(readFileSync(pinFile, 'utf8')) as ProductPin;
+  const pin = readPin(pinFile);
   const now = currentHashes();
   const changed = PINNED_FILES.filter((file) => pin.files[file] !== now[file]);
   if (changed.length > 0) {
