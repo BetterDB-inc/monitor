@@ -57,6 +57,7 @@ export interface DivergenceRound {
   views: number;
   members?: ReadonlyMap<string, ReadonlySet<string>>;
   failing?: ReadonlySet<string>;
+  roleAgreed?: ReadonlySet<string>;
 }
 
 export interface ConfirmationRule {
@@ -454,6 +455,32 @@ export function failingForEveryView(views: TopologyView[]): Set<string> {
   return new Set([...flagged].filter(([, failing]) => failing).map(([id]) => id));
 }
 
+/**
+ * Subjects whose self-view is healthy and confirmed by at least one eligible peer
+ * reporting the same role at >= the subject's configEpoch.
+ */
+export function roleAgreedSubjects(views: TopologyView[]): Set<string> {
+  const selfById = new Map<string, ClusterNode>();
+  for (const view of views) {
+    const selfNode = view.nodes.find((node) => node.id === view.observerId && isKnownMember(node));
+    if (selfNode) selfById.set(view.observerId, selfNode);
+  }
+  const agreed = new Set<string>();
+  for (const [subject, selfNode] of selfById) {
+    if (isFlaggedFailing(selfNode)) continue;
+    const selfRole = toClusterNodeRef(selfNode).role;
+    if (selfRole === 'unknown') continue;
+    const hasAgreeingPeer = views.some((view) => {
+      if (view.observerId === subject) return false;
+      const peerNode = view.nodes.find((node) => node.id === subject && isKnownMember(node));
+      if (!peerNode || isFlaggedFailing(peerNode) || peerNode.configEpoch < selfNode.configEpoch) return false;
+      return toClusterNodeRef(peerNode).role === selfRole;
+    });
+    if (hasAgreeingPeer) agreed.add(subject);
+  }
+  return agreed;
+}
+
 export function lackingObservers(disagreement: TopologyDisagreement): LackingObserver[] {
   return disagreement.positions
     .filter((position) => position.value !== KNOWN_MEMBER)
@@ -488,11 +515,13 @@ export class DivergenceTracker {
       const answeringSides = entry.positions.filter((position) =>
         position.observers.some((observer) => !unanswered.has(observer)),
       ).length;
-      const holdsUnansweredRole =
+      const holdsRoleWithoutAgreement =
         entry.kind === 'role' &&
-        entry.subjectIds.some((subject) => unanswered.has(subject) && !round.failing?.has(subject));
+        (round.roleAgreed !== undefined
+          ? entry.subjectIds.some((subject) => !round.roleAgreed!.has(subject))
+          : entry.subjectIds.some((subject) => unanswered.has(subject) && !round.failing?.has(subject)));
       const unseeable =
-        !comparable || answeringSides < 2 || this.holdsUnreadGap(entry, round, unanswered) || holdsUnansweredRole;
+        !comparable || answeringSides < 2 || this.holdsUnreadGap(entry, round, unanswered) || holdsRoleWithoutAgreement;
       if (!unseeable || round.at - entry.lastSeenAt > TOPOLOGY_DIVERGENCE_BLIND_MS) this.entries.delete(key);
       else if (entry.gapStreaks) this.entries.set(key, { ...entry, gapStreaks: this.streaksThroughHold(entry, round) });
     }

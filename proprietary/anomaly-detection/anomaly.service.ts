@@ -8584,8 +8584,18 @@ export class AnomalyService
         )
       : [];
     if (this.topologyDivergenceAnchors.get(clusterKey) !== ctx.connectionId) return;
-    const groups = groupDivergences(confirmed);
     const counted = groupDivergences(unclaimed);
+    const pendingRoleSignatures = new Set(
+      counted
+        .filter((group) => group.disagreements.some((d) => d.kind === 'role'))
+        .map((group) => group.signature),
+    );
+    const groups = groupDivergences(confirmed).filter(
+      (group) =>
+        eventIds.has(group.signature) ||
+        !pendingRoleSignatures.has(group.signature) ||
+        group.disagreements.some((d) => d.kind === 'role'),
+    );
     const confirmedPartial = comparable ? partial.filter((finding) => finding.confirmed) : [];
     const openPartial = this.connectionClaims(
       this.partialMembershipOpen,

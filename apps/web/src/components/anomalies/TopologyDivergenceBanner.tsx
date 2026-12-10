@@ -13,16 +13,18 @@ export function TopologyDivergenceBanner({
 }) {
   const [snoozed, setSnoozed] = useState<Set<string>>(new Set());
 
+  const snoozeKey = (line: DisagreementLine) => `${line.eventId}:${line.id}`;
+
   const active = disagreements.filter(
-    (line) => line.confirmed && line.eventId !== null && !snoozed.has(line.id),
+    (line) => line.confirmed && line.eventId !== null && !snoozed.has(snoozeKey(line)),
   );
 
   if (active.length === 0) return null;
 
-  const snooze = (id: string) => {
+  const snooze = (key: string) => {
     setSnoozed((prev) => {
       const next = new Set(prev);
-      next.add(id);
+      next.add(key);
       return next;
     });
   };
@@ -57,7 +59,7 @@ export function TopologyDivergenceBanner({
                     View anomaly
                   </Link>
                 </Button>
-                <Button size="sm" variant="outline" onClick={() => snooze(line.id)}>
+                <Button size="sm" variant="outline" onClick={() => snooze(snoozeKey(line))}>
                   Snooze
                 </Button>
               </div>

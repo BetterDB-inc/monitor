@@ -1,3 +1,4 @@
+import { toClusterNodeRef } from '@app/cluster/node-ref';
 import type { ClusterNode } from '@app/common/types/metrics.types';
 import {
   DivergenceTracker,
@@ -10,6 +11,7 @@ import {
   isFlaggedFailing,
   isKnownMember,
   membersByObserver,
+  roleAgreedSubjects,
 } from './topology-divergence';
 import { selectObservers } from './topology-observers';
 import { type MembershipSighting, membershipSightings } from './partial-membership';
@@ -309,6 +311,7 @@ export class TopologyDivergenceMonitor {
       views: views.length,
       members: membersByObserver(views),
       failing: failingForEveryView(views),
+      roleAgreed: roleAgreedSubjects(views),
     });
     state.accused = this.accusedBy(views);
 
@@ -376,13 +379,28 @@ export class TopologyDivergenceMonitor {
 
   private accusedBy(views: TopologyView[]): string[] {
     const accusers = new Map<string, number>();
+    const rolesBySubject = new Map<string, Set<string>>();
     for (const view of views) {
       for (const node of view.nodes) {
         if (isAccused(node)) accusers.set(node.id, (accusers.get(node.id) ?? 0) + 1);
+        if (isKnownMember(node) && !isFlaggedFailing(node)) {
+          const role = toClusterNodeRef(node).role;
+          if (role !== 'unknown') {
+            const roles = rolesBySubject.get(node.id) ?? new Set<string>();
+            roles.add(role);
+            rolesBySubject.set(node.id, roles);
+          }
+        }
       }
     }
-    return [...accusers.entries()]
-      .sort((a, b) => b[1] - a[1] || compareText(a[0], b[0]))
-      .map(([id]) => id);
+    const prioritized = new Set(
+      [...accusers.entries()]
+        .sort((a, b) => b[1] - a[1] || compareText(a[0], b[0]))
+        .map(([id]) => id),
+    );
+    for (const subject of [...rolesBySubject.keys()].sort(compareText)) {
+      if ((rolesBySubject.get(subject)?.size ?? 0) >= 2) prioritized.add(subject);
+    }
+    return [...prioritized];
   }
 }

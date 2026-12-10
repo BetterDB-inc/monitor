@@ -2112,4 +2112,65 @@ describe('role divergence', () => {
       }).has(sig),
     ).toBe(false);
   });
+
+  it('holds a role disagreement when peers turn fail? until an eligible peer agrees or blind timeout expires', () => {
+    const tracker = new DivergenceTracker();
+    const roleDisagreement: TopologyDisagreement = {
+      key: 'role:n1',
+      kind: 'role',
+      subjectIds: ['n1'],
+      positions: [
+        { value: 'primary', observers: ['n2'] },
+        { value: 'replica', observers: ['n1'] },
+      ],
+    };
+
+    tracker.observe({
+      at: 0,
+      disagreements: [roleDisagreement],
+      unanswered: [],
+      views: 2,
+      roleAgreed: new Set(),
+    });
+    expect(tracker.tracked().map((d) => d.key)).toEqual(['role:n1']);
+
+    // Peers report fail? -> disagreement is not reported, but no eligible peer agreed with n1, so hold it.
+    tracker.observe({
+      at: 10_000,
+      disagreements: [],
+      unanswered: [],
+      views: 2,
+      failing: new Set(['n1']),
+      roleAgreed: new Set(),
+    });
+    expect(tracker.tracked().map((d) => d.key)).toEqual(['role:n1']);
+
+    // Once blind timeout expires without usable evidence, it clears.
+    tracker.observe({
+      at: TOPOLOGY_DIVERGENCE_BLIND_MS + 1,
+      disagreements: [],
+      unanswered: [],
+      views: 2,
+      failing: new Set(['n1']),
+      roleAgreed: new Set(),
+    });
+    expect(tracker.tracked()).toEqual([]);
+
+    // Re-open and verify an eligible agreeing peer clears it immediately.
+    tracker.observe({
+      at: TOPOLOGY_DIVERGENCE_BLIND_MS + 10_000,
+      disagreements: [roleDisagreement],
+      unanswered: [],
+      views: 2,
+      roleAgreed: new Set(),
+    });
+    tracker.observe({
+      at: TOPOLOGY_DIVERGENCE_BLIND_MS + 15_000,
+      disagreements: [],
+      unanswered: [],
+      views: 2,
+      roleAgreed: new Set(['n1']),
+    });
+    expect(tracker.tracked()).toEqual([]);
+  });
 });
