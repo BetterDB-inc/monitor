@@ -1,4 +1,11 @@
-import { ConflictException, Inject, Injectable, Logger } from '@nestjs/common';
+import {
+  ConflictException,
+  Inject,
+  Injectable,
+  Logger,
+  OnModuleDestroy,
+  OnModuleInit,
+} from '@nestjs/common';
 import { randomUUID } from 'crypto';
 import { CaptureNodeSegment, WebhookEventType } from '@betterdb/shared';
 import {
@@ -8,9 +15,13 @@ import {
   StoredCaptureSession,
 } from '../common/interfaces/storage-port.interface';
 import { ClusterDiscoveryService } from '../cluster/cluster-discovery.service';
+import { withTimeout } from '../common/utils/with-timeout';
 import { ConnectionRegistry } from '../connections/connection-registry.service';
 import { WebhookDispatcherService } from '../webhooks/webhook-dispatcher.service';
 import { CaptureWriter, CaptureWriterResult, MonitorSource } from './capture-writer';
+import { monitorMaxByteCapSchema, monitorMaxLineCapSchema } from '../config/env.schema';
+import { assertCap, assertDuration } from './capture-limits';
+import { CaptureSessionReconciler } from './capture-session-reconciler';
 import { createIovalkeyMonitorSource } from './iovalkey-monitor-source';
 
 /** Default capture duration if the caller does not specify one. Matches the start-session modal default. */
@@ -20,8 +31,27 @@ export const DEFAULT_DURATION_MS = 30_000;
 const COMMUNITY_BYTE_CAP = 50 * 1024 * 1024; // 50 MB
 const COMMUNITY_LINE_CAP = 5_000_000;
 
-export const DEFAULT_BYTE_CAP = parsePositiveInt(process.env.MONITOR_DEFAULT_BYTE_CAP, COMMUNITY_BYTE_CAP);
-export const DEFAULT_LINE_CAP = parsePositiveInt(process.env.MONITOR_DEFAULT_LINE_CAP, COMMUNITY_LINE_CAP);
+// Parsed with the same schemas boot validation uses, so the two cannot drift.
+export const MAX_BYTE_CAP = monitorMaxByteCapSchema.parse(process.env.MONITOR_MAX_BYTE_CAP);
+export const MAX_LINE_CAP = monitorMaxLineCapSchema.parse(process.env.MONITOR_MAX_LINE_CAP);
+
+/** A default above the max would let a capture without explicit caps exceed the limit, so clamp it. */
+function clampDefault(name: string, value: number, max: number): number {
+  if (value <= max) return value;
+  new Logger('MonitorCaptureService').warn(`${name} (${value}) exceeds the maximum (${max}); using ${max}`);
+  return max;
+}
+
+export const DEFAULT_BYTE_CAP = clampDefault(
+  'MONITOR_DEFAULT_BYTE_CAP',
+  parsePositiveInt(process.env.MONITOR_DEFAULT_BYTE_CAP, COMMUNITY_BYTE_CAP),
+  MAX_BYTE_CAP,
+);
+export const DEFAULT_LINE_CAP = clampDefault(
+  'MONITOR_DEFAULT_LINE_CAP',
+  parsePositiveInt(process.env.MONITOR_DEFAULT_LINE_CAP, COMMUNITY_LINE_CAP),
+  MAX_LINE_CAP,
+);
 
 function parsePositiveInt(raw: string | undefined, fallback: number): number {
   if (!raw) return fallback;
@@ -56,6 +86,8 @@ export interface StartSessionInput {
  */
 const CHUNK_INDEX_NAMESPACE = 10_000_000;
 
+const START_STEP_TIMEOUT_MS = 10_000;
+
 interface ActiveSession {
   session: StoredCaptureSession;
   /** For single-node sessions this is one writer. For fan-out, one per node. */
@@ -82,9 +114,14 @@ export type MonitorSourceFactory = (
 ) => Promise<MonitorSource>;
 
 @Injectable()
-export class MonitorCaptureService {
+export class MonitorCaptureService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(MonitorCaptureService.name);
   private readonly active = new Map<string, ActiveSession>();
+  private readonly starting = new Set<string>();
+  /** Session ids inserted but not yet in `active`; never treated as orphans. */
+  private readonly startingSessionIds = new Set<string>();
+  private readyResolve!: () => void;
+  private readonly ready = new Promise<void>((r) => (this.readyResolve = r));
   private monitorSourceFactory: MonitorSourceFactory;
 
   constructor(
@@ -93,6 +130,7 @@ export class MonitorCaptureService {
     private readonly connectionRegistry: ConnectionRegistry,
     private readonly webhookDispatcher: WebhookDispatcherService,
     private readonly clusterDiscovery: ClusterDiscoveryService,
+    private readonly reconciler: CaptureSessionReconciler,
   ) {
     this.monitorSourceFactory = async (connectionId, targetNodeId) => {
       if (targetNodeId) {
@@ -105,6 +143,34 @@ export class MonitorCaptureService {
       const port = this.connectionRegistry.get(connectionId);
       return createIovalkeyMonitorSource(port.getClient());
     };
+  }
+
+  /** Resolves once startup reconciliation of orphaned sessions has finished. */
+  whenReady(): Promise<void> {
+    return this.ready;
+  }
+
+  async onModuleInit(): Promise<void> {
+    // reconcileOnStartup never rejects: storage errors are logged and it stops
+    // itself after its timeout, so readiness always resolves.
+    const isOwned = (id: string) => this.isOwned(id);
+    await this.reconciler.reconcileOnStartup(isOwned);
+    this.readyResolve();
+    this.reconciler.startSweep(isOwned);
+  }
+
+  onModuleDestroy(): void {
+    this.reconciler.stopSweep();
+  }
+
+  /** True for sessions this process is running or still starting; never orphans. */
+  private isOwned(sessionId: string): boolean {
+    if (this.startingSessionIds.has(sessionId)) return true;
+    // `active` is keyed by connectionId (one session each), so this stays small.
+    for (const a of this.active.values()) {
+      if (a.session.id === sessionId) return true;
+    }
+    return false;
   }
 
   /** Test seam — overrides the default iovalkey-backed source factory. */
@@ -128,12 +194,30 @@ export class MonitorCaptureService {
    */
   async startSession(input: StartSessionInput): Promise<StoredCaptureSession> {
     const { connectionId } = input;
-    if (this.active.has(connectionId)) {
+    input = {
+      ...input,
+      durationMs: input.durationMs === undefined ? undefined : assertDuration(input.durationMs),
+      byteCap:
+        input.byteCap === undefined ? undefined : assertCap('byteCap', input.byteCap, MAX_BYTE_CAP),
+      lineCap:
+        input.lineCap === undefined ? undefined : assertCap('lineCap', input.lineCap, MAX_LINE_CAP),
+    };
+    if (this.hasActiveSessionOn(connectionId)) {
       throw new ConflictException(
         `A capture session is already active on connection ${connectionId}`,
       );
     }
 
+    this.starting.add(connectionId);
+    try {
+      return await this.openSession(input);
+    } finally {
+      this.starting.delete(connectionId);
+    }
+  }
+
+  private async openSession(input: StartSessionInput): Promise<StoredCaptureSession> {
+    const { connectionId } = input;
     const durationMs = input.durationMs ?? DEFAULT_DURATION_MS;
     const byteCap = input.byteCap ?? DEFAULT_BYTE_CAP;
     const lineCap = input.lineCap ?? DEFAULT_LINE_CAP;
@@ -172,13 +256,73 @@ export class MonitorCaptureService {
       nodeSegments: isFanOut ? initialSegments : undefined,
     };
 
-    await this.storage.saveCaptureSession(session, connectionId);
+    this.startingSessionIds.add(session.id);
+    try {
+      await this.saveStartingSession(session);
 
-    if (isFanOut) {
-      return this.startFanOutSession(session, fanOutNodes, durationMs, byteCap, lineCap);
+      if (isFanOut) {
+        return await this.startFanOutSession(session, fanOutNodes, durationMs, byteCap, lineCap);
+      }
+
+      return await this.startSingleSession(
+        session,
+        input.targetNodeId,
+        durationMs,
+        byteCap,
+        lineCap,
+      );
+    } finally {
+      this.startingSessionIds.delete(session.id);
     }
+  }
 
-    return this.startSingleSession(session, input.targetNodeId, durationMs, byteCap, lineCap);
+  private boundStartStep<T>(step: Promise<T>): Promise<T> {
+    return withTimeout(step, START_STEP_TIMEOUT_MS, 'Capture session start timed out');
+  }
+
+  private async saveStartingSession(session: StoredCaptureSession): Promise<void> {
+    const saving = this.storage.saveCaptureSession(session, session.connectionId);
+    try {
+      await this.boundStartStep(saving);
+    } catch (err) {
+      saving
+        .then(() =>
+          this.storage.updateCaptureSession(session.id, {
+            status: 'failed',
+            endedAt: Date.now(),
+            terminationReason: `start_failed: ${(err as Error).message}`,
+          }),
+        )
+        .catch(() => undefined);
+      throw err;
+    }
+  }
+
+  private async openMonitorSource(
+    connectionId: string,
+    targetNodeId?: string,
+  ): Promise<MonitorSource> {
+    const opening = this.monitorSourceFactory(connectionId, targetNodeId);
+    try {
+      return await this.boundStartStep(opening);
+    } catch (err) {
+      opening.then((source) => source.stop()).catch(() => undefined);
+      throw err;
+    }
+  }
+
+  private async markOpenFailed(sessionId: string, cause: Error): Promise<void> {
+    try {
+      await this.boundStartStep(
+        this.storage.updateCaptureSession(sessionId, {
+          status: 'failed',
+          endedAt: Date.now(),
+          terminationReason: `monitor_open_failed: ${cause.message}`,
+        }),
+      );
+    } catch (err) {
+      this.logger.error(`Failed to mark session ${sessionId} failed: ${(err as Error).message}`);
+    }
   }
 
   private async startSingleSession(
@@ -190,16 +334,12 @@ export class MonitorCaptureService {
   ): Promise<StoredCaptureSession> {
     let monitorSource: MonitorSource;
     try {
-      monitorSource = await this.monitorSourceFactory(session.connectionId, targetNodeId);
+      monitorSource = await this.openMonitorSource(session.connectionId, targetNodeId);
     } catch (err) {
       this.logger.error(
         `Failed to open MONITOR on ${session.connectionId}: ${(err as Error).message}`,
       );
-      await this.storage.updateCaptureSession(session.id, {
-        status: 'failed',
-        endedAt: Date.now(),
-        terminationReason: `monitor_open_failed: ${(err as Error).message}`,
-      });
+      await this.markOpenFailed(session.id, err as Error);
       throw err;
     }
 
@@ -258,7 +398,7 @@ export class MonitorCaptureService {
       const node = nodes[i];
       let source: MonitorSource;
       try {
-        source = await this.monitorSourceFactory(session.connectionId, node.id);
+        source = await this.openMonitorSource(session.connectionId, node.id);
       } catch (err) {
         // Failing to open MONITOR on ONE node does not kill the session — mark
         // that segment failed up front and keep going with the others.
@@ -311,6 +451,21 @@ export class MonitorCaptureService {
             seg.terminationReason = `writer_threw: ${err.message}`;
           }),
       );
+    }
+
+    if ([...segments.values()].some((seg) => seg.status === 'failed')) {
+      // Persist open failures now: if the process dies before finalize, the
+      // reconciler keeps these segments' real cause instead of api_restart.
+      // CAS on 'running' so a fast finalize is never overwritten.
+      void this.storage
+        .updateCaptureSession(
+          session.id,
+          { nodeSegments: [...segments.values()].map((seg) => ({ ...seg })) },
+          { ifStatus: 'running' },
+        )
+        .catch((err: Error) =>
+          this.logger.warn(`Failed to persist fan-out open failures: ${err.message}`),
+        );
     }
 
     const finalize = Promise.all(segmentPromises)
@@ -459,7 +614,7 @@ export class MonitorCaptureService {
   }
 
   hasActiveSessionOn(connectionId: string): boolean {
-    return this.active.has(connectionId);
+    return this.active.has(connectionId) || this.starting.has(connectionId);
   }
 
   private findActiveById(sessionId: string): ActiveSession | undefined {
@@ -481,7 +636,7 @@ export class MonitorCaptureService {
   ): Promise<string | undefined> {
     if (!targetNodeId) return undefined;
     try {
-      const nodes = await this.clusterDiscovery.discoverNodes(connectionId);
+      const nodes = await this.boundStartStep(this.clusterDiscovery.discoverNodes(connectionId));
       const node = nodes.find((n) => n.id === targetNodeId);
       return node?.address ?? targetNodeId;
     } catch (err) {
@@ -498,9 +653,9 @@ export class MonitorCaptureService {
     connectionId: string,
   ): Promise<Array<{ id: string; address: string }>> {
     try {
-      const nodes = await this.clusterDiscovery.discoverNodes(connectionId);
+      const nodes = await this.boundStartStep(this.clusterDiscovery.discoverNodes(connectionId));
       return nodes
-        .filter((n) => n.role === 'master' && n.healthy)
+        .filter((n) => n.role === 'master' && n.state !== 'failed')
         .map((n) => ({ id: n.id, address: n.address }));
     } catch (err) {
       this.logger.warn(

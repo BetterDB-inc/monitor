@@ -38,8 +38,10 @@ helm install betterdb-monitor betterdb/betterdb-monitor \
 - [Updating](updating) — How to upgrade to the latest version for each install method (Docker, CLI, Kubernetes)
 - [Prometheus Metrics](prometheus-metrics) — Metrics reference, PromQL queries, and alerting rules
 - [Cluster Auto-Registration](cluster-auto-registration) — Automatically register cluster nodes as connections
+- [Session Explorer](session-explorer) — Browse agent and chat sessions stored in Valkey, with read limits and cluster behaviour
 - [KV Cache Monitoring](kv-cache-monitoring) — LMCache footprint, hit rate, and eviction-risk alerts for Valkey-backed KV caches (Pro)
 - [Anomaly Detection](anomaly-detection) — Understanding detection patterns and tuning sensitivity
+- [Scaling Recommendation](scaling-recommendation) — When a cluster needs more shards, how many, and why, and, when switched on, when it can run with one fewer (Pro)
 - [Valkey Features](valkey-features) — Valkey-specific capabilities like COMMANDLOG and SLOT-STATS
 
 ## Provider Guides

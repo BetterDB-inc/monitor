@@ -1,0 +1,62 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/openeverest/hub/main/schemas/formula-v1.json
+#
+# BetterDB plugin for OpenEverest: Valkey monitoring, slow commands and keyspace
+# analytics in BetterDB Cloud or a self-hosted BetterDB.
+#
+# Hub listing. Goes to openeverest/hub as
+# extensions/plugins/betterdb/{formula.yaml,README.md,icon.svg}. Keep the chart
+# version below in step with charts/betterdb-openeverest/Chart.yaml.
+
+apiVersion: hub.openeverest.io/v1
+kind: Extension
+
+metadata:
+  name: betterdb
+  type: plugin
+  displayName: "BetterDB"
+  description: "Monitoring for Valkey instances in BetterDB Cloud or a self-hosted BetterDB: metrics history, slow commands and COMMANDLOG, clients, ACL log, cluster topology and keyspace analytics. Adds a BetterDB tab to Valkey instances; an in-cluster agent streams every node, read-only."
+  categories:
+    - monitoring
+  keywords:
+    - valkey
+    - redis
+    - monitoring
+    - observability
+  homepage: https://betterdb.com
+  sourceRepo: https://github.com/BetterDB-inc/monitor
+  license: Apache-2.0
+  maturity: alpha
+  access: public
+  maintainers:
+    - name: "BetterDB"
+      email: "hello@betterdb.com"
+      github: "BetterDB-inc"
+  icon: ./icon.png
+
+spec:
+  plugin:
+    contributes:
+      ui: true
+      backend: true
+      cli: false
+    extensionPoints:
+      - clusterDetailTab
+      - settingsPanel
+
+
+  artifacts:
+    chart:
+      defaultChannel: stable
+      channels:
+        stable:
+          ref: oci://ghcr.io/betterdb-inc/charts/betterdb-openeverest
+          version: "0.1.1"
+
+  install:
+    helm:
+      releaseName: betterdb-openeverest
+      namespace: everest-system
+    prerequisites:
+      - name: BetterDB
+        description: "A BetterDB Cloud workspace, or a self-hosted BetterDB Monitor (Docker or the betterdb-monitor chart) reachable from the cluster over wss."
+        installUrl: https://docs.betterdb.com/install/openeverest

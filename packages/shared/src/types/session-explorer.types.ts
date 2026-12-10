@@ -105,19 +105,31 @@ export type KeyView = {
   | { parsed: false; reason: string }
 );
 
+export interface PendingInterrupt {
+  value?: JsonValue;
+}
+
 export interface SessionDetail {
   sessionId: string;
   preset: PresetId;
   keys: KeyView[];
   messages: ParsedMessage[];
+  interrupts: PendingInterrupt[];
   estimatedTokens: number;
   ttlMs: number | null;
   memoryBytes: number;
+  totalKeys: number;
+  skippedKeys: number;
+  totalMemoryBytes: number;
+  unmeasuredKeys: number;
+  selection: string | null;
   complete: boolean;
   unparsedKeys: number;
   truncated: boolean;
   failedNodes: number;
   missingKeys: number;
+  erroredKeys: number;
+  touchesKeys: boolean;
 }
 
 export interface SessionOversizeResponse {
@@ -132,6 +144,9 @@ export interface SessionOversizeResponse {
 export interface SessionPreview {
   sampleKey: string | null;
   view: KeyView | null;
+  exhausted: boolean;
+  failedNodes: number;
+  touchesKeys: boolean;
 }
 
 export interface SessionExport {

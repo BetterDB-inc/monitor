@@ -12,6 +12,8 @@ import {
 import { parseActivityRetentionDays } from '../activity/activity-config';
 import { isCloudModeValue } from '../common/utils/cloud-mode';
 import { isNegativeEnvValue } from '../common/utils/env-bool';
+import { DEFAULT_MAX_BYTE_CAP, DEFAULT_MAX_LINE_CAP } from '../monitor/capture-limits';
+import { parseAllowedCidrs, parseAllowedHosts } from '../common/utils/outbound-url-guard';
 import { DEFAULT_AUTH_BROKER_URL, isTrueFlag, normalizeOptionalUrl } from './env-normalize';
 
 function optionalUrl(value: unknown): unknown {
@@ -48,6 +50,41 @@ const topNEnv = (max: number, def: number) =>
       .catch(def),
   );
 
+// A comma-separated allowlist validated with the parser the runtime uses, so a
+// typo fails startup instead of becoming an empty or over-broad list.
+const allowlistEnv = (parse: (raw: string) => unknown) =>
+  z
+    .string()
+    .optional()
+    .superRefine((value, ctx) => {
+      try {
+        parse(value ?? '');
+      } catch (error) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: (error as Error).message });
+      }
+    });
+
+// Monitor capture limits. Exported so the capture service and reconciler parse
+// these exactly as boot validation does (e.g. `1e8` is 100000000, not 1).
+export const monitorMaxByteCapSchema = z.coerce
+  .number()
+  .int()
+  .min(1)
+  .default(DEFAULT_MAX_BYTE_CAP);
+export const monitorMaxLineCapSchema = z.coerce
+  .number()
+  .int()
+  .min(1)
+  .default(DEFAULT_MAX_LINE_CAP);
+/**
+ * Unset/blank → undefined, meaning "decide from STORAGE_TYPE" (see
+ * resolveReconcileOnStartup); otherwise false for false/0/no/off, else true.
+ */
+export const monitorCaptureReconcileOnStartupSchema = z
+  .string()
+  .optional()
+  .transform((v) => (v === undefined || v.trim() === '' ? undefined : !isNegativeEnvValue(v)));
+
 /**
  * Environment variable validation schema
  * Validates all environment variables at application startup
@@ -60,6 +97,17 @@ export const otelMetricsStaleAfterMsSchema = z.coerce
       'OTEL_METRICS_STALE_AFTER_MS must be at least 60000 and exceed the exporter push interval (at least 2x is recommended)',
   })
   .default(300000);
+
+/**
+ * DB_AUTH_MODE: `password` (AUTH with DB_USERNAME/DB_PASSWORD) or `certificate`
+ * (no AUTH; the server maps the client certificate to an ACL user). Trimmed and
+ * lowercased before validation so `Certificate` or a trailing newline from a
+ * secret store is accepted. Single source of truth, also used by configuration.ts.
+ */
+export const dbAuthModeSchema = z.preprocess(
+  (value) => (typeof value === 'string' ? value.trim().toLowerCase() || undefined : value),
+  z.enum(['password', 'certificate']).optional(),
+);
 
 export const envSchema = z
   .object({
@@ -76,6 +124,18 @@ export const envSchema = z
     // Connect to the monitored database over TLS (managed providers such as
     // Aiven or ElastiCache Serverless). isTrueFlag trims whitespace.
     DB_TLS: z.string().default('false').transform(isTrueFlag),
+    // TLS material for the env-configured connection: a CA bundle for a private
+    // PKI and a client certificate + key for mutual TLS (paths to PEM files).
+    DB_TLS_CA_FILE: z.string().optional(),
+    DB_TLS_CERT_FILE: z.string().optional(),
+    DB_TLS_KEY_FILE: z.string().optional(),
+    DB_TLS_KEY_PASSPHRASE: z.string().optional(),
+    // `certificate` sends no AUTH; the server maps the client certificate to an
+    // ACL user (Valkey tls-auth-clients-user). Requires DB_TLS and a cert + key.
+    DB_AUTH_MODE: dbAuthModeSchema,
+    // Directory that server-side TLS files referenced by UI-added connections
+    // must live in (mirrors BETTERDB_SSH_KEY_DIR). Unset disables file paths.
+    BETTERDB_TLS_CERT_DIR: z.string().optional(),
 
     // Storage configuration
     STORAGE_TYPE: z.enum(['sqlite', 'postgres', 'postgresql', 'turso', 'memory']).default('sqlite'),
@@ -112,6 +172,12 @@ export const envSchema = z
       .optional()
       .refine((v) => v === undefined || v.trim() === '' || parseActivityRetentionDays(v) !== null, {
         message: 'ACTIVITY_RETENTION_DAYS must be a positive whole number of days',
+      }),
+    PLACEMENT_ACTION_RETENTION_DAYS: z
+      .string()
+      .optional()
+      .refine((v) => v === undefined || v.trim() === '' || parseActivityRetentionDays(v) !== null, {
+        message: 'PLACEMENT_ACTION_RETENTION_DAYS must be a positive whole number of days',
       }),
 
     // Self-hosted data retention: days of monitoring history to keep. Seeds
@@ -168,6 +234,35 @@ export const envSchema = z
     ANOMALY_POLL_INTERVAL_MS: z.coerce.number().int().min(100).default(1000),
     ANOMALY_CACHE_TTL_MS: z.coerce.number().int().min(1000).default(3600000),
     ANOMALY_PROMETHEUS_INTERVAL_MS: z.coerce.number().int().min(1000).default(30000),
+    ANOMALY_FLEET_WINDOW_MS: z.coerce.number().int().min(0).default(10000),
+    ANOMALY_FLEET_MIN_FRACTION: z.coerce.number().gt(0).max(1).default(0.5),
+    ANOMALY_FLEET_MIN_NODES: z.coerce.number().int().min(2).default(3),
+    ANOMALY_FLEET_HOLD_MS: z.coerce.number().int().min(0).default(300000),
+    ANOMALY_TOPOLOGY_DIVERGENCE_ENABLED: z
+      .string()
+      .default('true')
+      .transform((v) => !isNegativeEnvValue(v)),
+    ANOMALY_TOPOLOGY_DIVERGENCE_NODES_PER_ZONE: z.coerce.number().int().min(1).max(11).default(1),
+    ANOMALY_TOPOLOGY_DIVERGENCE_RANDOM_NODES: z.coerce.number().int().min(2).max(12).default(3),
+    ANOMALY_TOPOLOGY_DIVERGENCE_MIN_POLLS: z.coerce.number().int().min(1).default(3),
+    ANOMALY_TOPOLOGY_DIVERGENCE_INTERVAL_MS: z.coerce.number().int().min(1000).default(5000),
+    // Slowlog anomalies ignore BetterDB's own clients unless this is `false`.
+    ANOMALY_SLOWLOG_IGNORE_OWN_CLIENTS: z
+      .string()
+      .default('true')
+      .transform((v) => v !== 'false'),
+    // Comma-separated client-name prefixes, for example `valkey-operator`.
+    ANOMALY_SLOWLOG_IGNORE_CLIENT_PREFIXES: z.string().default(''),
+    // Comma-separated lower-case `cmd` or `cmd|subcmd`, for example
+    // `cluster|slot-stats,latency|histogram`.
+    ANOMALY_SLOWLOG_IGNORE_COMMANDS: z.string().default(''),
+    // Comma-separated lower-case latencystats names the P99 regression guard
+    // skips; `cmd|*` matches every subcommand. Unset keeps the built-in admin
+    // and monitoring list, set but empty evaluates every command. No default,
+    // so the two stay apart.
+    LATENCY_REGRESSION_IGNORE_COMMANDS: z.string().optional(),
+    // Added to whichever list applies, for example `my|admincmd`.
+    LATENCY_REGRESSION_EXTRA_IGNORE_COMMANDS: z.string().default(''),
 
     KV_CACHE_FOOTPRINT_INTERVAL_MS: z.string().optional(),
     KV_CACHE_SCAN_MAX_KEYS: z.string().optional(),
@@ -207,6 +302,24 @@ export const envSchema = z
       .transform((v) => v === 'true')
       .describe('Allow all CLI commands'),
 
+    BETTERDB_SLOT_MIGRATION: z
+      .string()
+      .default('false')
+      .transform((v) => v === 'true')
+      .describe('Allow admins to run a suggested slot rebalance on Valkey 9.0+ clusters'),
+
+    BETTERDB_PLACEMENT_AUTO: z
+      .string()
+      .default('false')
+      .transform((v) => v === 'true')
+      .describe('Allow admins to turn on the Auto placement mode on an Enterprise licence'),
+
+    BETTERDB_CONFIG_ACTIONS: z
+      .string()
+      .default('false')
+      .transform((v) => v === 'true')
+      .describe('Allow admins to approve recommended config changes on the Actions page'),
+
     // Version check configuration
     VERSION_CHECK_INTERVAL_MS: z.coerce.number().int().min(60000).default(3600000),
 
@@ -215,6 +328,10 @@ export const envSchema = z
     WEBHOOK_MAX_RESPONSE_BODY_BYTES: z.coerce.number().int().min(0).optional(),
     // Max in-memory alert hysteresis entries (alert type × connection × webhook).
     WEBHOOK_ALERT_STATE_MAX: z.coerce.number().int().min(1).optional(),
+    // Private receivers webhooks may reach (comma-separated). Empty = public
+    // receivers only. Ignored in cloud mode. A malformed entry fails startup.
+    WEBHOOK_ALLOWED_PRIVATE_CIDRS: allowlistEnv(parseAllowedCidrs),
+    WEBHOOK_ALLOWED_PRIVATE_HOSTS: allowlistEnv(parseAllowedHosts),
     // Public base URL of the web UI (e.g. https://monitor.example.com).
     // Used to build "View in BetterDB" links in Slack/Discord payloads.
     // Unset = chat messages render without the link button.
@@ -237,9 +354,17 @@ export const envSchema = z
       .int()
       .min(0)
       .default(10 * 1024 * 1024),
+    MONITOR_REPLICA_IO_STALE_SEC: z.coerce.number().int().min(1).default(30),
     MONITOR_PERSISTENCE_STALL_SEC: z.coerce.number().int().min(1).default(60),
     MONITOR_PERSISTENCE_WARN_SEC: z.coerce.number().int().min(1).default(120),
     MONITOR_PERSISTENCE_CRIT_SEC: z.coerce.number().int().min(1).default(600),
+
+    // Capture session limits. Reconcile-on-startup fails capture rows left
+    // 'running' by a previous process (default: on for sqlite/memory, off for
+    // shared storage); the max caps bound manual captures.
+    MONITOR_CAPTURE_RECONCILE_ON_STARTUP: monitorCaptureReconcileOnStartupSchema,
+    MONITOR_MAX_BYTE_CAP: monitorMaxByteCapSchema,
+    MONITOR_MAX_LINE_CAP: monitorMaxLineCapSchema,
 
     // Sentinel loop-stall / TILT RTT-proxy thresholds (valkey-sentinel-tilt-repro).
     // Defaults bracket the 2000ms sentinel_tilt_trigger: warn well below it so the
@@ -255,6 +380,17 @@ export const envSchema = z
     // connection, and makes the Sentinel timeout_wedge path reachable. Must sit
     // above the TILT trigger so a merely-slow loop still records RTT samples.
     ANOMALY_INFO_TIMEOUT_MS: z.coerce.number().int().min(1).default(5000),
+
+    // Primary without replicas (#714): how long a primary may have no synced
+    // replica before a WARNING and a CRITICAL (0 turns that level off), and how
+    // long a replica count stays expected after it was last seen.
+    ANOMALY_PRIMARY_NO_REPLICA_WARN_MS: z.coerce.number().int().min(0).default(5000),
+    ANOMALY_PRIMARY_NO_REPLICA_CRIT_MS: z.coerce.number().int().min(0).default(30000),
+    ANOMALY_PRIMARY_REPLICAS_EXPECTATION_TTL_MS: z.coerce
+      .number()
+      .int()
+      .min(1)
+      .default(24 * 60 * 60 * 1000),
 
     // OTLP trace ingestion (AI observability Phase 2)
     OTEL_INGEST_ENABLED: z
@@ -315,6 +451,12 @@ export const envSchema = z
 
     CLUSTER_AUTO_REGISTER_NODES: z.string().default('false'),
     SENTINEL_AUTO_REGISTER_NODES: z.string().default('false'),
+    CLUSTER_NODE_COMMAND_TIMEOUT_MS: z.coerce
+      .number()
+      .int()
+      .min(100)
+      .max(2_147_483_647)
+      .default(5000),
 
     // Cloud mode (set by the hosted deployment; gates per-tenant auth)
     CLOUD_MODE: z.string().optional(),

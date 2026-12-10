@@ -9,6 +9,91 @@ describe('actionFor', () => {
     expect(actionFor('PATCH', '/workspace/members/:userId/role')).toBe('member.role');
   });
 
+  it('names the slot rebalance run and cancel', () => {
+    expect(actionFor('POST', '/api/anomaly/hot-shards/:shardId/rebalance')).toBe(
+      'slot_rebalance.run',
+    );
+    expect(actionFor('POST', '/anomaly/slot-rebalance/cancel')).toBe('slot_rebalance.cancel');
+    expect(targetFor('slot_rebalance.run', { shardId: 'n1' }, {}, undefined)).toEqual({
+      type: 'shard',
+      id: 'n1',
+    });
+    expect(targetFor('slot_rebalance.cancel', {}, { sourceShardId: 'n1' }, undefined)).toEqual({
+      type: 'shard',
+      id: 'n1',
+    });
+  });
+
+  it('names the generic action routes with the kind or the action as the target', () => {
+    expect(actionFor('PUT', '/api/actions/kinds/:kind/mode')).toBe('action.mode');
+    expect(actionFor('POST', '/actions/:id/approve')).toBe('action.approve');
+    expect(actionFor('POST', '/actions/:id/reject')).toBe('action.reject');
+    expect(actionFor('POST', '/actions/:id/revert')).toBe('action.revert');
+    expect(targetFor('action.mode', { kind: 'config_set' }, { mode: 'approve' }, null)).toEqual({
+      type: 'action_kind',
+      id: 'config_set',
+    });
+    for (const name of ['action.approve', 'action.reject', 'action.revert']) {
+      expect(targetFor(name, { id: 'act:1' }, {}, null)).toEqual({ type: 'action', id: 'act:1' });
+    }
+  });
+
+  it('names stopping and resuming proposals, with the action or the parameter as the target', () => {
+    expect(actionFor('POST', '/api/actions/:id/ignore')).toBe('action.ignore.add');
+    expect(actionFor('DELETE', '/actions/ignores/:kind/:key')).toBe('action.ignore.remove');
+    expect(targetFor('action.ignore.add', { id: 'act:1' }, {}, null)).toEqual({
+      type: 'action',
+      id: 'act:1',
+    });
+    expect(
+      targetFor('action.ignore.remove', { kind: 'config_set', key: 'loglevel' }, {}, null),
+    ).toEqual({ type: 'action_ignore', id: 'loglevel' });
+  });
+
+  it('names a placement mode change with the cluster as the target', () => {
+    expect(actionFor('PUT', '/api/anomaly/placement/mode')).toBe('placement.mode');
+    expect(
+      targetFor('placement.mode', {}, { mode: 'recommend' }, { connectionId: 'seed' }),
+    ).toEqual({
+      type: 'connection',
+      id: 'seed',
+    });
+  });
+
+  it('names a placement policy save with the cluster as the target', () => {
+    expect(actionFor('PUT', '/api/anomaly/placement/policy')).toBe('placement.policy');
+    expect(targetFor('placement.policy', {}, { version: 2 }, { connectionId: 'seed' })).toEqual({
+      type: 'connection',
+      id: 'seed',
+    });
+  });
+
+  it('names a placement action request by the action, not the instance, on MCP routes', () => {
+    expect(actionFor('POST', '/api/mcp/instance/:id/placement/actions/:actionId/cancel')).toBe(
+      'placement.action.cancel',
+    );
+    expect(targetFor('placement.action.cancel', { id: 'seed', actionId: 'p1' }, {}, null)).toEqual({
+      type: 'placement_action',
+      id: 'p1',
+    });
+    expect(targetFor('placement.action.cancel', { id: 'p2' }, {}, null)).toEqual({
+      type: 'placement_action',
+      id: 'p2',
+    });
+  });
+
+  it('names a placement rollback by the action it rolls back', () => {
+    expect(actionFor('POST', '/api/anomaly/placement/actions/:id/rollback')).toBe(
+      'placement.action.rollback',
+    );
+    expect(actionFor('POST', '/api/mcp/instance/:id/placement/actions/:actionId/rollback')).toBe(
+      'placement.action.rollback',
+    );
+    expect(
+      targetFor('placement.action.rollback', { id: 'seed', actionId: 'p1' }, {}, null),
+    ).toEqual({ type: 'placement_action', id: 'p1' });
+  });
+
   it('strips the api prefix and upper-cases the method', () => {
     expect(actionFor('post', '/api/connections')).toBe('connection.create');
   });

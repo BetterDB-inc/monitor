@@ -39,6 +39,7 @@ export interface DatabaseCapabilities {
   hasConfig: boolean;
   hasVectorSearch: boolean;
   clusterEnabled?: boolean;
+  clusterProbeFailed?: boolean;
   /**
    * True when the server reported it was running in Sentinel mode at connect time
    * (INFO `server_mode`/`redis_mode`/`valkey_mode` == 'sentinel'). Optional so
@@ -56,6 +57,8 @@ export interface DatabasePort {
   sampleVersion?(): number | null;
   getActiveDbIndex?(): number;
   ping(): Promise<boolean>;
+  pingOnNewConnection?(timeoutMs: number): Promise<boolean>;
+  reconnectClient?(): Promise<void>;
   getInfo(sections?: string[]): Promise<Record<string, unknown>>;
   getCapabilities(): DatabaseCapabilities;
   refreshCapabilities?(): Promise<void>;
@@ -125,8 +128,26 @@ export interface DatabasePort {
   call(command: string, args: string[], options?: { cli?: boolean }): Promise<unknown>;
   getClient(): Valkey;
   /**
+   * The node the connection's socket is attached to. A hostname that resolves
+   * to several nodes (a Kubernetes headless Service) lands on any of them and
+   * moves on reconnect. Null when not connected or when the remote address does
+   * not identify the node (SSH tunnel).
+   */
+  getServingEndpoint?(): { host: string; port: number } | null;
+  /**
+   * Bumped every time the connection's socket is (re)established. Two equal
+   * readings mean every command between them ran on the same socket, so on the
+   * same server process.
+   */
+  getConnectionGeneration?(): number;
+  /**
    * The SSH host-key fingerprint observed on connect when none was pinned
    * (trust-on-first-use). Present only on adapters that support SSH tunnels.
    */
   getObservedHostKeyFingerprint?(): string | undefined;
+  /**
+   * ACL user the server reported for the live session (`ACL WHOAMI`), when the
+   * adapter probed it on connect. Lets a certificate-mapped identity be verified.
+   */
+  getAuthenticatedUser?(): string | undefined;
 }

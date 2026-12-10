@@ -5,6 +5,7 @@ import { Button } from '../../components/ui/button';
 
 const PROVIDER_LABELS: Record<PreflightResult['provider']['provider'], string> = {
   'aws-elasticache': 'AWS ElastiCache',
+  'aws-memorydb': 'AWS MemoryDB',
   'gcp-memorystore': 'GCP Memorystore',
   'redis-cloud': 'Redis Cloud',
   upstash: 'Upstash',
@@ -15,6 +16,7 @@ const PROVIDER_LABELS: Record<PreflightResult['provider']['provider'], string> =
 const PROVIDER_DOC_LINKS: Partial<Record<PreflightResult['provider']['provider'], string>> = {
   'aws-elasticache':
     'https://docs.aws.amazon.com/AmazonElastiCache/latest/red-ug/RestrictedCommands.html',
+  'aws-memorydb': 'https://docs.aws.amazon.com/memorydb/latest/devguide/restrictedcommands.html',
   'gcp-memorystore': 'https://cloud.google.com/memorystore/docs/redis/product-constraints',
   'redis-cloud': 'https://redis.io/docs/latest/operate/rc/databases/configuration/',
   upstash: 'https://upstash.com/docs/redis/overall/rediscompatibility',
@@ -28,6 +30,7 @@ const SKIP_REASON_LABELS: Record<string, string> = {
   memory_above_threshold: 'Memory above threshold',
   recent_oom: 'Recent OOM event',
   failover_in_progress: 'Failover in progress',
+  replica_link_unhealthy: 'Replica link unhealthy',
   replication_lag_elevated: 'Replication lag elevated',
 };
 
@@ -44,7 +47,9 @@ export function PreflightPanel({ preflight }: Props) {
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
         <Section title="Health gate">
-          {preflight.health.allow ? (
+          {preflight.health.lagUnconfirmed ? (
+            <Badge tone="warn">Replica may be behind</Badge>
+          ) : preflight.health.allow ? (
             <Badge tone="ok">Healthy</Badge>
           ) : (
             <Badge tone="warn">
@@ -63,7 +68,13 @@ export function PreflightPanel({ preflight }: Props) {
             <dd className="font-mono">{preflight.health.signals.oomEventsRecent}</dd>
             <dt>Replication lag</dt>
             <dd className="font-mono">
-              {formatBytes(preflight.health.signals.replicationLagBytes)}
+              {preflight.health.signals.replicationLagBytes === null
+                ? 'n/a'
+                : formatBytes(preflight.health.signals.replicationLagBytes)}
+            </dd>
+            <dt>Replica link</dt>
+            <dd className="font-mono">
+              {formatReplicaLink(preflight.health.signals.replicaLinkDown)}
             </dd>
             <dt>Failover</dt>
             <dd className="font-mono">
@@ -271,6 +282,13 @@ function Badge({ tone, children }: { tone: 'ok' | 'warn'; children: React.ReactN
       {children}
     </span>
   );
+}
+
+function formatReplicaLink(down: boolean | null | undefined): string {
+  if (down === null || down === undefined) {
+    return 'n/a';
+  }
+  return down ? 'unhealthy' : 'ok';
 }
 
 function formatBytes(bytes: number): string {

@@ -149,6 +149,8 @@ This means:
 | `DB_PASSWORD` | No       | -           | Valkey/Redis password                       |
 | `DB_TYPE`     | No       | `auto`      | Database type: `auto`, `valkey`, or `redis` |
 
+BetterDB does not need an admin user. See [Minimum ACL](minimum-acl) for a read-only monitoring user and the features each command enables.
+
 ### Storage Backend
 
 | Variable                  | Required    | Default           | Description                                                                                                                                                                                                       |
@@ -190,6 +192,7 @@ This means:
 | `AUTH_BROKER_PUBLIC_KEY`  | No       | embedded key           | PEM public key that verifies Google and GitHub sign-ins. Replaces the embedded key. The embedded key ships with the release that turns the feature on; until then, Google and GitHub sign-in stays off unless this is set. Write line breaks as `\n` to keep the key on one line                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `AUTH_BROKER_KEY_ID`      | No       | `brk-override`         | Key id for the `AUTH_BROKER_PUBLIC_KEY` override                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `ACTIVITY_RETENTION_DAYS` | No       | `90`                   | Days to keep activity log rows (API mutations, browser CLI commands, sign-ins and sign-outs). Older rows are deleted once a day and at startup                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `PLACEMENT_ACTION_RETENTION_DAYS` | No | `90` | Days to keep finished slot moves and their steps. Older ones are deleted once a day and at startup, also when sign-in is off. Moves still in progress are kept, and so are moves inside the longest slot cooldown or no-return window of any cluster's policy |
 
 **Roles**: The first account to register becomes the workspace owner, who holds the `admin` role. Admins can change anything. Members can see the team's names and roles but not email addresses. Members are read-only: every `POST`, `PUT`, `PATCH`, and `DELETE` request answers `403` except signing in/out and a small set of read-only `POST` endpoints (vector-search similarity search, profiling, and full-text search, plus the monitor session preflight check, which run a query but do not mutate data). Two reads are admin-only as well: `GET /metrics/config` and `GET /metrics/config/:parameter` answer `403` for members because the server configuration they return can carry credentials (for example `requirepass` or `masterauth`). The browser CLI and the monitor tail both require a signed-in session — an unauthenticated socket is rejected before the WebSocket handshake completes — and a member's CLI session is restricted to read-only commands regardless of `BETTERDB_UNSAFE_CLI`; `CONFIG`, `ACL`, `DEBUG`, and `CLIENT` are refused for members outright because they expose server configuration and credentials, and `SLOWLOG RESET`, `COMMANDLOG RESET`, and `LATENCY RESET` are refused because they clear diagnostic state. Members can read monitor capture sessions, including the live tail; captured values are redacted only when `MONITOR_REDACT_VALUES=true`.
 
@@ -197,8 +200,8 @@ This means:
 
 **Invitations**: Admins add people from the Team page. Creating an invitation returns a one-time link (`<AUTH_PUBLIC_URL>/invite/<token>`, or the requesting origin when `AUTH_PUBLIC_URL` is unset) that the admin copies and sends by any channel; the monitor sends no email. The link is shown once, expires after 7 days, and is stored only as a hash. Opening it shows the invited email and role; the invitee sets a name and password and is signed in as a `member` or `admin` according to the invitation. Admins can revoke pending invitations; re-inviting an email whose earlier invitation was revoked, accepted or expired issues a fresh link. The owner can change any other member's role, remove members (which ends their sessions), and transfer ownership to an admin (a member must first be promoted to admin); the previous owner then remains an admin. Public registration stays closed after the first account.
 
-**Activity log**: Every `POST`, `PUT`, `PATCH`, and `DELETE` request made by a signed-in user is recorded with the user, the source IP, the connection (`X-Connection-Id`), the route, the response status and, where the route has one, the affected object (a connection id, an invitation id, a member id, a bulk-delete job id). Sign-ins, sign-outs and invitation acceptances are recorded as `auth.login` / `auth.logout`, and every browser CLI command as `cli.command` with the command name and argument count (argument values are kept only for read commands, never for `AUTH`, `HELLO`,
-`CONFIG`, `ACL` or `MIGRATE`, and at most the first 16 arguments of 128 characters each). Requests the server refuses with `401` or `403` are not recorded. Admins read the log from the Activity tab of the Team page or from `GET /api/workspace/activity` (`actor`, `action`, `from`, `to`, `cursor`, `limit` ≤ 100), and rows are kept for `ACTIVITY_RETENTION_DAYS`.
+**Activity log**: Every `POST`, `PUT`, `PATCH`, and `DELETE` request made by a signed-in user is recorded with the user, the source IP, the connection (`X-Connection-Id`), the route, the response status and, where the route has one, the affected object (a connection id, an invitation id, a member id, a bulk-delete job id, the hot shard of a slot rebalance). Sign-ins, sign-outs and invitation acceptances are recorded as `auth.login` / `auth.logout`, and every browser CLI command as `cli.command` with the command name and argument count (argument values are kept only for read commands, never for `AUTH`, `HELLO`,
+`CONFIG`, `ACL` or `MIGRATE`, and at most the first 16 arguments of 128 characters each). Requests refused before they reach the route, with `401` (not signed in) or `403` (a member's change, or a role the route needs), are not recorded. A refusal the route answers itself, such as a blocked slot rebalance (`403`), is recorded with its status. Admins read the log from the Activity tab of the Team page or from `GET /api/workspace/activity` (`actor`, `action`, `from`, `to`, `cursor`, `limit` ≤ 100), and rows are kept for `ACTIVITY_RETENTION_DAYS`.
 
 **Password Encryption**: When `ENCRYPTION_KEY` is set, all connection passwords are encrypted at rest using envelope encryption (AES-256-GCM). Each password gets a unique encryption key (DEK) that is itself encrypted with a master key (KEK) derived from your `ENCRYPTION_KEY`. The same encryption covers SSH tunnel secrets (SSH password, key passphrase, and inline private keys).
 
@@ -215,6 +218,11 @@ A connection can reach its database through an SSH bastion/jump host (single hop
 | Variable               | Required | Default | Description                                                                                                                                                                                              |
 | ---------------------- | -------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `BETTERDB_SSH_KEY_DIR` | No       | -       | Directory that server-side SSH private keys must live in. Enables the "server file path" key source; a connection's `privateKeyPath` must resolve inside this directory. Unset disables file-based keys. |
+| `BETTERDB_TLS_CERT_DIR` | No       | -       | Directory that server-side TLS files (CA bundle, client certificate, private key) must live in. Enables the "server file paths" source for a connection's `tlsConfig`; its `caPath`/`certPath`/`keyPath` must resolve inside this directory. Unset disables file paths (inline PEM still works). |
+| `DB_TLS_CA_FILE` | No       | -       | PEM CA bundle used to verify the env-configured database's server certificate (private PKI). |
+| `DB_TLS_CERT_FILE` / `DB_TLS_KEY_FILE` | No | - | PEM client certificate and private key presented to the env-configured database (mutual TLS). |
+| `DB_TLS_KEY_PASSPHRASE` | No       | -       | Passphrase for `DB_TLS_KEY_FILE`. |
+| `DB_AUTH_MODE` | No       | `password` | `certificate` sends no `AUTH`; the server maps the client certificate to an ACL user (`tls-auth-clients-user`). Requires `DB_TLS=true` and a client certificate + key. |
 
 **Private key sources**:
 
@@ -239,12 +247,49 @@ The Valkey/Redis client connects to `127.0.0.1:<local-forwarded-port>` through t
 
 ### Anomaly Detection
 
-| Variable                         | Required | Default   | Description                                           |
-| -------------------------------- | -------- | --------- | ----------------------------------------------------- |
-| `ANOMALY_DETECTION_ENABLED`      | No       | `true`    | Enable anomaly detection features (Pro tier required) |
-| `ANOMALY_POLL_INTERVAL_MS`       | No       | `1000`    | Anomaly detection polling interval (milliseconds)     |
-| `ANOMALY_CACHE_TTL_MS`           | No       | `3600000` | Anomaly detection cache TTL (milliseconds)            |
-| `ANOMALY_PROMETHEUS_INTERVAL_MS` | No       | `30000`   | Prometheus summary update interval (milliseconds)     |
+| Variable                                 | Required | Default   | Description                                                                                                                            |
+| ---------------------------------------- | -------- | --------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `ANOMALY_DETECTION_ENABLED`              | No       | `true`    | Enable anomaly detection features (Pro tier required)                                                                                 |
+| `ANOMALY_POLL_INTERVAL_MS`               | No       | `1000`    | Anomaly detection polling interval (milliseconds)                                                                                     |
+| `ANOMALY_FLEET_WINDOW_MS`                | No       | `10000`   | How long spike findings in a cluster are held to see if most nodes moved together (milliseconds; `0` turns this off)                  |
+| `ANOMALY_FLEET_MIN_FRACTION`             | No       | `0.5`     | Share of the cluster's polling nodes that must spike together for one cluster-wide finding                                            |
+| `ANOMALY_FLEET_MIN_NODES`                | No       | `3`       | Fewest nodes that must spike together for one cluster-wide finding                                                                    |
+| `ANOMALY_FLEET_HOLD_MS`                  | No       | `300000`  | After a cluster-wide finding, how long repeats of the same spike are folded into it (milliseconds)                                    |
+| `ANOMALY_CACHE_TTL_MS`                   | No       | `3600000` | Anomaly detection cache TTL (milliseconds)                                                                                            |
+| `ANOMALY_PROMETHEUS_INTERVAL_MS`         | No       | `30000`   | Prometheus summary update interval (milliseconds)                                                                                     |
+| `ANOMALY_SLOWLOG_IGNORE_OWN_CLIENTS`     | No       | `true`    | Leave BetterDB's own clients (`BetterDB-Monitor`, `BetterDB-Agent`, `BetterDB-CLI`, and `-` suffixes) out of slowlog anomaly counts. `BetterDB-Migration-*` still counts |
+| `ANOMALY_SLOWLOG_IGNORE_CLIENT_PREFIXES` | No       | empty     | Comma-separated client-name prefixes also left out of slowlog anomaly counts, for example `valkey-operator`                            |
+| `ANOMALY_SLOWLOG_IGNORE_COMMANDS`        | No       | empty     | Comma-separated slowlog commands to leave out of anomaly counts, lower-case `cmd` or `cmd\|subcmd`, for example `cluster\|slot-stats,latency\|histogram` |
+| `LATENCY_REGRESSION_IGNORE_COMMANDS` | No | admin and monitoring commands | Comma-separated commands the P99 latency-regression guard never reports, as lower-case latencystats names (`cmd` or `cmd\|subcmd`); `cmd\|*` matches every subcommand. Replaces the built-in list: `info`, `ping`, `select`, `hello`, `auth`, `role`, `dbsize`, `lastsave`, `time`, `client\|*`, `config\|get`, `slowlog\|*`, `commandlog\|*`, `latency\|*`, `memory\|stats`, `memory\|doctor`, `acl\|whoami`, `acl\|log`, `command\|*`, `module\|list`, `cluster\|info`, `cluster\|nodes`, `cluster\|shards`, `cluster\|slots`, `cluster\|slot-stats`, `cluster\|myid`, `cluster\|getslotmigrations`, `cluster\|links`, `readonly`, `readwrite`. Set it empty (`LATENCY_REGRESSION_IGNORE_COMMANDS=`) to report every command. `cluster\|slots` and `cluster\|shards` bursts are still used to spot topology-refresh spikes |
+| `LATENCY_REGRESSION_EXTRA_IGNORE_COMMANDS` | No | empty | Comma-separated commands added to the list above, in the same form |
+| `ANOMALY_TOPOLOGY_DIVERGENCE_ENABLED` | No | `true` | Compare the cluster views of several nodes of a gossip cluster ([topology_divergence](anomaly-detection.md#topology_divergence), [partial_membership](anomaly-detection.md#partial_membership)). `false`, `0`, `no` or `off` switches it off |
+| `ANOMALY_TOPOLOGY_DIVERGENCE_NODES_PER_ZONE` | No | `1` | Nodes asked for their view per availability zone |
+| `ANOMALY_TOPOLOGY_DIVERGENCE_RANDOM_NODES` | No | `3` | Nodes asked among those without a zone, and the smallest sample |
+| `ANOMALY_TOPOLOGY_DIVERGENCE_MIN_POLLS` | No | `3` | Rounds in a row a disagreement must hold before it is raised, and rounds of agreement before it is closed |
+| `ANOMALY_TOPOLOGY_DIVERGENCE_INTERVAL_MS` | No | `5000` | Time between rounds (milliseconds), never shorter than the poll interval. A round runs on the poll nearest to it |
+| `BETTERDB_SLOT_MIGRATION` | No | `false` | Let admins run a suggested slot rebalance on Valkey 9.0+ clusters from the Anomalies page ([Running a plan](anomaly-detection.md#running-a-plan)), and approve cancelling a stuck slot migration on the [Actions page](actions.md). A warning is logged at startup when it is `true` |
+| `BETTERDB_PLACEMENT_AUTO` | No | `false` | Let admins turn on the Auto [placement mode](anomaly-detection.md#placement-modes) for a cluster on an Enterprise licence. While it is not `true`, Auto is blocked with `auto_flag_off` |
+| `BETTERDB_CONFIG_ACTIONS` | No | `false` | Let admins approve config changes on the [Actions page](actions.md). Without it the **Apply a recommended config change** kind stops at Recommend. It also needs durable storage and sign-in |
+
+### Monitor Health Gate
+
+These thresholds decide when anomaly-triggered and scheduled MONITOR captures are skipped. See [Monitor](monitor.md) for how each signal is read.
+
+| Variable                            | Required | Default    | Description                                                                                                                                            |
+| ----------------------------------- | -------- | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `MONITOR_MEMORY_PCT_THRESHOLD`      | No       | `85`       | Skip when `used_memory` reaches this percentage of `maxmemory`                                                                                         |
+| `MONITOR_RECENT_OOM_WINDOW_MS`      | No       | `300000`   | Skip when an OOM-correlated anomaly occurred within this window (milliseconds)                                                                         |
+| `MONITOR_RECENT_FAILOVER_WINDOW_MS` | No       | `120000`   | Skip when a replication role change occurred within this window (milliseconds)                                                                         |
+| `MONITOR_REPLICATION_LAG_BYTES`     | No       | `10485760` | Skip when the furthest-behind replica's acked offset is at least this many bytes from the primary offset                                               |
+| `MONITOR_REPLICA_IO_STALE_SEC`      | No       | `30`       | Skip when `master_last_io_seconds_ago` on a replica, or a replica's `lag` on a primary, is greater than this; keep it above `repl-ping-replica-period` |
+
+### Monitor Capture Limits
+
+| Variable                               | Required | Default                                                    | Description                                                                                                                                                                                                                                                                                                                                                                                                      |
+| -------------------------------------- | -------- | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `MONITOR_CAPTURE_RECONCILE_ON_STARTUP` | No       | `true` on `sqlite`/`memory`, `false` on `postgres`/`turso` | On startup, mark every capture session still `running` that this process does not own as `failed` (`api_restart`). Off by default on storage several API instances can share, because one instance cannot tell a peer's live capture from an orphan; the periodic sweep still fails rows older than the maximum capture duration plus two minutes. Set `true` only when a single API instance uses the database. |
+| `MONITOR_MAX_BYTE_CAP`                 | No       | `524288000`                                                | Largest `byteCap` a capture request may ask for (500 MB). Larger values are rejected with `400`.                                                                                                                                                                                                                                                                                                                 |
+| `MONITOR_MAX_LINE_CAP`                 | No       | `50000000`                                                 | Largest `lineCap` a capture request may ask for. Larger values are rejected with `400`.                                                                                                                                                                                                                                                                                                                          |
 
 ### Prometheus Metrics
 
@@ -279,6 +324,7 @@ Stats merged across connections (`GET /client-analytics/stats` without a connect
 | Variable                      | Required | Default | Description                                                                                                                     |
 | ------------------------------ | -------- | ------- | --------------------------------------------------------------------------------------------------------------------------------- |
 | `CLUSTER_AUTO_REGISTER_NODES` | No       | `false` | Default for whether a cluster connection auto-registers its nodes as child connections; overridable per connection. See [Cluster Auto-Registration](cluster-auto-registration.md) |
+| `CLUSTER_NODE_COMMAND_TIMEOUT_MS` | No | `5000` | How long BetterDB waits for one command sent directly to a cluster node, in milliseconds (100 to 2147483647). It applies to the client BetterDB keeps open to each node, which is shared by per-node checks, replica reads, slowlog and commandlog reads, CVE probes and cluster-wide bulk delete. When a command or a connect runs out of time, BetterDB closes its client to that node, so other reads on that client fail too, skips the node for 30 seconds and then tries it again in the background. A node that accepts connections but stops answering therefore does not hold up the poll. A command that timed out may still have run on the node |
 | `SENTINEL_AUTO_REGISTER_NODES` | No       | `false` | Default for whether a Sentinel connection auto-registers the primaries and replicas it monitors; overridable per connection. See [Sentinel Auto-Registration](sentinel-auto-registration.md) |
 
 ### Data Retention
@@ -299,7 +345,9 @@ Client analytics keeps two stores. Raw client snapshots (`client_snapshots`) fol
 
 | Variable       | Required | Default | Description                                                                                                                                                                    |
 | -------------- | -------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `FRONTEND_URL` | No       | -       | Public base URL of the web UI (e.g. `https://monitor.example.com`). Used to build "View in BetterDB" links in Slack/Discord messages; unset = messages render without the link |
+| `FRONTEND_URL` | No       | -       | Public base URL of the web UI (e.g. `https://monitor.example.com`). Used to build "View in BetterDB" links in Slack/Discord messages and the `incidentUrl` field of `anomaly.detected` and `anomaly.sequence.detected`; unset = messages render without the link and the field is left out |
+| `WEBHOOK_ALLOWED_PRIVATE_CIDRS` | No | _(empty)_ | Comma-separated IPv4/IPv6 CIDRs that webhooks may deliver to even though they are private, e.g. `10.244.0.0/16,10.96.0.0/12`. Empty = public receivers only. An invalid entry, or one that overlaps a cloud metadata or link-local range, fails startup. Ignored in cloud mode. See [Receivers on a Private Network](webhooks.md#receivers-on-a-private-network) |
+| `WEBHOOK_ALLOWED_PRIVATE_HOSTS` | No | _(empty)_ | Comma-separated hostnames, exact (`relay.internal`) or suffix wildcards (`*.svc.cluster.local`), that may resolve to a private address. Never unblocks loopback or metadata addresses. An invalid entry fails startup. Ignored in cloud mode |
 
 ### License Configuration
 
@@ -562,7 +610,8 @@ Once running, access the web interface at:
 | Endpoint                  | Description                   |
 | ------------------------- | ----------------------------- |
 | `/`                       | Web UI dashboard              |
-| `/api/health`             | Health check endpoint         |
+| `/api/health`             | Health check endpoint (waits on the monitored database) |
+| `/api/health/live`        | Liveness: answers once the API is up. A probe that sends no cookie and no `Authorization` header does not touch storage. With user control on, a request that includes either resolves the caller against storage first, so a stalled database can delay it. Probes must omit both. |
 | `/docs`                   | Swagger/OpenAPI documentation |
 | `/api/prometheus/metrics` | Prometheus metrics endpoint   |
 
@@ -585,7 +634,7 @@ curl -c cookies.txt -X POST http://localhost:3001/api/auth/sign-in/email \
 curl -b cookies.txt -c cookies.txt http://localhost:3001/api/connections
 ```
 
-These routes stay open without a session: `/api/health`, `/api/version`,
+These routes stay open without a session: `/api/health` (including `/api/health/live`), `/api/version`,
 `/api/system/workspace`, `/api/prometheus/metrics`, the Swagger UI at `/docs`, the `/api/auth` and
 `/api/invite` routes, and reads under `/api/mcp`. Writes under `/api/mcp` that apply
 changes — approving or rejecting cache and memory proposals — need a session too.

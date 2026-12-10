@@ -1,20 +1,19 @@
-import { Injectable, Logger, OnModuleInit, Inject } from '@nestjs/common';
+import { Injectable, Logger, Inject } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { clusterNodeUrl, incidentEventUrl, type ClusterNodeRef } from '@betterdb/shared';
 import { WebhookProService } from './webhook-pro.service';
 import type { StoragePort, StoredAnomalyEvent, StoredCorrelatedGroup } from '@app/common/interfaces/storage-port.interface';
+import type { AnomalyWebhookSink, CorrelatedAnomalyGroup } from '../anomaly-detection/types';
 
 /**
  * Webhook Anomaly Integration Service
  *
  * Integrates webhook dispatching with anomaly detection.
- * Dispatches webhooks when anomalies and correlated groups are detected.
+ * AnomalyService hands each event over after its first successful save.
  */
 @Injectable()
-export class WebhookAnomalyIntegrationService implements OnModuleInit {
+export class WebhookAnomalyIntegrationService implements AnomalyWebhookSink {
   private readonly logger = new Logger(WebhookAnomalyIntegrationService.name);
-  private pollInterval: NodeJS.Timeout | null = null;
-  private readonly POLL_INTERVAL_MS = 5000; // Check every 5 seconds
-  private lastCheckedTimestamp: number = Date.now();
 
   constructor(
     @Inject('STORAGE_CLIENT') private readonly storage: StoragePort,
@@ -22,84 +21,29 @@ export class WebhookAnomalyIntegrationService implements OnModuleInit {
     private readonly configService: ConfigService,
   ) {}
 
-  async onModuleInit() {
-    this.logger.log('Webhook anomaly integration service initialized');
-    this.startPolling();
-  }
-
-  onModuleDestroy() {
-    this.stopPolling();
-  }
-
-  /**
-   * Start polling for new anomalies
-   */
-  private startPolling(): void {
-    this.pollInterval = setInterval(() => {
-      this.checkForNewAnomalies().catch(error => {
-        this.logger.error('Error checking for new anomalies:', error);
-      });
-    }, this.POLL_INTERVAL_MS);
-
-    // Run immediately on start
-    this.checkForNewAnomalies().catch(error => {
-      this.logger.error('Error in initial anomaly check:', error);
-    });
-  }
-
-  /**
-   * Stop polling
-   */
-  private stopPolling(): void {
-    if (this.pollInterval) {
-      clearInterval(this.pollInterval);
-      this.pollInterval = null;
-    }
-  }
-
-  /**
-   * Check for new anomalies and dispatch webhooks
-   */
-  private async checkForNewAnomalies(): Promise<void> {
-    try {
-      const currentTime = Date.now();
-
-      // Get anomalies since last check
-      const anomalies = await this.storage.getAnomalyEvents({
-        startTime: this.lastCheckedTimestamp,
-        endTime: currentTime,
-        limit: 1000,
-      });
-
-      if (anomalies.length > 0) {
-        this.logger.debug(`Found ${anomalies.length} new anomalies to process`);
-
-        // Dispatch webhooks for each anomaly
-        for (const anomaly of anomalies) {
-          await this.dispatchAnomalyWebhook(anomaly);
-        }
-      }
-
-      // Update last checked timestamp
-      this.lastCheckedTimestamp = currentTime;
-
-    } catch (error) {
-      this.logger.error('Failed to check for new anomalies:', error);
-    }
-  }
-
   /**
    * Dispatch webhook for an anomaly event
    */
-  private async dispatchAnomalyWebhook(anomaly: StoredAnomalyEvent): Promise<void> {
-    try {
-      // command_p99 regressions are delivered by LatencyRegressionService via the dedicated
-      // latency.regression.detected event; skip the generic anomaly.detected here so one
-      // regression doesn't produce two Pro webhook deliveries for the same incident.
-      if (anomaly.metricType === 'command_p99') {
-        return;
-      }
+  async dispatchAnomalyWebhook(
+    anomaly: StoredAnomalyEvent,
+    alsoScopedTo: readonly string[] = [],
+  ): Promise<void> {
+    await this.deliver(anomaly, alsoScopedTo, true);
+  }
 
+  async dispatchScopedAnomalyWebhook(
+    anomaly: StoredAnomalyEvent,
+    connectionIds: readonly string[],
+  ): Promise<void> {
+    await this.deliver(anomaly, connectionIds, false);
+  }
+
+  private async deliver(
+    anomaly: StoredAnomalyEvent,
+    alsoScopedTo: readonly string[],
+    toStoredConnection: boolean,
+  ): Promise<void> {
+    try {
       const data = {
         anomalyId: anomaly.id,
         metricType: anomaly.metricType,
@@ -114,35 +58,64 @@ export class WebhookAnomalyIntegrationService implements OnModuleInit {
         timestamp: anomaly.timestamp,
         sourceHost: anomaly.sourceHost,
         sourcePort: anomaly.sourcePort,
+        nodeAddr: anomaly.nodeAddr,
         connectionId: anomaly.connectionId,
+        ...(anomaly.clusterWide
+          ? {
+              clusterWide: true,
+              affectedConnections: anomaly.affectedConnections,
+              scopeConnections: anomaly.scopeConnections,
+            }
+          : {}),
+        ...this.incidentLink(anomaly.id, anomaly.timestamp, anomaly.connectionId),
+        ...(anomaly.node ? { node: anomaly.node } : {}),
+        ...this.nodeLink(anomaly.node, anomaly.connectionId),
       };
 
-      // Always dispatch the generic anomaly.detected event
-      await this.webhookProService.dispatchAnomalyDetected(data);
+      // Always dispatch the generic anomaly.detected event. A slow receiver of
+      // one delivery must not hold back the copies, so they go out together.
+      await Promise.all([
+        toStoredConnection ? this.webhookProService.dispatchAnomalyDetected(data) : undefined,
+        alsoScopedTo.length > 0
+          ? this.webhookProService.dispatchAnomalyDetectedCopies(data, alsoScopedTo)
+          : undefined,
+      ]);
 
       // Dispatch specific spike events for connection and latency metrics
       if (anomaly.metricType === 'connections' && anomaly.anomalyType === 'spike') {
-        await this.webhookProService.dispatchConnectionSpike({
+        const spike = {
           currentConnections: anomaly.value,
           baseline: anomaly.baseline,
           threshold: anomaly.threshold,
           timestamp: anomaly.timestamp,
           instance: { host: anomaly.sourceHost || 'unknown', port: anomaly.sourcePort || 0 },
           connectionId: anomaly.connectionId,
-        });
+        };
+        await Promise.all([
+          toStoredConnection ? this.webhookProService.dispatchConnectionSpike(spike) : undefined,
+          alsoScopedTo.length > 0
+            ? this.webhookProService.dispatchSpikeCopies('connection.spike', spike, alsoScopedTo)
+            : undefined,
+        ]);
         this.logger.debug(`Dispatched connection.spike for anomaly ${anomaly.id}`);
       }
 
       // Latency spike = drop in ops_per_sec (fewer operations = higher latency per operation)
       if (anomaly.metricType === 'ops_per_sec' && anomaly.anomalyType === 'drop') {
-        await this.webhookProService.dispatchLatencySpike({
+        const spike = {
           currentLatency: anomaly.baseline > 0 ? anomaly.baseline / anomaly.value : 0,
           baseline: 1.0, // Normalized baseline
           threshold: anomaly.threshold,
           timestamp: anomaly.timestamp,
           instance: { host: anomaly.sourceHost || 'unknown', port: anomaly.sourcePort || 0 },
           connectionId: anomaly.connectionId,
-        });
+        };
+        await Promise.all([
+          toStoredConnection ? this.webhookProService.dispatchLatencySpike(spike) : undefined,
+          alsoScopedTo.length > 0
+            ? this.webhookProService.dispatchSpikeCopies('latency.spike', spike, alsoScopedTo)
+            : undefined,
+        ]);
         this.logger.debug(`Dispatched latency.spike for anomaly ${anomaly.id}`);
       }
 
@@ -153,6 +126,50 @@ export class WebhookAnomalyIntegrationService implements OnModuleInit {
     } catch (error) {
       this.logger.error(`Failed to dispatch webhook for anomaly ${anomaly.id}:`, error);
     }
+  }
+
+  async dispatchSequenceWebhook(group: CorrelatedAnomalyGroup): Promise<void> {
+    const anchor = group.anomalies[0];
+    if (!anchor?.connectionId) return;
+    try {
+      const label = group.pattern.replace(/_/g, ' ');
+      const nodes = [
+        ...new Map(group.anomalies.flatMap((a) => (a.node ? [[a.node.nodeId, a.node] as const] : []))).values(),
+      ];
+      await this.webhookProService.dispatchAnomalySequenceDetected({
+        correlationId: group.correlationId,
+        pattern: group.pattern,
+        severity: group.severity,
+        diagnosis: group.diagnosis,
+        recommendations: group.recommendations,
+        ...(group.values ? { values: group.values } : {}),
+        anomalyIds: group.anomalies.map((a) => a.id),
+        metricTypes: group.anomalies.map((a) => a.metricType),
+        anomalyId: anchor.id,
+        timestamp: anchor.timestamp,
+        message: `${label.charAt(0).toUpperCase()}${label.slice(1)}: ${group.diagnosis}`,
+        ...this.incidentLink(anchor.id, anchor.timestamp, anchor.connectionId),
+        ...(nodes.length > 0 ? { nodes } : {}),
+        ...this.nodeLink(anchor.node, anchor.connectionId),
+        connectionId: anchor.connectionId,
+      });
+    } catch (error) {
+      this.logger.error(`Failed to dispatch webhook for sequence ${group.correlationId}:`, error);
+    }
+  }
+
+  private incidentLink(
+    anomalyId: string,
+    at: number,
+    connectionId?: string,
+  ): { incidentUrl?: string } {
+    const baseUrl = this.configService.get<string>('FRONTEND_URL');
+    return baseUrl ? { incidentUrl: incidentEventUrl(baseUrl, anomalyId, at, connectionId) } : {};
+  }
+
+  private nodeLink(node: ClusterNodeRef | undefined, connectionId?: string): { nodeUrl?: string } {
+    const baseUrl = this.configService.get<string>('FRONTEND_URL');
+    return node && baseUrl ? { nodeUrl: clusterNodeUrl(baseUrl, node.nodeId, connectionId) } : {};
   }
 
   /**
