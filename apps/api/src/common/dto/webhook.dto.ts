@@ -102,7 +102,7 @@ export class WebhookThresholdsDto implements WebhookThresholds {
   complianceMemoryPercent?: number;
 
   @ApiPropertyOptional({
-    description: 'Slowlog count threshold (1-10000)',
+    description: 'New slow log entries in 5 minutes that trigger slowlog.threshold (1-10000)',
     example: 100,
     minimum: 1,
     maximum: 10000,
