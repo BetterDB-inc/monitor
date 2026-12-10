@@ -4,7 +4,9 @@ import {
   type PlacementGateIncident,
   type PlacementGateNode,
   type PlacementGateSignal,
+  type PlacementNodeMemory,
 } from './placement-gate';
+import { nodeMemoryFromInfo } from '../anomaly-detection/rebalance-planner';
 
 export const PLACEMENT_GATE_EVENT_TYPES: readonly string[] = [
   'cluster_state',
@@ -38,6 +40,7 @@ export interface PlacementNodeFacts {
   persistence: PlacementGateFacts['persistence'];
   replication: PlacementGateFacts['replication'];
   pingP50Ms: PlacementGateFacts['pingP50Ms'];
+  memory: PlacementGateFacts['memory'];
 }
 
 export interface PlacementIncidentsRead {
@@ -68,6 +71,7 @@ type PlacementGateContext = Pick<
   | 'targetShardIds'
   | 'moveCount'
   | 'moveBytes'
+  | 'incomingBytes'
   | 'sourceTriggerFiredAt'
   | 'quarantinedShardIds'
   | 'churnSlots'
@@ -169,6 +173,11 @@ export function forkOf(
     forkRunning:
       persistence.rdb_bgsave_in_progress === '1' || persistence.aof_rewrite_in_progress === '1',
   };
+}
+
+/** The target memory check's read of `INFO memory`, the same parse the planner uses. */
+export function memoryOf(memory: Record<string, string> | undefined): PlacementNodeMemory | null {
+  return nodeMemoryFromInfo(memory) ?? null;
 }
 
 export function replicasInSyncOf(
@@ -300,6 +309,7 @@ export function placementGateFactsOf(
     persistence: nodeFacts?.persistence ?? {},
     replication: nodeFacts?.replication ?? {},
     pingP50Ms: nodeFacts?.pingP50Ms ?? {},
+    memory: nodeFacts?.memory ?? {},
     unreadable: [...unreadable],
   };
 }
