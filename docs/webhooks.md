@@ -71,7 +71,7 @@ Advanced monitoring events for anomaly detection and performance tracking:
 
 | Event | Description | Trigger Condition |
 |-------|-------------|-------------------|
-| `slowlog.threshold` | Slow query detected | Slowlog count exceeds configured threshold |
+| `slowlog.threshold` | Slow query detected | New slow log entries in the last 5 minutes reach the configured threshold |
 | `replication.lag` | Replication lag detected | Replica lag exceeds acceptable threshold |
 | `replication.divergence` | Replica falling behind | A replica's byte gap to the primary keeps growing, stays far behind, or stops draining |
 | `replication.recovered` | Replica divergence closed | A diverged replica is back under the alert thresholds, or a divergence left open by a restart was resolved |
@@ -421,11 +421,23 @@ Escalation of an open edge, after clients start receiving `MISCONF`:
 ```json
 {
   "slowlogCount": 150,
+  "windowSeconds": 300,
   "threshold": 100,
-  "message": "Slowlog count (150) exceeds threshold (100)",
+  "message": "150 new slow log entries in the last 5 minutes (threshold 100)",
   "timestamp": 1706457600000
 }
 ```
+
+`slowlogCount` is the number of entries added to the slow log in the last `windowSeconds` (300), not the length of the log. `SLOWLOG LEN` only goes down on `SLOWLOG RESET`: once a server has had as many slow commands as `slowlog-max-len` (128 by default), it stays at that number. The alert counts new entries the same way slow log anomaly detection does:
+
+- BetterDB's own clients are left out, and so is anything matched by [`ANOMALY_SLOWLOG_IGNORE_CLIENT_PREFIXES` or `ANOMALY_SLOWLOG_IGNORE_COMMANDS`](configuration.md).
+- Entries dropped from the log before BetterDB read them are estimated, so a burst larger than the log is not capped at its size.
+- Entries already in the log when BetterDB first reads a server are not counted. This includes entries logged while BetterDB was not running.
+- The slow log is read every 30 seconds, so an alert can take that long.
+
+The alert fires when the count reaches the threshold, and can fire again after the count has dropped below 90% of it (see `hysteresisFactor`).
+
+**Upgrading.** Before this change the threshold was compared with `SLOWLOG LEN`. A threshold you set keeps its number and now means new entries in 5 minutes, so check any value you chose to match the size of the log.
 
 #### replication.lag (Pro)
 
@@ -1309,7 +1321,7 @@ Override default alert thresholds per webhook. This enables different notificati
 | `memoryCriticalPercent` | integer | 90 | `memory.critical` |
 | `connectionCriticalPercent` | integer | 90 | `connection.critical` |
 | `complianceMemoryPercent` | integer | 80 | `compliance.alert` |
-| `slowlogCount` | integer | 100 | `slowlog.threshold` |
+| `slowlogCount` | integer | 100 | `slowlog.threshold` (new entries in 5 minutes) |
 | `replicationLagSeconds` | integer | 10 | `replication.lag` |
 | `latencySpikeMs` | integer | 0 (auto) | `latency.spike` |
 | `connectionSpikeCount` | integer | 0 (auto) | `connection.spike` |
@@ -1381,7 +1393,7 @@ The following events use configurable thresholds with hysteresis:
 |-------|-------------------|------------|
 | `memory.critical` | 90% | `memoryCriticalPercent` |
 | `connection.critical` | 90% | `connectionCriticalPercent` |
-| `slowlog.threshold` (Pro) | 100 entries | `slowlogCount` |
+| `slowlog.threshold` (Pro) | 100 new entries in 5 minutes | `slowlogCount` |
 | `replication.lag` (Pro) | 10 seconds | `replicationLagSeconds` |
 | `latency.spike` (Pro) | 0 (auto) | `latencySpikeMs` |
 | `connection.spike` (Pro) | 0 (auto) | `connectionSpikeCount` |
