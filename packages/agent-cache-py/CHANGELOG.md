@@ -45,9 +45,10 @@
 - `CachedModel` now subclasses the Agents SDK `Model` (when `openai-agents` is
   installed), so `Agent(model=CachedModel(...))` is accepted by current
   Agents SDK versions instead of raising `TypeError`. It also forwards
-  `close()`, `_cleanup_on_run_end()` and `get_retry_advice()` to the wrapped
-  model, so provider retry-after advice is preserved on both the streaming and
-  non-streaming paths.
+  `close()`, `_cleanup_on_run_end()`, `get_retry_advice()` and (Agents SDK
+  ≥0.25) `get_default_model_settings()` / `_get_request_settings()` to the
+  wrapped model, so provider retry-after advice and provider-specific model
+  settings are preserved on both the streaming and non-streaming paths.
   `CachedModelProvider` was unaffected.
 - `get_response()` no longer stores responses with neither text nor a tool call
   (e.g. reasoning-only or empty text), which previously cached `contentBlocks=[]`

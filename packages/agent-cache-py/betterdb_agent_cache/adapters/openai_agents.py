@@ -642,9 +642,10 @@ class CachedModel(_ModelBase):
     def __getattr__(self, name: str) -> Any:
         return getattr(self._model, name)
 
-    # Model defines close(), _cleanup_on_run_end() and get_retry_advice() as concrete
-    # defaults, which would shadow __getattr__ delegation; forward them so the wrapped
-    # model still releases its resources and surfaces provider retry advice.
+    # Model defines close(), _cleanup_on_run_end(), get_retry_advice() and (agents >= 0.25)
+    # get_default_model_settings() / _get_request_settings() as concrete defaults, which
+    # would shadow __getattr__ delegation; forward them so the wrapped model still
+    # releases its resources, surfaces provider retry advice and shapes its own settings.
     async def close(self) -> None:
         close = getattr(self._model, "close", None)
         if close is not None:
@@ -660,6 +661,34 @@ class CachedModel(_ModelBase):
         would otherwise shadow ``__getattr__`` and drop provider retry-after advice."""
         advice = getattr(self._model, "get_retry_advice", None)
         return advice(request) if advice is not None else None
+
+    def get_default_model_settings(self) -> Any:
+        """Forward to the wrapped model (agents >= 0.25). Without this the base
+        implementation runs against ``CachedModel`` and ignores provider overrides
+        (LiteLLM, any-llm) that resolve defaults from a namespaced model name."""
+        defaults = getattr(self._model, "get_default_model_settings", None)
+        return defaults() if defaults is not None else None
+
+    def _get_request_settings(
+        self,
+        settings: Any,
+        *,
+        prompt: Any = None,
+        has_tools: bool = False,
+        implicit_fields: set[str] | None = None,
+    ) -> Any:
+        """Forward to the wrapped model (agents >= 0.25). The Runner calls this before
+        get_response()/stream_response(), so the adjusted settings are what reaches the
+        cache key, identically on both paths. Falls back to the base no-op."""
+        adjust = getattr(self._model, "_get_request_settings", None)
+        if adjust is None:
+            return settings
+        return adjust(
+            settings,
+            prompt=prompt,
+            has_tools=has_tools,
+            implicit_fields=implicit_fields if implicit_fields is not None else set(),
+        )
 
     async def stream_response(
         self,
