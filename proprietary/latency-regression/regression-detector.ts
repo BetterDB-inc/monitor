@@ -165,6 +165,16 @@ export class RegressionDetector {
   private sustained = new Map<string, SustainedState>();
   private flagged = new Map<string, FlaggedCommand>();
   private readonly ignoreCommands: ReadonlySet<string>;
+  /** Basis of the previous evaluate(); a change restarts the sustained streaks. */
+  private lastBasis: RegressionBasis | undefined;
+  /** Messages for the service to log; drained after every evaluate(). */
+  private notices: string[] = [];
+
+  drainNotices(): string[] {
+    const out = this.notices;
+    this.notices = [];
+    return out;
+  }
 
   constructor(options: RegressionDetectorOptions = {}) {
     this.ignoreCommands = options.ignoreCommands ?? new Set(ADMIN_COMMANDS);
@@ -172,6 +182,11 @@ export class RegressionDetector {
 
   evaluate(input: DetectorInput): RegressionFinding[] {
     const { nowMs, samples } = input;
+    const inputBasis = input.basis ?? 'cumulative';
+    if (this.lastBasis !== undefined && this.lastBasis !== inputBasis) {
+      this.resetSustainedStreaks();
+    }
+    this.lastBasis = inputBasis;
     for (const state of this.sustained.values()) state.degraded = null;
     if (samples.length === 0) return [];
 
@@ -226,6 +241,17 @@ export class RegressionDetector {
     }
 
     return findings;
+  }
+
+  /**
+   * Streak counters built on one basis must not carry into the other. Cooldown (lastFiredAt) and
+   * the degraded verdict are kept, so a switch can't re-send an alert that already fired.
+   */
+  private resetSustainedStreaks(): void {
+    for (const state of this.sustained.values()) {
+      state.consecutive = 0;
+      state.lastCountedAt = -1;
+    }
   }
 
   isDegraded(): boolean | null {
@@ -392,11 +418,28 @@ export class RegressionDetector {
       // (or the reverse) can fake or hide an upgrade regression. Rebuild from this poll's samples,
       // which carry serverVersion in both modes, and restart the streaks. Done for fired windows
       // too, because evaluateSustained judges the commands they own against these baselines.
-      upgrade.baselines = this.computeUpgradeBaselines(
+      const rebuilt = this.computeUpgradeBaselines(
         input.samples,
         upgrade.fromVersion,
         upgrade.openedAtMs,
       );
+      // No pre-upgrade samples of the new basis (e.g. +latency|histogram granted after the
+      // upgrade) would leave the window empty: it would stop owning its commands and never fire.
+      // Keep the old baseline for those commands. A cumulative P99 approximates the steady-state
+      // interval P99 of a stationary workload, and pooled samples cover >= 1000 calls.
+      const carried: string[] = [];
+      for (const [command, baseline] of upgrade.baselines) {
+        if (!rebuilt.has(command)) {
+          rebuilt.set(command, baseline);
+          carried.push(command);
+        }
+      }
+      if (carried.length > 0) {
+        this.notices.push(
+          `upgrade ${upgrade.fromVersion} -> ${upgrade.toVersion}: no ${basis} samples from before the upgrade for ${carried.join(', ')}; keeping their ${upgrade.basis} baseline`,
+        );
+      }
+      upgrade.baselines = rebuilt;
       upgrade.basis = basis;
       upgrade.consecutive.clear();
       upgrade.lastCountedAt.clear();
@@ -415,11 +458,14 @@ export class RegressionDetector {
       // not reset the streak, or a genuine post-major regression could never reach
       // CONSECUTIVE_REQUIRED. A rollback below the target major (9 -> 8) fails this check and
       // resets the streak, which is correct — that is no longer a post-upgrade sample.
-      const fresh =
-        latest !== undefined &&
-        latest.capturedAt >= nowMs - STALE_SAMPLE_MS &&
-        parseMajorVersion(latest.serverVersion) >= parseMajorVersion(upgrade.toVersion);
-      if (!fresh) {
+      if (latest === undefined) {
+        upgrade.consecutive.set(command, 0);
+        continue;
+      }
+      // A stale newest sample holds the streak: pooled samples of a slow command arrive minutes
+      // apart, and polls (or a basis hold) in between must not erase the count.
+      if (latest.capturedAt < nowMs - STALE_SAMPLE_MS) continue;
+      if (parseMajorVersion(latest.serverVersion) < parseMajorVersion(upgrade.toVersion)) {
         upgrade.consecutive.set(command, 0);
         continue;
       }
@@ -534,6 +580,9 @@ export class RegressionDetector {
         continue;
       }
 
+      // A stale newest sample holds the streak (see evaluateUpgrade); only a fresh sample with
+      // no usable baseline, or no sample at all, restarts it.
+      if (latest !== undefined && !fresh) continue;
       if (!usable) {
         state.consecutive = 0;
         continue;

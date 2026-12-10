@@ -917,3 +917,119 @@ describe('upgrade baselines and basis changes', () => {
     expect(findings[0].commands[0]).toMatchObject({ baselineP99Us: 1000, currentP99Us: 4000 });
   });
 });
+
+describe('streaks across polls with no new sample', () => {
+  it('holds the sustained streak while the newest sample is already counted or stale', () => {
+    const sim = new Sim();
+    for (let i = 0; i < 40; i++) {
+      sim.now += MINUTE;
+      sim.addSample(1000, '8.1.0');
+    }
+    const evaluate = () =>
+      sim.detector.evaluate({
+        nowMs: sim.now,
+        samples: sim.samples,
+        callsPerMin: sim.callsPerMin,
+        clusterRefreshDeltas: [],
+        basis: 'interval',
+      });
+    for (let i = 0; i < CONSECUTIVE_REQUIRED - 1; i++) {
+      sim.now += MINUTE;
+      sim.addSample(5000, '8.1.0');
+      expect(evaluate()).toEqual([]);
+    }
+    // A slow command's next pooled sample is minutes away: polls see nothing new, then stale.
+    for (let i = 0; i < 6; i++) {
+      sim.now += MINUTE;
+      expect(evaluate()).toEqual([]);
+    }
+    sim.now += MINUTE;
+    sim.addSample(5000, '8.1.0');
+    expect(evaluate()).toHaveLength(1);
+  });
+});
+
+describe('upgrade baselines with no pre-upgrade samples of the new basis (review R394)', () => {
+  /** Window opened under cumulative; interval samples exist only from after the upgrade. */
+  function setup() {
+    const sim = new Sim();
+    const evaluate = (samples: CommandP99Point[], basis: 'interval' | 'cumulative') =>
+      sim.detector.evaluate({
+        nowMs: sim.now,
+        samples,
+        callsPerMin: sim.callsPerMin,
+        clusterRefreshDeltas: [],
+        basis,
+      });
+    for (let i = 0; i < 6; i++) {
+      sim.now += MINUTE;
+      sim.addSample(1000, '8.1.0');
+      evaluate(sim.samples, 'cumulative');
+    }
+    sim.now += MINUTE;
+    sim.addSample(1000, '9.0.0');
+    evaluate(sim.samples, 'cumulative'); // window opens, cumulative baseline 1000us
+    sim.detector.drainNotices();
+    const interval: CommandP99Point[] = [];
+    const intervalTick = () => {
+      sim.now += MINUTE;
+      interval.push({ command: 'hmget', p99Us: 4000, serverVersion: '9.0.0', capturedAt: sim.now });
+      return evaluate(interval, 'interval');
+    };
+    return { sim, intervalTick };
+  }
+
+  it('keeps the previous baseline and still fires', () => {
+    const { intervalTick } = setup();
+    const findings: RegressionFinding[] = [];
+    for (let i = 0; i < CONSECUTIVE_REQUIRED + 1; i++) findings.push(...intervalTick());
+    const upgrade = findings.filter((f) => f.kind === 'upgrade_regression');
+    expect(upgrade).toHaveLength(1);
+    expect(upgrade[0]).toMatchObject({ basis: 'interval' });
+    expect(upgrade[0].commands[0]).toMatchObject({ baselineP99Us: 1000, currentP99Us: 4000 });
+  });
+
+  it('queues one notice naming the carried commands', () => {
+    const { sim, intervalTick } = setup();
+    intervalTick();
+    const notices = sim.detector.drainNotices();
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toContain('keeping their cumulative baseline');
+    expect(notices[0]).toContain('hmget');
+    intervalTick();
+    expect(sim.detector.drainNotices()).toEqual([]);
+  });
+});
+
+describe('basis switch', () => {
+  it('restarts the sustained streak when the basis changes', () => {
+    const sim = new Sim();
+    for (let i = 0; i < 40; i++) {
+      sim.now += MINUTE;
+      sim.addSample(1000, '8.1.0');
+    }
+    const evaluate = (basis: 'interval' | 'cumulative') =>
+      sim.detector.evaluate({
+        nowMs: sim.now,
+        samples: sim.samples,
+        callsPerMin: sim.callsPerMin,
+        clusterRefreshDeltas: [],
+        basis,
+      });
+    for (let i = 0; i < CONSECUTIVE_REQUIRED - 1; i++) {
+      sim.now += MINUTE;
+      sim.addSample(5000, '8.1.0');
+      expect(evaluate('interval')).toEqual([]);
+    }
+    sim.now += MINUTE;
+    sim.addSample(5000, '8.1.0');
+    expect(evaluate('cumulative')).toEqual([]); // streak restarted at 1
+    for (let i = 0; i < CONSECUTIVE_REQUIRED - 1; i++) {
+      sim.now += MINUTE;
+      sim.addSample(5000, '8.1.0');
+      const f = evaluate('cumulative');
+      if (i < CONSECUTIVE_REQUIRED - 2) expect(f).toEqual([]);
+      else expect(f).toHaveLength(1);
+    }
+  });
+});

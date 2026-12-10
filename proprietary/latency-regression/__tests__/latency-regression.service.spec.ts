@@ -326,7 +326,7 @@ describe('LatencyRegressionService', () => {
 
   describe('per-interval basis (LATENCY HISTOGRAM deltas)', () => {
     const BUCKETS = [256, 512, 1024, 2048, 4096, 8192];
-    const CALLS_PER_MIN = 120;
+    const CALLS_PER_MIN = 1000;
     let histograms: any[];
     let cumulativeCalls: number;
     let cumulative: Record<string, number>;
@@ -440,17 +440,20 @@ describe('LatencyRegressionService', () => {
       for (const p of recent) expect(p.capturedAt - p.startedAt).toBe(MINUTE);
     });
 
-    it('falls back to cumulative when histogram rows stop arriving', async () => {
+    it('falls back to cumulative only after the rows have been stale for BASIS_SWITCH_POLLS polls', async () => {
       const service = await makeService();
       for (let i = 0; i < 5; i++) await pollMinute(service, 256);
       expect((service as any).basisLogged.get('conn-1')).toBe('interval');
-      storage.getCommandStatsHistory.mockClear();
-      for (let i = 0; i < 3; i++) {
+      const pollWithoutHistogram = async () => {
         now += MINUTE;
         samples.push(mkSample(200, '8.1.0')); // latencystats keeps coming, histograms don't
         await (service as any).pollConnection(ctx());
-      }
-
+      };
+      // Rows go stale on the 3rd poll (180s > 150s); the basis holds for two more.
+      for (let i = 0; i < 4; i++) await pollWithoutHistogram();
+      expect((service as any).basisLogged.get('conn-1')).toBe('interval');
+      storage.getCommandStatsHistory.mockClear();
+      await pollWithoutHistogram();
       expect((service as any).basisLogged.get('conn-1')).toBe(
         'cumulative:histogram rows are stale',
       );
@@ -467,15 +470,17 @@ describe('LatencyRegressionService', () => {
       await (service as any).pollConnection(ctx());
     }
 
-    it('reports too few calls, not stale rows, when a busy node goes quiet', async () => {
+    it('stays on interval while a busy node is briefly quiet, then reports too few calls', async () => {
       const service = await makeService();
       for (let i = 0; i < 5; i++) await pollMinute(service, 256);
       expect((service as any).basisLogged.get('conn-1')).toBe('interval');
-
       for (let i = 0; i < 3; i++) await pollQuietMinute(service);
-
+      expect((service as any).basisLogged.get('conn-1')).toBe('interval');
+      // Once the newest sample is older than MAX_POOL_SPAN_MS + STALE_SAMPLE_MS (~32.5 min) and
+      // BASIS_SWITCH_POLLS polls agree, the connection falls back.
+      for (let i = 0; i < 35; i++) await pollQuietMinute(service);
       expect((service as any).basisLogged.get('conn-1')).toBe(
-        'cumulative:too few calls per interval',
+        'cumulative:too few calls to fill a sample',
       );
     });
 
@@ -484,7 +489,7 @@ describe('LatencyRegressionService', () => {
       for (let i = 0; i < 3; i++) await pollQuietMinute(service);
 
       expect((service as any).basisLogged.get('conn-1')).toBe(
-        'cumulative:too few calls per interval',
+        'cumulative:too few calls to fill a sample',
       );
     });
 
@@ -530,6 +535,60 @@ describe('LatencyRegressionService', () => {
 
       expect((service as any).intervals.has('conn-1')).toBe(false);
       expect((service as any).basisLogged.has('conn-1')).toBe(false);
+      expect((service as any).basisState.has('conn-1')).toBe(false);
+      expect((service as any).readFailing.has('conn-1')).toBe(false);
+    });
+
+    it('keeps the interval basis through a failed read every 4th poll and still fires (review R307/R316)', async () => {
+      const service = await makeService();
+      let poll = 0;
+      const flakyPoll = async (bucket: number) => {
+        if (++poll % 4 === 0) storage.getLatencyHistograms.mockRejectedValueOnce(new Error('flaky'));
+        await pollMinute(service, bucket);
+      };
+      for (let i = 0; i < 60; i++) await flakyPoll(256);
+      expect((service as any).basisLogged.get('conn-1')).toBe('interval');
+      for (let i = 0; i < 8; i++) await flakyPoll(4096);
+      expect((service as any).basisLogged.get('conn-1')).toBe('interval');
+      expect(storage.saveAnomalyEvent).toHaveBeenCalledTimes(1);
+      const payload = webhook.dispatchLatencyRegressionDetected.mock.calls[0][0];
+      expect(payload.basis).toBe('interval');
+      // The read after each failure caught up: one sample per minute, no gaps.
+      const recent = (service as any).intervals.get('conn-1').points.slice(-20);
+      for (let i = 1; i < recent.length; i++) {
+        expect(recent[i].capturedAt - recent[i - 1].capturedAt).toBe(MINUTE);
+      }
+    });
+
+    it('keeps the interval basis through a short histogram gap (review R315)', async () => {
+      const service = await makeService();
+      for (let i = 0; i < 10; i++) await pollMinute(service, 256);
+      for (let i = 0; i < 3; i++) {
+        now += MINUTE;
+        samples.push(mkSample(200, '8.1.0'));
+        await (service as any).pollConnection(ctx());
+      }
+      for (let i = 0; i < 3; i++) await pollMinute(service, 256);
+      expect((service as any).basisLogged.get('conn-1')).toBe('interval');
+    });
+
+    it('pools a 120 calls/min command and fires once five pooled samples regress', async () => {
+      const service = await makeService();
+      const slowPoll = async (bucket: number) => {
+        now += MINUTE;
+        samples.push(mkSample(200, '8.1.0'));
+        addHistogramMinute(bucket, 120);
+        await (service as any).pollConnection(ctx());
+      };
+      for (let i = 0; i < 400; i++) await slowPoll(256); // ~44 pooled baseline samples
+      expect(storage.saveAnomalyEvent).not.toHaveBeenCalled();
+      for (let i = 0; i < 4 * 9; i++) await slowPoll(4096); // 4 regressed pools: not yet
+      expect(storage.saveAnomalyEvent).not.toHaveBeenCalled();
+      for (let i = 0; i < 14; i++) await slowPoll(4096);
+      expect(storage.saveAnomalyEvent).toHaveBeenCalledTimes(1);
+      const payload = webhook.dispatchLatencyRegressionDetected.mock.calls[0][0];
+      expect(payload.basis).toBe('interval');
+      expect(payload.commands[0].callsPerMin).toBeCloseTo(120, 0);
     });
   });
 });
