@@ -39,6 +39,14 @@ Limitations
   per-part added/delta/done, completed). The replayed ``Response`` has
   ``id=None`` (like a non-streamed hit, so ``previous_response_id`` chaining is
   never pointed at a cache entry) and its usage reports zero model requests.
+* Direct callers of ``stream_response()`` who stop early should close the
+  iterator (``async with contextlib.aclosing(model.stream_response(...))`` or
+  ``await it.aclose()``). Python does not close an async generator on ``break``
+  while it is still referenced, so the upstream HTTP stream stays open until
+  then. ``Runner.run_streamed`` already does this.
+* Cache-hit request counts rely on the Agents SDK reading
+  ``_agents_sdk_request_count`` (0.24+). Older SDKs count a streamed hit as one
+  request in ``usage``; token counts are unaffected.
 * Responses with neither text nor a tool call (e.g. reasoning-only, empty text)
   are never stored, on either path. An existing entry with no answer is treated
   as a miss and overwritten.
@@ -185,8 +193,21 @@ async def prepare_params(
         result["parallel_tool_calls"] = settings["parallel_tool_calls"]
     if settings.get("reasoning") is not None:
         result["reasoning"] = settings["reasoning"]
+        # llm_cache_hash() reads ``reasoning_effort``, not ``reasoning``; without this,
+        # requests that differ only in effort would share one entry.
+        effort = _reasoning_effort(settings["reasoning"])
+        if effort is not None:
+            result["reasoning_effort"] = effort
 
     return result
+
+
+def _reasoning_effort(reasoning: Any) -> str | None:
+    """Effort from an SDK ``Reasoning`` object or a plain dict, else ``None``."""
+    effort = reasoning.get("effort") if isinstance(reasoning, dict) else getattr(
+        reasoning, "effort", None,
+    )
+    return str(effort) if effort is not None else None
 
 
 def _parse_args(args: Any) -> dict[str, Any]:
@@ -513,11 +534,23 @@ async def _aclosing(stream: Any) -> Any:
 
     Guarantees the upstream stream (and its HTTP connection) is closed as soon as
     our generator exits — normal drain, consumer ``aclose()``/break, cancellation,
-    or upstream error — instead of whenever GC finalizes it.
+    or upstream error — instead of whenever GC finalizes it. If closing fails while
+    an exception is already propagating, the close error is logged and the original
+    exception is re-raised.
     """
     try:
         yield stream
-    finally:
+    except BaseException:
+        # An upstream error or cancellation is in flight: still close, but never let a
+        # secondary close failure replace it.
+        aclose = getattr(stream, "aclose", None)
+        if aclose is not None:
+            try:
+                await aclose()
+            except Exception as close_exc:  # noqa: BLE001 - never mask the in-flight error
+                _LOGGER.warning("agent-cache: closing upstream stream failed: %s", close_exc)
+        raise
+    else:
         aclose = getattr(stream, "aclose", None)
         if aclose is not None:
             await aclose()
@@ -721,7 +754,7 @@ class CachedModel(_ModelBase):
             system_instructions, input, model_name, model_settings, self._opts,
         )
 
-        cached = await self._cache.llm.check(params)
+        cached = await self._check_fail_open(params)
         # Entries without an answer (pre-gate reasoning-only stores) are treated as a miss and overwritten.
         # check() has already counted this as a hit; acceptable for a one-time self-heal.
         if cached.hit and _is_replayable_hit(cached):
@@ -786,6 +819,15 @@ class CachedModel(_ModelBase):
             return
         await self._store_stream_result(params, _with_output(terminal_response, output))
 
+    async def _check_fail_open(self, params: Any) -> Any:
+        """Cache lookup that treats a Valkey failure as a miss, so an unreachable
+        cache never stops a run. Cancellation propagates."""
+        try:
+            return await self._cache.llm.check(params)
+        except ValkeyCommandError as exc:
+            _LOGGER.warning("agent-cache lookup failed; calling the model: %s", exc)
+            return SimpleNamespace(hit=False)
+
     async def _store_stream_result(self, params: Any, response: Any) -> None:
         """Persist a completed streamed response. Fail-open: never raises."""
         try:
@@ -833,7 +875,7 @@ class CachedModel(_ModelBase):
             system_instructions, input, model_name, model_settings, self._opts,
         )
 
-        cached = await self._cache.llm.check(params)
+        cached = await self._check_fail_open(params)
         # Entries without an answer (pre-gate reasoning-only stores) are treated as a miss and overwritten.
         # check() has already counted this as a hit; acceptable for a one-time self-heal.
         if cached.hit and _is_replayable_hit(cached):

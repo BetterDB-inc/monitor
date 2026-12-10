@@ -56,6 +56,16 @@
   share one store gate, and an existing entry with no answer is treated as a
   miss and overwritten. Tool-call entries from `get_response()` (#149) are
   unaffected.
+- Reasoning effort is now part of the LLM cache key for the Agents SDK adapter
+  (`reasoning.effort` → `reasoning_effort`). Previously requests that differed
+  only in effort shared one entry. Existing entries stored with a reasoning
+  effort miss once and are re-stored under the new key.
+- A Valkey lookup failure is treated as a cache miss on both `get_response()`
+  and `stream_response()`: the model is called instead of the run failing.
+- If closing the upstream stream fails while an upstream error or
+  cancellation is propagating, the original exception is kept and the close
+  error is logged.
+
 
 ## [0.11.0] - 2026-07-10
 
