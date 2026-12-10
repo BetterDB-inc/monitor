@@ -40,9 +40,9 @@ Image reference. An empty tag resolves to "<appVersion>-no-ai" - the standard
 {{- end -}}
 
 {{/*
-Name of the chart-managed Secret (db password / storage URL / license key).
-Only rendered when at least one of those values is set inline; bring-your-own
-existingSecret references bypass it entirely.
+Name of the chart-managed Secret (db password / storage URL / license key /
+metrics token). Only rendered when at least one of those values is set inline;
+bring-your-own existingSecret references bypass it entirely.
 */}}
 {{- define "betterdb-monitor.secretName" -}}
 {{- printf "%s" (include "betterdb-monitor.fullname" .) -}}
