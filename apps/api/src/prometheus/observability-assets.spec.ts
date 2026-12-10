@@ -483,12 +483,35 @@ describe('Prometheus alert rules (docs/alertmanager-rules.yml)', () => {
     );
   }
 
+  /** Label names inside every `without (...)` clause of the expression. */
+  function withoutClauses(expr: string): string[][] {
+    return [...expr.matchAll(/\bwithout\s*\(([^)]*)\)/g)].map((match) =>
+      match[1]
+        .split(',')
+        .map((label) => label.trim())
+        .filter(Boolean),
+    );
+  }
+
   function templatedLabels(rule: AlertRule): string[] {
     const text = Object.values(rule.annotations ?? {}).join('\n');
     return [...new Set([...text.matchAll(/\$labels\.([a-zA-Z_][a-zA-Z0-9_]*)/g)].map((m) => m[1]))];
   }
 
   const rules = loadRules();
+
+  // Every guard below is only as strong as these two parsers. A pattern that
+  // never matches (as a stray control byte in place of \b once did) would let
+  // every rule pass, so pin what they extract.
+  it('parses by() and without() clauses', () => {
+    expect(byClauses('sum by (namespace, job, connection) (x)')).toEqual([
+      ['namespace', 'job', 'connection'],
+    ]);
+    expect(byClauses('sum without (state) (x)')).toEqual([]);
+    expect(withoutClauses('sum without (state) (x)')).toEqual([['state']]);
+    expect(withoutClauses('sum without(state, node)(x)')).toEqual([['state', 'node']]);
+    expect(withoutClauses('sum by (connection) (x)')).toEqual([]);
+  });
 
   // Fleet-wide per monitor: thresholds count across connections, so these
   // aggregate by (namespace, job) and name the monitor, not a connection.
@@ -563,12 +586,7 @@ describe('Prometheus alert rules (docs/alertmanager-rules.yml)', () => {
   it.each(rules.map((rule) => [rule.alert, rule] as const))(
     '%s does not template a label it aggregates away with without()',
     (_name, rule) => {
-      const dropped = [...rule.expr.matchAll(/without\s*\(([^)]*)\)/g)].flatMap((m) =>
-        m[1]
-          .split(',')
-          .map((l) => l.trim())
-          .filter(Boolean),
-      );
+      const dropped = withoutClauses(rule.expr).flat();
       for (const label of templatedLabels(rule)) {
         expect(dropped).not.toContain(label);
       }
