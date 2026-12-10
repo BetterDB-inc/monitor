@@ -979,22 +979,43 @@ describe('upgrade baselines with no pre-upgrade samples of the new basis (review
     return { sim, intervalTick };
   }
 
-  it('keeps the previous baseline and still fires', () => {
+  it('does not compare the cumulative baseline against interval samples (review: mixed-basis alert)', () => {
+    // Lifetime P99 1ms, recent interval P99 steady at 4ms: no upgrade regression.
     const { intervalTick } = setup();
     const findings: RegressionFinding[] = [];
-    for (let i = 0; i < CONSECUTIVE_REQUIRED + 1; i++) findings.push(...intervalTick());
+    for (let i = 0; i < CONSECUTIVE_REQUIRED + 3; i++) findings.push(...intervalTick());
+    expect(findings.filter((f) => f.kind === 'upgrade_regression')).toEqual([]);
+  });
+
+  it('restores the set-aside baseline when its basis returns, so the window can still fire', () => {
+    const { sim, intervalTick } = setup();
+    intervalTick();
+    const findings: RegressionFinding[] = [];
+    for (let i = 0; i < CONSECUTIVE_REQUIRED + 1; i++) {
+      sim.now += MINUTE;
+      sim.addSample(4000, '9.0.0');
+      findings.push(
+        ...sim.detector.evaluate({
+          nowMs: sim.now,
+          samples: sim.samples,
+          callsPerMin: sim.callsPerMin,
+          clusterRefreshDeltas: [],
+          basis: 'cumulative',
+        }),
+      );
+    }
     const upgrade = findings.filter((f) => f.kind === 'upgrade_regression');
     expect(upgrade).toHaveLength(1);
-    expect(upgrade[0]).toMatchObject({ basis: 'interval' });
+    expect(upgrade[0]).toMatchObject({ basis: 'cumulative' });
     expect(upgrade[0].commands[0]).toMatchObject({ baselineP99Us: 1000, currentP99Us: 4000 });
   });
 
-  it('queues one notice naming the carried commands', () => {
+  it('queues one notice naming the set-aside commands', () => {
     const { sim, intervalTick } = setup();
     intervalTick();
     const notices = sim.detector.drainNotices();
     expect(notices).toHaveLength(1);
-    expect(notices[0]).toContain('keeping their cumulative baseline');
+    expect(notices[0]).toContain('not compared against interval samples');
     expect(notices[0]).toContain('hmget');
     intervalTick();
     expect(sim.detector.drainNotices()).toEqual([]);

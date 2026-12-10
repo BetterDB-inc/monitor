@@ -139,6 +139,12 @@ interface UpgradeWindowState {
   consecutive: Map<string, number>;
   /** capturedAt of the last sample counted toward `consecutive`, per command. */
   lastCountedAt: Map<string, number>;
+  /**
+   * Baselines a rebuild had nothing for, kept with the basis they were measured on. They are
+   * never compared against samples of another basis; one comes back into `baselines` when a
+   * later rebuild runs on its basis again.
+   */
+  retained: Map<string, { p99Us: number; basis: RegressionBasis }>;
   fired: boolean;
 }
 
@@ -354,6 +360,7 @@ export class RegressionDetector {
       basis,
       consecutive: new Map(),
       lastCountedAt: new Map(),
+      retained: new Map(),
       fired: false,
     };
     this.sustained.clear();
@@ -423,20 +430,24 @@ export class RegressionDetector {
         upgrade.fromVersion,
         upgrade.openedAtMs,
       );
-      // No pre-upgrade samples of the new basis (e.g. +latency|histogram granted after the
-      // upgrade) would leave the window empty: it would stop owning its commands and never fire.
-      // Keep the old baseline for those commands. A cumulative P99 approximates the steady-state
-      // interval P99 of a stationary workload, and pooled samples cover >= 1000 calls.
-      const carried: string[] = [];
-      for (const [command, baseline] of upgrade.baselines) {
-        if (!rebuilt.has(command)) {
-          rebuilt.set(command, baseline);
-          carried.push(command);
-        }
+      // A command with no pre-upgrade samples of the new basis (e.g. +latency|histogram granted
+      // after the upgrade) must not be judged against its old-basis baseline: a lifetime
+      // cumulative P99 against pooled interval P99s can raise a false upgrade alert and use up the
+      // window's one finding. Set that baseline aside with its basis instead. The window stops
+      // owning the command, so sustained detection (which uses same-basis samples) covers it, and
+      // the baseline returns if a later rebuild runs on its basis again.
+      for (const [command, p99Us] of upgrade.baselines) {
+        if (!rebuilt.has(command)) upgrade.retained.set(command, { p99Us, basis: upgrade.basis });
       }
-      if (carried.length > 0) {
+      for (const [command, kept] of upgrade.retained) {
+        if (kept.basis !== basis) continue;
+        if (!rebuilt.has(command)) rebuilt.set(command, kept.p99Us);
+        upgrade.retained.delete(command);
+      }
+      const setAside = [...upgrade.retained.keys()].filter((command) => !rebuilt.has(command));
+      if (setAside.length > 0) {
         this.notices.push(
-          `upgrade ${upgrade.fromVersion} -> ${upgrade.toVersion}: no ${basis} samples from before the upgrade for ${carried.join(', ')}; keeping their ${upgrade.basis} baseline`,
+          `upgrade ${upgrade.fromVersion} -> ${upgrade.toVersion}: no ${basis} samples from before the upgrade for ${setAside.join(', ')}; their baseline from another basis is not compared against ${basis} samples, so only sustained detection covers them until that basis returns`,
         );
       }
       upgrade.baselines = rebuilt;
