@@ -66,6 +66,7 @@ export {
 } from '../../../proprietary/placement/placement-proposer';
 export { quarantinedShardIds } from '../../../proprietary/placement/placement-rollback';
 export { nodeCpuBeforeOf } from '../../../proprietary/placement/placement-node-cpu';
+export { staleClientsOf } from '../../../proprietary/placement/placement-redirects';
 export {
   PLACEMENT_GUARD_PING_MS,
   pingBaselineFrom,
@@ -78,6 +79,7 @@ export {
   type PlacementGateFacts,
   type PlacementGateIncident,
   type PlacementGateSignal,
+  type PlacementNodeMemory,
   PLACEMENT_EPOCH_WINDOW_MS,
   insideMaintenanceWindow,
   placementGate,
@@ -121,6 +123,7 @@ export const PINNED_FILES = [
   'proprietary/placement/placement-node-cpu.ts',
   'proprietary/placement/placement-primaries.ts',
   'proprietary/placement/placement-proposer.ts',
+  'proprietary/placement/placement-redirects.ts',
   'proprietary/placement/placement-rollback.ts',
   'proprietary/placement/placement-runner.ts',
   'proprietary/placement/placement-steps.ts',

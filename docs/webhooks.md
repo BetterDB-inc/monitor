@@ -71,7 +71,7 @@ Advanced monitoring events for anomaly detection and performance tracking:
 
 | Event | Description | Trigger Condition |
 |-------|-------------|-------------------|
-| `slowlog.threshold` | Slow query detected | Slowlog count exceeds configured threshold |
+| `slowlog.threshold` | Slow query detected | New slow log entries in the last 5 minutes reach the configured threshold |
 | `replication.lag` | Replication lag detected | Replica lag exceeds acceptable threshold |
 | `replication.divergence` | Replica falling behind | A replica's byte gap to the primary keeps growing, stays far behind, or stops draining |
 | `replication.recovered` | Replica divergence closed | A diverged replica is back under the alert thresholds, or a divergence left open by a restart was resolved |
@@ -421,11 +421,23 @@ Escalation of an open edge, after clients start receiving `MISCONF`:
 ```json
 {
   "slowlogCount": 150,
+  "windowSeconds": 300,
   "threshold": 100,
-  "message": "Slowlog count (150) exceeds threshold (100)",
+  "message": "150 new slow log entries in the last 5 minutes (threshold 100)",
   "timestamp": 1706457600000
 }
 ```
+
+`slowlogCount` is the number of entries added to the slow log in the last `windowSeconds` (300), not the length of the log. `SLOWLOG LEN` only goes down on `SLOWLOG RESET`: once a server has had as many slow commands as `slowlog-max-len` (128 by default), it stays at that number. The alert counts new entries the same way slow log anomaly detection does:
+
+- BetterDB's own clients are left out, and so is anything matched by [`ANOMALY_SLOWLOG_IGNORE_CLIENT_PREFIXES` or `ANOMALY_SLOWLOG_IGNORE_COMMANDS`](configuration.md).
+- Entries dropped from the log before BetterDB read them are estimated, so a burst larger than the log is not capped at its size.
+- Entries already in the log when BetterDB first reads a server are not counted. This includes entries logged while BetterDB was not running.
+- The slow log is read every 30 seconds, so an alert can take that long.
+
+The alert fires when the count reaches the threshold, and can fire again after the count has dropped below 90% of it (see `hysteresisFactor`).
+
+**Upgrading.** Before this change the threshold was compared with `SLOWLOG LEN`. A threshold you set keeps its number and now means new entries in 5 minutes, so check any value you chose to match the size of the log.
 
 #### replication.lag (Pro)
 
@@ -781,7 +793,7 @@ Fires when the first step of a slot move started from this monitor is sent. A mo
 
 #### placement.action.completed (Pro)
 
-Fires when a finished slot move has been measured on node CPU over `verifyMinutes`, at most 59 minutes (see [Verifying a slot move](./anomaly-detection.md#approving-a-slot-move)). `verdict` is `pass` when the CPU of the hot shard's node dropped as projected, `ineffective` when it dropped by less than `verifyTolerance` (0.5 by default) of what was projected, `inconclusive` when reads were missing (no node CPU for the hot shard's node or a target before the move or during the window, or a primary that had node CPU before the move with too few reads in the window, and neither the node CPU limit nor a `PING` rule broken, with `reason` `no_samples`), when a node of the move was no longer listed in the cluster in most of its `PING` rounds (`node_unlisted`, judged before any other rule, since slots cannot be moved back off a node that left), or when the median CPU of the primaries that neither gave nor took slots ended further from where it was before the move than 30% of that median or 30% of the slot CPU the move carried, whichever is larger (of every primary, against the projection, when the move involved them all), and `worse` when a node got worse and the policy does not roll back (`autoRollback` off). A node that got worse makes the move `worse` even when the rest of the cluster moved, and a target over the node CPU limit or a `PING` rule makes it `worse` even when the node CPU of another primary could not be read, or that target had none from before the move. Each node's CPU and `PING` are judged only on that node's own reads, and only when they cover at least half of the window with at least 3 reads. A `pass` ends the move `succeeded`, and so does a `worse` verdict kept because `autoRollback` is off; `ineffective` and `inconclusive` end it in the state of that name. `worse` lists each node with the rule it broke (`node_cpu_limit`, `trigger_ratio` or `ping`), its `value` and the `limit`. For `ping` the limit is `max(50, abortLatencyMs)` ms, as in the safety checks; a node whose `PING`s mostly failed during the window breaks it whatever the limit, and carries `"failed": true`, with `value` set to the 900 ms `PING` timeout. `state` is how the action ended. `projectedDrop` and `actualDrop` are how much the move was projected to lower, and lowered, the CPU of the hot shard's node as a multiple of the median CPU of the primaries; `actualDrop` is also `value` and `projectedDrop` is `baseline`. `actualDrop` and `value` are `null` when the drop was not measured: for an `inconclusive` verdict, and for a `worse` one judged on the node CPU limit or a `PING` rule while the node CPU of a primary could not be compared. `windowMinutes` is the number of minutes the reads actually covered, within a window of `verifyMinutes` capped at 59 because the monitor keeps an hour of node CPU; it is `null` for a verdict stored without it. A move judged after its reads were dropped, for example when no monitor followed it for an hour, is `inconclusive`. A move rolled back for a `worse` verdict sends [`placement.action.rolled_back`](#placementactionrolled_back-pro) instead. `moves` and `slots` count only the steps that moved slots; a step that was never sent, for example because the gate stayed closed for 30 minutes, is left out. `node` names the hot shard's node. Only the monitor whose write ended the action sends it, once; when that monitor stops between that write and the send, it is not sent.
+Fires when a finished slot move has been measured on node CPU over `verifyMinutes`, at most 59 minutes (see [Verifying a slot move](./anomaly-detection.md#approving-a-slot-move)). `verdict` is `pass` when the CPU of the hot shard's node dropped as projected, `ineffective` when it dropped by less than `verifyTolerance` (0.5 by default) of what was projected, `inconclusive` when reads were missing (no node CPU for the hot shard's node or a target before the move or during the window, or a primary that had node CPU before the move with too few reads in the window, and neither the node CPU limit nor a `PING` rule broken, with `reason` `no_samples`), when a node of the move was no longer listed in the cluster in most of its `PING` rounds (`node_unlisted`, judged before any other rule, since slots cannot be moved back off a node that left), or when the median CPU of the primaries that neither gave nor took slots ended further from where it was before the move than 30% of that median or 30% of the slot CPU the move carried, whichever is larger (of every primary, against the projection, when the move involved them all), and `worse` when a node got worse and the policy does not roll back (`autoRollback` off). A node that got worse makes the move `worse` even when the rest of the cluster moved, and a target over the node CPU limit or a `PING` rule makes it `worse` even when the node CPU of another primary could not be read, or that target had none from before the move. Each node's CPU and `PING` are judged only on that node's own reads, and only when they cover at least half of the window with at least 3 reads. A `pass` ends the move `succeeded`, and so does a `worse` verdict kept because `autoRollback` is off; `ineffective` and `inconclusive` end it in the state of that name. `worse` lists each node with the rule it broke (`node_cpu_limit`, `trigger_ratio` or `ping`), its `value` and the `limit`. For `ping` the limit is `max(50, abortLatencyMs)` ms, as in the safety checks; a node whose `PING`s mostly failed during the window breaks it whatever the limit, and carries `"failed": true`, with `value` set to the 900 ms `PING` timeout. `state` is how the action ended. `projectedDrop` and `actualDrop` are how much the move was projected to lower, and lowered, the CPU of the hot shard's node as a multiple of the median CPU of the primaries; `actualDrop` is also `value` and `projectedDrop` is `baseline`. `actualDrop` and `value` are `null` when the drop was not measured: for an `inconclusive` verdict, and for a `worse` one judged on the node CPU limit or a `PING` rule while the node CPU of a primary could not be compared. `windowMinutes` is the number of minutes the reads actually covered, within a window of `verifyMinutes` capped at 59 because the monitor keeps an hour of node CPU; it is `null` for a verdict stored without it. A move judged after its reads were dropped, for example when no monitor followed it for an hour, is `inconclusive`. A move rolled back for a `worse` verdict sends [`placement.action.rolled_back`](#placementactionrolled_back-pro) instead. `moves` and `slots` count only the steps that moved slots; a step that was never sent, for example because the gate stayed closed for 30 minutes, is left out. `redirects` is present when `MOVED` replies were measured on the nodes that gave up slots: one row per node with `movedPerSecond` (the median over the window, above the node's own rate before the move), `beforePerSecond` (`null` when the node was not read before the move, or its reads then covered less than half of the window, numbered fewer than 3 or stopped before its last third; `movedPerSecond` is then its whole rate), `commandsPerSecond`, `shareOfRequests` (`movedPerSecond` as a share of all the node's requests, redirected ones included), `lastThirdPerSecond` (`null` without two reads in a row inside the last third of the window) and `sustained`, which is `true` when the increase was still there at the end of the window (the slot maps of some clients are stale); the `message` then says so. It is never `true` without a rate from before the move, or without a rate measured inside both the first and the last third of the window. It does not change `verdict`. `node` names the hot shard's node. Only the monitor whose write ended the action sends it, once; when that monitor stops between that write and the send, it is not sent.
 
 ```json
 {
@@ -1309,7 +1321,7 @@ Override default alert thresholds per webhook. This enables different notificati
 | `memoryCriticalPercent` | integer | 90 | `memory.critical` |
 | `connectionCriticalPercent` | integer | 90 | `connection.critical` |
 | `complianceMemoryPercent` | integer | 80 | `compliance.alert` |
-| `slowlogCount` | integer | 100 | `slowlog.threshold` |
+| `slowlogCount` | integer | 100 | `slowlog.threshold` (new entries in 5 minutes) |
 | `replicationLagSeconds` | integer | 10 | `replication.lag` |
 | `latencySpikeMs` | integer | 0 (auto) | `latency.spike` |
 | `connectionSpikeCount` | integer | 0 (auto) | `connection.spike` |
@@ -1381,7 +1393,7 @@ The following events use configurable thresholds with hysteresis:
 |-------|-------------------|------------|
 | `memory.critical` | 90% | `memoryCriticalPercent` |
 | `connection.critical` | 90% | `connectionCriticalPercent` |
-| `slowlog.threshold` (Pro) | 100 entries | `slowlogCount` |
+| `slowlog.threshold` (Pro) | 100 new entries in 5 minutes | `slowlogCount` |
 | `replication.lag` (Pro) | 10 seconds | `replicationLagSeconds` |
 | `latency.spike` (Pro) | 0 (auto) | `latencySpikeMs` |
 | `connection.spike` (Pro) | 0 (auto) | `connectionSpikeCount` |

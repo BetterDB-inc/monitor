@@ -886,4 +886,133 @@ describe('SpikeDetector', () => {
       expect(detector.detect(buffer, 6.5, 1_000)!.message).toContain('Value: 6.5, Baseline: 1.13 ');
     });
   });
+
+  describe('level shift re-baseline', () => {
+    function fireIndexes(values: number[], config: Record<string, number> = {}, pollMs = 1000): number[] {
+      const buffer = new MetricBuffer(MetricType.OPS_PER_SEC);
+      const detector = new SpikeDetector(MetricType.OPS_PER_SEC, config);
+      const fired: number[] = [];
+      values.forEach((value, i) => {
+        buffer.addSample(value, i * pollMs);
+        if (detector.detect(buffer, value, i * pollMs)) fired.push(i);
+      });
+      return fired;
+    }
+
+    const idle = Array.from({ length: 300 }, () => 13);
+    const ramp = Array.from({ length: 240 }, (_, i) => 340 + 1.5 * i);
+
+    it('fires once on a level shift ramp', () => {
+      expect(fireIndexes([...idle, ...ramp])).toEqual([302]);
+    });
+
+    it('still fires on a second, larger move after re-baselining', () => {
+      const fired = fireIndexes([...idle, ...ramp.slice(0, 100), ...Array.from({ length: 60 }, () => 3000)]);
+      expect(fired[0]).toBe(302);
+      expect(fired.some((i) => i >= 400)).toBe(true);
+    });
+
+    it.each([303, 305, 310, 325, 335, 345])('fires on a larger move that starts at %i, inside the first cooldown', (start) => {
+      const fired = fireIndexes([
+        ...idle,
+        ...ramp.slice(0, start - 300),
+        ...Array.from({ length: 120 }, () => 3000),
+      ]);
+      expect(fired[0]).toBe(302);
+      expect(fired.some((i) => i >= start)).toBe(true);
+    });
+
+    const opsFloors = { minAbsoluteChange: 100, minRelativeChange: 0.5 };
+
+    it('fires on a smaller second step that clears the noise floors', () => {
+      const values = [
+        ...idle,
+        ...Array.from({ length: 10 }, () => 340),
+        ...Array.from({ length: 120 }, () => 600),
+      ];
+      const fired = fireIndexes(values, opsFloors);
+      expect(fired[0]).toBe(302);
+      expect(fired.some((i) => i >= 310)).toBe(true);
+    });
+
+    it('fires once on a ramp that stays inside the noise floors', () => {
+      expect(fireIndexes([...idle, ...ramp], opsFloors)).toEqual([302]);
+    });
+
+    it('a one-sample jump inside the level shift keeps the cooldown', () => {
+      const blip = [...ramp];
+      blip[3] = 1000;
+      expect(fireIndexes([...idle, ...blip])).toEqual([302]);
+    });
+
+    it('a rejected blip stays out of the new baseline', () => {
+      const level = ramp.slice(0, 34);
+      level[25] = 1000;
+      const fired = fireIndexes([...idle, ...level, ...Array.from({ length: 60 }, () => 489.5)]);
+      expect(fired[0]).toBe(302);
+      expect(fired.some((i) => i >= 334)).toBe(true);
+    });
+
+    it('holds no more step samples than the buffer keeps', () => {
+      const buffer = new MetricBuffer(MetricType.CONNECTIONS);
+      const detector = new SpikeDetector(MetricType.CONNECTIONS, { minAbsoluteChange: 0, minRelativeChange: 0 });
+      const values = [
+        ...Array.from({ length: 300 }, (_, i) => (i % 2 === 0 ? 0 : 100)),
+        ...Array.from({ length: 13 }, () => 164),
+        ...Array.from({ length: 900 }, () => 166),
+      ];
+      values.forEach((value, i) => {
+        buffer.addSample(value, i * 1000);
+        detector.detect(buffer, value, i * 1000);
+      });
+      const internals = detector as unknown as Record<string, { rejected: Set<unknown> } | null>;
+      const held = internals.pendingStep?.rejected.size ?? internals.levelShift?.rejected.size ?? 0;
+      expect(held).toBeGreaterThan(0);
+      expect(held).toBeLessThanOrEqual(buffer.getSampleCount());
+    });
+
+    it('a normal sample after the re-baseline restarts the consecutive count', () => {
+      const fired = fireIndexes([...idle, ...ramp.slice(0, 33), 1000, 400, 1000, 1000, 1000]);
+      expect(fired[0]).toBe(302);
+      expect(fired).not.toContain(336);
+      expect(fired).toContain(337);
+    });
+
+    it('keeps the cooldown for an absolute breach that has not moved since the alert', () => {
+      const buffer = new MetricBuffer(MetricType.FRAGMENTATION_RATIO);
+      const detector = new SpikeDetector(
+        MetricType.FRAGMENTATION_RATIO,
+        { warningThreshold: 1.5, criticalThreshold: 2.0, cooldownMs: 120_000 },
+        { thresholdSetsSeverity: true },
+      );
+      const fired: number[] = [];
+      [...Array.from({ length: 300 }, () => 1.0), ...Array.from({ length: 200 }, () => 3.5)].forEach(
+        (value, i) => {
+          buffer.addSample(value, i * 1000);
+          if (detector.detect(buffer, value, i * 1000)) fired.push(i);
+        },
+      );
+      expect(fired[0]).toBe(302);
+      expect(fired[1] - fired[0]).toBeGreaterThanOrEqual(120);
+    });
+
+    describe('when the cooldown ends before levelShiftSamples polls', () => {
+      const shift = [...idle, ...Array.from({ length: 120 }, () => 340)];
+
+      it.each([
+        ['a 3 s poll', {}, 3000],
+        ['a 20 s cooldown', { cooldownMs: 20_000 }, 1000],
+        ['a 1.1 s poll and 30 s cooldown', { cooldownMs: 30_000 }, 1100],
+      ])('re-baselines with %s', (_label, config, pollMs) => {
+        const fired = fireIndexes(shift, config, pollMs);
+        const unchanged = fireIndexes(shift, { ...config, levelShiftSamples: 0 }, pollMs);
+        expect(fired.length).toBeLessThan(unchanged.length);
+        expect(fired.every((i) => i < 300 + 2 + 30)).toBe(true);
+      });
+    });
+
+    it("levelShiftSamples 0 keeps today's behaviour", () => {
+      expect(fireIndexes([...idle, ...ramp], { levelShiftSamples: 0 })).toEqual([302, 364]);
+    });
+  });
 });

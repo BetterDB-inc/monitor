@@ -1,4 +1,7 @@
-import type { SpikeDetectorConfig } from '@proprietary/anomaly-detection/types';
+import {
+  DEFAULT_LEVEL_SHIFT_SAMPLES,
+  type SpikeDetectorConfig,
+} from '@proprietary/anomaly-detection/types';
 import { ANOMALY_DETECTOR_METRICS, AnomalyDetectorMetric } from '@betterdb/shared';
 
 export enum MetricType {
@@ -255,6 +258,7 @@ export function toSpikeDetectorConfig(
     minAbsoluteChange: config.minAbsoluteChange,
     minRelativeChange: config.minRelativeChange,
     minStdDev: config.minStdDev,
+    levelShiftSamples: DEFAULT_LEVEL_SHIFT_SAMPLES,
   };
 }
 

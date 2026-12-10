@@ -142,6 +142,20 @@ export interface RebalanceCommand {
   text: string;
 }
 
+/**
+ * One node's `INFO memory`, counted the way the server counts it against
+ * `maxmemory`. Shared by the planner's `target_memory` warning and the
+ * placement gate's step check, so the two give the same numbers.
+ */
+export interface NodeMemory {
+  /** `used_memory` less `mem_not_counted_for_evict` (replica output and AOF buffers). */
+  usedBytes: number;
+  /** `maxmemory`; 0 means no limit. */
+  maxBytes: number;
+  /** `maxmemory_policy`; absent or null when the reply did not carry it. */
+  policy?: string | null;
+}
+
 export interface ShardMemory {
   usedBytes: number;
   maxBytes: number;
@@ -844,17 +858,28 @@ function shardsAfter(
   });
 }
 
+export function nodeMemoryFromInfo(
+  memory: Record<string, string> | undefined,
+): NodeMemory | undefined {
+  if (memory?.used_memory === undefined || memory.maxmemory === undefined) return undefined;
+  const used = Number(memory.used_memory);
+  const maxBytes = Number(memory.maxmemory);
+  if (!Number.isFinite(used) || !Number.isFinite(maxBytes)) return undefined;
+  const notCounted = Number(memory.mem_not_counted_for_evict ?? 0);
+  const usedBytes = Number.isFinite(notCounted) ? Math.max(0, used - notCounted) : used;
+  return { usedBytes, maxBytes, policy: memory.maxmemory_policy ?? null };
+}
+
 export function shardMemoryFromInfo(
   info: Record<string, Record<string, string> | undefined>,
 ): ShardMemory | undefined {
-  const usedBytes = Number(info.memory?.used_memory);
-  const maxBytes = Number(info.memory?.maxmemory);
-  if (!Number.isFinite(usedBytes) || !Number.isFinite(maxBytes)) return undefined;
+  const node = nodeMemoryFromInfo(info.memory);
+  if (!node) return undefined;
   const keyCount = Object.values(info.keyspace ?? {}).reduce((total, db) => {
     const keys = Number(/(?:^|,)keys=(\d+)/.exec(db)?.[1]);
     return total + (Number.isFinite(keys) ? keys : 0);
   }, 0);
-  return { usedBytes, maxBytes, keyCount };
+  return { usedBytes: node.usedBytes, maxBytes: node.maxBytes, keyCount };
 }
 
 export function memoryWarnings(
