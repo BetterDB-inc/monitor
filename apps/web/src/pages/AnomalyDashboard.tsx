@@ -16,6 +16,7 @@ import { CaptureOnNextModal, type CaptureOnNextContext } from './anomalies/captu
 import { DataLossAlertBanner } from '../components/anomalies/DataLossAlertBanner';
 import { ThresholdsLink } from '../components/anomalies/ThresholdsLink';
 import { NodeLink } from '../components/cluster/NodeLink';
+import { FleetEpisodeBadge } from '../components/anomalies/FleetEpisodeBadge';
 import { LatencyRegressionBanner } from '../components/anomalies/LatencyRegressionBanner';
 import { RaftHealthBanner } from '../components/anomalies/RaftHealthBanner';
 import { ReplicaSlotStateBanner } from '../components/anomalies/ReplicaSlotStateBanner';
@@ -74,6 +75,10 @@ interface AnomalyEvent {
   resolved?: boolean;
   connectionId?: string;
   node?: ServedClusterNodeRef;
+  fleetEpisodeId?: string;
+  clusterWide?: boolean;
+  affectedConnections?: number;
+  scopeConnections?: number;
 }
 
 interface CorrelatedGroup {
@@ -719,6 +724,7 @@ export function AnomalyDashboard() {
                               {event.node && (
                                 <NodeLink node={event.node} connectionId={event.connectionId} />
                               )}
+                              <FleetEpisodeBadge event={event} />
                             </p>
                           </div>
                         </div>

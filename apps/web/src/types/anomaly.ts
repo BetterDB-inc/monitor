@@ -25,6 +25,11 @@ export interface AnomalyEvent {
   connectionId?: string;
   persisted?: boolean;
   node?: ServedClusterNodeRef;
+  fleetEpisodeId?: string;
+  clusterWide?: boolean;
+  affectedConnections?: number;
+  scopeConnections?: number;
+  fleetJoinedLate?: boolean;
 }
 
 export interface CorrelatedAnomalyGroup {
