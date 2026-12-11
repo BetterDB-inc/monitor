@@ -618,6 +618,26 @@ describe('FleetSpikeCollapser', () => {
       expect(again.fleetEpisodeId).toBeUndefined();
     });
 
+    it('a fail inside a grouped recovery window still lets the next recovery page', () => {
+      const c = make(WINDOW, outages());
+      c.offer(fail('c0'));
+      c.offer(fail('c1'));
+      jest.advanceTimersByTime(WINDOW);
+      c.offer(ok('c0'));
+      c.offer(ok('c1'));
+      jest.advanceTimersByTime(2_000);
+      c.offer(fail('c0'));
+      jest.advanceTimersByTime(30_000);
+      c.offer(ok('c0'));
+      jest.advanceTimersByTime(30_000);
+      expect(emitted.filter((e) => e.notify).map((e) => e.anomaly.anomalyType)).toEqual([
+        AnomalyType.DROP,
+        AnomalyType.SPIKE,
+        AnomalyType.DROP,
+        AnomalyType.SPIKE,
+      ]);
+    });
+
     it('endOutageLedBy ends only the hold that leader opened', () => {
       const c = make(WINDOW, outages());
       c.offer(noLeader('c0'));

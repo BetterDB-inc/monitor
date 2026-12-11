@@ -16155,6 +16155,40 @@ describe('AnomalyService', () => {
         oldMembers.forEach((id) => expect(isResolved(id)).toBe(true));
       });
 
+      it('members of a removed leader regroup into one page and then stay quiet', async () => {
+        await loseQuorum(NODES);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        const members = NODES.filter((id) => id !== leader.connectionId);
+        storage.getAnomalyEvents.mockImplementation(async (options: Record<string, unknown>) =>
+          options.connectionId === leader.connectionId &&
+          options.metricType === MetricType.RAFT_HEALTH &&
+          options.resolved === false
+            ? [{ id: leader.id, metricType: MetricType.RAFT_HEALTH, connectionId: leader.connectionId }]
+            : [],
+        );
+        registered = members;
+        (service as any).onConnectionRemoved(leader.connectionId);
+        await (service as any).sweepRemovedConnections();
+        storage.getAnomalyEvents.mockResolvedValue([]);
+        expect(isResolved(leader.id)).toBe(true);
+
+        for (let round = 0; round < 3; round++) {
+          now += 1_000;
+          await pollAll(members);
+        }
+        await afterWindow();
+        const sent = webhooks(AnomalySeverity.CRITICAL);
+        expect(sent).toHaveLength(2);
+        expect(sent[1].message).toMatch(/^Raft has no reachable leader on 2 of 2 nodes/);
+
+        const saves = stored(AnomalySeverity.CRITICAL).length;
+        for (let round = 0; round < 3; round++) {
+          now += 1_000;
+          await pollAll(members);
+        }
+        expect(stored(AnomalySeverity.CRITICAL)).toHaveLength(saves);
+      });
+
       it('a re-pin after a single-node outage is dismissed pages', async () => {
         await loseQuorum(['r1']);
         const [first] = webhooks(AnomalySeverity.CRITICAL);

@@ -82,7 +82,11 @@ export class FleetSpikeCollapser {
       this.closeNow(this.keyOf(scope, anomaly.metricType, grouping.policy.outageType));
     }
     if (grouping.policy?.recoveryType && anomaly.anomalyType === grouping.policy.outageType) {
-      this.holds.delete(this.keyOf(scope, anomaly.metricType, grouping.policy.recoveryType));
+      const recoveryKey = this.keyOf(scope, anomaly.metricType, grouping.policy.recoveryType);
+      this.holds.delete(recoveryKey);
+      const recovering = this.episodes.get(recoveryKey);
+      if (recovering) recovering.recovered = true;
+      this.closeNow(recoveryKey);
     }
     if (
       this.closed ||
