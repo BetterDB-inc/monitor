@@ -33,6 +33,8 @@ import {
   jobNamesOf,
   matchesJob,
   REBALANCE_FOLLOW_MS,
+  REBALANCE_HISTORY_DEFAULT_LIMIT,
+  REBALANCE_HISTORY_MAX_LIMIT,
   REBALANCE_JOB_LISTING_GRACE_MS,
   REBALANCE_RUN_KEPT_MS,
   sameMovesInAnyOrder,
@@ -331,6 +333,12 @@ const VERDICT_STATE: Record<PlacementVerdictKind, PlacementActionState> = {
 };
 const MINUTE_MS = 60_000;
 const STORE_ATTEMPTS = 3;
+/**
+ * How long before its start a slot move can have been stored. A proposal waits up to
+ * PLACEMENT_PROPOSAL_TTL_MS to be approved and then starts within PLACEMENT_APPROVED_START_MS, so a
+ * day is ample; the Outcomes page reads placement actions with the same margin.
+ */
+const HISTORY_CREATED_BEFORE_START_MS = 24 * 60 * 60_000;
 const BUDGET_TAKEN: PlacementBlocker = {
   kind: 'budget',
   scope: 'cluster',
@@ -2430,6 +2438,54 @@ export class PlacementRunner implements SlotMoveFollower {
       cursor = page.nextCursor;
     } while (cursor !== null);
     return actions;
+  }
+
+  /**
+   * Stored slot rebalances of the cluster that started at or after `since`, newest first, at most
+   * `limit`. It does not follow the runs (the live list stays `followRuns`), but settles a linked
+   * rollback as `followRuns` does, so a move rolled back by hand shows its rollback.
+   */
+  async historyRuns(
+    connectionId: string,
+    options: { since: number; limit?: number },
+  ): Promise<RebalanceRunView[]> {
+    const seedId = this.port.seedOf(connectionId);
+    const limit = Math.min(
+      Math.max(Math.floor(options.limit ?? REBALANCE_HISTORY_DEFAULT_LIMIT), 1),
+      REBALANCE_HISTORY_MAX_LIMIT,
+    );
+    const found: PlacementAction[] = [];
+    let cursor: string | null = null;
+    do {
+      const page: PlacementActionPage = await this.store.listPlacementActions(seedId, {
+        startedOnly: true,
+        from: Math.max(0, options.since - HISTORY_CREATED_BEFORE_START_MS),
+        limit: REBALANCE_HISTORY_MAX_LIMIT,
+        ...(cursor === null ? {} : { cursor }),
+      });
+      for (const action of page.items) {
+        const started = action.startedAt !== null && action.startedAt >= options.since;
+        if (action.kind === 'spread' && started) found.push(action);
+      }
+      cursor = page.nextCursor;
+      // Pages come newest created first, and a move starts at most HISTORY_CREATED_BEFORE_START_MS
+      // after it was stored, so no later page can hold a run newer than the `limit`-th found.
+      const oldest = page.items.at(-1);
+      if (cursor !== null && oldest && found.length >= limit) {
+        const starts = found.map((action) => action.startedAt as number).sort((a, b) => b - a);
+        if (starts[limit - 1] > oldest.createdAt + HISTORY_CREATED_BEFORE_START_MS) break;
+      }
+    } while (cursor !== null);
+    found.sort((a, b) => (b.startedAt as number) - (a.startedAt as number));
+    const views: RebalanceRunView[] = [];
+    for (const action of found.slice(0, limit)) {
+      const { action: settled, rollback } = await this.settledRollback(action);
+      const entry =
+        this.cache.get(seedId)?.get(action.id) ?? (await this.store.getPlacementAction(action.id));
+      if (!entry) continue;
+      views.push(actionRunView(settled, entry.steps, rollback?.state));
+    }
+    return views;
   }
 
   async cancelSource(
