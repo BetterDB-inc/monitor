@@ -257,7 +257,7 @@ The Valkey/Redis client connects to `127.0.0.1:<local-forwarded-port>` through t
 | `ANOMALY_FLEET_HOLD_MS`                  | No       | `300000`  | After a cluster-wide finding, how long repeats of the same spike are folded into it (milliseconds)                                    |
 | `ANOMALY_OUTAGE_GROUP_WINDOW_MS`         | No       | `10000`   | How long cluster state and Raft quorum loss reports from one cluster are held to group them into one alert (milliseconds; `0` turns this off) |
 | `ANOMALY_OUTAGE_GROUP_MIN_NODES`         | No       | `2`       | Fewest nodes of one cluster that must report the same outage for one grouped alert |
-| `ANOMALY_OUTAGE_GROUP_MAX_HOLD_MS`       | No       | `86400000` | Longest a grouped outage alert stays open waiting for its last node to recover (milliseconds) |
+| `ANOMALY_OUTAGE_GROUP_MAX_HOLD_MS`       | No       | `86400000` | How long later reports of the same outage keep joining a grouped alert (milliseconds; `0` makes each later node alert on its own) |
 | `ANOMALY_CACHE_TTL_MS`                   | No       | `3600000` | Anomaly detection cache TTL (milliseconds)                                                                                            |
 | `ANOMALY_PROMETHEUS_INTERVAL_MS`         | No       | `30000`   | Prometheus summary update interval (milliseconds)                                                                                     |
 | `ANOMALY_SLOWLOG_IGNORE_OWN_CLIENTS`     | No       | `true`    | Leave BetterDB's own clients (`BetterDB-Monitor`, `BetterDB-Agent`, `BetterDB-CLI`, and `-` suffixes) out of slowlog anomaly counts and the `slowlog.threshold` webhook. `BetterDB-Migration-*` still counts |
