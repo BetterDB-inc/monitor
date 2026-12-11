@@ -16001,6 +16001,12 @@ describe('AnomalyService', () => {
         return leader;
       };
       const isResolved = (id: string) => service.getRecentEvents().find((e) => e.id === id)?.resolved === true;
+      const restart = () => {
+        const internals = service as unknown as Record<string, { clear(): void } | number | undefined>;
+        const state = ['lastPolledAt', 'raftMode', 'raftLeaderlessSince', 'raftWatchCommit', 'raftLastSeeking', 'raftObserved'];
+        for (const name of state) (internals[name] as { clear(): void } | undefined)?.clear();
+        internals.pollingStartedAt = undefined;
+      };
 
       beforeEach(async () => {
         jest.useFakeTimers({ doNotFake: ['Date', 'setImmediate', 'nextTick', 'performance'] });
@@ -16252,17 +16258,34 @@ describe('AnomalyService', () => {
         await loseQuorum(NODES);
         const leader = leaderOf(AnomalySeverity.CRITICAL);
         const others = NODES.filter((id) => id !== leader.connectionId);
-        const internals = service as unknown as Record<string, Map<string, unknown> | number | undefined>;
-        for (const name of ['lastPolledAt', 'raftMode', 'raftLeaderlessSince', 'raftWatchCommit', 'raftLastSeeking']) {
-          (internals[name] as Map<string, unknown>).clear();
-        }
-        internals.pollingStartedAt = undefined;
+        restart();
 
         now += 5_000;
         setRole(others, 'leader');
         await pollAll(others);
         expect(isResolved(leader.id)).toBe(false);
 
+        setRole([leader.connectionId!], 'leader');
+        await pollAll([leader.connectionId!]);
+        expect(isResolved(leader.id)).toBe(true);
+      });
+
+      it('after a restart, a leader whose Raft check failed is not closed by its members', async () => {
+        await loseQuorum(NODES);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        const others = NODES.filter((id) => id !== leader.connectionId);
+        restart();
+
+        now += 5_000;
+        const clusterInfo = raftCtx(leader.connectionId!).client.getClusterInfo as jest.Mock;
+        const healthy = clusterInfo.getMockImplementation();
+        clusterInfo.mockRejectedValue(new Error('CLUSTER INFO timed out'));
+        await pollAll([leader.connectionId!]);
+        setRole(others, 'leader');
+        await pollAll(others);
+        expect(isResolved(leader.id)).toBe(false);
+
+        clusterInfo.mockImplementation(healthy);
         setRole([leader.connectionId!], 'leader');
         await pollAll([leader.connectionId!]);
         expect(isResolved(leader.id)).toBe(true);

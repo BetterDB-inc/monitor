@@ -1408,6 +1408,7 @@ export class AnomalyService
   private raftLastSeeking = new Map<string, number>();
   private raftLeaderlessActive = new Map<string, boolean>();
   private raftMode = new Map<string, boolean>();
+  private readonly raftObserved = new Set<string>();
   private raftNodeTimeoutMs = new Map<string, number>();
   private raftNodeTimeoutRecheck = new Map<string, number>();
   private prevCpuByConnection = new Map<string, { sys: number; user: number; ts: number }>();
@@ -1880,6 +1881,7 @@ export class AnomalyService
     this.raftLastSeeking.delete(connectionId);
     this.raftLeaderlessActive.delete(connectionId);
     this.raftMode.delete(connectionId);
+    this.raftObserved.delete(connectionId);
     this.raftNodeTimeoutMs.delete(connectionId);
     this.raftNodeTimeoutRecheck.delete(connectionId);
     for (const key of this.reshardSnapshotKeysOf(connectionId)) {
@@ -6565,7 +6567,7 @@ export class AnomalyService
     }
     const connectionId = leader.connectionId;
     if (!connectionId || connectionId === memberConnectionId) return;
-    const recoveryUnseen = this.raftLeaderlessSince.has(connectionId) || !this.lastPolledAt.has(connectionId);
+    const recoveryUnseen = this.raftLeaderlessSince.has(connectionId) || !this.raftObserved.has(connectionId);
     if (this.isLiveRaftNode(connectionId) && recoveryUnseen) return;
     await this.resolveRaftOutages(connectionId, false);
   }
@@ -6631,7 +6633,7 @@ export class AnomalyService
   private isLiveRaftNode(connectionId: string): boolean {
     return (
       this.isLiveConnection(connectionId) &&
-      (!this.lastPolledAt.has(connectionId) || this.raftMode.get(connectionId) === true)
+      (!this.raftMode.has(connectionId) || this.raftMode.get(connectionId) === true)
     );
   }
 
@@ -6838,6 +6840,7 @@ export class AnomalyService
         }
       }
     }
+    this.raftObserved.add(ctx.connectionId);
   }
 
   /**
