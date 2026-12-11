@@ -15015,8 +15015,14 @@ export class AnomalyService
   private registeredAddresses(): RegisteredAddress {
     const connected = this.connectionRegistry.list().filter((c) => c.isConnected);
     const registered = new Set(connected.map((c) => `${c.host.toLowerCase()}:${c.port}`));
+    // An agent connection is listed as "agent:0", never under its node's
+    // address, so it is matched by the node it reported as itself.
     const clusterNodeIds = new Set(
-      connected.flatMap((c) => (c.membership?.source === 'cluster' ? [c.membership.nodeId] : [])),
+      connected.flatMap((c) => {
+        if (c.membership?.source === 'cluster') return [c.membership.nodeId];
+        const observed = c.connectionType === 'agent' ? this.connectionRegistry.getObservedNodeId(c.id) : undefined;
+        return observed ? [observed] : [];
+      }),
     );
     return (host, port, nodeId) =>
       registered.has(`${host.toLowerCase()}:${port}`) || (!!nodeId && clusterNodeIds.has(nodeId));

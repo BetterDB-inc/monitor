@@ -29311,6 +29311,34 @@ describe('AnomalyService', () => {
             expect(latest()).toMatchObject({ topology: 'cluster', notDialed: 1, reason: 'agent_connection' });
             expect(getNodeConnection).not.toHaveBeenCalled();
           });
+
+          it('reports no gap when the other primaries are agent connections of their own', async () => {
+            discovery();
+            clusterNodes({ host: 'agent', port: 0 });
+            (service as any).connectionRegistry.list.mockReturnValue([
+              { id: 'conn-1', host: 'agent', port: 0, isConnected: true, connectionType: 'agent' },
+              { id: 'conn-b', host: 'agent', port: 0, isConnected: true, connectionType: 'agent' },
+            ]);
+            (service as any).connectionRegistry.noteObservedNodeId('conn-b', 'node-b');
+
+            await (service as any).pollConnection(mockCtx);
+
+            expect(latest()).toMatchObject({ topology: 'cluster', notDialed: 0, reason: 'no_targets' });
+          });
+
+          it('keeps the gap while the other agent connection is disconnected', async () => {
+            discovery();
+            clusterNodes({ host: 'agent', port: 0 });
+            (service as any).connectionRegistry.list.mockReturnValue([
+              { id: 'conn-1', host: 'agent', port: 0, isConnected: true, connectionType: 'agent' },
+              { id: 'conn-b', host: 'agent', port: 0, isConnected: false, connectionType: 'agent' },
+            ]);
+            (service as any).connectionRegistry.noteObservedNodeId('conn-b', 'node-b');
+
+            await (service as any).pollConnection(mockCtx);
+
+            expect(latest()).toMatchObject({ topology: 'cluster', notDialed: 1, reason: 'agent_connection' });
+          });
         });
 
         it('lists every connection without a filter', async () => {
