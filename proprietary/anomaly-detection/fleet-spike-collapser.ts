@@ -41,6 +41,7 @@ interface Episode {
   start: number;
   findings: AnomalyEvent[];
   timer: ReturnType<typeof setTimeout>;
+  recovered?: boolean;
 }
 
 interface Outage {
@@ -75,7 +76,7 @@ export class FleetSpikeCollapser {
     const scope = this.deps.scopeOf(anomaly.connectionId ?? '');
     const grouping = this.groupingOf(anomaly.metricType);
     if (grouping.policy && anomaly.anomalyType === grouping.policy.recoveryType) {
-      this.holds.delete(this.keyOf(scope, anomaly.metricType, grouping.policy.outageType));
+      this.endOutageIn(scope, anomaly.metricType, grouping.policy);
     }
     if (
       this.closed ||
@@ -121,7 +122,7 @@ export class FleetSpikeCollapser {
   endOutage(connectionId: string, metricType: MetricType): void {
     const policy = this.options.outages?.[metricType];
     if (!policy) return;
-    this.holds.delete(this.keyOf(this.deps.scopeOf(connectionId), metricType, policy.outageType));
+    this.endOutageIn(this.deps.scopeOf(connectionId), metricType, policy);
   }
 
   flush(): void {
@@ -130,6 +131,13 @@ export class FleetSpikeCollapser {
       clearTimeout(episode.timer);
       this.close(key);
     }
+  }
+
+  private endOutageIn(scope: string, metricType: MetricType, policy: FleetOutagePolicy): void {
+    const key = this.keyOf(scope, metricType, policy.outageType);
+    this.holds.delete(key);
+    const open = this.episodes.get(key);
+    if (open) open.recovered = true;
   }
 
   private keyOf(scope: string, metricType: MetricType, anomalyType: AnomalyType): string {
@@ -241,6 +249,7 @@ export class FleetSpikeCollapser {
         finding.fleetEpisodeId = leader.id;
         this.deps.emit(finding, false);
       });
+    if (episode.recovered) return;
     this.holds.set(key, {
       leaderId: leader.id,
       notified: new Set([leader.connectionId, ...audience].filter((id): id is string => id !== undefined)),

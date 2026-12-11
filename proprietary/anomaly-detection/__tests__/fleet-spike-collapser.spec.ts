@@ -506,6 +506,40 @@ describe('FleetSpikeCollapser', () => {
       expect(emitted).toHaveLength(0);
     });
 
+    it('a recovery inside the window opens no outage hold', () => {
+      const c = make(WINDOW, outages());
+      c.offer(fail('c0'));
+      jest.advanceTimersByTime(3_000);
+      c.offer(ok('c0'));
+      jest.advanceTimersByTime(WINDOW);
+      expect(emitted.filter((e) => e.anomaly.anomalyType === AnomalyType.DROP).map((e) => e.notify)).toEqual([true]);
+      jest.advanceTimersByTime(60_000);
+      emitted = [];
+      const next = fail('c1');
+      c.offer(next);
+      expect(emitted).toHaveLength(0);
+      jest.advanceTimersByTime(WINDOW);
+      expect(emitted).toEqual([expect.objectContaining({ anomaly: next, notify: true })]);
+      expect(next.fleetJoinedLate).toBeUndefined();
+    });
+
+    it('endOutage inside the window opens no outage hold', () => {
+      const c = make(WINDOW, outages());
+      c.offer(noLeader('c0'));
+      jest.advanceTimersByTime(3_000);
+      c.endOutage('c0', MetricType.RAFT_HEALTH);
+      jest.advanceTimersByTime(WINDOW);
+      expect(emitted.map((e) => e.notify)).toEqual([true]);
+      jest.advanceTimersByTime(60_000);
+      emitted = [];
+      const next = noLeader('c1');
+      c.offer(next);
+      expect(emitted).toHaveLength(0);
+      jest.advanceTimersByTime(WINDOW);
+      expect(emitted).toEqual([expect.objectContaining({ anomaly: next, notify: true })]);
+      expect(next.fleetJoinedLate).toBeUndefined();
+    });
+
     it('endOutage ends the hold', () => {
       const c = make(WINDOW, outages());
       c.offer(noLeader('c0'));
