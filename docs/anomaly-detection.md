@@ -548,7 +548,7 @@ If you dismiss a grouped alert, the next outage on that cluster alerts again. An
 
 - `ANOMALY_OUTAGE_GROUP_WINDOW_MS` (default 10 s) is how long the first reports are held so they can be grouped. Set it to `0` to send each node's report on its own.
 - `ANOMALY_OUTAGE_GROUP_MIN_NODES` (default 2) is how many nodes must report the outage for one grouped alert.
-- `ANOMALY_OUTAGE_GROUP_MAX_HOLD_MS` (default 24 hours) is how long later reports keep joining a grouped alert. A node that reports the outage after that alerts again. Set it to `0` to have each later node alert on its own.
+- `ANOMALY_OUTAGE_GROUP_MAX_HOLD_MS` (default 24 hours) is how long later reports keep joining a grouped alert. A node that reports the outage after that alerts again. Set it to `0` so later reports never join an existing alert; reports that arrive together can still form a new grouped alert. To send every report on its own, set `ANOMALY_OUTAGE_GROUP_WINDOW_MS=0`.
 
 ## Checks that run once per cluster
 
