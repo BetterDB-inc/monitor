@@ -1,0 +1,147 @@
+import { InfoParser } from './info.parser';
+import { foldProxyShards, isProxyServer } from './proxy-info.parser';
+
+// Two shards, in valkey-proxy's INFO format.
+const PROXY_INFO = [
+  '# Server',
+  'valkey_version:9.1.0',
+  'server_mode:standalone',
+  'proxy_version:0.1.0',
+  '',
+  '# Clients',
+  'connected_clients:3',
+  '',
+  '# Memory',
+  'shard0:addr=127.0.0.1:7001,node_id=aaa,status=ok',
+  'shard0_used_memory:1000',
+  'shard0_used_memory_human:1000B',
+  'shard0_used_memory_rss:3000',
+  'shard0_mem_fragmentation_ratio:3.00',
+  'shard0_maxmemory:4096',
+  'shard0_maxmemory_human:4.00K',
+  'shard0_maxmemory_policy:allkeys-lru',
+  'shard0_used_memory_peak_perc:50.00%',
+  'shard0_total_system_memory:68000000',
+  'shard1:addr=127.0.0.1:7002,node_id=bbb,status=ok',
+  'shard1_used_memory:3000',
+  'shard1_used_memory_human:2.93K',
+  'shard1_used_memory_rss:3000',
+  'shard1_mem_fragmentation_ratio:1.00',
+  'shard1_maxmemory:4096',
+  'shard1_maxmemory_human:4.00K',
+  'shard1_maxmemory_policy:allkeys-lru',
+  'shard1_used_memory_peak_perc:75.50%',
+  'shard1_total_system_memory:68000000',
+  '',
+  '# Persistence',
+  'shard0:addr=127.0.0.1:7001,node_id=aaa,status=ok',
+  'shard0_loading:0',
+  'shard0_rdb_changes_since_last_save:5',
+  'shard0_rdb_last_save_time:1700000100',
+  'shard0_rdb_last_bgsave_status:ok',
+  'shard1:addr=127.0.0.1:7002,node_id=bbb,status=ok',
+  'shard1_loading:1',
+  'shard1_rdb_changes_since_last_save:7',
+  'shard1_rdb_last_save_time:1700000000',
+  'shard1_rdb_last_bgsave_status:err',
+  '',
+  '# Stats',
+  'shard0:addr=127.0.0.1:7001,node_id=aaa,status=ok',
+  'shard0_instantaneous_ops_per_sec:100',
+  'shard0_keyspace_hits:10',
+  'shard0_latest_fork_usec:200',
+  'shard1:addr=127.0.0.1:7002,node_id=bbb,status=ok',
+  'shard1_instantaneous_ops_per_sec:50',
+  'shard1_keyspace_hits:30',
+  'shard1_latest_fork_usec:900',
+  '',
+  '# Commandstats',
+  'shard0:addr=127.0.0.1:7001,node_id=aaa,status=ok',
+  'shard0_cmdstat_get:calls=10,usec=100,usec_per_call=10.00,rejected_calls=0,failed_calls=1',
+  'shard1:addr=127.0.0.1:7002,node_id=bbb,status=ok',
+  'shard1_cmdstat_get:calls=30,usec=60,usec_per_call=2.00,rejected_calls=2,failed_calls=0',
+  'shard1_cmdstat_set:calls=4,usec=8,usec_per_call=2.00,rejected_calls=0,failed_calls=0',
+  '',
+  '# Latencystats',
+  'shard0:addr=127.0.0.1:7001,node_id=aaa,status=ok',
+  'shard0_latency_percentiles_usec_get:p50=1.00,p99=9.00,p99.9=20.00',
+  'shard1:addr=127.0.0.1:7002,node_id=bbb,status=ok',
+  'shard1_latency_percentiles_usec_get:p50=2.00,p99=5.00,p99.9=30.00',
+  '',
+  '# Errorstats',
+  'shard0:addr=127.0.0.1:7001,node_id=aaa,status=ok',
+  'shard0_errorstat_ERR:count=3',
+  'shard1:addr=127.0.0.1:7002,node_id=bbb,status=ok',
+  'shard1_errorstat_ERR:count=4',
+  '',
+  '# Keyspace',
+  'db0:keys=20,expires=2,avg_ttl=0',
+  '',
+].join('\r\n');
+
+describe('foldProxyShards', () => {
+  const info = foldProxyShards(InfoParser.parse(PROXY_INFO));
+  const section = (name: string) => info[name] as Record<string, string>;
+
+  it('recognizes valkey-proxy from INFO server', () => {
+    expect(isProxyServer(section('server'))).toBe(true);
+    expect(isProxyServer({ valkey_version: '9.1.0' })).toBe(false);
+  });
+
+  it('keeps the sections the proxy answers itself', () => {
+    expect(section('clients')).toEqual({ connected_clients: '3' });
+    expect(section('keyspace')).toEqual({ db0: 'keys=20,expires=2,avg_ttl=0' });
+  });
+
+  it('sums memory, recomputes the ratio and the human sizes, and drops host-wide values', () => {
+    const memory = section('memory');
+    expect(memory.used_memory).toBe('4000');
+    expect(memory.used_memory_human).toBe('3.91K');
+    expect(memory.mem_fragmentation_ratio).toBe('1.50');
+    expect(memory.maxmemory).toBe('8192');
+    expect(memory.maxmemory_human).toBe('8.00K');
+    expect(memory.maxmemory_policy).toBe('allkeys-lru');
+    expect(memory.used_memory_peak_perc).toBe('75.50%');
+    expect(memory.total_system_memory).toBeUndefined();
+    expect(Object.keys(memory).some((k) => k.startsWith('shard'))).toBe(false);
+  });
+
+  it('reports no maxmemory when any shard has none', () => {
+    const one = foldProxyShards(
+      InfoParser.parse('# Memory\r\nshard0_maxmemory:0\r\nshard1_maxmemory:4096\r\n'),
+    );
+    expect((one.memory as Record<string, string>).maxmemory).toBe('0');
+  });
+
+  it('takes the oldest save, any shard loading, and a failed status', () => {
+    const persistence = section('persistence');
+    expect(persistence.loading).toBe('1');
+    expect(persistence.rdb_changes_since_last_save).toBe('12');
+    expect(persistence.rdb_last_save_time).toBe('1700000000');
+    expect(persistence.rdb_last_bgsave_status).toBe('err');
+  });
+
+  it('sums counters and rates, and takes the longest fork', () => {
+    const stats = section('stats');
+    expect(stats.instantaneous_ops_per_sec).toBe('150');
+    expect(stats.keyspace_hits).toBe('40');
+    expect(stats.latest_fork_usec).toBe('900');
+  });
+
+  it('sums command stats and recomputes usec_per_call', () => {
+    const cmds = section('commandstats');
+    expect(cmds.cmdstat_get).toBe(
+      'calls=40,usec=160,usec_per_call=4.00,rejected_calls=2,failed_calls=1',
+    );
+    expect(cmds.cmdstat_set).toBe(
+      'calls=4,usec=8,usec_per_call=2.00,rejected_calls=0,failed_calls=0',
+    );
+  });
+
+  it('takes the worst shard for latency percentiles and sums errors', () => {
+    expect(section('latencystats').latency_percentiles_usec_get).toBe(
+      'p50=2.00,p99=9.00,p99.9=30.00',
+    );
+    expect(section('errorstats').errorstat_ERR).toBe('count=7');
+  });
+});
