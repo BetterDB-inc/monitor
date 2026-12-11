@@ -223,7 +223,14 @@ export function Dashboard() {
       <div className="grid gap-4 lg:grid-cols-2">
         <MemoryChart data={isTimeFiltered ? (storedMemoryHistory ?? []) : memoryHistory} />
         <OpsChart data={isTimeFiltered ? (storedOpsHistory ?? []) : opsHistory} />
-        <CpuChart data={isTimeFiltered ? (storedCpuHistory ?? []) : cpuHistory} />
+        <CpuChart
+          data={isTimeFiltered ? (storedCpuHistory ?? []) : cpuHistory}
+          unavailable={
+            currentConnection?.capabilities?.isProxy
+              ? "valkey-proxy doesn't report the cluster's CPU. Add the cluster's nodes as connections to see it."
+              : undefined
+          }
+        />
         <IoThreadChart
           data={isTimeFiltered ? (storedIoThreadHistory ?? []) : ioThreadHistory}
           isMultiThreaded={info?.server?.io_threads_active === '1'}
