@@ -13914,9 +13914,14 @@ export class AnomalyService
     const nodeId = this.knownNodeIdOf(connectionId);
     const clusterKey = this.connectionClusterKeys.get(connectionId);
     if (nodeId === undefined || clusterKey === undefined) return {};
-    const connectionIds = [...this.connectionClusterKeys]
-      .filter(([peer, peerKey]) => peer !== connectionId && peerKey === clusterKey)
-      .map(([peer]) => peer);
+    const peers = new Set(
+      [...this.connectionClusterKeys]
+        .filter(([peer, peerKey]) => peer !== connectionId && peerKey === clusterKey)
+        .map(([peer]) => peer),
+    );
+    const filedUnder = this.clusterIdentity?.eventConnectionOf(connectionId);
+    if (filedUnder !== undefined && filedUnder !== connectionId) peers.add(filedUnder);
+    const connectionIds = [...peers];
     return connectionIds.length > 0 ? { aboutNode: { nodeId, connectionIds } } : {};
   }
 

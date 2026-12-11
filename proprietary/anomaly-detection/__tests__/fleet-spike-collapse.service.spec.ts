@@ -387,6 +387,15 @@ describe('AnomalyService: reading cluster-wide episodes', () => {
       expect(await ids('c1')).toContain('topology');
       expect(await ids('c2')).not.toContain('topology');
     });
+
+    it("a node's list includes events filed under its seed before the seed is polled", async () => {
+      ((service as any).connectionClusterKeys as Map<string, string>).delete('seed');
+      (service as any).clusterIdentity = {
+        eventConnectionOf: jest.fn((id: string) => (id === 'c1' || id === 'c2' ? 'seed' : id)),
+      };
+      expect(await ids('c1')).toContain('topology');
+      expect(await ids('c2')).not.toContain('topology');
+    });
   });
 
   it('a stored leader keeps its cluster-wide fields', async () => {
