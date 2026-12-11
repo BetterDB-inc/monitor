@@ -30,8 +30,13 @@ def escape_glob_pattern(s: str) -> str:
 
 # --- Content block types ---
 
+class CacheControlHint(TypedDict, total=False):
+    type: Required[Literal["ephemeral"]]
+    ttl: Literal["5m", "1h"]
+
+
 class BlockHints(TypedDict, total=False):
-    anthropicCacheControl: NotRequired[dict]
+    anthropicCacheControl: CacheControlHint
 
 
 class TextBlock(TypedDict):

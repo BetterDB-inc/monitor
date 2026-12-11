@@ -42,8 +42,8 @@ SUBMODULE_EXCLUSIONS: dict[str, str] = {
 INTERCHANGEABLE: dict[str, str] = {
     "DEFAULT_COST_TABLE": "the same generated price data in both caches; a dict, "
     "so no except or isinstance depends on which one you get",
-    "BlockHints": "a TypedDict with the same key in both caches; it cannot be "
-    "used with isinstance and type-checks structurally",
+    "BlockHints": "a TypedDict with the same key and value type in both caches; "
+    "it cannot be used with isinstance and type-checks structurally",
 }
 
 
