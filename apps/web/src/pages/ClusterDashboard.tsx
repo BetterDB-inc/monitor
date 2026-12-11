@@ -33,6 +33,7 @@ import {
   ClusterDisagreementsLoading,
   ClusterDisagreementsLocked,
 } from '../components/cluster/ClusterDisagreements';
+import { TopologyDivergenceBanner } from '../components/anomalies/TopologyDivergenceBanner';
 import { buildSlotNodeMap } from '../types/cluster';
 import { formatBytes, formatDurationUs } from '../lib/utils';
 
@@ -44,7 +45,9 @@ export function ClusterDashboard() {
     error,
     info,
     nodes,
-    masters,
+    primaries,
+    emptyPrimaries,
+    failedPrimaries,
     replicas,
     slotStats,
     slotStatsFailedNodes,
@@ -227,8 +230,32 @@ export function ClusterDashboard() {
         <div>
           <h1 className="text-3xl font-bold">Cluster Overview</h1>
           <p className="text-muted-foreground">
-            Monitoring {masters.length} master nodes and {replicas.length} replicas
+            Monitoring {primaries.length} {primaries.length === 1 ? 'primary' : 'primaries'} and{' '}
+            {replicas.length} {replicas.length === 1 ? 'replica' : 'replicas'}
           </p>
+          {emptyPrimaries.length > 0 && (
+            <p
+              className="text-xs text-muted-foreground mt-0.5"
+              title="Normal for under a minute while a node joins; if it persists, check the topology divergence finding."
+            >
+              {emptyPrimaries.length}{' '}
+              {emptyPrimaries.length === 1 ? 'slotless primary' : 'slotless primaries'} (
+              {emptyPrimaries
+                .map((n) => `${n.address.split('@')[0]}, ${n.id.slice(0, 7)}…`)
+                .join('; ')}
+              )
+            </p>
+          )}
+          {failedPrimaries.length > 0 && (
+            <p className="text-xs text-destructive mt-0.5">
+              {failedPrimaries.length}{' '}
+              {failedPrimaries.length === 1 ? 'failed primary' : 'failed primaries'} (
+              {failedPrimaries
+                .map((n) => `${n.address.split('@')[0]}, ${n.id.slice(0, 7)}…`)
+                .join('; ')}
+              )
+            </p>
+          )}
         </div>
         <div className="flex items-center gap-2">
           {currentConnection && currentConnection.connectionType !== 'agent' && (
@@ -293,6 +320,8 @@ export function ClusterDashboard() {
 
         {/* Overview Tab */}
         <TabsContent value="overview" className="space-y-4">
+          <TopologyDivergenceBanner disagreements={openDisagreements} />
+
           {/* Raft (Cluster V2) health — self-hides in legacy gossip mode */}
           <RaftHealthPanel clusterInfo={info} outageActive={raftOutageActive} />
 
@@ -301,7 +330,9 @@ export function ClusterDashboard() {
             <div className="md:col-span-1">
               <ClusterHealthCard
                 health={health}
-                masterCount={masters.length}
+                masterCount={primaries.length}
+                emptyMasterCount={emptyPrimaries.length}
+                failedMasterCount={failedPrimaries.length}
                 replicaCount={replicas.length}
               />
             </div>

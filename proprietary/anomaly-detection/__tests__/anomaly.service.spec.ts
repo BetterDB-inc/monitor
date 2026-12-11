@@ -32980,6 +32980,28 @@ describe('AnomalyService', () => {
       expect(divergenceEvents().filter((e) => !e.resolved)).toHaveLength(0);
     });
 
+    it('retains CRITICAL severity when a CRITICAL event is replaced upon role confirmation', async () => {
+      views.b = { a: { epoch: 9, flags: 'slave', slots: '100-5460' }, b: { slots: '0-99 5461-10922' } };
+      await rounds(3);
+      const initial = divergenceEvents();
+      expect(initial).toHaveLength(1);
+      expect(initial[0].severity).toBe(AnomalySeverity.CRITICAL);
+
+      // Slot ownership converges, leaving config_epoch + role; once role confirms at 120s,
+      // the CRITICAL event is replaced and the replacement must keep CRITICAL severity.
+      views.b = { a: { epoch: 9, flags: 'slave' } };
+      await rounds(22);
+
+      const events = divergenceEvents();
+      expect(events).toHaveLength(2);
+      const replaced = events.find((e) => e.resolved);
+      const replacement = events.find((e) => !e.resolved);
+      expect(replaced).toBeDefined();
+      expect(replacement).toBeDefined();
+      expect(replacement!.severity).toBe(AnomalySeverity.CRITICAL);
+      expect(replacement!.message).toContain('the role of');
+    });
+
     describe('after a restart', () => {
       beforeEach(() => {
         storage.getAnomalyEvents.mockImplementation(async ({ metricType, offset }) =>

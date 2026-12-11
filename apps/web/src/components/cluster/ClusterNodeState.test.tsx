@@ -91,6 +91,28 @@ describe('ClusterTopology node state', () => {
     expect(screen.queryByText('SUSPECT')).not.toBeInTheDocument();
     expect(screen.queryByText('FAIL')).not.toBeInTheDocument();
   });
+
+  it('keeps a slotless importing primary and its replicas visible in the grid', () => {
+    const importingPrimary = clusterNode({
+      id: 'd'.repeat(40),
+      address: '10.0.0.4:6379',
+      slots: [],
+      importingSlots: [{ slot: 5, sourceNodeId: healthy.id }],
+    });
+    const importingReplica = clusterNode({
+      id: 'e'.repeat(40),
+      address: '10.0.0.5:6379',
+      flags: ['slave'],
+      master: importingPrimary.id,
+      slots: [],
+    });
+
+    render(<ClusterTopology nodes={[healthy, importingPrimary, importingReplica]} />);
+
+    expect(screen.getByText('10.0.0.4:6379')).toBeInTheDocument();
+    expect(screen.getByText('10.0.0.5:6379')).toBeInTheDocument();
+    expect(screen.queryByText(/Not serving slots/)).not.toBeInTheDocument();
+  });
 });
 
 describe('graphNodeHealth', () => {

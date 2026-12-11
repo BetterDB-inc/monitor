@@ -350,6 +350,7 @@ import {
   TOPOLOGY_DIVERGENCE_DEFAULTS,
   TOPOLOGY_DIVERGENCE_MAX_MIGRATION_CHECKS,
   TOPOLOGY_DIVERGENCE_MEMBERSHIP_MIN_AGE_MS,
+  TOPOLOGY_DIVERGENCE_ROLE_MIN_AGE_MS,
   TOPOLOGY_DIVERGENCE_NODE_TIMEOUT_FALLBACK_MS,
   TOPOLOGY_DIVERGENCE_NODE_TIMEOUT_REFRESH_MS,
   TopologyDivergenceMonitor,
@@ -1089,6 +1090,8 @@ export class AnomalyService
   private topologyDivergenceEventOwners = new Map<string, string>();
   private topologyDivergenceEventSeverity = new Map<string, AnomalySeverity>();
   private topologyDivergenceEventAt = new Map<string, number>();
+  private topologyDivergenceEventKinds = new Map<string, Set<string>>();
+  private topologyDivergenceSeverityFloor = new Map<string, AnomalySeverity>();
   private topologyDivergenceOpen = new Map<string, Map<string, OpenDivergence>>();
   private partialMembershipOpen = new Map<string, Map<string, OpenDivergence<PartialMembership>>>();
   private partialMembershipRounds = new Map<string, PartialMembershipRound>();
@@ -8796,6 +8799,7 @@ export class AnomalyService
       minAgeMs: {
         failure_flags: countsFailures ? await this.clusterNodeTimeoutMs(ctx, clusterKey, timestamp) : 0,
         membership: TOPOLOGY_DIVERGENCE_MEMBERSHIP_MIN_AGE_MS,
+        role: TOPOLOGY_DIVERGENCE_ROLE_MIN_AGE_MS,
       },
     };
     const { divergence: divergenceStore, partial: partialStore } = this.topologyEventStores;
@@ -8824,8 +8828,18 @@ export class AnomalyService
         )
       : [];
     if (this.topologyDivergenceAnchors.get(clusterKey) !== ctx.connectionId) return;
-    const groups = groupDivergences(confirmed);
     const counted = groupDivergences(unclaimed);
+    const pendingRoleSignatures = new Set(
+      counted
+        .filter((group) => group.disagreements.some((d) => d.kind === 'role'))
+        .map((group) => group.signature),
+    );
+    const groups = groupDivergences(confirmed).filter(
+      (group) =>
+        eventIds.has(group.signature) ||
+        !pendingRoleSignatures.has(group.signature) ||
+        group.disagreements.some((d) => d.kind === 'role'),
+    );
     const confirmedPartial = comparable ? partial.filter((finding) => finding.confirmed) : [];
     const openPartial = this.connectionClaims(
       this.partialMembershipOpen,
@@ -8874,6 +8888,7 @@ export class AnomalyService
       this.topologyDivergenceEventOwners.delete(eventId);
       this.topologyDivergenceEventSeverity.delete(eventId);
       this.topologyDivergenceEventAt.delete(eventId);
+      this.topologyDivergenceEventKinds.delete(eventId);
     }
   }
 
@@ -8894,6 +8909,14 @@ export class AnomalyService
     const { ctx, timestamp, round, store, open, confirmed, metricType, buildEvent, contextOf } = params;
     const eventIds = this.connectionClaims(store.eventIds, ctx.connectionId, () => new Map<string, string>());
     await this.closeTopologyEventsNow(store, ctx.connectionId, params.superseded);
+    const roleOnlySignatures = new Set(
+      [...eventIds]
+        .filter(([, eventId]) => {
+          const kinds = this.topologyDivergenceEventKinds.get(eventId);
+          return kinds?.size === 1 && kinds.has('role');
+        })
+        .map(([signature]) => signature),
+    );
     const kept = settleOpenDivergences({
       open,
       openSignatures: [...eventIds.keys()],
@@ -8902,6 +8925,7 @@ export class AnomalyService
       comparable: round.status === 'ok',
       at: round.at,
       minRounds: this.topologyDivergenceSettings.minRounds,
+      roleOnlySignatures,
     });
     await this.applyTopologyPersistenceGate({
       ctx,
@@ -8983,7 +9007,15 @@ export class AnomalyService
       .filter((group) => {
         const eventId = eventIds.get(group.signature);
         const raised = eventId ? this.topologyDivergenceEventSeverity.get(eventId) : undefined;
-        return !!raised && outranksSeverity(divergenceSeverity(group), raised);
+        const raisedKinds = eventId ? this.topologyDivergenceEventKinds.get(eventId) : undefined;
+        // A confirmed role finding replaces an open event that was raised without it, so the
+        // event and webhook text name the role disagreement. Events adopted after a restart
+        // have their kinds restored (see adoptTopologyDivergenceEvents) so this still holds.
+        const roleConfirmed =
+          raisedKinds !== undefined && !raisedKinds.has('role') && group.disagreements.some((d) => d.kind === 'role');
+        const replace = (!!raised && outranksSeverity(divergenceSeverity(group), raised)) || roleConfirmed;
+        if (replace && raised) this.topologyDivergenceSeverityFloor.set(group.signature, raised);
+        return replace;
       })
       .map((group) => group.signature);
   }
@@ -9173,10 +9205,14 @@ export class AnomalyService
   ): AnomalyEvent {
     const nodeAddr = this.topologyDivergenceNodeAddr(round, group);
     const id = randomUUID();
-    const severity = divergenceSeverity(group);
+    const computedSeverity = divergenceSeverity(group);
+    const floor = this.topologyDivergenceSeverityFloor.get(group.signature);
+    this.topologyDivergenceSeverityFloor.delete(group.signature);
+    const severity = floor && outranksSeverity(floor, computedSeverity) ? floor : computedSeverity;
     this.topologyDivergenceEventOwners.set(id, ctx.connectionId);
     this.topologyDivergenceEventSeverity.set(id, severity);
     this.topologyDivergenceEventAt.set(id, timestamp);
+    this.topologyDivergenceEventKinds.set(id, new Set(group.disagreements.map((d) => d.kind)));
     return {
       id,
       timestamp,
@@ -9253,6 +9289,19 @@ export class AnomalyService
       this.topologyDivergenceEventOwners.set(event.id, connectionId);
       this.topologyDivergenceEventSeverity.set(event.id, event.severity as AnomalySeverity);
       this.topologyDivergenceEventAt.set(event.id, event.timestamp);
+      if (store === this.topologyEventStores.divergence) {
+        // Kinds are not persisted, but the message names every kind the event was raised with.
+        // Restoring them lets a confirmed role finding replace an event raised without it, and
+        // preserves role-only recovery rounds after a restart.
+        const restored = new Set<string>();
+        const msg = event.message ?? '';
+        if (msg.includes('the failure state of')) restored.add('failure_flags');
+        if (msg.includes('is a member') || msg.includes('the membership of')) restored.add('membership');
+        if (msg.includes('the owner of slots')) restored.add('slot_owner');
+        if (msg.includes('the role of')) restored.add('role');
+        if (msg.includes('the config epoch of')) restored.add('config_epoch');
+        this.topologyDivergenceEventKinds.set(event.id, restored);
+      }
     }
     if (eventIds.size > 0) store.eventIds.set(connectionId, eventIds);
   }
@@ -9271,6 +9320,7 @@ export class AnomalyService
       this.topologyDivergenceEventOwners.delete(eventId);
       this.topologyDivergenceEventSeverity.delete(eventId);
       this.topologyDivergenceEventAt.delete(eventId);
+      this.topologyDivergenceEventKinds.delete(eventId);
     }
     const watched = new Set(this.connectionClusterKeys.values());
     for (const [clusterKey, anchor] of [...this.topologyDivergenceAnchors]) {

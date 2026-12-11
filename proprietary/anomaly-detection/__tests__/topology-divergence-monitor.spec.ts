@@ -604,4 +604,40 @@ describe('TopologyDivergenceMonitor', () => {
 
     expect(round?.failureFlags.size).toBe(0);
   });
+
+  it('asks the subject of a tracked config_epoch disagreement on the next round so role divergence can be detected', async () => {
+    const { poll, asked, answers } = harness();
+    // c2 is outside the initial sample [a1, b1, c1]; b1 reports a higher configEpoch for c2,
+    // while c2 sees itself as a replica at that epoch and the rest see c2 as primary.
+    answers.set('b1', viewOf('b1', { c2: { configEpoch: 2 } }));
+    answers.set('c2', viewOf('c2', { c2: { flags: ['slave'], master: 'c1', configEpoch: 2 } }));
+
+    const first = await poll('conn-1', 'a1', 0);
+    expect(first?.observers).not.toContain('c2');
+    expect(first?.disagreements.map((d) => d.key)).toEqual(['config_epoch:c2']);
+
+    asked.length = 0;
+    const second = await poll('conn-1', 'a1', INTERVAL);
+    expect(asked).toContain('c2');
+    expect(second?.observers).toContain('c2');
+    expect(second?.disagreements.map((d) => d.key)).toEqual(
+      expect.arrayContaining(['config_epoch:c2', 'role:c2']),
+    );
+  });
+
+  it('asks the subject of an equal-epoch peer role disagreement on the next round', async () => {
+    const { poll, asked, answers } = harness();
+    answers.set('b1', viewOf('b1', { c2: { flags: ['slave'], master: 'c1' } }));
+    answers.set('c2', viewOf('c2', { c2: { flags: ['slave'], master: 'c1' } }));
+
+    const first = await poll('conn-1', 'a1', 0);
+    expect(first?.observers).not.toContain('c2');
+    expect(first?.disagreements).toEqual([]);
+
+    asked.length = 0;
+    const second = await poll('conn-1', 'a1', INTERVAL);
+    expect(asked).toContain('c2');
+    expect(second?.observers).toContain('c2');
+    expect(second?.disagreements.map((d) => d.key)).toEqual(['role:c2']);
+  });
 });
