@@ -7,6 +7,7 @@ import {
 } from '../../common/interfaces/database-port.interface';
 import { InfoParser } from '../parsers/info.parser';
 import { foldProxyShards, isProxyServer, PROXY_DEFAULT_INFO_SECTIONS } from '../parsers/proxy-info.parser';
+import { proxyConfigKeys } from './proxy-config-keys';
 import { MetricsParser } from '../parsers/metrics.parser';
 import { parseKeyspaceDatabases, type KeyspaceDatabase } from '../parsers/keyspace-databases';
 import { CLUSTER_TOTAL_SLOTS } from '../../common/constants/cluster.constants';
@@ -1219,8 +1220,23 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
   }
 
   async getConfigValues(pattern: string): Promise<ConfigGetResponse> {
-    const result = (await this.client.config('GET', pattern)) as string[];
-    return MetricsParser.parseConfigGet(result);
+    try {
+      const result = (await this.client.config('GET', pattern)) as string[];
+      return MetricsParser.parseConfigGet(result);
+    } catch (error) {
+      // valkey-proxy refuses a pattern whose settings differ between nodes:
+      // ask its settings one by one and keep those every node agrees on.
+      if (!this.isProxy || !(error instanceof Error) || !/all responses not same/i.test(error.message)) {
+        throw error;
+      }
+      const pipeline = this.client.pipeline();
+      for (const key of proxyConfigKeys(pattern)) pipeline.config('GET', key);
+      const config: ConfigGetResponse = {};
+      for (const [err, result] of (await pipeline.exec()) ?? []) {
+        if (!err) Object.assign(config, MetricsParser.parseConfigGet(result as string[]));
+      }
+      return config;
+    }
   }
 
   async getDbSize(): Promise<number> {
