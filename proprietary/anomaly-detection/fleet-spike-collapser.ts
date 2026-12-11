@@ -1,10 +1,20 @@
 import { AnomalyEvent, AnomalyType, MetricType, SEVERITY_RANK } from './types';
 
+export interface FleetOutagePolicy {
+  windowMs: number;
+  minNodes: number;
+  maxHoldMs: number;
+  outageType: AnomalyType;
+  recoveryType?: AnomalyType;
+  describe(anomalyType: AnomalyType, affected: number, inScope: number): string;
+}
+
 export interface FleetSpikeOptions {
   windowMs: number;
   minFraction: number;
   minNodes: number;
   holdMs: number;
+  outages?: Partial<Record<MetricType, FleetOutagePolicy>>;
 }
 
 export interface FleetSpikeDeps {
@@ -15,6 +25,15 @@ export interface FleetSpikeDeps {
   pollIntervalMs(): number;
   floorOf(metricType: MetricType): number;
   emit(anomaly: AnomalyEvent, notify: boolean, audience?: string[]): void;
+  nodeKeyOf(connectionId: string): string;
+  update(leader: AnomalyEvent): void;
+}
+
+interface Grouping {
+  windowMs: number;
+  minNodes: number;
+  minFraction: number;
+  policy?: FleetOutagePolicy;
 }
 
 interface Episode {
@@ -24,12 +43,22 @@ interface Episode {
   timer: ReturnType<typeof setTimeout>;
 }
 
+interface Outage {
+  leader: AnomalyEvent;
+  example: string;
+  scope: string;
+  counted: Set<string>;
+  minNodes: number;
+  policy: FleetOutagePolicy;
+}
+
 interface Hold {
   leaderId: string;
   notified: Set<string>;
   severityRank: number;
   extremeValue: number;
   until: number;
+  outage?: Outage;
 }
 
 export class FleetSpikeCollapser {
@@ -44,19 +73,27 @@ export class FleetSpikeCollapser {
 
   offer(anomaly: AnomalyEvent): void {
     const scope = this.deps.scopeOf(anomaly.connectionId ?? '');
+    const grouping = this.groupingOf(anomaly.metricType);
+    if (grouping.policy && anomaly.anomalyType === grouping.policy.recoveryType) {
+      this.holds.delete(this.keyOf(scope, anomaly.metricType, grouping.policy.outageType));
+    }
     if (
       this.closed ||
-      this.options.windowMs <= 0 ||
-      this.deps.registeredInScope(scope) < this.options.minNodes
+      grouping.windowMs <= 0 ||
+      this.deps.registeredInScope(scope) < grouping.minNodes
     ) {
       this.deps.emit(anomaly, true);
       return;
     }
-    const key = `${scope}\u0000${anomaly.metricType}\u0000${anomaly.anomalyType}`;
+    const key = this.keyOf(scope, anomaly.metricType, anomaly.anomalyType);
     const hold = this.activeHold(key);
     if (hold && !this.escalates(anomaly, hold)) {
       anomaly.fleetEpisodeId = hold.leaderId;
       anomaly.fleetJoinedLate = true;
+      if (hold.outage) {
+        this.joinOutage(anomaly, hold.outage);
+        return;
+      }
       const connectionId = anomaly.connectionId;
       if (connectionId === undefined || hold.notified.has(connectionId)) {
         this.deps.emit(anomaly, false);
@@ -71,9 +108,20 @@ export class FleetSpikeCollapser {
       open.findings.push(anomaly);
       return;
     }
-    const timer = setTimeout(() => this.close(key), this.options.windowMs);
+    const timer = setTimeout(() => this.close(key), grouping.windowMs);
     timer.unref?.();
     this.episodes.set(key, { scope, start: this.deps.now(), findings: [anomaly], timer });
+  }
+
+  hasPending(connectionId: string, metricType: MetricType, anomalyType: AnomalyType): boolean {
+    const episode = this.episodes.get(this.keyOf(this.deps.scopeOf(connectionId), metricType, anomalyType));
+    return episode?.findings.some((finding) => finding.connectionId === connectionId) ?? false;
+  }
+
+  endOutage(connectionId: string, metricType: MetricType): void {
+    const policy = this.options.outages?.[metricType];
+    if (!policy) return;
+    this.holds.delete(this.keyOf(this.deps.scopeOf(connectionId), metricType, policy.outageType));
   }
 
   flush(): void {
@@ -82,6 +130,22 @@ export class FleetSpikeCollapser {
       clearTimeout(episode.timer);
       this.close(key);
     }
+  }
+
+  private keyOf(scope: string, metricType: MetricType, anomalyType: AnomalyType): string {
+    return `${scope}\u0000${metricType}\u0000${anomalyType}`;
+  }
+
+  private groupingOf(metricType: MetricType): Grouping {
+    const policy = this.options.outages?.[metricType];
+    if (!policy) {
+      return {
+        windowMs: this.options.windowMs,
+        minNodes: this.options.minNodes,
+        minFraction: this.options.minFraction,
+      };
+    }
+    return { windowMs: policy.windowMs, minNodes: policy.minNodes, minFraction: 0, policy };
   }
 
   private activeHold(key: string): Hold | undefined {
@@ -101,19 +165,49 @@ export class FleetSpikeCollapser {
       : anomaly.value > hold.extremeValue + floor;
   }
 
+  private joinOutage(anomaly: AnomalyEvent, outage: Outage): void {
+    const connectionId = anomaly.connectionId;
+    if (connectionId === undefined) {
+      this.deps.emit(anomaly, false);
+      return;
+    }
+    const nodeKey = this.deps.nodeKeyOf(connectionId);
+    if (outage.counted.has(nodeKey)) {
+      this.deps.emit(anomaly, false);
+      return;
+    }
+    outage.counted.add(nodeKey);
+    const { leader } = outage;
+    const affected = outage.counted.size;
+    leader.affectedConnections = affected;
+    if (affected >= outage.minNodes) {
+      const inScope = Math.max(
+        affected,
+        this.deps.polledInScope(outage.scope, this.deps.now() - this.deps.pollIntervalMs()),
+      );
+      leader.clusterWide = true;
+      leader.scopeConnections = inScope;
+      leader.message = `${outage.policy.describe(leader.anomalyType, affected, inScope)}. Example: ${outage.example}`;
+    }
+    this.deps.emit(anomaly, false, [connectionId]);
+    this.deps.update(leader);
+  }
+
   private close(key: string): void {
     const episode = this.episodes.get(key);
     if (!episode) return;
     this.episodes.delete(key);
-    const participants = this.firstPerConnection(episode.findings);
+    const { metricType, anomalyType } = episode.findings[0];
+    const grouping = this.groupingOf(metricType);
+    const outage = grouping.policy?.outageType === anomalyType ? grouping.policy : undefined;
+    const participants = this.firstPerNode(episode.findings);
     const affected = participants.length;
     const inScope = Math.max(
       affected,
       this.deps.polledInScope(episode.scope, episode.start - this.deps.pollIntervalMs()),
     );
-    const clusterWide =
-      affected >= this.options.minNodes && affected / inScope >= this.options.minFraction;
-    if (!clusterWide) {
+    const clusterWide = affected >= grouping.minNodes && affected / inScope >= grouping.minFraction;
+    if (!clusterWide && !outage) {
       episode.findings.forEach((finding) => this.deps.emit(finding, true));
       return;
     }
@@ -125,13 +219,21 @@ export class FleetSpikeCollapser {
       (top, finding) => (SEVERITY_RANK[finding.severity] > SEVERITY_RANK[top] ? finding.severity : top),
       leader.severity,
     );
-    leader.clusterWide = true;
     leader.affectedConnections = affected;
-    leader.scopeConnections = inScope;
-    leader.message = `${leader.metricType} ${leader.anomalyType} on ${affected} of ${inScope} nodes (cluster-wide). Example: ${example}`;
-    const audience = participants
-      .map((finding) => finding.connectionId)
-      .filter((id): id is string => id !== undefined && id !== leader.connectionId);
+    if (clusterWide) {
+      leader.clusterWide = true;
+      leader.scopeConnections = inScope;
+      leader.message = grouping.policy
+        ? `${grouping.policy.describe(anomalyType, affected, inScope)}. Example: ${example}`
+        : `${leader.metricType} ${leader.anomalyType} on ${affected} of ${inScope} nodes (cluster-wide). Example: ${example}`;
+    }
+    const audience = [
+      ...new Set(
+        episode.findings
+          .map((finding) => finding.connectionId)
+          .filter((id): id is string => id !== undefined && id !== leader.connectionId),
+      ),
+    ];
     this.deps.emit(leader, true, audience);
     episode.findings
       .filter((finding) => finding !== leader)
@@ -146,15 +248,29 @@ export class FleetSpikeCollapser {
       extremeValue: (leader.anomalyType === AnomalyType.DROP ? Math.min : Math.max)(
         ...episode.findings.map((finding) => finding.value),
       ),
-      until: this.deps.now() + this.options.holdMs,
+      until: this.deps.now() + (outage ? outage.maxHoldMs : this.options.holdMs),
+      outage: outage && {
+        leader,
+        example,
+        scope: episode.scope,
+        counted: new Set(
+          participants
+            .map((finding) => finding.connectionId)
+            .filter((id): id is string => id !== undefined)
+            .map((id) => this.deps.nodeKeyOf(id)),
+        ),
+        minNodes: grouping.minNodes,
+        policy: outage,
+      },
     });
   }
 
-  private firstPerConnection(findings: AnomalyEvent[]): AnomalyEvent[] {
+  private firstPerNode(findings: AnomalyEvent[]): AnomalyEvent[] {
     const seen = new Set<string | undefined>();
     return findings.filter((finding) => {
-      if (seen.has(finding.connectionId)) return false;
-      seen.add(finding.connectionId);
+      const node = finding.connectionId === undefined ? undefined : this.deps.nodeKeyOf(finding.connectionId);
+      if (seen.has(node)) return false;
+      seen.add(node);
       return true;
     });
   }

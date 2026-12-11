@@ -1,4 +1,4 @@
-import { FleetSpikeCollapser, FleetSpikeDeps } from '../fleet-spike-collapser';
+import { FleetOutagePolicy, FleetSpikeCollapser, FleetSpikeDeps } from '../fleet-spike-collapser';
 import { AnomalyEvent, AnomalySeverity, AnomalyType, MetricType } from '../types';
 
 const WINDOW = 10_000;
@@ -36,8 +36,13 @@ describe('FleetSpikeCollapser', () => {
   let polled: number;
   let scopes: Record<string, string>;
   let floor: number;
+  let nodeKeys: Record<string, string>;
+  let updated: AnomalyEvent[];
 
-  function make(windowMs = WINDOW): FleetSpikeCollapser {
+  function make(
+    windowMs = WINDOW,
+    outages?: Partial<Record<MetricType, FleetOutagePolicy>>,
+  ): FleetSpikeCollapser {
     const deps: FleetSpikeDeps = {
       now: () => Date.now(),
       scopeOf: (id) => scopes[id] ?? 's',
@@ -49,9 +54,11 @@ describe('FleetSpikeCollapser', () => {
       pollIntervalMs: () => pollInterval,
       floorOf: () => floor,
       emit: (anomaly, notify, audience) => emitted.push({ anomaly, notify, audience }),
+      nodeKeyOf: (id) => nodeKeys[id] ?? id,
+      update: (leader) => updated.push(leader),
     };
     return new FleetSpikeCollapser(
-      { windowMs, minFraction: 0.5, minNodes: 3, holdMs: HOLD },
+      { windowMs, minFraction: 0.5, minNodes: 3, holdMs: HOLD, outages },
       deps,
     );
   }
@@ -66,6 +73,8 @@ describe('FleetSpikeCollapser', () => {
     floor = 0;
     pollInterval = 1000;
     polledSince = undefined;
+    nodeKeys = {};
+    updated = [];
   });
 
   afterEach(() => jest.useRealTimers());
@@ -332,5 +341,237 @@ describe('FleetSpikeCollapser', () => {
     jest.advanceTimersByTime(WINDOW);
     const leader = emitted.find((e) => e.notify)!;
     expect(leader.audience?.sort()).toEqual(['c0', 'c1', 'c2'].filter((id) => id !== leader.anomaly.connectionId));
+  });
+
+  describe('outage policies', () => {
+    const MAX_HOLD = 86_400_000;
+    const COPY: Partial<Record<MetricType, Partial<Record<AnomalyType, (x: number, y: number) => string>>>> = {
+      [MetricType.CLUSTER_STATE]: {
+        [AnomalyType.DROP]: (x, y) => `Cluster state is fail on ${x} of ${y} nodes — slots may be uncovered`,
+        [AnomalyType.SPIKE]: (x, y) => `Cluster state recovered to ok on ${x} of ${y} nodes`,
+      },
+      [MetricType.RAFT_HEALTH]: {
+        [AnomalyType.DROP]: (x, y) => `Raft has no reachable leader on ${x} of ${y} nodes`,
+        [AnomalyType.SPIKE]: (x, y) => `Raft leadership is flapping on ${x} of ${y} nodes`,
+      },
+    };
+
+    function policy(
+      metricType: MetricType,
+      outageType: AnomalyType,
+      recoveryType?: AnomalyType,
+    ): FleetOutagePolicy {
+      return {
+        windowMs: WINDOW,
+        minNodes: 2,
+        maxHoldMs: MAX_HOLD,
+        outageType,
+        recoveryType,
+        describe: (anomalyType, affected, inScope) => COPY[metricType]![anomalyType]!(affected, inScope),
+      };
+    }
+
+    const outages = () => ({
+      [MetricType.CLUSTER_STATE]: policy(MetricType.CLUSTER_STATE, AnomalyType.DROP, AnomalyType.SPIKE),
+      [MetricType.RAFT_HEALTH]: policy(MetricType.RAFT_HEALTH, AnomalyType.DROP),
+    });
+
+    const fail = (id: string) =>
+      spike(id, {
+        metricType: MetricType.CLUSTER_STATE,
+        anomalyType: AnomalyType.DROP,
+        severity: AnomalySeverity.CRITICAL,
+        value: 0,
+        message: `cluster_state fail on ${id}`,
+      });
+    const ok = (id: string) =>
+      spike(id, {
+        metricType: MetricType.CLUSTER_STATE,
+        anomalyType: AnomalyType.SPIKE,
+        severity: AnomalySeverity.INFO,
+        value: 1,
+        message: `cluster_state ok on ${id}`,
+      });
+    const noLeader = (id: string) =>
+      spike(id, {
+        metricType: MetricType.RAFT_HEALTH,
+        anomalyType: AnomalyType.DROP,
+        severity: AnomalySeverity.CRITICAL,
+        value: 0,
+        message: `raft has no leader on ${id}`,
+      });
+
+    beforeEach(() => {
+      registered = 36;
+      polled = 36;
+    });
+
+    it('two nodes failing group into one alert', () => {
+      const c = make(WINDOW, outages());
+      c.offer(fail('c0'));
+      jest.advanceTimersByTime(2_000);
+      c.offer(fail('c1'));
+      jest.advanceTimersByTime(WINDOW - 2_000);
+      const notified = emitted.filter((e) => e.notify);
+      expect(notified).toHaveLength(1);
+      const leader = notified[0].anomaly;
+      expect(leader.clusterWide).toBe(true);
+      expect(leader.affectedConnections).toBe(2);
+      expect(
+        leader.message.startsWith('Cluster state is fail on 2 of 36 nodes — slots may be uncovered. Example:'),
+      ).toBe(true);
+    });
+
+    it('a lone outage pages and opens a hold', () => {
+      const c = make(WINDOW, outages());
+      c.offer(fail('c0'));
+      jest.advanceTimersByTime(WINDOW);
+      expect(emitted).toHaveLength(1);
+      expect(emitted[0].notify).toBe(true);
+      const leader = emitted[0].anomaly;
+      expect(leader.clusterWide).toBeUndefined();
+      expect(leader.message).toBe('cluster_state fail on c0');
+      expect(leader.affectedConnections).toBe(1);
+      jest.advanceTimersByTime(60_000);
+      c.offer(fail('c1'));
+      expect(emitted).toHaveLength(2);
+      expect(emitted[1]).toEqual({
+        anomaly: expect.objectContaining({ connectionId: 'c1', fleetJoinedLate: true, fleetEpisodeId: leader.id }),
+        notify: false,
+        audience: ['c1'],
+      });
+      expect(updated).toHaveLength(1);
+      expect(updated[0]).toBe(leader);
+      expect(leader.clusterWide).toBe(true);
+      expect(leader.affectedConnections).toBe(2);
+      expect(leader.scopeConnections).toBe(36);
+      expect(leader.message).toBe(
+        'Cluster state is fail on 2 of 36 nodes — slots may be uncovered. Example: cluster_state fail on c0',
+      );
+    });
+
+    it('a node already counted joins the hold without an update', () => {
+      const c = make(WINDOW, outages());
+      c.offer(fail('c0'));
+      jest.advanceTimersByTime(WINDOW);
+      emitted = [];
+      c.offer(fail('c0'));
+      expect(emitted).toEqual([{ anomaly: expect.objectContaining({ connectionId: 'c0' }), notify: false, audience: undefined }]);
+      expect(updated).toHaveLength(0);
+    });
+
+    it('the outage hold outlives holdMs', () => {
+      const c = make(WINDOW, outages());
+      c.offer(fail('c0'));
+      jest.advanceTimersByTime(WINDOW);
+      const leader = emitted[0].anomaly;
+      emitted = [];
+      jest.advanceTimersByTime(400_000);
+      c.offer(fail('c1'));
+      expect(emitted).toEqual([
+        { anomaly: expect.objectContaining({ fleetJoinedLate: true, fleetEpisodeId: leader.id }), notify: false, audience: ['c1'] },
+      ]);
+    });
+
+    it('a fault after recovery pages again', () => {
+      const c = make(WINDOW, outages());
+      c.offer(fail('c0'));
+      c.offer(fail('c1'));
+      jest.advanceTimersByTime(WINDOW);
+      expect(emitted.filter((e) => e.notify)).toHaveLength(1);
+      c.offer(ok('c0'));
+      jest.advanceTimersByTime(30_000);
+      emitted = [];
+      const again = fail('c0');
+      c.offer(again);
+      expect(emitted).toHaveLength(0);
+      jest.advanceTimersByTime(WINDOW);
+      expect(emitted).toEqual([expect.objectContaining({ anomaly: again, notify: true })]);
+      expect(again.fleetJoinedLate).toBeUndefined();
+    });
+
+    it('a recovery keeps the timed hold', () => {
+      const c = make(WINDOW, outages());
+      c.offer(ok('c0'));
+      c.offer(ok('c1'));
+      jest.advanceTimersByTime(WINDOW);
+      const leader = emitted.find((e) => e.notify)!.anomaly;
+      expect(leader.message.startsWith('Cluster state recovered to ok on 2 of 36 nodes. Example:')).toBe(true);
+      emitted = [];
+      c.offer(ok('c2'));
+      expect(emitted.map((e) => e.notify)).toEqual([false]);
+      jest.advanceTimersByTime(HOLD + 1);
+      emitted = [];
+      c.offer(ok('c3'));
+      expect(emitted).toHaveLength(0);
+    });
+
+    it('endOutage ends the hold', () => {
+      const c = make(WINDOW, outages());
+      c.offer(noLeader('c0'));
+      jest.advanceTimersByTime(WINDOW);
+      expect(emitted.map((e) => e.notify)).toEqual([true]);
+      c.endOutage('c0', MetricType.RAFT_HEALTH);
+      emitted = [];
+      c.offer(noLeader('c1'));
+      expect(emitted).toHaveLength(0);
+      expect(c.hasPending('c1', MetricType.RAFT_HEALTH, AnomalyType.DROP)).toBe(true);
+      jest.advanceTimersByTime(WINDOW);
+      expect(emitted.map((e) => e.notify)).toEqual([true]);
+    });
+
+    it('maxHoldMs ends a forgotten hold', () => {
+      const c = make(WINDOW, outages());
+      c.offer(fail('c0'));
+      jest.advanceTimersByTime(WINDOW + MAX_HOLD + 1);
+      emitted = [];
+      c.offer(fail('c1'));
+      expect(emitted).toHaveLength(0);
+      jest.advanceTimersByTime(WINDOW);
+      expect(emitted.map((e) => e.notify)).toEqual([true]);
+    });
+
+    it('a more severe finding still escalates out of the outage hold', () => {
+      const c = make(WINDOW, outages());
+      c.offer({ ...fail('c0'), severity: AnomalySeverity.WARNING });
+      jest.advanceTimersByTime(WINDOW);
+      emitted = [];
+      c.offer(fail('c1'));
+      expect(emitted).toHaveLength(0);
+      jest.advanceTimersByTime(WINDOW);
+      expect(emitted.map((e) => e.notify)).toEqual([true]);
+    });
+
+    it('nodes are counted once across alias connections', () => {
+      nodeKeys = { seed: 'n0', c0: 'n0' };
+      const c = make(WINDOW, outages());
+      c.offer(fail('seed'));
+      c.offer(fail('c0'));
+      jest.advanceTimersByTime(WINDOW);
+      const notified = emitted.filter((e) => e.notify);
+      expect(notified).toHaveLength(1);
+      expect(notified[0].anomaly.clusterWide).toBeUndefined();
+      expect(notified[0].anomaly.affectedConnections).toBe(1);
+      expect(emitted.some((e) => e.anomaly.clusterWide)).toBe(false);
+    });
+
+    it('hasPending is true only inside the window', () => {
+      const c = make(WINDOW, outages());
+      c.offer(fail('c0'));
+      expect(c.hasPending('c0', MetricType.CLUSTER_STATE, AnomalyType.DROP)).toBe(true);
+      expect(c.hasPending('c1', MetricType.CLUSTER_STATE, AnomalyType.DROP)).toBe(false);
+      expect(c.hasPending('c0', MetricType.CLUSTER_STATE, AnomalyType.SPIKE)).toBe(false);
+      jest.advanceTimersByTime(WINDOW);
+      expect(c.hasPending('c0', MetricType.CLUSTER_STATE, AnomalyType.DROP)).toBe(false);
+    });
+
+    it('spike metrics keep the #712 rules alongside outage policies', () => {
+      const c = make(WINDOW, outages());
+      c.offer(spike('c0'));
+      c.offer(spike('c1'));
+      jest.advanceTimersByTime(WINDOW);
+      expect(emitted.map((e) => e.notify)).toEqual([true, true]);
+      expect(emitted.every((e) => e.anomaly.clusterWide === undefined)).toBe(true);
+    });
   });
 });
