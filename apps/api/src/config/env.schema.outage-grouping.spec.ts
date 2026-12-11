@@ -1,0 +1,44 @@
+import { envSchema } from './env.schema';
+import configuration from './configuration';
+
+describe('cluster outage grouping settings', () => {
+  it('defaults', () => {
+    const parsed = envSchema.parse({});
+    expect(parsed.ANOMALY_OUTAGE_GROUP_WINDOW_MS).toBe(10000);
+    expect(parsed.ANOMALY_OUTAGE_GROUP_MIN_NODES).toBe(2);
+    expect(parsed.ANOMALY_OUTAGE_GROUP_MAX_HOLD_MS).toBe(86400000);
+  });
+
+  it('accepts a window of 0 to turn grouping off', () => {
+    expect(
+      envSchema.parse({ ANOMALY_OUTAGE_GROUP_WINDOW_MS: '0' }).ANOMALY_OUTAGE_GROUP_WINDOW_MS,
+    ).toBe(0);
+  });
+
+  it('rejects a negative window', () => {
+    expect(() => envSchema.parse({ ANOMALY_OUTAGE_GROUP_WINDOW_MS: '-1' })).toThrow();
+  });
+
+  it('rejects a minimum of fewer than 2 nodes', () => {
+    expect(() => envSchema.parse({ ANOMALY_OUTAGE_GROUP_MIN_NODES: '1' })).toThrow();
+  });
+
+  it('rejects a negative maximum hold', () => {
+    expect(() => envSchema.parse({ ANOMALY_OUTAGE_GROUP_MAX_HOLD_MS: '-1' })).toThrow();
+  });
+
+  it('exposes the settings under anomaly', () => {
+    const saved = { ...process.env };
+    process.env.ANOMALY_OUTAGE_GROUP_WINDOW_MS = '0';
+    process.env.ANOMALY_OUTAGE_GROUP_MIN_NODES = '4';
+    delete process.env.ANOMALY_OUTAGE_GROUP_MAX_HOLD_MS;
+    try {
+      const anomaly = configuration().anomaly;
+      expect(anomaly.outageGroupWindowMs).toBe(0);
+      expect(anomaly.outageGroupMinNodes).toBe(4);
+      expect(anomaly.outageGroupMaxHoldMs).toBe(86400000);
+    } finally {
+      process.env = saved;
+    }
+  });
+});

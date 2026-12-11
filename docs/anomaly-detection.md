@@ -535,6 +535,14 @@ When load arrives on a cluster, or traffic moves on every node at once, each nod
 
 Connections that are not part of a cluster, and clusters with fewer registered connections than `ANOMALY_FLEET_MIN_NODES`, are not held. Set `ANOMALY_FLEET_WINDOW_MS=0` to turn this off. State-based detectors (failover, topology, replication, hot shards, slow log) are not held.
 
+### Cluster outages on several nodes
+
+When a cluster loses its healthy state, or a Raft cluster loses quorum, every node that sees it reports it. Reports from several nodes of one cluster raise one alert instead of one per node, for example `Cluster state is fail on 3 of 6 nodes — slots may be uncovered`. Nodes that report the same outage later join that alert without sending another webhook. The alert stays open until the last affected node recovers. If you dismiss it, the next outage on that cluster alerts again.
+
+- `ANOMALY_OUTAGE_GROUP_WINDOW_MS` (default 10 s) is how long the first reports are held so they can be grouped. Set it to `0` to send each node's report on its own.
+- `ANOMALY_OUTAGE_GROUP_MIN_NODES` (default 2) is how many nodes must report the outage for one grouped alert.
+- `ANOMALY_OUTAGE_GROUP_MAX_HOLD_MS` (default 24 hours) is the longest a grouped alert stays open waiting for its last node to recover.
+
 ## Checks that run once per cluster
 
 A cluster can have several connections: the seed and the nodes registered from it, or connections you added yourself. Each of them reads `CLUSTER NODES` and sees the same cluster. The checks below judge the cluster as a whole, so they run on one of those connections, the reader, and raise one alert per cluster instead of one per connection:
