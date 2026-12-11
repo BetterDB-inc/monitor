@@ -232,6 +232,14 @@ describe('a command-mode copy while the source cluster changes', () => {
     ]);
   });
 
+  it('counts each key once when its slots move to a node not read yet', async () => {
+    const job = makeJob();
+    during('b', () => moveSlots('a', 'c', [...nodeOf('a').slots]));
+    await run(job);
+    expect(mockTarget.size).toBe(24);
+    expect(job).toMatchObject({ keysTransferred: 24, keysSkipped: 0, progress: 100, notices: [] });
+  });
+
   it('copies a slot that moves away and back while the two nodes are read', async () => {
     const job = makeJob();
     const moved = [...nodeOf('a').slots].slice(-1);

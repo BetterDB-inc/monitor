@@ -87,6 +87,14 @@ describe('SlotCoverage', () => {
     expect([...coverage.uncovered([1, 2, 3])]).toEqual([3]);
   });
 
+  it('returns from finish only the slots no earlier scan covered', () => {
+    const coverage = new SlotCoverage();
+    coverage.begin('a', slots(1, 2));
+    expect([...coverage.finish('a', slots(1, 2))]).toEqual([1, 2]);
+    coverage.begin('c', slots(2, 3));
+    expect([...coverage.finish('c', slots(2, 3))]).toEqual([3]);
+  });
+
   it('does not cover a slot that moved to a node scanned earlier', () => {
     const coverage = new SlotCoverage();
     coverage.begin('a', slots(1));
@@ -124,14 +132,15 @@ describe('SlotCoverage', () => {
 });
 
 describe('SlotTally', () => {
-  it('gives back what a slot was counted as, once', () => {
+  it('sums what every slot but the kept ones was counted as', () => {
     const tally = new SlotTally();
     tally.add(1, 'transferred');
     tally.add(1, 'skipped');
     tally.add(1, 'gone');
     tally.add(2, 'transferred');
-    expect(tally.take([1])).toEqual({ processed: 3, transferred: 1, skipped: 1 });
-    expect(tally.take([1, 2])).toEqual({ processed: 1, transferred: 1, skipped: 0 });
+    expect(tally.except(slots(2))).toEqual({ processed: 3, transferred: 1, skipped: 1 });
+    expect(tally.except(slots(1))).toEqual({ processed: 1, transferred: 1, skipped: 0 });
+    expect(tally.except(slots())).toEqual({ processed: 4, transferred: 2, skipped: 1 });
   });
 });
 

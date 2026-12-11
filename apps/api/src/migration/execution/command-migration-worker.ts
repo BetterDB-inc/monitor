@@ -183,7 +183,8 @@ export async function runCommandMigration(opts: CommandMigrationOptions): Promis
     let keysProcessed = 0;
     let keysSkipped = 0;
     const coverage = new SlotCoverage();
-    const tally = new SlotTally();
+    // The counts of the cluster node being scanned, per slot.
+    let tally: SlotTally | null = null;
 
     const count = (key: string, outcome: 'transferred' | 'skipped' | 'gone') => {
       keysProcessed++;
@@ -192,7 +193,15 @@ export async function runCommandMigration(opts: CommandMigrationOptions): Promis
         keysSkipped++;
         job.keysSkipped = keysSkipped;
       }
-      if (sourceIsCluster) tally.add(calculateSlot(key), outcome);
+      tally?.add(calculateSlot(key), outcome);
+    };
+    /** Take a scan's counts of every slot but `kept` back out of the totals. */
+    const uncount = (scanned: SlotTally, kept: ReadonlySet<number>) => {
+      const extra = scanned.except(kept);
+      keysProcessed -= extra.processed;
+      keysSkipped -= extra.skipped;
+      job.keysSkipped = keysSkipped;
+      job.keysTransferred -= extra.transferred;
     };
 
     /** Copy the keys of one node, all of them or only those of `wanted`. Returns false when the job was cancelled. */
@@ -295,18 +304,25 @@ export async function runCommandMigration(opts: CommandMigrationOptions): Promis
 
     /** Copy one cluster node and record which slots that covered. Returns false when the job was cancelled. */
     const coverNode = async ({ name, client }: SourceNode, wanted: ReadonlySet<number> | null): Promise<boolean> => {
+      const scanned = new SlotTally();
+      tally = scanned;
       try {
         coverage.begin(name, await servedBy(client));
         if (!(await copyNode(client, name, wanted))) return false;
-        coverage.finish(name, await servedBy(client));
+        // A key counts only in the scan that first covered its slot. Slots this scan did
+        // not cover are read again, and slots an earlier scan covered are counted there.
+        uncount(scanned, coverage.finish(name, await servedBy(client)));
       } catch (err: unknown) {
         coverage.abandon(name);
+        uncount(scanned, new Set());
         // Stop its reconnect loop. A later read opens a new client if it owns slots again.
         dropNode({ name, client });
         if (isCancelled(job)) return false;
         // A node that crashed: its slots stay uncovered, and are read from the
         // replica that takes over. The job fails if none does.
         log(job, maxLogLines, `Could not finish reading ${name}: ${messageOf(err)}`);
+      } finally {
+        tally = null;
       }
       return true;
     };
@@ -343,11 +359,6 @@ export async function runCommandMigration(opts: CommandMigrationOptions): Promis
         await waitUnlessCancelled(job, (opts.catchUpWaitMs ?? CATCH_UP_WAIT_MS) * 2 ** (attempt - 1));
         if (isCancelled(job)) return;
 
-        const before = tally.take(missing);
-        keysProcessed -= before.processed;
-        keysSkipped -= before.skipped;
-        job.keysSkipped = keysSkipped;
-        job.keysTransferred -= before.transferred;
         for (const slot of missing) copiedAgain.add(slot);
 
         for (const owner of ownersOf(missing, await currentOwners())) {

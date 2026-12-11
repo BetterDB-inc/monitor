@@ -113,11 +113,20 @@ export class SlotCoverage {
     this.scanning.get(node)?.delete(slot);
   }
 
-  /** The SCAN ran to its end; what the node served throughout is covered. */
-  finish(node: string, served: ReadonlySet<number>): void {
+  /**
+   * The SCAN ran to its end; what the node served throughout is covered. Returns the
+   * slots no earlier SCAN had covered: this one's keys count only for those.
+   */
+  finish(node: string, served: ReadonlySet<number>): Set<number> {
     this.observe(node, served);
-    for (const slot of this.scanning.get(node) ?? []) this.covered.add(slot);
+    const added = new Set<number>();
+    for (const slot of this.scanning.get(node) ?? []) {
+      if (this.covered.has(slot)) continue;
+      this.covered.add(slot);
+      added.add(slot);
+    }
     this.scanning.delete(node);
+    return added;
   }
 
   /** The SCAN did not end, so it covered nothing. */
@@ -132,7 +141,11 @@ export class SlotCoverage {
   }
 }
 
-/** What the copy counted per slot, so a slot that is copied again is counted once. */
+/**
+ * What one SCAN counted per slot. When the SCAN ends, the counts of the slots it did not
+ * newly cover are taken back out of the totals: those slots are counted by the SCAN that
+ * covered them first, or by the one that reads them again.
+ */
 export class SlotTally {
   private readonly processed = new Uint32Array(SLOT_COUNT);
   private readonly transferred = new Uint32Array(SLOT_COUNT);
@@ -143,15 +156,14 @@ export class SlotTally {
     if (outcome !== 'gone') this[outcome][slot] += 1;
   }
 
-  take(slots: Iterable<number>): { processed: number; transferred: number; skipped: number } {
+  /** What was counted for every slot but `kept`. */
+  except(kept: ReadonlySet<number>): { processed: number; transferred: number; skipped: number } {
     const taken = { processed: 0, transferred: 0, skipped: 0 };
-    for (const slot of slots) {
+    for (let slot = 0; slot < SLOT_COUNT; slot++) {
+      if (kept.has(slot)) continue;
       taken.processed += this.processed[slot];
       taken.transferred += this.transferred[slot];
       taken.skipped += this.skipped[slot];
-      this.processed[slot] = 0;
-      this.transferred[slot] = 0;
-      this.skipped[slot] = 0;
     }
     return taken;
   }
