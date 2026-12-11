@@ -96,6 +96,7 @@ describe.each<[string, AdapterFactory]>(adapters)(
       ['text that is not JSON', 'n1'],
       ['an object without an address', '{"nodeId":"n1","role":"primary"}'],
       ['a list', '[{"nodeId":"n1","address":"n1:6379","role":"primary"}]'],
+      ['cut-off JSON', '{"nodeId":"n1","address":"'],
     ])('aboutNode skips a sibling row whose node is %s', async (_name, stored) => {
       const raw = storage as unknown as {
         db?: { prepare(sql: string): { run(...params: unknown[]): unknown } } | null;
