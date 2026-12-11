@@ -19,6 +19,7 @@ import { isBetterDbClientName } from '../common/utils/own-clients';
 import { csvList } from '../common/utils/csv-list';
 import { RuntimeCapabilityTracker } from '../connections/runtime-capability-tracker.service';
 import { LogGapTracker, SLOWLOG_CAPTURE } from '../common/services/log-gap-tracker';
+import { ProxyLogEntries, isProxyClient, proxyEntryRunId } from '../common/services/proxy-log-entries';
 
 @Injectable()
 export class SlowLogAnalyticsService extends MultiConnectionPoller implements OnModuleInit {
@@ -44,6 +45,7 @@ export class SlowLogAnalyticsService extends MultiConnectionPoller implements On
   // from that process's own last stored ID.
   private readonly logSources: LogSourceTracker;
   private readonly gaps = new LogGapTracker();
+  private readonly proxyEntries = new ProxyLogEntries();
 
   // Per-connection cache for Prometheus metrics
   private cachedEntries = new Map<string, SlowLogEntry[]>();
@@ -119,13 +121,16 @@ export class SlowLogAnalyticsService extends MultiConnectionPoller implements On
       }
       const now = Date.now();
       const lastSeenId = this.lastSeenIds.get(ctx.connectionId) ?? null;
+      // valkey-proxy merges the shards' logs, whose ids repeat: new entries
+      // are found by content, and ids say nothing about gaps.
+      const isProxy = isProxyClient(ctx.client);
 
       // Update cache for Prometheus metrics
       this.cachedEntries.set(ctx.connectionId, entries);
       this.cachedAnalysis.set(ctx.connectionId, analyzeSlowLogPatterns(entries));
       this.lastCacheUpdate.set(ctx.connectionId, now);
 
-      if (this.gaps.idsRestarted(ctx.connectionId, SLOWLOG_CAPTURE, entries, lastSeenId)) {
+      if (!isProxy && this.gaps.idsRestarted(ctx.connectionId, SLOWLOG_CAPTURE, entries, lastSeenId)) {
         const maxIdInBatch = Math.max(...entries.map(e => e.id));
         this.logger.warn(
           `Slowlog ID wraparound detected for ${ctx.connectionName} (lastSeenId: ${lastSeenId}, maxIdInBatch: ${maxIdInBatch}). Resetting tracker.`
@@ -135,12 +140,14 @@ export class SlowLogAnalyticsService extends MultiConnectionPoller implements On
 
       // Filter out entries we've already seen
       const currentLastSeenId = this.lastSeenIds.get(ctx.connectionId) ?? null;
-      const newEntries = currentLastSeenId !== null
-        ? entries.filter(e => e.id > currentLastSeenId)
-        : entries;
+      const newEntries = isProxy
+        ? this.proxyEntries.fresh(ctx.connectionId, 'slowlog', entries)
+        : currentLastSeenId !== null
+          ? entries.filter(e => e.id > currentLastSeenId)
+          : entries;
 
       if (newEntries.length === 0) {
-        this.gaps.completePoll(ctx.connectionId, SLOWLOG_CAPTURE, entries, currentLastSeenId);
+        if (!isProxy) this.gaps.completePoll(ctx.connectionId, SLOWLOG_CAPTURE, entries, currentLastSeenId);
         if (!this.externalEntryCounts.has(ctx.connectionId)) {
           this.externalEntryCounts.set(ctx.connectionId, 0);
         }
@@ -160,12 +167,12 @@ export class SlowLogAnalyticsService extends MultiConnectionPoller implements On
         capturedAt: now,
         sourceHost: source.host,
         sourcePort: source.port,
-        sourceRunId: source.runId,
+        sourceRunId: isProxy ? proxyEntryRunId(source.runId, e) : source.runId,
         connectionId: ctx.connectionId,
       }));
 
       const saved = await this.storage.saveSlowLogEntries(storedEntries, ctx.connectionId);
-      const missed = this.gaps.completePoll(ctx.connectionId, SLOWLOG_CAPTURE, entries, currentLastSeenId);
+      const missed = isProxy ? 0 : this.gaps.completePoll(ctx.connectionId, SLOWLOG_CAPTURE, entries, currentLastSeenId);
       if (missed > 0) {
         this.logger.warn(
           `Slow log of ${ctx.connectionName}: ${missed} entries after id ${currentLastSeenId} were never read (dropped by the server, or more than 128 logged between two polls)`
@@ -211,6 +218,7 @@ export class SlowLogAnalyticsService extends MultiConnectionPoller implements On
     this.baselineDue.delete(connectionId);
     this.logSources.forget(connectionId);
     this.gaps.forget(connectionId);
+    this.proxyEntries.forget(connectionId);
     this.cachedEntries.delete(connectionId);
     this.cachedAnalysis.delete(connectionId);
     this.lastCacheUpdate.delete(connectionId);
