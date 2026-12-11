@@ -236,9 +236,18 @@ export function SlowLog() {
   const FALLBACK_REASON = 'Not exposed by this server.';
 
   // The live view only holds what the server has in memory, which is empty
-  // after a restart or a reset even though earlier entries are stored.
+  // after a restart or a reset even though earlier entries are stored. A
+  // request that is still pending or has failed returns no array, and says
+  // nothing about the server's log.
+  const liveLog = hasCommandLog
+    ? {
+        slow: liveCommandLogSlow,
+        'large-request': liveCommandLogLargeRequest,
+        'large-reply': liveCommandLogLargeReply,
+      }[activeTab]
+    : liveSlowLog;
   const liveEmptyMessage =
-    !useStoredData && !clientFilter
+    !useStoredData && !clientFilter && Array.isArray(liveLog)
       ? "The server's log is empty right now. Entries stored earlier are under Worst offenders, or pick a time range."
       : undefined;
 
