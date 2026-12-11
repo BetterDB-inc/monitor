@@ -3297,7 +3297,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
 
     if (options.connectionId && options.aboutNode?.connectionIds.length) {
       conditions.push(
-        `(connection_id = $${paramIndex++} OR (connection_id = ANY($${paramIndex++}) AND (node::jsonb ->> 'nodeId') = $${paramIndex++}))`,
+        `(connection_id = $${paramIndex++} OR (connection_id = ANY($${paramIndex++}) AND node ~ '^[{].*"address":"' AND substring(node from '"nodeId":"([^"]*)"') = $${paramIndex++}))`,
       );
       params.push(options.connectionId, options.aboutNode.connectionIds, options.aboutNode.nodeId);
     } else if (options.connectionId) {

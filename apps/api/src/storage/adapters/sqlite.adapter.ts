@@ -3464,7 +3464,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (options.connectionId && options.aboutNode?.connectionIds.length) {
       const siblings = options.aboutNode.connectionIds.map(() => '?').join(', ');
       conditions.push(
-        `(connection_id = ? OR (connection_id IN (${siblings}) AND json_extract(node, '$.nodeId') = ?))`,
+        `(connection_id = ? OR (connection_id IN (${siblings}) AND CASE WHEN json_valid(node) THEN json_type(node, '$.address') = 'text' AND json_extract(node, '$.nodeId') = ? END))`,
       );
       params.push(options.connectionId, ...options.aboutNode.connectionIds, options.aboutNode.nodeId);
     } else if (options.connectionId) {

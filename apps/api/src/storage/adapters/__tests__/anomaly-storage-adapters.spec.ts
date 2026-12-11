@@ -92,6 +92,23 @@ describe.each<[string, AdapterFactory]>(adapters)(
       ).toEqual(['own', 'seed-n1']);
     });
 
+    it.each([
+      ['text that is not JSON', 'n1'],
+      ['an object without an address', '{"nodeId":"n1","role":"primary"}'],
+      ['a list', '[{"nodeId":"n1","address":"n1:6379","role":"primary"}]'],
+    ])('aboutNode skips a sibling row whose node is %s', async (_name, stored) => {
+      const raw = storage as unknown as {
+        db?: { prepare(sql: string): { run(...params: unknown[]): unknown } } | null;
+        pool?: { query(sql: string, params: unknown[]): Promise<unknown> } | null;
+      };
+      if (raw.db) raw.db.prepare('UPDATE anomaly_events SET node = ? WHERE message = ?').run(stored, 'seed-n1');
+      else if (raw.pool) await raw.pool.query('UPDATE anomaly_events SET node = $1 WHERE message = $2', [stored, 'seed-n1']);
+      else return;
+      expect(
+        await ids({ connectionId: 'c1', aboutNode: { nodeId: 'n1', connectionIds: ['seed'] } }),
+      ).toEqual(['own']);
+    });
+
     it('aboutNode without connectionId is ignored', async () => {
       expect(await ids({ aboutNode: { nodeId: 'n1', connectionIds: ['seed'] } })).toEqual([
         'other-n1',
