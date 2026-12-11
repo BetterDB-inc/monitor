@@ -439,7 +439,7 @@ export interface StoredLatencySnapshot {
   timestamp: number; // When we captured this snapshot (ms)
   eventName: string;
   latestEventTimestamp: number; // Unix timestamp from LATENCY LATEST
-  maxLatency: number; // Microseconds
+  maxLatency: number; // Milliseconds, as LATENCY LATEST reports it
   connectionId?: string;
 }
 
