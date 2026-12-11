@@ -7,6 +7,7 @@ import { useCapabilities } from '../hooks/useCapabilities';
 import { Card, CardHeader, CardTitle, CardContent } from '../components/ui/card';
 import { EmptyState } from '../components/ui/empty-state';
 import { UnavailableOverlay } from '../components/UnavailableOverlay';
+import { ProxyNotice } from '../components/ProxyNotice';
 
 function formatTimestamp(timestamp: number): string {
   return new Date(timestamp * 1000).toLocaleString();
@@ -100,6 +101,13 @@ export function AuditTrail() {
           </div>
         )}
       </div>
+
+      {currentConnection?.capabilities?.isProxy && (
+        <ProxyNotice>
+          valkey-proxy doesn't answer ACL LOG, so ACL events aren't recorded through it. Add the cluster's nodes as
+          connections to audit them.
+        </ProxyNotice>
+      )}
 
       {/* Stats Overview */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">

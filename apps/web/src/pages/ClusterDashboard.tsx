@@ -183,11 +183,19 @@ export function ClusterDashboard() {
         <div>
           <h1 className="text-3xl font-bold">Cluster Overview</h1>
         </div>
-        <EmptyState
-          icon={Server}
-          title="Standalone Mode"
-          description="This instance is running in standalone mode. Cluster features are available when connected to a Valkey/Redis cluster."
-        />
+        {currentConnection?.capabilities?.isProxy ? (
+          <EmptyState
+            icon={Server}
+            title="Connected through valkey-proxy"
+            description="valkey-proxy presents the cluster as one server, so the cluster views aren't available through it. Add one of the cluster's nodes as a connection to see them."
+          />
+        ) : (
+          <EmptyState
+            icon={Server}
+            title="Standalone Mode"
+            description="This instance is running in standalone mode. Cluster features are available when connected to a Valkey/Redis cluster."
+          />
+        )}
       </div>
     );
   }
