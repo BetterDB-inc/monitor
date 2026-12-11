@@ -6535,7 +6535,7 @@ export class AnomalyService
     let allResolved = true;
     const leaders = new Set<string>();
     for (const ev of ordered) {
-      if (!ev.fleetEpisodeId && (await this.liveMembersOf(ev.id)).length > 0) {
+      if (!ev.fleetEpisodeId && (await this.heldByLiveMember(ev.id))) {
         allResolved = false;
         continue;
       }
@@ -6547,7 +6547,7 @@ export class AnomalyService
       }
       if (!ok) allResolved = false;
       else if (ev.fleetEpisodeId) leaders.add(ev.fleetEpisodeId);
-      else this.fleetSpikes.endOutage(connectionId, MetricType.RAFT_HEALTH);
+      else this.fleetSpikes.endOutageLedBy(ev.id);
     }
     if (cascade) {
       for (const leaderId of leaders) await this.resolveRaftLeader(leaderId, connectionId);
@@ -6556,14 +6556,17 @@ export class AnomalyService
   }
 
   private async resolveRaftLeader(leaderId: string, memberConnectionId: string): Promise<void> {
-    const leader = (await this.openRaftEpisode(leaderId)).find((e) => e.id === leaderId);
+    const episode = await this.openRaftEpisode(leaderId);
+    if (!episode) return;
+    const leader = episode.find((e) => e.id === leaderId);
     if (!leader) {
       this.fleetSpikes.endOutageLedBy(leaderId);
       return;
     }
     const connectionId = leader.connectionId;
     if (!connectionId || connectionId === memberConnectionId) return;
-    if (this.isLiveRaftNode(connectionId) && this.raftLeaderlessSince.has(connectionId)) return;
+    const recoveryUnseen = this.raftLeaderlessSince.has(connectionId) || !this.lastPolledAt.has(connectionId);
+    if (this.isLiveRaftNode(connectionId) && recoveryUnseen) return;
     await this.resolveRaftOutages(connectionId, false);
   }
 
@@ -6581,30 +6584,34 @@ export class AnomalyService
 
   private async raftLeaderOpen(leaderId: string): Promise<boolean> {
     try {
-      const episode = await this.getRecentAnomalies(
+      const leader = await this.readRecentAnomalies(
         undefined,
         undefined,
         undefined,
         MetricType.RAFT_HEALTH,
-        FLEET_MEMBER_PAGE_SIZE,
+        1,
         undefined,
         true,
-        { episodeId: leaderId },
+        { excludeFleetMembers: true, fleetEpisodeId: leaderId },
       );
-      return episode.some((e) => e.id === leaderId);
+      return leader.some((e) => e.id === leaderId);
     } catch {
       return true;
     }
   }
 
-  private async liveMembersOf(leaderId: string): Promise<AnomalyEvent[]> {
-    return (await this.openRaftEpisode(leaderId)).filter(
-      (e) =>
-        e.fleetEpisodeId === leaderId && e.connectionId !== undefined && this.isLiveRaftNode(e.connectionId),
+  private async heldByLiveMember(leaderId: string): Promise<boolean> {
+    const episode = await this.openRaftEpisode(leaderId);
+    return (
+      episode === undefined ||
+      episode.some(
+        (e) =>
+          e.fleetEpisodeId === leaderId && e.connectionId !== undefined && this.isLiveRaftNode(e.connectionId),
+      )
     );
   }
 
-  private async openRaftEpisode(leaderId: string): Promise<AnomalyEvent[]> {
+  private async openRaftEpisode(leaderId: string): Promise<AnomalyEvent[] | undefined> {
     try {
       return await this.getRecentAnomalies(
         undefined,
@@ -6617,12 +6624,7 @@ export class AnomalyService
         { episodeId: leaderId },
       );
     } catch {
-      return this.recentAnomalies.filter(
-        (e) =>
-          !e.resolved &&
-          e.metricType === MetricType.RAFT_HEALTH &&
-          (e.id === leaderId || e.fleetEpisodeId === leaderId),
-      );
+      return undefined;
     }
   }
 
@@ -6645,8 +6647,12 @@ export class AnomalyService
     if (ids) {
       const pending: string[] = [];
       for (const id of ids) {
-        const held = (await this.liveMembersOf(id)).length > 0;
-        if (held || (await this.resolveAnomalyOutcome(id)) === 'retry') pending.push(id);
+        if (await this.heldByLiveMember(id)) {
+          pending.push(id);
+          continue;
+        }
+        if ((await this.resolveAnomalyOutcome(id)) === 'retry') pending.push(id);
+        else this.fleetSpikes.endHoldLedBy(id);
       }
       if (pending.length > 0) this.raftFlappingEventIds.set(connectionId, pending);
       else this.raftFlappingEventIds.delete(connectionId);

@@ -134,15 +134,15 @@ export class FleetSpikeCollapser {
     );
   }
 
-  endOutage(connectionId: string, metricType: MetricType): void {
-    const policy = this.options.outages?.[metricType];
-    if (!policy) return;
-    this.endOutageIn(this.deps.scopeOf(connectionId), metricType, policy);
-  }
-
   endOutageLedBy(leaderId: string): void {
     for (const [key, hold] of [...this.holds]) {
       if (hold.outage && hold.leaderId === leaderId) this.holds.delete(key);
+    }
+  }
+
+  endHoldLedBy(leaderId: string): void {
+    for (const [key, hold] of [...this.holds]) {
+      if (hold.leaderId === leaderId) this.holds.delete(key);
     }
   }
 

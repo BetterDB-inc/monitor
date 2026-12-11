@@ -16227,6 +16227,101 @@ describe('AnomalyService', () => {
         expect(isResolved(leader.id)).toBe(true);
       });
 
+      it("a node's recovery does not end the hold another node's outage opened", async () => {
+        (service as any).fleetSpikes.options.outages[MetricType.RAFT_HEALTH].maxHoldMs = 120_000;
+        await loseQuorum(['r0']);
+        now += 121_000;
+        setRole(['r1'], 'pre-candidate');
+        await pollAll();
+        now += 61_000;
+        await pollAll();
+        await afterWindow();
+        expect(webhooks(AnomalySeverity.CRITICAL).map((event) => event.connectionId)).toEqual(['r0', 'r1']);
+
+        await recover(['r0']);
+        setRole(['r2'], 'pre-candidate');
+        await pollAll();
+        now += 61_000;
+        await pollAll();
+        await afterWindow();
+
+        expect(webhooks(AnomalySeverity.CRITICAL)).toHaveLength(2);
+      });
+
+      it('after a restart, members recovering first do not close a leader that has not polled yet', async () => {
+        await loseQuorum(NODES);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        const others = NODES.filter((id) => id !== leader.connectionId);
+        const internals = service as unknown as Record<string, Map<string, unknown> | number | undefined>;
+        for (const name of ['lastPolledAt', 'raftMode', 'raftLeaderlessSince', 'raftWatchCommit', 'raftLastSeeking']) {
+          (internals[name] as Map<string, unknown>).clear();
+        }
+        internals.pollingStartedAt = undefined;
+
+        now += 5_000;
+        setRole(others, 'leader');
+        await pollAll(others);
+        expect(isResolved(leader.id)).toBe(false);
+
+        setRole([leader.connectionId!], 'leader');
+        await pollAll([leader.connectionId!]);
+        expect(isResolved(leader.id)).toBe(true);
+      });
+
+      it("a member's poll during the outage reads only the leader row", async () => {
+        await loseQuorum(NODES);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        storage.getAnomalyEvents.mockClear();
+
+        now += 1_000;
+        await pollAll();
+
+        const episodeReads = storage.getAnomalyEvents.mock.calls
+          .map(([options]) => options)
+          .filter((options) => options.fleetEpisodeId === leader.id);
+        expect(episodeReads.length).toBeGreaterThan(0);
+        episodeReads.forEach((options) =>
+          expect(options).toEqual(expect.objectContaining({ excludeFleetMembers: true, limit: 1 })),
+        );
+      });
+
+      it('a failed episode read does not close the leader', async () => {
+        await loseQuorum(NODES);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        (service as any).keepRecentAnomalies((event: AnomalyEvent) => event.fleetEpisodeId !== leader.id);
+        storage.getAnomalyEvents.mockImplementation(async (options: Record<string, unknown>) => {
+          if (options.fleetEpisodeId) throw new Error('storage down');
+          return [];
+        });
+
+        setRole([leader.connectionId!], 'leader');
+        await pollAll([leader.connectionId!]);
+
+        expect(isResolved(leader.id)).toBe(false);
+      });
+
+      it('fresh churn after a grouped churn warning settles warns again', async () => {
+        const churn = async () => {
+          for (let election = 0; election < 3; election++) {
+            now += 1_000;
+            NODES.forEach((id) => (terms[id] = (terms[id] ?? 1) + 1));
+            await pollAll();
+          }
+          await afterWindow();
+        };
+        await churn();
+        const leader = leaderOf(AnomalySeverity.WARNING);
+        now += 61_000;
+        await pollAll();
+        now += 1_000;
+        await pollAll();
+        expect(isResolved(leader.id)).toBe(true);
+
+        await churn();
+
+        expect(webhooks(AnomalySeverity.WARNING)).toHaveLength(2);
+      });
+
       it('churn from three nodes sends one WARNING', async () => {
         for (let election = 0; election < 3; election++) {
           now += 1_000;

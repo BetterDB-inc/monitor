@@ -560,37 +560,6 @@ describe('FleetSpikeCollapser', () => {
       expect(next.fleetJoinedLate).toBeUndefined();
     });
 
-    it('endOutage inside the window opens no outage hold', () => {
-      const c = make(WINDOW, outages());
-      c.offer(noLeader('c0'));
-      jest.advanceTimersByTime(3_000);
-      c.endOutage('c0', MetricType.RAFT_HEALTH);
-      jest.advanceTimersByTime(WINDOW);
-      expect(emitted.map((e) => e.notify)).toEqual([true]);
-      jest.advanceTimersByTime(60_000);
-      emitted = [];
-      const next = noLeader('c1');
-      c.offer(next);
-      expect(emitted).toHaveLength(0);
-      jest.advanceTimersByTime(WINDOW);
-      expect(emitted).toEqual([expect.objectContaining({ anomaly: next, notify: true })]);
-      expect(next.fleetJoinedLate).toBeUndefined();
-    });
-
-    it('endOutage ends the hold', () => {
-      const c = make(WINDOW, outages());
-      c.offer(noLeader('c0'));
-      jest.advanceTimersByTime(WINDOW);
-      expect(emitted.map((e) => e.notify)).toEqual([true]);
-      c.endOutage('c0', MetricType.RAFT_HEALTH);
-      emitted = [];
-      c.offer(noLeader('c1'));
-      expect(emitted).toHaveLength(0);
-      expect(c.hasPending('c1', MetricType.RAFT_HEALTH, AnomalyType.DROP)).toBe(true);
-      jest.advanceTimersByTime(WINDOW);
-      expect(emitted.map((e) => e.notify)).toEqual([true]);
-    });
-
     it('a hold whose counted connections are all gone does not absorb a new outage', () => {
       const c = make(WINDOW, outages());
       c.offer(fail('c0'));
@@ -673,6 +642,23 @@ describe('FleetSpikeCollapser', () => {
       expect(emitted).toHaveLength(0);
       jest.advanceTimersByTime(WINDOW);
       expect(emitted.map((e) => e.notify)).toEqual([true]);
+    });
+
+    it('endHoldLedBy ends a spike hold that leader opened', () => {
+      const c = make(WINDOW, outages());
+      const churn = (id: string) => spike(id, { metricType: MetricType.RAFT_HEALTH });
+      ['c0', 'c1'].forEach((id) => c.offer(churn(id)));
+      jest.advanceTimersByTime(WINDOW);
+      const leader = emitted.find((e) => e.notify)!.anomaly;
+      emitted = [];
+      c.offer(churn('c0'));
+      expect(emitted.map((e) => e.notify)).toEqual([false]);
+
+      c.endHoldLedBy(leader.id);
+      emitted = [];
+      ['c0', 'c1'].forEach((id) => c.offer(churn(id)));
+      jest.advanceTimersByTime(WINDOW);
+      expect(emitted.map((e) => e.notify)).toEqual([true, false]);
     });
 
     it('maxHoldMs ends a forgotten hold', () => {
