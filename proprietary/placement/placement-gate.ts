@@ -198,6 +198,8 @@ const INCIDENT_IGNORED = new Set([
   'slot_migration',
   'placement_action',
   'placement_rollback',
+  // How the cluster is laid out, not how it is doing: it can stay open for weeks.
+  'failure_domain_risk',
 ]);
 
 const ROLLBACK_KINDS = new Set<PlacementBlockerKind>([

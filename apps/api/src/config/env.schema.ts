@@ -238,6 +238,10 @@ export const envSchema = z
     ANOMALY_FLEET_MIN_FRACTION: z.coerce.number().gt(0).max(1).default(0.5),
     ANOMALY_FLEET_MIN_NODES: z.coerce.number().int().min(2).default(3),
     ANOMALY_FLEET_HOLD_MS: z.coerce.number().int().min(0).default(300000),
+    ANOMALY_FAILURE_DOMAIN_ENABLED: z
+      .string()
+      .default('true')
+      .transform((v) => !isNegativeEnvValue(v)),
     ANOMALY_TOPOLOGY_DIVERGENCE_ENABLED: z
       .string()
       .default('true')
