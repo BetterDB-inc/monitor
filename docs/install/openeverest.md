@@ -130,8 +130,12 @@ BetterDB server enforces it: `CLIENT KILL`, `CONFIG SET`, `SLOWLOG RESET`, `COMM
 UI and in the CLI. Everything BetterDB reads (INFO, slow and command logs, clients, ACL log,
 cluster topology, memory, keyspace sampling) works as usual.
 
-The agent connects to each node by pod IP with TLS verified against the Secret's CA, chain only,
-since pod IPs are not in the server certificate's names. It re-reads the Secret when it changes,
+The agent connects to each node at the endpoint the node announces in `CLUSTER SHARDS`: its
+hostname with provider-valkey 0.2.0, or its IP when it announces none. When `CLUSTER SHARDS` fails
+and the agent falls back to `CLUSTER NODES`, it dials the IP and port from that reply, also for a
+node that announces a hostname. TLS is verified against the
+Secret's CA, chain only. The name is not compared, so a node dialled at an address that is not in
+the server certificate's names still verifies. It re-reads the Secret when it changes,
 so a password rotation reconnects on its own.
 
 ## How the agent finds the nodes
