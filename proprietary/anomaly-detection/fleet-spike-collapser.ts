@@ -49,7 +49,6 @@ interface Outage {
   leader: AnomalyEvent;
   example: string;
   scope: string;
-  counted: Set<string>;
   connections: Set<string>;
   minNodes: number;
   policy: FleetOutagePolicy;
@@ -102,7 +101,7 @@ export class FleetSpikeCollapser {
       anomaly.fleetEpisodeId = hold.leaderId;
       anomaly.fleetJoinedLate = true;
       if (hold.outage) {
-        this.joinOutage(anomaly, hold.outage);
+        this.joinOutage(anomaly, hold, hold.outage);
         return;
       }
       const connectionId = anomaly.connectionId;
@@ -200,21 +199,23 @@ export class FleetSpikeCollapser {
       : anomaly.value > hold.extremeValue + floor;
   }
 
-  private joinOutage(anomaly: AnomalyEvent, outage: Outage): void {
+  private joinOutage(anomaly: AnomalyEvent, hold: Hold, outage: Outage): void {
     const connectionId = anomaly.connectionId;
     if (connectionId === undefined) {
       this.deps.emit(anomaly, false);
       return;
     }
+    const audience = hold.notified.has(connectionId) ? undefined : [connectionId];
+    hold.notified.add(connectionId);
+    const counted = new Set([...outage.connections].map((id) => this.deps.nodeKeyOf(id)));
     outage.connections.add(connectionId);
     const nodeKey = this.deps.nodeKeyOf(connectionId);
-    if (outage.counted.has(nodeKey)) {
-      this.deps.emit(anomaly, false);
+    if (counted.has(nodeKey)) {
+      this.deps.emit(anomaly, false, audience);
       return;
     }
-    outage.counted.add(nodeKey);
     const { leader } = outage;
-    const affected = outage.counted.size;
+    const affected = counted.size + 1;
     leader.affectedConnections = affected;
     if (affected >= outage.minNodes) {
       const inScope = Math.max(
@@ -225,7 +226,7 @@ export class FleetSpikeCollapser {
       leader.scopeConnections = inScope;
       leader.message = `${outage.policy.describe(leader.anomalyType, affected, inScope)}. Example: ${outage.example}`;
     }
-    this.deps.emit(anomaly, false, [connectionId]);
+    this.deps.emit(anomaly, false, audience);
     this.deps.update(leader);
   }
 
@@ -247,14 +248,10 @@ export class FleetSpikeCollapser {
       episode.findings.forEach((finding) => this.deps.emit(finding, true));
       return;
     }
-    const leader = participants.reduce((best, finding) =>
+    const leader = episode.findings.reduce((best, finding) =>
       SEVERITY_RANK[finding.severity] > SEVERITY_RANK[best.severity] ? finding : best,
     );
     const example = leader.message;
-    leader.severity = episode.findings.reduce(
-      (top, finding) => (SEVERITY_RANK[finding.severity] > SEVERITY_RANK[top] ? finding.severity : top),
-      leader.severity,
-    );
     leader.affectedConnections = affected;
     if (clusterWide) {
       leader.clusterWide = true;
@@ -290,12 +287,6 @@ export class FleetSpikeCollapser {
         leader,
         example,
         scope: episode.scope,
-        counted: new Set(
-          participants
-            .map((finding) => finding.connectionId)
-            .filter((id): id is string => id !== undefined)
-            .map((id) => this.deps.nodeKeyOf(id)),
-        ),
         connections: new Set(
           episode.findings
             .map((finding) => finding.connectionId)

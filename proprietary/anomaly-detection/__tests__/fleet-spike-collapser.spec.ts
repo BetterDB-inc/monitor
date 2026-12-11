@@ -131,6 +131,25 @@ describe('FleetSpikeCollapser', () => {
     expect(leader.severity).toBe(AnomalySeverity.CRITICAL);
   });
 
+  it('the leader is the most severe finding even when an alias of its node reported first', () => {
+    nodeKeys = { a: 'n0', b: 'n0' };
+    registered = 4;
+    polled = 4;
+    const c = make();
+    c.offer(spike('a'));
+    c.offer(spike('b', { severity: AnomalySeverity.CRITICAL, value: 900, message: 'critical on b' }));
+    c.offer(spike('c1'));
+    c.offer(spike('c2'));
+    jest.advanceTimersByTime(WINDOW);
+    const notified = emitted.filter((e) => e.notify);
+    expect(notified).toHaveLength(1);
+    const leader = notified[0].anomaly;
+    expect(leader.connectionId).toBe('b');
+    expect(leader.value).toBe(900);
+    expect(leader.affectedConnections).toBe(3);
+    expect(leader.message).toContain('Example: critical on b');
+  });
+
   it('absorbs a re-fire during the hold', () => {
     const c = make();
     nodes(5).forEach((id) => c.offer(spike(id)));
@@ -689,6 +708,30 @@ describe('FleetSpikeCollapser', () => {
       expect(notified[0].anomaly.clusterWide).toBeUndefined();
       expect(notified[0].anomaly.affectedConnections).toBe(1);
       expect(emitted.some((e) => e.anomaly.clusterWide)).toBe(false);
+    });
+
+    it('a node identified after its hold opened is not counted twice', () => {
+      const c = make(WINDOW, outages());
+      c.offer(fail('c0'));
+      jest.advanceTimersByTime(WINDOW);
+      const leader = emitted[0].anomaly;
+      nodeKeys = { c0: 'n0', alias: 'n0' };
+      c.offer(fail('alias'));
+      expect(leader.affectedConnections).toBe(1);
+      expect(leader.clusterWide).toBeUndefined();
+      expect(updated).toHaveLength(0);
+    });
+
+    it("an alias connection's first report during the hold reaches its own webhooks once", () => {
+      nodeKeys = { c0: 'n0', alias: 'n0' };
+      const c = make(WINDOW, outages());
+      c.offer(fail('c0'));
+      jest.advanceTimersByTime(WINDOW);
+      emitted = [];
+      c.offer(fail('alias'));
+      c.offer(fail('alias'));
+      expect(emitted.map((e) => e.audience)).toEqual([['alias'], undefined]);
+      expect(updated).toHaveLength(0);
     });
 
     it('hasPending is true only inside the window', () => {
