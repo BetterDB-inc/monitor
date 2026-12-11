@@ -15933,6 +15933,188 @@ describe('AnomalyService', () => {
       }
       expect(activeCriticalRaft()).toHaveLength(1);
     });
+
+    describe('grouped across nodes', () => {
+      const NODES = ['r0', 'r1', 'r2'];
+      let registered: string[];
+      let roles: Record<string, string>;
+      let terms: Record<string, number>;
+      let contexts: Map<string, ConnectionContext>;
+
+      const raftCtx = (id: string): ConnectionContext => {
+        const known = contexts.get(id);
+        if (known) return known;
+        const created = {
+          ...mockCtx,
+          connectionId: id,
+          connectionName: id,
+          client: {
+            ...dbClient,
+            getClusterInfo: jest.fn(async () =>
+              raftInfo({
+                cluster_raft_role: roles[id] ?? 'leader',
+                cluster_raft_current_term: String(terms[id] ?? 1),
+              }),
+            ),
+          },
+        } as unknown as ConnectionContext;
+        contexts.set(id, created);
+        return created;
+      };
+      const pollAll = async (ids: string[] = registered) => {
+        for (const id of ids) await poll(raftCtx(id));
+      };
+      const setRole = (ids: string[], role: string) => ids.forEach((id) => (roles[id] = role));
+      const afterWindow = async () => {
+        now += 10_000;
+        await jest.advanceTimersByTimeAsync(10_000);
+        await new Promise((resolve) => setImmediate(resolve));
+      };
+      const loseQuorum = async (ids: string[]) => {
+        setRole(ids, 'pre-candidate');
+        await pollAll();
+        now += 61_000;
+        await pollAll();
+        await afterWindow();
+      };
+      const recover = async (ids: string[]) => {
+        setRole(ids, 'leader');
+        await pollAll([...registered.filter((id) => !ids.includes(id)), ...ids]);
+      };
+      const webhooks = (severity: AnomalySeverity) =>
+        anomalyWebhookSink.dispatchAnomalyWebhook.mock.calls
+          .map(([event]) => event)
+          .filter((event) => event.metricType === MetricType.RAFT_HEALTH && event.severity === severity);
+      const stored = (severity: AnomalySeverity) => [
+        ...new Map(
+          storage.saveAnomalyEvent.mock.calls
+            .map(([event]) => event)
+            .filter((event) => event.metricType === MetricType.RAFT_HEALTH && event.severity === severity)
+            .map((event) => [event.id, event]),
+        ).values(),
+      ];
+      const leaderOf = (severity: AnomalySeverity) => {
+        const leader = service
+          .getRecentEvents()
+          .find((e) => e.metricType === MetricType.RAFT_HEALTH && e.severity === severity && e.clusterWide);
+        if (!leader) throw new Error('no grouped leader');
+        return leader;
+      };
+      const isResolved = (id: string) => service.getRecentEvents().find((e) => e.id === id)?.resolved === true;
+
+      beforeEach(async () => {
+        jest.useFakeTimers({ doNotFake: ['Date', 'setImmediate', 'nextTick', 'performance'] });
+        registered = [...NODES];
+        roles = {};
+        terms = {};
+        contexts = new Map();
+        (anomalyWebhookSink as unknown as Record<string, jest.Mock>).dispatchScopedAnomalyWebhook = jest
+          .fn()
+          .mockResolvedValue(undefined);
+        const registry = (service as any).connectionRegistry;
+        registry.getConfig.mockImplementation((id: string) =>
+          registered.includes(id)
+            ? { id, membership: { seedId: 'raft-seed', nodeId: id, origin: 'auto', source: 'cluster' } }
+            : null,
+        );
+        registry.list = jest.fn(() => registered.map((id) => ({ id, host: '10.0.0.1', port: 6379 })));
+        await pollAll();
+      });
+      afterEach(() => jest.useRealTimers());
+
+      it('three nodes losing quorum send one CRITICAL', async () => {
+        await loseQuorum(NODES);
+
+        const sent = webhooks(AnomalySeverity.CRITICAL);
+        expect(sent).toHaveLength(1);
+        expect(sent[0].message).toMatch(/^Raft has no reachable leader on 3 of 3 nodes/);
+      });
+
+      it('no duplicate while pending', async () => {
+        setRole(['r1'], 'pre-candidate');
+        await pollAll();
+        now += 61_000;
+        await pollAll();
+        now += 1_000;
+        await pollAll();
+        now += 1_000;
+        await pollAll();
+        await afterWindow();
+
+        expect(stored(AnomalySeverity.CRITICAL).filter((event) => event.connectionId === 'r1')).toHaveLength(1);
+      });
+
+      it('the leader stays active until the last node recovers', async () => {
+        await loseQuorum(NODES);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        const others = NODES.filter((id) => id !== leader.connectionId);
+
+        await recover([leader.connectionId!]);
+        expect(isResolved(leader.id)).toBe(false);
+
+        await recover(others);
+        expect(isResolved(leader.id)).toBe(true);
+      });
+
+      it('a removed member does not hold the leader', async () => {
+        registered = ['r0', 'r1'];
+        await pollAll();
+        await loseQuorum(registered);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        const member = registered.find((id) => id !== leader.connectionId)!;
+
+        registered = [leader.connectionId!];
+        (service as any).onConnectionRemoved(member);
+        await recover(registered);
+
+        expect(isResolved(leader.id)).toBe(true);
+      });
+
+      it('a second quorum loss after recovery pages again', async () => {
+        await loseQuorum(NODES);
+        await recover(NODES);
+        await pollAll();
+        await loseQuorum(NODES);
+
+        const sent = webhooks(AnomalySeverity.CRITICAL);
+        expect(sent).toHaveLength(2);
+        sent.forEach((event) => expect(event.message).toMatch(/^Raft has no reachable leader on 3 of 3 nodes/));
+      });
+
+      it('churn from three nodes sends one WARNING', async () => {
+        for (let election = 0; election < 3; election++) {
+          now += 1_000;
+          NODES.forEach((id) => (terms[id] = (terms[id] ?? 1) + 1));
+          await pollAll();
+        }
+        await afterWindow();
+
+        const sent = webhooks(AnomalySeverity.WARNING);
+        expect(sent).toHaveLength(1);
+        expect(sent[0].message).toMatch(/^Raft leadership is flapping on 3 of 3 nodes/);
+      });
+
+      it('a churn leader settles after its members', async () => {
+        for (let election = 0; election < 3; election++) {
+          now += 1_000;
+          NODES.forEach((id) => (terms[id] = (terms[id] ?? 1) + 1));
+          await pollAll();
+        }
+        await afterWindow();
+        const leader = leaderOf(AnomalySeverity.WARNING);
+        const others = NODES.filter((id) => id !== leader.connectionId);
+
+        now += 49_000;
+        await pollAll();
+        now += 1_000;
+        await pollAll([leader.connectionId!, ...others]);
+        expect(isResolved(leader.id)).toBe(false);
+
+        now += 1_000;
+        await pollAll();
+        expect(isResolved(leader.id)).toBe(true);
+      });
+    });
   });
 
   // ─── Failover churn, gossip mode (valkey#3996) ─────────────────────────────

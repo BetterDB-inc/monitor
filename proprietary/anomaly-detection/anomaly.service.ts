@@ -6520,14 +6520,25 @@ export class AnomalyService
   }
 
   /**
-   * Resolve every active CRITICAL raft_health incident for the connection.
+   * Resolve every active CRITICAL raft_health incident for the connection,
+   * except a grouped leader that a live member still holds open.
    * Returns true only when all were resolved (or there were none), so callers can
-   * retry on the next poll after a storage blip.
+   * retry on the next poll.
    */
-  private async resolveRaftOutages(connectionId: string): Promise<boolean> {
+  private async resolveRaftOutages(connectionId: string, cascade = true): Promise<boolean> {
+    if (this.raftOutagePending(connectionId)) return false;
     const active = await this.getActiveRaftOutages(connectionId);
+    const ordered = [
+      ...active.filter((ev) => !this.isGroupedLeader(ev)),
+      ...active.filter((ev) => this.isGroupedLeader(ev)),
+    ];
     let allResolved = true;
-    for (const ev of active) {
+    const leaders = new Set<string>();
+    for (const ev of ordered) {
+      if (this.isGroupedLeader(ev) && (await this.liveMembersOf(ev.id)).length > 0) {
+        allResolved = false;
+        continue;
+      }
       let ok = false;
       try {
         ok = (await this.resolveAnomalyOutcome(ev.id)) === 'resolved';
@@ -6535,12 +6546,79 @@ export class AnomalyService
         ok = false;
       }
       if (!ok) allResolved = false;
+      else if (ev.fleetEpisodeId) leaders.add(ev.fleetEpisodeId);
+      else this.fleetSpikes.endOutage(connectionId, MetricType.RAFT_HEALTH);
+    }
+    if (cascade) {
+      for (const leaderId of leaders) await this.resolveRaftLeader(leaderId, connectionId);
     }
     return allResolved;
   }
 
+  private async resolveRaftLeader(leaderId: string, memberConnectionId: string): Promise<void> {
+    const leader = (await this.openRaftEpisode(leaderId)).find((e) => e.id === leaderId);
+    const connectionId = leader?.connectionId;
+    if (!connectionId || connectionId === memberConnectionId) return;
+    if (this.isLiveRaftNode(connectionId) && this.raftLeaderlessSince.has(connectionId)) return;
+    await this.resolveRaftOutages(connectionId, false);
+  }
+
+  private raftOutagePending(connectionId: string): boolean {
+    return this.fleetSpikes.hasPending(connectionId, MetricType.RAFT_HEALTH, AnomalyType.DROP);
+  }
+
+  private isGroupedLeader(event: AnomalyEvent): boolean {
+    return event.clusterWide === true || (event.affectedConnections ?? 0) > 1;
+  }
+
+  private async liveMembersOf(leaderId: string): Promise<AnomalyEvent[]> {
+    return (await this.openRaftEpisode(leaderId)).filter(
+      (e) =>
+        e.fleetEpisodeId === leaderId && e.connectionId !== undefined && this.isLiveRaftNode(e.connectionId),
+    );
+  }
+
+  private async openRaftEpisode(leaderId: string): Promise<AnomalyEvent[]> {
+    try {
+      return await this.getRecentAnomalies(
+        undefined,
+        undefined,
+        undefined,
+        MetricType.RAFT_HEALTH,
+        FLEET_MEMBER_PAGE_SIZE,
+        undefined,
+        true,
+        { episodeId: leaderId },
+      );
+    } catch {
+      return this.recentAnomalies.filter(
+        (e) =>
+          !e.resolved &&
+          e.metricType === MetricType.RAFT_HEALTH &&
+          (e.id === leaderId || e.fleetEpisodeId === leaderId),
+      );
+    }
+  }
+
+  private isLiveRaftNode(connectionId: string): boolean {
+    return (
+      Boolean(this.connectionRegistry.getConfig(connectionId)) &&
+      (this.lastPolledAt.get(connectionId) ?? 0) >= Date.now() - 3 * this.getIntervalMs() &&
+      this.raftMode.get(connectionId) === true
+    );
+  }
+
   private async settleRaftFlappingEvents(connectionId: string): Promise<void> {
-    await this.settleEvents(this.raftFlappingEventIds, connectionId);
+    const ids = this.raftFlappingEventIds.get(connectionId);
+    if (ids) {
+      const pending: string[] = [];
+      for (const id of ids) {
+        const held = (await this.liveMembersOf(id)).length > 0;
+        if (held || (await this.resolveAnomalyOutcome(id)) === 'retry') pending.push(id);
+      }
+      if (pending.length > 0) this.raftFlappingEventIds.set(connectionId, pending);
+      else this.raftFlappingEventIds.delete(connectionId);
+    }
     if (!this.raftFlappingEventIds.has(connectionId)) this.raftLastElectionAt.delete(connectionId);
   }
 
@@ -6605,7 +6683,7 @@ export class AnomalyService
         connectionId: ctx.connectionId,
       };
       this.logger.warn(`Anomaly detected for ${ctx.connectionName}: ${event.message}`);
-      await this.addAnomaly(event, ctx);
+      await this.addSpikeAnomaly(event, ctx);
       this.raftTermChanges.set(ctx.connectionId, []); // dedupe: clear only after a successful emit
       this.raftFlappingEventIds.set(ctx.connectionId, [
         ...(this.raftFlappingEventIds.get(ctx.connectionId) ?? []),
@@ -6673,7 +6751,7 @@ export class AnomalyService
         // Mark the outage active regardless (so recovery knows to resolve later),
         // then emit only when nothing is currently pinned.
         this.raftLeaderlessActive.set(ctx.connectionId, true);
-        if (active.length === 0) {
+        if (active.length === 0 && !this.raftOutagePending(ctx.connectionId)) {
           const heldMs = timestamp - since;
           const event: AnomalyEvent = {
             id: randomUUID(),
@@ -6697,7 +6775,7 @@ export class AnomalyService
             connectionId: ctx.connectionId,
           };
           this.logger.warn(`Anomaly detected for ${ctx.connectionName}: ${event.message}`);
-          await this.addAnomaly(event, ctx);
+          await this.addSpikeAnomaly(event, ctx);
         }
       }
     } else {
