@@ -18592,7 +18592,7 @@ describe('AnomalyService', () => {
       const after = jest.fn();
       anomalySavedBus.subscribe(after);
 
-      await expect((service as any).persistAnomaly(anomaly(), mockCtx)).resolves.toBeUndefined();
+      await expect((service as any).persistAnomaly(anomaly(), mockCtx)).resolves.toBe(false);
 
       expect(after).toHaveBeenCalledTimes(1);
       expect(anomalyWebhookSink.dispatchAnomalyWebhook).toHaveBeenCalledTimes(1);
@@ -18665,7 +18665,7 @@ describe('AnomalyService', () => {
       const second = (service as any).persistAnomaly(event, mockCtx);
 
       await expect(first).rejects.toThrow('storage down');
-      await expect(second).resolves.toBeUndefined();
+      await expect(second).resolves.toBe(false);
       expect(anomalyWebhookSink.dispatchAnomalyWebhook).toHaveBeenCalledTimes(1);
       expect((service as any).saveTails.size).toBe(0);
     });

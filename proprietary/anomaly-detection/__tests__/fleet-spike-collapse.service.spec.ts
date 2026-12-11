@@ -490,6 +490,55 @@ describe('AnomalyService: cluster-wide spike collapse', () => {
       expect(alerts().map((alert) => alert.connectionId)).toEqual(['n1', 'n0']);
     });
 
+    it('a dismissal that lands while a retried rewrite saves keeps the hold until its resolve saves', async () => {
+      await build(THREE);
+      await pollAll(THREE);
+      setState(['n1'], 'fail');
+      await pollAll(THREE);
+      await jest.advanceTimersByTimeAsync(10_000);
+      await settle();
+      const [leader] = alerts();
+      let failed = false;
+      saveAnomalyEvent.mockImplementation((event: StoredAnomalyEvent, connectionId: string) => {
+        if (event.id === leader.id && !failed) {
+          failed = true;
+          return Promise.reject(new Error('storage down'));
+        }
+        return stored.saveAnomalyEvent(event, connectionId);
+      });
+      await jest.advanceTimersByTimeAsync(1_000);
+      await pollAll(THREE);
+      setState(['n2'], 'fail');
+      await pollAll(THREE);
+      await settle();
+      expect(failed).toBe(true);
+
+      let release: (() => void) | undefined;
+      saveAnomalyEvent.mockImplementation((event: StoredAnomalyEvent, connectionId: string) => {
+        if (event.id !== leader.id) return stored.saveAnomalyEvent(event, connectionId);
+        return new Promise((done) => {
+          release = () => done(stored.saveAnomalyEvent(event, connectionId));
+        });
+      });
+      const storage = (service as any).storage;
+      storage.resolveAnomaly.mockRejectedValue(new Error('storage down'));
+      const tick = (service as any).outboxTick();
+      for (let i = 0; i < 50 && !release; i++) await Promise.resolve();
+      expect(release).toBeDefined();
+      expect(await service.resolveAnomaly(leader.id)).toBe(false);
+      release!();
+      await tick;
+
+      await jest.advanceTimersByTimeAsync(1_000);
+      await pollAll(THREE);
+      setState(['n0'], 'fail');
+      await pollAll(THREE);
+      await jest.advanceTimersByTimeAsync(10_000);
+      await settle();
+
+      expect(alerts().map((alert) => alert.connectionId)).toEqual(['n1']);
+    });
+
     it('a connection without its own node id is counted by its saved membership', async () => {
       await build(THREE);
       const registry = (service as any).connectionRegistry;
