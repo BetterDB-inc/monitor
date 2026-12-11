@@ -1,0 +1,99 @@
+suite: servicemonitor
+templates:
+  - templates/servicemonitor.yaml
+release:
+  name: bdb
+  namespace: betterdb
+tests:
+  - it: is not rendered by default
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: scrapes the metrics path on the http port of this release's Service
+    set:
+      metrics.serviceMonitor.enabled: true
+    asserts:
+      - isKind:
+          of: ServiceMonitor
+      - equal:
+          path: metadata.namespace
+          value: betterdb
+      - equal:
+          path: spec.namespaceSelector.matchNames
+          value: [betterdb]
+      - equal:
+          path: spec.selector.matchLabels
+          value:
+            app.kubernetes.io/name: betterdb-monitor
+            app.kubernetes.io/instance: bdb
+      - equal:
+          path: spec.endpoints[0].port
+          value: http
+      - equal:
+          path: spec.endpoints[0].path
+          value: /api/prometheus/metrics
+      - equal:
+          path: spec.endpoints[0].interval
+          value: 30s
+      - equal:
+          path: spec.endpoints[0].scrapeTimeout
+          value: 10s
+      - notExists:
+          path: spec.endpoints[0].authorization
+
+  - it: adds the selector labels Prometheus picks ServiceMonitors by
+    set:
+      metrics.serviceMonitor.enabled: true
+      metrics.serviceMonitor.labels:
+        release: kube-prometheus-stack
+    asserts:
+      - equal:
+          path: metadata.labels.release
+          value: kube-prometheus-stack
+
+  - it: authenticates with the chart-managed Secret when metrics.token is set
+    set:
+      metrics.serviceMonitor.enabled: true
+      metrics.token: ci-token
+    asserts:
+      - equal:
+          path: spec.endpoints[0].authorization
+          value:
+            type: Bearer
+            credentials:
+              name: bdb-betterdb-monitor
+              key: metrics-token
+
+  - it: authenticates with an existing Secret and key
+    set:
+      metrics.serviceMonitor.enabled: true
+      metrics.existingSecret: betterdb-scrape
+      metrics.existingSecretKey: token
+    asserts:
+      - equal:
+          path: spec.endpoints[0].authorization
+          value:
+            type: Bearer
+            credentials:
+              name: betterdb-scrape
+              key: token
+
+  - it: passes relabelings and metricRelabelings through
+    set:
+      metrics.serviceMonitor.enabled: true
+      metrics.serviceMonitor.relabelings:
+        - action: replace
+          targetLabel: cluster
+          replacement: prod
+      metrics.serviceMonitor.metricRelabelings:
+        - action: drop
+          sourceLabels: [__name__]
+          regex: betterdb_keyspace_.*
+    asserts:
+      - equal:
+          path: spec.endpoints[0].relabelings[0].targetLabel
+          value: cluster
+      - equal:
+          path: spec.endpoints[0].metricRelabelings[0].action
+          value: drop

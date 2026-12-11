@@ -1,0 +1,61 @@
+suite: prometheusrule
+templates:
+  - templates/prometheusrule.yaml
+release:
+  name: bdb
+  namespace: betterdb
+tests:
+  - it: is not rendered by default
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: ships both alert groups from docs/alertmanager-rules.yml
+    set:
+      metrics.prometheusRule.enabled: true
+    asserts:
+      - isKind:
+          of: PrometheusRule
+      - lengthEqual:
+          path: spec.groups
+          count: 2
+      - equal:
+          path: spec.groups[0].name
+          value: betterdb-anomaly-alerts
+      - equal:
+          path: spec.groups[1].name
+          value: betterdb-availability-alerts
+
+  # .Files.Get returns the rules as data, so Helm must not evaluate the
+  # Prometheus template placeholders.
+  - it: leaves Prometheus $labels templates for Prometheus to render
+    set:
+      metrics.prometheusRule.enabled: true
+    asserts:
+      - equal:
+          path: spec.groups[0].rules[0].alert
+          value: BetterDBCriticalAnomaly
+      - equal:
+          path: spec.groups[0].rules[0].annotations.summary
+          value: "Critical anomaly detected on {{ $labels.connection }}"
+
+  - it: appends additionalGroups after the shipped ones
+    set:
+      metrics.prometheusRule.enabled: true
+      metrics.prometheusRule.labels:
+        release: kube-prometheus-stack
+      metrics.prometheusRule.additionalGroups:
+        - name: my-team
+          rules:
+            - alert: MyAlert
+              expr: vector(1)
+    asserts:
+      - equal:
+          path: metadata.labels.release
+          value: kube-prometheus-stack
+      - lengthEqual:
+          path: spec.groups
+          count: 3
+      - equal:
+          path: spec.groups[2].name
+          value: my-team

@@ -3,8 +3,10 @@
 #     match the app version (scripts/check-chart-version.sh). A release bump
 #     that skips Chart.yaml fails here instead of in the publish job.
 #   - chart: helm lint, the helm-unittest suites in charts/betterdb-monitor/tests,
-#     and helm template | kubeconform -strict for each Service type in
-#     charts/betterdb-monitor/ci/.
+#     helm template | kubeconform -strict for each Service type in
+#     charts/betterdb-monitor/ci/, the optional Prometheus Operator / Grafana
+#     objects against the monitoring.coreos.com CRD schemas, and promtool on
+#     the shipped alert rules.
 #   - openeverest-chart: helm lint, helm-unittest and helm template for
 #     charts/betterdb-openeverest, whose version follows the agent, not the app.
 #     kubeconform skips its Plugin CR (no public schema for the CRD).
@@ -40,6 +42,9 @@ env:
   HELM_VERSION: v4.3.2
   HELM_UNITTEST_VERSION: v1.2.1
   KUBECONFORM_VERSION: v0.8.0
+  # promtool versions the alert pack is checked with. kube-prometheus-stack
+  # users run both majors, and Prometheus 3 changed some PromQL parsing.
+  PROMTOOL_VERSIONS: v2.55.1 v3.5.0
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || format('{0}:{1}', github.ref, inputs.branch) }}
@@ -113,6 +118,35 @@ jobs:
             echo "::group::helm template -f ${file}"
             helm template ci charts/betterdb-monitor --namespace betterdb -f "$file" \
               | kubeconform -strict -summary
+            echo "::endgroup::"
+          done
+
+      # The ServiceMonitor and PrometheusRule are validated against the
+      # Prometheus Operator CRD schemas from the datreeio catalog; the
+      # dashboard ConfigMaps and Secret against the Kubernetes schemas.
+      - name: Validate rendered manifests (Prometheus Operator and Grafana objects)
+        shell: bash
+        run: |
+          file=charts/betterdb-monitor/ci/observability-values.yaml
+          echo "::group::helm template -f ${file}"
+          helm template ci charts/betterdb-monitor --namespace betterdb -f "$file" \
+            | kubeconform -strict -summary \
+                -schema-location default \
+                -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
+          echo "::endgroup::"
+
+      # files/alert-rules.yaml is the byte-identical chart copy of
+      # docs/alertmanager-rules.yml (constants-guard checks that), so checking
+      # the copy covers both and keeps this workflow's paths to charts/**.
+      - name: Check the alert rules with promtool
+        shell: bash
+        run: |
+          for version in $PROMTOOL_VERSIONS; do
+            echo "::group::promtool ${version}"
+            docker run --rm \
+              -v "$PWD/charts/betterdb-monitor/files:/rules:ro" \
+              --entrypoint promtool \
+              "prom/prometheus:${version}" check rules /rules/alert-rules.yaml
             echo "::endgroup::"
           done
 

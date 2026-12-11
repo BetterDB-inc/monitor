@@ -1,0 +1,63 @@
+suite: grafana dashboards
+templates:
+  - templates/grafana-dashboards.yaml
+release:
+  name: bdb
+  namespace: betterdb
+tests:
+  - it: is not rendered by default
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: publishes one ConfigMap per dashboard with the sidecar label and folder
+    set:
+      metrics.grafanaDashboards.enabled: true
+    asserts:
+      - hasDocuments:
+          count: 10
+      - isKind:
+          of: ConfigMap
+      - equal:
+          path: metadata.namespace
+          value: betterdb
+      - equal:
+          path: metadata.labels.grafana_dashboard
+          value: "1"
+      - equal:
+          path: metadata.annotations.grafana_folder
+          value: BetterDB
+
+  - it: publishes to the namespace the Grafana sidecar watches
+    set:
+      metrics.grafanaDashboards.enabled: true
+      metrics.grafanaDashboards.namespace: monitoring
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: monitoring
+
+  # .Files.Glob ranges in path order, so document 1 is betterdb-clients.json.
+  - it: carries the dashboard JSON with Grafana's legend templates intact
+    set:
+      metrics.grafanaDashboards.enabled: true
+    documentIndex: 1
+    asserts:
+      - exists:
+          path: data["betterdb-clients.json"]
+      - matchRegex:
+          path: data["betterdb-clients.json"]
+          pattern: '"uid": "betterdb-clients"'
+      - matchRegex:
+          path: data["betterdb-clients.json"]
+          pattern: '\{\{connection\}\} current'
+
+  - it: keeps every ConfigMap name a valid 63-character DNS label for a long release name
+    release:
+      name: a-very-long-release-name-for-betterdb-monitor-ci-x
+    set:
+      metrics.grafanaDashboards.enabled: true
+    asserts:
+      - matchRegex:
+          path: metadata.name
+          pattern: '^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$'
