@@ -2,6 +2,7 @@ import { Injectable, Inject, Logger, OnModuleDestroy, Optional } from '@nestjs/c
 import { ConfigService } from '@nestjs/config';
 import { LRUCache } from 'lru-cache';
 import type {
+  MaintenanceWindow,
   Webhook,
   WebhookDelivery,
   WebhookPayload,
@@ -23,6 +24,7 @@ import { ConnectionRegistry } from '../connections/connection-registry.service';
 import { formatWebhookBody } from './webhook-payload-formatter';
 import { assertConnectableIpLiteral, BlockedAddressError, guardedLookup } from '../common/utils/outbound-url-guard';
 import { pinnedRequest } from '../common/utils/pinned-request';
+import { MaintenanceWindowService } from './maintenance/maintenance-window.service';
 import { webhookNetworkPolicy } from './webhook-network-policy';
 
 interface AlertState {
@@ -40,6 +42,11 @@ interface PendingEvent extends DispatchFilter {
   payloads: Map<string, WebhookPayload>;
   pendingWebhookIds: Set<string> | null;
   unconfirmedWebhookIds: Set<string>;
+  /**
+   * Maintenance decision, made once on the first delivery attempt so an event
+   * retried through the storage buffer is judged the same way every time.
+   */
+  maintenance?: { suppressedBy: MaintenanceWindow | null; openerSettled?: boolean };
   /** Set on a fan-out that has not looked up its webhooks yet; see dispatchScopedCopies. */
   expand?: () => Promise<ExpandedEvent[]>;
 }
@@ -126,7 +133,13 @@ export class WebhookDispatcherService implements OnModuleDestroy {
     private readonly webhooksService: WebhooksService,
     private readonly configService: ConfigService,
     @Optional() private readonly connectionRegistry?: ConnectionRegistry,
+    @Optional() private readonly maintenance?: MaintenanceWindowService,
   ) {
+    // An opener silenced by a maintenance window that is still unresolved
+    // when the window ends is sent then, through the normal path.
+    this.maintenance?.setReplayHandler((eventType, data, connectionId) =>
+      this.dispatchEvent(eventType, data, connectionId),
+    );
     this.DEFAULT_REQUEST_TIMEOUT_MS = this.configService.get<number>(
       'WEBHOOK_TIMEOUT_MS',
       DEFAULT_DELIVERY_CONFIG.timeoutMs,
@@ -332,8 +345,18 @@ export class WebhookDispatcherService implements OnModuleDestroy {
   ): Promise<{ storageUnavailable: boolean; terminalFailure: boolean }> {
     const { eventType, connectionId } = event;
     if (event.expand) {
+      // The fan-out parent has no connection; each copy is judged for its own.
       return this.deliverExpanded(eventType, event.expand);
     }
+    // Decided once, at the event's own time: an event buffered through a
+    // storage outage is judged by the window that covered it when it fired.
+    if (event.maintenance === undefined) {
+      event.maintenance = {
+        suppressedBy: this.maintenance?.evaluate(eventType, event.data, connectionId, event.timestamp) ?? null,
+      };
+    }
+    const { suppressedBy } = event.maintenance;
+
     let webhooks: Webhook[];
     if (knownWebhooks) {
       webhooks = knownWebhooks;
@@ -356,7 +379,19 @@ export class WebhookDispatcherService implements OnModuleDestroy {
       this.logger.debug(
         `No webhooks subscribed to event: ${eventType}${connectionId ? ` for connection ${connectionId}` : ''}`,
       );
+      this.settleOpener(event, false);
       return { storageUnavailable: false, terminalFailure: false };
+    }
+
+    if (suppressedBy !== null) {
+      this.logger.log(
+        `Suppressed ${eventType} for ${targets.length} webhook(s): maintenance window "${suppressedBy.name}" (${suppressedBy.id})`,
+      );
+      const recorded = await Promise.all(
+        targets.map((webhook) => this.recordSuppressedDelivery(webhook, event, suppressedBy)),
+      );
+      // Only the webhooks whose row failed stay pending; the buffer retries just those.
+      return { storageUnavailable: recorded.includes(false), terminalFailure: false };
     }
 
     this.logger.log(
@@ -370,6 +405,17 @@ export class WebhookDispatcherService implements OnModuleDestroy {
     const storageUnavailable = settled.some(
       (result) => result.status === 'fulfilled' && result.value === STORAGE_UNAVAILABLE,
     );
+    const accepted = settled.some(
+      (result) =>
+        result.status === 'fulfilled' &&
+        (result.value === DeliveryStatus.SUCCESS ||
+          result.value === DeliveryStatus.RETRYING ||
+          result.value === DeliveryStatus.PENDING),
+    );
+    // A storage outage mid-send leaves the event to be retried; settle then.
+    if (accepted || !storageUnavailable) {
+      this.settleOpener(event, accepted);
+    }
     const failed = settled.filter((result) => {
       if (result.status === 'rejected') {
         return true;
@@ -404,6 +450,56 @@ export class WebhookDispatcherService implements OnModuleDestroy {
       copies.map(({ event, webhooks }) => this.deliverDirectly(event, webhooks)),
     );
     return { storageUnavailable: false, terminalFailure: delivered.includes(false) };
+  }
+
+  /** Tell the maintenance service how an unsuppressed opener ended, once per event. */
+  private settleOpener(event: PendingEvent, accepted: boolean): void {
+    if (event.maintenance === undefined || event.maintenance.suppressedBy !== null) return;
+    if (event.maintenance.openerSettled) return;
+    event.maintenance.openerSettled = true;
+    this.maintenance?.settleOpener(event.eventType, event.connectionId, accepted);
+  }
+
+  private isSuppressed(eventType: WebhookEventType, connectionId?: string): boolean {
+    return (this.maintenance?.findSuppressing(eventType, connectionId) ?? null) !== null;
+  }
+
+  /**
+   * Leave a SUPPRESSED row in the delivery log instead of sending, so the log
+   * answers "why was nobody paged?" and the row can be retried by hand.
+   * Returns false when storage failed: the webhook stays in pendingWebhookIds
+   * and the event goes through the storage retry buffer, with the same
+   * maintenance decision. Never throws.
+   */
+  private async recordSuppressedDelivery(
+    webhook: Webhook,
+    event: PendingEvent,
+    window: MaintenanceWindow,
+  ): Promise<boolean> {
+    if (!webhook.enabled) {
+      event.pendingWebhookIds?.delete(webhook.id);
+      return true;
+    }
+    try {
+      const payload = this.getOrCreatePayload(webhook.id, event);
+      await this.storageClient.createDelivery({
+        webhookId: webhook.id,
+        eventType: event.eventType,
+        payload,
+        status: DeliveryStatus.SUPPRESSED,
+        attempts: 0,
+        responseBody: `Suppressed by maintenance window "${window.name}" (${window.id})`,
+        completedAt: Date.now(),
+        connectionId: event.connectionId,
+      });
+      event.pendingWebhookIds?.delete(webhook.id);
+      return true;
+    } catch (error) {
+      this.logger.warn(
+        `Failed to record suppressed ${event.eventType} delivery for webhook ${webhook.id} (connection ${event.connectionId ?? 'none'}, window ${window.id}); will retry: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return false;
+    }
   }
 
   private bufferEvent(event: PendingEvent): boolean {
@@ -520,6 +616,22 @@ export class WebhookDispatcherService implements OnModuleDestroy {
     }
 
     // Already fired - check for recovery (configurable hysteresis)
+    this.applyAlertRecovery(alertKey, currentValue, threshold, isAbove, hysteresisFactor);
+
+    return false;
+  }
+
+  /** Clears fired state when the value is back past the recovery threshold. Returns true if it cleared. */
+  private applyAlertRecovery(
+    alertKey: string,
+    currentValue: number,
+    threshold: number,
+    isAbove: boolean,
+    hysteresisFactor: number = this.DEFAULT_ALERT_HYSTERESIS_FACTOR,
+  ): boolean {
+    if (!this.alertStates.has(alertKey)) {
+      return false;
+    }
     const recoveryThreshold = isAbove
       ? threshold * hysteresisFactor
       : threshold * (2 - hysteresisFactor); // Mirror for below-threshold alerts
@@ -529,8 +641,7 @@ export class WebhookDispatcherService implements OnModuleDestroy {
       this.alertStates.delete(alertKey);
       this.logger.debug(`Alert ${alertKey} recovered: ${currentValue} (threshold: ${threshold})`);
     }
-
-    return false;
+    return recovered;
   }
 
   isThresholdAlertActive(alertKeyPrefix: string, connectionId: string, webhookId: string): boolean {
@@ -562,6 +673,13 @@ export class WebhookDispatcherService implements OnModuleDestroy {
     data: Record<string, unknown>,
     connectionId?: string,
   ): Promise<boolean> {
+    // While silenced, process recoveries so a breach after the window alerts,
+    // but never record a fired edge or dispatch: a "fired" edge written now
+    // would stop a condition that outlives the window from alerting at its end.
+    if (this.isSuppressed(eventType, connectionId)) {
+      this.applyAlertRecovery(alertKey, currentValue, threshold, isAbove);
+      return false;
+    }
     if (!this.shouldFireAlert(alertKey, currentValue, threshold, isAbove)) {
       return false;
     }
@@ -612,6 +730,8 @@ export class WebhookDispatcherService implements OnModuleDestroy {
     connectionId?: string,
     filter?: DispatchFilter,
   ): Promise<boolean> {
+    // See dispatchThresholdAlert: while silenced, recovery runs per webhook
+    // (below) but nothing is recorded as fired or dispatched.
     let firedAny = false;
     const settleLookup = this.trackLookup(alertKeyPrefix, connectionId);
     try {
@@ -628,6 +748,10 @@ export class WebhookDispatcherService implements OnModuleDestroy {
         return false;
       }
 
+      // Sampled after the lookup: a window that opened while it awaited must
+      // not let a fired edge be recorded for an alert that is not sent.
+      const silenced = this.isSuppressed(eventType, connectionId);
+
       // Dispatch to each webhook with its own threshold
       await Promise.allSettled(
         webhooks.map(async (webhook) => {
@@ -640,6 +764,17 @@ export class WebhookDispatcherService implements OnModuleDestroy {
           const alertKey = connectionId
             ? `${alertKeyPrefix}:${connectionId}:${webhook.id}`
             : `${alertKeyPrefix}:${webhook.id}`;
+
+          if (silenced) {
+            this.applyAlertRecovery(
+              alertKey,
+              currentValue,
+              threshold,
+              isAbove,
+              alertConfig.hysteresisFactor,
+            );
+            return;
+          }
 
           if (
             this.shouldFireAlert(
