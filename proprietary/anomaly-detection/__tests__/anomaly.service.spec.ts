@@ -16101,6 +16101,60 @@ describe('AnomalyService', () => {
         expect(sent[2].message).toMatch(/^Raft has no reachable leader on 3 of 3 nodes/);
       });
 
+      it('a leader with two members stays open until both recover', async () => {
+        await loseQuorum(NODES);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        const [first, second] = NODES.filter((id) => id !== leader.connectionId);
+
+        await recover([leader.connectionId!, first]);
+        expect(isResolved(leader.id)).toBe(false);
+
+        await recover([second]);
+        expect(isResolved(leader.id)).toBe(true);
+      });
+
+      it('a leader whose grown count failed to save still waits for its member', async () => {
+        await loseQuorum(['r0']);
+        const leader = service.getRecentEvents().find((e) => e.metricType === MetricType.RAFT_HEALTH)!;
+        let failed = false;
+        storage.saveAnomalyEvent.mockImplementation(async (event: { id: string }) => {
+          if (event.id === leader.id && !failed) {
+            failed = true;
+            throw new Error('storage down');
+          }
+        });
+        now += 1_000;
+        await loseQuorum(['r0', 'r1']);
+        expect(failed).toBe(true);
+        delete leader.clusterWide;
+        leader.affectedConnections = 1;
+
+        await recover(['r0']);
+        expect(isResolved(leader.id)).toBe(false);
+
+        await recover(['r1']);
+        expect(isResolved(leader.id)).toBe(true);
+      });
+
+      it('members of a dismissed leader re-emit and regroup into one page', async () => {
+        await loseQuorum(NODES);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        const oldMembers = service
+          .getRecentEvents()
+          .filter((e) => e.fleetEpisodeId === leader.id)
+          .map((e) => e.id);
+        await service.resolveAnomaly(leader.id);
+
+        now += 1_000;
+        await pollAll();
+        await afterWindow();
+
+        const sent = webhooks(AnomalySeverity.CRITICAL);
+        expect(sent).toHaveLength(2);
+        expect(sent[1].message).toMatch(/^Raft has no reachable leader on 3 of 3 nodes/);
+        oldMembers.forEach((id) => expect(isResolved(id)).toBe(true));
+      });
+
       it('a re-pin after a single-node outage is dismissed pages', async () => {
         await loseQuorum(['r1']);
         const [first] = webhooks(AnomalySeverity.CRITICAL);

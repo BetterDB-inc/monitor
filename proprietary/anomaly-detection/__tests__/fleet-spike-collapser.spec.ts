@@ -38,6 +38,7 @@ describe('FleetSpikeCollapser', () => {
   let floor: number;
   let nodeKeys: Record<string, string>;
   let updated: AnomalyEvent[];
+  let gone: Set<string>;
 
   function make(
     windowMs = WINDOW,
@@ -56,6 +57,7 @@ describe('FleetSpikeCollapser', () => {
       emit: (anomaly, notify, audience) => emitted.push({ anomaly, notify, audience }),
       nodeKeyOf: (id) => nodeKeys[id] ?? id,
       update: (leader) => updated.push(leader),
+      isLive: (id) => !gone.has(id),
     };
     return new FleetSpikeCollapser(
       { windowMs, minFraction: 0.5, minNodes: 3, holdMs: HOLD, outages },
@@ -75,6 +77,7 @@ describe('FleetSpikeCollapser', () => {
     polledSince = undefined;
     nodeKeys = {};
     updated = [];
+    gone = new Set();
   });
 
   afterEach(() => jest.useRealTimers());
@@ -567,6 +570,52 @@ describe('FleetSpikeCollapser', () => {
       expect(c.hasPending('c1', MetricType.RAFT_HEALTH, AnomalyType.DROP)).toBe(true);
       jest.advanceTimersByTime(WINDOW);
       expect(emitted.map((e) => e.notify)).toEqual([true]);
+    });
+
+    it('a hold whose counted connections are all gone does not absorb a new outage', () => {
+      const c = make(WINDOW, outages());
+      c.offer(fail('c0'));
+      jest.advanceTimersByTime(WINDOW);
+      expect(emitted.map((e) => e.notify)).toEqual([true]);
+      gone.add('c0');
+      jest.advanceTimersByTime(3 * 3_600_000);
+      emitted = [];
+      const next = fail('c1');
+      c.offer(next);
+      expect(emitted).toHaveLength(0);
+      jest.advanceTimersByTime(WINDOW);
+      expect(emitted).toEqual([expect.objectContaining({ anomaly: next, notify: true })]);
+      expect(next.fleetJoinedLate).toBeUndefined();
+      expect(updated).toHaveLength(0);
+    });
+
+    it('a hold with one counted connection still live absorbs a new outage', () => {
+      const c = make(WINDOW, outages());
+      c.offer(fail('c0'));
+      c.offer(fail('c1'));
+      jest.advanceTimersByTime(WINDOW);
+      gone.add('c0');
+      emitted = [];
+      c.offer(fail('c2'));
+      expect(emitted.map((e) => [e.anomaly.connectionId, e.notify])).toEqual([['c2', false]]);
+    });
+
+    it('fail, ok, fail inside one window pages fail, recovered, fail in order', () => {
+      const c = make(WINDOW, outages());
+      c.offer(fail('c0'));
+      jest.advanceTimersByTime(2_000);
+      c.offer(ok('c0'));
+      jest.advanceTimersByTime(2_000);
+      const again = fail('c0');
+      c.offer(again);
+      jest.advanceTimersByTime(30_000);
+      expect(emitted.map((e) => [e.anomaly.anomalyType, e.notify])).toEqual([
+        [AnomalyType.DROP, true],
+        [AnomalyType.SPIKE, true],
+        [AnomalyType.DROP, true],
+      ]);
+      expect(emitted[2].anomaly).toBe(again);
+      expect(again.fleetEpisodeId).toBeUndefined();
     });
 
     it('endOutageLedBy ends only the hold that leader opened', () => {

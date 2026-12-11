@@ -537,14 +537,14 @@ Connections that are not part of a cluster, and clusters with fewer registered c
 
 ### Cluster outages on several nodes
 
-When a cluster loses its healthy state, or a Raft cluster loses quorum, every node that sees it reports it. Reports from several nodes of one cluster raise one alert instead of one per node, for example `Cluster state is fail on 3 of 6 nodes — slots may be uncovered`. Nodes that report the same outage later join that alert without sending another webhook. A node that was not part of the grouped alert sends its report to the webhooks scoped to it alone.
+When a cluster loses its healthy state, or a Raft cluster loses quorum, every node that sees it reports it. Reports from several nodes of one cluster raise one alert instead of one per node, for example `Cluster state is fail on 3 of 6 nodes — slots may be uncovered`. Nodes that report the same outage later join that alert without sending another webhook. A node that joins later still notifies webhooks scoped to that node alone.
 
 How the alert ends depends on the check:
 
-- Raft: the alert stays open until the last affected node recovers.
+- Raft: the alert stays open until the last affected node recovers. If you dismiss it while nodes still have no leader, those nodes alert again as one new grouped alert.
 - Cluster state: the first node that reports its state back to ok ends the grouping for that cluster. A node that fails after that alerts again. The recoveries are grouped the same way, for example `Cluster state recovered to ok on 3 of 6 nodes`.
 
-If you dismiss a grouped alert, the next outage on that cluster alerts again. Clusters with fewer registered connections than `ANOMALY_OUTAGE_GROUP_MIN_NODES` are not grouped.
+If you dismiss a grouped alert, the next outage on that cluster alerts again. An outage whose nodes have all gone away (removed, or not polled for 3 poll intervals) no longer holds the alert open, so the next node that reports an outage alerts again. Clusters with fewer distinct nodes than `ANOMALY_OUTAGE_GROUP_MIN_NODES` are not grouped.
 
 - `ANOMALY_OUTAGE_GROUP_WINDOW_MS` (default 10 s) is how long the first reports are held so they can be grouped. Set it to `0` to send each node's report on its own.
 - `ANOMALY_OUTAGE_GROUP_MIN_NODES` (default 2) is how many nodes must report the outage for one grouped alert.

@@ -1528,6 +1528,7 @@ export class AnomalyService
         emit: (anomaly, notify, audience) => this.emitSpikeAnomaly(anomaly, notify, audience),
         nodeKeyOf: (connectionId) => this.nodeKeyOf(connectionId),
         update: (leader) => this.updateFleetLeader(leader),
+        isLive: (connectionId) => this.isLiveConnection(connectionId),
       },
     );
 
@@ -6530,14 +6531,11 @@ export class AnomalyService
   private async resolveRaftOutages(connectionId: string, cascade = true): Promise<boolean> {
     if (this.raftOutagePending(connectionId)) return false;
     const active = await this.getActiveRaftOutages(connectionId);
-    const ordered = [
-      ...active.filter((ev) => !this.isGroupedLeader(ev)),
-      ...active.filter((ev) => this.isGroupedLeader(ev)),
-    ];
+    const ordered = [...active.filter((ev) => ev.fleetEpisodeId), ...active.filter((ev) => !ev.fleetEpisodeId)];
     let allResolved = true;
     const leaders = new Set<string>();
     for (const ev of ordered) {
-      if (this.isGroupedLeader(ev) && (await this.liveMembersOf(ev.id)).length > 0) {
+      if (!ev.fleetEpisodeId && (await this.liveMembersOf(ev.id)).length > 0) {
         allResolved = false;
         continue;
       }
@@ -6573,8 +6571,30 @@ export class AnomalyService
     return this.fleetSpikes.hasPending(connectionId, MetricType.RAFT_HEALTH, AnomalyType.DROP);
   }
 
-  private isGroupedLeader(event: AnomalyEvent): boolean {
-    return event.clusterWide === true || (event.affectedConnections ?? 0) > 1;
+  private async orphanedRaftMembers(events: AnomalyEvent[]): Promise<AnomalyEvent[]> {
+    const orphans: AnomalyEvent[] = [];
+    for (const event of events) {
+      if (event.fleetEpisodeId && !(await this.raftLeaderOpen(event.fleetEpisodeId))) orphans.push(event);
+    }
+    return orphans;
+  }
+
+  private async raftLeaderOpen(leaderId: string): Promise<boolean> {
+    try {
+      const episode = await this.getRecentAnomalies(
+        undefined,
+        undefined,
+        undefined,
+        MetricType.RAFT_HEALTH,
+        FLEET_MEMBER_PAGE_SIZE,
+        undefined,
+        true,
+        { episodeId: leaderId },
+      );
+      return episode.some((e) => e.id === leaderId);
+    } catch {
+      return true;
+    }
   }
 
   private async liveMembersOf(leaderId: string): Promise<AnomalyEvent[]> {
@@ -6607,11 +6627,17 @@ export class AnomalyService
   }
 
   private isLiveRaftNode(connectionId: string): boolean {
+    return (
+      this.isLiveConnection(connectionId) &&
+      (!this.lastPolledAt.has(connectionId) || this.raftMode.get(connectionId) === true)
+    );
+  }
+
+  private isLiveConnection(connectionId: string): boolean {
     if (!this.connectionRegistry.getConfig(connectionId)) return false;
     const since = Date.now() - 3 * this.getIntervalMs();
     const polledAt = this.lastPolledAt.get(connectionId);
-    if (polledAt === undefined) return (this.pollingStartedAt ?? Date.now()) >= since;
-    return polledAt >= since && this.raftMode.get(connectionId) === true;
+    return (polledAt ?? this.pollingStartedAt ?? Date.now()) >= since;
   }
 
   private async settleRaftFlappingEvents(connectionId: string): Promise<void> {
@@ -6754,10 +6780,12 @@ export class AnomalyService
       const outageConfirmed = this.raftLeaderlessActive.get(ctx.connectionId) === true;
       if (timestamp - since >= fireMs && (seeking || outageConfirmed)) {
         const active = await this.getActiveRaftOutages(ctx.connectionId);
+        const orphans = await this.orphanedRaftMembers(active);
         // Mark the outage active regardless (so recovery knows to resolve later),
         // then emit only when nothing is currently pinned.
         this.raftLeaderlessActive.set(ctx.connectionId, true);
-        if (active.length === 0 && !this.raftOutagePending(ctx.connectionId)) {
+        if (active.length === orphans.length && !this.raftOutagePending(ctx.connectionId)) {
+          for (const orphan of orphans) await this.resolveAnomalyOutcome(orphan.id).catch(() => undefined);
           const heldMs = timestamp - since;
           const event: AnomalyEvent = {
             id: randomUUID(),

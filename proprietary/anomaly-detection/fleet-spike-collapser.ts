@@ -27,6 +27,7 @@ export interface FleetSpikeDeps {
   emit(anomaly: AnomalyEvent, notify: boolean, audience?: string[]): void;
   nodeKeyOf(connectionId: string): string;
   update(leader: AnomalyEvent): void;
+  isLive(connectionId: string): boolean;
 }
 
 interface Grouping {
@@ -49,6 +50,7 @@ interface Outage {
   example: string;
   scope: string;
   counted: Set<string>;
+  connections: Set<string>;
   minNodes: number;
   policy: FleetOutagePolicy;
 }
@@ -77,6 +79,7 @@ export class FleetSpikeCollapser {
     const grouping = this.groupingOf(anomaly.metricType);
     if (grouping.policy && anomaly.anomalyType === grouping.policy.recoveryType) {
       this.endOutageIn(scope, anomaly.metricType, grouping.policy);
+      this.closeNow(this.keyOf(scope, anomaly.metricType, grouping.policy.outageType));
     }
     if (grouping.policy?.recoveryType && anomaly.anomalyType === grouping.policy.outageType) {
       this.holds.delete(this.keyOf(scope, anomaly.metricType, grouping.policy.recoveryType));
@@ -149,6 +152,13 @@ export class FleetSpikeCollapser {
     if (open) open.recovered = true;
   }
 
+  private closeNow(key: string): void {
+    const open = this.episodes.get(key);
+    if (!open) return;
+    clearTimeout(open.timer);
+    this.close(key);
+  }
+
   private keyOf(scope: string, metricType: MetricType, anomalyType: AnomalyType): string {
     return `${scope}\u0000${metricType}\u0000${anomalyType}`;
   }
@@ -168,9 +178,13 @@ export class FleetSpikeCollapser {
   private activeHold(key: string): Hold | undefined {
     const hold = this.holds.get(key);
     if (!hold) return undefined;
-    if (this.deps.now() < hold.until) return hold;
+    if (this.deps.now() < hold.until && (!hold.outage || this.anyLive(hold.outage))) return hold;
     this.holds.delete(key);
     return undefined;
+  }
+
+  private anyLive(outage: Outage): boolean {
+    return [...outage.connections].some((connectionId) => this.deps.isLive(connectionId));
   }
 
   private escalates(anomaly: AnomalyEvent, hold: Hold): boolean {
@@ -188,6 +202,7 @@ export class FleetSpikeCollapser {
       this.deps.emit(anomaly, false);
       return;
     }
+    outage.connections.add(connectionId);
     const nodeKey = this.deps.nodeKeyOf(connectionId);
     if (outage.counted.has(nodeKey)) {
       this.deps.emit(anomaly, false);
@@ -276,6 +291,11 @@ export class FleetSpikeCollapser {
             .map((finding) => finding.connectionId)
             .filter((id): id is string => id !== undefined)
             .map((id) => this.deps.nodeKeyOf(id)),
+        ),
+        connections: new Set(
+          episode.findings
+            .map((finding) => finding.connectionId)
+            .filter((id): id is string => id !== undefined),
         ),
         minNodes: grouping.minNodes,
         policy: outage,

@@ -379,6 +379,7 @@ describe('AnomalyService: cluster-wide spike collapse', () => {
 
       for (const [joiner, affected] of [['n2', 2], ['n0', 3]] as const) {
         await jest.advanceTimersByTimeAsync(60_000);
+        await pollAll(THREE);
         setState([joiner], 'fail');
         await pollAll(THREE);
         await settle();
@@ -411,6 +412,30 @@ describe('AnomalyService: cluster-wide spike collapse', () => {
         expect.objectContaining({ severity: AnomalySeverity.CRITICAL, connectionId: 'n1', message: FAIL_MESSAGE }),
       );
       expect(alerts()[0].clusterWide).toBeUndefined();
+    });
+
+    it('a fail on another node pages after the failing connection is removed', async () => {
+      await build(THREE);
+      await pollAll(THREE);
+      setState(['n1'], 'fail');
+      await pollAll(THREE);
+      await jest.advanceTimersByTimeAsync(10_000);
+      await settle();
+      expect(alerts()).toHaveLength(1);
+
+      ids = ['n0', 'n2'];
+      (service as any).onConnectionRemoved('n1');
+      await jest.advanceTimersByTimeAsync(3 * 3_600_000);
+      await pollAll(ids);
+      setState(['n2'], 'fail');
+      await pollAll(ids);
+      await jest.advanceTimersByTimeAsync(10_000);
+      await settle();
+
+      expect(alerts().map((alert) => [alert.connectionId, alert.severity])).toEqual([
+        ['n1', AnomalySeverity.CRITICAL],
+        ['n2', AnomalySeverity.CRITICAL],
+      ]);
     });
 
     it('two clusters never group', async () => {
