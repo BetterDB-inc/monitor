@@ -396,6 +396,29 @@ passing unnoticed. Keys are found with a per-master `SCAN`, but `TYPE` and
 values are read through the cluster client, so a slot migration or failover
 during validation is followed rather than reported as missing keys.
 
+### Slot moves and failovers on a cluster source
+
+**Command mode** follows them. While it scans a node it asks that node, at least
+every 5 seconds and whenever a key is answered with `MOVED` or `ASK`, which slots
+it still serves. A slot counts as copied only when one node served it from before
+its scan started until after it ended. Slots that moved, or whose shard failed
+over, are read again from the node that owns them now, up to 5 times with a
+growing wait in between, and the job says so in a notice. A source node that dies
+is treated the same way once its replica takes over. Each key is counted once in
+the totals, however often its slot was read.
+
+When slots cannot be confirmed (a slot left half migrated by a stopped
+`CLUSTER SETSLOT` reshard, or a shard that died without a replica), the job ends
+**Failed** and names them. Everything else has been copied; finish or cancel the
+reshard and start the migration again.
+
+A key whose type cannot be read for another reason, such as an ACL rule, is
+counted as skipped and logged.
+
+**The RedisShake modes** read the source topology once, at start, and do not follow
+it. Do not move slots on the source while one runs, and start the migration again
+after a reshard or a failover.
+
 ### Concurrent writes on the source
 
 **Command and redis_shake (DUMP/RESTORE) modes** read a point-in-time snapshot
