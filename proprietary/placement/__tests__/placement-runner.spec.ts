@@ -9,7 +9,7 @@ import {
 import type { ActivityInput } from '@app/activity/activity.service';
 import { MemoryAdapter } from '@app/storage/adapters/memory.adapter';
 import type { RebalancePlan } from '../../anomaly-detection/rebalance-planner';
-import type { RunReport } from '../../anomaly-detection/slot-rebalance-run';
+import { REBALANCE_FOLLOW_MS, type RunReport } from '../../anomaly-detection/slot-rebalance-run';
 import {
   PlacementRunner,
   type SlotMoveCall,
@@ -1804,6 +1804,53 @@ describe('PlacementRunner', () => {
 
       expect(port.cancels).toEqual([]);
       expect(port.tripped).toEqual([]);
+    });
+  });
+
+  describe('runsSnapshot', () => {
+    const storeWrites = () =>
+      (
+        [
+          'createPlacementAction',
+          'transitionPlacementAction',
+          'updatePlacementStep',
+          'claimPlacementStep',
+          'freeOrphanedPlacementLocks',
+        ] as const
+      ).map((method) => jest.spyOn(store, method));
+
+    it('lists what the last follow left without reading the cluster or writing anything', async () => {
+      const one = runner();
+      await one.run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+      const followed = await one.followRuns('seed-a');
+      expect(followed).toHaveLength(1);
+
+      const reads = jest.spyOn(port, 'readSlotMoves');
+      const writes = storeWrites();
+      const sends = port.sends.length;
+      const cancels = port.cancels.length;
+      now += 10 * REBALANCE_FOLLOW_MS; // a follow would be due now
+
+      expect(await one.runsSnapshot('seed-a')).toEqual(followed);
+      expect(reads).not.toHaveBeenCalled();
+      for (const write of writes) expect(write).not.toHaveBeenCalled();
+      expect(port.sends).toHaveLength(sends);
+      expect(port.cancels).toHaveLength(cancels);
+    });
+
+    it('lists stored runs on a runner that has not loaded them, as after a restart', async () => {
+      await runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+      const restarted = runner();
+      const reads = jest.spyOn(port, 'readSlotMoves');
+
+      const views = await restarted.runsSnapshot('seed-a');
+      expect(views.map((view) => view.sourceShardId)).toEqual(['src']);
+      expect(views[0].actionId).toBe('action-1');
+      expect(reads).not.toHaveBeenCalled();
+    });
+
+    it('is empty for a cluster with no run', async () => {
+      expect(await runner().runsSnapshot('seed-b')).toEqual([]);
     });
   });
 
@@ -6436,6 +6483,33 @@ describe('PlacementRunner', () => {
           await one.followRuns('seed-a');
 
           expect(reads.mock.calls.filter(([id]) => id === linked)).toHaveLength(1);
+        });
+
+        it('lists a finished rollback by hand from runsSnapshot without settling its move', async () => {
+          await retried();
+          const ended = (await stored()).rolledBackBy!;
+          await store.transitionPlacementAction(ended, ['running'], { state: 'rolled_back' });
+          const before = await stored();
+          const writes = jest.spyOn(store, 'transitionPlacementAction');
+          const reads = jest.spyOn(port, 'readSlotMoves');
+
+          const [snapshot] = await one.runsSnapshot('seed-a');
+
+          expect(writes).not.toHaveBeenCalled();
+          expect(reads).not.toHaveBeenCalled();
+          expect(await stored()).toEqual(before);
+          expect(snapshot).toMatchObject({ actionId: 'action-1', rollback: 'done' });
+          expect(snapshot.state).not.toBe('rolling_back');
+
+          jest
+            .spyOn(one as unknown as { follow: () => Promise<undefined> }, 'follow')
+            .mockResolvedValue(undefined);
+          const [followed] = await one.followRuns('seed-a');
+
+          expect(writes).toHaveBeenCalled();
+          expect((await stored()).rolledBackBy).toBe(ended);
+          expect((await stored()).state).not.toBe(before.state);
+          expect(followed).toMatchObject({ state: snapshot.state, rollback: snapshot.rollback });
         });
 
         it('shows the newer retry when one is linked while the ended one is settled', async () => {

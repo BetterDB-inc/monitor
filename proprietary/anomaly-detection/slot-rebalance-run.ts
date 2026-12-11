@@ -125,6 +125,8 @@ export interface RebalanceRunActor {
 }
 
 export interface RebalanceRunView {
+  /** The placement action this run is; set on every run built from a stored action. */
+  actionId?: string;
   sourceShardId: string;
   sourceAddr: string;
   startedBy: RebalanceRunActor;

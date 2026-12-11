@@ -228,12 +228,13 @@ function instanceNotFoundResult(instanceId: string): {
 async function unavailableOrNotFoundResult(
   instanceId: string,
   feature: string,
+  requiresPro = true,
 ): Promise<ReturnType<typeof unavailableResult> | ReturnType<typeof instanceNotFoundResult>> {
   const { instances } = (await apiFetch('/mcp/instances')) as {
     instances: Array<{ id: string }>;
   };
   return instances.some((inst) => inst.id === instanceId)
-    ? unavailableResult(feature)
+    ? unavailableResult(feature, requiresPro)
     : instanceNotFoundResult(instanceId);
 }
 
@@ -946,6 +947,60 @@ server.tool(
 );
 
 server.tool(
+  'get_topology_divergence',
+  'Get the last round of cluster view sampling in detail. `observers` are the nodes asked in the round and `unanswered` those of them that gave no view; a round asks only a sample of the nodes, and a node that was not asked is not in the report at all. `divergences` has each open disagreement between the views, with the two `sides` of nodes (the smaller side first) and its `disagreements`: `kind` is `slot_owner`, `failure_flags`, `membership` or `config_epoch`, `subject` the nodes it is about, `slots` the slot ranges when it is about slots, `positions` each `value` seen with the `observers` that hold it, and how many `rounds` and `since` when (ms). `partialMembership` lists nodes that only part of the cluster knows about: `node`, who knows it (`knownBy`), who does not (`notKnownBy`, each with a `status`), `ownViewMissing`, its own `disagreements`, and when there is one the `command` an operator can run on the `runOn` nodes. Disagreements explained by such a finding are listed under it and not in `divergences`, so read both lists. `confirmed` and `eventId` tell whether an anomaly event is open; an unconfirmed entry is still being counted. `seen: false` marks a finding whose event is open but that the last round no longer found. Node lists are capped at 25 and other lists at 50 entries; `totals` has the full counts of `observers`, `unanswered`, `divergences` and `partialMembership`, and a list that was cut inside an entry has its full length in a `<name>Count` field beside it. `status` is `not_sampled` before the first round or on a cluster that is not sampled, and `insufficient_views` when fewer than two nodes answered. `ok` means only that the views that answered were compared, not that the whole cluster agrees. Read-only. Use with get_topology_disagreements (the per-shard summary) when a cluster looks split or a topology_divergence or partial_membership anomaly is open.',
+  {
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+  },
+  async ({ instanceId }) =>
+    withTelemetry('get_topology_divergence', async () => {
+      const id = resolveInstanceId(instanceId);
+      let data: unknown;
+      try {
+        data = await apiFetch(`/mcp/instance/${id}/anomalies/topology-divergence`);
+      } catch (err) {
+        if (err instanceof ApiHttpError && err.status === 404) {
+          return unavailableOrNotFoundResult(id, 'Anomaly detection');
+        }
+        throw err;
+      }
+      if (isLicenseError(data)) {
+        return { content: [{ type: 'text' as const, text: licenseErrorResult(data) }] };
+      }
+      return {
+        content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }],
+      };
+    }),
+);
+
+server.tool(
+  'get_rebalance_runs',
+  'Get the slot rebalances of the cluster an instance belongs to, newest first: the ones still running, the ones that ended in the last hour, and the ones whose rollback is open or ended in the last hour (so a move rolled back by hand long after it ended is listed too). Runs are stored as placement actions, so they are still listed after a monitor restart and from every monitor that shares the storage (with in-memory storage they are gone after a restart). Each run has `actionId`, the id of its placement action: pass it to `cancel_placement_action` (while it runs) or `rollback_placement_action` (once it ended), and find the full action with `list_placement_actions`. It also has the hot shard it moves slots off (`sourceShardId`, `sourceAddr`), its `state`, `startedAt` and `endedAt` (ms), who started it (`startedBy.userId`, null when no named person approved it; the email is not shared here and is always null) and its `jobs`, one per target shard in the order they are sent, each with slot `ranges` and `state` (planned, starting, running, succeeded, failed, cancelled, unknown), plus `jobName`, `phase` and `message` when known. `state` is running (any move planned, starting or running), rolling_back (its latest rollback is still open, started automatically or by an admin), succeeded, failed, cancelled or unknown; once a rollback ends, `state` follows how it ended. `rollback` is how the latest rollback stands: running, done, failed or blocked (absent when the run was never rolled back); for failed or blocked, `list_placement_actions` says why and whether `rollback_placement_action` can try again. `projectedRatio` is the load the hot shard was expected to have after the move, as a multiple of the cluster median; once measured, `outcome.actualRatio` is the load it really had, to compare with `outcome.projectedRatio`. `verdict` is how the move was judged once verified: pass, ineffective (it did not help as projected), inconclusive (with `outcomeUnavailable: true` and the reason in `verdictReason`: no_samples, node_unlisted or cluster_moved) or worse (no ratios; `rollbackRequested: true` once a rollback of it was requested). `outcomeUnavailable` is true when the load after the move could not be measured. The states are the ones the monitor last followed: this tool reads nothing from the cluster, advances no run, settles no rollback and writes nothing. An empty list does not prove that no slots were moved: moves started outside BetterDB (for example with valkey-cli) are not listed (use get_slot_migrations for what is moving now). Read-only: this tool does not start, cancel or roll back a run; approve_placement_action, cancel_placement_action and rollback_placement_action do. Use after a hot_shard anomaly to see whether someone already acted on it and whether it worked.',
+  {
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+  },
+  async ({ instanceId }) =>
+    withTelemetry('get_rebalance_runs', async () => {
+      const id = resolveInstanceId(instanceId);
+      let data: unknown;
+      try {
+        data = await apiFetch(`/mcp/instance/${id}/anomalies/slot-rebalance`);
+      } catch (err) {
+        if (err instanceof ApiHttpError && err.status === 404) {
+          return unavailableOrNotFoundResult(id, 'Anomaly detection');
+        }
+        throw err;
+      }
+      if (isLicenseError(data)) {
+        return { content: [{ type: 'text' as const, text: licenseErrorResult(data) }] };
+      }
+      return {
+        content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }],
+      };
+    }),
+);
+
+server.tool(
   'get_client_activity',
   'Get time-bucketed client activity from persisted snapshots. Shows connection counts, command distribution, and buffer usage over time. Use startTime/endTime to focus on a specific incident window.',
   {
@@ -1035,6 +1090,28 @@ server.tool(
       const id = resolveInstanceId(instanceId);
       const qs = buildQuery({ limit });
       const data = await apiFetch(`/mcp/instance/${id}/cluster/slowlog${qs}`);
+      return {
+        content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }],
+      };
+    }),
+);
+
+server.tool(
+  'get_slot_migrations',
+  'Get the slot migrations in progress on a cluster right now, asked of every primary. Returns `{ complete, migrations }`: one entry per slot for a legacy MIGRATING / IMPORTING move, or one per atomic migration job (Valkey 9+ and Redis 8.4+), each with `slot` (the first slot of a job, -1 when unknown), the source and target node ids and addresses, and `state` (`migrating` or `importing`). A job also has `jobName`, `slotRange` and `phase`; Valkey adds `lastUpdateAt` (ms) and `remainingReplBytes`, Redis adds `retries` and `lastError`. `complete` is false when some primaries could not be read or are flagged as failed, or the cluster could not be discovered: an empty `migrations` list then does NOT prove that nothing is moving. On Redis 8.4+, atomic tasks are seen only when the monitoring user may run CLUSTER MIGRATION. Finished and failed Valkey jobs are not listed; a Valkey job that failed, or a migration that is stuck, is raised as a slot_migration_stuck anomaly (see get_anomalies). Returns an error message if this instance is not running in cluster mode. Read-only. Use when a hot shard, a latency rise or error replies might be caused by slots being moved, or to check that a rebalance has finished moving.',
+  { instanceId: z.string().optional().describe('Optional instance ID override') },
+  async ({ instanceId }) =>
+    withTelemetry('get_slot_migrations', async () => {
+      const id = resolveInstanceId(instanceId);
+      let data: unknown;
+      try {
+        data = await apiFetch(`/mcp/instance/${id}/cluster/slot-migrations`);
+      } catch (err) {
+        if (err instanceof ApiHttpError && err.status === 404) {
+          return unavailableOrNotFoundResult(id, 'Slot migration listing', false);
+        }
+        throw err;
+      }
       return {
         content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }],
       };

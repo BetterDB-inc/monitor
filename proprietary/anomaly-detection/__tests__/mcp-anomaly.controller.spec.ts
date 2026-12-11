@@ -6,6 +6,7 @@ import { AgentTokenGuard } from '@app/common/guards/agent-token.guard';
 import { ConnectionRegistry } from '@app/connections/connection-registry.service';
 import { LicenseGuard } from '@proprietary/licenses';
 import { PlacementService } from '../../placement/placement.service';
+import { PlacementRunnerService } from '../../placement/placement-runner.service';
 
 describe('McpAnomalyController', () => {
   let controller: McpAnomalyController;
@@ -16,9 +17,11 @@ describe('McpAnomalyController', () => {
     getHotShards: jest.fn(),
     getTopologyDisagreements: jest.fn(),
     getReplicationDivergenceHistory: jest.fn(),
+    getTopologyDivergence: jest.fn(),
   };
   const registry = { get: jest.fn() };
   const placement = { withPlacementBlocker: jest.fn() };
+  const runner = { runsSnapshot: jest.fn(), followRuns: jest.fn() };
 
   beforeEach(async () => {
     jest.clearAllMocks();
@@ -30,6 +33,7 @@ describe('McpAnomalyController', () => {
         { provide: AnomalyService, useValue: svc },
         { provide: ConnectionRegistry, useValue: registry },
         { provide: PlacementService, useValue: placement },
+        { provide: PlacementRunnerService, useValue: runner },
       ],
     })
       .overrideGuard(AgentTokenGuard)
@@ -239,6 +243,105 @@ describe('McpAnomalyController', () => {
   it('topology disagreements is served under the instance anomalies path', () => {
     expect(Reflect.getMetadata('path', McpAnomalyController.prototype.getTopologyDisagreements)).toBe(
       'instance/:id/anomalies/topology-disagreements',
+    );
+  });
+
+  it('rebalance runs keep the user id, drop the email and keep the order', async () => {
+    const run = (sourceShardId: string, startedAt: number) => ({
+      sourceShardId,
+      startedAt,
+      state: 'running',
+      startedBy: { userId: 'u1', email: 'admin@example.com' },
+      jobs: [],
+    });
+    const runs = [run('b', 2000), run('a', 1000)];
+    runner.runsSnapshot.mockResolvedValue(runs);
+
+    await expect(controller.getRebalanceRuns('inst1')).resolves.toEqual(
+      runs.map((entry) => ({ ...entry, startedBy: { userId: 'u1', email: null } })),
+    );
+    expect(runner.runsSnapshot).toHaveBeenCalledWith('inst1');
+    expect(runner.followRuns).not.toHaveBeenCalled();
+    expect(runs[0].startedBy.email).toBe('admin@example.com');
+  });
+
+  it('rebalance runs with no named person who started them come back unchanged', async () => {
+    const runs = [{ sourceShardId: 'a', startedBy: { userId: null, email: null } }];
+    runner.runsSnapshot.mockResolvedValue(runs);
+
+    await expect(controller.getRebalanceRuns('inst1')).resolves.toEqual(runs);
+  });
+
+  it('rebalance runs return 404 for an unregistered instance', async () => {
+    registry.get.mockImplementationOnce(() => {
+      throw new NotFoundException('nope');
+    });
+
+    await expect(controller.getRebalanceRuns('ghost')).rejects.toMatchObject({ status: 404 });
+    expect(runner.runsSnapshot).not.toHaveBeenCalled();
+  });
+
+  it('topology divergence caps the node and entry lists and reports the totals', () => {
+    const nodes = Array.from({ length: 30 }, (_, i) => ({ nodeId: `n${i}`, address: '', role: 'primary' }));
+    const divergence = { eventId: null, confirmed: false, since: 1, sides: [{ nodes }], disagreements: [] };
+    svc.getTopologyDivergence.mockReturnValue({
+      status: 'ok',
+      sampledAt: 1000,
+      observers: nodes,
+      unanswered: [],
+      divergences: Array.from({ length: 60 }, () => divergence),
+      partialMembership: [],
+    });
+
+    const report = controller.getTopologyDivergence('inst1');
+
+    expect(report.observers).toHaveLength(25);
+    expect(report.divergences).toHaveLength(50);
+    expect(report.divergences[0].sides[0].nodes).toHaveLength(25);
+    expect(report.divergences[0].sides[0].nodesCount).toBe(30);
+    expect(report.totals).toEqual({ observers: 30, unanswered: 0, divergences: 60, partialMembership: 0 });
+    expect(svc.getTopologyDivergence).toHaveBeenCalledWith('inst1');
+  });
+
+  it('topology divergence passes not_sampled through', () => {
+    const empty = {
+      status: 'not_sampled',
+      sampledAt: null,
+      observers: [],
+      unanswered: [],
+      divergences: [],
+      partialMembership: [],
+    };
+    svc.getTopologyDivergence.mockReturnValue(empty);
+
+    expect(controller.getTopologyDivergence('inst1')).toEqual({
+      ...empty,
+      totals: { observers: 0, unanswered: 0, divergences: 0, partialMembership: 0 },
+    });
+  });
+
+  it('topology divergence returns 404 for an unregistered instance', () => {
+    registry.get.mockImplementationOnce(() => {
+      throw new NotFoundException('nope');
+    });
+
+    let caught: unknown;
+    try {
+      controller.getTopologyDivergence('ghost');
+    } catch (error) {
+      caught = error;
+    }
+
+    expect((caught as HttpException).getStatus()).toBe(404);
+    expect(svc.getTopologyDivergence).not.toHaveBeenCalled();
+  });
+
+  it('serves rebalance runs and topology divergence under the instance anomalies path', () => {
+    expect(Reflect.getMetadata('path', McpAnomalyController.prototype.getRebalanceRuns)).toBe(
+      'instance/:id/anomalies/slot-rebalance',
+    );
+    expect(Reflect.getMetadata('path', McpAnomalyController.prototype.getTopologyDivergence)).toBe(
+      'instance/:id/anomalies/topology-divergence',
     );
   });
 });
