@@ -52,6 +52,7 @@ describe('AnomalyService: cluster-wide spike collapse', () => {
   let dispatch: jest.Mock;
   let dispatchScoped: jest.Mock;
   let saveAnomalyEvent: jest.Mock;
+  let stored: MemoryAdapter;
   let env: Record<string, string>;
   let ids: string[];
 
@@ -92,7 +93,11 @@ describe('AnomalyService: cluster-wide spike collapse', () => {
       isRegisteredClient: jest.fn().mockReturnValue(true),
       findIdObservingNode: jest.fn().mockReturnValue(null),
     };
-    saveAnomalyEvent = jest.fn().mockResolvedValue(undefined);
+    stored = new MemoryAdapter();
+    await stored.initialize();
+    saveAnomalyEvent = jest.fn((event: StoredAnomalyEvent, connectionId: string) =>
+      stored.saveAnomalyEvent(event, connectionId),
+    );
     dispatch = jest.fn().mockResolvedValue(undefined);
     dispatchScoped = jest.fn().mockResolvedValue(undefined);
     const module = await Test.createTestingModule({
@@ -361,6 +366,34 @@ describe('AnomalyService: cluster-wide spike collapse', () => {
         AnomalySeverity.CRITICAL,
         AnomalySeverity.WARNING,
       ]);
+    });
+
+    it('a node joining the outage after the window grows the stored alert', async () => {
+      await build(THREE);
+      await pollAll(THREE);
+      setState(['n1'], 'fail');
+      await pollAll(THREE);
+      await jest.advanceTimersByTimeAsync(10_000);
+      await settle();
+      const [leader] = alerts();
+
+      for (const [joiner, affected] of [['n2', 2], ['n0', 3]] as const) {
+        await jest.advanceTimersByTimeAsync(60_000);
+        setState([joiner], 'fail');
+        await pollAll(THREE);
+        await settle();
+
+        const [row] = (await stored.getAnomalyEvents({ connectionId: 'n1' })).filter((r) => r.id === leader.id);
+        expect(row).toEqual(
+          expect.objectContaining({
+            clusterWide: true,
+            affectedConnections: affected,
+            scopeConnections: 3,
+            message: `Cluster state is fail on ${affected} of 3 nodes — slots may be uncovered. Example: ${FAIL_MESSAGE}`,
+          }),
+        );
+      }
+      expect(alerts()).toHaveLength(1);
     });
 
     it('a single node flipping to fail still pages', async () => {
