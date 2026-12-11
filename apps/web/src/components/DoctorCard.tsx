@@ -5,6 +5,7 @@ export interface DoctorCardProps {
   title: string;
   report: string | undefined;
   isLoading: boolean;
+  error?: Error | null;
 }
 
 const WARNING_PATTERN = /(High fragmentation|latency spikes?|too slow|advices? for you|blocked|blocking|WARNING|ERROR)/gi;
@@ -55,7 +56,7 @@ function highlightText(text: string): ReactNode[] {
   return parts;
 }
 
-export function DoctorCard({ title, report, isLoading }: DoctorCardProps) {
+export function DoctorCard({ title, report, isLoading, error }: DoctorCardProps) {
   if (isLoading) {
     return (
       <div className="rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 p-4 animate-pulse">
@@ -67,6 +68,19 @@ export function DoctorCard({ title, report, isLoading }: DoctorCardProps) {
           <div className="h-4 bg-gray-300 dark:bg-gray-600 rounded w-3/4"></div>
           <div className="h-4 bg-gray-300 dark:bg-gray-600 rounded w-1/2"></div>
         </div>
+      </div>
+    );
+  }
+
+  // A failed request has no report either: say so instead of "No issues detected".
+  if (error) {
+    return (
+      <div className="rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 p-4">
+        <div className="flex items-center gap-2 text-gray-700 dark:text-gray-300">
+          <AlertTriangle className="h-5 w-5" />
+          <span className="font-medium">{title}</span>
+        </div>
+        <p className="mt-1 text-sm text-gray-600 dark:text-gray-400">Couldn't get a report: {error.message}</p>
       </div>
     );
   }
