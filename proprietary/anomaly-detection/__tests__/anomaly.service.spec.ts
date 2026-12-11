@@ -16081,6 +16081,64 @@ describe('AnomalyService', () => {
         sent.forEach((event) => expect(event.message).toMatch(/^Raft has no reachable leader on 3 of 3 nodes/));
       });
 
+      it('a re-pin after the grouped leader is dismissed pages, and so does the next loss', async () => {
+        await loseQuorum(NODES);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        await service.resolveAnomaly(leader.id);
+
+        now += 1_000;
+        await pollAll();
+        await afterWindow();
+        expect(webhooks(AnomalySeverity.CRITICAL)).toHaveLength(2);
+        expect(webhooks(AnomalySeverity.CRITICAL)[1].connectionId).toBe(leader.connectionId);
+
+        await recover(NODES);
+        await pollAll();
+        await loseQuorum(NODES);
+
+        const sent = webhooks(AnomalySeverity.CRITICAL);
+        expect(sent).toHaveLength(3);
+        expect(sent[2].message).toMatch(/^Raft has no reachable leader on 3 of 3 nodes/);
+      });
+
+      it('a re-pin after a single-node outage is dismissed pages', async () => {
+        await loseQuorum(['r1']);
+        const [first] = webhooks(AnomalySeverity.CRITICAL);
+        await service.resolveAnomaly(first.id);
+
+        now += 1_000;
+        await pollAll();
+        await afterWindow();
+
+        const sent = webhooks(AnomalySeverity.CRITICAL);
+        expect(sent).toHaveLength(2);
+        expect(sent[1].connectionId).toBe('r1');
+        expect(sent[1].id).not.toBe(first.id);
+      });
+
+      it('after a restart, members not yet polled still hold the leader', async () => {
+        await loseQuorum(NODES);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        const others = NODES.filter((id) => id !== leader.connectionId);
+        const internals = service as unknown as {
+          lastPolledAt: Map<string, number>;
+          raftMode: Map<string, boolean>;
+          pollingStartedAt?: number;
+        };
+        internals.lastPolledAt.clear();
+        internals.raftMode.clear();
+        internals.pollingStartedAt = undefined;
+
+        now += 5_000;
+        setRole([leader.connectionId!], 'leader');
+        await pollAll([leader.connectionId!]);
+        expect(isResolved(leader.id)).toBe(false);
+
+        await pollAll(others);
+        await recover(others);
+        expect(isResolved(leader.id)).toBe(true);
+      });
+
       it('churn from three nodes sends one WARNING', async () => {
         for (let election = 0; election < 3; election++) {
           now += 1_000;

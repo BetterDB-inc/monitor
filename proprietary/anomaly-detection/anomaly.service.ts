@@ -1319,6 +1319,7 @@ export class AnomalyService
   private readonly latchHolders = new Map<string, string>();
   private readonly anomalySaveHooks = new WeakMap<AnomalyEvent, (stored: StoredAnomalyEvent) => void>();
   private readonly lastPolledAt = new Map<string, number>();
+  private pollingStartedAt?: number;
   private readonly spikeContexts = new WeakMap<AnomalyEvent, ConnectionContext>();
   private readonly spikeSaves = new WeakMap<AnomalyEvent, Promise<void>>();
   private readonly pendingSpikeSaves = new Set<Promise<void>>();
@@ -2134,6 +2135,7 @@ export class AnomalyService
       const sentinelMode = isSentinelMode(info);
       const timestamp = Date.now();
       this.lastPolledAt.set(ctx.connectionId, timestamp);
+      this.pollingStartedAt ??= timestamp;
       const clusterKeyUnknown = !this.connectionClusterKeys.has(ctx.connectionId);
       if (info['cluster_enabled'] === '1') {
         this.clusterNodeViews.rememberOwnRole(ctx.connectionId, nodeRoleOfInfo(info['role']), timestamp);
@@ -6557,7 +6559,11 @@ export class AnomalyService
 
   private async resolveRaftLeader(leaderId: string, memberConnectionId: string): Promise<void> {
     const leader = (await this.openRaftEpisode(leaderId)).find((e) => e.id === leaderId);
-    const connectionId = leader?.connectionId;
+    if (!leader) {
+      this.fleetSpikes.endOutageLedBy(leaderId);
+      return;
+    }
+    const connectionId = leader.connectionId;
     if (!connectionId || connectionId === memberConnectionId) return;
     if (this.isLiveRaftNode(connectionId) && this.raftLeaderlessSince.has(connectionId)) return;
     await this.resolveRaftOutages(connectionId, false);
@@ -6601,11 +6607,11 @@ export class AnomalyService
   }
 
   private isLiveRaftNode(connectionId: string): boolean {
-    return (
-      Boolean(this.connectionRegistry.getConfig(connectionId)) &&
-      (this.lastPolledAt.get(connectionId) ?? 0) >= Date.now() - 3 * this.getIntervalMs() &&
-      this.raftMode.get(connectionId) === true
-    );
+    if (!this.connectionRegistry.getConfig(connectionId)) return false;
+    const since = Date.now() - 3 * this.getIntervalMs();
+    const polledAt = this.lastPolledAt.get(connectionId);
+    if (polledAt === undefined) return (this.pollingStartedAt ?? Date.now()) >= since;
+    return polledAt >= since && this.raftMode.get(connectionId) === true;
   }
 
   private async settleRaftFlappingEvents(connectionId: string): Promise<void> {
@@ -16377,7 +16383,10 @@ export class AnomalyService
 
   async resolveAnomaly(anomalyId: string): Promise<boolean> {
     const resolved = (await this.resolveAnomalyOutcome(anomalyId, undefined, false)) === 'resolved';
-    if (resolved) this.untrackTopologyEvent(anomalyId);
+    if (resolved) {
+      this.untrackTopologyEvent(anomalyId);
+      this.fleetSpikes.endOutageLedBy(anomalyId);
+    }
     return resolved;
   }
 
@@ -16499,6 +16508,7 @@ export class AnomalyService
         this.incidentsDirty = true;
         anomaly.resolvedAt ??= resolvedAt;
         this.untrackTopologyEvent(anomaly.id);
+        this.fleetSpikes.endOutageLedBy(anomaly.id);
         continue;
       }
       let persisted = false;
@@ -16512,6 +16522,7 @@ export class AnomalyService
         this.incidentsDirty = true;
         anomaly.resolvedAt ??= resolvedAt;
         this.untrackTopologyEvent(anomaly.id);
+        this.fleetSpikes.endOutageLedBy(anomaly.id);
       } else {
         allResolved = false;
       }

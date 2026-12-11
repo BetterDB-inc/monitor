@@ -569,6 +569,24 @@ describe('FleetSpikeCollapser', () => {
       expect(emitted.map((e) => e.notify)).toEqual([true]);
     });
 
+    it('endOutageLedBy ends only the hold that leader opened', () => {
+      const c = make(WINDOW, outages());
+      c.offer(noLeader('c0'));
+      jest.advanceTimersByTime(WINDOW);
+      const leader = emitted[0].anomaly;
+      c.endOutageLedBy('another-leader');
+      emitted = [];
+      c.offer(noLeader('c1'));
+      expect(emitted.map((e) => e.notify)).toEqual([false]);
+
+      c.endOutageLedBy(leader.id);
+      emitted = [];
+      c.offer(noLeader('c2'));
+      expect(emitted).toHaveLength(0);
+      jest.advanceTimersByTime(WINDOW);
+      expect(emitted.map((e) => e.notify)).toEqual([true]);
+    });
+
     it('maxHoldMs ends a forgotten hold', () => {
       const c = make(WINDOW, outages());
       c.offer(fail('c0'));

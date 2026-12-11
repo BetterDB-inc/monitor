@@ -128,6 +128,12 @@ export class FleetSpikeCollapser {
     this.endOutageIn(this.deps.scopeOf(connectionId), metricType, policy);
   }
 
+  endOutageLedBy(leaderId: string): void {
+    for (const [key, hold] of [...this.holds]) {
+      if (hold.outage && hold.leaderId === leaderId) this.holds.delete(key);
+    }
+  }
+
   flush(): void {
     this.closed = true;
     for (const [key, episode] of [...this.episodes]) {
