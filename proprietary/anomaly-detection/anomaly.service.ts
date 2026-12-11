@@ -11998,6 +11998,7 @@ export class AnomalyService
     }
     try {
       await this.persistAnomaly(entry.anomaly, entry.ctx);
+      if (entry.anomaly.resolved) this.fleetSpikes.endOutageLedBy(entry.id);
       return true;
     } catch (err) {
       this.logger.debug(

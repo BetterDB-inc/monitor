@@ -451,6 +451,45 @@ describe('AnomalyService: cluster-wide spike collapse', () => {
       expect(alerts().map((alert) => alert.connectionId)).toEqual(['n1', 'n0']);
     });
 
+    it('a dismissal carried by a retried rewrite lets the next outage page', async () => {
+      await build(THREE);
+      await pollAll(THREE);
+      setState(['n1'], 'fail');
+      await pollAll(THREE);
+      await jest.advanceTimersByTimeAsync(10_000);
+      await settle();
+      const [leader] = alerts();
+      let failed = false;
+      saveAnomalyEvent.mockImplementation((event: StoredAnomalyEvent, connectionId: string) => {
+        if (event.id === leader.id && !failed) {
+          failed = true;
+          return Promise.reject(new Error('storage down'));
+        }
+        return stored.saveAnomalyEvent(event, connectionId);
+      });
+      await jest.advanceTimersByTimeAsync(1_000);
+      await pollAll(THREE);
+      setState(['n2'], 'fail');
+      await pollAll(THREE);
+      await settle();
+      expect(failed).toBe(true);
+      const storage = (service as any).storage;
+      storage.resolveAnomaly.mockRejectedValueOnce(new Error('storage down'));
+      expect(await service.resolveAnomaly(leader.id)).toBe(false);
+      await (service as any).outboxTick();
+      const [row] = (await stored.getAnomalyEvents({ connectionId: 'n1' })).filter((r) => r.id === leader.id);
+      expect(row.resolved).toBe(true);
+
+      await jest.advanceTimersByTimeAsync(1_000);
+      await pollAll(THREE);
+      setState(['n0'], 'fail');
+      await pollAll(THREE);
+      await jest.advanceTimersByTimeAsync(10_000);
+      await settle();
+
+      expect(alerts().map((alert) => alert.connectionId)).toEqual(['n1', 'n0']);
+    });
+
     it('a connection without its own node id is counted by its saved membership', async () => {
       await build(THREE);
       const registry = (service as any).connectionRegistry;
