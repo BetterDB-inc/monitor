@@ -9881,10 +9881,16 @@ describe('AnomalyService', () => {
       });
 
       it('still raises the cluster state anomaly on every connection', async () => {
-        await pollCluster(CLUSTER_A);
-        setState(CLUSTER_A, 'fail');
+        jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+        try {
+          await pollCluster(CLUSTER_A);
+          setState(CLUSTER_A, 'fail');
 
-        await pollCluster(CLUSTER_A);
+          await pollCluster(CLUSTER_A);
+          await jest.advanceTimersByTimeAsync(10_000);
+        } finally {
+          jest.useRealTimers();
+        }
 
         const raisedOn = storage.saveAnomalyEvent.mock.calls
           .map(([event]) => event)

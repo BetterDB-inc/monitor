@@ -63,6 +63,7 @@ describe('AnomalyService: who receives the webhook for a cluster-wide alert', ()
   let clusterState: Record<string, string>;
   let unreadable: Set<string>;
   let now: number;
+  let env: Record<string, string>;
 
   const autoMember = (nodeId: string) => ({
     membership: { seedId: SEED, nodeId, origin: 'auto', source: 'cluster' },
@@ -151,7 +152,7 @@ describe('AnomalyService: who receives the webhook for a cluster-wide alert', ()
         { provide: 'STORAGE_CLIENT', useValue: storage },
         {
           provide: ConfigService,
-          useValue: { get: jest.fn((_key: string, fallback?: unknown) => fallback) },
+          useValue: { get: jest.fn((key: string, fallback?: unknown) => env[key] ?? fallback) },
         },
         { provide: PrometheusService, useValue: anyMethod() },
         {
@@ -215,6 +216,7 @@ describe('AnomalyService: who receives the webhook for a cluster-wide alert', ()
 
   beforeEach(() => {
     now = 1_700_000_000_000;
+    env = {};
     jest.spyOn(Date, 'now').mockImplementation(() => now);
     topology = HEALTHY;
     clusterState = {};
@@ -267,6 +269,7 @@ describe('AnomalyService: who receives the webhook for a cluster-wide alert', ()
   });
 
   it('passes no audience for an alert each connection raises for itself, the reader included', async () => {
+    env.ANOMALY_OUTAGE_GROUP_WINDOW_MS = '0';
     await build(threeFromASeed());
     await pollAll();
     clusterState = { 'conn-a': 'fail', 'conn-b': 'fail' };

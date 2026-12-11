@@ -506,6 +506,21 @@ describe('FleetSpikeCollapser', () => {
       expect(emitted).toHaveLength(0);
     });
 
+    it('a new outage ends the recovery hold', () => {
+      const c = make(WINDOW, outages());
+      c.offer(ok('c0'));
+      c.offer(ok('c1'));
+      jest.advanceTimersByTime(WINDOW);
+      c.offer(fail('c0'));
+      jest.advanceTimersByTime(WINDOW);
+      emitted = [];
+      const recovered = ok('c0');
+      c.offer(recovered);
+      expect(emitted).toHaveLength(0);
+      jest.advanceTimersByTime(WINDOW);
+      expect(emitted).toEqual([expect.objectContaining({ anomaly: recovered, notify: true })]);
+    });
+
     it('a recovery inside the window opens no outage hold', () => {
       const c = make(WINDOW, outages());
       c.offer(fail('c0'));

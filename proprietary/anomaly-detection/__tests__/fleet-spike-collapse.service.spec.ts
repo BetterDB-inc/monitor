@@ -58,10 +58,16 @@ describe('AnomalyService: cluster-wide spike collapse', () => {
   const ctx = (connectionId: string) =>
     ({ connectionId, connectionName: connectionId, host: '10.0.0.1', port: 6379 }) as unknown as ConnectionContext;
 
-  async function build(connectionIds: string[], clustered = true): Promise<void> {
+  async function build(
+    connectionIds: string[],
+    clustered = true,
+    seedOf: (id: string) => string = () => SEED,
+  ): Promise<void> {
     ids = connectionIds;
     const membership = (id: string) =>
-      clustered && id !== SEED ? { membership: { seedId: SEED, nodeId: id, origin: 'auto', source: 'cluster' } } : {};
+      clustered && id !== seedOf(id)
+        ? { membership: { seedId: seedOf(id), nodeId: id, origin: 'auto', source: 'cluster' } }
+        : {};
     const registry = {
       list: jest.fn(() => ids.map((id) => ({ id, host: '10.0.0.1', port: 6379 }))),
       get: jest.fn(),
@@ -71,7 +77,9 @@ describe('AnomalyService: cluster-wide spike collapse', () => {
       getDefaultId: jest.fn().mockReturnValue(null),
       isAutoRegistered: jest.fn().mockReturnValue(false),
       listMembers: jest.fn((id: string) =>
-        clustered && id === SEED ? ids.filter((other) => other !== SEED).map((other) => ({ id: other })) : [],
+        clustered && id === seedOf(id)
+          ? ids.filter((other) => other !== id && seedOf(other) === id).map((other) => ({ id: other }))
+          : [],
       ),
       sentinelDataNodeCredentials: jest.fn().mockReturnValue(null),
       findIdByHostPort: jest.fn().mockReturnValue(null),
@@ -264,6 +272,140 @@ describe('AnomalyService: cluster-wide spike collapse', () => {
     await settle();
     expect(dispatch).toHaveBeenCalledTimes(1);
     expect(dispatch.mock.calls[0][0].message).toContain('on 3 of 4 nodes');
+  });
+
+  describe('cluster state outages', () => {
+    const THREE = ['n0', 'n1', 'n2'];
+    const FAIL_MESSAGE = 'CRITICAL: Cluster state changed from ok to fail — slots may be uncovered';
+    let states: Record<string, string>;
+    let contexts: Map<string, ConnectionContext>;
+
+    const clusterCtx = (connectionId: string): ConnectionContext => {
+      const known = contexts.get(connectionId);
+      if (known) return known;
+      const client = {
+        getInfoParsed: jest.fn(async () => ({
+          server: { redis_version: '8.0.0' },
+          replication: { role: 'master' },
+          clients: { connected_clients: '10', blocked_clients: '0' },
+          memory: { used_memory: '1000000' },
+          stats: { instantaneous_ops_per_sec: '100', cluster_enabled: '1' },
+        })),
+        getClusterInfo: jest.fn(async () => ({ cluster_state: states[connectionId] ?? 'ok' })),
+        getClusterNodes: jest.fn().mockResolvedValue([]),
+        getAclList: jest.fn().mockResolvedValue([]),
+      };
+      const created = { ...ctx(connectionId), client } as unknown as ConnectionContext;
+      contexts.set(connectionId, created);
+      return created;
+    };
+    const pollAll = async (connectionIds: string[]) => {
+      for (const id of connectionIds) await (service as any).pollConnection(clusterCtx(id));
+      await settle();
+    };
+    const setState = (connectionIds: string[], state: string) =>
+      connectionIds.forEach((id) => (states[id] = state));
+    const alerts = (): StoredAnomalyEvent[] =>
+      dispatch.mock.calls.map(([alert]) => alert).filter((alert) => alert.metricType === MetricType.CLUSTER_STATE);
+
+    beforeEach(() => {
+      states = {};
+      contexts = new Map();
+    });
+
+    it('three nodes flipping to fail send one webhook and one recovery webhook', async () => {
+      await build(THREE);
+      await pollAll(THREE);
+      setState(THREE, 'fail');
+      await pollAll(THREE);
+      await jest.advanceTimersByTimeAsync(10_000);
+      await settle();
+      setState(THREE, 'ok');
+      await pollAll(THREE);
+      await jest.advanceTimersByTimeAsync(10_000);
+      await settle();
+
+      expect(alerts()).toHaveLength(2);
+      const [outage, recovery] = alerts();
+      expect(outage).toEqual(
+        expect.objectContaining({
+          severity: AnomalySeverity.CRITICAL,
+          clusterWide: true,
+          affectedConnections: 3,
+          scopeConnections: 3,
+          message: `Cluster state is fail on 3 of 3 nodes — slots may be uncovered. Example: ${FAIL_MESSAGE}`,
+        }),
+      );
+      expect(recovery.severity).toBe(AnomalySeverity.WARNING);
+      expect(recovery.clusterWide).toBe(true);
+      expect(recovery.message).toMatch(/^Cluster state recovered to ok on 3 of 3 nodes\. Example: /);
+    });
+
+    it('a second outage soon after a recovery sends its own recovery webhook', async () => {
+      await build(THREE);
+      await pollAll(THREE);
+      for (let round = 0; round < 2; round++) {
+        setState(THREE, 'fail');
+        await pollAll(THREE);
+        await jest.advanceTimersByTimeAsync(10_000);
+        await settle();
+        setState(THREE, 'ok');
+        await pollAll(THREE);
+        await jest.advanceTimersByTimeAsync(10_000);
+        await settle();
+      }
+
+      expect(alerts().map((alert) => alert.severity)).toEqual([
+        AnomalySeverity.CRITICAL,
+        AnomalySeverity.WARNING,
+        AnomalySeverity.CRITICAL,
+        AnomalySeverity.WARNING,
+      ]);
+    });
+
+    it('a single node flipping to fail still pages', async () => {
+      await build(THREE);
+      await pollAll(THREE);
+      setState(['n1'], 'fail');
+      await pollAll(THREE);
+      expect(alerts()).toHaveLength(0);
+
+      await jest.advanceTimersByTimeAsync(10_000);
+      await settle();
+
+      expect(alerts()).toHaveLength(1);
+      expect(alerts()[0]).toEqual(
+        expect.objectContaining({ severity: AnomalySeverity.CRITICAL, connectionId: 'n1', message: FAIL_MESSAGE }),
+      );
+      expect(alerts()[0].clusterWide).toBeUndefined();
+    });
+
+    it('two clusters never group', async () => {
+      const both = ['a0', 'a1', 'a2', 'b0', 'b1', 'b2'];
+      await build(both, true, (id) => `${id[0]}0`);
+      await pollAll(both);
+      setState(['a1', 'b1'], 'fail');
+      await pollAll(both);
+      await jest.advanceTimersByTimeAsync(10_000);
+      await settle();
+
+      expect(alerts().map((alert) => [alert.connectionId, alert.severity, alert.clusterWide])).toEqual([
+        ['a1', AnomalySeverity.CRITICAL, undefined],
+        ['b1', AnomalySeverity.CRITICAL, undefined],
+      ]);
+    });
+
+    it('ANOMALY_OUTAGE_GROUP_WINDOW_MS=0 dispatches each flip at once', async () => {
+      env.ANOMALY_OUTAGE_GROUP_WINDOW_MS = '0';
+      await build(THREE);
+      await pollAll(THREE);
+      setState(THREE, 'fail');
+      await pollAll(THREE);
+
+      expect(alerts().map((alert) => [alert.connectionId, alert.message])).toEqual(
+        THREE.map((id) => [id, FAIL_MESSAGE]),
+      );
+    });
   });
 });
 

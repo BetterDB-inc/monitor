@@ -55,7 +55,7 @@ import { ClientListCache } from '@app/common/services/client-list-cache';
 import { rearmLevel } from './rearm-level';
 import { ConnectionRegistry } from '@app/connections/connection-registry.service';
 import { MetricBuffer } from './metric-buffer';
-import { FleetSpikeCollapser } from './fleet-spike-collapser';
+import { FleetOutagePolicy, FleetSpikeCollapser } from './fleet-spike-collapser';
 import { SpikeDetector } from './spike-detector';
 import { Correlator } from './correlator';
 import {
@@ -1512,16 +1512,21 @@ export class AnomalyService
         minFraction: this.numberEnv('ANOMALY_FLEET_MIN_FRACTION', 0.5),
         minNodes: this.numberEnv('ANOMALY_FLEET_MIN_NODES', 3),
         holdMs: this.numberEnv('ANOMALY_FLEET_HOLD_MS', 300_000),
+        outages: this.outagePolicies(),
       },
       {
         now: () => Date.now(),
         scopeOf: (connectionId) => this.correlationScopeOf(connectionId),
-        registeredInScope: (scope) => this.connectionsInScope(scope).length,
+        registeredInScope: (scope) => this.nodesAmong(this.connectionsInScope(scope)),
         polledInScope: (scope, since) =>
-          this.connectionsInScope(scope).filter((id) => (this.lastPolledAt.get(id) ?? 0) >= since).length,
+          this.nodesAmong(
+            this.connectionsInScope(scope).filter((id) => (this.lastPolledAt.get(id) ?? 0) >= since),
+          ),
         pollIntervalMs: () => this.getIntervalMs(),
         floorOf: (metric) => this.resolveSpikeConfig(metric).minAbsoluteChange ?? 0,
         emit: (anomaly, notify, audience) => this.emitSpikeAnomaly(anomaly, notify, audience),
+        nodeKeyOf: (connectionId) => this.nodeKeyOf(connectionId),
+        update: (leader) => this.updateFleetLeader(leader),
       },
     );
 
@@ -1578,6 +1583,33 @@ export class AnomalyService
     }
     const n = typeof raw === 'number' ? raw : Number(raw);
     return Number.isFinite(n) ? n : fallback;
+  }
+
+  private outagePolicies(): Partial<Record<MetricType, FleetOutagePolicy>> {
+    const grouping = {
+      windowMs: this.numberEnv('ANOMALY_OUTAGE_GROUP_WINDOW_MS', 10_000),
+      minNodes: this.numberEnv('ANOMALY_OUTAGE_GROUP_MIN_NODES', 2),
+      maxHoldMs: this.numberEnv('ANOMALY_OUTAGE_GROUP_MAX_HOLD_MS', 86_400_000),
+    };
+    return {
+      [MetricType.CLUSTER_STATE]: {
+        ...grouping,
+        outageType: AnomalyType.DROP,
+        recoveryType: AnomalyType.SPIKE,
+        describe: (anomalyType, affected, inScope) =>
+          anomalyType === AnomalyType.DROP
+            ? `Cluster state is fail on ${affected} of ${inScope} nodes — slots may be uncovered`
+            : `Cluster state recovered to ok on ${affected} of ${inScope} nodes`,
+      },
+      [MetricType.RAFT_HEALTH]: {
+        ...grouping,
+        outageType: AnomalyType.DROP,
+        describe: (anomalyType, affected, inScope) =>
+          anomalyType === AnomalyType.DROP
+            ? `Raft has no reachable leader on ${affected} of ${inScope} nodes`
+            : `Raft leadership is flapping on ${affected} of ${inScope} nodes`,
+      },
+    };
   }
 
   protected getIntervalMs(): number {
@@ -2591,7 +2623,7 @@ export class AnomalyService
                 this.logger.warn(
                   `Anomaly detected for ${ctx.connectionName}: ${clusterEvent.message}`,
                 );
-                await this.addAnomaly(clusterEvent, ctx);
+                await this.addSpikeAnomaly(clusterEvent, ctx);
 
                 this.reportClusterStateChange(ctx, lastState, clusterState, clusterInfo);
                 this.clusterStateChangedAt.set(ctx.connectionId, Date.now());
@@ -11477,6 +11509,20 @@ export class AnomalyService
     this.spikeSaves.set(anomaly, save);
     this.pendingSpikeSaves.add(save);
     void save.finally(() => this.pendingSpikeSaves.delete(save));
+  }
+
+  private nodeKeyOf(connectionId: string): string {
+    return this.connectionRegistry.getObservedNodeId(connectionId) ?? connectionId;
+  }
+
+  private updateFleetLeader(leader: AnomalyEvent): void {
+    this.persistAnomaly(leader, this.spikeContexts.get(leader)).catch((err) => {
+      this.logger.error(`Failed to update fleet alert ${leader.id}`, err);
+    });
+  }
+
+  private nodesAmong(connectionIds: string[]): number {
+    return new Set(connectionIds.map((id) => this.nodeKeyOf(id))).size;
   }
 
   private connectionsInScope(scope: string): string[] {

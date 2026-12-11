@@ -78,6 +78,9 @@ export class FleetSpikeCollapser {
     if (grouping.policy && anomaly.anomalyType === grouping.policy.recoveryType) {
       this.endOutageIn(scope, anomaly.metricType, grouping.policy);
     }
+    if (grouping.policy?.recoveryType && anomaly.anomalyType === grouping.policy.outageType) {
+      this.holds.delete(this.keyOf(scope, anomaly.metricType, grouping.policy.recoveryType));
+    }
     if (
       this.closed ||
       grouping.windowMs <= 0 ||
