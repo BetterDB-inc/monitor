@@ -11627,12 +11627,17 @@ export class AnomalyService
   }
 
   private nodeKeyOf(connectionId: string): string {
-    return this.connectionRegistry.getObservedNodeId(connectionId) ?? connectionId;
+    return (
+      this.connectionRegistry.getObservedNodeId(connectionId) ??
+      this.connectionRegistry.getConfig(connectionId)?.membership?.nodeId ??
+      connectionId
+    );
   }
 
   private updateFleetLeader(leader: AnomalyEvent): void {
     this.persistAnomaly(leader, this.spikeContexts.get(leader)).catch((err) => {
       this.logger.error(`Failed to update fleet alert ${leader.id}`, err);
+      this.persistenceOutbox.enqueueRewrite(leader, Date.now());
     });
   }
 
@@ -11969,7 +11974,9 @@ export class AnomalyService
 
   private async retryPersistence(entry: OutboxEntry): Promise<boolean> {
     if (entry.kind === 'resolve') {
-      if ((await this.resolveAnomalyOutcome(entry.id)) !== 'retry') {
+      const outcome = await this.resolveAnomalyOutcome(entry.id);
+      if (outcome === 'resolved') this.fleetSpikes.endOutageLedBy(entry.id);
+      if (outcome !== 'retry') {
         this.persistenceOutbox.settle(entry.id);
         return true;
       }

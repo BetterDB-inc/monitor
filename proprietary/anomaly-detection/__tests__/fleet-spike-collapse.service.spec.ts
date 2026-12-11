@@ -397,6 +397,79 @@ describe('AnomalyService: cluster-wide spike collapse', () => {
       expect(alerts()).toHaveLength(1);
     });
 
+    it('a failed rewrite of the grown alert is retried without paging again', async () => {
+      await build(THREE);
+      await pollAll(THREE);
+      setState(['n1'], 'fail');
+      await pollAll(THREE);
+      await jest.advanceTimersByTimeAsync(10_000);
+      await settle();
+      const [leader] = alerts();
+      let failed = false;
+      saveAnomalyEvent.mockImplementation((event: StoredAnomalyEvent, connectionId: string) => {
+        if (event.id === leader.id && !failed) {
+          failed = true;
+          return Promise.reject(new Error('storage down'));
+        }
+        return stored.saveAnomalyEvent(event, connectionId);
+      });
+
+      await jest.advanceTimersByTimeAsync(60_000);
+      await pollAll(THREE);
+      setState(['n2'], 'fail');
+      await pollAll(THREE);
+      await settle();
+      expect(failed).toBe(true);
+      await (service as any).outboxTick();
+
+      const [row] = (await stored.getAnomalyEvents({ connectionId: 'n1' })).filter((r) => r.id === leader.id);
+      expect(row).toEqual(expect.objectContaining({ clusterWide: true, affectedConnections: 2 }));
+      expect(alerts()).toHaveLength(1);
+    });
+
+    it('a dismissal that succeeds on retry lets the next outage page', async () => {
+      await build(THREE);
+      await pollAll(THREE);
+      setState(['n1', 'n2'], 'fail');
+      await pollAll(THREE);
+      await jest.advanceTimersByTimeAsync(10_000);
+      await settle();
+      const [leader] = alerts();
+      const storage = (service as any).storage;
+      storage.resolveAnomaly.mockRejectedValueOnce(new Error('storage down'));
+      expect(await service.resolveAnomaly(leader.id)).toBe(false);
+      await (service as any).outboxTick();
+      expect(storage.resolveAnomaly).toHaveBeenCalledTimes(2);
+
+      await jest.advanceTimersByTimeAsync(1_000);
+      await pollAll(THREE);
+      setState(['n0'], 'fail');
+      await pollAll(THREE);
+      await jest.advanceTimersByTimeAsync(10_000);
+      await settle();
+
+      expect(alerts().map((alert) => alert.connectionId)).toEqual(['n1', 'n0']);
+    });
+
+    it('a connection without its own node id is counted by its saved membership', async () => {
+      await build(THREE);
+      const registry = (service as any).connectionRegistry;
+      registry.getObservedNodeId.mockImplementation((id: string) => (id === 'n1' ? 'node-x' : undefined));
+      const config = registry.getConfig.getMockImplementation();
+      registry.getConfig.mockImplementation((id: string) => {
+        const found = config(id);
+        return id === 'n2' ? { ...found, membership: { ...found.membership, nodeId: 'node-x' } } : found;
+      });
+      await pollAll(THREE);
+      setState(['n1', 'n2'], 'fail');
+      await pollAll(THREE);
+      await jest.advanceTimersByTimeAsync(10_000);
+      await settle();
+
+      expect(alerts()).toHaveLength(1);
+      expect(alerts()[0].clusterWide).toBeUndefined();
+    });
+
     it('a single node flipping to fail still pages', async () => {
       await build(THREE);
       await pollAll(THREE);
