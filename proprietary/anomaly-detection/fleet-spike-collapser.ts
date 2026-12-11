@@ -128,6 +128,12 @@ export class FleetSpikeCollapser {
     return episode?.findings.some((finding) => finding.connectionId === connectionId) ?? false;
   }
 
+  pendingOf(connectionId: string): AnomalyEvent[] {
+    return [...this.episodes.values()].flatMap((episode) =>
+      episode.findings.filter((finding) => finding.connectionId === connectionId),
+    );
+  }
+
   endOutage(connectionId: string, metricType: MetricType): void {
     const policy = this.options.outages?.[metricType];
     if (!policy) return;

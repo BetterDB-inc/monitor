@@ -6353,7 +6353,7 @@ export class AnomalyService
       this.cpSatLastConnectedSlaves.set(ctx.connectionId, connectedSlaves);
     }
 
-    const recentControlPlaneEvents = this.recentAnomalies
+    const recentControlPlaneEvents = [...this.recentAnomalies, ...this.fleetSpikes.pendingOf(ctx.connectionId)]
       .filter((a) => {
         return (
           a.connectionId === ctx.connectionId &&

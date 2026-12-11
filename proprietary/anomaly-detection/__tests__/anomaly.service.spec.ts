@@ -19126,6 +19126,39 @@ describe('AnomalyService', () => {
       expect(saturationEvents()).toHaveLength(1);
     });
 
+    it('corroborates from a cluster finding still held for grouping', async () => {
+      const registry = (service as any).connectionRegistry;
+      registry.getConfig.mockImplementation((id: string) => ({
+        id,
+        membership: { seedId: 'seed', nodeId: id, origin: 'auto', source: 'cluster' },
+      }));
+      registry.list = jest.fn(() => [{ id: 'conn-1' }, { id: 'conn-2' }]);
+      const collapser = (service as any).fleetSpikes;
+      await pollSaturated(4);
+      collapser.offer({
+        id: 'held-cluster-state',
+        timestamp: now - 5_000,
+        metricType: MetricType.CLUSTER_STATE,
+        anomalyType: AnomalyType.DROP,
+        severity: AnomalySeverity.CRITICAL,
+        value: 0,
+        baseline: 1,
+        zScore: 0,
+        stdDev: 0,
+        threshold: 0,
+        message: 'cluster state fail',
+        resolved: false,
+        connectionId: 'conn-1',
+      });
+      expect(collapser.hasPending('conn-1', MetricType.CLUSTER_STATE, AnomalyType.DROP)).toBe(true);
+      try {
+        await pollSaturated(1);
+        expect(saturationEvents()).toHaveLength(1);
+      } finally {
+        collapser.flush();
+      }
+    });
+
     it('does not corroborate from a fan-out node event', async () => {
       await pollSaturated(4);
       (service as any).recentAnomalies.push({
