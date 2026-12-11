@@ -41,4 +41,20 @@ describe('cluster outage grouping settings', () => {
       process.env = saved;
     }
   });
+
+  it('reads the settings the way the schema validates them', () => {
+    const saved = { ...process.env };
+    process.env.ANOMALY_OUTAGE_GROUP_WINDOW_MS = '1e4';
+    process.env.ANOMALY_OUTAGE_GROUP_MIN_NODES = '3e0';
+    process.env.ANOMALY_OUTAGE_GROUP_MAX_HOLD_MS = '6e4';
+    try {
+      const anomaly = configuration().anomaly;
+      const parsed = envSchema.parse(process.env);
+      expect(anomaly.outageGroupWindowMs).toBe(parsed.ANOMALY_OUTAGE_GROUP_WINDOW_MS);
+      expect(anomaly.outageGroupMinNodes).toBe(parsed.ANOMALY_OUTAGE_GROUP_MIN_NODES);
+      expect(anomaly.outageGroupMaxHoldMs).toBe(parsed.ANOMALY_OUTAGE_GROUP_MAX_HOLD_MS);
+    } finally {
+      process.env = saved;
+    }
+  });
 });
