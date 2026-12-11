@@ -22,9 +22,11 @@ interface Props {
   activeTab?: CommandLogType;
   onTabChange?: (type: CommandLogType) => void;
   pagination?: PaginationProps;
+  /** Shown in place of the default text when the active tab has no entries. */
+  emptyMessage?: string;
 }
 
-export function CommandLogTable({ entries, activeTab = 'slow', onTabChange, pagination }: Props) {
+export function CommandLogTable({ entries, activeTab = 'slow', onTabChange, pagination, emptyMessage }: Props) {
 
   const formatDuration = (duration: number) => {
     if (duration < 1000) return `${duration}µs`;
@@ -82,7 +84,7 @@ export function CommandLogTable({ entries, activeTab = 'slow', onTabChange, pagi
           {currentEntries.length === 0 && (
             <TableRow>
               <TableCell colSpan={5} className="text-center text-muted-foreground">
-                No command log entries
+                {emptyMessage ?? 'No command log entries'}
               </TableCell>
             </TableRow>
           )}
