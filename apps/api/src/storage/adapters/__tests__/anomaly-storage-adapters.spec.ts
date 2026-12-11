@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto';
 import { Pool } from 'pg';
 import { adapters, type AdapterFactory } from './anomaly-storage-adapters';
 import { PostgresAdapter } from '../postgres.adapter';
@@ -43,8 +44,8 @@ const POSTGRES_DSN =
   });
 });
 
-const aboutEvent = (id: string, connectionId: string, nodeId?: string): StoredAnomalyEvent => ({
-  id,
+const aboutEvent = (label: string, connectionId: string, nodeId?: string): StoredAnomalyEvent => ({
+  id: randomUUID(),
   timestamp: 1000,
   metricType: 'connections',
   anomalyType: 'spike',
@@ -54,7 +55,7 @@ const aboutEvent = (id: string, connectionId: string, nodeId?: string): StoredAn
   stdDev: 1,
   zScore: 9,
   threshold: 3,
-  message: id,
+  message: label,
   resolved: false,
   connectionId,
   ...(nodeId ? { node: { nodeId, address: `${nodeId}:6379`, role: 'primary' as const } } : {}),
@@ -83,7 +84,7 @@ describe.each<[string, AdapterFactory]>(adapters)(
     });
 
     const ids = async (options: Parameters<StoragePort['getAnomalyEvents']>[0]) =>
-      (await storage.getAnomalyEvents(options)).map((e) => e.id).sort();
+      (await storage.getAnomalyEvents(options)).map((e) => e.message).sort();
 
     it('aboutNode adds sibling rows about the node', async () => {
       expect(
