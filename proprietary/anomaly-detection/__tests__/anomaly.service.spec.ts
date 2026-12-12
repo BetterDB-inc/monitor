@@ -16484,6 +16484,98 @@ describe('AnomalyService', () => {
         expect(isResolved(leader.id)).toBe(true);
       });
 
+      it('a retried rewrite that carries an automatic close keeps the leader while a joined node is down', async () => {
+        await loseQuorum(['r0']);
+        const [leader] = webhooks(AnomalySeverity.CRITICAL);
+        setRole(['r1'], 'pre-candidate');
+        await pollAll();
+        now += 61_000;
+        storage.resolveAnomaly.mockRejectedValueOnce(new Error('storage down'));
+        setRole(['r0'], 'leader');
+        await pollAll(['r0']);
+        let rewriteFailed = false;
+        storage.saveAnomalyEvent.mockImplementation(async (event: { id: string }) => {
+          if (event.id === leader.id && !rewriteFailed) {
+            rewriteFailed = true;
+            throw new Error('storage down');
+          }
+        });
+        await pollAll(['r1']);
+        expect(rewriteFailed).toBe(true);
+
+        await (service as any).outboxTick();
+
+        expect(isResolved(leader.id)).toBe(false);
+        expect((await activeFeed()).map((event) => event.id)).toEqual([leader.id]);
+        const saved = storage.saveAnomalyEvent.mock.calls.map(([event]) => event).filter((event) => event.id === leader.id);
+        expect(saved[saved.length - 1]).toEqual(expect.objectContaining({ resolved: false, affectedConnections: 2 }));
+      });
+
+      it('an existing member that polls while the leader close is writing keeps an active alert', async () => {
+        await loseQuorum(['r0', 'r1']);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        const member = ['r0', 'r1'].find((id) => id !== leader.connectionId)!;
+        now += 5_000;
+        let release: (() => void) | undefined;
+        storage.resolveAnomaly.mockImplementationOnce(
+          () => new Promise((done) => (release = () => done(true))),
+        );
+        setRole([leader.connectionId!], 'leader');
+        const closing = poll(raftCtx(leader.connectionId!));
+        for (let turn = 0; turn < 50 && !release; turn++) await nextTurn();
+        expect(release).toBeDefined();
+
+        await pollAll([member]);
+        release!();
+        await closing;
+        await nextTurn();
+
+        expect(isResolved(leader.id)).toBe(true);
+        expect((await activeFeed()).map((event) => event.connectionId)).toEqual([member]);
+      });
+
+      it('an existing member that polls during a leader close that fails stays a single member', async () => {
+        await loseQuorum(['r0', 'r1']);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        const member = ['r0', 'r1'].find((id) => id !== leader.connectionId)!;
+        now += 5_000;
+        let fail: (() => void) | undefined;
+        storage.resolveAnomaly.mockImplementationOnce(
+          () => new Promise((_, reject) => (fail = () => reject(new Error('storage down')))),
+        );
+        setRole([leader.connectionId!], 'leader');
+        const closing = poll(raftCtx(leader.connectionId!));
+        for (let turn = 0; turn < 50 && !fail; turn++) await nextTurn();
+        expect(fail).toBeDefined();
+
+        await pollAll([member]);
+        fail!();
+        await closing;
+        await nextTurn();
+
+        expect(isResolved(leader.id)).toBe(false);
+        expect((await activeFeed()).map((event) => event.id)).toEqual([leader.id]);
+        const open = service.getRecentEvents().filter((event) => event.connectionId === member && !event.resolved);
+        expect(open).toHaveLength(1);
+      });
+
+      it('a member close that lands from the outbox rechecks its unreachable leader', async () => {
+        registered = ['r0', 'r1'];
+        await pollAll();
+        await loseQuorum(registered);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        const member = registered.find((id) => id !== leader.connectionId)!;
+        now += 1_000;
+        storage.resolveAnomaly.mockRejectedValueOnce(new Error('storage down'));
+        setRole([member], 'leader');
+        await pollAll([member]);
+        expect(isResolved(leader.id)).toBe(false);
+
+        await (service as any).outboxTick();
+
+        expect(isResolved(leader.id)).toBe(true);
+      });
+
       it('a node removed while its quorum-loss report is held does not page later', async () => {
         setRole(['r1'], 'pre-candidate');
         await pollAll();
