@@ -195,11 +195,12 @@ export class CommandLogAnalyticsService extends MultiConnectionPoller implements
           capturedAt: now,
           sourceHost: source.host,
           sourcePort: source.port,
-          sourceRunId: isProxy ? proxyEntryRunId(source.runId, e) : source.runId,
+          sourceRunId: isProxy ? proxyEntryRunId(e) : source.runId,
           connectionId: ctx.connectionId,
         }));
 
         const saved = await this.storage.saveCommandLogEntries(storedEntries, ctx.connectionId);
+        if (isProxy) this.proxyEntries.stored(ctx.connectionId, type, newEntries);
         const missed = isProxy ? 0 : this.gaps.completePoll(ctx.connectionId, capture, entries, currentLastSeenId);
         if (missed > 0) {
           this.logger.warn(

@@ -28,26 +28,51 @@ function entryKey(entry: SlowLogEntry): string {
   ].join('\u0000');
 }
 
-/**
- * Stored entries are unique by id and source run id. Through a proxy, two
- * shards' entries can share both, so the run id gets a hash of the entry: the
- * shard's id is kept, two shards' entries no longer collide, and the same
- * entry read again is still the same row.
- */
-export function proxyEntryRunId(runId: string | undefined, entry: SlowLogEntry): string {
-  return `${runId ?? ''}:${createHash('sha1').update(entryKey(entry)).digest('hex').slice(0, 16)}`;
+function entryHash(entry: SlowLogEntry): string {
+  return createHash('sha1').update(entryKey(entry)).digest('hex').slice(0, 16);
 }
 
-/** Remembers each poll's entries, to return only the ones the previous poll didn't have. */
+/**
+ * Stored entries are unique by id and source run id. Through a proxy, two
+ * shards' entries can share both, so the run id is a hash of the entry: the
+ * shard's id is kept, two shards' entries no longer collide, and the same
+ * entry read again is still the same row. The proxy's own run id is left out,
+ * as it changes on a proxy restart while the shards' entries don't.
+ */
+export function proxyEntryRunId(entry: SlowLogEntry): string {
+  return `proxy:${entryHash(entry)}`;
+}
+
+// The newest entries remembered per connection and log. Well above what one
+// merged read returns (128), so a shard that misses a few polls and comes
+// back with its older entries doesn't count them as new.
+const REMEMBERED = 4096;
+
+/** Remembers the entries already stored, to return only the ones that weren't. */
 export class ProxyLogEntries {
   private readonly seen = new Map<string, Set<string>>();
 
-  /** Entries of this poll that weren't in the previous one, for this connection and log. */
+  /** Entries of this poll that weren't stored before, for this connection and log. */
   fresh<T extends SlowLogEntry>(connectionId: string, log: string, entries: T[]): T[] {
+    const seen = this.seen.get(`${connectionId}\u0000${log}`);
+    return seen ? entries.filter((entry) => !seen.has(entryHash(entry))) : entries;
+  }
+
+  /** Called once the entries are saved, so a failed save is retried on the next poll. */
+  stored(connectionId: string, log: string, entries: SlowLogEntry[]): void {
     const id = `${connectionId}\u0000${log}`;
-    const previous = this.seen.get(id) ?? new Set<string>();
-    this.seen.set(id, new Set(entries.map(entryKey)));
-    return entries.filter((entry) => !previous.has(entryKey(entry)));
+    const seen = this.seen.get(id) ?? new Set<string>();
+    for (const entry of entries) {
+      const hash = entryHash(entry);
+      seen.delete(hash);
+      seen.add(hash);
+    }
+    // A Set iterates in insertion order: drop the oldest.
+    for (const hash of seen) {
+      if (seen.size <= REMEMBERED) break;
+      seen.delete(hash);
+    }
+    this.seen.set(id, seen);
   }
 
   forget(connectionId: string): void {

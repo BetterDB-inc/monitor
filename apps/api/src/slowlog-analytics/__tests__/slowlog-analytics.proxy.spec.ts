@@ -20,6 +20,8 @@ describe('SlowLogAnalyticsService through valkey-proxy', () => {
   let repo: SlowLogMemoryRepository;
   let service: SlowLogAnalyticsService;
   let log: SlowLogEntry[];
+  let runId: string;
+  let failSave: boolean;
 
   const ctx = () => ({
     connectionId: 'conn',
@@ -31,7 +33,7 @@ describe('SlowLogAnalyticsService through valkey-proxy', () => {
       getServingEndpoint: () => ({ host: '10.0.0.1', port: 7777 }),
       getConnectionGeneration: () => 1,
       getCapabilities: () => ({ isProxy: true }),
-      getInfo: jest.fn(async () => ({ server: { run_id: 'proxy-run' } })),
+      getInfo: jest.fn(async () => ({ server: { run_id: runId } })),
     },
   });
   const poll = () => (service as unknown as Pollable).pollConnection(ctx());
@@ -42,7 +44,12 @@ describe('SlowLogAnalyticsService through valkey-proxy', () => {
 
   function newService(): SlowLogAnalyticsService {
     const storage = {
-      saveSlowLogEntries: repo.saveSlowLogEntries.bind(repo),
+      saveSlowLogEntries: async (
+        ...args: Parameters<SlowLogMemoryRepository['saveSlowLogEntries']>
+      ) => {
+        if (failSave) throw new Error('save failed');
+        return repo.saveSlowLogEntries(...args);
+      },
       getLatestSlowLogId: repo.getLatestSlowLogId.bind(repo),
       hasRunIdLogEntries: async (id: string) => repo.hasRunIdEntries(id),
     };
@@ -60,12 +67,15 @@ describe('SlowLogAnalyticsService through valkey-proxy', () => {
       capabilities as never,
     );
     jest.spyOn(created['logger'], 'warn').mockImplementation(() => undefined);
+    jest.spyOn(created['logger'], 'error').mockImplementation(() => undefined);
     return created;
   }
 
   beforeEach(() => {
     repo = new SlowLogMemoryRepository();
     service = newService();
+    runId = 'proxy-run';
+    failSave = false;
   });
 
   it('stores entries of different shards that share an id', async () => {
@@ -92,5 +102,39 @@ describe('SlowLogAnalyticsService through valkey-proxy', () => {
     await poll();
 
     expect(await stored()).toEqual(['1:KEYS', '1:SORT']);
+  });
+
+  it('stores the entries of a failed save on the next poll', async () => {
+    log = [entry(1, 1000, 'KEYS')];
+    failSave = true;
+    await expect(poll()).rejects.toThrow('save failed');
+    failSave = false;
+    await poll();
+
+    expect(await stored()).toEqual(['1:KEYS']);
+  });
+
+  it('counts a shard that comes back once', async () => {
+    const shardA = entry(1, 1000, 'KEYS');
+    const shardB = entry(1, 1001, 'SORT');
+    log = [shardA, shardB];
+    await poll();
+    log = [shardA];
+    await poll();
+    const counted = service['externalEntryCounts'].get('conn');
+    log = [shardA, shardB];
+    await poll();
+
+    expect(service['externalEntryCounts'].get('conn')).toBe(counted);
+  });
+
+  it('stores nothing twice when the proxy restarts', async () => {
+    log = [entry(1, 1000, 'KEYS')];
+    await poll();
+    runId = 'proxy-run-2';
+    service = newService();
+    await poll();
+
+    expect(await stored()).toEqual(['1:KEYS']);
   });
 });

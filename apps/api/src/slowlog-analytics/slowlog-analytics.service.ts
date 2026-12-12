@@ -167,11 +167,12 @@ export class SlowLogAnalyticsService extends MultiConnectionPoller implements On
         capturedAt: now,
         sourceHost: source.host,
         sourcePort: source.port,
-        sourceRunId: isProxy ? proxyEntryRunId(source.runId, e) : source.runId,
+        sourceRunId: isProxy ? proxyEntryRunId(e) : source.runId,
         connectionId: ctx.connectionId,
       }));
 
       const saved = await this.storage.saveSlowLogEntries(storedEntries, ctx.connectionId);
+      if (isProxy) this.proxyEntries.stored(ctx.connectionId, 'slowlog', newEntries);
       const missed = isProxy ? 0 : this.gaps.completePoll(ctx.connectionId, SLOWLOG_CAPTURE, entries, currentLastSeenId);
       if (missed > 0) {
         this.logger.warn(
