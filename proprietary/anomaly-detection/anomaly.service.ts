@@ -12041,10 +12041,11 @@ export class AnomalyService
   private async retryPersistence(entry: OutboxEntry): Promise<boolean> {
     if (entry.kind === 'resolve') {
       const leaderOf = this.raftLeaderCloses.get(entry.id);
-      const outcome =
+      let outcome =
         leaderOf !== undefined && this.connectionRegistry.getConfig(leaderOf)
           ? await this.closeRaftLeader(entry.id)
           : await this.resolveAnomalyOutcome(entry.id);
+      if (outcome === 'held' && this.dismissals.has(entry.id)) outcome = await this.resolveAnomalyOutcome(entry.id);
       if (outcome === 'resolved') this.endHoldOfClosed(entry.id);
       if (outcome !== 'retry') {
         this.raftLeaderCloses.delete(entry.id);

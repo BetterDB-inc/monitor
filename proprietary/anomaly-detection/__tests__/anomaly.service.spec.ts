@@ -16432,6 +16432,33 @@ describe('AnomalyService', () => {
         expect(isResolved(leader.id)).toBe(true);
       });
 
+      it('a dismissal made while a retried close waits on its member read still saves', async () => {
+        await loseQuorum(['r0']);
+        const [leader] = webhooks(AnomalySeverity.CRITICAL);
+        setRole(['r1'], 'pre-candidate');
+        await pollAll();
+        now += 61_000;
+        storage.resolveAnomaly.mockRejectedValueOnce(new Error('storage down'));
+        setRole(['r0'], 'leader');
+        await pollAll(['r0', 'r1']);
+        let release: (() => void) | undefined;
+        storage.getAnomalyEvents.mockImplementation((options: Record<string, unknown>) =>
+          options.fleetEpisodeId && !options.excludeFleetMembers && !release
+            ? new Promise((done) => (release = () => done([])))
+            : Promise.resolve([]),
+        );
+        const tick = (service as any).outboxTick();
+        for (let turn = 0; turn < 50 && !release; turn++) await nextTurn();
+        expect(release).toBeDefined();
+
+        storage.resolveAnomaly.mockRejectedValueOnce(new Error('storage down'));
+        expect(await service.resolveAnomaly(leader.id)).toBe(false);
+        release!();
+        await tick;
+
+        expect(isResolved(leader.id)).toBe(true);
+      });
+
       it('a retried close of the leader stays queued when the member read fails', async () => {
         await loseQuorum(['r0']);
         const [leader] = webhooks(AnomalySeverity.CRITICAL);
