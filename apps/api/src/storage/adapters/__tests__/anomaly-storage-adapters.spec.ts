@@ -97,6 +97,12 @@ describe.each<[string, AdapterFactory]>(adapters)(
       ['an object without an address', '{"nodeId":"n1","role":"primary"}'],
       ['a list', '[{"nodeId":"n1","address":"n1:6379","role":"primary"}]'],
       ['cut-off JSON', '{"nodeId":"n1","address":"'],
+      ['JSON with a trailing comma', '{"nodeId":"n1","address":"x",}'],
+      [
+        'another node with this node nested inside',
+        '{"inner":{"nodeId":"n1","address":"x"},"nodeId":"n2","address":"y"}',
+      ],
+      ['an object whose node id is not a string', '{"nodeId":["n1"],"address":"x"}'],
     ])('aboutNode skips a sibling row whose node is %s', async (_name, stored) => {
       const raw = storage as unknown as {
         db?: { prepare(sql: string): { run(...params: unknown[]): unknown } } | null;
