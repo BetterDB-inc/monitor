@@ -16601,6 +16601,92 @@ describe('AnomalyService', () => {
         expect(open).toHaveLength(1);
       });
 
+      describe('a member removed while the leader close is writing', () => {
+        const pauseLeaderClose = async (leaderConnection: string) => {
+          let settle: ((landed: boolean) => void) | undefined;
+          storage.resolveAnomaly.mockImplementationOnce(
+            () =>
+              new Promise((done, reject) => {
+                settle = (landed) => (landed ? done(true) : reject(new Error('storage down')));
+              }),
+          );
+          setRole([leaderConnection], 'leader');
+          const closing = poll(raftCtx(leaderConnection));
+          for (let turn = 0; turn < 50 && !settle; turn++) await nextTurn();
+          expect(settle).toBeDefined();
+          return async (landed: boolean) => {
+            settle!(landed);
+            await closing;
+            await nextTurn();
+          };
+        };
+        const removeNode = async (id: string) => {
+          registered = registered.filter((node) => node !== id);
+          (service as any).onConnectionRemoved(id);
+          await (service as any).sweepRemovedConnections();
+        };
+        const setup = async () => {
+          await loseQuorum(['r0', 'r1']);
+          const leader = leaderOf(AnomalySeverity.CRITICAL);
+          const member = ['r0', 'r1'].find((id) => id !== leader.connectionId)!;
+          now += 5_000;
+          return { leader, member };
+        };
+        const expectNothingFor = async (member: string, leaderId: string) => {
+          expect(await activeFeed()).toEqual([]);
+          expect(webhooks(AnomalySeverity.CRITICAL).map((event) => event.id)).toEqual([leaderId]);
+          expect(raftEvents().filter((event) => event.connectionId === member)).toHaveLength(1);
+        };
+
+        it('is not raised when it polled before the removal and the close lands', async () => {
+          const { leader, member } = await setup();
+          const settle = await pauseLeaderClose(leader.connectionId!);
+
+          await pollAll([member]);
+          await removeNode(member);
+          await settle(true);
+
+          expect(isResolved(leader.id)).toBe(true);
+          await expectNothingFor(member, leader.id);
+        });
+
+        it('is not raised when its poll finishes after the removal and the close lands', async () => {
+          const { leader, member } = await setup();
+          const settle = await pauseLeaderClose(leader.connectionId!);
+          let resume: (() => void) | undefined;
+          storage.getAnomalyEvents.mockImplementation((options: Record<string, unknown>) =>
+            options.excludeFleetMembers && options.fleetEpisodeId === leader.id && !resume
+              ? new Promise((done) => (resume = () => done([])))
+              : Promise.resolve([]),
+          );
+          const polling = poll(raftCtx(member));
+          for (let turn = 0; turn < 50 && !resume; turn++) await nextTurn();
+          expect(resume).toBeDefined();
+
+          await removeNode(member);
+          resume!();
+          await polling;
+          await settle(true);
+
+          expect(isResolved(leader.id)).toBe(true);
+          await expectNothingFor(member, leader.id);
+        });
+
+        it('leaves no member row when the close fails after the removal', async () => {
+          const { leader, member } = await setup();
+          const settle = await pauseLeaderClose(leader.connectionId!);
+
+          await pollAll([member]);
+          await removeNode(member);
+          await settle(false);
+          expect(isResolved(leader.id)).toBe(false);
+          await (service as any).outboxTick();
+
+          expect(isResolved(leader.id)).toBe(true);
+          await expectNothingFor(member, leader.id);
+        });
+      });
+
       it('a member close that lands from the outbox rechecks its unreachable leader', async () => {
         registered = ['r0', 'r1'];
         await pollAll();

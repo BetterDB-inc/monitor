@@ -1893,6 +1893,7 @@ export class AnomalyService
     this.raftMode.delete(connectionId);
     this.raftObserved.delete(connectionId);
     for (const dropped of this.fleetSpikes.forgetConnection(connectionId)) dropped.resolved = true;
+    this.forgetLateRaftMember(connectionId);
     this.raftNodeTimeoutMs.delete(connectionId);
     this.raftNodeTimeoutRecheck.delete(connectionId);
     for (const key of this.reshardSnapshotKeysOf(connectionId)) {
@@ -6598,6 +6599,7 @@ export class AnomalyService
 
   private async raiseLateMembers(late: RaftLateMember[]): Promise<void> {
     for (const { event, ctx, rows } of late) {
+      if (!this.connectionRegistry.getConfig(ctx.connectionId)) continue;
       for (const id of rows) await this.resolveAnomalyOutcome(id).catch(() => undefined);
       this.logger.warn(`Anomaly detected for ${ctx.connectionName}: ${event.message}`);
       await this.addSpikeAnomaly(event, ctx);
@@ -6608,6 +6610,13 @@ export class AnomalyService
     const late = this.raftClosing.get(leaderId)?.late;
     if (!late || late.some((member) => member.ctx.connectionId === ctx.connectionId)) return;
     late.push({ event, ctx, rows });
+  }
+
+  private forgetLateRaftMember(connectionId: string): void {
+    for (const { late } of this.raftClosing.values()) {
+      const kept = late.filter(({ ctx }) => ctx.connectionId !== connectionId);
+      late.splice(0, late.length, ...kept);
+    }
   }
 
   private noteRaftClose(id: string, connectionId: string, leaderId?: string): void {
