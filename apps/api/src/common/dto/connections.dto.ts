@@ -164,6 +164,15 @@ export class ConnectionCapabilitiesDto implements ConnectionCapabilities {
 
   @ApiPropertyOptional({ description: 'Whether cluster mode is enabled on this server', example: false })
   clusterEnabled?: boolean;
+
+  @ApiPropertyOptional({ description: 'Whether the connection is a Sentinel', example: false })
+  isSentinel?: boolean;
+
+  @ApiPropertyOptional({
+    description: 'Whether the connection goes through valkey-proxy, which presents a cluster as one server',
+    example: false,
+  })
+  isProxy?: boolean;
 }
 
 /**

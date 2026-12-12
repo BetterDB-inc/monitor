@@ -20,9 +20,14 @@ function formatRelativeTime(seconds: number): string {
   return `${Math.floor(seconds / 86400)}d ago`;
 }
 
+// Shown in the unavailable overlay once ACL LOG has failed, and above the page until then.
+const PROXY_ACL_LOG =
+  "valkey-proxy doesn't answer ACL LOG, so ACL events aren't recorded through it. Add the cluster's nodes as connections to audit them.";
+
 export function AuditTrail() {
   const { currentConnection } = useConnection();
   const { hasAclLog } = useCapabilities();
+  const isProxy = currentConnection?.capabilities?.isProxy === true;
   const [searchParams, setSearchParams] = useSearchParams();
   const [selectedUser, setSelectedUser] = useState<string>('');
   const ipFilter = searchParams.get('ip');
@@ -102,12 +107,7 @@ export function AuditTrail() {
         )}
       </div>
 
-      {currentConnection?.capabilities?.isProxy && (
-        <ProxyNotice>
-          valkey-proxy doesn't answer ACL LOG, so ACL events aren't recorded through it. Add the cluster's nodes as
-          connections to audit them.
-        </ProxyNotice>
-      )}
+      {isProxy && hasAclLog && <ProxyNotice>{PROXY_ACL_LOG}</ProxyNotice>}
 
       {/* Stats Overview */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -291,7 +291,11 @@ export function AuditTrail() {
 
   if (!hasAclLog) {
     return (
-      <UnavailableOverlay featureName="Audit Trail" command="ACL LOG">
+      <UnavailableOverlay
+        featureName="Audit Trail"
+        command="ACL LOG"
+        description={isProxy ? PROXY_ACL_LOG : undefined}
+      >
         {content}
       </UnavailableOverlay>
     );
