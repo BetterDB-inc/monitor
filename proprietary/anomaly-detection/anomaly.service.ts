@@ -6462,7 +6462,7 @@ export class AnomalyService
    */
   private async getActiveRaftOutages(connectionId: string): Promise<AnomalyEvent[]> {
     try {
-      return await this.getRecentAnomalies(
+      return await this.readRecentAnomalies(
         undefined,
         undefined,
         AnomalySeverity.CRITICAL,
@@ -6470,6 +6470,7 @@ export class AnomalyService
         100,
         connectionId,
         true,
+        {},
       );
     } catch {
       // Storage unavailable — fall back to the in-memory cache. This must NOT
@@ -13894,17 +13895,47 @@ export class AnomalyService
     activeOnly = false,
     fleet: FleetEventFilter = {},
   ): Promise<ServedAnomalyEvent[]> {
+    const readConnectionId = fleet.episodeId ? undefined : connectionId;
     const events = await this.readRecentAnomalies(
       startTime,
       endTime,
       severity,
       metricType,
       limit,
-      fleet.episodeId ? undefined : connectionId,
+      readConnectionId,
       activeOnly,
-      this.fleetQueryOf(connectionId, fleet),
+      { ...this.fleetQueryOf(connectionId, fleet), ...this.aboutNodeQueryOf(readConnectionId) },
     );
     return events.map((event) => this.withServedNode(event));
+  }
+
+  private inConnectionOrAboutNode(
+    connectionId: string | undefined,
+    about: AnomalyQueryOptions['aboutNode'],
+  ): (event: AnomalyEvent) => boolean {
+    return (e) =>
+      !connectionId ||
+      e.connectionId === connectionId ||
+      (about !== undefined &&
+        e.connectionId !== undefined &&
+        about.connectionIds.includes(e.connectionId) &&
+        e.node?.nodeId === about.nodeId);
+  }
+
+  private aboutNodeQueryOf(connectionId: string | undefined): Pick<AnomalyQueryOptions, 'aboutNode'> {
+    if (!connectionId) return {};
+    const nodeId = this.knownNodeIdOf(connectionId);
+    const clusterKey = this.connectionClusterKeys.get(connectionId);
+    if (nodeId === undefined || clusterKey === undefined) return {};
+    const peers = new Set(
+      [...this.connectionClusterKeys]
+        .filter(([peer, peerKey]) => peer !== connectionId && peerKey === clusterKey)
+        .map(([peer]) => peer),
+    );
+    const filedUnder = this.clusterIdentity?.eventConnectionOf(connectionId);
+    if (filedUnder !== undefined && filedUnder !== connectionId) peers.add(filedUnder);
+    const connectionIds = [...peers];
+    return connectionIds.length > 0 ? { aboutNode: { nodeId, connectionIds } } : {};
   }
 
   async getFleetEpisodeMembers(episodeId: string): Promise<ServedAnomalyEvent[]> {
@@ -13995,13 +14026,14 @@ export class AnomalyService
     limit: number,
     connectionId: string | undefined,
     activeOnly: boolean,
-    fleetQuery: Pick<AnomalyQueryOptions, 'excludeFleetMembers' | 'fleetEpisodeId'>,
+    query: Pick<AnomalyQueryOptions, 'excludeFleetMembers' | 'fleetEpisodeId' | 'aboutNode'>,
   ): Promise<AnomalyEvent[]> {
+    const inConnection = this.inConnectionOrAboutNode(connectionId, query.aboutNode);
     const inFleetQuery = (e: AnomalyEvent) =>
-      (!fleetQuery.excludeFleetMembers || !e.fleetEpisodeId) &&
-      (!fleetQuery.fleetEpisodeId ||
-        e.id === fleetQuery.fleetEpisodeId ||
-        e.fleetEpisodeId === fleetQuery.fleetEpisodeId);
+      (!query.excludeFleetMembers || !e.fleetEpisodeId) &&
+      (!query.fleetEpisodeId ||
+        e.id === query.fleetEpisodeId ||
+        e.fleetEpisodeId === query.fleetEpisodeId);
     // Active-incident feed (e.g. the data-loss banner): return every UNRESOLVED
     // event of any age. Must query durable storage — the in-memory cache is
     // capped and lost on restart, and a lingering open incident can be older
@@ -14015,7 +14047,7 @@ export class AnomalyService
         resolved: false,
         limit,
         connectionId,
-        ...fleetQuery,
+        ...query,
       });
       const storedEvents = stored.map((s) => this.storedToAnomalyEvent(s));
 
@@ -14028,7 +14060,7 @@ export class AnomalyService
         (e) =>
           !e.resolved &&
           !seen.has(e.id) &&
-          (!connectionId || e.connectionId === connectionId) &&
+          inConnection(e) &&
           (!metricType || e.metricType === metricType) &&
           (!severity || e.severity === severity) &&
           (!endTime || e.timestamp <= endTime) &&
@@ -14047,7 +14079,7 @@ export class AnomalyService
       metricType: metricType as string,
       limit,
       connectionId,
-      ...fleetQuery,
+      ...query,
     });
     const storedEvents = stored.map((s) => this.storedToAnomalyEvent(s));
 
@@ -14061,7 +14093,7 @@ export class AnomalyService
       const cached = this.recentAnomalies.filter(
         (e) =>
           !seen.has(e.id) &&
-          (!connectionId || e.connectionId === connectionId) &&
+          inConnection(e) &&
           (!metricType || e.metricType === metricType) &&
           (!severity || e.severity === severity) &&
           (!endTime || e.timestamp <= endTime) &&
@@ -16171,7 +16203,9 @@ export class AnomalyService
       let groups = [...this.recentGroups];
 
       if (connectionId) {
-        events = events.filter((e) => e.connectionId === connectionId);
+        events = events.filter(
+          this.inConnectionOrAboutNode(connectionId, this.aboutNodeQueryOf(connectionId).aboutNode),
+        );
         groups = groups.filter((g) => g.anomalies.some((a) => a.connectionId === connectionId));
       }
 

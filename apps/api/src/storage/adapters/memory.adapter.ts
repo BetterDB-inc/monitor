@@ -866,8 +866,18 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
   async getAnomalyEvents(options: AnomalyQueryOptions = {}): Promise<StoredAnomalyEvent[]> {
     let filtered = [...this.anomalyEvents.values()];
 
-    if (options.connectionId)
-      filtered = filtered.filter((e) => e.connectionId === options.connectionId);
+    if (options.connectionId) {
+      const connectionId = options.connectionId;
+      const about = options.aboutNode;
+      filtered = filtered.filter(
+        (e) =>
+          e.connectionId === connectionId ||
+          (about !== undefined &&
+            e.connectionId !== undefined &&
+            about.connectionIds.includes(e.connectionId) &&
+            e.node?.nodeId === about.nodeId),
+      );
+    }
     if (options.startTime) filtered = filtered.filter((e) => e.timestamp >= options.startTime!);
     if (options.endTime) filtered = filtered.filter((e) => e.timestamp <= options.endTime!);
     if (options.savedAfter !== undefined) {
