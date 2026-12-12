@@ -99,6 +99,14 @@ describe('RuntimeCapabilityTracker', () => {
       expect(handled).toBe(true);
       expect(tracker.isAvailable(connectionId, 'canClusterSlotStats')).toBe(false);
     });
+
+    it('disables on valkey-proxy\'s "unsupport command" and "unknown <command> subcommand"', () => {
+      expect(tracker.recordFailure(connectionId, 'canLatency', new Error('ERR unsupport command'))).toBe(true);
+      expect(tracker.recordFailure(connectionId, 'canAclLog', new Error('ERR unknown ACL subcommand'))).toBe(true);
+
+      expect(tracker.isAvailable(connectionId, 'canLatency')).toBe(false);
+      expect(tracker.isAvailable(connectionId, 'canAclLog')).toBe(false);
+    });
   });
 
   describe('CAPABILITY_TEST_COMMAND', () => {
