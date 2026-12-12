@@ -218,7 +218,36 @@ describe.each<[string, AdapterFactory]>(adapters)(
         expect.objectContaining({
           correlationId: CORRELATION_ID,
           relatedMetrics: ['cluster_state'],
-          message: 'P99 regression',
+          message: 'changed',
+        }),
+      );
+    });
+
+    it('takes the grown count and the new message of a grouped alert saved again', async () => {
+      await storage.saveAnomalyEvent(event({ message: 'cluster_state fail on n0' }), CONN);
+      await storage.saveAnomalyEvent(
+        event({ message: 'on 2 of 6 nodes', clusterWide: true, affectedConnections: 2, scopeConnections: 6 }),
+        CONN,
+      );
+      await storage.saveAnomalyEvents(
+        [event({ message: 'on 3 of 6 nodes', clusterWide: true, affectedConnections: 3, scopeConnections: 6 })],
+        CONN,
+      );
+      await storage.saveAnomalyEvent(
+        event({ message: 'on 4 of 7 nodes', clusterWide: true, affectedConnections: 4, scopeConnections: 7 }),
+        CONN,
+      );
+      await storage.saveAnomalyEvent(event({ message: 'on 4 of 7 nodes' }), CONN);
+
+      const rows = await storage.getAnomalyEvents({ connectionId: CONN });
+
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toEqual(
+        expect.objectContaining({
+          message: 'on 4 of 7 nodes',
+          clusterWide: true,
+          affectedConnections: 4,
+          scopeConnections: 7,
         }),
       );
     });

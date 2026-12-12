@@ -82,6 +82,9 @@ export interface AnomalyConfig {
   fleetMinFraction: number;
   fleetMinNodes: number;
   fleetHoldMs: number;
+  outageGroupWindowMs: number;
+  outageGroupMinNodes: number;
+  outageGroupMaxHoldMs: number;
 }
 
 export interface AppConfig {
@@ -138,5 +141,8 @@ export default (): AppConfig => ({
     fleetMinFraction: parseFloat(process.env.ANOMALY_FLEET_MIN_FRACTION || '0.5'),
     fleetMinNodes: parseInt(process.env.ANOMALY_FLEET_MIN_NODES || '3', 10),
     fleetHoldMs: parseInt(process.env.ANOMALY_FLEET_HOLD_MS || '300000', 10),
+    outageGroupWindowMs: Number(process.env.ANOMALY_OUTAGE_GROUP_WINDOW_MS || '10000'),
+    outageGroupMinNodes: Number(process.env.ANOMALY_OUTAGE_GROUP_MIN_NODES || '2'),
+    outageGroupMaxHoldMs: Number(process.env.ANOMALY_OUTAGE_GROUP_MAX_HOLD_MS || '86400000'),
   },
 });
