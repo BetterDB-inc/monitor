@@ -157,6 +157,61 @@ describe('foldProxyShards', () => {
     expect(() => foldProxyShards(InfoParser.parse(failedSum))).toThrow('1 shard(s)');
   });
 
+  it('counts functions and scripts once, and reports the slowest shard to load', () => {
+    const folded = foldProxyShards(
+      InfoParser.parse(
+        [
+          '# Memory',
+          'shard0:addr=127.0.0.1:7001,node_id=aaa,status=ok',
+          'shard0_number_of_functions:3',
+          'shard0_number_of_libraries:1',
+          'shard0_number_of_cached_scripts:2',
+          'shard1:addr=127.0.0.1:7002,node_id=bbb,status=ok',
+          'shard1_number_of_functions:3',
+          'shard1_number_of_libraries:1',
+          'shard1_number_of_cached_scripts:2',
+          '# Persistence',
+          'shard0:addr=127.0.0.1:7001,node_id=aaa,status=ok',
+          'shard0_loading_start_time:1700000100',
+          'shard0_loading_eta_seconds:5',
+          'shard0_loading_loaded_perc:80.00',
+          'shard0_aof_pending_rewrite:1',
+          'shard1:addr=127.0.0.1:7002,node_id=bbb,status=ok',
+          'shard1_loading_start_time:1700000000',
+          'shard1_loading_eta_seconds:40',
+          'shard1_loading_loaded_perc:20.00',
+          'shard1_aof_pending_rewrite:1',
+          '',
+        ].join('\r\n'),
+      ),
+    );
+    expect(folded.memory).toEqual({
+      number_of_functions: '3',
+      number_of_libraries: '1',
+      number_of_cached_scripts: '2',
+    });
+    expect(folded.persistence).toEqual({
+      loading_start_time: '1700000000',
+      loading_eta_seconds: '40',
+      loading_loaded_perc: '20.00',
+      aof_pending_rewrite: '1',
+    });
+  });
+
+  it('drops the shard lines from a section the shards had nothing to add to', () => {
+    const folded = foldProxyShards(
+      InfoParser.parse(
+        [
+          '# Errorstats',
+          'shard0:addr=127.0.0.1:7001,node_id=aaa,status=ok',
+          'shard1:addr=127.0.0.1:7002,node_id=bbb,status=ok',
+          '',
+        ].join('\r\n'),
+      ),
+    );
+    expect(folded.errorstats).toEqual({});
+  });
+
   it('sums command stats and recomputes usec_per_call', () => {
     const cmds = section('commandstats');
     expect(cmds.cmdstat_get).toBe(

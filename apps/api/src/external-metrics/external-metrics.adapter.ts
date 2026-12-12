@@ -1,6 +1,10 @@
 import type Valkey from 'iovalkey';
-import type { DatabaseCapabilities, DatabasePort } from '../common/interfaces/database-port.interface';
+import type {
+  DatabaseCapabilities,
+  DatabasePort,
+} from '../common/interfaces/database-port.interface';
 import type { InfoResponse } from '../common/types/metrics.types';
+import { bytesToHuman } from '../common/utils/bytes-to-human';
 import { InfoParser } from '../database/parsers/info.parser';
 import { MetricsParser } from '../database/parsers/metrics.parser';
 import { ExternalConnectionUnsupportedError } from './external-connection-unsupported.error';
@@ -26,21 +30,7 @@ const HUMAN_BYTES_FIELDS: ReadonlyArray<readonly [string, string]> = [
   ['used_memory_peak', 'used_memory_peak_human'],
 ];
 
-const BYTE_UNITS = ['K', 'M', 'G', 'T', 'P'];
-
 const SECONDS_PER_DAY = 86_400;
-
-function bytesToHuman(raw: string): string | null {
-  const bytes = Number(raw);
-  if (!Number.isFinite(bytes) || bytes < 0) return null;
-  if (bytes < 1024) return `${Math.floor(bytes)}B`;
-  let scaled = bytes;
-  for (const unit of BYTE_UNITS) {
-    scaled /= 1024;
-    if (scaled < 1024) return `${scaled.toFixed(2)}${unit}`;
-  }
-  return `${Math.floor(bytes)}B`;
-}
 
 function withPresentationFields(snapshot: InfoSections): InfoSections {
   const memory = snapshot.memory;
@@ -111,48 +101,132 @@ export class ExternalMetricsAdapter implements DatabasePort {
     throw new ExternalConnectionUnsupportedError('getClient');
   }
 
-  getSlowLog() { return this.unsupported('getSlowLog'); }
-  getSlowLogLength() { return this.unsupported('getSlowLogLength'); }
-  resetSlowLog() { return this.unsupported('resetSlowLog'); }
-  getCommandLog() { return this.unsupported('getCommandLog'); }
-  getCommandLogLength() { return this.unsupported('getCommandLogLength'); }
-  resetCommandLog() { return this.unsupported('resetCommandLog'); }
-  getLatestLatencyEvents() { return this.unsupported('getLatestLatencyEvents'); }
-  getLatencyHistory() { return this.unsupported('getLatencyHistory'); }
-  getLatencyHistogram() { return this.unsupported('getLatencyHistogram'); }
-  resetLatencyEvents() { return this.unsupported('resetLatencyEvents'); }
-  getLatencyDoctor() { return this.unsupported('getLatencyDoctor'); }
-  getMemoryStats() { return this.unsupported('getMemoryStats'); }
-  getMemoryDoctor() { return this.unsupported('getMemoryDoctor'); }
-  getClients() { return this.unsupported('getClients'); }
-  getClientById() { return this.unsupported('getClientById'); }
-  killClient() { return this.unsupported('killClient'); }
-  getAclLog() { return this.unsupported('getAclLog'); }
-  resetAclLog() { return this.unsupported('resetAclLog'); }
-  getAclUsers() { return this.unsupported('getAclUsers'); }
-  getAclList() { return this.unsupported('getAclList'); }
-  getRole() { return this.unsupported('getRole'); }
-  getClusterInfo() { return this.unsupported('getClusterInfo'); }
-  getClusterNodes() { return this.unsupported('getClusterNodes'); }
-  getClusterShards() { return this.unsupported('getClusterShards'); }
-  getSentinelMasters() { return this.unsupported('getSentinelMasters'); }
-  getSentinelReplicas() { return this.unsupported('getSentinelReplicas'); }
-  getSentinelPeers() { return this.unsupported('getSentinelPeers'); }
-  getClusterSlotStats() { return this.unsupported('getClusterSlotStats'); }
-  getConfigValue() { return this.unsupported('getConfigValue'); }
-  getConfigValues() { return this.unsupported('getConfigValues'); }
-  getDbSize() { return this.unsupported('getDbSize'); }
-  getLastSaveTime() { return this.unsupported('getLastSaveTime'); }
-  collectKeyAnalytics() { return this.unsupported('collectKeyAnalytics'); }
-  getVectorIndexList() { return this.unsupported('getVectorIndexList'); }
-  getVectorIndexInfo() { return this.unsupported('getVectorIndexInfo'); }
-  getHashFieldBuffer() { return this.unsupported('getHashFieldBuffer'); }
-  vectorSearch() { return this.unsupported('vectorSearch'); }
-  textSearch() { return this.unsupported('textSearch'); }
-  getTagValues() { return this.unsupported('getTagValues'); }
-  getSearchConfig() { return this.unsupported('getSearchConfig'); }
-  profileSearch() { return this.unsupported('profileSearch'); }
-  call() { return this.unsupported('call'); }
+  getSlowLog() {
+    return this.unsupported('getSlowLog');
+  }
+  getSlowLogLength() {
+    return this.unsupported('getSlowLogLength');
+  }
+  resetSlowLog() {
+    return this.unsupported('resetSlowLog');
+  }
+  getCommandLog() {
+    return this.unsupported('getCommandLog');
+  }
+  getCommandLogLength() {
+    return this.unsupported('getCommandLogLength');
+  }
+  resetCommandLog() {
+    return this.unsupported('resetCommandLog');
+  }
+  getLatestLatencyEvents() {
+    return this.unsupported('getLatestLatencyEvents');
+  }
+  getLatencyHistory() {
+    return this.unsupported('getLatencyHistory');
+  }
+  getLatencyHistogram() {
+    return this.unsupported('getLatencyHistogram');
+  }
+  resetLatencyEvents() {
+    return this.unsupported('resetLatencyEvents');
+  }
+  getLatencyDoctor() {
+    return this.unsupported('getLatencyDoctor');
+  }
+  getMemoryStats() {
+    return this.unsupported('getMemoryStats');
+  }
+  getMemoryDoctor() {
+    return this.unsupported('getMemoryDoctor');
+  }
+  getClients() {
+    return this.unsupported('getClients');
+  }
+  getClientById() {
+    return this.unsupported('getClientById');
+  }
+  killClient() {
+    return this.unsupported('killClient');
+  }
+  getAclLog() {
+    return this.unsupported('getAclLog');
+  }
+  resetAclLog() {
+    return this.unsupported('resetAclLog');
+  }
+  getAclUsers() {
+    return this.unsupported('getAclUsers');
+  }
+  getAclList() {
+    return this.unsupported('getAclList');
+  }
+  getRole() {
+    return this.unsupported('getRole');
+  }
+  getClusterInfo() {
+    return this.unsupported('getClusterInfo');
+  }
+  getClusterNodes() {
+    return this.unsupported('getClusterNodes');
+  }
+  getClusterShards() {
+    return this.unsupported('getClusterShards');
+  }
+  getSentinelMasters() {
+    return this.unsupported('getSentinelMasters');
+  }
+  getSentinelReplicas() {
+    return this.unsupported('getSentinelReplicas');
+  }
+  getSentinelPeers() {
+    return this.unsupported('getSentinelPeers');
+  }
+  getClusterSlotStats() {
+    return this.unsupported('getClusterSlotStats');
+  }
+  getConfigValue() {
+    return this.unsupported('getConfigValue');
+  }
+  getConfigValues() {
+    return this.unsupported('getConfigValues');
+  }
+  getDbSize() {
+    return this.unsupported('getDbSize');
+  }
+  getLastSaveTime() {
+    return this.unsupported('getLastSaveTime');
+  }
+  collectKeyAnalytics() {
+    return this.unsupported('collectKeyAnalytics');
+  }
+  getVectorIndexList() {
+    return this.unsupported('getVectorIndexList');
+  }
+  getVectorIndexInfo() {
+    return this.unsupported('getVectorIndexInfo');
+  }
+  getHashFieldBuffer() {
+    return this.unsupported('getHashFieldBuffer');
+  }
+  vectorSearch() {
+    return this.unsupported('vectorSearch');
+  }
+  textSearch() {
+    return this.unsupported('textSearch');
+  }
+  getTagValues() {
+    return this.unsupported('getTagValues');
+  }
+  getSearchConfig() {
+    return this.unsupported('getSearchConfig');
+  }
+  profileSearch() {
+    return this.unsupported('profileSearch');
+  }
+  call() {
+    return this.unsupported('call');
+  }
 
   private unsupported(method: string): Promise<never> {
     return Promise.reject(new ExternalConnectionUnsupportedError(method));

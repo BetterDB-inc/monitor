@@ -1,3 +1,4 @@
+import { bytesToHuman } from '../../common/utils/bytes-to-human';
 import { InfoParser } from './info.parser';
 
 /**
@@ -27,8 +28,22 @@ const SHARD_HEADER = /^shard\d+$/;
 
 // Host-wide values: shards on one host would be counted once per shard.
 const DROPPED = new Set(['total_system_memory', 'total_system_memory_human']);
-// The oldest save, and AOF on only if it is on everywhere.
-const MIN = new Set(['rdb_last_save_time', 'aof_enabled']);
+// The oldest save, AOF on only if it is on everywhere, and the shard furthest from done loading.
+const MIN = new Set([
+  'rdb_last_save_time',
+  'aof_enabled',
+  'loading_start_time',
+  'loading_loaded_perc',
+]);
+// Copied to every shard rather than split between them: FUNCTION LOAD and SCRIPT LOAD
+// reach every shard. Also the longest wait for a shard to finish loading.
+const LARGEST = new Set([
+  'number_of_functions',
+  'number_of_libraries',
+  'number_of_cached_scripts',
+  'loading_eta_seconds',
+  'aof_pending_rewrite',
+]);
 // Ratios, percentages, flags and the last/current operation: the worst shard.
 // A value taken from one shard keeps that shard's text.
 const MAX =
@@ -75,7 +90,8 @@ function foldSection(section: Record<string, string>): Record<string, string> {
       plain[key] = value;
     }
   }
-  if (byField.size === 0) return section;
+  // Plain fields alone, also when the shards had nothing to report (no errors yet).
+  if (byField.size === 0) return plain;
 
   for (const [field, values] of byField) {
     if (DROPPED.has(field) || field.endsWith('_human')) continue;
@@ -86,8 +102,8 @@ function foldSection(section: Record<string, string>): Record<string, string> {
   // Recomputed from the folded values rather than combined per shard.
   for (const field of byField.keys()) {
     if (field.endsWith('_human') && !DROPPED.has(field)) {
-      const bytes = Number(plain[field.slice(0, -'_human'.length)]);
-      if (Number.isFinite(bytes)) plain[field] = bytesToHuman(bytes);
+      const human = bytesToHuman(plain[field.slice(0, -'_human'.length)]);
+      if (human !== null) plain[field] = human;
     }
   }
   const rss = Number(plain.used_memory_rss);
@@ -103,7 +119,7 @@ function foldValue(field: string, values: string[]): string {
   if (nums.every((n) => Number.isFinite(n)) && values.every((v) => v.trim() !== '')) {
     if (field === 'maxmemory') return nums.includes(0) ? '0' : format(sum(nums));
     if (MIN.has(field)) return values[nums.indexOf(Math.min(...nums))];
-    if (MAX.test(field)) return values[nums.indexOf(Math.max(...nums))];
+    if (LARGEST.has(field) || MAX.test(field)) return values[nums.indexOf(Math.max(...nums))];
     return format(sum(nums));
   }
   if (values.every((v) => v.endsWith('%'))) {
@@ -156,16 +172,4 @@ function sum(nums: number[]): number {
 
 function format(n: number): string {
   return Number.isInteger(n) ? String(n) : n.toFixed(2);
-}
-
-/** Valkey's own `*_human` format: 1000B, 30.00K, 23.07M. */
-function bytesToHuman(bytes: number): string {
-  const units = ['B', 'K', 'M', 'G', 'T', 'P'];
-  let i = 0;
-  let v = bytes;
-  while (v >= 1024 && i < units.length - 1) {
-    v /= 1024;
-    i++;
-  }
-  return i === 0 ? `${bytes}B` : `${v.toFixed(2)}${units[i]}`;
 }
