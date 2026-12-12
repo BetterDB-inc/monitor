@@ -7908,7 +7908,11 @@ export class AnomalyService
 
   private unsavedUnresolvedEvents(source: string): AnomalyEvent[] {
     const held = new Map(
-      [...this.recentAnomalies, ...this.persistenceOutbox.unsavedAnomalies()].map((event) => [
+      [
+        ...this.recentAnomalies,
+        ...this.persistenceOutbox.unsavedAnomalies(),
+        ...this.fleetSpikes.pendingOf(source),
+      ].map((event) => [
         event.id,
         event,
       ]),

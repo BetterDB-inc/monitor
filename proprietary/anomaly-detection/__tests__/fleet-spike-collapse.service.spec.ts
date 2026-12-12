@@ -558,6 +558,33 @@ describe('AnomalyService: cluster-wide spike collapse', () => {
       expect(alerts()[0].clusterWide).toBeUndefined();
     });
 
+    it('placement sees a failure still held for grouping', async () => {
+      await build(THREE);
+      await pollAll(THREE);
+      setState(['n1'], 'fail');
+      await pollAll(THREE);
+      expect(alerts()).toHaveLength(0);
+
+      const signals = await service.placementOpenEvents(SEED);
+
+      expect(signals.map((signal) => signal.metricType)).toEqual([MetricType.CLUSTER_STATE]);
+    });
+
+    it('placement sees a recovery still held for grouping', async () => {
+      await build(THREE);
+      (service as any).storage.getAnomalyEvents.mockImplementation((options: object) =>
+        stored.getAnomalyEvents(options),
+      );
+      await pollAll(THREE);
+      setState(['n1'], 'fail');
+      await pollAll(THREE);
+      setState(['n1'], 'ok');
+      await pollAll(THREE);
+      expect(alerts().map((alert) => alert.severity)).toEqual([AnomalySeverity.CRITICAL]);
+
+      await expect(service.placementOpenEvents(SEED)).resolves.toEqual([]);
+    });
+
     it('a single node flipping to fail still pages', async () => {
       await build(THREE);
       await pollAll(THREE);
