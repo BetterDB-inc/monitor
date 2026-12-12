@@ -396,6 +396,17 @@ describe('AnomalyService: reading cluster-wide episodes', () => {
       expect(await ids('c1')).toContain('topology');
       expect(await ids('c2')).not.toContain('topology');
     });
+
+    it("a node's cached summary counts a seed-filed event about it", async () => {
+      (service as any).recentAnomalies.push(
+        row('seed-warning', 'seed', { node: { nodeId: 'n1', address: '10.0.0.1:6379', role: 'primary' } }),
+      );
+      const since = Date.now() - 60_000;
+      const n1 = await service.getSummary(since, undefined, 'c1');
+      const n2 = await service.getSummary(since, undefined, 'c2');
+      expect([n1.totalEvents, n1.bySeverity[AnomalySeverity.WARNING]]).toEqual([1, 1]);
+      expect([n2.totalEvents, n2.bySeverity[AnomalySeverity.WARNING]]).toEqual([0, 0]);
+    });
   });
 
   it('a stored leader keeps its cluster-wide fields', async () => {

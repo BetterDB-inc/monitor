@@ -13909,6 +13909,19 @@ export class AnomalyService
     return events.map((event) => this.withServedNode(event));
   }
 
+  private inConnectionOrAboutNode(
+    connectionId: string | undefined,
+    about: AnomalyQueryOptions['aboutNode'],
+  ): (event: AnomalyEvent) => boolean {
+    return (e) =>
+      !connectionId ||
+      e.connectionId === connectionId ||
+      (about !== undefined &&
+        e.connectionId !== undefined &&
+        about.connectionIds.includes(e.connectionId) &&
+        e.node?.nodeId === about.nodeId);
+  }
+
   private aboutNodeQueryOf(connectionId: string | undefined): Pick<AnomalyQueryOptions, 'aboutNode'> {
     if (!connectionId) return {};
     const nodeId = this.knownNodeIdOf(connectionId);
@@ -14015,14 +14028,7 @@ export class AnomalyService
     activeOnly: boolean,
     query: Pick<AnomalyQueryOptions, 'excludeFleetMembers' | 'fleetEpisodeId' | 'aboutNode'>,
   ): Promise<AnomalyEvent[]> {
-    const about = query.aboutNode;
-    const inConnection = (e: AnomalyEvent) =>
-      !connectionId ||
-      e.connectionId === connectionId ||
-      (about !== undefined &&
-        e.connectionId !== undefined &&
-        about.connectionIds.includes(e.connectionId) &&
-        e.node?.nodeId === about.nodeId);
+    const inConnection = this.inConnectionOrAboutNode(connectionId, query.aboutNode);
     const inFleetQuery = (e: AnomalyEvent) =>
       (!query.excludeFleetMembers || !e.fleetEpisodeId) &&
       (!query.fleetEpisodeId ||
@@ -16191,7 +16197,9 @@ export class AnomalyService
       let groups = [...this.recentGroups];
 
       if (connectionId) {
-        events = events.filter((e) => e.connectionId === connectionId);
+        events = events.filter(
+          this.inConnectionOrAboutNode(connectionId, this.aboutNodeQueryOf(connectionId).aboutNode),
+        );
         groups = groups.filter((g) => g.anomalies.some((a) => a.connectionId === connectionId));
       }
 
