@@ -16594,6 +16594,24 @@ describe('AnomalyService', () => {
 
         expect(isResolved(leader.id)).toBe(false);
       });
+
+      it('a live member whose save is still queued holds the leader', async () => {
+        await loseQuorum(NODES);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        const members = service.getRecentEvents().filter((event) => event.fleetEpisodeId === leader.id);
+        const outbox = (service as any).persistenceOutbox;
+        members.forEach((member) => {
+          const cached = (service as any).recentAnomalies.find((event: AnomalyEvent) => event.id === member.id);
+          outbox.enqueueSave(cached, undefined, now);
+          (service as any).lastPolledAt.set(member.connectionId, now);
+        });
+        (service as any).keepRecentAnomalies((event: AnomalyEvent) => event.fleetEpisodeId !== leader.id);
+
+        setRole([leader.connectionId!], 'leader');
+        await pollAll([leader.connectionId!]);
+
+        expect(isResolved(leader.id)).toBe(false);
+      });
     });
   });
 

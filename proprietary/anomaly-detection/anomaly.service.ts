@@ -6672,7 +6672,9 @@ export class AnomalyService
     }
     return (
       [...readMembers].some((connectionId) => this.isLiveRaftNode(connectionId)) ||
-      this.recentAnomalies.some((e) => !e.resolved && !read.has(e.id) && holds(e))
+      [...this.recentAnomalies, ...this.persistenceOutbox.unsavedAnomalies()].some(
+        (e) => !e.resolved && !read.has(e.id) && holds(e),
+      )
     );
   }
 
