@@ -6,8 +6,10 @@ jest.mock('iovalkey');
 
 // Settings that differ between the proxy's nodes, so CONFIG GET of them fails.
 let probeDiffers = false;
-const PER_NODE = new Set(['save', 'maxmemory-policy']);
+let PER_NODE = new Set(['save', 'maxmemory-policy']);
 const NOT_SAME = () => new Error('ERR all responses not same');
+// A key whose CONFIG GET fails on a node for another reason.
+let brokenKey = '';
 
 function makeAdapter(isProxy: boolean) {
   const asked: string[] = [];
@@ -17,7 +19,13 @@ function makeAdapter(isProxy: boolean) {
       return pipeline;
     }),
     exec: jest.fn(async () =>
-      asked.map((key) => (PER_NODE.has(key) ? [NOT_SAME(), null] : [null, [key, `v-${key}`]])),
+      asked.map((key) =>
+        key === brokenKey
+          ? [new Error('ERR connection lost'), null]
+          : PER_NODE.has(key)
+            ? [NOT_SAME(), null]
+            : [null, [key, `v-${key}`]],
+      ),
     ),
   };
   const client = {
@@ -27,10 +35,11 @@ function makeAdapter(isProxy: boolean) {
     connect: jest.fn().mockResolvedValue(undefined),
     quit: jest.fn().mockResolvedValue(undefined),
     disconnect: jest.fn(),
-    config: jest.fn(async (_get: string, pattern: string) => {
-      if (pattern === '*' || PER_NODE.has(pattern) || (probeDiffers && pattern === 'maxmemory'))
+    config: jest.fn(async (_get: string, ...keys: string[]) => {
+      if (keys.includes('*') || keys.some((key) => PER_NODE.has(key) || key === brokenKey))
         throw NOT_SAME();
-      return [pattern, '0'];
+      if (probeDiffers && keys.includes('maxmemory')) throw NOT_SAME();
+      return keys.flatMap((key) => [key, `v-${key}`]);
     }),
     call: jest.fn().mockRejectedValue(new Error('unknown command')),
     pipeline: jest.fn(() => pipeline),
@@ -55,6 +64,37 @@ function makeAdapter(isProxy: boolean) {
 describe('CONFIG GET through valkey-proxy', () => {
   beforeEach(() => {
     probeDiffers = false;
+    PER_NODE = new Set(['save', 'maxmemory-policy']);
+    brokenKey = '';
+  });
+
+  it('asks every setting in one CONFIG GET when the nodes agree', async () => {
+    PER_NODE = new Set();
+    const { client, adapter } = makeAdapter(true);
+    await adapter.connect();
+    client.config.mockClear();
+
+    const config = await adapter.getConfigValues('*');
+
+    expect(client.config).toHaveBeenCalledTimes(1);
+    expect(client.pipeline).not.toHaveBeenCalled();
+    expect(Object.keys(config)).toHaveLength(proxyConfigKeys('*').length);
+  });
+
+  it('passes on an error other than the nodes disagreeing', async () => {
+    brokenKey = 'hz';
+    const { adapter } = makeAdapter(true);
+    await adapter.connect();
+
+    await expect(adapter.getConfigValues('*')).rejects.toThrow('connection lost');
+  });
+
+  it('reads one setting, and gives null for one that differs between nodes', async () => {
+    const { adapter } = makeAdapter(true);
+    await adapter.connect();
+
+    expect(await adapter.getConfigValue('maxmemory')).toBe('v-maxmemory');
+    expect(await adapter.getConfigValue('save')).toBeNull();
   });
 
   it('asks the settings one by one, and reports the ones that differ between nodes', async () => {

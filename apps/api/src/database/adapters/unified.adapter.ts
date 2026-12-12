@@ -1226,6 +1226,10 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
   }
 
   async getConfigValue(parameter: string): Promise<string | null> {
+    if (this.isProxy) {
+      const value = (await this.getProxyConfigValues(parameter))[parameter];
+      return value && value !== DIFFERS_BETWEEN_NODES ? value : null;
+    }
     const result = (await this.client.config('GET', parameter)) as string[];
     const config = MetricsParser.parseConfigGet(result);
     return config[parameter] || null;
@@ -1240,18 +1244,25 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
   /**
    * valkey-proxy answers CONFIG GET only when every node gives the same reply,
    * so a glob over per-node settings (port, dir) always fails. Its settings are
-   * asked one by one, and one that differs between nodes is reported as such.
+   * asked in one CONFIG GET, and one by one when that fails, so a setting that
+   * differs between nodes is reported as such and the rest are still read.
    */
   private async getProxyConfigValues(pattern: string): Promise<ConfigGetResponse> {
     const keys = /[*?[]/.test(pattern) ? proxyConfigKeys(pattern) : [pattern];
+    if (keys.length === 0) return {};
+    try {
+      return MetricsParser.parseConfigGet((await this.client.config('GET', ...keys)) as string[]);
+    } catch (error) {
+      if (!isNotSameError(error)) throw error;
+    }
     const pipeline = this.client.pipeline();
     for (const key of keys) pipeline.config('GET', key);
     const config: ConfigGetResponse = {};
-    const replies = (await pipeline.exec()) ?? [];
-    replies.forEach(([err, result], i) => {
+    for (const [i, [err, result]] of ((await pipeline.exec()) ?? []).entries()) {
       if (!err) Object.assign(config, MetricsParser.parseConfigGet(result as string[]));
       else if (isNotSameError(err)) config[keys[i]] = DIFFERS_BETWEEN_NODES;
-    });
+      else throw err;
+    }
     return config;
   }
 
