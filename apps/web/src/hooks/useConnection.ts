@@ -38,6 +38,7 @@ export interface Connection {
     version: string;
     clusterEnabled?: boolean;
     isSentinel?: boolean;
+    isProxy?: boolean;
   };
   connectionType?: 'direct' | 'agent' | 'external';
   dialsDataNodes?: boolean;
