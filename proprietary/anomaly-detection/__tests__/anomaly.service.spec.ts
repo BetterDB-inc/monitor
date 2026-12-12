@@ -16433,14 +16433,16 @@ describe('AnomalyService', () => {
       });
 
       it('a dismissal made while a retried close waits on its member read still saves', async () => {
-        await loseQuorum(['r0']);
-        const [leader] = webhooks(AnomalySeverity.CRITICAL);
-        setRole(['r1'], 'pre-candidate');
-        await pollAll();
-        now += 61_000;
+        await loseQuorum(['r0', 'r1']);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        const member = ['r0', 'r1'].find((id) => id !== leader.connectionId)!;
+        now += 5_000;
+        (service as any).lastPolledAt.set(member, now - 10 * (service as any).getIntervalMs());
         storage.resolveAnomaly.mockRejectedValueOnce(new Error('storage down'));
-        setRole(['r0'], 'leader');
-        await pollAll(['r0', 'r1']);
+        setRole([leader.connectionId!], 'leader');
+        await pollAll([leader.connectionId!]);
+        expect(isResolved(leader.id)).toBe(false);
+        await pollAll([member]);
         let release: (() => void) | undefined;
         storage.getAnomalyEvents.mockImplementation((options: Record<string, unknown>) =>
           options.fleetEpisodeId && !options.excludeFleetMembers && !release
@@ -16509,6 +16511,46 @@ describe('AnomalyService', () => {
         expect((await activeFeed()).map((event) => event.id)).toEqual([leader.id]);
         const saved = storage.saveAnomalyEvent.mock.calls.map(([event]) => event).filter((event) => event.id === leader.id);
         expect(saved[saved.length - 1]).toEqual(expect.objectContaining({ resolved: false, affectedConnections: 2 }));
+      });
+
+      it('a node that joins after a failed close and a failed count update keeps the leader open', async () => {
+        await loseQuorum(['r0']);
+        const [leader] = webhooks(AnomalySeverity.CRITICAL);
+        setRole(['r1', 'r2'], 'pre-candidate');
+        await pollAll();
+        now += 61_000;
+        storage.resolveAnomaly.mockRejectedValueOnce(new Error('storage down'));
+        setRole(['r0'], 'leader');
+        await pollAll(['r0']);
+        let rewriteFailed = false;
+        storage.saveAnomalyEvent.mockImplementation(async (event: { id: string }) => {
+          if (event.id === leader.id && !rewriteFailed) {
+            rewriteFailed = true;
+            throw new Error('storage down');
+          }
+        });
+        await pollAll(['r1']);
+        expect(rewriteFailed).toBe(true);
+        expect(isResolved(leader.id)).toBe(false);
+
+        await pollAll(['r2']);
+        await nextTurn();
+
+        expect(isResolved(leader.id)).toBe(false);
+        expect((await activeFeed()).map((event) => event.id)).toEqual([leader.id]);
+
+        await (service as any).outboxTick();
+
+        expect(isResolved(leader.id)).toBe(false);
+        expect((await activeFeed()).map((event) => event.id)).toEqual([leader.id]);
+        const saved = storage.saveAnomalyEvent.mock.calls.map(([event]) => event).filter((event) => event.id === leader.id);
+        expect(saved.some((event) => event.resolved)).toBe(false);
+        expect(saved[saved.length - 1]).toEqual(expect.objectContaining({ resolved: false, affectedConnections: 3 }));
+        const members = service
+          .getRecentEvents()
+          .filter((event) => event.fleetEpisodeId === leader.id && !event.resolved)
+          .map((event) => event.connectionId);
+        expect(members.sort()).toEqual(['r1', 'r2']);
       });
 
       it('an existing member that polls while the leader close is writing keeps an active alert', async () => {

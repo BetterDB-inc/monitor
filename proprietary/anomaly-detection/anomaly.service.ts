@@ -11744,6 +11744,7 @@ export class AnomalyService
   }
 
   private updateFleetLeader(leader: AnomalyEvent): void {
+    if (this.automaticRaftLeaderClose(leader.id)) this.reopenRaftLeader(leader);
     this.persistAnomaly(leader, this.spikeContexts.get(leader)).catch((err) => {
       this.logger.error(`Failed to update fleet alert ${leader.id}`, err);
       this.persistenceOutbox.enqueueRewrite(leader, Date.now());
@@ -12095,10 +12096,7 @@ export class AnomalyService
       return true;
     }
     if (outcome === 'held') {
-      this.raftCloses.delete(entry.id);
-      entry.anomaly.resolved = false;
-      entry.anomaly.resolvedAt = undefined;
-      entry.onCloseDrop = undefined;
+      this.reopenRaftLeader(entry.anomaly);
       try {
         await this.persistAnomaly(entry.anomaly, entry.ctx);
         return true;
@@ -12111,10 +12109,20 @@ export class AnomalyService
     return false;
   }
 
+  private automaticRaftLeaderClose(id: string): boolean {
+    const close = this.raftCloses.get(id);
+    return close !== undefined && !close.leaderId && this.connectionRegistry.getConfig(close.connectionId) !== undefined;
+  }
+
+  private reopenRaftLeader(leader: AnomalyEvent): void {
+    this.raftCloses.delete(leader.id);
+    this.persistenceOutbox.dropClose(leader.id);
+    leader.resolved = false;
+    leader.resolvedAt = undefined;
+  }
+
   private async retryPersistence(entry: OutboxEntry): Promise<boolean> {
-    const close = this.raftCloses.get(entry.id);
-    const leaderClose =
-      close !== undefined && !close.leaderId && this.connectionRegistry.getConfig(close.connectionId) !== undefined;
+    const leaderClose = this.automaticRaftLeaderClose(entry.id);
     if (entry.kind === 'resolve') {
       let outcome = leaderClose ? await this.closeRaftLeader(entry.id) : await this.resolveAnomalyOutcome(entry.id);
       if (outcome === 'held' && this.dismissals.has(entry.id)) outcome = await this.resolveAnomalyOutcome(entry.id);
