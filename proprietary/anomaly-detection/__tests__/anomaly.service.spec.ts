@@ -16569,6 +16569,31 @@ describe('AnomalyService', () => {
 
         expect(isResolved(leader.id)).toBe(false);
       });
+
+      it('a member that polls again during a later page read still holds the leader', async () => {
+        await loseQuorum(NODES);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        const members = service.getRecentEvents().filter((event) => event.fleetEpisodeId === leader.id);
+        const gone = Array.from({ length: 500 }, (_, i) => ({
+          ...members[0],
+          id: `gone-row-${i}`,
+          connectionId: `gone-${i}`,
+          timestamp: now + i + 1,
+        }));
+        const rows = [...members, ...gone];
+        (service as any).keepRecentAnomalies((event: AnomalyEvent) => event.fleetEpisodeId !== leader.id);
+        storage.getAnomalyEvents.mockImplementation(async (options: Record<string, any>) => {
+          if (options.fleetEpisodeId !== leader.id || options.excludeFleetMembers) return [];
+          if (options.after) members.forEach((member) => (service as any).lastPolledAt.set(member.connectionId, now));
+          const start = options.after ? rows.findIndex((row) => row.id === options.after.id) + 1 : 0;
+          return rows.slice(start, start + options.limit);
+        });
+
+        setRole([leader.connectionId!], 'leader');
+        await pollAll([leader.connectionId!]);
+
+        expect(isResolved(leader.id)).toBe(false);
+      });
     });
   });
 

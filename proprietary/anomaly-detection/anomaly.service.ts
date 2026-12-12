@@ -6647,6 +6647,7 @@ export class AnomalyService
     const holds = (e: { fleetEpisodeId?: string; connectionId?: string }) =>
       e.fleetEpisodeId === leaderId && e.connectionId !== undefined && this.isLiveRaftNode(e.connectionId);
     const read = new Set<string>();
+    const readMembers = new Set<string>();
     let after: AnomalyEventCursor | undefined;
     try {
       for (;;) {
@@ -6659,14 +6660,20 @@ export class AnomalyService
           after,
         });
         if (page.some(holds)) return true;
-        page.forEach((row) => read.add(row.id));
+        for (const row of page) {
+          read.add(row.id);
+          if (row.fleetEpisodeId === leaderId && row.connectionId) readMembers.add(row.connectionId);
+        }
         if (page.length < FLEET_MEMBER_PAGE_SIZE) break;
         after = page[page.length - 1];
       }
     } catch {
       return undefined;
     }
-    return this.recentAnomalies.some((e) => !e.resolved && !read.has(e.id) && holds(e));
+    return (
+      [...readMembers].some((connectionId) => this.isLiveRaftNode(connectionId)) ||
+      this.recentAnomalies.some((e) => !e.resolved && !read.has(e.id) && holds(e))
+    );
   }
 
   private isLiveRaftNode(connectionId: string): boolean {
