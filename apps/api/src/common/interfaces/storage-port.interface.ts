@@ -313,6 +313,11 @@ export interface AnomalyScopeFilter {
   connectionIds: string[];
 }
 
+export interface AnomalyAboutNodeFilter {
+  nodeId: string;
+  connectionIds: string[];
+}
+
 export interface AnomalyQueryOptions {
   startTime?: number;
   endTime?: number;
@@ -323,6 +328,7 @@ export interface AnomalyQueryOptions {
   limit?: number;
   offset?: number;
   connectionId?: string;
+  aboutNode?: AnomalyAboutNodeFilter;
   order?: 'asc' | 'desc';
   after?: AnomalyEventCursor;
   scope?: AnomalyScopeFilter;
@@ -338,7 +344,7 @@ export interface AnomalyQueryOptions {
 export interface CorrelatedGroupQueryOptions
   extends Omit<
     AnomalyQueryOptions,
-    'metricType' | 'resolved' | 'order' | 'after' | 'nodeAddr' | 'commands' | 'dedupeKeys'
+    'metricType' | 'resolved' | 'order' | 'after' | 'nodeAddr' | 'commands' | 'dedupeKeys' | 'aboutNode'
   > {
   patterns?: string[];
   involvingConnectionId?: string;

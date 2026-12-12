@@ -371,6 +371,44 @@ describe('AnomalyService: reading cluster-wide episodes', () => {
     });
   });
 
+  describe('node view', () => {
+    beforeEach(async () => {
+      const keys = (service as any).connectionClusterKeys as Map<string, string>;
+      for (const id of ['seed', 'c1', 'c2']) keys.set(id, 'cluster-a');
+      const observed: Record<string, string> = { c1: 'n1', c2: 'n2' };
+      (service['connectionRegistry'].getObservedNodeId as jest.Mock).mockImplementation((id: string) => observed[id]);
+      await storage.saveAnomalyEvent(
+        row('topology', 'seed', { node: { nodeId: 'n1', address: '10.0.0.1:6379', role: 'primary' } }),
+        'seed',
+      );
+    });
+
+    it("a node's list includes a seed-filed topology event about it", async () => {
+      expect(await ids('c1')).toContain('topology');
+      expect(await ids('c2')).not.toContain('topology');
+    });
+
+    it("a node's list includes events filed under its seed before the seed is polled", async () => {
+      ((service as any).connectionClusterKeys as Map<string, string>).delete('seed');
+      (service as any).clusterIdentity = {
+        eventConnectionOf: jest.fn((id: string) => (id === 'c1' || id === 'c2' ? 'seed' : id)),
+      };
+      expect(await ids('c1')).toContain('topology');
+      expect(await ids('c2')).not.toContain('topology');
+    });
+
+    it("a node's cached summary counts a seed-filed event about it", async () => {
+      (service as any).recentAnomalies.push(
+        row('seed-warning', 'seed', { node: { nodeId: 'n1', address: '10.0.0.1:6379', role: 'primary' } }),
+      );
+      const since = Date.now() - 60_000;
+      const n1 = await service.getSummary(since, undefined, 'c1');
+      const n2 = await service.getSummary(since, undefined, 'c2');
+      expect([n1.totalEvents, n1.bySeverity[AnomalySeverity.WARNING]]).toEqual([1, 1]);
+      expect([n2.totalEvents, n2.bySeverity[AnomalySeverity.WARNING]]).toEqual([0, 0]);
+    });
+  });
+
   it('a stored leader keeps its cluster-wide fields', async () => {
     const [lead] = await service.getRecentAnomalies(undefined, undefined, undefined, undefined, 100, 'n0');
     expect(lead).toEqual(expect.objectContaining({ clusterWide: true, affectedConnections: 3, scopeConnections: 4 }));
