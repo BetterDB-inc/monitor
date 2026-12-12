@@ -693,9 +693,15 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
 
   async getInfo(sections?: string[]): Promise<Record<string, unknown>> {
     if (this.isProxy) {
-      // One INFO for all sections, so the proxy asks each shard once.
+      // One INFO for all sections, so the proxy asks each shard once. The
+      // proxy section says whether every shard answered.
       const wanted = sections?.length ? sections : PROXY_DEFAULT_INFO_SECTIONS;
-      return foldProxyShards(InfoParser.parse((await this.client.call('INFO', ...wanted)) as string));
+      const askedProxy = wanted.some((s) => s.toLowerCase() === 'proxy');
+      const info = foldProxyShards(
+        InfoParser.parse((await this.client.call('INFO', ...wanted, ...(askedProxy ? [] : ['proxy']))) as string),
+      );
+      if (!askedProxy) delete info.proxy;
+      return info;
     }
     let infoString: string;
     if (sections && sections.length > 1) {

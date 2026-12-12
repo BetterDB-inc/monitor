@@ -38,11 +38,21 @@ const PROXY_INFO = [
   'shard0_loading:0',
   'shard0_rdb_changes_since_last_save:5',
   'shard0_rdb_last_save_time:1700000100',
+  'shard0_rdb_current_bgsave_time_sec:-1',
+  'shard0_aof_current_rewrite_time_sec:-1',
+  'shard0_rdb_last_cow_size:4096',
+  'shard0_aof_last_cow_size:0',
+  'shard0_module_fork_last_cow_size:0',
   'shard0_rdb_last_bgsave_status:ok',
   'shard1:addr=127.0.0.1:7002,node_id=bbb,status=ok',
   'shard1_loading:1',
   'shard1_rdb_changes_since_last_save:7',
   'shard1_rdb_last_save_time:1700000000',
+  'shard1_rdb_current_bgsave_time_sec:10',
+  'shard1_aof_current_rewrite_time_sec:-1',
+  'shard1_rdb_last_cow_size:8192',
+  'shard1_aof_last_cow_size:2048',
+  'shard1_module_fork_last_cow_size:0',
   'shard1_rdb_last_bgsave_status:err',
   '',
   '# Stats',
@@ -126,6 +136,25 @@ describe('foldProxyShards', () => {
     expect(stats.instantaneous_ops_per_sec).toBe('150');
     expect(stats.keyspace_hits).toBe('40');
     expect(stats.latest_fork_usec).toBe('900');
+  });
+
+  it('takes the longest running save and the largest copy-on-write', () => {
+    const persistence = section('persistence');
+    expect(persistence.rdb_current_bgsave_time_sec).toBe('10');
+    expect(persistence.aof_current_rewrite_time_sec).toBe('-1');
+    expect(persistence.rdb_last_cow_size).toBe('8192');
+    expect(persistence.aof_last_cow_size).toBe('2048');
+    expect(persistence.module_fork_last_cow_size).toBe('0');
+  });
+
+  it('fails when a shard did not answer', () => {
+    const failedShard = PROXY_INFO.replace(
+      'shard1:addr=127.0.0.1:7002,node_id=bbb,status=ok',
+      'shard1:addr=127.0.0.1:7002,node_id=bbb,status=error',
+    );
+    expect(() => foldProxyShards(InfoParser.parse(failedShard))).toThrow('shard1');
+    const failedSum = `${PROXY_INFO}# Proxy\r\ninfo_shards_queried:2\r\ninfo_shards_failed:1\r\n`;
+    expect(() => foldProxyShards(InfoParser.parse(failedSum))).toThrow('1 shard(s)');
   });
 
   it('sums command stats and recomputes usec_per_call', () => {

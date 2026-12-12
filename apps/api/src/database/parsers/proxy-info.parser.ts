@@ -32,15 +32,22 @@ const MIN = new Set(['rdb_last_save_time', 'aof_enabled']);
 // Ratios, percentages, flags and the last/current operation: the worst shard.
 // A value taken from one shard keeps that shard's text.
 const MAX =
-  /_ratio$|_perc$|^latest_|^current_|_last_.*(_time_sec|_cow_size)$|_in_progress$|^loading$|^async_loading$|_running$|_scheduled$|^instantaneous_eventloop_duration/;
+  /_ratio$|_perc$|^latest_|^current_|_current_.*_time_sec$|_last_(.*_)?(time_sec|cow_size)$|_in_progress$|^loading$|^async_loading$|_running$|_scheduled$|^instantaneous_eventloop_duration/;
 
 /** True when INFO server comes from valkey-proxy. */
 export function isProxyServer(server: Record<string, unknown> | undefined): boolean {
   return typeof server?.proxy_version === 'string';
 }
 
-/** Folds every section's `shard<idx>_` fields into plain fields. Sections without them are kept as they are. */
+/**
+ * Folds every section's `shard<idx>_` fields into plain fields. Sections without them are kept as they are.
+ * Throws when a shard didn't answer, as the sums would then be missing that shard.
+ */
 export function foldProxyShards(info: Record<string, unknown>): Record<string, unknown> {
+  const failed = Number(
+    (info.proxy as Record<string, string> | undefined)?.info_shards_failed ?? 0,
+  );
+  if (failed > 0) throw new Error(`valkey-proxy couldn't read INFO from ${failed} shard(s)`);
   const out: Record<string, unknown> = {};
   for (const [name, section] of Object.entries(info)) {
     out[name] =
@@ -60,7 +67,11 @@ function foldSection(section: Record<string, string>): Record<string, string> {
       const values = byField.get(m[2]) ?? [];
       values.push(value);
       byField.set(m[2], values);
-    } else if (!SHARD_HEADER.test(key)) {
+    } else if (SHARD_HEADER.test(key)) {
+      if (!/(^|,)status=ok(,|$)/.test(value)) {
+        throw new Error(`valkey-proxy couldn't read INFO from ${key}`);
+      }
+    } else {
       plain[key] = value;
     }
   }
