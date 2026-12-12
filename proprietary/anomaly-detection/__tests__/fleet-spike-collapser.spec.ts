@@ -720,6 +720,22 @@ describe('FleetSpikeCollapser', () => {
       expect(updated).toHaveLength(0);
     });
 
+    it('a removed alias keeps its node when another node joins', () => {
+      nodeKeys = { c0: 'n0', c1: 'n1', alias: 'n1' };
+      const c = make(WINDOW, outages());
+      ['c0', 'c1', 'alias'].forEach((id) => c.offer(fail(id)));
+      jest.advanceTimersByTime(WINDOW);
+      const leader = emitted.find((e) => e.notify)!.anomaly;
+      expect(leader.affectedConnections).toBe(2);
+      delete nodeKeys.alias;
+      gone.add('alias');
+
+      c.offer(fail('c2'));
+
+      expect(leader.affectedConnections).toBe(3);
+      expect(leader.message.startsWith('Cluster state is fail on 3 of 36 nodes')).toBe(true);
+    });
+
     it('hasPending is true only inside the window', () => {
       const c = make(WINDOW, outages());
       c.offer(fail('c0'));

@@ -50,6 +50,7 @@ interface Outage {
   example: string;
   scope: string;
   connections: Set<string>;
+  nodes: Map<string, string>;
   minNodes: number;
   policy: FleetOutagePolicy;
 }
@@ -213,9 +214,9 @@ export class FleetSpikeCollapser {
     }
     const audience = hold.notified.has(connectionId) ? undefined : [connectionId];
     hold.notified.add(connectionId);
-    const counted = new Set([...outage.connections].map((id) => this.deps.nodeKeyOf(id)));
+    const counted = new Set([...outage.connections].map((id) => this.nodeOf(outage, id)));
     outage.connections.add(connectionId);
-    const nodeKey = this.deps.nodeKeyOf(connectionId);
+    const nodeKey = this.nodeOf(outage, connectionId);
     if (counted.has(nodeKey)) {
       this.deps.emit(anomaly, false, audience);
       return;
@@ -234,6 +235,13 @@ export class FleetSpikeCollapser {
     }
     this.deps.emit(anomaly, false, audience);
     this.deps.update(leader);
+  }
+
+  private nodeOf(outage: Outage, connectionId: string): string {
+    const current = this.deps.nodeKeyOf(connectionId);
+    const node = current === connectionId ? (outage.nodes.get(connectionId) ?? current) : current;
+    outage.nodes.set(connectionId, node);
+    return node;
   }
 
   private close(key: string): void {
@@ -281,6 +289,9 @@ export class FleetSpikeCollapser {
         this.deps.emit(finding, false);
       });
     if (episode.recovered) return;
+    const connections = episode.findings
+      .map((finding) => finding.connectionId)
+      .filter((id): id is string => id !== undefined);
     this.holds.set(key, {
       leaderId: leader.id,
       notified: new Set([leader.connectionId, ...audience].filter((id): id is string => id !== undefined)),
@@ -293,11 +304,8 @@ export class FleetSpikeCollapser {
         leader,
         example,
         scope: episode.scope,
-        connections: new Set(
-          episode.findings
-            .map((finding) => finding.connectionId)
-            .filter((id): id is string => id !== undefined),
-        ),
+        connections: new Set(connections),
+        nodes: new Map(connections.map((id) => [id, this.deps.nodeKeyOf(id)])),
         minNodes: grouping.minNodes,
         policy: outage,
       },
