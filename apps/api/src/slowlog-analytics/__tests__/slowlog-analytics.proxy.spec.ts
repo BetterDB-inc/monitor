@@ -151,6 +151,19 @@ describe('SlowLogAnalyticsService through valkey-proxy', () => {
     expect(service['externalEntryCounts'].get('conn')).toBe((counted ?? 0) + 1);
   });
 
+  it("doesn't count a failed-over shard's older entries as new", async () => {
+    log = [entry(1, 1000, 'KEYS')];
+    await poll();
+    const counted = service['externalEntryCounts'].get('conn');
+    // The run id the adapter makes from the shards' node ids changes on a failover.
+    runId = 'proxy-run-after-failover';
+    log = [entry(1, 1000, 'KEYS'), entry(7, 900, 'SORT')];
+    await poll();
+
+    expect(await stored()).toEqual(['1:KEYS', '7:SORT']);
+    expect(service['externalEntryCounts'].get('conn')).toBe(counted);
+  });
+
   it('stores nothing twice when the proxy restarts', async () => {
     log = [entry(1, 1000, 'KEYS')];
     await poll();

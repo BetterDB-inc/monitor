@@ -7,6 +7,7 @@ const PROXY_INFO = [
   'valkey_version:9.1.0',
   'server_mode:standalone',
   'proxy_version:0.1.0',
+  'run_id:proxyrun',
   '',
   '# Clients',
   'connected_clients:3',
@@ -96,6 +97,27 @@ describe('foldProxyShards', () => {
   it('recognizes valkey-proxy from INFO server', () => {
     expect(isProxyServer(section('server'))).toBe(true);
     expect(isProxyServer({ valkey_version: '9.1.0' })).toBe(false);
+  });
+
+  it('changes the run id when a shard fails over, and keeps the proxy run id', () => {
+    const server = section('server');
+    expect(server.proxy_run_id).toBe('proxyrun');
+    expect(server.run_id).toMatch(/^[0-9a-f]{40}$/);
+    const failedOver = foldProxyShards(
+      InfoParser.parse(PROXY_INFO.replaceAll('node_id=bbb', 'node_id=ccc')),
+    );
+    const after = failedOver.server as Record<string, string>;
+    expect(after.proxy_run_id).toBe('proxyrun');
+    expect(after.run_id).not.toBe(server.run_id);
+    const again = foldProxyShards(InfoParser.parse(PROXY_INFO)).server as Record<string, string>;
+    expect(again.run_id).toBe(server.run_id);
+  });
+
+  it('keeps the proxy run id when INFO lists no shards', () => {
+    const only = foldProxyShards(
+      InfoParser.parse('# Server\r\nproxy_version:0.1.0\r\nrun_id:proxyrun\r\n'),
+    );
+    expect(only.server).toEqual({ proxy_version: '0.1.0', run_id: 'proxyrun' });
   });
 
   it('keeps the sections the proxy answers itself', () => {
