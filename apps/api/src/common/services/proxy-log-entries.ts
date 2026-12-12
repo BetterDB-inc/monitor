@@ -17,15 +17,16 @@ export function isProxyClient(client: Pick<DatabasePort, 'getCapabilities'>): bo
   }
 }
 
+// JSON keeps each argument separate: `SET a b` and `SET "a b"` differ.
 function entryKey(entry: SlowLogEntry): string {
-  return [
+  return JSON.stringify([
     entry.timestamp,
     entry.duration,
     entry.id,
-    entry.command.join(' '),
+    entry.command,
     entry.clientAddress,
     entry.clientName,
-  ].join('\u0000');
+  ]);
 }
 
 function entryHash(entry: SlowLogEntry): string {

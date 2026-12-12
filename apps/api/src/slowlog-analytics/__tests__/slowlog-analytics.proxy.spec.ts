@@ -85,6 +85,16 @@ describe('SlowLogAnalyticsService through valkey-proxy', () => {
     expect(await stored()).toEqual(['4:LRANGE', '5:KEYS', '5:SORT']);
   });
 
+  it('tells apart entries whose arguments differ only in where they split', async () => {
+    log = [
+      { ...entry(5, 1000, 'SET'), command: ['SET', 'a', 'b'] },
+      { ...entry(5, 1000, 'SET'), command: ['SET', 'a b'] },
+    ];
+    await poll();
+
+    expect(await repo.getSlowLogEntries({ connectionId: 'conn', limit: 1000 })).toHaveLength(2);
+  });
+
   it('stores a new entry whose id is lower than one already seen', async () => {
     log = [entry(9, 1000, 'KEYS')];
     await poll();
