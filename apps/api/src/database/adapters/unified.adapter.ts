@@ -810,9 +810,12 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
       hasSlotStats: slotStats,
       hasCommandLog: isValkey && (majorVersion > 8 || (majorVersion === 8 && minorVersion >= 1)), // Still Valkey-only
       hasClusterSlotStats: slotStats,
-      hasLatencyMonitor: true,
+      // valkey-proxy doesn't answer LATENCY or MEMORY DOCTOR. It answers ACL
+      // USERS and ACL LIST, which the config monitor reads under hasAclLog, but
+      // not ACL LOG, which the runtime capability tracker turns off on its own.
+      hasLatencyMonitor: !this.isProxy,
       hasAclLog: majorVersion >= 6,
-      hasMemoryDoctor: true,
+      hasMemoryDoctor: !this.isProxy,
       hasConfig,
       hasVectorSearch,
       clusterEnabled,
