@@ -6,6 +6,7 @@ import {
   DatabaseCapabilities,
 } from '../../common/interfaces/database-port.interface';
 import { InfoParser } from '../parsers/info.parser';
+import { foldProxyShards, isProxyServer, PROXY_DEFAULT_INFO_SECTIONS } from '../parsers/proxy-info.parser';
 import { MetricsParser } from '../parsers/metrics.parser';
 import { parseKeyspaceDatabases, type KeyspaceDatabase } from '../parsers/keyspace-databases';
 import { CLUSTER_TOTAL_SLOTS } from '../../common/constants/cluster.constants';
@@ -160,6 +161,8 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
   }
   private connected: boolean = false;
   private capabilities: DatabaseCapabilities | null = null;
+  // valkey-proxy lists backend INFO per shard (see proxy-info.parser.ts).
+  private isProxy = false;
   private readonly config: UnifiedDatabaseAdapterConfig;
   private cliClient: Valkey | null = null;
   private readonly connectionId: string;
@@ -689,6 +692,11 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
   }
 
   async getInfo(sections?: string[]): Promise<Record<string, unknown>> {
+    if (this.isProxy) {
+      // One INFO for all sections, so the proxy asks each shard once.
+      const wanted = sections?.length ? sections : PROXY_DEFAULT_INFO_SECTIONS;
+      return foldProxyShards(InfoParser.parse((await this.client.call('INFO', ...wanted)) as string));
+    }
     let infoString: string;
     if (sections && sections.length > 1) {
       // Passing MULTIPLE sections to a single INFO call is a Redis 7.0+/Valkey
@@ -719,6 +727,7 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
   private async detectCapabilities(): Promise<void> {
     const info = await this.getInfo(['server']);
     const version = InfoParser.getVersion(info);
+    this.isProxy = isProxyServer(info.server as Record<string, unknown> | undefined);
 
     if (!version) {
       throw new Error('Could not detect database version');
@@ -802,6 +811,7 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
       hasVectorSearch,
       clusterEnabled,
       clusterProbeFailed,
+      isProxy: this.isProxy,
       // Non-Sentinel path: a Sentinel connection returns early above with
       // isSentinel: true, so reaching here means this is not a Sentinel.
       isSentinel: false,

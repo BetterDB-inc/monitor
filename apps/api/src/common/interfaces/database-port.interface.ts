@@ -48,6 +48,8 @@ export interface DatabaseCapabilities {
    * recognized without a fresh INFO.
    */
   isSentinel?: boolean;
+  /** True when the server is valkey-proxy (INFO server has `proxy_version`). */
+  isProxy?: boolean;
 }
 
 export interface DatabasePort {
