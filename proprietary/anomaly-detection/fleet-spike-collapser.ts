@@ -62,6 +62,8 @@ interface Hold {
   extremeValue: number;
   until: number;
   outage?: Outage;
+  pauses: number;
+  waiting: AnomalyEvent[];
 }
 
 export class FleetSpikeCollapser {
@@ -83,7 +85,7 @@ export class FleetSpikeCollapser {
     }
     if (grouping.policy?.recoveryType && anomaly.anomalyType === grouping.policy.outageType) {
       const recoveryKey = this.keyOf(scope, anomaly.metricType, grouping.policy.recoveryType);
-      this.holds.delete(recoveryKey);
+      this.dropHold(recoveryKey);
       const recovering = this.episodes.get(recoveryKey);
       if (recovering) recovering.recovered = true;
       this.closeNow(recoveryKey);
@@ -99,6 +101,10 @@ export class FleetSpikeCollapser {
     const key = this.keyOf(scope, anomaly.metricType, anomaly.anomalyType);
     const hold = this.activeHold(key);
     if (hold && !this.escalates(anomaly, hold)) {
+      if (hold.pauses > 0) {
+        hold.waiting.push(anomaly);
+        return;
+      }
       anomaly.fleetEpisodeId = hold.leaderId;
       anomaly.fleetJoinedLate = true;
       if (hold.outage) {
@@ -114,35 +120,45 @@ export class FleetSpikeCollapser {
       this.deps.emit(anomaly, false, [connectionId]);
       return;
     }
-    const open = this.episodes.get(key);
-    if (open) {
-      open.findings.push(anomaly);
-      return;
-    }
-    const timer = setTimeout(() => this.close(key), grouping.windowMs);
-    timer.unref?.();
-    this.episodes.set(key, { scope, start: this.deps.now(), findings: [anomaly], timer });
+    this.addToEpisode(key, scope, [anomaly], grouping.windowMs);
   }
 
   hasPending(connectionId: string, metricType: MetricType, anomalyType: AnomalyType): boolean {
-    const episode = this.episodes.get(this.keyOf(this.deps.scopeOf(connectionId), metricType, anomalyType));
-    return episode?.findings.some((finding) => finding.connectionId === connectionId) ?? false;
+    const key = this.keyOf(this.deps.scopeOf(connectionId), metricType, anomalyType);
+    const held = [...(this.episodes.get(key)?.findings ?? []), ...(this.holds.get(key)?.waiting ?? [])];
+    return held.some((finding) => finding.connectionId === connectionId);
   }
 
   pendingOf(connectionId: string): AnomalyEvent[] {
-    return [...this.episodes.values()].flatMap((episode) =>
-      episode.findings.filter((finding) => finding.connectionId === connectionId),
-    );
+    return [
+      ...[...this.episodes.values()].flatMap((episode) => episode.findings),
+      ...[...this.holds.values()].flatMap((hold) => hold.waiting),
+    ].filter((finding) => finding.connectionId === connectionId);
   }
 
   endHoldLedBy(leaderId: string): void {
     for (const [key, hold] of [...this.holds]) {
-      if (hold.leaderId === leaderId) this.holds.delete(key);
+      if (hold.leaderId === leaderId) this.dropHold(key, true);
+    }
+  }
+
+  pauseHoldLedBy(leaderId: string): void {
+    for (const hold of this.holds.values()) {
+      if (hold.leaderId === leaderId) hold.pauses += 1;
+    }
+  }
+
+  resumeHoldLedBy(leaderId: string): void {
+    for (const hold of [...this.holds.values()]) {
+      if (hold.leaderId !== leaderId || hold.pauses === 0) continue;
+      hold.pauses -= 1;
+      if (hold.pauses === 0) hold.waiting.splice(0).forEach((finding) => this.offer(finding));
     }
   }
 
   forgetConnection(connectionId: string): void {
     const kept = (finding: AnomalyEvent) => finding.connectionId !== connectionId;
+    for (const hold of this.holds.values()) hold.waiting = hold.waiting.filter(kept);
     for (const [key, episode] of [...this.episodes]) {
       episode.findings = episode.findings.filter(kept);
       if (episode.findings.length > 0) continue;
@@ -153,6 +169,7 @@ export class FleetSpikeCollapser {
 
   flush(): void {
     this.closed = true;
+    for (const key of [...this.holds.keys()]) this.dropHold(key);
     for (const [key, episode] of [...this.episodes]) {
       clearTimeout(episode.timer);
       this.close(key);
@@ -161,9 +178,31 @@ export class FleetSpikeCollapser {
 
   private endOutageIn(scope: string, metricType: MetricType, policy: FleetOutagePolicy): void {
     const key = this.keyOf(scope, metricType, policy.outageType);
-    this.holds.delete(key);
+    this.dropHold(key);
     const open = this.episodes.get(key);
     if (open) open.recovered = true;
+  }
+
+  private dropHold(key: string, closeAtOnce = false): void {
+    const hold = this.holds.get(key);
+    if (!hold) return;
+    this.holds.delete(key);
+    const [first] = hold.waiting;
+    if (!first) return;
+    const grouping = this.groupingOf(first.metricType);
+    this.addToEpisode(key, this.deps.scopeOf(first.connectionId ?? ''), hold.waiting, grouping.windowMs);
+    if (closeAtOnce) this.closeNow(key);
+  }
+
+  private addToEpisode(key: string, scope: string, findings: AnomalyEvent[], windowMs: number): void {
+    const open = this.episodes.get(key);
+    if (open) {
+      open.findings.push(...findings);
+      return;
+    }
+    const timer = setTimeout(() => this.close(key), windowMs);
+    timer.unref?.();
+    this.episodes.set(key, { scope, start: this.deps.now(), findings: [...findings], timer });
   }
 
   private closeNow(key: string): void {
@@ -193,7 +232,7 @@ export class FleetSpikeCollapser {
     const hold = this.holds.get(key);
     if (!hold) return undefined;
     if (this.deps.now() < hold.until && (!hold.outage || this.anyLive(hold.outage))) return hold;
-    this.holds.delete(key);
+    this.dropHold(key);
     return undefined;
   }
 
@@ -313,6 +352,8 @@ export class FleetSpikeCollapser {
         minNodes: grouping.minNodes,
         policy: outage,
       },
+      pauses: 0,
+      waiting: [],
     });
   }
 

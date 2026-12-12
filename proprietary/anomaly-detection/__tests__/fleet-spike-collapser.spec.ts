@@ -746,6 +746,64 @@ describe('FleetSpikeCollapser', () => {
       expect(emitted.map((e) => [e.anomaly.connectionId, e.notify])).toEqual([['c1', true]]);
     });
 
+    it('a report during a paused hold pages on its own once the hold ends', () => {
+      const c = make(WINDOW, outages());
+      c.offer(noLeader('c0'));
+      jest.advanceTimersByTime(WINDOW);
+      const leader = emitted[0].anomaly;
+      emitted = [];
+      c.pauseHoldLedBy(leader.id);
+      const late = noLeader('c1');
+      c.offer(late);
+      expect(emitted).toHaveLength(0);
+      expect(c.hasPending('c1', MetricType.RAFT_HEALTH, AnomalyType.DROP)).toBe(true);
+      expect(c.pendingOf('c1')).toEqual([late]);
+
+      c.endHoldLedBy(leader.id);
+      c.resumeHoldLedBy(leader.id);
+
+      expect(emitted).toEqual([expect.objectContaining({ anomaly: late, notify: true })]);
+      expect(late.fleetEpisodeId).toBeUndefined();
+      expect(late.fleetJoinedLate).toBeUndefined();
+      emitted = [];
+      c.offer(noLeader('c2'));
+      expect(emitted.map((e) => [e.anomaly.fleetEpisodeId, e.notify])).toEqual([[late.id, false]]);
+    });
+
+    it('a report during a paused hold joins it when the hold resumes', () => {
+      const c = make(WINDOW, outages());
+      c.offer(noLeader('c0'));
+      jest.advanceTimersByTime(WINDOW);
+      const leader = emitted[0].anomaly;
+      emitted = [];
+      c.pauseHoldLedBy(leader.id);
+      c.pauseHoldLedBy(leader.id);
+      const late = noLeader('c1');
+      c.offer(late);
+      c.resumeHoldLedBy(leader.id);
+      expect(emitted).toHaveLength(0);
+
+      c.resumeHoldLedBy(leader.id);
+
+      expect(emitted).toEqual([{ anomaly: late, notify: false, audience: ['c1'] }]);
+      expect(late.fleetEpisodeId).toBe(leader.id);
+      expect(leader.affectedConnections).toBe(2);
+    });
+
+    it('a removed connection drops its report waiting on a paused hold', () => {
+      const c = make(WINDOW, outages());
+      c.offer(noLeader('c0'));
+      jest.advanceTimersByTime(WINDOW);
+      const leader = emitted[0].anomaly;
+      emitted = [];
+      c.pauseHoldLedBy(leader.id);
+      c.offer(noLeader('c1'));
+      c.forgetConnection('c1');
+      c.endHoldLedBy(leader.id);
+      jest.advanceTimersByTime(WINDOW);
+      expect(emitted).toHaveLength(0);
+    });
+
     it('hasPending is true only inside the window', () => {
       const c = make(WINDOW, outages());
       c.offer(fail('c0'));

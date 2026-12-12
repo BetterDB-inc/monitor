@@ -16379,6 +16379,58 @@ describe('AnomalyService', () => {
         expect(isResolved(leader.id)).toBe(true);
       });
 
+      const activeFeed = () =>
+        service.getRecentAnomalies(undefined, undefined, AnomalySeverity.CRITICAL, MetricType.RAFT_HEALTH, 100, undefined, true);
+      const nextTurn = () => new Promise((resolve) => setImmediate(resolve));
+
+      it('a node confirming quorum loss while the leader is closing keeps an active alert', async () => {
+        await loseQuorum(['r0']);
+        const [leader] = webhooks(AnomalySeverity.CRITICAL);
+        setRole(['r1'], 'pre-candidate');
+        await pollAll();
+        now += 61_000;
+        let release: (() => void) | undefined;
+        storage.resolveAnomaly.mockImplementationOnce(
+          () => new Promise((done) => (release = () => done(true))),
+        );
+        setRole(['r0'], 'leader');
+        const closing = poll(raftCtx('r0'));
+        for (let turn = 0; turn < 50 && !release; turn++) await nextTurn();
+        expect(release).toBeDefined();
+
+        await pollAll(['r1', 'r2']);
+        release!();
+        await closing;
+        await nextTurn();
+
+        expect(isResolved(leader.id)).toBe(true);
+        expect((await activeFeed()).map((event) => event.connectionId)).toEqual(['r1']);
+        expect(webhooks(AnomalySeverity.CRITICAL).map((event) => event.connectionId)).toEqual(['r0', 'r1']);
+      });
+
+      it('a retried close of the leader waits for a node that joined after the first attempt failed', async () => {
+        await loseQuorum(['r0']);
+        const [leader] = webhooks(AnomalySeverity.CRITICAL);
+        setRole(['r1'], 'pre-candidate');
+        await pollAll();
+        now += 61_000;
+        storage.resolveAnomaly.mockRejectedValueOnce(new Error('storage down'));
+        setRole(['r0'], 'leader');
+        await pollAll(['r0', 'r1']);
+        expect(isResolved(leader.id)).toBe(false);
+        expect(
+          service.getRecentEvents().filter((event) => event.fleetEpisodeId === leader.id).map((event) => event.connectionId),
+        ).toEqual(['r1']);
+
+        await (service as any).outboxTick();
+
+        expect(isResolved(leader.id)).toBe(false);
+        expect((await activeFeed()).map((event) => event.id)).toEqual([leader.id]);
+
+        await recover(['r1']);
+        expect(isResolved(leader.id)).toBe(true);
+      });
+
       it('a node removed while its quorum-loss report is held does not page later', async () => {
         setRole(['r1'], 'pre-candidate');
         await pollAll();
