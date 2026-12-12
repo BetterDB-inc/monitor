@@ -15,6 +15,13 @@ describe('cluster outage grouping settings', () => {
     ).toBe(0);
   });
 
+  it('rejects a window longer than a timer can wait', () => {
+    expect(
+      envSchema.parse({ ANOMALY_OUTAGE_GROUP_WINDOW_MS: '2147483647' }).ANOMALY_OUTAGE_GROUP_WINDOW_MS,
+    ).toBe(2147483647);
+    expect(() => envSchema.parse({ ANOMALY_OUTAGE_GROUP_WINDOW_MS: '2147483648' })).toThrow();
+  });
+
   it('rejects a negative window', () => {
     expect(() => envSchema.parse({ ANOMALY_OUTAGE_GROUP_WINDOW_MS: '-1' })).toThrow();
   });
