@@ -661,6 +661,20 @@ describe('FleetSpikeCollapser', () => {
       expect(emitted.map((e) => e.notify)).toEqual([true, false]);
     });
 
+    it('endOutageLedBy leaves a spike hold that leader opened', () => {
+      const c = make(WINDOW, outages());
+      const churn = (id: string) => spike(id, { metricType: MetricType.RAFT_HEALTH });
+      ['c0', 'c1'].forEach((id) => c.offer(churn(id)));
+      jest.advanceTimersByTime(WINDOW);
+      const leader = emitted.find((e) => e.notify)!.anomaly;
+
+      c.endOutageLedBy(leader.id);
+      emitted = [];
+      c.offer(churn('c2'));
+
+      expect(emitted.map((e) => [e.anomaly.fleetEpisodeId, e.notify])).toEqual([[leader.id, false]]);
+    });
+
     it('maxHoldMs ends a forgotten hold', () => {
       const c = make(WINDOW, outages());
       c.offer(fail('c0'));

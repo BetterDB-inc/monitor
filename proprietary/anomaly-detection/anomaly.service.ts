@@ -1411,6 +1411,7 @@ export class AnomalyService
   private readonly raftObserved = new Set<string>();
   private readonly raftLeaderCloses = new Map<string, string>();
   private readonly raftLeaderChecks = new Map<string, string>();
+  private readonly dismissals = new Set<string>();
   private raftNodeTimeoutMs = new Map<string, number>();
   private raftNodeTimeoutRecheck = new Map<string, number>();
   private prevCpuByConnection = new Map<string, { sys: number; user: number; ts: number }>();
@@ -6570,7 +6571,7 @@ export class AnomalyService
     } catch {
       outcome = 'retry';
     }
-    if (outcome === 'resolved') this.fleetSpikes.endHoldLedBy(leaderId);
+    if (outcome === 'resolved') this.fleetSpikes.endOutageLedBy(leaderId);
     this.fleetSpikes.resumeHoldLedBy(leaderId);
     return outcome;
   }
@@ -6586,7 +6587,7 @@ export class AnomalyService
     const leader = await this.openRaftLeader(leaderId);
     if (leader === undefined) return false;
     if (leader === null) {
-      this.fleetSpikes.endHoldLedBy(leaderId);
+      this.fleetSpikes.endOutageLedBy(leaderId);
       return true;
     }
     const connectionId = leader.connectionId;
@@ -6831,7 +6832,7 @@ export class AnomalyService
         this.raftLeaderlessActive.set(ctx.connectionId, true);
         if (active.length === orphans.length && !this.raftOutagePending(ctx.connectionId)) {
           for (const orphan of orphans) {
-            if (orphan.fleetEpisodeId) this.fleetSpikes.endHoldLedBy(orphan.fleetEpisodeId);
+            if (orphan.fleetEpisodeId) this.fleetSpikes.endOutageLedBy(orphan.fleetEpisodeId);
             await this.resolveAnomalyOutcome(orphan.id).catch(() => undefined);
           }
           const heldMs = timestamp - since;
@@ -12034,9 +12035,10 @@ export class AnomalyService
         leaderOf !== undefined && this.connectionRegistry.getConfig(leaderOf)
           ? await this.closeRaftLeader(entry.id)
           : await this.resolveAnomalyOutcome(entry.id);
-      if (outcome === 'resolved') this.fleetSpikes.endHoldLedBy(entry.id);
+      if (outcome === 'resolved') this.endHoldOfClosed(entry.id);
       if (outcome !== 'retry') {
         this.raftLeaderCloses.delete(entry.id);
+        this.dismissals.delete(entry.id);
         this.persistenceOutbox.settle(entry.id);
         return true;
       }
@@ -12049,7 +12051,7 @@ export class AnomalyService
     }
     try {
       const savedResolved = await this.persistAnomaly(entry.anomaly, entry.ctx);
-      if (savedResolved) this.fleetSpikes.endHoldLedBy(entry.id);
+      if (savedResolved) this.endHoldOfClosed(entry.id);
       return true;
     } catch (err) {
       this.logger.debug(
@@ -16060,7 +16062,7 @@ export class AnomalyService
           const outcome = await this.resolveAnomalyOutcome(event.id, () => {
             this.retryRemovedConnectionSweep(connectionId);
           });
-          if (outcome === 'resolved') this.fleetSpikes.endHoldLedBy(event.id);
+          if (outcome === 'resolved') this.fleetSpikes.endOutageLedBy(event.id);
         }
       } catch (err) {
         this.logger.warn(
@@ -16086,7 +16088,7 @@ export class AnomalyService
       const outcome = await this.resolveAnomalyOutcome(id, () => {
         this.retryRemovedConnectionSweep(connectionId);
       });
-      if (outcome === 'resolved') this.fleetSpikes.endHoldLedBy(id);
+      if (outcome === 'resolved') this.fleetSpikes.endOutageLedBy(id);
     }
     await this.sweepRemovedConnections();
   }
@@ -16488,8 +16490,22 @@ export class AnomalyService
     if (resolved) {
       this.untrackTopologyEvent(anomalyId);
       this.fleetSpikes.endHoldLedBy(anomalyId);
+    } else {
+      this.noteDismissal(anomalyId);
     }
     return resolved;
+  }
+
+  private noteDismissal(anomalyId: string): void {
+    for (const id of this.dismissals) {
+      if (!this.persistenceOutbox.has(id)) this.dismissals.delete(id);
+    }
+    if (this.persistenceOutbox.has(anomalyId)) this.dismissals.add(anomalyId);
+  }
+
+  private endHoldOfClosed(anomalyId: string): void {
+    if (this.dismissals.delete(anomalyId)) this.fleetSpikes.endHoldLedBy(anomalyId);
+    else this.fleetSpikes.endOutageLedBy(anomalyId);
   }
 
   private untrackTopologyEvent(eventId: string): void {

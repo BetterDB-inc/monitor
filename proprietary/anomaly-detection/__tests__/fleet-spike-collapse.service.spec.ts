@@ -269,6 +269,26 @@ describe('AnomalyService: cluster-wide spike collapse', () => {
     expect(audience).toEqual(['n4']);
   });
 
+  it('a leader closed automatically keeps the hold for a lagging node', async () => {
+    await build(NODES);
+    markPolled(['n0', 'n1', 'n2', 'n3', 'n4', 'n5']);
+    ['n1', 'n2', 'n3'].forEach((id) => void offer(id));
+    await jest.advanceTimersByTimeAsync(10_000);
+    await settle();
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    const [leader] = dispatch.mock.calls[0];
+    (service as any).closeLater(leader.id);
+    await (service as any).outboxTick();
+    expect((service as any).storage.resolveAnomaly).toHaveBeenCalledWith(leader.id, expect.any(Number));
+
+    await offer('n4');
+    await jest.advanceTimersByTimeAsync(10_000);
+    await settle();
+
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(dispatchScoped.mock.calls.map(([finding]) => finding.connectionId)).toEqual(['n4']);
+  });
+
   it('a node that stopped polling is not counted', async () => {
     await build(NODES);
     markPolled(NODES.slice(0, 4));

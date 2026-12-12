@@ -142,6 +142,12 @@ export class FleetSpikeCollapser {
     }
   }
 
+  endOutageLedBy(leaderId: string): void {
+    for (const [key, hold] of [...this.holds]) {
+      if (hold.outage && hold.leaderId === leaderId) this.dropHold(key, true);
+    }
+  }
+
   pauseHoldLedBy(leaderId: string): void {
     for (const hold of this.holds.values()) {
       if (hold.leaderId === leaderId) hold.pauses += 1;
