@@ -6559,10 +6559,9 @@ export class AnomalyService
   }
 
   private async resolveRaftLeader(leaderId: string, memberConnectionId: string): Promise<void> {
-    const episode = await this.openRaftEpisode(leaderId);
-    if (!episode) return;
-    const leader = episode.find((e) => e.id === leaderId);
-    if (!leader) {
+    const leader = await this.openRaftLeader(leaderId);
+    if (leader === undefined) return;
+    if (leader === null) {
       this.fleetSpikes.endHoldLedBy(leaderId);
       return;
     }
@@ -6586,6 +6585,10 @@ export class AnomalyService
   }
 
   private async raftLeaderOpen(leaderId: string): Promise<boolean> {
+    return (await this.openRaftLeader(leaderId)) !== null;
+  }
+
+  private async openRaftLeader(leaderId: string): Promise<AnomalyEvent | null | undefined> {
     try {
       const leader = await this.readRecentAnomalies(
         undefined,
@@ -6597,38 +6600,40 @@ export class AnomalyService
         true,
         { excludeFleetMembers: true, fleetEpisodeId: leaderId },
       );
-      return leader.some((e) => e.id === leaderId);
+      return leader.find((e) => e.id === leaderId) ?? null;
     } catch {
-      return true;
+      return undefined;
     }
   }
 
   private async heldByLiveMember(leaderId: string): Promise<boolean> {
-    const episode = await this.openRaftEpisode(leaderId);
-    return (
-      episode === undefined ||
-      episode.some(
-        (e) =>
-          e.fleetEpisodeId === leaderId && e.connectionId !== undefined && this.isLiveRaftNode(e.connectionId),
-      )
-    );
+    return (await this.liveMemberOf(leaderId)) !== false;
   }
 
-  private async openRaftEpisode(leaderId: string): Promise<AnomalyEvent[] | undefined> {
+  private async liveMemberOf(leaderId: string): Promise<boolean | undefined> {
+    const holds = (e: { fleetEpisodeId?: string; connectionId?: string }) =>
+      e.fleetEpisodeId === leaderId && e.connectionId !== undefined && this.isLiveRaftNode(e.connectionId);
+    const read = new Set<string>();
+    let after: AnomalyEventCursor | undefined;
     try {
-      return await this.getRecentAnomalies(
-        undefined,
-        undefined,
-        undefined,
-        MetricType.RAFT_HEALTH,
-        FLEET_MEMBER_PAGE_SIZE,
-        undefined,
-        true,
-        { episodeId: leaderId },
-      );
+      for (;;) {
+        const page = await this.storage.getAnomalyEvents({
+          metricType: MetricType.RAFT_HEALTH,
+          resolved: false,
+          fleetEpisodeId: leaderId,
+          order: 'asc',
+          limit: FLEET_MEMBER_PAGE_SIZE,
+          after,
+        });
+        if (page.some(holds)) return true;
+        page.forEach((row) => read.add(row.id));
+        if (page.length < FLEET_MEMBER_PAGE_SIZE) break;
+        after = page[page.length - 1];
+      }
     } catch {
       return undefined;
     }
+    return this.recentAnomalies.some((e) => !e.resolved && !read.has(e.id) && holds(e));
   }
 
   private isLiveRaftNode(connectionId: string): boolean {

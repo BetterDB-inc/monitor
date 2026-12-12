@@ -16437,6 +16437,35 @@ describe('AnomalyService', () => {
           expect(webhooks(AnomalySeverity.WARNING)).toHaveLength(2);
         });
       });
+
+      it('a live member behind 500 newer rows from gone nodes still holds the leader', async () => {
+        await loseQuorum(NODES);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        const members = service.getRecentEvents().filter((event) => event.fleetEpisodeId === leader.id);
+        expect(members).toHaveLength(2);
+        const gone = Array.from({ length: 500 }, (_, i) => ({
+          ...members[0],
+          id: `gone-row-${i}`,
+          connectionId: `gone-${i}`,
+          timestamp: now + i + 1,
+        }));
+        const oldestFirst = [...members, ...gone];
+        const newestFirst = [...oldestFirst].reverse();
+        now += 1_000;
+        await pollAll(NODES.filter((id) => id !== leader.connectionId));
+        (service as any).keepRecentAnomalies((event: AnomalyEvent) => event.fleetEpisodeId !== leader.id);
+        storage.getAnomalyEvents.mockImplementation(async (options: Record<string, any>) => {
+          if (options.fleetEpisodeId !== leader.id || options.excludeFleetMembers) return [];
+          const rows = options.order === 'asc' ? oldestFirst : newestFirst;
+          const start = options.after ? rows.findIndex((row) => row.id === options.after.id) + 1 : 0;
+          return rows.slice(start, start + (options.limit ?? rows.length));
+        });
+
+        setRole([leader.connectionId!], 'leader');
+        await pollAll([leader.connectionId!]);
+
+        expect(isResolved(leader.id)).toBe(false);
+      });
     });
   });
 
