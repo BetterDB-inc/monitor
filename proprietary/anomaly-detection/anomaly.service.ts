@@ -6567,7 +6567,8 @@ export class AnomalyService
     this.fleetSpikes.pauseHoldLedBy(leaderId);
     let outcome: 'resolved' | 'held' | 'retry' | 'gone';
     try {
-      outcome = (await this.heldByLiveMember(leaderId)) ? 'held' : await this.resolveAnomalyOutcome(leaderId);
+      const live = await this.liveMemberOf(leaderId);
+      outcome = live === undefined ? 'retry' : live ? 'held' : await this.resolveAnomalyOutcome(leaderId);
     } catch {
       outcome = 'retry';
     }

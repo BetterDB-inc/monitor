@@ -16431,6 +16431,31 @@ describe('AnomalyService', () => {
         expect(isResolved(leader.id)).toBe(true);
       });
 
+      it('a retried close of the leader stays queued when the member read fails', async () => {
+        await loseQuorum(['r0']);
+        const [leader] = webhooks(AnomalySeverity.CRITICAL);
+        storage.resolveAnomaly.mockRejectedValueOnce(new Error('storage down'));
+        setRole(['r0'], 'leader');
+        await pollAll(['r0']);
+        expect(isResolved(leader.id)).toBe(false);
+        let failures = 1;
+        storage.getAnomalyEvents.mockImplementation(async (options: Record<string, unknown>) => {
+          if (options.fleetEpisodeId && !options.excludeFleetMembers && failures > 0) {
+            failures -= 1;
+            throw new Error('storage down');
+          }
+          return [];
+        });
+
+        await (service as any).outboxTick();
+        expect(failures).toBe(0);
+        expect(isResolved(leader.id)).toBe(false);
+        now += 11_000;
+        await (service as any).outboxTick();
+
+        expect(isResolved(leader.id)).toBe(true);
+      });
+
       it('a node removed while its quorum-loss report is held does not page later', async () => {
         setRole(['r1'], 'pre-candidate');
         await pollAll();
