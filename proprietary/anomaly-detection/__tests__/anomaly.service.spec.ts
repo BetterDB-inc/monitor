@@ -16024,6 +16024,7 @@ describe('AnomalyService', () => {
             : null,
         );
         registry.list = jest.fn(() => registered.map((id) => ({ id, host: '10.0.0.1', port: 6379 })));
+        registry.isListed.mockImplementation((id: string) => registered.includes(id));
         await pollAll();
       });
       afterEach(() => jest.useRealTimers());

@@ -6686,7 +6686,7 @@ export class AnomalyService
   }
 
   private isLiveConnection(connectionId: string): boolean {
-    if (!this.connectionRegistry.getConfig(connectionId)) return false;
+    if (!this.connectionRegistry.isListed(connectionId)) return false;
     const since = Date.now() - 3 * this.getIntervalMs();
     const polledAt = this.lastPolledAt.get(connectionId);
     return (polledAt ?? this.pollingStartedAt ?? Date.now()) >= since;

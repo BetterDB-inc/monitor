@@ -84,7 +84,7 @@ describe('AnomalyService: cluster-wide spike collapse', () => {
       ),
       sentinelDataNodeCredentials: jest.fn().mockReturnValue(null),
       findIdByHostPort: jest.fn().mockReturnValue(null),
-      isListed: jest.fn().mockReturnValue(true),
+      isListed: jest.fn((id: string) => ids.includes(id)),
       getNodeAvailabilityZones: jest.fn().mockReturnValue(undefined),
       noteObservedNodeId: jest.fn(),
       getObservedNodeId: jest.fn(),
@@ -644,6 +644,28 @@ describe('AnomalyService: cluster-wide spike collapse', () => {
         ['n1', AnomalySeverity.CRITICAL],
         ['n2', AnomalySeverity.CRITICAL],
       ]);
+    });
+
+    it('a fail on another node pages after the failing connection is retired', async () => {
+      await build(THREE);
+      await pollAll(THREE);
+      setState(['n1'], 'fail');
+      await pollAll(THREE);
+      await jest.advanceTimersByTimeAsync(10_000);
+      await pollAll(THREE);
+      expect(alerts()).toHaveLength(1);
+
+      const registry = (service as any).connectionRegistry;
+      registry.isListed.mockImplementation((id: string) => id !== 'n1');
+      registry.list.mockImplementation(() =>
+        ['n0', 'n2'].map((id) => ({ id, host: '10.0.0.1', port: 6379 })),
+      );
+      setState(['n2'], 'fail');
+      await pollAll(['n0', 'n2']);
+      await jest.advanceTimersByTimeAsync(10_000);
+      await settle();
+
+      expect(alerts().map((alert) => alert.connectionId)).toEqual(['n1', 'n2']);
     });
 
     it('two clusters never group', async () => {
