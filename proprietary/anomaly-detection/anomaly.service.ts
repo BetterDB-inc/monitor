@@ -1409,6 +1409,7 @@ export class AnomalyService
   private raftLeaderlessActive = new Map<string, boolean>();
   private raftMode = new Map<string, boolean>();
   private readonly raftObserved = new Set<string>();
+  private readonly raftLeaderChecks = new Map<string, string>();
   private raftNodeTimeoutMs = new Map<string, number>();
   private raftNodeTimeoutRecheck = new Map<string, number>();
   private prevCpuByConnection = new Map<string, { sys: number; user: number; ts: number }>();
@@ -6553,23 +6554,33 @@ export class AnomalyService
       else this.fleetSpikes.endHoldLedBy(ev.id);
     }
     if (cascade) {
-      for (const leaderId of leaders) await this.resolveRaftLeader(leaderId, connectionId);
+      for (const leaderId of leaders) {
+        if (await this.resolveRaftLeader(leaderId, connectionId)) this.raftLeaderChecks.delete(leaderId);
+        else this.raftLeaderChecks.set(leaderId, connectionId);
+      }
     }
     return allResolved;
   }
 
-  private async resolveRaftLeader(leaderId: string, memberConnectionId: string): Promise<void> {
+  private async resolveRaftLeader(leaderId: string, memberConnectionId: string): Promise<boolean> {
     const leader = await this.openRaftLeader(leaderId);
-    if (leader === undefined) return;
+    if (leader === undefined) return false;
     if (leader === null) {
       this.fleetSpikes.endHoldLedBy(leaderId);
-      return;
+      return true;
     }
     const connectionId = leader.connectionId;
-    if (!connectionId || connectionId === memberConnectionId) return;
+    if (!connectionId || connectionId === memberConnectionId) return true;
     const recoveryUnseen = this.raftLeaderlessSince.has(connectionId) || !this.raftObserved.has(connectionId);
-    if (this.isLiveRaftNode(connectionId) && recoveryUnseen) return;
-    await this.resolveRaftOutages(connectionId, false);
+    if (this.isLiveRaftNode(connectionId) && recoveryUnseen) return true;
+    if (await this.resolveRaftOutages(connectionId, false)) return true;
+    return (await this.liveMemberOf(leaderId)) === true;
+  }
+
+  private async retryRaftLeaderChecks(): Promise<void> {
+    for (const [leaderId, memberConnectionId] of [...this.raftLeaderChecks]) {
+      if (await this.resolveRaftLeader(leaderId, memberConnectionId)) this.raftLeaderChecks.delete(leaderId);
+    }
   }
 
   private raftOutagePending(connectionId: string): boolean {
@@ -11961,6 +11972,7 @@ export class AnomalyService
 
   private async drainPersistenceOutbox(): Promise<void> {
     await this.sweepRemovedConnections();
+    await this.retryRaftLeaderChecks();
     await this.retryGroupSaves();
     for (const entry of this.persistenceOutbox.due(Date.now())) {
       if (!(await this.retryPersistence(entry))) return;

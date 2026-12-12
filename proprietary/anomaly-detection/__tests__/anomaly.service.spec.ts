@@ -16438,6 +16438,32 @@ describe('AnomalyService', () => {
         });
       });
 
+      it('a leader check that failed once is retried until the unreachable leader closes', async () => {
+        registered = ['r0', 'r1'];
+        await pollAll();
+        await loseQuorum(registered);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        const member = registered.find((id) => id !== leader.connectionId)!;
+        let failures = 1;
+        storage.getAnomalyEvents.mockImplementation(async (options: Record<string, unknown>) => {
+          if (options.fleetEpisodeId && failures > 0) {
+            failures -= 1;
+            throw new Error('storage down');
+          }
+          return [];
+        });
+
+        now += 1_000;
+        setRole([member], 'leader');
+        await pollAll([member]);
+        expect(failures).toBe(0);
+        expect(isResolved(leader.id)).toBe(false);
+
+        await (service as any).outboxTick();
+
+        expect(isResolved(leader.id)).toBe(true);
+      });
+
       it('a live member behind 500 newer rows from gone nodes still holds the leader', async () => {
         await loseQuorum(NODES);
         const leader = leaderOf(AnomalySeverity.CRITICAL);
