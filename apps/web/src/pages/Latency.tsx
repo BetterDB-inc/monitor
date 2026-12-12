@@ -41,7 +41,7 @@ export function Latency() {
   const [selectedCommand, setSelectedCommand] = useState<string | null>(null);
   const { data: historyData = [], isLoading: historyLoading, error: historyErrorObj } = useLatencyHistory(selectedEvent, currentConnection?.id);
   const historyError = historyErrorObj?.message ?? null;
-  const { data: doctorReport, isLoading: doctorLoading } = useLatencyDoctor(currentConnection?.id);
+  const { data: doctorReport, isLoading: doctorLoading, error: doctorError } = useLatencyDoctor(currentConnection?.id);
 
   // Time filter state — initialise from URL ?start=&end= (epoch ms)
   const [dateRange, setDateRange] = useState<DateRange | undefined>(() =>
@@ -187,6 +187,7 @@ export function Latency() {
         title="Latency Doctor"
         report={doctorReport}
         isLoading={doctorLoading}
+        error={doctorError}
       />
 
       <Card>
