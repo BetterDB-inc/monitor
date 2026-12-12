@@ -605,6 +605,26 @@ describe('AnomalyService: cluster-wide spike collapse', () => {
       await expect(service.placementOpenEvents(SEED)).resolves.toEqual([]);
     });
 
+    it('placement drops a held failure whose connection is removed during the read', async () => {
+      await build(THREE);
+      await pollAll(THREE);
+      setState(['n1'], 'fail');
+      await pollAll(THREE);
+      const releases: Array<() => void> = [];
+      (service as any).storage.getAnomalyEvents.mockImplementation(
+        () => new Promise((done) => releases.push(() => done([]))),
+      );
+      const read = service.placementOpenEvents(SEED);
+      await settle();
+      expect(releases.length).toBeGreaterThan(0);
+
+      ids = ['n0', 'n2'];
+      (service as any).onConnectionRemoved('n1');
+      releases.forEach((release) => release());
+
+      await expect(read).resolves.toEqual([]);
+    });
+
     it('a single node flipping to fail still pages', async () => {
       await build(THREE);
       await pollAll(THREE);

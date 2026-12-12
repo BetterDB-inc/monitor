@@ -162,7 +162,8 @@ export class FleetSpikeCollapser {
     }
   }
 
-  forgetConnection(connectionId: string): void {
+  forgetConnection(connectionId: string): AnomalyEvent[] {
+    const dropped = this.pendingOf(connectionId);
     const kept = (finding: AnomalyEvent) => finding.connectionId !== connectionId;
     for (const hold of this.holds.values()) hold.waiting = hold.waiting.filter(kept);
     for (const [key, episode] of [...this.episodes]) {
@@ -171,6 +172,7 @@ export class FleetSpikeCollapser {
       clearTimeout(episode.timer);
       this.episodes.delete(key);
     }
+    return dropped;
   }
 
   flush(): void {
