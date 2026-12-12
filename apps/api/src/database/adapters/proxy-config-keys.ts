@@ -1,3 +1,5 @@
+import { globMatches } from '../../session-explorer/glob-match';
+
 /**
  * valkey-proxy answers CONFIG GET only when every node gives the same reply,
  * so a pattern that includes a per-node setting (port, dir, pidfile, ...)
@@ -51,13 +53,16 @@ export const PROXY_CONFIG_KEYS = [
   'timeout',
 ];
 
-/** The PROXY_CONFIG_KEYS a CONFIG GET glob (`*`, `?`) matches. */
+/** The PROXY_CONFIG_KEYS a CONFIG GET glob matches. */
 export function proxyConfigKeys(pattern: string): string[] {
-  const source = pattern
-    .toLowerCase()
-    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-    .replace(/\*/g, '.*')
-    .replace(/\?/g, '.');
-  const glob = new RegExp(`^${source}$`);
-  return PROXY_CONFIG_KEYS.filter((key) => glob.test(key));
+  const glob = pattern.toLowerCase();
+  return PROXY_CONFIG_KEYS.filter((key) => globMatches(glob, key));
+}
+
+/** Stands for a setting whose value isn't the same on every node. */
+export const DIFFERS_BETWEEN_NODES = '(differs between nodes)';
+
+/** valkey-proxy's reply when its nodes give different answers. */
+export function isNotSameError(error: unknown): boolean {
+  return error instanceof Error && /all responses not same/i.test(error.message);
 }

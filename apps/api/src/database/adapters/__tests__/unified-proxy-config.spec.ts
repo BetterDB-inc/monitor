@@ -1,11 +1,12 @@
 import Valkey from 'iovalkey';
 import { UnifiedDatabaseAdapter } from '../unified.adapter';
-import { proxyConfigKeys } from '../proxy-config-keys';
+import { DIFFERS_BETWEEN_NODES, proxyConfigKeys } from '../proxy-config-keys';
 
 jest.mock('iovalkey');
 
 // Settings that differ between the proxy's nodes, so CONFIG GET of them fails.
-const PER_NODE = new Set(['save']);
+let probeDiffers = false;
+const PER_NODE = new Set(['save', 'maxmemory-policy']);
 const NOT_SAME = () => new Error('ERR all responses not same');
 
 function makeAdapter(isProxy: boolean) {
@@ -27,7 +28,8 @@ function makeAdapter(isProxy: boolean) {
     quit: jest.fn().mockResolvedValue(undefined),
     disconnect: jest.fn(),
     config: jest.fn(async (_get: string, pattern: string) => {
-      if (pattern === '*') throw NOT_SAME();
+      if (pattern === '*' || PER_NODE.has(pattern) || (probeDiffers && pattern === 'maxmemory'))
+        throw NOT_SAME();
       return [pattern, '0'];
     }),
     call: jest.fn().mockRejectedValue(new Error('unknown command')),
@@ -39,24 +41,46 @@ function makeAdapter(isProxy: boolean) {
     ),
   };
   jest.mocked(Valkey).mockImplementation(() => client as unknown as Valkey);
-  return new UnifiedDatabaseAdapter({ host: 'localhost', port: 7777, username: '', password: '' });
+  return {
+    client,
+    adapter: new UnifiedDatabaseAdapter({
+      host: 'localhost',
+      port: 7777,
+      username: '',
+      password: '',
+    }),
+  };
 }
 
 describe('CONFIG GET through valkey-proxy', () => {
-  it('asks the settings one by one when they differ between nodes, and keeps the ones that agree', async () => {
-    const adapter = makeAdapter(true);
+  beforeEach(() => {
+    probeDiffers = false;
+  });
+
+  it('asks the settings one by one, and reports the ones that differ between nodes', async () => {
+    const { client, adapter } = makeAdapter(true);
     await adapter.connect();
 
     const config = await adapter.getConfigValues('*');
 
     expect(config.maxmemory).toBe('v-maxmemory');
     expect(config['slowlog-log-slower-than']).toBe('v-slowlog-log-slower-than');
-    expect(config.save).toBeUndefined();
-    expect(Object.keys(config)).toHaveLength(proxyConfigKeys('*').length - 1);
+    expect(config.save).toBe(DIFFERS_BETWEEN_NODES);
+    expect(config['maxmemory-policy']).toBe(DIFFERS_BETWEEN_NODES);
+    expect(Object.keys(config)).toHaveLength(proxyConfigKeys('*').length);
+    expect(client.config).not.toHaveBeenCalledWith('GET', '*');
+  });
+
+  it('reports CONFIG as available when maxmemory differs between nodes', async () => {
+    probeDiffers = true;
+    const { adapter } = makeAdapter(true);
+    await adapter.connect();
+
+    expect(adapter.getCapabilities().hasConfig).toBe(true);
   });
 
   it('passes the error on for a server', async () => {
-    const adapter = makeAdapter(false);
+    const { adapter } = makeAdapter(false);
     await adapter.connect();
 
     await expect(adapter.getConfigValues('*')).rejects.toThrow('all responses not same');
@@ -69,6 +93,7 @@ describe('CONFIG GET through valkey-proxy', () => {
       'maxmemory-policy',
       'maxmemory-samples',
     ]);
+    expect(proxyConfigKeys('MAXMEMORY-[cp]*')).toEqual(['maxmemory-clients', 'maxmemory-policy']);
     expect(proxyConfigKeys('slowlog-???-len')).toEqual(['slowlog-max-len']);
     expect(proxyConfigKeys('port')).toEqual([]);
   });
