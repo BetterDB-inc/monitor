@@ -1882,6 +1882,7 @@ export class AnomalyService
     this.raftLeaderlessActive.delete(connectionId);
     this.raftMode.delete(connectionId);
     this.raftObserved.delete(connectionId);
+    this.fleetSpikes.forgetConnection(connectionId);
     this.raftNodeTimeoutMs.delete(connectionId);
     this.raftNodeTimeoutRecheck.delete(connectionId);
     for (const key of this.reshardSnapshotKeysOf(connectionId)) {

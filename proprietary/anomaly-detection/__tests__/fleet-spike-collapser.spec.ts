@@ -736,6 +736,16 @@ describe('FleetSpikeCollapser', () => {
       expect(leader.message.startsWith('Cluster state is fail on 3 of 36 nodes')).toBe(true);
     });
 
+    it('a removed connection drops its report still held in the window', () => {
+      const c = make(WINDOW, outages());
+      c.offer(noLeader('c0'));
+      c.offer(noLeader('c1'));
+      c.forgetConnection('c0');
+      expect(c.hasPending('c0', MetricType.RAFT_HEALTH, AnomalyType.DROP)).toBe(false);
+      jest.advanceTimersByTime(WINDOW);
+      expect(emitted.map((e) => [e.anomaly.connectionId, e.notify])).toEqual([['c1', true]]);
+    });
+
     it('hasPending is true only inside the window', () => {
       const c = make(WINDOW, outages());
       c.offer(fail('c0'));

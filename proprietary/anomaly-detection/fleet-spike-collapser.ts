@@ -141,6 +141,16 @@ export class FleetSpikeCollapser {
     }
   }
 
+  forgetConnection(connectionId: string): void {
+    const kept = (finding: AnomalyEvent) => finding.connectionId !== connectionId;
+    for (const [key, episode] of [...this.episodes]) {
+      episode.findings = episode.findings.filter(kept);
+      if (episode.findings.length > 0) continue;
+      clearTimeout(episode.timer);
+      this.episodes.delete(key);
+    }
+  }
+
   flush(): void {
     this.closed = true;
     for (const [key, episode] of [...this.episodes]) {

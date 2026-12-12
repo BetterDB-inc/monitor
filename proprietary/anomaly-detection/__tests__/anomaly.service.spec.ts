@@ -16379,6 +16379,22 @@ describe('AnomalyService', () => {
         expect(isResolved(leader.id)).toBe(true);
       });
 
+      it('a node removed while its quorum-loss report is held does not page later', async () => {
+        setRole(['r1'], 'pre-candidate');
+        await pollAll();
+        now += 61_000;
+        await pollAll();
+        expect(webhooks(AnomalySeverity.CRITICAL)).toHaveLength(0);
+
+        registered = ['r0', 'r2'];
+        (service as any).onConnectionRemoved('r1');
+        await (service as any).sweepRemovedConnections();
+        await afterWindow();
+
+        expect(webhooks(AnomalySeverity.CRITICAL)).toHaveLength(0);
+        expect(raftEvents().filter((event) => !event.resolved)).toEqual([]);
+      });
+
       describe('a dismissed grouped churn warning', () => {
         const churn = async () => {
           for (let election = 0; election < 3; election++) {
