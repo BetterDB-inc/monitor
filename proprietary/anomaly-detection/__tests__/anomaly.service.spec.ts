@@ -16378,6 +16378,49 @@ describe('AnomalyService', () => {
         await pollAll();
         expect(isResolved(leader.id)).toBe(true);
       });
+
+      describe('a dismissed grouped churn warning', () => {
+        const churn = async () => {
+          for (let election = 0; election < 3; election++) {
+            now += 1_000;
+            NODES.forEach((id) => (terms[id] = (terms[id] ?? 1) + 1));
+            await pollAll();
+          }
+          await afterWindow();
+        };
+        const cachedLeader = () =>
+          (service as any).recentAnomalies.find((e: AnomalyEvent) => e.id === leaderOf(AnomalySeverity.WARNING).id);
+
+        it('lets the next churn warn again', async () => {
+          await churn();
+          expect(await service.resolveAnomaly(leaderOf(AnomalySeverity.WARNING).id)).toBe(true);
+
+          await churn();
+
+          expect(webhooks(AnomalySeverity.WARNING)).toHaveLength(2);
+        });
+
+        it('lets the next churn warn again when the dismissal saves on retry', async () => {
+          await churn();
+          storage.resolveAnomaly.mockRejectedValueOnce(new Error('storage down'));
+          expect(await service.resolveAnomaly(leaderOf(AnomalySeverity.WARNING).id)).toBe(false);
+          await (service as any).outboxTick();
+
+          await churn();
+
+          expect(webhooks(AnomalySeverity.WARNING)).toHaveLength(2);
+        });
+
+        it('lets the next churn warn again when it is dismissed with its group', async () => {
+          await churn();
+          (service as any).recentGroups.push({ correlationId: 'churn-group', anomalies: [cachedLeader()] });
+          expect(await service.resolveGroup('churn-group')).toBe(true);
+
+          await churn();
+
+          expect(webhooks(AnomalySeverity.WARNING)).toHaveLength(2);
+        });
+      });
     });
   });
 

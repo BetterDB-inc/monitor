@@ -6549,7 +6549,7 @@ export class AnomalyService
       }
       if (!ok) allResolved = false;
       else if (ev.fleetEpisodeId) leaders.add(ev.fleetEpisodeId);
-      else this.fleetSpikes.endOutageLedBy(ev.id);
+      else this.fleetSpikes.endHoldLedBy(ev.id);
     }
     if (cascade) {
       for (const leaderId of leaders) await this.resolveRaftLeader(leaderId, connectionId);
@@ -6562,7 +6562,7 @@ export class AnomalyService
     if (!episode) return;
     const leader = episode.find((e) => e.id === leaderId);
     if (!leader) {
-      this.fleetSpikes.endOutageLedBy(leaderId);
+      this.fleetSpikes.endHoldLedBy(leaderId);
       return;
     }
     const connectionId = leader.connectionId;
@@ -6794,7 +6794,7 @@ export class AnomalyService
         this.raftLeaderlessActive.set(ctx.connectionId, true);
         if (active.length === orphans.length && !this.raftOutagePending(ctx.connectionId)) {
           for (const orphan of orphans) {
-            if (orphan.fleetEpisodeId) this.fleetSpikes.endOutageLedBy(orphan.fleetEpisodeId);
+            if (orphan.fleetEpisodeId) this.fleetSpikes.endHoldLedBy(orphan.fleetEpisodeId);
             await this.resolveAnomalyOutcome(orphan.id).catch(() => undefined);
           }
           const heldMs = timestamp - since;
@@ -11992,7 +11992,7 @@ export class AnomalyService
   private async retryPersistence(entry: OutboxEntry): Promise<boolean> {
     if (entry.kind === 'resolve') {
       const outcome = await this.resolveAnomalyOutcome(entry.id);
-      if (outcome === 'resolved') this.fleetSpikes.endOutageLedBy(entry.id);
+      if (outcome === 'resolved') this.fleetSpikes.endHoldLedBy(entry.id);
       if (outcome !== 'retry') {
         this.persistenceOutbox.settle(entry.id);
         return true;
@@ -12006,7 +12006,7 @@ export class AnomalyService
     }
     try {
       const savedResolved = await this.persistAnomaly(entry.anomaly, entry.ctx);
-      if (savedResolved) this.fleetSpikes.endOutageLedBy(entry.id);
+      if (savedResolved) this.fleetSpikes.endHoldLedBy(entry.id);
       return true;
     } catch (err) {
       this.logger.debug(
@@ -16017,7 +16017,7 @@ export class AnomalyService
           const outcome = await this.resolveAnomalyOutcome(event.id, () => {
             this.retryRemovedConnectionSweep(connectionId);
           });
-          if (outcome === 'resolved') this.fleetSpikes.endOutageLedBy(event.id);
+          if (outcome === 'resolved') this.fleetSpikes.endHoldLedBy(event.id);
         }
       } catch (err) {
         this.logger.warn(
@@ -16043,7 +16043,7 @@ export class AnomalyService
       const outcome = await this.resolveAnomalyOutcome(id, () => {
         this.retryRemovedConnectionSweep(connectionId);
       });
-      if (outcome === 'resolved') this.fleetSpikes.endOutageLedBy(id);
+      if (outcome === 'resolved') this.fleetSpikes.endHoldLedBy(id);
     }
     await this.sweepRemovedConnections();
   }
@@ -16443,7 +16443,7 @@ export class AnomalyService
     const resolved = (await this.resolveAnomalyOutcome(anomalyId, undefined, false)) === 'resolved';
     if (resolved) {
       this.untrackTopologyEvent(anomalyId);
-      this.fleetSpikes.endOutageLedBy(anomalyId);
+      this.fleetSpikes.endHoldLedBy(anomalyId);
     }
     return resolved;
   }
@@ -16566,7 +16566,7 @@ export class AnomalyService
         this.incidentsDirty = true;
         anomaly.resolvedAt ??= resolvedAt;
         this.untrackTopologyEvent(anomaly.id);
-        this.fleetSpikes.endOutageLedBy(anomaly.id);
+        this.fleetSpikes.endHoldLedBy(anomaly.id);
         continue;
       }
       let persisted = false;
@@ -16580,7 +16580,7 @@ export class AnomalyService
         this.incidentsDirty = true;
         anomaly.resolvedAt ??= resolvedAt;
         this.untrackTopologyEvent(anomaly.id);
-        this.fleetSpikes.endOutageLedBy(anomaly.id);
+        this.fleetSpikes.endHoldLedBy(anomaly.id);
       } else {
         allResolved = false;
       }
