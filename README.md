@@ -20,7 +20,7 @@ It can fix things because it remembers everything. BetterDB persists what Valkey
 
 BetterDB is built by [BetterDB Inc.](https://betterdb.com), a public benefit company operating under the [OCV Open Charter](https://github.com/OpenCoreVentures/ocv-public-benefit-company).
 
-![BetterDB Monitor - Key Analytics with per-type key size distribution histograms](docs/assets/readme-hero.png)
+[![BetterDB placement autopilot: a hot Valkey shard is detected, safety-checked, approved or run in Auto, moved, verified on node CPU, and rolled back if the move made things worse](docs/assets/readme-autopilot.gif)](https://betterdb.com/valkey-placement-autopilot)
 
 ## Quick Start (Docker)
 
