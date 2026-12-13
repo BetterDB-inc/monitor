@@ -802,6 +802,7 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     }
     this.anomalyEvents.set(event.id, {
       ...existing,
+      message: event.message ?? existing.message,
       correlationId: event.correlationId ?? existing.correlationId,
       relatedMetrics: event.relatedMetrics ?? existing.relatedMetrics,
       replicaAddr: event.replicaAddr ?? existing.replicaAddr,
@@ -813,9 +814,9 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       kind: existing.kind ?? event.kind,
       retryTrigger: existing.retryTrigger ?? event.retryTrigger,
       fleetEpisodeId: existing.fleetEpisodeId ?? event.fleetEpisodeId,
-      clusterWide: existing.clusterWide ?? event.clusterWide,
-      affectedConnections: existing.affectedConnections ?? event.affectedConnections,
-      scopeConnections: existing.scopeConnections ?? event.scopeConnections,
+      clusterWide: event.clusterWide ?? existing.clusterWide,
+      affectedConnections: event.affectedConnections ?? existing.affectedConnections,
+      scopeConnections: event.scopeConnections ?? existing.scopeConnections,
       fleetJoinedLate: existing.fleetJoinedLate ?? event.fleetJoinedLate,
       resolved: existing.resolved || event.resolved,
       resolvedAt: existing.resolvedAt ?? event.resolvedAt,
