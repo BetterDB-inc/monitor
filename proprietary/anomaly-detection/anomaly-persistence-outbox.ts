@@ -64,6 +64,10 @@ export class PersistenceOutbox {
     return this.pending.has(id);
   }
 
+  isCurrent(entry: OutboxEntry): boolean {
+    return this.pending.get(entry.id) === entry;
+  }
+
   enqueueSave(
     anomaly: AnomalyEvent,
     ctx: ConnectionContext | undefined,

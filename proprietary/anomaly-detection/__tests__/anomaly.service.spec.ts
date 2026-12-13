@@ -16553,6 +16553,38 @@ describe('AnomalyService', () => {
         expect(members.sort()).toEqual(['r1', 'r2']);
       });
 
+      it('a close canceled by a join while the outbox drain is paused is not retried', async () => {
+        await loseQuorum(['r0']);
+        const [leader] = webhooks(AnomalySeverity.CRITICAL);
+        setRole(['r1'], 'pre-candidate');
+        await pollAll();
+        now += 61_000;
+        (service as any).persistenceOutbox.enqueueResolve('queued-dismissal', now, now);
+        storage.resolveAnomaly.mockRejectedValueOnce(new Error('storage down'));
+        setRole(['r0'], 'leader');
+        await pollAll(['r0']);
+        expect((service as any).persistenceOutbox.has(leader.id)).toBe(true);
+        const original = storage.resolveAnomaly.getMockImplementation();
+        let release: (() => void) | undefined;
+        storage.resolveAnomaly.mockImplementation((id: string, ...rest: unknown[]) =>
+          id === 'queued-dismissal' && !release
+            ? new Promise((done) => (release = () => done(true)))
+            : original!(id, ...rest),
+        );
+        const draining = (service as any).outboxTick();
+        for (let turn = 0; turn < 50 && !release; turn++) await nextTurn();
+        expect(release).toBeDefined();
+
+        await pollAll(['r1']);
+        expect(isResolved(leader.id)).toBe(false);
+        release!();
+        await draining;
+
+        expect(isResolved(leader.id)).toBe(false);
+        expect((await activeFeed()).map((event) => event.id)).toEqual([leader.id]);
+        expect(storage.resolveAnomaly.mock.calls.filter(([id]) => id === leader.id)).toHaveLength(1);
+      });
+
       it('an existing member that polls while the leader close is writing keeps an active alert', async () => {
         await loseQuorum(['r0', 'r1']);
         const leader = leaderOf(AnomalySeverity.CRITICAL);
@@ -16667,6 +16699,30 @@ describe('AnomalyService', () => {
           resume!();
           await polling;
           await settle(true);
+
+          expect(isResolved(leader.id)).toBe(true);
+          await expectNothingFor(member, leader.id);
+        });
+
+        it('is not raised when it is removed while its old row is being resolved', async () => {
+          const { leader, member } = await setup();
+          const settle = await pauseLeaderClose(leader.connectionId!);
+          await pollAll([member]);
+          const [memberRow] = raftEvents().filter((event) => event.connectionId === member);
+          const original = storage.resolveAnomaly.getMockImplementation();
+          let release: (() => void) | undefined;
+          storage.resolveAnomaly.mockImplementation((id: string, ...rest: unknown[]) =>
+            id === memberRow.id && !release
+              ? new Promise((done) => (release = () => done(true)))
+              : original!(id, ...rest),
+          );
+
+          const landing = settle(true);
+          for (let turn = 0; turn < 50 && !release; turn++) await nextTurn();
+          expect(release).toBeDefined();
+          await removeNode(member);
+          release!();
+          await landing;
 
           expect(isResolved(leader.id)).toBe(true);
           await expectNothingFor(member, leader.id);

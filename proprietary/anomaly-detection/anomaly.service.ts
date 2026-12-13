@@ -6601,6 +6601,7 @@ export class AnomalyService
     for (const { event, ctx, rows } of late) {
       if (!this.connectionRegistry.getConfig(ctx.connectionId)) continue;
       for (const id of rows) await this.resolveAnomalyOutcome(id).catch(() => undefined);
+      if (!this.connectionRegistry.getConfig(ctx.connectionId)) continue;
       this.logger.warn(`Anomaly detected for ${ctx.connectionName}: ${event.message}`);
       await this.addSpikeAnomaly(event, ctx);
     }
@@ -12064,6 +12065,7 @@ export class AnomalyService
     await this.retryRaftLeaderChecks();
     await this.retryGroupSaves();
     for (const entry of this.persistenceOutbox.due(Date.now())) {
+      if (!this.persistenceOutbox.isCurrent(entry)) continue;
       if (!(await this.retryPersistence(entry))) return;
     }
   }
