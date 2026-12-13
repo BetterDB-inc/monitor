@@ -63,13 +63,19 @@ interface Stopped {
   state: PlacementAction['state'];
   message: string | null;
   steps: Array<[string, PlacementStep['state']]>;
+  onlyStopped?: true;
 }
-const stoppedOf = (action: PlacementAction, steps: readonly PlacementStep[]): Stopped => ({
+const stoppedOf = (
+  action: PlacementAction,
+  steps: readonly PlacementStep[],
+  onlyStopped?: boolean,
+): Stopped => ({
   state: action.state,
   message: action.message,
   steps: [...steps]
     .sort((a, b) => a.index - b.index)
     .map((step): [string, PlacementStep['state']] => [step.targetNodeId, step.state]),
+  ...(onlyStopped ? { onlyStopped: true as const } : {}),
 });
 
 class Port implements SlotMovePort {
@@ -145,9 +151,10 @@ class Port implements SlotMovePort {
     action: PlacementAction,
     _rollback?: PlacementAction,
     stoppedSteps?: readonly PlacementStep[],
+    onlyStopped?: boolean,
   ) {
     this.outcomes.push(action.state);
-    if (stoppedSteps) this.stopped.push(stoppedOf(action, stoppedSteps));
+    if (stoppedSteps) this.stopped.push(stoppedOf(action, stoppedSteps, onlyStopped));
   }
 }
 describe('placement.action.stopped from the runner', () => {
@@ -404,6 +411,96 @@ describe('placement.action.stopped from the runner', () => {
     await one.followRuns('seed-a');
     expect((await store.getPlacementAction('action-1'))?.action.state).toBe('verifying');
     await one.connectionRemoved('seed');
+    expect(port.stopped).toEqual([
+      {
+        state: 'failed',
+        message: 'The connection was removed while this action was open.',
+        steps: [
+          ['t1', 'done'],
+          ['t2', 'done'],
+        ],
+      },
+    ]);
+  });
+  it('reports from the monitor that raised the start when another monitor ends the action before its id is stored', async () => {
+    const transition = store.transitionPlacementAction.bind(store);
+    let failOnce = true;
+    jest.spyOn(store, 'transitionPlacementAction').mockImplementation(async (...args) => {
+      const [, , patch] = args;
+      if (failOnce && patch.anomalyEventIds !== undefined) {
+        failOnce = false;
+        throw new Error('store down');
+      }
+      return transition(...args);
+    });
+    const one = runner();
+    await one.run('seed-a', 'src', moves(), ACTOR, POLICY);
+    expect((await store.getPlacementAction('action-1'))?.action.anomalyEventIds).toEqual([]);
+
+    const other = new Port();
+    other.nodes = port.nodes;
+    await runner(other).connectionRemoved('seed');
+    expect((await store.getPlacementAction('action-1'))?.action.state).toBe('failed');
+    expect(other.outcomes).toEqual(['failed']);
+    expect(other.stopped).toEqual([]);
+
+    await one.tick();
+    await one.tick();
+
+    expect((await store.getPlacementAction('action-1'))?.action.anomalyEventIds).toEqual([
+      'event-action-1',
+    ]);
+    expect(port.stopped).toEqual([
+      {
+        state: 'failed',
+        message: 'The connection was removed while this action was open.',
+        steps: [
+          ['t1', 'running'],
+          ['t2', 'cancelled'],
+        ],
+        onlyStopped: true,
+      },
+    ]);
+    expect(port.ended).toEqual(['failed']);
+  });
+  it('sends no late stopped when the monitor that raised the start also ended the action', async () => {
+    const transition = store.transitionPlacementAction.bind(store);
+    let failOnce = true;
+    jest.spyOn(store, 'transitionPlacementAction').mockImplementation(async (...args) => {
+      const [, , patch] = args;
+      if (failOnce && patch.anomalyEventIds !== undefined) {
+        failOnce = false;
+        throw new Error('store down');
+      }
+      return transition(...args);
+    });
+    const one = runner();
+    await one.run('seed-a', 'src', moves(), ACTOR, POLICY);
+    await one.connectionRemoved('seed');
+    await one.tick();
+    expect(port.stopped).toHaveLength(1);
+    expect(port.stopped[0].onlyStopped).toBeUndefined();
+  });
+  it('reports the steps as stored with the end, when another monitor finished a step just before it', async () => {
+    const one = runner();
+    await secondStepSent(one);
+    const transition = store.transitionPlacementAction.bind(store);
+    jest.spyOn(store, 'transitionPlacementAction').mockImplementation(async (...args) => {
+      const [id, , patch] = args;
+      if (patch.state === 'failed') {
+        // Another monitor records the running step done between this runner's read
+        // of the steps and its write that ends the action.
+        await store.updatePlacementStep(id, 1, ['running'], {
+          state: 'done',
+          job: { state: 'succeeded' },
+          endedAt: now,
+        });
+      }
+      return transition(...args);
+    });
+
+    await one.connectionRemoved('seed');
+
     expect(port.stopped).toEqual([
       {
         state: 'failed',

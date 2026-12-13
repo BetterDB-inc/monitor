@@ -13362,14 +13362,20 @@ export class AnomalyService
     action: PlacementAction,
     rollback?: PlacementAction,
     stoppedSteps?: readonly PlacementStep[],
+    onlyStopped = false,
   ): Promise<void> {
-    const warning = await this.placementOutcomeEvent(action);
-    if (warning !== null) await this.resolveAnomalyOutcome(warning);
+    // onlyStopped: this end was announced already, by a monitor that saw no start;
+    // its warning event and any other webhook went out then.
+    if (!onlyStopped) {
+      const warning = await this.placementOutcomeEvent(action);
+      if (warning !== null) await this.resolveAnomalyOutcome(warning);
+    }
     this.placementOutcomeWebhook(
       this.clusterIdentity?.eventConnectionOf(action.connectionId) ?? action.connectionId,
       action,
       rollback,
       stoppedSteps,
+      onlyStopped,
     );
   }
 
@@ -13405,6 +13411,7 @@ export class AnomalyService
     action: PlacementAction,
     rollback?: PlacementAction,
     stoppedSteps?: readonly PlacementStep[],
+    onlyStopped = false,
   ): void {
     const completed = placementCompletedOf(action);
     const rolledBack = completed ? null : placementRolledBackOf(action);
@@ -13413,6 +13420,7 @@ export class AnomalyService
       if (stopped) this.placementStoppedWebhook(connectionId, action, stopped);
       return;
     }
+    if (onlyStopped) return;
     const base = this.buildConnectionContext(connectionId);
     if (!base) return;
     const ctx = this.clusterEventContext(base);
