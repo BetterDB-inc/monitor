@@ -1852,6 +1852,23 @@ describe('PlacementRunner', () => {
     it('is empty for a cluster with no run', async () => {
       expect(await runner().runsSnapshot('seed-b')).toEqual([]);
     });
+
+    it('takes the action and its steps from one stored entry, not the cached steps', async () => {
+      const one = runner();
+      await one.run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+      const [followed] = await one.followRuns('seed-a');
+      expect(followed.jobs.some((job) => job.state !== 'cancelled')).toBe(true);
+      // Another monitor cancels the run and ends its steps; this runner's cache has them open.
+      const { action, steps } = (await store.getPlacementAction('action-1'))!;
+      await store.transitionPlacementAction('action-1', [action.state], { state: 'aborted' });
+      for (const step of steps) {
+        await store.updatePlacementStep('action-1', step.index, null, { state: 'cancelled' });
+      }
+
+      const [snapshot] = await one.runsSnapshot('seed-a');
+      expect(snapshot.state).toBe('cancelled');
+      expect(snapshot.jobs.map((job) => job.state)).toEqual(steps.map(() => 'cancelled'));
+    });
   });
 
   describe('after the first step', () => {
@@ -6510,6 +6527,19 @@ describe('PlacementRunner', () => {
           expect((await stored()).rolledBackBy).toBe(ended);
           expect((await stored()).state).not.toBe(before.state);
           expect(followed).toMatchObject({ state: snapshot.state, rollback: snapshot.rollback });
+        });
+
+        it('fails runsSnapshot when the rollback of a move cannot be read', async () => {
+          await retried();
+          const linked = (await stored()).rolledBackBy!;
+          const read = store.getPlacementAction.bind(store);
+          jest.spyOn(store, 'getPlacementAction').mockImplementation(async (id) => {
+            if (id === linked) throw new Error('storage down');
+            return read(id);
+          });
+
+          // Taking the failed read for "no rollback" would drop the move and return an empty list.
+          await expect(one.runsSnapshot('seed-a')).rejects.toThrow('storage down');
         });
 
         it('shows the newer retry when one is linked while the ended one is settled', async () => {

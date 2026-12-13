@@ -2419,30 +2419,35 @@ export class PlacementRunner implements SlotMoveFollower {
     const recent = (endedAt: number | null) =>
       endedAt === null || now - endedAt < REBALANCE_RUN_KEPT_MS;
     const views: RebalanceRunView[] = [];
-    for (const action of moves.values()) {
+    for (const listed of moves.values()) {
+      // The snapshot takes the action and its steps from one stored entry, so a run another
+      // monitor ended is never shown with the steps this runner cached before it ended.
+      const stored = settle ? null : await this.store.getPlacementAction(listed.id);
+      if (!settle && !stored) continue;
+      const action = stored?.action ?? listed;
       if (action.startedAt === null) continue;
       const { action: shown, rollback } = settle
         ? await this.settledRollback(action)
         : await this.viewedRollback(action);
       if (!recent(shown.endedAt) && (!rollback || !recent(rollback.endedAt))) continue;
       const entry =
-        this.cache.get(seedId)?.get(action.id) ?? (await this.store.getPlacementAction(action.id));
+        stored ??
+        this.cache.get(seedId)?.get(action.id) ??
+        (await this.store.getPlacementAction(action.id));
       if (!entry) continue;
       views.push(actionRunView(shown, entry.steps, rollback?.state));
     }
     return views.sort((a, b) => b.startedAt - a.startedAt);
   }
 
-  /** The latest rollback of a move, read and never settled: the read-only half of settledRollback. */
+  /**
+   * The latest rollback of a move, read and never settled: the read-only half of settledRollback.
+   * A failed read is thrown, not taken for "no rollback", which would drop the move from the list.
+   */
   private async viewedRollback(
     action: PlacementAction,
   ): Promise<{ action: PlacementAction; rollback: PlacementAction | null }> {
-    try {
-      return { action, rollback: (await this.linkedRollbackOf(action))?.action ?? null };
-    } catch (err) {
-      this.warn(`Could not read the rollback of placement action ${action.id}: ${errorText(err)}`);
-      return { action, rollback: null };
-    }
+    return { action, rollback: (await this.linkedRollbackOf(action))?.action ?? null };
   }
 
   private async liveActions(seedId: string, endedFrom: number): Promise<PlacementAction[]> {
