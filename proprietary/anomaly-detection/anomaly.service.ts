@@ -6599,9 +6599,9 @@ export class AnomalyService
 
   private async raiseLateMembers(late: RaftLateMember[]): Promise<void> {
     for (const { event, ctx, rows } of late) {
-      if (!this.connectionRegistry.getConfig(ctx.connectionId)) continue;
+      if (!this.connectionRegistry.isListed(ctx.connectionId)) continue;
       for (const id of rows) await this.resolveAnomalyOutcome(id).catch(() => undefined);
-      if (!this.connectionRegistry.getConfig(ctx.connectionId)) continue;
+      if (!this.connectionRegistry.isListed(ctx.connectionId)) continue;
       this.logger.warn(`Anomaly detected for ${ctx.connectionName}: ${event.message}`);
       await this.addSpikeAnomaly(event, ctx);
     }

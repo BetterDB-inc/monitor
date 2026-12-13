@@ -16728,6 +16728,36 @@ describe('AnomalyService', () => {
           await expectNothingFor(member, leader.id);
         });
 
+        it('is not raised when it is retired with its config kept while its old row is being resolved', async () => {
+          const { leader, member } = await setup();
+          const settle = await pauseLeaderClose(leader.connectionId!);
+          await pollAll([member]);
+          const [memberRow] = raftEvents().filter((event) => event.connectionId === member);
+          const original = storage.resolveAnomaly.getMockImplementation();
+          let release: (() => void) | undefined;
+          storage.resolveAnomaly.mockImplementation((id: string, ...rest: unknown[]) =>
+            id === memberRow.id && !release
+              ? new Promise((done) => (release = () => done(true)))
+              : original!(id, ...rest),
+          );
+
+          const landing = settle(true);
+          for (let turn = 0; turn < 50 && !release; turn++) await nextTurn();
+          expect(release).toBeDefined();
+          const registry = (service as any).connectionRegistry;
+          const retiredConfig = registry.getConfig(member);
+          const configOf = registry.getConfig.getMockImplementation();
+          registry.getConfig.mockImplementation((id: string) => (id === member ? retiredConfig : configOf(id)));
+          await removeNode(member);
+          expect(registry.getConfig(member)).toBeTruthy();
+          release!();
+          await landing;
+          await (service as any).outboxTick();
+
+          expect(isResolved(leader.id)).toBe(true);
+          await expectNothingFor(member, leader.id);
+        });
+
         it('leaves no member row when the close fails after the removal', async () => {
           const { leader, member } = await setup();
           const settle = await pauseLeaderClose(leader.connectionId!);
