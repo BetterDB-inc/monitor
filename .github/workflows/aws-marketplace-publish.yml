@@ -1,0 +1,153 @@
+# Mirrors a Monitor release into the ECR Public premium repositories behind the
+# AWS Marketplace listing (product prod-7gs3vmnwkrcmc):
+#   - image -> public.ecr.aws/<alias>/monitor:<version> and :<version>-no-ai
+#   - chart -> oci://public.ecr.aws/<alias>/charts/betterdb-monitor:<version>
+#
+# The images are copied from Docker Hub with `buildx imagetools create`, which
+# keeps the full amd64 + arm64 index (a pull/tag/push would keep one arch), so
+# this must run after docker-publish.yml has pushed both variants. `latest` is
+# not mirrored: Marketplace listings pin versions.
+#
+# Marketplace requires the chart to pull from the Marketplace repo, so the
+# chart pushed here is charts/betterdb-monitor with image.repository rewritten
+# to the ECR image. The Docker Hub / ghcr / docs.betterdb.com charts are
+# untouched.
+#
+# Two ways in:
+#   - docker-publish.yml calls it (workflow_call) on every v* tag, after both
+#     images are on Docker Hub.
+#   - workflow_dispatch with a release tag, to re-publish by hand.
+#
+# Setup (once): repo variables AWS_ECR_PUBLIC_ALIAS (the approved registry
+# alias) and AWS_MARKETPLACE_ROLE_ARN (an IAM role GitHub OIDC can assume, with
+# ecr-public push rights on the premium repos). Without the alias variable the
+# job is skipped, so releases keep working before the listing is live.
+#
+# A tag already in ECR is a no-op, so a rerun never overwrites a published
+# image or chart. Publishing new tags does not add a version to the listing;
+# that is still a Marketplace change set.
+name: Publish to AWS Marketplace (ECR Public)
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Git ref (the release tag) to package the chart from'
+        required: true
+        type: string
+      version:
+        description: 'Release version, e.g. 0.58.0'
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Release tag to publish (e.g. v0.58.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: us-east-1
+  SOURCE_IMAGE: docker.io/betterdb/monitor
+  IMAGE_REPO: monitor
+  CHART: betterdb-monitor
+  CHART_NS: charts
+
+jobs:
+  publish:
+    if: vars.AWS_ECR_PUBLIC_ALIAS != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: aws-marketplace-publish-${{ inputs.ref }}
+      cancel-in-progress: false
+    env:
+      REGISTRY: public.ecr.aws/${{ vars.AWS_ECR_PUBLIC_ALIAS }}
+      SOURCE_REF: ${{ inputs.ref }}
+    steps:
+      - name: Resolve version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          version="${INPUT_VERSION:-${SOURCE_REF#refs/tags/}}"
+          version="${version#v}"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            echo "::error::ref ${SOURCE_REF} is not a v* release tag."
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout chart source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_REF }}
+          persist-credentials: false
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_MARKETPLACE_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Log in to ECR Public
+        uses: aws-actions/amazon-ecr-login@v2
+        with:
+          registry-type: public
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+
+      - name: Copy images from Docker Hub
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          for tag in "${VERSION}-no-ai" "${VERSION}"; do
+            dest="${REGISTRY}/${IMAGE_REPO}:${tag}"
+            if docker buildx imagetools inspect "$dest" > /dev/null 2>&1; then
+              echo "${dest} already exists — skipping."
+              continue
+            fi
+            docker buildx imagetools create -t "$dest" "${SOURCE_IMAGE}:${tag}"
+            echo "Pushed ${dest}"
+          done
+
+      - name: Package and push chart
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          oci="oci://${REGISTRY}/${CHART_NS}"
+          if helm show chart "${oci}/${CHART}" --version "$VERSION" > /dev/null 2>&1; then
+            echo "${CHART} ${VERSION} is already in ${oci} — nothing to do."
+            exit 0
+          fi
+          chart_version=$(grep '^version:' "charts/${CHART}/Chart.yaml" | head -n1 | sed 's/.*: *//; s/"//g')
+          if [ "$chart_version" != "$VERSION" ]; then
+            echo "::error::charts/${CHART}/Chart.yaml is at ${chart_version}, expected ${VERSION}."
+            exit 1
+          fi
+          work="$RUNNER_TEMP/chart"
+          mkdir -p "$work"
+          cp -r "charts/${CHART}" "$work/"
+          sed -i "s#^  repository: betterdb/monitor\$#  repository: ${REGISTRY}/${IMAGE_REPO}#" "$work/${CHART}/values.yaml"
+          sed -i "s#image: betterdb/monitor:#image: ${REGISTRY}/${IMAGE_REPO}:#" "$work/${CHART}/Chart.yaml"
+          # Fail loudly if values.yaml changed shape and the rewrite missed.
+          rendered=$(helm template marketplace "$work/${CHART}" | grep -E '^\s+image:')
+          echo "$rendered"
+          if grep -qv "${REGISTRY}/${IMAGE_REPO}:" <<< "$rendered"; then
+            echo "::error::chart still references an image outside ${REGISTRY}."
+            exit 1
+          fi
+          helm lint "$work/${CHART}"
+          helm package "$work/${CHART}" -d "$work"
+          helm push "$work/${CHART}-${VERSION}.tgz" "$oci"
+          echo "Pushed ${oci}/${CHART}:${VERSION}"
