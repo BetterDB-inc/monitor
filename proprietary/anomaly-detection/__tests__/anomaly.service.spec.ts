@@ -40994,6 +40994,37 @@ describe('AnomalyService', () => {
         );
       });
 
+      it('sends only stopped when the end was announced already, by a monitor that saw no start', async () => {
+        const guardAbort = action({
+          state: 'aborted',
+          message: 'The PING of 10.0.0.2:6379 is over 50 ms.',
+          gateDecisions: [
+            {
+              at: 1,
+              stepIndex: 1,
+              result: { allowed: false, blockers: [], warnings: [] },
+              tripped: true,
+            },
+          ],
+        });
+        await service.placementActionOutcome(
+          guardAbort,
+          undefined,
+          [stepOf({}), secondStep({ state: 'cancelled' })],
+          true,
+        );
+        await service.placementActionOutcome(
+          action({ id: 'action-2', state: 'failed', message: 'ERR Target node is busy' }),
+          undefined,
+          [stepOf({}), secondStep({ state: 'failed', job: { state: 'failed' } })],
+          true,
+        );
+        expect(webhookEventsProService.dispatchPlacementActionRolledBack).not.toHaveBeenCalled();
+        expect(stopped().map((data) => [data.actionId, data.slotsMoved])).toEqual([
+          ['action-2', 10],
+        ]);
+        expect(anomalyWebhookSink.dispatchAnomalyWebhook).not.toHaveBeenCalled();
+      });
       it('names the hot shard when the connection was removed before the action ended', async () => {
         connectionGone();
 

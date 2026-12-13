@@ -206,13 +206,17 @@ export interface SlotMovePort {
   /**
    * The end of an action, sent once by the runner whose write ended it. `stoppedSteps`
    * is set only when end() ended an action that raised its placement_action event (so
-   * placement.action.started may have gone out), with every step as it ended. The
-   * port decides which webhook, if any, that end sends.
+   * placement.action.started may have gone out), with every step as the store held
+   * it after the end. The port decides which webhook, if any, that end sends.
+   * `onlyStopped` is set when the runner that raised the event stored its id only
+   * after another monitor had ended the action: that end was announced already,
+   * without steps, so only placement.action.stopped may still go out.
    */
   placementActionOutcome(
     action: PlacementAction,
     rollback?: PlacementAction,
     stoppedSteps?: readonly PlacementStep[],
+    onlyStopped?: boolean,
   ): Promise<void>;
   pingNode(connectionId: string, nodeId: string, timeoutMs: number): Promise<NodePing>;
   keepPingClients(nodes: ReadonlyArray<{ connectionId: string; nodeId: string }>): void;
@@ -647,6 +651,12 @@ export class PlacementRunner implements SlotMoveFollower {
   private readonly observing = new Set<string>();
   private readonly stepWrites = new Map<string, Promise<void>>();
   private readonly unsavedEvents = new Map<string, string>();
+  // Actions whose placement_action event (the one that sends placement.action.started)
+  // this runner raised while its id is not on the stored action yet. Another monitor
+  // that ends such an action sees no stored id and sends no stopped, so whoever
+  // takes an id out of here owes it: end() when it ends the action itself, or the
+  // write that stores the id onto an action another monitor already ended.
+  private readonly startUnstored = new Set<string>();
   private proposer: (() => Promise<void>) | null = null;
   private autoPause: ((seedId: string, jobName: string) => Promise<boolean>) | null = null;
   private readonly nodeCpu = new Map<string, NodeCpuHistory>();
@@ -774,8 +784,9 @@ export class PlacementRunner implements SlotMoveFollower {
   ): Promise<Entry> {
     if (entry.action.anomalyEventIds.length > 0) return entry;
     const id = entry.action.id;
+    const held = this.unsavedEvents.get(id);
     const eventId =
-      this.unsavedEvents.get(id) ??
+      held ??
       (await this.port
         .placementActionStarted(connectionId, entry.action, step)
         .catch((err: unknown) => {
@@ -784,6 +795,15 @@ export class PlacementRunner implements SlotMoveFollower {
         }));
     if (eventId === null) return entry;
     this.unsavedEvents.set(id, eventId);
+    if (held === undefined) this.startUnstored.add(id);
+    return this.storeStart(entry, eventId);
+  }
+
+  // Stores the id of the event this runner raised on the action. When another
+  // monitor ended the action first, with no id stored, its end sent no stopped:
+  // this write owes it.
+  private async storeStart(entry: Entry, eventId: string): Promise<Entry> {
+    const id = entry.action.id;
     let current = entry;
     try {
       for (let attempt = 0; attempt < STORE_ATTEMPTS; attempt += 1) {
@@ -796,11 +816,20 @@ export class PlacementRunner implements SlotMoveFollower {
         );
         if (written) {
           this.unsavedEvents.delete(id);
+          const owed =
+            this.startUnstored.delete(id) &&
+            TERMINAL_ACTION.has(state) &&
+            anomalyEventIds.length === 0;
           if (TERMINAL_ACTION.has(written.state)) await this.closeEvents(written);
+          if (owed) await this.announceLateStop(written);
           return this.withAction(current, written);
         }
         const read = await this.store.getPlacementAction(id);
-        if (!read) return current;
+        if (!read) {
+          this.unsavedEvents.delete(id);
+          this.startUnstored.delete(id);
+          return current;
+        }
         current = this.remember(read);
       }
       this.warn(`Could not store the event of placement action ${id}`);
@@ -810,20 +839,68 @@ export class PlacementRunner implements SlotMoveFollower {
       await this.closeIfEnded(id);
       return current;
     }
-    if (TERMINAL_ACTION.has(current.action.state)) await this.closeEvents(current.action);
+    if (TERMINAL_ACTION.has(current.action.state)) {
+      const owed = this.startUnstored.delete(id) && current.action.anomalyEventIds.length === 0;
+      await this.closeEvents(current.action);
+      if (owed) await this.announceLateStop(current.action);
+    }
     return current;
   }
 
-  // Whether this action raised its placement_action event, the one that sends
-  // placement.action.started: stored on the action, or held here because the store
-  // write after it failed. A step recovered from sending has no startedAt, so the
-  // steps cannot tell. Read it before closeEvents, which forgets the held id.
-  private startRaised(action: PlacementAction): boolean {
-    return (
-      action.anomalyEventIds.length > 0 ||
-      this.unsavedEvents.has(action.id) ||
-      this.closing.get(action.id) !== undefined
-    );
+  // Retries storing the start ids this runner still holds, so an action another
+  // monitor ends meanwhile still gets its stopped from here.
+  private async storeHeldStarts(): Promise<void> {
+    for (const id of [...this.startUnstored]) {
+      if (this.closing.has(id)) continue;
+      const eventId = this.unsavedEvents.get(id);
+      if (eventId === undefined) {
+        this.startUnstored.delete(id);
+        continue;
+      }
+      let read: { action: PlacementAction; steps: PlacementStep[] } | null;
+      try {
+        read = await this.store.getPlacementAction(id);
+      } catch (err) {
+        this.warn(`Could not read placement action ${id}: ${errorText(err)}`);
+        continue;
+      }
+      if (!read) {
+        this.unsavedEvents.delete(id);
+        this.startUnstored.delete(id);
+      } else await this.storeStart(this.remember(read), eventId);
+    }
+  }
+
+  // Sends placement.action.stopped, and only that, for an action another monitor
+  // ended before this runner could store the id of the start it raised. The action
+  // is terminal, so its stored steps are the ones its end left.
+  private async announceLateStop(action: PlacementAction): Promise<void> {
+    if (action.kind === 'rollback') return;
+    let steps: PlacementStep[];
+    try {
+      const read = await this.store.getPlacementAction(action.id);
+      if (!read) return;
+      steps = read.steps;
+    } catch (err) {
+      this.warn(`Could not read the steps of placement action ${action.id}: ${errorText(err)}`);
+      return;
+    }
+    await this.announce(action, undefined, steps, true);
+  }
+
+  // The steps as the store holds them once the action is terminal: a step another
+  // monitor finished before the end won is read as it was written, not as this
+  // runner last saw it. A step written after the end stays as the end left it.
+  private async committedSteps(
+    actionId: string,
+    seen: readonly PlacementStep[],
+  ): Promise<readonly PlacementStep[]> {
+    try {
+      return (await this.store.getPlacementAction(actionId))?.steps ?? seen;
+    } catch (err) {
+      this.warn(`Could not reread the steps of placement action ${actionId}: ${errorText(err)}`);
+      return seen;
+    }
   }
 
   private async closeEvents(action: PlacementAction): Promise<void> {
@@ -846,11 +923,14 @@ export class PlacementRunner implements SlotMoveFollower {
     action: PlacementAction,
     rollback?: PlacementAction,
     stoppedSteps?: readonly PlacementStep[],
+    onlyStopped = false,
   ): Promise<void> {
     try {
-      await (stoppedSteps
-        ? this.port.placementActionOutcome(action, rollback, stoppedSteps)
-        : this.port.placementActionOutcome(action, rollback));
+      await (onlyStopped
+        ? this.port.placementActionOutcome(action, rollback, stoppedSteps, true)
+        : stoppedSteps
+          ? this.port.placementActionOutcome(action, rollback, stoppedSteps)
+          : this.port.placementActionOutcome(action, rollback));
     } catch (err) {
       this.warn(`Could not announce the end of placement action ${action.id}: ${errorText(err)}`);
     }
@@ -865,8 +945,16 @@ export class PlacementRunner implements SlotMoveFollower {
       if (!this.closing.has(actionId)) this.closing.set(actionId, undefined);
       return;
     }
-    if (read && TERMINAL_ACTION.has(read.action.state)) await this.closeEvents(read.action);
-    else this.closing.delete(actionId);
+    if (read && TERMINAL_ACTION.has(read.action.state)) {
+      // The id this runner raised never reached the stored action, so the monitor
+      // that ended it saw none and sent no stopped.
+      const owed = this.startUnstored.delete(actionId) && read.action.anomalyEventIds.length === 0;
+      await this.closeEvents(read.action);
+      if (owed) await this.announceLateStop(read.action);
+    } else {
+      this.closing.delete(actionId);
+      if (!read) this.startUnstored.delete(actionId);
+    }
   }
 
   setGate(
@@ -2010,11 +2098,18 @@ export class PlacementRunner implements SlotMoveFollower {
       { ...patch, state: final, ...(message === null ? {} : { message }) },
     );
     if (!ended) return this.reread(left.entry);
-    const started = this.startRaised(ended);
+    // The start is known from the id stored with the terminal write, or from the
+    // id this runner raised and could not store yet. A step recovered from sending
+    // has no startedAt, so the steps cannot tell.
+    const heldStart = this.startUnstored.delete(ended.id);
+    const started = ended.anomalyEventIds.length > 0 || heldStart;
     await this.closeEvents(ended);
     const rollback = ended.kind === 'rollback';
     if (rollback) await this.announce(movedOf(ended, left.entry.steps));
-    else await this.announce(ended, undefined, started ? left.entry.steps : undefined);
+    else {
+      const steps = started ? await this.committedSteps(ended.id, left.entry.steps) : undefined;
+      await this.announce(ended, undefined, steps);
+    }
     if (rollback) await this.endRolledBack(ended, left.entry.steps);
     return this.withAction(left.entry, ended);
   }
@@ -3365,6 +3460,7 @@ export class PlacementRunner implements SlotMoveFollower {
       return;
     }
     for (const actionId of [...this.closing.keys()]) await this.closeIfEnded(actionId);
+    await this.storeHeldStarts();
     for (const connectionId of [...this.removed]) {
       if (this.port.knows(connectionId)) {
         this.removed.delete(connectionId);
