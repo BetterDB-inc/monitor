@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within, act } from '@testing-library/react';
 
 // Mock useConnection hook
 const mockRefreshConnections = vi.fn().mockResolvedValue(undefined);
@@ -440,7 +440,7 @@ describe('ConnectionSelector - Connect OpenEverest', () => {
       'helm install betterdb-openeverest oci://ghcr.io/betterdb-inc/charts/betterdb-openeverest',
     );
     expect(installCommand()).toContain('--namespace everest-system');
-    expect(installCommand()).toContain('--set betterdb.url=wss://acme.app.betterdb.com/agent/ws');
+    expect(installCommand()).toContain("--set betterdb.url='wss://acme.app.betterdb.com/agent/ws'");
     expect(installCommand()).toContain('--set betterdb.token=oe-secret-token-123');
     const upgrade = screen.getByTestId('openeverest-upgrade-command').textContent ?? '';
     expect(upgrade).toContain('helm upgrade betterdb-openeverest');
@@ -459,7 +459,9 @@ describe('ConnectionSelector - Connect OpenEverest', () => {
     expect(screen.getByLabelText('BetterDB agent URL')).toHaveValue(
       'wss://monitor.example.com/api/agent/ws',
     );
-    expect(installCommand()).toContain('--set betterdb.url=wss://monitor.example.com/api/agent/ws');
+    expect(installCommand()).toContain(
+      "--set betterdb.url='wss://monitor.example.com/api/agent/ws'",
+    );
     expect(screen.queryByText(/served over HTTP on a network-facing host/)).toBeNull();
     expect(
       screen.getByText(/ws:\/\/betterdb-monitor\.<namespace>\.svc:3001\/api\/agent\/ws/),
@@ -497,7 +499,7 @@ describe('ConnectionSelector - Connect OpenEverest', () => {
     });
 
     expect(installCommand()).toContain(
-      '--set betterdb.url=ws://betterdb-monitor.betterdb.svc:3001/api/agent/ws',
+      "--set betterdb.url='ws://betterdb-monitor.betterdb.svc:3001/api/agent/ws'",
     );
   });
 
@@ -511,7 +513,128 @@ describe('ConnectionSelector - Connect OpenEverest', () => {
       target: { value: 'wss://other.example.com/api/agent/ws' },
     });
 
-    expect(installCommand()).toContain('--set betterdb.url=wss://other.example.com/api/agent/ws');
+    expect(installCommand()).toContain("--set betterdb.url='wss://other.example.com/api/agent/ws'");
+  });
+
+  it('passes the agent URL to helm as one shell-quoted argument', async () => {
+    authState.mode = 'self-hosted';
+    stubLocation('https://monitor.example.com/connections');
+    openOpenEverest();
+    await issueToken();
+    const upgrade = () => screen.getByTestId('openeverest-upgrade-command').textContent ?? '';
+
+    fireEvent.change(screen.getByLabelText('BetterDB agent URL'), {
+      target: { value: 'wss://h/api/agent/ws?x=1&y=2' },
+    });
+    expect(installCommand()).toContain("--set betterdb.url='wss://h/api/agent/ws?x=1&y=2' \\");
+    expect(upgrade()).toContain("--set betterdb.url='wss://h/api/agent/ws?x=1&y=2' \\");
+
+    fireEvent.change(screen.getByLabelText('BetterDB agent URL'), {
+      target: { value: "wss://h/it's" },
+    });
+    expect(installCommand()).toContain("--set betterdb.url='wss://h/it'\\''s' \\");
+    expect(upgrade()).toContain("--set betterdb.url='wss://h/it'\\''s' \\");
+
+    fireEvent.change(screen.getByLabelText('BetterDB agent URL'), { target: { value: '' } });
+    expect(installCommand()).toContain("--set betterdb.url='<agent URL>' \\");
+    expect(installCommand()).toContain('--set betterdb.token=oe-secret-token-123');
+  });
+
+  it('labels the upgrade for inline values and explains the existingSecret update', async () => {
+    stubLocation('https://acme.app.betterdb.com/connections');
+    openOpenEverest({ isCloudMode: true });
+    await issueToken();
+
+    expect(screen.getByText(/installed with --set betterdb\.url/)).toBeInTheDocument();
+    expect(screen.getByText(/betterdb\.existingSecret/)).toBeInTheDocument();
+    expect(screen.getByText(/without a restart/)).toBeInTheDocument();
+    const secret = screen.getByTestId('openeverest-secret-command').textContent ?? '';
+    expect(secret).toContain('kubectl create secret generic <secret name> -n everest-system');
+    expect(secret).toContain("--from-literal=url='wss://acme.app.betterdb.com/agent/ws'");
+    expect(secret).toContain('--from-literal=token=oe-secret-token-123');
+    expect(secret).toContain('--dry-run=client -o yaml | kubectl apply -f -');
+    expect(document.body.textContent).not.toMatch(/existingSecret=/);
+  });
+
+  describe('copy buttons', () => {
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+
+    afterEach(() => {
+      if (originalClipboard) Object.defineProperty(navigator, 'clipboard', originalClipboard);
+      else Reflect.deleteProperty(navigator, 'clipboard');
+    });
+
+    function installCopyButton() {
+      const block = screen.getByTestId('openeverest-install-command').parentElement as HTMLElement;
+      return within(block).getByRole('button');
+    }
+
+    it('shows Copied! only after the clipboard write resolves', async () => {
+      let resolveWrite: () => void = () => undefined;
+      const writeText = vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveWrite = resolve;
+          }),
+      );
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText },
+      });
+      stubLocation('https://acme.app.betterdb.com/connections');
+      openOpenEverest({ isCloudMode: true });
+      await issueToken();
+
+      fireEvent.click(installCopyButton());
+
+      expect(writeText).toHaveBeenCalledWith(installCommand());
+      expect(installCopyButton()).toHaveTextContent('Copy');
+      expect(screen.queryByText('Copied!')).toBeNull();
+      await act(async () => {
+        resolveWrite();
+      });
+      expect(installCopyButton()).toHaveTextContent('Copied!');
+    });
+
+    it('reports a failed copy and keeps the command visible', async () => {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: vi.fn().mockRejectedValue(new Error('denied')) },
+      });
+      stubLocation('https://acme.app.betterdb.com/connections');
+      openOpenEverest({ isCloudMode: true });
+      await issueToken();
+
+      fireEvent.click(installCopyButton());
+
+      expect(await screen.findByText(/Copy failed/)).toBeInTheDocument();
+      expect(screen.queryByText('Copied!')).toBeNull();
+      expect(installCommand()).toContain('--set betterdb.token=oe-secret-token-123');
+    });
+  });
+
+  it('keeps the edited URL across view switches until the token is saved', async () => {
+    authState.mode = 'self-hosted';
+    stubLocation('https://monitor.example.com/connections');
+    openOpenEverest();
+    await issueToken();
+
+    fireEvent.change(screen.getByLabelText('BetterDB agent URL'), {
+      target: { value: 'wss://other.example.com/api/agent/ws' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Docker / CLI' }));
+    fireEvent.click(screen.getByRole('button', { name: 'OpenEverest' }));
+
+    expect(screen.getByLabelText('BetterDB agent URL')).toHaveValue(
+      'wss://other.example.com/api/agent/ws',
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: "I've saved the token" }));
+    await issueToken();
+
+    expect(screen.getByLabelText('BetterDB agent URL')).toHaveValue(
+      'wss://monitor.example.com/api/agent/ws',
+    );
   });
 
   it('offers the private CA line as a collapsed hint on a self-hosted Monitor', async () => {
@@ -527,26 +650,38 @@ describe('ConnectionSelector - Connect OpenEverest', () => {
     expect(installCommand()).not.toContain('betterdb.ca');
   });
 
-  it('waits for the plugin, then reports connected nodes by instance', async () => {
-    stubLocation('https://acme.app.betterdb.com/connections');
-    vi.mocked(agentTokensApi.getConnections)
-      .mockResolvedValueOnce([])
-      .mockResolvedValue([
+  describe('polling', () => {
+    beforeEach(() => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('waits for the plugin, then reports connected nodes by instance', async () => {
+      stubLocation('https://acme.app.betterdb.com/connections');
+      openOpenEverest({ isCloudMode: true });
+      await issueToken();
+      await waitFor(() => expect(agentTokensApi.getConnections).toHaveBeenCalledTimes(2));
+
+      vi.mocked(agentTokensApi.getConnections).mockResolvedValue([
         oeNode('orders-0', 'databases', 'orders'),
         oeNode('orders-1', 'databases', 'orders'),
         oeNode('cache-0', 'staging', 'cache'),
         { ...oeNode('other-0', 'databases', 'other'), tokenId: 'tok-other' },
       ]);
-    openOpenEverest({ isCloudMode: true });
+      expect(screen.getByText(/Waiting for the plugin/)).toBeInTheDocument();
+      expect(screen.queryByText(/nodes connected from/)).toBeNull();
 
-    fireEvent.change(screen.getByPlaceholderText('Token name (e.g., production-vpc)'), {
-      target: { value: 'openeverest-prod' },
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+
+      expect(
+        screen.getByText(/3 nodes connected from databases\/orders, staging\/cache/),
+      ).toBeInTheDocument();
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Generate' }));
-
-    expect(
-      await screen.findByText(/3 nodes connected from databases\/orders, staging\/cache/),
-    ).toBeInTheDocument();
   });
 
   it('shows a waiting message until a node connects', async () => {

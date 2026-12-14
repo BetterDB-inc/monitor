@@ -1394,6 +1394,7 @@ function AgentTab({
   const [agents, setAgents] = useState<AgentConnectionInfo[]>([]);
   const [tokenName, setTokenName] = useState('');
   const [generatedToken, setGeneratedToken] = useState<GeneratedToken | null>(null);
+  const [openEverestUrl, setOpenEverestUrl] = useState<string | null>(null);
   const [generating, setGenerating] = useState(false);
   const [loadingTokens, setLoadingTokens] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -1465,6 +1466,11 @@ function AgentTab({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to revoke token');
     }
+  };
+
+  const finishTokenSetup = () => {
+    setGeneratedToken(null);
+    setOpenEverestUrl(null);
   };
 
   const copyToClipboard = (text: string) => {
@@ -1611,11 +1617,15 @@ function AgentTab({
         <OpenEverestConnect
           token={generatedToken}
           agents={agents}
-          defaultUrl={openEverestAgentUrl({ isCloud, wsScheme, host: cloudHost, hostIsLoopback })}
+          url={
+            openEverestUrl ??
+            openEverestAgentUrl({ isCloud, wsScheme, host: cloudHost, hostIsLoopback })
+          }
+          onUrlChange={setOpenEverestUrl}
           isCloud={isCloud}
           hostIsLoopback={hostIsLoopback}
           warning={insecureWarning}
-          onDone={() => setGeneratedToken(null)}
+          onDone={finishTokenSetup}
         />
       )}
 
@@ -1662,7 +1672,7 @@ function AgentTab({
           </pre>
 
           <button
-            onClick={() => setGeneratedToken(null)}
+            onClick={finishTokenSetup}
             className="mt-3 text-xs text-primary hover:underline"
           >
             I've saved the token

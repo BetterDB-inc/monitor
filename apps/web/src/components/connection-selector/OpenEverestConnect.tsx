@@ -1,10 +1,15 @@
 import { useId, useState, type ReactNode } from 'react';
 import type { AgentConnectionInfo } from '@betterdb/shared';
 import type { GeneratedToken } from '../../api/agent-tokens';
+import { copyToClipboard } from '../../lib/clipboard';
 
 const CHART = 'oci://ghcr.io/betterdb-inc/charts/betterdb-openeverest';
 const IN_CLUSTER_URL = 'ws://betterdb-monitor.<namespace>.svc:3001/api/agent/ws';
 const URL_PLACEHOLDER = '<agent URL>';
+
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
 
 export function openEverestAgentUrl({
   isCloud,
@@ -38,7 +43,8 @@ function connectedSummary(token: GeneratedToken, agents: AgentConnectionInfo[]):
 export function OpenEverestConnect({
   token,
   agents,
-  defaultUrl,
+  url,
+  onUrlChange,
   isCloud,
   hostIsLoopback,
   warning,
@@ -46,17 +52,17 @@ export function OpenEverestConnect({
 }: {
   token: GeneratedToken;
   agents: AgentConnectionInfo[];
-  defaultUrl: string;
+  url: string;
+  onUrlChange: (url: string) => void;
   isCloud: boolean;
   hostIsLoopback: boolean;
   warning: ReactNode;
   onDone: () => void;
 }) {
   const urlInputId = useId();
-  const [url, setUrl] = useState(defaultUrl);
-  const [copied, setCopied] = useState<string | null>(null);
+  const [copied, setCopied] = useState<{ key: string; ok: boolean } | null>(null);
 
-  const agentUrl = url.trim() || URL_PLACEHOLDER;
+  const agentUrl = shellQuote(url.trim() || URL_PLACEHOLDER);
   const installCommand = `helm install betterdb-openeverest ${CHART} \\
   --namespace everest-system \\
   --set betterdb.url=${agentUrl} \\
@@ -65,12 +71,21 @@ export function OpenEverestConnect({
   --namespace everest-system --reuse-values \\
   --set betterdb.url=${agentUrl} \\
   --set betterdb.token=${token.token}`;
+  const secretCommand = `kubectl create secret generic <secret name> -n everest-system \\
+  --from-literal=url=${agentUrl} \\
+  --from-literal=token=${token.token} \\
+  --dry-run=client -o yaml | kubectl apply -f -`;
   const summary = connectedSummary(token, agents);
 
-  const copy = (key: string, text: string) => {
-    navigator.clipboard.writeText(text);
-    setCopied(key);
+  const copy = async (key: string, text: string) => {
+    const ok = await copyToClipboard(text);
+    setCopied({ key, ok });
     setTimeout(() => setCopied(null), 2000);
+  };
+
+  const copyLabel = (key: string) => {
+    if (copied?.key !== key) return 'Copy';
+    return copied.ok ? 'Copied!' : 'Copy failed, select the text';
   };
 
   const copyButton = (key: string, text: string) => (
@@ -78,7 +93,7 @@ export function OpenEverestConnect({
       onClick={() => copy(key, text)}
       className="px-3 py-1 text-xs border rounded hover:bg-muted flex-shrink-0"
     >
-      {copied === key ? 'Copied!' : 'Copy'}
+      {copyLabel(key)}
     </button>
   );
 
@@ -104,7 +119,7 @@ export function OpenEverestConnect({
           id={urlInputId}
           type="text"
           value={url}
-          onChange={(e) => setUrl(e.target.value)}
+          onChange={(e) => onUrlChange(e.target.value)}
           placeholder={IN_CLUSTER_URL}
           className="w-full px-3 py-2 border rounded-md bg-background text-xs font-mono focus:outline-none focus:ring-2 focus:ring-primary"
         />
@@ -139,7 +154,9 @@ export function OpenEverestConnect({
 
       <div>
         <div className="flex items-center justify-between mb-1">
-          <h4 className="text-xs font-medium">Or update a release you already installed:</h4>
+          <h4 className="text-xs font-medium">
+            Or update a release installed with --set betterdb.url/token:
+          </h4>
           {copyButton('upgrade', upgradeCommand)}
         </div>
         <pre
@@ -147,6 +164,22 @@ export function OpenEverestConnect({
           className="text-xs bg-background p-2 rounded border overflow-x-auto"
         >
           {upgradeCommand}
+        </pre>
+      </div>
+
+      <div>
+        <div className="flex items-center justify-between mb-1">
+          <h4 className="text-xs font-medium">
+            Release uses betterdb.existingSecret? Update the Secret's url and token keys instead;
+            the plugin picks up the change without a restart:
+          </h4>
+          {copyButton('secret', secretCommand)}
+        </div>
+        <pre
+          data-testid="openeverest-secret-command"
+          className="text-xs bg-background p-2 rounded border overflow-x-auto"
+        >
+          {secretCommand}
         </pre>
       </div>
 
