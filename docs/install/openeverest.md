@@ -71,7 +71,8 @@ helm upgrade betterdb-openeverest oci://ghcr.io/betterdb-inc/charts/betterdb-ope
   --set betterdb.dashboardUrl=https://monitor.example.com
 ```
 
-With `betterdb.existingSecret`, add the key `dashboardUrl` to that Secret. Only `http://` and
+With `betterdb.existingSecret`, add the key `dashboardUrl` to that Secret instead; the chart
+refuses to install with both `betterdb.existingSecret` and `betterdb.dashboardUrl` set. Only `http://` and
 `https://` URLs without a user name or password are used; any other value is ignored with a line in the plugin log, and the derived
 URL stays. Changing only the dashboard URL updates the button without reconnecting the agents.
 

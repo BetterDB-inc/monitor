@@ -51,7 +51,7 @@ and every write on these connections. No pod is restarted and no database CR is 
 | `betterdb.url` | `""` | Agent URL: `wss://<workspace>.app.betterdb.com/agent/ws` (Cloud) or `wss://<host>/api/agent/ws` (self-hosted). |
 | `betterdb.token` | `""` | Agent token from BetterDB (Connections → Via Agent). |
 | `betterdb.dashboardUrl` | `""` | Web URL of that BetterDB, where **Open in BetterDB** leads (e.g. `https://monitor.example.com`). Set it when the agents reach BetterDB at an address browsers cannot open, such as an in-cluster `ws://…svc` URL. Empty: derived from `betterdb.url` (`ws` → `http`, `wss` → `https`, same host). Only `http(s)` URLs without a user name or password are used; anything else is ignored and logged. |
-| `betterdb.existingSecret` | `""` | Existing Secret with keys `url` and `token`, and optionally `dashboardUrl`, instead of the values above. |
+| `betterdb.existingSecret` | `""` | Existing Secret with keys `url` and `token`, and optionally `dashboardUrl`, instead of the values above. Setting `betterdb.dashboardUrl` as well fails the install: put the key in the Secret. |
 | `betterdb.ca` | `""` | PEM bundle to trust, on top of the public roots, for a self-hosted Monitor behind a private CA (own Secret, mounted, `BETTERDB_CA_FILE`). |
 | `betterdb.existingCaSecret.name` / `.key` | `""` / `ca.crt` | Existing Secret holding that bundle instead of `betterdb.ca`. |
 | `betterdb.caFile` | `""` | Path to a CA bundle already mounted via `extraVolumes`; ignored when `betterdb.ca` is set. |

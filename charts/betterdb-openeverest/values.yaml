@@ -75,7 +75,8 @@ betterdb:
   dashboardUrl: ""
   # Name of an existing Secret with keys `url` and `token` (and optionally
   # `dashboardUrl`) instead of the values above. The backend only reads it
-  # (get/list/watch).
+  # (get/list/watch). Setting dashboardUrl above as well fails the install:
+  # put the key in the Secret.
   existingSecret: ""
   # The chart generates a random key (kept across upgrades and uninstall) that
   # tags redacted secrets so changes still show. With helm template or a GitOps

@@ -97,14 +97,14 @@ tests:
           path: stringData.url
           value: ws://betterdb-monitor.betterdb.svc:3001/api/agent/ws
 
-  - it: renders nothing for the dashboard URL when an existing Secret is used
+  - it: fails when the dashboard URL is set next to an existing Secret
     template: templates/secret.yaml
     set:
       betterdb.existingSecret: mine
       betterdb.dashboardUrl: http://localhost:13001
     asserts:
-      - hasDocuments:
-          count: 0
+      - failedTemplate:
+          errorMessage: "betterdb.dashboardUrl is not read with betterdb.existingSecret: add the key dashboardUrl to the Secret mine instead"
 
   - it: renders nothing when an existing Secret is used, even with inline values
     template: templates/secret.yaml
