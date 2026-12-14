@@ -535,6 +535,12 @@ describe('ConnectionSelector - Connect OpenEverest', () => {
     expect(installCommand()).toContain("--set betterdb.url='wss://h/it'\\''s' \\");
     expect(upgrade()).toContain("--set betterdb.url='wss://h/it'\\''s' \\");
 
+    fireEvent.change(screen.getByLabelText('BetterDB agent URL'), {
+      target: { value: 'wss://h/api/agent/ws?scope=a,b' },
+    });
+    expect(installCommand()).toContain("--set betterdb.url='wss://h/api/agent/ws?scope=a\\,b' \\");
+    expect(upgrade()).toContain("--set betterdb.url='wss://h/api/agent/ws?scope=a\\,b' \\");
+
     fireEvent.change(screen.getByLabelText('BetterDB agent URL'), { target: { value: '' } });
     expect(installCommand()).toContain("--set betterdb.url='<agent URL>' \\");
     expect(installCommand()).toContain('--set betterdb.token=oe-secret-token-123');
@@ -549,10 +555,11 @@ describe('ConnectionSelector - Connect OpenEverest', () => {
     expect(screen.getByText(/betterdb\.existingSecret/)).toBeInTheDocument();
     expect(screen.getByText(/without a restart/)).toBeInTheDocument();
     const secret = screen.getByTestId('openeverest-secret-command').textContent ?? '';
-    expect(secret).toContain('kubectl create secret generic <secret name> -n everest-system');
-    expect(secret).toContain("--from-literal=url='wss://acme.app.betterdb.com/agent/ws'");
-    expect(secret).toContain('--from-literal=token=oe-secret-token-123');
-    expect(secret).toContain('--dry-run=client -o yaml | kubectl apply -f -');
+    expect(secret).toBe(
+      'kubectl patch secret <secret name> -n everest-system --type merge \\\n' +
+        `  -p '{"stringData":{"url":"wss://acme.app.betterdb.com/agent/ws","token":"oe-secret-token-123"}}'`,
+    );
+    expect(secret).not.toContain('kubectl apply');
     expect(document.body.textContent).not.toMatch(/existingSecret=/);
   });
 

@@ -11,6 +11,10 @@ function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
+function helmSetValue(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/,/g, '\\,');
+}
+
 export function openEverestAgentUrl({
   isCloud,
   wsScheme,
@@ -62,7 +66,8 @@ export function OpenEverestConnect({
   const urlInputId = useId();
   const [copied, setCopied] = useState<{ key: string; ok: boolean } | null>(null);
 
-  const agentUrl = shellQuote(url.trim() || URL_PLACEHOLDER);
+  const rawUrl = url.trim() || URL_PLACEHOLDER;
+  const agentUrl = shellQuote(helmSetValue(rawUrl));
   const installCommand = `helm install betterdb-openeverest ${CHART} \\
   --namespace everest-system \\
   --set betterdb.url=${agentUrl} \\
@@ -71,10 +76,9 @@ export function OpenEverestConnect({
   --namespace everest-system --reuse-values \\
   --set betterdb.url=${agentUrl} \\
   --set betterdb.token=${token.token}`;
-  const secretCommand = `kubectl create secret generic <secret name> -n everest-system \\
-  --from-literal=url=${agentUrl} \\
-  --from-literal=token=${token.token} \\
-  --dry-run=client -o yaml | kubectl apply -f -`;
+  const secretPatch = shellQuote(JSON.stringify({ stringData: { url: rawUrl, token: token.token } }));
+  const secretCommand = `kubectl patch secret <secret name> -n everest-system --type merge \\
+  -p ${secretPatch}`;
   const summary = connectedSummary(token, agents);
 
   const copy = async (key: string, text: string) => {
