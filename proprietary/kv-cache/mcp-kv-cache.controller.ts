@@ -1,8 +1,7 @@
-import { BadRequestException, Controller, Get, Logger, Param, Query, UseGuards } from '@nestjs/common';
+import { Controller, Get, Logger, Param, Query, UseGuards } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import {
   Feature,
-  type KvCacheEngine,
   type KvCacheFootprintSnapshot,
   type KvCacheSamplesResponse,
   type KvCacheStatus,
@@ -16,42 +15,21 @@ import {
   type SamplingInfo,
   ValidateInstanceIdPipe,
   downsampleEvenly,
-  downsampleSeries,
   evenSampling,
   mapMcpError,
+  optionalString,
   parseMaxPoints,
-  redactScrapeUrl,
-  redactUrlCredentials,
   resolveTimeRange,
 } from '@app/mcp/mcp-helpers';
-import { KvCacheSamplesService } from './kv-cache-samples.service';
+import { KvCacheSamplesService, rebucketSamples } from './kv-cache-samples.service';
 import { KvCacheStatusService } from './kv-cache-status.service';
 
 export const MCP_KV_CACHE_DEFAULT_LOOKBACK_MS = DAY_MS;
 /** Matches SAMPLES_MAX_RANGE_MS (31 d) in kv-cache-samples.service.ts. */
 export const MCP_KV_CACHE_MAX_SPAN_MS = 31 * DAY_MS;
-const MAX_FILTER_LENGTH = 200;
 /** History routes read months of stored samples, so they get a tighter limit than plain status reads. */
+const MAX_FILTER_LENGTH = 200;
 const HISTORY_THROTTLE = { default: { limit: 30, ttl: 60000 } };
-
-/** Engine projection safe for agents: scrape URL reduced to scheme://host/path, credentials stripped from lastError. */
-export function redactEngine(engine: KvCacheEngine): KvCacheEngine {
-  return {
-    ...engine,
-    scrapeUrl: redactScrapeUrl(engine.scrapeUrl),
-    lastError: engine.lastError === null ? null : redactUrlCredentials(engine.lastError),
-  };
-}
-
-function optionalFilter(name: string, value: string | undefined): string | undefined {
-  if (value === undefined || value === '') {
-    return undefined;
-  }
-  if (value.length > MAX_FILTER_LENGTH) {
-    throw new BadRequestException(`${name} must be at most ${MAX_FILTER_LENGTH} characters`);
-  }
-  return value;
-}
 
 @Controller('mcp')
 @UseGuards(AgentTokenGuard, LicenseGuard)
@@ -69,17 +47,17 @@ export class McpKvCacheController {
   async getStatus(@Param('id', ValidateInstanceIdPipe) id: string): Promise<KvCacheStatus> {
     try {
       this.registry.get(id);
-      const status = await this.status.getStatus(id);
-      return { ...status, engines: status.engines.map(redactEngine) };
+      // Engines come from toPublicEngine: auth header dropped, credentials and query values masked.
+      return await this.status.getStatus(id);
     } catch (error) {
       throw mapMcpError(this.logger, error, 'Failed to get KV cache status');
     }
   }
 
   /**
-   * The samples service buckets per engine and per model (width grows with the
-   * range) but has no bucket-width input, so the result is thinned to
-   * `maxPoints` across all engine x model series rather than re-bucketed.
+   * Buckets per engine and per model, merged until at most `maxPoints` remain
+   * across all series. Counters are summed and the hit rate recomputed per
+   * merged bucket, so no bucket and no short drop is discarded.
    */
   @Get('instance/:id/kv-cache/hit-rate')
   @Throttle(HISTORY_THROTTLE)
@@ -93,17 +71,27 @@ export class McpKvCacheController {
   ): Promise<KvCacheSamplesResponse & { sampling: SamplingInfo }> {
     const budget = parseMaxPoints(maxPoints);
     const range = resolveTimeRange(startTime, endTime, MCP_KV_CACHE_DEFAULT_LOOKBACK_MS, MCP_KV_CACHE_MAX_SPAN_MS);
-    const engine = optionalFilter('engineId', engineId);
-    const modelFilter = optionalFilter('model', model);
+    const engine = optionalString('engineId', engineId, MAX_FILTER_LENGTH);
+    const modelFilter = optionalString('model', model, MAX_FILTER_LENGTH);
     try {
       this.registry.get(id);
-      const response = await this.samples.getSamples(id, { ...range, engineId: engine, model: modelFilter });
-      const { rows, sampling } = downsampleSeries(
-        response.buckets,
-        (bucket) => `${bucket.engineId}|${bucket.modelName}`,
-        budget,
-      );
-      return { ...response, buckets: rows, sampling };
+      const response = await this.samples.getSamples(id, {
+        ...range,
+        engineId: engine,
+        model: modelFilter,
+        points: budget,
+      });
+      const merged = rebucketSamples(response.buckets, response.bucketMs, budget);
+      const sampling: SamplingInfo = {
+        originalPoints: response.buckets.length,
+        returnedPoints: merged.buckets.length,
+        maxPoints: budget,
+        method: merged.buckets.length === response.buckets.length ? 'none' : 'rebucketed',
+      };
+      if (merged.omittedSeries > 0) {
+        sampling.omittedSeries = merged.omittedSeries;
+      }
+      return { ...response, buckets: merged.buckets, bucketMs: merged.bucketMs, sampling };
     } catch (error) {
       throw mapMcpError(this.logger, error, 'Failed to get KV cache hit rate');
     }

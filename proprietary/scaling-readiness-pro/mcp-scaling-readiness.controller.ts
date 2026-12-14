@@ -9,8 +9,6 @@ import {
   DAY_MS,
   type SamplingInfo,
   ValidateInstanceIdPipe,
-  downsampleEvenly,
-  evenSampling,
   mapMcpError,
   parseMaxPoints,
   resolveTimeRange,
@@ -43,9 +41,15 @@ export class McpScalingReadinessController {
     const range = resolveTimeRange(startTime, endTime, MCP_READINESS_DEFAULT_LOOKBACK_MS, MCP_READINESS_MAX_SPAN_MS);
     try {
       this.registry.get(id);
-      const history = await this.service.getHistory(id, range.from, range.to);
-      const points = downsampleEvenly(history.points, budget);
-      return { ...history, points, sampling: evenSampling(history.points.length, points.length, budget) };
+      // Bucketed once in the service, keeping the lowest score per bucket so dips survive.
+      const { history, rawPoints } = await this.service.getHistoryWithin(id, range.from, range.to, budget);
+      const sampling: SamplingInfo = {
+        originalPoints: rawPoints,
+        returnedPoints: history.points.length,
+        maxPoints: budget,
+        method: rawPoints > history.points.length ? 'rebucketed' : 'none',
+      };
+      return { ...history, sampling };
     } catch (error) {
       throw mapMcpError(this.logger, error, 'Failed to get scaling readiness history');
     }

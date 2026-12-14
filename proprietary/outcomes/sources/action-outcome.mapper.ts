@@ -1,0 +1,71 @@
+import type {
+  Action,
+  NativeActionKind,
+  OutcomeActionKind,
+  OutcomeRecord,
+  OutcomeVerdict,
+} from '@betterdb/shared';
+import { actionNodeMayHaveChanged } from '@betterdb/shared';
+import { outcomeId } from '../outcome-source';
+
+const KINDS: Record<NativeActionKind, OutcomeActionKind> = {
+  config_set: 'config_change',
+  migration_cancel: 'migration_cancel',
+};
+
+const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`;
+
+function succeededDetail(action: Action): string {
+  if (action.kind === 'migration_cancel') return 'The stuck migration stopped.';
+  const nodes = action.result?.nodes ?? [];
+  // A run found in place after a restart can hold a node that was sent the command but whose
+  // answer was never stored: it counts as set.
+  const changed = nodes.filter(actionNodeMayHaveChanged).length;
+  if (changed > 0) return `Set on ${plural(changed, 'node')}; values now match.`;
+  if (nodes.length > 0 && nodes.every((node) => node.status === 'skipped')) {
+    return 'Every node already had the value; nothing was changed.';
+  }
+  return 'Values now match.';
+}
+
+function judged(action: Action): { verdict: OutcomeVerdict; detail: string } {
+  if (action.revertedBy !== null) return { verdict: 'reverted', detail: 'Reverted.' };
+  switch (action.state) {
+    case 'succeeded':
+      return { verdict: 'not_measured', detail: succeededDetail(action) };
+    case 'failed':
+      return { verdict: 'failed', detail: action.message || 'The action failed.' };
+    default:
+      return { verdict: 'pending', detail: action.message || 'In progress.' };
+  }
+}
+
+// A revert is not a record of its own: it changes the verdict of the action it undid.
+export function actionOutcomeOf(action: Action): OutcomeRecord | null {
+  if (action.startedAt === null || action.revertOf !== null) return null;
+  const { verdict, detail } = judged(action);
+  return {
+    id: outcomeId('action', action.id),
+    source: 'action',
+    sourceId: action.id,
+    connectionId: action.connectionId,
+    kind: KINDS[action.kind],
+    title: action.title,
+    detail,
+    trigger: 'approved',
+    actor: action.approvedBy
+      ? {
+          userId: action.approvedBy.userId,
+          email: action.approvedBy.email,
+          via: action.approvedBy.via,
+        }
+      : null,
+    startedAt: action.startedAt,
+    endedAt: action.endedAt,
+    verifiedAt: action.state === 'succeeded' ? action.endedAt : null,
+    verdict,
+    metric: null,
+    revertedBySourceId: verdict === 'reverted' ? action.revertedBy : null,
+    link: `/actions?id=${encodeURIComponent(action.id)}`,
+  };
+}

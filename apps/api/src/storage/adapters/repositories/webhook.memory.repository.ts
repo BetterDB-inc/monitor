@@ -59,6 +59,12 @@ export class WebhookMemoryRepository {
     return webhooks.map((w) => ({ ...w }));
   }
 
+  async getScopedWebhooksByEvent(event: WebhookEventType): Promise<Webhook[]> {
+    return Array.from(this.webhooks.values())
+      .filter((w) => w.enabled && !!w.connectionId && w.events.includes(event))
+      .map((w) => ({ ...w }));
+  }
+
   async updateWebhook(
     id: string,
     updates: Partial<Omit<Webhook, 'id' | 'createdAt' | 'updatedAt'>>,

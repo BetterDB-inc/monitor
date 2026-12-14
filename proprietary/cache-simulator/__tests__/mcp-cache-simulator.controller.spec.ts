@@ -1,3 +1,5 @@
+import { RequestMethod } from '@nestjs/common';
+import { METHOD_METADATA } from '@nestjs/common/constants';
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { THROTTLER_LIMIT, THROTTLER_TTL } from '@nestjs/throttler/dist/throttler.constants';
@@ -47,7 +49,7 @@ describe('McpCacheSimulatorController', () => {
 
     it.each(['true', 'yes'])('rejects refresh=%s with 400 pointing at the refresh route', async (value) => {
       await expect(controller.getSnapshot('inst1', value)).rejects.toBeInstanceOf(BadRequestException);
-      await expect(controller.getSnapshot('inst1', value)).rejects.toThrow('use /cache-simulator/refresh to start sampling');
+      await expect(controller.getSnapshot('inst1', value)).rejects.toThrow('use POST /cache-simulator/refresh to start sampling');
       expect(svc.current).not.toHaveBeenCalled();
       expect(svc.snapshot).not.toHaveBeenCalled();
     });
@@ -88,6 +90,7 @@ describe('McpCacheSimulatorController', () => {
 
     it('is rate-limited to 10 requests per minute', () => {
       const fn = McpCacheSimulatorController.prototype.refreshSnapshot;
+      expect(Reflect.getMetadata(METHOD_METADATA, fn)).toBe(RequestMethod.POST);
       expect(Reflect.getMetadata(`${THROTTLER_LIMIT}default`, fn)).toBe(10);
       expect(Reflect.getMetadata(`${THROTTLER_TTL}default`, fn)).toBe(60000);
     });

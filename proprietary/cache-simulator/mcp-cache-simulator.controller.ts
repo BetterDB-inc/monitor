@@ -1,4 +1,4 @@
-import { BadRequestException, Controller, Get, Logger, Param, Query, UseGuards } from '@nestjs/common';
+import { BadRequestException, Controller, Get, HttpCode, Logger, Param, Post, Query, UseGuards } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import { Feature, type CacheSimulatorSnapshot } from '@betterdb/shared';
 import { LicenseGuard } from '@proprietary/licenses';
@@ -32,21 +32,26 @@ export class McpCacheSimulatorController {
     @Query('refresh') refresh?: string,
   ): Promise<CacheSimulatorSnapshot | CacheSimulatorNotStarted> {
     if (refresh !== undefined && refresh !== '' && refresh !== 'false') {
-      throw new BadRequestException('use /cache-simulator/refresh to start sampling');
+      throw new BadRequestException('use POST /cache-simulator/refresh to start sampling');
     }
     try {
       const current = await this.simulator.current(id);
       return current ?? {
         status: 'none',
-        message: 'No estimate yet. Start a sampling job with /cache-simulator/refresh, then poll this route.',
+        message: 'No estimate yet. Start a sampling job with POST /cache-simulator/refresh, then poll this route.',
       };
     } catch (error) {
       throw mapMcpError(this.logger, error, 'Failed to get cache size simulation');
     }
   }
 
-  /** Starts (or joins) a bounded stratified SCAN + MEMORY USAGE sampling job. */
-  @Get('instance/:id/cache-simulator/refresh')
+  /**
+   * Starts (or joins) a bounded stratified SCAN + MEMORY USAGE sampling job.
+   * POST, not GET: it puts load on the instance, and /mcp/* has no auth on
+   * self-hosted installs, so a link or a prefetch must not trigger it.
+   */
+  @Post('instance/:id/cache-simulator/refresh')
+  @HttpCode(200)
   @Throttle({ default: { limit: 10, ttl: 60000 } })
   async refreshSnapshot(@Param('id', ValidateInstanceIdPipe) id: string): Promise<CacheSimulatorSnapshot> {
     try {

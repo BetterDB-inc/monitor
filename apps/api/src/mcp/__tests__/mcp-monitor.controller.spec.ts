@@ -2,7 +2,8 @@ import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { THROTTLER_LIMIT, THROTTLER_TTL } from '@nestjs/throttler/dist/throttler.constants';
 import type { StoredCaptureSession } from '@betterdb/shared';
-import { McpMonitorController, toCaptureSessionSummary } from '../mcp-monitor.controller';
+import { MCP_NEW_SHAPES_TOP_N, McpMonitorController, boundNewShapes, toCaptureSessionSummary } from '../mcp-monitor.controller';
+import { ConnectionRegistry } from '../../connections/connection-registry.service';
 import { AgentTokenGuard } from '../../common/guards/agent-token.guard';
 import { MonitorCaptureService } from '../../monitor/monitor-capture.service';
 import { CrossReferenceEngine } from '../../monitor/cross-reference.engine';
@@ -29,16 +30,19 @@ function session(overrides: Partial<StoredCaptureSession> = {}): StoredCaptureSe
 describe('McpMonitorController', () => {
   const capture = { listSessions: jest.fn(), getSession: jest.fn() };
   const engine = { compute: jest.fn() };
+  const registry = { get: jest.fn() };
   let controller: McpMonitorController;
 
   beforeEach(async () => {
     jest.clearAllMocks();
+    registry.get.mockReturnValue({});
     capture.listSessions.mockResolvedValue([session()]);
     capture.getSession.mockResolvedValue(session());
     engine.compute.mockResolvedValue({ sessionId: SESSION_ID, newShapes: [] });
     const mod = await Test.createTestingModule({
       controllers: [McpMonitorController],
       providers: [
+        { provide: ConnectionRegistry, useValue: registry },
         { provide: MonitorCaptureService, useValue: capture },
         { provide: CrossReferenceEngine, useValue: engine },
       ],
@@ -85,6 +89,14 @@ describe('McpMonitorController', () => {
       expect(capture.listSessions).toHaveBeenCalledWith({ connectionId: 'inst1', status: 'truncated', limit: 100 });
     });
 
+    it('returns 404 for an unknown instance without listing', async () => {
+      registry.get.mockImplementationOnce(() => {
+        throw new NotFoundException("Connection 'nope' not found");
+      });
+      await expect(controller.listCaptureSessions('nope')).rejects.toBeInstanceOf(NotFoundException);
+      expect(capture.listSessions).not.toHaveBeenCalled();
+    });
+
     it('rejects an unknown status', async () => {
       await expect(controller.listCaptureSessions('inst1', undefined, 'done')).rejects.toBeInstanceOf(BadRequestException);
       expect(capture.listSessions).not.toHaveBeenCalled();
@@ -92,14 +104,32 @@ describe('McpMonitorController', () => {
   });
 
   describe('getCaptureCrossReference', () => {
-    it('computes with the 24h baseline by default', async () => {
+    it('computes with the 24h baseline by default, reusing the session it read', async () => {
       await controller.getCaptureCrossReference('inst1', SESSION_ID);
-      expect(engine.compute).toHaveBeenCalledWith({ sessionId: SESSION_ID, baseline: '24h' });
+      expect(engine.compute).toHaveBeenCalledWith({ sessionId: SESSION_ID, baseline: '24h', session: session() });
+      expect(capture.getSession).toHaveBeenCalledTimes(1);
+    });
+
+    it('returns 404 for an unknown instance before reading the session', async () => {
+      registry.get.mockImplementationOnce(() => {
+        throw new NotFoundException("Connection 'nope' not found");
+      });
+      await expect(controller.getCaptureCrossReference('nope', SESSION_ID)).rejects.toBeInstanceOf(NotFoundException);
+      expect(capture.getSession).not.toHaveBeenCalled();
+    });
+
+    it('caps newShapes and reports how many were omitted', async () => {
+      const shapes = Array.from({ length: 80 }, (_, i) => ({ shape: `CMD${i}:1`, cmd: `CMD${i}`, arity: 1, scriptSha: null, countInCapture: 80 - i }));
+      engine.compute.mockResolvedValueOnce({ sessionId: SESSION_ID, newShapes: shapes });
+      const res = await controller.getCaptureCrossReference('inst1', SESSION_ID);
+      expect(res.newShapes).toHaveLength(MCP_NEW_SHAPES_TOP_N);
+      expect(res.newShapes[0].countInCapture).toBe(80);
+      expect(res.newShapesOmitted).toBe(30);
     });
 
     it('forwards an explicit baseline', async () => {
       await controller.getCaptureCrossReference('inst1', SESSION_ID, 'same-hour-last-week');
-      expect(engine.compute).toHaveBeenCalledWith({ sessionId: SESSION_ID, baseline: 'same-hour-last-week' });
+      expect(engine.compute).toHaveBeenCalledWith(expect.objectContaining({ sessionId: SESSION_ID, baseline: 'same-hour-last-week' }));
     });
 
     it('rejects a malformed session id before touching storage', async () => {
@@ -126,6 +156,25 @@ describe('McpMonitorController', () => {
     it('maps engine failures to 500', async () => {
       engine.compute.mockRejectedValueOnce(new Error('boom'));
       await expect(controller.getCaptureCrossReference('inst1', SESSION_ID)).rejects.toMatchObject({ status: 500 });
+    });
+  });
+
+  describe('boundNewShapes', () => {
+    it('truncates EVAL script bodies in both scriptSha and shape', () => {
+      const body = 'return redis.call("GET", KEYS[1]) -- ' + 'x'.repeat(5000);
+      const { newShapes, newShapesOmitted } = boundNewShapes([
+        { shape: `EVAL:${body}`, cmd: 'EVAL', arity: null, scriptSha: body, countInCapture: 3 },
+      ]);
+      expect(newShapesOmitted).toBe(0);
+      expect(newShapes[0].scriptSha!.length).toBeLessThan(160);
+      expect(newShapes[0].scriptSha).toContain(`(${body.length} chars)`);
+      expect(newShapes[0].shape).toBe(`EVAL:${newShapes[0].scriptSha}`);
+    });
+
+    it('leaves a short EVALSHA digest untouched', () => {
+      const sha = 'a'.repeat(40);
+      const shape = { shape: `EVALSHA:${sha}`, cmd: 'EVALSHA', arity: null, scriptSha: sha, countInCapture: 1 };
+      expect(boundNewShapes([shape]).newShapes[0]).toEqual(shape);
     });
   });
 

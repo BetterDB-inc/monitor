@@ -1,26 +1,27 @@
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { THROTTLER_LIMIT, THROTTLER_TTL } from '@nestjs/throttler/dist/throttler.constants';
-import type { KvCacheEngine } from '@betterdb/shared';
 import { LicenseGuard } from '@proprietary/licenses';
 import { AgentTokenGuard } from '@app/common/guards/agent-token.guard';
 import { ConnectionRegistry } from '@app/connections/connection-registry.service';
 import { DAY_MS } from '@app/mcp/mcp-helpers';
-import { McpKvCacheController, redactEngine } from '../mcp-kv-cache.controller';
+import { McpKvCacheController } from '../mcp-kv-cache.controller';
 import { KvCacheSamplesService } from '../kv-cache-samples.service';
 import { KvCacheStatusService } from '../kv-cache-status.service';
 
 const NOW = 1_700_000_000_000;
 
-function engine(overrides: Partial<KvCacheEngine> = {}): KvCacheEngine {
-  return {
-    id: 'e1', connectionId: 'inst1', name: 'vllm-a', source: 'scrape',
-    scrapeUrl: 'https://user:secret@vllm.internal:8000/metrics?token=abc',
-    hasScrapeAuth: true, otlpEngineId: null, enabled: true, createdAt: 1, lastSeenAt: 2,
-    lastError: 'GET https://user:secret@vllm.internal:8000/metrics -> 401',
-    ...overrides,
-  };
-}
+const publicEngine = {
+  id: 'e1', connectionId: 'inst1', name: 'vllm-a', source: 'scrape',
+  scrapeUrl: 'https://***@vllm.internal:8000/metrics?token=***',
+  hasScrapeAuth: true, otlpEngineId: null, enabled: true, createdAt: 1, lastSeenAt: 2,
+  lastError: 'GET https://***@vllm.internal:8000/metrics -> 401',
+};
+
+const ZERO = {
+  lookupTokens: 0, lookupHits: 0, remoteReadBytes: 0, remoteWriteBytes: 0,
+  remoteReadRequests: 0, remoteWriteRequests: 0, remotePingErrors: 0,
+};
 
 describe('McpKvCacheController', () => {
   const status = { getStatus: jest.fn(), getFootprintHistory: jest.fn() };
@@ -32,7 +33,7 @@ describe('McpKvCacheController', () => {
     jest.clearAllMocks();
     jest.useFakeTimers({ now: NOW });
     registry.get.mockReturnValue({});
-    status.getStatus.mockResolvedValue({ hasLmcache: true, latest: null, recent: [], footprintIntervalMs: 60_000, sampleKey: null, engines: [engine()] });
+    status.getStatus.mockResolvedValue({ hasLmcache: true, latest: null, recent: [], footprintIntervalMs: 60_000, sampleKey: null, engines: [publicEngine] });
     status.getFootprintHistory.mockResolvedValue([]);
     samples.getSamples.mockResolvedValue({ buckets: [], rangeHitRate: 0.42, truncated: false, bucketMs: 60_000 });
     const mod = await Test.createTestingModule({
@@ -53,27 +54,11 @@ describe('McpKvCacheController', () => {
     jest.useRealTimers();
   });
 
-  describe('redactEngine', () => {
-    it('reduces the scrape URL and strips credentials from lastError', () => {
-      const r = redactEngine(engine());
-      expect(r.scrapeUrl).toBe('https://vllm.internal:8000/metrics');
-      expect(r.lastError).toBe('GET https://vllm.internal:8000/metrics -> 401');
-      expect(r.hasScrapeAuth).toBe(true);
-    });
-
-    it('keeps null scrapeUrl / lastError null (OTLP engines)', () => {
-      const r = redactEngine(engine({ source: 'otlp', scrapeUrl: null, lastError: null, otlpEngineId: 'otel-1' }));
-      expect(r.scrapeUrl).toBeNull();
-      expect(r.lastError).toBeNull();
-    });
-  });
-
   describe('getStatus', () => {
-    it('returns status with every engine redacted', async () => {
+    it('returns the status service projection (engines already masked by toPublicEngine)', async () => {
       const res = await controller.getStatus('inst1');
       expect(status.getStatus).toHaveBeenCalledWith('inst1');
-      expect(JSON.stringify(res)).not.toContain('secret');
-      expect(JSON.stringify(res)).not.toContain('token=abc');
+      expect(res.engines).toEqual([publicEngine]);
     });
 
     it('returns 404 for an unknown instance', async () => {
@@ -86,12 +71,12 @@ describe('McpKvCacheController', () => {
   describe('getHitRate', () => {
     it('defaults to the last 24 hours with no filters', async () => {
       await controller.getHitRate('inst1');
-      expect(samples.getSamples).toHaveBeenCalledWith('inst1', { from: NOW - DAY_MS, to: NOW, engineId: undefined, model: undefined });
+      expect(samples.getSamples).toHaveBeenCalledWith('inst1', { from: NOW - DAY_MS, to: NOW, engineId: undefined, model: undefined, points: 150 });
     });
 
     it('forwards range and filters', async () => {
       await controller.getHitRate('inst1', '1000', '2000', 'e1', 'llama-3');
-      expect(samples.getSamples).toHaveBeenCalledWith('inst1', { from: 1000, to: 2000, engineId: 'e1', model: 'llama-3' });
+      expect(samples.getSamples).toHaveBeenCalledWith('inst1', { from: 1000, to: 2000, engineId: 'e1', model: 'llama-3', points: 150 });
     });
 
     it('rejects an over-long filter', async () => {
@@ -105,9 +90,14 @@ describe('McpKvCacheController', () => {
   });
 
   describe('getHitRate maxPoints', () => {
+    // 3 engines x 2 models x 1440 one-minute buckets; one short drop in e1/m1.
     const rows = ['e1', 'e2', 'e3'].flatMap((engineId) => {
       return ['m1', 'm2'].flatMap((modelName) => {
-        return Array.from({ length: 1440 }, (_, i) => ({ engineId, modelName, timestamp: i * 60_000, hitRate: 0.5 }));
+        return Array.from({ length: 1440 }, (_, i) => {
+          const drop = engineId === 'e1' && modelName === 'm1' && i === 700;
+          const hitTokens = drop ? 0 : 50;
+          return { engineId, modelName, connectionId: 'inst1', timestamp: i * 60_000, requestedTokens: 100, hitTokens, hitRate: hitTokens / 100, ...ZERO };
+        });
       });
     });
 
@@ -115,23 +105,55 @@ describe('McpKvCacheController', () => {
       samples.getSamples.mockResolvedValue({ buckets: rows, rangeHitRate: 0.5, truncated: false, bucketMs: 60_000 });
     });
 
-    it('caps a large series at 150 by default and reports sampling', async () => {
+    it('merges into at most 150 buckets, keeping every counter', async () => {
       const res = await controller.getHitRate('inst1');
       expect(res.buckets.length).toBeLessThanOrEqual(150);
-      expect(res.sampling).toEqual({ originalPoints: 8640, returnedPoints: res.buckets.length, maxPoints: 150, method: 'even' });
+      expect(res.sampling).toEqual({ originalPoints: 8640, returnedPoints: res.buckets.length, maxPoints: 150, method: 'rebucketed' });
+      const sum = (list: Array<{ requestedTokens: number; hitTokens: number }>, field: 'requestedTokens' | 'hitTokens') =>
+        list.reduce((total, row) => total + row[field], 0);
+      expect(sum(res.buckets, 'requestedTokens')).toBe(sum(rows, 'requestedTokens'));
+      expect(sum(res.buckets, 'hitTokens')).toBe(sum(rows, 'hitTokens'));
+      expect(res.bucketMs % 60_000).toBe(0);
+      expect(res.bucketMs).toBeGreaterThan(60_000);
       expect(res.rangeHitRate).toBe(0.5);
-      expect(res.bucketMs).toBe(60_000);
     });
 
-    it('honours an explicit maxPoints', async () => {
-      const res = await controller.getHitRate('inst1', undefined, undefined, undefined, undefined, '60');
-      expect(res.buckets).toHaveLength(60);
-      expect(res.sampling.maxPoints).toBe(60);
+    it('recomputes the hit rate of a merged bucket so a short drop still shows', async () => {
+      const res = await controller.getHitRate('inst1');
+      const e1m1 = res.buckets.filter((b) => b.engineId === 'e1' && b.modelName === 'm1');
+      expect(Math.min(...e1m1.map((b) => b.hitRate ?? 1))).toBeLessThan(0.5);
+      for (const bucket of res.buckets) {
+        expect(bucket.hitRate).toBeCloseTo(bucket.hitTokens / bucket.requestedTokens, 4);
+      }
+    });
+
+    it('returns buckets in timestamp order', async () => {
+      const res = await controller.getHitRate('inst1');
+      const times = res.buckets.map((b) => b.timestamp);
+      expect([...times].sort((a, b) => a - b)).toEqual(times);
+    });
+
+    it('asks the service for maxPoints buckets per series', async () => {
+      await controller.getHitRate('inst1', undefined, undefined, undefined, undefined, '60');
+      expect(samples.getSamples).toHaveBeenCalledWith('inst1', expect.objectContaining({ points: 60 }));
+    });
+
+    it('keeps the busiest series when there are more series than maxPoints', async () => {
+      const res = await controller.getHitRate('inst1', undefined, undefined, undefined, undefined, '4');
+      expect(res.buckets).toHaveLength(4);
+      expect(res.sampling.omittedSeries).toBe(2);
     });
 
     it.each(['1', '1001', 'abc'])('rejects maxPoints=%s before calling the service', async (value) => {
       await expect(controller.getHitRate('inst1', undefined, undefined, undefined, undefined, value)).rejects.toBeInstanceOf(BadRequestException);
       expect(samples.getSamples).not.toHaveBeenCalled();
+    });
+
+    it('reports none when nothing was merged', async () => {
+      samples.getSamples.mockResolvedValueOnce({ buckets: rows.slice(0, 3), rangeHitRate: 0.5, truncated: false, bucketMs: 60_000 });
+      const res = await controller.getHitRate('inst1');
+      expect(res.sampling.method).toBe('none');
+      expect(res.buckets).toHaveLength(3);
     });
   });
 

@@ -106,7 +106,7 @@ function patchForRemote(db: Database.Database): void {
   });
 
   const transaction = <F extends VariadicFunction>(fn: F): F => {
-    const wrapped = (...args: Parameters<F>): unknown => {
+    const run = (begin: string, args: Parameters<F>): unknown => {
       if (depth > 0) {
         // A nested body must be able to unwind on its own. Without a savepoint
         // its writes ride on the outer COMMIT even when it threw and the outer
@@ -134,7 +134,7 @@ function patchForRemote(db: Database.Database): void {
         }
       }
 
-      nativeExec('BEGIN');
+      nativeExec(begin);
       generation += 1;
       depth = 1;
       rollbackOnly = false;
@@ -168,6 +168,8 @@ function patchForRemote(db: Database.Database): void {
       }
     };
 
+    const wrapped = (...args: Parameters<F>): unknown => run('BEGIN', args);
+    wrapped.immediate = (...args: Parameters<F>): unknown => run('BEGIN IMMEDIATE', args);
     return wrapped as unknown as F;
   };
 

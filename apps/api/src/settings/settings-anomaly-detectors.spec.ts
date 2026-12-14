@@ -68,6 +68,24 @@ describe('Settings anomaly detector thresholds', () => {
       }
     });
 
+    it('lists the noise floors for every metric, including cpu_utilization', async () => {
+      settingsService.getDetectorConfig.mockResolvedValue({
+        [MetricType.fragmentation_ratio]: { minAbsoluteChange: 0 },
+      });
+      const result = await controller.getAnomalyDetectors();
+      for (const metric of API_METRIC_TYPES) {
+        for (const view of [result.defaults[metric], result.resolved[metric]]) {
+          expect(view).toHaveProperty('minAbsoluteChange');
+          expect(view).toHaveProperty('minRelativeChange');
+          expect(view).toHaveProperty('minStdDev');
+        }
+      }
+      expect(result.defaults.cpu_utilization.minAbsoluteChange).toBe(10);
+      expect(result.overrides.fragmentation_ratio).toEqual({ minAbsoluteChange: 0 });
+      expect(result.resolved.fragmentation_ratio.minAbsoluteChange).toBe(0);
+      expect(result.resolved.fragmentation_ratio.minStdDev).toBe(0.02);
+    });
+
     it('GET response omits Infinity absolute fields, includes real ones', async () => {
       const result = await controller.getAnomalyDetectors();
       // connections has no absolute threshold — fields should be absent
@@ -161,6 +179,62 @@ describe('Settings anomaly detector thresholds', () => {
       );
       await expect(
         controller.patchAnomalyDetectors({ connections: { warningZScore: 9.5 } }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+    });
+
+    it('passes the noise floors through to SettingsService', async () => {
+      await controller.patchAnomalyDetectors({
+        fragmentation_ratio: { minAbsoluteChange: 0, minRelativeChange: 0, minStdDev: 0 },
+        cpu_utilization: { minAbsoluteChange: 20 },
+      });
+      expect(settingsService.updateDetectorConfig).toHaveBeenCalledWith({
+        fragmentation_ratio: { minAbsoluteChange: 0, minRelativeChange: 0, minStdDev: 0 },
+        cpu_utilization: { minAbsoluteChange: 20 },
+      });
+    });
+
+    it('accepts the noise floors, including 0, for every metric', async () => {
+      await expect(
+        validationPipe.transform(
+          {
+            fragmentation_ratio: { minAbsoluteChange: 0, minRelativeChange: 0, minStdDev: 0 },
+            cpu_utilization: { minAbsoluteChange: 10, minStdDev: 1, minRelativeChange: 0.5 },
+          },
+          { type: 'body', metatype: UpdateAnomalyDetectorsDto },
+        ),
+      ).resolves.toBeDefined();
+    });
+
+    it.each(['minAbsoluteChange', 'minRelativeChange', 'minStdDev'])(
+      'rejects a negative %s',
+      async (field) => {
+        await expect(
+          validationPipe.transform(
+            { connections: { [field]: -1 } },
+            { type: 'body', metatype: UpdateAnomalyDetectorsDto },
+          ),
+        ).rejects.toBeInstanceOf(BadRequestException);
+      },
+    );
+
+    it.each(['minAbsoluteChange', 'minRelativeChange', 'minStdDev'])(
+      'rejects a null %s',
+      async (field) => {
+        await expect(
+          validationPipe.transform(
+            { connections: { [field]: null } },
+            { type: 'body', metatype: UpdateAnomalyDetectorsDto },
+          ),
+        ).rejects.toBeInstanceOf(BadRequestException);
+      },
+    );
+
+    it('rejects a minRelativeChange above 10', async () => {
+      await expect(
+        validationPipe.transform(
+          { connections: { minRelativeChange: 11 } },
+          { type: 'body', metatype: UpdateAnomalyDetectorsDto },
+        ),
       ).rejects.toBeInstanceOf(BadRequestException);
     });
 

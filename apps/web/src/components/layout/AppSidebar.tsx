@@ -3,6 +3,7 @@ import { useIsDemo } from '../../contexts/DemoContext';
 import { useCanMutate } from '../../hooks/useCanMutate';
 import { useCapabilities } from '../../hooks/useCapabilities';
 import { useCacheProposalsUnread } from '../../hooks/useCacheProposals';
+import { useActionsOpenCount } from '../../hooks/useActions';
 import { useConnection } from '../../hooks/useConnection';
 import { ConnectionSelector } from '../ConnectionSelector';
 import { hasKvCacheFootprint } from '../../utils/connectionType';
@@ -18,7 +19,7 @@ import {
 } from '@/components/ui/sidebar.tsx';
 import { Feature, hasOwnKeyAnalytics } from '@betterdb/shared';
 import { CommunityBanner } from '@/components/layout/CommunityBanner.tsx';
-import { ExternalLink } from 'lucide-react';
+import { ClipboardCheck, ExternalLink } from 'lucide-react';
 
 interface SidebarProps {
   cloudUser: CloudUser | null;
@@ -33,6 +34,7 @@ export function AppSidebar({ cloudUser, onFeedbackClick, onShortcutsClick }: Sid
   const isDemo = useIsDemo();
   const canMutate = useCanMutate();
   const { currentConnection, connections, setConnection } = useConnection();
+  const actionsOpen = useActionsOpenCount(currentConnection?.id);
   const isChild = !!currentConnection?.membership;
   const seed = isChild
     ? connections.find((c) => c.id === currentConnection!.membership!.seedId)
@@ -101,6 +103,9 @@ export function AppSidebar({ cloudUser, onFeedbackClick, onShortcutsClick }: Sid
           <NavItem to="/scaling-readiness" active={location.pathname === '/scaling-readiness'}>
             Scaling Readiness
           </NavItem>
+          <NavItem to="/session-explorer" active={location.pathname === '/session-explorer'}>
+            Session Explorer
+          </NavItem>
           <NavItem
             to="/cache-simulator"
             active={location.pathname === '/cache-simulator'}
@@ -110,10 +115,33 @@ export function AppSidebar({ cloudUser, onFeedbackClick, onShortcutsClick }: Sid
           </NavItem>
           <NavItem
             to="/anomalies"
-            active={location.pathname === '/anomalies'}
+            active={location.pathname === '/anomalies' || location.pathname.startsWith('/anomalies/')}
             requiredFeature={Feature.ANOMALY_DETECTION}
           >
             Anomaly Detection
+          </NavItem>
+          <NavItem
+            to="/actions"
+            active={location.pathname === '/actions'}
+            requiredFeature={Feature.ANOMALY_DETECTION}
+          >
+            <span className="flex items-center justify-between w-full">
+              Actions
+              {actionsOpen > 0 && (
+                <span
+                  data-testid="actions-open-badge"
+                  className="ml-2 inline-flex items-center justify-center min-w-[1.25rem] h-5 px-1.5 rounded-full bg-primary text-primary-foreground text-[10px] font-semibold"
+                >
+                  {actionsOpen > 99 ? '99+' : actionsOpen}
+                </span>
+              )}
+            </span>
+          </NavItem>
+          <NavItem to="/outcomes" active={location.pathname === '/outcomes'}>
+            <span className="flex items-center gap-2">
+              <ClipboardCheck className="h-4 w-4" aria-hidden="true" />
+              Outcomes
+            </span>
           </NavItem>
           {hasOwnKeyAnalytics(currentConnection?.membership) && (
             <NavItem

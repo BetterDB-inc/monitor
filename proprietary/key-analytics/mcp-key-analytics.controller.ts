@@ -1,6 +1,6 @@
 import { BadRequestException, Controller, Get, Logger, Param, Query, UseGuards } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
-import type { KeyPatternSnapshot } from '@betterdb/shared';
+import { KEY_ANALYTICS_FETCH_CAP, type KeyPatternSnapshot } from '@betterdb/shared';
 import { LicenseGuard } from '@proprietary/licenses';
 import { RequiresFeature } from '@proprietary/licenses/requires-feature.decorator';
 import { AgentTokenGuard } from '@app/common/guards/agent-token.guard';
@@ -14,6 +14,8 @@ import {
   parseMaxPoints,
   parseOptionalDbIndex,
   resolveTimeRange,
+  isBlank,
+  optionalPattern,
   safeLimit,
   safeParseInt,
 } from '@app/mcp/mcp-helpers';
@@ -21,28 +23,12 @@ import { KeyAnalyticsService } from './key-analytics.service';
 
 export const MCP_PATTERN_TREND_DEFAULT_LOOKBACK_MS = 7 * DAY_MS;
 export const MCP_PATTERN_TREND_MAX_SPAN_MS = 90 * DAY_MS;
-const MAX_PATTERN_LENGTH = 512;
-/** Row cap of the pattern snapshot query: fetch a whole snapshot, then apply the caller's limit to the total. */
-const PATTERN_FETCH_LIMIT = 500;
-
-function optionalPattern(value: string | undefined): string | undefined {
-  if (value === undefined || value === '') {
-    return undefined;
-  }
-  if (value.length > MAX_PATTERN_LENGTH) {
-    throw new BadRequestException(`pattern must be at most ${MAX_PATTERN_LENGTH} characters`);
-  }
-  return value;
-}
-
-function isBlank(value: string | undefined): boolean {
-  return value === undefined || value.trim() === '';
-}
 
 /**
- * Optional [startTime, endTime] filter for the summary and pattern routes:
- * with neither bound the query stays open-ended, otherwise the range is
- * validated like the trend route (400 on garbage, inverted or over-wide).
+ * Optional [startTime, endTime] filter for the summary and pattern routes.
+ * With neither bound the query stays open-ended. Bounds are validated (400 on
+ * garbage or an inverted range) but the span is not capped: these routes read
+ * one snapshot, so a wide filter costs nothing, and the REST twin accepts it.
  */
 function optionalTimeRange(
   startTime: string | undefined,
@@ -51,7 +37,7 @@ function optionalTimeRange(
   if (isBlank(startTime) && isBlank(endTime)) {
     return { from: undefined, to: undefined };
   }
-  const range = resolveTimeRange(startTime, endTime, MCP_PATTERN_TREND_MAX_SPAN_MS, MCP_PATTERN_TREND_MAX_SPAN_MS);
+  const range = resolveTimeRange(startTime, endTime, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER);
   return {
     from: isBlank(startTime) ? undefined : range.from,
     to: isBlank(endTime) ? undefined : range.to,
@@ -113,10 +99,11 @@ export class McpKeyAnalyticsController {
   }
 
   /**
-   * Latest snapshot per logical database only. The storage query applies its
-   * limit per db and orders by timestamp, which mixes collection runs, so the
-   * whole window is fetched, reduced to each db's newest snapshot, ranked by
-   * key count, and `limit` (max 500) is applied to the total.
+   * Latest snapshot per logical database only, ranked by key count across all
+   * of them, then cut to `limit` (max 500). Each db is read in two steps: the
+   * newest snapshot timestamp (one row), then every row of that snapshot. A
+   * single capped query would sort by timestamp, db and pattern name and so
+   * rank an alphabetical page instead of the whole snapshot.
    */
   @Get('instance/:id/key-analytics/patterns')
   async getPatterns(
@@ -133,33 +120,60 @@ export class McpKeyAnalyticsController {
     const range = optionalTimeRange(startTime, endTime);
     try {
       this.registry.get(id);
-      const rows: KeyPatternSnapshot[] = await this.keyAnalytics.getPatternSnapshots({
-        connectionId: id,
-        pattern: resolvedPattern,
-        db: dbIndex,
-        limit: PATTERN_FETCH_LIMIT,
-        startTime: range.from,
-        endTime: range.to,
+      const dbs = dbIndex === undefined ? await this.keyAnalytics.getDatabases(id) : [dbIndex];
+      const perDb = await Promise.all(
+        dbs.map((dbNumber) => this.latestSnapshot(id, dbNumber, resolvedPattern, range)),
+      );
+      const snapshotTimestamps: Record<number, number> = {};
+      const rows: KeyPatternSnapshot[] = [];
+      perDb.forEach((snapshot, i) => {
+        if (snapshot !== null) {
+          snapshotTimestamps[dbs[i]] = snapshot.timestamp;
+          rows.push(...snapshot.rows);
+        }
       });
-      const latestByDb = new Map<number, number>();
-      for (const row of rows) {
-        const rowDb = row.db ?? 0;
-        latestByDb.set(rowDb, Math.max(latestByDb.get(rowDb) ?? 0, row.timestamp));
-      }
       const patterns = rows
-        .filter((row) => row.timestamp === latestByDb.get(row.db ?? 0))
         .sort((a, b) => {
           return (
-            b.keyCount - a.keyCount ||
+            Number(b.keyCount) - Number(a.keyCount) ||
             (a.db ?? 0) - (b.db ?? 0) ||
             (a.pattern < b.pattern ? -1 : a.pattern > b.pattern ? 1 : 0)
           );
         })
         .slice(0, total);
-      return { patterns, snapshotTimestamps: Object.fromEntries(latestByDb) };
+      return { patterns, totalPatterns: rows.length, snapshotTimestamps };
     } catch (error) {
       throw mapMcpError(this.logger, error, 'Failed to get key patterns');
     }
+  }
+
+  private async latestSnapshot(
+    connectionId: string,
+    db: number,
+    pattern: string | undefined,
+    range: { from: number | undefined; to: number | undefined },
+  ): Promise<{ timestamp: number; rows: KeyPatternSnapshot[] } | null> {
+    const newest = await this.keyAnalytics.getPatternSnapshots({
+      connectionId,
+      db,
+      pattern,
+      startTime: range.from,
+      endTime: range.to,
+      limit: 1,
+    });
+    if (newest.length === 0) {
+      return null;
+    }
+    const timestamp = newest[0].timestamp;
+    const rows = await this.keyAnalytics.getPatternSnapshots({
+      connectionId,
+      db,
+      pattern,
+      startTime: timestamp,
+      endTime: timestamp,
+      limit: KEY_ANALYTICS_FETCH_CAP,
+    });
+    return { timestamp, rows };
   }
 
   @Get('instance/:id/key-analytics/patterns/trend')

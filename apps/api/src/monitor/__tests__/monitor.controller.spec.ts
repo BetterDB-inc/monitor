@@ -17,7 +17,7 @@ describe('MonitorController', () => {
     stopSession: jest.Mock;
     getSession: jest.Mock;
   };
-  let healthGateService: { evaluate: jest.Mock };
+  let healthGateService: { evaluateAdvisory: jest.Mock };
   let preflightService: { run: jest.Mock };
   let storage: { getCaptureChunks: jest.Mock };
   let crossReferenceEngine: { compute: jest.Mock; computeCaptureDiff: jest.Mock };
@@ -41,7 +41,7 @@ describe('MonitorController', () => {
       getSession: jest.fn().mockResolvedValue({ id: 'sess-1', status: 'running' }),
     };
     healthGateService = {
-      evaluate: jest.fn().mockResolvedValue({ allow: true, signals: {}, thresholds: {} }),
+      evaluateAdvisory: jest.fn().mockResolvedValue({ allow: true, signals: {}, thresholds: {} }),
     };
     preflightService = {
       run: jest.fn().mockResolvedValue({
@@ -146,14 +146,14 @@ describe('MonitorController', () => {
   describe('evaluateHealthGate', () => {
     it('forwards connectionId to the service', async () => {
       await controller.evaluateHealthGate('conn-1');
-      expect(healthGateService.evaluate).toHaveBeenCalledWith('conn-1');
+      expect(healthGateService.evaluateAdvisory).toHaveBeenCalledWith('conn-1');
     });
 
     it('throws BadRequest when connectionId is missing', async () => {
       await expect(controller.evaluateHealthGate(undefined)).rejects.toBeInstanceOf(
         BadRequestException,
       );
-      expect(healthGateService.evaluate).not.toHaveBeenCalled();
+      expect(healthGateService.evaluateAdvisory).not.toHaveBeenCalled();
     });
   });
 
@@ -213,14 +213,26 @@ describe('MonitorController', () => {
 
     it('returns descriptor list with isCluster:true when nodes exist', async () => {
       clusterDiscovery.discoverNodes.mockResolvedValueOnce([
-        { id: 'a', address: 'h1:6379', role: 'master', slots: [[0, 5460]], healthy: true },
-        { id: 'b', address: 'h2:6379', role: 'replica', masterId: 'a', slots: [], healthy: true },
+        { id: 'a', address: 'h1:6379', role: 'master', slots: [[0, 5460]], state: 'healthy' },
+        { id: 'b', address: 'h2:6379', role: 'replica', masterId: 'a', slots: [], state: 'healthy' },
       ]);
       const result = await controller.listConnectionNodes('conn-1');
       expect(result.isCluster).toBe(true);
       expect(result.nodes).toEqual([
-        { id: 'a', address: 'h1:6379', role: 'master', healthy: true },
-        { id: 'b', address: 'h2:6379', role: 'replica', healthy: true },
+        { id: 'a', address: 'h1:6379', role: 'master', state: 'healthy', healthy: true },
+        { id: 'b', address: 'h2:6379', role: 'replica', state: 'healthy', healthy: true },
+      ]);
+    });
+
+    it('reports the state of a node its peers suspect or agreed has failed', async () => {
+      clusterDiscovery.discoverNodes.mockResolvedValueOnce([
+        { id: 'a', address: 'h1:6379', role: 'master', slots: [[0, 5460]], state: 'suspect' },
+        { id: 'b', address: 'h2:6379', role: 'master', slots: [[5461, 10922]], state: 'failed' },
+      ]);
+      const result = await controller.listConnectionNodes('conn-1');
+      expect(result.nodes).toEqual([
+        { id: 'a', address: 'h1:6379', role: 'master', state: 'suspect', healthy: false },
+        { id: 'b', address: 'h2:6379', role: 'master', state: 'failed', healthy: false },
       ]);
     });
 

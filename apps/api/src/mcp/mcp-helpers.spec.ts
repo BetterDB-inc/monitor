@@ -7,12 +7,11 @@ import {
   HOUR_MS,
   MAX_DB_INDEX,
   downsampleEvenly,
-  downsampleSeries,
   mapMcpError,
   parseMaxPoints,
   parseOptionalDbIndex,
-  redactScrapeUrl,
-  redactUrlCredentials,
+  optionalPattern,
+  optionalString,
   resolveTimeRange,
 } from './mcp-helpers';
 
@@ -124,43 +123,20 @@ describe('parseOptionalDbIndex', () => {
   });
 });
 
-describe('redactUrlCredentials', () => {
-  it('strips userinfo from every embedded URL', () => {
-    expect(redactUrlCredentials('GET http://u:p@a:9000/metrics failed; retry https://tok@b/x')).toBe('GET http://a:9000/metrics failed; retry https://b/x');
+describe('optionalString / optionalPattern', () => {
+  it('treats missing or empty as undefined', () => {
+    expect(optionalString('model', undefined, 10)).toBeUndefined();
+    expect(optionalString('model', '', 10)).toBeUndefined();
   });
 
-  it('leaves text without credentials untouched', () => {
-    expect(redactUrlCredentials('connect ECONNREFUSED 10.0.0.1:9000')).toBe('connect ECONNREFUSED 10.0.0.1:9000');
+  it('passes values within the limit and rejects longer ones with 400', () => {
+    expect(optionalString('model', 'llama', 10)).toBe('llama');
+    expect(() => optionalString('model', 'x'.repeat(11), 10)).toThrow('model must be at most 10 characters');
   });
 
-  it('strips the whole userinfo when the password contains a literal @', () => {
-    expect(redactUrlCredentials('GET http://user:p@ss@host:9000/metrics -> 401')).toBe('GET http://host:9000/metrics -> 401');
-  });
-
-  it('does not span past a path, query or fragment', () => {
-    expect(redactUrlCredentials('http://host/a@b and https://u:p@c/x')).toBe('http://host/a@b and https://c/x');
-  });
-});
-
-describe('redactScrapeUrl', () => {
-  it('returns null for null', () => {
-    expect(redactScrapeUrl(null)).toBeNull();
-  });
-
-  it('drops userinfo, query and fragment', () => {
-    expect(redactScrapeUrl('https://user:secret@vllm.internal:8000/metrics?token=abc#x')).toBe('https://vllm.internal:8000/metrics');
-  });
-
-  it('keeps a clean URL as-is', () => {
-    expect(redactScrapeUrl('http://vllm:8000/metrics')).toBe('http://vllm:8000/metrics');
-  });
-
-  it('falls back to regex redaction for unparseable values', () => {
-    expect(redactScrapeUrl('not a url?token=1')).toBe('not a url');
-  });
-
-  it('falls back safely for an unparseable URL with @ in the password', () => {
-    expect(redactScrapeUrl('http://u:p@ss@ host/x?t=1')).not.toContain('ss@');
+  it('caps patterns at 512 characters', () => {
+    expect(optionalPattern('user:*')).toBe('user:*');
+    expect(() => optionalPattern('x'.repeat(513))).toThrow(BadRequestException);
   });
 });
 
@@ -200,72 +176,5 @@ describe('downsampleEvenly', () => {
     }
     const times = out.map((point) => point.t);
     expect([...times].sort((a, b) => a - b)).toEqual(times);
-  });
-});
-
-describe('downsampleSeries', () => {
-  const engines = ['e1', 'e2', 'e3'];
-  const models = ['m1', 'm2'];
-  const rows = engines.flatMap((engineId) => {
-    return models.flatMap((model) => {
-      return Array.from({ length: 1440 }, (_, t) => ({ engineId, model, t }));
-    });
-  });
-  const key = (row: { engineId: string; model: string; t: number }) => `${row.engineId}|${row.model}`;
-
-  it('splits the budget across series and reports sampling', () => {
-    const { rows: out, sampling } = downsampleSeries(rows, key, 150);
-    expect(out).toHaveLength(150);
-    expect(sampling).toEqual({ originalPoints: 8640, returnedPoints: 150, maxPoints: 150, method: 'even' });
-    for (const engineId of engines) {
-      for (const model of models) {
-        const series = out.filter((row) => row.engineId === engineId && row.model === model);
-        expect(series).toHaveLength(25);
-        expect(series[0].t).toBe(0);
-        expect(series[24].t).toBe(1439);
-      }
-    }
-  });
-
-  it('reports method none when nothing is dropped', () => {
-    const small = rows.filter((row) => row.t < 3);
-    const { rows: out, sampling } = downsampleSeries(small, key, 150);
-    expect(out).toHaveLength(small.length);
-    expect(sampling.method).toBe('none');
-  });
-
-  it('keeps the last point of the first maxPoints series when there are more series than maxPoints', () => {
-    const many = Array.from({ length: 10 }, (_, s) => {
-      return Array.from({ length: 50 }, (_, t) => ({ s: `s${s}`, t }));
-    }).flat();
-    const { rows: out, sampling } = downsampleSeries(many, (row) => row.s, 6);
-    expect(out).toHaveLength(6);
-    expect(out.map((row) => row.s)).toEqual(['s0', 's1', 's2', 's3', 's4', 's5']);
-    expect(out.every((row) => row.t === 49)).toBe(true);
-    expect(sampling.omittedSeries).toBe(4);
-    expect(sampling.method).toBe('even');
-  });
-
-  it('keeps one latest point per series when the share is 1', () => {
-    const few = Array.from({ length: 5 }, (_, s) => {
-      return Array.from({ length: 50 }, (_, t) => ({ s: `s${s}`, t }));
-    }).flat();
-    const { rows: out, sampling } = downsampleSeries(few, (row) => row.s, 6);
-    expect(out).toHaveLength(5);
-    expect(out.every((row) => row.t === 49)).toBe(true);
-    expect(sampling.omittedSeries).toBeUndefined();
-  });
-
-  it('never returns more than maxPoints in total', () => {
-    for (const maxPoints of [2, 3, 7, 150]) {
-      for (let seriesCount = 1; seriesCount <= 40; seriesCount++) {
-        const data = Array.from({ length: seriesCount }, (_, s) => {
-          const length = 1 + Math.floor(Math.random() * 300);
-          return Array.from({ length }, (_, t) => ({ s: `s${s}`, t }));
-        }).flat();
-        const { rows: out } = downsampleSeries(data, (row) => row.s, maxPoints);
-        expect(out.length).toBeLessThanOrEqual(maxPoints);
-      }
-    }
   });
 });

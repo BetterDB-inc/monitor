@@ -54,5 +54,14 @@ describe('UnifiedDatabaseAdapter cluster capability detection', () => {
     await adapter.connect();
 
     expect(adapter.getCapabilities().clusterEnabled).toBe(false);
+    expect(adapter.getCapabilities().clusterProbeFailed).toBe(true);
+  });
+
+  it('marks the cluster probe as read when INFO cluster answers', async () => {
+    const adapter = makeAdapter(() => Promise.resolve('# Cluster\r\ncluster_enabled:0\r\n'));
+
+    await adapter.connect();
+
+    expect(adapter.getCapabilities().clusterProbeFailed).toBe(false);
   });
 });

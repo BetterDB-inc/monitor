@@ -80,6 +80,14 @@ export class WebhookPostgresRepository {
     return result.rows.map((row) => this.mappers.mapWebhookRow(row));
   }
 
+  async getScopedWebhooksByEvent(event: WebhookEventType): Promise<Webhook[]> {
+    const result = await this.pool.query(
+      'SELECT * FROM webhooks WHERE enabled = true AND $1 = ANY(events) AND connection_id IS NOT NULL',
+      [event],
+    );
+    return result.rows.map((row) => this.mappers.mapWebhookRow(row));
+  }
+
   async updateWebhook(
     id: string,
     updates: Partial<Omit<Webhook, 'id' | 'createdAt' | 'updatedAt'>>,

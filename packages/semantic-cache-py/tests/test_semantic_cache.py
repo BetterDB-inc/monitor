@@ -5,6 +5,7 @@ import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from valkey.exceptions import ReadOnlyError
 
 from betterdb_semantic_cache.errors import (
     EmbeddingError,
@@ -19,6 +20,7 @@ from betterdb_semantic_cache.types import (
     EmbeddingCacheOptions,
     SemanticCacheOptions,
     TelemetryOptions,
+    UsageTrackingOptions,
 )
 
 from .conftest import _ft_info_response, _ft_search_hit, _ft_search_miss, make_client, make_telemetry
@@ -33,6 +35,8 @@ def _make_cache(
     embedding_cache_enabled: bool = False,
     use_default_cost_table: bool = True,
     cost_table: dict | None = None,
+    name: str = "test",
+    usage_tracking_enabled: bool = True,
 ) -> tuple[SemanticCache, MagicMock]:
     client = make_client(search_result=search_result)
     embed_fn = AsyncMock(return_value=[0.5, 0.5])
@@ -40,7 +44,7 @@ def _make_cache(
     opts = SemanticCacheOptions(
         client=client,
         embed_fn=embed_fn,
-        name="test",
+        name=name,
         default_threshold=default_threshold,
         default_ttl=default_ttl,
         uncertainty_band=uncertainty_band,
@@ -49,6 +53,7 @@ def _make_cache(
         use_default_cost_table=use_default_cost_table,
         cost_table=cost_table or {},
         discovery=DiscoveryOptions(enabled=False),
+        usage_tracking=UsageTrackingOptions(enabled=usage_tracking_enabled),
     )
     cache = SemanticCache(opts)
 
@@ -317,13 +322,52 @@ async def test_flush_drops_index_and_deletes_keys():
     assert len(drop_calls) == 1
 
 
+@pytest.mark.asyncio
+async def test_flush_escapes_glob_chars_in_name():
+    """A cache named "app?" must not delete keys that belong to cache "appX"."""
+    import fnmatch
+
+    cache, client = _make_cache(name="app?")
+    keys = ["app?:entry:1", "app?:embed:m:1", "appX:entry:1", "appX:embed:m:1"]
+    patterns: list[str] = []
+    deleted: list[str] = []
+
+    def _glob(pattern: str) -> str:
+        # Valkey honours backslash escapes; fnmatch uses [?]-style escapes instead.
+        out, i = "", 0
+        while i < len(pattern):
+            if pattern[i] == "\\" and i + 1 < len(pattern):
+                out += "[" + pattern[i + 1] + "]"
+                i += 2
+            else:
+                out += pattern[i]
+                i += 1
+        return out
+
+    async def _scan(cursor, match=None, count=None, **_kw):
+        patterns.append(match)
+        return 0, [k for k in keys if fnmatch.fnmatchcase(k, _glob(match))]
+
+    pipe = MagicMock()
+    pipe.delete = MagicMock(side_effect=deleted.append)
+    pipe.execute = AsyncMock(return_value=[])
+    client.scan = AsyncMock(side_effect=_scan)
+    client.pipeline = MagicMock(return_value=pipe)
+
+    await cache.initialize()
+    await cache.flush()
+
+    assert patterns == ["app\\?:entry:*", "app\\?:embed:*"]
+    assert sorted(deleted) == ["app?:embed:m:1", "app?:entry:1"]
+
+
 # ── check_batch TTL refresh ───────────────────────────────────────────────────
 
 @pytest.mark.asyncio
 async def test_check_batch_ttl_refresh_pipelined():
-    """When default_ttl is set and check_batch() gets hits, all TTL refreshes
-    must be issued in a single pipeline call after the result loop."""
-    cache, client = _make_cache(default_ttl=3600)
+    """When usage tracking is off and default_ttl is set, check_batch() gets hits,
+    all TTL refreshes must be issued in a single pipeline call after the result loop."""
+    cache, client = _make_cache(default_ttl=3600, usage_tracking_enabled=False)
     await cache.initialize()
 
     # Pipeline returns two hits
@@ -347,3 +391,35 @@ async def test_check_batch_ttl_refresh_pipelined():
     # All expire calls should use the configured TTL
     for c in expire_calls:
         assert c.args[1] == 3600
+    client.expire.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_check_batch_ttl_refresh_error_keeps_hits():
+    """A failed opt-out TTL pipeline must not fail a batch that already hit."""
+    cache, client = _make_cache(default_ttl=3600, usage_tracking_enabled=False)
+    await cache.initialize()
+
+    pipe = client.pipeline()
+    pipe.execute = AsyncMock(side_effect=[
+        [
+            ["1", "key1", ["response", "Answer 1", "__score", "0.01"]],
+            ["1", "key2", ["response", "Answer 2", "__score", "0.02"]],
+        ],
+        Exception("expire failed"),
+    ])
+
+    results = await cache.check_batch(["prompt1", "prompt2"])
+    assert [r.hit for r in results] == [True, True]
+
+
+@pytest.mark.asyncio
+async def test_record_entry_usage_batch_opt_out_tolerates_expire_error():
+    """The single-hit opt-out TTL refresh is best-effort, like the batch pipeline."""
+    cache, client = _make_cache(default_ttl=3600, usage_tracking_enabled=False)
+    await cache.initialize()
+    client.expire = AsyncMock(side_effect=ReadOnlyError("write was rejected"))
+
+    await cache._record_entry_usage_batch(["key1", "key2"])
+
+    assert client.expire.await_count == 2

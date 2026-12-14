@@ -106,6 +106,15 @@ export class WebhookSqliteRepository {
       .filter((webhook) => webhook.events.includes(event));
   }
 
+  async getScopedWebhooksByEvent(event: WebhookEventType): Promise<Webhook[]> {
+    const rows = this.db
+      .prepare('SELECT * FROM webhooks WHERE enabled = 1 AND connection_id IS NOT NULL')
+      .all() as unknown[];
+    return rows
+      .map((row) => this.mappers.mapWebhookRow(row))
+      .filter((webhook) => webhook.events.includes(event));
+  }
+
   async updateWebhook(
     id: string,
     updates: Partial<Omit<Webhook, 'id' | 'createdAt' | 'updatedAt'>>,

@@ -11,7 +11,8 @@ import {
 import { Throttle } from '@nestjs/throttler';
 import type { CaptureSessionStatus, StoredCaptureSession } from '@betterdb/shared';
 import { AgentTokenGuard } from '../common/guards/agent-token.guard';
-import { BaselineWindow, CrossReferenceEngine, CrossReferenceResult } from '../monitor/cross-reference.engine';
+import { BaselineWindow, CrossReferenceEngine, CrossReferenceResult, NewShape } from '../monitor/cross-reference.engine';
+import { ConnectionRegistry } from '../connections/connection-registry.service';
 import { MonitorCaptureService } from '../monitor/monitor-capture.service';
 import { ValidateInstanceIdPipe, mapMcpError, safeLimit } from './mcp-helpers';
 
@@ -20,6 +21,31 @@ const BASELINE_WINDOWS: ReadonlySet<string> = new Set(['6h', '24h', '7d', 'same-
 const SESSION_STATUSES: ReadonlySet<string> = new Set(['running', 'completed', 'truncated', 'failed', 'skipped']);
 const DEFAULT_SESSION_LIMIT = 20;
 const MAX_SESSION_LIMIT = 100;
+/** New command shapes returned to agents, most frequent first (same budget as the hot-key top-K). */
+export const MCP_NEW_SHAPES_TOP_N = 50;
+/** EVAL shapes embed the whole Lua body; keep this many characters of it. */
+export const MCP_SCRIPT_SHAPE_MAX_CHARS = 120;
+
+export type McpCrossReferenceResult = CrossReferenceResult & { newShapesOmitted: number };
+
+function truncateScript(value: string | null): string | null {
+  if (value === null || value.length <= MCP_SCRIPT_SHAPE_MAX_CHARS) {
+    return value;
+  }
+  return `${value.slice(0, MCP_SCRIPT_SHAPE_MAX_CHARS)}… (${value.length} chars)`;
+}
+
+/** Top N new shapes by count (the engine sorts them), with script bodies truncated. */
+export function boundNewShapes(shapes: readonly NewShape[]): { newShapes: NewShape[]; newShapesOmitted: number } {
+  const kept = shapes.slice(0, MCP_NEW_SHAPES_TOP_N).map((shape) => {
+    if (shape.scriptSha === null) {
+      return shape;
+    }
+    const scriptSha = truncateScript(shape.scriptSha);
+    return { ...shape, scriptSha, shape: `${shape.cmd}:${scriptSha}` };
+  });
+  return { newShapes: kept, newShapesOmitted: shapes.length - kept.length };
+}
 
 /** Compact, token-friendly projection of a capture session row for agents. */
 export interface McpCaptureSessionSummary {
@@ -70,6 +96,7 @@ export class McpMonitorController {
   private readonly logger = new Logger(McpMonitorController.name);
 
   constructor(
+    private readonly registry: ConnectionRegistry,
     private readonly captureService: MonitorCaptureService,
     private readonly crossReferenceEngine: CrossReferenceEngine,
   ) {}
@@ -87,6 +114,7 @@ export class McpMonitorController {
       );
     }
     try {
+      this.registry.get(id);
       const sessions = await this.captureService.listSessions({
         connectionId: id,
         status: hasStatus === true ? (status as CaptureSessionStatus) : undefined,
@@ -98,14 +126,18 @@ export class McpMonitorController {
     }
   }
 
-  /** Reads every capture chunk and up to 100k slowlog rows, so it gets the tighter default limit. */
+  /**
+   * Reads every capture chunk and up to 100k slowlog rows, so it gets the
+   * tighter default limit. newShapes is capped to the top
+   * {@link MCP_NEW_SHAPES_TOP_N} by count, and script bodies are truncated.
+   */
   @Get('instance/:id/monitor/sessions/:sessionId/cross-reference')
   @Throttle({ default: { limit: 10, ttl: 60000 } })
   async getCaptureCrossReference(
     @Param('id', ValidateInstanceIdPipe) id: string,
     @Param('sessionId') sessionId: string,
     @Query('baseline') baseline?: string,
-  ): Promise<CrossReferenceResult> {
+  ): Promise<McpCrossReferenceResult> {
     if (SESSION_ID_RE.test(sessionId) === false) {
       throw new BadRequestException('Invalid capture session ID');
     }
@@ -114,14 +146,17 @@ export class McpMonitorController {
       throw new BadRequestException('baseline must be one of 6h, 24h, 7d, same-hour-last-week');
     }
     try {
+      this.registry.get(id);
       const session = await this.captureService.getSession(sessionId);
       if (session === null || session.connectionId !== id) {
         throw new NotFoundException(`Capture session ${sessionId} not found on instance ${id}`);
       }
-      return await this.crossReferenceEngine.compute({
+      const result = await this.crossReferenceEngine.compute({
         sessionId,
         baseline: window as BaselineWindow,
+        session,
       });
+      return { ...result, ...boundNewShapes(result.newShapes) };
     } catch (error) {
       throw mapMcpError(this.logger, error, 'Failed to compute capture cross-reference');
     }
