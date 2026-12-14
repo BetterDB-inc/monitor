@@ -14,8 +14,16 @@ export const SettingsPanel = (_props: SettingsPanelProps) => (
   </PluginRoot>
 );
 
-const DashboardUrlSource = ({ source }: { source: SettingsView['dashboardUrlSource'] }) => {
-  const label = dashboardUrlSourceLabel(source);
+const POLL_MS = 5_000;
+
+const DashboardUrlSource = ({
+  source,
+  dashboardUrl,
+}: {
+  source: SettingsView['dashboardUrlSource'];
+  dashboardUrl: string | null;
+}) => {
+  const label = dashboardUrlSourceLabel(source, dashboardUrl);
   if (!label) return null;
   return (
     <Typography component="span" variant="body2" color={source === 'rejected' ? 'warning.main' : 'text.secondary'}>
@@ -30,10 +38,17 @@ const SettingsPanelBody = () => {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    api
-      .settings()
-      .then(setCurrent)
-      .catch((err: Error) => setError(err.message));
+    const refresh = () =>
+      api
+        .settings()
+        .then((settings) => {
+          setCurrent(settings);
+          setError(null);
+        })
+        .catch((err: Error) => setError(err.message));
+    void refresh();
+    const timer = setInterval(() => void refresh(), POLL_MS);
+    return () => clearInterval(timer);
   }, []);
 
   return (
@@ -51,7 +66,7 @@ const SettingsPanelBody = () => {
           <Typography variant="body2">Agent token: {current.tokenSet ? 'stored' : 'not set'}</Typography>
           <Typography variant="body2">
             Dashboard URL: <code>{current.dashboardUrl || 'not set'}</code>
-            <DashboardUrlSource source={current.dashboardUrlSource} />
+            <DashboardUrlSource source={current.dashboardUrlSource} dashboardUrl={current.dashboardUrl} />
           </Typography>
           <Alert severity="info">
             These settings are managed by the Helm release. Change them with the chart values{' '}
