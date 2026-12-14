@@ -706,12 +706,16 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
       );
       const extra = wanted.includes('proxy') ? [] : ['proxy'];
       // The server section's run_id is made from the shards' node ids, which
-      // only the per-shard sections list: errorstats is the shortest.
-      if (wanted.includes('server') && !wanted.some((s) => PROXY_SHARD_SECTIONS.includes(s))) {
+      // only the per-shard sections list: errorstats is the shortest. The proxy
+      // answers INFO server alone without the shards, so a shard that is down
+      // doesn't fail that read: the run_id is then the proxy's own.
+      const shardsOptional = !wanted.some((s) => PROXY_SHARD_SECTIONS.includes(s));
+      if (wanted.includes('server') && shardsOptional) {
         extra.push('errorstats');
       }
       const info = foldProxyShards(
         InfoParser.parse((await this.client.call('INFO', ...wanted, ...extra)) as string),
+        { shardsOptional },
       );
       for (const section of extra) delete info[section];
       return info;

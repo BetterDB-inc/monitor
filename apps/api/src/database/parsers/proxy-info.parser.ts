@@ -68,8 +68,26 @@ export function isProxyServer(server: Record<string, unknown> | undefined): bool
 /**
  * Folds every section's `shard<idx>_` fields into plain fields. Sections without them are kept as they are.
  * Throws when a shard didn't answer, as the sums would then be missing that shard.
+ * With `shardsOptional`, the per-shard sections were asked only for the node ids:
+ * a shard that didn't answer then leaves them out and keeps the proxy's own run_id.
  */
-export function foldProxyShards(info: Record<string, unknown>): Record<string, unknown> {
+export function foldProxyShards(
+  info: Record<string, unknown>,
+  { shardsOptional = false }: { shardsOptional?: boolean } = {},
+): Record<string, unknown> {
+  try {
+    return foldAllShards(info);
+  } catch (error) {
+    if (!shardsOptional) throw error;
+    const out = { ...info };
+    for (const section of PROXY_SHARD_SECTIONS) delete out[section];
+    const server = out.server as Record<string, string> | undefined;
+    if (server?.run_id) out.server = { ...server, proxy_run_id: server.run_id };
+    return out;
+  }
+}
+
+function foldAllShards(info: Record<string, unknown>): Record<string, unknown> {
   const failed = Number(
     (info.proxy as Record<string, string> | undefined)?.info_shards_failed ?? 0,
   );

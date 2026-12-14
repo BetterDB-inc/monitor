@@ -14,7 +14,7 @@ const SHARD_INFO = [
   '',
 ].join('\r\n');
 
-function makeAdapter() {
+function makeAdapter(infoText = SHARD_INFO) {
   const client = {
     options: { host: 'localhost', port: 7777 },
     status: 'ready',
@@ -24,7 +24,7 @@ function makeAdapter() {
     disconnect: jest.fn(),
     config: jest.fn(async (_get: string, key: string) => [key, '0']),
     call: jest.fn(async (command: string) => {
-      if (command === 'INFO') return SHARD_INFO;
+      if (command === 'INFO') return infoText;
       throw new Error('unknown command');
     }),
     info: jest.fn(async (section?: string) =>
@@ -55,6 +55,31 @@ describe('INFO server through valkey-proxy', () => {
     const server = info.server as Record<string, string>;
     expect(server.proxy_run_id).toBe('proxyrun');
     expect(server.run_id).not.toBe('proxyrun');
+  });
+
+  it("keeps the proxy's run id when a shard is down", async () => {
+    const { adapter } = makeAdapter(
+      SHARD_INFO.replace('status=ok', 'status=error').replace(
+        'info_shards_failed:0',
+        'info_shards_failed:1',
+      ),
+    );
+    await adapter.connect();
+
+    const info = await adapter.getInfo(['server']);
+
+    expect(info.server).toEqual(
+      expect.objectContaining({ run_id: 'proxyrun', proxy_run_id: 'proxyrun' }),
+    );
+  });
+
+  it('still fails a per-shard section when a shard is down', async () => {
+    const { adapter } = makeAdapter(
+      SHARD_INFO.replace('info_shards_failed:0', 'info_shards_failed:1'),
+    );
+    await adapter.connect();
+
+    await expect(adapter.getInfo(['server', 'errorstats'])).rejects.toThrow('1 shard(s)');
   });
 
   it('asks for nothing extra when a per-shard section is already asked', async () => {

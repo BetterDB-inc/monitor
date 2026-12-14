@@ -179,6 +179,24 @@ describe('foldProxyShards', () => {
     expect(() => foldProxyShards(InfoParser.parse(failedSum))).toThrow('1 shard(s)');
   });
 
+  it("keeps the proxy's run id when a shard did not answer and the shards are optional", () => {
+    const failedShard = PROXY_INFO.replace(
+      'shard1:addr=127.0.0.1:7002,node_id=bbb,status=ok',
+      'shard1:addr=127.0.0.1:7002,node_id=bbb,status=error',
+    );
+    for (const text of [
+      failedShard,
+      `${PROXY_INFO}# Proxy\r\ninfo_shards_queried:2\r\ninfo_shards_failed:1\r\n`,
+    ]) {
+      const partial = foldProxyShards(InfoParser.parse(text), { shardsOptional: true });
+      const server = partial.server as Record<string, string>;
+      expect(server.run_id).toBe('proxyrun');
+      expect(server.proxy_run_id).toBe('proxyrun');
+      expect(partial.memory).toBeUndefined();
+      expect((partial.clients as Record<string, string>).connected_clients).toBe('3');
+    }
+  });
+
   it('counts functions and scripts once, and reports the slowest shard to load', () => {
     const folded = foldProxyShards(
       InfoParser.parse(
