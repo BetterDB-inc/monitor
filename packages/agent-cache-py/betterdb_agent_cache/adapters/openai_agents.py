@@ -50,6 +50,9 @@ Limitations
 * Responses with neither text nor a tool call (e.g. reasoning-only, empty text)
   are never stored, on either path. An existing entry with no answer is treated
   as a miss and overwritten.
+* Requests that reference server-side context (``previous_response_id``,
+  ``conversation_id`` or a stored ``prompt``) bypass the cache on both paths:
+  no lookup and no store, since the visible input is not the whole prompt.
 * Binary / multimodal content in input items is JSON-serialised raw via
   ``_to_text()``.  A follow-up can add explicit normalizer dispatch
   matching ``openai.py``.
@@ -473,6 +476,22 @@ def _is_replayable_hit(cached: Any) -> bool:
     return bool(getattr(cached, "response", None))
 
 
+_SERVER_SIDE_CONTEXT_KWARGS = ("conversation_id", "prompt")
+
+
+def _uses_server_side_context(previous_response_id: Any, kwargs: dict[str, Any]) -> bool:
+    """True when the request pulls in context held by the provider.
+
+    ``previous_response_id``, ``conversation_id`` and a stored ``prompt`` add
+    content the cache key cannot see, so two requests with the same visible
+    input can need different answers. Such requests bypass the cache on both
+    paths: no lookup, no store.
+    """
+    if previous_response_id:
+        return True
+    return any(kwargs.get(name) for name in _SERVER_SIDE_CONTEXT_KWARGS)
+
+
 def _output_is_final_answer(output: list[Any]) -> bool:
     """True if every output item is a final-answer item (no tool/agent steps)."""
     if not output:
@@ -749,6 +768,26 @@ class CachedModel(_ModelBase):
         Same cache key as :meth:`get_response`, so streamed and non-streamed calls
         share entries in both directions.
         """
+        def upstream_call() -> Any:
+            return self._model.stream_response(
+                system_instructions,
+                input,
+                model_settings,
+                tools,
+                output_schema,
+                handoffs,
+                tracing,
+                previous_response_id=previous_response_id,
+                **kwargs,
+            )
+
+        if _uses_server_side_context(previous_response_id, kwargs):
+            # The visible input is not the whole prompt; never look up or store.
+            async with _aclosing(upstream_call()) as upstream:
+                async for event in upstream:
+                    yield event
+            return
+
         model_name = str(getattr(self._model, "model", "unknown"))
         params = await prepare_params(
             system_instructions, input, model_name, model_settings, self._opts,
@@ -779,19 +818,7 @@ class CachedModel(_ModelBase):
         terminal_response: Any = None
         done_items: list[Any] = []
 
-        async with _aclosing(
-            self._model.stream_response(
-                system_instructions,
-                input,
-                model_settings,
-                tools,
-                output_schema,
-                handoffs,
-                tracing,
-                previous_response_id=previous_response_id,
-                **kwargs,
-            )
-        ) as upstream:
+        async with _aclosing(upstream_call()) as upstream:
             async for event in upstream:
                 etype = getattr(event, "type", None)
                 if etype == "response.output_item.done":
@@ -861,16 +888,27 @@ class CachedModel(_ModelBase):
         previous_response_id: str | None = None,
         **kwargs: Any,
     ) -> Any:
+        if _uses_server_side_context(previous_response_id, kwargs):
+            # The visible input is not the whole prompt; never look up or store.
+            return await self._model.get_response(
+                system_instructions,
+                input,
+                model_settings,
+                tools,
+                output_schema,
+                handoffs,
+                tracing,
+                previous_response_id=previous_response_id,
+                **kwargs,
+            )
+
         model_name = str(getattr(self._model, "model", "unknown"))
 
         # tools, handoffs, and output_schema are excluded from the cache key.
         # This is safe when one CachedModel wraps a single Agent whose tools
         # don't change between calls — the typical usage pattern.
-        # previous_response_id, conversation_id, and prompt are also excluded:
-        # they are server-side context references, not content. Including them
-        # would prevent caching the same logical prompt across conversation turns.
-        # If server-side context affects your responses, create separate
-        # CachedModel instances per conversation thread.
+        # Requests that reference server-side context (previous_response_id,
+        # conversation_id, prompt) bypass the cache above.
         params = await prepare_params(
             system_instructions, input, model_name, model_settings, self._opts,
         )

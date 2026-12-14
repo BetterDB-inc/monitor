@@ -1646,3 +1646,131 @@ async def test_upstream_error_survives_close_failure():
     with pytest.raises(RuntimeError, match="upstream broke"):
         await _drain(CachedModel(_Model(events=[]), _make_cache()).stream_response(
             None, "p", None, **_DEFAULT_KWARGS))
+
+
+# --- Server-side context bypasses the cache on both paths --------------------
+
+_SERVER_CONTEXT_CASES = [
+    {"previous_response_id": "resp_a"},
+    {"conversation_id": "conv_a"},
+    {"prompt": {"id": "pmpt_a"}},
+]
+
+
+def _with_context(ctx: dict) -> dict:
+    return {**_DEFAULT_KWARGS, **ctx}
+
+
+def _stream_events(text: str) -> list:
+    return [_text_delta_event(text), _completed_event(_make_text_response(text))]
+
+
+@pytest.mark.asyncio
+async def test_stream_previous_response_id_does_not_share_entries_across_wrappers():
+    """Reviewer repro: two wrappers on one cache, same visible input, two different
+    previous_response_ids. The second provider must be called and its answer returned."""
+    cache = _make_cache()
+    first = _StreamingFakeModel(_stream_events("answer A"))
+    second = _StreamingFakeModel(_stream_events("answer B"))
+
+    received_a = await _drain(
+        CachedModel(first, cache).stream_response(
+            None, "same input", None, **_with_context({"previous_response_id": "resp_a"}),
+        ),
+    )
+    received_b = await _drain(
+        CachedModel(second, cache).stream_response(
+            None, "same input", None, **_with_context({"previous_response_id": "resp_b"}),
+        ),
+    )
+
+    assert first.stream_calls == 1
+    assert second.stream_calls == 1
+    assert received_a == first.events
+    assert received_b == second.events
+
+
+@pytest.mark.asyncio
+async def test_get_response_previous_response_id_does_not_share_entries_across_wrappers():
+    cache = _make_cache()
+    first = _FakeModel(_make_text_response("answer A"))
+    second = _FakeModel(_make_text_response("answer B"))
+
+    result_a = await CachedModel(first, cache).get_response(
+        None, "same input", None, **_with_context({"previous_response_id": "resp_a"}),
+    )
+    result_b = await CachedModel(second, cache).get_response(
+        None, "same input", None, **_with_context({"previous_response_id": "resp_b"}),
+    )
+
+    assert first.calls == 1
+    assert second.calls == 1
+    assert result_a is first.response
+    assert result_b is second.response
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ctx", _SERVER_CONTEXT_CASES, ids=lambda c: next(iter(c)))
+async def test_stream_server_side_context_bypasses_lookup_and_store(ctx):
+    cache = _make_cache()
+    # A plain entry for the same visible input must not be served.
+    await CachedModel(_FakeModel(_make_text_response("stale")), cache).get_response(
+        None, "prompt", None, **_DEFAULT_KWARGS,
+    )
+    base = _StreamingFakeModel(_stream_events("live"))
+
+    received = await _drain(
+        CachedModel(base, cache).stream_response(None, "prompt", None, **_with_context(ctx)),
+    )
+
+    assert base.stream_calls == 1
+    assert received == base.events
+    cached = await cache.llm.check(await prepare_params(None, "prompt", "fake-model"))
+    assert cached.content_blocks[0]["text"] == "stale"  # not overwritten
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ctx", _SERVER_CONTEXT_CASES, ids=lambda c: next(iter(c)))
+async def test_get_response_server_side_context_bypasses_lookup_and_store(ctx):
+    cache = _make_cache()
+    base = _FakeModel(_make_text_response("live"))
+    wrapped = CachedModel(base, cache)
+
+    await wrapped.get_response(None, "prompt", None, **_with_context(ctx))
+    await wrapped.get_response(None, "prompt", None, **_with_context(ctx))
+
+    assert base.calls == 2
+    cached = await cache.llm.check(await prepare_params(None, "prompt", "fake-model"))
+    assert cached.hit is False
+
+
+@pytest.mark.asyncio
+async def test_server_side_context_bypass_still_closes_upstream():
+    cache = _make_cache()
+    closed = []
+
+    class _Closing(_StreamingFakeModel):
+        def stream_response(self, *args, **kwargs):
+            outer = super().stream_response(*args, **kwargs)
+
+            class _It:
+                def __aiter__(self_inner):
+                    return self_inner
+
+                async def __anext__(self_inner):
+                    return await outer.__anext__()
+
+                async def aclose(self_inner):
+                    closed.append(True)
+                    await outer.aclose()
+
+            return _It()
+
+    base = _Closing(_stream_events("live") + _stream_events("more"))
+    agen = CachedModel(base, cache).stream_response(
+        None, "prompt", None, **_with_context({"previous_response_id": "resp_a"}),
+    )
+    await agen.__anext__()
+    await agen.aclose()
+
+    assert closed == [True]

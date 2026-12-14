@@ -33,6 +33,11 @@
 - Store runs after the stream is fully delivered; failures log a warning and
   never surface to the caller.
 - Responses with neither text nor a tool call (e.g. reasoning-only) are not stored, on either path.
+- Requests that reference server-side context (`previous_response_id`,
+  `conversation_id` or a stored `prompt`) bypass the cache on both
+  `get_response()` and `stream_response()`: no lookup and no store.
+  Previously the same visible input with a different `previous_response_id`
+  replayed the first answer.
 - The upstream stream is closed as soon as the consumer stops (break,
   `aclose()`, cancellation), not left to garbage collection.
 - If `response.completed` arrives with an empty `output`, the items streamed

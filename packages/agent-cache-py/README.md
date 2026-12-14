@@ -367,6 +367,13 @@ A replayed stream has the same event shape as a live one, carries
 `usage`. Responses with neither text nor a tool call (e.g. reasoning-only) are not stored on either path, and an existing entry with no answer is treated as a miss. The upstream stream
 is closed as soon as the consumer stops reading.
 
+Requests that reference server-side context (`previous_response_id`,
+`conversation_id` or a stored `prompt`) bypass the cache on both
+`get_response()` and `stream_response()`: no lookup and no store. The provider
+adds context the cache key cannot see, so the same visible input could need a
+different answer. This includes runs with `auto_previous_response_id=True`
+after the first turn.
+
 ### Anthropic
 
 ```python
