@@ -37,7 +37,7 @@ class FakeTarget {
 jest.mock('../instance-target', () => ({ InstanceTarget: FakeTarget }));
 
 import { KubeApiError } from '../kube-client';
-import { TargetManager } from '../target-manager';
+import { TargetManager, dashboardUrlFor } from '../target-manager';
 import type { OpenEverestConfig } from '../config';
 
 type Obj = { metadata: { name: string; namespace?: string; resourceVersion?: string; uid?: string; deletionTimestamp?: string }; [k: string]: unknown };
@@ -166,6 +166,17 @@ function build(kube: FakeKube, overrides: Partial<OpenEverestConfig> = {}, evere
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
 const ORDERS = { cluster: 'main', namespace: 'db', instance: 'orders' };
+
+const IN_CLUSTER_URL = 'ws://betterdb-monitor.betterdb.svc:3001/api/agent/ws';
+
+function settingsSecret(stringData: Record<string, string>, resourceVersion = '1'): Obj {
+  return { metadata: { name: 'settings', namespace: 'everest-system', resourceVersion }, stringData };
+}
+
+function withSettings(kube: FakeKube, stringData: Record<string, string>): FakeKube {
+  kube.objects.set(SECRETS, [settingsSecret(stringData)]);
+  return kube;
+}
 
 beforeEach(() => {
   mockTargets.length = 0;
@@ -361,6 +372,94 @@ describe('TargetManager settings', () => {
 
     expect(manager.settings()).toMatchObject({ url: 'wss://from-secret/agent/ws', tokenSet: true, source: 'secret' });
     await manager.stop();
+  });
+
+  it('derives the dashboard URL from the agent URL when the Secret has no dashboardUrl', async () => {
+    const kube = withSettings(new FakeKube(), { url: IN_CLUSTER_URL, token: 'tok' });
+    const { manager } = build(kube);
+
+    await manager.start();
+    await flush();
+
+    expect(manager.settings().dashboardUrl).toBe('http://betterdb-monitor.betterdb.svc:3001/');
+    expect(manager.status(ORDERS).dashboardUrl).toBe('http://betterdb-monitor.betterdb.svc:3001/');
+    await manager.stop();
+  });
+
+  it('serves the dashboardUrl from the Secret in the settings and every status', async () => {
+    const kube = withSettings(new FakeKube(), { url: IN_CLUSTER_URL, token: 'tok', dashboardUrl: 'http://localhost:13001' });
+    const { manager } = build(kube);
+
+    await manager.start();
+    await flush();
+
+    expect(manager.settings().dashboardUrl).toBe('http://localhost:13001/');
+    expect(manager.status(ORDERS).dashboardUrl).toBe('http://localhost:13001/');
+    await manager.stop();
+  });
+
+  it.each(['javascript:alert(1)', 'ftp://monitor.example/', 'monitor.example', 'not a url'])(
+    'ignores a dashboardUrl that is not an http(s) URL (%s), logs it and falls back to the derived URL',
+    async (dashboardUrl) => {
+      const kube = withSettings(new FakeKube(), { url: IN_CLUSTER_URL, token: 'tok', dashboardUrl });
+      const { manager, logs } = build(kube);
+
+      await manager.start();
+      await flush();
+
+      expect(manager.settings().dashboardUrl).toBe('http://betterdb-monitor.betterdb.svc:3001/');
+      expect(manager.status(ORDERS).dashboardUrl).toBe('http://betterdb-monitor.betterdb.svc:3001/');
+      expect(logs.some((line) => line.includes('dashboardUrl') && line.includes('ignored'))).toBe(true);
+      await manager.stop();
+    },
+  );
+
+  it('picks up a changed dashboardUrl without restarting the agents', async () => {
+    const kube = withSettings(new FakeKube(), { url: IN_CLUSTER_URL, token: 'tok' });
+    kube.objects.set(INSTANCES, [instance('db', 'orders')]);
+    kube.configMap = { metadata: { name: 'targets', resourceVersion: '1' }, data: { main__db__orders: '{}' } };
+    const { manager } = build(kube);
+    await manager.start();
+    await flush();
+    const before = mockTargets[0].settingsChanges;
+
+    kube.emit(SECRETS, 'MODIFIED', settingsSecret({ url: IN_CLUSTER_URL, token: 'tok', dashboardUrl: 'https://monitor.example' }, '2'));
+    await flush();
+
+    expect(manager.status(ORDERS).dashboardUrl).toBe('https://monitor.example/');
+    expect(mockTargets[0].settingsChanges).toBe(before);
+    await manager.stop();
+  });
+
+  it('still restarts the agents when the agent URL changes', async () => {
+    const kube = withSettings(new FakeKube(), { url: IN_CLUSTER_URL, token: 'tok', dashboardUrl: 'https://monitor.example' });
+    kube.objects.set(INSTANCES, [instance('db', 'orders')]);
+    kube.configMap = { metadata: { name: 'targets', resourceVersion: '1' }, data: { main__db__orders: '{}' } };
+    const { manager } = build(kube);
+    await manager.start();
+    await flush();
+    const before = mockTargets[0].settingsChanges;
+
+    kube.emit(SECRETS, 'MODIFIED', settingsSecret({ url: 'wss://monitor.example/api/agent/ws', token: 'tok', dashboardUrl: 'https://monitor.example' }, '2'));
+    await flush();
+
+    expect(mockTargets[0].settingsChanges).toBe(before + 1);
+    expect(manager.status(ORDERS).dashboardUrl).toBe('https://monitor.example/');
+    await manager.stop();
+  });
+});
+
+describe('dashboardUrlFor', () => {
+  it('maps a ws:// agent URL to the http:// root of the same host and port', () => {
+    expect(dashboardUrlFor('ws://betterdb-monitor.betterdb.svc:3001/api/agent/ws')).toBe('http://betterdb-monitor.betterdb.svc:3001/');
+  });
+
+  it('maps a wss:// agent URL to the https:// root of the same host', () => {
+    expect(dashboardUrlFor('wss://acme.app.betterdb.com/agent/ws')).toBe('https://acme.app.betterdb.com/');
+  });
+
+  it('returns null for a URL it cannot parse', () => {
+    expect(dashboardUrlFor('not a url')).toBeNull();
   });
 });
 

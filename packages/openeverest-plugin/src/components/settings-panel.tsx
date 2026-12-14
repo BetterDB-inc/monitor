@@ -37,11 +37,16 @@ const SettingsPanelBody = () => {
             Agent URL: <code>{current.url || 'not set'}</code>
           </Typography>
           <Typography variant="body2">Agent token: {current.tokenSet ? 'stored' : 'not set'}</Typography>
+          <Typography variant="body2">
+            Dashboard URL: <code>{current.dashboardUrl || 'not set'}</code>
+          </Typography>
           <Alert severity="info">
             These settings are managed by the Helm release. Change them with the chart values{' '}
-            <code>betterdb.url</code> and <code>betterdb.token</code>, or point <code>betterdb.existingSecret</code> at a
-            Secret with keys <code>url</code> and <code>token</code>; the plugin picks the change up without a restart.
-            Create the token in BetterDB under Connections &rarr; Via Agent.
+            <code>betterdb.url</code>, <code>betterdb.token</code> and <code>betterdb.dashboardUrl</code>, or point{' '}
+            <code>betterdb.existingSecret</code> at a Secret with keys <code>url</code>, <code>token</code> and
+            optionally <code>dashboardUrl</code>; the plugin picks the change up without a restart. The dashboard URL is
+            where <strong>Open in BetterDB</strong> leads; without one it is derived from the agent URL. Create the token
+            in BetterDB under Connections &rarr; Via Agent.
           </Alert>
         </>
       )}

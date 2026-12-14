@@ -43,6 +43,7 @@ export class TargetManager implements PluginBackend {
   private settingsInformer: Informer<Secret> | null = null;
   private settingsFromSecret: CloudSettings | null = null;
   private settingsKey = '';
+  private streamKey = '';
   private clusterId: string | undefined;
   private fingerprintKey: Buffer | undefined;
   private started = false;
@@ -175,7 +176,7 @@ export class TargetManager implements PluginBackend {
     return {
       url: current?.url ?? '',
       tokenSet: Boolean(current?.token),
-      dashboardUrl: current ? dashboardUrlFor(current.url) : null,
+      dashboardUrl: current ? current.dashboardUrl ?? dashboardUrlFor(current.url) : null,
       source,
     };
   }
@@ -212,16 +213,28 @@ export class TargetManager implements PluginBackend {
     const fallback = this.options.config.fallbackSettings;
     const url = decodeSecretValue(secret, 'url')?.trim() || fallback?.url || '';
     const token = decodeSecretValue(secret, 'token')?.trim() || fallback?.token || '';
-    this.applySettings(url && token ? { url, token } : null, true);
+    const dashboardUrl = this.validDashboardUrl(decodeSecretValue(secret, 'dashboardUrl')?.trim());
+    this.applySettings(url && token ? { url, token, dashboardUrl } : null, true);
+  }
+
+  private validDashboardUrl(raw: string | undefined): string | undefined {
+    if (!raw) return undefined;
+    const url = httpUrl(raw);
+    if (!url) this.options.log(`BetterDB settings: dashboardUrl "${raw}" is not an http(s) URL, ignored`);
+    return url;
   }
 
   private applySettings(settings: CloudSettings | null, fromSecret: boolean): void {
     if (fromSecret) this.settingsFromSecret = settings;
     const effective = this.currentSettings();
-    const key = effective ? `${effective.url}\n${effective.token}` : '';
+    const streamKey = effective ? `${effective.url}\n${effective.token}` : '';
+    const key = effective ? `${streamKey}\n${effective.dashboardUrl ?? ''}` : '';
     if (key === this.settingsKey) return;
+    const streamChanged = streamKey !== this.streamKey;
     this.settingsKey = key;
-    this.options.log(effective ? `BetterDB settings: ${effective.url}` : 'BetterDB settings: not configured');
+    this.streamKey = streamKey;
+    this.options.log(effective ? `BetterDB settings: ${effective.url}${effective.dashboardUrl ? `, dashboard ${effective.dashboardUrl}` : ''}` : 'BetterDB settings: not configured');
+    if (!streamChanged) return;
     for (const target of this.targets.values()) target.onSettingsChanged();
   }
 
@@ -342,5 +355,14 @@ export function dashboardUrlFor(agentUrl: string): string | null {
     return `${scheme}//${url.host}/`;
   } catch {
     return null;
+  }
+}
+
+function httpUrl(raw: string): string | undefined {
+  try {
+    const url = new URL(raw);
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url.href : undefined;
+  } catch {
+    return undefined;
   }
 }
