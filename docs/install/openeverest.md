@@ -26,7 +26,8 @@ The plugin ships as one Helm chart, `betterdb-openeverest`, installed next to Op
     "BetterDB did not acknowledge this node" while it keeps reconnecting. The agent URL is
     `wss://<monitor-host>/api/agent/ws`; for a Monitor in the same cluster the Service works
     too, e.g. `ws://betterdb-monitor.betterdb.svc:3001/api/agent/ws`.
-- An **agent token**, created in BetterDB under Connections → Via Agent.
+- An **agent token**. In BetterDB, open Connections → Via Agent → **OpenEverest**: it issues the
+  token and prints the `helm install` command below with the agent URL filled in.
 
 ## Install
 
@@ -196,7 +197,5 @@ kubectl logs -n everest-system deploy/betterdb-openeverest -f
 
 - The Monitor shows each node as a separate connection; grouping by OpenEverest instance is
   planned.
-- A "Connect OpenEverest" screen in BetterDB that issues the token and prints the `helm install`
-  command is planned; today you create the token under Connections → Via Agent.
 - A monitoring `integration` listing (OpenEverest's native Monitoring step) follows once
   provider-valkey publishes connection sources and a monitor credential.
