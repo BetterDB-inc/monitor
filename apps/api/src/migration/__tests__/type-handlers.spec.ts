@@ -1,8 +1,9 @@
 import { migrateKey } from '../execution/type-handlers';
 import { createHashFieldTtlContext } from '../execution/hash-field-ttl';
+import { attachRecordingBatch } from './hfe-mock-clients';
 
 function createMockSource(overrides: Record<string, jest.Mock> = {}) {
-  return {
+  const client = {
     getBuffer: jest.fn().mockResolvedValue(Buffer.from('value')),
     hlen: jest.fn().mockResolvedValue(3),
     hgetallBuffer: jest.fn().mockResolvedValue({ f1: Buffer.from('v1'), f2: Buffer.from('v2') }),
@@ -32,16 +33,15 @@ function createMockSource(overrides: Record<string, jest.Mock> = {}) {
       }
       return Promise.resolve(null);
     }),
-    pipeline: jest.fn().mockReturnValue({
-      zadd: jest.fn().mockReturnThis(),
-      exec: jest.fn().mockResolvedValue([]),
-    }),
     ...overrides,
   } as any;
+  // HPTTL is pipelined behind HLEN (slot routing); the batch runs through the mocks above.
+  attachRecordingBatch(client, 'pipeline');
+  return client;
 }
 
 function createMockTarget() {
-  return {
+  const client = {
     set: jest.fn().mockResolvedValue('OK'),
     del: jest.fn().mockResolvedValue(1),
     rename: jest.fn().mockResolvedValue('OK'),
@@ -56,6 +56,9 @@ function createMockTarget() {
       exec: jest.fn().mockResolvedValue([]),
     }),
   } as any;
+  // HSET + HPEXPIRE go in one MULTI; queue-time errors abort it (EXECABORT).
+  attachRecordingBatch(client, 'multi', { transaction: true });
+  return client;
 }
 
 describe('type-handlers / migrateKey', () => {
@@ -439,6 +442,9 @@ describe('type-handlers / migrateKey', () => {
   });
 
   describe('hash field TTLs', () => {
+    const unknownHpexpire = (cmd: string) =>
+      cmd === 'HPEXPIRE' ? Promise.reject(new Error("ERR unknown command 'HPEXPIRE'")) : Promise.resolve('OK');
+
     function sourceWithTtls(ttls: number[] | Error) {
       return createMockSource({
         call: jest.fn().mockImplementation((cmd: string) => {
@@ -448,48 +454,54 @@ describe('type-handlers / migrateKey', () => {
       });
     }
 
-    function targetWithPipeline(execResult: unknown[] = [[null, [1]]]) {
-      const hp = {
-        call: jest.fn().mockReturnThis(),
-        exec: jest.fn().mockResolvedValue(execResult),
-      };
-      const t = createMockTarget();
-      t.pipeline.mockReturnValue(hp);
-      return { t, hp };
-    }
+    const callIndex = (t: { call: jest.Mock }, cmd: string) =>
+      t.call.mock.calls.findIndex((c: unknown[]) => c[0] === cmd);
+    const callOrder = (t: { call: jest.Mock }, cmd: string) =>
+      t.call.mock.invocationCallOrder[callIndex(t, cmd)];
 
-    const evalIndex = (t: { call: jest.Mock }) =>
-      t.call.mock.calls.findIndex((c: unknown[]) => c[0] === 'EVAL');
-
-    it('applies HPEXPIRE on the temp key before the rename', async () => {
+    it('writes fields and their TTLs in one MULTI on the temp key, before the rename', async () => {
       const src = sourceWithTtls([5000]);
-      const { t, hp } = targetWithPipeline();
+      const t = createMockTarget();
 
       const result = await migrateKey(src, t, 'hash:1', 'hash');
 
       expect(result.ok).toBe(true);
-      expect(hp.call).toHaveBeenCalledWith(
+      expect(t.multi).toHaveBeenCalledTimes(1);
+      expect(t.call).toHaveBeenCalledWith(
+        'HSET', expect.stringMatching(/^__betterdb_mig_/), expect.any(Buffer), expect.any(Buffer),
+      );
+      expect(t.call).toHaveBeenCalledWith(
         'HPEXPIRE', expect.stringMatching(/^__betterdb_mig_/), '5000', 'FIELDS', '1', expect.any(Buffer),
       );
-      expect(hp.call.mock.invocationCallOrder[0]).toBeLessThan(
-        t.call.mock.invocationCallOrder[evalIndex(t)],
-      );
+      expect(callOrder(t, 'HSET')).toBeLessThan(callOrder(t, 'HPEXPIRE'));
+      expect(callOrder(t, 'HPEXPIRE')).toBeLessThan(callOrder(t, 'EVAL'));
     });
 
-    it('adds no round trips when the source has no HFE', async () => {
+    it('routes the source HPTTL through a pipeline behind HLEN', async () => {
+      const src = sourceWithTtls([5000]);
+      const t = createMockTarget();
+
+      await migrateKey(src, t, 'hash:1', 'hash');
+
+      const batch = src.pipeline.mock.results[0].value;
+      expect(batch.queue.map((q: { name: string }) => q.name)).toEqual(['hlen', 'call']);
+      expect(batch.queue[1].args[0]).toBe('HPTTL');
+    });
+
+    it('adds no MULTI when the source has no HFE', async () => {
       const src = sourceWithTtls(new Error("ERR unknown command 'HPTTL'"));
-      const { t, hp } = targetWithPipeline();
+      const t = createMockTarget();
 
       const result = await migrateKey(src, t, 'hash:1', 'hash');
 
       expect(result.ok).toBe(true);
-      expect(hp.call).not.toHaveBeenCalled();
-      expect(t.exists).not.toHaveBeenCalled();
+      expect(t.multi).not.toHaveBeenCalled();
+      expect(callIndex(t, 'HPEXPIRE')).toBe(-1);
     });
 
     it('probes an unsupported source once across keys sharing a context', async () => {
       const src = sourceWithTtls(new Error("ERR unknown command 'HPTTL'"));
-      const { t } = targetWithPipeline();
+      const t = createMockTarget();
       const hashFieldTtl = createHashFieldTtlContext();
 
       await migrateKey(src, t, 'hash:1', 'hash', { hashFieldTtl });
@@ -499,84 +511,113 @@ describe('type-handlers / migrateKey', () => {
       expect(hpttl).toHaveLength(1);
     });
 
-    it('fails the key and cleans up when the target lacks HFE', async () => {
+    it('fails the key, cleans up, and records it when the target lacks HFE', async () => {
       const src = sourceWithTtls([5000]);
-      const { t } = targetWithPipeline([[new Error("ERR unknown command 'HPEXPIRE'"), null]]);
+      const t = createMockTarget();
+      t.call.mockImplementation(unknownHpexpire);
+      const hashFieldTtl = createHashFieldTtlContext();
 
-      const result = await migrateKey(src, t, 'hash:1', 'hash');
+      const result = await migrateKey(src, t, 'hash:1', 'hash', { hashFieldTtl });
 
       expect(result.ok).toBe(false);
       expect(result.error).toContain('Valkey 9.0+');
       expect(t.del).toHaveBeenCalledWith(expect.stringMatching(/^__betterdb_mig_/));
-      expect(evalIndex(t)).toBe(-1);
+      expect(callIndex(t, 'EVAL')).toBe(-1);
+      expect(hashFieldTtl.keysNotCopied).toEqual(['hash:1']);
+      expect(hashFieldTtl.keysNotCopiedCount).toBe(1);
+    });
+
+    it('copies the hash without field TTLs on a forced migration to a target without HFE', async () => {
+      const src = sourceWithTtls([5000]);
+      const t = createMockTarget();
+      t.call.mockImplementation(unknownHpexpire);
+      const hashFieldTtl = createHashFieldTtlContext({ dropFieldTtls: true });
+
+      const result = await migrateKey(src, t, 'hash:1', 'hash', { hashFieldTtl });
+
+      expect(result.ok).toBe(true);
+      expect(callIndex(t, 'EVAL')).toBeGreaterThan(-1);
+      expect(hashFieldTtl.fieldTtlsDropped).toBe(1);
+      expect(hashFieldTtl.keysNotCopiedCount).toBe(0);
     });
 
     it('removes the partial hash on the direct-write path when the target lacks HFE', async () => {
       const src = sourceWithTtls([5000]);
-      const { t, hp } = targetWithPipeline([[new Error("ERR unknown command 'HPEXPIRE'"), null]]);
+      const t = createMockTarget();
+      t.call.mockImplementation(unknownHpexpire);
 
       const result = await migrateKey(src, t, 'user:{}:1', 'hash');
 
       expect(result.ok).toBe(false);
       expect(result.error).toContain('Valkey 9.0+');
-
       // The key is also deleted before the write, so require a delete of the real key
-      // after the failed HPEXPIRE pipeline: that one is the cleanup.
-      const failedAt = hp.exec.mock.invocationCallOrder[0];
+      // after the failed MULTI: that one is the cleanup.
+      const failedAt = t.multi.mock.results[0].value.exec.mock.invocationCallOrder[0];
       const cleanedUp = t.del.mock.calls.some(
-        (c: unknown[], i: number) =>
-          c[0] === 'user:{}:1' && t.del.mock.invocationCallOrder[i] > failedAt,
+        (c: unknown[], i: number) => c[0] === 'user:{}:1' && t.del.mock.invocationCallOrder[i] > failedAt,
       );
       expect(cleanedUp).toBe(true);
     });
 
-    it('skips the rename when every field expired mid-copy', async () => {
-      const src = sourceWithTtls([-2]);
-      const { t } = targetWithPipeline();
-      t.exists.mockResolvedValue(0);
-
-      const result = await migrateKey(src, t, 'hash:1', 'hash');
-
-      expect(result.ok).toBe(true);
-      expect(t.call).toHaveBeenCalledWith('HDEL', expect.stringMatching(/^__betterdb_mig_/), expect.any(Buffer));
-      expect(t.exists).toHaveBeenCalledTimes(1);
-      expect(evalIndex(t)).toBe(-1);
-      expect(t.rename).not.toHaveBeenCalled();
-    });
-
-    it('treats a 0 ms field TTL as expired and skips the rename when nothing is left', async () => {
-      const src = sourceWithTtls([0]);
-      const { t } = targetWithPipeline();
-      t.exists.mockResolvedValue(0);
-
-      const result = await migrateKey(src, t, 'hash:1', 'hash');
-
-      expect(result.ok).toBe(true);
-      expect(t.call).toHaveBeenCalledWith('HDEL', expect.stringMatching(/^__betterdb_mig_/), expect.any(Buffer));
-      expect(t.exists).toHaveBeenCalledTimes(1);
-      expect(evalIndex(t)).toBe(-1);
-      expect(t.rename).not.toHaveBeenCalled();
-    });
-
-    it('writes field TTLs to the real key on the direct-write path', async () => {
+    it('writes fields and TTLs together on the direct-write path', async () => {
       const src = sourceWithTtls([5000]);
-      const { t, hp } = targetWithPipeline();
+      const t = createMockTarget();
 
       const result = await migrateKey(src, t, 'user:{}:1', 'hash');
 
       expect(result.ok).toBe(true);
-      expect(hp.call).toHaveBeenCalledWith('HPEXPIRE', 'user:{}:1', '5000', 'FIELDS', '1', expect.any(Buffer));
+      expect(t.multi).toHaveBeenCalledTimes(1);
+      const queued = t.multi.mock.results[0].value.queue.map((q: { args: unknown[] }) => q.args[0]);
+      expect(queued).toEqual(['HSET', 'HPEXPIRE']);
+      expect(t.call).toHaveBeenCalledWith('HPEXPIRE', 'user:{}:1', '5000', 'FIELDS', '1', expect.any(Buffer));
+    });
+
+    it.each([[-2], [0]])('skips the key without a rename when every field expired (TTL %d)', async (ttl) => {
+      const src = sourceWithTtls([ttl]);
+      const t = createMockTarget();
+
+      const result = await migrateKey(src, t, 'hash:1', 'hash');
+
+      expect(result.ok).toBe(true);
+      expect(callIndex(t, 'HSET')).toBe(-1);
+      expect(callIndex(t, 'EVAL')).toBe(-1);
+      expect(t.rename).not.toHaveBeenCalled();
+    });
+
+    it('treats "no such key" on the rename as expired when fields had TTLs', async () => {
+      const src = sourceWithTtls([3]);
+      const t = createMockTarget();
+      t.call.mockImplementation((cmd: string) =>
+        cmd === 'EVAL' ? Promise.reject(new Error('ERR no such key')) : Promise.resolve('OK'),
+      );
+
+      const result = await migrateKey(src, t, 'hash:1', 'hash');
+
+      expect(result.ok).toBe(true);
+    });
+
+    it('still fails on "no such key" when no field had a TTL', async () => {
+      const src = sourceWithTtls([-1]);
+      const t = createMockTarget();
+      t.call.mockImplementation((cmd: string) =>
+        cmd === 'EVAL' ? Promise.reject(new Error('ERR no such key')) : Promise.resolve('OK'),
+      );
+
+      const result = await migrateKey(src, t, 'hash:1', 'hash');
+
+      expect(result.ok).toBe(false);
+      expect(result.error).toBe('ERR no such key');
     });
 
     it('copies without field TTLs when HPTTL is denied', async () => {
       const src = sourceWithTtls(new Error('NOPERM this user has no permissions to run hpttl'));
-      const { t, hp } = targetWithPipeline();
+      const t = createMockTarget();
       const hashFieldTtl = createHashFieldTtlContext();
 
       const result = await migrateKey(src, t, 'hash:1', 'hash', { hashFieldTtl });
 
       expect(result.ok).toBe(true);
-      expect(hp.call).not.toHaveBeenCalled();
+      expect(t.multi).not.toHaveBeenCalled();
       expect(hashFieldTtl.source).toBe('denied');
     });
 
@@ -585,7 +626,7 @@ describe('type-handlers / migrateKey', () => {
       src.hscanBuffer
         .mockResolvedValueOnce(['5', [Buffer.from('f1'), Buffer.from('v1')]])
         .mockResolvedValueOnce(['0', [Buffer.from('f2'), Buffer.from('v2')]]);
-      const { t } = targetWithPipeline();
+      const t = createMockTarget();
 
       const result = await migrateKey(src, t, 'hash:1', 'hash');
 

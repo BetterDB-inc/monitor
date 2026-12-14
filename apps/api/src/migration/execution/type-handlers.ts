@@ -3,10 +3,10 @@ import { randomBytes } from 'crypto';
 import { execPipeline } from './pipeline-results';
 import { readStreamMeta, writeStreamMeta, type StreamMeta } from './stream-metadata';
 import {
-  applyFieldTtls,
   createHashFieldTtlContext,
-  isExpiredFieldTtl,
+  noteKeyNotCopied,
   readFieldTtls,
+  writeHashPage,
   type HashFieldTtlContext,
 } from './hash-field-ttl';
 
@@ -97,7 +97,7 @@ export async function migrateKey(
     // TTL is handled atomically in each handler:
     // - String: SET PX
     // - Compound types: Lua RENAME+PEXPIRE via atomicRenameWithTtl
-    // - Hash: per-field TTLs are re-applied on the temp key before the RENAME (see hash-field-ttl.ts)
+    // - Hash: fields and their per-field TTLs are written together (MULTI) before the RENAME (see hash-field-ttl.ts)
     const result: MigratedKey = { key, type, ok: true };
     if (warning) result.warning = warning;
 
@@ -168,33 +168,40 @@ async function migrateHash(
 
     // Use HSCAN for all sizes so binary field names are preserved as Buffers
     let cursor = '0';
-    let removedFields = false;
+    let written = 0;
+    let hasFieldTtls = false;
     do {
-      const [next, fields] = await source.hscanBuffer(key, cursor, 'COUNT', SCAN_BATCH);
+      const [next, pairs] = await source.hscanBuffer(key, cursor, 'COUNT', SCAN_BATCH);
       cursor = String(next);
-      if (fields.length === 0) continue;
-      const args: (string | Buffer | number)[] = [writeKey];
+      if (pairs.length === 0) continue;
       const names: Buffer[] = [];
-      for (let i = 0; i < fields.length; i += 2) {
-        args.push(fields[i], fields[i + 1]);
-        names.push(fields[i]);
-      }
-      await target.call('HSET', ...args);
+      for (let i = 0; i < pairs.length; i += 2) names.push(pairs[i]);
       const ttls = await readFieldTtls(source, key, names, hfe);
-      if (ttls) {
-        if (ttls.some(isExpiredFieldTtl)) removedFields = true;
-        await applyFieldTtls(target, writeKey, names, ttls, hfe);
-      }
+      if (ttls?.some((t) => t > 0)) hasFieldTtls = true;
+      // Fields and their TTLs land together (one MULTI); expired fields are not written.
+      written += await writeHashPage(target, writeKey, pairs, ttls, hfe);
     } while (cursor !== '0');
-    // Fields that expired mid-copy were HDEL'd; if none are left the write key is gone.
-    if (removedFields && (await target.exists(writeKey)) === 0) return false;
+    // Every field expired mid-copy: nothing was written, so there is nothing to rename.
+    if (written === 0) return false;
     const pttl = await source.pttl(key);
     if (tmp) {
-      await atomicRenameWithTtl(target, tmp, key, pttl);
+      try {
+        await atomicRenameWithTtl(target, tmp, key, pttl);
+      } catch (err) {
+        // Fields with only a few ms left can all expire on the temp key before
+        // the RENAME, which then finds no key: the hash expired, it did not fail.
+        if (hasFieldTtls && /no such key/i.test(err instanceof Error ? err.message : String(err))) {
+          return false;
+        }
+        throw err;
+      }
     } else {
       await applyTtl(target, key, pttl);
     }
   } catch (err) {
+    if (err instanceof Error && err.message.startsWith('target does not support hash field expiry')) {
+      noteKeyNotCopied(hfe, key);
+    }
     // On the direct-write path the real key was already deleted and partially
     // written, so remove it too (same as migrateStream) instead of leaving a
     // partial hash with permanent fields behind a failed key.

@@ -1,5 +1,6 @@
 import type Valkey from 'iovalkey';
 import { validateSample } from '../validation/sample-validator';
+import { attachRecordingBatch } from './hfe-mock-clients';
 
 describe('validateSample / streams', () => {
   function client(groups: unknown[]): Valkey {
@@ -47,10 +48,6 @@ describe('validateSample / hash field TTLs', () => {
     for (let i = 0; i < fieldCount; i++) fields.push(Buffer.from(`f${i}`), Buffer.from(`v${i}`));
     const mock = {
       scan: jest.fn().mockResolvedValue(['0', ['h']]),
-      pipeline: jest.fn().mockReturnValue({
-        type: jest.fn().mockReturnThis(),
-        exec: jest.fn().mockResolvedValue([[null, 'hash']]),
-      }),
       type: jest.fn().mockResolvedValue('hash'),
       hlen: jest.fn().mockResolvedValue(fieldCount),
       hscanBuffer: jest.fn().mockResolvedValue(['0', fields]),
@@ -58,6 +55,8 @@ describe('validateSample / hash field TTLs', () => {
         .fn()
         .mockImplementation(() => (ttls instanceof Error ? Promise.reject(ttls) : Promise.resolve(ttls))),
     };
+    // TYPE and the HLEN-routed HPTTL both go through pipelines backed by the mocks above.
+    attachRecordingBatch(mock, 'pipeline');
     return mock as unknown as Valkey & { call: jest.Mock };
   }
 

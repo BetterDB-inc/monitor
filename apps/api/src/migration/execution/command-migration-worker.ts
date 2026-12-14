@@ -16,6 +16,11 @@ export interface CommandMigrationOptions {
   targetIsCluster: boolean;
   job: ExecutionJob;
   maxLogLines: number;
+  /**
+   * The run was forced past blocking issues. If the target then cannot store
+   * hash field TTLs, hashes are copied without them instead of being skipped.
+   */
+  forced?: boolean;
 }
 
 /**
@@ -26,7 +31,7 @@ export async function runCommandMigration(opts: CommandMigrationOptions): Promis
   const { sourceConfig, targetConfig, sourceIsCluster, targetIsCluster, job, maxLogLines } = opts;
   const sourceClients: Valkey[] = [];
   const targetClient = createTargetClient(targetConfig, 'BetterDB-Migration-Target', targetIsCluster);
-  const hashFieldTtl = createHashFieldTtlContext();
+  const hashFieldTtl = createHashFieldTtlContext({ dropFieldTtls: opts.forced === true });
 
   try {
     await targetClient.connect();
@@ -157,6 +162,20 @@ export async function runCommandMigration(opts: CommandMigrationOptions): Promis
     if (hashFieldTtl.source === 'denied') {
       job.notices.push(
         'Hash field TTLs were not copied: the source user may not run HPTTL (NOPERM). Allow +hpttl to preserve per-field expiry.',
+      );
+    }
+    if (hashFieldTtl.fieldTtlsDropped > 0) {
+      job.notices.push(
+        `Hash field TTLs were dropped on ${hashFieldTtl.fieldTtlsDropped.toLocaleString()} field(s): the target does not support ` +
+          'hash field expiry (needs Valkey 9.0+ or Redis 7.4+). The migration was forced, so those fields were copied without their TTLs and will not expire.',
+      );
+    }
+    if (hashFieldTtl.keysNotCopiedCount > 0) {
+      const more = hashFieldTtl.keysNotCopiedCount - hashFieldTtl.keysNotCopied.length;
+      job.notices.push(
+        `${hashFieldTtl.keysNotCopiedCount.toLocaleString()} hash(es) with field TTLs were not copied: the target does not support ` +
+          `hash field expiry (needs Valkey 9.0+ or Redis 7.4+). Keys: ${hashFieldTtl.keysNotCopied.join(', ')}` +
+          (more > 0 ? ` and ${more.toLocaleString()} more` : ''),
       );
     }
     log(job, maxLogLines,

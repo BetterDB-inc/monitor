@@ -1,4 +1,5 @@
 import type Valkey from 'iovalkey';
+import { callHfeForKey } from '../execution/hash-field-ttl';
 import type { SampleValidationResult, SampleKeyResult, SampleKeyStatus } from '@betterdb/shared';
 import { describeStreamGroups } from '../execution/stream-metadata';
 
@@ -281,7 +282,8 @@ async function compareHash(source: Valkey, target: Valkey, key: string): Promise
 async function fieldTtls(client: Valkey, key: string, names: Buffer[]): Promise<number[] | null> {
   if (names.length === 0) return null;
   try {
-    const raw = (await client.call('HPTTL', key, 'FIELDS', String(names.length), ...names)) as unknown[];
+    // Routed through HLEN: iovalkey has no slot info for HPTTL on a cluster client.
+    const raw = (await callHfeForKey(client, key, 'HPTTL', 'FIELDS', String(names.length), ...names)) as unknown[];
     return Array.isArray(raw) ? raw.map((v) => Number(v)) : null;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

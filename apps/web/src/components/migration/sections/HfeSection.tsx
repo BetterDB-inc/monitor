@@ -33,9 +33,9 @@ export function HfeSection({ job }: Props) {
             <p className="text-sm mt-1">
               Command mode copies per-field TTLs when the target supports HFE (Valkey 9.0+ or
               Redis 7.4+). A target without HFE is a blocking incompatibility: execution is
-              rejected unless it is explicitly forced with a reason, and even then command mode
-              fails the hashes whose field TTLs it cannot store instead of copying them without
-              those TTLs.
+              rejected unless it is explicitly forced with a reason. A forced command-mode run
+              copies those hashes without their field TTLs (the fields will not expire) and
+              reports how many field TTLs were dropped.
             </p>
           </div>
         </div>

@@ -1,32 +1,66 @@
 import type Valkey from 'iovalkey';
-import { execPipeline } from './pipeline-results';
 
 /**
  * Per-field TTLs (Hash Field Expiry, Valkey 9.0+ / Redis 7.4+) for command-mode
  * hash migration. TTLs are copied relative (HPTTL -> HPEXPIRE), like the
  * key-level PTTL -> PEXPIRE in type-handlers, so the copy does not depend on
  * the two servers' clocks agreeing.
+ *
+ * Cluster routing: iovalkey's command table has no HFE commands, so a cluster
+ * client cannot find their key and sends them to a random master (MOVED, plus a
+ * slot-cache refresh inside a pipeline). Every HFE command here therefore rides
+ * in a pipeline/MULTI with a command iovalkey does route (HLEN, HSET), which
+ * gives the batch its slot.
  */
 
 export type HfeSupport = 'unknown' | 'supported' | 'unsupported' | 'denied';
+
+/** Hashes listed in the job notice when the target cannot store field TTLs. */
+const MAX_LISTED_KEYS = 20;
 
 /** One per migration run: memoizes each side's HFE support so the probe runs once. */
 export interface HashFieldTtlContext {
   source: HfeSupport;
   target: Exclude<HfeSupport, 'denied'>;
+  /**
+   * When the target cannot store field TTLs: copy the hash without them (true,
+   * set for forced migrations) or fail the key (false).
+   */
+  dropFieldTtls: boolean;
   /** Fields whose TTL was re-applied on the target. */
   fieldsWithTtl: number;
+  /** Fields copied without their TTL because the target lacks HFE (dropFieldTtls). */
+  fieldTtlsDropped: number;
+  /** Hashes not copied because the target lacks HFE (first MAX_LISTED_KEYS). */
+  keysNotCopied: string[];
+  keysNotCopiedCount: number;
 }
 
-export function createHashFieldTtlContext(): HashFieldTtlContext {
-  return { source: 'unknown', target: 'unknown', fieldsWithTtl: 0 };
+export function createHashFieldTtlContext(
+  opts: { dropFieldTtls?: boolean } = {},
+): HashFieldTtlContext {
+  return {
+    source: 'unknown',
+    target: 'unknown',
+    dropFieldTtls: opts.dropFieldTtls ?? false,
+    fieldsWithTtl: 0,
+    fieldTtlsDropped: 0,
+    keysNotCopied: [],
+    keysNotCopiedCount: 0,
+  };
 }
 
 const UNKNOWN_COMMAND_RE = /unknown command|unknown subcommand/i;
 const NOPERM_RE = /NOPERM/i;
 
 function messageOf(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+  if (!(err instanceof Error)) return String(err);
+  // EXECABORT carries the queue-time errors (unknown command, NOPERM) separately.
+  const previous = (err as Error & { previousErrors?: unknown[] }).previousErrors;
+  if (Array.isArray(previous) && previous.length > 0) {
+    return [err.message, ...previous.map((e) => (e instanceof Error ? e.message : String(e)))].join('; ');
+  }
+  return err.message;
 }
 
 export function targetLacksHfeError(fieldCount: number): Error {
@@ -34,6 +68,23 @@ export function targetLacksHfeError(fieldCount: number): Error {
     `target does not support hash field expiry (needs Valkey 9.0+ or Redis 7.4+); ` +
       `${fieldCount} field TTL(s) would be lost`,
   );
+}
+
+/**
+ * Run one HFE command on `key`, slot-routed in cluster mode by pipelining it
+ * behind HLEN (which iovalkey knows the key of). Same round trip as a plain call.
+ */
+export async function callHfeForKey(
+  client: Valkey,
+  key: string,
+  command: string,
+  ...args: (string | Buffer)[]
+): Promise<unknown> {
+  const results = await client.pipeline().hlen(key).call(command, key, ...args).exec();
+  if (!results || results.length < 2) throw new Error(`${command} returned no result`);
+  const [err, reply] = results[1];
+  if (err) throw err;
+  return reply;
 }
 
 /**
@@ -49,9 +100,10 @@ export async function readFieldTtls(
 ): Promise<number[] | null> {
   if (fields.length === 0 || ctx.source === 'unsupported' || ctx.source === 'denied') return null;
   try {
-    const raw = (await source.call(
-      'HPTTL',
+    const raw = (await callHfeForKey(
+      source,
       key,
+      'HPTTL',
       'FIELDS',
       String(fields.length),
       ...fields,
@@ -80,50 +132,84 @@ export function isExpiredFieldTtl(ttl: number): boolean {
   return ttl === -2 || ttl === 0;
 }
 
+async function execMulti(target: Valkey, build: (m: ReturnType<Valkey['multi']>) => void): Promise<void> {
+  const multi = target.multi();
+  build(multi);
+  const results = await multi.exec();
+  if (!results) throw new Error('transaction returned no results');
+  for (const [err] of results) if (err) throw err;
+}
+
 /**
- * Re-apply one page's field TTLs on the write key. ttls[i] belongs to fields[i].
- * -1: no TTL. -2 or 0: field expired (or is about to) after it was read, so remove it.
- * Returns the number of fields given a TTL. Throws when the target cannot store field TTLs.
+ * Write one HSCAN page (field/value pairs) to `writeKey` together with its
+ * field TTLs, in one MULTI so the fields never exist on the target without
+ * their TTLs and the batch is slot-routed by HSET. ttls[i] belongs to the
+ * i-th field; null means field TTLs are unknown (source without HFE).
+ *
+ * -1: no TTL. -2 or 0: the field expired (or is about to) after it was read,
+ * so it is not written. Returns the number of fields written.
+ *
+ * When the target cannot store field TTLs: with ctx.dropFieldTtls the page is
+ * written without them (counted in fieldTtlsDropped); otherwise it throws.
  */
-export async function applyFieldTtls(
+export async function writeHashPage(
   target: Valkey,
   writeKey: string,
-  fields: Buffer[],
-  ttls: number[],
+  pairs: Buffer[],
+  ttls: number[] | null,
   ctx: HashFieldTtlContext,
 ): Promise<number> {
+  const hsetArgs: Buffer[] = [];
   const byTtl = new Map<number, Buffer[]>();
-  const expired: Buffer[] = [];
-  ttls.forEach((ttl, i) => {
+  for (let i = 0, f = 0; i < pairs.length; i += 2, f++) {
+    const ttl = ttls ? ttls[f] : -1;
+    if (isExpiredFieldTtl(ttl)) continue;
+    hsetArgs.push(pairs[i], pairs[i + 1]);
     if (ttl > 0) {
       const group = byTtl.get(ttl);
-      if (group) group.push(fields[i]);
-      else byTtl.set(ttl, [fields[i]]);
-    } else if (isExpiredFieldTtl(ttl)) {
-      expired.push(fields[i]);
+      if (group) group.push(pairs[i]);
+      else byTtl.set(ttl, [pairs[i]]);
     }
-  });
-
-  if (expired.length > 0) await target.call('HDEL', writeKey, ...expired);
+  }
+  if (hsetArgs.length === 0) return 0;
 
   const withTtl = [...byTtl.values()].reduce((n, g) => n + g.length, 0);
-  if (withTtl === 0) return 0;
-  if (ctx.target === 'unsupported') throw targetLacksHfeError(withTtl);
+  // A single HSET is atomic on its own and iovalkey routes it.
+  const hsetOnly = async () => {
+    await target.call('HSET', writeKey, ...hsetArgs);
+  };
 
-  const pipeline = target.pipeline();
-  for (const [ttl, group] of byTtl) {
-    pipeline.call('HPEXPIRE', writeKey, String(ttl), 'FIELDS', String(group.length), ...group);
+  if (withTtl === 0) {
+    await hsetOnly();
+    return hsetArgs.length / 2;
   }
-  try {
-    await execPipeline(pipeline);
-  } catch (err) {
-    if (UNKNOWN_COMMAND_RE.test(messageOf(err))) {
+
+  if (ctx.target !== 'unsupported') {
+    try {
+      await execMulti(target, (m) => {
+        m.call('HSET', writeKey, ...hsetArgs);
+        for (const [ttl, group] of byTtl) {
+          m.call('HPEXPIRE', writeKey, String(ttl), 'FIELDS', String(group.length), ...group);
+        }
+      });
+      ctx.target = 'supported';
+      ctx.fieldsWithTtl += withTtl;
+      return hsetArgs.length / 2;
+    } catch (err) {
+      if (!UNKNOWN_COMMAND_RE.test(messageOf(err))) throw err;
+      // An unknown command aborts the whole MULTI, so nothing of this page was written.
       ctx.target = 'unsupported';
-      throw targetLacksHfeError(withTtl);
     }
-    throw err;
   }
-  ctx.target = 'supported';
-  ctx.fieldsWithTtl += withTtl;
-  return withTtl;
+
+  if (!ctx.dropFieldTtls) throw targetLacksHfeError(withTtl);
+  await hsetOnly();
+  ctx.fieldTtlsDropped += withTtl;
+  return hsetArgs.length / 2;
+}
+
+/** Record a hash that was not copied because the target lacks HFE. */
+export function noteKeyNotCopied(ctx: HashFieldTtlContext, key: string): void {
+  ctx.keysNotCopiedCount++;
+  if (ctx.keysNotCopied.length < MAX_LISTED_KEYS) ctx.keysNotCopied.push(key);
 }

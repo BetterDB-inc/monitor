@@ -84,6 +84,8 @@ export async function detectHfe(
     return result;
   }
 
+  // `client` is a standalone per-node client (one per cluster master, see
+  // migration.service), so HEXPIRETIME needs no slot routing here.
   // Pipeline HEXPIRETIME — wrap in try/catch for servers without HFE (Valkey < 9.0, Redis < 7.4)
   try {
     let hfePositiveKeys = 0;

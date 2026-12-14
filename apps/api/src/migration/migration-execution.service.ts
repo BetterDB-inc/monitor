@@ -181,7 +181,7 @@ export class MigrationExecutionService {
         this.logger.error(`Execution ${id} failed: ${err.message}`);
       });
     } else {
-      this.runCommandMode(job, sourceConfig, targetConfig, clusterEnabled, targetIsCluster).catch(err => {
+      this.runCommandMode(job, sourceConfig, targetConfig, clusterEnabled, targetIsCluster, req.force === true).catch(err => {
         this.logger.error(`Execution ${id} failed: ${err.message}`);
       });
     }
@@ -428,10 +428,12 @@ export class MigrationExecutionService {
     targetConfig: Parameters<typeof runCommandMigration>[0]['targetConfig'],
     sourceIsCluster: boolean,
     targetIsCluster: boolean,
+    forced: boolean,
   ): Promise<void> {
     job.status = 'running';
     try {
       await runCommandMigration({
+        forced,
         sourceConfig,
         targetConfig,
         sourceIsCluster,
