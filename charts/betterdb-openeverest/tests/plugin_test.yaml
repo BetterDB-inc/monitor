@@ -78,6 +78,33 @@ tests:
       - equal:
           path: stringData.token
           value: tok
+      - notExists:
+          path: stringData.dashboardUrl
+
+  - it: renders the dashboard URL into the settings Secret when set
+    template: templates/secret.yaml
+    set:
+      betterdb.url: ws://betterdb-monitor.betterdb.svc:3001/api/agent/ws
+      betterdb.token: tok
+      betterdb.dashboardUrl: http://localhost:13001
+    asserts:
+      - hasDocuments:
+          count: 1
+      - equal:
+          path: stringData.dashboardUrl
+          value: http://localhost:13001
+      - equal:
+          path: stringData.url
+          value: ws://betterdb-monitor.betterdb.svc:3001/api/agent/ws
+
+  - it: renders nothing for the dashboard URL when an existing Secret is used
+    template: templates/secret.yaml
+    set:
+      betterdb.existingSecret: mine
+      betterdb.dashboardUrl: http://localhost:13001
+    asserts:
+      - hasDocuments:
+          count: 0
 
   - it: renders nothing when an existing Secret is used, even with inline values
     template: templates/secret.yaml

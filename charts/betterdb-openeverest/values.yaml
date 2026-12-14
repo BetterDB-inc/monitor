@@ -66,8 +66,16 @@ betterdb:
   url: ""
   # Agent token from BetterDB (Connections -> Via Agent).
   token: ""
-  # Name of an existing Secret with keys `url` and `token` instead of the two
-  # values above. The backend only reads it (get/list/watch).
+  # Web URL of that BetterDB for people, where "Open in BetterDB" leads, e.g.
+  # https://monitor.example.com. Set it when the agents reach BetterDB at an
+  # address a browser cannot open (an in-cluster Service like the ws:// one
+  # above, a private ingress). Empty derives it from `url` (ws -> http,
+  # wss -> https, same host). Only http(s) URLs are used; anything else is
+  # ignored and logged.
+  dashboardUrl: ""
+  # Name of an existing Secret with keys `url` and `token` (and optionally
+  # `dashboardUrl`) instead of the values above. The backend only reads it
+  # (get/list/watch).
   existingSecret: ""
   # The chart generates a random key (kept across upgrades and uninstall) that
   # tags redacted secrets so changes still show. With helm template or a GitOps
