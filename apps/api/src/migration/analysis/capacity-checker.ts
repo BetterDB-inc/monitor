@@ -339,14 +339,17 @@ interface MasterFinding {
  * every master, which frees the dataset in every db but never the baseline.
  * 0 when the master holds no keys.
  */
-function flushableBytes(master: MasterMemory): number {
-  return master.keys > 0 ? master.datasetMemory : 0;
+function flushableBytes(master: MasterMemory, db0Only = false): number {
+  if (master.keys <= 0) return 0;
+  // Emptying db0 alone frees db0's share of the dataset, by key count.
+  return db0Only ? master.datasetMemory * Math.min(1, master.db0Keys / master.keys) : master.datasetMemory;
 }
 
 function assessMaster(
   sourceBytes: number,
   master: MasterMemory,
   sourceExpiringKeys: number | null,
+  flushDb0Only = false,
 ): MasterFinding | null {
   if (master.maxmemory <= 0) return null;
   const need = sourceBytes * master.slotShare;
@@ -354,7 +357,7 @@ function assessMaster(
   const free = Math.max(0, master.maxmemory - master.usedMemory);
   const roomAfterFlush = Math.max(
     0,
-    master.maxmemory - Math.max(0, master.usedMemory - flushableBytes(master)),
+    master.maxmemory - Math.max(0, master.usedMemory - flushableBytes(master, flushDb0Only)),
   );
   const volatile = master.policy.startsWith('volatile-');
   const volatileNoSourceTtl = volatile && sourceExpiringKeys === 0;
@@ -423,6 +426,11 @@ export interface CapacityCheckOptions {
   roughSourceSize?: boolean;
   /** Target dbs other than db0 with keys; named when the fix is to empty the target. */
   otherDbs?: { db: number; keys: number }[];
+  /**
+   * Count only db0's data as freed by emptying the target. Command mode leaves
+   * the other dbs in place, so their data still takes room after a FLUSHDB.
+   */
+  flushDb0Only?: boolean;
 }
 
 /** `db3 (1,204 keys), db5 (2 keys)` */
@@ -467,11 +475,17 @@ function evaluateCapacity(
 ): Incompatibility[] {
   if (sourceBytes <= 0) return [];
   const findings = target.masters
-    .map((m) => assessMaster(sourceBytes, m, sourceExpiringKeys))
+    .map((m) => assessMaster(sourceBytes, m, sourceExpiringKeys, options.flushDb0Only === true))
     .filter((f): f is MasterFinding => f !== null);
   if (findings.length === 0) return [];
 
-  const worst = worstFinding(findings);
+  let worst = worstFinding(findings);
+  // An unknown policy only caps its own master at a warning. If another master
+  // with a known non-evicting policy also overflows, that one still blocks.
+  if (worst.kind === 'oom' && worst.master.policy === 'unknown' && !options.roughSourceSize) {
+    const known = findings.filter((f) => f.kind === 'oom' && f.master.policy !== 'unknown');
+    if (known.length > 0) worst = worstFinding(known);
+  }
   const clustered = target.masters.length > 1;
   const fit = describeFit(worst, sourceBytes, clustered);
   const spread =
@@ -480,6 +494,12 @@ function evaluateCapacity(
       : '';
   const policy = worst.master.policy;
   const afterFlush = formatBytes(worst.roomAfterFlush);
+  const others = options.otherDbs ?? [];
+  const db0Only = options.flushDb0Only === true && others.length > 0;
+  const emptied = db0Only ? "emptying the target's db0" : 'emptying it';
+  const keptNote = db0Only
+    ? ` Command mode only needs db0 emptied (FLUSHDB), so the data in ${formatDbList(others)} stays and is not counted as freed.`
+    : '';
 
   if (worst.kind === 'oom') {
     if (options.roughSourceSize || worst.master.policy === 'unknown') {
@@ -491,7 +511,7 @@ function evaluateCapacity(
           severity: 'warning',
           category: 'capacity',
           title: 'Target may not have enough memory',
-          detail: `${fit} (policy '${policy}'); about ${afterFlush} would be available after emptying it.${volatileNote(worst)}${roughNote}${unknownPolicyNote(worst)}${spread}`,
+          detail: `${fit} (policy '${policy}'); about ${afterFlush} would be available after ${emptied}.${keptNote}${volatileNote(worst)}${roughNote}${unknownPolicyNote(worst)}${spread}`,
         },
       ];
     }
@@ -500,23 +520,26 @@ function evaluateCapacity(
         severity: 'blocking',
         category: 'capacity',
         title: 'Target does not have enough memory',
-        detail: `${fit} (policy '${policy}'). Even after emptying the target, only about ${afterFlush} would be available, so writes will fail with OOM part-way through the migration.${volatileNote(worst)} Raise maxmemory or add shards first.${spread}`,
+        detail: `${fit} (policy '${policy}'). Even after ${emptied}, only about ${afterFlush} would be available, so writes will fail with OOM part-way through the migration.${keptNote}${volatileNote(worst)} Raise maxmemory or add shards first.${spread}`,
       },
     ];
   }
 
   if (worst.kind === 'flush') {
-    const others = options.otherDbs ?? [];
-    const flushNote =
-      others.length > 0
-        ? ` Emptying with emptyDbBeforeSync runs FLUSHALL, which also deletes the target's keys in ${formatDbList(others)}; command mode does not need those dbs emptied.`
+    const how = options.flushDb0Only
+      ? 'Run FLUSHDB on the target\'s db0 before migrating'
+      : 'Use a RedisShake mode with emptyDbBeforeSync or run FLUSHALL on the target before migrating';
+    const flushNote = db0Only
+      ? keptNote
+      : others.length > 0
+        ? ` Emptying with emptyDbBeforeSync or FLUSHALL also deletes the target's keys in ${formatDbList(others)}.`
         : '';
     return [
       {
         severity: 'warning',
         category: 'capacity',
         title: 'Target only has room if it is emptied first',
-        detail: `${fit} (policy '${policy}'). The source does not fit next to the data already on the target, but about ${afterFlush} would be available after emptying it, which is enough. Use a RedisShake mode with emptyDbBeforeSync or run FLUSHALL on the target before migrating; otherwise writes fail with OOM part-way through.${volatileNote(worst)}${flushNote}${unknownPolicyNote(worst)}${spread}`,
+        detail: `${fit} (policy '${policy}'). The source does not fit next to the data already on the target, but about ${afterFlush} would be available after ${emptied}, which is enough. ${how}; otherwise writes fail with OOM part-way through.${volatileNote(worst)}${flushNote}${unknownPolicyNote(worst)}${spread}`,
       },
     ];
   }
@@ -527,7 +550,7 @@ function evaluateCapacity(
         severity: 'warning',
         category: 'capacity',
         title: 'Target memory may not hold the source',
-        detail: `${fit} (policy '${policy}'). Even after emptying the target only about ${afterFlush} would be available, and the source estimate is within 10% of that, too close to call from a sampled estimate. Writes may fail with OOM part-way through; raise maxmemory or add shards before migrating.${volatileNote(worst)}${unknownPolicyNote(worst)}${spread}`,
+        detail: `${fit} (policy '${policy}'). Even after ${emptied} only about ${afterFlush} would be available, and the source estimate is within 10% of that, too close to call from a sampled estimate. Writes may fail with OOM part-way through; raise maxmemory or add shards before migrating.${keptNote}${volatileNote(worst)}${unknownPolicyNote(worst)}${spread}`,
       },
     ];
   }
@@ -573,6 +596,12 @@ export const REDISSHAKE_SCOPE: CapacityScope = {
   modes: ['redis_shake', 'redis_shake_sync'],
   label: 'RedisShake modes',
   note: 'This applies to the RedisShake modes, which copy every db; the source has keys outside db0, so the source size here covers every db.',
+};
+
+/** RedisShake scope when only the target has keys outside db0 (same source size). */
+const REDISSHAKE_FLUSHALL_SCOPE: CapacityScope = {
+  ...REDISSHAKE_SCOPE,
+  note: 'This applies to the RedisShake modes, whose emptyDbBeforeSync runs FLUSHALL and frees every db on the target.',
 };
 
 /** Tag issues with the execution modes they apply to, so the safety gate only enforces them there. */
@@ -705,26 +734,47 @@ export async function probeTargetCapacity(input: CapacityProbeInput): Promise<In
   try {
     await client.connect();
     const target = await readTargetMemory(client);
-    const db0Capacity = checkTargetCapacity(
+    // Command mode empties db0 only, so data in the target's other dbs still
+    // takes room; the RedisShake modes' emptyDbBeforeSync runs FLUSHALL.
+    const commandCapacity = checkTargetCapacity(
       input.sourceBytes,
       target,
       input.sourceExpiringKeys ?? null,
-      { roughSourceSize: input.roughSourceSize === true, otherDbs: target.otherDbs },
+      { roughSourceSize: input.roughSourceSize === true, otherDbs: target.otherDbs, flushDb0Only: true },
     );
-    const capacity = input.allDbsSource
-      ? [
-          ...scopeIssues(db0Capacity, COMMAND_SCOPE),
-          ...scopeIssues(
-            checkTargetCapacity(
-              input.allDbsSource.bytes,
-              target,
-              input.allDbsSource.expiringKeys,
-              { roughSourceSize: input.allDbsSource.rough, otherDbs: target.otherDbs },
-            ),
-            REDISSHAKE_SCOPE,
+    let capacity: Incompatibility[];
+    if (input.allDbsSource) {
+      capacity = [
+        ...scopeIssues(commandCapacity, COMMAND_SCOPE),
+        ...scopeIssues(
+          checkTargetCapacity(
+            input.allDbsSource.bytes,
+            target,
+            input.allDbsSource.expiringKeys,
+            { roughSourceSize: input.allDbsSource.rough, otherDbs: target.otherDbs },
           ),
-        ]
-      : db0Capacity;
+          REDISSHAKE_SCOPE,
+        ),
+      ];
+    } else if (target.otherDbs.length > 0) {
+      const shakeCapacity = checkTargetCapacity(
+        input.sourceBytes,
+        target,
+        input.sourceExpiringKeys ?? null,
+        { roughSourceSize: input.roughSourceSize === true, otherDbs: target.otherDbs },
+      );
+      const same = (a: Incompatibility[], b: Incompatibility[]) =>
+        a.length === b.length && a.every((x, i) => x.severity === b[i].severity && x.title === b[i].title);
+      // Report once when emptying db0 alone or every db leads to the same verdict.
+      capacity = same(commandCapacity, shakeCapacity)
+        ? shakeCapacity
+        : [
+            ...scopeIssues(commandCapacity, COMMAND_SCOPE),
+            ...scopeIssues(shakeCapacity, REDISSHAKE_FLUSHALL_SCOPE),
+          ];
+    } else {
+      capacity = commandCapacity;
+    }
     let overlap: Incompatibility[];
     try {
       const sampled =

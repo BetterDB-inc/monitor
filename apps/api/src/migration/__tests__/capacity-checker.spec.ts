@@ -270,6 +270,50 @@ describe('capacity-checker / unknown policy, FLUSHALL dbs and slot caveat', () =
   });
 });
 
+describe('capacity-checker / command mode empties db0 only, unknown policy on one master', () => {
+  // 10 GiB target: 2 GiB in db0, 6 GiB in db1, 1 GiB baseline (keys split 25/75).
+  const mixed = () =>
+    master({ usedMemory: 9 * GiB, datasetMemory: 8 * GiB, keys: 400, db0Keys: 100 });
+  const otherDbs = [{ db: 1, keys: 300 }];
+  it('counts only db0 as freed for command mode, so a 5 GB source blocks', () => {
+    const [issue] = checkTargetCapacity(5 * GiB, target(mixed()), null, { otherDbs, flushDb0Only: true });
+    expect(issue.severity).toBe('blocking');
+    expect(issue.detail).toContain("emptying the target's db0");
+    expect(issue.detail).toContain('db1 (300 keys)');
+  });
+  it('still counts every db as freed when FLUSHALL is the way to empty it', () => {
+    const [issue] = checkTargetCapacity(5 * GiB, target(mixed()), null, { otherDbs });
+    expect(issue.title).toBe('Target only has room if it is emptied first');
+  });
+  it('tells command mode to FLUSHDB db0 when that alone is enough', () => {
+    const [issue] = checkTargetCapacity(2 * GiB, target(mixed()), null, { otherDbs, flushDb0Only: true });
+    expect(issue.title).toBe('Target only has room if it is emptied first');
+    expect(issue.detail).toContain('FLUSHDB');
+    expect(issue.detail).not.toContain('emptyDbBeforeSync');
+  });
+  it('blocks on a known noeviction master even when an unknown-policy master overflows more', () => {
+    const [issue] = checkTargetCapacity(
+      10 * GiB,
+      target(
+        shard('10.0.0.1:6379', { policy: 'unknown', usedMemory: 2 * GiB }),
+        shard('10.0.0.2:6379', { policy: 'noeviction', usedMemory: 0 }),
+      ),
+    );
+    expect(issue.severity).toBe('blocking');
+    expect(issue.detail).toContain('10.0.0.2:6379');
+  });
+  it('stays a warning when the only overflowing master has an unknown policy', () => {
+    const [issue] = checkTargetCapacity(
+      10 * GiB,
+      target(
+        shard('10.0.0.1:6379', { policy: 'unknown', usedMemory: 2 * GiB }),
+        shard('10.0.0.2:6379', { policy: 'noeviction', maxmemory: 100 * GiB }),
+      ),
+    );
+    expect(issue.severity).toBe('warning');
+  });
+});
+
 describe('capacity-checker / checkTargetCapacity (cluster)', () => {
   it('still checks a capped master when another master has no limit', () => {
     const issues = checkTargetCapacity(
@@ -775,6 +819,21 @@ describe('capacity-checker / probeTargetCapacity', () => {
     ]);
   });
 
+  it('scopes capacity by mode when only emptying db0 is too little for command mode', async () => {
+    probeClient({
+      maxmemory: 10 * GiB, used: 9 * GiB, dataset: 8 * GiB, policy: 'noeviction', keys: 100,
+      extraKeyspace: 'db1:keys=300,expires=0,avg_ttl=0\r\n',
+    });
+    const issues = await probeTargetCapacity({ ...probeBase, sourceBytes: 5 * GiB, sourceDbs: [0] });
+    expect(issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({ severity: 'blocking', modes: ['command'] }),
+      expect.objectContaining({
+        severity: 'warning',
+        modes: ['redis_shake', 'redis_shake_sync'],
+        title: 'Target only has room if it is emptied first (RedisShake modes)',
+      }),
+    ]));
+  });
   it('keeps the outside-db0 warning when the db0 overlap check fails', async () => {
     const client = probeClient({
       maxmemory: 10 * GiB, used: GiB, policy: 'noeviction', keys: 5,

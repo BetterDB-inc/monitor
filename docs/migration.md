@@ -192,7 +192,8 @@ masters in the same cluster are still checked.
 - **Overriding a blocker:** when the selected mode has blocking issues, the confirm dialog lists them and asks for a reason; starting sends `force` and `forceReason`, which the server records. Without blockers for that mode nothing changes.
 - **Non-default source db:** if the source connection selects a db other than db0 (standalone), analysis samples that db while command mode copies db0, so the capacity and key-overlap checks are skipped with an info item.
 - **Cluster estimates:** each master's share assumes keys are spread evenly across its hash slots; hash tags can put more data on one shard. If the slot map can't be matched to the masters, an equal split is assumed and the finding says so. Masters that can't be read are listed, and capacity is checked on the rest.
-- **Unknown eviction policy:** a target that doesn't report `maxmemory_policy` (some proxies and managed services) is never blocked on capacity; findings are warnings.
+- **Unknown eviction policy:** a master that doesn't report `maxmemory_policy` (some proxies and managed services) is never blocked on capacity by itself; its findings are warnings. Another master with a known non-evicting policy that overflows still blocks.
+- **Command mode empties db0 only:** command mode only needs db0 emptied (`FLUSHDB`), so data in the target's other dbs is not counted as freed for it. When that changes the verdict, capacity is reported separately for command mode and the RedisShake modes (whose `emptyDbBeforeSync` runs `FLUSHALL`).
 - **Sampled overlap:** up to 200 db0 source keys are checked. That reliably detects an overlap rate above about 1.5%; lower rates can still exist, and RedisShake stops at the first `BUSYKEY`.
 
 A master that cannot evict is also judged against the room it would have after
