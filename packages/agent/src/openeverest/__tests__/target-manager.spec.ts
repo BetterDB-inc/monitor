@@ -382,7 +382,18 @@ describe('TargetManager settings', () => {
     await flush();
 
     expect(manager.settings().dashboardUrl).toBe('http://betterdb-monitor.betterdb.svc:3001/');
+    expect(manager.settings().dashboardUrlSource).toBe('derived');
     expect(manager.status(ORDERS).dashboardUrl).toBe('http://betterdb-monitor.betterdb.svc:3001/');
+    await manager.stop();
+  });
+
+  it('reports no dashboard URL source while BetterDB is not configured', async () => {
+    const { manager } = build(new FakeKube());
+
+    await manager.start();
+    await flush();
+
+    expect(manager.settings()).toMatchObject({ dashboardUrl: null, dashboardUrlSource: 'none' });
     await manager.stop();
   });
 
@@ -394,6 +405,7 @@ describe('TargetManager settings', () => {
     await flush();
 
     expect(manager.settings().dashboardUrl).toBe('http://localhost:13001/');
+    expect(manager.settings().dashboardUrlSource).toBe('configured');
     expect(manager.status(ORDERS).dashboardUrl).toBe('http://localhost:13001/');
     await manager.stop();
   });
@@ -414,6 +426,7 @@ describe('TargetManager settings', () => {
       await flush();
 
       expect(manager.settings().dashboardUrl).toBe('http://betterdb-monitor.betterdb.svc:3001/');
+      expect(manager.settings().dashboardUrlSource).toBe('rejected');
       expect(manager.status(ORDERS).dashboardUrl).toBe('http://betterdb-monitor.betterdb.svc:3001/');
       expect(logs.some((line) => line.includes('dashboardUrl') && line.includes('ignored'))).toBe(true);
       expect(logs.some((line) => line.includes(dashboardUrl))).toBe(false);

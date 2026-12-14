@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Alert, Stack, Typography } from '@mui/material';
 import type { SettingsPanelProps } from '@openeverest/plugin-sdk';
 import { api, SettingsView } from '../api';
+import { dashboardUrlSourceLabel } from '../dashboard-url-source';
 import { PluginRoot } from './plugin-root';
 
 // Read-only by design: the URL and token come from the Helm release (values
@@ -12,6 +13,17 @@ export const SettingsPanel = (_props: SettingsPanelProps) => (
     <SettingsPanelBody />
   </PluginRoot>
 );
+
+const DashboardUrlSource = ({ source }: { source: SettingsView['dashboardUrlSource'] }) => {
+  const label = dashboardUrlSourceLabel(source);
+  if (!label) return null;
+  return (
+    <Typography component="span" variant="body2" color={source === 'rejected' ? 'warning.main' : 'text.secondary'}>
+      {' '}
+      ({label})
+    </Typography>
+  );
+};
 
 const SettingsPanelBody = () => {
   const [current, setCurrent] = useState<SettingsView | null>(null);
@@ -39,6 +51,7 @@ const SettingsPanelBody = () => {
           <Typography variant="body2">Agent token: {current.tokenSet ? 'stored' : 'not set'}</Typography>
           <Typography variant="body2">
             Dashboard URL: <code>{current.dashboardUrl || 'not set'}</code>
+            <DashboardUrlSource source={current.dashboardUrlSource} />
           </Typography>
           <Alert severity="info">
             These settings are managed by the Helm release. Change them with the chart values{' '}

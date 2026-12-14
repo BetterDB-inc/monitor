@@ -177,6 +177,7 @@ export class TargetManager implements PluginBackend {
       url: current?.url ?? '',
       tokenSet: Boolean(current?.token),
       dashboardUrl: current ? current.dashboardUrl ?? dashboardUrlFor(current.url) : null,
+      dashboardUrlSource: dashboardUrlSource(current),
       source,
     };
   }
@@ -213,15 +214,11 @@ export class TargetManager implements PluginBackend {
     const fallback = this.options.config.fallbackSettings;
     const url = decodeSecretValue(secret, 'url')?.trim() || fallback?.url || '';
     const token = decodeSecretValue(secret, 'token')?.trim() || fallback?.token || '';
-    const dashboardUrl = this.validDashboardUrl(decodeSecretValue(secret, 'dashboardUrl')?.trim());
-    this.applySettings(url && token ? { url, token, dashboardUrl } : null, true);
-  }
-
-  private validDashboardUrl(raw: string | undefined): string | undefined {
-    if (!raw) return undefined;
-    const url = httpUrl(raw);
-    if (!url) this.options.log('BetterDB settings: dashboardUrl is not an http(s) URL without credentials, ignored');
-    return url;
+    const raw = decodeSecretValue(secret, 'dashboardUrl')?.trim();
+    const dashboardUrl = raw ? httpUrl(raw) : undefined;
+    if (raw && !dashboardUrl) this.options.log('BetterDB settings: dashboardUrl is not an http(s) URL without credentials, ignored');
+    const dashboard = raw ? { dashboardUrl, dashboardUrlRejected: !dashboardUrl } : {};
+    this.applySettings(url && token ? { url, token, ...dashboard } : null, true);
   }
 
   private applySettings(settings: CloudSettings | null, fromSecret: boolean): void {
@@ -356,6 +353,12 @@ export function dashboardUrlFor(agentUrl: string): string | null {
   } catch {
     return null;
   }
+}
+
+function dashboardUrlSource(settings: CloudSettings | null): SettingsView['dashboardUrlSource'] {
+  if (!settings) return 'none';
+  if (settings.dashboardUrl) return 'configured';
+  return settings.dashboardUrlRejected ? 'rejected' : 'derived';
 }
 
 function httpUrl(raw: string): string | undefined {
