@@ -880,6 +880,8 @@ describe('AnomalyService: reading cluster-wide episodes', () => {
       expect(summary.activeEvents).toBe(1);
       expect(summary.totalGroups).toBe(1);
       expect(summary.byPattern[AnomalyPattern.TRAFFIC_BURST]).toBe(1);
+      const listed = await service.getRecentCorrelatedGroups(now - 60_000, undefined, undefined, 100, 'c1');
+      expect(listed.map((g) => g.correlationId)).toEqual(['newer-group']);
     });
   });
 

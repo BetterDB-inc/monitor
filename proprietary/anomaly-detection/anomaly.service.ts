@@ -14512,6 +14512,7 @@ export class AnomalyService
       if (connectionId)
         groups = groups.filter((g) => g.anomalies.some((a) => a.connectionId === connectionId));
       if (pattern) groups = groups.filter((g) => g.pattern === pattern);
+      if (startTime) groups = groups.filter((g) => g.timestamp >= startTime);
       if (endTime) groups = groups.filter((g) => g.timestamp <= endTime);
       return groups.sort((a, b) => b.timestamp - a.timestamp).slice(0, boundedLimit);
     }
