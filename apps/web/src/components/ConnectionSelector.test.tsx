@@ -55,6 +55,21 @@ vi.mock('./ui/dialog', () => ({
   DialogTitle: ({ children }: { children: React.ReactNode }) => <h2>{children}</h2>,
 }));
 
+const authState = vi.hoisted(() => ({ mode: 'disabled' as string }));
+
+vi.mock('../contexts/AuthContext', () => ({
+  useAuth: () => ({ mode: authState.mode, user: { role: 'admin' } }),
+}));
+
+vi.mock('../api/agent-tokens', () => ({
+  agentTokensApi: {
+    list: vi.fn().mockResolvedValue([]),
+    getConnections: vi.fn().mockResolvedValue([]),
+    generate: vi.fn(),
+    revoke: vi.fn(),
+  },
+}));
+
 vi.mock('../hooks/useDiscoveredInstances', () => ({
   useDiscoveredInstances: () => ({
     instances: [],
@@ -65,6 +80,8 @@ vi.mock('../hooks/useDiscoveredInstances', () => ({
 
 import { ConnectionSelector } from './ConnectionSelector';
 import { fetchApi } from '../api/client';
+import { agentTokensApi } from '../api/agent-tokens';
+import type { AgentConnectionInfo } from '@betterdb/shared';
 
 describe('ConnectionSelector - Cancel button resets form state', () => {
   beforeEach(() => {
@@ -327,3 +344,252 @@ describe('ConnectionSelector - connection URL paste into Host', () => {
     expect(hostInput).toHaveValue('host.example.com');
   });
 });
+
+describe('ConnectionSelector - Connect OpenEverest', () => {
+  const originalLocation = window.location;
+  const issued = {
+    token: 'oe-secret-token-123',
+    id: 'tok-oe',
+    name: 'openeverest-prod',
+    type: 'agent' as const,
+    expiresAt: Date.now() + 86_400_000,
+  };
+
+  function stubLocation(href: string) {
+    const u = new URL(href);
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: {
+        href: u.href,
+        origin: u.origin,
+        protocol: u.protocol,
+        host: u.host,
+        hostname: u.hostname,
+        port: u.port,
+        pathname: u.pathname,
+        search: '',
+        hash: '',
+      },
+    });
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    authState.mode = 'disabled';
+    vi.mocked(agentTokensApi.list).mockResolvedValue([]);
+    vi.mocked(agentTokensApi.getConnections).mockResolvedValue([]);
+    vi.mocked(agentTokensApi.generate).mockResolvedValue(issued);
+  });
+
+  afterEach(() => {
+    Object.defineProperty(window, 'location', { configurable: true, value: originalLocation });
+  });
+
+  function openOpenEverest(props: { isCloudMode?: boolean } = {}) {
+    render(<ConnectionSelector {...props} />);
+    fireEvent.click(screen.getByText('+ Add your first connection'));
+    fireEvent.click(screen.getByRole('button', { name: 'Via Agent' }));
+    fireEvent.click(screen.getByRole('button', { name: 'OpenEverest' }));
+  }
+
+  async function issueToken() {
+    fireEvent.change(screen.getByPlaceholderText('Token name (e.g., production-vpc)'), {
+      target: { value: 'openeverest-prod' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Generate' }));
+    await screen.findByTestId('openeverest-install-command');
+  }
+
+  function installCommand() {
+    return screen.getByTestId('openeverest-install-command').textContent ?? '';
+  }
+
+  it('keeps the Docker / CLI view as the default', async () => {
+    stubLocation('https://acme.app.betterdb.com/connections');
+    render(<ConnectionSelector isCloudMode />);
+    fireEvent.click(screen.getByText('+ Add your first connection'));
+    fireEvent.click(screen.getByRole('button', { name: 'Via Agent' }));
+
+    expect(screen.getByRole('button', { name: 'Docker / CLI' })).toBeInTheDocument();
+    fireEvent.change(screen.getByPlaceholderText('Token name (e.g., production-vpc)'), {
+      target: { value: 'vpc' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Generate' }));
+
+    expect(await screen.findByText('Run the agent with Docker:')).toBeInTheDocument();
+    expect(screen.queryByTestId('openeverest-install-command')).toBeNull();
+  });
+
+  it('explains that the token name keys the connections', () => {
+    stubLocation('https://acme.app.betterdb.com/connections');
+    openOpenEverest({ isCloudMode: true });
+
+    expect(screen.getByText(/same name keeps/i)).toBeInTheDocument();
+  });
+
+  it('builds the Cloud URL and the helm install and upgrade commands', async () => {
+    stubLocation('https://acme.app.betterdb.com/connections');
+    openOpenEverest({ isCloudMode: true });
+    await issueToken();
+
+    expect(agentTokensApi.generate).toHaveBeenCalledWith('openeverest-prod', 'agent');
+    expect(screen.getByLabelText('BetterDB agent URL')).toHaveValue(
+      'wss://acme.app.betterdb.com/agent/ws',
+    );
+    expect(installCommand()).toContain(
+      'helm install betterdb-openeverest oci://ghcr.io/betterdb-inc/charts/betterdb-openeverest',
+    );
+    expect(installCommand()).toContain('--namespace everest-system');
+    expect(installCommand()).toContain('--set betterdb.url=wss://acme.app.betterdb.com/agent/ws');
+    expect(installCommand()).toContain('--set betterdb.token=oe-secret-token-123');
+    const upgrade = screen.getByTestId('openeverest-upgrade-command').textContent ?? '';
+    expect(upgrade).toContain('helm upgrade betterdb-openeverest');
+    expect(upgrade).toContain('--reuse-values');
+    expect(upgrade).toContain('--set betterdb.token=oe-secret-token-123');
+    expect(screen.queryByText(/same cluster/i)).toBeNull();
+    expect(screen.queryByText('Private CA?')).toBeNull();
+  });
+
+  it('builds a wss /api/agent/ws URL on a self-hosted HTTPS Monitor', async () => {
+    authState.mode = 'self-hosted';
+    stubLocation('https://monitor.example.com/connections');
+    openOpenEverest();
+    await issueToken();
+
+    expect(screen.getByLabelText('BetterDB agent URL')).toHaveValue(
+      'wss://monitor.example.com/api/agent/ws',
+    );
+    expect(installCommand()).toContain('--set betterdb.url=wss://monitor.example.com/api/agent/ws');
+    expect(screen.queryByText(/served over HTTP on a network-facing host/)).toBeNull();
+    expect(
+      screen.getByText(/ws:\/\/betterdb-monitor\.<namespace>\.svc:3001\/api\/agent\/ws/),
+    ).toBeInTheDocument();
+  });
+
+  it('uses wss and warns on a self-hosted plain-HTTP network host', async () => {
+    authState.mode = 'self-hosted';
+    stubLocation('http://monitor.internal:3001/connections');
+    openOpenEverest();
+    await issueToken();
+
+    expect(screen.getByLabelText('BetterDB agent URL')).toHaveValue(
+      'wss://monitor.internal:3001/api/agent/ws',
+    );
+    expect(screen.getByText(/served over HTTP on a network-facing host/)).toBeInTheDocument();
+  });
+
+  it('asks for the cluster-reachable address on a loopback host', async () => {
+    authState.mode = 'self-hosted';
+    stubLocation('http://localhost:13001/connections');
+    openOpenEverest();
+    await issueToken();
+
+    expect(screen.getByText(/cannot reach localhost/i)).toBeInTheDocument();
+    const urlInput = screen.getByLabelText('BetterDB agent URL');
+    expect(urlInput).toHaveValue('');
+    expect(urlInput).toHaveAttribute(
+      'placeholder',
+      'ws://betterdb-monitor.<namespace>.svc:3001/api/agent/ws',
+    );
+
+    fireEvent.change(urlInput, {
+      target: { value: 'ws://betterdb-monitor.betterdb.svc:3001/api/agent/ws' },
+    });
+
+    expect(installCommand()).toContain(
+      '--set betterdb.url=ws://betterdb-monitor.betterdb.svc:3001/api/agent/ws',
+    );
+  });
+
+  it('lets the user edit the URL used in the command', async () => {
+    authState.mode = 'self-hosted';
+    stubLocation('https://monitor.example.com/connections');
+    openOpenEverest();
+    await issueToken();
+
+    fireEvent.change(screen.getByLabelText('BetterDB agent URL'), {
+      target: { value: 'wss://other.example.com/api/agent/ws' },
+    });
+
+    expect(installCommand()).toContain('--set betterdb.url=wss://other.example.com/api/agent/ws');
+  });
+
+  it('offers the private CA line as a collapsed hint on a self-hosted Monitor', async () => {
+    authState.mode = 'self-hosted';
+    stubLocation('https://monitor.example.com/connections');
+    openOpenEverest();
+    await issueToken();
+
+    const hint = screen.getByText('Private CA?').closest('details');
+    expect(hint).not.toBeNull();
+    expect(hint).not.toHaveAttribute('open');
+    expect(hint?.textContent).toContain('--set-file betterdb.ca=./internal-ca.pem');
+    expect(installCommand()).not.toContain('betterdb.ca');
+  });
+
+  it('waits for the plugin, then reports connected nodes by instance', async () => {
+    stubLocation('https://acme.app.betterdb.com/connections');
+    vi.mocked(agentTokensApi.getConnections)
+      .mockResolvedValueOnce([])
+      .mockResolvedValue([
+        oeNode('orders-0', 'databases', 'orders'),
+        oeNode('orders-1', 'databases', 'orders'),
+        oeNode('cache-0', 'staging', 'cache'),
+        { ...oeNode('other-0', 'databases', 'other'), tokenId: 'tok-other' },
+      ]);
+    openOpenEverest({ isCloudMode: true });
+
+    fireEvent.change(screen.getByPlaceholderText('Token name (e.g., production-vpc)'), {
+      target: { value: 'openeverest-prod' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Generate' }));
+
+    expect(
+      await screen.findByText(/3 nodes connected from databases\/orders, staging\/cache/),
+    ).toBeInTheDocument();
+  });
+
+  it('shows a waiting message until a node connects', async () => {
+    stubLocation('https://acme.app.betterdb.com/connections');
+    openOpenEverest({ isCloudMode: true });
+    await issueToken();
+
+    expect(screen.getByText(/Waiting for the plugin/)).toBeInTheDocument();
+  });
+
+  it('shows the token once and keeps it out of the URL and storage', async () => {
+    stubLocation('https://acme.app.betterdb.com/connections');
+    const setItem = vi.spyOn(Storage.prototype, 'setItem');
+    const log = vi.spyOn(console, 'log');
+    openOpenEverest({ isCloudMode: true });
+    await issueToken();
+
+    expect(window.location.href).not.toContain(issued.token);
+    expect(setItem.mock.calls.flat().join(' ')).not.toContain(issued.token);
+    expect(log.mock.calls.flat().join(' ')).not.toContain(issued.token);
+
+    fireEvent.click(screen.getByRole('button', { name: "I've saved the token" }));
+
+    expect(screen.queryByTestId('openeverest-install-command')).toBeNull();
+    expect(document.body.textContent).not.toContain(issued.token);
+  });
+});
+
+function oeNode(pod: string, namespace: string, instance: string): AgentConnectionInfo {
+  return {
+    id: `oe-${pod}`,
+    tokenId: 'tok-oe',
+    name: `${namespace}/${instance}/${pod}`,
+    connectedAt: Date.now(),
+    agentVersion: '1.0.0',
+    valkey: { type: 'valkey', version: '9.0.0', tls: false, cluster: true },
+    identity: {
+      platform: 'openeverest',
+      cluster: 'main',
+      namespace,
+      instance,
+      node: pod,
+      nodeName: pod,
+    },
+  };
+}

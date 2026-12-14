@@ -20,6 +20,7 @@ import { DiscoveredInstancesSection } from './connection-selector/DiscoveredInst
 import { ConnectionSwitcher } from './connection-selector/ConnectionSwitcher';
 import { ConnectionTypeBadge } from './connection-selector/ConnectionTypeBadge';
 import { OtlpPushTab } from './connection-selector/OtlpPushTab';
+import { OpenEverestConnect, openEverestAgentUrl } from './connection-selector/OpenEverestConnect';
 import {
   autoRegisterDefaultFor,
   deleteConfirmation,
@@ -1254,6 +1255,7 @@ export function ConnectionSelector({ isCloudMode }: { isCloudMode?: boolean }) {
             </>
           ) : (
             <AgentTab
+              isCloud={isCloudMode === true}
               onClose={() => {
                 setShowAddDialog(false);
                 setFormData(emptyFormData);
@@ -1379,12 +1381,15 @@ export function ConnectionSelector({ isCloudMode }: { isCloudMode?: boolean }) {
 // --- Agent Tab ---
 
 function AgentTab({
+  isCloud,
   onClose,
   onAgentConnected,
 }: {
+  isCloud: boolean;
   onClose: () => void;
   onAgentConnected: () => Promise<void>;
 }) {
+  const [view, setView] = useState<'docker' | 'openeverest'>('docker');
   const [tokens, setTokens] = useState<TokenListItem[]>([]);
   const [agents, setAgents] = useState<AgentConnectionInfo[]>([]);
   const [tokenName, setTokenName] = useState('');
@@ -1480,23 +1485,61 @@ function AgentTab({
   const wsScheme = pageIsHttps || !hostIsLoopback ? 'wss' : 'ws';
   const insecureAgentHost = !pageIsHttps && !hostIsLoopback;
 
+  const insecureWarning = insecureAgentHost && (
+    <p className="text-xs border rounded-md border-amber-300 bg-amber-50 text-amber-800 p-2 mb-2">
+      This instance is served over HTTP on a network-facing host. The agent sends its
+      token over the connection, so the commands below use <span className="font-mono">wss://</span> and
+      require HTTPS (terminate TLS at a reverse proxy) before the agent can connect — a
+      plain <span className="font-mono">ws://</span> URL would transmit the token in cleartext.
+    </p>
+  );
+
+  const viewButton = (value: 'docker' | 'openeverest', label: string) => (
+    <button
+      onClick={() => setView(value)}
+      aria-pressed={view === value}
+      className={`flex-1 px-3 py-1.5 text-xs font-medium rounded transition-colors ${
+        view === value
+          ? 'bg-background text-foreground shadow-sm'
+          : 'text-muted-foreground hover:text-foreground'
+      }`}
+    >
+      {label}
+    </button>
+  );
+
   return (
     <div className="space-y-4 max-h-[70vh] overflow-y-auto">
-      <p className="text-sm text-muted-foreground">
-        Deploy an agent inside your VPC to monitor Valkey/Redis instances that aren't directly
-        accessible. The agent connects outbound to BetterDB Cloud via WebSocket.
-      </p>
+      <div className="flex gap-1 p-1 rounded-md bg-muted">
+        {viewButton('docker', 'Docker / CLI')}
+        {viewButton('openeverest', 'OpenEverest')}
+      </div>
 
-      <p className="text-xs text-muted-foreground border rounded-md bg-muted p-2">
-        <span className="font-medium text-foreground">Which token?</span> This{' '}
-        <span className="font-medium text-foreground">Agent token</span> goes on the agent's run
-        command below (the <span className="font-mono">-e BETTERDB_TOKEN=…</span> /{' '}
-        <span className="font-mono">--token</span> argument). Claude Code needs a separate{' '}
-        <span className="font-medium text-foreground">MCP token</span> (Settings → MCP Tokens),
-        pasted into the <span className="font-mono">env</span> block of its MCP config. Both use the
-        variable name <span className="font-mono">BETTERDB_TOKEN</span>, but the values are{' '}
-        <span className="font-medium text-foreground">not interchangeable</span>.
-      </p>
+      {view === 'docker' ? (
+        <>
+          <p className="text-sm text-muted-foreground">
+            Deploy an agent inside your VPC to monitor Valkey/Redis instances that aren't directly
+            accessible. The agent connects outbound to BetterDB Cloud via WebSocket.
+          </p>
+
+          <p className="text-xs text-muted-foreground border rounded-md bg-muted p-2">
+            <span className="font-medium text-foreground">Which token?</span> This{' '}
+            <span className="font-medium text-foreground">Agent token</span> goes on the agent's run
+            command below (the <span className="font-mono">-e BETTERDB_TOKEN=…</span> /{' '}
+            <span className="font-mono">--token</span> argument). Claude Code needs a separate{' '}
+            <span className="font-medium text-foreground">MCP token</span> (Settings → MCP Tokens),
+            pasted into the <span className="font-mono">env</span> block of its MCP config. Both use the
+            variable name <span className="font-mono">BETTERDB_TOKEN</span>, but the values are{' '}
+            <span className="font-medium text-foreground">not interchangeable</span>.
+          </p>
+        </>
+      ) : (
+        <p className="text-sm text-muted-foreground">
+          Connect the BetterDB plugin for OpenEverest. Issue a token here and run the Helm command
+          it prints; every node of a Valkey instance you enable in OpenEverest then appears as its
+          own connection.
+        </p>
+      )}
 
       {/* Connected Agents */}
       {agents.length > 0 && (
@@ -1555,11 +1598,29 @@ function AgentTab({
               {generating ? 'Generating...' : 'Generate'}
             </button>
           </div>
+          {view === 'openeverest' && (
+            <p className="text-xs text-muted-foreground mt-1">
+              The plugin derives each node's connection from this name. A new token under the same
+              name keeps the nodes' history; a different name creates a new set of connections.
+            </p>
+          )}
         </div>
       )}
 
+      {generatedToken && view === 'openeverest' && (
+        <OpenEverestConnect
+          token={generatedToken}
+          agents={agents}
+          defaultUrl={openEverestAgentUrl({ isCloud, wsScheme, host: cloudHost, hostIsLoopback })}
+          isCloud={isCloud}
+          hostIsLoopback={hostIsLoopback}
+          warning={insecureWarning}
+          onDone={() => setGeneratedToken(null)}
+        />
+      )}
+
       {/* Show Generated Token */}
-      {generatedToken && (
+      {generatedToken && view === 'docker' && (
         <div className="border rounded-md p-3 bg-amber-500/5 border-amber-500/30">
           <div className="flex items-center justify-between mb-2">
             <h3 className="text-sm font-medium text-amber-600">
@@ -1578,14 +1639,7 @@ function AgentTab({
             </button>
           </div>
 
-          {insecureAgentHost && (
-            <p className="text-xs border rounded-md border-amber-300 bg-amber-50 text-amber-800 p-2 mb-2">
-              This instance is served over HTTP on a network-facing host. The agent sends its
-              token over the connection, so the commands below use <span className="font-mono">wss://</span> and
-              require HTTPS (terminate TLS at a reverse proxy) before the agent can connect — a
-              plain <span className="font-mono">ws://</span> URL would transmit the token in cleartext.
-            </p>
-          )}
+          {insecureWarning}
 
           <h4 className="text-xs font-medium mb-1">Run the agent with Docker:</h4>
           <pre className="text-xs bg-background p-2 rounded border overflow-x-auto">
