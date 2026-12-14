@@ -284,6 +284,8 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
   // itself; the anomaly service also covers Sentinels, so this is what lets
   // cleanupConnectionMetrics find their summary and incident series.
   private readonly anomalyLabels = new Map<string, string>();
+  // Connections whose proxy shard outage is already logged, so each scrape doesn't log it again.
+  private readonly shardOutages = new Set<string>();
   // The anomaly and correlated group counter series published per connection
   // label, keyed by their labels. Counters have no removal by
   // partial labels, and the label sweep only removes gauges, so this is what
@@ -722,6 +724,7 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
 
   protected onConnectionRemoved(connectionId: string): void {
     this.recentSlowlogEntries.forget(connectionId);
+    this.shardOutages.delete(connectionId);
     this.cleanupConnectionMetrics(connectionId);
     this.logger.debug(`Cleaned up metrics state for removed connection: ${connectionId}`);
   }
@@ -2002,6 +2005,9 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
 
     try {
       const info = await this.readInfo(connectionId, client);
+      if (this.shardOutages.delete(connectionId)) {
+        this.logger.log(`INFO-based metrics for ${connLabel} are read again`);
+      }
       if (!external && info.persistence?.rdb_last_bgsave_status === 'err') {
         await this.refreshRdbStopsWrites(client, state);
       }
@@ -2051,8 +2057,13 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
       await this.updateKeySizeDistributionMetrics(client, connLabel, connectionId, state, epoch);
     } catch (error) {
       if (error instanceof ProxyShardsUnavailableError) {
-        // The pollers log the outage once; every scrape would log it again.
-        this.logger.debug(`Skipped INFO-based metrics for ${connLabel}: ${error.message}`);
+        // A shard that is down fails every scrape: logged once, and when it answers again.
+        if (this.shardOutages.has(connectionId)) {
+          this.logger.debug(`Skipped INFO-based metrics for ${connLabel} again: ${error.message}`);
+        } else {
+          this.shardOutages.add(connectionId);
+          this.logger.warn(`Skipped INFO-based metrics for ${connLabel}: ${error.message}`);
+        }
       } else {
         this.logger.error(`Failed to update INFO-based metrics for ${connLabel}`, error);
       }
