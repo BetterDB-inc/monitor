@@ -398,8 +398,14 @@ describe('TargetManager settings', () => {
     await manager.stop();
   });
 
-  it.each(['javascript:alert(1)', 'ftp://monitor.example/', 'monitor.example', 'not a url'])(
-    'ignores a dashboardUrl that is not an http(s) URL (%s), logs it and falls back to the derived URL',
+  it.each([
+    'javascript:alert(1)',
+    'ftp://monitor.example/',
+    'monitor.example',
+    'not a url',
+    'https://admin:secret@monitor.example/',
+  ])(
+    'ignores a dashboardUrl that is not a plain http(s) URL (%s), logs it and falls back to the derived URL',
     async (dashboardUrl) => {
       const kube = withSettings(new FakeKube(), { url: IN_CLUSTER_URL, token: 'tok', dashboardUrl });
       const { manager, logs } = build(kube);
@@ -410,6 +416,7 @@ describe('TargetManager settings', () => {
       expect(manager.settings().dashboardUrl).toBe('http://betterdb-monitor.betterdb.svc:3001/');
       expect(manager.status(ORDERS).dashboardUrl).toBe('http://betterdb-monitor.betterdb.svc:3001/');
       expect(logs.some((line) => line.includes('dashboardUrl') && line.includes('ignored'))).toBe(true);
+      expect(logs.some((line) => line.includes(dashboardUrl))).toBe(false);
       await manager.stop();
     },
   );

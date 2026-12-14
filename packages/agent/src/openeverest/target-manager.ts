@@ -220,7 +220,7 @@ export class TargetManager implements PluginBackend {
   private validDashboardUrl(raw: string | undefined): string | undefined {
     if (!raw) return undefined;
     const url = httpUrl(raw);
-    if (!url) this.options.log(`BetterDB settings: dashboardUrl "${raw}" is not an http(s) URL, ignored`);
+    if (!url) this.options.log('BetterDB settings: dashboardUrl is not an http(s) URL without credentials, ignored');
     return url;
   }
 
@@ -361,7 +361,8 @@ export function dashboardUrlFor(agentUrl: string): string | null {
 function httpUrl(raw: string): string | undefined {
   try {
     const url = new URL(raw);
-    return url.protocol === 'http:' || url.protocol === 'https:' ? url.href : undefined;
+    const plain = (url.protocol === 'http:' || url.protocol === 'https:') && !url.username && !url.password;
+    return plain ? url.href : undefined;
   } catch {
     return undefined;
   }
