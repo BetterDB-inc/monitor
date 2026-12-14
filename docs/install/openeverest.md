@@ -38,8 +38,8 @@ helm install betterdb-openeverest oci://ghcr.io/betterdb-inc/charts/betterdb-ope
 ```
 
 The URL and token come from Helm values, or from `betterdb.existingSecret` (a Secret with keys
-`url` and `token`) for anything that rotates; a change to the Secret is picked up without a
-restart. OpenEverest's **Settings → BetterDB** panel shows them read-only and has no way to change
+`url` and `token`, and optionally `dashboardUrl`) for anything that rotates; a change to the Secret
+is picked up without a restart. OpenEverest's **Settings → BetterDB** panel shows them read-only and has no way to change
 them: the backend is a plain ClusterIP Service, so no request can repoint where the agents stream
 to, whatever headers it carries. The chart's NetworkPolicy (`networkPolicy.enabled`, on by
 default) additionally admits only everest-server pods to the backend; it needs a CNI that enforces
@@ -56,6 +56,32 @@ Then reload the OpenEverest UI, open a Valkey instance and pick the **BetterDB**
 
 **Open in BetterDB** links to the BetterDB the plugin streams to. Each node appears there as its
 own connection, named `<namespace>/<instance>/<pod>`.
+
+### Dashboard URL
+
+By default **Open in BetterDB** is derived from the agent URL: same host, `ws` → `http` and
+`wss` → `https`. That fits BetterDB Cloud, but not an agent URL browsers cannot open, such as the
+in-cluster `ws://betterdb-monitor.betterdb.svc:3001/api/agent/ws` (the link would become
+`http://betterdb-monitor.betterdb.svc:3001/`), a private ingress or a split-horizon name. Set the
+address people use instead:
+
+```bash
+helm upgrade betterdb-openeverest oci://ghcr.io/betterdb-inc/charts/betterdb-openeverest \
+  --namespace everest-system --reuse-values \
+  --set betterdb.dashboardUrl=https://monitor.example.com
+```
+
+With `betterdb.existingSecret`, add the key `dashboardUrl` to that Secret instead; the chart
+refuses to install with both `betterdb.existingSecret` and `betterdb.dashboardUrl` set. Only `http://` and
+`https://` URLs without a user name or password are used; any other value is ignored with a line in the plugin log, and the derived
+URL stays. **Settings → BetterDB** says which applies: set in settings, derived from the agent URL,
+or a configured value ignored. Changing only the dashboard URL updates the button without
+reconnecting the agents.
+
+Without a settings Secret the plugin reads `BETTERDB_CLOUD_URL` and `BETTERDB_TOKEN` from its
+environment (set through `extraEnv`); `BETTERDB_DASHBOARD_URL` sets the dashboard URL there, checked
+the same way. A Secret without a `dashboardUrl` key keeps the environment's, and a Secret that
+only adds `dashboardUrl` to the environment's URL and token does not reconnect the agents.
 
 ### Self-hosted BetterDB behind a private CA
 
