@@ -138,6 +138,19 @@ describe('SlowLogAnalyticsService through valkey-proxy', () => {
     expect(service['externalEntryCounts'].get('conn')).toBe(counted);
   });
 
+  it("doesn't count stored entries again once their hashes are forgotten", async () => {
+    log = [entry(1, 1000, 'KEYS'), entry(1, 1001, 'SORT')];
+    await poll();
+    const counted = service['externalEntryCounts'].get('conn');
+    // As after more than REMEMBERED other entries: the hashes are evicted, the rows stay.
+    service['proxyEntries'].forget('conn');
+    log = [entry(1, 1000, 'KEYS'), entry(1, 1001, 'SORT'), entry(2, 1002, 'LRANGE')];
+    await poll();
+
+    expect(await stored()).toEqual(['1:KEYS', '1:SORT', '2:LRANGE']);
+    expect(service['externalEntryCounts'].get('conn')).toBe((counted ?? 0) + 1);
+  });
+
   it('stores nothing twice when the proxy restarts', async () => {
     log = [entry(1, 1000, 'KEYS')];
     await poll();

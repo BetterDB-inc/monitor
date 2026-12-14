@@ -171,8 +171,23 @@ export class SlowLogAnalyticsService extends MultiConnectionPoller implements On
         connectionId: ctx.connectionId,
       }));
 
-      const saved = await this.storage.saveSlowLogEntries(storedEntries, ctx.connectionId);
-      if (isProxy) this.proxyEntries.stored(ctx.connectionId, 'slowlog', newEntries);
+      let saved: number;
+      // Through a proxy, an entry whose hash has been forgotten (a shard back
+      // after more than REMEMBERED other entries) is read as new but is stored
+      // already. The external entries are counted by the rows they insert, so
+      // it isn't counted twice. They are saved last: if their save fails, the
+      // retry inserts and counts them.
+      let externalInserted: number | null = null;
+      if (isProxy) {
+        const ignored = storedEntries.filter((_, i) => this.isIgnoredSlowlogEntry(newEntries[i]));
+        const external = storedEntries.filter((_, i) => !this.isIgnoredSlowlogEntry(newEntries[i]));
+        saved = ignored.length > 0 ? await this.storage.saveSlowLogEntries(ignored, ctx.connectionId) : 0;
+        externalInserted = external.length > 0 ? await this.storage.saveSlowLogEntries(external, ctx.connectionId) : 0;
+        saved += externalInserted;
+        this.proxyEntries.stored(ctx.connectionId, 'slowlog', newEntries);
+      } else {
+        saved = await this.storage.saveSlowLogEntries(storedEntries, ctx.connectionId);
+      }
       const missed = isProxy ? 0 : this.gaps.completePoll(ctx.connectionId, SLOWLOG_CAPTURE, entries, currentLastSeenId);
       if (missed > 0) {
         this.logger.warn(
@@ -191,7 +206,8 @@ export class SlowLogAnalyticsService extends MultiConnectionPoller implements On
       // assumed to have the same mix as the ones read: a burst is then not
       // capped at the fetch size, and a burst of ignored entries still adds
       // nothing.
-      const externalRead = newEntries.filter((entry) => !this.isIgnoredSlowlogEntry(entry)).length;
+      const externalRead =
+        externalInserted ?? newEntries.filter((entry) => !this.isIgnoredSlowlogEntry(entry)).length;
       const externalMissed = Math.round((missed * externalRead) / newEntries.length);
       // Published only after the save: a failed first poll, or a failed first
       // poll after a move, must still be that poll when it is retried.
