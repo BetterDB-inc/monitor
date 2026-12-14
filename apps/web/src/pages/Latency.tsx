@@ -11,6 +11,7 @@ import { EmptyState } from '../components/ui/empty-state';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../components/ui/table';
 import { LineChart, Line, BarChart, Bar, AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, Legend } from 'recharts';
 import { DoctorCard } from '../components/DoctorCard';
+import { ProxyNotice } from '../components/ProxyNotice';
 import { DateRangePicker, DateRange } from '../components/ui/date-range-picker';
 import { dateRangeFromParams } from '../components/ui/date-range';
 import type { LatencyEvent } from '../types/metrics';
@@ -182,6 +183,13 @@ export function Latency() {
         <h1 className="text-3xl font-bold">Latency Monitoring</h1>
         <DateRangePicker value={dateRange} onChange={setDateRange} />
       </div>
+
+      {currentConnection?.capabilities?.isProxy && (
+        <ProxyNotice>
+          valkey-proxy doesn't answer LATENCY, so latency events, the doctor and the command histograms aren't
+          available here. Add the cluster's nodes as connections to see them.
+        </ProxyNotice>
+      )}
 
       <DoctorCard
         title="Latency Doctor"

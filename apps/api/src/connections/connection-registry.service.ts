@@ -1142,6 +1142,7 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
           supportsSlotStats: capabilities.hasSlotStats,
           clusterEnabled: capabilities.clusterEnabled,
           isSentinel: capabilities.isSentinel,
+          isProxy: capabilities.isProxy,
         },
       };
     } catch (error) {
@@ -1181,6 +1182,7 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
             supportsSlotStats: caps.hasSlotStats,
             clusterEnabled: caps.clusterEnabled,
             isSentinel: caps.isSentinel,
+            isProxy: caps.isProxy,
           };
         } catch {
           // Capabilities unavailable

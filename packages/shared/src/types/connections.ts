@@ -393,6 +393,8 @@ export interface ConnectionCapabilities {
   supportsSlotStats?: boolean;
   clusterEnabled?: boolean;
   isSentinel?: boolean;
+  /** valkey-proxy in front of a cluster, presenting it as one server. */
+  isProxy?: boolean;
 }
 
 /**
