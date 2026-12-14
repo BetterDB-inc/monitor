@@ -1225,11 +1225,10 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
     return MetricsParser.parseSlotStats(rawStats as unknown[]);
   }
 
+  // Through valkey-proxy, a setting that differs between nodes fails with
+  // "all responses not same". The callers take an error as unknown, where
+  // null would mean the setting is empty or unsupported.
   async getConfigValue(parameter: string): Promise<string | null> {
-    if (this.isProxy) {
-      const value = (await this.getProxyConfigValues(parameter))[parameter];
-      return value && value !== DIFFERS_BETWEEN_NODES ? value : null;
-    }
     const result = (await this.client.config('GET', parameter)) as string[];
     const config = MetricsParser.parseConfigGet(result);
     return config[parameter] || null;
@@ -1243,18 +1242,23 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
 
   /**
    * valkey-proxy answers CONFIG GET only when every node gives the same reply,
-   * so a glob over per-node settings (port, dir) always fails. Its settings are
-   * asked in one CONFIG GET, and one by one when that fails, so a setting that
+   * so a glob over per-node settings (port, dir) always fails. The pattern is
+   * asked as it is first. When the nodes disagree, the PROXY_CONFIG_KEYS it
+   * matches are asked in one CONFIG GET, then one by one, so a setting that
    * differs between nodes is reported as such and the rest are still read.
    */
   private async getProxyConfigValues(pattern: string): Promise<ConfigGetResponse> {
-    const keys = /[*?[]/.test(pattern) ? proxyConfigKeys(pattern) : [pattern];
-    if (keys.length === 0) return {};
-    try {
-      return MetricsParser.parseConfigGet((await this.client.config('GET', ...keys)) as string[]);
-    } catch (error) {
-      if (!isNotSameError(error)) throw error;
+    const glob = /[*?[]/.test(pattern);
+    const asked = [[pattern], ...(glob ? [proxyConfigKeys(pattern)] : [])];
+    for (const keys of asked) {
+      if (keys.length === 0) return {};
+      try {
+        return MetricsParser.parseConfigGet((await this.client.config('GET', ...keys)) as string[]);
+      } catch (error) {
+        if (!isNotSameError(error)) throw error;
+      }
     }
+    const keys = asked[asked.length - 1];
     const pipeline = this.client.pipeline();
     for (const key of keys) pipeline.config('GET', key);
     const config: ConfigGetResponse = {};

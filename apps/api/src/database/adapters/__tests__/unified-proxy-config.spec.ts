@@ -39,6 +39,8 @@ function makeAdapter(isProxy: boolean) {
       if (keys.includes('*') || keys.some((key) => PER_NODE.has(key) || key === brokenKey))
         throw NOT_SAME();
       if (probeDiffers && keys.includes('maxmemory')) throw NOT_SAME();
+      // The nodes agree on dir, a setting outside PROXY_CONFIG_KEYS.
+      if (keys.length === 1 && keys[0] === '?ir') return ['dir', '/data'];
       return keys.flatMap((key) => [key, `v-${key}`]);
     }),
     call: jest.fn().mockRejectedValue(new Error('unknown command')),
@@ -76,7 +78,8 @@ describe('CONFIG GET through valkey-proxy', () => {
 
     const config = await adapter.getConfigValues('*');
 
-    expect(client.config).toHaveBeenCalledTimes(1);
+    // `*` always differs between nodes (port), then the known settings in one call.
+    expect(client.config).toHaveBeenCalledTimes(2);
     expect(client.pipeline).not.toHaveBeenCalled();
     expect(Object.keys(config)).toHaveLength(proxyConfigKeys('*').length);
   });
@@ -89,16 +92,23 @@ describe('CONFIG GET through valkey-proxy', () => {
     await expect(adapter.getConfigValues('*')).rejects.toThrow('connection lost');
   });
 
-  it('reads one setting, and gives null for one that differs between nodes', async () => {
+  it('reads a glob as it is when the nodes agree on what it matches', async () => {
+    const { adapter } = makeAdapter(true);
+    await adapter.connect();
+
+    expect(await adapter.getConfigValues('?ir')).toEqual({ dir: '/data' });
+  });
+
+  it('fails a single setting that differs between nodes, so callers take it as unknown', async () => {
     const { adapter } = makeAdapter(true);
     await adapter.connect();
 
     expect(await adapter.getConfigValue('maxmemory')).toBe('v-maxmemory');
-    expect(await adapter.getConfigValue('save')).toBeNull();
+    await expect(adapter.getConfigValue('save')).rejects.toThrow('all responses not same');
   });
 
   it('asks the settings one by one, and reports the ones that differ between nodes', async () => {
-    const { client, adapter } = makeAdapter(true);
+    const { adapter } = makeAdapter(true);
     await adapter.connect();
 
     const config = await adapter.getConfigValues('*');
@@ -108,7 +118,6 @@ describe('CONFIG GET through valkey-proxy', () => {
     expect(config.save).toBe(DIFFERS_BETWEEN_NODES);
     expect(config['maxmemory-policy']).toBe(DIFFERS_BETWEEN_NODES);
     expect(Object.keys(config)).toHaveLength(proxyConfigKeys('*').length);
-    expect(client.config).not.toHaveBeenCalledWith('GET', '*');
   });
 
   it('reports CONFIG as available when maxmemory differs between nodes', async () => {
