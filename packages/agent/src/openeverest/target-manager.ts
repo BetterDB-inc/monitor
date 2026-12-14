@@ -55,7 +55,7 @@ export class TargetManager implements PluginBackend {
     this.store = new TargetStore(options.kube, options.config.targetsConfigMap);
     const fallback = options.config.fallbackSettings;
     if (fallback) this.streamKey = streamKeyOf(fallback);
-    if (fallback?.dashboardUrlRejected) options.log('BetterDB settings: BETTERDB_DASHBOARD_URL is not an http(s) URL without credentials, ignored');
+    if (options.config.fallbackDashboard?.dashboardUrlRejected) options.log('BetterDB settings: BETTERDB_DASHBOARD_URL is not an http(s) URL without credentials, ignored');
   }
 
   async start(): Promise<void> {
@@ -218,7 +218,8 @@ export class TargetManager implements PluginBackend {
     const url = decodeSecretValue(secret, 'url')?.trim() || fallback?.url || '';
     const token = decodeSecretValue(secret, 'token')?.trim() || fallback?.token || '';
     const raw = decodeSecretValue(secret, 'dashboardUrl')?.trim();
-    const dashboard = raw ? dashboardUrlSettings(raw) : { dashboardUrl: fallback?.dashboardUrl, dashboardUrlRejected: fallback?.dashboardUrlRejected };
+    const envDashboard = this.options.config.fallbackDashboard;
+    const dashboard = raw ? dashboardUrlSettings(raw) : { dashboardUrl: envDashboard?.dashboardUrl, dashboardUrlRejected: envDashboard?.dashboardUrlRejected };
     if (raw && dashboard.dashboardUrlRejected) this.options.log('BetterDB settings: dashboardUrl is not an http(s) URL without credentials, ignored');
     this.applySettings(url && token ? { url, token, ...dashboard } : null, true);
   }

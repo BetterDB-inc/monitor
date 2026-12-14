@@ -97,6 +97,19 @@ tests:
           path: stringData.url
           value: ws://betterdb-monitor.betterdb.svc:3001/api/agent/ws
 
+  - it: renders a Secret holding only the dashboard URL when the URL and token come from extraEnv
+    template: templates/secret.yaml
+    set:
+      betterdb.dashboardUrl: https://monitor.example
+    asserts:
+      - hasDocuments:
+          count: 1
+      - equal:
+          path: stringData.dashboardUrl
+          value: https://monitor.example
+      - notExists:
+          path: stringData.url
+
   - it: fails when the dashboard URL is set next to an existing Secret
     template: templates/secret.yaml
     set:

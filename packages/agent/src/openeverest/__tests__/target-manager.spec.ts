@@ -452,7 +452,10 @@ describe('TargetManager settings', () => {
   });
 
   it('serves BETTERDB_DASHBOARD_URL from the environment when there is no Secret', async () => {
-    const { manager } = build(new FakeKube(), { fallbackSettings: { url: IN_CLUSTER_URL, token: 'env-token', dashboardUrl: 'http://localhost:13001/' } });
+    const { manager } = build(new FakeKube(), {
+      fallbackSettings: { url: IN_CLUSTER_URL, token: 'env-token', dashboardUrl: 'http://localhost:13001/' },
+      fallbackDashboard: { dashboardUrl: 'http://localhost:13001/' },
+    });
 
     await manager.start();
     await flush();
@@ -463,7 +466,10 @@ describe('TargetManager settings', () => {
   });
 
   it('logs a rejected BETTERDB_DASHBOARD_URL and reports it in the settings', async () => {
-    const { manager, logs } = build(new FakeKube(), { fallbackSettings: { url: IN_CLUSTER_URL, token: 'env-token', dashboardUrlRejected: true } });
+    const { manager, logs } = build(new FakeKube(), {
+      fallbackSettings: { url: IN_CLUSTER_URL, token: 'env-token', dashboardUrlRejected: true },
+      fallbackDashboard: { dashboardUrlRejected: true },
+    });
 
     await manager.start();
     await flush();
@@ -475,7 +481,21 @@ describe('TargetManager settings', () => {
 
   it('lets a Secret without dashboardUrl inherit the environment one', async () => {
     const kube = withSettings(new FakeKube(), { url: 'wss://monitor.example/api/agent/ws', token: 'tok' });
-    const { manager } = build(kube, { fallbackSettings: { url: IN_CLUSTER_URL, token: 'env-token', dashboardUrl: 'http://localhost:13001/' } });
+    const { manager } = build(kube, {
+      fallbackSettings: { url: IN_CLUSTER_URL, token: 'env-token', dashboardUrl: 'http://localhost:13001/' },
+      fallbackDashboard: { dashboardUrl: 'http://localhost:13001/' },
+    });
+
+    await manager.start();
+    await flush();
+
+    expect(manager.settings()).toMatchObject({ dashboardUrl: 'http://localhost:13001/', dashboardUrlSource: 'configured', source: 'secret' });
+    await manager.stop();
+  });
+
+  it('uses BETTERDB_DASHBOARD_URL when the Secret holds the URL and token and no environment ones are set', async () => {
+    const kube = withSettings(new FakeKube(), { url: 'wss://monitor.example/api/agent/ws', token: 'tok' });
+    const { manager } = build(kube, { fallbackDashboard: { dashboardUrl: 'http://localhost:13001/' } });
 
     await manager.start();
     await flush();

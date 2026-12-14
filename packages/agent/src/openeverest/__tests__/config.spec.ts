@@ -45,6 +45,11 @@ describe('loadOpenEverestConfig', () => {
       expect(loadOpenEverestConfig(env).fallbackSettings).toEqual({ url: 'wss://x/agent/ws', token: 't', dashboardUrlRejected: true });
     },
   );
+  it('reads BETTERDB_DASHBOARD_URL on its own, without the URL and token', () => {
+    expect(loadOpenEverestConfig({ ...base, BETTERDB_DASHBOARD_URL: 'https://monitor.example' }).fallbackDashboard).toEqual({
+      dashboardUrl: 'https://monitor.example/',
+    });
+  });
 });
 
 describe('integerSetting', () => {
