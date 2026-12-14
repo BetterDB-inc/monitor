@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.15.0] - 2026-12-11
 
 ### Added
 
@@ -21,6 +21,13 @@
   older release is left untouched and `entry_analytics()` uses a sampled SCAN
   until the index is recreated. `flush()` drops the index with `FT.DROPINDEX`
   and no `DD` flag, then deletes the keys itself.
+
+### Changed
+
+- **`BlockHints.anthropicCacheControl` is typed.** It was a plain `dict` and is
+  now `{"type": "ephemeral", "ttl": "5m" | "1h"}`, the same shape as in
+  `betterdb-agent-cache` and the TypeScript package, so one hints value
+  type-checks with both caches. Nothing changes at runtime.
 
 ## [0.14.0] - 2026-10-30
 

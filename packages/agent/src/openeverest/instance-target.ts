@@ -37,6 +37,8 @@ export interface TargetStatus {
 export interface CloudSettings {
   url: string;
   token: string;
+  dashboardUrl?: string;
+  dashboardUrlRejected?: boolean;
 }
 
 export interface InstanceTargetOptions {

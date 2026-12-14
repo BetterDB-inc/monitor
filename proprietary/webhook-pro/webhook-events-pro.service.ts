@@ -76,10 +76,11 @@ export class WebhookEventsProService implements OnModuleInit, IWebhookEventsProS
 
   /**
    * Dispatch slowlog threshold event (PRO+)
-   * Called when slowlog count exceeds threshold
+   * `slowlogCount` is the number of new slow log entries in the last `windowSeconds`.
    */
   async dispatchSlowlogThreshold(data: {
     slowlogCount: number;
+    windowSeconds: number;
     threshold: number;
     timestamp: number;
     instance: { host: string; port: number };
@@ -98,8 +99,9 @@ export class WebhookEventsProService implements OnModuleInit, IWebhookEventsProS
       true, // isAbove
       (threshold) => ({
         slowlogCount: data.slowlogCount,
+        windowSeconds: data.windowSeconds,
         threshold,
-        message: `Slowlog count (${data.slowlogCount}) exceeds threshold (${threshold})`,
+        message: `${data.slowlogCount} new slow log entries in the last ${data.windowSeconds / 60} minutes (threshold ${threshold})`,
         timestamp: data.timestamp,
         instance: data.instance,
       }),

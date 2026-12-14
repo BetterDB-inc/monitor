@@ -435,6 +435,7 @@ export class PlacementWorld {
           persistence: each({ forkRunning: false }),
           replication: each({ replicasInSync: true }),
           pingP50Ms: each(1),
+          memory: each({ usedBytes: 0, maxBytes: 0, policy: 'noeviction' }),
         };
       },
     };

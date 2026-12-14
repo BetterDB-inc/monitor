@@ -63,6 +63,7 @@ function facts(change: (facts: PlacementGateFacts) => void = () => {}): Placemen
       u1: { replicasInSync: true },
     },
     pingP50Ms: each(1),
+    memory: each({ usedBytes: 0, maxBytes: 0, policy: 'noeviction' }),
     budget: { jobsUsed: 0, bytesUsed: 0 },
     paused: false,
     supported: true,

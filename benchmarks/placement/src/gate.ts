@@ -10,6 +10,7 @@ import {
   type PlacementGateIncident,
   type PlacementGateSignal,
   type PlacementNodeFacts,
+  type PlacementNodeMemory,
   type PlacementNodeRead,
   PlacementEpochs,
   placementGate,
@@ -51,7 +52,14 @@ export interface GateWorld {
   jobsUsed: number;
   unreadable: Set<keyof PlacementFactsPort>;
   firedAt: number | null;
+  /** `INFO memory` by node id; null is a read that failed. A node not in it has no limit. */
+  memory: Map<string, PlacementNodeMemory | null>;
+  moveBytes: number;
+  /** Judge a whole plan, which sends `moveBytes` for the size check but no bytes per target. */
+  wholePlan: boolean;
 }
+
+const NO_LIMIT: PlacementNodeMemory = { usedBytes: 0, maxBytes: 0, policy: 'noeviction' };
 
 export function quietWorld(): GateWorld {
   return {
@@ -68,6 +76,9 @@ export function quietWorld(): GateWorld {
     jobsUsed: 0,
     unreadable: new Set(),
     firedAt: GATE_FIRED_AT,
+    memory: new Map(),
+    moveBytes: 0,
+    wholePlan: false,
   };
 }
 
@@ -109,8 +120,12 @@ function portOf(world: GateWorld): PlacementFactsPort {
         persistence: {},
         replication: {},
         pingP50Ms: {},
+        memory: {},
       };
       for (const node of read) {
+        facts.memory[node.id] = world.memory.has(node.id)
+          ? (world.memory.get(node.id) ?? null)
+          : NO_LIMIT;
         facts.persistence[node.id] = { forkRunning: world.forks.has(node.id) };
         facts.pingP50Ms[node.id] = world.pings.has(node.id)
           ? (world.pings.get(node.id) ?? null)
@@ -146,7 +161,8 @@ export async function judgeGate(
       sourceShardId: 's1',
       targetShardIds: ['t1'],
       moveCount: 1,
-      moveBytes: 0,
+      moveBytes: world.moveBytes,
+      incomingBytes: world.wholePlan ? undefined : { t1: world.moveBytes },
       sourceTriggerFiredAt: world.firedAt,
       quarantinedShardIds: [],
       churnSlots: null,

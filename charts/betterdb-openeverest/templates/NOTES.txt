@@ -14,6 +14,15 @@ BetterDB is not configured yet. Set the agent URL and token on the release:
 keys `url` and `token`. The token is created in BetterDB under Connections -> Via Agent; the
 Settings -> BetterDB panel in OpenEverest shows the values but cannot change them.
 {{- end }}
+{{- $url := .Values.betterdb.url | default "" }}
+{{- if and (not .Values.betterdb.existingSecret) (not .Values.betterdb.dashboardUrl) (regexMatch "^wss?://[^/]*\\.svc([.:/]|$)" $url) }}
+
+The "Open in BetterDB" button will link to {{ regexReplaceAll "^ws(s?)://([^/]+).*$" $url "http${1}://${2}/" }},
+an in-cluster address that browsers outside the cluster cannot open. Set the address people use:
+
+  helm upgrade {{ .Release.Name }} <chart> --namespace {{ .Release.Namespace }} --reuse-values \
+    --set betterdb.dashboardUrl=https://<monitor-host>
+{{- end }}
 
 Enabling monitoring on an instance needs the read-connection permission on it. The agent uses
 the instance's connection credentials read-only; no pods are restarted.

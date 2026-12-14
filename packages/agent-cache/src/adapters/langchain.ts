@@ -148,7 +148,9 @@ export interface CachedChatModelCallOptions extends BaseChatModelCallOptions {
  *   JSON Schema, provider-configured tools (e.g. ChatOpenAI `modelKwargs.tools`) under
  *   `providerParams.tools`, and the effective tool_choice as `toolChoice`
  * - strict: keyed per tool
- * - model / model_name / modelName: keyed as `model` (and overridable via `modelName`)
+ * - model / model_name / modelName: keyed as `model` from the effective
+ *   invocationParams() value, which wins over the wrapped model's `.model`
+ *   property (e.g. ChatOpenAI `modelKwargs.model`); see effectiveModelOf()
  * - signal / timeout / callbacks / promptIndex: per-request runtime plumbing, not
  *   request semantics (BaseChatModel adds promptIndex to the parsed call options)
  */
@@ -176,13 +178,28 @@ const THINKING_ON = new Set(['enabled', 'adaptive']);
  */
 const GENERATION_COUNT_KEYS = ['n', 'candidateCount', 'candidate_count'];
 
-type BypassReason = 'tools' | 'provider-tools' | 'invocation-params' | 'multi-generation';
+type BypassReason = 'tools' | 'provider-tools' | 'invocation-params' | 'multi-generation' | 'model';
 
 const warnedBypass = new Set<BypassReason>();
 
 function modelNameOf(model: BaseChatModel): string {
   const m = model as BaseChatModel & { modelName?: string; model?: string };
   return m.modelName ?? m.model ?? model._llmType();
+}
+
+/**
+ * The model id the provider actually receives. invocationParams() spreads
+ * provider kwargs last (ChatOpenAI `modelKwargs.model` overrides `.model`), so
+ * read it from there first. Returns null when invocationParams() carries a
+ * model id that isn't a non-empty string: the model identity is then ambiguous.
+ */
+function effectiveModelOf(inv: Record<string, unknown>, model: BaseChatModel): string | null {
+  for (const k of ['model', 'model_name', 'modelName']) {
+    const v = inv[k];
+    if (v === undefined || v === null) continue;
+    return typeof v === 'string' && v.length > 0 ? v : null;
+  }
+  return modelNameOf(model);
 }
 
 function textOfContent(content: unknown): string {
@@ -1028,8 +1045,11 @@ export class CachedChatModel extends BaseChatModel<CachedChatModelCallOptions> {
       providerTools = converted.tools;
     }
 
+    const effectiveModel = effectiveModelOf(inv, this.inner);
+    if (effectiveModel === null) return { bypass: 'model' };
+
     const params: LlmCacheParams = {
-      model: this.modelNameOverride ?? modelNameOf(this.inner),
+      model: this.modelNameOverride ?? effectiveModel,
       messages: messages.map(convertMessage),
     };
 
@@ -1077,6 +1097,11 @@ export class CachedChatModel extends BaseChatModel<CachedChatModelCallOptions> {
     if (typeof rest.prompt_cache_key === 'string') params.promptCacheKey = take('prompt_cache_key') as string;
 
     if (providerTools) rest.tools = providerTools;
+    // A `modelName` override names the entry (stats, invalidateByModel) but must
+    // not merge requests that reach different provider models.
+    if (this.modelNameOverride !== undefined && this.modelNameOverride !== effectiveModel) {
+      rest.model = effectiveModel;
+    }
 
     const providerParams = toJsonSafe(rest);
     if (isNonEmptyObject(providerParams)) params.providerParams = providerParams;
@@ -1270,6 +1295,9 @@ const BYPASS_MESSAGES: Record<BypassReason, string> = {
   'multi-generation':
     'the request asks for more than one completion (e.g. n > 1); the cache holds one ' +
     'response per key, so such calls bypass the cache.',
+  model:
+    "the wrapped model's invocationParams() carries a model id that is not a string, so " +
+    'the provider model is ambiguous and its calls bypass the cache.',
 };
 
 function warnBypass(reason: BypassReason): void {

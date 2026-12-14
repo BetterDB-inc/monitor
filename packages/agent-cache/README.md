@@ -330,7 +330,10 @@ await withTools.invoke(messages); // keys on messages + bound tools
   `convertToOpenAITool`, so Zod tools key on JSON Schema; Anthropic-native
   `{ name, input_schema }` tools are accepted; `strict` is keyed), the effective
   `tool_choice`, and the wrapped model's full `invocationParams()` minus
-  transport/runtime keys (`stream`, `stream_options`, `signal`, `timeout`). Tools and
+  transport/runtime keys (`stream`, `stream_options`, `signal`, `timeout`). The model is
+  the one the provider receives (`invocationParams().model`, so e.g. `ChatOpenAI`
+  `modelKwargs.model` wins over `.model`); a `modelName` option names the entry but the
+  effective model is still keyed, and a non-string model id bypasses the cache. Tools and
   `tool_choice` configured on the wrapped model itself (e.g. `ChatOpenAI` `modelKwargs`)
   are keyed too; if those tools can't be converted, the call bypasses the cache.
   `response_format`, `reasoning_effort`, `stop` / `stop_sequences` and `prompt_cache_key`

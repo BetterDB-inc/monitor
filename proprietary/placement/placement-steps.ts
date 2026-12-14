@@ -6,6 +6,7 @@ import {
 } from '@betterdb/shared';
 import type {
   PlacementAction,
+  PlacementGateDecision,
   PlacementVerdict,
   PlacementGateResult,
   PlacementSettings,
@@ -166,11 +167,35 @@ export function cooldownSlots(
   return { cooldown, noReturn };
 }
 
+/**
+ * The gate decisions of one step, newest first. Decisions of other steps come
+ * between them once a run goes past a step held by its target's memory: a step
+ * the budget recount gave back leaves them alone, and so does its allowed check.
+ * A step that was let go ahead ends the list, as it starts that step's wait over.
+ */
+export function ownGateDecisions(
+  decisions: readonly PlacementGateDecision[],
+  stepIndex: number | null,
+): PlacementGateDecision[] {
+  const own: PlacementGateDecision[] = [];
+  const givenBack = new Set<number | null>();
+  for (let i = decisions.length - 1; i >= 0; i--) {
+    const decision = decisions[i];
+    if (decision.stepIndex === stepIndex) {
+      own.push(decision);
+    } else if (decision.givenBack) {
+      givenBack.add(decision.stepIndex);
+    } else if (decision.result.allowed && !givenBack.has(decision.stepIndex)) {
+      break;
+    }
+  }
+  return own;
+}
+
 function blockedSince(action: PlacementAction, stepIndex: number, now: number): number {
   let since = now;
-  for (let i = action.gateDecisions.length - 1; i >= 0; i--) {
-    const decision = action.gateDecisions[i];
-    if (decision.result.allowed || decision.stepIndex !== stepIndex) break;
+  for (const decision of ownGateDecisions(action.gateDecisions, stepIndex)) {
+    if (decision.result.allowed) break;
     since = decision.at;
   }
   return since;
@@ -192,7 +217,16 @@ export function placementBudgetLimits(
 export function nextMove(
   action: PlacementAction,
   steps: readonly PlacementStep[],
-  facts: { gate: PlacementGateResult; nodes: readonly RunNode[] | null; now: number },
+  facts: {
+    gate: PlacementGateResult;
+    nodes: readonly RunNode[] | null;
+    now: number;
+    /**
+     * The planned step the gate was run for, when the runner went past a first
+     * step held by its own target's memory. Defaults to the first planned step.
+     */
+    stepIndex?: number;
+  },
 ): PlacementNextMove {
   const ordered = [...steps].sort((a, b) => a.index - b.index);
   if (ordered.some((step) => step.state === 'sending' || step.state === 'running')) {
@@ -201,7 +235,11 @@ export function nextMove(
   const failed = ordered.find((step) => step.state === 'failed');
   if (failed) return { kind: 'fail', message: failed.job?.message ?? 'A step failed.' };
   const done = ordered.filter((step) => step.state === 'done');
-  const next = ordered.find((step) => step.state === 'planned');
+  const planned = ordered.filter((step) => step.state === 'planned');
+  const next =
+    (facts.stepIndex === undefined
+      ? undefined
+      : planned.find((step) => step.index === facts.stepIndex)) ?? planned[0];
   if (!next) {
     return done.length > 0
       ? { kind: 'verify' }

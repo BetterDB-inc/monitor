@@ -759,13 +759,23 @@ describe('CachedChatModel cache key covers all invocation params', () => {
     expect(params.model).toBe('fake');
   });
 
-  it('modelName override still wins over invocationParams().model', async () => {
+  it('modelName override names the entry, and the effective model is still keyed', async () => {
     const cache = createMockAgentCache();
     (cache.llm.check as ReturnType<typeof vi.fn>).mockResolvedValue({ hit: false, tier: 'llm' });
     const model = new CachedChatModel({ model: new ParamsFakeChatModel({}), cache, modelName: 'pinned' });
     await model.invoke([new HumanMessage('x')]);
     const params = (cache.llm.check as ReturnType<typeof vi.fn>).mock.calls[0][0];
     expect(params.model).toBe('pinned');
+    expect(params.providerParams).toEqual({ model: 'fake' });
+  });
+
+  it('modelName override equal to the effective model adds nothing to the key', async () => {
+    const cache = createMockAgentCache();
+    (cache.llm.check as ReturnType<typeof vi.fn>).mockResolvedValue({ hit: false, tier: 'llm' });
+    const model = new CachedChatModel({ model: new ParamsFakeChatModel({}), cache, modelName: 'fake' });
+    await model.invoke([new HumanMessage('x')]);
+    const params = (cache.llm.check as ReturnType<typeof vi.fn>).mock.calls[0][0];
+    expect(params.model).toBe('fake');
     expect(params.providerParams).toBeUndefined();
   });
 });
@@ -1363,6 +1373,52 @@ describe('CachedChatModel keys on the effective provider tools and tool_choice',
     await (bound ? model.bindTools(bound) : model).invoke([new HumanMessage('x')]);
     return (cache.llm.check as ReturnType<typeof vi.fn>).mock.calls[0]?.[0];
   };
+
+  it('keys on the effective provider model, not the wrapped model .model property', async () => {
+    const keyFor = async (kwargsModel: string) => {
+      const cache = createMockAgentCache();
+      missAll(cache);
+      const inner = new ParamsFakeChatModel({}) as ParamsFakeChatModel & { model?: string };
+      inner.model = 'gpt-4o-mini';
+      // Like ChatOpenAI({ model: 'gpt-4o-mini', modelKwargs: { model } }).
+      inner.constructorParams = { ...inner.constructorParams, model: kwargsModel };
+      await new CachedChatModel({ model: inner, cache }).invoke([new HumanMessage('x')]);
+      return checkCall(cache, 0);
+    };
+    const a = await keyFor('gpt-4o');
+    const b = await keyFor('gpt-4.1');
+    expect(a.model).toBe('gpt-4o');
+    expect(b.model).toBe('gpt-4.1');
+    expect(llmCacheHash(a)).not.toBe(llmCacheHash(b));
+  });
+
+  it('two modelName-overridden wrappers over different provider models get different keys', async () => {
+    const keyFor = async (kwargsModel: string) => {
+      const cache = createMockAgentCache();
+      missAll(cache);
+      const inner = new ParamsFakeChatModel({});
+      inner.constructorParams = { ...inner.constructorParams, model: kwargsModel };
+      await new CachedChatModel({ model: inner, cache, modelName: 'ns' }).invoke([new HumanMessage('x')]);
+      return checkCall(cache, 0);
+    };
+    expect(llmCacheHash(await keyFor('gpt-4o'))).not.toBe(llmCacheHash(await keyFor('gpt-4.1')));
+  });
+
+  it('bypasses the cache when the effective model id is ambiguous', async () => {
+    const cache = createMockAgentCache();
+    missAll(cache);
+    const inner = new ParamsFakeChatModel({});
+    inner.constructorParams = { ...inner.constructorParams, model: { id: 'gpt-4o' } };
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const out = await new CachedChatModel({ model: inner, cache }).invoke([new HumanMessage('x')]);
+      expect(out.content).toBe('cached-response');
+      expect(cache.llm.check).not.toHaveBeenCalled();
+      expect(cache.llm.store).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
 
   it('different provider-configured tool sets get different keys', async () => {
     const none = await keyWithModelKwargs({});

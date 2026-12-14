@@ -11,7 +11,7 @@ const OFF: InstanceView['status'] = { state: 'off', secretName: null, tls: false
 
 class FakeBackend implements PluginBackend {
   enabled = new Set<string>();
-  settingsState: SettingsView = { url: '', tokenSet: false, dashboardUrl: null, source: 'none' };
+  settingsState: SettingsView = { url: '', tokenSet: false, dashboardUrl: null, dashboardUrlSource: 'none', source: 'none' };
 
   constructor(private readonly everest: EverestClient) {}
 

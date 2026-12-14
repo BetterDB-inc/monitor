@@ -31,9 +31,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to the wrapper's constructor still receive every token once), and `bindTools`
   kwargs (e.g. `strict`) reach the wrapped model.
   The key also covers tools and `tool_choice` configured on the wrapped model
-  itself (e.g. `ChatOpenAI` `modelKwargs`) and each message's `name`. Calls the
-  key can't represent faithfully (unconvertible provider-configured tools, a
-  throwing `invocationParams()`, `n > 1`) bypass the cache with a one-time
+  itself (e.g. `ChatOpenAI` `modelKwargs`), the effective provider model from
+  `invocationParams()` (a `modelName` override names the entry without merging
+  different provider models), and each message's `name`. Calls the key can't
+  represent faithfully (unconvertible provider-configured tools, a throwing
+  `invocationParams()`, an ambiguous model id, `n > 1`) bypass the cache with a one-time
   warning, and `generate()` returns every generation the wrapped model produced
   (multi-generation results are never stored).
 - **`LlmCacheParams.providerParams`** (optional): provider request params with no

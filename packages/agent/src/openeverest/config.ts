@@ -1,5 +1,6 @@
 import { readFileSync } from 'fs';
 import { everestApiUrl } from './everest-client';
+import type { CloudSettings } from './instance-target';
 
 // Settings for the OpenEverest mode. Everything comes from the environment the
 // chart sets; the BetterDB URL and token live in a Secret the backend watches,
@@ -32,7 +33,8 @@ export interface OpenEverestConfig {
   /** How often each instance re-runs node discovery, to follow scaling and failover. */
   rediscoverIntervalMs: number;
   /** Fallback BetterDB settings when the Secret is absent (local development). */
-  fallbackSettings?: { url: string; token: string };
+  fallbackSettings?: CloudSettings;
+  fallbackDashboard?: Pick<CloudSettings, 'dashboardUrl' | 'dashboardUrlRejected'>;
 }
 
 // Rediscovery below 10s would hammer every instance with CLUSTER SHARDS and
@@ -55,6 +57,22 @@ export function integerSetting(env: NodeJS.ProcessEnv, name: string, fallback: n
   return value;
 }
 
+export function plainHttpUrl(raw: string): string | undefined {
+  try {
+    const url = new URL(raw);
+    const plain = (url.protocol === 'http:' || url.protocol === 'https:') && !url.username && !url.password;
+    return plain ? url.href : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function dashboardUrlSettings(raw: string | undefined): Pick<CloudSettings, 'dashboardUrl' | 'dashboardUrlRejected'> {
+  if (!raw) return {};
+  const dashboardUrl = plainHttpUrl(raw);
+  return dashboardUrl ? { dashboardUrl } : { dashboardUrlRejected: true };
+}
+
 export function loadOpenEverestConfig(env: NodeJS.ProcessEnv = process.env): OpenEverestConfig {
   const caFile = env.BETTERDB_CA_FILE;
   const watchNamespaces = (env.WATCH_NAMESPACES || '')
@@ -63,6 +81,7 @@ export function loadOpenEverestConfig(env: NodeJS.ProcessEnv = process.env): Ope
     .filter((s) => s.length > 0);
   const url = env.BETTERDB_CLOUD_URL || '';
   const token = env.BETTERDB_TOKEN || '';
+  const fallbackDashboard = dashboardUrlSettings(env.BETTERDB_DASHBOARD_URL?.trim());
   return {
     pluginName: env.PLUGIN_NAME || 'betterdb',
     port: integerSetting(env, 'PORT', 8080, 1, 65535),
@@ -75,6 +94,7 @@ export function loadOpenEverestConfig(env: NodeJS.ProcessEnv = process.env): Ope
     localCluster: env.OPENEVEREST_CLUSTER_NAME || 'main',
     cloudCa: caFile ? readFileSync(caFile, 'utf8') : undefined,
     rediscoverIntervalMs: integerSetting(env, 'BETTERDB_REDISCOVER_INTERVAL_MS', 60_000, MIN_REDISCOVER_INTERVAL_MS, MAX_REDISCOVER_INTERVAL_MS),
-    fallbackSettings: url && token ? { url, token } : undefined,
+    fallbackSettings: url && token ? { url, token, ...fallbackDashboard } : undefined,
+    fallbackDashboard,
   };
 }

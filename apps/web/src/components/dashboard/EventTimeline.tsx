@@ -554,7 +554,8 @@ export function EventTimeline({ startTime: propStart, endTime: propEnd }: Props)
                 <Tooltip
                   wrapperStyle={{ zIndex: 10 }}
                   content={<LaneTooltip fields={[
-                    { key: 'latencyMax', label: 'Max Latency', format: v => `${(v / 1000).toFixed(1)}ms` },
+                    // LATENCY LATEST reports milliseconds, and the snapshots keep that unit.
+                    { key: 'latencyMax', label: 'Max Latency', format: v => `${v}ms` },
                   ]} />}
                 />
                 <Bar
@@ -642,7 +643,7 @@ export function EventTimeline({ startTime: propStart, endTime: propEnd }: Props)
                       <span className="inline-block w-2 h-2 rounded-full bg-primary" />
                     </td>
                     <td className="py-1.5 pr-3 whitespace-nowrap font-medium tabular-nums">
-                      {(item.maxLatency / 1000).toFixed(1)}ms
+                      {item.maxLatency}ms
                     </td>
                     <td className="py-1.5 pr-3">{item.eventName}</td>
                     <td className="py-1.5 text-xs text-muted-foreground whitespace-nowrap text-right">
