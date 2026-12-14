@@ -171,6 +171,16 @@ describe('buildScanReaderToml', () => {
 });
 
 describe('buildSyncReaderToml', () => {
+  it('sets status_port for the sync reader when given', () => {
+    const toml = buildSyncReaderToml(makeConfig(), makeConfig(), { sourceIsCluster: false, statusPort: 45678 });
+    expect(toml).toMatch(/\[advanced\][\s\S]*\nstatus_port = 45678\n/);
+  });
+
+  it('omits status_port without a port', () => {
+    expect(buildSyncReaderToml(makeConfig(), makeConfig(), { sourceIsCluster: false })).not.toContain('status_port');
+    expect(buildScanReaderToml(makeConfig(), makeConfig(), { sourceIsCluster: false })).not.toContain('status_port');
+  });
+
   it('should generate valid TOML for single-node source and target', () => {
     const source = makeConfig({ host: '10.0.0.1', port: 6379, password: 'srcpass' });
     const target = makeConfig({ host: '10.0.0.2', port: 6380, password: 'tgtpass' });
@@ -355,5 +365,27 @@ describe('function filtering (cross-fork)', () => {
     expect(toml).toContain('[filter]');
     expect(toml).toContain('block_command = ["FUNCTION-LOAD", "FUNCTION-RESTORE", "FUNCTION-DELETE", "FUNCTION-FLUSH"]');
     expect(toml.indexOf('[filter]')).toBeLessThan(toml.indexOf('[advanced]'));
+  });
+});
+
+describe('tunnelled endpoints', () => {
+  const tunnelledSource = { ...makeConfig({ host: 'src.internal', port: 6379, password: 'srcpass', tls: true }), dial: { host: '127.0.0.1', port: 40001 } };
+  const tunnelledTarget = { ...makeConfig({ host: 'tgt.internal', port: 6380 }), dial: { host: '127.0.0.1', port: 40002 } };
+
+  it('writes the local tunnel address for scan_reader and redis_writer, keeping credentials and TLS', () => {
+    const toml = buildScanReaderToml(tunnelledSource, tunnelledTarget, { sourceIsCluster: false });
+
+    expect(toml).toContain('[scan_reader]\naddress = "127.0.0.1:40001"\nusername = ""\npassword = "srcpass"\ntls = true');
+    expect(toml).toContain('address = "127.0.0.1:40002"');
+    expect(toml).not.toContain('src.internal');
+    expect(toml).not.toContain('tgt.internal');
+  });
+
+  it('writes the local tunnel address for sync_reader', () => {
+    const toml = buildSyncReaderToml(tunnelledSource, tunnelledTarget, { sourceIsCluster: false });
+
+    expect(toml).toContain('[sync_reader]\ncluster = false\naddress = "127.0.0.1:40001"');
+    expect(toml).toContain('address = "127.0.0.1:40002"');
+    expect(toml).not.toContain('src.internal');
   });
 });

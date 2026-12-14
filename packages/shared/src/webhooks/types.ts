@@ -6,6 +6,7 @@ export enum WebhookEventType {
   WRITES_REJECTED = 'writes.rejected',
   WRITES_RECOVERED = 'writes.recovered',
   ANOMALY_DETECTED = 'anomaly.detected',
+  ANOMALY_SEQUENCE_DETECTED = 'anomaly.sequence.detected',
   SLOWLOG_THRESHOLD = 'slowlog.threshold',
   LATENCY_SPIKE = 'latency.spike',
   CONNECTION_SPIKE = 'connection.spike',
@@ -14,6 +15,8 @@ export enum WebhookEventType {
   ACL_MODIFIED = 'acl.modified',
   CONFIG_CHANGED = 'config.changed',
   REPLICATION_LAG = 'replication.lag',
+  REPLICATION_DIVERGENCE = 'replication.divergence',
+  REPLICATION_RECOVERED = 'replication.recovered',
   CLUSTER_FAILOVER = 'cluster.failover',
   CLUSTER_BUS_CORRUPTION = 'cluster.bus.corruption',
   CLUSTER_DEMOTED_WRITES = 'cluster.demoted.writes',
@@ -25,6 +28,8 @@ export enum WebhookEventType {
   COMPLIANCE_ALERT = 'compliance.alert',
   METRIC_FORECAST_LIMIT = 'metric_forecast.limit',
   SCALING_READINESS_LOW = 'scaling_readiness.low',
+  KV_CACHE_HIT_RATE_LOW = 'kv_cache.hit_rate_low',
+  KV_CACHE_EVICTION_RISK = 'kv_cache.eviction_risk',
   INFERENCE_SLA_BREACH = 'inference.sla.breach',
   CVE_CRITICAL_DETECTED = 'cve.critical_detected',
   CVE_KEV_DETECTED = 'cve.kev_detected',
@@ -33,6 +38,7 @@ export enum WebhookEventType {
   MONITOR_SESSION_TRUNCATED = 'monitor.session.truncated',
   MONITOR_SESSION_SKIPPED = 'monitor.session.skipped',
   MONITOR_TRIGGER_CREATED = 'monitor.trigger.created',
+  RETRY_AMPLIFICATION_DETECTED = 'retry_amplification.detected',
 }
 
 // Injection tokens for proprietary webhook services
@@ -56,8 +62,11 @@ export const FREE_EVENTS: WebhookEventType[] = [
 export const PRO_EVENTS: WebhookEventType[] = [
   ...FREE_EVENTS,
   WebhookEventType.ANOMALY_DETECTED,
+  WebhookEventType.ANOMALY_SEQUENCE_DETECTED,
   WebhookEventType.SLOWLOG_THRESHOLD,
   WebhookEventType.REPLICATION_LAG,
+  WebhookEventType.REPLICATION_DIVERGENCE,
+  WebhookEventType.REPLICATION_RECOVERED,
   WebhookEventType.CLUSTER_FAILOVER,
   WebhookEventType.CLUSTER_BUS_CORRUPTION,
   WebhookEventType.CLUSTER_DEMOTED_WRITES,
@@ -65,6 +74,8 @@ export const PRO_EVENTS: WebhookEventType[] = [
   WebhookEventType.CONNECTION_SPIKE,
   WebhookEventType.METRIC_FORECAST_LIMIT,
   WebhookEventType.SCALING_READINESS_LOW,
+  WebhookEventType.KV_CACHE_HIT_RATE_LOW,
+  WebhookEventType.KV_CACHE_EVICTION_RISK,
   WebhookEventType.FAILOVER_STARTED,
   WebhookEventType.FAILOVER_COMPLETED,
   WebhookEventType.DATA_LOSS_DETECTED,
@@ -72,6 +83,7 @@ export const PRO_EVENTS: WebhookEventType[] = [
   WebhookEventType.INFERENCE_SLA_BREACH,
   WebhookEventType.MONITOR_TRIGGER_CREATED,
   WebhookEventType.CVE_CRITICAL_DETECTED,
+  WebhookEventType.RETRY_AMPLIFICATION_DETECTED,
 ];
 
 export const ENTERPRISE_EVENTS: WebhookEventType[] = [
@@ -91,6 +103,7 @@ export const ENTERPRISE_EVENTS: WebhookEventType[] = [
 import { Tier } from '../license/types';
 import type { CveWebhookFindingSummary } from '../types/cve';
 import type { MetricKind } from '../types/metric-forecasting.types';
+import type { KvCacheEvictionRiskData, KvCacheHitRateLowData } from '../types/kv-cache.types';
 import type { ScalingReadinessLowData } from '../types/scaling-readiness.types';
 export { Tier };
 
@@ -113,8 +126,11 @@ export const WEBHOOK_EVENT_TIERS: Record<WebhookEventType, Tier> = {
 
   // Pro tier events
   [WebhookEventType.ANOMALY_DETECTED]: Tier.pro,
+  [WebhookEventType.ANOMALY_SEQUENCE_DETECTED]: Tier.pro,
   [WebhookEventType.SLOWLOG_THRESHOLD]: Tier.pro,
   [WebhookEventType.REPLICATION_LAG]: Tier.pro,
+  [WebhookEventType.REPLICATION_DIVERGENCE]: Tier.pro,
+  [WebhookEventType.REPLICATION_RECOVERED]: Tier.pro,
   [WebhookEventType.CLUSTER_FAILOVER]: Tier.pro,
   [WebhookEventType.CLUSTER_BUS_CORRUPTION]: Tier.pro,
   [WebhookEventType.CLUSTER_DEMOTED_WRITES]: Tier.pro,
@@ -122,10 +138,13 @@ export const WEBHOOK_EVENT_TIERS: Record<WebhookEventType, Tier> = {
   [WebhookEventType.CONNECTION_SPIKE]: Tier.pro,
   [WebhookEventType.METRIC_FORECAST_LIMIT]: Tier.pro,
   [WebhookEventType.SCALING_READINESS_LOW]: Tier.pro,
+  [WebhookEventType.KV_CACHE_HIT_RATE_LOW]: Tier.pro,
+  [WebhookEventType.KV_CACHE_EVICTION_RISK]: Tier.pro,
   [WebhookEventType.FAILOVER_STARTED]: Tier.pro,
   [WebhookEventType.FAILOVER_COMPLETED]: Tier.pro,
   [WebhookEventType.DATA_LOSS_DETECTED]: Tier.pro,
   [WebhookEventType.LATENCY_REGRESSION_DETECTED]: Tier.pro,
+  [WebhookEventType.RETRY_AMPLIFICATION_DETECTED]: Tier.pro,
   [WebhookEventType.INFERENCE_SLA_BREACH]: Tier.pro,
   [WebhookEventType.MONITOR_TRIGGER_CREATED]: Tier.pro,
   [WebhookEventType.CVE_CRITICAL_DETECTED]: Tier.pro,
@@ -334,6 +353,39 @@ export interface LatencyRegressionCommand {
   callsPerMin: number;
 }
 
+export interface ReplicationDivergenceData {
+  replica: string;
+  level: 'warning' | 'critical';
+  reason: 'growth' | 'ceiling' | 'not_catching_up' | 'not_applying' | 'not_acking';
+  gapBytes: number;
+  secondsBehind: number | null;
+  bytesPerSec: number | null;
+  slopeBytesPerWindow: number;
+  windowCount: number;
+  correlatedSignals: string[];
+  replicaView: ReplicationReplicaView | null;
+  message: string;
+  timestamp: number;
+  instance: WebhookInstanceInfo;
+  connectionId?: string;
+}
+
+export interface ReplicationReplicaView {
+  gapBytes: number;
+  linkStatus: string | null;
+  applyBacklogBytes: number | null;
+}
+
+export interface ReplicationRecoveredData {
+  replica: string;
+  reason: 'caught_up' | 'resolved_after_restart';
+  gapBytes: number | null;
+  message: string;
+  timestamp: number;
+  instance: WebhookInstanceInfo;
+  connectionId?: string;
+}
+
 /**
  * Payload for latency.regression.detected (see valkey/valkey#3527).
  */
@@ -346,6 +398,28 @@ export interface LatencyRegressionDetectedData {
   /** Current value of prefetch-batch-max-size on Valkey 9+, null if unreadable. */
   prefetchBatchMaxSize?: number | null;
   runbook: string[];
+  message: string;
+  timestamp: number;
+  instance: WebhookInstanceInfo;
+  connectionId?: string;
+}
+
+export interface RetryAmplificationContributorData {
+  key: string;
+  keyKind: 'name' | 'user' | 'ip';
+  commandRateGrowth: number | null;
+  newConnections: number;
+  connections: number;
+}
+
+export interface RetryAmplificationDetectedData {
+  level: 'warning' | 'critical';
+  trigger: 'latency' | 'errors' | 'churn';
+  windows: number;
+  loadRatio: number;
+  pattern: 'rising' | 'step';
+  correlation: number | null;
+  topContributors: RetryAmplificationContributorData[] | null;
   message: string;
   timestamp: number;
   instance: WebhookInstanceInfo;
@@ -372,8 +446,20 @@ export interface IWebhookEventsProService {
     masterLinkStatus: string;
     timestamp: number;
     instance: WebhookInstanceInfo;
-    connectionId?: string;
+    connectionId: string;
   }): Promise<void>;
+
+  clearReplicationLag(connectionId: string): void;
+
+  observeReplication(
+    connectionId: string,
+    replication: Record<string, string | undefined> | undefined,
+    instance: WebhookInstanceInfo,
+  ): void;
+
+  forgetReplication(connectionId: string): void;
+
+  endReplicationStall(connectionId: string, replica: string): void;
 
   dispatchClusterFailover(data: {
     clusterState: string;
@@ -471,6 +557,12 @@ export interface IWebhookEventsProService {
 
   dispatchLatencyRegressionDetected(data: LatencyRegressionDetectedData): Promise<void>;
 
+  dispatchRetryAmplificationDetected(data: RetryAmplificationDetectedData): Promise<void>;
+
+  dispatchReplicationDivergence(data: ReplicationDivergenceData): Promise<void>;
+
+  dispatchReplicationRecovered(data: ReplicationRecoveredData): Promise<void>;
+
   dispatchAnomalyDetected(data: {
     anomalyId: string;
     metricType: string;
@@ -516,6 +608,10 @@ export interface IWebhookEventsProService {
   }): Promise<void>;
 
   dispatchScalingReadinessLow(data: ScalingReadinessLowData): Promise<void>;
+
+  dispatchKvCacheHitRateLow(data: KvCacheHitRateLowData): Promise<void>;
+
+  dispatchKvCacheEvictionRisk(data: KvCacheEvictionRiskData): Promise<void>;
 
   dispatchInferenceSlaBreach(data: {
     indexName: string;

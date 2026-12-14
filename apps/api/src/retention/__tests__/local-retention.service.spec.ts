@@ -21,6 +21,7 @@ describe('LocalRetentionService', () => {
       pruneOldClientAnalyticsRollups: jest.fn().mockResolvedValue(0),
       pruneOldAnomalyEvents: jest.fn().mockResolvedValue(0),
       pruneOldCorrelatedGroups: jest.fn().mockResolvedValue(0),
+      pruneOldIncidentBoundaries: jest.fn().mockResolvedValue(0),
       pruneOldKeyPatternSnapshots: jest.fn().mockResolvedValue(0),
       pruneOldHotKeys: jest.fn().mockResolvedValue(0),
       pruneOldEntries: jest.fn().mockResolvedValue(0),
@@ -29,6 +30,8 @@ describe('LocalRetentionService', () => {
       pruneOldLatencyHistograms: jest.fn().mockResolvedValue(0),
       pruneOldMemorySnapshots: jest.fn().mockResolvedValue(0),
       pruneOldScalingReadinessScores: jest.fn().mockResolvedValue(3),
+      pruneOldKvCacheFootprintSnapshots: jest.fn().mockResolvedValue(4),
+      pruneOldKvCacheEngineSamples: jest.fn().mockResolvedValue(5),
       pruneOldCaptureChunks: jest.fn().mockResolvedValue(0),
       pruneOldCaptureSessions: jest.fn().mockResolvedValue(0),
       pruneOldCaptureTriggers: jest.fn().mockResolvedValue(0),
@@ -37,6 +40,7 @@ describe('LocalRetentionService', () => {
       pruneOldOtelSpans: jest.fn().mockResolvedValue(0),
       pruneOldCommandStatsSamples: jest.fn().mockResolvedValue(0),
       pruneOldLatencyStatsSamples: jest.fn().mockResolvedValue(0),
+      pruneOldReplicationDivergenceWindows: jest.fn().mockResolvedValue(0),
       pruneOldVectorIndexSnapshots: jest.fn().mockResolvedValue(0),
     };
 
@@ -68,12 +72,15 @@ describe('LocalRetentionService', () => {
     await makeService(30).runSweep();
 
     const expectedCutoff = NOW - 30 * MS_PER_DAY;
+    // Rollups compare bucket_start: the cutoff is aligned down to its bucket.
+    // ACL audit rows store captured_at in seconds.
+    const expectedCutoffByMethod: Record<string, number> = {
+      pruneOldClientAnalyticsRollups: clientRollupBucketStart(expectedCutoff),
+      pruneOldEntries: Math.floor(expectedCutoff / 1000),
+    };
     for (const method of Object.keys(storage)) {
       expect(storage[method]).toHaveBeenCalledTimes(1);
-      // Rollups compare bucket_start: the cutoff is aligned down to its bucket.
-      expect(storage[method]).toHaveBeenCalledWith(
-        method === 'pruneOldClientAnalyticsRollups' ? clientRollupBucketStart(expectedCutoff) : expectedCutoff,
-      );
+      expect(storage[method]).toHaveBeenCalledWith(expectedCutoffByMethod[method] ?? expectedCutoff);
     }
   });
 
@@ -82,6 +89,15 @@ describe('LocalRetentionService', () => {
 
     expect(storage.pruneOldScalingReadinessScores).toHaveBeenCalledWith(1_234);
     expect(results.scaling_readiness_scores).toBe(3);
+  });
+
+  it('reports pruned kv cache rows under their own names', async () => {
+    const results = await runRetentionSweep(storage, 1_234, { error: jest.fn() } as any);
+
+    expect(storage.pruneOldKvCacheFootprintSnapshots).toHaveBeenCalledWith(1_234);
+    expect(storage.pruneOldKvCacheEngineSamples).toHaveBeenCalledWith(1_234);
+    expect(results.kv_cache_footprint_snapshots).toBe(4);
+    expect(results.kv_cache_engine_samples).toBe(5);
   });
 
   it('sweeps client analytics rollups so removed connections do not keep them forever', async () => {

@@ -1,14 +1,24 @@
 import { Injectable, Logger, OnModuleInit, Inject } from '@nestjs/common';
-import { WebhookDispatcherService } from '@app/webhooks/webhook-dispatcher.service';
+import {
+  WebhookDispatcherService,
+  type DispatchFilter,
+} from '@app/webhooks/webhook-dispatcher.service';
 import {
   WebhookEventType,
   type CveCriticalDetectedData,
+  type IWebhookEventsProService,
+  type KvCacheEvictionRiskData,
+  type KvCacheHitRateLowData,
   type LatencyRegressionDetectedData,
+  type ReplicationDivergenceData,
+  type ReplicationRecoveredData,
   type MetricKind,
+  type RetryAmplificationDetectedData,
   type ScalingReadinessLowData,
   type WebhookInstanceInfo,
 } from '@betterdb/shared';
 import { LicenseService } from '@proprietary/licenses';
+import { ReplicaPairing } from './replica-pairing';
 
 /**
  * Webhook Events Pro Service - Generates PRO tier webhook events
@@ -26,8 +36,12 @@ import { LicenseService } from '@proprietary/licenses';
  * - connection.spike - Connection spike detected
  */
 @Injectable()
-export class WebhookEventsProService implements OnModuleInit {
+export class WebhookEventsProService implements OnModuleInit, IWebhookEventsProService {
   private readonly logger = new Logger(WebhookEventsProService.name);
+  private readonly replicaPairing = new ReplicaPairing();
+  private readonly stalls = new Map<string, ReplicaStall>();
+  private readonly lagAlerts = new Set<string>();
+  private readonly stallOpenings = new Map<string, number>();
 
   constructor(
     private readonly webhookDispatcher: WebhookDispatcherService,
@@ -95,7 +109,7 @@ export class WebhookEventsProService implements OnModuleInit {
     masterLinkStatus: string;
     timestamp: number;
     instance: { host: string; port: number };
-    connectionId?: string;
+    connectionId: string;
   }): Promise<void> {
     if (!this.isEnabled()) {
       this.logger.debug('Replication lag event skipped - requires PRO license');
@@ -117,6 +131,133 @@ export class WebhookEventsProService implements OnModuleInit {
         instance: data.instance,
       }),
       data.connectionId,
+      this.lagAlertFilter(data.connectionId),
+    );
+    this.forgetLagAlerts(data.connectionId, (webhookId) =>
+      this.webhookDispatcher.isThresholdAlertActive(
+        'replication_lag',
+        data.connectionId,
+        webhookId,
+      ),
+    );
+  }
+
+  clearReplicationLag(connectionId: string): void {
+    this.webhookDispatcher.clearThresholdAlertPerWebhook('replication_lag', connectionId);
+    this.forgetLagAlerts(connectionId);
+  }
+
+  observeReplication(
+    connectionId: string,
+    replication: Record<string, string | undefined> | undefined,
+    instance: WebhookInstanceInfo,
+  ): void {
+    if (!this.isEnabled()) {
+      this.replicaPairing.forget(connectionId);
+      return;
+    }
+    this.replicaPairing.observe(connectionId, replication, instance);
+  }
+
+  forgetReplication(connectionId: string): void {
+    this.replicaPairing.forget(connectionId);
+    this.stallOpenings.delete(connectionId);
+    for (const key of this.stalls.keys()) {
+      if (key.startsWith(`${connectionId}\0`)) this.stalls.delete(key);
+    }
+    this.forgetLagAlerts(connectionId);
+  }
+
+  endReplicationStall(connectionId: string, replica: string): void {
+    this.stalls.delete(stallKey(connectionId, replica));
+  }
+
+  private forgetLagAlerts(
+    replicaConnectionId: string,
+    keep: (webhookId: string) => boolean = () => false,
+  ): void {
+    const prefix = `${replicaConnectionId}\0`;
+    for (const key of this.lagAlerts) {
+      if (key.startsWith(prefix) && !keep(key.slice(prefix.length))) {
+        this.lagAlerts.delete(key);
+      }
+    }
+  }
+
+  private lagAlertFilter(replicaConnectionId: string): DispatchFilter {
+    const openings = this.stallOpenings.get(replicaConnectionId) ?? 0;
+    return {
+      skip: (webhook) => {
+        const pair = this.replicaPairing.primaryFor(replicaConnectionId);
+        const stall = pair && this.stalls.get(stallKey(pair.primaryConnectionId, pair.replicaAddr));
+        return (
+          !!stall?.notAcking.has(webhook.id) &&
+          webhook.events.includes(WebhookEventType.REPLICATION_DIVERGENCE)
+        );
+      },
+      onDelivered: (webhookId) => {
+        if ((this.stallOpenings.get(replicaConnectionId) ?? 0) !== openings) return;
+        this.lagAlerts.add(stallKey(replicaConnectionId, webhookId));
+      },
+    };
+  }
+
+  private divergenceFilter(
+    primaryConnectionId: string,
+    replica: string,
+    reason: ReplicationDivergenceData['reason'],
+  ): DispatchFilter {
+    const key = stallKey(primaryConnectionId, replica);
+    const opened = !this.stalls.has(key);
+    const stall = this.stalls.get(key) ?? {
+      delivered: new Set<string>(),
+      notAcking: new Set<string>(),
+      covered: new Set<string>(),
+    };
+    this.stalls.set(key, stall);
+    const replicaConnectionId = this.replicaPairing.replicaConnectionFor(
+      primaryConnectionId,
+      replica,
+    );
+    if (opened && reason === 'not_acking' && replicaConnectionId) {
+      this.stallOpenings.set(
+        replicaConnectionId,
+        (this.stallOpenings.get(replicaConnectionId) ?? 0) + 1,
+      );
+    }
+    const covered =
+      opened && reason === 'not_acking' ? this.takeLagAlerts(primaryConnectionId, replica) : [];
+    covered.forEach((webhookId) => stall.covered.add(webhookId));
+    return {
+      skip: covered.length
+        ? (webhook) =>
+            covered.includes(webhook.id) &&
+            webhook.events.includes(WebhookEventType.REPLICATION_LAG)
+        : undefined,
+      onDelivered: (webhookId) => {
+        stall.delivered.add(webhookId);
+        if (reason === 'not_acking') stall.notAcking.add(webhookId);
+      },
+    };
+  }
+
+  private takeLagAlerts(primaryConnectionId: string, replica: string): string[] {
+    const replicaConnectionId = this.replicaPairing.replicaConnectionFor(
+      primaryConnectionId,
+      replica,
+    );
+    if (!replicaConnectionId) return [];
+    const prefix = `${replicaConnectionId}\0`;
+    const taken = [...this.lagAlerts]
+      .filter((key) => key.startsWith(prefix))
+      .map((key) => key.slice(prefix.length));
+    this.forgetLagAlerts(replicaConnectionId);
+    return taken.filter((webhookId) =>
+      this.webhookDispatcher.isThresholdAlertActive(
+        'replication_lag',
+        replicaConnectionId,
+        webhookId,
+      ),
     );
   }
 
@@ -369,6 +510,72 @@ export class WebhookEventsProService implements OnModuleInit {
     );
   }
 
+  async dispatchRetryAmplificationDetected(data: RetryAmplificationDetectedData): Promise<void> {
+    if (!this.isEnabled()) {
+      this.logger.debug('Retry amplification event skipped - requires PRO license');
+      return;
+    }
+
+    await this.webhookDispatcher.dispatchEvent(
+      WebhookEventType.RETRY_AMPLIFICATION_DETECTED,
+      {
+        metricType: 'retry_amplification',
+        value: Math.round(data.loadRatio * 100) / 100,
+        baseline: 1,
+        level: data.level,
+        trigger: data.trigger,
+        windows: data.windows,
+        loadRatio: data.loadRatio,
+        pattern: data.pattern,
+        correlation: data.correlation,
+        topContributors: data.topContributors,
+        message: data.message,
+        timestamp: data.timestamp,
+        instance: data.instance,
+      },
+      data.connectionId,
+    );
+  }
+
+  async dispatchReplicationDivergence(data: ReplicationDivergenceData): Promise<void> {
+    if (!this.isEnabled()) {
+      this.logger.debug('Replication divergence event skipped - requires PRO license');
+      return;
+    }
+
+    const { connectionId, ...payload } = data;
+    await this.webhookDispatcher.dispatchEvent(
+      WebhookEventType.REPLICATION_DIVERGENCE,
+      payload,
+      connectionId,
+      connectionId ? this.divergenceFilter(connectionId, data.replica, data.reason) : undefined,
+    );
+  }
+
+  async dispatchReplicationRecovered(data: ReplicationRecoveredData): Promise<void> {
+    if (!this.isEnabled()) {
+      this.logger.debug('Replication recovered event skipped - requires PRO license');
+      return;
+    }
+
+    const { connectionId, ...payload } = data;
+    const stall = connectionId ? this.stalls.get(stallKey(connectionId, data.replica)) : undefined;
+    await this.webhookDispatcher.dispatchEvent(
+      WebhookEventType.REPLICATION_RECOVERED,
+      payload,
+      connectionId,
+      stall?.covered.size
+        ? {
+            skip: (webhook) =>
+              stall.covered.has(webhook.id) &&
+              !stall.delivered.has(webhook.id) &&
+              webhook.events.includes(WebhookEventType.REPLICATION_LAG) &&
+              webhook.events.includes(WebhookEventType.REPLICATION_DIVERGENCE),
+          }
+        : undefined,
+    );
+  }
+
   /**
    * Dispatch anomaly detected event (PRO+)
    * Called by anomaly detection service when anomaly found
@@ -547,6 +754,47 @@ export class WebhookEventsProService implements OnModuleInit {
     );
   }
 
+  async dispatchKvCacheHitRateLow(data: KvCacheHitRateLowData): Promise<void> {
+    if (!this.isEnabled()) {
+      this.logger.log('KV cache hit rate low event skipped - requires PRO license');
+      return;
+    }
+    await this.webhookDispatcher.dispatchThresholdAlert(
+      WebhookEventType.KV_CACHE_HIT_RATE_LOW,
+      `kv_cache_hit_rate_low:${data.engineId}:${data.model}`,
+      data.hitRate,
+      data.threshold,
+      false,
+      {
+        ...data,
+        message: `LMCache hit rate for ${data.model} on ${data.engineName} is ${(data.hitRate * 100).toFixed(1)}% (threshold ${(data.threshold * 100).toFixed(1)}%)`,
+      },
+      data.connectionId,
+    );
+  }
+
+  async dispatchKvCacheEvictionRisk(data: KvCacheEvictionRiskData): Promise<void> {
+    if (!this.isEnabled()) {
+      this.logger.log('KV cache eviction risk event skipped - requires PRO license');
+      return;
+    }
+    await this.webhookDispatcher.dispatchThresholdAlert(
+      WebhookEventType.KV_CACHE_EVICTION_RISK,
+      `kv_cache_eviction_risk:${data.connectionId}:${data.reason}`,
+      data.active ? 1 : 0,
+      1,
+      true,
+      {
+        ...data,
+        message:
+          data.reason === 'unevictable'
+            ? `LMCache keys have no TTL under ${data.policy}; Valkey cannot evict them`
+            : 'Valkey is evicting keys while LMCache holds most of its memory',
+      },
+      data.connectionId,
+    );
+  }
+
   /**
    * Dispatch inference SLA breach event (PRO+)
    * Called when a configured per-index p99 SLA is breached. Debounce + resolution
@@ -665,4 +913,14 @@ export function clusterFailoverMessage(data: {
     return `Cluster failover detected (state ${data.clusterState})`;
   }
   return `Cluster failover detected while state stayed ${data.clusterState}: ${labels}`;
+}
+
+interface ReplicaStall {
+  delivered: Set<string>;
+  notAcking: Set<string>;
+  covered: Set<string>;
+}
+
+function stallKey(primaryConnectionId: string, replica: string): string {
+  return `${primaryConnectionId}\0${replica}`;
 }
