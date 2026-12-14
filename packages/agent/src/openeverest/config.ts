@@ -56,7 +56,6 @@ export function integerSetting(env: NodeJS.ProcessEnv, name: string, fallback: n
   return value;
 }
 
-/** `raw` as a URL when it is http(s) without a user name or password. */
 export function plainHttpUrl(raw: string): string | undefined {
   try {
     const url = new URL(raw);
@@ -67,7 +66,6 @@ export function plainHttpUrl(raw: string): string | undefined {
   }
 }
 
-/** The dashboard URL fields of the settings for a configured value. */
 export function dashboardUrlSettings(raw: string | undefined): Pick<CloudSettings, 'dashboardUrl' | 'dashboardUrlRejected'> {
   if (!raw) return {};
   const dashboardUrl = plainHttpUrl(raw);
