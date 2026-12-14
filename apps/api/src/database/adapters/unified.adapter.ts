@@ -7,6 +7,7 @@ import {
 } from '../../common/interfaces/database-port.interface';
 import { InfoParser } from '../parsers/info.parser';
 import { foldProxyShards, isProxyServer, PROXY_DEFAULT_INFO_SECTIONS } from '../parsers/proxy-info.parser';
+import { DIFFERS_BETWEEN_NODES, isNotSameError, proxyConfigKeys } from './proxy-config-keys';
 import { MetricsParser } from '../parsers/metrics.parser';
 import { parseKeyspaceDatabases, type KeyspaceDatabase } from '../parsers/keyspace-databases';
 import { CLUSTER_TOTAL_SLOTS } from '../../common/constants/cluster.constants';
@@ -775,8 +776,11 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
     let hasConfig = true;
     try {
       await this.client.config('GET', 'maxmemory');
-    } catch {
-      hasConfig = false;
+    } catch (error) {
+      // valkey-proxy answers CONFIG, but not for a setting that differs between nodes.
+      if (!(this.isProxy && isNotSameError(error))) hasConfig = false;
+    }
+    if (!hasConfig) {
       this.logger.warn(
         'CONFIG command is not available (common on managed Redis services like AWS ElastiCache). Config monitoring will be disabled.',
       );
@@ -1221,6 +1225,9 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
     return MetricsParser.parseSlotStats(rawStats as unknown[]);
   }
 
+  // Through valkey-proxy, a setting that differs between nodes fails with
+  // "all responses not same". The callers take an error as unknown, where
+  // null would mean the setting is empty or unsupported.
   async getConfigValue(parameter: string): Promise<string | null> {
     const result = (await this.client.config('GET', parameter)) as string[];
     const config = MetricsParser.parseConfigGet(result);
@@ -1228,8 +1235,39 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
   }
 
   async getConfigValues(pattern: string): Promise<ConfigGetResponse> {
+    if (this.isProxy) return this.getProxyConfigValues(pattern);
     const result = (await this.client.config('GET', pattern)) as string[];
     return MetricsParser.parseConfigGet(result);
+  }
+
+  /**
+   * valkey-proxy answers CONFIG GET only when every node gives the same reply,
+   * so a glob over per-node settings (port, dir) always fails. The pattern is
+   * asked as it is first. When the nodes disagree, the PROXY_CONFIG_KEYS it
+   * matches are asked in one CONFIG GET, then one by one, so a setting that
+   * differs between nodes is reported as such and the rest are still read.
+   */
+  private async getProxyConfigValues(pattern: string): Promise<ConfigGetResponse> {
+    const glob = /[*?[]/.test(pattern);
+    const asked = [[pattern], ...(glob ? [proxyConfigKeys(pattern)] : [])];
+    for (const keys of asked) {
+      if (keys.length === 0) return {};
+      try {
+        return MetricsParser.parseConfigGet((await this.client.config('GET', ...keys)) as string[]);
+      } catch (error) {
+        if (!isNotSameError(error)) throw error;
+      }
+    }
+    const keys = asked[asked.length - 1];
+    const pipeline = this.client.pipeline();
+    for (const key of keys) pipeline.config('GET', key);
+    const config: ConfigGetResponse = {};
+    for (const [i, [err, result]] of ((await pipeline.exec()) ?? []).entries()) {
+      if (!err) Object.assign(config, MetricsParser.parseConfigGet(result as string[]));
+      else if (isNotSameError(err)) config[keys[i]] = DIFFERS_BETWEEN_NODES;
+      else throw err;
+    }
+    return config;
   }
 
   async getDbSize(): Promise<number> {
