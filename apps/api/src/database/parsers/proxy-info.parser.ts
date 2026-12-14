@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import { bytesToHuman } from '../../common/utils/bytes-to-human';
 import { InfoParser } from './info.parser';
 
@@ -21,6 +22,16 @@ export const PROXY_DEFAULT_INFO_SECTIONS = [
   'errorstats',
   'cluster',
   'keyspace',
+];
+
+/** The sections the proxy lists once per shard. */
+export const PROXY_SHARD_SECTIONS = [
+  'memory',
+  'persistence',
+  'stats',
+  'commandstats',
+  'errorstats',
+  'latencystats',
 ];
 
 const SHARD_FIELD = /^shard(\d+)_(.+)$/;
@@ -57,23 +68,61 @@ export function isProxyServer(server: Record<string, unknown> | undefined): bool
 /**
  * Folds every section's `shard<idx>_` fields into plain fields. Sections without them are kept as they are.
  * Throws when a shard didn't answer, as the sums would then be missing that shard.
+ * With `shardsOptional`, the per-shard sections were asked only for the node ids:
+ * a shard that didn't answer then leaves them out and keeps the proxy's own run_id.
  */
-export function foldProxyShards(info: Record<string, unknown>): Record<string, unknown> {
+export function foldProxyShards(
+  info: Record<string, unknown>,
+  { shardsOptional = false }: { shardsOptional?: boolean } = {},
+): Record<string, unknown> {
+  try {
+    return foldAllShards(info);
+  } catch (error) {
+    if (!shardsOptional) throw error;
+    const out = { ...info };
+    for (const section of PROXY_SHARD_SECTIONS) delete out[section];
+    const server = out.server as Record<string, string> | undefined;
+    if (server?.run_id) out.server = { ...server, proxy_run_id: server.run_id };
+    return out;
+  }
+}
+
+function foldAllShards(info: Record<string, unknown>): Record<string, unknown> {
   const failed = Number(
     (info.proxy as Record<string, string> | undefined)?.info_shards_failed ?? 0,
   );
   if (failed > 0) throw new Error(`valkey-proxy couldn't read INFO from ${failed} shard(s)`);
   const out: Record<string, unknown> = {};
+  const nodeIds = new Set<string>();
   for (const [name, section] of Object.entries(info)) {
     out[name] =
       section && typeof section === 'object'
-        ? foldSection(section as Record<string, string>)
+        ? foldSection(section as Record<string, string>, nodeIds)
         : section;
   }
+  withShardsInRunId(out.server as Record<string, string> | undefined, nodeIds);
   return out;
 }
 
-function foldSection(section: Record<string, string>): Record<string, string> {
+/**
+ * The proxy's run_id stays the same when a shard fails over or a shard is
+ * added, so the counters summed over the shards jump while the run looks the
+ * same. The run_id is made from the proxy's and the shards' node ids instead,
+ * so it changes as a direct connection's does on a restart. The proxy's own is
+ * kept as proxy_run_id.
+ */
+function withShardsInRunId(server: Record<string, string> | undefined, nodeIds: Set<string>) {
+  if (!server?.run_id || nodeIds.size === 0) return;
+  server.proxy_run_id = server.run_id;
+  server.run_id = createHash('sha1')
+    .update([server.run_id, ...[...nodeIds].sort()].join('\u0000'))
+    .digest('hex');
+}
+
+function foldSection(
+  section: Record<string, string>,
+  nodeIds: Set<string>,
+): Record<string, string> {
   const plain: Record<string, string> = {};
   const byField = new Map<string, string[]>();
   for (const [key, value] of Object.entries(section)) {
@@ -86,6 +135,8 @@ function foldSection(section: Record<string, string>): Record<string, string> {
       if (!/(^|,)status=ok(,|$)/.test(value)) {
         throw new Error(`valkey-proxy couldn't read INFO from ${key}`);
       }
+      const nodeId = /(?:^|,)node_id=([^,]+)/.exec(value)?.[1];
+      if (nodeId) nodeIds.add(nodeId);
     } else {
       plain[key] = value;
     }

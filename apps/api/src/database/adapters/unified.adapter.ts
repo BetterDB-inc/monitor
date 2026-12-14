@@ -6,7 +6,12 @@ import {
   DatabaseCapabilities,
 } from '../../common/interfaces/database-port.interface';
 import { InfoParser } from '../parsers/info.parser';
-import { foldProxyShards, isProxyServer, PROXY_DEFAULT_INFO_SECTIONS } from '../parsers/proxy-info.parser';
+import {
+  foldProxyShards,
+  isProxyServer,
+  PROXY_DEFAULT_INFO_SECTIONS,
+  PROXY_SHARD_SECTIONS,
+} from '../parsers/proxy-info.parser';
 import { DIFFERS_BETWEEN_NODES, isNotSameError, proxyConfigKeys } from './proxy-config-keys';
 import { MetricsParser } from '../parsers/metrics.parser';
 import { parseKeyspaceDatabases, type KeyspaceDatabase } from '../parsers/keyspace-databases';
@@ -696,12 +701,23 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
     if (this.isProxy) {
       // One INFO for all sections, so the proxy asks each shard once. The
       // proxy section says whether every shard answered.
-      const wanted = sections?.length ? sections : PROXY_DEFAULT_INFO_SECTIONS;
-      const askedProxy = wanted.some((s) => s.toLowerCase() === 'proxy');
-      const info = foldProxyShards(
-        InfoParser.parse((await this.client.call('INFO', ...wanted, ...(askedProxy ? [] : ['proxy']))) as string),
+      const wanted = (sections?.length ? sections : PROXY_DEFAULT_INFO_SECTIONS).map((s) =>
+        s.toLowerCase(),
       );
-      if (!askedProxy) delete info.proxy;
+      const extra = wanted.includes('proxy') ? [] : ['proxy'];
+      // The server section's run_id is made from the shards' node ids, which
+      // only the per-shard sections list: errorstats is the shortest. The proxy
+      // answers INFO server alone without the shards, so a shard that is down
+      // doesn't fail that read: the run_id is then the proxy's own.
+      const shardsOptional = !wanted.some((s) => PROXY_SHARD_SECTIONS.includes(s));
+      if (wanted.includes('server') && shardsOptional) {
+        extra.push('errorstats');
+      }
+      const info = foldProxyShards(
+        InfoParser.parse((await this.client.call('INFO', ...wanted, ...extra)) as string),
+        { shardsOptional },
+      );
+      for (const section of extra) delete info[section];
       return info;
     }
     let infoString: string;

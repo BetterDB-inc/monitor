@@ -7,6 +7,7 @@ const PROXY_INFO = [
   'valkey_version:9.1.0',
   'server_mode:standalone',
   'proxy_version:0.1.0',
+  'run_id:proxyrun',
   '',
   '# Clients',
   'connected_clients:3',
@@ -98,6 +99,27 @@ describe('foldProxyShards', () => {
     expect(isProxyServer({ valkey_version: '9.1.0' })).toBe(false);
   });
 
+  it('changes the run id when a shard fails over, and keeps the proxy run id', () => {
+    const server = section('server');
+    expect(server.proxy_run_id).toBe('proxyrun');
+    expect(server.run_id).toMatch(/^[0-9a-f]{40}$/);
+    const failedOver = foldProxyShards(
+      InfoParser.parse(PROXY_INFO.replaceAll('node_id=bbb', 'node_id=ccc')),
+    );
+    const after = failedOver.server as Record<string, string>;
+    expect(after.proxy_run_id).toBe('proxyrun');
+    expect(after.run_id).not.toBe(server.run_id);
+    const again = foldProxyShards(InfoParser.parse(PROXY_INFO)).server as Record<string, string>;
+    expect(again.run_id).toBe(server.run_id);
+  });
+
+  it('keeps the proxy run id when INFO lists no shards', () => {
+    const only = foldProxyShards(
+      InfoParser.parse('# Server\r\nproxy_version:0.1.0\r\nrun_id:proxyrun\r\n'),
+    );
+    expect(only.server).toEqual({ proxy_version: '0.1.0', run_id: 'proxyrun' });
+  });
+
   it('keeps the sections the proxy answers itself', () => {
     expect(section('clients')).toEqual({ connected_clients: '3' });
     expect(section('keyspace')).toEqual({ db0: 'keys=20,expires=2,avg_ttl=0' });
@@ -155,6 +177,24 @@ describe('foldProxyShards', () => {
     expect(() => foldProxyShards(InfoParser.parse(failedShard))).toThrow('shard1');
     const failedSum = `${PROXY_INFO}# Proxy\r\ninfo_shards_queried:2\r\ninfo_shards_failed:1\r\n`;
     expect(() => foldProxyShards(InfoParser.parse(failedSum))).toThrow('1 shard(s)');
+  });
+
+  it("keeps the proxy's run id when a shard did not answer and the shards are optional", () => {
+    const failedShard = PROXY_INFO.replace(
+      'shard1:addr=127.0.0.1:7002,node_id=bbb,status=ok',
+      'shard1:addr=127.0.0.1:7002,node_id=bbb,status=error',
+    );
+    for (const text of [
+      failedShard,
+      `${PROXY_INFO}# Proxy\r\ninfo_shards_queried:2\r\ninfo_shards_failed:1\r\n`,
+    ]) {
+      const partial = foldProxyShards(InfoParser.parse(text), { shardsOptional: true });
+      const server = partial.server as Record<string, string>;
+      expect(server.run_id).toBe('proxyrun');
+      expect(server.proxy_run_id).toBe('proxyrun');
+      expect(partial.memory).toBeUndefined();
+      expect((partial.clients as Record<string, string>).connected_clients).toBe('3');
+    }
   });
 
   it('counts functions and scripts once, and reports the slowest shard to load', () => {
