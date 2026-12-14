@@ -12,6 +12,8 @@ Comprehensive guide to BetterDB's real-time anomaly detection system for Valkey 
 - [Overview](#overview)
 - [How It Works](#how-it-works)
 - [Detected Patterns](#detected-patterns)
+- [Incident Sequence Rules](#incident-sequence-rules)
+- [Per-node coverage](#per-node-coverage)
 - [Severity Levels](#severity-levels)
 - [Monitored Metrics](#monitored-metrics)
 - [Configuration](#configuration)
@@ -330,6 +332,104 @@ Each condition fires once per episode and the tracking state clears when the chi
 
 ---
 
+### RETRY_AMPLIFICATION
+
+**Triggers**: Commands per client keep climbing while connected clients stay flat, error replies or connection churn move with them, and the server is under stress (a P99 latency regression, an error-reply burst or connection churn)
+
+**What it means**: Clients are retrying failed or slow calls, and the retries add load that makes the server slower, which causes more retries. Unlike a transient retry burst, this loop does not settle on its own.
+
+**Detection method**: A *state-based* detector over 60s windows, with a baseline taken from the median of the last 30 quiet windows. It raises no findings until it has collected 10 windows (10 minutes). A window is hot when:
+- Commands per client is at least 1.3× baseline and ops/sec at least 1.2× baseline
+- Connected clients stay within ±15% of baseline
+- At least one stress signal is present: a P99 regression (counted for up to 30 min after the event, matching how often the latency detector re-emits, and dropped once the latency guard sees the command healthy for 5 samples in a row; a verdict from the guard counts for 5 min, and after that the 30-min hold applies), error replies at 3× baseline (minimum 1/s), or reconnects at 3× baseline (minimum 1/s)
+
+A run of hot windows is classified once it reaches 3 windows. It qualifies in either of two shapes:
+- **Rising**: load rises at least 10% across the run, is not falling, and moves with stress *inside the run*. That means Pearson r ≥ 0.5 between commands per client and an error or churn rate that reached its stress level in the run. A P99 regression makes a window hot but cannot qualify a run alone, because organic growth through a fixed pool slows the server in the same way. The minimum rise keeps a 3-point correlation on flat, noisy load from passing.
+- **Step**: the last 3 windows are all at least 2× baseline, the latest is within 10% of their peak, and at least one of them shows retry evidence (an error-reply or reconnect burst). This catches a storm that jumps up, or overshoots and settles, then holds. Latency alone is not enough for a step, because a legitimate batch job through pooled clients looks the same.
+
+Findings carry `pattern: 'rising' | 'step'`. `correlation` is the in-run r for rising findings and `null` for steps.
+
+Runs that end before reaching 3 windows are recorded as transient. A run keeps at most 120 windows: its first and its latest 119. Past that, the correlation and related metrics come from those windows, and the reported length still counts the whole run.
+
+An episode ends after 2 cold windows, or when the monitor misses samples for longer than 2 windows or 3 poll intervals, whichever is longer. Anything shorter counts as the same episode, so a brief blip does not re-alert on the same storm. After a longer gap, a storm that is still running opens a new episode, and its finding fires again after 3 hot windows. If the windows in hand at a gap qualify, the finding is still raised, dated at the end of the episode and attributed to the episode's own span from stored snapshots and the `CLIENT LIST` reads already taken in that span.
+
+- **WARNING** when the run qualifies
+- **CRITICAL** when saturation is active in the latest window. Load and client saturation follow their detectors' live state. Control-plane saturation, rejected-connection and lockout-risk events count for 5 minutes. Ordinary CPU anomalies do not count, because they are relative to the recent mean and can be drops.
+
+If storage is unavailable, the finding stays as one event in memory and the shared persistence outbox retries it with the same ID, timestamp and related metrics. A level change while a save is pending raises a separate event. The `retry_amplification.detected` webhook goes out when the event is first saved, so it waits for the retry. If the outbox gives up on the event, no webhook goes out, and a run that is still hot raises the finding again. The episode's level counts as acknowledged as soon as the finding is raised, not when the save lands, so polls during a pending save do not raise it twice. The acknowledged level drops when the run's level drops, so a run that falls back to WARNING and climbs to CRITICAL again raises CRITICAL again. The outbox giving up on an event also resets it.
+
+When other findings share the correlation window, the group takes the likely cause: control-plane saturation first, then an auth attack or a failover, then a persistence stall, then retry amplification, then replication divergence. Memory growth with evictions also goes ahead of retry amplification, because retries are the side effect there. The retry event stays in the group either way.
+
+**OTLP-pushed instances**: Coverage follows the exporter's own push interval, taken from the median of the last 5 gaps between pushes, so a gap longer than 3 push intervals still counts as missed samples. Pushed metrics carry command, ops, client and connection counters but no error replies, and latency regressions are not tracked for pushed instances, so connection churn is the only stress signal there. Client attribution needs `CLIENT LIST` or stored client snapshots, and neither exists for a pushed instance, so `topContributors` is `null` there.
+
+**Other nodes**: A cluster connection also evaluates every other primary in `CLUSTER NODES`, and a Sentinel connection with data-node credentials evaluates each primary it monitors, using the same node list as [replication divergence](#replication_divergence). Each node keeps its own baseline and alerts on its own, with the node's address as `nodeAddr` and in the webhook `instance`. These nodes are read with `INFO clients`, `INFO memory`, `INFO stats` and `INFO replication` per poll. The reconnect rate comes from `total_connections_received`, but client attribution needs `CLIENT LIST`, so `topContributors` is `null` for them. Latency, saturation and other findings of the connection the node was reached through are not used for it, so its trigger is errors or churn and its level stays `warning`. The status tool lists each of these nodes under `nodes`. Primaries monitored as their own connection are skipped.
+
+**Limitations**: A plateau between 1.3× and 2× baseline that neither rises nor steps is not flagged. Client-side timeouts retried on the same connection, with no error replies or reconnects, leave no retry evidence on the server, so they are not flagged; the run stays a `candidate` in the status tool. The first 10 windows after monitoring starts are not screened, so if monitoring starts during elevated load, those windows raise the baseline and a later episode at a similar level may not be flagged. The baseline corrects itself as quiet windows replace them.
+
+**Client attribution**: The message and the `retry_amplification.detected` webhook name up to five top clients, grouped by client name, then non-default ACL user, then IP. The list interleaves two rankings:
+- Command-rate growth from `CLIENT LIST` `tot-cmds` (Valkey 8+), counting identities at 1.3× or more of their rate just before the episode and at 1 cmd/s or more during it, largest absolute increase first. Connections that opened during the episode count towards their identity, so a client that keeps reconnecting is still measured
+- Reconnect counts from the stored client snapshots, across the whole episode (its newest 30 minutes when it runs longer), counting identities with at least 3 new connections and 1.3× or more of the span before it
+
+Attribution sends no `CLIENT LIST` of its own. It reuses the client analytics poll, which runs on `CLIENT_ANALYTICS_POLL_INTERVAL_MS` (60s by default) on each monitored connection, including between episodes, so the rate just before an episode is known. Readings closer than 30s apart are skipped. If that poll is unavailable or the server stops answering it during an episode, the finding goes out with reconnect counts only. Reconnects come from the snapshots of the same poll. A client that connects, retries and disconnects between two captures does not appear, so short-lived retry connections can be undercounted. The reconnect rate in the trigger still includes them.
+
+A connection is one identity across captures, by client id, address and opening time (`age`): a client caught by `CLIENT LIST` before it ran `CLIENT SETNAME` is counted under the name it set later, in both rankings, and a new connection that a restarted server gives the id and address of an older one (every client of a Unix socket shares the address) is a connection of its own when it opened more than 30s after it. The identity is resolved once over the whole attribution span, the episode and the span before it together, so a connection that was unnamed in the baseline and named during the episode is the same client in both and its churn is not read as growth. The connection count in the newest capture uses the same identities. A connection that is never seen named stays under its user or IP. A new connection counts in the part of the span it opened in, the baseline or the episode, whichever capture first listed it, so both parts are counted the same way and one that opened just before the episode counts once, in the baseline. A connection listed twice in one capture, as when two polls are stored with the same timestamp, counts once. The command rates take the identity the stored captures give a connection, so a rename recorded by a capture that the 30s spacing of the readings skipped names its rate and its reconnects alike.
+
+BetterDB's own connections are recognised by name: `BetterDB-Monitor`, `BetterDB-Agent` and `BetterDB-CLI`, and names that start with one of them followed by `-`, such as the `BetterDB-Monitor-keyscan` key analytics clients. They stay in the captures, so the connection ids their reconnects consume are counted as theirs and not the application's, and are left out of the ranking. The remaining window is a capture taken during one of these connections' handshake, before `CLIENT SETNAME` has run on it: when no later capture lists it with its name, as with a short-lived key analytics client, it is counted under its user or IP.
+
+The stored captures are read for at most the newest 30 minutes of the episode, as long as the detector's own baseline of 30 windows, and for as long a span before the episode; the captures in between are not read, so a long episode is attributed over its newest 30 minutes and compared with the 30 minutes before it started. A read that would aggregate more than 250,000 rows (two 30-minute spans of 60s captures of about 4,000 clients) stops there, in about 0.15s, and the span is shortened to fit: the rows per capture are counted from the index, and the longest span that holds at most 250,000 rows is read instead, the same length on both sides, so the episode keeps its newest captures and the baseline the ones nearest the episode start. Every capture in the span is read whole. With 10,000 clients that is about the newest 12 minutes of the episode and the 12 before it. The span is no shorter than one 60s window on each side; when even that holds more rows, reconnects are not ranked and the finding ranks by command rate only. Either way a warning is logged once per episode with the minutes covered, and the finding's message ends with a short note (`Reconnects ranked over the newest 12 min only.` or `Reconnects not ranked: too many client captures.`). On SQLite the reads run synchronously; the bound holds them to about 2-3 seconds (244,000 rows took 2.2-3.0s on a busy 16-core host, and the three reads of a shortened span 1.9-3.0s in all with 10,000 clients, 2.8-4.0s with 20,000).
+
+The client ids consumed between two captures by connections that no capture lists are split evenly between the identities whose connections all opened in that interval. Each id is counted once: when the connection holding the highest id closes, the ids up to it are not counted again, and only a capture in which every connection opened after the previous one, with a lower highest id, is a server restart from which counting starts over. The interval between the last capture before the episode and the first one in it is split by time: each side counts the part of its ids that matches its share of the interval, so the ids are divided the way the connections are, by when they opened, and a steady pool does not read as episode reconnects. The shares are summed per identity and rounded once, to the nearest connection. The baseline's ids are counted from its first capture: when it is cut after a previous episode, the interval before that capture holds that episode's churn. The even split itself predates the identity rules above and is unchanged: when the monitor's own connections reconnect several times in one interval and one application connection opens after them, the application gets an even share of the monitor's ids, and one connection can reach the 3 reconnects a ranking needs. The stored captures keep a count, the oldest age and the highest id per identity, so without a count of the monitor's own connection opens per interval this case cannot be told from a retrier that keeps reconnecting and holds the newest id; any other split would credit that retrier's reconnects to the clients below it instead.
+
+**Recommended actions**:
+- Add exponential backoff with jitter and a retry budget
+- Put a circuit breaker in front of the instance
+- Set client timeouts above the observed P99
+- Throttle the clients whose command rate grew the most, then shed load until latency recovers. The group's recommendation names them (see [Computed values](#computed-values))
+
+### REPLICATION_DIVERGENCE
+
+**Triggers**: A connected replica's byte gap to the primary keeps growing, stays far behind, or stops draining
+
+**What it means**: The replica is falling behind even if `lag` still looks healthy, because `lag` measures how recently it acknowledged the stream, not how much it has applied:
+- Slow apply path on the replica (CPU, disk or network)
+- Bulk writes or resharding outrunning the replica
+- Replica that stopped applying or acknowledging the stream
+
+**Detection method**: This is a *window-based* detector, not a z-score spike. It compares each replica's offset with the primary's over windows of 30s or three poll intervals, whichever is longer, and emits:
+- **WARNING** when the gap grows across 4 consecutive windows
+- **WARNING** when the replica stays at least 30s behind for 2 windows, and **CRITICAL** at 120s
+- **CRITICAL** when the write rate is back within 20% of its baseline, but the gap has not halved over 4 windows and at its pace so far would take more than 8 windows to clear. Halving the gap restarts the count
+- **CRITICAL** when writes have stopped and the same check on the gap fails, so the replica is not applying the backlog. A window counts as stopped when the replication stream stays under 4 KiB/s, so PINGs count as idle
+- **WARNING** after 2 windows without acknowledgements, and **CRITICAL** after 4. This needs a gap of at least 1 MiB
+
+Gaps under 1 MiB or 5 seconds behind are ignored. Alerts only escalate, and close after 2 windows under those thresholds. See [`replication.divergence` and `replication.recovered`](./webhooks.md) for the webhook payloads.
+
+Replica offsets come from the primary's own `INFO replication`, so detection runs on every connection that reports a primary role, and also on primaries reached through a cluster or Sentinel connection:
+
+- A cluster connection reads `INFO` from every other primary listed in `CLUSTER NODES`, using the same per-node connections as cluster discovery. These connections log in with the cluster connection's own username and password. After a failover the new primary is picked up on the next poll, and open alerts on a node that is no longer a primary are closed. SSH-tunnelled cluster connections still read the other primaries, but the per-node connections dial the `CLUSTER NODES` addresses directly, outside the tunnel; when those reads fail, coverage says the connection is tunnelled. Cluster connections reached through the agent do not read other primaries: the monitor cannot dial them itself.
+- A Sentinel connection reads `INFO` from each primary it monitors, but only when the connection has its own data-node username or password, so the Sentinel credentials are never sent to an address Sentinel reports. Set them under **Data node credentials** when adding the connection (`nodeUsername` and `nodePassword` on `POST /api/connections`). Data nodes that need no `AUTH` still need an explicit setting: tick **Connect to data nodes without a username** and leave the password empty. Without either, none of the Sentinel's primaries are checked; this is logged once per connection and shown as *not covered* (see below), unless every primary is already its own connection or checked by another one. The monitor does not try without credentials: on an authenticated node that would fail on every poll and read as unreachable rather than unconfigured. A data-node password that cannot be decrypted (`ENCRYPTION_KEY` missing or rotated) counts as no credentials. The connection form stores no data-node settings for a certificate-authenticated Sentinel; add one through the API with `nodeUsername` set to `""` to check the data nodes with the client certificate. SSH-tunnelled and agent connections are skipped. When data-node credentials are set but another stored secret (password, TLS key or SSH material) cannot be decrypted, the primaries are not checked either. The list follows `SENTINEL MASTERS`, refreshed every 15 seconds.
+- Primaries that are already monitored as their own connected connection are skipped. Nodes flagged as failed or down are not read, but their open alerts stay open until they leave the topology. Up to 64 primaries are checked per connection, each with a 2 second timeout. Primaries past that limit are left to another connection that reaches them, and alerts of primaries no connection checks are closed. A primary that can't be reached is retried after 1 poll, then after 2, 4 and up to 8 polls, until a read succeeds. Unreachable primaries are logged once, when the count changes. When several connections reach the same primary, such as two registered nodes of one cluster or two Sentinels, only the first checks it. Another connection takes over when the first can no longer read it, or stops polling for 30 seconds.
+
+Alerts from these primaries carry the primary's address as `nodeAddr` and the address in the webhook `instance`, while `connectionId` stays the cluster or Sentinel connection.
+
+**Coverage**: each poll records how many primaries the connection checked, could not reach (flagged down, in retry backoff, or failed to answer), saw refuse the credentials (`WRONGPASS`, `NOAUTH` or `NOPERM`, also while in backoff), skipped past the 64-primary cap, and does not dial at all. A primary the topology flags as down is counted by the one connection that holds it, like a reachable one, so two connections of one topology do not both count it; a connection whose topology still lists that primary as reachable takes it over and reads it, since `fail?` and `s_down` are one seed's view. Only one connection tries such a takeover at a time, and the down holder keeps the primary until that read succeeds, so a takeover read that fails, or is in backoff after one, is not counted by the connection that tried it. Any other primary whose read fails, or that is in backoff after one, is counted unreachable (or as refusing the credentials) by each connection that tried it: a failed read releases the primary so another connection of the topology can take it over on its next poll, and both report it until one reads it. `reason` says why the fan-out dials nothing: `no_sentinel_credentials`, `sentinel_credentials_unreadable` (the data-node password could not be decrypted), `connection_secrets_unreadable` (another stored secret could not be decrypted), `certificate_auth`, `agent_connection` (cluster or Sentinel), `ssh_tunnel` (Sentinel), `fanout_failed` (the cycle failed before the reads, for example on a storage error, or the deployment has no cluster discovery to dial the primaries, which is logged once per connection; these seven count the primaries left unchecked as `notDialed`), `topology_unknown` (`SENTINEL MASTERS` not read yet), `topology_unreadable` (`CLUSTER NODES` or `SENTINEL MASTERS` itself failed on the latest read), `no_targets` (every other primary is its own connection), `covered_elsewhere` (every other primary is claimed by another connection, which reads it or holds it as down; see that connection's coverage) or `not_applicable` (standalone). `reason` is `null` whenever the connection has primaries of its own to count, even if it dialed none of them because each is in backoff or flagged down, so check the counts as well as `reason` for gaps. The counts are recorded as soon as the reads settle, or before the work that precedes them when there is nothing to read. Coverage that no poll has refreshed for 3 poll intervals (at least 30 seconds), such as that of a disconnected connection, is marked stale and its gauges are withdrawn on the next poll of any connection, summary update or API read. The anomaly dashboard shows a notice above the overview when the selected connection's primaries are not, or only partly, covered, when its coverage is stale (unless its last reason is `not_applicable`, `no_targets` or `covered_elsewhere`, which have no per-node checks to stop), or when the coverage cannot be loaded. The counts are returned by [`GET /api/anomaly/coverage`](#get-fan-out-coverage) and exported as `betterdb_anomaly_fanout_primaries{state}` (see [Prometheus metrics](./prometheus-metrics.md#fan-out-coverage-metrics)).
+
+**Replica cross-check**: Before an alert is raised or escalated, the monitor reads `INFO replication` from the replica itself and then from the primary, and compares the replica's `slave_repl_offset` with the primary's `master_repl_offset`. The replica is read through its own connection when it is monitored as one and connected, by node through cluster discovery on a cluster connection, or by address with the data-node credentials on a Sentinel connection that has them. A primary registered from a Sentinel connection uses its Sentinel connection's replica list and credentials. On Sentinel, only replicas listed in `SENTINEL REPLICAS` are dialed, so the credentials never go to an address that only the primary reports. Other replicas are not read.
+
+- If the replica's link is up and it is less than 1 MiB behind, the alert is skipped. The primary's view was stale because the replica's acknowledgements were late. The check runs again on the next window that would alert. A not-acking alert is never skipped this way: the primary still counts that replica as lagging for `min-replicas-to-write` and `WAIT`, and drops it at `repl-timeout`, so the alert is raised with the replica's view added, and the message says its acknowledgements are not reaching the primary.
+- Otherwise the alert is raised, and the message adds the replica's own gap and link status. When the replica's link is up and it reports `slave_read_repl_offset`, the message also says whether it has received data it has not applied yet (slow apply) or has applied everything it received (the stream is not reaching it fast enough).
+- If the replica cannot be read within 2 seconds, the poll has already spent 2 seconds on cross-checks, is not found, or follows a different replication ID than the primary, the alert is raised as before, without the replica's view.
+
+**Recommended actions**:
+- Compare the replica offset gap with the primary write rate over the next few minutes
+- Check replica host CPU, disk and network for a slow apply path
+- Review `client-output-buffer-limit replica` and `repl-backlog-size` against the write rate
+- If bulk writes or resharding are driving it, throttle them until the replica catches up
+
+**Example scenario**: A bulk import writes faster than a replica can apply. The gap grows for four windows while `lag` stays at 0, and a WARNING fires. The import ends and the write rate returns to baseline. Four windows later the gap has not halved and would take more than eight further windows to clear, so the alert escalates to CRITICAL.
+
+---
+
 ### UNKNOWN
 
 **Triggers**: Anomalies that don't match any defined pattern
@@ -346,6 +446,58 @@ Each condition fires once per episode and the tracking state clears when the chi
 - Correlate with external monitoring data
 
 **Example scenario**: `fragmentation_ratio` spikes to 2.5 with no other metrics affected.
+
+## Incident Sequence Rules
+
+Anomalies on one connection, or one cluster, are grouped into incidents. An incident stays open while events keep arriving within two minutes of each other, for at most 30 minutes. A sequence rule recognises a known chain of failures inside an incident, adds its diagnosis and recommendations, and keeps a later step in the same incident across a quiet gap, as long as the rule's span and the incident's 30-minute limit allow it.
+
+A rule's span is measured from its earliest matched event to its latest, using the time each event is stamped with. It is not how long a signal stays open: a warning raised earlier than the span allows does not count, however long it stays active. Optional signals are taken in when they are stamped within one span of the first step, before or after it. One optional signal can be taken into every match of a rule it falls within. An optional signal also joins an incident across a quiet gap once the rule has matched in it, when it is stamped within one span of that match's first step.
+
+Steps count in order: each step must come after the steps before it, within the span. A step with a lead may also come before the steps before it, by up to its lead. A later step alone never joins or extends an incident. A lead step joins across a quiet gap once the steps before the step it may precede were seen. A first step joins an incident across a quiet gap only when the incident already holds a lead step of the rule, stamped within that lead. Rules marked "same connection" only chain events from one connection. The others chain events from any node of the same cluster. When two rules match the same incident and give the same recommendation, it is listed once, on the first match.
+
+A metric marked ↑ only counts when it rose. A drop in that metric does not fill the step or optional signal, so a fall in ops/sec cannot stand in for a write rise. An event whose direction is not known, such as an incident's first event read back from storage, still counts.
+
+A compound rule replaces the rules it combines. When `reshard_divergence_pressure` matches, a `reshard_under_writes` or `divergence_under_pressure` match that shares a step event with it is not listed. Optional signals they share do not count, so the incident shows one diagnosis instead of two. A sequence group recorded for one of those rules before the compound rule matched stays recorded.
+
+Each recorded match sends one `anomaly.sequence.detected` webhook (Pro) with the diagnosis, the recommendations and, when `FRONTEND_URL` is set, a link to the incident. A compound rule that replaces an earlier match sends a second alert. Nothing is sent on recovery, and nothing is sent while the match cannot be stored; the alert goes out once the save succeeds. See the [webhook payload](./webhooks.md#anomalysequencedetected-pro).
+
+| Rule | Steps | Lead | Optional | Span | Same connection |
+| --- | --- | --- | --- | --- | --- |
+| `recovery_amplification` | `resync_escalation` → `fork_memory_risk`, `repl_buffer_pressure`, `memory_used`↑, `memory_overhead` or `output_kbps`↑ | — | `connection_churn`↑ | 10 min | yes |
+| `divergence_under_pressure` | `ops_per_sec`↑ or `input_kbps`↑ → `replication_divergence` → `memory_used`↑, `memory_overhead` or `repl_buffer_pressure` | pressure step: 15 min | `evicted_keys`↑, `evicted_clients`↑, `fork_memory_risk` | 15 min | yes |
+| `reshard_under_writes` | `reshard_shard_skew` → `replication_divergence` | — | `command_p99` | 15 min | no |
+| `reshard_divergence_pressure` | `reshard_shard_skew` → `replication_divergence` → `memory_used`↑, `memory_overhead` or `repl_buffer_pressure` | pressure step: 15 min | `ops_per_sec`↑, `input_kbps`↑, `command_p99`, `evicted_keys`↑, `evicted_clients`↑, `fork_memory_risk` | 15 min | yes |
+| `retry_storm` | `command_p99`↑, `error_replies`↑ or `connection_churn`↑ → `retry_amplification` | — | `client_saturation`, `load_saturation`, `rejected_connections`, `client_lockout_risk` | 10 min | yes |
+| `backlog_exhaustion` | `backlog_coverage_risk` → `resync_escalation` | `resync_escalation`: 5 min | — | 30 min | yes |
+
+Why each span is that long:
+
+- **recovery_amplification**: the cost of a full resync (fork, buffers, output) shows up within minutes of the escalation. Later pressure is unrelated.
+- **divergence_under_pressure**: divergence needs its warm-up and at least two closed 30s windows after the write rise, and replica buffers grow minutes after that. The divergence detector counts memory and buffer pressure seen since its divergence span began, so pressure may come before the divergence anywhere in the span.
+- **reshard_under_writes**: skew only fires during an active reshard, so the rule starts there. Replicas of the busy shards fall behind over the same minutes the divergence detector needs.
+- **reshard_divergence_pressure**: it combines `reshard_under_writes` and `divergence_under_pressure`, so it keeps their 15 minute span and the pressure step's lead. All three must come from the same node. A skew on one shard and divergence on another can still match `reshard_under_writes`, which chains events from any node of the cluster. Each failure slows the others' recovery: slot migration adds writes the lagging replicas must apply, the unapplied writes hold memory and buffer space on the primary, memory pressure can fail slot imports and keep the reshard running, and a full replica buffer drops the link and forces a resync.
+- **retry_storm**: retry amplification needs a sustained run of hot polls after the slow commands, errors or reconnects that start it. A retry amplification alert that names reconnects as its trigger fills both steps on its own, because the retry detector reads connection churn itself and a separate `connection_churn` alert often never fires, as on a fan-out primary. Saturation shows up within minutes of it or it has another cause. It is optional, because a retry loop that the server still absorbs is worth naming too, and it may come before the retry amplification anywhere in the span, since the retry detector rates a storm critical on saturation it already holds.
+- **backlog_exhaustion**: a coverage warning can be raised well before the disconnect that exhausts it, so this rule allows the full incident span from the warning to the resync. A resync escalation is stamped with the time the replica disconnected, up to five minutes before it is raised, so it may be stamped up to five minutes before the coverage warning.
+
+`reshard_shard_skew` fires when one shard's ops/sec, CPU, memory or write P99 is far above the others during a reshard, so it does not always mean slower writes. A `command_p99` regression is taken in as an optional step when there is one. A replica disconnect is stamped on `resync_escalation`, so it needs no step of its own. There is no general out-of-memory signal. Evictions and fork memory risk stand in for it.
+
+## Per-node coverage
+
+When a cluster or Sentinel group is registered through one connection (the seed), the seed runs every detector. Every other primary it reaches, up to 64, is read in parallel on each poll and runs:
+
+- replication divergence
+- retry amplification, without client names: the alert says client names are not available because the node is not a registered connection
+- backlog coverage risk and resync escalation
+- fork memory risk
+- replica output-buffer pressure, without the per-replica Prometheus gauge
+- reshard pressure, including write P99 read from `INFO latencystats` at most every 30 seconds
+- primary without replicas, without the early CRITICAL for persistence being off
+
+Events from these primaries carry `nodeAddr`. Same-connection sequence rules (`backlog_exhaustion`, `recovery_amplification`) and the correlated signals on a divergence alert group them per node, so a non-seed shard's fork or output-buffer pressure shows on that shard's divergence, not the seed's. `divergence_under_pressure` cannot match on a non-seed shard, because its first step is a z-score write-rate spike, which only runs on registered connections.
+
+A node's divergence, backlog coverage, resync escalation, fork memory and output-buffer events close when it leaves the topology, is claimed by another connection, or is registered as its own connection, and when the seed is removed. Retry amplification alerts are not closed this way; they stay open, as they do on the seed. Open backlog coverage, resync escalation, fork memory and output-buffer events are picked up again per node after a restart, so a node that is still at risk does not raise a duplicate, and the events of a node that did not come back are closed. An output-buffer event is picked up for the replica it was raised on, and a picked-up resync-loop event keeps its 5 minute cooldown. Events of a node whose seed is removed before they are picked up are closed too.
+
+Each command to a primary gets 2 seconds of its own. One that does not answer in time drops that primary's connection once the poll's other commands on it have answered or timed out, so the next poll starts on a fresh one instead of queueing behind it. A primary that cannot be reached is backed off and logged as unreachable; none of the checks above run on it until it answers again. Z-score metrics and the other state-based detectors run only on registered connections. Register a node to get them. A primary whose replication ID matches a registered primary is treated as that connection and skipped, so a node Sentinel reports by IP is not checked twice when it is registered by hostname. The skip lasts while that connection is connected and polling; once it disconnects, or goes three poll intervals (at least 30 seconds) without a poll, the fan-out checks the primary again.
 
 ## Severity Levels
 
@@ -398,11 +550,16 @@ Some metrics have custom thresholds beyond Z-score:
 
 | Metric | Warning Threshold | Critical Threshold | Consecutive Required | Cooldown |
 |--------|-------------------|-------------------|---------------------|----------|
-| `acl_denied` | 10 events | 50 events | 2 | 30s |
+| `acl_denied` | 10/s | 50/s | 2 | 30s |
 | `slowlog_last_id` | - | - | 1 | 30s |
 | `memory_used` | - | - | 3 | 60s |
 | `evicted_keys` | - | - | 2 | 30s |
 | `fragmentation_ratio` | 1.5 | 2.0 | 5 | 120s |
+| `error_replies` | 200/s | 2000/s | 2 | 60s |
+
+`acl_denied`, `evicted_keys` and `keyspace_misses` read lifetime counters from `INFO stats`, so the detectors see the per-second rate since the previous poll, and absolute thresholds apply to that rate. A z-score spike below a per-second floor (`acl_denied` 1/s, `evicted_keys` 10/s, `keyspace_misses` 50/s) is ignored, so an occasional eviction or denial on an otherwise quiet server does not alert; absolute thresholds still apply below the floor. The first poll of a connection only records the counter. A counter that goes backwards (server restart, `CONFIG RESETSTAT`), or a change in the server's `run_id` (the connection now reaches a different server process, for example after a failover behind a Service), is treated as a reset: that poll adds no sample and the next poll measures from the new value. Absolute threshold overrides saved before this change keep their numbers but now mean events per second; BetterDB logs a warning at startup when any exist for these metrics.
+
+`error_replies` needs at least 20/s to alert. On a quiet instance almost any burst scores a high Z-score, so a Z-score alone only reaches warning here, and critical needs the absolute threshold.
 
 ## Monitored Metrics
 
@@ -446,17 +603,17 @@ Some metrics have custom thresholds beyond Z-score:
 **Note**: Previous versions used `SLOWLOG LEN` (`slowlog_count`), which saturates at `slowlog-max-len` (default 128). Using `slowlog_last_id` delta avoids this blind spot.
 
 ### acl_denied
-**What it measures**: Sum of rejected connections and ACL auth denials
+**What it measures**: ACL authentication denials per second
 **Why anomalies matter**: Security concern - possible brute force or misconfig
-**Typical baseline**: 0-5 (should be very low normally)
-**Source**: `INFO stats.rejected_connections + stats.acl_access_denied_auth`
-**Config**: Custom thresholds (WARNING: 10, CRITICAL: 50, 2 consecutive, 30s cooldown)
+**Typical baseline**: 0 (should be very low normally)
+**Source**: `INFO stats.acl_access_denied_auth` (per-second rate between polls). Refused connections (`rejected_connections`, maxclients) have their own detector.
+**Config**: Custom thresholds (WARNING: 10/s, CRITICAL: 50/s, 2 consecutive, 30s cooldown)
 
 ### evicted_keys
-**What it measures**: Total number of keys evicted due to maxmemory
+**What it measures**: Keys evicted due to maxmemory, per second
 **Why anomalies matter**: Indicates memory pressure and cache thrashing
 **Typical baseline**: 0 (ideally), or consistent low rate
-**Source**: `INFO stats.evicted_keys`
+**Source**: `INFO stats.evicted_keys` (per-second rate between polls)
 **Config**: Custom thresholds (2 consecutive, 30s cooldown)
 
 ### blocked_clients
@@ -466,10 +623,10 @@ Some metrics have custom thresholds beyond Z-score:
 **Source**: `INFO clients.blocked_clients`
 
 ### keyspace_misses
-**What it measures**: Total number of failed key lookups
+**What it measures**: Failed key lookups per second
 **Why anomalies matter**: Poor cache hit rate impacts application performance
-**Typical baseline**: Varies widely (track hit ratio instead)
-**Source**: `INFO stats.keyspace_misses`
+**Typical baseline**: Varies widely with read load
+**Source**: `INFO stats.keyspace_misses` (per-second rate between polls)
 
 ### fragmentation_ratio
 **What it measures**: Allocator fragmentation ratio, preferring `allocator_frag_ratio` with fallback to `mem_fragmentation_ratio`
@@ -493,6 +650,259 @@ Some metrics have custom thresholds beyond Z-score:
 **Source**: `INFO persistence` (`rdb_bgsave_in_progress`, `current_save_keys_processed`/`current_save_keys_total`, `rdb_current_bgsave_time_sec`, `rdb_last_bgsave_status`, `aof_rewrite_in_progress`, `aof_current_rewrite_time_sec`, `aof_last_bgrewrite_status`)
 **Detection method**: State-based detector (not z-score based). Emits CRITICAL on frozen key progress, an elapsed-time ceiling, or an `ok` to `err` status transition, and WARNING on a long-running-but-advancing child. See the [PERSISTENCE_STALL pattern](#persistence_stall) for thresholds.
 
+### replication_divergence
+**What it measures**: Bytes each connected replica is behind the primary, and how many seconds that is at the current write rate
+**Why anomalies matter**: A replica can fall behind while `lag` stays low, which risks data loss on failover and full resyncs
+**Typical baseline**: Near zero
+**Source**: `INFO replication` (`master_repl_offset`, `slaveN` or `replicaN` offset, state and lag)
+**Detection method**: Window-based detector (not z-score based). See the [REPLICATION_DIVERGENCE pattern](#replication_divergence) for thresholds. The anomaly page shows each replica's status. Divergence sends `replication.divergence` instead of `anomaly.detected`.
+
+### connection_churn
+**What it measures**: New connections per second, and new connections per command
+**Why anomalies matter**: Clients reconnecting instead of reusing connections waste CPU on connection setup and TLS handshakes, and the client count doesn't show it
+**Typical baseline**: Low on pooled workloads
+**Source**: `INFO stats.total_connections_received`, `INFO stats.instantaneous_ops_per_sec` and `INFO clients.connected_clients`
+**Detection method**: Z-score spike detector (warning 3.0, critical 5.0, 2 consecutive samples, 60s cooldown). Only fires at 10 or more new connections per second while `connected_clients` stays flat, with under 10% of the new connections retained, and only when new connections per command spike too. Clients that open a connection per request, such as PHP-FPM or serverless functions, stay quiet during a traffic surge because connections rise with commands. A storm that reissues the same commands per connection looks the same and also stays quiet.
+
+### raft_health
+**What it measures**: Raft elections and quorum on Valkey Cluster V2
+**Why anomalies matter**: Repeated elections point to an unstable primary or a split network, and a lost quorum freezes writes
+**Typical baseline**: No elections
+**Source**: `CLUSTER INFO` (`cluster_raft_*` fields)
+**Detection method**: State-based detector (not z-score based). Three elections inside 60 seconds raise a flapping warning, which resolves after 60 seconds with no new election. A node that can't reach a leader raises a critical event, which resolves when quorum returns. A connection that leaves Raft resolves both.
+
+### primary_without_replicas
+**What it measures**: Whether a primary that normally has replicas still has one in sync
+**Why anomalies matter**: While no replica is in sync, the primary holds the only copy of the shard. With persistence off, losing it loses the shard's data. A Kubernetes operator roll that restarts both replicas of a shard before either is back in sync produces this window on every shard
+**Typical baseline**: At least one replica in `state=online`
+**Source**: `INFO replication` (`role`, `connected_slaves`, `slaveN` or `replicaN` state) of the primary, and the node's own line in `CLUSTER NODES` for its slots
+**Detection method**: State-based detector (not z-score based). A WARNING is raised once the primary has had no replica in `state=online` for 5 seconds, and a CRITICAL once that has lasted 30 seconds. A replica that is attached but still syncing (for example `state=wait_bgsave`) does not count. Both events resolve after one connection sees a synced replica on 2 polls in a row. A replica that is in sync for a single poll does not restart the 30 seconds. An event resolved by hand while the primary still has no synced replica is raised again on the next poll. The message names the primary, its slots, how long the window has lasted and the attached, synced and expected replica counts:
+
+```
+CRITICAL: Primary 10.244.4.28:6379 (90735665) for slots 4096-5460 has had no synced replica for 31 s (0 attached, 0 synced, 2 expected). Persistence is off, so losing this node now loses its data. If a rolling update is in progress, pause it until a replica reports master_link_status:up.
+```
+
+It only fires for a shard that is expected to have replicas. The expected count is the highest `connected_slaves` the monitor has seen on that shard. It rises at once and is lowered only after 24 hours without seeing it, at which point an open event resolves. A standalone instance or a shard that never had a replica is never reported. Neither is a shard whose replicas were already missing when the monitor first saw it, because nothing is expected yet.
+
+In a cluster, only a primary that owns slots is checked. A restarted node that reports `role:master` with no slots is not a primary at risk. One event per level is open per shard, whichever connections observe it: the connection that reads the cluster, a connection registered for the node itself, or both. The shard is identified by its slot ranges, so a failover or a primary that returns under a new address continues the same episode. A reshard changes the slot ranges of a shard, not its primary, so the shard keeps its expected replica count and its open events. A primary that only took slots from another shard is tracked as a new shard.
+
+Outside a cluster, a primary is identified by its replication ID. Its own connection and [per-node coverage](#per-node-coverage) read the same ID, so they share one episode, and a connection that takes the primary over from another one continues it, also after the monitor restarts. A connection keeps the episode when the primary restarts and gets a new replication ID. A replica that is promoted starts with the replica count its former primary was expected to have, so it is reported when a failover leaves it without a replica.
+
+The CRITICAL is raised at 5 seconds instead of 30 when no replica is attached at all and persistence is known to be off: `aof_enabled:0` and an empty `save`. `save` is read with `CONFIG GET` by the config drift check. When it cannot be read, or when the primary is read through another connection's [per-node coverage](#per-node-coverage), persistence counts as unknown and the CRITICAL waits for 30 seconds.
+
+The detector is not held back during a planned rolling update, because that is when the window appears. If no connection observes the shard for 5 minutes, its open events are closed. They are also closed when the last connection that observed the shard is removed. The expected replica count is kept, so a connection added in its place still alerts when the replicas are already gone.
+
+The thresholds are set with `ANOMALY_PRIMARY_NO_REPLICA_WARN_MS` and `ANOMALY_PRIMARY_NO_REPLICA_CRIT_MS`. Set one to `0` to turn that level off, or both to turn the detector off. The early CRITICAL for persistence being off is raised at the WARNING threshold, so with that threshold at `0` it is off too and the CRITICAL waits for its own threshold.
+
+### hot_shard
+**What it measures**: CPU time per second on the slots of each shard, compared with the other shards of the cluster
+**Why anomalies matter**: One shard carrying far more than the others is the first to saturate, while the cluster as a whole still looks healthy
+**Typical baseline**: Shards within a small factor of each other
+**Source**: `CLUSTER SLOT-STATS` on every primary, read by the Prometheus poll (the [shard load metrics](prometheus-metrics.md#cluster-shard-load-metrics-valkey-80))
+**Detection method**: State-based detector (not z-score based). A shard is hot when its CPU rate is at least 2 times the cluster median and at least 100,000 CPU microseconds per second (10% of a core). A WARNING is raised once that has held for 60 seconds. It stays open while the shard is at least 1.5 times the median and at least three quarters of the floor, and resolves below that. One event is open per shard. The message names the shard, its address and its top slots by CPU.
+
+The network rate of a hot shard (bytes in plus bytes out) is reported with it as detail, and its share of the cluster's bytes is in the message, but it never raises an event. Bytes out count the replication stream once per replica, so a shard with more replicas, or more writes to replicate, sends more without serving more clients.
+
+The check needs three or more primaries that own slots, and Valkey 8.0+ with `cluster-slot-stats-enabled yes` on every node. It runs on the connection that reads the whole cluster, so a cluster whose nodes are registered one by one as separate connections is not checked. It is also off under the `vitals` export profile and with `METRICS_SLOT_STATS_TOP_N=0`, because the shard load is not measured then.
+
+Nothing is raised, and open events are kept as they are, while slots are moving: during a reshard, for two samples after a slot changes owner, and after a counter reset. `reshard_shard_skew` covers the reshard itself. A slot migration in flight, atomic or legacy, only delays a new event: the 60 seconds start over, and an open event can still resolve. An event that is resolved by hand is raised again only while its shard is at least 2 times the median, and a migration in flight delays that in the same way. The same holds when the monitor cannot ask every primary whether a slot is migrating. A failed or suspect primary that owns no slots is not asked and does not count. On Valkey 9.0+ that includes a monitoring user that may not run `CLUSTER GETSLOTMIGRATIONS`: no new event is raised until it is allowed (see [Minimum ACL](minimum-acl.md)). On Redis 8.4+ a monitoring user that may not run `CLUSTER MIGRATION` is treated differently: events are raised as usual, but its migrations are not seen, so an event can be raised and a rebalance plan suggested while one runs (see [`slot_migration`](#slot_migration)). A Redis import that has kept failing for 10 minutes no longer delays an event once its [`slot_migration_stuck`](#slot_migration_stuck) warning is open. When no complete shard load sample arrives for 5 minutes, or `INFO` or `CLUSTER NODES` cannot be read for that long, open events are closed. That happens for example when one primary keeps failing. A connection that is disconnected is not polled at all, so its open events stay as they are until it is polled again.
+
+**Hot keys**: when the hot primary runs an LFU `maxmemory-policy` (`allkeys-lfu` or `volatile-lfu`), the event also names the hottest keys of the shard. Right before a new event is raised, and at most every 5 minutes while it stays open, BetterDB asks the hot primary for the first 500 key names of each of the shard's top 3 slots (`CLUSTER GETKEYSINSLOT`) and reads the access frequency of each name (`OBJECT FREQ`). That is at most 3 commands plus 1,500 `OBJECT FREQ` calls in 7 round trips, with a 2 second limit for the whole read. It runs no `KEYS` and no `SCAN`, and reads no value. The 10 keys with the highest frequency are kept, and the first 3 go into the message:
+
+```
+Hot shard 3f2a9c1e at 10.0.0.1:6379: CPU 3.1x the cluster median (61% of the cluster's slot CPU) for 60s. Top slots by CPU: 1234 (62% of the shard), 88 (9%). Hot keys: "user:42" (freq 255), "cart:{9}" (freq 201).
+```
+
+`freq` is the server's LFU counter, not a request count. It runs from 0 to 255, grows logarithmically with access and decays over time, so several keys tied at 255 are normal. It ranks keys against each other; it does not measure their load.
+
+What the read can miss, and when it is skipped:
+
+- `CLUSTER GETKEYSINSLOT` returns the first 500 names of a slot, not the hottest. In a slot with more keys the hottest one can be missed. Compare `keysSampled` with the `keyCount` of the top slots to see how much was covered.
+- Without an LFU policy the node keeps no access frequency. The read stops at the first refusal, normally after one `OBJECT FREQ`.
+- The monitoring user may lack the two commands (see the [minimum ACL](minimum-acl.md#hot-shard-keys)), the read may time out, the node may answer with another error such as `CLUSTERDOWN` or `LOADING`, or the connection may reach the cluster through an agent, which does not dial the nodes.
+
+In the last two cases the event is raised without key names, the detail has `keySource: "unavailable"` and a `keyNote` with the reason, and the reason is logged once per connection. A later read of an open event that fails, or gets no name, does not take away the names of an earlier one: the detail keeps them with `keySource: "lfu"` and the `keysSampledAt` of the read they come from, and `keyNote` says that the last read gave none and why. The next read is 5 minutes later either way. A name that is not valid UTF-8 is still read, and is shown with replacement characters.
+
+**Key names leave the database with the message.** The message is stored with the event, written to the API log and sent to every webhook subscribed to `anomaly.detected`. It carries at most 3 names, each cut to 64 characters, with control and invisible characters written as `\xNN` or `\u{NNNN}` and quotes escaped. It is written once, when the event is raised; later reads only update the detail. The full list of up to 10 names is returned by [`GET /api/anomaly/hot-shards`](#get-hot-shards) only.
+
+**A capture can show the keys when the read cannot.** When the event has no key names and the monitor connects to the cluster nodes directly, the message ends with one more sentence, for example `Key names are not available (no LFU policy); a capture on this primary can show them.`, and the detail has `captureAvailable: true`. Nothing is started for you: a person starts a [MONITOR capture](monitor.md) on the hot primary.
+
+- In the UI, the Anomalies page shows a notice for each open hot shard without key names, with a **Capture on hot primary** action. The notice does not depend on the selected date range. The action opens the usual start dialog at a duration of 10 seconds instead of 30, which can be changed. The capture stays on the hot primary: the dialog offers no other node and no fan-out. The session page then lists the **Top keys in this capture**.
+- By API, take `shardId` from [`GET /api/anomaly/hot-shards`](#get-hot-shards) and send it as `targetNodeId`:
+
+  ```http
+  POST /api/monitor/sessions
+  Content-Type: application/json
+
+  { "connectionId": "<connection-id>", "targetNodeId": "<shardId>", "durationMs": 10000 }
+  ```
+
+  Then read `topKeys` from `GET /api/monitor/sessions/<session-id>/cross-reference?baseline=24h`.
+
+**Rebalance suggestion**: every open hot shard carries a suggestion, shown in a panel at the top of the Anomalies page, in the `rebalance` field of [`GET /api/anomaly/hot-shards`](#get-hot-shards) and in the `get_hot_shards` MCP tool. It is advice only. BetterDB moves no slot and sends nothing to the cluster for it beyond reads.
+
+The suggestion is one of two things:
+
+- A **plan**: slot ranges to move off the hot shard, the shard each range goes to, and the projected CPU of every shard before and after. It picks the ranges with the fewest keys that carry enough CPU, at most 8 ranges, and the coldest healthy shards as targets, an empty primary first and a shard in the hot shard's availability zone first on a tie. It uses as few targets as will do, at most 4. No target ends above 0.8 of a core or above 1.25 times the projected median: slots move whole, so the planner checks the load of the real ranges and takes slots back off a target that would end over the line. `effect` is `resolves` when the hot shard ends at or under 1.25 times the projected median, and `headroom` when the move only frees at least 25% of the shard's CPU.
+- **No plan**, with a `reason`, when moving slots will not help or should wait:
+
+  | `reason` | Meaning |
+  | --- | --- |
+  | `key_level` | One or a few slots carry the load: the slots that each take at least 20% of the shard's CPU add up to 0.8 of a core or more, or the rest of the slots carry under 25% of the shard's CPU. A slot cannot be split, so the fix is at the key: client-side caching, reads from replicas, or splitting the key. `pinnedSlots` lists them. |
+  | `cluster_hot` | All the other shards together cannot take even 25% of the shard's CPU without going over 0.8 of a core or over 1.25 times the projected median. Add a shard. |
+  | `too_many_targets` | The other shards have room, but not within 4 targets: the load would have to be spread over more shards than one suggestion covers. |
+  | `no_target` | No other healthy primary can take slots. |
+  | `unhealthy_node` | A primary that owns slots is failed or suspect. A failed or suspect primary with no slots, such as a node ID the cluster still lists until `CLUSTER FORGET`, does not block a plan and is never a target. |
+  | `migration_running` | A slot migration or reshard is running, or the monitor could not ask every primary before it made a new suggestion. |
+  | `settling` | Slots changed owner and the slot load is still being measured, or a shard in the last measurement is no longer a primary. |
+  | `slots_scattered` | The shard's slots are in too many small ranges to move enough load in 8 ranges. |
+  | `covered_by_other_plan` | The plan for another hot shard, once applied, leaves this shard at or under 1.25 times the median, so it gets no plan of its own. `coveredBy` lists those hot shards, each with `shardId` and `nodeAddr`: apply their plans first. |
+  | `conflicts_with_other_plan` | No plan for this hot shard fits next to the plans made before it: with all of them applied, a target or a hot shard that an earlier plan resolves would end over 1.25 times the median. It is also the answer when the loads those plans leave give this shard no plan, but the measured loads would. `conflictsWith` lists the hot shards whose plans are in the way, each with `shardId` and `nodeAddr`: apply their plans first, and this shard is planned again from the loads they leave. |
+
+  For `key_level` and `cluster_hot` the event message ends with the reason, for example `Rebalancing will not help: slot 9189 alone is 81% of this shard's CPU. Consider client-side caching, reads from replicas, or splitting key "session:global".` For `no_target`, `too_many_targets` and `slots_scattered` it ends with a short `No rebalance is suggested ...` sentence. The message is written once, when the event is raised, so `unhealthy_node`, `migration_running` and `settling`, which can pass while the event stays open, are never written into it. Neither are `covered_by_other_plan` and `conflicts_with_other_plan`, which change whenever the plan of another shard is made again or withdrawn. Read those from the API or the MCP tool.
+
+A slot that is at least 20% of the shard's CPU is never part of a plan: it would only move the problem. Neither is a slot that carries more CPU than any target has room for. `pinnedSlots` lists both kinds. The projection assumes that a slot's load moves with it one for one.
+
+When several shards are hot, their plans are made one after another, in the order the hot shards are listed, and each plan starts from the loads and the slot counts the plans before it leave, so an empty primary that an earlier plan fills counts in the median of the later ones. The `before` numbers of a later plan already count the slots an earlier plan moves, so two plans never fill the same room on a target twice. Such a plan names the earlier hot shards in `plannedAfter`; the list is empty for a plan that starts from the measured loads. The panel says so under the table of such a plan. A hot shard that is over 1.25 times the measured median, but at or under it once the earlier plans are counted, gets `covered_by_other_plan` and not `settling`; the panel names the shard whose suggestion to apply first.
+
+Each new plan is checked together with the plans before it: with all of them applied, no target and no hot shard that a plan resolves may end over 1.25 times the median of that final state. A later plan that fills another empty primary can fail that check, because the new slot owner pulls the median down under the earlier plans. That plan is then made again without the primaries that are still empty, and when that one fails the check too the shard gets `conflicts_with_other_plan`, and the panel names the shard whose suggestion to apply first. Only what the new plan takes over the line counts: a kept plan that the load has since moved over the line on its own is not held against the plans made after it. `conflictsWith` names the earlier plans that move slots to a shard the new plan would take over the line, or that resolve a hot shard it would take over the line. When there is no such plan it names the ones that share a target with the new plan, and when there is none of those either, all of them.
+
+A later hot shard that gets no plan from the loads the earlier plans leave is planned once more from the measured loads alone. When that gives a plan, the answer is `conflicts_with_other_plan`. When it does not, the answer is the one from the measured loads, `key_level` for example, so a reason and its `pinnedSlots` never describe loads that exist only after plans that nobody has applied.
+
+A plan lists `warnings`, none of which block it: `source_fork` (the hot shard forks for the snapshot while it is the busiest node), `fewer_replicas` (the target has fewer replicas than the hot shard), `target_memory` (the keys moved, at the hot shard's average key size, would take the target past 80% of its `maxmemory`; `memoryShare` is the estimate) and `memory_unknown` (the target has no `maxmemory`, or `INFO` could not be read on it or on the hot shard). The estimate of a plan with `plannedAfter` also counts the keys those earlier plans bring to the same target, each at the average key size of its own hot shard, and is `memory_unknown` when one of those hot shards cannot be read.
+
+A plan also says whether the cluster has one command that does the move, in `support`, and gives the command text in `commands`. BetterDB sends it only when an admin runs the plan (see [Running a plan](#running-a-plan)); otherwise it is there to copy.
+
+| `support` | Meaning | `commands` |
+| --- | --- | --- |
+| `valkey_atomic` | The hot shard and every target run Valkey 9.0 or later. | One `CLUSTER MIGRATESLOTS` for the whole plan, to run on the hot shard. The server starts all of its moves or none. |
+| `redis_atomic` | The hot shard and every target run Redis 8.4 or later. | One `CLUSTER MIGRATION IMPORT` per target, to run on that target. |
+| `none` | A shard of the plan runs an older version, or they run different servers. There is no atomic command; BetterDB does not script the `SETSLOT` and `MIGRATE` steps. | Empty. |
+| `provider_managed` | The host name of the connection is that of a managed service (ElastiCache, Memorystore, Redis Cloud, Upstash), or a shard of the plan reports a Redis Software or Redis Cloud build (`redis_build_id` in `INFO` contains `redislabs`), which covers such a cluster on its own host name. Nothing else decides it: not the `os` a shard reports, and not `MONITOR_PROVIDER_OVERRIDE`. Use the provider's own resharding. | Empty. |
+| `unknown` | `INFO` could not be read on a shard of the plan, so the version is not known. | Empty. |
+
+#### Running a plan
+
+On Valkey 9.0 and later an admin can run a plan from the panel. Running is off unless the monitor is started with `BETTERDB_SLOT_MIGRATION=true`, and it is never started on its own. `rebalance.execution` on a plan says whether it can run: `{ "available": true }`, or `available: false` with the first `blockedBy` that applies, in this order:
+
+| `blockedBy` | Meaning |
+| --- | --- |
+| `flag_off` | `BETTERDB_SLOT_MIGRATION` is not `true`. |
+| `provider_managed` | The connection is a managed service; use the provider's resharding. |
+| `unsupported_server` | `support` is not `valkey_atomic`. Redis 8.4+ plans stay copy-only. |
+| `not_dialed` | The monitor does not connect to the cluster nodes itself (an agent or an OTLP-ingested connection). |
+| `migration_running` | A slot migration is running, or a run from this monitor is starting or running on the connection. |
+| `plan_outdated` | A start of this plan found that the slots or the nodes changed. It clears when the plan is made again. |
+| `server_refused` | The server refused `CLUSTER MIGRATESLOTS` for this plan, did not answer it in time, or the connection closed after it was sent. It clears when the plan is made again. |
+
+**Run this plan** asks for a confirmation that repeats the moves and the warnings, then sends `POST /anomaly/hot-shards/:shardId/rebalance` with the moves it showed (`{ "moves": [{ "targetShardId", "ranges" }] }`). Before it sends anything the monitor checks again: the plan it holds must have the same moves, a fresh `CLUSTER NODES` must show the hot shard owning every range and the hot shard and every target as healthy primaries, and no primary may list a slot migration. A poll can make the suggestion again during these reads: when its moves are still the same it runs that one, otherwise it answers as below. When the plan changed it answers `409` with `reason` (`plan_changed`, `no_plan`, `slots_moved`, `source_unhealthy`, `target_unhealthy`) and the suggestion it holds now, with its `execution`; when the slots moved, the plan is made again from the next measurement. Until the plan is made again it is offered with `plan_outdated`. A blocker answers `403` with `blockedBy`. It then sends one `CLUSTER MIGRATESLOTS` to the hot shard, at the address that fresh `CLUSTER NODES` shows, once, on a connection of its own that never resends a command, and does not retry. A server error, for example `NOPERM` or an unknown node, answers `502` with the server's text. No run is recorded, and the plan is offered with `server_refused` until it is made again, so a fixed ACL takes effect with the next plan. When the command does not answer within 2 seconds it also answers `502`, but the migration may still have started, so a run is recorded (see below). The same holds when the connection closes after the command was sent, before any reply from the server. When the connection to the hot shard fails or does not open within 2 seconds, the command was never sent: it answers `502` with why, no run is recorded, and the plan can be started again. When the suggestion changes while the confirmation is open, or the start answers `plan_changed`, the start waits until the new moves are reviewed in the confirmation.
+
+`GET /anomaly/slot-rebalance` lists the latest run started from this monitor for each hot shard on the connection, newest first (a new run from the same shard replaces the one before it), with each move's job found in `CLUSTER GETSLOTMIGRATIONS` by source, target and slots: `starting` (not listed yet, for up to a minute), `running` with its `phase`, `succeeded` (the target owns its slots), `cancelled` (the job finished and the hot shard still owns them a minute later, or the cancel from this monitor was accepted), `failed` with the server's message, or `unknown`. A move that finishes before any read lists it, as a small one can within a second or two, counts as `succeeded` once the target owns its slots, and as `failed` when a job that was not listed before the run failed on the same source, target and slots. A run is `running` while any move is starting or running. The monitor follows a running run on its own poll, so its state and `endedAt` do not wait for anyone to read them. When a primary does not answer the slot migration read, each move is still followed as usual if the hot shard and its target answered; otherwise a move the hot shard lists is `running`, and the move ends `failed` when a failure is listed for it, `succeeded` once `CLUSTER NODES` shows its target owning the slots, `cancelled` after an accepted cancel once the hot shard owns them again, or `unknown` when none of these happened within a minute of reads that missed those nodes. It follows on every slot migration read of the poll, reusing that read and the poll's `CLUSTER NODES` (a run started after that read waits for the next one; after an accepted cancel it reads `CLUSTER NODES` itself, so a move that finished just before the cancel is not taken for a cancelled one), and reads the primaries itself only when 5 seconds passed without a follow; a read of the list in between gets the last state followed. Once every move succeeded and a load measurement taken at least a minute after the end is in, `outcome` gives the projected ratio of the hot shard to the median next to the measured one. When none is in 10 minutes after the end, `outcomeUnavailable` is set and the panel says the load after the move could not be measured. Runs live in memory, are kept while they run, are dropped an hour after they end, and are gone after a restart. When `CLUSTER MIGRATESLOTS` does not answer in time, the start answers `502` but the run is still listed and can be cancelled, because the migration may have started; with no job and no moved slots it ends `unknown` after a minute. The panel shows each run with who started it; members see no email address. The [`slot_migration`](#slot_migration) entries come from their own reads, every 5 or 30 seconds, so a move shorter than one read raises none; the run is the record of it.
+
+**Cancel** (`POST /anomaly/slot-rebalance/cancel` with `{ "sourceShardId" }`) is offered while a run from this monitor is running. It sends `CLUSTER CANCELSLOTMIGRATIONS` to the hot shard, at the address `CLUSTER NODES` shows, which cancels every slot migration on that shard, not only the ones of the run. Slots already moved stay on their target. A move of a cancelled run whose slots the hot shard still owns ends `cancelled`, although the target lists its import as failed, and that failure raises no `slot_migration_stuck` event. A move the server lists as cancelled ends `cancelled`. A move that finished but is listed neither as cancelled nor as failed may have succeeded, so the monitor keeps following it for up to a minute until its target owns the slots: a `CLUSTER NODES` that has not caught up yet does not turn it into a cancelled one. A move that failed before the cancel stays `failed` and keeps its event. The first cancel of a run needs a slot migration read the hot shard answered, so that it knows which moves failed before it; without one it answers `502` and sends nothing. A failure seen while the cancel has not answered raises no event until the cancel is accepted or refused; when it is refused the failure is raised. A failure is matched to a cancelled move that never got a job name only until a minute after the run ends. The run is not advanced until the cancel answers, for at most 10 seconds. When the server refuses it, or the connection to the hot shard fails before the command is sent, it answers `502` and the run keeps running. When it does not answer in time, or the connection closes after it was sent, it also answers `502`, but the cancel may have taken effect, so the run is followed as after an accepted cancel. A run that has already ended answers `409`. Both requests need the admin role and are recorded in the activity log as `slot_rebalance.run` and `slot_rebalance.cancel` with the hot shard as the target. The monitoring user needs `+cluster|migrateslots` and `+cluster|cancelslotmigrations` (see [Minimum ACL](minimum-acl.md#commands-that-change-data-or-server-state)).
+
+The suggestion is computed right before the event is raised and again every 5 minutes, or sooner when slots change owner, an empty primary joins or leaves, a shard that the plan moves slots to turns hot, or a primary that owns slots turns suspect, failed or healthy again. A shard that turns hot or stops being hot changes nothing else until the next 5 minutes are over, so one shard that goes over and under the line does not make every plan change with it. A `migration_running` or `settling` answer is not kept: it is computed again from every new measurement. A `covered_by_other_plan` or `conflicts_with_other_plan` answer is kept like a plan; it is computed again whenever a plan it names is, and it is withdrawn with that plan when a migration is found. A plan with `plannedAfter` is likewise computed again whenever a plan it names is, in the same call and in the order the hot shards are listed, so two kept plans never count each other as applied. A plan is withdrawn at once, without waiting for a new measurement, when a primary that owns slots turns failed or suspect or a measured shard stops being a primary. While a plan is kept, and whenever the suggestion is computed, a new measurement asks every primary whether a slot is migrating, unless a primary is failed or suspect (the answer is then `unhealthy_node` without asking). A kept plan is withdrawn as soon as a migration is found. When a primary does not answer and none of the others reports a migration, kept answers stay as they are, also past the 5 minutes, and are computed again once every primary has answered; a hot shard with no kept answer gets `migration_running` until then. A kept answer with no plan, `key_level` for example, stays as it is until it is computed again, and no primary is asked in between. For new plans it then reads the `memory`, `keyspace` and `server` sections of `INFO`, once on each hot shard and each target, after the hot key read has finished.
+
+Before you start one:
+
+- `MONITOR` makes the node send every command it runs to the capture connection. On a primary that is already hot this adds load, so keep the capture short. The usual limits of a capture apply: its duration, its byte and line caps, and one capture per connection at a time.
+- The pre-flight health check is advice for a capture a person starts; it does not block it. The check and the throughput estimate are read from the node the connection points at, not from the hot primary. A hot primary runs more commands, so expect more lines and bytes than the estimate shows. The check looks at memory, recent OOM events, failover and replication, not at CPU.
+- A capture counts the first argument of a command as its key. `MGET a b c` counts `a` only, an `EVAL` counts its script text, and a command without a key, such as `CLUSTER NODES`, counts its first word.
+- The capture is not offered for a connection that reaches the cluster through an agent, because the monitor cannot open `MONITOR` on a node there.
+
+### slot_migration
+**What it measures**: Slot migrations in flight on a cluster: atomic jobs (`CLUSTER MIGRATESLOTS`, Valkey 9.0+), atomic tasks (`CLUSTER MIGRATION IMPORT`, Redis 8.4+) and the `MIGRATING` / `IMPORTING` markers of the older `SETSLOT` and `MIGRATE` steps
+**Why it matters**: It puts the migration on the timeline, so a latency or load event that happens while slots move can be read next to it
+**Source**: `CLUSTER NODES` and `CLUSTER GETSLOTMIGRATIONS` on every primary; `CLUSTER MIGRATION STATUS ALL` on a primary that does not know `CLUSTER GETSLOTMIGRATIONS`
+**Detection method**: State-based (not z-score based). An INFO event opens when a migration is first seen and resolves when it is no longer running, however it ended. There is one event per atomic job, and one per pair of source and target node for the older markers, whatever the number of slots.
+
+```
+INFO: Slot migration running: slots 0-1365 from 10.0.0.1:6379 to 10.0.0.3:6379. This entry closes when the migration ends.
+```
+
+The cluster is read every 30 seconds, and every 5 seconds while the latest read lists a migration, so a job that starts and ends between two reads gets no entry. An entry kept open while its nodes cannot be read does not keep the faster pace; a move with the older markers keeps it for the 30 seconds it is kept after its last listing (see below). A migration is watched whoever started it. A primary that has neither `CLUSTER GETSLOTMIGRATIONS` nor `CLUSTER MIGRATION` is asked again after 5 minutes, not on every read; the `hot_shard` check and the Cluster dashboard ask every primary every time. When the monitoring user may not run `CLUSTER GETSLOTMIGRATIONS` (`NOPERM`), the markers of the older moves are still watched and their events open and close as usual, but atomic jobs are not seen and an entry for one stays as it is. The refusal is logged once per connection. On a cluster registered through a seed, the seed connection watches and its member connections do not; nodes registered one by one as separate connections each raise their own events.
+
+On Redis 8.4+ a task the source or the target lists in any state other than `completed` or `canceled` is a running migration: it gets its entry, holds back `hot_shard` and the rebalance suggestion, and its entry closes once a node lists it as `completed` or `canceled`. That includes an import in `failed`: its target retries it every second until it completes or is canceled, so the entry stays open across the retries. An import that keeps failing for 10 minutes raises [`slot_migration_stuck`](#slot_migration_stuck), and while that warning is open it no longer holds back `hot_shard` and the rebalance suggestion. A `failed` task on the source is left out, because the source keeps it until the target retries it or a new migration replaces it. Redis tasks are seen only when the monitoring user may run `CLUSTER MIGRATION`. Redis has no narrower grant: `+cluster|migration` also allows `CLUSTER MIGRATION IMPORT` and `CANCEL` (see [Minimum ACL](minimum-acl.md)). Without it the refusal is logged once per connection and the read counts as having found no tasks, so `hot_shard` still raises events and the rebalance suggestion can propose an import while one runs. A primary that refuses is asked again by the watch after 5 minutes.
+
+A connection through the BetterDB agent is not watched: the monitor reaches only that one node through the agent and cannot ask the primaries. When the monitor can open its own sockets but no primary answers on the address the cluster reports for it, as behind NAT or an SSH tunnel, it reads the connection's own node instead, over a socket of its own that it keeps across those reads and closes once it has gone unused for 5 minutes. What it reads there is filed under the node that socket's own `CLUSTER NODES` names as `myself`: behind a VIP a new socket can land on another node than the one discovery reached. A read that reaches no primary, as during a short network blip or a failover, falls back to the own node for that read only; once no read has reached a primary for a minute, the monitor reads only the own node and tries the primaries again after 10 minutes. From one node it sees only the migrations that node is the source or the target of. A node that only follows a job, such as a replica, lists it without its source and target, in the state `occurring-on-primary`; the entry for it closes when that node lists the job as finished.
+
+While the nodes of a migration cannot be read, its events stay as they are: a read that fails does not close them. A move with the older markers is kept for 30 seconds after the last read that listed it, so a read that lands between two slots of a reshard, when neither node carries a marker yet, does not close its events and open new ones. The same holds after the monitor restarts. An entry that was open stays open until the monitor sees the migration again, a node lists the job as finished, both nodes of a move with the older markers answer without them, or a read covers every primary. Where the monitor reads only the connection's own node, an entry for the older markers, or for a job between other nodes, therefore stays open when the migration ended while the monitor was down; resolve it by hand.
+
+### slot_migration_stuck
+**What it measures**: A slot migration that stopped making progress, or an atomic job that ended as `failed`
+**Why it matters**: A migration that hangs keeps slots in a half-moved state and holds memory on both nodes; a failed one means the move you asked for did not happen
+**Source**: The same reads as [`slot_migration`](#slot_migration)
+**Detection method**: State-based (not z-score based). Four cases raise a WARNING:
+
+| Case | Rule | Resolves |
+| --- | --- | --- |
+| Atomic job stuck | The job is still active, its state and `last_update_time` have not changed for 10 minutes, and in that time its `remaining_repl_size` has not dropped below the lowest value seen since the last change. `last_ack_time` is not used: the two nodes exchange a heartbeat every second while their link is up, and Valkey fails a job itself after `repl-timeout` (60 seconds by default) without one. The source and the target each report the job, and each is compared with what that node reported before, so a read that hears from only one of them is not taken as progress. A job is called stuck only on a read that hears from its source, once the source itself has been watched for those 10 minutes; a source read for the first time, as when the monitor reaches the primaries again after reading only its own node, starts that count. The target's state and `last_update_time` stay the same while the source drains its backlog, and only the source reports that backlog. A read that hears only from the target keeps an open warning but raises none. A job for which the server sends no `last_update_time` is never called stuck. Neither is a job whose source is taking the snapshot (`snapshotting`): the server reports no progress inside a snapshot, so a large one would look stuck. A node that only follows a job (`occurring-on-primary`: a replica, a primary that loaded it from its AOF or RDB file, or a target that lost its primary role) reports nothing that moves, so what it says neither raises nor closes a warning. What this catches is a job held back before its snapshot (`waiting-to-snapshot`, usually behind a save or an AOF rewrite) or one whose backlog does not drain before the pause (`waiting-to-pause`) | When the state or `last_update_time` changes on either node, the backlog drops to a new low, or the job ends |
+| Redis import keeps failing | Redis 8.4+ only. A failure is a read of the target that lists the import as `failed`, or with `retries` above the last count the monitor saw, so a read that misses the target loses none. While the import is failing, only a read of the target can end it or age it: the source does not list its own failed task, so a read that reaches only the source neither closes the warning nor counts toward the 10 quiet minutes. Redis starts the next attempt within a second of a failed one, so the import is seldom seen as `failed`; one attempt can last `repl-timeout` (60 seconds by default) or the time a connect takes to give up. A failure counts once, however many reads see it: a read that sees the import `failed` and a later one that sees its `retries` gone up are the same failure, but each read that finds it still `failed` with the same count is one more, since that is a retry held back. The import is failing from its first failure until 10 minutes pass without a new one, and is called stuck once it has at least three failures seen across 10 minutes, from the first to the latest. Redis retries with no limit, and holds the retry back while `min-replicas-to-write` is not met (the import then stays `failed`), so such an import does not end by itself. The message quotes the task's `last_error` and names `CLUSTER MIGRATION CANCEL ID <id>`, run on the target. While the warning is open, the import no longer holds back `hot_shard` and the rebalance suggestion | When a read of the target shows 10 minutes without a new failure or no longer lists the import, or the task ends |
+| Older markers stuck | The same slots carry `MIGRATING` / `IMPORTING` markers between the same two nodes for 30 minutes | When the set of slots changes, or the markers are gone |
+| Atomic job failed | The job is listed with state `failed`. The message carries what the server said, cut to 200 characters | Not by itself: it reports something that happened. Resolve it once you have read it |
+
+Other Redis 8.4+ tasks are never called stuck: `CLUSTER MIGRATION STATUS` sends no last-update time. No Redis task raises the failed case either, since a `failed` task is one Redis retries or replaces, not a migration that ended.
+
+```
+WARNING: Slot migration stuck: slots 0-1365 from 10.0.0.1:6379 to 10.0.0.3:6379 has not changed state or cut its replication backlog for 10 minutes (state: waiting-to-pause). Check for a save or AOF rewrite running on 10.0.0.1:6379, which holds back the snapshot, and for writes to these slots arriving faster than the target takes them, which keep the backlog from draining. To stop it, run CLUSTER CANCELSLOTMIGRATIONS on 10.0.0.1:6379. That cancels every migration that node is the source of, not only this one.
+```
+
+```
+WARNING: Slot migration stuck: slots 0-1365 from 10.0.0.1:6379 to 10.0.0.3:6379 has kept failing for 10 minutes, and its target has retried it 11 times. The server said: "Main channel - Connection timeout (state: failed, rdb_channel_state: none)". Check that 10.0.0.3:6379 can reach 10.0.0.1:6379 and log in to it, and that 10.0.0.3:6379 has the memory and the good replicas the import needs. To stop it, run CLUSTER MIGRATION CANCEL ID 7f3a9c0e1b2d4f6a8c0e1b2d4f6a8c0e1b2d4f6a on 10.0.0.3:6379.
+```
+
+`CLUSTER CANCELSLOTMIGRATIONS` has no job name: it cancels every active migration the node it runs on is the source of. Check what else that node is moving before you run it.
+
+The quiet time is counted on the monitor's clock from the moment it last saw a change, not by comparing the server's timestamps with it, so a clock difference between the two does not matter. It starts again when the monitor restarts. A warning that was open before the restart stays open until the monitor sees the job's state or update time change, its backlog drop, the slots change, or the migration end. That also holds when only the target of the job can be read.
+
+A failed job is reported once. Jobs that were already in a node's list when the monitor first read that node are not reported, so a restart does not repeat old failures; a job that failed while the monitor was down is missed. A job that starts and fails between two reads is still reported while a node the monitor can read still lists it. A node keeps finished jobs in memory only, up to `cluster-slot-migration-log-max-len` of them (1000 by default), and loses the list when it restarts.
+
+BetterDB never cancels or restarts a migration.
+
+### topology_divergence
+**What it measures**: Whether the nodes of a cluster describe the same cluster. Several nodes are asked for their own `CLUSTER NODES` and the answers are compared
+**Why anomalies matter**: Every other cluster check reads one node's view. When a zone or a single node is cut off, the nodes on each side still answer, and each view looks consistent on its own. Only the comparison shows that they disagree
+**Typical baseline**: Every sampled node reports the same failure flags, config epochs, slot owners and members
+**Source**: `CLUSTER NODES` on a sample of nodes, each on that node's own connection
+**Detection method**: State-based detector (not z-score based). It runs on gossip clusters only, not under Raft.
+
+**Which nodes are asked.** One round runs every 5 seconds for each cluster, however many connections watch it. The node the connection points at always takes part. On top of that:
+
+- When the nodes report availability zones (Valkey 9.1+ `availability-zone`, or zones configured on the connection), one node is asked per zone, so a zone that is cut off is always on one side of the comparison.
+- Nodes without a zone share a quota of 3. When the zones give fewer than 3 nodes in total, more are added until there are 3.
+- A node that is registered as its own connection is preferred. When that connection has polled since the round before, its view is taken from that poll at no extra cost; each such view is used in one round only. Primaries are preferred over replicas.
+- The same nodes are asked again in the next round. A node that does not answer is replaced, unless it is part of a disagreement that is still being counted.
+- A node that another node flags `fail?` or `fail` is asked for its own view as well, at most 2 such nodes per round. That is how a node that is cut off in one direction only shows up.
+- No round asks more than 12 nodes. In a cluster with more zones than that, some zones are not sampled.
+
+**What is compared.** For every node that two or more views describe:
+
+- failure flags: one view marks it `fail?` or `fail`, another does not. A node's opinion of itself is not counted.
+- config epoch
+- slot owner: two views name different owners for the same slots. Slots that the same nodes disagree about in the same way are one disagreement. A slot that joins such a disagreement later is added to the event's slot list in the report once it has disagreed for 3 rounds itself; the message of the event keeps the slots it was raised with. When two nodes claim a slot at the same config epoch, every view is read as giving it to the node with the smaller id, so the order of `CLUSTER NODES` alone never makes a disagreement
+- membership: one view knows the node, another does not or still has it in handshake
+
+**When an event is raised.** A disagreement has to be seen in 3 rounds in a row, about 10 seconds. A disagreement about failure flags also has to last one `cluster-node-timeout` (read from the cluster, 15 seconds when it cannot be read), because nodes legitimately disagree for that long while a failure is being detected. A membership disagreement has to last 60 seconds, so a node that is joining or was just forgotten is not reported. A slot owner disagreement is held back while one of the two owners is still migrating those slots (`MIGRATING`/`IMPORTING` markers, or an unfinished job in `CLUSTER GETSLOTMIGRATIONS` on Valkey 9.0+); when the owners cannot be asked, it is reported.
+
+All disagreements that put the same nodes against the rest are one event. The event names the smaller side first:
+
+```
+Cluster views diverge for 15s: 10.0.1.5:6379 (eu-west-1a) disagrees with 10.0.2.7:6379 (eu-west-1b), 10.0.3.2:6379 (eu-west-1c) about the failure state of 12 nodes and the owner of slots 0-5460.
+```
+
+It is CRITICAL when slot owners are in dispute, because clients can then be sent to different nodes for the same key, and a WARNING otherwise. When the nodes of an open WARNING start to dispute slot owners as well, the WARNING is closed and a CRITICAL event is raised in its place. An open event is not lowered when the slot dispute ends. When exactly one node stands against the rest, the event carries that node's address as `nodeAddr`. The text is written when the event is raised; [`GET /api/anomaly/topology-divergence`](#get-topology-divergence) returns the current state.
+
+**When it closes.** The event closes after the views agree for 3 rounds in a row. A round in which the disagreement shows again starts that count over. A round in which the nodes of one side do not answer, or fewer than two views could be read, is neither agreement nor disagreement: the count is kept as it is and the event stays open. When that lasts 5 minutes the event is closed. An event that is resolved by hand is raised again while the views still differ. The event of a connection that is removed is closed. After a restart the open event is picked up instead of raised a second time.
+
+**What it costs.** Each round sends one `CLUSTER NODES` to at most 11 other nodes, in parallel, with 2 seconds each. The reply has one line per node of the cluster, so it grows with the cluster. A node that does not answer is asked less often, down to once every 8 rounds. A node that is registered as its own connection is not asked in a round for which that connection has polled since the round before; when it has not, the node is asked like any other. The round runs inside the poll of the connection that samples the cluster, so a node that hangs can hold that poll for about 4 seconds (2 to connect, 2 to answer) until it is backed off. A round that counts a failure flag disagreement also reads `cluster-node-timeout` at most once in 5 minutes, and one that confirms a slot owner dispute asks up to 3 owners for their migrations. A connection that reaches the cluster through an agent never runs the rounds, because the monitor cannot dial the other nodes there. When another connection that can dial them watches the same cluster, that one samples it, and the view of the agent connection is used like that of any registered connection. When only agent connections watch a cluster it is not sampled, and the report says `insufficient_views`.
+
+**What it cannot see.**
+
+- A disagreement among nodes that were not sampled. With the default of one node per zone, a single cut-off node is only caught when it is the sampled one or when a sampled node flags it. Raise `ANOMALY_TOPOLOGY_DIVERGENCE_NODES_PER_ZONE` to widen the sample.
+- A partition that heals in less than 3 rounds, and a node that flaps in and out of `fail?` faster than that. The count starts over each time the views agree.
+- A partition the monitor is on one side of. The nodes it cannot reach give no view, so there is nothing to compare them with, and no event is raised. They are listed as `unanswered` in the report, whose `status` stays `ok` as long as two views could be compared; when no other node answers at all it says `insufficient_views`. The views it does get then agree that the other nodes are failing. `cluster_state` and the fan-out coverage report that case.
+- The two sides are in the `message` as text only. The webhook payload has no separate field for them; the full lists are in the report.
+
 ## Configuration
 
 ### Environment Variables
@@ -512,6 +922,19 @@ ANOMALY_CACHE_TTL_MS=3600000
 # Prometheus metrics update interval (default: 30000 = 30 seconds)
 ANOMALY_PROMETHEUS_INTERVAL_MS=30000
 
+# Cluster view divergence (topology_divergence), gossip clusters only
+# Compare the cluster views of several nodes (default: true)
+ANOMALY_TOPOLOGY_DIVERGENCE_ENABLED=true
+# Nodes asked per availability zone (default: 1)
+ANOMALY_TOPOLOGY_DIVERGENCE_NODES_PER_ZONE=1
+# Nodes asked among those without a zone, and the smallest sample (default: 3)
+ANOMALY_TOPOLOGY_DIVERGENCE_RANDOM_NODES=3
+# Rounds in a row a disagreement must hold before it is raised, and
+# rounds of agreement before it is closed (default: 3)
+ANOMALY_TOPOLOGY_DIVERGENCE_MIN_POLLS=3
+# Time between rounds in milliseconds, never shorter than the poll interval (default: 5000)
+ANOMALY_TOPOLOGY_DIVERGENCE_INTERVAL_MS=5000
+
 # Persistence-child stall detection thresholds (seconds)
 # Frozen key progress for this long fires CRITICAL (default: 60)
 MONITOR_PERSISTENCE_STALL_SEC=60
@@ -519,6 +942,14 @@ MONITOR_PERSISTENCE_STALL_SEC=60
 MONITOR_PERSISTENCE_WARN_SEC=120
 # Elapsed time ceiling before a child fires CRITICAL (default: 600)
 MONITOR_PERSISTENCE_CRIT_SEC=600
+
+# Primary without replicas thresholds (milliseconds); 0 turns a level off
+# No synced replica for this long fires WARNING (default: 5000)
+ANOMALY_PRIMARY_NO_REPLICA_WARN_MS=5000
+# No synced replica for this long fires CRITICAL (default: 30000)
+ANOMALY_PRIMARY_NO_REPLICA_CRIT_MS=30000
+# How long a replica count stays expected after it was last seen (default: 86400000 = 24 hours)
+ANOMALY_PRIMARY_REPLICAS_EXPECTATION_TTL_MS=86400000
 ```
 
 ### Runtime Settings
@@ -540,6 +971,12 @@ curl -b cookies.txt -c cookies.txt -X PUT http://localhost:3001/api/settings \
 **Note**: Changing `anomalyPollIntervalMs` affects detection sensitivity. Faster polling = quicker detection but higher overhead.
 
 ### Per-metric detector thresholds
+
+#### From the UI
+
+**Settings → Anomaly Detection → Detector thresholds** lists every metric with its effective values. A filled dot marks a metric with a stored override, and customized values are shown in bold. Expand a metric to edit it: each field shows the built-in default as a placeholder, and an empty field means "use the default". Use the switch next to an absolute threshold to turn it on or off. **Save** sends only the fields you changed. **Reset to defaults** on a metric clears its override, and **Reset all to defaults** clears every override. These thresholds save on their own, separately from the page's **Save Changes** button. The panel applies the same validation as the API (ranges, warning below critical) and shows server errors inline. Anomaly events link to the matching metric's panel. Requires a license with anomaly detection.
+
+#### From the API
 
 Tune Z-score, absolute, consecutive-sample, and cooldown thresholds per metric at runtime (no restart). Partial PATCH bodies only override the fields you send.
 
@@ -694,6 +1131,26 @@ GET /api/anomaly/groups?limit=50&pattern=memory_pressure
 }
 ```
 
+### Computed values
+
+Three detectors work out a target for the setting their recommendation names. The correlated group and the incident sequence match that hold the event carry it as `values`, next to the recommendation text, and so does the event's entry in the incident timeline:
+
+```json
+"values": [{ "setting": "repl-backlog-size", "current": 1, "target": 3, "unit": "MB" }]
+```
+
+| Event | Setting | Target |
+| --- | --- | --- |
+| `backlog_coverage_risk` | `repl-backlog-size` | The size that covers 75s of writes (the 60s warning plus 25%) at the write rate the coverage was measured with |
+| `repl_buffer_pressure` | `client-output-buffer-limit replica hard`, and `soft` when the soft limit is enabled and this buffer is already past 60% of it (a sustained soft-limit breach carries `soft` only) | Twice the replica's observed output buffer, so the same burst sits at 50% of each of those limits |
+| `fork_memory_risk` | `total_system_memory` | The RAM at which the projected fork peak sits at 70%, ten points under the 80% warning |
+
+At 10 MB and above, the target is rounded up to a whole MB and the current value to the nearest MB. Below 10 MB both are shown to one decimal, so a fraction of a megabyte does not display as the same whole number as its target. When an input is unknown (no backlog size, or no per-replica buffer because `CLIENT LIST` was denied or the finding is a resync loop), `values` is left out and the text stays as it is. A group keeps the larger target for each setting on each node, and sets `nodeAddr` when the event names one, so a later smaller replica does not replace a larger one and two nodes do not share a single target. A sequence match keeps only the values whose setting its own recommendations name. The timeline entry still shows the event's own values, including a fork RAM target whose setting the match text does not name.
+
+Values are kept in memory only. A group read back from storage still includes them while that group is in memory, and an incident rebuilt from storage keeps them while the event is still in the live incident buffer, including after it has left the 1,000-event recent list. Once those copies age out, the text remains and `values` is absent. The events endpoint returns the stored copy of a saved event, so it does not include them, and neither do webhook payloads.
+
+For retry amplification, the group's "Throttle or inspect the clients whose command rate grew the most" recommendation names the top clients and their growth (`Top clients: name checkout (cmds 4.2×, 12 reconnects)`), and keeps the fixed text when attribution is unavailable or no client stood out.
+
 ### Get Anomaly Summary
 
 ```http
@@ -746,6 +1203,174 @@ GET /api/anomaly/buffers
       "max": 320,
       "latest": 255,
       "isReady": true
+    }
+  ]
+}
+```
+
+### Get Fan-out Coverage
+
+```http
+GET /api/anomaly/coverage
+X-Connection-ID: <connection-id>
+```
+
+One entry per polled connection (all connections without the header), with the outcome of its latest per-node fan-out. `reason` is set when the fan-out dials nothing; the values are listed under [REPLICATION_DIVERGENCE](#replication_divergence). `topology` is `cluster`, `sentinel`, or `null` before the mode is known. `tunnelled` is true for a connection behind an SSH tunnel. `targetLimit` is the most primaries one connection checks and `timeoutMs` the per-primary connect and `INFO` timeout. `ageMs` is the age of the entry by the server clock. Entries no poll has refreshed for 3 poll intervals (at least 30 seconds) are kept with `stale: true`, so a stopped fan-out does not read as covered.
+
+**Response**:
+```json
+[
+  {
+    "connectionId": "550e8400-e29b-41d4-a716-446655440000",
+    "topology": "cluster",
+    "checked": 3,
+    "unreachable": 2,
+    "authFailed": 1,
+    "skipped": 0,
+    "notDialed": 0,
+    "reason": null,
+    "tunnelled": false,
+    "targetLimit": 64,
+    "timeoutMs": 2000,
+    "timestamp": 1704067200000,
+    "ageMs": 4200,
+    "stale": false
+  }
+]
+```
+
+### Get Hot Shards
+
+```http
+GET /api/anomaly/hot-shards
+X-Connection-ID: <connection-id>
+```
+
+The open [`hot_shard`](#hot_shard) events of one cluster connection, with the numbers behind them. The connection header is required. The list is empty when no shard is hot. It is kept in memory and rebuilt from the next shard load sample after a restart.
+
+`cpu` gives the shard's CPU rate per second, its share of the cluster, the cluster median and the ratio the rule used. `network` gives the same for bytes in plus bytes out, without a ratio: it is detail only, and it includes replication, counted once per replica. `topSlots` (up to 5) are ranked by CPU. `topKeys` (up to 10, full names) are ranked by `freq`, the LFU counter of the key (0 to 255). `keySource` is `lfu` when the keys were read and `unavailable` when they were not, with the reason in `keyNote`. `keysSampledAt` is the time of the read the names come from and `keysSampled` the number of keys whose frequency it got. When a later read gave no names, the names of the earlier read stay and `keyNote` says so. `eventId` is the id of the open event. `captureAvailable` is `true` when the key names are missing and a [capture on the hot primary](#hot_shard) can show them.
+
+`rebalance` is the [rebalance suggestion](#hot_shard): `kind` is `plan` or `no_plan`. A plan has `moves` (each with `targetShardId`, `targetAddr`, inclusive slot `ranges`, and the slots, keys and CPU it moves), `projection` (every shard's CPU, share and ratio to the median `before` and `after`, with its `role`), `medianBefore`, `medianAfter`, `pinnedSlots`, `warnings`, `plannedAfter` (the IDs of the hot shards whose plans its numbers count as applied; empty when it starts from the measured loads), `support` and `commands` (each with the `nodeAddr` to run it on and the command `text`). A `no_plan` has a `reason` and `pinnedSlots`, and `coveredBy` when the reason is `covered_by_other_plan` and `conflictsWith` when it is `conflicts_with_other_plan`. The field is missing for a moment after a restart, until the suggestion is computed again.
+
+**Response**:
+```json
+[
+  {
+    "eventId": "0b9d2c1e-6f3a-4c57-9a41-2d8e7b5f1c30",
+    "captureAvailable": false,
+    "shardId": "3f2a9c1e77aa5d0c9b1e4f6a8c2d0e1f3a5b7c9d",
+    "nodeAddr": "10.0.0.1:6379",
+    "slotCount": 5461,
+    "since": 1704067140000,
+    "sampledAt": 1704067200000,
+    "cpu": { "perSecond": 930000, "share": 0.61, "median": 300000, "ratio": 3.1 },
+    "network": { "perSecond": 2097152, "share": 0.35, "median": 1887436 },
+    "topSlots": [
+      {
+        "slot": 1234,
+        "cpuUsecPerSecond": 576600,
+        "networkBytesPerSecond": 912000,
+        "keyCount": 1820,
+        "shareOfShard": 0.62
+      }
+    ],
+    "topKeys": [
+      { "key": "user:42", "slot": 1234, "freq": 255 },
+      { "key": "cart:{9}", "slot": 88, "freq": 201 }
+    ],
+    "keySource": "lfu",
+    "keysSampled": 1012,
+    "keysSampledAt": 1704067200000,
+    "rebalance": {
+      "kind": "plan",
+      "action": "spread",
+      "effect": "resolves",
+      "sourceShardId": "3f2a9c1e77aa5d0c9b1e4f6a8c2d0e1f3a5b7c9d",
+      "moves": [
+        {
+          "targetShardId": "9c4e1b7a2d5f8036a1c3e5f7092b4d6f8a0c2e4b",
+          "targetAddr": "10.0.0.3:6379",
+          "ranges": [[2000, 2410]],
+          "slotCount": 411,
+          "keyCount": 48210,
+          "cpuUsecPerSecond": 262000,
+          "shareOfShard": 0.28
+        }
+      ],
+      "pinnedSlots": [{ "slot": 1234, "shareOfShard": 0.62 }],
+      "projection": [
+        {
+          "shardId": "3f2a9c1e77aa5d0c9b1e4f6a8c2d0e1f3a5b7c9d",
+          "nodeAddr": "10.0.0.1:6379",
+          "role": "source",
+          "before": { "cpuUsecPerSecond": 930000, "share": 0.61, "ratio": 3.1 },
+          "after": { "cpuUsecPerSecond": 668000, "share": 0.44, "ratio": 1.19 }
+        }
+      ],
+      "medianBefore": 300000,
+      "medianAfter": 562000,
+      "warnings": [
+        { "code": "source_fork", "shardId": "3f2a9c1e77aa5d0c9b1e4f6a8c2d0e1f3a5b7c9d" }
+      ],
+      "plannedAfter": [],
+      "support": "valkey_atomic",
+      "commands": [
+        {
+          "nodeAddr": "10.0.0.1:6379",
+          "text": "CLUSTER MIGRATESLOTS SLOTSRANGE 2000 2410 NODE 9c4e1b7a2d5f8036a1c3e5f7092b4d6f8a0c2e4b"
+        }
+      ]
+    }
+  }
+]
+```
+
+### Get Topology Divergence
+
+```http
+GET /api/anomaly/topology-divergence
+X-Connection-ID: <connection-id>
+```
+
+What the last [`topology_divergence`](#topology_divergence) round of the connection's cluster saw. The connection header is required. Any connection that watches the cluster returns the same report. It is kept in memory and rebuilt by the first round after a restart.
+
+`status` is `ok` when at least two views were compared. It means the views that answered were compared, not that the whole cluster agrees: a node listed in `unanswered` gave no view, and a node that was not asked is not in the report at all. `status` is `insufficient_views` when only the connection's own view could be read, and `not_sampled` when no round has run: the connection is not a gossip cluster, the check is off, or the first round is still to come. `observers` are the nodes asked in the round and `unanswered` those that gave no view. Each entry of `divergences` is one group of nodes against the rest: `sides[0]` is the smaller side. `confirmed` is `false` while the disagreement is still being counted and no event is open; `eventId` is then `null`. `positions` lists, for each disagreement, what was claimed and which nodes claimed it. For `failure_flags` the value is `ok` or `failing` (the view flags the node `fail?` or `fail`), for `config_epoch` the epoch, for `slot_owner` the node id of the owner or `unassigned`, and for `membership` one of `known`, `handshake`, `noaddr` or `missing`. `rounds` is the number of rounds in a row the disagreement was seen and `since` when it was first seen.
+
+**Response**:
+```json
+{
+  "status": "ok",
+  "sampledAt": 1704067200000,
+  "observers": [
+    { "nodeId": "3f2a9c1e77aa5d0c9b1e4f6a8c2d0e1f3a5b7c9d", "address": "10.0.1.5:6379", "role": "primary", "availabilityZone": "eu-west-1a" },
+    { "nodeId": "7c1d0e2f55bb6a1d8c2f5a7b9d3e1f2a4b6c8d0e", "address": "10.0.2.7:6379", "role": "primary", "availabilityZone": "eu-west-1b" },
+    { "nodeId": "9e3f1a2b44cc7b2e9d3a6b8c0e4f2a3b5c7d9e1f", "address": "10.0.3.2:6379", "role": "primary", "availabilityZone": "eu-west-1c" }
+  ],
+  "unanswered": [],
+  "divergences": [
+    {
+      "eventId": "0b9d2c1e-6f3a-4c57-9a41-2d8e7b5f1c30",
+      "confirmed": true,
+      "since": 1704067185000,
+      "sides": [
+        { "nodes": [{ "nodeId": "3f2a9c1e77aa5d0c9b1e4f6a8c2d0e1f3a5b7c9d", "address": "10.0.1.5:6379", "role": "primary", "availabilityZone": "eu-west-1a" }] },
+        { "nodes": [
+          { "nodeId": "7c1d0e2f55bb6a1d8c2f5a7b9d3e1f2a4b6c8d0e", "address": "10.0.2.7:6379", "role": "primary", "availabilityZone": "eu-west-1b" },
+          { "nodeId": "9e3f1a2b44cc7b2e9d3a6b8c0e4f2a3b5c7d9e1f", "address": "10.0.3.2:6379", "role": "primary", "availabilityZone": "eu-west-1c" }
+        ] }
+      ],
+      "disagreements": [
+        {
+          "kind": "failure_flags",
+          "subject": [{ "nodeId": "7c1d0e2f55bb6a1d8c2f5a7b9d3e1f2a4b6c8d0e", "address": "10.0.2.7:6379", "role": "primary", "availabilityZone": "eu-west-1b" }],
+          "positions": [
+            { "value": "failing", "observers": [{ "nodeId": "3f2a9c1e77aa5d0c9b1e4f6a8c2d0e1f3a5b7c9d", "address": "10.0.1.5:6379", "role": "primary", "availabilityZone": "eu-west-1a" }] },
+            { "value": "ok", "observers": [{ "nodeId": "9e3f1a2b44cc7b2e9d3a6b8c0e4f2a3b5c7d9e1f", "address": "10.0.3.2:6379", "role": "primary", "availabilityZone": "eu-west-1c" }] }
+          ],
+          "rounds": 4,
+          "since": 1704067185000
+        }
+      ]
     }
   ]
 }

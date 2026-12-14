@@ -28,6 +28,7 @@ export interface CorrelatedAnomalyGroup {
   correlationId: string;
   timestamp: number;
   anomalies: AnomalyEvent[];
+  truncated?: boolean;
   pattern: string;
   diagnosis: string;
   recommendations: string[];
@@ -54,4 +55,298 @@ export interface AnomalyBufferStats {
   max: number;
   latest: number;
   isReady: boolean;
+}
+
+export type FanoutCoverageReason =
+  | 'not_applicable'
+  | 'no_sentinel_credentials'
+  | 'sentinel_credentials_unreadable'
+  | 'connection_secrets_unreadable'
+  | 'certificate_auth'
+  | 'agent_connection'
+  | 'ssh_tunnel'
+  | 'topology_unknown'
+  | 'topology_unreadable'
+  | 'no_targets'
+  | 'covered_elsewhere'
+  | 'fanout_failed';
+
+/** Outcome of the latest per-node fan-out of a cluster or Sentinel connection. */
+export interface FanoutCoverage {
+  connectionId: string;
+  topology: 'cluster' | 'sentinel' | null;
+  checked: number;
+  unreachable: number;
+  authFailed: number;
+  skipped: number;
+  notDialed: number;
+  reason: FanoutCoverageReason | null;
+  tunnelled: boolean;
+  targetLimit: number;
+  timeoutMs: number;
+  timestamp: number;
+  /** Server-side age when the entry was read. */
+  ageMs: number;
+  /** No poll has refreshed the entry lately; the per-node checks may have stopped. */
+  stale: boolean;
+}
+
+export interface HotShardLoad {
+  perSecond: number;
+  share: number;
+  median: number;
+  ratio: number;
+}
+
+export interface HotShardSlot {
+  slot: number;
+  cpuUsecPerSecond: number;
+  networkBytesPerSecond: number;
+  keyCount: number;
+  shareOfShard: number;
+}
+
+export interface HotShardKey {
+  key: string;
+  slot: number;
+  freq: number;
+}
+
+export type RebalanceNoPlanReason =
+  | 'key_level'
+  | 'cluster_hot'
+  | 'no_target'
+  | 'unhealthy_node'
+  | 'migration_running'
+  | 'settling'
+  | 'slots_scattered'
+  | 'too_many_targets'
+  | 'covered_by_other_plan'
+  | 'conflicts_with_other_plan';
+
+export interface RebalanceCoveringShard {
+  shardId: string;
+  nodeAddr: string;
+}
+
+export type RebalanceSupport =
+  | 'valkey_atomic'
+  | 'redis_atomic'
+  | 'none'
+  | 'provider_managed'
+  | 'unknown';
+
+export interface RebalancePinnedSlot {
+  slot: number;
+  shareOfShard: number;
+}
+
+export interface RebalanceMove {
+  targetShardId: string;
+  targetAddr: string;
+  ranges: Array<[number, number]>;
+  slotCount: number;
+  keyCount: number;
+  cpuUsecPerSecond: number;
+  shareOfShard: number;
+}
+
+export interface RebalanceShardLoad {
+  cpuUsecPerSecond: number;
+  share: number;
+  ratio: number;
+}
+
+export interface RebalanceProjection {
+  shardId: string;
+  nodeAddr: string;
+  role: 'source' | 'target' | 'other';
+  before: RebalanceShardLoad;
+  after: RebalanceShardLoad;
+}
+
+export interface RebalanceWarning {
+  code: 'source_fork' | 'fewer_replicas' | 'target_memory' | 'memory_unknown';
+  shardId: string;
+  memoryShare?: number;
+}
+
+export interface RebalanceCommand {
+  nodeAddr: string;
+  text: string;
+}
+
+export interface RebalancePlan {
+  kind: 'plan';
+  action: 'spread';
+  effect: 'resolves' | 'headroom';
+  sourceShardId: string;
+  moves: RebalanceMove[];
+  pinnedSlots: RebalancePinnedSlot[];
+  projection: RebalanceProjection[];
+  medianBefore: number;
+  medianAfter: number;
+  warnings: RebalanceWarning[];
+  plannedAfter: string[];
+  support?: RebalanceSupport;
+  commands?: RebalanceCommand[];
+  execution?: RebalanceExecution;
+}
+
+export type RebalanceExecutionBlocker =
+  | 'flag_off'
+  | 'not_dialed'
+  | 'provider_managed'
+  | 'unsupported_server'
+  | 'migration_running'
+  | 'plan_outdated'
+  | 'server_refused';
+
+export interface RebalanceExecution {
+  available: boolean;
+  blockedBy?: RebalanceExecutionBlocker;
+}
+
+export type RebalanceRecheckFailure = 'slots_moved' | 'source_unhealthy' | 'target_unhealthy';
+
+export type RebalanceJobState =
+  | 'starting'
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'cancelled'
+  | 'unknown';
+
+export interface RebalanceRunJob {
+  targetShardId: string;
+  targetAddr: string;
+  ranges: Array<[number, number]>;
+  state: RebalanceJobState;
+  jobName?: string;
+  phase?: string;
+  message?: string;
+}
+
+export type RebalanceRunState = 'running' | 'succeeded' | 'failed' | 'cancelled' | 'unknown';
+
+export interface RebalanceRun {
+  sourceShardId: string;
+  sourceAddr: string;
+  startedBy: { userId: string | null; email: string | null };
+  startedAt: number;
+  projectedRatio: number;
+  jobs: RebalanceRunJob[];
+  state: RebalanceRunState;
+  endedAt?: number;
+  outcome?: { projectedRatio: number; actualRatio: number; measuredAt: number };
+  outcomeUnavailable?: boolean;
+}
+
+export interface RebalanceNoPlan {
+  kind: 'no_plan';
+  action: 'spread';
+  reason: RebalanceNoPlanReason;
+  pinnedSlots: RebalancePinnedSlot[];
+  coveredBy?: RebalanceCoveringShard[];
+  conflictsWith?: RebalanceCoveringShard[];
+}
+
+export type RebalanceVerdict = RebalancePlan | RebalanceNoPlan;
+
+export interface HotShardDetail {
+  eventId: string;
+  captureAvailable: boolean;
+  shardId: string;
+  nodeAddr: string;
+  slotCount: number;
+  since: number;
+  sampledAt: number;
+  cpu: HotShardLoad;
+  network: Omit<HotShardLoad, 'ratio'>;
+  topSlots: HotShardSlot[];
+  topKeys: HotShardKey[];
+  keySource: 'lfu' | 'unavailable';
+  keyNote?: string;
+  keysSampled: number;
+  keysSampledAt?: number;
+  rebalance?: RebalanceVerdict;
+}
+
+export type ReplicationDivergenceLevel = 'none' | 'behind' | 'warning' | 'critical' | 'unobserved';
+
+export interface ReplicationDivergenceWindow {
+  start: number;
+  end: number;
+  gapBytes: number;
+  bytesPerSec: number | null;
+  secondsBehind: number | null;
+  replicaGapBytes: number | null;
+  replicaView: ReplicaViewStatus | null;
+}
+
+export type ReplicaViewStatus = 'ok' | 'unreachable' | 'replid_mismatch' | 'not_replica';
+
+export interface ReplicaDivergenceHistory {
+  replica: string;
+  level: ReplicationDivergenceLevel;
+  latest: ReplicationDivergenceWindow | null;
+  windows: ReplicationDivergenceWindow[];
+}
+
+export type IncidentRecoveryStatus = 'active' | 'recovering' | 'recovered' | 'degraded' | 'unknown';
+
+export type IncidentEntryRecovery = 'recovered' | 'open' | 'unknown' | 'recurred';
+
+export interface IncidentTimelineEntry {
+  anomalyId: string;
+  connectionId: string;
+  nodeAddr?: string;
+  timestamp: number;
+  metricType: string;
+  severity: AnomalySeverity;
+  message: string;
+  recoveredAt: number | null;
+  recoveryState: IncidentEntryRecovery;
+  values?: RecommendationValue[];
+}
+
+export interface IncidentSequenceStep {
+  anomalyId: string;
+  step: number | null;
+}
+
+export interface RecommendationValue {
+  setting: string;
+  current: number;
+  target: number;
+  unit: string;
+  nodeAddr?: string;
+}
+
+export interface IncidentSequenceMatch {
+  pattern: string;
+  anomalyIds: string[];
+  steps: IncidentSequenceStep[];
+  diagnosis: string;
+  recommendations: string[];
+  values?: RecommendationValue[];
+  severity: AnomalySeverity;
+}
+
+export interface IncidentTimeline {
+  incidentId: string;
+  scope: string;
+  connectionIds: string[];
+  startedAt: number;
+  lastEventAt: number;
+  entries: IncidentTimelineEntry[];
+  sequence: string[];
+  matchedPatterns: string[];
+  sequenceMatches: IncidentSequenceMatch[];
+  recovery: {
+    status: IncidentRecoveryStatus;
+    openSignals: string[];
+    unknownSignals: string[];
+    recoveredAt: number | null;
+  };
 }

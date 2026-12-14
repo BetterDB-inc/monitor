@@ -67,6 +67,11 @@ export function MigrationPage({ isCloudMode }: { isCloudMode: boolean }) {
   const { hasFeature } = useLicense();
 
   const canExecute = hasFeature(Feature.MIGRATION_EXECUTION);
+<<<<<<< HEAD
+=======
+  const blockingCount = job?.blockingCount ?? 0;
+  const isReadinessCheck = job !== null && job.targetConnectionId === undefined;
+>>>>>>> origin/master
   const [executionMode, setExecutionMode] = useState<ExecutionMode>('command');
   // Blockers for the selected mode, by the same rule as the API safety gate.
   const blockingCount = job ? blockingCountForMode(job, executionMode) : 0;
@@ -248,7 +253,25 @@ export function MigrationPage({ isCloudMode }: { isCloudMode: boolean }) {
         <>
           <MigrationReport job={job} />
 
+          {isReadinessCheck && (
+            <div className="py-4 border-t space-y-3 mb-4">
+              <p className="text-sm text-muted-foreground">
+                This was a readiness check against ElastiCache Serverless. Pick a target connection to plan a migration.
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <ExportBar job={job} phase={phase} />
+                <button
+                  onClick={() => resetToIdle()}
+                  className="px-4 py-2 text-sm border rounded-lg hover:bg-muted"
+                >
+                  Run another analysis
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Mode selector + Start Migration button */}
+          {!isReadinessCheck && (
           <div className="py-4 border-t space-y-3 mb-4">
             {canExecute && (
               <div className="flex items-center gap-3">
@@ -271,8 +294,8 @@ export function MigrationPage({ isCloudMode }: { isCloudMode: boolean }) {
                   <p className="font-medium">Online sync runs continuously</p>
                   <p className="mt-1">
                     After the initial sync completes, the migration keeps replicating new writes from source to target.
-                    You'll need to manually stop it from the execution panel when you're ready to cut over.
-                    Plan a brief read-only window on the source during cutover.
+                    When you're ready to cut over, pause writes on the source and click Complete cutover in the
+                    execution panel. Plan a brief read-only window on the source during cutover.
                   </p>
                 </div>
 
@@ -360,6 +383,7 @@ export function MigrationPage({ isCloudMode }: { isCloudMode: boolean }) {
               </button>
             </div>
           </div>
+          )}
         </>
       )}
 
@@ -579,7 +603,7 @@ export function MigrationPage({ isCloudMode }: { isCloudMode: boolean }) {
                   className="w-full text-left px-4 py-3 text-sm flex items-center justify-between hover:bg-muted/50 rounded-lg"
                 >
                   <span>
-                    {entry.sourceConnectionName ?? 'Source'} &rarr; {entry.targetConnectionName ?? 'Target'}
+                    {entry.sourceConnectionName ?? 'Source'} &rarr; {entry.targetConnectionName ?? (entry.targetProfile === 'elasticache_serverless' ? 'ElastiCache Serverless' : 'Target')}
                     <span className="text-muted-foreground ml-2">
                       &middot; {(entry.totalKeys ?? 0).toLocaleString()} keys
                       {(entry.blockingCount ?? 0) > 0 && (

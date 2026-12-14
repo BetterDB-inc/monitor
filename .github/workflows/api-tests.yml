@@ -16,6 +16,7 @@ on:
       - 'packages/**'
       - 'proprietary/**'
       - 'apps/web/**'
+      - 'docs/minimum-acl.md'
       - 'pnpm-lock.yaml'
       - 'package.json'
       - 'pnpm-workspace.yaml'
@@ -240,6 +241,8 @@ jobs:
 
       - name: Run API tests
         working-directory: apps/api
+        env:
+          KV_CACHE_IT_VALKEY_PORT: '6390'
         run: pnpm test
 
       - name: Run entitlement unit tests

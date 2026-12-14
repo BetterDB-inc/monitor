@@ -12,7 +12,6 @@ import {
 import { ConnectionRegistry } from '@app/connections/connection-registry.service';
 import { LicenseService } from '@proprietary/licenses/license.service';
 import {
-  ConnectionStatus,
   KeyAnalyticsResult,
   KeyDetail,
   KeySizeDistribution,
@@ -27,8 +26,9 @@ import {
 } from '@betterdb/shared';
 import type { DatabasePort } from '@app/common/interfaces/database-port.interface';
 import { rankCompositeKeys } from './composite-key-ranker';
-import { CollectionPlan, collectionPlan, isScannable } from './key-analytics-plan';
+import { CollectionPlan, collectionPlan, isScannable, planForConnection } from './key-analytics-plan';
 import { buildPatternSnapshots, mergePatternSnapshots } from './key-pattern-snapshots';
+import { clusterScanNodes, primaryScanNodes } from './scan-nodes';
 import { randomUUID } from 'crypto';
 
 // The collectors prune keyDetails mid-scan to the top KEY_DETAILS_TOP_N keys per
@@ -48,11 +48,6 @@ const LARGEST_KEYS_TOP_N = KEY_DETAILS_TOP_N;
 const COMPOSITE_TOP_N = KEY_DETAILS_TOP_N;
 
 const NO_KEY_SIZES: KeySizeDistribution = { databases: {}, available: false };
-
-interface ScanNode {
-  name: string;
-  client: DatabasePort;
-}
 
 function dedupeByKeyMaxMemory(entries: HotKeyEntry[]): HotKeyEntry[] {
   const byKey = new Map<string, HotKeyEntry>();
@@ -105,7 +100,7 @@ export class KeyAnalyticsService extends MultiConnectionPoller implements OnModu
     // later (boot-time network failure, heartbeat re-validation) enables
     // collection without a restart, and a lapsed one stops it.
     // ensureValidated never rejects (it resolves community on timeout).
-    void this.license.ensureValidated().finally(() => {
+    this.startAfter(this.license.ensureValidated().finally(() => {
       if (this.license.hasFeature('keyAnalytics')) {
         this.logger.log(
           `Key Analytics service initialized (sample: ${this.sampleSize}, interval: ${this.intervalMs}ms)`,
@@ -113,9 +108,7 @@ export class KeyAnalyticsService extends MultiConnectionPoller implements OnModu
       } else {
         this.logger.log('Key Analytics requires Pro license - collection idle until entitled');
       }
-
-      this.start();
-    }).catch((error) => this.logger.error('Key Analytics deferred start failed', error));
+    }));
     // Retention for key_pattern_snapshots and hot_key_stats is owned by the
     // shared sweeps (cloud DataRetentionService / self-hosted
     // LocalRetentionService via runRetentionSweep) — no service-local pruner.
@@ -134,12 +127,6 @@ export class KeyAnalyticsService extends MultiConnectionPoller implements OnModu
     return this.collect(ctx, false);
   }
 
-  private planFor(connectionId: string): CollectionPlan {
-    const connections = this.connectionRegistry.list();
-    const connection = connections.find((candidate) => candidate.id === connectionId);
-    return connection ? collectionPlan(connection, connections) : { kind: 'single' };
-  }
-
   private hidesAnalytics(connectionId?: string): boolean {
     if (!connectionId) {
       return false;
@@ -148,36 +135,12 @@ export class KeyAnalyticsService extends MultiConnectionPoller implements OnModu
     return connection !== undefined && !hasOwnKeyAnalytics(connection.membership);
   }
 
-  private clusterNodes(seed: ScanNode, members: ConnectionStatus[]): ScanNode[] {
-    const nodes = [seed];
-    for (const member of members) {
-      try {
-        nodes.push({ name: member.name, client: this.connectionRegistry.get(member.id) });
-      } catch {
-        this.logger.warn(`Key analytics skipped ${member.name}: the connection is no longer registered`);
-      }
-    }
-    return nodes;
-  }
-
-  private async primaries(nodes: ScanNode[]): Promise<ScanNode[]> {
-    const roles = await Promise.allSettled(nodes.map((node) => node.client.getRole()));
-    return nodes.filter((node, index) => {
-      const role = roles[index];
-      if (role.status === 'rejected') {
-        this.logger.warn(`Key analytics could not read the role of ${node.name}: ${role.reason instanceof Error ? role.reason.message : role.reason}`);
-        return false;
-      }
-      return role.value.role === 'master';
-    });
-  }
-
   private async scan(ctx: ConnectionContext, plan: CollectionPlan, fullScan: boolean): Promise<KeyAnalyticsResult[]> {
     const options = { sampleSize: this.sampleSize, scanBatchSize: this.scanBatchSize, fullScan };
     if (plan.kind !== 'cluster') {
       return await ctx.client.collectKeyAnalytics(options);
     }
-    const nodes = await this.primaries(this.clusterNodes({ name: ctx.connectionName, client: ctx.client }, plan.members));
+    const nodes = await primaryScanNodes(clusterScanNodes(this.connectionRegistry, { name: ctx.connectionName, client: ctx.client }, plan.members, this.logger, 'Key analytics'), this.logger, 'Key analytics');
     if (nodes.length === 0) {
       throw new Error(`No reachable primary found for ${ctx.connectionName}`);
     }
@@ -201,7 +164,7 @@ export class KeyAnalyticsService extends MultiConnectionPoller implements OnModu
   }
 
   private async collect(ctx: ConnectionContext, fullScan: boolean): Promise<void> {
-    const plan = this.planFor(ctx.connectionId);
+    const plan = planForConnection(this.connectionRegistry, ctx.connectionId);
     if (plan.kind === 'skip') {
       return;
     }
@@ -678,7 +641,7 @@ export class KeyAnalyticsService extends MultiConnectionPoller implements OnModu
       return this.keySizesOf(client);
     }
 
-    const nodes = await this.primaries(this.clusterNodes({ name: target?.name ?? targetId, client }, plan.members));
+    const nodes = await primaryScanNodes(clusterScanNodes(this.connectionRegistry, { name: target?.name ?? targetId, client }, plan.members, this.logger, 'Key analytics'), this.logger, 'Key analytics');
     return mergeKeySizeDistributions(await Promise.all(nodes.map((node) => this.keySizesOf(node.client))));
   }
 

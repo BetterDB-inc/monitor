@@ -2,6 +2,9 @@ export type { StoredAclEntry, AuditQueryOptions, AuditStats } from '@betterdb/sh
 export type {
   StoredClientSnapshot,
   ClientSnapshotQueryOptions,
+  ClientCaptureReadBounds,
+  ClientCaptureRowCount,
+  ClientCaptureSummary,
   ClientTimeSeriesPoint,
   ClientAnalyticsStats,
   CommandDistributionParams,
@@ -39,6 +42,11 @@ import type {
   ReadinessDimension,
   ReadinessDimensionKey,
   ScalingReadinessSettings,
+  SessionNamespace,
+  KvCacheEngineSample,
+  KvCacheEngineSource,
+  KvCacheFootprintSnapshot,
+  KvCacheSettings,
 } from '@betterdb/shared';
 export type { MetricForecastSettings, MetricKind } from '@betterdb/shared';
 export type { StoredCveDataset, CveScanResult } from '@betterdb/shared';
@@ -85,8 +93,13 @@ import type {
   AppSettings,
   AuditQueryOptions,
   AuditStats,
+  ClientAnalyticsRollup,
   ClientAnalyticsStats,
+  ClientSnapshotGroupRow,
   ClientSnapshotQueryOptions,
+  ClientCaptureReadBounds,
+  ClientCaptureRowCount,
+  ClientCaptureSummary,
   ClientTimeSeriesPoint,
   DatabaseConnectionConfig,
   HotKeyEntry,
@@ -127,6 +140,7 @@ import type {
   CaptureSessionQueryOptions,
   StoredCaptureChunk,
   CaptureSessionPatch,
+  CaptureTriggerStatus,
   StoredCaptureTrigger,
   CaptureTriggerQueryOptions,
   CaptureTriggerPatch,
@@ -137,6 +151,8 @@ import type {
 import type { AgentToken, TokenType } from '@betterdb/shared';
 
 // Anomaly Event Types
+export type AnomalyKind = 'upgrade_regression' | 'sustained_degradation';
+
 export interface StoredAnomalyEvent {
   id: string;
   timestamp: number;
@@ -151,12 +167,20 @@ export interface StoredAnomalyEvent {
   message: string;
   correlationId?: string;
   relatedMetrics?: string[];
+  replicaAddr?: string;
+  nodeAddr?: string;
+  dedupeKey?: string;
+  commands?: string[];
+  eventSequence?: number;
+  kind?: AnomalyKind;
+  retryTrigger?: string;
   resolved: boolean;
   resolvedAt?: number;
   durationMs?: number;
   sourceHost?: string;
   sourcePort?: number;
   connectionId?: string;
+  scopeId?: string;
 }
 
 // Bulk-Delete Audit Types (one row per execute run; dry-runs are not audited)
@@ -201,6 +225,32 @@ export interface StoredCorrelatedGroup {
   sourceHost?: string;
   sourcePort?: number;
   connectionId?: string;
+  anomalyIds?: string[];
+  scopeId?: string;
+}
+
+export interface AnomalyEventCursor {
+  timestamp: number;
+  id: string;
+}
+
+export interface StoredIncidentBoundary {
+  scopeId: string;
+  startedAt: number;
+  anomalyId: string;
+  metricType?: string;
+  connectionId?: string;
+}
+
+export interface IncidentBoundaryQuery {
+  scopeIds?: string[];
+  startTime: number;
+  endTime?: number;
+}
+
+export interface AnomalyScopeFilter {
+  id: string;
+  connectionIds: string[];
 }
 
 export interface AnomalyQueryOptions {
@@ -213,6 +263,20 @@ export interface AnomalyQueryOptions {
   limit?: number;
   offset?: number;
   connectionId?: string;
+  order?: 'asc' | 'desc';
+  after?: AnomalyEventCursor;
+  scope?: AnomalyScopeFilter;
+  nodeAddr?: string | null;
+  commands?: string[];
+}
+
+export interface CorrelatedGroupQueryOptions
+  extends Omit<
+    AnomalyQueryOptions,
+    'metricType' | 'resolved' | 'order' | 'after' | 'nodeAddr' | 'commands'
+  > {
+  patterns?: string[];
+  involvingConnectionId?: string;
 }
 
 export interface AnomalyStats {
@@ -224,6 +288,18 @@ export interface AnomalyStats {
 }
 
 // Slow Log Entry Types
+/**
+ * The server a slow/command log entry was read from. Log IDs are per server
+ * process, so entries are tracked and deduplicated per process (`runId`, from
+ * INFO server). host/port is where the process was reached; it is only the key
+ * when the run id is unavailable (empty).
+ */
+export interface LogSource {
+  host: string;
+  port: number;
+  runId?: string;
+}
+
 export interface StoredSlowLogEntry {
   id: number; // Original slowlog ID from Valkey/Redis
   timestamp: number; // Unix timestamp in seconds
@@ -234,6 +310,8 @@ export interface StoredSlowLogEntry {
   capturedAt: number; // When we captured this entry (ms)
   sourceHost: string;
   sourcePort: number;
+  /** Server process run id the entry was read from; empty when unknown. */
+  sourceRunId?: string;
   connectionId?: string;
 }
 
@@ -272,6 +350,8 @@ export interface StoredCommandLogEntry {
   capturedAt: number; // When we captured this entry (ms)
   sourceHost: string;
   sourcePort: number;
+  /** Server process run id the entry was read from; empty when unknown. */
+  sourceRunId?: string;
   connectionId?: string;
 }
 
@@ -365,6 +445,29 @@ export interface LatencyStatsHistoryQueryOptions {
   limit?: number;
 }
 
+export interface StoredReplicationDivergenceWindow {
+  id: string;
+  connectionId: string;
+  replicaAddr: string;
+  windowStart: number;
+  windowEnd: number;
+  gapBytes: number;
+  bytesPerSec: number | null;
+  secondsBehind: number | null;
+  replicaGapBytes: number | null;
+  replicaView: ReplicaViewStatus | null;
+}
+
+export type ReplicaViewStatus = 'ok' | 'unreachable' | 'replid_mismatch' | 'not_replica';
+
+export interface ReplicationDivergenceWindowQueryOptions {
+  connectionId: string;
+  replicaAddr?: string;
+  startTime: number;
+  endTime: number;
+  limit?: number;
+}
+
 // Memory Snapshot Types
 export interface StoredMemorySnapshot {
   id: string; // UUID
@@ -401,6 +504,43 @@ export interface ScalingReadinessScoreQuery {
   from?: number;
   to?: number;
   limit?: number;
+}
+
+export interface StoredKvCacheEngine {
+  id: string;
+  connectionId: string;
+  name: string;
+  source: KvCacheEngineSource;
+  scrapeUrl: string | null;
+  scrapeAuthHeader: string | null;
+  scrapeAuthEncrypted: boolean;
+  otlpEngineId: string | null;
+  enabled: boolean;
+  createdAt: number;
+  lastSeenAt: number | null;
+  lastError: string | null;
+}
+
+export interface KvCacheRangeQuery {
+  connectionId: string;
+  from?: number;
+  to?: number;
+  limit?: number;
+}
+
+export interface KvCacheFootprintQuery extends KvCacheRangeQuery {
+  bucketMs?: number;
+}
+
+export interface KvCacheSampleQuery extends KvCacheRangeQuery {
+  engineId?: string;
+  modelName?: string;
+  bucketMs?: number;
+}
+
+export interface KvCacheSampleTotals {
+  requestedTokens: number;
+  hitTokens: number;
 }
 
 export interface MemorySnapshotQueryOptions {
@@ -455,17 +595,56 @@ export interface StoragePort {
   saveAclEntries(entries: StoredAclEntry[], connectionId: string): Promise<number>;
   getAclEntries(options?: AuditQueryOptions): Promise<StoredAclEntry[]>;
   getAuditStats(startTime?: number, endTime?: number, connectionId?: string): Promise<AuditStats>;
-  pruneOldEntries(olderThanTimestamp: number, connectionId?: string): Promise<number>;
+  pruneOldEntries(olderThanSeconds: number, connectionId?: string): Promise<number>;
 
   // Client Analytics Methods - connectionId required for writes, optional filter for reads
   saveClientSnapshot(clients: StoredClientSnapshot[], connectionId: string): Promise<number>;
   getClientSnapshots(options?: ClientSnapshotQueryOptions): Promise<StoredClientSnapshot[]>;
+  /**
+   * The client snapshots captured in [since, until], replica and master links left out, aggregated
+   * for retry attribution: per capture, the connections per (name, user, ip) with the oldest age and
+   * the highest numeric client id over the whole capture; per connection (client_id, addr), when it
+   * opened (the earliest captured_at - age) and its first capture. Each connection takes the name
+   * and user of its newest row in the range, so a client captured before it ran CLIENT SETNAME
+   * counts under the name it set later. The monitor's own connections are in, like any other.
+   * Captures in [bounds.skipFrom, bounds.skipTo) are not read, so the read is two index ranges;
+   * a read that matches more than bounds.maxRows rows stops there and aggregates nothing
+   * (`truncated`), so its cost does not grow with the range.
+   */
+  getClientCaptureSummary(
+    connectionId: string,
+    since: number,
+    until: number,
+    bounds: ClientCaptureReadBounds,
+  ): Promise<ClientCaptureSummary>;
+  /**
+   * The client_snapshots rows of each capture that getClientCaptureSummary with the same range and
+   * skipped captures would read, so a caller can pick a range that fits its row bound. Replica and
+   * master links are counted too: it reads only the (connection_id, captured_at) index, and its
+   * counts are an upper bound of the rows the summary aggregates.
+   */
+  getClientCaptureRowCounts(
+    connectionId: string,
+    since: number,
+    until: number,
+    skip: Pick<ClientCaptureReadBounds, 'skipFrom' | 'skipTo'>,
+  ): Promise<ClientCaptureRowCount[]>;
   getClientTimeSeries(
     startTime: number,
     endTime: number,
     bucketSizeMs?: number,
     connectionId?: string,
   ): Promise<ClientTimeSeriesPoint[]>;
+  /**
+   * Aggregate stats over raw client_snapshots rows with captured_at in [startTime, endTime].
+   * Callers must pass both bounds (and normally a connectionId): the read is a single pass over every
+   * matching row, so an unbounded call scans the connection's (or the whole table's) history.
+   * Historical / scrape-time reads should merge rollups instead. Semantics: byName / byUser
+   * track only non-empty values, byUserAndName only pairs where both are non-empty
+   * (keyed `${user}:${name}`); current = count in the latest batch in range; peak = largest
+   * single batch (ties resolve to the earliest captured_at); avgAge = mean over rows;
+   * uniqueIps counts addr up to the first ':'; timeRange is null when no rows match.
+   */
   getClientAnalyticsStats(
     startTime?: number,
     endTime?: number,
@@ -478,6 +657,48 @@ export interface StoragePort {
     connectionId?: string,
   ): Promise<StoredClientSnapshot[]>;
   pruneOldClientSnapshots(olderThanTimestamp: number, connectionId?: string): Promise<number>;
+
+  // Client Analytics Rollups - fed by ClientAnalyticsRollupService, read by Prometheus and the UI.
+  // Every raw read below is bounded by connection and a captured_at range and must be served by the
+  // (connection_id, captured_at) index; none may scan the whole table.
+  /** Oldest and newest captured_at for one connection, or null when it has no rows. */
+  getClientSnapshotBounds(connectionId: string): Promise<{ earliest: number; latest: number } | null>;
+  /**
+   * Smallest captured_at among one connection's rows with captured_at > afterExclusive, or null when
+   * none is newer. A single probe of the (connection_id, captured_at) index; lets the aggregator jump
+   * over an empty gap (monitor downtime) instead of walking it chunk by chunk.
+   */
+  getClientSnapshotNextCapturedAt(connectionId: string, afterExclusive: number): Promise<number | null>;
+  /** Raw rows with captured_at > startExclusive AND captured_at <= endInclusive, grouped by (captured_at, name, user, ip), ordered by captured_at ascending. */
+  getClientSnapshotGroups(
+    connectionId: string,
+    startExclusive: number,
+    endInclusive: number,
+  ): Promise<ClientSnapshotGroupRow[]>;
+  /** Insert or replace whole bucket rows keyed by (connectionId, bucketStart). */
+  upsertClientAnalyticsRollups(rollups: ClientAnalyticsRollup[]): Promise<void>;
+  /** Bucket rows with bucketStart in [startBucket, endBucket] inclusive, ordered by bucketStart then connectionId. Omitting connectionId returns every connection's rows. */
+  getClientAnalyticsRollups(
+    startBucket: number,
+    endBucket: number,
+    connectionId?: string,
+  ): Promise<ClientAnalyticsRollup[]>;
+  /** Newest lastCapturedAt among a connection's bucket rows, or null when it has none. */
+  getClientAnalyticsRollupWatermark(connectionId: string): Promise<number | null>;
+  /** Oldest bucketStart among a connection's bucket rows, or null when it has none. */
+  getClientAnalyticsRollupFloor(connectionId: string): Promise<number | null>;
+  /**
+   * Largest peakConnections among a connection's bucket rows with bucketStart >= sinceBucket, with its
+   * peakCapturedAt; ties resolve to the earliest peakCapturedAt. Null when no row matches. Reads only the
+   * two numeric columns over the primary-key range, never the JSON columns.
+   */
+  getClientAnalyticsRollupPeak(
+    connectionId: string,
+    sinceBucket: number,
+  ): Promise<{ peak: number; capturedAt: number } | null>;
+  pruneOldClientAnalyticsRollups(olderThanBucketStart: number, connectionId?: string): Promise<number>;
+  /** True once the (connection_id, captured_at) index on client_snapshots exists and is valid (always true on adapters that build it synchronously). */
+  isClientSnapshotIndexReady(): Promise<boolean>;
 
   // Anomaly Methods - connectionId required for writes, optional filter for reads
   saveAnomalyEvent(event: StoredAnomalyEvent, connectionId: string): Promise<string>;
@@ -494,11 +715,28 @@ export interface StoragePort {
    * false only when no anomaly with that id exists.
    */
   resolveAnomaly(id: string, resolvedAt: number): Promise<boolean>;
+  /**
+   * Resolve an anomaly only if it is still open. Returns true only when this
+   * call resolved it, so a caller can tell it apart from one already resolved.
+   */
+  resolveOpenAnomaly(id: string, resolvedAt: number): Promise<boolean>;
   pruneOldAnomalyEvents(cutoffTimestamp: number, connectionId?: string): Promise<number>;
 
   saveCorrelatedGroup(group: StoredCorrelatedGroup, connectionId: string): Promise<string>;
-  getCorrelatedGroups(options?: AnomalyQueryOptions): Promise<StoredCorrelatedGroup[]>;
+  getCorrelatedGroups(options?: CorrelatedGroupQueryOptions): Promise<StoredCorrelatedGroup[]>;
+  getCorrelatedGroupMembers(
+    correlationIds: string[],
+    anomalyIds: string[],
+    maxPerGroup: number,
+    maxRows: number,
+  ): Promise<StoredAnomalyEvent[]>;
   pruneOldCorrelatedGroups(cutoffTimestamp: number, connectionId?: string): Promise<number>;
+
+  saveIncidentBoundaries(boundaries: StoredIncidentBoundary[]): Promise<number>;
+
+  getIncidentBoundaries(query: IncidentBoundaryQuery): Promise<StoredIncidentBoundary[]>;
+
+  pruneOldIncidentBoundaries(cutoffTimestamp: number): Promise<number>;
 
   // Key Analytics Methods - connectionId required for writes, optional filter for reads
   saveKeyPatternSnapshots(snapshots: KeyPatternSnapshot[], connectionId: string): Promise<number>;
@@ -581,14 +819,16 @@ export interface StoragePort {
   // Slow Log Methods - connectionId required for writes, optional filter for reads
   saveSlowLogEntries(entries: StoredSlowLogEntry[], connectionId: string): Promise<number>;
   getSlowLogEntries(options?: SlowLogQueryOptions): Promise<StoredSlowLogEntry[]>;
-  getLatestSlowLogId(connectionId?: string): Promise<number | null>;
+  getLatestSlowLogId(connectionId?: string, source?: LogSource): Promise<number | null>;
   pruneOldSlowLogEntries(cutoffTimestamp: number, connectionId?: string): Promise<number>;
 
   // Command Log Methods (Valkey-specific) - connectionId required for writes, optional filter for reads
   saveCommandLogEntries(entries: StoredCommandLogEntry[], connectionId: string): Promise<number>;
   getCommandLogEntries(options?: CommandLogQueryOptions): Promise<StoredCommandLogEntry[]>;
-  getLatestCommandLogId(type: CommandLogType, connectionId?: string): Promise<number | null>;
+  getLatestCommandLogId(type: CommandLogType, connectionId?: string, source?: LogSource): Promise<number | null>;
   pruneOldCommandLogEntries(cutoffTimestamp: number, connectionId?: string): Promise<number>;
+  /** Whether any slow or command log entry of the connection was stored under a run id. */
+  hasRunIdLogEntries(connectionId: string): Promise<boolean>;
 
   // Latency Snapshot Methods - connectionId required for writes, optional filter for reads
   saveLatencySnapshots(snapshots: StoredLatencySnapshot[], connectionId: string): Promise<number>;
@@ -615,6 +855,26 @@ export interface StoragePort {
   pruneOldScalingReadinessScores(cutoffTimestamp: number, connectionId?: string): Promise<number>;
   getScalingReadinessSettings(connectionId: string): Promise<ScalingReadinessSettings | null>;
   saveScalingReadinessSettings(settings: ScalingReadinessSettings): Promise<ScalingReadinessSettings>;
+  saveKvCacheFootprintSnapshot(snapshot: KvCacheFootprintSnapshot): Promise<void>;
+  getKvCacheFootprintSnapshots(query: KvCacheFootprintQuery): Promise<KvCacheFootprintSnapshot[]>;
+  pruneOldKvCacheFootprintSnapshots(cutoffTimestamp: number, connectionId?: string): Promise<number>;
+  saveKvCacheEngineSamples(samples: KvCacheEngineSample[]): Promise<void>;
+  getKvCacheEngineSamples(query: KvCacheSampleQuery): Promise<KvCacheEngineSample[]>;
+  getKvCacheSampleTotals(query: Omit<KvCacheSampleQuery, 'limit' | 'bucketMs'>): Promise<KvCacheSampleTotals>;
+  pruneOldKvCacheEngineSamples(cutoffTimestamp: number, connectionId?: string): Promise<number>;
+  deleteKvCacheEngineSamples(engineId: string): Promise<void>;
+  saveKvCacheEngine(engine: StoredKvCacheEngine): Promise<StoredKvCacheEngine>;
+  getKvCacheEngines(connectionId?: string): Promise<StoredKvCacheEngine[]>;
+  getKvCacheEngine(id: string): Promise<StoredKvCacheEngine | null>;
+  deleteKvCacheEngine(id: string): Promise<boolean>;
+  getKvCacheSettings(connectionId: string): Promise<KvCacheSettings | null>;
+  saveKvCacheSettings(settings: KvCacheSettings): Promise<KvCacheSettings>;
+  deleteKvCacheConnectionData(connectionId: string): Promise<void>;
+
+  listSessionNamespaces(connectionId: string): Promise<SessionNamespace[]>;
+  getSessionNamespace(connectionId: string, id: string): Promise<SessionNamespace | null>;
+  saveSessionNamespace(ns: SessionNamespace): Promise<SessionNamespace>;
+  deleteSessionNamespace(connectionId: string, id: string): Promise<boolean>;
 
   // Command Stats Sample Methods - connectionId required for writes
   saveCommandStatsSamples(
@@ -631,6 +891,15 @@ export interface StoragePort {
   ): Promise<number>;
   getLatencyStatsHistory(options: LatencyStatsHistoryQueryOptions): Promise<StoredLatencyStatsSample[]>;
   pruneOldLatencyStatsSamples(cutoffTimestamp: number, connectionId?: string): Promise<number>;
+
+  saveReplicationDivergenceWindows(
+    windows: Omit<StoredReplicationDivergenceWindow, 'id' | 'connectionId'>[],
+    connectionId: string,
+  ): Promise<number>;
+  getReplicationDivergenceWindows(
+    options: ReplicationDivergenceWindowQueryOptions,
+  ): Promise<StoredReplicationDivergenceWindow[]>;
+  pruneOldReplicationDivergenceWindows(cutoffTimestamp: number, connectionId?: string): Promise<number>;
 
   // AI Cache/Memory Sample Methods (AI Cache & Memory observability) - connectionId required for writes
   saveAiCacheSamples(
@@ -668,7 +937,11 @@ export interface StoragePort {
 
   // Monitor Capture Trigger Methods (Pro+)
   saveCaptureTrigger(trigger: StoredCaptureTrigger): Promise<string>;
-  updateCaptureTrigger(id: string, patch: CaptureTriggerPatch): Promise<boolean>;
+  updateCaptureTrigger(
+    id: string,
+    patch: CaptureTriggerPatch,
+    fromStatuses?: readonly CaptureTriggerStatus[],
+  ): Promise<boolean>;
   getCaptureTrigger(id: string): Promise<StoredCaptureTrigger | null>;
   getCaptureTriggers(options?: CaptureTriggerQueryOptions): Promise<StoredCaptureTrigger[]>;
 

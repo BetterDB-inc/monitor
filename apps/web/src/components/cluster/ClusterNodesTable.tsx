@@ -11,6 +11,7 @@ import {
   TableCell,
 } from '../ui/table';
 import { ChevronDown, ChevronRight, Server, Copy } from 'lucide-react';
+import { clusterNodeState, type ClusterNodeState } from '@betterdb/shared';
 import type { ClusterNode } from '../../types/metrics';
 import { formatSlotRanges, countSlots } from '../../types/cluster';
 
@@ -21,6 +22,12 @@ interface ClusterNodesTableProps {
 type SortColumn = 'address' | 'role' | 'slots' | 'state';
 type SortDirection = 'asc' | 'desc';
 type FilterTab = 'all' | 'masters' | 'replicas';
+
+const STATE_RANK: Record<ClusterNodeState, number> = { healthy: 0, suspect: 1, failed: 2 };
+
+function stateSortKey(node: ClusterNode): string {
+  return `${STATE_RANK[clusterNodeState(node.flags)]}:${node.linkState}`;
+}
 
 export function ClusterNodesTable({ nodes }: ClusterNodesTableProps) {
   const [sortColumn, setSortColumn] = useState<SortColumn>('address');
@@ -34,6 +41,8 @@ export function ClusterNodesTable({ nodes }: ClusterNodesTableProps) {
     nodes.forEach((node) => map.set(node.id, node));
     return map;
   }, [nodes]);
+
+  const showZone = useMemo(() => nodes.some((node) => node.availabilityZone), [nodes]);
 
   const filteredNodes = useMemo(() => {
     let filtered = nodes;
@@ -68,8 +77,8 @@ export function ClusterNodesTable({ nodes }: ClusterNodesTableProps) {
           bVal = countSlots(b.slots);
           break;
         case 'state':
-          aVal = a.linkState;
-          bVal = b.linkState;
+          aVal = stateSortKey(a);
+          bVal = stateSortKey(b);
           break;
       }
 
@@ -114,6 +123,17 @@ export function ClusterNodesTable({ nodes }: ClusterNodesTableProps) {
     return (
       <Badge className="bg-destructive/10 text-destructive border-0">Disconnected</Badge>
     );
+  };
+
+  const getNodeStateBadge = (node: ClusterNode) => {
+    const state = clusterNodeState(node.flags);
+    if (state === 'failed') {
+      return <Badge className="bg-destructive/10 text-destructive border-0">Failed</Badge>;
+    }
+    if (state === 'suspect') {
+      return <Badge className="bg-yellow-500/10 text-yellow-500 border-0">Suspect</Badge>;
+    }
+    return null;
   };
 
   const getMasterAddress = (node: ClusterNode) => {
@@ -181,6 +201,7 @@ export function ClusterNodesTable({ nodes }: ClusterNodesTableProps) {
                 Slots {sortColumn === 'slots' && (sortDirection === 'asc' ? '↑' : '↓')}
               </TableHead>
               <TableHead>Master</TableHead>
+              {showZone && <TableHead>Zone</TableHead>}
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -214,7 +235,12 @@ export function ClusterNodesTable({ nodes }: ClusterNodesTableProps) {
                       </div>
                     </TableCell>
                     <TableCell>{getRoleBadge(node)}</TableCell>
-                    <TableCell>{getStateBadge(node.linkState)}</TableCell>
+                    <TableCell>
+                      <div className="flex items-center gap-1">
+                        {getStateBadge(node.linkState)}
+                        {getNodeStateBadge(node)}
+                      </div>
+                    </TableCell>
                     <TableCell>
                       {isMaster ? (
                         <span className="font-medium">{slotCount.toLocaleString()}</span>
@@ -231,12 +257,21 @@ export function ClusterNodesTable({ nodes }: ClusterNodesTableProps) {
                         <span className="text-muted-foreground">-</span>
                       )}
                     </TableCell>
+                    {showZone && (
+                      <TableCell>
+                        {node.availabilityZone ? (
+                          <span className="text-sm">{node.availabilityZone}</span>
+                        ) : (
+                          <span className="text-muted-foreground">-</span>
+                        )}
+                      </TableCell>
+                    )}
                   </TableRow>
 
                   {/* Expanded Details */}
                   {isExpanded && (
                     <TableRow>
-                      <TableCell colSpan={6} className="bg-muted/30">
+                      <TableCell colSpan={showZone ? 7 : 6} className="bg-muted/30">
                         <div className="p-4 space-y-3 text-sm">
                           <div className="grid grid-cols-2 gap-4">
                             <div>
@@ -287,6 +322,12 @@ export function ClusterNodesTable({ nodes }: ClusterNodesTableProps) {
                               <span className="text-muted-foreground">Link State:</span>
                               <div className="mt-1">{getStateBadge(node.linkState)}</div>
                             </div>
+                            {node.shardId && (
+                              <div>
+                                <span className="text-muted-foreground">Shard ID:</span>
+                                <div className="font-mono text-xs mt-1">{node.shardId}</div>
+                              </div>
+                            )}
                           </div>
                           {isMaster && node.slots.length > 0 && (
                             <div>

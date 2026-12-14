@@ -48,6 +48,8 @@ The full annotated reference is [values.yaml](values.yaml). The ones that matter
 | `license.offline.existingSecretKey` | `license.jwt` | Key within that Secret; also the mounted filename. Must match the Secret's key. |
 | `resources` | requests `100m`/`256Mi`, limits `1`/`1Gi` | Pod CPU/memory. The 1Gi limit is a hard cap — raise it for busy instances. |
 | `telemetry` | `true` | Set `false` to disable anonymous telemetry. |
+| `webhooks.allowedPrivateCidrs` | `[]` | Private CIDRs webhooks may deliver to, e.g. `["10.244.0.0/16"]`. Empty = public receivers only. See [docs/webhooks.md](../../docs/webhooks.md#receivers-on-a-private-network). |
+| `webhooks.allowedPrivateHosts` | `[]` | Hostnames (exact or `*.suffix`) that may resolve to a private address, e.g. `["*.svc.cluster.local"]`. |
 | `extraEnv` / `extraEnvFrom` | `[]` | Any other env from [docs/configuration.md](../../docs/configuration.md). |
 
 ## Persistence
@@ -81,8 +83,29 @@ requests. See [docs/offline-licenses.md](../../docs/offline-licenses.md).
 
 ```bash
 helm repo update
-helm upgrade betterdb-monitor betterdb/betterdb-monitor -n betterdb --reuse-values
+helm upgrade betterdb-monitor betterdb/betterdb-monitor -n betterdb --reset-then-reuse-values
 ```
+
+`--reset-then-reuse-values` (Helm 3.14+) keeps your overrides and picks up the
+new chart's defaults; `--reuse-values` would keep the old defaults too. On
+older Helm, export the overrides already stored on the release and pass that
+file. A values file written by hand can omit a connection or storage setting
+that was applied only with `--set`, and the upgrade then drops it:
+
+```bash
+# The overrides can hold credentials: mktemp creates a file only you can read.
+values="$(mktemp)"
+helm get values betterdb-monitor -n betterdb -o yaml > "$values" &&
+  helm upgrade betterdb-monitor betterdb/betterdb-monitor -n betterdb -f "$values"
+rm -f "$values"
+```
+
+Either way, an override stored on the release wins over the new default. A
+release installed from a full copy of the chart's `values.yaml` stores the old
+`startupProbe.failureThreshold` (30, 150 seconds), which a long first start
+after an update can exceed, restarting the pod again and again. Check with
+`helm get values betterdb-monitor -n betterdb`, and if it is set, add
+`--set startupProbe.failureThreshold=120` to the upgrade.
 
 ## Releasing the chart (maintainers)
 
