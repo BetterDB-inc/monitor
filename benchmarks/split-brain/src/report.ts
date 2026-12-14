@@ -402,7 +402,7 @@ function variantTable(results: Results): string {
 function allCoverageLimit(observers: number): string {
   const max = TOPOLOGY_DIVERGENCE_MAX_OBSERVERS;
   const known = observers + 1;
-  if (known > max) return `With ${known} nodes, the seed included, the limit is reached, so "all" is a sample of ${max}.`;
+  if (known > max) return `With ${known} nodes, the seed included, the limit is reached, so "all" asks ${max} of them, and nodes flagged as failing are cut first (see the limitations).`;
   if (known + 1 > max)
     return `With ${known} nodes, the seed included, the limit is not exceeded. A seed that knows the joiner in the join scenarios sees ${known + 1}, so there "all" is a sample of ${max}.`;
   return `With ${known} nodes, the seed included, or ${known + 1} once a seed knows the joiner in the join scenarios, the limit is not reached.`;
