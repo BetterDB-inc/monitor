@@ -58,7 +58,7 @@ const LARGEST = new Set([
 // Ratios, percentages, flags and the last/current operation: the worst shard.
 // A value taken from one shard keeps that shard's text.
 const MAX =
-  /_ratio$|_perc$|^latest_|^current_|_current_.*_time_sec$|_last_(.*_)?(time_sec|cow_size)$|_in_progress$|^loading$|^async_loading$|_running$|_scheduled$|^instantaneous_eventloop_duration/;
+  /_ratio$|_perc$|^latest_|^current_|_current_.*_time_sec$|_last_(.*_)?(time_sec|cow_size)$|_in_progress$|^loading$|^async_loading$|_running$|_scheduled$/;
 
 /** True when INFO server comes from valkey-proxy. */
 export function isProxyServer(server: Record<string, unknown> | undefined): boolean {
@@ -157,12 +157,32 @@ function foldSection(
       if (human !== null) plain[field] = human;
     }
   }
+  withBusiestEventLoop(plain, byField);
   const rss = Number(plain.used_memory_rss);
   const used = Number(plain.used_memory);
   if (byField.has('mem_fragmentation_ratio') && rss > 0 && used > 0) {
     plain.mem_fragmentation_ratio = (rss / used).toFixed(2);
   }
   return plain;
+}
+
+const LOOP_DURATION = 'instantaneous_eventloop_duration_usec';
+const LOOP_CYCLES = 'instantaneous_eventloop_cycles_per_sec';
+
+/**
+ * The time per cycle times the cycles per second is how busy a shard's event
+ * loop is. Both are taken from the busiest shard, as the worst shard's time
+ * times the summed cycles would describe no shard.
+ */
+function withBusiestEventLoop(plain: Record<string, string>, byField: Map<string, string[]>) {
+  const durations = byField.get(LOOP_DURATION);
+  const cycles = byField.get(LOOP_CYCLES);
+  if (!durations || !cycles || durations.length !== cycles.length) return;
+  const busy = durations.map((d, i) => Number(d) * Number(cycles[i]));
+  if (!busy.every((b) => Number.isFinite(b))) return;
+  const busiest = busy.indexOf(Math.max(...busy));
+  plain[LOOP_DURATION] = durations[busiest];
+  plain[LOOP_CYCLES] = cycles[busiest];
 }
 
 function foldValue(field: string, values: string[]): string {
