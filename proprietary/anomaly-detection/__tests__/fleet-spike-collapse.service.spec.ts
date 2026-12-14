@@ -12,6 +12,7 @@ import { AnomalyService } from '../anomaly.service';
 import {
   ANOMALY_WEBHOOK_SINK,
   AnomalyEvent,
+  AnomalyPattern,
   AnomalySeverity,
   AnomalyType,
   MetricType,
@@ -856,6 +857,29 @@ describe('AnomalyService: reading cluster-wide episodes', () => {
       const n2 = await service.getSummary(since, undefined, 'c2');
       expect([n1.totalEvents, n1.bySeverity[AnomalySeverity.WARNING]]).toEqual([1, 1]);
       expect([n2.totalEvents, n2.bySeverity[AnomalySeverity.WARNING]]).toEqual([0, 0]);
+    });
+
+    it('the cached summary counts only events and groups inside the selected range', async () => {
+      const now = Date.now();
+      const older = row('older', 'c1', { timestamp: now - 120_000 });
+      const newer = row('newer', 'c1', { timestamp: now - 10_000 });
+      (service as any).recentAnomalies.push(older, newer);
+      const group = (correlationId: string, event: StoredAnomalyEvent) => ({
+        correlationId,
+        timestamp: event.timestamp,
+        anomalies: [event],
+        pattern: AnomalyPattern.TRAFFIC_BURST,
+        diagnosis: correlationId,
+        recommendations: [],
+        severity: AnomalySeverity.WARNING,
+      });
+      (service as any).recentGroups.push(group('older-group', older), group('newer-group', newer));
+      const summary = await service.getSummary(now - 60_000, undefined, 'c1');
+      expect(summary.totalEvents).toBe(1);
+      expect(summary.bySeverity[AnomalySeverity.WARNING]).toBe(1);
+      expect(summary.activeEvents).toBe(1);
+      expect(summary.totalGroups).toBe(1);
+      expect(summary.byPattern[AnomalyPattern.TRAFFIC_BURST]).toBe(1);
     });
   });
 

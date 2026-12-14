@@ -16545,6 +16545,11 @@ export class AnomalyService
         groups = groups.filter((g) => g.anomalies.some((a) => a.connectionId === connectionId));
       }
 
+      if (startTime) {
+        events = events.filter((e) => e.timestamp >= startTime);
+        groups = groups.filter((g) => g.timestamp >= startTime);
+      }
+
       if (endTime) {
         events = events.filter((e) => e.timestamp <= endTime);
         groups = groups.filter((g) => g.timestamp <= endTime);
