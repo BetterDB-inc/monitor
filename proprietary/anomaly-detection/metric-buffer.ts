@@ -79,11 +79,23 @@ export class MetricBuffer {
     };
   }
 
+  getSamples(): readonly MetricSample[] {
+    return this.samples;
+  }
+
   getSampleCount(): number {
     return this.samples.length;
   }
 
   clear(): void {
     this.samples = [];
+  }
+
+  keepLatest(count: number, skip: ReadonlySet<MetricSample> = new Set()): void {
+    if (count <= 0) {
+      this.clear();
+      return;
+    }
+    this.samples = this.samples.filter((sample) => !skip.has(sample)).slice(-count);
   }
 }

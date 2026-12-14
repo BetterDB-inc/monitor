@@ -180,6 +180,9 @@ export class SettingsController {
     if (dto.criticalAbsolute != null) out.criticalAbsolute = dto.criticalAbsolute;
     if (dto.consecutiveRequired != null) out.consecutiveRequired = dto.consecutiveRequired;
     if (dto.cooldownMs != null) out.cooldownMs = dto.cooldownMs;
+    if (dto.minAbsoluteChange != null) out.minAbsoluteChange = dto.minAbsoluteChange;
+    if (dto.minRelativeChange != null) out.minRelativeChange = dto.minRelativeChange;
+    if (dto.minStdDev != null) out.minStdDev = dto.minStdDev;
     return out;
   }
 }

@@ -15,6 +15,7 @@
 
 export type Provider =
   | 'aws-elasticache'
+  | 'aws-memorydb'
   | 'gcp-memorystore'
   | 'redis-cloud'
   | 'upstash'
@@ -33,6 +34,7 @@ const GENERIC_MANAGED_NOTICE =
 
 const RESTRICTIONS: Record<Provider, string[]> = {
   'aws-elasticache': [GENERIC_MANAGED_NOTICE],
+  'aws-memorydb': [GENERIC_MANAGED_NOTICE],
   'gcp-memorystore': [GENERIC_MANAGED_NOTICE],
   'redis-cloud': [GENERIC_MANAGED_NOTICE],
   upstash: [GENERIC_MANAGED_NOTICE],
@@ -54,9 +56,18 @@ const HOST_SUFFIXES: Array<{ suffix: string; provider: Provider }> = [
   { suffix: '.upstash.io', provider: 'upstash' },
 ];
 
+// MemoryDB endpoints carry the region inside the host name, as in
+// clustercfg.my-cluster.abc123.memorydb.us-east-1.amazonaws.com, so they need a
+// pattern rather than a fixed suffix.
+const HOST_PATTERNS: Array<{ pattern: RegExp; provider: Provider }> = [
+  { pattern: /\.memorydb\.[a-z0-9-]+\.amazonaws\.com(\.cn)?$/, provider: 'aws-memorydb' },
+];
+
 const PROVIDER_OVERRIDE_ALIASES: Record<string, Provider> = {
   elasticache: 'aws-elasticache',
   'aws-elasticache': 'aws-elasticache',
+  memorydb: 'aws-memorydb',
+  'aws-memorydb': 'aws-memorydb',
   memorystore: 'gcp-memorystore',
   'gcp-memorystore': 'gcp-memorystore',
   'redis-cloud': 'redis-cloud',
@@ -67,7 +78,7 @@ const PROVIDER_OVERRIDE_ALIASES: Record<string, Provider> = {
   unknown: 'unknown',
 };
 
-function readProviderOverride(): Provider | null {
+export function readProviderOverride(): Provider | null {
   const raw = process.env.MONITOR_PROVIDER_OVERRIDE;
   if (!raw) {
     return null;
@@ -103,7 +114,18 @@ export function detectProvider(
   return { provider: 'self-hosted', restrictions: [] };
 }
 
-function matchByHost(host: string | undefined): Provider | null {
+export function isManagedProviderBuild(
+  server: Record<string, string | undefined> | undefined,
+): boolean {
+  return (server?.redis_build_id ?? '').toLowerCase().includes('redislabs');
+}
+
+export function isManagedProviderHost(host: string | undefined): boolean {
+  const provider = matchByHost(host);
+  return provider !== null && provider !== 'unknown';
+}
+
+export function matchByHost(host: string | undefined): Provider | null {
   if (!host) return null;
   const lower = host.toLowerCase();
   for (const { suffix, provider } of HOST_SUFFIXES) {
@@ -111,15 +133,18 @@ function matchByHost(host: string | undefined): Provider | null {
       return provider;
     }
   }
+  for (const { pattern, provider } of HOST_PATTERNS) {
+    if (pattern.test(lower)) {
+      return provider;
+    }
+  }
   return null;
 }
-
 function matchByServerInfo(server: Record<string, string | undefined>): Provider | null {
-  const buildId = (server.redis_build_id ?? '').toLowerCase();
   const os = (server.os ?? '').toLowerCase();
 
   // Redis Cloud / Redis Enterprise builds carry "redislabs" in the build id.
-  if (buildId.includes('redislabs')) return 'redis-cloud';
+  if (isManagedProviderBuild(server)) return 'redis-cloud';
 
   // ElastiCache marks "Amazon Linux" in the OS field. Self-hosted on EC2 with
   // Amazon Linux would false-positive, but they would still get a non-blocking

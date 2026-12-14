@@ -5,9 +5,10 @@ import { AppSidebar } from './AppSidebar';
 import { SidebarProvider } from '../ui/sidebar.tsx';
 import type { Connection } from '../../hooks/useConnection';
 
-const { connectionState, setConnection, license } = vi.hoisted(() => {
+const { connectionState, setConnection, license, actions } = vi.hoisted(() => {
   return {
     license: { licensed: false },
+    actions: { open: 0 },
     connectionState: {
       currentConnection: null as Connection | null,
       connections: [] as Connection[],
@@ -42,6 +43,10 @@ vi.mock('../../hooks/useLicense', async (importOriginal) => {
 
 vi.mock('../../hooks/useCacheProposals', () => ({
   useCacheProposalsUnread: () => ({ unreadCount: 0 }),
+}));
+
+vi.mock('../../hooks/useActions', () => ({
+  useActionsOpenCount: () => actions.open,
 }));
 
 vi.mock('../../contexts/DemoContext', () => ({
@@ -156,5 +161,28 @@ describe('AppSidebar KV Cache entry', () => {
     mockCurrent(current, [{ id: 's', name: 'prod' }]);
     renderSidebar();
     expect(screen.queryByRole('link', { name: /^KV Cache/ })).toBeNull();
+  });
+});
+
+describe('AppSidebar Actions entry', () => {
+  afterEach(() => {
+    license.licensed = false;
+    actions.open = 0;
+  });
+
+  it('shows the open count as a badge when something is waiting', () => {
+    license.licensed = true;
+    actions.open = 3;
+    mockCurrent({ id: 's', name: 'prod' }, []);
+    renderSidebar();
+    expect(screen.getByRole('link', { name: /^Actions/ })).toBeInTheDocument();
+    expect(screen.getByTestId('actions-open-badge')).toHaveTextContent('3');
+  });
+
+  it('shows no badge when nothing is waiting', () => {
+    license.licensed = true;
+    mockCurrent({ id: 's', name: 'prod' }, []);
+    renderSidebar();
+    expect(screen.queryByTestId('actions-open-badge')).toBeNull();
   });
 });

@@ -1,3 +1,12 @@
+## [0.13.0] - 2026-12-11
+
+### Added
+
+- **`CacheResult` and `ToolRecommendation` are exported.** `CacheResult` is the
+  union of `LlmCacheResult` and `ToolCacheResult`. `ToolRecommendation` is the
+  type of `ToolEffectivenessEntry.recommendation`. Both match the TypeScript
+  package.
+
 ## [0.11.0] - 2026-07-10
 
 ### Added

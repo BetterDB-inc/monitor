@@ -9,7 +9,7 @@ import {
 } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiOkResponse } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
-import { LicenseService } from './license.service';
+import { LICENSE_VALIDATION_FAILED, LicenseService } from './license.service';
 import { Feature, TIER_FEATURES, Tier } from './types';
 import type { VersionInfo } from '@betterdb/shared';
 
@@ -105,7 +105,7 @@ export class LicenseController {
         error,
       };
 
-      if (error === 'Validation failed') {
+      if (error === LICENSE_VALIDATION_FAILED) {
         throw new ServiceUnavailableException(response);
       }
       throw new BadRequestException(response);

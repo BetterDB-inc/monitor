@@ -100,6 +100,9 @@ describe('isRemoteLibsqlUrl', () => {
   );
 });
 
+const immediateOf = <T>(transaction: () => T): (() => T) =>
+  (transaction as unknown as { immediate: () => T }).immediate;
+
 describe('openLibsqlDatabase', () => {
   beforeEach(() => {
     constructed.length = 0;
@@ -144,6 +147,35 @@ describe('openLibsqlDatabase', () => {
       'run:INSERT INTO t VALUES (?)',
       'exec:COMMIT',
     ]);
+  });
+
+  it('opens an immediate transaction with BEGIN IMMEDIATE and runs the body inside it', async () => {
+    const db = await openRemote();
+
+    const insert = db.prepare('INSERT INTO t VALUES (?)');
+    const runTransaction = db.transaction(() => {
+      insert.run();
+      return 'done';
+    });
+
+    expect(immediateOf(runTransaction)()).toBe('done');
+    expect(log).toEqual([
+      'exec:BEGIN IMMEDIATE',
+      'prepare:INSERT INTO t VALUES (?)',
+      'run:INSERT INTO t VALUES (?)',
+      'exec:COMMIT',
+    ]);
+  });
+
+  it('rolls an immediate transaction back when its body fails', async () => {
+    const db = await openRemote();
+
+    const failing = db.transaction(() => {
+      throw new Error('constraint failed');
+    });
+
+    expect(immediateOf(failing)).toThrow('constraint failed');
+    expect(log).toEqual(['exec:BEGIN IMMEDIATE', 'exec:ROLLBACK']);
   });
 
   it('re-prepares again once the transaction has ended', async () => {

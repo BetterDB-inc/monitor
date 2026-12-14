@@ -43,6 +43,59 @@ as disconnected. Configure `cluster-announce-ip` and `cluster-announce-port`
 on the cluster nodes so they announce addresses the monitor can actually
 reach.
 
+### Seeds that resolve to several nodes
+
+A seed host can be a DNS name that resolves to several cluster nodes, such as
+the headless Service a Kubernetes operator creates for a cluster. The seed then
+connects to whichever node the name resolves to, and to a different one after a
+reconnect. The seed is an alias when those addresses match more than one node
+in `CLUSTER NODES`, and every node is then registered as a child, including the
+node that answered the sync, so the children stay stable across syncs. Several
+addresses for one dual-stack node are not an alias: when only the node that
+answered matches, the seed stays that one node. A seed changes between an alias
+and a single node only when two syncs in a row agree, so one stale answer
+cannot register a single node twice, and a rollout that leaves one pod behind
+the name for a sync does not retire the node that answered.
+
+When no node announces the seed's address, as with a ClusterIP Service, a load
+balancer VIP, NAT or a port mapping, the address alone cannot tell, so the
+monitor watches which node answers each sync. A VIP lands on an arbitrary node,
+so a node that answered before soon answers again after another one did, or
+three different nodes answer; the seed then fronts several nodes and every node
+is registered. One node behind NAT keeps answering as itself, and after a
+failover or replacement as the new node: once that node has answered three
+syncs in a row, it is the seed's node, and the nodes before it no longer count,
+so a later failback is treated as another move. Membership is left as it is
+while that is still unclear, which lasts at most a few syncs. A failback (one
+node, another, then the first again) can look like several nodes before the
+first one has answered three syncs in a row. Once it has, the seed is that one
+node again, so it is not registered as its own child. A seed treated as
+fronting several nodes for any other reason, such as two quick replacements,
+goes back to one node only after ten syncs in a row are answered by the same
+node, because a VIP can land on one node a few syncs in a row.
+
+Slow log and command log entries collected through such a seed are stored
+against the node that served them, not the seed's hostname, so history stays
+complete and attributable when the seed moves between nodes.
+
+The node is identified by its `run_id` from `INFO server`, which stays the
+same whatever address reaches it. When `INFO` is refused (an ACL or a blocked
+command), entries are stored against the serving address instead, also for a
+connection that reported a `run_id` before. Behind a shared proxy or VIP that
+address is the same for every node, so their log IDs can overlap and a move of
+the seed can skip entries that belong to the node now answering. Allow `INFO`
+so each node is attributed by its `run_id`. A poll in which `INFO` fails for
+any other reason, such as a timeout, is skipped. The next poll does not always
+get those entries back: each poll fetches at most 128 entries per log type, and
+it may reach a different node. They are stored only if a later poll reaches the
+same node while the entries are still among the 128 most recent in its log.
+If a connection's entries were stored under the address and `INFO` later starts
+working, the entries still in a server's log (at most 128 per log type) are
+stored once more under that server's `run_id`, so history can show those
+entries twice. This happens once for each server whose entries were stored
+under the address, so a seed that moved between nodes while `INFO` was refused
+can repeat it for several of them.
+
 ### TLS certificates
 
 `CLUSTER NODES` always reports nodes by IP address. When a node also
@@ -77,6 +130,62 @@ A connection is only left alone when it is a seed in its own right: its
 auto-register toggle is explicitly on, or it already has child connections.
 A connection that merely inherits `CLUSTER_AUTO_REGISTER_NODES=true` is
 adopted by the first seed that discovers it.
+
+## Connecting a single node
+
+With auto-registration off, the other nodes of a cluster have no connection
+of their own. The Nodes tab of the Cluster page marks each of them **Not
+collected**, and so does every alert and incident entry that names one.
+The address on an alert opens that node's row on the Nodes tab. Open the row
+and click **Connect to this node** to add a connection for that one node.
+
+- The new connection reuses the credentials and TLS settings of the cluster
+  connection. Nothing has to be typed.
+- The address comes from the cluster view, and the node is dialed before
+  anything is saved. When it cannot be reached nothing is saved, and the row
+  shows the reason with the address that was tried.
+- It is a normal connection, not an auto-registered child. A sync does not
+  retire it while auto-registration is off, and it does not register the
+  rest of the cluster. If auto-registration is turned on later, the
+  connection is adopted rather than duplicated. That also holds for a node
+  that was auto-registered before auto-registration was turned off: the
+  connection you added is adopted, and the retired child of that node stays
+  retired.
+- One node per click. Every node you connect is polled on its own, and the
+  load that adds grows with the size of the cluster.
+- There is no button when the cluster is read through an agent or OTLP push,
+  because the monitor does not dial the nodes of such a cluster itself. A
+  user who cannot add connections does not get the button either.
+
+Limits:
+
+- The node is dialed at the IP address the cluster announces. On a cluster
+  whose certificates only cover hostnames the connect fails with a
+  certificate error. Use auto-registration there (see
+  [TLS certificates](#tls-certificates)).
+- An SSH tunnel of the cluster connection is not used, so a node that can
+  only be reached through the tunnel cannot be connected.
+- When the secrets of the cluster connection are kept in memory only, the
+  new connection is kept in memory only too and is gone after a restart.
+
+The same action over the API:
+
+```
+POST /api/connections/:id/nodes/:nodeId/connect
+```
+
+`:id` is the cluster connection or any connection that belongs to the
+cluster, `:nodeId` the node id from `CLUSTER NODES`. The response is
+`{ "id": "<connection id>", "created": true }`. `created` is `false` when a
+connection of this cluster already reads the node; its id is returned and
+nothing is added. The call is written to the activity log as
+`connection.connect_node`.
+
+| Status | When |
+|--------|------|
+| 400 | The cluster is read through an agent or OTLP push, the cluster view could not be read, or the node could not be reached. The message names the address that was tried |
+| 404 | The connection does not exist, or the node is not in its cluster view. The view is cached for up to 30 seconds, so a node that has just joined may not be in it yet |
+| 409 | A connection that reads another node, of this cluster or of another one, already points at the address of the node |
 
 ## Nodes leaving and rejoining
 

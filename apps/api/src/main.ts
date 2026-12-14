@@ -17,6 +17,7 @@ import { createUpgradeRouter } from './common/websocket/upgrade-router';
 import { resolveWorkspaceConfig } from './auth/workspace-config';
 import { resolveAgentGateway } from './agent/resolve-agent-gateway';
 import { registerOtlpBodyParsing } from './ai-observability/otlp-body-parsing';
+import { SLOT_STATS_FAILED_NODES_HEADER } from './metrics/metrics.service';
 
 async function bootstrap(): Promise<void> {
   // Validate environment variables before anything else
@@ -26,6 +27,13 @@ async function bootstrap(): Promise<void> {
     new Logger('CLI').warn(
       'Unsafe CLI mode enabled. All Valkey commands are permitted via the CLI. ' +
         'Do not expose this instance publicly.',
+    );
+  }
+
+  if (process.env.BETTERDB_SLOT_MIGRATION === 'true') {
+    new Logger('SlotMigration').warn(
+      'Slot rebalance execution enabled. Admins can start CLUSTER MIGRATESLOTS ' +
+        'on Valkey 9.0+ clusters from the Anomalies page.',
     );
   }
 
@@ -178,6 +186,7 @@ async function bootstrap(): Promise<void> {
         callback(new Error('Not allowed by CORS'), false);
       },
       methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
+      exposedHeaders: [SLOT_STATS_FAILED_NODES_HEADER],
       credentials: true,
     });
   }

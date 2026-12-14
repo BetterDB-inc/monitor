@@ -42,9 +42,12 @@ const BLOCKED_COMMAND_PATTERNS = [
   /command .* not supported/i,
   // Standalone Valkey/Redis on cluster-only commands (CLUSTER SLOT-STATS etc.)
   /cluster support disabled/i,
+  // valkey-proxy: "ERR unsupport command", "ERR unknown ACL subcommand"
+  /unsupport(ed)? command/i,
+  /unknown \w+ subcommand/i,
 ];
 
-function isBlockedCommandError(error: Error | string): boolean {
+export function isBlockedCommandError(error: Error | string): boolean {
   const message = typeof error === 'string' ? error : error.message;
   return BLOCKED_COMMAND_PATTERNS.some((pattern) => {
     return pattern.test(message);

@@ -823,6 +823,20 @@ describe('LicenseService signed tokens & offline licenses', () => {
       service.onModuleDestroy();
     });
 
+    it('clears a failed startup validation once UI activation goes air-gapped', async () => {
+      const token = signToken({ mode: 'offline', tier: Tier.enterprise });
+      const service = await createService();
+      jest.spyOn(service, 'validateLicense').mockRejectedValueOnce(new Error('boom'));
+      await service.onModuleInit();
+      await service.validationPromise;
+      expect(service.lastValidationFailed()).toBe(true);
+
+      await service.activateOfflineLicense(token);
+
+      expect(service.lastValidationFailed()).toBe(false);
+      service.onModuleDestroy();
+    });
+
     it('rejects an online-mode token', async () => {
       const service = await createService();
       const result = await service.activateOfflineLicense(signToken({ mode: 'online' }));

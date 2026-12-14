@@ -42,6 +42,7 @@ export enum Feature {
   MONITOR_SCHEDULED_CAPTURES = 'monitorScheduledCaptures',
   MONITOR_CAPTURE_DIFF = 'monitorCaptureDiff',
   SCALING_READINESS_HISTORY = 'scalingReadinessHistory',
+  SCALING_RECOMMENDATION = 'scalingRecommendation',
   CACHE_SIZE_SIMULATOR = 'cacheSizeSimulator',
   KV_CACHE_MONITORING = 'kvCacheMonitoring',
   SESSION_OVERSIZE_FLAGS = 'sessionOversizeFlags',
@@ -53,6 +54,7 @@ export enum Feature {
   WEBHOOK_COMPLIANCE_EVENTS = 'webhookComplianceEvents',
   WEBHOOK_DLQ = 'webhookDlq',
   MIGRATION_EXECUTION = 'migrationExecution',
+  PLACEMENT_AUTO = 'placementAuto',
 }
 
 export const TIER_FEATURES: Record<Tier, Feature[]> = {
@@ -75,6 +77,7 @@ export const TIER_FEATURES: Record<Tier, Feature[]> = {
     Feature.MONITOR_SCHEDULED_CAPTURES,
     Feature.MONITOR_CAPTURE_DIFF,
     Feature.SCALING_READINESS_HISTORY,
+    Feature.SCALING_RECOMMENDATION,
     Feature.CACHE_SIZE_SIMULATOR,
     Feature.KV_CACHE_MONITORING,
     Feature.SESSION_OVERSIZE_FLAGS,

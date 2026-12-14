@@ -1,4 +1,11 @@
-import { ConflictException, Inject, Injectable, Logger } from '@nestjs/common';
+import {
+  ConflictException,
+  Inject,
+  Injectable,
+  Logger,
+  OnModuleDestroy,
+  OnModuleInit,
+} from '@nestjs/common';
 import { randomUUID } from 'crypto';
 import { CaptureCounterSnapshots, CaptureNodeSegment, WebhookEventType } from '@betterdb/shared';
 import {
@@ -8,11 +15,14 @@ import {
   StoredCaptureSession,
 } from '../common/interfaces/storage-port.interface';
 import { ClusterDiscoveryService } from '../cluster/cluster-discovery.service';
-import { ConnectionRegistry } from '../connections/connection-registry.service';
 import { withTimeout } from '../common/utils/with-timeout';
+import { ConnectionRegistry } from '../connections/connection-registry.service';
 import { WebhookDispatcherService } from '../webhooks/webhook-dispatcher.service';
 import { CaptureWriter, CaptureWriterResult, MonitorSource } from './capture-writer';
-import { MONITOR_OPEN_TIMEOUT_MS, createIovalkeyMonitorSource } from './iovalkey-monitor-source';
+import { monitorMaxByteCapSchema, monitorMaxLineCapSchema } from '../config/env.schema';
+import { assertCap, assertDuration } from './capture-limits';
+import { CaptureSessionReconciler } from './capture-session-reconciler';
+import { createIovalkeyMonitorSource } from './iovalkey-monitor-source';
 import {
   CounterSampleOutcome,
   CounterSampleReader,
@@ -32,8 +42,27 @@ export const STOP_WAIT_FOR_START_MS = 5_000;
 const COMMUNITY_BYTE_CAP = 50 * 1024 * 1024; // 50 MB
 const COMMUNITY_LINE_CAP = 5_000_000;
 
-export const DEFAULT_BYTE_CAP = parsePositiveInt(process.env.MONITOR_DEFAULT_BYTE_CAP, COMMUNITY_BYTE_CAP);
-export const DEFAULT_LINE_CAP = parsePositiveInt(process.env.MONITOR_DEFAULT_LINE_CAP, COMMUNITY_LINE_CAP);
+// Parsed with the same schemas boot validation uses, so the two cannot drift.
+export const MAX_BYTE_CAP = monitorMaxByteCapSchema.parse(process.env.MONITOR_MAX_BYTE_CAP);
+export const MAX_LINE_CAP = monitorMaxLineCapSchema.parse(process.env.MONITOR_MAX_LINE_CAP);
+
+/** A default above the max would let a capture without explicit caps exceed the limit, so clamp it. */
+function clampDefault(name: string, value: number, max: number): number {
+  if (value <= max) return value;
+  new Logger('MonitorCaptureService').warn(`${name} (${value}) exceeds the maximum (${max}); using ${max}`);
+  return max;
+}
+
+export const DEFAULT_BYTE_CAP = clampDefault(
+  'MONITOR_DEFAULT_BYTE_CAP',
+  parsePositiveInt(process.env.MONITOR_DEFAULT_BYTE_CAP, COMMUNITY_BYTE_CAP),
+  MAX_BYTE_CAP,
+);
+export const DEFAULT_LINE_CAP = clampDefault(
+  'MONITOR_DEFAULT_LINE_CAP',
+  parsePositiveInt(process.env.MONITOR_DEFAULT_LINE_CAP, COMMUNITY_LINE_CAP),
+  MAX_LINE_CAP,
+);
 
 function parsePositiveInt(raw: string | undefined, fallback: number): number {
   if (!raw) return fallback;
@@ -68,6 +97,8 @@ export interface StartSessionInput {
  */
 const CHUNK_INDEX_NAMESPACE = 10_000_000;
 
+const START_STEP_TIMEOUT_MS = 10_000;
+
 interface ActiveSession {
   session: StoredCaptureSession;
   /** For single-node sessions this is one writer. For fan-out, one per node. */
@@ -76,11 +107,11 @@ interface ActiveSession {
   donePromise: Promise<unknown>;
 }
 
-/** A start in flight for a connection: created before the row is saved, cleared when it settles. */
-interface PendingStart {
-  sessionId: string;
-  /** Resolves when startSession settles (started or failed). Never rejects. */
+/** A session inserted but not yet in `active`. */
+interface StartingSession {
+  /** Resolves when the start settles (started or failed). Never rejects. */
   settled: Promise<void>;
+  /** Set by a stop that arrived while MONITOR was still opening. */
   stopRequested: boolean;
 }
 
@@ -102,11 +133,14 @@ export type MonitorSourceFactory = (
 ) => Promise<MonitorSource>;
 
 @Injectable()
-export class MonitorCaptureService {
+export class MonitorCaptureService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(MonitorCaptureService.name);
   private readonly active = new Map<string, ActiveSession>();
-  /** connectionId → in-flight start. Created before the row is saved. */
-  private readonly pendingStarts = new Map<string, PendingStart>();
+  private readonly starting = new Set<string>();
+  /** Session ids inserted but not yet in `active`; never treated as orphans. */
+  private readonly startingSessionIds = new Map<string, StartingSession>();
+  private readyResolve!: () => void;
+  private readonly ready = new Promise<void>((r) => (this.readyResolve = r));
   private monitorSourceFactory: MonitorSourceFactory;
   private counterSampleReader: CounterSampleReader;
 
@@ -116,6 +150,7 @@ export class MonitorCaptureService {
     private readonly connectionRegistry: ConnectionRegistry,
     private readonly webhookDispatcher: WebhookDispatcherService,
     private readonly clusterDiscovery: ClusterDiscoveryService,
+    private readonly reconciler: CaptureSessionReconciler,
   ) {
     this.monitorSourceFactory = async (connectionId, targetNodeId) => {
       if (targetNodeId) {
@@ -136,13 +171,40 @@ export class MonitorCaptureService {
         : this.connectionRegistry.get(connectionId).getClient();
       // Default INFO (no section argument) carries both # Stats and # Server
       // (run_id, uptime_in_seconds, used for restart detection) in one command,
-      // on every server version.
-      // Timestamp before the command is sent: the reply reflects the server no
-      // earlier than this, so uptime never reads as older than capturedAt.
+      // on every server version. Timestamp before the command is sent: the
+      // reply reflects the server no earlier than this.
       const capturedAt = Date.now();
       const infoText = await client.info();
       return sampleFromInfoText(infoText, capturedAt);
     };
+  }
+
+  /** Resolves once startup reconciliation of orphaned sessions has finished. */
+  whenReady(): Promise<void> {
+    return this.ready;
+  }
+
+  async onModuleInit(): Promise<void> {
+    // reconcileOnStartup never rejects: storage errors are logged and it stops
+    // itself after its timeout, so readiness always resolves.
+    const isOwned = (id: string) => this.isOwned(id);
+    await this.reconciler.reconcileOnStartup(isOwned);
+    this.readyResolve();
+    this.reconciler.startSweep(isOwned);
+  }
+
+  onModuleDestroy(): void {
+    this.reconciler.stopSweep();
+  }
+
+  /** True for sessions this process is running or still starting; never orphans. */
+  private isOwned(sessionId: string): boolean {
+    if (this.startingSessionIds.has(sessionId)) return true;
+    // `active` is keyed by connectionId (one session each), so this stays small.
+    for (const a of this.active.values()) {
+      if (a.session.id === sessionId) return true;
+    }
+    return false;
   }
 
   /** Test seam — overrides the default iovalkey-backed source factory. */
@@ -150,42 +212,13 @@ export class MonitorCaptureService {
     this.monitorSourceFactory = factory;
   }
 
-  /** Test seam — overrides how session-boundary INFO stats samples are read. */
+  /** Test seam — overrides how session-boundary INFO samples are read. */
   setCounterSampleReader(reader: CounterSampleReader): void {
     this.counterSampleReader = reader;
   }
 
   private sampleCounters(connectionId: string, nodeId?: string): Promise<CounterSampleOutcome> {
     return readCounterSample(this.counterSampleReader, connectionId, nodeId);
-  }
-
-  /**
-   * Open a MONITOR source, bounded. The default source bounds itself; the
-   * backstop here also covers a custom factory that never settles, so a hung
-   * open can never hold the connection. A source that arrives after the
-   * backstop fired is stopped.
-   */
-  private openSource(connectionId: string, targetNodeId?: string): Promise<MonitorSource> {
-    const opening = Promise.resolve().then(() =>
-      this.monitorSourceFactory(connectionId, targetNodeId),
-    );
-    return withTimeout(
-      opening,
-      MONITOR_OPEN_TIMEOUT_MS + 1_000,
-      `MONITOR open timed out after ${MONITOR_OPEN_TIMEOUT_MS} ms`,
-    ).catch((err: Error) => {
-      opening.then(
-        (late) => {
-          try {
-            late.stop();
-          } catch {
-            // Ignore — the late source is being discarded.
-          }
-        },
-        () => undefined,
-      );
-      throw err;
-    });
   }
 
   listSessions(options: CaptureSessionQueryOptions = {}): Promise<StoredCaptureSession[]> {
@@ -204,79 +237,148 @@ export class MonitorCaptureService {
    */
   async startSession(input: StartSessionInput): Promise<StoredCaptureSession> {
     const { connectionId } = input;
-    if (this.active.has(connectionId) || this.pendingStarts.has(connectionId)) {
+    input = {
+      ...input,
+      durationMs: input.durationMs === undefined ? undefined : assertDuration(input.durationMs),
+      byteCap:
+        input.byteCap === undefined ? undefined : assertCap('byteCap', input.byteCap, MAX_BYTE_CAP),
+      lineCap:
+        input.lineCap === undefined ? undefined : assertCap('lineCap', input.lineCap, MAX_LINE_CAP),
+    };
+    if (this.hasActiveSessionOn(connectionId)) {
       throw new ConflictException(
         `A capture session is already active on connection ${connectionId}`,
       );
     }
-    // Reserve the connection synchronously, before any await. The id is fixed
-    // here so a stop for this session can find the pending start.
-    const sessionId = randomUUID();
-    let markSettled!: () => void;
-    const settled = new Promise<void>((resolve) => {
-      markSettled = resolve;
-    });
-    const pending: PendingStart = { sessionId, settled, stopRequested: false };
-    this.pendingStarts.set(connectionId, pending);
 
+    this.starting.add(connectionId);
     try {
-      const durationMs = input.durationMs ?? DEFAULT_DURATION_MS;
-      const byteCap = input.byteCap ?? DEFAULT_BYTE_CAP;
-      const lineCap = input.lineCap ?? DEFAULT_LINE_CAP;
+      return await this.openSession(input);
+    } finally {
+      this.starting.delete(connectionId);
+    }
+  }
 
-      const fanOutNodes = input.fanOut ? await this.resolveFanOutNodes(connectionId) : [];
-      const isFanOut = fanOutNodes.length > 0;
+  private async openSession(input: StartSessionInput): Promise<StoredCaptureSession> {
+    const { connectionId } = input;
+    const durationMs = input.durationMs ?? DEFAULT_DURATION_MS;
+    const byteCap = input.byteCap ?? DEFAULT_BYTE_CAP;
+    const lineCap = input.lineCap ?? DEFAULT_LINE_CAP;
 
-      const targetNode = isFanOut
-        ? undefined
-        : await this.resolveTargetNodeAddress(connectionId, input.targetNodeId);
+    const fanOutNodes = input.fanOut ? await this.resolveFanOutNodes(connectionId) : [];
+    const isFanOut = fanOutNodes.length > 0;
 
-      const initialSegments: CaptureNodeSegment[] = isFanOut
-        ? fanOutNodes.map((n) => ({
-            nodeId: n.id,
-            address: n.address,
-            status: 'running',
-            byteCount: 0,
-            lineCount: 0,
-          }))
-        : [];
+    const targetNode = isFanOut
+      ? undefined
+      : await this.resolveTargetNodeAddress(connectionId, input.targetNodeId);
 
-      const session: StoredCaptureSession = {
-        id: sessionId,
-        connectionId,
-        status: 'running',
-        source: input.source ?? 'manual',
-        triggerId: input.triggerId,
-        scheduleId: input.scheduleId,
-        requestedBy: input.requestedBy,
-        startedAt: Date.now(),
-        byteCount: 0,
-        lineCount: 0,
-        byteCap,
-        lineCap,
-        targetNode,
-        nodeSegments: isFanOut ? initialSegments : undefined,
-      };
+    const initialSegments: CaptureNodeSegment[] = isFanOut
+      ? fanOutNodes.map((n) => ({
+          nodeId: n.id,
+          address: n.address,
+          status: 'running',
+          byteCount: 0,
+          lineCount: 0,
+        }))
+      : [];
+
+    const session: StoredCaptureSession = {
+      id: randomUUID(),
+      connectionId,
+      status: 'running',
+      source: input.source ?? 'manual',
+      triggerId: input.triggerId,
+      scheduleId: input.scheduleId,
+      requestedBy: input.requestedBy,
+      startedAt: Date.now(),
+      byteCount: 0,
+      lineCount: 0,
+      byteCap,
+      lineCap,
+      targetNode,
+      nodeSegments: isFanOut ? initialSegments : undefined,
+    };
+
+    // Registered before the row is saved (the first point a client can see the
+    // id), so a stop that arrives while MONITOR is still opening finds it.
+    let markSettled!: () => void;
+    const starting: StartingSession = {
+      settled: new Promise<void>((resolve) => (markSettled = resolve)),
+      stopRequested: false,
+    };
+    this.startingSessionIds.set(session.id, starting);
+    try {
+      await this.saveStartingSession(session);
 
       // Start counter samples are taken per node right before its own MONITOR
       // open (see the start* methods); the finalize patch writes the snapshots.
-      // From here the row is visible to clients, so a stop for this id can
-      // arrive before MONITOR is open; stopSession waits on `pending.settled`.
-      await this.storage.saveCaptureSession(session, connectionId);
-
       const started = isFanOut
         ? await this.startFanOutSession(session, fanOutNodes, durationMs, byteCap, lineCap)
         : await this.startSingleSession(session, input.targetNodeId, durationMs, byteCap, lineCap);
 
       // A stop that timed out waiting for this start is applied now that the
       // writers are live.
-      if (pending.stopRequested) {
-        this.stopActive(this.findActiveById(sessionId));
+      if (starting.stopRequested) {
+        this.stopActive(this.findActiveById(session.id));
       }
       return started;
     } finally {
-      this.pendingStarts.delete(connectionId);
+      this.startingSessionIds.delete(session.id);
       markSettled();
+    }
+  }
+
+  private boundStartStep<T>(step: Promise<T>): Promise<T> {
+    return withTimeout(step, START_STEP_TIMEOUT_MS, 'Capture session start timed out');
+  }
+
+  private async saveStartingSession(session: StoredCaptureSession): Promise<void> {
+    const saving = this.storage.saveCaptureSession(session, session.connectionId);
+    try {
+      await this.boundStartStep(saving);
+    } catch (err) {
+      saving
+        .then(() =>
+          this.storage.updateCaptureSession(session.id, {
+            status: 'failed',
+            endedAt: Date.now(),
+            terminationReason: `start_failed: ${(err as Error).message}`,
+          }),
+        )
+        .catch(() => undefined);
+      throw err;
+    }
+  }
+
+  private async openMonitorSource(
+    connectionId: string,
+    targetNodeId?: string,
+  ): Promise<MonitorSource> {
+    const opening = this.monitorSourceFactory(connectionId, targetNodeId);
+    try {
+      return await this.boundStartStep(opening);
+    } catch (err) {
+      opening.then((source) => source.stop()).catch(() => undefined);
+      throw err;
+    }
+  }
+
+  private async markOpenFailed(
+    sessionId: string,
+    cause: Error,
+    counterSnapshots?: CaptureCounterSnapshots,
+  ): Promise<void> {
+    try {
+      await this.boundStartStep(
+        this.storage.updateCaptureSession(sessionId, {
+          status: 'failed',
+          endedAt: Date.now(),
+          terminationReason: `monitor_open_failed: ${cause.message}`,
+          counterSnapshots,
+        }),
+      );
+    } catch (err) {
+      this.logger.error(`Failed to mark session ${sessionId} failed: ${(err as Error).message}`);
     }
   }
 
@@ -295,17 +397,16 @@ export class MonitorCaptureService {
 
     let monitorSource: MonitorSource;
     try {
-      monitorSource = await this.openSource(session.connectionId, targetNodeId);
+      monitorSource = await this.openMonitorSource(session.connectionId, targetNodeId);
     } catch (err) {
       this.logger.error(
         `Failed to open MONITOR on ${session.connectionId}: ${(err as Error).message}`,
       );
-      await this.storage.updateCaptureSession(session.id, {
-        status: 'failed',
-        endedAt: Date.now(),
-        terminationReason: `monitor_open_failed: ${(err as Error).message}`,
-        counterSnapshots: withEndSamples(startSnapshots, new Map()),
-      });
+      await this.markOpenFailed(
+        session.id,
+        err as Error,
+        withEndSamples(startSnapshots, new Map()),
+      );
       throw err;
     }
 
@@ -368,81 +469,91 @@ export class MonitorCaptureService {
     const segmentPromises: Array<Promise<void>> = [];
     const endSamples = new Map<string, CounterSampleOutcome>();
 
-    // Per node: sample, then open. Nodes run in parallel so a slow node does not
-    // delay another node's window. Each node's start sample is taken immediately
-    // before its own MONITOR open, and its end sample immediately after its own
-    // stop, so each node's window matches its captured traffic.
-    const opened = await Promise.all(
-      nodes.map(async (node) => {
+    // Per node, in parallel: sample, open, then attach and start the writer
+    // right away, so a slow node neither delays another node's window nor
+    // leaves an opened MONITOR without listeners. Each node's start sample is
+    // taken immediately before its own open and its end sample right after its
+    // own stop, so each node's window matches its captured traffic.
+    const startOutcomes = await Promise.all(
+      nodes.map(async (node, i) => {
         const startOutcome = await this.sampleCounters(session.connectionId, node.id);
+        let source: MonitorSource;
         try {
-          const source = await this.openSource(session.connectionId, node.id);
-          return { node, startOutcome, source, error: undefined };
+          source = await this.openMonitorSource(session.connectionId, node.id);
         } catch (err) {
-          return { node, startOutcome, source: undefined, error: err as Error };
+          // Failing to open MONITOR on ONE node does not kill the session — mark
+          // that segment failed up front and keep going with the others.
+          const seg = segments.get(node.id);
+          if (seg) {
+            seg.status = 'failed';
+            seg.endedAt = Date.now();
+            seg.terminationReason = `monitor_open_failed: ${(err as Error).message}`;
+          }
+          this.logger.warn(
+            `Fan-out: failed to open MONITOR on ${node.address}: ${(err as Error).message}`,
+          );
+          return startOutcome;
         }
+
+        const writer = new CaptureWriter({
+          sessionId: session.id,
+          source,
+          storage: this.storage,
+          byteCap,
+          lineCap,
+          durationMs,
+          nodeId: node.id,
+          startChunkIndex: i * CHUNK_INDEX_NAMESPACE,
+          skipSessionFinalize: true,
+          endSampler: () => this.sampleCounters(session.connectionId, node.id),
+        });
+
+        writers.push({ writer, nodeId: node.id, address: node.address });
+
+        segmentPromises.push(
+          writer
+            .start()
+            .then((result) => {
+              if (result.endSample) {
+                endSamples.set(counterNodeKey(node.id), result.endSample);
+              }
+              const seg = segments.get(node.id);
+              if (!seg) return;
+              seg.status = result.status === 'failed' ? 'failed' : result.status;
+              seg.endedAt = result.endedAt;
+              seg.byteCount = result.byteCount;
+              seg.lineCount = result.lineCount;
+              seg.terminationReason = result.terminationReason;
+            })
+            .catch((err: Error) => {
+              this.logger.error(`Fan-out writer for ${node.address} threw: ${err.message}`);
+              const seg = segments.get(node.id);
+              if (!seg) return;
+              seg.status = 'failed';
+              seg.endedAt = Date.now();
+              seg.terminationReason = `writer_threw: ${err.message}`;
+            }),
+        );
+        return startOutcome;
       }),
     );
     const startSnapshots = buildStartSnapshots(
-      opened.map((o) => ({ nodeId: o.node.id, address: o.node.address, outcome: o.startOutcome })),
+      nodes.map((node, i) => ({ nodeId: node.id, address: node.address, outcome: startOutcomes[i] })),
     );
 
-    for (let i = 0; i < opened.length; i++) {
-      const { node, source, error } = opened[i];
-      if (source === undefined) {
-        // Failing to open MONITOR on ONE node does not kill the session — mark
-        // that segment failed up front and keep going with the others.
-        const seg = segments.get(node.id);
-        if (seg) {
-          seg.status = 'failed';
-          seg.endedAt = Date.now();
-          seg.terminationReason = `monitor_open_failed: ${error?.message}`;
-        }
-        this.logger.warn(`Fan-out: failed to open MONITOR on ${node.address}: ${error?.message}`);
-        continue;
-      }
-
-      const writer = new CaptureWriter({
-        sessionId: session.id,
-        source,
-        storage: this.storage,
-        byteCap,
-        lineCap,
-        durationMs,
-        nodeId: node.id,
-        startChunkIndex: i * CHUNK_INDEX_NAMESPACE,
-        skipSessionFinalize: true,
-        endSampler: () => this.sampleCounters(session.connectionId, node.id),
-      });
-
-      writers.push({ writer, nodeId: node.id, address: node.address });
-
-      segmentPromises.push(
-        writer
-          .start()
-          .then((result) => {
-            if (result.endSample) {
-              endSamples.set(counterNodeKey(node.id), result.endSample);
-            }
-            const seg = segments.get(node.id);
-            if (!seg) return;
-            seg.status = result.status === 'failed' ? 'failed' : result.status;
-            seg.endedAt = result.endedAt;
-            seg.byteCount = result.byteCount;
-            seg.lineCount = result.lineCount;
-            seg.terminationReason = result.terminationReason;
-          })
-          .catch((err: Error) => {
-            this.logger.error(
-              `Fan-out writer for ${node.address} threw: ${err.message}`,
-            );
-            const seg = segments.get(node.id);
-            if (!seg) return;
-            seg.status = 'failed';
-            seg.endedAt = Date.now();
-            seg.terminationReason = `writer_threw: ${err.message}`;
-          }),
-      );
+    if ([...segments.values()].some((seg) => seg.status === 'failed')) {
+      // Persist open failures now: if the process dies before finalize, the
+      // reconciler keeps these segments' real cause instead of api_restart.
+      // CAS on 'running' so a fast finalize is never overwritten.
+      void this.storage
+        .updateCaptureSession(
+          session.id,
+          { nodeSegments: [...segments.values()].map((seg) => ({ ...seg })) },
+          { ifStatus: 'running' },
+        )
+        .catch((err: Error) =>
+          this.logger.warn(`Failed to persist fan-out open failures: ${err.message}`),
+        );
     }
 
     const finalize = Promise.all(segmentPromises)
@@ -577,14 +688,13 @@ export class MonitorCaptureService {
   ): Promise<{ session: StoredCaptureSession | null; stopPending: boolean }> {
     // A stop that arrives while the session is still starting (MONITOR not open
     // yet) waits for the start to settle and then stops it, instead of being
-    // dropped and letting the capture run its full duration. If the open is
-    // still stalled after the wait, the start applies the stop itself as soon
-    // as MONITOR opens (see startSession) and the caller is told it is pending.
-    const pending = this.findPendingBySessionId(id);
-    if (pending) {
-      pending.stopRequested = true;
+    // dropped. If the open is still in flight after the wait, the start applies
+    // the stop itself as soon as MONITOR opens (see openSession).
+    const starting = this.startingSessionIds.get(id);
+    if (starting) {
+      starting.stopRequested = true;
       try {
-        await withTimeout(pending.settled, STOP_WAIT_FOR_START_MS, 'stop wait timed out');
+        await withTimeout(starting.settled, STOP_WAIT_FOR_START_MS, 'stop wait timed out');
       } catch {
         this.logger.warn(
           `Stop for ${id} requested while MONITOR is still opening; it will stop when the open completes`,
@@ -616,25 +726,16 @@ export class MonitorCaptureService {
     return this.active.get(connectionId)?.writers[0]?.writer;
   }
 
-  /** True while a session on the connection is active or still starting. */
   hasActiveSessionOn(connectionId: string): boolean {
-    return this.active.has(connectionId) || this.pendingStarts.has(connectionId);
+    return this.active.has(connectionId) || this.starting.has(connectionId);
   }
 
   /**
    * True when this process owns the session: it is starting or running here.
-   * A row still marked `running` that this returns false for was orphaned
-   * (for example the API restarted mid-capture).
+   * A row still marked `running` that this returns false for was orphaned.
    */
   isSessionLive(sessionId: string): boolean {
-    return this.findPendingBySessionId(sessionId) !== undefined || this.findActiveById(sessionId) !== undefined;
-  }
-
-  private findPendingBySessionId(sessionId: string): PendingStart | undefined {
-    for (const p of this.pendingStarts.values()) {
-      if (p.sessionId === sessionId) return p;
-    }
-    return undefined;
+    return this.isOwned(sessionId);
   }
 
   private findActiveById(sessionId: string): ActiveSession | undefined {
@@ -656,7 +757,7 @@ export class MonitorCaptureService {
   ): Promise<string | undefined> {
     if (!targetNodeId) return undefined;
     try {
-      const nodes = await this.clusterDiscovery.discoverNodes(connectionId);
+      const nodes = await this.boundStartStep(this.clusterDiscovery.discoverNodes(connectionId));
       const node = nodes.find((n) => n.id === targetNodeId);
       return node?.address ?? targetNodeId;
     } catch (err) {
@@ -673,9 +774,9 @@ export class MonitorCaptureService {
     connectionId: string,
   ): Promise<Array<{ id: string; address: string }>> {
     try {
-      const nodes = await this.clusterDiscovery.discoverNodes(connectionId);
+      const nodes = await this.boundStartStep(this.clusterDiscovery.discoverNodes(connectionId));
       return nodes
-        .filter((n) => n.role === 'master' && n.healthy)
+        .filter((n) => n.role === 'master' && n.state !== 'failed')
         .map((n) => ({ id: n.id, address: n.address }));
     } catch (err) {
       this.logger.warn(

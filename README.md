@@ -7,18 +7,20 @@
 [![npm downloads](https://img.shields.io/npm/dm/%40betterdb%2Fmonitor)](https://www.npmjs.com/package/@betterdb/monitor)
 [![API Tests](https://github.com/betterdb-inc/monitor/actions/workflows/api-tests.yml/badge.svg)](https://github.com/betterdb-inc/monitor/actions/workflows/api-tests.yml)
 [![License](https://img.shields.io/badge/license-MIT%20%2B%20Commercial-blue)](LICENSE)
-[![Valkey](https://img.shields.io/badge/Valkey-8.x%20native-6a5acd)](https://valkey.io)
+[![Valkey](https://img.shields.io/badge/Valkey-8.x%20and%209.x%20native-6a5acd)](https://valkey.io)
 [![Redis](https://img.shields.io/badge/Redis-6%2B%20compatible-d82c20)](https://redis.io)
 
-**The monitoring layer that Valkey deserves.**
+**The Valkey and Redis monitor that fixes what it finds.**
 
-BetterDB persists what Valkey throws away - slowlogs, command patterns, client activity, anomaly signals - so you can debug what happened at 3am, not just what's happening now. Built for Valkey 8.x with native support for COMMANDLOG, CLUSTER SLOT-STATS, and per-thread I/O metrics. Redis 6+ compatible for everything else.
+BetterDB detects the problem, proposes the fix, and runs it after you approve or on its own within limits you set. Then it measures whether the change helped, and rolls a slot move back if it made things worse.
+
+It can fix things because it remembers everything. BetterDB persists what Valkey throws away - slowlogs, command patterns, client activity, per-slot load, anomaly signals - so you can debug what happened at 3am, not just what's happening now. Built for Valkey 8.x and 9.x with native support for COMMANDLOG, CLUSTER SLOT-STATS, per-thread I/O metrics, and atomic slot migration. Redis 6+ compatible for everything else. Self-hosted or cloud, air-gapped if you need it.
 
 [Website](https://betterdb.com) | [Docker Hub](https://hub.docker.com/r/betterdb/monitor) | [npm](https://www.npmjs.com/package/@betterdb/monitor) | [Documentation](https://docs.betterdb.com) | [Blog](https://betterdb.com/blog)
 
 BetterDB is built by [BetterDB Inc.](https://betterdb.com), a public benefit company operating under the [OCV Open Charter](https://github.com/OpenCoreVentures/ocv-public-benefit-company).
 
-![BetterDB Monitor - Key Analytics with per-type key size distribution histograms](docs/assets/readme-hero.png)
+[![BetterDB placement autopilot: a hot Valkey shard is detected, safety-checked, approved or run in Auto, moved, verified on node CPU, and rolled back if the move made things worse](docs/assets/readme-autopilot.gif)](https://betterdb.com/valkey-placement-autopilot)
 
 ## Quick Start (Docker)
 
@@ -68,6 +70,8 @@ helm install betterdb-monitor betterdb/betterdb-monitor \
 
 Then `kubectl port-forward -n betterdb svc/betterdb-monitor 3001:3001` and open `http://localhost:3001`, or enable the chart's ingress. PostgreSQL-backed history, bring-your-own Secrets, and air-gapped licensing are all covered in the [Kubernetes guide](https://docs.betterdb.com/kubernetes) and the [chart README](charts/betterdb-monitor/README.md).
 
+Running Valkey on [OpenEverest](https://openeverest.io)? The BetterDB plugin adds a BetterDB tab to every Valkey instance. See [docs/install/openeverest.md](docs/install/openeverest.md).
+
 ## Quick Start (CLI)
 
 Run BetterDB Monitor without Docker:
@@ -90,6 +94,18 @@ Requires Node.js >= 20.0.0 and a Valkey or Redis instance to monitor. For SQLite
 
 ## What You Get
 
+### Fix what it finds
+
+- **Hot shard rebalancing** (Pro, free in early access) - finds the shard doing all the work from per-slot CPU, plans the smallest slot move that brings it back in line with the rest of the cluster, and shows the projected load before anything moves. An admin runs the plan in one click with Valkey 9 atomic slot migration. See [docs/anomaly-detection.md](docs/anomaly-detection.md#hot_shard).
+- **Placement autopilot** (Pro, free in early access; Auto needs Enterprise) - each cluster runs in one of four modes: Observe, Recommend, Approve, or Auto. In Approve, BetterDB proposes the move and nothing happens until an admin approves it. In Auto, it runs the move on its own within the policy you set: an hourly budget, a CPU limit per node, excluded shards and slots, and maintenance windows. Every move is verified on node CPU afterwards, can be rolled back for 24 hours, and Auto drops itself back to Approve when its moves stop helping. See [placement modes](docs/anomaly-detection.md#placement-modes).
+- **Config drift fix** (Pro, free in early access) - when one node's setting has differed from the rest of the cluster for 30 minutes, BetterDB proposes setting it back to the value the other nodes hold. It runs node by node after you approve, reads each value back, and can be reverted for 24 hours. BetterDB never picks a value itself.
+- **Stuck slot migration cancel** (Pro, free in early access) - proposes cancelling an atomic slot migration (Valkey 9.0+) that has stopped making progress.
+- **Actions inbox** (Pro, free in early access) - one place for every change BetterDB proposes, with the exact commands it will send and the result of its safety checks. See [docs/actions.md](docs/actions.md).
+- **Outcomes ledger** - every change BetterDB made (slot moves, config fixes, cache proposals, bulk deletes, shard-count changes) and whether it helped, measured afterwards. See [docs/outcomes.md](docs/outcomes.md).
+- **Live migration** - move between Redis and Valkey, self-hosted or managed (ElastiCache node-based or Serverless, MemoryDB, Redis Cloud, Upstash), standalone or cluster (a cluster source needs a cluster target). Three-phase analysis, execution, and validation workflow, with PSYNC-based continuous replication for near-zero-downtime cutovers when the source permits replication commands. Other RESP-compatible engines such as KeyDB and Dragonfly work in the modes listed in the [engine table](docs/migration.md#other-engines); they are not part of the test suite. See [docs/migration.md](docs/migration.md).
+
+Changes to your database are off until you turn them on: slot moves need `BETTERDB_SLOT_MIGRATION=true`, config fixes need `BETTERDB_CONFIG_ACTIONS=true`, and Auto also needs `BETTERDB_PLACEMENT_AUTO=true`. Managed services keep their own resharding, so there BetterDB only recommends.
+
 ### See everything, keep everything
 
 - **Historical analytics** - query slowlogs, command patterns, client activity, and latency across any time range. The data that used to disappear after a log rotation.
@@ -102,14 +118,15 @@ Requires Node.js >= 20.0.0 and a Valkey or Redis instance to monitor. For SQLite
 - **Client analytics** - see exactly which service is responsible for what, attributed by client name and pattern.
 - **ACL audit trail** - track who accessed what, persisted for compliance and post-incident debugging.
 
-### Understand and act
+### Detect and forecast
 
 - **Anomaly detection** (Pro, free in early access) - automatic baseline learning with correlated events and plain-English diagnoses. 20+ detectors, no manual thresholds.
+- **Cluster health checks** - nodes that disagree about slot owners or membership, primaries left without a synced replica, replication divergence, and slot migrations that are stuck or failed.
+- **Scaling recommendation** (Pro, free in early access) - says when a cluster needs more shards from sustained CPU or memory or a 7-day memory forecast, and when a quiet one can drop a shard. It checks first whether a slot move would do, and never adds or removes nodes itself. See [docs/scaling-recommendation.md](docs/scaling-recommendation.md).
 - **Capacity forecasting** - projected time-to-ceiling for memory, ops/sec, CPU, and fragmentation.
 - **Webhooks** - HMAC-signed alert deliveries with retries and a full delivery log.
-- **Live migration** - move between Redis and Valkey, self-hosted or managed (ElastiCache node-based or Serverless, MemoryDB, Redis Cloud, Upstash), standalone or cluster (a cluster source needs a cluster target). Three-phase analysis, execution, and validation workflow, with PSYNC-based continuous replication for near-zero-downtime cutovers when the source permits replication commands. Other RESP-compatible engines such as KeyDB and Dragonfly work in the modes listed in the [engine table](docs/migration.md#other-engines); they are not part of the test suite. See [docs/migration.md](docs/migration.md).
 
-### Built for the AI era
+### Vector and AI workloads
 
 - **Vector search observability** - FT.SEARCH ops/sec and latency with per-index health for [valkey-search](https://github.com/valkey-io/valkey-search) and RediSearch. See [docs/vector-ai](docs/vector-ai/README.md).
 - **Inference latency** - p50/p95/p99 per index, with SLA breach alerts (Pro, free in early access).
@@ -118,7 +135,7 @@ Requires Node.js >= 20.0.0 and a Valkey or Redis instance to monitor. For SQLite
 
 ### Plugs into everything
 
-- **MCP server** - 60 tools for Claude Code, Cursor, or any MCP client via [`@betterdb/mcp`](packages/mcp).
+- **MCP server** - 70+ tools for Claude Code, Cursor, or any MCP client via [`@betterdb/mcp`](packages/mcp). Query your database and diagnostics in plain language, and review, approve, or roll back slot moves.
 - **Prometheus endpoint** - 100+ `betterdb_*` metrics. See [docs/prometheus-metrics.md](docs/prometheus-metrics.md).
 - **OpenTelemetry** - ingest OTLP traces, and mirror metrics and events to any OTLP backend. See [docs/opentelemetry.md](docs/opentelemetry.md).
 - **REST API** - everything in the UI is an API call, documented via OpenAPI.
@@ -128,7 +145,7 @@ Requires Node.js >= 20.0.0 and a Valkey or Redis instance to monitor. For SQLite
 | Interface | Details |
 |-----------|---------|
 | Web UI | `http://localhost:3001` |
-| MCP server | `npx @betterdb/mcp` (stdio) - create a token under Settings → MCP Tokens (required on cloud, optional on self-hosted) |
+| MCP server | `npx -y @betterdb/mcp@1.7.0` (stdio) - create a token under Settings → MCP Tokens (required on cloud, optional on self-hosted) |
 | Prometheus | `http://localhost:3001/api/prometheus/metrics` |
 | REST API (OpenAPI) | `http://localhost:3001/docs` |
 | Health check | `http://localhost:3001/api/health` |
@@ -205,6 +222,11 @@ docker run -d \
 | `DB_USERNAME` | No | `default` | Valkey/Redis ACL username |
 | `DB_TYPE` | No | `auto` | Database type: `auto`, `valkey`, or `redis` |
 | `DB_TLS` | No | `false` | Set to `true` to connect to the monitored database over TLS (required by managed providers such as Aiven or ElastiCache Serverless) |
+| `DB_TLS_CA_FILE` | No | - | Path to a PEM CA bundle used to verify the database server certificate. Needed when the server certificate is issued by a private CA (see [Mutual TLS](#mutual-tls-client-certificates)) |
+| `DB_TLS_CERT_FILE` | No | - | Path to a PEM client certificate presented to the database (mutual TLS). Use together with `DB_TLS_KEY_FILE` |
+| `DB_TLS_KEY_FILE` | No | - | Path to the PEM private key matching `DB_TLS_CERT_FILE` |
+| `DB_TLS_KEY_PASSPHRASE` | No | - | Passphrase for `DB_TLS_KEY_FILE`, if the key is encrypted |
+| `DB_AUTH_MODE` | No | `password` | `password` sends `AUTH` with `DB_USERNAME`/`DB_PASSWORD`; `certificate` sends no `AUTH` so the server maps the client certificate to an ACL user (Valkey `tls-auth-clients-user`). Requires `DB_TLS=true` and a client certificate + key |
 | `STORAGE_TYPE` | No | `memory` | Storage backend: `memory` or `postgres` |
 | `STORAGE_URL` | Conditional | - | PostgreSQL connection URL (required if `STORAGE_TYPE=postgres`) |
 | `STORAGE_SSL_CA` | No | - | Path (or trusted HTTPS URL) to a CA cert used to verify the PostgreSQL server. For managed providers with their own CA (e.g. Aiven), supply the project CA here for full chain + hostname verification. Takes precedence over `STORAGE_SSL_NO_VERIFY` |
@@ -217,11 +239,27 @@ docker run -d \
 | `BETTERDB_OFFLINE_LICENSE_FILE` | No | - | Path to a signed offline license `.jwt` for **air-gapped** hosts (see below) |
 | `BETTERDB_OFFLINE_LICENSE` | No | - | Offline license token as an inline JWT string |
 | `BETTERDB_DATA_DIR` | No | `/app/data` | Directory for persisted license state (mount a writable volume) |
-| `ENCRYPTION_KEY` | No | - | Key (min 16 chars) used to envelope-encrypt stored connection passwords and SSH tunnel secrets at rest. Without it, secrets are stored in plaintext |
+| `ENCRYPTION_KEY` | No | - | Key (min 16 chars) used to envelope-encrypt stored connection passwords, TLS private keys and SSH tunnel secrets at rest. Without it, secrets are stored in plaintext; rows found in plaintext are re-encrypted on the next start once the key is set. If the key is missing while encrypted rows exist, env-configured credentials are used in memory only and never written back unencrypted |
 | `BETTERDB_SSH_KEY_DIR` | No | - | Directory that server-side SSH private keys must live in. Enables the "server file path" key source for [SSH tunnels](#ssh-tunnels); a connection's key path must resolve inside it. Unset disables file-based keys (inline pasted keys still work) |
+| `BETTERDB_TLS_CERT_DIR` | No | - | Directory that server-side TLS files (CA bundle, client certificate, key) must live in. Enables the "server file paths" source for [mutual TLS](#mutual-tls-client-certificates) on UI-added connections; a connection's paths must resolve inside it. Unset disables file paths (pasted PEM still works) |
 | `BETTERDB_TELEMETRY` | No | `true` | Set `false` to disable anonymous telemetry |
 
 Full reference, including AI, webhook tuning, and health-gate thresholds: [docs/configuration.md](docs/configuration.md). For OTLP trace ingest and metrics/event export, see [docs/opentelemetry.md](docs/opentelemetry.md).
+
+### Mutual TLS (client certificates)
+
+When **Use TLS** is on, a connection can also carry TLS material:
+
+- a **CA bundle** so the server certificate is verified against a private PKI instead of the public CA store, and
+- a **client certificate + private key** that BetterDB presents during the handshake (mutual TLS), for servers that run `tls-auth-clients yes`.
+
+The certificate is passed to the TLS socket exactly as supplied, so its subject (CN) is whatever your CA issued. Material is either **pasted as PEM** (the private key and passphrase are encrypted at rest when `ENCRYPTION_KEY` is set) or referenced by **server file paths** inside `BETTERDB_TLS_CERT_DIR`, the same allowlist model as SSH keys. The env-configured default connection takes the same material from `DB_TLS_CA_FILE`, `DB_TLS_CERT_FILE`, `DB_TLS_KEY_FILE` and `DB_TLS_KEY_PASSPHRASE`.
+
+**Certificate-only authentication.** Valkey can map a field of the client certificate to an ACL user (`tls-auth-clients-user`). For that mapping to hold, the client must not send `AUTH` afterwards, which would re-authenticate the session as a different user or fail outright. Choose **Client certificate (mTLS)** as the authentication method (or `DB_AUTH_MODE=certificate`) and BetterDB sends no `AUTH` at all; username and password are ignored. BetterDB then runs `ACL WHOAMI` after connecting and shows the resolved user in the connection test result and in the connection status (`authenticatedUser`), so you can confirm the certificate mapped to the intended account rather than falling back to `default`.
+
+Cluster and Sentinel nodes discovered from a seed connection reuse the seed's CA, client certificate and authentication mode. Server certificate verification is always on; there is no option to disable it.
+
+**Rotation.** File-sourced material (`BETTERDB_TLS_CERT_DIR` paths, and the `DB_TLS_*_FILE` paths of the env-configured connection) is watched for changes: the files are stat-checked at most every few seconds when a socket is opened and re-read when they changed, so a replaced certificate is presented by every new connection (reconnects, key-analytics scans, the CLI, discovered cluster nodes) without a restart. New material is checked to parse as a matching certificate and key before it is adopted, so a rotation caught between writing the two files keeps the previous pair until both are in place. Already-open sockets keep running on the old handshake until they reconnect; use `POST /connections/{id}/reconnect` to force that. While `DB_HOST` is set, the env-configured default connection and the nodes auto-registered from it are rebuilt from the current `DB_*` settings on every start, so a changed username, password, `DB_TLS`, certificate paths or `DB_AUTH_MODE` always win over the stored copy (connections you created yourself keep their own settings, even when they were adopted into the default's topology). Pasted PEM is fixed at save time; re-create the connection to rotate it.
 
 ### SSH Tunnels
 
@@ -364,6 +402,12 @@ This monorepo ships several standalone packages. See [`packages/`](packages/) fo
 | [`betterdb-semantic-cache`](packages/semantic-cache-py) | Python | [PyPI](https://pypi.org/project/betterdb-semantic-cache/) |
 | [`@betterdb/agent-cache`](packages/agent-cache) | TypeScript | [npm](https://www.npmjs.com/package/@betterdb/agent-cache) |
 | [`betterdb-agent-cache`](packages/agent-cache-py) | Python | [PyPI](https://pypi.org/project/betterdb-agent-cache/) |
+| [`@betterdb/agent-memory`](packages/agent-memory) | TypeScript | [npm](https://www.npmjs.com/package/@betterdb/agent-memory) |
+| [`betterdb-agent-memory`](packages/agent-memory-py) | Python | [PyPI](https://pypi.org/project/betterdb-agent-memory/) |
+| [`@betterdb/retrieval`](packages/retrieval) | TypeScript | [npm](https://www.npmjs.com/package/@betterdb/retrieval) |
+| [`betterdb-retrieval`](packages/retrieval-py) | Python | [PyPI](https://pypi.org/project/betterdb-retrieval/) |
+| [`@betterdb/valkey-search-kit`](packages/valkey-search-kit) | TypeScript | [npm](https://www.npmjs.com/package/@betterdb/valkey-search-kit) |
+| [`betterdb-valkey-search-kit`](packages/valkey-search-kit-py) | Python | [PyPI](https://pypi.org/project/betterdb-valkey-search-kit/) |
 | [`cache-benchmark`](packages/cache-benchmark) | Python | Replay harness for benchmarking semantic caches |
 
 ### Tech Stack
