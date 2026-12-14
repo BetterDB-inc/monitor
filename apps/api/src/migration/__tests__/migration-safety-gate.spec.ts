@@ -200,6 +200,7 @@ describe('migration safety gate regressions', () => {
     const svc = new MigrationExecutionService(
       mockRegistry() as unknown as Ctor[0],
       analysis as unknown as Ctor[1],
+      fakeEndpointResolver(),
     );
 
     const blocked: unknown = await svc

@@ -11,7 +11,6 @@ import { detectHfe } from './analysis/hfe-detector';
 import { collectCommandAnalysis, collectNodeCommandEntries } from './analysis/commandlog-analyzer';
 import { buildInstanceMeta, checkCompatibility } from './analysis/compatibility-checker';
 import {
-<<<<<<< HEAD
   allDbsSourceSize,
   capacitySourceSize,
   db0Keyspace,
@@ -24,7 +23,7 @@ import {
   type SourceSizing,
   type TtlSample,
 } from './analysis/capacity-checker';
-=======
+import {
   checkServerlessReadiness,
   clusterMastersWithOwnSlotMoves,
   countSlotOwningMasters,
@@ -34,7 +33,6 @@ import {
 import type { ServerlessClusterMaster } from './analysis/serverless-readiness';
 import { InfoParser } from '../database/parsers/info.parser';
 import type { ClusterNode } from '../common/types/metrics.types';
->>>>>>> origin/master
 import {
   loadAnalysisVerdict,
   resolveVerdictDir,
@@ -629,12 +627,10 @@ export class MigrationService {
         }));
       }
 
-<<<<<<< HEAD
-      const incompatibilities = checkCompatibility(sourceMeta, targetMeta, job.result.hfeDetected ?? false, sourceHasFunctions);
-
       // Capacity + key-overlap preflight. Best-effort: a target that cannot be
       // probed (ACL, unreachable master) adds an info item and never fails analysis.
       if (job.cancelled) return;
+      const targetConfig = target?.config;
       if (targetConfig) {
         // INFO keyspace already read in step 2, as text.
         let keyspaceText = '';
@@ -716,8 +712,6 @@ export class MigrationService {
           }
         }
       }
-=======
->>>>>>> origin/master
       job.result.incompatibilities = incompatibilities;
       job.result.blockingCount = incompatibilities.filter(i => i.severity === 'blocking').length;
       job.result.warningCount = incompatibilities.filter(i => i.severity === 'warning').length;

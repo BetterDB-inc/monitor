@@ -12,15 +12,12 @@ export interface Incompatibility {
   category: string;
   title: string;
   detail: string;
-<<<<<<< HEAD
   /**
    * Execution modes this issue applies to. Omitted means every mode. A
    * blocking issue only stops execution in the modes it lists.
    */
   modes?: ExecutionMode[];
-=======
   awsToolOnly?: boolean;
->>>>>>> origin/master
 }
 
 export type MigrationTargetProfile = 'elasticache_serverless';

@@ -67,11 +67,7 @@ export function MigrationPage({ isCloudMode }: { isCloudMode: boolean }) {
   const { hasFeature } = useLicense();
 
   const canExecute = hasFeature(Feature.MIGRATION_EXECUTION);
-<<<<<<< HEAD
-=======
-  const blockingCount = job?.blockingCount ?? 0;
   const isReadinessCheck = job !== null && job.targetConnectionId === undefined;
->>>>>>> origin/master
   const [executionMode, setExecutionMode] = useState<ExecutionMode>('command');
   // Blockers for the selected mode, by the same rule as the API safety gate.
   const blockingCount = job ? blockingCountForMode(job, executionMode) : 0;
