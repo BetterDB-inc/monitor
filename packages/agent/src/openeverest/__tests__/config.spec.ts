@@ -32,6 +32,19 @@ describe('loadOpenEverestConfig', () => {
     expect(loadOpenEverestConfig({ ...base, BETTERDB_CLOUD_URL: 'wss://x/agent/ws', BETTERDB_TOKEN: 't' }).fallbackSettings)
       .toEqual({ url: 'wss://x/agent/ws', token: 't' });
   });
+
+  it('carries a plain http(s) BETTERDB_DASHBOARD_URL in the fallback settings', () => {
+    const env = { ...base, BETTERDB_CLOUD_URL: 'wss://x/agent/ws', BETTERDB_TOKEN: 't', BETTERDB_DASHBOARD_URL: ' https://monitor.example ' };
+    expect(loadOpenEverestConfig(env).fallbackSettings).toEqual({ url: 'wss://x/agent/ws', token: 't', dashboardUrl: 'https://monitor.example/' });
+  });
+
+  it.each(['javascript:alert(1)', 'monitor.example', 'https://admin:secret@monitor.example/'])(
+    'marks a BETTERDB_DASHBOARD_URL that is not a plain http(s) URL (%s) as rejected',
+    (dashboardUrl) => {
+      const env = { ...base, BETTERDB_CLOUD_URL: 'wss://x/agent/ws', BETTERDB_TOKEN: 't', BETTERDB_DASHBOARD_URL: dashboardUrl };
+      expect(loadOpenEverestConfig(env).fallbackSettings).toEqual({ url: 'wss://x/agent/ws', token: 't', dashboardUrlRejected: true });
+    },
+  );
 });
 
 describe('integerSetting', () => {

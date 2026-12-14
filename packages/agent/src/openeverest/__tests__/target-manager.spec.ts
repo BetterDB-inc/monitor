@@ -451,6 +451,56 @@ describe('TargetManager settings', () => {
     await manager.stop();
   });
 
+  it('serves BETTERDB_DASHBOARD_URL from the environment when there is no Secret', async () => {
+    const { manager } = build(new FakeKube(), { fallbackSettings: { url: IN_CLUSTER_URL, token: 'env-token', dashboardUrl: 'http://localhost:13001/' } });
+
+    await manager.start();
+    await flush();
+
+    expect(manager.settings()).toMatchObject({ dashboardUrl: 'http://localhost:13001/', dashboardUrlSource: 'configured', source: 'env' });
+    expect(manager.status(ORDERS).dashboardUrl).toBe('http://localhost:13001/');
+    await manager.stop();
+  });
+
+  it('logs a rejected BETTERDB_DASHBOARD_URL and reports it in the settings', async () => {
+    const { manager, logs } = build(new FakeKube(), { fallbackSettings: { url: IN_CLUSTER_URL, token: 'env-token', dashboardUrlRejected: true } });
+
+    await manager.start();
+    await flush();
+
+    expect(manager.settings()).toMatchObject({ dashboardUrl: 'http://betterdb-monitor.betterdb.svc:3001/', dashboardUrlSource: 'rejected' });
+    expect(logs.some((line) => line.includes('BETTERDB_DASHBOARD_URL') && line.includes('ignored'))).toBe(true);
+    await manager.stop();
+  });
+
+  it('lets a Secret without dashboardUrl inherit the environment one', async () => {
+    const kube = withSettings(new FakeKube(), { url: 'wss://monitor.example/api/agent/ws', token: 'tok' });
+    const { manager } = build(kube, { fallbackSettings: { url: IN_CLUSTER_URL, token: 'env-token', dashboardUrl: 'http://localhost:13001/' } });
+
+    await manager.start();
+    await flush();
+
+    expect(manager.settings()).toMatchObject({ dashboardUrl: 'http://localhost:13001/', dashboardUrlSource: 'configured', source: 'secret' });
+    await manager.stop();
+  });
+
+  it('does not restart the agents when a Secret adds only dashboardUrl to the environment settings', async () => {
+    const kube = new FakeKube();
+    kube.objects.set(INSTANCES, [instance('db', 'orders')]);
+    kube.configMap = { metadata: { name: 'targets', resourceVersion: '1' }, data: { main__db__orders: '{}' } };
+    const { manager } = build(kube, { fallbackSettings: { url: IN_CLUSTER_URL, token: 'env-token' } });
+    await manager.start();
+    await flush();
+    const before = mockTargets[0].settingsChanges;
+
+    kube.emit(SECRETS, 'ADDED', settingsSecret({ dashboardUrl: 'https://monitor.example' }));
+    await flush();
+
+    expect(manager.settings()).toMatchObject({ dashboardUrl: 'https://monitor.example/', source: 'secret' });
+    expect(mockTargets[0].settingsChanges).toBe(before);
+    await manager.stop();
+  });
+
   it('still restarts the agents when the agent URL changes', async () => {
     const kube = withSettings(new FakeKube(), { url: IN_CLUSTER_URL, token: 'tok', dashboardUrl: 'https://monitor.example' });
     kube.objects.set(INSTANCES, [instance('db', 'orders')]);

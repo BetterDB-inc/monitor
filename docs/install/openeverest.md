@@ -78,6 +78,11 @@ URL stays. **Settings → BetterDB** says which applies: set in settings, derive
 or a configured value ignored. Changing only the dashboard URL updates the button without
 reconnecting the agents.
 
+Without a settings Secret the plugin reads `BETTERDB_CLOUD_URL` and `BETTERDB_TOKEN` from its
+environment (set through `extraEnv`); `BETTERDB_DASHBOARD_URL` sets the dashboard URL there, checked
+the same way. A Secret without a `dashboardUrl` key keeps the environment's, and a Secret that
+only adds `dashboardUrl` to the environment's URL and token does not reconnect the agents.
+
 ### Self-hosted BetterDB behind a private CA
 
 If your Monitor's certificate is signed by a private CA, give the agent the CA bundle:
