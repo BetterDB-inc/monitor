@@ -60,6 +60,11 @@ const LARGEST = new Set([
 const MAX =
   /_ratio$|_perc$|^latest_|^current_|_current_.*_time_sec$|_last_(.*_)?(time_sec|cow_size)$|_in_progress$|^loading$|^async_loading$|_running$|_scheduled$/;
 
+/** A shard didn't answer the proxy's INFO, so the summed sections would miss it. */
+export class ProxyShardsUnavailableError extends Error {
+  readonly name = 'ProxyShardsUnavailableError';
+}
+
 /** True when INFO server comes from valkey-proxy. */
 export function isProxyServer(server: Record<string, unknown> | undefined): boolean {
   return typeof server?.proxy_version === 'string';
@@ -91,7 +96,10 @@ function foldAllShards(info: Record<string, unknown>): Record<string, unknown> {
   const failed = Number(
     (info.proxy as Record<string, string> | undefined)?.info_shards_failed ?? 0,
   );
-  if (failed > 0) throw new Error(`valkey-proxy couldn't read INFO from ${failed} shard(s)`);
+  if (failed > 0)
+    throw new ProxyShardsUnavailableError(
+      `valkey-proxy couldn't read INFO from ${failed} shard(s)`,
+    );
   const out: Record<string, unknown> = {};
   const nodeIds = new Set<string>();
   for (const [name, section] of Object.entries(info)) {
@@ -133,7 +141,7 @@ function foldSection(
       byField.set(m[2], values);
     } else if (SHARD_HEADER.test(key)) {
       if (!/(^|,)status=ok(,|$)/.test(value)) {
-        throw new Error(`valkey-proxy couldn't read INFO from ${key}`);
+        throw new ProxyShardsUnavailableError(`valkey-proxy couldn't read INFO from ${key}`);
       }
       const nodeId = /(?:^|,)node_id=([^,]+)/.exec(value)?.[1];
       if (nodeId) nodeIds.add(nodeId);

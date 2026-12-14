@@ -93,6 +93,7 @@ import {
   type WriteRejectionState,
 } from '../monitor/write-rejection';
 import { isReplicaRole } from '../database/parsers/replication-info.parser';
+import { ProxyShardsUnavailableError } from '../database/parsers/proxy-info.parser';
 
 /** How long a CONFIG GET of the BGSAVE stop-writes settings stays fresh. */
 const RDB_STOPS_WRITES_TTL_MS = 5 * 60_000;
@@ -2049,7 +2050,12 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
       }
       await this.updateKeySizeDistributionMetrics(client, connLabel, connectionId, state, epoch);
     } catch (error) {
-      this.logger.error(`Failed to update INFO-based metrics for ${connLabel}`, error);
+      if (error instanceof ProxyShardsUnavailableError) {
+        // The pollers log the outage once; every scrape would log it again.
+        this.logger.debug(`Skipped INFO-based metrics for ${connLabel}: ${error.message}`);
+      } else {
+        this.logger.error(`Failed to update INFO-based metrics for ${connLabel}`, error);
+      }
     }
   }
 
