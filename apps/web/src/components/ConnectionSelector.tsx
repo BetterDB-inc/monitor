@@ -18,7 +18,7 @@ import type { AgentConnectionInfo, DiscoveredInstance } from '@betterdb/shared';
 import { useDiscoveredInstances } from '../hooks/useDiscoveredInstances';
 import { DiscoveredInstancesSection } from './connection-selector/DiscoveredInstancesSection';
 import { ConnectionSwitcher } from './connection-selector/ConnectionSwitcher';
-import { ConnectionTypeBadge } from './connection-selector/ConnectionTypeBadge';
+import { BADGE, ConnectionTypeBadge } from './connection-selector/ConnectionTypeBadge';
 import { OtlpPushTab } from './connection-selector/OtlpPushTab';
 import { OpenEverestConnect, openEverestAgentUrl } from './connection-selector/OpenEverestConnect';
 import {
@@ -28,6 +28,7 @@ import {
   showsAutoRegisterToggle,
 } from './connection-selector/autoRegisterCopy';
 import { isRetiredMember, isUnavailableMember, orderWithMembers, retiredLabel } from '../utils/connectionType';
+import { groupByInstance, instanceGroupLabel, instanceNodeName, spansClusters } from '../utils/agentInstanceGroups';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from './ui/dialog';
 
 interface SshFormData {
@@ -484,6 +485,86 @@ export function ConnectionSelector({ isCloudMode }: { isCloudMode?: boolean }) {
     } catch (err) {
       alert(err instanceof Error ? err.message : 'Failed to set default');
     }
+  };
+
+  const renderManageRow = (conn: Connection, depth: 0 | 1, nodeLabel?: string) => {
+    const retired = isRetiredMember(conn);
+    const unavailable = isUnavailableMember(conn);
+    return (
+      <div
+        key={conn.id}
+        data-testid={`manage-connection-${conn.id}`}
+        className={`flex items-center justify-between p-3 border rounded-md ${
+          depth === 1 ? 'ms-6' : ''
+        } ${unavailable ? 'opacity-60' : ''} ${
+          currentConnection?.id === conn.id ? 'border-primary bg-primary/5' : ''
+        }`}
+      >
+        <div className="flex items-center gap-3 min-w-0">
+          <span
+            className={`w-2 h-2 rounded-full flex-shrink-0 ${conn.isConnected ? 'bg-green-500' : 'bg-destructive'}`}
+          />
+          <div className="min-w-0">
+            <div className="font-medium truncate flex items-center" title={nodeLabel ? conn.name : undefined}>
+              {nodeLabel ?? conn.name}
+              <ConnectionTypeBadge connection={conn} />
+              {conn.agentIdentity?.role ? <span className={BADGE}>{conn.agentIdentity.role}</span> : null}
+            </div>
+            <div className="text-xs text-muted-foreground">
+              {conn.host}:{conn.port}
+            </div>
+            {retired && <div className="text-xs text-muted-foreground">{retiredLabel(conn)}</div>}
+            {showsAutoRegisterToggle(conn) && (
+              <label className="mt-1 flex items-center gap-2 text-xs text-muted-foreground">
+                <input
+                  type="checkbox"
+                  checked={
+                    conn.autoRegisterNodes ??
+                    autoRegisterDefaultFor(conn, {
+                      cluster: autoRegisterNodesDefault,
+                      sentinel: autoRegisterSentinelNodesDefault,
+                    })
+                  }
+                  onChange={(e) => handleToggleAutoRegister(conn, e.target.checked)}
+                />
+                {conn.capabilities?.isSentinel
+                  ? 'Auto-register monitored nodes'
+                  : 'Auto-register cluster nodes'}
+                {conn.autoRegisterNodes === undefined ? ' (default)' : ''}
+              </label>
+            )}
+          </div>
+        </div>
+        <div className="flex items-center gap-2 flex-shrink-0">
+          {!unavailable && currentConnection?.id !== conn.id && (
+            <button
+              onClick={() => {
+                setConnection(conn.id);
+                setShowManageDialog(false);
+              }}
+              className="text-xs px-2 py-1 border rounded hover:bg-muted"
+            >
+              Select
+            </button>
+          )}
+          {!retired && (
+            <button
+              onClick={() => handleSetDefault(conn.id)}
+              className="text-xs px-2 py-1 border rounded hover:bg-muted"
+              title="Set as default"
+            >
+              ★
+            </button>
+          )}
+          <button
+            onClick={() => handleDeleteConnection(conn.id)}
+            className="text-xs px-2 py-1 border border-destructive/50 text-destructive rounded hover:bg-destructive/10"
+          >
+            Delete
+          </button>
+        </div>
+      </div>
+    );
   };
 
   if (loading) {
@@ -1276,83 +1357,32 @@ export function ConnectionSelector({ isCloudMode }: { isCloudMode?: boolean }) {
           </DialogHeader>
 
           <div className="space-y-2 max-h-96 overflow-y-auto">
-            {orderWithMembers(connections).map(({ connection: conn, depth }) => {
-              const retired = isRetiredMember(conn);
-              const unavailable = isUnavailableMember(conn);
-              return (
+            {groupByInstance(
+              orderWithMembers(connections).map((entry) => ({ ...entry, agentIdentity: entry.connection.agentIdentity })),
+            ).map((entry) =>
+              entry.kind === 'single' ? (
+                renderManageRow(entry.item.connection, entry.item.depth)
+              ) : (
                 <div
-                  key={conn.id}
-                  className={`flex items-center justify-between p-3 border rounded-md ${
-                    depth === 1 ? 'ms-6' : ''
-                  } ${unavailable ? 'opacity-60' : ''} ${
-                    currentConnection?.id === conn.id ? 'border-primary bg-primary/5' : ''
-                  }`}
+                  key={entry.key}
+                  role="group"
+                  aria-label={instanceGroupLabel(entry.identity)}
+                  className="space-y-2"
                 >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <span
-                      className={`w-2 h-2 rounded-full flex-shrink-0 ${conn.isConnected ? 'bg-green-500' : 'bg-destructive'}`}
-                    />
-                    <div className="min-w-0">
-                      <div className="font-medium truncate flex items-center">
-                        {conn.name}
-                        <ConnectionTypeBadge connection={conn} />
-                      </div>
-                      <div className="text-xs text-muted-foreground">
-                        {conn.host}:{conn.port}
-                      </div>
-                      {retired && <div className="text-xs text-muted-foreground">{retiredLabel(conn)}</div>}
-                      {showsAutoRegisterToggle(conn) && (
-                        <label className="mt-1 flex items-center gap-2 text-xs text-muted-foreground">
-                          <input
-                            type="checkbox"
-                            checked={
-                              conn.autoRegisterNodes ??
-                              autoRegisterDefaultFor(conn, {
-                                cluster: autoRegisterNodesDefault,
-                                sentinel: autoRegisterSentinelNodesDefault,
-                              })
-                            }
-                            onChange={(e) => handleToggleAutoRegister(conn, e.target.checked)}
-                          />
-                          {conn.capabilities?.isSentinel
-                            ? 'Auto-register monitored nodes'
-                            : 'Auto-register cluster nodes'}
-                          {conn.autoRegisterNodes === undefined ? ' (default)' : ''}
-                        </label>
-                      )}
-                    </div>
+                  <div className="px-1 pt-1 text-sm font-medium">
+                    {instanceGroupLabel(entry.identity)}
+                    {spansClusters(connections) ? (
+                      <span className="ms-1 text-xs font-normal text-muted-foreground">
+                        {entry.identity.cluster}
+                      </span>
+                    ) : null}
                   </div>
-                  <div className="flex items-center gap-2 flex-shrink-0">
-                    {!unavailable && currentConnection?.id !== conn.id && (
-                      <button
-                        onClick={() => {
-                          setConnection(conn.id);
-                          setShowManageDialog(false);
-                        }}
-                        className="text-xs px-2 py-1 border rounded hover:bg-muted"
-                      >
-                        Select
-                      </button>
-                    )}
-                    {!retired && (
-                      <button
-                        onClick={() => handleSetDefault(conn.id)}
-                        className="text-xs px-2 py-1 border rounded hover:bg-muted"
-                        title="Set as default"
-                      >
-                        ★
-                      </button>
-                    )}
-                    <button
-                      onClick={() => handleDeleteConnection(conn.id)}
-                      className="text-xs px-2 py-1 border border-destructive/50 text-destructive rounded hover:bg-destructive/10"
-                    >
-                      Delete
-                    </button>
-                  </div>
+                  {entry.members.map((member) =>
+                    renderManageRow(member.connection, 1, instanceNodeName(member.agentIdentity!)),
+                  )}
                 </div>
-              );
-            })}
+              ),
+            )}
           </div>
 
           <div className="flex items-center justify-between pt-3 border-t bg-muted/30 -mx-4 -mb-4 px-4 py-3 rounded-b-xl">
