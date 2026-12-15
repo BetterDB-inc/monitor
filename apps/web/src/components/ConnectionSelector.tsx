@@ -18,8 +18,9 @@ import type { AgentConnectionInfo, DiscoveredInstance } from '@betterdb/shared';
 import { useDiscoveredInstances } from '../hooks/useDiscoveredInstances';
 import { DiscoveredInstancesSection } from './connection-selector/DiscoveredInstancesSection';
 import { ConnectionSwitcher } from './connection-selector/ConnectionSwitcher';
-import { ConnectionTypeBadge } from './connection-selector/ConnectionTypeBadge';
+import { BADGE, ConnectionTypeBadge } from './connection-selector/ConnectionTypeBadge';
 import { OtlpPushTab } from './connection-selector/OtlpPushTab';
+import { OpenEverestConnect, openEverestAgentUrl } from './connection-selector/OpenEverestConnect';
 import {
   autoRegisterDefaultFor,
   deleteConfirmation,
@@ -27,6 +28,13 @@ import {
   showsAutoRegisterToggle,
 } from './connection-selector/autoRegisterCopy';
 import { isRetiredMember, isUnavailableMember, orderWithMembers, retiredLabel } from '../utils/connectionType';
+import {
+  groupByInstance,
+  instanceClusterLabel,
+  instanceGroupLabel,
+  instanceNodeName,
+  spansClusters,
+} from '../utils/agentInstanceGroups';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from './ui/dialog';
 
 interface SshFormData {
@@ -483,6 +491,86 @@ export function ConnectionSelector({ isCloudMode }: { isCloudMode?: boolean }) {
     } catch (err) {
       alert(err instanceof Error ? err.message : 'Failed to set default');
     }
+  };
+
+  const renderManageRow = (conn: Connection, depth: 0 | 1, nodeLabel?: string) => {
+    const retired = isRetiredMember(conn);
+    const unavailable = isUnavailableMember(conn);
+    return (
+      <div
+        key={conn.id}
+        data-testid={`manage-connection-${conn.id}`}
+        className={`flex items-center justify-between p-3 border rounded-md ${
+          depth === 1 ? 'ms-6' : ''
+        } ${unavailable ? 'opacity-60' : ''} ${
+          currentConnection?.id === conn.id ? 'border-primary bg-primary/5' : ''
+        }`}
+      >
+        <div className="flex items-center gap-3 min-w-0">
+          <span
+            className={`w-2 h-2 rounded-full flex-shrink-0 ${conn.isConnected ? 'bg-green-500' : 'bg-destructive'}`}
+          />
+          <div className="min-w-0">
+            <div className="font-medium truncate flex items-center" title={nodeLabel ? conn.name : undefined}>
+              {nodeLabel ?? conn.name}
+              <ConnectionTypeBadge connection={conn} />
+              {conn.agentIdentity?.role ? <span className={BADGE}>{conn.agentIdentity.role}</span> : null}
+            </div>
+            <div className="text-xs text-muted-foreground">
+              {conn.host}:{conn.port}
+            </div>
+            {retired && <div className="text-xs text-muted-foreground">{retiredLabel(conn)}</div>}
+            {showsAutoRegisterToggle(conn) && (
+              <label className="mt-1 flex items-center gap-2 text-xs text-muted-foreground">
+                <input
+                  type="checkbox"
+                  checked={
+                    conn.autoRegisterNodes ??
+                    autoRegisterDefaultFor(conn, {
+                      cluster: autoRegisterNodesDefault,
+                      sentinel: autoRegisterSentinelNodesDefault,
+                    })
+                  }
+                  onChange={(e) => handleToggleAutoRegister(conn, e.target.checked)}
+                />
+                {conn.capabilities?.isSentinel
+                  ? 'Auto-register monitored nodes'
+                  : 'Auto-register cluster nodes'}
+                {conn.autoRegisterNodes === undefined ? ' (default)' : ''}
+              </label>
+            )}
+          </div>
+        </div>
+        <div className="flex items-center gap-2 flex-shrink-0">
+          {!unavailable && currentConnection?.id !== conn.id && (
+            <button
+              onClick={() => {
+                setConnection(conn.id);
+                setShowManageDialog(false);
+              }}
+              className="text-xs px-2 py-1 border rounded hover:bg-muted"
+            >
+              Select
+            </button>
+          )}
+          {!retired && (
+            <button
+              onClick={() => handleSetDefault(conn.id)}
+              className="text-xs px-2 py-1 border rounded hover:bg-muted"
+              title="Set as default"
+            >
+              ★
+            </button>
+          )}
+          <button
+            onClick={() => handleDeleteConnection(conn.id)}
+            className="text-xs px-2 py-1 border border-destructive/50 text-destructive rounded hover:bg-destructive/10"
+          >
+            Delete
+          </button>
+        </div>
+      </div>
+    );
   };
 
   if (loading) {
@@ -1254,6 +1342,7 @@ export function ConnectionSelector({ isCloudMode }: { isCloudMode?: boolean }) {
             </>
           ) : (
             <AgentTab
+              isCloud={isCloudMode === true}
               onClose={() => {
                 setShowAddDialog(false);
                 setFormData(emptyFormData);
@@ -1274,83 +1363,32 @@ export function ConnectionSelector({ isCloudMode }: { isCloudMode?: boolean }) {
           </DialogHeader>
 
           <div className="space-y-2 max-h-96 overflow-y-auto">
-            {orderWithMembers(connections).map(({ connection: conn, depth }) => {
-              const retired = isRetiredMember(conn);
-              const unavailable = isUnavailableMember(conn);
-              return (
+            {groupByInstance(
+              orderWithMembers(connections).map((entry) => ({ ...entry, agentIdentity: entry.connection.agentIdentity })),
+            ).map((entry) =>
+              entry.kind === 'single' ? (
+                renderManageRow(entry.item.connection, entry.item.depth)
+              ) : (
                 <div
-                  key={conn.id}
-                  className={`flex items-center justify-between p-3 border rounded-md ${
-                    depth === 1 ? 'ms-6' : ''
-                  } ${unavailable ? 'opacity-60' : ''} ${
-                    currentConnection?.id === conn.id ? 'border-primary bg-primary/5' : ''
-                  }`}
+                  key={entry.key}
+                  role="group"
+                  aria-label={instanceGroupLabel(entry.identity)}
+                  className="space-y-2"
                 >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <span
-                      className={`w-2 h-2 rounded-full flex-shrink-0 ${conn.isConnected ? 'bg-green-500' : 'bg-destructive'}`}
-                    />
-                    <div className="min-w-0">
-                      <div className="font-medium truncate flex items-center">
-                        {conn.name}
-                        <ConnectionTypeBadge connection={conn} />
-                      </div>
-                      <div className="text-xs text-muted-foreground">
-                        {conn.host}:{conn.port}
-                      </div>
-                      {retired && <div className="text-xs text-muted-foreground">{retiredLabel(conn)}</div>}
-                      {showsAutoRegisterToggle(conn) && (
-                        <label className="mt-1 flex items-center gap-2 text-xs text-muted-foreground">
-                          <input
-                            type="checkbox"
-                            checked={
-                              conn.autoRegisterNodes ??
-                              autoRegisterDefaultFor(conn, {
-                                cluster: autoRegisterNodesDefault,
-                                sentinel: autoRegisterSentinelNodesDefault,
-                              })
-                            }
-                            onChange={(e) => handleToggleAutoRegister(conn, e.target.checked)}
-                          />
-                          {conn.capabilities?.isSentinel
-                            ? 'Auto-register monitored nodes'
-                            : 'Auto-register cluster nodes'}
-                          {conn.autoRegisterNodes === undefined ? ' (default)' : ''}
-                        </label>
-                      )}
-                    </div>
+                  <div className="px-1 pt-1 text-sm font-medium">
+                    {instanceGroupLabel(entry.identity)}
+                    {spansClusters(connections) ? (
+                      <span className="ms-1 text-xs font-normal text-muted-foreground">
+                        {instanceClusterLabel(entry.identity, connections)}
+                      </span>
+                    ) : null}
                   </div>
-                  <div className="flex items-center gap-2 flex-shrink-0">
-                    {!unavailable && currentConnection?.id !== conn.id && (
-                      <button
-                        onClick={() => {
-                          setConnection(conn.id);
-                          setShowManageDialog(false);
-                        }}
-                        className="text-xs px-2 py-1 border rounded hover:bg-muted"
-                      >
-                        Select
-                      </button>
-                    )}
-                    {!retired && (
-                      <button
-                        onClick={() => handleSetDefault(conn.id)}
-                        className="text-xs px-2 py-1 border rounded hover:bg-muted"
-                        title="Set as default"
-                      >
-                        ★
-                      </button>
-                    )}
-                    <button
-                      onClick={() => handleDeleteConnection(conn.id)}
-                      className="text-xs px-2 py-1 border border-destructive/50 text-destructive rounded hover:bg-destructive/10"
-                    >
-                      Delete
-                    </button>
-                  </div>
+                  {entry.members.map((member) =>
+                    renderManageRow(member.connection, 1, instanceNodeName(member.agentIdentity!)),
+                  )}
                 </div>
-              );
-            })}
+              ),
+            )}
           </div>
 
           <div className="flex items-center justify-between pt-3 border-t bg-muted/30 -mx-4 -mb-4 px-4 py-3 rounded-b-xl">
@@ -1379,16 +1417,20 @@ export function ConnectionSelector({ isCloudMode }: { isCloudMode?: boolean }) {
 // --- Agent Tab ---
 
 function AgentTab({
+  isCloud,
   onClose,
   onAgentConnected,
 }: {
+  isCloud: boolean;
   onClose: () => void;
   onAgentConnected: () => Promise<void>;
 }) {
+  const [view, setView] = useState<'docker' | 'openeverest'>('docker');
   const [tokens, setTokens] = useState<TokenListItem[]>([]);
   const [agents, setAgents] = useState<AgentConnectionInfo[]>([]);
   const [tokenName, setTokenName] = useState('');
   const [generatedToken, setGeneratedToken] = useState<GeneratedToken | null>(null);
+  const [openEverestUrl, setOpenEverestUrl] = useState<string | null>(null);
   const [generating, setGenerating] = useState(false);
   const [loadingTokens, setLoadingTokens] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -1462,6 +1504,11 @@ function AgentTab({
     }
   };
 
+  const finishTokenSetup = () => {
+    setGeneratedToken(null);
+    setOpenEverestUrl(null);
+  };
+
   const copyToClipboard = (text: string) => {
     navigator.clipboard.writeText(text);
     setCopied(true);
@@ -1480,23 +1527,61 @@ function AgentTab({
   const wsScheme = pageIsHttps || !hostIsLoopback ? 'wss' : 'ws';
   const insecureAgentHost = !pageIsHttps && !hostIsLoopback;
 
+  const insecureWarning = insecureAgentHost && (
+    <p className="text-xs border rounded-md border-amber-300 bg-amber-50 text-amber-800 p-2 mb-2">
+      This instance is served over HTTP on a network-facing host. The agent sends its
+      token over the connection, so the commands below use <span className="font-mono">wss://</span> and
+      require HTTPS (terminate TLS at a reverse proxy) before the agent can connect — a
+      plain <span className="font-mono">ws://</span> URL would transmit the token in cleartext.
+    </p>
+  );
+
+  const viewButton = (value: 'docker' | 'openeverest', label: string) => (
+    <button
+      onClick={() => setView(value)}
+      aria-pressed={view === value}
+      className={`flex-1 px-3 py-1.5 text-xs font-medium rounded transition-colors ${
+        view === value
+          ? 'bg-background text-foreground shadow-sm'
+          : 'text-muted-foreground hover:text-foreground'
+      }`}
+    >
+      {label}
+    </button>
+  );
+
   return (
     <div className="space-y-4 max-h-[70vh] overflow-y-auto">
-      <p className="text-sm text-muted-foreground">
-        Deploy an agent inside your VPC to monitor Valkey/Redis instances that aren't directly
-        accessible. The agent connects outbound to BetterDB Cloud via WebSocket.
-      </p>
+      <div className="flex gap-1 p-1 rounded-md bg-muted">
+        {viewButton('docker', 'Docker / CLI')}
+        {viewButton('openeverest', 'OpenEverest')}
+      </div>
 
-      <p className="text-xs text-muted-foreground border rounded-md bg-muted p-2">
-        <span className="font-medium text-foreground">Which token?</span> This{' '}
-        <span className="font-medium text-foreground">Agent token</span> goes on the agent's run
-        command below (the <span className="font-mono">-e BETTERDB_TOKEN=…</span> /{' '}
-        <span className="font-mono">--token</span> argument). Claude Code needs a separate{' '}
-        <span className="font-medium text-foreground">MCP token</span> (Settings → MCP Tokens),
-        pasted into the <span className="font-mono">env</span> block of its MCP config. Both use the
-        variable name <span className="font-mono">BETTERDB_TOKEN</span>, but the values are{' '}
-        <span className="font-medium text-foreground">not interchangeable</span>.
-      </p>
+      {view === 'docker' ? (
+        <>
+          <p className="text-sm text-muted-foreground">
+            Deploy an agent inside your VPC to monitor Valkey/Redis instances that aren't directly
+            accessible. The agent connects outbound to BetterDB Cloud via WebSocket.
+          </p>
+
+          <p className="text-xs text-muted-foreground border rounded-md bg-muted p-2">
+            <span className="font-medium text-foreground">Which token?</span> This{' '}
+            <span className="font-medium text-foreground">Agent token</span> goes on the agent's run
+            command below (the <span className="font-mono">-e BETTERDB_TOKEN=…</span> /{' '}
+            <span className="font-mono">--token</span> argument). Claude Code needs a separate{' '}
+            <span className="font-medium text-foreground">MCP token</span> (Settings → MCP Tokens),
+            pasted into the <span className="font-mono">env</span> block of its MCP config. Both use the
+            variable name <span className="font-mono">BETTERDB_TOKEN</span>, but the values are{' '}
+            <span className="font-medium text-foreground">not interchangeable</span>.
+          </p>
+        </>
+      ) : (
+        <p className="text-sm text-muted-foreground">
+          Connect the BetterDB plugin for OpenEverest. Issue a token here and run the Helm command
+          it prints; every node of a Valkey instance you enable in OpenEverest then appears as its
+          own connection.
+        </p>
+      )}
 
       {/* Connected Agents */}
       {agents.length > 0 && (
@@ -1555,11 +1640,33 @@ function AgentTab({
               {generating ? 'Generating...' : 'Generate'}
             </button>
           </div>
+          {view === 'openeverest' && (
+            <p className="text-xs text-muted-foreground mt-1">
+              The plugin derives each node's connection from this name. A new token under the same
+              name keeps the nodes' history; a different name creates a new set of connections.
+            </p>
+          )}
         </div>
       )}
 
+      {generatedToken && view === 'openeverest' && (
+        <OpenEverestConnect
+          token={generatedToken}
+          agents={agents}
+          url={
+            openEverestUrl ??
+            openEverestAgentUrl({ isCloud, wsScheme, host: cloudHost, hostIsLoopback })
+          }
+          onUrlChange={setOpenEverestUrl}
+          isCloud={isCloud}
+          hostIsLoopback={hostIsLoopback}
+          warning={insecureWarning}
+          onDone={finishTokenSetup}
+        />
+      )}
+
       {/* Show Generated Token */}
-      {generatedToken && (
+      {generatedToken && view === 'docker' && (
         <div className="border rounded-md p-3 bg-amber-500/5 border-amber-500/30">
           <div className="flex items-center justify-between mb-2">
             <h3 className="text-sm font-medium text-amber-600">
@@ -1578,14 +1685,7 @@ function AgentTab({
             </button>
           </div>
 
-          {insecureAgentHost && (
-            <p className="text-xs border rounded-md border-amber-300 bg-amber-50 text-amber-800 p-2 mb-2">
-              This instance is served over HTTP on a network-facing host. The agent sends its
-              token over the connection, so the commands below use <span className="font-mono">wss://</span> and
-              require HTTPS (terminate TLS at a reverse proxy) before the agent can connect — a
-              plain <span className="font-mono">ws://</span> URL would transmit the token in cleartext.
-            </p>
-          )}
+          {insecureWarning}
 
           <h4 className="text-xs font-medium mb-1">Run the agent with Docker:</h4>
           <pre className="text-xs bg-background p-2 rounded border overflow-x-auto">
@@ -1608,7 +1708,7 @@ function AgentTab({
           </pre>
 
           <button
-            onClick={() => setGeneratedToken(null)}
+            onClick={finishTokenSetup}
             className="mt-3 text-xs text-primary hover:underline"
           >
             I've saved the token

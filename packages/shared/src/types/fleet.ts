@@ -8,6 +8,8 @@
  * distinguishable from a real zero.
  */
 
+import type { AgentIdentity } from './agent-protocol';
+
 export type FleetInstanceStatus = 'up' | 'down' | 'unknown';
 
 export interface FleetCveSummary {
@@ -41,6 +43,8 @@ export interface FleetInstanceSummary {
   cve?: FleetCveSummary | null;
   /** Name of the cluster seed this connection was auto-registered under. */
   clusterSeedName?: string;
+  agentIdentity?: AgentIdentity;
+  waiting?: boolean;
 }
 
 export type FleetOverallStatus = 'healthy' | 'degraded' | 'unhealthy' | 'waiting';

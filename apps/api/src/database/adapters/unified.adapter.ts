@@ -6,6 +6,13 @@ import {
   DatabaseCapabilities,
 } from '../../common/interfaces/database-port.interface';
 import { InfoParser } from '../parsers/info.parser';
+import {
+  foldProxyShards,
+  isProxyServer,
+  PROXY_DEFAULT_INFO_SECTIONS,
+  PROXY_SHARD_SECTIONS,
+} from '../parsers/proxy-info.parser';
+import { DIFFERS_BETWEEN_NODES, isNotSameError, proxyConfigKeys } from './proxy-config-keys';
 import { MetricsParser } from '../parsers/metrics.parser';
 import { parseKeyspaceDatabases, type KeyspaceDatabase } from '../parsers/keyspace-databases';
 import { CLUSTER_TOTAL_SLOTS } from '../../common/constants/cluster.constants';
@@ -160,6 +167,8 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
   }
   private connected: boolean = false;
   private capabilities: DatabaseCapabilities | null = null;
+  // valkey-proxy lists backend INFO per shard (see proxy-info.parser.ts).
+  private isProxy = false;
   private readonly config: UnifiedDatabaseAdapterConfig;
   private cliClient: Valkey | null = null;
   private readonly connectionId: string;
@@ -689,6 +698,28 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
   }
 
   async getInfo(sections?: string[]): Promise<Record<string, unknown>> {
+    if (this.isProxy) {
+      // One INFO for all sections, so the proxy asks each shard once. The
+      // proxy section says whether every shard answered.
+      const wanted = (sections?.length ? sections : PROXY_DEFAULT_INFO_SECTIONS).map((s) =>
+        s.toLowerCase(),
+      );
+      const extra = wanted.includes('proxy') ? [] : ['proxy'];
+      // The server section's run_id is made from the shards' node ids, which
+      // only the per-shard sections list: errorstats is the shortest. The proxy
+      // answers INFO server alone without the shards, so a shard that is down
+      // doesn't fail that read: the run_id is then the proxy's own.
+      const shardsOptional = !wanted.some((s) => PROXY_SHARD_SECTIONS.includes(s));
+      if (wanted.includes('server') && shardsOptional) {
+        extra.push('errorstats');
+      }
+      const info = foldProxyShards(
+        InfoParser.parse((await this.client.call('INFO', ...wanted, ...extra)) as string),
+        { shardsOptional },
+      );
+      for (const section of extra) delete info[section];
+      return info;
+    }
     let infoString: string;
     if (sections && sections.length > 1) {
       // Passing MULTIPLE sections to a single INFO call is a Redis 7.0+/Valkey
@@ -719,6 +750,7 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
   private async detectCapabilities(): Promise<void> {
     const info = await this.getInfo(['server']);
     const version = InfoParser.getVersion(info);
+    this.isProxy = isProxyServer(info.server as Record<string, unknown> | undefined);
 
     if (!version) {
       throw new Error('Could not detect database version');
@@ -760,8 +792,11 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
     let hasConfig = true;
     try {
       await this.client.config('GET', 'maxmemory');
-    } catch {
-      hasConfig = false;
+    } catch (error) {
+      // valkey-proxy answers CONFIG, but not for a setting that differs between nodes.
+      if (!(this.isProxy && isNotSameError(error))) hasConfig = false;
+    }
+    if (!hasConfig) {
       this.logger.warn(
         'CONFIG command is not available (common on managed Redis services like AWS ElastiCache). Config monitoring will be disabled.',
       );
@@ -795,13 +830,17 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
       hasSlotStats: slotStats,
       hasCommandLog: isValkey && (majorVersion > 8 || (majorVersion === 8 && minorVersion >= 1)), // Still Valkey-only
       hasClusterSlotStats: slotStats,
-      hasLatencyMonitor: true,
+      // valkey-proxy doesn't answer LATENCY or MEMORY DOCTOR. It answers ACL
+      // USERS and ACL LIST, which the config monitor reads under hasAclLog, but
+      // not ACL LOG, which the runtime capability tracker turns off on its own.
+      hasLatencyMonitor: !this.isProxy,
       hasAclLog: majorVersion >= 6,
-      hasMemoryDoctor: true,
+      hasMemoryDoctor: !this.isProxy,
       hasConfig,
       hasVectorSearch,
       clusterEnabled,
       clusterProbeFailed,
+      isProxy: this.isProxy,
       // Non-Sentinel path: a Sentinel connection returns early above with
       // isSentinel: true, so reaching here means this is not a Sentinel.
       isSentinel: false,
@@ -1202,6 +1241,9 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
     return MetricsParser.parseSlotStats(rawStats as unknown[]);
   }
 
+  // Through valkey-proxy, a setting that differs between nodes fails with
+  // "all responses not same". The callers take an error as unknown, where
+  // null would mean the setting is empty or unsupported.
   async getConfigValue(parameter: string): Promise<string | null> {
     const result = (await this.client.config('GET', parameter)) as string[];
     const config = MetricsParser.parseConfigGet(result);
@@ -1209,8 +1251,39 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
   }
 
   async getConfigValues(pattern: string): Promise<ConfigGetResponse> {
+    if (this.isProxy) return this.getProxyConfigValues(pattern);
     const result = (await this.client.config('GET', pattern)) as string[];
     return MetricsParser.parseConfigGet(result);
+  }
+
+  /**
+   * valkey-proxy answers CONFIG GET only when every node gives the same reply,
+   * so a glob over per-node settings (port, dir) always fails. The pattern is
+   * asked as it is first. When the nodes disagree, the PROXY_CONFIG_KEYS it
+   * matches are asked in one CONFIG GET, then one by one, so a setting that
+   * differs between nodes is reported as such and the rest are still read.
+   */
+  private async getProxyConfigValues(pattern: string): Promise<ConfigGetResponse> {
+    const glob = /[*?[]/.test(pattern);
+    const asked = [[pattern], ...(glob ? [proxyConfigKeys(pattern)] : [])];
+    for (const keys of asked) {
+      if (keys.length === 0) return {};
+      try {
+        return MetricsParser.parseConfigGet((await this.client.config('GET', ...keys)) as string[]);
+      } catch (error) {
+        if (!isNotSameError(error)) throw error;
+      }
+    }
+    const keys = asked[asked.length - 1];
+    const pipeline = this.client.pipeline();
+    for (const key of keys) pipeline.config('GET', key);
+    const config: ConfigGetResponse = {};
+    for (const [i, [err, result]] of ((await pipeline.exec()) ?? []).entries()) {
+      if (!err) Object.assign(config, MetricsParser.parseConfigGet(result as string[]));
+      else if (isNotSameError(err)) config[keys[i]] = DIFFERS_BETWEEN_NODES;
+      else throw err;
+    }
+    return config;
   }
 
   async getDbSize(): Promise<number> {

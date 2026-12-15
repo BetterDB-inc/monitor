@@ -2398,8 +2398,22 @@ export class PlacementRunner implements SlotMoveFollower {
   async followRuns(connectionId: string): Promise<RebalanceRunView[]> {
     const seedId = this.port.seedOf(connectionId);
     await this.follow(seedId, { connectionId });
+    this.forgetOld(this.now());
+    return this.runViews(seedId, true);
+  }
+
+  /**
+   * The runs of the cluster as the last follow left them: reads storage and the cache only.
+   * It never reads the cluster, advances a step, writes to storage or drops a cached entry.
+   * A rollback that has ended but whose move has not been settled yet is shown as it ended
+   * (actionRunView derives the run's state from the rollback), without settling the move.
+   */
+  async runsSnapshot(connectionId: string): Promise<RebalanceRunView[]> {
+    return this.runViews(this.port.seedOf(connectionId), false);
+  }
+
+  private async runViews(seedId: string, settle: boolean): Promise<RebalanceRunView[]> {
     const now = this.now();
-    this.forgetOld(now);
     const live = await this.liveActions(seedId, now - REBALANCE_RUN_KEPT_MS);
     const moves = new Map(
       live.filter((action) => action.kind === 'spread').map((action) => [action.id, action]),
@@ -2413,16 +2427,35 @@ export class PlacementRunner implements SlotMoveFollower {
     const recent = (endedAt: number | null) =>
       endedAt === null || now - endedAt < REBALANCE_RUN_KEPT_MS;
     const views: RebalanceRunView[] = [];
-    for (const action of moves.values()) {
+    for (const listed of moves.values()) {
+      // The snapshot takes the action and its steps from one stored entry, so a run another
+      // monitor ended is never shown with the steps this runner cached before it ended.
+      const stored = settle ? null : await this.store.getPlacementAction(listed.id);
+      if (!settle && !stored) continue;
+      const action = stored?.action ?? listed;
       if (action.startedAt === null) continue;
-      const { action: settled, rollback } = await this.settledRollback(action);
-      if (!recent(settled.endedAt) && (!rollback || !recent(rollback.endedAt))) continue;
+      const { action: shown, rollback } = settle
+        ? await this.settledRollback(action)
+        : await this.viewedRollback(action);
+      if (!recent(shown.endedAt) && (!rollback || !recent(rollback.endedAt))) continue;
       const entry =
-        this.cache.get(seedId)?.get(action.id) ?? (await this.store.getPlacementAction(action.id));
+        stored ??
+        this.cache.get(seedId)?.get(action.id) ??
+        (await this.store.getPlacementAction(action.id));
       if (!entry) continue;
-      views.push(actionRunView(settled, entry.steps, rollback?.state));
+      views.push(actionRunView(shown, entry.steps, rollback?.state));
     }
     return views.sort((a, b) => b.startedAt - a.startedAt);
+  }
+
+  /**
+   * The latest rollback of a move, read and never settled: the read-only half of settledRollback.
+   * A failed read is thrown, not taken for "no rollback", which would drop the move from the list.
+   */
+  private async viewedRollback(
+    action: PlacementAction,
+  ): Promise<{ action: PlacementAction; rollback: PlacementAction | null }> {
+    return { action, rollback: (await this.linkedRollbackOf(action))?.action ?? null };
   }
 
   private async liveActions(seedId: string, endedFrom: number): Promise<PlacementAction[]> {

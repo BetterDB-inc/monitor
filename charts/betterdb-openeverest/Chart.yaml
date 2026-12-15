@@ -5,8 +5,8 @@ type: application
 # Chart version. Independent of the Monitor release cycle: this chart ships
 # the agent image, so appVersion follows packages/agent (the betterdb/agent
 # tag that carries the `openeverest` mode).
-version: 0.1.1
-appVersion: "1.9.1"
+version: 0.2.0
+appVersion: "1.10.0"
 kubeVersion: ">=1.32.0-0"
 icon: https://raw.githubusercontent.com/BetterDB-inc/monitor/master/packages/openeverest-plugin/src/icon.svg
 keywords:
@@ -29,4 +29,4 @@ annotations:
       url: https://github.com/BetterDB-inc/monitor
   artifacthub.io/images: |
     - name: agent
-      image: betterdb/agent:1.9.1
+      image: betterdb/agent:1.10.0

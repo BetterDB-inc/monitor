@@ -52,6 +52,7 @@ export function validateIdentity(raw: unknown): AgentIdentity | null {
   };
   if (value.clusterId !== undefined) identity.clusterId = value.clusterId;
   if (value.nodeName !== undefined) identity.nodeName = value.nodeName;
+  if (value.role === 'primary' || value.role === 'replica') identity.role = value.role;
   return identity;
 }
 
@@ -311,7 +312,7 @@ export class AgentGateway {
         agent.id,
         agent.name,
         agent.adapter,
-        { serverless: hello.valkey.serverless === true, readOnly: hello.readOnly === true },
+        { serverless: hello.valkey.serverless === true, readOnly: hello.readOnly === true, identity: hello.identity },
       );
       this.logger.log(`Agent ${agent.id} registered as connection`);
     } catch (err: any) {
