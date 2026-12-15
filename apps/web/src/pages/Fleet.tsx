@@ -58,6 +58,12 @@ function metricOrder(sortKey: SortKey, a: FleetInstanceSummary, b: FleetInstance
   }
 }
 
+function nodeRole(row: FleetInstanceSummary): 'primary' | 'replica' | undefined {
+  if (row.replicationRole === 'master') return 'primary';
+  if (row.replicationRole === 'slave' || row.replicationRole === 'replica') return 'replica';
+  return row.agentIdentity?.role;
+}
+
 function formatBytes(value: number | null): string {
   if (value === null) return '—';
   if (value < 1024) return `${value} B`;
@@ -179,13 +185,13 @@ export function Fleet() {
         >
           {nodeLabel ?? row.name}
         </button>
-        {row.agentIdentity?.role ? (
+        {row.agentIdentity && nodeRole(row) ? (
           <Badge
             data-testid={`fleet-node-role-${row.connectionId}`}
             variant="outline"
             className="ms-2"
           >
-            {row.agentIdentity.role}
+            {nodeRole(row)}
           </Badge>
         ) : null}
         <div className="text-xs text-muted-foreground">

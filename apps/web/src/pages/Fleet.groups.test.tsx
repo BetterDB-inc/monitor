@@ -47,6 +47,7 @@ function node(
       role,
       ...over,
     },
+    replicationRole: role === 'primary' ? 'master' : 'slave',
     ...summary,
   });
 }
@@ -175,6 +176,20 @@ describe('Fleet OpenEverest instance groups', () => {
       'valkey-orders-1-1-0',
       'valkey-orders-0-0-0',
     ]);
+  });
+
+  it('shows the live replication role over the role the agent connected with', () => {
+    renderFleet([node('orders', 'valkey-orders-0-0-0', 'primary', {}, { replicationRole: 'slave' })]);
+    const [nodeRow] = within(group('databases/orders')).getAllByRole('row').slice(1);
+    expect(within(nodeRow).getByTestId(/^fleet-node-role-/).textContent).toBe('replica');
+    expect(nodeRow.textContent).not.toContain('primary');
+    expect(nodeRow.textContent).not.toContain('master');
+  });
+
+  it('falls back to the role the agent connected with while no live role is known', () => {
+    renderFleet([node('orders', 'valkey-orders-0-0-0', 'replica', {}, { replicationRole: null })]);
+    const [nodeRow] = within(group('databases/orders')).getAllByRole('row').slice(1);
+    expect(within(nodeRow).getByTestId(/^fleet-node-role-/).textContent).toBe('replica');
   });
 
   it('finds a node by its full name and shows it inside its group', () => {
