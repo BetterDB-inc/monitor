@@ -122,6 +122,12 @@ describe('FleetService', () => {
       expect((await overallFor(['up', 'down', 'wait'])).overallStatus).toBe('degraded');
     });
 
+    it('marks only the connections still waiting for their first poll', async () => {
+      const summary = await overallFor(['up', 'down', 'fail', 'wait']);
+      expect(summary.instances.map((i) => i.waiting)).toEqual([undefined, undefined, undefined, true]);
+      expect(summary.instances[2]).not.toHaveProperty('waiting');
+    });
+
     it('still counts a failed health probe as not up', async () => {
       expect((await overallFor(['up', 'fail', 'wait'])).overallStatus).toBe('degraded');
     });

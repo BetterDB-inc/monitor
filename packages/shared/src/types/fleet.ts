@@ -44,6 +44,7 @@ export interface FleetInstanceSummary {
   /** Name of the cluster seed this connection was auto-registered under. */
   clusterSeedName?: string;
   agentIdentity?: AgentIdentity;
+  waiting?: boolean;
 }
 
 export type FleetOverallStatus = 'healthy' | 'degraded' | 'unhealthy' | 'waiting';

@@ -75,6 +75,9 @@ export class FleetInstanceSummaryDto implements FleetInstanceSummary {
 
   @ApiPropertyOptional({ description: 'Platform identity reported by a multi-target agent (OpenEverest)', type: AgentIdentityDto })
   agentIdentity?: AgentIdentity;
+
+  @ApiPropertyOptional({ description: 'True while the connection still waits for its first poll; such entries do not count towards overallStatus', example: true })
+  waiting?: boolean;
 }
 
 export class FleetSummaryResponseDto implements FleetSummaryResponse {
