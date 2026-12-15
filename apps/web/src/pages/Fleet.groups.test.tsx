@@ -1,0 +1,162 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen, within } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
+import type { AgentIdentity, FleetInstanceSummary } from '@betterdb/shared';
+import { Fleet } from './Fleet';
+
+const mockUsePolling = vi.fn();
+const mockSetConnection = vi.fn();
+vi.mock('../hooks/usePolling', () => ({ usePolling: (options: unknown) => mockUsePolling(options) }));
+vi.mock('../hooks/useConnection', () => ({ useConnection: () => ({ setConnection: mockSetConnection }) }));
+
+function row(id: string, name: string, over: Partial<FleetInstanceSummary> = {}): FleetInstanceSummary {
+  return {
+    connectionId: id,
+    name,
+    host: 'agent',
+    port: 0,
+    status: 'up',
+    uptimeSec: 3600,
+    memoryUsedBytes: 1024,
+    memoryMaxBytes: null,
+    memPct: null,
+    opsPerSec: 10,
+    connectedClients: 1,
+    replicationRole: 'master',
+    lastSeen: 1,
+    ...over,
+  };
+}
+
+function node(
+  instance: string,
+  pod: string,
+  role: 'primary' | 'replica',
+  over: Partial<AgentIdentity> = {},
+  summary: Partial<FleetInstanceSummary> = {},
+): FleetInstanceSummary {
+  const namespace = over.namespace ?? 'databases';
+  return row(`${namespace}-${pod}-${over.cluster ?? 'main'}`, `${namespace}/${instance}/${pod}`, {
+    agentIdentity: {
+      platform: 'openeverest',
+      cluster: 'main',
+      namespace: 'databases',
+      instance,
+      node: `id-${pod}`,
+      nodeName: pod,
+      role,
+      ...over,
+    },
+    ...summary,
+  });
+}
+
+function renderFleet(instances: FleetInstanceSummary[]) {
+  mockUsePolling.mockReturnValue({
+    data: { overallStatus: 'healthy', instances, timestamp: 1 },
+    error: null,
+    loading: false,
+    refresh: vi.fn(),
+  });
+  render(
+    <MemoryRouter>
+      <Fleet />
+    </MemoryRouter>,
+  );
+}
+
+function group(name: string): HTMLElement {
+  return screen.getByRole('rowgroup', { name });
+}
+
+function nodeButtons(container: HTMLElement): string[] {
+  return within(container)
+    .getAllByRole('button', { name: /^Open .* in Dashboard$/ })
+    .map((b) => b.textContent ?? '');
+}
+
+describe('Fleet OpenEverest instance groups', () => {
+  beforeEach(() => {
+    mockUsePolling.mockReset();
+    mockSetConnection.mockReset();
+  });
+
+  const orders = [
+    node('orders', 'valkey-orders-1-0-0', 'primary'),
+    node('orders', 'valkey-orders-0-1-0', 'replica'),
+    node('orders', 'valkey-orders-0-0-0', 'primary'),
+  ];
+
+  it('shows one namespace/instance group with its nodes by pod name and role', () => {
+    renderFleet([row('direct', 'Direct', { host: 'h1', port: 6379 }), ...orders]);
+
+    const orderGroup = group('databases/orders');
+    expect(within(orderGroup).getByText('databases/orders')).toBeInTheDocument();
+    expect(within(orderGroup).getByRole('button', { name: /3 nodes/i })).toHaveAttribute('aria-expanded', 'true');
+    expect(nodeButtons(orderGroup)).toEqual(['valkey-orders-0-0-0', 'valkey-orders-0-1-0', 'valkey-orders-1-0-0']);
+    const rows = within(orderGroup).getAllByRole('row').slice(1);
+    expect(rows.map((r) => within(r).getByTestId(/^fleet-node-role-/).textContent)).toEqual([
+      'primary',
+      'replica',
+      'primary',
+    ]);
+    expect(screen.getByRole('button', { name: 'Open Direct in Dashboard' })).toHaveTextContent('Direct');
+  });
+
+  it('collapses a group to its header and opens a node in the dashboard', () => {
+    renderFleet(orders);
+    fireEvent.click(within(group('databases/orders')).getByRole('button', { name: 'Open databases/orders/valkey-orders-0-1-0 in Dashboard' }));
+    expect(mockSetConnection).toHaveBeenCalledWith('databases-valkey-orders-0-1-0-main');
+
+    fireEvent.click(within(group('databases/orders')).getByRole('button', { name: /3 nodes/i }));
+    expect(within(group('databases/orders')).getAllByRole('row')).toHaveLength(1);
+  });
+
+  it('keeps two instances and same-named instances in other namespaces apart', () => {
+    renderFleet([
+      ...orders,
+      node('sessions', 'valkey-sessions-0-0-0', 'primary'),
+      node('orders', 'valkey-orders-0-0-0', 'primary', { namespace: 'staging' }),
+    ]);
+
+    expect(nodeButtons(group('databases/orders'))).toHaveLength(3);
+    expect(nodeButtons(group('databases/sessions'))).toEqual(['valkey-sessions-0-0-0']);
+    expect(nodeButtons(group('staging/orders'))).toEqual(['valkey-orders-0-0-0']);
+  });
+
+  it('names the cluster only when the instances span more than one cluster', () => {
+    renderFleet([orders[0], node('orders', 'valkey-orders-0-0-0', 'primary', { cluster: 'east' })]);
+    const groups = screen.getAllByRole('rowgroup', { name: 'databases/orders' });
+    expect(groups).toHaveLength(2);
+    expect(groups.map((g) => (within(g).queryByText('main') ? 'main' : within(g).queryByText('east') ? 'east' : null)).sort()).toEqual([
+      'east',
+      'main',
+    ]);
+  });
+
+  it('does not name the cluster when every instance is in one', () => {
+    renderFleet(orders);
+    expect(within(group('databases/orders')).queryByText('main')).toBeNull();
+  });
+
+  it('finds a node by its full name and shows it inside its group', () => {
+    renderFleet([row('direct', 'Direct'), ...orders]);
+    fireEvent.change(screen.getByPlaceholderText('Search by name or host…'), {
+      target: { value: 'databases/orders/valkey-orders-0-1' },
+    });
+    expect(nodeButtons(group('databases/orders'))).toEqual(['valkey-orders-0-1-0']);
+    expect(screen.queryByText('Direct')).toBeNull();
+  });
+
+  it('counts nodes that are not up on the group header', () => {
+    renderFleet([orders[0], { ...orders[1], status: 'down' }]);
+    expect(within(group('databases/orders')).getByText('1 not up')).toBeInTheDocument();
+  });
+
+  it('renders connections without an identity as before', () => {
+    renderFleet([row('direct', 'Direct', { clusterSeedName: 'prod' })]);
+    expect(screen.queryAllByRole('rowgroup', { name: /\// })).toHaveLength(0);
+    expect(screen.getByText('node of prod')).toBeInTheDocument();
+    expect(screen.queryByTestId(/^fleet-node-role-/)).toBeNull();
+  });
+});
