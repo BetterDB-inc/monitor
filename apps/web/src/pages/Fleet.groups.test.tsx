@@ -237,6 +237,39 @@ describe('Fleet OpenEverest instance groups', () => {
     expect(within(group('databases/orders')).getByText('2 not up')).toBeInTheDocument();
   });
 
+  it('keeps standalone rows mounted when a poll moves a group ahead of them', () => {
+    const standalone = row('solo', 'solo', { opsPerSec: 50 });
+    const poll = (ops: number) => ({
+      data: {
+        overallStatus: 'healthy',
+        instances: [standalone, node('orders', 'orders-0', 'primary', {}, { opsPerSec: ops })],
+        timestamp: ops,
+      },
+      error: null,
+      loading: false,
+      refresh: vi.fn(),
+    });
+    mockUsePolling.mockReturnValue(poll(10));
+    const view = render(
+      <MemoryRouter>
+        <Fleet />
+      </MemoryRouter>,
+    );
+    fireEvent.change(screen.getByLabelText('Sort by'), { target: { value: 'ops' } });
+    const before = screen.getByRole('button', { name: 'Open solo in Dashboard' });
+
+    mockUsePolling.mockReturnValue(poll(100));
+    view.rerender(
+      <MemoryRouter>
+        <Fleet />
+      </MemoryRouter>,
+    );
+
+    const tbodies = screen.getAllByRole('rowgroup').filter((el) => el.tagName === 'TBODY');
+    expect(within(tbodies[0]).queryByRole('button', { name: 'Open solo in Dashboard' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Open solo in Dashboard' })).toBe(before);
+  });
+
   it('renders connections without an identity as before', () => {
     renderFleet([row('direct', 'Direct', { clusterSeedName: 'prod' })]);
     expect(screen.queryAllByRole('rowgroup', { name: /\// })).toHaveLength(0);
