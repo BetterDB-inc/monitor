@@ -4,6 +4,7 @@ import { execPipeline } from './pipeline-results';
 import { readStreamMeta, writeStreamMeta, type StreamMeta } from './stream-metadata';
 import {
   createHashFieldTtlContext,
+  isExpiredFieldTtl,
   noteKeyNotCopied,
   readFieldTtls,
   writeHashPage,
@@ -177,7 +178,8 @@ async function migrateHash(
       const names: Buffer[] = [];
       for (let i = 0; i < pairs.length; i += 2) names.push(pairs[i]);
       const ttls = await readFieldTtls(source, key, names, hfe);
-      if (ttls?.some((t) => t > 0)) hasFieldTtls = true;
+      // Field TTLs, or fields that expired mid-copy, can leave the key empty before the RENAME.
+      if (ttls?.some((t) => t > 0 || isExpiredFieldTtl(t))) hasFieldTtls = true;
       // Fields and their TTLs land together (one MULTI); expired fields are not written.
       written += await writeHashPage(target, writeKey, pairs, ttls, hfe);
     } while (cursor !== '0');

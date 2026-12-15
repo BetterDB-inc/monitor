@@ -307,6 +307,24 @@ describe('MigrationService with SSH-tunneled connections', () => {
   });
 });
 
+describe('MigrationService HFE detection', () => {
+  it('runs HFE detection on a Redis source instead of reporting it unsupported', async () => {
+    const { detectHfe } = require('../analysis/hfe-detector');
+    jest.mocked(detectHfe).mockClear();
+    const registry = createMockRegistry();
+    registry.mockAdapter.getCapabilities.mockReturnValue({ dbType: 'redis', version: '8.2.1', hasCommandLog: false });
+    const service = new MigrationService(registry as any);
+
+    const { id } = await service.startAnalysis({ sourceConnectionId: 'conn-1', targetConnectionId: 'conn-2' });
+    const job = await waitForTerminal(service, id);
+
+    expect(job.status).toBe('completed');
+    // No hash keys in the sample, so nothing was probed, and nothing marks the source as lacking HFE.
+    expect(job.hfeSupported).toBe(true);
+    expect(job.hfeDetected).toBe(false);
+  });
+});
+
 describe('MigrationService ElastiCache Serverless readiness', () => {
   beforeEach(() => {
     jest.mocked(saveAnalysisVerdict).mockClear();

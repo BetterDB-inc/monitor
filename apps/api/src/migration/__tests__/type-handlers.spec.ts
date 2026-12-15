@@ -56,6 +56,9 @@ function createMockTarget() {
       exec: jest.fn().mockResolvedValue([]),
     }),
   } as any;
+  // Direct HSET/HDEL delegate to call, so assertions on call see every write.
+  client.hset = jest.fn((...a: unknown[]) => client.call('HSET', ...a));
+  client.hdel = jest.fn((...a: unknown[]) => client.call('HDEL', ...a));
   // HSET + HPEXPIRE go in one MULTI; queue-time errors abort it (EXECABORT).
   attachRecordingBatch(client, 'multi', { transaction: true });
   return client;
@@ -567,8 +570,11 @@ describe('type-handlers / migrateKey', () => {
 
       expect(result.ok).toBe(true);
       expect(t.multi).toHaveBeenCalledTimes(1);
-      const queued = t.multi.mock.results[0].value.queue.map((q: { args: unknown[] }) => q.args[0]);
-      expect(queued).toEqual(['HSET', 'HPEXPIRE']);
+      const queued = t.multi.mock.results[0].value.queue.map((q: { name: string; args: unknown[] }) =>
+        q.name === 'call' ? q.args[0] : q.name,
+      );
+      // `.hset` (lowercase in iovalkey's command table) so the cluster client routes the MULTI.
+      expect(queued).toEqual(['hset', 'HPEXPIRE']);
       expect(t.call).toHaveBeenCalledWith('HPEXPIRE', 'user:{}:1', '5000', 'FIELDS', '1', expect.any(Buffer));
     });
 
@@ -582,6 +588,26 @@ describe('type-handlers / migrateKey', () => {
       expect(callIndex(t, 'HSET')).toBe(-1);
       expect(callIndex(t, 'EVAL')).toBe(-1);
       expect(t.rename).not.toHaveBeenCalled();
+    });
+
+    it('HDELs a field HSCAN returned again after it expired, and skips the key if nothing is left', async () => {
+      const src = createMockSource({
+        call: jest.fn()
+          .mockResolvedValueOnce([-1])
+          .mockResolvedValueOnce([-2]),
+      });
+      src.hscanBuffer
+        .mockResolvedValueOnce(['5', [Buffer.from('f1'), Buffer.from('v1')]])
+        .mockResolvedValueOnce(['0', [Buffer.from('f1'), Buffer.from('v1')]]);
+      const t = createMockTarget();
+      t.call.mockImplementation((cmd: string) =>
+        cmd === 'EVAL' ? Promise.reject(new Error('ERR no such key')) : Promise.resolve(1),
+      );
+
+      const result = await migrateKey(src, t, 'hash:1', 'hash');
+
+      expect(t.hdel).toHaveBeenCalledWith(expect.stringMatching(/^__betterdb_mig_/), Buffer.from('f1'));
+      expect(result.ok).toBe(true);
     });
 
     it('treats "no such key" on the rename as expired when fields had TTLs', async () => {

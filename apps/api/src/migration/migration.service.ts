@@ -442,8 +442,9 @@ export class MigrationService {
       if (job.cancelled) return;
       job.progress = 75;
 
-      // Step 7: HFE detection (per-node)
-      if (capabilities.dbType === 'valkey') {
+      // Step 7: HFE detection (per-node). Runs for Valkey and Redis: detectHfe reports
+      // hfeSupported=false when the server rejects HEXPIRETIME (no HFE).
+      {
         const hashKeys = sampledKeys.filter(k => k.type === 'hash');
         const totalEstimatedHashKeys = totalKeys > 0 && sampledKeys.length > 0
           ? Math.round((hashKeys.length / sampledKeys.length) * totalKeys)
@@ -478,9 +479,6 @@ export class MigrationService {
         job.result.hfeSupported = hfeSupported;
         job.result.hfeKeyCount = hfeKeyCount;
         job.result.hfeOversizedHashesSkipped = hfeOversizedHashesSkipped;
-      } else {
-        job.result.hfeSupported = false;
-        job.result.hfeDetected = false;
       }
 
       if (job.cancelled) return;

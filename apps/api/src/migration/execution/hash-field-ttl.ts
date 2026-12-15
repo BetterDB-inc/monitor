@@ -10,7 +10,10 @@ import type Valkey from 'iovalkey';
  * client cannot find their key and sends them to a random master (MOVED, plus a
  * slot-cache refresh inside a pipeline). Every HFE command here therefore rides
  * in a pipeline/MULTI with a command iovalkey does route (HLEN, HSET), which
- * gives the batch its slot.
+ * gives the batch its slot. iovalkey looks command names up in a lowercase
+ * table without lowercasing them, so routed commands must be queued through
+ * the named methods (`.hlen`, `.hset`, `.hdel`) or as lowercase `call` names:
+ * `call('HSET', …)` yields no key and is not routed.
  */
 
 export type HfeSupport = 'unknown' | 'supported' | 'unsupported' | 'denied';
@@ -132,13 +135,15 @@ export function isExpiredFieldTtl(ttl: number): boolean {
   return ttl === -2 || ttl === 0;
 }
 
-async function execMulti(target: Valkey, build: (m: ReturnType<Valkey['multi']>) => void): Promise<void> {
+async function execMulti(target: Valkey, build: (m: Chain) => void): Promise<void> {
   const multi = target.multi();
   build(multi);
   const results = await multi.exec();
   if (!results) throw new Error('transaction returned no results');
   for (const [err] of results) if (err) throw err;
 }
+
+type Chain = ReturnType<Valkey['multi']>;
 
 /**
  * Write one HSCAN page (field/value pairs) to `writeKey` together with its
@@ -147,7 +152,9 @@ async function execMulti(target: Valkey, build: (m: ReturnType<Valkey['multi']>)
  * i-th field; null means field TTLs are unknown (source without HFE).
  *
  * -1: no TTL. -2 or 0: the field expired (or is about to) after it was read,
- * so it is not written. Returns the number of fields written.
+ * so it is not written, and it is HDEL'd from `writeKey` in case HSCAN returned
+ * it on an earlier page that already copied it. Returns the number of fields
+ * written.
  *
  * When the target cannot store field TTLs: with ctx.dropFieldTtls the page is
  * written without them (counted in fieldTtlsDropped); otherwise it throws.
@@ -160,10 +167,14 @@ export async function writeHashPage(
   ctx: HashFieldTtlContext,
 ): Promise<number> {
   const hsetArgs: Buffer[] = [];
+  const expired: Buffer[] = [];
   const byTtl = new Map<number, Buffer[]>();
   for (let i = 0, f = 0; i < pairs.length; i += 2, f++) {
     const ttl = ttls ? ttls[f] : -1;
-    if (isExpiredFieldTtl(ttl)) continue;
+    if (isExpiredFieldTtl(ttl)) {
+      expired.push(pairs[i]);
+      continue;
+    }
     hsetArgs.push(pairs[i], pairs[i + 1]);
     if (ttl > 0) {
       const group = byTtl.get(ttl);
@@ -171,12 +182,26 @@ export async function writeHashPage(
       else byTtl.set(ttl, [pairs[i]]);
     }
   }
-  if (hsetArgs.length === 0) return 0;
+  // HDEL on a key that does not exist yet is a no-op, so this is safe on any page.
+  const queueHdel = (m: Chain) => {
+    if (expired.length > 0) m.hdel(writeKey, ...expired);
+  };
+  if (hsetArgs.length === 0) {
+    if (expired.length > 0) await target.hdel(writeKey, ...expired);
+    return 0;
+  }
 
   const withTtl = [...byTtl.values()].reduce((n, g) => n + g.length, 0);
-  // A single HSET is atomic on its own and iovalkey routes it.
+  // HSET (+ HDEL of expired fields) without field TTLs. `.hset` so the cluster client routes it.
   const hsetOnly = async () => {
-    await target.call('HSET', writeKey, ...hsetArgs);
+    if (expired.length === 0) {
+      await target.hset(writeKey, ...hsetArgs);
+    } else {
+      await execMulti(target, (m) => {
+        m.hset(writeKey, ...hsetArgs);
+        queueHdel(m);
+      });
+    }
   };
 
   if (withTtl === 0) {
@@ -187,7 +212,9 @@ export async function writeHashPage(
   if (ctx.target !== 'unsupported') {
     try {
       await execMulti(target, (m) => {
-        m.call('HSET', writeKey, ...hsetArgs);
+        // HSET first and through `.hset`: it is the command that gives the MULTI its slot.
+        m.hset(writeKey, ...hsetArgs);
+        queueHdel(m);
         for (const [ttl, group] of byTtl) {
           m.call('HPEXPIRE', writeKey, String(ttl), 'FIELDS', String(group.length), ...group);
         }

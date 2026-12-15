@@ -22,7 +22,7 @@ export function attachRecordingBatch(client: any, method: 'pipeline' | 'multi', 
     const queue: Queued[] = [];
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const batch: any = { queue };
-    for (const name of ['hlen', 'type', 'zadd', 'call']) {
+    for (const name of ['hlen', 'hset', 'hdel', 'type', 'zadd', 'call']) {
       batch[name] = jest.fn((...args: unknown[]) => {
         queue.push({ name, args });
         return batch;
@@ -32,7 +32,12 @@ export function attachRecordingBatch(client: any, method: 'pipeline' | 'multi', 
       const results: [Error | null, unknown][] = [];
       for (const q of queue) {
         try {
-          const fn = q.name === 'call' ? client.call : client[q.name];
+          // Named commands without their own mock run through client.call('NAME', …),
+          // so assertions on client.call see every command the batch sent.
+          const fn =
+            q.name === 'call'
+              ? client.call
+              : client[q.name] ?? (client.call && ((...a: unknown[]) => client.call(q.name.toUpperCase(), ...a)));
           results.push([null, fn ? await fn(...q.args) : null]);
         } catch (err) {
           results.push([err as Error, null]);
