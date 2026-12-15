@@ -7,6 +7,7 @@ import { CommandLogAnalyticsService } from '../commandlog-analytics/commandlog-a
 import { HealthService } from '../health/health.service';
 import { StoragePort } from '../common/interfaces/storage-port.interface';
 import { isExportedInProfile } from './export-profile';
+import { ProxyShardsUnavailableError } from '../database/parsers/proxy-info.parser';
 
 const LABEL = '10.0.0.1:6379';
 
@@ -172,5 +173,26 @@ describe('PrometheusService INFO stats counters', () => {
       expect(isExportedInProfile(name, 'vitals')).toBe(false);
       expect(isExportedInProfile(name, 'full')).toBe(true);
     }
+  });
+});
+
+describe('PrometheusService proxy shard outage', () => {
+  it('warns once while a shard is down, and logs when INFO is read again', async () => {
+    const { service, client } = buildService(FULL_STATS);
+    const warn = service['logger'].warn as jest.Mock;
+    const log = jest.spyOn(service['logger'], 'log').mockImplementation(() => undefined);
+    jest.spyOn(service['logger'], 'debug').mockImplementation(() => undefined);
+    client.getInfoParsed.mockRejectedValue(
+      new ProxyShardsUnavailableError("valkey-proxy couldn't read INFO from 1 shard(s)"),
+    );
+    await scrape(service);
+    await scrape(service);
+    await scrape(service);
+    expect(warn.mock.calls.filter(([m]) => String(m).startsWith('Skipped INFO'))).toHaveLength(1);
+    expect(service['logger'].error).not.toHaveBeenCalled();
+
+    client.getInfoParsed.mockResolvedValue(info(FULL_STATS));
+    await scrape(service);
+    expect(log).toHaveBeenCalledWith(`INFO-based metrics for ${LABEL} are read again`);
   });
 });
