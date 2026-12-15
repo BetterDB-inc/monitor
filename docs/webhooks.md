@@ -1265,7 +1265,7 @@ Server errors (5xx), `429 Too Many Requests`, timeouts and network errors are re
 
 A `429` waits at least as long as the receiver's `Retry-After` header (capped at 10 minutes) and does not count toward `maxRetries`. A delivery still rate-limited after 1 hour fails.
 
-A retried PagerDuty trigger is skipped if the recovery event for its condition (for example `instance.up` for `instance.down`) was already delivered to the same webhook. PagerDuty sends for one webhook and incident are sent one at a time, so a trigger retry and its recovery cannot race, and when both are pending the recovery is always the last event PagerDuty receives.
+A retried PagerDuty trigger is skipped if the recovery event for its condition (for example `instance.up` for `instance.down`) was already delivered to the same webhook. Within one BetterDB process, PagerDuty sends for one webhook and incident go out one at a time, so a trigger retry queued behind its recovery sees the recovery and is skipped. This is best effort: sends are not serialized across replicas, and a stored delivery is only checked when its retry runs, so in rare cases PagerDuty can still receive a trigger after its recovery and the incident has to be resolved by hand.
 
 ## Per-Webhook Configuration
 

@@ -753,6 +753,7 @@ describe('WebhookDispatcherService', () => {
         expect.objectContaining({ id: 'a' }),
         written!.id,
         written!.payload,
+        false,
       );
       expect(service.getStorageRetryBufferStats().bufferedEvents).toBe(0);
     });

@@ -9,6 +9,7 @@ import {
   type WebhookPayload,
 } from '@betterdb/shared';
 import { WebhookDispatcherService } from '../webhook-dispatcher.service';
+import { RATE_LIMIT_MAX_DELAY_MS } from '../retry-after';
 import type { WebhooksService } from '../webhooks.service';
 import { BlockedAddressError } from '../../common/utils/outbound-url-guard';
 import type { StoragePort } from '../../common/interfaces/storage-port.interface';
@@ -176,6 +177,23 @@ describe('WebhookDispatcherService incident formats', () => {
         responseBody: 'Rate limited (HTTP 429) for over 1 h; giving up',
       });
       expect(storage.updateDelivery.mock.calls[0][1]).not.toHaveProperty('nextRetryAt');
+    });
+
+    it('429 backoff without Retry-After grows with time spent rate limited, capped at 10 min', async () => {
+      statuses = [429];
+      storage.getDelivery.mockResolvedValue({ id: 'd1', attempts: 0, createdAt: Date.now() - 40_000 });
+      await service.sendWebhook(hook(), 'd1', payload);
+      const wait = storage.updateDelivery.mock.calls[0][1].nextRetryAt - Date.now();
+      expect(wait).toBeGreaterThanOrEqual(39_000);
+      expect(wait).toBeLessThanOrEqual(41_000);
+
+      statuses = [429];
+      storage.updateDelivery.mockClear();
+      storage.getDelivery.mockResolvedValue({ id: 'd1', attempts: 0, createdAt: Date.now() - 50 * 60_000 });
+      await service.sendWebhook(hook(), 'd1', payload);
+      const capped = storage.updateDelivery.mock.calls[0][1].nextRetryAt - Date.now();
+      expect(capped).toBeLessThanOrEqual(RATE_LIMIT_MAX_DELAY_MS);
+      expect(capped).toBeGreaterThanOrEqual(RATE_LIMIT_MAX_DELAY_MS - 1000);
     });
 
     it('429 inside the 1 h window resolves RETRYING and schedules a retry', async () => {
@@ -365,6 +383,21 @@ describe('WebhookDispatcherService incident formats', () => {
       expect(hits).toHaveLength(1);
     });
 
+    it('skips a retry that followed only 429s (attempts still 0)', async () => {
+      await deliver(0, up);
+      hits = [];
+      storage.getDelivery.mockResolvedValue({ id: 'd1', attempts: 0, status: DeliveryStatus.RETRYING });
+      await expect(service.sendWebhook(hook(), 'd1', payload)).resolves.toBe(DeliveryStatus.SUCCESS);
+      expect(hits).toHaveLength(0);
+    });
+
+    it('checks every processor retry, whatever the attempt count', async () => {
+      await deliver(0, up);
+      hits = [];
+      await service.sendWebhook(hook(), 'd1', payload, true);
+      expect(hits).toHaveLength(0);
+    });
+
     it('sends the retry when the resolve is older than the trigger', async () => {
       await deliver(0, { ...up, timestamp: payload.timestamp - 1 });
       hits = [];
@@ -410,8 +443,8 @@ describe('WebhookDispatcherService incident formats', () => {
         instance: { host: 'localhost', port: 6379, connectionId: 'conn-2' },
       };
       let firstDone = false;
-      const first = service.sendWebhook(hook(), 'd1', payload, 0).then(() => (firstDone = true));
-      const second = service.sendWebhook(hook(), 'd2', conn2, 0);
+      const first = service.sendWebhook(hook(), 'd1', payload, false).then(() => (firstDone = true));
+      const second = service.sendWebhook(hook(), 'd2', conn2, false);
       await second;
       expect(firstDone).toBe(false);
       await first;
@@ -422,7 +455,7 @@ describe('WebhookDispatcherService incident formats', () => {
     });
 
     it('first attempt does not read the delivery before sending', async () => {
-      await service.sendWebhook(hook(), 'd1', payload, 0);
+      await service.sendWebhook(hook(), 'd1', payload, false);
       expect(hits).toHaveLength(1);
       // only updateDelivery's own read remains
       expect(storage.getDelivery).toHaveBeenCalledTimes(1);
@@ -492,8 +525,8 @@ describe('WebhookDispatcherService incident formats', () => {
       };
       stallNext = 1;
       const started = Date.now();
-      const first = service.sendWebhook(stalling, 'd1', payload, 0);
-      const second = service.sendWebhook(stalling, 'd2', resolve, 0);
+      const first = service.sendWebhook(stalling, 'd1', payload, false);
+      const second = service.sendWebhook(stalling, 'd2', resolve, false);
       await expect(first).resolves.toBe(DeliveryStatus.RETRYING);
       await expect(second).resolves.toBe(DeliveryStatus.SUCCESS);
       expect(Date.now() - started).toBeLessThan(2000);

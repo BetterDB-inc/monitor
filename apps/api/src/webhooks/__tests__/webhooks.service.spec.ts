@@ -160,6 +160,7 @@ describe('WebhooksService', () => {
       delete process.env.CLOUD_MODE;
       storageClient.createWebhook.mockResolvedValue(stored);
       storageClient.updateWebhook.mockResolvedValue(stored);
+      storageClient.getWebhook.mockResolvedValue(stored);
     });
 
     afterEach(() => {
