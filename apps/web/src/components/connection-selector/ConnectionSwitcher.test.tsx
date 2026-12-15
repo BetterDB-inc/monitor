@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { useState } from 'react';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, within } from '@testing-library/react';
 import type { Connection } from '../../hooks/useConnection';
 import { ConnectionSwitcher } from './ConnectionSwitcher';
 import { ConnectionSwitcherOpenContext } from './switcher-open-context';
@@ -590,5 +590,145 @@ describe('ConnectionSwitcher sentinel grouping', () => {
     fireEvent.click(screen.getByRole('button', { name: /5 nodes/i }));
     const names = optionNames();
     expect(names.some((name) => name.includes('claimed'))).toBe(true);
+  });
+});
+
+describe('ConnectionSwitcher OpenEverest instance grouping', () => {
+  const plain = connection({ id: 'plain', name: 'plain-agent', host: 'agent', port: 0, connectionType: 'agent' });
+
+  function node(
+    instance: string,
+    shard: number,
+    replica: number,
+    role: 'primary' | 'replica' | undefined,
+    over: Partial<NonNullable<Connection['agentIdentity']>> = {},
+  ): Connection {
+    const pod = `valkey-${instance}-${shard}-${replica}-0`;
+    return connection({
+      id: `${instance}-${shard}-${replica}${over.cluster ?? ''}${over.namespace ?? ''}`,
+      name: `${over.namespace ?? 'databases'}/${instance}/${pod}`,
+      host: 'agent',
+      port: 0,
+      connectionType: 'agent',
+      agentIdentity: {
+        platform: 'openeverest',
+        cluster: 'main',
+        namespace: 'databases',
+        instance,
+        node: `${instance}${shard}${replica}`,
+        nodeName: pod,
+        ...(role ? { role } : {}),
+        ...over,
+      },
+    });
+  }
+
+  const orders = [
+    node('orders', 2, 1, 'replica'),
+    node('orders', 0, 0, 'primary'),
+    node('orders', 1, 1, 'replica'),
+    node('orders', 0, 1, 'replica'),
+    node('orders', 2, 0, 'primary'),
+    node('orders', 1, 0, 'primary'),
+  ];
+  const sessions = [node('sessions', 0, 0, 'primary'), node('sessions', 0, 1, 'replica')];
+
+  beforeEach(() => {
+    onSelect.mockClear();
+  });
+
+  function group(name: string): HTMLElement {
+    return screen.getByRole('group', { name });
+  }
+
+  it('collapses an instance under one namespace/instance header with its node count', () => {
+    open([plain, ...orders], plain);
+    expect(screen.getAllByRole('group')).toHaveLength(1);
+    expect(within(group('databases/orders')).getByRole('button', { name: /6 nodes/i })).toHaveAttribute(
+      'aria-expanded',
+      'false',
+    );
+    expect(optionNames()).toEqual([expect.stringContaining('plain-agent')]);
+  });
+
+  it('expands to the nodes in pod-name order, each showing its pod name and role', () => {
+    open([plain, ...orders], plain);
+    fireEvent.click(within(group('databases/orders')).getByRole('button', { name: /6 nodes/i }));
+    const options = within(group('databases/orders')).getAllByRole('option');
+    expect(options.map((o) => o.textContent)).toEqual([
+      expect.stringMatching(/^valkey-orders-0-0-0.*primary/),
+      expect.stringMatching(/^valkey-orders-0-1-0.*replica/),
+      expect.stringMatching(/^valkey-orders-1-0-0.*primary/),
+      expect.stringMatching(/^valkey-orders-1-1-0.*replica/),
+      expect.stringMatching(/^valkey-orders-2-0-0.*primary/),
+      expect.stringMatching(/^valkey-orders-2-1-0.*replica/),
+    ]);
+    fireEvent.click(options[2]);
+    expect(onSelect).toHaveBeenCalledWith('orders-1-0');
+  });
+
+  it('keeps two instances in two groups, never mixing their nodes', () => {
+    open([orders[0], sessions[0], ...orders.slice(1), sessions[1]], plain);
+    for (const name of ['databases/orders', 'databases/sessions']) {
+      fireEvent.click(within(group(name)).getByRole('button', { name: /nodes/i }));
+    }
+    expect(within(group('databases/orders')).getAllByRole('option')).toHaveLength(6);
+    expect(
+      within(group('databases/orders'))
+        .getAllByRole('option')
+        .every((o) => o.textContent?.startsWith('valkey-orders-')),
+    ).toBe(true);
+    expect(within(group('databases/sessions')).getAllByRole('option').map((o) => o.textContent)).toEqual([
+      expect.stringMatching(/^valkey-sessions-0-0-0/),
+      expect.stringMatching(/^valkey-sessions-0-1-0/),
+    ]);
+  });
+
+  it('splits same-named instances from different namespaces', () => {
+    open([...orders.slice(0, 2), node('orders', 0, 0, 'primary', { namespace: 'staging' })], plain);
+    expect(screen.getAllByRole('group').map((g) => g.getAttribute('aria-label'))).toEqual([
+      'databases/orders',
+      'staging/orders',
+    ]);
+  });
+
+  it('names the cluster next to the header only when connections span more than one cluster', () => {
+    open([...orders, ...sessions], plain);
+    expect(within(group('databases/orders')).queryByText('main')).toBeNull();
+  });
+
+  it('names the cluster when two clusters hold an instance of the same name', () => {
+    open([orders[0], node('orders', 0, 0, 'primary', { cluster: 'east' })], plain);
+    const groups = screen.getAllByRole('group');
+    expect(groups).toHaveLength(2);
+    expect(within(groups[0]).getByText('main')).toBeInTheDocument();
+    expect(within(groups[1]).getByText('east')).toBeInTheDocument();
+  });
+
+  it('finds a node of a collapsed group by its full name and selects it with Enter', () => {
+    open([plain, ...orders], plain);
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'databases/orders/valkey-orders-1-1' } });
+    const options = within(group('databases/orders')).getAllByRole('option');
+    expect(options.map((o) => o.textContent)).toEqual([expect.stringMatching(/^valkey-orders-1-1-0/)]);
+    fireEvent.keyDown(screen.getByRole('searchbox'), { key: 'Enter' });
+    expect(onSelect).toHaveBeenCalledWith('orders-1-1');
+  });
+
+  it('opens the group of the current connection', () => {
+    open([plain, ...orders], orders[3]);
+    expect(within(group('databases/orders')).getAllByRole('option')).toHaveLength(6);
+  });
+
+  it('leaves out the role badge when the agent did not send a role', () => {
+    open([node('orders', 0, 0, undefined)], plain);
+    fireEvent.click(within(group('databases/orders')).getByRole('button', { name: /1 nodes/i }));
+    const [option] = within(group('databases/orders')).getAllByRole('option');
+    expect(option.textContent).not.toMatch(/primary|replica/);
+  });
+
+  it('renders agent connections without an identity as before', () => {
+    open([plain, ...CONNECTIONS], plain);
+    expect(screen.queryAllByRole('group')).toHaveLength(0);
+    expect(optionNames()[0]).toContain('plain-agent');
   });
 });
