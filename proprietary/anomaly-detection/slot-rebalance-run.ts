@@ -28,6 +28,15 @@ export const PLAN_NOT_READY: PlacementBlocker = {
     'This monitor has no plan for the hot shard yet, so the proposal stays open. Try again in a minute.',
 };
 
+/**
+ * Default look-back of `GET /anomaly/slot-rebalance?history=true`. Placement actions are kept at
+ * least this long (`slotCooldownDays` and `noReturnDays` default to 7).
+ */
+export const REBALANCE_HISTORY_DEFAULT_MS = 7 * 24 * 60 * 60_000;
+export const REBALANCE_HISTORY_DEFAULT_LIMIT = 50;
+/** Same as the page cap of `listPlacementActions` (`placementPageLimit`). */
+export const REBALANCE_HISTORY_MAX_LIMIT = 200;
+
 export type RebalanceRecheckFailure =
   | 'slots_moved'
   | 'source_unhealthy'
