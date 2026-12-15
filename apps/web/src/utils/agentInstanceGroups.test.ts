@@ -73,7 +73,7 @@ describe('agentInstanceGroups', () => {
     expect(orders.kind === 'instance' && orders.identity.instance).toBe('orders');
   });
 
-  it('adds a short cluster id to the cluster name only when two clusters of that name hold the instance', () => {
+  it('adds a short cluster id to the cluster name only when two clusters share that name', () => {
     const a = item('a', { clusterId: '9336879f-70a0-49ff-8b7d-c52428770aa1' });
     const b = item('b', { clusterId: '1c0ffee0-1111-2222-3333-444455556666' });
     const other = item('c', { clusterId: 'aaaaaaaa-0000-0000-0000-000000000000', cluster: 'east' });
@@ -82,7 +82,9 @@ describe('agentInstanceGroups', () => {
     expect(instanceClusterLabel(a.agentIdentity!, all)).toBe('main (9336879f)');
     expect(instanceClusterLabel(b.agentIdentity!, all)).toBe('main (1c0ffee0)');
     expect(instanceClusterLabel(other.agentIdentity!, all)).toBe('east');
-    expect(instanceClusterLabel(sessions.agentIdentity!, all)).toBe('main');
+    expect(instanceClusterLabel(sessions.agentIdentity!, all)).toBe('main (1c0ffee0)');
+    expect(instanceClusterLabel(sessions.agentIdentity!, [a, sessions])).toBe('main (1c0ffee0)');
+    expect(instanceClusterLabel(sessions.agentIdentity!, [sessions, other])).toBe('main');
     expect(instanceClusterLabel(a.agentIdentity!, [a, item('e', { clusterId: a.agentIdentity!.clusterId, node: 'n9' })])).toBe('main');
   });
 

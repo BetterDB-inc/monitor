@@ -40,8 +40,6 @@ export function instanceClusterLabel(identity: AgentIdentity, items: WithIdentit
     return (
       other !== undefined &&
       other.cluster === identity.cluster &&
-      other.namespace === identity.namespace &&
-      other.instance === identity.instance &&
       clusterOf(other) !== clusterOf(identity)
     );
   });
