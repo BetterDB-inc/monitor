@@ -108,7 +108,12 @@ export class FleetService {
     const withSeeds = instances.map((instance, index) => {
       const seedId = listed[index].membership?.seedId;
       const seedName = seedId ? this.connectionRegistry.getConfig(seedId)?.name : undefined;
-      return seedName ? { ...instance, clusterSeedName: seedName } : instance;
+      const agentIdentity = listed[index].agentIdentity;
+      return {
+        ...instance,
+        ...(seedName ? { clusterSeedName: seedName } : {}),
+        ...(agentIdentity ? { agentIdentity } : {}),
+      };
     });
 
     const counted = withSeeds.filter(

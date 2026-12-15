@@ -1,5 +1,7 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { AgentIdentityDto } from '../../common/dto/connections.dto';
 import type {
+  AgentIdentity,
   FleetCveSummary,
   FleetInstanceStatus,
   FleetInstanceSummary,
@@ -70,6 +72,9 @@ export class FleetInstanceSummaryDto implements FleetInstanceSummary {
     nullable: true,
   })
   cve?: FleetCveSummaryDto | null;
+
+  @ApiPropertyOptional({ description: 'Platform identity reported by a multi-target agent (OpenEverest)', type: AgentIdentityDto })
+  agentIdentity?: AgentIdentity;
 }
 
 export class FleetSummaryResponseDto implements FleetSummaryResponse {
