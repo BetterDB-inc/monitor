@@ -27,7 +27,7 @@ import {
   incidentDedupKey,
   redactRoutingKey,
 } from './webhook-incident';
-import { RATE_LIMIT_MAX_WINDOW_MS, parseRetryAfterMs } from './retry-after';
+import { RATE_LIMIT_MAX_DELAY_MS, RATE_LIMIT_MAX_WINDOW_MS, parseRetryAfterMs } from './retry-after';
 import { assertConnectableIpLiteral, BlockedAddressError, guardedLookup } from '../common/utils/outbound-url-guard';
 import { pinnedRequest } from '../common/utils/pinned-request';
 import { webhookNetworkPolicy } from './webhook-network-policy';
@@ -782,7 +782,7 @@ export class WebhookDispatcherService implements OnModuleDestroy {
     if (deliveryId === null) {
       return null;
     }
-    const status = await this.sendWebhook(webhook, deliveryId, payload);
+    const status = await this.sendWebhook(webhook, deliveryId, payload, false);
     const onDelivered = event.onDelivered;
     if (status === DeliveryStatus.SUCCESS) onDelivered?.(webhook.id);
     if (status === DeliveryStatus.RETRYING && onDelivered) {
@@ -941,18 +941,19 @@ export class WebhookDispatcherService implements OnModuleDestroy {
 
   /**
    * Send webhook HTTP request
-   * @param attempt Attempts already made, when the caller knows it (the retry
-   * processor does); saves a storage read on first attempts.
+   * @param retry Whether this is a retry of a stored delivery, when the caller
+   * knows it (first sends and the retry processor do); when omitted it is read
+   * from storage.
    * @returns The status for this attempt (SUCCESS only on 2xx).
    */
   sendWebhook(
     webhook: Webhook,
     deliveryId: string,
     payload: WebhookPayload,
-    attempt?: number,
+    retry?: boolean,
   ): Promise<DeliveryStatus> {
     return this.serializePagerDuty(webhook, payload, () =>
-      this.sendWebhookNow(webhook, deliveryId, payload, attempt),
+      this.sendWebhookNow(webhook, deliveryId, payload, retry),
     );
   }
 
@@ -960,7 +961,7 @@ export class WebhookDispatcherService implements OnModuleDestroy {
     webhook: Webhook,
     deliveryId: string,
     payload: WebhookPayload,
-    attempt?: number,
+    retry?: boolean,
   ): Promise<DeliveryStatus> {
     const startTime = Date.now();
     let status: DeliveryStatus;
@@ -973,7 +974,7 @@ export class WebhookDispatcherService implements OnModuleDestroy {
     const timeoutMs = deliveryConfig.timeoutMs;
     const maxResponseBodyBytes = deliveryConfig.maxResponseBodyBytes;
 
-    if (await this.isSupersededPagerDutyRetry(webhook, deliveryId, payload, attempt)) {
+    if (await this.isSupersededPagerDutyRetry(webhook, deliveryId, payload, retry)) {
       const dedupKey = incidentDedupKey(payload);
       this.logger.log(`PagerDuty retry for ${webhook.id} skipped: ${dedupKey} was resolved after this trigger`);
       await this.updateDelivery(deliveryId, webhook, DeliveryStatus.SUCCESS, {
@@ -1103,13 +1104,14 @@ export class WebhookDispatcherService implements OnModuleDestroy {
   /**
    * True when `payload` is a retried PagerDuty trigger whose incident a later
    * recovery event already resolved; sending it would reopen a recovered
-   * condition. First attempts are never checked. Never throws.
+   * condition. First sends are never checked; every retry is, including one
+   * that follows only 429s (those leave `attempts` at 0). Never throws.
    */
   private async isSupersededPagerDutyRetry(
     webhook: Webhook,
     deliveryId: string,
     payload: WebhookPayload,
-    attempt?: number,
+    retry?: boolean,
   ): Promise<boolean> {
     if (
       webhook.payloadFormat !== WebhookPayloadFormat.PAGERDUTY ||
@@ -1119,12 +1121,12 @@ export class WebhookDispatcherService implements OnModuleDestroy {
       return false;
     }
     try {
-      if (attempt === undefined) {
+      if (retry === undefined) {
         const delivery = await this.storageClient.getDelivery(deliveryId);
         if (!delivery) return false;
-        attempt = delivery.attempts;
+        retry = delivery.attempts > 0 || delivery.status === DeliveryStatus.RETRYING;
       }
-      if (attempt <= 0) return false;
+      if (!retry) return false;
       return await this.resolvedAfter(webhook, incidentDedupKey(payload), payload.timestamp);
     } catch (error) {
       this.logger.warn(
@@ -1216,12 +1218,21 @@ export class WebhookDispatcherService implements OnModuleDestroy {
         status === DeliveryStatus.RETRYING &&
         (rateLimited || attempts < webhook.retryPolicy.maxRetries)
       ) {
-        const policyBackoffMs = Math.min(
-          webhook.retryPolicy.initialDelayMs *
-            Math.pow(webhook.retryPolicy.backoffMultiplier, attempts - 1),
-          webhook.retryPolicy.maxDelayMs,
-        );
-        updates.nextRetryAt = Date.now() + Math.max(policyBackoffMs, details.retryAfterMs ?? 0);
+        // 429s leave `attempts` alone, so their backoff grows with the time
+        // already spent rate limited instead: each wait is as long as all the
+        // waits before it (doubling), from initialDelayMs up to
+        // RATE_LIMIT_MAX_DELAY_MS.
+        const backoffMs = rateLimited
+          ? Math.min(
+              Math.max(webhook.retryPolicy.initialDelayMs, Date.now() - (delivery.createdAt || Date.now())),
+              RATE_LIMIT_MAX_DELAY_MS,
+            )
+          : Math.min(
+              webhook.retryPolicy.initialDelayMs *
+                Math.pow(webhook.retryPolicy.backoffMultiplier, attempts - 1),
+              webhook.retryPolicy.maxDelayMs,
+            );
+        updates.nextRetryAt = Date.now() + Math.max(backoffMs, details.retryAfterMs ?? 0);
       } else if (status === DeliveryStatus.RETRYING) {
         // Max retries reached - mark as dead letter for manual investigation
         updates.status = DeliveryStatus.DEAD_LETTER;

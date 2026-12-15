@@ -78,7 +78,7 @@ describe('WebhookProcessorService', () => {
 
       await service.processRetries();
 
-      expect(dispatcherService.sendWebhook).toHaveBeenCalledWith(webhook, delivery.id, delivery.payload, delivery.attempts);
+      expect(dispatcherService.sendWebhook).toHaveBeenCalledWith(webhook, delivery.id, delivery.payload, true);
     });
 
     it('should skip disabled webhooks', async () => {
