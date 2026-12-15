@@ -566,6 +566,7 @@ export function actionRunView(
     action.endedAt ??
     (state !== 'running' && stepEnds.length > 0 ? Math.max(...stepEnds) : undefined);
   return defined({
+    actionId: action.id,
     sourceShardId: action.sourceShardId,
     sourceAddr: source?.nodeAddr ?? '',
     startedBy: named
