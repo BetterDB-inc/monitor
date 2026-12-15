@@ -134,6 +134,20 @@ describe('Fleet OpenEverest instance groups', () => {
     ]);
   });
 
+  it('tells two clusters both named main apart by a short cluster id', () => {
+    renderFleet([
+      node('orders', 'valkey-orders-0-0-0', 'primary', { clusterId: '9336879f-70a0-49ff-8b7d-c52428770aa1' }),
+      {
+        ...node('orders', 'valkey-orders-0-0-0', 'primary', { clusterId: '1c0ffee0-1111-2222-3333-444455556666' }),
+        connectionId: 'other-main',
+      },
+    ]);
+    const labels = screen
+      .getAllByRole('rowgroup', { name: 'databases/orders' })
+      .map((g) => within(g).queryByText(/^main \(/)?.textContent);
+    expect(labels).toEqual(['main (9336879f)', 'main (1c0ffee0)']);
+  });
+
   it('does not name the cluster when every instance is in one', () => {
     renderFleet(orders);
     expect(within(group('databases/orders')).queryByText('main')).toBeNull();

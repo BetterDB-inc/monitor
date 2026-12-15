@@ -705,6 +705,20 @@ describe('ConnectionSwitcher OpenEverest instance grouping', () => {
     expect(within(groups[1]).getByText('east')).toBeInTheDocument();
   });
 
+  it('tells two clusters both named main apart by a short cluster id', () => {
+    open(
+      [
+        node('orders', 0, 0, 'primary', { clusterId: '9336879f-70a0-49ff-8b7d-c52428770aa1', node: 'x1' }),
+        { ...node('orders', 0, 0, 'primary', { clusterId: '1c0ffee0-1111-2222-3333-444455556666', node: 'x2' }), id: 'other-main' },
+      ],
+      plain,
+    );
+    const groups = screen.getAllByRole('group', { name: 'databases/orders' });
+    expect(groups).toHaveLength(2);
+    expect(within(groups[0]).getByText('main (9336879f)')).toBeInTheDocument();
+    expect(within(groups[1]).getByText('main (1c0ffee0)')).toBeInTheDocument();
+  });
+
   it('finds a node of a collapsed group by its full name and selects it with Enter', () => {
     open([plain, ...orders], plain);
     fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'databases/orders/valkey-orders-1-1' } });

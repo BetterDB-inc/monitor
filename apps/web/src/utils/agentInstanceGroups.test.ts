@@ -1,7 +1,9 @@
 import { describe, it, expect } from 'vitest';
 import type { AgentIdentity } from '@betterdb/shared';
 import {
+  compareNodeNames,
   groupByInstance,
+  instanceClusterLabel,
   instanceGroupKey,
   instanceGroupLabel,
   instanceNodeName,
@@ -69,6 +71,30 @@ describe('agentInstanceGroups', () => {
     ]);
     const orders = entries[1];
     expect(orders.kind === 'instance' && orders.identity.instance).toBe('orders');
+  });
+
+  it('adds a short cluster id to the cluster name only when two clusters of that name hold the instance', () => {
+    const a = item('a', { clusterId: '9336879f-70a0-49ff-8b7d-c52428770aa1' });
+    const b = item('b', { clusterId: '1c0ffee0-1111-2222-3333-444455556666' });
+    const other = item('c', { clusterId: 'aaaaaaaa-0000-0000-0000-000000000000', cluster: 'east' });
+    const sessions = item('d', { clusterId: '1c0ffee0-1111-2222-3333-444455556666', instance: 'sessions' });
+    const all = [a, b, other, sessions];
+    expect(instanceClusterLabel(a.agentIdentity!, all)).toBe('main (9336879f)');
+    expect(instanceClusterLabel(b.agentIdentity!, all)).toBe('main (1c0ffee0)');
+    expect(instanceClusterLabel(other.agentIdentity!, all)).toBe('east');
+    expect(instanceClusterLabel(sessions.agentIdentity!, all)).toBe('main');
+    expect(instanceClusterLabel(a.agentIdentity!, [a, item('e', { clusterId: a.agentIdentity!.clusterId, node: 'n9' })])).toBe('main');
+  });
+
+  it('orders members by a given comparison, falling back to pod name order', () => {
+    const items = [
+      { ...item('o-2', { node: 'e', nodeName: 'valkey-orders-2-0-0' }), mem: 5 },
+      { ...item('o-0', { node: 'a', nodeName: 'valkey-orders-0-0-0' }), mem: 1 },
+      { ...item('o-1', { node: 'b', nodeName: 'valkey-orders-1-0-0' }), mem: 5 },
+      { ...item('o-10', { node: 'd', nodeName: 'valkey-orders-10-0-0' }), mem: 9 },
+    ];
+    const [group] = groupByInstance(items, (x, y) => y.mem - x.mem || compareNodeNames(x, y));
+    expect(group.kind === 'instance' && group.members.map((m) => m.id)).toEqual(['o-10', 'o-1', 'o-2', 'o-0']);
   });
 
   it('never merges same-named instances from different namespaces or clusters', () => {

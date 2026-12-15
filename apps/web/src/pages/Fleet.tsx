@@ -14,6 +14,7 @@ import {
   groupByInstance,
   instanceGroupLabel,
   instanceNodeName,
+  instanceClusterLabel,
   spansClusters,
   type InstanceEntry,
 } from '../utils/agentInstanceGroups';
@@ -383,7 +384,7 @@ export function Fleet() {
                       )}
                       <span className="font-medium">{instanceGroupLabel(section.identity)}</span>
                       {showCluster ? (
-                        <span className="text-xs text-muted-foreground">{section.identity.cluster}</span>
+                        <span className="text-xs text-muted-foreground">{instanceClusterLabel(section.identity, data?.instances ?? [])}</span>
                       ) : null}
                       {section.members.some((member) => member.status !== 'up') ? (
                         <span className="text-xs text-destructive">

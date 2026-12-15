@@ -127,6 +127,22 @@ describe('ConnectionSelector - Manage Connections groups OpenEverest nodes', () 
     expect(within(dialog).getByText('Prod')).toBeInTheDocument();
   });
 
+  it('tells two clusters both named main apart by a short cluster id', () => {
+    const first = node('valkey-orders-0-0-0', 'primary');
+    const second = node('valkey-orders-0-0-0', 'primary');
+    connectionState.connections = [
+      { ...first, agentIdentity: { ...first.agentIdentity, clusterId: '9336879f-70a0-49ff-8b7d-c52428770aa1' } },
+      { ...second, id: 'other-main', agentIdentity: { ...second.agentIdentity, clusterId: '1c0ffee0-1111-2222-3333-444455556666' } },
+    ];
+    render(<ConnectionSelector />);
+    fireEvent.click(screen.getByText('⚙', { selector: 'button' }));
+
+    const groups = within(screen.getByRole('dialog')).getAllByRole('group', { name: 'databases/orders' });
+    expect(groups).toHaveLength(2);
+    expect(within(groups[0]).getByText('main (9336879f)')).toBeInTheDocument();
+    expect(within(groups[1]).getByText('main (1c0ffee0)')).toBeInTheDocument();
+  });
+
   it('renders connections without an identity without any group', () => {
     connectionState.connections = [plain];
     render(<ConnectionSelector />);

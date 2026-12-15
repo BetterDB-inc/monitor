@@ -28,7 +28,13 @@ import {
   showsAutoRegisterToggle,
 } from './connection-selector/autoRegisterCopy';
 import { isRetiredMember, isUnavailableMember, orderWithMembers, retiredLabel } from '../utils/connectionType';
-import { groupByInstance, instanceGroupLabel, instanceNodeName, spansClusters } from '../utils/agentInstanceGroups';
+import {
+  groupByInstance,
+  instanceClusterLabel,
+  instanceGroupLabel,
+  instanceNodeName,
+  spansClusters,
+} from '../utils/agentInstanceGroups';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from './ui/dialog';
 
 interface SshFormData {
@@ -1373,7 +1379,7 @@ export function ConnectionSelector({ isCloudMode }: { isCloudMode?: boolean }) {
                     {instanceGroupLabel(entry.identity)}
                     {spansClusters(connections) ? (
                       <span className="ms-1 text-xs font-normal text-muted-foreground">
-                        {entry.identity.cluster}
+                        {instanceClusterLabel(entry.identity, connections)}
                       </span>
                     ) : null}
                   </div>

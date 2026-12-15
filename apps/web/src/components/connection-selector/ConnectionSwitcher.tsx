@@ -14,6 +14,7 @@ import {
   instanceGroupKey,
   instanceGroupLabel,
   instanceNodeName,
+  instanceClusterLabel,
   spansClusters,
 } from '../../utils/agentInstanceGroups';
 
@@ -480,7 +481,7 @@ export function ConnectionSwitcher({
                       </span>
                       {showCluster ? (
                         <span className="ms-1 shrink-0 text-xs text-muted-foreground">
-                          {section.identity.cluster}
+                          {instanceClusterLabel(section.identity, connections)}
                         </span>
                       ) : null}
                     </div>

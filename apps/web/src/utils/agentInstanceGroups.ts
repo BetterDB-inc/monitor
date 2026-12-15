@@ -34,13 +34,30 @@ export function spansClusters(items: WithIdentity[]): boolean {
   return clusters.size > 1;
 }
 
-function byNodeName<T extends WithIdentity>(a: T, b: T): number {
+export function instanceClusterLabel(identity: AgentIdentity, items: WithIdentity[]): string {
+  const collides = items.some((item) => {
+    const other = item.agentIdentity;
+    return (
+      other !== undefined &&
+      other.cluster === identity.cluster &&
+      other.namespace === identity.namespace &&
+      other.instance === identity.instance &&
+      clusterOf(other) !== clusterOf(identity)
+    );
+  });
+  return collides && identity.clusterId ? `${identity.cluster} (${identity.clusterId.slice(0, 8)})` : identity.cluster;
+}
+
+export function compareNodeNames(a: WithIdentity, b: WithIdentity): number {
   return instanceNodeName(a.agentIdentity!).localeCompare(instanceNodeName(b.agentIdentity!), undefined, {
     numeric: true,
   });
 }
 
-export function groupByInstance<T extends WithIdentity>(items: T[]): InstanceEntry<T>[] {
+export function groupByInstance<T extends WithIdentity>(
+  items: T[],
+  compareMembers: (a: T, b: T) => number = compareNodeNames,
+): InstanceEntry<T>[] {
   const entries: InstanceEntry<T>[] = [];
   const groups = new Map<string, Extract<InstanceEntry<T>, { kind: 'instance' }>>();
   for (const item of items) {
@@ -60,7 +77,7 @@ export function groupByInstance<T extends WithIdentity>(items: T[]): InstanceEnt
     entries.push(created);
   }
   for (const group of groups.values()) {
-    group.members.sort(byNodeName);
+    group.members.sort(compareMembers);
   }
   return entries;
 }
