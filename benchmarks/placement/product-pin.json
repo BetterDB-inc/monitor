@@ -1,5 +1,5 @@
 {
-  "commit": "3e3d9ed6",
+  "commit": "b5f3b17c",
   "files": {
     "apps/api/src/cluster/shard-load.ts": "d984d27ee33c32feec820cc29e11092fa65abc3bdb21407582fd5bd54b96d2e6",
     "apps/api/src/common/utils/cloud-mode.ts": "967e14987609251d0202c74027df487178604f3c22d1c696fb536f5912304a04",
@@ -10,7 +10,7 @@
     "proprietary/anomaly-detection/hot-shard-detector.ts": "5c91cb8368740c9fbd983f3ebb0cedf3e571aa2dfe12076de01aa547f64d2900",
     "proprietary/anomaly-detection/hot-shard-keys.ts": "165eefe9930b1a83b1e2ce4babf242010625620495c6d2784d771a3eee24c394",
     "proprietary/anomaly-detection/rebalance-planner.ts": "2ada48173201146c8ff2545b7fa16abf9648d01d6d8dc156e4dbf2cf3a716ff1",
-    "proprietary/anomaly-detection/slot-rebalance-run.ts": "6e77598a1453d4425206b0d52eb1b64103c4c6dc8412dc36d769952b960cb767",
+    "proprietary/anomaly-detection/slot-rebalance-run.ts": "6d320233e8263a6de23e116e3ed46ebe7eed78eb599e2c866f40a78ea6509c5b",
     "proprietary/placement/placement-actor.ts": "a5f99608223b3e873fb7297ffdc3463491220153091b021448677dbc5a799dc3",
     "proprietary/placement/placement-balance.ts": "b9ac473f744ff33e7661179c1a66f045f77c6f652662d7ed1a31f0e3d2237239",
     "proprietary/placement/placement-facts.ts": "cd78cf41d862980eb925a8674e753d15e1d073d724dd13564aecb31a0448c110",
@@ -21,7 +21,7 @@
     "proprietary/placement/placement-proposer.ts": "3e579968fd9ee839d25c85c04ae0ed0f67371e009fb032528a08854ad5573bd9",
     "proprietary/placement/placement-redirects.ts": "ff3bf65e16ec7d2669545088a1a07694e916d59e6d12fb1b914b3ae9c8bb42cc",
     "proprietary/placement/placement-rollback.ts": "c8702ad3cb238c410dba8d18bc59a3e8d95bf5bae449c71713888fc1005721c0",
-    "proprietary/placement/placement-runner.ts": "6c68329161418c335428b5aa0a7b15572d106da52dd4a20a6a0557d39a3a715d",
+    "proprietary/placement/placement-runner.ts": "e16d818cc38c2a6483fc6f9b2b92de60a09e33597193ffe61760ce1c6ff4ec29",
     "proprietary/placement/placement-steps.ts": "c732d74628faa0a0708beb0223822ee312523b797d320d43a50503f2261b4875",
     "proprietary/placement/placement-support.ts": "af40b1e68a1a251bfd227b2badfeba1f84d26db932a76d0cae57a546a1bb24c8",
     "proprietary/placement/placement-trigger.ts": "626f3cb3ae3caffc7a575a4b954f050b60bc3f88fffa8c3cc2d7f9f36aa3a584",
