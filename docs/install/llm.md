@@ -6,7 +6,7 @@ nav_order: 4
 
 # Using BetterDB from an LLM (MCP)
 
-BetterDB ships an MCP server — 60 tools that let Claude Code, Cursor, or any MCP
+BetterDB ships an MCP server — 87 tools that let Claude Code, Cursor, or any MCP
 client query your database's health, slow queries, memory, and analytics in
 plain language.
 
@@ -14,7 +14,7 @@ plain language.
 
 ```bash
 claude mcp add betterdb -- \
-  npx -y @betterdb/mcp@1.6.0 \
+  npx -y @betterdb/mcp@1.7.0 \
   --autostart --persist
 ```
 
@@ -24,7 +24,7 @@ ask Claude about your database health, slow queries, or memory usage.
 ## Any MCP client (stdio)
 
 ```bash
-npx -y @betterdb/mcp@1.6.0
+npx -y @betterdb/mcp@1.7.0
 ```
 
 Create a token under **Settings → MCP Tokens** in the dashboard and pass it as

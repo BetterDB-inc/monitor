@@ -49,6 +49,13 @@ export async function runRetentionSweep(
     { name: 'latency_histograms', fn: () => storage.pruneOldLatencyHistograms(cutoff) },
     { name: 'memory_snapshots', fn: () => storage.pruneOldMemorySnapshots(cutoff) },
     { name: 'scaling_readiness_scores', fn: () => storage.pruneOldScalingReadinessScores(cutoff) },
+    // The scaling recommendation collector also keeps its own 35-day window; this
+    // applies a shorter tier window, and reclaims removed clusters.
+    {
+      name: 'cluster_node_load_samples',
+      fn: () => storage.pruneOldClusterNodeLoadSamples(cutoff),
+    },
+    { name: 'scale_recommendations', fn: () => storage.pruneOldScaleRecommendations(cutoff) },
     { name: 'kv_cache_footprint_snapshots', fn: () => storage.pruneOldKvCacheFootprintSnapshots(cutoff) },
     { name: 'kv_cache_engine_samples', fn: () => storage.pruneOldKvCacheEngineSamples(sampleCutoff) },
     { name: 'capture_chunks', fn: () => storage.pruneOldCaptureChunks(cutoff) },

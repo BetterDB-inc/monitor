@@ -36,7 +36,14 @@ interface DetectorPanelProps {
   onOpenChange: (open: boolean) => void;
 }
 
-type TextField = 'warningZScore' | 'criticalZScore' | 'consecutiveRequired' | 'cooldownSeconds';
+type TextField =
+  | 'warningZScore'
+  | 'criticalZScore'
+  | 'consecutiveRequired'
+  | 'cooldownSeconds'
+  | 'minAbsoluteChange'
+  | 'minRelativeChangePercent'
+  | 'minStdDev';
 type AbsoluteKey = 'warningAbsolute' | 'criticalAbsolute';
 
 function expectedResolved(
@@ -51,12 +58,26 @@ function expectedResolved(
   return next;
 }
 
-function FieldHints({ differsFrom, range, error }: { differsFrom?: string; range: string; error?: string }) {
+function FieldHints({
+  differsFrom,
+  range,
+  error,
+  errorId,
+}: {
+  differsFrom?: string;
+  range: string;
+  error?: string;
+  errorId: string;
+}) {
   return (
     <div className="mt-1 flex flex-col text-xs">
       {differsFrom !== undefined && <span className="text-muted-foreground">default {differsFrom}</span>}
       <span className="text-muted-foreground">{range}</span>
-      {error && <span className="text-destructive">{error}</span>}
+      {error && (
+        <span id={errorId} className="text-destructive">
+          {error}
+        </span>
+      )}
     </div>
   );
 }
@@ -126,12 +147,18 @@ export function DetectorPanel({
     if (key === 'cooldownSeconds') {
       return defaults.cooldownMs === undefined ? '' : String(defaults.cooldownMs / 1000);
     }
+    if (key === 'minRelativeChangePercent') {
+      return defaults.minRelativeChange === undefined
+        ? ''
+        : String(Number((defaults.minRelativeChange * 100).toPrecision(12)));
+    }
     const value = defaults[key];
     return value === undefined ? '' : String(value);
   };
 
   const textField = (key: TextField, label: string, range: string, step: string) => {
     const id = `${idPrefix}-${key}`;
+    const errorId = `${id}-error`;
     return (
       <div>
         <label htmlFor={id} className="text-sm font-medium">
@@ -144,6 +171,7 @@ export function DetectorPanel({
           value={form[key]}
           placeholder={defaultText(key)}
           aria-invalid={errors[key] ? true : undefined}
+          aria-describedby={errors[key] ? errorId : undefined}
           onChange={(e) => setText(key, e.target.value)}
           className="mt-1"
         />
@@ -151,6 +179,7 @@ export function DetectorPanel({
           differsFrom={form[key].trim() !== '' && form[key] !== defaultText(key) ? defaultText(key) : undefined}
           range={range}
           error={errors[key]}
+          errorId={errorId}
         />
       </div>
     );
@@ -158,6 +187,7 @@ export function DetectorPanel({
 
   const absoluteField = (key: AbsoluteKey, label: string) => {
     const id = `${idPrefix}-${key}`;
+    const errorId = `${id}-error`;
     const field = form[key];
     const defaultValue = defaults[key];
     const defaultLabel = defaultValue === undefined ? 'off' : String(defaultValue);
@@ -185,10 +215,16 @@ export function DetectorPanel({
           disabled={!field.enabled}
           placeholder={field.enabled ? (defaultValue === undefined ? '' : String(defaultValue)) : 'off'}
           aria-invalid={errors[key] ? true : undefined}
+          aria-describedby={errors[key] ? errorId : undefined}
           onChange={(e) => setAbsolute(key, { value: e.target.value })}
           className="mt-1"
         />
-        <FieldHints differsFrom={differs ? defaultLabel : undefined} range="> 0" error={errors[key]} />
+        <FieldHints
+          differsFrom={differs ? defaultLabel : undefined}
+          range="> 0"
+          error={errors[key]}
+          errorId={errorId}
+        />
       </div>
     );
   };
@@ -241,6 +277,20 @@ export function DetectorPanel({
           {absoluteField('criticalAbsolute', 'Critical above')}
           {textField('consecutiveRequired', 'Consecutive breaches', '1–20', '1')}
           {textField('cooldownSeconds', 'Cooldown (seconds)', '1–3600', '1')}
+        </div>
+        <div className="space-y-2">
+          <h4 className="text-sm font-medium">Noise floors</h4>
+          <p className="text-xs text-muted-foreground">
+            A z-score finding is raised only when the change from the baseline is at least the minimum
+            change and the minimum relative change. The z-score is measured against the standard
+            deviation or the minimum standard deviation, whichever is larger. Absolute thresholds are
+            not affected. 0 turns a floor off.
+          </p>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+            {textField('minAbsoluteChange', 'Minimum change', `≥ 0, ${METRIC_UNITS[metric]}`, 'any')}
+            {textField('minRelativeChangePercent', 'Minimum relative change (%)', '0–1000, of the baseline', 'any')}
+            {textField('minStdDev', 'Minimum standard deviation', `≥ 0, ${METRIC_UNITS[metric]}`, 'any')}
+          </div>
         </div>
         {error && <p className="text-sm text-destructive">{error}</p>}
         <div className="flex gap-2">

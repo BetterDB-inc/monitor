@@ -32,6 +32,7 @@ export interface PreflightAcl {
 export interface PreflightProvider {
   provider:
     | 'aws-elasticache'
+    | 'aws-memorydb'
     | 'gcp-memorystore'
     | 'redis-cloud'
     | 'upstash'

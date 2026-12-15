@@ -113,6 +113,43 @@ export class DetectorConfigDto {
   @Min(1000)
   @Max(3600000)
   cooldownMs?: number;
+
+  @ApiPropertyOptional({
+    minimum: 0,
+    description:
+      'A z-score finding needs |value - mean| at least this large, in the metric unit. ' +
+      '0 turns the floor off. Absolute thresholds are not affected.',
+    example: 0.1,
+  })
+  @IsOptionalNotNull()
+  @IsNumber()
+  @Min(0)
+  minAbsoluteChange?: number;
+
+  @ApiPropertyOptional({
+    minimum: 0,
+    maximum: 10,
+    description:
+      'A z-score finding needs |value - mean| / |mean| at least this large, as a fraction ' +
+      '(0.05 = 5%). Skipped when the mean is 0. 0 turns the floor off.',
+    example: 0.05,
+  })
+  @IsOptionalNotNull()
+  @IsNumber()
+  @Min(0)
+  @Max(10)
+  minRelativeChange?: number;
+
+  @ApiPropertyOptional({
+    minimum: 0,
+    description:
+      'The z-score divides by max(stddev, minStdDev), in the metric unit. 0 turns the floor off.',
+    example: 0.02,
+  })
+  @IsOptionalNotNull()
+  @IsNumber()
+  @Min(0)
+  minStdDev?: number;
 }
 
 export class UpdateAnomalyDetectorsDto {
@@ -199,4 +236,11 @@ export class UpdateAnomalyDetectorsDto {
   @ValidateNested()
   @Type(() => DetectorConfigDto)
   error_replies?: DetectorConfigDto;
+
+  @ApiPropertyOptional({ type: DetectorConfigDto })
+  @IsOptionalNotNull()
+  @IsObject()
+  @ValidateNested()
+  @Type(() => DetectorConfigDto)
+  cpu_utilization?: DetectorConfigDto;
 }

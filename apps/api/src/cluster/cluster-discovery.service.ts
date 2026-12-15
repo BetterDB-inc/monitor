@@ -7,7 +7,9 @@ import { ClusterNode } from '../common/types/metrics.types';
 import { MetricsParser } from '../database/parsers/metrics.parser';
 import { tlsIdentityOptions } from '../database/adapters/tls-servername';
 import { parseNodeAddress } from '../topology/membership-diff';
+import { collectionAmong, type NodeCollection } from './node-collection';
 import { readClusterShards, withConfiguredZones, withShardMetadata } from './shard-metadata';
+import { withTimeout } from '../common/utils/with-timeout';
 
 export interface DiscoveredNode {
   id: string;
@@ -21,6 +23,28 @@ export interface DiscoveredNode {
   hostname?: string;
   availabilityZone?: string;
   shardId?: string;
+}
+
+type NodeToDial = Pick<DiscoveredNode, 'id' | 'address' | 'hostname'>;
+
+type PingAddress = { node: DiscoveredNode; host: string; port: number; key: string };
+
+const PING_UNREACHABLE_CODES = new Set([
+  'ECONNREFUSED',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+]);
+
+interface PingClient {
+  client: Valkey;
+  ready: Promise<boolean>;
+  unreachable: boolean;
+  address: string;
+  ownerId: string | undefined;
+  inFlight: Promise<unknown> | null;
+  inFlightSince: number;
 }
 
 export interface NodeConnection {
@@ -60,6 +84,67 @@ interface DiscoveryCache {
   lastDiscoveryTime: number;
 }
 
+const DEFAULT_NODE_COMMAND_TIMEOUT_MS = 5000;
+const MIN_NODE_COMMAND_TIMEOUT_MS = 100;
+const MAX_NODE_COMMAND_TIMEOUT_MS = 2_147_483_647;
+
+function nodeCommandTimeoutMs(): number {
+  const configured = Number(process.env.CLUSTER_NODE_COMMAND_TIMEOUT_MS);
+  return Number.isInteger(configured) &&
+    configured >= MIN_NODE_COMMAND_TIMEOUT_MS &&
+    configured <= MAX_NODE_COMMAND_TIMEOUT_MS
+    ? configured
+    : DEFAULT_NODE_COMMAND_TIMEOUT_MS;
+}
+
+const UNRESPONSIVE_NODE_COOL_OFF_MS = 30_000;
+const MAX_UNRESPONSIVE_NODES = 512;
+const COMMAND_TIMED_OUT = 'Command timed out';
+const CONNECTION_TIMED_OUT = 'Connection timeout';
+const CLOSING_COMMAND = 'quit';
+const ERROR_REPLY = 'ReplyError';
+
+function isConnectTimeout(error: unknown): boolean {
+  return error instanceof Error && (error.message === CONNECTION_TIMED_OUT || error.message.includes('ETIMEDOUT'));
+}
+
+type NodeCommandOutcome = 'answered' | 'timedOut';
+
+interface OpeningNodeClient {
+  ownerId: string | undefined;
+  released: boolean;
+}
+
+function assertNotReleased(opening: OpeningNodeClient, address: string): void {
+  if (opening.released) {
+    throw new Error(`Connection to ${address} was released while it was opening`);
+  }
+}
+
+class NodeClient extends Valkey {
+  private readonly report: (outcome: NodeCommandOutcome) => void;
+
+  constructor(options: ValkeyOptions, report: (outcome: NodeCommandOutcome) => void) {
+    super(options);
+    this.report = report;
+  }
+
+  sendCommand(...args: Parameters<Valkey['sendCommand']>): ReturnType<Valkey['sendCommand']> {
+    const [command] = args;
+    if (command.name !== CLOSING_COMMAND) {
+      command.promise.then(
+        () => this.report('answered'),
+        (error: unknown) => {
+          if (!(error instanceof Error)) return;
+          if (error.message === COMMAND_TIMED_OUT) this.report('timedOut');
+          else if (error.name === ERROR_REPLY) this.report('answered');
+        },
+      );
+    }
+    return super.sendCommand(...args);
+  }
+}
+
 @Injectable()
 export class ClusterDiscoveryService implements OnModuleDestroy {
   private readonly logger = new Logger(ClusterDiscoveryService.name);
@@ -68,6 +153,8 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
   private discoveryCacheByConnection: Map<string, DiscoveryCache> = new Map();
   private discoveryInFlight: Map<string, Promise<DiscoveredNode[]>> = new Map();
   private ownNodeClients: Map<string, OwnNodeClient> = new Map();
+  private pingClients: Map<string, PingClient> = new Map();
+  private pingKept: ReadonlySet<string> | null = null;
   private loggedConnectionErrors: Set<string> = new Set();
   private loggedGetConnectionErrors: Set<string> = new Set();
   private readonly MAX_LOGGED_ERRORS = 1000; // Prevent unbounded growth
@@ -76,6 +163,20 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
   private readonly HEALTH_CHECK_INTERVAL = 30000; // 30 seconds
   private readonly MAX_CONNECTIONS = 512; // Maximum number of concurrent connections
   private readonly OWN_NODE_IDLE_MS = 5 * 60_000;
+  private readonly POOL_LIMIT_WARN_INTERVAL_MS = 60_000;
+  private readonly PING_CONNECT_TIMEOUT_MS = 5_000;
+  private readonly PING_REDISCOVERY_TIMEOUT_MS = 300;
+  private readonly DISCOVERY_FAILURE_LOG_INTERVAL_MS = 60_000;
+  private discoveryFailureLoggedAt: Map<string, number> = new Map();
+  private readonly PING_RECHECK_BACKOFF_MS = 1_000;
+  private readonly PING_RECHECK_BACKOFF_MAX_MS = 60_000;
+  private pingRecheckBackoff: Map<string, { until: number; delayMs: number }> = new Map();
+  private pingStaleBackoff: Map<string, { until: number; delayMs: number }> = new Map();
+  private pendingNodeClients = 0;
+  private openingNodeClients = new Set<OpeningNodeClient>();
+  private poolLimitWarnedAt = 0;
+  private poolLimitClosedSinceWarning = 0;
+  private unresponsiveUntil: Map<string, number> = new Map();
 
   constructor(
     private readonly connectionRegistry: ConnectionRegistry,
@@ -102,6 +203,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
       try {
         const client = this.connectionRegistry.get(ownerId);
         const [clusterNodes, shards] = await Promise.all([client.getClusterNodes(), readClusterShards(client)]);
+        this.discoveryFailureLoggedAt.delete(cacheKey);
         const nodes = withConfiguredZones(
           withShardMetadata(clusterNodes, shards),
           this.connectionRegistry.getNodeAvailabilityZones(ownerId),
@@ -109,9 +211,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
         if (this.discoveryInFlight.get(cacheKey) !== discovery) return this.toDiscoveredNodes(nodes);
         return this.remember(cacheKey, nodes);
       } catch (error) {
-        this.logger.error(
-          `Failed to discover cluster nodes: ${error instanceof Error ? error.message : error}`,
-        );
+        this.logDiscoveryFailure(cacheKey, error);
         throw error;
       } finally {
         if (this.discoveryInFlight.get(cacheKey) === discovery) this.discoveryInFlight.delete(cacheKey);
@@ -119,6 +219,12 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     });
     this.discoveryInFlight.set(cacheKey, discovery);
     return discovery;
+  }
+
+  async discoverNodesWithCollection(connectionId?: string): Promise<Array<DiscoveredNode & NodeCollection>> {
+    const viewerId = connectionId || this.connectionRegistry.getDefaultId();
+    const nodes = await this.discoverNodes(viewerId ?? undefined);
+    return nodes.map((node) => ({ ...node, ...collectionAmong(node, viewerId, this.connectionRegistry) }));
   }
 
   /**
@@ -154,15 +260,18 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
   }
 
   async onNodeClientOnce<T>(
-    node: DiscoveredNode,
+    node: NodeToDial,
     connectionId: string | undefined,
     timeoutMs: number,
     run: (client: Valkey) => Promise<T>,
+    signal?: AbortSignal,
   ): Promise<T> {
     const ownerId = connectionId || this.connectionRegistry.getDefaultId() || undefined;
     this.assertDialsDataNodes(ownerId, node.id);
     const parsed = parseNodeAddress(node.address);
     if (!parsed) throw new Error(`Invalid node address: ${node.address}`);
+    const givenUp = () => new Error('The read was given up before the node answered');
+    if (signal?.aborted) throw givenUp();
     const client = new Valkey({
       ...this.nodeClientOptions(ownerId, node, parsed.host, parsed.port),
       ...this.oneShotOptions(timeoutMs),
@@ -171,12 +280,25 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     client.on('error', (err: Error) => {
       refused ??= err;
     });
-    try {
-      await client.connect().catch((err: unknown) => {
+    let onAbort: () => void = () => undefined;
+    const aborted = new Promise<never>((_, reject) => {
+      onAbort = () => reject(givenUp());
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+    const work = client
+      .connect()
+      .catch((err: unknown) => {
         throw refused ?? err;
+      })
+      .then(() => {
+        if (signal?.aborted) throw givenUp();
+        return run(client);
       });
-      return await run(client);
+    work.catch(() => undefined);
+    try {
+      return await Promise.race([work, aborted]);
     } finally {
+      signal?.removeEventListener('abort', onAbort);
       client.disconnect();
     }
   }
@@ -188,7 +310,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
 
   private nodeClientOptions(
     ownerId: string | undefined,
-    node: DiscoveredNode,
+    node: NodeToDial,
     host: string,
     port: number,
     credentials?: { username: string; password: string },
@@ -300,9 +422,19 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     own.client.disconnect();
   }
 
+  private logDiscoveryFailure(cacheKey: string, error: unknown): void {
+    const now = Date.now();
+    const loggedAt = this.discoveryFailureLoggedAt.get(cacheKey);
+    if (loggedAt !== undefined && now - loggedAt < this.DISCOVERY_FAILURE_LOG_INTERVAL_MS) return;
+    this.discoveryFailureLoggedAt.set(cacheKey, now);
+    this.logger.error(
+      `Failed to discover cluster nodes: ${error instanceof Error ? error.message : error}`,
+    );
+  }
+
   forgetTopology(connectionId?: string): void {
     const cacheKey = connectionId || this.connectionRegistry.getDefaultId() || 'default';
-    this.discoveryCacheByConnection.delete(cacheKey);
+    this.markTopologyStale(cacheKey);
     this.discoveryInFlight.delete(cacheKey);
   }
 
@@ -387,22 +519,24 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
       this.discoveredNodes.delete(key);
       existing.client.disconnect();
     }
-    const reused = await this.reuseNodeClient(key);
-    if (reused) return reused;
 
     // Cluster node addresses include bus port: "host:port@busport", and an
     // IPv6 host has colons of its own, so the port is after the last one.
     const parsed = parseNodeAddress(node.address);
-    if (!parsed) {
-      throw new Error(`Invalid node address: ${node.address}`);
-    }
-    const { host, port } = parsed;
-
-    const primaryClient = this.connectionRegistry.get(ownerId).getClient();
-    return this.openNodeClient(key, node, host, port, ownerId, {
-      username: primaryClient.options.username || '',
-      password: primaryClient.options.password || '',
-    });
+    const open = (): Promise<Valkey> => {
+      if (!parsed) {
+        throw new Error(`Invalid node address: ${node.address}`);
+      }
+      const primaryClient = this.connectionRegistry.get(ownerId).getClient();
+      return this.openNodeClient(key, node, parsed.host, parsed.port, ownerId, {
+        username: primaryClient.options.username || '',
+        password: primaryClient.options.password || '',
+      });
+    };
+    if (parsed) this.assertNodeAnswers(parsed.host, parsed.port, key, open);
+    const reused = await this.reuseNodeClient(key);
+    if (reused) return reused;
+    return open();
   }
 
   /**
@@ -423,8 +557,6 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
       throw new Error(`Connection ${connectionId} has no data-node credentials for ${host}:${port}`);
     }
     const key = `addr:${connectionId}:${host}:${port}`;
-    const reused = await this.reuseNodeClient(key);
-    if (reused) return reused;
     const node: DiscoveredNode = {
       id: key,
       address: `${host}:${port}`,
@@ -434,10 +566,15 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
       state: 'healthy',
       flags: [],
     };
-    return this.openNodeClient(key, node, host, port, connectionId, {
-      username: credentials.username ?? '',
-      password: credentials.password ?? '',
-    });
+    const open = (): Promise<Valkey> =>
+      this.openNodeClient(key, node, host, port, connectionId, {
+        username: credentials.username ?? '',
+        password: credentials.password ?? '',
+      });
+    this.assertNodeAnswers(host, port, key, open);
+    const reused = await this.reuseNodeClient(key);
+    if (reused) return reused;
+    return open();
   }
 
   async getReplicaConnection(host: string, port: number, connectionId: string, hostname?: string): Promise<Valkey> {
@@ -447,9 +584,6 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
       throw new Error(`Connection ${connectionId} cannot dial its replica ${host}:${port} directly`);
     }
     const key = `replica:${connectionId}:${host}:${port}`;
-    const reused = await this.reuseNodeClient(key);
-    if (reused) return reused;
-    const { username, password } = this.connectionRegistry.get(connectionId).getClient().options;
     const node: DiscoveredNode = {
       id: key,
       address: `${host}:${port}`,
@@ -460,10 +594,62 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
       flags: [],
       hostname,
     };
-    return this.openNodeClient(key, node, host, port, connectionId, {
-      username: username || '',
-      password: password || '',
-    });
+    const open = (): Promise<Valkey> => {
+      const { username, password } = this.connectionRegistry.get(connectionId).getClient().options;
+      return this.openNodeClient(key, node, host, port, connectionId, {
+        username: username || '',
+        password: password || '',
+      });
+    };
+    this.assertNodeAnswers(host, port, key, open);
+    const reused = await this.reuseNodeClient(key);
+    if (reused) return reused;
+    return open();
+  }
+
+  private assertNodeAnswers(host: string, port: number, key: string, open: () => Promise<Valkey>): void {
+    const address = `${host}:${port}`;
+    let until = this.unresponsiveUntil.get(address);
+    if (until === undefined) return;
+    const now = Date.now();
+    if (now >= until) {
+      const retryAt = now + UNRESPONSIVE_NODE_COOL_OFF_MS;
+      until = retryAt;
+      this.unresponsiveUntil.set(address, retryAt);
+      void this.askNodeAgain(key, open).catch(() => {
+        if (this.unresponsiveUntil.get(address) === retryAt) this.unresponsiveUntil.delete(address);
+      });
+    }
+    throw new Error(`Node ${address} is not answering; next try in ${Math.ceil((until - now) / 1000)}s`);
+  }
+
+  private async askNodeAgain(key: string, open: () => Promise<Valkey>): Promise<void> {
+    const held = this.discoveredNodes.get(key)?.client;
+    if (held?.status === 'ready') {
+      await held.ping();
+    } else {
+      await open();
+    }
+  }
+
+  private markNodeUnresponsive(address: string, client?: Valkey): void {
+    if (!this.unresponsiveUntil.has(address)) {
+      this.logger.warn(
+        `Node ${address} is not answering; skipping it and trying again every ${UNRESPONSIVE_NODE_COOL_OFF_MS / 1000}s`,
+      );
+    }
+    this.unresponsiveUntil.set(address, Date.now() + UNRESPONSIVE_NODE_COOL_OFF_MS);
+    if (this.unresponsiveUntil.size > MAX_UNRESPONSIVE_NODES) {
+      const [oldest] = [...this.unresponsiveUntil].reduce((first, next) => (next[1] < first[1] ? next : first));
+      this.unresponsiveUntil.delete(oldest);
+    }
+    if (client) this.evictNodeClient(client);
+  }
+
+  private markNodeAnswering(address: string): void {
+    if (this.unresponsiveUntil.delete(address)) {
+      this.logger.log(`Node ${address} answers again`);
+    }
   }
 
   private async reuseNodeClient(key: string): Promise<Valkey | null> {
@@ -495,25 +681,49 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
       }
     }
 
-    if (this.discoveredNodes.size >= this.MAX_CONNECTIONS) {
-      this.logger.warn(
-        `Connection limit reached (${this.MAX_CONNECTIONS}). Cleaning up idle connections...`,
-      );
-      await this.cleanupIdleConnections(this.HEALTH_CHECK_INTERVAL);
-
-      if (this.discoveredNodes.size >= this.MAX_CONNECTIONS) {
-        const oldestNodeId = this.findOldestConnection();
-        if (oldestNodeId) {
-          this.logger.warn(`Closing oldest connection to ${oldestNodeId} to make room for new connection`);
-          const oldConnection = this.discoveredNodes.get(oldestNodeId);
-          if (oldConnection) {
-            await this.closeNodeClient(oldConnection.client);
-            this.discoveredNodes.delete(oldestNodeId);
-          }
-        }
-      }
-    }
     return null;
+  }
+
+  private nodeClientCount(): number {
+    return this.discoveredNodes.size + this.pingClients.size + this.pendingNodeClients;
+  }
+
+  private async reserveNodeClientSlot(): Promise<boolean> {
+    let cleanedUp = false;
+    while (this.nodeClientCount() >= this.MAX_CONNECTIONS) {
+      if (!cleanedUp) {
+        cleanedUp = true;
+        this.warnAboutPoolLimit();
+        await this.cleanupIdleConnections(this.HEALTH_CHECK_INTERVAL);
+        continue;
+      }
+      const oldestNodeId = this.findOldestConnection(Date.now() - nodeCommandTimeoutMs());
+      const oldest = oldestNodeId ? this.discoveredNodes.get(oldestNodeId) : undefined;
+      if (!oldestNodeId || !oldest) break;
+      this.logger.debug(`Closing oldest connection to ${oldestNodeId} to make room for new connection`);
+      this.poolLimitClosedSinceWarning += 1;
+      this.discoveredNodes.delete(oldestNodeId);
+      void this.closeNodeClient(oldest.client).catch(() => undefined);
+    }
+    const room = this.nodeClientCount() < this.MAX_CONNECTIONS;
+    this.pendingNodeClients += 1;
+    return room;
+  }
+
+  private warnAboutPoolLimit(): void {
+    const now = Date.now();
+    if (now - this.poolLimitWarnedAt < this.POOL_LIMIT_WARN_INTERVAL_MS) return;
+    const closed = this.poolLimitClosedSinceWarning;
+    this.poolLimitWarnedAt = now;
+    this.poolLimitClosedSinceWarning = 0;
+    this.logger.warn(
+      `Connection limit reached (${this.MAX_CONNECTIONS}). Closing idle and oldest node connections to make room` +
+        (closed > 0 ? `; ${closed} closed since the last warning` : ''),
+    );
+  }
+
+  private releaseNodeClientSlot(): void {
+    this.pendingNodeClients -= 1;
   }
 
   private async openNodeClient(
@@ -522,12 +732,49 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     host: string,
     port: number,
     ownerId: string | undefined,
+    credentials: { username: string; password: string },
+  ): Promise<Valkey> {
+    const opening: OpeningNodeClient = { ownerId, released: false };
+    this.openingNodeClients.add(opening);
+    try {
+      await this.reserveNodeClientSlot();
+      try {
+        return await this.connectNodeClient(key, node, host, port, opening, credentials);
+      } finally {
+        this.releaseNodeClientSlot();
+      }
+    } finally {
+      this.openingNodeClients.delete(opening);
+    }
+  }
+
+  private async connectNodeClient(
+    key: string,
+    node: DiscoveredNode,
+    host: string,
+    port: number,
+    opening: OpeningNodeClient,
     { username, password }: { username: string; password: string },
   ): Promise<Valkey> {
-    const client = new Valkey({
-      ...this.nodeClientOptions(ownerId, node, host, port, { username, password }),
-      connectTimeout: this.CONNECTION_TIMEOUT,
-    });
+    const { ownerId } = opening;
+    const address = `${host}:${port}`;
+    let replied = false;
+    const client: Valkey = new NodeClient(
+      {
+        ...this.nodeClientOptions(ownerId, node, host, port, { username, password }),
+        connectTimeout: this.CONNECTION_TIMEOUT,
+        commandTimeout: nodeCommandTimeoutMs(),
+        enableReadyCheck: true,
+      },
+      (outcome) => {
+        if (outcome === 'answered') {
+          replied = true;
+          this.markNodeAnswering(address);
+        } else {
+          this.markNodeUnresponsive(address, client);
+        }
+      },
+    );
 
     // Node clients are long-lived, so pick up rotated client cert/key material
     // from the primary adapter before every reconnect.
@@ -565,11 +812,13 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
       await Promise.race([
         client.connect(),
         new Promise((_, reject) =>
-          setTimeout(() => reject(new Error('Connection timeout')), this.CONNECTION_TIMEOUT),
+          setTimeout(() => reject(new Error(CONNECTION_TIMED_OUT)), this.CONNECTION_TIMEOUT),
         ),
       ]);
       connecting = false;
       lastError = undefined;
+      this.markNodeAnswering(address);
+      assertNotReleased(opening, address);
 
       const connection: NodeConnection = {
         node,
@@ -591,6 +840,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
       }
       if (replaced && replaced.client !== client) {
         await this.closeNodeClient(replaced.client);
+        assertNotReleased(opening, address);
       }
 
       this.discoveredNodes.set(storeKey, connection);
@@ -626,6 +876,8 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
       }
 
       await this.closeNodeClient(client);
+      const silent = !replied && [connectError, lastError].some(isConnectTimeout);
+      if (silent && !opening.released) this.markNodeUnresponsive(address);
 
       throw error;
     }
@@ -735,20 +987,254 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     return Array.from(this.discoveredNodes.values());
   }
 
+  async pingNodeAlone(
+    nodeId: string,
+    connectionId: string,
+    timeoutMs: number,
+    connectTimeoutMs = this.PING_CONNECT_TIMEOUT_MS,
+  ): Promise<number | null | 'unlisted' | 'no_slot' | 'not_kept' | 'in_flight'> {
+    const ownerId = connectionId || this.connectionRegistry.getDefaultId() || undefined;
+    try {
+      this.assertDialsDataNodes(ownerId, nodeId);
+      return await withTimeout(this.pingOnce(ownerId, nodeId, connectTimeoutMs), timeoutMs);
+    } catch {
+      return null;
+    }
+  }
+
+  private async pingOnce(
+    ownerId: string | undefined,
+    nodeId: string,
+    connectTimeoutMs: number,
+  ): Promise<number | null | 'unlisted' | 'no_slot' | 'not_kept' | 'in_flight'> {
+    const key = this.pingClientKey(ownerId, nodeId);
+    const kept = await this.pingClientOf(key, ownerId, nodeId, connectTimeoutMs);
+    if (kept === 'not_kept' || kept === 'unlisted' || kept === 'no_slot') return kept;
+    if (!(await kept.ready)) {
+      this.dropPingClient(key, kept.client);
+      if (kept.unreachable) this.markStaleWithBackoff(key, ownerId);
+      return null;
+    }
+    this.pingStaleBackoff.delete(key);
+    if (kept.inFlight) {
+      if (performance.now() - kept.inFlightSince <= connectTimeoutMs) return 'in_flight';
+      this.dropPingClient(key, kept.client);
+      return null;
+    }
+    const started = performance.now();
+    const ping = kept.client.ping();
+    kept.inFlight = ping;
+    kept.inFlightSince = started;
+    try {
+      await ping;
+      return performance.now() - started;
+    } catch {
+      if (kept.client.status !== 'ready') this.dropPingClient(key, kept.client);
+      return null;
+    } finally {
+      if (kept.inFlight === ping) kept.inFlight = null;
+    }
+  }
+
+  private async pingClientOf(
+    key: string,
+    ownerId: string | undefined,
+    nodeId: string,
+    connectTimeoutMs: number,
+  ): Promise<PingClient | 'unlisted' | 'no_slot' | 'not_kept'> {
+    const kept = this.pingClients.get(key);
+    if (kept && kept.client.status !== 'end') {
+      this.recheckPingAddress(key, ownerId, nodeId, kept.client);
+      return kept;
+    }
+    if (kept) this.dropPingClient(key, kept.client);
+    const address = await this.listedPingAddress(key, ownerId, nodeId);
+    const raced = this.pingClients.get(key);
+    if (raced) return raced;
+    if (this.pingKept && !this.pingKept.has(key)) return 'not_kept';
+    if (!address) return 'unlisted';
+    const room = await this.reserveNodeClientSlot();
+    try {
+      const opened = this.pingClients.get(key);
+      if (opened) return opened;
+      if (!room) return 'no_slot';
+      if (this.pingKept && !this.pingKept.has(key)) return 'not_kept';
+      return this.openPingClient(key, ownerId, address, connectTimeoutMs);
+    } finally {
+      this.releaseNodeClientSlot();
+    }
+  }
+
+  private openPingClient(
+    key: string,
+    ownerId: string | undefined,
+    address: PingAddress,
+    connectTimeoutMs: number,
+  ): PingClient {
+    const client = new Valkey({
+      ...this.nodeClientOptions(ownerId, address.node, address.host, address.port),
+      maxRetriesPerRequest: 0,
+      retryStrategy: () => null,
+      connectTimeout: connectTimeoutMs,
+    });
+    const opened: PingClient = {
+      client,
+      ready: Promise.resolve(false),
+      unreachable: false,
+      address: address.key,
+      ownerId,
+      inFlight: null,
+      inFlightSince: 0,
+    };
+    client.on('error', (err: NodeJS.ErrnoException) => {
+      if (PING_UNREACHABLE_CODES.has(err.code ?? '')) opened.unreachable = true;
+    });
+    opened.ready = new Promise<boolean>((resolve) => {
+      const budget = setTimeout(() => resolve(false), connectTimeoutMs);
+      const settle = (connected: boolean) => {
+        clearTimeout(budget);
+        resolve(connected);
+      };
+      client.connect().then(
+        () => settle(true),
+        () => settle(false),
+      );
+    });
+    this.pingClients.set(key, opened);
+    return opened;
+  }
+
+  private async pingTopology(ownerId: string | undefined): Promise<DiscoveredNode[]> {
+    const cacheKey = ownerId ?? '';
+    const fresh = this.freshCache(cacheKey);
+    if (fresh) return fresh;
+    const cached = this.discoveryCacheByConnection.get(cacheKey)?.nodes;
+    const discovery = withTimeout(this.discoverNodes(ownerId), this.PING_REDISCOVERY_TIMEOUT_MS);
+    if (!cached?.length) return discovery;
+    try {
+      return await discovery;
+    } catch {
+      return cached;
+    }
+  }
+
+  private async listedPingAddress(
+    key: string,
+    ownerId: string | undefined,
+    nodeId: string,
+  ): Promise<PingAddress | undefined> {
+    const cached = this.freshCache(ownerId ?? '') !== null;
+    const address = this.pingAddressOf(await this.pingTopology(ownerId), nodeId);
+    if (address || !cached || !this.markStaleWithBackoff(key, ownerId)) return address;
+    return this.pingAddressOf(await this.pingTopology(ownerId), nodeId);
+  }
+
+  private markStaleWithBackoff(key: string, ownerId: string | undefined): boolean {
+    const backoff = this.pingStaleBackoff.get(key);
+    const now = performance.now();
+    if (backoff && now < backoff.until) return false;
+    const delayMs = this.nextBackoffMs(backoff);
+    this.pingStaleBackoff.set(key, { until: now + delayMs, delayMs });
+    this.markTopologyStale(ownerId);
+    return true;
+  }
+
+  private nextBackoffMs(backoff: { delayMs: number } | undefined): number {
+    return backoff
+      ? Math.min(backoff.delayMs * 2, this.PING_RECHECK_BACKOFF_MAX_MS)
+      : this.PING_RECHECK_BACKOFF_MS;
+  }
+
+  private markTopologyStale(ownerId: string | undefined): void {
+    const cached = this.discoveryCacheByConnection.get(ownerId ?? '');
+    if (cached) cached.lastDiscoveryTime = 0;
+  }
+
+  private pingAddressOf(nodes: readonly DiscoveredNode[], nodeId: string): PingAddress | undefined {
+    const node = nodes.find((each) => each.id === nodeId);
+    const parsed = node ? parseNodeAddress(node.address) : null;
+    if (!node || !parsed) return undefined;
+    return { node, host: parsed.host, port: parsed.port, key: `${parsed.host}:${parsed.port}` };
+  }
+
+  private recheckPingAddress(
+    key: string,
+    ownerId: string | undefined,
+    nodeId: string,
+    client: Valkey,
+  ): void {
+    const owner = ownerId ?? '';
+    const backoff = this.pingRecheckBackoff.get(owner);
+    if (backoff && performance.now() < backoff.until) return;
+    this.discoverNodes(ownerId).then(
+      (nodes) => {
+        this.pingRecheckBackoff.delete(owner);
+        const kept = this.pingClients.get(key);
+        if (kept?.client === client && this.pingAddressOf(nodes, nodeId)?.key !== kept.address) {
+          this.dropPingClient(key, client);
+        }
+      },
+      () => {
+        const delayMs = this.nextBackoffMs(backoff);
+        this.pingRecheckBackoff.set(owner, { until: performance.now() + delayMs, delayMs });
+      },
+    );
+  }
+
+  keepPingClients(keep: ReadonlyArray<{ connectionId: string; nodeId: string }>): void {
+    const kept = new Set(
+      keep.map(({ connectionId, nodeId }) =>
+        this.pingClientKey(
+          connectionId || this.connectionRegistry.getDefaultId() || undefined,
+          nodeId,
+        ),
+      ),
+    );
+    this.pingKept = kept;
+    for (const key of [...this.pingClients.keys()]) {
+      if (!kept.has(key)) this.dropPingClient(key);
+    }
+    for (const key of [...this.pingStaleBackoff.keys()]) {
+      if (!kept.has(key)) this.pingStaleBackoff.delete(key);
+    }
+  }
+
+  private pingClientKey(ownerId: string | undefined, nodeId: string): string {
+    return `${ownerId ?? ''} ${nodeId}`;
+  }
+
+  private dropPingClient(key: string, client?: Valkey): void {
+    const kept = this.pingClients.get(key);
+    if (!kept || (client && kept.client !== client)) return;
+    this.pingClients.delete(key);
+    kept.client.disconnect();
+  }
+
   async releaseConnection(connectionId: string): Promise<void> {
+    for (const [key, kept] of [...this.pingClients]) {
+      if (kept.ownerId === connectionId) this.dropPingClient(key);
+    }
     const owned = [...this.discoveredNodes].filter(([, connection]) => connection.connectionId === connectionId);
     for (const [key] of owned) this.discoveredNodes.delete(key);
+    for (const opening of this.openingNodeClients) {
+      if (opening.ownerId === connectionId) opening.released = true;
+    }
     this.discoveryCacheByConnection.delete(connectionId);
     this.discoveryInFlight.delete(connectionId);
+    this.discoveryFailureLoggedAt.delete(connectionId);
+    this.pingRecheckBackoff.delete(connectionId);
+    for (const key of [...this.pingStaleBackoff.keys()]) {
+      if (key.startsWith(`${connectionId} `)) this.pingStaleBackoff.delete(key);
+    }
     this.releaseOwnNodeClient(connectionId);
     await Promise.allSettled(owned.map(([, connection]) => this.closeNodeClient(connection.client)));
   }
 
   /**
-   * Drop and disconnect a node client a caller gave up waiting on. Node
-   * clients have no command timeout, so on a socket that went silent the
-   * queued commands would otherwise wait for TCP to give up; disconnecting
-   * rejects them now, and the next getNodeConnection opens a fresh client.
+   * Drop and disconnect a node client a caller gave up waiting on. On a
+   * socket that went silent the queued commands would otherwise each wait for
+   * their own command timeout; disconnecting rejects them now, and the next
+   * getNodeConnection opens a fresh client.
    */
   evictNodeClient(client: Valkey): void {
     for (const [key, connection] of this.discoveredNodes) {
@@ -768,12 +1254,16 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
 
   async disconnectAll(): Promise<void> {
     this.logger.log(`Disconnecting from ${this.discoveredNodes.size} nodes`);
+    for (const opening of this.openingNodeClients) opening.released = true;
+    this.pingKept = new Set();
+    for (const key of [...this.pingClients.keys()]) this.dropPingClient(key);
 
     await Promise.allSettled(
       Array.from(this.discoveredNodes.values(), (connection) => this.closeNodeClient(connection.client)),
     );
     this.discoveredNodes.clear();
     this.discoveryCacheByConnection.clear();
+    this.pingStaleBackoff.clear();
     for (const [key, own] of [...this.ownNodeClients]) this.dropOwnNodeClient(key, own);
     this.logger.log('All node connections closed');
   }
@@ -794,8 +1284,8 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
       for (const nodeId of toRemove) {
         const connection = this.discoveredNodes.get(nodeId);
         if (connection) {
-          await this.closeNodeClient(connection.client);
           this.discoveredNodes.delete(nodeId);
+          void this.closeNodeClient(connection.client).catch(() => undefined);
         }
       }
     }
@@ -814,9 +1304,9 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     }
   }
 
-  private findOldestConnection(): string | null {
+  private findOldestConnection(handedOutBefore: number): string | null {
     let oldestNodeId: string | null = null;
-    let oldestTime = Number.MAX_SAFE_INTEGER;
+    let oldestTime = handedOutBefore;
 
     for (const [nodeId, connection] of this.discoveredNodes.entries()) {
       if (connection.lastHealthCheck < oldestTime) {

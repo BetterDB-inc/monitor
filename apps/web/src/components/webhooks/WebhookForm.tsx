@@ -77,6 +77,13 @@ const EVENT_LABELS: Record<WebhookEventType, string> = {
   'data.loss.detected': 'Data Loss Detected',
   'latency.regression.detected': 'Latency Regression Detected',
   'retry_amplification.detected': 'Retry Amplification Detected',
+  'placement.action.proposed': 'Placement Action Proposed',
+  'placement.action.started': 'Placement Action Started',
+  'placement.action.completed': 'Placement Action Verified',
+  'placement.action.rolled_back': 'Placement Action Rolled Back',
+  'placement.mode.changed': 'Placement Mode Changed',
+  'scale.recommended': 'Scaling Recommended',
+  'scale.recommendation_cleared': 'Scaling Recommendation Cleared',
   'latency.spike': 'Latency Spike',
   'connection.spike': 'Connection Spike',
   'audit.policy.violation': 'Audit Policy Violation',
@@ -692,7 +699,7 @@ export function WebhookForm({ webhook, onSubmit, onCancel }: WebhookFormProps) {
                     {formData.events?.includes(WebhookEventTypeEnum.SLOWLOG_THRESHOLD) && (
                       <div>
                         <label className="block text-xs text-muted-foreground mb-1">
-                          Slowlog Count
+                          New slowlog entries in 5 minutes
                         </label>
                         <input
                           type="number"

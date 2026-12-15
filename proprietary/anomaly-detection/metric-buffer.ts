@@ -90,4 +90,12 @@ export class MetricBuffer {
   clear(): void {
     this.samples = [];
   }
+
+  keepLatest(count: number, skip: ReadonlySet<MetricSample> = new Set()): void {
+    if (count <= 0) {
+      this.clear();
+      return;
+    }
+    this.samples = this.samples.filter((sample) => !skip.has(sample)).slice(-count);
+  }
 }

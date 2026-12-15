@@ -1,26 +1,33 @@
 import {
-  BadGatewayException,
   BadRequestException,
   Body,
   ConflictException,
   Controller,
-  ForbiddenException,
   Get,
   Post,
   Query,
   Param,
   HttpCode,
+  HttpException,
   HttpStatus,
+  ServiceUnavailableException,
   UseGuards,
   NotFoundException,
   Req,
+  Inject,
+  Optional,
 } from '@nestjs/common';
 import { ApiHeader, ApiOperation } from '@nestjs/swagger';
 import { AnomalyService } from './anomaly.service';
+import { PlacementService } from '../placement/placement.service';
+import { PlacementRunnerService } from '../placement/placement-runner.service';
+import { placementActor } from '../placement/placement-actor';
+import { placementRefusal } from '../placement/placement-http';
+import { WORKSPACE_CONFIG, type WorkspaceConfig } from '../../apps/api/src/auth/workspace-config';
 import { IncidentTimeline } from './incident-timeline';
 import {
   AnomalyEvent,
-  CorrelatedAnomalyGroup,
+  ServedCorrelatedAnomalyGroup,
   BufferStats,
   AnomalySummary,
   FanoutCoverage,
@@ -28,9 +35,14 @@ import {
   AnomalyPattern,
 } from './types';
 import { ReplicaDivergenceHistory } from './replication-divergence-detector';
-import { HotShardDetail } from './hot-shard-detector';
+import { ServedHotShardDetail } from './hot-shard-detector';
 import { TopologyDivergenceReport } from './topology-divergence-report';
-import { type RebalanceRunView, parseConfirmedMoves } from './slot-rebalance-run';
+import { TopologyDisagreementReport, TopologyFullCheckView } from './topology-full-check';
+import {
+  type RebalanceRunView,
+  REBALANCE_HISTORY_DEFAULT_MS,
+  parseConfirmedMoves,
+} from './slot-rebalance-run';
 import type { RequestWithActor } from '../../apps/api/src/auth/guards/actor.guard';
 import { LicenseGuard, RequiresFeature, Feature } from '@proprietary/licenses';
 import { ConnectionId, CONNECTION_ID_HEADER } from '../../apps/api/src/common/decorators';
@@ -59,9 +71,30 @@ function parseLimit(value: string | undefined, fallback: number): number {
   return Math.min(parsed, MAX_INCIDENT_LIMIT);
 }
 
+function parseHistoryFlag(value: string | undefined): boolean {
+  if (value === undefined || value === 'false') return false;
+  if (value === 'true') return true;
+  throw new BadRequestException('history must be true or false');
+}
+
+/** A whole number of at least `min`, or undefined when not given. */
+function parseHistoryInt(value: string | undefined, name: string, min: number): number | undefined {
+  if (value === undefined) return undefined;
+  const parsed = Number(value);
+  if (value.trim() === '' || !Number.isSafeInteger(parsed) || parsed < min) {
+    throw new BadRequestException(`${name} must be a whole number of at least ${min}`);
+  }
+  return parsed;
+}
+
 @Controller('anomaly')
 export class AnomalyController {
-  constructor(private readonly anomalyService: AnomalyService) {}
+  constructor(
+    private readonly anomalyService: AnomalyService,
+    private readonly placement: PlacementService,
+    private readonly runner: PlacementRunnerService,
+    @Optional() @Inject(WORKSPACE_CONFIG) private readonly workspace?: WorkspaceConfig,
+  ) {}
 
   @Get('events')
   @UseGuards(LicenseGuard)
@@ -74,6 +107,8 @@ export class AnomalyController {
     @Query('startTime') startTime?: string,
     @Query('endTime') endTime?: string,
     @Query('activeOnly') activeOnly?: string,
+    @Query('includeFleetMembers') includeFleetMembers?: string,
+    @Query('fleetEpisodeId') fleetEpisodeId?: string,
   ): Promise<AnomalyEvent[]> {
     const parsedLimit = limit ? parseInt(limit, 10) : 100;
     const { parsedStartTime, parsedEndTime } = parseTimeRange(startTime, endTime);
@@ -97,7 +132,15 @@ export class AnomalyController {
       parsedLimit,
       connectionId,
       wantActiveOnly,
+      { includeMembers: includeFleetMembers === 'true', episodeId: fleetEpisodeId || undefined },
     );
+  }
+
+  @Get('fleet-episodes/:episodeId/members')
+  @UseGuards(LicenseGuard)
+  @RequiresFeature(Feature.ANOMALY_DETECTION)
+  getFleetEpisodeMembers(@Param('episodeId') episodeId: string): Promise<AnomalyEvent[]> {
+    return this.anomalyService.getFleetEpisodeMembers(episodeId);
   }
 
   @Get('groups')
@@ -110,7 +153,7 @@ export class AnomalyController {
     @Query('pattern') pattern?: AnomalyPattern,
     @Query('startTime') startTime?: string,
     @Query('endTime') endTime?: string,
-  ): Promise<CorrelatedAnomalyGroup[]> {
+  ): Promise<ServedCorrelatedAnomalyGroup[]> {
     const parsedLimit = limit ? parseInt(limit, 10) : 50;
     const { parsedStartTime, parsedEndTime } = parseTimeRange(startTime, endTime);
 
@@ -178,8 +221,11 @@ export class AnomalyController {
   @UseGuards(LicenseGuard)
   @RequiresFeature(Feature.ANOMALY_DETECTION)
   @ApiHeader({ name: CONNECTION_ID_HEADER, required: true, description: 'Connection ID of the cluster' })
-  getHotShards(@ConnectionId({ required: true }) connectionId: string): HotShardDetail[] {
-    return this.anomalyService.getHotShards(connectionId);
+  async getHotShards(
+    @ConnectionId({ required: true }) connectionId: string,
+  ): Promise<ServedHotShardDetail[]> {
+    const shards = this.anomalyService.getHotShards(connectionId);
+    return this.placement.withPlacementBlocker(connectionId, shards);
   }
 
   @Post('hot-shards/:shardId/rebalance')
@@ -197,33 +243,43 @@ export class AnomalyController {
     if (!confirmed) {
       throw new BadRequestException('moves must list each target shard with its slot ranges');
     }
-    const actor = request.actor;
-    const result = await this.anomalyService.runRebalance(connectionId, shardId, confirmed, {
-      userId: actor?.userId ?? null,
-      email: actor?.email ?? null,
-    });
-    switch (result.status) {
-      case 'started':
-        return result.run;
-      case 'blocked':
-        throw new ForbiddenException({ blockedBy: result.blockedBy });
-      case 'changed':
-        throw new ConflictException({ reason: result.reason, rebalance: result.rebalance });
-      case 'refused':
-        throw new BadGatewayException({ message: result.message });
-    }
+    const result = await this.placement.runRebalance(
+      connectionId,
+      shardId,
+      confirmed,
+      placementActor(request, this.workspace),
+    );
+    if (result.status === 'started') return result.run;
+    throw placementRefusal(result);
   }
 
   @Get('slot-rebalance')
   @UseGuards(LicenseGuard)
   @RequiresFeature(Feature.ANOMALY_DETECTION)
-  @ApiOperation({ summary: 'Slot rebalances started from this monitor in the last hour' })
+  @ApiOperation({
+    summary: 'Slot rebalances of the cluster that are open or ended in the last hour',
+    description:
+      'With history=true, the stored slot rebalances that started at or after `since` ' +
+      '(default: the last 7 days), newest first, at most `limit` (default 50, at most 200).',
+  })
   @ApiHeader({ name: CONNECTION_ID_HEADER, required: true, description: 'Connection ID of the cluster' })
   async getRebalanceRuns(
     @ConnectionId({ required: true }) connectionId: string,
     @Req() request: RequestWithActor,
+    @Query('history') history?: string,
+    @Query('since') since?: string,
+    @Query('limit') limit?: string,
   ): Promise<RebalanceRunView[]> {
-    const runs = await this.anomalyService.followRebalanceRuns(connectionId);
+    const fromHistory = parseHistoryFlag(history);
+    if (!fromHistory && (since !== undefined || limit !== undefined)) {
+      throw new BadRequestException('since and limit are only read with history=true');
+    }
+    const runs = fromHistory
+      ? await this.runner.historyRuns(connectionId, {
+          since: parseHistoryInt(since, 'since', 0) ?? Date.now() - REBALANCE_HISTORY_DEFAULT_MS,
+          limit: parseHistoryInt(limit, 'limit', 1),
+        })
+      : await this.runner.followRuns(connectionId);
     if (request.actor?.role === 'admin') return runs;
     return runs.map((run) => ({ ...run, startedBy: { ...run.startedBy, email: null } }));
   }
@@ -237,22 +293,19 @@ export class AnomalyController {
   async cancelRebalance(
     @ConnectionId({ required: true }) connectionId: string,
     @Body() body: unknown,
+    @Req() request: RequestWithActor,
   ): Promise<RebalanceRunView> {
     const sourceShardId = (body as { sourceShardId?: unknown } | null)?.sourceShardId;
     if (typeof sourceShardId !== 'string' || sourceShardId === '') {
       throw new BadRequestException('sourceShardId is required');
     }
-    const result = await this.anomalyService.cancelRebalance(connectionId, sourceShardId);
-    switch (result.status) {
-      case 'cancelling':
-        return result.run;
-      case 'blocked':
-        throw new ForbiddenException({ blockedBy: result.blockedBy });
-      case 'not_running':
-        throw new ConflictException({ reason: 'not_running' });
-      case 'refused':
-        throw new BadGatewayException({ message: result.message });
-    }
+    const result = await this.runner.cancelSource(
+      connectionId,
+      sourceShardId,
+      placementActor(request, this.workspace),
+    );
+    if (result.status === 'cancelling') return result.run;
+    throw placementRefusal(result);
   }
 
   @Get('topology-divergence')
@@ -267,6 +320,61 @@ export class AnomalyController {
   @ApiHeader({ name: CONNECTION_ID_HEADER, required: true, description: 'Connection ID of the cluster' })
   getTopologyDivergence(@ConnectionId({ required: true }) connectionId: string): TopologyDivergenceReport {
     return this.anomalyService.getTopologyDivergence(connectionId);
+  }
+
+  @Get('topology-disagreements')
+  @UseGuards(LicenseGuard)
+  @RequiresFeature(Feature.ANOMALY_DETECTION)
+  @ApiOperation({
+    summary: 'Where the cluster views disagree, with one line per shard',
+    description:
+      'Counts are over the views that answered in the last round, not over every node: coverage says how many ' +
+      'nodes there are, how many were asked and how many answered. Node lists are capped at 25, the counts are exact. ' +
+      'fullCheck holds the last check that set out to ask every node, when one was run, with its own summary: ' +
+      'the coverage of that summary says how many nodes it reached.',
+  })
+  @ApiHeader({ name: CONNECTION_ID_HEADER, required: true, description: 'Connection ID of the cluster' })
+  getTopologyDisagreements(@ConnectionId({ required: true }) connectionId: string): TopologyDisagreementReport {
+    return this.anomalyService.getTopologyDisagreements(connectionId);
+  }
+
+  @Post('topology-disagreements/full-check')
+  @UseGuards(LicenseGuard)
+  @RequiresFeature(Feature.ANOMALY_DETECTION)
+  @HttpCode(HttpStatus.ACCEPTED)
+  @ApiOperation({
+    summary: 'Ask every node of the cluster for its view, once',
+    description:
+      'Reads the node list, starts the check and returns without waiting for the nodes to answer; progress and ' +
+      'the result are in fullCheck of topology-disagreements. ' +
+      'A request made while a check runs joins it. On a self-hosted install with user control on, only an admin ' +
+      'can start it; a read-only member gets 403. Answers 404 for a connection that is not registered, 409 when ' +
+      'the check cannot be run on the connection, 429 within 30 seconds of the last check and 503 when the node ' +
+      'list cannot be read.',
+  })
+  @ApiHeader({ name: CONNECTION_ID_HEADER, required: true, description: 'Connection ID of the cluster' })
+  async startTopologyFullCheck(@ConnectionId({ required: true }) connectionId: string): Promise<TopologyFullCheckView> {
+    const started = await this.anomalyService.startTopologyFullCheck(connectionId);
+    if (started.result === 'unknown_connection') {
+      throw new NotFoundException(`Connection ${connectionId} not found`);
+    }
+    if (started.result === 'unavailable') {
+      throw new ConflictException({ statusCode: HttpStatus.CONFLICT, message: started.text, reason: started.reason });
+    }
+    if (started.result === 'too_soon') {
+      throw new HttpException(
+        {
+          statusCode: HttpStatus.TOO_MANY_REQUESTS,
+          message: 'The last full check ended less than 30 seconds ago',
+          retryAt: started.retryAt,
+        },
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+    if (started.result === 'view_unreadable') {
+      throw new ServiceUnavailableException('The node list of the cluster could not be read');
+    }
+    return this.anomalyService.getTopologyFullCheck(connectionId);
   }
 
   @Post('events/:id/resolve')

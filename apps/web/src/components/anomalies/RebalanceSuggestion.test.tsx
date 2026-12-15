@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import type { PlacementBlocker, PlacementMode } from '@betterdb/shared';
 import type {
   HotShardDetail,
   RebalanceNoPlanReason,
@@ -28,6 +29,7 @@ vi.mock('../../hooks/useCanMutate', () => ({ useCanMutate: canMutate }));
 import { ApiError } from '../../api/client';
 
 import { RebalanceSuggestion } from './RebalanceSuggestion';
+import { placementActionsQueryKey } from '../../hooks/usePlacement';
 
 const EVENT = { id: 'evt-1', metricType: 'hot_shard', resolved: false };
 const SOURCE = '3f2a9c1e77aa5d0c9b1e4f6a8c2d0e1f3a5b7c9d';
@@ -115,7 +117,12 @@ function hotShard(
 
 async function show(
   hotShards: HotShardDetail[] | Error,
-  { events = [EVENT] as unknown[], connected = true } = {},
+  {
+    events = [EVENT] as unknown[],
+    connected = true,
+    mode,
+    runnable,
+  }: { events?: unknown[]; connected?: boolean; mode?: PlacementMode; runnable?: boolean } = {},
 ): Promise<QueryClient> {
   getAnomalyEvents.mockResolvedValue(events);
   if (hotShards instanceof Error) getHotShards.mockRejectedValue(hotShards);
@@ -123,7 +130,11 @@ async function show(
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={client}>
-      <RebalanceSuggestion connectionId={connected ? 'conn-1' : undefined} />
+      <RebalanceSuggestion
+        connectionId={connected ? 'conn-1' : undefined}
+        mode={mode}
+        runnable={runnable}
+      />
     </QueryClientProvider>,
   );
   await act(async () => {
@@ -144,6 +155,28 @@ describe('RebalanceSuggestion', () => {
   describe('running the plan', () => {
     const runnable = () => plan({ execution: { available: true } });
 
+    it('stops an open confirmation from starting once the plan is not runnable', async () => {
+      getAnomalyEvents.mockResolvedValue([EVENT]);
+      getHotShards.mockResolvedValue([hotShard(runnable())]);
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const view = (runnable: boolean) => (
+        <QueryClientProvider client={client}>
+          <RebalanceSuggestion connectionId="conn-1" runnable={runnable} />
+        </QueryClientProvider>
+      );
+      const { rerender } = render(view(true));
+      await act(async () => {
+        await client.invalidateQueries();
+      });
+      fireEvent.click(within(await panel()).getByRole('button', { name: 'Run this plan' }));
+      const dialog = await screen.findByRole('dialog');
+      expect(within(dialog).getByRole('button', { name: 'Start the migration' })).toBeEnabled();
+
+      rerender(view(false));
+
+      expect(within(dialog).getByRole('button', { name: 'Start the migration' })).toBeDisabled();
+    });
+
     it('starts the confirmed moves after the admin confirms', async () => {
       runRebalance.mockResolvedValue({});
       await show([hotShard(runnable())]);
@@ -161,6 +194,20 @@ describe('RebalanceSuggestion', () => {
       expect(runRebalance).toHaveBeenCalledWith(SOURCE, [
         { targetShardId: TARGET, ranges: [[2000, 2410]] },
       ]);
+    });
+
+    it('refreshes the running slot moves of the placement card after a run', async () => {
+      runRebalance.mockResolvedValue({});
+      const client = await show([hotShard(runnable())]);
+      const invalidate = vi.spyOn(client, 'invalidateQueries');
+
+      fireEvent.click(within(await panel()).getByRole('button', { name: 'Run this plan' }));
+      const dialog = await screen.findByRole('dialog');
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Start the migration' }));
+
+      await waitFor(() =>
+        expect(invalidate).toHaveBeenCalledWith({ queryKey: placementActionsQueryKey('conn-1') }),
+      );
     });
 
     const replaced = () =>
@@ -340,6 +387,225 @@ describe('RebalanceSuggestion', () => {
       expect(within(dialog).getByRole('button', { name: 'Start the migration' })).toBeEnabled();
     });
 
+    const fork = {
+      kind: 'fork' as const,
+      scope: 'source' as const,
+      nodeId: SOURCE,
+      detail: '10.0.0.1:6379 is saving to disk in a fork.',
+    };
+    const coverage = {
+      kind: 'coverage' as const,
+      scope: 'target' as const,
+      nodeId: TARGET,
+      detail: 'The monitor does not connect to 10.0.0.4:6379.',
+    };
+
+    it('says the plan would run now and lists the warnings of the gate', async () => {
+      await show([
+        hotShard(
+          plan({
+            execution: { available: true },
+            gate: { allowed: true, blockers: [], warnings: [coverage] },
+          }),
+        ),
+      ]);
+
+      const region = await panel();
+      expect(region).toHaveTextContent('Would run now.');
+      expect(within(region).getByRole('list', { name: 'Placement warnings' })).toHaveTextContent(
+        coverage.detail,
+      );
+      expect(within(region).getByRole('button', { name: 'Run this plan' })).toBeEnabled();
+
+      fireEvent.click(within(region).getByRole('button', { name: 'Run this plan' }));
+      const dialog = await screen.findByRole('dialog');
+      expect(within(dialog).getByRole('list', { name: 'Placement warnings' })).toHaveTextContent(
+        coverage.detail,
+      );
+    });
+
+    it('lists what the plan waits for while the gate blocks it', async () => {
+      await show([
+        hotShard(
+          plan({
+            execution: { available: false, blockedBy: 'gate' },
+            gate: { allowed: false, blockers: [fork], warnings: [] },
+          }),
+        ),
+      ]);
+
+      const region = await panel();
+      expect(within(region).queryByRole('button', { name: 'Run this plan' })).toBeNull();
+      expect(region).toHaveTextContent('Waits for:');
+      expect(within(region).getByRole('list', { name: 'Placement blockers' })).toHaveTextContent(
+        fork.detail,
+      );
+      expect(region).not.toHaveTextContent('Would run now.');
+    });
+
+    it('names the blockers when the server refuses the start on the gate', async () => {
+      runRebalance.mockRejectedValue(
+        new ApiError('Forbidden', 403, { blockedBy: 'gate', blockers: [fork] }),
+      );
+      await show([hotShard(runnable())]);
+      fireEvent.click(within(await panel()).getByRole('button', { name: 'Run this plan' }));
+      const dialog = await screen.findByRole('dialog');
+      getHotShards.mockResolvedValue([
+        hotShard(
+          plan({
+            execution: { available: false, blockedBy: 'gate' },
+            gate: { allowed: false, blockers: [fork], warnings: [] },
+          }),
+        ),
+      ]);
+
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Start the migration' }));
+
+      expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+        `Waits for: ${fork.detail}`,
+      );
+    });
+
+    const blockedBy = (...blockers: PlacementBlocker[]) =>
+      hotShard(
+        plan({
+          execution: { available: false, blockedBy: 'gate' },
+          gate: { allowed: false, blockers, warnings: [] },
+        }),
+      );
+
+    it('calls a gate refusal the last start once a later verdict allows the plan', async () => {
+      runRebalance.mockRejectedValue(
+        new ApiError('Forbidden', 403, { blockedBy: 'gate', blockers: [fork] }),
+      );
+      const client = await show([hotShard(runnable())]);
+      fireEvent.click(within(await panel()).getByRole('button', { name: 'Run this plan' }));
+      const dialog = await screen.findByRole('dialog');
+      getHotShards.mockResolvedValue([blockedBy(fork)]);
+
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Start the migration' }));
+
+      expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+        `Waits for: ${fork.detail}`,
+      );
+      expect(within(dialog).getByRole('button', { name: 'Start the migration' })).toBeDisabled();
+
+      getHotShards.mockResolvedValue([hotShard(runnable())]);
+      await act(async () => {
+        await client.invalidateQueries();
+      });
+
+      await waitFor(() =>
+        expect(within(dialog).getByRole('alert')).toHaveTextContent(
+          `The last start waited for: ${fork.detail} The safety checks allow it now.`,
+        ),
+      );
+      expect(within(dialog).getByRole('alert')).not.toHaveTextContent(/^Waits for/);
+      expect(within(dialog).getByRole('button', { name: 'Start the migration' })).toBeEnabled();
+    });
+
+    it('says nothing of the checks allowing a refused start until a later verdict lands', async () => {
+      runRebalance.mockRejectedValue(
+        new ApiError('Forbidden', 403, { blockedBy: 'gate', blockers: [fork] }),
+      );
+      await show([hotShard(runnable())]);
+      fireEvent.click(within(await panel()).getByRole('button', { name: 'Run this plan' }));
+      const dialog = await screen.findByRole('dialog');
+      let land: (shards: HotShardDetail[]) => void = () => undefined;
+      getHotShards.mockImplementation(() => new Promise((resolve) => (land = resolve)));
+
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Start the migration' }));
+
+      const alert = await within(dialog).findByRole('alert');
+      expect(alert.textContent).toBe(`The last start waited for: ${fork.detail}`);
+
+      await act(async () => land([hotShard(runnable())]));
+
+      await waitFor(() =>
+        expect(within(dialog).getByRole('alert').textContent).toBe(
+          `The last start waited for: ${fork.detail} The safety checks allow it now.`,
+        ),
+      );
+    });
+
+    it('calls a gate refusal the last start once a later verdict waits for something else', async () => {
+      const failover = {
+        kind: 'failover' as const,
+        scope: 'target' as const,
+        nodeId: TARGET,
+        detail: '10.0.0.4:6379 is failing over.',
+      };
+      runRebalance.mockRejectedValue(
+        new ApiError('Forbidden', 403, { blockedBy: 'gate', blockers: [fork] }),
+      );
+      await show([hotShard(runnable())]);
+      fireEvent.click(within(await panel()).getByRole('button', { name: 'Run this plan' }));
+      const dialog = await screen.findByRole('dialog');
+      getHotShards.mockResolvedValue([blockedBy(failover)]);
+
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Start the migration' }));
+
+      const alert = await within(dialog).findByRole('alert');
+      expect(alert.textContent).toBe(`The last start waited for: ${fork.detail}`);
+      expect(within(dialog).getAllByText(/^Waits for:/)).toHaveLength(1);
+      expect(within(dialog).getByText(`Waits for: ${failover.detail}`)).toBeInTheDocument();
+    });
+
+    it('shows the latest gate warnings while the moves still match', async () => {
+      const client = await show([hotShard(runnable())]);
+      fireEvent.click(within(await panel()).getByRole('button', { name: 'Run this plan' }));
+      const dialog = await screen.findByRole('dialog');
+      expect(within(dialog).queryByRole('list', { name: 'Placement warnings' })).toBeNull();
+
+      getHotShards.mockResolvedValue([
+        hotShard(
+          plan({
+            execution: { available: true },
+            gate: { allowed: true, blockers: [], warnings: [coverage] },
+          }),
+        ),
+      ]);
+      await act(async () => {
+        await client.invalidateQueries();
+      });
+
+      expect(
+        await within(dialog).findByRole('list', { name: 'Placement warnings' }),
+      ).toHaveTextContent(coverage.detail);
+    });
+
+    it('keeps the gate warnings of the plan the dialog shows once the plan is replaced', async () => {
+      const elsewhere = { ...coverage, detail: 'The monitor does not connect to 10.0.0.9:6379.' };
+      const client = await show([
+        hotShard(
+          plan({
+            execution: { available: true },
+            gate: { allowed: true, blockers: [], warnings: [coverage] },
+          }),
+        ),
+      ]);
+      fireEvent.click(within(await panel()).getByRole('button', { name: 'Run this plan' }));
+      const dialog = await screen.findByRole('dialog');
+
+      getHotShards.mockResolvedValue([
+        hotShard(
+          plan({
+            execution: { available: true },
+            moves: [{ ...plan().moves[0], ranges: [[5000, 6000]] }],
+            gate: { allowed: true, blockers: [], warnings: [elsewhere] },
+          }),
+        ),
+      ]);
+      await act(async () => {
+        await client.invalidateQueries();
+      });
+
+      await within(dialog).findByRole('button', { name: 'Review the new plan' });
+      const warnings = within(dialog).getByRole('list', { name: 'Placement warnings' });
+      expect(warnings).toHaveTextContent(coverage.detail);
+      expect(warnings).not.toHaveTextContent(elsewhere.detail);
+    });
+
     it('says a running migration holds the plan back', async () => {
       await show([hotShard(plan({ execution: { available: false, blockedBy: 'migration_running' } }))]);
 
@@ -355,6 +621,42 @@ describe('RebalanceSuggestion', () => {
       const region = await panel();
       expect(within(region).queryByRole('button', { name: 'Run this plan' })).toBeNull();
       expect(region).toHaveTextContent('BetterDB does not run it.');
+    });
+
+    it('shows a read-only member the safety checks without a run button', async () => {
+      canMutate.mockReturnValue(false);
+      await show([
+        hotShard(
+          plan({
+            execution: { available: false, blockedBy: 'gate' },
+            gate: { allowed: false, blockers: [fork], warnings: [coverage] },
+          }),
+        ),
+      ]);
+
+      const blocked = await panel();
+      expect(within(blocked).getByRole('list', { name: 'Placement blockers' })).toHaveTextContent(
+        fork.detail,
+      );
+      expect(within(blocked).getByRole('list', { name: 'Placement warnings' })).toHaveTextContent(
+        coverage.detail,
+      );
+      cleanup();
+
+      await show([
+        hotShard(
+          plan({
+            execution: { available: true },
+            gate: { allowed: true, blockers: [], warnings: [coverage] },
+          }),
+        ),
+      ]);
+
+      const runnable = await panel();
+      expect(within(runnable).getByRole('list', { name: 'Placement warnings' })).toHaveTextContent(
+        coverage.detail,
+      );
+      expect(within(runnable).queryByRole('button', { name: 'Run this plan' })).toBeNull();
     });
 
     it('says how to turn running on for a Valkey 9 plan', async () => {
@@ -480,6 +782,7 @@ describe('RebalanceSuggestion', () => {
             { code: 'fewer_replicas', shardId: TARGET },
             { code: 'target_memory', shardId: TARGET, memoryShare: 0.874 },
             { code: 'memory_unknown', shardId: TARGET },
+            { code: 'memory_unlimited', shardId: TARGET },
           ],
         }),
       ),
@@ -493,6 +796,7 @@ describe('RebalanceSuggestion', () => {
       'Shard 9c4e1b7a has fewer replicas than the hot shard.',
       'Shard 9c4e1b7a would be at about 87% of its memory limit after the move.',
       'The memory room of shard 9c4e1b7a is not known.',
+      'Shard 9c4e1b7a has no maxmemory limit, so BetterDB cannot check that the moved keys fit.',
     ]);
   });
 
@@ -593,8 +897,176 @@ describe('RebalanceSuggestion', () => {
       'Client-side caching for the hot keys.',
       'Reads from replicas.',
       'Splitting the hot key into several keys.',
+      'Moving slot 9189 to a shard of its own (Isolate). This is advice: BetterDB does not run it.',
     ]);
     expect(within(region).queryByRole('table')).not.toBeInTheDocument();
+  });
+
+  it('advises moving each of several hot slots to a shard of its own', async () => {
+    await show([
+      hotShard(
+        noPlan('key_level', [
+          { slot: 5, shareOfShard: 0.45 },
+          { slot: 9, shareOfShard: 0.41 },
+        ]),
+      ),
+    ]);
+
+    const options = within(within(await panel()).getByRole('list', { name: 'What can help' }))
+      .getAllByRole('listitem')
+      .map((item) => item.textContent);
+    expect(options).toContain(
+      'Moving slots 5 and 9 each to a shard of its own (Isolate). This is advice: BetterDB does not run it.',
+    );
+  });
+
+  it('gives no Isolate advice when no slot stands out', async () => {
+    await show([hotShard(noPlan('key_level'))]);
+
+    expect(await panel()).not.toHaveTextContent('Isolate');
+  });
+
+  function hashTags(
+    overrides: Partial<NonNullable<HotShardDetail['advice']>['hashTags']> = {},
+  ): HotShardDetail['advice'] {
+    return {
+      hashTags: {
+        tags: [],
+        slotsSampled: 1,
+        keyCountOutliers: [],
+        keyCountOutlierFactor: 20,
+        medianKeyCount: 30,
+        ...overrides,
+      },
+    };
+  }
+
+  it('names the hash tag behind a hot slot and how to split it', async () => {
+    await show([
+      hotShard(noPlan('key_level', [{ slot: 9189, shareOfShard: 0.81 }]), {
+        advice: hashTags({
+          tags: [{ slot: 9189, tag: 'cart', share: 0.92, keysSampled: 500, keysWithTag: 460 }],
+        }),
+      }),
+    ]);
+
+    const advice = within(await panel()).getByText(/share the hash tag/);
+    expect(advice).toHaveTextContent(
+      '92% of the sampled keys in slot 9189 share the hash tag {cart}. ' +
+        'Splitting that tag in the application spreads them across slots.',
+    );
+    expect(advice).toHaveClass('break-words');
+  });
+
+  it('shows an unsafe hash tag escaped and cut, and at most three tags', async () => {
+    const tags = ['say "hi"\n', 'k'.repeat(80), 'c', 'd'].map((tag, i) => ({
+      slot: i,
+      tag,
+      share: 1,
+      keysSampled: 10,
+      keysWithTag: 10,
+    }));
+    await show([hotShard(noPlan('key_level'), { advice: hashTags({ tags }) })]);
+
+    const advice = within(await panel()).getByText(/share the hash tag/);
+    expect(advice).toHaveTextContent('{say \\"hi\\"\\x0a}');
+    expect(advice).toHaveTextContent(`{${'k'.repeat(64)}…}`);
+    expect(advice).toHaveTextContent('{c}');
+    expect(advice).not.toHaveTextContent('{d}');
+    expect(advice).toHaveTextContent('Splitting those tags');
+  });
+
+  it('names a slot holding far more keys than the median slot', async () => {
+    await show([
+      hotShard(plan(), {
+        advice: hashTags({ keyCountOutliers: [{ slot: 4, keyCount: 1200, ratio: 40 }] }),
+      }),
+    ]);
+
+    expect(await panel()).toHaveTextContent('Slot 4 holds 1200 keys, 40x the median slot.');
+  });
+
+  it('gives the factor the advice carries for crowded slots', async () => {
+    await show([
+      hotShard(plan(), {
+        advice: hashTags({
+          keyCountOutlierFactor: 25,
+          keyCountOutliers: [
+            { slot: 4, keyCount: 1200, ratio: 40 },
+            { slot: 2, keyCount: 750, ratio: 25 },
+          ],
+        }),
+      }),
+    ]);
+
+    expect(await panel()).toHaveTextContent(
+      'Slots 4 (1200 keys, 40x) and 2 (750 keys, 25x) each hold at least 25x the median slot.',
+    );
+  });
+
+  it('says the median slot is empty instead of giving a ratio', async () => {
+    await show([
+      hotShard(plan(), {
+        advice: hashTags({
+          medianKeyCount: 0,
+          keyCountOutliers: [
+            { slot: 4, keyCount: 1200, ratio: null },
+            { slot: 2, keyCount: 1100, ratio: null },
+          ],
+        }),
+      }),
+    ]);
+
+    expect(await panel()).toHaveTextContent(
+      'Slots 4 (1200 keys) and 2 (1100 keys) are crowded, while the median slot holds none.',
+    );
+  });
+
+  it('says nothing about hash tags without a finding', async () => {
+    await show([
+      hotShard(noPlan('key_level'), {
+        advice: hashTags({ note: 'the monitoring user may not run CLUSTER GETKEYSINSLOT' }),
+      }),
+    ]);
+
+    const region = await panel();
+    expect(region).not.toHaveTextContent('hash tag');
+    expect(region).not.toHaveTextContent('GETKEYSINSLOT');
+  });
+
+  it('hides plans in Observe mode', async () => {
+    await show([hotShard(plan({ execution: { available: true } }))], { mode: 'observe' });
+
+    await waitFor(() => expect(getHotShards).toHaveBeenCalled());
+    await act(async () => {});
+    expect(screen.queryByRole('region', { name: /hot shard 3f2a9c1e/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('table')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Run this plan' })).not.toBeInTheDocument();
+  });
+
+  it('keeps the advice for a shard without a plan in Observe mode', async () => {
+    await show([hotShard(noPlan('key_level', [{ slot: 9189, shareOfShard: 0.81 }]))], {
+      mode: 'observe',
+    });
+
+    expect(await panel()).toHaveTextContent('Rebalancing will not help');
+  });
+
+  it('shows the plan and its run button in Recommend mode', async () => {
+    await show([hotShard(plan({ execution: { available: true } }))], { mode: 'recommend' });
+
+    const region = await panel();
+    expect(within(region).getByRole('table')).toBeInTheDocument();
+    expect(within(region).getByRole('button', { name: 'Run this plan' })).toBeInTheDocument();
+  });
+
+  it('shows the plan without its run button when running is held back', async () => {
+    await show([hotShard(plan({ execution: { available: true } }))], { runnable: false });
+
+    const region = await panel();
+    expect(within(region).getByRole('table')).toBeInTheDocument();
+    expect(region).toHaveTextContent('BetterDB does not run it.');
+    expect(within(region).queryByRole('button', { name: 'Run this plan' })).toBeNull();
   });
 
   it('says several slots are the load when no single one is', async () => {
@@ -621,12 +1093,13 @@ describe('RebalanceSuggestion', () => {
   });
 
   it.each([
-    ['cluster_hot', 'No other shard has room for this load. Consider adding a shard.'],
+    ['cluster_hot', 'No other shard has room for this load. See the scaling recommendation for this cluster.'],
     [
       'too_many_targets',
       'This load would have to be spread over too many shards for one suggestion.',
     ],
     ['no_target', 'No other primary can take slots.'],
+    ['source_excluded', 'The placement policy excludes this shard, so no slots move off it.'],
     [
       'unhealthy_node',
       'A primary that owns slots is failed or suspect. A suggestion comes back when it is healthy again.',

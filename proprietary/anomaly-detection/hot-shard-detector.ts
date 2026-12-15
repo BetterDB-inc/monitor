@@ -1,5 +1,7 @@
+import type { ServedClusterNodeRef } from '@betterdb/shared';
 import type { ShardLoad, ShardLoadSample, SlotLoadRate } from '@app/cluster/shard-load';
 import { median } from '../latency-regression/regression-detector';
+import type { HashTagAdvice } from './hash-tag-advisor';
 import { type HotShardKey, type HotShardKeyDetail, describeHotKeys } from './hot-shard-keys';
 import type { RebalanceVerdict } from './rebalance-planner';
 
@@ -39,6 +41,10 @@ export interface HotShardSlot {
   shareOfShard: number;
 }
 
+export interface HotShardAdvice {
+  hashTags: HashTagAdvice;
+}
+
 export interface HotShardDetail extends HotShardKeyDetail {
   eventId: string;
   captureAvailable: boolean;
@@ -50,8 +56,11 @@ export interface HotShardDetail extends HotShardKeyDetail {
   cpu: HotShardLoad;
   network: HotShardNetwork;
   topSlots: HotShardSlot[];
+  advice?: HotShardAdvice;
   rebalance?: RebalanceVerdict;
 }
+
+export type ServedHotShardDetail = HotShardDetail & { node?: ServedClusterNodeRef };
 
 function networkOf(shard: ShardLoad): number {
   return shard.networkBytesInPerSecond + shard.networkBytesOutPerSecond;
@@ -59,6 +68,10 @@ function networkOf(shard: ShardLoad): number {
 
 export function hotShardRatio(cpuUsecPerSecond: number, cpuMedian: number): number {
   return cpuUsecPerSecond / Math.max(cpuMedian, NEAR_IDLE_CPU_USEC_PER_SECOND);
+}
+
+export function hotShardShare(cpuUsecPerSecond: number, cpuTotal: number, shards: number): number {
+  return cpuUsecPerSecond / Math.max(cpuTotal, shards * NEAR_IDLE_CPU_USEC_PER_SECOND);
 }
 
 export function hotShardSignature(shardId: string): string {

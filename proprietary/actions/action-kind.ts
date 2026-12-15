@@ -1,0 +1,65 @@
+import type {
+  Action,
+  ActionBlocker,
+  ActionCommand,
+  ActionKindSupport,
+  ActionNodeResult,
+  ActionPayload,
+  ActionResult,
+  NativeActionKind,
+} from '@betterdb/shared';
+
+export const ACTION_KINDS_REGISTRY = 'ACTION_KINDS_REGISTRY';
+
+export interface ActionDraft {
+  findingKey: string;
+  title: string;
+  reason: string;
+  nodeIds: string[];
+  commands: ActionCommand[];
+  payload: ActionPayload;
+}
+
+// Recorded before a command goes out, so a process that dies before the answer leaves a trace.
+export const ACTION_SENDING_NOTE = 'The command was sent; its answer is not recorded yet.';
+
+export interface ActionRunContext {
+  now(): number;
+  // Stores the latest result of a node; a later note for the same node replaces it.
+  note(result: ActionNodeResult): Promise<void>;
+}
+
+export interface ActionGateChecks {
+  clusterState: boolean;
+  allNodesReachable: boolean;
+}
+
+export interface ActionKindHandler {
+  readonly kind: NativeActionKind;
+  readonly label: string;
+  readonly description: string;
+  readonly anonymousApprove: boolean;
+  readonly gateChecks: ActionGateChecks;
+
+  support(connectionId: string): Promise<ActionKindSupport>;
+  discover(connectionId: string): Promise<ActionDraft[]>;
+  validate(action: Action): Promise<ActionBlocker[]>;
+  execute(action: Action, context: ActionRunContext): Promise<ActionResult>;
+  // After an interrupted run: is the change in place now? null when that can't be read.
+  inPlace(action: Action): Promise<boolean | null>;
+  revert(action: Action): ActionDraft | null;
+  // True when a new draft is a newer version of an open proposal for the same problem.
+  replaces?(existing: Action, draft: ActionDraft): boolean;
+  // True when a recently rejected or reverted action keeps a new draft from being proposed.
+  // Without it, the same finding key or replaces decides.
+  rejectionCovers?(rejected: Action, draft: ActionDraft): boolean;
+  // Folds the options an admin chose at approval into the payload.
+  withApproval?(action: Action, options: ActionApproveOptions): Action['payload'];
+  // What "stop proposing this" switches off for good on the cluster; null when not offered.
+  ignoreKeyOf?(action: Action): string | null;
+  ignoreLabelOf?(key: string): string;
+}
+
+export interface ActionApproveOptions {
+  persist?: boolean;
+}

@@ -1,3 +1,4 @@
+import type { ClusterNodeRef, ServedClusterNodeRef } from '@betterdb/shared';
 import type { StoredAnomalyEvent } from '@app/common/interfaces/storage-port.interface';
 import type { RegressionKind } from '../latency-regression/types';
 import type { RetryAmplificationContributor } from './retry-amplification-attribution';
@@ -75,6 +76,7 @@ export enum MetricType {
   RESHARD_SHARD_SKEW = 'reshard_shard_skew',
   HOT_SHARD = 'hot_shard',
   TOPOLOGY_DIVERGENCE = 'topology_divergence',
+  PARTIAL_MEMBERSHIP = 'partial_membership',
   RETRY_AMPLIFICATION = 'retry_amplification',
   ERROR_REPLIES = 'error_replies',
   REPLICATION_DIVERGENCE = 'replication_divergence',
@@ -82,6 +84,8 @@ export enum MetricType {
   RESYNC_ESCALATION = 'resync_escalation',
   SLOT_MIGRATION = 'slot_migration',
   SLOT_MIGRATION_STUCK = 'slot_migration_stuck',
+  PLACEMENT_ACTION = 'placement_action',
+  PLACEMENT_ROLLBACK = 'placement_rollback',
 }
 
 /**
@@ -127,6 +131,7 @@ export const METRICS_HANDLED_OUTSIDE_EXTRACTOR: ReadonlySet<MetricType> = new Se
   MetricType.RESHARD_SHARD_SKEW,
   MetricType.HOT_SHARD,
   MetricType.TOPOLOGY_DIVERGENCE,
+  MetricType.PARTIAL_MEMBERSHIP,
   MetricType.RETRY_AMPLIFICATION,
   MetricType.ERROR_REPLIES,
   MetricType.REPLICATION_DIVERGENCE,
@@ -134,6 +139,8 @@ export const METRICS_HANDLED_OUTSIDE_EXTRACTOR: ReadonlySet<MetricType> = new Se
   MetricType.RESYNC_ESCALATION,
   MetricType.SLOT_MIGRATION,
   MetricType.SLOT_MIGRATION_STUCK,
+  MetricType.PLACEMENT_ACTION,
+  MetricType.PLACEMENT_ROLLBACK,
 ]);
 
 /**
@@ -167,6 +174,12 @@ export enum AnomalySeverity {
   CRITICAL = 'critical',
 }
 
+export const SEVERITY_RANK: Record<AnomalySeverity, number> = {
+  [AnomalySeverity.INFO]: 0,
+  [AnomalySeverity.WARNING]: 1,
+  [AnomalySeverity.CRITICAL]: 2,
+};
+
 export enum AnomalyType {
   SPIKE = 'spike',
   DROP = 'drop',
@@ -193,6 +206,9 @@ export enum AnomalyPattern {
   RETRY_STORM = 'retry_storm',
   BACKLOG_EXHAUSTION = 'backlog_exhaustion',
   RESHARD_DIVERGENCE_PRESSURE = 'reshard_divergence_pressure',
+  HOT_SHARD_LATENCY = 'hot_shard_latency',
+  MIGRATION_REDIRECTS = 'migration_redirects',
+  MEMBERSHIP_FAILOVER = 'membership_failover',
   UNKNOWN = 'unknown',
 }
 
@@ -241,6 +257,11 @@ export function isRetryTrigger(value: unknown): value is RetryAmplificationTrigg
   return typeof value === 'string' && RETRY_AMPLIFICATION_TRIGGERS.has(value);
 }
 
+export interface FleetEventFilter {
+  includeMembers?: boolean;
+  episodeId?: string;
+}
+
 export interface AnomalyEvent {
   id: string;
   timestamp: number;
@@ -257,6 +278,13 @@ export interface AnomalyEvent {
   relatedMetrics?: MetricType[];
   replicaAddr?: string;
   nodeAddr?: string;
+  node?: ClusterNodeRef;
+  nodeSubject?: { nodeId: string; address?: string };
+  /**
+   * Another node the event is about besides `node`: the target of a slot migration.
+   * Used to match rules with `sameShard`; not stored with the event.
+   */
+  peerNode?: { nodeId: string; shardId?: string };
   dedupeKey?: string;
   commands?: string[];
   eventSequence?: number;
@@ -265,6 +293,11 @@ export interface AnomalyEvent {
   resolvedAt?: number;
   connectionId?: string;
   scopeId?: string;
+  fleetEpisodeId?: string;
+  clusterWide?: boolean;
+  affectedConnections?: number;
+  scopeConnections?: number;
+  fleetJoinedLate?: boolean;
   /**
    * Set only by synthetic-event constructors (e.g.
    * createControlPlaneSaturationEvent) to mark an event that represents a
@@ -319,6 +352,8 @@ export interface BufferStats {
   isReady: boolean;
 }
 
+export const DEFAULT_LEVEL_SHIFT_SAMPLES = 30;
+
 export interface SpikeDetectorConfig {
   warningZScore?: number;
   criticalZScore?: number;
@@ -327,6 +362,10 @@ export interface SpikeDetectorConfig {
   consecutiveRequired?: number;
   cooldownMs?: number;
   detectDrops?: boolean;
+  minAbsoluteChange?: number;
+  minRelativeChange?: number;
+  minStdDev?: number;
+  levelShiftSamples?: number;
 }
 
 export interface AnomalySummary {
@@ -392,7 +431,7 @@ export interface FanoutCoverage {
   unreachable: number;
   /** Primaries that refused the credentials (WRONGPASS, NOAUTH, NOPERM). */
   authFailed: number;
-  /** Primaries past the per-connection cap that no other connection checks. */
+  /** Primaries the rotation has not read yet; none once the first sweep ends. */
   skipped: number;
   /** Primaries the topology lists that the connection does not dial (see `reason`). */
   notDialed: number;
@@ -404,8 +443,12 @@ export interface FanoutCoverage {
   reason: FanoutCoverageReason | null;
   /** The connection goes through an SSH tunnel, which the per-node reads do not use. */
   tunnelled: boolean;
-  /** Most primaries one connection checks. */
+  /** Most primaries one connection reads per poll. */
   targetLimit: number;
+  /** How long the connection takes to read every primary once. */
+  sweepMs: number;
+  /** Polls one sweep takes: more than 1 while the primaries are read in rotation. */
+  sweepPolls: number;
   /** Per-primary connect and INFO timeout. */
   timeoutMs: number;
   timestamp: number;
@@ -426,6 +469,18 @@ export interface AnomalyEventSink {
 export const ANOMALY_WEBHOOK_SINK = 'ANOMALY_WEBHOOK_SINK';
 
 export interface AnomalyWebhookSink {
-  dispatchAnomalyWebhook(anomaly: StoredAnomalyEvent): Promise<void>;
+  /**
+   * `alsoScopedTo` lists the other connections of the cluster for an alert that
+   * one connection raises for all of them. Their scoped webhooks receive it too.
+   */
+  dispatchAnomalyWebhook(anomaly: StoredAnomalyEvent, alsoScopedTo?: readonly string[]): Promise<void>;
+  /** Sends the alert only to the webhooks scoped to these connections. */
+  dispatchScopedAnomalyWebhook(anomaly: StoredAnomalyEvent, connectionIds: readonly string[]): Promise<void>;
   dispatchSequenceWebhook(group: CorrelatedAnomalyGroup): Promise<void>;
 }
+
+export type ServedAnomalyEvent = Omit<AnomalyEvent, 'node'> & { node?: ServedClusterNodeRef };
+
+export type ServedCorrelatedAnomalyGroup = Omit<CorrelatedAnomalyGroup, 'anomalies'> & {
+  anomalies: ServedAnomalyEvent[];
+};

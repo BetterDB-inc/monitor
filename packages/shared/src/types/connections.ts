@@ -1,3 +1,5 @@
+import type { AgentIdentity } from './agent-protocol';
+
 /**
  * Credential status for connections
  */
@@ -215,6 +217,12 @@ export interface DatabaseConnectionConfig {
   credentialStatus?: CredentialStatus;
   /** Error message when credentials are invalid */
   credentialError?: string;
+  /**
+   * Set at runtime on agent connections whose agent asked for read-only: the
+   * server refuses state-changing commands on them (see checkAgentReadOnly).
+   */
+  readOnly?: boolean;
+  agentIdentity?: AgentIdentity;
 }
 
 /**
@@ -388,6 +396,8 @@ export interface ConnectionCapabilities {
   supportsSlotStats?: boolean;
   clusterEnabled?: boolean;
   isSentinel?: boolean;
+  /** valkey-proxy in front of a cluster, presenting it as one server. */
+  isProxy?: boolean;
 }
 
 /**
@@ -432,8 +442,12 @@ export interface ConnectionStatus {
   updatedAt?: number;
   isConnected: boolean;
   connectionType?: 'direct' | 'agent' | 'external';
+  /** True on agent connections where state-changing actions are refused. */
+  readOnly?: boolean;
+  dialsDataNodes?: boolean;
   autoRegisterNodes?: boolean;
   membership?: TopologyMembership;
+  agentIdentity?: AgentIdentity;
   nodeAvailabilityZones?: NodeAvailabilityZones;
   capabilities?: ConnectionCapabilities;
   runtimeCapabilities?: import('./health').RuntimeCapabilities;

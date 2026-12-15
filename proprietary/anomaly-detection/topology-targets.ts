@@ -92,6 +92,42 @@ export function sentinelTargets(
   return scopeOf(targets, down);
 }
 
+export function withHeldTargets(
+  scope: TopologyScope,
+  held: TopologyScope | undefined,
+  isRegistered: RegisteredAddress,
+  listed: readonly ClusterNode[] = [],
+): TopologyScope {
+  if (!held) return scope;
+  const listedIds = new Set(listed.map((node) => node.id));
+  const listedAddrs = new Set(
+    listed.flatMap((node) => {
+      const address = splitHostPort(node.address);
+      return address ? [`${address.host}:${address.port}`] : [];
+    }),
+  );
+  const isListed = (addr: string, nodeId?: string): boolean =>
+    listedAddrs.has(addr) || (nodeId !== undefined && listedIds.has(nodeId));
+  const isLeftOut = (addr: string, nodeId?: string): boolean => {
+    const address = splitHostPort(addr);
+    return (
+      scope.members.has(addr) ||
+      !address ||
+      isListed(addr, nodeId) ||
+      isRegistered(address.host, address.port, nodeId)
+    );
+  };
+  const reachable = new Map(scope.targets.map((target) => [target.addr, target]));
+  const down = new Set([...scope.members].filter((addr) => !reachable.has(addr)));
+  for (const target of held.targets) {
+    if (!isLeftOut(target.addr, target.nodeId)) reachable.set(target.addr, target);
+  }
+  for (const addr of held.members) {
+    if (!reachable.has(addr) && !isLeftOut(addr)) down.add(addr);
+  }
+  return scopeOf(reachable, down);
+}
+
 function scopeOf(reachable: Map<string, TopologyTarget>, down: Set<string>): TopologyScope {
   const targets = [...reachable.values()].sort((a, b) => a.addr.localeCompare(b.addr));
   const unreachable = [...down].filter((addr) => !reachable.has(addr));
@@ -110,7 +146,7 @@ export class TopologyTargetClaims {
   private owners = new Map<string, TargetOwner>();
 
   /**
-   * Claims up to `limit` free targets, and every free `down` address: a
+   * Claims every free target, and every free `down` address: a
    * primary the topology flags as down is not read, but whoever holds it is
    * the one connection that counts it unreachable. A primary held only as
    * down is free to a connection whose topology still reaches it (`fail?` and
@@ -125,11 +161,9 @@ export class TopologyTargetClaims {
     targets: TopologyTarget[],
     now: number,
     staleMs: number,
-    limit = TOPOLOGY_TARGET_LIMIT,
     down: Iterable<string> = [],
   ): TopologyTarget[] {
-    const free = targets.filter((target) => this.isFreeFor(connectionId, target.addr, now, staleMs));
-    const claimed = free.slice(0, limit);
+    const claimed = targets.filter((target) => this.isFreeFor(connectionId, target.addr, now, staleMs));
     const freeDown = [...down].filter((addr) => !this.heldByOther(connectionId, addr, now, staleMs));
     const takeovers = new Set<string>();
     const wanted = new Map<string, boolean>(freeDown.map((addr): [string, boolean] => [addr, true]));

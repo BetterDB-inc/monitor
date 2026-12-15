@@ -175,6 +175,13 @@ export class WebhooksService {
   }
 
   /**
+   * Get webhooks for an event that are scoped to a connection, across all connections
+   */
+  async getScopedWebhooksByEvent(event: WebhookEventType): Promise<Webhook[]> {
+    return this.storageClient.getScopedWebhooksByEvent(event);
+  }
+
+  /**
    * Update a webhook
    */
   async updateWebhook(id: string, dto: UpdateWebhookDto): Promise<Webhook> {

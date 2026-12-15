@@ -263,6 +263,17 @@ describe('envSchema', () => {
     );
   });
 
+  describe('PLACEMENT_ACTION_RETENTION_DAYS validation', () => {
+    it('should accept a whole number of days or a blank value', () => {
+      expect(envSchema.safeParse({ PLACEMENT_ACTION_RETENTION_DAYS: '365' }).success).toBe(true);
+      expect(envSchema.safeParse({ PLACEMENT_ACTION_RETENTION_DAYS: ' ' }).success).toBe(true);
+    });
+
+    it.each(['1e2', '0', '-5', '90days'])('should reject %s', (value) => {
+      expect(envSchema.safeParse({ PLACEMENT_ACTION_RETENTION_DAYS: value }).success).toBe(false);
+    });
+  });
+
   describe('boolean transforms', () => {
     it('should transform AI_ENABLED to true when "true"', () => {
       const result = envSchema.safeParse({ AI_ENABLED: 'true' });
@@ -317,6 +328,25 @@ describe('envSchema', () => {
         expect(disabled.data.ANOMALY_SLOWLOG_IGNORE_COMMANDS).toBe(
           'cluster|slot-stats,latency|histogram',
         );
+      }
+    });
+
+    it('keeps an empty LATENCY_REGRESSION_IGNORE_COMMANDS apart from an unset one', () => {
+      const defaults = envSchema.safeParse({});
+      expect(defaults.success).toBe(true);
+      if (defaults.success) {
+        expect(defaults.data.LATENCY_REGRESSION_IGNORE_COMMANDS).toBeUndefined();
+        expect(defaults.data.LATENCY_REGRESSION_EXTRA_IGNORE_COMMANDS).toBe('');
+      }
+
+      const set = envSchema.safeParse({
+        LATENCY_REGRESSION_IGNORE_COMMANDS: '',
+        LATENCY_REGRESSION_EXTRA_IGNORE_COMMANDS: 'my|admincmd,client|*',
+      });
+      expect(set.success).toBe(true);
+      if (set.success) {
+        expect(set.data.LATENCY_REGRESSION_IGNORE_COMMANDS).toBe('');
+        expect(set.data.LATENCY_REGRESSION_EXTRA_IGNORE_COMMANDS).toBe('my|admincmd,client|*');
       }
     });
 

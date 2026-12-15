@@ -39,6 +39,13 @@ export enum WebhookEventType {
   MONITOR_SESSION_SKIPPED = 'monitor.session.skipped',
   MONITOR_TRIGGER_CREATED = 'monitor.trigger.created',
   RETRY_AMPLIFICATION_DETECTED = 'retry_amplification.detected',
+  PLACEMENT_ACTION_STARTED = 'placement.action.started',
+  PLACEMENT_ACTION_PROPOSED = 'placement.action.proposed',
+  PLACEMENT_ACTION_COMPLETED = 'placement.action.completed',
+  PLACEMENT_ACTION_ROLLED_BACK = 'placement.action.rolled_back',
+  PLACEMENT_MODE_CHANGED = 'placement.mode.changed',
+  SCALE_RECOMMENDED = 'scale.recommended',
+  SCALE_RECOMMENDATION_CLEARED = 'scale.recommendation_cleared',
 }
 
 // Injection tokens for proprietary webhook services
@@ -84,6 +91,13 @@ export const PRO_EVENTS: WebhookEventType[] = [
   WebhookEventType.MONITOR_TRIGGER_CREATED,
   WebhookEventType.CVE_CRITICAL_DETECTED,
   WebhookEventType.RETRY_AMPLIFICATION_DETECTED,
+  WebhookEventType.PLACEMENT_ACTION_STARTED,
+  WebhookEventType.PLACEMENT_ACTION_PROPOSED,
+  WebhookEventType.PLACEMENT_ACTION_COMPLETED,
+  WebhookEventType.PLACEMENT_ACTION_ROLLED_BACK,
+  WebhookEventType.PLACEMENT_MODE_CHANGED,
+  WebhookEventType.SCALE_RECOMMENDED,
+  WebhookEventType.SCALE_RECOMMENDATION_CLEARED,
 ];
 
 export const ENTERPRISE_EVENTS: WebhookEventType[] = [
@@ -105,6 +119,20 @@ import type { CveWebhookFindingSummary } from '../types/cve';
 import type { MetricKind } from '../types/metric-forecasting.types';
 import type { KvCacheEvictionRiskData, KvCacheHitRateLowData } from '../types/kv-cache.types';
 import type { ScalingReadinessLowData } from '../types/scaling-readiness.types';
+import type {
+  ScaleRecommendationClearedWebhookData,
+  ScaleRecommendationWebhookData,
+} from '../types/scale-recommendation.types';
+import type { ServedClusterNodeRef } from '../utils/cluster-node-link';
+import type {
+  PlacementActionKind,
+  PlacementApprover,
+  PlacementMode,
+  PlacementModeChangeReason,
+  PlacementRedirectNode,
+  PlacementVerdictKind,
+  PlacementWorseNode,
+} from '../types/placement.types';
 export { Tier };
 
 /**
@@ -145,6 +173,13 @@ export const WEBHOOK_EVENT_TIERS: Record<WebhookEventType, Tier> = {
   [WebhookEventType.DATA_LOSS_DETECTED]: Tier.pro,
   [WebhookEventType.LATENCY_REGRESSION_DETECTED]: Tier.pro,
   [WebhookEventType.RETRY_AMPLIFICATION_DETECTED]: Tier.pro,
+  [WebhookEventType.PLACEMENT_ACTION_STARTED]: Tier.pro,
+  [WebhookEventType.PLACEMENT_ACTION_PROPOSED]: Tier.pro,
+  [WebhookEventType.PLACEMENT_ACTION_COMPLETED]: Tier.pro,
+  [WebhookEventType.PLACEMENT_ACTION_ROLLED_BACK]: Tier.pro,
+  [WebhookEventType.PLACEMENT_MODE_CHANGED]: Tier.pro,
+  [WebhookEventType.SCALE_RECOMMENDED]: Tier.pro,
+  [WebhookEventType.SCALE_RECOMMENDATION_CLEARED]: Tier.pro,
   [WebhookEventType.INFERENCE_SLA_BREACH]: Tier.pro,
   [WebhookEventType.MONITOR_TRIGGER_CREATED]: Tier.pro,
   [WebhookEventType.CVE_CRITICAL_DETECTED]: Tier.pro,
@@ -261,7 +296,7 @@ export interface WebhookThresholds {
   memoryCriticalPercent?: number; // Default: 90
   connectionCriticalPercent?: number; // Default: 90
   complianceMemoryPercent?: number; // Default: 80
-  slowlogCount?: number; // Default: 100
+  slowlogCount?: number; // New entries in 5 minutes. Default: 100
   replicationLagSeconds?: number; // Default: 10
   latencySpikeMs?: number; // Default: 0 (baseline)
   connectionSpikeCount?: number; // Default: 0 (baseline)
@@ -368,6 +403,7 @@ export interface ReplicationDivergenceData {
   timestamp: number;
   instance: WebhookInstanceInfo;
   connectionId?: string;
+  node?: ServedClusterNodeRef;
 }
 
 export interface ReplicationReplicaView {
@@ -384,6 +420,7 @@ export interface ReplicationRecoveredData {
   timestamp: number;
   instance: WebhookInstanceInfo;
   connectionId?: string;
+  node?: ServedClusterNodeRef;
 }
 
 /**
@@ -395,6 +432,12 @@ export interface LatencyRegressionDetectedData {
   currentVersion: string;
   commands: LatencyRegressionCommand[];
   topologyRefreshCorrelated: boolean;
+  /**
+   * 'interval': P99s from LATENCY HISTOGRAM deltas, pooled per command until a sample holds at
+   * least 1000 calls. 'cumulative': INFO latencystats values since server start (no usable
+   * histogram data). Defaults to 'cumulative'.
+   */
+  basis?: 'interval' | 'cumulative';
   /** Current value of prefetch-batch-max-size on Valkey 9+, null if unreadable. */
   prefetchBatchMaxSize?: number | null;
   runbook: string[];
@@ -424,6 +467,81 @@ export interface RetryAmplificationDetectedData {
   timestamp: number;
   instance: WebhookInstanceInfo;
   connectionId?: string;
+  node?: ServedClusterNodeRef;
+}
+
+export interface PlacementActionStartedData {
+  actionId: string;
+  kind: PlacementActionKind;
+  mode: PlacementMode;
+  approvedBy: PlacementApprover['source'] | null;
+  sourceShardId: string;
+  moves: Array<{ targetShardId: string; targetAddr: string; slots: number }>;
+  slots: number;
+  message: string;
+  timestamp: number;
+  instance: WebhookInstanceInfo;
+  connectionId?: string;
+  node?: ServedClusterNodeRef;
+}
+
+export interface PlacementActionProposedData {
+  actionId: string;
+  sourceShardId: string;
+  moves: Array<{ targetShardId: string; targetAddr: string; slots: number }>;
+  slots: number;
+  message: string;
+  expiresAt: number;
+  timestamp: number;
+  instance: WebhookInstanceInfo;
+  connectionId?: string;
+}
+
+export interface PlacementActionCompletedData {
+  actionId: string;
+  kind: PlacementActionKind;
+  state: 'succeeded' | 'ineffective' | 'inconclusive';
+  verdict: PlacementVerdictKind;
+  projectedDrop: number | null;
+  actualDrop: number | null;
+  windowMinutes: number | null;
+  worse: PlacementWorseNode[];
+  redirects?: PlacementRedirectNode[];
+  sourceShardId: string;
+  moves: Array<{ targetShardId: string; targetAddr: string; slots: number }>;
+  slots: number;
+  message: string;
+  timestamp: number;
+  instance: WebhookInstanceInfo;
+  connectionId?: string;
+  node?: ServedClusterNodeRef;
+}
+
+export interface PlacementActionRolledBackData {
+  actionId: string;
+  rollbackActionId: string | null;
+  state: 'rolled_back' | 'rollback_failed' | 'rollback_blocked' | 'aborted';
+  trigger: 'verdict' | 'admin' | 'guard';
+  worse: PlacementWorseNode[];
+  sourceShardId: string;
+  moves: Array<{ targetShardId: string; targetAddr: string; slots: number }>;
+  slots: number;
+  message: string;
+  timestamp: number;
+  instance: WebhookInstanceInfo;
+  connectionId?: string;
+  node?: ServedClusterNodeRef;
+}
+
+export interface PlacementModeChangedData {
+  connectionId: string;
+  from: PlacementMode;
+  to: PlacementMode;
+  reason: PlacementModeChangeReason;
+  actor: { via: string; userId: string; email: string | null };
+  detail: string | null;
+  timestamp: number;
+  instance: WebhookInstanceInfo;
 }
 
 /**
@@ -433,7 +551,9 @@ export interface RetryAmplificationDetectedData {
 export interface IWebhookEventsProService {
   isEnabled(): boolean;
   dispatchSlowlogThreshold(data: {
+    /** New slow log entries in the last `windowSeconds`, without BetterDB's own. */
     slowlogCount: number;
+    windowSeconds: number;
     threshold: number;
     timestamp: number;
     instance: WebhookInstanceInfo;
@@ -481,6 +601,7 @@ export interface IWebhookEventsProService {
     timestamp: number;
     instance: WebhookInstanceInfo;
     connectionId?: string;
+    alsoScopedTo?: ReadonlyArray<{ connectionId: string; instance: WebhookInstanceInfo }>;
   }): Promise<void>;
 
   /**
@@ -531,6 +652,7 @@ export interface IWebhookEventsProService {
     timestamp: number;
     instance: WebhookInstanceInfo;
     connectionId?: string;
+    node?: ServedClusterNodeRef;
   }): Promise<void>;
 
   dispatchFailoverCompleted(data: {
@@ -539,6 +661,7 @@ export interface IWebhookEventsProService {
     timestamp: number;
     instance: WebhookInstanceInfo;
     connectionId?: string;
+    node?: ServedClusterNodeRef;
   }): Promise<void>;
 
   dispatchDataLossDetected(data: {
@@ -553,11 +676,26 @@ export interface IWebhookEventsProService {
     timestamp: number;
     instance: WebhookInstanceInfo;
     connectionId?: string;
+    node?: ServedClusterNodeRef;
   }): Promise<void>;
 
   dispatchLatencyRegressionDetected(data: LatencyRegressionDetectedData): Promise<void>;
 
   dispatchRetryAmplificationDetected(data: RetryAmplificationDetectedData): Promise<void>;
+
+  dispatchPlacementActionStarted(data: PlacementActionStartedData): Promise<void>;
+
+  dispatchPlacementActionProposed(data: PlacementActionProposedData): Promise<void>;
+
+  dispatchPlacementActionCompleted(data: PlacementActionCompletedData): Promise<void>;
+
+  dispatchPlacementActionRolledBack(data: PlacementActionRolledBackData): Promise<void>;
+
+  dispatchPlacementModeChanged(data: PlacementModeChangedData): Promise<void>;
+
+  dispatchScaleRecommended(data: ScaleRecommendationWebhookData): Promise<void>;
+
+  dispatchScaleRecommendationCleared(data: ScaleRecommendationClearedWebhookData): Promise<void>;
 
   dispatchReplicationDivergence(data: ReplicationDivergenceData): Promise<void>;
 

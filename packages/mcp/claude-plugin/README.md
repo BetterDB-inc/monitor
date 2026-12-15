@@ -21,7 +21,7 @@ You need Node.js 20 or later and a running BetterDB Monitor. To run one locally,
 On native Windows (not WSL), Claude Code can't launch `npx` directly. If the server fails to connect, add it by hand instead of using the plugin, with your own URL and token:
 
 ```bash
-claude mcp add betterdb -e BETTERDB_URL=https://<workspace>.app.betterdb.com -e BETTERDB_TOKEN=<token> -- cmd /c npx -y @betterdb/mcp@1.6.0 --no-monitor-tools
+claude mcp add betterdb -e BETTERDB_URL=https://<workspace>.app.betterdb.com -e BETTERDB_TOKEN=<token> -- cmd /c npx -y @betterdb/mcp@1.7.0 --no-monitor-tools
 ```
 
 ## What it runs

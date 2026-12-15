@@ -136,6 +136,11 @@ const PAGE_STATES: Record<string, PageEmptyState> = {
     description:
       'Connect a source database to analyze its dataset and migrate to Valkey with verification at every step.',
   },
+  '/actions': {
+    headline: 'Approve changes in one place.',
+    description:
+      'Connect a database first - then the changes BetterDB proposes for it wait here for a decision.',
+  },
   '/cache-proposals': {
     headline: 'Let BetterDB tune your cache.',
     description:

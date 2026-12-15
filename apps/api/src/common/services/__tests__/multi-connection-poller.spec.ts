@@ -154,6 +154,27 @@ describe('MultiConnectionPoller external handling', () => {
   });
 });
 
+describe('MultiConnectionPoller failure logging', () => {
+  it('logs a failure repeated on every tick once, and when polls succeed again', async () => {
+    const { poller } = setup();
+    const logger = (poller as unknown as { logger: Logger }).logger;
+    const warn = jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const log = jest.spyOn(logger, 'log').mockImplementation(() => undefined);
+    jest.spyOn(logger, 'debug').mockImplementation(() => undefined);
+    poller.failing.add('d');
+    await poller.tickNow();
+    await poller.tickNow();
+    await poller.tickNow();
+    expect(warn.mock.calls.filter(([m]) => String(m).startsWith('Poll failed'))).toHaveLength(1);
+    poller.failing.delete('d');
+    await poller.tickNow();
+    expect(log).toHaveBeenCalledWith('Polls of d (h:6379) succeed again');
+    poller.failing.add('d');
+    await poller.tickNow();
+    expect(warn.mock.calls.filter(([m]) => String(m).startsWith('Poll failed'))).toHaveLength(2);
+  });
+});
+
 describe('MultiConnectionPoller teardown', () => {
   it('ignores a start() that races after onModuleDestroy', async () => {
     jest.useFakeTimers();
@@ -392,5 +413,159 @@ describe('MultiConnectionPoller getPolledConnectionIds', () => {
     release();
     await tick;
     expect(poller.coveredIds()).toEqual(['d', 'f']);
+  });
+});
+
+describe('MultiConnectionPoller slow lane', () => {
+  class ScriptedPoller extends TestPoller {
+    bound = 20;
+    readonly started: string[] = [];
+    readonly script = new Map<string, Array<() => Promise<void>>>();
+
+    protected getPollTimeoutMs(): number {
+      return this.bound;
+    }
+
+    protected async pollConnection(ctx: ConnectionContext): Promise<void> {
+      this.started.push(ctx.connectionId);
+      const next = this.script.get(ctx.connectionId)?.shift();
+      if (next) {
+        await next();
+      }
+      await super.pollConnection(ctx);
+    }
+
+    next(id: string, ...steps: Array<() => Promise<void>>): void {
+      this.script.set(id, steps);
+    }
+  }
+
+  const never = () => new Promise<void>(() => {});
+  const after = (ms: number) => () => new Promise<void>((resolve) => setTimeout(resolve, ms));
+  const timeoutFailure = () => Promise.reject(new Error('INFO timed out after 5000ms'));
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+  const build = (ids = ['slow', 'ok']) => {
+    let statuses = ids.map((id) => status(id, 'direct'));
+    const registry = { list: () => statuses, get: () => ({}) } as unknown as ConnectionRegistry;
+    const poller = new ScriptedPoller(registry);
+    return { poller, setIds: (next: string[]) => (statuses = next.map((id) => status(id, 'direct'))) };
+  };
+
+  const timed = async (run: () => Promise<void>): Promise<number> => {
+    const startedAt = performance.now();
+    await run();
+    return performance.now() - startedAt;
+  };
+
+  it('does not wait again for a connection whose poll outlived the tick', async () => {
+    const { poller } = build();
+    let release!: () => void;
+    poller.next('slow', () => new Promise<void>((resolve) => (release = resolve)), never);
+
+    await poller.tickNow();
+    release();
+    await flush();
+    poller.bound = 2000;
+
+    expect(await timed(() => poller.tickNow())).toBeLessThan(500);
+    expect(poller.started).toEqual(['slow', 'ok', 'slow', 'ok']);
+  });
+
+  it('does not wait again for a connection whose poll ended as the tick gave up on it', async () => {
+    const { poller } = build();
+    let release!: () => void;
+    poller.next('slow', () => new Promise<void>((resolve) => (release = resolve)), never);
+    const clockBehindTheTimer = jest.spyOn(performance, 'now').mockReturnValue(0);
+
+    await poller.tickNow();
+    release();
+    await flush();
+    clockBehindTheTimer.mockRestore();
+    poller.bound = 2000;
+
+    const waited = await Promise.race([
+      poller.tickNow().then(() => false),
+      flush().then(() => true),
+    ]);
+    expect(waited).toBe(false);
+  });
+
+  it('does not wait for a connection whose last poll failed with a timeout', async () => {
+    const { poller } = build();
+    poller.bound = 2000;
+    poller.next('slow', timeoutFailure, never);
+
+    await poller.tickNow();
+
+    expect(await timed(() => poller.tickNow())).toBeLessThan(500);
+    expect(poller.polled.map((c) => c.connectionId)).toEqual(['ok', 'ok']);
+  });
+
+  it('keeps waiting for a connection whose poll failed for another reason', async () => {
+    const { poller } = build();
+    poller.bound = 2000;
+    poller.failing.add('slow');
+    await poller.tickNow();
+    poller.failing.clear();
+    poller.next('slow', after(40));
+
+    await poller.tickNow();
+
+    expect(poller.polled.map((c) => c.connectionId)).toEqual(['ok', 'ok', 'slow']);
+  });
+
+  it('starts a poll of a slow connection on every tick', async () => {
+    const { poller } = build(['slow']);
+    poller.next('slow', timeoutFailure, timeoutFailure, timeoutFailure);
+
+    await poller.tickNow();
+    await flush();
+    await poller.tickNow();
+    await flush();
+    await poller.tickNow();
+    await flush();
+
+    expect(poller.started).toEqual(['slow', 'slow', 'slow']);
+  });
+
+  it('waits for the connection again after one poll inside the bound', async () => {
+    const { poller } = build();
+    poller.bound = 2000;
+    poller.next('slow', timeoutFailure, after(0), after(40));
+
+    await poller.tickNow();
+    await poller.tickNow();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(poller.polled.map((c) => c.connectionId)).toEqual(['ok', 'ok', 'slow']);
+
+    await poller.tickNow();
+    expect(poller.polled.map((c) => c.connectionId)).toEqual(['ok', 'ok', 'slow', 'ok', 'slow']);
+  });
+
+  it('leaves a slow connection out of the covered set until it is back in step', async () => {
+    const { poller } = build();
+    poller.bound = 2000;
+    poller.next('slow', timeoutFailure, never);
+
+    await poller.tickNow();
+    await poller.tickNow();
+
+    expect(poller.coveredIds()).toEqual(['ok']);
+  });
+
+  it('forgets a slow connection that is removed', async () => {
+    const { poller, setIds } = build();
+    poller.bound = 2000;
+    poller.next('slow', timeoutFailure);
+    await poller.tickNow();
+
+    setIds(['ok']);
+    await poller.tickNow();
+    setIds(['slow', 'ok']);
+    poller.next('slow', after(40));
+    await poller.tickNow();
+
+    expect(poller.polled.map((c) => c.connectionId)).toEqual(['ok', 'ok', 'ok', 'slow']);
   });
 });

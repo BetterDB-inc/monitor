@@ -10,11 +10,17 @@ vi.mock('../../hooks/useLicense', () => ({
   useLicense: () => ({ tier: 'pro', license: null, hasFeature: () => state.licensed }),
 }));
 
-function renderLink(metricType: string, onParentClick = vi.fn()) {
+const spike = { baseline: 1.5, stdDev: 0.4, zScore: 6.2 };
+
+function renderLink(
+  metricType: string,
+  onParentClick = vi.fn(),
+  shape: { baseline: number; stdDev: number; zScore: number } = spike,
+) {
   render(
     <MemoryRouter>
       <div onClick={onParentClick}>
-        <ThresholdsLink metricType={metricType} />
+        <ThresholdsLink event={{ metricType, ...shape }} />
       </div>
     </MemoryRouter>,
   );
@@ -37,6 +43,19 @@ describe('ThresholdsLink', () => {
 
   it('renders nothing for a metric without configurable thresholds', () => {
     renderLink('command_p99');
+    expect(screen.queryByRole('link')).not.toBeInTheDocument();
+  });
+
+  it('links a z-score cpu_utilization anomaly to its thresholds', () => {
+    renderLink('cpu_utilization');
+    expect(screen.getByRole('link', { name: 'Thresholds' })).toHaveAttribute(
+      'href',
+      '/settings?section=anomaly&metric=cpu_utilization',
+    );
+  });
+
+  it('renders nothing for the control-plane saturation event', () => {
+    renderLink('cpu_utilization', vi.fn(), { baseline: 0, stdDev: 0, zScore: 0 });
     expect(screen.queryByRole('link')).not.toBeInTheDocument();
   });
 

@@ -24,7 +24,7 @@ All numbers are for product commit `bfbfa505`, Valkey 9.1.3, 6 nodes and a node 
 
 9. **The single-view signals are a different kind of signal, and one of them fired in a control.** The duplicate-primary signal fired in no scenario. The cluster-state signal fired in the rolling restart: each restarted primary reported its own state as fail for 2–3 s after it came back, in 30 of 30 trials (section 9). The divergence detector raised nothing there.
 
-What Stage 1 does not settle: at 6 nodes zone 1 and k=3 pick nearly the same nodes, and neither a control nor one of the three short faults had views that differed at two rounds in a row. So these recordings do not separate N = 2 from N = 5 on false positives, and they separate coverages only on the partial join. 12 and 30 nodes and a 15 s node timeout are not measured.
+What Stage 1 does not settle: at 6 nodes zone 1 and k=3 pick nearly the same nodes, and neither a control nor one of the three short faults had views that differed at two rounds in a row. So these recordings do not separate N = 2 from N = 5 on false positives, and they separate coverages only on the partial join. 12 and 30 nodes and a 15 s node timeout were measured later, in Stage 2: `results/stage2-6n-15s`, `results/stage2-12n-5s` and `results/stage2-30n-5s`.
 
 Recording quality (section 13): 12 attempts were dropped because host load crossed the limit and were recorded again; no kept trial had a p99 tick lateness over 15 ms; the shipped setting raised no event before the injection in any trial.
 

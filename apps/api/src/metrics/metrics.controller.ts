@@ -4,6 +4,7 @@ import { ApiTags, ApiOperation, ApiResponse, ApiQuery, ApiParam, ApiHeader } fro
 import { MetricsService, SLOT_STATS_FAILED_NODES_HEADER } from './metrics.service';
 import { ClusterDiscoveryService, DiscoveredNode } from '../cluster/cluster-discovery.service';
 import { withHealthy } from '../cluster/node-health-response';
+import type { NodeCollection } from '../cluster/node-collection';
 import { ClusterMetricsService, NodeStats, ClusterSlowlogEntry, ClusterClientEntry, ClusterCommandlogEntry, SlotMigration } from '../cluster/cluster-metrics.service';
 import { ConnectionId } from '../common/decorators';
 import { Roles } from '../auth/guards/roles.decorator';
@@ -55,6 +56,16 @@ import {
   ClusterCommandlogEntryDto,
   SlotMigrationDto,
 } from '../common/dto/metrics.dto';
+
+/**
+ * Error for a failed state-changing call. The original error travels as the
+ * cause, so AgentReadOnlyFilter can answer 403 for a read-only agent
+ * connection's refusal instead of this 500.
+ */
+function mutationFailure(prefix: string, error: unknown, status = HttpStatus.INTERNAL_SERVER_ERROR): HttpException {
+  const message = error instanceof Error ? error.message : 'Unknown error';
+  return new HttpException(`${prefix}: ${message}`, status, { cause: error });
+}
 
 @ApiTags('metrics')
 @Controller('metrics')
@@ -151,10 +162,7 @@ export class MetricsController {
       await this.metricsService.resetSlowLog(connectionId);
       return { success: true };
     } catch (error) {
-      throw new HttpException(
-        `Failed to reset slowlog: ${error instanceof Error ? error.message : 'Unknown error'}`,
-        HttpStatus.INTERNAL_SERVER_ERROR,
-      );
+      throw mutationFailure('Failed to reset slowlog', error);
     }
   }
 
@@ -254,10 +262,7 @@ export class MetricsController {
       const status = error instanceof Error && error.message.includes('not supported')
         ? HttpStatus.NOT_IMPLEMENTED
         : HttpStatus.INTERNAL_SERVER_ERROR;
-      throw new HttpException(
-        `Failed to reset commandlog: ${error instanceof Error ? error.message : 'Unknown error'}`,
-        status,
-      );
+      throw mutationFailure('Failed to reset commandlog', error, status);
     }
   }
 
@@ -383,10 +388,7 @@ export class MetricsController {
       await this.metricsService.resetLatencyEvents(eventName, connectionId);
       return { success: true };
     } catch (error) {
-      throw new HttpException(
-        `Failed to reset latency events: ${error instanceof Error ? error.message : 'Unknown error'}`,
-        HttpStatus.INTERNAL_SERVER_ERROR,
-      );
+      throw mutationFailure('Failed to reset latency events', error);
     }
   }
 
@@ -493,10 +495,7 @@ export class MetricsController {
       const killed = await this.metricsService.killClient(filters, connectionId);
       return { killed };
     } catch (error) {
-      throw new HttpException(
-        `Failed to kill client: ${error instanceof Error ? error.message : 'Unknown error'}`,
-        HttpStatus.INTERNAL_SERVER_ERROR,
-      );
+      throw mutationFailure('Failed to kill client', error);
     }
   }
 
@@ -539,10 +538,7 @@ export class MetricsController {
       const status = error instanceof Error && error.message.includes('not supported')
         ? HttpStatus.NOT_IMPLEMENTED
         : HttpStatus.INTERNAL_SERVER_ERROR;
-      throw new HttpException(
-        `Failed to reset ACL log: ${error instanceof Error ? error.message : 'Unknown error'}`,
-        status,
-      );
+      throw mutationFailure('Failed to reset ACL log', error, status);
     }
   }
 
@@ -725,9 +721,9 @@ export class MetricsController {
   @ApiResponse({ status: 500, description: 'Failed to discover cluster nodes' })
   async discoverClusterNodes(
     @ConnectionId() connectionId?: string,
-  ): Promise<Array<DiscoveredNode & { healthy: boolean }>> {
+  ): Promise<Array<DiscoveredNode & NodeCollection & { healthy: boolean }>> {
     try {
-      return (await this.clusterDiscoveryService.discoverNodes(connectionId)).map(withHealthy);
+      return (await this.clusterDiscoveryService.discoverNodesWithCollection(connectionId)).map(withHealthy);
     } catch (error) {
       throw new HttpException(
         `Failed to discover cluster nodes: ${error instanceof Error ? error.message : 'Unknown error'}`,
@@ -747,7 +743,7 @@ export class MetricsController {
     @ConnectionId() connectionId?: string,
   ): Promise<Record<string, unknown>> {
     try {
-      return await this.clusterMetricsService.getNodeInfo(nodeId);
+      return await this.clusterMetricsService.getNodeInfo(nodeId, connectionId);
     } catch (error) {
       throw new HttpException(
         `Failed to get node info: ${error instanceof Error ? error.message : 'Unknown error'}`,
@@ -763,7 +759,7 @@ export class MetricsController {
   @ApiResponse({ status: 500, description: 'Failed to get cluster node stats' })
   async getClusterNodeStats(@ConnectionId() connectionId?: string): Promise<NodeStats[]> {
     try {
-      return await this.clusterMetricsService.getClusterNodeStats();
+      return await this.clusterMetricsService.getClusterNodeStats(connectionId);
     } catch (error) {
       throw new HttpException(
         `Failed to get cluster node stats: ${error instanceof Error ? error.message : 'Unknown error'}`,
@@ -793,7 +789,7 @@ export class MetricsController {
         );
       }
 
-      return await this.clusterMetricsService.getClusterSlowlog(parsedLimit);
+      return await this.clusterMetricsService.getClusterSlowlog(parsedLimit, connectionId);
     } catch (error) {
       if (error instanceof HttpException) {
         throw error;
@@ -812,7 +808,7 @@ export class MetricsController {
   @ApiResponse({ status: 500, description: 'Failed to get cluster clients' })
   async getClusterClients(@ConnectionId() connectionId?: string): Promise<ClusterClientEntry[]> {
     try {
-      return await this.clusterMetricsService.getClusterClients();
+      return await this.clusterMetricsService.getClusterClients(connectionId);
     } catch (error) {
       throw new HttpException(
         `Failed to get cluster clients: ${error instanceof Error ? error.message : 'Unknown error'}`,
@@ -854,7 +850,7 @@ export class MetricsController {
         );
       }
 
-      return await this.clusterMetricsService.getClusterCommandlog(parsedType, parsedLimit);
+      return await this.clusterMetricsService.getClusterCommandlog(parsedType, parsedLimit, connectionId);
     } catch (error) {
       if (error instanceof HttpException) {
         throw error;

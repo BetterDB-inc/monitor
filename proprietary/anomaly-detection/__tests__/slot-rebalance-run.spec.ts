@@ -3,19 +3,43 @@ import {
   executionBlocker,
   cancelledFailure,
   followRun,
-  runView,
-  isRunKept,
-  migrateSlotsArgs,
   parseConfirmedMoves,
   REBALANCE_JOB_LISTING_GRACE_MS,
   recheckFailure,
   sameMoves,
-  startRun,
+  pickMoves,
+  sameMovesInAnyOrder,
   withOutcome,
   REBALANCE_OUTCOME_WAIT_MS,
+  type RebalanceRun,
+  type RebalanceRunActor,
   type RunNode,
   type RunReport,
 } from '../slot-rebalance-run';
+
+function startRun(
+  plan: RebalancePlan,
+  startedBy: RebalanceRunActor,
+  now: number,
+  jobsBefore: readonly string[] = [],
+): RebalanceRun {
+  const source = plan.projection.find((row) => row.role === 'source');
+  return {
+    sourceShardId: plan.sourceShardId,
+    sourceAddr: source?.nodeAddr ?? '',
+    startedBy,
+    startedAt: now,
+    projectedRatio: source?.after.ratio ?? 0,
+    jobsBefore: [...jobsBefore],
+    jobs: plan.moves.map((move) => ({
+      targetShardId: move.targetShardId,
+      targetAddr: move.targetAddr,
+      ranges: move.ranges,
+      state: 'starting',
+    })),
+    state: 'running',
+  };
+}
 
 const plan = (overrides: Partial<RebalancePlan> = {}): RebalancePlan => ({
   kind: 'plan',
@@ -155,6 +179,34 @@ describe('slot rebalance run', () => {
     });
   });
 
+  describe('pickMoves', () => {
+    const confirmed = () =>
+      plan().moves.map((move) => ({ targetShardId: move.targetShardId, ranges: move.ranges }));
+
+    it('picks the confirmed moves of the plan in the order they were confirmed', () => {
+      const [first, second] = plan().moves;
+      expect(pickMoves(plan(), confirmed())).toEqual([first, second]);
+      expect(pickMoves(plan(), confirmed().slice(1))).toEqual([second]);
+      expect(pickMoves(plan(), [...confirmed()].reverse())).toEqual([second, first]);
+    });
+
+    it('refuses no moves, a move outside the plan or a move twice', () => {
+      expect(pickMoves(plan(), [])).toBeNull();
+      expect(pickMoves(plan(), [{ targetShardId: 'other', ranges: [[0, 1]] }])).toBeNull();
+      expect(pickMoves(plan(), [...confirmed(), confirmed()[0]])).toBeNull();
+    });
+  });
+
+  describe('sameMovesInAnyOrder', () => {
+    const confirmed = () =>
+      plan().moves.map((move) => ({ targetShardId: move.targetShardId, ranges: move.ranges }));
+
+    it('matches every move of the plan in any order', () => {
+      expect(sameMovesInAnyOrder(plan(), [...confirmed()].reverse())).toBe(true);
+      expect(sameMovesInAnyOrder(plan(), confirmed().slice(0, 1))).toBe(false);
+    });
+  });
+
   describe('parseConfirmedMoves', () => {
     it('reads the moves the admin confirmed', () => {
       expect(
@@ -179,25 +231,20 @@ describe('slot rebalance run', () => {
       expect(parseConfirmedMoves({ moves: [{ targetShardId: 't', ranges: [[0, 16384]] }] })).toBeNull();
       expect(parseConfirmedMoves({ moves: [{ targetShardId: 't', ranges: [[0.5, 1]] }] })).toBeNull();
     });
-  });
 
-  describe('migrateSlotsArgs', () => {
-    it('builds one MIGRATESLOTS with a SLOTSRANGE block per target', () => {
-      expect(migrateSlotsArgs(plan())).toEqual([
-        'MIGRATESLOTS',
-        'SLOTSRANGE',
-        '0',
-        '99',
-        '200',
-        '200',
-        'NODE',
-        'tgt1',
-        'SLOTSRANGE',
-        '300',
-        '399',
-        'NODE',
-        'tgt2',
-      ]);
+    it('refuses moves that name more slots than a cluster has', () => {
+      const all: [number, number] = [0, 16383];
+      expect(
+        parseConfirmedMoves({ moves: [{ targetShardId: 't', ranges: [all] }] }),
+      ).not.toBeNull();
+      expect(
+        parseConfirmedMoves({
+          moves: [
+            { targetShardId: 't', ranges: [all] },
+            { targetShardId: 'u', ranges: [[0, 0]] },
+          ],
+        }),
+      ).toBeNull();
     });
   });
 
@@ -468,6 +515,9 @@ describe('slot rebalance run', () => {
         slotCount: 100,
         measuredSlots: 100,
         cpuUsecPerSecond,
+        sustainCpuUsecPerSecond: cpuUsecPerSecond,
+        baselineCpuUsecPerSecond: cpuUsecPerSecond,
+        sustainReset: false,
         networkBytesInPerSecond: 0,
         networkBytesOutPerSecond: 0,
         cpuShare: null,
@@ -495,19 +545,9 @@ describe('slot rebalance run', () => {
       const run = withOutcome(succeeded, null, due);
       expect(run.outcomeUnavailable).toBe(true);
       expect(run.outcome).toBeUndefined();
-      expect(runView(run).outcomeUnavailable).toBe(true);
-      expect(withOutcome({ ...succeeded, state: 'cancelled' }, null, due).outcomeUnavailable).toBeUndefined();
-    });
-
-    it('keeps a run for an hour after it ends', () => {
-      const ended = { ...started(), state: 'succeeded' as const, endedAt: 10_000 };
-      expect(isRunKept(ended, 10_000 + 3_599_999)).toBe(true);
-      expect(isRunKept(ended, 10_000 + 3_600_000)).toBe(false);
-      expect(isRunKept(started(), 1_000 + 3_599_999)).toBe(true);
-    });
-
-    it('keeps a run that has not ended however long it runs', () => {
-      expect(isRunKept(started(), 1_000 + 2 * 3_600_000)).toBe(true);
+      expect(
+        withOutcome({ ...succeeded, state: 'cancelled' }, null, due).outcomeUnavailable,
+      ).toBeUndefined();
     });
 
     const movedNodes = () => [
@@ -955,23 +995,6 @@ describe('slot rebalance run', () => {
         ),
       };
       expect(cancelledFailure(failedFirst, failure('job-a', 'tgt1', '0-99'), 3_000)).toBeUndefined();
-    });
-
-    it('leaves the bookkeeping out of the view', () => {
-      const run = started();
-      const view = runView({
-        ...cancelled(run, 2_000),
-        jobsBefore: ['old-job'],
-        failedBeforeCancel: ['job-a'],
-        jobs: run.jobs.map((job) => ({ ...job, finishedSeenAt: 1_500, unreadSince: 1_500 })),
-      });
-      expect(view).not.toHaveProperty('jobsBefore');
-      expect(view).not.toHaveProperty('failedBeforeCancel');
-      expect(view).not.toHaveProperty('cancelRequestedAt');
-      expect(view).not.toHaveProperty('cancelAcceptedAt');
-      expect(view.jobs[0]).not.toHaveProperty('finishedSeenAt');
-      expect(view.jobs[0]).not.toHaveProperty('unreadSince');
-      expect(view.sourceShardId).toBe('src');
     });
 
     it('keeps an unlisted job starting for a minute, then unknown', () => {

@@ -1,10 +1,10 @@
 import { Command } from 'commander';
 import { existsSync } from 'fs';
-import { configExists, loadConfig, getConfigPath } from './config';
+import { configExists, loadConfig, getConfigPath, ensureDirectories } from './config';
 import { printBanner, printStartupInfo, printError, printInfo, printGitHubInfo } from './banner';
 import { runSetupWizard } from './setup';
 import { startServer, setupSignalHandlers, getServerPath } from './runner';
-import { BetterDBConfig, CLIOptions } from './types';
+import { BetterDBConfig, CLIOptions, DEFAULT_CONFIG } from './types';
 
 // Version is injected at build time by esbuild
 declare const __CLI_VERSION__: string;
@@ -64,9 +64,14 @@ async function runCli(options: CLIOptions): Promise<void> {
       process.exit(1);
     }
   } else if (!configExists()) {
-    printError('No configuration found.');
-    printInfo(`Run 'betterdb --setup' or create config at ${getConfigPath()}`);
-    process.exit(1);
+    // --no-setup without a saved config: start on defaults, which CLI flags and
+    // environment variables override, so non-interactive starts (e.g. MCP autostart) work
+    printInfo(`No configuration found at ${getConfigPath()}, using defaults.`);
+    printInfo(`Run 'betterdb --setup' to save one.`);
+    // Create ~/.betterdb and its data dir as 0700 before the server writes the
+    // SQLite audit database there, as the setup wizard does
+    ensureDirectories();
+    config = DEFAULT_CONFIG;
   } else {
     try {
       config = loadConfig();

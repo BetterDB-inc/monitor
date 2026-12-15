@@ -78,6 +78,13 @@ export interface AnomalyConfig {
   pollIntervalMs: number;
   cacheTtlMs: number;
   prometheusSummaryIntervalMs: number;
+  fleetWindowMs: number;
+  fleetMinFraction: number;
+  fleetMinNodes: number;
+  fleetHoldMs: number;
+  outageGroupWindowMs: number;
+  outageGroupMinNodes: number;
+  outageGroupMaxHoldMs: number;
 }
 
 export interface AppConfig {
@@ -130,5 +137,12 @@ export default (): AppConfig => ({
     pollIntervalMs: parseInt(process.env.ANOMALY_POLL_INTERVAL_MS || '1000', 10),
     cacheTtlMs: parseInt(process.env.ANOMALY_CACHE_TTL_MS || '3600000', 10),
     prometheusSummaryIntervalMs: parseInt(process.env.ANOMALY_PROMETHEUS_INTERVAL_MS || '30000', 10),
+    fleetWindowMs: parseInt(process.env.ANOMALY_FLEET_WINDOW_MS || '10000', 10),
+    fleetMinFraction: parseFloat(process.env.ANOMALY_FLEET_MIN_FRACTION || '0.5'),
+    fleetMinNodes: parseInt(process.env.ANOMALY_FLEET_MIN_NODES || '3', 10),
+    fleetHoldMs: parseInt(process.env.ANOMALY_FLEET_HOLD_MS || '300000', 10),
+    outageGroupWindowMs: Number(process.env.ANOMALY_OUTAGE_GROUP_WINDOW_MS || '10000'),
+    outageGroupMinNodes: Number(process.env.ANOMALY_OUTAGE_GROUP_MIN_NODES || '2'),
+    outageGroupMaxHoldMs: Number(process.env.ANOMALY_OUTAGE_GROUP_MAX_HOLD_MS || '86400000'),
   },
 });

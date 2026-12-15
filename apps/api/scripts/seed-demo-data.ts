@@ -759,17 +759,17 @@ function seedLatencySnapshots(): void {
     const activeEvents = randomSubset(LATENCY_EVENTS, 1, 4);
 
     for (const eventName of activeEvents) {
-      // Base latency in microseconds, varies by event type
+      // Base latency in milliseconds (the unit of LATENCY LATEST), varies by event type
       let baseLatency: number;
       switch (eventName) {
-        case 'fork':           baseLatency = randomInt(5_000, 50_000); break;
-        case 'aof-fsync-always': baseLatency = randomInt(1_000, 20_000); break;
-        case 'aof-write':      baseLatency = randomInt(500, 10_000); break;
-        case 'expire-cycle':   baseLatency = randomInt(200, 5_000); break;
-        case 'eviction-cycle': baseLatency = randomInt(500, 8_000); break;
-        case 'command':        baseLatency = randomInt(100, 3_000); break;
-        case 'fast-command':   baseLatency = randomInt(50, 500); break;
-        default:               baseLatency = randomInt(100, 2_000);
+        case 'fork':           baseLatency = randomInt(5, 50); break;
+        case 'aof-fsync-always': baseLatency = randomInt(1, 20); break;
+        case 'aof-write':      baseLatency = randomInt(1, 10); break;
+        case 'expire-cycle':   baseLatency = randomInt(1, 5); break;
+        case 'eviction-cycle': baseLatency = randomInt(1, 8); break;
+        case 'command':        baseLatency = randomInt(1, 3); break;
+        case 'fast-command':   baseLatency = randomInt(1, 2); break;
+        default:               baseLatency = randomInt(1, 2);
       }
 
       // Occasional spikes (10% chance)
@@ -784,7 +784,7 @@ function seedLatencySnapshots(): void {
         timestamp: ts,          // capture time (ms)
         eventName,
         latestEventTimestamp: eventTs,
-        maxLatency: baseLatency, // microseconds
+        maxLatency: baseLatency, // milliseconds
         connectionId: ENV_DEFAULT_ID,
       });
     }

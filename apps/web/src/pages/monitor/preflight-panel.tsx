@@ -5,6 +5,7 @@ import { Button } from '../../components/ui/button';
 
 const PROVIDER_LABELS: Record<PreflightResult['provider']['provider'], string> = {
   'aws-elasticache': 'AWS ElastiCache',
+  'aws-memorydb': 'AWS MemoryDB',
   'gcp-memorystore': 'GCP Memorystore',
   'redis-cloud': 'Redis Cloud',
   upstash: 'Upstash',
@@ -15,6 +16,7 @@ const PROVIDER_LABELS: Record<PreflightResult['provider']['provider'], string> =
 const PROVIDER_DOC_LINKS: Partial<Record<PreflightResult['provider']['provider'], string>> = {
   'aws-elasticache':
     'https://docs.aws.amazon.com/AmazonElastiCache/latest/red-ug/RestrictedCommands.html',
+  'aws-memorydb': 'https://docs.aws.amazon.com/memorydb/latest/devguide/restrictedcommands.html',
   'gcp-memorystore': 'https://cloud.google.com/memorystore/docs/redis/product-constraints',
   'redis-cloud': 'https://redis.io/docs/latest/operate/rc/databases/configuration/',
   upstash: 'https://upstash.com/docs/redis/overall/rediscompatibility',

@@ -71,12 +71,12 @@ Advanced monitoring events for anomaly detection and performance tracking:
 
 | Event | Description | Trigger Condition |
 |-------|-------------|-------------------|
-| `slowlog.threshold` | Slow query detected | Slowlog count exceeds configured threshold |
+| `slowlog.threshold` | Slow query detected | New slow log entries in the last 5 minutes reach the configured threshold |
 | `replication.lag` | Replication lag detected | Replica lag exceeds acceptable threshold |
 | `replication.divergence` | Replica falling behind | A replica's byte gap to the primary keeps growing, stays far behind, or stops draining |
 | `replication.recovered` | Replica divergence closed | A diverged replica is back under the alert thresholds, or a divergence left open by a restart was resolved |
 | `cluster.failover` | Cluster failover occurred | Cluster state changes or slot failures |
-| `anomaly.detected` | Anomaly detected | Z-score analysis detects unusual patterns. Sent when the event is first saved, so it waits for storage if a save has to be retried. `command_p99`, `retry_amplification` and `replication_divergence` are excluded; they send `latency.regression.detected`, `retry_amplification.detected` and `replication.divergence` instead |
+| `anomaly.detected` | Anomaly detected | Z-score analysis detects unusual patterns. Sent when the event is first saved, so it waits for storage if a save has to be retried. `command_p99`, `retry_amplification`, `replication_divergence` and `placement_action` are excluded; they send `latency.regression.detected`, `retry_amplification.detected`, `replication.divergence` and `placement.action.started` instead. `placement_rollback` sends none |
 | `anomaly.sequence.detected` | Anomaly sequence matched | A sequence rule matched inside an incident. Sent once when the match is recorded; nothing is sent on recovery. A compound rule that replaces an earlier match sends a second alert with the more severe diagnosis |
 | `latency.spike` | Latency spike detected | Command latency spikes above baseline |
 | `connection.spike` | Connection spike detected | Connection count spikes above baseline |
@@ -85,6 +85,13 @@ Advanced monitoring events for anomaly detection and performance tracking:
 | `kv_cache.hit_rate_low` | KV cache hit rate low | An LMCache engine's token hit rate over the last 15 minutes dropped to or below the connection's threshold |
 | `kv_cache.eviction_risk` | KV cache eviction risk | LMCache keys cannot be evicted under a `volatile-*` policy, or Valkey is evicting while LMCache holds most of its memory |
 | `retry_amplification.detected` | Retry amplification detected | Load per client keeps rising, or steps up and holds, together with error replies or connection churn while the client count stays flat |
+| `placement.action.proposed` | Slot move proposed | A cluster in Approve mode proposes a slot move for an admin to approve |
+| `placement.action.started` | Slot move started | The first step of a slot move started from this monitor is sent |
+| `placement.action.completed` | Slot move verified | A finished slot move was measured: it helped, did not help as projected, could not be judged, or made things worse and was kept |
+| `placement.action.rolled_back` | Slot move rolled back | The rollback of a slot move ended, or the guard stopped a slot move |
+| `placement.mode.changed` | Placement mode changed | An admin changed the placement mode of a cluster or paused it in Auto, Auto paused itself, or the monitor dropped Auto to Approve |
+| `scale.recommended` | Scaling recommended | A cluster's [scaling recommendation](scaling-recommendation) to add shards or remove one opened, or its target shard count moved past any target it had |
+| `scale.recommendation_cleared` | Scaling recommendation cleared | A scaling recommendation cleared after 24 measured hours in which it no longer held, was acted on, was turned off, gave way to scale out, or, for scale in, was no longer safe |
 
 ### Enterprise Tier
 
@@ -231,6 +238,50 @@ X-Webhook-Delivery-Id: <delivery-id>
 X-Webhook-Event: <event-type>
 ```
 
+### Failing node on cluster alerts
+
+On a cluster connection, an alert that is about one node names it in `node`:
+
+```json
+"node": {
+  "nodeId": "e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca",
+  "address": "10.0.1.12:6379",
+  "role": "primary",
+  "shardId": "8f3c1d5e0a9b4c7d2e6f1a0b3c4d5e6f7a8b9c0d",
+  "availabilityZone": "eu-west-1a",
+  "collected": true,
+  "connectionId": "conn-7"
+},
+"nodeUrl": "https://monitor.example.com/cluster?tab=nodes&node=e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca&connection=conn-1"
+```
+
+| Field | Meaning |
+| --- | --- |
+| `node.nodeId` | The node's cluster id |
+| `node.address` | `host:port` as the cluster reports it |
+| `node.role` | `primary`, `replica`, or `unknown` for a node that is still joining or has left the cluster view |
+| `node.shardId` | From `CLUSTER SHARDS`. Absent on servers without that command |
+| `node.availabilityZone` | From the server, or from the connection's zone map. Absent when neither gives one |
+| `node.collected` | `false` when no connection of the monitor points at this node, so its own metrics are not gathered. This is the usual case for the other nodes of a cluster with auto-registration off |
+| `node.connectionId` | The connection that collects the node. Absent when `collected` is `false` |
+| `nodeUrl` | Opens that node on the Cluster page. Only on `anomaly.detected` and `anomaly.sequence.detected`, and only when `FRONTEND_URL` is set |
+
+Which alerts carry it:
+
+| Event | `node` |
+| --- | --- |
+| `anomaly.detected` | The node of the anomaly event. See [which node each event type names](./anomaly-detection.md#failing-node-on-cluster-events), including the types that name none |
+| `anomaly.sequence.detected` | `nodes`: every node named by the events of the sequence, each once, in the order of the events. Left out when none of them names a node. `nodeUrl` opens the node of the first event |
+| `failover.started`, `failover.completed` | The node that changed role, with the role it changed to |
+| `data.loss.detected` | The node that was read |
+| `retry_amplification.detected` | The primary the finding was read on |
+| `placement.action.started` | The hot shard the action moves slots off |
+| `replication.divergence`, `replication.recovered` | The replica in `replica`, not the primary in `instance`. `replication.recovered` names the node stored on the divergence event it closes, so both name the same node and role when the replica's address was reused or its role changed in between. This holds while BetterDB still has that event in memory (the recent events and incidents of the connection) and for an event a restart left open. For an older event it names the node at the replica's address in the current cluster view, with `role` `unknown` when that view is old |
+
+`node` is left out on a standalone or Sentinel connection, and when the node cannot be found in the cluster view. `replication.lag`, `cluster.failover`, `cluster.demoted.writes` and `cluster.bus.corruption` do not carry it yet.
+
+The Slack and Discord formats add a **Node** field: `10.0.1.12:6379 (primary, shard 8f3c1d5e, eu-west-1a)`, with `not collected` at the end when it applies. A sequence alert lists up to 5 nodes under **Nodes**.
+
 ### Event-Specific Payloads
 
 #### instance.down / instance.up
@@ -242,6 +293,28 @@ X-Webhook-Event: <event-type>
   "detectedAt": "2024-01-28T12:00:00.000Z"
 }
 ```
+
+BetterDB checks every connection in rounds, and starts the next round 10
+seconds after the previous one ends. A refused or dropped connection raises
+`instance.down` on the first failed check. A database that keeps the
+connection open but does not answer a ping within 5 seconds counts as one
+missed check. Such a check takes the full 5 seconds, so a database that does
+not answer is checked about every 15 seconds. Two of these checks missed in a
+row raise `instance.down` with the reason `Database ping timed out`. A stall
+shorter than 15 seconds does not page anyone; the event usually comes 20 to 35
+seconds after the database stops answering. Health requests from the dashboard
+or the Prometheus poll do not count as checks.
+
+For a connection BetterDB opens itself, every check after the first missed one
+also pings once over a new connection. If that answers, the database is up and
+only BetterDB's own client is busy, for example behind a long search, so
+nothing is raised. If it stays busy for six checks in a row (about 80
+seconds), BetterDB reconnects its client without raising an event. If the new
+connection gets no answer either, BetterDB raises `instance.down`, closes its
+client to that database and reconnects. Agent and external connections keep
+their client and are reported down after two missed checks.
+
+`instance.up` follows the first ping that answers.
 
 #### memory.critical
 
@@ -348,11 +421,23 @@ Escalation of an open edge, after clients start receiving `MISCONF`:
 ```json
 {
   "slowlogCount": 150,
+  "windowSeconds": 300,
   "threshold": 100,
-  "message": "Slowlog count (150) exceeds threshold (100)",
+  "message": "150 new slow log entries in the last 5 minutes (threshold 100)",
   "timestamp": 1706457600000
 }
 ```
+
+`slowlogCount` is the number of entries added to the slow log in the last `windowSeconds` (300), not the length of the log. `SLOWLOG LEN` only goes down on `SLOWLOG RESET`: once a server has had as many slow commands as `slowlog-max-len` (128 by default), it stays at that number. The alert counts new entries the same way slow log anomaly detection does:
+
+- BetterDB's own clients are left out, and so is anything matched by [`ANOMALY_SLOWLOG_IGNORE_CLIENT_PREFIXES` or `ANOMALY_SLOWLOG_IGNORE_COMMANDS`](configuration.md).
+- Entries dropped from the log before BetterDB read them are estimated, so a burst larger than the log is not capped at its size.
+- Entries already in the log when BetterDB first reads a server are not counted. This includes entries logged while BetterDB was not running.
+- The slow log is read every 30 seconds, so an alert can take that long.
+
+The alert fires when the count reaches the threshold, and can fire again after the count has dropped below 90% of it (see `hysteresisFactor`).
+
+**Upgrading.** Before this change the threshold was compared with `SLOWLOG LEN`. A threshold you set keeps its number and now means new entries in 5 minutes, so check any value you chose to match the size of the log.
 
 #### replication.lag (Pro)
 
@@ -378,6 +463,8 @@ When the primary and the stalled replica are both monitored, a webhook subscribe
 An alert only counts once its delivery succeeds, so a failed or dropped delivery never suppresses the other one. Divergences with other reasons are always sent. The anomaly event is still recorded either way.
 
 `replicaView` is what the replica itself reported when the monitor could read it: `gapBytes` from its `slave_repl_offset`, `linkStatus` from `master_link_status`, and `applyBacklogBytes`, the data it has received but not applied (`null` when the server does not report `slave_read_repl_offset`). It is `null` when the replica could not be read. A divergence is not sent when the replica reports its link is up and it is less than 1 MiB behind, except a `not_acking` one: that is still sent, and its message says the replica's acknowledgements are not reaching the primary. See [Replica cross-check](./anomaly-detection.md#replication_divergence).
+
+On a cluster the payload also carries `node`, the replica in `replica` (see [Failing node on cluster alerts](#failing-node-on-cluster-alerts)).
 
 Detection works on windows of at least 30 seconds, or three poll intervals if that's longer. If polling stops for longer than a window and more than twice the previous gap between polls, the monitor treats it as an outage: every streak restarts, so an alert can take several windows to fire after polling resumes. A divergence that was already open stays open. Polling that stays steadily slower than a window is not an outage, and detection continues on longer windows.
 
@@ -434,6 +521,24 @@ If the replica alerts again, the old event closes with no `replication.recovered
 }
 ```
 
+The event is sent once per cluster, not once per registered connection. When several connections of one cluster see the same change, only the first one reports it:
+
+| Change | Reported again after |
+|---|---|
+| Outage: cluster state goes to `fail`, new slot failures, or both | 1 minute, or sooner when a node that was seen recovering fails again |
+| Recovery: cluster state goes back to `ok` | 1 minute, or sooner when a node that was seen failing again recovers |
+| A replica is promoted | 10 minutes for the same new primary, or as soon as that node is promoted again at a later config epoch |
+
+A state failure and slot failures count as one outage, whichever is seen first and by whichever connection. Nodes do not change state at the same moment: a node that only shows the failure after the recovery was reported is a late view of the same outage, and neither its failure nor its recovery is reported again. An outage and a promotion are separate changes. When one poll sees both, they share one event that lists the reasons of both. When they are seen in different polls, each sends its own event. The old primary coming back as a replica and replicas moving to the new primary belong to that promotion and are not reported again. Connections belong to the same cluster when their `CLUSTER NODES` views share a node that is not flagged `fail`, `fail?`, `noaddr` or `handshake`. A node whose view lists only itself, such as one just removed from the cluster or a fresh node that has not joined yet, is on its own: what it reports goes to global webhooks and to webhooks scoped to its own connection.
+
+The event is filed under the seed connection when the connection that saw the change was registered automatically from that seed, also while the seed itself is not connected. Otherwise it is filed under the connection that saw it first. An automatically registered node that reads another cluster than its seed, for example a fresh node that came up at the same address, counts as a connection of that other cluster and not of the seed. The same rule decides which connection the OTLP log record is sent for.
+
+Every webhook of the cluster receives the event once:
+
+- A global webhook and a webhook scoped to the filing connection receive it under the filing connection.
+- A webhook scoped to any other connection of the same cluster, a second connection you added or an automatically registered node, also receives it. In that delivery `connectionId` and `instance` are the connection the webhook is scoped to; the rest of the payload is the same.
+- A webhook scoped to a connection of another cluster does not receive it.
+
 #### anomaly.detected (Pro)
 
 ```json
@@ -455,7 +560,11 @@ If the replica alerts again, the old event closes with no `replication.recovered
 
 `incidentUrl` opens the incident that holds the event. It is only present when `FRONTEND_URL` is set.
 
-A finding on a primary that a cluster connection reads but that is not registered, such as `reshard_shard_skew` or `hot_shard`, also carries `nodeAddr`, and its `sourceHost` and `sourcePort` are that primary's address rather than the registered node's. A `topology_divergence` event carries them too when exactly one node disagrees with the rest; when several nodes stand on each side it has no `nodeAddr`, and the nodes are named in the `message` (see [topology_divergence](anomaly-detection.md#topology_divergence)).
+Some checks judge a cluster as a whole, so [one connection raises one alert for all of them](anomaly-detection.md#checks-that-run-once-per-cluster), for example two primaries that claim the same slots. As with `cluster.failover`, every webhook of the cluster receives such an alert once: global webhooks and webhooks scoped to the connection the alert is stored under receive it under that connection, and a webhook scoped to any other connection of the cluster also receives it. In that delivery `connectionId` and `instance` are the connection the webhook is scoped to. The rest is the same, including `incidentUrl` and `nodeUrl`, which open the connection the event is stored under. This applies to the `anomaly.detected` delivery only. Other anomaly alerts reach global webhooks and those of their own connection.
+
+On a cluster the payload also carries `node` and `nodeUrl` for an event that is about one node (see [Failing node on cluster alerts](#failing-node-on-cluster-alerts)).
+
+A finding on a primary that a cluster connection reads but that is not registered, such as `reshard_shard_skew` or `hot_shard`, also carries `nodeAddr`, and its `sourceHost` and `sourcePort` are that primary's address rather than the registered node's. A `topology_divergence` event carries them too when exactly one node disagrees with the rest; when several nodes stand on each side it has no `nodeAddr`, and the nodes are named in the `message` (see [topology_divergence](anomaly-detection.md#topology_divergence)). A `partial_membership` event carries the address of the node that has only partly joined; its `message` names the peers that know it, those that do not, and the `CLUSTER MEET` command to run, and its `value` is the number of peers it has a broken link with (see [partial_membership](anomaly-detection.md#partial_membership)). When no view has an address for the node, the event has no `nodeAddr`. The `message` then says so and gives no command, as it does when the address is a host name or no peer that showed the gap gave a view.
 
 **Key names in `hot_shard` messages.** On a cluster with an LFU `maxmemory-policy`, the `message` of a `hot_shard` event names up to 3 of the hottest keys it sampled on the shard, for example `Hot keys: "user:42" (freq 255), "cart:{9}" (freq 201).` (see [hot keys](anomaly-detection.md#hot_shard)). The sample is the first 500 names of each of the shard's top three slots, so a hotter key can be missing. If your key names hold personal or otherwise sensitive data, such as an email address or a session token, check where the webhook delivers before you subscribe a chat channel or a third-party tool to `anomaly.detected`. Each name is cut to 64 characters, and control and invisible characters are written as `\xNN` or `\u{NNNN}`, so a name cannot add a line. The Slack and Discord formats also escape mentions, links and markdown. The generic format carries the text as it is in a JSON string, so escape it yourself if you forward it to a chat tool.
 
@@ -493,6 +602,9 @@ Notes:
 - `incidentUrl` opens the incident that holds the sequence. It is only present
   when `FRONTEND_URL` is set.
 - `values` is only present when the match carries settings to change.
+- On a cluster, `nodes` lists the nodes the events of the sequence name and
+  `nodeUrl` opens the node of the first event (see
+  [Failing node on cluster alerts](#failing-node-on-cluster-alerts)).
 - Sent once per recorded match, and again when a compound rule replaces it
   with a more severe diagnosis. Nothing is sent on recovery.
 
@@ -597,6 +709,27 @@ Fires once per connection and reason when a footprint collection finds LMCache a
 }
 ```
 
+#### latency.regression.detected (Pro)
+
+Fires when a command's P99 latency regresses after an upgrade or degrades for a sustained period. `basis` says how the P99s were measured: `interval` (`LATENCY HISTOGRAM` deltas pooled per command until a sample holds at least 1,000 calls, estimated inside factor-2 buckets) or `cumulative` (`INFO latencystats` since server start, used when the connection has no usable histogram data; `+latency|histogram` enables `interval`). `runbook` differs by basis: cumulative findings point to `GET /metrics/latencystats/history`; interval findings point to the stored histograms instead, because that endpoint is cumulative. The first step names the `X-Connection-Id` header to send, with the ID of the affected connection (`env-default` in the example).
+
+```json
+{
+  "kind": "sustained_degradation",
+  "currentVersion": "8.1.0",
+  "commands": [
+    { "command": "hmget", "baselineP99Us": 2000, "currentP99Us": 6000, "degradationFactor": 3, "callsPerMin": 120 }
+  ],
+  "topologyRefreshCorrelated": false,
+  "basis": "interval",
+  "prefetchBatchMaxSize": null,
+  "runbook": ["This finding uses pooled per-interval P99s (at least 1,000 calls each) from consecutive LATENCY HISTOGRAM snapshots: compare the bucket deltas of each command before and after the change via GET /latency-analytics/histograms with the X-Connection-Id header set to env-default (and startTime, endTime, limit). GET /metrics/latencystats/history is cumulative since server start and can look flat for this regression."],
+  "message": "Sustained P99 latency degradation: hmget p99 6.0ms (baseline 2.0ms, 3.0x).",
+  "timestamp": 1735689600000,
+  "instance": { "host": "valkey.example.com", "port": 6379 }
+}
+```
+
 #### retry_amplification.detected (Pro)
 
 Fires when the anomaly detector sees a self-sustaining retry loop rather than a transient blip. Polls are grouped into 60-second windows and compared with the median of the last 30 normal windows (detection starts after 10). A window is hot when commands per client are at least 1.3× baseline, ops/s at least 1.2× baseline and the client count within ±15% of baseline, while a P99 latency regression, an error-reply burst or connection churn is present. A burst shorter than 3 hot windows is treated as transient and never alerts. After 3 hot windows the event fires in one of two shapes, given in `pattern`:
@@ -609,7 +742,7 @@ This event replaces the generic `anomaly.detected` for retry amplification, so o
 
 `trigger` is the stress signal that showed up first: `latency`, `errors` or `churn`. `loadRatio` is commands per client against baseline; `value` is the same ratio rounded to two decimals against a `baseline` of 1, which is what Slack and Discord show. `topContributors` lists up to 5 clients grouped by name, then user, then IP; a connection captured before it ran `CLIENT SETNAME` counts under the name it set later, and BetterDB's own connections are left out. `commandRateGrowth` compares each client's command rate during the episode with its rate just before the episode and needs CLIENT LIST `tot-cmds` (Valkey 8+). It is `null` for a client with no reading from before the episode. On older servers it is `null` for every client, and clients are ranked by `newConnections` (reconnects seen in client snapshots). `topContributors` is `null` when neither source could be read.
 
-On a cluster or Sentinel connection the finding can come from another primary the connection reads rather than the registered node. `instance` is then that primary's address, `connectionId` stays the cluster or Sentinel connection, and `topContributors` is `null`.
+On a cluster or Sentinel connection the finding can come from another primary the connection reads rather than the registered node. `instance` is then that primary's address, `connectionId` stays the cluster or Sentinel connection, and `topContributors` is `null`. On a cluster `node` names that primary (see [Failing node on cluster alerts](#failing-node-on-cluster-alerts)).
 
 ```json
 {
@@ -627,6 +760,189 @@ On a cluster or Sentinel connection the finding can come from another primary th
   ],
   "message": "WARNING: Retry amplification — commands per client at 1.9× baseline for 3 min while connected clients stay flat at ~120; load is rising with stress (r=0.97). Trigger: a latency regression (COMMAND_P99). Without client backoff the loop keeps feeding itself. Top clients: name checkout (cmds 4.8×, 12 reconnects).",
   "timestamp": 1735689600000,
+  "instance": { "host": "valkey.example.com", "port": 6379 }
+}
+```
+
+#### placement.action.proposed (Pro)
+
+Fires when a cluster in [Approve mode](./anomaly-detection.md#approving-a-slot-move) proposes a slot move. Nothing moves until an admin approves it. The proposal expires at `expiresAt`, 30 minutes after it was made, unless it is approved or rejected first. An approval that finds the hot shard's current plan no longer matches the proposal expires it then, before the 30 minutes are up. When the plan of its hot shard changes or the placement policy is saved again, the proposal ends early only when the hot shard is still over its trigger, the hourly budget leaves room for at least one move of the new plan, and the proposal was made by the same monitor; otherwise the proposal stays open with its old plan until it expires. It also ends early once no current plan includes it, for example when its hot shard is under its trigger, is excluded or no longer owns slots, but not while the trigger has too short a history to judge, nor while the monitor only lacks the plan for now, as while another approved action runs or after a restart. Once it has ended, a new `placement.action.proposed` is sent for the new plan, unless the new plan sends a slot rejected in the last 30 minutes to the same target, in which case no new event is sent. `moves` lists each target with the number of slots it would get, and `slots` is their sum, which is also `value`.
+
+```json
+{
+  "metricType": "placement_action",
+  "value": 22,
+  "actionId": "5b0f2c1e-8a4d-4c55-9f0e-1d2a3b4c5d6e",
+  "sourceShardId": "8f3c1d5e0a7b6c4d2e1f0a9b8c7d6e5f4a3b2c1d",
+  "moves": [
+    { "targetShardId": "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b", "targetAddr": "10.0.0.2:6379", "slots": 10 },
+    { "targetShardId": "2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c", "targetAddr": "10.0.0.3:6379", "slots": 12 }
+  ],
+  "slots": 22,
+  "message": "Proposes moving 22 slots off 10.0.0.1:6379 in 2 steps: 10 to 10.0.0.2:6379, 12 to 10.0.0.3:6379.",
+  "expiresAt": 1735691400000,
+  "timestamp": 1735689600000,
+  "instance": { "host": "valkey.example.com", "port": 6379 }
+}
+```
+
+#### placement.action.started (Pro)
+
+Fires when the first step of a slot move started from this monitor is sent. A move that the server refuses at its first step sends nothing. It is sent when its [`placement_action`](./anomaly-detection.md#placement_action) event is first saved, and replaces `anomaly.detected` for that event. When that first save fails and the action ends before a later save succeeds, the event is saved already resolved and neither webhook is sent; the move is still listed and in the activity log. Later steps of the same action send nothing.
+
+`kind` is `spread`, or `rollback` for a move that puts the slots of an earlier one back. `mode` is the placement mode when the action was created, and `approvedBy` says where it was approved (`ui`, `mcp` or `system`). `moves` lists each target with the number of slots it gets, and `slots` is their sum, which is also `value`.
+
+```json
+{
+  "metricType": "placement_action",
+  "value": 22,
+  "actionId": "5b0f2c1e-8a4d-4c55-9f0e-1d2a3b4c5d6e",
+  "kind": "spread",
+  "mode": "approve",
+  "approvedBy": "ui",
+  "sourceShardId": "8f3c1d5e0a7b6c4d2e1f0a9b8c7d6e5f4a3b2c1d",
+  "moves": [
+    { "targetShardId": "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b", "targetAddr": "10.0.0.2:6379", "slots": 10 },
+    { "targetShardId": "2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c", "targetAddr": "10.0.0.3:6379", "slots": 12 }
+  ],
+  "slots": 22,
+  "message": "Moving 22 slots off 10.0.0.1:6379 in 2 steps: 10 to 10.0.0.2:6379, 12 to 10.0.0.3:6379.",
+  "timestamp": 1735689600000,
+  "instance": { "host": "valkey.example.com", "port": 6379 }
+}
+```
+
+#### placement.action.completed (Pro)
+
+Fires when a finished slot move has been measured on node CPU over `verifyMinutes`, at most 59 minutes (see [Verifying a slot move](./anomaly-detection.md#approving-a-slot-move)). `verdict` is `pass` when the CPU of the hot shard's node dropped as projected, `ineffective` when it dropped by less than `verifyTolerance` (0.5 by default) of what was projected, `inconclusive` when reads were missing (no node CPU for the hot shard's node or a target before the move or during the window, or a primary that had node CPU before the move with too few reads in the window, and neither the node CPU limit nor a `PING` rule broken, with `reason` `no_samples`), when a node of the move was no longer listed in the cluster in most of its `PING` rounds (`node_unlisted`, judged before any other rule, since slots cannot be moved back off a node that left), or when the median CPU of the primaries that neither gave nor took slots ended further from where it was before the move than 30% of that median or 30% of the slot CPU the move carried, whichever is larger (of every primary, against the projection, when the move involved them all), and `worse` when a node got worse and the policy does not roll back (`autoRollback` off). A node that got worse makes the move `worse` even when the rest of the cluster moved, and a target over the node CPU limit or a `PING` rule makes it `worse` even when the node CPU of another primary could not be read, or that target had none from before the move. Each node's CPU and `PING` are judged only on that node's own reads, and only when they cover at least half of the window with at least 3 reads. A `pass` ends the move `succeeded`, and so does a `worse` verdict kept because `autoRollback` is off; `ineffective` and `inconclusive` end it in the state of that name. `worse` lists each node with the rule it broke (`node_cpu_limit`, `trigger_ratio` or `ping`), its `value` and the `limit`. For `ping` the limit is `max(50, abortLatencyMs)` ms, as in the safety checks; a node whose `PING`s mostly failed during the window breaks it whatever the limit, and carries `"failed": true`, with `value` set to the 900 ms `PING` timeout. `state` is how the action ended. `projectedDrop` and `actualDrop` are how much the move was projected to lower, and lowered, the CPU of the hot shard's node as a multiple of the median CPU of the primaries; `actualDrop` is also `value` and `projectedDrop` is `baseline`. `actualDrop` and `value` are `null` when the drop was not measured: for an `inconclusive` verdict, and for a `worse` one judged on the node CPU limit or a `PING` rule while the node CPU of a primary could not be compared. `windowMinutes` is the number of minutes the reads actually covered, within a window of `verifyMinutes` capped at 59 because the monitor keeps an hour of node CPU; it is `null` for a verdict stored without it. A move judged after its reads were dropped, for example when no monitor followed it for an hour, is `inconclusive`. A move rolled back for a `worse` verdict sends [`placement.action.rolled_back`](#placementactionrolled_back-pro) instead. `moves` and `slots` count only the steps that moved slots; a step that was never sent, for example because the gate stayed closed for 30 minutes, is left out. `redirects` is present when `MOVED` replies were measured on the nodes that gave up slots: one row per node with `movedPerSecond` (the median over the window, above the node's own rate before the move), `beforePerSecond` (`null` when the node was not read before the move, or its reads then covered less than half of the window, numbered fewer than 3 or stopped before its last third; `movedPerSecond` is then its whole rate), `commandsPerSecond`, `shareOfRequests` (`movedPerSecond` as a share of all the node's requests, redirected ones included), `lastThirdPerSecond` (`null` without two reads in a row inside the last third of the window) and `sustained`, which is `true` when the increase was still there at the end of the window (the slot maps of some clients are stale); the `message` then says so. It is never `true` without a rate from before the move, or without a rate measured inside both the first and the last third of the window. It does not change `verdict`. `node` names the hot shard's node. Only the monitor whose write ended the action sends it, once; when that monitor stops between that write and the send, it is not sent.
+
+```json
+{
+  "metricType": "placement_action",
+  "value": 0.2,
+  "baseline": 1.2,
+  "actionId": "5b0f2c1e-8a4d-4c55-9f0e-1d2a3b4c5d6e",
+  "kind": "spread",
+  "state": "ineffective",
+  "verdict": "ineffective",
+  "projectedDrop": 1.2,
+  "actualDrop": 0.2,
+  "windowMinutes": 10,
+  "worse": [],
+  "sourceShardId": "8f3c1d5e0a7b6c4d2e1f0a9b8c7d6e5f4a3b2c1d",
+  "moves": [
+    { "targetShardId": "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b", "targetAddr": "10.0.0.2:6379", "slots": 10 }
+  ],
+  "slots": 10,
+  "message": "The slot move off 10.0.0.1:6379 did not lower its node CPU as projected.",
+  "timestamp": 1735690500000,
+  "instance": { "host": "valkey.example.com", "port": 6379 }
+}
+```
+
+#### placement.action.rolled_back (Pro)
+
+Fires when a rollback ends and when the guard stops a slot move. `actionId` is the move that was rolled back or stopped and `rollbackActionId` the action that moved its slots back (`null` for a guard stop; an automatic rollback that moved nothing, because it was not started within 30 minutes of the verdict, every range was already back, or some moved again since, is stored as a rollback action that ended without moving anything, and `rollbackActionId` names it). `trigger` is `verdict` for a rollback started by a `worse` verdict, with the nodes that got worse in `worse`; `admin` for a rollback an admin asked for; and `guard` for a move the guard stopped because a node it moves slots between got slow. `state` is `rolled_back` when every range is back on its source, `rollback_failed` when the rollback failed, was cancelled, or the guard stopped it, when its connection was removed, whether it was running or still waiting to start, or when an automatic rollback could not be started within 30 minutes of the verdict, `rollback_blocked` when the safety checks held it for 30 minutes, it did not start in time, or another action held its nodes, and `aborted` for a guard stop; `message` gives the reason. Only the monitor whose write ended the rollback, or stopped the move, sends it, once. The source shard of a rollback takes no automatic moves for 24 hours. `moves` lists the ranges the rollback moved back, per target, and `slots` is their sum, which is also `value`; both are empty for a rollback that moved nothing. For a guard stop they are the moves of the stopped action.
+
+```json
+{
+  "metricType": "placement_rollback",
+  "value": 10,
+  "actionId": "5b0f2c1e-8a4d-4c55-9f0e-1d2a3b4c5d6e",
+  "rollbackActionId": "9c8b7a6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
+  "state": "rolled_back",
+  "trigger": "verdict",
+  "worse": [{ "nodeId": "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b", "rule": "ping", "value": 80, "limit": 50 }],
+  "sourceShardId": "8f3c1d5e0a7b6c4d2e1f0a9b8c7d6e5f4a3b2c1d",
+  "moves": [
+    { "targetShardId": "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b", "targetAddr": "10.0.0.2:6379", "slots": 10 }
+  ],
+  "slots": 10,
+  "message": "Rolled back the slot move off 10.0.0.1:6379.",
+  "timestamp": 1735691100000,
+  "instance": { "host": "valkey.example.com", "port": 6379 }
+}
+```
+
+#### placement.mode.changed (Pro)
+
+Fires when the stored [placement mode](./anomaly-detection.md#placement-modes) of a cluster changes, and when Auto is paused. Saving the mode it already has sends nothing, and so does a cluster stored in Auto that starts or stops running as Approve, for example on `host_changed`, a lapsed licence or `BETTERDB_PLACEMENT_AUTO` off, since its stored mode stays `auto`. `from` and `to` are the modes. `reason` is `admin` for a change an admin made, and `paused` when an admin pauses slot moves in Auto, which keeps the mode (`from` and `to` are both `auto`). A pause sends it only when slot moves were not paused already, so two pauses made at once, also on two monitors, send it once and keep the first pause time. It is `foreign_job` when Auto paused itself because a slot migration it did not start is listed on the cluster: `from` and `to` are both `auto`, the actor is the `system`, and `detail` names the job. When the monitor [drops Auto to Approve](./anomaly-detection.md#placement-modes) it is `unsupported`, `circuit_breaker` or `policy_loosened`, with the `system` actor (`userId` `system:placement`, `email` `null`) and the reason in words in `detail`; only one monitor sends it when several share the storage. `actor` says who made it: `via` is `session`, `token`, `cli`, `system` or `anonymous`, with the `userId` (`anonymous` without sign-in) and the `email`, `null` when none is known. `detail` is `null` for a change an admin made.
+
+```json
+{
+  "metricType": "placement_mode",
+  "from": "approve",
+  "to": "auto",
+  "reason": "admin",
+  "actor": { "via": "session", "userId": "2f6c1a9e-3b7d-4e8f-9a0b-1c2d3e4f5a6b", "email": "ops@example.com" },
+  "detail": null,
+  "timestamp": 1735691100000,
+  "instance": { "host": "valkey.example.com", "port": 6379 }
+}
+```
+
+#### scale.recommended (Pro)
+
+Fires when a cluster's [scaling recommendation](scaling-recommendation) opens, and again when its target shard count rises above the highest target it has had. A snoozed recommendation sends nothing, unless the rise ends the snooze. The event is filed under the cluster's seed connection and, as with a cluster-wide `anomaly.detected`, also sent to webhooks scoped to the cluster's other connections; in that copy `connectionId` is the connection the webhook is scoped to. `direction` is `out` for a recommendation to add shards and `in` for one to [remove a shard](scaling-recommendation.md#scale-in). `rules` lists the rules that fired: `cpu`, `memory` or `memory_forecast`; a scale-in recommendation always lists `cpu` and `memory`. `cpu` and `memory` hold the measured average and busiest primary, as fractions, `null` when the rule did not run: over the window for scale out, over the last 14 days for scale in. `uncappedTarget` is above `targetShards` when the load needs more than double the current count. `link` opens the cluster page, as a full address when `FRONTEND_URL` is set.
+
+```json
+{
+  "clusterId": "conn-1",
+  "clusterName": "orders",
+  "direction": "out",
+  "currentShards": 3,
+  "targetShards": 5,
+  "uncappedTarget": 5,
+  "rules": ["cpu"],
+  "cpu": { "avg": 0.76, "max": 0.83 },
+  "memory": { "avg": null, "max": null },
+  "link": "https://monitor.example.com/cluster?connection=conn-1",
+  "message": "orders: Add 2 shards (3 to 5). CPU averaged 76% across the primaries, busiest 83%.",
+  "timestamp": 1735689600000,
+  "instance": { "host": "valkey.example.com", "port": 6379 }
+}
+```
+
+A recommendation to remove a shard:
+
+```json
+{
+  "clusterId": "conn-1",
+  "clusterName": "orders",
+  "direction": "in",
+  "currentShards": 5,
+  "targetShards": 4,
+  "uncappedTarget": 4,
+  "rules": ["cpu", "memory"],
+  "cpu": { "avg": 0.3, "max": 0.35 },
+  "memory": { "avg": 0.28, "max": 0.31 },
+  "link": "https://monitor.example.com/cluster?connection=conn-1",
+  "message": "orders: Remove 1 shard (5 to 4). On each of the last 14 days, busiest hour included, CPU and memory stayed at or under 40% on average and 60% on the busiest primary. CPU averaged 30%, memory 28%.",
+  "timestamp": 1735689600000,
+  "instance": { "host": "valkey.example.com", "port": 6379 }
+}
+```
+
+#### scale.recommendation_cleared (Pro)
+
+Fires when a scaling recommendation closes. `reason` is `cleared` after 24 hours of measured minutes in which the recommendation no longer held (for scale out, under the line), `acted_on` when the number of slot-owning primaries moved the recommended way (`shardsAfter` is the new count, and `currentShards` the count before), `disabled` when an admin turned the feature, or scale in, off for the cluster, `scale_out` when a recommendation to remove a shard gave way to one to add shards, and `conditions_changed` when a recommendation to remove a shard cleared at once because removing it was no longer safe: the load went over the lines, the projection reached the target, the data no longer fit, an eviction policy appeared, or a primary had no `maxmemory`. After a `conditions_changed` clear, no `scale.recommended` with `direction: in` is sent for 14 days when the load or the projection caused it, and for 24 hours when only the memory checks did, since no scale-in recommendation opens in that time. A snoozed recommendation sends nothing. The other fields and the copies to webhooks of the cluster's other connections are as for `scale.recommended`.
+
+```json
+{
+  "clusterId": "conn-1",
+  "clusterName": "orders",
+  "direction": "out",
+  "currentShards": 3,
+  "targetShards": 5,
+  "uncappedTarget": 5,
+  "rules": ["cpu"],
+  "cpu": { "avg": 0.76, "max": 0.83 },
+  "memory": { "avg": null, "max": null },
+  "reason": "acted_on",
+  "shardsAfter": 5,
+  "link": "https://monitor.example.com/cluster?connection=conn-1",
+  "message": "orders: the shard count went from 3 to 5. BetterDB recommended this change; it was made outside BetterDB. The load after the change is measured next.",
+  "timestamp": 1735696800000,
   "instance": { "host": "valkey.example.com", "port": 6379 }
 }
 ```
@@ -1026,7 +1342,7 @@ Override default alert thresholds per webhook. This enables different notificati
 | `memoryCriticalPercent` | integer | 90 | `memory.critical` |
 | `connectionCriticalPercent` | integer | 90 | `connection.critical` |
 | `complianceMemoryPercent` | integer | 80 | `compliance.alert` |
-| `slowlogCount` | integer | 100 | `slowlog.threshold` |
+| `slowlogCount` | integer | 100 | `slowlog.threshold` (new entries in 5 minutes) |
 | `replicationLagSeconds` | integer | 10 | `replication.lag` |
 | `latencySpikeMs` | integer | 0 (auto) | `latency.spike` |
 | `connectionSpikeCount` | integer | 0 (auto) | `connection.spike` |
@@ -1098,7 +1414,7 @@ The following events use configurable thresholds with hysteresis:
 |-------|-------------------|------------|
 | `memory.critical` | 90% | `memoryCriticalPercent` |
 | `connection.critical` | 90% | `connectionCriticalPercent` |
-| `slowlog.threshold` (Pro) | 100 entries | `slowlogCount` |
+| `slowlog.threshold` (Pro) | 100 new entries in 5 minutes | `slowlogCount` |
 | `replication.lag` (Pro) | 10 seconds | `replicationLagSeconds` |
 | `latency.spike` (Pro) | 0 (auto) | `latencySpikeMs` |
 | `connection.spike` (Pro) | 0 (auto) | `connectionSpikeCount` |

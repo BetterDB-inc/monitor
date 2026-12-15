@@ -1,17 +1,18 @@
 import { useState } from 'react';
 import { Check, Copy } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
-import { displayKeyName } from '@betterdb/shared';
-import { ApiError } from '../../api/client';
+import { displayKeyName, type PlacementGateResult, type PlacementMode } from '@betterdb/shared';
+import { refusalOf, type Refusal } from './placement-refusal';
 import { metricsApi } from '../../api/metrics';
 import { useCanMutate } from '../../hooks/useCanMutate';
 import { useOpenHotShards } from '../../hooks/useOpenHotShards';
+import { placementActionsQueryKey } from '../../hooks/usePlacement';
 import { copyToClipboard } from '../../lib/clipboard';
 import { REBALANCE_BLOCKED, formatRatio, slotRangeLabels, shortShardId } from './anomaly-display';
 import type {
+  HashTagAdvice,
   HotShardDetail,
   RebalanceCommand,
-  RebalanceExecutionBlocker,
   RebalanceMove,
   RebalanceNoPlan,
   RebalanceNoPlanReason,
@@ -38,6 +39,8 @@ const COPIED_FOR_MS = 2000;
 
 interface Props {
   connectionId: string | undefined;
+  mode?: PlacementMode;
+  runnable?: boolean;
 }
 
 const percent = (share: number) => `${Math.round(share * 100)}%`;
@@ -50,7 +53,7 @@ function listed(parts: string[]): string {
   return `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}`;
 }
 
-function describeMove(move: RebalanceMove): string {
+export function describeMove(move: RebalanceMove): string {
   const ranges = slotRangeLabels(move.ranges);
   const single = move.slotCount === 1;
   return (
@@ -68,7 +71,7 @@ function describePinned(pinned: RebalancePinnedSlot[]): string {
   return `Not moved: ${listed(parts)}.`;
 }
 
-function describeWarning(warning: RebalanceWarning): string {
+export function describeWarning(warning: RebalanceWarning): string {
   const shard = `shard ${shortShardId(warning.shardId)}`;
   switch (warning.code) {
     case 'source_fork':
@@ -79,6 +82,8 @@ function describeWarning(warning: RebalanceWarning): string {
       return `Shard ${shortShardId(warning.shardId)} would be at about ${percent(warning.memoryShare ?? 0)} of its memory limit after the move.`;
     case 'memory_unknown':
       return `The memory room of ${shard} is not known.`;
+    case 'memory_unlimited':
+      return `Shard ${shortShardId(warning.shardId)} has no maxmemory limit, so BetterDB cannot check that the moved keys fit.`;
   }
 }
 
@@ -96,9 +101,12 @@ const NO_PLAN_REASONS: Record<
   >,
   string
 > = {
-  cluster_hot: 'No other shard has room for this load. Consider adding a shard.',
+  cluster_hot: 'No other shard has room for this load. See the scaling recommendation for this cluster.',
   too_many_targets: 'This load would have to be spread over too many shards for one suggestion.',
   no_target: 'No other primary can take slots.',
+  source_excluded: 'The placement policy excludes this shard, so no slots move off it.',
+  policy_unreadable:
+    'The excluded shards or slots of the placement policy cannot be read, so no slots move until an admin saves the policy again.',
   unhealthy_node:
     'A primary that owns slots is failed or suspect. A suggestion comes back when it is healthy again.',
   migration_running:
@@ -141,6 +149,64 @@ function describeKeyLevel(verdict: RebalanceNoPlan, shard: HotShardDetail): stri
   return (
     `Rebalancing will not help: slot ${slots[0].slot} alone is ${share} of this shard's CPU.` +
     (key ? ` Its hottest key is "${displayKeyName(key.key)}".` : '')
+  );
+}
+
+function describeIsolate(slots: RebalancePinnedSlot[]): string {
+  const advice = 'This is advice: BetterDB does not run it.';
+  if (slots.length === 1) return `Moving slot ${slots[0].slot} to a shard of its own (Isolate). ${advice}`;
+  const numbers = listed(slots.map((slot) => `${slot.slot}`));
+  return `Moving slots ${numbers} each to a shard of its own (Isolate). ${advice}`;
+}
+
+const ADVICE_ITEMS = 3;
+
+function describeHashTags(advice: HashTagAdvice): string {
+  const tags = advice.tags.slice(0, ADVICE_ITEMS);
+  if (tags.length === 0) return '';
+  const shared = tags.map(
+    (each) =>
+      `${percent(each.share)} of the sampled keys in slot ${each.slot} ` +
+      `share the hash tag {${displayKeyName(each.tag)}}.`,
+  );
+  const split = tags.length === 1 ? 'that tag' : 'those tags';
+  return `${shared.join(' ')} Splitting ${split} in the application spreads them across slots.`;
+}
+
+function describeKeyCountOutliers(advice: HashTagAdvice): string {
+  const outliers = advice.keyCountOutliers.slice(0, ADVICE_ITEMS);
+  if (outliers.length === 0) return '';
+  const times = (ratio: number | null) => `${Math.round(ratio ?? 0)}x`;
+  const emptyMedian = !advice.medianKeyCount;
+  if (outliers.length === 1) {
+    const [only] = outliers;
+    const against = emptyMedian
+      ? 'while the median slot holds none'
+      : `${times(only.ratio)} the median slot`;
+    return `Slot ${only.slot} holds ${only.keyCount} keys, ${against}.`;
+  }
+  if (emptyMedian) {
+    const slots = listed(outliers.map((each) => `${each.slot} (${each.keyCount} keys)`));
+    return `Slots ${slots} are crowded, while the median slot holds none.`;
+  }
+  const slots = listed(
+    outliers.map((each) => `${each.slot} (${each.keyCount} keys, ${times(each.ratio)})`),
+  );
+  return `Slots ${slots} each hold at least ${advice.keyCountOutlierFactor}x the median slot.`;
+}
+
+function HashTagNotes({ advice }: { advice?: HashTagAdvice }) {
+  if (!advice) return null;
+  const sentences = [describeHashTags(advice), describeKeyCountOutliers(advice)].filter(Boolean);
+  if (sentences.length === 0) return null;
+  return (
+    <div className="mt-2 space-y-1">
+      {sentences.map((sentence) => (
+        <p key={sentence} className="break-words">
+          {sentence}
+        </p>
+      ))}
+    </div>
   );
 }
 
@@ -212,33 +278,73 @@ const REFUSED: Record<RebalanceRecheckFailure | 'plan_changed' | 'no_plan', stri
   slots_moved: 'The hot shard no longer owns these slots. A new suggestion follows.',
   source_unhealthy: 'The hot shard is not a healthy primary now.',
   target_unhealthy: 'A target shard is not a healthy primary now.',
+  policy_excludes:
+    'The placement policy now excludes a shard or a slot of this suggestion. A new suggestion follows.',
 };
 
-function refusal(err: unknown): string {
-  if (!(err instanceof ApiError)) return err instanceof Error ? err.message : String(err);
-  const payload = (err.payload ?? {}) as { reason?: string; blockedBy?: string; message?: string };
-  const reason = payload.reason as keyof typeof REFUSED | undefined;
-  const blockedBy = payload.blockedBy as RebalanceExecutionBlocker | undefined;
+function refusal(err: unknown): Refusal {
+  return refusalOf(err, REFUSED);
+}
+
+function GateWarnings({ gate }: { gate: PlacementGateResult | undefined }) {
+  if (!gate || gate.warnings.length === 0) return null;
   return (
-    (reason && REFUSED[reason]) ||
-    (blockedBy && REBALANCE_BLOCKED[blockedBy]) ||
-    payload.message ||
-    err.message
+    <ul
+      aria-label="Placement warnings"
+      className="list-disc pl-5 text-yellow-600 dark:text-yellow-500"
+    >
+      {gate.warnings.map((warning) => (
+        <li key={`${warning.kind} ${warning.scope} ${warning.nodeId ?? ''} ${warning.detail}`}>
+          {warning.detail}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function WaitsFor({ gate }: { gate: PlacementGateResult }) {
+  return (
+    <div className="space-y-1">
+      <p className="text-muted-foreground">Waits for:</p>
+      <ul aria-label="Placement blockers" className="list-disc pl-5 text-muted-foreground">
+        {gate.blockers.map((blocker) => (
+          <li key={`${blocker.kind} ${blocker.scope} ${blocker.nodeId ?? ''} ${blocker.detail}`}>
+            {blocker.detail}
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }
 
 function RunPlan({ plan, onRun }: { plan: RebalancePlan; onRun: (plan: RebalancePlan) => void }) {
   const canMutate = useCanMutate();
   const execution = plan.execution;
-  if (!execution || !canMutate) return null;
+  if (!execution) return null;
   if (!execution.available) {
     if (!execution.blockedBy || plan.support !== 'valkey_atomic') return null;
+    if (execution.blockedBy === 'gate' && plan.gate?.blockers.length) {
+      return (
+        <div className="space-y-2">
+          <WaitsFor gate={plan.gate} />
+          <GateWarnings gate={plan.gate} />
+        </div>
+      );
+    }
+    if (!canMutate) return null;
     return <p className="text-muted-foreground">{REBALANCE_BLOCKED[execution.blockedBy]}</p>;
   }
+  if (!canMutate && !plan.gate) return null;
   return (
-    <Button size="sm" onClick={() => onRun(plan)}>
-      Run this plan
-    </Button>
+    <div className="space-y-2">
+      {plan.gate?.allowed && <p className="text-muted-foreground">Would run now.</p>}
+      <GateWarnings gate={plan.gate} />
+      {canMutate && (
+        <Button size="sm" onClick={() => onRun(plan)}>
+          Run this plan
+        </Button>
+      )}
+    </div>
   );
 }
 
@@ -262,7 +368,10 @@ function RunDialog({
 }) {
   const queryClient = useQueryClient();
   const [sending, setSending] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [refused, setRefused] = useState<(Refusal & { verdicts: number }) | null>(null);
+  const verdicts = () =>
+    queryClient.getQueryState(['open-hot-shards', connectionId])?.dataUpdateCount ?? 0;
+  const verdictSinceRefusal = refused !== null && verdicts() > refused.verdicts;
   const source = shown.projection.find((row) => row.role === 'source');
   const changed = current !== undefined && movesKey(current) !== movesKey(shown);
   const blockedBy = current?.execution?.available === false ? current.execution.blockedBy : undefined;
@@ -270,15 +379,25 @@ function RunDialog({
     ? REFUSED.no_plan
     : changed
       ? REFUSED.plan_changed
-      : blockedBy && REBALANCE_BLOCKED[blockedBy];
+      : blockedBy === 'gate' && current?.gate?.blockers.length
+        ? `Waits for: ${current.gate.blockers.map((blocker) => blocker.detail).join(' ')}`
+        : blockedBy && REBALANCE_BLOCKED[blockedBy];
+  const allowedNow = !changed && current?.execution?.available === true && verdictSinceRefusal;
+  const error =
+    refused?.waitedFor &&
+    (!verdictSinceRefusal || allowedNow || current?.gate) &&
+    refused.message !== notice
+      ? `The last start waited for: ${refused.waitedFor}${allowedNow ? ' The safety checks allow it now.' : ''}`
+      : refused?.message;
   const refresh = () =>
     Promise.all([
       queryClient.invalidateQueries({ queryKey: ['open-hot-shards', connectionId] }),
       queryClient.invalidateQueries({ queryKey: ['slot-rebalance-runs', connectionId] }),
+      queryClient.invalidateQueries({ queryKey: placementActionsQueryKey(connectionId) }),
     ]);
   const run = async () => {
     setSending(true);
-    setError(null);
+    setRefused(null);
     let started = false;
     try {
       await metricsApi.runRebalance(
@@ -287,7 +406,7 @@ function RunDialog({
       );
       started = true;
     } catch (err) {
-      setError(refusal(err));
+      setRefused({ ...refusal(err), verdicts: verdicts() });
     } finally {
       setSending(false);
       await refresh();
@@ -317,6 +436,7 @@ function RunDialog({
               ))}
             </ul>
           )}
+          <GateWarnings gate={changed ? shown.gate : (current?.gate ?? shown.gate)} />
           <p className="text-muted-foreground">
             Cancel stops every slot migration on the hot shard, not only these. Slots already moved
             stay on their target.
@@ -446,14 +566,17 @@ function NoPlan({ verdict, shard }: { verdict: RebalanceNoPlan; shard: HotShardD
         <li>Client-side caching for the hot keys.</li>
         <li>Reads from replicas.</li>
         <li>Splitting the hot key into several keys.</li>
+        {verdict.pinnedSlots.length > 0 && <li>{describeIsolate(verdict.pinnedSlots)}</li>}
       </ul>
     </div>
   );
 }
 
-export function RebalanceSuggestion({ connectionId }: Props) {
+const heldBack = (plan: RebalancePlan): RebalancePlan => ({ ...plan, execution: undefined });
+
+export function RebalanceSuggestion({ connectionId, mode, runnable = true }: Props) {
   const shards = useOpenHotShards(connectionId, { keepOnError: true }).filter(
-    (shard) => shard.rebalance,
+    (shard) => shard.rebalance && (mode !== 'observe' || shard.rebalance.kind !== 'plan'),
   );
   const [confirmed, setConfirmed] = useState<RebalancePlan | null>(null);
   const current = shards
@@ -484,10 +607,11 @@ export function RebalanceSuggestion({ connectionId }: Props) {
             </CardHeader>
             <CardContent className="text-sm">
               {verdict.kind === 'plan' ? (
-                <Plan plan={verdict} onRun={setConfirmed} />
+                <Plan plan={runnable ? verdict : heldBack(verdict)} onRun={setConfirmed} />
               ) : (
                 <NoPlan verdict={verdict} shard={shard} />
               )}
+              <HashTagNotes advice={shard.advice?.hashTags} />
             </CardContent>
           </Card>
         );
@@ -496,7 +620,7 @@ export function RebalanceSuggestion({ connectionId }: Props) {
         <RunDialog
           key={movesKey(confirmed)}
           shown={confirmed}
-          current={current}
+          current={current && (runnable ? current : heldBack(current))}
           connectionId={connectionId}
           onReview={setConfirmed}
           onClose={() => setConfirmed(null)}

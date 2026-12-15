@@ -41,6 +41,7 @@ helm install betterdb-monitor betterdb/betterdb-monitor \
 - [Session Explorer](session-explorer) — Browse agent and chat sessions stored in Valkey, with read limits and cluster behaviour
 - [KV Cache Monitoring](kv-cache-monitoring) — LMCache footprint, hit rate, and eviction-risk alerts for Valkey-backed KV caches (Pro)
 - [Anomaly Detection](anomaly-detection) — Understanding detection patterns and tuning sensitivity
+- [Scaling Recommendation](scaling-recommendation) — When a cluster needs more shards, how many, and why, and, when switched on, when it can run with one fewer (Pro)
 - [Valkey Features](valkey-features) — Valkey-specific capabilities like COMMANDLOG and SLOT-STATS
 
 ## Provider Guides

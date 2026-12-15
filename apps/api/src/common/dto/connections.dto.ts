@@ -21,6 +21,7 @@ import type {
   TopologyMembershipOrigin,
   TopologyKind,
   TopologyRole,
+  AgentIdentity,
 } from '@betterdb/shared';
 
 /**
@@ -164,6 +165,15 @@ export class ConnectionCapabilitiesDto implements ConnectionCapabilities {
 
   @ApiPropertyOptional({ description: 'Whether cluster mode is enabled on this server', example: false })
   clusterEnabled?: boolean;
+
+  @ApiPropertyOptional({ description: 'Whether the connection is a Sentinel', example: false })
+  isSentinel?: boolean;
+
+  @ApiPropertyOptional({
+    description: 'Whether the connection goes through valkey-proxy, which presents a cluster as one server',
+    example: false,
+  })
+  isProxy?: boolean;
 }
 
 /**
@@ -190,6 +200,35 @@ export class TopologyMembershipDto implements TopologyMembership {
 
   @ApiPropertyOptional({ description: 'Retirement timestamp (Unix ms), set when the node is no longer part of the topology', example: 1704067200000 })
   retiredAt?: number;
+}
+
+/**
+ * DTO for the platform identity a multi-target agent (OpenEverest) reported for a connection
+ */
+export class AgentIdentityDto implements AgentIdentity {
+  @ApiProperty({ description: 'Platform the agent runs on', enum: ['openeverest'], example: 'openeverest' })
+  platform: 'openeverest';
+
+  @ApiPropertyOptional({ description: 'Kubernetes cluster id (the kube-system namespace UID)', example: '9336879f-70a0-49ff-8b7d-c52428770aa1' })
+  clusterId?: string;
+
+  @ApiProperty({ description: 'OpenEverest cluster name', example: 'main' })
+  cluster: string;
+
+  @ApiProperty({ description: 'Kubernetes namespace of the instance', example: 'databases' })
+  namespace: string;
+
+  @ApiProperty({ description: 'OpenEverest instance name', example: 'orders' })
+  instance: string;
+
+  @ApiProperty({ description: 'Stable node key within the instance (cluster node id, or host:port when standalone)', example: 'e5a1c0b7d2f4' })
+  node: string;
+
+  @ApiPropertyOptional({ description: 'Pod name of the node', example: 'valkey-orders-0-0-0' })
+  nodeName?: string;
+
+  @ApiPropertyOptional({ description: 'Role of the node when the agent last connected', enum: ['primary', 'replica'], example: 'primary' })
+  role?: 'primary' | 'replica';
 }
 
 /**
@@ -242,6 +281,13 @@ export class ConnectionStatusDto implements ConnectionStatus {
   capabilities?: ConnectionCapabilities;
 
   @ApiPropertyOptional({
+    description:
+      'Whether BetterDB opens its own connections to the data nodes this connection reports; false when it is read through an agent or from pushed metrics. A cluster member answers for its seed',
+    example: true,
+  })
+  dialsDataNodes?: boolean;
+
+  @ApiPropertyOptional({
     description: 'Auto-register discovered nodes (cluster or Sentinel); undefined/null follows CLUSTER_AUTO_REGISTER_NODES or SENTINEL_AUTO_REGISTER_NODES',
     example: true,
   })
@@ -249,6 +295,9 @@ export class ConnectionStatusDto implements ConnectionStatus {
 
   @ApiPropertyOptional({ description: 'Cluster membership details when this connection was registered as a cluster node', type: TopologyMembershipDto })
   membership?: TopologyMembership;
+
+  @ApiPropertyOptional({ description: 'Platform identity reported by a multi-target agent (OpenEverest); absent on other connections', type: AgentIdentityDto })
+  agentIdentity?: AgentIdentity;
 
   @ApiPropertyOptional({
     description: 'Availability zone per node address (host:port), used where the server reports none; a cluster member carries the map of its seed',
@@ -418,6 +467,14 @@ export class CurrentConnectionResponseDto implements CurrentConnectionResponse {
 export class ConnectionIdResponseDto {
   @ApiProperty({ description: 'Created connection ID', example: '550e8400-e29b-41d4-a716-446655440000' })
   id: string;
+}
+
+export class ConnectClusterNodeResponseDto {
+  @ApiProperty({ description: 'The connection that reads the node', example: '550e8400-e29b-41d4-a716-446655440000' })
+  id: string;
+
+  @ApiProperty({ description: 'False when a connection already read the node and nothing was added' })
+  created: boolean;
 }
 
 export class SetAutoRegisterDto {

@@ -39,6 +39,7 @@ export interface DatabaseCapabilities {
   hasConfig: boolean;
   hasVectorSearch: boolean;
   clusterEnabled?: boolean;
+  clusterProbeFailed?: boolean;
   /**
    * True when the server reported it was running in Sentinel mode at connect time
    * (INFO `server_mode`/`redis_mode`/`valkey_mode` == 'sentinel'). Optional so
@@ -47,6 +48,8 @@ export interface DatabaseCapabilities {
    * recognized without a fresh INFO.
    */
   isSentinel?: boolean;
+  /** True when the server is valkey-proxy (INFO server has `proxy_version`). */
+  isProxy?: boolean;
 }
 
 export interface DatabasePort {
@@ -56,6 +59,8 @@ export interface DatabasePort {
   sampleVersion?(): number | null;
   getActiveDbIndex?(): number;
   ping(): Promise<boolean>;
+  pingOnNewConnection?(timeoutMs: number): Promise<boolean>;
+  reconnectClient?(): Promise<void>;
   getInfo(sections?: string[]): Promise<Record<string, unknown>>;
   getCapabilities(): DatabaseCapabilities;
   refreshCapabilities?(): Promise<void>;

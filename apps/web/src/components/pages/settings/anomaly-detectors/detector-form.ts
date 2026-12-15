@@ -15,6 +15,7 @@ export const METRIC_UNITS: Record<AnomalyDetectorMetric, string> = {
   keyspace_misses: 'misses/s',
   fragmentation_ratio: 'ratio',
   error_replies: 'error replies/s',
+  cpu_utilization: '% of one core',
 };
 
 export type AbsoluteField = { enabled: boolean; value: string };
@@ -26,6 +27,9 @@ export interface DetectorFormState {
   criticalAbsolute: AbsoluteField;
   consecutiveRequired: string;
   cooldownSeconds: string;
+  minAbsoluteChange: string;
+  minRelativeChangePercent: string;
+  minStdDev: string;
 }
 
 export type DetectorFormErrors = Partial<Record<keyof DetectorFormState, string>>;
@@ -43,7 +47,12 @@ const ENTRY_FIELDS: (keyof AnomalyDetectorConfigEntry)[] = [
   ...NUMERIC_FIELDS,
   ...ABSOLUTE_FIELDS,
   'cooldownMs',
+  'minAbsoluteChange',
+  'minRelativeChange',
+  'minStdDev',
 ];
+const FLOOR_FIELDS = ['minAbsoluteChange', 'minRelativeChange', 'minStdDev'] as const;
+const MAX_RELATIVE_PERCENT = 1000;
 
 function parse(value: string): number {
   return value.trim() === '' ? NaN : Number(value);
@@ -59,6 +68,18 @@ function defaultCooldownSeconds(defaults: AnomalyDetectorConfigEntry): number | 
 
 function shown(value: number | undefined, fallback: number | undefined): string {
   return value === undefined || value === fallback ? '' : String(value);
+}
+
+function toPercent(fraction: number | undefined): number | undefined {
+  return fraction === undefined ? undefined : Number((fraction * 100).toPrecision(12));
+}
+
+function fromPercent(percent: string): number | undefined {
+  return percent.trim() === '' ? undefined : Number((parse(percent) / 100).toPrecision(12));
+}
+
+function optional(value: string): number | undefined {
+  return value.trim() === '' ? undefined : parse(value);
 }
 
 export function toFormState(
@@ -79,6 +100,12 @@ export function toFormState(
       resolved.cooldownMs === undefined ? undefined : resolved.cooldownMs / 1000,
       defaultCooldownSeconds(defaults),
     ),
+    minAbsoluteChange: shown(resolved.minAbsoluteChange, defaults.minAbsoluteChange),
+    minRelativeChangePercent: shown(
+      toPercent(resolved.minRelativeChange),
+      toPercent(defaults.minRelativeChange),
+    ),
+    minStdDev: shown(resolved.minStdDev, defaults.minStdDev),
   };
 }
 
@@ -99,6 +126,12 @@ export function fillDefaults(
     criticalAbsolute: absolute('criticalAbsolute'),
     consecutiveRequired: fill(form.consecutiveRequired, defaults.consecutiveRequired),
     cooldownSeconds: fill(form.cooldownSeconds, defaultCooldownSeconds(defaults)),
+    minAbsoluteChange: fill(form.minAbsoluteChange, defaults.minAbsoluteChange),
+    minRelativeChangePercent: fill(
+      form.minRelativeChangePercent,
+      toPercent(defaults.minRelativeChange),
+    ),
+    minStdDev: fill(form.minStdDev, defaults.minStdDev),
   };
 }
 
@@ -147,6 +180,15 @@ export function validateForm(
   if (!inRange(parse(filled.cooldownSeconds), 1, 3600)) {
     errors.cooldownSeconds = 'Must be between 1 and 3600 seconds';
   }
+  for (const key of ['minAbsoluteChange', 'minStdDev'] as const) {
+    if (filled[key].trim() !== '' && !(parse(filled[key]) >= 0)) errors[key] = 'Must be 0 or more';
+  }
+  if (
+    filled.minRelativeChangePercent.trim() !== '' &&
+    !inRange(parse(filled.minRelativeChangePercent), 0, MAX_RELATIVE_PERCENT)
+  ) {
+    errors.minRelativeChangePercent = `Must be between 0 and ${MAX_RELATIVE_PERCENT}`;
+  }
   return errors;
 }
 
@@ -162,6 +204,14 @@ export function buildSave(
     consecutiveRequired: parse(filled.consecutiveRequired),
     cooldownMs: Math.round(parse(filled.cooldownSeconds) * 1000),
   };
+  const floors = {
+    minAbsoluteChange: optional(filled.minAbsoluteChange),
+    minRelativeChange: fromPercent(filled.minRelativeChangePercent),
+    minStdDev: optional(filled.minStdDev),
+  };
+  for (const key of FLOOR_FIELDS) {
+    if (floors[key] !== undefined) target[key] = floors[key];
+  }
   for (const key of ABSOLUTE_FIELDS) {
     if (filled[key].enabled) target[key] = parse(filled[key].value);
   }
@@ -205,6 +255,14 @@ export function summarize(
       text: `${(resolved.cooldownMs ?? 0) / 1000}s`,
       customized: differs('cooldownMs'),
     },
+    ...(FLOOR_FIELDS.some((key) => resolved[key] !== undefined)
+      ? [
+          {
+            text: FLOOR_FIELDS.some((key) => (resolved[key] ?? 0) > 0) ? 'floors on' : 'floors off',
+            customized: FLOOR_FIELDS.some(differs),
+          },
+        ]
+      : []),
   ];
 }
 

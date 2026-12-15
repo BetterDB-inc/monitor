@@ -1,4 +1,4 @@
-import type { ClusterNodeState } from '@betterdb/shared';
+import type { ClusterNodeState, PlacementGateResult } from '@betterdb/shared';
 import type { SlotLoadRate } from '@app/cluster/shard-load';
 import { median } from '../latency-regression/regression-detector';
 import { hotShardRatio } from './hot-shard-detector';
@@ -16,6 +16,29 @@ export interface RebalancePolicy {
   targetMemoryShare: number;
   excludedShardIds: readonly string[];
   excludedSlots: readonly number[];
+}
+
+export class PlacementPolicyUnreadableError extends Error {
+  constructor(readonly problems: string[]) {
+    super(`The exclusions of the stored placement policy cannot be read: ${problems.join('; ')}`);
+  }
+}
+
+export function movesExcludedBy(
+  plan: Pick<RebalancePlan, 'sourceShardId' | 'moves'>,
+  policy: RebalancePolicy,
+): boolean {
+  const shards = new Set(policy.excludedShardIds);
+  const slots = new Set(policy.excludedSlots);
+  if (shards.has(plan.sourceShardId)) return true;
+  return plan.moves.some(
+    (move) =>
+      shards.has(move.targetShardId) ||
+      move.ranges.some(([from, to]) => {
+        for (let slot = from; slot <= to; slot += 1) if (slots.has(slot)) return true;
+        return false;
+      }),
+  );
 }
 
 export const DEFAULT_REBALANCE_POLICY: RebalancePolicy = {
@@ -57,7 +80,9 @@ export type RebalanceNoPlanReason =
   | 'slots_scattered'
   | 'too_many_targets'
   | 'covered_by_other_plan'
-  | 'conflicts_with_other_plan';
+  | 'conflicts_with_other_plan'
+  | 'source_excluded'
+  | 'policy_unreadable';
 
 export interface RebalanceCoveringShard {
   shardId: string;
@@ -91,10 +116,11 @@ export interface RebalanceProjection {
   role: 'source' | 'target' | 'other';
   before: RebalanceShardLoad;
   after: RebalanceShardLoad;
+  hadSlots?: boolean;
 }
 
 export interface RebalanceWarning {
-  code: 'source_fork' | 'fewer_replicas' | 'target_memory' | 'memory_unknown';
+  code: 'source_fork' | 'fewer_replicas' | 'target_memory' | 'memory_unknown' | 'memory_unlimited';
   shardId: string;
   memoryShare?: number;
 }
@@ -116,6 +142,20 @@ export interface RebalanceCommand {
   text: string;
 }
 
+/**
+ * One node's `INFO memory`, counted the way the server counts it against
+ * `maxmemory`. Shared by the planner's `target_memory` warning and the
+ * placement gate's step check, so the two give the same numbers.
+ */
+export interface NodeMemory {
+  /** `used_memory` less `mem_not_counted_for_evict` (replica output and AOF buffers). */
+  usedBytes: number;
+  /** `maxmemory`; 0 means no limit. */
+  maxBytes: number;
+  /** `maxmemory_policy`; absent or null when the reply did not carry it. */
+  policy?: string | null;
+}
+
 export interface ShardMemory {
   usedBytes: number;
   maxBytes: number;
@@ -129,7 +169,9 @@ export type RebalanceExecutionBlocker =
   | 'unsupported_server'
   | 'migration_running'
   | 'plan_outdated'
-  | 'server_refused';
+  | 'server_refused'
+  | 'observe_mode'
+  | 'gate';
 
 export interface RebalanceExecution {
   available: boolean;
@@ -151,6 +193,7 @@ export interface RebalancePlan {
   support?: RebalanceSupport;
   commands?: RebalanceCommand[];
   execution?: RebalanceExecution;
+  gate?: PlacementGateResult;
 }
 
 export interface RebalanceNoPlan {
@@ -211,6 +254,16 @@ const TRANSIENT_NO_PLAN_REASONS: readonly RebalanceNoPlanReason[] = [
 
 export function isTransientNoPlan(verdict: RebalanceVerdict): boolean {
   return verdict.kind === 'no_plan' && TRANSIENT_NO_PLAN_REASONS.includes(verdict.reason);
+}
+
+const UNSETTLED_NO_PLAN_REASONS: readonly RebalanceNoPlanReason[] = [
+  ...TRANSIENT_NO_PLAN_REASONS,
+  'unhealthy_node',
+  'policy_unreadable',
+];
+
+export function isDefinitiveNoPlan(verdict: RebalanceVerdict): verdict is RebalanceNoPlan {
+  return verdict.kind === 'no_plan' && !UNSETTLED_NO_PLAN_REASONS.includes(verdict.reason);
 }
 
 function cpuOf(slots: readonly SlotLoadRate[]): number {
@@ -554,6 +607,7 @@ function spread(ctx: Spread): RebalanceVerdict | SlotLoadRate[] {
           share: cpuAfter(shard) / totalCpu,
           ratio: hotShardRatio(cpuAfter(shard), medianAfter),
         },
+        hadSlots: owners.includes(shard),
       }),
     );
 
@@ -670,6 +724,10 @@ export function planRebalances(
 ): RebalanceVerdict[] {
   const verdicts: RebalanceVerdict[] = [];
   for (const hotShard of hotShards) {
+    if (policy.excludedShardIds.includes(hotShard.hotShardId)) {
+      verdicts.push(noRebalancePlan('source_excluded'));
+      continue;
+    }
     const counted = [...earlier, ...verdicts].filter((verdict) => verdict.kind === 'plan');
     const left = shardsAfter(shards, counted);
     const named = (plans: readonly RebalancePlan[]) =>
@@ -800,17 +858,28 @@ function shardsAfter(
   });
 }
 
+export function nodeMemoryFromInfo(
+  memory: Record<string, string> | undefined,
+): NodeMemory | undefined {
+  if (memory?.used_memory === undefined || memory.maxmemory === undefined) return undefined;
+  const used = Number(memory.used_memory);
+  const maxBytes = Number(memory.maxmemory);
+  if (!Number.isFinite(used) || !Number.isFinite(maxBytes)) return undefined;
+  const notCounted = Number(memory.mem_not_counted_for_evict ?? 0);
+  const usedBytes = Number.isFinite(notCounted) ? Math.max(0, used - notCounted) : used;
+  return { usedBytes, maxBytes, policy: memory.maxmemory_policy ?? null };
+}
+
 export function shardMemoryFromInfo(
   info: Record<string, Record<string, string> | undefined>,
 ): ShardMemory | undefined {
-  const usedBytes = Number(info.memory?.used_memory);
-  const maxBytes = Number(info.memory?.maxmemory);
-  if (!Number.isFinite(usedBytes) || !Number.isFinite(maxBytes)) return undefined;
+  const node = nodeMemoryFromInfo(info.memory);
+  if (!node) return undefined;
   const keyCount = Object.values(info.keyspace ?? {}).reduce((total, db) => {
     const keys = Number(/(?:^|,)keys=(\d+)/.exec(db)?.[1]);
     return total + (Number.isFinite(keys) ? keys : 0);
   }, 0);
-  return { usedBytes, maxBytes, keyCount };
+  return { usedBytes: node.usedBytes, maxBytes: node.maxBytes, keyCount };
 }
 
 export function memoryWarnings(
@@ -831,7 +900,13 @@ export function memoryWarnings(
             : undefined,
         );
     });
-    if (!target || target.maxBytes <= 0 || arriving.includes(undefined)) {
+    if (!target) {
+      return [{ code: 'memory_unknown', shardId: move.targetShardId }];
+    }
+    if (target.maxBytes <= 0) {
+      return [{ code: 'memory_unlimited', shardId: move.targetShardId }];
+    }
+    if (arriving.includes(undefined)) {
       return [{ code: 'memory_unknown', shardId: move.targetShardId }];
     }
     const bytes = arriving.reduce<number>((total, each) => total + (each ?? 0), 0);
@@ -856,7 +931,7 @@ const ATOMIC_MIGRATION_SINCE: Record<ShardServer['dbType'], [number, number]> = 
   redis: [8, 4],
 };
 
-function atomicMigration(server: ShardServer): boolean | undefined {
+export function atomicMigration(server: ShardServer): boolean | undefined {
   const [major, minor] = server.version.split('.').map(Number);
   if (!Number.isInteger(major) || !Number.isInteger(minor)) return undefined;
   const [sinceMajor, sinceMinor] = ATOMIC_MIGRATION_SINCE[server.dbType];
@@ -911,7 +986,7 @@ export function withCommands(
   return { ...plan, support, commands: commandsOf(plan, support) };
 }
 
-function listed(values: readonly (number | string)[]): string {
+export function listed(values: readonly (number | string)[]): string {
   if (values.length < 2) return values.join('');
   return `${values.slice(0, -1).join(', ')} and ${values[values.length - 1]}`;
 }
@@ -942,7 +1017,7 @@ function describeKeyLevel(
 
 const NO_PLAN_SENTENCES: Partial<Record<RebalanceNoPlanReason, string>> = {
   cluster_hot:
-    ' Rebalancing will not help: no other shard has room for this load. Consider adding a shard.',
+    ' Rebalancing will not help: no other shard has room for this load. See the scaling recommendation for this cluster.',
   no_target: ' No rebalance is suggested: no other primary can take slots.',
   too_many_targets:
     ' No rebalance is suggested: this load would have to be spread over too many shards.',

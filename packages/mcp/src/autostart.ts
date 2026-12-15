@@ -1,10 +1,18 @@
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 
 const isWindows = process.platform === 'win32';
 const MONITOR_PACKAGE = '@betterdb/monitor';
+// SQLite storage needs better-sqlite3, an optional peer of the monitor package that
+// npx does not install on its own. Keep the range in step with apps/api.
+const SQLITE_PACKAGE = 'better-sqlite3@^12.8.0';
+// A first start downloads the monitor package (~100MB) through npx, which takes
+// well over the default health-check wait.
+const MONITOR_START_TIMEOUT_MS = 90_000;
+const MONITOR_BIN = 'betterdb';
+const MONITOR_EXEC_TITLE = `npm exec ${MONITOR_BIN} --no-setup`;
 const COMMAND_LINE_TIMEOUT_MS = 3_000;
 const npxCmd = isWindows ? 'npx.cmd' : 'npx';
 
@@ -29,7 +37,19 @@ function terminate(pid: number | undefined): void {
   }
 }
 
+function procCommandLineOf(pid: number): string | null {
+  try {
+    return fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').join(' ').trim() || null;
+  } catch {
+    return null;
+  }
+}
+
 function commandLineOf(pid: number): string | null {
+  // BusyBox ps (Alpine, including the MCP Docker image) rejects -ww and -p, so read
+  // /proc on Linux and keep ps for macOS
+  const fromProc = process.platform === 'linux' ? procCommandLineOf(pid) : null;
+  if (fromProc) return fromProc;
   const result = isWindows
     ? spawnSync(
         path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
@@ -55,7 +75,9 @@ export function identifyProcess(pid: number): ProcessIdentity {
   }
   const commandLine = commandLineOf(pid);
   if (commandLine === null) return 'unknown';
-  return commandLine.includes(MONITOR_PACKAGE) ? 'monitor' : 'other';
+  // npm retitles npx as `npm exec <command> ...`, which drops `-p` packages, so the
+  // SQLite launch (`-p @betterdb/monitor -p better-sqlite3 betterdb`) shows only the bin
+  return commandLine.includes(MONITOR_PACKAGE) || commandLine.includes(MONITOR_EXEC_TITLE) ? 'monitor' : 'other';
 }
 
 export type PortState = 'monitor' | 'free' | 'other' | 'unknown';
@@ -175,8 +197,27 @@ async function waitWhileRunning(
   return 'timeout';
 }
 
+const spawnErrors = new WeakMap<ChildProcess, Error>();
+
+// A spawn failure (e.g. npx missing from PATH) arrives as an 'error' event, which
+// crashes the MCP process when nothing listens for it. Record it instead so
+// waitForMonitor can report it as a failed start.
+export function spawnMonitorProcess(command: string, args: string[], options: SpawnOptions): ChildProcess {
+  const child = spawn(command, args, options);
+  child.once('error', (err) => spawnErrors.set(child, err));
+  return child;
+}
+
+async function spawnFailure(child: ChildProcess): Promise<Error> {
+  const err = spawnErrors.get(child) ?? (await new Promise<Error>((resolve) => child.once('error', resolve)));
+  return new Error(`Could not launch the BetterDB monitor: ${err.message}`);
+}
+
 export async function waitForMonitor(port: number, child: ChildProcess, timeoutMs = 15_000): Promise<void> {
-  const outcome = await waitWhileRunning(port, () => !hasExited(child), timeoutMs);
+  const outcome = await waitWhileRunning(port, () => !hasExited(child) && !spawnErrors.has(child), timeoutMs);
+  if (spawnErrors.has(child)) {
+    throw await spawnFailure(child);
+  }
   if (outcome === 'exited') {
     throw new Error(`BetterDB monitor exited before it started on port ${port}`);
   }
@@ -275,13 +316,24 @@ export async function startMonitor(opts: {
   }
 
   const env = monitorEnv(process.env, defaults);
+  const packages = opts.storage === 'sqlite' ? [MONITOR_PACKAGE, SQLITE_PACKAGE] : [MONITOR_PACKAGE];
+  const args = [
+    '--yes',
+    ...packages.flatMap((pkg) => ['-p', pkg]),
+    MONITOR_BIN,
+    '--no-setup',
+    '--port',
+    String(opts.port),
+    '--storage-type',
+    opts.storage,
+  ];
 
   let child: ChildProcess;
 
   if (opts.persist) {
     // Persistent mode: detached, PID file written
     fs.mkdirSync(BETTERDB_DIR, { recursive: true });
-    child = spawn(npxCmd, ['--yes', MONITOR_PACKAGE, '--no-setup', '--port', String(opts.port), '--storage-type', opts.storage], {
+    child = spawnMonitorProcess(npxCmd, args, {
       env,
       stdio: 'ignore',
       detached: true,
@@ -289,12 +341,12 @@ export async function startMonitor(opts: {
     });
     child.unref();
     if (!child.pid) {
-      throw new Error('Failed to spawn monitor process');
+      throw await spawnFailure(child);
     }
     fs.writeFileSync(PID_FILE, `${child.pid}:${opts.port}`);
 
     try {
-      await waitForMonitor(opts.port, child);
+      await waitForMonitor(opts.port, child, MONITOR_START_TIMEOUT_MS);
     } catch (err) {
       // Health check failed — kill the orphaned child and clean up PID file
       if (!hasExited(child)) terminate(child.pid);
@@ -303,7 +355,7 @@ export async function startMonitor(opts: {
     }
   } else {
     // Ephemeral mode: attached, cleaned up on exit
-    child = spawn(npxCmd, ['--yes', MONITOR_PACKAGE, '--no-setup', '--port', String(opts.port), '--storage-type', opts.storage], {
+    child = spawnMonitorProcess(npxCmd, args, {
       env,
       stdio: ['ignore', 'ignore', 'pipe'],
       shell: isWindows,
@@ -324,7 +376,7 @@ export async function startMonitor(opts: {
     registerEphemeralHandlers();
 
     try {
-      await waitForMonitor(opts.port, child);
+      await waitForMonitor(opts.port, child, MONITOR_START_TIMEOUT_MS);
     } catch (err) {
       if (!hasExited(child)) terminate(child.pid);
       throw err;

@@ -144,6 +144,7 @@ describe('planRebalance', () => {
         shardId: 'a',
         nodeAddr: '10.0.0.1:6379',
         role: 'source',
+        hadSlots: true,
         before: { cpuUsecPerSecond: 300_000, share: 0.6, ratio: 3 },
         after: {
           cpuUsecPerSecond: 222_000,
@@ -155,6 +156,7 @@ describe('planRebalance', () => {
         shardId: 'b',
         nodeAddr: '10.0.0.2:6379',
         role: 'target',
+        hadSlots: true,
         before: { cpuUsecPerSecond: 100_000, share: 0.2, ratio: 1 },
         after: { cpuUsecPerSecond: 178_000, share: expect.closeTo(0.356), ratio: 1 },
       },
@@ -162,6 +164,7 @@ describe('planRebalance', () => {
         shardId: 'c',
         nodeAddr: '10.0.0.3:6379',
         role: 'other',
+        hadSlots: true,
         before: { cpuUsecPerSecond: 100_000, share: 0.2, ratio: 1 },
         after: {
           cpuUsecPerSecond: 100_000,
@@ -170,6 +173,29 @@ describe('planRebalance', () => {
         },
       },
     ]);
+  });
+
+  it('marks which shards owned slots before the move', () => {
+    const plan = planOf(
+      planRebalance({
+        hotShardId: 'a',
+        shards: [
+          shard('a', 300_000),
+          shard('b', 100_000),
+          shard('c', 100_000),
+          shard('d', 50_000, { slotCount: 0 }),
+        ],
+        slots: slots(0, even(100, 3_000)),
+      }),
+    );
+
+    expect(plan.projection.map((row) => [row.shardId, row.hadSlots])).toEqual(
+      expect.arrayContaining([
+        ['a', true],
+        ['c', true],
+        ['d', false],
+      ]),
+    );
   });
 
   it('prefers the run with the fewest keys', () => {
@@ -769,7 +795,7 @@ describe('describeNoPlan', () => {
   it.each([
     [
       'cluster_hot',
-      ' Rebalancing will not help: no other shard has room for this load. Consider adding a shard.',
+      ' Rebalancing will not help: no other shard has room for this load. See the scaling recommendation for this cluster.',
     ],
     ['no_target', ' No rebalance is suggested: no other primary can take slots.'],
     [
@@ -842,6 +868,22 @@ describe('planRebalances', () => {
       }
     },
   );
+
+  it('plans nothing for a hot shard the policy excludes, and still plans the next one', () => {
+    const [first, second] = planRebalances(hot, hotPair(5), [], {
+      ...DEFAULT_REBALANCE_POLICY,
+      excludedShardIds: ['a'],
+    });
+
+    expect(first).toEqual({
+      kind: 'no_plan',
+      action: 'spread',
+      reason: 'source_excluded',
+      pinnedSlots: [],
+    });
+    expect(planOf(second).moves.map((move) => move.targetShardId)).not.toContain('a');
+    expect(planOf(second).plannedAfter).toEqual([]);
+  });
 
   it('shows the later plan the loads the earlier plan leaves', () => {
     const [first, second] = planRebalances(hot, hotPair(5)).map(planOf);
@@ -1250,11 +1292,22 @@ describe('memoryWarnings', () => {
     ]);
   });
 
+  it('says the target has no memory limit when maxmemory is 0', () => {
+    const memory = new Map([
+      ['a', source],
+      ['b', { usedBytes: GB, maxBytes: 0, keyCount: 9 }],
+    ]);
+
+    expect(memoryWarnings(plan(), memory)).toEqual([{ code: 'memory_unlimited', shardId: 'b' }]);
+  });
+
+  it('says the target has no memory limit even when the source could not be read', () => {
+    const memory = new Map([['b', { usedBytes: GB, maxBytes: 0, keyCount: 9 }]]);
+
+    expect(memoryWarnings(plan(), memory)).toEqual([{ code: 'memory_unlimited', shardId: 'b' }]);
+  });
+
   it.each([
-    [
-      'the target has no memory limit',
-      { a: source, b: { usedBytes: GB, maxBytes: 0, keyCount: 9 } },
-    ],
     ['the target could not be read', { a: source }],
     ['the source could not be read', { b: { usedBytes: GB, maxBytes: 8 * GB, keyCount: 9 } }],
     [

@@ -14,7 +14,15 @@ import {
   type ReplicationRecoveredData,
   type MetricKind,
   type RetryAmplificationDetectedData,
+  type PlacementActionStartedData,
+  type PlacementActionProposedData,
+  type PlacementActionCompletedData,
+  type PlacementActionRolledBackData,
+  type PlacementModeChangedData,
   type ScalingReadinessLowData,
+  type ScaleRecommendationClearedWebhookData,
+  type ScaleRecommendationWebhookData,
+  type ServedClusterNodeRef,
   type WebhookInstanceInfo,
 } from '@betterdb/shared';
 import { LicenseService } from '@proprietary/licenses';
@@ -68,10 +76,11 @@ export class WebhookEventsProService implements OnModuleInit, IWebhookEventsProS
 
   /**
    * Dispatch slowlog threshold event (PRO+)
-   * Called when slowlog count exceeds threshold
+   * `slowlogCount` is the number of new slow log entries in the last `windowSeconds`.
    */
   async dispatchSlowlogThreshold(data: {
     slowlogCount: number;
+    windowSeconds: number;
     threshold: number;
     timestamp: number;
     instance: { host: string; port: number };
@@ -90,8 +99,9 @@ export class WebhookEventsProService implements OnModuleInit, IWebhookEventsProS
       true, // isAbove
       (threshold) => ({
         slowlogCount: data.slowlogCount,
+        windowSeconds: data.windowSeconds,
         threshold,
-        message: `Slowlog count (${data.slowlogCount}) exceeds threshold (${threshold})`,
+        message: `${data.slowlogCount} new slow log entries in the last ${data.windowSeconds / 60} minutes (threshold ${threshold})`,
         timestamp: data.timestamp,
         instance: data.instance,
       }),
@@ -286,28 +296,39 @@ export class WebhookEventsProService implements OnModuleInit, IWebhookEventsProS
     timestamp: number;
     instance: { host: string; port: number };
     connectionId?: string;
+    alsoScopedTo?: ReadonlyArray<{ connectionId: string; instance: { host: string; port: number } }>;
   }): Promise<void> {
     if (!this.isEnabled()) {
       this.logger.debug('Cluster failover event skipped - requires PRO license');
       return;
     }
 
-    await this.webhookDispatcher.dispatchEvent(
-      WebhookEventType.CLUSTER_FAILOVER,
-      {
-        clusterState: data.clusterState,
-        previousState: data.previousState,
-        slotsAssigned: data.slotsAssigned,
-        slotsFailed: data.slotsFailed,
-        knownNodes: data.knownNodes,
-        reasons: data.reasons,
-        changedNodes: data.changedNodes,
-        message: clusterFailoverMessage(data),
-        timestamp: data.timestamp,
-        instance: data.instance,
-      },
-      data.connectionId,
-    );
+    const payload = {
+      clusterState: data.clusterState,
+      previousState: data.previousState,
+      slotsAssigned: data.slotsAssigned,
+      slotsFailed: data.slotsFailed,
+      knownNodes: data.knownNodes,
+      reasons: data.reasons,
+      changedNodes: data.changedNodes,
+      message: clusterFailoverMessage(data),
+      timestamp: data.timestamp,
+    };
+    await Promise.all([
+      this.webhookDispatcher.dispatchEvent(
+        WebhookEventType.CLUSTER_FAILOVER,
+        { ...payload, instance: data.instance },
+        data.connectionId,
+      ),
+      ...(data.alsoScopedTo ?? []).map((scoped) =>
+        this.webhookDispatcher.dispatchEvent(
+          WebhookEventType.CLUSTER_FAILOVER,
+          { ...payload, instance: scoped.instance },
+          scoped.connectionId,
+          { skip: (webhook) => webhook.connectionId !== scoped.connectionId },
+        ),
+      ),
+    ]);
   }
 
   /**
@@ -390,6 +411,7 @@ export class WebhookEventsProService implements OnModuleInit, IWebhookEventsProS
     timestamp: number;
     instance: { host: string; port: number };
     connectionId?: string;
+    node?: ServedClusterNodeRef;
   }): Promise<void> {
     if (!this.isEnabled()) {
       this.logger.debug('Failover started event skipped - requires PRO license');
@@ -404,6 +426,7 @@ export class WebhookEventsProService implements OnModuleInit, IWebhookEventsProS
         message: `Failover started: node role changed from ${data.previousRole} to ${data.newRole}`,
         timestamp: data.timestamp,
         instance: data.instance,
+        ...(data.node ? { node: data.node } : {}),
       },
       data.connectionId,
     );
@@ -419,6 +442,7 @@ export class WebhookEventsProService implements OnModuleInit, IWebhookEventsProS
     timestamp: number;
     instance: { host: string; port: number };
     connectionId?: string;
+    node?: ServedClusterNodeRef;
   }): Promise<void> {
     if (!this.isEnabled()) {
       this.logger.debug('Failover completed event skipped - requires PRO license');
@@ -433,6 +457,7 @@ export class WebhookEventsProService implements OnModuleInit, IWebhookEventsProS
         message: `Failover completed: node promoted from ${data.previousRole} to ${data.newRole}`,
         timestamp: data.timestamp,
         instance: data.instance,
+        ...(data.node ? { node: data.node } : {}),
       },
       data.connectionId,
     );
@@ -456,6 +481,7 @@ export class WebhookEventsProService implements OnModuleInit, IWebhookEventsProS
     timestamp: number;
     instance: { host: string; port: number };
     connectionId?: string;
+    node?: ServedClusterNodeRef;
   }): Promise<void> {
     if (!this.isEnabled()) {
       this.logger.debug('Data loss detected event skipped - requires PRO license');
@@ -475,6 +501,7 @@ export class WebhookEventsProService implements OnModuleInit, IWebhookEventsProS
         message: data.message,
         timestamp: data.timestamp,
         instance: data.instance,
+        ...(data.node ? { node: data.node } : {}),
       },
       data.connectionId,
     );
@@ -500,6 +527,7 @@ export class WebhookEventsProService implements OnModuleInit, IWebhookEventsProS
         currentVersion: data.currentVersion,
         commands: data.commands,
         topologyRefreshCorrelated: data.topologyRefreshCorrelated,
+        basis: data.basis ?? 'cumulative',
         prefetchBatchMaxSize: data.prefetchBatchMaxSize ?? null,
         runbook: data.runbook,
         message: data.message,
@@ -532,9 +560,129 @@ export class WebhookEventsProService implements OnModuleInit, IWebhookEventsProS
         message: data.message,
         timestamp: data.timestamp,
         instance: data.instance,
+        ...(data.node ? { node: data.node } : {}),
       },
       data.connectionId,
     );
+  }
+
+  async dispatchPlacementActionStarted(data: PlacementActionStartedData): Promise<void> {
+    if (!this.isEnabled()) {
+      this.logger.debug('Placement action event skipped - requires PRO license');
+      return;
+    }
+
+    await this.webhookDispatcher.dispatchEvent(
+      WebhookEventType.PLACEMENT_ACTION_STARTED,
+      {
+        metricType: 'placement_action',
+        value: data.slots,
+        actionId: data.actionId,
+        kind: data.kind,
+        mode: data.mode,
+        approvedBy: data.approvedBy,
+        sourceShardId: data.sourceShardId,
+        moves: data.moves,
+        slots: data.slots,
+        message: data.message,
+        timestamp: data.timestamp,
+        instance: data.instance,
+        ...(data.node ? { node: data.node } : {}),
+      },
+      data.connectionId,
+    );
+  }
+
+  async dispatchPlacementActionProposed(data: PlacementActionProposedData): Promise<void> {
+    if (!this.isEnabled()) {
+      this.logger.debug('Placement proposal event skipped - requires PRO license');
+      return;
+    }
+
+    const { connectionId, ...payload } = data;
+    await this.webhookDispatcher.dispatchEvent(
+      WebhookEventType.PLACEMENT_ACTION_PROPOSED,
+      { ...payload, metricType: 'placement_action', value: data.slots },
+      connectionId,
+    );
+  }
+
+  async dispatchPlacementActionCompleted(data: PlacementActionCompletedData): Promise<void> {
+    if (!this.isEnabled()) {
+      this.logger.debug('Placement verdict event skipped - requires PRO license');
+      return;
+    }
+
+    const { connectionId, ...payload } = data;
+    await this.webhookDispatcher.dispatchEvent(
+      WebhookEventType.PLACEMENT_ACTION_COMPLETED,
+      {
+        ...payload,
+        metricType: 'placement_action',
+        value: data.actualDrop,
+        baseline: data.projectedDrop,
+      },
+      connectionId,
+    );
+  }
+
+  async dispatchPlacementActionRolledBack(data: PlacementActionRolledBackData): Promise<void> {
+    if (!this.isEnabled()) {
+      this.logger.debug('Placement rollback event skipped - requires PRO license');
+      return;
+    }
+
+    const { connectionId, ...payload } = data;
+    await this.webhookDispatcher.dispatchEvent(
+      WebhookEventType.PLACEMENT_ACTION_ROLLED_BACK,
+      { ...payload, metricType: 'placement_rollback', value: data.slots },
+      connectionId,
+    );
+  }
+
+  async dispatchPlacementModeChanged(data: PlacementModeChangedData): Promise<void> {
+    if (!this.isEnabled()) {
+      this.logger.debug('Placement mode event skipped - requires PRO license');
+      return;
+    }
+
+    const { connectionId, ...payload } = data;
+    await this.webhookDispatcher.dispatchEvent(
+      WebhookEventType.PLACEMENT_MODE_CHANGED,
+      { ...payload, metricType: 'placement_mode' },
+      connectionId,
+    );
+  }
+
+  async dispatchScaleRecommended(data: ScaleRecommendationWebhookData): Promise<void> {
+    if (!this.isEnabled()) {
+      this.logger.debug('Scaling recommendation event skipped - requires PRO license');
+      return;
+    }
+    await this.dispatchScaleEvent(WebhookEventType.SCALE_RECOMMENDED, data);
+  }
+
+  async dispatchScaleRecommendationCleared(
+    data: ScaleRecommendationClearedWebhookData,
+  ): Promise<void> {
+    if (!this.isEnabled()) {
+      this.logger.debug('Scaling recommendation cleared event skipped - requires PRO license');
+      return;
+    }
+    await this.dispatchScaleEvent(WebhookEventType.SCALE_RECOMMENDATION_CLEARED, data);
+  }
+
+  // Filed under the cluster's seed connection, and copied to the webhooks scoped to its
+  // other connections, as cluster-wide anomaly events are.
+  private async dispatchScaleEvent(
+    event: WebhookEventType,
+    data: ScaleRecommendationWebhookData,
+  ): Promise<void> {
+    const { connectionId, alsoScopedTo, ...payload } = data;
+    await Promise.all([
+      this.webhookDispatcher.dispatchEvent(event, payload, connectionId),
+      this.webhookDispatcher.dispatchScopedCopies(event, payload, alsoScopedTo ?? []),
+    ]);
   }
 
   async dispatchReplicationDivergence(data: ReplicationDivergenceData): Promise<void> {
@@ -911,6 +1059,9 @@ export function clusterFailoverMessage(data: {
   // is the only thing that tells an operator what happened.
   if (labels === '') {
     return `Cluster failover detected (state ${data.clusterState})`;
+  }
+  if (data.previousState !== undefined && data.previousState !== data.clusterState) {
+    return `Cluster failover detected (state ${data.clusterState}): ${labels}`;
   }
   return `Cluster failover detected while state stayed ${data.clusterState}: ${labels}`;
 }

@@ -14,6 +14,9 @@ describe('detectProvider', () => {
       ['my-cache.redis-cloud.com', 'redis-cloud'],
       ['fly-rabbit-12345.upstash.io', 'upstash'],
       ['my-instance.internal.memorystore.googleapis.com', 'gcp-memorystore'],
+      ['clustercfg.my-cluster.abc123.memorydb.us-east-1.amazonaws.com', 'aws-memorydb'],
+      ['my-cluster-0001-001.my-cluster.abc123.memorydb.eu-west-2.amazonaws.com', 'aws-memorydb'],
+      ['clustercfg.my-cluster.abc123.memorydb.cn-north-1.amazonaws.com.cn', 'aws-memorydb'],
     ])('matches %s → %s', (host, provider) => {
       const result = detectProvider({}, host);
       expect(result.provider).toBe(provider);
@@ -27,6 +30,11 @@ describe('detectProvider', () => {
 
     it('is case-insensitive', () => {
       expect(detectProvider({}, 'MY.CACHE.AMAZONAWS.COM').provider).toBe('aws-elasticache');
+    });
+
+    it('does not take a host that only names memorydb for MemoryDB', () => {
+      expect(detectProvider({}, 'memorydb.internal.example.com').provider).toBe('self-hosted');
+      expect(detectProvider({}, 'memorydb.amazonaws.com.example.com').provider).toBe('self-hosted');
     });
 
     it('returns self-hosted with no restrictions for an unknown host', () => {

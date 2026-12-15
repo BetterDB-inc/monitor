@@ -56,6 +56,8 @@ import type {
   RebalanceRun,
   ReplicaDivergenceHistory,
   IncidentTimeline,
+  TopologyDisagreementReport,
+  TopologyFullCheck,
 } from '../types/anomaly';
 import type {
   DiscoveredNode,
@@ -417,10 +419,14 @@ export const metricsApi = {
     startTime?: number;
     endTime?: number;
     activeOnly?: boolean;
+    includeFleetMembers?: boolean;
+    fleetEpisodeId?: string;
   }) => {
     const query = new URLSearchParams();
     if (params?.limit) query.append('limit', params.limit.toString());
     if (params?.metricType) query.append('metricType', params.metricType);
+    if (params?.includeFleetMembers) query.append('includeFleetMembers', 'true');
+    if (params?.fleetEpisodeId) query.append('fleetEpisodeId', params.fleetEpisodeId);
     if (params?.startTime) query.append('startTime', params.startTime.toString());
     if (params?.endTime) query.append('endTime', params.endTime.toString());
     // Request open incidents of any age (bypasses the server's default 24h
@@ -430,6 +436,9 @@ export const metricsApi = {
     const queryString = query.toString();
     return fetchApi<AnomalyEvent[]>(`/anomaly/events${queryString ? `?${queryString}` : ''}`);
   },
+
+  getFleetEpisodeMembers: (episodeId: string) =>
+    fetchApi<AnomalyEvent[]>(`/anomaly/fleet-episodes/${encodeURIComponent(episodeId)}/members`),
 
   getAnomalyGroups: (params?: {
     limit?: number;
@@ -463,6 +472,18 @@ export const metricsApi = {
 
   getHotShards: () => fetchApi<HotShardDetail[]>('/anomaly/hot-shards'),
 
+  getTopologyDisagreements: (connectionId: string, signal?: AbortSignal) =>
+    fetchApi<TopologyDisagreementReport>('/anomaly/topology-disagreements', {
+      signal,
+      headers: { 'x-connection-id': connectionId },
+    }),
+
+  startTopologyFullCheck: (connectionId: string) =>
+    fetchApi<TopologyFullCheck>('/anomaly/topology-disagreements/full-check', {
+      method: 'POST',
+      headers: { 'x-connection-id': connectionId },
+    }),
+
   runRebalance: (shardId: string, moves: Array<Pick<RebalanceMove, 'targetShardId' | 'ranges'>>) =>
     fetchApi<RebalanceRun>(`/anomaly/hot-shards/${encodeURIComponent(shardId)}/rebalance`, {
       method: 'POST',
@@ -470,6 +491,8 @@ export const metricsApi = {
     }),
 
   getRebalanceRuns: () => fetchApi<RebalanceRun[]>('/anomaly/slot-rebalance'),
+
+  getRebalanceRunHistory: () => fetchApi<RebalanceRun[]>('/anomaly/slot-rebalance?history=true'),
 
   cancelRebalance: (sourceShardId: string) =>
     fetchApi<RebalanceRun>('/anomaly/slot-rebalance/cancel', {

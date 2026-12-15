@@ -137,5 +137,43 @@ describe.each<[string, AdapterFactory]>(adapters)(
         ).toEqual(['x']);
       });
     });
+
+    describe('dedupe keys', () => {
+      beforeEach(() =>
+        seed([
+          event('a', 1000, { dedupeKey: 'placement:action-1' }),
+          event('b', 2000, {
+            dedupeKey: 'placement-guard:action-1',
+            metricType: 'placement_rollback',
+          }),
+          event('c', 3000, { dedupeKey: 'placement:action-2' }),
+          event('d', 4000),
+          event('e', 5000, { dedupeKey: 'placement:action-1', resolved: true }),
+        ]),
+      );
+
+      it('returns every event when no dedupe key filter is given', async () => {
+        expect(await ids({})).toEqual(['a', 'b', 'c', 'd', 'e']);
+      });
+
+      it('returns the events with any of the given dedupe keys, across metric types', async () => {
+        expect(
+          await ids({ dedupeKeys: ['placement:action-1', 'placement-guard:action-1'] }),
+        ).toEqual(['a', 'b', 'e']);
+      });
+
+      it('combines with the resolved filter', async () => {
+        expect(
+          await ids({
+            dedupeKeys: ['placement:action-1', 'placement-guard:action-1'],
+            resolved: false,
+          }),
+        ).toEqual(['a', 'b']);
+      });
+
+      it('returns nothing for an empty list', async () => {
+        expect(await ids({ dedupeKeys: [] })).toEqual([]);
+      });
+    });
   },
 );

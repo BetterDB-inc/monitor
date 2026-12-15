@@ -2,6 +2,8 @@
 // cannot import from the optional proprietary module, so the response shapes
 // are duplicated here. metricType/pattern stay open strings: the server-side
 // enums grow without lockstep frontend releases.
+import type { PlacementGateResult, ServedClusterNodeRef } from '@betterdb/shared';
+
 export type AnomalySeverity = 'info' | 'warning' | 'critical';
 export type AnomalyType = 'spike' | 'drop';
 
@@ -22,6 +24,12 @@ export interface AnomalyEvent {
   resolved: boolean;
   connectionId?: string;
   persisted?: boolean;
+  node?: ServedClusterNodeRef;
+  fleetEpisodeId?: string;
+  clusterWide?: boolean;
+  affectedConnections?: number;
+  scopeConnections?: number;
+  fleetJoinedLate?: boolean;
 }
 
 export interface CorrelatedAnomalyGroup {
@@ -82,7 +90,12 @@ export interface FanoutCoverage {
   notDialed: number;
   reason: FanoutCoverageReason | null;
   tunnelled: boolean;
+  /** Most primaries the connection reads per poll. */
   targetLimit: number;
+  /** How long the connection takes to read every primary once. */
+  sweepMs: number;
+  /** Polls one sweep takes: more than 1 while the primaries are read in rotation. */
+  sweepPolls: number;
   timeoutMs: number;
   timestamp: number;
   /** Server-side age when the entry was read. */
@@ -116,6 +129,8 @@ export type RebalanceNoPlanReason =
   | 'key_level'
   | 'cluster_hot'
   | 'no_target'
+  | 'source_excluded'
+  | 'policy_unreadable'
   | 'unhealthy_node'
   | 'migration_running'
   | 'settling'
@@ -166,7 +181,7 @@ export interface RebalanceProjection {
 }
 
 export interface RebalanceWarning {
-  code: 'source_fork' | 'fewer_replicas' | 'target_memory' | 'memory_unknown';
+  code: 'source_fork' | 'fewer_replicas' | 'target_memory' | 'memory_unknown' | 'memory_unlimited';
   shardId: string;
   memoryShare?: number;
 }
@@ -191,6 +206,7 @@ export interface RebalancePlan {
   support?: RebalanceSupport;
   commands?: RebalanceCommand[];
   execution?: RebalanceExecution;
+  gate?: PlacementGateResult;
 }
 
 export type RebalanceExecutionBlocker =
@@ -200,16 +216,23 @@ export type RebalanceExecutionBlocker =
   | 'unsupported_server'
   | 'migration_running'
   | 'plan_outdated'
-  | 'server_refused';
+  | 'server_refused'
+  | 'observe_mode'
+  | 'gate';
 
 export interface RebalanceExecution {
   available: boolean;
   blockedBy?: RebalanceExecutionBlocker;
 }
 
-export type RebalanceRecheckFailure = 'slots_moved' | 'source_unhealthy' | 'target_unhealthy';
+export type RebalanceRecheckFailure =
+  | 'slots_moved'
+  | 'source_unhealthy'
+  | 'target_unhealthy'
+  | 'policy_excludes';
 
 export type RebalanceJobState =
+  | 'planned'
   | 'starting'
   | 'running'
   | 'succeeded'
@@ -227,9 +250,16 @@ export interface RebalanceRunJob {
   message?: string;
 }
 
-export type RebalanceRunState = 'running' | 'succeeded' | 'failed' | 'cancelled' | 'unknown';
+export type RebalanceRunState =
+  | 'running'
+  | 'rolling_back'
+  | 'succeeded'
+  | 'failed'
+  | 'cancelled'
+  | 'unknown';
 
 export interface RebalanceRun {
+  actionId?: string;
   sourceShardId: string;
   sourceAddr: string;
   startedBy: { userId: string | null; email: string | null };
@@ -240,6 +270,10 @@ export interface RebalanceRun {
   endedAt?: number;
   outcome?: { projectedRatio: number; actualRatio: number; measuredAt: number };
   outcomeUnavailable?: boolean;
+  verdict?: 'pass' | 'ineffective' | 'inconclusive' | 'worse';
+  verdictReason?: 'no_samples' | 'node_unlisted' | 'cluster_moved';
+  rollbackRequested?: boolean;
+  rollback?: 'running' | 'done' | 'failed' | 'blocked';
 }
 
 export interface RebalanceNoPlan {
@@ -252,6 +286,30 @@ export interface RebalanceNoPlan {
 }
 
 export type RebalanceVerdict = RebalancePlan | RebalanceNoPlan;
+
+export interface HashTagShare {
+  slot: number;
+  tag: string;
+  share: number;
+  keysSampled: number;
+  keysWithTag: number;
+}
+
+export interface KeyCountOutlier {
+  slot: number;
+  keyCount: number;
+  ratio: number | null;
+}
+
+export interface HashTagAdvice {
+  tags: HashTagShare[];
+  slotsSampled: number;
+  note?: string;
+  keyCountOutliers: KeyCountOutlier[];
+  keyCountOutlierFactor: number;
+  medianKeyCount: number | null;
+  sampledAt?: number;
+}
 
 export interface HotShardDetail {
   eventId: string;
@@ -269,6 +327,7 @@ export interface HotShardDetail {
   keyNote?: string;
   keysSampled: number;
   keysSampledAt?: number;
+  advice?: { hashTags: HashTagAdvice };
   rebalance?: RebalanceVerdict;
 }
 
@@ -301,6 +360,7 @@ export interface IncidentTimelineEntry {
   anomalyId: string;
   connectionId: string;
   nodeAddr?: string;
+  node?: ServedClusterNodeRef;
   timestamp: number;
   metricType: string;
   severity: AnomalySeverity;
@@ -349,4 +409,109 @@ export interface IncidentTimeline {
     unknownSignals: string[];
     recoveredAt: number | null;
   };
+}
+
+export type DivergenceKind = 'slot_owner' | 'config_epoch' | 'failure_flags' | 'membership';
+
+export interface DivergenceNode {
+  nodeId: string;
+  address: string;
+  role: 'primary' | 'replica' | 'unknown';
+  shardId?: string;
+  availabilityZone?: string;
+}
+
+export interface DisagreementCoverage {
+  nodes: number;
+  asked: number;
+  answered: number;
+  complete: boolean;
+  unanswered: DivergenceNode[];
+  unansweredCount: number;
+}
+
+export interface DisagreementPosition {
+  value: string | null;
+  owner?: DivergenceNode;
+  count: number;
+  observerCount: number;
+  observers: DivergenceNode[];
+}
+
+export interface DisagreementLine {
+  id: string;
+  kind: DivergenceKind;
+  severity: AnomalySeverity;
+  open: boolean;
+  confirmed: boolean;
+  resolvedByHand: boolean;
+  eventId: string | null;
+  eventType: string | null;
+  eventAt: number | null;
+  eventConnectionId: string | null;
+  tracked?: boolean;
+  since?: number;
+  rounds?: number;
+  stale: boolean;
+  lastSeenAt: number;
+  subjects: DivergenceNode[];
+  subjectCount: number;
+  slots?: number[][];
+  slotCount?: number;
+  shardIds: string[];
+  positions: DisagreementPosition[];
+  epochs?: Array<{ node: DivergenceNode; values: string[] }>;
+  text: string;
+}
+
+export type DisagreementShardState = 'disputed' | 'undisputed' | 'not_compared';
+
+export interface DisagreementShard {
+  shardId: string;
+  primary: DivergenceNode | null;
+  replicas: number;
+  zones: string[];
+  slots: number[][];
+  slotCount: number;
+  nodes: number;
+  ownViews: number;
+  state: DisagreementShardState;
+  disagreementIds: string[];
+  staleDisagreementIds: string[];
+}
+
+export interface TopologyDisagreementSummary {
+  status: 'ok' | 'insufficient_views' | 'not_sampled';
+  sampledAt: number | null;
+  coverage: DisagreementCoverage;
+  disagreements: DisagreementLine[];
+  shards: DisagreementShard[];
+}
+
+export type FullCheckBlocker =
+  | 'no_direct_access'
+  | 'ssh_tunnel'
+  | 'raft_cluster'
+  | 'no_cluster_view';
+
+export interface FullCheckFailure {
+  at: number;
+  reason: string;
+}
+
+export interface TopologyFullCheck {
+  state: 'none' | 'running' | 'done';
+  unavailable: { reason: FullCheckBlocker; text: string } | null;
+  startedAt: number | null;
+  finishedAt: number | null;
+  asked: number;
+  total: number;
+  retryAt: number | null;
+  now: number;
+  lastFailure: FullCheckFailure | null;
+  summary?: TopologyDisagreementSummary;
+}
+
+export interface TopologyDisagreementReport extends TopologyDisagreementSummary {
+  fullCheck?: TopologyFullCheck;
 }
