@@ -1,7 +1,7 @@
 import { Injectable, Logger, OnModuleInit, OnModuleDestroy, Inject, Optional, NotFoundException, BadRequestException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'crypto';
-import { TopologyMembership, ConnectionStatus, CreateConnectionRequest, CredentialStatus, TestConnectionResponse, DatabaseConnectionConfig, DatabaseConnectionType, NodeAvailabilityZones, normalizeNodeAvailabilityZones, tlsConfigStatus } from '@betterdb/shared';
+import { AgentIdentity, TopologyMembership, ConnectionStatus, CreateConnectionRequest, CredentialStatus, TestConnectionResponse, DatabaseConnectionConfig, DatabaseConnectionType, NodeAvailabilityZones, normalizeNodeAvailabilityZones, tlsConfigStatus } from '@betterdb/shared';
 import { StoragePort } from '../common/interfaces/storage-port.interface';
 import { DatabasePort } from '../common/interfaces/database-port.interface';
 import { UnifiedDatabaseAdapter } from '../database/adapters/unified.adapter';
@@ -1225,6 +1225,7 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
         autoRegisterNodes: config.autoRegisterNodes,
         membership: config.membership,
         nodeAvailabilityZones: this.zoneMapOwner(config).nodeAvailabilityZones,
+        ...(config.agentIdentity ? { agentIdentity: config.agentIdentity } : {}),
       });
     }
 
@@ -1330,7 +1331,7 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
     id: string,
     name: string,
     adapter: DatabasePort,
-    options: { serverless?: boolean; readOnly?: boolean } = {},
+    options: { serverless?: boolean; readOnly?: boolean; identity?: AgentIdentity } = {},
   ): Promise<void> {
     const now = Date.now();
     const config: DatabaseConnectionConfig = {
@@ -1343,6 +1344,7 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
       updatedAt: now,
       credentialStatus: 'valid',
       ...(options.readOnly === true ? { readOnly: true } : {}),
+      ...(options.identity ? { agentIdentity: options.identity } : {}),
     };
 
     this.connections.set(id, adapter);

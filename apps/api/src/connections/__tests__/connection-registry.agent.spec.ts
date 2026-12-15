@@ -27,6 +27,8 @@ function build(capabilityTracker?: RuntimeCapabilityTracker) {
   );
 }
 
+const offline = { isConnected: () => false } as never;
+
 describe('ConnectionRegistry agent connections', () => {
   it('remembers that an agent reported an ElastiCache Serverless target', async () => {
     const registry = build();
@@ -57,6 +59,30 @@ describe('ConnectionRegistry agent connections', () => {
 
     expect(registry.getObservedNodeId('agent-1')).toBeUndefined();
     expect(registry.isOutsideCluster('agent-1')).toBe(false);
+  });
+
+  it('lists the identity an agent connection registered with', async () => {
+    const registry = build();
+    const identity = { platform: 'openeverest' as const, cluster: 'main', namespace: 'db', instance: 'orders', node: 'n1', nodeName: 'orders-0', role: 'primary' as const };
+    await registry.registerAgentConnection('agent-1', 'db/orders/orders-0', offline, { identity });
+    expect(registry.list().find((c) => c.id === 'agent-1')?.agentIdentity).toEqual(identity);
+  });
+
+  it('lists an agent connection without an identity exactly as before', async () => {
+    const registry = build();
+    await registry.registerAgentConnection('agent-1', 'Agent', offline);
+    expect(registry.list().find((c) => c.id === 'agent-1')).not.toHaveProperty('agentIdentity');
+  });
+
+  it('replaces the stored identity when the agent registers again', async () => {
+    const registry = build();
+    const identity = { platform: 'openeverest' as const, cluster: 'main', namespace: 'db', instance: 'orders', node: 'n1', role: 'primary' as const };
+    await registry.registerAgentConnection('agent-1', 'db/orders/n1', offline, { identity });
+    await registry.registerAgentConnection('agent-1', 'db/orders/n1', offline, { identity: { ...identity, role: 'replica' } });
+    expect(registry.list().find((c) => c.id === 'agent-1')?.agentIdentity?.role).toBe('replica');
+
+    await registry.registerAgentConnection('agent-1', 'db/orders/n1', offline);
+    expect(registry.list().find((c) => c.id === 'agent-1')).not.toHaveProperty('agentIdentity');
   });
 
   it('starts a reconnected agent with its runtime capabilities re-enabled', async () => {
