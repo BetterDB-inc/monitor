@@ -303,8 +303,17 @@ monitor_role() {
 }
 
 plugin_status_file="$(mktemp)"
+plugin_status_stderr="$(mktemp)"
+plugin_status_error=""
 read_plugin_status() {
-  plugin status > "$plugin_status_file" || die "reading the plugin status failed"
+  if plugin status >"$plugin_status_file" 2>"$plugin_status_stderr"; then
+    plugin_status_error=""
+    return 0
+  fi
+  plugin_status_error="$(grep -m1 -E '^[A-Za-z]*Error' "$plugin_status_stderr" || tail -n1 "$plugin_status_stderr")"
+  plugin_status_error="${plugin_status_error:-plugin status exited non-zero}"
+  : >"$plugin_status_file"
+  return 1
 }
 
 node_role() {
@@ -325,10 +334,10 @@ kubectl -n "$DB_NAMESPACE" run failover --rm -i --restart=Never --image=valkey/v
 # not checked here: the role change below is the proof the failover happened.
 # Rediscovery picks the new roles up on its next interval.
 for _ in $(seq 1 48); do
-  read_plugin_status
-  [ "$(node_role "$replica_pod")" = "primary" ] && [ "$(node_role "$old_primary")" = "replica" ] && break
+  read_plugin_status && [ "$(node_role "$replica_pod")" = "primary" ] && [ "$(node_role "$old_primary")" = "replica" ] && break
   sleep 5
 done
+[ -z "$plugin_status_error" ] || die "reading the plugin status failed: $plugin_status_error"
 [ "$(node_role "$old_primary")" = "replica" ] || die "the plugin never saw $old_primary demoted (did CLUSTER FAILOVER on $replica_pod run?)"
 for _ in $(seq 1 24); do
   plugin status | tail -n +2 | grep -q '"state":"monitoring"' && break
