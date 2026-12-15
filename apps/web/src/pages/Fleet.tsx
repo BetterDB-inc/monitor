@@ -11,6 +11,7 @@ import { Card } from '../components/ui/card';
 import { Skeleton } from '../components/ui/skeleton';
 import { cn } from '../lib/utils';
 import {
+  compareNodeNames,
   groupByInstance,
   instanceGroupLabel,
   instanceNodeName,
@@ -42,6 +43,20 @@ const ROW_BADGE: Record<FleetInstanceSummary['status'], 'success' | 'destructive
   down: 'destructive',
   unknown: 'secondary',
 };
+
+function metricOrder(sortKey: SortKey, a: FleetInstanceSummary, b: FleetInstanceSummary): number {
+  switch (sortKey) {
+    case 'memory':
+      return (b.memPct ?? -1) - (a.memPct ?? -1);
+    case 'ops':
+      return (b.opsPerSec ?? -1) - (a.opsPerSec ?? -1);
+    case 'cve':
+      return (b.cve?.critical ?? -1) - (a.cve?.critical ?? -1) || (b.cve?.kev ?? -1) - (a.cve?.kev ?? -1);
+    case 'name':
+    default:
+      return 0;
+  }
+}
 
 function formatBytes(value: number | null): string {
   if (value === null) return '—';
@@ -87,29 +102,16 @@ export function Fleet() {
       }
       return true;
     });
-    return [...filtered].sort((a, b) => {
-      switch (sortKey) {
-        case 'memory':
-          return (b.memPct ?? -1) - (a.memPct ?? -1);
-        case 'ops':
-          return (b.opsPerSec ?? -1) - (a.opsPerSec ?? -1);
-        case 'cve':
-          return (
-            (b.cve?.critical ?? -1) - (a.cve?.critical ?? -1) ||
-            (b.cve?.kev ?? -1) - (a.cve?.kev ?? -1)
-          );
-        case 'name':
-        default:
-          return a.name.localeCompare(b.name);
-      }
-    });
+    return [...filtered].sort((a, b) => (sortKey === 'name' ? a.name.localeCompare(b.name) : metricOrder(sortKey, a, b)));
   }, [data, statusFilter, search, sortKey]);
 
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
 
   const sections = useMemo(() => {
     const result: Array<{ kind: 'rows'; rows: FleetInstanceSummary[] } | Extract<InstanceEntry<FleetInstanceSummary>, { kind: 'instance' }>> = [];
-    for (const entry of groupByInstance(instances)) {
+    const memberOrder = (a: FleetInstanceSummary, b: FleetInstanceSummary) =>
+      metricOrder(sortKey, a, b) || compareNodeNames(a, b);
+    for (const entry of groupByInstance(instances, memberOrder)) {
       if (entry.kind === 'instance') {
         result.push(entry);
         continue;
@@ -122,7 +124,7 @@ export function Fleet() {
       }
     }
     return result;
-  }, [instances]);
+  }, [instances, sortKey]);
 
   const showCluster = useMemo(() => spansClusters(data?.instances ?? []), [data]);
   const searching = search.trim() !== '';

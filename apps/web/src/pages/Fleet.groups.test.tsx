@@ -153,6 +153,30 @@ describe('Fleet OpenEverest instance groups', () => {
     expect(within(group('databases/orders')).queryByText('main')).toBeNull();
   });
 
+  it('keeps the chosen memory sort inside a group, pod name breaking ties', () => {
+    renderFleet([
+      node('orders', 'valkey-orders-0-0-0', 'primary', {}, { memPct: 10 }),
+      node('orders', 'valkey-orders-0-1-0', 'replica', {}, { memPct: 80 }),
+      node('orders', 'valkey-orders-1-1-0', 'replica', {}, { memPct: 40 }),
+      node('orders', 'valkey-orders-1-0-0', 'primary', {}, { memPct: 40 }),
+    ]);
+    expect(nodeButtons(group('databases/orders'))).toEqual([
+      'valkey-orders-0-0-0',
+      'valkey-orders-0-1-0',
+      'valkey-orders-1-0-0',
+      'valkey-orders-1-1-0',
+    ]);
+
+    fireEvent.change(screen.getByRole('combobox', { name: 'Sort by' }), { target: { value: 'memory' } });
+
+    expect(nodeButtons(group('databases/orders'))).toEqual([
+      'valkey-orders-0-1-0',
+      'valkey-orders-1-0-0',
+      'valkey-orders-1-1-0',
+      'valkey-orders-0-0-0',
+    ]);
+  });
+
   it('finds a node by its full name and shows it inside its group', () => {
     renderFleet([row('direct', 'Direct'), ...orders]);
     fireEvent.change(screen.getByPlaceholderText('Search by name or host…'), {
