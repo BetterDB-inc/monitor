@@ -33,6 +33,8 @@ import {
   jobNamesOf,
   matchesJob,
   REBALANCE_FOLLOW_MS,
+  REBALANCE_HISTORY_DEFAULT_LIMIT,
+  REBALANCE_HISTORY_MAX_LIMIT,
   REBALANCE_JOB_LISTING_GRACE_MS,
   REBALANCE_RUN_KEPT_MS,
   sameMovesInAnyOrder,
@@ -331,6 +333,12 @@ const VERDICT_STATE: Record<PlacementVerdictKind, PlacementActionState> = {
 };
 const MINUTE_MS = 60_000;
 const STORE_ATTEMPTS = 3;
+/**
+ * How long before its start a slot move can have been stored. A proposal waits up to
+ * PLACEMENT_PROPOSAL_TTL_MS to be approved and then starts within PLACEMENT_APPROVED_START_MS, so a
+ * day is ample; the Outcomes page reads placement actions with the same margin.
+ */
+const HISTORY_CREATED_BEFORE_START_MS = 24 * 60 * 60_000;
 const BUDGET_TAKEN: PlacementBlocker = {
   kind: 'budget',
   scope: 'cluster',
@@ -2390,8 +2398,22 @@ export class PlacementRunner implements SlotMoveFollower {
   async followRuns(connectionId: string): Promise<RebalanceRunView[]> {
     const seedId = this.port.seedOf(connectionId);
     await this.follow(seedId, { connectionId });
+    this.forgetOld(this.now());
+    return this.runViews(seedId, true);
+  }
+
+  /**
+   * The runs of the cluster as the last follow left them: reads storage and the cache only.
+   * It never reads the cluster, advances a step, writes to storage or drops a cached entry.
+   * A rollback that has ended but whose move has not been settled yet is shown as it ended
+   * (actionRunView derives the run's state from the rollback), without settling the move.
+   */
+  async runsSnapshot(connectionId: string): Promise<RebalanceRunView[]> {
+    return this.runViews(this.port.seedOf(connectionId), false);
+  }
+
+  private async runViews(seedId: string, settle: boolean): Promise<RebalanceRunView[]> {
     const now = this.now();
-    this.forgetOld(now);
     const live = await this.liveActions(seedId, now - REBALANCE_RUN_KEPT_MS);
     const moves = new Map(
       live.filter((action) => action.kind === 'spread').map((action) => [action.id, action]),
@@ -2405,16 +2427,35 @@ export class PlacementRunner implements SlotMoveFollower {
     const recent = (endedAt: number | null) =>
       endedAt === null || now - endedAt < REBALANCE_RUN_KEPT_MS;
     const views: RebalanceRunView[] = [];
-    for (const action of moves.values()) {
+    for (const listed of moves.values()) {
+      // The snapshot takes the action and its steps from one stored entry, so a run another
+      // monitor ended is never shown with the steps this runner cached before it ended.
+      const stored = settle ? null : await this.store.getPlacementAction(listed.id);
+      if (!settle && !stored) continue;
+      const action = stored?.action ?? listed;
       if (action.startedAt === null) continue;
-      const { action: settled, rollback } = await this.settledRollback(action);
-      if (!recent(settled.endedAt) && (!rollback || !recent(rollback.endedAt))) continue;
+      const { action: shown, rollback } = settle
+        ? await this.settledRollback(action)
+        : await this.viewedRollback(action);
+      if (!recent(shown.endedAt) && (!rollback || !recent(rollback.endedAt))) continue;
       const entry =
-        this.cache.get(seedId)?.get(action.id) ?? (await this.store.getPlacementAction(action.id));
+        stored ??
+        this.cache.get(seedId)?.get(action.id) ??
+        (await this.store.getPlacementAction(action.id));
       if (!entry) continue;
-      views.push(actionRunView(settled, entry.steps, rollback?.state));
+      views.push(actionRunView(shown, entry.steps, rollback?.state));
     }
     return views.sort((a, b) => b.startedAt - a.startedAt);
+  }
+
+  /**
+   * The latest rollback of a move, read and never settled: the read-only half of settledRollback.
+   * A failed read is thrown, not taken for "no rollback", which would drop the move from the list.
+   */
+  private async viewedRollback(
+    action: PlacementAction,
+  ): Promise<{ action: PlacementAction; rollback: PlacementAction | null }> {
+    return { action, rollback: (await this.linkedRollbackOf(action))?.action ?? null };
   }
 
   private async liveActions(seedId: string, endedFrom: number): Promise<PlacementAction[]> {
@@ -2430,6 +2471,54 @@ export class PlacementRunner implements SlotMoveFollower {
       cursor = page.nextCursor;
     } while (cursor !== null);
     return actions;
+  }
+
+  /**
+   * Stored slot rebalances of the cluster that started at or after `since`, newest first, at most
+   * `limit`. It does not follow the runs (the live list stays `followRuns`), but settles a linked
+   * rollback as `followRuns` does, so a move rolled back by hand shows its rollback.
+   */
+  async historyRuns(
+    connectionId: string,
+    options: { since: number; limit?: number },
+  ): Promise<RebalanceRunView[]> {
+    const seedId = this.port.seedOf(connectionId);
+    const limit = Math.min(
+      Math.max(Math.floor(options.limit ?? REBALANCE_HISTORY_DEFAULT_LIMIT), 1),
+      REBALANCE_HISTORY_MAX_LIMIT,
+    );
+    const found: PlacementAction[] = [];
+    let cursor: string | null = null;
+    do {
+      const page: PlacementActionPage = await this.store.listPlacementActions(seedId, {
+        startedOnly: true,
+        from: Math.max(0, options.since - HISTORY_CREATED_BEFORE_START_MS),
+        limit: REBALANCE_HISTORY_MAX_LIMIT,
+        ...(cursor === null ? {} : { cursor }),
+      });
+      for (const action of page.items) {
+        const started = action.startedAt !== null && action.startedAt >= options.since;
+        if (action.kind === 'spread' && started) found.push(action);
+      }
+      cursor = page.nextCursor;
+      // Pages come newest created first, and a move starts at most HISTORY_CREATED_BEFORE_START_MS
+      // after it was stored, so no later page can hold a run newer than the `limit`-th found.
+      const oldest = page.items.at(-1);
+      if (cursor !== null && oldest && found.length >= limit) {
+        const starts = found.map((action) => action.startedAt as number).sort((a, b) => b - a);
+        if (starts[limit - 1] > oldest.createdAt + HISTORY_CREATED_BEFORE_START_MS) break;
+      }
+    } while (cursor !== null);
+    found.sort((a, b) => (b.startedAt as number) - (a.startedAt as number));
+    const views: RebalanceRunView[] = [];
+    for (const action of found.slice(0, limit)) {
+      const { action: settled, rollback } = await this.settledRollback(action);
+      const entry =
+        this.cache.get(seedId)?.get(action.id) ?? (await this.store.getPlacementAction(action.id));
+      if (!entry) continue;
+      views.push(actionRunView(settled, entry.steps, rollback?.state));
+    }
+    return views;
   }
 
   async cancelSource(

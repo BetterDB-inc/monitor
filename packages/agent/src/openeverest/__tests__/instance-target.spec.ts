@@ -20,7 +20,7 @@ const agentState = {
 class FakeAgent {
   stopped = false;
   cloudError: string | undefined;
-  constructor(readonly config: { valkeyHost: string; valkeyPort: number; clusterReplica?: boolean; readOnly?: boolean; fingerprintKey?: Buffer; identity: { node: string; nodeName?: string } }) {}
+  constructor(readonly config: { valkeyHost: string; valkeyPort: number; clusterReplica?: boolean; readOnly?: boolean; fingerprintKey?: Buffer; identity: { node: string; nodeName?: string; role?: 'primary' | 'replica' } }) {}
   async start(): Promise<void> {
     agentState.starts.push(this);
     agentState.inFlight += 1;
@@ -218,6 +218,22 @@ describe('InstanceTarget reconcile loop', () => {
     expect(agentState.starts).toHaveLength(2);
     expect(agentState.starts[0].stopped).toBe(true);
     expect(agentState.starts[1].config.clusterReplica).toBe(true);
+    await target.stop();
+  });
+
+  it('sends each node\'s role in its identity and a new hello with the swapped role after a failover', async () => {
+    valkeyState.shards = [shard('aaa', 'master', 0), shard('bbb', 'replica', 1)];
+    const { target } = build();
+    target.setConnectionSecret('orders-conn');
+    await settle();
+    expect(agentState.starts.map((a) => [a.config.identity.node, a.config.identity.role])).toEqual([['aaa', 'primary'], ['bbb', 'replica']]);
+
+    valkeyState.shards = [shard('aaa', 'replica', 0), shard('bbb', 'master', 1)];
+    await jest.advanceTimersByTimeAsync(60_000);
+    await settle();
+
+    expect(agentState.starts.slice(0, 2).every((a) => a.stopped)).toBe(true);
+    expect(agentState.starts.slice(2).map((a) => [a.config.identity.node, a.config.identity.role])).toEqual([['aaa', 'replica'], ['bbb', 'primary']]);
     await target.stop();
   });
 

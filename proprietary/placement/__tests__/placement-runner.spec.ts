@@ -9,7 +9,7 @@ import {
 import type { ActivityInput } from '@app/activity/activity.service';
 import { MemoryAdapter } from '@app/storage/adapters/memory.adapter';
 import type { RebalancePlan } from '../../anomaly-detection/rebalance-planner';
-import type { RunReport } from '../../anomaly-detection/slot-rebalance-run';
+import { REBALANCE_FOLLOW_MS, type RunReport } from '../../anomaly-detection/slot-rebalance-run';
 import {
   PlacementRunner,
   type SlotMoveCall,
@@ -1804,6 +1804,70 @@ describe('PlacementRunner', () => {
 
       expect(port.cancels).toEqual([]);
       expect(port.tripped).toEqual([]);
+    });
+  });
+
+  describe('runsSnapshot', () => {
+    const storeWrites = () =>
+      (
+        [
+          'createPlacementAction',
+          'transitionPlacementAction',
+          'updatePlacementStep',
+          'claimPlacementStep',
+          'freeOrphanedPlacementLocks',
+        ] as const
+      ).map((method) => jest.spyOn(store, method));
+
+    it('lists what the last follow left without reading the cluster or writing anything', async () => {
+      const one = runner();
+      await one.run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+      const followed = await one.followRuns('seed-a');
+      expect(followed).toHaveLength(1);
+
+      const reads = jest.spyOn(port, 'readSlotMoves');
+      const writes = storeWrites();
+      const sends = port.sends.length;
+      const cancels = port.cancels.length;
+      now += 10 * REBALANCE_FOLLOW_MS; // a follow would be due now
+
+      expect(await one.runsSnapshot('seed-a')).toEqual(followed);
+      expect(reads).not.toHaveBeenCalled();
+      for (const write of writes) expect(write).not.toHaveBeenCalled();
+      expect(port.sends).toHaveLength(sends);
+      expect(port.cancels).toHaveLength(cancels);
+    });
+
+    it('lists stored runs on a runner that has not loaded them, as after a restart', async () => {
+      await runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+      const restarted = runner();
+      const reads = jest.spyOn(port, 'readSlotMoves');
+
+      const views = await restarted.runsSnapshot('seed-a');
+      expect(views.map((view) => view.sourceShardId)).toEqual(['src']);
+      expect(views[0].actionId).toBe('action-1');
+      expect(reads).not.toHaveBeenCalled();
+    });
+
+    it('is empty for a cluster with no run', async () => {
+      expect(await runner().runsSnapshot('seed-b')).toEqual([]);
+    });
+
+    it('takes the action and its steps from one stored entry, not the cached steps', async () => {
+      const one = runner();
+      await one.run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+      const [followed] = await one.followRuns('seed-a');
+      expect(followed.jobs.some((job) => job.state !== 'cancelled')).toBe(true);
+      // Another monitor cancels the run and ends its steps; this runner's cache has them open.
+      const { action, steps } = (await store.getPlacementAction('action-1'))!;
+      await store.transitionPlacementAction('action-1', [action.state], { state: 'aborted' });
+      for (const step of steps) {
+        await store.updatePlacementStep('action-1', step.index, null, { state: 'cancelled' });
+      }
+
+      const [snapshot] = await one.runsSnapshot('seed-a');
+      expect(snapshot.state).toBe('cancelled');
+      expect(snapshot.jobs.map((job) => job.state)).toEqual(steps.map(() => 'cancelled'));
     });
   });
 
@@ -6438,6 +6502,46 @@ describe('PlacementRunner', () => {
           expect(reads.mock.calls.filter(([id]) => id === linked)).toHaveLength(1);
         });
 
+        it('lists a finished rollback by hand from runsSnapshot without settling its move', async () => {
+          await retried();
+          const ended = (await stored()).rolledBackBy!;
+          await store.transitionPlacementAction(ended, ['running'], { state: 'rolled_back' });
+          const before = await stored();
+          const writes = jest.spyOn(store, 'transitionPlacementAction');
+          const reads = jest.spyOn(port, 'readSlotMoves');
+
+          const [snapshot] = await one.runsSnapshot('seed-a');
+
+          expect(writes).not.toHaveBeenCalled();
+          expect(reads).not.toHaveBeenCalled();
+          expect(await stored()).toEqual(before);
+          expect(snapshot).toMatchObject({ actionId: 'action-1', rollback: 'done' });
+          expect(snapshot.state).not.toBe('rolling_back');
+
+          jest
+            .spyOn(one as unknown as { follow: () => Promise<undefined> }, 'follow')
+            .mockResolvedValue(undefined);
+          const [followed] = await one.followRuns('seed-a');
+
+          expect(writes).toHaveBeenCalled();
+          expect((await stored()).rolledBackBy).toBe(ended);
+          expect((await stored()).state).not.toBe(before.state);
+          expect(followed).toMatchObject({ state: snapshot.state, rollback: snapshot.rollback });
+        });
+
+        it('fails runsSnapshot when the rollback of a move cannot be read', async () => {
+          await retried();
+          const linked = (await stored()).rolledBackBy!;
+          const read = store.getPlacementAction.bind(store);
+          jest.spyOn(store, 'getPlacementAction').mockImplementation(async (id) => {
+            if (id === linked) throw new Error('storage down');
+            return read(id);
+          });
+
+          // Taking the failed read for "no rollback" would drop the move and return an empty list.
+          await expect(one.runsSnapshot('seed-a')).rejects.toThrow('storage down');
+        });
+
         it('shows the newer retry when one is linked while the ended one is settled', async () => {
           await retried();
           const ended = (await stored()).rolledBackBy!;
@@ -7731,6 +7835,289 @@ describe('PlacementRunner', () => {
       await made.followRuns('seed-a');
 
       expect(paused).toEqual([]);
+    });
+  });
+
+  describe('history', () => {
+    // One step per run, each on nodes of its own, so no run waits for another.
+    const startOn = async (
+      on: PlacementRunner,
+      source: string,
+      target: string,
+      connectionId = 'seed-a',
+    ) => {
+      port.plans.set(source, plan(source, [target]));
+      const result = await on.run(connectionId, source, confirmed(source), ACTOR, POLICY);
+      expect(result.status).toBe('started');
+    };
+    const sources = async (on: PlacementRunner, since: number, limit?: number) =>
+      (await on.historyRuns('seed-a', { since, limit })).map((view) => view.sourceShardId);
+
+    beforeEach(() => {
+      port.nodes = [...port.nodes, node('src2', [[800, 900]]), node('src3', [[1000, 1100]])];
+    });
+
+    afterEach(() => jest.restoreAllMocks());
+
+    it('lists a run with its outcome after the live list dropped it', async () => {
+      // The store stamps the end of an action with the wall clock.
+      jest.spyOn(Date, 'now').mockImplementation(() => now);
+      const one = runner();
+      await startOn(one, 'src', 't1');
+      port.nodes = port.nodes.map((each) =>
+        each.id === 't1' ? { ...each, slots: [...each.slots, [0, 9]] } : each,
+      );
+      now += 10_000;
+      await one.followRuns('seed-a');
+      now += 10 * MINUTE;
+      await one.tick();
+      // The move is judged after its verification window, which also ends the action.
+      now += 120 * MINUTE;
+      await one.tick();
+      await one.followRuns('seed-a');
+      expect((await store.getPlacementAction('action-1'))?.action.endedAt).not.toBeNull();
+      now += 61 * MINUTE;
+
+      expect(await one.followRuns('seed-a')).toEqual([]);
+      for (const each of [one, runner()]) {
+        expect(await each.historyRuns('seed-b', { since: START - MINUTE })).toEqual([
+          expect.objectContaining({
+            sourceShardId: 'src',
+            state: 'succeeded',
+            startedBy: expect.objectContaining({ email: 'ops@example.com' }),
+            outcomeUnavailable: true,
+          }),
+        ]);
+      }
+    });
+
+    it('leaves out runs started before since', async () => {
+      const one = runner();
+      await startOn(one, 'src', 't1');
+      now += 60 * MINUTE;
+      await startOn(one, 'src2', 't2');
+
+      expect(await sources(one, START + MINUTE)).toEqual(['src2']);
+      expect(await sources(one, now)).toEqual(['src2']);
+      expect(await sources(one, now + 1)).toEqual([]);
+    });
+
+    it('keeps a run that was approved before since and started after it', async () => {
+      const create = store.createPlacementAction.bind(store);
+      jest.spyOn(store, 'createPlacementAction').mockImplementationOnce(async (...args) => {
+        const created = await create(...args);
+        now += 30_000;
+        return created;
+      });
+      const one = runner();
+      await startOn(one, 'src', 't1');
+
+      expect(await sources(one, START + 1_000)).toEqual(['src']);
+    });
+
+    it('lists the newest runs first, at most the limit', async () => {
+      const one = runner();
+      await startOn(one, 'src', 't1');
+      now += MINUTE;
+      await startOn(one, 'src2', 't2');
+      now += MINUTE;
+      await startOn(one, 'src3', 't3');
+
+      expect(await sources(one, START)).toEqual(['src3', 'src2', 'src']);
+      expect(await sources(one, START, 2)).toEqual(['src3', 'src2']);
+      expect(await sources(one, START, 0)).toEqual(['src3']);
+    });
+
+    it('returns 50 runs by default and never more than 200', async () => {
+      const one = runner();
+      await startOn(one, 'src', 't1');
+      const stored = (await store.getPlacementAction('action-1'))!;
+      jest.spyOn(store, 'listPlacementActions').mockResolvedValue({
+        items: Array.from({ length: 250 }, (_, index) => ({
+          ...stored.action,
+          id: `listed-${index}`,
+        })),
+        nextCursor: null,
+      });
+      jest.spyOn(store, 'getPlacementAction').mockResolvedValue(stored);
+
+      expect(await sources(one, START)).toHaveLength(50);
+      expect(await sources(one, START, 10_000)).toHaveLength(200);
+    });
+
+    it('reads further pages past actions it leaves out', async () => {
+      const one = runner();
+      await startOn(one, 'src', 't1');
+      const stored = (await store.getPlacementAction('action-1'))!;
+      const list = jest
+        .spyOn(store, 'listPlacementActions')
+        .mockResolvedValueOnce({
+          items: [{ ...stored.action, id: 'never-started', startedAt: null }],
+          nextCursor: 'next',
+        })
+        .mockResolvedValueOnce({ items: [stored.action], nextCursor: null });
+
+      expect(await sources(one, START)).toEqual(['src']);
+      expect(list).toHaveBeenLastCalledWith('seed', expect.objectContaining({ cursor: 'next' }));
+    });
+
+    it('leaves out an action that never started', async () => {
+      jest
+        .spyOn(store, 'transitionPlacementAction')
+        .mockImplementationOnce(() => new Promise(() => undefined));
+      void runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+      for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve));
+      now += PLACEMENT_APPROVED_START_MS;
+      const other = runner(new FakePort());
+      await other.tick();
+
+      expect((await store.getPlacementAction('action-1'))?.action.state).toBe('expired');
+      expect(await sources(other, START - MINUTE)).toEqual([]);
+    });
+
+    it('lists only the runs of the asked cluster', async () => {
+      const one = runner();
+      await startOn(one, 'src', 't1', 'other-conn');
+
+      expect(await sources(one, START)).toEqual([]);
+      expect(await one.historyRuns('other-conn', { since: START })).toHaveLength(1);
+    });
+
+    it('keeps a proposal stored long before since that was approved and started after it', async () => {
+      // A proposal in Approve waits up to 30 minutes for a person, keeping its createdAt.
+      const create = store.createPlacementAction.bind(store);
+      jest.spyOn(store, 'createPlacementAction').mockImplementationOnce(async (...args) => {
+        const created = await create(...args);
+        now += 20 * MINUTE;
+        return created;
+      });
+      const one = runner();
+      await startOn(one, 'src', 't1');
+
+      expect(await sources(one, START + 10 * MINUTE)).toEqual(['src']);
+    });
+
+    it('lists only started actions, from a day before since', async () => {
+      const one = runner();
+      const list = jest.spyOn(store, 'listPlacementActions');
+
+      await sources(one, START);
+
+      expect(list).toHaveBeenCalledWith(
+        'seed',
+        expect.objectContaining({ startedOnly: true, from: START - 24 * 60 * MINUTE }),
+      );
+    });
+
+    it('reads every page it needs, past ten', async () => {
+      const one = runner();
+      await startOn(one, 'src', 't1');
+      const stored = (await store.getPlacementAction('action-1'))!;
+      const pages = 15;
+      jest.spyOn(store, 'listPlacementActions').mockImplementation(async (_seed, params) => {
+        const index = params.cursor === undefined ? 0 : Number(params.cursor);
+        return {
+          items: [
+            {
+              ...stored.action,
+              id: `listed-${index}`,
+              createdAt: START - index * MINUTE,
+              startedAt: START - index * MINUTE,
+            },
+          ],
+          nextCursor: index + 1 < pages ? String(index + 1) : null,
+        };
+      });
+      jest.spyOn(store, 'getPlacementAction').mockResolvedValue(stored);
+
+      expect(await sources(one, START - 60 * MINUTE)).toHaveLength(pages);
+    });
+
+    it('stops reading once no older page can hold a newer run', async () => {
+      const one = runner();
+      await startOn(one, 'src', 't1');
+      const stored = (await store.getPlacementAction('action-1'))!;
+      const list = jest.spyOn(store, 'listPlacementActions').mockResolvedValueOnce({
+        items: [
+          { ...stored.action, id: 'newest', createdAt: START, startedAt: START },
+          { ...stored.action, id: 'old', createdAt: START - 2 * 24 * 60 * MINUTE, startedAt: null },
+        ],
+        nextCursor: 'next',
+      });
+      jest.spyOn(store, 'getPlacementAction').mockResolvedValue(stored);
+
+      expect(await sources(one, 0, 1)).toHaveLength(1);
+      expect(list).toHaveBeenCalledTimes(1);
+    });
+
+    it('orders by start, not by when the action was stored', async () => {
+      const one = runner();
+      await startOn(one, 'src', 't1');
+      const stored = (await store.getPlacementAction('action-1'))!;
+      jest.spyOn(store, 'listPlacementActions').mockResolvedValue({
+        items: [
+          {
+            ...stored.action,
+            id: 'stored-late',
+            sourceShardId: 'early',
+            createdAt: START,
+            startedAt: START,
+          },
+          {
+            ...stored.action,
+            id: 'stored-early',
+            sourceShardId: 'late',
+            createdAt: START - 20 * MINUTE,
+            startedAt: START + MINUTE,
+          },
+        ],
+        nextCursor: null,
+      });
+      jest
+        .spyOn(store, 'getPlacementAction')
+        .mockImplementation(async (id) => ({ ...stored, action: { ...stored.action, id } }));
+      jest
+        .spyOn(
+          one as unknown as { settledRollback: (a: PlacementAction) => unknown },
+          'settledRollback',
+        )
+        .mockImplementation(async (action) => ({ action, rollback: null }));
+
+      expect(await sources(one, START, 1)).toEqual(['late']);
+    });
+
+    it('shows a move rolled back by hand with its rollback', async () => {
+      jest.spyOn(Date, 'now').mockImplementation(() => now);
+      const one = runner();
+      await startOn(one, 'src', 't1');
+      const original = (await store.getPlacementAction('action-1'))!;
+      await store.transitionPlacementAction('action-1', ['running'], {
+        state: 'succeeded',
+        endedAt: now,
+      });
+      await store.createPlacementAction(
+        {
+          ...original.action,
+          id: 'action-9',
+          kind: 'rollback',
+          rollbackOf: 'action-1',
+          state: 'rolled_back',
+          approvedBy: { ...original.action.approvedBy!, source: 'ui' },
+          startedAt: now,
+          endedAt: now,
+        },
+        [],
+      );
+      await store.transitionPlacementAction('action-1', ['succeeded'], {
+        state: 'succeeded',
+        rolledBackBy: 'action-9',
+      });
+
+      const [run] = await one.historyRuns('seed-a', { since: START - MINUTE });
+
+      // The original stays succeeded with only rolledBackBy set; the rollback is read through it.
+      expect((await store.getPlacementAction('action-1'))?.action.state).toBe('succeeded');
+      expect(run).toMatchObject({ sourceShardId: 'src', rollback: 'done' });
     });
   });
 });

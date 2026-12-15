@@ -8,7 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.9.0] - 2026-12-15
 
 Needs a BetterDB Monitor with the matching `/mcp` routes for the new tools;
-older monitors answer them with "unavailable".
+older monitors answer them with "unavailable", or say the monitor predates
+them instead of reporting a missing instance.
 
 ### Added
 
@@ -43,10 +44,23 @@ older monitors answer them with "unavailable".
   shapes with `newShapesOmitted`, and truncates EVAL script bodies.
 - `get_cache_size_estimate` only reads the current estimate; `refresh=true`
   starts a sampling job through a separate POST route (10 calls/min).
+- `get_topology_divergence`: the last round of cluster view sampling in
+  detail, with the two sides of each disagreement and the nodes only part of
+  the cluster knows about. Node lists are capped at 25 and other lists at 50
+  entries, with the full counts. *(Pro)*
+- `get_slot_migrations`: the slot migrations in progress on a cluster, asked
+  of every primary. `complete` is false when some of them could not be read.
+- `get_rebalance_runs`: the slot rebalances of a cluster that are running or
+  ended in the last hour, or whose rollback is open or ended in the last hour,
+  also after a monitor restart, with the state of each move, the projected and
+  measured load, the verdict, the rollback and the `actionId` to pass to
+  `cancel_placement_action` or `rollback_placement_action`. The tool itself is
+  read-only: it reads nothing from the cluster, writes nothing and does not
+  share the email of the person who started a run. *(Pro)*
 
 ### Changed
 
-- The new tools return compact JSON (no indentation).
+- The 13 read-only tools above return compact JSON (no indentation).
 - A `404` without a message (the monitor's production catch-all) is reported
   as "this monitor build does not include it", like Nest's `Cannot GET`.
 - `get_cache_size_estimate`, `get_cve_exposure`,

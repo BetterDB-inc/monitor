@@ -122,6 +122,12 @@ describe('FleetService', () => {
       expect((await overallFor(['up', 'down', 'wait'])).overallStatus).toBe('degraded');
     });
 
+    it('marks only the connections still waiting for their first poll', async () => {
+      const summary = await overallFor(['up', 'down', 'fail', 'wait']);
+      expect(summary.instances.map((i) => i.waiting)).toEqual([undefined, undefined, undefined, true]);
+      expect(summary.instances[2]).not.toHaveProperty('waiting');
+    });
+
     it('still counts a failed health probe as not up', async () => {
       expect((await overallFor(['up', 'fail', 'wait'])).overallStatus).toBe('degraded');
     });
@@ -232,5 +238,20 @@ describe('FleetService', () => {
 
     expect(registry.getConfig).toHaveBeenCalledWith('seed');
     expect(summary.instances[0].clusterSeedName).toBe('prod');
+  });
+
+  it('carries the agent identity of an OpenEverest node, and none for other connections', async () => {
+    const identity = { platform: 'openeverest', cluster: 'main', namespace: 'databases', instance: 'orders', node: 'n1', nodeName: 'valkey-orders-0-0-0', role: 'primary' };
+    registry.list.mockReturnValue([
+      { id: 'agent-oe', name: 'databases/orders/valkey-orders-0-0-0', host: 'agent', port: 0, agentIdentity: identity },
+      { id: 'direct', name: 'Direct', host: 'h1', port: 6379 },
+    ]);
+    health.getHealth.mockResolvedValue({ status: 'connected', database: { type: 'valkey', version: '8.0', host: 'h1', port: 6379 } });
+    metrics.getInfoParsed.mockResolvedValue(infoFixture());
+
+    const summary = await service.collectUncached();
+
+    expect(summary.instances[0].agentIdentity).toEqual(identity);
+    expect(summary.instances[1]).not.toHaveProperty('agentIdentity');
   });
 });

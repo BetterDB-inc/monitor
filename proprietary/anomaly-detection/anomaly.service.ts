@@ -309,6 +309,7 @@ import {
 import { parseRaftState, isRaftSeeking } from './raft-health-detector';
 import { InfoParser } from '@app/database/parsers/info.parser';
 import { MetricsParser } from '@app/database/parsers/metrics.parser';
+import { ProxyShardsUnavailableError } from '@app/database/parsers/proxy-info.parser';
 import {
   isReadOnlyReplicaRole,
   isReplicaRole,
@@ -2920,7 +2921,10 @@ export class AnomalyService
       // limit. State-based with per-offending-command dedupe.
       if (live) await this.detectLargeReplyPressure(ctx, timestamp);
     } catch (error) {
-      this.logger.error(`Failed to poll metrics for ${ctx.connectionName}:`, error);
+      // A proxy shard that is down fails every poll; the poller logs that once.
+      if (!(error instanceof ProxyShardsUnavailableError)) {
+        this.logger.error(`Failed to poll metrics for ${ctx.connectionName}:`, error);
+      }
       if (this.tracksHotShards(ctx.connectionId)) {
         await this.detectHotShards(ctx, Date.now(), undefined);
       }

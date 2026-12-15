@@ -175,6 +175,13 @@ scoped by the agent token's name), so history survives agent restarts and fail-o
 the token without losing history, create the new token under the same name; a token with a
 different name gets its own set of connections and cannot take over another's.
 
+The Monitor groups these connections by instance in the connection switcher, Manage Connections
+and the Fleet page: one `namespace/instance` group per instance (with the cluster name when
+connections from more than one cluster are listed), each node under it by pod name with its
+primary or replica role. After a failover the roles follow on the next discovery, when the agent
+reconnects the nodes whose role changed. Searching by the full `namespace/instance/pod` name
+still finds a node inside a collapsed group.
+
 ## Troubleshooting
 
 ```bash
@@ -195,7 +202,7 @@ kubectl logs -n everest-system deploy/betterdb-openeverest -f
 
 ## Not yet
 
-- The Monitor shows each node as a separate connection; grouping by OpenEverest instance is
-  planned.
+- Views of an instance as a whole (one Cluster page or anomaly view per instance): each node
+  still opens its own pages.
 - A monitoring `integration` listing (OpenEverest's native Monitoring step) follows once
   provider-valkey publishes connection sources and a monitor credential.
