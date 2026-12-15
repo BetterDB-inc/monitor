@@ -651,6 +651,11 @@ describe('ConnectionSwitcher OpenEverest instance grouping', () => {
     expect(optionNames()).toEqual([expect.stringContaining('plain-agent')]);
   });
 
+  it('counts a single-pod instance in the singular', () => {
+    open([plain, node('cache', 0, 0, 'primary')], plain);
+    expect(within(group('databases/cache')).getByRole('button', { name: '1 node' })).toHaveTextContent(/^1 node$/);
+  });
+
   it('expands to the nodes in pod-name order, each showing its pod name and role', () => {
     open([plain, ...orders], plain);
     fireEvent.click(within(group('databases/orders')).getByRole('button', { name: /6 nodes/i }));
@@ -762,7 +767,7 @@ describe('ConnectionSwitcher OpenEverest instance grouping', () => {
 
   it('leaves out the role badge when the agent did not send a role', () => {
     open([node('orders', 0, 0, undefined)], plain);
-    fireEvent.click(within(group('databases/orders')).getByRole('button', { name: /1 nodes/i }));
+    fireEvent.click(within(group('databases/orders')).getByRole('button', { name: '1 node' }));
     const [option] = within(group('databases/orders')).getAllByRole('option');
     expect(option.textContent).not.toMatch(/primary|replica/);
   });

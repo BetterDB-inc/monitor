@@ -48,6 +48,10 @@ export function instanceClusterLabel(identity: AgentIdentity, items: WithIdentit
   return collides && identity.clusterId ? `${identity.cluster} (${identity.clusterId.slice(0, 8)})` : identity.cluster;
 }
 
+export function nodeCount(count: number): string {
+  return `${count} ${count === 1 ? 'node' : 'nodes'}`;
+}
+
 export function compareNodeNames(a: WithIdentity, b: WithIdentity): number {
   return instanceNodeName(a.agentIdentity!).localeCompare(instanceNodeName(b.agentIdentity!), undefined, {
     numeric: true,

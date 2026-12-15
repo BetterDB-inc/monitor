@@ -11,6 +11,7 @@ import { groupSentinelMembers } from './autoRegisterCopy';
 import { formatRelative, isRetiredMember, isUnavailableMember, orderWithMembers, retiredLabel } from '../../utils/connectionType';
 import {
   groupByInstance,
+  nodeCount,
   instanceGroupKey,
   instanceGroupLabel,
   instanceNodeName,
@@ -465,7 +466,7 @@ export function ConnectionSwitcher({
                       {section.collapsible ? (
                         <button
                           type="button"
-                          aria-label={`${section.total} nodes`}
+                          aria-label={nodeCount(section.total)}
                           aria-expanded={section.expanded}
                           onClick={() => toggleExpanded(section.key)}
                           className="flex items-center gap-0.5 px-1 text-[10px] text-muted-foreground"
@@ -473,12 +474,12 @@ export function ConnectionSwitcher({
                           <ChevronRightIcon
                             className={cn('w-3 h-3 transition-transform', section.expanded && 'rotate-90')}
                           />
-                          {section.total} nodes
+                          {nodeCount(section.total)}
                         </button>
                       ) : query.trim() === '' ? (
                         <span className="flex items-center gap-0.5 px-1 text-[10px] text-muted-foreground">
                           <ChevronRightIcon aria-hidden className="w-3 h-3 rotate-90" />
-                          {section.total} nodes
+                          {nodeCount(section.total)}
                         </span>
                       ) : null}
                       <span className="min-w-0 truncate px-1 font-medium">

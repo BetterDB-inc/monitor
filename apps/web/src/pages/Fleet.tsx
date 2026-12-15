@@ -13,6 +13,7 @@ import { cn } from '../lib/utils';
 import {
   compareNodeNames,
   groupByInstance,
+  nodeCount,
   instanceGroupLabel,
   instanceNodeName,
   instanceClusterLabel,
@@ -57,10 +58,6 @@ function metricOrder(sortKey: SortKey, a: FleetInstanceSummary, b: FleetInstance
     default:
       return 0;
   }
-}
-
-function nodeCount(count: number): string {
-  return `${count} ${count === 1 ? 'node' : 'nodes'}`;
 }
 
 function nodeRole(row: FleetInstanceSummary): 'primary' | 'replica' | undefined {
