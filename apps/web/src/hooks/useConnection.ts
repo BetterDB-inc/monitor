@@ -194,13 +194,15 @@ export function useConnectionState(): ConnectionContextValue {
     latestFetch.current = fetchConnections;
   }, [fetchConnections]);
 
-  const followsTopology =
+  const pollsConnections =
     autoRegisterNodesDefault ||
     autoRegisterSentinelNodesDefault ||
-    connections.some((c) => c.autoRegisterNodes === true || c.membership !== undefined);
+    connections.some(
+      (c) => c.autoRegisterNodes === true || c.membership !== undefined || c.agentIdentity !== undefined,
+    );
 
   useEffect(() => {
-    if (!followsTopology) {
+    if (!pollsConnections) {
       return;
     }
     const timer = setInterval(() => {
@@ -209,7 +211,7 @@ export function useConnectionState(): ConnectionContextValue {
       }
     }, CONNECTIONS_REFRESH_MS);
     return () => clearInterval(timer);
-  }, [followsTopology]);
+  }, [pollsConnections]);
 
   return {
     currentConnection,
