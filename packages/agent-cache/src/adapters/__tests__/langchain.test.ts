@@ -1404,6 +1404,25 @@ describe('CachedChatModel keys on the effective provider tools and tool_choice',
     expect(llmCacheHash(await keyFor('gpt-4o'))).not.toBe(llmCacheHash(await keyFor('gpt-4.1')));
   });
 
+  it('keys on the Azure deployment, which the model id does not reflect', async () => {
+    const keyFor = async (deployment?: string) => {
+      const cache = createMockAgentCache();
+      missAll(cache);
+      const inner = new ParamsFakeChatModel({}) as ParamsFakeChatModel & {
+        azureOpenAIApiDeploymentName?: string;
+      };
+      if (deployment) inner.azureOpenAIApiDeploymentName = deployment;
+      await new CachedChatModel({ model: inner, cache, modelName: 'ns' }).invoke([new HumanMessage('x')]);
+      return checkCall(cache, 0);
+    };
+    const a = await keyFor('gpt4o-prod');
+    const b = await keyFor('gpt41-prod');
+    const none = await keyFor();
+    expect(a.providerParams?.azure_deployment).toBe('gpt4o-prod');
+    expect(llmCacheHash(a)).not.toBe(llmCacheHash(b));
+    expect(none.providerParams?.azure_deployment).toBeUndefined();
+  });
+
   it('bypasses the cache when the effective model id is ambiguous', async () => {
     const cache = createMockAgentCache();
     missAll(cache);

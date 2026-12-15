@@ -202,6 +202,20 @@ function effectiveModelOf(inv: Record<string, unknown>, model: BaseChatModel): s
   return modelNameOf(model);
 }
 
+/**
+ * AzureChatOpenAI picks the model by deployment, which only goes into the client
+ * URL: `.model` and invocationParams().model keep the default. Key on the
+ * deployment so two deployments sharing a cache never share entries.
+ */
+function azureDeploymentOf(model: BaseChatModel): string | undefined {
+  const m = model as BaseChatModel & {
+    azureOpenAIApiDeploymentName?: unknown;
+    deploymentName?: unknown;
+  };
+  const d = m.azureOpenAIApiDeploymentName ?? m.deploymentName;
+  return typeof d === 'string' && d !== '' ? d : undefined;
+}
+
 function textOfContent(content: unknown): string {
   if (typeof content === 'string') return content;
   if (Array.isArray(content)) {
@@ -1097,6 +1111,8 @@ export class CachedChatModel extends BaseChatModel<CachedChatModelCallOptions> {
     if (typeof rest.prompt_cache_key === 'string') params.promptCacheKey = take('prompt_cache_key') as string;
 
     if (providerTools) rest.tools = providerTools;
+    const azureDeployment = azureDeploymentOf(this.inner);
+    if (azureDeployment !== undefined) rest.azure_deployment = azureDeployment;
     // A `modelName` override names the entry (stats, invalidateByModel) but must
     // not merge requests that reach different provider models.
     if (this.modelNameOverride !== undefined && this.modelNameOverride !== effectiveModel) {

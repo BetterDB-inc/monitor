@@ -33,7 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The key also covers tools and `tool_choice` configured on the wrapped model
   itself (e.g. `ChatOpenAI` `modelKwargs`), the effective provider model from
   `invocationParams()` (a `modelName` override names the entry without merging
-  different provider models), and each message's `name`. Calls the key can't
+  different provider models), the `AzureChatOpenAI` deployment name, and each message's `name`. Calls the key can't
   represent faithfully (unconvertible provider-configured tools, a throwing
   `invocationParams()`, an ambiguous model id, `n > 1`) bypass the cache with a one-time
   warning, and `generate()` returns every generation the wrapped model produced

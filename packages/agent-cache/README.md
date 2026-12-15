@@ -333,7 +333,9 @@ await withTools.invoke(messages); // keys on messages + bound tools
   transport/runtime keys (`stream`, `stream_options`, `signal`, `timeout`). The model is
   the one the provider receives (`invocationParams().model`, so e.g. `ChatOpenAI`
   `modelKwargs.model` wins over `.model`); a `modelName` option names the entry but the
-  effective model is still keyed, and a non-string model id bypasses the cache. Tools and
+  effective model is still keyed, and a non-string model id bypasses the cache.
+  `AzureChatOpenAI`'s `azureOpenAIApiDeploymentName` is keyed too, since the deployment,
+  not `model`, picks the model there. Tools and
   `tool_choice` configured on the wrapped model itself (e.g. `ChatOpenAI` `modelKwargs`)
   are keyed too; if those tools can't be converted, the call bypasses the cache.
   `response_format`, `reasoning_effort`, `stop` / `stop_sequences` and `prompt_cache_key`
