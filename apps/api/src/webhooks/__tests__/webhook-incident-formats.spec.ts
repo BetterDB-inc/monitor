@@ -49,6 +49,9 @@ describe('webhook lifecycle pairs', () => {
     expect(resolvingEventFor(WebhookEventType.INSTANCE_DOWN)).toBe(WebhookEventType.INSTANCE_UP);
     expect(resolvingEventFor(WebhookEventType.WRITES_REJECTED)).toBe(WebhookEventType.WRITES_RECOVERED);
     expect(resolvingEventFor(WebhookEventType.FAILOVER_STARTED)).toBe(WebhookEventType.FAILOVER_COMPLETED);
+    expect(resolvingEventFor(WebhookEventType.REPLICATION_DIVERGENCE)).toBe(
+      WebhookEventType.REPLICATION_RECOVERED,
+    );
     for (const [opening, resolving] of Object.entries(WEBHOOK_RESOLVING_EVENT)) {
       expect(openingEventFor(resolving as WebhookEventType)).toBe(opening);
     }
@@ -108,6 +111,20 @@ describe('incident helpers', () => {
       incidentDedupKey(payload({ instance: { host: 'h', port: 1 }, data: { connectionId: 'from-data' } })),
     ).toBe('betterdb:from-data:instance.down');
     expect(incidentDedupKey(payload({ instance: undefined, data: {} }))).toBe('betterdb:global:instance.down');
+  });
+
+  it('gives each diverging replica its own incident, closed by that replica recovering', () => {
+    const diverged = (replica: string) =>
+      incidentDedupKey(payload({ event: WebhookEventType.REPLICATION_DIVERGENCE, data: { replica } }));
+    const recovered = (replica: string) =>
+      incidentDedupKey(payload({ event: WebhookEventType.REPLICATION_RECOVERED, data: { replica } }));
+
+    expect(diverged('10.0.0.2:6379')).toBe('betterdb:conn-1:replication.divergence:10.0.0.2:6379');
+    expect(recovered('10.0.0.2:6379')).toBe(diverged('10.0.0.2:6379'));
+    expect(diverged('10.0.0.3:6379')).not.toBe(diverged('10.0.0.2:6379'));
+    expect(recovered('10.0.0.3:6379')).not.toBe(diverged('10.0.0.2:6379'));
+    expect(incidentAction(WebhookEventType.REPLICATION_DIVERGENCE)).toBe('trigger');
+    expect(incidentAction(WebhookEventType.REPLICATION_RECOVERED)).toBe('resolve');
   });
 
   it('caps the dedup key at 255 characters', () => {
@@ -455,6 +472,7 @@ describe('PAGERDUTY_OPENERS_WITH_RESOLVER', () => {
     expect(PAGERDUTY_OPENERS_WITH_RESOLVER.has(WebhookEventType.INSTANCE_DOWN)).toBe(true);
     expect(PAGERDUTY_OPENERS_WITH_RESOLVER.has(WebhookEventType.WRITES_REJECTED)).toBe(true);
     expect(PAGERDUTY_OPENERS_WITH_RESOLVER.has(WebhookEventType.FAILOVER_STARTED)).toBe(true);
+    expect(PAGERDUTY_OPENERS_WITH_RESOLVER.has(WebhookEventType.REPLICATION_DIVERGENCE)).toBe(true);
     expect(PAGERDUTY_OPENERS_WITH_RESOLVER.has(WebhookEventType.INSTANCE_UP)).toBe(false);
     expect(PAGERDUTY_OPENERS_WITH_RESOLVER.has(WebhookEventType.MEMORY_CRITICAL)).toBe(false);
   });
