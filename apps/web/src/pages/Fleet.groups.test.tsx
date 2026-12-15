@@ -206,6 +206,37 @@ describe('Fleet OpenEverest instance groups', () => {
     expect(within(group('databases/orders')).getByText('1 not up')).toBeInTheDocument();
   });
 
+  it('counts a group\'s nodes before the search and status filters, in the singular for one', () => {
+    renderFleet([...orders, { ...node('sessions', 'valkey-sessions-0-0-0', 'primary'), status: 'down' }]);
+    fireEvent.change(screen.getByPlaceholderText('Search by name or host…'), {
+      target: { value: 'valkey-orders-0-1' },
+    });
+    expect(within(group('databases/orders')).getByText('3 nodes')).toBeInTheDocument();
+    expect(nodeButtons(group('databases/orders'))).toEqual(['valkey-orders-0-1-0']);
+
+    fireEvent.change(screen.getByPlaceholderText('Search by name or host…'), { target: { value: '' } });
+    fireEvent.change(screen.getByRole('combobox', { name: 'Filter by status' }), { target: { value: 'down' } });
+    expect(within(group('databases/sessions')).getByRole('button', { name: '1 node' })).toHaveTextContent('1 node');
+    expect(screen.queryByRole('rowgroup', { name: 'databases/orders' })).toBeNull();
+  });
+
+  it('does not count nodes still waiting for their first poll as not up', () => {
+    renderFleet([
+      orders[0],
+      { ...orders[1], status: 'unknown', waiting: true },
+      { ...orders[2], status: 'unknown', error: 'Timed out' },
+    ]);
+    expect(within(group('databases/orders')).getByText('1 not up')).toBeInTheDocument();
+  });
+
+  it('counts not-up nodes across the whole group, not only the filtered ones', () => {
+    renderFleet([orders[0], { ...orders[1], status: 'down' }, { ...orders[2], status: 'down' }]);
+    fireEvent.change(screen.getByPlaceholderText('Search by name or host…'), {
+      target: { value: 'valkey-orders-0-0' },
+    });
+    expect(within(group('databases/orders')).getByText('2 not up')).toBeInTheDocument();
+  });
+
   it('renders connections without an identity as before', () => {
     renderFleet([row('direct', 'Direct', { clusterSeedName: 'prod' })]);
     expect(screen.queryAllByRole('rowgroup', { name: /\// })).toHaveLength(0);

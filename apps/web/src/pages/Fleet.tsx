@@ -16,6 +16,7 @@ import {
   instanceGroupLabel,
   instanceNodeName,
   instanceClusterLabel,
+  instanceGroupKey,
   spansClusters,
   type InstanceEntry,
 } from '../utils/agentInstanceGroups';
@@ -56,6 +57,10 @@ function metricOrder(sortKey: SortKey, a: FleetInstanceSummary, b: FleetInstance
     default:
       return 0;
   }
+}
+
+function nodeCount(count: number): string {
+  return `${count} ${count === 1 ? 'node' : 'nodes'}`;
 }
 
 function nodeRole(row: FleetInstanceSummary): 'primary' | 'replica' | undefined {
@@ -131,6 +136,19 @@ export function Fleet() {
     }
     return result;
   }, [instances, sortKey]);
+
+  const groupStats = useMemo(() => {
+    const stats = new Map<string, { total: number; notUp: number }>();
+    for (const row of data?.instances ?? []) {
+      if (!row.agentIdentity) continue;
+      const key = instanceGroupKey(row.agentIdentity);
+      const entry = stats.get(key) ?? { total: 0, notUp: 0 };
+      entry.total += 1;
+      if (row.status !== 'up' && row.waiting !== true) entry.notUp += 1;
+      stats.set(key, entry);
+    }
+    return stats;
+  }, [data]);
 
   const showCluster = useMemo(() => spansClusters(data?.instances ?? []), [data]);
   const searching = search.trim() !== '';
@@ -373,10 +391,14 @@ export function Fleet() {
                 <TableRow className="bg-muted/30 hover:bg-muted/30">
                   <TableCell colSpan={8}>
                     <span className="flex items-center gap-2">
-                      {searching ? null : (
+                      {searching ? (
+                        <span className="text-xs text-muted-foreground">
+                          {nodeCount(groupStats.get(section.key)?.total ?? section.members.length)}
+                        </span>
+                      ) : (
                         <button
                           type="button"
-                          aria-label={`${section.members.length} nodes`}
+                          aria-label={nodeCount(groupStats.get(section.key)?.total ?? section.members.length)}
                           aria-expanded={!collapsed.has(section.key)}
                           onClick={() => toggleGroup(section.key)}
                           className="flex items-center gap-0.5 text-xs text-muted-foreground"
@@ -387,17 +409,15 @@ export function Fleet() {
                               !collapsed.has(section.key) && 'rotate-90',
                             )}
                           />
-                          {section.members.length} nodes
+                          {nodeCount(groupStats.get(section.key)?.total ?? section.members.length)}
                         </button>
                       )}
                       <span className="font-medium">{instanceGroupLabel(section.identity)}</span>
                       {showCluster ? (
                         <span className="text-xs text-muted-foreground">{instanceClusterLabel(section.identity, data?.instances ?? [])}</span>
                       ) : null}
-                      {section.members.some((member) => member.status !== 'up') ? (
-                        <span className="text-xs text-destructive">
-                          {section.members.filter((member) => member.status !== 'up').length} not up
-                        </span>
+                      {groupStats.get(section.key)?.notUp ? (
+                        <span className="text-xs text-destructive">{groupStats.get(section.key)?.notUp} not up</span>
                       ) : null}
                     </span>
                   </TableCell>
