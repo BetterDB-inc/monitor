@@ -2,8 +2,12 @@ module "eks" {
   source  = "terraform-aws-modules/eks/aws"
   version = "~> 20.0"
 
-  cluster_name    = "${var.project_name}-cluster"
-  cluster_version = "1.31"
+  cluster_name = "${var.project_name}-cluster"
+
+  # Upgrade one minor version at a time, and only after Karpenter supports the
+  # target (karpenter.sh/docs/upgrading/compatibility). Versions past their
+  # standard support date bill the control plane at the extended-support rate.
+  cluster_version = "1.35"
 
   vpc_id = module.vpc.vpc_id
   subnet_ids = concat(
@@ -41,6 +45,18 @@ module "eks" {
   # any node exists. We do NOT flip those on the live cluster: it already runs
   # the CNI (with POD_MTU=1500 set out-of-band), so this addon just adopts it.
   cluster_addons = {
+    # kube-proxy and CoreDNS were bootstrapped self-managed, so nothing moved
+    # them along with the control plane. As addons without a pinned version
+    # they take EKS's default for cluster_version on every upgrade. OVERWRITE
+    # adopts the existing objects; both configs were the stock EKS ones.
+    kube-proxy = {
+      resolve_conflicts_on_create = "OVERWRITE"
+      resolve_conflicts_on_update = "OVERWRITE"
+    }
+    coredns = {
+      resolve_conflicts_on_create = "OVERWRITE"
+      resolve_conflicts_on_update = "OVERWRITE"
+    }
     vpc-cni = {
       addon_version               = "v1.20.4-eksbuild.2" # matches the running CNI image
       resolve_conflicts_on_create = "OVERWRITE"          # adopt the bootstrapped self-managed DaemonSet
