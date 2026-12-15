@@ -166,9 +166,10 @@ sum across primaries; commands/sec is the sum of each node's own rate
   after its own open, so a hung node never leaves another node's MONITOR
   without a reader. The session row is created before any sampling. The end
   probe is additionally bounded by the writer (3 s).
-- The MONITOR open is bounded at 10 s. A node that does not answer fails the
-  capture (or, in a fan-out, that node's segment) with a `monitor_open_failed`
-  reason, the duplicate connection is closed, and the connection is free again
+- The MONITOR open is bounded at 8 s, inside the 10 s start-step bound. A
+  node that does not answer fails the capture (or, in a fan-out, that node's
+  segment) with `monitor_open_failed: MONITOR open timed out after 8000 ms`,
+  the duplicate connection is closed, and the connection is free again
   for new starts, schedules, triggers and stops.
 - A node is measured only when at least one counter appears in both of its
   samples. A node with no parsable `# Stats` (a proxy, restricted `INFO`) is
@@ -188,10 +189,12 @@ sum across primaries; commands/sec is the sum of each node's own rate
   upgrade from before Redis 6.2 — listed in `incompleteCounters`), or
   `unavailable` (no node could be measured: none has both samples, or every
   node that has them restarted or reset its stats during the capture).
-- A capture that is still running reports `pending: "capture_running"`; the
-  values appear when it ends. A row left `running` with no live capture
-  behind it (for example after an API restart) reports
-  `pending: "capture_interrupted"` and never gets an end sample.
+- Any session row still `running` reports `pending: "capture_running"`; the
+  values appear when it ends. This holds on every API instance, including one
+  that shares the database but is not running the capture. A row the capture
+  reconciler marked `failed` as orphaned (`terminationReason` `api_restart` or
+  `stale`) reports `pending: "capture_interrupted"`: it never got an end
+  sample.
 - `aclDeltas.counters.aclAccessDeniedAuthDelta` / `rejectedConnectionsDelta`
   in the API response are populated from the same samples.
 - Self-measurement: each node's window includes the capture's own footprint.
@@ -207,7 +210,7 @@ sum across primaries; commands/sec is the sum of each node's own rate
   while MONITOR is still opening returns after at most 5 s; the capture stops
   as soon as the open completes.
   In that case `DELETE /api/monitor/sessions/:id` returns **202** with
-  `{ ...session, stopPending: true }` (the open finishes within 10 s), and the
+  `{ ...session, stopPending: true }` (the open settles within 10 s), and the
   UI keeps showing "Stopping…" until the session leaves `running`.
 - While a capture is starting, a second start on the same connection is
   rejected with `409 Conflict`. Scheduled captures treat the connection as busy

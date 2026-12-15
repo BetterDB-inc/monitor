@@ -6,8 +6,11 @@ import type { ClusterDiscoveryService } from '../../cluster/cluster-discovery.se
 import type { ConnectionRegistry } from '../../connections/connection-registry.service';
 import type { WebhookDispatcherService } from '../../webhooks/webhook-dispatcher.service';
 import { MonitorSource } from '../capture-writer';
-import { MONITOR_OPEN_TIMEOUT_MS } from '../iovalkey-monitor-source';
-import { MonitorCaptureService, STOP_WAIT_FOR_START_MS } from '../monitor-capture.service';
+import {
+  MonitorCaptureService,
+  START_STEP_TIMEOUT_MS,
+  STOP_WAIT_FOR_START_MS,
+} from '../monitor-capture.service';
 import { CaptureSessionReconciler } from '../capture-session-reconciler';
 
 class FakeSource extends EventEmitter implements MonitorSource {
@@ -1137,29 +1140,6 @@ describe('MonitorCaptureService stop while starting', () => {
     expect((service as unknown as { startingSessionIds: Map<string, unknown> }).startingSessionIds.size).toBe(0);
   });
 
-  it('isSessionLive tracks starting, running and stopped sessions', async () => {
-    const { service, source } = makeService();
-    const opening = gate();
-    const factory = jest.fn(async () => {
-      await opening.promise;
-      return source;
-    });
-    service.setMonitorSourceFactory(factory);
-
-    const starting = service.startSession({ connectionId: CONNECTION_ID });
-    await waitFor(() => factory.mock.calls.length > 0);
-    const [row] = await service.listSessions({ connectionId: CONNECTION_ID });
-    expect(service.isSessionLive(row.id)).toBe(true);
-
-    opening.release();
-    await starting;
-    expect(service.isSessionLive(row.id)).toBe(true);
-
-    await service.stopSession(row.id);
-    expect(service.isSessionLive(row.id)).toBe(false);
-    expect(service.isSessionLive('unknown-session')).toBe(false);
-  });
-
   it('the default reader issues one INFO with no section and records process identity', async () => {
     const info = jest
       .fn()
@@ -1197,7 +1177,7 @@ describe('MonitorCaptureService stop while starting', () => {
 
 describe('MonitorCaptureService bounded MONITOR open and per-node windows', () => {
   const FAKE = { doNotFake: ['setImmediate' as const, 'nextTick' as const] };
-  const BACKSTOP_MS = MONITOR_OPEN_TIMEOUT_MS + 1_000;
+  const BACKSTOP_MS = START_STEP_TIMEOUT_MS + 1_000;
 
   async function waitFor(check: () => boolean): Promise<void> {
     for (let i = 0; i < 100 && !check(); i++) {

@@ -702,8 +702,6 @@ describe('CrossReferenceEngine.compute', () => {
     await engine.computeCaptureDiff(SESSION_ID, 'session-b', {
       session: { ...baseSession(), id: SESSION_ID },
       baselineSession: { ...baseSession(), id: 'session-b' },
-      sessionLive: false,
-      baselineLive: true,
     });
     expect(storage.getCaptureSession).not.toHaveBeenCalled();
   });
@@ -735,14 +733,10 @@ describe('CrossReferenceEngine.compute', () => {
     expect(result.counterDeltas.coverage).toBe('complete');
   });
 
-  it('marks a running session as capture_running when a live capture owns it', async () => {
+  it('marks any running row as capture_running, even one another instance owns', async () => {
     const session = { ...baseSession(), status: 'running' as const, endedAt: undefined };
     const engine = new CrossReferenceEngine(makeStorage({ session }));
-    const result = await engine.compute({
-      sessionId: SESSION_ID,
-      baseline: '24h',
-      sessionLive: true,
-    });
+    const result = await engine.compute({ sessionId: SESSION_ID, baseline: '24h' });
     expect(result.counterDeltas.coverage).toBe('unavailable');
     expect(result.counterDeltas.pending).toBe('capture_running');
   });
@@ -769,36 +763,34 @@ describe('CrossReferenceEngine.compute', () => {
       sessionId: SESSION_ID,
       baseline: '24h',
       session: running,
-      sessionLive: true,
     });
     expect(result.counterDeltas.pending).toBe('capture_running');
   });
 
-  it('marks a running session with no live capture as capture_interrupted', async () => {
-    const session = { ...baseSession(), status: 'running' as const, endedAt: undefined };
-    const engine = new CrossReferenceEngine(makeStorage({ session }));
-    const result = await engine.compute({
-      sessionId: SESSION_ID,
-      baseline: '24h',
-      sessionLive: false,
-    });
-    expect(result.counterDeltas.pending).toBe('capture_interrupted');
-  });
+  it.each(['api_restart', 'stale'])(
+    'marks a row the reconciler failed as %s as capture_interrupted',
+    async (terminationReason) => {
+      const session = { ...baseSession(), status: 'failed' as const, terminationReason };
+      const engine = new CrossReferenceEngine(makeStorage({ session }));
+      const result = await engine.compute({ sessionId: SESSION_ID, baseline: '24h' });
+      expect(result.counterDeltas.pending).toBe('capture_interrupted');
+    },
+  );
 
-  it('defaults a running session to capture_running when no liveness check is given', async () => {
-    const session = { ...baseSession(), status: 'running' as const, endedAt: undefined };
+  it('leaves pending unset for a row that failed for another reason', async () => {
+    const session = {
+      ...baseSession(),
+      status: 'failed' as const,
+      terminationReason: 'monitor_open_failed: boom',
+    };
     const engine = new CrossReferenceEngine(makeStorage({ session }));
     const result = await engine.compute({ sessionId: SESSION_ID, baseline: '24h' });
-    expect(result.counterDeltas.pending).toBe('capture_running');
+    expect(result.counterDeltas).not.toHaveProperty('pending');
   });
 
   it('leaves pending unset for an ended session', async () => {
     const engine = new CrossReferenceEngine(makeStorage());
-    const result = await engine.compute({
-      sessionId: SESSION_ID,
-      baseline: '24h',
-      sessionLive: false,
-    });
+    const result = await engine.compute({ sessionId: SESSION_ID, baseline: '24h' });
     expect(result.counterDeltas).not.toHaveProperty('pending');
   });
 

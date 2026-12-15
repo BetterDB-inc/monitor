@@ -25,23 +25,29 @@ export interface CrossReferenceInput {
   baseline: BaselineWindow;
   /** Pre-read row; when given, the engine does not read it again. */
   session?: StoredCaptureSession;
-  /**
-   * Whether a live capture owned the session, evaluated BEFORE the row was read
-   * (so a capture that finalizes in between can't be misreported as interrupted).
-   * Only used for a `running` row. Omitted → treated as live.
-   */
-  sessionLive?: boolean;
 }
 
-/** Why counter deltas are not final yet; undefined once the session row has ended. */
-function pendingCounters(
-  session: StoredCaptureSession,
-  sessionLive: boolean | undefined,
-): CaptureCounterDeltas['pending'] {
-  if (session.status !== 'running') {
-    return undefined;
+/** Termination reasons the startup reconciler and stale sweep write on orphaned rows. */
+const INTERRUPTED_REASONS: ReadonlySet<string> = new Set(['api_restart', 'stale']);
+
+/**
+ * Why counter deltas are not final, derived from the row alone so every API
+ * instance agrees: any `running` row is still capturing (it may be owned by
+ * another instance sharing the database), and a row the reconciler failed as
+ * orphaned (`api_restart` / `stale`) was interrupted before its end sample.
+ */
+function pendingCounters(session: StoredCaptureSession): CaptureCounterDeltas['pending'] {
+  if (session.status === 'running') {
+    return 'capture_running';
   }
-  return sessionLive === false ? 'capture_interrupted' : 'capture_running';
+  if (
+    session.status === 'failed' &&
+    session.terminationReason !== undefined &&
+    INTERRUPTED_REASONS.has(session.terminationReason)
+  ) {
+    return 'capture_interrupted';
+  }
+  return undefined;
 }
 
 export interface NewShape {
@@ -192,7 +198,7 @@ export class CrossReferenceEngine {
     );
     const counterDeltas = computeCounterDeltas(
       session.counterSnapshots,
-      pendingCounters(session, input.sessionLive),
+      pendingCounters(session),
     );
 
     return {
@@ -227,8 +233,8 @@ export class CrossReferenceEngine {
    * source for shapes and hot keys; returns the same result shape as
    * {@link compute}; slowlog regressions and the audit-entry count stay empty (they
    * are scoped to connection history), while INFO counter deltas are reported for
-   * both captures. Pre-read rows and their liveness (evaluated before the read)
-   * can be passed in `opts`; a row that is passed is not read again.
+   * both captures. Pre-read rows can be passed in `opts`; a row that is passed is
+   * not read again.
    */
   async computeCaptureDiff(
     sessionId: string,
@@ -236,8 +242,6 @@ export class CrossReferenceEngine {
     opts: {
       session?: StoredCaptureSession;
       baselineSession?: StoredCaptureSession;
-      sessionLive?: boolean;
-      baselineLive?: boolean;
     } = {},
   ): Promise<CrossReferenceResult> {
     if (sessionId === baselineSessionId) {
@@ -266,11 +270,11 @@ export class CrossReferenceEngine {
     const hotKeyDelta = computeHotKeyDelta(capturedLines, baselineKeyCounts);
     const counterDeltas = computeCounterDeltas(
       session.counterSnapshots,
-      pendingCounters(session, opts.sessionLive),
+      pendingCounters(session),
     );
     const baselineCounterDeltas = computeCounterDeltas(
       baselineSession.counterSnapshots,
-      pendingCounters(baselineSession, opts.baselineLive),
+      pendingCounters(baselineSession),
     );
 
     return {

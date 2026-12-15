@@ -233,9 +233,6 @@ export class MonitorController {
         `baseline must be one of 6h, 24h, 7d, same-hour-last-week (got "${baseline}")`,
       );
     }
-    // Liveness is evaluated before the row is read: a capture that finalizes in
-    // between then reads as ended, never as interrupted.
-    const sessionLive = this.captureService.isSessionLive(id);
     const session = await this.captureService.getSession(id);
     if (!session) {
       throw new NotFoundException(`Session ${id} not found`);
@@ -244,7 +241,6 @@ export class MonitorController {
       sessionId: id,
       baseline: window,
       session,
-      sessionLive,
     });
   }
 
@@ -261,8 +257,6 @@ export class MonitorController {
     if (vs === id) {
       throw new BadRequestException('Cannot diff a capture against itself');
     }
-    const sessionLive = this.captureService.isSessionLive(id);
-    const baselineLive = this.captureService.isSessionLive(vs);
     const [session, baselineSession] = await Promise.all([
       this.captureService.getSession(id),
       this.captureService.getSession(vs),
@@ -276,8 +270,6 @@ export class MonitorController {
     return this.crossReferenceEngine.computeCaptureDiff(id, vs, {
       session,
       baselineSession,
-      sessionLive,
-      baselineLive,
     });
   }
 

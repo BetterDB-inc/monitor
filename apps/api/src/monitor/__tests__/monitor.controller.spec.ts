@@ -17,7 +17,6 @@ describe('MonitorController', () => {
     startSession: jest.Mock;
     stopSession: jest.Mock;
     getSession: jest.Mock;
-    isSessionLive: jest.Mock;
   };
   let healthGateService: { evaluateAdvisory: jest.Mock };
   let preflightService: { run: jest.Mock };
@@ -44,7 +43,6 @@ describe('MonitorController', () => {
         stopPending: false,
       }),
       getSession: jest.fn().mockResolvedValue({ id: 'sess-1', status: 'running' }),
-      isSessionLive: jest.fn().mockReturnValue(true),
     };
     healthGateService = {
       evaluateAdvisory: jest.fn().mockResolvedValue({ allow: true, signals: {}, thresholds: {} }),
@@ -300,20 +298,7 @@ describe('MonitorController', () => {
         sessionId: 'sess-1',
         baseline: '24h',
         session: { id: 'sess-1', status: 'running' },
-        sessionLive: true,
       });
-    });
-
-    it('evaluates liveness before reading the session and passes both to the engine', async () => {
-      captureService.isSessionLive.mockReturnValueOnce(false);
-      await controller.crossReference('sess-1');
-      expect(captureService.isSessionLive).toHaveBeenCalledWith('sess-1');
-      expect(captureService.isSessionLive.mock.invocationCallOrder[0]).toBeLessThan(
-        captureService.getSession.mock.invocationCallOrder[0],
-      );
-      expect(crossReferenceEngine.compute).toHaveBeenCalledWith(
-        expect.objectContaining({ session: { id: 'sess-1', status: 'running' }, sessionLive: false }),
-      );
     });
 
     it('honors explicit baseline windows', async () => {
@@ -323,7 +308,6 @@ describe('MonitorController', () => {
           sessionId: 'sess-1',
           baseline: window,
           session: expect.objectContaining({ id: 'sess-1' }),
-          sessionLive: true,
         });
       }
     });
@@ -438,17 +422,7 @@ describe('MonitorController', () => {
       expect(crossReferenceEngine.computeCaptureDiff).toHaveBeenCalledWith('sess-1', 'sess-2', {
         session: { id: 'sess-1' },
         baselineSession: { id: 'sess-2' },
-        sessionLive: true,
-        baselineLive: true,
       });
-    });
-
-    it('evaluates liveness for both captures before reading them', async () => {
-      captureService.getSession.mockResolvedValueOnce({ id: 'sess-1' });
-      captureService.getSession.mockResolvedValueOnce({ id: 'sess-2' });
-      await controller.sessionDiff('sess-1', 'sess-2');
-      const lastLive = Math.max(...captureService.isSessionLive.mock.invocationCallOrder);
-      expect(lastLive).toBeLessThan(captureService.getSession.mock.invocationCallOrder[0]);
     });
 
     it('throws BadRequest when vs is missing', async () => {

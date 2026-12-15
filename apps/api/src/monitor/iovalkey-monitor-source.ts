@@ -16,7 +16,12 @@ import { isRedactionEnabled, redactWriteCommandArgs } from './value-redactor';
  * duplicate and can disconnect it when the open times out. The open is bounded
  * by `openTimeoutMs`: a node that never answers must not hang the caller.
  */
-export const MONITOR_OPEN_TIMEOUT_MS = 10_000;
+/**
+ * Kept below the service's 10 s start-step bound so a node that never answers
+ * fails with this clearer reason (and the duplicate is disconnected) before the
+ * outer bound fires.
+ */
+export const MONITOR_OPEN_TIMEOUT_MS = 8_000;
 
 export async function createIovalkeyMonitorSource(
   client: Valkey,

@@ -97,7 +97,7 @@ export interface StartSessionInput {
  */
 const CHUNK_INDEX_NAMESPACE = 10_000_000;
 
-const START_STEP_TIMEOUT_MS = 10_000;
+export const START_STEP_TIMEOUT_MS = 10_000;
 
 interface ActiveSession {
   session: StoredCaptureSession;
@@ -728,14 +728,6 @@ export class MonitorCaptureService implements OnModuleInit, OnModuleDestroy {
 
   hasActiveSessionOn(connectionId: string): boolean {
     return this.active.has(connectionId) || this.starting.has(connectionId);
-  }
-
-  /**
-   * True when this process owns the session: it is starting or running here.
-   * A row still marked `running` that this returns false for was orphaned.
-   */
-  isSessionLive(sessionId: string): boolean {
-    return this.isOwned(sessionId);
   }
 
   private findActiveById(sessionId: string): ActiveSession | undefined {
