@@ -295,7 +295,6 @@ check_keyed_reads() {
 check_keyed_reads "$replica_pod"
 
 monitor_role() {
-  list_connections
   node -e '
     const lines = require("fs").readFileSync(process.argv[1], "utf8").split("\n").filter(Boolean);
     const c = lines.map((l) => JSON.parse(l)).find((c) => c.agentIdentity?.nodeName === process.argv[2]);
@@ -303,8 +302,13 @@ monitor_role() {
   ' "$connections_file" "$1"
 }
 
+plugin_status_file="$(mktemp)"
+read_plugin_status() {
+  plugin status > "$plugin_status_file" || die "reading the plugin status failed"
+}
+
 node_role() {
-  plugin status | tail -n +2 | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const n=JSON.parse(s).status.nodes.find(n=>n.name===process.argv[1]);process.stdout.write(n?n.role:"")})' "$1"
+  tail -n +2 "$plugin_status_file" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const n=JSON.parse(s).status.nodes.find(n=>n.name===process.argv[1]);process.stdout.write(n?n.role:"")})' "$1"
 }
 
 log "Failing over $replica_pod and checking the demoted primary serves keyed reads"
@@ -321,6 +325,7 @@ kubectl -n "$DB_NAMESPACE" run failover --rm -i --restart=Never --image=valkey/v
 # not checked here: the role change below is the proof the failover happened.
 # Rediscovery picks the new roles up on its next interval.
 for _ in $(seq 1 48); do
+  read_plugin_status
   [ "$(node_role "$replica_pod")" = "primary" ] && [ "$(node_role "$old_primary")" = "replica" ] && break
   sleep 5
 done
@@ -331,6 +336,7 @@ for _ in $(seq 1 24); do
 done
 wait_for_agents "$expected_nodes"
 for _ in $(seq 1 24); do
+  list_connections
   [ "$(monitor_role "$replica_pod")" = "primary" ] && [ "$(monitor_role "$old_primary")" = "replica" ] && break
   sleep 5
 done
