@@ -181,12 +181,15 @@ Clients that load skills from a plugin (Connect Apps and other skill-aware clien
 | `cancel_placement_action` | Cancel the slot migrations of a running placement action *(Pro)* |
 | `rollback_placement_action` | Move the slots of a finished placement action back to their source within 24 hours *(Pro)* |
 | `get_topology_disagreements` | Where the nodes of a cluster disagree about slot owners, config epochs, failure flags or membership, with the number of views on each side and one line per shard, plus the last check that set out to ask every node when one was run from the Cluster page *(Pro)* |
+| `get_topology_divergence` | The last round of cluster view sampling in detail: the sides of each disagreement and the nodes only part of the cluster knows about *(Pro)* |
+| `get_rebalance_runs` | Slot rebalances of the cluster that are running, ended in the last hour, or whose rollback is open or ended in the last hour, also after a restart: each run's `actionId` (for `cancel_placement_action` / `rollback_placement_action`), state including `rolling_back`, each move's state, the projected and measured load, the verdict and the rollback. Read-only *(Pro)* |
 | `get_client_activity` | Time-bucketed client activity from persisted snapshots |
 | `get_acl_audit` | ACL audit log entries |
 | `get_cluster_nodes` | Cluster node discovery — roles, state (`healthy`, `suspect` or `failed`), slot ranges, whether the monitor collects each node, plus availability zone and shard id on Valkey 9.1+ (older versions: the zone from the connection's zone map) |
 | `get_cluster_node_stats` | Per-node performance stats across the cluster |
 | `get_cluster_slowlog` | Aggregated slowlog across all cluster nodes |
 | `get_slot_stats` | Per-slot key counts and CPU usage (Valkey 8+) |
+| `get_slot_migrations` | Slot migrations in progress, asked of every primary, and whether every primary could be read |
 
 ### Analytics Tools
 
@@ -197,6 +200,41 @@ Clients that load skills from a plugin (Connect Apps and other skill-aware clien
 | `get_replication_divergence` | Per-replica offset gap series and divergence events for a primary *(Pro)* |
 | `get_largest_keys` | Largest keys by measured memory usage from key analytics snapshots *(Pro)* |
 | `get_incident_timeline` | Anomaly incidents as ordered timelines with matched sequence patterns and recovery status *(Pro)* |
+| `get_key_analytics_summary` | Keyspace totals, hot/cold/stale counts, per-pattern breakdown and databases with stored analytics *(Pro)* |
+| `get_key_patterns` | Per-pattern key count, memory, TTL coverage and hot/cold/stale counts; latest snapshot per db, `limit` (max 500) applies to the total *(Pro)* |
+| `get_key_pattern_trend` | Time series for one key pattern *(Pro)* |
+
+### Capacity & Scaling Tools
+
+| Tool | Description |
+|---|---|
+| `get_scaling_readiness` | Current 0-100 scaling readiness score with band, binding dimension and per-dimension breakdown |
+| `get_scaling_readiness_history` | Stored readiness scores over time, bucketed to `maxPoints` keeping the lowest score per bucket *(Pro)* |
+| `get_cache_size_estimate` | Cache Size Simulator: sampled dataset size, memory state and fitted growth; poll until `status` is `ready` *(Pro)* |
+
+### LLM KV Cache Tools
+
+For deployments running [LMCache](https://github.com/LMCache/LMCache) with a Valkey backend.
+
+| Tool | Description |
+|---|---|
+| `get_kv_cache_status` | LMCache detection, latest footprint and linked inference engines (credentials redacted) *(Pro)* |
+| `get_kv_cache_hit_rate` | Requested vs hit tokens and hit rate, bucketed per engine and per model, merged into at most `maxPoints` (default 150) buckets with the hit rate recomputed; filterable by engine or model *(Pro)* |
+| `get_kv_cache_footprint_history` | Stored KV-cache footprint snapshots over time *(Pro)* |
+
+### Security & Fleet Tools
+
+| Tool | Description |
+|---|---|
+| `get_cve_exposure` | CVEs matching the running version(s), per node, plus advisory dataset health |
+| `get_fleet_summary` | Health overview of every registered instance (not scoped to the selected instance) |
+
+### MONITOR Capture Tools
+
+| Tool | Description |
+|---|---|
+| `list_capture_sessions` | Recent MONITOR capture sessions with status, duration and size |
+| `get_capture_cross_reference` | Diff a capture against recent history: new command shapes (top 50), hot-key shifts, slowlog regressions, ACL activity |
 
 ### Vector Search Tools
 

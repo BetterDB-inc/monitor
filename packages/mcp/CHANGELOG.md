@@ -5,6 +5,68 @@ All notable changes to `@betterdb/mcp` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.0] - 2026-12-15
+
+Needs a BetterDB Monitor with the matching `/mcp` routes for the new tools;
+older monitors answer them with "unavailable", or say the monitor predates
+them instead of reporting a missing instance.
+
+### Added
+
+- **13 read-only tools** for monitor features that agents could not reach yet:
+  - Capacity & scaling: `get_scaling_readiness` (current 0-100 score, band,
+    binding dimension and breakdown), `get_scaling_readiness_history`
+    *(Pro)*, `get_cache_size_estimate`: Cache Size Simulator snapshot with
+    sampled dataset size (95% CI, per type) and fitted growth *(Pro)*.
+  - LLM KV cache (LMCache): `get_kv_cache_status`, `get_kv_cache_hit_rate`,
+    `get_kv_cache_footprint_history` *(Pro)*. Engine scrape URLs and errors
+    come with credentials and query values masked.
+  - Security & fleet: `get_cve_exposure` (per-node CVE matches plus advisory
+    dataset health) and `get_fleet_summary`.
+  - Key analytics: `get_key_analytics_summary` (multi-database aware),
+    `get_key_patterns`, `get_key_pattern_trend` *(Pro)*.
+  - MONITOR captures: `list_capture_sessions` and
+    `get_capture_cross_reference`, both scoped to the selected instance.
+- History tools take `maxPoints` (default 150, 2-1000) and return a
+  `sampling` block:
+  - `get_scaling_readiness_history` splits the range into at most `maxPoints`
+    buckets and keeps the lowest score of each, so dips are never dropped.
+  - `get_kv_cache_hit_rate` merges buckets: token counters are summed and the
+    hit rate is recomputed per merged bucket. With more engine/model series
+    than `maxPoints`, the busiest series are kept and the rest are counted in
+    `sampling.omittedSeries`.
+  - `get_kv_cache_footprint_history` and `get_key_pattern_trend` return an
+    evenly spaced subset of the stored points, first and last kept.
+- `get_key_patterns` ranks every pattern of the latest snapshot of each
+  database by key count before applying `limit` (max 500, to the total), and
+  returns `totalPatterns`.
+- `get_capture_cross_reference` returns the 50 most frequent new command
+  shapes with `newShapesOmitted`, and truncates EVAL script bodies.
+- `get_cache_size_estimate` only reads the current estimate; `refresh=true`
+  starts a sampling job through a separate POST route (10 calls/min).
+- `get_topology_divergence`: the last round of cluster view sampling in
+  detail, with the two sides of each disagreement and the nodes only part of
+  the cluster knows about. Node lists are capped at 25 and other lists at 50
+  entries, with the full counts. *(Pro)*
+- `get_slot_migrations`: the slot migrations in progress on a cluster, asked
+  of every primary. `complete` is false when some of them could not be read.
+- `get_rebalance_runs`: the slot rebalances of a cluster that are running or
+  ended in the last hour, or whose rollback is open or ended in the last hour,
+  also after a monitor restart, with the state of each move, the projected and
+  measured load, the verdict, the rollback and the `actionId` to pass to
+  `cancel_placement_action` or `rollback_placement_action`. The tool itself is
+  read-only: it reads nothing from the cluster, writes nothing and does not
+  share the email of the person who started a run. *(Pro)*
+
+### Changed
+
+- The 13 read-only tools above return compact JSON (no indentation).
+- A `404` without a message (the monitor's production catch-all) is reported
+  as "this monitor build does not include it", like Nest's `Cannot GET`.
+- `get_cache_size_estimate`, `get_cve_exposure`,
+  `get_capture_cross_reference` and the history tools are rate-limited; their
+  descriptions state the load each call puts on the instance.
+
 ## [1.8.0] - 2026-12-08
 
 Needs BetterDB Monitor 0.58.0 or later for the new tools; older monitors answer

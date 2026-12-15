@@ -48,6 +48,7 @@ export interface AgentIdentity {
   node: string;
   /** Readable node name (the pod name), used for the connection name. */
   nodeName?: string;
+  role?: 'primary' | 'replica';
 }
 
 // Agent → Cloud (on initial connection)

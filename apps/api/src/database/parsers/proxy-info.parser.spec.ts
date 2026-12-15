@@ -197,6 +197,25 @@ describe('foldProxyShards', () => {
     }
   });
 
+  it("takes the event loop's time per cycle and cycles per second from the busiest shard", () => {
+    const stats = foldProxyShards(
+      InfoParser.parse(
+        [
+          '# Stats',
+          'shard0:addr=127.0.0.1:7001,node_id=aaa,status=ok',
+          'shard0_instantaneous_eventloop_cycles_per_sec:17164',
+          'shard0_instantaneous_eventloop_duration_usec:26',
+          'shard1:addr=127.0.0.1:7002,node_id=bbb,status=ok',
+          'shard1_instantaneous_eventloop_cycles_per_sec:9251',
+          'shard1_instantaneous_eventloop_duration_usec:32',
+          '',
+        ].join('\r\n'),
+      ),
+    ).stats as Record<string, string>;
+    expect(stats.instantaneous_eventloop_cycles_per_sec).toBe('17164');
+    expect(stats.instantaneous_eventloop_duration_usec).toBe('26');
+  });
+
   it('counts functions and scripts once, and reports the slowest shard to load', () => {
     const folded = foldProxyShards(
       InfoParser.parse(

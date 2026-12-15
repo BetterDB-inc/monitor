@@ -1,5 +1,5 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { maskUrlCredentials, type KvCacheEngine, type KvCacheFootprintSnapshot, type KvCacheStatus } from '@betterdb/shared';
+import { maskTextUrlCredentials, maskUrlCredentials, type KvCacheEngine, type KvCacheFootprintSnapshot, type KvCacheStatus } from '@betterdb/shared';
 import type { StoragePort, StoredKvCacheEngine } from '@app/common/interfaces/storage-port.interface';
 import { KvCacheEngineRegistry } from './kv-cache-engine-registry';
 import { KvCacheFootprintService } from './kv-cache-footprint.service';
@@ -27,6 +27,7 @@ export function toPublicEngine(engine: StoredKvCacheEngine): KvCacheEngine {
   return {
     ...rest,
     scrapeUrl: rest.scrapeUrl === null ? null : maskQueryValues(maskUrlCredentials(rest.scrapeUrl)),
+    lastError: rest.lastError === null ? null : maskTextUrlCredentials(rest.lastError),
     hasScrapeAuth: scrapeAuthHeader !== null,
   };
 }

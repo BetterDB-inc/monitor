@@ -182,6 +182,8 @@ export abstract class MultiConnectionPoller implements OnModuleDestroy {
   // Connections whose poll is still running; a later tick skips them.
   private inFlight = new Set<string>();
   private slowLane = new Set<string>();
+  // The last failure logged per connection, so a failure repeated on every tick is logged once.
+  private lastFailure = new Map<string, string>();
   private polledConnections: ReadonlySet<string> = new Set();
 
   constructor(protected readonly connectionRegistry: ConnectionRegistry) {}
@@ -343,6 +345,7 @@ export abstract class MultiConnectionPoller implements OnModuleDestroy {
           this.onConnectionRemoved(knownId);
           this.lastPolledVersion.delete(knownId);
           this.slowLane.delete(knownId);
+          this.lastFailure.delete(knownId);
         }
       }
       this.knownConnections = currentConnectionIds;
@@ -392,9 +395,18 @@ export abstract class MultiConnectionPoller implements OnModuleDestroy {
               this.lastPolledVersion.set(conn.id, version);
             }
             covered.add(conn.id);
+            if (this.lastFailure.delete(conn.id)) {
+              this.logger.log(`Polls of ${describe} succeed again`);
+            }
           } catch (error) {
             timedOut = isTimeoutError(error);
-            this.logger.warn(`Poll failed for ${describe}: ${error instanceof Error ? error.message : error}`);
+            const message = error instanceof Error ? error.message : String(error);
+            if (this.lastFailure.get(conn.id) === message) {
+              this.logger.debug(`Poll failed for ${describe} again: ${message}`);
+            } else {
+              this.lastFailure.set(conn.id, message);
+              this.logger.warn(`Poll failed for ${describe}: ${message}`);
+            }
           } finally {
             this.inFlight.delete(conn.id);
             if (timedOut || outlivedTheWait || performance.now() - startedAt >= timeoutMs) {
@@ -407,6 +419,7 @@ export abstract class MultiConnectionPoller implements OnModuleDestroy {
               this.onConnectionRemoved(conn.id);
               this.lastPolledVersion.delete(conn.id);
               this.slowLane.delete(conn.id);
+              this.lastFailure.delete(conn.id);
             }
           }
         })();

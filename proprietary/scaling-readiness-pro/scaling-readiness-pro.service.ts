@@ -130,8 +130,25 @@ export class ScalingReadinessProService implements OnModuleInit, OnModuleDestroy
   }
 
   async getHistory(connectionId: string, from: number, to: number): Promise<ScalingReadinessHistory> {
+    const { history } = await this.getHistoryWithin(connectionId, from, to, HISTORY_MAX_POINTS);
+    return history;
+  }
+
+  /**
+   * History reduced to at most `maxPoints` in one pass: when the range holds
+   * more rows than that, it is split into `maxPoints` equal buckets and each
+   * keeps its lowest score, so dips survive. `rawPoints` is the number of
+   * stored rows read.
+   */
+  async getHistoryWithin(
+    connectionId: string,
+    from: number,
+    to: number,
+    maxPoints: number,
+  ): Promise<{ history: ScalingReadinessHistory; rawPoints: number }> {
+    maxPoints = Math.max(1, Math.min(maxPoints, HISTORY_MAX_POINTS));
     from = Math.max(from, to - HISTORY_MAX_RANGE_MS);
-    const bucketWidth = (to - from + 1) / HISTORY_MAX_POINTS;
+    const bucketWidth = (to - from + 1) / maxPoints;
     const lowest = new Map<number, StoredScalingReadinessScore>();
     let total = 0;
     let all: StoredScalingReadinessScore[] | null = [];
@@ -145,10 +162,10 @@ export class ScalingReadinessProService implements OnModuleInit, OnModuleDestroy
       });
       for (const row of rows) {
         total++;
-        if (all && total <= HISTORY_MAX_POINTS) all.push(row);
+        if (all && total <= maxPoints) all.push(row);
         else all = null;
         const bucket = Math.min(
-          HISTORY_MAX_POINTS - 1,
+          maxPoints - 1,
           Math.max(0, Math.floor((row.timestamp - from) / bucketWidth)),
         );
         const current = lowest.get(bucket);
@@ -158,13 +175,16 @@ export class ScalingReadinessProService implements OnModuleInit, OnModuleDestroy
     const selected =
       all ?? [...lowest.entries()].sort((a, b) => a[0] - b[0]).map(([, row]) => row);
     return {
-      points: selected.map((r) => ({
-        timestamp: r.timestamp,
-        score: r.score,
-        band: r.band,
-        bindingDimension: r.bindingDimension,
-        dimensions: r.dimensions,
-      })),
+      history: {
+        points: selected.map((r) => ({
+          timestamp: r.timestamp,
+          score: r.score,
+          band: r.band,
+          bindingDimension: r.bindingDimension,
+          dimensions: r.dimensions,
+        })),
+      },
+      rawPoints: total,
     };
   }
 

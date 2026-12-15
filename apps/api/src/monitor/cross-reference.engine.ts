@@ -23,7 +23,7 @@ const TOP_KEYS = 10;
 export interface CrossReferenceInput {
   sessionId: string;
   baseline: BaselineWindow;
-  /** Pre-read row; when given, the engine does not read it again. */
+  /** The session row, when the caller already read it (skips a second lookup). */
   session?: StoredCaptureSession;
 }
 

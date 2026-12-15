@@ -8,7 +8,7 @@ The plugin adds a **BetterDB** tab to every Valkey instance (`provider-valkey`).
 
 - OpenEverest 2.0.0-alpha.1 or later with `provider-valkey`.
 - A BetterDB Cloud workspace, or a self-hosted BetterDB Monitor **0.57.0 or later** (Docker, or the `betterdb-monitor` Helm chart) reachable from the cluster over `wss://`.
-- An agent token from BetterDB (Connections → Via Agent).
+- An agent token from BetterDB (Connections → Via Agent). On BetterDB 0.60.0 or later, the **OpenEverest** tab there issues the token and prints the `helm install` command for you.
 
 ## Permissions
 
@@ -40,5 +40,15 @@ helm upgrade betterdb-openeverest oci://ghcr.io/betterdb-inc/charts/betterdb-ope
 ```
 
 or point `betterdb.existingSecret` at a Secret with keys `url` and `token`.
+
+The **Open in BetterDB** button links to the BetterDB host taken from `betterdb.url`. If the agents reach BetterDB at an address a browser can't open, such as an in-cluster `ws://…svc` URL, set `betterdb.dashboardUrl` to BetterDB's web address (chart 0.2.0 or later):
+
+```bash
+helm upgrade betterdb-openeverest oci://ghcr.io/betterdb-inc/charts/betterdb-openeverest \
+  --namespace everest-system --reuse-values \
+  --set betterdb.dashboardUrl=https://monitor.example.com
+```
+
+With `betterdb.existingSecret`, add a `dashboardUrl` key to that Secret instead.
 
 Full guide, including self-hosted BetterDB and private CAs: [docs.betterdb.com/install/openeverest](https://docs.betterdb.com/install/openeverest).

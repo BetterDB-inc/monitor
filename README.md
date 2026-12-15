@@ -135,7 +135,7 @@ Changes to your database are off until you turn them on: slot moves need `BETTER
 
 ### Plugs into everything
 
-- **MCP server** - 70+ tools for Claude Code, Cursor, or any MCP client via [`@betterdb/mcp`](packages/mcp). Query your database and diagnostics in plain language, and review, approve, or roll back slot moves.
+- **MCP server** - 80+ tools for Claude Code, Cursor, or any MCP client via [`@betterdb/mcp`](packages/mcp). Query your database and diagnostics in plain language, and review, approve, or roll back slot moves.
 - **Prometheus endpoint** - 100+ `betterdb_*` metrics. See [docs/prometheus-metrics.md](docs/prometheus-metrics.md).
 - **OpenTelemetry** - ingest OTLP traces, and mirror metrics and events to any OTLP backend. See [docs/opentelemetry.md](docs/opentelemetry.md).
 - **REST API** - everything in the UI is an API call, documented via OpenAPI.

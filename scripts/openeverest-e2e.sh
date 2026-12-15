@@ -228,7 +228,9 @@ node -e '
   if (agents.length < expected) { console.error(`expected ${expected} agent connections, found ${agents.length}`); process.exit(1); }
   const writable = agents.filter((c) => c.readOnly !== true);
   if (writable.length) { console.error("writable agent connections: " + writable.map((c) => c.id).join(", ")); process.exit(1); }
-' "$connections_file" "$expected_nodes" || die "agent connections are missing or not all read-only"
+  const unidentified = agents.filter((c) => c.agentIdentity?.namespace !== process.argv[3] || c.agentIdentity?.instance !== process.argv[4]);
+  if (unidentified.length) { console.error(`agent connections without identity ${process.argv[3]}/${process.argv[4]}: ` + unidentified.map((c) => c.id).join(", ")); process.exit(1); }
+' "$connections_file" "$expected_nodes" "$DB_NAMESPACE" "$INSTANCE" || die "agent connections are missing, not all read-only or not all identified"
 grep -q '"host":"agent"' "$connections_file" || die "agent connections missing"
 
 log "Checking a mutation is refused and a read works on an agent connection"
@@ -292,8 +294,30 @@ check_keyed_reads() {
 }
 check_keyed_reads "$replica_pod"
 
+monitor_role() {
+  node -e '
+    const lines = require("fs").readFileSync(process.argv[1], "utf8").split("\n").filter(Boolean);
+    const c = lines.map((l) => JSON.parse(l)).find((c) => c.agentIdentity?.nodeName === process.argv[2]);
+    process.stdout.write(c?.agentIdentity?.role ?? "");
+  ' "$connections_file" "$1"
+}
+
+plugin_status_file="$(mktemp)"
+plugin_status_stderr="$(mktemp)"
+plugin_status_error=""
+read_plugin_status() {
+  if plugin status >"$plugin_status_file" 2>"$plugin_status_stderr"; then
+    plugin_status_error=""
+    return 0
+  fi
+  plugin_status_error="$(grep -m1 -E '^[A-Za-z]*Error' "$plugin_status_stderr" || tail -n1 "$plugin_status_stderr")"
+  plugin_status_error="${plugin_status_error:-plugin status exited non-zero}"
+  : >"$plugin_status_file"
+  return 1
+}
+
 node_role() {
-  plugin status | tail -n +2 | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const n=JSON.parse(s).status.nodes.find(n=>n.name===process.argv[1]);process.stdout.write(n?n.role:"")})' "$1"
+  tail -n +2 "$plugin_status_file" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const n=JSON.parse(s).status.nodes.find(n=>n.name===process.argv[1]);process.stdout.write(n?n.role:"")})' "$1"
 }
 
 log "Failing over $replica_pod and checking the demoted primary serves keyed reads"
@@ -310,15 +334,24 @@ kubectl -n "$DB_NAMESPACE" run failover --rm -i --restart=Never --image=valkey/v
 # not checked here: the role change below is the proof the failover happened.
 # Rediscovery picks the new roles up on its next interval.
 for _ in $(seq 1 48); do
-  [ "$(node_role "$replica_pod")" = "primary" ] && [ "$(node_role "$old_primary")" = "replica" ] && break
+  read_plugin_status && [ "$(node_role "$replica_pod")" = "primary" ] && [ "$(node_role "$old_primary")" = "replica" ] && break
   sleep 5
 done
+[ -z "$plugin_status_error" ] || die "reading the plugin status failed: $plugin_status_error"
 [ "$(node_role "$old_primary")" = "replica" ] || die "the plugin never saw $old_primary demoted (did CLUSTER FAILOVER on $replica_pod run?)"
 for _ in $(seq 1 24); do
   plugin status | tail -n +2 | grep -q '"state":"monitoring"' && break
   sleep 5
 done
 wait_for_agents "$expected_nodes"
+for _ in $(seq 1 24); do
+  list_connections
+  [ "$(monitor_role "$replica_pod")" = "primary" ] && [ "$(monitor_role "$old_primary")" = "replica" ] && break
+  sleep 5
+done
+[ "$(monitor_role "$old_primary")" = "replica" ] && [ "$(monitor_role "$replica_pod")" = "primary" ] \
+  || die "the Monitor still lists the pre-failover roles of $old_primary and $replica_pod"
+echo "the Monitor lists $replica_pod as primary and $old_primary as replica"
 check_keyed_reads "$old_primary"
 
 log "Checking the NetworkPolicy's from-selector matches a running everest-server pod"
