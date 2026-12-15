@@ -270,6 +270,39 @@ describe('Fleet OpenEverest instance groups', () => {
     expect(screen.getByRole('button', { name: 'Open solo in Dashboard' })).toBe(before);
   });
 
+  it('keeps a focused standalone row when a poll swaps it with its neighbour', () => {
+    const poll = (soloOps: number) => ({
+      data: {
+        overallStatus: 'healthy',
+        instances: [row('solo', 'solo', { opsPerSec: soloOps }), row('other', 'other', { opsPerSec: 50 })],
+        timestamp: soloOps,
+      },
+      error: null,
+      loading: false,
+      refresh: vi.fn(),
+    });
+    mockUsePolling.mockReturnValue(poll(100));
+    const view = render(
+      <MemoryRouter>
+        <Fleet />
+      </MemoryRouter>,
+    );
+    fireEvent.change(screen.getByLabelText('Sort by'), { target: { value: 'ops' } });
+    const before = screen.getByRole('button', { name: 'Open solo in Dashboard' });
+    before.focus();
+
+    mockUsePolling.mockReturnValue(poll(10));
+    view.rerender(
+      <MemoryRouter>
+        <Fleet />
+      </MemoryRouter>,
+    );
+
+    expect(nodeButtons(document.body)).toEqual([expect.stringContaining('other'), expect.stringContaining('solo')]);
+    expect(screen.getByRole('button', { name: 'Open solo in Dashboard' })).toBe(before);
+    expect(document.activeElement).toBe(before);
+  });
+
   it('renders connections without an identity as before', () => {
     renderFleet([row('direct', 'Direct', { clusterSeedName: 'prod' })]);
     expect(screen.queryAllByRole('rowgroup', { name: /\// })).toHaveLength(0);

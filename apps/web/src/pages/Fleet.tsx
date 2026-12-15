@@ -380,9 +380,13 @@ export function Fleet() {
               <TableHead>Uptime</TableHead>
             </TableRow>
           </TableHeader>
-          {sections.map((section) =>
+          {sections.flatMap((section) =>
             section.kind === 'rows' ? (
-              <TableBody key={`rows-${section.rows[0].connectionId}`}>{section.rows.map((row) => renderRow(row))}</TableBody>
+              section.rows.map((row) => (
+                <TableBody key={`row-${row.connectionId}`} className="border-t">
+                  {renderRow(row)}
+                </TableBody>
+              ))
             ) : (
               <TableBody key={section.key} aria-label={instanceGroupLabel(section.identity)} className="border-t">
                 <TableRow className="bg-muted/30 hover:bg-muted/30">
