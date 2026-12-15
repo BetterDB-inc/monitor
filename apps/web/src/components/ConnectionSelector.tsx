@@ -18,8 +18,9 @@ import type { AgentConnectionInfo, DiscoveredInstance } from '@betterdb/shared';
 import { useDiscoveredInstances } from '../hooks/useDiscoveredInstances';
 import { DiscoveredInstancesSection } from './connection-selector/DiscoveredInstancesSection';
 import { ConnectionSwitcher } from './connection-selector/ConnectionSwitcher';
-import { ConnectionTypeBadge } from './connection-selector/ConnectionTypeBadge';
+import { BADGE, ConnectionTypeBadge } from './connection-selector/ConnectionTypeBadge';
 import { OtlpPushTab } from './connection-selector/OtlpPushTab';
+import { OpenEverestConnect, openEverestAgentUrl } from './connection-selector/OpenEverestConnect';
 import {
   autoRegisterDefaultFor,
   deleteConfirmation,
@@ -27,6 +28,13 @@ import {
   showsAutoRegisterToggle,
 } from './connection-selector/autoRegisterCopy';
 import { isRetiredMember, isUnavailableMember, orderWithMembers, retiredLabel } from '../utils/connectionType';
+import {
+  groupByInstance,
+  instanceClusterLabel,
+  instanceGroupLabel,
+  instanceNodeName,
+  spansClusters,
+} from '../utils/agentInstanceGroups';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from './ui/dialog';
 
 interface SshFormData {
@@ -43,6 +51,20 @@ interface SshFormData {
   hostKeyFingerprint: string;
 }
 
+/** TLS material: custom CA for a private PKI and a client certificate for mutual TLS. */
+interface TlsFormData {
+  source: 'inline' | 'file';
+  ca: string;
+  caPath: string;
+  cert: string;
+  certPath: string;
+  key: string;
+  keyPath: string;
+  passphrase: string;
+}
+
+type AuthMode = 'password' | 'certificate';
+
 interface ConnectionFormData {
   name: string;
   host: string;
@@ -54,8 +76,43 @@ interface ConnectionFormData {
   nodePassword: string;
   dbIndex: number;
   tls: boolean;
+  tlsCfg: TlsFormData;
+  authMode: AuthMode;
   ssh: SshFormData;
   autoRegisterNodes: boolean | null;
+}
+
+const defaultTlsFormData: TlsFormData = {
+  source: 'inline',
+  ca: '',
+  caPath: '',
+  cert: '',
+  certPath: '',
+  key: '',
+  keyPath: '',
+  passphrase: '',
+};
+
+/**
+ * Build the TLS material payload (or undefined) from the form. Only the fields
+ * matching the chosen source are sent; nothing is sent when TLS is off or no
+ * material was entered.
+ */
+function buildTlsConfigPayload(tls: boolean, cfg: TlsFormData) {
+  if (!tls) return undefined;
+  const inline = cfg.source === 'inline';
+  const payload = {
+    source: cfg.source,
+    ca: inline ? cfg.ca.trim() || undefined : undefined,
+    cert: inline ? cfg.cert.trim() || undefined : undefined,
+    key: inline ? cfg.key.trim() || undefined : undefined,
+    caPath: !inline ? cfg.caPath.trim() || undefined : undefined,
+    certPath: !inline ? cfg.certPath.trim() || undefined : undefined,
+    keyPath: !inline ? cfg.keyPath.trim() || undefined : undefined,
+    passphrase: cfg.passphrase || undefined,
+  };
+  const hasMaterial = !!(payload.ca || payload.cert || payload.key || payload.caPath || payload.certPath || payload.keyPath);
+  return hasMaterial ? payload : undefined;
 }
 
 const defaultSshFormData: SshFormData = {
@@ -111,6 +168,8 @@ const defaultFormData: ConnectionFormData = {
   nodePassword: '',
   dbIndex: 0,
   tls: false,
+  tlsCfg: defaultTlsFormData,
+  authMode: 'password',
   ssh: defaultSshFormData,
   autoRegisterNodes: null,
 };
@@ -229,6 +288,19 @@ export function ConnectionSelector({ isCloudMode }: { isCloudMode?: boolean }) {
     setTestResult(null);
   };
 
+  const handleTlsChange = (field: keyof TlsFormData, value: string) => {
+    setFormData((prev) => ({ ...prev, tlsCfg: { ...prev.tlsCfg, [field]: value } }));
+    setTestResult(null);
+  };
+
+  // Certificate auth only works over TLS, so switching to it turns TLS on.
+  const handleAuthModeChange = (authMode: AuthMode) => {
+    setFormData((prev) => ({ ...prev, authMode, tls: authMode === 'certificate' ? true : prev.tls }));
+    setTestResult(null);
+  };
+
+  const usesCertificateAuth = formData.authMode === 'certificate';
+
   // In cloud mode a loopback host is normally unreachable — but with an SSH
   // tunnel the bastion resolves the host, so localhost/127.* is valid there.
   const cloudLoopbackBlocked =
@@ -251,7 +323,9 @@ export function ConnectionSelector({ isCloudMode }: { isCloudMode?: boolean }) {
       username: parsed.value.username || prev.username,
       password: parsed.value.password || prev.password,
       dbIndex: parsed.value.dbIndex,
-      tls: parsed.value.tls,
+      // Certificate auth only works over TLS (and the checkbox is locked), so a
+      // pasted redis:// URL must not switch it off in that mode.
+      tls: prev.authMode === 'certificate' ? true : parsed.value.tls,
     }));
     setTestResult(null);
   };
@@ -273,22 +347,29 @@ export function ConnectionSelector({ isCloudMode }: { isCloudMode?: boolean }) {
         message?: string;
         error?: string;
         capabilities?: { clusterEnabled?: boolean; isSentinel?: boolean };
+        authenticatedUser?: string;
       }>('/connections/test', {
         method: 'POST',
         body: JSON.stringify({
           name: formData.name || 'Test',
           host: formData.host,
           port: formData.port,
-          username: formData.username || undefined,
-          password: formData.password || undefined,
+          username: usesCertificateAuth ? undefined : formData.username || undefined,
+          password: usesCertificateAuth ? undefined : formData.password || undefined,
           dbIndex: formData.dbIndex,
           tls: formData.tls,
+          tlsConfig: buildTlsConfigPayload(formData.tls, formData.tlsCfg),
+          authMode: formData.authMode,
           sshTunnel: buildSshTunnelPayload(formData.ssh),
         }),
       });
       setTestResult({
         success: result.success,
-        message: result.success ? 'Connection successful!' : result.error || 'Connection failed',
+        message: result.success
+          ? result.authenticatedUser
+            ? `Connection successful! Authenticated as ACL user "${result.authenticatedUser}".`
+            : 'Connection successful!'
+          : result.error || 'Connection failed',
         clusterEnabled: result.capabilities?.clusterEnabled,
         isSentinel: result.capabilities?.isSentinel,
       });
@@ -327,16 +408,20 @@ export function ConnectionSelector({ isCloudMode }: { isCloudMode?: boolean }) {
           name: formData.name,
           host: formData.host,
           port: formData.port,
-          username: formData.username || undefined,
-          password: formData.password || undefined,
-          nodeUsername: testResult?.isSentinel
+          username: usesCertificateAuth ? undefined : formData.username || undefined,
+          password: usesCertificateAuth ? undefined : formData.password || undefined,
+          // Discovered data nodes inherit certificate auth, so node credentials
+          // would never be sent; do not store them in that mode.
+          nodeUsername: testResult?.isSentinel && !usesCertificateAuth
             ? formData.nodeNoUsername
               ? ''
               : formData.nodeUsername || undefined
             : undefined,
-          nodePassword: testResult?.isSentinel ? formData.nodePassword || undefined : undefined,
+          nodePassword: testResult?.isSentinel && !usesCertificateAuth ? formData.nodePassword || undefined : undefined,
           dbIndex: formData.dbIndex,
           tls: formData.tls,
+          tlsConfig: buildTlsConfigPayload(formData.tls, formData.tlsCfg),
+          authMode: formData.authMode,
           sshTunnel: buildSshTunnelPayload(formData.ssh),
           setAsDefault: connections.length === 0,
         }),
@@ -400,9 +485,92 @@ export function ConnectionSelector({ isCloudMode }: { isCloudMode?: boolean }) {
     try {
       await fetchApi(`/connections/${id}/default`, { method: 'POST' });
       await refreshConnections();
+      if (currentConnection?.id !== id) {
+        setConnection(id);
+      }
     } catch (err) {
       alert(err instanceof Error ? err.message : 'Failed to set default');
     }
+  };
+
+  const renderManageRow = (conn: Connection, depth: 0 | 1, nodeLabel?: string) => {
+    const retired = isRetiredMember(conn);
+    const unavailable = isUnavailableMember(conn);
+    return (
+      <div
+        key={conn.id}
+        data-testid={`manage-connection-${conn.id}`}
+        className={`flex items-center justify-between p-3 border rounded-md ${
+          depth === 1 ? 'ms-6' : ''
+        } ${unavailable ? 'opacity-60' : ''} ${
+          currentConnection?.id === conn.id ? 'border-primary bg-primary/5' : ''
+        }`}
+      >
+        <div className="flex items-center gap-3 min-w-0">
+          <span
+            className={`w-2 h-2 rounded-full flex-shrink-0 ${conn.isConnected ? 'bg-green-500' : 'bg-destructive'}`}
+          />
+          <div className="min-w-0">
+            <div className="font-medium truncate flex items-center" title={nodeLabel ? conn.name : undefined}>
+              {nodeLabel ?? conn.name}
+              <ConnectionTypeBadge connection={conn} />
+              {conn.agentIdentity?.role ? <span className={BADGE}>{conn.agentIdentity.role}</span> : null}
+            </div>
+            <div className="text-xs text-muted-foreground">
+              {conn.host}:{conn.port}
+            </div>
+            {retired && <div className="text-xs text-muted-foreground">{retiredLabel(conn)}</div>}
+            {showsAutoRegisterToggle(conn) && (
+              <label className="mt-1 flex items-center gap-2 text-xs text-muted-foreground">
+                <input
+                  type="checkbox"
+                  checked={
+                    conn.autoRegisterNodes ??
+                    autoRegisterDefaultFor(conn, {
+                      cluster: autoRegisterNodesDefault,
+                      sentinel: autoRegisterSentinelNodesDefault,
+                    })
+                  }
+                  onChange={(e) => handleToggleAutoRegister(conn, e.target.checked)}
+                />
+                {conn.capabilities?.isSentinel
+                  ? 'Auto-register monitored nodes'
+                  : 'Auto-register cluster nodes'}
+                {conn.autoRegisterNodes === undefined ? ' (default)' : ''}
+              </label>
+            )}
+          </div>
+        </div>
+        <div className="flex items-center gap-2 flex-shrink-0">
+          {!unavailable && currentConnection?.id !== conn.id && (
+            <button
+              onClick={() => {
+                setConnection(conn.id);
+                setShowManageDialog(false);
+              }}
+              className="text-xs px-2 py-1 border rounded hover:bg-muted"
+            >
+              Select
+            </button>
+          )}
+          {!retired && (
+            <button
+              onClick={() => handleSetDefault(conn.id)}
+              className="text-xs px-2 py-1 border rounded hover:bg-muted"
+              title="Set as default"
+            >
+              ★
+            </button>
+          )}
+          <button
+            onClick={() => handleDeleteConnection(conn.id)}
+            className="text-xs px-2 py-1 border border-destructive/50 text-destructive rounded hover:bg-destructive/10"
+          >
+            Delete
+          </button>
+        </div>
+      </div>
+    );
   };
 
   if (loading) {
@@ -694,27 +862,59 @@ export function ConnectionSelector({ isCloudMode }: { isCloudMode?: boolean }) {
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-sm font-medium mb-1">Username</label>
-                    <input
-                      type="text"
-                      value={formData.username}
-                      onChange={(e) => handleInputChange('username', e.target.value)}
-                      placeholder="default"
-                      className="w-full px-3 py-2 border rounded-md bg-background focus:outline-none focus:ring-2 focus:ring-primary"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-sm font-medium mb-1">Password</label>
-                    <input
-                      type="password"
-                      value={formData.password}
-                      onChange={(e) => handleInputChange('password', e.target.value)}
-                      className="w-full px-3 py-2 border rounded-md bg-background focus:outline-none focus:ring-2 focus:ring-primary"
-                    />
+                <div>
+                  <label className="block text-sm font-medium mb-1">Authentication</label>
+                  <div className="flex gap-4 text-sm">
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="radio"
+                        name="db-auth-mode"
+                        checked={formData.authMode === 'password'}
+                        onChange={() => handleAuthModeChange('password')}
+                      />
+                      <span>Username / password</span>
+                    </label>
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="radio"
+                        name="db-auth-mode"
+                        checked={usesCertificateAuth}
+                        onChange={() => handleAuthModeChange('certificate')}
+                      />
+                      <span>Client certificate (mTLS)</span>
+                    </label>
                   </div>
                 </div>
+
+                {usesCertificateAuth ? (
+                  <p className="text-xs text-muted-foreground">
+                    No AUTH is sent. The server maps the client certificate below to an ACL user
+                    (Valkey <code>tls-auth-clients-user</code>). Test the connection to see which
+                    user it resolved to.
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-sm font-medium mb-1">Username</label>
+                      <input
+                        type="text"
+                        value={formData.username}
+                        onChange={(e) => handleInputChange('username', e.target.value)}
+                        placeholder="default"
+                        className="w-full px-3 py-2 border rounded-md bg-background focus:outline-none focus:ring-2 focus:ring-primary"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-sm font-medium mb-1">Password</label>
+                      <input
+                        type="password"
+                        value={formData.password}
+                        onChange={(e) => handleInputChange('password', e.target.value)}
+                        className="w-full px-3 py-2 border rounded-md bg-background focus:outline-none focus:ring-2 focus:ring-primary"
+                      />
+                    </div>
+                  </div>
+                )}
 
                 <div className="grid grid-cols-2 gap-3">
                   <div>
@@ -733,6 +933,7 @@ export function ConnectionSelector({ isCloudMode }: { isCloudMode?: boolean }) {
                       <input
                         type="checkbox"
                         checked={formData.tls}
+                        disabled={usesCertificateAuth}
                         onChange={(e) => handleInputChange('tls', e.target.checked)}
                         className="rounded"
                       />
@@ -740,6 +941,131 @@ export function ConnectionSelector({ isCloudMode }: { isCloudMode?: boolean }) {
                     </label>
                   </div>
                 </div>
+
+                {formData.tls && (
+                  <div className="border rounded-md px-3 py-3 space-y-3">
+                    <div>
+                      <span className="text-sm font-medium">TLS certificates</span>
+                      <p className="text-xs text-muted-foreground mt-1">
+                        Optional. Add a CA bundle when the server certificate is issued by a
+                        private CA, and a client certificate + key when the server requires
+                        mutual TLS. Leave empty for plain TLS against a public CA.
+                      </p>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium mb-1">Material source</label>
+                      <div className="flex gap-4 text-sm">
+                        <label className="flex items-center gap-2 cursor-pointer">
+                          <input
+                            type="radio"
+                            name="tls-source"
+                            checked={formData.tlsCfg.source === 'inline'}
+                            onChange={() => handleTlsChange('source', 'inline')}
+                          />
+                          <span>Paste PEM</span>
+                        </label>
+                        <label className="flex items-center gap-2 cursor-pointer">
+                          <input
+                            type="radio"
+                            name="tls-source"
+                            checked={formData.tlsCfg.source === 'file'}
+                            onChange={() => handleTlsChange('source', 'file')}
+                          />
+                          <span>Server file paths</span>
+                        </label>
+                      </div>
+                    </div>
+
+                    {formData.tlsCfg.source === 'inline' ? (
+                      <>
+                        <div>
+                          <label className="block text-xs font-medium mb-1">CA bundle (PEM, optional)</label>
+                          <textarea
+                            value={formData.tlsCfg.ca}
+                            onChange={(e) => handleTlsChange('ca', e.target.value)}
+                            rows={3}
+                            placeholder="-----BEGIN CERTIFICATE-----"
+                            className="w-full px-3 py-2 border rounded-md bg-background font-mono text-xs focus:outline-none focus:ring-2 focus:ring-primary"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-medium mb-1">
+                            Client certificate (PEM{usesCertificateAuth ? ', required' : ', optional'})
+                          </label>
+                          <textarea
+                            value={formData.tlsCfg.cert}
+                            onChange={(e) => handleTlsChange('cert', e.target.value)}
+                            rows={3}
+                            placeholder="-----BEGIN CERTIFICATE-----"
+                            className="w-full px-3 py-2 border rounded-md bg-background font-mono text-xs focus:outline-none focus:ring-2 focus:ring-primary"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-medium mb-1">
+                            Client private key (PEM{usesCertificateAuth ? ', required' : ', optional'})
+                          </label>
+                          <textarea
+                            value={formData.tlsCfg.key}
+                            onChange={(e) => handleTlsChange('key', e.target.value)}
+                            rows={3}
+                            placeholder="-----BEGIN PRIVATE KEY-----"
+                            className="w-full px-3 py-2 border rounded-md bg-background font-mono text-xs focus:outline-none focus:ring-2 focus:ring-primary"
+                          />
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div>
+                          <label className="block text-xs font-medium mb-1">CA bundle path (optional)</label>
+                          <input
+                            type="text"
+                            value={formData.tlsCfg.caPath}
+                            onChange={(e) => handleTlsChange('caPath', e.target.value)}
+                            placeholder="ca.pem"
+                            className="w-full px-3 py-2 border rounded-md bg-background focus:outline-none focus:ring-2 focus:ring-primary"
+                          />
+                        </div>
+                        <div className="grid grid-cols-2 gap-3">
+                          <div>
+                            <label className="block text-xs font-medium mb-1">Client certificate path</label>
+                            <input
+                              type="text"
+                              value={formData.tlsCfg.certPath}
+                              onChange={(e) => handleTlsChange('certPath', e.target.value)}
+                              placeholder="client.crt"
+                              className="w-full px-3 py-2 border rounded-md bg-background focus:outline-none focus:ring-2 focus:ring-primary"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-medium mb-1">Client key path</label>
+                            <input
+                              type="text"
+                              value={formData.tlsCfg.keyPath}
+                              onChange={(e) => handleTlsChange('keyPath', e.target.value)}
+                              placeholder="client.key"
+                              className="w-full px-3 py-2 border rounded-md bg-background focus:outline-none focus:ring-2 focus:ring-primary"
+                            />
+                          </div>
+                        </div>
+                        <p className="text-xs text-muted-foreground">
+                          Resolved inside the server's <code>BETTERDB_TLS_CERT_DIR</code> directory.
+                        </p>
+                      </>
+                    )}
+
+                    <div>
+                      <label className="block text-xs font-medium mb-1">Key passphrase (optional)</label>
+                      <input
+                        type="password"
+                        value={formData.tlsCfg.passphrase}
+                        onChange={(e) => handleTlsChange('passphrase', e.target.value)}
+                        autoComplete="new-password"
+                        className="w-full px-3 py-2 border rounded-md bg-background focus:outline-none focus:ring-2 focus:ring-primary"
+                      />
+                    </div>
+                  </div>
+                )}
 
                 <div className="border rounded-md">
                   <label className="flex items-center gap-2 cursor-pointer px-3 py-2">
@@ -928,7 +1254,7 @@ export function ConnectionSelector({ isCloudMode }: { isCloudMode?: boolean }) {
                   </div>
                 )}
 
-                {testResult?.success && testResult.isSentinel && (
+                {testResult?.success && testResult.isSentinel && !usesCertificateAuth && (
                   <details className="border rounded-md">
                     <summary className="cursor-pointer px-3 py-2 text-sm font-medium">
                       Data node credentials
@@ -1016,6 +1342,7 @@ export function ConnectionSelector({ isCloudMode }: { isCloudMode?: boolean }) {
             </>
           ) : (
             <AgentTab
+              isCloud={isCloudMode === true}
               onClose={() => {
                 setShowAddDialog(false);
                 setFormData(emptyFormData);
@@ -1036,83 +1363,32 @@ export function ConnectionSelector({ isCloudMode }: { isCloudMode?: boolean }) {
           </DialogHeader>
 
           <div className="space-y-2 max-h-96 overflow-y-auto">
-            {orderWithMembers(connections).map(({ connection: conn, depth }) => {
-              const retired = isRetiredMember(conn);
-              const unavailable = isUnavailableMember(conn);
-              return (
+            {groupByInstance(
+              orderWithMembers(connections).map((entry) => ({ ...entry, agentIdentity: entry.connection.agentIdentity })),
+            ).map((entry) =>
+              entry.kind === 'single' ? (
+                renderManageRow(entry.item.connection, entry.item.depth)
+              ) : (
                 <div
-                  key={conn.id}
-                  className={`flex items-center justify-between p-3 border rounded-md ${
-                    depth === 1 ? 'ms-6' : ''
-                  } ${unavailable ? 'opacity-60' : ''} ${
-                    currentConnection?.id === conn.id ? 'border-primary bg-primary/5' : ''
-                  }`}
+                  key={entry.key}
+                  role="group"
+                  aria-label={instanceGroupLabel(entry.identity)}
+                  className="space-y-2"
                 >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <span
-                      className={`w-2 h-2 rounded-full flex-shrink-0 ${conn.isConnected ? 'bg-green-500' : 'bg-destructive'}`}
-                    />
-                    <div className="min-w-0">
-                      <div className="font-medium truncate flex items-center">
-                        {conn.name}
-                        <ConnectionTypeBadge connection={conn} />
-                      </div>
-                      <div className="text-xs text-muted-foreground">
-                        {conn.host}:{conn.port}
-                      </div>
-                      {retired && <div className="text-xs text-muted-foreground">{retiredLabel(conn)}</div>}
-                      {showsAutoRegisterToggle(conn) && (
-                        <label className="mt-1 flex items-center gap-2 text-xs text-muted-foreground">
-                          <input
-                            type="checkbox"
-                            checked={
-                              conn.autoRegisterNodes ??
-                              autoRegisterDefaultFor(conn, {
-                                cluster: autoRegisterNodesDefault,
-                                sentinel: autoRegisterSentinelNodesDefault,
-                              })
-                            }
-                            onChange={(e) => handleToggleAutoRegister(conn, e.target.checked)}
-                          />
-                          {conn.capabilities?.isSentinel
-                            ? 'Auto-register monitored nodes'
-                            : 'Auto-register cluster nodes'}
-                          {conn.autoRegisterNodes === undefined ? ' (default)' : ''}
-                        </label>
-                      )}
-                    </div>
+                  <div className="px-1 pt-1 text-sm font-medium">
+                    {instanceGroupLabel(entry.identity)}
+                    {spansClusters(connections) ? (
+                      <span className="ms-1 text-xs font-normal text-muted-foreground">
+                        {instanceClusterLabel(entry.identity, connections)}
+                      </span>
+                    ) : null}
                   </div>
-                  <div className="flex items-center gap-2 flex-shrink-0">
-                    {!unavailable && currentConnection?.id !== conn.id && (
-                      <button
-                        onClick={() => {
-                          setConnection(conn.id);
-                          setShowManageDialog(false);
-                        }}
-                        className="text-xs px-2 py-1 border rounded hover:bg-muted"
-                      >
-                        Select
-                      </button>
-                    )}
-                    {!retired && (
-                      <button
-                        onClick={() => handleSetDefault(conn.id)}
-                        className="text-xs px-2 py-1 border rounded hover:bg-muted"
-                        title="Set as default"
-                      >
-                        ★
-                      </button>
-                    )}
-                    <button
-                      onClick={() => handleDeleteConnection(conn.id)}
-                      className="text-xs px-2 py-1 border border-destructive/50 text-destructive rounded hover:bg-destructive/10"
-                    >
-                      Delete
-                    </button>
-                  </div>
+                  {entry.members.map((member) =>
+                    renderManageRow(member.connection, 1, instanceNodeName(member.agentIdentity!)),
+                  )}
                 </div>
-              );
-            })}
+              ),
+            )}
           </div>
 
           <div className="flex items-center justify-between pt-3 border-t bg-muted/30 -mx-4 -mb-4 px-4 py-3 rounded-b-xl">
@@ -1141,16 +1417,20 @@ export function ConnectionSelector({ isCloudMode }: { isCloudMode?: boolean }) {
 // --- Agent Tab ---
 
 function AgentTab({
+  isCloud,
   onClose,
   onAgentConnected,
 }: {
+  isCloud: boolean;
   onClose: () => void;
   onAgentConnected: () => Promise<void>;
 }) {
+  const [view, setView] = useState<'docker' | 'openeverest'>('docker');
   const [tokens, setTokens] = useState<TokenListItem[]>([]);
   const [agents, setAgents] = useState<AgentConnectionInfo[]>([]);
   const [tokenName, setTokenName] = useState('');
   const [generatedToken, setGeneratedToken] = useState<GeneratedToken | null>(null);
+  const [openEverestUrl, setOpenEverestUrl] = useState<string | null>(null);
   const [generating, setGenerating] = useState(false);
   const [loadingTokens, setLoadingTokens] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -1224,6 +1504,11 @@ function AgentTab({
     }
   };
 
+  const finishTokenSetup = () => {
+    setGeneratedToken(null);
+    setOpenEverestUrl(null);
+  };
+
   const copyToClipboard = (text: string) => {
     navigator.clipboard.writeText(text);
     setCopied(true);
@@ -1242,23 +1527,61 @@ function AgentTab({
   const wsScheme = pageIsHttps || !hostIsLoopback ? 'wss' : 'ws';
   const insecureAgentHost = !pageIsHttps && !hostIsLoopback;
 
+  const insecureWarning = insecureAgentHost && (
+    <p className="text-xs border rounded-md border-amber-300 bg-amber-50 text-amber-800 p-2 mb-2">
+      This instance is served over HTTP on a network-facing host. The agent sends its
+      token over the connection, so the commands below use <span className="font-mono">wss://</span> and
+      require HTTPS (terminate TLS at a reverse proxy) before the agent can connect — a
+      plain <span className="font-mono">ws://</span> URL would transmit the token in cleartext.
+    </p>
+  );
+
+  const viewButton = (value: 'docker' | 'openeverest', label: string) => (
+    <button
+      onClick={() => setView(value)}
+      aria-pressed={view === value}
+      className={`flex-1 px-3 py-1.5 text-xs font-medium rounded transition-colors ${
+        view === value
+          ? 'bg-background text-foreground shadow-sm'
+          : 'text-muted-foreground hover:text-foreground'
+      }`}
+    >
+      {label}
+    </button>
+  );
+
   return (
     <div className="space-y-4 max-h-[70vh] overflow-y-auto">
-      <p className="text-sm text-muted-foreground">
-        Deploy an agent inside your VPC to monitor Valkey/Redis instances that aren't directly
-        accessible. The agent connects outbound to BetterDB Cloud via WebSocket.
-      </p>
+      <div className="flex gap-1 p-1 rounded-md bg-muted">
+        {viewButton('docker', 'Docker / CLI')}
+        {viewButton('openeverest', 'OpenEverest')}
+      </div>
 
-      <p className="text-xs text-muted-foreground border rounded-md bg-muted p-2">
-        <span className="font-medium text-foreground">Which token?</span> This{' '}
-        <span className="font-medium text-foreground">Agent token</span> goes on the agent's run
-        command below (the <span className="font-mono">-e BETTERDB_TOKEN=…</span> /{' '}
-        <span className="font-mono">--token</span> argument). Claude Code needs a separate{' '}
-        <span className="font-medium text-foreground">MCP token</span> (Settings → MCP Tokens),
-        pasted into the <span className="font-mono">env</span> block of its MCP config. Both use the
-        variable name <span className="font-mono">BETTERDB_TOKEN</span>, but the values are{' '}
-        <span className="font-medium text-foreground">not interchangeable</span>.
-      </p>
+      {view === 'docker' ? (
+        <>
+          <p className="text-sm text-muted-foreground">
+            Deploy an agent inside your VPC to monitor Valkey/Redis instances that aren't directly
+            accessible. The agent connects outbound to BetterDB Cloud via WebSocket.
+          </p>
+
+          <p className="text-xs text-muted-foreground border rounded-md bg-muted p-2">
+            <span className="font-medium text-foreground">Which token?</span> This{' '}
+            <span className="font-medium text-foreground">Agent token</span> goes on the agent's run
+            command below (the <span className="font-mono">-e BETTERDB_TOKEN=…</span> /{' '}
+            <span className="font-mono">--token</span> argument). Claude Code needs a separate{' '}
+            <span className="font-medium text-foreground">MCP token</span> (Settings → MCP Tokens),
+            pasted into the <span className="font-mono">env</span> block of its MCP config. Both use the
+            variable name <span className="font-mono">BETTERDB_TOKEN</span>, but the values are{' '}
+            <span className="font-medium text-foreground">not interchangeable</span>.
+          </p>
+        </>
+      ) : (
+        <p className="text-sm text-muted-foreground">
+          Connect the BetterDB plugin for OpenEverest. Issue a token here and run the Helm command
+          it prints; every node of a Valkey instance you enable in OpenEverest then appears as its
+          own connection.
+        </p>
+      )}
 
       {/* Connected Agents */}
       {agents.length > 0 && (
@@ -1317,11 +1640,33 @@ function AgentTab({
               {generating ? 'Generating...' : 'Generate'}
             </button>
           </div>
+          {view === 'openeverest' && (
+            <p className="text-xs text-muted-foreground mt-1">
+              The plugin derives each node's connection from this name. A new token under the same
+              name keeps the nodes' history; a different name creates a new set of connections.
+            </p>
+          )}
         </div>
       )}
 
+      {generatedToken && view === 'openeverest' && (
+        <OpenEverestConnect
+          token={generatedToken}
+          agents={agents}
+          url={
+            openEverestUrl ??
+            openEverestAgentUrl({ isCloud, wsScheme, host: cloudHost, hostIsLoopback })
+          }
+          onUrlChange={setOpenEverestUrl}
+          isCloud={isCloud}
+          hostIsLoopback={hostIsLoopback}
+          warning={insecureWarning}
+          onDone={finishTokenSetup}
+        />
+      )}
+
       {/* Show Generated Token */}
-      {generatedToken && (
+      {generatedToken && view === 'docker' && (
         <div className="border rounded-md p-3 bg-amber-500/5 border-amber-500/30">
           <div className="flex items-center justify-between mb-2">
             <h3 className="text-sm font-medium text-amber-600">
@@ -1340,14 +1685,7 @@ function AgentTab({
             </button>
           </div>
 
-          {insecureAgentHost && (
-            <p className="text-xs border rounded-md border-amber-300 bg-amber-50 text-amber-800 p-2 mb-2">
-              This instance is served over HTTP on a network-facing host. The agent sends its
-              token over the connection, so the commands below use <span className="font-mono">wss://</span> and
-              require HTTPS (terminate TLS at a reverse proxy) before the agent can connect — a
-              plain <span className="font-mono">ws://</span> URL would transmit the token in cleartext.
-            </p>
-          )}
+          {insecureWarning}
 
           <h4 className="text-xs font-medium mb-1">Run the agent with Docker:</h4>
           <pre className="text-xs bg-background p-2 rounded border overflow-x-auto">
@@ -1370,7 +1708,7 @@ function AgentTab({
           </pre>
 
           <button
-            onClick={() => setGeneratedToken(null)}
+            onClick={finishTokenSetup}
             className="mt-3 text-xs text-primary hover:underline"
           >
             I've saved the token

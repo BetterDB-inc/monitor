@@ -1,7 +1,19 @@
-import { HttpException, HttpStatus, Logger } from '@nestjs/common';
+import { BadRequestException, HttpException, HttpStatus, Logger } from '@nestjs/common';
 import { CapabilityUnavailableError } from '../common/errors/capability-unavailable.error';
 import { ExternalConnectionUnsupportedError } from '../external-metrics/external-connection-unsupported.error';
-import { mapMcpError } from './mcp-helpers';
+import {
+  DAY_MS,
+  DEFAULT_MAX_POINTS,
+  HOUR_MS,
+  MAX_DB_INDEX,
+  downsampleEvenly,
+  mapMcpError,
+  parseMaxPoints,
+  parseOptionalDbIndex,
+  optionalPattern,
+  optionalString,
+  resolveTimeRange,
+} from './mcp-helpers';
 
 describe('mapMcpError', () => {
   let logger: jest.Mocked<Logger>;
@@ -44,5 +56,125 @@ describe('mapMcpError', () => {
     expect(result.getStatus()).toBe(HttpStatus.INTERNAL_SERVER_ERROR);
     expect(result.message).toBe('fallback');
     expect(logger.error).toHaveBeenCalledWith('log message', error.stack);
+  });
+});
+
+describe('resolveTimeRange', () => {
+  const NOW = 1_700_000_000_000;
+
+  it('defaults to [now - lookback, now] when both bounds are missing', () => {
+    expect(resolveTimeRange(undefined, undefined, DAY_MS, 7 * DAY_MS, NOW)).toEqual({ from: NOW - DAY_MS, to: NOW });
+  });
+
+  it('treats blank strings as missing', () => {
+    expect(resolveTimeRange(' ', '', DAY_MS, 7 * DAY_MS, NOW)).toEqual({ from: NOW - DAY_MS, to: NOW });
+  });
+
+  it('anchors the default lookback on an explicit endTime', () => {
+    expect(resolveTimeRange(undefined, String(NOW - HOUR_MS), HOUR_MS, DAY_MS, NOW)).toEqual({ from: NOW - 2 * HOUR_MS, to: NOW - HOUR_MS });
+  });
+
+  it('never defaults below zero', () => {
+    expect(resolveTimeRange(undefined, '1000', DAY_MS, 7 * DAY_MS, NOW)).toEqual({ from: 0, to: 1000 });
+  });
+
+  it('passes explicit bounds through unchanged', () => {
+    expect(resolveTimeRange('1000', '2000', DAY_MS, DAY_MS, NOW)).toEqual({ from: 1000, to: 2000 });
+  });
+
+  it.each([
+    ['abc', '2000'],
+    ['1000.5', '2000'],
+    ['1000', 'Infinity'],
+  ])('rejects non-integer bounds (%s, %s)', (start, end) => {
+    expect(() => resolveTimeRange(start, end, DAY_MS, DAY_MS, NOW)).toThrow(BadRequestException);
+  });
+
+  it('rejects negative bounds', () => {
+    expect(() => resolveTimeRange('-1', '2000', DAY_MS, DAY_MS, NOW)).toThrow(BadRequestException);
+  });
+
+  it('rejects an inverted range', () => {
+    expect(() => resolveTimeRange('3000', '2000', DAY_MS, DAY_MS, NOW)).toThrow('startTime must be less than or equal to endTime');
+  });
+
+  it('rejects a range wider than maxSpanMs', () => {
+    expect(() => resolveTimeRange('0', String(2 * DAY_MS), DAY_MS, DAY_MS, NOW)).toThrow('time range must not exceed 24 hours');
+  });
+
+  it('accepts a range exactly maxSpanMs wide', () => {
+    expect(resolveTimeRange('0', String(DAY_MS), DAY_MS, DAY_MS, NOW)).toEqual({ from: 0, to: DAY_MS });
+  });
+});
+
+describe('parseOptionalDbIndex', () => {
+  it('returns undefined for missing or blank input', () => {
+    expect(parseOptionalDbIndex(undefined)).toBeUndefined();
+    expect(parseOptionalDbIndex('')).toBeUndefined();
+  });
+
+  it('parses valid indexes', () => {
+    expect(parseOptionalDbIndex('0')).toBe(0);
+    expect(parseOptionalDbIndex('15')).toBe(15);
+  });
+
+  it.each(['-1', '1.5', 'abc', String(MAX_DB_INDEX + 1)])('rejects %s', (value) => {
+    expect(() => parseOptionalDbIndex(value)).toThrow(BadRequestException);
+  });
+});
+
+describe('optionalString / optionalPattern', () => {
+  it('treats missing or empty as undefined', () => {
+    expect(optionalString('model', undefined, 10)).toBeUndefined();
+    expect(optionalString('model', '', 10)).toBeUndefined();
+  });
+
+  it('passes values within the limit and rejects longer ones with 400', () => {
+    expect(optionalString('model', 'llama', 10)).toBe('llama');
+    expect(() => optionalString('model', 'x'.repeat(11), 10)).toThrow('model must be at most 10 characters');
+  });
+
+  it('caps patterns at 512 characters', () => {
+    expect(optionalPattern('user:*')).toBe('user:*');
+    expect(() => optionalPattern('x'.repeat(513))).toThrow(BadRequestException);
+  });
+});
+
+describe('parseMaxPoints', () => {
+  it('defaults to 150 when blank or missing', () => {
+    expect(parseMaxPoints(undefined)).toBe(DEFAULT_MAX_POINTS);
+    expect(parseMaxPoints('')).toBe(150);
+    expect(parseMaxPoints('  ')).toBe(150);
+  });
+
+  it('accepts the bounds', () => {
+    expect(parseMaxPoints('2')).toBe(2);
+    expect(parseMaxPoints('1000')).toBe(1000);
+  });
+
+  it.each(['1', '1001', '1.5', 'abc', '-5', '0'])('rejects %s with 400', (value) => {
+    expect(() => parseMaxPoints(value)).toThrow(BadRequestException);
+  });
+});
+
+describe('downsampleEvenly', () => {
+  it('returns a copy unchanged when within the budget', () => {
+    const input = [1, 2, 3];
+    const out = downsampleEvenly(input, 5);
+    expect(out).toEqual([1, 2, 3]);
+    expect(out).not.toBe(input);
+  });
+
+  it('thins 1,440 points to 150, keeping first, last and only original elements', () => {
+    const input = Array.from({ length: 1440 }, (_, i) => ({ t: i }));
+    const out = downsampleEvenly(input, 150);
+    expect(out).toHaveLength(150);
+    expect(out[0]).toBe(input[0]);
+    expect(out[149]).toBe(input[1439]);
+    for (const point of out) {
+      expect(input).toContain(point);
+    }
+    const times = out.map((point) => point.t);
+    expect([...times].sort((a, b) => a - b)).toEqual(times);
   });
 });

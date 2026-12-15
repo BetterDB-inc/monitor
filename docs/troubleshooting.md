@@ -20,7 +20,7 @@ Common issues and solutions for BetterDB Monitor.
 3. If using Docker, ensure network connectivity:
    - Use `--network host` for localhost connections
    - Or use the container's IP/hostname on the Docker network
-4. Verify credentials if ACL is enabled
+4. Verify credentials if ACL is enabled. See [Minimum ACL](minimum-acl) for the permissions BetterDB needs.
 
 ### "NOAUTH Authentication required"
 
@@ -142,7 +142,7 @@ The suggested value is twice the largest burst seen in the window, rounded up to
 
 When `*-max-len` is above 1024 and a burst exceeds the per-poll read limit, BetterDB reads the setting (cached for five minutes) and splits the hole into the part the server had already evicted and the part it still held but BetterDB did not read in that poll, so each gets the right remedy.
 
-A server restart is detected through the `run_id` in `INFO server`: the capture baseline is reset and the restart is not reported as a gap, even when the restarted server has already logged past the last stored id.
+Entries are tracked per server process, identified by the `run_id` in `INFO server`. After a restart or a failover to another node, BetterDB starts from that process's own last stored id, so neither is reported as a gap, even when the new process has already logged past the old last id. `SLOWLOG RESET` / `COMMANDLOG RESET` keep the id counter but empty the log; when the log then holds fewer entries than its `*-max-len`, the skipped ids were cleared on purpose and are not reported as a gap.
 
 **API:**
 
@@ -156,7 +156,7 @@ curl -b cookies.txt -H "x-connection-id: <id>" "http://localhost:3001/api/log-ca
 
 Gap records follow the same retention as the slow log itself.
 
-**Known limitation:** if the server restarts while BetterDB is down and logs more entries than BetterDB had already stored, the new ids overlap the old range and BetterDB cannot tell the restart apart from a gap. The gap is then reported as *while BetterDB was not polling*.
+**Known limitation:** when `INFO` is refused (ACL or a renamed command), the process cannot be identified, so a restart whose new ids overlap the stored range can be reported as *while BetterDB was not polling*. A reset is only told apart from an eviction when `CONFIG GET` can read the `*-max-len`; otherwise it is reported as an eviction.
 
 ## Getting Help
 

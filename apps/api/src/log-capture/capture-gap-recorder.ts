@@ -7,6 +7,7 @@ import {
   detectCaptureGap,
   LOG_CAPTURE_AUX_TIMEOUT_MS,
   LOG_CATCH_UP_MAX_FETCH,
+  logWasCleared,
   type DetectedCaptureGap,
 } from './capture-gap';
 
@@ -55,15 +56,29 @@ export async function recordCaptureGap(
       serverMaxLen,
     });
 
+  const maxLen = async (): Promise<number | null> => {
+    try {
+      return await input.readServerMaxLen();
+    } catch {
+      return null;
+    }
+  };
+
   let detected = detect(null);
   if (detected.length === 1 && detected[0].cause === 'fetch_limit') {
-    let serverMaxLen: number | null;
-    try {
-      serverMaxLen = await input.readServerMaxLen();
-    } catch {
-      serverMaxLen = null;
-    }
+    const serverMaxLen = await maxLen();
     if (serverMaxLen !== null) detected = detect(serverMaxLen);
+  } else if (
+    detected.length === 1 &&
+    detected[0].cause === 'server_evicted' &&
+    input.received < input.requested &&
+    logWasCleared({ requested: input.requested, received: input.received, serverMaxLen: await maxLen() })
+  ) {
+    // Cleared by an operator, not lost to capture: nothing to raise or fix.
+    logger.log(
+      `${input.logType} for ${input.connectionName}: ids ${detected[0].firstMissingId}-${detected[0].lastMissingId} were cleared by a log reset, not recorded as a capture gap`,
+    );
+    return [];
   }
 
   const gaps: LogCaptureGap[] = [];

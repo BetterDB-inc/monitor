@@ -1,7 +1,6 @@
 import type { CaptureGapCause, CapturedLogType, LogCaptureLogSummary } from '@betterdb/shared';
 import { LOG_CAPTURE_MAX_LEN_PARAMETER } from '@betterdb/shared';
 import type { LogCaptureGapAggregate } from '../common/interfaces/log-capture-gap-repository.interface';
-import { withTimeout } from '../common/utils/with-timeout';
 
 /** Entries the slowlog and commandlog pollers read on every poll (unchanged steady state). */
 export const LOG_POLL_BATCH = 128;
@@ -37,19 +36,20 @@ export function mergeById<T extends { id: number }>(a: readonly T[], b: readonly
 }
 
 /**
- * The server's `run_id` (changes on every restart), or null when INFO is
- * blocked, slow or fails. Never throws.
+ * Whether a hole that looks like an eviction is really the log being cleared
+ * (SLOWLOG RESET / COMMANDLOG RESET). A reset empties the log but keeps the id
+ * counter, so the ids jump just as they do after an eviction. The difference
+ * is that an evicting server is full: the bounding read returned fewer entries
+ * than it asked for, so it got everything the server holds, and that is still
+ * below `*-max-len`. Unknown max-len never counts as a reset.
  */
-export async function readRunId(client: {
-  getInfo(sections?: string[]): Promise<Record<string, unknown>>;
-}): Promise<string | null> {
-  try {
-    const info = await withTimeout(client.getInfo(['server']), LOG_CAPTURE_AUX_TIMEOUT_MS);
-    const runId = (info.server as Record<string, unknown> | undefined)?.run_id;
-    return typeof runId === 'string' && runId !== '' ? runId : null;
-  } catch {
-    return null;
-  }
+export function logWasCleared(input: {
+  requested: number;
+  received: number;
+  serverMaxLen: number | null;
+}): boolean {
+  const { requested, received, serverMaxLen } = input;
+  return serverMaxLen !== null && received < requested && received < serverMaxLen;
 }
 
 function maxId(entries: readonly IdEntry[]): number {

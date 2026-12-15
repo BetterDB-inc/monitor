@@ -1,0 +1,61 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+annotations:
+  artifacthub.io/images: |
+    - name: monitor
+      image: betterdb/monitor:0.57.0-no-ai
+    - name: monitor-ai
+      image: betterdb/monitor:0.57.0
+  artifacthub.io/links: |
+    - name: Documentation
+      url: https://docs.betterdb.com
+    - name: Kubernetes guide
+      url: https://docs.betterdb.com/kubernetes
+    - name: Source
+      url: https://github.com/BetterDB-inc/monitor
+  artifacthub.io/signKey: |
+    fingerprint: 16A10658BACC9E469EC1F988D75C3B25AD1783C8
+    url: https://docs.betterdb.com/charts/pubkey.asc
+apiVersion: v2
+appVersion: 0.57.0
+description: BetterDB Monitor - monitoring, analytics, and anomaly detection for Valkey
+  and Redis
+home: https://betterdb.com
+icon: https://docs.betterdb.com/assets/images/favicon.svg
+keywords:
+- - valkey
+- - redis
+- - monitoring
+- - observability
+- - anomaly-detection
+maintainers:
+- - name: BetterDB
+  url: https://betterdb.com
+name: betterdb-monitor
+sources:
+- - https://github.com/BetterDB-inc/monitor
+type: application
+version: 0.57.0
+
+...
+files:
+  betterdb-monitor-0.57.0.tgz: sha256:50140724b49ae499755bcd29b43228946d334d084f09bad639d0e39c14af4be5
+
+-----BEGIN PGP SIGNATURE-----
+
+wsG5BAEBCgBtBYJrDTUGCRDXXDslrReDyEUUAAAAAAAcACBzYWx0QG5vdGF0aW9u
+cy5vcGVucGdwanMub3Jnkrzl3NgpP2IqNxasAXhtHg32Rp8RhBfJtnWJ2HQCxGoW
+IQQWoQZYusyeRp7B+YjXXDslrReDyAAA2MkP/1AMMTWs/+ZmzxmSFn6Wg2wh7mnP
+/b0epr6g0HmpcK0Fd1jyoAyhE3oSyrzq+sBSjreESlKZGbh/WUglhtvZAvItffCZ
+5ujj0wCmcnD6wEVBxbc9aXso7fSUeqzXoqc+tfZRXDuKHs+MZpogPfkFv7TELpQr
+YQ6ei0f5Vyxj6WTVExtyq5eQZ7lhX7v4XL2CMHG2vI3sv6x9FIqyYdMw4QojJ6AX
+TIMeE5zCAD3DFZ84xrlQXJI9fel/L3Mz1YbyZN2ahid64sQuvH0rV6pEv/8E0dNZ
+ZA1usL3A+DacgEZbDbJ6jIOC6K8w9X6QtNbkulmMylaq74ciKtwg4/qcJnqtGqJY
+O+ufi2GGAkLspyp2RzL+8XLga4WjDo/W8cxo3pSUsih5fapE1ifBcMwHY35Emhwx
+g+qOVbpncrkE7v5hBTv2nC/N4zcLoexWNgJUWsE4RHbiexKX8hWNH/dqltYb3gZT
+D3DtYBKYAuqtcc8aY6H5cAQPU4Rj4cf1KKJ0a/pBdu1PlQLx7cKLmg/P7lVQcHM7
+bA5RAaPo7AN+0DW4AQMgSpn0Ok6keC96gXd20AOLqaQb1JJ9nqBBpBCxazfmw9C+
+oBm9tFXusw/5U7k6MXYmXkIbECqCw1NJcPXXRfWokjWKfPlMsyHlXl792xvHI6UY
+RHD/lJxA6I3R5gti
+-----END PGP SIGNATURE-----

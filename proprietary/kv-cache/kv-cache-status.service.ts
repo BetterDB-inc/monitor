@@ -1,5 +1,5 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { maskUrlCredentials, type KvCacheEngine, type KvCacheFootprintSnapshot, type KvCacheStatus } from '@betterdb/shared';
+import { maskTextUrlCredentials, maskUrlCredentials, type KvCacheEngine, type KvCacheFootprintSnapshot, type KvCacheStatus } from '@betterdb/shared';
 import type { StoragePort, StoredKvCacheEngine } from '@app/common/interfaces/storage-port.interface';
 import { KvCacheEngineRegistry } from './kv-cache-engine-registry';
 import { KvCacheFootprintService } from './kv-cache-footprint.service';
@@ -27,6 +27,7 @@ export function toPublicEngine(engine: StoredKvCacheEngine): KvCacheEngine {
   return {
     ...rest,
     scrapeUrl: rest.scrapeUrl === null ? null : maskQueryValues(maskUrlCredentials(rest.scrapeUrl)),
+    lastError: rest.lastError === null ? null : maskTextUrlCredentials(rest.lastError),
     hasScrapeAuth: scrapeAuthHeader !== null,
   };
 }
@@ -42,6 +43,7 @@ export class KvCacheStatusService {
   async getStatus(connectionId: string): Promise<KvCacheStatus> {
     const recent = await this.storage.getKvCacheFootprintSnapshots({ connectionId, limit: 2 });
     const latest = recent[recent.length - 1];
+    const attempt = this.footprint.getLastScanAttempt(connectionId);
     return {
       hasLmcache: latest?.detected === true,
       latest: latest ?? null,
@@ -49,6 +51,9 @@ export class KvCacheStatusService {
       footprintIntervalMs: this.footprint.getFootprintIntervalMs(),
       sampleKey: this.footprint.getSampleKey(connectionId),
       engines: this.engines.list(connectionId).map(toPublicEngine),
+      lastScanAttemptAt: attempt?.at ?? null,
+      lastScanError: attempt?.error ?? null,
+      scanCooldownUntil: this.footprint.getScanCooldownUntil(connectionId),
     };
   }
 

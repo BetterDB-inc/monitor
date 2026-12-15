@@ -4,6 +4,7 @@ import { join } from 'path';
 import { BadRequestException, ServiceUnavailableException } from '@nestjs/common';
 import { MigrationService } from '../migration.service';
 import { MigrationExecutionService } from '../migration-execution.service';
+import { fakeEndpointResolver } from './helpers/fake-tunnels';
 import {
   loadAnalysisVerdict,
   resolveVerdictDir,
@@ -102,7 +103,7 @@ describe('migration safety gate regressions', () => {
   });
 
   it('P1-1 fail-closed: missing MigrationService blocks instead of silently skipping', async () => {
-    const svc = new MigrationExecutionService(mockRegistry() as any, undefined as any);
+    const svc = new MigrationExecutionService(mockRegistry() as any, undefined as any, fakeEndpointResolver());
     await expect(
       svc.startExecution({ sourceConnectionId: 'conn-1', targetConnectionId: 'conn-2' }),
     ).rejects.toThrow(ServiceUnavailableException);
@@ -112,6 +113,7 @@ describe('migration safety gate regressions', () => {
     const svc = new MigrationExecutionService(
       mockRegistry() as any,
       { findLatestCompletedAnalysis: () => undefined } as any,
+      fakeEndpointResolver(),
     );
     const err = await svc
       .startExecution({ sourceConnectionId: 'conn-1', targetConnectionId: 'conn-2' })
@@ -174,6 +176,49 @@ describe('migration safety gate regressions', () => {
     expect(found!.id).toBe('a-target');
   });
 
+  it('a blocker scoped to the RedisShake modes does not stop command mode', async () => {
+    const now = Date.now();
+    const analysis = {
+      findLatestCompletedAnalysis: () => ({
+        id: 'a-scoped',
+        status: 'completed',
+        progress: 100,
+        createdAt: now - 1000,
+        completedAt: now,
+        incompatibilities: [
+          {
+            severity: 'blocking',
+            category: 'capacity',
+            title: 'Target does not have enough memory (RedisShake modes)',
+            detail: 'd',
+            modes: ['redis_shake', 'redis_shake_sync'],
+          },
+        ],
+      }),
+    };
+    type Ctor = ConstructorParameters<typeof MigrationExecutionService>;
+    const svc = new MigrationExecutionService(
+      mockRegistry() as unknown as Ctor[0],
+      analysis as unknown as Ctor[1],
+      fakeEndpointResolver(),
+    );
+
+    const blocked: unknown = await svc
+      .startExecution({ sourceConnectionId: 'conn-1', targetConnectionId: 'conn-2', mode: 'redis_shake_sync' })
+      .catch((e: unknown) => e);
+    expect(blocked).toBeInstanceOf(BadRequestException);
+    expect(((blocked as BadRequestException).getResponse() as { code: string }).code).toBe(
+      'BLOCKING_INCOMPATIBILITIES',
+    );
+
+    const allowed = await svc.startExecution({
+      sourceConnectionId: 'conn-1',
+      targetConnectionId: 'conn-2',
+      mode: 'command',
+    });
+    expect(allowed.status).toBe('pending');
+  });
+
   it('P1-2 stale file verdict surfaces ANALYSIS_STALE (not silent pass)', async () => {
     const staleAt = Date.now() - 25 * 3600 * 1000;
     const svc = new MigrationExecutionService(
@@ -188,6 +233,7 @@ describe('migration safety gate regressions', () => {
           incompatibilities: [],
         }),
       } as any,
+      fakeEndpointResolver(),
     );
     const err = await svc
       .startExecution({ sourceConnectionId: 'conn-1', targetConnectionId: 'conn-2' })

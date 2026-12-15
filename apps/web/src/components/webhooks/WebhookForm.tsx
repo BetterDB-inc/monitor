@@ -64,8 +64,11 @@ const EVENT_LABELS: Record<WebhookEventType, string> = {
   'writes.rejected': 'Writes Rejected',
   'writes.recovered': 'Writes Recovered',
   'anomaly.detected': 'Anomaly Detected',
+  'anomaly.sequence.detected': 'Anomaly Sequence Detected',
   'slowlog.threshold': 'Slowlog Threshold',
   'replication.lag': 'Replication Lag',
+  'replication.divergence': 'Replication Divergence',
+  'replication.recovered': 'Replication Recovered',
   'cluster.failover': 'Cluster Failover',
   'cluster.bus.corruption': 'Cluster Bus Corruption',
   'cluster.demoted.writes': 'Writes to Demoted Master',
@@ -73,6 +76,14 @@ const EVENT_LABELS: Record<WebhookEventType, string> = {
   'failover.completed': 'Failover Completed',
   'data.loss.detected': 'Data Loss Detected',
   'latency.regression.detected': 'Latency Regression Detected',
+  'retry_amplification.detected': 'Retry Amplification Detected',
+  'placement.action.proposed': 'Placement Action Proposed',
+  'placement.action.started': 'Placement Action Started',
+  'placement.action.completed': 'Placement Action Verified',
+  'placement.action.rolled_back': 'Placement Action Rolled Back',
+  'placement.mode.changed': 'Placement Mode Changed',
+  'scale.recommended': 'Scaling Recommended',
+  'scale.recommendation_cleared': 'Scaling Recommendation Cleared',
   'latency.spike': 'Latency Spike',
   'connection.spike': 'Connection Spike',
   'audit.policy.violation': 'Audit Policy Violation',
@@ -688,7 +699,7 @@ export function WebhookForm({ webhook, onSubmit, onCancel }: WebhookFormProps) {
                     {formData.events?.includes(WebhookEventTypeEnum.SLOWLOG_THRESHOLD) && (
                       <div>
                         <label className="block text-xs text-muted-foreground mb-1">
-                          Slowlog Count
+                          New slowlog entries in 5 minutes
                         </label>
                         <input
                           type="number"

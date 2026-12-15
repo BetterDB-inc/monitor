@@ -201,8 +201,12 @@ describe('CommandLogAnalyticsService capture gaps', () => {
     expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('Catch-up read failed'));
   });
 
-  describe('server restart detection (run_id)', () => {
-    it('saves everything and records no gap for any type when run_id changes', async () => {
+  describe('log source tracking (run_id)', () => {
+    it('starts every type from the restarted server\'s own baseline and records no gap', async () => {
+      storage.getLatestCommandLogId.mockImplementation(
+        (_type: CommandLogType, _connectionId: string, source: { runId: string }) =>
+          Promise.resolve(source.runId === 'run-A' ? 100 : null),
+      );
       getCommandLog.mockImplementation(serverLogs({ slow: [1, 100], 'large-request': [1, 100], 'large-reply': [1, 100] }));
       await poll();
 
@@ -229,7 +233,7 @@ describe('CommandLogAnalyticsService capture gaps', () => {
       expect(insertedGaps()).toHaveLength(1);
     });
 
-    it('falls back to id-based detection when INFO fails', async () => {
+    it('falls back to id-based detection when INFO is refused', async () => {
       getInfo.mockRejectedValue(new Error('NOPERM'));
       getCommandLog.mockImplementation(serverLogs({ slow: [1, 100], 'large-reply': [1, 100] }));
       await poll();
@@ -242,7 +246,7 @@ describe('CommandLogAnalyticsService capture gaps', () => {
     });
   });
 
-  it('forgets per-connection poll times when the connection is removed', async () => {
+  it('forgets the poll times when the connection is removed', async () => {
     getCommandLog.mockImplementation(serverLogs({ slow: [1, 100] }));
     await poll();
 

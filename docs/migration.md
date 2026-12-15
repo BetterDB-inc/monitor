@@ -175,6 +175,21 @@ The binary is found in this order:
 2. `/usr/local/bin/redis-shake` (Docker image)
 3. `~/.betterdb/bin/redis-shake` (npx install)
 
+#### Shutdown and restarts (all modes)
+
+Stopping BetterDB (SIGTERM, `docker stop`, Ctrl-C on the CLI) stops every running
+migration the way **Stop Migration** does: RedisShake gets SIGTERM, then SIGKILL if
+it is still running 3 seconds later, and command-mode migrations stop at their next
+batch. Migrations do not resume after a restart; start them again.
+
+Each RedisShake run writes its configuration, including the source and target
+credentials, to `<tmpdir>/<job id>.toml` (mode `0600`) and removes it when the run
+ends. If BetterDB is killed before it can clean up (SIGKILL, out of memory), the
+next start removes those files once their RedisShake process is gone, and logs a
+warning for any whose process is still running. Because that check relies on the
+PID file, a RedisShake run whose PID file cannot be written is stopped straight
+away and the migration fails with an error, rather than running untracked.
+
 ### 3. Validation (Pro tier)
 
 Spot-checks the target after migration to verify data integrity.
@@ -236,13 +251,14 @@ mechanisms above:
 - **`redis_shake` (DUMP/RESTORE) needs matching RDB versions.** Managed
   providers do not always run the engine version their name suggests, so for
   a managed target prefer `redis_shake_sync` or `command`.
-- **Execution and validation connect to the stored host and port directly.**
-  They do not go through the BetterDB Agent or an SSH tunnel; an agent
-  connection has no addressable endpoint and a tunnelled connection is reached
-  at its remote address. Those connection types support monitoring and the
-  analysis phase only. To execute a migration involving a VPC-only cache, run
-  BetterDB Monitor on a host that can reach both caches directly, for example
-  self-hosted on an EC2 instance in the same VPC.
+- **Execution and validation open their own connections.** A connection with
+  an SSH tunnel is reached through a tunnel the job opens for itself (see
+  [SSH tunnels](#ssh-tunnels)). A BetterDB Agent connection has no addressable
+  endpoint, so it supports monitoring and the analysis phase only; execution
+  and validation reject it with a 400. To execute a migration involving a
+  VPC-only cache, give the connection an SSH tunnel through a bastion in the
+  VPC, or run BetterDB Monitor on a host that can reach both caches directly,
+  for example self-hosted on an EC2 instance in the same VPC.
 
 ## Compatibility checks
 
@@ -260,10 +276,50 @@ Analysis detects the following incompatibilities:
 | `maxmemory_policy` | warning | Eviction policy differs between source and target |
 | `acl` | warning | Source has custom ACL users that do not exist on target |
 | `persistence` | info | Persistence configuration differs |
+| `capacity` | blocking | A target master cannot evict (`noeviction`; or `volatile-*` with no TTL keys in the source, and either none on the master or the source share alone exceeds `maxmemory` by >10%) and its share of the source exceeds the room it would have after emptying the target by more than 10% |
+| `capacity` | warning | A non-evicting master's share fits only once the target is emptied (`emptyDbBeforeSync` or `FLUSHALL`); or is within 10% of the room after emptying (too close to call); or the master evicts (`allkeys-*`, `volatile-*` with TTL keys); or it fits with under 10% headroom; or a blocker whose source size is only the source's `used_memory` (`MEMORY USAGE` unavailable) |
+| `capacity` | info | The capacity and key-overlap checks could not run (for example NOPERM on `INFO`, or an unreachable master) |
+| `key_overlap` | warning | Sampled source keys (up to 200, spread across source nodes) already exist in the target's db0 (command mode overwrites them; RedisShake modes stop with `BUSYKEY` unless the target is flushed first) |
+| `key_overlap` | warning | **Target keys outside db0 (RedisShake modes):** RedisShake copies every db into the same db index on the target, and `emptyDbBeforeSync` runs `FLUSHALL`. When the target holds keys outside db0, analysis warns for the RedisShake modes, names each db and its key count, and says whether the source uses the same db (keys that already exist there stop RedisShake with `BUSYKEY`). Command mode writes only db0 and is not affected. These dbs are counted, not sampled, so this is always a warning |
+| `key_overlap` | info | The target's db0 already holds keys and none of the sampled source keys collide; or no source keys were sampled; or the overlap check could not run (e.g. `EXISTS` denied) |
 
-Blocking incompatibilities are advisory — the execution endpoint does not
-currently enforce them. A future release will reject execution when blocking
-incompatibilities exist.
+The capacity check runs per target master. The source size is the analysis
+estimate (sampled `MEMORY USAGE` scaled to the key count) restricted to db0's
+share of the source's keys, since command mode copies db0. When a standalone
+source also has keys outside db0, the check runs a second time for the
+RedisShake modes, which copy every db, sized by the source's
+`used_memory_dataset` and its TTL keys in every db. Each of those results is
+labelled "(command mode)" or "(RedisShake modes)" and only blocks execution in
+the modes it names. The execution page counts blockers for the mode you select,
+and the analysis verdict notes which modes a scoped blocker leaves free. Each master's share
+of it is weighted by the hash slots it owns, or split equally when the slot map
+is unavailable, and compared with the master's free memory: `maxmemory -
+(used_memory - mem_not_counted_for_evict)`, the figure Valkey uses to decide
+when to evict or reject writes. Each master is judged by its own
+`maxmemory-policy`; masters without `maxmemory` are skipped, while capped
+masters in the same cluster are still checked.
+
+- **Overriding a blocker:** when the selected mode has blocking issues, the confirm dialog lists them and asks for a reason; starting sends `force` and `forceReason`, which the server records. Without blockers for that mode nothing changes.
+- **Non-default source db:** if the source connection selects a db other than db0 (standalone), analysis samples that db while command mode copies db0, so the capacity and key-overlap checks are skipped with an info item.
+- **Cluster estimates:** each master's share assumes keys are spread evenly across its hash slots; hash tags can put more data on one shard. If the slot map can't be matched to the masters, an equal split is assumed and the finding says so. Masters that can't be read are listed, and capacity is checked on the rest.
+- **Unknown eviction policy:** a master that doesn't report `maxmemory_policy` (some proxies and managed services) is never blocked on capacity by itself; its findings are warnings. Another master with a known non-evicting policy that overflows still blocks.
+- **Command mode empties db0 only:** command mode only needs db0 emptied (`FLUSHDB`), so data in the target's other dbs is not counted as freed for it. When that changes the verdict, capacity is reported separately for command mode and the RedisShake modes (whose `emptyDbBeforeSync` runs `FLUSHALL`).
+- **Sampled overlap:** up to 200 db0 source keys are checked. That reliably detects an overlap rate above about 1.5%; lower rates can still exist, and RedisShake stops at the first `BUSYKEY`.
+
+A master that cannot evict is also judged against the room it would have after
+emptying the target: `emptyDbBeforeSync` runs `FLUSHALL` on every master, which
+frees `used_memory_dataset` in every db, never the baseline. If the share fits there, the analysis warns to empty the target first;
+it blocks only when the share exceeds that room by more than 10%, because the
+source size is a sampled estimate. When sampling is unavailable the source's
+`used_memory` is used instead, which includes buffers and overhead, so it
+produces a warning rather than a block. The analysis reports the master with the
+least room and how many masters were flagged. Slot weighting assumes keys are
+spread evenly across slots, so heavy hash tags or a few very large keys can
+still overload one shard; leave headroom in that case.
+
+Execution is refused while the latest analysis for the pair has blocking
+incompatibilities that apply to the requested mode, unless the request sets
+`force: true` with a `forceReason`.
 
 ## Limitations
 
@@ -367,12 +423,18 @@ reported. If the source has custom ACL users missing from the target, analysis
 issues a warning. If the source uses modules not loaded on the target, analysis
 flags a blocking incompatibility.
 
-### Key counts in cluster mode
+### Key counts and samples in cluster mode
 
 Validation sums `DBSIZE` over every master of a cluster source or target, so
-the key count comparison covers the whole dataset. The sample spot-check still
-reads keys from the source connection's node; on a cluster source that is one
-shard's keys.
+the key count comparison covers the whole dataset. The sample spot-check also
+covers every master of a cluster source: the ~500-key budget is split across
+masters in proportion to their `DBSIZE`, and every master that holds keys gets
+at least one sample as long as the budget is at least the number of non-empty
+masters (above ~500 masters, the smallest shards may get none). A shard whose
+keys never reached the target therefore shows up as missing keys rather than
+passing unnoticed. Keys are found with a per-master `SCAN`, but `TYPE` and
+values are read through the cluster client, so a slot migration or failover
+during validation is followed rather than reported as missing keys.
 
 ### Concurrent writes on the source
 
@@ -410,6 +472,50 @@ version it does not understand.
 `redis_shake_sync` is not affected because RedisShake parses the RDB stream
 internally and writes to the target using application-level commands, bypassing
 the `RESTORE` compatibility constraint entirely.
+
+### SSH tunnels
+
+A standalone source or target that is registered with an SSH tunnel can be
+analysed, migrated and validated. Without TLS every execution mode works; with
+TLS only `command` mode does (see the limits below). Each execution or
+validation job opens its own tunnel per tunnelled side, using the SSH settings
+stored on the connection, and closes it when the job ends. BetterDB's own
+clients and RedisShake then connect to the tunnel's local end on `127.0.0.1`;
+credentials and TLS settings still come from the stored connection.
+
+If a tunnel cannot be opened, execution is refused with a 502 before anything
+is written and a validation job fails with the SSH error. If a tunnel drops
+while a job runs, the job stops and fails with
+`The SSH tunnel to the source closed unexpectedly` (or `target`).
+
+With `emptyDbBeforeSync`, a drop or a cancel before the flush is sent skips the
+flush. A flush that has started cannot be recalled and runs on every target
+master: if a tunnel drops or the job is cancelled while it runs, RedisShake is
+not started and the target is already empty. The job then carries the notice
+`The target was emptied before the migration stopped, and nothing was copied to
+it.` If the flush itself fails, the job fails with `Target pre-flush failed`
+and the target may be partly emptied, so check it before you retry.
+
+A tunnelled connection normally has its bastion host key pinned from the first
+time BetterDB connected to it. If none is stored yet, the job's tunnel pins the
+key the bastion presents, the same way the connection itself does.
+
+Limits:
+
+- **Clusters are not supported through a tunnel.** Only the configured node is
+  tunnelled, so the other nodes cannot be reached. When a tunnelled source or
+  target is a cluster, analysis and validation jobs fail and execution returns
+  a 400.
+- **`prefer_replica` is rejected for a tunnelled source.** RedisShake would
+  connect to the replica's own address and bypass the tunnel.
+- **TLS in command mode and validation** is verified against the stored host,
+  not `127.0.0.1`. A hostname is sent as SNI; when the stored host is a bare IP
+  the certificate must list that IP.
+- **TLS through a tunnel is rejected in the RedisShake modes.** RedisShake does
+  not verify the server certificate, so it cannot tell the real server from
+  another host answering on the tunnel's path. `redis_shake` and
+  `redis_shake_sync` return a 400 when a tunnelled source or target uses TLS.
+  Use `command` mode, which verifies the certificate against the stored host.
 
 ## Batching and concurrency
 

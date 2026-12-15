@@ -7,6 +7,7 @@ import {
   detectCaptureGap,
   LOG_CAPTURE_AUX_TIMEOUT_MS,
   LOG_CATCH_UP_MAX_FETCH,
+  logWasCleared,
   mergeById,
   LOG_POLL_BATCH,
   MAX_RECOMMENDED_MAX_LEN,
@@ -97,6 +98,15 @@ describe('classifyGapCause', () => {
 
   it('is server_evicted otherwise', () => {
     expect(classifyGapCause(steady)).toBe('server_evicted');
+  });
+});
+
+describe('logWasCleared', () => {
+  it('is true only for a short read below a known max-len', () => {
+    expect(logWasCleared({ requested: 128, received: 5, serverMaxLen: 128 })).toBe(true);
+    expect(logWasCleared({ requested: 300, received: 128, serverMaxLen: 128 })).toBe(false);
+    expect(logWasCleared({ requested: 128, received: 128, serverMaxLen: 1024 })).toBe(false);
+    expect(logWasCleared({ requested: 128, received: 5, serverMaxLen: null })).toBe(false);
   });
 });
 
@@ -228,7 +238,7 @@ describe('recordCaptureGap', () => {
   };
   let insert: jest.Mock;
   let storage: StoragePort;
-  const logger = { warn: jest.fn() } as unknown as Logger;
+  const logger = { warn: jest.fn(), log: jest.fn() } as unknown as Logger;
 
   beforeEach(() => {
     insert = jest.fn().mockResolvedValue(undefined);
@@ -258,11 +268,11 @@ describe('recordCaptureGap', () => {
     }
   });
 
-  it('never reads max-len for server_evicted or monitor_offline gaps', async () => {
+  it('never reads max-len for a full read or a monitor_offline gap', async () => {
     const readServerMaxLen = jest.fn().mockResolvedValue(4_096);
     await recordCaptureGap(storage, logger, {
       ...baseInput,
-      requested: 300,
+      requested: 128,
       received: 128,
       entries: ids(273, 400),
       readServerMaxLen,
@@ -274,6 +284,31 @@ describe('recordCaptureGap', () => {
       readServerMaxLen,
     });
     expect(readServerMaxLen).not.toHaveBeenCalled();
+  });
+
+  it('records nothing when a short read shows the log was cleared, not evicted', async () => {
+    const gaps = await recordCaptureGap(storage, logger, {
+      ...baseInput,
+      requested: 128,
+      received: 5,
+      entries: ids(150, 154),
+      readServerMaxLen: jest.fn().mockResolvedValue(128),
+    });
+    expect(gaps).toEqual([]);
+    expect(insert).not.toHaveBeenCalled();
+  });
+
+  it('keeps an eviction when the short read still filled the log, or max-len is unknown', async () => {
+    for (const maxLen of [128, null]) {
+      const gaps = await recordCaptureGap(storage, logger, {
+        ...baseInput,
+        requested: 300,
+        received: 128,
+        entries: ids(273, 400),
+        readServerMaxLen: jest.fn().mockResolvedValue(maxLen),
+      });
+      expect(gaps.map((gap) => gap.cause)).toEqual(['server_evicted']);
+    }
   });
 
   it('stops waiting for a hung insert and still returns the gap', async () => {

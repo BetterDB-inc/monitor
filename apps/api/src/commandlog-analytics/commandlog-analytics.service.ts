@@ -10,19 +10,26 @@ import {
 import { SlowLogPatternAnalysis } from '../common/types/metrics.types';
 import { analyzeSlowLogPatterns } from '../metrics/slowlog-analyzer';
 import { analyzeScanSkew, ScanSkewReport } from './scan-skew-analyzer';
-import { MultiConnectionPoller, ConnectionContext } from '../common/services/multi-connection-poller';
+import {
+  MultiConnectionPoller,
+  ConnectionContext,
+  describeLogSource,
+  LogSourceTracker,
+} from '../common/services/multi-connection-poller';
 import { ConnectionRegistry } from '../connections/connection-registry.service';
 import { RuntimeCapabilityTracker } from '../connections/runtime-capability-tracker.service';
+import { LogGapTracker, commandLogCapture } from '../common/services/log-gap-tracker';
+import { ProxyLogEntries, proxyEntryRunId } from '../common/services/proxy-log-entries';
 import {
   LOG_CATCH_UP_MAX_FETCH,
   LOG_POLL_BATCH,
   mergeById,
   planCatchUpFetch,
-  readRunId,
 } from '../log-capture/capture-gap';
 import { MaxLenCacheEntry, readServerMaxLen } from '../log-capture/max-len-reader';
 import { LOG_CAPTURE_MAX_LEN_PARAMETER } from '@betterdb/shared';
 import { recordCaptureGap } from '../log-capture/capture-gap-recorder';
+import { SourcePollClock } from '../log-capture/source-poll-clock';
 
 @Injectable()
 export class CommandLogAnalyticsService extends MultiConnectionPoller implements OnModuleInit {
@@ -33,20 +40,21 @@ export class CommandLogAnalyticsService extends MultiConnectionPoller implements
 
   // Nested Maps: connectionId -> (type -> lastSeenId)
   private lastSeenIds = new Map<string, Map<CommandLogType, number | null>>();
+  // Server process each connection's lastSeenIds belong to (command log IDs are per process).
+  private readonly logSources: LogSourceTracker;
+  private readonly gaps = new LogGapTracker();
+  private readonly proxyEntries = new ProxyLogEntries();
 
   // Nested Maps: connectionId -> (type -> entries)
   private cachedEntries = new Map<string, Map<CommandLogType, CommandLogEntry[]>>();
   private cachedAnalysis = new Map<string, Map<CommandLogType, SlowLogPatternAnalysis | null>>();
   private lastCacheUpdate = new Map<string, number>();
 
-  // connectionId -> (type -> end of the last successful poll). A missing entry
-  // means this process has not completed a poll yet (classifies capture gaps).
-  private lastPollAt = new Map<string, Map<CommandLogType, number>>();
+  // End of the last completed poll per log source and type. A missing entry
+  // means this process has not polled that source yet (classifies capture gaps).
+  private readonly pollClock = new SourcePollClock();
 
-  // connectionId -> server run_id seen on the previous poll (changes on restart)
-  private lastRunId = new Map<string, string>();
-
-  // Cached `*-max-len` reads (only used to split fetch_limit gaps)
+  // Cached `*-max-len` reads per log source (only used to label capture gaps)
   private maxLenCache = new Map<string, MaxLenCacheEntry>();
 
   constructor(
@@ -55,6 +63,7 @@ export class CommandLogAnalyticsService extends MultiConnectionPoller implements
     private readonly runtimeCapabilityTracker: RuntimeCapabilityTracker,
   ) {
     super(connectionRegistry);
+    this.logSources = new LogSourceTracker((id) => this.storage.hasRunIdLogEntries(id));
   }
 
   protected getIntervalMs(): number {
@@ -102,6 +111,23 @@ export class CommandLogAnalyticsService extends MultiConnectionPoller implements
       return;
     }
 
+    const read = await this.logSources.read(ctx);
+    if (!read) {
+      this.logger.debug(`Command log source for ${ctx.connectionName} is unknown; skipping this poll`);
+      return;
+    }
+    const { source } = read;
+    const moved = this.logSources.track(ctx.connectionId, read);
+    if (moved.changed) {
+      if (moved.previous !== undefined) {
+        this.logger.log(
+          `Command log source for ${ctx.connectionName} moved from ${moved.previous} to ${describeLogSource(source)}`,
+        );
+      }
+      this.lastSeenIds.delete(ctx.connectionId);
+      this.gaps.sourceChanged(ctx.connectionId);
+    }
+
     // Initialize per-connection state if needed
     this.initConnectionState(ctx.connectionId);
 
@@ -109,30 +135,78 @@ export class CommandLogAnalyticsService extends MultiConnectionPoller implements
     const connectionLastSeenIds = this.lastSeenIds.get(ctx.connectionId)!;
     for (const type of this.LOG_TYPES) {
       if (connectionLastSeenIds.get(type) === null) {
-        const lastId = await this.storage.getLatestCommandLogId(type, ctx.connectionId);
+        const lastId = await this.storage.getLatestCommandLogId(type, ctx.connectionId, source);
         connectionLastSeenIds.set(type, lastId);
       }
     }
 
-    // A restarted server restarts its id counters, which can climb past
-    // lastSeenId before the next poll; run_id tells the two cases apart.
-    const runId = await readRunId(ctx.client);
-    const previousRunId = this.lastRunId.get(ctx.connectionId);
-    const restarted = runId !== null && previousRunId !== undefined && runId !== previousRunId;
-    if (runId !== null) this.lastRunId.set(ctx.connectionId, runId);
-    if (restarted) {
-      this.logger.log(`Commandlog for ${ctx.connectionName}: server restarted (run_id changed), resetting capture baseline`);
-      for (const type of this.LOG_TYPES) connectionLastSeenIds.set(type, null);
+    const fetched: Array<{
+      type: CommandLogType;
+      batch: CommandLogEntry[];
+      entries: CommandLogEntry[];
+      requested: number;
+      received: number;
+    }> = [];
+    for (const type of this.LOG_TYPES) {
+      let batch: CommandLogEntry[];
+      try {
+        batch = await ctx.client.getCommandLog(LOG_POLL_BATCH, type);
+      } catch (error) {
+        if (this.runtimeCapabilityTracker.recordFailure(ctx.connectionId, 'canCommandLog', error instanceof Error ? error : String(error))) {
+          this.logger.warn(`Command log disabled for ${ctx.connectionName} due to blocked command`);
+          return;
+        }
+        this.logger.error(`Error capturing ${type} command log for ${ctx.connectionName}: ${error instanceof Error ? error.message : 'Unknown error'}`);
+        continue;
+      }
+
+      // The regular batch only holds the newest 128 entries. When more than
+      // that arrived since the last poll, read back to the last seen id (up
+      // to LOG_CATCH_UP_MAX_FETCH) instead of silently skipping the rest.
+      // Read before the source check below, so it covers this read too.
+      let entries = batch;
+      let requested = LOG_POLL_BATCH;
+      let received = batch.length;
+      const catchUp = capabilities.isProxy === true
+        ? null
+        : planCatchUpFetch({
+            lastSeenId: connectionLastSeenIds.get(type) ?? null,
+            batch,
+            batchLimit: LOG_POLL_BATCH,
+            maxFetch: LOG_CATCH_UP_MAX_FETCH,
+          });
+      if (catchUp !== null) {
+        try {
+          const extra = await ctx.client.getCommandLog(catchUp, type);
+          requested = catchUp;
+          received = extra.length;
+          entries = mergeById(batch, extra);
+        } catch (error) {
+          // The poll saves the regular batch and advances normally.
+          this.logger.warn(
+            `Catch-up read failed for ${ctx.connectionName} (${type}), keeping the regular batch: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      }
+      fetched.push({ type, batch, entries, requested, received });
+    }
+
+    // A reconnect during the reads above moves the socket to another process;
+    // its entries must not be stored under this source.
+    if (!(await this.logSources.unchanged(ctx, read))) {
+      this.logger.debug(`Command log source for ${ctx.connectionName} changed during the read; skipping this poll`);
+      return;
     }
 
     const now = Date.now();
+    // valkey-proxy merges the shards' logs, whose ids repeat: new entries are
+    // found by content, and ids say nothing about gaps.
+    const isProxy = capabilities.isProxy === true;
     const connectionCachedEntries = this.cachedEntries.get(ctx.connectionId)!;
     const connectionCachedAnalysis = this.cachedAnalysis.get(ctx.connectionId)!;
 
-    for (const type of this.LOG_TYPES) {
+    for (const { type, batch, entries, requested, received } of fetched) {
       try {
-        const batch = await ctx.client.getCommandLog(LOG_POLL_BATCH, type);
-        let entries: CommandLogEntry[] = batch;
         const lastSeenId = connectionLastSeenIds.get(type) ?? null;
 
         // Update cache for Prometheus metrics (always the regular batch, so the
@@ -141,53 +215,28 @@ export class CommandLogAnalyticsService extends MultiConnectionPoller implements
         connectionCachedAnalysis.set(type, analyzeSlowLogPatterns(batch));
         this.lastCacheUpdate.set(ctx.connectionId, now);
 
-        // Detect ID wraparound (e.g., after COMMANDLOG RESET)
-        if (entries.length > 0 && lastSeenId !== null) {
+        const capture = commandLogCapture(type);
+        if (!isProxy && this.gaps.idsRestarted(ctx.connectionId, capture, entries, lastSeenId)) {
           const maxIdInBatch = Math.max(...entries.map(e => e.id));
-          if (maxIdInBatch < lastSeenId) {
-            this.logger.warn(
-              `Commandlog ${type} ID wraparound detected for ${ctx.connectionName} (lastSeenId: ${lastSeenId}, maxIdInBatch: ${maxIdInBatch}). Resetting tracker.`
-            );
-            connectionLastSeenIds.set(type, null);
-          }
+          this.logger.warn(
+            `Commandlog ${type} ID wraparound detected for ${ctx.connectionName} (lastSeenId: ${lastSeenId}, maxIdInBatch: ${maxIdInBatch}). Resetting tracker.`
+          );
+          connectionLastSeenIds.set(type, null);
         }
 
         // Re-fetch lastSeenId after potential reset
         const currentLastSeenId = connectionLastSeenIds.get(type) ?? null;
-        const pollTimes = this.pollTimesFor(ctx.connectionId);
-
-        // The regular batch only holds the newest 128 entries. When more than
-        // that arrived since the last poll, read back to the last seen id (up
-        // to LOG_CATCH_UP_MAX_FETCH) instead of silently skipping the rest.
-        let requested = LOG_POLL_BATCH;
-        let received = batch.length;
-        const catchUp = planCatchUpFetch({
-          lastSeenId: currentLastSeenId,
-          batch,
-          batchLimit: LOG_POLL_BATCH,
-          maxFetch: LOG_CATCH_UP_MAX_FETCH,
-        });
-        if (catchUp !== null) {
-          try {
-            const extra = await ctx.client.getCommandLog(catchUp, type);
-            requested = catchUp;
-            received = extra.length;
-            entries = mergeById(batch, extra);
-          } catch (error) {
-            // The poll saves the regular batch and advances normally.
-            this.logger.warn(
-              `Catch-up read failed for ${ctx.connectionName} (${type}), keeping the regular batch: ${error instanceof Error ? error.message : String(error)}`,
-            );
-          }
-        }
 
         // Filter out entries we've already seen
-        const newEntries = currentLastSeenId !== null
-          ? entries.filter(e => e.id > currentLastSeenId)
-          : entries;
+        const newEntries = isProxy
+          ? this.proxyEntries.fresh(ctx.connectionId, type, entries)
+          : currentLastSeenId !== null
+            ? entries.filter(e => e.id > currentLastSeenId)
+            : entries;
 
         if (newEntries.length === 0) {
-          pollTimes.set(type, Date.now());
+          if (!isProxy) this.gaps.completePoll(ctx.connectionId, capture, entries, currentLastSeenId);
+          this.pollClock.set(ctx.connectionId, read.key, capture, Date.now());
           continue;
         }
 
@@ -201,64 +250,70 @@ export class CommandLogAnalyticsService extends MultiConnectionPoller implements
           clientName: e.clientName || '',
           type: type,
           capturedAt: now,
-          sourceHost: ctx.host,
-          sourcePort: ctx.port,
+          sourceHost: source.host,
+          sourcePort: source.port,
+          sourceRunId: isProxy ? proxyEntryRunId(e) : source.runId,
           connectionId: ctx.connectionId,
         }));
 
         const saved = await this.storage.saveCommandLogEntries(storedEntries, ctx.connectionId);
+        if (isProxy) this.proxyEntries.stored(ctx.connectionId, type, newEntries);
+        const missed = isProxy ? 0 : this.gaps.completePoll(ctx.connectionId, capture, entries, currentLastSeenId);
+        if (missed > 0) {
+          this.logger.warn(
+            `Command log ${type} of ${ctx.connectionName}: ${missed} entries after id ${currentLastSeenId} were never read (dropped by the server, or more than 128 logged between two polls)`
+          );
+        }
 
-        await recordCaptureGap(this.storage, this.logger, {
-          connectionId: ctx.connectionId,
-          connectionName: ctx.connectionName,
-          logType: `commandlog-${type}`,
-          lastSeenId: currentLastSeenId,
-          entries,
-          requested,
-          received,
-          readServerMaxLen: () => {
-            const parameter = LOG_CAPTURE_MAX_LEN_PARAMETER[`commandlog-${type}`];
-            return readServerMaxLen(ctx.client, parameter, this.maxLenCache, `${ctx.connectionId}:${parameter}`, Date.now());
-          },
-          previousPollAt: pollTimes.get(type) ?? null,
-          intervalMs: this.getIntervalMs(),
-          now,
-        });
+        // Ids through a proxy repeat across shards and say nothing about holes.
+        if (!isProxy) {
+          await recordCaptureGap(this.storage, this.logger, {
+            connectionId: ctx.connectionId,
+            connectionName: ctx.connectionName,
+            logType: `commandlog-${type}`,
+            lastSeenId: currentLastSeenId,
+            entries,
+            requested,
+            received,
+            readServerMaxLen: () => {
+              const parameter = LOG_CAPTURE_MAX_LEN_PARAMETER[`commandlog-${type}`];
+              return readServerMaxLen(
+                ctx.client,
+                parameter,
+                this.maxLenCache,
+                `${ctx.connectionId}\u0000${read.key}\u0000${parameter}`,
+                Date.now(),
+              );
+            },
+            previousPollAt: this.pollClock.get(ctx.connectionId, read.key, capture),
+            intervalMs: this.getIntervalMs(),
+            now,
+          });
+        }
 
         // Update lastSeenId to the highest ID we've seen
         const maxId = Math.max(...newEntries.map(e => e.id));
         if (currentLastSeenId === null || maxId > currentLastSeenId) {
           connectionLastSeenIds.set(type, maxId);
         }
-        pollTimes.set(type, Date.now());
+        this.pollClock.set(ctx.connectionId, read.key, capture, Date.now());
 
         this.logger.debug(`Saved ${saved} new ${type} command log entries for ${ctx.connectionName}`);
       } catch (error) {
-        if (this.runtimeCapabilityTracker.recordFailure(ctx.connectionId, 'canCommandLog', error instanceof Error ? error : String(error))) {
-          this.logger.warn(`Command log disabled for ${ctx.connectionName} due to blocked command`);
-          return;
-        }
-        this.logger.error(`Error capturing ${type} command log for ${ctx.connectionName}: ${error instanceof Error ? error.message : 'Unknown error'}`);
+        this.logger.error(`Error saving ${type} command log for ${ctx.connectionName}: ${error instanceof Error ? error.message : 'Unknown error'}`);
       }
     }
   }
 
-  private pollTimesFor(connectionId: string): Map<CommandLogType, number> {
-    let pollTimes = this.lastPollAt.get(connectionId);
-    if (pollTimes === undefined) {
-      pollTimes = new Map();
-      this.lastPollAt.set(connectionId, pollTimes);
-    }
-    return pollTimes;
-  }
-
   protected onConnectionRemoved(connectionId: string): void {
     this.lastSeenIds.delete(connectionId);
-    this.lastPollAt.delete(connectionId);
-    this.lastRunId.delete(connectionId);
-    for (const type of this.LOG_TYPES) {
-      this.maxLenCache.delete(`${connectionId}:${LOG_CAPTURE_MAX_LEN_PARAMETER[`commandlog-${type}`]}`);
+    this.pollClock.forget(connectionId);
+    for (const key of [...this.maxLenCache.keys()]) {
+      if (key.startsWith(`${connectionId}\u0000`)) this.maxLenCache.delete(key);
     }
+    this.logSources.forget(connectionId);
+    this.gaps.forget(connectionId);
+    this.proxyEntries.forget(connectionId);
     this.cachedEntries.delete(connectionId);
     this.cachedAnalysis.delete(connectionId);
     this.lastCacheUpdate.delete(connectionId);
@@ -319,6 +374,10 @@ export class CommandLogAnalyticsService extends MultiConnectionPoller implements
     const targetId = connectionId || this.connectionRegistry.getDefaultId();
     if (!targetId) return 0;
     return this.lastCacheUpdate.get(targetId) || 0;
+  }
+
+  getLostEntries(connectionId: string): ReadonlyMap<string, number> {
+    return this.gaps.lostEntries(connectionId);
   }
 
   hasCommandLogSupport(connectionId?: string): boolean {

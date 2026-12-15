@@ -247,19 +247,23 @@ describe('SlowLogAnalyticsService capture gaps', () => {
     ]);
   });
 
-  describe('server restart detection (run_id)', () => {
-    it('saves everything and records no gap when run_id changes and new ids pass lastSeenId', async () => {
-      storage.getLatestSlowLogId.mockResolvedValue(100);
+  describe('log source tracking (run_id)', () => {
+    const lastIdByRun = (ids: Record<string, number | null>) =>
+      storage.getLatestSlowLogId.mockImplementation(
+        (_connectionId: string, source: { runId: string }) => Promise.resolve(ids[source.runId] ?? null),
+      );
+
+    it('starts from the restarted server\'s own baseline and records no gap', async () => {
+      lastIdByRun({ 'run-A': 100, 'run-B': null });
       getSlowLog.mockImplementation(serverLog(1, 110));
       await poll();
 
       now = T0 + INTERVAL;
       getInfo.mockResolvedValue({ server: { run_id: 'run-B' } });
-      // The restarted server already logged past lastSeenId (110) with a 128-entry log.
+      // The restarted server already logged past the old lastSeenId (110).
       getSlowLog.mockImplementation(serverLog(73, 200));
       await poll();
 
-      expect(getSlowLog).toHaveBeenCalledTimes(2);
       expect(savedIds(1)).toHaveLength(128);
       expect(gapRepo.insert).not.toHaveBeenCalled();
       expect(service.getLastSeenId('conn-1')).toBe(200);
@@ -278,7 +282,33 @@ describe('SlowLogAnalyticsService capture gaps', () => {
       expect(insertedGaps()[0].cause).toBe('server_evicted');
     });
 
-    it('falls back to id-based detection when INFO fails', async () => {
+    it('compares a hole with the last poll of the same source, not of the connection', async () => {
+      lastIdByRun({ 'run-A': 100, 'run-B': 500 });
+      getSlowLog.mockImplementation(serverLog(1, 110));
+      await poll();
+
+      // The connection moves to another node for two polls...
+      getInfo.mockResolvedValue({ server: { run_id: 'run-B' } });
+      getSlowLog.mockImplementation(serverLog(450, 510));
+      now = T0 + INTERVAL;
+      await poll();
+      now = T0 + 2 * INTERVAL;
+      await poll();
+
+      // ...and comes back to the first one, which evicted entries meanwhile.
+      lastIdByRun({ 'run-A': 110, 'run-B': 510 });
+      getInfo.mockResolvedValue({ server: { run_id: 'run-A' } });
+      getSlowLog.mockImplementation(serverLog(283, 410));
+      now = T0 + 3 * INTERVAL;
+      await poll();
+
+      const gaps = insertedGaps().filter((gap) => gap.firstMissingId === 111);
+      expect(gaps).toHaveLength(1);
+      expect(gaps[0].previousPollAt).toBe(T0);
+      expect(gaps[0].cause).toBe('server_evicted');
+    });
+
+    it('falls back to id-based detection when INFO is refused', async () => {
       getInfo.mockRejectedValue(new Error('NOPERM'));
       storage.getLatestSlowLogId.mockResolvedValue(100);
       getSlowLog.mockImplementation(serverLog(1, 110));
@@ -292,19 +322,63 @@ describe('SlowLogAnalyticsService capture gaps', () => {
       expect(service.getLastSeenId('conn-1')).toBe(410);
     });
 
-    it('forgets the run_id when the connection is removed', async () => {
+    it('forgets the poll times when the connection is removed', async () => {
       storage.getLatestSlowLogId.mockResolvedValue(100);
       getSlowLog.mockImplementation(serverLog(1, 110));
       await poll();
       (service as unknown as { onConnectionRemoved(id: string): void }).onConnectionRemoved('conn-1');
 
-      getInfo.mockResolvedValue({ server: { run_id: 'run-B' } });
+      now = T0 + INTERVAL;
       storage.getLatestSlowLogId.mockResolvedValue(110);
       getSlowLog.mockImplementation(serverLog(283, 410));
       await poll();
 
-      // No previous run_id: the id-based path decides, so the hole is still reported.
       expect(insertedGaps()).toHaveLength(1);
+      expect(insertedGaps()[0].previousPollAt).toBeNull();
+      expect(insertedGaps()[0].cause).toBe('monitor_offline');
+    });
+  });
+
+  describe('SLOWLOG RESET', () => {
+    it('records no gap when the log holds fewer entries than slowlog-max-len', async () => {
+      storage.getLatestSlowLogId.mockResolvedValue(100);
+      getSlowLog.mockImplementation(serverLog(1, 110));
+      await poll();
+
+      // Reset after id 110: the counter keeps going, the old entries are gone.
+      now = T0 + INTERVAL;
+      getConfigValue.mockResolvedValue('128');
+      getSlowLog.mockImplementation(serverLog(150, 154));
+      await poll();
+
+      expect(savedIds(1)).toEqual([154, 153, 152, 151, 150]);
+      expect(gapRepo.insert).not.toHaveBeenCalled();
+      expect(service.getLastSeenId('conn-1')).toBe(154);
+    });
+
+    it('still records an eviction when the log is full', async () => {
+      storage.getLatestSlowLogId.mockResolvedValue(100);
+      getSlowLog.mockImplementation(serverLog(1, 110));
+      await poll();
+
+      now = T0 + INTERVAL;
+      getConfigValue.mockResolvedValue('128');
+      getSlowLog.mockImplementation(serverLog(283, 410));
+      await poll();
+
+      expect(insertedGaps().map((gap) => gap.cause)).toEqual(['server_evicted']);
+    });
+
+    it('records the hole as an eviction when slowlog-max-len is unknown', async () => {
+      storage.getLatestSlowLogId.mockResolvedValue(100);
+      getSlowLog.mockImplementation(serverLog(1, 110));
+      await poll();
+
+      now = T0 + INTERVAL;
+      getSlowLog.mockImplementation(serverLog(150, 154));
+      await poll();
+
+      expect(insertedGaps().map((gap) => gap.cause)).toEqual(['server_evicted']);
     });
   });
 

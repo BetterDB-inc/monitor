@@ -12,11 +12,20 @@ export interface Incompatibility {
   category: string;
   title: string;
   detail: string;
+  /**
+   * Execution modes this issue applies to. Omitted means every mode. A
+   * blocking issue only stops execution in the modes it lists.
+   */
+  modes?: ExecutionMode[];
+  awsToolOnly?: boolean;
 }
+
+export type MigrationTargetProfile = 'elasticache_serverless';
 
 export interface MigrationAnalysisRequest {
   sourceConnectionId: string;
-  targetConnectionId: string;
+  targetConnectionId?: string;
+  targetProfile?: MigrationTargetProfile;
   scanSampleSize?: number; // default 10000, range 1000-50000
 }
 
@@ -72,6 +81,7 @@ export interface MigrationAnalysisResult {
   targetDbType?: 'valkey' | 'redis';
   targetDbVersion?: string;
   targetIsCluster?: boolean;
+  targetProfile?: MigrationTargetProfile;
 
   // Key / memory overview
   totalKeys?: number;
@@ -91,6 +101,11 @@ export interface MigrationAnalysisResult {
 
   // Compatibility
   incompatibilities?: Incompatibility[];
+  /**
+   * Blocking issues that apply to at least one execution mode. Issues with
+   * `modes` block only those modes; filter by the selected mode for a
+   * per-mode count (as the execution safety gate does).
+   */
   blockingCount?: number;
   warningCount?: number;
 }
@@ -111,6 +126,14 @@ export type ExecutionJobStatus =
   | 'cancelled';
 
 export type ExecutionMode = 'redis_shake' | 'redis_shake_sync' | 'command';
+
+/**
+ * Whether an issue blocks execution in `mode`. Used by the API safety gate and
+ * the web UI so they can't disagree. Without a mode, any blocker counts.
+ */
+export function blocksMode(issue: Incompatibility, mode?: ExecutionMode): boolean {
+  return issue.severity === 'blocking' && (!mode || !issue.modes || issue.modes.includes(mode));
+}
 
 /**
  * Options that apply only when mode === 'redis_shake_sync'.

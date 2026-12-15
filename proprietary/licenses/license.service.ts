@@ -38,6 +38,8 @@ interface CachedEntitlement {
  */
 export class UnsignedEntitlementError extends Error {}
 
+export const LICENSE_VALIDATION_FAILED = 'Validation failed';
+
 @Injectable()
 export class LicenseService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(LicenseService.name);
@@ -63,6 +65,7 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
   private offlineExpiryTimer: ReturnType<typeof setInterval> | null = null;
   public validationPromise: Promise<EntitlementResponse> | null = null;
   private isValidated = false;
+  private validationThrew = false;
 
   // Signed-token state
   private source: LicenseSource = 'community';
@@ -314,6 +317,7 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
     this.source = 'offline-token';
     this.verifiedClaims = this.offlineClaims;
     this.isValidated = true;
+    this.validationThrew = false;
     this.validationPromise = Promise.resolve(response);
     this.telemetryEnabled = false;
     this.airGapped = true;
@@ -391,6 +395,7 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async validateLicenseBackground(forceOnline = false): Promise<EntitlementResponse> {
+    const epoch = this.stateEpoch;
     try {
       const result = await this.validateLicense(forceOnline);
       this.isValidated = true;
@@ -402,13 +407,20 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
       return result;
     } catch (error) {
       this.logger.warn(`License validation failed: ${(error as Error).message}, remaining in Community tier`);
+      if (this.stateEpoch === epoch) this.validationThrew = true;
       this.isValidated = true;
       this.logger.log('License validation complete (fallback), isValidated=true');
-      return this.getCommunityEntitlement('Validation failed');
+      return this.getCommunityEntitlement(LICENSE_VALIDATION_FAILED);
     }
   }
 
   async validateLicense(forceOnline = false): Promise<EntitlementResponse> {
+    const result = await this.checkEntitlement(forceOnline);
+    this.validationThrew = false;
+    return result;
+  }
+
+  private async checkEntitlement(forceOnline: boolean): Promise<EntitlementResponse> {
     this.enforceOfflineExpiry();
 
     // Offline token with no license key: the token is the sole authority —
@@ -534,7 +546,7 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
       // Downgrade to community — and UPDATE the cache/source so the read-path
       // getters (hasFeature/getLicenseTier/getLicenseInfo) reflect it. Leaving
       // the old paid cache here would serve paid features indefinitely.
-      const community = this.getCommunityEntitlement('Validation failed');
+      const community = this.getCommunityEntitlement(LICENSE_VALIDATION_FAILED);
       this.cache = { response: community, cachedAt: Date.now() };
       this.source = 'community';
       this.verifiedClaims = null;
@@ -862,7 +874,7 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
       info = this.getCommunityEntitlement(
         error instanceof UnsignedEntitlementError
           ? 'Entitlement server did not return a signed token — set LICENSE_ALLOW_UNSIGNED=true for legacy servers'
-          : 'Validation failed',
+          : LICENSE_VALIDATION_FAILED,
       );
     }
 
@@ -878,6 +890,7 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
     this.source = 'online';
     this.validationPromise = Promise.resolve(info);
     this.isValidated = true;
+    this.validationThrew = false;
 
     // checkOnline skips token adoption for candidate keys — persist it now
     // that the key is committed. A token-less validation clears the previous
@@ -1152,15 +1165,18 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
     }
 
     // Wait for validation with timeout
-    const timeout = new Promise<EntitlementResponse>((_, reject) =>
-      setTimeout(() => reject(new Error('License validation timeout')), timeoutMs),
-    );
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<EntitlementResponse>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('License validation timeout')), timeoutMs);
+    });
 
     try {
       return await Promise.race([this.validationPromise, timeout]);
     } catch (error) {
       this.logger.warn(`ensureValidated timeout, using community tier: ${(error as Error).message}`);
       return this.getCommunityEntitlement('Validation timeout');
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -1169,6 +1185,10 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
    */
   isValidationComplete(): boolean {
     return this.isValidated;
+  }
+
+  lastValidationFailed(): boolean {
+    return this.validationThrew || this.getLicenseInfo().error === LICENSE_VALIDATION_FAILED;
   }
 
   // ─────────────────────────────────────────────────────────────
