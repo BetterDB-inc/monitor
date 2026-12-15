@@ -105,6 +105,12 @@ export function incidentDedupKey(payload: WebhookPayload): string {
     const metric = stringField(payload.data, 'metricType');
     if (metric !== undefined) parts.push(metric);
   }
+  // One incident per replica: two diverging replicas of one primary must not
+  // share an incident that the first one to recover would close.
+  if (condition === WebhookEventType.REPLICATION_DIVERGENCE) {
+    const replica = stringField(payload.data, 'replica');
+    if (replica !== undefined) parts.push(replica);
+  }
   return parts.join(':').slice(0, MAX_DEDUP_KEY_LENGTH);
 }
 
