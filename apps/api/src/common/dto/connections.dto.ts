@@ -21,6 +21,7 @@ import type {
   TopologyMembershipOrigin,
   TopologyKind,
   TopologyRole,
+  AgentIdentity,
 } from '@betterdb/shared';
 
 /**
@@ -202,6 +203,35 @@ export class TopologyMembershipDto implements TopologyMembership {
 }
 
 /**
+ * DTO for the platform identity a multi-target agent (OpenEverest) reported for a connection
+ */
+export class AgentIdentityDto implements AgentIdentity {
+  @ApiProperty({ description: 'Platform the agent runs on', enum: ['openeverest'], example: 'openeverest' })
+  platform: 'openeverest';
+
+  @ApiPropertyOptional({ description: 'Kubernetes cluster id (the kube-system namespace UID)', example: '9336879f-70a0-49ff-8b7d-c52428770aa1' })
+  clusterId?: string;
+
+  @ApiProperty({ description: 'OpenEverest cluster name', example: 'main' })
+  cluster: string;
+
+  @ApiProperty({ description: 'Kubernetes namespace of the instance', example: 'databases' })
+  namespace: string;
+
+  @ApiProperty({ description: 'OpenEverest instance name', example: 'orders' })
+  instance: string;
+
+  @ApiProperty({ description: 'Stable node key within the instance (cluster node id, or host:port when standalone)', example: 'e5a1c0b7d2f4' })
+  node: string;
+
+  @ApiPropertyOptional({ description: 'Pod name of the node', example: 'valkey-orders-0-0-0' })
+  nodeName?: string;
+
+  @ApiPropertyOptional({ description: 'Role of the node when the agent last connected', enum: ['primary', 'replica'], example: 'primary' })
+  role?: 'primary' | 'replica';
+}
+
+/**
  * DTO for connection status
  */
 export class ConnectionStatusDto implements ConnectionStatus {
@@ -265,6 +295,9 @@ export class ConnectionStatusDto implements ConnectionStatus {
 
   @ApiPropertyOptional({ description: 'Cluster membership details when this connection was registered as a cluster node', type: TopologyMembershipDto })
   membership?: TopologyMembership;
+
+  @ApiPropertyOptional({ description: 'Platform identity reported by a multi-target agent (OpenEverest); absent on other connections', type: AgentIdentityDto })
+  agentIdentity?: AgentIdentity;
 
   @ApiPropertyOptional({
     description: 'Availability zone per node address (host:port), used where the server reports none; a cluster member carries the map of its seed',

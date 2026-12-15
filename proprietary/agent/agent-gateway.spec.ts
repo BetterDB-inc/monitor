@@ -417,6 +417,19 @@ describe('validateIdentity', () => {
       .toEqual({ platform: 'openeverest', cluster: 'main', namespace: 'db', instance: 'orders', node: '10.0.0.1:6379' });
   });
 
+  it('keeps a primary or replica role', () => {
+    expect(validateIdentity({ ...valid, role: 'primary' })).toEqual({ ...valid, role: 'primary' });
+    expect(validateIdentity({ ...valid, role: 'replica' })).toEqual({ ...valid, role: 'replica' });
+  });
+
+  it.each([
+    ['an unknown role', 'leader'],
+    ['a non-string role', 1],
+    ['an empty role', ''],
+  ])('drops %s without rejecting the identity', (_label, role) => {
+    expect(validateIdentity({ ...valid, role })).toEqual(valid);
+  });
+
   it.each([
     ['not an object', 'openeverest'],
     ['unknown platform', { ...valid, platform: 'other' }],
@@ -445,7 +458,7 @@ describe('AgentGateway identified agents', () => {
 
   const identity = { platform: 'openeverest', cluster: 'main', namespace: 'db', instance: 'vk', node: 'n1', nodeName: 'vk-0' };
 
-  function connectIdentified(gateway: AgentGateway, tokenId: string, node: string): FakeSocket {
+  function connectIdentified(gateway: AgentGateway, tokenId: string, node: string, extra: Record<string, unknown> = {}): FakeSocket {
     const socket = new FakeSocket(true);
     (gateway as unknown as { onConnection: (ws: WebSocket, id: string, name: string) => void }).onConnection(
       socket as unknown as WebSocket,
@@ -457,7 +470,7 @@ describe('AgentGateway identified agents', () => {
       version: '1.0.0',
       capabilities: [],
       valkey: { type: 'valkey', version: '8.0.0', tls: true, cluster: true },
-      identity: { ...identity, node },
+      identity: { ...identity, ...extra, node },
       readOnly: true,
     })));
     return socket;
@@ -479,6 +492,40 @@ describe('AgentGateway identified agents', () => {
     const listed = registry.list().filter((c) => ids.includes(c.id));
     expect(listed.map((c) => c.readOnly)).toEqual([true, true]);
     expect(listed.map((c) => c.name)).toEqual(['db/vk/vk-0', 'db/vk/vk-0']);
+  });
+
+  it('lists each node with its validated identity, and a plain agent without one', async () => {
+    const registry = buildRegistry();
+    const gateway = new AgentGateway({} as never, registry);
+    connectIdentified(gateway, TOKEN_ID, 'n1', { role: 'primary', extra: 'x' });
+    const plain = new FakeSocket(true);
+    (gateway as unknown as { onConnection: (ws: WebSocket, id: string, name: string) => void }).onConnection(
+      plain as unknown as WebSocket, 'tok-plain', 'Agent',
+    );
+    plain.hello();
+    await jest.advanceTimersByTimeAsync(0);
+
+    const id = agentConnectionId(TOKEN_ID, 'OpenEverest', { ...identity, node: 'n1' } as never);
+    const listed = registry.list();
+    expect(listed.find((c) => c.id === id)?.agentIdentity).toEqual({ ...identity, node: 'n1', role: 'primary' });
+    const plainEntry = listed.find((c) => c.id === 'agent-tok-plain');
+    expect(plainEntry).toBeDefined();
+    expect(plainEntry).not.toHaveProperty('agentIdentity');
+  });
+
+  it('replaces a node\'s listed role when it reconnects after a failover', async () => {
+    const registry = buildRegistry();
+    const gateway = new AgentGateway({} as never, registry);
+    const first = connectIdentified(gateway, TOKEN_ID, 'n1', { role: 'primary' });
+    await jest.advanceTimersByTimeAsync(0);
+    first.drop();
+    connectIdentified(gateway, TOKEN_ID, 'n1', { role: 'replica' });
+    await jest.advanceTimersByTimeAsync(0);
+
+    const id = agentConnectionId(TOKEN_ID, 'OpenEverest', { ...identity, node: 'n1' } as never);
+    const listed = registry.list().filter((c) => c.id === id);
+    expect(listed).toHaveLength(1);
+    expect(listed[0].agentIdentity?.role).toBe('replica');
   });
 
   it('closes an agent whose identity is malformed before registering anything', async () => {
