@@ -28,8 +28,13 @@
   `file_search_call`, `web_search_call`, `computer_call`, `mcp_call`, …) are
   not stored — mirrors the `@betterdb/agent-cache` `wrapStream` convention of
   not caching half-executed agent steps. Non-streaming `get_response()`
-  continues to cache tool calls (#149); a stream request can still *hit* such
-  an entry and replays it intact.
+  continues to cache tool calls (#149), but a streamed request treats such an
+  entry as a miss and calls the model: a replayed tool call has no server-side
+  response, so with `auto_previous_response_id` the next turn would send an
+  orphan `function_call_output` that the Responses API rejects.
+- A cache hit reports `last_response_id=None`. `CachedModel` should not be used
+  with `auto_previous_response_id=True` or with runs chained by hand on
+  `last_response_id`.
 - Store runs after the stream is fully delivered; failures log a warning and
   never surface to the caller.
 - Responses with neither text nor a tool call (e.g. reasoning-only) are not stored, on either path.

@@ -360,7 +360,8 @@ Only fully completed responses are stored — truncated (`response.incomplete`),
 failed, cancelled, or early-stopped streams are not, and neither are streams
 containing tool or agent steps (mirrors the `@betterdb/agent-cache`
 `wrapStream` convention). Non-streaming `get_response()` continues to cache
-tool calls, and a streamed request can hit those entries.
+tool calls, but a streamed request never replays a tool-call entry; it is
+treated as a miss and the model is called.
 
 A replayed stream has the same event shape as a live one, carries
 `response.id = None` (same as a non-streamed hit) and counts zero requests in
@@ -371,8 +372,13 @@ Requests that reference server-side context (`previous_response_id`,
 `conversation_id` or a stored `prompt`) bypass the cache on both
 `get_response()` and `stream_response()`: no lookup and no store. The provider
 adds context the cache key cannot see, so the same visible input could need a
-different answer. This includes runs with `auto_previous_response_id=True`
-after the first turn.
+different answer.
+
+A cache hit has no server-side response, so `last_response_id` is `None`
+after a hit. Don't use `CachedModel` with `auto_previous_response_id=True` or
+with runs chained by hand on `last_response_id`: after a hit the next turn
+carries no `previous_response_id`, so the earlier history is not sent. This
+is also why a streamed request never replays a cached tool call.
 
 ### Anthropic
 

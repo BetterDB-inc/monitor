@@ -33,8 +33,12 @@ Limitations
 * Tool-call streams are not stored — mirrors the TypeScript
   ``@betterdb/agent-cache`` v0.11.0 ``wrapStream`` convention of not caching
   half-executed agent steps.  Non-streaming ``get_response()`` continues to
-  cache tool calls; a streamed request can still hit (and replay) a
-  tool-call entry stored by get_response().
+  cache tool calls, but a streamed request never replays a tool-call entry:
+  it is treated as a miss (see ``_is_stream_replayable_hit``).
+* A cache hit has no server-side response, so ``last_response_id`` is
+  ``None`` after a hit on either path. Don't chain runs on
+  ``last_response_id`` / ``previous_response_id`` through a ``CachedModel``:
+  after a hit the next turn has no chain to the earlier history.
 * A streamed hit replays the full Responses event shape (created, per-item and
   per-part added/delta/done, completed). The replayed ``Response`` has
   ``id=None`` (like a non-streamed hit, so ``previous_response_id`` chaining is
@@ -476,6 +480,24 @@ def _is_replayable_hit(cached: Any) -> bool:
     return bool(getattr(cached, "response", None))
 
 
+def _is_stream_replayable_hit(cached: Any) -> bool:
+    """A streamed hit replays final answers only, never tool calls.
+
+    A replayed tool call has no server-side response (``id=None``). With
+    ``auto_previous_response_id`` the Runner then treats the call as already on
+    the server and sends the next turn only the ``function_call_output`` with
+    ``previous_response_id=None``, which the Responses API rejects. Tool-call
+    entries stored by ``get_response()`` are therefore a miss here; the live
+    stream is not stored either (tool streams never are), so the entry is kept.
+    """
+    if not _is_replayable_hit(cached):
+        return False
+    return not any(
+        isinstance(b, dict) and b.get("type") in _TOOL_CALL_BLOCK_TYPES
+        for b in (getattr(cached, "content_blocks", None) or [])
+    )
+
+
 _SERVER_SIDE_CONTEXT_KWARGS = ("conversation_id", "prompt")
 
 
@@ -796,7 +818,7 @@ class CachedModel(_ModelBase):
         cached = await self._check_fail_open(params)
         # Entries without an answer (pre-gate reasoning-only stores) are treated as a miss and overwritten.
         # check() has already counted this as a hit; acceptable for a one-time self-heal.
-        if cached.hit and _is_replayable_hit(cached):
+        if cached.hit and _is_stream_replayable_hit(cached):
             try:
                 replay = _synthesize_stream_events(
                     cached.content_blocks,

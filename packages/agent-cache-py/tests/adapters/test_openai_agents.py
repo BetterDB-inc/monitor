@@ -12,6 +12,7 @@ from betterdb_agent_cache.adapters.openai_agents import (
     CachedModel,
     CachedModelProvider,
     _build_response_usage,  # private, test-only
+    _synthesize_stream_events,  # private, test-only
     prepare_params,
 )
 from betterdb_agent_cache.agent_cache import AgentCache
@@ -693,25 +694,25 @@ async def test_stream_cancelled_does_not_store():
 
 
 @pytest.mark.asyncio
-async def test_stream_hit_replays_nonstream_tool_call():
-    """get_response() may store tool calls (#149); a stream hit must replay them intact."""
+async def test_stream_does_not_replay_nonstream_tool_call():
+    """get_response() may store tool calls (#149); a stream treats them as a miss and
+    calls the model instead of replaying the tool call."""
     cache = _make_cache()
     nonstream = _FakeModel(_make_tool_response("call_9", "get_weather", '{"city":"Berlin"}'))
     await CachedModel(nonstream, cache).get_response(None, "weather?", None, **_DEFAULT_KWARGS)
     assert nonstream.calls == 1
 
-    base = _StreamingFakeModel(events=[])
+    live = _stream_events("live")
+    base = _StreamingFakeModel(live)
     received = await _drain(
         CachedModel(base, cache).stream_response(None, "weather?", None, **_DEFAULT_KWARGS),
     )
 
-    assert base.stream_calls == 0
-    assert received[-1].type == "response.completed"
-    calls = [i for i in received[-1].response.output if getattr(i, "type", None) == "function_call"]
-    assert len(calls) == 1
-    assert calls[0].call_id == "call_9"
-    assert calls[0].name == "get_weather"
-    assert json.loads(calls[0].arguments) == {"city": "Berlin"}
+    assert base.stream_calls == 1
+    assert received == live
+    # The live text answer is stored through the normal miss path.
+    cached = await cache.llm.check(await prepare_params(None, "weather?", "fake-model"))
+    assert [b["text"] for b in cached.content_blocks if b["type"] == "text"] == ["live"]
 
 
 def test_direct_wrapping_is_accepted_by_agent():
@@ -939,9 +940,57 @@ async def test_stream_hit_runner_last_response_id_is_none_and_matches_nonstream(
     assert plain.last_response_id is None
 
 
+class _ToolThenTextModel(_StreamingFakeModel):
+    """Live model: turn 1 streams a real tool call (response id ``resp_live_1``),
+    turn 2 streams text. Records what each turn is sent."""
+
+    def __init__(self) -> None:
+        super().__init__(events=[])
+        self.turns: list[tuple[str | None, list]] = []
+
+    def get_retry_advice(self, request):
+        return None
+
+    async def stream_response(self, system_instructions, input, *args,
+                              previous_response_id=None, **kwargs):
+        from openai.types.responses import (
+            ResponseCompletedEvent,
+            ResponseFunctionToolCall,
+            ResponseOutputItemDoneEvent,
+        )
+        from openai.types.responses.response import Response
+
+        self.stream_calls += 1
+        items = list(input) if isinstance(input, list) else [{"role": "user", "content": input}]
+        self.turns.append((previous_response_id, items))
+        if self.stream_calls > 1:
+            for event in _real_text_events("done"):
+                yield event
+            return
+        call = ResponseFunctionToolCall(
+            type="function_call", id="fc_1", call_id="call_1", name="get_weather",
+            arguments='{"city":"Berlin"}', status="completed",
+        )
+        final = Response(
+            id="resp_live_1", object="response", created_at=0, model="fake-model",
+            output=[call], parallel_tool_calls=False, tool_choice="auto", tools=[],
+            status="completed", usage=_build_response_usage(3, 4),
+        )
+        yield ResponseOutputItemDoneEvent.model_construct(
+            type="response.output_item.done", output_index=0, item=call, sequence_number=0,
+        )
+        yield ResponseCompletedEvent(type="response.completed", response=final, sequence_number=1)
+
+
+def _item_type(item) -> str | None:
+    return item.get("type") if isinstance(item, dict) else getattr(item, "type", None)
+
+
 @pytest.mark.asyncio
-async def test_stream_hit_tool_replay_next_turn_does_not_send_fake_previous_response_id():
-    """Hit replays a tool call; the next turn must not send a bogus previous_response_id."""
+async def test_stream_tool_call_entry_is_not_replayed_with_auto_previous_response_id():
+    """A cached tool call must not be replayed on the stream path: with
+    auto_previous_response_id the next turn would carry previous_response_id=None and
+    only an orphan function_call_output, which the Responses API rejects."""
     import inspect
 
     from agents import Agent, RunConfig, Runner, function_tool
@@ -963,7 +1012,7 @@ async def test_stream_hit_tool_replay_next_turn_does_not_send_fake_previous_resp
         _FakeModel(_make_tool_response("call_1", "get_weather", '{"city":"Berlin"}')), cache,
     ).get_response(*params_args, **_DEFAULT_KWARGS)
 
-    model = _PrevIdRecordingModel(final_text="done")  # turn 2 is a real miss
+    model = _ToolThenTextModel()
     result = Runner.run_streamed(
         Agent(name="A", model=CachedModel(model, cache), tools=[get_weather]),
         "weather?",
@@ -973,9 +1022,16 @@ async def test_stream_hit_tool_replay_next_turn_does_not_send_fake_previous_resp
     async for _ in result.stream_events():
         pass
 
-    assert tool_calls == ["Berlin"]  # replayed tool call executed exactly once
     assert result.final_output == "done"
-    assert model.previous_response_ids == [None]  # never "betterdb-cache"
+    assert tool_calls == ["Berlin"]
+    assert model.stream_calls == 2  # turn 1 was not served from the tool-call entry
+
+    (prev_1, input_1), (prev_2, input_2) = model.turns
+    assert prev_1 is None
+    assert any(_item_type(i) in (None, "message") for i in input_1)  # the user message
+    # Turn 2 chains on the live turn-1 response, so its tool output is not orphaned.
+    assert prev_2 == "resp_live_1"
+    assert [_item_type(i) for i in input_2] == ["function_call_output"]
 
 
 # ---------------------------------------------------------------------------
@@ -1336,13 +1392,17 @@ async def test_stream_hit_event_shape_matches_live_stream():
 
 
 @pytest.mark.asyncio
-async def test_stream_hit_tool_call_event_shape():
+async def test_synthesized_tool_call_event_shape():
+    """The synthesizer still emits the live shape for function calls (stream hits no
+    longer replay tool-call entries, so drive it directly)."""
     cache = _make_cache()
     await CachedModel(
         _FakeModel(_make_tool_response("call_9", "get_weather", '{"city":"Berlin"}')), cache,
     ).get_response(None, "weather?", None, **_DEFAULT_KWARGS)
-    received = await _drain(CachedModel(_StreamingFakeModel(events=[]), cache)
-                            .stream_response(None, "weather?", None, **_DEFAULT_KWARGS))
+    cached = await cache.llm.check(await prepare_params(None, "weather?", "fake-model"))
+    received = _synthesize_stream_events(
+        cached.content_blocks, cached.response, 0, 0, "fake-model",
+    )
     types = [e.type for e in received]
     assert types[:2] == ["response.created", "response.in_progress"]
     assert types[-1] == "response.completed"
