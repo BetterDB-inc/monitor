@@ -36,6 +36,7 @@ function nodeFacts(nodes: PlacementNodeRead[]): PlacementNodeFacts {
     persistence: each({ forkRunning: false }),
     replication: { s1: { replicasInSync: true }, t1: { replicasInSync: true } },
     pingP50Ms: each(1),
+    memory: each({ usedBytes: 0, maxBytes: 0, policy: 'noeviction' }),
   };
 }
 

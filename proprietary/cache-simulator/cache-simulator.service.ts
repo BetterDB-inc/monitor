@@ -34,20 +34,36 @@ export class CacheSimulatorService {
   ) {}
 
   async snapshot(connectionId: string, refresh = false): Promise<CacheSimulatorSnapshot> {
-    this.prune();
     const client = this.registry.get(connectionId);
-    const running = this.jobs.get(connectionId);
-    if (running) return this.inProgress(running);
-    const starting = this.starting.get(connectionId);
-    if (starting) return starting;
-    const cached = this.results.get(connectionId);
-    if (cached && !refresh && Date.now() < cached.expiresAt) return cached.snapshot;
+    const existing = this.existing(connectionId, refresh);
+    if (existing) return existing;
     const name = this.registry.getConfig(connectionId)?.name ?? connectionId;
     const promise = this.start(connectionId, { id: connectionId, name, client }).finally(() => {
       this.starting.delete(connectionId);
     });
     this.starting.set(connectionId, promise);
     return promise;
+  }
+
+  /** Current job or cached result for the instance; never starts sampling. Null when there is neither. */
+  async current(connectionId: string): Promise<CacheSimulatorSnapshot | null> {
+    this.registry.get(connectionId);
+    return this.existing(connectionId, false) ?? null;
+  }
+
+  /** Running job, starting job, or (unless `skipCache`) an unexpired cached result. */
+  private existing(
+    connectionId: string,
+    skipCache: boolean,
+  ): CacheSimulatorSnapshot | Promise<CacheSimulatorSnapshot> | undefined {
+    this.prune();
+    const running = this.jobs.get(connectionId);
+    if (running) return this.inProgress(running);
+    const starting = this.starting.get(connectionId);
+    if (starting) return starting;
+    const cached = this.results.get(connectionId);
+    if (cached && !skipCache && Date.now() < cached.expiresAt) return cached.snapshot;
+    return undefined;
   }
 
   private async start(connectionId: string, seed: ScanNode): Promise<CacheSimulatorSnapshot> {

@@ -479,6 +479,7 @@ const ANOMALY_EVENT_WIDTH = 33;
 const ANOMALY_EVENT_ON_CONFLICT = `ON CONFLICT (id) DO UPDATE SET
         correlation_id = COALESCE(EXCLUDED.correlation_id, anomaly_events.correlation_id),
         related_metrics = COALESCE(EXCLUDED.related_metrics, anomaly_events.related_metrics),
+        message = COALESCE(EXCLUDED.message, anomaly_events.message),
         scope_id = COALESCE(anomaly_events.scope_id, EXCLUDED.scope_id),
         replica_addr = COALESCE(EXCLUDED.replica_addr, anomaly_events.replica_addr),
         node_addr = COALESCE(EXCLUDED.node_addr, anomaly_events.node_addr),
@@ -489,9 +490,9 @@ const ANOMALY_EVENT_ON_CONFLICT = `ON CONFLICT (id) DO UPDATE SET
         kind = COALESCE(anomaly_events.kind, EXCLUDED.kind),
         retry_trigger = COALESCE(anomaly_events.retry_trigger, EXCLUDED.retry_trigger),
         fleet_episode_id = COALESCE(anomaly_events.fleet_episode_id, EXCLUDED.fleet_episode_id),
-        cluster_wide = COALESCE(anomaly_events.cluster_wide, EXCLUDED.cluster_wide),
-        affected_connections = COALESCE(anomaly_events.affected_connections, EXCLUDED.affected_connections),
-        scope_connections = COALESCE(anomaly_events.scope_connections, EXCLUDED.scope_connections),
+        cluster_wide = COALESCE(EXCLUDED.cluster_wide, anomaly_events.cluster_wide),
+        affected_connections = COALESCE(EXCLUDED.affected_connections, anomaly_events.affected_connections),
+        scope_connections = COALESCE(EXCLUDED.scope_connections, anomaly_events.scope_connections),
         fleet_joined_late = COALESCE(anomaly_events.fleet_joined_late, EXCLUDED.fleet_joined_late),
         resolved = anomaly_events.resolved OR EXCLUDED.resolved,
         resolved_at = COALESCE(anomaly_events.resolved_at, EXCLUDED.resolved_at),
@@ -2111,6 +2112,22 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       CREATE INDEX IF NOT EXISTS idx_anomaly_events_connection_id ON anomaly_events(connection_id);
       CREATE INDEX IF NOT EXISTS idx_anomaly_events_created_at ON anomaly_events(created_at);
 
+      CREATE OR REPLACE FUNCTION anomaly_event_node_id(raw TEXT) RETURNS TEXT
+      LANGUAGE plpgsql IMMUTABLE STRICT AS $node_id$
+      DECLARE
+        parsed JSONB;
+      BEGIN
+        parsed := raw::jsonb;
+        IF jsonb_typeof(parsed) = 'object'
+          AND jsonb_typeof(parsed -> 'nodeId') = 'string'
+          AND jsonb_typeof(parsed -> 'address') = 'string' THEN
+          RETURN parsed ->> 'nodeId';
+        END IF;
+        RETURN NULL;
+      EXCEPTION WHEN data_exception THEN
+        RETURN NULL;
+      END $node_id$;
+
       -- Bulk-Delete Audit Table (one row per execute run of the SCANDEL-style tool)
       CREATE TABLE IF NOT EXISTS bulk_delete_audits (
         id TEXT PRIMARY KEY,
@@ -3295,7 +3312,12 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     const params: any[] = [];
     let paramIndex = 1;
 
-    if (options.connectionId) {
+    if (options.connectionId && options.aboutNode?.connectionIds.length) {
+      conditions.push(
+        `(connection_id = $${paramIndex++} OR (connection_id = ANY($${paramIndex++}) AND anomaly_event_node_id(node) = $${paramIndex++}))`,
+      );
+      params.push(options.connectionId, options.aboutNode.connectionIds, options.aboutNode.nodeId);
+    } else if (options.connectionId) {
       conditions.push(`connection_id = $${paramIndex++}`);
       params.push(options.connectionId);
     }

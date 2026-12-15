@@ -37,6 +37,8 @@ export interface TargetStatus {
 export interface CloudSettings {
   url: string;
   token: string;
+  dashboardUrl?: string;
+  dashboardUrlRejected?: boolean;
 }
 
 export interface InstanceTargetOptions {
@@ -337,6 +339,7 @@ export class InstanceTarget {
       instance: this.options.ref.instance,
       node: node.id,
       nodeName: name,
+      role: node.role,
     };
     const run: NodeRun = { node, name, agent: null };
     this.nodes.set(node.id, run);

@@ -33,6 +33,7 @@ export interface SettingsView {
   url: string;
   tokenSet: boolean;
   dashboardUrl: string | null;
+  dashboardUrlSource: 'configured' | 'derived' | 'rejected' | 'none';
   source: 'secret' | 'env' | 'none';
 }
 

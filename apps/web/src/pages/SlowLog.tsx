@@ -235,6 +235,22 @@ export function SlowLog() {
   const showCommandLogBanner = !hasCommandLog && (Boolean(commandLogReason) || bothMissing);
   const FALLBACK_REASON = 'Not exposed by this server.';
 
+  // The live view only holds what the server has in memory, which is empty
+  // after a restart or a reset even though earlier entries are stored. A
+  // request that is still pending or has failed returns no array, and says
+  // nothing about the server's log.
+  const liveLog = hasCommandLog
+    ? {
+        slow: liveCommandLogSlow,
+        'large-request': liveCommandLogLargeRequest,
+        'large-reply': liveCommandLogLargeReply,
+      }[activeTab]
+    : liveSlowLog;
+  const liveEmptyMessage =
+    !useStoredData && !clientFilter && Array.isArray(liveLog)
+      ? "The server's log is empty right now. Entries stored earlier are under Worst offenders, or pick a time range."
+      : undefined;
+
   const content = (
     <div className="space-y-6">
       <div className="flex items-center justify-between">
@@ -369,6 +385,7 @@ export function SlowLog() {
                   hasMore: hasMoreEntries,
                   onPageChange: setPage,
                 } : undefined}
+                emptyMessage={liveEmptyMessage}
               />
             )}
           </CardContent>
@@ -432,7 +449,7 @@ export function SlowLog() {
             {viewMode === 'patterns' && slowLogPatternAnalysis ? (
               <SlowLogPatternAnalysisView analysis={slowLogPatternAnalysis} />
             ) : (
-              <SlowLogTable entries={filteredSlowLog} />
+              <SlowLogTable entries={filteredSlowLog} emptyMessage={liveEmptyMessage} />
             )}
           </CardContent>
         </Card>

@@ -350,6 +350,13 @@ used_cpu_user:20.3\r
       // Should still return results from other nodes
       expect(Array.isArray(result)).toBe(true);
     });
+
+    it('asks the given connection\'s nodes', async () => {
+      await service.getClusterClients('conn-2');
+
+      expect(mockDiscoveryService.discoverNodes).toHaveBeenCalledWith('conn-2');
+      expect(mockDiscoveryService.getNodeConnection).toHaveBeenCalledWith(expect.any(String), 'conn-2');
+    });
   });
 
   describe('getClusterCommandlog', () => {
@@ -395,6 +402,13 @@ used_cpu_user:20.3\r
       const result = await service.getClusterCommandlog('slow', 100);
 
       expect(Array.isArray(result)).toBe(true);
+    });
+
+    it('asks the given connection\'s nodes', async () => {
+      await service.getClusterCommandlog('slow', 100, 'conn-2');
+
+      expect(mockDiscoveryService.discoverNodes).toHaveBeenCalledWith('conn-2');
+      expect(mockDiscoveryService.getNodeConnection).toHaveBeenCalledWith(expect.any(String), 'conn-2');
     });
   });
 
@@ -461,6 +475,12 @@ used_cpu_user:20.3\r
 
       expect(info).toBeDefined();
       expect(typeof info).toBe('object');
+    });
+
+    it('asks the given connection\'s node', async () => {
+      await service.getNodeInfo('node1', 'conn-2');
+
+      expect(mockDiscoveryService.getNodeConnection).toHaveBeenCalledWith('node1', 'conn-2');
     });
   });
 

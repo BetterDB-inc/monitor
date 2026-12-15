@@ -1,7 +1,8 @@
 // Finds the nodes behind an OpenEverest Valkey instance. provider-valkey always
 // runs cluster-enabled, so the seed address (the headless or primary Service)
 // is asked for CLUSTER SHARDS (CLUSTER NODES on servers without it) and the
-// agent then opens one connection per node, by IP, with no redirect handling:
+// agent then opens one connection per node, at the endpoint the node announces
+// (its IP when it announces none), with no redirect handling:
 // each node is monitored as itself, the way the Monitor already treats
 // directly-connected cluster members.
 

@@ -11,6 +11,7 @@ import { EmptyState } from '../components/ui/empty-state';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../components/ui/table';
 import { LineChart, Line, BarChart, Bar, AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, Legend } from 'recharts';
 import { DoctorCard } from '../components/DoctorCard';
+import { ProxyNotice } from '../components/ProxyNotice';
 import { DateRangePicker, DateRange } from '../components/ui/date-range-picker';
 import { dateRangeFromParams } from '../components/ui/date-range';
 import type { LatencyEvent } from '../types/metrics';
@@ -41,7 +42,7 @@ export function Latency() {
   const [selectedCommand, setSelectedCommand] = useState<string | null>(null);
   const { data: historyData = [], isLoading: historyLoading, error: historyErrorObj } = useLatencyHistory(selectedEvent, currentConnection?.id);
   const historyError = historyErrorObj?.message ?? null;
-  const { data: doctorReport, isLoading: doctorLoading } = useLatencyDoctor(currentConnection?.id);
+  const { data: doctorReport, isLoading: doctorLoading, error: doctorError } = useLatencyDoctor(currentConnection?.id);
 
   // Time filter state — initialise from URL ?start=&end= (epoch ms)
   const [dateRange, setDateRange] = useState<DateRange | undefined>(() =>
@@ -107,9 +108,13 @@ export function Latency() {
     return `${(latency / 1000000).toFixed(2)}s`;
   };
 
+  // LATENCY LATEST and LATENCY HISTORY report milliseconds; only the
+  // LATENCY HISTOGRAM buckets are microseconds.
+  const formatEventLatency = (latencyMs: number) => formatLatency(latencyMs * 1000);
+
   const chartData = historyData.map(entry => ({
     time: new Date(entry.timestamp * 1000).toLocaleTimeString(),
-    latency: entry.latency / 1000,
+    latency: entry.latency,
   }));
 
   const calculatePercentiles = (histogram: { [bucket: string]: number }) => {
@@ -179,10 +184,18 @@ export function Latency() {
         <DateRangePicker value={dateRange} onChange={setDateRange} />
       </div>
 
+      {currentConnection?.capabilities?.isProxy && (
+        <ProxyNotice>
+          valkey-proxy doesn't answer LATENCY, so latency events, the doctor and the command histograms aren't
+          available here. Add the cluster's nodes as connections to see them.
+        </ProxyNotice>
+      )}
+
       <DoctorCard
         title="Latency Doctor"
         report={doctorReport}
         isLoading={doctorLoading}
+        error={doctorError}
       />
 
       <Card>
@@ -207,7 +220,7 @@ export function Latency() {
                     className={`cursor-pointer ${selectedEvent === event.eventName ? 'bg-muted' : ''}`}
                   >
                     <TableCell className="font-medium">{event.eventName}</TableCell>
-                    <TableCell className="font-mono">{formatLatency(event.latency)}</TableCell>
+                    <TableCell className="font-mono">{formatEventLatency(event.latency)}</TableCell>
                     <TableCell>{new Date(event.timestamp * 1000).toLocaleString()}</TableCell>
                   </TableRow>
                 ))

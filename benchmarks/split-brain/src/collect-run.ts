@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { collectTrial } from './collect';
-import { assertPinned, pinStamp } from './product';
+import { assertPinned, pinStamp, writeResultsPin } from './product';
 import { readTrace, traceFiles } from './trace';
 
 export async function collectChunk(outFile: string, files: string[]): Promise<void> {
@@ -19,7 +19,7 @@ export async function collectChunk(outFile: string, files: string[]): Promise<vo
 }
 
 export async function collectAll(runDir: string, outDir: string, jobs: number, only: string[] | null): Promise<string> {
-  assertPinned();
+  const pin = assertPinned();
   const files = traceFiles(runDir).filter((file) => !only || only.some((name) => file.includes(`/${name}/`)));
   if (files.length === 0) throw new Error(`no recordings under ${runDir}`);
   mkdirSync(outDir, { recursive: true });
@@ -49,6 +49,7 @@ export async function collectAll(runDir: string, outDir: string, jobs: number, o
     });
   const outFile = join(outDir, 'trials.jsonl.gz');
   writeFileSync(outFile, gzipSync(lines.join('\n'), { level: 9 }));
+  writeResultsPin(outDir, pin);
   for (const part of parts) rmSync(part);
   return outFile;
 }

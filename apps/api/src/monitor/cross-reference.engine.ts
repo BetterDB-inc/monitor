@@ -21,6 +21,8 @@ const TOP_KEYS = 10;
 export interface CrossReferenceInput {
   sessionId: string;
   baseline: BaselineWindow;
+  /** The session row, when the caller already read it (skips a second lookup). */
+  session?: StoredCaptureSession;
 }
 
 export interface NewShape {
@@ -114,7 +116,7 @@ export class CrossReferenceEngine {
   ) {}
 
   async compute(input: CrossReferenceInput): Promise<CrossReferenceResult> {
-    const session = await this.storage.getCaptureSession(input.sessionId);
+    const session = input.session ?? (await this.storage.getCaptureSession(input.sessionId));
     if (!session) {
       throw new Error(`Session ${input.sessionId} not found`);
     }

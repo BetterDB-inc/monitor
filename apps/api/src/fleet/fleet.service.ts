@@ -105,15 +105,22 @@ export class FleetService {
       };
     });
 
+    const isWaiting = (index: number) =>
+      settled[index].status === 'fulfilled' && waiting.has(instances[index].connectionId);
+
     const withSeeds = instances.map((instance, index) => {
       const seedId = listed[index].membership?.seedId;
       const seedName = seedId ? this.connectionRegistry.getConfig(seedId)?.name : undefined;
-      return seedName ? { ...instance, clusterSeedName: seedName } : instance;
+      const agentIdentity = listed[index].agentIdentity;
+      return {
+        ...instance,
+        ...(seedName ? { clusterSeedName: seedName } : {}),
+        ...(agentIdentity ? { agentIdentity } : {}),
+        ...(isWaiting(index) ? { waiting: true } : {}),
+      };
     });
 
-    const counted = withSeeds.filter(
-      (instance, index) => !(settled[index].status === 'fulfilled' && waiting.has(instance.connectionId)),
-    );
+    const counted = withSeeds.filter((_instance, index) => !isWaiting(index));
     const upCount = counted.filter((i) => i.status === 'up').length;
     const overallStatus: FleetOverallStatus =
       counted.length === 0

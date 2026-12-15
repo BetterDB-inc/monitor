@@ -71,7 +71,7 @@ Advanced monitoring events for anomaly detection and performance tracking:
 
 | Event | Description | Trigger Condition |
 |-------|-------------|-------------------|
-| `slowlog.threshold` | Slow query detected | Slowlog count exceeds configured threshold |
+| `slowlog.threshold` | Slow query detected | New slow log entries in the last 5 minutes reach the configured threshold |
 | `replication.lag` | Replication lag detected | Replica lag exceeds acceptable threshold |
 | `replication.divergence` | Replica falling behind | A replica's byte gap to the primary keeps growing, stays far behind, or stops draining |
 | `replication.recovered` | Replica divergence closed | A diverged replica is back under the alert thresholds, or a divergence left open by a restart was resolved |
@@ -421,11 +421,23 @@ Escalation of an open edge, after clients start receiving `MISCONF`:
 ```json
 {
   "slowlogCount": 150,
+  "windowSeconds": 300,
   "threshold": 100,
-  "message": "Slowlog count (150) exceeds threshold (100)",
+  "message": "150 new slow log entries in the last 5 minutes (threshold 100)",
   "timestamp": 1706457600000
 }
 ```
+
+`slowlogCount` is the number of entries added to the slow log in the last `windowSeconds` (300), not the length of the log. `SLOWLOG LEN` only goes down on `SLOWLOG RESET`: once a server has had as many slow commands as `slowlog-max-len` (128 by default), it stays at that number. The alert counts new entries the same way slow log anomaly detection does:
+
+- BetterDB's own clients are left out, and so is anything matched by [`ANOMALY_SLOWLOG_IGNORE_CLIENT_PREFIXES` or `ANOMALY_SLOWLOG_IGNORE_COMMANDS`](configuration.md).
+- Entries dropped from the log before BetterDB read them are estimated, so a burst larger than the log is not capped at its size.
+- Entries already in the log when BetterDB first reads a server are not counted. This includes entries logged while BetterDB was not running.
+- The slow log is read every 30 seconds, so an alert can take that long.
+
+The alert fires when the count reaches the threshold, and can fire again after the count has dropped below 90% of it (see `hysteresisFactor`).
+
+**Upgrading.** Before this change the threshold was compared with `SLOWLOG LEN`. A threshold you set keeps its number and now means new entries in 5 minutes, so check any value you chose to match the size of the log.
 
 #### replication.lag (Pro)
 
@@ -692,6 +704,27 @@ Fires once per connection and reason when a footprint collection finds LMCache a
   "noTtlRatio": 1,
   "evictedKeysDelta": null,
   "message": "LMCache keys have no TTL under volatile-lru; Valkey cannot evict them",
+  "timestamp": 1735689600000,
+  "instance": { "host": "valkey.example.com", "port": 6379 }
+}
+```
+
+#### latency.regression.detected (Pro)
+
+Fires when a command's P99 latency regresses after an upgrade or degrades for a sustained period. `basis` says how the P99s were measured: `interval` (`LATENCY HISTOGRAM` deltas pooled per command until a sample holds at least 1,000 calls, estimated inside factor-2 buckets) or `cumulative` (`INFO latencystats` since server start, used when the connection has no usable histogram data; `+latency|histogram` enables `interval`). `runbook` differs by basis: cumulative findings point to `GET /metrics/latencystats/history`; interval findings point to the stored histograms instead, because that endpoint is cumulative. The first step names the `X-Connection-Id` header to send, with the ID of the affected connection (`env-default` in the example).
+
+```json
+{
+  "kind": "sustained_degradation",
+  "currentVersion": "8.1.0",
+  "commands": [
+    { "command": "hmget", "baselineP99Us": 2000, "currentP99Us": 6000, "degradationFactor": 3, "callsPerMin": 120 }
+  ],
+  "topologyRefreshCorrelated": false,
+  "basis": "interval",
+  "prefetchBatchMaxSize": null,
+  "runbook": ["This finding uses pooled per-interval P99s (at least 1,000 calls each) from consecutive LATENCY HISTOGRAM snapshots: compare the bucket deltas of each command before and after the change via GET /latency-analytics/histograms with the X-Connection-Id header set to env-default (and startTime, endTime, limit). GET /metrics/latencystats/history is cumulative since server start and can look flat for this regression."],
+  "message": "Sustained P99 latency degradation: hmget p99 6.0ms (baseline 2.0ms, 3.0x).",
   "timestamp": 1735689600000,
   "instance": { "host": "valkey.example.com", "port": 6379 }
 }
@@ -1309,7 +1342,7 @@ Override default alert thresholds per webhook. This enables different notificati
 | `memoryCriticalPercent` | integer | 90 | `memory.critical` |
 | `connectionCriticalPercent` | integer | 90 | `connection.critical` |
 | `complianceMemoryPercent` | integer | 80 | `compliance.alert` |
-| `slowlogCount` | integer | 100 | `slowlog.threshold` |
+| `slowlogCount` | integer | 100 | `slowlog.threshold` (new entries in 5 minutes) |
 | `replicationLagSeconds` | integer | 10 | `replication.lag` |
 | `latencySpikeMs` | integer | 0 (auto) | `latency.spike` |
 | `connectionSpikeCount` | integer | 0 (auto) | `connection.spike` |
@@ -1381,7 +1414,7 @@ The following events use configurable thresholds with hysteresis:
 |-------|-------------------|------------|
 | `memory.critical` | 90% | `memoryCriticalPercent` |
 | `connection.critical` | 90% | `connectionCriticalPercent` |
-| `slowlog.threshold` (Pro) | 100 entries | `slowlogCount` |
+| `slowlog.threshold` (Pro) | 100 new entries in 5 minutes | `slowlogCount` |
 | `replication.lag` (Pro) | 10 seconds | `replicationLagSeconds` |
 | `latency.spike` (Pro) | 0 (auto) | `latencySpikeMs` |
 | `connection.spike` (Pro) | 0 (auto) | `connectionSpikeCount` |
