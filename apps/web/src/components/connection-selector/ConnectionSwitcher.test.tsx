@@ -733,6 +733,33 @@ describe('ConnectionSwitcher OpenEverest instance grouping', () => {
     expect(within(group('databases/orders')).getAllByRole('option')).toHaveLength(6);
   });
 
+  it('offers no collapse toggle on the group held open by the current connection', () => {
+    open([plain, ...orders], orders[3]);
+    const header = within(group('databases/orders'));
+    expect(header.queryByRole('button', { name: /6 nodes/i })).toBeNull();
+    expect(header.getByText('6 nodes')).toBeInTheDocument();
+    expect(header.getAllByRole('option')).toHaveLength(6);
+  });
+
+  it('keeps the user\'s last expand or collapse after the current connection leaves the group', () => {
+    const view = render(<ConnectionSwitcher connections={[plain, ...orders]} current={plain} onSelect={onSelect} />);
+    fireEvent.click(screen.getByRole('combobox'));
+    fireEvent.click(within(group('databases/orders')).getByRole('button', { name: /6 nodes/i }));
+    expect(within(group('databases/orders')).getAllByRole('option')).toHaveLength(6);
+
+    view.rerender(<ConnectionSwitcher connections={[plain, ...orders]} current={orders[0]} onSelect={onSelect} />);
+    expect(within(group('databases/orders')).queryByRole('button', { name: /6 nodes/i })).toBeNull();
+    view.rerender(<ConnectionSwitcher connections={[plain, ...orders]} current={plain} onSelect={onSelect} />);
+    const toggle = within(group('databases/orders')).getByRole('button', { name: /6 nodes/i });
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(within(group('databases/orders')).getAllByRole('option')).toHaveLength(6);
+
+    fireEvent.click(toggle);
+    view.rerender(<ConnectionSwitcher connections={[plain, ...orders]} current={orders[0]} onSelect={onSelect} />);
+    view.rerender(<ConnectionSwitcher connections={[plain, ...orders]} current={plain} onSelect={onSelect} />);
+    expect(within(group('databases/orders')).queryAllByRole('option')).toHaveLength(0);
+  });
+
   it('leaves out the role badge when the agent did not send a role', () => {
     open([node('orders', 0, 0, undefined)], plain);
     fireEvent.click(within(group('databases/orders')).getByRole('button', { name: /1 nodes/i }));

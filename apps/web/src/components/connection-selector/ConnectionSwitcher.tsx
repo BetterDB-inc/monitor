@@ -177,7 +177,7 @@ export function ConnectionSwitcher({
         key: entry.key,
         identity: entry.identity,
         total: instanceTotals.get(entry.key) ?? entry.members.length,
-        collapsible: !searching,
+        collapsible: !searching && entry.key !== currentGroup,
         expanded: isOpen,
         rows: isOpen
           ? entry.members.map((member) => ({
@@ -475,6 +475,11 @@ export function ConnectionSwitcher({
                           />
                           {section.total} nodes
                         </button>
+                      ) : query.trim() === '' ? (
+                        <span className="flex items-center gap-0.5 px-1 text-[10px] text-muted-foreground">
+                          <ChevronRightIcon aria-hidden className="w-3 h-3 rotate-90" />
+                          {section.total} nodes
+                        </span>
                       ) : null}
                       <span className="min-w-0 truncate px-1 font-medium">
                         {instanceGroupLabel(section.identity)}
