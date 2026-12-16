@@ -8,6 +8,12 @@ export interface DatabaseConfig {
   port: number;
   username: string;
   password: string;
+  /**
+   * DB_NODE_USERNAME / DB_NODE_PASSWORD: data-node credentials when DB_HOST is
+   * a Sentinel. Unset means the data nodes log in like the seed.
+   */
+  nodeUsername?: string;
+  nodePassword?: string;
   type: 'valkey' | 'redis' | 'auto';
   tls: boolean;
   /** Custom CA / client certificate for the env-configured connection (DB_TLS_*_FILE). */
@@ -100,6 +106,8 @@ export default (): AppConfig => ({
     port: parseInt(process.env.DB_PORT || '6379', 10),
     username: process.env.DB_USERNAME || 'default',
     password: process.env.DB_PASSWORD || '',
+    nodeUsername: process.env.DB_NODE_USERNAME,
+    nodePassword: process.env.DB_NODE_PASSWORD,
     type: (process.env.DB_TYPE as 'valkey' | 'redis' | 'auto') || 'auto',
     // Enable TLS for the env-configured default connection (e.g. Aiven,
     // ElastiCache Serverless, or any managed provider that requires

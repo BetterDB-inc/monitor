@@ -15285,7 +15285,7 @@ export class AnomalyService
 
   private static readonly FANOUT_GAP_NOTICES: Partial<Record<FanoutCoverageReason, string>> = {
     no_sentinel_credentials:
-      'the connection has no data-node credentials. Set nodeUsername/nodePassword ("Data node credentials" in the connection form), or "Connect to data nodes without a username" with an empty password when the data nodes need no AUTH.',
+      'the connection has no data-node credentials. Set nodeUsername/nodePassword ("Data node credentials" in the connection form, or DB_NODE_USERNAME/DB_NODE_PASSWORD for the connection from the environment), or "Connect to data nodes without a username" with an empty password when the data nodes need no AUTH.',
     sentinel_credentials_unreadable:
       'its stored data-node password could not be decrypted. Check that ENCRYPTION_KEY is set to the key the connection was saved with.',
     connection_secrets_unreadable:

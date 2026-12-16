@@ -40,6 +40,9 @@ function sameTlsMaterial(a: DatabaseConnectionConfig['tlsConfig'], b: DatabaseCo
 }
 
 export const CHILD_CONNECT_TIMEOUT_MS = 10_000;
+// Backoff for retrying an env default connection that failed at boot.
+export const ENV_DEFAULT_RETRY_MIN_MS = 5_000;
+export const ENV_DEFAULT_RETRY_MAX_MS = 60_000;
 
 export type ConnectionRemovalListener = (id: string) => void | Promise<void>;
 
@@ -145,6 +148,9 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
   // Nothing derived from them may be written while in this state: it would land
   // in storage as plaintext. Children discovered from such a seed join the set.
   private readonly memoryOnlySecrets = new Set<string>();
+  private envDefaultRetry: NodeJS.Timeout | null = null;
+  private envDefaultRetryDelayMs = ENV_DEFAULT_RETRY_MIN_MS;
+  private destroyed = false;
 
   constructor(
     @Inject('STORAGE_CLIENT') private readonly storage: StoragePort,
@@ -171,6 +177,11 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
   }
 
   async onModuleDestroy(): Promise<void> {
+    this.destroyed = true;
+    if (this.envDefaultRetry) {
+      clearTimeout(this.envDefaultRetry);
+      this.envDefaultRetry = null;
+    }
     this.logger.log('Shutting down connection registry...');
     const disconnectPromises: Promise<void>[] = [];
 
@@ -225,6 +236,7 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
           port: dbConfig?.port || 0,
           error: errorMsg,
         });
+        this.scheduleEnvDefaultRetry();
       }
     } else {
       for (const config of savedConnections) {
@@ -355,6 +367,47 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
+   * The env default is only persisted once it connects, so a DB_HOST that is
+   * unreachable at boot (a database that starts after BetterDB, or a network
+   * that is not up yet) would stay unmonitored until a restart. Retry it in the
+   * background with a doubling delay capped at ENV_DEFAULT_RETRY_MAX_MS.
+   */
+  private scheduleEnvDefaultRetry(): void {
+    if (this.destroyed || this.envDefaultRetry) return;
+    const delay = this.envDefaultRetryDelayMs;
+    this.envDefaultRetryDelayMs = Math.min(delay * 2, ENV_DEFAULT_RETRY_MAX_MS);
+    this.envDefaultRetry = setTimeout(() => {
+      this.envDefaultRetry = null;
+      void this.retryEnvDefaultConnection();
+    }, delay);
+    this.envDefaultRetry.unref?.();
+  }
+
+  private async retryEnvDefaultConnection(): Promise<void> {
+    if (this.destroyed || this.configs.has(ENV_DEFAULT_ID)) return;
+    const dbConfig = this.configService.get('database');
+    if (dbConfig && this.findIdByHostPort(dbConfig.host, dbConfig.port)) {
+      // Added through the UI while we were retrying: that connection owns it now.
+      this.logger.log(
+        `Stopped retrying the environment connection: ${dbConfig.host}:${dbConfig.port} was added as another connection`,
+      );
+      return;
+    }
+    try {
+      await this.createEnvDefaultConnection();
+      this.startupConnectionErrors = this.startupConnectionErrors.filter((e) => e.name !== 'Default');
+      this.logger.log('Connected to the database from environment configuration after retrying');
+    } catch (error) {
+      if (this.destroyed) return;
+      this.logger.warn(
+        `Environment connection still unavailable, retrying in ${this.envDefaultRetryDelayMs}ms: ` +
+          `${error instanceof Error ? error.message : String(error)}`,
+      );
+      this.scheduleEnvDefaultRetry();
+    }
+  }
+
+  /**
    * The env-configured default connection is persisted once so it survives a
    * restart without DB_HOST, but while DB_HOST is set the environment is its
    * source of truth: host, port, credentials, TLS flag, TLS material and auth
@@ -391,6 +444,18 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
       !decryptFailed &&
       (config.username ?? '') === (dbConfig.username ?? '') &&
       (config.password ?? '') === (dbConfig.password ?? '');
+    const sameNodeCredentials =
+      config.nodeUsername === dbConfig.nodeUsername && config.nodePassword === dbConfig.nodePassword;
+    // What auto-registered children log in with: the data-node credentials
+    // when set, else the seed's own (dataNodeCredentialsOf on the synced seed).
+    const childCredentials = {
+      username: dbConfig.nodeUsername ?? dbConfig.username,
+      password: dbConfig.nodePassword ?? dbConfig.password,
+    };
+    const sameChildCredentials =
+      !decryptFailed &&
+      (config.username ?? '') === (childCredentials.username ?? '') &&
+      (config.password ?? '') === (childCredentials.password ?? '');
     const sameTls =
       (config.tls ?? false) === (dbConfig.tls ?? false) &&
       sameTlsMaterial(config.tlsConfig, envTlsConfig) &&
@@ -400,6 +465,7 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
     if (config.id === ENV_DEFAULT_ID) {
       const same =
         sameCredentials &&
+        sameNodeCredentials &&
         sameTls &&
         config.host === dbConfig.host &&
         config.port === dbConfig.port;
@@ -413,6 +479,9 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
         username: dbConfig.username,
         password: dbConfig.password,
         passwordEncrypted: false,
+        nodeUsername: dbConfig.nodeUsername,
+        nodePassword: dbConfig.nodePassword,
+        nodePasswordEncrypted: false,
         tls: dbConfig.tls ?? false,
         tlsConfig: envTlsConfig,
         authMode: dbConfig.authMode,
@@ -423,15 +492,15 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
       };
       this.logger.log('Default connection updated from the environment (DB_* settings changed since it was stored)');
     } else if (config.membership?.seedId === ENV_DEFAULT_ID && config.membership.origin === 'auto') {
-      if (sameCredentials && sameTls) {
+      if (sameChildCredentials && sameTls) {
         return config;
       }
-      // Same derivation as addManagedChild: the env default carries no separate
-      // data-node credentials, so children authenticate exactly like the seed.
+      // Same derivation as addManagedChild: DB_NODE_USERNAME/DB_NODE_PASSWORD
+      // when set, otherwise the seed's own credentials.
       synced = {
         ...config,
-        username: dbConfig.username,
-        password: dbConfig.password,
+        username: childCredentials.username,
+        password: childCredentials.password,
         passwordEncrypted: false,
         tls: dbConfig.tls ?? false,
         tlsConfig: envTlsConfig,
@@ -481,11 +550,14 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
       port: dbConfig.port,
       username: dbConfig.username,
       password: dbConfig.password,
+      nodeUsername: dbConfig.nodeUsername,
+      nodePassword: dbConfig.nodePassword,
       dbIndex: 0,
       tls: dbConfig.tls ?? false,
       tlsConfig: dbConfig.tlsConfig,
       authMode: dbConfig.authMode,
-      isDefault: true,
+      // A retry that connects after the user picked a default keeps theirs.
+      isDefault: this.defaultId === null,
       createdAt: now,
       updatedAt: now,
     };
@@ -509,7 +581,9 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
       // Mark credentials as valid since connection succeeded
       this.configs.set(config.id, { ...config, credentialStatus: 'valid' });
       this.connections.set(config.id, adapter);
-      this.defaultId = config.id;
+      if (config.isDefault) {
+        this.defaultId = config.id;
+      }
       const envCaps = adapter.getCapabilities();
       this.usageTelemetry?.trackDbConnect({
         connectionType: config.host === 'agent' ? 'agent' : 'direct',
