@@ -138,4 +138,25 @@ describe('MetricBuffer', () => {
       expect(buffer.isReady()).toBe(false);
     });
   });
+
+  describe('keepLatest', () => {
+    it('keepLatest keeps the newest samples', () => {
+      for (let v = 1; v <= 10; v++) buffer.addSample(v, v);
+      buffer.keepLatest(3);
+      expect(buffer.getSamples().map((s) => s.value)).toEqual([8, 9, 10]);
+      expect(buffer.getMean()).toBe(9);
+    });
+
+    it('keepLatest larger than the buffer keeps everything', () => {
+      for (let v = 1; v <= 4; v++) buffer.addSample(v, v);
+      buffer.keepLatest(20);
+      expect(buffer.getSamples().map((s) => s.value)).toEqual([1, 2, 3, 4]);
+    });
+
+    it('keepLatest of zero empties the buffer', () => {
+      for (let v = 1; v <= 4; v++) buffer.addSample(v, v);
+      buffer.keepLatest(0);
+      expect(buffer.getSampleCount()).toBe(0);
+    });
+  });
 });

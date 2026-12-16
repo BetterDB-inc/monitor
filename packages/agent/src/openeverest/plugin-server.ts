@@ -21,6 +21,7 @@ export interface SettingsView {
   tokenSet: boolean;
   /** Web URL of the BetterDB that `url` belongs to, for the deep link. */
   dashboardUrl: string | null;
+  dashboardUrlSource: 'configured' | 'derived' | 'rejected' | 'none';
   /** Where the settings came from: the Secret, env fallback, or nowhere yet. */
   source: 'secret' | 'env' | 'none';
 }

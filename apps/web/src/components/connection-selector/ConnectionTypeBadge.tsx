@@ -13,5 +13,12 @@ export function ConnectionTypeBadge({ connection }: { connection: Connection }) 
   if (connection.membership?.origin === 'adopted') {
     return <span className={BADGE}>Adopted</span>;
   }
+  if (connection.capabilities?.isProxy) {
+    return (
+      <span className={BADGE} title="Connected through valkey-proxy">
+        Proxy
+      </span>
+    );
+  }
   return null;
 }

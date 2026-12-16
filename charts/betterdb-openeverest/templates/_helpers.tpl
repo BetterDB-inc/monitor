@@ -56,11 +56,11 @@ it. Bring-your-own existingSecret replaces the chart-managed one.
 {{- end -}}
 
 {{/*
-Whether the chart renders the settings Secret: only with inline values (url
-or token); with existingSecret the user's Secret is read instead.
+Whether the chart renders the settings Secret: only with inline values (url,
+token or dashboardUrl); with existingSecret the user's Secret is read instead.
 */}}
 {{- define "betterdb-openeverest.createSettingsSecret" -}}
-{{- if and (not .Values.betterdb.existingSecret) (or .Values.betterdb.url .Values.betterdb.token) -}}
+{{- if and (not .Values.betterdb.existingSecret) (or .Values.betterdb.url .Values.betterdb.token .Values.betterdb.dashboardUrl) -}}
 true
 {{- end -}}
 {{- end -}}

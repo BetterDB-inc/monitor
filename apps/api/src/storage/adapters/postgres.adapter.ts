@@ -470,14 +470,16 @@ async function insertPlacementAction(
 const ANOMALY_EVENT_COLUMNS = `id, timestamp, metric_type, anomaly_type, severity,
         value, baseline, std_dev, z_score, threshold,
         message, correlation_id, related_metrics, replica_addr, node_addr, node, dedupe_key, commands, event_sequence,
-        kind, retry_trigger, resolved, resolved_at, duration_ms,
+        kind, retry_trigger, fleet_episode_id, cluster_wide, affected_connections, scope_connections, fleet_joined_late,
+        resolved, resolved_at, duration_ms,
         source_host, source_port, connection_id, scope_id`;
 
-const ANOMALY_EVENT_WIDTH = 28;
+const ANOMALY_EVENT_WIDTH = 33;
 
 const ANOMALY_EVENT_ON_CONFLICT = `ON CONFLICT (id) DO UPDATE SET
         correlation_id = COALESCE(EXCLUDED.correlation_id, anomaly_events.correlation_id),
         related_metrics = COALESCE(EXCLUDED.related_metrics, anomaly_events.related_metrics),
+        message = COALESCE(EXCLUDED.message, anomaly_events.message),
         scope_id = COALESCE(anomaly_events.scope_id, EXCLUDED.scope_id),
         replica_addr = COALESCE(EXCLUDED.replica_addr, anomaly_events.replica_addr),
         node_addr = COALESCE(EXCLUDED.node_addr, anomaly_events.node_addr),
@@ -487,6 +489,11 @@ const ANOMALY_EVENT_ON_CONFLICT = `ON CONFLICT (id) DO UPDATE SET
         event_sequence = COALESCE(anomaly_events.event_sequence, EXCLUDED.event_sequence),
         kind = COALESCE(anomaly_events.kind, EXCLUDED.kind),
         retry_trigger = COALESCE(anomaly_events.retry_trigger, EXCLUDED.retry_trigger),
+        fleet_episode_id = COALESCE(anomaly_events.fleet_episode_id, EXCLUDED.fleet_episode_id),
+        cluster_wide = COALESCE(EXCLUDED.cluster_wide, anomaly_events.cluster_wide),
+        affected_connections = COALESCE(EXCLUDED.affected_connections, anomaly_events.affected_connections),
+        scope_connections = COALESCE(EXCLUDED.scope_connections, anomaly_events.scope_connections),
+        fleet_joined_late = COALESCE(anomaly_events.fleet_joined_late, EXCLUDED.fleet_joined_late),
         resolved = anomaly_events.resolved OR EXCLUDED.resolved,
         resolved_at = COALESCE(anomaly_events.resolved_at, EXCLUDED.resolved_at),
         duration_ms = COALESCE(anomaly_events.duration_ms, EXCLUDED.duration_ms)`;
@@ -526,6 +533,11 @@ function anomalyEventParams(event: StoredAnomalyEvent, connectionId: string): un
     event.eventSequence ?? null,
     event.kind ?? null,
     event.retryTrigger ?? null,
+    event.fleetEpisodeId ?? null,
+    event.clusterWide ?? null,
+    event.affectedConnections ?? null,
+    event.scopeConnections ?? null,
+    event.fleetJoinedLate ?? null,
     event.resolved,
     event.resolvedAt || null,
     event.durationMs || null,
@@ -2085,6 +2097,12 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       ALTER TABLE anomaly_events ADD COLUMN IF NOT EXISTS commands TEXT[];
       ALTER TABLE anomaly_events ADD COLUMN IF NOT EXISTS event_sequence BIGINT;
       ALTER TABLE anomaly_events ADD COLUMN IF NOT EXISTS retry_trigger TEXT;
+      ALTER TABLE anomaly_events ADD COLUMN IF NOT EXISTS fleet_episode_id TEXT;
+      ALTER TABLE anomaly_events ADD COLUMN IF NOT EXISTS cluster_wide BOOLEAN;
+      ALTER TABLE anomaly_events ADD COLUMN IF NOT EXISTS affected_connections INTEGER;
+      ALTER TABLE anomaly_events ADD COLUMN IF NOT EXISTS scope_connections INTEGER;
+      ALTER TABLE anomaly_events ADD COLUMN IF NOT EXISTS fleet_joined_late BOOLEAN;
+      CREATE INDEX IF NOT EXISTS idx_anomaly_events_fleet_episode ON anomaly_events(fleet_episode_id);
 
       CREATE INDEX IF NOT EXISTS idx_anomaly_events_timestamp ON anomaly_events(timestamp DESC);
       CREATE INDEX IF NOT EXISTS idx_anomaly_events_severity ON anomaly_events(severity, timestamp DESC);
@@ -2093,6 +2111,22 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       CREATE INDEX IF NOT EXISTS idx_anomaly_events_unresolved ON anomaly_events(resolved, timestamp DESC) WHERE NOT resolved;
       CREATE INDEX IF NOT EXISTS idx_anomaly_events_connection_id ON anomaly_events(connection_id);
       CREATE INDEX IF NOT EXISTS idx_anomaly_events_created_at ON anomaly_events(created_at);
+
+      CREATE OR REPLACE FUNCTION anomaly_event_node_id(raw TEXT) RETURNS TEXT
+      LANGUAGE plpgsql IMMUTABLE STRICT AS $node_id$
+      DECLARE
+        parsed JSONB;
+      BEGIN
+        parsed := raw::jsonb;
+        IF jsonb_typeof(parsed) = 'object'
+          AND jsonb_typeof(parsed -> 'nodeId') = 'string'
+          AND jsonb_typeof(parsed -> 'address') = 'string' THEN
+          RETURN parsed ->> 'nodeId';
+        END IF;
+        RETURN NULL;
+      EXCEPTION WHEN data_exception THEN
+        RETURN NULL;
+      END $node_id$;
 
       -- Bulk-Delete Audit Table (one row per execute run of the SCANDEL-style tool)
       CREATE TABLE IF NOT EXISTS bulk_delete_audits (
@@ -3278,7 +3312,12 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     const params: any[] = [];
     let paramIndex = 1;
 
-    if (options.connectionId) {
+    if (options.connectionId && options.aboutNode?.connectionIds.length) {
+      conditions.push(
+        `(connection_id = $${paramIndex++} OR (connection_id = ANY($${paramIndex++}) AND anomaly_event_node_id(node) = $${paramIndex++}))`,
+      );
+      params.push(options.connectionId, options.aboutNode.connectionIds, options.aboutNode.nodeId);
+    } else if (options.connectionId) {
       conditions.push(`connection_id = $${paramIndex++}`);
       params.push(options.connectionId);
     }
@@ -3326,6 +3365,14 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       conditions.push(`dedupe_key = ANY($${paramIndex++}::text[])`);
       params.push(options.dedupeKeys);
     }
+    if (options.excludeFleetMembers) {
+      conditions.push('fleet_episode_id IS NULL');
+    }
+    if (options.fleetEpisodeId) {
+      const episode = paramIndex++;
+      conditions.push(`(id::text = $${episode} OR fleet_episode_id = $${episode})`);
+      params.push(options.fleetEpisodeId);
+    }
     const direction = options.order === 'asc' ? 'ASC' : 'DESC';
     if (options.after) {
       const past = direction === 'ASC' ? '>' : '<';
@@ -3345,7 +3392,8 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         id, timestamp, metric_type, anomaly_type, severity,
         value, baseline, std_dev, z_score, threshold,
         message, correlation_id, related_metrics, replica_addr, node_addr, node, dedupe_key, commands, event_sequence,
-        kind, retry_trigger, resolved, resolved_at, duration_ms,
+        kind, retry_trigger, fleet_episode_id, cluster_wide, affected_connections, scope_connections, fleet_joined_late,
+        resolved, resolved_at, duration_ms,
         source_host, source_port, connection_id, scope_id
       FROM anomaly_events
       ${whereClause}
@@ -3591,7 +3639,8 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         id, timestamp, metric_type, anomaly_type, severity,
         value, baseline, std_dev, z_score, threshold,
         message, correlation_id, related_metrics, replica_addr, node_addr, node, dedupe_key, commands, event_sequence,
-        kind, retry_trigger, resolved, resolved_at, duration_ms,
+        kind, retry_trigger, fleet_episode_id, cluster_wide, affected_connections, scope_connections, fleet_joined_late,
+        resolved, resolved_at, duration_ms,
         source_host, source_port, connection_id, scope_id
       FROM (
         SELECT *, ROW_NUMBER() OVER (

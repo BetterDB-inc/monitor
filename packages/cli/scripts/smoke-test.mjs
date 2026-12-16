@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 
-// Installs a packed CLI tarball into an empty directory, as npx does, and checks
-// that the bundled server starts with no saved config. Catches runtime imports
-// that the bundle left out and dependencies missing from package.json.
+// Installs a packed CLI tarball into an empty directory, as npx does, checks
+// that `betterdb --version` reports the packed version, and checks that the
+// bundled server starts with no saved config. Catches runtime imports that the
+// bundle left out and dependencies missing from package.json.
 //
 // Usage: node scripts/smoke-test.mjs <path-to-tarball> [storage-type]
 
 import { execFileSync, spawn } from 'child_process';
-import { mkdtempSync, rmSync } from 'fs';
+import { mkdtempSync, readFileSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join, resolve } from 'path';
 
@@ -42,7 +43,27 @@ try {
   finish(1, 'Smoke test failed: npm install of the tarball failed');
 }
 
-const bin = join(workDir, 'node_modules', '@betterdb', 'monitor', 'bin', 'betterdb.js');
+const pkgDir = join(workDir, 'node_modules', '@betterdb', 'monitor');
+const bin = join(pkgDir, 'bin', 'betterdb.js');
+
+// The CLI must report the version it was packed with
+const expectedVersion = JSON.parse(readFileSync(join(pkgDir, 'package.json'), 'utf8')).version;
+let reportedVersion = '';
+try {
+  reportedVersion = execFileSync(process.execPath, [bin, '--version'], {
+    cwd: workDir,
+    env: { ...process.env, HOME: workDir, USERPROFILE: workDir },
+    encoding: 'utf8',
+    timeout: 30_000,
+  }).trim();
+} catch {
+  finish(1, 'Smoke test failed: betterdb --version exited with an error');
+}
+if (reportedVersion !== expectedVersion) {
+  finish(1, `Smoke test failed: betterdb --version printed '${reportedVersion}', expected '${expectedVersion}'`);
+}
+console.log(`betterdb --version reports ${reportedVersion}`);
+
 server = spawn(
   process.execPath,
   [bin, '--no-setup', '--port', String(port), '--storage-type', storageType],

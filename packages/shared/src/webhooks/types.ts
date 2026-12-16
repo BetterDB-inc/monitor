@@ -129,6 +129,7 @@ import type {
   PlacementApprover,
   PlacementMode,
   PlacementModeChangeReason,
+  PlacementRedirectNode,
   PlacementVerdictKind,
   PlacementWorseNode,
 } from '../types/placement.types';
@@ -295,7 +296,7 @@ export interface WebhookThresholds {
   memoryCriticalPercent?: number; // Default: 90
   connectionCriticalPercent?: number; // Default: 90
   complianceMemoryPercent?: number; // Default: 80
-  slowlogCount?: number; // Default: 100
+  slowlogCount?: number; // New entries in 5 minutes. Default: 100
   replicationLagSeconds?: number; // Default: 10
   latencySpikeMs?: number; // Default: 0 (baseline)
   connectionSpikeCount?: number; // Default: 0 (baseline)
@@ -431,6 +432,12 @@ export interface LatencyRegressionDetectedData {
   currentVersion: string;
   commands: LatencyRegressionCommand[];
   topologyRefreshCorrelated: boolean;
+  /**
+   * 'interval': P99s from LATENCY HISTOGRAM deltas, pooled per command until a sample holds at
+   * least 1000 calls. 'cumulative': INFO latencystats values since server start (no usable
+   * histogram data). Defaults to 'cumulative'.
+   */
+  basis?: 'interval' | 'cumulative';
   /** Current value of prefetch-batch-max-size on Valkey 9+, null if unreadable. */
   prefetchBatchMaxSize?: number | null;
   runbook: string[];
@@ -499,6 +506,7 @@ export interface PlacementActionCompletedData {
   actualDrop: number | null;
   windowMinutes: number | null;
   worse: PlacementWorseNode[];
+  redirects?: PlacementRedirectNode[];
   sourceShardId: string;
   moves: Array<{ targetShardId: string; targetAddr: string; slots: number }>;
   slots: number;
@@ -543,7 +551,9 @@ export interface PlacementModeChangedData {
 export interface IWebhookEventsProService {
   isEnabled(): boolean;
   dispatchSlowlogThreshold(data: {
+    /** New slow log entries in the last `windowSeconds`, without BetterDB's own. */
     slowlogCount: number;
+    windowSeconds: number;
     threshold: number;
     timestamp: number;
     instance: WebhookInstanceInfo;

@@ -10,9 +10,11 @@ import type { SlowLogEntry } from '../../types/metrics';
 
 interface Props {
   entries: SlowLogEntry[];
+  /** Shown in place of the default text when there are no entries. */
+  emptyMessage?: string;
 }
 
-export function SlowLogTable({ entries }: Props) {
+export function SlowLogTable({ entries, emptyMessage }: Props) {
   const formatDuration = (us: number) => {
     if (us < 1000) return `${us}µs`;
     if (us < 1000000) return `${(us / 1000).toFixed(2)}ms`;
@@ -51,7 +53,7 @@ export function SlowLogTable({ entries }: Props) {
         {entries.length === 0 && (
           <TableRow>
             <TableCell colSpan={5} className="text-center text-muted-foreground">
-              No slow log entries
+              {emptyMessage ?? 'No slow log entries'}
             </TableCell>
           </TableRow>
         )}

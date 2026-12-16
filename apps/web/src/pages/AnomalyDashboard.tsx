@@ -16,6 +16,7 @@ import { CaptureOnNextModal, type CaptureOnNextContext } from './anomalies/captu
 import { DataLossAlertBanner } from '../components/anomalies/DataLossAlertBanner';
 import { ThresholdsLink } from '../components/anomalies/ThresholdsLink';
 import { NodeLink } from '../components/cluster/NodeLink';
+import { FleetEpisodeBadge } from '../components/anomalies/FleetEpisodeBadge';
 import { LatencyRegressionBanner } from '../components/anomalies/LatencyRegressionBanner';
 import { RaftHealthBanner } from '../components/anomalies/RaftHealthBanner';
 import { ReplicaSlotStateBanner } from '../components/anomalies/ReplicaSlotStateBanner';
@@ -74,6 +75,10 @@ interface AnomalyEvent {
   resolved?: boolean;
   connectionId?: string;
   node?: ServedClusterNodeRef;
+  fleetEpisodeId?: string;
+  clusterWide?: boolean;
+  affectedConnections?: number;
+  scopeConnections?: number;
 }
 
 interface CorrelatedGroup {
@@ -120,6 +125,9 @@ export function AnomalyDashboard() {
   const { hasFeature } = useLicense();
   const captureActionEnabled =
     hasFeature(Feature.MONITOR_ANOMALY_TRIGGER) && !!currentConnection?.id;
+  const canCaptureNext = (anomaly: { connectionId?: string }) =>
+    captureActionEnabled &&
+    (anomaly.connectionId === undefined || anomaly.connectionId === currentConnection?.id);
   const [searchParams, setSearchParams] = useSearchParams();
   const tab = searchParams.get('tab') === 'incidents' ? 'incidents' : 'overview';
   const overviewOpen = tab === 'overview';
@@ -338,7 +346,10 @@ export function AnomalyDashboard() {
       <RaftHealthBanner events={raftHealthEvents ?? undefined} />
       <ReplicaSlotStateBanner events={replicaSlotStateEvents ?? undefined} />
       <HotShardCaptureNotice connectionId={currentConnection?.id} />
-      <RebalanceRuns connectionId={currentConnection?.id} />
+      <RebalanceRuns
+        connectionId={currentConnection?.id}
+        showHistory={currentConnection?.capabilities?.clusterEnabled === true}
+      />
       <RebalanceSuggestion
         connectionId={currentConnection?.id}
         mode={placement ? placement.effectiveMode : placementError ? undefined : 'observe'}
@@ -646,7 +657,7 @@ export function AnomalyDashboard() {
                                     <span className="text-xs">
                                       baseline: {formatValue(anomaly.baseline, anomaly.metricType)}
                                     </span>
-                                    {captureActionEnabled && (
+                                    {canCaptureNext(anomaly) && (
                                       <Button
                                         size="sm"
                                         variant="ghost"
@@ -719,6 +730,7 @@ export function AnomalyDashboard() {
                               {event.node && (
                                 <NodeLink node={event.node} connectionId={event.connectionId} />
                               )}
+                              <FleetEpisodeBadge event={event} />
                             </p>
                           </div>
                         </div>
@@ -732,7 +744,7 @@ export function AnomalyDashboard() {
                               {event.zScore.toFixed(1)}σ from baseline
                             </p>
                           </div>
-                          {captureActionEnabled && (
+                          {canCaptureNext(event) && (
                             <Button
                               size="sm"
                               variant="ghost"

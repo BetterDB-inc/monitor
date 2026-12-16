@@ -4,7 +4,7 @@ import { InstanceTarget, CloudSettings, TargetStatus } from './instance-target';
 import { TargetStore, targetKey } from './target-store';
 import { loadFingerprintKey } from './fingerprint-key';
 import { HttpError, InstanceView, PluginBackend, SettingsView } from './plugin-server';
-import type { OpenEverestConfig } from './config';
+import { dashboardUrlSettings, type OpenEverestConfig } from './config';
 import { decodeSecretValue, SecretLike } from './connection-secret';
 
 // Ties the OpenEverest mode together: the opt-in list (ConfigMap), the
@@ -43,6 +43,7 @@ export class TargetManager implements PluginBackend {
   private settingsInformer: Informer<Secret> | null = null;
   private settingsFromSecret: CloudSettings | null = null;
   private settingsKey = '';
+  private streamKey = '';
   private clusterId: string | undefined;
   private fingerprintKey: Buffer | undefined;
   private started = false;
@@ -52,6 +53,9 @@ export class TargetManager implements PluginBackend {
 
   constructor(private readonly options: TargetManagerOptions) {
     this.store = new TargetStore(options.kube, options.config.targetsConfigMap);
+    const fallback = options.config.fallbackSettings;
+    if (fallback) this.streamKey = streamKeyOf(fallback);
+    if (options.config.fallbackDashboard?.dashboardUrlRejected) options.log('BetterDB settings: BETTERDB_DASHBOARD_URL is not an http(s) URL without credentials, ignored');
   }
 
   async start(): Promise<void> {
@@ -175,7 +179,8 @@ export class TargetManager implements PluginBackend {
     return {
       url: current?.url ?? '',
       tokenSet: Boolean(current?.token),
-      dashboardUrl: current ? dashboardUrlFor(current.url) : null,
+      dashboardUrl: current ? current.dashboardUrl ?? dashboardUrlFor(current.url) : null,
+      dashboardUrlSource: dashboardUrlSource(current),
       source,
     };
   }
@@ -212,16 +217,24 @@ export class TargetManager implements PluginBackend {
     const fallback = this.options.config.fallbackSettings;
     const url = decodeSecretValue(secret, 'url')?.trim() || fallback?.url || '';
     const token = decodeSecretValue(secret, 'token')?.trim() || fallback?.token || '';
-    this.applySettings(url && token ? { url, token } : null, true);
+    const raw = decodeSecretValue(secret, 'dashboardUrl')?.trim();
+    const envDashboard = this.options.config.fallbackDashboard;
+    const dashboard = raw ? dashboardUrlSettings(raw) : { dashboardUrl: envDashboard?.dashboardUrl, dashboardUrlRejected: envDashboard?.dashboardUrlRejected };
+    if (raw && dashboard.dashboardUrlRejected) this.options.log('BetterDB settings: dashboardUrl is not an http(s) URL without credentials, ignored');
+    this.applySettings(url && token ? { url, token, ...dashboard } : null, true);
   }
 
   private applySettings(settings: CloudSettings | null, fromSecret: boolean): void {
     if (fromSecret) this.settingsFromSecret = settings;
     const effective = this.currentSettings();
-    const key = effective ? `${effective.url}\n${effective.token}` : '';
+    const streamKey = effective ? streamKeyOf(effective) : '';
+    const key = effective ? `${streamKey}\n${effective.dashboardUrl ?? ''}` : '';
     if (key === this.settingsKey) return;
+    const streamChanged = streamKey !== this.streamKey;
     this.settingsKey = key;
-    this.options.log(effective ? `BetterDB settings: ${effective.url}` : 'BetterDB settings: not configured');
+    this.streamKey = streamKey;
+    this.options.log(effective ? `BetterDB settings: ${effective.url}${effective.dashboardUrl ? `, dashboard ${effective.dashboardUrl}` : ''}` : 'BetterDB settings: not configured');
+    if (!streamChanged) return;
     for (const target of this.targets.values()) target.onSettingsChanged();
   }
 
@@ -344,3 +357,14 @@ export function dashboardUrlFor(agentUrl: string): string | null {
     return null;
   }
 }
+
+function streamKeyOf(settings: CloudSettings): string {
+  return `${settings.url}\n${settings.token}`;
+}
+
+function dashboardUrlSource(settings: CloudSettings | null): SettingsView['dashboardUrlSource'] {
+  if (!settings) return 'none';
+  if (settings.dashboardUrl) return 'configured';
+  return settings.dashboardUrlRejected ? 'rejected' : 'derived';
+}
+

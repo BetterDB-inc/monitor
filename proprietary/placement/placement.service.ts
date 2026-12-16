@@ -105,6 +105,7 @@ import {
 } from './placement-export-buffer';
 import { pingBaselineFrom } from './placement-guard';
 import { PLACEMENT_QUARANTINE_MS, quarantinedShardIds } from './placement-rollback';
+import { PLACEMENT_STALE_CLIENTS_MS, staleClientsOf } from './placement-redirects';
 import {
   PlacementEpochs,
   placementGateFactsOf,
@@ -235,6 +236,8 @@ export interface PlacementGateSubject {
   targetShardIds: readonly string[];
   moveCount: number;
   moveBytes?: number;
+  /** Bytes each target receives, for the memory check. A step sets it; a plan does not. */
+  incomingBytes?: Readonly<Record<string, number>>;
   moves?: readonly ConfirmedMove[];
   /** Bytes of each move, in `moves` order, when known; the export buffer check forecasts each move on its own. */
   moveBytesEach?: number[];
@@ -371,6 +374,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
             targetShardIds: [step.targetNodeId],
             moveCount: 1,
             moveBytes: step.bytesEstimated,
+            incomingBytes: { [step.targetNodeId]: step.bytesEstimated },
             moves: [{ targetShardId: step.targetNodeId, ranges: step.ranges }],
           },
           purpose,
@@ -644,12 +648,26 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       .then((cpuByNode) => {
         if (!cpuByNode) return;
         const nodes = Object.entries(cpuByNode);
+        const at = Date.now();
         this.runner.observeNodeCpu(
           seedId,
-          Date.now(),
+          at,
           Object.fromEntries(nodes.map(([node, read]) => [node, read.cpuSec])),
           Object.fromEntries(nodes.map(([node, read]) => [node, read.at])),
         );
+        const counted = nodes.filter(
+          ([, read]) => read.moved !== undefined && read.commands !== undefined,
+        );
+        if (counted.length > 0) {
+          this.runner.observeNodeRedirects(seedId, {
+            at,
+            movedByNode: Object.fromEntries(counted.map(([node, read]) => [node, read.moved!])),
+            commandsByNode: Object.fromEntries(
+              counted.map(([node, read]) => [node, read.commands!]),
+            ),
+            atByNode: Object.fromEntries(counted.map(([node, read]) => [node, read.at])),
+          });
+        }
       })
       .catch((err: unknown) => {
         this.logger.debug(
@@ -1485,11 +1503,13 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     { now = Date.now(), policy, churn, ...options }: PlacementGateOptions = {},
   ): Promise<PlacementGateResult> {
     const seedId = this.seedOf(connectionId);
-    const [{ settings, invalid, paused, autoOptIn }, support, quarantined] = await Promise.all([
+    const [{ settings, invalid, paused, autoOptIn }, support, recent] = await Promise.all([
       policy ?? this.settingsOf(seedId),
       this.readOnlySupport(seedId),
-      this.quarantinedOf(seedId, now),
+      this.recentActionsOf(seedId, now),
     ]);
+    const quarantined = recent === null ? null : quarantinedShardIds(recent, now);
+    const staleClients = recent === null ? null : staleClientsOf(recent, now);
     const elsewhere = purpose === 'auto' ? this.autoElsewhere(seedId, autoOptIn) : null;
     const churnSlots =
       subject.moves && purpose !== 'rollback'
@@ -1507,6 +1527,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
         targetShardIds: [...subject.targetShardIds],
         moveCount: subject.moveCount,
         moveBytes: subject.moveBytes ?? 0,
+        ...(subject.incomingBytes ? { incomingBytes: { ...subject.incomingBytes } } : {}),
         sourceTriggerFiredAt:
           options.sourceTriggerFiredAt !== undefined
             ? options.sourceTriggerFiredAt
@@ -1534,6 +1555,7 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
         ...facts,
         unreadable: historyUnreadable ? [...unreadable, 'the slot move history'] : unreadable,
         exportBuffer,
+        staleClients,
       },
       settings,
       now,
@@ -1577,6 +1599,9 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
       sourceShardId: sourceId,
       limit,
       sourceWriteBytesPerSecond: writeStream,
+      ...(writeStream === null && this.anomaly.writeStreamUnavailable(seedId, sourceId)
+        ? { sourceWriteStreamUnavailable: true }
+        : {}),
       rate: exportRateOf(rateSteps),
       overrun:
         failed && overrun
@@ -1708,11 +1733,6 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
-  private async quarantinedOf(seedId: string, now: number): Promise<string[] | null> {
-    const actions = await this.recentActionsOf(seedId, now);
-    return actions === null ? null : quarantinedShardIds(actions, now);
-  }
-
   private async recentActionsOf(seedId: string, now: number): Promise<PlacementAction[] | null> {
     const revision = this.runner.revisionOf(seedId);
     const cached = this.recentActions.get(seedId);
@@ -1731,7 +1751,9 @@ export class PlacementService implements OnModuleInit, OnModuleDestroy {
 
   private async readRecentActions(seedId: string, now: number): Promise<PlacementAction[] | null> {
     const actions = new Map<string, PlacementAction>();
-    const since = now - Math.max(PLACEMENT_QUARANTINE_MS, PLACEMENT_BREAKER_WINDOW_MS);
+    const since =
+      now -
+      Math.max(PLACEMENT_QUARANTINE_MS, PLACEMENT_STALE_CLIENTS_MS, PLACEMENT_BREAKER_WINDOW_MS);
     try {
       for (const params of [{ from: since }, { verifiedFrom: since }]) {
         let cursor: string | undefined;

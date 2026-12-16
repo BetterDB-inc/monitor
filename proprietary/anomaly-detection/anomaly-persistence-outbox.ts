@@ -64,6 +64,10 @@ export class PersistenceOutbox {
     return this.pending.has(id);
   }
 
+  isCurrent(entry: OutboxEntry): boolean {
+    return this.pending.get(entry.id) === entry;
+  }
+
   enqueueSave(
     anomaly: AnomalyEvent,
     ctx: ConnectionContext | undefined,
@@ -98,6 +102,12 @@ export class PersistenceOutbox {
     entry.anomaly.resolvedAt = resolvedAt;
     entry.onCloseDrop = onDrop ?? entry.onCloseDrop;
     return true;
+  }
+
+  dropClose(id: string): void {
+    const entry = this.pending.get(id);
+    if (entry?.kind === 'resolve') this.pending.delete(id);
+    else if (entry) entry.onCloseDrop = undefined;
   }
 
   unsavedAnomaly(id: string): AnomalyEvent | undefined {

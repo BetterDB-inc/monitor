@@ -64,6 +64,7 @@ function facts(change: (facts: PlacementGateFacts) => void = () => {}): Placemen
       u1: { replicasInSync: true },
     },
     pingP50Ms: each(1),
+    memory: each({ usedBytes: 0, maxBytes: 0, policy: 'noeviction' }),
     budget: { jobsUsed: 0, bytesUsed: 0 },
     paused: false,
     supported: true,
@@ -73,6 +74,7 @@ function facts(change: (facts: PlacementGateFacts) => void = () => {}): Placemen
     moveBytes: 0,
     sourceTriggerFiredAt: FIRED_AT,
     quarantinedShardIds: [],
+    staleClients: null,
     churnSlots: null,
     actionMoves: [],
     levelFirings: [],
@@ -804,6 +806,29 @@ describe('placementGate', () => {
       ['coverage', facts((f) => (nodeOf(f, 't2').collected = false)), settings(), 'coverage'],
       ['quarantined', facts((f) => (f.quarantinedShardIds = ['s1'])), settings(), 'quarantined'],
       ['outside_window', facts(), outsideWindow, 'outside_window'],
+      [
+        'stale_clients',
+        facts(
+          (f) =>
+            (f.staleClients = {
+              actionId: 'action-1',
+              verifiedAt: NOW - 60_000,
+              rows: [
+                {
+                  nodeId: 't1',
+                  movedPerSecond: 1240.4,
+                  beforePerSecond: 0,
+                  commandsPerSecond: 19_000,
+                  shareOfRequests: 0.06,
+                  lastThirdPerSecond: 1200,
+                  sustained: true,
+                },
+              ],
+            }),
+        ),
+        settings(),
+        'stale_clients',
+      ],
     ];
 
     it.each(autoOnly)('blocks %s in auto and warns in approve', (_, built, policy, kind) => {
@@ -903,6 +928,21 @@ describe('placementGate', () => {
         f.budget.jobsUsed = 99;
         f.paused = true;
         f.quarantinedShardIds = ['s1'];
+        f.staleClients = {
+          actionId: 'action-1',
+          verifiedAt: NOW - 60_000,
+          rows: [
+            {
+              nodeId: 't1',
+              movedPerSecond: 500,
+              beforePerSecond: 0,
+              commandsPerSecond: 20_000,
+              shareOfRequests: 0.02,
+              lastThirdPerSecond: 500,
+              sustained: true,
+            },
+          ],
+        };
         f.churnSlots = { cooldown: 3, noReturn: 3 };
         f.openEvents.push(
           { metricType: 'ghost_membership', nodeId: null, openedAt: NOW },
@@ -971,6 +1011,22 @@ describe('export buffer', () => {
     expect(approve.allowed).toBe(true);
     expect(approve.warnings.map((each) => each.kind)).toEqual(['export_buffer_warming']);
     expect(gate(warming, 'rollback').allowed).toBe(true);
+  });
+
+  it('keeps Auto held, and only warns Approve, when the backlog is inactive', () => {
+    const unmeasured = facts((f) => {
+      f.exportBuffer = {
+        ...exportFacts(true),
+        sourceWriteBytesPerSecond: null,
+        sourceWriteStreamUnavailable: true,
+      };
+    });
+    const auto = gate(unmeasured, 'auto');
+    expect(auto.allowed).toBe(false);
+    expect(kindsOf(auto)).toEqual(['export_buffer_unmeasured:source:s1']);
+    const approve = gate(unmeasured, 'approve');
+    expect(approve.allowed).toBe(true);
+    expect(approve.warnings.map((each) => each.kind)).toEqual(['export_buffer_unmeasured']);
   });
 
   it('changes nothing when no export facts are given', () => {

@@ -154,6 +154,27 @@ describe('MultiConnectionPoller external handling', () => {
   });
 });
 
+describe('MultiConnectionPoller failure logging', () => {
+  it('logs a failure repeated on every tick once, and when polls succeed again', async () => {
+    const { poller } = setup();
+    const logger = (poller as unknown as { logger: Logger }).logger;
+    const warn = jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const log = jest.spyOn(logger, 'log').mockImplementation(() => undefined);
+    jest.spyOn(logger, 'debug').mockImplementation(() => undefined);
+    poller.failing.add('d');
+    await poller.tickNow();
+    await poller.tickNow();
+    await poller.tickNow();
+    expect(warn.mock.calls.filter(([m]) => String(m).startsWith('Poll failed'))).toHaveLength(1);
+    poller.failing.delete('d');
+    await poller.tickNow();
+    expect(log).toHaveBeenCalledWith('Polls of d (h:6379) succeed again');
+    poller.failing.add('d');
+    await poller.tickNow();
+    expect(warn.mock.calls.filter(([m]) => String(m).startsWith('Poll failed'))).toHaveLength(2);
+  });
+});
+
 describe('MultiConnectionPoller teardown', () => {
   it('ignores a start() that races after onModuleDestroy', async () => {
     jest.useFakeTimers();

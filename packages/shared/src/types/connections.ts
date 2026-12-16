@@ -1,3 +1,5 @@
+import type { AgentIdentity } from './agent-protocol';
+
 /**
  * Credential status for connections
  */
@@ -220,6 +222,7 @@ export interface DatabaseConnectionConfig {
    * server refuses state-changing commands on them (see checkAgentReadOnly).
    */
   readOnly?: boolean;
+  agentIdentity?: AgentIdentity;
 }
 
 /**
@@ -393,6 +396,8 @@ export interface ConnectionCapabilities {
   supportsSlotStats?: boolean;
   clusterEnabled?: boolean;
   isSentinel?: boolean;
+  /** valkey-proxy in front of a cluster, presenting it as one server. */
+  isProxy?: boolean;
 }
 
 /**
@@ -442,6 +447,7 @@ export interface ConnectionStatus {
   dialsDataNodes?: boolean;
   autoRegisterNodes?: boolean;
   membership?: TopologyMembership;
+  agentIdentity?: AgentIdentity;
   nodeAvailabilityZones?: NodeAvailabilityZones;
   capabilities?: ConnectionCapabilities;
   runtimeCapabilities?: import('./health').RuntimeCapabilities;

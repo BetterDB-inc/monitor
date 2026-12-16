@@ -38,7 +38,11 @@ import { ReplicaDivergenceHistory } from './replication-divergence-detector';
 import { ServedHotShardDetail } from './hot-shard-detector';
 import { TopologyDivergenceReport } from './topology-divergence-report';
 import { TopologyDisagreementReport, TopologyFullCheckView } from './topology-full-check';
-import { type RebalanceRunView, parseConfirmedMoves } from './slot-rebalance-run';
+import {
+  type RebalanceRunView,
+  REBALANCE_HISTORY_DEFAULT_MS,
+  parseConfirmedMoves,
+} from './slot-rebalance-run';
 import type { RequestWithActor } from '../../apps/api/src/auth/guards/actor.guard';
 import { LicenseGuard, RequiresFeature, Feature } from '@proprietary/licenses';
 import { ConnectionId, CONNECTION_ID_HEADER } from '../../apps/api/src/common/decorators';
@@ -67,6 +71,22 @@ function parseLimit(value: string | undefined, fallback: number): number {
   return Math.min(parsed, MAX_INCIDENT_LIMIT);
 }
 
+function parseHistoryFlag(value: string | undefined): boolean {
+  if (value === undefined || value === 'false') return false;
+  if (value === 'true') return true;
+  throw new BadRequestException('history must be true or false');
+}
+
+/** A whole number of at least `min`, or undefined when not given. */
+function parseHistoryInt(value: string | undefined, name: string, min: number): number | undefined {
+  if (value === undefined) return undefined;
+  const parsed = Number(value);
+  if (value.trim() === '' || !Number.isSafeInteger(parsed) || parsed < min) {
+    throw new BadRequestException(`${name} must be a whole number of at least ${min}`);
+  }
+  return parsed;
+}
+
 @Controller('anomaly')
 export class AnomalyController {
   constructor(
@@ -87,6 +107,8 @@ export class AnomalyController {
     @Query('startTime') startTime?: string,
     @Query('endTime') endTime?: string,
     @Query('activeOnly') activeOnly?: string,
+    @Query('includeFleetMembers') includeFleetMembers?: string,
+    @Query('fleetEpisodeId') fleetEpisodeId?: string,
   ): Promise<AnomalyEvent[]> {
     const parsedLimit = limit ? parseInt(limit, 10) : 100;
     const { parsedStartTime, parsedEndTime } = parseTimeRange(startTime, endTime);
@@ -110,7 +132,15 @@ export class AnomalyController {
       parsedLimit,
       connectionId,
       wantActiveOnly,
+      { includeMembers: includeFleetMembers === 'true', episodeId: fleetEpisodeId || undefined },
     );
+  }
+
+  @Get('fleet-episodes/:episodeId/members')
+  @UseGuards(LicenseGuard)
+  @RequiresFeature(Feature.ANOMALY_DETECTION)
+  getFleetEpisodeMembers(@Param('episodeId') episodeId: string): Promise<AnomalyEvent[]> {
+    return this.anomalyService.getFleetEpisodeMembers(episodeId);
   }
 
   @Get('groups')
@@ -226,13 +256,30 @@ export class AnomalyController {
   @Get('slot-rebalance')
   @UseGuards(LicenseGuard)
   @RequiresFeature(Feature.ANOMALY_DETECTION)
-  @ApiOperation({ summary: 'Slot rebalances of the cluster that are open or ended in the last hour' })
+  @ApiOperation({
+    summary: 'Slot rebalances of the cluster that are open or ended in the last hour',
+    description:
+      'With history=true, the stored slot rebalances that started at or after `since` ' +
+      '(default: the last 7 days), newest first, at most `limit` (default 50, at most 200).',
+  })
   @ApiHeader({ name: CONNECTION_ID_HEADER, required: true, description: 'Connection ID of the cluster' })
   async getRebalanceRuns(
     @ConnectionId({ required: true }) connectionId: string,
     @Req() request: RequestWithActor,
+    @Query('history') history?: string,
+    @Query('since') since?: string,
+    @Query('limit') limit?: string,
   ): Promise<RebalanceRunView[]> {
-    const runs = await this.runner.followRuns(connectionId);
+    const fromHistory = parseHistoryFlag(history);
+    if (!fromHistory && (since !== undefined || limit !== undefined)) {
+      throw new BadRequestException('since and limit are only read with history=true');
+    }
+    const runs = fromHistory
+      ? await this.runner.historyRuns(connectionId, {
+          since: parseHistoryInt(since, 'since', 0) ?? Date.now() - REBALANCE_HISTORY_DEFAULT_MS,
+          limit: parseHistoryInt(limit, 'limit', 1),
+        })
+      : await this.runner.followRuns(connectionId);
     if (request.actor?.role === 'admin') return runs;
     return runs.map((run) => ({ ...run, startedBy: { ...run.startedBy, email: null } }));
   }

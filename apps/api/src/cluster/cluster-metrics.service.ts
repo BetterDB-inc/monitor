@@ -410,9 +410,9 @@ export class ClusterMetricsService {
     }
   }
 
-  async getClusterClients(): Promise<ClusterClientEntry[]> {
-    const nodes = await this.discoveryService.discoverNodes();
-    const clientsPromises = nodes.map((node) => this.getNodeClients(node));
+  async getClusterClients(connectionId?: string): Promise<ClusterClientEntry[]> {
+    const nodes = await this.discoveryService.discoverNodes(connectionId);
+    const clientsPromises = nodes.map((node) => this.getNodeClients(node, connectionId));
 
     const results = await Promise.allSettled(clientsPromises);
 
@@ -428,9 +428,9 @@ export class ClusterMetricsService {
     return allClients;
   }
 
-  private async getNodeClients(node: DiscoveredNode): Promise<ClusterClientEntry[]> {
+  private async getNodeClients(node: DiscoveredNode, connectionId?: string): Promise<ClusterClientEntry[]> {
     try {
-      const client = await this.discoveryService.getNodeConnection(node.id);
+      const client = await this.discoveryService.getNodeConnection(node.id, connectionId);
       const clientListString = (await client.call('CLIENT', 'LIST')) as string;
       const clients = MetricsParser.parseClientList(clientListString);
 
@@ -450,9 +450,10 @@ export class ClusterMetricsService {
   async getClusterCommandlog(
     type: CommandLogType,
     limit: number = 100,
+    connectionId?: string,
   ): Promise<ClusterCommandlogEntry[]> {
-    const nodes = await this.discoveryService.discoverNodes();
-    const commandlogPromises = nodes.map((node) => this.getNodeCommandlog(node, type, limit));
+    const nodes = await this.discoveryService.discoverNodes(connectionId);
+    const commandlogPromises = nodes.map((node) => this.getNodeCommandlog(node, type, limit, connectionId));
 
     const results = await Promise.allSettled(commandlogPromises);
 
@@ -474,9 +475,10 @@ export class ClusterMetricsService {
     node: DiscoveredNode,
     type: CommandLogType,
     limit: number,
+    connectionId?: string,
   ): Promise<ClusterCommandlogEntry[]> {
     try {
-      const client = await this.discoveryService.getNodeConnection(node.id);
+      const client = await this.discoveryService.getNodeConnection(node.id, connectionId);
       const rawLog = (await client.call('COMMANDLOG', 'GET', limit, type)) as unknown[];
       const entries = MetricsParser.parseCommandLog(rawLog);
 
@@ -901,8 +903,8 @@ export class ClusterMetricsService {
     );
   }
 
-  async getNodeInfo(nodeId: string): Promise<Record<string, unknown>> {
-    const client = await this.discoveryService.getNodeConnection(nodeId);
+  async getNodeInfo(nodeId: string, connectionId?: string): Promise<Record<string, unknown>> {
+    const client = await this.discoveryService.getNodeConnection(nodeId, connectionId);
     const infoString = await client.info();
     return InfoParser.parse(infoString);
   }

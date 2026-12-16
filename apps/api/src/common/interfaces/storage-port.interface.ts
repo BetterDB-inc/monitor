@@ -229,6 +229,11 @@ export interface StoredAnomalyEvent {
   eventSequence?: number;
   kind?: AnomalyKind;
   retryTrigger?: string;
+  fleetEpisodeId?: string;
+  clusterWide?: boolean;
+  affectedConnections?: number;
+  scopeConnections?: number;
+  fleetJoinedLate?: boolean;
   resolved: boolean;
   resolvedAt?: number;
   durationMs?: number;
@@ -308,6 +313,11 @@ export interface AnomalyScopeFilter {
   connectionIds: string[];
 }
 
+export interface AnomalyAboutNodeFilter {
+  nodeId: string;
+  connectionIds: string[];
+}
+
 export interface AnomalyQueryOptions {
   startTime?: number;
   endTime?: number;
@@ -318,12 +328,15 @@ export interface AnomalyQueryOptions {
   limit?: number;
   offset?: number;
   connectionId?: string;
+  aboutNode?: AnomalyAboutNodeFilter;
   order?: 'asc' | 'desc';
   after?: AnomalyEventCursor;
   scope?: AnomalyScopeFilter;
   nodeAddr?: string | null;
   commands?: string[];
   dedupeKeys?: string[];
+  excludeFleetMembers?: boolean;
+  fleetEpisodeId?: string;
   /** Insert time, epoch ms. A row saved later still matches an older timestamp. */
   savedAfter?: number;
 }
@@ -331,7 +344,7 @@ export interface AnomalyQueryOptions {
 export interface CorrelatedGroupQueryOptions
   extends Omit<
     AnomalyQueryOptions,
-    'metricType' | 'resolved' | 'order' | 'after' | 'nodeAddr' | 'commands' | 'dedupeKeys'
+    'metricType' | 'resolved' | 'order' | 'after' | 'nodeAddr' | 'commands' | 'dedupeKeys' | 'aboutNode'
   > {
   patterns?: string[];
   involvingConnectionId?: string;
@@ -432,7 +445,7 @@ export interface StoredLatencySnapshot {
   timestamp: number; // When we captured this snapshot (ms)
   eventName: string;
   latestEventTimestamp: number; // Unix timestamp from LATENCY LATEST
-  maxLatency: number; // Microseconds
+  maxLatency: number; // Milliseconds, as LATENCY LATEST reports it
   connectionId?: string;
 }
 

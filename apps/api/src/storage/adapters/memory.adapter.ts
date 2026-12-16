@@ -802,6 +802,7 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     }
     this.anomalyEvents.set(event.id, {
       ...existing,
+      message: event.message ?? existing.message,
       correlationId: event.correlationId ?? existing.correlationId,
       relatedMetrics: event.relatedMetrics ?? existing.relatedMetrics,
       replicaAddr: event.replicaAddr ?? existing.replicaAddr,
@@ -812,6 +813,11 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       eventSequence: existing.eventSequence ?? event.eventSequence,
       kind: existing.kind ?? event.kind,
       retryTrigger: existing.retryTrigger ?? event.retryTrigger,
+      fleetEpisodeId: existing.fleetEpisodeId ?? event.fleetEpisodeId,
+      clusterWide: event.clusterWide ?? existing.clusterWide,
+      affectedConnections: event.affectedConnections ?? existing.affectedConnections,
+      scopeConnections: event.scopeConnections ?? existing.scopeConnections,
+      fleetJoinedLate: existing.fleetJoinedLate ?? event.fleetJoinedLate,
       resolved: existing.resolved || event.resolved,
       resolvedAt: existing.resolvedAt ?? event.resolvedAt,
       durationMs: existing.durationMs ?? event.durationMs,
@@ -861,8 +867,18 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
   async getAnomalyEvents(options: AnomalyQueryOptions = {}): Promise<StoredAnomalyEvent[]> {
     let filtered = [...this.anomalyEvents.values()];
 
-    if (options.connectionId)
-      filtered = filtered.filter((e) => e.connectionId === options.connectionId);
+    if (options.connectionId) {
+      const connectionId = options.connectionId;
+      const about = options.aboutNode;
+      filtered = filtered.filter(
+        (e) =>
+          e.connectionId === connectionId ||
+          (about !== undefined &&
+            e.connectionId !== undefined &&
+            about.connectionIds.includes(e.connectionId) &&
+            e.node?.nodeId === about.nodeId),
+      );
+    }
     if (options.startTime) filtered = filtered.filter((e) => e.timestamp >= options.startTime!);
     if (options.endTime) filtered = filtered.filter((e) => e.timestamp <= options.endTime!);
     if (options.savedAfter !== undefined) {
@@ -891,6 +907,11 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (options.dedupeKeys) {
       const keys = new Set(options.dedupeKeys);
       filtered = filtered.filter((e) => e.dedupeKey !== undefined && keys.has(e.dedupeKey));
+    }
+    if (options.excludeFleetMembers) filtered = filtered.filter((e) => !e.fleetEpisodeId);
+    if (options.fleetEpisodeId) {
+      const episode = options.fleetEpisodeId;
+      filtered = filtered.filter((e) => e.id === episode || e.fleetEpisodeId === episode);
     }
 
     const direction = options.order === 'asc' ? 1 : -1;

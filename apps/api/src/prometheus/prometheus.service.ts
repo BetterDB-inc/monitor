@@ -51,6 +51,7 @@ import {
   inSlotRanges,
 } from '../cluster/cluster-metrics.service';
 import { ShardLoadService } from '../cluster/shard-load.service';
+import { RollingIncrease } from '../common/utils/rolling-increase';
 import {
   ClusterIdentityService,
   FailoverSignature,
@@ -92,6 +93,7 @@ import {
   type WriteRejectionState,
 } from '../monitor/write-rejection';
 import { isReplicaRole } from '../database/parsers/replication-info.parser';
+import { ProxyShardsUnavailableError } from '../database/parsers/proxy-info.parser';
 
 /** How long a CONFIG GET of the BGSAVE stop-writes settings stays fresh. */
 const RDB_STOPS_WRITES_TTL_MS = 5 * 60_000;
@@ -236,6 +238,9 @@ interface ConnectionMetricState {
   instanceInfoLabels: [string, string, string] | null;
 }
 
+// slowlog.threshold counts the new slow log entries of this long.
+const SLOWLOG_ALERT_WINDOW_MS = 5 * 60 * 1000;
+
 @Injectable()
 export class PrometheusService extends MultiConnectionPoller implements OnModuleInit {
   protected readonly logger = new Logger(PrometheusService.name);
@@ -279,6 +284,8 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
   // itself; the anomaly service also covers Sentinels, so this is what lets
   // cleanupConnectionMetrics find their summary and incident series.
   private readonly anomalyLabels = new Map<string, string>();
+  // Connections whose proxy shard outage is already logged, so each scrape doesn't log it again.
+  private readonly shardOutages = new Set<string>();
   // The anomaly and correlated group counter series published per connection
   // label, keyed by their labels. Counters have no removal by
   // partial labels, and the label sweep only removes gauges, so this is what
@@ -513,6 +520,8 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
   private otlpPointsAccepted: Counter;
   private otlpPointsDropped: Counter;
 
+  private readonly recentSlowlogEntries = new RollingIncrease(SLOWLOG_ALERT_WINDOW_MS);
+
   constructor(
     @Inject('STORAGE_CLIENT') private storage: StoragePort,
     connectionRegistry: ConnectionRegistry,
@@ -714,6 +723,8 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
   }
 
   protected onConnectionRemoved(connectionId: string): void {
+    this.recentSlowlogEntries.forget(connectionId);
+    this.shardOutages.delete(connectionId);
     this.cleanupConnectionMetrics(connectionId);
     this.logger.debug(`Cleaned up metrics state for removed connection: ${connectionId}`);
   }
@@ -1994,6 +2005,9 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
 
     try {
       const info = await this.readInfo(connectionId, client);
+      if (this.shardOutages.delete(connectionId)) {
+        this.logger.log(`INFO-based metrics for ${connLabel} are read again`);
+      }
       if (!external && info.persistence?.rdb_last_bgsave_status === 'err') {
         await this.refreshRdbStopsWrites(client, state);
       }
@@ -2042,7 +2056,17 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
       }
       await this.updateKeySizeDistributionMetrics(client, connLabel, connectionId, state, epoch);
     } catch (error) {
-      this.logger.error(`Failed to update INFO-based metrics for ${connLabel}`, error);
+      if (error instanceof ProxyShardsUnavailableError) {
+        // A shard that is down fails every scrape: logged once, and when it answers again.
+        if (this.shardOutages.has(connectionId)) {
+          this.logger.debug(`Skipped INFO-based metrics for ${connLabel} again: ${error.message}`);
+        } else {
+          this.shardOutages.add(connectionId);
+          this.logger.warn(`Skipped INFO-based metrics for ${connLabel}: ${error.message}`);
+        }
+      } else {
+        this.logger.error(`Failed to update INFO-based metrics for ${connLabel}`, error);
+      }
     }
   }
 
@@ -3848,6 +3872,18 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
     state.currentKeysizeBucketLabels = new Set();
   }
 
+  /**
+   * New slow log entries in the alert window, without BetterDB's own. SLOWLOG LEN
+   * cannot drive the alert: it is how full the log is, and it stays up until
+   * SLOWLOG RESET. Null until the slow log has been read once; what that read
+   * found is the starting point.
+   */
+  private countRecentSlowlogEntries(connectionId: string): number | null {
+    const total = this.slowLogAnalytics.getExternalEntryCount(connectionId);
+    if (total === null) return null;
+    return this.recentSlowlogEntries.record(connectionId, total, Date.now());
+  }
+
   private async updateSlowlogRawMetrics(
     connLabel: string,
     connectionId: string,
@@ -3872,9 +3908,12 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
 
       // Webhook dispatch for slowlog.threshold
       if (this.webhookEventsProService) {
+        const recent = this.countRecentSlowlogEntries(connectionId);
+        if (recent === null) return;
         this.webhookEventsProService
           .dispatchSlowlogThreshold({
-            slowlogCount: length,
+            slowlogCount: recent,
+            windowSeconds: SLOWLOG_ALERT_WINDOW_MS / 1000,
             threshold: 100,
             timestamp: Date.now(),
             instance: { host: config?.host || 'localhost', port: config?.port || 6379 },

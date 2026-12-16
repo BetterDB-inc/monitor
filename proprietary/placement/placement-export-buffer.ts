@@ -244,6 +244,11 @@ export interface PlacementExportFacts {
   rate: ExportRate;
   /** Shard-wide write stream of the source, smoothed as the slot rates are; null until measured. */
   sourceWriteBytesPerSecond: number | null;
+  /**
+   * The source's replication backlog is inactive, so its master_repl_offset does not move and the
+   * write stream can never be measured: waiting will not clear the forecast.
+   */
+  sourceWriteStreamUnavailable?: boolean;
   moves: PlacementExportMove[];
   overrun: PlacementExportOverrun | null;
 }
@@ -317,10 +322,12 @@ export function exportBufferBlockers(
     if (forecast.breach === 'none') continue;
     // Ingress alone may be all reads, so it never holds a step.
     const measured = rate.measured && stream !== null;
-    const streamNote =
-      rate.measured && stream === null
-        ? ` The write stream of ${sourceAddr} is not measured yet, so the slots' inbound bytes, which include reads, stand in for their writes.`
-        : '';
+    const unavailable = stream === null && facts.sourceWriteStreamUnavailable === true;
+    const streamNote = !(rate.measured && stream === null)
+      ? ''
+      : unavailable
+        ? ` The write stream of ${sourceAddr} cannot be measured: its replication backlog is inactive (repl_backlog_active:0), so master_repl_offset does not move. The slots' inbound bytes, which include reads, stand in for their writes.`
+        : ` The write stream of ${sourceAddr} is not measured yet, so the slots' inbound bytes, which include reads, stand in for their writes.`;
     const rateNote = rate.measured
       ? ' (measured on this cluster)'
       : ` (at an assumed ${sizeText(PLACEMENT_EXPORT_RATE_ASSUMED)}/s: no snapshot on this cluster has been timed yet)`;
@@ -340,7 +347,16 @@ export function exportBufferBlockers(
     // The snapshot rate is measured and only the write stream is missing: Auto waits for it (the
     // gate holds this kind for Auto only), so a step that would fail is not launched before the
     // stream has 30 s of reads. Approve and run keep it as a warning.
-    else if (rate.measured) {
+    else if (rate.measured && unavailable) {
+      // Waiting cannot measure a stream the source does not keep, so Auto stays held; an admin
+      // who knows the slots' traffic is mostly reads can approve the move.
+      warnings.push(
+        row(
+          'export_buffer_unmeasured',
+          `${detail} Waiting will not change this while the backlog is inactive, so Auto does not run this move: approve it in Approve mode if those slots' inbound bytes are mostly reads.`,
+        ),
+      );
+    } else if (rate.measured) {
       warnings.push(
         row(
           'export_buffer_warming',

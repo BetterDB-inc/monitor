@@ -253,6 +253,33 @@ describe('exportBufferBlockers', () => {
     );
   });
 
+  it('names an inactive backlog instead of a warm-up, and points to Approve', () => {
+    const { blockers, warnings } = exportBufferBlockers(
+      facts({ ...ingress(8), sourceWriteBytesPerSecond: null, sourceWriteStreamUnavailable: true }),
+      NOW,
+    );
+
+    expect(blockers).toEqual([]);
+    expect(warnings.map((each) => each.kind)).toEqual(['export_buffer_unmeasured']);
+    expect(warnings[0].detail).toContain('its replication backlog is inactive');
+    expect(warnings[0].detail).toContain('approve it in Approve mode');
+    expect(warnings[0].detail).not.toContain('Auto waits until');
+  });
+
+  it('keeps the estimate warning on an inactive backlog before a snapshot is timed', () => {
+    const { warnings } = exportBufferBlockers(
+      facts({
+        ...ingress(8),
+        rate: ASSUMED,
+        sourceWriteBytesPerSecond: null,
+        sourceWriteStreamUnavailable: true,
+      }),
+      NOW,
+    );
+
+    expect(warnings.map((each) => each.kind)).toEqual(['export_buffer_estimate']);
+  });
+
   it.each([
     [4, 6, 'take 4 MiB/s of writes'],
     [4, 3, 'take 3 MiB/s of writes'],
