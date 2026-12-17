@@ -206,40 +206,34 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
 
       // DB_HOST explicitly set - attempt connection but provide helpful guidance on failure
       const dbConfig = this.configService.get('database');
+      let failure: { error: string; kept: boolean } | null = null;
       try {
         this.logger.log(`Attempting to connect to configured database: ${dbConfig?.host}:${dbConfig?.port}`);
         const connectError = await this.createEnvDefaultConnection();
         if (connectError === null) {
           this.logger.log('Successfully connected to database from environment configuration');
         } else {
-          this.logger.error(
-            `Failed to connect to configured database (${dbConfig?.host}:${dbConfig?.port}): ${connectError.message}`
-          );
-          this.logger.warn(
-            'The connection is kept and reconnected by the health checks, so a database that starts later is ' +
-            'picked up. If it does not come up, verify DB_HOST, DB_PORT and the other database environment variables.'
-          );
-          this.startupConnectionErrors.push({
-            name: 'Default',
-            host: dbConfig?.host || 'unknown',
-            port: dbConfig?.port || 0,
-            error: connectError.message,
-          });
+          failure = { error: connectError.message, kept: true };
         }
       } catch (error) {
-        const errorMsg = error instanceof Error ? error.message : String(error);
+        failure = { error: error instanceof Error ? error.message : String(error), kept: false };
+      }
+      if (failure) {
         this.logger.error(
-          `Failed to set up the configured database (${dbConfig?.host}:${dbConfig?.port}): ${errorMsg}`
+          `Failed to connect to configured database (${dbConfig?.host}:${dbConfig?.port}): ${failure.error}`
         );
         this.logger.warn(
-          'App started without connections. Please verify your DB_HOST, DB_PORT, and other database ' +
-          'environment variables are correct, or add a connection via the UI in Settings.'
+          failure.kept
+            ? 'The connection is kept and reconnected by the health checks, so a database that starts later is ' +
+                'picked up. If it does not come up, verify DB_HOST, DB_PORT and the other database environment variables.'
+            : 'App started without connections. Please verify your DB_HOST, DB_PORT, and other database ' +
+                'environment variables are correct, or add a connection via the UI in Settings.'
         );
         this.startupConnectionErrors.push({
           name: 'Default',
           host: dbConfig?.host || 'unknown',
           port: dbConfig?.port || 0,
-          error: errorMsg,
+          error: failure.error,
         });
       }
     } else {
@@ -510,8 +504,8 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
    * connect yet: it is then kept like a stored connection that failed at boot, and the health
    * checks reconnect it, so a database that starts after BetterDB is picked up without a
    * restart. Returns the connect error, or null when it connected. Throws, storing nothing,
-   * when the settings cannot work (certificate auth without TLS, for example) or the record
-   * cannot be stored.
+   * when the settings cannot work (certificate auth without TLS, for example), the credentials
+   * are refused, or the record cannot be stored.
    */
   private async createEnvDefaultConnection(): Promise<Error | null> {
     const dbConfig = this.configService.get('database');
@@ -545,8 +539,11 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
       await adapter.connect();
     } catch (error) {
       connectError = error instanceof Error ? error : new Error(String(error));
-      // A fresh adapter for the health checks to reconnect, as for stored connections.
       await adapter.disconnect().catch(() => undefined);
+      // Refused credentials will not work later either: store nothing, rather than have the
+      // health checks send the wrong password every 10 seconds.
+      if (this.isAuthenticationError(connectError.message)) throw connectError;
+      // A fresh adapter for the health checks to reconnect, as for stored connections.
       adapter = this.createAdapter(config);
     }
 
@@ -560,11 +557,9 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
       throw error;
     }
 
-    const isAuthError = connectError !== null && this.isAuthenticationError(connectError.message);
     this.configs.set(config.id, {
       ...config,
-      credentialStatus: connectError === null ? 'valid' : isAuthError ? 'invalid' : 'unknown',
-      credentialError: isAuthError ? connectError?.message : undefined,
+      credentialStatus: connectError === null ? 'valid' : 'unknown',
     });
     this.connections.set(config.id, adapter);
     this.defaultId = config.id;
@@ -1035,8 +1030,11 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
   }
 
   async removeConnection(id: string): Promise<void> {
-    if (id === ENV_DEFAULT_ID) {
-      throw new Error('Cannot remove the default environment connection');
+    // While DB_HOST is set the environment owns this connection and would bring it back on the
+    // next start. Once it is unset, the stored connection (also one that never connected, from
+    // a mistyped DB_HOST) can be removed like any other.
+    if (id === ENV_DEFAULT_ID && process.env.DB_HOST) {
+      throw new Error('Cannot remove the default environment connection while DB_HOST is set');
     }
     const config = this.configs.get(id);
     if (config && !config.membership) {

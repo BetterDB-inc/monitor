@@ -124,7 +124,7 @@ describe('ConnectionRegistry env default connection', () => {
       await registry.onModuleDestroy();
     });
 
-    it('marks refused credentials as invalid', async () => {
+    it('stores nothing when the credentials are refused', async () => {
       jest.mocked(UnifiedDatabaseAdapter).mockImplementation(
         () =>
           ({
@@ -133,17 +133,26 @@ describe('ConnectionRegistry env default connection', () => {
             isConnected: jest.fn().mockReturnValue(false),
           }) as never,
       );
-      const { registry } = build();
+      const { registry, storage } = build();
       await loadConnections(registry);
-      expect(registry.getConfig('env-default')).toEqual(
-        expect.objectContaining({
-          credentialStatus: 'invalid',
-          credentialError: 'WRONGPASS invalid username-password pair',
-        }),
-      );
-      await registry.onModuleDestroy();
+      expect(storage.saveConnection).not.toHaveBeenCalled();
+      expect(registry.getConfig('env-default')).toBeNull();
+      expect(registry.getStartupConnectionErrors()).toEqual([
+        expect.objectContaining({ error: 'WRONGPASS invalid username-password pair' }),
+      ]);
     });
 
+    it('can be removed once DB_HOST is unset, as when it was mistyped', async () => {
+      adapterFailing(1);
+      const { registry, storage } = build();
+      (storage as unknown as { deleteConnection: jest.Mock }).deleteConnection = jest.fn().mockResolvedValue(undefined);
+      await loadConnections(registry);
+      await expect(registry.removeConnection('env-default')).rejects.toThrow('while DB_HOST is set');
+      delete process.env.DB_HOST;
+      await registry.removeConnection('env-default');
+      expect(registry.getConfig('env-default')).toBeNull();
+      await registry.onModuleDestroy();
+    });
     it('stores nothing when the settings cannot work', async () => {
       adapterFailing(0);
       const { registry, storage } = build({ authMode: 'certificate', tls: false });
