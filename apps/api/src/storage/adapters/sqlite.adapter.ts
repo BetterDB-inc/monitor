@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3';
 import { KV_CACHE_SAMPLE_COUNTER_COLUMNS } from './kv-cache-sample-columns';
 import { chunkedSqliteDelete } from './sqlite-chunked-delete';
+import { decodeCounterSnapshots, encodeCounterSnapshots } from './capture-counter-snapshots.codec';
 import { LOG_RUN_ID_UNIQUE_INDEXES } from './log-run-id-indexes';
 import { toIncidentBoundary, type IncidentBoundaryRow } from './incident-boundary-row';
 import { otelSpanCap, otelSpanCapCheckInterval, otelSpanLowWaterMark } from '../otel-span-cap';
@@ -446,6 +447,18 @@ function addDivergenceReplicaViewColumns(db: Database.Database): void {
   }
   if (!cols.some((c) => c.name === 'replica_view')) {
     db.prepare(`ALTER TABLE replication_divergence_windows ADD COLUMN replica_view TEXT`).run();
+  }
+}
+
+function addCaptureSessionsCounterSnapshotsColumn(db: Database.Database): void {
+  const table = db
+    .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'capture_sessions'`)
+    .get();
+  // Fresh databases get the column from createSchema's CREATE TABLE.
+  if (table === undefined) return;
+  const cols = db.prepare(`PRAGMA table_info(capture_sessions)`).all() as { name: string }[];
+  if (!cols.some((c) => c.name === 'counter_snapshots')) {
+    db.prepare(`ALTER TABLE capture_sessions ADD COLUMN counter_snapshots TEXT`).run();
   }
 }
 
@@ -2943,6 +2956,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         termination_reason TEXT,
         target_node TEXT,
         node_segments TEXT,
+        counter_snapshots TEXT,
         created_at INTEGER DEFAULT (strftime('%s', 'now') * 1000)
       );
 
@@ -3138,6 +3152,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       COMMAND_STATS_SAMPLES_NULLABLE,
     );
     addCaptureSessionsTargetNodeColumn(this.db!);
+    addCaptureSessionsCounterSnapshotsColumn(this.db!);
     addMemoryProposalIntegrityColumns(this.db!);
     addKvCacheCoverageColumns(this.db!);
     addDivergenceReplicaViewColumns(this.db!);
@@ -8473,8 +8488,8 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       INSERT INTO capture_sessions (
         id, connection_id, status, source, trigger_id, schedule_id, requested_by,
         started_at, ended_at, duration_ms, byte_count, line_count, byte_cap, line_cap,
-        termination_reason, target_node, node_segments
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        termination_reason, target_node, node_segments, counter_snapshots
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `,
       )
       .run(
@@ -8495,6 +8510,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         session.terminationReason ?? null,
         session.targetNode ?? null,
         session.nodeSegments ? JSON.stringify(session.nodeSegments) : null,
+        encodeCounterSnapshots(session.counterSnapshots),
       );
 
     return session.id;
@@ -8571,6 +8587,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       terminationReason: (row.termination_reason as string | null) ?? undefined,
       targetNode: (row.target_node as string | null) ?? undefined,
       nodeSegments: parseNodeSegmentsJson(row.node_segments),
+      counterSnapshots: decodeCounterSnapshots(row.counter_snapshots),
     };
   }
 
@@ -8610,6 +8627,10 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (patch.nodeSegments !== undefined) {
       sets.push('node_segments = ?');
       params.push(JSON.stringify(patch.nodeSegments));
+    }
+    if (patch.counterSnapshots !== undefined) {
+      sets.push('counter_snapshots = ?');
+      params.push(encodeCounterSnapshots(patch.counterSnapshots));
     }
 
     if (sets.length === 0) return false;
