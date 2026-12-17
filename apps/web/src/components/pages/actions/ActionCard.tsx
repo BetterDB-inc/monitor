@@ -299,7 +299,9 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
                   ? persist
                   : (action.payload as { persist?: boolean }).persist
               )
-                ? 'It will also run CONFIG REWRITE on each changed node.'
+                ? action.revertOf === null
+                  ? 'It will also run CONFIG REWRITE on each changed node.'
+                  : 'It will also run CONFIG REWRITE on each node it sets back, and on a node it skips whose config file the undone change was, or may have been, written to.'
                 : 'It will not write the config file.'}
             </p>
           )}

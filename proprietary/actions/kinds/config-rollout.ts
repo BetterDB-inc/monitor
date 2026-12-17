@@ -38,6 +38,9 @@ export interface ConfigRolloutPlan {
   // now is left alone and the others still run.
   // revert: per_node, setting nodes back to the value they had before an earlier action.
   mode: 'all' | 'per_node' | 'revert';
+  // all: also stop at a node that holds another value than its recorded `current`, for a
+  // target worked out from that value.
+  requireCurrent?: boolean;
   persist: boolean;
   // A revert: whether the action it undoes wrote the node's config file, when that was
   // recorded.
@@ -183,7 +186,13 @@ export async function runConfigRollout(
       await record(result('skipped', null, before, before));
       continue;
     }
-    if (perNode && (entry.current === null || !same(before, entry.current))) {
+    if (
+      (perNode && (entry.current === null || !same(before, entry.current))) ||
+      (!perNode &&
+        plan.requireCurrent === true &&
+        entry.current !== null &&
+        !same(before, entry.current))
+    ) {
       await record(
         result(
           'failed',
@@ -194,7 +203,8 @@ export async function runConfigRollout(
           before,
         ),
       );
-      continue;
+      if (perNode) continue;
+      break;
     }
     await record(result('maybe_sent', ACTION_SENDING_NOTE, before, null));
     // Read again after the note is stored, so a change made while it was written is not
@@ -256,10 +266,14 @@ export async function runConfigRollout(
     results.every((each) => each.status === 'done' || each.status === 'skipped');
   const listOf = (entries: readonly { address: string }[]) =>
     entries.map((each) => each.address).join(', ');
-  const markWritten = async (nodeId: string, written: boolean) => {
+  // Undefined when it is not known: CONFIG REWRITE went out and its answer did not come back.
+  const markWritten = async (nodeId: string, written: boolean | undefined) => {
     const at = results.findIndex((each) => each.nodeId === nodeId);
-    if (at !== -1) await record({ ...results[at], written });
+    if (at === -1) return;
+    const { written: _previous, ...rest } = results[at];
+    await record(written === undefined ? rest : { ...rest, written });
   };
+  const recordKept = nodes.some((node) => plan.undoneWritten?.(node.id) !== undefined);
   if (verified && plan.persist) {
     // A persisted revert also rewrites a node it skipped whose file the undone action wrote:
     // that file still holds the value the revert takes back.
@@ -268,15 +282,25 @@ export async function runConfigRollout(
       ...(revert
         ? nodes.filter(
             (node) =>
-              plan.undoneWritten?.(node.id) === true &&
+              // Written, or not known when the undone action kept a record: its CONFIG
+              // REWRITE went out without an answer.
+              (plan.undoneWritten?.(node.id) === true ||
+                (plan.undoneWritten?.(node.id) === undefined && recordKept)) &&
               results.some((each) => each.nodeId === node.id && each.status === 'skipped'),
           )
         : []),
     ];
     for (const node of rewrite) {
       const call = await deps.cluster.callNode(connectionId, node, ['CONFIG', 'REWRITE']);
-      await markWritten(node.id, call.status === 'replied');
-      if (call.status !== 'replied') {
+      await markWritten(
+        node.id,
+        call.status === 'maybe_sent' ? undefined : call.status === 'replied',
+      );
+      if (call.status === 'maybe_sent') {
+        warnings.push(
+          `CONFIG REWRITE on ${node.address} got no answer: the config file may or may not hold the change.`,
+        );
+      } else if (call.status !== 'replied') {
         warnings.push(
           `Not written to the config file on ${node.address}: ${errorText(call)}. The change will be lost when that node restarts.`,
         );
@@ -289,7 +313,8 @@ export async function runConfigRollout(
     const lookup = (each: ActionNodeResult) => plan.undoneWritten?.(each.nodeId);
     if (entries.every((each) => lookup(each) === undefined)) return null;
     const back = entries.filter((each) => lookup(each) === true);
-    const kept = entries.filter((each) => lookup(each) !== true);
+    const kept = entries.filter((each) => lookup(each) === false);
+    const unsure = entries.filter((each) => lookup(each) === undefined);
     const pick = (list: readonly unknown[], one: string, many: string) =>
       list.length === 1 ? one : many;
     return [
@@ -298,6 +323,9 @@ export async function runConfigRollout(
         : null,
       kept.length > 0
         ? `${listOf(kept)} ${pick(kept, 'keeps', 'keep')} this value on restart unless the config file was written since: the change this undoes was not written to it.`
+        : null,
+      unsure.length > 0
+        ? `For ${listOf(unsure)} it is not known whether the change this undoes was written to the config file, so ${pick(unsure, 'it', 'they')} may go back to it on restart.`
         : null,
     ]
       .filter(Boolean)

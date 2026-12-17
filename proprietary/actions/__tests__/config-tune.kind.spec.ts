@@ -37,6 +37,10 @@ function setup(
     memory?: { maxmemory: number; used: number; replicas: number };
     actions?: Action[];
     ignores?: string[];
+    // The limit the detector judged the pressure against.
+    heldLimit?: { hard: number; soft: number; seconds: number };
+    // CLUSTER NODES as one node sees it.
+    clusterNodes?: string;
   } = {},
 ) {
   const values: Record<string, string> = {
@@ -65,6 +69,9 @@ function setup(
           reply: `# Memory\r\nused_memory:${memory.used}\r\nmaxmemory:${memory.maxmemory}\r\n# Replication\r\nconnected_slaves:${memory.replicas}\r\n`,
         };
       }
+      if (args[1] === 'NODES') {
+        return { status: 'replied', reply: options.clusterNodes ?? '' };
+      }
       if (args[1] === 'GET') {
         return { status: 'replied', reply: ['client-output-buffer-limit', values[target.id]] };
       }
@@ -90,7 +97,15 @@ function setup(
   const since = options.since === undefined ? NOW - CONFIG_TUNE_HOLD_MS : options.since;
   const findings = {
     cobPressure: jest.fn((_connectionId: string) =>
-      since === null ? [] : [{ nodeAddr: '10.0.0.1:6379', since }],
+      since === null
+        ? []
+        : [
+            {
+              nodeAddr: '10.0.0.1:6379',
+              since,
+              limit: options.heldLimit ?? { hard: 256 * MIB, soft: 64 * MIB, seconds: 60 },
+            },
+          ],
     ),
   };
   const storage = {
@@ -164,6 +179,16 @@ describe('replica output buffer limit', () => {
       [COB_LIMIT_CAP_BYTES, COB_LIMIT_CAP_BYTES, 60],
     ],
     [
+      'never lowers a hard limit already over the cap',
+      [2 * COB_LIMIT_CAP_BYTES, 64 * MIB, 60],
+      [2 * COB_LIMIT_CAP_BYTES, 128 * MIB, 60],
+    ],
+    [
+      'never lowers a soft limit over the raised hard one',
+      [256 * MIB, 768 * MIB, 60],
+      [512 * MIB, 768 * MIB, 60],
+    ],
+    [
       'raises the soft limit alone once hard is at the cap',
       [COB_LIMIT_CAP_BYTES, 64 * MIB, 60],
       [COB_LIMIT_CAP_BYTES, 128 * MIB, 60],
@@ -229,9 +254,36 @@ describe('ConfigTuneKind', () => {
         { memory: { maxmemory: 2048 * MIB, used: 1800 * MIB, replicas: 1 } },
       ],
       ['proposals switched off', { ignores: ['cob_replica'] }],
+      [
+        'pressure judged against another limit than the nodes hold',
+        { heldLimit: { hard: 128 * MIB, soft: 64 * MIB, seconds: 60 } },
+      ],
+      [
+        'too little room for every replica the cluster lists, though one is not connected',
+        {
+          memory: { maxmemory: 2048 * MIB, used: 1200 * MIB, replicas: 1 },
+          clusterNodes: [
+            'n1 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191',
+            'r1 10.0.0.4:6379@16379 slave n1 0 0 1 connected',
+            'r2 10.0.0.5:6379@16379 slave n1 0 0 1 connected',
+          ].join('\n'),
+        },
+      ],
     ] as const)('proposes nothing with %s', async (_name, options) => {
       const { kind } = setup(options as Parameters<typeof setup>[0]);
       expect(await kind.discover('conn-1')).toEqual([]);
+    });
+
+    it('names each primary once, by address', async () => {
+      const { kind, findings } = setup();
+      const limit = { hard: 256 * MIB, soft: 64 * MIB, seconds: 60 };
+      findings.cobPressure.mockReturnValue([
+        { nodeAddr: '10.0.0.1:6379', since: 0, limit },
+        { nodeAddr: '10.0.0.1:6379@16379', since: 0, limit },
+        { nodeAddr: '10.0.0.2:6379', since: 0, limit },
+      ]);
+      const [draft] = await kind.discover('conn-1');
+      expect(draft.reason).toContain('on 10.0.0.1:6379, 10.0.0.2:6379 has been');
     });
 
     it('waits a day after a raise ran', async () => {
@@ -258,6 +310,25 @@ describe('ConfigTuneKind', () => {
       findings.cobPressure.mockReturnValue([]);
       expect(await kind.validate(action)).toEqual([
         { kind: 'stale', detail: 'The replica output buffers are no longer held at the limit.' },
+      ]);
+    });
+
+    it('waits while the pressure came back less than 10 minutes ago', async () => {
+      const { kind, findings } = setup();
+      const action = await proposed(kind);
+      findings.cobPressure.mockReturnValue([
+        {
+          nodeAddr: '10.0.0.1:6379',
+          since: NOW - 1000,
+          limit: { hard: 256 * MIB, soft: 64 * MIB, seconds: 60 },
+        },
+      ]);
+      expect(await kind.validate(action)).toEqual([
+        {
+          kind: 'unknown',
+          detail:
+            'The replica output buffers have not been held at this limit for 10 minutes since they came back.',
+        },
       ]);
     });
 
@@ -309,6 +380,18 @@ describe('ConfigTuneKind', () => {
       ).toEqual(['n1', 'n2', 'n3']);
       expect(values.n3).toBe(cobValue(512 * MIB, 128 * MIB));
       expect(await kind.inPlace(action)).toBe(true);
+    });
+
+    it('stops at a node whose limit changed after the proposal was checked', async () => {
+      const { kind, context, values, sent } = setup();
+      const action = await proposed(kind);
+      values.n2 = cobValue(300 * MIB, 64 * MIB);
+      const result = await kind.execute(action, context);
+      expect(result.verified).toBe(false);
+      expect(result.nodes.map((each) => each.status)).toEqual(['done', 'failed']);
+      expect(
+        sent.filter(([, command]) => command.startsWith('CONFIG SET')).map(([id]) => id),
+      ).toEqual(['n1']);
     });
 
     it('reverts to the limit each node had, with the command it sends', async () => {

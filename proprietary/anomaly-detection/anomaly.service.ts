@@ -799,6 +799,13 @@ interface SeedBackoff {
   retryAt: number;
 }
 
+// A primary whose replica output buffer is held at the limit, for config_tune.
+export interface CobHeld {
+  nodeAddr: string;
+  since: number;
+  limit: { hard: number; soft: number; seconds: number };
+}
+
 interface LegacyReplicaSlotEvent {
   id: string;
   message: string;
@@ -1261,7 +1268,7 @@ export class AnomalyService
   private cobState = new Map<string, CobConnectionState>();
   // Primaries whose replica buffer is held at CRITICAL, or past the soft limit for its seconds,
   // by state key, with when that began: what config_tune raises the limit for.
-  private cobHeld = new Map<string, { nodeAddr: string | null; since: number }>();
+  private cobHeld = new Map<string, CobHeld>();
   // Fork-based-save COW/OOM memory-risk (valkey#3609): per-connection
   // escalation hysteresis for the live-COW and projected-next-fork advisories,
   // plus the last rdb_changes_since_last_save counter (+ its timestamp) so the
@@ -6161,41 +6168,53 @@ export class AnomalyService
       );
       acknowledgeCobFinding(state, finding);
     }
-    this.noteCobHeld(key, nodeAddr ?? null, state, limit, timestamp);
+    this.noteCobHeld(key, nodeAddr ?? `${ctx.host}:${ctx.port}`, state, limit, timestamp);
   }
 
+  // A replica seen this poll whose buffer is at CRITICAL, or over the soft limit itself for
+  // its seconds, holds the primary for config_tune. A replica the detector only remembers does
+  // not. The hold starts again when the limit it is judged against changes.
   private noteCobHeld(
     key: string,
-    nodeAddr: string | null,
+    nodeAddr: string,
     state: CobConnectionState,
     limit: SlaveOutputBufferLimit | null,
     timestamp: number,
   ): void {
-    const held = [...state.replicas.values()].some(
-      (replica) =>
-        replica.ackedLevel === 'critical' ||
-        (limit !== null &&
-          limit.softSeconds > 0 &&
-          replica.softBreachSince !== null &&
-          timestamp - replica.softBreachSince > limit.softSeconds * 1000),
-    );
+    const held =
+      limit !== null &&
+      [...state.replicas.values()].some(
+        (replica) =>
+          replica.lastSeenAt === timestamp &&
+          (replica.ackedLevel === 'critical' ||
+            (limit.softSeconds > 0 &&
+              replica.softOverSince != null &&
+              timestamp - replica.softOverSince > limit.softSeconds * 1000)),
+      );
     if (!held) {
       this.cobHeld.delete(key);
       return;
     }
-    const since = this.cobHeld.get(key)?.since ?? timestamp;
-    this.cobHeld.set(key, { nodeAddr, since });
+    const judged = { hard: limit.hardBytes, soft: limit.softBytes, seconds: limit.softSeconds };
+    const previous = this.cobHeld.get(key);
+    const same =
+      previous !== undefined &&
+      previous.limit.hard === judged.hard &&
+      previous.limit.soft === judged.soft &&
+      previous.limit.seconds === judged.seconds;
+    this.cobHeld.set(key, { nodeAddr, since: same ? previous.since : timestamp, limit: judged });
   }
 
   /**
    * Primaries of this connection's cluster (the seed and its members) whose replica output
-   * buffer is held at CRITICAL, or past the soft limit for its seconds, with when that began.
+   * buffer is held at CRITICAL, or past the soft limit for its seconds, with when that began
+   * and the replica limit it was judged against, in bytes.
    */
-  cobPressure(connectionId: string): { nodeAddr: string | null; since: number }[] {
+  cobPressure(connectionId: string): CobHeld[] {
     const peers = new Set(this.slotMovePeersOf(connectionId));
     return [...this.cobHeld]
       .filter(([key]) => peers.has(connectionOfStateKey(key)))
-      .map(([, held]) => ({ ...held }));
+      .map(([, held]) => ({ ...held, limit: { ...held.limit } }));
   }
 
   private seedCobReads(ctx: ConnectionContext): CobReads {
@@ -15083,6 +15102,7 @@ export class AnomalyService
       this.cobLastSyncFull,
       this.cobLimitCache,
       this.cobLimitRecheck,
+      this.cobHeld,
       this.fanoutNodeEventIds,
       this.restoredCobLevel,
     ];

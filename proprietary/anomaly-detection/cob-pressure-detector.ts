@@ -47,6 +47,10 @@ export type CobLevel = 'none' | 'warning' | 'critical';
 interface ReplicaPressureState {
   ackedLevel: CobLevel;
   softBreachSince: number | null;
+  // Since when the buffer has been at or over the soft limit itself: the server cuts the
+  // replica off once that lasts the soft seconds. softBreachSince starts earlier, at a warning
+  // fraction of it.
+  softOverSince?: number | null;
   lastPressuredAt: number | null;
   lastSeenAt: number;
 }
@@ -198,6 +202,11 @@ function assessRatio(
   replicaState: ReplicaPressureState,
   timestamp: number,
 ): RatioAssessment {
+  if (limit.softBytes > 0 && omem >= limit.softBytes) {
+    replicaState.softOverSince ??= timestamp;
+  } else {
+    replicaState.softOverSince = null;
+  }
   const hardRatio = limit.hardBytes > 0 ? omem / limit.hardBytes : 0;
   if (limit.hardBytes > 0 && hardRatio >= COB_CRIT_RATIO) {
     return { level: 'critical', kind: 'hard-approach', ratio: hardRatio, pressured: true };

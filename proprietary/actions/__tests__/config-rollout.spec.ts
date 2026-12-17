@@ -633,6 +633,55 @@ describe('runConfigRollout records what it wrote to the config file', () => {
     expect(refused.nodes[0]).toMatchObject({ status: 'done', written: false });
   });
 
+  it('keeps it unknown whether the file was written when CONFIG REWRITE got no answer', async () => {
+    const { run } = setup({
+      script: (args) =>
+        args[1] === 'REWRITE' ? { status: 'maybe_sent', message: 'timeout' } : undefined,
+      plan: { nodes: [entry('n1')], persist: true },
+    });
+    const result = await run();
+    expect(result.nodes[0].status).toBe('done');
+    expect(result.nodes[0]).not.toHaveProperty('written');
+    expect(result.warnings).toContain(
+      'CONFIG REWRITE on 10.0.0.1:6379 got no answer: the config file may or may not hold the change.',
+    );
+  });
+
+  it('says a node may go back on restart when it is not known whether its file was written', async () => {
+    const written: Record<string, boolean | undefined> = { n1: false, n2: undefined };
+    const { run } = setup({
+      values: { n1: 'yes', n2: 'yes' },
+      plan: {
+        mode: 'revert',
+        nodes: [entry('n1', 'yes'), entry('n2', 'yes')],
+        targetOf: () => 'no',
+        undoneWritten: (nodeId) => written[nodeId],
+      },
+    });
+    expect((await run()).warnings).toEqual([
+      'Not written to the config file. 10.0.0.1:6379 keeps this value on restart unless the config file was written since: the change this undoes was not written to it. For 10.0.0.2:6379 it is not known whether the change this undoes was written to the config file, so it may go back to it on restart.',
+    ]);
+  });
+
+  it('rewrites a skipped node whose file may have been written, but not one known unwritten', async () => {
+    const written: Record<string, boolean | undefined> = { n1: true, n2: undefined, n3: false };
+    const { run, sent } = setup({
+      values: { n1: 'yes', n2: 'no', n3: 'no' },
+      plan: {
+        mode: 'revert',
+        nodes: [entry('n1', 'yes'), entry('n2', 'yes'), entry('n3', 'yes')],
+        targetOf: () => 'no',
+        persist: true,
+        undoneWritten: (nodeId) => written[nodeId],
+      },
+    });
+    await run();
+    expect(sent.filter(([, command]) => command === 'CONFIG REWRITE').map(([id]) => id)).toEqual([
+      'n1',
+      'n2',
+    ]);
+  });
+
   it('says for certain what a restart does after an unwritten revert', async () => {
     const written: Record<string, boolean> = { n1: true, n2: false };
     const { run } = setup({

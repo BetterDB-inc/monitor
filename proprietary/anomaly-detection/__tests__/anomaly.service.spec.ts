@@ -19573,12 +19573,46 @@ describe('AnomalyService', () => {
       const first = now;
       dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(HARD * 0.95)));
       await poll();
-      expect(service.cobPressure('conn-1')).toEqual([{ nodeAddr: null, since: first }]);
+      const held = {
+        nodeAddr: expect.stringMatching(/:\d+$/),
+        since: first,
+        limit: { hard: HARD, soft: 64 * MB, seconds: 60 },
+      };
+      expect(service.cobPressure('conn-1')).toEqual([held]);
       now += 5_000;
       await poll();
-      expect(service.cobPressure('conn-1')).toEqual([{ nodeAddr: null, since: first }]);
+      expect(service.cobPressure('conn-1')).toEqual([held]);
 
       dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(0));
+      now += 5_000;
+      await poll();
+      expect(service.cobPressure('conn-1')).toEqual([]);
+    });
+
+    it('holds for config_tune only over the soft limit itself for its seconds, not over 60% of it', async () => {
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(64 * MB * 0.8)));
+      for (let index = 0; index < 15; index += 1) {
+        await poll();
+        now += 5_000;
+      }
+      expect(service.cobPressure('conn-1')).toEqual([]);
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(64 * MB * 1.2)));
+      const over = now;
+      for (let index = 0; index < 14; index += 1) {
+        await poll();
+        now += 5_000;
+      }
+      expect(service.cobPressure('conn-1')).toEqual([
+        expect.objectContaining({ since: expect.any(Number) }),
+      ]);
+      expect(service.cobPressure('conn-1')[0].since).toBeGreaterThan(over + 60_000);
+    });
+
+    it('drops the config_tune hold once the replica is no longer seen', async () => {
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(HARD * 0.95)));
+      await poll();
+      expect(service.cobPressure('conn-1')).toHaveLength(1);
+      dbClient.getClients = jest.fn().mockResolvedValue([]);
       now += 5_000;
       await poll();
       expect(service.cobPressure('conn-1')).toEqual([]);
