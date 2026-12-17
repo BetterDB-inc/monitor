@@ -9,7 +9,8 @@ export interface TopologySupportFacts {
   raft: boolean | null;
   refused: ActionSupportIssue | null;
   // INFO server of the primaries, which tells a managed service on a private address apart.
-  servers?: ReadonlyArray<Record<string, string | undefined> | undefined>;
+  // Null when it was asked for and could not be read.
+  servers?: ReadonlyArray<Record<string, string | undefined> | undefined> | null;
 }
 
 // Support of a kind that changes cluster membership or roles: cluster mode only, not under
@@ -21,7 +22,7 @@ export function judgeTopologySupport(
   connectionId: string,
   facts: TopologySupportFacts,
 ): ActionKindSupport {
-  const shared = support.shared(connectionId, facts.servers);
+  const shared = support.shared(connectionId, facts.servers ?? undefined);
   const issues: ActionSupportIssue[] = [];
   if (shared.connected) {
     if (shared.agent) {
@@ -48,6 +49,13 @@ export function judgeTopologySupport(
         reason: 'raft',
         detail:
           'BetterDB has not been able to read CLUSTER INFO on this connection yet, so it does not know whether this cluster keeps its membership with Raft.',
+      });
+    }
+    if (facts.servers === null) {
+      // Without them a managed service on a private address cannot be ruled out.
+      issues.push({
+        reason: 'server_version',
+        detail: 'The server versions of the primaries could not be read.',
       });
     }
     if (facts.refused) issues.push(facts.refused);

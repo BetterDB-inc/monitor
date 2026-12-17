@@ -111,7 +111,9 @@ function setup(
       options.raft === undefined ? false : options.raft,
     ),
     readClusterMembers: jest.fn(async (_connectionId: string) => options.nodes ?? NODES),
-    readPlacementPrimaries: jest.fn(async (_connectionId: string) => null),
+    readPlacementPrimaries: jest.fn(
+      async (_connectionId: string): Promise<PlacementPrimaryRead[] | null> => [],
+    ),
     callNode: jest.fn(async (_connectionId, target, args): Promise<NodeCommandCall> => {
       sent.push([target.id, args.join(' ')]);
       const scripted = options.script?.(args, target.id);
@@ -207,6 +209,14 @@ describe('NodeForgetKind', () => {
     });
     await withSpy.support('conn-1');
     expect(shared).toHaveBeenLastCalledWith('conn-1', [serverInfo]);
+  });
+
+  it('stops at Observe when the primaries cannot be read to rule out a managed service', async () => {
+    const { kind, cluster } = setup();
+    cluster.readPlacementPrimaries.mockRejectedValue(new Error('timeout'));
+    const support = await kind.support('conn-1');
+    expect(support.issues.map((issue) => issue.reason)).toEqual(['server_version']);
+    expect(support.maxMode).toBe('observe');
   });
 
   it('caps support under Raft', async () => {

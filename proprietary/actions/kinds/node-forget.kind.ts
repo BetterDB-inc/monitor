@@ -222,14 +222,15 @@ export class NodeForgetKind implements ActionKindHandler {
       const { support, cluster } = this.deps;
       // A managed service on a private address is known only from INFO server.
       const shared = support.shared(connectionId);
+      // Undefined when not asked for (nothing to dial), null when it could not be read.
       const servers =
         shared.connected && !shared.agent && support.clusterEnabled(connectionId) === true
           ? await cluster.readPlacementPrimaries(connectionId).catch(() => null)
-          : null;
+          : undefined;
       return judgeTopologySupport(support, connectionId, {
         raft: cluster.isRaftCluster(connectionId),
         refused: this.refused.issueOf(connectionId),
-        servers: (servers ?? []).map((each) => each.serverInfo),
+        servers: servers ? servers.map((each) => each.serverInfo) : servers,
       });
     });
   }
