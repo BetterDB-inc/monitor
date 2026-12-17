@@ -26,13 +26,14 @@ export interface ConfigRolloutParameter {
 
 export interface ConfigRolloutPlan {
   parameter: ConfigRolloutParameter;
-  nodes: readonly { nodeId: string; address: string; current?: string | null }[];
+  // `current` is what the node held when the action was made; null when it was not recorded.
+  nodes: readonly { nodeId: string; address: string; current: string | null }[];
   targetOf(nodeId: string): string;
-  // Sets each node from the value recorded for it, so a node that holds another value now is
-  // left alone and the others still run.
-  perNode: boolean;
-  // Sets nodes back to the value they had before an earlier action.
-  revert: boolean;
+  // all: stop at the first node that cannot be set as planned.
+  // per_node: set each node from the value recorded for it, so a node that holds another value
+  // now is left alone and the others still run.
+  // revert: per_node, setting nodes back to the value they had before an earlier action.
+  mode: 'all' | 'per_node' | 'revert';
   persist: boolean;
 }
 
@@ -103,7 +104,8 @@ export async function runConfigRollout(
   plan: ConfigRolloutPlan,
   context: ActionRunContext,
 ): Promise<ActionResult> {
-  const { parameter, perNode } = plan;
+  const { parameter } = plan;
+  const perNode = plan.mode !== 'all';
   const name = parameter.name;
   const results: ActionNodeResult[] = [];
   const warnings: string[] = [];
@@ -174,7 +176,7 @@ export async function runConfigRollout(
       await record(
         result(
           'failed',
-          plan.revert
+          plan.mode === 'revert'
             ? `The value is ${before} now, not ${entry.current ?? 'the value this action set'}; it changed since, so it was not set back.`
             : `The value is ${before} now, not ${entry.current ?? 'the value proposed'}; it changed since this was proposed, so it was not changed.`,
           before,
@@ -217,14 +219,14 @@ export async function runConfigRollout(
       );
       break;
     }
-    const check = await deps.cluster.callNode(connectionId, node, ['CONFIG', 'GET', name]);
-    const after = check.status === 'replied' ? parameter.read(check.reply) : null;
+    const check = await readNodeConfig(deps.cluster, connectionId, node, parameter);
+    const after = check.status === 'value' ? check.value : null;
     if (after !== target) {
       await record(
         result(
           'failed',
-          check.status !== 'replied'
-            ? `Could not read the value back (${errorText(check)}).`
+          check.status === 'failed'
+            ? `Could not read the value back (${check.message}).`
             : after === before
               ? 'The value did not change.'
               : `The server stores ${after ?? 'no value'} for ${target}, so the change could not be confirmed.`,
@@ -281,11 +283,16 @@ export async function runConfigRollout(
   return { nodes: results, verified, warnings };
 }
 
+// How a command is shown for approval: the values quoted as CONFIG SET needs them.
+export function configCommandText(args: readonly string[]): string {
+  return args.map((arg, index) => (index < 2 ? arg : configArg(arg))).join(' ');
+}
+
 // The draft that sets each node an action changed back to the value it had before. Null when
-// no node needs it.
+// no node needs it. Each command is the one the rollout sends.
 export function configRevertDraft(
   action: Action,
-  parameter: string,
+  parameter: ConfigRolloutParameter,
   payloadOf: (restore: ActionNodeResult[], targets: Record<string, string>) => ActionPayload,
 ): ActionDraft | null {
   const restore = configRevertNodes(action);
@@ -293,13 +300,13 @@ export function configRevertDraft(
   const targets = Object.fromEntries(restore.map((node) => [node.nodeId, node.before as string]));
   return {
     findingKey: `revert:${action.id}`,
-    title: `Revert ${parameter} to its previous value`,
+    title: `Revert ${parameter.name} to its previous value`,
     reason: `Undoes action ${action.id}.`,
     nodeIds: restore.map((node) => node.nodeId),
     commands: restore.map((node) => ({
       nodeId: node.nodeId,
       address: node.address,
-      command: `CONFIG SET ${parameter} ${configArg(node.before as string)}`,
+      command: configCommandText(parameter.setArgs(node.before as string)),
     })),
     payload: payloadOf(restore, targets),
   };

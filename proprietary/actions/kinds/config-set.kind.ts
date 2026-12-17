@@ -698,8 +698,12 @@ export class ConfigSetKind implements ActionKindHandler {
         targetOf: (nodeId) => this.targetOf(payload, nodeId),
         // A revert or a drift fix sets each node from the value recorded for it, so a node that
         // holds another value now is left alone and the others still run.
-        perNode: payload.targets !== undefined || sourceOf(payload) === 'drift',
-        revert: payload.targets !== undefined,
+        mode:
+          payload.targets !== undefined
+            ? 'revert'
+            : sourceOf(payload) === 'drift'
+              ? 'per_node'
+              : 'all',
         persist: payload.persist === true,
       },
       context,
@@ -708,18 +712,22 @@ export class ConfigSetKind implements ActionKindHandler {
 
   revert(action: Action): ActionDraft | null {
     const payload = action.payload as ConfigSetPayload;
-    return configRevertDraft(action, payload.parameter, (restore, targets) => ({
-      source: sourceOf(payload),
-      ...(payload.hazardId !== undefined ? { hazardId: payload.hazardId } : {}),
-      parameter: payload.parameter,
-      target: payload.target,
-      persist: payload.persist,
-      nodes: restore.map((node) => ({
-        nodeId: node.nodeId,
-        address: node.address,
-        current: node.after ?? this.targetOf(payload, node.nodeId),
-      })),
-      targets,
-    }));
+    return configRevertDraft(
+      action,
+      plainConfigParameter(payload.parameter),
+      (restore, targets) => ({
+        source: sourceOf(payload),
+        ...(payload.hazardId !== undefined ? { hazardId: payload.hazardId } : {}),
+        parameter: payload.parameter,
+        target: payload.target,
+        persist: payload.persist,
+        nodes: restore.map((node) => ({
+          nodeId: node.nodeId,
+          address: node.address,
+          current: node.after ?? this.targetOf(payload, node.nodeId),
+        })),
+        targets,
+      }),
+    );
   }
 }

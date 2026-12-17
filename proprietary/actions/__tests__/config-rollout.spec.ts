@@ -36,6 +36,8 @@ function setup(
     script?: Script;
     nodes?: SlotMoveNode[];
     plan?: Partial<ConfigRolloutPlan>;
+    // Stands in for storing the note; it resolves when the note is stored.
+    store?: (result: ActionNodeResult) => Promise<void>;
   } = {},
 ) {
   const values: Record<string, string | undefined> = {
@@ -73,14 +75,14 @@ function setup(
     now: () => 9,
     note: jest.fn(async (result: ActionNodeResult) => {
       notes.push(result);
+      await options.store?.(result);
     }),
   };
   const plan: ConfigRolloutPlan = {
     parameter: plainConfigParameter('fake-param'),
     nodes: [entry('n1'), entry('n2'), entry('n3')],
     targetOf: () => 'yes',
-    perNode: false,
-    revert: false,
+    mode: 'all',
     persist: false,
     ...options.plan,
   };
@@ -145,10 +147,34 @@ describe('runConfigRollout', () => {
     ]);
   });
 
+  it('sends nothing to a node until its maybe-sent note is stored', async () => {
+    let stored: () => void = () => undefined;
+    const pending = new Promise<void>((resolve) => {
+      stored = resolve;
+    });
+    let noted = false;
+    const { run, sent } = setup({
+      plan: { nodes: [entry('n1')] },
+      store: async (result) => {
+        if (result.status !== 'maybe_sent') return;
+        noted = true;
+        await pending;
+      },
+    });
+    const running = run();
+    for (let tick = 0; tick < 20 && !noted; tick += 1) await Promise.resolve();
+    expect(noted).toBe(true);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(writes(sent)).toEqual([]);
+    stored();
+    expect((await running).verified).toBe(true);
+    expect(writes(sent)).toEqual([['n1', 'CONFIG SET fake-param yes']]);
+  });
+
   it('sends a node it does not know after the ones it does', async () => {
     const { run, sent } = setup({
       nodes: [node('n2', 'master'), node('n3', 'replica')],
-      plan: { nodes: [entry('n1'), entry('n3'), entry('n2')], perNode: true },
+      plan: { nodes: [entry('n1'), entry('n3'), entry('n2')], mode: 'per_node' },
     });
     const result = await run();
     expect(statuses(result.nodes)).toEqual([
@@ -166,7 +192,7 @@ describe('runConfigRollout', () => {
     expect(statuses(stopped.nodes)).toEqual([['n1', 'not_sent']]);
     expect(stopped.verified).toBe(false);
 
-    const goOn = await setup({ ...gone, plan: { ...gone.plan, perNode: true } }).run();
+    const goOn = await setup({ ...gone, plan: { ...gone.plan, mode: 'per_node' } }).run();
     expect(statuses(goOn.nodes)).toEqual([
       ['n1', 'not_sent'],
       ['n4', 'not_sent'],
@@ -177,7 +203,7 @@ describe('runConfigRollout', () => {
     const { run, sent } = setup({
       script: (args, id) =>
         id === 'n1' && args[1] === 'GET' ? { status: 'not_sent', message: 'timeout' } : undefined,
-      plan: { perNode: true },
+      plan: { mode: 'per_node' },
     });
     const result = await run();
     expect(statuses(result.nodes)).toEqual([['n1', 'not_sent']]);
@@ -193,7 +219,7 @@ describe('runConfigRollout', () => {
       'The node has no parameter fake-param; nothing was sent.',
     );
 
-    const goOn = setup({ values: { n1: undefined }, plan: { perNode: true } });
+    const goOn = setup({ values: { n1: undefined }, plan: { mode: 'per_node' } });
     expect(statuses((await goOn.run()).nodes)).toEqual([
       ['n1', 'not_sent'],
       ['n2', 'done'],
@@ -210,7 +236,7 @@ describe('runConfigRollout', () => {
   });
 
   it('per node, leaves a node whose value changed since the proposal', async () => {
-    const { run, sent } = setup({ values: { n1: 'maybe' }, plan: { perNode: true } });
+    const { run, sent } = setup({ values: { n1: 'maybe' }, plan: { mode: 'per_node' } });
     const result = await run();
     expect(result.nodes[0]).toMatchObject({
       status: 'failed',
@@ -225,7 +251,7 @@ describe('runConfigRollout', () => {
   it('words a changed node as not set back on a revert', async () => {
     const { run } = setup({
       values: { n1: 'maybe' },
-      plan: { perNode: true, revert: true, nodes: [entry('n1', null)] },
+      plan: { mode: 'revert', nodes: [entry('n1', null)] },
     });
     const result = await run();
     expect(result.nodes[0].message).toBe(
@@ -236,7 +262,7 @@ describe('runConfigRollout', () => {
   it('words a missing current value as the value proposed', async () => {
     const { run } = setup({
       values: { n1: 'maybe' },
-      plan: { perNode: true, nodes: [entry('n1', null)] },
+      plan: { mode: 'per_node', nodes: [entry('n1', null)] },
     });
     expect((await run()).nodes[0].message).toBe(
       'The value is maybe now, not the value proposed; it changed since this was proposed, so it was not changed.',
@@ -280,7 +306,7 @@ describe('runConfigRollout', () => {
     expect(writes(stop.sent)).toEqual([]);
 
     reads = 0;
-    const goOn = setup({ script, plan: { perNode: true } });
+    const goOn = setup({ script, plan: { mode: 'per_node' } });
     expect(statuses((await goOn.run()).nodes)).toEqual([
       ['n1', 'not_sent'],
       ['n2', 'done'],
@@ -316,7 +342,7 @@ describe('runConfigRollout', () => {
           ? { status: 'replied', reply: ['fake-param', 'no'] }
           : { status: 'not_sent', message: 'timeout' };
       },
-      plan: { perNode: true },
+      plan: { mode: 'per_node' },
     });
     const result = await run();
     expect(result.nodes).toEqual([
@@ -337,7 +363,8 @@ describe('runConfigRollout', () => {
               message: "NOPERM this user has no permissions to run the 'config|set' command",
             }
           : undefined,
-      plan: { perNode: true },
+      // Asked to write the config file, which a refusal must also stop.
+      plan: { mode: 'per_node', persist: true },
     });
     const result = await run();
     expect(statuses(result.nodes)).toEqual([
@@ -417,7 +444,7 @@ describe('runConfigRollout', () => {
         }
         return undefined;
       },
-      plan: { perNode: true },
+      plan: { mode: 'per_node' },
     });
     const result = await run();
     expect(result.nodes).toEqual([
@@ -434,7 +461,7 @@ describe('runConfigRollout', () => {
   });
 
   it('says not every node was set when a per-node run went past a node', async () => {
-    const { run } = setup({ values: { n2: 'maybe' }, plan: { perNode: true } });
+    const { run } = setup({ values: { n2: 'maybe' }, plan: { mode: 'per_node' } });
     const result = await run();
     expect(result.verified).toBe(false);
     expect(result.warnings).toEqual([
@@ -483,7 +510,7 @@ describe('runConfigRollout', () => {
 
   it('sets each node to its own target', async () => {
     const targets: Record<string, string> = { n1: 'a', n2: 'b', n3: 'c' };
-    const { run, values } = setup({ plan: { targetOf: (id) => targets[id], perNode: true } });
+    const { run, values } = setup({ plan: { targetOf: (id) => targets[id], mode: 'per_node' } });
     expect((await run()).verified).toBe(true);
     expect(values).toEqual(targets);
   });
@@ -538,7 +565,11 @@ describe('configRevertDraft', () => {
   it('is null when no node was changed', () => {
     const payloadOf = jest.fn();
     expect(
-      configRevertDraft(ran([result('n1', 'skipped', 'no')]), 'fake-param', payloadOf),
+      configRevertDraft(
+        ran([result('n1', 'skipped', 'no')]),
+        plainConfigParameter('fake-param'),
+        payloadOf,
+      ),
     ).toBeNull();
     expect(payloadOf).not.toHaveBeenCalled();
   });
@@ -551,7 +582,7 @@ describe('configRevertDraft', () => {
         result('n2', 'not_sent', null),
         result('n3', 'maybe_sent', null),
       ]),
-      'fake-param',
+      plainConfigParameter('fake-param'),
       payloadOf,
     );
     expect(draft).toEqual({
@@ -569,5 +600,20 @@ describe('configRevertDraft', () => {
       [expect.objectContaining({ nodeId: 'n1' }), expect.objectContaining({ nodeId: 'n3' })],
       { n1: 'no', n3: 'no' },
     );
+  });
+
+  it('shows the command the rollout sends for a parameter that sets part of its value', () => {
+    const parameter: ConfigRolloutParameter = {
+      name: 'fake-limits',
+      read: () => null,
+      setArgs: (target) => ['CONFIG', 'SET', 'fake-limits', `replica ${target}`],
+    };
+    const draft = configRevertDraft(ran([result('n1', 'done', 'yes')]), parameter, () =>
+      configSetPayload(),
+    );
+    expect(draft?.title).toBe('Revert fake-limits to its previous value');
+    expect(draft?.commands).toEqual([
+      { nodeId: 'n1', address: '10.0.0.1:6379', command: 'CONFIG SET fake-limits "replica no"' },
+    ]);
   });
 });
