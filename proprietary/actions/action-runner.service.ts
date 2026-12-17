@@ -20,6 +20,7 @@ import type { StoragePort } from '@app/common/interfaces/storage-port.interface'
 import { ActivityService } from '@app/activity/activity.service';
 import { SYSTEM_ACTIONS_ACTOR } from './action-actor';
 import { ACTION_SENDING_NOTE } from './action-kind';
+import { ACTION_RECOVERED_UNSENT } from './actions-auto';
 import { ActionsService } from './actions.service';
 
 export const ACTION_RUN_EVERY_MS = 5_000;
@@ -64,7 +65,7 @@ function sentOf(action: Action): Sent {
 }
 
 function recoveryMessage(inPlace: boolean | null, sent: Sent): string {
-  if (sent === 'no') return 'Interrupted by a restart; no command is recorded as sent.';
+  if (sent === 'no') return ACTION_RECOVERED_UNSENT;
   if (sent === 'unsure' && inPlace === true) {
     return 'Interrupted by a restart while the command was going out. The change is in place, but it is not recorded whether this command did it.';
   }

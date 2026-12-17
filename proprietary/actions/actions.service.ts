@@ -236,7 +236,10 @@ export class ActionsService {
     // Even a kind an install without sign-in may approve: Auto is a standing grant, made by a
     // person who signed in.
     if (!this.supportReader.signIn()) {
-      issues.push({ reason: 'no_sign_in', detail: 'Auto needs a signed-in admin to turn it on.' });
+      issues.push({
+        reason: 'auto_no_sign_in',
+        detail: 'Auto needs a signed-in admin to turn it on.',
+      });
     }
     return issues;
   }
@@ -454,29 +457,35 @@ export class ActionsService {
     return effective === 'auto' && record.autoOptIn?.at === optInAt;
   }
 
-  // Whether the grant an Auto-started action was approved under still holds: the kind is in
-  // Auto now, under an opt-in made before the action. Lowering the mode, a new opt-in, the
-  // install flag or the licence going away all end it.
+  // Whether the grant an Auto-started action was approved under still holds: the kind is
+  // stored in Auto under the opt-in it was approved under, and the install still allows Auto.
+  // Lowering the mode, a new opt-in, the flag, the licence or sign-in going away end it. A
+  // passing support cap, such as a dropped connection, does not: the gate holds the action.
   async autoGrantHolds(action: Action, handler: ActionKindHandler): Promise<boolean> {
-    const { effective, record } = await this.effectiveMode(action.connectionId, handler);
+    const record = await this.modeRecord(action.connectionId, handler.kind);
     return (
-      effective === 'auto' && record.autoOptIn !== null && record.autoOptIn.at < action.createdAt
+      record.mode === 'auto' &&
+      record.autoOptIn !== null &&
+      action.approvedAt !== null &&
+      record.autoOptIn.at <= action.approvedAt &&
+      handler.modeCeiling === 'auto' &&
+      this.autoSwitchIssues().length === 0
     );
   }
 
   // Starts a proposal of a kind in Auto without an admin, through the same gate as an
-  // approval. True when it started. Only proposals made after the opt-in start this way;
-  // reverts never do. The caller checks the pace first.
+  // approval: 'started', 'held' when the gate holds this one, or 'off' when Auto is no longer
+  // in force, so the caller tries no more. Any open proposal may start, also one made before
+  // the opt-in; reverts never do. The caller checks the pace first.
   async autoStart(
     action: Action,
     handler: ActionKindHandler,
     optInAt: number,
     now: number,
-  ): Promise<boolean> {
-    if (action.state !== 'proposed' || action.revertOf !== null || action.createdAt <= optInAt) {
-      return false;
-    }
-    if (action.expiresAt <= now) return false;
+  ): Promise<'started' | 'held' | 'off'> {
+    if (action.state !== 'proposed' || action.revertOf !== null) return 'held';
+    if (action.expiresAt <= now) return 'held';
+    if (!(await this.autoInForce(action.connectionId, handler, optInAt))) return 'off';
     const gate = await this.gateFor(action, handler, { purpose: 'auto' });
     const gateDecisions = [...action.gateDecisions, gate];
     if (!gate.allowed) {
@@ -497,12 +506,12 @@ export class ActionsService {
           });
         }
       }
-      return false;
+      return 'held';
     }
     // The grant is read again right before the approval: an admin may have lowered the mode,
     // or the breaker tripped, while the gate was read.
-    if (await this.checkAuto(action.connectionId, handler, Date.now())) return false;
-    if (!(await this.autoInForce(action.connectionId, handler, optInAt))) return false;
+    if (await this.checkAuto(action.connectionId, handler, Date.now())) return 'off';
+    if (!(await this.autoInForce(action.connectionId, handler, optInAt))) return 'off';
     const approved = await this.storage.transitionAction(action.id, ['proposed'], {
       state: 'approved',
       approvedBy: approverOf(SYSTEM_ACTIONS_ACTOR),
@@ -511,7 +520,7 @@ export class ActionsService {
       startedBy: 'auto',
       payload: handler.withApproval ? handler.withApproval(action, {}) : action.payload,
     });
-    if (!approved) return false;
+    if (!approved) return 'held';
     this.record(
       { actor: SYSTEM_ACTIONS_ACTOR, ip: '' },
       {
@@ -523,7 +532,7 @@ export class ActionsService {
         details: { kind: action.kind, title: action.title, startedBy: 'auto' },
       },
     );
-    return true;
+    return 'started';
   }
 
   // Drops a kind in Auto back to Approve when the breaker trips or a lasting issue appears.
@@ -537,7 +546,8 @@ export class ActionsService {
     // after it was made, when it is recovered after a restart.
     const recent = await listAllActions(this.storage, seedId, {
       kinds: [handler.kind],
-      createdFrom: Math.max(optIn.at, now - ACTION_BREAKER_LOOKBACK_MS),
+      // An action approved after the opt-in may have been proposed before it.
+      createdFrom: Math.max(optIn.at - ACTION_PROPOSAL_TTL_MS, now - ACTION_BREAKER_LOOKBACK_MS),
     });
     const drop = nativeAutoDrop({ optInAt: optIn.at, issues: support.issues, recent, now });
     if (!drop) return false;

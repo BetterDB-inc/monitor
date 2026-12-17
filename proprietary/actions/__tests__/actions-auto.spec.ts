@@ -13,6 +13,7 @@ function autoAction(overrides: Partial<Action> = {}): Action {
     ...newAction('seed', 'config_set', draft('config:p'), 'auto', 1_000),
     startedBy: 'auto',
     state: 'failed',
+    approvedAt: 1_500,
     endedAt: 2_000,
     ...overrides,
   };
@@ -48,7 +49,17 @@ describe('nativeAutoDrop', () => {
     ['one failure', [{}], false],
     ['a failure and a success', [{}, { state: 'succeeded' }], false],
     ['failures an admin approved', [{ startedBy: 'approval' }, { startedBy: 'approval' }], false],
-    ['failures before the opt-in', [{ createdAt: 500 }, { createdAt: 500 }], false],
+    ['failures approved before the opt-in', [{ approvedAt: 500 }, { approvedAt: 500 }], false],
+    [
+      'proposed before the opt-in, approved after it',
+      [{ createdAt: 500 }, { createdAt: 500 }],
+      true,
+    ],
+    [
+      'a run a restart stopped before it sent anything',
+      [{}, { message: 'Interrupted by a restart; no command is recorded as sent.' }],
+      false,
+    ],
     ['failures more than a day ago', [{ endedAt: now - 25 * HOUR }, {}], false],
     ['failed reverts', [{ revertOf: 'act:x' }, { revertOf: 'act:y' }], false],
   ])('%s: drops %s', (_name, actions, drops) => {
@@ -155,7 +166,23 @@ describe('choosing Auto', () => {
       blockedBy: 'no_sign_in',
     });
     k.support.signIn.mockReturnValue(false);
-    expect(await turnOn(k)).toMatchObject({ status: 'mode_unavailable', blockedBy: 'no_sign_in' });
+    expect(await turnOn(k)).toMatchObject({
+      status: 'mode_unavailable',
+      blockedBy: 'auto_no_sign_in',
+    });
+  });
+
+  it('keeps an approval possible for a kind stored in Auto once sign-in is off', async () => {
+    const k = await kit([
+      fakeHandler('migration_cancel', { modeCeiling: 'auto', anonymousApprove: true }),
+    ]);
+    k.support.flag.mockReturnValue(true);
+    await k.service.setMode('seed', 'migration_cancel', 'auto', adminRequest(), 'prod');
+    k.support.signIn.mockReturnValue(false);
+    const [, status] = await k.service.kinds('seed');
+    expect(status).toMatchObject({ mode: 'auto', effectiveMode: 'approve' });
+    expect(status.support.issues.map((issue) => issue.reason)).toEqual(['auto_no_sign_in']);
+    expect(status.support.maxMode).toBe('approve');
   });
 
   it('needs the connection name typed', async () => {
@@ -264,14 +291,14 @@ describe('Auto in the proposer', () => {
     expect(states).toEqual(['approved', 'proposed']);
   });
 
-  it('does not start a proposal made before the opt-in', async () => {
+  it('also starts a proposal that was open before the opt-in', async () => {
     const k = await autoKit();
     k.handlers[0].discover.mockResolvedValue([draft('config:p')]);
     await k.service.setMode('seed', 'config_set', 'approve', adminRequest());
     await proposer(k).tick(Date.now() - 60_000);
     await turnOn(k);
     await proposer(k).tick(later());
-    expect((await stored(k)).map((each) => each.state)).toEqual(['proposed']);
+    expect((await stored(k)).map((each) => each.state)).toEqual(['approved']);
   });
 
   it('does not approve when the mode was lowered while the gate was read', async () => {
@@ -331,6 +358,29 @@ describe('an action Auto approved', () => {
       state: 'expired',
       message: 'Auto was turned off for this kind before it started.',
     });
+    expect(k.handlers[0].execute).not.toHaveBeenCalled();
+  });
+});
+
+describe('an action Auto approved, while the cluster is briefly not readable', () => {
+  it('waits behind the gate instead of expiring', async () => {
+    const k = await autoKit();
+    await turnOn(k);
+    k.handlers[0].discover.mockResolvedValue([draft('config:p')]);
+    await new ActionProposerService(k.storage, k.service, {
+      list: () => [{ id: 'seed', isConnected: true }],
+    }).tick(later());
+    k.handlers[0].support.mockResolvedValue({
+      issues: [{ reason: 'not_connected', detail: 'Down.' }],
+      maxMode: 'observe',
+    });
+    await new ActionRunnerService(
+      k.storage,
+      k.service,
+      k.activity as unknown as ActivityService,
+    ).tick(Date.now());
+    const [action] = (await k.storage.listActions('seed', {})).items;
+    expect(action.state).toBe('approved');
     expect(k.handlers[0].execute).not.toHaveBeenCalled();
   });
 });

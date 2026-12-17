@@ -167,7 +167,7 @@ export class ActionProposerService implements OnModuleInit, OnModuleDestroy {
       (a, b) => a.createdAt - b.createdAt,
     );
     for (const action of proposed) {
-      if (await this.actions.autoStart(action, handler, optInAt, now)) return;
+      if ((await this.actions.autoStart(action, handler, optInAt, now)) !== 'held') return;
     }
   }
 

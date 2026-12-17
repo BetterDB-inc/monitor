@@ -5,6 +5,9 @@ import {
   type ActionSupportReason,
 } from '@betterdb/shared';
 
+// The text the runner ends such a run with, kept here so this module stays free of services.
+export const ACTION_RECOVERED_UNSENT = 'Interrupted by a restart; no command is recorded as sent.';
+
 export const ACTIONS_AUTO_FLAG = 'BETTERDB_ACTIONS_AUTO';
 
 // Two Auto-started actions of a kind that end badly within a day drop that kind to Approve.
@@ -30,6 +33,8 @@ const DROPS_AUTO: ReadonlySet<ActionSupportReason> = new Set<ActionSupportReason
 // An Auto-started action that ended Failed or Blocked, or with a node that may have been
 // changed: its command was sent and its answer is not known.
 function endedBadly(action: Action): boolean {
+  // A run a restart stopped before it sent anything changed nothing.
+  if (action.state === 'failed' && action.message === ACTION_RECOVERED_UNSENT) return false;
   if (action.state === 'failed' || action.state === 'blocked') return true;
   return (action.result?.nodes ?? []).some((node) => node.status === 'maybe_sent');
 }
@@ -50,7 +55,8 @@ export function nativeAutoDrop(input: {
     (action) =>
       action.startedBy === 'auto' &&
       action.revertOf === null &&
-      action.createdAt >= optInAt &&
+      action.approvedAt !== null &&
+      action.approvedAt >= optInAt &&
       action.endedAt !== null &&
       action.endedAt >= now - ACTION_BREAKER_WINDOW_MS &&
       endedBadly(action),

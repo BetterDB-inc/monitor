@@ -85,7 +85,9 @@ export type ActionSupportReason =
   | 'needs_node_access'
   // Auto for native kinds is off on this install, or the licence does not include it.
   | 'auto_flag_off'
-  | 'tier';
+  | 'tier'
+  // Auto needs sign-in, even for a kind an install without sign-in may approve.
+  | 'auto_no_sign_in';
 
 export interface ActionSupportIssue {
   reason: ActionSupportReason;
