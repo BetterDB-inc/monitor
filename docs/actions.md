@@ -17,6 +17,7 @@ Actions need a Pro licence (the same feature as [Anomaly Detection](anomaly-dete
   - [Slot move](#slot-move)
   - [Cancel a stuck slot migration](#cancel-a-stuck-slot-migration)
   - [Apply a recommended config change](#apply-a-recommended-config-change)
+- [Not handled](#not-handled)
 - [Safety rules](#safety-rules)
 - [Requirements](#requirements)
 - [Activity log](#activity-log)
@@ -107,6 +108,16 @@ The nodes of a cluster each keep their own configuration, and they drift apart: 
 - **No hazard fix is listed in this release.** The kind can also apply a fix for a confirmed config hazard. The first one planned was `cluster-crc-enabled yes` for the cluster-bus CRC check (valkey#4201). That config is not in any released Valkey, and the open change in Valkey now makes the check always on with no config, so there is nothing to set.
 - **Install flag:** `BETTERDB_CONFIG_ACTIONS=true`.
 - It needs a signed-in admin. An install without sign-in can see the proposals but not approve them.
+
+## Not handled
+
+Some detectors in [Anomaly Detection](anomaly-detection.md) find a problem that BetterDB does not offer to fix, on purpose. Their events still say what to do.
+
+- **ACL drift.** The `acl_drift` event shows that nodes hold different ACLs. BetterDB never sends `ACL LOAD` or `ACL SETUSER`. Which node holds the right rules is a security decision, the event cannot tell which node lags, and BetterDB never reads the rules themselves.
+- **`maxmemory`.** The `memory_overhead` event names what uses the memory and may suggest raising `maxmemory`. BetterDB never sets it. The right value depends on the memory of the host and whatever else runs there, which BetterDB cannot see, and a wrong value evicts keys or gets the server killed.
+- **Sentinel endpoint drift.** The fixes for `sentinel_endpoint_drift` are setting `replica-announce-ip` and restarting the node, or `REPLICAOF` on a data node. BetterDB sends nothing to Sentinel.
+- **Endpoint collisions and loopback addresses.** When `ghost_membership` reports two live node ids on one address, or a node announcing a loopback address, the fix is `cluster-announce-ip` and a restart. `CLUSTER FORGET` would make it worse, so BetterDB does not send it.
+- **Memory limits, persistence, client limits and timeouts.** These parameters have side effects beyond their own behaviour. [Apply a recommended config change](#apply-a-recommended-config-change) never touches them.
 
 ## Safety rules
 
