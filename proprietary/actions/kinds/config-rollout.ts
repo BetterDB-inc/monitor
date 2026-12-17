@@ -105,6 +105,7 @@ export async function runConfigRollout(
   context: ActionRunContext,
 ): Promise<ActionResult> {
   const { parameter } = plan;
+  const revert = plan.mode === 'revert';
   const perNode = plan.mode !== 'all';
   const name = parameter.name;
   const results: ActionNodeResult[] = [];
@@ -176,7 +177,7 @@ export async function runConfigRollout(
       await record(
         result(
           'failed',
-          plan.mode === 'revert'
+          revert
             ? `The value is ${before} now, not ${entry.current ?? 'the value this action set'}; it changed since, so it was not set back.`
             : `The value is ${before} now, not ${entry.current ?? 'the value proposed'}; it changed since this was proposed, so it was not changed.`,
           before,
@@ -242,6 +243,12 @@ export async function runConfigRollout(
   const verified =
     results.length === planned.length &&
     results.every((each) => each.status === 'done' || each.status === 'skipped');
+  const listOf = (entries: readonly { address: string }[]) =>
+    entries.map((each) => each.address).join(', ');
+  // What a revert's config file holds is not known: whether the undone action's CONFIG REWRITE
+  // ran is not recorded per node, and a later one, by another action or by hand, may have
+  // written either value. So an unwritten revert does not claim the value is lost on restart,
+  // nor that it survives; it says what a restart depends on.
   if (verified && done.length > 0) {
     if (plan.persist) {
       for (const node of done) {
@@ -254,7 +261,9 @@ export async function runConfigRollout(
       }
     } else {
       warnings.push(
-        'Not written to the config file. The change will be lost on restart unless you also set it in your configuration.',
+        revert
+          ? 'Not written to the config file. A restart keeps this value only if the config file holds it; to be sure, set it in your configuration, or run CONFIG REWRITE, which writes the whole running configuration.'
+          : 'Not written to the config file. The change will be lost on restart unless you also set it in your configuration.',
       );
     }
   }
@@ -262,22 +271,23 @@ export async function runConfigRollout(
   const unsure = results.filter((each) => each.status !== 'done' && actionNodeMayHaveChanged(each));
   if (unsure.length > 0) {
     warnings.push(
-      `${unsure
-        .map((each) => each.address)
-        .join(
-          ', ',
-        )} may have been changed too: the command was sent and the new value could not be read back. Revert sets it back if it was.`,
+      `${listOf(unsure)} may have been changed too: the command was sent and the new value could not be read back. ${
+        revert
+          ? `Check ${unsure.length === 1 ? 'its value' : 'their values'}.`
+          : 'Revert sets it back if it was.'
+      }`,
     );
   }
   if (!verified && changed.length > 0) {
     // A per-node run goes on past a node it leaves alone, so it may not have stopped.
     const stopped = results.length < planned.length;
+    const verb = revert ? 'set back' : 'set';
+    const prefix = `${stopped ? `The run stopped before every node was ${verb}` : `Not every node was ${verb}`}, so nothing was written to the config file.`;
+    const restart = changed.length === 1 ? 'that node restarts' : 'those nodes restart';
     warnings.push(
-      `${stopped ? 'The run stopped before every node was set' : 'Not every node was set'}, so nothing was written to the config file. The change on ${changed
-        .map((each) => each.address)
-        .join(
-          ', ',
-        )} will be lost when ${changed.length === 1 ? 'that node restarts' : 'those nodes restart'}.`,
+      revert
+        ? `${prefix} ${listOf(changed)} ${changed.length === 1 ? 'keeps' : 'keep'} the value set back only if the config file holds it when ${restart}.`
+        : `${prefix} The change on ${listOf(changed)} will be lost when ${restart}.`,
     );
   }
   return { nodes: results, verified, warnings };
