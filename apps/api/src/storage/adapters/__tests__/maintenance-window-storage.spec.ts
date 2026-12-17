@@ -108,6 +108,21 @@ function describeRepository(
       expect(await repository.list()).toHaveLength(1);
     });
 
+    it('writes conditionally: only over the version that was read, never a deleted row', async () => {
+      const original = window({ id: 'x', updatedAt: 900 });
+      await repository.save(original);
+
+      expect(await repository.saveIfUnchanged({ ...original, name: 'Stale', updatedAt: 1_100 }, 800)).toBe(false);
+      expect(await repository.saveIfUnchanged({ ...original, endedAt: 2_000, updatedAt: 1_000 }, 900)).toBe(true);
+      expect(await repository.get('x')).toMatchObject({ endedAt: 2_000, updatedAt: 1_000, name: 'Upgrade' });
+      // A second edit that read the old version loses.
+      expect(await repository.saveIfUnchanged({ ...original, endedAt: null, updatedAt: 1_200 }, 900)).toBe(false);
+
+      await repository.delete('x');
+      expect(await repository.saveIfUnchanged({ ...original, updatedAt: 1_300 }, 1_000)).toBe(false);
+      expect(await repository.get('x')).toBeNull();
+    });
+
     it('deletes by id and reports whether anything was deleted', async () => {
       await repository.save(window({ id: 'x' }));
       expect(await repository.delete('x')).toBe(true);

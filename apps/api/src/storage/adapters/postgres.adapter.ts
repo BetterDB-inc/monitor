@@ -4393,9 +4393,10 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     limit: number = 50,
     offset: number = 0,
     status?: DeliveryStatus,
+    excludeStatus?: DeliveryStatus,
   ): Promise<WebhookDelivery[]> {
     if (!this.pool) throw new Error('Database not initialized');
-    return this.webhookRepo.getDeliveriesByWebhook(webhookId, limit, offset, status);
+    return this.webhookRepo.getDeliveriesByWebhook(webhookId, limit, offset, status, excludeStatus);
   }
 
   async updateDelivery(

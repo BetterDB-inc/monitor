@@ -387,6 +387,114 @@ describe('MaintenanceWindowService', () => {
     });
   });
 
+  describe('replay claims, coverage and window writes', () => {
+    const down = WebhookEventType.INSTANCE_DOWN;
+    const up = WebhookEventType.INSTANCE_UP;
+
+    it('does not replay an opener that recovered while an earlier replay was being sent', async () => {
+      await create({ connectionId: undefined });
+      service.evaluate(down, { node: 'a' }, 'conn-1', NOW);
+      service.evaluate(down, { node: 'b' }, 'conn-2', NOW);
+      replay.mockImplementation(async (_event: unknown, data: { node: string }) => {
+        // conn-2 recovers inside the (still covering at NOW) window while conn-1's replay is in flight.
+        if (data.node === 'a') expect(service.evaluate(up, {}, 'conn-2', NOW)).not.toBeNull();
+        return true;
+      });
+
+      expect(await service.replayEnded(NOW + HOUR)).toBe(1);
+      expect(replay).toHaveBeenCalledTimes(1);
+      expect(replay.mock.calls[0][2]).toBe('conn-1');
+    });
+
+    it('sends each held opener once when two replays overlap', async () => {
+      await create();
+      service.evaluate(down, {}, 'conn-1', NOW);
+      const [first, second] = await Promise.all([
+        service.replayEnded(NOW + HOUR),
+        service.replayEnded(NOW + HOUR),
+      ]);
+      expect(first + second).toBe(1);
+      expect(replay).toHaveBeenCalledTimes(1);
+    });
+
+    it('releases an opener whose window another replica deleted, once the list reloads', async () => {
+      const created = await create();
+      service.evaluate(down, {}, 'conn-1', NOW);
+      await storage.getMaintenanceWindowRepository().delete(created.id);
+      expect(await service.replayEnded(NOW + 60_000)).toBe(0); // cache still has it
+      await service.refresh();
+      expect(await service.replayEnded(NOW + 60_000)).toBe(1);
+      expect(replay.mock.calls[0][1]).toMatchObject({
+        maintenanceWindow: { id: created.id, endedAt: NOW + 60_000 },
+      });
+    });
+
+    it('releases an opener whose event an edit removed from the window, unless another window covers it', async () => {
+      const created = await create();
+      const other = await create({ events: [down], endsAt: NOW + 30 * 60_000 });
+      service.evaluate(down, {}, 'conn-1', NOW);
+      await service.update(created.id, { events: [WebhookEventType.MEMORY_CRITICAL] });
+      expect(await service.replayEnded(NOW + 60_000)).toBe(0); // `other` still covers it
+      await service.end(other.id);
+      await service.lastReplay;
+      expect(replay).toHaveBeenCalledTimes(1);
+    });
+
+    it('rejects a window that has already ended, and dates a Date cannot hold', async () => {
+      await expect(create({ startsAt: NOW - 60_000, endsAt: NOW - 1 })).rejects.toThrow(/future/);
+      await expect(
+        create({ startsAt: 8_640_000_000_000_000, endsAt: 8_640_000_000_000_001 }),
+      ).rejects.toThrow(/valid dates/);
+      expect(await storage.getMaintenanceWindowRepository().list()).toHaveLength(0);
+    });
+
+    it('applies its own writes to the cache even when the reload after them fails', async () => {
+      jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+      const list = jest
+        .spyOn(storage.getMaintenanceWindowRepository(), 'list')
+        .mockResolvedValueOnce([]) // create's open-window count
+        .mockRejectedValue(new Error('db down')); // every reload after a write
+      const created = await create();
+      expect(service.findSuppressing(down, 'conn-1')?.id).toBe(created.id);
+      await service.end(created.id, NOW + 1);
+      expect(service.findSuppressing(down, 'conn-1', NOW + 1)).toBeNull();
+      list.mockRestore();
+    });
+
+    it('does not let a stale edit reopen an ended window or recreate a deleted one', async () => {
+      const repo = storage.getMaintenanceWindowRepository();
+      const created = await create();
+      const stale = await repo.get(created.id);
+      await service.end(created.id, NOW + 1);
+      // The edit read the row before the end landed.
+      jest.spyOn(repo, 'get').mockResolvedValueOnce(stale);
+      await expect(service.update(created.id, { name: 'Renamed' })).rejects.toBeInstanceOf(
+        ConflictException,
+      );
+      expect((await repo.get(created.id))?.endedAt).toBe(NOW + 1);
+
+      const second = await create();
+      const staleSecond = await repo.get(second.id);
+      await service.delete(second.id);
+      jest.spyOn(repo, 'get').mockResolvedValueOnce(staleSecond);
+      await expect(service.update(second.id, { name: 'Renamed' })).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+      expect(await repo.get(second.id)).toBeNull();
+    });
+
+    it('returns from end before held-back alerts finish sending', async () => {
+      const created = await create();
+      service.evaluate(down, {}, 'conn-1', NOW);
+      let release: (value: boolean) => void = () => undefined;
+      replay.mockReturnValue(new Promise<boolean>((resolve) => (release = resolve)));
+      await expect(service.end(created.id)).resolves.toMatchObject({ state: 'ended' });
+      expect(replay).toHaveBeenCalledTimes(1);
+      release(true);
+      await expect(service.lastReplay).resolves.toBe(1);
+    });
+  });
+
   describe('in-flight openers', () => {
     const down = WebhookEventType.INSTANCE_DOWN;
     const up = WebhookEventType.INSTANCE_UP;
@@ -520,6 +628,17 @@ describe('MaintenanceWindowService', () => {
       await restarted.refresh();
       expect(await restarted.replayEnded(NOW + 60_000)).toBe(0);
       expect(await restarted.replayEnded(NOW + HOUR)).toBe(1);
+    });
+
+    it('does not restore an opener that was already replayed', async () => {
+      const created = await create();
+      await record(down, DeliveryStatus.SUPPRESSED, NOW - 2, suppressedBody(created.id));
+      await record(down, DeliveryStatus.SUCCESS, NOW - 1); // the replay after the window
+      await restart();
+      expect(restarted.pendingReplayCount()).toBe(0);
+      expect(await restarted.replayEnded(NOW + 2 * HOUR)).toBe(0);
+      // still open and delivered: its recovery goes out
+      expect(restarted.evaluate(up, {}, 'conn-1', NOW)).toBeNull();
     });
 
     it('replays on the first tick an opener whose window ended during downtime', async () => {

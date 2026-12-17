@@ -349,6 +349,32 @@ export const sweepFixtures: Record<string, SweepFixture> = {
     },
   },
 
+  maintenance_windows: {
+    // Pruned by effective end (the earlier of endsAt and endedAt).
+    seed: async (storage, times) => {
+      const repository = storage.getMaintenanceWindowRepository();
+      for (const endsAt of ages(times)) {
+        await repository.save({
+          id: randomUUID(),
+          name: 'sweep fixture',
+          reason: null,
+          connectionId: CONNECTION_ID,
+          events: [],
+          startsAt: endsAt - MINUTE_MS,
+          endsAt,
+          endedAt: null,
+          createdBy: null,
+          createdAt: endsAt - MINUTE_MS,
+          updatedAt: endsAt - MINUTE_MS,
+        });
+      }
+    },
+    remainingAtMs: async (storage) =>
+      (await storage.getMaintenanceWindowRepository().list())
+        .filter((window) => window.connectionId === CONNECTION_ID)
+        .map((window) => window.endsAt),
+  },
+
   latency_snapshots: {
     seed: async (storage, times) => {
       await storage.saveLatencySnapshots(

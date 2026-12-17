@@ -1469,11 +1469,11 @@ curl -b cookies.txt -c cookies.txt -X POST http://localhost:3001/api/maintenance
 # List (active and scheduled first, then the 20 most recently ended); filter with ?state=active|scheduled|ended
 curl -b cookies.txt -c cookies.txt http://localhost:3001/api/maintenance-windows
 
-# Extend or rename an open window
+# Extend or rename an open window (here: end two hours from now; at most 7 days after its start)
 curl -b cookies.txt -c cookies.txt -X PATCH http://localhost:3001/api/maintenance-windows/{id} \
-  -H "Content-Type: application/json" -d '{"endsAt": 1767312000000}'
+  -H "Content-Type: application/json" -d "{\"endsAt\": $(( $(date +%s) * 1000 + 7200000 ))}"
 
-# End it now (or cancel a scheduled one); held-back alerts are sent immediately
+# End it now (or cancel a scheduled one); held-back alerts are sent right after it returns
 curl -b cookies.txt -c cookies.txt -X POST http://localhost:3001/api/maintenance-windows/{id}/end
 
 # Delete it
@@ -1593,8 +1593,10 @@ Sends a test payload to verify connectivity. Uses the first subscribed event typ
 ### Get Webhook Deliveries
 
 ```bash
-GET /api/webhooks/{id}/deliveries?limit=50&offset=0&status=suppressed   # status is optional
+GET /api/webhooks/{id}/deliveries?limit=50&offset=0
 ```
+
+Add `status` to list only deliveries with that status; it is applied before `limit` and `offset`. For example, `?status=suppressed` lists the alerts a maintenance window held back.
 
 **Response:**
 ```json
@@ -1620,6 +1622,7 @@ GET /api/webhooks/{id}/deliveries?limit=50&offset=0&status=suppressed   # status
 - `retrying` - Failed, will retry
 - `dead_letter` - All retries exhausted
 - `failed` - Permanent failure (not retryable)
+- `suppressed` - Not sent because a maintenance window covered the event
 
 ### Retry Failed Delivery
 

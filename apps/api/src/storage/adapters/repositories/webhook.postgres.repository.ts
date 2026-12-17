@@ -208,16 +208,21 @@ export class WebhookPostgresRepository {
     limit: number = 50,
     offset: number = 0,
     status?: DeliveryStatus,
+    excludeStatus?: DeliveryStatus,
   ): Promise<WebhookDelivery[]> {
     const params: unknown[] = [webhookId];
     let where = 'webhook_id = $1';
     if (status !== undefined) {
       params.push(status);
-      where += ` AND status = ${params.length}`;
+      where += ` AND status = $${params.length}`;
+    }
+    if (excludeStatus !== undefined) {
+      params.push(excludeStatus);
+      where += ` AND status <> $${params.length}`;
     }
     params.push(limit, offset);
     const result = await this.pool.query(
-      `SELECT * FROM webhook_deliveries WHERE ${where} ORDER BY created_at DESC LIMIT ${params.length - 1} OFFSET ${params.length}`,
+      `SELECT * FROM webhook_deliveries WHERE ${where} ORDER BY created_at DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
       params,
     );
 

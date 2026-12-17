@@ -156,6 +156,25 @@ function describeQuery(
       ).toHaveLength(2);
       expect(await storage.getDeliveriesByWebhook(webhookId, 10, 0)).toHaveLength(3);
     });
+
+    it('leaves out an excluded status before paging', async () => {
+      await record(WebhookEventType.INSTANCE_DOWN, DeliveryStatus.SUCCESS, 'conn-1');
+      await pause();
+      await record(WebhookEventType.INSTANCE_DOWN, DeliveryStatus.FAILED, 'conn-1');
+      await pause();
+      await record(WebhookEventType.INSTANCE_DOWN, DeliveryStatus.SUPPRESSED, 'conn-1');
+      await pause();
+      await record(WebhookEventType.INSTANCE_DOWN, DeliveryStatus.SUPPRESSED, 'conn-1');
+
+      const page = await storage.getDeliveriesByWebhook(
+        webhookId,
+        2,
+        0,
+        undefined,
+        DeliveryStatus.SUPPRESSED,
+      );
+      expect(page.map((d) => d.status)).toEqual([DeliveryStatus.FAILED, DeliveryStatus.SUCCESS]);
+    });
   });
 }
 

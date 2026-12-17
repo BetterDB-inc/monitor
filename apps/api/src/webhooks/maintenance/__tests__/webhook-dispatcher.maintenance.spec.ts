@@ -67,8 +67,15 @@ describe('WebhookDispatcherService with maintenance windows', () => {
     dispatcher = new WebhookDispatcherService(
       storage,
       {
-        getWebhooksByEvent: jest.fn((event: WebhookEventType) =>
-          Promise.resolve(webhooks.filter((webhook) => webhook.events.includes(event))),
+        // Same scoping as the real lookup: global webhooks plus this connection's.
+        getWebhooksByEvent: jest.fn((event: WebhookEventType, connectionId?: string) =>
+          Promise.resolve(
+            webhooks.filter(
+              (webhook) =>
+                webhook.events.includes(event) &&
+                (!webhook.connectionId || webhook.connectionId === connectionId),
+            ),
+          ),
         ),
         generateSignature: jest.fn().mockReturnValue('sig'),
       } as unknown as WebhooksService,
@@ -78,7 +85,9 @@ describe('WebhookDispatcherService with maintenance windows', () => {
     );
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    // Before restoring mocks: releases the storage retry timer even if an assertion failed.
+    await dispatcher.onModuleDestroy();
     maintenance.onModuleDestroy();
     jest.restoreAllMocks();
   });
@@ -134,12 +143,24 @@ describe('WebhookDispatcherService with maintenance windows', () => {
   });
 
   it('only silences the events and connection the window lists', async () => {
+    webhooks.push(
+      await storage.createWebhook({
+        ...webhooks[0],
+        name: 'Ops conn-2',
+        connectionId: 'conn-2',
+      }),
+    );
     await openWindow({ events: [WebhookEventType.INSTANCE_DOWN] });
 
     await dispatcher.dispatchEvent(WebhookEventType.ANOMALY_DETECTED, { message: 'spike' }, 'conn-1');
+    await dispatcher.dispatchEvent(WebhookEventType.INSTANCE_DOWN, { message: 'down' }, 'conn-1');
     await dispatcher.dispatchEvent(WebhookEventType.INSTANCE_DOWN, { message: 'other node' }, 'conn-2');
 
-    expect(received.map((body) => body.event)).toEqual(['anomaly.detected', 'instance.down']);
+    const sent = received as Array<{ event: string; instance?: { connectionId?: string } }>;
+    expect(sent.map((body) => [body.event, body.instance?.connectionId])).toEqual([
+      ['anomaly.detected', 'conn-1'],
+      ['instance.down', 'conn-2'],
+    ]);
   });
 
   it('sends a still-open opener when the window ends, and nothing once it resolved', async () => {
@@ -290,6 +311,20 @@ describe('WebhookDispatcherService with maintenance windows', () => {
       expect(recovery.map((d) => d.status)).toContain(DeliveryStatus.SUCCESS);
     });
 
+    it('suppresses the recovery when the opener dead-lettered on its only attempt', async () => {
+      status = 500;
+      webhooks[0].retryPolicy = { ...webhooks[0].retryPolicy, maxRetries: 1 };
+      await dispatcher.dispatchEvent(WebhookEventType.INSTANCE_DOWN, { message: 'down' }, 'conn-1');
+      const opener = (await deliveries()).find((d) => d.eventType === WebhookEventType.INSTANCE_DOWN);
+      expect(opener?.status).toBe(DeliveryStatus.DEAD_LETTER);
+
+      await openWindow();
+      await dispatcher.dispatchEvent(WebhookEventType.INSTANCE_UP, { message: 'up' }, 'conn-1');
+
+      const recovery = (await deliveries()).find((d) => d.eventType === WebhookEventType.INSTANCE_UP);
+      expect(recovery?.status).toBe(DeliveryStatus.SUPPRESSED);
+    });
+
     it('sends the recovery while its opener is still in flight', async () => {
       let release!: () => void;
       const gate = new Promise<void>((resolve) => (release = resolve));
@@ -414,5 +449,102 @@ describe('WebhookDispatcherService with maintenance windows', () => {
 
     await failOpen.dispatchEvent(WebhookEventType.INSTANCE_DOWN, { message: 'down' }, 'conn-1');
     expect(received).toHaveLength(1);
+  });
+describe('storage retry buffer', () => {
+    const flush = () =>
+      (dispatcher as unknown as { flushStorageRetryBuffer(): Promise<void> }).flushStorageRetryBuffer();
+
+    beforeEach(() => {
+      jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+      jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+    });
+
+    it('decides an event that joins a backlog on the way in, so deleting the window later does not send it', async () => {
+      const window = await openWindow();
+      jest.spyOn(storage, 'createDelivery').mockRejectedValueOnce(new Error('storage down'));
+      await dispatcher.dispatchEvent(WebhookEventType.MEMORY_CRITICAL, { message: 'memory' }, 'conn-1');
+      // The buffer is not empty, so this one is queued without a delivery attempt.
+      await dispatcher.dispatchEvent(WebhookEventType.ANOMALY_DETECTED, { message: 'spike' }, 'conn-1');
+
+      await maintenance.delete(window.id);
+      await flush();
+
+      expect(received).toHaveLength(0);
+      expect((await deliveries()).map((d) => d.status)).toEqual([
+        DeliveryStatus.SUPPRESSED,
+        DeliveryStatus.SUPPRESSED,
+      ]);
+    });
+
+    it('releases the in-flight mark of an opener evicted from a full buffer', async () => {
+      (dispatcher as unknown as { STORAGE_RETRY_BUFFER_MAX_EVENTS: number }).STORAGE_RETRY_BUFFER_MAX_EVENTS = 1;
+      jest.spyOn(storage, 'createDelivery').mockRejectedValue(new Error('storage down'));
+      await dispatcher.dispatchEvent(WebhookEventType.INSTANCE_DOWN, { message: 'down' }, 'conn-1');
+      await dispatcher.dispatchEvent(WebhookEventType.MEMORY_CRITICAL, { message: 'memory' }, 'conn-1');
+      expect(dispatcher.getStorageRetryBufferStats().droppedEvents).toBe(1);
+
+      await openWindow();
+      // The outage alert never went out, so its recovery stays silenced.
+      expect(maintenance.evaluate(WebhookEventType.INSTANCE_UP, {}, 'conn-1', now)).not.toBeNull();
+    });
+
+    it('does not write a second suppressed row when the first write landed but reported an error', async () => {
+      await openWindow();
+      const write = storage.createDelivery.bind(storage);
+      jest
+        .spyOn(storage, 'createDelivery')
+        .mockImplementationOnce(async (delivery) => {
+          await write(delivery);
+          throw new Error('acknowledgement lost');
+        });
+
+      await dispatcher.dispatchEvent(WebhookEventType.INSTANCE_DOWN, { message: 'down' }, 'conn-1');
+      await flush();
+
+      const rows = await deliveries();
+      expect(rows).toHaveLength(1);
+      expect(rows[0].status).toBe(DeliveryStatus.SUPPRESSED);
+    });
+  });
+
+  describe('a window that starts between the threshold check and the dispatch', () => {
+    it('forgets the fired edge on the global-threshold path', async () => {
+      await openWindow();
+      // Only the first check (the threshold path's own) misses the window.
+      jest.spyOn(maintenance, 'findSuppressing').mockReturnValueOnce(null);
+      const fire = () =>
+        dispatcher.dispatchThresholdAlert(WebhookEventType.MEMORY_CRITICAL, 'mem:conn-1', 95, 90, true, {}, 'conn-1');
+
+      await fire();
+      expect(received).toHaveLength(0);
+      expect((dispatcher as unknown as { alertStates: Map<string, unknown> }).alertStates.has('mem:conn-1')).toBe(false);
+
+      now += HOUR;
+      await expect(fire()).resolves.toBe(true);
+      expect(received.map((body) => body.event)).toEqual(['memory.critical']);
+    });
+
+    it('forgets the fired edge on the per-webhook path', async () => {
+      await openWindow();
+      jest.spyOn(maintenance, 'findSuppressing').mockReturnValueOnce(null);
+      const fire = () =>
+        dispatcher.dispatchThresholdAlertPerWebhook(
+          WebhookEventType.MEMORY_CRITICAL,
+          'memory_critical',
+          95,
+          'memoryCriticalPercent',
+          true,
+          { message: 'Memory at 95%' },
+          'conn-1',
+        );
+
+      await fire();
+      expect(received).toHaveLength(0);
+      expect(dispatcher.isThresholdAlertActive('memory_critical', 'conn-1', webhooks[0].id)).toBe(false);
+
+      now += HOUR;
+      await expect(fire()).resolves.toBe(true);
+      expect(received.map((body) => body.event)).toEqual(['memory.critical']);
+    });
   });
 });

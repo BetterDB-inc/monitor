@@ -134,9 +134,15 @@ export class WebhookMemoryRepository {
     limit: number = 50,
     offset: number = 0,
     status?: DeliveryStatus,
+    excludeStatus?: DeliveryStatus,
   ): Promise<WebhookDelivery[]> {
     return Array.from(this.deliveries.values())
-      .filter((d) => d.webhookId === webhookId && (status === undefined || d.status === status))
+      .filter(
+        (d) =>
+          d.webhookId === webhookId &&
+          (status === undefined || d.status === status) &&
+          (excludeStatus === undefined || d.status !== excludeStatus),
+      )
       .sort((a, b) => b.createdAt - a.createdAt)
       .slice(offset, offset + limit)
       .map((d) => ({ ...d }));

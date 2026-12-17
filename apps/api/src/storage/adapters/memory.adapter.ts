@@ -1302,8 +1302,9 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     limit: number = 50,
     offset: number = 0,
     status?: DeliveryStatus,
+    excludeStatus?: DeliveryStatus,
   ): Promise<WebhookDelivery[]> {
-    return this.webhookRepo.getDeliveriesByWebhook(webhookId, limit, offset, status);
+    return this.webhookRepo.getDeliveriesByWebhook(webhookId, limit, offset, status, excludeStatus);
   }
 
   async updateDelivery(

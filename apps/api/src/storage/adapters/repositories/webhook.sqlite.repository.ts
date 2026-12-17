@@ -250,10 +250,19 @@ export class WebhookSqliteRepository {
     limit: number = 50,
     offset: number = 0,
     status?: DeliveryStatus,
+    excludeStatus?: DeliveryStatus,
   ): Promise<WebhookDelivery[]> {
-    const statusClause = status !== undefined ? ' AND status = ?' : '';
-    const args: unknown[] =
-      status !== undefined ? [webhookId, status, limit, offset] : [webhookId, limit, offset];
+    let statusClause = '';
+    const args: unknown[] = [webhookId];
+    if (status !== undefined) {
+      statusClause += ' AND status = ?';
+      args.push(status);
+    }
+    if (excludeStatus !== undefined) {
+      statusClause += ' AND status <> ?';
+      args.push(excludeStatus);
+    }
+    args.push(limit, offset);
     const rows = this.db
       .prepare(
         `SELECT * FROM webhook_deliveries WHERE webhook_id = ?${statusClause} ORDER BY created_at DESC LIMIT ? OFFSET ?`,

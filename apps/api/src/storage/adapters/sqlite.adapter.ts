@@ -4531,9 +4531,10 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     limit: number = 50,
     offset: number = 0,
     status?: DeliveryStatus,
+    excludeStatus?: DeliveryStatus,
   ): Promise<WebhookDelivery[]> {
     if (!this.db) throw new Error('Database not initialized');
-    return this.webhookRepo.getDeliveriesByWebhook(webhookId, limit, offset, status);
+    return this.webhookRepo.getDeliveriesByWebhook(webhookId, limit, offset, status, excludeStatus);
   }
 
   async updateDelivery(

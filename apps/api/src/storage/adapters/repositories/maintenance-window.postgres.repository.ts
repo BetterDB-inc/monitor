@@ -82,6 +82,28 @@ export class MaintenanceWindowPostgresRepository implements MaintenanceWindowRep
     );
   }
 
+  async saveIfUnchanged(window: MaintenanceWindow, expectedUpdatedAt: number): Promise<boolean> {
+    const result = await this.pool.query(
+      `UPDATE maintenance_windows
+          SET name = $2, reason = $3, connection_id = $4, events = $5, starts_at = $6,
+              ends_at = $7, ended_at = $8, updated_at = $9
+        WHERE id = $1 AND updated_at = $10`,
+      [
+        window.id,
+        window.name,
+        window.reason,
+        window.connectionId,
+        JSON.stringify(window.events),
+        window.startsAt,
+        window.endsAt,
+        window.endedAt,
+        window.updatedAt,
+        expectedUpdatedAt,
+      ],
+    );
+    return result.rowCount === 1;
+  }
+
   async delete(id: string): Promise<boolean> {
     const result = await this.pool.query('DELETE FROM maintenance_windows WHERE id = $1', [id]);
     return result.rowCount === 1;

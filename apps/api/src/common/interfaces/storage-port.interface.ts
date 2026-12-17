@@ -899,6 +899,8 @@ export interface StoragePort {
     limit?: number,
     offset?: number,
     status?: DeliveryStatus,
+    /** Leave out rows with this status before paging (health ignores SUPPRESSED). */
+    excludeStatus?: DeliveryStatus,
   ): Promise<WebhookDelivery[]>;
   updateDelivery(
     id: string,

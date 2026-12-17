@@ -93,6 +93,8 @@ export class MaintenanceWindowService implements OnModuleInit, OnModuleDestroy {
   private readonly inFlightOpens = new Map<string, number>();
   /** False when rebuilding from stored deliveries failed: resolvers are then never suppressed. */
   private lifecycleStateKnown = true;
+  /** Bumped by every local write, so a list() started before it cannot overwrite it. */
+  private mutationSeq = 0;
 
   constructor(
     @Inject('STORAGE_CLIENT') private readonly storage: StoragePort,
@@ -121,8 +123,12 @@ export class MaintenanceWindowService implements OnModuleInit, OnModuleDestroy {
   }
 
   async refresh(): Promise<void> {
+    const seq = this.mutationSeq;
     try {
-      this.windows = await this.storage.getMaintenanceWindowRepository().list();
+      const windows = await this.storage.getMaintenanceWindowRepository().list();
+      // A local write landed while this read was in flight; its own refresh follows.
+      if (seq !== this.mutationSeq) return;
+      this.windows = windows;
       this.loaded = true;
     } catch (error) {
       this.logger.warn(
@@ -221,13 +227,19 @@ export class MaintenanceWindowService implements OnModuleInit, OnModuleDestroy {
     if (!this.loaded) return 0;
     let replayed = 0;
     for (const [key, pending] of [...this.pendingOpens]) {
-      const current = this.windows.find((window) => window.id === pending.window.id) ?? pending.window;
-      if (maintenanceWindowState(current, now) !== 'ended') continue;
-      const stillCovered = this.findSuppressing(pending.event, pending.connectionId, now);
-      if (stillCovered !== null) {
-        pending.window = stillCovered;
+      // Earlier iterations awaited deliveries: the opener may have been resolved,
+      // replaced or claimed by another replay since the snapshot was taken.
+      if (this.pendingOpens.get(key) !== pending) continue;
+      // Held only while a window still covers it now. That releases it when its
+      // window ended, was deleted (missing from a successful load) or no longer
+      // lists the event after an edit.
+      const covering = this.findSuppressing(pending.event, pending.connectionId, now);
+      if (covering !== null) {
+        pending.window = covering;
         continue;
       }
+      const source = this.windows.find((window) => window.id === pending.window.id) ?? pending.window;
+      const current = { ...source, endedAt: Math.min(maintenanceWindowEffectiveEnd(source), now) };
       this.pendingOpens.delete(key);
       try {
         await this.replayHandler(
@@ -279,6 +291,9 @@ export class MaintenanceWindowService implements OnModuleInit, OnModuleDestroy {
       throw new BadRequestException('startsAt cannot be in the past');
     }
     validateRange(startsAt, input.endsAt);
+    if (input.endsAt <= now) {
+      throw new BadRequestException('endsAt must be in the future');
+    }
     const connectionId = input.connectionId ?? null;
     if (connectionId !== null && this.connectionRegistry !== undefined) {
       if (this.connectionRegistry.getConfig(connectionId) === null) {
@@ -308,7 +323,7 @@ export class MaintenanceWindowService implements OnModuleInit, OnModuleDestroy {
       updatedAt: now,
     };
     await repo.save(window);
-    await this.refresh();
+    await this.applyLocally(window);
     this.logger.log(
       `Maintenance window ${window.id} "${window.name}" scheduled ${new Date(startsAt).toISOString()} - ${new Date(window.endsAt).toISOString()} for ${connectionId ?? 'all connections'}`,
     );
@@ -346,8 +361,8 @@ export class MaintenanceWindowService implements OnModuleInit, OnModuleDestroy {
       throw new BadRequestException('endsAt must be in the future; use POST /maintenance-windows/:id/end to end it now');
     }
 
-    await this.storage.getMaintenanceWindowRepository().save(updated);
-    await this.refresh();
+    await this.saveIfUnchanged(updated, existing);
+    await this.applyLocally(updated);
     return toView(updated, now);
   }
 
@@ -358,9 +373,9 @@ export class MaintenanceWindowService implements OnModuleInit, OnModuleDestroy {
       throw new ConflictException('Maintenance window has already ended');
     }
     const ended: MaintenanceWindow = { ...existing, endedAt: now, updatedAt: now };
-    await this.storage.getMaintenanceWindowRepository().save(ended);
-    await this.refresh();
-    await this.replayEnded(now);
+    await this.saveIfUnchanged(ended, existing);
+    await this.applyLocally(ended);
+    this.replayInBackground(now);
     this.logger.log(`Maintenance window ${id} "${existing.name}" ended early`);
     return toView(ended, now);
   }
@@ -374,9 +389,52 @@ export class MaintenanceWindowService implements OnModuleInit, OnModuleDestroy {
     for (const pending of this.pendingOpens.values()) {
       if (pending.window.id === id) pending.window = asEnded;
     }
-    await this.refresh();
-    await this.replayEnded(now);
+    await this.applyLocally(null, id);
+    this.replayInBackground(now);
   }
+
+  /**
+   * Write `next` only if the stored row is still the one that was read, so an
+   * edit racing an end or delete cannot reopen or recreate the window.
+   */
+  private async saveIfUnchanged(next: MaintenanceWindow, read: MaintenanceWindow): Promise<void> {
+    const written = await this.storage
+      .getMaintenanceWindowRepository()
+      .saveIfUnchanged(next, read.updatedAt);
+    if (written) return;
+    const now = await this.storage.getMaintenanceWindowRepository().get(read.id);
+    if (now === null) throw new NotFoundException(`Maintenance window ${read.id} not found`);
+    throw new ConflictException('Maintenance window was changed by another request; reload and try again');
+  }
+
+  /**
+   * Apply a write that storage confirmed to the in-memory copy before
+   * returning, so the dispatcher follows it even if the reload after it fails.
+   * Pass null and the id for a delete.
+   */
+  private async applyLocally(window: MaintenanceWindow | null, deletedId?: string): Promise<void> {
+    this.mutationSeq++;
+    const id = window?.id ?? deletedId;
+    const rest = this.windows.filter((existing) => existing.id !== id);
+    this.windows = window === null ? rest : [window, ...rest];
+    await this.refresh();
+  }
+
+  /**
+   * Held-back openers are sent after the request returns: a slow receiver must
+   * not keep an admin's end or delete pending. Failures are logged per opener.
+   */
+  private replayInBackground(now: number): void {
+    this.lastReplay = this.replayEnded(now).catch((error: unknown) => {
+      this.logger.error(
+        `Replay after ending a maintenance window failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return 0;
+    });
+  }
+
+  /** The replay started by the last end or delete, for tests. */
+  lastReplay: Promise<number> = Promise.resolve(0);
 
   /**
    * Restore pendingOpens / deliveredOpens from stored deliveries after a
@@ -436,8 +494,15 @@ export class MaintenanceWindowService implements OnModuleInit, OnModuleDestroy {
         if (held.accepted !== undefined && held.accepted.createdAt > held.resolvedAt) {
           this.deliveredOpens.add(key);
         }
+        // Held only when the suppression is the newest thing that happened to
+        // this opener: a later accepted send means it was already replayed (or
+        // re-sent), and restoring it would page again on every restart.
         const suppressed = held.suppressed;
-        if (suppressed !== undefined && suppressed.createdAt > held.resolvedAt) {
+        if (
+          suppressed !== undefined &&
+          suppressed.createdAt > held.resolvedAt &&
+          (held.accepted === undefined || suppressed.createdAt > held.accepted.createdAt)
+        ) {
           this.pendingOpens.set(key, {
             event: suppressed.eventType,
             data: suppressed.payload.data ?? {},
@@ -500,7 +565,15 @@ function requireName(raw: string): string {
   return name;
 }
 
+/** Largest epoch ms a Date can represent. */
+const MAX_DATE_MS = 8_640_000_000_000_000;
+
 function validateRange(startsAt: number, endsAt: number): void {
+  for (const value of [startsAt, endsAt]) {
+    if (!Number.isFinite(value) || Math.abs(value) > MAX_DATE_MS) {
+      throw new BadRequestException('startsAt and endsAt must be valid dates');
+    }
+  }
   if (!(endsAt > startsAt)) {
     throw new BadRequestException('endsAt must be after startsAt');
   }

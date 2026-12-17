@@ -81,6 +81,29 @@ export class MaintenanceWindowSqliteRepository implements MaintenanceWindowRepos
       );
   }
 
+  async saveIfUnchanged(window: MaintenanceWindow, expectedUpdatedAt: number): Promise<boolean> {
+    const result = this.db
+      .prepare(
+        `UPDATE maintenance_windows
+            SET name = ?, reason = ?, connection_id = ?, events = ?, starts_at = ?,
+                ends_at = ?, ended_at = ?, updated_at = ?
+          WHERE id = ? AND updated_at = ?`,
+      )
+      .run(
+        window.name,
+        window.reason,
+        window.connectionId,
+        JSON.stringify(window.events),
+        window.startsAt,
+        window.endsAt,
+        window.endedAt,
+        window.updatedAt,
+        window.id,
+        expectedUpdatedAt,
+      );
+    return result.changes === 1;
+  }
+
   async delete(id: string): Promise<boolean> {
     return this.db.prepare('DELETE FROM maintenance_windows WHERE id = ?').run(id).changes === 1;
   }

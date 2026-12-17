@@ -27,6 +27,13 @@ export class MaintenanceWindowMemoryRepository implements MaintenanceWindowRepos
     this.windows.set(window.id, copy(window));
   }
 
+  async saveIfUnchanged(window: MaintenanceWindow, expectedUpdatedAt: number): Promise<boolean> {
+    const current = this.windows.get(window.id);
+    if (current === undefined || current.updatedAt !== expectedUpdatedAt) return false;
+    this.windows.set(window.id, copy(window));
+    return true;
+  }
+
   async delete(id: string): Promise<boolean> {
     return this.windows.delete(id);
   }
