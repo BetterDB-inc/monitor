@@ -13524,6 +13524,13 @@ export class AnomalyService
     });
   }
 
+  /** The cluster's members as the seed lists them, without the slot migration scan. */
+  async readClusterMembers(connectionId: string): Promise<SlotMoveNode[]> {
+    const discovery = this.clusterDiscovery;
+    if (!discovery) throw new Error('the monitor does not connect to the cluster nodes directly');
+    return discovery.discoverNodesIsolated(connectionId, AnomalyService.FANOUT_COMMAND_TIMEOUT_MS);
+  }
+
   isRaftCluster(connectionId: string): boolean | null {
     return this.raftMode.get(connectionId) ?? null;
   }

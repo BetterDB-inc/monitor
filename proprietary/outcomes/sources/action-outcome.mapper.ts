@@ -22,7 +22,8 @@ function succeededDetail(action: Action): string {
   if (action.kind === 'node_forget') {
     const sent = (action.result?.nodes ?? []).filter((node) => node.status === 'done').length;
     const ghost = (action.payload as NodeForgetPayload).ghostId.slice(0, 8);
-    return `Forgot ${ghost} on ${plural(sent, 'node')}; no node lists it after the 60-second ban.`;
+    if (sent === 0) return `Every node had already forgotten ${ghost}; nothing was changed.`;
+    return `Forgot ${ghost} on ${plural(sent, 'node')}; no node listed it right after.`;
   }
   const nodes = action.result?.nodes ?? [];
   // A run found in place after a restart can hold a node that was sent the command but whose
@@ -35,15 +36,20 @@ function succeededDetail(action: Action): string {
   return 'Values now match.';
 }
 
+// A forget counts as improved when BetterDB sent it to a node and the run itself read every
+// node afterwards. A run found in place after a restart, or one where every node had already
+// forgotten the id, is not measured.
+function verdictOfSucceeded(action: Action): OutcomeVerdict {
+  if (action.kind !== 'node_forget') return 'not_measured';
+  const sent = (action.result?.nodes ?? []).some((node) => node.status === 'done');
+  return sent && action.result?.verified === true ? 'improved' : 'not_measured';
+}
+
 function judged(action: Action): { verdict: OutcomeVerdict; detail: string } {
   if (action.revertedBy !== null) return { verdict: 'reverted', detail: 'Reverted.' };
   switch (action.state) {
     case 'succeeded':
-      // A forget is verified by reading every node after the ban ran out: the ghost is gone.
-      return {
-        verdict: action.kind === 'node_forget' ? 'improved' : 'not_measured',
-        detail: succeededDetail(action),
-      };
+      return { verdict: verdictOfSucceeded(action), detail: succeededDetail(action) };
     case 'failed':
       return { verdict: 'failed', detail: action.message || 'The action failed.' };
     default:

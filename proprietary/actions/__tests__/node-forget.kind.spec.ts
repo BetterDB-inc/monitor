@@ -3,9 +3,10 @@ import type { NodeCommandCall } from '../../anomaly-detection/anomaly.service';
 import type { GhostMember } from '../../anomaly-detection/ghost-membership-detector';
 import type { SlotMoveNode } from '../../placement/placement-runner';
 import type { ActionSupportSource } from '../kinds/migration-cancel.kind';
+import type { PlacementPrimaryRead } from '../../placement/placement-support';
+import type { SharedSupportFacts } from '../action-support';
 import {
   NODE_FORGET_HOLD_MS,
-  NODE_FORGET_RECHECK_MS,
   NodeForgetKind,
   type NodeForgetClusterPort,
 } from '../kinds/node-forget.kind';
@@ -73,10 +74,13 @@ function setup(
     since?: number;
     raft?: boolean | null;
     findings?: GhostMember[];
-    onSleep?: (views: Record<string, string | null>) => void;
+    nodes?: SlotMoveNode[];
+    shared?: Partial<SharedSupportFacts>;
   } = {},
 ) {
   let clock = 1_000_000;
+  // What the detector holds; a test empties it to drop the finding.
+  const findings = options.findings ?? [finding()];
   // Which nodes still list the ghost; CLUSTER FORGET takes it off the node it is sent to.
   const views: Record<string, string | null> = {
     [LIVE]: view(LIVE),
@@ -87,7 +91,7 @@ function setup(
   const sent: Array<[string, string]> = [];
   const cluster: jest.Mocked<NodeForgetClusterPort> = {
     ghostMembers: jest.fn((_connectionId: string) =>
-      (options.findings ?? [finding()]).map((each) => ({
+      findings.map((each) => ({
         finding: each,
         since: options.since ?? clock - NODE_FORGET_HOLD_MS,
       })),
@@ -95,9 +99,8 @@ function setup(
     isRaftCluster: jest.fn((_connectionId: string) =>
       options.raft === undefined ? false : options.raft,
     ),
-    readSlotMoves: jest
-      .fn()
-      .mockResolvedValue({ report: { jobViews: [], finishedJobs: [], failed: [] }, nodes: NODES }),
+    readClusterMembers: jest.fn(async (_connectionId: string) => options.nodes ?? NODES),
+    readPlacementPrimaries: jest.fn(async (_connectionId: string) => null),
     callNode: jest.fn(async (_connectionId, target, args): Promise<NodeCommandCall> => {
       sent.push([target.id, args.join(' ')]);
       const scripted = options.script?.(args, target.id);
@@ -122,21 +125,12 @@ function setup(
       agent: false,
       memoryStorage: false,
       signIn: true,
+      ...options.shared,
     }),
     clusterEnabled: () => true,
     flag: () => true,
   };
-  const sleeps: number[] = [];
-  const kind = new NodeForgetKind({
-    cluster,
-    support,
-    now: () => clock,
-    sleep: async (ms) => {
-      sleeps.push(ms);
-      clock += ms;
-      options.onSleep?.(views);
-    },
-  });
+  const kind = new NodeForgetKind({ cluster, support, now: () => clock });
   const notes: ActionNodeResult[] = [];
   const context = {
     now: () => clock,
@@ -147,7 +141,7 @@ function setup(
   const advance = (ms: number) => {
     clock += ms;
   };
-  return { kind, cluster, sent, views, notes, context, sleeps, advance };
+  return { kind, cluster, sent, views, notes, context, advance, findings };
 }
 
 const forgets = (sent: Array<[string, string]>) =>
@@ -173,6 +167,37 @@ describe('NodeForgetKind', () => {
     expect(kind.revert()).toBeNull();
   });
 
+  it('stops at Observe on an agent connection, which cannot read every node', async () => {
+    const { kind } = setup({ shared: { agent: true } });
+    const support = await kind.support('conn-1');
+    expect(support.issues.map((issue) => issue.reason)).toEqual([
+      'agent_connection',
+      'needs_node_access',
+    ]);
+    expect(support.maxMode).toBe('observe');
+  });
+
+  it('passes the primaries INFO server to the managed-service check', async () => {
+    const { cluster } = setup();
+    const serverInfo = { redis_version: '7.2.4' };
+    cluster.readPlacementPrimaries.mockResolvedValue([
+      { serverInfo } as unknown as PlacementPrimaryRead,
+    ]);
+    const shared = jest.fn(() => ({
+      connected: true,
+      managedProvider: null,
+      agent: false,
+      memoryStorage: false,
+      signIn: true,
+    }));
+    const withSpy = new NodeForgetKind({
+      cluster,
+      support: { shared, clusterEnabled: () => true, flag: () => true },
+    });
+    await withSpy.support('conn-1');
+    expect(shared).toHaveBeenLastCalledWith('conn-1', [serverInfo]);
+  });
+
   it('caps support under Raft', async () => {
     const { kind } = setup({ raft: true });
     const support = await kind.support('conn-1');
@@ -186,7 +211,7 @@ describe('NodeForgetKind', () => {
       const drafts = await kind.discover('conn-1');
       expect(drafts).toHaveLength(1);
       const [draft] = drafts;
-      expect(draft.findingKey).toBe(`forget:${GHOST}`);
+      expect(draft.findingKey).toMatch(new RegExp(`^forget:${GHOST}:[0-9a-f]{12}$`));
       expect(draft.title).toBe(`Forget ghost node ghost000 at ${ENDPOINT}`);
       expect(draft.reason).toContain(`${ENDPOINT} is node live0000 now, but 3 nodes still list`);
       expect(draft.nodeIds).toEqual(
@@ -199,6 +224,7 @@ describe('NodeForgetKind', () => {
       ]);
       expect(draft.payload).toEqual({
         ghostId: GHOST,
+        ghostIds: [GHOST],
         endpoint: ENDPOINT,
         liveId: LIVE,
         nodes: [
@@ -218,7 +244,7 @@ describe('NodeForgetKind', () => {
     it('waits until the finding has been held long enough', async () => {
       const { kind, cluster } = setup({ since: 1_000_000 - NODE_FORGET_HOLD_MS + 1 });
       expect(await kind.discover('conn-1')).toEqual([]);
-      expect(cluster.readSlotMoves).not.toHaveBeenCalled();
+      expect(cluster.readClusterMembers).not.toHaveBeenCalled();
     });
 
     it('covers only the nodes that still list the ghost', async () => {
@@ -243,29 +269,69 @@ describe('NodeForgetKind', () => {
       expect(await kind.discover('conn-1')).toEqual([]);
     });
 
-    it('accepts a ghost marked noaddr', async () => {
+    it('proposes nothing for a ghost marked only noaddr, as a moved live node is', async () => {
       const { kind } = setup({ views: { n2: view('n2', { flags: 'master,noaddr' }) } });
-      expect(await kind.discover('conn-1')).toHaveLength(1);
+      expect(await kind.discover('conn-1')).toEqual([]);
+    });
+
+    it('proposes nothing while another member is marked failed', async () => {
+      const { kind, sent } = setup({
+        nodes: [...NODES, node('n4', 'replica', '10.0.0.4:6379', 'failed')],
+      });
+      expect(await kind.discover('conn-1')).toEqual([]);
+      expect(sent.map(([id]) => id)).not.toContain('n4');
+    });
+
+    it('gives a new key when other nodes list the ghost', async () => {
+      const first = await setup().kind.discover('conn-1');
+      const second = await setup({ views: { n2: view('n2', null) } }).kind.discover('conn-1');
+      expect(first[0].findingKey).not.toBe(second[0].findingKey);
     });
 
     it('proposes one action per ghost id of a finding', async () => {
       const other = 'ghost1111111111111111111111111111111111bb';
       const withTwo = (self: string) =>
-        `${view(self)}\n${line({ id: other, address: ENDPOINT, flags: 'master,noaddr' })}`;
+        `${view(self)}\n${line({ id: other, address: ENDPOINT, flags: 'master,fail' })}`;
       const { kind } = setup({
         findings: [finding({ ghostIds: [GHOST, other] })],
         views: { [LIVE]: withTwo(LIVE), n2: withTwo('n2'), n3: withTwo('n3') },
       });
       const drafts = await kind.discover('conn-1');
-      expect(drafts.map((draft) => draft.findingKey)).toEqual([
-        `forget:${GHOST}`,
-        `forget:${other}`,
+      expect(drafts.map((draft) => (draft.payload as NodeForgetPayload).ghostId)).toEqual([
+        GHOST,
+        other,
       ]);
+      expect(drafts.map((draft) => (draft.payload as NodeForgetPayload).ghostIds)).toEqual([
+        [GHOST, other].sort(),
+        [GHOST, other].sort(),
+      ]);
+    });
+
+    it('never dials a second ghost at the same address, even one only suspected', async () => {
+      const other = 'ghost1111111111111111111111111111111111bb';
+      const withTwo = (self: string) =>
+        `${view(self)}\n${line({ id: other, address: ENDPOINT, flags: 'master,fail' })}`;
+      const { kind, sent } = setup({
+        findings: [finding({ ghostIds: [GHOST, other] })],
+        nodes: [...NODES, node(other, 'master', ENDPOINT, 'suspect')],
+        views: { [LIVE]: withTwo(LIVE), n2: withTwo('n2'), n3: withTwo('n3') },
+      });
+      const [draft] = await kind.discover('conn-1');
+      const action = migrationCancelAction({
+        connectionId: 'conn-1',
+        kind: 'node_forget',
+        findingKey: draft.findingKey,
+        nodeIds: draft.nodeIds,
+        commands: draft.commands,
+        payload: draft.payload,
+      });
+      expect(await kind.validate(action)).toEqual([]);
+      expect(sent.map(([id]) => id)).not.toContain(other);
     });
 
     it('proposes nothing when the cluster cannot be read', async () => {
       const { kind, cluster } = setup();
-      cluster.readSlotMoves.mockRejectedValue(new Error('no direct access'));
+      cluster.readClusterMembers.mockRejectedValue(new Error('no direct access'));
       expect(await kind.discover('conn-1')).toEqual([]);
     });
   });
@@ -284,6 +350,45 @@ describe('NodeForgetKind', () => {
         {
           kind: 'stale',
           detail: '10.0.0.3:6379 also lists ghost000, which this does not cover.',
+        },
+      ]);
+    });
+
+    it('goes stale when the detector no longer reports the ghost', async () => {
+      const { kind, findings } = setup();
+      const action = await proposed(kind);
+      findings.length = 0;
+      expect(await kind.validate(action)).toEqual([
+        {
+          kind: 'stale',
+          detail:
+            'The ghost membership check no longer reports ghost000 as a node replaced at its address.',
+        },
+      ]);
+    });
+
+    it('goes stale when a node joined after the proposal', async () => {
+      const { kind } = setup();
+      const action = await proposed(kind);
+      action.nodeIds = action.nodeIds.filter((id) => id !== 'n3');
+      expect(await kind.validate(action)).toEqual([
+        { kind: 'stale', detail: '10.0.0.3:6379 joined the cluster after this was proposed.' },
+      ]);
+    });
+
+    it('holds while another member is marked failed', async () => {
+      const { kind, cluster } = setup();
+      const action = await proposed(kind);
+      cluster.readClusterMembers.mockResolvedValue([
+        ...NODES,
+        node('n4', 'replica', '10.0.0.4:6379', 'failed'),
+      ]);
+      expect(await kind.validate(action)).toEqual([
+        {
+          kind: 'unknown',
+          nodeId: 'n4',
+          detail:
+            '10.0.0.4:6379 is marked failed, so BetterDB cannot check whether it still lists ghost000.',
         },
       ]);
     });
@@ -309,7 +414,7 @@ describe('NodeForgetKind', () => {
     it('holds when the cluster cannot be read', async () => {
       const { kind, cluster } = setup();
       const action = await proposed(kind);
-      cluster.readSlotMoves.mockRejectedValue(new Error('down'));
+      cluster.readClusterMembers.mockRejectedValue(new Error('down'));
       expect(await kind.validate(action)).toEqual([
         { kind: 'unknown', detail: 'Could not read the cluster nodes.' },
       ]);
@@ -317,8 +422,8 @@ describe('NodeForgetKind', () => {
   });
 
   describe('execute', () => {
-    it('forgets the ghost on every node and checks again after the ban', async () => {
-      const { kind, sent, notes, context, sleeps } = setup();
+    it('forgets the ghost on every node and reads every node right after', async () => {
+      const { kind, sent, notes, context } = setup();
       const action = await proposed(kind);
       const result = await kind.execute(action, context);
       expect(result).toEqual({
@@ -330,7 +435,6 @@ describe('NodeForgetKind', () => {
       });
       expect(forgets(sent)).toEqual([LIVE, 'n2', 'n3']);
       expect(notes.filter((note) => note.status === 'maybe_sent')).toHaveLength(3);
-      expect(sleeps).toEqual([NODE_FORGET_RECHECK_MS]);
       expect(await kind.inPlace(action)).toBe(true);
     });
 
@@ -360,15 +464,71 @@ describe('NodeForgetKind', () => {
       const action = await proposed(kind);
       const result = await kind.execute(action, context);
       expect(result.verified).toBe(false);
-      expect(result.nodes).toEqual([
+      expect(result.nodes[0]).toEqual(
         expect.objectContaining({
           nodeId: LIVE,
           status: 'failed',
           message: "ERR Can't forget my master!",
         }),
-      ]);
+      );
       expect(forgets(sent)).toEqual([LIVE]);
       expect((await kind.support('conn-1')).issues).toEqual([]);
+    });
+
+    it('records the nodes after a stop as not sent', async () => {
+      const { kind, context } = setup({
+        script: (args, id) =>
+          id === LIVE && args[1] === 'FORGET'
+            ? { status: 'reply_error', message: 'ERR something else' }
+            : undefined,
+      });
+      const action = await proposed(kind);
+      const result = await kind.execute(action, context);
+      expect(result.nodes.map((each) => [each.nodeId, each.status])).toEqual([
+        [LIVE, 'failed'],
+        ['n2', 'not_sent'],
+        ['n3', 'not_sent'],
+      ]);
+      expect(result.nodes[1].message).toBe('The run stopped at an earlier node; nothing was sent.');
+    });
+
+    it('sends nothing to a node that started listing the ghost after approval', async () => {
+      const { kind, sent, views, context } = setup({ views: { n3: view('n3', null) } });
+      const action = await proposed(kind);
+      views.n3 = view('n3');
+      const result = await kind.execute(action, context);
+      expect(result.nodes.map((each) => each.status)).toEqual(['not_sent', 'not_sent']);
+      expect(result.nodes[0].message).toBe(
+        '10.0.0.3:6379 also lists ghost000, which this does not cover. Nothing was sent.',
+      );
+      expect(forgets(sent)).toEqual([]);
+    });
+
+    it('sends nothing once the detector no longer reports the ghost', async () => {
+      const { kind, sent, findings, context } = setup();
+      const action = await proposed(kind);
+      findings.length = 0;
+      const result = await kind.execute(action, context);
+      expect(result.nodes.every((each) => each.status === 'not_sent')).toBe(true);
+      expect(forgets(sent)).toEqual([]);
+    });
+
+    it('does not send when storing the note ran past the window', async () => {
+      const { kind, sent, context, advance } = setup();
+      const action = await proposed(kind);
+      const result = await kind.execute(action, {
+        ...context,
+        note: async (note) => {
+          await context.note(note);
+          if (note.nodeId === 'n2' && note.status === 'maybe_sent') advance(46_000);
+        },
+      });
+      expect(result.nodes.map((each) => [each.nodeId, each.status])).toEqual([
+        [LIVE, 'done'],
+        ['n2', 'not_sent'],
+        ['n3', 'not_sent'],
+      ]);
+      expect(forgets(sent)).toEqual([LIVE]);
     });
 
     it('stops at a refused command and remembers the refusal', async () => {
@@ -383,7 +543,7 @@ describe('NodeForgetKind', () => {
       });
       const action = await proposed(kind);
       const result = await kind.execute(action, context);
-      expect(result.nodes.map((each) => each.status)).toEqual(['done', 'failed']);
+      expect(result.nodes.map((each) => each.status)).toEqual(['done', 'failed', 'not_sent']);
       expect((await kind.support('conn-1')).issues.map((issue) => issue.reason)).toEqual(['acl']);
     });
 
@@ -396,9 +556,10 @@ describe('NodeForgetKind', () => {
       });
       const action = await proposed(kind);
       const result = await kind.execute(action, context);
-      expect(result.nodes).toEqual([
+      expect(result.nodes[0]).toEqual(
         expect.objectContaining({ nodeId: LIVE, status: 'maybe_sent', message: 'no answer' }),
-      ]);
+      );
+      expect(result.nodes.slice(1).map((each) => each.status)).toEqual(['not_sent', 'not_sent']);
       expect(forgets(sent)).toEqual([LIVE]);
     });
 
@@ -415,6 +576,7 @@ describe('NodeForgetKind', () => {
       expect(result.nodes.map((each) => [each.nodeId, each.status])).toEqual([
         [LIVE, 'done'],
         ['n2', 'not_sent'],
+        ['n3', 'not_sent'],
       ]);
       expect(result.nodes[1].message).toBe(
         'The 60 seconds in which every node must forget ghost000 would run out before this node; nothing was sent.',
@@ -425,9 +587,9 @@ describe('NodeForgetKind', () => {
     it('sends nothing when the read before sending took too long', async () => {
       const { kind, sent, context, cluster, advance } = setup();
       const action = await proposed(kind);
-      cluster.readSlotMoves.mockImplementationOnce(async () => {
+      cluster.readClusterMembers.mockImplementationOnce(async () => {
         advance(6_000);
-        return { report: { jobViews: [], finishedJobs: [], failed: [] }, nodes: NODES };
+        return NODES;
       });
       const result = await kind.execute(action, context);
       expect(result.nodes.map((each) => each.status)).toEqual(['not_sent', 'not_sent', 'not_sent']);
@@ -448,39 +610,24 @@ describe('NodeForgetKind', () => {
     it('sends nothing when the cluster cannot be read', async () => {
       const { kind, cluster, context } = setup();
       const action = await proposed(kind);
-      cluster.readSlotMoves.mockRejectedValueOnce(new Error('down'));
+      cluster.readClusterMembers.mockRejectedValueOnce(new Error('down'));
       const result = await kind.execute(action, context);
       expect(result.nodes[0].message).toBe(
         'Could not read the cluster nodes (down); nothing was sent.',
       );
     });
 
-    it('fails verification when a node lists the ghost again after the ban', async () => {
-      const { kind, views, context } = setup({
-        // The ban ran out and a node that was not sent the command gossiped the id back to n3.
-        onSleep: (current) => {
-          current.n3 = view('n3');
-        },
-      });
-      const action = await proposed(kind);
-      const result = await kind.execute(action, context);
-      expect(views.n3).toBe(view('n3'));
-      expect(result.verified).toBe(false);
-      expect(result.warnings).toEqual([
-        '10.0.0.3:6379 lists ghost000 again: a node that was not sent CLUSTER FORGET still knew it and gossiped it back.',
-      ]);
-    });
-
-    it('fails verification without waiting when a node still lists the ghost right after', async () => {
-      const { kind, context, sleeps } = setup({
+    it('fails verification when a node still lists the ghost right after', async () => {
+      const { kind, context } = setup({
         script: (args, id) =>
           id === 'n2' && args[1] === 'FORGET' ? { status: 'replied', reply: 'OK' } : undefined,
       });
       const action = await proposed(kind);
       const result = await kind.execute(action, context);
       expect(result.verified).toBe(false);
-      expect(result.warnings[0]).toMatch(/^10\.0\.0\.2:6379 lists ghost000 again/);
-      expect(sleeps).toEqual([]);
+      expect(result.warnings).toEqual([
+        '10.0.0.2:6379 still lists ghost000 right after the sends: a node still knew it and gossiped it back.',
+      ]);
     });
 
     it('warns when the check after the sends cannot read a node', async () => {
@@ -496,12 +643,21 @@ describe('NodeForgetKind', () => {
       expect(result.verified).toBe(false);
       expect(result.warnings).toEqual(['Could not confirm that every node forgot ghost000.']);
     });
+
+    it('cannot say whether the change is in place when a node cannot be read', async () => {
+      const { kind, views } = setup();
+      const action = await proposed(kind);
+      views.n2 = null;
+      expect(await kind.inPlace(action)).toBeNull();
+    });
   });
 
-  it('replaces an open proposal for the same ghost', async () => {
+  it('replaces an open proposal for the same ghost on other nodes', async () => {
     const { kind } = setup();
     const action = await proposed(kind);
-    const [draft] = await kind.discover('conn-1');
+    const [same] = await kind.discover('conn-1');
+    expect(kind.replaces(action, same)).toBe(false);
+    const [draft] = await setup({ views: { n2: view('n2', null) } }).kind.discover('conn-1');
     expect(kind.replaces(action, draft)).toBe(true);
     expect(
       kind.replaces(action, {

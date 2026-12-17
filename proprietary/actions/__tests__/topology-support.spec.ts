@@ -56,8 +56,8 @@ describe('judgeTopologySupport', () => {
       'agent connection',
       source({ shared: { agent: true } }),
       false,
-      ['agent_connection'],
-      'recommend',
+      ['agent_connection', 'needs_node_access'],
+      'observe',
     ],
     [
       'managed service',

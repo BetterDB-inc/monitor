@@ -8,19 +8,29 @@ export interface TopologySupportFacts {
   // Null when the connection has not been read as Raft or gossip yet.
   raft: boolean | null;
   refused: ActionSupportIssue | null;
+  // INFO server of the primaries, which tells a managed service on a private address apart.
+  servers?: ReadonlyArray<Record<string, string | undefined> | undefined>;
 }
 
 // Support of a kind that changes cluster membership or roles: cluster mode only, not under
-// Raft, where topology is consensus-managed. The shared checks cap an agent connection at
-// Recommend and a managed service at Observe.
+// Raft, where topology is consensus-managed. These kinds read every node's CLUSTER NODES even
+// to propose, which a read-only agent cannot, so an agent connection stops at Observe. The
+// shared checks cap a managed service at Observe.
 export function judgeTopologySupport(
   support: ActionSupportSource,
   connectionId: string,
   facts: TopologySupportFacts,
 ): ActionKindSupport {
-  const shared = support.shared(connectionId);
+  const shared = support.shared(connectionId, facts.servers);
   const issues: ActionSupportIssue[] = [];
   if (shared.connected) {
+    if (shared.agent) {
+      issues.push({
+        reason: 'needs_node_access',
+        detail:
+          'This kind reads CLUSTER NODES on every node to find what to propose, which a read-only agent cannot do.',
+      });
+    }
     if (support.clusterEnabled(connectionId) !== true) {
       issues.push({
         reason: 'not_cluster',

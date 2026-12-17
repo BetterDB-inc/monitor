@@ -38,6 +38,7 @@ export const ConfigSetPayloadSchema = z.object({
 
 export const NodeForgetPayloadSchema = z.object({
   ghostId: z.string().min(1),
+  ghostIds: z.array(z.string().min(1)),
   endpoint: z.string(),
   liveId: z.string(),
   nodes: z.array(z.object({ nodeId: z.string().min(1), address: z.string() })),

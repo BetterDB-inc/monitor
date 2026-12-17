@@ -76,7 +76,8 @@ export type ActionSupportReason =
   | 'memory_storage'
   | 'no_sign_in'
   | 'agent_connection'
-  | 'raft';
+  | 'raft'
+  | 'needs_node_access';
 
 export interface ActionSupportIssue {
   reason: ActionSupportReason;
@@ -144,6 +145,9 @@ export interface ConfigSetPayload {
 // A node id that other nodes still list as failed after a node was replaced at its address.
 export interface NodeForgetPayload {
   ghostId: string;
+  // Every ghost id on the cluster when this was proposed. Their entries carry the address of
+  // the live node there, so none of them is ever dialled.
+  ghostIds: string[];
   endpoint: string;
   liveId: string;
   // The nodes that listed the ghost id when this was proposed.

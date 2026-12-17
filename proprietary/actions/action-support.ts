@@ -25,6 +25,7 @@ const ISSUE_MAX_MODE: Readonly<Record<ActionSupportReason, ActionMode>> = {
   memory_storage: 'recommend',
   no_sign_in: 'recommend',
   raft: 'observe',
+  needs_node_access: 'observe',
 };
 
 export function supportIssueMaxMode(reason: ActionSupportReason): ActionMode {

@@ -64,6 +64,7 @@ describe('actionOutcomeOf', () => {
         title: 'Forget ghost node ghost000 at 10.0.0.1:6379',
         payload: {
           ghostId: 'ghost000aaaa',
+          ghostIds: ['ghost000aaaa'],
           endpoint: '10.0.0.1:6379',
           liveId: 'live0000bbbb',
           nodes: [
@@ -82,13 +83,30 @@ describe('actionOutcomeOf', () => {
         ...overrides,
       });
 
-    it('counts a verified forget as improved: no node lists the ghost after the ban', () => {
+    it('counts a verified forget as improved: no node listed the ghost right after', () => {
       expect(actionOutcomeOf(forget())).toMatchObject({
         kind: 'node_forget',
         verdict: 'improved',
-        detail: 'Forgot ghost000 on 1 node; no node lists it after the 60-second ban.',
+        detail: 'Forgot ghost000 on 1 node; no node listed it right after.',
         verifiedAt: NOW - 30_000,
       });
+    });
+
+    it('does not credit a forget where every node had already forgotten the ghost', () => {
+      const skipped = { ...node('n2', 'skipped'), before: null, after: null };
+      expect(
+        actionOutcomeOf(forget({ result: { nodes: [skipped], verified: true, warnings: [] } })),
+      ).toMatchObject({
+        verdict: 'not_measured',
+        detail: 'Every node had already forgotten ghost000; nothing was changed.',
+      });
+    });
+
+    it('does not credit a forget found in place after a restart, without its own check', () => {
+      const done = { ...node('n2', 'done'), before: null, after: null };
+      expect(
+        actionOutcomeOf(forget({ result: { nodes: [done], verified: false, warnings: [] } })),
+      ).toMatchObject({ verdict: 'not_measured' });
     });
 
     it('reports a failed forget as failed', () => {
