@@ -285,6 +285,16 @@ export class ConfigTuneKind implements ActionKindHandler {
     const [current] = values;
     const limit = replicaLimitOf(`replica ${current}`) as ReplicaBufferLimit;
     const listed = await this.replicasListed(connectionId, sorted[0]);
+    // A replica cut off in the loop is not connected while it syncs again: without the list
+    // the room cannot be judged.
+    if (listed === null) {
+      return {
+        ok: false,
+        blocker: unknown(
+          `Could not read the replicas of each primary from ${sorted[0].address}.`,
+        )[0],
+      };
+    }
     const rooms: PrimaryRoom[] = [];
     for (const node of sorted.filter((each) => each.role === 'master')) {
       const call = await this.deps.cluster.callNode(connectionId, node, ['INFO']);
@@ -300,7 +310,7 @@ export class ConfigTuneKind implements ActionKindHandler {
       const connected = numberOf(info.replication, 'connected_slaves');
       // A replica cut off in the loop this raise is for is not connected while it syncs again,
       // so the replicas the cluster lists for the primary count too.
-      const replicas = connected === null ? null : Math.max(connected, listed?.get(node.id) ?? 0);
+      const replicas = connected === null ? null : Math.max(connected, listed.get(node.id) ?? 0);
       if (maxmemory === null || used === null || replicas === null) {
         return {
           ok: false,
@@ -313,7 +323,7 @@ export class ConfigTuneKind implements ActionKindHandler {
   }
 
   // How many replicas the cluster lists for each primary, from one node's CLUSTER NODES. Null
-  // when it cannot be read; the replicas each primary reports connected then count alone.
+  // when it cannot be read.
   private async replicasListed(
     connectionId: string,
     node: SlotMoveNode,

@@ -39,8 +39,8 @@ function setup(
     ignores?: string[];
     // The limit the detector judged the pressure against.
     heldLimit?: { hard: number; soft: number; seconds: number };
-    // CLUSTER NODES as one node sees it.
-    clusterNodes?: string;
+    // CLUSTER NODES as one node sees it; null when it cannot be read.
+    clusterNodes?: string | null;
   } = {},
 ) {
   const values: Record<string, string> = {
@@ -70,7 +70,9 @@ function setup(
         };
       }
       if (args[1] === 'NODES') {
-        return { status: 'replied', reply: options.clusterNodes ?? '' };
+        return options.clusterNodes === null
+          ? { status: 'not_sent', message: 'unreachable' }
+          : { status: 'replied', reply: options.clusterNodes ?? '' };
       }
       if (args[1] === 'GET') {
         return { status: 'replied', reply: ['client-output-buffer-limit', values[target.id]] };
@@ -255,6 +257,7 @@ describe('ConfigTuneKind', () => {
         { memory: { maxmemory: 2048 * MIB, used: 1800 * MIB, replicas: 1 } },
       ],
       ['proposals switched off', { ignores: ['cob_replica'] }],
+      ['the replicas of each primary cannot be listed', { clusterNodes: null }],
       [
         'pressure judged against another limit than the nodes hold',
         { heldLimit: { hard: 128 * MIB, soft: 64 * MIB, seconds: 60 } },

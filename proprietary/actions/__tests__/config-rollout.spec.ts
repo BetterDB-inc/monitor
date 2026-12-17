@@ -677,6 +677,22 @@ describe('runConfigRollout records what it wrote to the config file', () => {
     ]);
   });
 
+  it('warns about a skipped node whose file still holds the undone value when nothing rewrote it', async () => {
+    const written: Record<string, boolean> = { n1: false, n2: true };
+    const { run } = setup({
+      values: { n1: 'yes', n2: 'no' },
+      plan: {
+        mode: 'revert',
+        nodes: [entry('n1', 'yes'), entry('n2', 'yes')],
+        targetOf: () => 'no',
+        undoneWritten: (nodeId) => written[nodeId],
+      },
+    });
+    expect((await run()).warnings).toContain(
+      '10.0.0.2:6379 already holds the value set back, but the change this undoes was, or may have been, written to its config file: it goes back to that on restart unless CONFIG REWRITE runs on it.',
+    );
+  });
+
   it('rewrites a skipped node whose file may have been written, but not one known unwritten', async () => {
     const written: Record<string, boolean | undefined> = { n1: true, n2: undefined, n3: false };
     const { run, sent } = setup({

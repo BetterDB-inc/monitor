@@ -372,6 +372,22 @@ export async function runConfigRollout(
           : `${prefix} The change on ${listOf(changed)} will be lost when ${restart}.`,
     );
   }
+  // A node a revert skipped already holds the value set back, but its config file may still
+  // hold the undone one, unless this run rewrote it.
+  if (revert && !(verified && plan.persist)) {
+    const fileHoldsUndone = results.filter(
+      (each) =>
+        each.status === 'skipped' &&
+        (plan.undoneWritten?.(each.nodeId) === true ||
+          (plan.undoneWritten?.(each.nodeId) === undefined && recordKept)),
+    );
+    if (fileHoldsUndone.length > 0) {
+      const one = fileHoldsUndone.length === 1;
+      warnings.push(
+        `${listOf(fileHoldsUndone)} already ${one ? 'holds' : 'hold'} the value set back, but the change this undoes was, or may have been, written to ${one ? 'its' : 'their'} config file: ${one ? 'it goes' : 'they go'} back to that on restart unless CONFIG REWRITE runs on ${one ? 'it' : 'them'}.`,
+      );
+    }
+  }
   return { nodes: results, verified, warnings };
 }
 
