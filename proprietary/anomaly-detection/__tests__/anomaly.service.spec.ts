@@ -19569,6 +19569,21 @@ describe('AnomalyService', () => {
       expect(events[0].message).toContain('10.0.0.5:6380');
     });
 
+    it('holds the pressure for config_tune while CRITICAL, from when it began, and drops it on recovery', async () => {
+      const first = now;
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(HARD * 0.95)));
+      await poll();
+      expect(service.cobPressure('conn-1')).toEqual([{ nodeAddr: null, since: first }]);
+      now += 5_000;
+      await poll();
+      expect(service.cobPressure('conn-1')).toEqual([{ nodeAddr: null, since: first }]);
+
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(0));
+      now += 5_000;
+      await poll();
+      expect(service.cobPressure('conn-1')).toEqual([]);
+    });
+
     it('does not re-emit while pressure holds steady (hysteresis)', async () => {
       (dbClient.getClients as jest.Mock).mockResolvedValue(replicaClient(HARD * 0.7));
       await poll();

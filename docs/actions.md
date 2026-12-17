@@ -18,6 +18,7 @@ Actions need a Pro licence (the same feature as [Anomaly Detection](anomaly-dete
   - [Cancel a stuck slot migration](#cancel-a-stuck-slot-migration)
   - [Forget a ghost node](#forget-a-ghost-node)
   - [Apply a recommended config change](#apply-a-recommended-config-change)
+  - [Raise a limit a detector names](#raise-a-limit-a-detector-names)
 - [Not handled](#not-handled)
 - [Safety rules](#safety-rules)
 - [Requirements](#requirements)
@@ -126,13 +127,29 @@ The nodes of a cluster each keep their own configuration, and they drift apart: 
   - a node that does not answer after the command was sent: BetterDB records it as **maybe sent**, never as done or failed, and stops.
 - **Also run CONFIG REWRITE.** The box is unticked by default. This writes the node's whole running configuration to its config file, not only this change. It fails when the node has no config file or the file is read-only. Where an operator or a Helm chart owns the configuration, change it there instead; a restart will otherwise undo this. A failed `CONFIG REWRITE` is a warning, not a failure.
 - **Verifies:** every node that differed reads back the new value.
-- **Revert:** within 24 hours of the end, the **Revert** button sets each node that was changed back to the value it had before. A node that may have been changed (the command was sent and got no answer, or the new value could not be read back) is included, and the confirmation lists it: the revert reads it first and sets it back only if it holds the new value. A drift fix that was reverted is not proposed again for 7 days on the same nodes, like a rejected one.
+- **Revert:** within 24 hours of the end, the **Revert** button sets each node that was changed back to the value it had before. A node that may have been changed (the command was sent and got no answer, or the new value could not be read back) is included, and the confirmation lists it: the revert reads it first and sets it back only if it holds the new value. BetterDB records whether each node's config file was written, so a revert that does not write the file says which nodes go back to the undone value on restart: those whose file the change was written to. A revert that writes the file also rewrites a node it skipped whose file the change was written to. A drift fix that was reverted is not proposed again for 7 days on the same nodes, like a rejected one.
 - **Stop proposing this.** Rejecting a proposal offers **Stop proposing this for `<parameter>` on this cluster**. The choice is lasting, per parameter and per cluster, and also stops an open proposal for it. After a revert, the History row offers the same with **Stop proposing this**. The Settings tab lists the parameters under **Not proposed on this cluster**, where **Remove** lets BetterDB propose them again at once, unless a rejection or revert from the last 7 days still holds one back. A parameter that was reverted, or rejected without this choice, waits 7 days after that revert or rejection ended. If the proposal closed just before the reject (it expired, or someone else rejected it), the choice is still stored and the reject answers with the proposal as it is.
 - **When it comes back.** A node that restarts with its old config file drifts again. The difference is proposed again, and when a fix that still stands set that node to the same value within the last 30 days, and the node holds the value it had before that fix, the proposal says when the value was set and that it changed back.
 - **The `config_drift` event** of [Anomaly Detection](anomaly-detection.md#config_drift) is separate. It compares the nodes of one replication group over its own list of parameters and does not propose anything.
 - **No hazard fix is listed in this release.** The kind can also apply a fix for a confirmed config hazard. The first one planned was `cluster-crc-enabled yes` for the cluster-bus CRC check (valkey#4201). That config is not in any released Valkey, and the open change in Valkey now makes the check always on with no config, so there is nothing to set.
 - **Install flag:** `BETTERDB_CONFIG_ACTIONS=true`.
 - It needs a signed-in admin. An install without sign-in can see the proposals but not approve them.
+
+### Raise a limit a detector names
+
+Some detectors find a limit set too low for the load the cluster has. This kind raises such a limit to a value BetterDB works out from a fixed formula, on every node of the cluster, so the nodes stay alike and no drift fix takes it back. It never lowers a limit, and it never sets `maxmemory` (see [Not handled](#not-handled)).
+
+- **Replica output buffer limit.** When a replica's output buffer sits near `client-output-buffer-limit replica`, the primary cuts the replica off during a full sync and the sync starts again, in a loop. The [`repl_buffer_pressure`](anomaly-detection.md) event reports it.
+  - **Detects:** the event held at CRITICAL, or past the soft limit for its seconds, for 10 minutes, on a primary of a cluster of three nodes or more where every node runs the same server version and holds the same replica limit. Nodes that hold different limits are a drift to settle first.
+  - **The value:** the hard and soft limits doubled, each at most 1 GiB, the soft limit never above the hard one; the seconds stay. An unlimited replica limit (hard 0) is left alone.
+  - **Room:** each primary needs room under `maxmemory` for the raised hard limit on every replica it has. A primary with no `maxmemory` is not judged, so nothing is proposed. The proposal shows the numbers.
+  - **Sends:** `CONFIG SET client-output-buffer-limit "replica <hard> <soft> <seconds>"`, in bytes, which sets only the replica class.
+- **Sends, stops and verifies** like [Apply a recommended config change](#apply-a-recommended-config-change): node by node, primaries first, reading each node before and after, stopping at the first refusal, recording a node that does not answer as **maybe sent**, with the same **Also run CONFIG REWRITE** box. Values are compared as the server reports them, in bytes.
+- **Stops it:** the pressure is gone, a node's limit changed since the proposal, the nodes of the cluster changed, a primary no longer has the room, or a drift fix for the same parameter is open. A drift fix is likewise not proposed while a raise of its parameter is open.
+- **After it ran:** the same limit is not proposed again for 24 hours, whether the raise succeeded or failed, so the buffers can settle on the next full sync.
+- **Revert:** within 24 hours, like a config change, back to the limit each node had.
+- **Stop proposing this.** Rejecting a proposal offers to stop proposing the replica output buffer limit on this cluster, listed in the Settings tab like the drift parameters.
+- **Install flag:** `BETTERDB_CONFIG_ACTIONS=true`, the same as config changes. It needs a signed-in admin.
 
 ## Not handled
 
@@ -163,13 +180,13 @@ Before each command goes out, BetterDB records that it is sending it, so an inst
 
 ## Requirements
 
-| | Cancel a stuck slot migration | Forget a ghost node | Apply a recommended config change |
-| --- | --- | --- | --- |
-| Install flag | `BETTERDB_SLOT_MIGRATION=true` | `BETTERDB_TOPOLOGY_ACTIONS=true` | `BETTERDB_CONFIG_ACTIONS=true` |
-| Storage | sqlite, turso or postgres | sqlite, turso or postgres | sqlite, turso or postgres |
-| Sign-in | Not needed (needed in cloud mode) | Needed | Needed |
-| Server | Valkey 9.0+ cluster | A Valkey or Redis cluster that does not use Raft | A cluster of three nodes or more, Valkey or Redis 7.0+, every node on the same version |
-| ACL | [`+cluster\|cancelslotmigrations`](minimum-acl.md#actions-cancel-a-stuck-slot-migration) | [`+cluster\|forget`, `+cluster\|nodes`, `+config\|get`](minimum-acl.md#actions-forget-a-ghost-node) | [`+config\|get`, `+config\|set`, `+config\|rewrite`, `+info`](minimum-acl.md#actions-apply-a-recommended-config-change) |
+| | Cancel a stuck slot migration | Forget a ghost node | Apply a recommended config change | Raise a limit a detector names |
+| --- | --- | --- | --- | --- |
+| Install flag | `BETTERDB_SLOT_MIGRATION=true` | `BETTERDB_TOPOLOGY_ACTIONS=true` | `BETTERDB_CONFIG_ACTIONS=true` | `BETTERDB_CONFIG_ACTIONS=true` |
+| Storage | sqlite, turso or postgres | sqlite, turso or postgres | sqlite, turso or postgres | sqlite, turso or postgres |
+| Sign-in | Not needed (needed in cloud mode) | Needed | Needed | Needed |
+| Server | Valkey 9.0+ cluster | A Valkey or Redis cluster that does not use Raft | A cluster of three nodes or more, Valkey or Redis 7.0+, every node on the same version | The same as a config change |
+| ACL | [`+cluster\|cancelslotmigrations`](minimum-acl.md#actions-cancel-a-stuck-slot-migration) | [`+cluster\|forget`, `+cluster\|nodes`, `+config\|get`](minimum-acl.md#actions-forget-a-ghost-node) | [`+config\|get`, `+config\|set`, `+config\|rewrite`, `+info`](minimum-acl.md#actions-apply-a-recommended-config-change) | [The same, with `+info` for memory](minimum-acl.md#actions-raise-a-limit-a-detector-names) |
 
 An approved action that has not started can be cancelled with **Cancel this action** on its card. It ends **Rejected**, and like a rejected proposal it is not proposed again for 7 days. An action that is already running cannot be cancelled.
 

@@ -134,6 +134,14 @@ The `config_set` action on the [Actions page](actions.md) reads a short list of 
 
 ACLs can't limit `CONFIG SET` to one parameter. This grant lets the BetterDB user change any setting on the server; BetterDB itself only sets the parameters listed on the [Actions page](actions.md#apply-a-recommended-config-change). Leave out `+config|rewrite` if you never tick **Also run CONFIG REWRITE**.
 
+### Actions: raise a limit a detector names
+
+The `config_tune` action reads `client-output-buffer-limit` with `CONFIG GET`, the server version and the memory of each primary with `INFO`, and sends `CONFIG SET client-output-buffer-limit "replica ..."` to every node, and `CONFIG REWRITE` when you tick **Also run CONFIG REWRITE**, only with `BETTERDB_CONFIG_ACTIONS=true`. It needs the same rules as a config change:
+
+```
++info +config|get +config|set +config|rewrite
+```
+
 ### Migration analysis
 
 The migration analysis report on the source. Add the key sampling rules too.

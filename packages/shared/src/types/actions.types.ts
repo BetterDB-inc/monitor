@@ -3,19 +3,21 @@ import type { PlacementMode } from './placement.types';
 
 export type ActionMode = PlacementMode;
 
-export type NativeActionKind = 'migration_cancel' | 'config_set' | 'node_forget';
+export type NativeActionKind = 'migration_cancel' | 'config_set' | 'node_forget' | 'config_tune';
 export type ActionKind = NativeActionKind | 'slot_move';
 
 export const NATIVE_ACTION_KINDS: readonly NativeActionKind[] = [
   'migration_cancel',
   'config_set',
   'node_forget',
+  'config_tune',
 ];
 export const ACTION_KINDS: readonly ActionKind[] = [
   'slot_move',
   'migration_cancel',
   'config_set',
   'node_forget',
+  'config_tune',
 ];
 
 export const ACTION_MODES: readonly ActionMode[] = ['observe', 'recommend', 'approve', 'auto'];
@@ -113,6 +115,9 @@ export interface ActionNodeResult {
   before: string | null;
   after: string | null;
   at: number;
+  // Config kinds: whether the node's config file was written (CONFIG REWRITE replied) after
+  // its value was set. Absent on results recorded before this was kept.
+  written?: boolean;
 }
 
 export interface ActionResult {
@@ -140,6 +145,8 @@ export interface ConfigSetPayload {
   // For a drift fix: the nodes that held the target when it was proposed.
   agreeing?: { nodeId: string; address: string }[];
   targets?: Record<string, string>;
+  // A revert: per node, whether the action it undoes wrote that node's config file.
+  undoneWritten?: Record<string, boolean>;
 }
 
 // A node id that other nodes still list as failed after a node was replaced at its address.
@@ -166,7 +173,27 @@ export interface ActionIgnoreView extends ActionIgnore {
   label: string;
 }
 
-export type ActionPayload = MigrationCancelPayload | ConfigSetPayload | NodeForgetPayload;
+// A limit a detector names, raised to a value BetterDB works out from a fixed formula and set
+// on every node of the cluster. Values are stored as the server reports them (bytes).
+export type ConfigTuneId = 'cob_replica';
+
+export interface ConfigTunePayload {
+  tuneId: ConfigTuneId;
+  parameter: string;
+  target: string;
+  persist: boolean;
+  nodes: { nodeId: string; address: string; current: string | null }[];
+  // The numbers the proposal was worked out from, shown with it.
+  evidence: Record<string, number>;
+  targets?: Record<string, string>;
+  undoneWritten?: Record<string, boolean>;
+}
+
+export type ActionPayload =
+  | MigrationCancelPayload
+  | ConfigSetPayload
+  | NodeForgetPayload
+  | ConfigTunePayload;
 
 export interface Action {
   id: string;

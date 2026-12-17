@@ -30,6 +30,7 @@ const KIND_FILTERS: Array<{ value: string; label: string }> = [
   { value: 'slot_move', label: 'Slot move' },
   { value: 'migration_cancel', label: 'Cancel a stuck slot migration' },
   { value: 'config_set', label: 'Apply a recommended config change' },
+  { value: 'config_tune', label: 'Raise a limit a detector names' },
   { value: 'node_forget', label: 'Forget a ghost node' },
   { value: 'cache_threshold_adjust', label: 'Cache threshold' },
   { value: 'cache_tool_ttl_adjust', label: 'Cache tool TTL' },

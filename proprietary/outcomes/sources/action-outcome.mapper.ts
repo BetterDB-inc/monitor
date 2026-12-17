@@ -13,6 +13,7 @@ const KINDS: Record<NativeActionKind, OutcomeActionKind> = {
   config_set: 'config_change',
   migration_cancel: 'migration_cancel',
   node_forget: 'node_forget',
+  config_tune: 'config_change',
 };
 
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`;

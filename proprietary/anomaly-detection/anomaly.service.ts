@@ -1259,6 +1259,9 @@ export class AnomalyService
   // hysteresis state, cached slave limit triplet with slow recheck, and the
   // last-seen sync_full counter for delta computation.
   private cobState = new Map<string, CobConnectionState>();
+  // Primaries whose replica buffer is held at CRITICAL, or past the soft limit for its seconds,
+  // by state key, with when that began: what config_tune raises the limit for.
+  private cobHeld = new Map<string, { nodeAddr: string | null; since: number }>();
   // Fork-based-save COW/OOM memory-risk (valkey#3609): per-connection
   // escalation hysteresis for the live-COW and projected-next-fork advisories,
   // plus the last rdb_changes_since_last_save counter (+ its timestamp) so the
@@ -1989,6 +1992,9 @@ export class AnomalyService
     this.forkMemoryState.delete(connectionId);
     this.forkMemLastChanges.delete(connectionId);
     const hadCobState = this.cobState.delete(connectionId);
+    for (const key of [...this.cobHeld.keys()]) {
+      if (connectionOfStateKey(key) === connectionId) this.cobHeld.delete(key);
+    }
     this.cobLimitCache.delete(connectionId);
     this.cobLimitRecheck.delete(connectionId);
     this.cobLastSyncFull.delete(connectionId);
@@ -6016,6 +6022,7 @@ export class AnomalyService
   ): Promise<void> {
     const key = nodeAddr ? topologyStateKey(ctx.connectionId, nodeAddr) : ctx.connectionId;
     if (info.role !== 'master') {
+      this.cobHeld.delete(key);
       const hadState = this.cobState.delete(key);
       this.cobLastSyncFull.delete(key);
       if (hadState && !nodeAddr) {
@@ -6046,6 +6053,7 @@ export class AnomalyService
     this.cobState.set(key, state);
 
     if (connectedSlaves === 0 && state.replicas.size === 0 && syncFullDelta === 0) {
+      this.cobHeld.delete(key);
       return;
     }
 
@@ -6153,6 +6161,41 @@ export class AnomalyService
       );
       acknowledgeCobFinding(state, finding);
     }
+    this.noteCobHeld(key, nodeAddr ?? null, state, limit, timestamp);
+  }
+
+  private noteCobHeld(
+    key: string,
+    nodeAddr: string | null,
+    state: CobConnectionState,
+    limit: SlaveOutputBufferLimit | null,
+    timestamp: number,
+  ): void {
+    const held = [...state.replicas.values()].some(
+      (replica) =>
+        replica.ackedLevel === 'critical' ||
+        (limit !== null &&
+          limit.softSeconds > 0 &&
+          replica.softBreachSince !== null &&
+          timestamp - replica.softBreachSince > limit.softSeconds * 1000),
+    );
+    if (!held) {
+      this.cobHeld.delete(key);
+      return;
+    }
+    const since = this.cobHeld.get(key)?.since ?? timestamp;
+    this.cobHeld.set(key, { nodeAddr, since });
+  }
+
+  /**
+   * Primaries of this connection's cluster (the seed and its members) whose replica output
+   * buffer is held at CRITICAL, or past the soft limit for its seconds, with when that began.
+   */
+  cobPressure(connectionId: string): { nodeAddr: string | null; since: number }[] {
+    const peers = new Set(this.slotMovePeersOf(connectionId));
+    return [...this.cobHeld]
+      .filter(([key]) => peers.has(connectionOfStateKey(key)))
+      .map(([, held]) => ({ ...held }));
   }
 
   private seedCobReads(ctx: ConnectionContext): CobReads {
