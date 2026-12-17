@@ -95,13 +95,19 @@ helm upgrade --install betterdb-monitor betterdb/betterdb-monitor -n betterdb \
   it (`kubectl rollout restart deployment/<fullname> -n <namespace>`);
   an inline `metrics.token` change rolls the pod automatically.
 - `metrics.serviceMonitor.scrapeTimeout` must not exceed `interval`.
+- Enable `metrics.grafanaDashboards` on **one release per Grafana**. The
+  dashboards have fixed UIDs and file names, so a second release publishing
+  to the same Grafana overwrites the first one's copies, and uninstalling
+  either release removes them. One copy serves every release: each dashboard
+  has a "Scrape job" picker. Turn the ServiceMonitor and PrometheusRule on per
+  release as usual.
 - Dashboards go to the namespace the Grafana sidecar watches. They are labelled
   `grafana_dashboard: "1"` and annotated `grafana_folder: BetterDB`; folder
   placement needs the sidecar's `folderAnnotation` set to `grafana_folder`.
 - The ServiceMonitor and PrometheusRule need the `monitoring.coreos.com` CRDs.
 - Every alert names the monitored instance in its `connection` label, except
   `BetterDBUnresolvedCriticalAnomalies` and `BetterDBPersistentAnomalies`, which
-  are fleet-wide per monitor and carry `job`/`namespace` instead. The rules
+  are fleet-wide per monitor and carry `job`/`namespace`/`instance` instead. The rules
   are [docs/alertmanager-rules.yml](../../docs/alertmanager-rules.yml); add your
   own groups with `metrics.prometheusRule.additionalGroups`.
 

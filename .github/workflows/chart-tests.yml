@@ -150,6 +150,21 @@ jobs:
             echo "::endgroup::"
           done
 
+      # Rule behaviour, not just syntax: tests/promtool/ feeds series
+      # through the shipped rules and assert which alerts fire.
+      - name: Unit-test the alert rules with promtool
+        shell: bash
+        run: |
+          for version in $PROMTOOL_VERSIONS; do
+            echo "::group::promtool test rules ${version}"
+            docker run --rm \
+              -v "$PWD/charts/betterdb-monitor:/chart:ro" \
+              -w /chart/tests/promtool \
+              --entrypoint promtool \
+              "prom/prometheus:${version}" test rules fleet-wide-rules.yaml
+            echo "::endgroup::"
+          done
+
   openeverest-chart:
     runs-on: ubuntu-latest
     timeout-minutes: 10

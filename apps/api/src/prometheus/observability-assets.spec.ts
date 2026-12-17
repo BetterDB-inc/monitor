@@ -514,10 +514,12 @@ describe('Prometheus alert rules (docs/alertmanager-rules.yml)', () => {
   });
 
   // Fleet-wide per monitor: thresholds count across connections, so these
-  // aggregate by (namespace, job) and name the monitor, not a connection.
+  // aggregate by (namespace, job, instance) and name the monitor, not a
+  // connection. instance is the scrape target, so monitor pods behind one
+  // Service (one job) are not summed together.
   const FLEET_WIDE = ['BetterDBPersistentAnomalies', 'BetterDBUnresolvedCriticalAnomalies'];
   // Attached by Prometheus at scrape time, so no metric registers them.
-  const SCRAPE_LABELS = ['job', 'namespace'];
+  const SCRAPE_LABELS = ['job', 'namespace', 'instance'];
 
   it('declares each alert once', () => {
     const names = rules.map((rule) => rule.alert);
@@ -607,7 +609,7 @@ describe('Prometheus alert rules (docs/alertmanager-rules.yml)', () => {
   it('keeps namespace, job and connection through every aggregation', () => {
     for (const rule of rules) {
       const required = FLEET_WIDE.includes(rule.alert)
-        ? ['namespace', 'job']
+        ? ['namespace', 'job', 'instance']
         : ['namespace', 'job', 'connection'];
       for (const kept of byClauses(rule.expr)) {
         expect(kept).toEqual(expect.arrayContaining(required));

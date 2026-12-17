@@ -146,7 +146,10 @@ The `release` label has to match your Prometheus's `serviceMonitorSelector` and
 `ruleSelector`. Every alert names the monitored instance in its `connection`
 label, so one monitor watching many instances raises one alert per instance
 (except `BetterDBUnresolvedCriticalAnomalies` and `BetterDBPersistentAnomalies`,
-which are fleet-wide per monitor and carry `job`/`namespace` instead).
+which are fleet-wide per monitor and carry `job`/`namespace`/`instance` instead).
+Enable `grafanaDashboards` on one release per Grafana: the dashboards have fixed
+UIDs, so a second release publishing to the same Grafana overwrites the first
+one's, and each dashboard's "Scrape job" picker already covers every release.
 See the [chart README](https://github.com/BetterDB-inc/monitor/tree/master/charts/betterdb-monitor#prometheus-operator--kube-prometheus-stack)
 for the token Secret and dashboard folder details.
 

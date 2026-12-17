@@ -160,6 +160,10 @@ metrics:
 
   # The Grafana dashboard pack (deploy/observability/dashboards) as one
   # ConfigMap per dashboard, for the Grafana dashboard sidecar.
+  # Enable this on ONE release per Grafana. The dashboards have fixed UIDs and
+  # file names, so two releases publishing to the same Grafana overwrite each
+  # other's copies, and uninstalling either removes them. One copy is enough:
+  # every dashboard has a "Scrape job" picker that covers all releases.
   grafanaDashboards:
     enabled: false
     # Namespace the sidecar watches. Empty = the release namespace.
