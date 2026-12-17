@@ -16,6 +16,7 @@ Actions need a Pro licence (the same feature as [Anomaly Detection](anomaly-dete
 - [Kinds of action](#kinds-of-action)
   - [Slot move](#slot-move)
   - [Cancel a stuck slot migration](#cancel-a-stuck-slot-migration)
+  - [Forget a ghost node](#forget-a-ghost-node)
   - [Apply a recommended config change](#apply-a-recommended-config-change)
 - [Safety rules](#safety-rules)
 - [Requirements](#requirements)
@@ -27,7 +28,7 @@ Actions need a Pro licence (the same feature as [Anomaly Detection](anomaly-dete
 The page has three tabs.
 
 - **Inbox** lists open items, oldest first. It shows four sources:
-  - generic actions (the two kinds below), which you approve or reject on this page;
+  - generic actions (the kinds below), which you approve or reject on this page;
   - slot moves proposed by placement, which you review on the Cluster page;
   - pending [cache proposals](ai-features.md), which you review on the Cache Proposals page;
   - open [scaling recommendations](scaling-recommendation), which you review on the Cluster page. BetterDB does not change the shard count, so there is nothing to approve; a snoozed recommendation is left out. A recommendation to add shards has the kind `scale_out`, one to remove a shard `scale_in`.
@@ -47,7 +48,7 @@ Each kind of action has its own mode on each connection.
 | Observe | Nothing is proposed and nothing runs. Setting a kind to Observe expires its open proposals and any approved action that has not started. Reverts are kept. |
 | Recommend | Proposals are stored and shown with their exact commands. Approving is refused. This is the default. |
 | Approve | An admin can approve a proposal, and BetterDB then runs it within seconds. |
-| Auto | Not available for the two kinds below yet. |
+| Auto | Not available for the kinds below yet. |
 
 A connection can be limited to a lower mode than the one you pick, for example when the install flag is off or the connection runs on a managed service. The Settings tab says why. An action that is already approved or running is not stopped by a mode change.
 
@@ -68,6 +69,26 @@ Slot moves keep their own policy, approvals and verification on the Cluster page
 - **Install flag:** `BETTERDB_SLOT_MIGRATION=true`.
 - An install without sign-in may approve it, as it can already run the same command from a slot rebalance. The activity log records an anonymous actor with the request IP. In cloud mode, where workspace roles are not checked yet, it needs sign-in like the other kind.
 - When the stuck jobs on a node change, the open proposal for that node is replaced by one for the new set. A proposal goes stale as soon as the detector sees one of its jobs making progress again, since the command would stop that job too.
+
+### Forget a ghost node
+
+When a cluster node is replaced, for example a Kubernetes pod that comes back with a new node id at the same address, the other nodes can keep the old id in their tables, marked `fail` or `noaddr`. That id never goes away by itself. The fix is `CLUSTER FORGET <id>` on every node that still lists it, within 60 seconds: each node forgets an id for only 60 seconds, and a node that still knows it gossips it back to the others.
+
+- **Detects:** the stale-twin case of the [`ghost_membership`](anomaly-detection.md#checks-that-run-once-per-cluster) event, a failed id at the same address as the live node that replaced it, held for 90 seconds. The other two cases of that event, two live ids on one address and a node announcing a loopback address, are never proposed: `CLUSTER FORGET` would make them worse. Cluster mode only, not under Raft.
+- **Proposes,** for each ghost id, when a fresh `CLUSTER NODES` from every node shows that:
+  - every node that lists the id marks it `fail` or `noaddr` (`fail?` alone is not enough);
+  - no node shows the id owning slots;
+  - no node is a replica of the id. Such a replica has to follow a live primary first;
+  - at least one node still lists it.
+- **Sends:** `CLUSTER FORGET <id>` to each node that lists it, in node id order, from one read of the cluster. The id's own entry is never dialled, since its address is the live node's. The action holds every node of the cluster until it ends, a little over a minute with the check below, so no other action runs on them meanwhile.
+- **Stops it:**
+  - any of the checks above, on a read right before sending. The proposal goes stale when a node it does not cover starts listing the id; the next pass proposes again;
+  - sending starts only if that read took less than 5 seconds, and stops before a node it would reach more than 45 seconds after the read, so every node is sent the command inside the 60 seconds;
+  - a node that answers `Unknown node` had already forgotten the id and is skipped. Any other error, or a node that does not answer, stops the run there. BetterDB never retries.
+- **Verifies:** it reads `CLUSTER NODES` on every node right after the last command, and again 65 seconds later, once every node's ban has run out. It is done when both reads show the id nowhere. When the id is back, the result names the nodes that list it again.
+- **Revert:** none. A node that was forgotten but is in fact alive rejoins with `CLUSTER MEET`.
+- **Install flag:** `BETTERDB_TOPOLOGY_ACTIONS=true`.
+- It needs a signed-in admin. On a connection through a read-only agent it stops at Recommend; on a managed service it stops at Observe.
 
 ### Apply a recommended config change
 
@@ -126,13 +147,13 @@ Before each command goes out, BetterDB records that it is sending it, so an inst
 
 ## Requirements
 
-| | Cancel a stuck slot migration | Apply a recommended config change |
-| --- | --- | --- |
-| Install flag | `BETTERDB_SLOT_MIGRATION=true` | `BETTERDB_CONFIG_ACTIONS=true` |
-| Storage | sqlite, turso or postgres | sqlite, turso or postgres |
-| Sign-in | Not needed (needed in cloud mode) | Needed |
-| Server | Valkey 9.0+ cluster | A cluster of three nodes or more, Valkey or Redis 7.0+, every node on the same version |
-| ACL | [`+cluster\|cancelslotmigrations`](minimum-acl.md#actions-cancel-a-stuck-slot-migration) | [`+config\|get`, `+config\|set`, `+config\|rewrite`, `+info`](minimum-acl.md#actions-apply-a-recommended-config-change) |
+| | Cancel a stuck slot migration | Forget a ghost node | Apply a recommended config change |
+| --- | --- | --- | --- |
+| Install flag | `BETTERDB_SLOT_MIGRATION=true` | `BETTERDB_TOPOLOGY_ACTIONS=true` | `BETTERDB_CONFIG_ACTIONS=true` |
+| Storage | sqlite, turso or postgres | sqlite, turso or postgres | sqlite, turso or postgres |
+| Sign-in | Not needed (needed in cloud mode) | Needed | Needed |
+| Server | Valkey 9.0+ cluster | A Valkey or Redis cluster that does not use Raft | A cluster of three nodes or more, Valkey or Redis 7.0+, every node on the same version |
+| ACL | [`+cluster\|cancelslotmigrations`](minimum-acl.md#actions-cancel-a-stuck-slot-migration) | [`+cluster\|forget`, `+cluster\|nodes`](minimum-acl.md#actions-forget-a-ghost-node) | [`+config\|get`, `+config\|set`, `+config\|rewrite`, `+info`](minimum-acl.md#actions-apply-a-recommended-config-change) |
 
 An approved action that has not started can be cancelled with **Cancel this action** on its card. It ends **Rejected**, and like a rejected proposal it is not proposed again for 7 days. An action that is already running cannot be cancelled.
 
@@ -142,7 +163,7 @@ A revert does not depend on the kind's mode: a change that already ran can be un
 
 A mode can always be lowered. Support only limits how far it can be raised, so a kind can go from Approve to Recommend while a temporary limit holds it at Observe.
 
-With `STORAGE_TYPE=memory`, or on a connection through a read-only agent, a kind stops at Recommend. On a managed service, or when the server or ACL does not allow the command, it stops at Observe. After a refused command BetterDB tries again 10 minutes later, so a fixed ACL is picked up without a restart.
+With `STORAGE_TYPE=memory`, or on a connection through a read-only agent, a kind stops at Recommend. On a managed service, on a cluster that uses Raft (for forgetting a ghost node), or when the server or ACL does not allow the command, it stops at Observe. After a refused command BetterDB tries again 10 minutes later, so a fixed ACL is picked up without a restart.
 
 ## Activity log
 

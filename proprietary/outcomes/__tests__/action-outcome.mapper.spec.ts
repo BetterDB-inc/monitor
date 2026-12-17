@@ -56,6 +56,48 @@ function action(overrides: Partial<Action> = {}): Action {
 }
 
 describe('actionOutcomeOf', () => {
+  describe('node_forget', () => {
+    const forget = (overrides: Partial<Action> = {}) =>
+      action({
+        kind: 'node_forget',
+        findingKey: 'forget:ghost000aaaa',
+        title: 'Forget ghost node ghost000 at 10.0.0.1:6379',
+        payload: {
+          ghostId: 'ghost000aaaa',
+          endpoint: '10.0.0.1:6379',
+          liveId: 'live0000bbbb',
+          nodes: [
+            { nodeId: 'n2', address: '10.0.0.2:6379' },
+            { nodeId: 'n3', address: '10.0.0.3:6379' },
+          ],
+        },
+        result: {
+          nodes: [
+            { ...node('n2', 'done'), before: null, after: null },
+            { ...node('n3', 'skipped'), before: null, after: null },
+          ],
+          verified: true,
+          warnings: [],
+        },
+        ...overrides,
+      });
+
+    it('counts a verified forget as improved: no node lists the ghost after the ban', () => {
+      expect(actionOutcomeOf(forget())).toMatchObject({
+        kind: 'node_forget',
+        verdict: 'improved',
+        detail: 'Forgot ghost000 on 1 node; no node lists it after the 60-second ban.',
+        verifiedAt: NOW - 30_000,
+      });
+    });
+
+    it('reports a failed forget as failed', () => {
+      expect(
+        actionOutcomeOf(forget({ state: 'failed', message: 'The ghost came back.' })),
+      ).toMatchObject({ verdict: 'failed', detail: 'The ghost came back.' });
+    });
+  });
+
   it('maps every field of a config change that ran, never as improved', () => {
     expect(actionOutcomeOf(action())).toEqual({
       id: 'action:act:1',

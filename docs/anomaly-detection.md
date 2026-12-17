@@ -567,7 +567,7 @@ A cluster can have several connections: the seed and the nodes registered from i
 - two primaries that claim the same slots
 - a replica stuck on a primary that is gone
 - nodes that announce no hostname while the others do
-- ghost members
+- ghost members. A failed id left at the address of the node that replaced it can be forgotten from the [Actions page](actions.md#forget-a-ghost-node)
 - a node that was forgotten and joined again
 - failover churn
 - slot state left on a replica (`replica_slot_state`)

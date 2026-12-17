@@ -116,6 +116,14 @@ The `migration_cancel` action on the [Actions page](actions.md) sends `CLUSTER C
 +cluster|cancelslotmigrations
 ```
 
+### Actions: forget a ghost node
+
+The `node_forget` action on the [Actions page](actions.md) reads `CLUSTER NODES` on every node of the cluster and sends `CLUSTER FORGET` to the nodes that still list a ghost node id, only with `BETTERDB_TOPOLOGY_ACTIONS=true`. The base rule set above already has `+cluster|nodes`:
+
+```
++cluster|nodes +cluster|forget
+```
+
 ### Actions: apply a recommended config change
 
 The `config_set` action on the [Actions page](actions.md) reads a short list of parameters with `CONFIG GET` and the server version with `INFO server` on every node of the cluster, and sends `CONFIG SET` only to the nodes that differ from the rest, and `CONFIG REWRITE` when you tick **Also run CONFIG REWRITE**, only with `BETTERDB_CONFIG_ACTIONS=true`. The base rule set above already has `+config|get` and `+info`; add them if your user was made without them:
@@ -172,6 +180,7 @@ Apart from `ACL LOG RESET` (see above) and `SENTINEL CONFIG SET` (see [Sentinel]
 | `UNLINK` | Bulk delete **Execute** |
 | `CLUSTER MIGRATESLOTS`, `CLUSTER CANCELSLOTMIGRATIONS` | **Run this plan** and **Cancel** on a suggested slot rebalance, only with `BETTERDB_SLOT_MIGRATION=true` (see [Running a plan](anomaly-detection.md#running-a-plan)) |
 | `CLUSTER CANCELSLOTMIGRATIONS` | Approving a **Cancel a stuck slot migration** action, only with `BETTERDB_SLOT_MIGRATION=true` (see [Actions](actions.md)) |
+| `CLUSTER FORGET` | Approving a **Forget a ghost node** action, only with `BETTERDB_TOPOLOGY_ACTIONS=true` (see [Actions](actions.md#forget-a-ghost-node)) |
 | `CONFIG SET`, `CONFIG REWRITE` | Approving or reverting an **Apply a recommended config change** action, only with `BETTERDB_CONFIG_ACTIONS=true` (see [Actions](actions.md)). `CONFIG REWRITE` only when you ask for the file to be written |
 | `HSET`, `LPUSH`, `LTRIM`, `DEL` on cache keys | Approving a semantic-cache or agent-cache proposal. `LTRIM` caps the tuning history; without it the history list keeps growing. |
 | `DEL` on memory keys | Approving an agent memory forget proposal |

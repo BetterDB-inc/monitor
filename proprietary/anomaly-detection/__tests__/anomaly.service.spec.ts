@@ -20143,6 +20143,60 @@ describe('AnomalyService', () => {
 
       expect((service as any).ghostMemberFirstSeen.has('conn-1')).toBe(false);
       expect((service as any).activeGhostMembers.has('conn-1')).toBe(false);
+      expect((service as any).ghostMemberFindings.has('conn-1')).toBe(false);
+    });
+
+    describe('ghostMembers accessor', () => {
+      const staleTwin = [
+        gnode('oldGhostIdd', '10.0.0.1:6379@16379', ['master', 'fail']),
+        gnode('newLiveIddd', '10.0.0.1:6379@16379', ['master']),
+        gnode('otherCCCCCC', '10.0.0.2:6379@16379', ['myself', 'master']),
+      ];
+
+      it('holds a stale twin only once it is past the grace window', async () => {
+        dbClient.getClusterNodes = jest.fn().mockResolvedValue(staleTwin);
+        const firstPoll = now;
+        await poll();
+        expect(service.ghostMembers('conn-1')).toEqual([]);
+
+        now += 31_000;
+        await poll();
+        expect(service.ghostMembers('conn-1')).toEqual([
+          {
+            finding: expect.objectContaining({
+              reason: 'stale_twin',
+              endpoint: '10.0.0.1:6379',
+              ghostIds: ['oldGhostIdd'],
+              liveId: 'newLiveIddd',
+            }),
+            since: firstPoll,
+          },
+        ]);
+      });
+
+      it('leaves out the reasons CLUSTER FORGET does not fix', async () => {
+        dbClient.getClusterNodes = jest
+          .fn()
+          .mockResolvedValue([
+            gnode('liveAAAAAAA', '10.0.0.1:6379@16379', ['master']),
+            gnode('liveBBBBBBB', '10.0.0.1:6379@16379', ['master']),
+            gnode('otherCCCCCC', '10.0.0.2:6379@16379', ['myself', 'master']),
+          ]);
+        await pollPastGate();
+        expect(ghostEvents()).toHaveLength(1);
+        expect(service.ghostMembers('conn-1')).toEqual([]);
+      });
+
+      it('drops a stale twin once the cluster forgot it', async () => {
+        dbClient.getClusterNodes = jest.fn().mockResolvedValue(staleTwin);
+        await pollPastGate();
+        expect(service.ghostMembers('conn-1')).toHaveLength(1);
+
+        dbClient.getClusterNodes = jest.fn().mockResolvedValue(staleTwin.slice(1));
+        now += 31_000;
+        await poll();
+        expect(service.ghostMembers('conn-1')).toEqual([]);
+      });
     });
   });
 

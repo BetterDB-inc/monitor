@@ -104,7 +104,7 @@ Requires Node.js >= 20.0.0 and a Valkey or Redis instance to monitor. For SQLite
 - **Outcomes ledger** - every change BetterDB made (slot moves, config fixes, cache proposals, bulk deletes, shard-count changes) and whether it helped, measured afterwards. See [docs/outcomes.md](docs/outcomes.md).
 - **Live migration** - move between Redis and Valkey, self-hosted or managed (ElastiCache node-based or Serverless, MemoryDB, Redis Cloud, Upstash), standalone or cluster (a cluster source needs a cluster target). Three-phase analysis, execution, and validation workflow, with PSYNC-based continuous replication for near-zero-downtime cutovers when the source permits replication commands. Other RESP-compatible engines such as KeyDB and Dragonfly work in the modes listed in the [engine table](docs/migration.md#other-engines); they are not part of the test suite. See [docs/migration.md](docs/migration.md).
 
-Changes to your database are off until you turn them on: slot moves need `BETTERDB_SLOT_MIGRATION=true`, config fixes need `BETTERDB_CONFIG_ACTIONS=true`, and Auto also needs `BETTERDB_PLACEMENT_AUTO=true`. Managed services keep their own resharding, so there BetterDB only recommends.
+Changes to your database are off until you turn them on: slot moves need `BETTERDB_SLOT_MIGRATION=true`, config fixes need `BETTERDB_CONFIG_ACTIONS=true`, forgetting ghost nodes needs `BETTERDB_TOPOLOGY_ACTIONS=true`, and Auto also needs `BETTERDB_PLACEMENT_AUTO=true`. Managed services keep their own resharding, so there BetterDB only recommends.
 
 ### See everything, keep everything
 

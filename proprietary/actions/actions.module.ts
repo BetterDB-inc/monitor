@@ -14,6 +14,7 @@ import { ActionRunnerService } from './action-runner.service';
 import { ActionProposerService } from './action-proposer.service';
 import { MigrationCancelKind } from './kinds/migration-cancel.kind';
 import { ConfigSetKind } from './kinds/config-set.kind';
+import { NodeForgetKind } from './kinds/node-forget.kind';
 
 @Module({
   imports: [StorageModule, ActivityModule, HealthModule, AnomalyModule],
@@ -30,6 +31,7 @@ import { ConfigSetKind } from './kinds/config-set.kind';
       ): ActionKindHandler[] => [
         new MigrationCancelKind({ cluster: anomaly, storage, support }),
         new ConfigSetKind({ cluster: anomaly, hazards, support, storage }),
+        new NodeForgetKind({ cluster: anomaly, support }),
       ],
       inject: [AnomalyService, 'STORAGE_CLIENT', ActionSupportReader, ConfigHazardService],
     },
