@@ -242,11 +242,13 @@ export async function runConfigRollout(
   const verified =
     results.length === planned.length &&
     results.every((each) => each.status === 'done' || each.status === 'skipped');
-  // A revert copies `persist` from the action it undoes. When that action was not written to
-  // the config file, the file still holds the value the revert sets back, so a restart keeps
-  // it and there is nothing to warn about.
-  const fileHoldsTarget = plan.mode === 'revert' && !plan.persist;
-  if (verified && done.length > 0 && !fileHoldsTarget) {
+  // What a revert's config file holds is not known: a later CONFIG REWRITE, by another action
+  // or by hand, may have written the value the revert undoes. So a revert does not claim the
+  // value is lost on restart, nor that it survives; it says what a restart depends on.
+  const revert = plan.mode === 'revert';
+  const listOf = (nodes: readonly { address: string }[]) =>
+    nodes.map((each) => each.address).join(', ');
+  if (verified && done.length > 0) {
     if (plan.persist) {
       for (const node of done) {
         const rewrite = await deps.cluster.callNode(connectionId, node, ['CONFIG', 'REWRITE']);
@@ -258,7 +260,9 @@ export async function runConfigRollout(
       }
     } else {
       warnings.push(
-        'Not written to the config file. The change will be lost on restart unless you also set it in your configuration.',
+        revert
+          ? 'Not written to the config file. A restart keeps this value only if the config file holds it; run CONFIG REWRITE or set it in your configuration to be sure.'
+          : 'Not written to the config file. The change will be lost on restart unless you also set it in your configuration.',
       );
     }
   }
@@ -266,26 +270,21 @@ export async function runConfigRollout(
   const unsure = results.filter((each) => each.status !== 'done' && actionNodeMayHaveChanged(each));
   if (unsure.length > 0) {
     warnings.push(
-      `${unsure
-        .map((each) => each.address)
-        .join(
-          ', ',
-        )} may have been changed too: the command was sent and the new value could not be read back. ${
-        plan.mode === 'revert'
-          ? 'A revert cannot itself be reverted, so check the value on that node.'
+      `${listOf(unsure)} may have been changed too: the command was sent and the new value could not be read back. ${
+        revert
+          ? `Revert the original action again to retry ${unsure.length === 1 ? 'that node' : 'those nodes'}, or check ${unsure.length === 1 ? 'its value' : 'their values'}.`
           : 'Revert sets it back if it was.'
       }`,
     );
   }
-  if (!verified && changed.length > 0 && !fileHoldsTarget) {
+  if (!verified && changed.length > 0) {
     // A per-node run goes on past a node it leaves alone, so it may not have stopped.
     const stopped = results.length < planned.length;
+    const restart = changed.length === 1 ? 'that node restarts' : 'those nodes restart';
     warnings.push(
-      `${stopped ? 'The run stopped before every node was set' : 'Not every node was set'}, so nothing was written to the config file. The change on ${changed
-        .map((each) => each.address)
-        .join(
-          ', ',
-        )} will be lost when ${changed.length === 1 ? 'that node restarts' : 'those nodes restart'}.`,
+      revert
+        ? `${stopped ? 'The run stopped before every node was set back' : 'Not every node was set back'}, so nothing was written to the config file. ${listOf(changed)} ${changed.length === 1 ? 'keeps' : 'keep'} the value set back only if the config file holds it when ${restart}.`
+        : `${stopped ? 'The run stopped before every node was set' : 'Not every node was set'}, so nothing was written to the config file. The change on ${listOf(changed)} will be lost when ${restart}.`,
     );
   }
   return { nodes: results, verified, warnings };

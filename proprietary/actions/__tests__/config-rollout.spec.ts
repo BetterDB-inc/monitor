@@ -547,28 +547,32 @@ describe('runConfigRollout', () => {
 
 describe('runConfigRollout on a revert', () => {
   const reverting = { mode: 'revert' as const, nodes: [entry('n1', 'yes'), entry('n2', 'yes')] };
+  const unknownFile =
+    'Not written to the config file. A restart keeps this value only if the config file holds it; run CONFIG REWRITE or set it in your configuration to be sure.';
 
-  it('gives no config file warning when the undone change was not written to it', async () => {
+  it('does not claim the value survives a restart when it was not written', async () => {
     const { run } = setup({
       values: { n1: 'yes', n2: 'yes' },
       plan: { ...reverting, targetOf: () => 'no' },
     });
     const result = await run();
     expect(result.verified).toBe(true);
-    expect(result.warnings).toEqual([]);
+    expect(result.warnings).toEqual([unknownFile]);
   });
 
-  it('does not say a partly done revert will be lost on restart', async () => {
+  it('says what a partly done revert depends on, not that it will be lost', async () => {
     const { run } = setup({
       values: { n1: 'yes', n2: 'maybe' },
       plan: { ...reverting, targetOf: () => 'no' },
     });
     const result = await run();
     expect(result.verified).toBe(false);
-    expect(result.warnings).toEqual([]);
+    expect(result.warnings).toEqual([
+      'Not every node was set back, so nothing was written to the config file. 10.0.0.1:6379 keeps the value set back only if the config file holds it when that node restarts.',
+    ]);
   });
 
-  it('still writes the config file when the undone change was written to it', async () => {
+  it('writes the config file when the undone change was written to it', async () => {
     const { run, sent } = setup({
       values: { n1: 'yes', n2: 'yes' },
       plan: { ...reverting, targetOf: () => 'no', persist: true },
@@ -580,18 +584,34 @@ describe('runConfigRollout on a revert', () => {
     ]);
   });
 
-  it('does not offer a revert of a revert for a node it may have changed', async () => {
-    const { run } = setup({
+  it('warns on a persisted revert that stopped partway', async () => {
+    const { run, sent } = setup({
       values: { n1: 'yes', n2: 'yes' },
       script: (args, id) =>
-        id === 'n1' && args[1] === 'SET'
-          ? { status: 'maybe_sent', message: 'no answer' }
+        id === 'n2' && args[1] === 'SET'
+          ? { status: 'reply_error', message: 'ERR refused' }
           : undefined,
+      plan: { ...reverting, targetOf: () => 'no', persist: true },
+    });
+    const result = await run();
+    expect(result.verified).toBe(false);
+    expect(sent.some(([, command]) => command === 'CONFIG REWRITE')).toBe(false);
+    expect(result.warnings).toEqual([
+      'Not every node was set back, so nothing was written to the config file. 10.0.0.1:6379 keeps the value set back only if the config file holds it when that node restarts.',
+    ]);
+  });
+
+  it('points to reverting the original again for nodes it may have changed', async () => {
+    const { run } = setup({
+      values: { n1: 'yes', n2: 'yes' },
+      script: (args) =>
+        args[1] === 'SET' ? { status: 'maybe_sent', message: 'no answer' } : undefined,
       plan: { ...reverting, targetOf: () => 'no' },
     });
-    expect((await run()).warnings).toEqual([
-      '10.0.0.1:6379 may have been changed too: the command was sent and the new value could not be read back. A revert cannot itself be reverted, so check the value on that node.',
-    ]);
+    const warnings = (await run()).warnings;
+    expect(warnings[0]).toBe(
+      '10.0.0.1:6379 may have been changed too: the command was sent and the new value could not be read back. Revert the original action again to retry that node, or check its value.',
+    );
   });
 });
 
