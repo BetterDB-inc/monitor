@@ -118,7 +118,7 @@ The `migration_cancel` action on the [Actions page](actions.md) sends `CLUSTER C
 
 ### Actions: forget a ghost node
 
-The `node_forget` action on the [Actions page](actions.md) reads `CLUSTER NODES` on every node of the cluster reads `cluster-blacklist-ttl` with `CONFIG GET` on the nodes it sends to, and sends `CLUSTER FORGET` to the nodes that still list a ghost node id, only with `BETTERDB_TOPOLOGY_ACTIONS=true`. The base rule set above already has `+cluster|nodes` and `+config|get`:
+The `node_forget` action on the [Actions page](actions.md) reads `CLUSTER NODES` on every node of the cluster, reads `cluster-blacklist-ttl` with `CONFIG GET` on the nodes it sends to, and sends `CLUSTER FORGET` to the nodes that still list a ghost node id, only with `BETTERDB_TOPOLOGY_ACTIONS=true`. The base rule set above already has `+cluster|nodes` and `+config|get`:
 
 ```
 +cluster|nodes +config|get +cluster|forget

@@ -29,9 +29,9 @@ export const NODE_FORGET_HOLD_MS = 90_000;
 // it gossips the id back to the ones that were: the sends go out within 3/4 of the ban.
 export const NODE_FORGET_BAN_MS = 60_000;
 export const NODE_FORGET_SEND_SHARE = 0.75;
-// The sends start from one read of the cluster, so they must start soon after it. Each node
-// read can take up to two connection timeouts.
-export const NODE_FORGET_START_MS = 10_000;
+// The sends start from one read of the cluster, so they must start soon after it. The read
+// and the ban reads each take up to two connection timeouts per node.
+export const NODE_FORGET_START_MS = 15_000;
 
 export interface NodeForgetClusterPort {
   ghostMembers(connectionId: string): { finding: GhostMember; since: number }[];
@@ -67,6 +67,8 @@ const shortId = (id: string) => id.slice(0, 8);
 
 const byId = (a: SlotMoveNode, b: SlotMoveNode) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 
+const endpointOf = (address: string) => address.split('@')[0].toLowerCase();
+
 export function judgeGhost(ghostId: string, read: ClusterViews): GhostJudgement {
   const short = shortId(ghostId);
   for (const node of read.live) {
@@ -94,6 +96,23 @@ export function judgeGhost(ghostId: string, read: ClusterViews): GhostJudgement 
       };
     }
   }
+  // A member any node marks failed may be down and still know the id.
+  const members = new Set(read.live.map((node) => node.id));
+  for (const node of read.live) {
+    const failed = (read.views.get(node.id) ?? []).find(
+      (line) => members.has(line.id) && line.flags.includes('fail'),
+    );
+    if (failed) {
+      return {
+        ok: false,
+        blocker: {
+          kind: 'unknown',
+          nodeId: failed.id,
+          detail: `${node.address} marks ${endpointOf(failed.address)} as failed, so BetterDB cannot check whether it still lists ${short}.`,
+        },
+      };
+    }
+  }
   // Every member must be checked: one only other nodes list may still know the id.
   if (read.unlisted.length > 0) {
     return {
@@ -117,8 +136,34 @@ export function judgeGhost(ghostId: string, read: ClusterViews): GhostJudgement 
         },
       };
     }
+    // FORGET would drop a slot migration that still points at the id.
+    const migrating = lines.find(
+      (each) =>
+        each.migratingSlots?.some((slot) => slot.targetNodeId === ghostId) ||
+        each.importingSlots?.some((slot) => slot.sourceNodeId === ghostId),
+    );
+    if (migrating) {
+      return {
+        ok: false,
+        blocker: {
+          kind: 'stale',
+          detail: `${endpointOf(migrating.address)} has a slot migration open with ${short}. Close it first.`,
+        },
+      };
+    }
     const line = lines.find((each) => each.id === ghostId);
     if (!line) continue;
+    // A stale twin: a live member now answers at the id's address. Without one, the node may
+    // only be down, waiting to come back.
+    if (!read.live.some((each) => endpointOf(each.address) === endpointOf(line.address))) {
+      return {
+        ok: false,
+        blocker: {
+          kind: 'stale',
+          detail: `No live node is at ${short}'s address ${endpointOf(line.address)}, so it may only be down.`,
+        },
+      };
+    }
     if (line.slots.length > 0) {
       return {
         ok: false,
@@ -215,7 +260,12 @@ export class NodeForgetKind implements ActionKindHandler {
     ghostIds: readonly string[],
   ): Promise<ClusterViews> {
     const nodes = await this.deps.cluster.readClusterMembers(connectionId);
-    const live = nodes.filter((node) => !ghostIds.includes(node.id)).sort(byId);
+    // A ghost id is left out only while the seed marks it failed. One the seed sees as up is a
+    // member: it is read like any other, and since its address is a live node's, its reply
+    // answers as that node and holds the action.
+    const live = nodes
+      .filter((node) => !(ghostIds.includes(node.id) && node.state === 'failed'))
+      .sort(byId);
     // A member marked failed is not dialled; judgeGhost holds the action on it.
     const replies = await Promise.all(
       live.map((node) =>
@@ -230,6 +280,16 @@ export class NodeForgetKind implements ActionKindHandler {
       const reply = replies[index];
       if (reply.status !== 'replied' || typeof reply.reply !== 'string') {
         views.set(node.id, null);
+        if (reply.status !== 'replied') {
+          unreadable.set(
+            node.id,
+            `Could not read CLUSTER NODES on ${node.address} (${reply.message}).`,
+          );
+          if (reply.status === 'reply_error') {
+            this.refused.note(connectionId, 'CLUSTER NODES', reply.message);
+            this.supportCache.clear(connectionId);
+          }
+        }
         return;
       }
       const lines = MetricsParser.parseClusterNodes(reply.reply);
@@ -447,7 +507,13 @@ export class NodeForgetKind implements ActionKindHandler {
     ];
     if (blockers.length > 0) return nothingSent(`${blockers[0].detail} Nothing was sent.`);
     const { listers } = judgement;
-    const banMs = await this.banOf(action.connectionId, listers);
+    const ban = await this.banOf(action.connectionId, listers);
+    if ('unreadable' in ban) {
+      return nothingSent(
+        `Could not read cluster-blacklist-ttl on ${ban.unreadable.address}, so BetterDB cannot tell how long its ban lasts; nothing was sent.`,
+      );
+    }
+    const banMs = ban.ms;
     if (this.now() - start > NODE_FORGET_START_MS) {
       return nothingSent('Reading the cluster took too long to send from it; nothing was sent.');
     }
@@ -512,19 +578,31 @@ export class NodeForgetKind implements ActionKindHandler {
     return { nodes: results, verified: true, warnings: [] };
   }
 
-  // The shortest ban among the nodes: cluster-blacklist-ttl where the server has it.
-  private async banOf(connectionId: string, nodes: readonly SlotMoveNode[]): Promise<number> {
+  // The shortest ban among the nodes: cluster-blacklist-ttl where the server has it, and the
+  // fixed 60 s on a server without it. A node whose setting cannot be read gives null: its ban
+  // may be shorter than any guess.
+  private async banOf(
+    connectionId: string,
+    nodes: readonly SlotMoveNode[],
+  ): Promise<{ ms: number } | { unreadable: SlotMoveNode }> {
     const replies = await Promise.all(
       nodes.map((node) =>
         this.deps.cluster.callNode(connectionId, node, ['CONFIG', 'GET', 'cluster-blacklist-ttl']),
       ),
     );
-    const seconds = replies.flatMap((reply) => {
-      if (reply.status !== 'replied') return [];
-      const value = Number(configValueOf(reply.reply, 'cluster-blacklist-ttl'));
-      return Number.isFinite(value) && value > 0 ? [value] : [];
-    });
-    return seconds.length > 0 ? Math.min(...seconds) * 1000 : NODE_FORGET_BAN_MS;
+    let ms = Number.POSITIVE_INFINITY;
+    for (const [index, reply] of replies.entries()) {
+      if (reply.status !== 'replied') return { unreadable: nodes[index] };
+      const raw = configValueOf(reply.reply, 'cluster-blacklist-ttl');
+      if (raw === null) {
+        ms = Math.min(ms, NODE_FORGET_BAN_MS);
+        continue;
+      }
+      const seconds = Number(raw);
+      if (!Number.isFinite(seconds) || seconds <= 0) return { unreadable: nodes[index] };
+      ms = Math.min(ms, seconds * 1000);
+    }
+    return { ms: Number.isFinite(ms) ? ms : NODE_FORGET_BAN_MS };
   }
 
   // The nodes that list the id right after the sends. Null when a read failed.

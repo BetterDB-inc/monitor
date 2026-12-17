@@ -42,6 +42,12 @@ export function judgeTopologySupport(
         detail:
           'This cluster keeps its membership with Raft, so BetterDB does not change it by hand.',
       });
+    } else if (facts.raft === null) {
+      // Right after a start nothing has read CLUSTER INFO yet; wait rather than assume gossip.
+      issues.push({
+        reason: 'raft',
+        detail: 'BetterDB has not read yet whether this cluster keeps its membership with Raft.',
+      });
     }
     if (facts.refused) issues.push(facts.refused);
   }

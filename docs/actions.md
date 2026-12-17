@@ -79,13 +79,15 @@ When a cluster node is replaced, for example a Kubernetes pod that comes back wi
   - every node that lists the id marks it `fail`. `fail?` or `noaddr` alone is not enough: a live node whose old address another node took is marked `noaddr` too, for a while;
   - no node shows the id owning slots;
   - no node is a replica of the id. Such a replica has to follow a live primary first;
-  - no other node of the cluster is marked `fail`, and no node lists a member the cluster's node list does not have yet. A node BetterDB cannot read may still know the id and gossip it back, so it waits;
+  - no node marks another member `fail`, and no node lists a member the cluster's node list does not have yet. A node BetterDB cannot read may still know the id and gossip it back, so it waits;
   - each node answers as itself: a reply from an address that answers with another node id does not count;
+  - a live node answers at the id's address. Without one, the id's node may only be down;
+  - no node has a slot migration open with the id;
   - at least one node still lists it.
 - **Sends:** `CLUSTER FORGET <id>` to every node that lists it, all at once, after recording each one. No ghost id's own entry is ever dialled, since its address is a live node's. The action holds every node of the cluster for its few seconds.
 - **Stops it:**
-  - any of the checks above, on a read right before sending. The proposal goes stale when a node it does not cover starts listing the id, or a node joins or leaves the cluster; the next pass proposes again for the nodes as they are. While the `ghost_membership` check does not report the id, for example right after BetterDB restarts, the action waits instead;
-  - sending starts only if that read took less than 10 seconds and the commands can go out within three quarters of the shortest ban among the nodes; otherwise nothing is sent;
+  - any of the checks above, on a read right before sending. The proposal goes stale when a node it does not cover starts listing the id, or a node joins or leaves the cluster; the next pass proposes again for the nodes as they are. While the `ghost_membership` check does not report the id, for example right after BetterDB restarts, a proposal or an approved action waits instead; a run that starts and finds it not reported sends nothing and fails;
+  - sending starts only if that read, and the read of `cluster-blacklist-ttl` on every node it sends to, took less than 15 seconds, and the commands can go out within three quarters of the shortest ban among those nodes; otherwise nothing is sent. A node whose `cluster-blacklist-ttl` cannot be read holds the run, since its ban may be shorter;
   - a node that answers `Unknown node` had already forgotten the id and is skipped. Any other error, or a node that does not answer, is recorded for that node, and the run is not verified. BetterDB never retries.
 - **Verifies:** after the commands, it reads `CLUSTER NODES` on every node, and it is done when no node lists the id. A node that still knew the id can gossip it back once the bans run out; the `ghost_membership` check then reports it again, and a new proposal follows.
 - **Revert:** none. A node that was forgotten but is in fact alive rejoins with `CLUSTER MEET`.

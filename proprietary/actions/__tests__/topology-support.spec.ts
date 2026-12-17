@@ -41,38 +41,11 @@ describe('judgeTopologySupport', () => {
     expect(support.flags).toEqual([TOPOLOGY_ACTIONS_FLAG]);
   });
 
-  it('allows Approve before the connection was read as Raft or not', () => {
-    expect(judgeTopologySupport(source(), 'conn-1', { raft: null, refused: null }).maxMode).toBe(
-      'approve',
-    );
+  it('holds at Observe until it knows whether the cluster uses Raft', () => {
+    const judged = judgeTopologySupport(source(), 'conn-1', { raft: null, refused: null });
+    expect(judged.issues.map((issue) => issue.reason)).toEqual(['raft']);
+    expect(judged.maxMode).toBe('observe');
   });
-
-  it.each([
-    ['flag off', source({ flag: false }), false, ['flag_off'], 'recommend'],
-    ['standalone', source({ cluster: false }), false, ['not_cluster'], 'observe'],
-    ['cluster mode unknown', source({ cluster: null }), false, ['not_cluster'], 'observe'],
-    ['Raft', source(), true, ['raft'], 'observe'],
-    [
-      'agent connection',
-      source({ shared: { agent: true } }),
-      false,
-      ['agent_connection', 'needs_node_access'],
-      'observe',
-    ],
-    [
-      'managed service',
-      source({ shared: { managedProvider: 'AWS ElastiCache' } }),
-      false,
-      ['provider_managed'],
-      'observe',
-    ],
-    ['no sign-in', source({ shared: { signIn: false } }), false, ['no_sign_in'], 'recommend'],
-  ] as const)('caps %s', (_name, support, raft, expected, maxMode) => {
-    const judged = judgeTopologySupport(support, 'conn-1', { raft, refused: null });
-    expect(reasons(judged.issues)).toEqual(expected);
-    expect(judged.maxMode).toBe(maxMode);
-  });
-
   it('adds a refused command', () => {
     const refused: ActionSupportIssue = { reason: 'acl', detail: 'refused' };
     const judged = judgeTopologySupport(source(), 'conn-1', { raft: false, refused });

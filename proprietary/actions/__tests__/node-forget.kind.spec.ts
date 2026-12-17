@@ -5,7 +5,9 @@ import type { SlotMoveNode } from '../../placement/placement-runner';
 import type { ActionSupportSource } from '../kinds/migration-cancel.kind';
 import type { PlacementPrimaryRead } from '../../placement/placement-support';
 import type { SharedSupportFacts } from '../action-support';
+import { MetricsParser } from '@app/database/parsers/metrics.parser';
 import {
+  judgeGhost,
   NODE_FORGET_HOLD_MS,
   NodeForgetKind,
   type NodeForgetClusterPort,
@@ -326,28 +328,69 @@ describe('NodeForgetKind', () => {
       ]);
     });
 
-    it('never dials a second ghost at the same address, even one only suspected', async () => {
+    it('never dials a second ghost at the same address while the seed marks it failed', async () => {
       const other = 'ghost1111111111111111111111111111111111bb';
       const withTwo = (self: string) =>
         `${view(self)}\n${line({ id: other, address: ENDPOINT, flags: 'master,fail' })}`;
       const { kind, sent } = setup({
         findings: [finding({ ghostIds: [GHOST, other] })],
-        nodes: [...NODES, node(other, 'master', ENDPOINT, 'suspect')],
+        nodes: [...NODES, node(other, 'master', ENDPOINT, 'failed')],
         views: { [LIVE]: withTwo(LIVE), n2: withTwo('n2'), n3: withTwo('n3') },
       });
-      const [draft] = await kind.discover('conn-1');
-      const action = migrationCancelAction({
-        connectionId: 'conn-1',
-        kind: 'node_forget',
-        findingKey: draft.findingKey,
-        nodeIds: draft.nodeIds,
-        commands: draft.commands,
-        payload: draft.payload,
-      });
-      expect(await kind.validate(action)).toEqual([]);
+      expect(await kind.discover('conn-1')).toHaveLength(2);
       expect(sent.map(([id]) => id)).not.toContain(other);
     });
 
+    it('holds while a ghost id is up in the seed view: it is read and answers as another node', async () => {
+      const other = 'ghost1111111111111111111111111111111111bb';
+      const { kind } = setup({
+        findings: [finding({ ghostIds: [GHOST, other] })],
+        nodes: [...NODES, node(other, 'master', ENDPOINT, 'suspect')],
+        views: { [other]: view(LIVE) },
+      });
+      expect(await kind.discover('conn-1')).toEqual([]);
+    });
+
+    it('proposes nothing when no live node is at the ghost address', async () => {
+      const elsewhere = (self: string) => view(self, { address: '10.0.0.99:6379' });
+      const { kind } = setup({
+        views: { [LIVE]: elsewhere(LIVE), n2: elsewhere('n2'), n3: elsewhere('n3') },
+      });
+      expect(await kind.discover('conn-1')).toEqual([]);
+    });
+
+    it('proposes nothing while a slot migration points at the ghost', () => {
+      const lines = MetricsParser.parseClusterNodes(view('n2'));
+      lines.find((each) => each.id === 'n2')!.migratingSlots = [
+        { slot: 5461, targetNodeId: GHOST },
+      ];
+      const views = new Map([
+        [LIVE, MetricsParser.parseClusterNodes(view(LIVE))],
+        ['n2', lines],
+        ['n3', MetricsParser.parseClusterNodes(view('n3'))],
+      ]);
+      const judged = judgeGhost(GHOST, {
+        live: NODES.filter((each) => each.id !== GHOST),
+        views,
+        unreadable: new Map(),
+        unlisted: [],
+      });
+      expect(judged).toEqual({
+        ok: false,
+        blocker: {
+          kind: 'stale',
+          detail: '10.0.0.2:6379 has a slot migration open with ghost000. Close it first.',
+        },
+      });
+    });
+    it('proposes nothing while any node marks another member failed', async () => {
+      const { kind } = setup({
+        views: {
+          n3: view('n3').replace('10.0.0.2:6379@16379 master ', '10.0.0.2:6379@16379 master,fail '),
+        },
+      });
+      expect(await kind.discover('conn-1')).toEqual([]);
+    });
     it('proposes nothing when the cluster cannot be read', async () => {
       const { kind, cluster } = setup();
       cluster.readClusterMembers.mockRejectedValue(new Error('no direct access'));
@@ -457,7 +500,11 @@ describe('NodeForgetKind', () => {
       const action = await proposed(kind);
       views.n2 = null;
       expect(await kind.validate(action)).toEqual([
-        { kind: 'unknown', nodeId: 'n2', detail: 'Could not read CLUSTER NODES on 10.0.0.2:6379.' },
+        {
+          kind: 'unknown',
+          nodeId: 'n2',
+          detail: 'Could not read CLUSTER NODES on 10.0.0.2:6379 (unreachable).',
+        },
       ]);
     });
 
@@ -564,6 +611,35 @@ describe('NodeForgetKind', () => {
       expect(forgets(sent)).toEqual([]);
     });
 
+    it('sends nothing when a node will not say how long its ban lasts', async () => {
+      const { kind, sent, context } = setup({
+        script: (args, id) =>
+          args[1] === 'GET' && args[2] === 'cluster-blacklist-ttl' && id === 'n3'
+            ? { status: 'reply_error', message: 'NOPERM' }
+            : undefined,
+      });
+      const action = await proposed(kind);
+      const result = await kind.execute(action, context);
+      expect(result.nodes[0].message).toBe(
+        'Could not read cluster-blacklist-ttl on 10.0.0.3:6379, so BetterDB cannot tell how long its ban lasts; nothing was sent.',
+      );
+      expect(forgets(sent)).toEqual([]);
+    });
+
+    it('remembers a refused CLUSTER NODES as an ACL issue', async () => {
+      const { kind } = setup({
+        script: (args, id) =>
+          id === 'n2' && args[1] === 'NODES'
+            ? {
+                status: 'reply_error',
+                message: "NOPERM this user has no permissions to run the 'cluster|nodes' command",
+              }
+            : undefined,
+      });
+      expect(await kind.discover('conn-1')).toEqual([]);
+      expect((await kind.support('conn-1')).issues.map((issue) => issue.reason)).toEqual(['acl']);
+    });
+
     it('fits the sends inside a shorter cluster-blacklist-ttl', async () => {
       const { kind, sent, context, advance } = setup({
         script: (args, id) =>
@@ -632,7 +708,7 @@ describe('NodeForgetKind', () => {
       const { kind, sent, context, cluster, advance } = setup();
       const action = await proposed(kind);
       cluster.readClusterMembers.mockImplementationOnce(async () => {
-        advance(11_000);
+        advance(16_000);
         return NODES;
       });
       const result = await kind.execute(action, context);

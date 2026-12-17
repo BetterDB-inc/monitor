@@ -24,7 +24,7 @@ function succeededDetail(action: Action): string {
     const ghost = (action.payload as NodeForgetPayload).ghostId.slice(0, 8);
     // A run finished after a restart was found in place, without its own check after sending.
     if (action.result?.verified !== true) {
-      return `No node lists ${ghost} any more; the run was finished after an interruption, without its own check.`;
+      return `The run was finished after an interruption: the nodes read then no longer listed ${ghost}, but the run's own check of every node did not run.`;
     }
     if (sent === 0) return `Every node had already forgotten ${ghost}; nothing was changed.`;
     return `Forgot ${ghost} on ${plural(sent, 'node')}; no node listed it right after.`;
