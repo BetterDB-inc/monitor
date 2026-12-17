@@ -22,6 +22,25 @@ import { idsKey, RefusedCommands, SupportCache } from './kind-support';
 import { judgeTopologySupport } from './topology-support';
 
 export const SLOT_STATE_RESET_COMMAND = 'CLUSTER SETSLOT';
+// How long the primary waits for its replicas to take each SETSLOT, under the 2 s a command to
+// a node is given, so a slow replica answers NOREPLICAS rather than leaving the reply unknown.
+export const SLOT_STATE_RESET_TIMEOUT_MS = 1_000;
+
+const setSlotArgs = (slot: number) => [
+  'CLUSTER',
+  'SETSLOT',
+  String(slot),
+  'STABLE',
+  'TIMEOUT',
+  String(SLOT_STATE_RESET_TIMEOUT_MS),
+];
+
+// A field of an INFO section reply, or null.
+const infoField = (reply: unknown, field: string): string | null => {
+  if (typeof reply !== 'string') return null;
+  const line = reply.split(/\r?\n/).find((each) => each.startsWith(`${field}:`));
+  return line ? line.slice(field.length + 1).trim() : null;
+};
 
 export interface SlotStateResetClusterPort {
   replicaSlotFlags(
@@ -129,7 +148,12 @@ export class SlotStateResetKind implements ActionKindHandler {
         refused: this.refused.issueOf(connectionId),
         servers: infos,
       });
-      if (!infos || infos.every((info) => info && setSlotReachesReplicas(info))) return judged;
+      // A primary with no slots is read without INFO; the primary of the replica is checked
+      // again before anything is proposed or sent.
+      const read = (infos ?? []).filter(
+        (info): info is Record<string, string | undefined> => !!info,
+      );
+      if (read.every((info) => setSlotReachesReplicas(info))) return judged;
       const issues: ActionSupportIssue[] = [
         ...judged.issues,
         {
@@ -208,6 +232,36 @@ export class SlotStateResetKind implements ActionKindHandler {
       }
     }
     const flagged = flaggedSlotsOf(self);
+    // The primary passes SETSLOT on only from Valkey 8.0, and only to a replica that is in sync
+    // with it; otherwise the command would do nothing for this replica.
+    const version = await this.deps.cluster.callNode(connectionId, primary, ['INFO', 'server']);
+    const valkey = version.status === 'replied' ? infoField(version.reply, 'valkey_version') : null;
+    if (version.status !== 'replied') {
+      return blocked(
+        'unknown',
+        `Could not read the server version of ${shown(primary.address)}.`,
+        primary.id,
+      );
+    }
+    if (valkey === null || !setSlotReachesReplicas({ valkey_version: valkey })) {
+      return blocked(
+        'unknown',
+        `${shown(primary.address)} runs ${valkey ? `Valkey ${valkey}` : 'a server other than Valkey'}, which does not pass CLUSTER SETSLOT on to its replicas; that needs Valkey 8.0 or later.`,
+        primary.id,
+      );
+    }
+    const link = await this.deps.cluster.callNode(connectionId, replica, ['INFO', 'replication']);
+    const linkStatus =
+      link.status === 'replied' ? infoField(link.reply, 'master_link_status') : null;
+    if (linkStatus !== 'up') {
+      return blocked(
+        'unknown',
+        link.status === 'replied'
+          ? `${shown(replica.address)} is not in sync with its primary (master_link_status ${linkStatus ?? 'unknown'}), so the primary would not pass the command on to it.`
+          : `Could not read the replication state of ${shown(replica.address)}.`,
+        replica.id,
+      );
+    }
     // A migration of the shard may still be running: its flags on the replica may be live.
     const moving = flaggedSlotsOf(primaryView.self);
     if (moving.length > 0) {
@@ -279,7 +333,7 @@ export class SlotStateResetKind implements ActionKindHandler {
       commands: flagged.map((slot) => ({
         nodeId: primary.id,
         address: primary.address,
-        command: `${SLOT_STATE_RESET_COMMAND} ${slot} STABLE`,
+        command: setSlotArgs(slot).join(' '),
       })),
       payload,
     };
@@ -415,24 +469,54 @@ export class SlotStateResetKind implements ActionKindHandler {
     const cleared: number[] = [];
     const left = () => slotRangesText(slots.filter((slot) => !cleared.includes(slot)));
     for (const slot of slots) {
-      const call = await this.deps.cluster.callNode(action.connectionId, primary, [
-        'CLUSTER',
-        'SETSLOT',
-        String(slot),
-        'STABLE',
-      ]);
+      // A migration started on the primary since the check would be cancelled by STABLE: its
+      // own line is read again before each slot.
+      const now = await this.ownView(action.connectionId, primary);
+      const moving = 'problem' in now ? null : flaggedSlotsOf(now.self);
+      if (moving === null || moving.length > 0) {
+        const why =
+          moving === null
+            ? (now as { problem: string }).problem
+            : `${shown(primary.address)} started migrating or importing slots ${slotRangesText(moving)}.`;
+        const done =
+          cleared.length > 0 ? ` It was sent for slots ${slotRangesText(cleared)} before it.` : '';
+        await record(
+          primary,
+          cleared.length > 0 ? 'failed' : 'not_sent',
+          `${why} Stopped before slot ${slot}.${done}`,
+          cleared.length > 0 ? left() : all,
+        );
+        return { nodes: results, verified: false, warnings: [] };
+      }
+      const call = await this.deps.cluster.callNode(
+        action.connectionId,
+        primary,
+        setSlotArgs(slot),
+      );
       if (call.status === 'replied') {
         cleared.push(slot);
         // Kept after each slot, so a run cut off by a restart shows what went out.
-        if (cleared.length < slots.length) {
-          await record(
-            primary,
-            'maybe_sent',
-            `Sent for slots ${slotRangesText(cleared)}; the run had not finished.`,
-            null,
-          );
-        }
+        await record(
+          primary,
+          'maybe_sent',
+          `Sent for slots ${slotRangesText(cleared)}; the run had not finished.`,
+          null,
+        );
         continue;
+      }
+      // The primary sent it to its replicas before it waited for them: a replica that did not
+      // answer in time takes it when it catches up, so it may have taken effect.
+      const noReplicas = call.status === 'reply_error' && /^NOREPLICAS/i.test(call.message);
+      if (noReplicas) {
+        const done =
+          cleared.length > 0 ? ` It was sent for slots ${slotRangesText(cleared)} before it.` : '';
+        await record(
+          primary,
+          'maybe_sent',
+          `Slot ${slot}: a replica did not confirm it in time (${call.message}); it may still take effect.${done}`,
+          null,
+        );
+        return { nodes: results, verified: false, warnings: [] };
       }
       if (call.status === 'reply_error') {
         this.refused.note(action.connectionId, SLOT_STATE_RESET_COMMAND, call.message);

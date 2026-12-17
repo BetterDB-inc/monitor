@@ -60,6 +60,8 @@ function setup(
     jobsRead?: string[];
     nodes?: SlotMoveNode[];
     servers?: PlacementPrimaryRead[];
+    primaryVersion?: string | null;
+    replicaLink?: string;
     script?: (args: readonly string[], nodeId: string) => NodeCommandCall | undefined;
   } = {},
 ) {
@@ -94,6 +96,19 @@ function setup(
       sent.push([target.id, args.join(' ')]);
       const scripted = options.script?.(args, target.id);
       if (scripted) return scripted;
+      if (args[0] === 'INFO' && args[1] === 'server') {
+        const version = options.primaryVersion === undefined ? '9.1.0' : options.primaryVersion;
+        return {
+          status: 'replied',
+          reply: `# Server\r\nredis_version:7.2.4\r\n${version ? `valkey_version:${version}\r\n` : ''}`,
+        };
+      }
+      if (args[0] === 'INFO' && args[1] === 'replication') {
+        return {
+          status: 'replied',
+          reply: `# Replication\r\nrole:slave\r\nmaster_link_status:${options.replicaLink ?? 'up'}\r\n`,
+        };
+      }
       if (args[1] === 'NODES') {
         const reply = views[target.id];
         return reply === null
@@ -171,9 +186,9 @@ describe('SlotStateResetKind', () => {
       expect(draft.reason).toContain('so it is sent to the primary');
       expect(draft.nodeIds).toEqual([PRIMARY, REPLICA]);
       expect(draft.commands.map((each) => [each.nodeId, each.command])).toEqual([
-        [PRIMARY, 'CLUSTER SETSLOT 100 STABLE'],
-        [PRIMARY, 'CLUSTER SETSLOT 101 STABLE'],
-        [PRIMARY, 'CLUSTER SETSLOT 105 STABLE'],
+        [PRIMARY, 'CLUSTER SETSLOT 100 STABLE TIMEOUT 1000'],
+        [PRIMARY, 'CLUSTER SETSLOT 101 STABLE TIMEOUT 1000'],
+        [PRIMARY, 'CLUSTER SETSLOT 105 STABLE TIMEOUT 1000'],
       ]);
       expect(draft.payload).toEqual({
         replicaId: REPLICA,
@@ -226,6 +241,9 @@ describe('SlotStateResetKind', () => {
           },
         },
       ],
+      ['the primary runs Valkey 7.2', { primaryVersion: '7.2.5' }],
+      ['the primary is not Valkey', { primaryVersion: null }],
+      ['the replica is not in sync with its primary', { replicaLink: 'down' }],
       ['no flags left', { lines: { replicaMarkers: '' } }],
       ['no finding', { findings: [] }],
     ])('proposes nothing when %s', async (_name, options) => {
@@ -269,6 +287,18 @@ describe('SlotStateResetKind', () => {
         servers: [primary({ redis_version: '7.2.4', valkey_version: '8.0.1' })],
       });
       expect((await valkey.kind.support('conn-1')).issues).toEqual([]);
+      // A primary with no slots is read without INFO: it does not cap the kind.
+      const empty = setup({
+        servers: [
+          primary({ redis_version: '7.2.4', valkey_version: '9.1.0' }),
+          {
+            address: '10.0.0.9:6379',
+            server: null,
+            ownsNoSlots: true,
+          } as unknown as PlacementPrimaryRead,
+        ],
+      });
+      expect((await empty.kind.support('conn-1')).issues).toEqual([]);
     });
   });
 
@@ -360,15 +390,16 @@ describe('SlotStateResetKind', () => {
         ],
       });
       expect(sets(sent)).toEqual([
-        [PRIMARY, 'CLUSTER SETSLOT 100 STABLE'],
-        [PRIMARY, 'CLUSTER SETSLOT 101 STABLE'],
-        [PRIMARY, 'CLUSTER SETSLOT 105 STABLE'],
+        [PRIMARY, 'CLUSTER SETSLOT 100 STABLE TIMEOUT 1000'],
+        [PRIMARY, 'CLUSTER SETSLOT 101 STABLE TIMEOUT 1000'],
+        [PRIMARY, 'CLUSTER SETSLOT 105 STABLE TIMEOUT 1000'],
       ]);
       // A note before the first slot and after each one, so a restart mid-run shows what went.
       expect(notes.map((each) => each.message)).toEqual([
         'The command was sent; its answer is not recorded yet.',
         'Sent for slots 100; the run had not finished.',
         'Sent for slots 100-101; the run had not finished.',
+        'Sent for slots 100-101, 105; the run had not finished.',
         'Sent CLUSTER SETSLOT STABLE for slots 100-101, 105, passed on to 10.0.0.2:6379.',
       ]);
       expect(await kind.inPlace(action)).toBe(true);
@@ -396,6 +427,34 @@ describe('SlotStateResetKind', () => {
       expect(result.nodes[0].message).toContain('It was sent for slots 100 before it.');
       expect(sets(sent)).toHaveLength(2);
       expect((await kind.support('conn-1')).issues.map((issue) => issue.reason)).toEqual(['acl']);
+    });
+
+    it('records a slot a replica did not confirm in time as maybe changed', async () => {
+      const { kind, context } = setup({
+        script: (args) =>
+          args[1] === 'SETSLOT' && args[2] === '101'
+            ? { status: 'reply_error', message: 'NOREPLICAS Not enough good replicas to write.' }
+            : undefined,
+      });
+      const result = await kind.execute(await proposed(kind), context);
+      expect(result.nodes[0]).toMatchObject({ status: 'maybe_sent', after: null });
+      expect(result.nodes[0].message).toContain('it may still take effect');
+      expect((await kind.support('conn-1')).issues).toEqual([]);
+    });
+
+    it('stops before the next slot when the primary started a migration meanwhile', async () => {
+      const { kind, context, views, sent } = setup({
+        script: (args, id) => {
+          if (id === PRIMARY && args[1] === 'SETSLOT' && args[2] === '100') {
+            views[PRIMARY] = view(PRIMARY, { primaryMarkers: `[101->-${TARGET}]` });
+          }
+          return undefined;
+        },
+      });
+      const result = await kind.execute(await proposed(kind), context);
+      expect(result.nodes[0]).toMatchObject({ status: 'failed', after: '101, 105' });
+      expect(result.nodes[0].message).toContain('started migrating or importing slots 101');
+      expect(sets(sent)).toHaveLength(1);
     });
 
     it('sends nothing once the primary is migrating', async () => {
