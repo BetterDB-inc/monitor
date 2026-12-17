@@ -111,13 +111,14 @@ The nodes of a cluster each keep their own configuration, and they drift apart: 
 
 ## Not handled
 
-Some detectors in [Anomaly Detection](anomaly-detection.md) find a problem that BetterDB does not offer to fix, on purpose. Their events still say what to do.
+Some events in [Anomaly Detection](anomaly-detection.md) name a fix that changes the database, and Actions does not propose it, on purpose. The events still say what to do. This list covers the ones whose fix you might expect here; an event that names no command is not listed. The CLI page can still send any of these commands by hand.
 
-- **ACL drift.** The `acl_drift` event shows that nodes hold different ACLs. BetterDB never sends `ACL LOAD` or `ACL SETUSER`. Which node holds the right rules is a security decision, the event cannot tell which node lags, and BetterDB never reads the rules themselves.
-- **`maxmemory`.** The `memory_overhead` event names what uses the memory and may suggest raising `maxmemory`. BetterDB never sets it. The right value depends on the memory of the host and whatever else runs there, which BetterDB cannot see, and a wrong value evicts keys or gets the server killed.
-- **Sentinel endpoint drift.** The fixes for `sentinel_endpoint_drift` are setting `replica-announce-ip` and restarting the node, or `REPLICAOF` on a data node. BetterDB sends nothing to Sentinel.
-- **Endpoint collisions and loopback addresses.** When `ghost_membership` reports two live node ids on one address, or a node announcing a loopback address, the fix is `cluster-announce-ip` and a restart. `CLUSTER FORGET` would make it worse, so BetterDB does not send it.
-- **Memory limits, persistence, client limits and timeouts.** These parameters have side effects beyond their own behaviour. [Apply a recommended config change](#apply-a-recommended-config-change) never touches them.
+- **ACL drift.** The `acl_drift` event reports nodes whose ACL rules differ, or a node whose rules changed. Actions never proposes `ACL LOAD` or `ACL SETUSER`: which rules are right is a security decision, and when two nodes differ the event cannot tell which one is behind. To compare them, BetterDB reads each node's rules with `ACL LIST`, which includes password hashes, and keeps only a digest of them (see [Minimum ACL](minimum-acl.md#acl-auditing)).
+- **`maxmemory`.** The `memory_overhead` event names the part of memory that grew when it can, suggests how to shrink it (such as a smaller `repl-backlog-size` or `SCRIPT FLUSH`), and suggests raising `maxmemory`. Actions proposes none of these. The right `maxmemory` depends on the memory of the host and whatever else runs there, which BetterDB cannot see, and a wrong value evicts keys or gets the server killed.
+- **Sentinel endpoint drift.** Actions does not cover Sentinel or primary-and-replica setups without cluster mode. The `sentinel_endpoint_drift` event gives the fix for each case: set `replica-announce-ip` (or announce by hostname) on a node that Sentinel records by IP, announce the primary by hostname when replicas point at it by IP, or point a replica that follows itself at the real primary with `REPLICAOF`. Each case ends with reconciling the Sentinel config. BetterDB only reads Sentinel (`SENTINEL MASTERS`, `SENTINEL REPLICAS`) and sends it no changes.
+- **Endpoint collisions and loopback addresses.** When `ghost_membership` reports two live node ids on one address, or a node announcing a loopback address, the fix is to set `cluster-announce-ip` on that node and restart it. `cluster-announce-ip` is set per node on purpose, which Actions never changes, and BetterDB cannot restart a node. `CLUSTER FORGET` would remove a live node here, so Actions does not propose it either.
+
+Config parameters with side effects, such as memory limits and policy, persistence, client limits and timeouts, are covered under [Never touched](#apply-a-recommended-config-change).
 
 ## Safety rules
 
