@@ -584,7 +584,7 @@ describe('runConfigRollout on a revert', () => {
     ]);
   });
 
-  it('warns on a persisted revert that stopped partway', async () => {
+  it('hedges a persisted revert that stopped partway too: whether the file was written is not known', async () => {
     const { run, sent } = setup({
       values: { n1: 'yes', n2: 'yes' },
       script: (args, id) =>
@@ -597,7 +597,7 @@ describe('runConfigRollout on a revert', () => {
     expect(result.verified).toBe(false);
     expect(sent.some(([, command]) => command === 'CONFIG REWRITE')).toBe(false);
     expect(result.warnings).toEqual([
-      'Not every node was set back, so nothing was written to the config file. 10.0.0.1:6379 goes back to the value this undoes when that node restarts.',
+      'Not every node was set back, so nothing was written to the config file. 10.0.0.1:6379 keeps the value set back only if the config file holds it when that node restarts.',
     ]);
   });
 

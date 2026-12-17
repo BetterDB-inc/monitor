@@ -243,11 +243,12 @@ export async function runConfigRollout(
   const verified =
     results.length === planned.length &&
     results.every((each) => each.status === 'done' || each.status === 'skipped');
-  // What a revert's config file holds is not known: a later CONFIG REWRITE, by another action
-  // or by hand, may have written the value the revert undoes. So a revert does not claim the
-  // value is lost on restart, nor that it survives; it says what a restart depends on.
   const listOf = (entries: readonly { address: string }[]) =>
     entries.map((each) => each.address).join(', ');
+  // What a revert's config file holds is not known: whether the undone action's CONFIG REWRITE
+  // ran is not recorded per node, and a later one, by another action or by hand, may have
+  // written either value. So an unwritten revert does not claim the value is lost on restart,
+  // nor that it survives; it says what a restart depends on.
   if (verified && done.length > 0) {
     if (plan.persist) {
       for (const node of done) {
@@ -280,16 +281,13 @@ export async function runConfigRollout(
   if (!verified && changed.length > 0) {
     // A per-node run goes on past a node it leaves alone, so it may not have stopped.
     const stopped = results.length < planned.length;
+    const verb = revert ? 'set back' : 'set';
+    const prefix = `${stopped ? `The run stopped before every node was ${verb}` : `Not every node was ${verb}`}, so nothing was written to the config file.`;
     const restart = changed.length === 1 ? 'that node restarts' : 'those nodes restart';
     warnings.push(
       revert
-        ? `${stopped ? 'The run stopped before every node was set back' : 'Not every node was set back'}, so nothing was written to the config file. ${
-            plan.persist
-              ? // The undone action wrote its value to the file.
-                `${listOf(changed)} ${changed.length === 1 ? 'goes' : 'go'} back to the value this undoes when ${restart}.`
-              : `${listOf(changed)} ${changed.length === 1 ? 'keeps' : 'keep'} the value set back only if the config file holds it when ${restart}.`
-          }`
-        : `${stopped ? 'The run stopped before every node was set' : 'Not every node was set'}, so nothing was written to the config file. The change on ${listOf(changed)} will be lost when ${restart}.`,
+        ? `${prefix} ${listOf(changed)} ${changed.length === 1 ? 'keeps' : 'keep'} the value set back only if the config file holds it when ${restart}.`
+        : `${prefix} The change on ${listOf(changed)} will be lost when ${restart}.`,
     );
   }
   return { nodes: results, verified, warnings };
