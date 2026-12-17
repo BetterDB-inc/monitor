@@ -17,6 +17,7 @@ Actions need a Pro licence (the same feature as [Anomaly Detection](anomaly-dete
   - [Slot move](#slot-move)
   - [Cancel a stuck slot migration](#cancel-a-stuck-slot-migration)
   - [Apply a recommended config change](#apply-a-recommended-config-change)
+- [Not handled](#not-handled)
 - [Safety rules](#safety-rules)
 - [Requirements](#requirements)
 - [Activity log](#activity-log)
@@ -107,6 +108,17 @@ The nodes of a cluster each keep their own configuration, and they drift apart: 
 - **No hazard fix is listed in this release.** The kind can also apply a fix for a confirmed config hazard. The first one planned was `cluster-crc-enabled yes` for the cluster-bus CRC check (valkey#4201). That config is not in any released Valkey, and the open change in Valkey now makes the check always on with no config, so there is nothing to set.
 - **Install flag:** `BETTERDB_CONFIG_ACTIONS=true`.
 - It needs a signed-in admin. An install without sign-in can see the proposals but not approve them.
+
+## Not handled
+
+Some events in [Anomaly Detection](anomaly-detection.md) name a fix that changes the database, and Actions does not propose it, on purpose. The events still say what to do. This list covers the ones whose fix you might expect here; an event that names no command is not listed. The CLI page refuses these commands unless `BETTERDB_UNSAFE_CLI=true` is set. On a connection through an agent, the agent must allow them as well (`--unsafe-cli true`, or `BETTERDB_UNSAFE_CLI=true` in its environment), a read-only agent refuses them whatever is set, and an agent never sends `CONFIG SET`: it runs every `CONFIG` command as `CONFIG GET`. On a self-hosted install with sign-in, a workspace member with read-only access cannot send them either.
+
+- **ACL drift.** The `acl_drift` event reports nodes whose ACL rules differ, or a node whose rules changed. Actions never proposes `ACL LOAD` or `ACL SETUSER`: which rules are right is a security decision, and when two nodes differ BetterDB cannot be sure which one is behind, even where the event calls one of them lagging. BetterDB reads each node's rules with `ACL LIST`, which includes password hashes, except through a read-only agent, which redacts them first. The drift check keeps only a digest of them; the config-change webhooks keep the rule lines in memory to notice when a user's rules change (see [Minimum ACL](minimum-acl.md#acl-auditing)).
+- **`maxmemory`.** The `memory_overhead` event names the largest part of the memory overhead when the server reports a breakdown, suggests how to shrink it (such as a smaller `repl-backlog-size`, a tighter `client-output-buffer-limit` or `SCRIPT FLUSH`), and suggests raising `maxmemory`. Actions proposes none of these. BetterDB sees the host's total memory, but not what else runs there or the limits of its container, and a wrong `maxmemory` makes writes fail with OOM errors (with the default `noeviction` policy), evicts keys, or gets the server killed.
+- **Sentinel endpoint drift.** Actions does not cover Sentinel or primary-and-replica setups without cluster mode. The `sentinel_endpoint_drift` event gives the fix for each case: set `replica-announce-ip`, or announce by hostname, consistently across the group when Sentinel records a node by IP, announce the primary by hostname when replicas point at it by IP, or point a replica that follows itself at the real primary with `REPLICAOF`. Each case ends with reconciling the Sentinel config. Actions sends Sentinel nothing; what BetterDB reads from it is listed under [Minimum ACL](minimum-acl.md#sentinel).
+- **Endpoint collisions and loopback addresses.** When `ghost_membership` reports two live node ids on one address, the event's fix is to pin each of those nodes' address with `cluster-announce-ip` and restart the node that discovered the wrong address. For a node announcing a loopback address, it is to set its `cluster-announce-ip` to its routable address and restart it. `cluster-announce-ip` is set per node on purpose, which Actions never changes, and choosing which node to restart needs the host's own view. `CLUSTER FORGET` would remove a live node here, so Actions does not propose it either.
+
+Other config parameters with side effects are covered under **Never touched** in [Apply a recommended config change](#apply-a-recommended-config-change).
 
 ## Safety rules
 
