@@ -327,6 +327,23 @@ describe('Auto in the proposer', () => {
     expect((await stored(k)).map((each) => each.state)).toEqual(['approved']);
   });
 
+  it('goes past a proposal the gate holds to the next one', async () => {
+    const k = await autoKit();
+    await turnOn(k);
+    k.handlers[0].discover.mockResolvedValue([
+      draft('config:p'),
+      draft('config:q', { nodeIds: ['n3'] }),
+    ]);
+    k.handlers[0].validate.mockImplementation(async (action) =>
+      action.findingKey === 'config:p' ? [{ kind: 'unknown', detail: 'Not yet.' }] : [],
+    );
+    await proposer(k).tick(later());
+    const byKey = Object.fromEntries(
+      (await stored(k)).map((each) => [each.findingKey, each.state]),
+    );
+    expect(byKey).toEqual({ 'config:p': 'proposed', 'config:q': 'approved' });
+  });
+
   it('approved by an admin, an action is not counted as started by Auto', async () => {
     const k = await autoKit();
     k.handlers[0].discover.mockResolvedValue([draft('config:p')]);
@@ -409,6 +426,34 @@ describe('an action Auto approved, while the cluster is briefly not readable', (
 });
 
 describe('the Auto breaker', () => {
+  it('counts an action proposed before the opt-in and failed after Auto approved it', async () => {
+    const k = await autoKit();
+    k.handlers[0].execute.mockResolvedValue({
+      nodes: [node('failed')],
+      verified: false,
+      warnings: [],
+    });
+    const proposer = new ActionProposerService(k.storage, k.service, {
+      list: () => [{ id: 'seed', isConnected: true }],
+    });
+    const run = new ActionRunnerService(
+      k.storage,
+      k.service,
+      k.activity as unknown as ActivityService,
+    );
+    await k.service.setMode('seed', 'config_set', 'approve', adminRequest());
+    k.handlers[0].discover.mockResolvedValue([draft('config:p')]);
+    await proposer.tick(Date.now() - 60_000);
+    await turnOn(k);
+    await proposer.tick(later());
+    await run.tick(Date.now());
+    k.handlers[0].discover.mockResolvedValue([draft('config:q')]);
+    await proposer.tick(later());
+    await run.tick(Date.now());
+    const [, status] = await k.service.kinds('seed');
+    expect(status.autoDrop?.reason).toBe('circuit_breaker');
+  });
+
   it('drops the kind to Approve after two Auto-started actions fail, and says so', async () => {
     const k = await autoKit();
     await turnOn(k);

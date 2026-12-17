@@ -546,6 +546,8 @@ export class ActionsService {
     // after it was made, when it is recovered after a restart.
     const recent = await listAllActions(this.storage, seedId, {
       kinds: [handler.kind],
+      // Only an action that ended can count.
+      states: ['failed', 'blocked', 'succeeded'],
       // An action approved after the opt-in may have been proposed before it.
       createdFrom: Math.max(optIn.at - ACTION_PROPOSAL_TTL_MS, now - ACTION_BREAKER_LOOKBACK_MS),
     });
