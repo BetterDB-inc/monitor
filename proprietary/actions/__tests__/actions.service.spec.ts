@@ -100,11 +100,12 @@ describe('ActionsService', () => {
       });
     });
 
-    it('refuses Auto on a native kind and a mode above what support allows', async () => {
+    it('refuses Auto on a kind whose ceiling is Approve and a mode above what support allows', async () => {
       const k = await kit();
       expect(await k.service.setMode('seed', 'config_set', 'auto', adminRequest())).toEqual({
-        status: 'bad_mode',
-        message: 'Auto is not available for this kind yet.',
+        status: 'mode_unavailable',
+        blockedBy: 'mode_ceiling',
+        detail: 'This kind of action never runs on Auto.',
       });
       k.handlers[0].support.mockResolvedValue({
         issues: [{ reason: 'flag_off', detail: 'Set the flag.' }],

@@ -1,0 +1,79 @@
+import {
+  type Action,
+  type ActionAutoDrop,
+  type ActionSupportIssue,
+  type ActionSupportReason,
+} from '@betterdb/shared';
+
+export const ACTIONS_AUTO_FLAG = 'BETTERDB_ACTIONS_AUTO';
+
+// Two Auto-started actions of a kind that end badly within a day drop that kind to Approve.
+export const ACTION_BREAKER_COUNT = 2;
+export const ACTION_BREAKER_WINDOW_MS = 24 * 60 * 60_000;
+
+// At most one Auto-started action runs on a cluster at a time, and at most six start an hour.
+export const ACTION_AUTO_PER_HOUR = 6;
+export const ACTION_AUTO_PACE_WINDOW_MS = 60 * 60_000;
+
+// Issues that will not pass on their own: Auto was turned on for a cluster that no longer
+// takes changes this way, so an admin has to choose it again. The others cap the mode while
+// they last and Auto comes back with them gone.
+const DROPS_AUTO: ReadonlySet<ActionSupportReason> = new Set<ActionSupportReason>([
+  'not_cluster',
+  'agent_connection',
+  'memory_storage',
+  'raft',
+]);
+
+// An Auto-started action that ended Failed or Blocked, or with a node that may have been
+// changed: its command was sent and its answer is not known.
+function endedBadly(action: Action): boolean {
+  if (action.state === 'failed' || action.state === 'blocked') return true;
+  return (action.result?.nodes ?? []).some((node) => node.status === 'maybe_sent');
+}
+
+export function nativeAutoDrop(input: {
+  optInAt: number;
+  issues: readonly ActionSupportIssue[];
+  // This kind on this connection.
+  recent: readonly Action[];
+  now: number;
+}): Omit<ActionAutoDrop, 'at'> | null {
+  const { optInAt, issues, recent, now } = input;
+  const lasting = issues.find((issue) => DROPS_AUTO.has(issue.reason));
+  if (lasting) {
+    return { reason: 'unsupported', detail: `Auto is no longer supported: ${lasting.detail}` };
+  }
+  const tripped = recent.filter(
+    (action) =>
+      action.startedBy === 'auto' &&
+      action.revertOf === null &&
+      action.createdAt >= optInAt &&
+      action.endedAt !== null &&
+      action.endedAt >= now - ACTION_BREAKER_WINDOW_MS &&
+      endedBadly(action),
+  );
+  if (tripped.length >= ACTION_BREAKER_COUNT) {
+    return {
+      reason: 'circuit_breaker',
+      detail: `${tripped.length} actions Auto started in the last 24 hours failed, were blocked, or may have changed a node without confirming it.`,
+    };
+  }
+  return null;
+}
+
+// Why Auto may not start another action on the cluster now, or null when it may. `recent`
+// holds the cluster's actions of every kind created in the last hour, and every open one.
+export function autoPaceHold(recent: readonly Action[], now: number): string | null {
+  const auto = recent.filter((action) => action.startedBy === 'auto');
+  if (auto.some((action) => action.state === 'approved' || action.state === 'running')) {
+    return 'Another action Auto started on this cluster has not ended yet.';
+  }
+  const lastHour = auto.filter(
+    (action) => (action.approvedAt ?? action.createdAt) >= now - ACTION_AUTO_PACE_WINDOW_MS,
+  );
+  if (lastHour.length >= ACTION_AUTO_PER_HOUR) {
+    return `Auto already started ${ACTION_AUTO_PER_HOUR} actions on this cluster in the last hour.`;
+  }
+  return null;
+}

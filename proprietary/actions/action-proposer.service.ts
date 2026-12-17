@@ -79,7 +79,12 @@ export class ActionProposerService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async proposeFor(connectionId: string, handler: ActionKindHandler, now: number) {
-    const { effective } = await this.actions.effectiveMode(connectionId, handler);
+    await this.actions.checkAuto(connectionId, handler, now).catch((err: unknown) => {
+      this.logger.warn(
+        `Could not check Auto for ${handler.kind} on ${connectionId}: ${errorText(err)}`,
+      );
+    });
+    const { effective, record } = await this.actions.effectiveMode(connectionId, handler);
     const proposed = await this.proposedOf(connectionId, handler);
     if (effective !== 'observe') {
       let drafts: ActionDraft[] | null = null;
@@ -138,6 +143,25 @@ export class ActionProposerService implements OnModuleInit, OnModuleDestroy {
         state: 'expired',
         message: 'Nobody decided in time.',
       });
+    }
+    if (effective === 'auto' && record.autoOptIn) {
+      await this.autoStart(connectionId, handler, record.autoOptIn.at, now);
+    }
+  }
+
+  // Auto starts the oldest proposal it may, at most one a pass; the pace holds the rest, which
+  // an admin can still approve.
+  private async autoStart(
+    connectionId: string,
+    handler: ActionKindHandler,
+    optInAt: number,
+    now: number,
+  ): Promise<void> {
+    const proposed = (await this.proposedOf(connectionId, handler)).sort(
+      (a, b) => a.createdAt - b.createdAt,
+    );
+    for (const action of proposed) {
+      if (await this.actions.autoStart(action, handler, optInAt, now)) return;
     }
   }
 

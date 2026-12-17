@@ -296,6 +296,14 @@ export class ActionRunnerService implements OnModuleInit, OnModuleDestroy {
       }
     }
     this.record(action, 'action.end', { state: action.state, message: action.message });
+    const handler = this.actions.handler(action.kind);
+    if (action.startedBy === 'auto' && handler) {
+      await this.actions
+        .checkAuto(action.connectionId, handler, Date.now())
+        .catch((err: unknown) =>
+          this.logger.warn(`Could not check Auto for ${action.kind}: ${errorText(err)}`),
+        );
+    }
   }
 
   private record(action: Action, name: string, details: Record<string, unknown>): void {

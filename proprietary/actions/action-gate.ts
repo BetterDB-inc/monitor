@@ -24,6 +24,8 @@ export function actionGate(input: {
   facts: ActionFacts;
   kindBlockers: ActionBlocker[];
   now: number;
+  // Auto asks before it approves an action itself; its blockers say so.
+  purpose?: 'approve' | 'auto';
 }): ActionGateResult {
   const { action, handler, mode, support, facts, kindBlockers, now } = input;
   const blockers: ActionBlocker[] = [];
@@ -95,5 +97,13 @@ export function actionGate(input: {
       }
     }
   }
-  return { allowed: blockers.length === 0, blockers, warnings: [], checkedAt: now };
+  return {
+    allowed: blockers.length === 0,
+    blockers:
+      input.purpose === 'auto'
+        ? blockers.map((blocker) => ({ ...blocker, detail: `Auto held this: ${blocker.detail}` }))
+        : blockers,
+    warnings: [],
+    checkedAt: now,
+  };
 }

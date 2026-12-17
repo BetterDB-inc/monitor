@@ -1,0 +1,326 @@
+import type { Action, ActionNodeResult } from '@betterdb/shared';
+import type { ActivityService } from '@app/activity/activity.service';
+import { ActionProposerService } from '../action-proposer.service';
+import { ActionRunnerService } from '../action-runner.service';
+import { autoPaceHold, nativeAutoDrop } from '../actions-auto';
+import { newAction } from '../actions.service';
+import { adminRequest, draft, fakeHandler, kit, type Kit } from './action-test-kit';
+
+const HOUR = 60 * 60_000;
+
+function autoAction(overrides: Partial<Action> = {}): Action {
+  return {
+    ...newAction('seed', 'config_set', draft('config:p'), 'auto', 1_000),
+    startedBy: 'auto',
+    state: 'failed',
+    endedAt: 2_000,
+    ...overrides,
+  };
+}
+
+const node = (status: ActionNodeResult['status']): ActionNodeResult => ({
+  nodeId: 'n1',
+  address: '10.0.0.1:6379',
+  status,
+  message: null,
+  before: 'no',
+  after: null,
+  at: 1_500,
+});
+
+describe('nativeAutoDrop', () => {
+  const now = 3_000;
+
+  it.each<[string, Partial<Action>[], boolean]>([
+    ['two failures', [{}, {}], true],
+    ['a failure and a block', [{}, { state: 'blocked' }], true],
+    [
+      'a failure and a node that may have been changed',
+      [
+        {},
+        {
+          state: 'succeeded',
+          result: { nodes: [node('maybe_sent')], verified: false, warnings: [] },
+        },
+      ],
+      true,
+    ],
+    ['one failure', [{}], false],
+    ['a failure and a success', [{}, { state: 'succeeded' }], false],
+    ['failures an admin approved', [{ startedBy: 'approval' }, { startedBy: 'approval' }], false],
+    ['failures before the opt-in', [{ createdAt: 500 }, { createdAt: 500 }], false],
+    ['failures more than a day ago', [{ endedAt: now - 25 * HOUR }, {}], false],
+    ['failed reverts', [{ revertOf: 'act:x' }, { revertOf: 'act:y' }], false],
+  ])('%s: drops %s', (_name, actions, drops) => {
+    const recent = actions.map((each, index) => autoAction({ id: `act:${index}`, ...each }));
+    const drop = nativeAutoDrop({ optInAt: 1_000, issues: [], recent, now });
+    expect(drop?.reason ?? null).toBe(drops ? 'circuit_breaker' : null);
+  });
+
+  it('drops on an issue that will not pass, and keeps Auto through one that may', () => {
+    const recent: Action[] = [];
+    expect(
+      nativeAutoDrop({
+        optInAt: 0,
+        issues: [{ reason: 'agent_connection', detail: 'Read-only agent.' }],
+        recent,
+        now,
+      }),
+    ).toEqual({ reason: 'unsupported', detail: 'Auto is no longer supported: Read-only agent.' });
+    expect(
+      nativeAutoDrop({
+        optInAt: 0,
+        issues: [
+          { reason: 'not_connected', detail: 'Down.' },
+          { reason: 'auto_flag_off', detail: 'Off.' },
+          { reason: 'acl', detail: 'NOPERM.' },
+        ],
+        recent,
+        now,
+      }),
+    ).toBeNull();
+  });
+});
+
+describe('autoPaceHold', () => {
+  const now = 10 * HOUR;
+
+  it('holds while an Auto-started action is open', () => {
+    expect(autoPaceHold([autoAction({ state: 'running' })], now)).toBe(
+      'Another action Auto started on this cluster has not ended yet.',
+    );
+    expect(
+      autoPaceHold([autoAction({ state: 'approved', startedBy: 'approval' })], now),
+    ).toBeNull();
+  });
+
+  it('holds the seventh start in an hour', () => {
+    const started = (at: number) => autoAction({ state: 'succeeded', approvedAt: at });
+    const six = Array.from({ length: 6 }, (_, index) => started(now - index * 60_000));
+    expect(autoPaceHold(six, now)).toBe(
+      'Auto already started 6 actions on this cluster in the last hour.',
+    );
+    expect(autoPaceHold([...six.slice(1), started(now - 2 * HOUR)], now)).toBeNull();
+  });
+});
+
+async function autoKit(): Promise<Kit> {
+  const k = await kit([fakeHandler('config_set', { modeCeiling: 'auto' })]);
+  k.support.flag.mockReturnValue(true);
+  return k;
+}
+
+const turnOn = (k: Kit) => k.service.setMode('seed', 'config_set', 'auto', adminRequest(), 'prod');
+
+describe('choosing Auto', () => {
+  it('is not offered, and nothing new is shown, while the install flag is off', async () => {
+    const k = await kit([fakeHandler('config_set', { modeCeiling: 'auto' })]);
+    const [, status] = await k.service.kinds('seed');
+    expect(status.selectableModes).toEqual(['observe', 'recommend', 'approve']);
+    expect(status.support.issues).toEqual([]);
+    expect(status.modeCeiling).toBe('auto');
+    expect(await turnOn(k)).toEqual({
+      status: 'mode_unavailable',
+      blockedBy: 'auto_flag_off',
+      detail: 'Auto for actions is off on this install (BETTERDB_ACTIONS_AUTO).',
+    });
+  });
+
+  it('needs the licence feature', async () => {
+    const k = await autoKit();
+    k.license.hasFeature.mockImplementation((feature: string) => feature !== 'actionsAuto');
+    expect(await turnOn(k)).toMatchObject({ status: 'mode_unavailable', blockedBy: 'tier' });
+  });
+
+  it('needs a kind that supports Approve', async () => {
+    const k = await autoKit();
+    k.handlers[0].support.mockResolvedValue({
+      issues: [{ reason: 'no_sign_in', detail: 'Sign in.' }],
+      maxMode: 'recommend',
+    });
+    expect(await turnOn(k)).toMatchObject({ status: 'mode_unavailable', blockedBy: 'no_sign_in' });
+  });
+
+  it('needs the connection name typed', async () => {
+    const k = await autoKit();
+    expect(
+      await k.service.setMode('seed', 'config_set', 'auto', adminRequest(), 'staging'),
+    ).toEqual({
+      status: 'bad_mode',
+      message: 'Type the name of this connection in confirmName to turn on Auto.',
+    });
+    expect(await k.storage.getActionModes('seed')).toEqual([]);
+  });
+
+  it('stores who opted in, and lowering the mode clears it', async () => {
+    const k = await autoKit();
+    expect(await turnOn(k)).toMatchObject({
+      mode: 'auto',
+      effectiveMode: 'auto',
+      selectableModes: ['observe', 'recommend', 'approve', 'auto'],
+      autoOptIn: { userId: 'u1', email: 'admin@example.com', at: expect.any(Number) },
+      autoDrop: null,
+    });
+    expect(await k.service.setMode('seed', 'config_set', 'approve', adminRequest())).toMatchObject({
+      mode: 'approve',
+      autoOptIn: null,
+    });
+  });
+
+  it('runs a stored Auto as Approve, saying why, once the flag is off', async () => {
+    const k = await autoKit();
+    await turnOn(k);
+    k.support.flag.mockReturnValue(false);
+    const [, status] = await k.service.kinds('seed');
+    expect(status).toMatchObject({ mode: 'auto', effectiveMode: 'approve' });
+    expect(status.support.issues.map((issue) => issue.reason)).toEqual(['auto_flag_off']);
+  });
+
+  it('runs a stored Auto without an opt-in as Approve', async () => {
+    const k = await autoKit();
+    await k.storage.saveActionMode('seed', 'config_set', 'auto', 1);
+    const [, status] = await k.service.kinds('seed');
+    expect(status).toMatchObject({ mode: 'auto', effectiveMode: 'approve' });
+  });
+});
+
+describe('Auto in the proposer', () => {
+  const proposer = (k: Kit) =>
+    new ActionProposerService(k.storage, k.service, {
+      list: () => [{ id: 'seed', isConnected: true }],
+    });
+  const stored = async (k: Kit) => (await k.storage.listActions('seed', {})).items;
+
+  it('approves a new proposal itself when the gate allows it', async () => {
+    const k = await autoKit();
+    await turnOn(k);
+    k.handlers[0].discover.mockResolvedValue([draft('config:p')]);
+    await proposer(k).tick(Date.now());
+    const [action] = await stored(k);
+    expect(action).toMatchObject({
+      state: 'approved',
+      startedBy: 'auto',
+      modeAtCreation: 'auto',
+      approvedBy: { source: 'system', userId: 'system:actions' },
+    });
+    expect(k.activity.record).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'action.approve',
+        actor: expect.objectContaining({ userId: 'system:actions' }),
+        details: expect.objectContaining({ startedBy: 'auto' }),
+      }),
+    );
+  });
+
+  it('leaves a proposal the gate holds for an admin, saying Auto held it', async () => {
+    const k = await autoKit();
+    await turnOn(k);
+    k.handlers[0].discover.mockResolvedValue([draft('config:p')]);
+    k.cluster.readPlacementNodeFacts.mockResolvedValue({
+      nodes: ['n1', 'n2'].map((id) => ({ id, state: 'healthy' })),
+      clusterStateOk: false,
+      migrations: 'none',
+      persistence: {},
+      replication: {},
+      pingP50Ms: {},
+    });
+    const run = proposer(k);
+    await run.tick(Date.now());
+    await run.tick(Date.now());
+    const [action] = await stored(k);
+    expect(action.state).toBe('proposed');
+    expect(action.gateDecisions).toHaveLength(1);
+    expect(action.gateDecisions[0].blockers[0].detail).toBe(
+      'Auto held this: CLUSTER INFO does not report cluster_state:ok.',
+    );
+  });
+
+  it('starts one at a time on a cluster', async () => {
+    const k = await autoKit();
+    await turnOn(k);
+    k.handlers[0].discover.mockResolvedValue([
+      draft('config:p'),
+      draft('config:q', { nodeIds: ['n3'] }),
+    ]);
+    await proposer(k).tick(Date.now());
+    const states = (await stored(k)).map((each) => each.state).sort();
+    expect(states).toEqual(['approved', 'proposed']);
+  });
+
+  it('does not start a proposal made before the opt-in', async () => {
+    const k = await autoKit();
+    k.handlers[0].discover.mockResolvedValue([draft('config:p')]);
+    await k.service.setMode('seed', 'config_set', 'approve', adminRequest());
+    await proposer(k).tick(Date.now() - 60_000);
+    await turnOn(k);
+    await proposer(k).tick(Date.now());
+    expect((await stored(k)).map((each) => each.state)).toEqual(['proposed']);
+  });
+
+  it('approved by an admin, an action is not counted as started by Auto', async () => {
+    const k = await autoKit();
+    k.handlers[0].discover.mockResolvedValue([draft('config:p')]);
+    await k.service.setMode('seed', 'config_set', 'approve', adminRequest());
+    await proposer(k).tick(Date.now());
+    const [action] = await stored(k);
+    const result = await k.service.approve('seed', action.id, {}, adminRequest());
+    expect(result).toMatchObject({ status: 'approved', action: { startedBy: 'approval' } });
+  });
+});
+
+describe('the Auto breaker', () => {
+  it('drops the kind to Approve after two Auto-started actions fail, and says so', async () => {
+    const k = await autoKit();
+    await turnOn(k);
+    k.handlers[0].execute.mockResolvedValue({
+      nodes: [node('failed')],
+      verified: false,
+      warnings: [],
+    });
+    const run = new ActionRunnerService(
+      k.storage,
+      k.service,
+      k.activity as unknown as ActivityService,
+    );
+    const proposer = new ActionProposerService(k.storage, k.service, {
+      list: () => [{ id: 'seed', isConnected: true }],
+    });
+    for (const key of ['config:p', 'config:q']) {
+      k.handlers[0].discover.mockResolvedValue([draft(key)]);
+      await proposer.tick(Date.now());
+      await run.tick(Date.now());
+    }
+    const [, status] = await k.service.kinds('seed');
+    expect(status).toMatchObject({
+      mode: 'approve',
+      effectiveMode: 'approve',
+      autoOptIn: null,
+      autoDrop: { reason: 'circuit_breaker', at: expect.any(Number) },
+    });
+    expect(k.activity.record).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'action.mode',
+        targetId: 'config_set',
+        actor: expect.objectContaining({ userId: 'system:actions' }),
+        details: expect.objectContaining({
+          from: 'auto',
+          to: 'approve',
+          reason: 'circuit_breaker',
+        }),
+      }),
+    );
+    expect(k.webhooks.dispatchActionAutoDropped).toHaveBeenCalledWith(
+      expect.objectContaining({
+        connectionId: 'seed',
+        kind: 'config_set',
+        reason: 'circuit_breaker',
+        instance: { host: '10.0.0.1', port: 6379 },
+      }),
+    );
+    // A new proposal waits for an admin.
+    k.handlers[0].discover.mockResolvedValue([draft('config:r')]);
+    await proposer.tick(Date.now());
+    const open = (await k.storage.listActions('seed', { states: ['proposed', 'approved'] })).items;
+    expect(open.map((each) => each.state)).toEqual(['proposed']);
+  });
+});
