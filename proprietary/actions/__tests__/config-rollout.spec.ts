@@ -545,6 +545,56 @@ describe('runConfigRollout', () => {
   });
 });
 
+describe('runConfigRollout on a revert', () => {
+  const reverting = { mode: 'revert' as const, nodes: [entry('n1', 'yes'), entry('n2', 'yes')] };
+
+  it('gives no config file warning when the undone change was not written to it', async () => {
+    const { run } = setup({
+      values: { n1: 'yes', n2: 'yes' },
+      plan: { ...reverting, targetOf: () => 'no' },
+    });
+    const result = await run();
+    expect(result.verified).toBe(true);
+    expect(result.warnings).toEqual([]);
+  });
+
+  it('does not say a partly done revert will be lost on restart', async () => {
+    const { run } = setup({
+      values: { n1: 'yes', n2: 'maybe' },
+      plan: { ...reverting, targetOf: () => 'no' },
+    });
+    const result = await run();
+    expect(result.verified).toBe(false);
+    expect(result.warnings).toEqual([]);
+  });
+
+  it('still writes the config file when the undone change was written to it', async () => {
+    const { run, sent } = setup({
+      values: { n1: 'yes', n2: 'yes' },
+      plan: { ...reverting, targetOf: () => 'no', persist: true },
+    });
+    expect((await run()).warnings).toEqual([]);
+    expect(sent.filter(([, command]) => command === 'CONFIG REWRITE').map(([id]) => id)).toEqual([
+      'n1',
+      'n2',
+    ]);
+  });
+
+  it('does not offer a revert of a revert for a node it may have changed', async () => {
+    const { run } = setup({
+      values: { n1: 'yes', n2: 'yes' },
+      script: (args, id) =>
+        id === 'n1' && args[1] === 'SET'
+          ? { status: 'maybe_sent', message: 'no answer' }
+          : undefined,
+      plan: { ...reverting, targetOf: () => 'no' },
+    });
+    expect((await run()).warnings).toEqual([
+      '10.0.0.1:6379 may have been changed too: the command was sent and the new value could not be read back. A revert cannot itself be reverted, so check the value on that node.',
+    ]);
+  });
+});
+
 describe('configRevertDraft', () => {
   const ran = (nodes: ActionNodeResult[]) =>
     configSetAction({

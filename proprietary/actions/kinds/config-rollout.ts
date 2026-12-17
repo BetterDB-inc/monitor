@@ -242,7 +242,11 @@ export async function runConfigRollout(
   const verified =
     results.length === planned.length &&
     results.every((each) => each.status === 'done' || each.status === 'skipped');
-  if (verified && done.length > 0) {
+  // A revert copies `persist` from the action it undoes. When that action was not written to
+  // the config file, the file still holds the value the revert sets back, so a restart keeps
+  // it and there is nothing to warn about.
+  const fileHoldsTarget = plan.mode === 'revert' && !plan.persist;
+  if (verified && done.length > 0 && !fileHoldsTarget) {
     if (plan.persist) {
       for (const node of done) {
         const rewrite = await deps.cluster.callNode(connectionId, node, ['CONFIG', 'REWRITE']);
@@ -266,10 +270,14 @@ export async function runConfigRollout(
         .map((each) => each.address)
         .join(
           ', ',
-        )} may have been changed too: the command was sent and the new value could not be read back. Revert sets it back if it was.`,
+        )} may have been changed too: the command was sent and the new value could not be read back. ${
+        plan.mode === 'revert'
+          ? 'A revert cannot itself be reverted, so check the value on that node.'
+          : 'Revert sets it back if it was.'
+      }`,
     );
   }
-  if (!verified && changed.length > 0) {
+  if (!verified && changed.length > 0 && !fileHoldsTarget) {
     // A per-node run goes on past a node it leaves alone, so it may not have stopped.
     const stopped = results.length < planned.length;
     warnings.push(
