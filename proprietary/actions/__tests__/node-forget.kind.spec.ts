@@ -351,14 +351,32 @@ describe('NodeForgetKind', () => {
       expect(await kind.discover('conn-1')).toEqual([]);
     });
 
-    it('proposes nothing when no live node is at the ghost address', async () => {
-      const elsewhere = (self: string) => view(self, { address: '10.0.0.99:6379' });
-      const { kind } = setup({
-        views: { [LIVE]: elsewhere(LIVE), n2: elsewhere('n2'), n3: elsewhere('n3') },
-      });
+    it('proposes nothing when no live node is at the address the ghost was found at', async () => {
+      const { kind } = setup({ findings: [finding({ endpoint: '10.0.0.99:6379' })] });
       expect(await kind.discover('conn-1')).toEqual([]);
     });
 
+    it('still proposes when a node shows the ghost without an address, as after meeting the new node', async () => {
+      const { kind } = setup({
+        views: { n2: view('n2', { address: ':0', flags: 'master,fail,noaddr' }) },
+      });
+      expect(await kind.discover('conn-1')).toHaveLength(1);
+    });
+
+    it('remembers a refused ban read as an ACL issue', async () => {
+      const { kind, context } = setup({
+        script: (args) =>
+          args[1] === 'GET' && args[2] === 'cluster-blacklist-ttl'
+            ? {
+                status: 'reply_error',
+                message: "NOPERM this user has no permissions to run the 'config|get' command",
+              }
+            : undefined,
+      });
+      const action = await proposed(kind);
+      await kind.execute(action, context);
+      expect((await kind.support('conn-1')).issues.map((issue) => issue.reason)).toEqual(['acl']);
+    });
     it('proposes nothing while a slot migration points at the ghost', () => {
       const lines = MetricsParser.parseClusterNodes(view('n2'));
       lines.find((each) => each.id === 'n2')!.migratingSlots = [
@@ -369,12 +387,16 @@ describe('NodeForgetKind', () => {
         ['n2', lines],
         ['n3', MetricsParser.parseClusterNodes(view('n3'))],
       ]);
-      const judged = judgeGhost(GHOST, {
-        live: NODES.filter((each) => each.id !== GHOST),
-        views,
-        unreadable: new Map(),
-        unlisted: [],
-      });
+      const judged = judgeGhost(
+        GHOST,
+        {
+          live: NODES.filter((each) => each.id !== GHOST),
+          views,
+          unreadable: new Map(),
+          unlisted: [],
+        },
+        ENDPOINT,
+      );
       expect(judged).toEqual({
         ok: false,
         blocker: {
@@ -551,7 +573,7 @@ describe('NodeForgetKind', () => {
       expect(result.nodes[2].status).toBe('done');
     });
 
-    it(" at a node that can't forget its primary", async () => {
+    it("records a node that can't forget its primary as failed; the others are still sent", async () => {
       const { kind, sent, context } = setup({
         script: (args, id) =>
           id === LIVE && args[1] === 'FORGET'

@@ -72,16 +72,16 @@ Slot moves keep their own policy, approvals and verification on the Cluster page
 
 ### Forget a ghost node
 
-When a cluster node is replaced, for example a Kubernetes pod that comes back with a new node id at the same address, the other nodes can keep the old id in their tables, marked `fail`. That id never goes away by itself. The fix is `CLUSTER FORGET <id>` on every node that still lists it, inside the ban that each node puts on a forgotten id: a node that still knows the id gossips it back to the others once their ban ends. The ban is `cluster-blacklist-ttl` seconds on Valkey 8.1 and later, and 60 seconds before that and by default.
+When a cluster node is replaced, for example a Kubernetes pod that comes back with a new node id at the same address, the other nodes can keep the old id in their tables, marked `fail`. That id never goes away by itself. The fix is `CLUSTER FORGET <id>` on every node that still lists it, inside the ban that each node puts on a forgotten id: a node that still knows the id gossips it back to the others once their ban ends. The ban is `cluster-blacklist-ttl` seconds on a server that has that setting, and 60 seconds on one that does not, which is also its default.
 
 - **Detects:** the stale-twin case of the [`ghost_membership`](anomaly-detection.md#checks-that-run-once-per-cluster) event, a failed id at the same address as the live node that replaced it, held for 90 seconds. The other two cases of that event, two live ids on one address and a node announcing a loopback address, are never proposed: `CLUSTER FORGET` would make them worse. Cluster mode only, not under Raft.
 - **Proposes,** for each ghost id, when a fresh `CLUSTER NODES` from every node shows that:
   - every node that lists the id marks it `fail`. `fail?` or `noaddr` alone is not enough: a live node whose old address another node took is marked `noaddr` too, for a while;
   - no node shows the id owning slots;
   - no node is a replica of the id. Such a replica has to follow a live primary first;
-  - no node marks another member `fail`, and no node lists a member the cluster's node list does not have yet. A node BetterDB cannot read may still know the id and gossip it back, so it waits;
+  - no node marks another member `fail`, and no node lists a member the cluster's node list does not have yet. A node BetterDB cannot read may still know the id and gossip it back, so it waits. Other ghost ids that the cluster's node list marks `fail` are not members: they are not read, like the id being forgotten;
   - each node answers as itself: a reply from an address that answers with another node id does not count;
-  - a live node answers at the id's address. Without one, the id's node may only be down;
+  - a live node answers at the address the `ghost_membership` check found the id at. Without one, the id's node may only be down;
   - no node has a slot migration open with the id;
   - at least one node still lists it.
 - **Sends:** `CLUSTER FORGET <id>` to every node that lists it, all at once, after recording each one. No ghost id's own entry is ever dialled, since its address is a live node's. The action holds every node of the cluster for its few seconds.

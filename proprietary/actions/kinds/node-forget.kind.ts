@@ -10,7 +10,10 @@ import type {
 import { MetricsParser } from '@app/database/parsers/metrics.parser';
 import type { ClusterNode } from '@app/common/types/metrics.types';
 import type { NodeCommandCall } from '../../anomaly-detection/anomaly.service';
-import type { GhostMember } from '../../anomaly-detection/ghost-membership-detector';
+import {
+  canonicalEndpoint,
+  type GhostMember,
+} from '../../anomaly-detection/ghost-membership-detector';
 import type { SlotMoveNode } from '../../placement/placement-runner';
 import type { PlacementPrimaryRead } from '../../placement/placement-support';
 import type { ActionDraft, ActionKindHandler, ActionRunContext } from '../action-kind';
@@ -67,9 +70,11 @@ const shortId = (id: string) => id.slice(0, 8);
 
 const byId = (a: SlotMoveNode, b: SlotMoveNode) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 
-const endpointOf = (address: string) => address.split('@')[0].toLowerCase();
+// `ip:port`, without the cluster bus port, for comparing and for messages.
+const shown = (address: string) => canonicalEndpoint(address) || address;
 
-export function judgeGhost(ghostId: string, read: ClusterViews): GhostJudgement {
+// `endpoint` is the address the detector found the ghost at, as `ip:port`.
+export function judgeGhost(ghostId: string, read: ClusterViews, endpoint: string): GhostJudgement {
   const short = shortId(ghostId);
   for (const node of read.live) {
     // A member the seed marks failed may still know the id and gossip it back when it
@@ -108,10 +113,22 @@ export function judgeGhost(ghostId: string, read: ClusterViews): GhostJudgement 
         blocker: {
           kind: 'unknown',
           nodeId: failed.id,
-          detail: `${node.address} marks ${endpointOf(failed.address)} as failed, so BetterDB cannot check whether it still lists ${short}.`,
+          detail: `${shown(node.address)} marks ${shown(failed.address)} as failed, so BetterDB cannot check whether it still lists ${short}.`,
         },
       };
     }
+  }
+  // A stale twin: a live member now answers at the address the id was found at. Without one,
+  // the node may only be down, waiting to come back. Each node's own line for the id is not
+  // used: a node that already met the new one there shows the id without an address.
+  if (!read.live.some((each) => canonicalEndpoint(each.address) === endpoint)) {
+    return {
+      ok: false,
+      blocker: {
+        kind: 'stale',
+        detail: `No live node is at ${short}'s address ${endpoint}, so it may only be down.`,
+      },
+    };
   }
   // Every member must be checked: one only other nodes list may still know the id.
   if (read.unlisted.length > 0) {
@@ -132,7 +149,7 @@ export function judgeGhost(ghostId: string, read: ClusterViews): GhostJudgement 
         ok: false,
         blocker: {
           kind: 'stale',
-          detail: `${follower.address} is still a replica of ${short}. Reattach it to a live primary first.`,
+          detail: `${shown(follower.address)} is still a replica of ${short}. Reattach it to a live primary first.`,
         },
       };
     }
@@ -147,27 +164,16 @@ export function judgeGhost(ghostId: string, read: ClusterViews): GhostJudgement 
         ok: false,
         blocker: {
           kind: 'stale',
-          detail: `${endpointOf(migrating.address)} has a slot migration open with ${short}. Close it first.`,
+          detail: `${shown(migrating.address)} has a slot migration open with ${short}. Close it first.`,
         },
       };
     }
     const line = lines.find((each) => each.id === ghostId);
     if (!line) continue;
-    // A stale twin: a live member now answers at the id's address. Without one, the node may
-    // only be down, waiting to come back.
-    if (!read.live.some((each) => endpointOf(each.address) === endpointOf(line.address))) {
-      return {
-        ok: false,
-        blocker: {
-          kind: 'stale',
-          detail: `No live node is at ${short}'s address ${endpointOf(line.address)}, so it may only be down.`,
-        },
-      };
-    }
     if (line.slots.length > 0) {
       return {
         ok: false,
-        blocker: { kind: 'stale', detail: `${node.address} shows ${short} owning slots.` },
+        blocker: { kind: 'stale', detail: `${shown(node.address)} shows ${short} owning slots.` },
       };
     }
     // `noaddr` alone is not enough: a live node whose old address another node took is
@@ -177,7 +183,7 @@ export function judgeGhost(ghostId: string, read: ClusterViews): GhostJudgement 
         ok: false,
         blocker: {
           kind: 'stale',
-          detail: `${node.address} does not mark ${short} as failed.`,
+          detail: `${shown(node.address)} does not mark ${short} as failed.`,
         },
       };
     }
@@ -334,7 +340,7 @@ export class NodeForgetKind implements ActionKindHandler {
     const drafts: ActionDraft[] = [];
     for (const { finding } of held) {
       for (const ghostId of finding.ghostIds) {
-        const judgement = judgeGhost(ghostId, read);
+        const judgement = judgeGhost(ghostId, read, finding.endpoint);
         if (!judgement.ok) continue;
         drafts.push(this.draftOf(finding, ghostId, ghostIds, read.live, judgement.listers));
       }
@@ -389,7 +395,7 @@ export class NodeForgetKind implements ActionKindHandler {
     } catch {
       return [{ kind: 'unknown', detail: 'Could not read the cluster nodes.' }];
     }
-    const judgement = judgeGhost(payload.ghostId, read);
+    const judgement = judgeGhost(payload.ghostId, read, payload.endpoint);
     if (!judgement.ok) return blocked(judgement);
     const outside = this.outsideApproval(action, read, judgement.listers);
     if (outside.length > 0) return outside;
@@ -438,16 +444,12 @@ export class NodeForgetKind implements ActionKindHandler {
 
   async inPlace(action: Action): Promise<boolean | null> {
     const payload = action.payload as NodeForgetPayload;
-    try {
-      const read = await this.readViews(
-        action.connectionId,
-        this.ghostIdsOf(action.connectionId, payload.ghostIds),
-      );
-      const listers = this.listersOf(payload.ghostId, read);
-      return listers === null ? null : listers.length === 0;
-    } catch {
-      return null;
-    }
+    const listers = await this.listersNow(
+      action.connectionId,
+      payload.ghostId,
+      this.ghostIdsOf(action.connectionId, payload.ghostIds),
+    );
+    return listers === null ? null : listers.length === 0;
   }
 
   // Null when a node could not be read.
@@ -499,7 +501,7 @@ export class NodeForgetKind implements ActionKindHandler {
         `Could not read the cluster nodes (${err instanceof Error ? err.message : String(err)}); nothing was sent.`,
       );
     }
-    const judgement = judgeGhost(payload.ghostId, read);
+    const judgement = judgeGhost(payload.ghostId, read, payload.endpoint);
     if (!judgement.ok) return nothingSent(`${judgement.blocker.detail} Nothing was sent.`);
     const blockers = [
       ...this.outsideApproval(action, read, judgement.listers),
@@ -592,6 +594,10 @@ export class NodeForgetKind implements ActionKindHandler {
     );
     let ms = Number.POSITIVE_INFINITY;
     for (const [index, reply] of replies.entries()) {
+      if (reply.status === 'reply_error') {
+        this.refused.note(connectionId, 'CONFIG GET', reply.message);
+        this.supportCache.clear(connectionId);
+      }
       if (reply.status !== 'replied') return { unreadable: nodes[index] };
       const raw = configValueOf(reply.reply, 'cluster-blacklist-ttl');
       if (raw === null) {
