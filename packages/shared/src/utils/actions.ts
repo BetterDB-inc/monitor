@@ -7,6 +7,7 @@ import type {
   ConfigSetPayload,
   MigrationCancelPayload,
   NativeActionKind,
+  NodeForgetPayload,
 } from '../types/actions.types';
 
 const SlotRangeSchema = z.tuple([z.number().int().min(0), z.number().int().min(0)]);
@@ -35,6 +36,14 @@ export const ConfigSetPayloadSchema = z.object({
   targets: z.record(z.string(), z.string()).optional(),
 });
 
+export const NodeForgetPayloadSchema = z.object({
+  ghostId: z.string().min(1),
+  ghostIds: z.array(z.string().min(1)),
+  endpoint: z.string(),
+  liveId: z.string(),
+  nodes: z.array(z.object({ nodeId: z.string().min(1), address: z.string() })),
+});
+
 export const ActionNodeResultSchema = z.object({
   nodeId: z.string(),
   address: z.string(),
@@ -55,6 +64,7 @@ export function parseActionPayload(kind: NativeActionKind, value: unknown): Acti
   if (kind === 'migration_cancel') {
     return MigrationCancelPayloadSchema.parse(value) as MigrationCancelPayload;
   }
+  if (kind === 'node_forget') return NodeForgetPayloadSchema.parse(value) as NodeForgetPayload;
   return ConfigSetPayloadSchema.parse(value) as ConfigSetPayload;
 }
 

@@ -1,6 +1,7 @@
 import type {
   Action,
   NativeActionKind,
+  NodeForgetPayload,
   OutcomeActionKind,
   OutcomeRecord,
   OutcomeVerdict,
@@ -11,12 +12,23 @@ import { outcomeId } from '../outcome-source';
 const KINDS: Record<NativeActionKind, OutcomeActionKind> = {
   config_set: 'config_change',
   migration_cancel: 'migration_cancel',
+  node_forget: 'node_forget',
 };
 
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`;
 
 function succeededDetail(action: Action): string {
   if (action.kind === 'migration_cancel') return 'The stuck migration stopped.';
+  if (action.kind === 'node_forget') {
+    const sent = (action.result?.nodes ?? []).filter((node) => node.status === 'done').length;
+    const ghost = (action.payload as NodeForgetPayload).ghostId.slice(0, 8);
+    // A run finished after a restart was found in place, without its own check after sending.
+    if (action.result?.verified !== true) {
+      return `The run was finished after an interruption: the nodes read then no longer listed ${ghost}, but the run's own check of every node did not run.`;
+    }
+    if (sent === 0) return `Every node had already forgotten ${ghost}; nothing was changed.`;
+    return `Forgot ${ghost} on ${plural(sent, 'node')}; no node listed it right after.`;
+  }
   const nodes = action.result?.nodes ?? [];
   // A run found in place after a restart can hold a node that was sent the command but whose
   // answer was never stored: it counts as set.
@@ -28,11 +40,20 @@ function succeededDetail(action: Action): string {
   return 'Values now match.';
 }
 
+// A forget counts as improved when BetterDB sent it to a node and the run itself read every
+// node afterwards. A run found in place after a restart, or one where every node had already
+// forgotten the id, is not measured.
+function verdictOfSucceeded(action: Action): OutcomeVerdict {
+  if (action.kind !== 'node_forget') return 'not_measured';
+  const sent = (action.result?.nodes ?? []).some((node) => node.status === 'done');
+  return sent && action.result?.verified === true ? 'improved' : 'not_measured';
+}
+
 function judged(action: Action): { verdict: OutcomeVerdict; detail: string } {
   if (action.revertedBy !== null) return { verdict: 'reverted', detail: 'Reverted.' };
   switch (action.state) {
     case 'succeeded':
-      return { verdict: 'not_measured', detail: succeededDetail(action) };
+      return { verdict: verdictOfSucceeded(action), detail: succeededDetail(action) };
     case 'failed':
       return { verdict: 'failed', detail: action.message || 'The action failed.' };
     default:

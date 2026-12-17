@@ -323,6 +323,12 @@ export const envSchema = z
       .transform((v) => v === 'true')
       .describe('Allow admins to approve recommended config changes on the Actions page'),
 
+    BETTERDB_TOPOLOGY_ACTIONS: z
+      .string()
+      .default('false')
+      .transform((v) => v === 'true')
+      .describe('Allow admins to approve changes to cluster membership on the Actions page'),
+
     // Version check configuration
     VERSION_CHECK_INTERVAL_MS: z.coerce.number().int().min(60000).default(3600000),
 

@@ -1153,6 +1153,8 @@ export class AnomalyService
   // doesn't alert, `active` dedupes the alert once the gate has fired.
   private ghostMemberFirstSeen = new Map<string, Map<string, number>>();
   private activeGhostMembers = new Map<string, Set<string>>();
+  // The findings of the latest read, by signature, for the actions that fix them.
+  private ghostMemberFindings = new Map<string, Map<string, GhostMember>>();
   // Ghost-membership Layer 2 (valkey#2788): per-connection CLUSTER NODES
   // membership history, the only way to see a FORGET-then-rejoin — no single
   // snapshot distinguishes a resurrected node from an ordinary member.
@@ -10111,10 +10113,16 @@ export class AnomalyService
     nodes: ClusterNode[],
   ): Promise<void> {
     try {
+      const findings = detectGhostMembers(nodes);
+      const held = this.liveScopeState(
+        this.connectionClaims(this.ghostMemberFindings, scope, () => new Map<string, GhostMember>()),
+      );
+      held.clear();
+      for (const finding of findings) held.set(ghostMemberSignature(finding), finding);
       await this.applyTopologyPersistenceGate({
         ctx,
         timestamp,
-        findings: detectGhostMembers(nodes),
+        findings,
         signatureOf: ghostMemberSignature,
         scope,
         firstSeenByConn: this.ghostMemberFirstSeen,
@@ -11953,6 +11961,7 @@ export class AnomalyService
       this.activeHostnameStaleness,
       this.ghostMemberFirstSeen,
       this.activeGhostMembers,
+      this.ghostMemberFindings,
       this.ghostHistories,
       this.ghostHistoryReaders,
       this.failoverChurnState,
@@ -13494,6 +13503,38 @@ export class AnomalyService
 
   stuckSlotMigrations(connectionId: string): SlotMigrationFinding[] {
     return [...(this.stuckSlotMigrationFindings.get(connectionId) ?? [])];
+  }
+
+  /**
+   * Stale-twin ghost memberships (valkey#1757) of the cluster this connection belongs to
+   * that have been alerted, i.e. passed the re-MEET grace window, with when each was first
+   * seen. The other ghost reasons are left out: CLUSTER FORGET is not their fix.
+   */
+  ghostMembers(connectionId: string): { finding: GhostMember; since: number }[] {
+    // The reader may be another connection of the cluster: its findings sit under the
+    // cluster's key, which a seed with no topology read of its own finds through identity.
+    const scope = this.clusterScopes.get(connectionId) ?? this.clusterScopeOf(connectionId);
+    const held = this.ghostMemberFindings.get(scope);
+    const active = this.activeGhostMembers.get(scope);
+    const firstSeen = this.ghostMemberFirstSeen.get(scope);
+    if (!held || !active || !firstSeen) return [];
+    return [...held].flatMap(([signature, finding]) => {
+      const since = firstSeen.get(signature);
+      return finding.reason === 'stale_twin' && active.has(signature) && since !== undefined
+        ? [{ finding, since }]
+        : [];
+    });
+  }
+
+  /** The cluster's members as the seed lists them, without the slot migration scan. */
+  async readClusterMembers(connectionId: string): Promise<SlotMoveNode[]> {
+    const discovery = this.clusterDiscovery;
+    if (!discovery) throw new Error('the monitor does not connect to the cluster nodes directly');
+    return discovery.discoverNodesIsolated(connectionId, AnomalyService.FANOUT_COMMAND_TIMEOUT_MS);
+  }
+
+  isRaftCluster(connectionId: string): boolean | null {
+    return this.raftMode.get(connectionId) ?? null;
   }
 
   isSlotMigrationStuck(connectionId: string, jobName: string): boolean | null {

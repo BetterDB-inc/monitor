@@ -3,11 +3,20 @@ import type { PlacementMode } from './placement.types';
 
 export type ActionMode = PlacementMode;
 
-export type NativeActionKind = 'migration_cancel' | 'config_set';
+export type NativeActionKind = 'migration_cancel' | 'config_set' | 'node_forget';
 export type ActionKind = NativeActionKind | 'slot_move';
 
-export const NATIVE_ACTION_KINDS: readonly NativeActionKind[] = ['migration_cancel', 'config_set'];
-export const ACTION_KINDS: readonly ActionKind[] = ['slot_move', 'migration_cancel', 'config_set'];
+export const NATIVE_ACTION_KINDS: readonly NativeActionKind[] = [
+  'migration_cancel',
+  'config_set',
+  'node_forget',
+];
+export const ACTION_KINDS: readonly ActionKind[] = [
+  'slot_move',
+  'migration_cancel',
+  'config_set',
+  'node_forget',
+];
 
 export const ACTION_MODES: readonly ActionMode[] = ['observe', 'recommend', 'approve', 'auto'];
 export const ACTION_DEFAULT_MODE: ActionMode = 'recommend';
@@ -66,7 +75,9 @@ export type ActionSupportReason =
   | 'flag_off'
   | 'memory_storage'
   | 'no_sign_in'
-  | 'agent_connection';
+  | 'agent_connection'
+  | 'raft'
+  | 'needs_node_access';
 
 export interface ActionSupportIssue {
   reason: ActionSupportReason;
@@ -131,6 +142,18 @@ export interface ConfigSetPayload {
   targets?: Record<string, string>;
 }
 
+// A node id that other nodes still list as failed after a node was replaced at its address.
+export interface NodeForgetPayload {
+  ghostId: string;
+  // Every ghost id on the cluster when this was proposed. Their entries carry the address of
+  // the live node there, so none of them is ever dialled.
+  ghostIds: string[];
+  endpoint: string;
+  liveId: string;
+  // The nodes that listed the ghost id when this was proposed.
+  nodes: { nodeId: string; address: string }[];
+}
+
 export interface ActionIgnore {
   connectionId: string;
   kind: NativeActionKind;
@@ -143,7 +166,7 @@ export interface ActionIgnoreView extends ActionIgnore {
   label: string;
 }
 
-export type ActionPayload = MigrationCancelPayload | ConfigSetPayload;
+export type ActionPayload = MigrationCancelPayload | ConfigSetPayload | NodeForgetPayload;
 
 export interface Action {
   id: string;
