@@ -61,6 +61,7 @@ function setup(
     nodes?: SlotMoveNode[];
     servers?: PlacementPrimaryRead[];
     primaryVersion?: string | null;
+    replicaVersion?: string;
     replicaLink?: string;
     script?: (args: readonly string[], nodeId: string) => NodeCommandCall | undefined;
   } = {},
@@ -97,7 +98,12 @@ function setup(
       const scripted = options.script?.(args, target.id);
       if (scripted) return scripted;
       if (args[0] === 'INFO' && args[1] === 'server') {
-        const version = options.primaryVersion === undefined ? '9.1.0' : options.primaryVersion;
+        const version =
+          target.id === REPLICA && options.replicaVersion
+            ? options.replicaVersion
+            : options.primaryVersion === undefined
+              ? '9.1.0'
+              : options.primaryVersion;
         return {
           status: 'replied',
           reply: `# Server\r\nredis_version:7.2.4\r\n${version ? `valkey_version:${version}\r\n` : ''}`,
@@ -244,6 +250,7 @@ describe('SlotStateResetKind', () => {
       ['the primary runs Valkey 7.2', { primaryVersion: '7.2.5' }],
       ['the primary is not Valkey', { primaryVersion: null }],
       ['the replica is not in sync with its primary', { replicaLink: 'down' }],
+      ['the replica runs Valkey 7.2', { replicaVersion: '7.2.5' }],
       ['no flags left', { lines: { replicaMarkers: '' } }],
       ['no finding', { findings: [] }],
     ])('proposes nothing when %s', async (_name, options) => {

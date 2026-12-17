@@ -250,6 +250,22 @@ export class SlotStateResetKind implements ActionKindHandler {
         primary.id,
       );
     }
+    // The primary passes it on only to a replica of Valkey 8.0 or later as well.
+    const replicaServer = await this.deps.cluster.callNode(connectionId, replica, [
+      'INFO',
+      'server',
+    ]);
+    const replicaValkey =
+      replicaServer.status === 'replied' ? infoField(replicaServer.reply, 'valkey_version') : null;
+    if (replicaValkey === null || !setSlotReachesReplicas({ valkey_version: replicaValkey })) {
+      return blocked(
+        'unknown',
+        replicaServer.status === 'replied'
+          ? `${shown(replica.address)} runs ${replicaValkey ? `Valkey ${replicaValkey}` : 'a server other than Valkey'}; a primary passes CLUSTER SETSLOT only to replicas of Valkey 8.0 or later.`
+          : `Could not read the server version of ${shown(replica.address)}.`,
+        replica.id,
+      );
+    }
     const link = await this.deps.cluster.callNode(connectionId, replica, ['INFO', 'replication']);
     const linkStatus =
       link.status === 'replied' ? infoField(link.reply, 'master_link_status') : null;

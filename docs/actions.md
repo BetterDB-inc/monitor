@@ -104,7 +104,7 @@ After slots move between primaries, a replica can keep reporting some of them as
 - **Proposes,** for each such replica, when fresh reads show that:
   - the replica answers as itself and is still a replica, and its primary answers as itself; neither is marked `fail` in the cluster's node list or in their own replies;
   - the primary's own line shows no slot migrating or importing, and the slot migrations of the primary were read and none is running;
-  - the primary runs Valkey 8.0 or later, and the replica is in sync with it (`master_link_status:up`): a primary passes `SETSLOT` only to replicas in sync.
+  - the primary and the replica run Valkey 8.0 or later, and the replica is in sync with it (`master_link_status:up`): a primary passes `SETSLOT` only to such replicas.
 
   The primary need not own the slots: the replica of the old owner keeps the migrating flag of a slot its primary gave away.
 - **Sends:** `CLUSTER SETSLOT <slot> STABLE TIMEOUT 1000` to the primary, one command per flagged slot, recording each, and reads the primary's own line again before each one. The primary passes each one on to every replica in sync with it and waits up to a second for them, so all of them lose a flag for that slot; none of them should have one while the primary has none. A primary that answers `NOREPLICAS` had already passed the command on, so the run records it as **maybe sent**. The action holds the replica and its primary for its few seconds.
