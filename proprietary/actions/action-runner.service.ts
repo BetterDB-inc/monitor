@@ -193,6 +193,15 @@ export class ActionRunnerService implements OnModuleInit, OnModuleDestroy {
       if (expired) await this.recordEnd(expired);
       return false;
     }
+    // An action Auto approved runs only while that grant holds.
+    if (action.startedBy === 'auto' && !(await this.actions.autoGrantHolds(action, handler))) {
+      const expired = await this.storage.transitionAction(action.id, ['approved'], {
+        state: 'expired',
+        message: 'Auto was turned off for this kind before it started.',
+      });
+      if (expired) await this.recordEnd(expired);
+      return false;
+    }
     const gate = await this.actions.gateFor(action, handler, { ignoreMode: true });
     const gateDecisions = [...action.gateDecisions, gate];
     if (!gate.allowed) {

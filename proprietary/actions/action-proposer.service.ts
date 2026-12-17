@@ -79,7 +79,11 @@ export class ActionProposerService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async proposeFor(connectionId: string, handler: ActionKindHandler, now: number) {
+    // Auto starts nothing in a pass whose breaker check failed: a drop it could not store
+    // must not let a third action through.
+    let autoChecked = true;
     await this.actions.checkAuto(connectionId, handler, now).catch((err: unknown) => {
+      autoChecked = false;
       this.logger.warn(
         `Could not check Auto for ${handler.kind} on ${connectionId}: ${errorText(err)}`,
       );
@@ -144,7 +148,7 @@ export class ActionProposerService implements OnModuleInit, OnModuleDestroy {
         message: 'Nobody decided in time.',
       });
     }
-    if (effective === 'auto' && record.autoOptIn) {
+    if (autoChecked && effective === 'auto' && record.autoOptIn) {
       await this.autoStart(connectionId, handler, record.autoOptIn.at, now);
     }
   }
@@ -157,6 +161,8 @@ export class ActionProposerService implements OnModuleInit, OnModuleDestroy {
     optInAt: number,
     now: number,
   ): Promise<void> {
+    // One read of the pace for the pass: a cluster-wide hold holds every proposal.
+    if ((await this.actions.autoPace(connectionId, now)) !== null) return;
     const proposed = (await this.proposedOf(connectionId, handler)).sort(
       (a, b) => a.createdAt - b.createdAt,
     );

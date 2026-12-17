@@ -74,6 +74,9 @@ describe('nativeAutoDrop', () => {
           { reason: 'not_connected', detail: 'Down.' },
           { reason: 'auto_flag_off', detail: 'Off.' },
           { reason: 'acl', detail: 'NOPERM.' },
+          // Both are also reported before the first read of the cluster after a start.
+          { reason: 'raft', detail: 'CLUSTER INFO not read yet.' },
+          { reason: 'not_cluster', detail: 'Probe failed.' },
         ],
         recent,
         now,
@@ -110,6 +113,9 @@ async function autoKit(): Promise<Kit> {
   return k;
 }
 
+// A pass a moment after the opt-in: a proposal made in the same millisecond does not count.
+const later = () => Date.now() + 1_000;
+
 const turnOn = (k: Kit) => k.service.setMode('seed', 'config_set', 'auto', adminRequest(), 'prod');
 
 describe('choosing Auto', () => {
@@ -138,6 +144,17 @@ describe('choosing Auto', () => {
       issues: [{ reason: 'no_sign_in', detail: 'Sign in.' }],
       maxMode: 'recommend',
     });
+    expect(await turnOn(k)).toMatchObject({ status: 'mode_unavailable', blockedBy: 'no_sign_in' });
+  });
+
+  it('needs a person signed in to the web app, not a token or the CLI', async () => {
+    const k = await autoKit();
+    const token = { ...adminRequest(), actor: { ...adminRequest().actor, via: 'token' as const } };
+    expect(await k.service.setMode('seed', 'config_set', 'auto', token, 'prod')).toMatchObject({
+      status: 'mode_unavailable',
+      blockedBy: 'no_sign_in',
+    });
+    k.support.signIn.mockReturnValue(false);
     expect(await turnOn(k)).toMatchObject({ status: 'mode_unavailable', blockedBy: 'no_sign_in' });
   });
 
@@ -195,7 +212,7 @@ describe('Auto in the proposer', () => {
     const k = await autoKit();
     await turnOn(k);
     k.handlers[0].discover.mockResolvedValue([draft('config:p')]);
-    await proposer(k).tick(Date.now());
+    await proposer(k).tick(later());
     const [action] = await stored(k);
     expect(action).toMatchObject({
       state: 'approved',
@@ -225,8 +242,8 @@ describe('Auto in the proposer', () => {
       pingP50Ms: {},
     });
     const run = proposer(k);
-    await run.tick(Date.now());
-    await run.tick(Date.now());
+    await run.tick(later());
+    await run.tick(later());
     const [action] = await stored(k);
     expect(action.state).toBe('proposed');
     expect(action.gateDecisions).toHaveLength(1);
@@ -242,7 +259,7 @@ describe('Auto in the proposer', () => {
       draft('config:p'),
       draft('config:q', { nodeIds: ['n3'] }),
     ]);
-    await proposer(k).tick(Date.now());
+    await proposer(k).tick(later());
     const states = (await stored(k)).map((each) => each.state).sort();
     expect(states).toEqual(['approved', 'proposed']);
   });
@@ -253,18 +270,68 @@ describe('Auto in the proposer', () => {
     await k.service.setMode('seed', 'config_set', 'approve', adminRequest());
     await proposer(k).tick(Date.now() - 60_000);
     await turnOn(k);
-    await proposer(k).tick(Date.now());
+    await proposer(k).tick(later());
     expect((await stored(k)).map((each) => each.state)).toEqual(['proposed']);
+  });
+
+  it('does not approve when the mode was lowered while the gate was read', async () => {
+    const k = await autoKit();
+    await turnOn(k);
+    k.handlers[0].discover.mockResolvedValue([draft('config:p')]);
+    k.handlers[0].validate.mockImplementation(async () => {
+      await k.storage.saveActionMode('seed', 'config_set', 'approve', Date.now());
+      return [];
+    });
+    await proposer(k).tick(later());
+    expect((await stored(k)).map((each) => each.state)).toEqual(['proposed']);
+  });
+
+  it('starts nothing in a pass whose breaker check failed', async () => {
+    const k = await autoKit();
+    await turnOn(k);
+    k.handlers[0].discover.mockResolvedValue([draft('config:p')]);
+    const check = jest
+      .spyOn(k.service, 'checkAuto')
+      .mockRejectedValueOnce(new Error('storage down'));
+    await proposer(k).tick(later());
+    expect((await stored(k)).map((each) => each.state)).toEqual(['proposed']);
+    check.mockRestore();
+    await proposer(k).tick(later());
+    expect((await stored(k)).map((each) => each.state)).toEqual(['approved']);
   });
 
   it('approved by an admin, an action is not counted as started by Auto', async () => {
     const k = await autoKit();
     k.handlers[0].discover.mockResolvedValue([draft('config:p')]);
     await k.service.setMode('seed', 'config_set', 'approve', adminRequest());
-    await proposer(k).tick(Date.now());
+    await proposer(k).tick(later());
     const [action] = await stored(k);
     const result = await k.service.approve('seed', action.id, {}, adminRequest());
     expect(result).toMatchObject({ status: 'approved', action: { startedBy: 'approval' } });
+  });
+});
+
+describe('an action Auto approved', () => {
+  it('does not run once an admin lowered the mode', async () => {
+    const k = await autoKit();
+    await turnOn(k);
+    k.handlers[0].discover.mockResolvedValue([draft('config:p')]);
+    await new ActionProposerService(k.storage, k.service, {
+      list: () => [{ id: 'seed', isConnected: true }],
+    }).tick(later());
+    expect((await k.storage.listActions('seed', {})).items[0].state).toBe('approved');
+    await k.service.setMode('seed', 'config_set', 'approve', adminRequest());
+    await new ActionRunnerService(
+      k.storage,
+      k.service,
+      k.activity as unknown as ActivityService,
+    ).tick(Date.now());
+    const [action] = (await k.storage.listActions('seed', {})).items;
+    expect(action).toMatchObject({
+      state: 'expired',
+      message: 'Auto was turned off for this kind before it started.',
+    });
+    expect(k.handlers[0].execute).not.toHaveBeenCalled();
   });
 });
 
@@ -287,8 +354,8 @@ describe('the Auto breaker', () => {
     });
     for (const key of ['config:p', 'config:q']) {
       k.handlers[0].discover.mockResolvedValue([draft(key)]);
-      await proposer.tick(Date.now());
-      await run.tick(Date.now());
+      await proposer.tick(later());
+      await run.tick(later());
     }
     const [, status] = await k.service.kinds('seed');
     expect(status).toMatchObject({
@@ -314,12 +381,13 @@ describe('the Auto breaker', () => {
         connectionId: 'seed',
         kind: 'config_set',
         reason: 'circuit_breaker',
+        message: expect.stringMatching(/^Auto for Label of config_set was set back to Approve: 2 /),
         instance: { host: '10.0.0.1', port: 6379 },
       }),
     );
     // A new proposal waits for an admin.
     k.handlers[0].discover.mockResolvedValue([draft('config:r')]);
-    await proposer.tick(Date.now());
+    await proposer.tick(later());
     const open = (await k.storage.listActions('seed', { states: ['proposed', 'approved'] })).items;
     expect(open.map((each) => each.state)).toEqual(['proposed']);
   });

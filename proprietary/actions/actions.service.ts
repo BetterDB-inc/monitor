@@ -1,6 +1,5 @@
 import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import {
-  ACTION_APPROVED_TTL_MS,
   ACTION_DEFAULT_MODE,
   ACTION_KINDS,
   ACTION_MODES,
@@ -56,7 +55,7 @@ import { ActionSupportReader, effectiveActionMode, supportIssueMaxMode } from '.
 import { approverOf, SYSTEM_ACTIONS_ACTOR, type ActionRequest } from './action-actor';
 import {
   ACTION_AUTO_PACE_WINDOW_MS,
-  ACTION_BREAKER_WINDOW_MS,
+  ACTION_BREAKER_LOOKBACK_MS,
   ACTIONS_AUTO_FLAG,
   autoPaceHold,
   nativeAutoDrop,
@@ -234,6 +233,11 @@ export class ActionsService {
     if (!this.hasFeature(Feature.ACTIONS_AUTO)) {
       issues.push({ reason: 'tier', detail: 'Auto for actions needs an Enterprise licence.' });
     }
+    // Even a kind an install without sign-in may approve: Auto is a standing grant, made by a
+    // person who signed in.
+    if (!this.supportReader.signIn()) {
+      issues.push({ reason: 'no_sign_in', detail: 'Auto needs a signed-in admin to turn it on.' });
+    }
     return issues;
   }
 
@@ -409,6 +413,14 @@ export class ActionsService {
         (each) => actionModeRank(supportIssueMaxMode(each.reason)) < actionModeRank('auto'),
       ) ?? this.autoSwitchIssues()[0];
     if (issue) return { status: 'mode_unavailable', blockedBy: issue.reason, detail: issue.detail };
+    // Typed by a person in a session, as for slot moves: not by an API token or the CLI.
+    if (request.actor.via !== 'session') {
+      return {
+        status: 'mode_unavailable',
+        blockedBy: 'no_sign_in',
+        detail: 'Auto can only be turned on by an admin signed in to the web app.',
+      };
+    }
     if (confirmName !== this.supportReader.connectionOf(seedId).name) {
       return {
         status: 'bad_mode',
@@ -425,23 +437,46 @@ export class ActionsService {
     return this.kindStatus(seedId, handler.kind);
   }
 
+  // Why Auto may not start another action on the cluster now, or null. The caller checks it
+  // once before it tries its proposals.
+  async autoPace(seedId: string, now: number): Promise<string | null> {
+    const recent = await listAllActions(this.storage, seedId, {
+      createdFrom: now - ACTION_PROPOSAL_TTL_MS - ACTION_AUTO_PACE_WINDOW_MS,
+    });
+    return autoPaceHold(recent, now);
+  }
+
+  // Whether Auto still holds for a kind under the opt-in made at optInAt: the kind in Auto
+  // now, under that same grant. Checked right before an action is approved by Auto and again
+  // before it runs.
+  async autoInForce(seedId: string, handler: ActionKindHandler, optInAt: number): Promise<boolean> {
+    const { effective, record } = await this.effectiveMode(seedId, handler);
+    return effective === 'auto' && record.autoOptIn?.at === optInAt;
+  }
+
+  // Whether the grant an Auto-started action was approved under still holds: the kind is in
+  // Auto now, under an opt-in made before the action. Lowering the mode, a new opt-in, the
+  // install flag or the licence going away all end it.
+  async autoGrantHolds(action: Action, handler: ActionKindHandler): Promise<boolean> {
+    const { effective, record } = await this.effectiveMode(action.connectionId, handler);
+    return (
+      effective === 'auto' && record.autoOptIn !== null && record.autoOptIn.at < action.createdAt
+    );
+  }
+
   // Starts a proposal of a kind in Auto without an admin, through the same gate as an
-  // approval, within the pace. True when it started. Only proposals made after the opt-in
-  // start this way; reverts never do.
+  // approval. True when it started. Only proposals made after the opt-in start this way;
+  // reverts never do. The caller checks the pace first.
   async autoStart(
     action: Action,
     handler: ActionKindHandler,
     optInAt: number,
     now: number,
   ): Promise<boolean> {
-    if (action.state !== 'proposed' || action.revertOf !== null || action.createdAt < optInAt) {
+    if (action.state !== 'proposed' || action.revertOf !== null || action.createdAt <= optInAt) {
       return false;
     }
     if (action.expiresAt <= now) return false;
-    const recent = await listAllActions(this.storage, action.connectionId, {
-      createdFrom: now - ACTION_PROPOSAL_TTL_MS - ACTION_AUTO_PACE_WINDOW_MS,
-    });
-    if (autoPaceHold(recent, now) !== null) return false;
     const gate = await this.gateFor(action, handler, { purpose: 'auto' });
     const gateDecisions = [...action.gateDecisions, gate];
     if (!gate.allowed) {
@@ -464,6 +499,10 @@ export class ActionsService {
       }
       return false;
     }
+    // The grant is read again right before the approval: an admin may have lowered the mode,
+    // or the breaker tripped, while the gate was read.
+    if (await this.checkAuto(action.connectionId, handler, Date.now())) return false;
+    if (!(await this.autoInForce(action.connectionId, handler, optInAt))) return false;
     const approved = await this.storage.transitionAction(action.id, ['proposed'], {
       state: 'approved',
       approvedBy: approverOf(SYSTEM_ACTIONS_ACTOR),
@@ -494,12 +533,11 @@ export class ActionsService {
     const optIn = record.autoOptIn;
     if (record.mode !== 'auto' || !optIn) return false;
     const support = this.supportWithAuto(handler, await handler.support(seedId), record.mode);
+    // Every action of the kind since the opt-in, up to a month back: an action can end long
+    // after it was made, when it is recovered after a restart.
     const recent = await listAllActions(this.storage, seedId, {
       kinds: [handler.kind],
-      createdFrom: Math.max(
-        optIn.at,
-        now - ACTION_BREAKER_WINDOW_MS - ACTION_PROPOSAL_TTL_MS - ACTION_APPROVED_TTL_MS,
-      ),
+      createdFrom: Math.max(optIn.at, now - ACTION_BREAKER_LOOKBACK_MS),
     });
     const drop = nativeAutoDrop({ optInAt: optIn.at, issues: support.issues, recent, now });
     if (!drop) return false;
@@ -528,6 +566,7 @@ export class ActionsService {
         kind: handler.kind,
         reason: drop.reason,
         detail: drop.detail,
+        message: `Auto for ${handler.label} was set back to Approve: ${drop.detail}`,
         timestamp: now,
         instance: { host, port },
       })

@@ -553,6 +553,8 @@ export interface ActionAutoDroppedData {
   kind: string;
   reason: 'circuit_breaker' | 'unsupported';
   detail: string;
+  // The kind and the reason in words, for chat formatters.
+  message: string;
   timestamp: number;
   instance: WebhookInstanceInfo;
 }
