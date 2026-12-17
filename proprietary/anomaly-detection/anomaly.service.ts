@@ -15291,7 +15291,7 @@ export class AnomalyService
     connection_secrets_unreadable:
       'its stored secrets (password, TLS key or SSH material) could not be decrypted. Check that ENCRYPTION_KEY is set to the key the connection was saved with.',
     certificate_auth:
-      'the connection uses certificate auth, and the connection form stores no data-node settings in that mode. Add it through POST /api/connections with nodeUsername "" to check the data nodes with the client certificate, or with nodeUsername/nodePassword for AUTH.',
+      'the connection uses certificate auth, and the connection form stores no data-node settings in that mode. Add it through POST /api/connections with nodeUsername "" to check the data nodes with the client certificate, or with nodeUsername/nodePassword for AUTH. For the connection from the environment, set DB_NODE_USERNAME="" (or DB_NODE_USERNAME/DB_NODE_PASSWORD) and restart instead.',
   };
 
   /**

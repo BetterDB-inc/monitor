@@ -148,14 +148,14 @@ This means:
 | `DB_USERNAME` | No       | `default`   | Valkey/Redis ACL username                   |
 | `DB_PASSWORD` | No       | -           | Valkey/Redis password                       |
 | `DB_TYPE`     | No       | `auto`      | Database type: `auto`, `valkey`, or `redis` |
-| `DB_NODE_USERNAME` | No  | -           | When `DB_HOST` is a Sentinel: the username the primaries and replicas it monitors log in with. An empty value means no username (the `default` user). Unset falls back to `DB_USERNAME` |
-| `DB_NODE_PASSWORD` | No  | -           | When `DB_HOST` is a Sentinel: the data nodes' password. Unset falls back to `DB_PASSWORD` |
+| `DB_NODE_USERNAME` | No  | -           | The username the nodes BetterDB reaches from `DB_HOST` (a Sentinel's primaries and replicas, or a cluster's other nodes) log in with. An empty value means no username (the `default` user). Unset falls back to `DB_USERNAME` |
+| `DB_NODE_PASSWORD` | No  | -           | The password of those nodes. Unset falls back to `DB_PASSWORD` |
 
 BetterDB does not need an admin user. See [Minimum ACL](minimum-acl) for a read-only monitoring user and the features each command enables.
 
-If `DB_HOST` cannot be reached when BetterDB starts, BetterDB keeps retrying in the background (after 5 seconds, then doubling up to once a minute) until it connects, also when the connection was stored on an earlier start. It stops retrying when the database refuses the credentials or the `DB_*` settings cannot work as set (such as certificate authentication without TLS); fix them and restart. A first connection also stops retrying if the same host and port are added as a connection in the UI first.
+If `DB_HOST` cannot be reached when BetterDB starts with no stored connections, BetterDB keeps retrying in the background (after 5 seconds, then doubling up to once a minute) until it connects. It stops when the database refuses the credentials, when the `DB_*` settings cannot work as set (such as certificate authentication without TLS), or when the same host and port are added as a connection in the UI; fix the settings and restart. As before, `DB_HOST` is only used when no connection is stored yet: if another connection is added while the retry is still waiting, a restart does not try `DB_HOST` again, and you add it in the UI. Once the connection from `DB_HOST` has been stored, the health checks reconnect it like any other connection.
 
-`DB_NODE_USERNAME` and `DB_NODE_PASSWORD` apply only to the nodes a Sentinel monitors. When `DB_HOST` is a cluster, its nodes log in with `DB_USERNAME` and `DB_PASSWORD`.
+`DB_NODE_USERNAME` and `DB_NODE_PASSWORD` work like **Data node credentials** in the connection form: the nodes BetterDB connects to from `DB_HOST`, the ones a Sentinel monitors or a cluster's other nodes, log in with them. When only one is set, the other is taken from `DB_USERNAME` or `DB_PASSWORD`. Leave both unset for a cluster whose nodes take the same credentials as `DB_HOST`.
 
 ### Storage Backend
 

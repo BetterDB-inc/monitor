@@ -330,9 +330,6 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
             port: config.port,
             error: errorMsg,
           });
-          // The default stored from the environment on an earlier boot is retried like a
-          // first one: the database may just start after BetterDB.
-          if (config.id === ENV_DEFAULT_ID && !isAuthError) this.scheduleEnvDefaultRetry();
         }
       }
 
@@ -397,11 +394,9 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
   }
 
   private async retryEnvDefaultConnection(): Promise<void> {
-    if (this.destroyed) return;
-    const stored = this.configs.get(ENV_DEFAULT_ID);
-    if (stored && this.connections.get(ENV_DEFAULT_ID)?.isConnected()) return;
+    if (this.destroyed || this.configs.has(ENV_DEFAULT_ID)) return;
     const dbConfig = this.configService.get('database');
-    if (!stored && dbConfig && this.findIdByHostPort(dbConfig.host, dbConfig.port)) {
+    if (dbConfig && this.findIdByHostPort(dbConfig.host, dbConfig.port)) {
       // Added through the UI while we were retrying: that connection owns it now.
       this.logger.log(
         `Stopped retrying the environment connection: ${dbConfig.host}:${dbConfig.port} was added as another connection`,
@@ -409,18 +404,10 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
       return;
     }
     try {
-      if (stored) {
-        // Stored on an earlier boot: reconnect the record that is there.
-        await this.reconnect(ENV_DEFAULT_ID);
-        if (this.destroyed) {
-          await this.connections.get(ENV_DEFAULT_ID)?.disconnect().catch(() => undefined);
-          return;
-        }
-      } else if (!(await this.createEnvDefaultConnection())) {
-        return;
-      }
+      if (!(await this.createEnvDefaultConnection())) return;
+      // Only the environment connection's own error: names are not unique.
       this.startupConnectionErrors = this.startupConnectionErrors.filter(
-        (e) => e.name !== 'Default' && e.name !== stored?.name,
+        (e) => !(e.name === 'Default' && e.host === dbConfig?.host && e.port === dbConfig?.port),
       );
       this.logger.log('Connected to the database from environment configuration after retrying');
     } catch (error) {
@@ -474,21 +461,18 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
       !decryptFailed &&
       (config.username ?? '') === (dbConfig.username ?? '') &&
       (config.password ?? '') === (dbConfig.password ?? '');
-    // Storage reads an empty node credential back as unset, so compare them as '' and keep
-    // the environment's own values in memory below.
+    // An empty value ('' means no username, or no password) is not the same as unset (falls
+    // back to DB_*), and storage keeps the difference.
     const sameNodeCredentials =
       !config.nodePasswordEncrypted &&
-      (config.nodeUsername ?? '') === (dbConfig.nodeUsername ?? '') &&
-      (config.nodePassword ?? '') === (dbConfig.nodePassword ?? '');
-    // What auto-registered children log in with, as addManagedChild derives it: Sentinel data
-    // nodes use DB_NODE_USERNAME/DB_NODE_PASSWORD when set, cluster nodes the seed's own.
-    const childCredentials =
-      config.membership?.source === 'sentinel'
-        ? {
-            username: dbConfig.nodeUsername ?? dbConfig.username,
-            password: dbConfig.nodePassword ?? dbConfig.password,
-          }
-        : { username: dbConfig.username, password: dbConfig.password };
+      config.nodeUsername === dbConfig.nodeUsername &&
+      config.nodePassword === dbConfig.nodePassword;
+    // What auto-registered children log in with, as addManagedChild derives it: the data-node
+    // credentials when set, else the seed's own.
+    const childCredentials = {
+      username: dbConfig.nodeUsername ?? dbConfig.username,
+      password: dbConfig.nodePassword ?? dbConfig.password,
+    };
     const sameChildCredentials =
       !decryptFailed &&
       (config.username ?? '') === (childCredentials.username ?? '') &&
@@ -507,7 +491,7 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
         config.host === dbConfig.host &&
         config.port === dbConfig.port;
       if (same) {
-        return { ...config, nodeUsername: dbConfig.nodeUsername, nodePassword: dbConfig.nodePassword };
+        return config;
       }
       synced = {
         ...config,
@@ -637,13 +621,19 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
       await this.storage.saveConnection(this.encryptConfig(config));
       if (superseded()) {
         await adapter.disconnect().catch(() => undefined);
+        // Leave no stored row behind: the next boot would load it beside the UI's
+        // connection for the same endpoint, and it cannot be removed.
+        await this.storage.deleteConnection(config.id).catch((err) => {
+          this.logger.warn(`Failed to remove the dropped environment connection: ${err instanceof Error ? err.message : err}`);
+        });
         return false;
       }
-      if (config.isDefault && this.defaultId !== null) {
-        // The user picked a default while the record was being stored: keep theirs.
-        config.isDefault = false;
-        await this.storage.saveConnection(this.encryptConfig(config)).catch((err) => {
-          this.logger.warn(`Failed to unmark the environment connection as default: ${err instanceof Error ? err.message : err}`);
+      // The user may have picked, or removed, the default while the record was being stored.
+      const isDefault = this.defaultId === null || this.defaultId === config.id;
+      if (config.isDefault !== isDefault) {
+        config.isDefault = isDefault;
+        await this.storage.updateConnection(config.id, { isDefault }).catch((err) => {
+          this.logger.warn(`Failed to update whether the environment connection is the default: ${err instanceof Error ? err.message : err}`);
         });
       }
       const isFirstConnection = this.configs.size === 0;
@@ -1649,8 +1639,9 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
     if (!dialsDataNodes(seed)) return null;
     if (seed.credentialStatus === 'decryption_failed' || seed.nodePasswordEncrypted) return null;
     if (seed.nodeUsername === undefined && seed.nodePassword === undefined) return null;
-    // Each unset field falls back to the seed's own, as for auto-registered children.
-    return dataNodeCredentialsOf(seed);
+    // The Sentinel's own credentials are never sent to an address it reports. For the
+    // connection from the environment, an unset DB_NODE_* field was already filled from DB_*.
+    return { username: seed.nodeUsername, password: seed.nodePassword };
   }
 
   async addManagedChild(seedId: string, node: DesiredNode): Promise<string> {
@@ -1664,11 +1655,7 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
       name: `${seed.name} · ${node.host}:${node.port}`,
       host: node.host,
       port: node.port,
-      // Data-node credentials are for the nodes a Sentinel monitors; cluster nodes log in
-      // like the seed.
-      ...(node.source === 'sentinel'
-        ? dataNodeCredentialsOf(seed)
-        : { username: seed.username, password: seed.password }),
+      ...dataNodeCredentialsOf(seed),
       dbIndex: 0,
       tls: seed.tls,
       // Discovered nodes sit behind the same PKI as the seed: reuse its CA and

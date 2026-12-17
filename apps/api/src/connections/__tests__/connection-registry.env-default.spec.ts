@@ -189,31 +189,6 @@ describe('ConnectionRegistry env default connection', () => {
       await registry.onModuleDestroy();
     });
 
-    it('retries a default stored on an earlier boot', async () => {
-      adapterFailing(1);
-      const { registry, storage } = build();
-      storage.getConnections.mockResolvedValue([
-        {
-          id: 'env-default',
-          name: 'Default',
-          host: 'valkey.internal',
-          port: 6379,
-          username: 'default',
-          password: 'pw',
-          isDefault: true,
-          createdAt: 1,
-          updatedAt: 1,
-        },
-      ]);
-      await loadConnections(registry);
-      expect(registry.getStartupConnectionErrors()).toHaveLength(1);
-
-      await runRetry(ENV_DEFAULT_RETRY_MIN_MS);
-      expect(registry.getConfig('env-default')).toEqual(expect.objectContaining({ credentialStatus: 'valid' }));
-      expect(registry.getStartupConnectionErrors()).toEqual([]);
-      await registry.onModuleDestroy();
-    });
-
     it('stops retrying when the database refuses the credentials', async () => {
       jest.mocked(UnifiedDatabaseAdapter).mockImplementation(
         () =>
@@ -298,9 +273,51 @@ describe('ConnectionRegistry env default connection', () => {
 
       expect(registry.getDefaultId()).toBe(id);
       expect(registry.getConfig('env-default')).toEqual(expect.objectContaining({ isDefault: false }));
-      expect(storage.saveConnection).toHaveBeenLastCalledWith(
-        expect.objectContaining({ id: 'env-default', isDefault: false }),
+      expect(storage.updateConnection).toHaveBeenCalledWith('env-default', { isDefault: false });
+      await registry.onModuleDestroy();
+    });
+
+    it('removes its stored row when the UI added the endpoint while it was being stored', async () => {
+      adapterFailing(1);
+      const { registry, storage } = build();
+      await loadConnections(registry);
+      (storage as unknown as { deleteConnection: jest.Mock }).deleteConnection = jest.fn().mockResolvedValue(undefined);
+      let stored: () => void = () => undefined;
+      storage.saveConnection.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            stored = resolve;
+          }),
       );
+      await jest.advanceTimersByTimeAsync(ENV_DEFAULT_RETRY_MIN_MS);
+      const id = await registry.addConnection({ name: 'From the UI', host: 'valkey.internal', port: 6379 });
+      stored();
+      await jest.advanceTimersByTimeAsync(0);
+      expect((storage as unknown as { deleteConnection: jest.Mock }).deleteConnection).toHaveBeenCalledWith('env-default');
+      expect(registry.getConfig('env-default')).toBeNull();
+      expect(registry.getConfig(id)).not.toBeNull();
+      await registry.onModuleDestroy();
+    });
+
+    it('becomes the default when the user removed theirs while it was being stored', async () => {
+      adapterFailing(1);
+      const { registry, storage } = build();
+      await loadConnections(registry);
+      const other = await registry.addConnection({ name: 'Other', host: 'other.internal', port: 6379, setAsDefault: true });
+      let stored: () => void = () => undefined;
+      storage.saveConnection.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            stored = resolve;
+          }),
+      );
+      await jest.advanceTimersByTimeAsync(ENV_DEFAULT_RETRY_MIN_MS);
+      (storage as unknown as { deleteConnection: jest.Mock }).deleteConnection = jest.fn().mockResolvedValue(undefined);
+      await registry.removeConnection(other);
+      stored();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(registry.getDefaultId()).toBe('env-default');
+      expect(storage.updateConnection).toHaveBeenCalledWith('env-default', { isDefault: true });
       await registry.onModuleDestroy();
     });
 
@@ -371,29 +388,30 @@ describe('ConnectionRegistry env default connection', () => {
       );
     });
 
-    it('falls back to the seed credentials per field for node fan-out', async () => {
+    it('never sends the Sentinel credentials for a field left unset on a UI connection', () => {
+      const { registry } = build();
+      (registry as unknown as { configs: Map<string, unknown> }).configs.set('ui-sentinel', {
+        id: 'ui-sentinel',
+        name: 'Sentinel',
+        host: 'sentinel.internal',
+        port: 26379,
+        username: 'sentinel-mon',
+        password: 's-pw',
+        nodePassword: 'data-pw',
+      });
+      expect(registry.sentinelDataNodeCredentials('ui-sentinel')).toEqual({
+        username: undefined,
+        password: 'data-pw',
+      });
+    });
+
+    it('sends only the data-node credentials to the data nodes, never the seed ones', async () => {
       adapterFailing(0);
-      const { registry } = build({ port: 26379, username: 'app', password: 's3cret', nodePassword: 'node-pw' });
+      const { registry } = build({ port: 26379, username: 'app', password: 's3cret', nodeUsername: 'app', nodePassword: 'node-pw' });
       await loadConnections(registry);
       expect(registry.sentinelDataNodeCredentials('env-default')).toEqual({ username: 'app', password: 'node-pw' });
       await registry.onModuleDestroy();
     });
-
-    it('keeps cluster children of the env default on the seed credentials', async () => {
-      const { registry, storage } = build({ port: 6379, nodeUsername: 'monitor', nodePassword: 'node-pw' });
-      const child = {
-        id: 'child-1',
-        name: 'Default · valkey-0:6379',
-        host: 'valkey-0',
-        port: 6379,
-        username: 'default',
-        password: 'pw',
-        membership: { seedId: 'env-default', origin: 'auto', nodeId: 'n1', source: 'cluster' },
-      };
-      expect(await sync(registry, child)).toBe(child);
-      expect(storage.saveConnection).not.toHaveBeenCalled();
-    });
-
     it('does not store the node password in plaintext when the stored one cannot be decrypted', async () => {
       const { registry, storage } = build({ port: 26379, password: '', nodePassword: 'node-pw' });
       const synced = await sync(registry, {
@@ -410,20 +428,21 @@ describe('ConnectionRegistry env default connection', () => {
       expect(storage.saveConnection).not.toHaveBeenCalled();
     });
 
-    it('does not rewrite a stored default over empty data-node credentials storage read back as unset', async () => {
+    it('does not rewrite a stored default whose empty data-node credentials match', async () => {
       const { registry, storage } = build({ port: 26379, nodeUsername: '', nodePassword: '' });
-      const synced = await sync(registry, {
+      const stored = {
         id: 'env-default',
         name: 'Default',
         host: 'sentinel.internal',
         port: 26379,
         username: 'default',
         password: 'pw',
-      });
-      expect(synced).toEqual(expect.objectContaining({ nodeUsername: '', nodePassword: '' }));
+        nodeUsername: '',
+        nodePassword: '',
+      };
+      expect(await sync(registry, stored)).toBe(stored);
       expect(storage.saveConnection).not.toHaveBeenCalled();
     });
-
     it('leaves children on the seed credentials when they are unset', async () => {
       const { registry, storage } = build({ port: 26379 });
       const child = {
