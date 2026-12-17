@@ -548,7 +548,7 @@ describe('runConfigRollout', () => {
 describe('runConfigRollout on a revert', () => {
   const reverting = { mode: 'revert' as const, nodes: [entry('n1', 'yes'), entry('n2', 'yes')] };
   const unknownFile =
-    'Not written to the config file. A restart keeps this value only if the config file holds it; run CONFIG REWRITE or set it in your configuration to be sure.';
+    'Not written to the config file. A restart keeps this value only if the config file holds it; to be sure, set it in your configuration, or run CONFIG REWRITE, which writes the whole running configuration.';
 
   it('does not claim the value survives a restart when it was not written', async () => {
     const { run } = setup({
@@ -597,11 +597,11 @@ describe('runConfigRollout on a revert', () => {
     expect(result.verified).toBe(false);
     expect(sent.some(([, command]) => command === 'CONFIG REWRITE')).toBe(false);
     expect(result.warnings).toEqual([
-      'Not every node was set back, so nothing was written to the config file. 10.0.0.1:6379 keeps the value set back only if the config file holds it when that node restarts.',
+      'Not every node was set back, so nothing was written to the config file. 10.0.0.1:6379 goes back to the value this undoes when that node restarts.',
     ]);
   });
 
-  it('points to reverting the original again for nodes it may have changed', async () => {
+  it('asks to check a node it may have changed', async () => {
     const { run } = setup({
       values: { n1: 'yes', n2: 'yes' },
       script: (args) =>
@@ -610,7 +610,7 @@ describe('runConfigRollout on a revert', () => {
     });
     const warnings = (await run()).warnings;
     expect(warnings[0]).toBe(
-      '10.0.0.1:6379 may have been changed too: the command was sent and the new value could not be read back. Revert the original action again to retry that node, or check its value.',
+      '10.0.0.1:6379 may have been changed too: the command was sent and the new value could not be read back. Check its value.',
     );
   });
 });
