@@ -38,6 +38,8 @@ import { CONFIG_ACTIONS_FLAG } from './config-set.kind';
 
 // The replica output buffer is proposed once its pressure has been held this long.
 export const CONFIG_TUNE_HOLD_MS = 10 * 60_000;
+// A loop, not a burst: the pressured replica was cut off and came back at least this often.
+export const CONFIG_TUNE_MIN_CUT_OFFS = 2;
 // After a raise ran, or failed, the same tune waits this long: the buffers settle on the next
 // full sync, and the outcome is judged over it.
 export const CONFIG_TUNE_SETTLE_MS = 24 * 60 * 60_000;
@@ -192,6 +194,7 @@ export class ConfigTuneKind implements ActionKindHandler {
       .filter(
         (each) =>
           now - each.since >= CONFIG_TUNE_HOLD_MS &&
+          each.cutOffs >= CONFIG_TUNE_MIN_CUT_OFFS &&
           (limit === null || sameLimit(each.limit, limit)),
       );
   }
@@ -392,7 +395,7 @@ export class ConfigTuneKind implements ActionKindHandler {
       },
     };
     const reason = [
-      `A replica's output buffer on ${pressured.join(', ')} has been at the limit for at least 10 minutes, so a full sync can be cut off and start again in a loop.`,
+      `A replica of ${pressured.join(', ')} has been cut off at the output buffer limit and synced again, over and over, for at least 10 minutes: a full-sync loop.`,
       `The replica limit is ${sizeText(read.limit.hard)} hard and ${sizeText(read.limit.soft)} soft for ${read.limit.seconds} s on every node; this doubles it to ${sizeText(raised.hard)} and ${sizeText(raised.soft)}, at most 1 GiB.`,
       tightest
         ? `The primary with the least room, ${tightest.address}, has ${sizeText(tightest.maxmemory - tightest.used)} free under maxmemory for ${tightest.replicas} replica buffer${tightest.replicas === 1 ? '' : 's'}.`
@@ -453,7 +456,7 @@ export class ConfigTuneKind implements ActionKindHandler {
     // held long enough yet: wait.
     if (this.heldAt(action.connectionId, read.limit, now).length === 0) {
       return unknown(
-        'The replica output buffers have not been held at this limit for 10 minutes since they came back.',
+        'The replicas have not been in a full-sync loop at this limit for 10 minutes since it came back.',
       );
     }
     const raised = raisedReplicaLimit(read.limit);

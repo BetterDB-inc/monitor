@@ -19577,6 +19577,7 @@ describe('AnomalyService', () => {
         nodeAddr: expect.stringMatching(/:\d+$/),
         since: first,
         lastAt,
+        cutOffs: 0,
         limit: { hard: HARD, soft: 64 * MB, seconds: 60 },
       });
       expect(service.cobPressure('conn-1')).toEqual([held(first)]);
@@ -19594,6 +19595,20 @@ describe('AnomalyService', () => {
       now += 5 * 60_000 + 1;
       await poll();
       expect(service.cobPressure('conn-1')).toEqual([]);
+    });
+
+    it('counts a pressured replica cut off while sync_full rose, the loop config_tune is for', async () => {
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(HARD * 0.95)));
+      await poll();
+      // The pressured replica vanished and a full sync started: a cut-off.
+      now += 5_000;
+      (dbClient.getInfoParsed as jest.Mock).mockResolvedValue({
+        ...replicatedInfo(),
+        replication: { connected_slaves: '1', sync_full: '2' },
+      });
+      dbClient.getClients = jest.fn().mockResolvedValue([]);
+      await poll();
+      expect(service.cobPressure('conn-1')).toEqual([expect.objectContaining({ cutOffs: 1 })]);
     });
 
     it('holds for config_tune over the soft limit itself, not over 60% of it', async () => {

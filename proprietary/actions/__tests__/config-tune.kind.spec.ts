@@ -37,6 +37,8 @@ function setup(
     memory?: { maxmemory: number; used: number; replicas: number };
     actions?: Action[];
     ignores?: string[];
+    // How often the hold saw a pressured replica cut off.
+    cutOffs?: number;
     // The limit the detector judged the pressure against.
     heldLimit?: { hard: number; soft: number; seconds: number };
     // CLUSTER NODES as one node sees it; null when it cannot be read.
@@ -106,6 +108,7 @@ function setup(
               nodeAddr: '10.0.0.1:6379',
               since,
               lastAt: NOW,
+              cutOffs: options.cutOffs ?? 2,
               limit: options.heldLimit ?? { hard: 256 * MIB, soft: 64 * MIB, seconds: 60 },
             },
           ],
@@ -257,6 +260,7 @@ describe('ConfigTuneKind', () => {
         { memory: { maxmemory: 2048 * MIB, used: 1800 * MIB, replicas: 1 } },
       ],
       ['proposals switched off', { ignores: ['cob_replica'] }],
+      ['pressure that never got a replica cut off more than once', { cutOffs: 1 }],
       ['the replicas of each primary cannot be listed', { clusterNodes: null }],
       [
         'pressure judged against another limit than the nodes hold',
@@ -282,12 +286,12 @@ describe('ConfigTuneKind', () => {
       const { kind, findings } = setup();
       const limit = { hard: 256 * MIB, soft: 64 * MIB, seconds: 60 };
       findings.cobPressure.mockReturnValue([
-        { nodeAddr: '10.0.0.1:6379', since: 0, lastAt: NOW, limit },
-        { nodeAddr: '10.0.0.1:6379@16379', since: 0, lastAt: NOW, limit },
-        { nodeAddr: '10.0.0.2:6379', since: 0, lastAt: NOW, limit },
+        { nodeAddr: '10.0.0.1:6379', since: 0, lastAt: NOW, cutOffs: 2, limit },
+        { nodeAddr: '10.0.0.1:6379@16379', since: 0, lastAt: NOW, cutOffs: 2, limit },
+        { nodeAddr: '10.0.0.2:6379', since: 0, lastAt: NOW, cutOffs: 2, limit },
       ]);
       const [draft] = await kind.discover('conn-1');
-      expect(draft.reason).toContain('on 10.0.0.1:6379, 10.0.0.2:6379 has been');
+      expect(draft.reason).toContain('A replica of 10.0.0.1:6379, 10.0.0.2:6379 has been cut off');
     });
 
     it('waits a day after a raise ran', async () => {
@@ -325,6 +329,7 @@ describe('ConfigTuneKind', () => {
           nodeAddr: '10.0.0.1:6379',
           since: NOW - 1000,
           lastAt: NOW,
+          cutOffs: 2,
           limit: { hard: 256 * MIB, soft: 64 * MIB, seconds: 60 },
         },
       ]);
@@ -332,7 +337,7 @@ describe('ConfigTuneKind', () => {
         {
           kind: 'unknown',
           detail:
-            'The replica output buffers have not been held at this limit for 10 minutes since they came back.',
+            'The replicas have not been in a full-sync loop at this limit for 10 minutes since it came back.',
         },
       ]);
     });

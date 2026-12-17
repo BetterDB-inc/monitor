@@ -805,6 +805,8 @@ export interface CobHeld {
   since: number;
   // The last poll that saw the pressure.
   lastAt: number;
+  // Polls in the hold that saw a pressured replica cut off: it vanished while sync_full rose.
+  cutOffs: number;
   limit: { hard: number; soft: number; seconds: number };
 }
 
@@ -6178,8 +6180,9 @@ export class AnomalyService
     this.noteCobHeld(key, nodeAddr ?? `${ctx.host}:${ctx.port}`, state, limit, timestamp);
   }
 
-  // A replica seen this poll whose buffer is at CRITICAL, or over the soft limit itself,
-  // shows the pressure config_tune is for. The server cuts such a replica off within the soft
+  // A replica seen this poll whose buffer is at CRITICAL, or over the soft limit itself, or a
+  // pressured replica cut off, shows the pressure config_tune is for; config_tune also needs
+  // the cut-offs themselves, so short bursts that never get a replica cut off do not count. The server cuts such a replica off within the soft
   // seconds and it syncs again, so the hold lasts while the pressure is seen again within
   // COB_HOLD_GAP_MS, not only while one replica stays over. It starts again when the limit it
   // is judged against changes.
@@ -6191,13 +6194,15 @@ export class AnomalyService
     timestamp: number,
   ): void {
     const previous = this.cobHeld.get(key);
+    const cutOff = state.lastCutOffAt === timestamp;
     const pressured =
       limit !== null &&
-      [...state.replicas.values()].some(
-        (replica) =>
-          replica.lastSeenAt === timestamp &&
-          (replica.ackedLevel === 'critical' || replica.softOverSince != null),
-      );
+      (cutOff ||
+        [...state.replicas.values()].some(
+          (replica) =>
+            replica.lastSeenAt === timestamp &&
+            (replica.ackedLevel === 'critical' || replica.softOverSince != null),
+        ));
     if (!pressured) {
       if (previous && timestamp - previous.lastAt > COB_HOLD_GAP_MS) this.cobHeld.delete(key);
       return;
@@ -6213,6 +6218,7 @@ export class AnomalyService
       nodeAddr,
       since: going ? previous.since : timestamp,
       lastAt: timestamp,
+      cutOffs: (going ? previous.cutOffs : 0) + (cutOff ? 1 : 0),
       limit: judged,
     });
   }
