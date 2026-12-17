@@ -1,4 +1,3 @@
-import { createHash } from 'crypto';
 import type {
   Action,
   ActionBlocker,
@@ -17,18 +16,22 @@ import type { PlacementPrimaryRead } from '../../placement/placement-support';
 import type { ActionDraft, ActionKindHandler, ActionRunContext } from '../action-kind';
 import { ACTION_SENDING_NOTE } from '../action-kind';
 import type { ActionSupportSource } from './migration-cancel.kind';
-import { RefusedCommands, SupportCache } from './kind-support';
+import { configValueOf } from './config-set.kind';
+import { idsKey, RefusedCommands, SupportCache } from './kind-support';
 import { judgeTopologySupport } from './topology-support';
 
 export const NODE_FORGET_COMMAND = 'CLUSTER FORGET';
 // A finding is proposed once the detector has held it this long: its own 30 s grace window,
 // then one more proposer pass.
 export const NODE_FORGET_HOLD_MS = 90_000;
-// Each node bans a forgotten id for 60 s. Every node must be sent the command well inside
-// that, or a node not yet sent it gossips the id back to the ones that were.
-export const NODE_FORGET_SEND_BUDGET_MS = 45_000;
-// The sends start from one read of the cluster, so they must start soon after it.
-export const NODE_FORGET_START_MS = 5_000;
+// Each node bans a forgotten id for cluster-blacklist-ttl seconds (Valkey 8.1+; 60 before and
+// by default). Every node must be sent the command well inside that, or a node not yet sent
+// it gossips the id back to the ones that were: the sends go out within 3/4 of the ban.
+export const NODE_FORGET_BAN_MS = 60_000;
+export const NODE_FORGET_SEND_SHARE = 0.75;
+// The sends start from one read of the cluster, so they must start soon after it. Each node
+// read can take up to two connection timeouts.
+export const NODE_FORGET_START_MS = 10_000;
 
 export interface NodeForgetClusterPort {
   ghostMembers(connectionId: string): { finding: GhostMember; since: number }[];
@@ -48,11 +51,14 @@ export interface NodeForgetDeps {
   now?: () => number;
 }
 
-// Each member of the cluster with its own CLUSTER NODES, or null when it could not be read.
-// The ghost ids are not members: their entries carry the address of the live node there.
+// Each member of the cluster with its own CLUSTER NODES, or null when it could not be read
+// (with why in `unreadable`). The ghost ids are not members: their entries carry the address
+// of the live node there. `unlisted` are ids other nodes list that the seed does not.
 interface ClusterViews {
   live: SlotMoveNode[];
   views: Map<string, ClusterNode[] | null>;
+  unreadable: Map<string, string>;
+  unlisted: string[];
 }
 
 type GhostJudgement = { ok: true; listers: SlotMoveNode[] } | { ok: false; blocker: ActionBlocker };
@@ -60,12 +66,6 @@ type GhostJudgement = { ok: true; listers: SlotMoveNode[] } | { ok: false; block
 const shortId = (id: string) => id.slice(0, 8);
 
 const byId = (a: SlotMoveNode, b: SlotMoveNode) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
-
-const listKey = (ids: readonly string[]) =>
-  createHash('sha1')
-    .update([...ids].sort().join(','))
-    .digest('hex')
-    .slice(0, 12);
 
 export function judgeGhost(ghostId: string, read: ClusterViews): GhostJudgement {
   const short = shortId(ghostId);
@@ -88,10 +88,21 @@ export function judgeGhost(ghostId: string, read: ClusterViews): GhostJudgement 
         blocker: {
           kind: 'unknown',
           nodeId: node.id,
-          detail: `Could not read CLUSTER NODES on ${node.address}.`,
+          detail:
+            read.unreadable.get(node.id) ?? `Could not read CLUSTER NODES on ${node.address}.`,
         },
       };
     }
+  }
+  // Every member must be checked: one only other nodes list may still know the id.
+  if (read.unlisted.length > 0) {
+    return {
+      ok: false,
+      blocker: {
+        kind: 'unknown',
+        detail: `Other nodes list ${read.unlisted.map(shortId).join(', ')}, which the cluster's node list does not have yet, so BetterDB cannot check every node.`,
+      },
+    };
   }
   const listers: SlotMoveNode[] = [];
   for (const node of read.live) {
@@ -183,7 +194,8 @@ export class NodeForgetKind implements ActionKindHandler {
   }
 
   // The detector still reports the id as a stale twin: a failed id at the address of the node
-  // that replaced it. Without that, a failed node may just be waiting to come back.
+  // that replaced it. Without that, a failed node may just be waiting to come back. It holds
+  // rather than expires: right after a restart the detector has not read the cluster yet.
   private stillGhost(connectionId: string, ghostId: string): ActionBlocker[] {
     const held = this.deps.cluster
       .ghostMembers(connectionId)
@@ -192,8 +204,8 @@ export class NodeForgetKind implements ActionKindHandler {
       ? []
       : [
           {
-            kind: 'stale',
-            detail: `The ghost membership check no longer reports ${shortId(ghostId)} as a node replaced at its address.`,
+            kind: 'unknown',
+            detail: `The ghost membership check does not report ${shortId(ghostId)} as a node replaced at its address right now.`,
           },
         ];
   }
@@ -213,16 +225,37 @@ export class NodeForgetKind implements ActionKindHandler {
       ),
     );
     const views = new Map<string, ClusterNode[] | null>();
+    const unreadable = new Map<string, string>();
     live.forEach((node, index) => {
       const reply = replies[index];
-      views.set(
-        node.id,
-        reply.status === 'replied' && typeof reply.reply === 'string'
-          ? MetricsParser.parseClusterNodes(reply.reply)
-          : null,
-      );
+      if (reply.status !== 'replied' || typeof reply.reply !== 'string') {
+        views.set(node.id, null);
+        return;
+      }
+      const lines = MetricsParser.parseClusterNodes(reply.reply);
+      // An address two ids share, or one a new node took, can answer as another node.
+      const self = lines.find((line) => line.flags.includes('myself'))?.id;
+      if (self !== node.id) {
+        views.set(node.id, null);
+        unreadable.set(
+          node.id,
+          `${node.address} answered as node ${self ? shortId(self) : 'unknown'}, not ${shortId(node.id)}.`,
+        );
+        return;
+      }
+      views.set(node.id, lines);
     });
-    return { live, views };
+    const members = new Set(live.map((node) => node.id));
+    const unlisted = [
+      ...new Set(
+        [...views.values()].flatMap((lines) =>
+          (lines ?? [])
+            .map((line) => line.id)
+            .filter((id) => !members.has(id) && !ghostIds.includes(id)),
+        ),
+      ),
+    ].sort();
+    return { live, views, unreadable, unlisted };
   }
 
   async discover(connectionId: string): Promise<ActionDraft[]> {
@@ -266,13 +299,13 @@ export class NodeForgetKind implements ActionKindHandler {
     };
     const count = listers.length;
     return {
-      // The nodes that list the id are part of the key, so a proposal for another set of
-      // nodes replaces the open one.
-      findingKey: `forget:${ghostId}:${listKey(listers.map((node) => node.id))}`,
+      // The members and the nodes that list the id are part of the key, so a proposal for
+      // another picture of the cluster replaces the open one.
+      findingKey: `forget:${ghostId}:${idsKey(listers.map((node) => node.id))}:${idsKey(live.map((node) => node.id))}`,
       title: `Forget ghost node ${short} at ${finding.endpoint}`,
       reason:
         `${finding.endpoint} is node ${shortId(finding.liveId)} now, but ${count} node${count === 1 ? '' : 's'} still list${count === 1 ? 's' : ''} the old id ${short} as failed. ` +
-        'Each node forgets an id for only 60 seconds, so every node that lists it is sent CLUSTER FORGET within that time. ' +
+        'Each node forgets an id only for a while (cluster-blacklist-ttl, 60 seconds by default), so every node that lists it is sent CLUSTER FORGET at once. ' +
         'If that node is in fact alive, it rejoins with CLUSTER MEET.',
       // The run reads and locks the whole cluster for its few seconds.
       nodeIds: live.map((node) => node.id),
@@ -287,8 +320,6 @@ export class NodeForgetKind implements ActionKindHandler {
 
   async validate(action: Action): Promise<ActionBlocker[]> {
     const payload = action.payload as NodeForgetPayload;
-    const gone = this.stillGhost(action.connectionId, payload.ghostId);
-    if (gone.length > 0) return gone;
     let read: ClusterViews;
     try {
       read = await this.readViews(
@@ -300,7 +331,9 @@ export class NodeForgetKind implements ActionKindHandler {
     }
     const judgement = judgeGhost(payload.ghostId, read);
     if (!judgement.ok) return blocked(judgement);
-    return this.outsideApproval(action, read, judgement.listers);
+    const outside = this.outsideApproval(action, read, judgement.listers);
+    if (outside.length > 0) return outside;
+    return this.stillGhost(action.connectionId, payload.ghostId);
   }
 
   // A node that lists the id but is not in the commands, or a member this action does not
@@ -318,6 +351,16 @@ export class NodeForgetKind implements ActionKindHandler {
         {
           kind: 'stale',
           detail: `${added.map((node) => node.address).join(', ')} also list${added.length === 1 ? 's' : ''} ${shortId(payload.ghostId)}, which this does not cover.`,
+        },
+      ];
+    }
+    const members = new Set(read.live.map((node) => node.id));
+    const left = action.nodeIds.filter((id) => !members.has(id));
+    if (left.length > 0) {
+      return [
+        {
+          kind: 'stale',
+          detail: `${left.map(shortId).join(', ')} left the cluster after this was proposed.`,
         },
       ];
     }
@@ -386,8 +429,6 @@ export class NodeForgetKind implements ActionKindHandler {
       return { nodes: results, verified: false, warnings: [] };
     };
 
-    const gone = this.stillGhost(action.connectionId, payload.ghostId);
-    if (gone.length > 0) return nothingSent(`${gone[0].detail} Nothing was sent.`);
     const ghostIds = this.ghostIdsOf(action.connectionId, payload.ghostIds);
     const start = this.now();
     let read: ClusterViews;
@@ -400,33 +441,40 @@ export class NodeForgetKind implements ActionKindHandler {
     }
     const judgement = judgeGhost(payload.ghostId, read);
     if (!judgement.ok) return nothingSent(`${judgement.blocker.detail} Nothing was sent.`);
-    const outside = this.outsideApproval(action, read, judgement.listers);
-    if (outside.length > 0) return nothingSent(`${outside[0].detail} Nothing was sent.`);
+    const blockers = [
+      ...this.outsideApproval(action, read, judgement.listers),
+      ...this.stillGhost(action.connectionId, payload.ghostId),
+    ];
+    if (blockers.length > 0) return nothingSent(`${blockers[0].detail} Nothing was sent.`);
+    const { listers } = judgement;
+    const banMs = await this.banOf(action.connectionId, listers);
     if (this.now() - start > NODE_FORGET_START_MS) {
       return nothingSent('Reading the cluster took too long to send from it; nothing was sent.');
     }
 
-    const late = `The 60 seconds in which every node must forget ${short} would run out before this node; nothing was sent.`;
-    let stopped = false;
-    for (const node of judgement.listers) {
+    // Note every node first, then send to all of them at once, so every FORGET lands well
+    // inside the ban however many nodes there are.
+    for (const node of listers) {
+      await record({ nodeId: node.id, address: node.address }, 'maybe_sent', ACTION_SENDING_NOTE);
+    }
+    if (this.now() - start > banMs * NODE_FORGET_SEND_SHARE) {
+      return nothingSent(
+        `Recording the sends took too long to forget ${short} on every node inside its ${Math.round(banMs / 1000)}-second ban; nothing was sent.`,
+      );
+    }
+    const calls = await Promise.all(
+      listers.map((node) =>
+        this.deps.cluster.callNode(action.connectionId, node, [
+          'CLUSTER',
+          'FORGET',
+          payload.ghostId,
+        ]),
+      ),
+    );
+    let complete = true;
+    for (const [index, node] of listers.entries()) {
       const entry = { nodeId: node.id, address: node.address };
-      if (this.now() - start > NODE_FORGET_SEND_BUDGET_MS) {
-        await record(entry, 'not_sent', late);
-        stopped = true;
-        break;
-      }
-      await record(entry, 'maybe_sent', ACTION_SENDING_NOTE);
-      // Storing the note can take a while; check the time again before sending.
-      if (this.now() - start > NODE_FORGET_SEND_BUDGET_MS) {
-        await record(entry, 'not_sent', late);
-        stopped = true;
-        break;
-      }
-      const call = await this.deps.cluster.callNode(action.connectionId, node, [
-        'CLUSTER',
-        'FORGET',
-        payload.ghostId,
-      ]);
+      const call = calls[index];
       if (call.status === 'replied') {
         await record(entry, 'done', null);
         continue;
@@ -440,20 +488,9 @@ export class NodeForgetKind implements ActionKindHandler {
         this.supportCache.clear(action.connectionId);
       }
       await record(entry, call.status === 'reply_error' ? 'failed' : call.status, call.message);
-      stopped = true;
-      break;
+      complete = false;
     }
-    if (stopped) {
-      for (const node of judgement.listers) {
-        if (results.some((each) => each.nodeId === node.id)) continue;
-        await record(
-          { nodeId: node.id, address: node.address },
-          'not_sent',
-          'The run stopped at an earlier node; nothing was sent.',
-        );
-      }
-      return { nodes: results, verified: false, warnings: [] };
-    }
+    if (!complete) return { nodes: results, verified: false, warnings: [] };
 
     const forgotten = await this.listersNow(action.connectionId, payload.ghostId, ghostIds);
     if (forgotten === null) {
@@ -473,6 +510,21 @@ export class NodeForgetKind implements ActionKindHandler {
       };
     }
     return { nodes: results, verified: true, warnings: [] };
+  }
+
+  // The shortest ban among the nodes: cluster-blacklist-ttl where the server has it.
+  private async banOf(connectionId: string, nodes: readonly SlotMoveNode[]): Promise<number> {
+    const replies = await Promise.all(
+      nodes.map((node) =>
+        this.deps.cluster.callNode(connectionId, node, ['CONFIG', 'GET', 'cluster-blacklist-ttl']),
+      ),
+    );
+    const seconds = replies.flatMap((reply) => {
+      if (reply.status !== 'replied') return [];
+      const value = Number(configValueOf(reply.reply, 'cluster-blacklist-ttl'));
+      return Number.isFinite(value) && value > 0 ? [value] : [];
+    });
+    return seconds.length > 0 ? Math.min(...seconds) * 1000 : NODE_FORGET_BAN_MS;
   }
 
   // The nodes that list the id right after the sends. Null when a read failed.

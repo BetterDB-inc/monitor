@@ -49,6 +49,15 @@ function view(self: string, ghost: Partial<Line> | null = {}): string {
     { id: 'n2', address: '10.0.0.2:6379', flags: 'master', slots: '5461-16383' },
     { id: 'n3', address: '10.0.0.3:6379', flags: 'slave', master: 'n2' },
   ].map((each) => (each.id === self ? { ...each, flags: `myself,${each.flags}` } : each));
+  // A node outside the three above answers with its own line too.
+  if (!lines.some((each) => each.id === self)) {
+    lines.push({
+      id: self,
+      address: `10.0.0.${self.slice(1)}:6379`,
+      flags: 'myself,slave',
+      master: 'n2',
+    });
+  }
   if (ghost) lines.push({ id: GHOST, address: ENDPOINT, flags: 'master,fail', ...ghost });
   return lines.map(line).join('\n');
 }
@@ -211,7 +220,7 @@ describe('NodeForgetKind', () => {
       const drafts = await kind.discover('conn-1');
       expect(drafts).toHaveLength(1);
       const [draft] = drafts;
-      expect(draft.findingKey).toMatch(new RegExp(`^forget:${GHOST}:[0-9a-f]{12}$`));
+      expect(draft.findingKey).toMatch(new RegExp(`^forget:${GHOST}:[0-9a-f]{12}:[0-9a-f]{12}$`));
       expect(draft.title).toBe(`Forget ghost node ghost000 at ${ENDPOINT}`);
       expect(draft.reason).toContain(`${ENDPOINT} is node live0000 now, but 3 nodes still list`);
       expect(draft.nodeIds).toEqual(
@@ -280,6 +289,16 @@ describe('NodeForgetKind', () => {
       });
       expect(await kind.discover('conn-1')).toEqual([]);
       expect(sent.map(([id]) => id)).not.toContain('n4');
+    });
+
+    it('gives a new key when the members change, even with the same listers', async () => {
+      const first = await setup().kind.discover('conn-1');
+      const second = await setup({
+        nodes: [...NODES, node('n4', 'replica', '10.0.0.4:6379')],
+        views: { n4: view('n4', null) },
+      }).kind.discover('conn-1');
+      expect(first[0].commands).toEqual(second[0].commands);
+      expect(first[0].findingKey).not.toBe(second[0].findingKey);
     });
 
     it('gives a new key when other nodes list the ghost', async () => {
@@ -354,15 +373,46 @@ describe('NodeForgetKind', () => {
       ]);
     });
 
-    it('goes stale when the detector no longer reports the ghost', async () => {
+    it('holds, not expires, while the detector does not report the ghost, as after a restart', async () => {
       const { kind, findings } = setup();
       const action = await proposed(kind);
       findings.length = 0;
       expect(await kind.validate(action)).toEqual([
         {
-          kind: 'stale',
+          kind: 'unknown',
           detail:
-            'The ghost membership check no longer reports ghost000 as a node replaced at its address.',
+            'The ghost membership check does not report ghost000 as a node replaced at its address right now.',
+        },
+      ]);
+    });
+
+    it('goes stale when a member left the cluster after the proposal', async () => {
+      const { kind } = setup();
+      const action = await proposed(kind);
+      action.nodeIds = [...action.nodeIds, 'n9'];
+      expect(await kind.validate(action)).toEqual([
+        { kind: 'stale', detail: 'n9 left the cluster after this was proposed.' },
+      ]);
+    });
+
+    it('holds while a node answers as another node', async () => {
+      const { kind, views } = setup();
+      const action = await proposed(kind);
+      views.n2 = view('n3');
+      expect(await kind.validate(action)).toEqual([
+        { kind: 'unknown', nodeId: 'n2', detail: '10.0.0.2:6379 answered as node n3, not n2.' },
+      ]);
+    });
+
+    it('holds while another node lists a member the node list does not have', async () => {
+      const { kind, views } = setup();
+      const action = await proposed(kind);
+      views.n3 = `${view('n3')}\n${line({ id: 'n9', address: '10.0.0.9:6379', flags: 'slave', master: 'n2' })}`;
+      expect(await kind.validate(action)).toEqual([
+        {
+          kind: 'unknown',
+          detail:
+            "Other nodes list n9, which the cluster's node list does not have yet, so BetterDB cannot check every node.",
         },
       ]);
     });
@@ -454,7 +504,7 @@ describe('NodeForgetKind', () => {
       expect(result.nodes[2].status).toBe('done');
     });
 
-    it("stops at a node that can't forget its primary", async () => {
+    it(" at a node that can't forget its primary", async () => {
       const { kind, sent, context } = setup({
         script: (args, id) =>
           id === LIVE && args[1] === 'FORGET'
@@ -471,25 +521,9 @@ describe('NodeForgetKind', () => {
           message: "ERR Can't forget my master!",
         }),
       );
-      expect(forgets(sent)).toEqual([LIVE]);
+      expect(forgets(sent)).toEqual([LIVE, 'n2', 'n3']);
+      expect(result.nodes.slice(1).map((each) => each.status)).toEqual(['done', 'done']);
       expect((await kind.support('conn-1')).issues).toEqual([]);
-    });
-
-    it('records the nodes after a stop as not sent', async () => {
-      const { kind, context } = setup({
-        script: (args, id) =>
-          id === LIVE && args[1] === 'FORGET'
-            ? { status: 'reply_error', message: 'ERR something else' }
-            : undefined,
-      });
-      const action = await proposed(kind);
-      const result = await kind.execute(action, context);
-      expect(result.nodes.map((each) => [each.nodeId, each.status])).toEqual([
-        [LIVE, 'failed'],
-        ['n2', 'not_sent'],
-        ['n3', 'not_sent'],
-      ]);
-      expect(result.nodes[1].message).toBe('The run stopped at an earlier node; nothing was sent.');
     });
 
     it('sends nothing to a node that started listing the ghost after approval', async () => {
@@ -513,7 +547,7 @@ describe('NodeForgetKind', () => {
       expect(forgets(sent)).toEqual([]);
     });
 
-    it('does not send when storing the note ran past the window', async () => {
+    it('sends nothing when recording the sends ran past three quarters of the ban', async () => {
       const { kind, sent, context, advance } = setup();
       const action = await proposed(kind);
       const result = await kind.execute(action, {
@@ -523,12 +557,43 @@ describe('NodeForgetKind', () => {
           if (note.nodeId === 'n2' && note.status === 'maybe_sent') advance(46_000);
         },
       });
-      expect(result.nodes.map((each) => [each.nodeId, each.status])).toEqual([
-        [LIVE, 'done'],
-        ['n2', 'not_sent'],
-        ['n3', 'not_sent'],
-      ]);
-      expect(forgets(sent)).toEqual([LIVE]);
+      expect(result.nodes.map((each) => each.status)).toEqual(['not_sent', 'not_sent', 'not_sent']);
+      expect(result.nodes[0].message).toBe(
+        'Recording the sends took too long to forget ghost000 on every node inside its 60-second ban; nothing was sent.',
+      );
+      expect(forgets(sent)).toEqual([]);
+    });
+
+    it('fits the sends inside a shorter cluster-blacklist-ttl', async () => {
+      const { kind, sent, context, advance } = setup({
+        script: (args, id) =>
+          args[1] === 'GET' && args[2] === 'cluster-blacklist-ttl'
+            ? { status: 'replied', reply: ['cluster-blacklist-ttl', id === 'n2' ? '8' : '60'] }
+            : undefined,
+      });
+      const action = await proposed(kind);
+      const result = await kind.execute(action, {
+        ...context,
+        note: async (note) => {
+          await context.note(note);
+          if (note.nodeId === 'n3' && note.status === 'maybe_sent') advance(7_000);
+        },
+      });
+      expect(result.nodes[0].message).toBe(
+        'Recording the sends took too long to forget ghost000 on every node inside its 8-second ban; nothing was sent.',
+      );
+      expect(forgets(sent)).toEqual([]);
+    });
+
+    it('sends to every node at once, each after its note', async () => {
+      const { kind, notes, sent, context } = setup();
+      const action = await proposed(kind);
+      await kind.execute(action, context);
+      const firstSend = sent.findIndex(([, command]) => command.startsWith('CLUSTER FORGET'));
+      expect(firstSend).toBeGreaterThan(-1);
+      expect(
+        notes.filter((note) => note.status === 'maybe_sent').map((note) => note.nodeId),
+      ).toEqual([LIVE, 'n2', 'n3']);
     });
 
     it('stops at a refused command and remembers the refusal', async () => {
@@ -543,11 +608,11 @@ describe('NodeForgetKind', () => {
       });
       const action = await proposed(kind);
       const result = await kind.execute(action, context);
-      expect(result.nodes.map((each) => each.status)).toEqual(['done', 'failed', 'not_sent']);
+      expect(result.nodes.map((each) => each.status)).toEqual(['done', 'failed', 'done']);
       expect((await kind.support('conn-1')).issues.map((issue) => issue.reason)).toEqual(['acl']);
     });
 
-    it('records a node that did not answer as maybe sent and stops', async () => {
+    it('records a node that did not answer as maybe sent, the others still sent', async () => {
       const { kind, sent, context } = setup({
         script: (args, id) =>
           id === LIVE && args[1] === 'FORGET'
@@ -559,36 +624,15 @@ describe('NodeForgetKind', () => {
       expect(result.nodes[0]).toEqual(
         expect.objectContaining({ nodeId: LIVE, status: 'maybe_sent', message: 'no answer' }),
       );
-      expect(result.nodes.slice(1).map((each) => each.status)).toEqual(['not_sent', 'not_sent']);
-      expect(forgets(sent)).toEqual([LIVE]);
-    });
-
-    it('stops when the 60-second window would run out', async () => {
-      const { kind, sent, context, advance } = setup({
-        script: (args, id) => {
-          if (id === LIVE && args[1] === 'FORGET') advance(46_000);
-          return undefined;
-        },
-      });
-      const action = await proposed(kind);
-      const result = await kind.execute(action, context);
-      expect(result.verified).toBe(false);
-      expect(result.nodes.map((each) => [each.nodeId, each.status])).toEqual([
-        [LIVE, 'done'],
-        ['n2', 'not_sent'],
-        ['n3', 'not_sent'],
-      ]);
-      expect(result.nodes[1].message).toBe(
-        'The 60 seconds in which every node must forget ghost000 would run out before this node; nothing was sent.',
-      );
-      expect(forgets(sent)).toEqual([LIVE]);
+      expect(result.nodes.slice(1).map((each) => each.status)).toEqual(['done', 'done']);
+      expect(forgets(sent)).toEqual([LIVE, 'n2', 'n3']);
     });
 
     it('sends nothing when the read before sending took too long', async () => {
       const { kind, sent, context, cluster, advance } = setup();
       const action = await proposed(kind);
       cluster.readClusterMembers.mockImplementationOnce(async () => {
-        advance(6_000);
+        advance(11_000);
         return NODES;
       });
       const result = await kind.execute(action, context);

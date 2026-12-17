@@ -72,21 +72,22 @@ Slot moves keep their own policy, approvals and verification on the Cluster page
 
 ### Forget a ghost node
 
-When a cluster node is replaced, for example a Kubernetes pod that comes back with a new node id at the same address, the other nodes can keep the old id in their tables, marked `fail`. That id never goes away by itself. The fix is `CLUSTER FORGET <id>` on every node that still lists it, within 60 seconds: each node forgets an id for only 60 seconds, and a node that still knows it gossips it back to the others.
+When a cluster node is replaced, for example a Kubernetes pod that comes back with a new node id at the same address, the other nodes can keep the old id in their tables, marked `fail`. That id never goes away by itself. The fix is `CLUSTER FORGET <id>` on every node that still lists it, inside the ban that each node puts on a forgotten id: a node that still knows the id gossips it back to the others once their ban ends. The ban is `cluster-blacklist-ttl` seconds on Valkey 8.1 and later, and 60 seconds before that and by default.
 
 - **Detects:** the stale-twin case of the [`ghost_membership`](anomaly-detection.md#checks-that-run-once-per-cluster) event, a failed id at the same address as the live node that replaced it, held for 90 seconds. The other two cases of that event, two live ids on one address and a node announcing a loopback address, are never proposed: `CLUSTER FORGET` would make them worse. Cluster mode only, not under Raft.
 - **Proposes,** for each ghost id, when a fresh `CLUSTER NODES` from every node shows that:
   - every node that lists the id marks it `fail`. `fail?` or `noaddr` alone is not enough: a live node whose old address another node took is marked `noaddr` too, for a while;
   - no node shows the id owning slots;
   - no node is a replica of the id. Such a replica has to follow a live primary first;
-  - no other node of the cluster is marked `fail`. A node that is down may still know the id and gossip it back when it returns, and BetterDB cannot check it, so it waits;
+  - no other node of the cluster is marked `fail`, and no node lists a member the cluster's node list does not have yet. A node BetterDB cannot read may still know the id and gossip it back, so it waits;
+  - each node answers as itself: a reply from an address that answers with another node id does not count;
   - at least one node still lists it.
-- **Sends:** `CLUSTER FORGET <id>` to each node that lists it, in node id order, from one read of the cluster. No ghost id's own entry is ever dialled, since its address is a live node's. The action holds every node of the cluster for its few seconds.
+- **Sends:** `CLUSTER FORGET <id>` to every node that lists it, all at once, after recording each one. No ghost id's own entry is ever dialled, since its address is a live node's. The action holds every node of the cluster for its few seconds.
 - **Stops it:**
-  - any of the checks above, on a read right before sending, and the `ghost_membership` check no longer reporting the id. The proposal also goes stale when a node it does not cover starts listing the id, or a node joins the cluster; the next pass proposes again for the nodes as they are;
-  - sending starts only if that read took less than 5 seconds, and stops before a node it would reach more than 45 seconds after the read, so every node is sent the command inside the 60 seconds;
-  - a node that answers `Unknown node` had already forgotten the id and is skipped. Any other error, or a node that does not answer, stops the run there, and the nodes after it are recorded as not sent. BetterDB never retries.
-- **Verifies:** after the last command, it reads `CLUSTER NODES` on every node, and it is done when no node lists the id. A run that stopped early does not do this read, so it does not show which nodes still list the id; the `ghost_membership` event does. A node that was not reached can gossip the id back once the 60-second bans run out; the `ghost_membership` check then reports it again, and a new proposal follows.
+  - any of the checks above, on a read right before sending. The proposal goes stale when a node it does not cover starts listing the id, or a node joins or leaves the cluster; the next pass proposes again for the nodes as they are. While the `ghost_membership` check does not report the id, for example right after BetterDB restarts, the action waits instead;
+  - sending starts only if that read took less than 10 seconds and the commands can go out within three quarters of the shortest ban among the nodes; otherwise nothing is sent;
+  - a node that answers `Unknown node` had already forgotten the id and is skipped. Any other error, or a node that does not answer, is recorded for that node, and the run is not verified. BetterDB never retries.
+- **Verifies:** after the commands, it reads `CLUSTER NODES` on every node, and it is done when no node lists the id. A node that still knew the id can gossip it back once the bans run out; the `ghost_membership` check then reports it again, and a new proposal follows.
 - **Revert:** none. A node that was forgotten but is in fact alive rejoins with `CLUSTER MEET`.
 - **Install flag:** `BETTERDB_TOPOLOGY_ACTIONS=true`.
 - It needs a signed-in admin. It reads every node to find what to propose, so on a connection through a read-only agent it stops at Observe, and on a managed service it stops at Observe.
@@ -154,7 +155,7 @@ Before each command goes out, BetterDB records that it is sending it, so an inst
 | Storage | sqlite, turso or postgres | sqlite, turso or postgres | sqlite, turso or postgres |
 | Sign-in | Not needed (needed in cloud mode) | Needed | Needed |
 | Server | Valkey 9.0+ cluster | A Valkey or Redis cluster that does not use Raft | A cluster of three nodes or more, Valkey or Redis 7.0+, every node on the same version |
-| ACL | [`+cluster\|cancelslotmigrations`](minimum-acl.md#actions-cancel-a-stuck-slot-migration) | [`+cluster\|forget`, `+cluster\|nodes`](minimum-acl.md#actions-forget-a-ghost-node) | [`+config\|get`, `+config\|set`, `+config\|rewrite`, `+info`](minimum-acl.md#actions-apply-a-recommended-config-change) |
+| ACL | [`+cluster\|cancelslotmigrations`](minimum-acl.md#actions-cancel-a-stuck-slot-migration) | [`+cluster\|forget`, `+cluster\|nodes`, `+config\|get`](minimum-acl.md#actions-forget-a-ghost-node) | [`+config\|get`, `+config\|set`, `+config\|rewrite`, `+info`](minimum-acl.md#actions-apply-a-recommended-config-change) |
 
 An approved action that has not started can be cancelled with **Cancel this action** on its card. It ends **Rejected**, and like a rejected proposal it is not proposed again for 7 days. An action that is already running cannot be cancelled.
 
@@ -164,7 +165,7 @@ A revert does not depend on the kind's mode: a change that already ran can be un
 
 A mode can always be lowered. Support only limits how far it can be raised, so a kind can go from Approve to Recommend while a temporary limit holds it at Observe.
 
-With `STORAGE_TYPE=memory`, or on a connection through a read-only agent, a kind stops at Recommend; forgetting a ghost node stops at Observe there. On a managed service, on a cluster that uses Raft (for forgetting a ghost node), or when the server or ACL does not allow the command, it stops at Observe. After a refused command BetterDB tries again 10 minutes later, so a fixed ACL is picked up without a restart.
+With `STORAGE_TYPE=memory`, or on a connection through a read-only agent, a kind stops at Recommend; on a read-only agent, forgetting a ghost node stops at Observe. On a managed service, on a cluster that uses Raft (for forgetting a ghost node), or when the server or ACL does not allow the command, it stops at Observe. After a refused command BetterDB tries again 10 minutes later, so a fixed ACL is picked up without a restart.
 
 ## Activity log
 

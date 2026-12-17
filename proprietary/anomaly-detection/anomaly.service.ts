@@ -13511,7 +13511,9 @@ export class AnomalyService
    * seen. The other ghost reasons are left out: CLUSTER FORGET is not their fix.
    */
   ghostMembers(connectionId: string): { finding: GhostMember; since: number }[] {
-    const scope = this.clusterScopes.get(connectionId) ?? connectionId;
+    // The reader may be another connection of the cluster: its findings sit under the
+    // cluster's key, which a seed with no topology read of its own finds through identity.
+    const scope = this.clusterScopes.get(connectionId) ?? this.clusterScopeOf(connectionId);
     const held = this.ghostMemberFindings.get(scope);
     const active = this.activeGhostMembers.get(scope);
     const firstSeen = this.ghostMemberFirstSeen.get(scope);

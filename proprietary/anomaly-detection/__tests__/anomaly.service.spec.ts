@@ -20187,6 +20187,24 @@ describe('AnomalyService', () => {
         expect(service.ghostMembers('conn-1')).toEqual([]);
       });
 
+      it("finds the cluster's findings for a seed that is not the reader", () => {
+        const finding = {
+          reason: 'stale_twin',
+          endpoint: '10.0.0.1:6379',
+          ghostIds: ['oldGhostIdd'],
+          liveId: 'newLiveIddd',
+          liveFlags: [],
+          collidingIds: [],
+          selfReplicatingIds: [],
+          stableIds: [],
+        };
+        (service as any).clusterIdentity = { clusterKeyOf: () => 'cluster-key' };
+        (service as any).ghostMemberFindings.set('cluster-key', new Map([['sig', finding]]));
+        (service as any).activeGhostMembers.set('cluster-key', new Set(['sig']));
+        (service as any).ghostMemberFirstSeen.set('cluster-key', new Map([['sig', 5]]));
+        expect(service.ghostMembers('seed-without-a-read')).toEqual([{ finding, since: 5 }]);
+      });
+
       it('drops a stale twin once the cluster forgot it', async () => {
         dbClient.getClusterNodes = jest.fn().mockResolvedValue(staleTwin);
         await pollPastGate();
