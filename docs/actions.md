@@ -192,7 +192,7 @@ Before each command goes out, BetterDB records that it is sending it, so an inst
 | Storage | sqlite, turso or postgres | sqlite, turso or postgres | sqlite, turso or postgres | sqlite, turso or postgres |
 | Sign-in | Not needed (needed in cloud mode) | Needed | Needed | Needed |
 | Server | Valkey 9.0+ cluster | A Valkey or Redis cluster that does not use Raft | A Valkey 8.0+ cluster that does not use Raft | A cluster of three nodes or more, Valkey or Redis 7.0+, every node on the same version |
-| ACL | [`+cluster\|cancelslotmigrations`](minimum-acl.md#actions-cancel-a-stuck-slot-migration) | [`+cluster\|forget`, `+cluster\|nodes`, `+config\|get`](minimum-acl.md#actions-forget-a-ghost-node) | [`+cluster\|setslot`, `+cluster\|nodes`](minimum-acl.md#actions-clear-stale-slot-flags-on-a-replica) | [`+config\|get`, `+config\|set`, `+config\|rewrite`, `+info`](minimum-acl.md#actions-apply-a-recommended-config-change) |
+| ACL | [`+cluster\|cancelslotmigrations`](minimum-acl.md#actions-cancel-a-stuck-slot-migration) | [`+cluster\|forget`, `+cluster\|nodes`, `+config\|get`](minimum-acl.md#actions-forget-a-ghost-node) | [`+cluster\|setslot`, `+cluster\|nodes`, `+info`](minimum-acl.md#actions-clear-stale-slot-flags-on-a-replica) | [`+config\|get`, `+config\|set`, `+config\|rewrite`, `+info`](minimum-acl.md#actions-apply-a-recommended-config-change) |
 
 An approved action that has not started can be cancelled with **Cancel this action** on its card. It ends **Rejected**, and like a rejected proposal it is not proposed again for 7 days. An action that is already running cannot be cancelled.
 

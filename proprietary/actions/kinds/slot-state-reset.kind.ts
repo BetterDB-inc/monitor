@@ -192,6 +192,20 @@ export class SlotStateResetKind implements ActionKindHandler {
     return { lines, self };
   }
 
+  // One INFO section of a node; a refusal is kept as an ACL issue.
+  private async infoOf(
+    connectionId: string,
+    node: SlotMoveNode,
+    section: string,
+  ): Promise<NodeCommandCall> {
+    const call = await this.deps.cluster.callNode(connectionId, node, ['INFO', section]);
+    if (call.status === 'reply_error') {
+      this.refused.note(connectionId, 'INFO', call.message);
+      this.supportCache.clear(connectionId);
+    }
+    return call;
+  }
+
   // Whether the replica's flags are stale and safe to clear, on fresh reads. `report` is the
   // slot migrations of the cluster, read once per check.
   private async judge(
@@ -232,9 +246,37 @@ export class SlotStateResetKind implements ActionKindHandler {
       }
     }
     const flagged = flaggedSlotsOf(self);
-    // The primary passes SETSLOT on only from Valkey 8.0, and only to a replica that is in sync
+    // A migration of the shard may still be running: its flags on the replica may be live.
+    const moving = flaggedSlotsOf(primaryView.self);
+    if (moving.length > 0) {
+      return blocked(
+        'unknown',
+        `${shown(primary.address)} is still migrating or importing slots ${slotRangesText(moving)}.`,
+        primary.id,
+      );
+    }
+    // A primary whose slot migrations could not be read may be running one.
+    if (report.complete === false && !(report.jobsReadNodeIds ?? []).includes(primary.id)) {
+      return blocked(
+        'unknown',
+        `Could not read the slot migrations of ${shown(primary.address)}.`,
+        primary.id,
+      );
+    }
+    if (
+      report.jobViews.some(
+        (job) => job.sourceNodeId === primary.id || job.targetNodeId === primary.id,
+      )
+    ) {
+      return blocked(
+        'unknown',
+        `A slot migration of ${shown(primary.address)} is running.`,
+        primary.id,
+      );
+    }
+    // Read last, after the cheap checks. The primary passes SETSLOT on only from Valkey 8.0, and only to a replica that is in sync
     // with it; otherwise the command would do nothing for this replica.
-    const version = await this.deps.cluster.callNode(connectionId, primary, ['INFO', 'server']);
+    const version = await this.infoOf(connectionId, primary, 'server');
     const valkey = version.status === 'replied' ? infoField(version.reply, 'valkey_version') : null;
     if (version.status !== 'replied') {
       return blocked(
@@ -266,7 +308,7 @@ export class SlotStateResetKind implements ActionKindHandler {
         replica.id,
       );
     }
-    const link = await this.deps.cluster.callNode(connectionId, replica, ['INFO', 'replication']);
+    const link = await this.infoOf(connectionId, replica, 'replication');
     const linkStatus =
       link.status === 'replied' ? infoField(link.reply, 'master_link_status') : null;
     if (linkStatus !== 'up') {
@@ -276,34 +318,6 @@ export class SlotStateResetKind implements ActionKindHandler {
           ? `${shown(replica.address)} is not in sync with its primary (master_link_status ${linkStatus ?? 'unknown'}), so the primary would not pass the command on to it.`
           : `Could not read the replication state of ${shown(replica.address)}.`,
         replica.id,
-      );
-    }
-    // A migration of the shard may still be running: its flags on the replica may be live.
-    const moving = flaggedSlotsOf(primaryView.self);
-    if (moving.length > 0) {
-      return blocked(
-        'unknown',
-        `${shown(primary.address)} is still migrating or importing slots ${slotRangesText(moving)}.`,
-        primary.id,
-      );
-    }
-    // A primary whose slot migrations could not be read may be running one.
-    if (report.complete === false && !(report.jobsReadNodeIds ?? []).includes(primary.id)) {
-      return blocked(
-        'unknown',
-        `Could not read the slot migrations of ${shown(primary.address)}.`,
-        primary.id,
-      );
-    }
-    if (
-      report.jobViews.some(
-        (job) => job.sourceNodeId === primary.id || job.targetNodeId === primary.id,
-      )
-    ) {
-      return blocked(
-        'unknown',
-        `A slot migration of ${shown(primary.address)} is running.`,
-        primary.id,
       );
     }
     // Whether the primary still owns a flagged slot does not matter: after a move the old
