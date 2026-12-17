@@ -229,6 +229,16 @@ export class ActionRunnerService implements OnModuleInit, OnModuleDestroy {
       }
       return false;
     }
+    // The gate read the cluster for a while: the grant is read again right before the start.
+    if (action.startedBy === 'auto' && !(await this.actions.autoGrantHolds(action, handler))) {
+      const expired = await this.storage.transitionAction(action.id, ['approved'], {
+        state: 'expired',
+        gateDecisions,
+        message: 'Auto was turned off for this kind before it started.',
+      });
+      if (expired) await this.recordEnd(expired);
+      return false;
+    }
     const started = await this.storage.transitionAction(action.id, ['approved'], {
       state: 'running',
       startedAt: Date.now(),

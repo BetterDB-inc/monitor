@@ -362,6 +362,29 @@ describe('an action Auto approved', () => {
   });
 });
 
+describe('an action Auto approved, whose grant ends while the gate is read', () => {
+  it('does not start', async () => {
+    const k = await autoKit();
+    await turnOn(k);
+    k.handlers[0].discover.mockResolvedValue([draft('config:p')]);
+    await new ActionProposerService(k.storage, k.service, {
+      list: () => [{ id: 'seed', isConnected: true }],
+    }).tick(later());
+    k.handlers[0].validate.mockImplementation(async () => {
+      await k.storage.saveActionMode('seed', 'config_set', 'approve', Date.now());
+      return [];
+    });
+    await new ActionRunnerService(
+      k.storage,
+      k.service,
+      k.activity as unknown as ActivityService,
+    ).tick(Date.now());
+    const [action] = (await k.storage.listActions('seed', {})).items;
+    expect(action.state).toBe('expired');
+    expect(k.handlers[0].execute).not.toHaveBeenCalled();
+  });
+});
+
 describe('an action Auto approved, while the cluster is briefly not readable', () => {
   it('waits behind the gate instead of expiring', async () => {
     const k = await autoKit();
