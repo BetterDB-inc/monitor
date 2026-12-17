@@ -27,6 +27,7 @@ export const OUTCOME_KIND_LABELS: Record<OutcomeActionKind, string> = {
   config_change: 'Config change',
   migration_cancel: 'Migration cancel',
   node_forget: 'Ghost node forgotten',
+  slot_state_reset: 'Slot flags cleared',
   scale_out: 'Shards added',
   scale_in: 'Shards removed',
 };

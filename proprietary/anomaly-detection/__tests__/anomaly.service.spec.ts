@@ -20205,6 +20205,35 @@ describe('AnomalyService', () => {
         expect(service.ghostMembers('seed-without-a-read')).toEqual([{ finding, since: 5 }]);
       });
 
+      it('reports replica slot flags for slot_state_reset, but not slot-view divergence', () => {
+        const flagged = {
+          replicaId: 'replica1',
+          replicaAddress: '10.0.0.2:6379',
+          reason: 'replica_migrating',
+          affectedSlots: [100, 101],
+        };
+        const divergent = { ...flagged, replicaId: 'replica2', reason: 'slot_view_divergence' };
+        (service as any).clusterIdentity = { clusterKeyOf: () => 'cluster-key' };
+        (service as any).replicaSlotFindings.set(
+          'cluster-key',
+          new Map([
+            ['sig1', flagged],
+            ['sig2', divergent],
+          ]),
+        );
+        (service as any).activeReplicaSlotAnomalies.set('cluster-key', new Set(['sig1', 'sig2']));
+        (service as any).replicaSlotFirstSeen.set(
+          'cluster-key',
+          new Map([
+            ['sig1', 7],
+            ['sig2', 7],
+          ]),
+        );
+        expect(service.replicaSlotFlags('seed-without-a-read')).toEqual([
+          { replicaId: 'replica1', replicaAddress: '10.0.0.2:6379', slots: [100, 101], since: 7 },
+        ]);
+      });
+
       it('drops a stale twin once the cluster forgot it', async () => {
         dbClient.getClusterNodes = jest.fn().mockResolvedValue(staleTwin);
         await pollPastGate();

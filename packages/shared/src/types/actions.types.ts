@@ -3,19 +3,25 @@ import type { PlacementMode } from './placement.types';
 
 export type ActionMode = PlacementMode;
 
-export type NativeActionKind = 'migration_cancel' | 'config_set' | 'node_forget';
+export type NativeActionKind =
+  | 'migration_cancel'
+  | 'config_set'
+  | 'node_forget'
+  | 'slot_state_reset';
 export type ActionKind = NativeActionKind | 'slot_move';
 
 export const NATIVE_ACTION_KINDS: readonly NativeActionKind[] = [
   'migration_cancel',
   'config_set',
   'node_forget',
+  'slot_state_reset',
 ];
 export const ACTION_KINDS: readonly ActionKind[] = [
   'slot_move',
   'migration_cancel',
   'config_set',
   'node_forget',
+  'slot_state_reset',
 ];
 
 export const ACTION_MODES: readonly ActionMode[] = ['observe', 'recommend', 'approve', 'auto'];
@@ -166,7 +172,19 @@ export interface ActionIgnoreView extends ActionIgnore {
   label: string;
 }
 
-export type ActionPayload = MigrationCancelPayload | ConfigSetPayload | NodeForgetPayload;
+// Slots a replica still reports as migrating or importing on its own line, after the move.
+export interface SlotStateResetPayload {
+  replicaId: string;
+  replicaAddress: string;
+  primaryId: string;
+  slots: number[];
+}
+
+export type ActionPayload =
+  | MigrationCancelPayload
+  | ConfigSetPayload
+  | NodeForgetPayload
+  | SlotStateResetPayload;
 
 export interface Action {
   id: string;

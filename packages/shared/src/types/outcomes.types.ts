@@ -22,6 +22,7 @@ export type OutcomeActionKind =
   | 'config_change'
   | 'migration_cancel'
   | 'node_forget'
+  | 'slot_state_reset'
   | 'scale_out'
   | 'scale_in';
 
@@ -34,6 +35,7 @@ export const OUTCOME_ACTION_KINDS: readonly OutcomeActionKind[] = [
   'config_change',
   'migration_cancel',
   'node_forget',
+  'slot_state_reset',
   'scale_out',
   'scale_in',
 ];
