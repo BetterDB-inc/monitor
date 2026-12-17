@@ -413,10 +413,10 @@ describe('NodeForgetKind', () => {
       });
       expect(await kind.discover('conn-1')).toEqual([]);
     });
-    it('proposes nothing when the cluster cannot be read', async () => {
+    it('lets a failed read reach the proposer, which leaves open proposals alone', async () => {
       const { kind, cluster } = setup();
       cluster.readClusterMembers.mockRejectedValue(new Error('no direct access'));
-      expect(await kind.discover('conn-1')).toEqual([]);
+      await expect(kind.discover('conn-1')).rejects.toThrow('no direct access');
     });
   });
 
@@ -724,6 +724,19 @@ describe('NodeForgetKind', () => {
       );
       expect(result.nodes.slice(1).map((each) => each.status)).toEqual(['done', 'done']);
       expect(forgets(sent)).toEqual([LIVE, 'n2', 'n3']);
+    });
+
+    it('records a planned node that no longer lists the ghost as skipped', async () => {
+      const { kind, views, context, sent } = setup();
+      const action = await proposed(kind);
+      views.n3 = view('n3', null);
+      const result = await kind.execute(action, context);
+      expect(result.verified).toBe(true);
+      expect(result.nodes.find((each) => each.nodeId === 'n3')).toMatchObject({
+        status: 'skipped',
+        message: 'The node no longer listed ghost000; nothing was sent.',
+      });
+      expect(forgets(sent)).toEqual([LIVE, 'n2']);
     });
 
     it('sends nothing when the read before sending took too long', async () => {

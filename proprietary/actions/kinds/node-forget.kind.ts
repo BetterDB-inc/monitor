@@ -331,12 +331,8 @@ export class NodeForgetKind implements ActionKindHandler {
       .filter(({ since }) => now - since >= NODE_FORGET_HOLD_MS);
     if (held.length === 0) return [];
     const ghostIds = this.ghostIdsOf(connectionId);
-    let read: ClusterViews;
-    try {
-      read = await this.readViews(connectionId, ghostIds);
-    } catch {
-      return [];
-    }
+    // A failed read reaches the proposer, which logs it and leaves open proposals alone.
+    const read = await this.readViews(connectionId, ghostIds);
     const drafts: ActionDraft[] = [];
     for (const { finding } of held) {
       for (const ghostId of finding.ghostIds) {
@@ -557,6 +553,11 @@ export class NodeForgetKind implements ActionKindHandler {
       }
       await record(entry, call.status === 'reply_error' ? 'failed' : call.status, call.message);
       complete = false;
+    }
+    // A node the proposal covered that no longer lists the id was not sent anything.
+    for (const node of payload.nodes) {
+      if (results.some((each) => each.nodeId === node.nodeId)) continue;
+      await record(node, 'skipped', `The node no longer listed ${short}; nothing was sent.`);
     }
     if (!complete) return { nodes: results, verified: false, warnings: [] };
 

@@ -46,7 +46,8 @@ export function judgeTopologySupport(
       // Right after a start nothing has read CLUSTER INFO yet; wait rather than assume gossip.
       issues.push({
         reason: 'raft',
-        detail: 'BetterDB has not read yet whether this cluster keeps its membership with Raft.',
+        detail:
+          'BetterDB has not been able to read CLUSTER INFO on this connection yet, so it does not know whether this cluster keeps its membership with Raft.',
       });
     }
     if (facts.refused) issues.push(facts.refused);
